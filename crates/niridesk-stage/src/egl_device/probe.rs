@@ -71,12 +71,29 @@ pub(super) fn classify_gbm_probe_detail(
 
 /// Compare two DRM render-node paths for exact equality, ignoring a trailing `" (deleted)"`
 /// suffix emitted by `/proc/<pid>/fd` readlink after hotplug or unlinking.
+#[cfg(unix)]
 pub(super) fn paths_match_ignoring_deleted(a: &Path, b: &Path) -> bool {
-    let a_lossy = a.to_string_lossy();
-    let b_lossy = b.to_string_lossy();
-    let a_norm = a_lossy.strip_suffix(" (deleted)").unwrap_or(&a_lossy);
-    let b_norm = b_lossy.strip_suffix(" (deleted)").unwrap_or(&b_lossy);
+    use std::os::unix::ffi::OsStrExt;
+    let a_bytes = a.as_os_str().as_bytes();
+    let b_bytes = b.as_os_str().as_bytes();
+    let a_norm = a_bytes.strip_suffix(b" (deleted)").unwrap_or(a_bytes);
+    let b_norm = b_bytes.strip_suffix(b" (deleted)").unwrap_or(b_bytes);
     a_norm == b_norm
+}
+
+/// Compare two DRM render-node paths for exact equality, ignoring a trailing `" (deleted)"`
+/// suffix on non-Unix targets where raw OS byte slices are unavailable.
+#[cfg(not(unix))]
+pub(super) fn paths_match_ignoring_deleted(a: &Path, b: &Path) -> bool {
+    match (a.to_str(), b.to_str()) {
+        (Some(a_str), Some(b_str)) => {
+            let a_norm = a_str.strip_suffix(" (deleted)").unwrap_or(a_str);
+            let b_norm = b_str.strip_suffix(" (deleted)").unwrap_or(b_str);
+            a_norm == b_norm
+        }
+        // Avoid lossy UTF-8 replacement collapsing distinct non-UTF-8 paths to equal.
+        _ => a == b,
+    }
 }
 
 /// Return descriptors in `current` that were NOT already present in `inherited` and do NOT
@@ -89,7 +106,11 @@ pub(super) fn filter_self_opened_non_main_drm_fds(
 ) -> Vec<(i32, PathBuf)> {
     current
         .into_iter()
-        .filter(|(fd, path)| !inherited.iter().any(|(ifd, ip)| ifd == fd && ip == path))
+        .filter(|(fd, path)| {
+            !inherited
+                .iter()
+                .any(|(ifd, ip)| ifd == fd && paths_match_ignoring_deleted(ip, path))
+        })
         .filter(|(_, path)| match allowed {
             Some(expected) => !paths_match_ignoring_deleted(path, expected),
             None => true,

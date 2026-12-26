@@ -288,6 +288,47 @@ fn patch_pam_fprintd_handles_ordering_idempotence_duplicates_and_crlf() {
         crlf_on,
         "#%PAM-1.0\nauth sufficient pam_fprintd.so # niridesk-fprintd\nauth required pam_unix.so\n"
     );
+
+    // Trailing comments, module suffixes, unrelated directives, and non-exact marker prose must not false-positive.
+    let trailing_comment = "#%PAM-1.0\nauth required pam_unix.so # old pam_fprintd.so\n";
+    assert_eq!(
+        patch_pam_fprintd_text(trailing_comment, true),
+        "#%PAM-1.0\nauth sufficient pam_fprintd.so # niridesk-fprintd\nauth required pam_unix.so # old pam_fprintd.so\n"
+    );
+
+    let suffix_mod = "#%PAM-1.0\nauth sufficient pam_fprintd.so.bak\nauth required pam_unix.so\n";
+    assert_eq!(
+        patch_pam_fprintd_text(suffix_mod, true),
+        "#%PAM-1.0\nauth sufficient pam_fprintd.so # niridesk-fprintd\nauth sufficient pam_fprintd.so.bak\nauth required pam_unix.so\n"
+    );
+
+    // Full path, bracketed control with spaces, and `-auth` optional directive must be detected as existing.
+    let full_path = "#%PAM-1.0\nauth [success=1 default=ignore] /usr/lib/security/pam_fprintd.so timeout=10\n";
+    assert_eq!(patch_pam_fprintd_text(full_path, true), full_path);
+    let optional_fprintd = "#%PAM-1.0\n-auth sufficient pam_fprintd.so\naccount include system-auth\n";
+    assert_eq!(patch_pam_fprintd_text(optional_fprintd, true), optional_fprintd);
+
+    // Insert before `-auth` when it is the first auth directive, and skip `authfoo` false matches.
+    let optional_auth = "#%PAM-1.0\nauthfoo required pam_misc.so\n-auth required pam_unix.so\n";
+    assert_eq!(
+        patch_pam_fprintd_text(optional_auth, true),
+        "#%PAM-1.0\nauthfoo required pam_misc.so\nauth sufficient pam_fprintd.so # niridesk-fprintd\n-auth required pam_unix.so\n"
+    );
+
+    // Exact marker removal removes dedicated `# niridesk-fprintd` and managed fprintd lines only,
+    // preserving prose comments and unrelated directives mentioning the marker.
+    let marker_edges = concat!(
+        "#%PAM-1.0\n",
+        "# see # niridesk-fprintd docs\n",
+        "# niridesk-fprintd\n",
+        "  # niridesk-fprintd  \n",
+        "auth required pam_unix.so # niridesk-fprintd\n",
+        "-auth sufficient pam_fprintd.so # niridesk-fprintd\n",
+    );
+    assert_eq!(
+        patch_pam_fprintd_text(marker_edges, false),
+        "#%PAM-1.0\n# see # niridesk-fprintd docs\nauth required pam_unix.so # niridesk-fprintd\n"
+    );
 }
 
 #[test]
@@ -350,6 +391,21 @@ fn render_kv_conf_lossless_preserves_structure_and_updates_duplicates() {
     assert!(render_kv_conf_lossless("", &[("LANG", "sr_RS.UTF-8@latin")]).is_ok());
     assert!(render_kv_conf_lossless("", &[("FONT", "ter-v16n")]).is_ok());
     assert!(render_kv_conf_lossless("", &[("KEY_1", "_val_0.1@mod")]).is_ok());
+
+    // Duplicate keys in `updates` must resolve last-wins without appending duplicates at EOF.
+    let dup_updates: KvUpdates<'_> = &[
+        ("LANG", "en_US.UTF-8"),
+        ("KEYMAP", "fr"),
+        ("LANG", "zh_CN.UTF-8"),
+    ];
+    assert_eq!(
+        render_kv_conf_lossless("LANG=old\nLC_TIME=C\nLANG=older\n", dup_updates).unwrap(),
+        "LANG=zh_CN.UTF-8\nLC_TIME=C\nLANG=zh_CN.UTF-8\nKEYMAP=fr\n"
+    );
+    assert_eq!(
+        render_kv_conf_lossless("", dup_updates).unwrap(),
+        "LANG=zh_CN.UTF-8\nKEYMAP=fr\n"
+    );
 }
 
 #[test]
@@ -410,6 +466,11 @@ fn render_kv_conf_rejects_invalid_keys_and_values() {
         render_kv_conf_lossless("", &[("LANG", "C.UTF-8"), ("KEYMAP", "bad;cmd")]),
         Err(SystemOpsError::Validation(_))
     ));
+    // An invalid earlier duplicate must still be rejected even when overridden later.
+    assert!(matches!(
+        render_kv_conf_lossless("", &[("LANG", "bad;cmd"), ("LANG", "C.UTF-8")]),
+        Err(SystemOpsError::Validation(_))
+    ));
 }
 
 #[test]
@@ -421,23 +482,37 @@ fn read_system_locale_vconsole_in_handles_missing_quotes_bidi_and_fault_isolatio
         SystemLocaleConsole::default()
     );
 
+    // Last-wins semantics and matching single/double quote stripping (mismatched quotes stay intact).
     let dir = ScopedTempDir::new("locale-parse");
-    let mut raw_lang = String::from("# LANG=fr_FR.UTF-8\nLANG=\"");
-    raw_lang.extend(ALL_17_BIDI_CHARS);
-    raw_lang.push_str("en_US.UTF-8\t\x07");
-    raw_lang.push_str(&"X".repeat(80));
-    raw_lang.push_str("\"\nLANG=zh_CN.UTF-8\nLC_TIME=de_DE.UTF-8\n");
-
+    let raw_lang = "# LANG=fr_FR.UTF-8\nLANG=en_US.UTF-8\nLANG='zh_CN.UTF-8'\nLC_TIME=de_DE.UTF-8\n";
     let raw_vcon = "  # KEYMAP=fr\n\n  FONT  =  \"ter-v16n\"  \nKEYMAP=\u{FEFF}us\u{200B}\n";
     std::fs::write(dir.path().join("locale.conf"), raw_lang).unwrap();
     std::fs::write(dir.path().join("vconsole.conf"), raw_vcon).unwrap();
 
     let got = read_system_locale_vconsole_in(dir.path());
-    assert!(!crate::passkey::has_control_or_bidi(&got.lang));
-    assert_eq!(got.lang.chars().count(), 64);
-    assert!(got.lang.starts_with("en_US.UTF-8 "));
+    assert_eq!(got.lang, "zh_CN.UTF-8");
     assert_eq!(got.keymap, "us");
     assert_eq!(got.console_font, "ter-v16n");
+
+    // Bidi/control stripping + 64-char clamping on the winning last assignment, plus mismatched quotes.
+    let bidi_dir = ScopedTempDir::new("locale-bidi");
+    let mut bidi_lang = String::from("LANG=C.UTF-8\nLANG=\"");
+    bidi_lang.extend(ALL_17_BIDI_CHARS);
+    bidi_lang.push_str("en_US.UTF-8\t\x07");
+    bidi_lang.push_str(&"X".repeat(80));
+    bidi_lang.push_str("\"\n");
+    std::fs::write(bidi_dir.path().join("locale.conf"), bidi_lang).unwrap();
+    std::fs::write(
+        bidi_dir.path().join("vconsole.conf"),
+        "KEYMAP=\"us'\nFONT=\"ter-v16n\n",
+    )
+    .unwrap();
+    let bidi_got = read_system_locale_vconsole_in(bidi_dir.path());
+    assert!(!crate::passkey::has_control_or_bidi(&bidi_got.lang));
+    assert_eq!(bidi_got.lang.chars().count(), 64);
+    assert!(bidi_got.lang.starts_with("en_US.UTF-8 "));
+    assert_eq!(bidi_got.keymap, "\"us'");
+    assert_eq!(bidi_got.console_font, "\"ter-v16n");
 
     // Non-UTF-8 locale.conf must degrade independently without breaking vconsole.conf parsing.
     let bad_utf8 = ScopedTempDir::new("locale-bad-utf8");
@@ -446,7 +521,7 @@ fn read_system_locale_vconsole_in_handles_missing_quotes_bidi_and_fault_isolatio
     let isolated = read_system_locale_vconsole_in(bad_utf8.path());
     assert_eq!(isolated.lang, "");
     assert_eq!(isolated.keymap, "");
-    assert_eq!(isolated.console_font, "'ter-v16b'");
+    assert_eq!(isolated.console_font, "ter-v16b");
 
     // Pure whitespace/empty inputs are no-ops without touching `/etc` or invoking Polkit.
     assert!(save_system_locale_vconsole_via_polkit("", "", "").is_ok());

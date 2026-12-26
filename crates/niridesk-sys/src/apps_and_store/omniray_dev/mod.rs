@@ -35,7 +35,8 @@
 //!       bidirectional converter (`isbn`), & GS1 EAN-8 / UPC-A / EAN-13 / GTIN-14 validator &
 //!       check-digit calculator (`ean`), canonical Verhoeff D5 validator/generator (`verhoeff`),
 //!       ISO 13616 / MOD-97-10 IBAN validator (`iban`), & ISO 3779 17-character VIN validator
-//!       (`vin`).
+//!       (`vin`), Castagnoli CRC-32C (`crc32c`), Base62 `u128` codec (`b62`), & ZeroMQ RFC 32 Z85
+//!       codec (`z85`).
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
@@ -52,7 +53,7 @@
 //!     `"cidr6"`, `"ulid"`, `"fnv"`, `"crc16"`, `"endian"`, `"b64u"`, `"varint"`, `"ipint"`,
 //!     `"adler"`, `"ieee64"`, `"mask6"`, `"fletcher"`, `"ieee16"`, `"q16"`, `"crc8"`, `"gray"`,
 //!     `"xxh32"`, `"siphash"`, `"bcd"`, `"luhn"`, `"damm"`, `"isbn"`, `"ean"`, `"verhoeff"`,
-//!     `"iban"`, `"vin"`)
+//!     `"iban"`, `"vin"`, `"crc32c"`, `"b62"`, `"z85"`)
 //!     never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
@@ -171,6 +172,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "verhoeff" => return sysadmin_tools::eval_verhoeff(arg.trim()),
             "iban" => return sysadmin_tools::eval_iban(arg.trim()),
             "vin" => return sysadmin_tools::eval_vin(arg.trim()),
+            "crc32c" => return sysadmin_tools::eval_crc32c(arg),
+            "b62" => return sysadmin_tools::eval_b62(arg.trim()),
+            "z85" => return sysadmin_tools::eval_z85(arg),
             _ => {}
         }
     }

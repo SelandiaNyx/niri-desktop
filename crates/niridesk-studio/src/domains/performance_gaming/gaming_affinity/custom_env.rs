@@ -414,7 +414,7 @@ pub(super) fn build_custom_env_popover(
         let map_c = Rc::clone(profiles_map);
         let rt_c = rt.clone();
         let coord_c = coord.clone();
-        let badge_c = card_badge.clone();
+        let badge_w = card_badge.downgrade();
         let slot_c = render_env_weak;
 
         clear_btn.connect_clicked(move |_| {
@@ -435,31 +435,33 @@ pub(super) fn build_custom_env_popover(
             let map_rb = Rc::clone(&map_c);
             let id_rb = did.clone();
             let slot_rb = slot_c.clone();
-            persist_launch_profile_async(
-                &rt_c,
-                &coord_c,
-                &badge_c,
-                &did,
-                updated,
-                loc,
-                move || {
-                    let mut m = map_rb.borrow_mut();
-                    match prev_profile {
-                        Some(p) => {
-                            m.insert(id_rb, p);
+            if let Some(badge_c) = badge_w.upgrade() {
+                persist_launch_profile_async(
+                    &rt_c,
+                    &coord_c,
+                    &badge_c,
+                    &did,
+                    updated,
+                    loc,
+                    move || {
+                        let mut m = map_rb.borrow_mut();
+                        match prev_profile {
+                            Some(p) => {
+                                m.insert(id_rb, p);
+                            }
+                            None => {
+                                m.remove(&id_rb);
+                            }
                         }
-                        None => {
-                            m.remove(&id_rb);
+                        drop(m);
+                        if let Some(rc) = slot_rb.upgrade()
+                            && let Some(ref f) = *rc.borrow()
+                        {
+                            f();
                         }
-                    }
-                    drop(m);
-                    if let Some(rc) = slot_rb.upgrade()
-                        && let Some(ref f) = *rc.borrow()
-                    {
-                        f();
-                    }
-                },
-            );
+                    },
+                );
+            }
             if let Some(rc) = slot_c.upgrade()
                 && let Some(ref f) = *rc.borrow()
             {

@@ -1,16 +1,22 @@
 //! Unit tests for `"perf-cockpit"` Bidi/control sanitization, non-finite clamping, metric
-//! formatting, ring-buffer bounds, and Cairo sparkline rendering.
+//! formatting, ring-buffer bounds, Cairo sparkline rendering, and no-GPU widget resets.
 //!
-//! - **What this file owns**: Pure unit assertions for `format` and `sparkline` helpers without
-//!   requiring a live GTK display, environment mutation, or host hardware sensors.
-//! - **Explicitly does NOT touch**: Never spawns timers, probes DRM/sysfs, reads host paths, or
-//!   instantiates GTK widgets.
+//! - **What this file owns**: Pure unit assertions for `format` and `sparkline` helpers plus a
+//!   `run_on_adw_test_thread` check ensuring `apply_telemetry_snapshot` clears stale GPU widgets.
+//! - **Explicitly does NOT touch**: Never spawns timers, probes DRM/sysfs, or reads host paths.
 //! - **Fault-isolation & safety boundaries**: Test-only module compiled under `#[cfg(test)]`.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::path::PathBuf;
 
-use niridesk_design::{Rgb, validate_single_language_copy};
+use gtk4::prelude::*;
+use niridesk_design::{Rgb, tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
+use niridesk_sys::{
+    CpuTelemetry, GpuDeviceInfo, GpuEngineUtilization, GpuTelemetry, MemoryTelemetry,
+    NetworkTelemetry, SystemTelemetrySnapshot,
+};
 
 use super::format::{
     GPU_NAME_MAX_CHARS, clamp_fraction_f64, clamp_percent_f32, format_fan_badge,
@@ -18,6 +24,7 @@ use super::format::{
     format_threads_badge, format_vram_ratio, sanitize_gpu_model_name,
 };
 use super::sparkline::{SPARKLINE_LEN, draw_smooth_sparkline, push_sample};
+use super::telemetry_apply::{CockpitWidgetRefs, apply_telemetry_snapshot};
 
 type SampleBuf = VecDeque<f32>;
 type RatioPair = (f64, String);
@@ -132,6 +139,7 @@ fn clamp_percent_and_fraction_handle_non_finite_extremes_and_exact_bounds() {
         f32::MIN,
         -12.5,
         -0.001,
+        -0.0,
     ] {
         let clamped = clamp_percent_f32(bad);
         assert_eq!(clamped, 0.0, "expected 0.0 for {bad:?}");
@@ -154,6 +162,7 @@ fn clamp_percent_and_fraction_handle_non_finite_extremes_and_exact_bounds() {
         f64::MIN,
         -0.4,
         -1e-12,
+        -0.0,
     ] {
         let clamped = clamp_fraction_f64(bad);
         assert_eq!(clamped, 0.0, "expected 0.0 for {bad:?}");
@@ -177,6 +186,7 @@ fn format_percent_label_pads_single_digits_rounds_and_clamps() {
         (f32::INFINITY, "00.0%"),
         (f32::NEG_INFINITY, "00.0%"),
         (-12.5, "00.0%"),
+        (-0.0, "00.0%"),
         (0.0, "00.0%"),
         (f32::MIN_POSITIVE, "00.0%"),
         (f32::from_bits(1), "00.0%"),
@@ -346,6 +356,7 @@ fn format_ram_ratio_uses_usage_percent_independently_and_clamps_non_finite() {
             "8.00GiB / 16.00GiB",
         ),
         (8 * GIB, 16 * GIB, -10.0, 0.0, "8.00GiB / 16.00GiB"),
+        (8 * GIB, 16 * GIB, -0.0, 0.0, "8.00GiB / 16.00GiB"),
         (0, 16 * GIB, 0.0, 0.0, "0B / 16.00GiB"),
         (16 * GIB, 16 * GIB, 100.0, 1.0, "16.00GiB / 16.00GiB"),
         (20 * GIB, 16 * GIB, 125.0, 1.0, "20.00GiB / 16.00GiB"),
@@ -354,6 +365,9 @@ fn format_ram_ratio_uses_usage_percent_independently_and_clamps_non_finite() {
         let (frac, text): RatioPair = format_ram_ratio(used, total, pct);
         assert!(frac.is_finite());
         assert!((frac - exp_frac).abs() < 1e-12, "pct={pct}: {frac}");
+        if exp_frac == 0.0 {
+            assert!(frac.is_sign_positive(), "expected +0.0 for pct={pct:?}");
+        }
         assert_eq!(text, exp_text);
         for loc in UiLocale::ALL {
             assert_eq!(validate_single_language_copy(loc, &text), Ok(()));
@@ -369,6 +383,7 @@ fn push_sample_clamps_values_and_enforces_sliding_ring_capacity() {
         f32::INFINITY,
         f32::NEG_INFINITY,
         -5.0,
+        -0.0,
         f32::MIN,
         42.0,
         120.0,
@@ -378,8 +393,9 @@ fn push_sample_clamps_values_and_enforces_sliding_ring_capacity() {
     }
     assert_eq!(
         buf.iter().copied().collect::<Vec<_>>(),
-        vec![0.0, 0.0, 0.0, 0.0, 0.0, 42.0, 100.0, 100.0]
+        vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 42.0, 100.0, 100.0]
     );
+    assert!(buf[4].is_sign_positive(), "expected -0.0 sample normalized to +0.0");
 
     // Fill to exact capacity and verify oldest stays until overflow by 1.
     let mut exact = SampleBuf::new();
@@ -474,4 +490,143 @@ fn draw_smooth_sparkline_renders_empty_single_min_full_and_dirty_curves_cleanly(
         let (status, _) = render_sparkline_pixels(32, 16, size, &dirty);
         assert_eq!(status, Ok(()), "cairo status error for {size:?}");
     }
+}
+
+fn make_test_widgets() -> CockpitWidgetRefs {
+    CockpitWidgetRefs {
+        sampler_badge: gtk4::Label::new(None),
+        cpu_big_lbl: gtk4::Label::new(None),
+        cpu_temp_badge: gtk4::Label::new(None),
+        cpu_freq_badge: gtk4::Label::new(None),
+        cpu_cores_badge: gtk4::Label::new(None),
+        cpu_spark: gtk4::DrawingArea::new(),
+        gpu_name_lbl: gtk4::Label::new(None),
+        gpu_big_lbl: gtk4::Label::new(None),
+        vram_title: gtk4::Label::new(None),
+        vram_val_lbl: gtk4::Label::new(None),
+        vram_bar: gtk4::ProgressBar::new(),
+        gpu_clock_badge: gtk4::Label::new(None),
+        gpu_watts_badge: gtk4::Label::new(None),
+        gpu_temps_badge: gtk4::Label::new(None),
+        gpu_fan_badge: gtk4::Label::new(None),
+        gpu_spark: gtk4::DrawingArea::new(),
+        ram_val_lbl: gtk4::Label::new(None),
+        ram_bar: gtk4::ProgressBar::new(),
+    }
+}
+
+fn make_test_snapshot(gpus: Vec<GpuTelemetry>) -> SystemTelemetrySnapshot {
+    SystemTelemetrySnapshot {
+        cpu: CpuTelemetry {
+            usage_percent: 25.0,
+            per_core_percent: vec![20.0, 30.0],
+            cur_freq_mhz: 3600,
+            min_freq_mhz: 800,
+            max_freq_mhz: 5000,
+            scaling_driver: String::new(),
+            scaling_governor: String::new(),
+            epp: None,
+            available_epp: Vec::new(),
+            package_temp_c: Some(52.0),
+        },
+        memory: MemoryTelemetry {
+            total_bytes: 16 * GIB,
+            available_bytes: 8 * GIB,
+            used_bytes: 8 * GIB,
+            usage_percent: 50.0,
+            swap_total_bytes: 0,
+            swap_free_bytes: 0,
+            swap_used_bytes: 0,
+            swap_usage_percent: 0.0,
+        },
+        disks: Vec::new(),
+        nvme_temps: Vec::new(),
+        gpus,
+        network: NetworkTelemetry::default(),
+    }
+}
+
+fn make_test_gpu() -> GpuTelemetry {
+    GpuTelemetry {
+        info: GpuDeviceInfo {
+            card_name: "card0".to_string(),
+            sysfs_card_path: PathBuf::from("/sys/class/drm/card0"),
+            sysfs_device_path: PathBuf::from("/sys/class/drm/card0/device"),
+            render_node: None,
+            pci_bdf: "0000:01:00.0".to_string(),
+            vendor_id: "0x1002".to_string(),
+            device_id: "0x744c".to_string(),
+            driver: "amdgpu".to_string(),
+            model_name: "Test GPU Alpha".to_string(),
+            has_connected_display: true,
+        },
+        runtime_suspended: false,
+        busy_percent: 64.5,
+        engines: GpuEngineUtilization::default(),
+        vram_total_bytes: 8 * GIB,
+        vram_used_bytes: 4 * GIB,
+        sysmem_used_bytes: 0,
+        act_freq_mhz: 2100,
+        cur_freq_mhz: 2100,
+        max_freq_mhz: 2500,
+        power_profile: None,
+        power_watts: Some(123.4),
+        power_cap_watts: Some(250.0),
+        pkg_temp_c: Some(67.0),
+        vram_temp_c: None,
+        fan_rpm: Some(1500),
+    }
+}
+
+#[test]
+fn apply_telemetry_snapshot_resets_all_gpu_widgets_when_gpu_disappears() {
+    crate::run_on_adw_test_thread(|| {
+        for loc in UiLocale::ALL {
+            let w = make_test_widgets();
+            let cpu_hist = RefCell::new(SampleBuf::new());
+            let gpu_hist = RefCell::new(SampleBuf::new());
+
+            // Populate every GPU widget from a live snapshot first.
+            let with_gpu = make_test_snapshot(vec![make_test_gpu()]);
+            apply_telemetry_snapshot(&w, &cpu_hist, &gpu_hist, &with_gpu, loc);
+            assert_eq!(w.gpu_name_lbl.text().as_str(), "Test GPU Alpha");
+            assert_eq!(w.gpu_big_lbl.text().as_str(), "64.5%");
+            assert_eq!(w.vram_val_lbl.text().as_str(), "4.00GiB / 8.00GiB");
+            assert!((w.vram_bar.fraction() - 0.5).abs() < 1e-12);
+            assert_eq!(w.gpu_clock_badge.text().as_str(), "2100MHz");
+            assert_eq!(w.gpu_watts_badge.text().as_str(), "123.4W");
+            assert_eq!(w.gpu_temps_badge.text().as_str(), "67°C");
+            assert_eq!(w.gpu_fan_badge.text().as_str(), format_fan_badge(1500, loc));
+            assert!(!w.gpu_fan_badge.has_css_class("nd-badge-warn"));
+            assert_eq!(gpu_hist.borrow().len(), 1);
+
+            // Drop the GPU and ensure no stale name, metric, bar, badge, or history survives.
+            let no_gpu = make_test_snapshot(Vec::new());
+            apply_telemetry_snapshot(&w, &cpu_hist, &gpu_hist, &no_gpu, loc);
+            let exp_name = tr(loc, "显卡设备", "Graphics Processor");
+            let exp_vram_title = tr(loc, "显存 / 共享内存：", "GPU Memory:");
+            let exp_fan = tr(loc, "未检测到显卡", "No GPU");
+            for txt in [exp_name, exp_vram_title, exp_fan] {
+                assert_eq!(validate_single_language_copy(loc, txt), Ok(()));
+            }
+            assert_eq!(w.gpu_name_lbl.text().as_str(), exp_name);
+            assert_eq!(w.gpu_big_lbl.text().as_str(), "—");
+            assert_eq!(w.vram_title.text().as_str(), exp_vram_title);
+            assert_eq!(w.vram_val_lbl.text().as_str(), "—");
+            assert_eq!(w.vram_bar.fraction(), 0.0);
+            assert!(w.vram_bar.fraction().is_sign_positive());
+            assert_eq!(w.gpu_clock_badge.text().as_str(), "—");
+            assert_eq!(w.gpu_watts_badge.text().as_str(), "—");
+            assert_eq!(w.gpu_temps_badge.text().as_str(), "—");
+            assert_eq!(w.gpu_fan_badge.text().as_str(), exp_fan);
+            assert!(w.gpu_fan_badge.has_css_class("nd-badge-warn"));
+            assert!(gpu_hist.borrow().is_empty());
+
+            // Recover cleanly when a GPU returns.
+            apply_telemetry_snapshot(&w, &cpu_hist, &gpu_hist, &with_gpu, loc);
+            assert_eq!(w.gpu_name_lbl.text().as_str(), "Test GPU Alpha");
+            assert!(!w.gpu_fan_badge.has_css_class("nd-badge-warn"));
+            assert_eq!(gpu_hist.borrow().len(), 1);
+        }
+    });
 }

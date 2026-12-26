@@ -1,14 +1,70 @@
-//! Unit tests for `omniray_dev::sysadmin_tools` century leap cron, Bidi labels, and errno aliases.
+//! Unit tests for `omniray_dev::sysadmin_tools` core offline utilities:
+//! `cron`, `unicode_utf8`, `tables` (HTTP status, Linux errno, signals), `ports_and_display`,
+//! dispatcher anti-hijack invariants, all 17 canonical Bidi scalars, controls/Unicode whitespace,
+//! length bounds, and malformed-input rejections.
 
 use super::cron::eval_cron_at;
 use super::ports_and_display::{eval_display_aspect, eval_port_lookup};
-use super::tables::eval_linux_errno;
-use super::unicode_utf8::eval_unicode_char;
-use crate::apps_and_store::omniray_dev::try_eval_dev_tool;
+use super::tables::{eval_http_status, eval_linux_errno, eval_linux_signal};
+use super::unicode_utf8::{eval_unicode_char, eval_utf8_bytes};
+use crate::apps_and_store::omniray_dev::{MAX_DEV_INPUT_BYTES, try_eval_dev_tool};
 use crate::apps_and_store::omniray_eval::days_from_civil;
 
+type BidiLabelCase = (char, u32, &'static str);
+type AspectCase = (&'static str, &'static str, &'static str);
+type CronMacroCase = (&'static str, &'static str, &'static str);
+
+/// Exact canonical 17 Unicode Bidi/BOM/ZWSP format scalars and their safe ASCII labels.
+const ALL_17_BIDI_LABELS: [BidiLabelCase; 17] = [
+    ('\u{061C}', 0x061C, "ALM"),
+    ('\u{200B}', 0x200B, "ZWSP"),
+    ('\u{200C}', 0x200C, "ZWNJ"),
+    ('\u{200D}', 0x200D, "ZWJ"),
+    ('\u{200E}', 0x200E, "LRM"),
+    ('\u{200F}', 0x200F, "RLM"),
+    ('\u{202A}', 0x202A, "LRE"),
+    ('\u{202B}', 0x202B, "RLE"),
+    ('\u{202C}', 0x202C, "PDF"),
+    ('\u{202D}', 0x202D, "LRO"),
+    ('\u{202E}', 0x202E, "RLO"),
+    ('\u{2060}', 0x2060, "WJ"),
+    ('\u{2066}', 0x2066, "LRI"),
+    ('\u{2067}', 0x2067, "RLI"),
+    ('\u{2068}', 0x2068, "FSI"),
+    ('\u{2069}', 0x2069, "PDI"),
+    ('\u{FEFF}', 0xFEFF, "BOM"),
+];
+
+const BARE_KEYWORDS: [&str; 12] = [
+    "cron", "http", "errno", "sig", "signal", "char", "unicode", "utf8", "port", "ports",
+    "aspect", "res",
+];
+
+const CONTROL_CHARS: [char; 10] = [
+    '\0', '\t', '\n', '\x0B', '\x0C', '\r', '\x1B', '\x7F', '\u{0085}', '\u{009B}',
+];
+
+const TEST_MAX_CRON_BYTES: usize = 128;
+const TEST_MAX_PORT_BYTES: usize = 64;
+const TEST_MAX_ASPECT_BYTES: usize = 48;
+const TEST_MAX_TABLE_BYTES: usize = 64;
+const TEST_MAX_UTF8_BYTES: usize = 64;
+
+const _: () = {
+    assert!(ALL_17_BIDI_LABELS.len() == 17);
+    assert!(BARE_KEYWORDS.len() == 12);
+    assert!(CONTROL_CHARS.len() == 10);
+    assert!(TEST_MAX_CRON_BYTES == 128);
+    assert!(TEST_MAX_PORT_BYTES == 64);
+    assert!(TEST_MAX_ASPECT_BYTES == 48);
+    assert!(TEST_MAX_TABLE_BYTES == 64);
+    assert!(TEST_MAX_UTF8_BYTES == 64);
+    assert!(TEST_MAX_CRON_BYTES <= MAX_DEV_INPUT_BYTES);
+    assert!(TEST_MAX_TABLE_BYTES <= MAX_DEV_INPUT_BYTES);
+};
+
 #[test]
-fn cron_handles_century_non_leap_year_and_rejects_oversized_expr() {
+fn cron_handles_century_leap_macros_tz_offsets_and_bounds() {
     // 2096-03-01 00:00 UTC -> next Feb 29 skips non-leap century year 2100 and lands on 2104-02-29.
     let mar_2096_utc = days_from_civil(2096, 3, 1) * 86_400;
     let res = eval_cron_at("0 0 29 2 *", mar_2096_utc, 0).expect("must reach 2104-02-29");
@@ -18,27 +74,223 @@ fn cron_handles_century_non_leap_year_and_rejects_oversized_expr() {
         res.subtitle
     );
 
-    let too_long = "*/5 ".repeat(40);
-    assert!(eval_cron_at(&too_long, mar_2096_utc, 0).is_none());
+    // 2025-01-03 23:30:00 UTC (Friday); with UTC+08:00 local is 2025-01-04 07:30 (Saturday).
+    let base_utc = days_from_civil(2025, 1, 3) * 86_400 + 23 * 3600 + 30 * 60;
+    let tz_plus8 = eval_cron_at("0 8 * * *", base_utc, 8 * 3600).expect("tz+8 cron");
+    assert!(
+        tz_plus8.subtitle.contains("Next: 2025-01-04 08:00"),
+        "unexpected tz+8 subtitle: {}",
+        tz_plus8.subtitle
+    );
+
+    // Named months, weekdays, Sunday=7 ranges, and Vixie macro expansions.
+    let macro_cases: [CronMacroCase; 7] = [
+        ("@yearly", "0 0 1 1 *", "2026-01-01 00:00"),
+        ("@annually", "0 0 1 1 *", "2026-01-01 00:00"),
+        ("@monthly", "0 0 1 * *", "2025-02-01 00:00"),
+        ("@weekly", "0 0 * * 0", "2025-01-05 00:00"),
+        ("@daily", "0 0 * * *", "2025-01-04 00:00"),
+        ("@midnight", "0 0 * * *", "2025-01-04 00:00"),
+        ("@hourly", "0 * * * *", "2025-01-04 00:00"),
+    ];
+    for (macro_expr, norm, expected_next) in macro_cases {
+        let out = eval_cron_at(macro_expr, base_utc, 0).expect(macro_expr);
+        assert!(out.subtitle.contains(norm), "{macro_expr}: {}", out.subtitle);
+        assert!(
+            out.subtitle.contains(expected_next),
+            "{macro_expr}: {}",
+            out.subtitle
+        );
+    }
+
+    let named = eval_cron_at("15 9 10 Jan Fri", base_utc, 0).expect("named month/dow");
+    assert!(named.primary_output.contains("Jan"));
+    assert!(named.primary_output.contains("Fri"));
+    assert!(named.subtitle.contains("Next: 2025-01-10 09:15"));
+
+    let sun_range = eval_cron_at("0 12 * * 5-7", base_utc, 0).expect("Fri-Sun range");
+    assert_eq!(sun_range.primary_output, "At 12:00 on Fri-Sun");
+    assert!(sun_range.subtitle.contains("Next: 2025-01-04 12:00"));
+
+    // Current quirk documented (reported in review): `*/15,30` matches `strip_prefix("*/")`.
+    let mixed_step = eval_cron_at("*/15,30 * * * *", base_utc, 0).expect("mixed step list");
+    assert_eq!(mixed_step.primary_output, "Every 15,30 min");
+
+    // Exact byte-length bound and malformed/control/Bidi rejections.
+    let exact_cap = format!("* * * * *{}", " ".repeat(TEST_MAX_CRON_BYTES - 9));
+    assert!(eval_cron_at(&exact_cap, base_utc, 0).is_some());
+    let over_cap = "*/5 ".repeat(40);
+    assert!(eval_cron_at(&over_cap, base_utc, 0).is_none());
+
+    let too_many_items = format!("{} * * * *", (0..33).map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+    assert!(eval_cron_at(&too_many_items, base_utc, 0).is_none());
+
+    for bad in [
+        "",
+        "   ",
+        "* * * *",
+        "* * * * * *",
+        "60 * * * *",
+        "* 24 * * *",
+        "* * 0 * *",
+        "* * 32 * *",
+        "* * * 13 *",
+        "* * * * 8",
+        "*/0 * * * *",
+        "*/61 * * * *",
+        "10-5 * * * *",
+        "0 0 31 2 *",
+        "0 0 * * 1\u{202E}",
+        "0 0 * * *\x07",
+        "@reboot",
+    ] {
+        assert!(eval_cron_at(bad, base_utc, 0).is_none(), "expected None for {bad:?}");
+    }
 }
 
 #[test]
-fn unicode_inspector_labels_bidi_safely_and_errno_resolves_aliases() {
-    let rlo = eval_unicode_char("U+202E").expect("RLO codepoint");
-    assert_eq!(rlo.primary_output, "U+202E · RLO");
-    assert!(!rlo.primary_output.contains('\u{202E}'));
+fn unicode_inspector_labels_all_17_bidi_and_controls_safely() {
+    for (ch, cp, want_label) in ALL_17_BIDI_LABELS {
+        let want_primary = format!("U+{cp:04X} · {want_label}");
+        let by_raw = eval_unicode_char(&ch.to_string()).expect("raw bidi scalar");
+        assert_eq!(by_raw.primary_output, want_primary);
+        assert!(!by_raw.primary_output.contains(ch), "leaked raw {cp:04X}");
+        assert!(!by_raw.subtitle.contains(ch), "leaked raw {cp:04X} in subtitle");
 
-    let zwsp = eval_unicode_char("0x200B").expect("ZWSP codepoint");
-    assert_eq!(zwsp.primary_output, "U+200B · ZWSP");
+        for prefix in ["U+", "u+", "0x", "0X"] {
+            let query = format!("{prefix}{cp:04X}");
+            let by_hex = eval_unicode_char(&query).expect("hex bidi scalar");
+            assert_eq!(by_hex.primary_output, want_primary);
+            assert!(!by_hex.primary_output.contains(ch));
+        }
 
-    let ewould = eval_linux_errno("EWOULDBLOCK").expect("EWOULDBLOCK alias");
-    assert_eq!(ewould.primary_output, "EAGAIN (11)");
-    let enotsup = eval_linux_errno("ENOTSUP").expect("ENOTSUP alias");
-    assert_eq!(enotsup.primary_output, "EOPNOTSUPP (95)");
+        // Trimmed padded hex input still resolves safely.
+        let padded = format!("  \u{2003}U+{cp:04x}\t  ");
+        assert_eq!(eval_unicode_char(&padded).expect("padded hex").primary_output, want_primary);
+    }
+
+    // Named invisibles, ASCII space, and controls.
+    assert_eq!(eval_unicode_char("\u{00A0}").expect("NBSP").primary_output, "U+00A0 · NBSP");
+    assert_eq!(eval_unicode_char("\u{00AD}").expect("SHY").primary_output, "U+00AD · SHY");
+    assert_eq!(eval_unicode_char(" ").expect("SPACE").primary_output, "U+0020 · SPACE");
+    assert_eq!(eval_unicode_char("\0").expect("NUL").primary_output, "U+0000 · NUL");
+    assert_eq!(eval_unicode_char("\t").expect("TAB").primary_output, "U+0009 · TAB");
+    assert_eq!(eval_unicode_char("\n").expect("LF").primary_output, "U+000A · LF");
+    assert_eq!(eval_unicode_char("\x0B").expect("VT").primary_output, "U+000B · VT");
+    assert_eq!(eval_unicode_char("\x0C").expect("FF").primary_output, "U+000C · FF");
+    assert_eq!(eval_unicode_char("\r").expect("CR").primary_output, "U+000D · CR");
+    assert_eq!(eval_unicode_char("\x1B").expect("ESC").primary_output, "U+001B · ESC");
+    assert_eq!(eval_unicode_char("\x7F").expect("DEL").primary_output, "U+007F · DEL");
+    assert_eq!(eval_unicode_char("U+0085").expect("NEL").primary_output, "U+0085 · CTRL");
+    assert_eq!(eval_unicode_char("U+009B").expect("CSI").primary_output, "U+009B · CTRL");
+
+    // Current quirk documented (reported in review): LS/PS (`U+2028`/`U+2029`) are not labeled.
+    assert_eq!(eval_unicode_char("U+2028").expect("LS").primary_output, "U+2028 · \u{2028}");
+    assert_eq!(eval_unicode_char("U+2029").expect("PS").primary_output, "U+2029 · \u{2029}");
+
+    // Highest valid scalar and invalid/surrogate/oversized rejections.
+    let max_scalar = eval_unicode_char("U+10FFFF").expect("char::MAX");
+    assert!(max_scalar.subtitle.contains("F4 8F BF BF (4 B)"));
+    for bad in [
+        "",
+        "   ",
+        "U+",
+        "0x",
+        "U+110000",
+        "U+D800",
+        "U+DFFF",
+        "U+0000041",
+        "U+ZZZZ",
+        "ab",
+    ] {
+        assert!(eval_unicode_char(bad).is_none(), "expected None for {bad:?}");
+    }
 }
 
 #[test]
-fn port_lookup_covers_forward_reverse_iana_bands_and_anti_hijack() {
+fn utf8_bytes_encodes_multibyte_truncates_codepoint_list_and_enforces_cap() {
+    let ascii = eval_utf8_bytes("A").expect("single byte");
+    assert_eq!(ascii.primary_output, "41");
+    assert_eq!(ascii.subtitle, "1 B · 1 chars · U+0041");
+
+    let cjk = eval_utf8_bytes("你好").expect("cjk");
+    assert_eq!(cjk.primary_output, "E4 BD A0 E5 A5 BD");
+    assert_eq!(cjk.subtitle, "6 B · 2 chars · U+4F60 U+597D");
+
+    // More than 8 chars appends ellipsis in subtitle codepoint preview while encoding all bytes.
+    let ten_chars = eval_utf8_bytes("abcdefghij").expect("10 chars");
+    assert!(ten_chars.subtitle.ends_with("…"));
+    assert!(ten_chars.subtitle.contains("10 B · 10 chars"));
+
+    // Bidi input is represented solely as hex bytes + `U+XXXX` without echoing the raw scalar.
+    let bidi = eval_utf8_bytes("\u{202E}").expect("RLO utf8");
+    assert_eq!(bidi.primary_output, "E2 80 AE");
+    assert_eq!(bidi.subtitle, "3 B · 1 chars · U+202E");
+    assert!(!bidi.primary_output.contains('\u{202E}'));
+
+    assert!(eval_utf8_bytes("").is_none());
+    assert!(eval_utf8_bytes(&"x".repeat(TEST_MAX_UTF8_BYTES)).is_some());
+    assert!(eval_utf8_bytes(&"x".repeat(TEST_MAX_UTF8_BYTES + 1)).is_none());
+}
+
+#[test]
+fn tables_cover_http_status_errno_aliases_and_signals_with_bounds() {
+    // HTTP status classes 1xx..=5xx plus reverse phrase lookup.
+    for (code, class_label, phrase) in [
+        ("100", "1xx Informational", "Continue"),
+        ("200", "2xx Success", "OK"),
+        ("308", "3xx Redirection", "Permanent Redirect"),
+        ("418", "4xx Client Error", "teapot"),
+        ("511", "5xx Server Error", "Network Authentication Required"),
+    ] {
+        let out = eval_http_status(code).expect(code);
+        assert!(out.primary_output.contains(phrase), "{code}: {}", out.primary_output);
+        assert!(out.subtitle.contains(class_label), "{code}: {}", out.subtitle);
+    }
+    assert_eq!(
+        eval_http_status("forbidden").expect("reverse 403").primary_output,
+        "403 Forbidden"
+    );
+    // Current quirk documented (reported in review): 1-char substring fallback matches 103.
+    assert_eq!(
+        eval_http_status("a").expect("single-letter http").primary_output,
+        "103 Early Hints"
+    );
+    for bad in ["", "20", "0200", "999", "notfoundxyz", "200\u{202E}"] {
+        assert!(eval_http_status(bad).is_none(), "http bad={bad:?}");
+    }
+    assert!(eval_http_status(&"x".repeat(TEST_MAX_TABLE_BYTES + 1)).is_none());
+
+    // Linux errno numeric lookup, POSIX aliases, prefix omission (`ENOENT`/`NOENT`).
+    assert_eq!(eval_linux_errno("EWOULDBLOCK").expect("EWOULDBLOCK").primary_output, "EAGAIN (11)");
+    assert_eq!(eval_linux_errno("wouldblock").expect("wouldblock").primary_output, "EAGAIN (11)");
+    assert_eq!(eval_linux_errno("ENOTSUP").expect("ENOTSUP").primary_output, "EOPNOTSUPP (95)");
+    assert_eq!(eval_linux_errno("notsup").expect("notsup").primary_output, "EOPNOTSUPP (95)");
+    assert_eq!(eval_linux_errno("noent").expect("noent").primary_output, "ENOENT (2)");
+    assert_eq!(eval_linux_errno("110").expect("110").primary_output, "ETIMEDOUT (110)");
+    // Current quirk documented (reported in review): 1-char substring fallback matches EPERM (1).
+    assert_eq!(eval_linux_errno("e").expect("single-letter errno").primary_output, "EPERM (1)");
+    for bad in ["", "0", "15", "999", "ENOEXISTSXYZ", "11\x07"] {
+        assert!(eval_linux_errno(bad).is_none(), "errno bad={bad:?}");
+    }
+    assert!(eval_linux_errno(&"E".repeat(TEST_MAX_TABLE_BYTES + 1)).is_none());
+
+    // Signals: exact 1..=31 coverage, case-insensitivity, with/without `SIG` prefix.
+    for sig_num in 1..=31 {
+        let out = eval_linux_signal(&sig_num.to_string()).expect("signal 1..=31");
+        assert!(out.primary_output.starts_with("SIG"));
+        assert!(out.primary_output.ends_with(&format!("({sig_num})")));
+    }
+    assert_eq!(eval_linux_signal("kill").expect("kill").primary_output, "SIGKILL (9)");
+    assert_eq!(eval_linux_signal("sigterm").expect("sigterm").primary_output, "SIGTERM (15)");
+    for bad in ["", "0", "32", "-9", "S", "SIGFAKE", "9\u{202E}"] {
+        assert!(eval_linux_signal(bad).is_none(), "signal bad={bad:?}");
+    }
+    assert!(eval_linux_signal(&"S".repeat(TEST_MAX_TABLE_BYTES + 1)).is_none());
+}
+
+#[test]
+fn port_lookup_covers_iana_bands_precedence_and_bounds() {
     let pg = eval_port_lookup("5432").expect("postgres port");
     assert_eq!(pg.primary_output, "5432/TCP · PostgreSQL");
     assert!(pg.subtitle.contains("Registered"));
@@ -51,49 +303,90 @@ fn port_lookup_covers_forward_reverse_iana_bands_and_anti_hijack() {
     assert_eq!(cups.primary_output, "631/TCP · CUPS IPP");
     assert!(cups.subtitle.contains("Well-Known (System)"));
 
-    let unlisted = eval_port_lookup("55000").expect("unlisted ephemeral port");
-    assert_eq!(unlisted.primary_output, "Port 55000");
-    assert!(unlisted.subtitle.contains("Dynamic / Ephemeral"));
+    // Exact IANA band boundary ports (`1`, `1023`, `1024`, `49151`, `49152`, `65535`).
+    assert!(eval_port_lookup("1").expect("1").subtitle.contains("Well-Known (System)"));
+    assert!(eval_port_lookup("1023").expect("1023").subtitle.contains("Well-Known (System)"));
+    assert!(eval_port_lookup("1024").expect("1024").subtitle.contains("Registered"));
+    assert!(eval_port_lookup("49151").expect("49151").subtitle.contains("Registered"));
+    assert!(eval_port_lookup("49152").expect("49152").subtitle.contains("Dynamic / Ephemeral"));
+    assert!(eval_port_lookup("65535").expect("65535").subtitle.contains("Dynamic / Ephemeral"));
 
-    assert!(eval_port_lookup("0").is_none());
-    assert!(eval_port_lookup("70000").is_none());
-    assert!(eval_port_lookup("s").is_none());
+    // Reverse lookup precedence: exact name wins over prefix/description matches.
+    assert_eq!(eval_port_lookup("http").expect("exact http").primary_output, "80/TCP · HTTP");
+    assert_eq!(eval_port_lookup("ssh").expect("exact ssh").primary_output, "22/TCP · SSH");
+    assert_eq!(eval_port_lookup("ollama").expect("ollama").primary_output, "11434/TCP · Ollama");
+    assert_eq!(eval_port_lookup("0005432").expect("leading zeros").primary_output, "5432/TCP · PostgreSQL");
 
-    assert_eq!(
-        eval_port_lookup("postgres").expect("reverse postgres").primary_output,
-        "5432/TCP · PostgreSQL"
-    );
-    assert_eq!(
-        eval_port_lookup("wireguard").expect("reverse wireguard").primary_output,
-        "51820/UDP · WireGuard"
-    );
-    assert_eq!(
-        eval_port_lookup("cups").expect("reverse cups").primary_output,
-        "631/TCP · CUPS IPP"
-    );
-
-    // Anti-hijack: bare commands without arguments must not intercept desktop app search.
-    assert!(try_eval_dev_tool("port").is_none());
-    assert!(try_eval_dev_tool("ports").is_none());
-    assert!(try_eval_dev_tool("aspect").is_none());
-    assert!(try_eval_dev_tool("res").is_none());
+    for bad in ["", "0", "65536", "70000", "s", "x", "\u{202E}5432", "5432\x07"] {
+        assert!(eval_port_lookup(bad).is_none(), "port bad={bad:?}");
+    }
+    assert!(eval_port_lookup(&"a".repeat(TEST_MAX_PORT_BYTES + 1)).is_none());
 }
 
 #[test]
-fn display_aspect_computes_gcd_megapixels_and_wayland_scales() {
-    let uhd = eval_display_aspect("3840x2160").expect("4k uhd");
-    assert_eq!(uhd.primary_output, "16:9 · 8.29 MP (4K UHD)");
-    assert!(uhd.subtitle.contains("1.25× 3072×1728"));
-    assert!(uhd.subtitle.contains("1.5× 2560×1440"));
-    assert!(uhd.subtitle.contains("2× 1920×1080"));
+fn display_aspect_computes_gcd_tiers_scaling_and_rejects_malformed() {
+    let cases: [AspectCase; 5] = [
+        ("3840x2160", "16:9 · 8.29 MP (4K UHD)", "1.25× 3072×1728 · 1.5× 2560×1440 · 2× 1920×1080"),
+        ("3440×1440", "43:18 · 4.95 MP (UWQHD)", "3440×1440"),
+        ("2560 X 1600", "16:10 · 4.10 MP (WQXGA)", "2× 1280×800"),
+        ("1080x1920", "9:16 · 2.07 MP", "2× 540×960"),
+        ("32768x32768", "1:1 · 1073.74 MP", "2× 16384×16384"),
+    ];
+    for (query, want_out, want_sub_part) in cases {
+        let out = eval_display_aspect(query).expect(query);
+        assert_eq!(out.primary_output, want_out, "query={query:?}");
+        assert!(out.subtitle.contains(want_sub_part), "{query}: {}", out.subtitle);
+    }
 
-    let uw = try_eval_dev_tool("res 3440×1440").expect("uwqhd");
-    assert_eq!(uw.primary_output, "43:18 · 4.95 MP (UWQHD)");
+    for bad in [
+        "",
+        "0x1080",
+        "1920x0",
+        "32769x1080",
+        "1920x32769",
+        "1920x",
+        "x1080",
+        "1920x1080x720",
+        "1920x1080px",
+        "1920x1080\u{202E}",
+        "-1920x1080",
+    ] {
+        assert!(eval_display_aspect(bad).is_none(), "aspect bad={bad:?}");
+    }
+    assert!(eval_display_aspect(&format!("1920{}x1080", " ".repeat(TEST_MAX_ASPECT_BYTES))).is_none());
+}
 
-    let wqxga = eval_display_aspect("2560 x 1600").expect("wqxga");
-    assert_eq!(wqxga.primary_output, "16:10 · 4.10 MP (WQXGA)");
+#[test]
+fn dispatcher_enforces_bare_word_anti_hijack_unicode_whitespace_and_control_rejection() {
+    for kw in BARE_KEYWORDS {
+        assert!(try_eval_dev_tool(kw).is_none(), "bare keyword hijacked: {kw:?}");
+        assert!(
+            try_eval_dev_tool(&kw.to_ascii_uppercase()).is_none(),
+            "uppercase bare keyword hijacked: {kw:?}"
+        );
+    }
 
-    assert!(eval_display_aspect("0x1080").is_none());
-    assert!(eval_display_aspect("99999x1080").is_none());
-    assert!(eval_display_aspect("1920x1080px").is_none());
+    // Unicode whitespace separator (`EM SPACE` U+2003, `NBSP` U+00A0) splits safely.
+    assert_eq!(
+        try_eval_dev_tool("port\u{2003}5432").expect("em-space split").primary_output,
+        "5432/TCP · PostgreSQL"
+    );
+    assert_eq!(
+        try_eval_dev_tool("char\u{00A0}U+202E").expect("nbsp split").primary_output,
+        "U+202E · RLO"
+    );
+    assert_eq!(
+        try_eval_dev_tool("res\u{2003}3440×1440").expect("aspect em-space").primary_output,
+        "43:18 · 4.95 MP (UWQHD)"
+    );
+
+    // Control and Bidi chars appended to structured queries never trigger bogus matches.
+    for ctrl in CONTROL_CHARS {
+        let q_port = format!("port 5432{ctrl}x");
+        assert!(try_eval_dev_tool(&q_port).is_none(), "leaked ctrl {ctrl:?}");
+        let q_sig = format!("sig 9{ctrl}x");
+        assert!(try_eval_dev_tool(&q_sig).is_none(), "leaked ctrl {ctrl:?}");
+    }
+    assert!(try_eval_dev_tool("port \u{202E}5432").is_none());
+    assert!(try_eval_dev_tool(&format!("utf8 {}", "a".repeat(MAX_DEV_INPUT_BYTES + 20))).is_none());
 }

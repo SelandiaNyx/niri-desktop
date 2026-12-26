@@ -23,7 +23,7 @@ use crate::system_ops::SystemOpsError;
 
 use super::super::polkit_install_bytes;
 
-const FPRINTD_PAM_MARKER: &str = "# niridesk-fprintd";
+const FPRINTD_PAM_MARKER_BODY: &str = "niridesk-fprintd";
 const FPRINTD_PAM_LINE: &str = "auth sufficient pam_fprintd.so # niridesk-fprintd";
 const ALLOWED_FPRINTD_PAM_SERVICES: &[&str] = &["niridesk-lock", "greetd", "polkit-1"];
 
@@ -37,13 +37,70 @@ pub struct FprintdPosture {
     pub polkit_pam_enabled: bool,
 }
 
+fn strip_pam_comment(line: &str) -> (&str, Option<&str>) {
+    match line.split_once('#') {
+        Some((code, comment)) => (code, Some(comment)),
+        None => (line, None),
+    }
+}
+
+fn is_pam_auth_line(line: &str) -> bool {
+    let (code, _) = strip_pam_comment(line);
+    code.split_whitespace()
+        .next()
+        .is_some_and(|tok| matches!(tok, "auth" | "-auth"))
+}
+
+/// Extract the exact module basename from an `auth` / `-auth` PAM directive,
+/// ignoring `#...` comments and supporting bracketed `[...]` control specs.
+fn parse_pam_auth_module(line: &str) -> Option<&str> {
+    let (code, _) = strip_pam_comment(line);
+    let rest = code.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let (pam_type, after_type) = rest.split_once(char::is_whitespace)?;
+    if !matches!(pam_type, "auth" | "-auth") {
+        return None;
+    }
+    let rest = after_type.trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    // Linux-PAM allows whitespace inside bracketed control blocks such as
+    // `auth [success=1 default=ignore] pam_fprintd.so`.
+    let after_control = if let Some(inner) = rest.strip_prefix('[') {
+        let (_, tail) = inner.split_once(']')?;
+        tail.trim_start()
+    } else {
+        let (_, tail) = rest.split_once(char::is_whitespace)?;
+        tail.trim_start()
+    };
+    let module_token = after_control.split_whitespace().next()?;
+    Some(module_token.rsplit('/').next().unwrap_or(module_token))
+}
+
+fn pam_line_has_fprintd(line: &str) -> bool {
+    parse_pam_auth_module(line) == Some("pam_fprintd.so")
+}
+
+/// Match only dedicated `# niridesk-fprintd` marker lines or `pam_fprintd.so`
+/// auth directives carrying that exact trailing marker comment, so prose
+/// comments or unrelated directives (e.g. `pam_unix.so`) are never removed.
+fn is_managed_fprintd_line(line: &str) -> bool {
+    let (code, Some(comment)) = strip_pam_comment(line) else {
+        return false;
+    };
+    if comment.trim() != FPRINTD_PAM_MARKER_BODY {
+        return false;
+    }
+    code.trim().is_empty() || pam_line_has_fprintd(line)
+}
+
 fn pam_has_fprintd(path: &Path) -> bool {
     crate::fs_safe::read_string_bounded_strict(path, 256 * 1024, false)
         .ok()
-        .is_some_and(|s| {
-            s.lines()
-                .any(|l| !l.trim_start().starts_with('#') && l.contains("pam_fprintd.so"))
-        })
+        .is_some_and(|s| s.lines().any(pam_line_has_fprintd))
 }
 
 /// Probe `fprintd` fingerprint enrollment status via `zbus` and PAM configuration files.
@@ -112,17 +169,15 @@ pub async fn probe_fprintd_posture(username: &str) -> FprintdPosture {
 pub fn patch_pam_fprintd_text(existing: &str, enable: bool) -> String {
     let mut lines: Vec<String> = existing
         .lines()
-        .filter(|l| !l.contains(FPRINTD_PAM_MARKER))
+        .filter(|l| !is_managed_fprintd_line(l))
         .map(ToOwned::to_owned)
         .collect();
     if enable {
-        let already = lines
-            .iter()
-            .any(|l| !l.trim_start().starts_with('#') && l.contains("pam_fprintd.so"));
+        let already = lines.iter().any(|l| pam_line_has_fprintd(l));
         if !already {
             let insert_at = lines
                 .iter()
-                .position(|l| l.trim_start().starts_with("auth"))
+                .position(|l| is_pam_auth_line(l))
                 .unwrap_or(lines.len());
             lines.insert(insert_at, FPRINTD_PAM_LINE.to_string());
         }

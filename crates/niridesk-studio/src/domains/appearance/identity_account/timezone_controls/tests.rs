@@ -211,7 +211,7 @@ fn safe_localized_timezone_label_localizes_known_and_sanitizes_unknown() {
     );
     assert_eq!(
         safe_localized_timezone_label("\u{202E}\r\n\t", UiLocale::EnUs),
-        "UTC"
+        localized_timezone_label("UTC", UiLocale::EnUs)
     );
 }
 
@@ -219,7 +219,10 @@ fn safe_localized_timezone_label_localizes_known_and_sanitizes_unknown() {
 fn safe_localized_timezone_label_edge_cases_and_valid_iana_shapes() {
     for empty in ["", "   ", "\r\n\t\u{00A0}", &hostile_all_controls_and_bidi("", "")] {
         for loc in LOCALES {
-            assert_eq!(safe_localized_timezone_label(empty, loc), "UTC");
+            assert_eq!(
+                safe_localized_timezone_label(empty, loc),
+                localized_timezone_label("UTC", loc)
+            );
         }
     }
 
@@ -276,11 +279,11 @@ fn format_bar_preview_tz_label_isolates_synced_vs_manual_inputs() {
         assert_eq!(synced_known, synced_expected);
         assert!(!has_forbidden_display_char(&synced_known));
 
-        // Empty/control-only sys_tz falls back to the literal unlocalized "UTC" token.
+        // Empty/control-only sys_tz falls back to the localized "UTC" label from QUICK_TIMEZONES.
         let synced_empty = format_bar_preview_tz_label(true, "\u{202E}\t", &overlong, loc);
         let synced_empty_expected = match loc {
-            UiLocale::ZhCn => "跟随系统（UTC）",
-            UiLocale::EnUs => "Synced (UTC)",
+            UiLocale::ZhCn => "跟随系统（协调世界时 (UTC)）",
+            UiLocale::EnUs => "Synced (UTC (UTC))",
         };
         assert_eq!(synced_empty, synced_empty_expected);
 
@@ -291,7 +294,7 @@ fn format_bar_preview_tz_label_isolates_synced_vs_manual_inputs() {
             safe_localized_timezone_label("Europe/London", loc)
         );
         let manual_empty = format_bar_preview_tz_label(false, &overlong, "\u{2066}\n", loc);
-        assert_eq!(manual_empty, "UTC");
+        assert_eq!(manual_empty, localized_timezone_label("UTC", loc));
         let manual_hostile = format_bar_preview_tz_label(false, "UTC", &hostile, loc);
         assert!(!has_forbidden_display_char(&manual_hostile));
         if loc == UiLocale::EnUs {
@@ -493,10 +496,11 @@ fn tz_label_formatter_is_idempotent_on_unknown_ids_and_notes_utc_fallback_behavi
         }
     }
 
-    // Empty/invisible input returns literal "UTC"; re-feeding "UTC" matches QUICK_TIMEZONES.
+    // Empty/invisible input falls back to localized "UTC" consistently and is idempotent.
     for loc in LOCALES {
         let fallback = fmt_fn("\x00\u{FEFF}", loc);
-        assert_eq!(fallback, "UTC");
-        assert_eq!(fmt_fn(&fallback, loc), localized_timezone_label("UTC", loc));
+        let utc_label = localized_timezone_label("UTC", loc);
+        assert_eq!(fallback, utc_label);
+        assert_eq!(fmt_fn(&fallback, loc), utc_label);
     }
 }

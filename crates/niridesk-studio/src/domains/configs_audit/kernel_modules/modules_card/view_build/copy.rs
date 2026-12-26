@@ -75,7 +75,9 @@ pub(super) fn format_blacklist_confirm_body(valid_name: &str, loc: UiLocale) -> 
     if loc.is_zh() {
         format!("将把模块“{safe_name}”添加到 {safe_path} 禁止开机加载并备份原有文件。是否继续？")
     } else {
-        format!("Add module {safe_name} to {safe_path} via Polkit?")
+        format!(
+            "Blacklist module {safe_name} in {safe_path} to prevent loading at boot and save a backup of the existing file via Polkit?"
+        )
     }
 }
 

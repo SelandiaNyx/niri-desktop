@@ -4,14 +4,15 @@
 //! - **Owns**:
 //!   - `mod.rs`: Thin card constructor (`build_security_card`) and initial async probe dispatch.
 //!   - `state_and_rows.rs`: `SecurityCardState`, pure helpers (`probe_screencast_rules_present`,
-//!     `firewall_row_desc_and_badge`), and security rows renderer.
+//!     `probe_polkit_agent_online`, `firewall_row_desc_and_badge`), and security rows renderer.
 //!   - `polkit_actions.rs`: Firewall toggle and keyring PAM remediation Polkit action handlers.
 //!   - `tests.rs`: Focused unit tests for screencast probe and firewall row single-language copy.
 //! - **Does NOT own**: Listening ports & rule table (`ports_card.rs`, `ports_rules_refresh/`) or
 //!   shared port/keyring formatters (`helpers.rs`).
 //! - **Safety & degradation**:
-//!   - Zero synchronous disk/subprocess I/O on the GTK main thread; initial firewall backend and
-//!     Niri screencast rule probes run inside `spawn_blocking` via `coord.spawn_scoped`.
+//!   - Zero synchronous disk/subprocess I/O on the GTK main thread; firewall backend, Niri
+//!     screencast rule content, and session Polkit daemon probes run inside background workers
+//!     via `coord.spawn_scoped`.
 //!   - Monotonic `refresh_gen` prevents stale read probes from clobbering newer mutation results;
 //!     `sec_refresh_btn` stays disabled while a Polkit mutation (`fw_busy`) is in flight.
 //!   - All privileged mutations execute through `niridesk_sys` Polkit helpers after explicit user
@@ -32,7 +33,8 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::{detect_installed_host_firewall, probe_remote_and_security};
 
 use self::state_and_rows::{
-    SecurityCardState, populate_security_rows, probe_screencast_rules_present,
+    SecurityCardState, populate_security_rows, probe_polkit_agent_online,
+    probe_screencast_rules_present,
 };
 use super::super::shared::DomainSyncHooks;
 use crate::domains::{DomainCoordinator, build_section_card, make_pill_button};
@@ -63,6 +65,7 @@ pub(in crate::domains::packages_security) fn build_security_card(
     sec_actions.append(&sec_refresh_btn);
 
     let niri_root_cfg = runtime.niri_root_config.clone();
+    let polkit_sock = runtime.socket_path.clone();
     let has_niri = initial.niri_version.is_some();
 
     let state = Rc::new(SecurityCardState {
@@ -84,28 +87,31 @@ pub(in crate::domains::packages_security) fn build_security_card(
 
     populate_security_rows(&state);
 
-    // Probe host firewall backend & Niri screencast rule markers off the GTK main thread.
+    // Probe host firewall backend, Niri screencast rule content & Polkit agent off the GTK main thread.
     {
         let init_gen = state.refresh_gen.get();
         let st_done = Rc::clone(&state);
         let niri_cfg_bg = niri_root_cfg.clone();
+        let sock_bg = polkit_sock.clone();
         coord.spawn_scoped(
             runtime,
             async move {
-                let (bk_res, sc_res) = tokio::join!(
+                let (bk_res, sc_res, pk_ok) = tokio::join!(
                     tokio::task::spawn_blocking(detect_installed_host_firewall),
                     tokio::task::spawn_blocking(move || {
                         probe_screencast_rules_present(&niri_cfg_bg, has_niri)
                     }),
+                    probe_polkit_agent_online(&sock_bg),
                 );
-                (bk_res.ok().flatten(), sc_res.ok())
+                (bk_res.ok().flatten(), sc_res.ok(), pk_ok)
             },
-            move |(bk, sc_opt)| {
+            move |(bk, sc_opt, pk_ok)| {
                 if st_done.refresh_gen.get() != init_gen {
                     return;
                 }
                 *st_done.fw_backend.borrow_mut() = bk;
                 st_done.fw_backend_loaded.set(true);
+                st_done.polkit_ok.set(pk_ok);
                 if let Some(sc) = sc_opt {
                     st_done.screencast_ok.set(sc);
                 }
@@ -117,6 +123,7 @@ pub(in crate::domains::packages_security) fn build_security_card(
     {
         let st_click = Rc::clone(&state);
         let niri_cfg = niri_root_cfg;
+        let sock = polkit_sock;
         sec_refresh_btn.connect_clicked(move |btn| {
             if st_click.fw_busy.get() {
                 return;
@@ -127,19 +134,21 @@ pub(in crate::domains::packages_security) fn build_security_card(
 
             let st_done = Rc::clone(&st_click);
             let niri_cfg_bg = niri_cfg.clone();
+            let sock_bg = sock.clone();
             st_click.coord.spawn_scoped(
                 &st_click.runtime,
                 async move {
-                    let (rs, bk_res, sc_res) = tokio::join!(
+                    let (rs, bk_res, sc_res, pk_ok) = tokio::join!(
                         probe_remote_and_security(),
                         tokio::task::spawn_blocking(detect_installed_host_firewall),
                         tokio::task::spawn_blocking(move || {
                             probe_screencast_rules_present(&niri_cfg_bg, has_niri)
                         }),
+                        probe_polkit_agent_online(&sock_bg),
                     );
-                    (rs, bk_res.ok().flatten(), sc_res.ok())
+                    (rs, bk_res.ok().flatten(), sc_res.ok(), pk_ok)
                 },
-                move |(rs, bk, sc_opt)| {
+                move |(rs, bk, sc_opt, pk_ok)| {
                     if st_done.refresh_gen.get() != next_gen {
                         return;
                     }
@@ -149,6 +158,7 @@ pub(in crate::domains::packages_security) fn build_security_card(
                     *st_done.remote_sec.borrow_mut() = rs;
                     *st_done.fw_backend.borrow_mut() = bk;
                     st_done.fw_backend_loaded.set(true);
+                    st_done.polkit_ok.set(pk_ok);
                     if let Some(sc) = sc_opt {
                         st_done.screencast_ok.set(sc);
                     }

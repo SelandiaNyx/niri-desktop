@@ -9,10 +9,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use niridesk_design::{UiLocale as DesignLocale, tr, validate_single_language_copy};
-use niridesk_ipc::UiLocale;
+use niridesk_ipc::{
+    DaemonResponse, UiLocale, bind_unix_listener, spawn_ipc_server_with_shutdown,
+};
 use niridesk_sys::{HostFirewallBackend, KeyringAuditReport, KeyringPamStatus, KeyringUnlockState};
 
-use super::state_and_rows::{firewall_row_desc_and_badge, probe_screencast_rules_present};
+use super::state_and_rows::{
+    firewall_row_desc_and_badge, probe_polkit_agent_online, probe_screencast_rules_present,
+};
 use crate::domains::packages_security::firewall_ports::helpers::format_keyring_security_summary;
 
 type FirewallRowExpectation = (bool, Option<HostFirewallBackend>, bool, bool);
@@ -73,35 +77,74 @@ fn to_design_locale(loc: UiLocale) -> DesignLocale {
 }
 
 #[test]
-fn probe_screencast_rules_present_checks_kdl_markers_and_niri_presence() {
+fn probe_screencast_rules_present_checks_kdl_content_and_niri_presence() {
     let tmp = TempDirGuard::new("markers");
     let base = tmp.path();
     fs::create_dir_all(base.join("conf")).expect("create conf dir");
+    fs::create_dir_all(base.join("theme")).expect("create theme dir");
     let root_cfg = base.join("config.kdl");
+    let layer_rules = base.join("conf/layer-rules.kdl");
+    let theme_kdl = base.join("theme/theme.kdl");
 
     // Missing marker files -> false even when Niri is present.
     assert!(!probe_screencast_rules_present(&root_cfg, true));
     assert!(!probe_screencast_rules_present(&root_cfg, false));
 
-    // Only layer-rules.kdl present -> true only when Niri is present.
-    fs::write(base.join("conf/layer-rules.kdl"), "// layer rules\n").expect("write layer-rules");
+    // Empty marker files must NOT report Protected.
+    fs::write(&layer_rules, "").expect("write empty layer-rules");
+    fs::write(&theme_kdl, "   \n\t\n").expect("write whitespace theme");
+    assert!(!probe_screencast_rules_present(&root_cfg, true));
+    assert!(!probe_screencast_rules_present(&root_cfg, false));
+
+    // Non-matching KDL content must NOT report Protected.
+    fs::write(&layer_rules, "layer-rule {\n    place-within-backdrop true\n}\n")
+        .expect("write non-matching layer-rules");
+    assert!(!probe_screencast_rules_present(&root_cfg, true));
+
+    // Line-commented-only `// block-out-from` must NOT report Protected.
+    fs::write(&layer_rules, "// block-out-from \"screencast\"\n").expect("write line comment");
+    assert!(!probe_screencast_rules_present(&root_cfg, true));
+
+    // Block-commented and nested block-commented occurrences must NOT report Protected.
+    fs::write(
+        &layer_rules,
+        "/* outer /* inner */ block-out-from \"screencast\" */\n/* unclosed block-out-from",
+    )
+    .expect("write block comment");
+    assert!(!probe_screencast_rules_present(&root_cfg, true));
+
+    // Quoted string literal or prefixed/suffixed identifier must NOT report Protected.
+    fs::write(
+        &layer_rules,
+        "layer-rule {\n    match namespace=\"block-out-from\"\n    my-block-out-from true\n    block-out-from-disabled true\n}\n",
+    )
+    .expect("write quoted/partial tokens");
+    assert!(!probe_screencast_rules_present(&root_cfg, true));
+
+    // Valid non-comment `block-out-from` in layer-rules.kdl -> true only when Niri is present.
+    fs::write(
+        &layer_rules,
+        "layer-rule {\n    match namespace=\"foo//bar\"\n    block-out-from \"screencast\"\n}\n",
+    )
+    .expect("write valid layer-rules");
     assert!(probe_screencast_rules_present(&root_cfg, true));
     assert!(!probe_screencast_rules_present(&root_cfg, false));
 
-    // Both marker files present -> true only when Niri is present.
-    fs::create_dir_all(base.join("theme")).expect("create theme dir");
-    fs::write(base.join("theme/theme.kdl"), "// theme\n").expect("write theme");
+    // Commented layer-rules.kdl + valid theme/theme.kdl -> true only when Niri is present.
+    fs::write(&layer_rules, "// block-out-from \"screencast\"\n").expect("comment layer-rules");
+    fs::write(&theme_kdl, "layer-rule { block-out-from/*c*/\"screencast\" }\n")
+        .expect("write valid theme");
     assert!(probe_screencast_rules_present(&root_cfg, true));
     assert!(!probe_screencast_rules_present(&root_cfg, false));
 
-    // Swap to theme/theme.kdl only -> still true when Niri is present.
-    fs::remove_file(base.join("conf/layer-rules.kdl")).expect("rm layer-rules");
+    // Remove layer-rules.kdl, keeping valid theme/theme.kdl -> still true when Niri is present.
+    fs::remove_file(&layer_rules).expect("rm layer-rules");
     assert!(probe_screencast_rules_present(&root_cfg, true));
     assert!(!probe_screencast_rules_present(&root_cfg, false));
 }
 
 #[test]
-fn probe_screencast_rules_present_rejects_directories_parentless_and_handles_special_chars() {
+fn probe_screencast_rules_present_rejects_dirs_oversized_invalid_utf8_and_handles_special_chars() {
     assert!(!probe_screencast_rules_present(Path::new(""), true));
     assert!(!probe_screencast_rules_present(Path::new(""), false));
     assert!(!probe_screencast_rules_present(Path::new("/"), true));
@@ -112,45 +155,114 @@ fn probe_screencast_rules_present_rejects_directories_parentless_and_handles_spe
     fs::create_dir_all(base.join("theme/theme.kdl")).expect("create dir named theme");
     let root_cfg = base.join("config.kdl");
 
-    // Directories with marker names must not satisfy `.is_file()`.
+    // Directories with marker names must not pass.
     assert!(!probe_screencast_rules_present(&root_cfg, true));
     assert!(!probe_screencast_rules_present(&root_cfg, false));
 
-    // Replacing one directory with a real file satisfies the probe even with special chars in path.
+    // Valid regular file satisfies the probe even with special chars in path.
     fs::remove_dir(base.join("conf/layer-rules.kdl")).expect("rm marker dir");
-    fs::write(base.join("conf/layer-rules.kdl"), "// rules\n").expect("write marker file");
+    let layer_rules = base.join("conf/layer-rules.kdl");
+    fs::write(&layer_rules, "layer-rule {\n    block-out-from \"screencast\"\n}\n")
+        .expect("write valid marker file");
     assert!(probe_screencast_rules_present(&root_cfg, true));
     assert!(!probe_screencast_rules_present(&root_cfg, false));
+
+    // Oversized file (> 512 KiB) must be ignored cleanly even if it contains `block-out-from`.
+    let mut oversized = "block-out-from \"screencast\"\n".to_string();
+    oversized.push_str(&" ".repeat(512 * 1024));
+    fs::write(&layer_rules, oversized).expect("write oversized file");
+    assert!(!probe_screencast_rules_present(&root_cfg, true));
+
+    // Invalid UTF-8 bytes must be ignored cleanly without panicking.
+    fs::write(&layer_rules, b"block-out-from \"screencast\"\xff\xfe").expect("write invalid utf8");
+    assert!(!probe_screencast_rules_present(&root_cfg, true));
 }
 
 #[cfg(unix)]
 #[test]
-fn probe_screencast_rules_present_handles_symlinks_and_empty_marker_files() {
-    use std::os::unix::fs::symlink;
+fn probe_screencast_rules_present_rejects_symlinks_and_unreadable_files() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     let tmp = TempDirGuard::new("symlinks");
     let base = tmp.path();
     fs::create_dir_all(base.join("conf")).expect("create conf dir");
     fs::create_dir_all(base.join("theme")).expect("create theme dir");
     let root_cfg = base.join("config.kdl");
+    let layer_rules = base.join("conf/layer-rules.kdl");
+    let theme_kdl = base.join("theme/theme.kdl");
 
-    // Broken symlink is not a file.
-    symlink(base.join("does-not-exist.kdl"), base.join("conf/layer-rules.kdl"))
-        .expect("create broken symlink");
+    // Broken symlink is rejected.
+    symlink(base.join("does-not-exist.kdl"), &layer_rules).expect("create broken symlink");
     assert!(!probe_screencast_rules_present(&root_cfg, true));
 
-    // Symlink pointing to a regular file follows through `.is_file()`.
+    // Live symlink pointing to a file with valid `block-out-from` must still be rejected (O_NOFOLLOW).
     let real_target = base.join("target.kdl");
-    fs::write(&real_target, "// real\n").expect("write target");
-    fs::remove_file(base.join("conf/layer-rules.kdl")).expect("rm broken symlink");
-    symlink(&real_target, base.join("conf/layer-rules.kdl")).expect("create live symlink");
-    assert!(probe_screencast_rules_present(&root_cfg, true));
-    assert!(!probe_screencast_rules_present(&root_cfg, false));
+    fs::write(&real_target, "layer-rule {\n    block-out-from \"screencast\"\n}\n")
+        .expect("write target");
+    fs::remove_file(&layer_rules).expect("rm broken symlink");
+    symlink(&real_target, &layer_rules).expect("create live symlink");
+    assert!(!probe_screencast_rules_present(&root_cfg, true));
 
-    // Empty marker file still returns true (documents marker-existence-only fidelity limit).
-    fs::remove_file(base.join("conf/layer-rules.kdl")).expect("rm live symlink");
-    fs::write(base.join("theme/theme.kdl"), "").expect("write empty theme marker");
+    // Fault isolation: a symlinked layer-rules.kdl does not prevent a valid regular theme.kdl.
+    fs::write(&theme_kdl, "layer-rule {\n    block-out-from \"screencast\"\n}\n")
+        .expect("write valid theme");
     assert!(probe_screencast_rules_present(&root_cfg, true));
+    fs::remove_file(&theme_kdl).expect("rm valid theme");
+    fs::remove_file(&layer_rules).expect("rm live symlink");
+
+    // Unreadable file must be ignored cleanly (skip assertion if running with root privileges).
+    fs::write(&layer_rules, "layer-rule {\n    block-out-from \"screencast\"\n}\n")
+        .expect("write regular layer-rules");
+    fs::set_permissions(&layer_rules, fs::Permissions::from_mode(0o000))
+        .expect("chmod 000 layer-rules");
+    if fs::read(&layer_rules).is_err() {
+        assert!(!probe_screencast_rules_present(&root_cfg, true));
+    }
+    // Restore permissions so TempDirGuard cleans up cleanly.
+    fs::set_permissions(&layer_rules, fs::Permissions::from_mode(0o600))
+        .expect("restore perms");
+}
+
+#[test]
+fn probe_polkit_agent_online_tracks_daemon_ping_response() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build test tokio runtime");
+
+    let tmp = TempDirGuard::new("polkit_ipc");
+    let missing_sock = tmp.path().join("missing.sock");
+    assert!(!rt.block_on(probe_polkit_agent_online(&missing_sock)));
+
+    // Live isolated IPC server responding with Pong -> true; after shutdown -> false.
+    let pong_sock = tmp.path().join("pong.sock");
+    let (ok_online, ok_after_stop) = rt.block_on(async {
+        let listener = bind_unix_listener(&pong_sock).await.expect("bind pong listener");
+        let (tx, _rx) = tokio::sync::broadcast::channel(4);
+        let handle = spawn_ipc_server_with_shutdown(listener, Some(&pong_sock), tx, |_req| async {
+            DaemonResponse::Pong { pid: 4242, protocol_version: 1, timestamp_ns: 0 }
+        });
+        let online = probe_polkit_agent_online(&pong_sock).await;
+        handle.shutdown().await;
+        let offline = probe_polkit_agent_online(&pong_sock).await;
+        (online, offline)
+    });
+    assert!(ok_online);
+    assert!(!ok_after_stop);
+
+    // Non-Pong response must NOT report Polkit agent online.
+    let ack_sock = tmp.path().join("ack.sock");
+    let ack_online = rt.block_on(async {
+        let listener = bind_unix_listener(&ack_sock).await.expect("bind ack listener");
+        let (tx, _rx) = tokio::sync::broadcast::channel(4);
+        let handle = spawn_ipc_server_with_shutdown(listener, Some(&ack_sock), tx, |_req| async {
+            DaemonResponse::Ack { message: "not pong".to_string() }
+        });
+        let online = probe_polkit_agent_online(&ack_sock).await;
+        handle.shutdown().await;
+        online
+    });
+    assert!(!ack_online);
 }
 
 #[test]

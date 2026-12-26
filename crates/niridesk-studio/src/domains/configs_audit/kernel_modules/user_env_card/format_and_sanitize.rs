@@ -13,6 +13,7 @@
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::UserEnvPreset;
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
 /// Maximum displayed character count (including trailing `'…'`) for drop-in paths.
 pub(super) const USER_ENV_PATH_MAX_CHARS: usize = 256;
@@ -33,10 +34,16 @@ pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_user_e
 
 /// Heuristic detector for environment variable names likely holding credentials or tokens.
 ///
+/// Strips the canonical 17 Unicode Bidi/invisible format characters before trimming and matching
+/// so visually spoofed names (e.g. `"\u{202E}TOKEN"` or `"TOKEN\u{200B}"`) cannot bypass masking.
 /// Intentionally avoids broad substrings like `KEY` or `PWD` so ordinary desktop variables
 /// (`KEYMAP`, `HOTKEY`, `PWD`, `SSH_AUTH_SOCK`, `GTK_THEME`) remain readable in clear text.
 pub(super) fn is_sensitive_env_key(key: &str) -> bool {
-    let upper = key.trim().to_ascii_uppercase();
+    let stripped: String = key
+        .chars()
+        .filter(|&ch| !is_bidi_or_invisible_format(ch))
+        .collect();
+    let upper = stripped.trim().to_ascii_uppercase();
     if upper.is_empty() {
         return false;
     }

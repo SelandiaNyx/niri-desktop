@@ -203,6 +203,15 @@ fn confirm_bodies_include_sanitized_module_name_and_target_paths() {
         assert!(bl.contains("pcspkr"));
         assert!(!bl.contains('\u{2066}'));
         assert!(bl.contains(MODPROBE_BLACKLIST_STUDIO_PATH));
+        if loc.is_zh() {
+            assert!(bl.contains("禁止开机加载"));
+            assert!(bl.contains("备份"));
+        } else {
+            let bl_lower = bl.to_ascii_lowercase();
+            assert!(bl_lower.contains("blacklist"), "missing blacklist: {bl}");
+            assert!(bl_lower.contains("backup"), "missing backup: {bl}");
+            assert!(bl_lower.contains("boot"), "missing boot: {bl}");
+        }
     }
 }
 

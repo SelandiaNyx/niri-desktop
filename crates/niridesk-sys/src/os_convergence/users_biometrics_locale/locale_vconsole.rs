@@ -28,7 +28,20 @@ pub struct SystemLocaleConsole {
     pub console_font: String,
 }
 
+fn strip_matching_quotes(s: &str) -> &str {
+    if let Some(inner) = s.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        inner
+    } else if let Some(inner) = s.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+        inner
+    } else {
+        s
+    }
+}
+
+/// Parse a key using last-wins semantics (matching systemd/shell env files)
+/// and strip one pair of matching surrounding single or double quotes.
 fn parse_kv_value(raw: &str, key: &str) -> String {
+    let mut result = String::new();
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('#') {
@@ -37,10 +50,10 @@ fn parse_kv_value(raw: &str, key: &str) -> String {
         if let Some((k, v)) = trimmed.split_once('=')
             && k.trim() == key
         {
-            return sanitize_label_text(v.trim().trim_matches('"'), 64);
+            result = sanitize_label_text(strip_matching_quotes(v.trim()), 64);
         }
     }
-    String::new()
+    result
 }
 
 /// Read `/etc/locale.conf` and `/etc/vconsole.conf` from `etc_dir`.
@@ -96,6 +109,9 @@ fn validate_kv_token(val: &str, label: &str) -> Result<(), SystemOpsError> {
 }
 
 /// Losslessly patch `KEY=VALUE` pairs while preserving comments and unknown keys.
+///
+/// Duplicate keys in `updates` are resolved deterministically with last-wins
+/// semantics after validating every entry, preventing duplicate EOF appends.
 pub fn render_kv_conf_lossless(
     existing: &str,
     updates: &[(&str, &str)],
@@ -104,7 +120,15 @@ pub fn render_kv_conf_lossless(
         validate_kv_key(k)?;
         validate_kv_token(v, k)?;
     }
-    let mut seen = vec![false; updates.len()];
+    let mut effective: Vec<(&str, &str)> = Vec::with_capacity(updates.len());
+    for &(k, v) in updates {
+        if let Some(entry) = effective.iter_mut().find(|(ek, _)| *ek == k) {
+            entry.1 = v;
+        } else {
+            effective.push((k, v));
+        }
+    }
+    let mut seen = vec![false; effective.len()];
     let mut out_lines = Vec::new();
     for line in existing.lines() {
         let trimmed = line.trim();
@@ -113,20 +137,21 @@ pub fn render_kv_conf_lossless(
             && let Some((k, _)) = trimmed.split_once('=')
         {
             let kt = k.trim();
-            for (i, (uk, uv)) in updates.iter().enumerate() {
-                if kt == *uk {
-                    out_lines.push(format!("{uk}={uv}"));
-                    seen[i] = true;
-                    replaced = true;
-                    break;
-                }
+            if let Some((i, (uk, uv))) = effective
+                .iter()
+                .enumerate()
+                .find(|(_, (uk, _))| *uk == kt)
+            {
+                out_lines.push(format!("{uk}={uv}"));
+                seen[i] = true;
+                replaced = true;
             }
         }
         if !replaced {
             out_lines.push(line.to_string());
         }
     }
-    for (i, (uk, uv)) in updates.iter().enumerate() {
+    for (i, (uk, uv)) in effective.iter().enumerate() {
         if !seen[i] {
             out_lines.push(format!("{uk}={uv}"));
         }

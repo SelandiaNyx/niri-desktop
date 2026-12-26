@@ -181,11 +181,25 @@ pub(super) fn apply_telemetry_snapshot(
         }
         w.gpu_spark.queue_draw();
     } else {
+        // Reset every GPU readout and clear history so a disappeared/unplugged GPU never leaves
+        // stale metrics or an old sparkline behind. Matches `mod.rs` initial no-GPU defaults.
+        w.gpu_name_lbl
+            .set_text(tr(loc, "显卡设备", "Graphics Processor"));
+        gpu_hist.borrow_mut().clear();
+        w.gpu_big_lbl.set_text("—");
+        w.vram_title
+            .set_text(tr(loc, "显存 / 共享内存：", "GPU Memory:"));
+        w.vram_val_lbl.set_text("—");
+        w.vram_bar.set_fraction(0.0);
+        w.gpu_clock_badge.set_text("—");
+        w.gpu_watts_badge.set_text("—");
+        w.gpu_temps_badge.set_text("—");
         set_badge_state(
             &w.gpu_fan_badge,
             BadgeKind::Warn,
             tr(loc, "未检测到显卡", "No GPU"),
         );
+        w.gpu_spark.queue_draw();
     }
 
     let (ram_frac, ram_text) = format_ram_ratio(

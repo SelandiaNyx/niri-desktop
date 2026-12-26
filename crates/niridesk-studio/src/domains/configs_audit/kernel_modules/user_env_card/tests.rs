@@ -154,10 +154,42 @@ fn is_sensitive_env_key_matches_segments_compounds_and_preserves_ordinary_keys()
         );
     }
 
-    // Current heuristic does not strip non-ASCII/Bidi chars or split attached digits/prefixes:
-    // `validate_posix_env_key` rejects Bidi/non-ASCII keys on persistence, though callers passing
-    // unsanitized keys directly to `format_env_value_display` would bypass segment matching.
-    for unmasked_edge in ["\u{202E}TOKEN", "TOKEN\u{200B}", "USER_TOKEN2", "MYAPIKEY"] {
+    // Canonical 17 Bidi/invisible format chars must be stripped before matching so they cannot
+    // bypass secret masking when prepended, appended, or embedded inside a secret key name.
+    for ch in ALL_17_BIDI {
+        let cases = [
+            format!("{ch}TOKEN"),
+            format!("TOKEN{ch}"),
+            format!("TO{ch}KEN"),
+            format!("API{ch}_KEY"),
+            format!("{ch}  github_token  {ch}"),
+        ];
+        for bidi_secret in cases {
+            assert!(
+                is_sensitive_env_key(&bidi_secret),
+                "{bidi_secret:?} must mask after stripping {ch:?}"
+            );
+            assert_eq!(
+                format_env_value_display(&bidi_secret, "s3cr3t", 64),
+                SENSITIVE_VALUE_MASK
+            );
+        }
+        assert!(
+            !is_sensitive_env_key(&format!("{ch}EDITOR")),
+            "ordinary key wrapped in {ch:?} must stay visible"
+        );
+    }
+
+    // Keys longer than `USER_ENV_KEY_MAX_CHARS` still mask on raw suffix before any truncation.
+    let long_secret_key = format!("{}_TOKEN", "A".repeat(USER_ENV_KEY_MAX_CHARS + 16));
+    assert!(is_sensitive_env_key(&long_secret_key));
+    assert_eq!(
+        format_env_value_display(&long_secret_key, "s3cr3t", 64),
+        SENSITIVE_VALUE_MASK
+    );
+
+    // Heuristic intentionally does not split attached digits or prefixes without underscores.
+    for unmasked_edge in ["USER_TOKEN2", "MYAPIKEY"] {
         assert!(!is_sensitive_env_key(unmasked_edge));
     }
 }

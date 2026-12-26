@@ -4,7 +4,10 @@
 //! - **Owns**:
 //!   - `SecurityCardState`: Weak widget handles (`sec_body`, `refresh_btn`), monotonic `refresh_gen`
 //!     guard, `fw_busy` lock flag, and domain references.
-//!   - `probe_screencast_rules_present`: Filesystem marker check (always called in `spawn_blocking`).
+//!   - `probe_screencast_rules_present`: Bounded, symlink-safe KDL content check (always called in
+//!     `spawn_blocking`).
+//!   - `probe_polkit_agent_online`: Bounded async session-daemon ping probe for the embedded Polkit
+//!     agent (never called synchronously on the GTK main thread).
 //!   - `firewall_row_desc_and_badge`: Pure single-language copy helper for the firewall row.
 //!   - `populate_security_rows`: Renders the 4 security status rows and attaches Polkit actions.
 //! - **Does NOT own**: Polkit confirmation dialogs or async mutation execution (`polkit_actions.rs`).
@@ -14,11 +17,12 @@
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gtk4::glib;
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_ipc::UiLocale;
+use niridesk_ipc::{DaemonRequest, DaemonResponse, IpcClient, UiLocale};
 use niridesk_sys::{HostFirewallBackend, RemoteSecurityReport};
 
 use super::polkit_actions::{append_firewall_toggle_button, append_keyring_pam_button};
@@ -58,13 +62,138 @@ impl SecurityCardState {
     }
 }
 
-/// Checks whether a running Niri setup has screencast block-out layer rule markers present.
+const MAX_SCREENCAST_KDL_BYTES: usize = 512 * 1024;
+const POLKIT_PING_TIMEOUT: Duration = Duration::from_millis(250);
+const BLOCK_OUT_FROM_TOKEN: &[u8] = b"block-out-from";
+
+#[inline]
+fn is_kdl_token_boundary(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'{' | b'}' | b';')
+}
+
+/// Scans valid UTF-8 KDL text for a standalone `block-out-from` token outside `//` line comments,
+/// nested `/* ... */` block comments, and double-quoted string literals.
+fn kdl_has_block_out_from(content: &str) -> bool {
+    let bytes = content.as_bytes();
+    let mut i = 0usize;
+    let mut in_line_comment = false;
+    let mut block_comment_depth = 0usize;
+    let mut in_string = false;
+    let mut prev_was_boundary = true;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+                prev_was_boundary = true;
+            }
+            i += 1;
+            continue;
+        }
+        if block_comment_depth > 0 {
+            if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                block_comment_depth = block_comment_depth.saturating_add(1);
+                i += 2;
+            } else if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                block_comment_depth -= 1;
+                if block_comment_depth == 0 {
+                    prev_was_boundary = true;
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_string {
+            if b == b'\\' {
+                // Skip escaped character (bounded by loop guard).
+                i = i.saturating_add(2);
+            } else {
+                if b == b'"' {
+                    in_string = false;
+                    prev_was_boundary = false;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            in_line_comment = true;
+            prev_was_boundary = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            block_comment_depth = 1;
+            prev_was_boundary = true;
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            prev_was_boundary = false;
+            i += 1;
+            continue;
+        }
+
+        if prev_was_boundary && bytes[i..].starts_with(BLOCK_OUT_FROM_TOKEN) {
+            let end = i + BLOCK_OUT_FROM_TOKEN.len();
+            let after_ok = match bytes.get(end) {
+                None => true,
+                Some(&next) if is_kdl_token_boundary(next) => true,
+                Some(b'/') => matches!(bytes.get(end + 1), Some(b'/' | b'*')),
+                _ => false,
+            };
+            if after_ok {
+                return true;
+            }
+        }
+
+        prev_was_boundary = is_kdl_token_boundary(b);
+        i += 1;
+    }
+    false
+}
+
+fn file_has_screencast_block_out(path: &Path) -> bool {
+    let Ok(content) =
+        niridesk_sys::fs_safe::read_string_bounded_strict(path, MAX_SCREENCAST_KDL_BYTES, true)
+    else {
+        return false;
+    };
+    kdl_has_block_out_from(&content)
+}
+
+/// Checks whether a running Niri setup contains non-comment `block-out-from` rules inside
+/// `conf/layer-rules.kdl` or `theme/theme.kdl` using bounded, symlink-safe reads.
 /// Always invoke via `tokio::task::spawn_blocking`, never on the GTK main thread.
 pub(super) fn probe_screencast_rules_present(niri_root_config: &Path, has_niri: bool) -> bool {
-    has_niri
-        && niri_root_config.parent().is_some_and(|dir| {
-            dir.join("theme/theme.kdl").is_file() || dir.join("conf/layer-rules.kdl").is_file()
-        })
+    if !has_niri {
+        return false;
+    }
+    let Some(dir) = niri_root_config.parent() else {
+        return false;
+    };
+    [dir.join("conf/layer-rules.kdl"), dir.join("theme/theme.kdl")]
+        .iter()
+        .any(|path| file_has_screencast_block_out(path))
+}
+
+/// Probes whether the NiriDesk shell daemon (hosting the embedded Polkit agent) responds to
+/// `DaemonRequest::Ping` over the session IPC socket within a short timeout.
+pub(super) async fn probe_polkit_agent_online(socket_path: &Path) -> bool {
+    matches!(
+        IpcClient::send_oneshot_with_timeout(
+            socket_path,
+            DaemonRequest::Ping,
+            POLKIT_PING_TIMEOUT,
+        )
+        .await,
+        Ok(DaemonResponse::Pong { .. })
+    )
 }
 
 /// Computes the pure single-language description, badge text, and `ok` flag for the firewall row.

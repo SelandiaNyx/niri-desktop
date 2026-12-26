@@ -1,79 +1,335 @@
-//! Unit tests for Domain 4 sub-tab `"ocr-colors"` copy purity and display-text sanitization.
+//! Pure-Rust unit tests for Domain 4 sub-tab `"ocr-colors"` copy purity, layout/cap invariants,
+//! and untrusted display-text sanitization.
 //!
 //! - **What this file owns**:
-//!   - Single-language copy checks for OCR engine badges, swatch counters, and cancel errors.
-//!   - Regression tests proving [`sanitize_ocr_display_text`] and [`format_pick_color_error`]
-//!     strip control characters and Unicode Bidi controls, collapse whitespace, and cap length.
-//! - **Does NOT own**: Live GTK/Wayland/IPC integration tests.
+//!   - Compile-time (`const _: ()`) bounds checks on error/HEX/RGB caps and swatch grid geometry.
+//!   - Single-language copy checks across all 8 OCR engine badge states, engine tooltips, swatch
+//!     counter badges, and picker cancel errors.
+//!   - Exhaustive edge-case tests proving [`sanitize_ocr_display_text`], [`format_ocr_error`], and
+//!     [`format_pick_color_error`] strip all 17 canonical Bidi/invisible format characters and all
+//!     65 C0/DEL/C1 controls, collapse Unicode whitespace before control filtering, and truncate
+//!     CJK/emoji/oversized inputs cleanly by Unicode scalar value.
+//! - **Does NOT own**: Live GTK/Wayland/IPC integration tests or production code changes.
+//! - **Isolation**: Zero GTK display requirement, zero filesystem I/O, zero `env::set_var`.
 
 use niridesk_ipc::UiLocale;
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
 use super::copy_and_sanitize::{
-    MAX_ERROR_CHARS, PickColorErr, format_ocr_engine_badge, format_pick_color_error,
-    format_swatch_count_badge, sanitize_ocr_display_text,
+    MAX_ERROR_CHARS, MAX_HEX_CHARS, MAX_RGB_CSS_CHARS, PickColorErr, format_ocr_engine_badge,
+    format_ocr_error, format_pick_color_error, format_swatch_count_badge, ocr_engine_tooltip,
+    sanitize_ocr_display_text,
+};
+use super::swatch_detail::{
+    OCR_COLUMN_MIN_WIDTH, OCR_TEXT_MIN_HEIGHT, SWATCH_CHIP_PX, SWATCH_GRID_MAX_COLS,
+    SWATCH_GRID_MIN_COLS, SWATCH_WELL_PX,
+};
+use crate::domains::BadgeKind;
+
+type DesignLocale = niridesk_design::UiLocale;
+type BadgeMatrixRow = (bool, bool, bool, BadgeKind, &'static str, &'static str);
+type SanitizeCase = (&'static str, usize, &'static str);
+
+const SWATCH_RING_CAPACITY: usize = 24;
+
+/// Canonical 17 Unicode Bidi override/isolate/mark and invisible format code points.
+const ALL_17_BIDI_CHARS: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+const _: () = {
+    assert!(MAX_HEX_CHARS >= 9); // fits `#RRGGBBAA`
+    assert!(MAX_RGB_CSS_CHARS >= 22); // fits `rgba(255,255,255,1.0)`
+    assert!(MAX_ERROR_CHARS >= MAX_RGB_CSS_CHARS);
+    assert!(MAX_ERROR_CHARS == 240);
+    assert!(SWATCH_CHIP_PX > 0 && SWATCH_CHIP_PX < SWATCH_WELL_PX);
+    assert!(SWATCH_GRID_MIN_COLS > 0 && SWATCH_GRID_MIN_COLS < SWATCH_GRID_MAX_COLS);
+    assert!((SWATCH_RING_CAPACITY as u32).is_multiple_of(SWATCH_GRID_MIN_COLS));
+    assert!((SWATCH_RING_CAPACITY as u32).is_multiple_of(SWATCH_GRID_MAX_COLS));
+    assert!(OCR_COLUMN_MIN_WIDTH >= 300);
+    assert!(OCR_TEXT_MIN_HEIGHT >= 120);
+    assert!(ALL_17_BIDI_CHARS.len() == 17);
 };
 
+fn to_design_locale(loc: UiLocale) -> DesignLocale {
+    match loc {
+        UiLocale::ZhCn => DesignLocale::ZhCn,
+        UiLocale::EnUs => DesignLocale::EnUs,
+    }
+}
+
 #[test]
-fn ocr_and_swatch_badges_obey_single_language_copy() {
-    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
-        let d_loc = match loc {
-            UiLocale::ZhCn => niridesk_design::UiLocale::ZhCn,
-            UiLocale::EnUs => niridesk_design::UiLocale::EnUs,
-        };
-        for (native, tess, chi) in [
-            (true, true, true),
-            (true, true, false),
-            (true, false, false),
-            (false, true, true),
-            (false, true, false),
-            (false, false, false),
-        ] {
-            let (_kind, txt) = format_ocr_engine_badge(native, tess, chi, loc);
-            assert_eq!(
-                niridesk_design::validate_single_language_copy(d_loc, txt),
-                Ok(())
-            );
-        }
-        for n in [0, 5, 24] {
-            let stxt = format_swatch_count_badge(n, loc);
-            assert_eq!(
-                niridesk_design::validate_single_language_copy(d_loc, &stxt),
-                Ok(())
-            );
-        }
-        let cancelled = format_pick_color_error(&PickColorErr::Cancelled, loc);
+fn const_invariants_and_canonical_bidi_table_match_predicate() {
+    const {
+        assert!(MAX_HEX_CHARS == 32);
+        assert!(MAX_RGB_CSS_CHARS == 64);
+        assert!(SWATCH_WELL_PX == 32);
+        assert!(SWATCH_CHIP_PX == 18);
+        assert!(SWATCH_GRID_MIN_COLS == 6);
+        assert!(SWATCH_GRID_MAX_COLS == 12);
+    }
+
+    for pair in ALL_17_BIDI_CHARS.windows(2) {
+        assert!(pair[0] < pair[1], "bidi table must be strictly sorted");
+    }
+    for ch in ALL_17_BIDI_CHARS {
+        assert!(
+            is_bidi_or_invisible_format(ch),
+            "canonical bidi char missing from predicate: {ch:?}"
+        );
+    }
+}
+
+#[test]
+fn ocr_engine_badge_matrix_covers_all_eight_states_and_locale_purity() {
+    const MATRIX: [BadgeMatrixRow; 8] = [
+        (
+            true,
+            true,
+            true,
+            BadgeKind::Ok,
+            "原生中英双语就绪",
+            "Native ZH+EN Ready",
+        ),
+        (
+            true,
+            false,
+            true,
+            BadgeKind::Ok,
+            "原生中英双语就绪",
+            "Native ZH+EN Ready",
+        ),
+        (
+            true,
+            true,
+            false,
+            BadgeKind::Ok,
+            "原生英文识字就绪",
+            "Native EN Ready",
+        ),
+        (
+            true,
+            false,
+            false,
+            BadgeKind::Ok,
+            "niridesk-capture OCR 就绪",
+            "niridesk-capture OCR Ready",
+        ),
+        (
+            false,
+            true,
+            true,
+            BadgeKind::Ok,
+            "中英双语包已就绪",
+            "Chinese + English Ready",
+        ),
+        (
+            false,
+            false,
+            true,
+            BadgeKind::Ok,
+            "中英双语包已就绪",
+            "Chinese + English Ready",
+        ),
+        (
+            false,
+            true,
+            false,
+            BadgeKind::Accent,
+            "英文识别包已就绪",
+            "English Pack Ready",
+        ),
+        (
+            false,
+            false,
+            false,
+            BadgeKind::Warn,
+            "未安装 OCR 语言包",
+            "OCR Language Pack Missing",
+        ),
+    ];
+
+    for (native, tess, chi, want_kind, want_zh, want_en) in MATRIX {
+        let (zh_kind, zh_txt) = format_ocr_engine_badge(native, tess, chi, UiLocale::ZhCn);
+        assert_eq!(zh_kind, want_kind);
+        assert_eq!(zh_txt, want_zh);
         assert_eq!(
-            niridesk_design::validate_single_language_copy(d_loc, &cancelled),
+            niridesk_design::validate_single_language_copy(DesignLocale::ZhCn, zh_txt),
+            Ok(())
+        );
+
+        let (en_kind, en_txt) = format_ocr_engine_badge(native, tess, chi, UiLocale::EnUs);
+        assert_eq!(en_kind, want_kind);
+        assert_eq!(en_txt, want_en);
+        assert_eq!(
+            niridesk_design::validate_single_language_copy(DesignLocale::EnUs, en_txt),
             Ok(())
         );
     }
 }
 
 #[test]
-fn sanitize_ocr_display_text_strips_bidi_controls_and_caps_length() {
-    let raw = "  \u{202E}#1A\x002B\x1B[31m3C\u{2066}\r\n\t\u{200F}\u{061C}rgb(1,2,3)\u{0085}\u{009B}end\x7F  ";
-    let cleaned = sanitize_ocr_display_text(raw, 64);
-    assert_eq!(cleaned, "#1A2B[31m3C rgb(1,2,3) end");
-    assert!(cleaned.chars().all(|c| !c.is_control()));
+fn ocr_tooltip_swatch_badges_and_cancel_error_obey_single_language_copy() {
+    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+        let d_loc = to_design_locale(loc);
 
-    // Valid `#RRGGBB` passes through unchanged for clipboard copying.
-    assert_eq!(sanitize_ocr_display_text("#A1B2C3", 32), "#A1B2C3");
+        for native in [true, false] {
+            let tip = ocr_engine_tooltip(native, loc);
+            assert_eq!(
+                niridesk_design::validate_single_language_copy(d_loc, tip),
+                Ok(())
+            );
+            let expected_engine = if native {
+                "niridesk-capture"
+            } else {
+                "tesseract"
+            };
+            assert!(tip.contains(expected_engine));
+        }
 
-    // Truncates cleanly at `max_chars` with trailing ellipsis.
-    let long = "x".repeat(40);
-    let capped = sanitize_ocr_display_text(&long, 10);
-    assert_eq!(capped.chars().count(), 10);
-    assert!(capped.ends_with('…'));
-    assert_eq!(sanitize_ocr_display_text(&long, 0), "");
-    assert_eq!(sanitize_ocr_display_text(&long, 1), "…");
+        // Formatter itself does not clamp >24; callers (`wiring.rs:273`) clamp, while `mod.rs:75`
+        // passes raw `initial.color_swatches.len()`.
+        for n in [0, 1, 5, SWATCH_RING_CAPACITY, 25, usize::MAX] {
+            let stxt = format_swatch_count_badge(n, loc);
+            assert_eq!(
+                niridesk_design::validate_single_language_copy(d_loc, &stxt),
+                Ok(())
+            );
+            assert!(stxt.contains(&n.to_string()));
+            assert!(stxt.contains("/ 24"));
+        }
+
+        let cancelled = format_pick_color_error(&PickColorErr::Cancelled, loc);
+        assert_eq!(
+            niridesk_design::validate_single_language_copy(d_loc, &cancelled),
+            Ok(())
+        );
+    }
+
+    assert_eq!(
+        format_swatch_count_badge(0, UiLocale::ZhCn),
+        "已存 0 / 24 色"
+    );
+    assert_eq!(
+        format_swatch_count_badge(24, UiLocale::EnUs),
+        "24 / 24 Swatches"
+    );
+    assert_eq!(
+        format_pick_color_error(&PickColorErr::Cancelled, UiLocale::ZhCn),
+        "已取消屏幕取色。"
+    );
+    assert_eq!(
+        format_pick_color_error(&PickColorErr::Cancelled, UiLocale::EnUs),
+        "Color pick cancelled."
+    );
 }
 
 #[test]
-fn pick_color_failed_error_sanitizes_control_and_bidi_payloads() {
-    let payload = format!(
-        "dbus\u{202E}\0\r\n\t error \x1B[1m{}",
-        "A".repeat(MAX_ERROR_CHARS + 80)
+fn sanitize_ocr_display_text_strips_all_17_canonical_bidi_chars() {
+    let mut combined = String::from("  ");
+    for ch in ALL_17_BIDI_CHARS {
+        let embedded = format!("#A1{ch}B2C3");
+        assert_eq!(
+            sanitize_ocr_display_text(&embedded, MAX_HEX_CHARS),
+            "#A1B2C3",
+            "bidi char {ch:?} leaked"
+        );
+        assert_eq!(
+            sanitize_ocr_display_text(&ch.to_string(), MAX_HEX_CHARS),
+            "",
+            "standalone bidi char {ch:?} leaked"
+        );
+        combined.push(ch);
+    }
+    combined.push_str("rgb(12,");
+    combined.extend(ALL_17_BIDI_CHARS);
+    combined.push_str(" 34, 56)");
+    assert_eq!(
+        sanitize_ocr_display_text(&combined, MAX_RGB_CSS_CHARS),
+        "rgb(12, 34, 56)"
     );
+}
+
+#[test]
+fn sanitize_ocr_display_text_handles_all_controls_and_unicode_whitespace() {
+    let controls = ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}');
+    let mut count = 0_usize;
+    for ch in controls {
+        count += 1;
+        let sample = format!("tok{ch}end");
+        let expected = if matches!(ch, '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}') {
+            "tok end"
+        } else {
+            "tokend"
+        };
+        assert_eq!(
+            sanitize_ocr_display_text(&sample, 32),
+            expected,
+            "control char {ch:?} handled incorrectly"
+        );
+    }
+    assert_eq!(count, 65);
+
+    let ws_raw = "\u{00A0}\u{2003}#1A\u{2028}2B\u{2029}3C\u{3000}\r\n\t\u{0085}rgba(1, 2, 3, 0.5)\u{000B}\u{000C}\x1B[31m\x7F";
+    assert_eq!(
+        sanitize_ocr_display_text(ws_raw, 64),
+        "#1A 2B 3C rgba(1, 2, 3, 0.5) [31m"
+    );
+    assert_eq!(sanitize_ocr_display_text("#A1B2C3", MAX_HEX_CHARS), "#A1B2C3");
+    assert_eq!(
+        sanitize_ocr_display_text("rgba(255, 128, 0, 0.5)", MAX_RGB_CSS_CHARS),
+        "rgba(255, 128, 0, 0.5)"
+    );
+}
+
+#[test]
+fn sanitize_ocr_display_text_truncates_cjk_emoji_and_boundaries() {
+    const CASES: [SanitizeCase; 16] = [
+        ("", 16, ""),
+        ("   \t\r\n\u{00A0}\u{3000}\x00\x7F\u{202E}\u{FEFF} ", 16, ""),
+        ("abc", 0, ""),
+        ("a", 1, "a"),
+        ("ab", 1, "…"),
+        ("🦀", 1, "🦀"),
+        ("🦀a", 1, "…"),
+        ("a b", 2, "a…"),
+        ("alpha beta", 7, "alpha…"),
+        ("alpha beta", 6, "alpha…"),
+        ("alpha beta", 10, "alpha beta"),
+        ("你好世界", 4, "你好世界"),
+        ("你好世界测试", 4, "你好世…"),
+        ("识别 文本🦀!", 6, "识别 文本…"),
+        ("识别\u{200B}文本", 4, "识别文本"),
+        ("alpha \x07", 5, "alpha"),
+    ];
+    for (input, cap, want) in CASES {
+        let got = sanitize_ocr_display_text(input, cap);
+        assert_eq!(got, want, "input={input:?} cap={cap}");
+        assert!(got.chars().count() <= cap);
+    }
+
+    let hex_over = format!("#{}", "F".repeat(MAX_HEX_CHARS + 20));
+    let hex_clean = sanitize_ocr_display_text(&hex_over, MAX_HEX_CHARS);
+    assert_eq!(hex_clean.chars().count(), MAX_HEX_CHARS);
+    assert!(hex_clean.ends_with('…'));
+
+    let rgb_over = format!("rgb({})", "1,".repeat(MAX_RGB_CSS_CHARS));
+    let rgb_clean = sanitize_ocr_display_text(&rgb_over, MAX_RGB_CSS_CHARS);
+    assert_eq!(rgb_clean.chars().count(), MAX_RGB_CSS_CHARS);
+    assert!(rgb_clean.ends_with('…'));
+}
+
+#[test]
+fn pick_color_failed_error_sanitizes_all_bidi_controls_and_cjk_overflow() {
+    let mut payload = String::from("  dbus");
+    payload.extend(ALL_17_BIDI_CHARS);
+    payload.push_str("\0\r\n\t\u{000B}\u{000C}\u{0085}\u{00A0}错误 ");
+    payload.push_str("\x1B[1m");
+    payload.push_str(&"色".repeat(MAX_ERROR_CHARS + 40));
     let err = PickColorErr::Failed(payload);
 
     for (loc, prefix) in [
@@ -84,12 +340,69 @@ fn pick_color_failed_error_sanitizes_control_and_bidi_payloads() {
         let body = formatted
             .strip_prefix(prefix)
             .expect("localized prefix must match");
-        assert!(body.starts_with("dbus error [1mAAA"));
+        assert!(body.starts_with("dbus 错误 [1m色色色"));
+        assert!(body.ends_with('…'));
+        assert!(!body.ends_with(" …"));
+        assert_eq!(body.chars().count(), MAX_ERROR_CHARS);
+        assert!(
+            body.chars()
+                .all(|c| !c.is_control() && !is_bidi_or_invisible_format(c))
+        );
+    }
+
+    // Invisible-only failure payload collapses to empty body after the localized prefix.
+    let empty_err = PickColorErr::Failed("\u{202E}\u{2066}\x00\r\n\t ".to_string());
+    assert_eq!(
+        format_pick_color_error(&empty_err, UiLocale::ZhCn),
+        "屏幕取色失败："
+    );
+    assert_eq!(
+        format_pick_color_error(&empty_err, UiLocale::EnUs),
+        "Color pick failed: "
+    );
+}
+
+#[test]
+fn format_ocr_error_sanitizes_all_bidi_controls_cjk_and_exact_boundary() {
+    let exact = "识".repeat(MAX_ERROR_CHARS);
+    let exact_zh = format_ocr_error(&exact, UiLocale::ZhCn);
+    assert_eq!(
+        exact_zh.strip_prefix("屏幕识字未完成："),
+        Some(exact.as_str())
+    );
+    let exact_en = format_ocr_error(&exact, UiLocale::EnUs);
+    assert_eq!(
+        exact_en.strip_prefix("Screen OCR failed: "),
+        Some(exact.as_str())
+    );
+
+    let mut hostile = String::from("\u{202E}tess");
+    hostile.extend(ALL_17_BIDI_CHARS);
+    hostile.push_str("\x00\x07\x1B\x7F\u{0085}\u{3000}失败\r\n");
+    hostile.push_str(&"字".repeat(MAX_ERROR_CHARS));
+    for (loc, prefix) in [
+        (UiLocale::ZhCn, "屏幕识字未完成："),
+        (UiLocale::EnUs, "Screen OCR failed: "),
+    ] {
+        let formatted = format_ocr_error(&hostile, loc);
+        let body = formatted
+            .strip_prefix(prefix)
+            .expect("localized OCR error prefix must match");
+        assert!(body.starts_with("tess 失败 字字"));
         assert!(body.ends_with('…'));
         assert_eq!(body.chars().count(), MAX_ERROR_CHARS);
         assert!(
             body.chars()
-                .all(|c| !c.is_control() && !('\u{202A}'..='\u{202E}').contains(&c))
+                .all(|c| !c.is_control() && !is_bidi_or_invisible_format(c))
         );
     }
+
+    assert_eq!(
+        format_ocr_error(" \u{200B}\u{FEFF}\x00\n ", UiLocale::ZhCn),
+        "屏幕识字未完成："
+    );
+    assert_eq!(
+        format_ocr_error(" \u{200B}\u{FEFF}\x00\n ", UiLocale::EnUs),
+        "Screen OCR failed: "
+    );
 }

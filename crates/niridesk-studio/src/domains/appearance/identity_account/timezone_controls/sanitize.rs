@@ -28,7 +28,7 @@ pub(super) fn safe_localized_timezone_label(tz_id: &str, loc: UiLocale) -> Strin
     let raw = localized_timezone_label(tz_id, loc);
     let safe = sanitize_tz_display_text(&raw, TZ_LABEL_MAX_CHARS);
     if safe.is_empty() {
-        "UTC".to_string()
+        localized_timezone_label("UTC", loc)
     } else {
         safe
     }

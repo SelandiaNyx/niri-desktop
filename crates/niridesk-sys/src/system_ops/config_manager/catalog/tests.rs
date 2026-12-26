@@ -10,7 +10,9 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::system_etc::{MAX_DYNAMIC_ETC_ENTRIES_PER_DIR, MAX_DYNAMIC_ETC_SCAN_ITEMS};
+use super::system_etc::{
+    BoundedDropinTopK, MAX_DYNAMIC_ETC_ENTRIES_PER_DIR, MAX_DYNAMIC_ETC_SCAN_ITEMS,
+};
 use crate::system_ops::config_manager::{
     ConfigCatalogEntry, ConfigCategory, ConfigFilesManager, ConfigSyntaxKind,
 };
@@ -506,4 +508,78 @@ fn catalog_caps_independently_per_directory_and_bounds_oversized_scan() {
     assert_eq!(udev_ids.len(), MAX_DYNAMIC_ETC_ENTRIES_PER_DIR);
     assert_eq!(udev_ids.first().copied(), Some("etc.udev.000-dev.rules"));
     assert_eq!(udev_ids.last().copied(), Some("etc.udev.127-dev.rules"));
+}
+
+#[test]
+fn catalog_deduplicates_intra_dir_aliases_deterministically_before_cap() {
+    let fx = TempCatalogFixture::new("intra-alias");
+    let sysctl = fx.etc_dir.join("sysctl.d");
+    fs::create_dir_all(&sysctl).unwrap();
+
+    // Real target sorts last; two aliases sort first and must collapse to `000-alias-a.conf`
+    // without consuming an extra slot out of `MAX_DYNAMIC_ETC_ENTRIES_PER_DIR`.
+    let real_target = sysctl.join("199-real.conf");
+    fs::write(&real_target, "vm.swappiness = 10\n").unwrap();
+    for idx in (2..=MAX_DYNAMIC_ETC_ENTRIES_PER_DIR).rev() {
+        fs::write(sysctl.join(format!("{idx:03}-rule.conf")), "k = 1\n").unwrap();
+    }
+    symlink(&real_target, sysctl.join("001-alias-b.conf")).unwrap();
+    symlink(&real_target, sysctl.join("000-alias-a.conf")).unwrap();
+    fs::write(sysctl.join("198-overflow.conf"), "k = 1\n").unwrap();
+
+    let sysctl_ids: Vec<String> = fx
+        .manager()
+        .catalog()
+        .into_iter()
+        .filter(|e| e.id.starts_with("etc.sysctl."))
+        .map(|e| e.id)
+        .collect();
+
+    assert_eq!(sysctl_ids.len(), MAX_DYNAMIC_ETC_ENTRIES_PER_DIR);
+    assert!(sysctl_ids.windows(2).all(|w| w[0] < w[1]));
+    assert_eq!(
+        sysctl_ids.first().map(String::as_str),
+        Some("etc.sysctl.000-alias-a.conf")
+    );
+    assert_eq!(
+        sysctl_ids.last().map(String::as_str),
+        Some("etc.sysctl.128-rule.conf")
+    );
+    assert!(!sysctl_ids.iter().any(|id| id == "etc.sysctl.001-alias-b.conf"));
+    assert!(!sysctl_ids.iter().any(|id| id == "etc.sysctl.199-real.conf"));
+    assert!(!sysctl_ids.iter().any(|id| id == "etc.sysctl.198-overflow.conf"));
+}
+
+#[test]
+fn bounded_dropin_top_k_handles_eviction_reentry_and_limit_zero() {
+    let mut zero = BoundedDropinTopK::new(0);
+    assert!(!zero.can_accept("00.conf"));
+    zero.insert("00.conf".into(), PathBuf::from("00.conf"), PathBuf::from("c0"));
+    assert_eq!(zero.into_sorted().count(), 0);
+
+    let mut top = BoundedDropinTopK::new(2);
+    // Initial insert and eviction of canon `x` by `b`.
+    top.insert("c.conf".into(), PathBuf::from("p-c"), PathBuf::from("canon-x"));
+    top.insert("a.conf".into(), PathBuf::from("p-a"), PathBuf::from("canon-y"));
+    top.insert("b.conf".into(), PathBuf::from("p-b"), PathBuf::from("canon-z"));
+    // Larger alias for already-tracked canon `y` and duplicate fname must be ignored.
+    top.insert("d.conf".into(), PathBuf::from("p-d"), PathBuf::from("canon-y"));
+    top.insert("a.conf".into(), PathBuf::from("p-a2"), PathBuf::from("canon-w"));
+    // Smaller alias for previously evicted canon `x` re-enters and evicts `b`.
+    top.insert("0.conf".into(), PathBuf::from("p-0"), PathBuf::from("canon-x"));
+    // Smaller alias for already-tracked canon `y` replaces `a` in place.
+    top.insert("1.conf".into(), PathBuf::from("p-1"), PathBuf::from("canon-y"));
+    // Rejected candidate after full replacement.
+    assert!(!top.can_accept("2.conf"));
+    top.insert("2.conf".into(), PathBuf::from("p-2"), PathBuf::from("canon-z"));
+
+    // ASCII order: "0.conf" < "1.conf" < "a.conf" < "b.conf" < "c.conf".
+    let got: Vec<(String, PathBuf, PathBuf)> = top.into_sorted().collect();
+    assert_eq!(
+        got,
+        vec![
+            ("0.conf".into(), PathBuf::from("p-0"), PathBuf::from("canon-x")),
+            ("1.conf".into(), PathBuf::from("p-1"), PathBuf::from("canon-y")),
+        ]
+    );
 }

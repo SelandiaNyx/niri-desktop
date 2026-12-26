@@ -10,10 +10,12 @@
 //!   missing from `$PATH` instead of raising false sync failures.
 
 use std::env;
+use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use niridesk_design::ThemeTargetPaths;
+use niridesk_sys::fs_safe::resolve_home_dir_trusted;
 
 use super::EcoSyncState;
 
@@ -84,17 +86,68 @@ pub(in crate::runtime) fn evaluate_eco_targets(
         .collect()
 }
 
-pub(in crate::runtime) fn resolve_xdg_theme_targets() -> Option<ThemeTargetPaths> {
-    let config_home = env::var_os("XDG_CONFIG_HOME")
+/// Resolve a single XDG base directory per the XDG Base Directory specification.
+///
+/// Empty or relative `xdg_val` / `home_val` entries are ignored. The `fallback_home`
+/// closure (typically backed by `getpwuid_r` via [`resolve_home_dir_trusted`]) is invoked
+/// only when both env inputs are absent, empty, or relative, keeping the common path a
+/// pure env lookup with zero passwd queries.
+pub(super) fn resolve_xdg_dir_from(
+    xdg_val: Option<&OsStr>,
+    home_val: Option<&OsStr>,
+    home_rel: &str,
+    fallback_home: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(path) = xdg_val
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
-    let data_home = env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
-    match (config_home, data_home) {
-        (Some(cfg_root), Some(data_root)) => Some(ThemeTargetPaths::under_roots(cfg_root, data_root)),
-        _ => None,
+        .filter(|p| p.is_absolute())
+    {
+        return Some(path);
     }
+    if let Some(home) = home_val
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return Some(home.join(home_rel));
+    }
+    fallback_home()
+        .filter(|p| p.is_absolute())
+        .map(|home| home.join(home_rel))
+}
+
+/// Resolve theme target paths from explicit env inputs, lazily evaluating `fallback_home`
+/// at most once across both `XDG_CONFIG_HOME` and `XDG_DATA_HOME`.
+pub(super) fn resolve_xdg_theme_targets_from(
+    xdg_config_val: Option<&OsStr>,
+    xdg_data_val: Option<&OsStr>,
+    home_val: Option<&OsStr>,
+    fallback_home: impl FnOnce() -> Option<PathBuf>,
+) -> Option<ThemeTargetPaths> {
+    let mut fallback_once = Some(fallback_home);
+    let mut cached_fallback: Option<Option<PathBuf>> = None;
+    let mut get_fallback = || -> Option<PathBuf> {
+        if let Some(f) = fallback_once.take() {
+            cached_fallback = Some(f());
+        }
+        cached_fallback.as_ref().and_then(Clone::clone)
+    };
+    let config_home =
+        resolve_xdg_dir_from(xdg_config_val, home_val, ".config", &mut get_fallback)?;
+    let data_home =
+        resolve_xdg_dir_from(xdg_data_val, home_val, ".local/share", &mut get_fallback)?;
+    Some(ThemeTargetPaths::under_roots(config_home, data_home))
+}
+
+pub(in crate::runtime) fn resolve_xdg_theme_targets() -> Option<ThemeTargetPaths> {
+    let xdg_cfg = env::var_os("XDG_CONFIG_HOME");
+    let xdg_data = env::var_os("XDG_DATA_HOME");
+    let home = env::var_os("HOME");
+    resolve_xdg_theme_targets_from(
+        xdg_cfg.as_deref(),
+        xdg_data.as_deref(),
+        home.as_deref(),
+        || resolve_home_dir_trusted().ok(),
+    )
 }

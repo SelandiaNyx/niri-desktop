@@ -95,7 +95,12 @@ pub(super) fn format_affinity_ok_msg(
     label: &str,
     threads_ok: usize,
 ) -> String {
-    let safe_label = sanitize_action_text(label, ACTION_NAME_MAX_CHARS);
+    let cleaned = sanitize_action_text(label, ACTION_NAME_MAX_CHARS);
+    let safe_label = if cleaned.is_empty() {
+        tr(loc, "所选核心", "selected CPUs")
+    } else {
+        cleaned.as_str()
+    };
     match loc {
         UiLocale::ZhCn => {
             format!("已将进程 PID {target_pid} 绑定至 {safe_label}（作用于 {threads_ok} 个线程）。")

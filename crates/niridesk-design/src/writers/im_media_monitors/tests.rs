@@ -529,7 +529,8 @@ Flag=2";
     // Empty input and idempotency.
     let empty_keys: BTreeMap<String, String> = BTreeMap::new();
     assert_eq!(sync_fcitx5_classicui_conf(None, &empty_keys), "# Managed by niridesk-design\n");
-    assert_eq!(sync_fcitx5_classicui_conf(Some(""), &empty_keys), "\n");
+    assert_eq!(sync_fcitx5_classicui_conf(Some(""), &empty_keys), "");
+    assert_eq!(sync_fcitx5_classicui_conf(Some("\n"), &empty_keys), "\n");
     assert_eq!(sync_fcitx5_classicui_conf(Some(&once), &keys), once);
 }
 

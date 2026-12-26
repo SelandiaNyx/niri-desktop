@@ -264,6 +264,79 @@ fn filter_self_opened_fds_flags_fd_reuse_and_new_fd_same_path() {
 }
 
 #[test]
+fn filter_self_opened_fds_ignores_deleted_suffix_on_inherited_fd() {
+    let inherited: FdList = vec![
+        entry(12, "/dev/dri/renderD129"),
+        entry(13, "/dev/dri/renderD130 (deleted)"),
+    ];
+    let current: FdList = vec![
+        // Inherited FD hot-unplugged after spawn -> must be excluded.
+        entry(12, "/dev/dri/renderD129 (deleted)"),
+        // Symmetric case -> must be excluded.
+        entry(13, "/dev/dri/renderD130"),
+        // Same FD reused for a different deleted node -> must be flagged.
+        entry(12, "/dev/dri/renderD131 (deleted)"),
+        // Different FD pointing to a deleted inherited node -> must be flagged.
+        entry(20, "/dev/dri/renderD129 (deleted)"),
+    ];
+    let expected = vec![
+        entry(12, "/dev/dri/renderD131 (deleted)"),
+        entry(20, "/dev/dri/renderD129 (deleted)"),
+    ];
+
+    assert_eq!(
+        filter_self_opened_non_main_drm_fds(
+            current.clone(),
+            &inherited,
+            Some(Path::new("/dev/dri/renderD128")),
+        ),
+        expected
+    );
+    assert_eq!(
+        filter_self_opened_non_main_drm_fds(current, &inherited, None),
+        expected
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn paths_match_and_filter_distinguish_invalid_utf8_paths() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let p_ff = PathBuf::from(OsStr::from_bytes(b"/dev/dri/render\xff"));
+    let p_fe = PathBuf::from(OsStr::from_bytes(b"/dev/dri/render\xfe"));
+    let p_ff_del = PathBuf::from(OsStr::from_bytes(b"/dev/dri/render\xff (deleted)"));
+    let p_fe_del = PathBuf::from(OsStr::from_bytes(b"/dev/dri/render\xfe (deleted)"));
+
+    assert!(!paths_match_ignoring_deleted(&p_ff, &p_fe));
+    assert!(!paths_match_ignoring_deleted(&p_ff_del, &p_fe));
+    assert!(!paths_match_ignoring_deleted(&p_ff_del, &p_fe_del));
+    assert!(paths_match_ignoring_deleted(&p_ff_del, &p_ff));
+    assert!(paths_match_ignoring_deleted(&p_ff, &p_ff_del));
+    assert!(paths_match_ignoring_deleted(&p_fe_del, &p_fe));
+
+    let inherited = vec![(12, p_ff.clone())];
+    let current = vec![
+        (12, p_ff_del.clone()),
+        (12, p_fe.clone()),
+        (14, p_fe_del.clone()),
+    ];
+    let expected = vec![(12, p_fe.clone()), (14, p_fe_del.clone())];
+
+    // Inherited check matches `p_ff_del` against `p_ff`, never `p_fe` / `p_fe_del`.
+    assert_eq!(
+        filter_self_opened_non_main_drm_fds(current.clone(), &inherited, None),
+        expected
+    );
+    // Allowlist check matches `p_ff_del` against `p_ff`, never `p_fe` / `p_fe_del`.
+    assert_eq!(
+        filter_self_opened_non_main_drm_fds(current, &[], Some(&p_ff)),
+        vec![(12, p_fe), (14, p_fe_del)]
+    );
+}
+
+#[test]
 fn filter_self_opened_fds_matches_deleted_allowlist_and_preserves_duplicates() {
     let current: FdList = vec![
         entry(0, "/dev/dri/card0"),

@@ -22,24 +22,30 @@ pub(super) const GPU_NAME_MAX_CHARS: usize = 64;
 /// control stripping, scalar-bounded `'…'` truncation trimming trailing spaces before `'…'`).
 pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_gpu_model_name;
 
-/// Clamp a utilization percentage to `[0.0, 100.0]`, mapping `NaN` and infinities to `0.0`.
+/// Clamp a utilization percentage to `[0.0, 100.0]`, mapping `NaN`, infinities, and `-0.0` to
+/// `+0.0`.
 ///
-/// Necessary because `f32::NAN.clamp(0.0, 100.0)` returns `NaN`, which breaks sparkline paths
-/// and leaks `"NaN%"` into metric labels.
+/// Necessary because `f32::NAN.clamp(0.0, 100.0)` returns `NaN`, and `(-0.0_f32).clamp(0.0, 100.0)`
+/// preserves the negative sign bit (`-0.0 < 0.0` is `false`), which would leak `"-0.0%"` into labels.
 #[inline]
 pub(super) fn clamp_percent_f32(val: f32) -> f32 {
     if val.is_finite() {
-        val.clamp(0.0, 100.0)
+        let clamped = val.clamp(0.0, 100.0);
+        // Normalize -0.0 to +0.0 so labels never emit "-0.0%".
+        if clamped == 0.0 { 0.0 } else { clamped }
     } else {
         0.0
     }
 }
 
-/// Clamp a GTK progress-bar fraction to `[0.0, 1.0]`, mapping `NaN` and infinities to `0.0`.
+/// Clamp a GTK progress-bar fraction to `[0.0, 1.0]`, mapping `NaN`, infinities, and `-0.0` to
+/// `+0.0`.
 #[inline]
 pub(super) fn clamp_fraction_f64(val: f64) -> f64 {
     if val.is_finite() {
-        val.clamp(0.0, 1.0)
+        let clamped = val.clamp(0.0, 1.0);
+        // Normalize -0.0 to +0.0 so progress ratios never carry a negative zero sign bit.
+        if clamped == 0.0 { 0.0 } else { clamped }
     } else {
         0.0
     }

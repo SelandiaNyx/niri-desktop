@@ -67,7 +67,8 @@ pub(super) fn wire_catalog_nav(
         }));
     }
 
-    type PopulateEntriesFn = Rc<dyn Fn(ConfigCategory, &str)>;
+    // Returns `true` when `load_fn` was already invoked so `refresh_editor_catalog` avoids a duplicate reload.
+    type PopulateEntriesFn = Rc<dyn Fn(ConfigCategory, &str) -> bool>;
     let populate_entries_fn: PopulateEntriesFn = {
         let mgr = Arc::clone(&runtime.config_mgr);
         let list_model_w = nav.file_str_list.clone();
@@ -86,7 +87,7 @@ pub(super) fn wire_catalog_nav(
                 dd_w.upgrade(),
                 count_b_w.upgrade(),
             ) else {
-                return;
+                return false;
             };
             sup.set(true);
             let old_len = list_model.n_items();
@@ -135,14 +136,17 @@ pub(super) fn wire_catalog_nav(
                 cur_idx_ref.set(pos as u32);
                 dd_w.set_selected(pos as u32);
                 sup.set(false);
+                false
             } else if dirty_ref.get() {
                 cur_idx_ref.set(gtk4::INVALID_LIST_POSITION);
                 dd_w.set_selected(gtk4::INVALID_LIST_POSITION);
                 sup.set(false);
+                false
             } else {
                 dd_w.set_selected(0);
                 sup.set(false);
                 load_fn(0);
+                true
             }
         })
     };
@@ -162,9 +166,9 @@ pub(super) fn wire_catalog_nav(
             let Some(se) = search_hook.upgrade() else {
                 return;
             };
-            pop_hook(cat_hook.get(), &se.text());
+            let loaded = pop_hook(cat_hook.get(), &se.text());
             let idx = idx_hook.get();
-            if !dirty_hook.get() && idx != gtk4::INVALID_LIST_POSITION {
+            if !loaded && !dirty_hook.get() && idx != gtk4::INVALID_LIST_POSITION {
                 reload_hook(idx as usize);
             }
         }));

@@ -123,6 +123,7 @@ fn build_env_row(
     row.set_hexpand(true);
 
     let display_key = sanitize_user_env_display(&item.key, USER_ENV_KEY_MAX_CHARS);
+    // Match against raw `item.key` (not truncated `display_key`) so long keys ending in `_TOKEN` etc. stay masked.
     let display_val = format_env_value_display(&item.key, &item.value, USER_ENV_VALUE_MAX_CHARS);
 
     let key_badge = gtk4::Label::new(Some(&display_key));

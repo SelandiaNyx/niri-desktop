@@ -8,7 +8,8 @@
 //!   (`schedule_ui.rs`).
 
 use niridesk_design::{
-    ColorMode, DayNightSchedule, PolarState, THEME_PACK_SCHEMA_VERSION, ThemePack,
+    ColorMode, DayNightSchedule, MAX_CHROMA_SCALE, MAX_HUE_NUDGE_DEG, MIN_CHROMA_SCALE,
+    MIN_HUE_NUDGE_DEG, PolarState, THEME_PACK_SCHEMA_VERSION, ThemePack,
     current_local_minute_and_doy, evaluate_schedule, format_hhmm, tr,
 };
 use niridesk_ipc::UiLocale;
@@ -121,14 +122,16 @@ pub(super) fn pack_from_active_cfg(cfg: &ActiveThemeConfig) -> ThemePack {
         corner_profile: cfg.resolved.corner_profile,
         glass_opacity: clamp_finite(f64::from(raw_opacity), 0.65, 1.0, 0.85) as f32,
         font_scale: clamp_finite(f64::from(cfg.font_scale), 0.85, 1.35, 1.0) as f32,
+        // Clamp in `f64` after widening so `f32` boundary rounding (e.g. `1.35_f32 as f64 > 1.35_f64`)
+        // can never emit a `ThemePack` rejected by `validate_theme_pack`.
         hue_nudge_deg: cfg
             .hue_nudge_deg
             .filter(|v| v.is_finite())
-            .map(f64::from),
+            .map(|v| clamp_finite(f64::from(v), MIN_HUE_NUDGE_DEG, MAX_HUE_NUDGE_DEG, 0.0)),
         chroma_scale: cfg
             .chroma_scale
             .filter(|v| v.is_finite())
-            .map(f64::from),
+            .map(|v| clamp_finite(f64::from(v), MIN_CHROMA_SCALE, MAX_CHROMA_SCALE, 1.0)),
     }
 }
 

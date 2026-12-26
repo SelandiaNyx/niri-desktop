@@ -6,8 +6,8 @@
 use niridesk_design::{
     ColorMode, CornerProfile, DayNightSchedule, DynamicVariant, MAX_CHROMA_SCALE, MAX_FONT_SCALE,
     MAX_HUE_NUDGE_DEG, MAX_OPACITY_OVERRIDE, MIN_CHROMA_SCALE, MIN_FONT_SCALE, MIN_HUE_NUDGE_DEG,
-    MIN_OPACITY_OVERRIDE, THEME_PACK_SCHEMA_VERSION, ThemePack, ThemePackError,
-    UiLocale as DesignLocale, tr, validate_single_language_copy, validate_theme_pack,
+    MIN_OPACITY_OVERRIDE, THEME_PACK_SCHEMA_VERSION, ThemePack, UiLocale as DesignLocale, tr,
+    validate_single_language_copy, validate_theme_pack,
 };
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{AppearanceConfigFile, LanguageConfigFile, UserDesktopState};
@@ -259,24 +259,32 @@ fn pack_from_active_cfg_exports_schema_clamps_opacity_font_and_filters_non_finit
 }
 
 #[test]
-fn pack_from_active_cfg_does_not_clamp_out_of_range_hue_nudge_or_chroma_scale() {
-    // Regression guard documenting current behavior in `helpers.rs::pack_from_active_cfg`:
-    // unlike `glass_opacity`/`font_scale` (and unlike `apply_imported_pack_to_theme_state`),
-    // finite out-of-range `hue_nudge_deg` / `chroma_scale` are passed through unclamped,
-    // causing `niridesk_design::validate_theme_pack` to reject the exported pack.
+fn pack_from_active_cfg_clamps_out_of_range_hue_nudge_and_chroma_scale() {
     let mut cfg = base_theme_cfg();
+    // High out-of-range finite values clamp to `MAX_*` and validate cleanly.
     cfg.hue_nudge_deg = Some(45.0);
     cfg.chroma_scale = Some(2.0);
-    let pack = pack_from_active_cfg(&cfg);
-    assert_eq!(pack.hue_nudge_deg, Some(45.0));
-    assert_eq!(pack.chroma_scale, Some(2.0));
-    assert!(matches!(
-        validate_theme_pack(&pack),
-        Err(ThemePackError::InvalidField {
-            field: "hue_nudge_deg",
-            ..
-        })
-    ));
+    let pack_hi = pack_from_active_cfg(&cfg);
+    assert_eq!(pack_hi.hue_nudge_deg, Some(MAX_HUE_NUDGE_DEG));
+    assert_eq!(pack_hi.chroma_scale, Some(MAX_CHROMA_SCALE));
+    assert_eq!(validate_theme_pack(&pack_hi).ok().as_ref(), Some(&pack_hi));
+
+    // Low out-of-range finite values clamp to `MIN_*` and validate cleanly.
+    cfg.hue_nudge_deg = Some(-99.0);
+    cfg.chroma_scale = Some(0.1);
+    let pack_lo = pack_from_active_cfg(&cfg);
+    assert_eq!(pack_lo.hue_nudge_deg, Some(MIN_HUE_NUDGE_DEG));
+    assert_eq!(pack_lo.chroma_scale, Some(MIN_CHROMA_SCALE));
+    assert_eq!(validate_theme_pack(&pack_lo).ok().as_ref(), Some(&pack_lo));
+
+    // `f32` widening boundary: `1.35_f32 as f64` exceeds `1.35_f64` by ~2.38e-8, so clamping
+    // after widening prevents `validate_theme_pack` from rejecting round-tripped studio state.
+    cfg.hue_nudge_deg = Some(MAX_HUE_NUDGE_DEG as f32);
+    cfg.chroma_scale = Some(MAX_CHROMA_SCALE as f32);
+    let pack_edge = pack_from_active_cfg(&cfg);
+    assert_eq!(pack_edge.hue_nudge_deg, Some(MAX_HUE_NUDGE_DEG));
+    assert_eq!(pack_edge.chroma_scale, Some(MAX_CHROMA_SCALE));
+    assert!(validate_theme_pack(&pack_edge).is_ok());
 }
 
 #[test]

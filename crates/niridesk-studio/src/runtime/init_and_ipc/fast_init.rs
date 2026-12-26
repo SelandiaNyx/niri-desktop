@@ -11,7 +11,6 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::env;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -88,11 +87,15 @@ impl StudioRuntime {
         let snapshot_mgr =
             NiriSnapshotManager::new(&niri_dir, state_dir.join("recovery-snapshots"));
 
-        let xdg_cfg = env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .unwrap_or_else(|| niri_dir.parent().unwrap_or_else(|| Path::new(".")).to_path_buf());
+        // Strictly validates XDG_CONFIG_HOME is absolute and falls back to trusted HOME
+        // (pure env fast-path when HOME is absolute; `getpwuid_r` only when missing/relative).
+        let xdg_cfg = niridesk_sys::fs_safe::resolve_xdg_dir_strict("XDG_CONFIG_HOME", ".config")
+            .unwrap_or_else(|_| {
+                niri_dir
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf()
+            });
         let config_mgr = Arc::new(ConfigFilesManager::new(
             &niri_dir,
             xdg_cfg,

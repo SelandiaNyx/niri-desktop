@@ -13,6 +13,7 @@
 
 use std::collections::HashSet;
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::future::Future;
 use std::os::unix::fs::symlink;
@@ -23,11 +24,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use niridesk_design::ThemeTargetPaths;
 use niridesk_ipc::DaemonRequest;
+use niridesk_sys::fs_safe::resolve_xdg_dir_strict;
 use niridesk_sys::{NiriLogicalOutput, NiriOutput};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{Mutex, oneshot};
 
-use super::eco_targets::{evaluate_eco_targets, resolve_xdg_theme_targets};
+use super::eco_targets::{
+    evaluate_eco_targets, resolve_xdg_dir_from, resolve_xdg_theme_targets,
+    resolve_xdg_theme_targets_from,
+};
 use super::fast_init::build_studio_tokio_runtime;
 use super::{EcoSyncState, StudioInitialData, StudioRuntime};
 
@@ -410,15 +415,111 @@ fn eco_sync_state_clone_and_debug_preserve_payloads() {
 }
 
 #[test]
+fn resolve_xdg_dir_from_enforces_absolute_paths_and_lazy_fallback() {
+    let mut called = 0_usize;
+    let abs_xdg = OsStr::new("/custom/config");
+    let abs_home = OsStr::new("/home/alice");
+
+    // Valid absolute XDG dir wins without touching HOME or fallback.
+    assert_eq!(
+        resolve_xdg_dir_from(Some(abs_xdg), Some(OsStr::new("rel/home")), ".config", || {
+            called += 1;
+            Some(PathBuf::from("/pw/home"))
+        }),
+        Some(PathBuf::from("/custom/config"))
+    );
+    assert_eq!(called, 0);
+
+    // Empty and relative XDG values are ignored per XDG spec; absolute HOME wins.
+    for bad_xdg in [None, Some(OsStr::new("")), Some(OsStr::new("rel/cfg")), Some(OsStr::new("./cfg"))] {
+        assert_eq!(
+            resolve_xdg_dir_from(bad_xdg, Some(abs_home), ".config", || {
+                called += 1;
+                Some(PathBuf::from("/pw/home"))
+            }),
+            Some(PathBuf::from("/home/alice/.config"))
+        );
+    }
+    assert_eq!(called, 0);
+
+    // Empty, unset, or relative HOME triggers fallback_home and rejects relative fallback.
+    for bad_home in [None, Some(OsStr::new("")), Some(OsStr::new("relative"))] {
+        let mut hits = 0_usize;
+        assert_eq!(
+            resolve_xdg_dir_from(Some(OsStr::new("rel/cfg")), bad_home, ".local/share", || {
+                hits += 1;
+                Some(PathBuf::from("/pw/alice"))
+            }),
+            Some(PathBuf::from("/pw/alice/.local/share"))
+        );
+        assert_eq!(hits, 1);
+
+        assert_eq!(
+            resolve_xdg_dir_from(None, bad_home, ".config", || Some(PathBuf::from("rel/pw"))),
+            None
+        );
+        assert_eq!(resolve_xdg_dir_from(None, bad_home, ".config", || None), None);
+    }
+}
+
+#[test]
+fn resolve_xdg_theme_targets_from_caches_fallback_and_ignores_relative_env() {
+    // Both roots invalid and HOME empty -> fallback invoked exactly once for both targets.
+    let mut hits = 0_usize;
+    let resolved = resolve_xdg_theme_targets_from(
+        Some(OsStr::new("rel/cfg")),
+        Some(OsStr::new("")),
+        Some(OsStr::new("")),
+        || {
+            hits += 1;
+            Some(PathBuf::from("/pw/user"))
+        },
+    )
+    .expect("trusted fallback should resolve both theme roots");
+    assert_eq!(hits, 1);
+    let expected = ThemeTargetPaths::under_roots("/pw/user/.config", "/pw/user/.local/share");
+    for ((name, actual_path), (_, expected_path)) in target_specs(&resolved)
+        .into_iter()
+        .zip(target_specs(&expected))
+    {
+        assert_eq!(actual_path, expected_path, "mismatch for {name}");
+        assert!(actual_path.is_absolute(), "path must be absolute for {name}");
+    }
+
+    // Mixed: one absolute XDG root, one relative root, relative HOME -> fallback resolves missing root.
+    let mut mixed_hits = 0_usize;
+    let mixed = resolve_xdg_theme_targets_from(
+        Some(OsStr::new("/xdg/cfg")),
+        Some(OsStr::new("rel/data")),
+        Some(OsStr::new("rel/home")),
+        || {
+            mixed_hits += 1;
+            Some(PathBuf::from("/pw/mixed"))
+        },
+    )
+    .expect("mixed roots should resolve");
+    assert_eq!(mixed_hits, 1);
+    assert!(mixed.gtk4_css.starts_with("/xdg/cfg"));
+    assert!(mixed.fcitx5_classicui_conf.starts_with("/xdg/cfg"));
+    assert!(mixed.niri_theme_kdl.starts_with("/xdg/cfg"));
+    assert!(mixed.fish_theme.starts_with("/xdg/cfg"));
+    let mixed_expected =
+        ThemeTargetPaths::under_roots("/xdg/cfg", "/pw/mixed/.local/share");
+    for ((name, actual_path), (_, expected_path)) in target_specs(&mixed)
+        .into_iter()
+        .zip(target_specs(&mixed_expected))
+    {
+        assert_eq!(actual_path, expected_path, "mismatch for {name}");
+    }
+
+    // Unavailable fallback with empty HOME returns None (never relative `.config`/`.local/share`).
+    assert!(resolve_xdg_theme_targets_from(None, None, Some(OsStr::new("")), || None).is_none());
+}
+
+#[test]
 fn resolve_xdg_theme_targets_matches_environment_read_only() {
-    let cfg_env = env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
-    let data_env = env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+    let cfg_env = resolve_xdg_dir_strict("XDG_CONFIG_HOME", ".config").ok();
+    let data_env = resolve_xdg_dir_strict("XDG_DATA_HOME", ".local/share").ok();
 
     let resolved = resolve_xdg_theme_targets();
     match (cfg_env, data_env) {
@@ -430,6 +531,7 @@ fn resolve_xdg_theme_targets_matches_environment_read_only() {
                 .zip(target_specs(&expected))
             {
                 assert_eq!(actual_path, expected_path, "mismatch for target {name}");
+                assert!(actual_path.is_absolute(), "expected absolute path for {name}");
             }
         }
         _ => assert!(resolved.is_none()),

@@ -77,7 +77,7 @@ pub(crate) fn sync_fcitx5_classicui_conf(
     }
 
     let mut joined = out.join("\n");
-    if !joined.ends_with('\n') {
+    if !out.is_empty() && !joined.ends_with('\n') {
         joined.push('\n');
     }
     joined

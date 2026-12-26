@@ -198,9 +198,24 @@ fn affinity_ok_formatter_sanitizes_truncates_and_handles_edge_counts() {
             ACTION_NAME_MAX_CHARS - 1
         );
 
-        let empty_msg = format_affinity_ok_msg(loc, 77, "\u{202E}\n\t", 4);
-        assert_no_bidi_or_controls(&empty_msg);
-        assert!(empty_msg.contains("77") && empty_msg.contains('4'));
+        let mut invisible = String::from(" \t\r\n\x00\x07\x1b ");
+        invisible.extend(ALL_17_BIDI_CHARS);
+        for empty_like in ["", "   ", "\u{202E}\n\t", invisible.as_str()] {
+            let empty_msg = format_affinity_ok_msg(loc, 77, empty_like, 4);
+            assert_no_bidi_or_controls(&empty_msg);
+            assert!(!empty_msg.contains("  "), "double space in {empty_msg:?}");
+            assert_eq!(validate_single_language_copy(loc, &empty_msg), Ok(()));
+            match loc {
+                UiLocale::ZhCn => {
+                    assert_eq!(empty_msg, "已将进程 PID 77 绑定至 所选核心（作用于 4 个线程）。");
+                    assert!(!empty_msg.contains("至 （"), "blank target slot in {empty_msg:?}");
+                }
+                UiLocale::EnUs => {
+                    assert_eq!(empty_msg, "Pinned PID 77 to selected CPUs (4 threads).");
+                    assert!(!empty_msg.contains("to  ("), "blank target slot in {empty_msg:?}");
+                }
+            }
+        }
     }
 }
 

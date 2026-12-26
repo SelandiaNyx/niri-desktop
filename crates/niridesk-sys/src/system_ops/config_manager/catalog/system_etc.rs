@@ -5,10 +5,11 @@
 //!   - Rejects symlinks on `etc.xe_psr`, drop-in subdirectories, and drop-in files that escape
 //!     `etc_dir` or resolve to sensitive paths (`is_sensitive_etc_path`).
 //!   - Rejects non-UTF-8 filenames instead of lossy replacement.
-//!   - Bounds directory scans (`MAX_DYNAMIC_ETC_SCAN_ITEMS`) and deterministically caps sorted
-//!     entries per directory (`MAX_DYNAMIC_ETC_ENTRIES_PER_DIR`).
+//!   - Bounds raw directory scans (`MAX_DYNAMIC_ETC_SCAN_ITEMS`) and retains at most
+//!     `MAX_DYNAMIC_ETC_ENTRIES_PER_DIR` lexicographically smallest unique canonical targets
+//!     per directory via [`BoundedDropinTopK`] (memory stays `O(MAX_DYNAMIC_ETC_ENTRIES_PER_DIR)`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -23,21 +24,81 @@ use crate::system_ops::config_manager::{
 pub(super) const MAX_DYNAMIC_ETC_SCAN_ITEMS: usize = 1024;
 pub(super) const MAX_DYNAMIC_ETC_ENTRIES_PER_DIR: usize = 128;
 
-fn is_safe_etc_catalog_target(path: &Path, etc_canon: Option<&Path>) -> bool {
+fn resolve_safe_etc_catalog_target(path: &Path, etc_canon: Option<&Path>) -> Option<PathBuf> {
     let (Some(canon_etc), Ok(meta)) = (etc_canon, fs::symlink_metadata(path)) else {
-        return false;
+        return None;
     };
     if !meta.file_type().is_symlink() && !meta.is_file() {
-        return false;
+        return None;
     }
     // Canonicalize in BOTH symlink and non-symlink branches so escaping parent-dir symlinks
     // are always rejected alongside leaf symlinks.
-    let Ok(canon_target) = fs::canonicalize(path) else {
-        return false;
-    };
-    canon_target.starts_with(canon_etc)
+    let canon_target = fs::canonicalize(path).ok()?;
+    (canon_target.starts_with(canon_etc)
         && canon_target.is_file()
-        && !is_sensitive_etc_path(&canon_target)
+        && !is_sensitive_etc_path(&canon_target))
+    .then_some(canon_target)
+}
+
+/// Bounded lexicographically smallest unique-target set used during `/etc` drop-in scans.
+///
+/// Maintains `top_k.len() == best_by_canon.len() <= limit` so memory never scales with raw
+/// directory size, intra-dir symlink aliases collapse to their smallest filename deterministically,
+/// and duplicate aliases never consume a post-dedup slot.
+pub(super) struct BoundedDropinTopK {
+    limit: usize,
+    top_k: BTreeMap<String, (PathBuf, PathBuf)>,
+    best_by_canon: HashMap<PathBuf, String>,
+}
+
+impl BoundedDropinTopK {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            top_k: BTreeMap::new(),
+            best_by_canon: HashMap::new(),
+        }
+    }
+
+    /// Returns `false` if `fname` cannot enter the current full top-K set (including as a
+    /// smaller alias for a tracked canonical path, since every tracked key is `<= max_key`),
+    /// allowing callers to skip `symlink_metadata`/`canonicalize` syscalls early.
+    pub(super) fn can_accept(&self, fname: &str) -> bool {
+        if self.limit == 0 {
+            return false;
+        }
+        if self.top_k.len() < self.limit {
+            return true;
+        }
+        self.top_k
+            .last_key_value()
+            .is_some_and(|(max_key, _)| fname < max_key.as_str())
+    }
+
+    pub(super) fn insert(&mut self, fname: String, path: PathBuf, canon: PathBuf) {
+        if !self.can_accept(&fname) || self.top_k.contains_key(&fname) {
+            return;
+        }
+        if let Some(prev_fname) = self.best_by_canon.get(&canon) {
+            if fname.as_str() >= prev_fname.as_str() {
+                return;
+            }
+            let old_key = prev_fname.clone();
+            self.top_k.remove(&old_key);
+        } else if self.top_k.len() >= self.limit
+            && let Some((_, (_, evicted_canon))) = self.top_k.pop_last()
+        {
+            self.best_by_canon.remove(&evicted_canon);
+        }
+        self.best_by_canon.insert(canon.clone(), fname.clone());
+        self.top_k.insert(fname, (path, canon));
+    }
+
+    pub(super) fn into_sorted(self) -> impl Iterator<Item = (String, PathBuf, PathBuf)> {
+        self.top_k
+            .into_iter()
+            .map(|(fname, (path, canon))| (fname, path, canon))
+    }
 }
 
 pub(super) fn append_system_etc_entries(
@@ -196,7 +257,7 @@ pub(super) fn append_system_etc_entries(
 
     // Conditional Intel Xe modprobe guard: only shown if safely present inside `etc_dir`.
     let xe_psr_path = mgr.etc_dir.join("modprobe.d/xe-display-stability.conf");
-    if is_safe_etc_catalog_target(&xe_psr_path, etc_canon.as_deref()) {
+    if resolve_safe_etc_catalog_target(&xe_psr_path, etc_canon.as_deref()).is_some() {
         entries.push(mk_entry(
             "etc.xe_psr",
             ConfigCategory::ReadOnlySystemEtc,
@@ -279,7 +340,11 @@ pub(super) fn append_system_etc_entries(
         let Ok(read_dir) = fs::read_dir(&dir_path) else {
             continue;
         };
-        let mut found_files: Vec<(String, PathBuf)> = Vec::new();
+        // Cap raw `readdir` syscalls at `MAX_DYNAMIC_ETC_SCAN_ITEMS` to prevent stalling on
+        // pathological directories while keeping memory bounded to `MAX_DYNAMIC_ETC_ENTRIES_PER_DIR`
+        // unique canonical targets. When a directory has `<= MAX_DYNAMIC_ETC_SCAN_ITEMS` entries,
+        // every candidate enters the bounded top-K so output is deterministic across readdir orders.
+        let mut top_k = BoundedDropinTopK::new(MAX_DYNAMIC_ETC_ENTRIES_PER_DIR);
         for item in read_dir.take(MAX_DYNAMIC_ETC_SCAN_ITEMS).flatten() {
             let path = item.path();
             if has_parent_dir_traversal(&path) || is_sensitive_etc_path(&path) {
@@ -292,30 +357,24 @@ pub(super) fn append_system_etc_entries(
             let Some(fname) = file_name.to_str() else {
                 continue;
             };
-            if !is_safe_etc_dropin_filename(fname) {
-                continue;
-            }
-            if !is_safe_etc_catalog_target(&path, etc_canon.as_deref()) {
+            if !is_safe_etc_dropin_filename(fname) || !top_k.can_accept(fname) {
                 continue;
             }
             if seen_paths.contains(&path) {
                 continue;
             }
-            if let Ok(canon) = fs::canonicalize(&path)
-                && seen_paths.contains(&canon)
-            {
+            let Some(canon) = resolve_safe_etc_catalog_target(&path, Some(canon_etc)) else {
+                continue;
+            };
+            if seen_paths.contains(&canon) {
                 continue;
             }
-            found_files.push((fname.to_string(), path));
+            top_k.insert(fname.to_string(), path, canon);
         }
-        found_files.sort_by(|a, b| a.0.cmp(&b.0));
-        found_files.truncate(MAX_DYNAMIC_ETC_ENTRIES_PER_DIR);
 
-        for (fname, path) in found_files {
+        for (fname, path, canon) in top_k.into_sorted() {
             seen_paths.insert(path.clone());
-            if let Ok(canon) = fs::canonicalize(&path) {
-                seen_paths.insert(canon);
-            }
+            seen_paths.insert(canon);
             let spec_id = format!("{id_prefix}{fname}");
             let title_zh = format!("{zh_prefix} {fname}");
             let title_en = format!("{en_prefix}: {fname}");
