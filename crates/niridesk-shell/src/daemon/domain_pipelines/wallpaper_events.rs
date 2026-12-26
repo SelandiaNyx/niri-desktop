@@ -28,7 +28,7 @@ thread_local! {
 }
 
 /// Cancel any pending 650ms static->external wallpaper handoff timer, dropping `RefMut` before removal.
-fn cancel_wallpaper_hide_timer() {
+pub(in crate::daemon) fn cancel_wallpaper_hide_timer() {
     let mut prev = WALLPAPER_HIDE_TIMER.with(|slot| slot.borrow_mut().take());
     remove_source_if_live(&mut prev);
 }

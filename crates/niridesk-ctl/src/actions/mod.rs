@@ -207,4 +207,49 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn strict_exec_and_path_lookup_reject_relative_traversal_and_controls() {
+        use super::launcher::{find_executable_in_path, is_strict_executable_file};
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "niridesk-ctl-path-sec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bin_dir = tmp.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let ok_bin = bin_dir.join("goodtool");
+        fs::write(&ok_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&ok_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let search = format!(".:relative/dir:{}/bin/../bin:{}", tmp.display(), bin_dir.display());
+        assert_eq!(
+            find_executable_in_path("goodtool", Some(&search)).as_deref(),
+            Some(ok_bin.as_path())
+        );
+        // Only relative or traversal PATH entries must resolve to None.
+        let bad_search = format!(".:relative/dir:{}/bin/../bin", tmp.display());
+        assert_eq!(find_executable_in_path("goodtool", Some(&bad_search)), None);
+        assert_eq!(find_executable_in_path("../goodtool", Some(bin_dir.to_str().unwrap())), None);
+        assert_eq!(find_executable_in_path("-flag", Some(bin_dir.to_str().unwrap())), None);
+        assert_eq!(find_executable_in_path(".", Some(bin_dir.to_str().unwrap())), None);
+        assert_eq!(find_executable_in_path("..", Some(bin_dir.to_str().unwrap())), None);
+        assert_eq!(find_executable_in_path("good\ntool", Some(bin_dir.to_str().unwrap())), None);
+        assert_eq!(
+            find_executable_in_path("good\u{202E}tool", Some(bin_dir.to_str().unwrap())),
+            None
+        );
+
+        assert!(is_strict_executable_file(&ok_bin));
+        assert!(!is_strict_executable_file(std::path::Path::new("relative/goodtool")));
+        assert!(!is_strict_executable_file(&tmp.join("bin/../bin/goodtool")));
+        assert!(!is_strict_executable_file(std::path::Path::new("/bin/ls\n")));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

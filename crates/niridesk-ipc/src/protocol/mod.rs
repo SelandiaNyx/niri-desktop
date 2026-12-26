@@ -37,10 +37,12 @@ pub const DEFAULT_SOCKET_NAME: &str = "niridesk-shell.sock";
 
 /// Resolve `$XDG_RUNTIME_DIR/niridesk-shell.sock`, falling back to `/run/user/<uid>/niridesk-shell.sock`.
 pub fn default_socket_path() -> PathBuf {
-    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir).join(DEFAULT_SOCKET_NAME);
+    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| crate::is_safe_socket_dir(p))
+    {
+        return dir.join(DEFAULT_SOCKET_NAME);
     }
-    // SAFETY: `getuid()` is thread-safe, infallible, and takes no pointers.
-    let uid = unsafe { libc::getuid() };
+    let uid = crate::current_uid();
     PathBuf::from(format!("/run/user/{uid}")).join(DEFAULT_SOCKET_NAME)
 }

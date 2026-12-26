@@ -21,9 +21,11 @@ use super::format_human::{
     format_cast_status_human, format_event_human, format_monkey_report_human,
     format_perf_status_human, format_record_status_human, print_response,
 };
-use super::launcher::{find_executable_in_path, is_executable_file, resolve_launch_plan};
+use super::launcher::{find_executable_in_path, is_strict_executable_file, resolve_launch_plan};
 use super::{CtlError, LockOutcome, resolve_active_cli_locale};
-use crate::cli::{CliCommand, CliInvocation, OutputFormat, help_text_for_locale};
+use crate::cli::{
+    CliCommand, CliInvocation, OutputFormat, help_text_for_locale, sanitize_terminal_text,
+};
 use crate::completions::generate_completion;
 use crate::monkey::{MonkeyConfig, run_monkey_suite};
 
@@ -259,9 +261,10 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
                 Ok(())
             }
             LockOutcome::ExecFallback(locker_bin) => {
+                validate_exec_program(&locker_bin)?;
                 let err = Command::new(&locker_bin).exec();
                 Err(CtlError::ExecFailed {
-                    program: locker_bin.display().to_string(),
+                    program: sanitize_terminal_text(&locker_bin.display().to_string()),
                     source: err,
                 })
             }
@@ -273,9 +276,10 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
             // SAFETY: `libc::isatty(libc::STDIN_FILENO)` is infallible and thread-safe on a fixed fd.
             let stdin_is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) } == 1;
             let plan = resolve_launch_plan(category, &extra_args, None, stdin_is_tty)?;
+            validate_exec_program(&plan.program)?;
             let err = Command::new(&plan.program).args(&plan.args).exec();
             Err(CtlError::ExecFailed {
-                program: plan.program.display().to_string(),
+                program: sanitize_terminal_text(&plan.program.display().to_string()),
                 source: err,
             })
         }
@@ -294,7 +298,7 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
             let cfg = MonkeyConfig::from_cli_args(&sock, cli_args);
             let report = run_monkey_suite(cfg)
                 .await
-                .map_err(|e| CtlError::Monkey(e.to_string()))?;
+                .map_err(|e| CtlError::Monkey(sanitize_terminal_text(&e.to_string())))?;
             if format == OutputFormat::Json {
                 println!(
                     "{}",
@@ -304,11 +308,26 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
                 println!("{}", format_monkey_report_human(&report, locale));
             }
             if !report.passed {
-                return Err(CtlError::Monkey(report.failures.join("; ")));
+                return Err(CtlError::Monkey(sanitize_terminal_text(
+                    &report.failures.join("; "),
+                )));
             }
             Ok(())
         }
     }
+}
+
+fn validate_exec_program(program: &Path) -> Result<(), CtlError> {
+    if !is_strict_executable_file(program) {
+        return Err(CtlError::ExecFailed {
+            program: sanitize_terminal_text(&program.display().to_string()),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "target binary must be an absolute executable file without '..' or control bytes",
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn handle_daemon_response(
@@ -323,7 +342,7 @@ fn handle_daemon_response(
         }
         return Err(CtlError::Daemon {
             code: *code,
-            message: message.clone(),
+            message: sanitize_terminal_text(message),
         });
     }
     print_response(resp, format, locale, rtt);
@@ -345,10 +364,10 @@ pub async fn prepare_lock_with_fallback(
 
     let daemon_reason = match rpc_attempt {
         Ok(Ok(DaemonResponse::Error { code, message })) => {
-            format!("daemon error {code:?}: {message}")
+            format!("daemon error {code:?}: {}", sanitize_terminal_text(&message))
         }
         Ok(Ok(_)) => return Ok(LockOutcome::LockedViaDaemon),
-        Ok(Err(ipc_err)) => ipc_err.to_string(),
+        Ok(Err(ipc_err)) => sanitize_terminal_text(&ipc_err.to_string()),
         Err(_) => "daemon lock RPC timed out after 400ms".to_string(),
     };
 
@@ -367,7 +386,7 @@ pub fn resolve_lock_fallback_binary(search_path_override: Option<&str>) -> Optio
         && let Some(dir) = exe.parent()
     {
         let sibling = dir.join("niridesk-lock");
-        if is_executable_file(&sibling) {
+        if is_strict_executable_file(&sibling) {
             return Some(sibling);
         }
     }
@@ -416,7 +435,7 @@ async fn watch_events(
         } else {
             println!("{}", format_event_human(&event, locale));
         }
-        seen += 1;
+        seen = seen.saturating_add(1);
         if let Some(max) = limit
             && seen >= max
         {

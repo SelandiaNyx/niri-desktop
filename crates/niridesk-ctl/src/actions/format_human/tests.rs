@@ -165,3 +165,38 @@ fn monkey_report_formats_summary_and_stages_in_both_locales() {
     );
     assert!(validate_single_language_copy(UiLocale::EnUs, &en).is_ok());
 }
+
+#[test]
+fn human_formatters_strip_ansi_controls_and_canonical_17_bidi_chars() {
+    use super::labels::localize_preset_name;
+    use super::response::format_response_human;
+    use niridesk_ipc::{DaemonResponse, ErrorCode};
+    use std::time::Duration;
+
+    let all_bidi = [
+        '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+        '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}', '\u{FEFF}',
+    ];
+    for ch in all_bidi {
+        let ack = localize_ack_message(&format!("ok{ch}done"), UiLocale::EnUs);
+        assert_eq!(ack, "okdone", "Bidi char U+{:04X} leaked", ch as u32);
+    }
+    assert_eq!(
+        localize_ack_message("line1\r\n\x1b[31mline2", UiLocale::EnUs),
+        "line1 [31mline2"
+    );
+    assert_eq!(
+        localize_preset_name("custom\u{202E}\n\x07id", UiLocale::EnUs),
+        "custom id"
+    );
+    let err_out = format_response_human(
+        &DaemonResponse::Error {
+            code: ErrorCode::InternalError,
+            message: "bad\r\n\u{202E}msg\x1b[2J".to_string(),
+        },
+        UiLocale::EnUs,
+        Duration::ZERO,
+    );
+    assert_eq!(err_out, "Daemon error [InternalError]: bad msg[2J");
+}

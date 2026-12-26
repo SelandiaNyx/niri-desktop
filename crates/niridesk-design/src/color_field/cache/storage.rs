@@ -69,7 +69,16 @@ pub(super) fn write_cached_frame_atomic(
         return Ok(());
     }
     fs::create_dir_all(cache_dir)?;
-    let _ = fs::set_permissions(cache_dir, fs::Permissions::from_mode(0o700));
+    let dir_fd = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(cache_dir)
+    {
+        Ok(f) => f,
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let _ = dir_fd.set_permissions(fs::Permissions::from_mode(0o700));
     if let Ok(meta) = fs::symlink_metadata(target_file)
         && meta.file_type().is_symlink()
     {
@@ -97,5 +106,6 @@ pub(super) fn write_cached_frame_atomic(
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
+    let _ = dir_fd.sync_all();
     Ok(())
 }

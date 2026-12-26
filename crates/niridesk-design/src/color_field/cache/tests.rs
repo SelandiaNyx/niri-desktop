@@ -107,6 +107,47 @@ fn codec_roundtrips_frame_and_rejects_malformed_json() {
         )
         .is_none()
     );
+    // Reject non-finite, out-of-range, malformed array tokens, and excessive seed counts.
+    assert!(
+        decode_cache_json(
+            r##"{"version":"v1","seeds":["#39c5bb"],"edge_luma_p95":[0.1,0.2,0.3,0.4],"mean_luma":NaN,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##
+        )
+        .is_none()
+    );
+    assert!(
+        decode_cache_json(
+            r##"{"version":"v1","seeds":["#39c5bb"],"edge_luma_p95":[0.1,inf,0.3,0.4],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##
+        )
+        .is_none()
+    );
+    assert!(
+        decode_cache_json(
+            r##"{"version":"v1","seeds":["#39c5bb"],"edge_luma_p95":[0.1,1.5,0.3,0.4],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##
+        )
+        .is_none()
+    );
+    assert!(
+        decode_cache_json(
+            r##"{"version":"v1","seeds":["#39c5bb"],"edge_luma_p95":[0.1,"bad",0.2,0.3,0.4],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##
+        )
+        .is_none()
+    );
+    assert!(
+        decode_cache_json(
+            r##"{"version":"v1","seeds":["#111111","#222222","#333333","#444444","#555555","#666666"],"edge_luma_p95":[0.1,0.2,0.3,0.4],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##
+        )
+        .is_none()
+    );
+
+    let nan_frame = ColorFieldFrame {
+        seeds: vec![Rgb::hex("#39c5bb")],
+        edge_luma_p95: [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5],
+        mean_luma: f32::NAN,
+        luma_hist: [f32::NAN; 16],
+    };
+    let sanitized = encode_cache_json(&nan_frame);
+    assert!(!sanitized.contains("NaN") && !sanitized.contains("inf"));
+    assert!(decode_cache_json(&sanitized).is_some());
 }
 
 #[test]

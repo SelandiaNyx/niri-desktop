@@ -85,10 +85,20 @@ fn bincode_config() -> impl Options {
         .with_limit(MAX_FRAME_BYTES as u64)
 }
 
+fn map_bincode_error(err: bincode::Error) -> IpcError {
+    if matches!(*err, bincode::ErrorKind::SizeLimit) {
+        IpcError::FrameTooLarge {
+            size: MAX_FRAME_BYTES.saturating_add(1),
+        }
+    } else {
+        IpcError::Bincode(err)
+    }
+}
+
 /// Serialize `value` into raw payload bytes (without the 8-byte stream header).
 pub fn encode_payload<T: Serialize>(codec: WireCodec, value: &T) -> Result<Vec<u8>, IpcError> {
     let bytes = match codec {
-        WireCodec::Bincode => bincode_config().serialize(value)?,
+        WireCodec::Bincode => bincode_config().serialize(value).map_err(map_bincode_error)?,
         WireCodec::Json => serde_json::to_vec(value)?,
     };
     if bytes.len() > MAX_FRAME_BYTES {
@@ -103,7 +113,9 @@ pub fn decode_payload<T: DeserializeOwned>(codec: WireCodec, bytes: &[u8]) -> Re
         return Err(IpcError::FrameTooLarge { size: bytes.len() });
     }
     match codec {
-        WireCodec::Bincode => Ok(bincode_config().deserialize(bytes)?),
+        WireCodec::Bincode => bincode_config()
+            .deserialize(bytes)
+            .map_err(map_bincode_error),
         WireCodec::Json => Ok(serde_json::from_slice(bytes)?),
     }
 }
@@ -143,7 +155,9 @@ pub fn decode_frame_from_slice<T: DeserializeOwned>(
     if len > MAX_FRAME_BYTES {
         return Err(IpcError::FrameTooLarge { size: len });
     }
-    let total = FRAME_HEADER_LEN + len;
+    let total = FRAME_HEADER_LEN
+        .checked_add(len)
+        .ok_or(IpcError::FrameTooLarge { size: len })?;
     if buf.len() < total {
         return Err(IpcError::UnexpectedEof);
     }
@@ -241,5 +255,24 @@ mod tests {
             decode_frame_from_slice::<u32>(&frame).is_err(),
             "frame carrying trailing garbage inside length-prefixed bincode payload must fail"
         );
+    }
+
+    #[test]
+    fn bincode_size_limit_maps_to_frame_too_large() {
+        let oversized = vec![0_u8; MAX_FRAME_BYTES];
+        assert!(matches!(
+            encode_payload(WireCodec::Bincode, &oversized),
+            Err(IpcError::FrameTooLarge { .. })
+        ));
+
+        // `bincode::DefaultOptions::deserialize` on a short slice rejects forged lengths with
+        // `UnexpectedEof` (without allocating); `SizeLimit` itself maps to `FrameTooLarge`.
+        let mut fake_len = ((MAX_FRAME_BYTES as u64) + 16).to_le_bytes().to_vec();
+        fake_len.extend_from_slice(&[0_u8; 8]);
+        assert!(decode_payload::<Vec<u8>>(WireCodec::Bincode, &fake_len).is_err());
+        assert!(matches!(
+            map_bincode_error(Box::new(bincode::ErrorKind::SizeLimit)),
+            IpcError::FrameTooLarge { .. }
+        ));
     }
 }

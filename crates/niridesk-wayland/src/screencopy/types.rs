@@ -280,11 +280,25 @@ impl CapturedFrame {
         height: u32,
     ) -> Result<Self, ScreencopyError> {
         let cropped = crop_rgba(&self.rgba, self.width, self.height, x, y, width, height)?;
-        let scale = if self.scale > 0.0 { self.scale } else { 1.0 };
-        let logical_x = self.logical_x + (f64::from(x) / scale).round() as i32;
-        let logical_y = self.logical_y + (f64::from(y) / scale).round() as i32;
-        let logical_width = (f64::from(width) / scale).round().max(1.0) as u32;
-        let logical_height = (f64::from(height) / scale).round().max(1.0) as u32;
+        let scale = if self.scale.is_finite() && self.scale > 0.0 {
+            self.scale
+        } else {
+            1.0
+        };
+        let dx = (f64::from(x) / scale)
+            .round()
+            .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+        let dy = (f64::from(y) / scale)
+            .round()
+            .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+        let logical_x = self.logical_x.saturating_add(dx);
+        let logical_y = self.logical_y.saturating_add(dy);
+        let logical_width = (f64::from(width) / scale)
+            .round()
+            .clamp(1.0, f64::from(u32::MAX)) as u32;
+        let logical_height = (f64::from(height) / scale)
+            .round()
+            .clamp(1.0, f64::from(u32::MAX)) as u32;
         Ok(Self {
             width,
             height,

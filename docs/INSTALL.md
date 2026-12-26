@@ -54,6 +54,7 @@
    - `niridesk-ctl`（`<0.5ms` CLI 控制器与 Chaos Monkey 压测器）
    - `niridesk-lock`（原生 `ext-session-lock-v1` + `libpam` 会话锁）
    - `niridesk-wallpaperd`（原生 `zwlr_layer_shell_v1` + `libmpv` FFI + `EGL/GLES 3.2` 动态壁纸引擎）
+   - `niridesk-stage`（零 GTK 单 `EGL/GLES 3.2` 原生 Wayland 光学舞台，承载 Rail / Micro-OSD / Tooltip 与严格 Idle 0 FPS 渲染）
    - `niridesk-greeter`（原生 Wayland `greetd` 登录界面）
    - `niridesk-capture`（纯 Rust `zwlr_screencopy_manager_v1` 截图、磁吸选区、矢量标注、隐私脱敏与离线 OCR 套件）
    - `niridesk-rgb`（零常驻纯 Rust Linux `hidraw` 主板 ARGB 与 Razer HyperSpeed 鼠标控制器）
@@ -98,7 +99,7 @@ sudo pacman -Rn -- eww gtk-layer-shell anyrun swaync swaybg swayidle cliphist wl
 
 ## 3. 可选官方仓库增强包与系统级切换（零 AUR 依赖）
 
-核心桌面依赖（含 `libmpv`、`tesseract`、`tesseract-data-eng`、`qt6ct`、`papirus-icon-theme`、`xdg-desktop-portal-gnome`）已全部纳入 `packages.txt`（**0 必需 AUR 包**）。如需额外开启硬件屏幕录制 (`Mod+Shift+R`)、简体中文 OCR 字库、`sched_ext` 调度器、GameMode、ZRAM、硬件传感器或 `greetd` 原生登录，可按硬件与需求从 Arch 官方 `extra` 仓库选装（也可在 `niridesk-studio` 内直接浏览可选增强工具与终端安装命令）：
+核心桌面依赖（含 `mpv`（提供 `libmpv`）、`tesseract`、`tesseract-data-eng`、`qt6ct`、`papirus-icon-theme`、`xdg-desktop-portal-gnome`）已全部纳入 `packages.txt`（**0 必需 AUR 包**）。如需额外开启硬件屏幕录制 (`Mod+Shift+R`)、简体中文 OCR 字库、`sched_ext` 调度器、GameMode、ZRAM、硬件传感器或 `greetd` 原生登录，可按硬件与需求从 Arch 官方 `extra` 仓库选装（也可在 `niridesk-studio` 内直接浏览可选增强工具与终端安装命令）：
 
 ```bash
 # 通用现代开发与桌面伴侣（按需增删）：
@@ -121,6 +122,7 @@ sudo pacman -Syu --needed -- greetd nautilus yazi zed neovim fd fzf lazygit rust
 - `/usr/local/bin/niridesk-greeter` $\leftarrow$ `target/release/niridesk-greeter`
 - `/etc/udev/rules.d/65-niridesk-rgb.rules` $\leftarrow$ `systemd/udev/65-niridesk-rgb.rules`（Razer `uaccess` 仅限定鼠标 HID 接口 `03/01/02`）
 - `/etc/greetd/{config.toml,niri-greeter.kdl}` $\leftarrow$ `systemd/greetd/{config.toml,niri-greeter.kdl}`（默认 `Adwaita` 光标 + `2s` 缺失/崩溃退避保护）
+- `/etc/pam.d/greetd-greeter` $\leftarrow$ `systemd/greetd/pam-greetd-greeter`
 - `/etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf` $\leftarrow$ `systemd/system/snapper-cleanup-retry.conf`
 - `/etc/tmpfiles.d/99-niridesk-thp-madvise.conf` $\leftarrow$ `systemd/tmpfiles/99-niridesk-thp-madvise.conf`（亦可在 `niridesk-studio` 第 10 域通过 Polkit 一键启用）
 - 另附只读状态审计行：`/etc/systemd/zram-generator.conf.d/50-niridesk.conf`（兼容检测旧版 `/etc/systemd/zram-generator.conf`）、`/etc/sysctl.d/99-niridesk-studio.conf` 与 `/etc/bluetooth/main.conf` (`Experimental = true`)。

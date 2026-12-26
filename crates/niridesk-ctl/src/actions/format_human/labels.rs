@@ -11,6 +11,8 @@
 use niridesk_design::find_preset;
 use niridesk_ipc::{DockEdge, ErrorCode, RailStyle, UiLocale};
 
+use crate::cli::sanitize_terminal_text;
+
 pub(super) fn localize_surface_name(surface: &str, locale: UiLocale) -> &'static str {
     match (surface, locale) {
         ("niridesk-omniray", UiLocale::ZhCn) => "Omni-Ray",
@@ -58,12 +60,13 @@ pub(super) fn localize_preset_name(preset_id: &str, locale: UiLocale) -> String 
     }
     match locale {
         UiLocale::ZhCn => "自定义主题".to_string(),
-        UiLocale::EnUs => preset_id.to_string(),
+        UiLocale::EnUs => sanitize_terminal_text(preset_id),
     }
 }
 
 pub(super) fn localize_ack_message(raw: &str, locale: UiLocale) -> String {
-    let trimmed = raw.trim();
+    let sanitized = sanitize_terminal_text(raw.trim());
+    let trimmed = sanitized.as_str();
     match locale {
         UiLocale::EnUs => {
             if niridesk_design::contains_cjk(trimmed) {

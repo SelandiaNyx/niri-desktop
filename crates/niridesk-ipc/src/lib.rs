@@ -30,3 +30,22 @@ pub use transport::{
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) fn current_uid() -> u32 {
+    // SAFETY: `getuid()` is thread-safe, infallible, and takes no pointers.
+    unsafe { libc::getuid() }
+}
+
+/// Reject empty, relative, `..`-containing, or ASCII-control directory paths from env vars.
+pub(crate) fn is_safe_socket_dir(path: &std::path::Path) -> bool {
+    !path.as_os_str().is_empty()
+        && path.is_absolute()
+        && !path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        && !path
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .any(|&b| b < 0x20 || b == 0x7f)
+}

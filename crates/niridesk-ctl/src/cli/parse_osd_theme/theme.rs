@@ -10,11 +10,26 @@
 
 use niridesk_ipc::{DaemonRequest, DockEdge, UiLocale};
 
-use super::super::types::CliParseError;
+use super::super::types::{CliParseError, is_bidi_format_char};
 use super::scalars::{
     normalize_preset_id, parse_corner_profile_arg, parse_dock_edge_arg, parse_eye_care_arg,
     parse_locale_strict, parse_ratio_in_range,
 };
+
+fn validate_preset_arg(cmd: &str, raw: &str) -> Result<String, CliParseError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || raw
+            .chars()
+            .any(|c| c.is_control() || is_bidi_format_char(c))
+    {
+        return Err(CliParseError::InvalidArgument {
+            command: cmd.to_string(),
+            reason: "preset ID must be non-empty without control or Bidi characters".to_string(),
+        });
+    }
+    Ok(normalize_preset_id(trimmed))
+}
 
 pub(in super::super) fn parse_theme_reload(
     cmd: &str,
@@ -51,18 +66,12 @@ pub(in super::super) fn parse_theme_reload(
                         reason: "missing preset ID after --preset".to_string(),
                     });
                 };
-                preset = Some(normalize_preset_id(val));
+                preset = Some(validate_preset_arg(cmd, val)?);
                 i += 2;
             }
             _ if tok.starts_with("--preset=") => {
                 let val = &tok["--preset=".len()..];
-                if val.is_empty() {
-                    return Err(CliParseError::InvalidArgument {
-                        command: cmd.to_string(),
-                        reason: "empty preset ID in --preset=".to_string(),
-                    });
-                }
-                preset = Some(normalize_preset_id(val));
+                preset = Some(validate_preset_arg(cmd, val)?);
                 i += 1;
             }
             "--edge" | "--rail-edge" => {
@@ -212,7 +221,7 @@ pub(in super::super) fn parse_theme_reload(
                     } else if pos == "light" {
                         dark = Some(false);
                     } else {
-                        preset = Some(normalize_preset_id(pos));
+                        preset = Some(validate_preset_arg(cmd, pos)?);
                     }
                     positional_idx += 1;
                 } else if positional_idx == 1 {

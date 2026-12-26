@@ -20,3 +20,4 @@ pub use types::{
     CliCommand, CliInvocation, CliParseError, ColorFormat, DoctorCliArgs, LaunchCategory,
     MonkeyCliArgs, OutputFormat,
 };
+pub(crate) use types::{is_bidi_format_char, sanitize_terminal_text};

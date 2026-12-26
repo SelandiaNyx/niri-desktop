@@ -2,7 +2,9 @@
 //! and discard confirmation helper for `configs_audit::config_editor`.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use gtk4::prelude::*;
@@ -14,6 +16,7 @@ use niridesk_sys::{ConfigCategory, NiriAction, SystemOpsError};
 
 const FCITX_RELOAD_TIMEOUT: Duration = Duration::from_secs(3);
 const FCITX_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+const SANITIZED_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 pub(in crate::domains::configs_audit) fn category_label(cat: ConfigCategory, loc: UiLocale) -> &'static str {
     match (cat, loc) {
@@ -114,14 +117,32 @@ pub(super) enum LiveReloadOutcome {
     Failed(String),
 }
 
+fn is_safe_env_value(val: &OsStr) -> bool {
+    let bytes = val.as_bytes();
+    !bytes.is_empty() && !bytes.iter().any(u8::is_ascii_control)
+}
+
+fn is_safe_abs_path(val: &OsStr) -> bool {
+    is_safe_env_value(val)
+        && val.as_bytes().starts_with(b"/")
+        && !Path::new(val)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+}
+
 fn find_command_in_path(bin: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    if bin.is_empty() || bin == "." || bin == ".." || bin.contains(['/', '\0']) {
+    if bin.is_empty()
+        || matches!(bin, "." | "..")
+        || bin.starts_with('-')
+        || bin.contains('/')
+        || bin.as_bytes().iter().any(u8::is_ascii_control)
+    {
         return None;
     }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
-        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+        if !is_safe_abs_path(dir.as_os_str()) {
             continue;
         }
         let candidate = dir.join(bin);
@@ -160,7 +181,19 @@ pub(super) async fn try_live_reload(
             return LiveReloadOutcome::MissingTool("fcitx5-remote");
         };
         let mut cmd = tokio::process::Command::new(bin);
-        cmd.arg("-r");
+        cmd.arg("-r")
+            .env_clear()
+            .env("PATH", SANITIZED_PATH)
+            .env("LC_ALL", "C")
+            .env("NO_COLOR", "1");
+        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| is_safe_abs_path(v)) {
+            cmd.env("XDG_RUNTIME_DIR", dir);
+        }
+        if let Some(bus) =
+            std::env::var_os("DBUS_SESSION_BUS_ADDRESS").filter(|v| is_safe_env_value(v))
+        {
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", bus);
+        }
         let res = run_command_output_bounded_async(
             cmd,
             FCITX_RELOAD_TIMEOUT,

@@ -15,9 +15,38 @@
 //! - Any malformed, truncated, or schema-mismatched payload returns `None` so callers fall back
 //!   to live color-field extraction without failing.
 
+use super::super::quantize::{ColorFieldFrame, MAX_CANDIDATE_SEEDS};
 use super::COLOR_CACHE_SCHEMA_VERSION;
-use super::super::quantize::ColorFieldFrame;
 use crate::contrast::Rgb;
+
+/// Clamp a float into `0.0..=1.0`, sanitizing `NaN` / `±Inf` to `0.0` (since `NaN.clamp` stays `NaN`).
+#[inline]
+fn clamp_unit_finite(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Strictly parse exactly `N` finite unit-range (`0.0..=1.0`) comma-separated floats.
+fn parse_unit_array<const N: usize>(raw: &str) -> Option<[f32; N]> {
+    let mut out = [0.0_f32; N];
+    let mut count = 0_usize;
+    for tok in raw.split(',') {
+        if count >= N {
+            return None;
+        }
+        let val = tok
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))?;
+        out[count] = val;
+        count += 1;
+    }
+    (count == N).then_some(out)
+}
 
 pub(super) fn encode_cache_json(frame: &ColorFieldFrame) -> String {
     let seeds: Vec<String> = frame
@@ -28,18 +57,18 @@ pub(super) fn encode_cache_json(frame: &ColorFieldFrame) -> String {
     let edges: Vec<String> = frame
         .edge_luma_p95
         .iter()
-        .map(|v| format!("{:.5}", v.clamp(0.0, 1.0)))
+        .map(|&v| format!("{:.5}", clamp_unit_finite(v)))
         .collect();
     let hist: Vec<String> = frame
         .luma_hist
         .iter()
-        .map(|v| format!("{:.5}", v.clamp(0.0, 1.0)))
+        .map(|&v| format!("{:.5}", clamp_unit_finite(v)))
         .collect();
     format!(
         "{{\"version\":\"{COLOR_CACHE_SCHEMA_VERSION}\",\"seeds\":[{}],\"edge_luma_p95\":[{}],\"mean_luma\":{:.5},\"luma_hist\":[{}]}}\n",
         seeds.join(","),
         edges.join(","),
-        frame.mean_luma.clamp(0.0, 1.0),
+        clamp_unit_finite(frame.mean_luma),
         hist.join(","),
     )
 }
@@ -58,38 +87,29 @@ pub(super) fn decode_cache_json(text: &str) -> Option<ColorFieldFrame> {
         if cleaned.is_empty() {
             continue;
         }
+        if seeds.len() >= MAX_CANDIDATE_SEEDS {
+            return None;
+        }
         seeds.push(Rgb::from_hex(cleaned).ok()?);
     }
     if seeds.is_empty() {
         return None;
     }
 
-    let mut edge_luma_p95 = [0.0_f32; 4];
-    let edge_parts: Vec<f32> = extract_array("edge_luma_p95")?
-        .split(',')
-        .filter_map(|t| t.trim().parse::<f32>().ok())
-        .collect();
-    if edge_parts.len() != 4 {
-        return None;
-    }
-    edge_luma_p95.copy_from_slice(&edge_parts);
+    let edge_luma_p95 = parse_unit_array::<4>(extract_array("edge_luma_p95")?)?;
 
     let mean_needle = "\"mean_luma\":";
     let m_start = text.find(mean_needle)? + mean_needle.len();
     let m_end = text[m_start..]
         .find([',', '}'])
         .map(|off| m_start + off)?;
-    let mean_luma = text[m_start..m_end].trim().parse::<f32>().ok()?;
+    let mean_luma = text[m_start..m_end]
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))?;
 
-    let mut luma_hist = [0.0_f32; 16];
-    let hist_parts: Vec<f32> = extract_array("luma_hist")?
-        .split(',')
-        .filter_map(|t| t.trim().parse::<f32>().ok())
-        .collect();
-    if hist_parts.len() != 16 {
-        return None;
-    }
-    luma_hist.copy_from_slice(&hist_parts);
+    let luma_hist = parse_unit_array::<16>(extract_array("luma_hist")?)?;
 
     Some(ColorFieldFrame {
         seeds,

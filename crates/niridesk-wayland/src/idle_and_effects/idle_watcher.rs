@@ -425,12 +425,26 @@ impl IdleWatcher {
             };
             // SAFETY: `pfd` references the live Wayland socket FD.
             let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
-            if rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
-                match guard.read() {
-                    Ok(_) => {}
-                    Err(wayland_client::backend::WaylandError::Io(err))
-                        if err.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(err) => return Err(EffectsError::Backend(err)),
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    drop(guard);
+                    return Ok(Vec::new());
+                }
+                return Err(EffectsError::Io(err));
+            }
+            if rc > 0 {
+                if (pfd.revents & libc::POLLNVAL) != 0 {
+                    drop(guard);
+                    return Err(EffectsError::Io(io::Error::from_raw_os_error(libc::EBADF)));
+                }
+                if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                    match guard.read() {
+                        Ok(_) => {}
+                        Err(wayland_client::backend::WaylandError::Io(err))
+                            if err.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(err) => return Err(EffectsError::Backend(err)),
+                    }
                 }
             }
         }

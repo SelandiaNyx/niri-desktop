@@ -3,16 +3,18 @@
 //! - **Owns**: `resolve_launch_plan`, `candidate_apps_for_category`, `mimeapps.list` parsing,
 //!   `.desktop` `Exec=` extraction, Alacritty default theme config lookup, and `$PATH` executable search.
 //! - **Does NOT own**: CLI RPC dispatch (`dispatch.rs`) or terminal formatting (`format_human.rs`).
-//! - **Safety invariants**: Rejects symlinks for `components.json`, skips NUL-containing/path-traversal
-//!   desktop IDs, and wraps TUI tools (`yazi`, `nvim`) in the user's terminal when launched without a TTY.
+//! - **Safety invariants**: Rejects symlinks for `components.json`, skips NUL/control/Bidi-containing
+//!   and path-traversal desktop IDs, resolves binaries strictly from absolute `PATH` segments without
+//!   `..` or control bytes, and wraps TUI tools (`yazi`, `nvim`) in the user's terminal without a TTY.
 
 use std::env;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::{CtlError, LaunchPlan};
-use crate::cli::LaunchCategory;
+use crate::cli::{LaunchCategory, is_bidi_format_char, sanitize_terminal_text};
 
 /// Resolve a fast zero-Python [`LaunchPlan`] for `niridesk-ctl launch <category>`.
 pub fn resolve_launch_plan(
@@ -34,9 +36,22 @@ pub fn resolve_launch_plan(
     let Some(program) = chosen else {
         return Err(CtlError::AppNotFound {
             category: category.as_slug(),
-            candidates: candidates.join(", "),
+            candidates: sanitize_terminal_text(&candidates.join(", ")),
         });
     };
+
+    if let Some(bad_arg) = extra_args.iter().find(|a| a.contains('\0')) {
+        return Err(CtlError::ExecFailed {
+            program: sanitize_terminal_text(&program.display().to_string()),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "argument contains NUL byte: {}",
+                    sanitize_terminal_text(bad_arg)
+                ),
+            ),
+        });
+    }
 
     let bin_name = program
         .file_name()
@@ -152,12 +167,17 @@ fn candidate_apps_for_category(category: LaunchCategory, honor_env_and_state: bo
     list
 }
 
+fn is_safe_bin_token(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.starts_with('-')
+        && !raw.chars().any(|c| c.is_control() || is_bidi_format_char(c))
+}
+
 fn push_env_candidate(out: &mut Vec<String>, key: &str) {
     if let Ok(raw) = env::var(key) {
         let trimmed = raw.trim();
         if let Some(first_word) = trimmed.split_whitespace().next()
-            && !first_word.is_empty()
-            && !first_word.contains('\0')
+            && is_safe_bin_token(first_word)
         {
             push_unique(out, first_word.to_string());
         }
@@ -170,11 +190,22 @@ fn push_unique(out: &mut Vec<String>, candidate: String) {
     }
 }
 
+fn safe_xdg_dir(env_key: &str, home_fallback_rel: &str) -> Option<PathBuf> {
+    if let Some(val) = env::var_os(env_key).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(val);
+        if is_safe_exec_path(&p) {
+            return Some(p);
+        }
+    }
+    let home = PathBuf::from(env::var_os("HOME").filter(|s| !s.is_empty())?);
+    if !is_safe_exec_path(&home) {
+        return None;
+    }
+    Some(home.join(home_fallback_rel))
+}
+
 fn read_state_component_pref(key: &str) -> Option<String> {
-    let state_base = env::var_os("XDG_STATE_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
+    let state_base = safe_xdg_dir("XDG_STATE_HOME", ".local/state")?;
     let path = state_base.join("niridesk/components.json");
     let raw = super::read_string_bounded(&path, 256 * 1024, true)?;
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
@@ -186,24 +217,23 @@ fn read_state_component_pref(key: &str) -> Option<String> {
 /// card directly governs `Mod+Return` / `Mod+E` / `Mod+W` / `Mod+C`.
 fn resolve_xdg_default_app_binary(mime_types: &[&str]) -> Option<String> {
     let mut mimeapps_paths = Vec::new();
-    if let Some(cfg) = env::var_os("XDG_CONFIG_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-    {
+    if let Some(cfg) = safe_xdg_dir("XDG_CONFIG_HOME", ".config") {
         mimeapps_paths.push(cfg.join("mimeapps.list"));
     }
-    if let Some(data) = env::var_os("XDG_DATA_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-    {
+    if let Some(data) = safe_xdg_dir("XDG_DATA_HOME", ".local/share") {
         mimeapps_paths.push(data.join("applications/mimeapps.list"));
     }
     let desktop_id = mimeapps_paths
         .iter()
         .find_map(|p| parse_mimeapps_default(p, mime_types))?;
     resolve_desktop_entry_exec_bin(&desktop_id)
+}
+
+fn is_safe_desktop_id(id: &str) -> bool {
+    id.len() > ".desktop".len()
+        && id.ends_with(".desktop")
+        && !id.contains(['/', '\\'])
+        && !id.chars().any(|c| c.is_control() || is_bidi_format_char(c))
 }
 
 fn parse_mimeapps_default(path: &Path, mime_types: &[&str]) -> Option<String> {
@@ -228,7 +258,7 @@ fn parse_mimeapps_default(path: &Path, mime_types: &[&str]) -> Option<String> {
                 && let Some(first_id) = rhs
                     .split(';')
                     .map(str::trim)
-                    .find(|s| s.ends_with(".desktop") && !s.contains('/'))
+                    .find(|s| is_safe_desktop_id(s))
             {
                 matches.push((mime_k, first_id.to_string()));
             }
@@ -243,15 +273,11 @@ fn parse_mimeapps_default(path: &Path, mime_types: &[&str]) -> Option<String> {
 }
 
 fn resolve_desktop_entry_exec_bin(desktop_id: &str) -> Option<String> {
-    if desktop_id.contains('/') || !desktop_id.ends_with(".desktop") {
+    if !is_safe_desktop_id(desktop_id) {
         return None;
     }
     let mut app_dirs = Vec::new();
-    if let Some(data) = env::var_os("XDG_DATA_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-    {
+    if let Some(data) = safe_xdg_dir("XDG_DATA_HOME", ".local/share") {
         app_dirs.push(data.join("applications"));
         app_dirs.push(data.join("flatpak/exports/share/applications"));
     }
@@ -284,29 +310,23 @@ fn extract_desktop_exec_binary(exec_val: &str) -> Option<String> {
         if clean.is_empty() || clean == "env" || clean.contains('=') {
             continue;
         }
-        if !clean.contains('\0') {
+        if is_safe_bin_token(clean) {
             return Some(clean.to_string());
         }
+        return None;
     }
     None
 }
 
 fn user_alacritty_config_exists() -> bool {
-    let Some(cfg_base) = env::var_os("XDG_CONFIG_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-    else {
+    let Some(cfg_base) = safe_xdg_dir("XDG_CONFIG_HOME", ".config") else {
         return false;
     };
     cfg_base.join("alacritty/alacritty.toml").is_file()
 }
 
 fn default_alacritty_theme_config() -> Option<PathBuf> {
-    let cfg_base = env::var_os("XDG_CONFIG_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    let cfg_base = safe_xdg_dir("XDG_CONFIG_HOME", ".config")?;
     let candidate = cfg_base.join("niri/theme/alacritty.toml");
     if candidate.is_file() {
         Some(candidate)
@@ -315,33 +335,52 @@ fn default_alacritty_theme_config() -> Option<PathBuf> {
     }
 }
 
+fn is_safe_exec_path(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    bytes.starts_with(b"/")
+        && !bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+        && !path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+}
+
 fn resolve_binary_spec(spec: &str, search_path_override: Option<&str>) -> Option<PathBuf> {
+    if !is_safe_bin_token(spec) {
+        return None;
+    }
     if spec.contains('/') {
         let p = PathBuf::from(spec);
-        return is_executable_file(&p).then_some(p);
+        return is_strict_executable_file(&p).then_some(p);
     }
     find_executable_in_path(spec, search_path_override)
 }
 
-/// Fast POSIX `$PATH` lookup checking regular file + execute permission bits (`mode & 0o111 != 0`).
+/// Strict POSIX `$PATH` lookup requiring absolute `PATH` segments without `..`, control/NUL
+/// bytes, or relative hijacking, checking regular file + execute permission bits (`mode & 0o111 != 0`).
 pub fn find_executable_in_path(name: &str, search_path_override: Option<&str>) -> Option<PathBuf> {
-    if name.is_empty() || name.contains('/') || name.contains('\0') {
+    if !is_safe_bin_token(name) || name == "." || name == ".." || name.contains('/') {
         return None;
     }
-    let path_str = match search_path_override {
-        Some(explicit) => explicit.to_string(),
-        None => env::var("PATH").ok()?,
+    let path_os = match search_path_override {
+        Some(explicit) => std::ffi::OsString::from(explicit),
+        None => env::var_os("PATH")?,
     };
-    for dir in path_str.split(':').filter(|d| !d.is_empty()) {
-        let candidate = Path::new(dir).join(name);
-        if is_executable_file(&candidate) {
+    for dir in env::split_paths(&path_os) {
+        if dir.as_os_str().is_empty() || !is_safe_exec_path(&dir) {
+            continue;
+        }
+        let candidate = dir.join(name);
+        if is_strict_executable_file(&candidate) {
             return Some(candidate);
         }
     }
     None
 }
 
-pub(super) fn is_executable_file(path: &Path) -> bool {
+pub(super) fn is_strict_executable_file(path: &Path) -> bool {
+    if !is_safe_exec_path(path) {
+        return false;
+    }
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };

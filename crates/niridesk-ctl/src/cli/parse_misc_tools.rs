@@ -11,13 +11,17 @@ use std::path::PathBuf;
 
 use niridesk_ipc::DaemonRequest;
 
-use super::types::{CliCommand, CliParseError, ColorFormat, DoctorCliArgs};
+use super::types::{CliCommand, CliParseError, ColorFormat, DoctorCliArgs, is_bidi_format_char};
 
 fn validate_bundle_path(cmd: &str, val: &str) -> Result<PathBuf, CliParseError> {
-    if val.is_empty() || val.contains('\0') {
+    if val.is_empty()
+        || val
+            .chars()
+            .any(|c| c.is_control() || is_bidi_format_char(c))
+    {
         return Err(CliParseError::InvalidArgument {
             command: cmd.to_string(),
-            reason: "bundle path must be non-empty without NUL bytes".to_string(),
+            reason: "bundle path must be non-empty without control or Bidi characters".to_string(),
         });
     }
     Ok(PathBuf::from(val))

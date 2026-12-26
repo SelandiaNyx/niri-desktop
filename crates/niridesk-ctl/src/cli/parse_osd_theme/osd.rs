@@ -9,6 +9,7 @@
 use niridesk_ipc::{OsdPayload, PerfMode};
 
 use super::super::parse_core::parse_bool_token;
+use super::super::parse_monkey::validate_wallpaper_path;
 use super::super::types::CliParseError;
 
 pub(in super::super) fn parse_osd_command(
@@ -49,7 +50,8 @@ pub(in super::super) fn parse_osd_command(
                         i += 2;
                     }
                     raw => {
-                        let cleaned = raw.trim_end_matches('%');
+                        let trimmed = raw.trim();
+                        let cleaned = trimmed.strip_suffix('%').unwrap_or(trimmed);
                         percent = cleaned.parse::<u16>().map_err(|_| {
                             CliParseError::InvalidArgument {
                                 command: cmd.to_string(),
@@ -99,7 +101,8 @@ pub(in super::super) fn parse_osd_command(
                         i += 2;
                     }
                     raw => {
-                        let cleaned = raw.trim_end_matches('%');
+                        let trimmed = raw.trim();
+                        let cleaned = trimmed.strip_suffix('%').unwrap_or(trimmed);
                         percent = cleaned.parse::<u8>().map_err(|_| {
                             CliParseError::InvalidArgument {
                                 command: cmd.to_string(),
@@ -159,6 +162,7 @@ pub(in super::super) fn parse_osd_command(
                 command: cmd.to_string(),
                 reason: "missing wallpaper path for 'osd wallpaper <path>'".to_string(),
             })?;
+            validate_wallpaper_path(cmd, path)?;
             Ok(OsdPayload::WallpaperChanged { path: path.clone() })
         }
         "media" => {
@@ -208,6 +212,12 @@ pub(in super::super) fn parse_osd_command(
                                 reason: format!("invalid progress float '{val}'"),
                             }
                         })?;
+                        if !parsed.is_finite() {
+                            return Err(CliParseError::InvalidArgument {
+                                command: cmd.to_string(),
+                                reason: format!("non-finite progress float '{val}'"),
+                            });
+                        }
                         progress = Some(parsed.clamp(0.0, 1.0));
                         i += 2;
                     }
@@ -234,6 +244,7 @@ pub(in super::super) fn parse_osd_command(
             let progress = args
                 .get(1)
                 .and_then(|p| p.parse::<f32>().ok())
+                .filter(|p| p.is_finite())
                 .map(|p| p.clamp(0.0, 1.0));
             Ok(OsdPayload::Custom {
                 icon: other_kind.to_string(),

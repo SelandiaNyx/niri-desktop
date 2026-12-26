@@ -151,3 +151,32 @@ fn theme_reload_and_scalars_reject_invalid_inputs() {
     );
     assert!(parse_locale_strict("locale", "--locale", "fr_FR").is_err());
 }
+
+#[test]
+fn osd_and_theme_reject_non_finite_floats_double_percent_and_bidi_inputs() {
+    for bad in ["NaN", "nan", "inf", "-inf"] {
+        assert!(
+            parse_osd_command("osd", &args(&["custom", "--progress", bad, "Label"])).is_err(),
+            "osd custom --progress {bad} must fail"
+        );
+        let shorthand =
+            parse_osd_command("osd", &args(&["battery", "80%", bad])).expect("shorthand parses");
+        assert_eq!(
+            shorthand,
+            OsdPayload::Custom {
+                icon: "battery".to_string(),
+                label: "80%".to_string(),
+                progress: None,
+            }
+        );
+    }
+    assert!(parse_osd_command("osd", &args(&["volume", "50%%"])).is_err());
+    assert!(parse_osd_command("osd", &args(&["brightness", "50%%"])).is_err());
+    assert!(parse_osd_command("osd", &args(&["wallpaper", ""])).is_err());
+    assert!(parse_osd_command("osd", &args(&["wallpaper", "/tmp/a\nb.png"])).is_err());
+    assert!(parse_osd_command("osd", &args(&["wallpaper", "/tmp/a\u{202E}b.png"])).is_err());
+
+    assert!(parse_theme_reload("theme-reload", &args(&["--preset", "   "])).is_err());
+    assert!(parse_theme_reload("theme-reload", &args(&["--preset=a\u{202E}b"])).is_err());
+    assert!(parse_theme_reload("theme-reload", &args(&["a\x07b"])).is_err());
+}

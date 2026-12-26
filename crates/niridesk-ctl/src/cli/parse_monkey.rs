@@ -2,7 +2,48 @@
 
 use std::path::PathBuf;
 
-use super::types::{CliParseError, MonkeyCliArgs};
+use super::types::{CliParseError, MonkeyCliArgs, is_bidi_format_char};
+
+const MAX_MONKEY_ROUNDS: u32 = 1_000;
+const MAX_MONKEY_JITTER_MS: u64 = 60_000;
+
+fn parse_rounds(cmd: &str, val: &str) -> Result<u32, CliParseError> {
+    let rounds = val.parse::<u32>().map_err(|_| CliParseError::InvalidArgument {
+        command: cmd.to_string(),
+        reason: format!("invalid --rounds '{val}'"),
+    })?;
+    if !(1..=MAX_MONKEY_ROUNDS).contains(&rounds) {
+        return Err(CliParseError::InvalidArgument {
+            command: cmd.to_string(),
+            reason: format!("--rounds must be within 1..={MAX_MONKEY_ROUNDS}"),
+        });
+    }
+    Ok(rounds)
+}
+
+fn parse_jitter_ms(cmd: &str, val: &str) -> Result<u64, CliParseError> {
+    let ms = val.parse::<u64>().map_err(|_| CliParseError::InvalidArgument {
+        command: cmd.to_string(),
+        reason: format!("invalid --jitter-max-ms '{val}'"),
+    })?;
+    if ms > MAX_MONKEY_JITTER_MS {
+        return Err(CliParseError::InvalidArgument {
+            command: cmd.to_string(),
+            reason: format!("--jitter-max-ms must be <= {MAX_MONKEY_JITTER_MS}"),
+        });
+    }
+    Ok(ms)
+}
+
+fn validate_clean_option_value(cmd: &str, flag: &str, val: &str) -> Result<String, CliParseError> {
+    if val.is_empty() || val.chars().any(|c| c.is_control() || is_bidi_format_char(c)) {
+        return Err(CliParseError::InvalidArgument {
+            command: cmd.to_string(),
+            reason: format!("{flag} must be non-empty without control or Bidi characters"),
+        });
+    }
+    Ok(val.to_string())
+}
 
 pub(super) fn parse_monkey_args(cmd: &str, rest: &[String]) -> Result<MonkeyCliArgs, CliParseError> {
     let mut cfg = MonkeyCliArgs::default();
@@ -31,32 +72,11 @@ pub(super) fn parse_monkey_args(cmd: &str, rest: &[String]) -> Result<MonkeyCliA
                         reason: "missing <u32> value after --rounds".to_string(),
                     });
                 };
-                let rounds = val.parse::<u32>().map_err(|_| CliParseError::InvalidArgument {
-                    command: cmd.to_string(),
-                    reason: format!("invalid --rounds '{val}'"),
-                })?;
-                if rounds == 0 {
-                    return Err(CliParseError::InvalidArgument {
-                        command: cmd.to_string(),
-                        reason: "--rounds must be >= 1".to_string(),
-                    });
-                }
-                cfg.rounds = rounds;
+                cfg.rounds = parse_rounds(cmd, val)?;
                 i += 2;
             }
             _ if tok.starts_with("--rounds=") => {
-                let val = &tok["--rounds=".len()..];
-                let rounds = val.parse::<u32>().map_err(|_| CliParseError::InvalidArgument {
-                    command: cmd.to_string(),
-                    reason: format!("invalid --rounds '{val}'"),
-                })?;
-                if rounds == 0 {
-                    return Err(CliParseError::InvalidArgument {
-                        command: cmd.to_string(),
-                        reason: "--rounds must be >= 1".to_string(),
-                    });
-                }
-                cfg.rounds = rounds;
+                cfg.rounds = parse_rounds(cmd, &tok["--rounds=".len()..])?;
                 i += 1;
             }
             "--report" => {
@@ -66,18 +86,16 @@ pub(super) fn parse_monkey_args(cmd: &str, rest: &[String]) -> Result<MonkeyCliA
                         reason: "missing <path.json> after --report".to_string(),
                     });
                 };
-                cfg.report_path = Some(PathBuf::from(val));
+                cfg.report_path = Some(PathBuf::from(validate_clean_option_value(
+                    cmd, "--report", val,
+                )?));
                 i += 2;
             }
             _ if tok.starts_with("--report=") => {
                 let val = &tok["--report=".len()..];
-                if val.is_empty() {
-                    return Err(CliParseError::InvalidArgument {
-                        command: cmd.to_string(),
-                        reason: "empty path in --report=".to_string(),
-                    });
-                }
-                cfg.report_path = Some(PathBuf::from(val));
+                cfg.report_path = Some(PathBuf::from(validate_clean_option_value(
+                    cmd, "--report", val,
+                )?));
                 i += 1;
             }
             "--dbus-address" => {
@@ -87,11 +105,15 @@ pub(super) fn parse_monkey_args(cmd: &str, rest: &[String]) -> Result<MonkeyCliA
                         reason: "missing D-Bus address after --dbus-address".to_string(),
                     });
                 };
-                cfg.dbus_address = Some(val.clone());
+                cfg.dbus_address = Some(validate_clean_option_value(cmd, "--dbus-address", val)?);
                 i += 2;
             }
             _ if tok.starts_with("--dbus-address=") => {
-                cfg.dbus_address = Some(tok["--dbus-address=".len()..].to_string());
+                cfg.dbus_address = Some(validate_clean_option_value(
+                    cmd,
+                    "--dbus-address",
+                    &tok["--dbus-address=".len()..],
+                )?);
                 i += 1;
             }
             "--jitter-max-ms" => {
@@ -101,13 +123,12 @@ pub(super) fn parse_monkey_args(cmd: &str, rest: &[String]) -> Result<MonkeyCliA
                         reason: "missing <u64> after --jitter-max-ms".to_string(),
                     });
                 };
-                cfg.jitter_max_ms = val.parse::<u64>().map_err(|_| {
-                    CliParseError::InvalidArgument {
-                        command: cmd.to_string(),
-                        reason: format!("invalid --jitter-max-ms '{val}'"),
-                    }
-                })?;
+                cfg.jitter_max_ms = parse_jitter_ms(cmd, val)?;
                 i += 2;
+            }
+            _ if tok.starts_with("--jitter-max-ms=") => {
+                cfg.jitter_max_ms = parse_jitter_ms(cmd, &tok["--jitter-max-ms=".len()..])?;
+                i += 1;
             }
             "--wayland-input" => {
                 cfg.wayland_input = true;
@@ -146,10 +167,14 @@ fn parse_u64_flexible(cmd: &str, flag: &str, raw: &str) -> Result<u64, CliParseE
 
 
 pub(super) fn validate_wallpaper_path(cmd: &str, path: &str) -> Result<(), CliParseError> {
-    if path.is_empty() || path.contains('\n') || path.contains('\r') || path.contains('\0') {
+    if path.is_empty()
+        || path
+            .chars()
+            .any(|c| c.is_control() || is_bidi_format_char(c))
+    {
         return Err(CliParseError::InvalidArgument {
             command: cmd.to_string(),
-            reason: "wallpaper path must be non-empty and must not contain newline or NUL"
+            reason: "wallpaper path must be non-empty without control or Bidi characters"
                 .to_string(),
         });
     }

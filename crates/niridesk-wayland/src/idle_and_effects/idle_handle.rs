@@ -95,7 +95,7 @@ impl IdleWatcherHandle {
                     prepare_spin_streak = 0;
                     let mut pfds = [
                         libc::pollfd {
-                            fd: watcher.as_fd().as_raw_fd(),
+                            fd: read_guard.connection_fd().as_raw_fd(),
                             events: libc::POLLIN,
                             revents: 0,
                         },
@@ -113,6 +113,9 @@ impl IdleWatcherHandle {
                         if err.kind() == io::ErrorKind::Interrupted {
                             continue;
                         }
+                        break;
+                    }
+                    if ((pfds[0].revents | pfds[1].revents) & libc::POLLNVAL) != 0 {
                         break;
                     }
 
@@ -183,9 +186,13 @@ impl IdleWatcherHandle {
 
     fn poke(&self) {
         let b = [1_u8];
-        // SAFETY: `wakeup_write` is a valid non-blocking pipe FD.
-        unsafe {
-            let _ = libc::write(self.wakeup_write.as_raw_fd(), b.as_ptr().cast(), 1);
+        loop {
+            // SAFETY: `wakeup_write` is a valid non-blocking pipe FD.
+            let rc = unsafe { libc::write(self.wakeup_write.as_raw_fd(), b.as_ptr().cast(), 1) };
+            if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
         }
     }
 }

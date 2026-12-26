@@ -1,6 +1,7 @@
 //! `VirtualKeyboard` (`zwp_virtual_keyboard_v1`) and `VirtualPointer` (`zwlr_virtual_pointer_v1`)
 //! protocol wrappers for terminal-aware auto-paste and automated Monkey Testing.
 
+use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 
 use wayland_client::protocol::wl_pointer;
@@ -17,6 +18,20 @@ use super::memfd_and_globals::{
     InputGlobalsState, PasteChord, ScrollAxis, VirtualInputError, create_memfd_with_bytes,
     monotonic_ms, paste_chord_for_app,
 };
+
+/// Minimum/maximum finite integer values representable in Wayland `wl_fixed_t` (24.8 signed).
+const WL_FIXED_MIN: f64 = -8_388_608.0;
+const WL_FIXED_MAX: f64 = 8_388_607.0;
+
+pub(super) fn sanitize_wl_fixed(val: f64, label: &str) -> Result<f64, VirtualInputError> {
+    if !val.is_finite() {
+        return Err(VirtualInputError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("non-finite Wayland pointer {label}: {val}"),
+        )));
+    }
+    Ok(val.clamp(WL_FIXED_MIN, WL_FIXED_MAX))
+}
 
 /// Native Wayland `zwp_virtual_keyboard_v1` keymap uploader & paste chord injector.
 pub struct VirtualKeyboard {
@@ -62,12 +77,14 @@ impl VirtualKeyboard {
         keymap_bytes.extend_from_slice(MINIMAL_US_EVDEV_XKB_KEYMAP.as_bytes());
         keymap_bytes.push(0);
 
+        let keymap_len = u32::try_from(keymap_bytes.len()).map_err(|_| {
+            VirtualInputError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "virtual keyboard keymap exceeds u32::MAX",
+            ))
+        })?;
         let keymap_fd = create_memfd_with_bytes(c"niridesk-vkbd-keymap", &keymap_bytes)?;
-        keyboard.keymap(
-            WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1,
-            keymap_fd.as_fd(),
-            keymap_bytes.len() as u32,
-        );
+        keyboard.keymap(WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, keymap_fd.as_fd(), keymap_len);
         keyboard.modifiers(0, 0, 0, 0);
         event_queue.roundtrip(&mut state)?;
 
@@ -243,6 +260,8 @@ impl VirtualPointer {
 
     /// Move the virtual pointer by relative logical deltas `(dx, dy)`.
     pub fn move_relative(&mut self, dx: f64, dy: f64) -> Result<(), VirtualInputError> {
+        let dx = sanitize_wl_fixed(dx, "dx")?;
+        let dy = sanitize_wl_fixed(dy, "dy")?;
         self.pointer.motion(monotonic_ms(), dx, dy);
         self.pointer.frame();
         self.conn.flush()?;
@@ -257,13 +276,10 @@ impl VirtualPointer {
         x_extent: u32,
         height_extent: u32,
     ) -> Result<(), VirtualInputError> {
-        self.pointer.motion_absolute(
-            monotonic_ms(),
-            x,
-            y,
-            x_extent.max(1),
-            height_extent.max(1),
-        );
+        let ext_x = x_extent.max(1);
+        let ext_y = height_extent.max(1);
+        self.pointer
+            .motion_absolute(monotonic_ms(), x.min(ext_x), y.min(ext_y), ext_x, ext_y);
         self.pointer.frame();
         self.conn.flush()?;
         Ok(())
@@ -305,6 +321,7 @@ impl VirtualPointer {
         value: f64,
         discrete_steps: Option<i32>,
     ) -> Result<(), VirtualInputError> {
+        let val = sanitize_wl_fixed(value, "axis value")?;
         let wl_axis = match axis {
             ScrollAxis::Vertical => wl_pointer::Axis::VerticalScroll,
             ScrollAxis::Horizontal => wl_pointer::Axis::HorizontalScroll,
@@ -312,11 +329,11 @@ impl VirtualPointer {
         let t = monotonic_ms();
         self.pointer.axis_source(wl_pointer::AxisSource::Wheel);
         if let Some(steps) = discrete_steps {
-            self.pointer.axis_discrete(t, wl_axis, value, steps);
+            self.pointer.axis_discrete(t, wl_axis, val, steps);
         } else {
-            self.pointer.axis(t, wl_axis, value);
+            self.pointer.axis(t, wl_axis, val);
         }
-        if value.abs() < f64::EPSILON {
+        if val.abs() < f64::EPSILON {
             self.pointer.axis_stop(t, wl_axis);
         }
         self.pointer.frame();

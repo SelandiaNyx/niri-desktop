@@ -158,3 +158,19 @@ fn generated_bash_script_passes_bash_n_and_fish_zsh_have_valid_structure() {
     assert!(zsh_script.contains("_describe -t commands"));
     assert!(zsh_script.contains("_niridesk_ctl \"$@\""));
 }
+
+#[test]
+fn completion_escapers_neutralize_shell_metacharacters_and_bash_completes_bundle() {
+    use super::generators::{
+        escape_bash_dq, escape_fish_sq, escape_zsh_desc, escape_zsh_sq, escape_zsh_word,
+    };
+
+    let bash_script = generate_completion(CompletionShell::Bash);
+    assert!(bash_script.contains("--socket|-s|--report|--bundle|-b"));
+
+    assert_eq!(escape_bash_dq("a\"b$c`d\\e\n"), "a\\\"b\\$c\\`d\\\\e ");
+    assert_eq!(escape_fish_sq("it's \\a\u{202E}test\n"), "it\\'s \\\\atest ");
+    assert_eq!(escape_zsh_sq("it's\n\x07ok"), "it'\\''s ok");
+    assert_eq!(escape_zsh_desc("a:b[c]d'e\\f"), "a\\:b\\[c\\]d'\\''e\\\\f");
+    assert_eq!(escape_zsh_word("a(b)c:d e'f\\g"), "a\\(b\\)c\\:d\\ e'\\''f\\\\g");
+}

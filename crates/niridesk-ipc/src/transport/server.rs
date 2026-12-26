@@ -19,6 +19,7 @@ use tokio::net::UnixListener;
 use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
 
+use crate::current_uid;
 use crate::framing::{WireCodec, read_frame, write_frame};
 use crate::protocol::{
     DaemonEvent, DaemonRequest, DaemonResponse, ErrorCode, RpcRequestEnvelope, RpcResponseEnvelope,
@@ -43,6 +44,7 @@ impl IpcServerHandle {
         };
         if let Ok(meta) = fs::symlink_metadata(&path)
             && meta.file_type().is_socket()
+            && meta.uid() == current_uid()
             && meta.dev() == expected_dev
             && meta.ino() == expected_ino
         {
@@ -160,6 +162,7 @@ where
 {
     let handler = Arc::new(handler);
     let conn_limit = Arc::new(Semaphore::new(max_clients.max(1)));
+    let own_uid = current_uid();
     tokio::spawn(async move {
         let mut active_clients: Vec<JoinHandle<()>> = Vec::new();
         loop {
@@ -176,6 +179,26 @@ where
                     break;
                 }
             };
+            match stream.peer_cred() {
+                Ok(cred) if cred.uid() == own_uid => {}
+                Ok(cred) => {
+                    tracing::warn!(
+                        peer_uid = cred.uid(),
+                        expected_uid = own_uid,
+                        "rejecting IPC client connection from unauthorized UID"
+                    );
+                    drop(stream);
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to verify IPC client peer credentials; dropping connection"
+                    );
+                    drop(stream);
+                    continue;
+                }
+            }
             let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
                 tracing::warn!(
                     limit = max_clients,

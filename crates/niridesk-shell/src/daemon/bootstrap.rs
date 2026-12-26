@@ -6,7 +6,8 @@
 //! - Instantiate all GTK4 layer-shell spatial surfaces, seed initial `ShellCoordinator` state,
 //!   drain startup CSS/GTK diagnostics, sync compositor blur, and delegate post-build timer/signal
 //!   wiring to `startup_wiring`.
-//! - Cancel all coordinator-owned `glib::SourceId` timers and the day/night scheduler on `Drop`.
+//! - Cancel all coordinator-owned `glib::SourceId` timers, the day/night scheduler, and the
+//!   wallpaper handoff timer on `Drop`.
 //!
 //! Non-responsibilities:
 //! - Does not manage live theme swaps (`theme_engine`), surface map/unmap state machines
@@ -30,7 +31,7 @@ use niridesk_sys::BrightnessBackend;
 use tokio::sync::{broadcast, mpsc};
 
 use super::startup_wiring::{remove_source_if_live, wire_startup_signals_and_timers};
-use super::{CssCacheKey, ShellCoordinator, stage_rail_bridge, theme_engine};
+use super::{CssCacheKey, ShellCoordinator, domain_pipelines, stage_rail_bridge, theme_engine};
 use crate::backend::BackendHandle;
 use crate::state::{ShellModel, UiEvent};
 use crate::surfaces::ai_drawer::AiDrawerSurface;
@@ -267,25 +268,14 @@ impl ShellCoordinator {
 
 impl Drop for ShellCoordinator {
     fn drop(&mut self) {
-        if let Some(src) = self.css_apply_timer.take() {
-            src.remove();
-        }
-        if let Some(src) = self.deck_telemetry_timer.take() {
-            src.remove();
-        }
-        if let Some(src) = self.island_hover_open_timer.take() {
-            src.remove();
-        }
-        if let Some(src) = self.island_hover_close_timer.take() {
-            src.remove();
-        }
-        if let Some(src) = self.island_rail_progress_timer.take() {
-            src.remove();
-        }
-        if let Some(src) = self.eco_idle_trim_timer.take() {
-            src.remove();
-        }
+        remove_source_if_live(&mut self.css_apply_timer);
+        remove_source_if_live(&mut self.deck_telemetry_timer);
+        remove_source_if_live(&mut self.island_hover_open_timer);
+        remove_source_if_live(&mut self.island_hover_close_timer);
+        remove_source_if_live(&mut self.island_rail_progress_timer);
+        remove_source_if_live(&mut self.eco_idle_trim_timer);
         remove_source_if_live(&mut self.startup_clock_timer);
         theme_engine::cancel_day_night_scheduler();
+        domain_pipelines::cancel_wallpaper_hide_timer();
     }
 }

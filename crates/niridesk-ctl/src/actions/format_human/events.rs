@@ -8,6 +8,7 @@
 
 use niridesk_ipc::{DaemonEvent, UiLocale};
 
+use crate::cli::sanitize_terminal_text;
 use crate::monkey::MonkeySuiteReport;
 
 use super::labels::{localize_preset_name, localize_surface_name};
@@ -136,7 +137,7 @@ pub(in crate::actions) fn format_monkey_report_human(
                 lines.push(format!(
                     "  [Stage {}] {} — {} ops, p99={:.2}ms ({})",
                     stage.stage_number,
-                    stage.name,
+                    sanitize_terminal_text(&stage.name),
                     stage.operations,
                     stage.latency.p99_us as f64 / 1000.0,
                     if stage.passed { "ok" } else { "FAIL" }

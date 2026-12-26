@@ -6,7 +6,8 @@
 //! - `ingestion`: `ShellCoordinator::{ingest_clipboard_bytes, ingest_notification}`.
 //! - `wallpaper_color`: adaptive scrim CSS math, temporal OKLCH damper, pixbuf color extraction,
 //!   and `sync_adaptive_scrim_provider`.
-//! - `wallpaper_events`: `handle_wallpaper_ui_event` (cycling, apply, 650ms external handoff).
+//! - `wallpaper_events`: `handle_wallpaper_ui_event` (cycling, apply, 650ms external handoff) and
+//!   `cancel_wallpaper_hide_timer`.
 //! - `media_capture_clip`: `handle_media_or_capture_event` & `handle_app_or_clipboard_event`.
 //! - `notif_and_ai`: `handle_notification_ui_event`, diagnostics formatting, & `handle_ai_ui_event`.
 //!
@@ -27,4 +28,5 @@ pub(crate) use wallpaper_color::{
     is_stale_wallpaper_color_result, permille_to_unit_f32, should_apply_damped_seed,
     should_persist_dynamic_seeds, step_wallpaper_color_damper, unit_f32_to_permille,
 };
+pub(in crate::daemon) use wallpaper_events::cancel_wallpaper_hide_timer;
 pub(super) use wallpaper_events::handle_wallpaper_ui_event;

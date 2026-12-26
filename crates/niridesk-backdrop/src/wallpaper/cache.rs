@@ -3,13 +3,20 @@
 //! - **What this file owns**: `MAX_BACKDROP_IMAGE_BYTES`, `MAX_BACKDROP_PIXELS`,
 //!   `BackdropGradientSpec`, `load_wallpaper_pixbuf`, `BackdropCache`, `hash_dither_seed`,
 //!   `triangular_dither_delta`, and `apply_triangular_dither_rgb24`.
-//! - **Safety invariants**: Rejects non-regular files, `> 64 MiB` images, and `> 64 MP` headers
-//!   before full pixel allocation; guards `scale_factor` against `NaN`/`±Inf`.
+//! - **Safety invariants**: Opens once with `O_NONBLOCK`, verifies regular file (`fstat`), enforces
+//!   `<= 64 MiB` bounded read, rejects PNG `IHDR` and `PixbufLoader` `size-prepared` dimensions
+//!   `> 64 MP` before full pixel allocation, checks dither stride/bounds arithmetic, and guards
+//!   `scale_factor` against `NaN`/`±Inf`.
 
+use std::cell::Cell;
+use std::fs::OpenOptions;
+use std::io::Read;
 use std::path::Path;
+use std::rc::Rc;
 
 use cairo::{Context, Format, ImageSurface, LinearGradient, RadialGradient};
-use gdk_pixbuf::Pixbuf;
+use gdk_pixbuf::prelude::PixbufLoaderExt;
+use gdk_pixbuf::{Pixbuf, PixbufLoader};
 use niridesk_design::{ResolvedTheme, Rgb};
 
 use super::blur_and_convert::soften_wallpaper_pixbuf_to_surface;
@@ -20,6 +27,30 @@ use crate::glass::{add_stop_rgb, draw_architectural_corner_ticks, set_rgb_alpha}
 pub const MAX_BACKDROP_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum wallpaper pixel count decoded by `niridesk-backdrop` (`64 MP`, above 8K).
 pub const MAX_BACKDROP_PIXELS: u64 = 64_000_000;
+const PIXBUF_CHUNK_BYTES: usize = 64 * 1024;
+
+#[cfg(all(
+    unix,
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "x86",
+        target_arch = "powerpc64",
+        target_arch = "loongarch64",
+    )
+))]
+const LINUX_O_NONBLOCK: i32 = 1 << 11; // asm-generic/fcntl.h: O_NONBLOCK = 0o4000
+
+#[inline]
+pub(crate) fn is_valid_pixel_count(w: i32, h: i32) -> bool {
+    let (Ok(wu), Ok(hu)) = (u64::try_from(w), u64::try_from(h)) else {
+        return false;
+    };
+    wu > 0 && hu > 0 && wu.checked_mul(hu).is_some_and(|px| px <= MAX_BACKDROP_PIXELS)
+}
 
 /// Subtle dark-mode fallback gradient tuning when no wallpaper image is loaded.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -51,10 +82,33 @@ impl BackdropGradientSpec {
     };
 }
 
-/// Decode a wallpaper image once (with file-type, `64 MiB`, and `64 MP` header pre-checks) so
-/// multi-monitor surfaces share the source `Pixbuf`.
-pub fn load_wallpaper_pixbuf(path: &Path) -> Result<Pixbuf, String> {
-    let meta = std::fs::metadata(path)
+fn open_regular_nonblocking(path: &Path) -> Result<(std::fs::File, u64), String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(
+        unix,
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "x86",
+            target_arch = "powerpc64",
+            target_arch = "loongarch64",
+        )
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Intentionally omit `O_NOFOLLOW` so user wallpaper symlinks resolve cleanly while
+        // `O_NONBLOCK` prevents FIFOs/device nodes from blocking before `fstat` rejects them.
+        opts.custom_flags(LINUX_O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("failed to open wallpaper '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
         .map_err(|e| format!("failed to stat wallpaper '{}': {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("wallpaper path is not a regular file: {}", path.display()));
@@ -62,12 +116,93 @@ pub fn load_wallpaper_pixbuf(path: &Path) -> Result<Pixbuf, String> {
     if meta.len() > MAX_BACKDROP_IMAGE_BYTES {
         return Err("wallpaper file exceeds 64 MiB safety limit".to_string());
     }
-    if let Some((_, w, h)) = Pixbuf::file_info(path)
-        && (w <= 0 || h <= 0 || (w as u64).saturating_mul(h as u64) > MAX_BACKDROP_PIXELS)
-    {
-        return Err("wallpaper dimensions exceed 64 MP safety limit".to_string());
+    Ok((file, meta.len()))
+}
+
+fn read_wallpaper_bytes_bounded(path: &Path) -> Result<Vec<u8>, String> {
+    let (file, declared_len) = open_regular_nonblocking(path)?;
+    let initial_cap = usize::try_from(declared_len)
+        .map_err(|_| "wallpaper file exceeds addressable memory".to_string())?
+        .min(1024 * 1024);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(MAX_BACKDROP_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read wallpaper '{}': {e}", path.display()))?;
+    if bytes.is_empty() {
+        return Err(format!("wallpaper file is empty: {}", path.display()));
     }
-    Pixbuf::from_file(path).map_err(|e| e.to_string())
+    if (bytes.len() as u64) > MAX_BACKDROP_IMAGE_BYTES {
+        return Err("wallpaper file exceeds 64 MiB safety limit".to_string());
+    }
+    Ok(bytes)
+}
+
+fn decode_pixbuf_bounded(bytes: &[u8], path: &Path) -> Result<Pixbuf, String> {
+    // Reject malformed or bomb PNG IHDR headers before entering the C decoder.
+    if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
+        let pw = u64::from(u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]));
+        let ph = u64::from(u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]));
+        if pw == 0 || ph == 0 || pw.checked_mul(ph).is_none_or(|px| px > MAX_BACKDROP_PIXELS) {
+            return Err(format!(
+                "wallpaper dimensions {pw}x{ph} exceed 64 MP safety limit"
+            ));
+        }
+    }
+
+    let loader = PixbufLoader::new();
+    let oversized: Rc<Cell<Option<(i32, i32)>>> = Rc::new(Cell::new(None));
+    let oversized_cb = Rc::clone(&oversized);
+    loader.connect_size_prepared(move |ldr, w, h| {
+        if !is_valid_pixel_count(w, h) {
+            oversized_cb.set(Some((w, h)));
+            // Shrink requested target to 1x1 so gdk-pixbuf never allocates a bomb buffer.
+            ldr.set_size(1, 1);
+        }
+    });
+
+    let mut write_err: Option<String> = None;
+    for chunk in bytes.chunks(PIXBUF_CHUNK_BYTES) {
+        if oversized.get().is_some() {
+            break;
+        }
+        if let Err(err) = loader.write(chunk) {
+            write_err = Some(format!("failed to decode '{}': {err}", path.display()));
+            break;
+        }
+    }
+
+    let close_res = loader.close();
+    if let Some((w, h)) = oversized.get() {
+        return Err(format!(
+            "wallpaper dimensions {w}x{h} exceed 64 MP safety limit"
+        ));
+    }
+    if let Some(err) = write_err {
+        return Err(err);
+    }
+    close_res.map_err(|e| format!("failed to decode '{}': {e}", path.display()))?;
+
+    let pb = loader.pixbuf().ok_or_else(|| {
+        format!(
+            "failed to decode '{}': no image frame produced",
+            path.display()
+        )
+    })?;
+    if !is_valid_pixel_count(pb.width(), pb.height()) {
+        return Err(format!(
+            "wallpaper dimensions {}x{} exceed 64 MP safety limit",
+            pb.width(),
+            pb.height()
+        ));
+    }
+    Ok(pb)
+}
+
+/// Decode a wallpaper image once via a single `O_NONBLOCK` open, bounded `64 MiB` read, and
+/// `PixbufLoader` `size-prepared` guard (`<= 64 MP`) so multi-monitor surfaces share one `Pixbuf`.
+pub fn load_wallpaper_pixbuf(path: &Path) -> Result<Pixbuf, String> {
+    let bytes = read_wallpaper_bytes_bounded(path)?;
+    decode_pixbuf_bounded(&bytes, path)
 }
 
 /// Pre-rendered full-bleed dimmed, softly diffused, vignetted, and triangular-dithered backdrop
@@ -126,7 +261,7 @@ impl BackdropCache {
         source_pixbuf: Option<&Pixbuf>,
         gradient_spec: BackdropGradientSpec,
     ) -> Result<Self, RenderError> {
-        if phys_width <= 0 || phys_height <= 0 {
+        if !is_valid_pixel_count(phys_width, phys_height) {
             return Err(RenderError::InvalidDimensions {
                 width: phys_width,
                 height: phys_height,
@@ -226,14 +361,13 @@ impl BackdropCache {
 
         drop(cr);
         surface.flush();
-        let stride = surface.stride() as usize;
-        if let Ok(mut data) = surface.data() {
-            apply_triangular_dither_rgb24(
-                &mut data,
-                phys_width as usize,
-                phys_height as usize,
-                stride,
-            );
+        if let (Ok(stride), Ok(pw), Ok(ph)) = (
+            usize::try_from(surface.stride()),
+            usize::try_from(phys_width),
+            usize::try_from(phys_height),
+        ) && let Ok(mut data) = surface.data()
+        {
+            apply_triangular_dither_rgb24(&mut data, pw, ph, stride);
         }
 
         Ok(Self {
@@ -266,9 +400,32 @@ pub fn triangular_dither_delta(x: usize, y: usize, channel: usize) -> f64 {
 }
 
 pub fn apply_triangular_dither_rgb24(data: &mut [u8], width: usize, height: usize, stride: usize) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let Some(row_bytes) = width.checked_mul(4) else {
+        return;
+    };
+    if stride < row_bytes {
+        return;
+    }
+    let Some(last_row_start) = (height - 1).checked_mul(stride) else {
+        return;
+    };
+    let Some(required_len) = last_row_start.checked_add(row_bytes) else {
+        return;
+    };
+    if data.len() < required_len {
+        return;
+    }
     for y in 0..height {
-        let row_start = y * stride;
-        let Some(row) = data.get_mut(row_start..row_start + width * 4) else {
+        let Some(row_start) = y.checked_mul(stride) else {
+            break;
+        };
+        let Some(row_end) = row_start.checked_add(row_bytes) else {
+            break;
+        };
+        let Some(row) = data.get_mut(row_start..row_end) else {
             break;
         };
         for (x, px_bytes) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {

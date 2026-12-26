@@ -18,6 +18,7 @@ pub use resolver::{
     MAX_FONT_SCALE, MAX_OPACITY_OVERRIDE, MIN_FONT_SCALE, MIN_OPACITY_OVERRIDE,
     resolve_opacity_override,
 };
+pub(crate) use schema::{is_bidi_format_char, is_safe_token_name};
 pub use schema::{
     ColorMode, CornerGeometry, CornerProfile, DesignPreset, ElevationTokens, EyeCareMode,
     RawPalette, ResolvedTheme, SemanticRoles, TypographyPairing, spacing,

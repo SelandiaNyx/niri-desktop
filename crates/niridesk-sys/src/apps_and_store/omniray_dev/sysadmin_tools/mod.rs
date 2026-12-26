@@ -8,15 +8,17 @@
 //! - `ports_and_display`: Common TCP/UDP port reference (IANA bands & keyword search) and display aspect/scaling calculator.
 //! - `arch_vercmp`: Pure-Rust exact `libalpm`/Arch `vercmp` comparator (`epoch:pkgver-pkgrel`).
 //! - `ref_tools`: Bidirectional MIME <-> extension lookup, safe ASCII `0..=127` inspector, and strict SemVer 2.0.0 comparator.
+//! - `crypto_text_tools`: SHA-512 (`ring`), IEEE 802.3 CRC-32 (`flate2::Crc`), and identifier case converter (`snake`/`kebab`/`camel`/`Pascal`/`SCREAMING`).
 //! - `data_tools`: IPv4/IPv6 scope classifier & PTR lookup, `u64` bit inspector, and UTF-8 <-> lowercase hex encoder/decoder.
 //! - `net_crypto_tools`: IEEE 48-bit MAC & RFC 4291 EUI-64 derivation, offline read-only JWT decoder, and HTML entity encoder/decoder.
 //! - `systemd_tools`: Offline POSIX/`sysexits.h`/signal/systemd exit status lookup and `OnCalendar=` calculator.
-//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, & `tests_v9`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, and v9 IP/bits/hex tools.
+//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, & `tests_v10`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, and v10 SHA-512/CRC-32/case tools.
 //!
 //! - **Explicitly does NOT own**: Core crypto/encoding/CIDR tools (`core_tools.rs`) or launcher UI.
 
 mod arch_vercmp;
 mod cron;
+mod crypto_text_tools;
 mod data_tools;
 mod dev_calc;
 mod net_crypto_tools;
@@ -38,11 +40,14 @@ mod tests_v7;
 mod tests_v8;
 #[cfg(test)]
 mod tests_v9;
+#[cfg(test)]
+mod tests_v10;
 
 pub(super) use arch_vercmp::eval_arch_vercmp;
 pub(super) use cron::eval_cron;
 #[cfg(test)]
 pub(super) use cron::eval_cron_at;
+pub(super) use crypto_text_tools::{eval_case, eval_crc32, eval_sha512};
 pub(super) use data_tools::{eval_bits, eval_hex, eval_ip};
 pub(super) use dev_calc::{eval_base, eval_freq, eval_netmask, eval_period, eval_ppi};
 pub(super) use net_crypto_tools::{eval_html, eval_jwt, eval_mac};

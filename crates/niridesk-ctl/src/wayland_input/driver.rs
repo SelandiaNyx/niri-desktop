@@ -5,10 +5,13 @@
 //! - **Explicitly does NOT touch**: Authorization policy (`safety_gate.rs`) or XKB keymap
 //!   definition (`keymap.rs`).
 
-use std::os::fd::AsFd;
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::os::fd::{AsFd, AsRawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
+use wayland_client::backend::WaylandError;
+use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_keyboard::KeyState;
 use wayland_client::protocol::wl_pointer::{Axis, AxisSource, ButtonState};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
@@ -25,6 +28,14 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 
 use super::keymap::create_keymap_memfd;
 use super::safety_gate::is_isolated_wayland_probe_authorized;
+
+const ROUNDTRIP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Finite vertical scroll clamp keeping wire `wl_fixed_t` (24.8 signed) far from overflow.
+const MAX_SCROLL_DY: f64 = 10_000.0;
+
+pub(super) fn sanitize_scroll_dy(dy: f64) -> Option<f64> {
+    dy.is_finite().then(|| dy.clamp(-MAX_SCROLL_DY, MAX_SCROLL_DY))
+}
 
 #[derive(Default)]
 struct RegistryState {
@@ -138,6 +149,87 @@ impl Dispatch<ZwpVirtualKeyboardV1, ()> for RegistryState {
     }
 }
 
+impl Dispatch<WlCallback, Arc<AtomicBool>> for RegistryState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlCallback,
+        event: wl_callback::Event,
+        done: &Arc<AtomicBool>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. }) {
+            done.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Bounded `wl_display.sync` roundtrip using `poll(2)` so a frozen compositor cannot hang forever.
+fn roundtrip_bounded(
+    conn: &Connection,
+    event_queue: &mut wayland_client::EventQueue<RegistryState>,
+    state: &mut RegistryState,
+    timeout: Duration,
+) -> Result<(), String> {
+    let done = Arc::new(AtomicBool::new(false));
+    let qh = event_queue.handle();
+    let _cb = conn.display().sync(&qh, Arc::clone(&done));
+    let deadline = Instant::now() + timeout;
+    let mut stalled_without_read = false;
+
+    while !done.load(Ordering::Acquire) {
+        let dispatched = event_queue
+            .dispatch_pending(state)
+            .map_err(|e| format!("Wayland roundtrip dispatch error: {e}"))?;
+        if done.load(Ordering::Acquire) {
+            break;
+        }
+        conn.flush()
+            .map_err(|e| format!("Wayland roundtrip flush error: {e}"))?;
+        let Some(guard) = event_queue.prepare_read() else {
+            if dispatched == 0 && stalled_without_read {
+                return Err("Wayland roundtrip could not acquire read lock".to_string());
+            }
+            stalled_without_read = true;
+            continue;
+        };
+        stalled_without_read = false;
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err("Wayland roundtrip timed out".to_string());
+        }
+        let timeout_ms = i32::try_from(rem.as_millis()).unwrap_or(i32::MAX).max(1);
+        let mut pfd = libc::pollfd {
+            fd: guard.connection_fd().as_raw_fd(),
+            events: libc::POLLIN | libc::POLLERR,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is an initialized `libc::pollfd` of length `1`, and
+        // `guard.connection_fd()` remains live and borrowed for the entire `poll` call.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc == 0 {
+            return Err("Wayland roundtrip timed out".to_string());
+        }
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            drop(guard);
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(format!("Wayland roundtrip poll error: {err}"));
+        }
+        match guard.read() {
+            Ok(0) if (pfd.revents & (libc::POLLHUP | libc::POLLNVAL)) != 0 => {
+                return Err("Wayland compositor closed connection".to_string());
+            }
+            Ok(_) => {}
+            Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(format!("Wayland roundtrip read error: {e}")),
+        }
+    }
+    Ok(())
+}
+
 /// Connected Wayland virtual pointer + keyboard injector for isolated nested-compositor verification.
 pub struct WaylandVirtualInput {
     conn: Connection,
@@ -166,8 +258,7 @@ impl WaylandVirtualInput {
         let qh = event_queue.handle();
         let _registry = conn.display().get_registry(&qh, ());
         let mut state = RegistryState::default();
-        event_queue
-            .roundtrip(&mut state)
+        roundtrip_bounded(&conn, &mut event_queue, &mut state, ROUNDTRIP_TIMEOUT)
             .map_err(|e| format!("Wayland registry roundtrip error: {e}"))?;
 
         let pointer = state
@@ -185,8 +276,7 @@ impl WaylandVirtualInput {
             None
         };
 
-        event_queue
-            .roundtrip(&mut state)
+        roundtrip_bounded(&conn, &mut event_queue, &mut state, ROUNDTRIP_TIMEOUT)
             .map_err(|e| format!("Wayland virtual device init error: {e}"))?;
 
         Ok(Some(Self {
@@ -238,7 +328,7 @@ impl WaylandVirtualInput {
             ptr.frame();
         }
 
-        if let Some(dy) = scroll_dy {
+        if let Some(dy) = scroll_dy.and_then(sanitize_scroll_dy) {
             // Niri initializes its per-frame `AxisFrame` on the first timestamped `axis` request
             // and ignores `axis_source` when no frame exists yet, so emit `axis` -> `axis_source`
             // -> `frame` in order.
@@ -301,9 +391,13 @@ impl WaylandVirtualInput {
         if mods_depressed != 0 {
             kb.modifiers(0, 0, 0, 0);
         }
-        self.event_queue
-            .roundtrip(&mut self.state)
-            .map_err(|e| format!("Wayland virtual keyboard roundtrip error: {e}"))?;
+        roundtrip_bounded(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            ROUNDTRIP_TIMEOUT,
+        )
+        .map_err(|e| format!("Wayland virtual keyboard roundtrip error: {e}"))?;
         Ok(())
     }
 }

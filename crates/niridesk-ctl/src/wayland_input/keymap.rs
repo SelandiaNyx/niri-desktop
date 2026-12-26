@@ -238,8 +238,8 @@ pub const fn gdk_keyval_to_evdev(keyval: u32) -> u32 {
 
 pub(super) fn create_keymap_memfd() -> Result<(OwnedFd, u32), String> {
     let name = CString::new("niridesk-monkey-xkb").map_err(|e| e.to_string())?;
-    // SAFETY: `name` is a valid NUL-terminated C string; `MFD_CLOEXEC | MFD_ALLOW_SEALING` prevents
-    // FD leaks and permits sealing the read-only keymap required by strict Wayland compositors.
+    // SAFETY: `name` is a valid NUL-terminated C string that outlives the call;
+    // `MFD_CLOEXEC | MFD_ALLOW_SEALING` prevents FD leaks and enables immutable sealing.
     let raw_fd = unsafe {
         libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
     };
@@ -249,7 +249,7 @@ pub(super) fn create_keymap_memfd() -> Result<(OwnedFd, u32), String> {
             std::io::Error::last_os_error()
         ));
     }
-    // SAFETY: `raw_fd` is a newly created valid file descriptor owned exclusively here.
+    // SAFETY: `raw_fd >= 0` was just returned by `memfd_create` and is owned exclusively here.
     let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
     let mut file = std::fs::File::from(owned);
     let mut payload = Vec::with_capacity(MINIMAL_XKB_KEYMAP.len() + 1);
@@ -260,14 +260,16 @@ pub(super) fn create_keymap_memfd() -> Result<(OwnedFd, u32), String> {
     file.seek(SeekFrom::Start(0))
         .map_err(|e| format!("rewind keymap memfd failed: {e}"))?;
     let owned_fd = OwnedFd::from(file);
-    // SAFETY: Seal the keymap memfd immutable (including `F_SEAL_SEAL` so no future caller can
-    // alter the seal set) before handing it to `zwp_virtual_keyboard_v1::keymap`.
-    unsafe {
-        let _ = libc::fcntl(
-            owned_fd.as_raw_fd(),
-            libc::F_ADD_SEALS,
-            libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE | libc::F_SEAL_SEAL,
-        );
+    let seals =
+        libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE | libc::F_SEAL_SEAL;
+    // SAFETY: `owned_fd` is a live memfd created with `MFD_ALLOW_SEALING` and owned exclusively
+    // here; `F_ADD_SEALS` expects a single `c_int` seal bitmask argument.
+    let seal_rc = unsafe { libc::fcntl(owned_fd.as_raw_fd(), libc::F_ADD_SEALS, seals) };
+    if seal_rc < 0 {
+        return Err(format!(
+            "fcntl(F_ADD_SEALS) failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     let size = u32::try_from(payload.len()).map_err(|e| e.to_string())?;
     Ok((owned_fd, size))

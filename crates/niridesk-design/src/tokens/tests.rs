@@ -65,3 +65,28 @@ fn font_and_icon_overrides_reject_injection_and_preserve_cjk_names() {
     assert_eq!(bad.mono_family, base.mono_family);
     assert_eq!(bad.mono_size_pt, base.mono_size_pt);
 }
+
+#[test]
+fn token_name_blocks_comments_and_bidi_and_font_scale_guards_non_finite() {
+    for bad in [
+        "Font/*comment",
+        "Font*/comment",
+        "Font//comment",
+        "Font\u{061C}",
+        "Font\u{200B}",
+        "Font\u{202A}",
+        "Font\u{202E}",
+        "Font\u{2060}",
+        "Font\u{2066}",
+        "Font\u{2069}",
+        "Font\u{FEFF}",
+    ] {
+        assert!(!is_safe_token_name(bad), "expected rejection for {bad:?}");
+    }
+
+    let mut theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Standard, false);
+    theme.font_scale = f32::NAN;
+    let updated = theme.with_font_overrides(None, None, Some(12.0));
+    assert!(updated.mono_size_pt.is_finite());
+    assert_eq!(updated.mono_size_pt, 12.0);
+}

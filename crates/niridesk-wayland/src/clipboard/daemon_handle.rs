@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use super::engine::ClipboardEngine;
 use super::pipe_io::create_nonblocking_pipe;
 use super::protocol_mime::{
-    ClipboardError, ClipboardEvent, DataControlProtocol, MAX_CLIPBOARD_BYTES,
+    ClipboardError, ClipboardEvent, DataControlProtocol, MAX_CLIPBOARD_BYTES, is_safe_mime_type,
 };
 
 enum DaemonCommand {
@@ -110,7 +110,7 @@ impl ClipboardDaemonHandle {
                         continue;
                     };
                     prepare_spin_streak = 0;
-                    let wl_fd = engine.as_fd().as_raw_fd();
+                    let wl_fd = read_guard.connection_fd().as_raw_fd();
                     let mut pfds = Vec::with_capacity(2 + engine.state.pending_receives.len());
                     pfds.push(libc::pollfd {
                         fd: wl_fd,
@@ -139,7 +139,9 @@ impl ClipboardDaemonHandle {
                     }
 
                     // SAFETY: All `pfds` descriptors (`wl_fd`, `wakeup_read`, `pending_receives`) are valid open FDs.
-                    let prc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, timeout_ms) };
+                    let prc = unsafe {
+                        libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms)
+                    };
                     if prc < 0 {
                         let err = io::Error::last_os_error();
                         if err.kind() == io::ErrorKind::Interrupted {
@@ -149,19 +151,26 @@ impl ClipboardDaemonHandle {
                     }
 
                     if (pfds[1].revents & libc::POLLIN) != 0 {
-                        // Drain wakeup pipe bytes.
-                        // SAFETY: `wakeup_read` is valid and `drain_buf` is writable stack memory.
-                        unsafe {
-                            while libc::read(
-                                wakeup_read.as_raw_fd(),
-                                drain_buf.as_mut_ptr().cast::<libc::c_void>(),
-                                drain_buf.len(),
-                            ) > 0
-                            {}
+                        // Drain wakeup pipe bytes with a bounded loop so a poke flood cannot starve dispatch.
+                        for _ in 0..16 {
+                            // SAFETY: `wakeup_read` is valid and `drain_buf` is writable stack memory.
+                            let n = unsafe {
+                                libc::read(
+                                    wakeup_read.as_raw_fd(),
+                                    drain_buf.as_mut_ptr().cast::<libc::c_void>(),
+                                    drain_buf.len(),
+                                )
+                            };
+                            if n <= 0 {
+                                break;
+                            }
                         }
                     }
 
-                    if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                    if (pfds[0].revents
+                        & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                        != 0
+                    {
                         match read_guard.read() {
                             Ok(_) => {}
                             Err(wayland_client::backend::WaylandError::Io(err))
@@ -219,11 +228,15 @@ impl ClipboardDaemonHandle {
                 limit: MAX_CLIPBOARD_BYTES,
             });
         }
+        let mime = mime.into();
+        if !mime.trim().is_empty() && !is_safe_mime_type(mime.trim()) {
+            return Err(ClipboardError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid clipboard MIME type",
+            )));
+        }
         self.cmd_tx
-            .send(DaemonCommand::SetClipboard {
-                mime: mime.into(),
-                bytes,
-            })
+            .send(DaemonCommand::SetClipboard { mime, bytes })
             .map_err(|_| ClipboardError::ChannelClosed)?;
         self.poke_wakeup();
         Ok(())

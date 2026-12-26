@@ -11,14 +11,34 @@ use serde::{Deserialize, Serialize};
 use crate::contrast::{AnsiPalette, Rgb};
 use crate::i18n::{IntoUiLocale, UiLocale};
 
-/// Validate a user-supplied font family or XDG icon theme name so CSS/KDL/INI metacharacters and
-/// control bytes cannot inject syntax while keeping spaces, commas, hyphens, and CJK names intact.
-pub(super) fn is_safe_token_name(s: &str) -> bool {
+/// Return `true` if `c` is one of the canonical 17 invisible Unicode Bidi/format characters
+/// (`U+061C`, `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`).
+pub(crate) fn is_bidi_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Validate a user-supplied font family or XDG icon theme name so CSS/KDL/INI metacharacters,
+/// comment breakouts, control bytes, and invisible Bidi chars cannot inject syntax while keeping
+/// spaces, commas, hyphens, and CJK names intact.
+pub(crate) fn is_safe_token_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
-        && !s
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '\0' | ';' | '{' | '}' | '"' | '\'' | '\\'))
+        && !s.contains("/*")
+        && !s.contains("*/")
+        && !s.contains("//")
+        && !s.chars().any(|c| {
+            c.is_control()
+                || is_bidi_format_char(c)
+                || matches!(c, '\0' | ';' | '{' | '}' | '"' | '\'' | '\\')
+        })
 }
 
 /// Architectural spacing rhythm scale shared across Shell surfaces & Studio panels.
@@ -460,7 +480,13 @@ impl ResolvedTheme {
             self.mono_family = mono.to_string();
         }
         if let Some(pt) = mono_size_pt.filter(|v| v.is_finite() && (6.0..=48.0).contains(v)) {
-            self.mono_size_pt = ((pt * self.font_scale) * 10.0).round() / 10.0;
+            let scale = if self.font_scale.is_finite() {
+                self.font_scale
+                    .clamp(super::MIN_FONT_SCALE, super::MAX_FONT_SCALE)
+            } else {
+                1.0
+            };
+            self.mono_size_pt = ((pt * scale) * 10.0).round() / 10.0;
         }
         self
     }

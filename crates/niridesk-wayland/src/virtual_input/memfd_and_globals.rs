@@ -118,6 +118,12 @@ pub fn create_memfd_with_bytes(name: &CStr, bytes: &[u8]) -> io::Result<OwnedFd>
             }
             return Err(err);
         }
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "memfd write returned 0 bytes",
+            ));
+        }
         written += n as usize;
     }
 

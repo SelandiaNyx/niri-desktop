@@ -8,7 +8,7 @@ use niridesk_ipc::{
 };
 
 use super::parse_subcommand::parse_subcommand;
-use super::types::{CliCommand, CliInvocation, CliParseError, OutputFormat};
+use super::types::{CliCommand, CliInvocation, CliParseError, OutputFormat, validate_socket_path};
 
 pub fn resolve_studio_tab_alias(raw: &str) -> Option<StudioTab> {
     let normalized = raw.trim().to_ascii_lowercase();
@@ -146,18 +146,11 @@ where
                         reason: "missing socket path".to_string(),
                     });
                 };
-                socket_path = Some(PathBuf::from(val));
+                socket_path = Some(validate_socket_path(val)?);
                 idx += 2;
             }
             _ if tok.starts_with("--socket=") => {
-                let val = &tok["--socket=".len()..];
-                if val.is_empty() {
-                    return Err(CliParseError::InvalidArgument {
-                        command: "--socket".to_string(),
-                        reason: "empty socket path".to_string(),
-                    });
-                }
-                socket_path = Some(PathBuf::from(val));
+                socket_path = Some(validate_socket_path(&tok["--socket=".len()..])?);
                 idx += 1;
             }
             _ => {
@@ -465,7 +458,9 @@ pub(super) fn parse_step_i16(cmd: &str, raw: Option<&String>, default: i16) -> R
     let Some(token) = raw else {
         return Ok(default);
     };
-    let trimmed = token.trim().trim_end_matches('%').trim_start_matches('+');
+    let base = token.trim();
+    let no_pct = base.strip_suffix('%').unwrap_or(base);
+    let trimmed = no_pct.strip_prefix('+').unwrap_or(no_pct);
     let step = trimmed.parse::<i16>().map_err(|_| CliParseError::InvalidArgument {
         command: cmd.to_string(),
         reason: format!("invalid step '{token}' (expected positive integer 1..=100)"),

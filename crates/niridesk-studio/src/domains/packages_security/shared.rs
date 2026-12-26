@@ -13,6 +13,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::rc::Rc;
 use std::time::Duration;
@@ -31,6 +34,7 @@ use crate::domains::{DesktopAppIndex, DomainCoordinator};
 use crate::runtime::StudioRuntime;
 
 pub(super) const PKG_BROWSER_DEFAULT_LIMIT: usize = 160;
+const SANITIZED_TERM_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PkgBrowserTab {
@@ -108,61 +112,22 @@ impl DomainSyncHooks {
         }
     }
 
-    pub fn trigger_store(&self) {
-        let cb = self.refresh_store_ui.borrow().clone();
-        if let Some(f) = cb {
-            f();
-        }
+    fn trigger_void(slot: &VoidHook) {
+        let cb = slot.borrow().clone();
+        if let Some(f) = cb { f(); }
     }
 
-    pub fn trigger_repo(&self) {
-        let cb = self.refresh_repo_ui.borrow().clone();
-        if let Some(f) = cb {
-            f();
-        }
-    }
-
-    pub fn trigger_browser(&self) {
-        let cb = self.refresh_browser_ui.borrow().clone();
-        if let Some(f) = cb {
-            f();
-        }
-    }
-
+    pub fn trigger_store(&self) { Self::trigger_void(&self.refresh_store_ui); }
+    pub fn trigger_repo(&self) { Self::trigger_void(&self.refresh_repo_ui); }
+    pub fn trigger_browser(&self) { Self::trigger_void(&self.refresh_browser_ui); }
     pub fn trigger_inventory(&self, rep: ArchPackageReport, refresh_updates: bool) {
         let cb = self.refresh_inventory_ui.borrow().clone();
-        if let Some(f) = cb {
-            f(rep, refresh_updates);
-        }
+        if let Some(f) = cb { f(rep, refresh_updates); }
     }
-
-    pub fn trigger_ports_rules(&self) {
-        let cb = self.refresh_ports_rules.borrow().clone();
-        if let Some(f) = cb {
-            f();
-        }
-    }
-
-    pub fn trigger_live_containers(&self) {
-        let cb = self.refresh_live_containers_ui.borrow().clone();
-        if let Some(f) = cb {
-            f();
-        }
-    }
-
-    pub fn trigger_aur_onboarding(&self) {
-        let cb = self.refresh_aur_onboarding_ui.borrow().clone();
-        if let Some(f) = cb {
-            f();
-        }
-    }
-
-    pub fn trigger_deprecated_migration(&self) {
-        let cb = self.refresh_deprecated_migration_ui.borrow().clone();
-        if let Some(f) = cb {
-            f();
-        }
-    }
+    pub fn trigger_ports_rules(&self) { Self::trigger_void(&self.refresh_ports_rules); }
+    pub fn trigger_live_containers(&self) { Self::trigger_void(&self.refresh_live_containers_ui); }
+    pub fn trigger_aur_onboarding(&self) { Self::trigger_void(&self.refresh_aur_onboarding_ui); }
+    pub fn trigger_deprecated_migration(&self) { Self::trigger_void(&self.refresh_deprecated_migration_ui); }
 }
 
 pub(super) fn set_flow_children_unfocusable(flow: &gtk4::FlowBox) {
@@ -365,6 +330,32 @@ pub(super) fn sync_after_package_mutation(
     );
 }
 
+fn is_safe_env_value(val: &OsStr) -> bool {
+    let b = val.as_bytes();
+    !b.is_empty() && !b.iter().any(u8::is_ascii_control)
+}
+fn is_safe_abs_path(val: &OsStr) -> bool {
+    is_safe_env_value(val)
+        && val.as_bytes().starts_with(b"/")
+        && !Path::new(val).components().any(|c| matches!(c, Component::ParentDir))
+}
+fn is_safe_wayland_display(val: &OsStr) -> bool {
+    let b = val.as_bytes();
+    is_safe_env_value(val) && if b.starts_with(b"/") { is_safe_abs_path(val) } else { b != b"." && b != b".." && !b.contains(&b'/') }
+}
+fn resolve_term_bin(bin: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let is_exec = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0);
+    if bin.is_empty() || bin.as_bytes().iter().any(u8::is_ascii_control) { return None; }
+    if bin.contains('/') {
+        let p = Path::new(bin);
+        return (is_safe_abs_path(p.as_os_str()) && is_exec(p)).then(|| p.to_path_buf());
+    }
+    if matches!(bin, "." | "..") || bin.starts_with('-') { return None; }
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var).find_map(|d| is_safe_abs_path(d.as_os_str()).then(|| d.join(bin)).filter(|c| is_exec(c)))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_terminal_command_with_refresh(
     argv_res: Result<Vec<String>, SystemOpsError>,
@@ -409,13 +400,27 @@ pub(super) fn spawn_terminal_command_with_refresh(
         runtime,
         async move {
             tokio::task::spawn_blocking(move || {
-                let mut child = std::process::Command::new(&argv[0])
-                    .args(&argv[1..])
+                let bin = resolve_term_bin(&argv[0])
+                    .ok_or_else(|| "terminal executable not found in absolute PATH".to_string())?;
+                let mut cmd = std::process::Command::new(bin);
+                cmd.args(&argv[1..])
+                    .env_clear()
+                    .env("PATH", SANITIZED_TERM_PATH)
+                    .env("LC_ALL", "C")
+                    .env("NO_COLOR", "1")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .map_err(|e| e.to_string())?;
+                    .stderr(Stdio::null());
+                for key in ["HOME", "XDG_RUNTIME_DIR", "NIRI_SOCKET"] {
+                    if let Some(v) = std::env::var_os(key).filter(|v| is_safe_abs_path(v)) { cmd.env(key, v); }
+                }
+                if let Some(v) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").filter(|v| is_safe_env_value(v)) {
+                    cmd.env("DBUS_SESSION_BUS_ADDRESS", v);
+                }
+                if let Some(v) = std::env::var_os("WAYLAND_DISPLAY").filter(|v| is_safe_wayland_display(v)) {
+                    cmd.env("WAYLAND_DISPLAY", v);
+                }
+                let mut child = cmd.spawn().map_err(|e| e.to_string())?;
                 let _ = std::thread::Builder::new()
                     .name("niridesk-term-wait".to_string())
                     .spawn(move || {

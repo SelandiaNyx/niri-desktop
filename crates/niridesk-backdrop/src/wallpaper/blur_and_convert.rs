@@ -8,23 +8,31 @@
 use cairo::{Format, ImageSurface};
 use gdk_pixbuf::{Colorspace, InterpType, Pixbuf};
 
+use super::cache::is_valid_pixel_count;
+
 pub fn soften_wallpaper_pixbuf_to_surface(
     src: &Pixbuf,
     target_w: i32,
     target_h: i32,
     blur_enabled: bool,
 ) -> Result<ImageSurface, String> {
-    if target_w <= 0 || target_h <= 0 {
+    if !is_valid_pixel_count(target_w, target_h) {
         return Err(format!("Invalid target dimensions: {target_w}x{target_h}"));
     }
-    let sw = src.width().max(1);
-    let sh = src.height().max(1);
+    let sw = src.width();
+    let sh = src.height();
+    if sw <= 0 || sh <= 0 {
+        return Err(format!("Invalid source Pixbuf dimensions: {sw}x{sh}"));
+    }
 
     let scale = (f64::from(target_w) / f64::from(sw)).max(f64::from(target_h) / f64::from(sh));
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(format!("Invalid crop scale for {sw}x{sh} -> {target_w}x{target_h}"));
+    }
     let crop_w = ((f64::from(target_w) / scale).round() as i32).clamp(1, sw);
     let crop_h = ((f64::from(target_h) / scale).round() as i32).clamp(1, sh);
-    let crop_x = ((sw - crop_w) / 2).max(0);
-    let crop_y = ((sh - crop_h) / 2).max(0);
+    let crop_x = ((sw - crop_w) / 2).clamp(0, sw - crop_w);
+    let crop_y = ((sh - crop_h) / 2).clamp(0, sh - crop_h);
 
     let cropped = src.new_subpixbuf(crop_x, crop_y, crop_w, crop_h);
 
@@ -37,12 +45,27 @@ pub fn soften_wallpaper_pixbuf_to_surface(
 
     let blur_w = (target_w / 4).clamp(160, 1280);
     let blur_h = (target_h / 4).clamp(90, 720);
+    let blur_w_u = usize::try_from(blur_w).map_err(|_| "Invalid blur width".to_string())?;
+    let blur_h_u = usize::try_from(blur_h).map_err(|_| "Invalid blur height".to_string())?;
     let small = cropped
         .scale_simple(blur_w, blur_h, InterpType::Bilinear)
         .ok_or_else(|| "Pixbuf downscale failed".to_string())?;
+    if small.bits_per_sample() != 8 {
+        return Err(format!(
+            "Unsupported downscaled Pixbuf bits_per_sample: {}",
+            small.bits_per_sample()
+        ));
+    }
 
     let mut rgb_planar = extract_rgb_tight(&small);
-    box_blur_rgb_3pass(&mut rgb_planar, blur_w as usize, blur_h as usize, 7);
+    let expected_len = blur_w_u
+        .checked_mul(blur_h_u)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| "Blur buffer size overflow".to_string())?;
+    if rgb_planar.len() != expected_len {
+        return Err("Extracted RGB buffer length mismatch".to_string());
+    }
+    box_blur_rgb_3pass(&mut rgb_planar, blur_w_u, blur_h_u, 7);
 
     let blurred_pb = Pixbuf::from_mut_slice(
         rgb_planar,
@@ -68,42 +91,48 @@ pub fn extract_rgb_tight(pb: &Pixbuf) -> Vec<u8> {
     let h = pb.height().max(0) as usize;
     let stride = pb.rowstride().max(0) as usize;
     let n_chan = pb.n_channels().max(0) as usize;
-    let Some(total_bytes) = w.checked_mul(h).and_then(|n| n.checked_mul(3)) else {
+    let Some(row_bytes) = w.checked_mul(3) else {
         return Vec::new();
     };
-    let mut out = vec![0_u8; total_bytes];
+    let Some(total_bytes) = row_bytes.checked_mul(h) else {
+        return Vec::new();
+    };
     if w == 0 || h == 0 || n_chan == 0 {
-        return out;
+        return Vec::new();
     }
+    let mut out = vec![0_u8; total_bytes];
 
     let bytes = pb.read_pixel_bytes();
     let src = bytes.as_ref();
-    for y in 0..h {
-        let Some(row) = src.get(y * stride..) else {
+    for (y, dst_row) in out.chunks_exact_mut(row_bytes).enumerate() {
+        let Some(row_off) = y.checked_mul(stride) else {
             break;
         };
-        let dst_row = &mut out[y * w * 3..(y + 1) * w * 3];
+        let Some(row) = src.get(row_off..) else {
+            break;
+        };
         if n_chan < 3 {
-            for x in 0..w {
-                let p = x * n_chan;
+            for (x, dst_px) in dst_row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let Some(p) = x.checked_mul(n_chan) else {
+                    break;
+                };
                 let Some(&gray) = row.get(p) else {
                     break;
                 };
-                let d = x * 3;
-                dst_row[d] = gray;
-                dst_row[d + 1] = gray;
-                dst_row[d + 2] = gray;
+                *dst_px = [gray, gray, gray];
             }
         } else {
-            for x in 0..w {
-                let p = x * n_chan;
-                if p + 2 >= row.len() {
+            for (x, dst_px) in dst_row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let Some(p) = x.checked_mul(n_chan) else {
                     break;
-                }
-                let d = x * 3;
-                dst_row[d] = row[p];
-                dst_row[d + 1] = row[p + 1];
-                dst_row[d + 2] = row[p + 2];
+                };
+                let Some(end) = p.checked_add(3) else {
+                    break;
+                };
+                let Some(src_px) = row.get(p..end) else {
+                    break;
+                };
+                *dst_px = [src_px[0], src_px[1], src_px[2]];
             }
         }
     }
@@ -124,8 +153,17 @@ pub fn box_blur_rgb_3pass(buf: &mut [u8], w: usize, h: usize, radius: usize) {
     if r == 0 {
         return;
     }
+    let Some(kernel_usize) = r.checked_mul(2).and_then(|v| v.checked_add(1)) else {
+        return;
+    };
+    // Strict `<` guarantees `(kernel + 1) * 255 <= u32::MAX` during the add-before-subtract step.
+    if kernel_usize >= (u32::MAX / 255) as usize {
+        return;
+    }
+    let Ok(kernel) = u32::try_from(kernel_usize) else {
+        return;
+    };
     let mut scratch = vec![0_u8; required];
-    let kernel = (2 * r + 1) as u32;
 
     for _ in 0..3 {
         for y in 0..h {
@@ -147,7 +185,7 @@ pub fn box_blur_rgb_3pass(buf: &mut [u8], w: usize, h: usize, radius: usize) {
                 scratch[d + 2] = (sum_b / kernel) as u8;
 
                 let remove_x = x.saturating_sub(r);
-                let add_x = (x + r + 1).min(w - 1);
+                let add_x = x.saturating_add(r).saturating_add(1).min(w - 1);
                 let pr = row_off + remove_x * 3;
                 let pa = row_off + add_x * 3;
                 sum_r = sum_r + u32::from(buf[pa]) - u32::from(buf[pr]);
@@ -174,7 +212,7 @@ pub fn box_blur_rgb_3pass(buf: &mut [u8], w: usize, h: usize, radius: usize) {
                 buf[d + 2] = (sum_b / kernel) as u8;
 
                 let remove_y = y.saturating_sub(r);
-                let add_y = (y + r + 1).min(h - 1);
+                let add_y = y.saturating_add(r).saturating_add(1).min(h - 1);
                 let pr = (remove_y * w + x) * 3;
                 let pa = (add_y * w + x) * 3;
                 sum_r = sum_r + u32::from(scratch[pa]) - u32::from(scratch[pr]);

@@ -13,7 +13,7 @@
 
 use std::env;
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -217,6 +217,12 @@ pub(super) async fn supervise_studio_child(
     });
 }
 
+/// Linker and shell startup variables stripped from launched GUI children while preserving session
+/// variables (`WAYLAND_DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`, `HOME`,
+/// `NIRI_SOCKET`, `DISPLAY`, `PATH`, etc.).
+pub(super) const STRIPPED_GUI_ENV_VARS: &[&str] =
+    &["LD_PRELOAD", "LD_AUDIT", "BASH_ENV", "ENV", "CDPATH"];
+
 /// Return `true` when `path` is a regular file with at least one POSIX execute bit set.
 pub(super) fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -224,12 +230,31 @@ pub(super) fn is_executable_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
 }
 
+/// Return `true` when `dir` is an absolute path without `..` traversal or ASCII control bytes.
+pub(super) fn is_safe_abs_dir(dir: &Path) -> bool {
+    let raw = dir.as_os_str().as_encoded_bytes();
+    !raw.is_empty()
+        && !raw.iter().any(|&b| b < 0x20 || b == 0x7f)
+        && dir.is_absolute()
+        && !dir.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+/// Return `true` when `path` is a safe absolute path pointing to a regular executable file.
+pub(super) fn is_safe_abs_executable(path: &Path) -> bool {
+    is_safe_abs_dir(path) && is_executable_file(path)
+}
+
 fn is_valid_binary_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\0'])
+        && !name.chars().any(char::is_control)
 }
 
 /// Resolve an executable binary checking `sibling_dir` first (for cargo `target/` runs without
-/// PATH installation) before scanning `search_path`. Rejects invalid names and non-executable files.
+/// PATH installation) before scanning `search_path`. Rejects invalid names, relative or `..`
+/// directories, and non-executable files.
 pub(super) fn resolve_binary_in_dirs(
     name: &str,
     sibling_dir: Option<&Path>,
@@ -238,7 +263,9 @@ pub(super) fn resolve_binary_in_dirs(
     if !is_valid_binary_name(name) {
         return None;
     }
-    if let Some(dir) = sibling_dir {
+    if let Some(dir) = sibling_dir
+        && is_safe_abs_dir(dir)
+    {
         let sibling = dir.join(name);
         if is_executable_file(&sibling) {
             return Some(sibling);
@@ -246,9 +273,23 @@ pub(super) fn resolve_binary_in_dirs(
     }
     let path_var = search_path?;
     env::split_paths(path_var)
-        .filter(|d| !d.as_os_str().is_empty() && d.is_absolute())
+        .filter(|d| is_safe_abs_dir(d))
         .map(|d| d.join(name))
         .find(|p| is_executable_file(p))
+}
+
+/// Resolve a launch program string strictly to a safe absolute executable path before spawning.
+/// Accepts either an already-absolute regular executable without `..`/control bytes or a bare
+/// binary name resolved from absolute `search_path` entries (never cwd-relative paths).
+fn resolve_launch_program(program: &str, search_path: Option<&OsStr>) -> Option<PathBuf> {
+    if program.is_empty() || program.chars().any(|c| c.is_control() || c == '\0') {
+        return None;
+    }
+    let path = Path::new(program);
+    if path.is_absolute() {
+        return is_safe_abs_executable(path).then(|| path.to_path_buf());
+    }
+    resolve_binary_in_dirs(program, None, search_path)
 }
 
 pub(super) fn resolve_sibling_or_path_binary(name: &str) -> Option<PathBuf> {
@@ -272,7 +313,7 @@ pub(in crate::backend) fn executable_in_path(bin: &str, search_path: Option<&str
         return false;
     };
     env::split_paths(path_var)
-        .filter(|dir| !dir.as_os_str().is_empty() && dir.is_absolute())
+        .filter(|dir| is_safe_abs_dir(dir))
         .any(|dir| is_executable_file(&dir.join(bin)))
 }
 
@@ -376,8 +417,13 @@ fn spawn_studio_with_spec(
     spec: &StudioLaunchSpec,
     fallback_spec: impl FnOnce() -> StudioLaunchSpec,
 ) -> Option<Child> {
+    let env_path = env::var_os("PATH");
     let spawn_with = |program: &str, args: &[String]| -> Option<Child> {
-        let mut cmd = Command::new(program);
+        let exe = resolve_launch_program(program, env_path.as_deref())?;
+        let mut cmd = Command::new(exe);
+        for key in STRIPPED_GUI_ENV_VARS {
+            cmd.env_remove(key);
+        }
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

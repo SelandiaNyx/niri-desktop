@@ -116,7 +116,14 @@ impl StageRailState {
 
         let mut end_controls_order: Vec<String> = Vec::with_capacity(MAX_STAGE_END_CONTROL_SLOTS);
         for raw in &self.end_controls_order {
-            let norm = raw.trim().to_ascii_lowercase();
+            if end_controls_order.len() == MAX_STAGE_END_CONTROL_SLOTS {
+                break;
+            }
+            let trimmed = raw.trim();
+            if trimmed.len() > 16 {
+                continue;
+            }
+            let norm = trimmed.to_ascii_lowercase();
             if CANONICAL_STAGE_END_CONTROLS.contains(&norm.as_str())
                 && !end_controls_order.iter().any(|s| s == &norm)
             {

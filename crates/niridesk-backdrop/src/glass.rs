@@ -17,33 +17,69 @@ use crate::RenderError;
 
 #[inline]
 pub fn optical_scale(phys_height: f64, scale_factor: f64) -> f64 {
-    let s = scale_factor.clamp(0.75, 4.0);
-    s * (phys_height / (1080.0 * s)).clamp(1.0, 1.18)
+    let s = if scale_factor.is_finite() {
+        scale_factor.clamp(0.75, 4.0)
+    } else {
+        1.0
+    };
+    let ratio = if phys_height.is_finite() {
+        (phys_height / (1080.0 * s)).clamp(1.0, 1.18)
+    } else {
+        1.0
+    };
+    s * ratio
 }
 
 #[inline]
 pub fn set_rgb_alpha(cr: &Context, color: Rgb, alpha: f64) {
+    let a = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     cr.set_source_rgba(
         f64::from(color.r) / 255.0,
         f64::from(color.g) / 255.0,
         f64::from(color.b) / 255.0,
-        alpha.clamp(0.0, 1.0),
+        a,
     );
 }
 
 #[inline]
 pub fn add_stop_rgb(grad: &cairo::Gradient, offset: f64, color: Rgb, alpha: f64) {
+    if !offset.is_finite() {
+        return;
+    }
+    let a = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     grad.add_color_stop_rgba(
-        offset,
+        offset.clamp(0.0, 1.0),
         f64::from(color.r) / 255.0,
         f64::from(color.g) / 255.0,
         f64::from(color.b) / 255.0,
-        alpha.clamp(0.0, 1.0),
+        a,
     );
 }
 
 pub fn rounded_rect(cr: &Context, x: f64, y: f64, w: f64, h: f64, radius: f64) {
-    let r = radius.clamp(0.0, (w.min(h)) * 0.5);
+    if !x.is_finite()
+        || !y.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+        || w <= 0.0
+        || h <= 0.0
+    {
+        return;
+    }
+    let max_r = w.min(h) * 0.5;
+    let r = if radius.is_finite() {
+        radius.clamp(0.0, max_r)
+    } else {
+        0.0
+    };
     cr.new_sub_path();
     if r <= 0.1 {
         cr.rectangle(x, y, w, h);
@@ -75,26 +111,42 @@ pub fn hero_font_scale(theme: &ResolvedTheme) -> f64 {
 /// `niri_blur_enabled` (raising floor slightly when backdrop blur is disabled).
 #[inline]
 pub fn glass_surface_alpha(theme: &ResolvedTheme, tier_scale: f64, use_osd: bool) -> f64 {
-    let base = if use_osd {
+    let raw_base = if use_osd {
         f64::from(theme.elevation.osd_opacity)
     } else {
         f64::from(theme.elevation.deck_opacity)
-    }
-    .clamp(0.65, 1.0);
+    };
+    let base = if raw_base.is_finite() {
+        raw_base.clamp(0.65, 1.0)
+    } else {
+        0.88
+    };
+    let scale = if tier_scale.is_finite() {
+        tier_scale.max(0.0)
+    } else {
+        1.0
+    };
     let blur_lift = if theme.elevation.niri_blur_enabled {
         0.0
     } else {
         0.08
     };
     let polarity_lift = if theme.mode.is_dark() { 0.0 } else { 0.06 };
-    (base * tier_scale + blur_lift + polarity_lift).clamp(0.42, 0.97)
+    (base * scale + blur_lift + polarity_lift).clamp(0.42, 0.97)
+}
+
+#[inline]
+fn clamp_corner_radius(base_px: f64, box_h: f64, s: f64) -> f64 {
+    if !box_h.is_finite() || box_h <= 0.0 {
+        return 0.0;
+    }
+    let scale = if s.is_finite() { s.max(0.0) } else { 1.0 };
+    (base_px * scale).round().clamp(0.0, box_h * 0.5)
 }
 
 /// Pill/badge corner radius derived directly from `theme.geometry.pill_radius_px`.
 pub fn pill_corner_radius(theme: &ResolvedTheme, box_h: f64, s: f64) -> f64 {
-    (f64::from(theme.geometry.pill_radius_px) * s)
-        .round()
-        .min(box_h * 0.5)
+    clamp_corner_radius(f64::from(theme.geometry.pill_radius_px), box_h, s)
 }
 
 /// Password capsule corner radius honoring `theme.geometry` (`pill_radius_px` for `SoftTactile`
@@ -105,14 +157,12 @@ pub fn capsule_corner_radius(theme: &ResolvedTheme, box_h: f64, s: f64) -> f64 {
     } else {
         f64::from(theme.geometry.card_radius_px)
     };
-    (base_px * s).round().min(box_h * 0.5)
+    clamp_corner_radius(base_px, box_h, s)
 }
 
 /// Interactive keycap/control corner radius derived directly from `theme.geometry.control_radius_px`.
 pub fn control_corner_radius(theme: &ResolvedTheme, box_h: f64, s: f64) -> f64 {
-    (f64::from(theme.geometry.control_radius_px) * s)
-        .round()
-        .min(box_h * 0.5)
+    clamp_corner_radius(f64::from(theme.geometry.control_radius_px), box_h, s)
 }
 
 /// Draw a Liquid Glass v2 1px inset top specular highlight arc inside a rounded surface
@@ -128,6 +178,20 @@ pub fn draw_liquid_glass_specular_rim(
     s: f64,
     dark: bool,
 ) -> Result<(), RenderError> {
+    if !x.is_finite()
+        || !y.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+        || w <= 0.0
+        || h <= 0.0
+    {
+        return Ok(());
+    }
+    let s = if s.is_finite() {
+        s.clamp(0.25, 8.0)
+    } else {
+        1.0
+    };
     cr.save()?;
     rounded_rect(cr, x, y, w, h, radius);
     cr.clip();
@@ -159,6 +223,14 @@ pub fn draw_architectural_corner_ticks(
     s: f64,
     theme: &ResolvedTheme,
 ) {
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let s = if s.is_finite() {
+        s.clamp(0.25, 8.0)
+    } else {
+        1.0
+    };
     let r = &theme.roles;
     let margin = (32.0 * s).round();
     let tick = (18.0 * s).round();
@@ -189,6 +261,15 @@ pub fn draw_contrast_scrim_halo(
     scrim_rgb: Rgb,
     peak_alpha: f64,
 ) -> Result<(), RenderError> {
+    if !cx.is_finite()
+        || !cy.is_finite()
+        || !radius.is_finite()
+        || !peak_alpha.is_finite()
+        || radius <= 0.0
+        || peak_alpha <= 0.0
+    {
+        return Ok(());
+    }
     let grad = RadialGradient::new(cx, cy, radius * 0.12, cx, cy, radius);
     add_stop_rgb(&grad, 0.0, scrim_rgb, peak_alpha);
     add_stop_rgb(&grad, 0.58, scrim_rgb, peak_alpha * 0.45);

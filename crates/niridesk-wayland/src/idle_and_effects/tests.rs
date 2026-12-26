@@ -82,3 +82,14 @@ fn kelvin_gamma_ramps_sanitize_non_finite_brightness() {
     assert_eq!(inf_ramps.red, baseline.red);
     assert_ne!(nan_ramps.red[255], 0);
 }
+
+#[test]
+fn gamma_ramp_to_wire_bytes_handles_mismatched_gamma_size_without_overflow() {
+    let table = GammaRampTable {
+        gamma_size: usize::MAX,
+        red: vec![0, 65535],
+        green: vec![0, 65535],
+        blue: vec![0, 65535],
+    };
+    assert_eq!(table.to_wire_bytes().len(), 6 * size_of::<u16>());
+}

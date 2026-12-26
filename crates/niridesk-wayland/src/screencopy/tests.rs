@@ -3,10 +3,10 @@
 
 use super::pixel_ops::{
     apply_output_transform_rgba, cairo_argb32_to_rgba, convert_shm_to_bgra, convert_shm_to_rgba,
-    logical_rect_to_physical_crop, rgba_to_cairo_argb32,
+    logical_rect_to_physical_crop, rgba_to_cairo_argb32, validate_shm_buffer_dims,
 };
 use super::shm_and_dispatch::ShmBufferMem;
-use super::types::{CaptureRegion, OutputTransform, ShmPixelFormat};
+use super::types::{CaptureRegion, CapturedFrame, OutputTransform, ShmPixelFormat};
 
 #[test]
 fn converts_all_four_shm_formats_with_padded_stride_and_y_invert() {
@@ -134,4 +134,53 @@ fn memfd_shm_buffer_allocation_and_readback() {
     let shm = ShmBufferMem::allocate(c"test-screencopy-shm", 4096).unwrap();
     assert_eq!(shm.as_slice().len(), 4096);
     assert!(shm.as_slice().iter().all(|&b| b == 0));
+}
+
+#[test]
+fn validate_shm_buffer_dims_rejects_malformed_and_oversized_offers() {
+    assert!(validate_shm_buffer_dims(0, 10, 40).is_err());
+    assert!(validate_shm_buffer_dims(10, 0, 40).is_err());
+    assert!(validate_shm_buffer_dims(10, 10, 39).is_err());
+    assert!(validate_shm_buffer_dims(u32::MAX, 1, 4).is_err());
+    assert!(validate_shm_buffer_dims(1, u32::MAX, 4).is_err());
+    assert!(validate_shm_buffer_dims(10_000, 10_000, 40_000).is_err());
+    assert_eq!(validate_shm_buffer_dims(2, 3, 12).unwrap(), (2, 3, 12, 36));
+}
+
+#[test]
+fn crop_guards_non_finite_scale_and_extreme_negative_origin() {
+    let frame = CapturedFrame {
+        width: 4,
+        height: 4,
+        rgba: vec![255; 4 * 4 * 4],
+        logical_x: 10,
+        logical_y: 20,
+        logical_width: 4,
+        logical_height: 4,
+        scale: f64::INFINITY,
+        output_name: None,
+        source_format: ShmPixelFormat::Xrgb8888,
+        y_inverted: false,
+        transform: OutputTransform::Normal,
+    };
+    let cropped = frame.crop_physical(1, 1, 2, 2).unwrap();
+    assert_eq!(cropped.scale, 1.0);
+    assert_eq!((cropped.logical_x, cropped.logical_y), (11, 21));
+    assert_eq!((cropped.logical_width, cropped.logical_height), (2, 2));
+
+    let tiny_scale_frame = CapturedFrame {
+        logical_x: i32::MAX - 5,
+        scale: 1e-300,
+        ..frame
+    };
+    let sat = tiny_scale_frame.crop_physical(2, 0, 2, 2).unwrap();
+    assert_eq!(sat.logical_x, i32::MAX);
+    assert_eq!(sat.logical_width, u32::MAX);
+
+    let wide = CaptureRegion::new(-1_500_000_000, 0, 3_000_000_000, 1000);
+    let sel = CaptureRegion::new(1_000_000_000, 0, 100, 100);
+    assert_eq!(
+        logical_rect_to_physical_crop(sel, wide, 3000, 1000),
+        Some((2500, 0, 1, 100))
+    );
 }

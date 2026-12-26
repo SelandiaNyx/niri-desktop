@@ -36,9 +36,10 @@ pub(super) fn parse_volume_command(
                     reason: "missing target percent for 'volume set <0..150>'".to_string(),
                 });
             };
-            let pct = raw
-                .trim()
-                .trim_end_matches('%')
+            let trimmed = raw.trim();
+            let pct = trimmed
+                .strip_suffix('%')
+                .unwrap_or(trimmed)
                 .parse::<u16>()
                 .map_err(|_| CliParseError::InvalidArgument {
                     command: cmd.to_string(),
@@ -94,9 +95,10 @@ pub(super) fn parse_brightness_command(
                     reason: "missing target percent for 'brightness set <0..100>'".to_string(),
                 });
             };
-            let pct = raw
-                .trim()
-                .trim_end_matches('%')
+            let trimmed = raw.trim();
+            let pct = trimmed
+                .strip_suffix('%')
+                .unwrap_or(trimmed)
                 .parse::<u8>()
                 .map_err(|_| CliParseError::InvalidArgument {
                     command: cmd.to_string(),
@@ -221,6 +223,12 @@ pub(super) fn parse_launch_command(
     } else {
         tail.to_vec()
     };
+    if extra_args.iter().any(|a| a.contains('\0')) {
+        return Err(CliParseError::InvalidArgument {
+            command: cmd.to_string(),
+            reason: "launch argument must not contain NUL bytes".to_string(),
+        });
+    }
 
     match target.as_str() {
         "terminal" | "term" => Ok(CliCommand::Launch {
@@ -243,12 +251,18 @@ pub(super) fn parse_launch_command(
             category: LaunchCategory::Input,
             extra_args,
         }),
-        "audio" | "sound" => Ok(CliCommand::Rpc(DaemonRequest::Studio(Some(
-            StudioTab::AudioCapture,
-        )))),
-        "network" | "bluetooth" => Ok(CliCommand::Rpc(DaemonRequest::Studio(Some(
-            StudioTab::NetworkRemote,
-        )))),
+        "audio" | "sound" => {
+            ensure_no_extra_args(cmd, tail)?;
+            Ok(CliCommand::Rpc(DaemonRequest::Studio(Some(
+                StudioTab::AudioCapture,
+            ))))
+        }
+        "network" | "bluetooth" => {
+            ensure_no_extra_args(cmd, tail)?;
+            Ok(CliCommand::Rpc(DaemonRequest::Studio(Some(
+                StudioTab::NetworkRemote,
+            ))))
+        }
         other => Err(CliParseError::InvalidArgument {
             command: cmd.to_string(),
             reason: format!(

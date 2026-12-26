@@ -12,13 +12,17 @@
 //!     (`format_doctor_bundle_success`).
 //! - **Explicitly does NOT own**: PII redaction rules, DRM/sysfs probing, or `.tar.gz` creation
 //!   (all delegated strictly to `niridesk-ctl doctor` so zero logic is duplicated).
-//! - **Safety boundaries**: Zero shell invocation, zero `sudo`, `--opt=<path>` form immune to
-//!   leading `-`, hard 20s timeout with explicit kill and bounded reap, and `512 KiB` stream cap.
+//! - **Safety boundaries**: Zero shell invocation, zero `sudo`, strict absolute binary resolution
+//!   (rejecting relative/`..`/control-char `PATH` entries), `env_clear()` with minimal validated
+//!   session allowlist (`HOME`, `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`,
+//!   `WAYLAND_DISPLAY`, `NIRI_SOCKET`), `--opt=<path>` form immune to leading `-`, hard 20s timeout
+//!   with explicit kill and bounded reap, and `512 KiB` stream cap.
 
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use niridesk_ipc::UiLocale;
@@ -30,6 +34,7 @@ use crate::i18n_helpers::format_bytes_compact;
 
 const CTL_BUNDLE_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_CTL_STREAM_BYTES: usize = 512 * 1024;
+const SANITIZED_CTL_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// Summary returned by `niridesk-ctl --json doctor --bundle <path>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,25 +89,47 @@ pub(in crate::domains::configs_audit) fn ensure_tar_gz_extension(path: PathBuf) 
     PathBuf::from(os)
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
+fn is_safe_env_value(val: &OsStr) -> bool {
+    let bytes = val.as_bytes();
+    !bytes.is_empty() && !bytes.iter().any(u8::is_ascii_control)
 }
 
-/// Locate sibling `niridesk-ctl` next to `niridesk-studio`, falling back to `PATH`.
+fn is_safe_abs_path(val: &OsStr) -> bool {
+    is_safe_env_value(val)
+        && val.as_bytes().starts_with(b"/")
+        && !Path::new(val)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+}
+
+fn is_safe_wayland_display(val: &OsStr) -> bool {
+    let bytes = val.as_bytes();
+    is_safe_env_value(val)
+        && if bytes.starts_with(b"/") {
+            is_safe_abs_path(val)
+        } else {
+            bytes != b"." && bytes != b".." && !bytes.contains(&b'/')
+        }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+}
+
+/// Locate sibling `niridesk-ctl` next to `niridesk-studio`, falling back to strict absolute `PATH`.
 pub(super) fn resolve_niridesk_ctl_binary() -> Option<PathBuf> {
     if let Ok(exe) = env::current_exe()
         && let Some(dir) = exe.parent()
     {
         let sibling = dir.join("niridesk-ctl");
-        if is_executable_file(&sibling) {
+        if is_safe_abs_path(sibling.as_os_str()) && is_executable_file(&sibling) {
             return Some(sibling);
         }
     }
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
-        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+        if !is_safe_abs_path(dir.as_os_str()) {
             continue;
         }
         let candidate = dir.join("niridesk-ctl");
@@ -156,7 +183,41 @@ pub(super) async fn export_doctor_bundle_via_ctl(
     let bin = resolve_niridesk_ctl_binary()
         .ok_or_else(|| "niridesk-ctl executable not found next to Studio or in PATH".to_string())?;
 
+    if dest_path.as_os_str().is_empty()
+        || dest_path
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .any(u8::is_ascii_control)
+    {
+        return Err("invalid diagnostic bundle destination path".to_string());
+    }
+    if !socket_path.as_os_str().is_empty()
+        && socket_path
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .any(u8::is_ascii_control)
+    {
+        return Err("invalid IPC socket path".to_string());
+    }
+
     let mut cmd = Command::new(&bin);
+    cmd.env_clear()
+        .env("PATH", SANITIZED_CTL_PATH)
+        .env("LC_ALL", "C")
+        .env("NO_COLOR", "1");
+    for key in ["HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "NIRI_SOCKET"] {
+        if let Some(val) = env::var_os(key).filter(|v| is_safe_abs_path(v)) {
+            cmd.env(key, val);
+        }
+    }
+    if let Some(val) = env::var_os("DBUS_SESSION_BUS_ADDRESS").filter(|v| is_safe_env_value(v)) {
+        cmd.env("DBUS_SESSION_BUS_ADDRESS", val);
+    }
+    if let Some(val) = env::var_os("WAYLAND_DISPLAY").filter(|v| is_safe_wayland_display(v)) {
+        cmd.env("WAYLAND_DISPLAY", val);
+    }
     if !socket_path.as_os_str().is_empty() {
         let mut sock_arg = OsString::from("--socket=");
         sock_arg.push(&socket_path);

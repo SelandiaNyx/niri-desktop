@@ -9,7 +9,8 @@
 //!       inspectors, common TCP/UDP port lookup, display aspect/scaling & PPI calculators,
 //!       IPv4 netmask <-> CIDR, frequency <-> period, radix/base converter, Arch `vercmp`,
 //!       exit status lookup, systemd `OnCalendar=` next-fire calculator, MIME/ASCII/SemVer
-//!       reference tools, MAC/EUI-64, offline JWT, & HTML entity tools, and IP/bitfield/hex tools.
+//!       reference tools, MAC/EUI-64, offline JWT, & HTML entity tools, IP/bitfield/hex tools,
+//!       and SHA-512, IEEE CRC-32, & identifier case converter tools.
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
@@ -18,7 +19,8 @@
 //!     `"cron"`, `"signal"`, `"sig"`, `"errno"`, `"char"`, `"utf8"`, `"port"`, `"ports"`,
 //!     `"aspect"`, `"res"`, `"vercmp"`, `"exit"`, `"exitcode"`, `"oncal"`, `"oncalendar"`,
 //!     `"ppi"`, `"dpi"`, `"mask"`, `"netmask"`, `"freq"`, `"period"`, `"base"`, `"radix"`,
-//!     `"mime"`, `"ascii"`, `"semver"`, `"mac"`, `"jwt"`, `"html"`, `"ip"`, `"bits"`, `"hex"`)
+//!     `"mime"`, `"ascii"`, `"semver"`, `"mac"`, `"jwt"`, `"html"`, `"ip"`, `"bits"`, `"hex"`,
+//!     `"sha512"`, `"crc32"`, `"case"`)
 //!     never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
@@ -80,6 +82,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "ip" => return sysadmin_tools::eval_ip(arg.trim()),
             "bits" => return sysadmin_tools::eval_bits(arg.trim()),
             "hex" => return sysadmin_tools::eval_hex(arg.trim()),
+            "sha512" => return sysadmin_tools::eval_sha512(arg),
+            "crc32" => return sysadmin_tools::eval_crc32(arg),
+            "case" => return sysadmin_tools::eval_case(arg),
             _ => {}
         }
     }

@@ -226,3 +226,77 @@ fn resolve_config_home_enforces_absolute_xdg_and_home_paths() {
         Some(PathBuf::from("/custom/xdg"))
     );
 }
+
+#[test]
+fn resolve_strict_executable_and_sanitized_env_enforce_boundaries() {
+    use std::collections::HashMap;
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = std::env::temp_dir().join(format!(
+        "niridesk-atomic-io-cmd-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let bin_dir = sandbox.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let exec_file = bin_dir.join("helper-ok");
+    fs::write(&exec_file, b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&exec_file, fs::Permissions::from_mode(0o755)).unwrap();
+    let nonexec_file = bin_dir.join("helper-noexec");
+    fs::write(&nonexec_file, b"nope").unwrap();
+    fs::set_permissions(&nonexec_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let path_env = OsString::from(format!("relative/bin:{}", bin_dir.display()));
+    assert_eq!(
+        commands::resolve_strict_executable("helper-ok", Some(&path_env)),
+        Some(exec_file.clone())
+    );
+    assert_eq!(
+        commands::resolve_strict_executable(exec_file.to_str().unwrap(), None),
+        Some(exec_file)
+    );
+    for bad in [
+        "",
+        ".",
+        "..",
+        "-flag",
+        "./helper-ok",
+        "bin/helper-ok",
+        "/usr/bin/../bin/true",
+        "helper-ok\0evil",
+        "helper-ok\nevil",
+        "helper-noexec",
+    ] {
+        assert_eq!(
+            commands::resolve_strict_executable(bad, Some(&path_env)),
+            None,
+            "expected strict rejection for {bad:?}"
+        );
+    }
+
+    let mut cmd = Command::new("helper-ok");
+    cmd.env("UNTRUSTED_KEY", "bad");
+    commands::apply_sanitized_env(&mut cmd);
+    let envs: HashMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
+    assert!(!envs.contains_key(OsStr::new("UNTRUSTED_KEY")));
+    assert_eq!(
+        envs.get(OsStr::new("PATH")),
+        Some(&Some(OsStr::new(
+            "/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/bin"
+        )))
+    );
+    assert_eq!(
+        envs.get(OsStr::new("LC_ALL")),
+        Some(&Some(OsStr::new("C")))
+    );
+    assert_eq!(
+        envs.get(OsStr::new("NO_COLOR")),
+        Some(&Some(OsStr::new("1")))
+    );
+
+    let _ = fs::remove_dir_all(&sandbox);
+}

@@ -41,6 +41,7 @@ pub mod aur_onboarding;
 pub mod autostart;
 pub mod brightness;
 pub mod capture;
+pub(crate) mod cmd_env;
 pub mod db;
 pub mod dbus_services;
 pub mod deep_kernel;

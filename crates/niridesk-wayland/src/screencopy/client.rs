@@ -11,7 +11,9 @@ use std::time::Instant;
 
 use wayland_client::{Connection, EventQueue, Proxy};
 
-use super::pixel_ops::{apply_output_transform_rgba, convert_shm_to_rgba};
+use super::pixel_ops::{
+    apply_output_transform_rgba, convert_shm_to_rgba, validate_shm_buffer_dims,
+};
 use super::shm_and_dispatch::{ActiveFrameState, OutputRecord, ScreencopyState, ShmBufferMem};
 use super::types::{
     CaptureRegion, CapturedFrame, OutputInfo, OutputTransform, SCREENCOPY_FRAME_TIMEOUT,
@@ -139,6 +141,12 @@ impl ScreencopyClient {
                     "timed out waiting for Wayland screencopy socket readiness",
                 )));
             }
+            if (pfd.revents & libc::POLLNVAL) != 0 {
+                drop(guard);
+                return Err(ScreencopyError::Io(io::Error::from_raw_os_error(
+                    libc::EBADF,
+                )));
+            }
             if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
                 match guard.read() {
                     Ok(_) => {}
@@ -209,8 +217,12 @@ impl ScreencopyClient {
             ))
         })?;
 
-        let local_x = clipped.x - info.logical_x;
-        let local_y = clipped.y - info.logical_y;
+        let local_x = clipped.x.checked_sub(info.logical_x).ok_or_else(|| {
+            ScreencopyError::InvalidGeometry("region local_x overflows i32".into())
+        })?;
+        let local_y = clipped.y.checked_sub(info.logical_y).ok_or_else(|| {
+            ScreencopyError::InvalidGeometry("region local_y overflows i32".into())
+        })?;
         let local_w = i32::try_from(clipped.width)
             .map_err(|_| ScreencopyError::InvalidGeometry("region width exceeds i32".into()))?;
         let local_h = i32::try_from(clipped.height)
@@ -292,13 +304,26 @@ impl ScreencopyClient {
             return Err(ScreencopyError::NoSupportedFormat);
         };
 
-        let byte_size = match (offer.stride as usize).checked_mul(offer.height as usize) {
-            Some(sz) => sz,
-            None => {
-                frame.destroy();
-                let _ = self.conn.flush();
-                return Err(ScreencopyError::InvalidGeometry("shm buffer size overflow".into()));
-            }
+        let (_, _, _, byte_size) =
+            match validate_shm_buffer_dims(offer.width, offer.height, offer.stride) {
+                Ok(layout) => layout,
+                Err(err) => {
+                    frame.destroy();
+                    let _ = self.conn.flush();
+                    return Err(err);
+                }
+            };
+        let (Ok(pool_size_i32), Ok(width_i32), Ok(height_i32), Ok(stride_i32)) = (
+            i32::try_from(byte_size),
+            i32::try_from(offer.width),
+            i32::try_from(offer.height),
+            i32::try_from(offer.stride),
+        ) else {
+            frame.destroy();
+            let _ = self.conn.flush();
+            return Err(ScreencopyError::InvalidGeometry(
+                "shm buffer parameters exceed i32".into(),
+            ));
         };
         let shm_mem = match ShmBufferMem::allocate(c"niridesk-screencopy", byte_size) {
             Ok(mem) => mem,
@@ -319,18 +344,23 @@ impl ScreencopyClient {
         };
         let qh = self.event_queue.handle();
 
-        let pool = shm.create_pool(shm_mem.as_fd(), byte_size as i32, &qh, ());
+        let pool = shm.create_pool(shm_mem.as_fd(), pool_size_i32, &qh, ());
         let buffer = pool.create_buffer(
             0,
-            offer.width as i32,
-            offer.height as i32,
-            offer.stride as i32,
+            width_i32,
+            height_i32,
+            stride_i32,
             offer.format.to_wl_shm(),
             &qh,
             (),
         );
         frame.copy(&buffer);
-        self.conn.flush()?;
+        if let Err(err) = self.conn.flush() {
+            frame.destroy();
+            buffer.destroy();
+            pool.destroy();
+            return Err(ScreencopyError::Backend(err));
+        }
 
         while !self.state.frame.ready && !self.state.frame.failed {
             if let Err(err) = self.dispatch_step_with_deadline(deadline) {

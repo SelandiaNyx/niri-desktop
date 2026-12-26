@@ -11,6 +11,12 @@
 use std::process::{Command, Stdio};
 
 use super::extract_safe_http_url;
+use super::ocr_runner::find_executable_in_path;
+
+/// Linker and shell startup variables stripped from detached URL-opener children while preserving
+/// GUI session variables (`WAYLAND_DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`,
+/// `HOME`, `NIRI_SOCKET`, `DISPLAY`, `PATH`, etc.).
+const STRIPPED_GUI_ENV_VARS: &[&str] = &["LD_PRELOAD", "LD_AUDIT", "BASH_ENV", "ENV", "CDPATH"];
 
 /// Maximum text size accepted for local plain-text HTML stripping (`1 MiB`).
 const MAX_PLAIN_TEXT_INPUT_BYTES: usize = 1024 * 1024;
@@ -76,19 +82,32 @@ pub(crate) fn build_open_url_attempts(safe_url: &str) -> Vec<(&'static str, Vec<
 
 /// Launch a validated `http://` or `https://` URL detached via `gio open --` (falling back
 /// to `xdg-open` without `--`, since Arch Linux `xdg-open` rejects `--`) on a dedicated reaper
-/// thread so long-lived browsers never pin a GLib `GTask` thread-pool slot. Silently ignores any
-/// non-`http(s)` input.
+/// thread so long-lived browsers never pin a GLib `GTask` thread-pool slot. Resolves each opener
+/// strictly from absolute `$PATH` entries, strips hazardous linker/shell vars while keeping GUI
+/// session env intact, and silently ignores any non-`http(s)` input.
 pub(crate) fn open_http_url_detached(raw_url: String) {
     let Some(safe_url) = extract_safe_http_url(&raw_url) else {
         return;
     };
+    if safe_url.chars().any(char::is_control) {
+        return;
+    }
     let _ = std::thread::Builder::new()
         .name("niridesk-url-reap".to_string())
         .spawn(move || {
             use std::os::unix::process::CommandExt;
 
+            let Some(env_path) = std::env::var_os("PATH") else {
+                return;
+            };
             for (bin, args) in build_open_url_attempts(&safe_url) {
-                let mut cmd = Command::new(bin);
+                let Some(exe) = find_executable_in_path(bin, &env_path) else {
+                    continue;
+                };
+                let mut cmd = Command::new(exe);
+                for key in STRIPPED_GUI_ENV_VARS {
+                    cmd.env_remove(key);
+                }
                 cmd.args(&args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -101,6 +120,7 @@ pub(crate) fn open_http_url_detached(raw_url: String) {
                         Ok(())
                     });
                 }
+                // Wait on the dedicated reaper thread so browsers stay alive and are cleanly reaped.
                 if let Ok(mut child) = cmd.spawn()
                     && child.wait().is_ok_and(|st| st.success())
                 {

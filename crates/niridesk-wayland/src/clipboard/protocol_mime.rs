@@ -31,9 +31,56 @@ pub(super) const MAX_CONCURRENT_PIPE_SENDERS: usize = 8;
 /// cannot exhaust heap memory or file descriptors (`EMFILE`).
 pub(super) const MAX_TRACKED_OFFERS: usize = 64;
 const MAX_MIMES_PER_OFFER: usize = 128;
-const MAX_MIME_TYPE_BYTES: usize = 256;
+pub(super) const MAX_MIME_TYPE_BYTES: usize = 256;
 pub(super) const MAX_PENDING_RECEIVES: usize = 32;
+pub(super) const MAX_TOTAL_PENDING_BYTES: usize = 32 * 1024 * 1024;
 pub(super) const MAX_PENDING_ECHO_TOKENS: usize = 16;
+
+/// Canonical 17-char Unicode Bidi and zero-width formatting character detector.
+fn is_bidi_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Reject empty, oversize, control-character, or Bidi/zero-width MIME labels so adversarial
+/// Wayland clients cannot inject logs, spoof UI labels, or trigger NUL-truncation bugs.
+pub(super) fn is_safe_mime_type(mime: &str) -> bool {
+    !mime.is_empty()
+        && mime.len() <= MAX_MIME_TYPE_BYTES
+        && !mime
+            .chars()
+            .any(|c| c.is_control() || is_bidi_format_char(c))
+}
+
+fn matches_secret_hint_stripped(raw: &str, target: &str) -> bool {
+    let mut it = raw
+        .chars()
+        .filter(|&c| !c.is_whitespace() && !c.is_control() && !is_bidi_format_char(c));
+    for expected in target.chars() {
+        match it.next() {
+            Some(actual) if actual.eq_ignore_ascii_case(&expected) => {}
+            _ => return false,
+        }
+    }
+    it.next().is_none()
+}
+
+fn canonical_secret_hint_mime(raw: &str) -> Option<&'static str> {
+    if matches_secret_hint_stripped(raw, CONCEALED_HINT_MIME) {
+        Some(CONCEALED_HINT_MIME)
+    } else if matches_secret_hint_stripped(raw, PASSWORD_MANAGER_HINT_MIME) {
+        Some(PASSWORD_MANAGER_HINT_MIME)
+    } else {
+        None
+    }
+}
 
 /// Monotonic nonce generator for private self-echo sentinel MIME types (`x-niridesk-self-*`).
 static ECHO_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -52,10 +99,23 @@ pub(super) fn record_offer_mime(
     offer_id: ObjectId,
     mime_type: String,
 ) {
-    if mime_type.len() > MAX_MIME_TYPE_BYTES {
+    if !offer_mimes.contains_key(&offer_id) && offer_mimes.len() >= MAX_TRACKED_OFFERS {
         return;
     }
-    if !offer_mimes.contains_key(&offer_id) && offer_mimes.len() >= MAX_TRACKED_OFFERS {
+    // Check secret hints before length/control filtering and preserve them even if the offer
+    // already hit `MAX_MIMES_PER_OFFER` so junk MIME padding can never hide a password marker.
+    if let Some(secret_hint) = canonical_secret_hint_mime(&mime_type) {
+        let list = offer_mimes.entry(offer_id).or_default();
+        if !list.iter().any(|m| m.eq_ignore_ascii_case(secret_hint)) {
+            if list.len() < MAX_MIMES_PER_OFFER {
+                list.push(secret_hint.to_string());
+            } else if let Some(last) = list.last_mut() {
+                *last = secret_hint.to_string();
+            }
+        }
+        return;
+    }
+    if !is_safe_mime_type(&mime_type) {
         return;
     }
     let list = offer_mimes.entry(offer_id).or_default();
@@ -153,14 +213,14 @@ pub enum ClipboardError {
 pub fn is_secret_selection(mime_types: &[String], hint_payload: Option<&[u8]>) -> bool {
     let has_concealed = mime_types
         .iter()
-        .any(|m| m.eq_ignore_ascii_case(CONCEALED_HINT_MIME));
+        .any(|m| canonical_secret_hint_mime(m) == Some(CONCEALED_HINT_MIME));
     if has_concealed {
         return true;
     }
 
     let has_kde_hint = mime_types
         .iter()
-        .any(|m| m.eq_ignore_ascii_case(PASSWORD_MANAGER_HINT_MIME));
+        .any(|m| canonical_secret_hint_mime(m) == Some(PASSWORD_MANAGER_HINT_MIME));
     if !has_kde_hint {
         return false;
     }
@@ -170,7 +230,7 @@ pub fn is_secret_selection(mime_types: &[String], hint_payload: Option<&[u8]>) -
         Some(bytes) => {
             let trimmed = std::str::from_utf8(bytes)
                 .unwrap_or("secret")
-                .trim()
+                .trim_matches(|c: char| c.is_whitespace() || c == '\0')
                 .to_ascii_lowercase();
             trimmed.is_empty() || trimmed == "secret" || trimmed == "1" || trimmed == "true"
         }
@@ -221,7 +281,12 @@ pub fn select_preferred_mime(mime_types: &[String]) -> Option<(ClipboardContentK
 pub fn expand_published_mimes(primary_mime: &str) -> Vec<String> {
     let trimmed = primary_mime.trim();
     let norm = normalize_mime_for_match(trimmed);
-    if norm.starts_with("text/plain") || trimmed == "UTF8_STRING" || trimmed == "STRING" || trimmed == "TEXT" {
+    if norm == "text/plain"
+        || norm.starts_with("text/plain;")
+        || trimmed == "UTF8_STRING"
+        || trimmed == "STRING"
+        || trimmed == "TEXT"
+    {
         vec![
             "text/plain;charset=utf-8".to_string(),
             "UTF8_STRING".to_string(),

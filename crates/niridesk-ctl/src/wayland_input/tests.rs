@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::os::unix::net::UnixListener;
 
-use super::driver::now_ms;
+use super::driver::{now_ms, sanitize_scroll_dy};
 use super::keymap::{
     EVDEV_KEY_A, EVDEV_KEY_END, EVDEV_KEY_ENTER, EVDEV_KEY_ESC, EVDEV_KEY_HOME,
     EVDEV_KEY_LEFTBRACE, EVDEV_KEY_PAGEDOWN, EVDEV_KEY_PAGEUP, EVDEV_KEY_RIGHTBRACE,
@@ -12,8 +12,8 @@ use super::keymap::{
 };
 use super::safety_gate::{
     MAX_NIRI_OUTPUTS_RESPONSE_BYTES, SocketProbeResult, check_socket_candidates,
-    is_probe_authorized_with, probe_niri_outputs_on_socket, verify_nested_niri_outputs_json,
-    verify_nested_niri_outputs_on_socket,
+    find_niri_sockets_for_wayland_display, is_probe_authorized_with, probe_niri_outputs_on_socket,
+    verify_nested_niri_outputs_json, verify_nested_niri_outputs_on_socket,
 };
 
 #[test]
@@ -146,6 +146,16 @@ fn keymap_memfd_and_evdev_table_cover_control_and_fallback_keys() {
     assert_eq!(gdk_keyval_to_evdev(0xff0d), EVDEV_KEY_ENTER);
     assert_eq!(gdk_keyval_to_evdev(0x0020), EVDEV_KEY_SPACE);
     assert_eq!(gdk_keyval_to_evdev(0x9999_9999), EVDEV_KEY_A);
+
+    // Verify all immutability seals were applied before exposing the keymap FD.
+    let (sealed_fd, _) = create_keymap_memfd().expect("create sealed keymap memfd");
+    let raw_fd = std::os::fd::AsRawFd::as_raw_fd(&sealed_fd);
+    // SAFETY: `raw_fd` is borrowed from the live `OwnedFd` `sealed_fd`; `F_GET_SEALS` takes no
+    // extra argument.
+    let seals = unsafe { libc::fcntl(raw_fd, libc::F_GET_SEALS) };
+    let expected =
+        libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE | libc::F_SEAL_SEAL;
+    assert_eq!(seals & expected, expected);
 }
 
 #[test]
@@ -174,4 +184,21 @@ fn gdk_keyval_table_covers_full_alphanumeric_navigation_and_monotonic_clock() {
     std::thread::sleep(std::time::Duration::from_millis(5));
     let t1 = now_ms();
     assert!(t1.wrapping_sub(t0) >= 1);
+}
+
+#[test]
+fn scroll_dy_guard_and_display_name_validation_fail_closed() {
+    assert_eq!(sanitize_scroll_dy(f64::NAN), None);
+    assert_eq!(sanitize_scroll_dy(f64::INFINITY), None);
+    assert_eq!(sanitize_scroll_dy(f64::NEG_INFINITY), None);
+    assert_eq!(sanitize_scroll_dy(12.5), Some(12.5));
+    assert_eq!(sanitize_scroll_dy(1_000_000.0), Some(10_000.0));
+    assert_eq!(sanitize_scroll_dy(-1_000_000.0), Some(-10_000.0));
+
+    for bad in ["", ".", "..", "wayland-0\0evil", "/"] {
+        assert!(
+            find_niri_sockets_for_wayland_display(bad).is_empty(),
+            "expected empty candidates for invalid display {bad:?}"
+        );
+    }
 }

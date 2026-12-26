@@ -67,11 +67,19 @@ pub(super) fn verify_nested_niri_outputs_json(line: &str) -> bool {
 }
 
 pub(super) fn probe_niri_outputs_on_socket(niri_sock: &Path) -> SocketProbeResult {
-    let Ok(mut stream) = StdUnixStream::connect(niri_sock) else {
+    let Ok(stream) = StdUnixStream::connect(niri_sock) else {
         return SocketProbeResult::Unreachable;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
+    if stream
+        .set_read_timeout(Some(Duration::from_millis(120)))
+        .is_err()
+        || stream
+            .set_write_timeout(Some(Duration::from_millis(120)))
+            .is_err()
+    {
+        return SocketProbeResult::HasPhysicalOrInvalid;
+    }
+    let mut stream = stream;
     if stream.write_all(b"\"Outputs\"\n").is_err() || stream.flush().is_err() {
         return SocketProbeResult::HasPhysicalOrInvalid;
     }
@@ -130,15 +138,23 @@ fn is_unix_socket_path(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
 }
 
-fn find_niri_sockets_for_wayland_display(wl_display: &str) -> Vec<PathBuf> {
-    let wl_base = Path::new(wl_display)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(wl_display);
+pub(super) fn find_niri_sockets_for_wayland_display(wl_display: &str) -> Vec<PathBuf> {
+    if wl_display.contains('\0') {
+        return Vec::new();
+    }
+    let Some(wl_base) = Path::new(wl_display).file_name().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    if wl_base.is_empty() || wl_base == "." || wl_base == ".." || wl_base.contains('/') {
+        return Vec::new();
+    }
     let prefix = format!("niri.{wl_base}.");
 
     let mut candidates = Vec::new();
-    if let Some(env_sock) = std::env::var_os("NIRI_SOCKET").map(PathBuf::from) {
+    if let Some(env_sock) = std::env::var_os("NIRI_SOCKET")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
         let fname = env_sock
             .file_name()
             .and_then(|s| s.to_str())
@@ -151,6 +167,7 @@ fn find_niri_sockets_for_wayland_display(wl_display: &str) -> Vec<PathBuf> {
     let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
     else {
         return candidates;
     };

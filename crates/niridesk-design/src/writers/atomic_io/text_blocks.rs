@@ -1,20 +1,10 @@
 //! String escaping/sanitization (stripping raw control & Unicode Bidi chars) and non-destructive
 //! managed appearance block helpers for `writers::atomic_io`.
 
+use crate::tokens::is_bidi_format_char;
+
 pub(crate) const MANAGED_BEGIN: &str = "# >>> niridesk-design (managed appearance block) >>>";
 pub(crate) const MANAGED_END: &str = "# <<< niridesk-design <<<";
-
-fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Escape `raw` for double-quoted TOML, INI, or `mpv.conf` string values while stripping raw
 /// control (NUL, BEL, DEL, etc.) and Unicode Bidi formatting chars.

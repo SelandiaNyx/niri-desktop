@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::path::PathBuf;
 
-use super::exec::{find_in_path, run_bounded_cmd};
+use super::exec::{ProbeEnv, find_in_path, has_sanitized_bin, run_bounded_cmd_with_env};
 use crate::doctor::redact::{RedactionContext, redact_text};
 use crate::doctor::types::{DoctorEnvAudit, DoctorUnitStatus, NiriValidateResult};
 
@@ -103,7 +103,7 @@ pub(super) async fn probe_niri_validate(ctx: &RedactionContext) -> (NiriValidate
             redactions,
         );
     }
-    if !find_in_path("niri") {
+    if !has_sanitized_bin("niri") {
         return (
             NiriValidateResult {
                 status: "tool_missing".into(),
@@ -115,7 +115,7 @@ pub(super) async fn probe_niri_validate(ctx: &RedactionContext) -> (NiriValidate
         );
     }
     let cfg_str = cfg.to_string_lossy().into_owned();
-    let result = match run_bounded_cmd("niri", &["validate", "-c", &cfg_str]).await {
+    let result = match run_bounded_cmd_with_env("niri", &["validate", "-c", &cfg_str], ProbeEnv::Config).await {
         Ok((ok, raw)) => {
             let (clean, rc) = redact_text(&raw, ctx);
             redactions = redactions.saturating_add(rc);
@@ -141,7 +141,7 @@ pub(super) async fn probe_niri_validate(ctx: &RedactionContext) -> (NiriValidate
 }
 
 pub(super) async fn probe_user_units() -> Vec<DoctorUnitStatus> {
-    if !find_in_path("systemctl") {
+    if !has_sanitized_bin("systemctl") {
         return Vec::new();
     }
     let mut args = vec![
@@ -151,7 +151,7 @@ pub(super) async fn probe_user_units() -> Vec<DoctorUnitStatus> {
         "--",
     ];
     args.extend_from_slice(TRACKED_USER_UNITS);
-    let Ok((_ok, raw)) = run_bounded_cmd("systemctl", &args).await else {
+    let Ok((_ok, raw)) = run_bounded_cmd_with_env("systemctl", &args, ProbeEnv::UserBus).await else {
         return Vec::new();
     };
     let mut units = Vec::new();
@@ -223,7 +223,7 @@ pub(super) fn collect_env_audit(ctx: &RedactionContext) -> (DoctorEnvAudit, usiz
 }
 
 pub(super) async fn probe_journal_warnings(lines: usize, ctx: &RedactionContext) -> (usize, String, usize) {
-    if !find_in_path("journalctl") {
+    if !has_sanitized_bin("journalctl") {
         return (0, "journalctl not installed".into(), 0);
     }
     let count_str = lines.clamp(1, 500).to_string();
@@ -240,7 +240,7 @@ pub(super) async fn probe_journal_warnings(lines: usize, ctx: &RedactionContext)
         "--no-pager",
         "--output=short-iso",
     ];
-    let Ok((_ok, raw)) = run_bounded_cmd("journalctl", &args).await else {
+    let Ok((_ok, raw)) = run_bounded_cmd_with_env("journalctl", &args, ProbeEnv::UserBus).await else {
         return (0, String::new(), 0);
     };
     let (mut clean, c) = redact_text(&raw, ctx);

@@ -410,3 +410,63 @@ docs: checking for prefix ghp_ and sk- markers
     assert_eq!(redacted, benign);
     assert!(audit_no_pii_leaks(benign, &ctx).is_ok());
 }
+
+#[test]
+fn redact_handles_single_quotes_prefixed_labels_json_keys_and_custom_home_delims() {
+    let ctx = RedactionContext {
+        username: Some("alice".to_string()),
+        home_dir: Some("/var/home/alice".to_string()),
+        hostname: None,
+    };
+    let sample = "\
+password='my secret pass' ok=1
+ssid='Cafe, Guest' after=2
+access_token=tok_access_11 refresh_token=tok_refresh_22 client_secret=cli_sec_33
+db_password=db_pw_44 psk='wifi psk 55' wpa_psk=wpa_66 apikey: ak_77 passwd: pw_88 api-key: hk_99
+{\"Cookie\": \"sid=json_cookie_1\", \"api_key\": \"json_key_2\", \"ok\": true}
+url=file:///var/home/alice?a=1 <dir=/var/home/alice>
+sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tFakeKeyBlob
+ssh-dss AAAAB3NzaC1kc3MAAACBAFakeDssKeyBlob12345
+rust=foo::dead ipv6=::1 bad_v6=1234::5678:90ab:cdef:1111:2222:3333:4444
+";
+    let (redacted, count) = redact_text(sample, &ctx);
+    assert!(count >= 16, "expected >= 16 redactions, got {count}:\n{redacted}");
+    for leaked in [
+        "my secret pass",
+        "Cafe, Guest",
+        "tok_access_11",
+        "tok_refresh_22",
+        "cli_sec_33",
+        "db_pw_44",
+        "wifi psk 55",
+        "wpa_66",
+        "ak_77",
+        "pw_88",
+        "hk_99",
+        "json_cookie_1",
+        "json_key_2",
+        "/var/home/alice",
+        "AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tFakeKeyBlob",
+        "AAAAB3NzaC1kc3MAAACBAFakeDssKeyBlob12345",
+        "ipv6=::1",
+    ] {
+        assert!(!redacted.contains(leaked), "leaked '{leaked}' in:\n{redacted}");
+    }
+    for kept in [
+        "ok=1",
+        "after=2",
+        "{\"Cookie\": \"<redacted-secret>\", \"api_key\": \"<redacted-secret>\", \"ok\": true}",
+        "url=file://~?a=1",
+        "<dir=~>",
+        "rust=foo::dead",
+        "ipv6=<redacted-ipv6>",
+        "bad_v6=1234::5678:90ab:cdef:1111:2222:3333:4444",
+    ] {
+        assert!(redacted.contains(kept), "expected '{kept}' preserved in:\n{redacted}");
+    }
+    let (rescan, rescan_count) = redact_text(&redacted, &ctx);
+    assert_eq!(rescan, redacted);
+    assert_eq!(rescan_count, 0, "redaction must be idempotent");
+    assert!(audit_no_pii_leaks(&redacted, &ctx).is_ok());
+    assert!(audit_no_pii_leaks("{\"Cookie\": \"sid=raw\"}", &ctx).is_err());
+}

@@ -7,8 +7,9 @@
 //!   `symlink_metadata` for file size, caps depth/entries/time, and detaches handlers via `setsid`.
 
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -198,18 +199,67 @@ pub(crate) fn build_open_path_attempts(path: &Path) -> [(&'static str, Vec<std::
     ]
 }
 
+/// Linker and shell startup variables stripped from detached desktop-opener children while
+/// preserving GUI session variables (`WAYLAND_DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`,
+/// `XDG_RUNTIME_DIR`, `HOME`, `NIRI_SOCKET`, `DISPLAY`, `PATH`, etc.).
+const STRIPPED_GUI_ENV_VARS: &[&str] = &["LD_PRELOAD", "LD_AUDIT", "BASH_ENV", "ENV", "CDPATH"];
+
+/// Resolve a bare opener binary strictly from absolute `$PATH` entries (no relative/cwd lookup,
+/// no `..`, no control/NUL bytes) and require a regular executable file.
+fn resolve_opener_in_path(name: &str, search_path: Option<&OsStr>) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\0'])
+        || name.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let path_var = search_path?;
+    for dir in std::env::split_paths(path_var) {
+        let raw = dir.as_os_str().as_encoded_bytes();
+        if raw.is_empty()
+            || raw.iter().any(|&b| b < 0x20 || b == 0x7f)
+            || !dir.is_absolute()
+            || dir.components().any(|c| matches!(c, Component::ParentDir))
+        {
+            continue;
+        }
+        let candidate = dir.join(name);
+        if fs::metadata(&candidate)
+            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Open a file or directory detached via `gio open --` (falling back to `xdg-open`) on a dedicated
-/// reaper thread so long-lived handlers never pin a GLib `GTask` thread-pool slot. Uses direct
-/// `OsStr` argv (`--` for `gio`; leading-dash `./` guard without `--` for `xdg-open`), and
-/// `setsid()` session isolation with zero shell interpolation.
+/// reaper thread so long-lived handlers never pin a GLib `GTask` thread-pool slot. Resolves each
+/// opener strictly to an absolute regular executable file, strips hazardous linker/shell vars
+/// while keeping GUI session env intact, uses direct `OsStr` argv (`--` for `gio`; leading-dash
+/// `./` guard without `--` for `xdg-open`), and isolates via `setsid()` with zero shell invocation.
 pub(crate) fn open_path_detached(path: PathBuf) {
+    if path.as_os_str().as_encoded_bytes().contains(&0) {
+        return;
+    }
     let _ = std::thread::Builder::new()
         .name("niridesk-open-reap".to_string())
         .spawn(move || {
             use std::os::unix::process::CommandExt;
 
+            let env_path = std::env::var_os("PATH");
             for (bin, args) in build_open_path_attempts(&path) {
-                let mut cmd = Command::new(bin);
+                let Some(exe) = resolve_opener_in_path(bin, env_path.as_deref()) else {
+                    continue;
+                };
+                let mut cmd = Command::new(exe);
+                for key in STRIPPED_GUI_ENV_VARS {
+                    cmd.env_remove(key);
+                }
                 cmd.args(&args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -222,6 +272,7 @@ pub(crate) fn open_path_detached(path: PathBuf) {
                         Ok(())
                     });
                 }
+                // Wait on the dedicated reaper thread so handlers stay alive and are cleanly reaped.
                 if let Ok(mut child) = cmd.spawn()
                     && child.wait().is_ok_and(|st| st.success())
                 {

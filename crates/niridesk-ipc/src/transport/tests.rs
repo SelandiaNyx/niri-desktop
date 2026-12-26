@@ -190,3 +190,46 @@ async fn server_handle_drop_unlinks_owned_socket() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn bind_unix_listener_refuses_symlink_and_stages_shared_dir_with_0600() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = unique_test_dir("symlink-and-shared");
+    let target = dir.join("target-file");
+    std::fs::write(&target, b"keep").unwrap();
+    let link_path = dir.join("link.sock");
+    symlink(&target, &link_path).unwrap();
+
+    let err = bind_unix_listener(&link_path)
+        .await
+        .expect_err("bind must refuse following a symlink");
+    assert!(matches!(
+        err,
+        IpcError::Io(ref e) if e.kind() == ErrorKind::AlreadyExists
+    ));
+    assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+
+    let shared_dir = dir.join("shared");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    std::fs::set_permissions(&shared_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let staged_sock = shared_dir.join("shell.sock");
+    let listener = bind_unix_listener(&staged_sock)
+        .await
+        .expect("staged bind in non-private dir must succeed");
+    let mode = std::fs::metadata(&staged_sock).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "staged socket must be owner-only 0600");
+    let entries: Vec<_> = std::fs::read_dir(&shared_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        entries,
+        vec!["shell.sock".to_string()],
+        "staging directory must be cleaned up after rename"
+    );
+    drop(listener);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

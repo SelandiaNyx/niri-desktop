@@ -201,7 +201,11 @@ pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<(), Design
             source,
         });
     }
-    if let Ok(dir) = fs::File::open(parent) {
+    if let Ok(dir) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(parent)
+    {
         let _ = dir.sync_all();
     }
     Ok(())

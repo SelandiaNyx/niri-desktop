@@ -4,6 +4,7 @@
 //! - **Explicitly does NOT touch**: Pure logic & local anonymous pipes; requires no Wayland display.
 
 use std::collections::VecDeque;
+use std::io;
 use std::time::Duration;
 
 use super::engine::{
@@ -14,8 +15,9 @@ use super::pipe_io::{
     write_nonblocking_pipe_all,
 };
 use super::protocol_mime::{
-    ClipboardContentKind, MAX_PENDING_RECEIVES, is_secret_selection, next_echo_token,
-    select_preferred_mime,
+    ClipboardContentKind, MAX_MIME_TYPE_BYTES, MAX_PENDING_RECEIVES, PASSWORD_MANAGER_HINT_MIME,
+    expand_published_mimes, is_safe_mime_type, is_secret_selection, next_echo_token,
+    record_offer_mime, select_preferred_mime,
 };
 
 #[test]
@@ -145,5 +147,87 @@ fn self_echo_token_and_pending_receive_cap_prevent_race_and_fd_exhaustion() {
     assert!(state.device_finished);
     assert!(state.active_device.is_none());
     assert!(state.offer_mimes.is_empty());
+    assert!(state.pending_receives.is_empty());
     assert!(state.pending_own_echo_tokens.is_empty());
+}
+
+#[test]
+#[allow(clippy::mutable_key_type)] // Wayland `ObjectId` hashes by immutable wire ID.
+fn secret_hint_survives_mime_cap_truncation_bidi_and_nul_padding() {
+    use std::collections::HashMap;
+    use wayland_client::backend::ObjectId;
+
+    assert!(is_secret_selection(
+        &[format!("{PASSWORD_MANAGER_HINT_MIME}\u{202E}")],
+        None
+    ));
+    assert!(is_secret_selection(
+        &["x-nspasteboard-concealed-type\u{200B}".to_string()],
+        None
+    ));
+    assert!(is_secret_selection(
+        &[PASSWORD_MANAGER_HINT_MIME.to_string()],
+        Some(b"secret\0")
+    ));
+
+    // Verify junk MIME padding cannot evict or hide a secret marker past `MAX_MIMES_PER_OFFER`.
+    let mut offer_mimes: HashMap<ObjectId, Vec<String>> = HashMap::new();
+    let id = ObjectId::null();
+    for i in 0..150 {
+        record_offer_mime(&mut offer_mimes, id.clone(), format!("application/x-junk-{i}"));
+    }
+    record_offer_mime(
+        &mut offer_mimes,
+        id.clone(),
+        format!(" {PASSWORD_MANAGER_HINT_MIME}\r\n\u{2066}"),
+    );
+    let stored = offer_mimes.get(&id).unwrap();
+    assert_eq!(stored.len(), 128);
+    assert!(is_secret_selection(stored, None));
+}
+
+#[test]
+fn mime_validation_rejects_control_bidi_and_oversize_and_fixes_text_prefix() {
+    assert!(!is_safe_mime_type(""));
+    assert!(!is_safe_mime_type(&"a".repeat(MAX_MIME_TYPE_BYTES + 1)));
+    assert!(!is_safe_mime_type("text/plain\r\nFAKE"));
+    assert!(!is_safe_mime_type("text/plain\0"));
+    for ch in [
+        '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+        '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}', '\u{FEFF}',
+    ] {
+        assert!(!is_safe_mime_type(&format!("text/plain{ch}")));
+    }
+    assert!(is_safe_mime_type("text/plain; charset=utf-8"));
+    assert_eq!(
+        expand_published_mimes("text/plainx"),
+        vec!["text/plainx".to_string()]
+    );
+    assert!(expand_published_mimes("text/plain; charset=utf-8").contains(&"UTF8_STRING".to_string()));
+}
+
+#[test]
+fn pipe_helpers_reject_timeout_overflow_and_zero_cap_cleanly() {
+    let (r, _w) = create_nonblocking_pipe().unwrap();
+    let err = read_nonblocking_pipe_bounded(r, 64, Duration::MAX).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    let (_r2, w2) = create_nonblocking_pipe().unwrap();
+    let err2 = write_nonblocking_pipe_all(w2, b"x", Duration::MAX).unwrap_err();
+    assert_eq!(err2.kind(), io::ErrorKind::InvalidInput);
+
+    let (r_empty, w_empty) = create_nonblocking_pipe().unwrap();
+    drop(w_empty);
+    assert_eq!(
+        read_nonblocking_pipe_bounded(r_empty, 0, Duration::from_millis(200)).unwrap(),
+        BoundedReadOutcome::Complete(Vec::new())
+    );
+
+    let (r_one, w_one) = create_nonblocking_pipe().unwrap();
+    write_nonblocking_pipe_all(w_one, b"A", Duration::from_millis(200)).unwrap();
+    assert_eq!(
+        read_nonblocking_pipe_bounded(r_one, 0, Duration::from_millis(200)).unwrap(),
+        BoundedReadOutcome::Oversize
+    );
 }

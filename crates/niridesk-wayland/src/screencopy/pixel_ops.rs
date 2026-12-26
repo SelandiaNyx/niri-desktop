@@ -10,16 +10,24 @@ use super::types::{
     CaptureRegion, MAX_SCREENCOPY_BYTES, OutputTransform, ScreencopyError, ShmPixelFormat,
 };
 
-/// Validate shm buffer dimensions and stride against `raw.len()`.
-fn validate_shm_layout(
-    raw_len: usize,
+/// Validate shm buffer dimensions and stride (including Wayland wire `i32` bounds and
+/// `MAX_SCREENCOPY_BYTES` ceiling), returning the required byte size.
+pub(super) fn validate_shm_buffer_dims(
     width: u32,
     height: u32,
     stride: u32,
-) -> Result<(usize, usize, usize), ScreencopyError> {
+) -> Result<(usize, usize, usize, usize), ScreencopyError> {
     if width == 0 || height == 0 {
         return Err(ScreencopyError::InvalidGeometry(
             "buffer width and height must be > 0".into(),
+        ));
+    }
+    if i32::try_from(width).is_err()
+        || i32::try_from(height).is_err()
+        || i32::try_from(stride).is_err()
+    {
+        return Err(ScreencopyError::InvalidGeometry(
+            "buffer dimensions or stride exceed i32".into(),
         ));
     }
     let w = width as usize;
@@ -41,6 +49,17 @@ fn validate_shm_layout(
             "buffer size {needed} exceeds limit {MAX_SCREENCOPY_BYTES}"
         )));
     }
+    Ok((w, h, s, needed))
+}
+
+/// Validate shm buffer dimensions and stride against `raw.len()`.
+fn validate_shm_layout(
+    raw_len: usize,
+    width: u32,
+    height: u32,
+    stride: u32,
+) -> Result<(usize, usize, usize), ScreencopyError> {
+    let (w, h, s, needed) = validate_shm_buffer_dims(width, height, stride)?;
     if raw_len < needed {
         return Err(ScreencopyError::InvalidGeometry(format!(
             "buffer too small: got {raw_len} bytes, need {needed}"
@@ -366,8 +385,8 @@ pub fn logical_rect_to_physical_crop(
     let sx = f64::from(frame_w) / f64::from(frame_logical.width);
     let sy = f64::from(frame_h) / f64::from(frame_logical.height);
 
-    let local_x0 = f64::from(clipped.x - frame_logical.x);
-    let local_y0 = f64::from(clipped.y - frame_logical.y);
+    let local_x0 = (i64::from(clipped.x) - i64::from(frame_logical.x)) as f64;
+    let local_y0 = (i64::from(clipped.y) - i64::from(frame_logical.y)) as f64;
     let local_x1 = local_x0 + f64::from(clipped.width);
     let local_y1 = local_y0 + f64::from(clipped.height);
 

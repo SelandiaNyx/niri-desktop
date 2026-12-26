@@ -18,6 +18,9 @@ use crate::wlr::zwlr_gamma_control_v1::{
 
 use super::{EffectsError, NEUTRAL_DAYLIGHT_KELVIN};
 
+/// Upper bound on compositor-advertised hardware gamma LUT length (384 KiB across 3 × `u16` planes).
+const MAX_GAMMA_LUT_SIZE: usize = 65_536;
+
 /// Contiguous 16-bit RGB hardware LUT ramp (`[R; size] || [G; size] || [B; size]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GammaRampTable {
@@ -31,7 +34,13 @@ impl GammaRampTable {
     /// Serialize as contiguous native-endian `u16` planes (`R`, then `G`, then `B`) as required by
     /// `zwlr_gamma_control_v1::set_gamma`.
     pub fn to_wire_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(self.gamma_size * 3 * size_of::<u16>());
+        let cap = self
+            .red
+            .len()
+            .saturating_add(self.green.len())
+            .saturating_add(self.blue.len())
+            .saturating_mul(size_of::<u16>());
+        let mut bytes = Vec::with_capacity(cap);
         for &v in self.red.iter().chain(self.green.iter()).chain(self.blue.iter()) {
             bytes.extend_from_slice(&v.to_ne_bytes());
         }
@@ -263,8 +272,16 @@ impl Dispatch<ZwlrGammaControlV1, u32> for GammaWaylandState {
         };
         match event {
             zwlr_gamma_control_v1::Event::GammaSize { size } => {
-                slot.gamma_size = Some(size as usize);
-                slot.failed = false;
+                let sz = size as usize;
+                if (2..=MAX_GAMMA_LUT_SIZE).contains(&sz) {
+                    slot.gamma_size = Some(sz);
+                    slot.failed = false;
+                } else {
+                    slot.failed = true;
+                    slot.gamma_size = None;
+                    control.destroy();
+                    slot.control = None;
+                }
             }
             zwlr_gamma_control_v1::Event::Failed => {
                 slot.failed = true;
@@ -351,7 +368,7 @@ impl NightLightController {
             let (Some(ctrl), Some(gamma_size)) = (&slot.control, slot.gamma_size) else {
                 continue;
             };
-            if slot.failed || gamma_size < 2 {
+            if slot.failed || !(2..=MAX_GAMMA_LUT_SIZE).contains(&gamma_size) {
                 continue;
             }
             let ramps = compute_kelvin_gamma_ramps(kelvin, gamma_size, brightness);

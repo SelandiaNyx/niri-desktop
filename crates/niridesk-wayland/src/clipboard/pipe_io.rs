@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use super::engine::PublishedSelection;
 use super::protocol_mime::{
-    MAX_CONCURRENT_PIPE_SENDERS, PIPE_WRITE_TIMEOUT, normalize_mime_for_match,
+    MAX_CONCURRENT_PIPE_SENDERS, PIPE_WRITE_TIMEOUT, is_safe_mime_type, normalize_mime_for_match,
 };
 
 static ACTIVE_PIPE_SENDERS: AtomicUsize = AtomicUsize::new(0);
@@ -37,14 +37,35 @@ pub enum BoundedReadOutcome {
     Oversize,
 }
 
+fn ensure_nonblocking(raw: RawFd) -> io::Result<()> {
+    // SAFETY: `raw` is a valid open file descriptor owned by the caller's `OwnedFd`.
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (flags & libc::O_NONBLOCK) == 0 {
+        // SAFETY: `raw` is a valid open file descriptor and `flags` came from `F_GETFL`.
+        if unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// Read all bytes from a non-blocking pipe up to `max_bytes` within `timeout`.
 pub fn read_nonblocking_pipe_bounded(
     read_fd: OwnedFd,
     max_bytes: usize,
     timeout: Duration,
 ) -> io::Result<BoundedReadOutcome> {
-    let deadline = Instant::now() + timeout;
-    let mut out = Vec::with_capacity(4096);
+    ensure_nonblocking(read_fd.as_raw_fd())?;
+    let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "clipboard pipe read timeout overflow",
+        )
+    })?;
+    let mut out = Vec::with_capacity(max_bytes.min(4096));
     let mut scratch = [0_u8; 32 * 1024];
 
     loop {
@@ -58,10 +79,26 @@ pub fn read_nonblocking_pipe_bounded(
         };
         if n > 0 {
             let chunk_len = n as usize;
-            if out.len().saturating_add(chunk_len) > max_bytes {
+            if out
+                .len()
+                .checked_add(chunk_len)
+                .is_none_or(|total| total > max_bytes)
+            {
                 return Ok(BoundedReadOutcome::Oversize);
             }
+            out.try_reserve(chunk_len).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "clipboard payload allocation failed",
+                )
+            })?;
             out.extend_from_slice(&scratch[..chunk_len]);
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out draining Wayland clipboard pipe",
+                ));
+            }
             continue;
         }
         if n == 0 {
@@ -119,15 +156,14 @@ pub(super) fn write_nonblocking_pipe_all(
 ) -> io::Result<()> {
     let raw = fd.as_raw_fd();
     // Ensure O_NONBLOCK is set on compositor-supplied send FD so a stalled client cannot block us.
-    // SAFETY: `raw` is a valid open file descriptor owned by `fd`.
-    unsafe {
-        let flags = libc::fcntl(raw, libc::F_GETFL);
-        if flags >= 0 {
-            let _ = libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
-    }
+    ensure_nonblocking(raw)?;
 
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "clipboard pipe write timeout overflow",
+        )
+    })?;
     let mut written = 0_usize;
 
     while written < payload.len() {
@@ -135,7 +171,13 @@ pub(super) fn write_nonblocking_pipe_all(
         // SAFETY: `raw` is valid and `slice` points to initialized memory.
         let n = unsafe { libc::write(raw, slice.as_ptr().cast::<libc::c_void>(), slice.len()) };
         if n > 0 {
-            written += n as usize;
+            written = written.saturating_add(n as usize);
+            if written < payload.len() && Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out writing clipboard selection to client",
+                ));
+            }
             continue;
         }
         if n == 0 {
@@ -218,6 +260,9 @@ fn try_acquire_pipe_sender_slot() -> Option<PipeSenderSlot> {
 }
 
 pub(super) fn spawn_async_pipe_sender(fd: OwnedFd, mime_type: String, pub_sel: PublishedSelection) {
+    if !is_safe_mime_type(&mime_type) {
+        return;
+    }
     let req_norm = normalize_mime_for_match(&mime_type);
     if !pub_sel
         .mimes

@@ -34,8 +34,9 @@ use crate::wlr::zwlr_data_control_v1::{
 use super::pipe_io::{BoundedReadOutcome, read_nonblocking_pipe_bounded};
 use super::protocol_mime::{
     ClipboardContentKind, ClipboardError, ClipboardEvent, DataControlProtocol,
-    MAX_CLIPBOARD_BYTES, MAX_PENDING_ECHO_TOKENS, MAX_PENDING_RECEIVES, MAX_TRACKED_OFFERS,
-    PIPE_READ_TIMEOUT, expand_published_mimes, next_echo_token,
+    MAX_CLIPBOARD_BYTES, MAX_PENDING_ECHO_TOKENS, MAX_PENDING_RECEIVES, MAX_TOTAL_PENDING_BYTES,
+    MAX_TRACKED_OFFERS, PIPE_READ_TIMEOUT, expand_published_mimes, is_safe_mime_type,
+    next_echo_token,
 };
 
 #[derive(Clone)]
@@ -130,6 +131,7 @@ pub(super) fn handle_device_finished(state: &mut ClipboardWaylandState) {
     state.active_device = None;
     state.active_source = None;
     state.offer_mimes.clear();
+    state.pending_receives.clear();
     state.pending_own_echo_tokens.clear();
     state.device_finished = true;
 }
@@ -254,11 +256,20 @@ impl ClipboardEngine {
     /// Publish `bytes` under `mime` (automatically advertising standard UTF-8 text MIME aliases
     /// when `mime` is textual) and keep the Wayland selection alive until replaced.
     pub fn set_clipboard(&mut self, mime: &str, bytes: Vec<u8>) -> Result<(), ClipboardError> {
+        if self.state.device_finished {
+            return Err(ClipboardError::ChannelClosed);
+        }
         if bytes.len() > MAX_CLIPBOARD_BYTES {
             return Err(ClipboardError::PayloadTooLarge {
                 size: bytes.len(),
                 limit: MAX_CLIPBOARD_BYTES,
             });
+        }
+        if !mime.trim().is_empty() && !is_safe_mime_type(mime.trim()) {
+            return Err(ClipboardError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid clipboard MIME type",
+            )));
         }
 
         // Destroy any previously owned source cleanly before publishing the replacement.
@@ -275,10 +286,6 @@ impl ClipboardEngine {
             bytes: std::sync::Arc::from(bytes),
         };
         let echo_token = next_echo_token();
-        while self.state.pending_own_echo_tokens.len() >= MAX_PENDING_ECHO_TOKENS {
-            self.state.pending_own_echo_tokens.pop_front();
-        }
-        self.state.pending_own_echo_tokens.push_back(echo_token.clone());
 
         match (&self.state.active_device, &self.state.ext_manager, &self.state.zwlr_manager) {
             (Some(ActiveDevice::Ext(dev)), Some(mgr), _) => {
@@ -286,7 +293,7 @@ impl ClipboardEngine {
                 for m in &mimes {
                     src.offer(m.clone());
                 }
-                src.offer(echo_token);
+                src.offer(echo_token.clone());
                 dev.set_selection(Some(&src));
                 self.state.active_source = Some((ActiveSource::Ext(src), published));
             }
@@ -295,12 +302,16 @@ impl ClipboardEngine {
                 for m in &mimes {
                     src.offer(m.clone());
                 }
-                src.offer(echo_token);
+                src.offer(echo_token.clone());
                 dev.set_selection(Some(&src));
                 self.state.active_source = Some((ActiveSource::Zwlr(src), published));
             }
             _ => return Err(ClipboardError::UnsupportedCompositor),
         }
+        while self.state.pending_own_echo_tokens.len() >= MAX_PENDING_ECHO_TOKENS {
+            self.state.pending_own_echo_tokens.pop_front();
+        }
+        self.state.pending_own_echo_tokens.push_back(echo_token);
 
         self.conn.flush()?;
         Ok(())
@@ -346,7 +357,15 @@ impl ClipboardEngine {
             };
             // SAFETY: `pfd` is a valid stack `pollfd` referencing the live Wayland socket FD.
             let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
-            if rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(ClipboardError::Io(err));
+                }
+            } else if rc > 0
+                && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                    != 0
+            {
                 match guard.read() {
                     Ok(_) => {}
                     Err(wayland_client::backend::WaylandError::Io(err))
@@ -364,6 +383,14 @@ impl ClipboardEngine {
         Ok(std::mem::take(&mut self.state.events))
     }
 
+    fn push_oversize(&mut self, mime_type: String) {
+        tracing::warn!(mime = %mime_type, limit = MAX_CLIPBOARD_BYTES, "ignoring clipboard selection exceeding 16 MiB cap");
+        self.state.events.push(ClipboardEvent::OversizeRejected {
+            mime_type,
+            limit_bytes: MAX_CLIPBOARD_BYTES,
+        });
+    }
+
     pub(super) fn drain_ready_pipes_nonblocking(&mut self) {
         if self.state.pending_receives.is_empty() {
             return;
@@ -373,10 +400,13 @@ impl ClipboardEngine {
 
         let now = Instant::now();
         let mut scratch = [0_u8; 32 * 1024];
-        let mut still_pending = Vec::with_capacity(self.state.pending_receives.len());
+        let receives = std::mem::take(&mut self.state.pending_receives);
+        let mut total_bytes: usize = receives.iter().map(|p| p.buf.len()).sum();
+        let mut still_pending = Vec::with_capacity(receives.len());
 
-        for mut item in std::mem::take(&mut self.state.pending_receives) {
+        for mut item in receives {
             if now >= item.deadline {
+                total_bytes = total_bytes.saturating_sub(item.buf.len());
                 tracing::debug!(mime = %item.mime_type, "clipboard pipe read timed out");
                 continue;
             }
@@ -392,87 +422,69 @@ impl ClipboardEngine {
                 };
                 if n > 0 {
                     let chunk_len = n as usize;
-                    if item.buf.len().saturating_add(chunk_len) > MAX_CLIPBOARD_BYTES {
-                        tracing::warn!(
-                            mime = %item.mime_type,
-                            limit = MAX_CLIPBOARD_BYTES,
-                            "ignoring clipboard selection exceeding 16 MiB cap"
-                        );
-                        self.state.events.push(ClipboardEvent::OversizeRejected {
-                            mime_type: item.mime_type.clone(),
-                            limit_bytes: MAX_CLIPBOARD_BYTES,
-                        });
+                    if item.buf.len().checked_add(chunk_len).is_none_or(|t| t > MAX_CLIPBOARD_BYTES) {
+                        self.push_oversize(item.mime_type.clone());
+                        finished = true;
+                        break;
+                    }
+                    if total_bytes.checked_add(chunk_len).is_none_or(|t| t > MAX_TOTAL_PENDING_BYTES)
+                        || item.buf.try_reserve(chunk_len).is_err()
+                    {
+                        tracing::warn!(mime = %item.mime_type, "dropping clipboard receive at aggregate buffer cap");
                         finished = true;
                         break;
                     }
                     item.buf.extend_from_slice(&scratch[..chunk_len]);
+                    total_bytes = total_bytes.saturating_add(chunk_len);
+                    if Instant::now() >= item.deadline {
+                        finished = true;
+                        break;
+                    }
                     continue;
                 }
                 if n == 0 {
-                    if !item.buf.is_empty() {
+                    let bytes = std::mem::take(&mut item.buf);
+                    total_bytes = total_bytes.saturating_sub(bytes.len());
+                    if !bytes.is_empty() {
                         self.state.events.push(ClipboardEvent::SelectionCaptured {
                             kind: item.kind,
                             mime_type: item.mime_type.clone(),
-                            bytes: std::mem::take(&mut item.buf),
+                            bytes,
                         });
                     }
                     finished = true;
                     break;
                 }
-
                 let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                if err.kind() == io::ErrorKind::WouldBlock {
-                    break;
-                }
+                if err.kind() == io::ErrorKind::Interrupted { continue; }
+                if err.kind() == io::ErrorKind::WouldBlock { break; }
                 tracing::debug!(mime = %item.mime_type, error = %err, "clipboard pipe read aborted");
                 finished = true;
                 break;
             }
-
-            if !finished {
-                still_pending.push(item);
-            }
+            if finished { total_bytes = total_bytes.saturating_sub(item.buf.len()); }
+            else { still_pending.push(item); }
         }
         self.state.pending_receives = still_pending;
     }
 
     fn drain_pending_pipes(&mut self) {
-        if self.state.pending_receives.is_empty() {
-            return;
-        }
+        if self.state.pending_receives.is_empty() { return; }
         // CRITICAL: Flush queued `offer.receive(mime, write_fd)` requests before reading `read_fd`!
         let _ = self.conn.flush();
-
-        let receives = std::mem::take(&mut self.state.pending_receives);
-        for item in receives {
+        for item in std::mem::take(&mut self.state.pending_receives) {
             let timeout = item.deadline.saturating_duration_since(Instant::now());
             match read_nonblocking_pipe_bounded(item.read_fd, MAX_CLIPBOARD_BYTES, timeout) {
-                Ok(BoundedReadOutcome::Complete(bytes)) => {
-                    if !bytes.is_empty() {
-                        self.state.events.push(ClipboardEvent::SelectionCaptured {
-                            kind: item.kind,
-                            mime_type: item.mime_type,
-                            bytes,
-                        });
-                    }
-                }
-                Ok(BoundedReadOutcome::Oversize) => {
-                    tracing::warn!(
-                        mime = %item.mime_type,
-                        limit = MAX_CLIPBOARD_BYTES,
-                        "ignoring clipboard selection exceeding 16 MiB cap"
-                    );
-                    self.state.events.push(ClipboardEvent::OversizeRejected {
+                Ok(BoundedReadOutcome::Complete(bytes)) if !bytes.is_empty() => {
+                    self.state.events.push(ClipboardEvent::SelectionCaptured {
+                        kind: item.kind,
                         mime_type: item.mime_type,
-                        limit_bytes: MAX_CLIPBOARD_BYTES,
+                        bytes,
                     });
                 }
-                Err(err) => {
-                    tracing::debug!(mime = %item.mime_type, error = %err, "clipboard pipe read aborted");
-                }
+                Ok(BoundedReadOutcome::Complete(_)) => {}
+                Ok(BoundedReadOutcome::Oversize) => self.push_oversize(item.mime_type),
+                Err(err) => tracing::debug!(mime = %item.mime_type, error = %err, "clipboard pipe read aborted"),
             }
         }
     }

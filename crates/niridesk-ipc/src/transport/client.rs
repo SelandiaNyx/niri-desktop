@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use tokio::net::UnixStream;
 
+use crate::current_uid;
 use crate::framing::{IpcError, WireCodec, read_frame, write_frame};
 use crate::protocol::{
     DaemonEvent, DaemonRequest, DaemonResponse, RpcRequestEnvelope, RpcResponseEnvelope,
@@ -56,6 +57,20 @@ impl IpcClient {
                     "IPC socket connect timed out",
                 ))
             })??;
+        let own_uid = current_uid();
+        match stream.peer_cred() {
+            Ok(cred) if cred.uid() == own_uid => {}
+            Ok(cred) => {
+                return Err(IpcError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing IPC server owned by UID {} (expected {own_uid})",
+                        cred.uid()
+                    ),
+                )));
+            }
+            Err(err) => return Err(IpcError::Io(err)),
+        }
         Ok(Self {
             stream,
             codec,

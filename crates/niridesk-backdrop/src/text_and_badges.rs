@@ -45,8 +45,8 @@ pub fn hero_clock_colon_rise_ratio(theme: &ResolvedTheme) -> f64 {
 }
 
 pub fn create_pango_layout(cr: &Context) -> pango::Layout {
-    // SAFETY: `cr.to_raw_none()` is a valid live `cairo_t*`; `pango_cairo_create_layout` returns
-    // a newly allocated `PangoLayout*` with full ownership transferred to caller.
+    // SAFETY: `cr.to_raw_none()` is a valid live non-null `cairo_t*`; `pango_cairo_create_layout`
+    // returns a newly allocated non-null `PangoLayout*` (transfer full) owned by the caller.
     unsafe { pango::Layout::from_glib_full(pango_cairo_create_layout(cr.to_raw_none())) }
 }
 
@@ -72,7 +72,11 @@ pub fn pango_weight_from_u16(w: u16) -> Weight {
 /// shadow in Dark mode vs soft luminous white halo in Light mode.
 #[inline]
 pub fn text_shadow_style(dark: bool, shadow_alpha: f64, px_size: f64) -> Option<(Rgb, f64, f64)> {
-    if shadow_alpha <= 0.001 {
+    if !shadow_alpha.is_finite()
+        || !px_size.is_finite()
+        || shadow_alpha <= 0.001
+        || px_size <= 0.0
+    {
         return None;
     }
     if dark {
@@ -182,6 +186,10 @@ pub fn draw_centered_text_inner(
     shadow_alpha: f64,
     dark: bool,
 ) -> (f64, f64) {
+    if !center_x.is_finite() || !top_y.is_finite() || !px_size.is_finite() || px_size <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let px_size = px_size.min(4096.0);
     let layout = create_pango_layout(cr);
     let mut desc = FontDescription::new();
     desc.set_family(families);
@@ -199,27 +207,32 @@ pub fn draw_centered_text_inner(
             "tnum=1"
         }));
     }
-    if letter_spacing_px.abs() > 0.05 {
+    if letter_spacing_px.is_finite() && letter_spacing_px.abs() > 0.05 {
         attrs.insert(AttrInt::new_letter_spacing(
-            (letter_spacing_px * f64::from(pango::SCALE)).round() as i32,
+            (letter_spacing_px.clamp(-1000.0, 1000.0) * f64::from(pango::SCALE)).round() as i32,
         ));
     }
-    if colon_rise_ratio > 0.0
+    if colon_rise_ratio.is_finite()
+        && colon_rise_ratio > 0.0
         && let Some(colon_idx) = text.find(':')
+        && let Ok(start_idx) = u32::try_from(colon_idx)
+        && let Some(end_idx) = start_idx.checked_add(1)
     {
-        let mut rise =
-            AttrInt::new_rise((px_size * colon_rise_ratio * f64::from(pango::SCALE)).round() as i32);
-        rise.set_start_index(colon_idx as u32);
-        rise.set_end_index((colon_idx + 1) as u32);
-        attrs.insert(rise);
+        let rise_pango = (px_size * colon_rise_ratio.min(2.0) * f64::from(pango::SCALE)).round();
+        if rise_pango.is_finite() && rise_pango >= 1.0 && rise_pango <= f64::from(i32::MAX) {
+            let mut rise = AttrInt::new_rise(rise_pango as i32);
+            rise.set_start_index(start_idx);
+            rise.set_end_index(end_idx);
+            attrs.insert(rise);
+        }
     }
     layout.set_attributes(Some(&attrs));
 
     let (px_w, px_h) = layout.pixel_size();
     let x = (center_x - f64::from(px_w) * 0.5).round();
     let y = match box_h_opt {
-        Some(bh) => (top_y + (bh - f64::from(px_h)) * 0.5).round(),
-        None => top_y.round(),
+        Some(bh) if bh.is_finite() => (top_y + (bh - f64::from(px_h)) * 0.5).round(),
+        _ => top_y.round(),
     };
 
     if let Some((shadow_rgb, eff_alpha, dy)) = text_shadow_style(dark, shadow_alpha, px_size) {
@@ -245,6 +258,14 @@ pub fn draw_battery_badge(
     sans_stack: &str,
     battery: &BatteryBadgeSpec,
 ) -> Result<(f64, f64), RenderError> {
+    if !w.is_finite() || w <= 0.0 {
+        return Ok((0.0, 0.0));
+    }
+    let s = if s.is_finite() {
+        s.clamp(0.25, 8.0)
+    } else {
+        1.0
+    };
     let r = &theme.roles;
     let dark = theme.mode.is_dark();
     let fs = theme_font_scale(theme);
@@ -324,10 +345,12 @@ pub fn draw_battery_badge(
     let inset = (1.8 * s).max(1.5);
     let inner_w = (icon_w - inset * 2.0).max(2.0);
     let fill_frac = f64::from(battery.percent.min(100)) / 100.0;
-    let fill_w = (inner_w * fill_frac).clamp(
-        if battery.percent > 0 { 1.5 * s } else { 0.0 },
-        inner_w,
-    );
+    let min_fill = if battery.percent > 0 {
+        (1.5 * s).min(inner_w)
+    } else {
+        0.0
+    };
+    let fill_w = (inner_w * fill_frac).clamp(min_fill, inner_w);
     if fill_w > 0.1 {
         rounded_rect(
             cr,
@@ -392,5 +415,72 @@ mod tests {
             draw_battery_badge(&cr, 480.0, 1.0, &theme, "Sans", &spec).expect("badge");
         assert!(bx > 0.0 && bx < 480.0);
         assert!(cy > 0.0 && cy < 120.0);
+    }
+
+    #[test]
+    fn non_finite_inputs_do_not_panic_or_poison_cairo() {
+        assert_eq!(text_shadow_style(true, f64::NAN, 24.0), None);
+        assert_eq!(text_shadow_style(true, 0.5, f64::NAN), None);
+        assert_eq!(text_shadow_style(false, 0.5, f64::INFINITY), None);
+        assert_eq!(text_shadow_style(false, 0.5, 0.0), None);
+
+        let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Standard, false);
+        let surf = ImageSurface::create(Format::Rgb24, 320, 120).expect("surface");
+        let cr = Context::new(&surf).expect("context");
+        assert_eq!(
+            draw_centered_text_inner(
+                &cr,
+                160.0,
+                20.0,
+                Some(f64::NAN),
+                "12:34",
+                "Sans",
+                f64::NAN,
+                Weight::Normal,
+                true,
+                true,
+                f64::INFINITY,
+                f64::INFINITY,
+                Rgb::WHITE,
+                f64::NAN,
+                f64::NAN,
+                true,
+            ),
+            (0.0, 0.0)
+        );
+        let (tw, th) = draw_centered_text_inner(
+            &cr,
+            160.0,
+            20.0,
+            Some(f64::NAN),
+            "12:34",
+            "Sans",
+            24.0,
+            Weight::Normal,
+            true,
+            true,
+            f64::INFINITY,
+            f64::INFINITY,
+            Rgb::WHITE,
+            f64::NAN,
+            f64::NAN,
+            true,
+        );
+        assert!(tw > 0.0 && th > 0.0);
+        let spec = BatteryBadgeSpec {
+            label: "5%".to_string(),
+            percent: 5,
+            charging: false,
+            full: false,
+            low: true,
+        };
+        assert_eq!(
+            draw_battery_badge(&cr, f64::NAN, 1.0, &theme, "Sans", &spec).expect("nan width"),
+            (0.0, 0.0)
+        );
+        let (bx, cy) =
+            draw_battery_badge(&cr, 320.0, f64::NAN, &theme, "Sans", &spec).expect("nan scale");
+        assert!(bx.is_finite() && cy.is_finite());
+        assert!(cr.status().is_ok());
     }
 }

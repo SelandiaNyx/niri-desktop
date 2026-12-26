@@ -7,9 +7,9 @@
 //!   shared between `--list-langs` and OCR, named helper threads with spawn-failure cleanup
 //!   (no panicking `std::thread::spawn`), `kill(-pid, SIGKILL)` + `wait()`, and `64 KiB` output cap.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -74,8 +74,10 @@ pub(crate) fn run_inline_tesseract_ocr(
         return Err(InlineOcrError::MissingTool);
     };
 
-    let tessdata_prefix = std::env::var_os("TESSDATA_PREFIX")
-        .filter(|p| !p.is_empty() && PathBuf::from(p).is_dir());
+    let tessdata_prefix = std::env::var_os("TESSDATA_PREFIX").filter(|p| {
+        let dir = Path::new(p);
+        is_safe_abs_dir_entry(dir) && dir.is_dir()
+    });
 
     // Probe installed packs with the same bounded, env-cleared runner.
     let probe_timeout = eff_timeout.min(INLINE_OCR_PROBE_TIMEOUT);
@@ -159,18 +161,43 @@ fn is_safe_tesseract_lang_spec(spec: &str) -> bool {
         })
 }
 
-fn find_executable_in_path(name: &str, path_var: &OsStr) -> Option<PathBuf> {
+fn is_safe_abs_dir_entry(dir: &Path) -> bool {
+    let raw = dir.as_os_str().as_encoded_bytes();
+    !raw.is_empty()
+        && !raw.iter().any(|&b| b < 0x20 || b == 0x7f)
+        && dir.is_absolute()
+        && !dir.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+fn is_safe_abs_executable(path: &Path) -> bool {
+    is_safe_abs_dir_entry(path) && is_executable_file(path)
+}
+
+fn sanitize_abs_search_path(path_var: &OsStr) -> Option<OsString> {
+    let dirs: Vec<PathBuf> = std::env::split_paths(path_var)
+        .filter(|dir| is_safe_abs_dir_entry(dir))
+        .collect();
+    if dirs.is_empty() {
+        None
+    } else {
+        std::env::join_paths(dirs).ok()
+    }
+}
+
+pub(super) fn find_executable_in_path(name: &str, path_var: &OsStr) -> Option<PathBuf> {
     if name.is_empty()
         || name == "."
         || name == ".."
         || name.contains(['/', '\0'])
+        || name.chars().any(char::is_control)
         || path_var.is_empty()
     {
         return None;
     }
     for dir in std::env::split_paths(path_var) {
-        // Require absolute PATH entries so cwd or parent-PATH lookup cannot hijack `env_clear()` exec.
-        if !dir.is_absolute() {
+        // Require absolute PATH entries without `..` or control bytes so cwd or traversal cannot
+        // hijack execution (especially under `env_clear()`).
+        if !is_safe_abs_dir_entry(&dir) {
             continue;
         }
         let candidate = dir.join(name);
@@ -226,21 +253,24 @@ pub(super) fn run_isolated_command(
     use std::os::unix::process::CommandExt;
 
     // On Linux, `execvp` consults the *parent* process `PATH` even after `cmd.env_clear()`.
-    // Require an absolute path so callers always resolve via `find_executable_in_path` first.
-    if !exe.is_absolute() {
+    // Require a validated absolute regular executable path so callers always resolve first.
+    if !is_safe_abs_executable(exe) {
         return Err(InlineOcrError::SpawnFailed(format!(
-            "refusing to execute non-absolute path under env_clear(): {}",
+            "refusing to execute invalid or non-executable path under env_clear(): {}",
             exe.display()
         )));
     }
 
     let mut cmd = Command::new(exe);
     cmd.env_clear();
-    if !env_path.is_empty() {
-        cmd.env("PATH", env_path);
+    if let Some(safe_path) = sanitize_abs_search_path(env_path) {
+        cmd.env("PATH", safe_path);
     }
     cmd.env("LC_ALL", "C.UTF-8");
-    if let Some(tp) = tessdata_prefix {
+    if let Some(tp) = tessdata_prefix.filter(|p| {
+        let dir = Path::new(p);
+        is_safe_abs_dir_entry(dir) && dir.is_dir()
+    }) {
         cmd.env("TESSDATA_PREFIX", tp);
     }
     cmd.args(args)

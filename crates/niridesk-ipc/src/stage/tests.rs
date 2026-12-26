@@ -431,6 +431,19 @@ fn display_prefs_sanitized_clamps_nan_bounds_and_invalid_hex() {
     assert_eq!(neg.zoom, 0.5);
     assert_eq!(neg.bg_color, "#aa55ff");
     assert!((neg.bg_color_rgb_f32()[0] - (0xAA as f32 / 255.0)).abs() < 1e-5);
+
+    // Reject signed prefixes accepted by `u8::from_str_radix` (e.g. "+1+2+3" / "-1-2-3").
+    for bad_hex in ["+1+2+3", "#+1+2+3", "-1-2-3", "#0a0b0z", "12345"] {
+        let prefs = StageDisplayPrefs {
+            bg_color: bad_hex.to_string(),
+            ..StageDisplayPrefs::default()
+        }
+        .sanitized();
+        assert_eq!(
+            prefs.bg_color, DEFAULT_STAGE_BG_COLOR,
+            "invalid hex '{bad_hex}' must fall back to default"
+        );
+    }
 }
 
 #[test]
@@ -513,6 +526,23 @@ fn socket_path_resolution_never_falls_back_to_tmp() {
 
     let err = resolve_stage_socket_path_from(None, &insecure_dir, None, None, uid);
     assert!(err.is_err());
+
+    // Relative, traversal (`..`), and control-character env dirs must be rejected.
+    for bad in ["relative/dir", "/run/user/../tmp", "/run/user/1000\n"] {
+        let p = resolve_stage_socket_path_from(
+            Some(PathBuf::from(bad)),
+            &private_dir,
+            Some(PathBuf::from(bad)),
+            Some(PathBuf::from(bad)),
+            uid,
+        )
+        .unwrap();
+        assert_eq!(
+            p,
+            private_dir.join(DEFAULT_STAGE_SOCKET_FILENAME),
+            "unsafe runtime dir '{bad}' must be skipped"
+        );
+    }
 
     let _ = fs::remove_dir_all(&base);
     let live = default_stage_socket_path();

@@ -123,7 +123,7 @@ fn is_valid_ipv6_token(core: &str) -> bool {
         return false;
     }
     let parts: Vec<&str> = core.split(':').filter(|p| !p.is_empty()).collect();
-    if parts.is_empty() || parts.len() > 8 {
+    if parts.is_empty() || parts.len() > 8 || (has_dc && parts.len() == 8) {
         return false;
     }
     parts
@@ -146,6 +146,13 @@ fn parse_ipv6_at(bytes: &[u8], i: usize) -> Option<usize> {
     }
     let slice = std::str::from_utf8(&bytes[i..end]).ok()?;
     let trimmed = slice.trim_end_matches('.');
+    // Preserve Rust single-`::` paths like `foo::dead` or `bar::cafe` when preceded by an identifier char.
+    if i > 0
+        && trimmed.starts_with("::")
+        && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
+    {
+        return None;
+    }
     if is_valid_ipv6_token(trimmed) {
         Some(i + trimmed.len())
     } else {

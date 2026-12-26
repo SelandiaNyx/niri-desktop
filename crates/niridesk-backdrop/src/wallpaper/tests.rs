@@ -1,7 +1,7 @@
 //! Unit tests for `niridesk_backdrop::wallpaper` decoding bounds, dithering, blur guards,
 //! grayscale/RGBA conversion, and headless offscreen rendering regressions.
 
-use cairo::{Context, Format, ImageSurface};
+use cairo::{Context, Format, ImageSurface, LinearGradient};
 use gdk_pixbuf::{Colorspace, Pixbuf};
 use niridesk_design::{ColorMode, EyeCareMode, Rgb, default_preset};
 
@@ -10,7 +10,7 @@ use super::blur_and_convert::{
 };
 use super::cache::{
     BackdropCache, BackdropGradientSpec, MAX_BACKDROP_IMAGE_BYTES, MAX_BACKDROP_PIXELS,
-    load_wallpaper_pixbuf, triangular_dither_delta,
+    apply_triangular_dither_rgb24, load_wallpaper_pixbuf, triangular_dither_delta,
 };
 
 #[test]
@@ -29,7 +29,76 @@ fn load_wallpaper_pixbuf_rejects_directories_missing_and_non_image_files() {
     std::fs::write(&corrupt, b"not an image at all").unwrap();
     assert!(load_wallpaper_pixbuf(&corrupt).is_err());
 
+    let empty = dir.join("empty.png");
+    std::fs::write(&empty, b"").unwrap();
+    assert!(load_wallpaper_pixbuf(&empty).is_err());
+
+    let png_bomb = dir.join("bomb.png");
+    std::fs::write(
+        &png_bomb,
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x4e\x20\x00\x00\x4e\x20\x08\x02\x00\x00\x00",
+    )
+    .unwrap();
+    let bomb_err = load_wallpaper_pixbuf(&png_bomb).unwrap_err();
+    assert!(bomb_err.contains("64 MP"), "unexpected error: {bomb_err}");
+
+    let pgm_valid = dir.join("valid.pgm");
+    std::fs::write(&pgm_valid, b"P5\n2 2\n255\n\x10\x80\xc0\xff").unwrap();
+    let pb = load_wallpaper_pixbuf(&pgm_valid).expect("valid PGM should decode");
+    assert_eq!((pb.width(), pb.height()), (2, 2));
+
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dither_blur_and_cache_reject_overflow_and_oversized_targets() {
+    let mut px = [0_u8; 8];
+    apply_triangular_dither_rgb24(&mut px, 0, 1, 0);
+    apply_triangular_dither_rgb24(&mut px, 1, 0, 4);
+    apply_triangular_dither_rgb24(&mut px, 2, 1, 4);
+    apply_triangular_dither_rgb24(&mut px, usize::MAX, 2, usize::MAX);
+    apply_triangular_dither_rgb24(&mut px, 1, usize::MAX, usize::MAX);
+    assert_eq!(px, [0_u8; 8]);
+
+    let mut tiny = [7_u8; 12];
+    box_blur_rgb_3pass(&mut tiny, usize::MAX, 4, 3);
+    assert_eq!(tiny, [7_u8; 12]);
+
+    let pb = synthetic_checkerboard_pixbuf(32, 32);
+    assert!(soften_wallpaper_pixbuf_to_surface(&pb, 10_000, 10_000, false).is_err());
+
+    let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Standard, false);
+    assert!(BackdropCache::build_with_pixbuf(10_000, 10_000, 1.0, &theme, None).is_err());
+}
+
+#[test]
+fn glass_helpers_guard_non_finite_and_degenerate_inputs() {
+    assert_eq!(crate::glass::optical_scale(f64::NAN, f64::NAN), 1.0);
+    assert!(crate::glass::optical_scale(1080.0, f64::INFINITY).is_finite());
+
+    let mut theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Standard, false);
+    theme.elevation.deck_opacity = f32::NAN;
+    theme.elevation.osd_opacity = f32::INFINITY;
+    assert!(crate::glass::glass_surface_alpha(&theme, f64::NAN, false).is_finite());
+    assert!(crate::glass::glass_surface_alpha(&theme, f64::INFINITY, true).is_finite());
+    assert_eq!(crate::glass::pill_corner_radius(&theme, f64::NAN, 1.0), 0.0);
+    assert_eq!(crate::glass::capsule_corner_radius(&theme, -10.0, 2.0), 0.0);
+    assert!(crate::glass::control_corner_radius(&theme, 32.0, f64::NAN).is_finite());
+
+    let surf = ImageSurface::create(Format::Rgb24, 64, 64).expect("surface");
+    let cr = Context::new(&surf).expect("context");
+    crate::glass::set_rgb_alpha(&cr, Rgb::WHITE, f64::NAN);
+    let grad = LinearGradient::new(0.0, 0.0, 64.0, 64.0);
+    crate::glass::add_stop_rgb(&grad, f64::NAN, Rgb::WHITE, 0.5);
+    crate::glass::add_stop_rgb(&grad, 0.5, Rgb::BLACK, f64::NAN);
+    crate::glass::rounded_rect(&cr, f64::NAN, 0.0, 20.0, 20.0, 4.0);
+    crate::glass::rounded_rect(&cr, 0.0, 0.0, 20.0, 20.0, f64::NAN);
+    crate::glass::draw_liquid_glass_specular_rim(&cr, 0.0, 0.0, 0.0, 10.0, 2.0, f64::NAN, true)
+        .expect("specular");
+    crate::glass::draw_architectural_corner_ticks(&cr, f64::NAN, 64.0, f64::NAN, &theme);
+    crate::glass::draw_contrast_scrim_halo(&cr, 32.0, 32.0, f64::NAN, Rgb::BLACK, 0.5)
+        .expect("scrim");
+    assert!(cr.status().is_ok());
 }
 
 #[test]

@@ -73,3 +73,15 @@ fn terminal_detection_covers_extra_terminals_without_short_suffix_false_positive
     assert!(!is_terminal_app_id(Some("com.example.st")));
     assert!(!is_terminal_app_id(Some("org.example.rio")));
 }
+
+#[test]
+fn sanitize_wl_fixed_rejects_non_finite_and_clamps_range() {
+    use super::devices::sanitize_wl_fixed;
+
+    assert!(sanitize_wl_fixed(f64::NAN, "dx").is_err());
+    assert!(sanitize_wl_fixed(f64::INFINITY, "dx").is_err());
+    assert!(sanitize_wl_fixed(f64::NEG_INFINITY, "axis value").is_err());
+    assert_eq!(sanitize_wl_fixed(12.5, "dx").unwrap(), 12.5);
+    assert_eq!(sanitize_wl_fixed(1e20, "dx").unwrap(), 8_388_607.0);
+    assert_eq!(sanitize_wl_fixed(-1e20, "dy").unwrap(), -8_388_608.0);
+}

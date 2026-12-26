@@ -3,7 +3,7 @@
 
 use crate::contrast::Rgb;
 use crate::css_flatten::flatten_niridesk_css;
-use crate::tokens::ResolvedTheme;
+use crate::tokens::{ResolvedTheme, is_bidi_format_char, is_safe_token_name};
 
 use super::{compute_interactive_polarity_colors, drawers_css, rail_css, rail_pods_css};
 
@@ -12,6 +12,25 @@ use super::{compute_interactive_polarity_colors, drawers_css, rail_css, rail_pod
 fn finite_px(value: f32, fallback: f32) -> f32 {
     if value.is_finite() {
         value
+    } else {
+        fallback
+    }
+}
+
+/// Strip control chars, canonical Bidi format chars, and `*`/`/` so untrusted or deserialized
+/// `preset_id` values can never break out of CSS `/* ... */` header comments.
+pub(super) fn sanitize_css_comment_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !c.is_control() && !is_bidi_format_char(c) && c != '*' && c != '/')
+        .collect()
+}
+
+/// Return a validated CSS font-family token or `fallback` when a deserialized `ResolvedTheme`
+/// carries metacharacters, comment breakouts, control bytes, or Bidi format chars.
+fn sanitize_css_font_token<'a>(raw: &'a str, fallback: &'static str) -> &'a str {
+    let trimmed = raw.trim();
+    if is_safe_token_name(trimmed) {
+        trimmed
     } else {
         fallback
     }
@@ -273,15 +292,21 @@ pub fn generate_shell_gtk4_css(theme: &ResolvedTheme) -> String {
         g.badge_radius_px.to_string(),
     );
 
+    let safe_preset = sanitize_css_comment_token(&theme.preset_id);
+    let safe_sans = sanitize_css_font_token(&theme.ui_sans_family, "sans-serif");
+    let safe_cjk = sanitize_css_font_token(&theme.cjk_fallback_family, "sans-serif");
+    let safe_display = sanitize_css_font_token(&theme.display_family, "sans-serif");
+    let safe_mono = sanitize_css_font_token(&theme.mono_family, "monospace");
+
     let vars: [(&str, &str); 49] = [
-        ("preset", &theme.preset_id), ("mode", theme.mode.as_str()), ("eye_care", theme.eye_care.as_str()),
+        ("preset", &safe_preset), ("mode", theme.mode.as_str()), ("eye_care", theme.eye_care.as_str()),
         ("glass_sheen", glass_sheen), ("floating_rim", floating_rim), ("island_rim", island_rim),
         ("specular_card", specular_card), ("specular_ctrl", specular_ctrl), ("popover_bg", &popover_bg),
         ("popover_shadow", popover_shadow), ("tooltip_shadow", tooltip_shadow), ("tooltip_r", &tooltip_rs),
         ("island_bg", &island_bg), ("island_r", &island_rs), ("island_inner_r", &island_inner_rs),
         ("record_pulse_anim", record_pulse_anim), ("press_transform", press_transform), ("scrim_bg", scrim_bg),
-        ("warn_tint", &warn_s), ("sans", &theme.ui_sans_family), ("cjk", &theme.cjk_fallback_family),
-        ("display", &theme.display_family), ("mono", &theme.mono_family), ("base_px", &base_s),
+        ("warn_tint", &warn_s), ("sans", safe_sans), ("cjk", safe_cjk),
+        ("display", safe_display), ("mono", safe_mono), ("base_px", &base_s),
         ("body_weight", &body_w), ("tnum_rule", tnum_rule), ("rail_bg", &rail_bg),
         ("border_w", &border_w), ("rail_r", &rail_r), ("rail_w", &rail_w), ("ctrl_r", &ctrl_r),
         ("motion_fast", motion_fast), ("spine_rule", &spine_rule), ("h_spine_rule", &h_spine_rule),
@@ -395,5 +420,37 @@ mod tests {
         theme.base_size_px = f32::MAX;
         let css = generate_shell_gtk4_css(&theme);
         assert_no_non_finite_css(&css, "f32::MAX scaled typography");
+    }
+
+    #[test]
+    fn gtk_css_sanitizes_comment_breakouts_and_untrusted_font_tokens() {
+        use crate::gtk_css::{GtkVersion, generate_app_gtk_css, generate_clean_gtk3_user_css};
+
+        let mut theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Standard, false);
+        theme.preset_id = "bad */ body { color: red; } /*\n\u{202E}".to_string();
+        theme.ui_sans_family = "Inter\" ; background: red; /*".to_string();
+        theme.cjk_fallback_family = "CJK\u{202E}Font".to_string();
+        theme.display_family = "Disp//Font".to_string();
+        theme.mono_family = "Mono}".to_string();
+
+        let shell_css = generate_shell_gtk4_css(&theme);
+        let first_line = shell_css.lines().next().unwrap_or("");
+        assert_eq!(first_line.matches("*/").count(), 1);
+        assert!(!first_line.contains('\u{202E}'));
+        assert!(!shell_css.contains("background: red"));
+        assert!(!shell_css.contains("Disp//Font"));
+        assert!(!shell_css.contains("Mono}"));
+        assert!(shell_css.contains("font-family: \"sans-serif\", \"sans-serif\", sans-serif;"));
+        assert!(shell_css.contains("font-family: \"monospace\", \"sans-serif\", monospace;"));
+
+        for css in [
+            generate_app_gtk_css(&theme, GtkVersion::Gtk4),
+            generate_app_gtk_css(&theme, GtkVersion::Gtk3),
+            generate_clean_gtk3_user_css(&theme),
+        ] {
+            let hdr = css.lines().next().unwrap_or("");
+            assert_eq!(hdr.matches("*/").count(), 1);
+            assert!(!hdr.contains('\u{202E}'));
+        }
     }
 }

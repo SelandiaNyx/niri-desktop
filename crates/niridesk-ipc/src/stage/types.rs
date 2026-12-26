@@ -263,18 +263,18 @@ pub(super) fn resolve_stage_socket_path_from(
     home_dir: Option<PathBuf>,
     uid: u32,
 ) -> io::Result<PathBuf> {
-    if let Some(dir) = xdg_runtime_dir.filter(|d| !d.as_os_str().is_empty()) {
+    if let Some(dir) = xdg_runtime_dir.filter(|d| crate::is_safe_socket_dir(d)) {
         return Ok(dir.join(DEFAULT_STAGE_SOCKET_FILENAME));
     }
     if is_verified_private_dir(run_user_dir, uid) {
         return Ok(run_user_dir.join(DEFAULT_STAGE_SOCKET_FILENAME));
     }
-    if let Some(state) = xdg_state_home.filter(|d| !d.as_os_str().is_empty()) {
+    if let Some(state) = xdg_state_home.filter(|d| crate::is_safe_socket_dir(d)) {
         return Ok(state
             .join("niridesk-stage")
             .join(DEFAULT_STAGE_SOCKET_FILENAME));
     }
-    if let Some(home) = home_dir.filter(|d| !d.as_os_str().is_empty()) {
+    if let Some(home) = home_dir.filter(|d| crate::is_safe_socket_dir(d)) {
         return Ok(home
             .join(".local/state/niridesk-stage")
             .join(DEFAULT_STAGE_SOCKET_FILENAME));
@@ -444,7 +444,7 @@ impl Default for StageDisplayPrefs {
 fn parse_rgb_hex(raw: &str) -> Option<[u8; 3]> {
     let trimmed = raw.trim();
     let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
-    if hex.len() != 6 || !hex.is_ascii() {
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;

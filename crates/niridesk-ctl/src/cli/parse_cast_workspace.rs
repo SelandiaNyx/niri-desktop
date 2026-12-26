@@ -11,7 +11,7 @@ use niridesk_ipc::{DaemonRequest, ShellSurface, SurfaceAction};
 use super::parse_core::{
     ensure_no_extra_args, parse_surface_action_flag, resolve_studio_tab_alias,
 };
-use super::types::{CliCommand, CliParseError};
+use super::types::{CliCommand, CliParseError, is_bidi_format_char};
 
 fn validate_clean_workspace_token(cmd: &str, label: &str, raw: &str) -> Result<String, CliParseError> {
     let trimmed = raw.trim();
@@ -21,10 +21,13 @@ fn validate_clean_workspace_token(cmd: &str, label: &str, raw: &str) -> Result<S
             reason: format!("{label} must be non-empty"),
         });
     }
-    if raw.chars().any(char::is_control) {
+    if raw
+        .chars()
+        .any(|c| c.is_control() || is_bidi_format_char(c))
+    {
         return Err(CliParseError::InvalidArgument {
             command: cmd.to_string(),
-            reason: format!("{label} must not contain control characters"),
+            reason: format!("{label} must not contain control or Bidi characters"),
         });
     }
     Ok(raw.to_string())
@@ -49,7 +52,12 @@ pub(super) fn parse_cast_command(cmd: &str, rest: &[String]) -> Result<CliComman
         }
         Some("monitor") | Some("output") => {
             ensure_no_extra_args(cmd, rest.get(2..).unwrap_or(&[]))?;
-            let output = rest.get(1).cloned().filter(|s| !s.trim().is_empty());
+            let output = match rest.get(1) {
+                Some(raw) if !raw.trim().is_empty() => {
+                    Some(validate_clean_workspace_token(cmd, "monitor output", raw)?)
+                }
+                _ => None,
+            };
             Ok(CliCommand::Rpc(DaemonRequest::CastSetMonitor { output }))
         }
         Some("clear") => {

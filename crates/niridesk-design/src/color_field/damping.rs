@@ -121,10 +121,15 @@ impl ColorFieldDamper {
         } else {
             0.0
         };
-        let tau = if scene_cut {
-            self.cfg.scene_cut_tau_secs.max(1e-3)
+        let raw_tau = if scene_cut {
+            self.cfg.scene_cut_tau_secs
         } else {
-            self.cfg.tau_secs.max(1e-3)
+            self.cfg.tau_secs
+        };
+        let tau = if raw_tau.is_finite() {
+            raw_tau.max(1e-3)
+        } else {
+            1.0
         };
         let alpha = if dt <= 0.0 {
             if scene_cut { 1.0 } else { 0.0 }
@@ -163,28 +168,34 @@ impl ColorFieldDamper {
 
 /// Bhattacharyya distance `-ln(sum(sqrt(p_i * q_i)))` between two normalized 16-bin histograms.
 pub fn bhattacharyya_distance(p: &[f32; 16], q: &[f32; 16]) -> f64 {
-    let sp: f64 = p.iter().map(|&v| f64::from(v.max(0.0))).sum();
-    let sq: f64 = q.iter().map(|&v| f64::from(v.max(0.0))).sum();
-    if sp <= 1e-9 || sq <= 1e-9 {
+    let finite_nonneg = |v: f32| if v.is_finite() { f64::from(v.max(0.0)) } else { 0.0 };
+    let sp: f64 = p.iter().map(|&v| finite_nonneg(v)).sum();
+    let sq: f64 = q.iter().map(|&v| finite_nonneg(v)).sum();
+    if !sp.is_finite() || !sq.is_finite() || sp <= 1e-9 || sq <= 1e-9 {
         return 0.0;
     }
     let mut bc = 0.0_f64;
     for i in 0..16 {
-        let pi = f64::from(p[i].max(0.0)) / sp;
-        let qi = f64::from(q[i].max(0.0)) / sq;
+        let pi = finite_nonneg(p[i]) / sp;
+        let qi = finite_nonneg(q[i]) / sq;
         bc += (pi * qi).sqrt();
     }
     let clamped = bc.clamp(1e-9, 1.0);
     (-clamped.ln()).max(0.0)
 }
 
-/// Shortest-arc angular interpolation between two degree angles (`0.0..360.0`).
+/// Shortest-arc angular interpolation between two degree angles (`0.0..360.0`), returning `0.0`
+/// for non-finite endpoint angles and treating non-finite `t` as `0.0`.
 pub fn lerp_hue_shortest_deg(from_deg: f64, to_deg: f64, t: f64) -> f64 {
+    if !from_deg.is_finite() || !to_deg.is_finite() {
+        return 0.0;
+    }
+    let alpha = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
     let mut delta = (to_deg - from_deg).rem_euclid(360.0);
     if delta > 180.0 {
         delta -= 360.0;
     }
-    (from_deg + delta * t.clamp(0.0, 1.0)).rem_euclid(360.0)
+    (from_deg + delta * alpha).rem_euclid(360.0)
 }
 
 #[cfg(test)]
@@ -236,5 +247,19 @@ mod tests {
         // Neutral gray frame (C < 0.03) must preserve `last_valid_hue_deg`.
         damper.step(&frame_with(Rgb::hex("#7d7f80"), hist), 0.5);
         assert!((damper.last_valid_hue_deg - saved_hue).abs() < 1e-6);
+    }
+
+    #[test]
+    fn damping_math_guards_non_finite_histograms_and_angles() {
+        let mut bad_p = [0.0_f32; 16];
+        bad_p[0] = f32::INFINITY;
+        bad_p[1] = f32::NAN;
+        let q = [1.0 / 16.0; 16];
+        assert_eq!(bhattacharyya_distance(&bad_p, &q), 0.0);
+        assert!(bhattacharyya_distance(&q, &q).is_finite());
+
+        assert_eq!(lerp_hue_shortest_deg(f64::NAN, 120.0, 0.5), 0.0);
+        assert_eq!(lerp_hue_shortest_deg(30.0, f64::INFINITY, 0.5), 0.0);
+        assert!((lerp_hue_shortest_deg(30.0, 120.0, f64::NAN) - 30.0).abs() < 1e-9);
     }
 }

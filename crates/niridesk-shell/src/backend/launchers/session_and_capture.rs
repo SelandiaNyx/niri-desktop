@@ -21,7 +21,9 @@ use niridesk_sys::{
 };
 use tokio::sync::mpsc;
 
-use super::studio_supervisor::resolve_sibling_or_path_binary;
+use super::studio_supervisor::{
+    STRIPPED_GUI_ENV_VARS, is_safe_abs_executable, resolve_sibling_or_path_binary,
+};
 use crate::state::UiEvent;
 
 /// Thread-safe handle to spawn `niridesk-lock` at most once and notify `WallpaperWorker` of
@@ -52,18 +54,34 @@ impl SessionLockerHandle {
         {
             return;
         }
-        let Some(bin) = resolve_sibling_or_path_binary("niridesk-lock") else {
+        let Some(bin) =
+            resolve_sibling_or_path_binary("niridesk-lock").filter(|p| is_safe_abs_executable(p))
+        else {
             self.active_locker_pid.store(0, Ordering::SeqCst);
             tracing::warn!("niridesk-lock binary not found in sibling dir or $PATH");
             return;
         };
         let mut cmd = std::process::Command::new(bin);
+        for key in STRIPPED_GUI_ENV_VARS {
+            cmd.env_remove(key);
+        }
         let lock_tz = crate::state::current_clock_timezone_override()
             .unwrap_or_else(niridesk_sys::read_system_timezone);
-        cmd.env("TZ", lock_tz)
-            .stdin(Stdio::null())
+        if !lock_tz.is_empty() && !lock_tz.chars().any(char::is_control) {
+            cmd.env("TZ", lock_tz);
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        // SAFETY: `libc::setsid()` is async-signal-safe and detaches `niridesk-lock` into its own
+        // session so session-leader signals sent to `niridesk-shell` never interrupt locking.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                let _ = libc::setsid();
+                Ok(())
+            });
+        }
         match cmd.spawn() {
             Ok(mut child) => {
                 let pid = child.id().max(1);

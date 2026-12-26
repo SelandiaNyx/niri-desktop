@@ -2,26 +2,100 @@
 //!
 //! Pure data types shared across `cli::*` parsers; zero socket I/O.
 
+use std::fmt;
 use std::path::PathBuf;
 
 use crate::completions::CompletionShell;
 use niridesk_ipc::DaemonRequest;
-use thiserror::Error;
 
-/// CLI argument parsing errors.
-#[derive(Debug, Error, PartialEq, Eq)]
+/// Maximum characters emitted by [`sanitize_terminal_text`] to prevent terminal flooding.
+const MAX_TERMINAL_DISPLAY_CHARS: usize = 4096;
+
+/// Returns `true` for invisible Unicode format/Bidi controls (`U+061C`, `U+200B..=U+200F`,
+/// `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`) that spoof labels, paths, or IDs.
+pub(crate) const fn is_bidi_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Sanitize untrusted CLI/IPC/error text for single-line terminal output.
+///
+/// Control whitespace (`\r`, `\n`, `\t`, `\u{0085}`) is collapsed into a single ASCII space
+/// **before** `char::is_control()` drops remaining C0/C1/DEL bytes (preventing token gluing while
+/// neutralizing ESC/BEL/BS/NUL sequences), and all 17 canonical Bidi/BOM/ZWSP chars are stripped.
+pub(crate) fn sanitize_terminal_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_TERMINAL_DISPLAY_CHARS.saturating_mul(4)));
+    let mut count = 0usize;
+    let mut prev_ctrl_ws = false;
+
+    for ch in raw.chars() {
+        if matches!(ch, '\r' | '\n' | '\t' | '\u{0085}') {
+            if !prev_ctrl_ws && count < MAX_TERMINAL_DISPLAY_CHARS {
+                out.push(' ');
+                count += 1;
+                prev_ctrl_ws = true;
+            }
+            continue;
+        }
+        prev_ctrl_ws = false;
+        if is_bidi_format_char(ch) || ch.is_control() {
+            continue;
+        }
+        if count >= MAX_TERMINAL_DISPLAY_CHARS {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
+
+/// Validate a `--socket` path argument (non-empty, free of control/NUL/Bidi chars).
+pub(super) fn validate_socket_path(val: &str) -> Result<PathBuf, CliParseError> {
+    if val.is_empty() || val.chars().any(|c| c.is_control() || is_bidi_format_char(c)) {
+        return Err(CliParseError::InvalidArgument {
+            command: "--socket".to_string(),
+            reason: "socket path must be non-empty without control or Bidi characters".to_string(),
+        });
+    }
+    Ok(PathBuf::from(val))
+}
+
+/// CLI argument parsing errors (Display output is always sanitized for terminal safety).
+#[derive(Debug, PartialEq, Eq)]
 pub enum CliParseError {
-    #[error(
-        "missing subcommand (expected e.g. launcher, windows, commands, clipboard, clipboard-clear, quick, ai, studio, notifications, notifications-clear, dnd, theme-toggle, night-light-toggle, mode, power, surface, bar-toggle, dock-edge, rail-style, locale, record, ocr, osd, volume, brightness, media, perf-cycle, perf-set, perf-toggle-auto, perf-restore-auto, perf-status, idle-toggle, wallpaper, reload, theme-reload, lock, launch, color-pick, status, ping, events, doctor, monkey, completions)"
-    )]
     MissingCommand,
-
-    #[error("unknown subcommand '{0}'")]
     UnknownCommand(String),
-
-    #[error("invalid argument for '{command}': {reason}")]
     InvalidArgument { command: String, reason: String },
 }
+
+impl fmt::Display for CliParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingCommand => f.write_str(
+                "missing subcommand (expected e.g. launcher, windows, commands, clipboard, clipboard-clear, quick, ai, studio, notifications, notifications-clear, dnd, theme-toggle, night-light-toggle, mode, power, surface, bar-toggle, dock-edge, rail-style, locale, record, ocr, osd, volume, brightness, media, perf-cycle, perf-set, perf-toggle-auto, perf-restore-auto, perf-status, idle-toggle, wallpaper, reload, theme-reload, lock, launch, color-pick, status, ping, events, doctor, monkey, completions)",
+            ),
+            Self::UnknownCommand(cmd) => {
+                write!(f, "unknown subcommand '{}'", sanitize_terminal_text(cmd))
+            }
+            Self::InvalidArgument { command, reason } => write!(
+                f,
+                "invalid argument for '{}': {}",
+                sanitize_terminal_text(command),
+                sanitize_terminal_text(reason)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CliParseError {}
 
 /// Output formatting mode for CLI responses and status commands.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

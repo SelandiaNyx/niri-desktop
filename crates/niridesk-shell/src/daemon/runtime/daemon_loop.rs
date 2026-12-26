@@ -12,7 +12,8 @@
 //!
 //! ## Concurrency & Shutdown Invariants
 //! - Tokio worker threads never touch GTK widgets; every cross-thread event crosses via `mpsc`.
-//! - On shutdown, the day/night scheduler, 15s startup clock/reminder timer, and periodic WAL/OOBE
+//! - On shutdown, the day/night scheduler, wallpaper handoff timer, 15s startup clock/reminder
+//!   timer, and periodic WAL/OOBE
 //!   timers are removed safely before a final passive checkpoint runs,
 //!   `ApplicationHoldGuard` is released, `ipc_handle.shutdown()` completes, and backend shutdown
 //!   is awaited up to 1200ms before `rt.shutdown_background()`.
@@ -235,6 +236,7 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
                 glib::MainContext::default().spawn_local(async move {
                     if rx_quit.recv().await.is_some() {
                         crate::daemon::theme_engine::cancel_day_night_scheduler();
+                        crate::daemon::domain_pipelines::cancel_wallpaper_hide_timer();
                         match coord_quit.try_borrow_mut() {
                             Ok(mut guard) => {
                                 remove_source_if_live(&mut guard.startup_clock_timer);
@@ -271,6 +273,7 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
 
     let exit_code = app.run_with_args::<&str>(&[]);
     crate::daemon::theme_engine::cancel_day_night_scheduler();
+    crate::daemon::domain_pipelines::cancel_wallpaper_hide_timer();
     for slot in [&wal_timer_slot, &oobe_timer_slot] {
         let mut sid = slot.borrow_mut().take();
         remove_source_if_live(&mut sid);

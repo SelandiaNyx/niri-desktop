@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use niridesk_ipc::{DaemonResponse, UiLocale};
 
-use crate::cli::OutputFormat;
+use crate::cli::{OutputFormat, sanitize_terminal_text};
 
 use super::labels::{
     error_code_zh, localize_ack_message, localize_preset_name, localize_surface_name,
@@ -171,7 +171,10 @@ pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Durat
                 error_code_zh(*code),
                 localize_ack_message(message, UiLocale::ZhCn)
             ),
-            UiLocale::EnUs => format!("Daemon error [{code:?}]: {message}"),
+            UiLocale::EnUs => format!(
+                "Daemon error [{code:?}]: {}",
+                sanitize_terminal_text(message)
+            ),
         },
     }
 }

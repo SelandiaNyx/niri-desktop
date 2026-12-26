@@ -5,19 +5,20 @@
 //! - **Does NOT own**: Specific diagnostic probes (`system_probes.rs`, `ipc_probe.rs`), sysfs
 //!   topology discovery (`crate::doctor::topology`), PII redaction (`crate::doctor::redact`), or
 //!   concurrent report orchestration (`mod.rs`).
-//! - **Safety & hardware boundaries**: Clears child env (`env_clear()`) down to a fixed safe
-//!   `PATH`, `LC_ALL=C`, `NO_COLOR=1`, and validated passthrough of `HOME`, `XDG_RUNTIME_DIR`,
-//!   `XDG_CONFIG_HOME` (strictly absolute), and `DBUS_SESSION_BUS_ADDRESS`; skips empty/relative
-//!   `PATH` segments and invalid basenames in `find_in_path`; caps every subprocess at `3 s` with
-//!   `Stdio::null()`, `kill_on_drop(true)`, and `256 KiB` per-stream retention while draining excess
-//!   bytes to EOF so producers never abort with premature `SIGPIPE`; zero GTK, zero `niridesk-sys`.
+//! - **Safety & hardware boundaries**: Strictly resolves executables to absolute paths (bare names
+//!   against fixed `SANITIZED_PATH` only; relative paths rejected) BEFORE `env_clear()`, restores
+//!   only `PATH`, `LC_ALL=C`, `NO_COLOR=1`, and per-probe validated env vars (`HOME`,
+//!   `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR`, `unix:` `DBUS_SESSION_BUS_ADDRESS`; `NIRI_SOCKET` is
+//!   never forwarded); caps every subprocess at `3 s` with `Stdio::null()`, `kill_on_drop(true)`,
+//!   and `256 KiB` per-stream retention while draining excess bytes to EOF; zero GTK, zero
+//!   `niridesk-sys`.
 
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -28,10 +29,18 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 pub(in crate::doctor) const MAX_DOCTOR_CMD_STREAM_BYTES: usize = 256 * 1024;
 /// Fixed safe `PATH` restored after `env_clear()` so ambient `PATH` entries cannot hijack lookups.
 const SANITIZED_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/bin";
-/// Path env vars forwarded after `env_clear()` only when non-empty, control-free, and absolute.
-const PASSTHROUGH_PATH_VARS: &[&str] = &["HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME"];
-/// Non-path session env vars forwarded after `env_clear()` only when non-empty and control-free.
-const PASSTHROUGH_VALUE_VARS: &[&str] = &["DBUS_SESSION_BUS_ADDRESS"];
+/// Per-probe minimal environment allowlist applied after `env_clear()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProbeEnv {
+    /// Only `PATH`, `LC_ALL=C`, and `NO_COLOR=1`.
+    #[cfg(test)]
+    Minimal,
+    /// Config validators (`niri validate -c`): adds validated `HOME` and `XDG_CONFIG_HOME`.
+    Config,
+    /// User-session systemd probes (`systemctl --user`, `journalctl --user`): adds validated
+    /// `XDG_RUNTIME_DIR` and `unix:` `DBUS_SESSION_BUS_ADDRESS`.
+    UserBus,
+}
 
 /// Validate an env value for child passthrough: non-empty and free of `\0` / ASCII control bytes.
 ///
@@ -45,52 +54,95 @@ fn safe_env_value(val: &OsStr) -> Option<&OsStr> {
     Some(val)
 }
 
-/// Validate a path env var for child passthrough: passes [`safe_env_value`] and is strictly absolute.
+/// Validate a path env var: passes [`safe_env_value`], is strictly absolute, and has no `..`.
 fn safe_env_path(val: &OsStr) -> Option<&OsStr> {
     let clean = safe_env_value(val)?;
-    Path::new(clean).is_absolute().then_some(clean)
+    let path = Path::new(clean);
+    (path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir)))
+        .then_some(clean)
 }
 
-/// Clear the child environment and restore only the minimal allowlist required by `niri validate`,
-/// `systemctl --user show`, and `journalctl --user`.
-fn apply_sanitized_env(cmd: &mut Command) {
+/// Validate `DBUS_SESSION_BUS_ADDRESS`: control-free and restricted to local `unix:` transports
+/// so `tcp:` or `autolaunch:` addresses cannot trigger remote dials or spawn helpers.
+fn safe_dbus_address(val: &OsStr) -> Option<&OsStr> {
+    let clean = safe_env_value(val)?;
+    clean.as_bytes().starts_with(b"unix:").then_some(clean)
+}
+
+/// Clear the child environment and restore only the minimal allowlist needed by `profile`.
+fn apply_sanitized_env(cmd: &mut Command, profile: ProbeEnv) {
     cmd.env_clear()
         .env("PATH", SANITIZED_PATH)
         .env("LC_ALL", "C")
         .env("NO_COLOR", "1");
-    for &key in PASSTHROUGH_PATH_VARS {
-        if let Some(val) = env::var_os(key)
-            && let Some(clean) = safe_env_path(&val)
-        {
-            cmd.env(key, clean);
+    match profile {
+        #[cfg(test)]
+        ProbeEnv::Minimal => {}
+        ProbeEnv::Config => {
+            for key in ["HOME", "XDG_CONFIG_HOME"] {
+                if let Some(val) = env::var_os(key)
+                    && let Some(clean) = safe_env_path(&val)
+                {
+                    cmd.env(key, clean);
+                }
+            }
+        }
+        ProbeEnv::UserBus => {
+            if let Some(val) = env::var_os("XDG_RUNTIME_DIR")
+                && let Some(clean) = safe_env_path(&val)
+            {
+                cmd.env("XDG_RUNTIME_DIR", clean);
+            }
+            if let Some(val) = env::var_os("DBUS_SESSION_BUS_ADDRESS")
+                && let Some(clean) = safe_dbus_address(&val)
+            {
+                cmd.env("DBUS_SESSION_BUS_ADDRESS", clean);
+            }
         }
     }
-    for &key in PASSTHROUGH_VALUE_VARS {
-        if let Some(val) = env::var_os(key)
-            && let Some(clean) = safe_env_value(&val)
-        {
-            cmd.env(key, clean);
-        }
-    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
 }
 
 fn is_valid_bin_name(bin: &str) -> bool {
     !bin.is_empty() && bin != "." && bin != ".." && !bin.contains('/') && !bin.contains('\0')
 }
 
-/// Check whether `bin` exists as an executable regular file in an absolute segment of `path_var`.
-fn find_in_path_in(bin: &str, path_var: &OsStr) -> bool {
+/// Resolve bare `bin` to an executable regular file in an absolute segment of `path_var`.
+fn find_executable_in(bin: &str, path_var: &OsStr) -> Option<PathBuf> {
     if !is_valid_bin_name(bin) {
-        return false;
+        return None;
     }
-    env::split_paths(path_var).any(|dir| {
+    env::split_paths(path_var).find_map(|dir| {
         // Per POSIX, empty segments mean cwd; reject them alongside relative directories.
         if dir.as_os_str().is_empty() || !dir.is_absolute() {
-            return false;
+            return None;
         }
         let p = dir.join(bin);
-        fs::metadata(&p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        is_executable_file(&p).then_some(p)
     })
+}
+
+fn find_in_path_in(bin: &str, path_var: &OsStr) -> bool {
+    find_executable_in(bin, path_var).is_some()
+}
+
+/// Resolve `program` strictly to an executable absolute path (rejects relative paths and never
+/// consults ambient `PATH`).
+fn resolve_executable_in(program: &str, sanitized_path: &OsStr) -> Option<PathBuf> {
+    if program.is_empty() || program.contains('\0') {
+        return None;
+    }
+    let path = Path::new(program);
+    if path.is_absolute() {
+        return is_executable_file(path).then(|| path.to_path_buf());
+    }
+    if program.contains('/') {
+        return None;
+    }
+    find_executable_in(program, sanitized_path)
 }
 
 pub(super) fn find_in_path(bin: &str) -> bool {
@@ -98,6 +150,10 @@ pub(super) fn find_in_path(bin: &str) -> bool {
         return false;
     };
     find_in_path_in(bin, &path_var)
+}
+
+pub(super) fn has_sanitized_bin(bin: &str) -> bool {
+    resolve_executable_in(bin, OsStr::new(SANITIZED_PATH)).is_some()
 }
 
 /// Read up to `cap` bytes from an async pipe while draining any remaining bytes into a tiny
@@ -122,13 +178,24 @@ async fn drain_async_bounded<R: tokio::io::AsyncRead + Unpin>(
     Ok(kept)
 }
 
+#[cfg(test)]
 pub(in crate::doctor) async fn run_bounded_cmd(
     program: &str,
     args: &[&str],
 ) -> Result<(bool, String), String> {
-    let mut cmd = Command::new(program);
+    run_bounded_cmd_with_env(program, args, ProbeEnv::Minimal).await
+}
+
+pub(in crate::doctor) async fn run_bounded_cmd_with_env(
+    program: &str,
+    args: &[&str],
+    env_profile: ProbeEnv,
+) -> Result<(bool, String), String> {
+    let resolved = resolve_executable_in(program, OsStr::new(SANITIZED_PATH))
+        .ok_or_else(|| format!("refusing to execute unresolved or invalid program '{program}'"))?;
+    let mut cmd = Command::new(&resolved);
     cmd.args(args);
-    apply_sanitized_env(&mut cmd);
+    apply_sanitized_env(&mut cmd, env_profile);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -189,7 +256,6 @@ pub(in crate::doctor) async fn run_bounded_cmd(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::{Component, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempDir(PathBuf);
@@ -233,6 +299,7 @@ mod tests {
             b"".as_slice(),
             b"relative/path",
             b"./config",
+            b"/run/user/../1000",
             b"/tmp/a\0b",
             b"/tmp/a\nb",
             b"/tmp/a\rb",
@@ -245,9 +312,10 @@ mod tests {
     }
 
     #[test]
-    fn safe_env_value_rejects_empty_and_control_bytes() {
+    fn safe_env_value_and_dbus_address_validate_inputs() {
         let dbus = OsStr::new("unix:path=/run/user/1000/bus");
         assert_eq!(safe_env_value(dbus), Some(dbus));
+        assert_eq!(safe_dbus_address(dbus), Some(dbus));
         for bad in [
             b"".as_slice(),
             b"unix:path=/tmp/\0bad",
@@ -255,6 +323,41 @@ mod tests {
             b"unix:path=/tmp/\x7fbad",
         ] {
             assert_eq!(safe_env_value(OsStr::from_bytes(bad)), None, "bad={bad:?}");
+            assert_eq!(safe_dbus_address(OsStr::from_bytes(bad)), None, "bad={bad:?}");
+        }
+        for bad_transport in [
+            "tcp:host=127.0.0.1,port=1234",
+            "autolaunch:",
+            "nonce-tcp:host=127.0.0.1,port=1234",
+        ] {
+            assert_eq!(safe_dbus_address(OsStr::new(bad_transport)), None);
+        }
+    }
+
+    #[test]
+    fn resolve_executable_in_requires_valid_absolute_or_sanitized_bare_binary() {
+        let dir = TempDir::new("resolve-guard");
+        let exec_file = dir.0.join("probe-tool");
+        fs::write(&exec_file, b"").expect("write exec file");
+        fs::set_permissions(&exec_file, fs::Permissions::from_mode(0o755)).expect("chmod exec");
+        let plain_file = dir.0.join("plain-file");
+        fs::write(&plain_file, b"").expect("write plain file");
+        fs::set_permissions(&plain_file, fs::Permissions::from_mode(0o644)).expect("chmod plain");
+
+        assert_eq!(
+            resolve_executable_in("probe-tool", dir.0.as_os_str()),
+            Some(exec_file.clone())
+        );
+        assert_eq!(
+            resolve_executable_in(&exec_file.to_string_lossy(), OsStr::new("")),
+            Some(exec_file)
+        );
+        assert_eq!(
+            resolve_executable_in(&plain_file.to_string_lossy(), dir.0.as_os_str()),
+            None
+        );
+        for bad in ["", ".", "..", "./probe-tool", "sub/probe-tool", "probe-tool\0"] {
+            assert_eq!(resolve_executable_in(bad, dir.0.as_os_str()), None, "bad={bad:?}");
         }
     }
 

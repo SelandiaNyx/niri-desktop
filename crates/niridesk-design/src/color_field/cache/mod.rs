@@ -37,12 +37,20 @@ use storage::{read_cached_frame, write_cached_frame_atomic};
 /// On-disk schema tag appended to SHA-256 cache filenames so algorithm upgrades auto-invalidate.
 pub const COLOR_CACHE_SCHEMA_VERSION: &str = "v1";
 
-/// Resolve `$XDG_CACHE_HOME/niridesk/color-cache` (falling back to `$HOME/.cache/...`).
+/// Resolve `$XDG_CACHE_HOME/niridesk/color-cache` (falling back to `$HOME/.cache/...`),
+/// enforcing the Freedesktop XDG requirement that both environment values are absolute paths.
 pub fn default_color_cache_dir() -> Option<PathBuf> {
     let base = env::var_os("XDG_CACHE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|h| h.join(".cache"))
+        })?;
     Some(base.join("niridesk").join("color-cache"))
 }
 

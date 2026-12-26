@@ -20,10 +20,13 @@ const MAX_PEM_LABEL_BYTES: usize = 80;
 
 const SSH_KEY_ALGORITHMS: &[&str] = &[
     "ssh-rsa",
+    "ssh-dss",
     "ssh-ed25519",
     "ecdsa-sha2-nistp256",
     "ecdsa-sha2-nistp384",
     "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
 ];
 
 fn split_line_eol(line: &str) -> (&str, &str) {
@@ -256,6 +259,13 @@ pub(super) fn redact_home_paths(text: &str, home_dir: Option<&str>) -> (String, 
                         | b':'
                         | b','
                         | b';'
+                        | b'}'
+                        | b'>'
+                        | b'|'
+                        | b'?'
+                        | b'&'
+                        | b'='
+                        | b'\\'
                 );
             out.push_str(&text[cursor..abs]);
             if valid_end {
@@ -309,7 +319,7 @@ pub(super) enum RedactValueSpan {
     Line,
 }
 
-fn scan_quoted_value_end(bytes: &[u8], quote_idx: usize) -> usize {
+fn scan_quoted_value_end(bytes: &[u8], quote_idx: usize, quote: u8) -> usize {
     let mut j = quote_idx + 1;
     let mut escaped = false;
     while j < bytes.len() {
@@ -319,14 +329,44 @@ fn scan_quoted_value_end(bytes: &[u8], quote_idx: usize) -> usize {
         }
         if escaped {
             escaped = false;
-        } else if b == b'\\' {
+        } else if quote == b'"' && b == b'\\' {
             escaped = true;
-        } else if b == b'"' {
+        } else if b == quote {
             return j + 1;
         }
         j += 1;
     }
     j
+}
+
+/// Match `lbl` at `i` (including JSON-style `"key":` / `'key':` for colon-terminated labels).
+/// Returns `(val_start, is_quoted_key)`.
+fn match_label_at(lower: &str, bytes: &[u8], i: usize, labels: &[&str]) -> Option<(usize, bool)> {
+    let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+    if !prev_ok {
+        return None;
+    }
+    let open_quote = (i > 0 && matches!(bytes[i - 1], b'"' | b'\'')).then(|| bytes[i - 1]);
+    for &lbl in labels {
+        if lower[i..].starts_with(lbl) {
+            return Some((i + lbl.len(), false));
+        }
+        if let (Some(q), Some(stem)) = (open_quote, lbl.strip_suffix(':'))
+            && lower[i..].starts_with(stem)
+        {
+            let mut cur = i + stem.len();
+            if cur < bytes.len() && bytes[cur] == q {
+                cur += 1;
+                while cur < bytes.len() && matches!(bytes[cur], b' ' | b'\t') {
+                    cur += 1;
+                }
+                if cur < bytes.len() && bytes[cur] == b':' {
+                    return Some((cur + 1, true));
+                }
+            }
+        }
+    }
+    None
 }
 
 pub(super) fn redact_labeled_values(
@@ -342,87 +382,86 @@ pub(super) fn redact_labeled_values(
     let mut i = 0_usize;
     let mut last = 0_usize;
     while i < bytes.len() {
-        let mut matched: Option<&str> = None;
-        for &lbl in labels {
-            if lower[i..].starts_with(lbl) {
-                let prev_ok = i == 0
-                    || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-                if prev_ok {
-                    matched = Some(lbl);
-                    break;
-                }
-            }
-        }
-        let Some(lbl) = matched else {
+        let Some((val_start, quoted_key)) = match_label_at(&lower, bytes, i, labels) else {
             let step = text[i..].chars().next().map_or(1, char::len_utf8);
             i += step;
             continue;
         };
-        let val_start = i + lbl.len();
         let mut val_idx = val_start;
         while val_idx < bytes.len() && matches!(bytes[val_idx], b' ' | b'\t') {
             val_idx += 1;
         }
-        if val_idx >= bytes.len() || bytes[val_idx] == b'\n' || bytes[val_idx] == b'\r' {
+        if val_idx >= bytes.len() || matches!(bytes[val_idx], b'\n' | b'\r') {
             i = val_start;
             continue;
         }
-        if text[val_idx..].starts_with("<redacted-") {
+        let val_quote = matches!(bytes[val_idx], b'"' | b'\'').then_some(bytes[val_idx]);
+        let already_redacted = text[val_idx..].starts_with("<redacted-")
+            || (val_quote.is_some() && text[val_idx + 1..].starts_with("<redacted-"));
+        if already_redacted {
             i = val_idx;
             continue;
         }
-        let val_end = match span {
-            // Line-scoped headers must scrub through CR/LF even when starting with a quote
-            // (e.g., `Cookie: "a=1"; session=SECRET`).
-            RedactValueSpan::Line => {
-                val_idx
-                    + bytes[val_idx..]
-                        .iter()
-                        .take_while(|b| !matches!(b, b'\r' | b'\n'))
-                        .count()
-            }
-            RedactValueSpan::Token if bytes[val_idx] == b'"' => {
-                scan_quoted_value_end(bytes, val_idx)
-            }
-            RedactValueSpan::Field if bytes[val_idx] == b'"' => {
-                scan_quoted_value_end(bytes, val_idx)
-            }
-            RedactValueSpan::Token => {
-                val_idx
-                    + bytes[val_idx..]
-                        .iter()
-                        .take_while(|b| {
-                            !matches!(
-                                b,
-                                b' ' | b'\t'
-                                    | b'\r'
-                                    | b'\n'
-                                    | b','
-                                    | b';'
-                                    | b')'
-                                    | b']'
-                                    | b'}'
-                                    | b'"'
-                                    | b'\''
-                            )
-                        })
-                        .count()
-            }
-            RedactValueSpan::Field => {
-                val_idx
-                    + bytes[val_idx..]
-                        .iter()
-                        .take_while(|b| {
-                            !matches!(b, b'\r' | b'\n' | b',' | b';' | b')' | b']' | b'}')
-                        })
-                        .count()
-            }
+        let (rep_start, rep_end, val_end) = if quoted_key && let Some(q) = val_quote {
+            // Preserve surrounding quotes on JSON-style `"key": "value"` pairs.
+            let end = scan_quoted_value_end(bytes, val_idx, q);
+            let inner_end = if end > val_idx + 1 && bytes[end - 1] == q {
+                end - 1
+            } else {
+                end
+            };
+            (val_idx + 1, inner_end, end)
+        } else {
+            let end = match span {
+                // Line-scoped headers scrub through CR/LF even when starting with a quote.
+                RedactValueSpan::Line => {
+                    val_idx
+                        + bytes[val_idx..]
+                            .iter()
+                            .take_while(|b| !matches!(b, b'\r' | b'\n'))
+                            .count()
+                }
+                RedactValueSpan::Token | RedactValueSpan::Field if val_quote.is_some() => {
+                    scan_quoted_value_end(bytes, val_idx, bytes[val_idx])
+                }
+                RedactValueSpan::Token => {
+                    val_idx
+                        + bytes[val_idx..]
+                            .iter()
+                            .take_while(|b| {
+                                !matches!(
+                                    b,
+                                    b' ' | b'\t'
+                                        | b'\r'
+                                        | b'\n'
+                                        | b','
+                                        | b';'
+                                        | b')'
+                                        | b']'
+                                        | b'}'
+                                        | b'"'
+                                        | b'\''
+                                )
+                            })
+                            .count()
+                }
+                RedactValueSpan::Field => {
+                    val_idx
+                        + bytes[val_idx..]
+                            .iter()
+                            .take_while(|b| {
+                                !matches!(b, b'\r' | b'\n' | b',' | b';' | b')' | b']' | b'}')
+                            })
+                            .count()
+                }
+            };
+            (val_idx, end, end)
         };
-        if val_end > val_idx {
-            out.push_str(&text[last..val_idx]);
+        if rep_end > rep_start || val_end > val_idx {
+            out.push_str(&text[last..rep_start]);
             out.push_str(replacement);
             count += 1;
-            last = val_end;
+            last = rep_end;
             i = val_end;
         } else {
             i = val_start;
