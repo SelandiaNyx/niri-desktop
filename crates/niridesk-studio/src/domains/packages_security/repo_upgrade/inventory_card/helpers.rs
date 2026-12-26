@@ -73,84 +73,12 @@ impl RefreshGuardState {
     }
 }
 
-fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted command/package text strictly for UI display.
-///
-/// Collapses `\r`/`\n`/`\t` and whitespace runs into a single `' '` BEFORE filtering
-/// `is_control()`, strips Unicode Bidi format controls, and trims any trailing space before
-/// appending `'…'` when visible text exceeds `max_chars`.
-///
-/// **Never** pass the returned string to `pacman`, `paru`/`yay`, or Polkit helpers.
-pub(super) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::new();
-    let mut prev_ws = true;
-    let mut count = 0_usize;
-    let mut truncated = false;
-
-    for ch in raw.chars() {
-        if is_bidi_format_char(ch) {
-            continue;
-        }
-        // Collapse CR/LF/TAB and Unicode whitespace BEFORE `is_control()` so line breaks and tabs
-        // become a single separator instead of concatenating adjacent tokens.
-        if matches!(ch, '\r' | '\n' | '\t') || ch.is_whitespace() {
-            if !prev_ws {
-                prev_ws = true;
-            }
-            continue;
-        }
-        if ch.is_control() {
-            continue;
-        }
-        if count >= max_chars {
-            truncated = true;
-            break;
-        }
-        if prev_ws && !out.is_empty() {
-            if count + 1 >= max_chars {
-                truncated = true;
-                break;
-            }
-            out.push(' ');
-            count += 1;
-        }
-        out.push(ch);
-        count += 1;
-        prev_ws = false;
-    }
-
-    if truncated {
-        // Reserve one character slot for the trailing ellipsis so output never exceeds `max_chars`.
-        while count >= max_chars && out.pop().is_some() {
-            count -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    } else if out.ends_with(' ') {
-        out.pop();
-    }
-    out
-}
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_display_text;
 
 pub(super) fn sanitize_aur_helper_display(raw: Option<&str>) -> Option<String> {
-    raw.map(|s| sanitize_display_text(s, MAX_AUR_HELPER_DISPLAY_CHARS))
-        .filter(|s| !s.is_empty())
+    raw.and_then(|s| {
+        crate::domains::sanitize::sanitize_single_line_optional(s, MAX_AUR_HELPER_DISPLAY_CHARS)
+    })
 }
 
 pub(super) fn format_orphan_preview(

@@ -17,72 +17,11 @@ use niridesk_sys::{
 };
 
 use super::model::EditableMonitor;
+pub(in crate::domains::display_input) use crate::domains::sanitize::sanitize_error_text;
 use crate::domains::set_pointer;
 use crate::runtime::StudioRuntime;
 
 const MAX_ERROR_DISPLAY_CHARS: usize = 240;
-
-/// Returns `true` for the canonical 17 Unicode Bidi overrides, isolates, directional marks,
-/// zero-width format controls, and BOM (`U+FEFF`).
-const fn is_bidi_or_invisible_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted external error strings before logging or returning them to UI toasts/labels:
-/// collapse whitespace (incl. `\r`, `\n`, `\t`, `\u{0085}`) before filtering `is_control()`, strip
-/// the canonical 17 Bidi/zero-width/BOM characters, trim edges, and bound scalar length with `'…'`.
-pub(in crate::domains::display_input) fn sanitize_error_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let (mut out_len, mut pending_space, mut truncated) = (0_usize, false, false);
-    for ch in raw.chars() {
-        if matches!(ch, '\r' | '\n' | '\t') || ch.is_whitespace() {
-            if out_len > 0 {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch.is_control() || is_bidi_or_invisible_format(ch) {
-            continue;
-        }
-        let need = usize::from(pending_space) + 1;
-        if out_len.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_len += 1;
-            pending_space = false;
-        }
-        out.push(ch);
-        out_len += 1;
-    }
-    if truncated {
-        if max_chars == 1 {
-            out.clear();
-        } else {
-            while out_len >= max_chars && out.pop().is_some() {
-                out_len -= 1;
-            }
-            while out.ends_with(' ') {
-                out.pop();
-            }
-        }
-        out.push('…');
-    }
-    out
-}
 
 pub(super) fn format_ipc_err(err: impl std::fmt::Display) -> String {
     let cleaned = sanitize_error_text(&err.to_string(), MAX_ERROR_DISPLAY_CHARS);

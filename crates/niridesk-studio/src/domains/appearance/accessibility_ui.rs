@@ -22,6 +22,7 @@ use niridesk_sys::os_convergence::{
 };
 
 use super::AppearanceSyncHooks;
+use crate::domains::sanitize::sanitize_error_text;
 use crate::domains::{
     DomainCoordinator, build_list, build_list_row, build_section_card, build_segmented,
     make_pill_button, set_pointer,
@@ -44,35 +45,6 @@ fn set_weak_btn_sensitive(w: &glib::WeakRef<gtk4::Button>, sensitive: bool) {
     if let Some(btn) = w.upgrade() {
         btn.set_sensitive(sensitive);
     }
-}
-
-/// Strip control characters and Unicode Bidi/invisible format markers from error text.
-fn sanitize_error_text(raw: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    let mut count = 0usize;
-    let mut last_space = true;
-    for ch in raw.chars() {
-        if count >= max_chars { break; }
-        if ch.is_whitespace() {
-            if !last_space {
-                out.push(' ');
-                count += 1;
-                last_space = true;
-            }
-        } else if !ch.is_control()
-            && !matches!(
-                ch,
-                '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-                    | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
-            )
-        {
-            out.push(ch);
-            count += 1;
-            last_space = false;
-        }
-    }
-    if out.ends_with(' ') { out.pop(); }
-    out
 }
 
 /// Build Domain 1 card `"appearance-accessibility"` inside Sub-tab `"layout"`.

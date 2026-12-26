@@ -19,6 +19,7 @@ use niridesk_sys::{
     sanitize_terminal_text,
 };
 
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 use crate::domains::{
     BadgeKind, DomainCoordinator, confirm_destructive, configure_ellipsize, make_pill_button,
     set_badge_state,
@@ -27,7 +28,7 @@ use crate::runtime::StudioRuntime;
 
 use super::helpers::{
     CONTAINER_LOG_TAIL_LINES, MAX_CONTAINER_NAME_CHARS, WeakRefreshContainersSlot,
-    WeakRenderContainersSlot, format_short_container_id, is_bidi_format_char, sanitize_single_line,
+    WeakRenderContainersSlot, format_short_container_id, sanitize_single_line,
 };
 
 const MAX_CONTAINER_ERR_CHARS: usize = 240;
@@ -70,7 +71,7 @@ fn sanitize_log_line(raw_line: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(raw_line.len().min(max_chars.saturating_mul(4)));
     let (mut count, mut truncated) = (0_usize, false);
     for ch in raw_line.chars() {
-        if is_bidi_format_char(ch) || (ch != '\t' && ch.is_control()) {
+        if is_bidi_or_invisible_format(ch) || (ch != '\t' && ch.is_control()) {
             continue;
         }
         if count >= max_chars {

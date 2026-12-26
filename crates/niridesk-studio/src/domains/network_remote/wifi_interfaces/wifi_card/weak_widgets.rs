@@ -16,27 +16,16 @@ use niridesk_sys::{
 use super::super::super::NetSyncHooks;
 use super::super::helpers::{NetUiRendererWeakSlot, dns_preset_tooltip};
 use super::super::list_builders::{rebuild_interface_list, rebuild_wifi_list};
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 use crate::domains::{BadgeKind, DomainCoordinator, WeakSegmentedControl, set_badge_state};
 use crate::runtime::StudioRuntime;
 
 const MAX_NM_DISPLAY_CHARS: usize = 64;
 const MAX_NM_ERROR_CHARS: usize = 200;
 
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Strip control and Unicode Bidi/invisible format chars, collapse whitespace runs (collapsing
-/// `\r`, `\n`, `\t`, and non-control whitespace before `is_control()`), and cap length for display.
-/// Never use on raw identifiers passed back to NetworkManager D-Bus APIs.
+/// `\r`, `\n`, `\t`, and non-control whitespace before `is_control()`), and cap length for display
+/// without appending an ellipsis. Never use on raw identifiers passed back to NetworkManager D-Bus APIs.
 fn sanitize_nm_text(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut prev_ws = true;
@@ -52,7 +41,7 @@ fn sanitize_nm_text(raw: &str, max_chars: usize) -> String {
             }
             continue;
         }
-        if is_bidi_format_char(ch) || ch.is_control() {
+        if is_bidi_or_invisible_format(ch) || ch.is_control() {
             continue;
         }
         if count >= max_chars {

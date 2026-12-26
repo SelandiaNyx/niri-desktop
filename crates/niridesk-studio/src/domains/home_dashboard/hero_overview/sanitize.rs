@@ -32,74 +32,8 @@ pub(super) const GPU_DRIVER_MAX_CHARS: usize = 32;
 /// Maximum displayed character count (including trailing `'…'`) for the Niri version token.
 pub(super) const NIRI_VERSION_MAX_CHARS: usize = 32;
 
-/// Returns `true` for Unicode Bidi override/isolate/mark and zero-width format characters that
-/// can reorder, disguise, or hide glyphs in single-line overview tiles.
-const fn is_bidi_or_invisible_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted/machine-provided text for single-line display inside overview tiles:
-/// 1. Collapse `\r`, `\n`, `\t`, and any Unicode whitespace to a single ASCII `' '` *before*
-///    `char::is_control()` runs, trimming leading/trailing spaces.
-/// 2. Drop remaining C0/C1 control characters and Bidi/zero-width format characters.
-/// 3. Bound allocation and output length inside the loop to `max_chars` Unicode scalar values,
-///    reserving `'…'` on truncation and trimming any trailing space immediately before `'…'`.
-pub(super) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut out_len = 0_usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-
-    for ch in raw.chars() {
-        // Collapse whitespace BEFORE is_control() so line-breaking controls separate tokens
-        // cleanly instead of silently concatenating them into a spoofed identifier.
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch.is_control() || is_bidi_or_invisible_format(ch) {
-            continue;
-        }
-        let need = usize::from(pending_space) + 1;
-        if out_len.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_len += 1;
-            pending_space = false;
-        }
-        out.push(ch);
-        out_len += 1;
-    }
-
-    if truncated {
-        while out_len >= max_chars && out.pop().is_some() {
-            out_len -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-
-    out
-}
+/// Re-export the shared single-line sanitizer for overview tile labels and formatters.
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_display_text;
 
 /// Sanitize OS `PRETTY_NAME` / `NAME` for display, falling back to `"Linux"`.
 pub(super) fn format_os_name_display(raw: Option<&str>) -> String {

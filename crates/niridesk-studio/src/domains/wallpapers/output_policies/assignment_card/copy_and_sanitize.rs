@@ -13,33 +13,20 @@
 
 use niridesk_ipc::UiLocale;
 
+use crate::domains::sanitize::is_bidi_or_invisible_format;
+
 /// Maximum displayed character count (including trailing `'…'`) for error toast strings.
 pub(super) const ASSIGNMENT_ERROR_MAX_CHARS: usize = 240;
 /// Maximum displayed character count (including trailing `'…'`) for log diagnostic tokens.
 pub(super) const ASSIGNMENT_LOG_TOKEN_MAX_CHARS: usize = 96;
-
-/// Returns `true` for the canonical 17 Unicode Bidi, zero-width, and BOM format characters
-/// that can spoof visual order or hide characters inside GTK labels, tooltips, toasts, or logs.
-pub(super) const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Sanitize untrusted backend errors or connector tokens before placing them in single-line GTK
 /// toasts or structured log fields.
 ///
 /// - Collapses `\r`, `\n`, `\t`, and non-control whitespace runs into a single ASCII space
 ///   **before** filtering `is_control()`, preventing glued tokens across line breaks.
-/// - Strips the canonical 17 Unicode Bidi/zero-width/BOM format chars (`U+061C`,
-///   `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`) and remaining
-///   C0/C1 control characters (including `\0`).
+/// - Strips the canonical 17 Unicode Bidi/zero-width/BOM format chars via
+///   [`is_bidi_or_invisible_format`] and remaining C0/C1 control characters (including `\0`).
 /// - Truncates to `max_chars` Unicode scalar values ending with `'…'`, trimming any trailing
 ///   space immediately before `'…'`.
 pub(super) fn sanitize_assignment_display_text(raw: &str, max_chars: usize) -> String {
@@ -59,7 +46,7 @@ pub(super) fn sanitize_assignment_display_text(raw: &str, max_chars: usize) -> S
             }
             continue;
         }
-        if is_bidi_format_char(c) || c.is_control() {
+        if is_bidi_or_invisible_format(c) || c.is_control() {
             continue;
         }
         cleaned.push(c);
@@ -93,7 +80,7 @@ pub(super) fn is_safe_output_name(name: &str) -> bool {
         && name == name.trim()
         && !name
             .chars()
-            .any(|c| c.is_control() || is_bidi_format_char(c))
+            .any(|c| c.is_control() || is_bidi_or_invisible_format(c))
 }
 
 /// Validates a wallpaper filesystem path before sending it to `niridesk-wallpaperd`.
@@ -104,7 +91,7 @@ pub(super) fn is_safe_wallpaper_path(path: &str) -> bool {
     !path.is_empty()
         && !path
             .chars()
-            .any(|c| c.is_control() || is_bidi_format_char(c))
+            .any(|c| c.is_control() || is_bidi_or_invisible_format(c))
 }
 
 /// Defense-in-depth clamp rejecting `NaN` and infinities before serializing IPC floats.

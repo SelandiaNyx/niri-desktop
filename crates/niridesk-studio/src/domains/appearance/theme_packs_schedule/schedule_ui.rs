@@ -19,6 +19,7 @@ use super::super::AppearanceSyncHooks;
 use super::helpers::{
     clamp_finite, compute_fixed_clock_minutes, format_schedule_preview, toast_msg,
 };
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 use crate::domains::{
     DomainCoordinator, build_list, build_list_row, build_segmented, make_pill_button,
 };
@@ -33,19 +34,6 @@ enum SchedMode {
 
 /// Maximum normalized diagnostic error characters displayed in schedule save toasts.
 const MAX_ERROR_TOAST_CHARS: usize = 240;
-
-/// Returns `true` for the canonical 17 Unicode Bidi, invisible format, ZWSP, and BOM chars.
-const fn is_bidi_or_invisible_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Whitespace-first Bidi/control sanitization for diagnostic error text passed to `toast_msg`.
 fn sanitize_error_text(raw: &str) -> String {

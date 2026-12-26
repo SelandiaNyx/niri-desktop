@@ -12,23 +12,10 @@
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
+use crate::domains::sanitize::is_bidi_or_invisible_format;
+
 /// Maximum displayed character count (including trailing `'…'`) for backend error details.
 pub(in crate::domains::notifications_keybinds::keybinds_matrix) const KEYBIND_ERROR_MAX_CHARS: usize = 240;
-
-/// Returns `true` for Unicode invisible/Bidi format controls (ALM, ZWSP/ZWNJ/ZWJ/LRM/RLM,
-/// embeddings/overrides, Word Joiner, isolates, and BOM) that can spoof visual order inside GTK
-/// labels, tooltips, or toast notifications.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Sanitize untrusted backend parse/reload/validation error strings before rendering them in
 /// single-line or wrapped GTK status labels and toasts.
@@ -56,7 +43,7 @@ pub(in crate::domains::notifications_keybinds::keybinds_matrix) fn sanitize_keyb
             }
             continue;
         }
-        if is_bidi_format_char(c) || c.is_control() {
+        if is_bidi_or_invisible_format(c) || c.is_control() {
             continue;
         }
         cleaned.push(c);

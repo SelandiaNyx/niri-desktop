@@ -21,69 +21,11 @@ pub(super) const BLUEZ_NAME_MAX_CHARS: usize = 80;
 /// Maximum visible Unicode scalar values for sanitized BlueZ hardware addresses.
 pub(super) const BLUEZ_ADDR_MAX_CHARS: usize = 48;
 
-/// Canonical 17-char set of Unicode Bidi overrides/isolates/marks, zero-width format chars,
-/// Word Joiner, and BOM that bypass `char::is_control()`.
-const fn is_bidi_or_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Whitespace-first bounded sanitization for untrusted BlueZ display text and error messages.
-pub(super) fn sanitize_bluez_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut out_len = 0_usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-
-    for ch in raw.chars() {
-        // Collapse CR/LF/TAB and Unicode whitespace BEFORE checking `is_control()`.
-        if ch.is_whitespace() {
-            pending_space = !out.is_empty();
-            continue;
-        }
-        if is_bidi_or_format_char(ch) || ch.is_control() {
-            continue;
-        }
-        let need = usize::from(pending_space) + 1;
-        if out_len.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_len += 1;
-            pending_space = false;
-        }
-        out.push(ch);
-        out_len += 1;
-    }
-
-    if truncated {
-        while out_len >= max_chars && out.pop().is_some() {
-            out_len -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-
-    out
-}
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_bluez_text;
 
 /// Whitespace-first bounded sanitization for backend errors shown in GTK tooltips or toasts.
 pub(super) fn sanitize_bluez_error_or_unknown(raw: &str, loc: UiLocale) -> String {
-    let out = sanitize_bluez_text(raw, BLUEZ_ERROR_MAX_CHARS);
+    let out = crate::domains::sanitize::sanitize_error_text(raw, BLUEZ_ERROR_MAX_CHARS);
     if out.is_empty() {
         tr(loc, "未知错误", "unknown error").to_string()
     } else {

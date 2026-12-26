@@ -97,6 +97,7 @@ pub(super) fn build_fast_seed_wallpaper_library(
     }
 }
 
+// Single internal call site (`bridge_ipc`); borrows 9 distinct runtime handles/paths without a throwaway context struct.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn hydrate_all_domains_async(
     mut data: StudioInitialData,

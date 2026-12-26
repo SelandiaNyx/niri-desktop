@@ -16,6 +16,7 @@ use super::super::helpers::{
     can_validate_editor_buffer, format_backup_count_badge, sanitize_editor_display_text,
     should_apply_async_editor_result,
 };
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 use crate::domains::{BadgeKind, DomainCoordinator, set_badge_state};
 use crate::runtime::StudioRuntime;
 
@@ -47,20 +48,6 @@ pub(super) struct EditorAccessTierCopy {
     pub(super) status_text: &'static str,
 }
 
-/// Returns `true` for Unicode Bidi overrides/isolates, directional marks, and invisible format
-/// chars that can spoof visual order in UI labels or tooltips.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Resolve a relative catalog path against `current_dir` (fallback `/`), collapse whitespace
 /// before dropping remaining controls, and strip Bidi/invisible formatting chars for UI display.
 pub(super) fn format_display_config_path(path: &Path) -> String {
@@ -82,7 +69,7 @@ pub(super) fn format_display_config_path(path: &Path) -> String {
             }
             continue;
         }
-        if is_bidi_format_char(c) || c.is_control() {
+        if is_bidi_or_invisible_format(c) || c.is_control() {
             continue;
         }
         cleaned.push(c);

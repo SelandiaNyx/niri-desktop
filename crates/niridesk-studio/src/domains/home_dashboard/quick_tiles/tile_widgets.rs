@@ -28,69 +28,8 @@ const TILE_TOOLTIP_MAX_CHARS: usize = 160;
 /// Locale-neutral placeholder shown when raw untrusted text becomes empty after sanitization.
 const EMPTY_RAW_FALLBACK: &str = "—";
 
-/// Returns `true` for Unicode Bidi overrides/isolates/marks, zero-width formatters
-/// (`ZWSP`/`ZWNJ`/`ZWJ`/`WJ`), and BOM (`U+FEFF`).
-const fn is_bidi_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted single-line tile text: collapse whitespace (incl. `\r`/`\n`/`\t`/`\u{0085}`)
-/// *before* filtering `char::is_control()`, strip Bidi/zero-width/BOM marks, trim, and cap to
-/// `max_chars` Unicode scalar values with `'…'` (trimming any trailing space before `'…'`) when
-/// truncated.
-pub(super) fn sanitize_tile_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let (mut out_len, mut pending_space, mut truncated) = (0_usize, false, false);
-    for ch in raw.chars() {
-        // Collapse whitespace BEFORE `is_control()` so breaks separate tokens instead of gluing.
-        if matches!(ch, '\r' | '\n' | '\t') || ch.is_whitespace() {
-            if out_len > 0 {
-                pending_space = true;
-            }
-            continue;
-        }
-        if is_bidi_format_char(ch) || ch.is_control() {
-            continue;
-        }
-        let need = usize::from(pending_space) + 1;
-        if out_len.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_len += 1;
-            pending_space = false;
-        }
-        out.push(ch);
-        out_len += 1;
-    }
-    if truncated {
-        if max_chars == 1 {
-            out.clear();
-        } else {
-            while out_len >= max_chars && out.pop().is_some() {
-                out_len -= 1;
-            }
-            while out.ends_with(' ') {
-                out.pop();
-            }
-        }
-        out.push('…');
-    }
-    out
-}
+/// Re-export the shared single-line sanitizer for tile labels and tooltips.
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_tile_display_text;
 
 #[derive(Clone)]
 pub(super) struct QuickTileWidgets {
@@ -354,9 +293,11 @@ mod tests {
     use niridesk_design::validate_single_language_copy;
     use niridesk_ipc::{StudioTab, UiLocale};
 
+    use crate::domains::sanitize::is_bidi_or_invisible_format;
+
     use super::{
         TILE_LABEL_MAX_CHARS, TILE_TOOLTIP_MAX_CHARS, format_health_tile_tooltip,
-        is_bidi_format_char, sanitize_tile_display_text,
+        sanitize_tile_display_text,
     };
 
     #[test]
@@ -369,13 +310,13 @@ mod tests {
         );
         let clean = sanitize_tile_display_text(hostile, TILE_LABEL_MAX_CHARS);
         assert_eq!(clean, "gpj.evil");
-        assert!(clean.chars().all(|c| !is_bidi_format_char(c)));
+        assert!(clean.chars().all(|c| !is_bidi_or_invisible_format(c)));
         for ch in [
             '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
             '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
             '\u{2068}', '\u{2069}', '\u{FEFF}',
         ] {
-            assert!(is_bidi_format_char(ch));
+            assert!(is_bidi_or_invisible_format(ch));
         }
     }
 

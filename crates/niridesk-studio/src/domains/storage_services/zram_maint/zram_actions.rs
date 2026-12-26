@@ -19,6 +19,7 @@ use niridesk_sys::{
 };
 
 use crate::domains::DomainCoordinator;
+use crate::domains::sanitize::sanitize_single_line as sanitize_display_text;
 use crate::runtime::StudioRuntime;
 
 use super::super::{confirm_destructive_with_cancel, confirm_suggested};
@@ -29,71 +30,6 @@ use super::helpers::{is_zram_generator_installed, probe_active_zram_devices};
 const MAX_ZRAM_FIELD_CHARS: usize = 64;
 /// Upper bound on displayed backend error messages in status labels and toasts.
 const MAX_ERROR_DISPLAY_CHARS: usize = 160;
-
-/// Canonical 17-character set of Unicode Bidi controls, word joiner, zero-width marks, and BOM.
-const fn is_bidi_or_invisible_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted single-line text for GTK labels, dialogs, and toasts.
-///
-/// Collapses whitespace (including `\r`, `\n`, `\t`, NBSP) *before* `char::is_control()` so line
-/// breaks separate tokens cleanly instead of concatenating adjacent text into a spoofed token.
-fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut out_len = 0_usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-
-    for ch in raw.chars() {
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch.is_control() || is_bidi_or_invisible_format(ch) {
-            continue;
-        }
-        let need = usize::from(pending_space) + 1;
-        if out_len.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_len += 1;
-            pending_space = false;
-        }
-        out.push(ch);
-        out_len += 1;
-    }
-
-    if truncated {
-        if max_chars == 1 {
-            return "…".to_string();
-        }
-        while out_len >= max_chars && out.pop().is_some() {
-            out_len -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-    out
-}
 
 /// Format a localized error message with sanitized, bounded backend detail text.
 fn format_action_error(loc: UiLocale, prefix_zh: &str, prefix_en: &str, err: &str) -> String {

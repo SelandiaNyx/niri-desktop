@@ -28,25 +28,12 @@ use niridesk_sys::os_convergence::{
 use crate::domains::{
     BadgeKind, DomainCoordinator, append_tile_to_grid, build_empty_state, build_list,
     build_list_row, build_section_card, build_tile_grid, clear_box_children, confirm_destructive,
-    make_pill_button, set_badge_state, set_pointer,
+    make_pill_button, sanitize::is_bidi_or_invisible_format, set_badge_state, set_pointer,
 };
 use crate::runtime::StudioRuntime;
 
 const MAX_HOLDER_LABEL_CHARS: usize = 96;
 const MAX_ERROR_TOAST_CHARS: usize = 200;
-
-/// Returns `true` for the canonical 17 Unicode Bidi, directional, ZWSP, and BOM format chars.
-const fn is_bidi_or_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Collapse `\r`, `\n`, `\t`, and Unicode whitespace before stripping C0/C1/DEL controls and the
 /// canonical 17 invisible/Bidi/BOM/ZWSP characters, bounded to `max_chars` scalar values.
@@ -64,7 +51,7 @@ fn sanitize_privacy_text(raw: &str, max_chars: usize) -> String {
             pending_space = !out.is_empty();
             continue;
         }
-        if ch.is_control() || is_bidi_or_format_char(ch) {
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
             continue;
         }
         let need_space = pending_space && ch != '…';

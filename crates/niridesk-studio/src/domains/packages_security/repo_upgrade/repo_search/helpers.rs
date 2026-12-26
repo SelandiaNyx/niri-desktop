@@ -20,6 +20,8 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::PackageOpOutcome;
 
+use crate::domains::sanitize::is_bidi_or_invisible_format;
+
 pub(super) const MAX_REPO_SEARCH_RESULTS: usize = 40;
 /// Matches `niridesk_sys::validate_arch_search_query` 128-byte limit.
 pub(super) const MAX_REPO_SEARCH_QUERY_BYTES: usize = 128;
@@ -122,18 +124,6 @@ pub(super) fn format_search_query_error(err: SearchQueryError, loc: UiLocale) ->
     }
 }
 
-fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Sanitize untrusted text strictly for single-line UI display.
 ///
 /// Collapses `\r`, `\n`, `\t`, and non-control Unicode whitespace into a single `' '`
@@ -152,7 +142,7 @@ pub(super) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
     let mut truncated = false;
 
     for ch in raw.chars() {
-        if is_bidi_format_char(ch) {
+        if is_bidi_or_invisible_format(ch) {
             continue;
         }
         // Collapse CR/LF/TAB and non-control Unicode whitespace BEFORE `is_control()` so line

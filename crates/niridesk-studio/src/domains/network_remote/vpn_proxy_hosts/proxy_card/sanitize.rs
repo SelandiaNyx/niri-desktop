@@ -14,20 +14,7 @@ use niridesk_ipc::UiLocale;
 /// Maximum displayed character count (including trailing `'…'`) for proxy error messages.
 pub(super) const PROXY_ERROR_MAX_CHARS: usize = 200;
 
-/// Returns `true` for Unicode Bidi overrides, isolates, marks, and invisible format controls that
-/// bypass `char::is_control()` and can spoof visual order inside GTK labels or toast
-/// notifications.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_proxy_display_text;
 
 const fn is_scheme_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
@@ -112,60 +99,6 @@ pub(super) fn mask_proxy_credentials(raw: &str) -> String {
     }
     out.push_str(&raw[cursor..]);
     out
-}
-
-/// Sanitize untrusted text for single-line GTK labels and toast notifications.
-///
-/// - Collapses `\r`, `\n`, `\t`, and non-control whitespace BEFORE checking `char::is_control()`
-///   so line breaks and tabs normalize to single spaces rather than fusing adjacent words.
-/// - Strips Unicode Bidi overrides/isolates/marks and remaining C0/C1 control characters.
-/// - Trims leading/trailing spaces and truncates to `max_chars` Unicode scalar values ending with
-///   `'…'`, trimming any trailing space immediately before `'…'`.
-pub(super) fn sanitize_proxy_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-
-    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut out_len = 0_usize;
-    let mut prev_space = true;
-    let mut truncated = false;
-
-    for c in raw.chars() {
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
-            prev_space = true;
-            continue;
-        }
-        if is_bidi_format_char(c) || c.is_control() {
-            continue;
-        }
-        let need_space = prev_space && !cleaned.is_empty();
-        let need = usize::from(need_space) + 1;
-        if out_len.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if need_space {
-            cleaned.push(' ');
-            out_len += 1;
-        }
-        cleaned.push(c);
-        out_len += 1;
-        prev_space = false;
-    }
-
-    if !truncated {
-        return cleaned;
-    }
-
-    while out_len >= max_chars && cleaned.pop().is_some() {
-        out_len -= 1;
-    }
-    while cleaned.ends_with(' ') {
-        cleaned.pop();
-    }
-    cleaned.push('…');
-    cleaned
 }
 
 /// Mask any URL credentials first (preserving exact quote/whitespace boundaries), then apply

@@ -22,42 +22,14 @@ use super::badges_and_waveform::{
 };
 use super::formatters::{format_disk_summary, format_net_summary};
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, make_pill_button, set_badge_state,
+    BadgeKind, DomainCoordinator, build_section_card, make_pill_button,
+    sanitize::sanitize_error_text, set_badge_state,
 };
 use crate::runtime::StudioRuntime;
 
 const SAMPLE_INTERVAL_MS: u64 = 1500;
 const MIN_NET_SCALE_BPS: f64 = 64_000.0;
 const MIN_DISK_SCALE_BPS: f64 = 512_000.0;
-
-const fn is_bidi_or_invisible_format(c: char) -> bool {
-    matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-        | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
-}
-
-/// Sanitize untrusted error text for single-line tooltips (whitespace collapse before `is_control`,
-/// strips the canonical 17 Bidi/ZWSP/WJ/BOM format chars, bounds length with `'…'`).
-fn sanitize_tooltip_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 { return String::new(); }
-    let (mut out, mut len, mut space, mut cut) =
-        (String::with_capacity(raw.len().min(max_chars.saturating_mul(4))), 0_usize, true, false);
-    for c in raw.chars() {
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
-            space = true; continue;
-        }
-        if is_bidi_or_invisible_format(c) || c.is_control() { continue; }
-        let need_sp = space && !out.is_empty();
-        if len.saturating_add(usize::from(need_sp) + 1) > max_chars { cut = true; break; }
-        if need_sp { out.push(' '); len += 1; }
-        out.push(c); len += 1; space = false;
-    }
-    if cut {
-        while len >= max_chars && out.pop().is_some() { len -= 1; }
-        while out.ends_with(' ') { out.pop(); }
-        out.push('…');
-    }
-    out
-}
 
 /// Build Card `"perf-net-disk-io"` for Domain 6 Sub-Tab 2 (`"sensors"`).
 pub fn build_net_disk_io_card(
@@ -328,7 +300,7 @@ pub fn build_net_disk_io_card(
                         Err(err) => {
                             if let Some(b) = badge_chk.upgrade() {
                                 set_badge_state(&b, BadgeKind::Warn, tr(loc, "采样异常", "Sample Error"));
-                                let safe_err = sanitize_tooltip_text(&err, 200);
+                                let safe_err = sanitize_error_text(&err, 200);
                                 b.set_tooltip_text((!safe_err.is_empty()).then_some(safe_err.as_str()));
                             }
                         }

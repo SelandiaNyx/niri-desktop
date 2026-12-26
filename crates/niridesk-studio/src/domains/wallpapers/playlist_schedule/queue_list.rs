@@ -16,6 +16,7 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::{DaemonRequest, IpcClient, UiLocale};
 
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 use crate::domains::{
     DomainCoordinator, clear_box_children, configure_ellipsize, safe_icon, set_pointer,
 };
@@ -29,20 +30,6 @@ use super::helpers::sync_playlist_badges;
 const QUEUE_TITLE_MAX_CHARS: usize = 160;
 /// Maximum visible scalar values for playlist row path tooltips.
 const QUEUE_TOOLTIP_MAX_CHARS: usize = 512;
-
-/// Returns `true` for the canonical 17 Unicode Bidi, zero-width, and BOM format characters
-/// that can spoof visual order or hide characters.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Whitespace-first bounded Bidi/control sanitizer for untrusted wallpaper titles and paths
 /// rendered in GTK labels and tooltips.
@@ -64,7 +51,7 @@ pub(super) fn sanitize_queue_display_text(raw: &str, max_chars: usize) -> String
             }
             continue;
         }
-        if is_bidi_format_char(c) || c.is_control() {
+        if is_bidi_or_invisible_format(c) || c.is_control() {
             continue;
         }
         let needed = 1 + usize::from(pending_space);

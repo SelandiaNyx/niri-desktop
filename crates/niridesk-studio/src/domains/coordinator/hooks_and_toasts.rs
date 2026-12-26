@@ -11,27 +11,19 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use niridesk_ipc::{StudioTab, UiLocale};
 
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 use crate::runtime::ActiveThemeConfig;
 
 use super::{DomainCoordinator, ThemeListener};
-
-fn is_bidi_or_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 const MAX_TOAST_CHARS: usize = 240;
 
 /// Sanitize single-line toast banner text: collapse `\r`, `\n`, `\t`, and all Unicode
 /// whitespace BEFORE filtering `is_control()`, strip Bidi/format/control chars, bound
 /// allocation inside the loop to `MAX_TOAST_CHARS`, and trim trailing space before `'…'`.
+///
+/// Kept local (not delegated to `sanitize_single_line`) because toast copy intentionally
+/// trims spaces immediately preceding an existing literal `'…'` (e.g. `"Loading  …" -> "Loading…"`).
 pub(super) fn sanitize_toast_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(MAX_TOAST_CHARS.saturating_mul(4)));
     let mut out_len = 0_usize;
@@ -42,7 +34,7 @@ pub(super) fn sanitize_toast_text(raw: &str) -> String {
             pending_space = !out.is_empty();
             continue;
         }
-        if ch.is_control() || is_bidi_or_format_char(ch) {
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
             continue;
         }
         let need = usize::from(pending_space && ch != '…') + 1;

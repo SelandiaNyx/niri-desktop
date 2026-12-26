@@ -29,7 +29,6 @@ pub(super) struct HistoryNavFns {
 }
 
 /// Build the Back/Forward replay closures sharing `nav_history` and the destroy-cleared `coord_slot`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn build_history_nav(
     nav_history: &Rc<RefCell<NavHistory>>,
     activate_tab_only_fn: &Rc<dyn Fn(StudioTab)>,

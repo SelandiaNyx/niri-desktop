@@ -16,25 +16,13 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::CaptureError;
 
+use crate::domains::sanitize::is_bidi_or_invisible_format;
+
 /// Maximum Unicode scalar values (including trailing `'…'`) allowed in sanitized error text.
 pub(super) const ERROR_TEXT_MAX_CHARS: usize = 200;
 
 /// Maximum Unicode scalar values (including trailing `'…'`) allowed in displayed capture paths.
 pub(super) const PATH_TEXT_MAX_CHARS: usize = 512;
-
-/// Returns `true` for Unicode Bidi overrides, isolates, directional marks, and invisible
-/// zero-width/BOM format characters that can spoof visual order in GTK labels or toasts.
-const fn is_bidi_or_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Sanitize untrusted backend/IPC error text for single-line GTK label, tooltip, and toast
 /// display:
@@ -62,7 +50,7 @@ pub(super) fn sanitize_error_text(raw: &str, max_chars: usize) -> String {
             pending_space = !out.is_empty();
             continue;
         }
-        if ch.is_control() || is_bidi_or_format_char(ch) {
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
             continue;
         }
         let need_space = pending_space && ch != '…';
@@ -108,7 +96,7 @@ pub(super) fn sanitize_path_display(raw: &str) -> String {
     for ch in raw.chars() {
         let mapped = if matches!(ch, '\r' | '\n' | '\t') {
             ' '
-        } else if ch.is_control() || is_bidi_or_format_char(ch) {
+        } else if ch.is_control() || is_bidi_or_invisible_format(ch) {
             continue;
         } else {
             ch

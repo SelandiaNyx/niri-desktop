@@ -19,78 +19,7 @@ use crate::domains::BadgeKind;
 /// Max visible Unicode scalar values for sanitized backend error messages in toasts.
 pub(super) const REMOTE_ERROR_MAX_CHARS: usize = 240;
 
-/// Returns `true` for Unicode invisible/Bidi format controls (ALM, ZWSP/ZWNJ/ZWJ/LRM/RLM,
-/// embeddings/overrides, Word Joiner, isolates, and BOM) that can spoof visual order inside GTK
-/// toast notifications or labels.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted backend error text before surfacing it inside GTK toast notifications.
-///
-/// - Collapses `\r`, `\n`, `\t`, and non-control whitespace runs into a single ASCII space
-///   before checking `char::is_control()`.
-/// - Strips Unicode invisible/Bidi format controls (`U+061C`, `U+200B..=U+200F`,
-///   `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`) and remaining C0/C1 control
-///   characters.
-/// - Trims leading/trailing spaces and caps length to `max_chars` scalar values with `'…'`.
-pub(super) fn sanitize_remote_error(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut out_chars = 0usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-
-    for c in raw.chars() {
-        // Collapse CR/LF/TAB before is_control() because Rust marks them as control chars.
-        if c.is_whitespace() {
-            if out_chars > 0 {
-                pending_space = true;
-            }
-            continue;
-        }
-        if is_bidi_format_char(c) || c.is_control() {
-            continue;
-        }
-        let needed = 1 + usize::from(pending_space);
-        if out_chars + needed > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_chars += 1;
-            pending_space = false;
-        }
-        out.push(c);
-        out_chars += 1;
-    }
-
-    if !truncated {
-        return out;
-    }
-
-    let keep = max_chars.saturating_sub(1);
-    while out_chars > keep && out.pop().is_some() {
-        out_chars -= 1;
-    }
-    while out.ends_with(' ') {
-        out.pop();
-    }
-    out.push('…');
-    out
-}
+pub(super) use crate::domains::sanitize::sanitize_error_text as sanitize_remote_error;
 
 /// Tooltip explaining the privileged Polkit action for a remote daemon toggle button.
 pub(in crate::domains::network_remote) fn remote_service_tooltip(

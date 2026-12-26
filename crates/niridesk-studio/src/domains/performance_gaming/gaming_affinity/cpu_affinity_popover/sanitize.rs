@@ -16,67 +16,10 @@ pub(super) const CPU_MODEL_MAX_CHARS: usize = 120;
 /// Maximum displayed character count (including trailing `'…'`) for live cgroup cpuset text.
 pub(super) const CPU_SET_DISPLAY_MAX_CHARS: usize = 64;
 
-/// Returns `true` for Unicode Bidi overrides, isolates, marks, and invisible format characters
-/// that can spoof visual order or inject hidden tokens inside GTK labels, tooltips, or toasts.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted display text before placing it into GTK labels, tooltips, or toasts.
-///
-/// Order invariant: bare `\r`, `\n`, `\t`, and non-control whitespace are collapsed to a single
-/// ASCII space **before** `char::is_control()` runs, so adjacent tokens never glue together.
-/// All Unicode Bidi format controls and remaining C0/C1 control characters are stripped, leading
-/// and trailing spaces are removed, and overlong strings are truncated to `max_chars` Unicode
-/// scalar values ending with `'…'` (with any trailing space before `'…'` trimmed).
-pub(super) fn sanitize_cpu_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-
-    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    // Start true so leading whitespace is suppressed without a separate trim_start pass.
-    let mut prev_space = true;
-
-    for c in raw.chars() {
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
-            if !prev_space {
-                cleaned.push(' ');
-                prev_space = true;
-            }
-            continue;
-        }
-        if is_bidi_format_char(c) || c.is_control() {
-            continue;
-        }
-        cleaned.push(c);
-        prev_space = false;
-    }
-
-    while cleaned.ends_with(' ') {
-        cleaned.pop();
-    }
-
-    if cleaned.chars().count() <= max_chars {
-        return cleaned;
-    }
-
-    let keep = max_chars.saturating_sub(1);
-    let mut truncated: String = cleaned.chars().take(keep).collect();
-    while truncated.ends_with(' ') {
-        truncated.pop();
-    }
-    truncated.push('…');
-    truncated
-}
+/// Re-export the canonical single-line Bidi/control sanitizer for untrusted display text in GTK
+/// labels, tooltips, and toasts (whitespace-first collapsing including VT/FF/NEL, canonical
+/// 17-char Bidi + control stripping, scalar-bounded `'…'` truncation trimming preceding spaces).
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_cpu_display_text;
 
 /// Return a sorted, deduplicated copy of a CPU ID slice for order-independent matching.
 pub(super) fn sorted_unique_ids(ids: &[u32]) -> Vec<u32> {

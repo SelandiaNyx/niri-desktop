@@ -20,57 +20,7 @@ use crate::runtime::StudioRuntime;
 pub(super) const HOSTS_DISPLAY_MAX_CHARS: usize = 128;
 pub(super) const HOSTS_ERROR_MAX_CHARS: usize = 200;
 
-/// Canonical 17-char set of Unicode Bidi overrides/isolates/marks, ZWSP/ZWNJ/ZWJ, WJ, and BOM.
-const fn is_bidi_or_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Whitespace-first bounded sanitization for `/etc/hosts` display labels, backup IDs, and errors.
-pub(super) fn sanitize_hosts_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let (mut len, mut sp, mut cut) = (0_usize, false, false);
-    for ch in raw.chars() {
-        if ch.is_whitespace() {
-            sp = !out.is_empty();
-            continue;
-        }
-        if is_bidi_or_format_char(ch) || ch.is_control() {
-            continue;
-        }
-        if len.saturating_add(usize::from(sp) + 1) > max_chars {
-            cut = true;
-            break;
-        }
-        if sp {
-            out.push(' ');
-            len += 1;
-            sp = false;
-        }
-        out.push(ch);
-        len += 1;
-    }
-    if cut {
-        while len >= max_chars && out.pop().is_some() {
-            len -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-    out
-}
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_hosts_text;
 
 pub(super) struct HostsActionsUi<'a> {
     pub(super) ip_entry: &'a gtk4::Entry,

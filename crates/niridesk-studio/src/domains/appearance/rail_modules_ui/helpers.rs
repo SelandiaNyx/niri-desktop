@@ -25,39 +25,10 @@ pub(super) enum CapsuleKindChoice {
     Thermal,
 }
 
-fn is_bidi_or_control(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
-}
-
-/// Strip non-whitespace control chars and Unicode Bidi overrides/isolates, collapsing whitespace
-/// runs to single ASCII spaces and trimming.
+/// Strip control chars and canonical 17 Unicode Bidi/invisible format markers, collapsing
+/// whitespace runs to single ASCII spaces and trimming.
 pub(super) fn sanitize_capsule_input(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut last_was_space = true;
-    for ch in raw.chars() {
-        if ch.is_whitespace() {
-            if !last_was_space {
-                out.push(' ');
-                last_was_space = true;
-            }
-        } else if !is_bidi_or_control(ch) {
-            out.push(ch);
-            last_was_space = false;
-        }
-    }
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
+    crate::domains::sanitize::sanitize_single_line(raw, usize::MAX)
 }
 
 pub(super) fn is_safe_thermal_zone(zone: &str) -> bool {

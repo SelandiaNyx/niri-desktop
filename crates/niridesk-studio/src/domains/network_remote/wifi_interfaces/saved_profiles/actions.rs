@@ -23,30 +23,19 @@ use niridesk_sys::{
 
 use super::super::super::NetSyncHooks;
 use super::format::{
-    ProfileActionErrorKind, format_autoconnect_toast, format_delete_heading, format_delete_toast,
-    format_disconnect_heading, format_profile_error, format_toggle_toast,
+    PROFILE_NAME_MAX_CHARS, ProfileActionErrorKind, format_autoconnect_toast,
+    format_delete_heading, format_delete_toast, format_disconnect_heading, format_profile_error,
+    format_toggle_toast,
 };
+use crate::domains::sanitize::sanitize_single_line_optional;
 use crate::domains::{DomainCoordinator, confirm_destructive};
 use crate::runtime::StudioRuntime;
 
-/// Strip Unicode Word Joiner (`U+2060`) so text already passed through
-/// `format::sanitize_profile_display_text` satisfies the canonical 17-char Bidi/BOM/ZWSP filter.
-fn strip_word_joiner(raw: &str) -> String {
-    raw.replace('\u{2060}', "")
-}
-
-/// Strip `U+2060` from a formatted profile display name, falling back to the localized
-/// placeholder when nothing visible remains.
+/// Re-sanitize a profile display name via the shared canonical helper, falling back to the
+/// localized placeholder when nothing visible remains.
 fn sanitize_display_name(raw_display_name: &str, loc: UiLocale) -> String {
-    let clean = strip_word_joiner(raw_display_name);
-    let trimmed = clean.trim();
-    if trimmed.is_empty() {
-        tr(loc, "未命名配置", "Unnamed Profile").to_string()
-    } else if trimmed.len() == clean.len() {
-        clean
-    } else {
-        trimmed.to_string()
-    }
+    sanitize_single_line_optional(raw_display_name, PROFILE_NAME_MAX_CHARS)
+        .unwrap_or_else(|| tr(loc, "未命名配置", "Unnamed Profile").to_string())
 }
 
 /// Shared context cloned into each row's async action handlers.
@@ -116,7 +105,7 @@ pub(super) fn wire_autoconnect_switch(ac_sw: &gtk4::Switch, ctx: &ProfileActionC
                             sync_done.set(false);
                         }
                         coord_done.toast(&format_profile_error(
-                            &strip_word_joiner(&err.to_string()),
+                            &err.to_string(),
                             ProfileActionErrorKind::Autoconnect,
                             loc,
                         ));
@@ -175,7 +164,7 @@ pub(super) fn wire_toggle_button(
                         }
                         Err(err) => {
                             coord_done.toast(&format_profile_error(
-                                &strip_word_joiner(&err.to_string()),
+                                &err.to_string(),
                                 ProfileActionErrorKind::Toggle,
                                 loc,
                             ));
@@ -256,7 +245,7 @@ pub(super) fn wire_delete_button(del_btn: &gtk4::Button, ctx: &ProfileActionCont
                         }
                         Err(err) => {
                             coord_done.toast(&format_profile_error(
-                                &strip_word_joiner(&err.to_string()),
+                                &err.to_string(),
                                 ProfileActionErrorKind::Delete,
                                 loc,
                             ));

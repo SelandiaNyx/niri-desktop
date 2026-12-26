@@ -5,6 +5,22 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Wave 29 Batch I108: 14th Permanent `FS_COPY` Gate, 11-Domain Studio Bidi Deduplication (`-4,345` LoC!), `ai_drawer` ZWJ Cleanup & Omni-Ray v16 (`contrast`/`subnet`/`puny`) (`2,372` `.rs` / `2,444` Tests!)
+- **14th permanent regression gate (`tools/lib/check-rust-guards.sh`, `777` LoC, `x01`)**:
+  - Replaced the sole remaining production `fs::copy` in `niridesk-sys/src/niri/kdl_snapshot.rs` with bounded `fs_safe::read_bytes_bounded_strict` (`512 KiB`) + `atomic_write_bytes_strict(..., 0o600, true)`.
+  - Added pure-`awk` `FS_COPY` gate forbidding `(tokio::|std::)?fs::copy(` in non-test production Rust code (`4/4` TP, `0` FP, `shellcheck` 0w, live repo `1,891` files `0` violations).
+- **11-domain Studio Bidi & single-line sanitizer deduplication (`x03..x13`, net `-4,345` LoC across `crates/`+`tools/`!)**:
+  - Consolidated all 11 Studio domains + `coordinator/hooks_and_toasts.rs` onto shared `crate::domains::sanitize::{is_bidi_or_invisible_format, sanitize_single_line, sanitize_single_line_optional, sanitize_error_text}`, dropping workspace-wide Bidi-literal files from **`199` -> `101`** (`-98` duplicates!) while preserving intentionally distinct wrapper semantics (multiline, control-whitespace drops, non-ellipsis caps).
+  - Gated `input_devices_ui/helpers.rs::is_bidi_or_invisible_format` with `#[cfg(test)]` to keep zero `unused_imports`.
+- **`ai_drawer` ZWJ cleanup & Studio non-domain `#[allow]` audit (`x02`, `x16`)**:
+  - Unified `header_and_sessions.rs` to canonical 17-char Bidi, dropped unused `_preserve_zwj: bool` from `sanitize_multiline_display` & `chat_view/mod.rs`.
+  - Removed 3 stale `#[allow(clippy::too_many_arguments)]` attributes and documented the 4 genuinely retained ones across Studio non-domain modules.
+- **Omni-Ray Offline Toolkit v16 (`x14..x15`)**:
+  - Added `color_net_tools.rs`/`tests_v16.rs` & `query_engine/tests_v16.rs` implementing WCAG 2.1 `contrast` ratio calculator, IPv4 equal `subnet` splitter (incl. RFC 3021 `/31` & `/32`), and checked RFC 3492 `puny` IDN converter (rejecting decoded Bidi `xn--zvg`).
+  - Fixed `clippy::match_ref_pats` in `color_net_tools.rs` and updated `tests_v16.rs` overlong Unicode label vector to 32 distinct CJK characters (`> 63` ACE bytes) without needless borrow.
+- **Doc sync**: Synced `docs/{FILE_MAP,ARCHITECTURE}.md`, `README.md`, `VALIDATION.md`, `HANDOVER.md` (script ceiling `<= 777`), and `CHANGELOG.md` for **14 permanent gates**.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0w, 4.26s), `cargo build --release --bins --offline` (2m 45s), `./check.sh --config && ./check.sh --tests` exit 0 (**14 permanent gates green**, `10 docs, 0 broken links, 0 stale .rs refs`, `2,372` `.rs` / `1,925` prod / max `796` / max prod `499` / `328` `unsafe` 0 missing / `1,888` strict prod 0 unwrap/expect / `1,891` prod `101` Bidi files 0 incomplete / `0` unatomic `fs::write(` / `0` symlink-following `File::create(` / `0` unbounded `fs::copy(` / `0` bare `Command::new("literal")` / `SUITES=39 / 2,444 passed / 0 failed / 0 ignored` [+16 tests] / 8/8 `--self-test` green, `fast_init_ms=1`, `widgets=23,184`, `zh/en=11,735`). Isolated 240 Hz headless Chaos Monkey (**both modes 5/5 zero warnings first try!**): **`CAIRO_SOLO` `ACTUAL_MRC=0`** (**`p50=135 us`**, `p95=4,936 us`, **`p99=10,043 us`**, `max=19,612 us`, **`rss_delta_kib=752`**, `fd_delta=0`, `SHELL_ISSUES=0`, `NIRI_ISSUES=0`) and **`VULKAN_FIRST` `ACTUAL_MRC=0`** (**`p50=120 us`**, **`p95=4,534 us`**, **`p99=8,314 us`**, **`max=15,655 us`**, **`rss_delta_kib=340`**, `fd_delta=0`, `SHELL_ISSUES=0`, `NIRI_ISSUES=0`).
+
 ### Wave 28 Batch I107: 13th Permanent `FILE_CREATE` Gate, Wave 27 Follow-Up Closures, Shared Studio `domains/sanitize.rs`, Packaging Audit & Omni-Ray v15 (`lev`/`morse`/`url`) (`2,369` `.rs` / `2,428` Tests!)
 - **13th permanent regression gate (`tools/lib/check-rust-guards.sh`, `761` LoC, `w01`)**:
   - Added pure-`awk` `FILE_CREATE` gate forbidding symlink-following `(tokio::fs::|std::fs::|fs::)?File::create(` in non-test production Rust code (`6/6` TP, `0` FP, `shellcheck` 0w, live repo `1,890` files `0` violations).

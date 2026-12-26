@@ -20,7 +20,7 @@ use niridesk_sys::{
     AudioCardInfo, AudioCardProfileInfo, AudioCardsProbe, AudioSnapshot, BluetoothCodecKind,
 };
 
-use crate::domains::BadgeKind;
+use crate::domains::{BadgeKind, sanitize::is_bidi_or_invisible_format};
 
 /// Maximum displayed chars (including trailing `'…'`) for hardware card descriptions.
 pub(super) const CARD_DESC_MAX_CHARS: usize = 128;
@@ -30,21 +30,6 @@ pub(super) const BT_ADDR_MAX_CHARS: usize = 64;
 pub(super) const PROFILE_LABEL_MAX_CHARS: usize = 128;
 /// Maximum displayed chars (including trailing `'…'`) for IPC/backend error payloads in toasts.
 pub(super) const TOAST_ERROR_MAX_CHARS: usize = 200;
-
-/// Returns `true` for Unicode Bidi overrides, isolates, marks, and invisible format controls that
-/// bypass `char::is_control()` and can spoof visual order inside GTK labels, dropdown popups,
-/// tooltips, or toast notifications.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Sanitize untrusted external text (Pulse/PipeWire descriptions, profile names, BT addresses,
 /// error payloads) strictly at the UI display boundary.
@@ -69,7 +54,7 @@ pub(super) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
             prev_space = true;
             continue;
         }
-        if is_bidi_format_char(c) || c.is_control() {
+        if is_bidi_or_invisible_format(c) || c.is_control() {
             continue;
         }
         let need_space = prev_space && !cleaned.is_empty();

@@ -16,7 +16,8 @@
 //!       JSON validator/minifier (`json`), & canonical Roman numeral converter (`roman`), and
 //!       Euclidean GCD/LCM (`gcd`), deterministic primality/factorization (`prime`), & Shannon
 //!       entropy analyzer (`entropy`), and Levenshtein edit distance (`lev`), ITU-R M.1677 Morse
-//!       code (`morse`), & offline RFC 3986 URL decomposer (`url`).
+//!       code (`morse`), & offline RFC 3986 URL decomposer (`url`), and WCAG 2.1 contrast ratio
+//!       (`contrast`), IPv4 CIDR subnet splitter (`subnet`), & RFC 3492 Punycode IDN (`puny`).
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
@@ -27,7 +28,8 @@
 //!     `"ppi"`, `"dpi"`, `"mask"`, `"netmask"`, `"freq"`, `"period"`, `"base"`, `"radix"`,
 //!     `"mime"`, `"ascii"`, `"semver"`, `"mac"`, `"jwt"`, `"html"`, `"ip"`, `"bits"`, `"hex"`,
 //!     `"sha512"`, `"crc32"`, `"case"`, `"slug"`, `"glob"`, `"ieee"`, `"wc"`, `"rot13"`, `"dur"`,
-//!     `"b32"`, `"json"`, `"roman"`, `"gcd"`, `"prime"`, `"entropy"`, `"lev"`, `"morse"`, `"url"`)
+//!     `"b32"`, `"json"`, `"roman"`, `"gcd"`, `"prime"`, `"entropy"`, `"lev"`, `"morse"`, `"url"`,
+//!     `"contrast"`, `"subnet"`, `"puny"`)
 //!     never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
@@ -107,6 +109,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "lev" => return sysadmin_tools::eval_lev(arg.trim()),
             "morse" => return sysadmin_tools::eval_morse(arg),
             "url" => return sysadmin_tools::eval_url(arg.trim()),
+            "contrast" => return sysadmin_tools::eval_contrast(arg.trim()),
+            "subnet" => return sysadmin_tools::eval_subnet(arg.trim()),
+            "puny" => return sysadmin_tools::eval_puny(arg.trim()),
             _ => {}
         }
     }

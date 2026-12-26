@@ -24,19 +24,10 @@ use super::super::helpers::{
 use super::actions::PersistCfgFn;
 use super::layout::RailCardWidgets;
 
-/// Strip extra Unicode Bidi/invisible format characters (`ALM`, `ZWSP`/`ZWNJ`/`ZWJ`, `WJ`, `BOM`)
-/// before delegating to [`sanitize_capsule_input`], then cap length by scalar count.
+/// Sanitize via [`sanitize_capsule_input`] (which strips the canonical 17 Bidi/invisible format
+/// and control characters), then cap length by scalar count without appending `'…'`.
 pub(super) fn sanitize_capsule_text(raw: &str, max_chars: usize) -> String {
-    let pre: String = raw
-        .chars()
-        .filter(|c| {
-            !matches!(
-                *c,
-                '\u{061C}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'
-            )
-        })
-        .collect();
-    let cleaned = sanitize_capsule_input(&pre);
+    let cleaned = sanitize_capsule_input(raw);
     if max_chars == usize::MAX {
         cleaned
     } else {

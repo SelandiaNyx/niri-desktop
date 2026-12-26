@@ -12,6 +12,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
 use crate::domains::configs_audit::PolkitOpError;
+use crate::domains::sanitize::sanitize_single_line;
 
 /// Identifies which Polkit-guarded tunable mutation produced a progress or outcome message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,72 +53,8 @@ pub(super) fn probe_ok_status(loc: UiLocale) -> &'static str {
 /// Maximum displayed character count (including trailing `'…'`) for probe and Polkit detail copy.
 const TUNABLE_ERROR_MAX_CHARS: usize = 240;
 
-/// Returns `true` for the canonical 17 Unicode Bidi overrides, isolates, directional marks,
-/// zero-width joiners/spaces, word joiner, and BOM chars that can spoof GTK label rendering.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize probe and Polkit `detail` strings for single-line GTK status labels and toasts.
-///
-/// Order matters: `\r`, `\n`, `\t`, and non-control Unicode whitespace collapse into a single
-/// ASCII space **before** `c.is_control()` drops remaining C0/C1 controls so adjacent tokens
-/// never glue together. All 17 canonical Bidi/ZWSP/BOM format chars are stripped unconditionally.
-/// Truncation caps at `max_chars` Unicode scalar values ending with `'…'`, trimming any trailing
-/// space before `'…'`.
-fn sanitize_detail_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-
-    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    // Start true so leading whitespace is skipped without an extra trim_start pass.
-    let mut prev_space = true;
-
-    for c in raw.chars() {
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
-            if !prev_space {
-                cleaned.push(' ');
-                prev_space = true;
-            }
-            continue;
-        }
-        if is_bidi_format_char(c) || c.is_control() {
-            continue;
-        }
-        cleaned.push(c);
-        prev_space = false;
-    }
-
-    while cleaned.ends_with(' ') {
-        cleaned.pop();
-    }
-
-    if cleaned.chars().count() <= max_chars {
-        return cleaned;
-    }
-    if max_chars == 1 {
-        return "…".to_string();
-    }
-
-    let mut truncated: String = cleaned.chars().take(max_chars - 1).collect();
-    while truncated.ends_with(' ') {
-        truncated.pop();
-    }
-    truncated.push('…');
-    truncated
-}
-
 pub(super) fn format_probe_error(err: &str, loc: UiLocale) -> String {
-    let safe = sanitize_detail_text(err, TUNABLE_ERROR_MAX_CHARS);
+    let safe = sanitize_single_line(err, TUNABLE_ERROR_MAX_CHARS);
     match loc {
         UiLocale::ZhCn => format!("读取当前内核调优参数失败：{safe}"),
         UiLocale::EnUs => format!("Failed probing kernel tunables: {safe}"),
@@ -164,7 +101,7 @@ pub(super) fn format_polkit_outcome(
             false,
         ),
         (PolkitMutationKind::Thp, Err(PolkitOpError::CancelledOrDenied(detail))) => {
-            let safe = sanitize_detail_text(detail, TUNABLE_ERROR_MAX_CHARS);
+            let safe = sanitize_single_line(detail, TUNABLE_ERROR_MAX_CHARS);
             (
                 match loc {
                     UiLocale::ZhCn => {
@@ -178,7 +115,7 @@ pub(super) fn format_polkit_outcome(
             )
         }
         (PolkitMutationKind::Thp, Err(PolkitOpError::Failed(detail))) => {
-            let safe = sanitize_detail_text(detail, TUNABLE_ERROR_MAX_CHARS);
+            let safe = sanitize_single_line(detail, TUNABLE_ERROR_MAX_CHARS);
             (
                 match loc {
                     UiLocale::ZhCn => format!("应用透明大页策略失败：{safe}"),
@@ -197,7 +134,7 @@ pub(super) fn format_polkit_outcome(
             false,
         ),
         (PolkitMutationKind::VmPreset, Err(PolkitOpError::CancelledOrDenied(detail))) => {
-            let safe = sanitize_detail_text(detail, TUNABLE_ERROR_MAX_CHARS);
+            let safe = sanitize_single_line(detail, TUNABLE_ERROR_MAX_CHARS);
             (
                 match loc {
                     UiLocale::ZhCn => {
@@ -211,7 +148,7 @@ pub(super) fn format_polkit_outcome(
             )
         }
         (PolkitMutationKind::VmPreset, Err(PolkitOpError::Failed(detail))) => {
-            let safe = sanitize_detail_text(detail, TUNABLE_ERROR_MAX_CHARS);
+            let safe = sanitize_single_line(detail, TUNABLE_ERROR_MAX_CHARS);
             (
                 match loc {
                     UiLocale::ZhCn => format!("应用虚拟内存预设失败：{safe}"),
@@ -230,7 +167,7 @@ pub(super) fn format_polkit_outcome(
             false,
         ),
         (PolkitMutationKind::Pacman, Err(PolkitOpError::CancelledOrDenied(detail))) => {
-            let safe = sanitize_detail_text(detail, TUNABLE_ERROR_MAX_CHARS);
+            let safe = sanitize_single_line(detail, TUNABLE_ERROR_MAX_CHARS);
             (
                 match loc {
                     UiLocale::ZhCn => {
@@ -244,7 +181,7 @@ pub(super) fn format_polkit_outcome(
             )
         }
         (PolkitMutationKind::Pacman, Err(PolkitOpError::Failed(detail))) => {
-            let safe = sanitize_detail_text(detail, TUNABLE_ERROR_MAX_CHARS);
+            let safe = sanitize_single_line(detail, TUNABLE_ERROR_MAX_CHARS);
             (
                 match loc {
                     UiLocale::ZhCn => format!("更新 /etc/pacman.conf 失败：{safe}"),

@@ -25,6 +25,7 @@ use niridesk_sys::{
 };
 
 use super::super::shared::{AppControlShared, DomainSyncHooks};
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 use crate::domains::{DomainCoordinator, score_search_match};
 use crate::runtime::StudioRuntime;
 
@@ -74,20 +75,6 @@ pub(super) fn trigger_render_slot(render_w: &WeakVoidHook) {
     if let Some(rf) = hook {
         rf();
     }
-}
-
-/// Canonical 17-character set of Unicode Bidi override/isolate/directional marks, ZWSP/ZWNJ/ZWJ,
-/// Word Joiner, and BOM that can reorder, disguise, or hide glyphs in UI labels.
-const fn is_bidi_or_invisible_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
 }
 
 /// Slice `raw` to at most `MAX_FLATPAK_SCAN_BYTES` on a UTF-8 char boundary.

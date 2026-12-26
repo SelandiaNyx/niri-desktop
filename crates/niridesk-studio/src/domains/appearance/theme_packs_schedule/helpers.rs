@@ -14,6 +14,7 @@ use niridesk_design::{
 use niridesk_ipc::UiLocale;
 
 use crate::domains::DomainCoordinator;
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 use crate::runtime::ActiveThemeConfig;
 
 pub(super) fn clamp_finite(val: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
@@ -39,19 +40,6 @@ pub(super) fn compute_fixed_clock_minutes(
 
 const MAX_TOAST_CHARS: usize = 240;
 
-fn is_bidi_or_control(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
-}
-
 fn sanitize_single_line(raw: &str, max_chars: Option<usize>) -> String {
     if max_chars == Some(0) {
         return String::new();
@@ -69,7 +57,7 @@ fn sanitize_single_line(raw: &str, max_chars: Option<usize>) -> String {
             }
             continue;
         }
-        if is_bidi_or_control(ch) {
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
             continue;
         }
         let need = usize::from(pending_space) + 1;

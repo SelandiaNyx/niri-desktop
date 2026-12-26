@@ -27,69 +27,7 @@ const MAX_STATUS_PATH_CHARS: usize = 240;
 /// Maximum scalar count (including trailing `'…'`) for sanitized status/toast error strings.
 const MAX_STATUS_ERROR_CHARS: usize = 240;
 
-/// Returns `true` for the canonical 17 Unicode Bidi/zero-width format characters that can
-/// reorder or conceal glyphs inside single-line GTK labels and toasts.
-const fn is_bidi_or_invisible_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted external paths or error strings for single-line GTK status labels:
-/// collapse whitespace first (so `\r`/`\n`/`\t` never fuse adjacent tokens), then drop remaining
-/// control chars and canonical 17-char Bidi/zero-width markers, capping length with `'…'`.
-fn sanitize_status_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut out_len = 0_usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-
-    for ch in raw.chars() {
-        // Collapse whitespace (including \r, \n, \t, NBSP, etc.) BEFORE is_control() so
-        // line breaks and tabs separate tokens cleanly instead of concatenating them.
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch.is_control() || is_bidi_or_invisible_format(ch) {
-            continue;
-        }
-        let need = usize::from(pending_space) + 1;
-        if out_len.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_len += 1;
-            pending_space = false;
-        }
-        out.push(ch);
-        out_len += 1;
-    }
-
-    if truncated {
-        while out_len >= max_chars && out.pop().is_some() {
-            out_len -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-    out
-}
+use crate::domains::sanitize::sanitize_single_line as sanitize_status_text;
 
 fn format_greeter_synced_msg(target: &Path, loc: UiLocale) -> String {
     let raw = target.to_string_lossy();

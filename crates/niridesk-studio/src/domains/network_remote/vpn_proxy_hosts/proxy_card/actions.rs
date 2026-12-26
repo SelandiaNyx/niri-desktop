@@ -23,15 +23,6 @@ use super::sanitize::{
 use super::weak_state::ProxyCardCtx;
 use crate::domains::confirm_destructive;
 
-/// Strip the 5 Unicode invisible/format characters (`ZWSP`/`ZWNJ`/`ZWJ`, Word Joiner, BOM) that
-/// `sanitize::sanitize_proxy_display_text` does not filter, completing the canonical 17-char
-/// Bidi/BOM/ZWSP defense before credential masking and display formatting.
-fn strip_extra_format_chars(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| !matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'))
-        .collect()
-}
-
 /// Execute `apply_system_proxy_config` on the blocking pool while holding `ctx.busy`.
 fn run_apply_async(
     ctx: &ProxyCardCtx,
@@ -73,10 +64,7 @@ pub(super) fn wire_save_button(save_btn: &gtk4::Button, ctx: ProxyCardCtx) {
             Ok(v) => v,
             Err(err) => {
                 ctx.mark_invalid_fields(&candidate);
-                let msg = format_proxy_validation_error(
-                    &strip_extra_format_chars(&err.to_string()),
-                    ctx.loc,
-                );
+                let msg = format_proxy_validation_error(&err.to_string(), ctx.loc);
                 ctx.set_error_feedback(&msg, true);
                 return;
             }
@@ -94,10 +82,7 @@ pub(super) fn wire_save_button(save_btn: &gtk4::Button, ctx: ProxyCardCtx) {
                 c.set_ok_feedback(msg, true);
             }
             Err(err) => {
-                let msg = format_proxy_save_error(
-                    &strip_extra_format_chars(&err.to_string()),
-                    c.loc,
-                );
+                let msg = format_proxy_save_error(&err.to_string(), c.loc);
                 c.set_error_feedback(&msg, true);
             }
         });
@@ -146,10 +131,7 @@ pub(super) fn wire_disable_button(disable_btn: &gtk4::Button, ctx: ProxyCardCtx)
                         c.set_ok_feedback(msg, true);
                     }
                     Err(err) => {
-                        let msg = format_proxy_disable_error(
-                            &strip_extra_format_chars(&err.to_string()),
-                            c.loc,
-                        );
+                        let msg = format_proxy_disable_error(&err.to_string(), c.loc);
                         c.set_error_feedback(&msg, true);
                     }
                 });
@@ -181,10 +163,7 @@ pub(super) fn wire_enable_switch(enable_switch: &gtk4::Switch, ctx: ProxyCardCtx
                 Err(err) => {
                     ctx.expand_disclosure();
                     ctx.mark_invalid_fields(&candidate);
-                    let msg = format_proxy_enable_validation_error(
-                        &strip_extra_format_chars(&err.to_string()),
-                        ctx.loc,
-                    );
+                    let msg = format_proxy_enable_validation_error(&err.to_string(), ctx.loc);
                     ctx.set_error_feedback(&msg, true);
                     ctx.set_switch_silently(ctx.committed_enabled.get());
                     return glib::Propagation::Stop;
@@ -222,10 +201,7 @@ pub(super) fn wire_enable_switch(enable_switch: &gtk4::Switch, ctx: ProxyCardCtx
                 }
                 Err(err) => {
                     c.set_switch_silently(c.committed_enabled.get());
-                    let msg = format_proxy_toggle_error(
-                        &strip_extra_format_chars(&err.to_string()),
-                        c.loc,
-                    );
+                    let msg = format_proxy_toggle_error(&err.to_string(), c.loc);
                     c.set_error_feedback(&msg, true);
                 }
             });

@@ -6,8 +6,8 @@
 #   - Runs `check_rust_production_guards` against `Cargo.toml` and `crates/*/src` to enforce
 #     workspace lints, zero-GTK boundaries, GTK 4.12 / Adw 1.5 ABI floors, flattened CSS, and
 #     absence of forbidden runtime shortcuts (including unbounded `.output()`/`.wait_with_output()`,
-#     unbounded `fs::read*()`, unatomic `fs::write()`, symlink-following `File::create()`,
-#     bare `Command::new("literal")`, and incomplete Unicode Bidi/BOM/ZWSP filters).
+#     unbounded `fs::read*()`, unatomic `fs::write()`, unbounded `fs::copy()`, symlink-following
+#     `File::create()`, bare `Command::new("literal")`, and incomplete Bidi/BOM/ZWSP filters).
 # Boundaries:
 #   - Sourced library only; reports via caller's `step_ok` and `step_fail`.
 # shellcheck disable=SC2154
@@ -194,13 +194,14 @@ check_rust_production_guards() {
     local cand_file=""
     while IFS= read -r -d '' cand_file; do
         [[ -n "${cand_file}" ]] && candidate_rs+=("${cand_file}")
-    done < <({ printf '%s\0' "${prod_rs[@]}" | xargs -0 grep -lZE 'todo|unimplemented|pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|/home/SelandiaNyx|"(DP-6|HDMI-A-1|eDP-1)"|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::read(_to_string)?\(|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::write[[:space:]]*\(|(^|[^A-Za-z0-9_])(tokio::fs::|std::fs::|fs::)?File::create[[:space:]]*\(|(^|[^A-Za-z0-9_])(std::)?thread::spawn[[:space:]]*\(|\.(wait_with_)?output[[:space:]]*\(\)|(^|[^A-Za-z0-9_])(Std|Tokio)?Command::new[[:space:]]*\([[:space:]]*"|202[AaEe]' 2>/dev/null || true; })
+    done < <({ printf '%s\0' "${prod_rs[@]}" | xargs -0 grep -lZE 'todo|unimplemented|pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|/home/SelandiaNyx|"(DP-6|HDMI-A-1|eDP-1)"|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::read(_to_string)?\(|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::write[[:space:]]*\(|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::copy[[:space:]]*\(|(^|[^A-Za-z0-9_])(tokio::fs::|std::fs::|fs::)?File::create[[:space:]]*\(|(^|[^A-Za-z0-9_])(std::)?thread::spawn[[:space:]]*\(|\.(wait_with_)?output[[:space:]]*\(\)|(^|[^A-Za-z0-9_])(Std|Tokio)?Command::new[[:space:]]*\([[:space:]]*"|202[AaEe]' 2>/dev/null || true; })
 
     local stub_hits=()
     local hardcode_hits=()
     local harness_notes=()
     local unbounded_io_hits=()
     local fs_write_hits=()
+    local fs_copy_hits=()
     local file_create_hits=()
     local thread_spawn_hits=()
     local cmd_output_hits=()
@@ -218,6 +219,7 @@ check_rust_production_guards() {
                 HARNESS_NOTE) harness_notes+=("${rel_hit}:${hit_line}") ;;
                 UNBOUNDED_IO) unbounded_io_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 FS_WRITE) fs_write_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                FS_COPY) fs_copy_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 FILE_CREATE) file_create_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 THREAD_SPAWN) thread_spawn_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 CMD_OUTPUT) cmd_output_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
@@ -482,6 +484,10 @@ check_rust_production_guards() {
                     printf "FS_WRITE\t%s\t%d\t%s\n", FILENAME, FNR, $0
                 }
                 if (!skip_unbounded_io &&
+                    code_no_str ~ /(^|[^A-Za-z0-9_])(tokio::|std::)?fs::copy[[:space:]]*\(/) {
+                    printf "FS_COPY\t%s\t%d\t%s\n", FILENAME, FNR, $0
+                }
+                if (!skip_unbounded_io &&
                     code_no_str ~ /(^|[^A-Za-z0-9_])(tokio::fs::|std::fs::|fs::)?File::create[[:space:]]*\(/) {
                     printf "FILE_CREATE\t%s\t%d\t%s\n", FILENAME, FNR, $0
                 }
@@ -564,6 +570,16 @@ check_rust_production_guards() {
         local fwh=""
         for fwh in "${fs_write_hits[@]}"; do
             step_fail "Forbidden unatomic fs::write() in production Rust code (use niridesk_sys::fs_safe::atomic_write_bytes_strict or OpenOptions::new().create_new(true)): ${fwh}"
+        done
+    fi
+
+    # File-Copy Gate: forbid unbounded `fs::copy(`; use bounded read + strict atomic write.
+    if (( ${#fs_copy_hits[@]} == 0 )); then
+        step_ok "Zero unbounded fs::copy() calls in production Rust code (${bounded_io_count} files)"
+    else
+        local fcp=""
+        for fcp in "${fs_copy_hits[@]}"; do
+            step_fail "Forbidden unbounded fs::copy() in production Rust code (use fs_safe::read_bytes_bounded_strict + atomic_write_bytes_strict): ${fcp}"
         done
     fi
 

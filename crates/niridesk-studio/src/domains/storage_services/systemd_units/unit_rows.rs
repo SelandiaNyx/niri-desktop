@@ -19,6 +19,7 @@ use niridesk_sys::{
     is_protected_critical_system_unit, is_restart_fatal_system_unit, lookup_unit_enablement,
 };
 
+use crate::domains::sanitize::sanitize_single_line;
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_list, clear_box_children, confirm_destructive,
     configure_ellipsize, make_pill_button, set_badge_state, set_pointer,
@@ -31,31 +32,6 @@ use super::inspector_and_badges::{build_unit_inspector_button, enablement_badge_
 
 const MAX_UNIT_CHARS: usize = 128;
 const MAX_ERR_CHARS: usize = 160;
-
-/// Canonical 17-char Unicode Bidi/ZWSP/WJ/BOM + whitespace-first control sanitizer.
-fn sanitize_text(raw: &str, max_chars: usize) -> String {
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let (mut len, mut sp, mut trunc) = (0_usize, false, false);
-    for ch in raw.chars() {
-        let bidi = matches!(
-            ch,
-            '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-                | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
-        );
-        if ch.is_whitespace() { sp |= !out.is_empty(); }
-        else if !ch.is_control() && !bidi {
-            if len.saturating_add(usize::from(sp) + 1) > max_chars { trunc = true; break; }
-            if std::mem::take(&mut sp) { out.push(' '); len += 1; }
-            out.push(ch); len += 1;
-        }
-    }
-    if trunc {
-        while len >= max_chars && out.pop().is_some() { len -= 1; }
-        out.truncate(out.trim_end().len());
-        out.push('…');
-    }
-    out
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn populate_systemd_rows(
@@ -93,8 +69,8 @@ pub(super) fn populate_systemd_rows(
         col.set_hexpand(true);
 
         let hdr_line = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let unit_raw_clean = sanitize_text(&svc.unit, MAX_UNIT_CHARS);
-        let unit_disp = sanitize_text(&localize_systemd_unit_label(&unit_raw_clean, locale), MAX_UNIT_CHARS);
+        let unit_raw_clean = sanitize_single_line(&svc.unit, MAX_UNIT_CHARS);
+        let unit_disp = sanitize_single_line(&localize_systemd_unit_label(&unit_raw_clean, locale), MAX_UNIT_CHARS);
         let unit_disp = if unit_disp.is_empty() { tr(locale, "服务单元", "Service unit").to_string() } else { unit_disp };
         let u_lbl = gtk4::Label::new(Some(&unit_disp));
         u_lbl.add_css_class("nd-row-title");
@@ -142,8 +118,8 @@ pub(super) fn populate_systemd_rows(
             hdr_line.append(&prot_badge);
         }
 
-        let desc_raw_clean = sanitize_text(&svc.description, MAX_ERR_CHARS);
-        let desc_txt = sanitize_text(&localize_systemd_description(&unit_raw_clean, &desc_raw_clean, locale), MAX_ERR_CHARS);
+        let desc_raw_clean = sanitize_single_line(&svc.description, MAX_ERR_CHARS);
+        let desc_txt = sanitize_single_line(&localize_systemd_description(&unit_raw_clean, &desc_raw_clean, locale), MAX_ERR_CHARS);
         let d_lbl = gtk4::Label::new(Some(&desc_txt));
         d_lbl.add_css_class("nd-caption");
         d_lbl.add_css_class("nd-user-content");
@@ -335,7 +311,7 @@ fn make_systemd_action_button(
                             if let Some(f) = slot_done.upgrade().and_then(|s| s.borrow().clone()) { f(); }
                         }
                         Err(err) => {
-                            let err_clean = sanitize_text(&err, MAX_ERR_CHARS);
+                            let err_clean = sanitize_single_line(&err, MAX_ERR_CHARS);
                             let tip = (!err_clean.is_empty()).then_some(err_clean.as_str());
                             let err_disp = tip.unwrap_or(tr(locale, "未知错误", "Unknown error"));
                             // Do NOT overwrite runtime `state_badge` when an enable/disable call fails.

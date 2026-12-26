@@ -18,58 +18,12 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::inspect_systemd_unit_definition;
 
+use crate::domains::sanitize::{is_bidi_or_invisible_format, sanitize_single_line};
 use crate::domains::{BadgeKind, DomainCoordinator, configure_ellipsize, set_pointer};
 use crate::runtime::StudioRuntime;
 
 const MAX_UNIT_DISPLAY_CHARS: usize = 128;
 const MAX_ERROR_DISPLAY_CHARS: usize = 160;
-
-/// Canonical 17-character set of Unicode Bidi controls, word joiner, zero-width marks, and BOM.
-const fn is_bidi_or_invisible_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted single-line display text (unit names, backend errors).
-/// Collapses whitespace before `is_control()` so line breaks separate tokens instead of fusing them.
-fn sanitize_single_line_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let (mut len, mut pending_space, mut truncated) = (0_usize, false, false);
-    for ch in raw.chars() {
-        if ch.is_whitespace() {
-            pending_space |= !out.is_empty();
-        } else if !ch.is_control() && !is_bidi_or_invisible_format(ch) {
-            if len.saturating_add(usize::from(pending_space) + 1) > max_chars {
-                truncated = true;
-                break;
-            }
-            if std::mem::take(&mut pending_space) {
-                out.push(' ');
-                len += 1;
-            }
-            out.push(ch);
-            len += 1;
-        }
-    }
-    if truncated {
-        while len >= max_chars && out.pop().is_some() {
-            len -= 1;
-        }
-        out.truncate(out.trim_end().len());
-        out.push('…');
-    }
-    out
-}
 
 /// Sanitize untrusted multi-line unit file contents (`systemctl cat`) for `GtkTextView`:
 /// normalizes CRLF/CR/Unicode line separators to `\n`, preserves `\t`, and strips all other
@@ -250,7 +204,7 @@ pub(in crate::domains::storage_services) fn build_unit_inspector_button(
     root.set_size_request(420, -1);
 
     let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let unit_display = sanitize_single_line_text(unit, MAX_UNIT_DISPLAY_CHARS);
+    let unit_display = sanitize_single_line(unit, MAX_UNIT_DISPLAY_CHARS);
     let u_lbl = gtk4::Label::new(Some(&unit_display));
     u_lbl.add_css_class("nd-nav-title");
     u_lbl.add_css_class("nd-user-content");
@@ -349,7 +303,7 @@ pub(in crate::domains::storage_services) fn build_unit_inspector_button(
                         }
                     }
                     Err(err) => {
-                        let clean_err = sanitize_single_line_text(&err, MAX_ERROR_DISPLAY_CHARS);
+                        let clean_err = sanitize_single_line(&err, MAX_ERROR_DISPLAY_CHARS);
                         let err_msg = if clean_err.is_empty() {
                             tr(locale, "未知错误", "Unknown error")
                         } else {

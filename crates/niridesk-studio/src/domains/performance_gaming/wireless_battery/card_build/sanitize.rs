@@ -19,70 +19,8 @@ use super::super::super::hwmon_usb_power::format_polkit_err;
 /// Maximum characters preserved from an untrusted Polkit error payload in a toast message.
 pub(super) const MAX_TOAST_ERR_CHARS: usize = 200;
 
-/// Returns `true` for Unicode Bidi override/isolate/mark and zero-width format characters that
-/// can reorder or hide glyphs in single-line toast notifications.
-fn is_bidi_or_invisible_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Whitespace-first, in-loop bounded Bidi/control sanitizer for toast error text:
-/// 1. Collapse `\r`, `\n`, `\t`, and Unicode whitespace into single ASCII `' '` first.
-/// 2. Drop remaining control characters and Bidi/zero-width format characters.
-/// 3. Bound allocation inside the loop to `max_chars` (reserving `'…'` on truncation).
-pub(super) fn sanitize_toast_error_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut out_len = 0_usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-
-    for ch in raw.chars() {
-        // Collapse whitespace (including \r, \n, \t, NBSP) BEFORE is_control() so line breaks
-        // separate tokens cleanly instead of fusing them together.
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch.is_control() || is_bidi_or_invisible_format(ch) {
-            continue;
-        }
-        let need = usize::from(pending_space) + 1;
-        if out_len.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_len += 1;
-            pending_space = false;
-        }
-        out.push(ch);
-        out_len += 1;
-    }
-
-    if truncated {
-        while out_len >= max_chars && out.pop().is_some() {
-            out_len -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-    out
-}
+/// Re-export the canonical single-line whitespace-first bounded Bidi/control error sanitizer.
+pub(super) use crate::domains::sanitize::sanitize_error_text as sanitize_toast_error_text;
 
 /// Format a Polkit error for toast display:
 /// - `PermissionDenied` delegates directly to `hwmon_usb_power::format_polkit_err`.

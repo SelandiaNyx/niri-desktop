@@ -19,38 +19,10 @@ use crate::domains::performance_gaming::task_manager::{
     ProcRefreshWeakSlot, build_process_affinity_presets,
 };
 use crate::domains::{
-    app_icon_widget, configure_ellipsize, confirm_destructive, make_pill_button, set_pointer,
+    app_icon_widget, configure_ellipsize, confirm_destructive, make_pill_button,
+    sanitize::{sanitize_error_text, sanitize_single_line},
+    set_pointer,
 };
-
-const fn is_bidi_or_invisible_format(c: char) -> bool {
-    matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-        | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
-}
-
-/// Sanitize untrusted process, cgroup, or backend error text for single-line GTK labels, dialogs,
-/// and toasts: collapses whitespace before `is_control()` and strips the canonical 17 Bidi/invisible
-/// format characters (`ALM`, `ZWSP..=RLM`, `LRE..=RLO`, `WJ`, `LRI..=PDI`, `BOM`).
-fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 { return String::new(); }
-    let (mut out, mut len, mut space, mut cut) =
-        (String::with_capacity(raw.len().min(max_chars.saturating_mul(4))), 0_usize, true, false);
-    for c in raw.chars() {
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
-            space = true; continue;
-        }
-        if is_bidi_or_invisible_format(c) || c.is_control() { continue; }
-        let need_sp = space && !out.is_empty();
-        if len.saturating_add(usize::from(need_sp) + 1) > max_chars { cut = true; break; }
-        if need_sp { out.push(' '); len += 1; }
-        out.push(c); len += 1; space = false;
-    }
-    if cut {
-        while len >= max_chars && out.pop().is_some() { len -= 1; }
-        while out.ends_with(' ') { out.pop(); }
-        out.push('…');
-    }
-    out
-}
 
 fn format_group_err(
     prefix_zh: &'static str,
@@ -58,7 +30,7 @@ fn format_group_err(
     err: &str,
     loc: UiLocale,
 ) -> String {
-    let safe = sanitize_display_text(err, 200);
+    let safe = sanitize_error_text(err, 200);
     if safe.is_empty() { return tr(loc, prefix_zh, prefix_en).to_string(); }
     match loc { UiLocale::ZhCn => format!("{prefix_zh}：{safe}"), UiLocale::EnUs => format!("{prefix_en}: {safe}") }
 }
@@ -151,7 +123,7 @@ pub(super) fn build_group_manage_popover(
     ));
     let hdr_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     hdr_col.set_hexpand(true);
-    let safe_name = sanitize_display_text(&group.display_name, 96);
+    let safe_name = sanitize_single_line(&group.display_name, 96);
     let group_display = if safe_name.is_empty() { format!("PID {}", group.leader_pid) } else { safe_name };
     let hdr_title = gtk4::Label::new(Some(&group_display));
     hdr_title.add_css_class("nd-row-title");
@@ -180,7 +152,7 @@ pub(super) fn build_group_manage_popover(
     box_root.append(&summary_lbl);
 
     if let Some(ref cg) = group.cgroup_label {
-        let safe_cg = sanitize_display_text(cg, 128);
+        let safe_cg = sanitize_single_line(cg, 128);
         if !safe_cg.is_empty() {
             let cg_lbl = gtk4::Label::new(Some(&safe_cg));
             cg_lbl.add_css_class("nd-caption");

@@ -14,20 +14,9 @@ use super::super::super::shared::{
     AppControlShared, DomainSyncHooks, confirm_suggested_action, sync_after_package_mutation,
     toast_polkit_package_error,
 };
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 use crate::domains::{DomainCoordinator, make_pill_button, set_pointer};
 use crate::runtime::StudioRuntime;
-
-fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Strip control and Unicode Bidi chars, collapse whitespace runs, and cap length for display.
 /// Never apply to raw identifiers passed back to Polkit mutation helpers.
@@ -36,7 +25,7 @@ pub(super) fn sanitize_rule_display_text(raw: &str, max_chars: usize) -> String 
     let mut prev_ws = true;
     let mut count = 0_usize;
     for ch in raw.chars() {
-        if is_bidi_format_char(ch) {
+        if is_bidi_or_invisible_format(ch) {
             continue;
         }
         // Collapse CR/LF/TAB and non-control Unicode whitespace BEFORE `is_control()` so line

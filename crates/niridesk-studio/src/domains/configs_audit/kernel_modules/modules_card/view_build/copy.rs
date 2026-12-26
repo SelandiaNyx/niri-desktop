@@ -21,69 +21,8 @@ pub(in crate::domains::configs_audit::kernel_modules::modules_card) const MODULE
 /// Maximum displayed character count (including trailing `'…'`) for drop-in path captions.
 pub(super) const MODULE_PATH_MAX_CHARS: usize = 256;
 
-/// Returns `true` for Unicode Bidi overrides, isolates, directional marks, and invisible format
-/// chars that can spoof visual ordering inside GTK labels, tooltips, dialogs, or toast
-/// notifications.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize dynamic or external text before displaying it in single-line GTK labels or toasts.
-///
-/// Order matters: `\r`, `\n`, `\t`, and non-control whitespace collapse to a single ASCII space
-/// **before** `c.is_control()` drops remaining C0/C1 controls so tokens never glue together.
-/// Unicode Bidi controls are stripped unconditionally. Truncation caps at `max_chars` Unicode
-/// scalar values ending with `'…'`, trimming any trailing space before `'…'`.
-pub(in crate::domains::configs_audit::kernel_modules::modules_card) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-
-    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    // Start true so leading whitespace is skipped without an extra trim_start pass.
-    let mut prev_space = true;
-
-    for c in raw.chars() {
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
-            if !prev_space {
-                cleaned.push(' ');
-                prev_space = true;
-            }
-            continue;
-        }
-        if is_bidi_format_char(c) || c.is_control() {
-            continue;
-        }
-        cleaned.push(c);
-        prev_space = false;
-    }
-
-    while cleaned.ends_with(' ') {
-        cleaned.pop();
-    }
-
-    if cleaned.chars().count() <= max_chars {
-        return cleaned;
-    }
-    if max_chars == 1 {
-        return "…".to_string();
-    }
-
-    let mut truncated: String = cleaned.chars().take(max_chars - 1).collect();
-    while truncated.ends_with(' ') {
-        truncated.pop();
-    }
-    truncated.push('…');
-    truncated
-}
+/// Re-exported canonical single-line sanitizer for dynamic or external GTK labels and toasts.
+pub(in crate::domains::configs_audit::kernel_modules::modules_card) use crate::domains::sanitize::sanitize_single_line as sanitize_display_text;
 
 pub(super) fn initial_count_badge(loc: UiLocale) -> &'static str {
     if loc.is_zh() { "0 项" } else { "0" }

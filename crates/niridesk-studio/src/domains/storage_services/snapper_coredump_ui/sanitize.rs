@@ -14,26 +14,15 @@
 
 use niridesk_ipc::UiLocale;
 
+use crate::domains::sanitize::is_bidi_or_invisible_format;
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_display_text;
+
 /// Maximum characters shown in toast/header error strings.
 pub(super) const ERROR_DISPLAY_MAX_CHARS: usize = 200;
 /// Maximum characters rendered for untrusted snapshot/file display labels.
 pub(super) const LABEL_DISPLAY_MAX_CHARS: usize = 160;
 /// Maximum characters kept in a sanitized `coredumpctl info` clipboard payload.
 pub(super) const COREDUMP_CLIPBOARD_MAX_CHARS: usize = 32 * 1024;
-
-/// Return `true` for Unicode Bidi overrides, isolates, directional marks, and invisible
-/// zero-width format characters that can spoof visual order in UI labels or copied reports.
-const fn is_bidi_or_invisible_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Truncate `text` to at most `max_chars` Unicode scalar values, appending `'…'` when cut.
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -54,37 +43,6 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
     out.push('…');
     out
-}
-
-/// Sanitize untrusted single-line text for safe display in GTK labels and dialogs.
-///
-/// Whitespace collapsing intentionally runs *before* `is_control()` so `\t`, `\r`, and `\n`
-/// become single word-separating spaces instead of gluing adjacent tokens together.
-pub(super) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut pending_space = false;
-
-    for ch in raw.chars() {
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch.is_control() || is_bidi_or_invisible_format(ch) {
-            continue;
-        }
-        if pending_space {
-            out.push(' ');
-            pending_space = false;
-        }
-        out.push(ch);
-    }
-
-    truncate_chars(&out, max_chars)
 }
 
 /// Sanitize multiline `coredumpctl info` text copied to the clipboard.

@@ -74,7 +74,6 @@ fn sync_step_chrome(
     next_btn.set_label(next_button_label(step, loc));
 }
 
-#[allow(clippy::too_many_arguments)]
 fn populate_oobe_pages(
     stack: &gtk4::Stack,
     runtime: &StudioRuntime,
@@ -98,7 +97,6 @@ fn populate_oobe_pages(
     stack.add_named(&step3, Some("step-3"));
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(in crate::window) fn install_oobe_wizard_overlay(
     window: &libadwaita::ApplicationWindow,
     overlay_host: &gtk4::Overlay,

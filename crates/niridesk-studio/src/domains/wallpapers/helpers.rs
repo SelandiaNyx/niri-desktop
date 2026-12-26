@@ -21,24 +21,12 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::{NiriOutput, WallpaperBackendsInstalled, WallpaperFitMode};
 
 use super::shared::ThumbCache;
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 use crate::domains::{BadgeKind, build_list_row, set_pointer};
 use crate::runtime::StudioRuntime;
 
 const MAX_THUMB_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 const SLIDER_LABEL_MAX_CHARS: usize = 160;
-
-/// Returns `true` for the canonical 17 Unicode Bidi, zero-width, and BOM format characters.
-const fn is_bidi_or_invisible_format(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Collapse whitespace before stripping controls/Bidi/BOM/ZWSP formatters, bounded to `max_chars`.
 fn sanitize_display_text(raw: &str, max_chars: usize) -> String {

@@ -37,64 +37,8 @@ const AUDIO_ERROR_MAX_CHARS: usize = 160;
 /// Maximum displayed character count (including trailing `'…'`) for USB guard hardware summaries.
 const AUDIO_HW_SUMMARY_MAX_CHARS: usize = 240;
 
-/// Canonical 17-char Unicode Bidi override/isolate/mark, ZWSP/ZWNJ/ZWJ, WJ, and BOM set.
-const fn is_bidi_or_invisible_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Collapse whitespace (`\r`, `\n`, `\t`, Unicode spaces) to single ASCII `' '` *before*
-/// dropping C0/C1 control chars and the canonical 17 Bidi/BOM/ZWSP format chars, bounding length
-/// to `max_chars` scalar values (ending in `'…'` on truncation).
-pub(super) fn sanitize_audio_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut out_len = 0_usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-    for ch in raw.chars() {
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch.is_control() || is_bidi_or_invisible_format(ch) {
-            continue;
-        }
-        let need = usize::from(pending_space) + 1;
-        if out_len.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_len += 1;
-            pending_space = false;
-        }
-        out.push(ch);
-        out_len += 1;
-    }
-    if truncated {
-        while out_len >= max_chars && out.pop().is_some() {
-            out_len -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-    out
-}
+/// Re-export canonical single-line sanitizer for audio labels, errors, and hardware summaries.
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_audio_display_text;
 
 /// Resolve positive `(quantum_frames, sample_rate_hz)` with safe PipeWire defaults.
 fn resolve_clock_pair(

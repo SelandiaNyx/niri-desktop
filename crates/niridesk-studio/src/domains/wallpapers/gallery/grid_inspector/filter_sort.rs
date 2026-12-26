@@ -15,25 +15,12 @@ use niridesk_sys::{
 };
 
 use super::super::tile_widget::FilterChip;
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 
 /// Maximum visible scalar values shown for inspector wallpaper title and tooltip.
 pub(super) const INSPECTOR_TITLE_MAX_CHARS: usize = 160;
 /// Maximum visible scalar values shown for inspector Workshop tags.
 pub(super) const INSPECTOR_TAGS_MAX_CHARS: usize = 200;
-
-/// Returns `true` for the canonical 17 Unicode Bidi, zero-width, and BOM format characters
-/// that can spoof visual order or hide characters.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Whitespace-first in-loop bounded Bidi/control sanitizer for untrusted wallpaper titles/tags.
 pub(super) fn sanitize_inspector_text(raw: &str, max_chars: usize) -> String {
@@ -54,7 +41,7 @@ pub(super) fn sanitize_inspector_text(raw: &str, max_chars: usize) -> String {
             }
             continue;
         }
-        if is_bidi_format_char(c) || c.is_control() {
+        if is_bidi_or_invisible_format(c) || c.is_control() {
             continue;
         }
         let needed = 1 + usize::from(pending_space);

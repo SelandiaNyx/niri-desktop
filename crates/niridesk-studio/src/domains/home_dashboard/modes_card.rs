@@ -84,66 +84,7 @@ pub fn format_mode_restored_toast(outcome: &DesktopModeOutcome, loc: UiLocale) -
 /// Maximum displayed Unicode scalar count (including trailing `'…'`) for error toast payloads.
 const MODE_ERROR_MAX_CHARS: usize = 200;
 
-/// Returns `true` for Unicode Bidi overrides/isolates/marks, zero-width formatters, and BOM.
-const fn is_bidi_or_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted error text for single-line toast display: collapse whitespace (including
-/// `\r`/`\n`/`\t`) BEFORE filtering `is_control()`, strip Bidi/format/control chars, and cap to
-/// `max_chars` Unicode scalar values ending with `'…'` (trimming trailing space before `'…'`).
-fn sanitize_mode_error_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let (mut out_len, mut pending_space, mut truncated) = (0_usize, false, false);
-    for ch in raw.chars() {
-        if matches!(ch, '\r' | '\n' | '\t') || ch.is_whitespace() {
-            if out_len > 0 {
-                pending_space = true;
-            }
-            continue;
-        }
-        if is_bidi_or_format_char(ch) || ch.is_control() {
-            continue;
-        }
-        let need = usize::from(pending_space) + 1;
-        if out_len.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_len += 1;
-            pending_space = false;
-        }
-        out.push(ch);
-        out_len += 1;
-    }
-    if truncated {
-        if max_chars == 1 {
-            out.clear();
-        } else {
-            while out_len >= max_chars && out.pop().is_some() {
-                out_len -= 1;
-            }
-            while out.ends_with(' ') {
-                out.pop();
-            }
-        }
-        out.push('…');
-    }
-    out
-}
+use crate::domains::sanitize::sanitize_error_text as sanitize_mode_error_text;
 
 /// Format an error toast in strict single-language copy with sanitized external error text.
 pub fn format_mode_error_toast(err: &str, loc: UiLocale) -> String {

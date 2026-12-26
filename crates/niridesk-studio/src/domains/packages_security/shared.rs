@@ -208,31 +208,7 @@ pub(super) fn connect_debounced_search(
     entry.connect_destroy(move |_| cancel_timer_slot(&timer_slot));
 }
 
-/// Canonical 17-char Unicode Bidi, word-joiner, zero-width, and BOM format filter.
-const fn is_bidi_or_invisible(ch: char) -> bool {
-    matches!(ch, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
-}
-
-pub(super) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 { return String::new(); }
-    let (mut out, mut len, mut sp, mut truncated) = (String::new(), 0_usize, false, false);
-    for ch in raw.chars() {
-        if ch.is_whitespace() {
-            sp |= !out.is_empty();
-        } else if !ch.is_control() && !is_bidi_or_invisible(ch) {
-            if len.saturating_add(usize::from(sp) + 1) > max_chars { truncated = true; break; }
-            if std::mem::take(&mut sp) { out.push(' '); len += 1; }
-            out.push(ch); len += 1;
-        }
-    }
-    if truncated {
-        if max_chars == 1 { return "…".to_string(); }
-        while len >= max_chars && out.pop().is_some() { len -= 1; }
-        out.truncate(out.trim_end().len());
-        out.push('…');
-    }
-    out
-}
+pub(super) use crate::domains::sanitize::sanitize_single_line;
 
 pub(super) fn format_hero_pkg_badge(installed_count: usize, locale: UiLocale) -> String {
     match locale {

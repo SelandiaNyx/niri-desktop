@@ -14,6 +14,8 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::NotificationRow;
 
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_history_display_text;
+
 /// Maximum displayed character count (including trailing `'…'`) for app names.
 pub(super) const HISTORY_APP_MAX_CHARS: usize = 80;
 /// Maximum displayed character count (including trailing `'…'`) for notification summaries.
@@ -22,74 +24,6 @@ pub(super) const HISTORY_SUMMARY_MAX_CHARS: usize = 160;
 pub(super) const HISTORY_BODY_MAX_CHARS: usize = 240;
 /// Maximum displayed character count (including trailing `'…'`) for backend error details.
 pub(super) const HISTORY_ERROR_MAX_CHARS: usize = 200;
-
-/// Returns `true` for Unicode Bidi override/isolate/mark and zero-width format characters that
-/// can reorder or conceal glyphs inside GTK labels or toasts.
-const fn is_bidi_or_invisible_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted notification text or backend errors for single-line GTK display:
-/// 1. Collapse `\r`, `\n`, `\t`, and any Unicode whitespace into a single ASCII `' '` first.
-/// 2. Drop remaining control characters and Bidi/zero-width format characters.
-/// 3. Bound allocation inside the loop to `max_chars` Unicode scalar values, reserving `'…'`
-///    when truncated and trimming any trailing space right before `'…'`.
-pub(super) fn sanitize_history_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut out_len = 0_usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-
-    for ch in raw.chars() {
-        // Collapse whitespace BEFORE is_control() so line breaks/tabs separate tokens cleanly
-        // instead of silently fusing adjacent words into a spoofed identifier.
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch.is_control() || is_bidi_or_invisible_format(ch) {
-            continue;
-        }
-        let need = usize::from(pending_space) + 1;
-        if out_len.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_len += 1;
-            pending_space = false;
-        }
-        out.push(ch);
-        out_len += 1;
-    }
-
-    if truncated {
-        while out_len >= max_chars && out.pop().is_some() {
-            out_len -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-
-    out
-}
 
 /// Resolved single-line display strings and `.nd-user-content` flags for one history row.
 #[derive(Debug, Clone, PartialEq, Eq)]

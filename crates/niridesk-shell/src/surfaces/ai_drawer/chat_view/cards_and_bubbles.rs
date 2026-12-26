@@ -39,8 +39,8 @@ const fn is_bidi_or_zw_format(ch: char) -> bool {
 
 /// Strip the canonical 17 Unicode Bidi/BOM/ZWSP formatters (including `U+200D`) and C0/C1 controls
 /// (keeping `\n` and `\t`) for multi-line GTK labels. Borrows without allocation when `raw` is
-/// already clean. `_preserve_zwj` is kept only for signature compatibility with `chat_view/mod.rs`.
-pub(super) fn sanitize_multiline_display(raw: &str, _preserve_zwj: bool) -> Cow<'_, str> {
+/// already clean.
+pub(super) fn sanitize_multiline_display(raw: &str) -> Cow<'_, str> {
     let strip = |ch: char| {
         is_bidi_or_zw_format(ch) || (ch.is_control() && !matches!(ch, '\n' | '\t'))
     };
@@ -175,7 +175,7 @@ pub(super) fn build_error_retry_card(
     hdr_row.append(&hdr);
     hdr_row.append(&retry_btn);
 
-    let err_clean = sanitize_multiline_display(err_text, false);
+    let err_clean = sanitize_multiline_display(err_text);
     let body = gtk4::Label::new(Some(err_clean.as_ref()));
     body.set_use_markup(false);
     body.add_css_class("nd-caption");
@@ -322,7 +322,7 @@ pub(super) fn build_message_bubble(
         think_scroll.set_max_content_height(160);
         think_scroll.set_propagate_natural_height(true);
 
-        let think_clean = sanitize_multiline_display(think.trim(), false);
+        let think_clean = sanitize_multiline_display(think.trim());
         let think_lbl = gtk4::Label::new(Some(think_clean.as_ref()));
         think_lbl.set_use_markup(false);
         think_lbl.add_css_class("nd-caption");
@@ -335,7 +335,7 @@ pub(super) fn build_message_bubble(
         let has_think = !think_clean.is_empty();
         exp.set_visible(has_think);
         exp.set_expanded(
-            p.is_live && has_think && sanitize_multiline_display(p.content, false).trim().is_empty(),
+            p.is_live && has_think && sanitize_multiline_display(p.content).trim().is_empty(),
         );
         card.append(&exp);
 
@@ -348,7 +348,7 @@ pub(super) fn build_message_bubble(
     if p.is_user {
         let (prompt_body, hw_diag_opt) = split_user_hw_diagnostics_context(p.content);
         if !prompt_body.is_empty() || hw_diag_opt.is_none() {
-            let prompt_clean = sanitize_multiline_display(prompt_body, false);
+            let prompt_clean = sanitize_multiline_display(prompt_body);
             let body_lbl = gtk4::Label::new(Some(prompt_clean.as_ref()));
             body_lbl.set_use_markup(false);
             body_lbl.set_selectable(true);
@@ -369,7 +369,7 @@ pub(super) fn build_message_bubble(
             diag_scroll.set_max_content_height(180);
             diag_scroll.set_propagate_natural_height(true);
 
-            let diag_clean = sanitize_multiline_display(diag_md, false);
+            let diag_clean = sanitize_multiline_display(diag_md);
             let diag_lbl = gtk4::Label::new(Some(diag_clean.as_ref()));
             diag_lbl.add_css_class("nd-caption");
             diag_lbl.add_css_class("nd-user-content");
@@ -386,7 +386,7 @@ pub(super) fn build_message_bubble(
     }
 
     if p.is_live {
-        let live_clean = sanitize_multiline_display(p.content, false);
+        let live_clean = sanitize_multiline_display(p.content);
         let body_lbl = gtk4::Label::new(Some(live_clean.as_ref()));
         body_lbl.set_use_markup(false);
         body_lbl.set_selectable(true);
@@ -399,7 +399,7 @@ pub(super) fn build_message_bubble(
 
     let segments = split_content_segments(p.content);
     if segments.is_empty() {
-        let body_clean = sanitize_multiline_display(p.content, false);
+        let body_clean = sanitize_multiline_display(p.content);
         let body_lbl = gtk4::Label::new(Some(body_clean.as_ref()));
         body_lbl.set_use_markup(false);
         body_lbl.set_selectable(true);
@@ -411,7 +411,7 @@ pub(super) fn build_message_bubble(
         for seg in segments {
             match seg {
                 ContentSegment::Text(txt) => {
-                    let txt_clean = sanitize_multiline_display(&txt, false);
+                    let txt_clean = sanitize_multiline_display(&txt);
                     let lbl = gtk4::Label::new(Some(txt_clean.as_ref()));
                     lbl.set_use_markup(false);
                     lbl.set_selectable(true);
@@ -425,7 +425,7 @@ pub(super) fn build_message_bubble(
                     code_box.add_css_class("nd-code-preview");
                     // Drop the borrowed `Cow` before `code` is moved into the copy button closure.
                     let code_lbl = {
-                        let code_clean = sanitize_multiline_display(&code, false);
+                        let code_clean = sanitize_multiline_display(&code);
                         gtk4::Label::new(Some(code_clean.as_ref()))
                     };
                     code_lbl.set_use_markup(false);

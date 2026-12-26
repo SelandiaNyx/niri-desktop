@@ -17,6 +17,7 @@ use niridesk_sys::NotificationRule;
 use super::NotifRulesUi;
 use super::super::helpers::persist_notification_rules_with_feedback;
 use crate::domains::DomainCoordinator;
+pub(in crate::domains::notifications_keybinds::notif_rules) use crate::domains::sanitize::sanitize_single_line as sanitize_rule_display_text;
 use crate::runtime::StudioRuntime;
 
 pub(super) type RebuildRulesFn = Rc<dyn Fn()>;
@@ -27,76 +28,6 @@ pub(super) const RULE_TITLE_MAX_CHARS: usize = 120;
 pub(super) const RULE_PATTERN_MAX_CHARS: usize = 200;
 /// Maximum displayed character count (including trailing `'…'`) for regex error details.
 pub(in crate::domains::notifications_keybinds::notif_rules) const RULE_ERROR_MAX_CHARS: usize = 200;
-
-/// Returns `true` for the canonical 17 Unicode Bidi override/isolate/mark and zero-width/BOM
-/// format characters that can reorder or hide glyphs inside GTK labels, a11y labels, or dialogs.
-const fn is_bidi_or_invisible_format(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted rule names, regex summaries, or backend errors for single-line GTK display.
-///
-/// - Strips the canonical 17 Bidi/zero-width/BOM format characters and remaining C0/C1 controls.
-/// - Collapses all Unicode whitespace (including `\r`, `\n`, `\t`, `\x0B`, `\x0C`, `\u{0085}`)
-///   BEFORE checking `char::is_control()` so line breaks/tabs separate tokens instead of fusing.
-/// - Bounds output inside the loop to `max_chars` Unicode scalar values, reserving trailing `'…'`
-///   on truncation and trimming any space immediately before `'…'`.
-pub(in crate::domains::notifications_keybinds::notif_rules) fn sanitize_rule_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut out_len = 0_usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-
-    for c in raw.chars() {
-        if is_bidi_or_invisible_format(c) {
-            continue;
-        }
-        if c.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if c.is_control() {
-            continue;
-        }
-        let need = usize::from(pending_space) + 1;
-        if out_len.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_len += 1;
-            pending_space = false;
-        }
-        out.push(c);
-        out_len += 1;
-    }
-
-    if truncated {
-        while out_len >= max_chars && out.pop().is_some() {
-            out_len -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-    out
-}
 
 /// Format the fallback localized title for an unnamed or control-only notification rule.
 pub(super) fn fallback_rule_title(idx: usize, loc: UiLocale) -> String {

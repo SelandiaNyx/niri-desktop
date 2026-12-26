@@ -68,72 +68,8 @@ pub(super) fn format_apply_outcome_toast(loc: UiLocale, applied: &[TerminalKind]
 /// Maximum visible Unicode scalar values kept in sanitized terminal error toasts.
 const MAX_TERMINAL_ERROR_CHARS: usize = 200;
 
-/// Returns `true` for Unicode Bidi overrides, isolates, and marks that can spoof visual order.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted backend error text in a single bounded pass: collapses whitespace (including
-/// `\r`/`\n`/`\t`) before stripping controls/Bidi markers, reserves 1 slot for `'…'`, and trims
-/// trailing spaces before `'…'`.
-pub(in crate::domains::appearance::terminal_studio) fn sanitize_terminal_error(
-    raw: &str,
-    max_chars: usize,
-) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut out_chars = 0usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-
-    for c in raw.chars() {
-        // Collapse CR/LF/TAB before is_control() because Rust marks them as control chars.
-        if c.is_whitespace() {
-            if out_chars > 0 {
-                pending_space = true;
-            }
-            continue;
-        }
-        if is_bidi_format_char(c) || c.is_control() {
-            continue;
-        }
-        let needed = 1 + usize::from(pending_space);
-        if out_chars + needed > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_chars += 1;
-            pending_space = false;
-        }
-        out.push(c);
-        out_chars += 1;
-    }
-
-    if !truncated {
-        return out;
-    }
-    let keep = max_chars.saturating_sub(1);
-    while out_chars > keep && out.pop().is_some() {
-        out_chars -= 1;
-    }
-    while out.ends_with(' ') {
-        out.pop();
-    }
-    out.push('…');
-    out
-}
+/// Re-export canonical whitespace-first Bidi/control single-line sanitizer for terminal errors.
+pub(in crate::domains::appearance::terminal_studio) use crate::domains::sanitize::sanitize_single_line as sanitize_terminal_error;
 
 /// Format localized error toast when applying terminal preferences fails.
 pub(super) fn format_apply_error_toast(loc: UiLocale, err: &str) -> String {

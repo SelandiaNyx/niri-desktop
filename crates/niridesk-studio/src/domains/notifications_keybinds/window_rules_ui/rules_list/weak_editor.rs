@@ -4,6 +4,7 @@
 use gtk4::prelude::*;
 
 use crate::domains::notifications_keybinds::window_rules_ui::composer_ui::RulesComposerUi;
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 
 #[derive(Clone)]
 pub(super) struct WeakRuleEditorHandles {
@@ -58,20 +59,6 @@ impl WeakRuleEditorHandles {
 
 /// Maximum displayed character count for backend error details shown in status labels and toasts.
 pub(super) const MAX_RULE_ERROR_DISPLAY_CHARS: usize = 200;
-
-/// Returns `true` for the canonical 17 Unicode Bidi override/isolate/mark and zero-width/BOM
-/// format characters that can reorder or hide glyphs in GTK labels, a11y labels, or dialogs.
-const fn is_bidi_or_invisible_format(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Strip control and canonical 17 Bidi/zero-width/BOM formatting chars, collapse whitespace runs,
 /// trim, and cap length for safe UI display without mutating raw regexes loaded into the Edit form.

@@ -40,6 +40,7 @@ use crate::search_jump::JumpItem;
 pub(crate) use shortcuts::tab_for_digit_shortcut;
 
 /// Build and attach the `Ctrl+K` jump overlay plus entry/window keyboard controllers.
+// Single internal call site (`window_build`); wires 14 distinct overlay/navigation/hydration handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn install_ctrl_k_jump_overlay(
     window: &libadwaita::ApplicationWindow,

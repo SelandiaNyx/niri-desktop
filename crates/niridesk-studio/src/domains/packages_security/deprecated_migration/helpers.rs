@@ -18,73 +18,7 @@ pub(super) const MAX_MAINTAINER_CHARS: usize = 96;
 pub(super) const MAX_MATCH_REASON_CHARS: usize = 180;
 pub(super) const MAX_ERROR_TOAST_CHARS: usize = 200;
 
-/// Returns `true` for Unicode Bidi/invisible format controls and BOM that can reorder or hide glyphs.
-const fn is_bidi_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted AUR/pacman metadata strictly for UI display.
-///
-/// Collapses whitespace (including `\r`, `\n`, `\t`, NBSP) into a single ASCII `' '` *before*
-/// filtering `char::is_control()` so line breaks separate tokens instead of fusing them, strips
-/// Unicode Bidi format controls and BOM, trims edges, and performs scalar-safe truncation
-/// reserving one slot for `'…'` when visible text exceeds `max_chars`.
-///
-/// **Never** pass the returned string to `pacman`, `paru`/`yay`, or AUR URL builders.
-pub(super) fn sanitize_migration_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut count = 0_usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-
-    for ch in raw.chars() {
-        // Collapse whitespace BEFORE char::is_control() so CR/LF/TAB separate adjacent tokens.
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if is_bidi_format_char(ch) || ch.is_control() {
-            continue;
-        }
-        let need = usize::from(pending_space) + 1;
-        if count.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            count += 1;
-            pending_space = false;
-        }
-        out.push(ch);
-        count += 1;
-    }
-
-    if truncated {
-        // Reserve one scalar slot for the trailing ellipsis so output never exceeds `max_chars`.
-        while count >= max_chars && out.pop().is_some() {
-            count -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-    out
-}
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_migration_display_text;
 
 /// Format sanitized installed and optional upstream AUR version strings for comparison display.
 pub(super) fn format_package_version_meta(installed: &str, aur: Option<&str>) -> String {

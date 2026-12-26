@@ -16,26 +16,14 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{FirewallBackendKind, SystemOpsError};
 
+use crate::domains::sanitize::is_bidi_or_invisible_format;
+
 /// Maximum Unicode scalar values displayed for a listening endpoint (`addr:port`).
 pub(super) const MAX_ENDPOINT_DISPLAY_CHARS: usize = 80;
 /// Maximum Unicode scalar values displayed for an owning process label.
 pub(super) const MAX_OWNER_DISPLAY_CHARS: usize = 96;
 /// Maximum Unicode scalar values displayed for a Polkit/firewall error toast.
 pub(super) const MAX_ERROR_DISPLAY_CHARS: usize = 200;
-
-/// Return `true` for Unicode Bidi overrides, isolates, directional marks, and invisible
-/// zero-width format characters that can spoof visual order in UI labels or toasts.
-const fn is_bidi_or_invisible_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Sanitize untrusted text strictly for single-line GTK display.
 ///

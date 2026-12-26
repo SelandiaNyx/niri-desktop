@@ -13,52 +13,7 @@ pub(super) const MAX_TIMER_UNIT_CHARS: usize = 128;
 pub(super) const MAX_TIMER_ERROR_CHARS: usize = 160;
 const MAX_TIMER_SCHEDULE_CHARS: usize = 96;
 
-/// Canonical 17-character set of Unicode Bidi controls, word joiner, zero-width marks, and BOM.
-const fn is_bidi_or_invisible_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted single-line timer/unit/schedule/error text for GTK labels, tooltips, and toasts.
-/// Collapses whitespace before `is_control()` so line breaks separate tokens instead of fusing them.
-pub(super) fn sanitize_timer_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let (mut len, mut pending_space, mut truncated) = (0_usize, false, false);
-    for ch in raw.chars() {
-        if ch.is_whitespace() {
-            pending_space |= !out.is_empty();
-        } else if !ch.is_control() && !is_bidi_or_invisible_format(ch) {
-            if len.saturating_add(usize::from(pending_space) + 1) > max_chars {
-                truncated = true;
-                break;
-            }
-            if std::mem::take(&mut pending_space) {
-                out.push(' ');
-                len += 1;
-            }
-            out.push(ch);
-            len += 1;
-        }
-    }
-    if truncated {
-        while len >= max_chars && out.pop().is_some() {
-            len -= 1;
-        }
-        out.truncate(out.trim_end().len());
-        out.push('…');
-    }
-    out
-}
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_timer_text;
 
 pub(super) fn format_timer_count_badge(count: usize, locale: UiLocale) -> String {
     match locale {

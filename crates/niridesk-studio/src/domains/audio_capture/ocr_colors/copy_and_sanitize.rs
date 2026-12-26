@@ -33,74 +33,8 @@ pub(super) enum PickColorErr {
     Failed(String),
 }
 
-/// Returns `true` for Unicode Bidi embedding, override, isolate, mark, and invisible format
-/// controls that bypass `char::is_control()` and could spoof display order in labels, tooltips, or
-/// toasts.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted display text for single-line GTK labels, tooltips, accessible labels, and
-/// toasts.
-///
-/// - Strips Unicode Bidi/invisible format controls (`U+061C`, `U+200B..=U+200F`,
-///   `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`).
-/// - Collapses all whitespace (including `\r`, `\n`, `\t`, and Unicode spaces) into a single ASCII
-///   space and trims leading/trailing whitespace.
-/// - Strips `\0` and all remaining C0/C1 control characters (`char::is_control`).
-/// - Caps output length at `max_chars` Unicode scalar values, ending with `'…'` when truncated.
-///   Valid `#RRGGBB` strings pass through unmodified.
-pub(super) fn sanitize_ocr_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-
-    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    // Start true so leading whitespace is suppressed without a separate trim_start pass.
-    let mut prev_space = true;
-
-    for c in raw.chars() {
-        if is_bidi_format_char(c) {
-            continue;
-        }
-        if c.is_whitespace() {
-            if !prev_space {
-                cleaned.push(' ');
-                prev_space = true;
-            }
-            continue;
-        }
-        if c.is_control() {
-            continue;
-        }
-        cleaned.push(c);
-        prev_space = false;
-    }
-
-    if cleaned.ends_with(' ') {
-        cleaned.pop();
-    }
-
-    if cleaned.chars().count() <= max_chars {
-        return cleaned;
-    }
-
-    let keep = max_chars.saturating_sub(1);
-    let mut truncated: String = cleaned.chars().take(keep).collect();
-    if truncated.ends_with(' ') {
-        truncated.pop();
-    }
-    truncated.push('…');
-    truncated
-}
+/// Re-export canonical single-line sanitizer for OCR/picker labels, tooltips, and toasts.
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_ocr_display_text;
 
 /// Format a localized color-picker error, sanitizing arbitrary failure messages to
 /// [`MAX_ERROR_CHARS`] characters.

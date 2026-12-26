@@ -22,73 +22,10 @@ pub(super) const MAX_PROCESS_CPU_PERCENT: f32 = 100_000.0;
 /// Upper sanity cap for memory counters in KiB so `kib * 1024` never wraps or saturates.
 pub(super) const MAX_PROCESS_MEM_KIB: u64 = u64::MAX / 1024;
 
-/// Returns `true` for Unicode Bidi overrides, isolates, marks, and invisible format characters
-/// that can spoof visual order or inject hidden tokens inside GTK labels or toast banners.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted error text for single-line GTK label and toast display.
-///
-/// - Collapses `\r`, `\n`, `\t`, and non-control whitespace BEFORE checking `char::is_control()`
-///   so line breaks and tabs become word separators instead of smashing tokens together.
-/// - Strips Unicode Bidi overrides/isolates/marks and remaining C0/C1 control characters.
-/// - Trims leading/trailing spaces and truncates to `max_chars` Unicode scalar values ending with
-///   `'…'`, trimming any trailing space immediately before `'…'`.
-pub(super) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-
-    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut out_len = 0_usize;
-    let mut prev_space = true;
-    let mut truncated = false;
-
-    for c in raw.chars() {
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
-            prev_space = true;
-            continue;
-        }
-        if is_bidi_format_char(c) || c.is_control() {
-            continue;
-        }
-        let need_space = prev_space && !cleaned.is_empty();
-        let need = usize::from(need_space) + 1;
-        if out_len.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if need_space {
-            cleaned.push(' ');
-            out_len += 1;
-        }
-        cleaned.push(c);
-        out_len += 1;
-        prev_space = false;
-    }
-
-    if !truncated {
-        return cleaned;
-    }
-
-    while out_len >= max_chars && cleaned.pop().is_some() {
-        out_len -= 1;
-    }
-    while cleaned.ends_with(' ') {
-        cleaned.pop();
-    }
-    cleaned.push('…');
-    cleaned
-}
+/// Re-export the canonical single-line Bidi/control sanitizer for untrusted error text in GTK
+/// labels and toasts (whitespace-first collapsing including VT/FF/NEL, canonical 17-char Bidi +
+/// control stripping, scalar-bounded `'…'` truncation trimming trailing spaces before `'…'`).
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_display_text;
 
 /// Format a localized, Bidi/control-sanitized error message for failed process refreshes.
 pub(super) fn format_refresh_error(loc: UiLocale, raw_err: &str) -> String {

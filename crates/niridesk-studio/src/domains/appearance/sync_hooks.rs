@@ -25,6 +25,7 @@ use niridesk_design::ResolvedTheme;
 use niridesk_ipc::UiLocale;
 
 use crate::domains::DomainCoordinator;
+use crate::domains::sanitize::sanitize_single_line;
 use crate::runtime::{ActiveThemeConfig, StudioRuntime};
 
 type ThemeUpdater = Rc<dyn Fn(&ActiveThemeConfig)>;
@@ -55,40 +56,6 @@ impl Drop for NotifyGuard<'_> {
     fn drop(&mut self) {
         self.flag.set(self.prev);
     }
-}
-
-/// Returns `true` for the canonical 17 Unicode Bidi, invisible-format, and BOM code points.
-const fn is_bidi_or_invisible_format(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Strip Bidi/invisible format and control chars while collapsing whitespace runs to single spaces.
-fn sanitize_theme_label(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_space = true;
-    for ch in raw.chars() {
-        if matches!(ch, '\r' | '\n' | '\t') || (!ch.is_control() && ch.is_whitespace()) {
-            prev_space = true;
-            continue;
-        }
-        if is_bidi_or_invisible_format(ch) || ch.is_control() {
-            continue;
-        }
-        if prev_space && !out.is_empty() {
-            out.push(' ');
-        }
-        out.push(ch);
-        prev_space = false;
-    }
-    out
 }
 
 /// Compute WCAG contrast compliance tier label (`AAA` >= 7.0, `AA` >= 4.5, otherwise low).
@@ -126,7 +93,7 @@ pub(in crate::domains) fn format_wcag_contrast_badge(
 
 /// Format the compact hero badge combining the active theme label and ink-on-card WCAG ratio.
 pub(super) fn compact_theme_badge_label(resolved: &ResolvedTheme, locale: UiLocale) -> String {
-    let clean = sanitize_theme_label(resolved.label(locale));
+    let clean = sanitize_single_line(resolved.label(locale), usize::MAX);
     let short = match locale {
         UiLocale::ZhCn => clean.as_str(),
         UiLocale::EnUs => clean.strip_prefix("NiriDesk ").unwrap_or(clean.as_str()),

@@ -1,7 +1,7 @@
 //! Shared constants, slot aliases, display sanitizers, state formatters, and Waydroid search filter.
 //!
 //! - **What this file owns**: `CONTAINER_LOG_TAIL_LINES`, `MAX_CONTAINER_NAME_CHARS`, callback
-//!   slot type aliases, `is_bidi_format_char`, `sanitize_single_line`, `format_short_container_id`,
+//!   slot type aliases, `sanitize_single_line`, `format_short_container_id`,
 //!   `#[cfg(test)] short_container_id`, `format_container_state_label`,
 //!   `format_live_containers_badge`, `format_waydroid_count_badge`, and `filter_waydroid_apps`.
 //! - **Explicitly does NOT touch**: Never spawns container CLI probes or constructs GTK widgets.
@@ -14,6 +14,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{ContainerState, LiveContainerInfo, WaydroidAppInfo, sanitize_terminal_text};
 
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 use crate::domains::{BadgeKind, score_search_match};
 
 pub(super) const CONTAINER_LOG_TAIL_LINES: usize = 80;
@@ -30,19 +31,6 @@ pub(super) type RefreshContainersSlot = Rc<RefCell<Option<Rc<dyn Fn(bool)>>>>;
 pub(super) type WeakRefreshContainersSlot = std::rc::Weak<RefCell<Option<Rc<dyn Fn(bool)>>>>;
 pub(super) type RenderContainersSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 pub(super) type WeakRenderContainersSlot = std::rc::Weak<RefCell<Option<Rc<dyn Fn()>>>>;
-
-/// Returns `true` for Unicode Bidi/invisible format controls and BOM that can spoof visual ordering.
-pub(super) const fn is_bidi_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Strip ANSI escapes, Bidi format controls, BOM, and C0/C1 controls for single-line UI display.
 ///
@@ -80,7 +68,7 @@ pub(super) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
             pending_space |= !out.is_empty();
             continue;
         }
-        if is_bidi_format_char(ch) || ch.is_control() {
+        if is_bidi_or_invisible_format(ch) || ch.is_control() {
             continue;
         }
         let need = usize::from(pending_space) + 1;

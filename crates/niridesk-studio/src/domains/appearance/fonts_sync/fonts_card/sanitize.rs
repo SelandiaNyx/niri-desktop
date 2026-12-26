@@ -30,70 +30,8 @@ pub(in crate::domains::appearance::fonts_sync) const MAX_DISPLAY_TEXT_CHARS: usi
 /// Character cap for icon theme comment and path metadata captions.
 pub(in crate::domains::appearance::fonts_sync) const MAX_META_TEXT_CHARS: usize = 160;
 
-/// Returns `true` for Unicode Bidi override/isolate/mark and zero-width format characters that
-/// can reorder or hide glyphs in single-line GTK labels.
-fn is_bidi_or_invisible_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted external display text with bounded allocation:
-/// 1. Collapse `\r`, `\n`, `\t`, and any Unicode whitespace into a single ASCII `' '` first.
-/// 2. Drop remaining control characters and Bidi/zero-width format characters.
-/// 3. Truncate to `max_chars` (reserving `'…'` when truncated).
-pub(in crate::domains::appearance::fonts_sync) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut out_len = 0_usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-
-    for ch in raw.chars() {
-        // Collapse whitespace BEFORE is_control() so line breaks/tabs separate tokens cleanly
-        // instead of silently fusing adjacent words.
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch.is_control() || is_bidi_or_invisible_format(ch) {
-            continue;
-        }
-        let need = usize::from(pending_space) + 1;
-        if out_len.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_len += 1;
-            pending_space = false;
-        }
-        out.push(ch);
-        out_len += 1;
-    }
-
-    if truncated {
-        while out_len >= max_chars && out.pop().is_some() {
-            out_len -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-    out
-}
+/// Re-export canonical whitespace-first Bidi/control single-line sanitizer for display text.
+pub(in crate::domains::appearance::fonts_sync) use crate::domains::sanitize::sanitize_single_line as sanitize_display_text;
 
 /// Clamp an integer font size in points strictly into [`FONT_SIZE_MIN_PT`]..=[`FONT_SIZE_MAX_PT`].
 pub(super) fn clamp_font_size_pt(size_pt: u32) -> u32 {

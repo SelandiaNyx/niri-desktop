@@ -168,17 +168,15 @@ pub(in super::super) fn build_header_row(
     }
 }
 
-/// Return `true` for the canonical 17 Unicode Bidi/BOM/ZWSP formatters, deliberately keeping
-/// `U+200D` (ZWJ) so emoji ZWJ sequences in conversation titles render intact.
+/// Return `true` for the canonical 17 Unicode Bidi/BOM/ZWSP formatters (`U+061C`,
+/// `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`), including
+/// `U+200D` (ZWJ), for workspace-canonical parity.
 #[inline]
-const fn is_bidi_or_zw_format_except_zwj(ch: char) -> bool {
+const fn is_bidi_or_zw_format(ch: char) -> bool {
     matches!(
         ch,
         '\u{061C}'
-            | '\u{200B}'
-            | '\u{200C}'
-            | '\u{200E}'
-            | '\u{200F}'
+            | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'
             | '\u{2066}'..='\u{2069}'
@@ -187,12 +185,12 @@ const fn is_bidi_or_zw_format_except_zwj(ch: char) -> bool {
 }
 
 /// Sanitize persisted/external conversation titles for single-line dropdown display, collapsing
-/// whitespace *before* stripping remaining controls and Bidi/BOM/ZWSP formatters (preserving ZWJ).
+/// whitespace *before* stripping remaining controls and the canonical 17 Bidi/BOM/ZWSP formatters.
 fn sanitize_session_title(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut pending_space = false;
     for ch in raw.chars() {
-        if is_bidi_or_zw_format_except_zwj(ch) {
+        if is_bidi_or_zw_format(ch) {
             continue;
         }
         if matches!(ch, '\r' | '\n' | '\t') || (!ch.is_control() && ch.is_whitespace()) {

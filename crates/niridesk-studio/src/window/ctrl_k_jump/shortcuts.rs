@@ -152,6 +152,7 @@ pub(super) fn install_entry_key_controller(
 
 /// Install global window shortcuts (`Ctrl+K`, `Ctrl+F`, `Ctrl+1..0`, `Alt+1..0`,
 /// `Alt+Left/Right`, `Alt+Home`, `Escape`).
+// Single internal call site (`ctrl_k_jump::mod`); wires 8 window/overlay/navigation handles for global shortcuts.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn install_window_key_controller(
     window: &libadwaita::ApplicationWindow,

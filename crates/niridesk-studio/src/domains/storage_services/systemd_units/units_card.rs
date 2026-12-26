@@ -20,6 +20,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{SystemdServiceInfo, list_systemd_services, list_systemd_unit_enablement};
 
+use crate::domains::sanitize::sanitize_error_text;
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_section_card, clear_box_children, make_pill_button,
     set_badge_state, set_pill_active, set_pointer,
@@ -31,50 +32,6 @@ use super::inspector_and_badges::format_unit_count_badge;
 use super::unit_rows::populate_systemd_rows;
 
 const MAX_ERROR_DISPLAY_CHARS: usize = 160;
-
-/// Canonical 17-character set of Unicode Bidi controls, word joiner, zero-width marks, and BOM.
-const fn is_bidi_or_invisible_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted single-line backend error text for GTK labels, tooltips, and toasts.
-/// Collapses whitespace before `is_control()` so line breaks separate tokens instead of fusing them.
-fn sanitize_error_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(MAX_ERROR_DISPLAY_CHARS.saturating_mul(4)));
-    let (mut len, mut pending_space, mut truncated) = (0_usize, false, false);
-    for ch in raw.chars() {
-        if ch.is_whitespace() {
-            pending_space |= !out.is_empty();
-        } else if !ch.is_control() && !is_bidi_or_invisible_format(ch) {
-            if len.saturating_add(usize::from(pending_space) + 1) > MAX_ERROR_DISPLAY_CHARS {
-                truncated = true;
-                break;
-            }
-            if std::mem::take(&mut pending_space) {
-                out.push(' ');
-                len += 1;
-            }
-            out.push(ch);
-            len += 1;
-        }
-    }
-    if truncated {
-        while len >= MAX_ERROR_DISPLAY_CHARS && out.pop().is_some() {
-            len -= 1;
-        }
-        out.truncate(out.trim_end().len());
-        out.push('…');
-    }
-    out
-}
 
 /// Cancel any pending debounce timer, releasing `RefMut` before calling `SourceId::remove()`.
 fn cancel_debounce_timer(seq: &Cell<u64>, timer: &RefCell<Option<glib::SourceId>>) {
@@ -250,7 +207,7 @@ pub(in crate::domains::storage_services) fn build_systemd_units_card(
                     let units = match svcs_res {
                         Ok(u) => u,
                         Err(err) => {
-                            let err_disp = sanitize_error_text(&err);
+                            let err_disp = sanitize_error_text(&err, MAX_ERROR_DISPLAY_CHARS);
                             set_badge_state(
                                 &count_done,
                                 BadgeKind::Err,
@@ -360,7 +317,7 @@ pub(in crate::domains::storage_services) fn build_systemd_units_card(
                                 && let (Some(list_init), Some(count_init)) =
                                     (list_init_w.upgrade(), count_init_w.upgrade())
                             {
-                                let err_disp = sanitize_error_text(&err);
+                                let err_disp = sanitize_error_text(&err, MAX_ERROR_DISPLAY_CHARS);
                                 set_badge_state(
                                     &count_init,
                                     BadgeKind::Err,

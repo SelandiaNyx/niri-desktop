@@ -20,6 +20,7 @@ use super::helpers::{
     clamp_scene_slider_value, format_scene_slider_value, parse_lwe_rgb_tuple,
     parse_lwe_rgb_tuple_strict, sanitize_scene_slider_bounds,
 };
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 use crate::domains::wallpapers::build_fit_slider_card;
 use crate::domains::{
     DomainCoordinator, configure_ellipsize, make_pill_button, set_pill_active, set_pointer,
@@ -30,11 +31,6 @@ pub(super) type ScenePropsRebuilder = Rc<dyn Fn(Option<(&WallpaperItem, &str)>, 
 
 const WORKSHOP_LABEL_MAX_CHARS: usize = 128;
 const WORKSHOP_TIP_MAX_CHARS: usize = 160;
-
-/// Returns `true` for the canonical 17 Unicode Bidi, zero-width, and BOM format characters.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
-}
 
 /// Collapses whitespace before stripping C0/C1 controls and the 17 Bidi/invisible format chars,
 /// bounding length to `max_chars` Unicode scalars with a trailing `'…'` (no space before `'…'`).
@@ -47,7 +43,7 @@ fn sanitize_workshop_text(raw: &str, max_chars: usize) -> String {
     for c in raw.chars() {
         if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
             if n > 0 { pending_space = true; }
-        } else if !is_bidi_format_char(c) && !c.is_control() {
+        } else if !is_bidi_or_invisible_format(c) && !c.is_control() {
             if n + 1 + usize::from(pending_space) > max_chars { truncated = true; break; }
             if pending_space { out.push(' '); n += 1; pending_space = false; }
             out.push(c);

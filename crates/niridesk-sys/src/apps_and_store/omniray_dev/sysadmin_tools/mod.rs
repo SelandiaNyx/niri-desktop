@@ -17,11 +17,13 @@
 //! - `encoding_tools`: RFC 4648 Base32 (`b32`), offline JSON validator/minifier with iterative depth cap (`json`), and canonical bidirectional Roman numeral converter (`roman`).
 //! - `math_bit_tools`: Euclidean GCD & checked `u128` LCM (`gcd`), bounded deterministic primality test & factorization (`prime`), and non-echoing Shannon entropy analyzer (`entropy`).
 //! - `web_text_tools`: Exact Unicode-scalar Levenshtein distance (`lev`), bidirectional ITU-R M.1677 Morse code (`morse`), and offline RFC 3986 URL decomposer with password redaction (`url`).
-//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, `tests_v11`, `tests_v12`, `tests_v13`, `tests_v14`, & `tests_v15`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, v11 slug/glob/IEEE-754 tools, v12 `wc`/`rot13`/`dur` tools, v13 `b32`/`json`/`roman` tools, v14 `gcd`/`prime`/`entropy` tools, and v15 `lev`/`morse`/`url` tools.
+//! - `color_net_tools`: Exact WCAG 2.1 color contrast calculator (`contrast`), equal IPv4 CIDR subnet splitter (`subnet`), and offline RFC 3492 Punycode IDN converter (`puny`).
+//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, `tests_v11`, `tests_v12`, `tests_v13`, `tests_v14`, `tests_v15`, & `tests_v16`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, v11 slug/glob/IEEE-754 tools, v12 `wc`/`rot13`/`dur` tools, v13 `b32`/`json`/`roman` tools, v14 `gcd`/`prime`/`entropy` tools, v15 `lev`/`morse`/`url` tools, and v16 `contrast`/`subnet`/`puny` tools.
 //!
 //! - **Explicitly does NOT own**: Core crypto/encoding/CIDR tools (`core_tools.rs`) or launcher UI.
 
 mod arch_vercmp;
+mod color_net_tools;
 mod cron;
 mod crypto_text_tools;
 mod data_tools;
@@ -62,8 +64,11 @@ mod tests_v13;
 mod tests_v14;
 #[cfg(test)]
 mod tests_v15;
+#[cfg(test)]
+mod tests_v16;
 
 pub(super) use arch_vercmp::eval_arch_vercmp;
+pub(super) use color_net_tools::{eval_contrast, eval_puny, eval_subnet};
 pub(super) use cron::eval_cron;
 #[cfg(test)]
 pub(super) use cron::eval_cron_at;

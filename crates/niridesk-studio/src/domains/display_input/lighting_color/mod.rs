@@ -33,6 +33,7 @@ use self::helpers::{
     KELVIN_MAX, KELVIN_MIN, clamp_brightness_pct, format_brightness_backend_badge,
     is_kelvin_preset, kelvin_presets, nearest_kelvin_preset, snap_kelvin_k,
 };
+use crate::domains::sanitize::sanitize_single_line;
 use crate::domains::{
     build_list, build_list_row, build_section_card, build_segmented, safe_icon, set_badge_state,
     set_pointer,
@@ -43,65 +44,6 @@ const DEBOUNCE_MS: u64 = 150;
 const BRIGHTNESS_IPC_TIMEOUT_MS: u64 = 800;
 const NIGHT_LIGHT_IPC_TIMEOUT_MS: u64 = 500;
 const MAX_BACKEND_LABEL_CHARS: usize = 96;
-
-/// Canonical 17-char set of Unicode Bidi overrides/isolates/marks, zero-width format chars,
-/// Word Joiner, and BOM that bypass `char::is_control()`.
-const fn is_bidi_or_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize hardware backend labels (`output_name` / `device_name`) before rendering in GTK:
-/// collapse whitespace *before* `char::is_control()`, strip the canonical 17-char Bidi/BOM/ZWSP
-/// set, and bound total Unicode scalar count with `'…'` when truncated.
-fn sanitize_backend_label(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(MAX_BACKEND_LABEL_CHARS.saturating_mul(4)));
-    let mut out_len = 0_usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-
-    for ch in raw.chars() {
-        // Collapse CR/LF/TAB and Unicode whitespace BEFORE checking `is_control()`.
-        if ch.is_whitespace() {
-            pending_space = !out.is_empty();
-            continue;
-        }
-        if is_bidi_or_format_char(ch) || ch.is_control() {
-            continue;
-        }
-        let need = usize::from(pending_space) + 1;
-        if out_len.saturating_add(need) > MAX_BACKEND_LABEL_CHARS {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_len += 1;
-            pending_space = false;
-        }
-        out.push(ch);
-        out_len += 1;
-    }
-
-    if truncated {
-        while out_len >= MAX_BACKEND_LABEL_CHARS && out.pop().is_some() {
-            out_len -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-
-    out
-}
 
 /// Cancel a pending GLib timer, dropping `RefMut` before calling `SourceId::remove()`.
 fn cancel_timer_slot(slot: &Rc<RefCell<Option<glib::SourceId>>>) {
@@ -190,7 +132,7 @@ pub(super) fn build_lighting_color_card(
     let brightness_available = !matches!(runtime.brightness.backend(), BrightnessBackend::Unavailable);
     let (badge_kind, raw_backend_text) =
         format_brightness_backend_badge(runtime.brightness.backend(), loc);
-    let backend_text = sanitize_backend_label(&raw_backend_text);
+    let backend_text = sanitize_single_line(&raw_backend_text, MAX_BACKEND_LABEL_CHARS);
     let backend_badge = gtk4::Label::new(None);
     set_badge_state(&backend_badge, badge_kind, &backend_text);
     // Tag dynamic hardware/output suffix (`output_name` / `device_name`) cleanly when present.

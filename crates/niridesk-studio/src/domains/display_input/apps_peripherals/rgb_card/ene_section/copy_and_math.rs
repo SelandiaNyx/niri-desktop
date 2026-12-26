@@ -6,8 +6,9 @@
 //!   `swatch_inner_extent`, `swatch_border_extent`, `brightness_scale_opacity`).
 //! - Pure state transitions (`is_ene_writable`, `effective_sync_mode`, `color_for_source`,
 //!   `theme_color_for_source`).
-//! - Whitespace-first bounded Unicode Bidi & control-character sanitization for single-line GTK
-//!   labels, badges, tooltips, and toast notifications.
+//! - Whitespace-first bounded Unicode Bidi & control-character sanitization (delegated to
+//!   [`crate::domains::sanitize::sanitize_single_line`]) for single-line GTK labels, badges,
+//!   tooltips, and toast notifications.
 //! - Localized copy helpers adhering to pure `tr()` single-language output.
 //!
 //! What this file does NOT own:
@@ -23,6 +24,7 @@ use niridesk_rgb::{AccessStatus, RgbColor, RgbError, RgbMode};
 use crate::domains::display_input::apps_peripherals::rgb_helpers::{
     ArgbColorSource, format_rgb_error_copy, format_rgb_mode_label, razer_udev_permission_hint,
 };
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_ene_display_text;
 
 /// Default motherboard ARGB brightness percentage on initial load and non-finite fallback.
 pub(super) const DEFAULT_ENE_BRIGHTNESS: u8 = 80;
@@ -36,79 +38,6 @@ pub(super) const ENE_TOOLTIP_MAX_CHARS: usize = 200;
 pub(super) const ENE_HEX_MAX_CHARS: usize = 16;
 /// Maximum character count (including trailing `'…'`) for error feedback/toast payloads.
 pub(super) const ENE_ERROR_MAX_CHARS: usize = 200;
-
-/// Returns `true` for Unicode Bidi overrides, isolates, marks, and invisible format characters
-/// that can spoof visual order or inject hidden tokens inside GTK labels, tooltips, or toasts.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted/external text (device paths, error strings, hex strings) strictly for
-/// single-line GTK display.
-///
-/// - Collapses `\r`, `\n`, `\t`, and non-control whitespace runs into a single ASCII space
-///   **before** filtering `is_control()`, so line-breaking controls normalize to separators rather
-///   than concatenating adjacent tokens.
-/// - Strips Unicode Bidi/invisible format controls (`U+061C`, `U+200B..=U+200F`,
-///   `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`) and remaining C0/C1 control chars.
-/// - Truncates to `max_chars` Unicode scalar values ending with `'…'`, trimming any trailing space
-///   immediately before `'…'`.
-pub(super) fn sanitize_ene_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-
-    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut out_len = 0_usize;
-    let mut prev_space = true;
-    let mut truncated = false;
-
-    for c in raw.chars() {
-        // Collapse line-breaking controls and Unicode whitespace BEFORE `is_control()` so `\r`,
-        // `\n`, and `\t` separate words cleanly instead of fusing them together.
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
-            prev_space = true;
-            continue;
-        }
-        if is_bidi_format_char(c) || c.is_control() {
-            continue;
-        }
-        let need_space = prev_space && !cleaned.is_empty();
-        let need = usize::from(need_space) + 1;
-        if out_len.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if need_space {
-            cleaned.push(' ');
-            out_len += 1;
-        }
-        cleaned.push(c);
-        out_len += 1;
-        prev_space = false;
-    }
-
-    if !truncated {
-        return cleaned;
-    }
-
-    while out_len >= max_chars && cleaned.pop().is_some() {
-        out_len -= 1;
-    }
-    while cleaned.ends_with(' ') {
-        cleaned.pop();
-    }
-    cleaned.push('…');
-    cleaned
-}
 
 /// Returns `true` only when Studio is writable and the ENE hidraw node has read-write access.
 pub(super) const fn is_ene_writable(read_only_mode: bool, access: Option<AccessStatus>) -> bool {

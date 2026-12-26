@@ -13,67 +13,11 @@ use niridesk_rgb::{
 };
 
 use crate::domains::BadgeKind;
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_rgb_display_text;
 
 pub(super) const RAZER_DPI_PRESETS: [u16; 5] = [400, 800, 1600, 3200, 6400];
 pub(super) const DEFAULT_ENE_ARGB_LEDS: u8 = 16;
 const RGB_DISPLAY_MAX_CHARS: usize = 240;
-
-/// Returns `true` for the canonical 17 Unicode Bidi, zero-width, and BOM format characters.
-const fn is_bidi_or_invisible_format(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Whitespace-first bounded Bidi/control sanitizer for RGB error/path strings rendered in GTK.
-pub(super) fn sanitize_rgb_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let (mut out_len, mut pending_space, mut truncated) = (0_usize, false, false);
-    for c in raw.chars() {
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
-            if out_len > 0 {
-                pending_space = true;
-            }
-            continue;
-        }
-        if is_bidi_or_invisible_format(c) || c.is_control() {
-            continue;
-        }
-        let need = 1 + usize::from(pending_space);
-        if out_len.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_len += 1;
-            pending_space = false;
-        }
-        out.push(c);
-        out_len += 1;
-    }
-    if !truncated {
-        return out;
-    }
-    let keep = max_chars.saturating_sub(1);
-    while out_len > keep && out.pop().is_some() {
-        out_len -= 1;
-    }
-    while out.ends_with(' ') {
-        out.pop();
-    }
-    out.push('…');
-    out
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ArgbColorSource {

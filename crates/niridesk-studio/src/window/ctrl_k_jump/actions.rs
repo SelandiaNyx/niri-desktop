@@ -100,6 +100,7 @@ pub(super) fn install_scrim_click_dismiss(widgets: &OverlayWidgets, close_jump: 
 }
 
 /// Build the closure that executes the jump action at `idx` in `current_hits`.
+// Single internal call site (`ctrl_k_jump::mod`); wires 8 overlay/navigation/hydration handles into the hit closure.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_execute_hit_fn(
     widgets: &OverlayWidgets,

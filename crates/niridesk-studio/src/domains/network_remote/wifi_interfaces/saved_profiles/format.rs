@@ -21,71 +21,7 @@ pub(super) const PROFILE_DEVICE_MAX_CHARS: usize = 48;
 /// Maximum visible Unicode scalar values for sanitized backend error messages in toasts.
 pub(super) const PROFILE_ERROR_MAX_CHARS: usize = 240;
 
-/// Returns `true` for Unicode Bidi override/isolate/mark controls and invisible zero-width format
-/// characters that bypass `char::is_control()` and can spoof visual order in GTK text surfaces.
-const fn is_bidi_or_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted NetworkManager metadata before rendering in labels, tooltips, dialogs, or
-/// toast notifications.
-///
-/// - Collapses `\r`, `\n`, `\t`, and non-control Unicode whitespace runs into a single ASCII space
-///   **before** checking `char::is_control()`, so embedded newlines/tabs separate tokens instead of
-///   gluing them together.
-/// - Strips Unicode Bidi/format controls and all remaining C0/C1 control characters.
-/// - Trims leading/trailing spaces and bounds output to `max_chars` Unicode scalar values, trimming
-///   trailing spaces before appending `'…'` on truncation.
-pub(super) fn sanitize_profile_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-
-    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    // Start true so leading whitespace is discarded without a separate trim_start pass.
-    let mut prev_space = true;
-
-    for ch in raw.chars() {
-        // Collapse CR/LF/TAB and Unicode whitespace BEFORE checking is_control(), because Rust
-        // classifies '\r', '\n', and '\t' as control characters.
-        if matches!(ch, '\r' | '\n' | '\t') || (!ch.is_control() && ch.is_whitespace()) {
-            if !prev_space {
-                cleaned.push(' ');
-                prev_space = true;
-            }
-            continue;
-        }
-        if is_bidi_or_format_char(ch) || ch.is_control() {
-            continue;
-        }
-        cleaned.push(ch);
-        prev_space = false;
-    }
-
-    while cleaned.ends_with(' ') {
-        cleaned.pop();
-    }
-
-    if cleaned.chars().count() <= max_chars {
-        return cleaned;
-    }
-
-    let keep = max_chars.saturating_sub(1);
-    let mut truncated: String = cleaned.chars().take(keep).collect();
-    while truncated.ends_with(' ') {
-        truncated.pop();
-    }
-    truncated.push('…');
-    truncated
-}
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_profile_display_text;
 
 /// Sanitize a saved profile name for display.
 ///

@@ -16,6 +16,7 @@ use niridesk_sys::{
 };
 
 use super::super::templates_helpers::{WindowRuleTemplate, round_rule_ratio};
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_composer_display_text;
 
 pub(super) const DEFAULT_OPACITY_RATIO: f64 = 0.90;
 pub(super) const DEFAULT_WIDTH_RATIO: f64 = 0.50;
@@ -232,73 +233,4 @@ pub(super) fn sanitize_ratio_for_ui(raw: f64, min: f32, max: f32) -> f32 {
         return safe_min;
     }
     round_rule_ratio(raw, safe_min, safe_max)
-}
-
-fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize status/display text by collapsing whitespace (including `\r`, `\n`, `\t`) BEFORE
-/// filtering `is_control()` and Unicode Bidi format characters, and trimming any trailing space
-/// immediately before `'…'` when truncated to `max_chars`.
-pub(super) fn sanitize_composer_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::new();
-    let mut out_len = 0_usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-
-    for ch in raw.chars() {
-        // Collapse `\r`, `\n`, `\t`, and Unicode spaces before `is_control()` so line breaks
-        // never fuse adjacent words together in single-line status copy.
-        if ch.is_whitespace() {
-            if out_len > 0 {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch.is_control() || is_bidi_format_char(ch) {
-            continue;
-        }
-        if pending_space {
-            if out_len + 1 >= max_chars {
-                truncated = true;
-                break;
-            }
-            out.push(' ');
-            out_len += 1;
-            pending_space = false;
-        }
-        if out_len >= max_chars {
-            truncated = true;
-            break;
-        }
-        out.push(ch);
-        out_len += 1;
-    }
-
-    if truncated {
-        while out_len >= max_chars {
-            if out.pop().is_some() {
-                out_len -= 1;
-            } else {
-                break;
-            }
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-    out
 }

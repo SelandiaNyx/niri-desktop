@@ -18,6 +18,7 @@ use niridesk_sys::{
     WallpaperSelectionEntry, WallpaperdFitMode,
 };
 
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 use crate::domains::{BadgeKind, set_badge_state};
 use crate::i18n_helpers::localize_wallpaper_title;
 
@@ -29,20 +30,6 @@ const OUTPUT_FIELD_MAX_CHARS: usize = 96;
 const DROPDOWN_TITLE_MAX_CHARS: usize = 160;
 
 pub(super) type DropdownChoice = (Option<String>, String, Option<WallpaperSelectionEntry>);
-
-/// Returns `true` for Unicode Bidi overrides/isolates/marks, zero-width formatters, and BOM
-/// that can spoof visual order or hide characters inside GTK labels and tooltips.
-const fn is_bidi_or_invisible_format(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Whitespace-first bounded sanitizer for untrusted hardware descriptors and wallpaper titles.
 ///

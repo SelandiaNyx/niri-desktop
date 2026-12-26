@@ -9,81 +9,14 @@
 
 use niridesk_sys::{CustomWindowRule, NiriWindow};
 
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_display_text;
+
 /// Character cap for single-line IPC/validation error details embedded in status/toast copy.
 pub(super) const STATUS_ERR_MAX_CHARS: usize = 256;
 /// Character cap for displayed live window `app_id` labels and pre-filled rule names.
 pub(super) const WINDOW_APP_ID_MAX_CHARS: usize = 128;
 /// Character cap for displayed live window titles and tooltips.
 pub(super) const WINDOW_TITLE_MAX_CHARS: usize = 256;
-
-/// Returns `true` for Unicode Bidi override, embedding, isolate, and directional mark chars.
-pub(super) fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize single-line UI display text by collapsing whitespace (including `\r`, `\n`, `\t`)
-/// *before* filtering `is_control()` and Unicode Bidi format characters, and trimming any trailing
-/// space immediately before `'…'` when truncated to `max_chars`.
-pub(super) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::new();
-    let mut out_len = 0_usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-
-    for ch in raw.chars() {
-        // Collapse line breaks and tabs before `is_control()` so adjacent tokens never fuse.
-        if ch.is_whitespace() {
-            if out_len > 0 {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch.is_control() || is_bidi_format_char(ch) {
-            continue;
-        }
-        if pending_space {
-            if out_len + 1 >= max_chars {
-                truncated = true;
-                break;
-            }
-            out.push(' ');
-            out_len += 1;
-            pending_space = false;
-        }
-        if out_len >= max_chars {
-            truncated = true;
-            break;
-        }
-        out.push(ch);
-        out_len += 1;
-    }
-
-    if truncated {
-        while out_len >= max_chars {
-            if out.pop().is_some() {
-                out_len -= 1;
-            } else {
-                break;
-            }
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-    out
-}
 
 /// Format a base status message paired with a sanitized, length-capped error detail.
 pub(super) fn format_save_error_message(base: &str, err: &str) -> String {

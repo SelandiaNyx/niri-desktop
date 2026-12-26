@@ -193,6 +193,9 @@ pub(super) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> std::io::Result
     crate::fs_safe::atomic_write_bytes_strict(&effective_target, bytes, mode, false)
 }
 
+/// Maximum single `.kdl` file size accepted when creating or restoring config snapshots.
+const MAX_SNAPSHOT_KDL_BYTES: usize = 512 * 1024;
+
 /// Transactional Niri KDL configuration snapshot manager (`recovery-snapshots/`).
 #[derive(Debug, Clone)]
 pub struct NiriSnapshotManager {
@@ -245,10 +248,12 @@ impl NiriSnapshotManager {
         for rel in &kdl_files {
             let src = self.niri_dir.join(rel);
             let dst = files_dir.join(rel);
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(&src, &dst)?;
+            // Allow symlinked `.kdl` sources (Stow/chezmoi), enforce the same 512 KiB bound as
+            // `restore_snapshot`, and write private `0o600` snapshot copies without following
+            // destination symlinks.
+            let bytes =
+                crate::fs_safe::read_bytes_bounded_strict(&src, MAX_SNAPSHOT_KDL_BYTES, false)?;
+            crate::fs_safe::atomic_write_bytes_strict(&dst, &bytes, 0o600, true)?;
         }
 
         let meta = ConfigSnapshotMeta {
@@ -320,7 +325,7 @@ impl NiriSnapshotManager {
             for rel in &rel_files {
                 let bytes = crate::fs_safe::read_bytes_bounded_strict(
                     &files_dir.join(rel),
-                    512 * 1024,
+                    MAX_SNAPSHOT_KDL_BYTES,
                     true,
                 )?;
                 let dst = niri_dir.join(rel);

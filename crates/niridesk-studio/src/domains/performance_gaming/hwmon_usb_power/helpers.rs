@@ -19,7 +19,7 @@ use niridesk_sys::{
     SystemOpsError, UsbPeripheralInfo, probe_power_hardware_status, probe_usb_peripherals,
 };
 
-use crate::domains::BadgeKind;
+use crate::domains::{BadgeKind, sanitize::sanitize_error_text};
 
 pub(super) type RefreshSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 pub(super) type RefreshWeakSlot = Weak<RefCell<Option<Rc<dyn Fn()>>>>;
@@ -112,72 +112,6 @@ pub(super) fn probe_usb_power_snapshot() -> UsbPowerSnapshot {
 /// Maximum characters preserved from an untrusted Polkit error payload in toast/tooltip copy.
 const MAX_POLKIT_ERR_CHARS: usize = 200;
 
-/// Returns `true` for the canonical 17 Unicode Bidi override/isolate/mark, zero-width, word
-/// joiner, and BOM format characters that can reorder or conceal glyphs in single-line UI text.
-const fn is_bidi_or_invisible_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Whitespace-first, in-loop bounded canonical 17-char Bidi/control sanitizer for error text:
-/// 1. Collapse `\r`, `\n`, `\t`, and Unicode whitespace into single ASCII `' '` *before*
-///    `char::is_control()` so line breaks and tabs never fuse adjacent tokens.
-/// 2. Strip remaining control characters and the canonical 17 Bidi/BOM/ZWSP format characters.
-/// 3. Bound output length inside the loop to `max_chars` (reserving `'…'` on truncation).
-fn sanitize_polkit_err_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut out_len = 0_usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-
-    for ch in raw.chars() {
-        // Collapse whitespace (including \r, \n, \t, NBSP) BEFORE is_control() so line breaks
-        // separate tokens cleanly instead of fusing them together.
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch.is_control() || is_bidi_or_invisible_format(ch) {
-            continue;
-        }
-        let need = usize::from(pending_space) + 1;
-        if out_len.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_len += 1;
-            pending_space = false;
-        }
-        out.push(ch);
-        out_len += 1;
-    }
-
-    if truncated {
-        while out_len >= max_chars && out.pop().is_some() {
-            out_len -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-    out
-}
-
 pub(in crate::domains::performance_gaming) fn format_polkit_err(
     err: &SystemOpsError,
     cancel_zh: &'static str,
@@ -189,7 +123,7 @@ pub(in crate::domains::performance_gaming) fn format_polkit_err(
     match err {
         SystemOpsError::PermissionDenied(_) => tr(loc, cancel_zh, cancel_en).to_string(),
         other => {
-            let detail = sanitize_polkit_err_text(&other.to_string(), MAX_POLKIT_ERR_CHARS);
+            let detail = sanitize_error_text(&other.to_string(), MAX_POLKIT_ERR_CHARS);
             let prefix = tr(loc, fail_zh, fail_en);
             if detail.is_empty() {
                 prefix.to_string()

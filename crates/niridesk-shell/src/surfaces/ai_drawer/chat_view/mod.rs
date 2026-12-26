@@ -197,8 +197,8 @@ impl AiChatView {
             let stick = is_near_bottom(&scroller);
             let reasoning = reasoning_ref.borrow().clone();
             let content = content_ref.borrow().clone();
-            let think_clean = sanitize_multiline_display(reasoning.trim(), true);
-            let content_clean = sanitize_multiline_display(&content, true);
+            let think_clean = sanitize_multiline_display(reasoning.trim());
+            let content_clean = sanitize_multiline_display(&content);
 
             let exp_opt = live_exp_ref
                 .borrow()

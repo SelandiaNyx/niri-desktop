@@ -11,6 +11,8 @@
 
 use niridesk_ipc::UiLocale;
 
+use crate::domains::sanitize::is_bidi_or_invisible_format;
+
 /// Maximum displayed character count (including trailing `'…'`) for a Wi-Fi SSID badge.
 pub(super) const WIFI_SSID_MAX_CHARS: usize = 64;
 /// Maximum displayed character count (including trailing `'…'`) for a wireless peripheral name.
@@ -18,23 +20,11 @@ pub(super) const WIRELESS_NAME_MAX_CHARS: usize = 64;
 /// Maximum displayed character count (including trailing `'…'`) for error payloads in toasts.
 pub(super) const TOAST_ERROR_MAX_CHARS: usize = 200;
 
-/// Returns `true` for Unicode Bidi overrides/isolates/marks, zero-width formatters
-/// (`ZWSP`/`ZWNJ`/`ZWJ`/`WJ`), and BOM (`U+FEFF`) that can spoof visual order or hide
-/// invisible characters inside GTK labels, badges, tooltips, or toast notifications.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Sanitize untrusted external text (Wi-Fi SSIDs, peripheral names, IPC/I/O errors) for display
 /// inside single-line GTK labels, badges, or toast notifications.
+///
+/// Kept local (delegating only the 17-char Bidi predicate) because non-`\r`/`\n`/`\t` control
+/// whitespace such as `\u{0085}` is intentionally dropped rather than collapsed to `' '`.
 ///
 /// - Collapses `\r`, `\n`, `\t`, and non-control whitespace runs into a single ASCII space
 ///   **before** filtering `is_control()`, trimming leading and trailing spaces.
@@ -60,7 +50,7 @@ pub(super) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
             }
             continue;
         }
-        if is_bidi_format_char(c) || c.is_control() {
+        if is_bidi_or_invisible_format(c) || c.is_control() {
             continue;
         }
         cleaned.push(c);

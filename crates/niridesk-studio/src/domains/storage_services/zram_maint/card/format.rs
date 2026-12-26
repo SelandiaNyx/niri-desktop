@@ -22,69 +22,7 @@ pub(super) const MAX_ZRAM_FIELD_CHARS: usize = 64;
 /// Maximum Unicode scalar values shown for probe error messages in labels and toasts.
 pub(super) const MAX_ERROR_DISPLAY_CHARS: usize = 160;
 
-/// Detect Unicode Bidi overrides/isolates, directional marks, and invisible zero-width chars.
-const fn is_bidi_or_invisible_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut chars = text.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_none() {
-        return prefix;
-    }
-    if max_chars == 1 {
-        return "…".to_string();
-    }
-    let mut out: String = prefix.chars().take(max_chars - 1).collect();
-    while out.ends_with(' ') {
-        out.pop();
-    }
-    out.push('…');
-    out
-}
-
-/// Sanitize untrusted single-line backend text for safe display in GTK labels and toasts.
-///
-/// Whitespace collapsing intentionally runs *before* `is_control()` so `\t`, `\r`, and `\n`
-/// become single word-separating spaces instead of gluing adjacent tokens together.
-pub(super) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut pending_space = false;
-
-    for ch in raw.chars() {
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch.is_control() || is_bidi_or_invisible_format(ch) {
-            continue;
-        }
-        if pending_space {
-            out.push(' ');
-            pending_space = false;
-        }
-        out.push(ch);
-    }
-
-    truncate_chars(&out, max_chars)
-}
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_display_text;
 
 /// Compute the header ZRAM badge severity and single-language label.
 pub(super) fn format_zram_badge(

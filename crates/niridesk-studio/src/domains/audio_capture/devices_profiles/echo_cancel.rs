@@ -24,7 +24,7 @@ use niridesk_sys::{
 use super::super::{AudioDomainShared, build_icon_pill, set_switch_pointer};
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_disclosure, build_list, build_list_row, build_section_card,
-    make_pill_button, set_badge_state, set_pointer,
+    make_pill_button, sanitize::is_bidi_or_invisible_format, set_badge_state, set_pointer,
 };
 use crate::runtime::StudioRuntime;
 
@@ -44,13 +44,7 @@ pub(super) fn sanitize_canonical_text(raw: &str, max_chars: usize) -> String {
             prev_ws = true;
             continue;
         }
-        if c.is_control()
-            || matches!(
-                c,
-                '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-                    | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
-            )
-        {
+        if c.is_control() || is_bidi_or_invisible_format(c) {
             continue;
         }
         let sp = prev_ws && !out.is_empty();

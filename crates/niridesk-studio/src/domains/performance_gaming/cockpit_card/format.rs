@@ -17,74 +17,10 @@ use crate::i18n_helpers::format_bytes_compact;
 /// Maximum displayed Unicode scalar count (including trailing `'…'`) for a GPU model label.
 pub(super) const GPU_NAME_MAX_CHARS: usize = 64;
 
-/// Returns `true` for Unicode Bidi overrides, isolates, and marks that can spoof visual order
-/// inside GTK labels or badges.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize an untrusted GPU model name from DRM/PCI/sysfs for single-line GTK label display.
-///
-/// - Collapses `\r`, `\n`, `\t`, and non-control whitespace runs into a single ASCII space
-///   **before** filtering `is_control()`, trimming leading and trailing spaces.
-/// - Strips Unicode Bidi/invisible format controls (`U+061C`, `U+200B..=U+200F`,
-///   `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`) and remaining C0/C1 control chars.
-/// - Truncates to `max_chars` Unicode scalar values ending with `'…'`, trimming any trailing
-///   space immediately before `'…'`.
-pub(super) fn sanitize_gpu_model_name(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-
-    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut out_len = 0_usize;
-    let mut prev_space = true;
-    let mut truncated = false;
-
-    for c in raw.chars() {
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
-            prev_space = true;
-            continue;
-        }
-        if is_bidi_format_char(c) || c.is_control() {
-            continue;
-        }
-        let need_space = prev_space && !cleaned.is_empty();
-        let need = usize::from(need_space) + 1;
-        if out_len.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if need_space {
-            cleaned.push(' ');
-            out_len += 1;
-        }
-        cleaned.push(c);
-        out_len += 1;
-        prev_space = false;
-    }
-
-    if !truncated {
-        return cleaned;
-    }
-
-    while out_len >= max_chars && cleaned.pop().is_some() {
-        out_len -= 1;
-    }
-    while cleaned.ends_with(' ') {
-        cleaned.pop();
-    }
-    cleaned.push('…');
-    cleaned
-}
+/// Re-export the canonical single-line Bidi/control sanitizer for untrusted GPU model names from
+/// DRM/PCI/sysfs (whitespace-first collapsing including VT/FF/NEL, canonical 17-char Bidi +
+/// control stripping, scalar-bounded `'…'` truncation trimming trailing spaces before `'…'`).
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_gpu_model_name;
 
 /// Clamp a utilization percentage to `[0.0, 100.0]`, mapping `NaN` and infinities to `0.0`.
 ///

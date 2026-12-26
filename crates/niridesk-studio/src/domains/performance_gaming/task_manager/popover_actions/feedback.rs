@@ -66,71 +66,8 @@ impl ActionEnv {
     }
 }
 
-/// Returns `true` for Unicode Bidi overrides, isolates, marks, and invisible format characters
-/// that could spoof visual order or inject hidden tokens inside GTK dialogs, labels, or toasts.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted display text for single-line GTK labels, dialogs, and toast banners.
-///
-/// Collapses `\r`, `\n`, `\t`, and non-control whitespace BEFORE checking `char::is_control()`
-/// so line breaks and tabs stay word separators, strips Unicode Bidi format characters and
-/// remaining control characters, trims edges, and truncates to `max_chars` ending with `'…'`.
-pub(super) fn sanitize_action_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-
-    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut out_len = 0_usize;
-    let mut prev_space = true;
-    let mut truncated = false;
-
-    for c in raw.chars() {
-        if c.is_whitespace() {
-            prev_space = true;
-            continue;
-        }
-        if is_bidi_format_char(c) || c.is_control() {
-            continue;
-        }
-        let need_space = prev_space && !cleaned.is_empty();
-        let need = usize::from(need_space) + 1;
-        if out_len.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if need_space {
-            cleaned.push(' ');
-            out_len += 1;
-        }
-        cleaned.push(c);
-        out_len += 1;
-        prev_space = false;
-    }
-
-    if !truncated {
-        return cleaned;
-    }
-
-    while out_len >= max_chars && cleaned.pop().is_some() {
-        out_len -= 1;
-    }
-    while cleaned.ends_with(' ') {
-        cleaned.pop();
-    }
-    cleaned.push('…');
-    cleaned
-}
+/// Re-export the canonical single-line Bidi/control sanitizer for GTK labels, dialogs, and toasts.
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_action_text;
 
 /// Sanitize a process display name for confirmation headings, falling back to `PID <pid>` when
 /// stripping control/Bidi characters leaves nothing visible.

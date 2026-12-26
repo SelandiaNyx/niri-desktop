@@ -15,70 +15,7 @@ pub(super) const MAX_DISPLAY_PATH_CHARS: usize = 256;
 /// Upper bound on displayed UDisks2 error messages.
 pub(in crate::domains::storage_services) const MAX_ERROR_DISPLAY_CHARS: usize = 160;
 
-/// Canonical 17-character set of Unicode Bidi controls, word joiner, zero-width marks, and BOM.
-const fn is_bidi_or_invisible_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted single-line device, mountpoint, label, or error text for GTK display.
-///
-/// Collapses whitespace (including `\r`, `\n`, `\t`, NBSP) *before* `char::is_control()` so line
-/// breaks separate tokens cleanly instead of fusing adjacent text into a spoofed identifier.
-pub(in crate::domains::storage_services) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut out_len = 0_usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-
-    for ch in raw.chars() {
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch.is_control() || is_bidi_or_invisible_format(ch) {
-            continue;
-        }
-        let need = usize::from(pending_space) + 1;
-        if out_len.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_len += 1;
-            pending_space = false;
-        }
-        out.push(ch);
-        out_len += 1;
-    }
-
-    if truncated {
-        if max_chars == 1 {
-            return "…".to_string();
-        }
-        while out_len >= max_chars && out.pop().is_some() {
-            out_len -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-    out
-}
+pub(in crate::domains::storage_services) use crate::domains::sanitize::sanitize_single_line as sanitize_display_text;
 
 /// Clamp a raw usage percentage into `[0.0, 100.0]`, mapping `NaN`/`±inf` and `-0.0` to `0.0`.
 pub(super) fn sanitize_usage_percent(raw: f32) -> f32 {

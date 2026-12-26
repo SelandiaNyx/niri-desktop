@@ -11,6 +11,7 @@
 
 use niridesk_ipc::UiLocale;
 
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 use crate::i18n_helpers::localize_audio_device_name;
 
 /// Standard upper bound for master output volume when 150% over-amplification is disabled.
@@ -45,21 +46,6 @@ pub(super) fn clamp_level_percent(raw: f64, max_percent: u16) -> u16 {
     raw.round().clamp(0.0, f64::from(max_percent)) as u16
 }
 
-/// Returns `true` for Unicode Bidi overrides, isolates, marks, and invisible format controls that
-/// bypass `char::is_control()` and can spoof visual text ordering inside GTK labels, tooltips, or
-/// accessible names.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Sanitize untrusted PipeWire/BlueZ/USB display text for single-line GTK labels and tooltips.
 ///
 /// - Collapses `\r`, `\n`, `\t`, and non-control whitespace runs to a single ASCII space
@@ -84,7 +70,7 @@ pub(super) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
             prev_space = true;
             continue;
         }
-        if is_bidi_format_char(c) || c.is_control() {
+        if is_bidi_or_invisible_format(c) || c.is_control() {
             continue;
         }
         let need_space = prev_space && !cleaned.is_empty();

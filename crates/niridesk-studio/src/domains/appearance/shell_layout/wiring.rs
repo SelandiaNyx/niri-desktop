@@ -27,24 +27,12 @@ use super::helpers::{
     niri_anim_error_message, niri_anim_result_message, resolve_frosted_opacity_override,
 };
 use super::layout_rows::{EffectsControls, LayoutControls};
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 use crate::domains::{BadgeKind, DomainCoordinator, set_badge_state};
 use crate::runtime::StudioRuntime;
 
 /// Maximum normalized diagnostic error characters displayed in the inline status label.
 const MAX_ERROR_DISPLAY_CHARS: usize = 240;
-
-/// Returns `true` for the canonical 17 Unicode Bidi, invisible format, ZWSP, and BOM chars.
-const fn is_bidi_or_invisible_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Whitespace-first Bidi/control sanitization for inline error text rendered in `status_lbl`.
 fn sanitize_error_display(raw: &str) -> String {

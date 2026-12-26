@@ -16,6 +16,7 @@ use std::path::Path;
 use gtk4::prelude::*;
 use niridesk_sys::fs_safe::read_string_bounded_strict;
 
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 use crate::domains::set_pointer;
 
 const PROC_SWAPS_PATH: &str = "/proc/swaps";
@@ -35,19 +36,6 @@ pub(super) const ZRAM_ALGO_PRESETS: &[(&str, &str, &str)] = &[
     ("lz4", "极速低延迟", "Low latency"),
     ("lzo-rle", "轻量低开销", "Low overhead"),
 ];
-
-/// Return `true` for Unicode Bidi override/isolate marks and invisible zero-width format chars.
-fn is_bidi_or_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Strictly accept only canonical `/dev/zram[0-9]+` tokens (1..=10 ASCII digits).
 fn is_valid_zram_device_token(token: &str) -> bool {
@@ -71,7 +59,7 @@ pub(super) fn detect_active_zram_devices_from_swaps(raw: &str) -> Vec<String> {
         .filter_map(|line| {
             if line
                 .chars()
-                .any(|c| (c.is_control() && c != '\t') || is_bidi_or_format_char(c))
+                .any(|c| (c.is_control() && c != '\t') || is_bidi_or_invisible_format(c))
             {
                 return None;
             }

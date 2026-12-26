@@ -13,6 +13,8 @@
 
 use niridesk_ipc::UiLocale;
 
+use crate::domains::sanitize::is_bidi_or_invisible_format;
+
 /// Maximum displayed character count (including trailing `'…'`) per `.pacnew`/`.pacsave` path.
 pub(super) const PACNEW_PATH_MAX_CHARS: usize = 96;
 /// Maximum displayed character count (including trailing `'…'`) per wireless peripheral name.
@@ -20,23 +22,11 @@ pub(super) const WIRELESS_NAME_MAX_CHARS: usize = 64;
 /// Maximum displayed character count (including trailing `'…'`) for toast error payloads.
 pub(super) const TOAST_ERROR_MAX_CHARS: usize = 200;
 
-/// Returns `true` for Unicode Bidi overrides/isolates/marks, zero-width formatters
-/// (`ZWSP`/`ZWNJ`/`ZWJ`/`WJ`), and BOM (`U+FEFF`) that can spoof visual order or hide
-/// invisible characters inside GTK labels, tooltips, or toast notifications.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Sanitize untrusted external text (paths, device descriptors, OS/Polkit stderr) for safe
 /// single-line display inside GTK labels, tooltips, or toast notifications.
+///
+/// Kept local (delegating only the 17-char Bidi predicate) because non-`\r`/`\n`/`\t` control
+/// whitespace such as `\u{0085}` is intentionally dropped rather than collapsed to `' '`.
 ///
 /// - Collapses `\r`, `\n`, `\t`, and non-control Unicode whitespace runs into a single ASCII
 ///   space **before** filtering `is_control()`, trimming leading and trailing spaces.
@@ -60,7 +50,7 @@ pub(super) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
             prev_space = true;
             continue;
         }
-        if is_bidi_format_char(c) || c.is_control() {
+        if is_bidi_or_invisible_format(c) || c.is_control() {
             continue;
         }
         let need_space = prev_space && !cleaned.is_empty();
@@ -161,7 +151,7 @@ mod tests {
             '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
             '\u{2068}', '\u{2069}', '\u{FEFF}',
         ] {
-            assert!(is_bidi_format_char(ch));
+            assert!(is_bidi_or_invisible_format(ch));
         }
     }
 

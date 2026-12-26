@@ -22,8 +22,8 @@ use niridesk_sys::{
 };
 
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_list, build_list_row, build_section_card, set_badge_state,
-    set_pointer,
+    BadgeKind, DomainCoordinator, build_list, build_list_row, build_section_card,
+    sanitize::sanitize_single_line, set_badge_state, set_pointer,
 };
 use crate::runtime::StudioRuntime;
 
@@ -31,61 +31,6 @@ use crate::runtime::StudioRuntime;
 const MAX_OUTPUT_NAME_CHARS: usize = 64;
 /// Max visible Unicode scalar values for sanitized compositor error toast bodies.
 const MAX_CAST_ERROR_CHARS: usize = 200;
-
-/// Canonical 17-char set of Unicode Bidi overrides/isolates/marks, ZWSP/ZWNJ/ZWJ, WJ, and BOM.
-const fn is_bidi_or_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Whitespace-first bounded sanitization for untrusted compositor output names shown in labels.
-fn sanitize_cast_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut out_len = 0_usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-    for ch in raw.chars() {
-        if ch.is_whitespace() {
-            pending_space = !out.is_empty();
-            continue;
-        }
-        if ch.is_control() || is_bidi_or_format_char(ch) {
-            continue;
-        }
-        let need = usize::from(pending_space) + 1;
-        if out_len.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_len += 1;
-            pending_space = false;
-        }
-        out.push(ch);
-        out_len += 1;
-    }
-    if truncated {
-        while out_len >= max_chars && out.pop().is_some() {
-            out_len -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-    out
-}
 
 /// Format a compositor cast-action error as a sanitized single-language toast message.
 fn format_cast_error(err: &NiriError, loc: UiLocale) -> String {
@@ -100,7 +45,7 @@ fn format_cast_error(err: &NiriError, loc: UiLocale) -> String {
         }
         other => other.to_string(),
     };
-    let cleaned = sanitize_cast_display_text(&raw, MAX_CAST_ERROR_CHARS);
+    let cleaned = sanitize_single_line(&raw, MAX_CAST_ERROR_CHARS);
     let body = if cleaned.is_empty() {
         tr(loc, "未知错误", "unknown error").to_string()
     } else {
@@ -249,7 +194,7 @@ pub(super) fn build_screencast_control_card(
                                 ),
                                 NiriCastTarget::Output { ref name } => {
                                     let safe_name =
-                                        sanitize_cast_display_text(name, MAX_OUTPUT_NAME_CHARS);
+                                        sanitize_single_line(name, MAX_OUTPUT_NAME_CHARS);
                                     let txt = match loc {
                                         UiLocale::ZhCn => format!("显示器 {safe_name}"),
                                         UiLocale::EnUs => format!("Monitor {safe_name}"),
