@@ -10,11 +10,12 @@
 //!       IPv4 netmask <-> CIDR, frequency <-> period, radix/base converter, Arch `vercmp`,
 //!       exit status lookup, systemd `OnCalendar=` next-fire calculator, MIME/ASCII/SemVer
 //!       reference tools, MAC/EUI-64, offline JWT, & HTML entity tools, IP/bitfield/hex tools,
-//!       IP/bitfield/hex tools, SHA-512, IEEE CRC-32, & identifier case converter tools,
-//!       URL slug, iterative glob matcher, & IEEE-754 `f32` inspector tools, UTF-8/UTF-16
-//!       text metrics (`wc`), ASCII ROT13 cipher (`rot13`), & bidirectional duration converter (`dur`),
-//!       and RFC 4648 Base32 (`b32`), offline JSON validator/minifier (`json`), & canonical Roman
-//!       numeral converter (`roman`).
+//!       SHA-512, IEEE CRC-32, & identifier case converter tools, URL slug, iterative glob matcher,
+//!       & IEEE-754 `f32` inspector tools, UTF-8/UTF-16 text metrics (`wc`), ASCII ROT13 cipher
+//!       (`rot13`), & bidirectional duration converter (`dur`), RFC 4648 Base32 (`b32`), offline
+//!       JSON validator/minifier (`json`), & canonical Roman numeral converter (`roman`), and
+//!       Euclidean GCD/LCM (`gcd`), deterministic primality/factorization (`prime`), & Shannon
+//!       entropy analyzer (`entropy`).
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
@@ -25,7 +26,7 @@
 //!     `"ppi"`, `"dpi"`, `"mask"`, `"netmask"`, `"freq"`, `"period"`, `"base"`, `"radix"`,
 //!     `"mime"`, `"ascii"`, `"semver"`, `"mac"`, `"jwt"`, `"html"`, `"ip"`, `"bits"`, `"hex"`,
 //!     `"sha512"`, `"crc32"`, `"case"`, `"slug"`, `"glob"`, `"ieee"`, `"wc"`, `"rot13"`, `"dur"`,
-//!     `"b32"`, `"json"`, `"roman"`)
+//!     `"b32"`, `"json"`, `"roman"`, `"gcd"`, `"prime"`, `"entropy"`)
 //!     never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
@@ -99,6 +100,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "b32" => return sysadmin_tools::eval_b32(arg),
             "json" => return sysadmin_tools::eval_json(arg.trim()),
             "roman" => return sysadmin_tools::eval_roman(arg.trim()),
+            "gcd" => return sysadmin_tools::eval_gcd(arg.trim()),
+            "prime" => return sysadmin_tools::eval_prime(arg.trim()),
+            "entropy" => return sysadmin_tools::eval_entropy(arg),
             _ => {}
         }
     }

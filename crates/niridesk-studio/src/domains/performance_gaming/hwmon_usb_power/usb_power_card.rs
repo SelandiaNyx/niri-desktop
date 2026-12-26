@@ -230,8 +230,8 @@ pub fn build_usb_power_card(runtime: &StudioRuntime, coord: &DomainCoordinator) 
     let apply_snapshot: Rc<dyn Fn(&UsbPowerSnapshot)> = {
         let usb_c = Rc::clone(&usb_ctx);
         let bat_c = Rc::clone(&bat_ctx);
-        let pk_w = pk_dd.clone();
-        let lid_w = lid_dd.clone();
+        let pk_w = pk_dd.downgrade();
+        let lid_w = lid_dd.downgrade();
         let sync_logind_r = Rc::clone(&should_sync_logind);
 
         Rc::new(move |snap: &UsbPowerSnapshot| {
@@ -241,33 +241,38 @@ pub fn build_usb_power_card(runtime: &StudioRuntime, coord: &DomainCoordinator) 
             // Sync `logind` Dropdowns only on initial load or after an explicit save so unrelated
             // USB/battery refreshes do not clobber unsaved selections.
             if sync_logind_r.replace(false) {
-                if let Some(idx) = PowerKeyAction::ALL
-                    .iter()
-                    .position(|a| *a == snap.power_hw.handle_power_key)
+                if let Some(pk) = pk_w.upgrade()
+                    && let Some(idx) = PowerKeyAction::ALL
+                        .iter()
+                        .position(|a| *a == snap.power_hw.handle_power_key)
                 {
-                    pk_w.set_selected(idx as u32);
+                    pk.set_selected(idx as u32);
                 }
-                if let Some(idx) = PowerKeyAction::ALL
-                    .iter()
-                    .position(|a| *a == snap.power_hw.handle_lid_switch)
+                if let Some(lid) = lid_w.upgrade()
+                    && let Some(idx) = PowerKeyAction::ALL
+                        .iter()
+                        .position(|a| *a == snap.power_hw.handle_lid_switch)
                 {
-                    lid_w.set_selected(idx as u32);
+                    lid.set_selected(idx as u32);
                 }
             }
         })
     };
 
+    // Weak button/badge refs break `refresh_btn -> clicked -> run_refresh -> refresh_btn`.
     let run_refresh: Rc<dyn Fn()> = {
         let rt_r = runtime.clone();
         let coord_r = coord.clone();
         let apply_fn = Rc::clone(&apply_snapshot);
-        let btn_r = refresh_btn.clone();
-        let usb_cb_r = usb_count_badge;
+        let btn_w = refresh_btn.downgrade();
+        let usb_cb_w = usb_count_badge.downgrade();
         Rc::new(move || {
-            btn_r.set_sensitive(false);
+            if let Some(btn) = btn_w.upgrade() {
+                btn.set_sensitive(false);
+            }
             let apply_done = Rc::clone(&apply_fn);
-            let btn_fin = btn_r.clone();
-            let usb_cb_fin = usb_cb_r.clone();
+            let btn_fin = btn_w.clone();
+            let usb_cb_fin = usb_cb_w.clone();
             let coord_fin = coord_r.clone();
             coord_r.spawn_scoped(
                 &rt_r,
@@ -277,15 +282,19 @@ pub fn build_usb_power_card(runtime: &StudioRuntime, coord: &DomainCoordinator) 
                         .map_err(|e| e.to_string())
                 },
                 move |res| {
-                    btn_fin.set_sensitive(true);
+                    if let Some(btn) = btn_fin.upgrade() {
+                        btn.set_sensitive(true);
+                    }
                     match res {
                         Ok(ref snap) => apply_done(snap),
                         Err(err) => {
-                            set_badge_state(
-                                &usb_cb_fin,
-                                BadgeKind::Err,
-                                tr(loc, "探测失败", "Probe Failed"),
-                            );
+                            if let Some(cb) = usb_cb_fin.upgrade() {
+                                set_badge_state(
+                                    &cb,
+                                    BadgeKind::Err,
+                                    tr(loc, "探测失败", "Probe Failed"),
+                                );
+                            }
                             coord_fin.toast(&match loc {
                                 UiLocale::ZhCn => format!("刷新 USB 与电源状态失败：{err}"),
                                 UiLocale::EnUs => {
@@ -302,7 +311,9 @@ pub fn build_usb_power_card(runtime: &StudioRuntime, coord: &DomainCoordinator) 
     {
         let slot_clear = Rc::clone(&refresh_slot);
         card.connect_destroy(move |_| {
-            *slot_clear.borrow_mut() = None;
+            if let Ok(mut s) = slot_clear.try_borrow_mut() {
+                *s = None;
+            }
         });
     }
 

@@ -9,10 +9,12 @@ fi
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+# shellcheck disable=SC2034 # used by sourced tools/lib/control-*.sh
 data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
 state_home="${XDG_STATE_HOME:-$HOME/.local/state}"
 bin_home="${XDG_BIN_HOME:-$HOME/.local/bin}"
 state_dir="${state_home}/niridesk"
+# shellcheck disable=SC2034 # used by sourced tools/lib/control-*.sh
 originals_manifest="${state_dir}/deployment-originals.tsv"
 
 
@@ -112,9 +114,6 @@ choose_action_interactive() {
         esac
     done
 }
-
-# Literal substring replacement immune to Bash 5.2+/5.3 `patsub_replacement` (`&` expansion)
-# and sed/awk escape pitfalls. Handles spaces, `'`, `&`, `\`, `%`, and `$` verbatim.
 
 control_main() {
     action=""

@@ -31,7 +31,9 @@ use grouping::format_hero_badge;
 use partitions_view::{populate_mounts_section, populate_thermals_bar};
 use removable_view::{RemovableActionCtx, populate_removable_section};
 
-pub(in crate::domains::storage_services) use grouping::count_unique_filesystems;
+pub(in crate::domains::storage_services) use grouping::{
+    MAX_ERROR_DISPLAY_CHARS, count_unique_filesystems, sanitize_display_text,
+};
 
 /// Build `"storage-mounts"` (mounted partitions, NVMe thermals, UDisks2 removable drives).
 pub(in crate::domains::storage_services) fn build_mounts_card(

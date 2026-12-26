@@ -40,6 +40,7 @@ pub(super) const MAX_HINT_KEY_BYTES: usize = 128;
 // Queue backpressure & RPC reply bounds (preserves `UnboundedSender` API while bounding in-flight work).
 pub(super) const MAX_IN_FLIGHT_COMMANDS: usize = 128;
 pub(super) const COMMAND_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const SESSION_BUS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 // Freedesktop `expire_timeout` bounds matching `daemon::domain_pipelines::ingestion`.
 pub(super) const MIN_EXPIRE_TIMEOUT_MS: i32 = 1_500;

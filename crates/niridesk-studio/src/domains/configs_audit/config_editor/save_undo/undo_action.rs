@@ -17,10 +17,10 @@ use super::super::super::ConfigsAuditHooks;
 use super::super::editor_ui::EditorUi;
 use super::super::file_loader::LoaderHandles;
 use super::super::helpers::{
-    LiveReloadOutcome, UndoErrorKind, can_edit_editor_buffer, can_save_editor_buffer,
-    can_undo_editor_buffer, can_validate_editor_buffer, classify_undo_error,
-    format_backup_count_badge, format_undo_success_message, should_apply_async_editor_result,
-    try_live_reload,
+    EDITOR_ERROR_MAX_CHARS, LiveReloadOutcome, UndoErrorKind, can_edit_editor_buffer,
+    can_save_editor_buffer, can_undo_editor_buffer, can_validate_editor_buffer,
+    classify_undo_error, format_backup_count_badge, format_undo_success_message,
+    sanitize_editor_display_text, should_apply_async_editor_result, try_live_reload,
 };
 use super::{ConfigMutationTargets, WeakEditorWidgets};
 use crate::domains::{BadgeKind, DomainCoordinator, confirm_destructive, set_badge_state};
@@ -256,12 +256,14 @@ pub(super) fn wire_undo_button(
                             if let Some(sc) = w_done.diff_scroll.upgrade() {
                                 sc.set_visible(true);
                             }
+                            let safe_detail =
+                                sanitize_editor_display_text(&detail, EDITOR_ERROR_MAX_CHARS);
                             let msg = match loc {
                                 UiLocale::ZhCn => format!(
-                                    "已恢复备份，但重新读取文件失败，已锁定编辑：{detail}"
+                                    "已恢复备份，但重新读取文件失败，已锁定编辑：{safe_detail}"
                                 ),
                                 UiLocale::EnUs => format!(
-                                    "Backup restored, but re-reading file failed; editor locked: {detail}"
+                                    "Backup restored, but re-reading file failed; editor locked: {safe_detail}"
                                 ),
                             };
                             if let Some(lbl) = w_done.editor_status_lbl.upgrade() {
@@ -316,12 +318,16 @@ pub(super) fn wire_undo_button(
                                     if let Some(lbl) = w_done.editor_status_lbl.upgrade() {
                                         lbl.remove_css_class("error");
                                     }
+                                    let safe_err = sanitize_editor_display_text(
+                                        &err_detail,
+                                        EDITOR_ERROR_MAX_CHARS,
+                                    );
                                     match loc {
                                         UiLocale::ZhCn => format!(
-                                            "已取消管理员鉴权或受安全限制，未能恢复历史备份：{err_detail}"
+                                            "已取消管理员鉴权或受安全限制，未能恢复历史备份：{safe_err}"
                                         ),
                                         UiLocale::EnUs => format!(
-                                            "Polkit cancelled or blocked by safety policy; backup not restored: {err_detail}"
+                                            "Polkit cancelled or blocked by safety policy; backup not restored: {safe_err}"
                                         ),
                                     }
                                 } else {
@@ -334,12 +340,16 @@ pub(super) fn wire_undo_button(
                                     if let Some(sc) = w_done.diff_scroll.upgrade() {
                                         sc.set_visible(true);
                                     }
+                                    let safe_err = sanitize_editor_display_text(
+                                        &err_detail,
+                                        EDITOR_ERROR_MAX_CHARS,
+                                    );
                                     match loc {
                                         UiLocale::ZhCn => {
-                                            format!("恢复历史备份被拒绝：{err_detail}")
+                                            format!("恢复历史备份被拒绝：{safe_err}")
                                         }
                                         UiLocale::EnUs => {
-                                            format!("Backup restore denied: {err_detail}")
+                                            format!("Backup restore denied: {safe_err}")
                                         }
                                     }
                                 }
@@ -367,12 +377,16 @@ pub(super) fn wire_undo_button(
                                         sc.set_visible(true);
                                     }
                                 }
+                                let safe_err = sanitize_editor_display_text(
+                                    &err_detail,
+                                    EDITOR_ERROR_MAX_CHARS,
+                                );
                                 match loc {
                                     UiLocale::ZhCn => {
-                                        format!("撤销恢复历史备份失败：{err_detail}")
+                                        format!("撤销恢复历史备份失败：{safe_err}")
                                     }
                                     UiLocale::EnUs => {
-                                        format!("Failed restoring backup: {err_detail}")
+                                        format!("Failed restoring backup: {safe_err}")
                                     }
                                 }
                             }
@@ -420,15 +434,15 @@ pub(super) fn wire_undo_button(
         }
         if entry.requires_polkit {
             let exec = Rc::clone(&execute_undo);
+            let safe_path =
+                sanitize_editor_display_text(&entry.path.display().to_string(), 256);
             let body = if loc.is_zh() {
                 format!(
-                    "即将通过管理员权限将系统文件 {} 还原到最近一次备份内容。是否继续？",
-                    entry.path.display()
+                    "即将通过管理员权限将系统文件 {safe_path} 还原到最近一次备份内容。是否继续？"
                 )
             } else {
                 format!(
-                    "Restore system file {} to its most recent local backup via Polkit administrator authentication?",
-                    entry.path.display()
+                    "Restore system file {safe_path} to its most recent local backup via Polkit administrator authentication?"
                 )
             };
             confirm_destructive(

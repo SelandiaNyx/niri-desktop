@@ -229,6 +229,9 @@ fn nice_throughput_ceiling(samples: &VecDeque<(f64, f64)>, min_floor_bps: f64) -
         .flat_map(|&(a, b)| [a, b])
         .fold(0.0_f64, f64::max);
     let target = (peak * 1.15).max(min_floor_bps);
+    if !target.is_finite() {
+        return min_floor_bps.max(64_000.0);
+    }
     const STEPS: &[f64] = &[
         64_000.0,
         256_000.0,
@@ -273,6 +276,9 @@ pub(super) fn draw_dual_throughput_waveform(
     min_floor_bps: f64,
     palette: &WaveformPalette<'_>,
 ) {
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return;
+    }
     cr.set_source_rgba(
         f64::from(palette.sunken.r) / 255.0,
         f64::from(palette.sunken.g) / 255.0,
@@ -366,7 +372,11 @@ fn draw_single_series(
         .enumerate()
         .map(|(i, &v)| {
             let x = (i as f64) * step_x;
-            let norm = (v / max_bps).clamp(0.015, 1.0);
+            let norm = if v.is_finite() {
+                (v / max_bps).clamp(0.015, 1.0)
+            } else {
+                0.015
+            };
             let y = pad_top + usable_h * (1.0 - norm);
             (x, y)
         })

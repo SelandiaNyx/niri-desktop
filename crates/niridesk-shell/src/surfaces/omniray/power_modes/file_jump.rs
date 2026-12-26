@@ -140,7 +140,7 @@ pub(crate) fn search_home_files_bounded(
                     let s_rel = score_text_fuzzy(&rel_display, &q_low) * 0.9;
                     s_name.max(s_rel)
                 };
-                if score > 0.0 {
+                if score.is_finite() && score > 0.0 {
                     let size_bytes = if is_dir {
                         0
                     } else {

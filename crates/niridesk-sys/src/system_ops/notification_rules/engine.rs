@@ -19,7 +19,7 @@ use super::sanitize::{
     sanitize_notification_rule_label, sanitize_swaync_rule_id,
 };
 use crate::db::{StateStore, state_root_dir};
-use crate::system_ops::{SystemOpsError, atomic_write_file, default_true_val};
+use crate::system_ops::{SystemOpsError, default_true_val};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -257,7 +257,7 @@ impl NotificationRuleEngine {
         if let Some(p) = json_path {
             let mut bytes = serde_json::to_vec_pretty(&list)?;
             bytes.push(b'\n');
-            atomic_write_file(p, &bytes, 0o600)?;
+            crate::fs_safe::atomic_write_bytes_strict(p, &bytes, 0o600, true)?;
         }
         if let Some(st) = store {
             let mut rows = Vec::with_capacity(list.len());

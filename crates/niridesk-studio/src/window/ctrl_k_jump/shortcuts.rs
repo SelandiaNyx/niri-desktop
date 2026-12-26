@@ -83,6 +83,13 @@ pub(super) fn compute_row_scroll_target(
     view_top: f64,
     page_size: f64,
 ) -> Option<f64> {
+    if !row_top.is_finite()
+        || !row_height.is_finite()
+        || !view_top.is_finite()
+        || !page_size.is_finite()
+    {
+        return None;
+    }
     let row_bottom = row_top + row_height.max(0.0);
     let view_bottom = view_top + page_size;
     if row_top < view_top {

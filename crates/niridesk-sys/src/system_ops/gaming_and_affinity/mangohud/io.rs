@@ -7,14 +7,14 @@
 //!   or DRM enumeration internals (`niridesk_sys::hardware::discover_gpus`).
 //! - **Safety invariant**: Reads use `fs_safe::read_string_bounded_strict` (256 KiB cap,
 //!   symlink rejection) to prevent symlink traversal and unbounded memory reads; writes
-//!   are committed atomically with mode `0o644` via `atomic_write_file`.
+//!   are committed atomically with mode `0o644` and symlink rejection via `fs_safe::atomic_write_bytes_strict`.
 
 use std::env;
 use std::path::{Path, PathBuf};
 
 use super::super::sanitize_single_line_text;
 use crate::hardware::discover_gpus;
-use crate::system_ops::{SystemOpsError, atomic_write_file, command_in_path};
+use crate::system_ops::{SystemOpsError, command_in_path};
 
 use super::parse::parse_mangohud_config;
 use super::render::{render_mangohud_config, sanitize_pci_dev};
@@ -94,7 +94,9 @@ pub fn apply_mangohud_preset_at(
         resolved_pci.as_deref(),
         existing_raw.as_deref(),
     );
-    atomic_write_file(path, rendered.as_bytes(), 0o644)?;
+    // Reject symlink targets at write time to match the `reject_symlink = true` read guards
+    // above and prevent silently overwriting a symlinked config with freshly rendered defaults.
+    crate::fs_safe::atomic_write_bytes_strict(path, rendered.as_bytes(), 0o644, true)?;
 
     Ok(MangoHudStatus {
         installed: command_in_path("mangohud"),

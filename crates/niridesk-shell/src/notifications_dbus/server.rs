@@ -23,7 +23,8 @@ use super::limits::{
     COMMAND_REPLY_TIMEOUT, MAX_APP_ICON_CHARS, MAX_APP_NAME_CHARS, MAX_BODY_CHARS,
     MAX_IN_FLIGHT_COMMANDS, MAX_RAW_APP_ICON_BYTES, MAX_RAW_APP_NAME_BYTES,
     MAX_RAW_BODY_BYTES, MAX_RAW_SUMMARY_BYTES, MAX_SUMMARY_CHARS, NOTIFICATIONS_BUS_NAME,
-    NOTIFICATIONS_OBJECT_PATH, clamp_expire_timeout_ms, truncate_str_to_bytes,
+    NOTIFICATIONS_OBJECT_PATH, SESSION_BUS_CONNECT_TIMEOUT, clamp_expire_timeout_ms,
+    truncate_str_to_bytes,
 };
 use super::sanitize::{
     parse_dbus_actions, sanitize_notification_single_line, sanitize_notification_text,
@@ -191,17 +192,26 @@ pub async fn spawn_notifications_dbus_server(
     }
 
     let iface = NotificationsDbusObject::new(cmd_tx);
-    let conn = match zbus::connection::Builder::session()
-        .name(NOTIFICATIONS_BUS_NAME)
-        .serve_at(NOTIFICATIONS_OBJECT_PATH, iface)
-        .build()
-        .await
+    let conn = match tokio::time::timeout(
+        SESSION_BUS_CONNECT_TIMEOUT,
+        zbus::connection::Builder::session()
+            .name(NOTIFICATIONS_BUS_NAME)
+            .serve_at(NOTIFICATIONS_OBJECT_PATH, iface)
+            .build(),
+    )
+    .await
     {
-        Ok(c) => c,
-        Err(err) => {
+        Ok(Ok(c)) => c,
+        Ok(Err(err)) => {
             tracing::warn!(
                 ?err,
                 "org.freedesktop.Notifications unavailable or already owned on session bus"
+            );
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!(
+                "org.freedesktop.Notifications session bus registration timed out"
             );
             return None;
         }

@@ -21,6 +21,7 @@ use super::super::power_modes::format_rss_human;
 use super::super::query_engine::{
     BoundedIconCache, OmniItem, format_relative_time, resolve_window_icon,
 };
+use super::super::sanitize::sanitize_single_line;
 use crate::state::{UiEvent, format_bytes_human};
 use crate::surfaces::clear_listbox_rows;
 
@@ -64,19 +65,22 @@ pub(crate) fn populate_omni_listbox(
 
         let mut user_content_title = false;
         let (icon_name, primary, badge, glyph_override, accent_badge) = match item {
-            OmniItem::App(app) => (
-                app.icon
-                    .as_deref()
-                    .unwrap_or("application-x-executable-symbolic"),
-                app.localized_name(locale_code).to_string(),
-                if app.prefers_dgpu {
-                    tr(locale, "独显", "dGPU").to_string()
-                } else {
-                    String::new()
-                },
-                None,
-                false,
-            ),
+            OmniItem::App(app) => {
+                user_content_title = true;
+                (
+                    app.icon
+                        .as_deref()
+                        .unwrap_or("application-x-executable-symbolic"),
+                    sanitize_single_line(app.localized_name(locale_code)),
+                    if app.prefers_dgpu {
+                        tr(locale, "独显", "dGPU").to_string()
+                    } else {
+                        String::new()
+                    },
+                    None,
+                    false,
+                )
+            }
             OmniItem::Clipboard(clip) => {
                 user_content_title = true;
                 let label = if clip.mime_type.starts_with("image/") {
@@ -96,18 +100,11 @@ pub(crate) fn populate_omni_listbox(
                     }
                 } else {
                     let raw_prev = clip.text_preview.as_deref().unwrap_or("");
-                    let one_line: String = raw_prev
+                    let one_line: String = sanitize_single_line(raw_prev)
                         .chars()
-                        .map(|c| {
-                            if c == '\n' || c == '\r' || c == '\0' {
-                                ' '
-                            } else {
-                                c
-                            }
-                        })
                         .take(44)
                         .collect();
-                    if one_line.trim().is_empty() {
+                    if one_line.is_empty() {
                         match locale {
                             UiLocale::ZhCn => {
                                 format!("二进制数据 ({})", format_bytes_human(clip.payload_len))
@@ -152,7 +149,7 @@ pub(crate) fn populate_omni_listbox(
                     .as_deref()
                     .and_then(|aid| resolve_window_icon(aid, desktop_apps))
                     .unwrap_or("preferences-system-windows-symbolic");
-                (resolved_icon, title.to_string(), ws_tag, None, false)
+                (resolved_icon, sanitize_single_line(title), ws_tag, None, false)
             }
             OmniItem::Calc(res) => (
                 "accessories-calculator-symbolic",
@@ -201,34 +198,43 @@ pub(crate) fn populate_omni_listbox(
                 user_content_title = true;
                 (
                     "document-edit-symbolic",
-                    format!(";{}", snip.key),
+                    format!(";{}", sanitize_single_line(&snip.key)),
                     tr(locale, "片段", "Snippet").to_string(),
                     None,
                     false,
                 )
             }
-            OmniItem::SnippetCmd(cmd) => match cmd {
-                SnippetCommand::Add { key, .. } => (
-                    "list-add-symbolic",
-                    match locale {
-                        UiLocale::ZhCn => format!("保存片段：{key}"),
-                        UiLocale::EnUs => format!("Save snippet: {key}"),
-                    },
-                    tr(locale, "新增", "Add").to_string(),
-                    None,
-                    true,
-                ),
-                SnippetCommand::Remove { key } => (
-                    "user-trash-symbolic",
-                    match locale {
-                        UiLocale::ZhCn => format!("删除片段：{key}"),
-                        UiLocale::EnUs => format!("Remove snippet: {key}"),
-                    },
-                    tr(locale, "删除", "Remove").to_string(),
-                    None,
-                    true,
-                ),
-            },
+            OmniItem::SnippetCmd(cmd) => {
+                user_content_title = true;
+                match cmd {
+                    SnippetCommand::Add { key, .. } => {
+                        let clean_key = sanitize_single_line(key);
+                        (
+                            "list-add-symbolic",
+                            match locale {
+                                UiLocale::ZhCn => format!("保存片段：{clean_key}"),
+                                UiLocale::EnUs => format!("Save snippet: {clean_key}"),
+                            },
+                            tr(locale, "新增", "Add").to_string(),
+                            None,
+                            true,
+                        )
+                    }
+                    SnippetCommand::Remove { key } => {
+                        let clean_key = sanitize_single_line(key);
+                        (
+                            "user-trash-symbolic",
+                            match locale {
+                                UiLocale::ZhCn => format!("删除片段：{clean_key}"),
+                                UiLocale::EnUs => format!("Remove snippet: {clean_key}"),
+                            },
+                            tr(locale, "删除", "Remove").to_string(),
+                            None,
+                            true,
+                        )
+                    }
+                }
+            }
             OmniItem::File(file) => {
                 user_content_title = true;
                 let icon = if file.is_dir {
@@ -239,9 +245,9 @@ pub(crate) fn populate_omni_listbox(
                 let tag = if file.is_dir {
                     tr(locale, "目录", "Dir").to_string()
                 } else {
-                    format_bytes_human(file.size_bytes as usize)
+                    format_bytes_human(usize::try_from(file.size_bytes).unwrap_or(usize::MAX))
                 };
-                (icon, file.name.clone(), tag, None, false)
+                (icon, sanitize_single_line(&file.name), tag, None, false)
             }
             OmniItem::Process(proc) => {
                 user_content_title = true;
@@ -253,7 +259,7 @@ pub(crate) fn populate_omni_listbox(
                 };
                 (
                     "utilities-system-monitor-symbolic",
-                    format!("{} ({})", proc.name, proc.pid),
+                    format!("{} ({})", sanitize_single_line(&proc.name), proc.pid),
                     tag,
                     None,
                     armed,
@@ -370,7 +376,11 @@ pub(crate) fn decode_icon_bitmap_from_path(path: &Path) -> Option<DecodedIconBit
     let has_alpha = pb.has_alpha();
     let rowstride = usize::try_from(pb.rowstride()).ok()?;
     let pixels = pb.read_pixel_bytes().to_vec();
-    if width <= 0 || height <= 0 || rowstride == 0 || pixels.is_empty() {
+    let bpp = if has_alpha { 4usize } else { 3usize };
+    let min_row_bytes = usize::try_from(width).ok()?.checked_mul(bpp)?;
+    let h_minus_1 = usize::try_from(height.checked_sub(1)?).ok()?;
+    let min_len = h_minus_1.checked_mul(rowstride)?.checked_add(min_row_bytes)?;
+    if width <= 0 || height <= 0 || rowstride < min_row_bytes || pixels.len() < min_len {
         return None;
     }
     Some(DecodedIconBitmap {

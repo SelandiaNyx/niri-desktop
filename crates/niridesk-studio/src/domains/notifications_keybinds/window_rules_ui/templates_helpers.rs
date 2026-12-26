@@ -183,7 +183,16 @@ pub(super) fn resolve_window_rule_name(
 }
 
 pub(super) fn round_rule_ratio(raw: f64, min: f32, max: f32) -> f32 {
-    ((raw * 100.0).round() / 100.0).clamp(f64::from(min), f64::from(max)) as f32
+    let safe_min = if min.is_finite() { f64::from(min) } else { 0.0 };
+    let safe_max = if max.is_finite() && f64::from(max) >= safe_min {
+        f64::from(max)
+    } else {
+        safe_min.max(1.0)
+    };
+    if !raw.is_finite() {
+        return safe_min as f32;
+    }
+    ((raw * 100.0).round() / 100.0).clamp(safe_min, safe_max) as f32
 }
 
 pub(super) fn format_rules_badge(rules: &[CustomWindowRule], loc: UiLocale) -> String {
@@ -196,7 +205,12 @@ pub(super) fn format_rules_badge(rules: &[CustomWindowRule], loc: UiLocale) -> S
 }
 
 pub(super) fn format_opacity_badge(opacity: f32, loc: UiLocale) -> String {
-    let pct = (opacity.clamp(MIN_WINDOW_RULE_OPACITY, MAX_WINDOW_RULE_OPACITY) * 100.0).round() as u32;
+    let safe = if opacity.is_finite() {
+        opacity.clamp(MIN_WINDOW_RULE_OPACITY, MAX_WINDOW_RULE_OPACITY)
+    } else {
+        MIN_WINDOW_RULE_OPACITY
+    };
+    let pct = (safe * 100.0).round() as u32;
     if loc.is_zh() {
         format!("透明度 {pct}%")
     } else {
@@ -205,11 +219,15 @@ pub(super) fn format_opacity_badge(opacity: f32, loc: UiLocale) -> String {
 }
 
 pub(super) fn format_width_badge(prop: f32, loc: UiLocale) -> String {
-    let pct = (prop.clamp(
-        MIN_WINDOW_RULE_COLUMN_PROPORTION,
-        MAX_WINDOW_RULE_COLUMN_PROPORTION,
-    ) * 100.0)
-        .round() as u32;
+    let safe = if prop.is_finite() {
+        prop.clamp(
+            MIN_WINDOW_RULE_COLUMN_PROPORTION,
+            MAX_WINDOW_RULE_COLUMN_PROPORTION,
+        )
+    } else {
+        MIN_WINDOW_RULE_COLUMN_PROPORTION
+    };
+    let pct = (safe * 100.0).round() as u32;
     if loc.is_zh() {
         format!("列宽 {pct}%")
     } else {

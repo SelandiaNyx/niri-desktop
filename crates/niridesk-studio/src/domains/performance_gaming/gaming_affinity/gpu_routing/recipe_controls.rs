@@ -145,20 +145,21 @@ pub(super) fn build_recipe_row(
                     if rt_c.read_only_mode {
                         return;
                     }
-                    let (prev_profile, prev_flag, updated) = {
+                    let (prev_profile, prev_flag, new_flag, updated) = {
                         let mut map = prof_map.borrow_mut();
                         let prev_profile = map.get(&id_c).cloned();
                         let entry = map.entry(id_c.clone()).or_default();
                         let flag = field_selector(entry);
                         let prev_flag = *flag;
-                        *flag = !prev_flag;
-                        set_pill_active(btn_ref, *flag);
+                        let new_flag = !prev_flag;
+                        *flag = new_flag;
                         let snapshot = entry.clone();
                         if snapshot.is_default() {
                             map.remove(&id_c);
                         }
-                        (prev_profile, prev_flag, snapshot)
+                        (prev_profile, prev_flag, new_flag, snapshot)
                     };
+                    set_pill_active(btn_ref, new_flag);
                     let Some(badge_c) = badge_w.upgrade() else {
                         return;
                     };
@@ -173,13 +174,15 @@ pub(super) fn build_recipe_row(
                         updated,
                         loc,
                         move || {
-                            let mut map = map_rb.borrow_mut();
-                            match prev_profile {
-                                Some(p) => {
-                                    map.insert(id_rb, p);
-                                }
-                                None => {
-                                    map.remove(&id_rb);
+                            {
+                                let mut map = map_rb.borrow_mut();
+                                match prev_profile {
+                                    Some(p) => {
+                                        map.insert(id_rb, p);
+                                    }
+                                    None => {
+                                        map.remove(&id_rb);
+                                    }
                                 }
                             }
                             if let Some(b) = btn_rb_w.upgrade() {

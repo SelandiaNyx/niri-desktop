@@ -13,7 +13,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
 /// Maximum displayed character count (including trailing `'…'`) for backend error details.
-pub(super) const KEYBIND_ERROR_MAX_CHARS: usize = 240;
+pub(in crate::domains::notifications_keybinds::keybinds_matrix) const KEYBIND_ERROR_MAX_CHARS: usize = 240;
 
 /// Returns `true` for Unicode invisible/Bidi format controls (ALM, ZWSP/ZWNJ/ZWJ/LRM/RLM,
 /// embeddings/overrides, Word Joiner, isolates, and BOM) that can spoof visual order inside GTK
@@ -39,7 +39,7 @@ const fn is_bidi_format_char(c: char) -> bool {
 /// controls (`U+061C`, `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`,
 /// `U+FEFF`) are stripped as well, and any trailing space immediately preceding `'…'` is trimmed
 /// on truncation.
-pub(super) fn sanitize_keybind_display_text(raw: &str, max_chars: usize) -> String {
+pub(in crate::domains::notifications_keybinds::keybinds_matrix) fn sanitize_keybind_display_text(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
@@ -81,7 +81,7 @@ pub(super) fn sanitize_keybind_display_text(raw: &str, max_chars: usize) -> Stri
 }
 
 /// Format post-save parse/reload warnings with sanitized backend details, or `None` if clean.
-pub(super) fn format_save_warnings_message(
+pub(in crate::domains::notifications_keybinds::keybinds_matrix) fn format_save_warnings_message(
     parse_err: Option<&str>,
     reload_err: Option<&str>,
     loc: UiLocale,

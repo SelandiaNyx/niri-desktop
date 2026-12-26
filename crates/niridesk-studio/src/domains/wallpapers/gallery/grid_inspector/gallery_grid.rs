@@ -88,35 +88,50 @@ pub(super) fn build_gallery_rebuilder(
         let query = search_w.text().to_string();
         let query_empty = query.trim().is_empty();
 
-        let items_guard = sh.library_items.borrow();
-        let st_guard = sh.wp_state.borrow();
-        let local_total = items_guard
-            .iter()
-            .filter(|i| i.source == WallpaperSource::Local)
-            .count();
-        let filtered = filter_and_sort_items(&items_guard, chip, fav_only, query, &st_guard);
+        let (
+            hero_txt,
+            empty_txt,
+            total_matched,
+            next_sel,
+            cur_applied,
+            visible_items,
+        ) = {
+            let items_guard = sh.library_items.borrow();
+            let st_guard = sh.wp_state.borrow();
+            let local_total = items_guard
+                .iter()
+                .filter(|i| i.source == WallpaperSource::Local)
+                .count();
+            let filtered = filter_and_sort_items(&items_guard, chip, fav_only, query, &st_guard);
+            let hero_txt = format_hero_badge_text(filtered.len(), items_guard.len(), local_total, loc);
+            *fk_ref.borrow_mut() = filtered.iter().map(|i| i.canonical_key.clone()).collect();
+            let next_sel = resolve_selection_key(&filtered, sh.selected_key.borrow().as_deref());
+            *sh.selected_key.borrow_mut() = next_sel.clone();
+            let total_matched = filtered.len();
+            let empty_txt = if total_matched == 0 {
+                Some(format_empty_gallery_message(
+                    chip,
+                    st_guard.playlist.items.is_empty(),
+                    query_empty,
+                    loc,
+                ))
+            } else {
+                None
+            };
+            let cur_limit = limit_ref.get().max(72);
+            let visible_items: Vec<_> = filtered.into_iter().take(cur_limit).cloned().collect();
+            let cur_applied = sh.active_applied_key.borrow().clone();
+            (hero_txt, empty_txt, total_matched, next_sel, cur_applied, visible_items)
+        };
 
-        sh.hero_badge
-            .set_text(&format_hero_badge_text(filtered.len(), items_guard.len(), local_total, loc));
-
-        *fk_ref.borrow_mut() = filtered.iter().map(|i| i.canonical_key.clone()).collect();
-        let next_sel = resolve_selection_key(&filtered, sh.selected_key.borrow().as_deref());
-        *sh.selected_key.borrow_mut() = next_sel.clone();
-
-        let total_matched = filtered.len();
-        if total_matched == 0 {
-            empty_lbl_w.set_text(format_empty_gallery_message(
-                chip,
-                st_guard.playlist.items.is_empty(),
-                query_empty,
-                loc,
-            ));
+        sh.hero_badge.set_text(&hero_txt);
+        if let Some(txt) = empty_txt {
+            empty_lbl_w.set_text(txt);
         }
         empty_w.set_visible(total_matched == 0);
         scroll_w.set_visible(total_matched > 0);
 
-        let cur_limit = limit_ref.get().max(72);
-        let shown_count = total_matched.min(cur_limit);
+        let shown_count = visible_items.len();
         if total_matched > shown_count {
             more_btn.set_label(&format_load_more_label(shown_count, total_matched, loc));
             more_btn.set_visible(true);
@@ -124,14 +139,13 @@ pub(super) fn build_gallery_rebuilder(
             more_btn.set_visible(false);
         }
 
-        let cur_applied = sh.active_applied_key.borrow().clone();
         let tile_ctx = GalleryTileContext {
             runtime: &rt,
             locale: loc,
             seq_guard: Some((Rc::clone(&g_seq_ref), g_seq)),
             thumb_cache: Some(&sh.thumb_cache),
         };
-        for (idx, item) in filtered.into_iter().take(cur_limit).enumerate() {
+        for (idx, item) in visible_items.iter().enumerate() {
             let is_sel = next_sel.as_deref().is_some_and(|k| key_matches_item(k, item));
             let is_applied = cur_applied
                 .as_deref()
@@ -147,8 +161,13 @@ pub(super) fn build_gallery_rebuilder(
             tile.connect_clicked(move |_| {
                 *sel_c.borrow_mut() = Some(key.clone());
                 if let Some(tw_map) = tw_c.upgrade() {
-                    for (k, (b, _, _)) in tw_map.borrow().iter() {
-                        if k == &key {
+                    let buttons: Vec<(String, gtk4::Button)> = tw_map
+                        .borrow()
+                        .iter()
+                        .map(|(k, (b, _, _))| (k.clone(), b.clone()))
+                        .collect();
+                    for (k, b) in buttons {
+                        if k == key {
                             b.add_css_class("selected");
                         } else {
                             b.remove_css_class("selected");
@@ -167,8 +186,6 @@ pub(super) fn build_gallery_rebuilder(
         }
         set_flow_children_unfocusable(&flow_w);
 
-        drop(st_guard);
-        drop(items_guard);
         update_inspector();
     })
 }
@@ -180,24 +197,36 @@ pub(super) fn register_refresh_hook(
     rebuild_gallery: Rc<dyn Fn()>,
     loc: UiLocale,
 ) {
-    let sh = shared.clone();
+    let sh = Rc::downgrade(&shared.wp_state);
+    let sel_key_ref = Rc::downgrade(&shared.selected_key);
+    let applied_key_ref = Rc::downgrade(&shared.active_applied_key);
     let chip_ref = Rc::clone(&ui.active_chip);
     let fk_ref = Rc::clone(&ui.filtered_keys);
-    let tw_ref = Rc::clone(&ui.tile_widgets);
+    let tw_ref = Rc::downgrade(&ui.tile_widgets);
+    let reb_weak = Rc::downgrade(&rebuild_gallery);
     let pl_btn_w = ui.playlist_btn.downgrade();
     let pl_icon_w = ui.playlist_icon.downgrade();
 
+    // Hold only Weak handles inside `shared.gallery_refresh_hook` so `shared` cannot form a
+    // permanent reference cycle back to `rebuild_gallery` or strongly pin gallery tile widgets.
     shared.set_gallery_refresh_hook(Rc::new(move || {
         if chip_ref.get() == FilterChip::PlaylistOnly {
-            rebuild_gallery();
+            if let Some(reb) = reb_weak.upgrade() {
+                reb();
+            }
             return;
         }
+        let (Some(wp_st), Some(sel_rc), Some(app_rc)) =
+            (sh.upgrade(), sel_key_ref.upgrade(), applied_key_ref.upgrade())
+        else {
+            return;
+        };
         let (sel_in_pl, applied_key) = {
-            let sel = sh.selected_key.borrow().clone();
+            let sel = sel_rc.borrow().clone();
             let in_pl = sel
                 .as_deref()
-                .is_some_and(|k| sh.wp_state.borrow().is_in_playlist(k));
-            let app = sh.active_applied_key.borrow().clone();
+                .is_some_and(|k| wp_st.borrow().is_in_playlist(k));
+            let app = app_rc.borrow().clone();
             (in_pl, app)
         };
         if !fk_ref.borrow().is_empty()
@@ -205,13 +234,20 @@ pub(super) fn register_refresh_hook(
         {
             sync_playlist_button(&pl_btn_c, &pl_icon_c, sel_in_pl, loc);
         }
-        for (k, (tile_b, _, badge_lbl)) in tw_ref.borrow().iter() {
-            let is_cur = applied_key.as_deref() == Some(k.as_str());
-            badge_lbl.set_visible(is_cur);
-            if is_cur {
-                tile_b.add_css_class("active");
-            } else {
-                tile_b.remove_css_class("active");
+        if let Some(tw_map) = tw_ref.upgrade() {
+            let tiles: Vec<(String, gtk4::Button, gtk4::Label)> = tw_map
+                .borrow()
+                .iter()
+                .map(|(k, (tile_b, _, badge_lbl))| (k.clone(), tile_b.clone(), badge_lbl.clone()))
+                .collect();
+            for (k, tile_b, badge_lbl) in tiles {
+                let is_cur = applied_key.as_deref() == Some(k.as_str());
+                badge_lbl.set_visible(is_cur);
+                if is_cur {
+                    tile_b.add_css_class("active");
+                } else {
+                    tile_b.remove_css_class("active");
+                }
             }
         }
     }));

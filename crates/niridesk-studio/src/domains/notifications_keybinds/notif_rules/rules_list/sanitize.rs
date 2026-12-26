@@ -26,7 +26,7 @@ pub(super) const RULE_TITLE_MAX_CHARS: usize = 120;
 /// Maximum displayed character count (including trailing `'…'`) for rule match summaries.
 pub(super) const RULE_PATTERN_MAX_CHARS: usize = 200;
 /// Maximum displayed character count (including trailing `'…'`) for regex error details.
-pub(super) const RULE_ERROR_MAX_CHARS: usize = 200;
+pub(in crate::domains::notifications_keybinds::notif_rules) const RULE_ERROR_MAX_CHARS: usize = 200;
 
 /// Returns `true` for the canonical 17 Unicode Bidi override/isolate/mark and zero-width/BOM
 /// format characters that can reorder or hide glyphs inside GTK labels, a11y labels, or dialogs.
@@ -49,7 +49,7 @@ const fn is_bidi_or_invisible_format(c: char) -> bool {
 ///   BEFORE checking `char::is_control()` so line breaks/tabs separate tokens instead of fusing.
 /// - Bounds output inside the loop to `max_chars` Unicode scalar values, reserving trailing `'…'`
 ///   on truncation and trimming any space immediately before `'…'`.
-pub(super) fn sanitize_rule_display_text(raw: &str, max_chars: usize) -> String {
+pub(in crate::domains::notifications_keybinds::notif_rules) fn sanitize_rule_display_text(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
@@ -180,9 +180,9 @@ impl RuleListCtx {
     }
 
     pub(super) fn rebuild_if_alive(&self) {
-        if let Some(slot) = self.rebuild_slot.upgrade()
-            && let Some(ref cb) = *slot.borrow()
-        {
+        // Clone callback and drop `RefCell` borrow before invoking so re-entrant teardown never panics.
+        let cb = self.rebuild_slot.upgrade().and_then(|s| s.borrow().clone());
+        if let Some(cb) = cb {
             cb();
         }
     }

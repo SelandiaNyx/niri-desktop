@@ -32,9 +32,10 @@ mod surfaces_lifecycle;
 mod theme_engine;
 mod ui_events;
 
+pub(in crate::daemon) use bootstrap::push_css_error;
 pub(crate) use reclaim_budget::{
-    cancel_and_flush_allocator_trim, island_reclaim_delay_ms, schedule_coalesced_allocator_trim,
-    trim_allocator_memory,
+    cancel_and_flush_allocator_trim, cancel_pending_allocator_trim, island_reclaim_delay_ms,
+    schedule_coalesced_allocator_trim, trim_allocator_memory,
 };
 pub(crate) use stage_rail_bridge::match_desktop_app_for_stage;
 pub(in crate::daemon) use startup_wiring::remove_source_if_live;

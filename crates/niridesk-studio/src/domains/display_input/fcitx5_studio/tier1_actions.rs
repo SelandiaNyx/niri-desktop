@@ -71,7 +71,8 @@ pub(super) fn wire_tier1_actions(
                             UiLocale::EnUs => format!("Failed reloading Fcitx5: {err}"),
                         }),
                     }
-                    if let Some(ref rf) = *slot_done.borrow() {
+                    let rf = slot_done.borrow().clone();
+                    if let Some(rf) = rf {
                         rf();
                     }
                 },
@@ -187,7 +188,8 @@ pub(super) fn wire_tier1_actions(
                                     UiLocale::EnUs => format!("Failed installing or configuring Fcitx5 bundle: {err}"),
                                 }),
                             }
-                            if let Some(ref rf) = *slot_done.borrow() {
+                            let rf = slot_done.borrow().clone();
+                            if let Some(rf) = rf {
                                 rf();
                             }
                         },

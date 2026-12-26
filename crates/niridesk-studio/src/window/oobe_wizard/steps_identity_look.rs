@@ -181,8 +181,8 @@ pub(super) fn build_step_appearance(
         .hexpand(true)
         .build();
 
-    let arch_buttons: Rc<RefCell<Vec<(CornerProfile, gtk4::Button)>>> =
-        Rc::new(RefCell::new(Vec::new()));
+    type ArchButtonRef = (CornerProfile, glib::WeakRef<gtk4::Button>);
+    let arch_buttons: Rc<RefCell<Vec<ArchButtonRef>>> = Rc::new(RefCell::new(Vec::new()));
     let active_arch = active_cfg.resolved.corner_profile;
     for (idx, profile) in [
         CornerProfile::ArchitecturalCrisp,
@@ -212,11 +212,14 @@ pub(super) fn build_step_appearance(
         btn.set_hexpand(true);
         btn.update_property(&[gtk4::accessible::Property::Label(title_txt)]);
         set_pointer(&btn);
-        arch_buttons.borrow_mut().push((profile, btn.clone()));
+        arch_buttons.borrow_mut().push((profile, btn.downgrade()));
         arch_grid.attach(&btn, idx as i32, 0, 1, 1);
     }
 
-    for (profile, btn) in arch_buttons.borrow().iter().cloned() {
+    for (profile, btn_w) in arch_buttons.borrow().iter().cloned() {
+        let Some(btn) = btn_w.upgrade() else {
+            continue;
+        };
         let rt = runtime.clone();
         let coord_c = coord.clone();
         let btns = Rc::clone(&arch_buttons);
@@ -227,11 +230,13 @@ pub(super) fn build_step_appearance(
                 cfg.recompute();
                 cfg.clone()
             };
-            for (p, b) in btns.borrow().iter() {
-                if *p == profile {
-                    b.add_css_class("selected");
-                } else {
-                    b.remove_css_class("selected");
+            for (p, bw) in btns.borrow().iter() {
+                if let Some(b) = bw.upgrade() {
+                    if *p == profile {
+                        b.add_css_class("selected");
+                    } else {
+                        b.remove_css_class("selected");
+                    }
                 }
             }
             coord_c.notify_theme_changed(&snap);
@@ -248,8 +253,8 @@ pub(super) fn build_step_appearance(
         .hexpand(true)
         .build();
 
-    let preset_buttons: Rc<RefCell<Vec<(&'static str, gtk4::Button)>>> =
-        Rc::new(RefCell::new(Vec::new()));
+    type PresetButtonRef = (&'static str, glib::WeakRef<gtk4::Button>);
+    let preset_buttons: Rc<RefCell<Vec<PresetButtonRef>>> = Rc::new(RefCell::new(Vec::new()));
     let active_preset_id = active_cfg.preset_id;
 
     for (idx, preset_id) in CURATED_OOBE_PRESETS.into_iter().enumerate() {
@@ -295,11 +300,14 @@ pub(super) fn build_step_appearance(
         btn.set_hexpand(true);
         btn.update_property(&[gtk4::accessible::Property::Label(label_txt)]);
         set_pointer(&btn);
-        preset_buttons.borrow_mut().push((preset_id, btn.clone()));
+        preset_buttons.borrow_mut().push((preset_id, btn.downgrade()));
         preset_grid.attach(&btn, (idx % 3) as i32, (idx / 3) as i32, 1, 1);
     }
 
-    for (preset_id, btn) in preset_buttons.borrow().iter().cloned() {
+    for (preset_id, btn_w) in preset_buttons.borrow().iter().cloned() {
+        let Some(btn) = btn_w.upgrade() else {
+            continue;
+        };
         let rt = runtime.clone();
         let coord_c = coord.clone();
         let btns = Rc::clone(&preset_buttons);
@@ -311,11 +319,13 @@ pub(super) fn build_step_appearance(
                 cfg.recompute();
                 cfg.clone()
             };
-            for (pid, b) in btns.borrow().iter() {
-                if *pid == preset_id {
-                    b.add_css_class("selected");
-                } else {
-                    b.remove_css_class("selected");
+            for (pid, bw) in btns.borrow().iter() {
+                if let Some(b) = bw.upgrade() {
+                    if *pid == preset_id {
+                        b.add_css_class("selected");
+                    } else {
+                        b.remove_css_class("selected");
+                    }
                 }
             }
             coord_c.notify_theme_changed(&snap);

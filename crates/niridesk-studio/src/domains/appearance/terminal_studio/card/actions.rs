@@ -84,7 +84,10 @@ const fn is_bidi_format_char(c: char) -> bool {
 /// Sanitize untrusted backend error text in a single bounded pass: collapses whitespace (including
 /// `\r`/`\n`/`\t`) before stripping controls/Bidi markers, reserves 1 slot for `'…'`, and trims
 /// trailing spaces before `'…'`.
-pub(super) fn sanitize_terminal_error(raw: &str, max_chars: usize) -> String {
+pub(in crate::domains::appearance::terminal_studio) fn sanitize_terminal_error(
+    raw: &str,
+    max_chars: usize,
+) -> String {
     if max_chars == 0 {
         return String::new();
     }

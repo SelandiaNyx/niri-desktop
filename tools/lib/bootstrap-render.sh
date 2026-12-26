@@ -118,7 +118,7 @@ build_package_plan() {
 }
 
 # ------------------------------------------------------------------------------
-# Section 3 · System Inspection Helpers (Firewall, Services, Templates, Audio)
+# Section 3 · Config Template Renderers & Atomic User File Writer
 # ------------------------------------------------------------------------------
 
 render_zram_conf() {
@@ -379,6 +379,3 @@ print_bootstrap_plan() {
         printf '  Display Mgr:   will disable conflicting sddm/gdm/lightdm if enabled, and enable greetd.service\n'
     fi
 }
-
-# ------------------------------------------------------------------------------
-# Section 4b · Idempotent GNOME Keyring PAM Auto-Unlock Helpers

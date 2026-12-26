@@ -146,6 +146,7 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
         .collect();
     let out_refs: Vec<&str> = out_labels.iter().map(String::as_str).collect();
     let out_dropdown = gtk4::DropDown::from_strings(&out_refs);
+    out_dropdown.add_css_class("nd-user-content");
     out_dropdown.set_selected(0);
     out_dropdown.set_tooltip_text(Some(tr(
         loc,
@@ -231,7 +232,8 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
             if let Some(m) = mons.borrow_mut().get_mut(sel.get()) {
                 m.scale = target_scale;
             }
-            if let Some(ref refresh) = *ref_slot.borrow() {
+            let refresh = ref_slot.borrow().clone();
+            if let Some(refresh) = refresh {
                 refresh();
             }
         })
@@ -340,7 +342,8 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
             if let Some(m) = mons.borrow_mut().get_mut(sel.get()) {
                 m.identity_mode = mode;
             }
-            if let Some(ref refresh) = *ref_slot.borrow() {
+            let refresh = ref_slot.borrow().clone();
+            if let Some(refresh) = refresh {
                 refresh();
             }
         })

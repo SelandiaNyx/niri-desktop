@@ -356,7 +356,7 @@ detect_peripherals_and_audio() {
 }
 
 # ------------------------------------------------------------------------------
-# Section 2 · Package Manifest & Suite Resolution (Single Source in packages.txt)
+# Section 2 · Firewall & Snapper State Probing
 # ------------------------------------------------------------------------------
 
 FIREWALL_STATUS="none"

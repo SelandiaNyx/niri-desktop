@@ -31,7 +31,7 @@ pub(crate) fn score_window_fuzzy(win: &NiriWindow, query: &str) -> Option<f64> {
             .max(score_text_fuzzy(&app_acr, tok))
             * 1.05;
         let best = s_title.max(s_app).max(s_acr);
-        if best <= 0.0 {
+        if !best.is_finite() || best <= 0.0 {
             return None;
         }
         total += best;

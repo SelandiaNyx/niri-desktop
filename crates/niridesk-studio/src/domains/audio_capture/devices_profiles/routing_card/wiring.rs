@@ -87,6 +87,15 @@ pub(super) fn wire_overamp_switch(
     });
 }
 
+/// Cancel a pending debounce timer, dropping `RefMut` before calling `SourceId::remove()`.
+fn cancel_debounce_timer(seq: &Cell<u64>, timer: &RefCell<Option<glib::SourceId>>) {
+    seq.set(seq.get().wrapping_add(1));
+    let prev = timer.try_borrow_mut().ok().and_then(|mut t| t.take());
+    if let Some(prev) = prev {
+        prev.remove();
+    }
+}
+
 /// Wire master output volume slider (150ms debounce) and mute toggle button.
 pub(super) fn wire_master_controls(
     mute_btn: &gtk4::Button,
@@ -121,13 +130,8 @@ pub(super) fn wire_master_controls(
             if fb.get() || rt.read_only_mode {
                 return;
             }
-            let seq = vol_seq.get().wrapping_add(1);
-            vol_seq.set(seq);
-            if let Ok(mut t) = vol_timer.try_borrow_mut()
-                && let Some(prev) = t.take()
-            {
-                prev.remove();
-            }
+            cancel_debounce_timer(&vol_seq, &vol_timer);
+            let seq = vol_seq.get();
             let seq_check = Rc::clone(&vol_seq);
             let timer_done = Rc::clone(&vol_timer);
             let rt_c = rt.clone();
@@ -152,22 +156,8 @@ pub(super) fn wire_master_controls(
     {
         let timer_unmap = Rc::clone(&vol_timer);
         let seq_unmap = Rc::clone(&vol_seq);
-        vol_scale.connect_unmap(move |_| {
-            seq_unmap.set(seq_unmap.get().wrapping_add(1));
-            if let Ok(mut t) = timer_unmap.try_borrow_mut()
-                && let Some(prev) = t.take()
-            {
-                prev.remove();
-            }
-        });
-        vol_scale.connect_destroy(move |_| {
-            vol_seq.set(vol_seq.get().wrapping_add(1));
-            if let Ok(mut t) = vol_timer.try_borrow_mut()
-                && let Some(prev) = t.take()
-            {
-                prev.remove();
-            }
-        });
+        vol_scale.connect_unmap(move |_| cancel_debounce_timer(&seq_unmap, &timer_unmap));
+        vol_scale.connect_destroy(move |_| cancel_debounce_timer(&vol_seq, &vol_timer));
     }
 
     // Master Mute toggle
@@ -223,13 +213,8 @@ pub(super) fn wire_mic_controls(
             if fb.get() || rt.read_only_mode {
                 return;
             }
-            let seq = mic_seq_cb.get().wrapping_add(1);
-            mic_seq_cb.set(seq);
-            if let Ok(mut t) = mic_timer_cb.try_borrow_mut()
-                && let Some(prev) = t.take()
-            {
-                prev.remove();
-            }
+            cancel_debounce_timer(&mic_seq_cb, &mic_timer_cb);
+            let seq = mic_seq_cb.get();
             let seq_check = Rc::clone(&mic_seq_cb);
             let timer_done = Rc::clone(&mic_timer_cb);
             let rt_c = rt.clone();
@@ -252,22 +237,8 @@ pub(super) fn wire_mic_controls(
         });
         let timer_unmap = Rc::clone(&mic_timer);
         let seq_unmap = Rc::clone(&mic_seq);
-        mic_scale.connect_unmap(move |_| {
-            seq_unmap.set(seq_unmap.get().wrapping_add(1));
-            if let Ok(mut t) = timer_unmap.try_borrow_mut()
-                && let Some(prev) = t.take()
-            {
-                prev.remove();
-            }
-        });
-        mic_scale.connect_destroy(move |_| {
-            mic_seq.set(mic_seq.get().wrapping_add(1));
-            if let Ok(mut t) = mic_timer.try_borrow_mut()
-                && let Some(prev) = t.take()
-            {
-                prev.remove();
-            }
-        });
+        mic_scale.connect_unmap(move |_| cancel_debounce_timer(&seq_unmap, &timer_unmap));
+        mic_scale.connect_destroy(move |_| cancel_debounce_timer(&mic_seq, &mic_timer));
     }
 
     // Mic Mute toggle

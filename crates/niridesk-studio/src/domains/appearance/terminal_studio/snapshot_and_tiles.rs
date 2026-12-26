@@ -26,6 +26,7 @@ use crate::domains::{
 };
 use crate::runtime::StudioRuntime;
 
+use super::card::sanitize_terminal_error;
 use super::preview_and_helpers::{FEATURED_TERMINALS, ProbedTerminalBundle, RefreshHook};
 
 pub(super) struct TerminalSnapshotCtx {
@@ -118,13 +119,16 @@ pub(super) fn apply_terminal_probe_snapshot(
     ctx.font_dd.set_sensitive(true);
     *ctx.mono_font_items.borrow_mut() = font_values;
 
-    // Shell & Starship status
-    let shell_short = state.current_shell.as_deref().unwrap_or("sh");
-    ctx.shell_badge.set_text(shell_short);
-    let shell_base = std::path::Path::new(shell_short)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("sh");
+    // Shell & Starship status (sanitize untrusted shell paths against Bidi/control spoofing)
+    let shell_short = sanitize_terminal_error(state.current_shell.as_deref().unwrap_or("sh"), 64);
+    ctx.shell_badge.set_text(&shell_short);
+    let shell_base = sanitize_terminal_error(
+        std::path::Path::new(state.current_shell.as_deref().unwrap_or("sh"))
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("sh"),
+        32,
+    );
     let term_title = state
         .active_default
         .map(|k| k.display_name())

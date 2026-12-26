@@ -95,6 +95,7 @@ pub fn build_subtab_bar(
         let sources = Rc::clone(&pill_scroll_sources);
         Rc::new(move |slug: &str| {
             let Some(st) = st_weak.upgrade() else {
+                cancel_pill_sources(&sources);
                 return;
             };
             if st.child_by_name(slug).is_none() {
@@ -115,14 +116,14 @@ pub fn build_subtab_bar(
                 }
             }
             cancel_pill_sources(&sources);
-            if let Some(btn) = active_btn {
+            if let Some(btn) = active_btn
+                && let (Some(sc), Some(bar_root)) = (sc_weak.upgrade(), bar_weak.upgrade())
+            {
                 let next_gen = pgen.get().wrapping_add(1);
                 pgen.set(next_gen);
 
                 let btn_weak = btn.downgrade();
-                if let (Some(sc), Some(bar_root)) = (sc_weak.upgrade(), bar_weak.upgrade()) {
-                    scroll_pill_horizontally_into_view(&sc, btn.upcast_ref(), bar_root.upcast_ref());
-                }
+                scroll_pill_horizontally_into_view(&sc, btn.upcast_ref(), bar_root.upcast_ref());
                 let make_pill_pass = |slot_idx: usize| {
                     let sc_w = sc_weak.clone();
                     let b_w = btn_weak.clone();
@@ -130,11 +131,11 @@ pub fn build_subtab_bar(
                     let gen_ref = Rc::clone(&pgen);
                     let src_ref = Rc::clone(&sources);
                     move || {
-                        if let Some(slot) = src_ref.borrow_mut().get_mut(slot_idx) {
-                            *slot = None;
-                        }
                         if gen_ref.get() != next_gen {
                             return;
+                        }
+                        if let Some(slot) = src_ref.borrow_mut().get_mut(slot_idx) {
+                            *slot = None;
                         }
                         if let (Some(sc), Some(b), Some(root)) =
                             (sc_w.upgrade(), b_w.upgrade(), root_w.upgrade())

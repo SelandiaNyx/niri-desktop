@@ -7,7 +7,9 @@
 
 use niridesk_ipc::UiLocale;
 
-use super::super::snapshots_card::INITIAL_BACKUP_CAP;
+use super::super::snapshots_card::{
+    INITIAL_BACKUP_CAP, MAX_SNAPSHOT_ERROR_CHARS, sanitize_snapshot_display,
+};
 use crate::i18n_helpers::format_bytes_compact;
 
 pub(super) fn format_backup_count_badge(
@@ -67,30 +69,34 @@ pub(super) fn format_backup_meta(created_at_ms: u64, byte_len: u64) -> String {
 }
 
 pub(super) fn format_backup_load_error(err_msg: &str, loc: UiLocale) -> String {
+    let safe = sanitize_snapshot_display(err_msg, MAX_SNAPSHOT_ERROR_CHARS);
     match loc {
-        UiLocale::ZhCn => format!("读取本地配置备份目录失败：{err_msg}"),
-        UiLocale::EnUs => format!("Failed loading config backup archive: {err_msg}"),
+        UiLocale::ZhCn => format!("读取本地配置备份目录失败：{safe}"),
+        UiLocale::EnUs => format!("Failed loading config backup archive: {safe}"),
     }
 }
 
 pub(super) fn format_backup_refresh_error(err: &str, loc: UiLocale) -> String {
+    let safe = sanitize_snapshot_display(err, MAX_SNAPSHOT_ERROR_CHARS);
     match loc {
-        UiLocale::ZhCn => format!("刷新本地配置备份失败：{err}"),
-        UiLocale::EnUs => format!("Failed refreshing backup archive: {err}"),
+        UiLocale::ZhCn => format!("刷新本地配置备份失败：{safe}"),
+        UiLocale::EnUs => format!("Failed refreshing backup archive: {safe}"),
     }
 }
 
 pub(super) fn format_backup_preview_error(err: &str, loc: UiLocale) -> String {
+    let safe = sanitize_snapshot_display(err, MAX_SNAPSHOT_ERROR_CHARS);
     match loc {
-        UiLocale::ZhCn => format!("无法读取该备份文件内容：{err}"),
-        UiLocale::EnUs => format!("Unable to preview backup file: {err}"),
+        UiLocale::ZhCn => format!("无法读取该备份文件内容：{safe}"),
+        UiLocale::EnUs => format!("Unable to preview backup file: {safe}"),
     }
 }
 
 pub(super) fn format_backup_delete_error(err: &str, loc: UiLocale) -> String {
+    let safe = sanitize_snapshot_display(err, MAX_SNAPSHOT_ERROR_CHARS);
     match loc {
-        UiLocale::ZhCn => format!("删除配置备份失败：{err}"),
-        UiLocale::EnUs => format!("Failed deleting config backup: {err}"),
+        UiLocale::ZhCn => format!("删除配置备份失败：{safe}"),
+        UiLocale::EnUs => format!("Failed deleting config backup: {safe}"),
     }
 }
 
@@ -99,25 +105,29 @@ pub(super) fn format_backup_delete_confirm_body(
     backup_id: &str,
     loc: UiLocale,
 ) -> String {
+    let safe_spec = sanitize_snapshot_display(spec_id, 128);
+    let safe_bak = sanitize_snapshot_display(backup_id, 128);
     if loc.is_zh() {
-        format!("确定删除本地历史备份 {spec_id}/{backup_id} 吗？")
+        format!("确定删除本地历史备份 {safe_spec}/{safe_bak} 吗？")
     } else {
-        format!("Delete local backup archive {spec_id}/{backup_id}?")
+        format!("Delete local backup archive {safe_spec}/{safe_bak}?")
     }
 }
 
 pub(super) fn format_backup_preview_a11y(full_label: &str, loc: UiLocale) -> String {
+    let safe = sanitize_snapshot_display(full_label, 160);
     if loc.is_zh() {
-        format!("预览备份内容 {full_label}")
+        format!("预览备份内容 {safe}")
     } else {
-        format!("Preview backup {full_label}")
+        format!("Preview backup {safe}")
     }
 }
 
 pub(super) fn format_backup_delete_a11y(full_label: &str, loc: UiLocale) -> String {
+    let safe = sanitize_snapshot_display(full_label, 160);
     if loc.is_zh() {
-        format!("删除备份 {full_label}")
+        format!("删除备份 {safe}")
     } else {
-        format!("Delete backup {full_label}")
+        format!("Delete backup {safe}")
     }
 }

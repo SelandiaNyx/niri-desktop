@@ -57,9 +57,8 @@ fn sync_stream_tooltip(lbl: &gtk4::Label, app_txt: &str, pid: Option<u32>) {
 
 fn cancel_debounce_timer(seq: &Cell<u64>, timer: &RefCell<Option<glib::SourceId>>) {
     seq.set(seq.get().wrapping_add(1));
-    if let Ok(mut t) = timer.try_borrow_mut()
-        && let Some(prev) = t.take()
-    {
+    let prev = timer.try_borrow_mut().ok().and_then(|mut t| t.take());
+    if let Some(prev) = prev {
         prev.remove();
     }
 }
@@ -163,7 +162,7 @@ pub(in super::super) fn build_stream_mixer_card(
                 for w in cache.rows.values() {
                     if let Some(adj) = w.adj.upgrade() {
                         let cur = adj.value();
-                        if !cur.is_finite() {
+                        if !cur.is_finite() || cur < 0.0 {
                             adj.set_value(0.0);
                         } else if cur > max_v {
                             adj.set_value(max_v);

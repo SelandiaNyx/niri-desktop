@@ -15,9 +15,10 @@ use super::super::super::ConfigsAuditHooks;
 use super::super::editor_ui::EditorUi;
 use super::super::file_loader::LoaderHandles;
 use super::super::helpers::{
-    LiveReloadOutcome, can_edit_editor_buffer, can_save_editor_buffer, can_undo_editor_buffer,
-    can_validate_editor_buffer, format_backup_count_badge, format_save_success_message,
-    should_apply_async_editor_result, try_live_reload,
+    EDITOR_ERROR_MAX_CHARS, LiveReloadOutcome, can_edit_editor_buffer, can_save_editor_buffer,
+    can_undo_editor_buffer, can_validate_editor_buffer, format_backup_count_badge,
+    format_save_success_message, sanitize_editor_display_text, should_apply_async_editor_result,
+    try_live_reload,
 };
 use super::{ConfigMutationTargets, WeakEditorWidgets};
 use crate::domains::{BadgeKind, DomainCoordinator, confirm_destructive, set_badge_state};
@@ -241,12 +242,16 @@ pub(super) fn wire_save_button(
                                 if let Some(lbl) = w_done.editor_status_lbl.upgrade() {
                                     lbl.remove_css_class("error");
                                 }
+                                let safe_err = sanitize_editor_display_text(
+                                    &err_detail,
+                                    EDITOR_ERROR_MAX_CHARS,
+                                );
                                 match loc {
                                     UiLocale::ZhCn => format!(
-                                        "已取消管理员鉴权或受安全策略限制，系统文件未改动：{err_detail}"
+                                        "已取消管理员鉴权或受安全策略限制，系统文件未改动：{safe_err}"
                                     ),
                                     UiLocale::EnUs => format!(
-                                        "Polkit cancelled or blocked by policy; system file untouched: {err_detail}"
+                                        "Polkit cancelled or blocked by policy; system file untouched: {safe_err}"
                                     ),
                                 }
                             }
@@ -316,15 +321,15 @@ pub(super) fn wire_save_button(
         }
         if entry.requires_polkit {
             let exec = Rc::clone(&execute_save);
+            let safe_path =
+                sanitize_editor_display_text(&entry.path.display().to_string(), 256);
             let body = if loc.is_zh() {
                 format!(
-                    "即将通过管理员权限修改系统文件 {}，操作前会自动备份原内容。是否继续？",
-                    entry.path.display()
+                    "即将通过管理员权限修改系统文件 {safe_path}，操作前会自动备份原内容。是否继续？"
                 )
             } else {
                 format!(
-                    "Save changes to system file {} via Polkit administrator authentication? A local backup will be created first.",
-                    entry.path.display()
+                    "Save changes to system file {safe_path} via Polkit administrator authentication? A local backup will be created first."
                 )
             };
             confirm_destructive(

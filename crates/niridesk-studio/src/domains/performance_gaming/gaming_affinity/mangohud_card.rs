@@ -79,8 +79,8 @@ pub fn build_mangohud_card(
 
     let mh_grid = build_tile_grid(4);
 
-    let mh_buttons: Rc<RefCell<Vec<(MangoHudPreset, gtk4::Button)>>> =
-        Rc::new(RefCell::new(Vec::new()));
+    type PresetButtonRef = (MangoHudPreset, glib::WeakRef<gtk4::Button>);
+    let mh_buttons: Rc<RefCell<Vec<PresetButtonRef>>> = Rc::new(RefCell::new(Vec::new()));
 
     for preset in MangoHudPreset::ALL {
         let (title, tag, desc) = mangohud_preset_copy(preset, loc);
@@ -120,7 +120,7 @@ pub fn build_mangohud_card(
         }
 
         append_tile_to_grid(&mh_grid, &btn, 155);
-        mh_buttons.borrow_mut().push((preset, btn));
+        mh_buttons.borrow_mut().push((preset, btn.downgrade()));
     }
     mh_body.append(&mh_grid);
 
@@ -201,9 +201,9 @@ pub fn build_mangohud_card(
     let mh_req_seq = Rc::new(Cell::new(0_u64));
     let persist_mangohud: Rc<dyn Fn(MangoHudPreset, MangoHudPosition, MangoHudPreset, MangoHudPosition)> = {
         let rt = runtime.clone();
-        let badge = mh_status_badge;
-        let pci_lbl = mh_pci_lbl;
-        let pci_row_w = mh_pci_row.root;
+        let badge_w = mh_status_badge.downgrade();
+        let pci_lbl_w = mh_pci_lbl.downgrade();
+        let pci_row_w = mh_pci_row.root.downgrade();
         let coord_c = coord.clone();
         let pref_pci = preferred_pci_bdf;
         let seq_r = Rc::clone(&mh_req_seq);
@@ -218,8 +218,8 @@ pub fn build_mangohud_card(
             let seq = seq_r.get().wrapping_add(1);
             seq_r.set(seq);
             let lock = Arc::clone(&rt.perf_write_lock);
-            let badge_done = badge.clone();
-            let pci_done = pci_lbl.clone();
+            let badge_done = badge_w.clone();
+            let pci_done = pci_lbl_w.clone();
             let pci_row_done = pci_row_w.clone();
             let coord_done = coord_c.clone();
             let pci_bg = pref_pci.clone();
@@ -228,11 +228,13 @@ pub fn build_mangohud_card(
             let pos_done = Rc::clone(&cur_pos_r);
             let mh_btns_done = Rc::clone(&all_mh_r);
             let pos_seg_done = Rc::clone(&pos_seg_r);
-            set_badge_state(
-                &badge,
-                BadgeKind::Neutral,
-                tr(loc, "写入中…", "Saving..."),
-            );
+            if let Some(badge) = badge_w.upgrade() {
+                set_badge_state(
+                    &badge,
+                    BadgeKind::Neutral,
+                    tr(loc, "写入中…", "Saving..."),
+                );
+            }
             coord_c.spawn_scoped(
                 &rt,
                 async move {
@@ -247,17 +249,19 @@ pub fn build_mangohud_card(
                 move |res| match res {
                     Ok(status) => {
                         let (title, _, _) = mangohud_preset_copy(status.active_preset, loc);
-                        if seq_done.get() == seq {
-                            set_badge_state(
-                                &badge_done,
-                                BadgeKind::Ok,
-                                tr(loc, "已应用", "Applied"),
-                            );
-                            badge_done.set_tooltip_text(Some("MangoHud.conf"));
+                        if seq_done.get() == seq
+                            && let Some(b) = badge_done.upgrade()
+                        {
+                            set_badge_state(&b, BadgeKind::Ok, tr(loc, "已应用", "Applied"));
+                            b.set_tooltip_text(Some("MangoHud.conf"));
                         }
                         if let Some(bdf) = status.pci_dev {
-                            pci_done.set_text(&format!("pci_dev={bdf}"));
-                            pci_row_done.set_visible(true);
+                            if let Some(pl) = pci_done.upgrade() {
+                                pl.set_text(&format!("pci_dev={bdf}"));
+                            }
+                            if let Some(pr) = pci_row_done.upgrade() {
+                                pr.set_visible(true);
+                            }
                         }
                         let msg = match loc {
                             UiLocale::ZhCn => format!(
@@ -276,22 +280,26 @@ pub fn build_mangohud_card(
                         if seq_done.get() == seq {
                             preset_done.set(prev_preset);
                             pos_done.set(prev_pos);
-                            for (p, b) in mh_btns_done.borrow().iter() {
-                                if *p == prev_preset {
-                                    b.add_css_class("selected");
-                                } else {
-                                    b.remove_css_class("selected");
+                            for (p, b_weak) in mh_btns_done.borrow().iter() {
+                                if let Some(b) = b_weak.upgrade() {
+                                    if *p == prev_preset {
+                                        b.add_css_class("selected");
+                                    } else {
+                                        b.remove_css_class("selected");
+                                    }
                                 }
                             }
                             if let Some(seg) = pos_seg_done.borrow().as_ref() {
                                 seg.set_active(prev_pos);
                             }
-                            set_badge_state(
-                                &badge_done,
-                                BadgeKind::Err,
-                                tr(loc, "写入失败", "Save Failed"),
-                            );
-                            badge_done.set_tooltip_text(Some(&err));
+                            if let Some(b) = badge_done.upgrade() {
+                                set_badge_state(
+                                    &b,
+                                    BadgeKind::Err,
+                                    tr(loc, "写入失败", "Save Failed"),
+                                );
+                                b.set_tooltip_text(Some(&err));
+                            }
                         }
                         let msg = match loc {
                             UiLocale::ZhCn => format!("保存 MangoHud 配置失败：{err}"),
@@ -307,13 +315,24 @@ pub fn build_mangohud_card(
     {
         let seg_clear = Rc::clone(&mh_pos_seg_slot);
         let save_clear = Rc::clone(&mh_save_slot);
+        let btns_clear = Rc::clone(&mh_buttons);
         mh_card.connect_destroy(move |_| {
-            seg_clear.borrow_mut().take();
-            save_clear.borrow_mut().take();
+            if let Ok(mut s) = seg_clear.try_borrow_mut() {
+                s.take();
+            }
+            if let Ok(mut s) = save_clear.try_borrow_mut() {
+                s.take();
+            }
+            if let Ok(mut b) = btns_clear.try_borrow_mut() {
+                b.clear();
+            }
         });
     }
 
-    for (preset, btn) in mh_buttons.borrow().iter() {
+    for (preset, btn_weak) in mh_buttons.borrow().iter() {
+        let Some(btn) = btn_weak.upgrade() else {
+            continue;
+        };
         let target_preset = *preset;
         let all_mh = Rc::clone(&mh_buttons);
         let cur_preset = Rc::clone(&active_mh_preset);
@@ -328,11 +347,13 @@ pub fn build_mangohud_card(
             let prev_preset = cur_preset.get();
             let pos_now = cur_pos.get();
             cur_preset.set(target_preset);
-            for (p, b) in all_mh.borrow().iter() {
-                if *p == target_preset {
-                    b.add_css_class("selected");
-                } else {
-                    b.remove_css_class("selected");
+            for (p, b_weak) in all_mh.borrow().iter() {
+                if let Some(b) = b_weak.upgrade() {
+                    if *p == target_preset {
+                        b.add_css_class("selected");
+                    } else {
+                        b.remove_css_class("selected");
+                    }
                 }
             }
             save_mh(target_preset, pos_now, prev_preset, pos_now);

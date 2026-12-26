@@ -40,7 +40,7 @@ pub(super) struct MatrixRenderCtx {
 
 pub(super) fn build_refresh_keybinds_fn(ctx: MatrixRenderCtx) -> Rc<dyn Fn()> {
     let binds_ref = ctx.all_binds_state;
-    let search_w = ctx.kb_search;
+    let search_w = ctx.kb_search.downgrade();
     let cat_ref = ctx.selected_cat;
     let show_all_ref = ctx.show_all_keybinds;
     let rows_weak = ctx.kb_rows_box.downgrade();
@@ -54,7 +54,10 @@ pub(super) fn build_refresh_keybinds_fn(ctx: MatrixRenderCtx) -> Rc<dyn Fn()> {
         };
         clear_box_children(&rows_container);
         let binds_guard = binds_ref.borrow();
-        let q = search_w.text();
+        let q = search_w
+            .upgrade()
+            .map(|s| s.text().to_string())
+            .unwrap_or_default();
         let q_trim = q.trim();
         let active_cat = cat_ref.borrow().clone();
 
@@ -179,9 +182,9 @@ pub(super) fn build_refresh_keybinds_fn(ctx: MatrixRenderCtx) -> Rc<dyn Fn()> {
             let slot_c = self_slot_weak.clone();
             btn_show_all.connect_clicked(move |_| {
                 show_all_c.set(true);
-                if let Some(slot) = slot_c.upgrade()
-                    && let Some(ref cb) = *slot.borrow()
-                {
+                // Clone callback and drop `RefCell` borrow before calling so re-entrant teardown never panics.
+                let cb = slot_c.upgrade().and_then(|slot| slot.borrow().clone());
+                if let Some(cb) = cb {
                     cb();
                 }
             });

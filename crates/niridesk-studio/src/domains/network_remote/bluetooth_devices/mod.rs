@@ -166,7 +166,13 @@ pub(super) fn build_bluetooth_card(
                         tr(loc, "蓝牙适配器已关闭", "Adapter Off"),
                     );
                 }
-                bt_badge.set_tooltip_text(Some(&ad.address));
+                let safe_addr =
+                    adapter_controls::sanitize_bluez_text(&ad.address, adapter_controls::BLUEZ_ADDR_MAX_CHARS);
+                bt_badge.set_tooltip_text(if safe_addr.is_empty() {
+                    None
+                } else {
+                    Some(&safe_addr)
+                });
                 bt_sw.set_sensitive(!rt.read_only_mode);
                 bt_sw.set_active(ad.powered);
                 bt_sw.set_state(ad.powered);

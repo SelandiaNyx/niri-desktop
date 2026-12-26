@@ -237,9 +237,9 @@ pub(in crate::domains::configs_audit) fn build_snapshots_and_factory_card(
                 let sl = slot_weak.clone();
                 toggle_btn.connect_clicked(move |_| {
                     sa.set(!sa.get());
-                    if let Some(rc) = sl.upgrade()
-                        && let Some(ref f) = *rc.borrow()
-                    {
+                    // Clone callback and drop `RefCell` borrow before invoking.
+                    let f = sl.upgrade().and_then(|rc| rc.borrow().clone());
+                    if let Some(f) = f {
                         f();
                     }
                 });

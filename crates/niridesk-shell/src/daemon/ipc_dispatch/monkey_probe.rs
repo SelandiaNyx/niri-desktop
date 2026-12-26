@@ -56,9 +56,7 @@ pub(super) fn execute_monkey_probe(
                         }
                     }
                     if guard.has_pending_theme_housekeeping() {
-                        if let Some(timer) = guard.css_apply_timer.take() {
-                            timer.remove();
-                        }
+                        crate::daemon::remove_source_if_live(&mut guard.css_apply_timer);
                         guard.flush_deferred_theme_housekeeping_sync();
                     }
                     crate::daemon::cancel_and_flush_allocator_trim();

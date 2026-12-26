@@ -24,7 +24,7 @@ use super::super::{WallpaperDomainShared, sync_audio_mute_visual};
 use super::RotationOption;
 use super::card_actions::{PlaylistActionRefs, wire_playlist_card_actions};
 use super::helpers::{format_finish_fallback_hint, sync_playlist_badges};
-use super::queue_list::build_queue_list_rebuilder;
+use super::queue_list::{build_queue_list_rebuilder, sanitize_queue_display_text};
 
 pub(in crate::domains::wallpapers) fn build_playlist_schedule_card(
     runtime: &StudioRuntime,
@@ -195,9 +195,10 @@ pub(in crate::domains::wallpapers) fn build_playlist_schedule_card(
                 },
                 move |res| {
                     if let Err(err) = res {
+                        let safe = sanitize_queue_display_text(&err, 240);
                         let msg = match loc {
-                            UiLocale::ZhCn => format!("保存播放列表失败：{err}"),
-                            UiLocale::EnUs => format!("Failed saving playlist: {err}"),
+                            UiLocale::ZhCn => format!("保存播放列表失败：{safe}"),
+                            UiLocale::EnUs => format!("Failed saving playlist: {safe}"),
                         };
                         coord_p.toast(&msg);
                     }

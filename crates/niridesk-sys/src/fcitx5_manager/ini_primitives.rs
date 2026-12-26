@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use crate::system_ops::{SystemOpsError, atomic_write_file, create_config_backup_bytes};
+use crate::system_ops::{SystemOpsError, create_config_backup_bytes};
 
 /// Match the canonical 17 invisible Unicode Bidi/ZWSP/BOM format characters.
 pub(super) const fn is_bidi_format_char(c: char) -> bool {
@@ -298,6 +298,7 @@ pub(super) fn write_file_with_backup(
         }
         Err(e) => return Err(SystemOpsError::Io(e)),
     }
-    atomic_write_file(target, new_content.as_bytes(), 0o600)?;
+    // Enforce `reject_symlink_target = true` to match the read guard above and close NotFound TOCTOU.
+    crate::fs_safe::atomic_write_bytes_strict(target, new_content.as_bytes(), 0o600, true)?;
     Ok(())
 }

@@ -11,7 +11,7 @@ use niridesk_sys::{InputSettingsKdl, NiriAction, open_fcitx5_config};
 
 use super::helpers::{
     REPEAT_DELAY_MAX_MS, REPEAT_DELAY_MIN_MS, REPEAT_RATE_MAX, REPEAT_RATE_MIN, build_xkb_options,
-    clamp_repeat_delay, clamp_repeat_rate, parse_xkb_option,
+    clamp_repeat_delay, clamp_repeat_rate, parse_xkb_option, sanitize_input_device_text,
 };
 use super::settings_sections::{build_mouse_section, build_touchpad_section};
 use crate::domains::{
@@ -346,29 +346,31 @@ pub(in super::super) fn build_input_settings_card(
                             ));
                         }
                         Ok(Some(reload_err)) => {
+                            let safe = sanitize_input_device_text(&reload_err, 240);
                             if let Some(badge) = badge_done.upgrade() {
                                 let msg = tr(loc, "已保存 · 重载失败", "Saved · Reload Failed");
                                 set_badge_state(&badge, BadgeKind::Warn, msg);
-                                badge.set_tooltip_text(Some(&reload_err));
+                                badge.set_tooltip_text((!safe.is_empty()).then_some(safe.as_str()));
                             }
                             coord_done.toast(&match loc {
                                 UiLocale::ZhCn => {
-                                    format!("已保存 input.kdl，但实时重载失败：{reload_err}")
+                                    format!("已保存 input.kdl，但实时重载失败：{safe}")
                                 }
                                 UiLocale::EnUs => {
-                                    format!("Saved input.kdl, but live reload failed: {reload_err}")
+                                    format!("Saved input.kdl, but live reload failed: {safe}")
                                 }
                             });
                         }
                         Err(err) => {
+                            let safe = sanitize_input_device_text(&err, 240);
                             if let Some(badge) = badge_done.upgrade() {
                                 let msg = tr(loc, "校验未通过已回滚", "Validation Rolled Back");
                                 set_badge_state(&badge, BadgeKind::Err, msg);
-                                badge.set_tooltip_text(Some(&err));
+                                badge.set_tooltip_text((!safe.is_empty()).then_some(safe.as_str()));
                             }
                             coord_done.toast(&match loc {
-                                UiLocale::ZhCn => format!("保存输入设置失败：{err}"),
-                                UiLocale::EnUs => format!("Failed saving input settings: {err}"),
+                                UiLocale::ZhCn => format!("保存输入设置失败：{safe}"),
+                                UiLocale::EnUs => format!("Failed saving input settings: {safe}"),
                             });
                         }
                     }

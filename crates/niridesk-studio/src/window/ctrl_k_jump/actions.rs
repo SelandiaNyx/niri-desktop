@@ -82,6 +82,9 @@ pub(super) fn install_scrim_click_dismiss(widgets: &OverlayWidgets, close_jump: 
     let close_c = Rc::clone(close_jump);
 
     click.connect_released(move |_, _, x, y| {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
         let (Some(scrim_now), Some(dialog_now)) = (scrim_w.upgrade(), dialog_w.upgrade()) else {
             return;
         };

@@ -28,6 +28,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use super::super::super::clipboard_ops::{
     extract_safe_http_url, format_json_pretty, open_http_url_detached, transform_to_plain_text,
 };
+use super::super::super::sanitize::is_bidi_format_char;
 use super::super::color_swatches::build_color_swatch_widget;
 use super::super::listbox_and_icons::MAX_CODE_PREVIEW_CHARS;
 use crate::state::UiEvent;
@@ -45,11 +46,12 @@ pub(super) fn format_clipboard_stats_text(
     }
 }
 
-/// Strip embedded NUL bytes and bound clipboard preview length to `MAX_CODE_PREVIEW_CHARS`.
+/// Strip canonical 17 Unicode Bidi/format chars and dangerous control chars (keeping `\n`/`\t`),
+/// bounding clipboard preview length to `MAX_CODE_PREVIEW_CHARS`.
 pub(super) fn sanitize_code_preview(lossy: &str) -> String {
     lossy
         .chars()
-        .filter(|&c| c != '\0')
+        .filter(|&c| !is_bidi_format_char(c) && (!c.is_control() || c == '\n' || c == '\t'))
         .take(MAX_CODE_PREVIEW_CHARS)
         .collect()
 }
@@ -116,6 +118,7 @@ pub(super) fn render_clipboard_text_section(
     scroller.set_vexpand(true);
     let code_lbl = gtk4::Label::new(Some(&sanitized_code));
     code_lbl.add_css_class("nd-code-preview");
+    code_lbl.add_css_class("nd-user-content");
     code_lbl.set_xalign(0.0);
     code_lbl.set_yalign(0.0);
     code_lbl.set_wrap(true);

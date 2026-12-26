@@ -264,11 +264,15 @@ pub(super) fn wire_live_timer_and_cleanup(
 
             let source_id = glib::timeout_add_local(Duration::from_secs(2), move || {
                 let Some(sc) = sc_cb.upgrade() else {
-                    *slot_cb.borrow_mut() = None;
+                    if let Ok(mut s) = slot_cb.try_borrow_mut() {
+                        *s = None;
+                    }
                     return glib::ControlFlow::Break;
                 };
                 let Some(toggle) = btn_cb.upgrade() else {
-                    *slot_cb.borrow_mut() = None;
+                    if let Ok(mut s) = slot_cb.try_borrow_mut() {
+                        *s = None;
+                    }
                     return glib::ControlFlow::Break;
                 };
                 if coord_cb.generation() != expected_gen
@@ -278,7 +282,9 @@ pub(super) fn wire_live_timer_and_cleanup(
                     || !sc.is_visible()
                     || ref_cb.upgrade().is_none()
                 {
-                    *slot_cb.borrow_mut() = None;
+                    if let Ok(mut s) = slot_cb.try_borrow_mut() {
+                        *s = None;
+                    }
                     return glib::ControlFlow::Break;
                 }
                 if *tab_cb.borrow() != StudioTab::PerformanceGaming
@@ -290,7 +296,11 @@ pub(super) fn wire_live_timer_and_cleanup(
                 invoke_weak_slot(&ref_cb);
                 glib::ControlFlow::Continue
             });
-            *slot_s.borrow_mut() = Some(source_id);
+            if let Ok(mut s) = slot_s.try_borrow_mut() {
+                *s = Some(source_id);
+            } else {
+                source_id.remove();
+            }
         })
     };
 

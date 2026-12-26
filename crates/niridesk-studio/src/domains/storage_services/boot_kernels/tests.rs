@@ -5,7 +5,7 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::BootloaderKind;
 
 use super::{
-    bootloader_label, default_snapshot_description, localize_snapper_type,
+    bootloader_label, default_snapshot_description, localize_snapper_type, sanitize_error_text,
     sanitize_snapshot_description,
 };
 
@@ -100,5 +100,14 @@ fn sanitize_snapshot_description_strips_controls_and_falls_back() {
     assert_eq!(
         sanitize_snapshot_description("  pre\nupgrade\tcheck\0 ", UiLocale::EnUs),
         "preupgradecheck"
+    );
+    let all_17_bidi = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    assert_eq!(
+        sanitize_snapshot_description(all_17_bidi, UiLocale::EnUs),
+        default_snapshot_description(UiLocale::EnUs)
+    );
+    assert_eq!(
+        sanitize_error_text(&format!("  \u{202E}boom\r\n{all_17_bidi}\x07fail  ")),
+        "boom fail"
     );
 }

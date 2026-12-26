@@ -20,6 +20,8 @@ use super::{ShellCoordinator, gtk_log_guard};
 use crate::state::BackendCommand;
 use crate::surfaces::count_real_widgets;
 
+const MAX_GTK_WARNINGS: usize = 256;
+
 /// Return `true` when `key` identifies one of the 5 floating Spatial Rail islands.
 #[inline]
 pub(super) fn is_rail_surface_key(key: &str) -> bool {
@@ -67,11 +69,22 @@ impl ShellCoordinator {
     pub(super) fn drain_css_errors(&mut self) {
         let mut errs = self.css_errors.borrow_mut();
         if !errs.is_empty() {
-            self.model.gtk_warnings.extend(errs.drain(..));
+            let remaining = MAX_GTK_WARNINGS.saturating_sub(self.model.gtk_warnings.len());
+            if remaining > 0 {
+                self.model.gtk_warnings.extend(errs.drain(..).take(remaining));
+            } else {
+                errs.clear();
+            }
         }
+        drop(errs);
         let runtime_criticals = gtk_log_guard::take_captured_gtk_criticals();
         if !runtime_criticals.is_empty() {
-            self.model.gtk_warnings.extend(runtime_criticals);
+            let remaining = MAX_GTK_WARNINGS.saturating_sub(self.model.gtk_warnings.len());
+            if remaining > 0 {
+                self.model
+                    .gtk_warnings
+                    .extend(runtime_criticals.into_iter().take(remaining));
+            }
         }
     }
 

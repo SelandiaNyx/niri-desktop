@@ -159,9 +159,7 @@ pub(super) fn wire_container_action_button(
                 if let Some(b) = ref_btn_go.upgrade() {
                     b.set_sensitive(false);
                 }
-                if let Some(slot) = render_go.upgrade()
-                    && let Some(ref rf) = *slot.borrow()
-                {
+                if let Some(rf) = render_go.upgrade().and_then(|s| s.borrow().clone()) {
                     rf();
                 }
                 let busy_done = Rc::clone(&busy_go);
@@ -178,9 +176,7 @@ pub(super) fn wire_container_action_button(
                         if let Some(b) = ref_btn_done.upgrade() {
                             b.set_sensitive(true);
                         }
-                        if let Some(slot) = render_done.upgrade()
-                            && let Some(ref rf) = *slot.borrow()
-                        {
+                        if let Some(rf) = render_done.upgrade().and_then(|s| s.borrow().clone()) {
                             rf();
                         }
                         match res {
@@ -194,8 +190,8 @@ pub(super) fn wire_container_action_button(
                                     (ContainerAction::Restart, UiLocale::EnUs) => format!("Restarted container {name_done}"),
                                 };
                                 coord_done.toast(&msg);
-                                if let Some(slot) = refresh_done.upgrade()
-                                    && let Some(ref rf) = *slot.borrow()
+                                if let Some(rf) =
+                                    refresh_done.upgrade().and_then(|s| s.borrow().clone())
                                 {
                                     rf(false);
                                 }

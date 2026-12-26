@@ -12,7 +12,7 @@ pub(super) const INITIAL_SNAPSHOT_CAP: usize = 12;
 pub(in crate::domains::configs_audit::backup_reset) const INITIAL_BACKUP_CAP: usize = 40;
 pub(in crate::domains::configs_audit::backup_reset) const MAX_FETCH_BACKUPS: usize = 1000;
 const MAX_SNAPSHOT_LABEL_CHARS: usize = 120;
-pub(super) const MAX_SNAPSHOT_ERROR_CHARS: usize = 240;
+pub(in crate::domains::configs_audit::backup_reset) const MAX_SNAPSHOT_ERROR_CHARS: usize = 240;
 
 /// Returns `true` for the canonical 17 Unicode invisible/Bidi/BOM/ZWSP format characters
 /// (`U+061C`, `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`).
@@ -39,7 +39,7 @@ fn is_bidi_invisible_or_control(ch: char) -> bool {
 /// - Strips the canonical 17 invisible/Bidi/BOM/ZWSP characters and C0/C1/DEL control characters.
 /// - Truncates to `max_chars` Unicode scalar values ending with `'…'`, trimming any trailing space
 ///   immediately before `'…'`.
-pub(super) fn sanitize_snapshot_display(raw: &str, max_chars: usize) -> String {
+pub(in crate::domains::configs_audit::backup_reset) fn sanitize_snapshot_display(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }

@@ -165,6 +165,7 @@ pub(super) fn wire_dynamic_remix_controls(
                                 "未检测到可提取的静态壁纸，已保留当前种子色。",
                                 "No static wallpaper image found; keeping current seed swatches.",
                             ))
+                            .use_markup(false)
                             .timeout(3)
                             .build();
                         coord_bg.present_toast(toast);

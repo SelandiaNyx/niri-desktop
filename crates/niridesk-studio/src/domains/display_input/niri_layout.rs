@@ -20,6 +20,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{DesktopSettingsKdl, NiriAction};
 
+use super::monitors_canvas::sanitize_error_text;
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_list, build_list_row, build_section_card, build_segmented,
     set_badge_state, set_pointer,
@@ -373,25 +374,27 @@ pub(super) fn build_niri_layout_card(
                             ));
                         }
                         Ok(Some(reload_err)) => {
+                            let safe = sanitize_error_text(&reload_err, 240);
                             let msg = tr(loc, "已保存 · 重载失败", "Saved · Reload Failed");
                             set_badge_state(&badge_done, BadgeKind::Warn, msg);
-                            badge_done.set_tooltip_text(Some(&reload_err));
+                            badge_done.set_tooltip_text((!safe.is_empty()).then_some(safe.as_str()));
                             coord_done.toast(&match loc {
                                 UiLocale::ZhCn => {
-                                    format!("已保存 desktop-settings.kdl，但实时重载失败：{reload_err}")
+                                    format!("已保存 desktop-settings.kdl，但实时重载失败：{safe}")
                                 }
                                 UiLocale::EnUs => format!(
-                                    "Saved desktop-settings.kdl, but live reload failed: {reload_err}"
+                                    "Saved desktop-settings.kdl, but live reload failed: {safe}"
                                 ),
                             });
                         }
                         Err(err) => {
+                            let safe = sanitize_error_text(&err, 240);
                             let msg = tr(loc, "校验未通过已回滚", "Validation Rolled Back");
                             set_badge_state(&badge_done, BadgeKind::Err, msg);
-                            badge_done.set_tooltip_text(Some(&err));
+                            badge_done.set_tooltip_text((!safe.is_empty()).then_some(safe.as_str()));
                             coord_done.toast(&match loc {
-                                UiLocale::ZhCn => format!("保存布局设置失败：{err}"),
-                                UiLocale::EnUs => format!("Failed saving layout settings: {err}"),
+                                UiLocale::ZhCn => format!("保存布局设置失败：{safe}"),
+                                UiLocale::EnUs => format!("Failed saving layout settings: {safe}"),
                             });
                         }
                     }

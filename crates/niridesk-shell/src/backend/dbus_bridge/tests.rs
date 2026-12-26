@@ -34,3 +34,16 @@ fn sanitize_osd_text_strips_bidi_controls_and_caps_length() {
     let long: String = "x".repeat(120);
     assert_eq!(sanitize_osd_text(&long, 96).chars().count(), 96);
 }
+
+#[test]
+fn notification_id_tracker_skips_active_replaces_id_on_allocation() {
+    let mut tracker = NotificationIdTracker::new(4, 2);
+    assert_eq!(tracker.assign(1, None), 1);
+    assert_eq!(tracker.assign(2, None), 2);
+    // Fresh allocation must skip active IDs 1 and 2 rather than colliding with them.
+    assert_eq!(tracker.assign(0, None), 3);
+    assert_eq!(tracker.active_len(), 3);
+    assert!(tracker.close(1));
+    assert!(tracker.close(2));
+    assert!(tracker.close(3));
+}

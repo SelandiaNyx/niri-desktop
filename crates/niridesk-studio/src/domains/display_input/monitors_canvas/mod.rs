@@ -20,5 +20,6 @@ mod model;
 #[cfg(test)]
 mod tests;
 
+pub(in crate::domains::display_input) use apply_revert::sanitize_error_text;
 pub(in crate::domains::display_input) use card_ui::build_monitors_canvas_card;
 pub(in crate::domains::display_input) use model::initial_monitors_and_hero_summary;

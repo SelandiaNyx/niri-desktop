@@ -70,11 +70,15 @@ impl HwmonFilter {
 }
 
 /// Thermal severity classification for a temperature reading (`°C`).
+/// Guards non-finite inputs so `gtk4::ProgressBar::set_fraction` never receives `NaN`.
 pub fn classify_temp_severity(
     temp_c: f32,
     category: SensorCategory,
     loc: UiLocale,
 ) -> (BadgeKind, &'static str, f64) {
+    if !temp_c.is_finite() {
+        return (BadgeKind::Neutral, tr(loc, "无效", "Invalid"), 0.0);
+    }
     let (warn_c, crit_c) = if category == SensorCategory::Storage {
         (70.0_f32, 82.0_f32)
     } else {

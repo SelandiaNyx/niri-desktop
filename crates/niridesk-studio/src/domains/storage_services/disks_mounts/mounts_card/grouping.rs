@@ -13,7 +13,7 @@ pub(super) const MAX_DISPLAY_FIELD_CHARS: usize = 128;
 /// Upper bound on displayed mountpoint and block-device paths.
 pub(super) const MAX_DISPLAY_PATH_CHARS: usize = 256;
 /// Upper bound on displayed UDisks2 error messages.
-pub(super) const MAX_ERROR_DISPLAY_CHARS: usize = 160;
+pub(in crate::domains::storage_services) const MAX_ERROR_DISPLAY_CHARS: usize = 160;
 
 /// Canonical 17-character set of Unicode Bidi controls, word joiner, zero-width marks, and BOM.
 const fn is_bidi_or_invisible_format(ch: char) -> bool {
@@ -32,7 +32,7 @@ const fn is_bidi_or_invisible_format(ch: char) -> bool {
 ///
 /// Collapses whitespace (including `\r`, `\n`, `\t`, NBSP) *before* `char::is_control()` so line
 /// breaks separate tokens cleanly instead of fusing adjacent text into a spoofed identifier.
-pub(super) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
+pub(in crate::domains::storage_services) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }

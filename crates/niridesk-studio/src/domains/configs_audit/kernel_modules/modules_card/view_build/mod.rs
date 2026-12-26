@@ -17,6 +17,8 @@ mod probe;
 mod widgets;
 mod wiring;
 
+pub(super) use self::copy::{MODULE_ERROR_MAX_CHARS, sanitize_display_text};
+
 #[cfg(test)]
 mod tests;
 

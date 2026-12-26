@@ -53,6 +53,11 @@ impl OmniRaySurface {
             src.remove();
         }
         self.ocr_gen.set(self.ocr_gen.get().wrapping_add(1));
+        let next_icon_gen = self.lazy_icon_gen.get().wrapping_add(1).max(1);
+        self.lazy_icon_gen.set(next_icon_gen);
+        self.lazy_icon_active_gen.set(0);
+        self.lazy_icon_queue.borrow_mut().clear();
+        self.lazy_icon_queued.borrow_mut().clear();
         self.ocr_busy_clip_id.set(None);
         *self.selected_image_bytes.borrow_mut() = None;
         *self.clip_summaries_cache.borrow_mut() = None;
@@ -158,13 +163,17 @@ impl OmniRaySurface {
                 .and_then(|rows| rows.into_iter().next())
                 .and_then(|row| {
                     if row.mime_type.starts_with("text/") {
-                        model
-                            .store
-                            .get_clipboard_payload(row.id)
-                            .ok()
-                            .flatten()
-                            .map(|b| String::from_utf8_lossy(&b).into_owned())
-                            .or(row.text_preview)
+                        if row.payload_len <= 32 * 1024 {
+                            model
+                                .store
+                                .get_clipboard_payload(row.id)
+                                .ok()
+                                .flatten()
+                                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                                .or(row.text_preview)
+                        } else {
+                            row.text_preview
+                        }
                     } else {
                         None
                     }

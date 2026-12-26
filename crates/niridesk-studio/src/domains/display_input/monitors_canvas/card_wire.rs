@@ -73,41 +73,39 @@ pub(super) fn wire_monitors_canvas_controls(
         let active_rev_r = Rc::clone(&coord.active_revert_dialog);
 
         Rc::new(move || {
-            let guard = mons.borrow();
-            let Some(m) = guard.get(sel.get()) else {
-                return;
+            let (hero_txt, status_txt, raw_selector, reason, id_mode, scale_idx, dirty) = {
+                let guard = mons.borrow();
+                let Some(m) = guard.get(sel.get()) else {
+                    return;
+                };
+                let peers: Vec<&NiriOutput> = guard.iter().map(|mon| &mon.raw).collect();
+                let (lw, lh) = m.logical_size();
+                let raw_hz = m.active_mode().map_or(60.0, NiriOutputMode::refresh_hz);
+                let hz = if raw_hz.is_finite() && raw_hz > 0.0 { raw_hz } else { 60.0 };
+                let sc = if m.scale.is_finite() { m.scale.clamp(0.5, 4.0) } else { 1.0 };
+                let hero_txt = format!("{} · {hz:.0}Hz · {sc:.2}x ({lw}x{lh})", m.raw.name);
+                let vrr_txt = if !m.vrr_enabled {
+                    tr(loc, "已关闭", "Off")
+                } else if m.vrr_on_demand {
+                    tr(loc, "按需激活", "On-Demand")
+                } else {
+                    tr(loc, "始终开启", "Always On")
+                };
+                let status_txt = match loc {
+                    UiLocale::ZhCn => format!("输出 {} · 坐标 ({}, {}) · 逻辑分辨率 {lw}x{lh} · VRR：{vrr_txt}", m.raw.name, m.pos_x, m.pos_y),
+                    UiLocale::EnUs => format!("Output {} · Position ({}, {}) · Logical {lw}x{lh} · VRR: {vrr_txt}", m.raw.name, m.pos_x, m.pos_y),
+                };
+                let (raw_selector, reason) = format_selector_hint(loc, m, &peers);
+                let scale_idx = SCALE_PRESETS.iter().position(|&p| (p - sc).abs() < 0.02);
+                let dirty = monitors_differ(&guard, &base_r.borrow());
+                (hero_txt, status_txt, raw_selector, reason, m.identity_mode, scale_idx, dirty)
             };
-            let peers: Vec<&NiriOutput> = guard.iter().map(|mon| &mon.raw).collect();
-            let (lw, lh) = m.logical_size();
-            let hz = m.active_mode().map_or(60.0, NiriOutputMode::refresh_hz);
             if let Some(hero_badge) = hero_badge_w.upgrade() {
-                hero_badge.set_text(&format!(
-                    "{} · {:.0}Hz · {:.2}x ({lw}x{lh})",
-                    m.raw.name, hz, m.scale
-                ));
+                hero_badge.set_text(&hero_txt);
             }
-
-            let vrr_txt = if !m.vrr_enabled {
-                tr(loc, "已关闭", "Off")
-            } else if m.vrr_on_demand {
-                tr(loc, "按需激活", "On-Demand")
-            } else {
-                tr(loc, "始终开启", "Always On")
-            };
             if let Some(status_lbl) = status_lbl_w.upgrade() {
-                status_lbl.set_text(&match loc {
-                    UiLocale::ZhCn => format!(
-                        "输出 {} · 坐标 ({}, {}) · 逻辑分辨率 {}x{} · VRR：{}",
-                        m.raw.name, m.pos_x, m.pos_y, lw, lh, vrr_txt
-                    ),
-                    UiLocale::EnUs => format!(
-                        "Output {} · Position ({}, {}) · Logical {}x{} · VRR: {}",
-                        m.raw.name, m.pos_x, m.pos_y, lw, lh, vrr_txt
-                    ),
-                });
+                status_lbl.set_text(&status_txt);
             }
-
-            let (raw_selector, reason) = format_selector_hint(loc, m, &peers);
             if let Some(sub) = id_sub_w.as_ref().and_then(glib::WeakRef::upgrade) {
                 sub.set_text(reason);
                 sub.set_tooltip_text(Some(reason));
@@ -117,17 +115,13 @@ pub(super) fn wire_monitors_canvas_controls(
                 id_sel.set_tooltip_text(Some(&raw_selector));
             }
             if let Some(seg) = id_seg_r.borrow().as_ref() {
-                seg.set_active(m.identity_mode);
+                seg.set_active(id_mode);
             }
-
-            if let Some(idx) = SCALE_PRESETS
-                .iter()
-                .position(|&sc| (sc - m.scale).abs() < 0.02)
+            if let Some(idx) = scale_idx
                 && let Some(seg) = scale_seg_r.borrow().as_ref()
             {
                 seg.set_active(idx);
             }
-            let dirty = monitors_differ(&guard, &base_r.borrow());
             if let Some(apply_btn) = apply_btn_w.upgrade() {
                 apply_btn.set_sensitive(!rt_r.read_only_mode && !active_rev_r.get() && dirty);
             }
@@ -199,7 +193,7 @@ pub(super) fn wire_monitors_canvas_controls(
 
         drag.connect_drag_update(move |_, dx, dy| {
             let (scale_f, _, _) = *xform_u.borrow();
-            if scale_f <= 0.0001 {
+            if !scale_f.is_finite() || !dx.is_finite() || !dy.is_finite() || scale_f <= 0.0001 {
                 return;
             }
             let (sx, sy) = start_u.get();

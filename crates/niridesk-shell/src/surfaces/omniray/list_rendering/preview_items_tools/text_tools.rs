@@ -19,6 +19,7 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::apps_and_store::{EmojiEntry, SnippetCommand, SnippetEntry};
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::super::super::sanitize::{sanitize_multiline, sanitize_single_line};
 use super::super::listbox_and_icons::{OmniPreviewCtx, action_footer};
 use crate::state::UiEvent;
 
@@ -29,22 +30,22 @@ pub(super) fn snippet_cmd_copy(
 ) -> (String, String, &'static str) {
     match (cmd, locale) {
         (SnippetCommand::Add { key, text }, UiLocale::ZhCn) => (
-            format!("新增或更新片段：{key}"),
-            text.clone(),
+            format!("新增或更新片段：{}", sanitize_single_line(key)),
+            sanitize_multiline(text),
             "立即保存 (Enter)",
         ),
         (SnippetCommand::Add { key, text }, UiLocale::EnUs) => (
-            format!("Save Snippet: {key}"),
-            text.clone(),
+            format!("Save Snippet: {}", sanitize_single_line(key)),
+            sanitize_multiline(text),
             "Save Snippet (Enter)",
         ),
         (SnippetCommand::Remove { key }, UiLocale::ZhCn) => (
-            format!("删除片段：{key}"),
+            format!("删除片段：{}", sanitize_single_line(key)),
             "将从本地配置原子移除此片段条目".to_string(),
             "确认删除 (Enter)",
         ),
         (SnippetCommand::Remove { key }, UiLocale::EnUs) => (
-            format!("Remove Snippet: {key}"),
+            format!("Remove Snippet: {}", sanitize_single_line(key)),
             "Atomically remove this entry from snippets.json".to_string(),
             "Remove (Enter)",
         ),
@@ -115,13 +116,14 @@ pub(super) fn render_snippet_preview(
     locale: UiLocale,
     ctx: &OmniPreviewCtx,
 ) {
-    let hdr = gtk4::Label::new(Some(&format!(";{}", snip.key)));
+    let hdr = gtk4::Label::new(Some(&format!(";{}", sanitize_single_line(&snip.key))));
     hdr.add_css_class("nd-headline");
     hdr.add_css_class("nd-user-content");
     hdr.set_halign(gtk4::Align::Start);
     preview_box.append(&hdr);
 
-    let body = gtk4::Label::new(Some(&snip.text));
+    let clean_body = sanitize_multiline(&snip.text);
+    let body = gtk4::Label::new(Some(&clean_body));
     body.add_css_class("nd-code-preview");
     body.add_css_class("nd-user-content");
     body.set_xalign(0.0);

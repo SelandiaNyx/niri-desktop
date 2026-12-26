@@ -45,8 +45,17 @@ impl NotificationIdTracker {
         {
             prev
         } else {
-            let id = self.next_id;
-            self.next_id = self.next_id.wrapping_add(1).max(1);
+            // Skip IDs already held by active notifications (e.g. after a prior `replaces_id`
+            // jumped ahead of `next_id` or after `u32::MAX` wraparound). Bounded by `max_active + 1`
+            // iterations so pigeonhole guarantees finding an unused nonzero ID.
+            let mut id = self.next_id;
+            for _ in 0..=self.max_active {
+                if !self.active_ids.contains(&id) {
+                    break;
+                }
+                id = id.wrapping_add(1).max(1);
+            }
+            self.next_id = id.wrapping_add(1).max(1);
             if let Some(tag) = sync_tag {
                 self.record_sync_tag(tag, id);
             }
@@ -111,6 +120,11 @@ pub(super) fn spawn_notification_relay(
         while let Some(cmd) = dbus_notif_rx.recv().await {
             match cmd {
                 DbusNotificationCommand::Notify { payload, reply_tx } => {
+                    // Drop commands whose D-Bus caller already timed out before relay dequeue so
+                    // timed-out requests never create ghost notifications or pollute active IDs.
+                    if reply_tx.is_closed() {
+                        continue;
+                    }
                     let assigned = tracker.assign(payload.replaces_id, payload.sync_tag.as_deref());
                     let _ = reply_tx.send(assigned);
                     let _ = ui_tx.send(UiEvent::DbusNotificationArrived {

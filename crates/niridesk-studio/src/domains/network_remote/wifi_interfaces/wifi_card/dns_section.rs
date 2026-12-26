@@ -17,7 +17,9 @@ use niridesk_sys::{
 
 use super::super::super::{NetSyncHooks, confirm_destructive_with_cancel};
 use super::super::helpers::{dns_preset_button_label, dns_preset_tooltip};
-use super::weak_widgets::{WeakInterfaceWidgets, render_interfaces_state, sanitize_nm_display_name};
+use super::weak_widgets::{
+    WeakInterfaceWidgets, render_interfaces_state, sanitize_nm_display_name, sanitize_nm_error_text,
+};
 use crate::domains::{
     DomainCoordinator, WeakSegmentedControl, build_group_label, build_list, build_list_row,
     build_segmented, configure_ellipsize, set_pointer,
@@ -145,13 +147,13 @@ pub(super) fn build_interfaces_and_dns_section(
 
         build_segmented(&dns_opts, DnsPreset::AutomaticDhcp, move |preset| {
             if rt_d.read_only_mode || busy_d.get() {
-                if let Some(seg) = seg_d.borrow().as_ref() {
+                if let Some(seg) = seg_d.borrow().clone() {
                     seg.set_active(applied_d.get());
                 }
                 return;
             }
             let Some(conn_name) = conn_d.borrow().clone() else {
-                if let Some(seg) = seg_d.borrow().as_ref() {
+                if let Some(seg) = seg_d.borrow().clone() {
                     seg.set_active(applied_d.get());
                 }
                 return;
@@ -210,7 +212,7 @@ pub(super) fn build_interfaces_and_dns_section(
                 loc,
                 move || {
                     busy_bg.set(true);
-                    if let Some(seg) = seg_bg.borrow().as_ref() {
+                    if let Some(seg) = seg_bg.borrow().clone() {
                         seg.set_sensitive(false);
                     }
                     if let Some(btn) = refresh_bg.upgrade() {
@@ -252,7 +254,8 @@ pub(super) fn build_interfaces_and_dns_section(
                                 Ok(ifaces) => {
                                     // Drop any in-flight older read probe so it cannot revert DNS state.
                                     gen_done.set(gen_done.get().wrapping_add(1));
-                                    if let Some(ref render_fn) = *render_done.borrow() {
+                                    let render_fn = render_done.borrow().clone();
+                                    if let Some(render_fn) = render_fn {
                                         render_fn(&ifaces);
                                     }
                                     let msg = tr(
@@ -267,7 +270,7 @@ pub(super) fn build_interfaces_and_dns_section(
                                 }
                                 Err(SystemOpsError::PermissionDenied(_)) => {
                                     let can_mod = !ro_done && conn_done.borrow().is_some();
-                                    if let Some(seg) = seg_done.borrow().as_ref() {
+                                    if let Some(seg) = seg_done.borrow().clone() {
                                         seg.set_active(applied_done.get());
                                         seg.set_sensitive(can_mod);
                                     }
@@ -283,13 +286,16 @@ pub(super) fn build_interfaces_and_dns_section(
                                 }
                                 Err(err) => {
                                     let can_mod = !ro_done && conn_done.borrow().is_some();
-                                    if let Some(seg) = seg_done.borrow().as_ref() {
+                                    if let Some(seg) = seg_done.borrow().clone() {
                                         seg.set_active(applied_done.get());
                                         seg.set_sensitive(can_mod);
                                     }
+                                    let safe_err = sanitize_nm_error_text(&err.to_string());
                                     let msg = match loc {
-                                        UiLocale::ZhCn => format!("DNS 切换失败：{err}"),
-                                        UiLocale::EnUs => format!("Failed switching DNS: {err}"),
+                                        UiLocale::ZhCn => format!("DNS 切换失败：{safe_err}"),
+                                        UiLocale::EnUs => {
+                                            format!("Failed switching DNS: {safe_err}")
+                                        }
                                     };
                                     if let Some(fb) = fb_done.upgrade() {
                                         fb.set_text(&msg);
@@ -301,7 +307,7 @@ pub(super) fn build_interfaces_and_dns_section(
                     );
                 },
                 move || {
-                    if let Some(seg) = seg_cancel.borrow().as_ref() {
+                    if let Some(seg) = seg_cancel.borrow().clone() {
                         seg.set_active(applied_cancel.get());
                     }
                 },

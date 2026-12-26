@@ -93,8 +93,11 @@ impl DomainCoordinator {
 
     pub fn toast(&self, msg: &str) {
         let clean = sanitize_toast_text(msg);
+        // Disable Pango markup (AdwToast:use-markup defaults to true since Libadwaita 1.4)
+        // so dynamic names/paths/errors containing `&`, `<`, or `>` never break or inject tags.
         let toast = libadwaita::Toast::builder()
             .title(&clean)
+            .use_markup(false)
             .timeout(3)
             .build();
         self.present_toast(toast);

@@ -25,6 +25,11 @@ mod sanitize;
 mod snapshot;
 mod typography_group;
 
+pub(super) use sanitize::{
+    MAX_META_TEXT_CHARS, clamp_cursor_size_f64, clamp_font_size_f64, format_cursor_badge_text,
+    format_font_badge_text, format_icon_badge_text, sanitize_display_text,
+};
+
 #[cfg(test)]
 mod tests;
 

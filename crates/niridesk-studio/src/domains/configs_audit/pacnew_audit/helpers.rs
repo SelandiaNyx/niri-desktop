@@ -89,6 +89,60 @@ pub(in super::super) fn format_pac_kind_badge(kind: PacFileKind) -> &'static str
     kind.suffix()
 }
 
+pub(in super::super) const PAC_ERROR_MAX_CHARS: usize = 240;
+pub(in super::super) const PAC_PATH_MAX_CHARS: usize = 256;
+
+/// Returns `true` for the canonical 17 Unicode invisible/Bidi/BOM/ZWSP format characters.
+const fn is_bidi_or_invisible_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Sanitize untrusted paths or backend/Polkit errors for single-line GTK labels, tooltips,
+/// dialogs, and toasts. Collapses whitespace before stripping remaining C0/C1 controls so tokens
+/// never glue together, strips all 17 canonical Bidi/zero-width/BOM chars, and bounds output to
+/// `max_chars` Unicode scalar values ending with `'…'`.
+pub(in super::super) fn sanitize_pacnew_display_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut prev_space = true;
+    for c in raw.chars() {
+        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if is_bidi_or_invisible_char(c) || c.is_control() {
+            continue;
+        }
+        cleaned.push(c);
+        prev_space = false;
+    }
+    while cleaned.ends_with(' ') {
+        cleaned.pop();
+    }
+    if cleaned.chars().count() <= max_chars {
+        return cleaned;
+    }
+    let mut truncated: String = cleaned.chars().take(max_chars.saturating_sub(1)).collect();
+    while truncated.ends_with(' ') {
+        truncated.pop();
+    }
+    truncated.push('…');
+    truncated
+}
+
 pub(in super::super) fn format_pac_status_badge(
     entry: &PacFileEntry,
     loc: UiLocale,

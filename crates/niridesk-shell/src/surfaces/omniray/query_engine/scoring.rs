@@ -130,11 +130,11 @@ fn score_bilingual_fields(
         let mut best = 0.0_f64;
         for &(field, weight) in weighted_fields {
             let s = fuzzy_token_score(field, tok, allow_subseq) * weight;
-            if s > best {
+            if s.is_finite() && s > best {
                 best = s;
             }
         }
-        if best <= 0.0 {
+        if !best.is_finite() || best <= 0.0 {
             return None;
         }
         total += best;

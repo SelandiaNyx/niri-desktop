@@ -99,30 +99,41 @@ pub(super) fn prompt_passphrase_dialog(
 
     let cb_slot = Rc::new(RefCell::new(Some(on_submit)));
     let do_ok: Rc<dyn Fn()> = {
-        let w = win.clone();
-        let pw_c = pw.clone();
-        let err_c = err.clone();
+        let w_weak = win.downgrade();
+        let pw_w = pw.downgrade();
+        let err_w = err.downgrade();
         let cb_c = Rc::clone(&cb_slot);
         Rc::new(move || {
+            let Some(pw_c) = pw_w.upgrade() else {
+                return;
+            };
             let bytes = pw_c.text().as_bytes().to_vec();
             if bytes.is_empty() {
-                err_c.set_text(tr(loc, "口令不能为空", "Passphrase cannot be empty"));
-                err_c.set_visible(true);
+                if let Some(err_c) = err_w.upgrade() {
+                    err_c.set_text(tr(loc, "口令不能为空", "Passphrase cannot be empty"));
+                    err_c.set_visible(true);
+                }
                 return;
             }
             pw_c.set_text("");
-            w.close();
+            if let Some(w) = w_weak.upgrade() {
+                w.close();
+            }
             if let Some(f) = cb_c.borrow_mut().take() {
                 f(bytes);
             }
         })
     };
     {
-        let w = win.clone();
-        let pw_c = pw.clone();
+        let w_weak = win.downgrade();
+        let pw_w = pw.downgrade();
         cancel.connect_clicked(move |_| {
-            pw_c.set_text("");
-            w.close();
+            if let Some(pw_c) = pw_w.upgrade() {
+                pw_c.set_text("");
+            }
+            if let Some(w) = w_weak.upgrade() {
+                w.close();
+            }
         });
     }
     let ok1 = Rc::clone(&do_ok);
@@ -179,28 +190,41 @@ pub(super) fn prompt_new_ssh_key_dialog(
     root.append(&btns);
 
     let cb_slot = Rc::new(RefCell::new(Some(on_submit)));
-    let w_cancel = win.clone();
-    let pw_cancel = pw.clone();
+    let w_cancel_w = win.downgrade();
+    let pw_cancel_w = pw.downgrade();
     cancel.connect_clicked(move |_| {
-        pw_cancel.set_text("");
-        w_cancel.close();
+        if let Some(pw_c) = pw_cancel_w.upgrade() {
+            pw_c.set_text("");
+        }
+        if let Some(w) = w_cancel_w.upgrade() {
+            w.close();
+        }
     });
-    let w_ok = win.clone();
-    let comment_ok = comment_entry.clone();
+    let w_ok_w = win.downgrade();
+    let comment_ok_w = comment_entry.downgrade();
+    let pw_ok_w = pw.downgrade();
+    let err_ok_w = err.downgrade();
     ok.connect_clicked(move |_| {
+        let (Some(comment_ok), Some(pw_ok)) = (comment_ok_w.upgrade(), pw_ok_w.upgrade()) else {
+            return;
+        };
         let comment = comment_ok.text().trim().to_string();
-        let bytes = pw.text().as_bytes().to_vec();
+        let bytes = pw_ok.text().as_bytes().to_vec();
         if comment.is_empty() || bytes.is_empty() {
-            err.set_text(tr(
-                loc,
-                "请填写密钥备注和金库口令",
-                "Enter both a key comment and vault passphrase",
-            ));
-            err.set_visible(true);
+            if let Some(err_ok) = err_ok_w.upgrade() {
+                err_ok.set_text(tr(
+                    loc,
+                    "请填写密钥备注和金库口令",
+                    "Enter both a key comment and vault passphrase",
+                ));
+                err_ok.set_visible(true);
+            }
             return;
         }
-        pw.set_text("");
-        w_ok.close();
+        pw_ok.set_text("");
+        if let Some(w_ok) = w_ok_w.upgrade() {
+            w_ok.close();
+        }
         if let Some(f) = cb_slot.borrow_mut().take() {
             f(comment, *alg_cell.borrow(), bytes);
         }
@@ -259,29 +283,45 @@ pub(super) fn prompt_new_passkey_dialog(
     root.append(&btns);
 
     let cb_slot = Rc::new(RefCell::new(Some(on_submit)));
-    let w_cancel = win.clone();
-    let pw_cancel = pw.clone();
+    let w_cancel_w = win.downgrade();
+    let pw_cancel_w = pw.downgrade();
     cancel.connect_clicked(move |_| {
-        pw_cancel.set_text("");
-        w_cancel.close();
+        if let Some(pw_c) = pw_cancel_w.upgrade() {
+            pw_c.set_text("");
+        }
+        if let Some(w) = w_cancel_w.upgrade() {
+            w.close();
+        }
     });
-    let w_ok = win.clone();
-    let rp_ok = rp_entry.clone();
+    let w_ok_w = win.downgrade();
+    let rp_ok_w = rp_entry.downgrade();
+    let user_ok_w = user_entry.downgrade();
+    let pw_ok_w = pw.downgrade();
+    let err_ok_w = err.downgrade();
     ok.connect_clicked(move |_| {
+        let (Some(rp_ok), Some(user_ok), Some(pw_ok)) =
+            (rp_ok_w.upgrade(), user_ok_w.upgrade(), pw_ok_w.upgrade())
+        else {
+            return;
+        };
         let rp = rp_ok.text().trim().to_string();
-        let user = user_entry.text().trim().to_string();
-        let bytes = pw.text().as_bytes().to_vec();
+        let user = user_ok.text().trim().to_string();
+        let bytes = pw_ok.text().as_bytes().to_vec();
         if rp.is_empty() || user.is_empty() || bytes.is_empty() {
-            err.set_text(tr(
-                loc,
-                "请完整填写域名、账户名与金库口令",
-                "Enter origin hostname, account username, and passphrase",
-            ));
-            err.set_visible(true);
+            if let Some(err_ok) = err_ok_w.upgrade() {
+                err_ok.set_text(tr(
+                    loc,
+                    "请完整填写域名、账户名与金库口令",
+                    "Enter origin hostname, account username, and passphrase",
+                ));
+                err_ok.set_visible(true);
+            }
             return;
         }
-        pw.set_text("");
-        w_ok.close();
+        pw_ok.set_text("");
+        if let Some(w_ok) = w_ok_w.upgrade() {
+            w_ok.close();
+        }
         if let Some(f) = cb_slot.borrow_mut().take() {
             f(rp, user, *alg_cell.borrow(), bytes);
         }
@@ -342,32 +382,50 @@ pub(super) fn prompt_backup_dialog(
     root.append(&btns);
 
     let cb_slot = Rc::new(RefCell::new(Some(on_submit)));
-    let w_cancel = win.clone();
-    let v_c = vault_pw.clone();
-    let b_c = backup_pw.clone();
+    let w_cancel_w = win.downgrade();
+    let v_c_w = vault_pw.downgrade();
+    let b_c_w = backup_pw.downgrade();
     cancel.connect_clicked(move |_| {
-        v_c.set_text("");
-        b_c.set_text("");
-        w_cancel.close();
+        if let Some(v_c) = v_c_w.upgrade() {
+            v_c.set_text("");
+        }
+        if let Some(b_c) = b_c_w.upgrade() {
+            b_c.set_text("");
+        }
+        if let Some(w) = w_cancel_w.upgrade() {
+            w.close();
+        }
     });
-    let w_ok = win.clone();
-    let bp_ok = backup_pw.clone();
+    let w_ok_w = win.downgrade();
+    let path_ok_w = path_entry.downgrade();
+    let vp_ok_w = vault_pw.downgrade();
+    let bp_ok_w = backup_pw.downgrade();
+    let err_ok_w = err.downgrade();
     ok.connect_clicked(move |_| {
-        let p = PathBuf::from(path_entry.text().trim());
-        let vp = vault_pw.text().as_bytes().to_vec();
+        let (Some(path_ok), Some(vp_ok), Some(bp_ok)) =
+            (path_ok_w.upgrade(), vp_ok_w.upgrade(), bp_ok_w.upgrade())
+        else {
+            return;
+        };
+        let p = PathBuf::from(path_ok.text().trim());
+        let vp = vp_ok.text().as_bytes().to_vec();
         let bp = bp_ok.text().as_bytes().to_vec();
         if p.as_os_str().is_empty() || vp.is_empty() || bp.is_empty() {
-            err.set_text(tr(
-                loc,
-                "请填写备份路径与两组口令",
-                "Enter backup path and both passphrases",
-            ));
-            err.set_visible(true);
+            if let Some(err_ok) = err_ok_w.upgrade() {
+                err_ok.set_text(tr(
+                    loc,
+                    "请填写备份路径与两组口令",
+                    "Enter backup path and both passphrases",
+                ));
+                err_ok.set_visible(true);
+            }
             return;
         }
-        vault_pw.set_text("");
+        vp_ok.set_text("");
         bp_ok.set_text("");
-        w_ok.close();
+        if let Some(w_ok) = w_ok_w.upgrade() {
+            w_ok.close();
+        }
         if let Some(f) = cb_slot.borrow_mut().take() {
             f(p, vp, bp);
         }

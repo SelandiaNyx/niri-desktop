@@ -208,18 +208,25 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
         (PkgBrowserTab::Orphans, btn_tab_orphans),
         (PkgBrowserTab::AllPackages, btn_tab_all),
     ];
-    let tab_buttons_rc = Rc::new(tab_buttons);
-    for (target_tab, btn) in tab_buttons_rc.iter() {
+    let tab_buttons_weak = Rc::new(
+        tab_buttons
+            .iter()
+            .map(|(tb, b)| (*tb, b.downgrade()))
+            .collect::<Vec<_>>(),
+    );
+    for (target_tab, btn) in &tab_buttons {
         let t_tab = *target_tab;
         let tab_c = Rc::clone(&browser_tab);
         let show_all_c = Rc::clone(&browser_show_all);
-        let all_btns = Rc::clone(&tab_buttons_rc);
+        let all_btns = Rc::clone(&tab_buttons_weak);
         let render_fn = Rc::clone(&render_browser);
         btn.connect_clicked(move |_| {
             tab_c.set(t_tab);
             show_all_c.set(false);
-            for (tb, b) in all_btns.iter() {
-                set_pill_active(b, *tb == t_tab);
+            for (tb, bw) in all_btns.iter() {
+                if let Some(b) = bw.upgrade() {
+                    set_pill_active(&b, *tb == t_tab);
+                }
             }
             render_fn();
         });
@@ -227,25 +234,33 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
 
     {
         let sort_c = Rc::clone(&browser_sort);
-        let b_name = btn_sort_name.clone();
-        let b_size = btn_sort_size.clone();
+        let b_name_w = btn_sort_name.downgrade();
+        let b_size_w = btn_sort_size.downgrade();
         let render_fn = Rc::clone(&render_browser);
         btn_sort_name.connect_clicked(move |_| {
             sort_c.set(PkgSortMode::Name);
-            set_pill_active(&b_name, true);
-            set_pill_active(&b_size, false);
+            if let Some(b_name) = b_name_w.upgrade() {
+                set_pill_active(&b_name, true);
+            }
+            if let Some(b_size) = b_size_w.upgrade() {
+                set_pill_active(&b_size, false);
+            }
             render_fn();
         });
     }
     {
         let sort_c = Rc::clone(&browser_sort);
-        let b_name = btn_sort_name;
-        let b_size = btn_sort_size.clone();
+        let b_name_w = btn_sort_name.downgrade();
+        let b_size_w = btn_sort_size.downgrade();
         let render_fn = Rc::clone(&render_browser);
         btn_sort_size.connect_clicked(move |_| {
             sort_c.set(PkgSortMode::Size);
-            set_pill_active(&b_name, false);
-            set_pill_active(&b_size, true);
+            if let Some(b_name) = b_name_w.upgrade() {
+                set_pill_active(&b_name, false);
+            }
+            if let Some(b_size) = b_size_w.upgrade() {
+                set_pill_active(&b_size, true);
+            }
             render_fn();
         });
     }

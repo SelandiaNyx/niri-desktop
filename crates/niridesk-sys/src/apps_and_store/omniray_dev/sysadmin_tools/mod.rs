@@ -15,7 +15,8 @@
 //! - `systemd_tools`: Offline POSIX/`sysexits.h`/signal/systemd exit status lookup and `OnCalendar=` calculator.
 //! - `text_metrics`: UTF-8/UTF-16 text metrics (`wc`), sanitized ASCII ROT13 cipher (`rot13`), and bidirectional `u128` ms duration converter (`dur`).
 //! - `encoding_tools`: RFC 4648 Base32 (`b32`), offline JSON validator/minifier with iterative depth cap (`json`), and canonical bidirectional Roman numeral converter (`roman`).
-//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, `tests_v11`, `tests_v12`, & `tests_v13`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, v11 slug/glob/IEEE-754 tools, v12 `wc`/`rot13`/`dur` tools, and v13 `b32`/`json`/`roman` tools.
+//! - `math_bit_tools`: Euclidean GCD & checked `u128` LCM (`gcd`), bounded deterministic primality test & factorization (`prime`), and non-echoing Shannon entropy analyzer (`entropy`).
+//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, `tests_v11`, `tests_v12`, `tests_v13`, & `tests_v14`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, v11 slug/glob/IEEE-754 tools, v12 `wc`/`rot13`/`dur` tools, v13 `b32`/`json`/`roman` tools, and v14 `gcd`/`prime`/`entropy` tools.
 //!
 //! - **Explicitly does NOT own**: Core crypto/encoding/CIDR tools (`core_tools.rs`) or launcher UI.
 
@@ -26,6 +27,7 @@ mod data_tools;
 mod dev_calc;
 mod dev_formats;
 mod encoding_tools;
+mod math_bit_tools;
 mod net_crypto_tools;
 mod ports_and_display;
 mod ref_tools;
@@ -54,6 +56,8 @@ mod tests_v11;
 mod tests_v12;
 #[cfg(test)]
 mod tests_v13;
+#[cfg(test)]
+mod tests_v14;
 
 pub(super) use arch_vercmp::eval_arch_vercmp;
 pub(super) use cron::eval_cron;
@@ -64,6 +68,7 @@ pub(super) use data_tools::{eval_bits, eval_hex, eval_ip};
 pub(super) use dev_calc::{eval_base, eval_freq, eval_netmask, eval_period, eval_ppi};
 pub(super) use dev_formats::{eval_glob, eval_ieee, eval_slug};
 pub(super) use encoding_tools::{eval_b32, eval_json, eval_roman};
+pub(super) use math_bit_tools::{eval_entropy, eval_gcd, eval_prime};
 pub(super) use net_crypto_tools::{eval_html, eval_jwt, eval_mac};
 pub(super) use ports_and_display::{eval_display_aspect, eval_port_lookup};
 pub(super) use ref_tools::{eval_ascii, eval_mime, eval_semver};

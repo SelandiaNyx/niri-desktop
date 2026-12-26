@@ -36,6 +36,7 @@ use crate::domains::{
 };
 use crate::runtime::StudioRuntime;
 
+pub(super) use self::actions::sanitize_terminal_error;
 use self::actions::wire_card_actions;
 use self::preview_sync::wire_card_sync;
 

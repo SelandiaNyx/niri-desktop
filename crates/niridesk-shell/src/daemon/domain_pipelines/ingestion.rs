@@ -13,8 +13,56 @@ use niridesk_wayland::{MAX_CLIPBOARD_BYTES, is_secret_selection};
 
 use super::super::{MAX_ARCHIVED_NOTIFICATIONS, ShellCoordinator};
 use crate::notifications_dbus::IncomingDbusNotification;
-use crate::state::{OmniMode, now_epoch_ms};
+use crate::state::{OmniMode, SecretBytes, now_epoch_ms};
 use crate::surfaces::toast::ToastItem;
+
+const MAX_ACTIVE_DBUS_EXT_IDS: usize = 512;
+
+/// Canonical 17-character Unicode Bidi formatting filter (Trojan Source class).
+#[inline]
+const fn is_bidi_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+fn sanitize_clipboard_preview(payload: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(&payload[..payload.len().min(256)]);
+    let mut out = String::with_capacity(raw.len().min(256));
+    let mut count = 0usize;
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if count > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch == '\0' || ch.is_control() || is_bidi_format_char(ch) {
+            continue;
+        }
+        if pending_space {
+            if count >= 64 {
+                break;
+            }
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count >= 64 {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
 
 impl ShellCoordinator {
     /// Ingest a clipboard item into SQLite WAL (ignoring `x-kde-passwordManagerHint` secrets and `>16MiB` blobs).
@@ -23,6 +71,7 @@ impl ShellCoordinator {
             return;
         }
         if is_secret_selection(std::slice::from_ref(&mime_type), Some(&payload)) {
+            drop(SecretBytes::new(payload));
             return;
         }
 
@@ -32,11 +81,7 @@ impl ShellCoordinator {
             let preview = if mime_type.starts_with("image/") {
                 format!("[{} · {}B]", mime_type, payload.len())
             } else {
-                String::from_utf8_lossy(&payload[..payload.len().min(256)])
-                    .chars()
-                    .filter(|&c| c != '\0')
-                    .take(64)
-                    .collect()
+                sanitize_clipboard_preview(&payload)
             };
             let _ = self.event_tx.send(DaemonEvent::ClipboardUpdated {
                 entry_id,
@@ -76,10 +121,12 @@ impl ShellCoordinator {
         }
         let effective_urgency = decision.effective_urgency;
 
+        let mut replaced_prev = false;
         let effective_ext_id = if let Some(ref tag) = notif.sync_tag {
             if let Some(&prev_ext) = self.model.sync_tag_to_ext_id.get(tag) {
-                if let Some(&prev_db) = self.model.ext_id_to_db_id.get(&prev_ext) {
+                if let Some(prev_db) = self.model.ext_id_to_db_id.remove(&prev_ext) {
                     let _ = self.model.store.delete_notification(prev_db);
+                    replaced_prev = true;
                 }
                 prev_ext
             } else {
@@ -92,20 +139,37 @@ impl ShellCoordinator {
                 assigned_ext_id
             }
         } else {
-            if notif.replaces_id != 0
-                && let Some(&prev_db) = self.model.ext_id_to_db_id.get(&notif.replaces_id)
-            {
-                let _ = self.model.store.delete_notification(prev_db);
+            if notif.replaces_id != 0 {
+                if let Some(prev_db) = self.model.ext_id_to_db_id.remove(&notif.replaces_id) {
+                    let _ = self.model.store.delete_notification(prev_db);
+                    replaced_prev = true;
+                }
+                self.model.active_dbus_ext_ids.remove(&notif.replaces_id);
+                self.model
+                    .sync_tag_to_ext_id
+                    .retain(|_, v| *v != notif.replaces_id);
             }
             assigned_ext_id
         };
         if effective_ext_id > 0 {
+            if self.model.active_dbus_ext_ids.len() >= MAX_ACTIVE_DBUS_EXT_IDS
+                && !self.model.active_dbus_ext_ids.contains(&effective_ext_id)
+            {
+                let db_map = &self.model.ext_id_to_db_id;
+                self.model
+                    .active_dbus_ext_ids
+                    .retain(|id| db_map.contains_key(id));
+                if self.model.active_dbus_ext_ids.len() >= MAX_ACTIVE_DBUS_EXT_IDS {
+                    self.model.active_dbus_ext_ids.clear();
+                }
+            }
             self.model.active_dbus_ext_ids.insert(effective_ext_id);
         }
 
         let mut db_id = -1_i64;
         if decision.archive_to_drawer {
-            if effective_ext_id.is_multiple_of(32)
+            if (effective_ext_id.is_multiple_of(32)
+                || self.model.ext_id_to_db_id.len() >= MAX_ARCHIVED_NOTIFICATIONS)
                 && let Ok(removed_ext_ids) = self
                     .model
                     .store
@@ -136,11 +200,12 @@ impl ShellCoordinator {
                 })
                 .unwrap_or(0);
 
-            let replaced_existing = self
-                .model
-                .ext_id_to_db_id
-                .insert(effective_ext_id, db_id)
-                .is_some();
+            let replaced_existing = replaced_prev
+                || self
+                    .model
+                    .ext_id_to_db_id
+                    .insert(effective_ext_id, db_id)
+                    .is_some();
             if drawer_open {
                 self.model.snapshot.unread_notifications = 0;
             } else if replaced_existing || effective_ext_id.is_multiple_of(32) {

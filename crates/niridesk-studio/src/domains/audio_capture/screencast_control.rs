@@ -26,6 +26,64 @@ use crate::domains::{
 };
 use crate::runtime::StudioRuntime;
 
+/// Max visible Unicode scalar values for sanitized compositor output names.
+const MAX_OUTPUT_NAME_CHARS: usize = 64;
+
+/// Canonical 17-char set of Unicode Bidi overrides/isolates/marks, ZWSP/ZWNJ/ZWJ, WJ, and BOM.
+const fn is_bidi_or_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Whitespace-first bounded sanitization for untrusted compositor output names shown in labels.
+fn sanitize_cast_display_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut out_len = 0_usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if ch.is_control() || is_bidi_or_format_char(ch) {
+            continue;
+        }
+        let need = usize::from(pending_space) + 1;
+        if out_len.saturating_add(need) > max_chars {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            out_len += 1;
+            pending_space = false;
+        }
+        out.push(ch);
+        out_len += 1;
+    }
+    if truncated {
+        while out_len >= max_chars && out.pop().is_some() {
+            out_len -= 1;
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+    }
+    out
+}
+
 /// Build Card `"capture-dynamic-cast"` for Domain 4 Sub-Tab `"capture"`.
 pub(super) fn build_screencast_control_card(
     runtime: &StudioRuntime,
@@ -77,16 +135,18 @@ pub(super) fn build_screencast_control_card(
 
     let load_casts = {
         let rt = runtime.clone();
-        let list_c = casts_list.clone();
-        let badge_c = count_badge.clone();
+        let coord_c = coord.clone();
+        let list_w = casts_list.downgrade();
+        let badge_w = count_badge.downgrade();
         move || {
             if rt.read_only_mode {
                 return;
             }
             let rt_inner = rt.clone();
-            let list_done = list_c.clone();
-            let badge_done = badge_c.clone();
-            rt.spawn_on_main(
+            let list_done_w = list_w.clone();
+            let badge_done_w = badge_w.clone();
+            coord_c.spawn_scoped(
+                &rt,
                 async move {
                     let client = NiriClient::from_env()?;
                     let casts = client.casts().await?;
@@ -113,7 +173,13 @@ pub(super) fn build_screencast_control_card(
                         casts, windows, outputs,
                     ))
                 },
-                move |res| match res {
+                move |res| {
+                    let (Some(list_done), Some(badge_done)) =
+                        (list_done_w.upgrade(), badge_done_w.upgrade())
+                    else {
+                        return;
+                    };
+                    match res {
                     Ok((casts, windows, outputs)) => {
                         while let Some(ch) = list_done.first_child() {
                             list_done.remove(&ch);
@@ -133,19 +199,32 @@ pub(super) fn build_screencast_control_card(
                         };
                         set_badge_state(&badge_done, BadgeKind::Warn, &count_txt);
                         for cast in casts {
-                            let target_str = match cast.target {
-                                NiriCastTarget::Nothing {} => {
-                                    tr(loc, "当前无画面（已清空）", "No target (cleared)").to_string()
+                            let (target_str, target_is_user) = match cast.target {
+                                NiriCastTarget::Nothing {} => (
+                                    tr(loc, "当前无画面（已清空）", "No target (cleared)")
+                                        .to_string(),
+                                    false,
+                                ),
+                                NiriCastTarget::Output { ref name } => {
+                                    let safe_name =
+                                        sanitize_cast_display_text(name, MAX_OUTPUT_NAME_CHARS);
+                                    let txt = match loc {
+                                        UiLocale::ZhCn => format!("显示器 {safe_name}"),
+                                        UiLocale::EnUs => format!("Monitor {safe_name}"),
+                                    };
+                                    (txt, true)
                                 }
-                                NiriCastTarget::Output { ref name } => match loc {
-                                    UiLocale::ZhCn => format!("显示器 {name}"),
-                                    UiLocale::EnUs => format!("Monitor {name}"),
-                                },
-                                NiriCastTarget::Window { id } => match loc {
-                                    UiLocale::ZhCn => format!("窗口 #{id}"),
-                                    UiLocale::EnUs => format!("Window #{id}"),
-                                },
-                                NiriCastTarget::Other => tr(loc, "未知目标", "Unknown target").to_string(),
+                                NiriCastTarget::Window { id } => (
+                                    match loc {
+                                        UiLocale::ZhCn => format!("窗口 #{id}"),
+                                        UiLocale::EnUs => format!("Window #{id}"),
+                                    },
+                                    false,
+                                ),
+                                NiriCastTarget::Other => (
+                                    tr(loc, "未知目标", "Unknown target").to_string(),
+                                    false,
+                                ),
                             };
                             let kind_str = match cast.kind {
                                 NiriCastKind::PipeWire => "PipeWire",
@@ -172,6 +251,9 @@ pub(super) fn build_screencast_control_card(
                                 Some(&sub),
                                 false,
                             );
+                            if target_is_user {
+                                row.title.add_css_class("nd-user-content");
+                            }
 
                             if cast.is_dynamic_target {
                                 let win_target_id = windows.first().map(|w| w.id);
@@ -259,6 +341,7 @@ pub(super) fn build_screencast_control_card(
                         );
                         render_empty(&list_done);
                     }
+                    }
                 },
             );
         }
@@ -271,27 +354,14 @@ pub(super) fn build_screencast_control_card(
     load_casts();
 
     // Privacy shield summary row linking straight to Domain 9 custom window rules.
-    let niri_dir = runtime
-        .niri_root_config
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .to_path_buf();
-    let shielded_count = if runtime.read_only_mode {
-        0usize
-    } else {
-        load_custom_window_rules(&niri_dir)
-            .into_iter()
-            .filter(|r| r.enabled && r.block_out_from_screencast)
-            .count()
+    let init_privacy_title = match loc {
+        UiLocale::ZhCn => "隐私防窥规则：检测中…",
+        UiLocale::EnUs => "Privacy Shield: checking…",
     };
     let privacy_list = build_list();
-    let privacy_title = match loc {
-        UiLocale::ZhCn => format!("隐私防窥规则：已保护 {shielded_count} 个应用"),
-        UiLocale::EnUs => format!("Privacy Shield: {shielded_count} protected rule(s)"),
-    };
     let privacy_row = build_list_row(
         Some("security-high-symbolic"),
-        &privacy_title,
+        init_privacy_title,
         Some(tr(
             loc,
             "在通知与规则页面为敏感应用开启防投屏屏蔽",
@@ -299,6 +369,44 @@ pub(super) fn build_screencast_control_card(
         )),
         false,
     );
+    if !runtime.read_only_mode {
+        let niri_dir = runtime
+            .niri_root_config
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf();
+        let title_w = privacy_row.title.downgrade();
+        coord.spawn_scoped(
+            runtime,
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    load_custom_window_rules(&niri_dir)
+                        .into_iter()
+                        .filter(|r| r.enabled && r.block_out_from_screencast)
+                        .count()
+                })
+                .await
+                .unwrap_or(0)
+            },
+            move |shielded_count| {
+                if let Some(title_lbl) = title_w.upgrade() {
+                    let privacy_title = match loc {
+                        UiLocale::ZhCn => format!("隐私防窥规则：已保护 {shielded_count} 个应用"),
+                        UiLocale::EnUs => {
+                            format!("Privacy Shield: {shielded_count} protected rule(s)")
+                        }
+                    };
+                    title_lbl.set_text(&privacy_title);
+                }
+            },
+        );
+    } else {
+        let privacy_title = match loc {
+            UiLocale::ZhCn => "隐私防窥规则：已保护 0 个应用",
+            UiLocale::EnUs => "Privacy Shield: 0 protected rule(s)",
+        };
+        privacy_row.title.set_text(privacy_title);
+    }
     let jump_btn = gtk4::Button::with_label(tr(loc, "前往规则", "Open Rules"));
     jump_btn.add_css_class("nd-pill-btn");
     set_pointer(&jump_btn);

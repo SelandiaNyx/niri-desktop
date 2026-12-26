@@ -21,6 +21,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{DesktopSettingsKdl, InputSettingsKdl, NiriAction, NiriClient};
 
+use super::monitors_canvas::sanitize_error_text;
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_disclosure, build_list, build_list_row, build_section_card,
     build_segmented, set_badge_state, set_pointer,
@@ -450,12 +451,13 @@ pub(super) fn build_overview_gestures_card(
                             );
                         }
                         Err(e) => {
+                            let safe = sanitize_error_text(&e.to_string(), 240);
                             set_badge_state(
                                 &badge_done,
                                 BadgeKind::Err,
                                 tr(loc, "保存失败", "Save Failed"),
                             );
-                            badge_done.set_tooltip_text(Some(&e.to_string()));
+                            badge_done.set_tooltip_text((!safe.is_empty()).then_some(safe.as_str()));
                         }
                     }
                 },

@@ -108,8 +108,8 @@ pub(super) fn build_perf_modes_card(
 
     let mode_grid = build_tile_grid(4);
 
-    let mode_buttons: Rc<RefCell<Vec<(PerfMode, gtk4::Button)>>> =
-        Rc::new(RefCell::new(Vec::new()));
+    type ModeButtonRef = (PerfMode, glib::WeakRef<gtk4::Button>);
+    let mode_buttons: Rc<RefCell<Vec<ModeButtonRef>>> = Rc::new(RefCell::new(Vec::new()));
 
     for mode in PerfMode::ALL {
         let (title, desc, css_slug) = perf_mode_copy(mode, loc);
@@ -161,7 +161,7 @@ pub(super) fn build_perf_modes_card(
             btn.set_tooltip_text(Some(&full_tip));
         }
         append_tile_to_grid(&mode_grid, &btn, 160);
-        mode_buttons.borrow_mut().push((mode, btn));
+        mode_buttons.borrow_mut().push((mode, btn.downgrade()));
     }
     if runtime.read_only_mode {
         auto_switch.set_sensitive(false);
@@ -171,28 +171,36 @@ pub(super) fn build_perf_modes_card(
     let perf_state = Rc::new(RefCell::new(initial.user_state.performance.clone()));
     let active_mode_state = Rc::new(std::cell::Cell::new(init_mode));
     let active_auto_state = Rc::new(std::cell::Cell::new(initial.shell_snapshot.perf_auto));
+    // Weak widget refs break `btn -> sync_ui/persist_perf -> mode_buttons -> btn` and
+    // `auto_switch -> sync_ui/persist_perf -> auto_switch` strong GTK reference cycles.
     let sync_mode_ui: Rc<dyn Fn(PerfMode, bool)> = {
         let all_m = Rc::clone(&mode_buttons);
-        let h_badge = hero_badge.clone();
-        let auto_sw = auto_switch.clone();
+        let h_badge = hero_badge.downgrade();
+        let auto_sw = auto_switch.downgrade();
         let mode_st = Rc::clone(&active_mode_state);
         let auto_st = Rc::clone(&active_auto_state);
         Rc::new(move |mode, auto_on| {
             mode_st.set(mode);
             auto_st.set(auto_on);
-            for (m, b) in all_m.borrow().iter() {
-                if *m == mode {
-                    b.add_css_class("selected");
-                } else {
-                    b.remove_css_class("selected");
+            for (m, b_weak) in all_m.borrow().iter() {
+                if let Some(b) = b_weak.upgrade() {
+                    if *m == mode {
+                        b.add_css_class("selected");
+                    } else {
+                        b.remove_css_class("selected");
+                    }
                 }
             }
-            if auto_sw.is_active() != auto_on {
-                auto_sw.set_active(auto_on);
-                auto_sw.set_state(auto_on);
+            if let Some(sw) = auto_sw.upgrade()
+                && sw.is_active() != auto_on
+            {
+                sw.set_active(auto_on);
+                sw.set_state(auto_on);
             }
             let (m_title, _, _) = perf_mode_copy(mode, loc);
-            h_badge.set_text(&format_perf_hero_badge(m_title, auto_on, loc));
+            if let Some(hb) = h_badge.upgrade() {
+                hb.set_text(&format_perf_hero_badge(m_title, auto_on, loc));
+            }
         })
     };
 
@@ -206,8 +214,9 @@ pub(super) fn build_perf_modes_card(
             if rt.read_only_mode {
                 return;
             }
-            {
+            let prev_work_mode = {
                 let mut g = perf_ref.borrow_mut();
+                let saved_work_mode = g.work_mode.clone();
                 if let Some(m) = mode_opt {
                     g.mode = m.as_slug().to_string();
                     if m != PerfMode::Gaming {
@@ -217,7 +226,8 @@ pub(super) fn build_perf_modes_card(
                 if let Some(a) = auto_opt {
                     g.auto_dynamic = a;
                 }
-            }
+                saved_work_mode
+            };
             let lock = Arc::clone(&rt.perf_write_lock);
             let sock = rt.socket_path.clone();
             let orch = Arc::clone(&rt.perf_orchestrator);
@@ -291,6 +301,7 @@ pub(super) fn build_perf_modes_card(
                         {
                             let mut g = perf_revert.borrow_mut();
                             g.mode = prev_mode.as_slug().to_string();
+                            g.work_mode = prev_work_mode;
                             g.auto_dynamic = prev_auto;
                         }
                         rb_ui(prev_mode, prev_auto);
@@ -312,7 +323,10 @@ pub(super) fn build_perf_modes_card(
         })
     };
 
-    for (mode, btn) in mode_buttons.borrow().iter() {
+    for (mode, btn_weak) in mode_buttons.borrow().iter() {
+        let Some(btn) = btn_weak.upgrade() else {
+            continue;
+        };
         let target_mode = *mode;
         let rt = runtime.clone();
         let sync_ui = Rc::clone(&sync_mode_ui);

@@ -19,6 +19,7 @@ mod list_rendering;
 mod power_modes;
 mod preview_and_state;
 mod query_engine;
+mod sanitize;
 #[cfg(test)]
 mod tests;
 mod ui_chrome;
@@ -310,6 +311,14 @@ impl OmniRaySurface {
     pub fn animate_close(&self, reduced_motion: bool) {
         self.disarm_clear_clip();
         self.disarm_sigkill();
+        if let Some(src) = self.preview_debounce_timer.borrow_mut().take() {
+            src.remove();
+        }
+        let next_icon_gen = self.lazy_icon_gen.get().wrapping_add(1).max(1);
+        self.lazy_icon_gen.set(next_icon_gen);
+        self.lazy_icon_active_gen.set(0);
+        self.lazy_icon_queue.borrow_mut().clear();
+        self.lazy_icon_queued.borrow_mut().clear();
         self.ocr_gen.set(self.ocr_gen.get().wrapping_add(1));
         self.ocr_busy_clip_id.set(None);
         *self.selected_image_bytes.borrow_mut() = None;

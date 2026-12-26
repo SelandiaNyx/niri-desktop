@@ -96,7 +96,11 @@ impl CssCacheKey {
             corner_profile: theme.corner_profile,
             reduced_motion: theme.reduced_motion,
             opacity_bits: theme.opacity_override.map_or(0, f32::to_bits),
-            font_scale_bits: (theme.font_scale * 1000.0).round() as u32,
+            font_scale_bits: if theme.font_scale.is_finite() {
+                (theme.font_scale.clamp(0.0, 10.0) * 1000.0).round() as u32
+            } else {
+                1000
+            },
             optical_frost_ring: theme.optical_frost_ring,
             ui_sans_family: theme.ui_sans_family.clone(),
             cjk_fallback_family: theme.cjk_fallback_family.clone(),
@@ -130,6 +134,8 @@ pub(super) fn resolve_font_overrides_from_appearance(
     let mono_override = (!saved_mono.is_empty() && saved_mono != "JetBrainsMono Nerd Font")
         .then_some(saved_mono);
     let mono_sz = appearance.mono_size;
-    let mono_size_override = ((mono_sz - 11.5).abs() > 0.05).then_some(mono_sz as f32);
+    let mono_size_override =
+        (mono_sz.is_finite() && (6.0..=32.0).contains(&mono_sz) && (mono_sz - 11.5).abs() > 0.05)
+            .then_some(mono_sz as f32);
     (ui_override, mono_override, mono_size_override)
 }

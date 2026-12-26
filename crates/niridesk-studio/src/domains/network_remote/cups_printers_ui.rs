@@ -26,6 +26,77 @@ use crate::domains::{
 };
 use crate::runtime::StudioRuntime;
 
+const CUPS_LABEL_MAX_CHARS: usize = 96;
+const CUPS_ERROR_MAX_CHARS: usize = 200;
+
+/// Canonical 17-char set of Unicode Bidi overrides/isolates/marks, ZWSP/ZWNJ/ZWJ, WJ, and BOM.
+const fn is_bidi_or_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Whitespace-first bounded sanitization for untrusted IPP printer/job strings and errors.
+fn sanitize_cups_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut out_len = 0_usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if is_bidi_or_format_char(ch) || ch.is_control() {
+            continue;
+        }
+        let need = usize::from(pending_space) + 1;
+        if out_len.saturating_add(need) > max_chars {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            out_len += 1;
+            pending_space = false;
+        }
+        out.push(ch);
+        out_len += 1;
+    }
+    if truncated {
+        while out_len >= max_chars && out.pop().is_some() {
+            out_len -= 1;
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+    }
+    out
+}
+
+fn format_cups_error(raw: &str, loc: UiLocale) -> String {
+    let cleaned = sanitize_cups_text(raw, CUPS_ERROR_MAX_CHARS);
+    let body = if cleaned.is_empty() {
+        tr(loc, "未知错误", "unknown error").to_string()
+    } else {
+        cleaned
+    };
+    match loc {
+        UiLocale::ZhCn => format!("打印操作失败：{body}"),
+        UiLocale::EnUs => format!("Print action failed: {body}"),
+    }
+}
+
 /// Build Domain 5 card `"net-cups-printers"`.
 pub(in crate::domains::network_remote) fn build_cups_printers_card(
     runtime: &StudioRuntime,
@@ -57,17 +128,22 @@ pub(in crate::domains::network_remote) fn build_cups_printers_card(
     let do_refresh: Rc<dyn Fn()> = {
         let rt = runtime.clone();
         let cd = coord.clone();
-        let pl = printers_list;
-        let jl = jobs_list;
-        let jlbl = jobs_label;
+        let pl_w = printers_list.downgrade();
+        let jl_w = jobs_list.downgrade();
+        let jlbl_w = jobs_label.downgrade();
         let ro = runtime.read_only_mode;
         Rc::new(move || {
             let rt_bg = rt.clone();
             let cd_done = cd.clone();
-            let pl_d = pl.clone();
-            let jl_d = jl.clone();
-            let jlbl_d = jlbl.clone();
+            let pl_dw = pl_w.clone();
+            let jl_dw = jl_w.clone();
+            let jlbl_dw = jlbl_w.clone();
             cd.spawn_scoped(&rt, probe_cups_snapshot(), move |snap: CupsSnapshot| {
+                let (Some(pl_d), Some(jl_d), Some(jlbl_d)) =
+                    (pl_dw.upgrade(), jl_dw.upgrade(), jlbl_dw.upgrade())
+                else {
+                    return;
+                };
                 clear_box_children(&pl_d);
                 clear_box_children(&jl_d);
 
@@ -94,15 +170,17 @@ pub(in crate::domains::network_remote) fn build_cups_printers_card(
                     ));
                 } else {
                     for p in &snap.printers {
-                        let sub = if p.make_model.is_empty() {
-                            p.info.clone()
+                        let safe_name = sanitize_cups_text(&p.name, CUPS_LABEL_MAX_CHARS);
+                        let raw_sub = if p.make_model.is_empty() {
+                            &p.info
                         } else {
-                            p.make_model.clone()
+                            &p.make_model
                         };
+                        let safe_sub = sanitize_cups_text(raw_sub, CUPS_LABEL_MAX_CHARS);
                         let row = build_list_row(
                             Some("printer-symbolic"),
-                            &p.name,
-                            if sub.is_empty() { None } else { Some(&sub) },
+                            if safe_name.is_empty() { "—" } else { &safe_name },
+                            if safe_sub.is_empty() { None } else { Some(&safe_sub) },
                             false,
                         );
                         row.title.add_css_class("nd-user-content");
@@ -152,7 +230,7 @@ pub(in crate::domains::network_remote) fn build_cups_printers_card(
                                     },
                                     move |r| match r {
                                         Ok(()) => cd_end.toast(tr(loc, "已设为默认打印机。", "Default printer updated.")),
-                                        Err(e) => cd_end.toast(&e.to_string()),
+                                        Err(e) => cd_end.toast(&format_cups_error(&e.to_string(), loc)),
                                     },
                                 );
                             });
@@ -191,7 +269,7 @@ pub(in crate::domains::network_remote) fn build_cups_printers_card(
                                     } else {
                                         tr(loc, "打印机已恢复。", "Printer resumed.")
                                     }),
-                                    Err(e) => cd_end.toast(&e.to_string()),
+                                    Err(e) => cd_end.toast(&format_cups_error(&e.to_string(), loc)),
                                 },
                             );
                         });
@@ -208,12 +286,16 @@ pub(in crate::domains::network_remote) fn build_cups_printers_card(
                     jl_d.append(&idle);
                 } else {
                     for j in &snap.jobs {
-                        let title = if j.title.is_empty() {
+                        let safe_title = sanitize_cups_text(&j.title, CUPS_LABEL_MAX_CHARS);
+                        let safe_printer =
+                            sanitize_cups_text(&j.printer_name, CUPS_LABEL_MAX_CHARS);
+                        let safe_state = sanitize_cups_text(&j.state, CUPS_LABEL_MAX_CHARS);
+                        let title = if safe_title.is_empty() {
                             format!("#{}", j.id)
                         } else {
-                            format!("#{} · {}", j.id, j.title)
+                            format!("#{} · {safe_title}", j.id)
                         };
-                        let sub = format!("{} · {}", j.printer_name, j.state);
+                        let sub = format!("{safe_printer} · {safe_state}");
                         let row = build_list_row(
                             Some("document-print-symbolic"),
                             &title,
@@ -238,7 +320,7 @@ pub(in crate::domains::network_remote) fn build_cups_printers_card(
                                 },
                                 move |r| match r {
                                     Ok(()) => cd_end.toast(tr(loc, "已取消打印任务。", "Print job canceled.")),
-                                    Err(e) => cd_end.toast(&e.to_string()),
+                                    Err(e) => cd_end.toast(&format_cups_error(&e.to_string(), loc)),
                                 },
                             );
                         });

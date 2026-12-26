@@ -13,7 +13,10 @@ use niridesk_sys::{
     probe_etc_hosts_entries,
 };
 
-use super::hosts_actions::{HostsActionsUi, wire_hosts_actions};
+use super::hosts_actions::{
+    HOSTS_DISPLAY_MAX_CHARS, HOSTS_ERROR_MAX_CHARS, HostsActionsUi, sanitize_hosts_text,
+    wire_hosts_actions,
+};
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_disclosure, build_list, build_section_card,
     clear_box_children, configure_ellipsize, set_badge_state, set_pointer,
@@ -127,9 +130,11 @@ pub(in crate::domains::network_remote) fn build_hosts_card(
     set_pointer(&add_entry_btn);
 
     for e in [&ip_entry, &hosts_entry, &comment_entry] {
-        let btn_enter = add_entry_btn.clone();
+        let btn_w = add_entry_btn.downgrade();
         e.connect_activate(move |_| {
-            if btn_enter.is_sensitive() {
+            if let Some(btn_enter) = btn_w.upgrade()
+                && btn_enter.is_sensitive()
+            {
                 btn_enter.emit_clicked();
             }
         });
@@ -233,53 +238,36 @@ pub(in crate::domains::network_remote) fn build_hosts_card(
     let render_slot_weak = Rc::downgrade(&render_slot);
 
     let render_hosts: Rc<dyn Fn()> = {
-        let list_w = hosts_list_box;
-        let c_badge = custom_badge;
-        let p_badge = preserved_badge;
-        let d_badge = dirty_badge;
-        let rest_b = restore_backup_btn.clone();
-        let disc_b = discard_btn.clone();
-        let app_b = apply_btn.clone();
-        let saved_rc = Rc::clone(&saved_entries);
-        let draft_rc = Rc::clone(&draft_entries);
-        let bak_rc = Rc::clone(&latest_backup);
-        let pres_cnt = Rc::clone(&preserved_count);
+        let (list_w, c_bw, p_bw, d_bw) = (hosts_list_box.downgrade(), custom_badge.downgrade(), preserved_badge.downgrade(), dirty_badge.downgrade());
+        let (rest_bw, disc_bw, app_bw) = (restore_backup_btn.downgrade(), discard_btn.downgrade(), apply_btn.downgrade());
+        let (saved_rc, draft_rc, bak_rc, pres_cnt) = (Rc::clone(&saved_entries), Rc::clone(&draft_entries), Rc::clone(&latest_backup), Rc::clone(&preserved_count));
         let slot_w = render_slot_weak;
         let ro = runtime.read_only_mode;
-
         Rc::new(move || {
+            let (Some(list_w), Some(c_badge), Some(p_badge), Some(d_badge), Some(rest_b), Some(disc_b), Some(app_b)) = (
+                list_w.upgrade(), c_bw.upgrade(), p_bw.upgrade(), d_bw.upgrade(), rest_bw.upgrade(), disc_bw.upgrade(), app_bw.upgrade(),
+            ) else { return; };
             let draft = draft_rc.borrow().clone();
             let saved = saved_rc.borrow().clone();
             let dirty = draft != saved;
 
             let (c_txt, p_txt) = format_hosts_count_badges(draft.len(), pres_cnt.get(), loc);
-            set_badge_state(
-                &c_badge,
-                if draft.is_empty() {
-                    BadgeKind::Neutral
-                } else {
-                    BadgeKind::Accent
-                },
-                &c_txt,
-            );
+            set_badge_state(&c_badge, if draft.is_empty() { BadgeKind::Neutral } else { BadgeKind::Accent }, &c_txt);
             p_badge.set_text(&p_txt);
             d_badge.set_visible(dirty);
             disc_b.set_sensitive(!ro && dirty);
             app_b.set_sensitive(!ro && dirty);
 
             if let Some(ref bak) = *bak_rc.borrow() {
+                let safe_id = sanitize_hosts_text(&bak.backup_id, HOSTS_DISPLAY_MAX_CHARS);
                 rest_b.set_sensitive(!ro);
                 rest_b.set_tooltip_text(Some(&match loc {
-                    UiLocale::ZhCn => format!("从历史备份恢复托管区块：{}", bak.backup_id),
-                    UiLocale::EnUs => format!("Restore managed block from backup: {}", bak.backup_id),
+                    UiLocale::ZhCn => format!("从历史备份恢复托管区块：{safe_id}"),
+                    UiLocale::EnUs => format!("Restore managed block from backup: {safe_id}"),
                 }));
             } else {
                 rest_b.set_sensitive(false);
-                rest_b.set_tooltip_text(Some(tr(
-                    loc,
-                    "尚未检测到可恢复的 /etc/hosts 历史备份",
-                    "No stored /etc/hosts backup available yet",
-                )));
+                rest_b.set_tooltip_text(Some(tr(loc, "尚未检测到可恢复的 /etc/hosts 历史备份", "No stored /etc/hosts backup available yet")));
             }
 
             clear_box_children(&list_w);
@@ -303,14 +291,17 @@ pub(in crate::domains::network_remote) fn build_hosts_card(
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
                 row.add_css_class("nd-row");
 
-                let ip_pill = gtk4::Label::new(Some(&entry.ip));
+                let safe_ip = sanitize_hosts_text(&entry.ip, HOSTS_DISPLAY_MAX_CHARS);
+                let ip_pill = gtk4::Label::new(Some(&safe_ip));
                 ip_pill.add_css_class("nd-badge");
                 ip_pill.add_css_class("nd-badge-accent");
                 ip_pill.add_css_class("nd-tabular");
                 ip_pill.add_css_class("nd-user-content");
                 row.append(&ip_pill);
 
-                let hosts_lbl = gtk4::Label::new(Some(&entry.hostnames.join("  ")));
+                let safe_hosts =
+                    sanitize_hosts_text(&entry.hostnames.join("  "), HOSTS_DISPLAY_MAX_CHARS);
+                let hosts_lbl = gtk4::Label::new(Some(&safe_hosts));
                 hosts_lbl.add_css_class("nd-row-title");
                 hosts_lbl.add_css_class("nd-user-content");
                 hosts_lbl.set_halign(gtk4::Align::Start);
@@ -319,12 +310,14 @@ pub(in crate::domains::network_remote) fn build_hosts_card(
                 row.append(&hosts_lbl);
 
                 if let Some(ref c) = entry.comment {
-                    let c_txt = format!("# {c}");
-                    let c_lbl = gtk4::Label::new(Some(&c_txt));
-                    c_lbl.add_css_class("nd-caption");
-                    c_lbl.add_css_class("nd-user-content");
-                    configure_ellipsize(&c_lbl, 24);
-                    row.append(&c_lbl);
+                    let safe_c = sanitize_hosts_text(c, HOSTS_DISPLAY_MAX_CHARS);
+                    if !safe_c.is_empty() {
+                        let c_lbl = gtk4::Label::new(Some(&format!("# {safe_c}")));
+                        c_lbl.add_css_class("nd-caption");
+                        c_lbl.add_css_class("nd-user-content");
+                        configure_ellipsize(&c_lbl, 24);
+                        row.append(&c_lbl);
+                    }
                 }
 
                 let rem_btn = gtk4::Button::with_label(tr(loc, "移除", "Remove"));
@@ -350,9 +343,8 @@ pub(in crate::domains::network_remote) fn build_hosts_card(
                                 list.remove(idx);
                             }
                         }
-                        if let Some(slot) = slot_rem.upgrade()
-                            && let Some(ref f) = *slot.borrow()
-                        {
+                        let f = slot_rem.upgrade().and_then(|s| s.borrow().clone());
+                        if let Some(f) = f {
                             f();
                         }
                     });
@@ -371,27 +363,17 @@ pub(in crate::domains::network_remote) fn build_hosts_card(
         });
     }
 
+    let (refresh_btn_w, fb_lbl_w) = (refresh_btn.downgrade(), feedback_lbl.downgrade());
     let refresh_hosts: Rc<dyn Fn(bool)> = {
-        let rt_r = runtime.clone();
-        let coord_r = coord.clone();
-        let btn_r = refresh_btn.clone();
-        let saved_r = Rc::clone(&saved_entries);
-        let draft_r = Rc::clone(&draft_entries);
-        let bak_r = Rc::clone(&latest_backup);
-        let pres_r = Rc::clone(&preserved_count);
+        let (rt_r, coord_r) = (runtime.clone(), coord.clone());
+        let (saved_r, draft_r, bak_r, pres_r) = (Rc::clone(&saved_entries), Rc::clone(&draft_entries), Rc::clone(&latest_backup), Rc::clone(&preserved_count));
         let render_r = Rc::clone(&render_hosts);
-        let fb_r = feedback_lbl.clone();
-
         Rc::new(move |show_toast: bool| {
-            btn_r.set_sensitive(false);
-            let btn_done = btn_r.clone();
-            let saved_done = Rc::clone(&saved_r);
-            let draft_done = Rc::clone(&draft_r);
-            let bak_done = Rc::clone(&bak_r);
-            let pres_done = Rc::clone(&pres_r);
-            let render_done = Rc::clone(&render_r);
-            let fb_done = fb_r.clone();
-            let coord_done = coord_r.clone();
+            if let Some(btn_r) = refresh_btn_w.upgrade() {
+                btn_r.set_sensitive(false);
+            }
+            let (btn_done_w, fb_done_w, coord_done) = (refresh_btn_w.clone(), fb_lbl_w.clone(), coord_r.clone());
+            let (saved_done, draft_done, bak_done, pres_done, render_done) = (Rc::clone(&saved_r), Rc::clone(&draft_r), Rc::clone(&bak_r), Rc::clone(&pres_r), Rc::clone(&render_r));
 
             coord_r.spawn_scoped(
                 &rt_r,
@@ -407,7 +389,9 @@ pub(in crate::domains::network_remote) fn build_hosts_card(
                     .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))?
                 },
                 move |res| {
-                    btn_done.set_sensitive(true);
+                    if let Some(btn_done) = btn_done_w.upgrade() {
+                        btn_done.set_sensitive(true);
+                    }
                     match res {
                         Ok((
                             HostsEntriesSnapshot {
@@ -422,7 +406,9 @@ pub(in crate::domains::network_remote) fn build_hosts_card(
                             *bak_done.borrow_mut() = backup;
                             pres_done.set(system_entries_count);
                             render_done();
-                            fb_done.remove_css_class("error");
+                            if let Some(fb_done) = fb_done_w.upgrade() {
+                                fb_done.remove_css_class("error");
+                            }
                             if show_toast {
                                 coord_done.toast(tr(
                                     loc,
@@ -432,12 +418,14 @@ pub(in crate::domains::network_remote) fn build_hosts_card(
                             }
                         }
                         Err(err) => {
-                            fb_done.add_css_class("error");
-                            let msg = match loc {
-                                UiLocale::ZhCn => format!("读取 /etc/hosts 失败：{err}"),
-                                UiLocale::EnUs => format!("Failed reading /etc/hosts: {err}"),
-                            };
-                            fb_done.set_text(&msg);
+                            let safe_err = sanitize_hosts_text(&err.to_string(), HOSTS_ERROR_MAX_CHARS);
+                            if let Some(fb_done) = fb_done_w.upgrade() {
+                                fb_done.add_css_class("error");
+                                fb_done.set_text(&match loc {
+                                    UiLocale::ZhCn => format!("读取 /etc/hosts 失败：{safe_err}"),
+                                    UiLocale::EnUs => format!("Failed reading /etc/hosts: {safe_err}"),
+                                });
+                            }
                             render_done();
                         }
                     }

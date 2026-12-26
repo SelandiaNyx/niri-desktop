@@ -46,7 +46,7 @@ const fn is_bidi_format_char(c: char) -> bool {
 
 /// Whitespace-first bounded Bidi/control sanitizer for untrusted wallpaper titles and paths
 /// rendered in GTK labels and tooltips.
-fn sanitize_queue_display_text(raw: &str, max_chars: usize) -> String {
+pub(super) fn sanitize_queue_display_text(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
@@ -256,7 +256,7 @@ pub(super) fn build_queue_list_rebuilder(
                         if moved {
                             persist_u();
                             if let Some(slot) = slot_u.upgrade()
-                                && let Some(ref f) = *slot.borrow()
+                                && let Some(f) = slot.borrow().clone()
                             {
                                 f();
                             }
@@ -274,7 +274,7 @@ pub(super) fn build_queue_list_rebuilder(
                         if moved {
                             persist_d();
                             if let Some(slot) = slot_d.upgrade()
-                                && let Some(ref f) = *slot.borrow()
+                                && let Some(f) = slot.borrow().clone()
                             {
                                 f();
                             }
@@ -353,7 +353,7 @@ pub(super) fn build_queue_list_rebuilder(
                         if removed {
                             persist_r();
                             if let Some(slot) = slot_r.upgrade()
-                                && let Some(ref f) = *slot.borrow()
+                                && let Some(f) = slot.borrow().clone()
                             {
                                 f();
                             }
@@ -365,6 +365,7 @@ pub(super) fn build_queue_list_rebuilder(
                                     "已将该壁纸移出播放队列。",
                                     "Removed wallpaper from playlist queue.",
                                 ))
+                                .use_markup(false)
                                 .button_label(tr(loc, "撤销", "Undo"))
                                 .timeout(5)
                                 .build();
@@ -382,7 +383,7 @@ pub(super) fn build_queue_list_rebuilder(
                                 }
                                 persist_undo();
                                 if let Some(slot) = slot_undo.upgrade()
-                                    && let Some(ref f) = *slot.borrow()
+                                    && let Some(f) = slot.borrow().clone()
                                 {
                                     f();
                                 }

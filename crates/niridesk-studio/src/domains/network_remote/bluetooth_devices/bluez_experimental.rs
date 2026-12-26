@@ -367,9 +367,10 @@ pub(super) fn build_and_wire_bluez_experimental_row(
                         if let Some(bt_res) = fresh_bt {
                             match bt_res {
                                 Ok(bt_snap) => {
-                                    if let Some(slot) = bt_slot_done.upgrade()
-                                        && let Some(ref render_bt) = *slot.borrow()
-                                    {
+                                    let render_fn = bt_slot_done
+                                        .upgrade()
+                                        .and_then(|s| s.borrow().clone());
+                                    if let Some(render_bt) = render_fn {
                                         render_bt(&bt_snap);
                                     }
                                 }

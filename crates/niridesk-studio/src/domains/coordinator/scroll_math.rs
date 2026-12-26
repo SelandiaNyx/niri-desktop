@@ -24,6 +24,9 @@ pub(in crate::domains) fn compute_settled_scroll_y(card_y: f64, upper: f64, page
         return 0.0;
     }
     let max_y = (upper - page_size).max(0.0);
+    if !max_y.is_finite() {
+        return 0.0;
+    }
     (card_y - 16.0).clamp(0.0, max_y)
 }
 
@@ -43,6 +46,9 @@ pub(in crate::domains) fn compute_centered_pill_x(
         return 0.0;
     }
     let max_x = (upper - page_size).max(0.0);
+    if !max_x.is_finite() {
+        return 0.0;
+    }
     if pill_w >= page_size {
         pill_left.clamp(0.0, max_x)
     } else {
@@ -109,10 +115,19 @@ pub(super) fn scroll_card_into_view_once(
     let vadj = scroller.vadjustment();
     let upper = vadj.upper();
     let page_size = vadj.page_size();
-    if bounds.height() <= 0.0 && bounds.y() == 0.0 && upper <= page_size {
+    let bound_y = f64::from(bounds.y());
+    let bound_h = f64::from(bounds.height());
+    if !upper.is_finite()
+        || !page_size.is_finite()
+        || !bound_y.is_finite()
+        || !bound_h.is_finite()
+    {
         return false;
     }
-    let target_y = compute_settled_scroll_y(f64::from(bounds.y()), upper, page_size);
+    if bound_h <= 0.0 && bound_y == 0.0 && upper <= page_size {
+        return false;
+    }
+    let target_y = compute_settled_scroll_y(bound_y, upper, page_size);
     vadj.set_value(target_y);
     true
 }
@@ -125,16 +140,17 @@ pub(in crate::domains) fn scroll_pill_horizontally_into_view(
     let hadj = scroller.hadjustment();
     let page_size = hadj.page_size();
     let upper = hadj.upper();
-    if page_size <= 0.0 || upper <= page_size {
+    if !page_size.is_finite() || !upper.is_finite() || page_size <= 0.0 || upper <= page_size {
         return;
     }
     let Some(bounds) = pill.compute_bounds(bar_root) else {
         return;
     };
+    let pill_x = f64::from(bounds.x());
     let pill_w = f64::from(bounds.width());
-    if pill_w <= 0.0 {
+    if !pill_x.is_finite() || !pill_w.is_finite() || pill_w <= 0.0 {
         return;
     }
-    let target_x = compute_centered_pill_x(f64::from(bounds.x()), pill_w, upper, page_size);
+    let target_x = compute_centered_pill_x(pill_x, pill_w, upper, page_size);
     hadj.set_value(target_x);
 }

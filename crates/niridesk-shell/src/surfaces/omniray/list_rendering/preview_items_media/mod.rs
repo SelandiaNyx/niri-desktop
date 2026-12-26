@@ -14,8 +14,9 @@
 //! - Preserves exact GTK widget append order, CSS classes, single-language `tr(locale, ...)` copy,
 //!   NUL-byte stripping with `MAX_CODE_PREVIEW_CHARS` cap, and `Rc` callback cloning without
 //!   `.unwrap()`/`.expect()` in production code or any `unsafe` blocks.
-//! - Original module contains zero `WeakRef`, zero `.nd-user-content` classes, and zero Bidi
-//!   sanitization calls; behavior is preserved verbatim during decomposition.
+//! - Marks untrusted app, window, and clipboard text labels with `.nd-user-content` and strips
+//!   the canonical 17 Unicode Bidi/format chars plus dangerous controls (preserving `\n`/`\t` in
+//!   multi-line descriptions and code previews).
 
 mod app_and_window;
 mod clipboard_media;

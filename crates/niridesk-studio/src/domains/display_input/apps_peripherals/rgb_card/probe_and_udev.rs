@@ -19,8 +19,8 @@ use niridesk_rgb::{AccessStatus, HidrawDeviceInfo, RgbError, probe_hidraw_device
 
 use crate::domains::display_input::apps_peripherals::rgb_helpers::{
     format_ene_status_badge, format_razer_battery_badge, format_razer_status_badge,
-    format_rgb_error_copy, format_rgb_summary_badge, select_ene_argb_device,
-    select_razer_control_device,
+    format_rgb_error_copy, format_rgb_summary_badge, sanitize_rgb_display_text,
+    select_ene_argb_device, select_razer_control_device,
 };
 use crate::domains::{DomainCoordinator, confirm_action, set_badge_state};
 use crate::runtime::{StudioInitialData, StudioRuntime};
@@ -219,9 +219,10 @@ pub(super) fn wire_probe_and_udev_controls(
                                 ));
                             }
                             Err(err) => {
+                                let safe = sanitize_rgb_display_text(&err.to_string(), 240);
                                 coord_done.toast(&match loc {
-                                    UiLocale::ZhCn => format!("安装 udev 权限规则失败：{err}"),
-                                    UiLocale::EnUs => format!("Failed installing udev rule: {err}"),
+                                    UiLocale::ZhCn => format!("安装 udev 权限规则失败：{safe}"),
+                                    UiLocale::EnUs => format!("Failed installing udev rule: {safe}"),
                                 });
                             }
                         }

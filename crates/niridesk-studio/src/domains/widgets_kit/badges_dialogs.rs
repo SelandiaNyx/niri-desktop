@@ -7,11 +7,9 @@
 //!
 //! Does NOT own icon resolution, layout containers, or domain state mutations.
 //! Safety & lifecycle invariants:
-//! - `present_confirm_dialog` stores `on_confirm` in `RefCell<Option<_>>` so it executes at most
-//!   once and never captures a strong reference to `parent` (avoiding GTK reference cycles).
+//! - `present_confirm_dialog` moves `on_confirm` directly into `AlertDialog::choose`'s `FnOnce`
+//!   callback so it executes at most once with no `RefCell` borrow and never captures `parent`.
 //! - Zero `.unwrap()` / `.expect()` calls and zero `unsafe` blocks.
-
-use std::cell::RefCell;
 
 use gtk4::prelude::*;
 use libadwaita::prelude::*;
@@ -110,17 +108,15 @@ fn present_confirm_dialog(
     dialog.set_default_response(Some("cancel"));
     dialog.set_close_response("cancel");
 
-    // Take-once slot keeps `on_confirm` single-shot without retaining `parent` in the callback.
-    let confirm_cb = RefCell::new(Some(on_confirm));
+    // Move `on_confirm` straight into `AlertDialog::choose`'s `FnOnce` closure so it runs at
+    // most once without holding a `RefMut` across the callback or retaining `parent`.
     let win_parent = parent.and_then(|w| w.root().and_then(|r| r.downcast::<gtk4::Window>().ok()));
     dialog.choose(
         win_parent.as_ref(),
         gtk4::gio::Cancellable::NONE,
         move |resp| {
-            if resp == "confirm"
-                && let Some(cb) = confirm_cb.borrow_mut().take()
-            {
-                cb();
+            if resp == "confirm" {
+                on_confirm();
             }
         },
     );

@@ -49,12 +49,14 @@ pub(super) fn build_modules_render_fn(ctx: ModulesRenderCtx<'_>) -> Rc<dyn Fn()>
     let probed_r = Rc::clone(ctx.probed_once);
     let busy_r = Rc::clone(ctx.op_busy);
     let sort_r = Rc::clone(ctx.sort_mode);
-    let search_w = ctx.mod_search.clone();
-    let ref_btn_w = ctx.refresh_btn.clone();
-    let al_entry_w = ctx.autoload_entry.clone();
-    let bl_entry_w = ctx.blacklist_entry.clone();
-    let btn_add_al_w = ctx.btn_add_autoload.clone();
-    let btn_add_bl_w = ctx.btn_add_blacklist.clone();
+    // Weak refs break `mod_search -> render_fn -> mod_search` and
+    // `refresh_btn -> trigger_probe -> render_fn -> refresh_btn` strong GTK cycles.
+    let search_w = ctx.mod_search.downgrade();
+    let ref_btn_w = ctx.refresh_btn.downgrade();
+    let al_entry_w = ctx.autoload_entry.downgrade();
+    let bl_entry_w = ctx.blacklist_entry.downgrade();
+    let btn_add_al_w = ctx.btn_add_autoload.downgrade();
+    let btn_add_bl_w = ctx.btn_add_blacklist.downgrade();
     let lb = ctx.list_box.clone();
     let ld_b = ctx.loaded_badge.clone();
     let vis_b = ctx.visible_badge.clone();
@@ -70,11 +72,11 @@ pub(super) fn build_modules_render_fn(ctx: ModulesRenderCtx<'_>) -> Rc<dyn Fn()>
     let render_fn: Rc<dyn Fn()> = Rc::new(move || {
             let is_busy = busy_r.get();
             let busy_tip = tr(loc, "正在执行模块策略写入，请稍候", "Module policy update in progress");
-            ref_btn_w.set_sensitive(!is_busy);
-            al_entry_w.set_sensitive(!ro && !is_busy);
-            btn_add_al_w.set_sensitive(!ro && !is_busy);
-            bl_entry_w.set_sensitive(!ro && !is_busy);
-            btn_add_bl_w.set_sensitive(!ro && !is_busy);
+            if let Some(w) = ref_btn_w.upgrade() { w.set_sensitive(!is_busy); }
+            if let Some(w) = al_entry_w.upgrade() { w.set_sensitive(!ro && !is_busy); }
+            if let Some(w) = btn_add_al_w.upgrade() { w.set_sensitive(!ro && !is_busy); }
+            if let Some(w) = bl_entry_w.upgrade() { w.set_sensitive(!ro && !is_busy); }
+            if let Some(w) = btn_add_bl_w.upgrade() { w.set_sensitive(!ro && !is_busy); }
 
             let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
             let snap = snap_ref.borrow().clone();
@@ -225,7 +227,10 @@ pub(super) fn build_modules_render_fn(ctx: ModulesRenderCtx<'_>) -> Rc<dyn Fn()>
                 &badge_txt,
             );
 
-            let query = search_w.text().trim().to_string();
+            let query = search_w
+                .upgrade()
+                .map(|w| w.text().trim().to_string())
+                .unwrap_or_default();
             let mut filtered: Vec<(u32, &LoadedKernelModule)> = snap
                 .loaded
                 .iter()

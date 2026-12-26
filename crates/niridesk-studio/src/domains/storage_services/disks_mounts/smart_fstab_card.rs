@@ -95,28 +95,38 @@ pub(in crate::domains::storage_services) fn build_smart_fstab_card(
     let refresh_fn: Rc<dyn Fn()> = {
         let rt = runtime.clone();
         let coord_c = coord.clone();
-        let d_box = drives_box;
-        let f_box = fstab_box;
-        let badge = summary_badge;
-        let btn_rf = refresh_btn.clone();
+        let d_box_w = drives_box.downgrade();
+        let f_box_w = fstab_box.downgrade();
+        let badge_w = summary_badge.downgrade();
+        let btn_rf_w = refresh_btn.downgrade();
         Rc::new(move || {
-            btn_rf.set_sensitive(false);
-            let btn_done = btn_rf.clone();
-            let d_done = d_box.clone();
-            let f_done = f_box.clone();
-            let badge_done = badge.clone();
+            if let Some(btn_rf) = btn_rf_w.upgrade() {
+                btn_rf.set_sensitive(false);
+            }
+            let btn_done_w = btn_rf_w.clone();
+            let d_done_w = d_box_w.clone();
+            let f_done_w = f_box_w.clone();
+            let badge_done_w = badge_w.clone();
             coord_c.spawn_scoped(
                 &rt,
                 async move { tokio::join!(probe_block_devices_health(), probe_fstab_mounts()) },
                 move |(health, fstab)| {
-                    btn_done.set_sensitive(true);
-                    set_badge_state(
-                        &badge_done,
-                        BadgeKind::Ok,
-                        &format_smart_fstab_summary(health.devices.len(), fstab.len(), loc),
-                    );
-                    populate_block_health_ui(&d_done, &health, loc);
-                    populate_fstab_ui(&f_done, &fstab, loc);
+                    if let Some(btn_done) = btn_done_w.upgrade() {
+                        btn_done.set_sensitive(true);
+                    }
+                    if let Some(badge_done) = badge_done_w.upgrade() {
+                        set_badge_state(
+                            &badge_done,
+                            BadgeKind::Ok,
+                            &format_smart_fstab_summary(health.devices.len(), fstab.len(), loc),
+                        );
+                    }
+                    if let Some(d_done) = d_done_w.upgrade() {
+                        populate_block_health_ui(&d_done, &health, loc);
+                    }
+                    if let Some(f_done) = f_done_w.upgrade() {
+                        populate_fstab_ui(&f_done, &fstab, loc);
+                    }
                 },
             );
         })
@@ -267,8 +277,11 @@ fn populate_block_health_ui(
             s.add_css_class("nd-user-content");
         }
 
-        if let Some(temp) = dev.temp_c {
-            let warn_t = dev.temp_crit_c.map_or(75.0, |c| (c - 5.0).max(65.0));
+        if let Some(temp) = dev.temp_c.filter(|t| t.is_finite()) {
+            let warn_t = dev
+                .temp_crit_c
+                .filter(|c| c.is_finite())
+                .map_or(75.0, |c| (c - 5.0).max(65.0));
             let kind = if temp >= warn_t {
                 BadgeKind::Err
             } else if temp >= 58.0 {

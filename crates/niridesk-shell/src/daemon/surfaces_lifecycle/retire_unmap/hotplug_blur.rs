@@ -75,12 +75,8 @@ impl ShellCoordinator {
     }
 
     pub(in crate::daemon) fn cancel_island_hover_timers(&mut self) {
-        if let Some(src) = self.island_hover_open_timer.take() {
-            src.remove();
-        }
-        if let Some(src) = self.island_hover_close_timer.take() {
-            src.remove();
-        }
+        let _ = crate::daemon::remove_source_if_live(&mut self.island_hover_open_timer);
+        let _ = crate::daemon::remove_source_if_live(&mut self.island_hover_close_timer);
     }
 
     pub(in crate::daemon) fn sync_compositor_blur_all(&mut self) {

@@ -225,8 +225,9 @@ pub(super) fn populate_timer_rows(
                                         UiLocale::ZhCn => format!("已触发执行：{u_disp}"),
                                         UiLocale::EnUs => format!("Triggered {u_disp}"),
                                     });
-                                    if let Some(slot) = slot_done.upgrade()
-                                        && let Some(ref f) = *slot.borrow()
+                                    if let Some(f) = slot_done
+                                        .upgrade()
+                                        .and_then(|s| s.borrow().clone())
                                     {
                                         f();
                                     }
@@ -360,8 +361,9 @@ pub(super) fn populate_timer_rows(
                                         (true, UiLocale::EnUs) => format!("Enabled timer {u_disp}"),
                                         (false, UiLocale::EnUs) => format!("Disabled timer {u_disp}"),
                                     });
-                                    if let Some(slot) = slot_done.upgrade()
-                                        && let Some(ref f) = *slot.borrow()
+                                    if let Some(f) = slot_done
+                                        .upgrade()
+                                        .and_then(|s| s.borrow().clone())
                                     {
                                         f();
                                     }

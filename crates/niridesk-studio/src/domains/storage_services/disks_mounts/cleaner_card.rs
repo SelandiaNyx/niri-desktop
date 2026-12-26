@@ -6,6 +6,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{SafeCacheTarget, clean_user_cache, inspect_user_caches};
 
+use super::mounts_card::{MAX_ERROR_DISPLAY_CHARS, sanitize_display_text};
 use crate::domains::{
     BadgeKind, DomainCoordinator, append_tile_to_grid, build_section_card, build_tile_grid,
     confirm_destructive, set_badge_state, set_pointer,
@@ -140,15 +141,16 @@ pub(in crate::domains::storage_services) fn build_cleaner_card(
                             coord_done.toast(&msg);
                         }
                         Err(err) => {
+                            let err_disp = sanitize_display_text(&err, MAX_ERROR_DISPLAY_CHARS);
                             set_badge_state(
                                 &badge_done,
                                 BadgeKind::Err,
                                 tr(loc, "清理失败", "Clean Failed"),
                             );
-                            badge_done.set_tooltip_text(Some(&err));
+                            badge_done.set_tooltip_text(Some(&err_disp));
                             coord_done.toast(&match loc {
-                                UiLocale::ZhCn => format!("清理缩略图缓存失败：{err}"),
-                                UiLocale::EnUs => format!("Failed cleaning thumbnails: {err}"),
+                                UiLocale::ZhCn => format!("清理缩略图缓存失败：{err_disp}"),
+                                UiLocale::EnUs => format!("Failed cleaning thumbnails: {err_disp}"),
                             });
                         }
                     }
@@ -215,15 +217,17 @@ pub(in crate::domains::storage_services) fn build_cleaner_card(
                                     coord_fin.toast(&msg);
                                 }
                                 Err(err) => {
+                                    let err_disp =
+                                        sanitize_display_text(&err, MAX_ERROR_DISPLAY_CHARS);
                                     set_badge_state(
                                         &badge_fin,
                                         BadgeKind::Err,
                                         tr(loc, "清空失败", "Failed"),
                                     );
-                                    badge_fin.set_tooltip_text(Some(&err));
+                                    badge_fin.set_tooltip_text(Some(&err_disp));
                                     coord_fin.toast(&match loc {
-                                        UiLocale::ZhCn => format!("清空回收站失败：{err}"),
-                                        UiLocale::EnUs => format!("Failed emptying trash: {err}"),
+                                        UiLocale::ZhCn => format!("清空回收站失败：{err_disp}"),
+                                        UiLocale::EnUs => format!("Failed emptying trash: {err_disp}"),
                                     });
                                 }
                             }

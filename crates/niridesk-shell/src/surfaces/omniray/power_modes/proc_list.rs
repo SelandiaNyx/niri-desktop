@@ -196,7 +196,7 @@ pub(crate) fn list_user_processes_in(
             };
             s_name.max(s_cmd).max(s_pid)
         };
-        if score <= 0.0 {
+        if !score.is_finite() || score <= 0.0 {
             continue;
         }
 

@@ -65,29 +65,37 @@ pub(in crate::domains::storage_services) fn build_boot_profile_card(
     let refresh_boot_profile: Rc<dyn Fn()> = {
         let rt = runtime.clone();
         let coord_c = coord.clone();
-        let box_w = boot_content_box;
-        let badge_w = boot_total_badge;
-        let btn_rf = btn_boot_refresh.clone();
+        let box_w = boot_content_box.downgrade();
+        let badge_w = boot_total_badge.downgrade();
+        let btn_rf_w = btn_boot_refresh.downgrade();
         let jump_w = Rc::clone(jump_to_unit_logs);
         Rc::new(move || {
-            btn_rf.set_sensitive(false);
-            let btn_done = btn_rf.clone();
+            if let Some(btn_rf) = btn_rf_w.upgrade() {
+                btn_rf.set_sensitive(false);
+            }
+            let btn_done_w = btn_rf_w.clone();
             let rt_done = rt.clone();
             let coord_done = coord_c.clone();
-            let box_done = box_w.clone();
-            let badge_done = badge_w.clone();
+            let box_done_w = box_w.clone();
+            let badge_done_w = badge_w.clone();
             let jump_done = Rc::clone(&jump_w);
             coord_c.spawn_scoped(&rt, probe_boot_performance(64), move |report| {
-                btn_done.set_sensitive(true);
-                populate_boot_profile_ui(
-                    &box_done,
-                    &badge_done,
-                    &report,
-                    &rt_done,
-                    &coord_done,
-                    &jump_done,
-                    loc,
-                );
+                if let Some(btn_done) = btn_done_w.upgrade() {
+                    btn_done.set_sensitive(true);
+                }
+                if let (Some(box_done), Some(badge_done)) =
+                    (box_done_w.upgrade(), badge_done_w.upgrade())
+                {
+                    populate_boot_profile_ui(
+                        &box_done,
+                        &badge_done,
+                        &report,
+                        &rt_done,
+                        &coord_done,
+                        &jump_done,
+                        loc,
+                    );
+                }
             });
         })
     };

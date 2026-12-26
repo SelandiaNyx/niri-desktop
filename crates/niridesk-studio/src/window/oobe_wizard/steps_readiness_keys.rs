@@ -218,10 +218,13 @@ pub(super) fn build_step_readiness(
             }
         })
         .unwrap_or_else(|| tr(loc, "自动探测中", "Auto-detected").to_string());
-    let niri_ver = initial
+    let clean_niri_ver = initial
         .niri_version
         .as_deref()
-        .filter(|s| !s.trim().is_empty())
+        .map(crate::window::window_build::sanitize_niri_version_input);
+    let niri_ver = clean_niri_ver
+        .as_deref()
+        .filter(|s| !s.is_empty())
         .unwrap_or("Niri");
 
     hw_grid.attach(&make_hw_cell(tr(loc, "操作系统", "Operating System"), &os_name), 0, 0, 1, 1);

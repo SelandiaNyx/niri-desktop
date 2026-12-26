@@ -50,6 +50,14 @@ pub(super) struct TerminalPreviewWidgets {
     pub(super) css: gtk4::CssProvider,
 }
 
+fn finite_clamp_f32(val: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(min, max)
+    } else {
+        fallback.clamp(min, max)
+    }
+}
+
 pub(super) fn format_terminal_preview_css(
     theme: &ResolvedTheme,
     opacity: f32,
@@ -58,7 +66,7 @@ pub(super) fn format_terminal_preview_css(
     let r = &theme.roles;
     let g = &theme.geometry;
     let bg = r.surface_sunken;
-    let alpha = opacity.clamp(0.40, 1.00);
+    let alpha = finite_clamp_f32(opacity, 0.40, 1.00, 0.94);
     let bar_bg = r.surface_card;
     let border = r.hairline_strong;
     let ink = r.ink;
@@ -109,7 +117,8 @@ pub(super) fn apply_terminal_font_attrs(label: &gtk4::Label, family: &str, size_
     };
     let mut desc = pango::FontDescription::new();
     desc.set_family(fam);
-    let scaled = ((size_pt.clamp(8.0, 28.0) * pango::SCALE as f32).round() as i32).max(1);
+    let safe_pt = finite_clamp_f32(size_pt, 8.0, 28.0, 11.5);
+    let scaled = ((safe_pt * pango::SCALE as f32).round() as i32).max(1);
     desc.set_size(scaled);
     let attrs = pango::AttrList::new();
     attrs.insert(pango::AttrFontDesc::new(&desc));
@@ -141,13 +150,13 @@ pub(super) fn make_searchable_mono_dropdown() -> gtk4::DropDown {
 }
 
 pub(super) fn format_opacity_badge(opacity: f32) -> String {
-    let pct = (opacity.clamp(0.40, 1.00) * 100.0).round() as u32;
+    let pct = (finite_clamp_f32(opacity, 0.40, 1.00, 0.94) * 100.0).round() as u32;
     format!("{pct}%")
 }
 
 pub(super) fn format_preview_meta_badge(prefs: &TerminalStudioPrefs) -> String {
-    let pct = (prefs.opacity.clamp(0.40, 1.00) * 100.0).round() as u32;
-    let pt = format!("{:.1}", prefs.font_size_pt.clamp(8.0, 28.0));
+    let pct = (finite_clamp_f32(prefs.opacity, 0.40, 1.00, 0.94) * 100.0).round() as u32;
+    let pt = format!("{:.1}", finite_clamp_f32(prefs.font_size_pt, 8.0, 28.0, 11.5));
     let pt_clean = pt.trim_end_matches('0').trim_end_matches('.');
     format!("{pct}% · {pt_clean}pt")
 }

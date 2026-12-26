@@ -166,8 +166,9 @@ async fn start_sni_watcher(
     ui_tx: mpsc::UnboundedSender<UiEvent>,
     bg_tasks: &mut Vec<JoinHandle<()>>,
 ) -> Option<zbus::Connection> {
-    match StatusNotifierWatcherHandle::start_session().await {
-        Ok(watcher) => {
+    match tokio::time::timeout(DBUS_OP_TIMEOUT, StatusNotifierWatcherHandle::start_session()).await
+    {
+        Ok(Ok(watcher)) => {
             let conn = watcher.connection().clone();
             let mut items_rx = watcher.watch_items();
             let mut updates_rx = watcher.watch_item_updates();
@@ -206,8 +207,12 @@ async fn start_sni_watcher(
             }));
             Some(conn)
         }
-        Err(err) => {
+        Ok(Err(err)) => {
             tracing::debug!(?err, "StatusNotifierWatcher registration skipped");
+            None
+        }
+        Err(_) => {
+            tracing::debug!("StatusNotifierWatcher registration timed out");
             None
         }
     }
@@ -218,9 +223,17 @@ async fn register_polkit_agent(
     ui_tx: mpsc::UnboundedSender<UiEvent>,
     bg_tasks: &mut Vec<JoinHandle<()>>,
 ) -> Option<Arc<PolkitAgentRegistration>> {
-    let sys_conn = zbus::Connection::system().await.ok()?;
-    match PolkitAgentRegistration::register(sys_conn, ui_language).await {
-        Ok((reg, mut polkit_rx)) => {
+    let sys_conn = tokio::time::timeout(DBUS_OP_TIMEOUT, zbus::Connection::system())
+        .await
+        .ok()?
+        .ok()?;
+    match tokio::time::timeout(
+        DBUS_OP_TIMEOUT,
+        PolkitAgentRegistration::register(sys_conn, ui_language),
+    )
+    .await
+    {
+        Ok(Ok((reg, mut polkit_rx))) => {
             bg_tasks.push(tokio::spawn(async move {
                 while let Some(ev) = polkit_rx.recv().await {
                     match ev {
@@ -235,8 +248,12 @@ async fn register_polkit_agent(
             }));
             Some(Arc::new(reg))
         }
-        Err(err) => {
+        Ok(Err(err)) => {
             tracing::debug!(?err, "Polkit agent registration skipped");
+            None
+        }
+        Err(_) => {
+            tracing::debug!("Polkit agent registration timed out");
             None
         }
     }

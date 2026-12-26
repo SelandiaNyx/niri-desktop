@@ -24,6 +24,7 @@ use niridesk_sys::{DesktopAppEntry, GpuLaunchMode, NiriWindow};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::super::super::query_engine::BoundedIconCache;
+use super::super::super::sanitize::{sanitize_multiline, sanitize_single_line};
 use super::super::listbox_and_icons::{action_footer, make_omni_icon_image};
 use crate::state::UiEvent;
 
@@ -45,12 +46,16 @@ pub(in crate::surfaces::omniray::list_rendering) fn render_app_preview(
         app_icons,
     );
     let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    let title = gtk4::Label::new(Some(app.localized_name(locale_code)));
+    let clean_name = sanitize_single_line(app.localized_name(locale_code));
+    let title = gtk4::Label::new(Some(&clean_name));
     title.add_css_class("nd-headline");
+    title.add_css_class("nd-user-content");
     title.set_halign(gtk4::Align::Start);
     title.set_ellipsize(pango::EllipsizeMode::End);
-    let sub = gtk4::Label::new(Some(&app.desktop_id));
+    let clean_id = sanitize_single_line(&app.desktop_id);
+    let sub = gtk4::Label::new(Some(&clean_id));
     sub.add_css_class("nd-overline");
+    sub.add_css_class("nd-user-content");
     sub.set_halign(gtk4::Align::Start);
     col.append(&title);
     col.append(&sub);
@@ -59,16 +64,20 @@ pub(in crate::surfaces::omniray::list_rendering) fn render_app_preview(
     preview_box.append(&hdr);
 
     if let Some(desc) = app.localized_comment(locale_code) {
-        let d_lbl = gtk4::Label::new(Some(desc));
+        let clean_desc = sanitize_multiline(desc);
+        let d_lbl = gtk4::Label::new(Some(&clean_desc));
         d_lbl.add_css_class("nd-caption");
+        d_lbl.add_css_class("nd-user-content");
         d_lbl.set_wrap(true);
         d_lbl.set_halign(gtk4::Align::Start);
         preview_box.append(&d_lbl);
     }
 
     let exec_prefix = tr(locale, "启动命令：", "Command: ");
-    let exec_card = gtk4::Label::new(Some(&format!("{exec_prefix}{}", app.exec_raw)));
+    let clean_exec = sanitize_single_line(&app.exec_raw);
+    let exec_card = gtk4::Label::new(Some(&format!("{exec_prefix}{clean_exec}")));
     exec_card.add_css_class("nd-code-preview");
+    exec_card.add_css_class("nd-user-content");
     exec_card.set_halign(gtk4::Align::Fill);
     exec_card.set_xalign(0.0);
     exec_card.set_ellipsize(pango::EllipsizeMode::End);
@@ -128,17 +137,21 @@ pub(super) fn format_window_info_text(win: &NiriWindow, locale: UiLocale) -> Str
     let ws_disp = win
         .workspace_id
         .map_or_else(|| "-".to_string(), |id| format!("#{id}"));
+    let app_id_clean = win
+        .app_id
+        .as_deref()
+        .map(sanitize_single_line)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "-".to_string());
     match locale {
         UiLocale::ZhCn => format!(
-            "应用标识：{}\nPID：{}\n工作区：{ws_disp}\n空间坐标：{col_pos}\n尺寸：{}px × {}px",
-            win.app_id.as_deref().unwrap_or("-"),
+            "应用标识：{app_id_clean}\nPID：{}\n工作区：{ws_disp}\n空间坐标：{col_pos}\n尺寸：{}px × {}px",
             win.pid.map_or_else(|| "-".into(), |p| p.to_string()),
             win.layout.window_size[0],
             win.layout.window_size[1],
         ),
         UiLocale::EnUs => format!(
-            "App ID: {}\nPID: {}\nWorkspace: {ws_disp}\nPosition: {col_pos}\nSize: {}px × {}px",
-            win.app_id.as_deref().unwrap_or("-"),
+            "App ID: {app_id_clean}\nPID: {}\nWorkspace: {ws_disp}\nPosition: {col_pos}\nSize: {}px × {}px",
             win.pid.map_or_else(|| "-".into(), |p| p.to_string()),
             win.layout.window_size[0],
             win.layout.window_size[1],
@@ -153,12 +166,14 @@ pub(in crate::surfaces::omniray::list_rendering) fn render_window_preview(
     locale: UiLocale,
     tx: &UnboundedSender<UiEvent>,
 ) {
-    let title = gtk4::Label::new(Some(
-        win.title
-            .as_deref()
-            .unwrap_or(tr(locale, "未命名窗口", "Untitled Window")),
-    ));
+    let raw_title = win
+        .title
+        .as_deref()
+        .unwrap_or(tr(locale, "未命名窗口", "Untitled Window"));
+    let clean_title = sanitize_single_line(raw_title);
+    let title = gtk4::Label::new(Some(&clean_title));
     title.add_css_class("nd-headline");
+    title.add_css_class("nd-user-content");
     title.set_wrap(true);
     title.set_halign(gtk4::Align::Start);
     preview_box.append(&title);
@@ -166,6 +181,7 @@ pub(in crate::surfaces::omniray::list_rendering) fn render_window_preview(
     let info_txt = format_window_info_text(win, locale);
     let info = gtk4::Label::new(Some(&info_txt));
     info.add_css_class("nd-code-preview");
+    info.add_css_class("nd-user-content");
     info.set_xalign(0.0);
     info.set_vexpand(true);
     preview_box.append(&info);

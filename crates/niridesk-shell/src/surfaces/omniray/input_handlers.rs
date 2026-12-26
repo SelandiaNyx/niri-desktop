@@ -12,6 +12,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use super::list_rendering::OmniPreviewCtx;
 use super::power_modes::open_path_detached;
 use super::query_engine::{OmniItem, PowerPrefix};
+use super::sanitize::sanitize_single_line;
 use super::OmniRaySurface;
 use crate::state::{OmniMode, ShellModel, UiEvent};
 
@@ -267,9 +268,10 @@ pub(super) fn activate_omni_item(
         OmniItem::File(file) => {
             if secondary_modifier {
                 let path_str = file.path.to_string_lossy().into_owned();
+                let clean_name = sanitize_single_line(&file.name);
                 let label = match locale {
-                    UiLocale::ZhCn => format!("已复制路径 {}", file.name),
-                    UiLocale::EnUs => format!("Copied path {}", file.name),
+                    UiLocale::ZhCn => format!("已复制路径 {clean_name}"),
+                    UiLocale::EnUs => format!("Copied path {clean_name}"),
                 };
                 let _ = tx.send(UiEvent::CopyTextAndClose {
                     text: path_str,

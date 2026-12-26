@@ -20,10 +20,19 @@ use niridesk_sys::{
 
 use super::super::super::{ConfigsAuditHooks, PolkitOpError, classify_polkit_error};
 use super::super::helpers::ApplyModuleListFn;
+use super::view_build::{MODULE_ERROR_MAX_CHARS, sanitize_display_text};
 use crate::domains::{DomainCoordinator, confirm_destructive};
 use crate::runtime::StudioRuntime;
 
 type WeakVoidHook = Weak<RefCell<Option<Rc<dyn Fn()>>>>;
+
+fn invoke_render_weak(weak_slot: &WeakVoidHook) {
+    // Clone callback and drop `RefCell` borrow before invoking so re-entrant teardown never panics.
+    let cb = weak_slot.upgrade().and_then(|slot| slot.borrow().clone());
+    if let Some(f) = cb {
+        f();
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct PolkitExecCtx {
@@ -73,11 +82,7 @@ pub(super) fn build_autoload_executor(ctx: &PolkitExecCtx) -> ApplyModuleListFn 
                         return;
                     }
                     busy_c.set(true);
-                    if let Some(slot_rc) = r_c.upgrade()
-                        && let Some(ref f) = *slot_rc.borrow()
-                    {
-                        f();
-                    }
+                    invoke_render_weak(&r_c);
                     if let Some(st_c) = st_c_w.upgrade() {
                         st_c.remove_css_class("error");
                         st_c.set_text(tr(
@@ -109,11 +114,7 @@ pub(super) fn build_autoload_executor(ctx: &PolkitExecCtx) -> ApplyModuleListFn 
                             if let Some(snap) = refreshed {
                                 *snap_done.borrow_mut() = snap;
                             }
-                            if let Some(slot_rc) = r_done.upgrade()
-                                && let Some(ref f) = *slot_rc.borrow()
-                            {
-                                f();
-                            }
+                            invoke_render_weak(&r_done);
                             match res {
                                 Ok(()) => {
                                     if let Some(entry) =
@@ -135,12 +136,14 @@ pub(super) fn build_autoload_executor(ctx: &PolkitExecCtx) -> ApplyModuleListFn 
                                     coord_done.toast(msg);
                                 }
                                 Err(PolkitOpError::CancelledOrDenied(detail)) => {
+                                    let safe =
+                                        sanitize_display_text(&detail, MODULE_ERROR_MAX_CHARS);
                                     let msg = match loc {
                                         UiLocale::ZhCn => format!(
-                                            "已取消管理员鉴权或受安全限制，开机自动加载配置未改动：{detail}"
+                                            "已取消管理员鉴权或受安全限制，开机自动加载配置未改动：{safe}"
                                         ),
                                         UiLocale::EnUs => format!(
-                                            "Polkit cancelled or denied; boot auto-load unchanged: {detail}"
+                                            "Polkit cancelled or denied; boot auto-load unchanged: {safe}"
                                         ),
                                     };
                                     if let Some(st_done) = st_done_w.upgrade() {
@@ -149,12 +152,14 @@ pub(super) fn build_autoload_executor(ctx: &PolkitExecCtx) -> ApplyModuleListFn 
                                     coord_done.toast(&msg);
                                 }
                                 Err(PolkitOpError::Failed(detail)) => {
+                                    let safe =
+                                        sanitize_display_text(&detail, MODULE_ERROR_MAX_CHARS);
                                     let msg = match loc {
                                         UiLocale::ZhCn => {
-                                            format!("保存开机自动加载模块配置失败：{detail}")
+                                            format!("保存开机自动加载模块配置失败：{safe}")
                                         }
                                         UiLocale::EnUs => {
-                                            format!("Failed saving boot auto-load config: {detail}")
+                                            format!("Failed saving boot auto-load config: {safe}")
                                         }
                                     };
                                     if let Some(st_done) = st_done_w.upgrade() {
@@ -229,11 +234,7 @@ pub(super) fn build_blacklist_executor(ctx: &PolkitExecCtx) -> ApplyModuleListFn
                         return;
                     }
                     busy_c.set(true);
-                    if let Some(slot_rc) = r_c.upgrade()
-                        && let Some(ref f) = *slot_rc.borrow()
-                    {
-                        f();
-                    }
+                    invoke_render_weak(&r_c);
                     if let Some(st_c) = st_c_w.upgrade() {
                         st_c.remove_css_class("error");
                         st_c.set_text(tr(
@@ -265,11 +266,7 @@ pub(super) fn build_blacklist_executor(ctx: &PolkitExecCtx) -> ApplyModuleListFn
                             if let Some(snap) = refreshed {
                                 *snap_done.borrow_mut() = snap;
                             }
-                            if let Some(slot_rc) = r_done.upgrade()
-                                && let Some(ref f) = *slot_rc.borrow()
-                            {
-                                f();
-                            }
+                            invoke_render_weak(&r_done);
                             match res {
                                 Ok(()) => {
                                     if let Some(entry) =
@@ -291,12 +288,14 @@ pub(super) fn build_blacklist_executor(ctx: &PolkitExecCtx) -> ApplyModuleListFn
                                     coord_done.toast(msg);
                                 }
                                 Err(PolkitOpError::CancelledOrDenied(detail)) => {
+                                    let safe =
+                                        sanitize_display_text(&detail, MODULE_ERROR_MAX_CHARS);
                                     let msg = match loc {
                                         UiLocale::ZhCn => format!(
-                                            "已取消管理员鉴权或受安全限制，模块黑名单配置未改动：{detail}"
+                                            "已取消管理员鉴权或受安全限制，模块黑名单配置未改动：{safe}"
                                         ),
                                         UiLocale::EnUs => format!(
-                                            "Polkit cancelled or denied; blacklist unchanged: {detail}"
+                                            "Polkit cancelled or denied; blacklist unchanged: {safe}"
                                         ),
                                     };
                                     if let Some(st_done) = st_done_w.upgrade() {
@@ -305,12 +304,14 @@ pub(super) fn build_blacklist_executor(ctx: &PolkitExecCtx) -> ApplyModuleListFn
                                     coord_done.toast(&msg);
                                 }
                                 Err(PolkitOpError::Failed(detail)) => {
+                                    let safe =
+                                        sanitize_display_text(&detail, MODULE_ERROR_MAX_CHARS);
                                     let msg = match loc {
                                         UiLocale::ZhCn => {
-                                            format!("保存内核模块黑名单失败：{detail}")
+                                            format!("保存内核模块黑名单失败：{safe}")
                                         }
                                         UiLocale::EnUs => {
-                                            format!("Failed saving kernel module blacklist: {detail}")
+                                            format!("Failed saving kernel module blacklist: {safe}")
                                         }
                                     };
                                     if let Some(st_done) = st_done_w.upgrade() {

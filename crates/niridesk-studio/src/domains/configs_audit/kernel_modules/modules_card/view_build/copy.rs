@@ -16,7 +16,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
 /// Maximum displayed character count (including trailing `'…'`) for probe error strings.
-pub(super) const MODULE_ERROR_MAX_CHARS: usize = 240;
+pub(in crate::domains::configs_audit::kernel_modules::modules_card) const MODULE_ERROR_MAX_CHARS: usize = 240;
 
 /// Maximum displayed character count (including trailing `'…'`) for drop-in path captions.
 pub(super) const MODULE_PATH_MAX_CHARS: usize = 256;
@@ -42,7 +42,7 @@ const fn is_bidi_format_char(c: char) -> bool {
 /// **before** `c.is_control()` drops remaining C0/C1 controls so tokens never glue together.
 /// Unicode Bidi controls are stripped unconditionally. Truncation caps at `max_chars` Unicode
 /// scalar values ending with `'…'`, trimming any trailing space before `'…'`.
-pub(super) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
+pub(in crate::domains::configs_audit::kernel_modules::modules_card) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }

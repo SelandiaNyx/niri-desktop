@@ -228,8 +228,8 @@ pub(in super::super) fn build_preview_stage_card(
         initial.primary_output_name.as_deref(),
     ) {
         let imgs_slot = Rc::clone(&cached_images);
-        let desk_c = desktop_canvas.clone();
-        let lock_c = lock_canvas.clone();
+        let desk_w = desktop_canvas.downgrade();
+        let lock_w = lock_canvas.downgrade();
         coord.spawn_scoped(
             runtime,
             async move {
@@ -241,22 +241,32 @@ pub(in super::super) fn build_preview_stage_card(
             move |decoded| {
                 if let Some(images) = decoded {
                     *imgs_slot.borrow_mut() = Some(images);
-                    desk_c.queue_draw();
-                    lock_c.queue_draw();
+                    if let Some(desk_c) = desk_w.upgrade() {
+                        desk_c.queue_draw();
+                    }
+                    if let Some(lock_c) = lock_w.upgrade() {
+                        lock_c.queue_draw();
+                    }
                 }
             },
         );
     }
 
-    // Live reactive theme / dock-edge / rail-style redraw hook
+    // Live reactive theme / dock-edge / rail-style redraw hook (weak handles avoid retaining torn-down UI)
     {
-        let desk_c = desktop_canvas;
-        let lock_c = lock_canvas;
-        let pill_c = theme_pill;
+        let desk_w = desktop_canvas.downgrade();
+        let lock_w = lock_canvas.downgrade();
+        let pill_w = theme_pill.downgrade();
         hooks.register_theme_updater(move |cfg| {
-            pill_c.set_text(&format_stage_theme_pill(cfg));
-            desk_c.queue_draw();
-            lock_c.queue_draw();
+            if let Some(pill_c) = pill_w.upgrade() {
+                pill_c.set_text(&format_stage_theme_pill(cfg));
+            }
+            if let Some(desk_c) = desk_w.upgrade() {
+                desk_c.queue_draw();
+            }
+            if let Some(lock_c) = lock_w.upgrade() {
+                lock_c.queue_draw();
+            }
         });
     }
 

@@ -54,16 +54,20 @@ pub fn build_hwmon_matrix_card(runtime: &StudioRuntime, coord: &DomainCoordinato
         .max_children_per_line(6)
         .hexpand(true)
         .build();
-    let filter_btns: Rc<RefCell<Vec<(HwmonFilter, gtk4::Button)>>> =
-        Rc::new(RefCell::new(Vec::new()));
+    // Store weak button refs so filter clicks never form N-way strong GTK button cycles.
+    let mut raw_filter_btns: Vec<(HwmonFilter, gtk4::Button)> = Vec::new();
+    let mut weak_filter_btns: Vec<(HwmonFilter, glib::WeakRef<gtk4::Button>)> = Vec::new();
     for f in HwmonFilter::ALL {
         let btn = make_pill_button(f.label(loc), f == HwmonFilter::All);
         filter_bar.insert(&btn, -1);
         if let Some(child) = filter_bar.last_child() {
             child.set_focusable(false);
         }
-        filter_btns.borrow_mut().push((f, btn));
+        weak_filter_btns.push((f, btn.downgrade()));
+        raw_filter_btns.push((f, btn));
     }
+    let filter_btns: Rc<Vec<(HwmonFilter, glib::WeakRef<gtk4::Button>)>> =
+        Rc::new(weak_filter_btns);
     body.append(&filter_bar);
 
     let list_box = build_list();
@@ -97,10 +101,13 @@ pub fn build_hwmon_matrix_card(runtime: &StudioRuntime, coord: &DomainCoordinato
         let data_r = Rc::clone(&cached_sensors);
         let probed_r = Rc::clone(&probed_once);
         let filt_r = Rc::clone(&active_filter);
-        let lb = list_box.clone();
-        let cb = count_badge.clone();
+        let lb_w = list_box.downgrade();
+        let cb_w = count_badge.downgrade();
 
         Rc::new(move || {
+            let (Some(lb), Some(cb)) = (lb_w.upgrade(), cb_w.upgrade()) else {
+                return;
+            };
             clear_box_children(&lb);
             if !probed_r.get() {
                 cb.set_text(tr(loc, "探测中…", "Probing..."));
@@ -198,7 +205,12 @@ pub fn build_hwmon_matrix_card(runtime: &StudioRuntime, coord: &DomainCoordinato
                     bar.update_property(&[gtk4::accessible::Property::Label(&sensor.label)]);
 
                     let val_badge = gtk4::Label::new(None);
-                    set_badge_state(&val_badge, kind, &format!("{temp_c:.1}°C"));
+                    let temp_txt = if temp_c.is_finite() {
+                        format!("{temp_c:.1}°C")
+                    } else {
+                        "—".to_string()
+                    };
+                    set_badge_state(&val_badge, kind, &temp_txt);
                     val_badge.add_css_class("nd-tabular");
 
                     let sev_badge = gtk4::Label::new(None);
@@ -233,15 +245,17 @@ pub fn build_hwmon_matrix_card(runtime: &StudioRuntime, coord: &DomainCoordinato
         })
     };
 
-    for (filt, btn) in filter_btns.borrow().iter() {
-        let target = *filt;
+    for (filt, btn) in raw_filter_btns {
+        let target = filt;
         let filt_r = Rc::clone(&active_filter);
         let all_b = Rc::clone(&filter_btns);
         let render_fn = Rc::clone(&render_sensors);
         btn.connect_clicked(move |_| {
             filt_r.set(target);
-            for (f, b) in all_b.borrow().iter() {
-                set_pill_active(b, *f == target);
+            for (f, b_weak) in all_b.iter() {
+                if let Some(b) = b_weak.upgrade() {
+                    set_pill_active(&b, *f == target);
+                }
             }
             render_fn();
         });
@@ -253,11 +267,13 @@ pub fn build_hwmon_matrix_card(runtime: &StudioRuntime, coord: &DomainCoordinato
         let cache_r = Rc::clone(&cached_sensors);
         let probed_r = Rc::clone(&probed_once);
         let render_fn = Rc::clone(&render_sensors);
-        let btn_w = refresh_btn.clone();
-        let cb_w = count_badge;
-        let lb_w = list_box;
+        let btn_w = refresh_btn.downgrade();
+        let cb_w = count_badge.downgrade();
+        let lb_w = list_box.downgrade();
         Rc::new(move || {
-            btn_w.set_sensitive(false);
+            if let Some(btn) = btn_w.upgrade() {
+                btn.set_sensitive(false);
+            }
             let cache_done = Rc::clone(&cache_r);
             let probed_done = Rc::clone(&probed_r);
             let render_done = Rc::clone(&render_fn);
@@ -273,7 +289,9 @@ pub fn build_hwmon_matrix_card(runtime: &StudioRuntime, coord: &DomainCoordinato
                         .map_err(|e| e.to_string())
                 },
                 move |res| {
-                    btn_fin.set_sensitive(true);
+                    if let Some(btn) = btn_fin.upgrade() {
+                        btn.set_sensitive(true);
+                    }
                     match res {
                         Ok(sensors) => {
                             *cache_done.borrow_mut() = sensors;
@@ -281,24 +299,28 @@ pub fn build_hwmon_matrix_card(runtime: &StudioRuntime, coord: &DomainCoordinato
                             render_done();
                         }
                         Err(err) => {
-                            set_badge_state(
-                                &cb_fin,
-                                BadgeKind::Err,
-                                tr(loc, "探测失败", "Probe Failed"),
-                            );
+                            if let Some(cb) = cb_fin.upgrade() {
+                                set_badge_state(
+                                    &cb,
+                                    BadgeKind::Err,
+                                    tr(loc, "探测失败", "Probe Failed"),
+                                );
+                            }
                             let msg = match loc {
                                 UiLocale::ZhCn => format!("采集 hwmon 传感器失败：{err}"),
                                 UiLocale::EnUs => format!("Failed probing hwmon sensors: {err}"),
                             };
-                            if !probed_done.get() {
-                                clear_box_children(&lb_fin);
+                            if !probed_done.get()
+                                && let Some(lb) = lb_fin.upgrade()
+                            {
+                                clear_box_children(&lb);
                                 let err_lbl = gtk4::Label::new(Some(&msg));
                                 err_lbl.add_css_class("nd-caption");
                                 err_lbl.add_css_class("nd-user-content");
                                 err_lbl.set_halign(gtk4::Align::Start);
                                 err_lbl.set_xalign(0.0);
                                 err_lbl.set_wrap(true);
-                                lb_fin.append(&err_lbl);
+                                lb.append(&err_lbl);
                             }
                             coord_fin.toast(&msg);
                         }

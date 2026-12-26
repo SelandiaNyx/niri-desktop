@@ -19,6 +19,7 @@ use niridesk_sys::os_convergence::{
     scan_bus_trust_devices,
 };
 
+use super::shared::sanitize_single_line;
 use crate::domains::{
     BadgeKind, DomainCoordinator, append_tile_to_grid, build_disclosure, build_empty_state,
     build_list, build_list_row, build_section_card, build_tile_grid, clear_box_children,
@@ -101,15 +102,15 @@ pub(in crate::domains::packages_security) fn build_firmware_trust_card(
     let trigger: Rc<dyn Fn()> = {
         let rt = runtime.clone();
         let cd = coord.clone();
-        let fw_v = fw_val;
-        let bus_v = bus_val;
-        let fwl = fw_list;
-        let busl = bus_list;
+        let fw_v_w = fw_val.downgrade();
+        let bus_v_w = bus_val.downgrade();
+        let fwl_w = fw_list.downgrade();
+        let busl_w = bus_list.downgrade();
         Rc::new(move || {
-            let fw_vd = fw_v.clone();
-            let bus_vd = bus_v.clone();
-            let fwl_d = fwl.clone();
-            let busl_d = busl.clone();
+            let fw_vd_w = fw_v_w.clone();
+            let bus_vd_w = bus_v_w.clone();
+            let fwl_d_w = fwl_w.clone();
+            let busl_d_w = busl_w.clone();
             cd.spawn_scoped(
                 &rt,
                 async move {
@@ -123,6 +124,14 @@ pub(in crate::domains::packages_security) fn build_firmware_trust_card(
                     }
                 },
                 move |snap| {
+                    let (Some(fw_vd), Some(bus_vd), Some(fwl_d), Some(busl_d)) = (
+                        fw_vd_w.upgrade(),
+                        bus_vd_w.upgrade(),
+                        fwl_d_w.upgrade(),
+                        busl_d_w.upgrade(),
+                    ) else {
+                        return;
+                    };
                     clear_box_children(&fwl_d);
                     clear_box_children(&busl_d);
 
@@ -262,8 +271,8 @@ pub(in crate::domains::packages_security) fn build_firmware_trust_card(
                                 cd_end.toast(tr(loc, "LVFS 固件元数据已更新。", "LVFS metadata refreshed."));
                                 rf_end();
                             }
-                            Ok(Err(e)) => cd_end.toast(&e.to_string()),
-                            Err(e) => cd_end.toast(&e.to_string()),
+                            Ok(Err(e)) => cd_end.toast(&sanitize_single_line(&e.to_string(), 160)),
+                            Err(e) => cd_end.toast(&sanitize_single_line(&e.to_string(), 160)),
                         },
                     );
                 },

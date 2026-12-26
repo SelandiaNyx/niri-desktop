@@ -199,23 +199,24 @@ pub(super) fn build_custom_env_popover(
     let render_env_rows: CallbackSlot = Rc::new(RefCell::new(None));
     let render_env_weak: CallbackWeakSlot = Rc::downgrade(&render_env_rows);
     let render_fn: Rc<dyn Fn()> = {
-        let lb = env_list_box;
-        let mb = menu_btn.clone();
+        let lb_w = env_list_box.downgrade();
+        let mb_w = menu_btn.downgrade();
         let did = app.desktop_id.clone();
         let map_r = Rc::clone(profiles_map);
         let rt_c = rt.clone();
         let coord_c = coord.clone();
-        let badge_c = card_badge.clone();
+        let badge_w = card_badge.downgrade();
         let render_slot = render_env_weak.clone();
 
         Rc::new(move || {
+            let Some(lb) = lb_w.upgrade() else { return; };
             clear_box_children(&lb);
             let env_entries: Vec<(String, String)> = map_r
                 .borrow()
                 .get(&did)
                 .map(|p| p.custom_env.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default();
-            sync_btn_badge(&mb, env_entries.len());
+            if let Some(mb) = mb_w.upgrade() { sync_btn_badge(&mb, env_entries.len()); }
 
             if env_entries.is_empty() {
                 let empty = gtk4::Label::new(Some(tr(
@@ -247,7 +248,7 @@ pub(super) fn build_custom_env_popover(
                 let map_c = Rc::clone(&map_r);
                 let rt_inner = rt_c.clone();
                 let coord_inner = coord_c.clone();
-                let badge_inner = badge_c.clone();
+                let badge_w_inner = badge_w.clone();
                 let slot_c = render_slot.clone();
 
                 rm_btn.connect_clicked(move |_| {
@@ -268,31 +269,29 @@ pub(super) fn build_custom_env_popover(
                     let map_rb = Rc::clone(&map_c);
                     let id_rb = id_c.clone();
                     let slot_rb = slot_c.clone();
-                    persist_launch_profile_async(
-                        &rt_inner,
-                        &coord_inner,
-                        &badge_inner,
-                        &id_c,
-                        updated,
-                        loc,
-                        move || {
-                            let mut m = map_rb.borrow_mut();
-                            match prev_profile {
-                                Some(p) => {
-                                    m.insert(id_rb, p);
+                    if let Some(badge_inner) = badge_w_inner.upgrade() {
+                        persist_launch_profile_async(
+                            &rt_inner,
+                            &coord_inner,
+                            &badge_inner,
+                            &id_c,
+                            updated,
+                            loc,
+                            move || {
+                                let mut m = map_rb.borrow_mut();
+                                match prev_profile {
+                                    Some(p) => { m.insert(id_rb, p); }
+                                    None => { m.remove(&id_rb); }
                                 }
-                                None => {
-                                    m.remove(&id_rb);
+                                drop(m);
+                                if let Some(rc) = slot_rb.upgrade()
+                                    && let Some(ref f) = *rc.borrow()
+                                {
+                                    f();
                                 }
-                            }
-                            drop(m);
-                            if let Some(rc) = slot_rb.upgrade()
-                                && let Some(ref f) = *rc.borrow()
-                            {
-                                f();
-                            }
-                        },
-                    );
+                            },
+                        );
+                    }
                     if let Some(rc) = slot_c.upgrade()
                         && let Some(ref f) = *rc.borrow()
                     {
@@ -311,25 +310,31 @@ pub(super) fn build_custom_env_popover(
     {
         let slot_clear = Rc::clone(&render_env_rows);
         popover.connect_destroy(move |_| {
-            *slot_clear.borrow_mut() = None;
+            if let Ok(mut s) = slot_clear.try_borrow_mut() {
+                *s = None;
+            }
         });
     }
 
+    // Weak entry/label refs break `key_entry/val_entry -> connect_activate -> do_add -> entry`.
     let do_add: Rc<dyn Fn()> = {
         let did = app.desktop_id.clone();
         let map_c = Rc::clone(profiles_map);
         let rt_c = rt.clone();
         let coord_c = coord.clone();
-        let badge_c = card_badge.clone();
-        let k_ent = key_entry.clone();
-        let v_ent = val_entry.clone();
-        let e_lbl = err_lbl;
+        let badge_w = card_badge.downgrade();
+        let k_ent_w = key_entry.downgrade();
+        let v_ent_w = val_entry.downgrade();
+        let e_lbl_w = err_lbl.downgrade();
         let slot_c = render_env_weak.clone();
 
         Rc::new(move || {
             if rt_c.read_only_mode {
                 return;
             }
+            let (Some(k_ent), Some(v_ent)) = (k_ent_w.upgrade(), v_ent_w.upgrade()) else {
+                return;
+            };
             let k_raw = k_ent.text();
             let key = k_raw.trim();
             let val = v_ent.text().to_string();
@@ -340,11 +345,15 @@ pub(super) fn build_custom_env_popover(
                     UiLocale::ZhCn => format!("变量校验失败：{err}"),
                     UiLocale::EnUs => format!("Validation error: {err}"),
                 };
-                e_lbl.set_text(&msg);
-                e_lbl.set_visible(true);
+                if let Some(e_lbl) = e_lbl_w.upgrade() {
+                    e_lbl.set_text(&msg);
+                    e_lbl.set_visible(true);
+                }
                 return;
             }
-            e_lbl.set_visible(false);
+            if let Some(e_lbl) = e_lbl_w.upgrade() {
+                e_lbl.set_visible(false);
+            }
             let (prev_profile, updated) = {
                 let mut m = map_c.borrow_mut();
                 let prev = m.get(&did).cloned();
@@ -357,31 +366,29 @@ pub(super) fn build_custom_env_popover(
             let map_rb = Rc::clone(&map_c);
             let id_rb = did.clone();
             let slot_rb = slot_c.clone();
-            persist_launch_profile_async(
-                &rt_c,
-                &coord_c,
-                &badge_c,
-                &did,
-                updated,
-                loc,
-                move || {
-                    let mut m = map_rb.borrow_mut();
-                    match prev_profile {
-                        Some(p) => {
-                            m.insert(id_rb, p);
+            if let Some(badge_c) = badge_w.upgrade() {
+                persist_launch_profile_async(
+                    &rt_c,
+                    &coord_c,
+                    &badge_c,
+                    &did,
+                    updated,
+                    loc,
+                    move || {
+                        let mut m = map_rb.borrow_mut();
+                        match prev_profile {
+                            Some(p) => { m.insert(id_rb, p); }
+                            None => { m.remove(&id_rb); }
                         }
-                        None => {
-                            m.remove(&id_rb);
+                        drop(m);
+                        if let Some(rc) = slot_rb.upgrade()
+                            && let Some(ref f) = *rc.borrow()
+                        {
+                            f();
                         }
-                    }
-                    drop(m);
-                    if let Some(rc) = slot_rb.upgrade()
-                        && let Some(ref f) = *rc.borrow()
-                    {
-                        f();
-                    }
-                },
-            );
+                    },
+                );
+            }
             if let Some(rc) = slot_c.upgrade()
                 && let Some(ref f) = *rc.borrow()
             {

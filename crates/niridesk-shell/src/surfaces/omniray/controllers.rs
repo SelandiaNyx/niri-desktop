@@ -77,20 +77,24 @@ pub(super) fn wire_omniray_controllers(
 
     // Plain Enter via `Entry::connect_activate` runs ONLY after GTK `IMContext` finishes preedit!
     {
-        let listbox_ref = listbox.clone();
+        let lb_weak = listbox.downgrade();
         let items_ref = Rc::clone(items);
         let loc_ref = Rc::clone(locale);
         let rail_ref = Rc::clone(current_rail_style);
         let ctx_base = preview_ctx_base.clone();
         let tx = ui_tx.clone();
         search_entry.connect_activate(move |_| {
-            if let Some(row) = listbox_ref.selected_row()
-                && let Ok(idx) = usize::try_from(row.index())
-                && let Some(item) = items_ref.borrow().get(idx)
-            {
+            let Some(listbox_ref) = lb_weak.upgrade() else {
+                return;
+            };
+            let selected = listbox_ref
+                .selected_row()
+                .and_then(|row| usize::try_from(row.index()).ok())
+                .and_then(|idx| items_ref.borrow().get(idx).cloned());
+            if let Some(item) = selected {
                 let mut ctx = ctx_base.clone();
                 ctx.current_rail_style = rail_ref.get();
-                activate_omni_item(item, false, loc_ref.get(), &tx, &ctx);
+                activate_omni_item(&item, false, loc_ref.get(), &tx, &ctx);
             }
         });
     }
@@ -99,7 +103,7 @@ pub(super) fn wire_omniray_controllers(
     // with zero keyboard-only trap), while deduplicating immediate double-clicks.
     let recent_single_click: Rc<Cell<Option<(usize, Instant)>>> = Rc::new(Cell::new(None));
     {
-        let lb_click = listbox.clone();
+        let lb_weak = listbox.downgrade();
         let items_click = Rc::clone(items);
         let loc_click = Rc::clone(locale);
         let rail_click = Rc::clone(current_rail_style);
@@ -110,14 +114,19 @@ pub(super) fn wire_omniray_controllers(
         click.set_button(1);
         click.set_propagation_phase(gtk4::PropagationPhase::Bubble);
         click.connect_released(move |_, n_press, _, y| {
-            if n_press != 1 {
+            if n_press != 1 || !y.is_finite() {
                 return;
             }
+            let Some(lb_click) = lb_weak.upgrade() else {
+                return;
+            };
             let Some(row) = lb_click.row_at_y(y.round() as i32) else {
                 return;
             };
-            if let Ok(idx) = usize::try_from(row.index())
-                && let Some(item) = items_click.borrow().get(idx).cloned()
+            let selected = usize::try_from(row.index())
+                .ok()
+                .and_then(|idx| items_click.borrow().get(idx).cloned().map(|it| (idx, it)));
+            if let Some((idx, item)) = selected
                 && should_activate_row_on_single_click(&item)
             {
                 lb_click.select_row(Some(&row));
@@ -139,9 +148,10 @@ pub(super) fn wire_omniray_controllers(
         let tx = ui_tx.clone();
         let recent_act = Rc::clone(&recent_single_click);
         listbox.connect_row_activated(move |_, row| {
-            if let Ok(idx) = usize::try_from(row.index())
-                && let Some(item) = items_ref.borrow().get(idx)
-            {
+            let selected = usize::try_from(row.index())
+                .ok()
+                .and_then(|idx| items_ref.borrow().get(idx).cloned().map(|it| (idx, it)));
+            if let Some((idx, item)) = selected {
                 if let Some((prev_idx, ts)) = recent_act.get()
                     && prev_idx == idx
                     && ts.elapsed() < Duration::from_millis(350)
@@ -151,7 +161,7 @@ pub(super) fn wire_omniray_controllers(
                 }
                 let mut ctx = ctx_act.clone();
                 ctx.current_rail_style = rail_ref.get();
-                activate_omni_item(item, false, loc_ref.get(), &tx, &ctx);
+                activate_omni_item(&item, false, loc_ref.get(), &tx, &ctx);
             }
         });
     }
@@ -164,13 +174,13 @@ pub(super) fn wire_omniray_controllers(
         });
     }
 
-    // Capture phase keyboard controller on window
+    // Capture phase keyboard controller on window (weak refs avoid window -> ctrl -> window cycles)
     {
-        let win_ref = window.clone();
-        let listbox_ref = listbox.clone();
-        let scroller_ref = list_scroller.clone();
-        let entry_ref = search_entry.clone();
-        let preview_ref = preview_box.clone();
+        let win_weak = window.downgrade();
+        let lb_weak = listbox.downgrade();
+        let scroller_weak = list_scroller.downgrade();
+        let entry_weak = search_entry.downgrade();
+        let preview_weak = preview_box.downgrade();
         let items_ref = Rc::clone(items);
         let mode_ref = Rc::clone(mode);
         let loc_ref = Rc::clone(locale);
@@ -182,6 +192,15 @@ pub(super) fn wire_omniray_controllers(
         let key_ctrl = gtk4::EventControllerKey::new();
         key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
         key_ctrl.connect_key_pressed(move |_, keyval, _keycode, state| {
+            let (Some(win_ref), Some(listbox_ref), Some(scroller_ref), Some(entry_ref), Some(preview_ref)) = (
+                win_weak.upgrade(),
+                lb_weak.upgrade(),
+                scroller_weak.upgrade(),
+                entry_weak.upgrade(),
+                preview_weak.upgrade(),
+            ) else {
+                return glib::Propagation::Proceed;
+            };
             let ctrl = state.contains(gdk4::ModifierType::CONTROL_MASK);
             let shift = state.contains(gdk4::ModifierType::SHIFT_MASK);
             let alt = state.contains(gdk4::ModifierType::ALT_MASK);
@@ -248,12 +267,8 @@ pub(super) fn wire_omniray_controllers(
             if keyval == gdk4::Key::Down
                 || (ctrl && (keyval == gdk4::Key::j || keyval == gdk4::Key::n))
             {
-                step_listbox_selection(
-                    &listbox_ref,
-                    &scroller_ref,
-                    items_ref.borrow().len(),
-                    1,
-                );
+                let total = items_ref.borrow().len();
+                step_listbox_selection(&listbox_ref, &scroller_ref, total, 1);
                 return glib::Propagation::Stop;
             }
 
@@ -264,48 +279,38 @@ pub(super) fn wire_omniray_controllers(
                     && (keyval == gdk4::Key::p || keyval == gdk4::Key::P)
                     && mode_ref.get() == OmniMode::Clipboard
                 {
-                    if let Some(row) = listbox_ref.selected_row()
-                        && let Ok(idx) = usize::try_from(row.index())
-                        && let Some(OmniItem::Clipboard(clip)) = items_ref.borrow().get(idx)
-                    {
-                        let _ = tx.send(UiEvent::TogglePinClipboard {
-                            row_id: clip.id,
-                            pinned: !clip.pinned,
+                    let clip_toggle = listbox_ref
+                        .selected_row()
+                        .and_then(|row| usize::try_from(row.index()).ok())
+                        .and_then(|idx| match items_ref.borrow().get(idx) {
+                            Some(OmniItem::Clipboard(clip)) => Some((clip.id, !clip.pinned)),
+                            _ => None,
                         });
+                    if let Some((row_id, pinned)) = clip_toggle {
+                        let _ = tx.send(UiEvent::TogglePinClipboard { row_id, pinned });
                     }
                     return glib::Propagation::Stop;
                 }
-                step_listbox_selection(
-                    &listbox_ref,
-                    &scroller_ref,
-                    items_ref.borrow().len(),
-                    -1,
-                );
+                let total = items_ref.borrow().len();
+                step_listbox_selection(&listbox_ref, &scroller_ref, total, -1);
                 return glib::Propagation::Stop;
             }
 
             if keyval == gdk4::Key::Page_Down {
-                step_listbox_selection(
-                    &listbox_ref,
-                    &scroller_ref,
-                    items_ref.borrow().len(),
-                    8,
-                );
+                let total = items_ref.borrow().len();
+                step_listbox_selection(&listbox_ref, &scroller_ref, total, 8);
                 return glib::Propagation::Stop;
             }
 
             if keyval == gdk4::Key::Page_Up {
-                step_listbox_selection(
-                    &listbox_ref,
-                    &scroller_ref,
-                    items_ref.borrow().len(),
-                    -8,
-                );
+                let total = items_ref.borrow().len();
+                step_listbox_selection(&listbox_ref, &scroller_ref, total, -8);
                 return glib::Propagation::Stop;
             }
 
             if ctrl && keyval == gdk4::Key::Home {
-                select_listbox_index(&listbox_ref, &scroller_ref, items_ref.borrow().len(), 0);
+                let total = items_ref.borrow().len();
+                select_listbox_index(&listbox_ref, &scroller_ref, total, 0);
                 return glib::Propagation::Stop;
             }
 
@@ -326,11 +331,15 @@ pub(super) fn wire_omniray_controllers(
                 let is_ctrl_w = ctrl && (keyval == gdk4::Key::w || keyval == gdk4::Key::W);
                 let at_end = entry_ref.position() as usize >= entry_ref.text().chars().count();
                 if is_ctrl_w || shift || at_end {
-                    if let Some(row) = listbox_ref.selected_row()
-                        && let Ok(idx) = usize::try_from(row.index())
-                        && let Some(OmniItem::Window(win)) = items_ref.borrow().get(idx)
-                    {
-                        let _ = tx.send(UiEvent::CloseWindow(win.id));
+                    let win_id = listbox_ref
+                        .selected_row()
+                        .and_then(|row| usize::try_from(row.index()).ok())
+                        .and_then(|idx| match items_ref.borrow().get(idx) {
+                            Some(OmniItem::Window(win)) => Some(win.id),
+                            _ => None,
+                        });
+                    if let Some(id) = win_id {
+                        let _ = tx.send(UiEvent::CloseWindow(id));
                     }
                     return glib::Propagation::Stop;
                 }
@@ -340,11 +349,15 @@ pub(super) fn wire_omniray_controllers(
             if keyval == gdk4::Key::Delete && mode_ref.get() == OmniMode::Clipboard {
                 let at_end = entry_ref.position() as usize >= entry_ref.text().chars().count();
                 if shift || at_end {
-                    if let Some(row) = listbox_ref.selected_row()
-                        && let Ok(idx) = usize::try_from(row.index())
-                        && let Some(OmniItem::Clipboard(clip)) = items_ref.borrow().get(idx)
-                    {
-                        let _ = tx.send(UiEvent::DeleteClipboardRow(clip.id));
+                    let clip_id = listbox_ref
+                        .selected_row()
+                        .and_then(|row| usize::try_from(row.index()).ok())
+                        .and_then(|idx| match items_ref.borrow().get(idx) {
+                            Some(OmniItem::Clipboard(clip)) => Some(clip.id),
+                            _ => None,
+                        });
+                    if let Some(id) = clip_id {
+                        let _ = tx.send(UiEvent::DeleteClipboardRow(id));
                     }
                     return glib::Propagation::Stop;
                 }
@@ -355,16 +368,20 @@ pub(super) fn wire_omniray_controllers(
                 let has_entry_selection = entry_ref
                     .selection_bounds()
                     .is_some_and(|(start, end)| start != end);
-                if !has_entry_selection
-                    && let Some(row) = listbox_ref.selected_row()
-                    && let Ok(idx) = usize::try_from(row.index())
-                    && let Some(OmniItem::Calc(res)) = items_ref.borrow().get(idx)
-                {
-                    let item = OmniItem::Calc(res.clone());
-                    let mut ctx = ctx_key.clone();
-                    ctx.current_rail_style = rail_ref.get();
-                    activate_omni_item(&item, false, loc_ref.get(), &tx, &ctx);
-                    return glib::Propagation::Stop;
+                if !has_entry_selection {
+                    let calc_item = listbox_ref
+                        .selected_row()
+                        .and_then(|row| usize::try_from(row.index()).ok())
+                        .and_then(|idx| match items_ref.borrow().get(idx) {
+                            Some(OmniItem::Calc(res)) => Some(OmniItem::Calc(res.clone())),
+                            _ => None,
+                        });
+                    if let Some(item) = calc_item {
+                        let mut ctx = ctx_key.clone();
+                        ctx.current_rail_style = rail_ref.get();
+                        activate_omni_item(&item, false, loc_ref.get(), &tx, &ctx);
+                        return glib::Propagation::Stop;
+                    }
                 }
                 return glib::Propagation::Proceed;
             }
@@ -380,13 +397,14 @@ pub(super) fn wire_omniray_controllers(
                 {
                     return glib::Propagation::Proceed;
                 }
-                if let Some(row) = listbox_ref.selected_row()
-                    && let Ok(idx) = usize::try_from(row.index())
-                    && let Some(item) = items_ref.borrow().get(idx)
-                {
+                let selected = listbox_ref
+                    .selected_row()
+                    .and_then(|row| usize::try_from(row.index()).ok())
+                    .and_then(|idx| items_ref.borrow().get(idx).cloned());
+                if let Some(item) = selected {
                     let mut ctx = ctx_key.clone();
                     ctx.current_rail_style = rail_ref.get();
-                    activate_omni_item(item, force_secondary, loc_ref.get(), &tx, &ctx);
+                    activate_omni_item(&item, force_secondary, loc_ref.get(), &tx, &ctx);
                 }
                 return glib::Propagation::Stop;
             }

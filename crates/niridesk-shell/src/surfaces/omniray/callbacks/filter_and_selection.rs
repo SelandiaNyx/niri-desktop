@@ -45,6 +45,7 @@ pub(super) fn wire_clipboard_category_filters(
         let armed_c = Rc::clone(w.sigkill_armed_pid);
         let ocr_busy_c = Rc::clone(w.ocr_busy_clip_id);
         let img_bytes_c = Rc::clone(w.selected_image_bytes);
+        let debounce_timer_c = Rc::clone(w.preview_debounce_timer);
         let ctx_c = preview_ctx_base.clone();
         let tx_c = w.ui_tx.clone();
         w.clip_filter_buttons[idx].connect_clicked(move |_| {
@@ -96,6 +97,9 @@ pub(super) fn wire_clipboard_category_filters(
             let borrowed = items_c.borrow();
             if let Some(first_row) = lb_c.row_at_index(0) {
                 lb_c.select_row(Some(&first_row));
+            }
+            if let Some(prev_src) = debounce_timer_c.borrow_mut().take() {
+                prev_src.remove();
             }
             let mut ctx = ctx_c.clone();
             ctx.current_rail_style = rail_c.get();

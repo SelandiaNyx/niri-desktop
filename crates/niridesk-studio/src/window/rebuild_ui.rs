@@ -214,10 +214,8 @@ pub(super) fn build_rebuild_all_fn(ctx: RebuildUiCtx<'_>) -> Rc<dyn Fn()> {
                 nl.remove(&child);
             }
             {
-                let mut row_tabs = row_tab_r.borrow_mut();
-                let mut tab_rows = tab_row_r.borrow_mut();
-                row_tabs.clear();
-                tab_rows.clear();
+                let mut new_row_tabs = Vec::with_capacity(StudioTab::ALL.len());
+                let mut new_tab_rows = Vec::with_capacity(StudioTab::ALL.len());
                 for entry in NAV_LAYOUT {
                     let row = gtk4::ListBoxRow::new();
                     match entry {
@@ -308,11 +306,17 @@ pub(super) fn build_rebuild_all_fn(ctx: RebuildUiCtx<'_>) -> Rc<dyn Fn()> {
                             item_box.append(&title);
                             row.set_child(Some(&item_box));
                             nl.append(&row);
-                            row_tabs.insert(row.index(), tab);
-                            tab_rows.insert(tab, row);
+                            new_row_tabs.push((row.index(), tab));
+                            new_tab_rows.push((tab, row));
                         }
                     }
                 }
+                let mut row_tabs = row_tab_r.borrow_mut();
+                let mut tab_rows = tab_row_r.borrow_mut();
+                row_tabs.clear();
+                tab_rows.clear();
+                row_tabs.extend(new_row_tabs);
+                tab_rows.extend(new_tab_rows);
             }
             sup.set(false);
 

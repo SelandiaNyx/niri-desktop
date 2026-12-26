@@ -11,9 +11,27 @@ use niridesk_sys::{
 };
 
 use super::super::{PolkitOpError, classify_polkit_error};
-use super::helpers::{format_pac_kind_badge, format_pac_status_badge};
-use super::pacnew_card::PacnewRowCtx;
+use super::helpers::{
+    PAC_ERROR_MAX_CHARS, PAC_PATH_MAX_CHARS, format_pac_kind_badge, format_pac_status_badge,
+    sanitize_pacnew_display_text,
+};
+use super::pacnew_card::{PacnewRowCtx, WeakRenderSlot, WeakScanSlot};
 use crate::domains::{confirm_destructive, configure_ellipsize, make_pill_button, set_badge_state};
+
+fn invoke_rerender(slot: &WeakRenderSlot) {
+    // Clone/upgrade and drop `RefCell` borrow before invoking so re-entrant teardown never panics.
+    let rr = slot.borrow().as_ref().and_then(|w| w.upgrade());
+    if let Some(rr) = rr {
+        rr();
+    }
+}
+
+fn invoke_scan_slot(slot_weak: &WeakScanSlot) {
+    let cb = slot_weak.upgrade().and_then(|rc| rc.borrow().clone());
+    if let Some(f) = cb {
+        f(false);
+    }
+}
 
 pub(super) fn build_pacnew_entry_row(
     entry: &PacFileEntry,
@@ -39,7 +57,7 @@ pub(super) fn build_pacnew_entry_row(
     st_badge.add_css_class("nd-badge");
     set_badge_state(&st_badge, st_kind, st_txt);
 
-    let pac_disp = entry.pac_path.display().to_string();
+    let pac_disp = sanitize_pacnew_display_text(&entry.pac_path.display().to_string(), PAC_PATH_MAX_CHARS);
     let pac_lbl = gtk4::Label::new(Some(&pac_disp));
     pac_lbl.add_css_class("nd-row-title");
     pac_lbl.add_css_class("nd-user-content");
@@ -58,7 +76,8 @@ pub(super) fn build_pacnew_entry_row(
         "Paired live config:",
     )));
     pair_prefix.add_css_class("nd-caption");
-    let live_lbl = gtk4::Label::new(Some(&entry.live_path.display().to_string()));
+    let live_disp = sanitize_pacnew_display_text(&entry.live_path.display().to_string(), PAC_PATH_MAX_CHARS);
+    let live_lbl = gtk4::Label::new(Some(&live_disp));
     live_lbl.add_css_class("nd-caption");
     live_lbl.add_css_class("nd-user-content");
     live_lbl.set_halign(gtk4::Align::Start);
@@ -87,8 +106,8 @@ pub(super) fn build_pacnew_entry_row(
         btn_view.connect_clicked(move |_| {
             dt_c.set_text(&format!(
                 "{}  ↔  {}",
-                entry_c.live_path.display(),
-                entry_c.pac_path.display()
+                sanitize_pacnew_display_text(&entry_c.live_path.display().to_string(), PAC_PATH_MAX_CHARS),
+                sanitize_pacnew_display_text(&entry_c.pac_path.display().to_string(), PAC_PATH_MAX_CHARS)
             ));
             if entry_c.requires_root_read {
                 ds_c.set_visible(false);
@@ -185,14 +204,14 @@ pub(super) fn build_pacnew_entry_row(
                 let body = if loc.is_zh() {
                     format!(
                         "将先同时备份现行配置 {} 与新文件 {} 至本地备份目录，再通过管理员鉴权以 .pacnew 覆盖生效并清理残留。是否继续？",
-                        live_p.display(),
-                        pac_p.display()
+                        sanitize_pacnew_display_text(&live_p.display().to_string(), PAC_PATH_MAX_CHARS),
+                        sanitize_pacnew_display_text(&pac_p.display().to_string(), PAC_PATH_MAX_CHARS)
                     )
                 } else {
                     format!(
                         "Back up both {} and {} to $XDG_STATE_HOME/niridesk/config-backups/ and apply .pacnew over the live config via Polkit?",
-                        live_p.display(),
-                        pac_p.display()
+                        sanitize_pacnew_display_text(&live_p.display().to_string(), PAC_PATH_MAX_CHARS),
+                        sanitize_pacnew_display_text(&pac_p.display().to_string(), PAC_PATH_MAX_CHARS)
                     )
                 };
                 let pac_bg = pac_p.clone();
@@ -214,9 +233,7 @@ pub(super) fn build_pacnew_entry_row(
                             return;
                         }
                         busy_run.set(true);
-                        if let Some(rr) = rerender_run.borrow().as_ref().and_then(|w| w.upgrade()) {
-                            rr();
-                        }
+                        invoke_rerender(&rerender_run);
                         meta_run.remove_css_class("error");
                         meta_run.set_text(tr(
                             loc,
@@ -239,19 +256,13 @@ pub(super) fn build_pacnew_entry_row(
                             },
                             move |res| {
                                 busy_done.set(false);
-                                if let Some(rr) = rerender_done.borrow().as_ref().and_then(|w| w.upgrade()) {
-                                    rr();
-                                }
+                                invoke_rerender(&rerender_done);
                                 match res {
                                     Ok(baks) => {
                                         dp_done.set_visible(false);
                                         hooks_done.trigger_refresh_editor_catalog();
                                         hooks_done.trigger_refresh_backup_archive();
-                                        if let Some(scan_rc) = scan_done.upgrade()
-                                            && let Some(ref f) = *scan_rc.borrow()
-                                        {
-                                            f(false);
-                                        }
+                                        invoke_scan_slot(&scan_done);
                                         let msg = if loc.is_zh() {
                                             format!(
                                                 "已留存 {} 份备份并成功应用 .pacnew 配置。",
@@ -268,12 +279,13 @@ pub(super) fn build_pacnew_entry_row(
                                         coord_done.toast(&msg);
                                     }
                                     Err(PolkitOpError::CancelledOrDenied(detail)) => {
+                                        let safe = sanitize_pacnew_display_text(&detail, PAC_ERROR_MAX_CHARS);
                                         let msg = match loc {
                                             UiLocale::ZhCn => format!(
-                                                "已取消管理员鉴权或受安全策略保护，配置文件未改动：{detail}"
+                                                "已取消管理员鉴权或受安全策略保护，配置文件未改动：{safe}"
                                             ),
                                             UiLocale::EnUs => format!(
-                                                "Polkit cancelled or blocked by safety policy; files unchanged: {detail}"
+                                                "Polkit cancelled or blocked by safety policy; files unchanged: {safe}"
                                             ),
                                         };
                                         meta_done.set_text(&msg);
@@ -281,12 +293,13 @@ pub(super) fn build_pacnew_entry_row(
                                     }
                                     Err(PolkitOpError::Failed(detail)) => {
                                         meta_done.add_css_class("error");
+                                        let safe = sanitize_pacnew_display_text(&detail, PAC_ERROR_MAX_CHARS);
                                         let msg = match loc {
                                             UiLocale::ZhCn => format!(
-                                                "应用 .pacnew 配置失败：{detail}"
+                                                "应用 .pacnew 配置失败：{safe}"
                                             ),
                                             UiLocale::EnUs => format!(
-                                                "Failed applying .pacnew file: {detail}"
+                                                "Failed applying .pacnew file: {safe}"
                                             ),
                                         };
                                         meta_done.set_text(&msg);
@@ -337,15 +350,14 @@ pub(super) fn build_pacnew_entry_row(
             if rt_c.read_only_mode || busy_c.get() {
                 return;
             }
+            let safe_pac = sanitize_pacnew_display_text(&pac_p.display().to_string(), PAC_PATH_MAX_CHARS);
             let body = if loc.is_zh() {
                 format!(
-                    "将先备份 {} 至本地配置备份目录，再通过管理员鉴权安全移除该冗余文件。是否继续？",
-                    pac_p.display()
+                    "将先备份 {safe_pac} 至本地配置备份目录，再通过管理员鉴权安全移除该冗余文件。是否继续？"
                 )
             } else {
                 format!(
-                    "Back up {} to $XDG_STATE_HOME/niridesk/config-backups/ and remove it via Polkit?",
-                    pac_p.display()
+                    "Back up {safe_pac} to $XDG_STATE_HOME/niridesk/config-backups/ and remove it via Polkit?"
                 )
             };
             let pac_bg = pac_p.clone();
@@ -367,9 +379,7 @@ pub(super) fn build_pacnew_entry_row(
                         return;
                     }
                     busy_run.set(true);
-                    if let Some(rr) = rerender_run.borrow().as_ref().and_then(|w| w.upgrade()) {
-                        rr();
-                    }
+                    invoke_rerender(&rerender_run);
                     meta_run.remove_css_class("error");
                     meta_run.set_text(tr(
                         loc,
@@ -392,19 +402,13 @@ pub(super) fn build_pacnew_entry_row(
                         },
                         move |res| {
                             busy_done.set(false);
-                            if let Some(rr) = rerender_done.borrow().as_ref().and_then(|w| w.upgrade()) {
-                                rr();
-                            }
+                            invoke_rerender(&rerender_done);
                             match res {
                                 Ok(_) => {
                                     dp_done.set_visible(false);
                                     hooks_done.trigger_refresh_editor_catalog();
                                     hooks_done.trigger_refresh_backup_archive();
-                                    if let Some(scan_rc) = scan_done.upgrade()
-                                        && let Some(ref f) = *scan_rc.borrow()
-                                    {
-                                        f(false);
-                                    }
+                                    invoke_scan_slot(&scan_done);
                                     let msg = tr(
                                         loc,
                                         "已完成本地备份并清理残留文件。",
@@ -415,12 +419,13 @@ pub(super) fn build_pacnew_entry_row(
                                     coord_done.toast(msg);
                                 }
                                 Err(PolkitOpError::CancelledOrDenied(detail)) => {
+                                    let safe = sanitize_pacnew_display_text(&detail, PAC_ERROR_MAX_CHARS);
                                     let msg = match loc {
                                         UiLocale::ZhCn => format!(
-                                            "已取消管理员鉴权或受安全限制，文件未删除：{detail}"
+                                            "已取消管理员鉴权或受安全限制，文件未删除：{safe}"
                                         ),
                                         UiLocale::EnUs => format!(
-                                            "Polkit cancelled or permission denied; file untouched: {detail}"
+                                            "Polkit cancelled or permission denied; file untouched: {safe}"
                                         ),
                                     };
                                     meta_done.set_text(&msg);
@@ -428,10 +433,11 @@ pub(super) fn build_pacnew_entry_row(
                                 }
                                 Err(PolkitOpError::Failed(detail)) => {
                                     meta_done.add_css_class("error");
+                                    let safe = sanitize_pacnew_display_text(&detail, PAC_ERROR_MAX_CHARS);
                                     let msg = match loc {
-                                        UiLocale::ZhCn => format!("清理残留文件失败：{detail}"),
+                                        UiLocale::ZhCn => format!("清理残留文件失败：{safe}"),
                                         UiLocale::EnUs => {
-                                            format!("Failed removing residual file: {detail}")
+                                            format!("Failed removing residual file: {safe}")
                                         }
                                     };
                                     meta_done.set_text(&msg);

@@ -10,7 +10,7 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::{PacScanReport, scan_pac_files};
 
 use super::super::{BoolTriggerSlot, ConfigsAuditHooks};
-use super::helpers::format_pac_count_badge;
+use super::helpers::{PAC_ERROR_MAX_CHARS, format_pac_count_badge, sanitize_pacnew_display_text};
 use super::pacnew_rows::build_pacnew_entry_row;
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_empty_state, build_list, build_section_card,
@@ -140,9 +140,12 @@ pub(in super::super) fn build_pacnew_resolver_card(
     diff_panel.append(&diff_scroll);
 
     {
-        let dp = diff_panel.clone();
+        // Weak ref breaks the `diff_panel -> diff_hdr -> btn_close_diff -> closure -> diff_panel` cycle.
+        let dp = diff_panel.downgrade();
         btn_close_diff.connect_clicked(move |_| {
-            dp.set_visible(false);
+            if let Some(dp) = dp.upgrade() {
+                dp.set_visible(false);
+            }
         });
     }
     body.append(&diff_panel);
@@ -164,7 +167,8 @@ pub(in super::super) fn build_pacnew_resolver_card(
         let lb = list_box;
         let cnt_b = count_badge;
         let meta_w = scan_meta_lbl.clone();
-        let scan_btn_w = scan_btn.clone();
+        // Weak ref breaks `scan_btn -> connect_clicked -> trigger_scan -> render_pacnew -> scan_btn`.
+        let scan_btn_w = scan_btn.downgrade();
         let dp = diff_panel;
         let dt_lbl = diff_target_lbl;
         let dn_lbl = diff_note_lbl;
@@ -180,7 +184,9 @@ pub(in super::super) fn build_pacnew_resolver_card(
         let render_rc: Rc<dyn Fn()> = Rc::new(move || {
             clear_box_children(&lb);
             let is_busy = busy_r.get();
-            scan_btn_w.set_sensitive(!is_busy);
+            if let Some(sb) = scan_btn_w.upgrade() {
+                sb.set_sensitive(!is_busy);
+            }
 
             if !probed_r.get() {
                 set_badge_state(&cnt_b, BadgeKind::Neutral, tr(loc, "扫描中…", "Scanning..."));
@@ -191,9 +197,10 @@ pub(in super::super) fn build_pacnew_resolver_card(
                 dp.set_visible(false);
                 set_badge_state(&cnt_b, BadgeKind::Err, tr(loc, "扫描失败", "Scan Failed"));
                 meta_w.add_css_class("error");
+                let safe_err = sanitize_pacnew_display_text(err_msg, PAC_ERROR_MAX_CHARS);
                 let summary = match loc {
-                    UiLocale::ZhCn => format!("扫描 /etc 失败，无法确认是否存在残留配置：{err_msg}"),
-                    UiLocale::EnUs => format!("Failed scanning /etc for .pacnew/.pacsave files: {err_msg}"),
+                    UiLocale::ZhCn => format!("扫描 /etc 失败，无法确认是否存在残留配置：{safe_err}"),
+                    UiLocale::EnUs => format!("Failed scanning /etc for .pacnew/.pacsave files: {safe_err}"),
                 };
                 meta_w.set_text(&summary);
 
@@ -295,13 +302,16 @@ pub(in super::super) fn build_pacnew_resolver_card(
         let probed_r = Rc::clone(&probed_once);
         let busy_r = Rc::clone(&op_busy);
         let r_fn = Rc::clone(&render_pacnew);
-        let btn_s = scan_btn.clone();
+        // Weak ref breaks `scan_btn -> connect_clicked -> trigger_scan -> scan_btn`.
+        let btn_s = scan_btn.downgrade();
 
         Rc::new(move |notify_toast: bool| {
             if busy_r.get() {
                 return;
             }
-            btn_s.set_sensitive(false);
+            if let Some(sb) = btn_s.upgrade() {
+                sb.set_sensitive(false);
+            }
             let rep_done = Rc::clone(&rep_r);
             let err_done = Rc::clone(&err_r);
             let probed_done = Rc::clone(&probed_r);
@@ -318,7 +328,9 @@ pub(in super::super) fn build_pacnew_resolver_card(
                         .map_err(|e| e.to_string())
                 },
                 move |scan_res| {
-                    btn_done.set_sensitive(!busy_done.get());
+                    if let Some(sb) = btn_done.upgrade() {
+                        sb.set_sensitive(!busy_done.get());
+                    }
                     probed_done.set(true);
                     match scan_res {
                         Ok(report) => {
@@ -336,9 +348,11 @@ pub(in super::super) fn build_pacnew_resolver_card(
                         Err(join_err) => {
                             *err_done.borrow_mut() = Some(join_err.clone());
                             r_done();
+                            let safe_err =
+                                sanitize_pacnew_display_text(&join_err, PAC_ERROR_MAX_CHARS);
                             let msg = match loc {
-                                UiLocale::ZhCn => format!("扫描 /etc 失败：{join_err}"),
-                                UiLocale::EnUs => format!("Failed scanning /etc: {join_err}"),
+                                UiLocale::ZhCn => format!("扫描 /etc 失败：{safe_err}"),
+                                UiLocale::EnUs => format!("Failed scanning /etc: {safe_err}"),
                             };
                             coord_done.toast(&msg);
                         }

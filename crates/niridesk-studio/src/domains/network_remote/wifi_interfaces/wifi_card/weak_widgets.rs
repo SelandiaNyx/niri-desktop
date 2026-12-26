@@ -20,6 +20,7 @@ use crate::domains::{BadgeKind, DomainCoordinator, WeakSegmentedControl, set_bad
 use crate::runtime::StudioRuntime;
 
 const MAX_NM_DISPLAY_CHARS: usize = 64;
+const MAX_NM_ERROR_CHARS: usize = 200;
 
 const fn is_bidi_format_char(c: char) -> bool {
     matches!(
@@ -36,7 +37,7 @@ const fn is_bidi_format_char(c: char) -> bool {
 /// Strip control and Unicode Bidi/invisible format chars, collapse whitespace runs (collapsing
 /// `\r`, `\n`, `\t`, and non-control whitespace before `is_control()`), and cap length for display.
 /// Never use on raw identifiers passed back to NetworkManager D-Bus APIs.
-pub(super) fn sanitize_nm_display_name(raw: &str) -> String {
+fn sanitize_nm_text(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut prev_ws = true;
     let mut count = 0_usize;
@@ -44,7 +45,7 @@ pub(super) fn sanitize_nm_display_name(raw: &str) -> String {
         // Collapse CR/LF/TAB and non-control whitespace BEFORE checking is_control(), because Rust
         // classifies '\r', '\n', and '\t' as control characters.
         if matches!(ch, '\r' | '\n' | '\t') || (!ch.is_control() && ch.is_whitespace()) {
-            if !prev_ws && count < MAX_NM_DISPLAY_CHARS {
+            if !prev_ws && count < max_chars {
                 out.push(' ');
                 count += 1;
                 prev_ws = true;
@@ -54,7 +55,7 @@ pub(super) fn sanitize_nm_display_name(raw: &str) -> String {
         if is_bidi_format_char(ch) || ch.is_control() {
             continue;
         }
-        if count >= MAX_NM_DISPLAY_CHARS {
+        if count >= max_chars {
             break;
         }
         out.push(ch);
@@ -65,6 +66,16 @@ pub(super) fn sanitize_nm_display_name(raw: &str) -> String {
         out.pop();
     }
     out
+}
+
+pub(super) fn sanitize_nm_display_name(raw: &str) -> String {
+    sanitize_nm_text(raw, MAX_NM_DISPLAY_CHARS)
+}
+
+pub(in crate::domains::network_remote::wifi_interfaces) fn sanitize_nm_error_text(
+    raw: &str,
+) -> String {
+    sanitize_nm_text(raw, MAX_NM_ERROR_CHARS)
 }
 
 /// Match an active interface's DNS list against known presets; only infer DHCP automatic DNS when

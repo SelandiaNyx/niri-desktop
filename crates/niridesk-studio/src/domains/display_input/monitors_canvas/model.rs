@@ -60,8 +60,13 @@ impl EditableMonitor {
 
     pub(in crate::domains::display_input) fn logical_size(&self) -> (u32, u32) {
         if let Some(m) = self.active_mode() {
-            let lw = (f64::from(m.width) / self.scale.max(0.5)).round() as u32;
-            let lh = (f64::from(m.height) / self.scale.max(0.5)).round() as u32;
+            let safe_scale = if self.scale.is_finite() {
+                self.scale.clamp(0.5, 4.0)
+            } else {
+                1.0
+            };
+            let lw = (f64::from(m.width) / safe_scale).round() as u32;
+            let lh = (f64::from(m.height) / safe_scale).round() as u32;
             if is_quarter_turn_transform(&self.transform) {
                 (lh, lw)
             } else {
@@ -88,7 +93,11 @@ impl EditableMonitor {
             name: self.raw.name.clone(),
             enabled: true,
             mode,
-            scale: self.scale,
+            scale: if self.scale.is_finite() {
+                self.scale.clamp(0.5, 4.0)
+            } else {
+                1.0
+            },
             transform: self.transform.clone(),
             position: Some((self.pos_x, self.pos_y)),
             vrr_enabled: self.vrr_enabled,

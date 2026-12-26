@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::db::state_root_dir;
-use crate::system_ops::{SystemOpsError, atomic_write_file};
+use crate::system_ops::SystemOpsError;
 
 pub(super) const MAX_DND_SCHEDULE_BYTES: u64 = 64 * 1024;
 
@@ -98,6 +98,6 @@ pub fn save_dnd_schedule_to(path: &Path, cfg: &DndScheduleConfig) -> Result<(), 
     let clean = cfg.clone().sanitized();
     let mut bytes = serde_json::to_vec_pretty(&clean)?;
     bytes.push(b'\n');
-    atomic_write_file(path, &bytes, 0o600)?;
+    crate::fs_safe::atomic_write_bytes_strict(path, &bytes, 0o600, true)?;
     Ok(())
 }

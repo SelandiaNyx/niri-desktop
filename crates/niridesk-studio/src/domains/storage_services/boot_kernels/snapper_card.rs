@@ -17,7 +17,9 @@ use niridesk_sys::{
     probe_snapper_snapshots,
 };
 
-use super::{BootStatusCallback, localize_snapper_type, sanitize_snapshot_description};
+use super::{
+    BootStatusCallback, localize_snapper_type, sanitize_error_text, sanitize_snapshot_description,
+};
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_list, build_section_card, clear_box_children,
     configure_ellipsize, set_badge_state, set_pointer,
@@ -121,45 +123,50 @@ pub(in super::super) fn build_snapper_card(
     let snapper_configs_state: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     let on_boot_status_for_snapper: Rc<dyn Fn(&BootKernelStatus)> = {
         let cfgs_ref = Rc::clone(&snapper_configs_state);
-        let dd_w = snap_cfg_dd.clone();
-        let entry_w = snap_desc_entry.clone();
-        let btn_w = btn_snap_create.clone();
-        let st_w = snap_create_status.clone();
+        let dd_w = snap_cfg_dd.downgrade();
+        let entry_w = snap_desc_entry.downgrade();
+        let btn_w = btn_snap_create.downgrade();
+        let st_w = snap_create_status.downgrade();
         let ro = runtime.read_only_mode;
 
         Rc::new(move |boot: &BootKernelStatus| {
             *cfgs_ref.borrow_mut() = boot.snapper_configs.clone();
+            let (Some(dd), Some(entry), Some(btn), Some(st)) =
+                (dd_w.upgrade(), entry_w.upgrade(), btn_w.upgrade(), st_w.upgrade())
+            else {
+                return;
+            };
             if boot.snapper_configs.is_empty() {
-                dd_w.set_visible(false);
-                entry_w.set_sensitive(false);
-                btn_w.set_sensitive(false);
+                dd.set_visible(false);
+                entry.set_sensitive(false);
+                btn.set_sensitive(false);
                 let tip = tr(
                     loc,
                     "未检测到可用的 Snapper 配置，已安全禁用快照创建。",
                     "Snapper is not configured on this system; snapshot creation is disabled.",
                 );
-                btn_w.set_tooltip_text(Some(tip));
-                st_w.set_text(tip);
+                btn.set_tooltip_text(Some(tip));
+                st.set_text(tip);
             } else {
                 let items: Vec<&str> = boot.snapper_configs.iter().map(String::as_str).collect();
                 let model = gtk4::StringList::new(&items);
-                dd_w.set_model(Some(&model));
-                dd_w.set_selected(0);
-                dd_w.set_visible(boot.snapper_configs.len() > 1);
+                dd.set_model(Some(&model));
+                dd.set_selected(0);
+                dd.set_visible(boot.snapper_configs.len() > 1);
                 if ro {
-                    entry_w.set_sensitive(false);
-                    btn_w.set_sensitive(false);
-                    btn_w.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
-                    st_w.set_text(tr(loc, "只读预览模式", "Read-only preview"));
+                    entry.set_sensitive(false);
+                    btn.set_sensitive(false);
+                    btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+                    st.set_text(tr(loc, "只读预览模式", "Read-only preview"));
                 } else {
-                    entry_w.set_sensitive(true);
-                    btn_w.set_sensitive(true);
-                    btn_w.set_tooltip_text(Some(tr(
+                    entry.set_sensitive(true);
+                    btn.set_sensitive(true);
+                    btn.set_tooltip_text(Some(tr(
                         loc,
                         "通过 Polkit 鉴权立即创建一份新的 Snapper 系统快照",
                         "Create a new Snapper snapshot via Polkit authentication",
                     )));
-                    st_w.set_text(tr(
+                    st.set_text(tr(
                         loc,
                         "创建快照将弹出 Polkit 管理员鉴权窗口，完成后自动刷新下方快照列表。",
                         "Creating a snapshot requests Polkit authentication and refreshes the timeline below.",
@@ -172,21 +179,25 @@ pub(in super::super) fn build_snapper_card(
     let refresh_snapper: Rc<dyn Fn()> = {
         let rt = runtime.clone();
         let coord_c = coord.clone();
-        let list_w = snap_list_box;
-        let badge_w = snap_badge;
+        let list_w = snap_list_box.downgrade();
+        let badge_w = snap_badge.downgrade();
         let btn_rf_weak = btn_snap_refresh.downgrade();
         Rc::new(move || {
             if let Some(b) = btn_rf_weak.upgrade() {
                 b.set_sensitive(false);
             }
             let btn_done_weak = btn_rf_weak.clone();
-            let list_done = list_w.clone();
-            let badge_done = badge_w.clone();
+            let list_done_w = list_w.clone();
+            let badge_done_w = badge_w.clone();
             coord_c.spawn_scoped(&rt, probe_snapper_snapshots(12), move |snaps| {
                 if let Some(b) = btn_done_weak.upgrade() {
                     b.set_sensitive(true);
                 }
-                populate_snapper_ui(&list_done, &badge_done, &snaps, loc);
+                if let (Some(list_done), Some(badge_done)) =
+                    (list_done_w.upgrade(), badge_done_w.upgrade())
+                {
+                    populate_snapper_ui(&list_done, &badge_done, &snaps, loc);
+                }
             });
         })
     };
@@ -196,9 +207,11 @@ pub(in super::super) fn build_snapper_card(
         btn_snap_refresh.connect_clicked(move |_| ref_snap());
     }
     {
-        let btn_act = btn_snap_create.clone();
+        let btn_act_w = btn_snap_create.downgrade();
         snap_desc_entry.connect_activate(move |_| {
-            if btn_act.is_sensitive() {
+            if let Some(btn_act) = btn_act_w.upgrade()
+                && btn_act.is_sensitive()
+            {
                 btn_act.emit_clicked();
             }
         });
@@ -207,40 +220,45 @@ pub(in super::super) fn build_snapper_card(
         let rt = runtime.clone();
         let coord_c = coord.clone();
         let cfgs_ref = Rc::clone(&snapper_configs_state);
-        let dd_w = snap_cfg_dd;
-        let entry_w = snap_desc_entry;
-        let st_w = snap_create_status;
+        let dd_w = snap_cfg_dd.downgrade();
+        let entry_w = snap_desc_entry.downgrade();
+        let st_w = snap_create_status.downgrade();
         let ref_snap = Rc::clone(&refresh_snapper);
 
         btn_snap_create.connect_clicked(move |btn| {
             if rt.read_only_mode {
                 return;
             }
+            let (Some(dd), Some(entry)) = (dd_w.upgrade(), entry_w.upgrade()) else {
+                return;
+            };
             let cfg_name = {
                 let cfgs = cfgs_ref.borrow();
                 if cfgs.is_empty() {
                     return;
                 }
-                let sel_idx = dd_w.selected() as usize;
+                let sel_idx = dd.selected() as usize;
                 cfgs.get(sel_idx)
                     .or_else(|| cfgs.first())
                     .cloned()
                     .unwrap_or_else(|| "root".to_string())
             };
-            let desc = sanitize_snapshot_description(&entry_w.text(), loc);
+            let desc = sanitize_snapshot_description(&entry.text(), loc);
 
             btn.set_sensitive(false);
-            entry_w.set_sensitive(false);
-            st_w.remove_css_class("error");
-            st_w.set_text(tr(
-                loc,
-                "正在请求 Polkit 鉴权并创建系统快照…",
-                "Requesting Polkit authentication to create snapshot...",
-            ));
+            entry.set_sensitive(false);
+            if let Some(st) = st_w.upgrade() {
+                st.remove_css_class("error");
+                st.set_text(tr(
+                    loc,
+                    "正在请求 Polkit 鉴权并创建系统快照…",
+                    "Requesting Polkit authentication to create snapshot...",
+                ));
+            }
 
             let btn_done_weak = btn.downgrade();
-            let entry_done = entry_w.clone();
-            let st_done = st_w.clone();
+            let entry_done_w = entry_w.clone();
+            let st_done_w = st_w.clone();
             let rt_done = rt.clone();
             let cfgs_done = Rc::clone(&cfgs_ref);
             let coord_done = coord_c.clone();
@@ -265,36 +283,48 @@ pub(in super::super) fn build_snapper_card(
                     if let Some(b) = btn_done_weak.upgrade() {
                         b.set_sensitive(can_create);
                     }
-                    entry_done.set_sensitive(can_create);
+                    let entry_opt = entry_done_w.upgrade();
+                    if let Some(ref e) = entry_opt {
+                        e.set_sensitive(can_create);
+                    }
                     match res {
                         Ok(num) => {
-                            st_done.remove_css_class("error");
-                            entry_done.set_text("");
+                            if let Some(e) = entry_opt {
+                                e.set_text("");
+                            }
                             let msg = match loc {
                                 UiLocale::ZhCn => format!("已成功创建 Snapper 快照 #{num}"),
                                 UiLocale::EnUs => format!("Created Snapper snapshot #{num}"),
                             };
-                            st_done.set_text(&msg);
+                            if let Some(st) = st_done_w.upgrade() {
+                                st.remove_css_class("error");
+                                st.set_text(&msg);
+                            }
                             coord_done.toast(&msg);
                             ref_done();
                         }
                         Err((true, _)) => {
-                            st_done.remove_css_class("error");
                             let msg = tr(
                                 loc,
                                 "已取消管理员鉴权，未创建系统快照。",
                                 "Polkit authorization cancelled; no snapshot created.",
                             );
-                            st_done.set_text(msg);
+                            if let Some(st) = st_done_w.upgrade() {
+                                st.remove_css_class("error");
+                                st.set_text(msg);
+                            }
                             coord_done.toast(msg);
                         }
                         Err((false, err)) => {
-                            st_done.add_css_class("error");
+                            let err_disp = sanitize_error_text(&err);
                             let msg = match loc {
-                                UiLocale::ZhCn => format!("创建系统快照失败：{err}"),
-                                UiLocale::EnUs => format!("Failed creating snapshot: {err}"),
+                                UiLocale::ZhCn => format!("创建系统快照失败：{err_disp}"),
+                                UiLocale::EnUs => format!("Failed creating snapshot: {err_disp}"),
                             };
-                            st_done.set_text(&msg);
+                            if let Some(st) = st_done_w.upgrade() {
+                                st.add_css_class("error");
+                                st.set_text(&msg);
+                            }
                             coord_done.toast(&msg);
                         }
                     }

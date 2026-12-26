@@ -490,9 +490,9 @@ EOF
             render_greetd_pam_with_keyring "${pam_tmp}/greetd.p1" > "${pam_tmp}/greetd.p2"
             render_passwd_pam_with_keyring "${pam_tmp}/passwd.in" > "${pam_tmp}/passwd.p1"
             render_passwd_pam_with_keyring "${pam_tmp}/passwd.p1" > "${pam_tmp}/passwd.p2"
-            cmp -s "${pam_tmp}/greetd.p1" "${pam_tmp}/greetd.p2"
-            cmp -s "${pam_tmp}/passwd.p1" "${pam_tmp}/passwd.p2"
-            grep -q 'pam_u2f\.so cue' "${pam_tmp}/greetd.p1"
+            cmp -s -- "${pam_tmp}/greetd.p1" "${pam_tmp}/greetd.p2"
+            cmp -s -- "${pam_tmp}/passwd.p1" "${pam_tmp}/passwd.p2"
+            grep -q -- 'pam_u2f\.so cue' "${pam_tmp}/greetd.p1"
             pam_file_has_keyring_rule "${pam_tmp}/greetd.p1" auth false
             pam_file_has_keyring_rule "${pam_tmp}/greetd.p1" session true
             pam_file_has_keyring_rule "${pam_tmp}/passwd.p1" password false
@@ -527,6 +527,7 @@ EOF
                 # shellcheck source=control.sh
                 source "${root}/control.sh"
                 root="${hostile_root}"
+                # shellcheck disable=SC2034 # read by render_shell_service
                 bin_home="${hostile_bin}"
                 render_shell_service
             )"; then
@@ -536,7 +537,6 @@ EOF
                 # shellcheck source=control.sh
                 source "${root}/control.sh"
                 root="${hostile_root}"
-                bin_home="${hostile_bin}"
                 render_gpu_guard_dropin
             )"; then
                 render_pair_ok=0

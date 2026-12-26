@@ -295,7 +295,9 @@ fn render_backup_archive(
             let sr = Rc::clone(self_render);
             toggle_btn.connect_clicked(move |_| {
                 sa.set(!sa.get());
-                if let Some(f) = sr.borrow().as_ref().and_then(Weak::upgrade) {
+                // Drop `RefCell` borrow before invoking so re-entrant teardown never panics.
+                let f = sr.borrow().as_ref().and_then(Weak::upgrade);
+                if let Some(f) = f {
                     f();
                 }
             });

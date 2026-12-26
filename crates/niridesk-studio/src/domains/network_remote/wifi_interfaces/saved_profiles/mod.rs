@@ -95,9 +95,8 @@ pub(in crate::domains::network_remote) fn build_saved_profiles_card(
                     if let Some(btn) = btn_done_w.upgrade() {
                         btn.set_sensitive(true);
                     }
-                    if let Some(slot) = slot_done.upgrade()
-                        && let Some(ref render_fn) = *slot.borrow()
-                    {
+                    let render_fn = slot_done.upgrade().and_then(|s| s.borrow().clone());
+                    if let Some(render_fn) = render_fn {
                         render_fn(&profiles);
                     }
                 },

@@ -16,6 +16,10 @@ use crate::runtime::StudioRuntime;
 
 /// Maximum visible Unicode scalar values for sanitized BlueZ error tooltips and toasts.
 const BLUEZ_ERROR_MAX_CHARS: usize = 200;
+/// Maximum visible Unicode scalar values for sanitized BlueZ device names.
+pub(super) const BLUEZ_NAME_MAX_CHARS: usize = 80;
+/// Maximum visible Unicode scalar values for sanitized BlueZ hardware addresses.
+pub(super) const BLUEZ_ADDR_MAX_CHARS: usize = 48;
 
 /// Canonical 17-char set of Unicode Bidi overrides/isolates/marks, zero-width format chars,
 /// Word Joiner, and BOM that bypass `char::is_control()`.
@@ -31,9 +35,12 @@ const fn is_bidi_or_format_char(c: char) -> bool {
     )
 }
 
-/// Whitespace-first bounded sanitization for backend errors shown in GTK tooltips or toasts.
-fn sanitize_bluez_error_or_unknown(raw: &str, loc: UiLocale) -> String {
-    let mut out = String::with_capacity(raw.len().min(BLUEZ_ERROR_MAX_CHARS.saturating_mul(4)));
+/// Whitespace-first bounded sanitization for untrusted BlueZ display text and error messages.
+pub(super) fn sanitize_bluez_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
     let mut out_len = 0_usize;
     let mut pending_space = false;
     let mut truncated = false;
@@ -48,7 +55,7 @@ fn sanitize_bluez_error_or_unknown(raw: &str, loc: UiLocale) -> String {
             continue;
         }
         let need = usize::from(pending_space) + 1;
-        if out_len.saturating_add(need) > BLUEZ_ERROR_MAX_CHARS {
+        if out_len.saturating_add(need) > max_chars {
             truncated = true;
             break;
         }
@@ -62,7 +69,7 @@ fn sanitize_bluez_error_or_unknown(raw: &str, loc: UiLocale) -> String {
     }
 
     if truncated {
-        while out_len >= BLUEZ_ERROR_MAX_CHARS && out.pop().is_some() {
+        while out_len >= max_chars && out.pop().is_some() {
             out_len -= 1;
         }
         while out.ends_with(' ') {
@@ -71,6 +78,12 @@ fn sanitize_bluez_error_or_unknown(raw: &str, loc: UiLocale) -> String {
         out.push('…');
     }
 
+    out
+}
+
+/// Whitespace-first bounded sanitization for backend errors shown in GTK tooltips or toasts.
+pub(super) fn sanitize_bluez_error_or_unknown(raw: &str, loc: UiLocale) -> String {
+    let out = sanitize_bluez_text(raw, BLUEZ_ERROR_MAX_CHARS);
     if out.is_empty() {
         tr(loc, "未知错误", "unknown error").to_string()
     } else {
@@ -136,9 +149,8 @@ pub(super) fn wire_adapter_controls(
                     }
                     match res {
                         Ok(snap) => {
-                            if let Some(slot) = slot_done.upgrade()
-                                && let Some(ref f) = *slot.borrow()
-                            {
+                            let render_fn = slot_done.upgrade().and_then(|s| s.borrow().clone());
+                            if let Some(f) = render_fn {
                                 f(&snap);
                             }
                         }
@@ -221,8 +233,7 @@ pub(super) fn wire_adapter_controls(
                         move |res| {
                             busy_done.set(false);
                             if let Ok(snap) = res
-                                && let Some(slot) = slot_done.upgrade()
-                                && let Some(ref f) = *slot.borrow()
+                                && let Some(f) = slot_done.upgrade().and_then(|s| s.borrow().clone())
                             {
                                 f(&snap);
                             }
@@ -279,9 +290,8 @@ pub(super) fn wire_adapter_controls(
                     }
                     match res {
                         Ok(s) => {
-                            if let Some(slot) = slot_done.upgrade()
-                                && let Some(ref f) = *slot.borrow()
-                            {
+                            let render_fn = slot_done.upgrade().and_then(|s| s.borrow().clone());
+                            if let Some(f) = render_fn {
                                 f(&s);
                             }
                             coord_done.toast(if powered {
@@ -343,9 +353,8 @@ pub(super) fn wire_adapter_controls(
                     }
                     match res {
                         Ok(s) => {
-                            if let Some(slot) = slot_done.upgrade()
-                                && let Some(ref f) = *slot.borrow()
-                            {
+                            let render_fn = slot_done.upgrade().and_then(|s| s.borrow().clone());
+                            if let Some(f) = render_fn {
                                 f(&s);
                             }
                             coord_done.toast(if active {

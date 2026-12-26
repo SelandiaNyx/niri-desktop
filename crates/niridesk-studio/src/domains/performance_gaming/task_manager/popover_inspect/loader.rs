@@ -83,7 +83,7 @@ fn apply_process_detail(
             targets.state_val.set_text(&info.state);
             targets
                 .rss_val
-                .set_text(&format_bytes_compact(info.vm_rss_kib * 1024));
+                .set_text(&format_bytes_compact(info.vm_rss_kib.saturating_mul(1024)));
 
             let cpus_txt = if info.cpus_allowed_list.is_empty() {
                 "—"

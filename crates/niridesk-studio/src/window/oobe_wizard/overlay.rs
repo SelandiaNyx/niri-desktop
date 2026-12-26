@@ -110,7 +110,7 @@ pub(in crate::window) fn install_oobe_wizard_overlay(
 ) -> OobeHandles {
     let init_loc = runtime.theme_state.borrow().locale;
     let current_step = Rc::new(Cell::new(0_usize));
-    let prev_focus: Rc<RefCell<Option<gtk4::Widget>>> = Rc::new(RefCell::new(None));
+    let prev_focus: Rc<RefCell<Option<glib::WeakRef<gtk4::Widget>>>> = Rc::new(RefCell::new(None));
 
     let scrim = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     scrim.add_css_class("nd-jump-scrim");
@@ -243,7 +243,8 @@ pub(in crate::window) fn install_oobe_wizard_overlay(
             if let Some(sc) = scrim_w.upgrade() {
                 sc.set_visible(false);
             }
-            if let Some(w) = prev_c.borrow_mut().take()
+            if let Some(weak) = prev_c.borrow_mut().take()
+                && let Some(w) = weak.upgrade()
                 && w.is_mapped()
                 && w.is_sensitive()
             {
@@ -325,7 +326,8 @@ pub(in crate::window) fn install_oobe_wizard_overlay(
         let close_jump_c = Rc::clone(close_jump_slot);
 
         Rc::new(move |step: usize| {
-            if let Some(ref close_jump) = *close_jump_c.borrow() {
+            let close_jump = close_jump_c.borrow().clone();
+            if let Some(close_jump) = close_jump {
                 close_jump();
             }
             let (Some(win), Some(sc), Some(rev), Some(st), Some(bdg), Some(bk), Some(nx)) = (
@@ -347,7 +349,8 @@ pub(in crate::window) fn install_oobe_wizard_overlay(
             let dur = if rt_c.theme_state.borrow().reduced_motion { 0 } else { 120 };
             rev.set_transition_duration(dur);
             if !sc.property::<bool>("visible") {
-                *prev_c.borrow_mut() = gtk4::prelude::GtkWindowExt::focus(&win);
+                *prev_c.borrow_mut() =
+                    gtk4::prelude::GtkWindowExt::focus(&win).map(|w| w.downgrade());
             }
             coord_c.active_oobe.set(true);
             sc.set_visible(true);

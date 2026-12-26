@@ -328,13 +328,17 @@ pub(in crate::domains::configs_audit) fn build_config_editor_card(
         save_sc.set_scope(gtk4::ShortcutScope::Local);
         save_sc.set_propagation_phase(gtk4::PropagationPhase::Capture);
 
-        let btn_save_sc = btn_save;
+        // Weak refs prevent `shortcut_host`'s controller from retaining torn-down editor widgets.
+        let btn_save_sc = btn_save.downgrade();
         let coord_save = coord.clone();
         let failed_sc = Rc::clone(&load_failed);
         let busy_sc = Rc::clone(&mutation_busy);
         save_sc.add_shortcut(gtk4::Shortcut::new(
             gtk4::ShortcutTrigger::parse_string("<Control>s"),
             Some(gtk4::CallbackAction::new(move |_, _| {
+                let Some(btn_save_live) = btn_save_sc.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
                 if busy_sc.get() {
                     coord_save.toast(tr(
                         loc,
@@ -347,8 +351,8 @@ pub(in crate::domains::configs_audit) fn build_config_editor_card(
                         "当前配置文件读取失败，已锁定保存。",
                         "Active config failed to load; saving is locked.",
                     ));
-                } else if btn_save_sc.is_sensitive() {
-                    btn_save_sc.emit_clicked();
+                } else if btn_save_live.is_sensitive() {
+                    btn_save_live.emit_clicked();
                 } else {
                     coord_save.toast(tr(
                         loc,
@@ -361,15 +365,18 @@ pub(in crate::domains::configs_audit) fn build_config_editor_card(
         ));
 
         let add_reload_shortcut = |trigger_str: &str| {
-            let dd_r = dd_sc.clone();
+            let dd_r = dd_sc.downgrade();
             let load_r = Rc::clone(&load_selected_entry);
             let dirty_r = Rc::clone(&coord.editor_dirty);
             let busy_r = Rc::clone(&mutation_busy);
-            let status_r = status_sc_key.clone();
+            let status_r = status_sc_key.downgrade();
             let coord_r = coord.clone();
             save_sc.add_shortcut(gtk4::Shortcut::new(
                 gtk4::ShortcutTrigger::parse_string(trigger_str),
                 Some(gtk4::CallbackAction::new(move |w, _| {
+                    let Some(dd_live) = dd_r.upgrade() else {
+                        return glib::Propagation::Proceed;
+                    };
                     if busy_r.get() {
                         coord_r.toast(tr(
                             loc,
@@ -378,7 +385,7 @@ pub(in crate::domains::configs_audit) fn build_config_editor_card(
                         ));
                         return glib::Propagation::Stop;
                     }
-                    let sel = dd_r.selected();
+                    let sel = dd_live.selected();
                     if sel == gtk4::INVALID_LIST_POSITION {
                         coord_r.toast(no_selection_msg);
                         return glib::Propagation::Stop;
@@ -394,7 +401,9 @@ pub(in crate::domains::configs_audit) fn build_config_editor_card(
                             "已发起从磁盘重新加载当前配置文件。",
                             "Reloading active configuration from disk.",
                         );
-                        st_ok.set_text(msg);
+                        if let Some(st_live) = st_ok.upgrade() {
+                            st_live.set_text(msg);
+                        }
                         cd_ok.toast(msg);
                     };
                     if dirty_r.get() {
@@ -409,18 +418,23 @@ pub(in crate::domains::configs_audit) fn build_config_editor_card(
         add_reload_shortcut("<Control>r");
         add_reload_shortcut("F5");
 
-        let df_esc = df_sc_key;
-        let ed_esc = editor_view;
-        let dd_esc = dd_sc;
+        let df_esc = df_sc_key.downgrade();
+        let ed_esc = editor_view.downgrade();
+        let dd_esc = dd_sc.downgrade();
         save_sc.add_shortcut(gtk4::Shortcut::new(
             gtk4::ShortcutTrigger::parse_string("Escape"),
             Some(gtk4::CallbackAction::new(move |_, _| {
-                if df_esc.is_visible() {
-                    df_esc.set_visible(false);
+                if let Some(df_live) = df_esc.upgrade()
+                    && df_live.is_visible()
+                {
+                    df_live.set_visible(false);
                     return glib::Propagation::Stop;
                 }
-                if ed_esc.has_focus() {
-                    let _ = dd_esc.grab_focus();
+                if let Some(ed_live) = ed_esc.upgrade()
+                    && ed_live.has_focus()
+                    && let Some(dd_live) = dd_esc.upgrade()
+                {
+                    let _ = dd_live.grab_focus();
                     return glib::Propagation::Stop;
                 }
                 glib::Propagation::Proceed

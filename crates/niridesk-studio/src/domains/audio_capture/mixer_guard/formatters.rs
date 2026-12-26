@@ -80,7 +80,12 @@ pub(super) fn format_audio_guard_hw_summary(st: &AudioGuardStatus, loc: UiLocale
         .iter()
         .map(|s| {
             let khz = f64::from(s.hardware_rate_hz) / 1000.0;
-            let ms = s.current_headroom_ms();
+            let raw_ms = s.current_headroom_ms();
+            let ms = if raw_ms.is_finite() {
+                raw_ms.max(0.0)
+            } else {
+                0.0
+            };
             match loc {
                 UiLocale::ZhCn => format!(
                     "{} ({:.0} kHz · 余量 {:.1} ms · 断流 {})",

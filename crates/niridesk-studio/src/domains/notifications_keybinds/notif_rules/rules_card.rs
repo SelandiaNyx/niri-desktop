@@ -12,7 +12,9 @@ use niridesk_sys::{NotificationRule, clear_notification_history_from, default_st
 
 use super::super::{RefreshHistoryHook, set_flow_children_unfocusable};
 use super::helpers::{action_choices, format_dnd_button_label, validate_notification_regex};
-use super::rules_list::{NotifRulesUi, wire_rules_list_and_add};
+use super::rules_list::{
+    NotifRulesUi, RULE_ERROR_MAX_CHARS, sanitize_rule_display_text, wire_rules_list_and_add,
+};
 use crate::domains::{
     DomainCoordinator, confirm_destructive, build_section_card,
     make_pill_button, set_pill_active, set_pointer,
@@ -109,7 +111,12 @@ pub(in crate::domains::notifications_keybinds) fn build_notification_rules_card(
                                 "切换勿扰模式失败",
                                 "Failed toggling Do Not Disturb mode",
                             );
-                            coord_done.toast(&format!("{base} ({message})"));
+                            let safe = sanitize_rule_display_text(&message, RULE_ERROR_MAX_CHARS);
+                            coord_done.toast(&if safe.is_empty() {
+                                base.to_string()
+                            } else {
+                                format!("{base} ({safe})")
+                            });
                         }
                         Ok(other) => {
                             let base = tr(
@@ -117,7 +124,15 @@ pub(in crate::domains::notifications_keybinds) fn build_notification_rules_card(
                                 "切换勿扰模式收到异常响应",
                                 "Unexpected response toggling Do Not Disturb mode",
                             );
-                            coord_done.toast(&format!("{base} ({other:?})"));
+                            let safe = sanitize_rule_display_text(
+                                &format!("{other:?}"),
+                                RULE_ERROR_MAX_CHARS,
+                            );
+                            coord_done.toast(&if safe.is_empty() {
+                                base.to_string()
+                            } else {
+                                format!("{base} ({safe})")
+                            });
                         }
                         Err(err) => {
                             let base = tr(
@@ -125,7 +140,12 @@ pub(in crate::domains::notifications_keybinds) fn build_notification_rules_card(
                                 "切换勿扰模式失败，请确认桌面守护进程正在运行",
                                 "Failed toggling Do Not Disturb; verify shell daemon is running",
                             );
-                            coord_done.toast(&format!("{base} ({err})"));
+                            let safe = sanitize_rule_display_text(&err, RULE_ERROR_MAX_CHARS);
+                            coord_done.toast(&if safe.is_empty() {
+                                base.to_string()
+                            } else {
+                                format!("{base} ({safe})")
+                            });
                         }
                     }
                 },
@@ -210,7 +230,13 @@ pub(in crate::domains::notifications_keybinds) fn build_notification_rules_card(
                                     "已清空本地通知归档，但通知守护进程同步失败",
                                     "Cleared local archive, but daemon sync failed",
                                 );
-                                coord_done.toast(&format!("{base} ({ipc_err})"));
+                                let safe =
+                                    sanitize_rule_display_text(&ipc_err, RULE_ERROR_MAX_CHARS);
+                                coord_done.toast(&if safe.is_empty() {
+                                    base.to_string()
+                                } else {
+                                    format!("{base} ({safe})")
+                                });
                             }
                             (Ok(()), Err(db_err)) => {
                                 let base = tr(
@@ -218,7 +244,13 @@ pub(in crate::domains::notifications_keybinds) fn build_notification_rules_card(
                                     "已清空当前抽屉，但清理本地 SQLite 历史失败",
                                     "Cleared active drawer, but clearing local SQLite history failed",
                                 );
-                                coord_done.toast(&format!("{base} ({db_err})"));
+                                let safe =
+                                    sanitize_rule_display_text(&db_err, RULE_ERROR_MAX_CHARS);
+                                coord_done.toast(&if safe.is_empty() {
+                                    base.to_string()
+                                } else {
+                                    format!("{base} ({safe})")
+                                });
                             }
                             (Err(ipc_err), Err(db_err)) => {
                                 let base = tr(
@@ -226,7 +258,12 @@ pub(in crate::domains::notifications_keybinds) fn build_notification_rules_card(
                                     "清空通知历史失败",
                                     "Failed clearing notification history",
                                 );
-                                coord_done.toast(&format!("{base} (IPC: {ipc_err}; DB: {db_err})"));
+                                let safe_ipc =
+                                    sanitize_rule_display_text(&ipc_err, RULE_ERROR_MAX_CHARS);
+                                let safe_db =
+                                    sanitize_rule_display_text(&db_err, RULE_ERROR_MAX_CHARS);
+                                coord_done
+                                    .toast(&format!("{base} (IPC: {safe_ipc}; DB: {safe_db})"));
                             }
                         }
                         let cb_opt = hook_done.borrow().clone();
@@ -392,7 +429,12 @@ pub(in crate::domains::notifications_keybinds) fn build_notification_rules_card(
                     "正则表达式语法无效，请检查括号、转义符或不支持的扩展语法。",
                     "Invalid regular expression syntax; check brackets, escapes, or unsupported extensions.",
                 );
-                status.set_text(&format!("{base} ({err})"));
+                let safe = sanitize_rule_display_text(&err, RULE_ERROR_MAX_CHARS);
+                if safe.is_empty() {
+                    status.set_text(base);
+                } else {
+                    status.set_text(&format!("{base} ({safe})"));
+                }
                 btn.set_sensitive(false);
             } else {
                 status.remove_css_class("error");

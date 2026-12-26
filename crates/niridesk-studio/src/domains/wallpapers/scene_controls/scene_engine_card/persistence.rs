@@ -83,10 +83,12 @@ pub(super) fn build_scene_persister(
 
     Rc::new(move |debounce_ms: u64| {
         if let Some(layer_badge) = layer_badge_weak.upgrade() {
-            let g = st_ref.borrow();
-            let is_bottom = g.engine.sanitized_layer() == "bottom";
-            layer_badge.set_text(format_scene_layer_badge(is_bottom, g.engine.mouse, loc));
-            if is_bottom && g.engine.mouse {
+            let (is_bottom, mouse) = {
+                let g = st_ref.borrow();
+                (g.engine.sanitized_layer() == "bottom", g.engine.mouse)
+            };
+            layer_badge.set_text(format_scene_layer_badge(is_bottom, mouse, loc));
+            if is_bottom && mouse {
                 layer_badge.add_css_class("nd-badge-accent");
             } else {
                 layer_badge.remove_css_class("nd-badge-accent");

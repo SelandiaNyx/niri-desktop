@@ -70,9 +70,16 @@ fn is_static_image_ext(path: &Path) -> bool {
     )
 }
 
+/// Hard pre-decode regular-file ceiling (`64 MiB`) guarding `Pixbuf::from_file_at_scale`.
+const MAX_WALLPAPER_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Decode and downscale a static wallpaper image into a crisp desktop buffer (`<= 440×248`) and a
 /// softly frosted lock-screen buffer (`<= 240×150`) with zero `unsafe`.
 pub(super) fn decode_preview_images(path: &Path) -> Option<DecodedPreviewImages> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_WALLPAPER_IMAGE_BYTES {
+        return None;
+    }
     let pb = gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 440, 248, true).ok()?;
     let (desktop_w, desktop_h, desktop_bgra) = pixbuf_to_premul_bgra(&pb)?;
 

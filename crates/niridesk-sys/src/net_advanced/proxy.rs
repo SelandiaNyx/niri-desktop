@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::system_ops::{SystemOpsError, atomic_write_file};
+use crate::system_ops::SystemOpsError;
 
 use super::hosts::validate_hosts_hostname;
 use super::{PROXY_ALLOWED_SCHEMES, PROXY_DROPIN_REL_PATH};
@@ -411,7 +411,8 @@ pub fn apply_system_proxy_config_at(
     }
 
     let rendered = render_proxy_environment_d_conf(cfg)?;
-    atomic_write_file(path, rendered.as_bytes(), 0o600)?;
+    // Reject symlink targets at write time to close the TOCTOU window after `symlink_metadata`.
+    crate::fs_safe::atomic_write_bytes_strict(path, rendered.as_bytes(), 0o600, true)?;
     Ok(())
 }
 

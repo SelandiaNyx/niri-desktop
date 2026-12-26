@@ -332,7 +332,7 @@ fn make_systemd_action_button(
                                 },
                             }
                             coord_done.toast(&format_unit_action_toast(action, &ul, locale));
-                            if let Some(slot) = slot_done.upgrade() && let Some(ref f) = *slot.borrow() { f(); }
+                            if let Some(f) = slot_done.upgrade().and_then(|s| s.borrow().clone()) { f(); }
                         }
                         Err(err) => {
                             let err_clean = sanitize_text(&err, MAX_ERR_CHARS);

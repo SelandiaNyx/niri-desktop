@@ -6,6 +6,10 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{BluetoothDeviceInfo, BluezClient};
 
+use super::adapter_controls::{
+    BLUEZ_ADDR_MAX_CHARS, BLUEZ_NAME_MAX_CHARS, sanitize_bluez_error_or_unknown,
+    sanitize_bluez_text,
+};
 use super::BtUiRendererWeakSlot;
 use crate::domains::{
     BadgeKind, DomainCoordinator, clear_box_children, configure_ellipsize, confirm_destructive,
@@ -62,19 +66,17 @@ pub(super) fn rebuild_bt_devices(
         let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         text_col.set_hexpand(true);
 
-        // Preserve real Bluetooth device names verbatim and tag `.nd-user-content` so strict
-        // single-language auditing permits mixed-language peripheral names.
-        let disp_name = {
-            let trimmed = dev.name.trim();
-            if trimmed.is_empty() {
-                tr(locale, "未知蓝牙设备", "Unknown Bluetooth Device").to_string()
-            } else {
-                trimmed.to_string()
-            }
+        // Sanitize Bidi/control chars while preserving real peripheral names and tagging
+        // `.nd-user-content` so strict single-language auditing permits mixed-language names.
+        let clean_name = sanitize_bluez_text(&dev.name, BLUEZ_NAME_MAX_CHARS);
+        let disp_name = if clean_name.is_empty() {
+            tr(locale, "未知蓝牙设备", "Unknown Bluetooth Device").to_string()
+        } else {
+            clean_name.clone()
         };
         let name_lbl = gtk4::Label::new(Some(&disp_name));
         name_lbl.add_css_class("nd-row-title");
-        if !dev.name.trim().is_empty() {
+        if !clean_name.is_empty() {
             name_lbl.add_css_class("nd-user-content");
         }
         name_lbl.set_halign(gtk4::Align::Start);
@@ -97,8 +99,10 @@ pub(super) fn rebuild_bt_devices(
         sub_lbl.add_css_class("nd-tabular");
         sub_lbl.set_halign(gtk4::Align::Start);
         configure_ellipsize(&sub_lbl, 36);
-        sub_lbl.set_tooltip_text(Some(&dev.address));
-        name_lbl.set_tooltip_text(Some(&dev.address));
+        let safe_addr = sanitize_bluez_text(&dev.address, BLUEZ_ADDR_MAX_CHARS);
+        let addr_tip = (!safe_addr.is_empty()).then_some(safe_addr.as_str());
+        sub_lbl.set_tooltip_text(addr_tip);
+        name_lbl.set_tooltip_text(addr_tip);
 
         text_col.append(&name_lbl);
         text_col.append(&sub_lbl);
@@ -163,7 +167,7 @@ pub(super) fn rebuild_bt_devices(
         let dev_path = dev.object_path.clone();
         let was_connected = dev.connected;
         let rt_c = rt.clone();
-        let badge_c = status_badge.clone();
+        let badge_w = status_badge.downgrade();
         let coord_c = coord.clone();
         let slot_c = bt_slot.clone();
 
@@ -173,7 +177,7 @@ pub(super) fn rebuild_bt_devices(
             }
             btn.set_sensitive(false);
             let path = dev_path.clone();
-            let badge_done = badge_c.clone();
+            let badge_done_w = badge_w.clone();
             let btn_done_w = btn.downgrade();
             let coord_done = coord_c.clone();
             let slot_done = slot_c.clone();
@@ -203,25 +207,31 @@ pub(super) fn rebuild_bt_devices(
                             } else {
                                 tr(locale, "已连接外设", "Connected")
                             };
-                            set_badge_state(&badge_done, BadgeKind::Ok, msg);
+                            if let Some(badge_done) = badge_done_w.upgrade() {
+                                set_badge_state(&badge_done, BadgeKind::Ok, msg);
+                            }
                             coord_done.toast(msg);
-                            if let Some(slot) = slot_done.upgrade()
-                                && let Some(ref f) = *slot.borrow()
-                            {
+                            let render_fn = slot_done.upgrade().and_then(|s| s.borrow().clone());
+                            if let Some(f) = render_fn {
                                 f(&snap);
                             }
                         }
                         Err(err) => {
+                            let clean_err = sanitize_bluez_error_or_unknown(&err, locale);
                             let msg = match locale {
-                                UiLocale::ZhCn => format!("蓝牙设备连接操作失败：{err}"),
-                                UiLocale::EnUs => format!("Bluetooth operation failed: {err}"),
+                                UiLocale::ZhCn => format!("蓝牙设备连接操作失败：{clean_err}"),
+                                UiLocale::EnUs => {
+                                    format!("Bluetooth operation failed: {clean_err}")
+                                }
                             };
-                            set_badge_state(
-                                &badge_done,
-                                BadgeKind::Err,
-                                tr(locale, "操作失败", "Failed"),
-                            );
-                            badge_done.set_tooltip_text(Some(&err));
+                            if let Some(badge_done) = badge_done_w.upgrade() {
+                                set_badge_state(
+                                    &badge_done,
+                                    BadgeKind::Err,
+                                    tr(locale, "操作失败", "Failed"),
+                                );
+                                badge_done.set_tooltip_text(Some(&clean_err));
+                            }
                             coord_done.toast(&msg);
                         }
                     }
@@ -254,7 +264,7 @@ pub(super) fn rebuild_bt_devices(
 
             let pair_path = dev.object_path.clone();
             let rt_p = rt.clone();
-            let badge_p = status_badge.clone();
+            let badge_pw = status_badge.downgrade();
             let coord_p = coord.clone();
             let slot_p = bt_slot.clone();
             pair_btn.connect_clicked(move |btn| {
@@ -264,7 +274,7 @@ pub(super) fn rebuild_bt_devices(
                 btn.set_sensitive(false);
                 btn.set_label(tr(locale, "配对中…", "Pairing…"));
                 let path = pair_path.clone();
-                let badge_done = badge_p.clone();
+                let badge_done_w = badge_pw.clone();
                 let btn_done_w = btn.downgrade();
                 let coord_done = coord_p.clone();
                 let slot_done = slot_p.clone();
@@ -291,46 +301,56 @@ pub(super) fn rebuild_bt_devices(
                                     "蓝牙设备已配对并设为受信任。",
                                     "Bluetooth device paired and trusted.",
                                 );
-                                set_badge_state(&badge_done, BadgeKind::Ok, msg);
+                                if let Some(badge_done) = badge_done_w.upgrade() {
+                                    set_badge_state(&badge_done, BadgeKind::Ok, msg);
+                                }
                                 coord_done.toast(msg);
-                                if let Some(slot) = slot_done.upgrade()
-                                    && let Some(ref f) = *slot.borrow()
-                                {
+                                let render_fn =
+                                    slot_done.upgrade().and_then(|s| s.borrow().clone());
+                                if let Some(f) = render_fn {
                                     f(&snap);
                                 }
                             }
                             Ok((snap, Some(trust_err))) => {
-                                set_badge_state(
-                                    &badge_done,
-                                    BadgeKind::Warn,
-                                    tr(locale, "已配对（未信任）", "Paired (Untrusted)"),
-                                );
-                                badge_done.set_tooltip_text(Some(&trust_err));
+                                let clean_err = sanitize_bluez_error_or_unknown(&trust_err, locale);
+                                if let Some(badge_done) = badge_done_w.upgrade() {
+                                    set_badge_state(
+                                        &badge_done,
+                                        BadgeKind::Warn,
+                                        tr(locale, "已配对（未信任）", "Paired (Untrusted)"),
+                                    );
+                                    badge_done.set_tooltip_text(Some(&clean_err));
+                                }
                                 coord_done.toast(&match locale {
                                     UiLocale::ZhCn => {
-                                        format!("设备已配对，但自动信任失败：{trust_err}")
+                                        format!("设备已配对，但自动信任失败：{clean_err}")
                                     }
                                     UiLocale::EnUs => {
-                                        format!("Device paired, but setting trusted failed: {trust_err}")
+                                        format!("Device paired, but setting trusted failed: {clean_err}")
                                     }
                                 });
-                                if let Some(slot) = slot_done.upgrade()
-                                    && let Some(ref f) = *slot.borrow()
-                                {
+                                let render_fn =
+                                    slot_done.upgrade().and_then(|s| s.borrow().clone());
+                                if let Some(f) = render_fn {
                                     f(&snap);
                                 }
                             }
                             Err(err) => {
+                                let clean_err = sanitize_bluez_error_or_unknown(&err, locale);
                                 let msg = match locale {
-                                    UiLocale::ZhCn => format!("蓝牙配对失败：{err}"),
-                                    UiLocale::EnUs => format!("Bluetooth pairing failed: {err}"),
+                                    UiLocale::ZhCn => format!("蓝牙配对失败：{clean_err}"),
+                                    UiLocale::EnUs => {
+                                        format!("Bluetooth pairing failed: {clean_err}")
+                                    }
                                 };
-                                set_badge_state(
-                                    &badge_done,
-                                    BadgeKind::Err,
-                                    tr(locale, "操作失败", "Failed"),
-                                );
-                                badge_done.set_tooltip_text(Some(&err));
+                                if let Some(badge_done) = badge_done_w.upgrade() {
+                                    set_badge_state(
+                                        &badge_done,
+                                        BadgeKind::Err,
+                                        tr(locale, "操作失败", "Failed"),
+                                    );
+                                    badge_done.set_tooltip_text(Some(&clean_err));
+                                }
                                 coord_done.toast(&msg);
                             }
                         }
@@ -356,7 +376,7 @@ pub(super) fn rebuild_bt_devices(
             let rem_path = dev.object_path.clone();
             let rem_name = disp_name.clone();
             let rt_f = rt.clone();
-            let badge_f = status_badge.clone();
+            let badge_fw = status_badge.downgrade();
             let coord_f = coord.clone();
             let slot_f = bt_slot.clone();
             forget_btn.connect_clicked(move |btn| {
@@ -375,7 +395,7 @@ pub(super) fn rebuild_bt_devices(
                 let btn_w = btn.downgrade();
                 let path = rem_path.clone();
                 let rt_bg = rt_f.clone();
-                let badge_bg = badge_f.clone();
+                let badge_bg_w = badge_fw.clone();
                 let coord_bg = coord_f.clone();
                 let slot_bg = slot_f.clone();
                 confirm_destructive(
@@ -387,7 +407,7 @@ pub(super) fn rebuild_bt_devices(
                         if let Some(btn_c) = btn_w.upgrade() {
                             btn_c.set_sensitive(false);
                         }
-                        let badge_done = badge_bg.clone();
+                        let badge_done_w = badge_bg_w.clone();
                         let btn_done_w = btn_w.clone();
                         let coord_done = coord_bg.clone();
                         let slot_done = slot_bg.clone();
@@ -411,29 +431,37 @@ pub(super) fn rebuild_bt_devices(
                                             "已移除蓝牙设备",
                                             "Bluetooth device removed",
                                         );
-                                        set_badge_state(&badge_done, BadgeKind::Neutral, msg);
+                                        if let Some(badge_done) = badge_done_w.upgrade() {
+                                            set_badge_state(&badge_done, BadgeKind::Neutral, msg);
+                                        }
                                         coord_done.toast(msg);
-                                        if let Some(slot) = slot_done.upgrade()
-                                            && let Some(ref f) = *slot.borrow()
-                                        {
+                                        let render_fn =
+                                            slot_done.upgrade().and_then(|s| s.borrow().clone());
+                                        if let Some(f) = render_fn {
                                             f(&snap);
                                         }
                                     }
                                     Err(err) => {
+                                        let clean_err =
+                                            sanitize_bluez_error_or_unknown(&err, locale);
                                         let msg = match locale {
                                             UiLocale::ZhCn => {
-                                                format!("移除蓝牙设备失败：{err}")
+                                                format!("移除蓝牙设备失败：{clean_err}")
                                             }
                                             UiLocale::EnUs => {
-                                                format!("Failed to remove Bluetooth device: {err}")
+                                                format!(
+                                                    "Failed to remove Bluetooth device: {clean_err}"
+                                                )
                                             }
                                         };
-                                        set_badge_state(
-                                            &badge_done,
-                                            BadgeKind::Err,
-                                            tr(locale, "操作失败", "Failed"),
-                                        );
-                                        badge_done.set_tooltip_text(Some(&err));
+                                        if let Some(badge_done) = badge_done_w.upgrade() {
+                                            set_badge_state(
+                                                &badge_done,
+                                                BadgeKind::Err,
+                                                tr(locale, "操作失败", "Failed"),
+                                            );
+                                            badge_done.set_tooltip_text(Some(&clean_err));
+                                        }
                                         coord_done.toast(&msg);
                                     }
                                 }

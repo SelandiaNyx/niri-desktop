@@ -31,7 +31,10 @@ use niridesk_sys::BrightnessBackend;
 use tokio::sync::{broadcast, mpsc};
 
 use super::startup_wiring::{remove_source_if_live, wire_startup_signals_and_timers};
-use super::{CssCacheKey, ShellCoordinator, domain_pipelines, stage_rail_bridge, theme_engine};
+use super::{
+    CssCacheKey, ShellCoordinator, domain_pipelines, reclaim_budget, stage_rail_bridge,
+    theme_engine,
+};
 use crate::backend::BackendHandle;
 use crate::state::{ShellModel, UiEvent};
 use crate::surfaces::ai_drawer::AiDrawerSurface;
@@ -48,6 +51,21 @@ use crate::surfaces::rail::tooltip_pill::RailTooltipSurface;
 use crate::surfaces::toast::ToastOverlaySurface;
 use crate::surfaces::wallpaper::WallpaperSurface;
 use crate::wayland_bridge::WaylandBlurManager;
+
+/// Hard cap on buffered CSS parsing errors before draining into `model.gtk_warnings`.
+pub(super) const MAX_CAPTURED_CSS_ERRORS: usize = 64;
+
+/// Append a formatted CSS parse error into `errs` while enforcing [`MAX_CAPTURED_CSS_ERRORS`].
+pub(in crate::daemon) fn push_css_error<F: FnOnce() -> String>(
+    errs: &Rc<RefCell<Vec<String>>>,
+    make_msg: F,
+) {
+    let mut guard = errs.borrow_mut();
+    if guard.len() >= MAX_CAPTURED_CSS_ERRORS {
+        return;
+    }
+    guard.push(make_msg());
+}
 
 struct InitialCssProviders {
     css_provider: gtk4::CssProvider,
@@ -76,12 +94,14 @@ fn build_initial_css_providers(
         let eye = theme.eye_care;
         let rm = theme.reduced_motion;
         prov.connect_parsing_error(move |_, section, err| {
-            errs_clone.borrow_mut().push(format!(
-                "CSS parse error in {pid} (dark={dark}, eye={eye:?}, reduced={rm}) lines {}..{}: {}",
-                section.start_location().lines() + 1,
-                section.end_location().lines() + 1,
-                err
-            ));
+            push_css_error(&errs_clone, || {
+                format!(
+                    "CSS parse error in {pid} (dark={dark}, eye={eye:?}, reduced={rm}) lines {}..{}: {}",
+                    section.start_location().lines() + 1,
+                    section.end_location().lines() + 1,
+                    err
+                )
+            });
         });
         prov.load_from_string(&generate_shell_gtk4_css(theme));
         css_cache.insert(active_key.clone(), prov.clone());
@@ -93,12 +113,14 @@ fn build_initial_css_providers(
         let prov = gtk4::CssProvider::new();
         let errs_clone = Rc::clone(css_errors);
         prov.connect_parsing_error(move |_, section, err| {
-            errs_clone.borrow_mut().push(format!(
-                "CSS parse error in adaptive_scrim lines {}..{}: {}",
-                section.start_location().lines() + 1,
-                section.end_location().lines() + 1,
-                err
-            ));
+            push_css_error(&errs_clone, || {
+                format!(
+                    "CSS parse error in adaptive_scrim lines {}..{}: {}",
+                    section.start_location().lines() + 1,
+                    section.end_location().lines() + 1,
+                    err
+                )
+            });
         });
         prov
     };
@@ -277,5 +299,6 @@ impl Drop for ShellCoordinator {
         remove_source_if_live(&mut self.startup_clock_timer);
         theme_engine::cancel_day_night_scheduler();
         domain_pipelines::cancel_wallpaper_hide_timer();
+        reclaim_budget::cancel_pending_allocator_trim();
     }
 }

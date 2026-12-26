@@ -26,6 +26,7 @@ use niridesk_ipc::UiLocale;
 
 use self::dns_section::build_interfaces_and_dns_section;
 use self::weak_widgets::{WeakWifiWidgets, render_net_state};
+pub(super) use self::weak_widgets::sanitize_nm_error_text;
 use super::super::NetSyncHooks;
 use super::helpers::{NetUiRenderer, NetUiRendererSlot, NetUiRendererWeakSlot};
 use super::wifi_actions::{WifiControlsUi, wire_wifi_controls};

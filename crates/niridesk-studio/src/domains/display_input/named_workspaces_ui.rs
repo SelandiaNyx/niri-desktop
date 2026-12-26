@@ -25,6 +25,7 @@ use niridesk_sys::{
     load_named_workspaces, save_named_workspaces_validated,
 };
 
+use super::monitors_canvas::sanitize_error_text;
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_group_label, build_list, build_list_row,
     build_section_card, set_badge_state, set_pointer,
@@ -35,7 +36,7 @@ use crate::runtime::{StudioInitialData, StudioRuntime};
 pub(super) fn build_named_workspaces_card(
     runtime: &StudioRuntime,
     initial: &StudioInitialData,
-    _coord: &DomainCoordinator,
+    coord: &DomainCoordinator,
     loc: UiLocale,
 ) -> gtk4::Box {
     let (card, actions, body) = build_section_card(
@@ -57,12 +58,7 @@ pub(super) fn build_named_workspaces_card(
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .to_path_buf();
-    let initial_specs = if runtime.read_only_mode {
-        Vec::new()
-    } else {
-        load_named_workspaces(&niri_dir).unwrap_or_default()
-    };
-    let specs_state = Rc::new(RefCell::new(initial_specs));
+    let specs_state: Rc<RefCell<Vec<NamedWorkspaceSpec>>> = Rc::new(RefCell::new(Vec::new()));
 
     // =========================================================================
     // Track A: Persistent Named Workspaces (conf/workspaces.kdl)
@@ -135,11 +131,19 @@ pub(super) fn build_named_workspaces_card(
                     let s = Rc::clone(&st);
                     let rb = Rc::clone(&rebuild_slot);
                     rm_btn.connect_clicked(move |_| {
-                        if idx < s.borrow().len() {
-                            s.borrow_mut().remove(idx);
-                            if let Some(ref f) = *rb.borrow() {
-                                f();
+                        let removed = {
+                            let mut guard = s.borrow_mut();
+                            if idx < guard.len() {
+                                guard.remove(idx);
+                                true
+                            } else {
+                                false
                             }
+                        };
+                        if removed
+                            && let Some(f) = rb.borrow().clone()
+                        {
+                            f();
                         }
                     });
                 }
@@ -156,6 +160,31 @@ pub(super) fn build_named_workspaces_card(
         });
     }
     render_persistent();
+    if !runtime.read_only_mode {
+        let st_init = Rc::clone(&specs_state);
+        let rb_init = Rc::downgrade(&rebuild_persistent);
+        coord.spawn_scoped(
+            runtime,
+            async move {
+                tokio::task::spawn_blocking(move || load_named_workspaces(&niri_dir))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default()
+            },
+            move |loaded| {
+                if loaded.is_empty() || !st_init.borrow().is_empty() {
+                    return;
+                }
+                *st_init.borrow_mut() = loaded;
+                if let Some(slot) = rb_init.upgrade()
+                    && let Some(f) = slot.borrow().clone()
+                {
+                    f();
+                }
+            },
+        );
+    }
     body.append(&persistent_list);
 
     // Add persistent workspace row
@@ -219,9 +248,8 @@ pub(super) fn build_named_workspaces_card(
     {
         let rt = runtime.clone();
         let st = Rc::clone(&specs_state);
-        let badge = status_badge.clone();
-        let btn = save_btn.clone();
-        save_btn.connect_clicked(move |_| {
+        let badge_w = status_badge.downgrade();
+        save_btn.connect_clicked(move |btn| {
             if rt.read_only_mode {
                 return;
             }
@@ -232,8 +260,9 @@ pub(super) fn build_named_workspaces_card(
                 .unwrap_or_else(|| std::path::Path::new("."))
                 .join(NAMED_WORKSPACES_REL_PATH);
             btn.set_sensitive(false);
-            let badge_done = badge.clone();
-            let btn_done = btn.clone();
+            let badge_done = badge_w.clone();
+            let btn_done = btn.downgrade();
+            let ro_done = rt.read_only_mode;
             rt.spawn_on_main(
                 async move {
                     save_named_workspaces_validated(&root_cfg, &target, &specs).await?;
@@ -245,7 +274,12 @@ pub(super) fn build_named_workspaces_card(
                     Ok::<(), niridesk_sys::SystemOpsError>(())
                 },
                 move |res| {
-                    btn_done.set_sensitive(true);
+                    if let Some(btn_done) = btn_done.upgrade() {
+                        btn_done.set_sensitive(!ro_done);
+                    }
+                    let Some(badge_done) = badge_done.upgrade() else {
+                        return;
+                    };
                     badge_done.set_visible(true);
                     match res {
                         Ok(()) => set_badge_state(
@@ -254,12 +288,13 @@ pub(super) fn build_named_workspaces_card(
                             tr(loc, "已保存并重载", "Saved & Reloaded"),
                         ),
                         Err(e) => {
+                            let safe = sanitize_error_text(&e.to_string(), 240);
                             set_badge_state(
                                 &badge_done,
                                 BadgeKind::Err,
                                 tr(loc, "校验失败", "Validation Failed"),
                             );
-                            badge_done.set_tooltip_text(Some(&e.to_string()));
+                            badge_done.set_tooltip_text((!safe.is_empty()).then_some(safe.as_str()));
                         }
                     }
                 },
@@ -317,13 +352,16 @@ pub(super) fn build_named_workspaces_card(
             } else {
                 Some(WorkspaceReference::Name(raw_ref))
             };
-            let badge_done = badge.clone();
+            let badge_done = badge.downgrade();
             rt.spawn_on_main(
                 async move {
                     let client = NiriClient::from_env()?;
                     client.set_workspace_name(name, reference).await
                 },
                 move |res| {
+                    let Some(badge_done) = badge_done.upgrade() else {
+                        return;
+                    };
                     badge_done.set_visible(true);
                     match res {
                         Ok(()) => set_badge_state(
@@ -332,12 +370,13 @@ pub(super) fn build_named_workspaces_card(
                             tr(loc, "临时名称已应用", "Temporary Name Applied"),
                         ),
                         Err(e) => {
+                            let safe = sanitize_error_text(&e.to_string(), 240);
                             set_badge_state(
                                 &badge_done,
                                 BadgeKind::Err,
                                 tr(loc, "IPC 失败", "IPC Failed"),
                             );
-                            badge_done.set_tooltip_text(Some(&e.to_string()));
+                            badge_done.set_tooltip_text((!safe.is_empty()).then_some(safe.as_str()));
                         }
                     }
                 },
@@ -366,13 +405,16 @@ pub(super) fn build_named_workspaces_card(
             } else {
                 Some(WorkspaceReference::Name(raw_ref))
             };
-            let badge_done = badge.clone();
+            let badge_done = badge.downgrade();
             rt.spawn_on_main(
                 async move {
                     let client = NiriClient::from_env()?;
                     client.unset_workspace_name(reference).await
                 },
                 move |res| {
+                    let Some(badge_done) = badge_done.upgrade() else {
+                        return;
+                    };
                     badge_done.set_visible(true);
                     match res {
                         Ok(()) => set_badge_state(
@@ -381,12 +423,13 @@ pub(super) fn build_named_workspaces_card(
                             tr(loc, "已清除临时名", "Temporary Name Cleared"),
                         ),
                         Err(e) => {
+                            let safe = sanitize_error_text(&e.to_string(), 240);
                             set_badge_state(
                                 &badge_done,
                                 BadgeKind::Err,
                                 tr(loc, "IPC 失败", "IPC Failed"),
                             );
-                            badge_done.set_tooltip_text(Some(&e.to_string()));
+                            badge_done.set_tooltip_text((!safe.is_empty()).then_some(safe.as_str()));
                         }
                     }
                 },

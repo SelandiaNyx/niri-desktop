@@ -18,7 +18,7 @@ use niridesk_design::{
     load_day_night_schedule, utc_minute_and_doy_from_unix,
 };
 
-use super::super::ShellCoordinator;
+use super::super::{ShellCoordinator, remove_source_if_live};
 
 /// Fault-isolated state machine evaluating [`DayNightSchedule`] on local clock ticks with a
 /// manual-override latch that suppresses fighting the user until the next sunrise/sunset or
@@ -179,13 +179,37 @@ fn arm_or_cancel_solar_timer_locked(slot: &mut SolarSchedulerSlot) -> Option<gli
     None
 }
 
+struct ApplyingSolarTickGuard {
+    prev: bool,
+}
+
+impl ApplyingSolarTickGuard {
+    fn enter() -> Self {
+        let prev = APPLYING_SOLAR_TICK.with(|flag| {
+            let old = flag.get();
+            flag.set(true);
+            old
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for ApplyingSolarTickGuard {
+    fn drop(&mut self) {
+        APPLYING_SOLAR_TICK.with(|flag| flag.set(self.prev));
+    }
+}
+
 fn apply_solar_target_dark(weak_coord: &Weak<RefCell<ShellCoordinator>>, target_dark: bool) {
     let Some(strong) = weak_coord.upgrade() else {
         return;
     };
-    APPLYING_SOLAR_TICK.with(|flag| flag.set(true));
-    let _ = strong.borrow_mut().apply_theme_live(None, Some(target_dark));
-    APPLYING_SOLAR_TICK.with(|flag| flag.set(false));
+    let Ok(mut guard) = strong.try_borrow_mut() else {
+        tracing::warn!("ShellCoordinator busy during solar polarity transition; skipping tick");
+        return;
+    };
+    let _applying = ApplyingSolarTickGuard::enter();
+    let _ = guard.apply_theme_live(None, Some(target_dark));
 }
 
 fn run_day_night_scheduler_tick() -> glib::ControlFlow {
@@ -260,13 +284,10 @@ pub(crate) fn install_day_night_scheduler(rc_coord: &Rc<RefCell<ShellCoordinator
         let prev = cell.borrow_mut().replace(slot);
         (target, canceled_new, prev)
     });
-    if let Some(src) = canceled_new {
-        src.remove();
-    }
-    if let Some(mut prev) = prev_slot
-        && let Some(src) = prev.timer.take()
-    {
-        src.remove();
+    let mut canceled_new = canceled_new;
+    let _ = remove_source_if_live(&mut canceled_new);
+    if let Some(mut prev) = prev_slot {
+        let _ = remove_source_if_live(&mut prev.timer);
     }
     if let Some(dark) = initial_target {
         apply_solar_target_dark(&Rc::downgrade(rc_coord), dark);
@@ -294,9 +315,8 @@ pub(super) fn sync_day_night_scheduler_from_disk_deferred(current_dark: bool) {
         };
         (Some(slot.coord.clone()), next, canceled_timer)
     });
-    if let Some(src) = canceled_timer {
-        src.remove();
-    }
+    let mut canceled_timer = canceled_timer;
+    let _ = remove_source_if_live(&mut canceled_timer);
 
     if let (Some(weak), Some(dark)) = (weak_opt, pending_dark) {
         // Defer applying because we may currently be inside `apply_theme_and_settings_live`.
@@ -310,10 +330,8 @@ pub(super) fn sync_day_night_scheduler_from_disk_deferred(current_dark: bool) {
 /// `ShellCoordinator` teardown).
 pub(in crate::daemon) fn cancel_day_night_scheduler() {
     let prev = SOLAR_SCHEDULER.with(|cell| cell.borrow_mut().take());
-    if let Some(mut slot) = prev
-        && let Some(src) = slot.timer.take()
-    {
-        src.remove();
+    if let Some(mut slot) = prev {
+        let _ = remove_source_if_live(&mut slot.timer);
     }
 }
 

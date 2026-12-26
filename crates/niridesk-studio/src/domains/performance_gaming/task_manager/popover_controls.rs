@@ -180,7 +180,7 @@ pub(super) fn build_process_manage_popover(
     configure_ellipsize(&cgroup_val, 38);
 
     pid_val.set_text(&proc.pid.to_string());
-    rss_val.set_text(&format_bytes_compact(proc.rss_kib * 1024));
+    rss_val.set_text(&format_bytes_compact(proc.rss_kib.saturating_mul(1024)));
 
     detail_grid.attach(&pid_k, 0, 0, 1, 1);
     detail_grid.attach(&pid_val, 1, 0, 1, 1);
@@ -486,6 +486,6 @@ pub(super) fn build_process_manage_popover(
         loc,
     });
 
-    popover.set_child(Some(&root));
+    // `wire_popover_actions` attaches `pop_scroller` (which already wraps `root`) as popover child.
     popover
 }

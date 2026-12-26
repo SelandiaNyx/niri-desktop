@@ -19,6 +19,14 @@ use crate::domains::notifications_keybinds::window_rules_ui::composer_ui::Rebuil
 use crate::domains::{DomainCoordinator, confirm_destructive, set_disclosure_expanded};
 use crate::runtime::StudioRuntime;
 
+fn invoke_rebuild(slot_weak: &Weak<RefCell<Option<RebuildFn>>>) {
+    // Clone callback and drop `RefCell` borrow before invoking so re-entrant teardown never panics.
+    let cb = slot_weak.upgrade().and_then(|slot| slot.borrow().clone());
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
 pub(super) fn wire_edit_button(
     edit_btn: &gtk4::Button,
     rule: &CustomWindowRule,
@@ -205,11 +213,7 @@ fn persist_rules_and_reload(
                     coord_done.toast(&msg);
                 }
             }
-            if let Some(slot) = rebuild_slot_weak.upgrade()
-                && let Some(ref cb) = *slot.borrow()
-            {
-                cb();
-            }
+            invoke_rebuild(&rebuild_slot_weak);
         },
     );
 }
@@ -355,11 +359,7 @@ pub(super) fn wire_delete_button(
             if let Some(v) = val_ok.upgrade() {
                 v();
             }
-            if let Some(slot) = slot_ok.upgrade()
-                && let Some(ref cb) = *slot.borrow()
-            {
-                cb();
-            }
+            invoke_rebuild(&slot_ok);
             if let Some(sl) = status_ok.upgrade() {
                 sl.remove_css_class("error");
                 sl.set_text(tr(

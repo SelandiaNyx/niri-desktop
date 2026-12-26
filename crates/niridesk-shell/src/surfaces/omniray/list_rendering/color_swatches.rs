@@ -161,7 +161,10 @@ fn append_swatch_copy_row(
 }
 
 fn trace_rounded_rect(cr: &gtk4::cairo::Context, wf: f64, hf: f64, rad: f64) {
-    let r = rad.min(wf * 0.5).min(hf * 0.5);
+    if !wf.is_finite() || !hf.is_finite() || !rad.is_finite() || wf <= 0.0 || hf <= 0.0 {
+        return;
+    }
+    let r = rad.max(0.0).min(wf * 0.5).min(hf * 0.5);
     cr.new_sub_path();
     cr.arc(wf - r, r, r, -std::f64::consts::FRAC_PI_2, 0.0);
     cr.arc(wf - r, hf - r, r, 0.0, std::f64::consts::FRAC_PI_2);
@@ -204,6 +207,9 @@ pub(super) fn build_color_swatch_widget(
         f32::from(swatch.a) / 255.0,
     );
     area.set_draw_func(move |_, cr, w, h| {
+        if w <= 0 || h <= 0 {
+            return;
+        }
         let wf = f64::from(w);
         let hf = f64::from(h);
         trace_rounded_rect(cr, wf, hf, 10.0);

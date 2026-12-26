@@ -389,7 +389,7 @@ run_clean_cache() {
     local debug_dir="${target_dir}/debug"
     local before_sz="0"
     if [[ -d "${target_dir}" ]]; then
-        before_sz="$(du -sh "${target_dir}" 2>/dev/null | awk '{print $1}')"
+        before_sz="$(du -sh -- "${target_dir}" 2>/dev/null | awk '{print $1}')"
     fi
 
     if command -v cargo-sweep >/dev/null 2>&1; then
@@ -410,7 +410,7 @@ run_clean_cache() {
         fi
         if "${dry_run}"; then
             local dbg_sz
-            dbg_sz="$(du -sh "${debug_dir}" 2>/dev/null | awk '{print $1}')"
+            dbg_sz="$(du -sh -- "${debug_dir}" 2>/dev/null | awk '{print $1}')"
             printf '  [dry-run] rm -rf -- "%s" (%s; preserves "%s/release")\n' "${debug_dir}" "${dbg_sz}" "${target_dir}"
             return 0
         fi
@@ -419,7 +419,7 @@ run_clean_cache() {
 
     local after_sz="0"
     if [[ -d "${target_dir}" ]]; then
-        after_sz="$(du -sh "${target_dir}" 2>/dev/null | awk '{print $1}')"
+        after_sz="$(du -sh -- "${target_dir}" 2>/dev/null | awk '{print $1}')"
     fi
     printf '%s\n' "$(msg_tr "Done. Cargo target size: ${before_sz} -> ${after_sz}" "清理完成。Cargo target 体积：${before_sz} -> ${after_sz}")"
 }

@@ -20,6 +20,9 @@ use niridesk_sys::{
     save_custom_keybinds_validated,
 };
 
+use super::card::{
+    KEYBIND_ERROR_MAX_CHARS, format_save_warnings_message, sanitize_keybind_display_text,
+};
 use super::helpers::{format_hero_shortcuts_badge, remove_custom_keybind_normalized};
 use crate::domains::{
     DomainCoordinator, build_list, clear_box_children, configure_ellipsize, confirm_destructive,
@@ -28,6 +31,14 @@ use crate::domains::{
 use crate::runtime::StudioRuntime;
 
 pub(super) type RebuildCustomRowsFn = Rc<dyn Fn()>;
+
+fn invoke_custom_rows_slot(slot_weak: &Weak<RefCell<Option<RebuildCustomRowsFn>>>) {
+    // Clone callback and drop `RefCell` borrow before invoking so re-entrant teardown never panics.
+    let cb = slot_weak.upgrade().and_then(|s| s.borrow().clone());
+    if let Some(cb) = cb {
+        cb();
+    }
+}
 
 pub(super) struct CustomRowsCtx {
     pub(super) custom_list_box: gtk4::Box,
@@ -109,7 +120,8 @@ pub(super) fn build_rebuild_custom_rows_fn(ctx: CustomRowsCtx) -> RebuildCustomR
             row.add_css_class("compact");
             row.set_hexpand(true);
 
-            let kbd_lbl = gtk4::Label::new(Some(&entry.chord));
+            let disp_chord = sanitize_keybind_display_text(&entry.chord, 128);
+            let kbd_lbl = gtk4::Label::new(Some(&disp_chord));
             kbd_lbl.add_css_class("nd-kbd");
             kbd_lbl.add_css_class("nd-tabular");
             kbd_lbl.add_css_class("nd-user-content");
@@ -119,8 +131,9 @@ pub(super) fn build_rebuild_custom_rows_fn(ctx: CustomRowsCtx) -> RebuildCustomR
             let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
             text_col.set_hexpand(true);
 
-            if !entry.title.trim().is_empty() {
-                let t_lbl = gtk4::Label::new(Some(entry.title.trim()));
+            let disp_title = sanitize_keybind_display_text(entry.title.trim(), 120);
+            if !disp_title.is_empty() {
+                let t_lbl = gtk4::Label::new(Some(&disp_title));
                 t_lbl.add_css_class("nd-row-title");
                 t_lbl.add_css_class("nd-user-content");
                 t_lbl.set_halign(gtk4::Align::Start);
@@ -128,7 +141,7 @@ pub(super) fn build_rebuild_custom_rows_fn(ctx: CustomRowsCtx) -> RebuildCustomR
                 text_col.append(&t_lbl);
             }
 
-            let cmd_text = entry.command.join(" ");
+            let cmd_text = sanitize_keybind_display_text(&entry.command.join(" "), 240);
             let cmd_lbl = gtk4::Label::new(Some(&cmd_text));
             cmd_lbl.add_css_class("nd-caption");
             cmd_lbl.add_css_class("nd-tabular");
@@ -150,9 +163,9 @@ pub(super) fn build_rebuild_custom_rows_fn(ctx: CustomRowsCtx) -> RebuildCustomR
             del_btn.add_css_class("nd-action-danger");
             del_btn.set_valign(gtk4::Align::Center);
             let del_a11y = if loc.is_zh() {
-                format!("删除自定义快捷键 {}", entry.chord)
+                format!("删除自定义快捷键 {disp_chord}")
             } else {
-                format!("Delete custom keybind {}", entry.chord)
+                format!("Delete custom keybind {disp_chord}")
             };
             del_btn.update_property(&[gtk4::accessible::Property::Label(&del_a11y)]);
             set_pointer(&del_btn);
@@ -187,11 +200,11 @@ pub(super) fn build_rebuild_custom_rows_fn(ctx: CustomRowsCtx) -> RebuildCustomR
                 let heading = tr(loc, "确认删除该自定义快捷键？", "Delete custom keybind?");
                 let body = if loc.is_zh() {
                     format!(
-                        "即将从 custom-binds.kdl 移除“{chord_del}”并校验重新加载 Niri 配置。"
+                        "即将从 custom-binds.kdl 移除“{disp_chord}”并校验重新加载 Niri 配置。"
                     )
                 } else {
                     format!(
-                        "Remove \"{chord_del}\" from custom-binds.kdl and validate/reload Niri config?"
+                        "Remove \"{disp_chord}\" from custom-binds.kdl and validate/reload Niri config?"
                     )
                 };
                 let accept = tr(loc, "删除快捷键", "Delete Keybind");
@@ -223,11 +236,7 @@ pub(super) fn build_rebuild_custom_rows_fn(ctx: CustomRowsCtx) -> RebuildCustomR
                     if let Some(sb) = save_ok.upgrade() {
                         sb.set_sensitive(false);
                     }
-                    if let Some(slot) = slot_ok.upgrade()
-                        && let Some(ref cb) = *slot.borrow()
-                    {
-                        cb();
-                    }
+                    invoke_custom_rows_slot(&slot_ok);
                     if let Some(st_lbl) = status_ok.upgrade() {
                         st_lbl.remove_css_class("error");
                         st_lbl.set_text(tr(
@@ -305,14 +314,17 @@ pub(super) fn build_rebuild_custom_rows_fn(ctx: CustomRowsCtx) -> RebuildCustomR
                                             hb.set_text(&format_hero_shortcuts_badge(total, loc));
                                         }
                                     }
-                                    let mut warns = Vec::new();
-                                    if let Some(e) = parse_err {
-                                        warns.push(format!("parse: {e}"));
-                                    }
-                                    if let Some(e) = reload_err {
-                                        warns.push(format!("reload: {e}"));
-                                    }
-                                    if warns.is_empty() {
+                                    if let Some(warn_msg) = format_save_warnings_message(
+                                        parse_err.as_deref(),
+                                        reload_err.as_deref(),
+                                        loc,
+                                    ) {
+                                        if let Some(st_lbl) = status_done.upgrade() {
+                                            st_lbl.add_css_class("error");
+                                            st_lbl.set_text(&warn_msg);
+                                        }
+                                        coord_done.toast(&warn_msg);
+                                    } else {
                                         let msg = tr(
                                             loc,
                                             "已删除自定义快捷键并更新 Niri 配置。",
@@ -323,24 +335,8 @@ pub(super) fn build_rebuild_custom_rows_fn(ctx: CustomRowsCtx) -> RebuildCustomR
                                             st_lbl.set_text(msg);
                                         }
                                         coord_done.toast(msg);
-                                    } else {
-                                        let base = tr(
-                                            loc,
-                                            "已更新 custom-binds.kdl，但重载或解析出现异常",
-                                            "Updated custom-binds.kdl, but reload or re-parse failed",
-                                        );
-                                        let msg = format!("{base} ({})", warns.join("; "));
-                                        if let Some(st_lbl) = status_done.upgrade() {
-                                            st_lbl.add_css_class("error");
-                                            st_lbl.set_text(&msg);
-                                        }
-                                        coord_done.toast(&msg);
                                     }
-                                    if let Some(slot) = slot_done.upgrade()
-                                        && let Some(ref cb) = *slot.borrow()
-                                    {
-                                        cb();
-                                    }
+                                    invoke_custom_rows_slot(&slot_done);
                                     pills_done();
                                     refresh_done();
                                     conflict_done();
@@ -351,17 +347,21 @@ pub(super) fn build_rebuild_custom_rows_fn(ctx: CustomRowsCtx) -> RebuildCustomR
                                         "删除自定义快捷键失败，已保留原有 custom-binds.kdl。",
                                         "Failed to remove custom keybind; custom-binds.kdl unchanged.",
                                     );
-                                    let msg = format!("{base} ({err})");
+                                    let safe_err = sanitize_keybind_display_text(
+                                        &err,
+                                        KEYBIND_ERROR_MAX_CHARS,
+                                    );
+                                    let msg = if safe_err.is_empty() {
+                                        base.to_string()
+                                    } else {
+                                        format!("{base} ({safe_err})")
+                                    };
                                     if let Some(st_lbl) = status_done.upgrade() {
                                         st_lbl.add_css_class("error");
                                         st_lbl.set_text(&msg);
                                     }
                                     coord_done.toast(&msg);
-                                    if let Some(slot) = slot_done.upgrade()
-                                        && let Some(ref cb) = *slot.borrow()
-                                    {
-                                        cb();
-                                    }
+                                    invoke_custom_rows_slot(&slot_done);
                                 }
                             }
                         },

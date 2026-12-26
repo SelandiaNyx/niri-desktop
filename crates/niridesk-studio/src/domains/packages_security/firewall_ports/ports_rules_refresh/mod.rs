@@ -127,9 +127,7 @@ pub(super) fn build_rules_refresh_fn(
                         b.set_sensitive(true);
                     }
                     rp_done(ports);
-                    if let Some(rr_slot) = rr_done.upgrade()
-                        && let Some(ref rr) = *rr_slot.borrow()
-                    {
+                    if let Some(rr) = rr_done.upgrade().and_then(|s| s.borrow().clone()) {
                         rr(rules_snap);
                     }
                     if show_toast {

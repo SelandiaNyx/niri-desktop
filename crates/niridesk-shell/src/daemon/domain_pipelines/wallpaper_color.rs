@@ -199,10 +199,16 @@ pub(crate) fn step_wallpaper_color_damper(
     if seeds.is_empty() {
         return None;
     }
+    let safe_edges = edge_luma_p95.map_or([0.12; 4], |arr| {
+        arr.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.12 })
+    });
+    let safe_mean = mean_luma
+        .filter(|v| v.is_finite())
+        .map_or(0.12, |v| v.clamp(0.0, 1.0));
     let frame = ColorFieldFrame {
         seeds,
-        edge_luma_p95: edge_luma_p95.unwrap_or([0.12; 4]),
-        mean_luma: mean_luma.unwrap_or(0.12).clamp(0.0, 1.0),
+        edge_luma_p95: safe_edges,
+        mean_luma: safe_mean,
         luma_hist: synthesize_luma_hist(mean_luma),
     };
     if upstream_scene_cut {

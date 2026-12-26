@@ -31,6 +31,7 @@ use niridesk_sys::NotificationRule;
 use self::add_form::wire_add_rule_form;
 use self::row_actions::build_rule_row;
 use self::sanitize::{RebuildRulesFn, RuleListCtx};
+pub(super) use self::sanitize::{RULE_ERROR_MAX_CHARS, sanitize_rule_display_text};
 use crate::domains::{DomainCoordinator, build_list, clear_box_children};
 use crate::runtime::StudioRuntime;
 

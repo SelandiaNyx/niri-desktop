@@ -262,9 +262,7 @@ pub(super) fn build_mirrorlist_render_fn(
                             return;
                         }
                         ent_u.borrow_mut().swap(idx, idx - 1);
-                        if let Some(slot_rc) = slot_u.upgrade()
-                            && let Some(ref f) = *slot_rc.borrow()
-                        {
+                        if let Some(f) = slot_u.upgrade().and_then(|s| s.borrow().clone()) {
                             f();
                         }
                     });
@@ -287,9 +285,7 @@ pub(super) fn build_mirrorlist_render_fn(
                             return;
                         }
                         ent_d.borrow_mut().swap(idx, idx + 1);
-                        if let Some(slot_rc) = slot_d.upgrade()
-                            && let Some(ref f) = *slot_rc.borrow()
-                        {
+                        if let Some(f) = slot_d.upgrade().and_then(|s| s.borrow().clone()) {
                             f();
                         }
                     });

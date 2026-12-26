@@ -46,7 +46,8 @@ pub(super) fn wire_diff_and_validate(
         let failed_ref = Rc::clone(&load_failed);
         let busy_ref = Rc::clone(&mutation_busy);
         let coord_d = coord.clone();
-        let btn_diff_self = btn_diff.clone();
+        // Weak ref breaks the `btn_diff -> connect_clicked -> btn_diff` self-cycle.
+        let btn_diff_self = btn_diff.downgrade();
 
         btn_diff.connect_clicked(move |_| {
             if busy_ref.get() {
@@ -76,7 +77,9 @@ pub(super) fn wire_diff_and_validate(
             let mgr_bg = Arc::clone(&mgr);
             let spec_bg = target_spec_id.clone();
 
-            btn_diff_self.set_sensitive(false);
+            if let Some(b) = btn_diff_self.upgrade() {
+                b.set_sensitive(false);
+            }
             let gen_done = Rc::clone(&gen_ref);
             let cur_spec_done = Rc::clone(&cur_spec_ref);
             let failed_done = Rc::clone(&failed_ref);
@@ -107,7 +110,9 @@ pub(super) fn wire_diff_and_validate(
                     ) {
                         return;
                     }
-                    btn_done.set_sensitive(!failed_done.get() && !busy_done.get());
+                    if let Some(b) = btn_done.upgrade() {
+                        b.set_sensitive(!failed_done.get() && !busy_done.get());
+                    }
                     match res {
                         Ok(diff) if diff.trim().is_empty() => {
                             df_sc_done.set_visible(false);
@@ -157,7 +162,8 @@ pub(super) fn wire_diff_and_validate(
         let df_buf = diff_buffer.clone();
         let df_sc = diff_scroll.clone();
         let status_w = editor_status_lbl.clone();
-        let btn_val_self = btn_validate.clone();
+        // Weak ref breaks the `btn_validate -> connect_clicked -> btn_validate` self-cycle.
+        let btn_val_self = btn_validate.downgrade();
         let coord_v = coord.clone();
         let gen_ref = Rc::clone(&file_gen);
         let cur_spec_ref = Rc::clone(&current_spec_id);
@@ -195,8 +201,10 @@ pub(super) fn wire_diff_and_validate(
                 .to_string();
             let spec_id = entry.id;
             let mgr_bg = Arc::clone(&mgr);
-            btn_val_self.set_sensitive(false);
-            btn_val_self.set_label(tr(loc, "校验中…", "Validating…"));
+            if let Some(b) = btn_val_self.upgrade() {
+                b.set_sensitive(false);
+                b.set_label(tr(loc, "校验中…", "Validating…"));
+            }
             status_w.remove_css_class("error");
             status_w.set_text(tr(loc, "正在执行语法校验…", "Validating configuration syntax..."));
 
@@ -219,7 +227,9 @@ pub(super) fn wire_diff_and_validate(
                         .map_err(|e| e.to_string())
                 },
                 move |res| {
-                    btn_done.set_label(tr(loc, "语法校验", "Validate Syntax"));
+                    if let Some(b) = btn_done.upgrade() {
+                        b.set_label(tr(loc, "语法校验", "Validate Syntax"));
+                    }
                     if !should_apply_async_editor_result(
                         gen_done.get(),
                         target_gen,
@@ -228,11 +238,13 @@ pub(super) fn wire_diff_and_validate(
                     ) {
                         return;
                     }
-                    btn_done.set_sensitive(can_validate_editor_buffer(
-                        entry_ro,
-                        failed_done.get(),
-                        busy_done.get(),
-                    ));
+                    if let Some(b) = btn_done.upgrade() {
+                        b.set_sensitive(can_validate_editor_buffer(
+                            entry_ro,
+                            failed_done.get(),
+                            busy_done.get(),
+                        ));
+                    }
                     match res {
                         Ok(()) => {
                             df_sc_done.set_visible(false);

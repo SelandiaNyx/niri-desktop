@@ -47,9 +47,8 @@ fn notify_wifi_state_updated(
     st: &NetworkStatus,
     aps: &[WifiAccessPoint],
 ) {
-    if let Some(slot) = slot_done.upgrade()
-        && let Some(ref f) = *slot.borrow()
-    {
+    let render_fn = slot_done.upgrade().and_then(|s| s.borrow().clone());
+    if let Some(f) = render_fn {
         f(Some(st), aps);
     }
     hooks_done.trigger_interfaces();

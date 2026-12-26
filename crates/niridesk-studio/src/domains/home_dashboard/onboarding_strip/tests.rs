@@ -310,15 +310,16 @@
         let ctx = OnboardingStripCtx {
             coord: coord.clone(),
             loc: UiLocale::ZhCn,
-            card: card.clone(),
-            header_icon,
-            header_badge: header_badge.clone(),
-            summary_lbl,
-            toggle_btn: toggle_btn.clone(),
-            revealer: revealer.clone(),
-            list_box: list_box.clone(),
+            card: card.downgrade(),
+            header_icon: header_icon.downgrade(),
+            header_badge: header_badge.downgrade(),
+            summary_lbl: summary_lbl.downgrade(),
+            toggle_btn: toggle_btn.downgrade(),
+            revealer: revealer.downgrade(),
+            list_box: list_box.downgrade(),
             user_toggled: Rc::new(Cell::new(false)),
             items_state: Rc::clone(&items_state),
+            bootstrap_tier: Rc::new(Cell::new(None)),
         };
 
         // 1. All 5 ready -> auto-collapsed green 1-line strip

@@ -298,9 +298,7 @@ pub(super) fn build_migration_row(
                     tr(loc, "打开终端迁移", "Open Terminal"),
                     move || {
                         mig_run.borrow_mut().insert(old_run.clone());
-                        if let Some(slot_rc) = slot_run.upgrade()
-                            && let Some(ref f) = *slot_rc.borrow()
-                        {
+                        if let Some(f) = slot_run.upgrade().and_then(|s| s.borrow().clone()) {
                             f();
                         }
                         spawn_terminal_command_with_refresh(

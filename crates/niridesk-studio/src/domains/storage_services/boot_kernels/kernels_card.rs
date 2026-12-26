@@ -16,7 +16,9 @@ use niridesk_sys::{
 };
 
 use super::super::{RefreshSlot, RefreshWeakSlot, confirm_suggested};
-use super::{BootStatusCallback, bootloader_label, resolve_default_kernel_display};
+use super::{
+    BootStatusCallback, bootloader_label, resolve_default_kernel_display, sanitize_error_text,
+};
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_list, build_section_card, clear_box_children,
     configure_ellipsize, set_badge_state, set_pointer,
@@ -309,8 +311,9 @@ pub(in super::super) fn build_boot_kernels_card(
                                                 };
                                                 st_done.set_text(&msg);
                                                 coord_done.toast(&msg);
-                                                if let Some(slot) = slot_done.upgrade()
-                                                    && let Some(ref f) = *slot.borrow()
+                                                if let Some(f) = slot_done
+                                                    .upgrade()
+                                                    .and_then(|s| s.borrow().clone())
                                                 {
                                                     f();
                                                 }
@@ -326,13 +329,14 @@ pub(in super::super) fn build_boot_kernels_card(
                                                 coord_done.toast(msg);
                                             }
                                             Err((false, err)) => {
+                                                let err_disp = sanitize_error_text(&err);
                                                 st_done.add_css_class("error");
                                                 let msg = match loc {
                                                     UiLocale::ZhCn => {
-                                                        format!("切换默认启动内核失败：{err}")
+                                                        format!("切换默认启动内核失败：{err_disp}")
                                                     }
                                                     UiLocale::EnUs => format!(
-                                                        "Failed setting default boot kernel: {err}"
+                                                        "Failed setting default boot kernel: {err_disp}"
                                                     ),
                                                 };
                                                 st_done.set_text(&msg);
@@ -390,10 +394,11 @@ pub(in super::super) fn build_boot_kernels_card(
                                 tr(loc, "探测失败", "Probe Failed"),
                             );
                             st_done.add_css_class("error");
+                            let err_disp = sanitize_error_text(&err);
                             let msg = match loc {
-                                UiLocale::ZhCn => format!("读取引导器与内核信息失败：{err}"),
+                                UiLocale::ZhCn => format!("读取引导器与内核信息失败：{err_disp}"),
                                 UiLocale::EnUs => {
-                                    format!("Failed probing bootloader & kernels: {err}")
+                                    format!("Failed probing bootloader & kernels: {err_disp}")
                                 }
                             };
                             st_done.set_text(&msg);

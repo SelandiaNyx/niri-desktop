@@ -67,9 +67,11 @@ impl ActiveThemeConfig {
         // ignoring historical `0.95` / `1.0` defaults so frosted presets stay translucent.
         let opacity_override =
             resolve_opacity_override(app_file.opacity as f32, app_file.custom_opacity);
-        let font_scale = app_file
-            .font_scale
-            .clamp(MIN_FONT_SCALE, MAX_FONT_SCALE);
+        let font_scale = if app_file.font_scale.is_finite() {
+            app_file.font_scale.clamp(MIN_FONT_SCALE, MAX_FONT_SCALE)
+        } else {
+            1.0
+        };
         let locale = UiLocale::try_from_code(&lang_file.ui_language)
             .or_else(|| UiLocale::try_from_code(&state.language.ui_language))
             .unwrap_or_else(UiLocale::from_env);
@@ -202,8 +204,13 @@ impl ActiveThemeConfig {
         let preset = find_preset(&self.preset_id).unwrap_or_else(default_preset);
         let clamped_opacity = self
             .opacity_override
+            .filter(|v| v.is_finite())
             .map(|v| v.clamp(MIN_OPACITY_OVERRIDE, MAX_OPACITY_OVERRIDE));
-        let clamped_scale = self.font_scale.clamp(MIN_FONT_SCALE, MAX_FONT_SCALE);
+        let clamped_scale = if self.font_scale.is_finite() {
+            self.font_scale.clamp(MIN_FONT_SCALE, MAX_FONT_SCALE)
+        } else {
+            1.0
+        };
         let eff_frost = self.effective_optical_frost_ring();
         let prev_icon = self.resolved.icon_theme_override.clone();
 
@@ -309,8 +316,13 @@ impl ActiveThemeConfig {
         let preset = find_preset(&self.preset_id).unwrap_or_else(default_preset);
         self.opacity_override = self
             .opacity_override
+            .filter(|v| v.is_finite())
             .map(|v| v.clamp(MIN_OPACITY_OVERRIDE, MAX_OPACITY_OVERRIDE));
-        self.font_scale = self.font_scale.clamp(MIN_FONT_SCALE, MAX_FONT_SCALE);
+        self.font_scale = if self.font_scale.is_finite() {
+            self.font_scale.clamp(MIN_FONT_SCALE, MAX_FONT_SCALE)
+        } else {
+            1.0
+        };
         self.preset_id = preset.id.to_string();
         let (dark_theme, light_theme) = self.resolve_theme_pair();
         self.resolved = if self.mode.is_dark() {

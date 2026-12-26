@@ -28,6 +28,7 @@ use crate::domains::{
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
 use super::LogJumpFn;
+use super::disks_mounts::{MAX_ERROR_DISPLAY_CHARS, sanitize_display_text};
 
 /// Build `"services-journal"` card and return `(card, jump_to_unit_logs)`.
 pub(super) fn build_journal_logs_card(
@@ -246,17 +247,18 @@ pub(super) fn build_journal_logs_card(
                             }
                         }
                         Err(err) => {
+                            let err_disp = sanitize_display_text(&err, MAX_ERROR_DISPLAY_CHARS);
                             if let Some(badge_done) = badge_done_w.upgrade() {
                                 set_badge_state(
                                     &badge_done,
                                     BadgeKind::Err,
                                     tr(loc, "查询失败", "Query Failed"),
                                 );
-                                badge_done.set_tooltip_text(Some(&err));
+                                badge_done.set_tooltip_text(Some(&err_disp));
                             }
                             let msg = match loc {
-                                UiLocale::ZhCn => format!("读取 journalctl 日志失败：{err}"),
-                                UiLocale::EnUs => format!("Failed querying journalctl logs: {err}"),
+                                UiLocale::ZhCn => format!("读取 journalctl 日志失败：{err_disp}"),
+                                UiLocale::EnUs => format!("Failed querying journalctl logs: {err_disp}"),
                             };
                             if let Some(buf_done) = buf_done_w.upgrade() {
                                 buf_done.set_text(&msg);
@@ -375,8 +377,9 @@ fn format_journal_entries(entries: &[JournalLogEntry], locale: UiLocale) -> Stri
             6 => "INFO",
             _ => "DBG ",
         };
+        let clean_unit = sanitize_display_text(&e.unit, MAX_ERROR_DISPLAY_CHARS);
         let clean_msg = niridesk_sys::sanitize_journal_message(&e.message);
-        out.push_str(&format!("[{ts}] [{prio_tag}] {}: {clean_msg}\n", e.unit));
+        out.push_str(&format!("[{ts}] [{prio_tag}] {clean_unit}: {clean_msg}\n"));
     }
     out
 }

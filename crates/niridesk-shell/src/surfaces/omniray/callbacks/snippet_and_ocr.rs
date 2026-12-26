@@ -23,6 +23,7 @@ use super::super::clipboard_ops::{
 };
 use super::super::list_rendering::{OmniPreviewCtx, render_preview_pane};
 use super::super::query_engine::{OmniItem, effective_omni_mode};
+use super::super::sanitize::sanitize_single_line;
 use super::super::ImageOcrCallback;
 use super::OmniCallbackWiring;
 use crate::state::UiEvent;
@@ -53,9 +54,10 @@ pub(super) fn build_snippet_callbacks(
         let tx_c = w.ui_tx.clone();
         Rc::new(move |key: String, template: String| {
             let expanded = expand_snippet_now(&template, clip_ref.borrow().as_deref());
+            let clean_key = sanitize_single_line(&key);
             let label = match loc_r.get() {
-                UiLocale::ZhCn => format!("已展开并复制片段 ;{key}"),
-                UiLocale::EnUs => format!("Copied snippet ;{key}"),
+                UiLocale::ZhCn => format!("已展开并复制片段 ;{clean_key}"),
+                UiLocale::EnUs => format!("Copied snippet ;{clean_key}"),
             };
             let _ = tx_c.send(UiEvent::CopyTextAndClose {
                 text: expanded,
@@ -71,58 +73,78 @@ pub(super) fn build_snippet_callbacks(
         let tx_c = w.ui_tx.clone();
         Rc::new(move |cmd: SnippetCommand| {
             let path = snippets_config_path();
-            let l = loc_r.get();
-            match cmd {
-                SnippetCommand::Add { key, text } => match upsert_snippet_in(&path, &key, &text) {
-                    Ok(updated) => {
-                        *cache_ref.borrow_mut() = Some(updated);
-                        if let Some(entry_r) = entry_weak.upgrade() {
-                            entry_r.set_text(";");
+            let cache_done = Rc::clone(&cache_ref);
+            let loc_done = Rc::clone(&loc_r);
+            let entry_done = entry_weak.clone();
+            let tx_done = tx_c.clone();
+            glib::spawn_future_local(async move {
+                let l = loc_done.get();
+                match cmd {
+                    SnippetCommand::Add { key, text } => {
+                        let key_bg = key.clone();
+                        let res = gio::spawn_blocking(move || upsert_snippet_in(&path, &key_bg, &text)).await;
+                        let clean_key = sanitize_single_line(&key);
+                        match res {
+                            Ok(Ok(updated)) => {
+                                *cache_done.borrow_mut() = Some(updated);
+                                if let Some(entry_r) = entry_done.upgrade()
+                                    && entry_r.text().trim().starts_with(';')
+                                {
+                                    entry_r.set_text(";");
+                                }
+                                let _ = tx_done.send(UiEvent::ShowOsd(OsdPayload::Custom {
+                                    icon: "emblem-ok-symbolic".to_string(),
+                                    label: match l {
+                                        UiLocale::ZhCn => format!("已保存片段 ;{clean_key}"),
+                                        UiLocale::EnUs => format!("Saved snippet ;{clean_key}"),
+                                    },
+                                    progress: None,
+                                }));
+                            }
+                            Ok(Err(_)) | Err(_) => {
+                                let _ = tx_done.send(UiEvent::ShowOsd(OsdPayload::Custom {
+                                    icon: "dialog-warning-symbolic".to_string(),
+                                    label: tr(l, "保存片段失败", "Failed to save snippet").to_string(),
+                                    progress: None,
+                                }));
+                            }
                         }
-                        let _ = tx_c.send(UiEvent::ShowOsd(OsdPayload::Custom {
-                            icon: "emblem-ok-symbolic".to_string(),
-                            label: match l {
-                                UiLocale::ZhCn => format!("已保存片段 ;{key}"),
-                                UiLocale::EnUs => format!("Saved snippet ;{key}"),
-                            },
-                            progress: None,
-                        }));
                     }
-                    Err(_) => {
-                        let _ = tx_c.send(UiEvent::ShowOsd(OsdPayload::Custom {
-                            icon: "dialog-warning-symbolic".to_string(),
-                            label: tr(l, "保存片段失败", "Failed to save snippet").to_string(),
-                            progress: None,
-                        }));
-                    }
-                },
-                SnippetCommand::Remove { key } => match remove_snippet_in(&path, &key) {
-                    Ok((updated, removed)) => {
-                        *cache_ref.borrow_mut() = Some(updated);
-                        if let Some(entry_r) = entry_weak.upgrade() {
-                            entry_r.set_text(";");
+                    SnippetCommand::Remove { key } => {
+                        let key_bg = key.clone();
+                        let res = gio::spawn_blocking(move || remove_snippet_in(&path, &key_bg)).await;
+                        let clean_key = sanitize_single_line(&key);
+                        match res {
+                            Ok(Ok((updated, removed))) => {
+                                *cache_done.borrow_mut() = Some(updated);
+                                if let Some(entry_r) = entry_done.upgrade()
+                                    && entry_r.text().trim().starts_with(';')
+                                {
+                                    entry_r.set_text(";");
+                                }
+                                let label = match (removed, l) {
+                                    (true, UiLocale::ZhCn) => format!("已删除片段 ;{clean_key}"),
+                                    (false, UiLocale::ZhCn) => format!("未找到片段 ;{clean_key}"),
+                                    (true, UiLocale::EnUs) => format!("Removed snippet ;{clean_key}"),
+                                    (false, UiLocale::EnUs) => format!("Snippet not found: ;{clean_key}"),
+                                };
+                                let _ = tx_done.send(UiEvent::ShowOsd(OsdPayload::Custom {
+                                    icon: "user-trash-symbolic".to_string(),
+                                    label,
+                                    progress: None,
+                                }));
+                            }
+                            Ok(Err(_)) | Err(_) => {
+                                let _ = tx_done.send(UiEvent::ShowOsd(OsdPayload::Custom {
+                                    icon: "dialog-warning-symbolic".to_string(),
+                                    label: tr(l, "删除片段失败", "Failed to remove snippet").to_string(),
+                                    progress: None,
+                                }));
+                            }
                         }
-                        let label = match (removed, l) {
-                            (true, UiLocale::ZhCn) => format!("已删除片段 ;{key}"),
-                            (false, UiLocale::ZhCn) => format!("未找到片段 ;{key}"),
-                            (true, UiLocale::EnUs) => format!("Removed snippet ;{key}"),
-                            (false, UiLocale::EnUs) => format!("Snippet not found: ;{key}"),
-                        };
-                        let _ = tx_c.send(UiEvent::ShowOsd(OsdPayload::Custom {
-                            icon: "user-trash-symbolic".to_string(),
-                            label,
-                            progress: None,
-                        }));
                     }
-                    Err(_) => {
-                        let _ = tx_c.send(UiEvent::ShowOsd(OsdPayload::Custom {
-                            icon: "dialog-warning-symbolic".to_string(),
-                            label: tr(l, "删除片段失败", "Failed to remove snippet").to_string(),
-                            progress: None,
-                        }));
-                    }
-                },
-            }
+                }
+            });
         })
     };
 

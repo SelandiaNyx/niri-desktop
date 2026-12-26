@@ -13,7 +13,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::system_ops::{SystemOpsError, atomic_write_file};
+use crate::system_ops::SystemOpsError;
 
 use super::sanitize_hw::is_bidi_or_format_char;
 use super::{
@@ -194,6 +194,11 @@ pub fn set_app_launch_profile(
 
     let mut bytes = serde_json::to_vec_pretty(&current)?;
     bytes.push(b'\n');
-    atomic_write_file(&state_dir.join(APP_LAUNCH_PROFILES_FILENAME), &bytes, 0o600)?;
+    crate::fs_safe::atomic_write_bytes_strict(
+        &state_dir.join(APP_LAUNCH_PROFILES_FILENAME),
+        &bytes,
+        0o600,
+        true,
+    )?;
     Ok(())
 }

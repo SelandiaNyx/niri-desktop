@@ -12,7 +12,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::os_convergence::{RailClockFormat, RailLayoutConfig};
 
-use super::helpers::describe_probe;
+use super::helpers::{describe_probe, sanitize_capsule_input};
 use crate::domains::{WeakSegmentedControl, build_list_row, set_pointer};
 
 pub(super) struct RefreshTargets {
@@ -129,8 +129,9 @@ pub(super) fn build_refresh_ui(
                 list.append(&empty.root);
             } else {
                 for cap in &cfg.capsules {
-                    let sub = describe_probe(&cap.probe, loc);
-                    let lr = build_list_row(None, &cap.label, Some(&sub), false);
+                    let safe_label = sanitize_capsule_input(&cap.label);
+                    let safe_sub = sanitize_capsule_input(&describe_probe(&cap.probe, loc));
+                    let lr = build_list_row(None, &safe_label, Some(&safe_sub), false);
                     lr.title.add_css_class("nd-user-content");
                     if let Some(ref s_lbl) = lr.subtitle {
                         s_lbl.add_css_class("nd-user-content");

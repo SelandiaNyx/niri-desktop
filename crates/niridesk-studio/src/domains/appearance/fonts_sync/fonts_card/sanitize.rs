@@ -26,9 +26,9 @@ pub(super) const CURSOR_SIZE_MIN_PX: u32 = 16;
 pub(super) const CURSOR_SIZE_MAX_PX: u32 = 96;
 
 /// Character cap for single-line font family and theme ID badges.
-pub(super) const MAX_DISPLAY_TEXT_CHARS: usize = 96;
+pub(in crate::domains::appearance::fonts_sync) const MAX_DISPLAY_TEXT_CHARS: usize = 96;
 /// Character cap for icon theme comment and path metadata captions.
-pub(super) const MAX_META_TEXT_CHARS: usize = 160;
+pub(in crate::domains::appearance::fonts_sync) const MAX_META_TEXT_CHARS: usize = 160;
 
 /// Returns `true` for Unicode Bidi override/isolate/mark and zero-width format characters that
 /// can reorder or hide glyphs in single-line GTK labels.
@@ -48,7 +48,7 @@ fn is_bidi_or_invisible_format(ch: char) -> bool {
 /// 1. Collapse `\r`, `\n`, `\t`, and any Unicode whitespace into a single ASCII `' '` first.
 /// 2. Drop remaining control characters and Bidi/zero-width format characters.
 /// 3. Truncate to `max_chars` (reserving `'…'` when truncated).
-pub(super) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
+pub(in crate::domains::appearance::fonts_sync) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
@@ -102,8 +102,7 @@ pub(super) fn clamp_font_size_pt(size_pt: u32) -> u32 {
 
 /// Clamp a floating-point font size into [`FONT_SIZE_MIN_PT`]..=[`FONT_SIZE_MAX_PT`], falling back
 /// to a clamped `fallback_pt` for `NaN`, `+inf`, or `-inf`.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn clamp_font_size_f64(raw: f64, fallback_pt: u32) -> u32 {
+pub(in crate::domains::appearance::fonts_sync) fn clamp_font_size_f64(raw: f64, fallback_pt: u32) -> u32 {
     if !raw.is_finite() {
         return clamp_font_size_pt(fallback_pt);
     }
@@ -118,8 +117,7 @@ pub(super) fn clamp_cursor_size_px(size_px: u32) -> u32 {
 
 /// Clamp a floating-point cursor pixel size into [`CURSOR_SIZE_MIN_PX`]..=[`CURSOR_SIZE_MAX_PX`],
 /// falling back to a clamped `fallback_px` for `NaN`, `+inf`, or `-inf`.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn clamp_cursor_size_f64(raw: f64, fallback_px: u32) -> u32 {
+pub(in crate::domains::appearance::fonts_sync) fn clamp_cursor_size_f64(raw: f64, fallback_px: u32) -> u32 {
     if !raw.is_finite() {
         return clamp_cursor_size_px(fallback_px);
     }
@@ -159,7 +157,7 @@ pub(super) fn format_nerd_badge_state(
 }
 
 /// Format the active UI or monospace font badge using sanitized family text and clamped size.
-pub(super) fn format_font_badge_text(family: &str, size_pt: u32, loc: UiLocale) -> String {
+pub(in crate::domains::appearance::fonts_sync) fn format_font_badge_text(family: &str, size_pt: u32, loc: UiLocale) -> String {
     let clean = sanitize_display_text(family, MAX_DISPLAY_TEXT_CHARS);
     if clean.is_empty() {
         tr(loc, "未设置", "Unset").to_string()
@@ -169,7 +167,7 @@ pub(super) fn format_font_badge_text(family: &str, size_pt: u32, loc: UiLocale) 
 }
 
 /// Format the active XDG icon theme badge with Bidi/control sanitization.
-pub(super) fn format_icon_badge_text(theme_id: &str, loc: UiLocale) -> String {
+pub(in crate::domains::appearance::fonts_sync) fn format_icon_badge_text(theme_id: &str, loc: UiLocale) -> String {
     let clean = sanitize_display_text(theme_id, MAX_DISPLAY_TEXT_CHARS);
     if clean.is_empty() {
         tr(loc, "未设置", "Unset").to_string()
@@ -193,7 +191,7 @@ pub(super) fn format_icon_meta_text(comment: Option<&str>, path_display: &str) -
 }
 
 /// Format the active cursor theme and pixel size badge with Bidi/control sanitization.
-pub(super) fn format_cursor_badge_text(theme_id: &str, size_px: u32) -> String {
+pub(in crate::domains::appearance::fonts_sync) fn format_cursor_badge_text(theme_id: &str, size_px: u32) -> String {
     let clean = sanitize_display_text(theme_id, MAX_DISPLAY_TEXT_CHARS);
     let size = clamp_cursor_size_px(size_px);
     if clean.is_empty() {

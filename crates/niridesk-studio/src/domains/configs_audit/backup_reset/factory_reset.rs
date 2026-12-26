@@ -13,7 +13,9 @@ use niridesk_sys::{
 };
 
 use super::super::ConfigsAuditHooks;
-use super::snapshots_card::format_reload_warning_suffix;
+use super::snapshots_card::{
+    MAX_SNAPSHOT_ERROR_CHARS, format_reload_warning_suffix, sanitize_snapshot_display,
+};
 use crate::domains::{DomainCoordinator, confirm_destructive};
 use crate::runtime::{ActiveThemeConfig, StudioRuntime};
 
@@ -226,12 +228,20 @@ pub(super) fn append_factory_reset_section(
                                 }
                                 Err(err) => {
                                     rb_done();
-                                    let msg = match loc {
-                                        UiLocale::ZhCn => {
-                                            format!("恢复出厂默认失败（已尝试原子回滚）：{err}")
+                                    let safe_err =
+                                        sanitize_snapshot_display(&err, MAX_SNAPSHOT_ERROR_CHARS);
+                                    let msg = match (safe_err.is_empty(), loc) {
+                                        (true, UiLocale::ZhCn) => {
+                                            "恢复出厂默认失败（已尝试原子回滚）。".to_string()
                                         }
-                                        UiLocale::EnUs => {
-                                            format!("Factory reset failed (rolled back): {err}")
+                                        (true, UiLocale::EnUs) => {
+                                            "Factory reset failed (rolled back).".to_string()
+                                        }
+                                        (false, UiLocale::ZhCn) => {
+                                            format!("恢复出厂默认失败（已尝试原子回滚）：{safe_err}")
+                                        }
+                                        (false, UiLocale::EnUs) => {
+                                            format!("Factory reset failed (rolled back): {safe_err}")
                                         }
                                     };
                                     if let Some(st) = st_cb.upgrade() {

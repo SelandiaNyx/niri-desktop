@@ -12,6 +12,7 @@ use niridesk_sys::NetworkManagerClient;
 
 use super::super::NetSyncHooks;
 use super::helpers::{NetUiRendererWeakSlot, fetch_nm_state_checked};
+use super::wifi_card::sanitize_nm_error_text;
 use crate::domains::{DomainCoordinator, confirm_destructive};
 use crate::runtime::StudioRuntime;
 
@@ -53,7 +54,7 @@ pub(super) fn wire_wifi_controls(
                 return glib::Propagation::Stop;
             }
             sw.set_sensitive(false);
-            let sw_done = sw.clone();
+            let sw_done_w = sw.downgrade();
             let sup_done = Rc::clone(&sup);
             let slot_done = slot_n.clone();
             let hooks_done = hooks_c.clone();
@@ -71,12 +72,14 @@ pub(super) fn wire_wifi_controls(
                     fetch_nm_state_checked(&nm, enabled).await
                 },
                 move |res| {
-                    sw_done.set_sensitive(true);
+                    let sw_opt = sw_done_w.upgrade();
+                    if let Some(ref sw_done) = sw_opt {
+                        sw_done.set_sensitive(true);
+                    }
                     match res {
                         Ok((st, aps)) => {
-                            if let Some(slot) = slot_done.upgrade()
-                                && let Some(ref f) = *slot.borrow()
-                            {
+                            let render_fn = slot_done.upgrade().and_then(|s| s.borrow().clone());
+                            if let Some(f) = render_fn {
                                 f(Some(&st), &aps);
                             }
                             coord_done.toast(if enabled {
@@ -88,13 +91,18 @@ pub(super) fn wire_wifi_controls(
                             hooks_done.trigger_profiles();
                         }
                         Err(err) => {
-                            sup_done.set(true);
-                            sw_done.set_active(!enabled);
-                            sw_done.set_state(!enabled);
-                            sup_done.set(false);
+                            if let Some(sw_done) = sw_opt {
+                                sup_done.set(true);
+                                sw_done.set_active(!enabled);
+                                sw_done.set_state(!enabled);
+                                sup_done.set(false);
+                            }
+                            let safe_err = sanitize_nm_error_text(&err);
                             coord_done.toast(&match loc {
-                                UiLocale::ZhCn => format!("切换 Wi-Fi 开关失败：{err}"),
-                                UiLocale::EnUs => format!("Failed toggling Wi-Fi radio: {err}"),
+                                UiLocale::ZhCn => format!("切换 Wi-Fi 开关失败：{safe_err}"),
+                                UiLocale::EnUs => {
+                                    format!("Failed toggling Wi-Fi radio: {safe_err}")
+                                }
                             });
                         }
                     }
@@ -107,20 +115,22 @@ pub(super) fn wire_wifi_controls(
         let rt = runtime.clone();
         let slot_n = render_net_weak.clone();
         let hooks_c = sync_hooks.clone();
-        let fb_lbl = net_feedback_lbl.clone();
+        let fb_lbl_w = net_feedback_lbl.downgrade();
         let coord_c = coord.clone();
         scan_wifi_btn.connect_clicked(move |btn| {
             btn.set_sensitive(false);
-            fb_lbl.set_text(tr(
-                loc,
-                "正在扫描周边无线热点…",
-                "Scanning wireless channels...",
-            ));
+            if let Some(fb_lbl) = fb_lbl_w.upgrade() {
+                fb_lbl.set_text(tr(
+                    loc,
+                    "正在扫描周边无线热点…",
+                    "Scanning wireless channels...",
+                ));
+            }
             let read_only = rt.read_only_mode;
             let slot_done = slot_n.clone();
             let hooks_done = hooks_c.clone();
-            let fb_done = fb_lbl.clone();
-            let btn_done = btn.clone();
+            let fb_done_w = fb_lbl_w.clone();
+            let btn_done_w = btn.downgrade();
             let coord_done = coord_c.clone();
             coord_c.spawn_scoped(
                 &rt,
@@ -141,21 +151,26 @@ pub(super) fn wire_wifi_controls(
                     Ok::<_, String>((st, aps, scan_err))
                 },
                 move |res| {
-                    btn_done.set_sensitive(true);
+                    if let Some(btn_done) = btn_done_w.upgrade() {
+                        btn_done.set_sensitive(true);
+                    }
                     match res {
                         Ok((st, aps, scan_err)) => {
                             if let Some(err) = scan_err {
+                                let safe_err = sanitize_nm_error_text(&err);
                                 let msg = match loc {
                                     UiLocale::ZhCn => {
-                                        format!("主动扫描失败（已保留 {} 个缓存热点）：{err}", aps.len())
+                                        format!("主动扫描失败（已保留 {} 个缓存热点）：{safe_err}", aps.len())
                                     }
                                     UiLocale::EnUs => {
-                                        format!("Active scan failed (showing {} cached): {err}", aps.len())
+                                        format!("Active scan failed (showing {} cached): {safe_err}", aps.len())
                                     }
                                 };
-                                fb_done.set_text(&msg);
+                                if let Some(fb_done) = fb_done_w.upgrade() {
+                                    fb_done.set_text(&msg);
+                                }
                                 coord_done.toast(&msg);
-                            } else {
+                            } else if let Some(fb_done) = fb_done_w.upgrade() {
                                 fb_done.set_text(&match loc {
                                     UiLocale::ZhCn => {
                                         format!("扫描完成，发现 {} 个无线网络。", aps.len())
@@ -165,19 +180,21 @@ pub(super) fn wire_wifi_controls(
                                     }
                                 });
                             }
-                            if let Some(slot) = slot_done.upgrade()
-                                && let Some(ref f) = *slot.borrow()
-                            {
+                            let render_fn = slot_done.upgrade().and_then(|s| s.borrow().clone());
+                            if let Some(f) = render_fn {
                                 f(Some(&st), &aps);
                             }
                             hooks_done.trigger_interfaces();
                         }
                         Err(err) => {
+                            let safe_err = sanitize_nm_error_text(&err);
                             let msg = match loc {
-                                UiLocale::ZhCn => format!("扫描无线热点失败：{err}"),
-                                UiLocale::EnUs => format!("Wi-Fi scan failed: {err}"),
+                                UiLocale::ZhCn => format!("扫描无线热点失败：{safe_err}"),
+                                UiLocale::EnUs => format!("Wi-Fi scan failed: {safe_err}"),
                             };
-                            fb_done.set_text(&msg);
+                            if let Some(fb_done) = fb_done_w.upgrade() {
+                                fb_done.set_text(&msg);
+                            }
                             coord_done.toast(&msg);
                         }
                     }
@@ -189,17 +206,17 @@ pub(super) fn wire_wifi_controls(
         let rt = runtime.clone();
         let slot_n = render_net_weak.clone();
         let hooks_c = sync_hooks.clone();
-        let fb_lbl = net_feedback_lbl.clone();
+        let fb_lbl_w = net_feedback_lbl.downgrade();
         let coord_c = coord.clone();
         disconnect_wifi_btn.connect_clicked(move |btn| {
             if rt.read_only_mode {
                 return;
             }
-            let btn_run = btn.clone();
+            let btn_run_w = btn.downgrade();
             let rt_run = rt.clone();
             let slot_run = slot_n.clone();
             let hooks_run = hooks_c.clone();
-            let fb_run = fb_lbl.clone();
+            let fb_run_w = fb_lbl_w.clone();
             let coord_run = coord_c.clone();
             confirm_destructive(
                 Some(btn),
@@ -211,11 +228,13 @@ pub(super) fn wire_wifi_controls(
                 ),
                 tr(loc, "断开连接", "Disconnect"),
                 move || {
-                    btn_run.set_sensitive(false);
-                    let btn_done = btn_run.clone();
+                    if let Some(btn_run) = btn_run_w.upgrade() {
+                        btn_run.set_sensitive(false);
+                    }
+                    let btn_done_w = btn_run_w.clone();
                     let slot_done = slot_run.clone();
                     let hooks_done = hooks_run.clone();
-                    let fb_done = fb_run.clone();
+                    let fb_done_w = fb_run_w.clone();
                     let coord_done = coord_run.clone();
                     coord_run.spawn_scoped(
                         &rt_run,
@@ -227,7 +246,9 @@ pub(super) fn wire_wifi_controls(
                             fetch_nm_state_checked(&nm, true).await
                         },
                         move |res| {
-                            btn_done.set_sensitive(true);
+                            if let Some(btn_done) = btn_done_w.upgrade() {
+                                btn_done.set_sensitive(true);
+                            }
                             match res {
                                 Ok((st, aps)) => {
                                     let msg = tr(
@@ -235,24 +256,31 @@ pub(super) fn wire_wifi_controls(
                                         "已断开无线连接。",
                                         "Disconnected wireless network.",
                                     );
-                                    fb_done.set_text(msg);
+                                    if let Some(fb_done) = fb_done_w.upgrade() {
+                                        fb_done.set_text(msg);
+                                    }
                                     coord_done.toast(msg);
-                                    if let Some(slot) = slot_done.upgrade()
-                                        && let Some(ref f) = *slot.borrow()
-                                    {
+                                    let render_fn =
+                                        slot_done.upgrade().and_then(|s| s.borrow().clone());
+                                    if let Some(f) = render_fn {
                                         f(Some(&st), &aps);
                                     }
                                     hooks_done.trigger_interfaces();
                                     hooks_done.trigger_profiles();
                                 }
                                 Err(err) => {
+                                    let safe_err = sanitize_nm_error_text(&err);
                                     let msg = match loc {
-                                        UiLocale::ZhCn => format!("断开无线网络失败：{err}"),
+                                        UiLocale::ZhCn => {
+                                            format!("断开无线网络失败：{safe_err}")
+                                        }
                                         UiLocale::EnUs => {
-                                            format!("Failed disconnecting Wi-Fi: {err}")
+                                            format!("Failed disconnecting Wi-Fi: {safe_err}")
                                         }
                                     };
-                                    fb_done.set_text(&msg);
+                                    if let Some(fb_done) = fb_done_w.upgrade() {
+                                        fb_done.set_text(&msg);
+                                    }
                                     coord_done.toast(&msg);
                                 }
                             }

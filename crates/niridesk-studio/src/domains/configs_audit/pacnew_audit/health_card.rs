@@ -14,7 +14,10 @@ use super::doctor_export::{
     default_doctor_bundle_path, ensure_tar_gz_extension, export_doctor_bundle_via_ctl,
     format_doctor_bundle_success,
 };
-use super::helpers::{audit_row_jump_target, sanitize_audit_text, severity_badge_copy};
+use super::helpers::{
+    PAC_ERROR_MAX_CHARS, PAC_PATH_MAX_CHARS, audit_row_jump_target, sanitize_audit_text,
+    sanitize_pacnew_display_text, severity_badge_copy,
+};
 use crate::domains::home_dashboard::deep_link_destination_label;
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_list, build_section_card, clear_box_children,
@@ -186,14 +189,22 @@ pub(in super::super) fn build_health_audit_card(
                                 st_done.remove_css_class("error");
                                 st_done.set_text(&msg);
                                 st_done.set_visible(true);
-                                path_done.set_text(&summary.path);
+                                path_done.set_text(&sanitize_pacnew_display_text(
+                                    &summary.path,
+                                    PAC_PATH_MAX_CHARS,
+                                ));
                                 path_done.set_visible(true);
                                 coord_done.toast(&msg);
                             }
                             Err(err) => {
                                 st_done.add_css_class("error");
                                 let prefix = tr(loc, "导出脱敏诊断包失败", "Failed to export support bundle");
-                                st_done.set_text(&format!("{prefix}: {err}"));
+                                let safe = sanitize_pacnew_display_text(&err, PAC_ERROR_MAX_CHARS);
+                                st_done.set_text(&if safe.is_empty() {
+                                    prefix.to_string()
+                                } else {
+                                    format!("{prefix}: {safe}")
+                                });
                                 st_done.set_visible(true);
                                 path_done.set_visible(false);
                                 coord_done.toast(prefix);

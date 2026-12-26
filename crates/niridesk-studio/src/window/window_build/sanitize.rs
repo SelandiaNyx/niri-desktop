@@ -29,7 +29,7 @@ const MAX_NIRI_VERSION_CHARS: usize = 64;
 /// 1. Collapse `\r`, `\n`, `\t`, and any Unicode whitespace into a single ASCII `' '` first.
 /// 2. Drop remaining control characters and Bidi/zero-width format characters.
 /// 3. Bound allocation inside the loop to `MAX_NIRI_VERSION_CHARS` (reserving `'…'` on truncation).
-pub(super) fn sanitize_niri_version_input(raw: &str) -> String {
+pub(in crate::window) fn sanitize_niri_version_input(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(MAX_NIRI_VERSION_CHARS.saturating_mul(4)));
     let mut out_len = 0_usize;
     let mut pending_space = false;

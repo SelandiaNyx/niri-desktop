@@ -20,7 +20,10 @@ mod row_build;
 mod tests;
 
 pub(in crate::domains::configs_audit) use card_build::build_snapshots_and_factory_card;
-pub(super) use helpers::{INITIAL_BACKUP_CAP, MAX_FETCH_BACKUPS, format_reload_warning_suffix};
+pub(super) use helpers::{
+    INITIAL_BACKUP_CAP, MAX_FETCH_BACKUPS, MAX_SNAPSHOT_ERROR_CHARS, format_reload_warning_suffix,
+    sanitize_snapshot_display,
+};
 #[cfg(test)]
 pub(in crate::domains::configs_audit) use helpers::localize_snapshot_title;
 #[cfg(test)]

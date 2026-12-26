@@ -19,6 +19,14 @@ use crate::runtime::StudioRuntime;
 pub(super) type RebuildSnapsFn = Rc<dyn Fn()>;
 pub(super) type RebuildSnapsSlotWeak = Weak<RefCell<Option<RebuildSnapsFn>>>;
 
+fn invoke_rebuild(slot_weak: &RebuildSnapsSlotWeak) {
+    // Clone callback and drop `RefCell` borrow before invoking so re-entrant teardown never panics.
+    let cb = slot_weak.upgrade().and_then(|rc| rc.borrow().clone());
+    if let Some(f) = cb {
+        f();
+    }
+}
+
 pub(super) struct SnapshotRowCtx<'a> {
     pub(super) runtime: &'a StudioRuntime,
     pub(super) coord: &'a DomainCoordinator,
@@ -143,11 +151,7 @@ pub(super) fn build_snapshot_row(
                         return;
                     }
                     busy_run.set(true);
-                    if let Some(rc) = slot_run.upgrade()
-                        && let Some(ref f) = *rc.borrow()
-                    {
-                        f();
-                    }
+                    invoke_rebuild(&slot_run);
                     set_status_weak(
                         &st_done,
                         tr(
@@ -186,11 +190,7 @@ pub(super) fn build_snapshot_row(
                         },
                         move |(res, reload_err)| {
                             busy_cb.set(false);
-                            if let Some(rc) = slot_cb.upgrade()
-                                && let Some(ref f) = *rc.borrow()
-                            {
-                                f();
-                            }
+                            invoke_rebuild(&slot_cb);
                             match res {
                                 Ok(count) => {
                                     hooks_cb.trigger_reload_active_editor();
@@ -285,11 +285,7 @@ pub(super) fn build_snapshot_row(
                         return;
                     }
                     busy_run.set(true);
-                    if let Some(rc) = slot_done.upgrade()
-                        && let Some(ref f) = *rc.borrow()
-                    {
-                        f();
-                    }
+                    invoke_rebuild(&slot_done);
                     let mgr = rt_c.snapshot_mgr.clone();
                     let st_cb = st_done.clone();
                     let list_cb = Rc::clone(&list_done);
@@ -315,11 +311,7 @@ pub(super) fn build_snapshot_row(
                             match res {
                                 Ok(updated) => {
                                     *list_cb.borrow_mut() = updated;
-                                    if let Some(rc) = slot_cb.upgrade()
-                                        && let Some(ref f) = *rc.borrow()
-                                    {
-                                        f();
-                                    }
+                                    invoke_rebuild(&slot_cb);
                                     let msg = tr(
                                         loc,
                                         "已删除所选配置快照。",
@@ -329,11 +321,7 @@ pub(super) fn build_snapshot_row(
                                     coord_cb.toast(msg);
                                 }
                                 Err(err) => {
-                                    if let Some(rc) = slot_cb.upgrade()
-                                        && let Some(ref f) = *rc.borrow()
-                                    {
-                                        f();
-                                    }
+                                    invoke_rebuild(&slot_cb);
                                     let safe_err =
                                         sanitize_snapshot_display(&err, MAX_SNAPSHOT_ERROR_CHARS);
                                     let msg = match (safe_err.is_empty(), loc) {

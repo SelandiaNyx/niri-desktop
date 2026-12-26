@@ -14,7 +14,7 @@
 #     plus essential system services.
 #
 # Managed Targets:
-#   - Optional `/etc/pacman.conf` (`[multilib]` enabled with timestamped backup on `gaming` profile)
+#   - Optional `/etc/pacman.conf` (`[multilib]` enabled with timestamped backup on `full` profile)
 #   - `/usr/local/bin/niridesk-greeter` (0755)
 #   - `/etc/greetd/config.toml` & `/etc/greetd/niri-greeter.kdl` (0644, unless `--no-greeter`)
 #   - `/etc/udev/rules.d/65-niridesk-rgb.rules` (0644) + `udevadm` reload
@@ -120,6 +120,7 @@ HELP
 }
 
 profile="standard"
+# shellcheck disable=SC2034 # read by tools/lib/bootstrap-render.sh
 profile_alias_from=""
 profile_explicit=false
 confirmed=false
@@ -231,6 +232,7 @@ choose_profile_interactive() {
         if ! read -r -p '请输入序号 [默认 1] / Enter choice [1]: ' choice; then
             exit 0
         fi
+        # shellcheck disable=SC2034 # profile_alias_from read by tools/lib/bootstrap-render.sh
         case "${choice}" in
             ""|1) profile="standard"; profile_alias_from=""; return 0 ;;
             2) profile="lite"; profile_alias_from=""; return 0 ;;
@@ -244,7 +246,7 @@ choose_profile_interactive() {
 # (Interactive suite picker is invoked inside Main Flow only when executed directly.)
 
 # ------------------------------------------------------------------------------
-# Section 1 · Universal Hardware & Host Probing (Read-Only, Zero Hardcoding)
+# Section 1 · Live Bootstrap Execution (Regular User, flock Lock & sudo)
 # ------------------------------------------------------------------------------
 
 run_live_bootstrap() {
@@ -351,10 +353,6 @@ run_live_bootstrap() {
 
     local greeter_bin="${root}/target/release/niridesk-greeter"
     install_system_template "${greeter_bin}" /usr/local/bin/niridesk-greeter 0755 false || true
-
-    if [[ "${profile}" == "standard" || "${profile}" == "full" ]] && unit_exists cups.socket; then
-        enable_unit_safely cups.socket true "${is_booted}"
-    fi
 
     if ! "${no_greeter}"; then
         install_system_template "${root}/systemd/greetd/config.toml" /etc/greetd/config.toml 0644 false || true

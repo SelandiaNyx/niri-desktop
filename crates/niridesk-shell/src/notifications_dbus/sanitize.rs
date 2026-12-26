@@ -15,15 +15,13 @@ use super::limits::{
 };
 use super::markup::strip_markup_and_normalize;
 
-/// Returns `true` for Unicode Bidi overrides, isolates, and directional marks that can spoof
-/// visual text ordering in GTK labels or action buttons.
+/// Returns `true` for the canonical 17 Unicode Bidi overrides, isolates, directional marks,
+/// zero-width format characters, and BOM that can spoof text or wire identifiers.
 pub(super) const fn is_bidi_format_char(ch: char) -> bool {
     matches!(
         ch,
-        // Preserve U+200D (ZWJ) so multi-codepoint emoji sequences in notifications render intact.
         '\u{061C}'
-            | '\u{200B}'..='\u{200C}'
-            | '\u{200E}'..='\u{200F}'
+            | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'
             | '\u{2066}'..='\u{2069}'

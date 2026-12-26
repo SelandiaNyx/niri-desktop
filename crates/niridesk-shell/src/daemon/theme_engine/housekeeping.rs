@@ -16,7 +16,7 @@ use std::time::Duration;
 use gtk4::prelude::WidgetExt;
 use niridesk_design::{EyeCareMode, ResolvedTheme, generate_shell_gtk4_css};
 
-use super::super::ShellCoordinator;
+use super::super::{ShellCoordinator, push_css_error, remove_source_if_live};
 use super::super::reclaim_budget::{
     cancel_and_flush_allocator_trim, schedule_coalesced_allocator_trim, trim_allocator_memory,
 };
@@ -61,12 +61,14 @@ impl ShellCoordinator {
             let errs_clone = Rc::clone(&self.css_errors);
             let pid = resolved.preset_id.clone();
             prov.connect_parsing_error(move |_, section, err| {
-                errs_clone.borrow_mut().push(format!(
-                    "CSS parse error in {pid} (dark={dark}, eye={target_eye_care:?}, reduced={rm}) lines {}..{}: {}",
-                    section.start_location().lines() + 1,
-                    section.end_location().lines() + 1,
-                    err
-                ));
+                push_css_error(&errs_clone, || {
+                    format!(
+                        "CSS parse error in {pid} (dark={dark}, eye={target_eye_care:?}, reduced={rm}) lines {}..{}: {}",
+                        section.start_location().lines() + 1,
+                        section.end_location().lines() + 1,
+                        err
+                    )
+                });
             });
             prov.load_from_string(&generate_shell_gtk4_css(resolved));
             self.css_cache.insert(cache_key.clone(), prov.clone());
@@ -184,10 +186,8 @@ pub(in crate::daemon) fn schedule_deferred_theme_housekeeping(
     rc_coord: &Rc<RefCell<ShellCoordinator>>,
 ) {
     super::super::stage_rail_bridge::schedule_or_cancel_eco_idle_trim(rc_coord);
-    let prev = rc_coord.borrow_mut().css_apply_timer.take();
-    if let Some(prev) = prev {
-        prev.remove();
-    }
+    let mut prev = rc_coord.borrow_mut().css_apply_timer.take();
+    let _ = remove_source_if_live(&mut prev);
     if !rc_coord.borrow().has_pending_theme_housekeeping() {
         return;
     }

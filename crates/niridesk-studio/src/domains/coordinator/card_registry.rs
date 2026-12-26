@@ -107,6 +107,7 @@ impl DomainCoordinator {
                 card.upcast_ref::<gtk4::Widget>().downgrade(),
             ),
         );
+        self.subtab_routes.borrow_mut().remove(card_id);
         if let Some(tab) = self.building_tab.get() {
             self.card_owners.borrow_mut().insert(card_id, tab);
         }
@@ -319,8 +320,9 @@ impl DomainCoordinator {
                     active.remove(&key_for_cb);
                 }
             }
-            if coord_gen_ref.get() == expected_coord_gen
-                && seq_map.borrow().get(&key_for_cb).copied() == Some(next_seq)
+            let is_current = coord_gen_ref.get() == expected_coord_gen
+                && seq_map.borrow().get(&key_for_cb).copied() == Some(next_seq);
+            if is_current
                 && let Some(target) = flash_weak.upgrade()
             {
                 target.remove_css_class("jump-flash");

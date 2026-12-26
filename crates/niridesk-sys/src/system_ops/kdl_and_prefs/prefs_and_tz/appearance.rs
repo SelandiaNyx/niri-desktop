@@ -7,7 +7,7 @@
 //!   (`niridesk-design`), or Niri theme KDL rendering.
 //! - **Safety invariants**: Reads via `fs_safe::read_bytes_bounded_strict` (256 KiB cap,
 //!   `O_NOFOLLOW`), rejects non-finite floats before clamping to safe ranges, preserves unknown
-//!   keys via `#[serde(flatten)]`, and persists via `atomic_write_file`.
+//!   keys via `#[serde(flatten)]`, and persists via `fs_safe::atomic_write_bytes_strict(..., true)`.
 
 use std::path::{Path, PathBuf};
 
@@ -17,7 +17,7 @@ use serde_json::{Map, Value};
 
 use super::super::kdl_helpers::strip_control_and_bidi;
 use crate::db::state_root_dir;
-use crate::system_ops::{SystemOpsError, atomic_write_file, default_true_val};
+use crate::system_ops::{SystemOpsError, default_true_val};
 
 /// Structured reader/writer for `~/.local/state/niridesk/appearance.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -233,7 +233,7 @@ impl AppearanceConfigFile {
         };
         let mut bytes = serde_json::to_vec_pretty(&clamped)?;
         bytes.push(b'\n');
-        atomic_write_file(path, &bytes, 0o644)?;
+        crate::fs_safe::atomic_write_bytes_strict(path, &bytes, 0o644, true)?;
         Ok(())
     }
 }

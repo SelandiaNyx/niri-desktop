@@ -112,7 +112,8 @@ pub(super) fn wire_tier2_actions(
                             UiLocale::EnUs => format!("Failed adding input method: {err}"),
                         }),
                     }
-                    if let Some(ref rf) = *slot_done.borrow() {
+                    let rf = slot_done.borrow().clone();
+                    if let Some(rf) = rf {
                         rf();
                     }
                 },
@@ -171,7 +172,8 @@ pub(super) fn wire_tier2_actions(
                             UiLocale::EnUs => format!("Failed saving core config: {err}"),
                         }),
                     }
-                    if let Some(ref rf) = *slot_done.borrow() {
+                    let rf = slot_done.borrow().clone();
+                    if let Some(rf) = rf {
                         rf();
                     }
                 },
@@ -272,7 +274,8 @@ pub(super) fn wire_tier2_actions(
                             UiLocale::EnUs => format!("Failed saving panel style: {err}"),
                         }),
                     }
-                    if let Some(ref rf) = *slot_done.borrow() {
+                    let rf = slot_done.borrow().clone();
+                    if let Some(rf) = rf {
                         rf();
                     }
                 },
@@ -331,7 +334,8 @@ pub(super) fn wire_tier2_actions(
                             UiLocale::EnUs => format!("Failed saving Pinyin options: {err}"),
                         }),
                     }
-                    if let Some(ref rf) = *slot_done.borrow() {
+                    let rf = slot_done.borrow().clone();
+                    if let Some(rf) = rf {
                         rf();
                     }
                 },
@@ -389,7 +393,8 @@ pub(super) fn wire_tier2_actions(
                             UiLocale::EnUs => format!("Failed updating Wayland IME flags: {err}"),
                         }),
                     }
-                    if let Some(ref rf) = *slot_done.borrow() {
+                    let rf = slot_done.borrow().clone();
+                    if let Some(rf) = rf {
                         rf();
                     }
                 },

@@ -18,6 +18,10 @@ mod save_handler;
 #[cfg(test)]
 mod tests;
 
+pub(super) use self::sanitize::{
+    KEYBIND_ERROR_MAX_CHARS, format_save_warnings_message, sanitize_keybind_display_text,
+};
+
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;

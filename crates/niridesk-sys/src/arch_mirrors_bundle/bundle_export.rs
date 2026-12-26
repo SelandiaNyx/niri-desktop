@@ -16,9 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{sha256_hex, state_root_dir};
 use crate::niri::default_niri_config_path;
-use crate::system_ops::{
-    SystemOpsError, atomic_write_file, create_unique_stage_dir, current_unix_ms,
-};
+use crate::system_ops::{SystemOpsError, create_unique_stage_dir, current_unix_ms};
 use super::user_env_dropin::default_xdg_config_dir;
 use super::{
     BUNDLE_FORMAT_VERSION, BUNDLE_MANIFEST_FILENAME, MAX_BUNDLE_SINGLE_FILE_BYTES,
@@ -343,7 +341,7 @@ pub async fn export_portable_bundle_from(
                     break;
                 }
                 let staged_dst = stage.0.join(archive_rel);
-                atomic_write_file(&staged_dst, &bytes, 0o600)?;
+                crate::fs_safe::atomic_write_bytes_strict(&staged_dst, &bytes, 0o600, true)?;
 
                 file_metas.push(PortableBundleFileMeta {
                     archive_path: archive_rel.to_string(),
@@ -368,7 +366,12 @@ pub async fn export_portable_bundle_from(
                 excluded_note: "Excluded machine-specific monitor.kdl, display-settings.kdl, render-guard.kdl, local.kdl, 60-niridesk-proxy.conf, shell.db/AI secrets, and /etc host files.".into(),
             };
             let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
-            atomic_write_file(&stage.0.join(BUNDLE_MANIFEST_FILENAME), &manifest_bytes, 0o600)?;
+            crate::fs_safe::atomic_write_bytes_strict(
+                &stage.0.join(BUNDLE_MANIFEST_FILENAME),
+                &manifest_bytes,
+                0o600,
+                true,
+            )?;
             archive_rel_args.insert(0, BUNDLE_MANIFEST_FILENAME.to_string());
 
             let parent = dest_owned

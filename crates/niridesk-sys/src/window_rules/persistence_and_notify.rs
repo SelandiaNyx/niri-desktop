@@ -168,6 +168,9 @@ pub async fn save_custom_window_rules_validated(
 
     let final_target = niri_dir.join(CUSTOM_WINDOW_RULES_REL_PATH);
     tokio::task::spawn_blocking(move || -> Result<(), SystemOpsError> {
+        // Intentionally uses `reject_symlink_target = false` via `atomic_write_file` to remain
+        // compatible with Stow/chezmoi dotfile symlinks (consistent with the bounded reads above;
+        // the temporary staging copy above already enforces `reject_symlink_target = true`).
         atomic_write_file(&final_target, final_content.as_bytes(), mode)?;
         Ok(())
     })

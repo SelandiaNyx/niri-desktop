@@ -181,9 +181,9 @@ fn wire_delete_button(
                     },
                     move |res| match res {
                         Ok(()) => {
-                            if let Some(trig_rc) = trig_done.upgrade()
-                                && let Some(ref f) = *trig_rc.borrow()
-                            {
+                            // Clone callback and drop `RefCell` borrow before invoking.
+                            let f = trig_done.upgrade().and_then(|rc| rc.borrow().clone());
+                            if let Some(f) = f {
                                 f(false);
                             }
                             coord_done.toast(tr(

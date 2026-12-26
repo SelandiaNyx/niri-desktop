@@ -11,7 +11,7 @@
 //! - **Explicitly does NOT own**: GPU driver discovery (`niridesk_sys::hardware`) or per-app
 //!   launch recipes (`device_tree/launch_profiles.rs`).
 //! - **Safety invariant**: All config reads go through `fs_safe::read_string_bounded_strict`
-//!   with symlink rejection and a 256 KiB cap; all writes are atomic via `atomic_write_file`.
+//!   with symlink rejection and a 256 KiB cap; all writes are atomic via `fs_safe::atomic_write_bytes_strict`.
 
 mod io;
 mod parse;

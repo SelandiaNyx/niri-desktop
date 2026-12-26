@@ -101,8 +101,10 @@ pub(crate) fn atomic_write_file(
     bytes: &[u8],
     mode: u32,
 ) -> std::io::Result<()> {
-    // Delegate to `fs_safe::atomic_write_bytes_strict` for `O_NOFOLLOW`, `create_new(true)`,
-    // explicit `fchmod`, file+dir `sync_all()`, and no symlink overwrite on managed files.
+    // Delegate to `fs_safe::atomic_write_bytes_strict` with `reject_symlink_target = false`
+    // intentionally ONLY for dotfile-symlink-compatible user configs (e.g., Stow/chezmoi).
+    // NiriDesk-owned state, snapshots, staging, and drop-ins MUST call
+    // `crate::fs_safe::atomic_write_bytes_strict(target, bytes, mode, true)` directly.
     crate::fs_safe::atomic_write_bytes_strict(target, bytes, mode, false)
 }
 

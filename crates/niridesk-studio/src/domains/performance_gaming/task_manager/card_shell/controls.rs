@@ -100,6 +100,8 @@ pub(super) fn wire_controls(
             });
             if let Ok(mut slot) = timer_slot.try_borrow_mut() {
                 *slot = Some(source_id);
+            } else {
+                source_id.remove();
             }
         });
     }

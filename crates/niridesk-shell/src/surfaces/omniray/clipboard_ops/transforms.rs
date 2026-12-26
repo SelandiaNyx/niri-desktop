@@ -10,6 +10,7 @@
 
 use std::process::{Command, Stdio};
 
+use super::super::sanitize::is_bidi_format_char;
 use super::extract_safe_http_url;
 use super::ocr_runner::find_executable_in_path;
 
@@ -34,6 +35,9 @@ pub(crate) fn transform_to_plain_text(raw: &str) -> String {
     let mut out = String::with_capacity(decoded.len().min(4096));
     let mut pending_space = false;
     for ch in decoded.chars() {
+        if is_bidi_format_char(ch) {
+            continue;
+        }
         if ch.is_whitespace() || ch == '\u{00a0}' {
             if !out.is_empty() {
                 pending_space = true;

@@ -20,6 +20,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use super::super::super::power_modes::{
     FileSearchResult, UserProcessEntry, format_rss_human, open_path_detached,
 };
+use super::super::super::sanitize::sanitize_single_line;
 use super::super::listbox_and_icons::{OmniPreviewCtx, action_footer};
 use crate::state::{UiEvent, format_bytes_human};
 
@@ -30,24 +31,26 @@ pub(super) fn format_file_info_text(
     rel_display: &str,
     locale: UiLocale,
 ) -> String {
+    let rel_clean = sanitize_single_line(rel_display);
+    let size_usize = usize::try_from(size_bytes).unwrap_or(usize::MAX);
     match locale {
         UiLocale::ZhCn => {
             if is_dir {
-                format!("类型：目录\n相对路径：{rel_display}")
+                format!("类型：目录\n相对路径：{rel_clean}")
             } else {
                 format!(
-                    "类型：文件\n大小：{}\n相对路径：{rel_display}",
-                    format_bytes_human(size_bytes as usize),
+                    "类型：文件\n大小：{}\n相对路径：{rel_clean}",
+                    format_bytes_human(size_usize),
                 )
             }
         }
         UiLocale::EnUs => {
             if is_dir {
-                format!("Type: Directory\nPath: ~/{rel_display}")
+                format!("Type: Directory\nPath: ~/{rel_clean}")
             } else {
                 format!(
-                    "Type: File\nSize: {}\nPath: ~/{rel_display}",
-                    format_bytes_human(size_bytes as usize),
+                    "Type: File\nSize: {}\nPath: ~/{rel_clean}",
+                    format_bytes_human(size_usize),
                 )
             }
         }
@@ -83,7 +86,8 @@ pub(super) fn render_file_preview(
     locale: UiLocale,
     tx: &UnboundedSender<UiEvent>,
 ) {
-    let title = gtk4::Label::new(Some(&file.name));
+    let clean_name = sanitize_single_line(&file.name);
+    let title = gtk4::Label::new(Some(&clean_name));
     title.add_css_class("nd-headline");
     title.add_css_class("nd-user-content");
     title.set_halign(gtk4::Align::Start);
@@ -120,8 +124,8 @@ pub(super) fn render_file_preview(
     ));
     let path_str = file.path.to_string_lossy().into_owned();
     let toast_lbl = match locale {
-        UiLocale::ZhCn => format!("已复制路径 {}", file.name),
-        UiLocale::EnUs => format!("Copied path {}", file.name),
+        UiLocale::ZhCn => format!("已复制路径 {clean_name}"),
+        UiLocale::EnUs => format!("Copied path {clean_name}"),
     };
     let tx_cp = tx.clone();
     copy_btn.connect_clicked(move |_| {

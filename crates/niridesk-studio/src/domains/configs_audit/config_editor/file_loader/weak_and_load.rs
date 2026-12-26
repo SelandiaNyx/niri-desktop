@@ -12,8 +12,9 @@ use niridesk_ipc::UiLocale;
 
 use super::super::editor_ui::EditorUi;
 use super::super::helpers::{
-    can_edit_editor_buffer, can_save_editor_buffer, can_undo_editor_buffer,
-    can_validate_editor_buffer, format_backup_count_badge, should_apply_async_editor_result,
+    EDITOR_ERROR_MAX_CHARS, can_edit_editor_buffer, can_save_editor_buffer, can_undo_editor_buffer,
+    can_validate_editor_buffer, format_backup_count_badge, sanitize_editor_display_text,
+    should_apply_async_editor_result,
 };
 use crate::domains::{BadgeKind, DomainCoordinator, set_badge_state};
 use crate::runtime::StudioRuntime;
@@ -432,12 +433,13 @@ pub(super) fn build_load_selected_entry(
                         df_buf_done.set_text(&err_msg);
                         df_sc_done.set_visible(true);
                         status_done.add_css_class("error");
+                        let safe_err = sanitize_editor_display_text(&err_msg, EDITOR_ERROR_MAX_CHARS);
                         status_done.set_text(&match loc {
                             UiLocale::ZhCn => format!(
-                                "读取配置文件失败，已锁定编辑与保存以防空内容覆盖原文件：{err_msg}"
+                                "读取配置文件失败，已锁定编辑与保存以防空内容覆盖原文件：{safe_err}"
                             ),
                             UiLocale::EnUs => format!(
-                                "Failed reading configuration file; editing and saving are locked to prevent overwriting with empty content: {err_msg}"
+                                "Failed reading configuration file; editing and saving are locked to prevent overwriting with empty content: {safe_err}"
                             ),
                         });
                     }

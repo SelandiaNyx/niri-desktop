@@ -51,7 +51,7 @@ pub(super) fn build_power_timers_card(
         let rt = runtime.clone();
         let coord_c = coord.clone();
         let p_ref = Rc::clone(&power_state);
-        let badge = pwr_badge;
+        let badge_w = pwr_badge.downgrade();
         Rc::new(move || {
             if rt.read_only_mode {
                 return;
@@ -59,8 +59,10 @@ pub(super) fn build_power_timers_card(
             let snap = *p_ref.borrow();
             let lock = Arc::clone(&rt.perf_write_lock);
             let sock = rt.socket_path.clone();
-            set_badge_state(&badge, BadgeKind::Neutral, tr(loc, "保存中…", "Saving..."));
-            let badge_done = badge.clone();
+            if let Some(badge) = badge_w.upgrade() {
+                set_badge_state(&badge, BadgeKind::Neutral, tr(loc, "保存中…", "Saving..."));
+            }
+            let badge_done = badge_w.clone();
             let coord_done = coord_c.clone();
             coord_c.spawn_scoped(
                 &rt,
@@ -82,16 +84,20 @@ pub(super) fn build_power_timers_card(
                 },
                 move |res| match res {
                     Ok(None) => {
-                        set_badge_state(&badge_done, BadgeKind::Ok, tr(loc, "已保存", "Saved"));
-                        badge_done.set_tooltip_text(Some("power.json"));
+                        if let Some(b) = badge_done.upgrade() {
+                            set_badge_state(&b, BadgeKind::Ok, tr(loc, "已保存", "Saved"));
+                            b.set_tooltip_text(Some("power.json"));
+                        }
                     }
                     Ok(Some(err)) => {
-                        set_badge_state(
-                            &badge_done,
-                            BadgeKind::Warn,
-                            tr(loc, "已保存（待重载）", "Saved (Reload Pending)"),
-                        );
-                        badge_done.set_tooltip_text(Some(&err));
+                        if let Some(b) = badge_done.upgrade() {
+                            set_badge_state(
+                                &b,
+                                BadgeKind::Warn,
+                                tr(loc, "已保存（待重载）", "Saved (Reload Pending)"),
+                            );
+                            b.set_tooltip_text(Some(&err));
+                        }
                         coord_done.toast(&match loc {
                             UiLocale::ZhCn => {
                                 format!("电源策略已写入，但通知桌面守护重载失败：{err}")
@@ -102,12 +108,14 @@ pub(super) fn build_power_timers_card(
                         });
                     }
                     Err(err) => {
-                        set_badge_state(
-                            &badge_done,
-                            BadgeKind::Err,
-                            tr(loc, "保存失败", "Save Failed"),
-                        );
-                        badge_done.set_tooltip_text(Some(&err));
+                        if let Some(b) = badge_done.upgrade() {
+                            set_badge_state(
+                                &b,
+                                BadgeKind::Err,
+                                tr(loc, "保存失败", "Save Failed"),
+                            );
+                            b.set_tooltip_text(Some(&err));
+                        }
                         coord_done.toast(&match loc {
                             UiLocale::ZhCn => format!("保存空闲电源策略失败：{err}"),
                             UiLocale::EnUs => format!("Failed saving idle power policy: {err}"),
@@ -207,32 +215,41 @@ fn build_timer_pill_row(
         .homogeneous(false)
         .hexpand(true)
         .build();
-    let btns: Rc<RefCell<Vec<(u32, gtk4::Button)>>> = Rc::new(RefCell::new(Vec::new()));
-    for &(mins, zh_t, en_t) in options {
-        let b = make_pill_button(tr(locale, zh_t, en_t), mins == current_val);
-        if read_only_mode {
-            b.set_sensitive(false);
-            b.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
-        }
-        pills_flow.insert(&b, -1);
-        if let Some(child) = pills_flow.last_child() {
-            child.set_focusable(false);
-        }
-        btns.borrow_mut().push((mins, b));
-    }
-    row.append(&pills_flow);
-
-    let cb = Rc::new(on_select);
-    for (mins, btn) in btns.borrow().iter() {
-        let target = *mins;
-        let all_b = Rc::clone(&btns);
-        let cb_c = Rc::clone(&cb);
-        btn.connect_clicked(move |_| {
-            for (m, b) in all_b.borrow().iter() {
-                set_pill_active(b, *m == target);
+    // Store weak button refs so click closures never form N-way strong GTK self-cycles.
+    let btns: Rc<Vec<(u32, glib::WeakRef<gtk4::Button>)>> = {
+        let mut raw = Vec::with_capacity(options.len());
+        let mut weak = Vec::with_capacity(options.len());
+        for &(mins, zh_t, en_t) in options {
+            let b = make_pill_button(tr(locale, zh_t, en_t), mins == current_val);
+            if read_only_mode {
+                b.set_sensitive(false);
+                b.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
             }
-            cb_c(target);
-        });
-    }
+            pills_flow.insert(&b, -1);
+            if let Some(child) = pills_flow.last_child() {
+                child.set_focusable(false);
+            }
+            weak.push((mins, b.downgrade()));
+            raw.push((mins, b));
+        }
+        let weak_rc = Rc::new(weak);
+        let cb = Rc::new(on_select);
+        for (mins, btn) in raw {
+            let target = mins;
+            let all_b = Rc::clone(&weak_rc);
+            let cb_c = Rc::clone(&cb);
+            btn.connect_clicked(move |_| {
+                for (m, b_weak) in all_b.iter() {
+                    if let Some(b) = b_weak.upgrade() {
+                        set_pill_active(&b, *m == target);
+                    }
+                }
+                cb_c(target);
+            });
+        }
+        weak_rc
+    };
+    let _ = btns;
+    row.append(&pills_flow);
     row
 }

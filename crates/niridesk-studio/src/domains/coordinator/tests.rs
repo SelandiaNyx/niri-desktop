@@ -41,6 +41,10 @@ fn scroll_math_handles_oversized_pill_and_zero_viewport() {
     assert_eq!(compute_centered_pill_x(120.0, 450.0, 900.0, 400.0), 120.0);
     assert_eq!(compute_centered_pill_x(700.0, 450.0, 900.0, 400.0), 500.0);
     assert_eq!(compute_centered_pill_x(100.0, 80.0, 500.0, 0.0), 0.0);
+    assert_eq!(compute_settled_scroll_y(f64::NAN, 800.0, 400.0), 0.0);
+    assert_eq!(compute_settled_scroll_y(100.0, f64::MAX, -f64::MAX), 0.0);
+    assert_eq!(compute_centered_pill_x(100.0, f64::NAN, 900.0, 400.0), 0.0);
+    assert_eq!(compute_centered_pill_x(100.0, 80.0, f64::MAX, -f64::MAX), 0.0);
 }
 
 #[test]
@@ -78,6 +82,17 @@ fn coordinator_weak_cards_reentrant_theme_listener_and_source_cleanup() {
     coord.prune_tab(StudioTab::Appearance);
     assert!(!coord.has_card("live-card"));
     assert!(coord.flash_sources.borrow().is_empty());
+
+    // Re-registering a card without a sub-tab route clears any prior stale route.
+    let sw_hit = Rc::new(Cell::new(0_u32));
+    let sw_hit_c = Rc::clone(&sw_hit);
+    let sw_fn: super::SubtabSwitchFn = Rc::new(move |_| sw_hit_c.set(sw_hit_c.get() + 1));
+    coord.register_card_in_subtab("live-card", &sw_fn, "tab-a", &scroller, &live_card);
+    coord.reveal_card_subtab_silent("live-card");
+    assert_eq!(sw_hit.get(), 1);
+    coord.register_card("live-card", &scroller, &live_card);
+    coord.reveal_card_subtab_silent("live-card");
+    assert_eq!(sw_hit.get(), 1);
 
     // Re-entrant theme listener may register a new listener and clear without RefCell panic.
     let inner_fired = Rc::new(Cell::new(0_u32));

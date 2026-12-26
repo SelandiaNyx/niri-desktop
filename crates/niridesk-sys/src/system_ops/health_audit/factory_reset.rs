@@ -70,7 +70,7 @@ pub async fn restore_factory_defaults_transactional(
             ];
 
             // 1. Capture pre-reset snapshot & in-memory rollback buffers with original modes
-            let mut previous_contents: Vec<(PathBuf, u32, Option<Vec<u8>>)> = Vec::new();
+            let mut previous_contents: Vec<(PathBuf, u32, bool, Option<Vec<u8>>)> = Vec::new();
             for (name, path, fallback_mode, reject_symlink) in &managed_targets {
                 match crate::fs_safe::read_bytes_bounded_strict(
                     path,
@@ -81,11 +81,21 @@ pub async fn restore_factory_defaults_transactional(
                         let existing_mode = fs::symlink_metadata(path)
                             .map(|m| m.permissions().mode() & 0o777)
                             .unwrap_or(*fallback_mode);
-                        atomic_write_file(&snap_dir_clone.join(name), &bytes, 0o600)?;
-                        previous_contents.push(((*path).clone(), existing_mode, Some(bytes)));
+                        crate::fs_safe::atomic_write_bytes_strict(
+                            &snap_dir_clone.join(name),
+                            &bytes,
+                            0o600,
+                            true,
+                        )?;
+                        previous_contents.push((
+                            (*path).clone(),
+                            existing_mode,
+                            *reject_symlink,
+                            Some(bytes),
+                        ));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        previous_contents.push(((*path).clone(), *fallback_mode, None));
+                        previous_contents.push(((*path).clone(), *fallback_mode, *reject_symlink, None));
                     }
                     Err(e) => return Err(e.into()),
                 }
@@ -97,10 +107,11 @@ pub async fn restore_factory_defaults_transactional(
                 "reason": "before-factory-defaults",
                 "sha256": sha256_hex(ts_ms.to_string().as_bytes()),
             });
-            atomic_write_file(
+            crate::fs_safe::atomic_write_bytes_strict(
                 &snap_dir_clone.join("manifest.json"),
                 &serde_json::to_vec_pretty(&manifest)?,
                 0o600,
+                true,
             )?;
 
             // 2. Record preserved monitor, custom keybind & hardware render guard files (untouched!)
@@ -150,18 +161,41 @@ pub async fn restore_factory_defaults_transactional(
 
             // Roll back any already-written targets if a subsequent default write fails midway.
             let write_res: Result<(), SystemOpsError> = (|| {
+                // Intentionally uses `reject_symlink_target = false` via `atomic_write_file` for
+                // `desktop-settings.kdl` to match `managed_targets` (Stow/chezmoi dotfile-symlink
+                // compatibility). NiriDesk-owned JSON state files below strictly reject symlinks.
                 atomic_write_file(&desktop_kdl_path, default_desktop_kdl.as_bytes(), 0o644)?;
                 default_appearance.save_to(&appearance_path)?;
-                atomic_write_file(&perf_path, &serde_json::to_vec_pretty(&default_perf)?, 0o600)?;
-                atomic_write_file(&power_path, &serde_json::to_vec_pretty(&default_power)?, 0o600)?;
-                atomic_write_file(&night_path, &serde_json::to_vec_pretty(&default_night)?, 0o600)?;
+                crate::fs_safe::atomic_write_bytes_strict(
+                    &perf_path,
+                    &serde_json::to_vec_pretty(&default_perf)?,
+                    0o600,
+                    true,
+                )?;
+                crate::fs_safe::atomic_write_bytes_strict(
+                    &power_path,
+                    &serde_json::to_vec_pretty(&default_power)?,
+                    0o600,
+                    true,
+                )?;
+                crate::fs_safe::atomic_write_bytes_strict(
+                    &night_path,
+                    &serde_json::to_vec_pretty(&default_night)?,
+                    0o600,
+                    true,
+                )?;
                 Ok(())
             })();
             if let Err(err) = write_res {
-                for (path, orig_mode, prev) in previous_contents {
+                for (path, orig_mode, reject_symlink, prev) in previous_contents {
                     match prev {
                         Some(bytes) => {
-                            let _ = atomic_write_file(&path, &bytes, orig_mode);
+                            let _ = crate::fs_safe::atomic_write_bytes_strict(
+                                &path,
+                                &bytes,
+                                orig_mode,
+                                reject_symlink,
+                            );
                         }
                         None => {
                             let _ = fs::remove_file(&path);
@@ -195,10 +229,15 @@ pub async fn restore_factory_defaults_transactional(
     if let Err(err) = validation_res {
         // Atomic rollback of all touched files with their original permissions!
         let _ = tokio::task::spawn_blocking(move || {
-            for (path, orig_mode, prev) in previous_contents {
+            for (path, orig_mode, reject_symlink, prev) in previous_contents {
                 match prev {
                     Some(bytes) => {
-                        let _ = atomic_write_file(&path, &bytes, orig_mode);
+                        let _ = crate::fs_safe::atomic_write_bytes_strict(
+                            &path,
+                            &bytes,
+                            orig_mode,
+                            reject_symlink,
+                        );
                     }
                     None => {
                         let _ = fs::remove_file(&path);

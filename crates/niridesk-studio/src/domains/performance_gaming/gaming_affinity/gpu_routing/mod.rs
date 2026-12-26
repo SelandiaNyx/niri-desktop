@@ -284,24 +284,41 @@ pub fn build_gpu_routing_card(
         let reb_weak = Rc::downgrade(&rebuild_gpu_routing);
         let timer_slot = Rc::clone(&search_debounce);
         route_search.connect_search_changed(move |_| {
-            if let Some(id) = timer_slot.borrow_mut().take() {
+            let pending = timer_slot.try_borrow_mut().ok().and_then(|mut s| s.take());
+            if let Some(id) = pending {
                 id.remove();
             }
             let reb_cb = reb_weak.clone();
             let slot_cb = Rc::clone(&timer_slot);
             let source_id = glib::timeout_add_local_once(Duration::from_millis(120), move || {
-                *slot_cb.borrow_mut() = None;
+                if let Ok(mut s) = slot_cb.try_borrow_mut() {
+                    *s = None;
+                }
                 if let Some(reb) = reb_cb.upgrade() {
                     reb();
                 }
             });
-            *timer_slot.borrow_mut() = Some(source_id);
+            if let Ok(mut s) = timer_slot.try_borrow_mut() {
+                *s = Some(source_id);
+            } else {
+                source_id.remove();
+            }
+        });
+    }
+    {
+        let timer_unmap = Rc::clone(&search_debounce);
+        route_card.connect_unmap(move |_| {
+            let pending = timer_unmap.try_borrow_mut().ok().and_then(|mut s| s.take());
+            if let Some(id) = pending {
+                id.remove();
+            }
         });
     }
     {
         let timer_destroy = search_debounce;
         route_card.connect_destroy(move |_| {
-            if let Some(id) = timer_destroy.borrow_mut().take() {
+            let pending = timer_destroy.try_borrow_mut().ok().and_then(|mut s| s.take());
+            if let Some(id) = pending {
                 id.remove();
             }
         });

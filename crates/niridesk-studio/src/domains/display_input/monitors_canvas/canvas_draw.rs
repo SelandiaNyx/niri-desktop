@@ -9,7 +9,11 @@ pub(super) fn snap_drag_coordinate(start: i32, delta_px: f64, scale_f: f64) -> i
     if !delta_px.is_finite() || !scale_f.is_finite() || scale_f <= 0.0001 {
         return start;
     }
-    (((f64::from(start) + delta_px / scale_f) / 4.0).round() as i32) * 4
+    let q = (f64::from(start) + delta_px / scale_f) / 4.0;
+    let clamped = q
+        .round()
+        .clamp(f64::from(i32::MIN / 4), f64::from(i32::MAX / 4)) as i32;
+    clamped.saturating_mul(4)
 }
 
 pub(super) fn draw_monitors_canvas(
@@ -20,6 +24,9 @@ pub(super) fn draw_monitors_canvas(
     selected_idx: usize,
     theme: &niridesk_design::ResolvedTheme,
 ) -> (f64, f64, f64) {
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return (0.05, 40.0, 20.0);
+    }
     let r = &theme.roles;
     let dark = theme.mode.is_dark();
 
@@ -61,12 +68,12 @@ pub(super) fn draw_monitors_canvas(
         let (lw, lh) = m.logical_size();
         min_x = min_x.min(m.pos_x);
         min_y = min_y.min(m.pos_y);
-        max_x = max_x.max(m.pos_x + lw as i32);
-        max_y = max_y.max(m.pos_y + lh as i32);
+        max_x = max_x.max(m.pos_x.saturating_add(i32::try_from(lw).unwrap_or(i32::MAX)));
+        max_y = max_y.max(m.pos_y.saturating_add(i32::try_from(lh).unwrap_or(i32::MAX)));
     }
 
-    let span_w = f64::from((max_x - min_x).max(1280));
-    let span_h = f64::from((max_y - min_y).max(720));
+    let span_w = f64::from(max_x.saturating_sub(min_x).max(1280));
+    let span_h = f64::from(max_y.saturating_sub(min_y).max(720));
     let scale_f = ((w - 80.0) / span_w)
         .min((h - 30.0) / span_h)
         .clamp(0.02, 0.16);

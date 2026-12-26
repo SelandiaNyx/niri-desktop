@@ -169,12 +169,12 @@ check_rail_island_layer_rule_parity() {
     fi
 }
 
-# Ensures packages.txt `# bootstrap <suite> <pkg>` manifests stay aligned with bootstrap.sh fallbacks.
+# Ensures packages.txt `# bootstrap <suite> <pkg>` manifests stay aligned with bootstrap-render.sh fallbacks.
 check_packages_bootstrap_parity() {
     local manifest="${root}/packages.txt"
     local boot="${root}/tools/lib/bootstrap-render.sh"
     [[ -f "${manifest}" && -f "${boot}" ]] || {
-        step_fail "Missing packages.txt or bootstrap.sh for suite parity check"
+        step_fail "Missing packages.txt or tools/lib/bootstrap-render.sh for suite parity check"
         return 0
     }
 

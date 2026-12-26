@@ -243,3 +243,16 @@ fn validates_image_data_dimensions_with_checked_math_and_checks_hint_limits() {
     );
     const { assert!(MAX_IMAGE_DATA_BYTES >= 20) };
 }
+
+#[test]
+fn canonical_17_bidi_chars_are_stripped_and_rejected_in_wire_keys() {
+    let all_17 = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    let input = format!("safe{all_17}text&#x200d;");
+    assert_eq!(sanitize_notification_text(&input, 64), "safetext");
+    assert_eq!(sanitize_single_line_text(&input, 64), "safetext&#x200d;");
+    for ch in all_17.chars() {
+        let key = format!("k{ch}v");
+        let parsed = parse_dbus_actions(&[key, "Open".to_string()]);
+        assert!(parsed.is_empty(), "wire key containing U+{:04X} must be rejected", ch as u32);
+    }
+}

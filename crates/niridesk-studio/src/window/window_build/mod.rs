@@ -17,6 +17,7 @@ mod chrome;
 mod history_nav;
 mod navigation;
 mod sanitize;
+pub(in crate::window) use sanitize::sanitize_niri_version_input;
 
 #[cfg(test)]
 mod tests;

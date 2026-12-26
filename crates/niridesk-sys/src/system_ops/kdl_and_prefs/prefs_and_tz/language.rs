@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::timezone::is_valid_iana_timezone;
 use crate::db::state_root_dir;
-use crate::system_ops::{SystemOpsError, atomic_write_file, default_true_val};
+use crate::system_ops::{SystemOpsError, default_true_val};
 
 /// Structured reader/writer for `~/.local/state/niridesk/language.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,7 +102,7 @@ impl LanguageConfigFile {
         };
         let mut bytes = serde_json::to_vec_pretty(&clean)?;
         bytes.push(b'\n');
-        atomic_write_file(path, &bytes, 0o600)?;
+        crate::fs_safe::atomic_write_bytes_strict(path, &bytes, 0o600, true)?;
         Ok(())
     }
 }

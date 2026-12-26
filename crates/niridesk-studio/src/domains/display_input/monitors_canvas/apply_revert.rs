@@ -39,7 +39,7 @@ const fn is_bidi_or_invisible_format(ch: char) -> bool {
 /// Sanitize untrusted external error strings before logging or returning them to UI toasts/labels:
 /// collapse whitespace (incl. `\r`, `\n`, `\t`, `\u{0085}`) before filtering `is_control()`, strip
 /// the canonical 17 Bidi/zero-width/BOM characters, trim edges, and bound scalar length with `'…'`.
-pub(super) fn sanitize_error_text(raw: &str, max_chars: usize) -> String {
+pub(in crate::domains::display_input) fn sanitize_error_text(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }

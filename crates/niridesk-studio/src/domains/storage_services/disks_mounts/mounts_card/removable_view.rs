@@ -201,8 +201,7 @@ pub(super) fn populate_removable_section(
                             coord_done.toast(&msg);
                         }
                         if should_refresh
-                            && let Some(slot) = slot_done.upgrade()
-                            && let Some(ref f) = *slot.borrow()
+                            && let Some(f) = slot_done.upgrade().and_then(|s| s.borrow().clone())
                         {
                             f();
                         }

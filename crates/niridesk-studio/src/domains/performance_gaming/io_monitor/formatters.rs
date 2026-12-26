@@ -38,7 +38,7 @@ pub fn format_iops_compact(iops: f64) -> String {
     if !iops.is_finite() || iops <= 0.0 {
         return "0 IOPS".to_string();
     }
-    format!("{} IOPS", iops.round() as u64)
+    format!("{} IOPS", iops.round().min(u64::MAX as f64) as u64)
 }
 
 /// Format aggregate network RX/TX summary copy strictly in `loc`.
@@ -76,9 +76,22 @@ pub fn format_nic_kind_label(kind: NetInterfaceKind, loc: UiLocale) -> &'static 
 
 /// Format one live network interface stat badge strictly in `loc`.
 pub fn format_nic_metrics(nic: &NetInterfaceIoRate, loc: UiLocale) -> String {
-    let pkts = (nic.rx_packets_per_sec + nic.tx_packets_per_sec)
-        .max(0.0)
-        .round() as u64;
+    let rx_pkts = if nic.rx_packets_per_sec.is_finite() {
+        nic.rx_packets_per_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let tx_pkts = if nic.tx_packets_per_sec.is_finite() {
+        nic.tx_packets_per_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let total_pkts = rx_pkts + tx_pkts;
+    let pkts = if total_pkts.is_finite() {
+        total_pkts.round().min(u64::MAX as f64) as u64
+    } else {
+        0
+    };
     if !nic.is_up && nic.rx_bytes_per_sec <= 0.0 && nic.tx_bytes_per_sec <= 0.0 {
         return tr(loc, "未连接", "Down").to_string();
     }

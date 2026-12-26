@@ -24,9 +24,9 @@ use crate::domains::DomainCoordinator;
 use crate::runtime::StudioRuntime;
 
 fn invoke_rebuild(slot_weak: &Weak<RefCell<Option<RebuildFn>>>) {
-    if let Some(slot) = slot_weak.upgrade()
-        && let Some(ref cb) = *slot.borrow()
-    {
+    // Clone callback and drop `RefCell` borrow before invoking so re-entrant teardown never panics.
+    let cb = slot_weak.upgrade().and_then(|slot| slot.borrow().clone());
+    if let Some(cb) = cb {
         cb();
     }
 }

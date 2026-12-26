@@ -395,10 +395,12 @@ fn build_push_prefs_to_widgets(
         if let Some(pos) = items_ref.borrow().iter().position(|f| f == &p.font_family) {
             dd_w.set_selected(pos as u32);
         }
-        sz_w.set_value(f64::from(p.font_size_pt));
+        let safe_font_pt = clamp_font_size(f64::from(p.font_size_pt));
+        let safe_opacity = snap_opacity(f64::from(p.opacity));
+        sz_w.set_value(f64::from(safe_font_pt));
         off_w.set_value(f64::from(p.line_offset_y));
-        op_w.set_value(f64::from(p.opacity));
-        op_ro.set_text(&format_opacity_badge(p.opacity));
+        op_w.set_value(f64::from(safe_opacity));
+        op_ro.set_text(&format_opacity_badge(safe_opacity));
         px_w.set_value(f64::from(p.padding_x));
         py_w.set_value(f64::from(p.padding_y));
         dp_w.set_active(p.dynamic_padding);

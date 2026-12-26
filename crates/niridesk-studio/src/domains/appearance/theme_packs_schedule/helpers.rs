@@ -206,6 +206,7 @@ pub(super) fn toast_msg(coord: &DomainCoordinator, msg: String, timeout: u32) {
     let clean = sanitize_single_line(&msg, Some(MAX_TOAST_CHARS));
     let toast = libadwaita::Toast::builder()
         .title(&clean)
+        .use_markup(false)
         .timeout(timeout)
         .build();
     coord.present_toast(toast);
