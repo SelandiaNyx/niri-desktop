@@ -5,6 +5,17 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Wave 59 Batch I138: **Grand Finale — Permanent `<= 650` All / `<= 500` Prod Rule 3 Dual Ceiling!** (`2,561` `.rs` / `max 650` / `5,271` Tests!)
+- **6 final `> 650`-LoC lossless test splits (`as01..as06`, pure-edit zero disk bloat, `OVERLAP=0`, 0 prod code changes)**:
+  - `as01`: `crates/niridesk-studio/src/search_jump/tests.rs` (`671`, 9 `#[test]`) -> `tests/{mod (65), catalog_and_resolve (369, 6), scroll_and_edges (267, 3)}.rs`.
+  - `as02`: `crates/niridesk-sys/src/audio_guard/tests.rs` (`670`, 17 `#[test]`) -> `tests/{mod (62), quantum_and_usb (358, 8), wine_and_rollback (280, 9)}.rs`.
+  - `as03`: `crates/niridesk-sys/src/terminal_config/tests.rs` (`669`, 13 `#[test]`) -> `tests/{mod (9), parse_and_render (303, 7), safety_and_shells (370, 6)}.rs`.
+  - `as04`: `crates/niridesk-shell/src/surfaces/notifications/otp_extract/tests.rs` (`668`, 11 `#[test]`) -> `tests/{mod (59), patterns_and_locales (300, 4), security_and_bounds (335, 7)}.rs`.
+  - `as05`: `crates/niridesk-studio/src/domains/audio_capture/devices_profiles/card_profiles/tests.rs` (`658`, 8 `#[test]`) -> `tests/{mod (106), codecs_and_labels (349, 3), selection_and_edges (233, 5)}.rs`.
+  - `as06`: `crates/niridesk-ctl/src/monkey/stage5_themes_edges/tests.rs` (`651`, 8 `#[test]`) -> `tests/{mod (96), matrix_and_edges (192, 3), reclaim_and_guards (387, 5)}.rs`.
+- **Permanent Rule 3 guard tightened (`tools/lib/check-rust-guards.sh`)**: Lowered the `LC_ALL=C awk` ceiling across all `crates/*/src/**/*.rs` files from `800` to **`650` LoC** (production ceiling remains **`<= 500` LoC**).
+- **Verified**: `tmpfs` (`/tmp/nd-w59-dbg`, cleaned afterward) `cargo clippy -j 6 --workspace --all-targets --offline -- -D warnings` (0 warnings) & `cargo test -j 6 --workspace --offline` (**`SUITES=39 / 5,271 passed / 0 failed / 0 ignored`**), `./check.sh --config` exit `0` (**43 permanent gates**, `2,561` non-empty `.rs` / `2,015` prod / **max `650`** / max prod `500` / `377` `unsafe` 0 missing / `1,921` strict prod 0 unwrap/expect / `1,924` extra-guard files / `7` Bidi files 0 missing / `10 docs, 0 broken links, 0 stale .rs refs`), **8/8 `target/release/* --self-test`** (`niridesk-stage` `10/10`, `niridesk-capture` `8/8`, `niridesk-rgb` `7/7`, `niridesk-studio` `widgets=23,003`, `zh/en=11,690`, `fast_init_ms=1`, `max_domain_min_w=706`, `jump_cards_audited=111`, `css_validated=152`). Zero production `.rs` files modified since Wave 58 (`3eaf0116`), so the identical-binary 240 Hz `CAIRO` Chaos Monkey `--seed 20261227` **`ACTUAL_MRC=0`** baseline (`ops=7,545`, `p95=2.38ms`, `p99=9.55ms`, `RSS=+8,712 KiB`, `FD=+0`, `EAGAIN=0`, `NIRI_WARN_LINES=0`) applies verbatim.
+
 ### Wave 58 Batch I137: **Zero `> 671`-LoC Files!** 5 Final `NOTE:` Prod/Security Bug-Fix Batches & 40 Lossless Test Splits (`2,549` `.rs` / `max 671` / `5,271` Tests!)
 - **5 final `NOTE:` prod/security bug-fix batches (`ar01..ar05`)**:
   - `ar01`: `niridesk-capture` (`niri_snap/ipc_query.rs` rejecting canonical 17 Bidi/invisible chars across `utf8_chunks()` in `is_safe_abs_env_path`/`is_safe_wayland_display`), `niridesk-design` (`base_tokens.rs::sanitize_css_comment_token` stripping `U+2028`/`U+2029` & non-ASCII WS), `niridesk-greeter` (`login_users.rs::run_getent_passwd_bounded` enforcing `max_bytes` via `enumerate_nss_passwd_limited`).
