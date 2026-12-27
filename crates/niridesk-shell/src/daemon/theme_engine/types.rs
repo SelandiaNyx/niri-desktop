@@ -69,7 +69,7 @@ pub struct CssCacheKey {
     pub eye_care: EyeCareMode,
     pub corner_profile: CornerProfile,
     pub reduced_motion: bool,
-    pub opacity_bits: u32,
+    pub opacity_bits: Option<u32>,
     pub font_scale_bits: u32,
     pub optical_frost_ring: bool,
     pub ui_sans_family: String,
@@ -95,7 +95,7 @@ impl CssCacheKey {
             eye_care: theme.eye_care,
             corner_profile: theme.corner_profile,
             reduced_motion: theme.reduced_motion,
-            opacity_bits: theme.opacity_override.map_or(0, f32::to_bits),
+            opacity_bits: theme.opacity_override.map(f32::to_bits),
             font_scale_bits: if theme.font_scale.is_finite() {
                 (theme.font_scale.clamp(0.0, 10.0) * 1000.0).round() as u32
             } else {

@@ -490,8 +490,8 @@ use std::path::PathBuf;
         }
         let payload = serde_json::json!({ "version": 5, "type": "search", "results": results });
         let parsed = parse_aur_rpc_v5_results(&payload.to_string()).unwrap();
-        // 3 invalid names sit within the first 512 scanned entries, leaving 509 valid records.
-        assert_eq!(parsed.len(), 509);
+        // 3 invalid names are skipped before applying the 512 valid-record cap.
+        assert_eq!(parsed.len(), 512);
         let good = &parsed[0];
         assert_eq!(good.name, "good-pkg");
         assert_eq!(good.version, "1.0 -1");
@@ -510,4 +510,39 @@ use std::path::PathBuf;
         let qm = parse_pacman_qm_output("good-pkg 1.0\u{202E}\x07-1\n");
         assert_eq!(qm.len(), 1);
         assert_eq!(qm[0].version, "1.0-1");
+    }
+
+    #[test]
+    fn aur_rpc_and_dep_arrays_skip_leading_invalid_rows_beyond_cap() {
+        // 520 invalid entries (> MAX_AUR_RPC_RESULTS = 512) before a valid record whose
+        // Provides array has 70 invalid/blank entries (> MAX_AUR_DEP_ENTRIES = 64) before a valid dep.
+        let mut results: Vec<Value> = (0..520)
+            .map(|i| {
+                if i % 2 == 0 {
+                    Value::Null
+                } else {
+                    serde_json::json!({"Name": "--bad-flag", "Version": "1.0"})
+                }
+            })
+            .collect();
+        let mut provides: Vec<Value> = (0..70)
+            .map(|i| {
+                if i % 2 == 0 {
+                    Value::from(i)
+                } else {
+                    Value::from("\u{202E}\x07   ")
+                }
+            })
+            .collect();
+        provides.push(Value::from("valid-dep=2.0"));
+        results.push(serde_json::json!({
+            "Name": "after-skip-pkg",
+            "Version": "2.0-1",
+            "Provides": provides,
+        }));
+        let payload = serde_json::json!({"version": 5, "type": "search", "results": results});
+        let parsed = parse_aur_rpc_v5_results(&payload.to_string()).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "after-skip-pkg");
+        assert_eq!(parsed[0].provides, vec!["valid-dep=2.0"]);
     }

@@ -19,6 +19,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use niridesk_ipc::{DaemonEvent, OsdPayload, UiLocale};
+use niridesk_sys::text_sanitize::sanitize_single_line;
 
 use crate::daemon::ShellCoordinator;
 use crate::daemon::ipc_dispatch;
@@ -27,9 +28,11 @@ use crate::daemon::ui_events::apply_perf_state_change;
 use crate::state::{BackendCommand, UiEvent, next_archetype_preset_id};
 
 pub(super) fn wifi_needs_auth_label(loc: UiLocale, ssid: &str) -> String {
+    // Strip untrusted AP Bidi overrides and C0/C1 controls (whitespace-first) before OSD display.
+    let clean = sanitize_single_line(ssid, usize::MAX);
     match loc {
-        UiLocale::ZhCn => format!("连接 {ssid} 需要密码，请在 Studio 网络页输入"),
-        UiLocale::EnUs => format!("{ssid} requires a password — open Studio Network"),
+        UiLocale::ZhCn => format!("连接 {clean} 需要密码，请在 Studio 网络页输入"),
+        UiLocale::EnUs => format!("{clean} requires a password — open Studio Network"),
     }
 }
 

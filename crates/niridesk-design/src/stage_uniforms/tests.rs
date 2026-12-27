@@ -357,10 +357,12 @@ fn lerp_oklch_handles_inf_bounds_flag_threshold_and_overflow_scalars() {
     let mut b = ThemeUniformBlock::from_resolved_theme(&light, [1.0; 4], 0.2);
     b.motion_flags[2] = 1.0;
 
-    // NOTE: `lerp_oklch` maps +Inf to `to` (1.0), whereas `clamp_unit(+Inf)` in
-    // `from_resolved_theme` and `lerp_f32` fails closed to 0.0.
-    assert_eq!(ThemeUniformBlock::lerp_oklch(&a, &b, f32::INFINITY), b);
-    assert_eq!(ThemeUniformBlock::lerp_oklch(&a, &b, f32::NEG_INFINITY), a);
+    // Fail-closed consistency: `lerp_oklch` delegates to `clamp_unit`, so `+Inf`, `-Inf`, and
+    // `NaN` all clamp to `0.0` (returning `from`), matching `from_resolved_theme` and `lerp_f32`.
+    for non_finite in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        assert_eq!(oklch::clamp_unit(non_finite), 0.0);
+        assert_eq!(ThemeUniformBlock::lerp_oklch(&a, &b, non_finite), a);
+    }
     assert_eq!(ThemeUniformBlock::lerp_oklch(&a, &b, -0.0), a);
 
     // Discrete flags switch strictly at w >= 0.5 while fft_energy_scale lerps smoothly.

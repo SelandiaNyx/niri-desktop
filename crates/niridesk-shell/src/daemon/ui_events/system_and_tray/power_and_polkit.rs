@@ -17,6 +17,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use niridesk_ipc::DaemonEvent;
+use niridesk_sys::text_sanitize::strip_bidi_and_controls;
 
 use crate::daemon::ui_events::retire_polkit_locked;
 use crate::daemon::{STUDIO_APP_ID, ShellCoordinator};
@@ -26,12 +27,21 @@ pub(super) fn is_studio_app_id(app_id: Option<&str>) -> bool {
     app_id.is_some_and(|id| id.eq_ignore_ascii_case(STUDIO_APP_ID))
 }
 
+/// Strip Bidi/controls before trimming so invisible-only cookies never shadow `active`
+/// or pass `!cancel_cookie.is_empty()` as blank whitespace.
+fn sanitize_polkit_cookie(raw: &str) -> String {
+    strip_bidi_and_controls(raw, usize::MAX).trim().to_string()
+}
+
 pub(super) fn resolve_polkit_cancel_cookie(requested: String, active: Option<String>) -> String {
-    let trimmed = requested.trim();
-    if !trimmed.is_empty() {
-        trimmed.to_string()
+    let clean_req = sanitize_polkit_cookie(&requested);
+    if !clean_req.is_empty() {
+        clean_req
     } else {
-        active.unwrap_or_default()
+        active
+            .as_deref()
+            .map(sanitize_polkit_cookie)
+            .unwrap_or_default()
     }
 }
 

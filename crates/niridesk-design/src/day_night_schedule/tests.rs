@@ -450,18 +450,60 @@ fn decode_schedule_json_rejects_bidi_controls_unicode_ws_and_flags_parser_gaps()
     assert_eq!(over.len(), MAX_SCHEDULE_BYTES + 1);
     assert_eq!(decode_schedule_json(&over), None);
 
-    // NOTE: prod bug in `persistence.rs::value_after_key`: returns the FIRST matching key rather
-    // than last-wins (unlike `serde_json` / common RFC 8259 decoders), so duplicate keys behave
-    // inconsistently with standard JSON parsers.
+    // Duplicate keys follow JSON last-wins semantics.
     let dup_key =
         r#"{"kind":"off","kind":"fixed_clock","day_start_min":420,"night_start_min":1140}"#;
-    assert_eq!(decode_schedule_json(dup_key), Some(DayNightSchedule::Off));
-
-    // NOTE: prod bug in `persistence.rs::decode_schedule_json`: does not validate outer `{` / `}`
-    // JSON object framing, so bare or trailing-garbage text is accepted.
-    assert_eq!(decode_schedule_json("\"kind\":\"off\""), Some(DayNightSchedule::Off));
     assert_eq!(
-        decode_schedule_json("garbage \"kind\":\"off\" trailing"),
+        decode_schedule_json(dup_key),
+        Some(DayNightSchedule::FixedClock {
+            day_start_min: 420,
+            night_start_min: 1140,
+        })
+    );
+    let dup_key_override_off =
+        r#"{"kind":"fixed_clock","day_start_min":420,"night_start_min":1140,"kind":"off"}"#;
+    assert_eq!(
+        decode_schedule_json(dup_key_override_off),
+        Some(DayNightSchedule::Off)
+    );
+    let dup_num =
+        r#"{"kind":"fixed_clock","day_start_min":420,"day_start_min":480,"night_start_min":1140}"#;
+    assert_eq!(
+        decode_schedule_json(dup_num),
+        Some(DayNightSchedule::FixedClock {
+            day_start_min: 480,
+            night_start_min: 1140,
+        })
+    );
+    // Key-like text inside a quoted string value or nested object must not override top-level keys.
+    assert_eq!(
+        decode_schedule_json(r#"{"kind":"off","pad":"\"kind\":\"fixed_clock\""}"#),
+        Some(DayNightSchedule::Off)
+    );
+    assert_eq!(
+        decode_schedule_json(
+            r#"{"kind":"off","meta":{"kind":"fixed_clock","day_start_min":420,"night_start_min":1140}}"#
+        ),
+        Some(DayNightSchedule::Off)
+    );
+
+    // Outer `{` / `}` JSON object framing must be strictly valid.
+    for malformed in [
+        "\"kind\":\"off\"",
+        "garbage \"kind\":\"off\" trailing",
+        "leading {\"kind\":\"off\"}",
+        "{\"kind\":\"off\"} trailing",
+        "{\"kind\":\"off\"",
+        "\"kind\":\"off\"}",
+        "{\"kind\":\"off\"}{\"kind\":\"off\"}",
+        "{\"kind\":\"off\",}",
+        "{\"kind\":\"off\",\"pad\":\"}\"} trailing",
+    ] {
+        assert_eq!(decode_schedule_json(malformed), None, "accepted {malformed}");
+    }
+    // Escaped/quoted brace inside a string value still parses when outer framing is intact.
+    assert_eq!(
+        decode_schedule_json(r#"{"kind":"off","pad":"{}"}"#),
         Some(DayNightSchedule::Off)
     );
 }

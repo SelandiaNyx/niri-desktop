@@ -1,10 +1,58 @@
 //! Unit tests for Omni-Ray app icon path cache, atomic decode permit, and safe icon resolution.
 
 use std::os::unix::fs::symlink;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Barrier};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use super::*;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const BIDI_CONTROLS: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+    '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+    '\u{2068}', '\u{2069}', '\u{FEFF}',
+];
+
+const UNICODE_WS_NON_CTRL: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+    '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+];
+
+fn c0_c1_controls() -> Vec<char> {
+    let mut out = Vec::with_capacity(65);
+    for c in '\u{0000}'..='\u{001F}' {
+        out.push(c);
+    }
+    out.push('\u{007F}');
+    for c in '\u{0080}'..='\u{009F}' {
+        out.push(c);
+    }
+    out
+}
+
+fn app_item(id: &str, icon: Option<&str>) -> OmniItem {
+    OmniItem::App(Box::new(DesktopAppEntry {
+        desktop_id: id.to_string(),
+        desktop_path: PathBuf::from(format!("/usr/share/applications/{id}")),
+        name_en: id.to_string(),
+        name_zh: None,
+        generic_name: None,
+        comment_en: None,
+        comment_zh: None,
+        icon: icon.map(str::to_string),
+        exec_raw: "true".to_string(),
+        exec_argv: vec!["true".to_string()],
+        working_dir: None,
+        terminal: false,
+        categories: Vec::new(),
+        keywords: Vec::new(),
+        startup_wm_class: None,
+        prefers_dgpu: false,
+    }))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DecodeAttempt<T> {
@@ -63,11 +111,9 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "niridesk-omni-icons-{tag}-{}-{nanos}",
+            "niridesk-omni-icons-{tag}-{}-{seq}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -280,4 +326,203 @@ fn decode_icon_bitmap_from_path_handles_svg_symlink_and_safety_guards() {
     assert!(decode_icon_bitmap_from_path(Path::new("relative.svg")).is_none());
     assert!(decode_icon_bitmap_from_path(&dir.0.join("../valid.svg")).is_none());
     assert!(decode_icon_bitmap_from_path(Path::new("/tmp/bad\0.svg")).is_none());
+}
+
+#[test]
+fn insert_failed_name_caps_at_max_failed_app_icons() {
+    let mut failed = HashSet::new();
+    for i in 0..MAX_FAILED_APP_ICONS {
+        insert_failed_name(&mut failed, format!("missing-icon-{i}"));
+    }
+    assert_eq!(failed.len(), MAX_FAILED_APP_ICONS);
+
+    // Duplicates and overflow entries beyond MAX_FAILED_APP_ICONS must be ignored.
+    insert_failed_name(&mut failed, "missing-icon-0".to_string());
+    insert_failed_name(&mut failed, "overflow-icon".to_string());
+    assert_eq!(failed.len(), MAX_FAILED_APP_ICONS);
+    assert!(!failed.contains("overflow-icon"));
+}
+
+#[test]
+fn icon_path_cache_handles_positive_clearing_negative_and_asymmetric_caps() {
+    let p1 = PathBuf::from("/icons/one.svg");
+    let p2 = PathBuf::from("/icons/two.svg");
+
+    // `pos_cap == 0` still removes a previously cached negative entry on positive insert.
+    let mut zero_pos = IconPathCache::<u8>::new(0, 2);
+    zero_pos.insert_negative(p1.clone());
+    assert_eq!(zero_pos.lookup(&p1), PathCacheLookup::Failed);
+    zero_pos.insert_positive(p1.clone(), 9);
+    assert_eq!(zero_pos.lookup(&p1), PathCacheLookup::Miss);
+
+    // `neg_cap == 0` stores positives up to cap and ignores negatives.
+    let mut zero_neg = IconPathCache::<u8>::new(1, 0);
+    zero_neg.insert_negative(p1.clone());
+    assert_eq!(zero_neg.lookup(&p1), PathCacheLookup::Miss);
+    zero_neg.insert_positive(p1.clone(), 1);
+    zero_neg.insert_positive(p1.clone(), 2);
+    assert_eq!(zero_neg.lookup(&p1), PathCacheLookup::Hit(2));
+    zero_neg.insert_positive(p2.clone(), 3);
+    assert_eq!(zero_neg.lookup(&p1), PathCacheLookup::Miss);
+    assert_eq!(zero_neg.lookup(&p2), PathCacheLookup::Hit(3));
+
+    // Positive insertion on a normal cache clears matching negative entry cleanly.
+    let mut mixed = IconPathCache::<u8>::new(2, 2);
+    mixed.insert_negative(p1.clone());
+    assert_eq!(mixed.lookup(&p1), PathCacheLookup::Failed);
+    mixed.insert_positive(p1.clone(), 42);
+    assert_eq!(mixed.lookup(&p1), PathCacheLookup::Hit(42));
+}
+
+#[test]
+fn enqueue_missing_lazy_icons_filters_variants_symbolic_duplicates_and_caps() {
+    let mut failed = HashSet::new();
+    failed.insert("broken-app".to_string());
+    let mut queue = VecDeque::new();
+    let mut queued = HashSet::new();
+    queued.insert("already-queued".to_string());
+
+    let items = vec![
+        OmniItem::Calc(niridesk_sys::OmniEvalResult {
+            primary_output: "2".to_string(),
+            subtitle: "1+1".to_string(),
+            color: None,
+        }),
+        app_item("no-icon.desktop", None),
+        app_item("empty.desktop", Some("")),
+        app_item("sym.desktop", Some("network-wired-symbolic")),
+        app_item("cached.desktop", Some("already-cached")),
+        app_item("failed.desktop", Some("broken-app")),
+        app_item("queued.desktop", Some("already-queued")),
+        app_item("ok1.desktop", Some("firefox")),
+        app_item("ok1-dup.desktop", Some("firefox")),
+        app_item("ok2.desktop", Some("alacritty")),
+    ];
+
+    let added = enqueue_missing_lazy_icons(
+        &items,
+        0,
+        |name| name == "already-cached",
+        &failed,
+        &mut queue,
+        &mut queued,
+    );
+    assert_eq!(added, 2);
+    assert_eq!(queue, VecDeque::from(["firefox".to_string(), "alacritty".to_string()]));
+
+    // Cap enforcement: `cached_len == APP_ICON_CACHE_CAP` adds 0.
+    let mut q_full = VecDeque::new();
+    let mut set_full = HashSet::new();
+    let added_full = enqueue_missing_lazy_icons(
+        &items,
+        APP_ICON_CACHE_CAP,
+        |_| false,
+        &HashSet::new(),
+        &mut q_full,
+        &mut set_full,
+    );
+    assert_eq!(added_full, 0);
+    assert!(q_full.is_empty());
+
+    // Cap enforcement: `cached_len == APP_ICON_CACHE_CAP - 1` accepts exactly 1 icon.
+    let added_one = enqueue_missing_lazy_icons(
+        &items,
+        APP_ICON_CACHE_CAP - 1,
+        |_| false,
+        &HashSet::new(),
+        &mut q_full,
+        &mut set_full,
+    );
+    assert_eq!(added_one, 1);
+    assert_eq!(q_full.len(), 1);
+}
+
+#[test]
+fn enqueue_missing_lazy_icons_and_cache_handle_unicode_bidi_controls_and_whitespace() {
+    let ctrls = c0_c1_controls();
+    assert_eq!(ctrls.len(), 65);
+    assert_eq!(BIDI_CONTROLS.len(), 17);
+    assert_eq!(UNICODE_WS_NON_CTRL.len(), 18);
+
+    let all_weird: Vec<char> = ctrls
+        .into_iter()
+        .chain(BIDI_CONTROLS)
+        .chain(UNICODE_WS_NON_CTRL)
+        .collect();
+    assert_eq!(all_weird.len(), 100);
+
+    let mut queue = VecDeque::new();
+    let mut queued = HashSet::new();
+    let mut items = Vec::with_capacity(all_weird.len() + 1);
+    for (idx, ch) in all_weird.iter().enumerate() {
+        items.push(app_item(
+            &format!("weird-{idx}.desktop"),
+            Some(&format!("{ch}icon-{idx}")),
+        ));
+    }
+    // `-symbolic` suffix is still filtered even if preceded by bidi/control chars.
+    items.push(app_item("sym-bidi.desktop", Some("\u{202e}evil-symbolic")));
+
+    // NOTE: `enqueue_missing_lazy_icons` only rejects empty strings and `-symbolic` suffixes;
+    // it does not strip/reject control, bidi, or Unicode whitespace icon names (they fail later
+    // during theme resolution). This asserts current non-panicking behavior.
+    let added = enqueue_missing_lazy_icons(&items, 0, |_| false, &HashSet::new(), &mut queue, &mut queued);
+    assert_eq!(added, all_weird.len().min(APP_ICON_CACHE_CAP));
+    assert!(!queued.contains("\u{202e}evil-symbolic"));
+
+    // Verify `IconPathCache` and `decode_icon_bitmap_from_path` handle all 100 chars without panic.
+    let mut cache = IconPathCache::<u8>::new(128, 128);
+    for (idx, ch) in all_weird.iter().enumerate() {
+        let p = PathBuf::from(format!("/icons/{ch}name-{idx}.svg"));
+        cache.insert_positive(p.clone(), idx as u8);
+        assert_eq!(cache.lookup(&p), PathCacheLookup::Hit(idx as u8));
+        assert!(decode_icon_bitmap_from_path(&p).is_none());
+    }
+}
+
+#[test]
+fn in_flight_permit_handles_saturation_and_over_limit_counter() {
+    let saturated = AtomicUsize::new(5);
+    assert!(InFlightPermit::try_acquire(&saturated, 2).is_none());
+    assert_eq!(saturated.load(Ordering::Acquire), 5);
+
+    let max_limit = AtomicUsize::new(0);
+    let permit = InFlightPermit::try_acquire(&max_limit, usize::MAX);
+    assert!(permit.is_some());
+    assert_eq!(max_limit.load(Ordering::Acquire), 1);
+    drop(permit);
+    assert_eq!(max_limit.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn decode_icon_bitmap_from_path_handles_corrupt_case_and_symlink_chain() {
+    let dir = TempDir::new("decode-edges");
+    let svg_body = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#39c5bb"/></svg>"##;
+
+    let upper_svg = dir.0.join("ICON.SVG");
+    let chain_1 = dir.0.join("chain1.svg");
+    let chain_2 = dir.0.join("chain2.svg");
+    let dir_link = dir.0.join("dir_link.svg");
+    let corrupt_png = dir.0.join("corrupt.png");
+    let corrupt_svg = dir.0.join("corrupt.svg");
+    let bad_ext = dir.0.join("icon.pdf");
+    let no_ext = dir.0.join("iconfile");
+
+    let _ = std::fs::write(&upper_svg, svg_body);
+    let _ = symlink(&upper_svg, &chain_1);
+    let _ = symlink(&chain_1, &chain_2);
+    let _ = symlink(&dir.0, &dir_link);
+    let _ = std::fs::write(&corrupt_png, b"not-a-valid-png");
+    let _ = std::fs::write(&corrupt_svg, b"<svg><unclosed");
+    let _ = std::fs::write(&bad_ext, svg_body);
+    let _ = std::fs::write(&no_ext, svg_body);
+
+    assert!(decode_icon_bitmap_from_path(&upper_svg).is_some());
+    assert!(decode_icon_bitmap_from_path(&chain_2).is_some());
+
+    assert!(decode_icon_bitmap_from_path(&dir_link).is_none());
+    assert!(decode_icon_bitmap_from_path(&corrupt_png).is_none());
+    assert!(decode_icon_bitmap_from_path(&corrupt_svg).is_none());
+    assert!(decode_icon_bitmap_from_path(&bad_ext).is_none());
+    assert!(decode_icon_bitmap_from_path(&no_ext).is_none());
 }

@@ -217,15 +217,36 @@ fn codec_roundtrips_frame_and_rejects_malformed_json() {
 
 #[test]
 fn codec_notes_schema_quirks_and_survives_bidi_controls_unicode_ws() {
-    // NOTE: `decode_cache_json` does not validate `"version"`, so mismatched/missing versions still
-    // decode (versioning is enforced via the `<sha256>_v1.json` filename suffix instead).
-    let wrong_ver = r##"{"version":"v999","seeds":["#39c5bb"],"edge_luma_p95":[0,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##;
-    assert!(decode_cache_json(wrong_ver).is_some());
+    // `"version"` must match COLOR_CACHE_SCHEMA_VERSION (`"v1"`).
+    for bad_ver in [
+        r##"{"version":"v999","seeds":["#39c5bb"],"edge_luma_p95":[0,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+        r##"{"seeds":["#39c5bb"],"edge_luma_p95":[0,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+        r##"{"version":1,"seeds":["#39c5bb"],"edge_luma_p95":[0,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+        r##"{"version":"","seeds":["#39c5bb"],"edge_luma_p95":[0,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+        "{\"version\":\"v1\u{200B}\",\"seeds\":[\"#39c5bb\"],\"edge_luma_p95\":[0,0,0,0],\"mean_luma\":0.5,\"luma_hist\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}",
+    ] {
+        assert!(decode_cache_json(bad_ver).is_none(), "accepted bad version: {bad_ver}");
+    }
 
-    // NOTE: `decode_cache_json` skips empty tokens inside `seeds` (trailing commas/empty strings)
-    // and uses Rust `f32::from_str` which accepts JSON-illegal leading `+` signs like `+0.5`.
-    let trailing_comma_and_plus = r##"{"version":"v1","seeds":["#39c5bb","",],"edge_luma_p95":[+0.1,0.2,0.3,0.4],"mean_luma":+0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##;
-    assert!(decode_cache_json(trailing_comma_and_plus).is_some());
+    // Reject trailing/leading/double commas, empty or unquoted seeds, and JSON-illegal leading `+` floats.
+    for bad_syntax in [
+        r##"{"version":"v1","seeds":["#39c5bb","",],"edge_luma_p95":[+0.1,0.2,0.3,0.4],"mean_luma":+0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+        r##"{"version":"v1","seeds":["#39c5bb",],"edge_luma_p95":[0.1,0.2,0.3,0.4],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+        r##"{"version":"v1","seeds":[,"#39c5bb"],"edge_luma_p95":[0.1,0.2,0.3,0.4],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+        r##"{"version":"v1","seeds":["#39c5bb",,"#e05a47"],"edge_luma_p95":[0.1,0.2,0.3,0.4],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+        r##"{"version":"v1","seeds":["#39c5bb",""],"edge_luma_p95":[0.1,0.2,0.3,0.4],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+        r##"{"version":"v1","seeds":[""],"edge_luma_p95":[0.1,0.2,0.3,0.4],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+        r##"{"version":"v1","seeds":[#39c5bb],"edge_luma_p95":[0.1,0.2,0.3,0.4],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+        r##"{"version":"v1","seeds":[""#39c5bb""],"edge_luma_p95":[0.1,0.2,0.3,0.4],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+        r##"{"version":"v1","seeds":["#39c5bb"],"edge_luma_p95":[+0.1,0.2,0.3,0.4],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+        r##"{"version":"v1","seeds":["#39c5bb"],"edge_luma_p95":[0.1,0.2,0.3,0.4],"mean_luma":+0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+        r##"{"version":"v1","seeds":["#39c5bb"],"edge_luma_p95":[0.1,0.2,0.3,0.4],"mean_luma":0.5,"luma_hist":[+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+    ] {
+        assert!(decode_cache_json(bad_syntax).is_none(), "accepted bad syntax: {bad_syntax}");
+    }
+    // RFC 8259 allows `+` inside an exponent (e.g. `1e+0`).
+    let exp_plus = r##"{"version":"v1","seeds":["#39c5bb"],"edge_luma_p95":[0,1e+0,0.2,0.3],"mean_luma":1e+0,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1e+0]}"##;
+    assert!(decode_cache_json(exp_plus).is_some());
 
     // Full Bidi(17), C0+DEL+C1 controls(65), and Unicode-ws(18) must never panic decoder.
     let controls = all_control_chars();

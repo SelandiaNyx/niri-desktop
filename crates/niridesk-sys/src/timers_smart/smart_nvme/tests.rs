@@ -491,3 +491,35 @@ fn lsblk_json_handles_oversized_invalid_types_string_size_and_bidi() {
         assert_eq!(res.detail, None);
     }
 }
+
+#[test]
+fn smartctl_messages_and_lsblk_do_not_drop_valid_entries_after_invalid_prefix() {
+    // 40 skipped/blank/non-string smartctl messages (> cap 32) followed by Permission denied.
+    let mut msgs: Vec<serde_json::Value> = (0..40)
+        .map(|i| {
+            if i % 2 == 0 {
+                serde_json::json!({"string": "\u{202E}\x07  \t"})
+            } else {
+                serde_json::json!({"other": 123})
+            }
+        })
+        .collect();
+    msgs.push(serde_json::json!({"string": "Permission denied: /dev/nvme0n1"}));
+    let smart_raw = serde_json::json!({"smartctl": {"messages": msgs}}).to_string();
+    let parsed = parse_smartctl_json(&smart_raw);
+    assert_eq!(parsed.status, SmartHealthStatus::PermissionRequired);
+    assert_eq!(
+        parsed.detail.as_deref(),
+        Some("Permission denied: /dev/nvme0n1")
+    );
+
+    // 270 skipped lsblk rows (> cap 256) followed by a valid physical disk.
+    let mut devs: Vec<serde_json::Value> = (0..270)
+        .map(|i| serde_json::json!({"name": format!("loop{i}"), "type": "loop", "size": 100}))
+        .collect();
+    devs.push(serde_json::json!({"name": "sda", "type": "disk", "size": 4096}));
+    let lsblk_raw = serde_json::json!({"blockdevices": devs}).to_string();
+    let map = parse_lsblk_disks_json(&lsblk_raw);
+    assert_eq!(map.len(), 1);
+    assert_eq!(map["sda"].size_bytes, Some(4096));
+}

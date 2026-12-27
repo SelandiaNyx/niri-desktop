@@ -13,6 +13,7 @@
 
 mod document;
 mod model;
+mod pango_guard;
 mod redaction;
 mod render;
 

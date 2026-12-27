@@ -28,7 +28,7 @@ pub fn pam_text_has_keyring_rule(
         if tokens.len() < 3 {
             continue;
         }
-        let kind = tokens[0].trim_start_matches('-');
+        let kind = tokens[0].strip_prefix('-').unwrap_or(tokens[0]);
         if kind != rule_type {
             continue;
         }
@@ -81,7 +81,7 @@ pub fn render_greetd_pam_with_keyring(existing: &str) -> Result<String, SystemOp
         if parts.next().is_none() {
             continue;
         }
-        let kind = first.trim_start_matches('-');
+        let kind = first.strip_prefix('-').unwrap_or(first);
         if kind == "auth" {
             last_auth = Some(idx);
             if clean.contains("system-local-login") {
@@ -152,7 +152,7 @@ pub fn render_passwd_pam_with_keyring(existing: &str) -> Result<String, SystemOp
         if parts.next().is_none() {
             continue;
         }
-        if first.trim_start_matches('-') == "password" {
+        if first.strip_prefix('-').unwrap_or(first) == "password" {
             last_pw = Some(idx);
             if clean.contains("system-auth") {
                 anchor_pw = Some(idx);

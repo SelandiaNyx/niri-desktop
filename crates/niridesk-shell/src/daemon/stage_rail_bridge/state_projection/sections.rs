@@ -156,12 +156,14 @@ pub(super) fn project_media(model: &ShellModel) -> (bool, bool, Option<String>, 
         return (false, false, None, None);
     };
     let playing = track.status == MprisPlaybackStatus::Playing;
-    let raw_lbl = if !track.title.trim().is_empty() {
-        track.title.as_str()
+    // Sanitize `title` before the emptiness check so Bidi/control/zero-width-only titles
+    // fall back cleanly to the sanitized `player_identity` instead of emitting `None`.
+    let title = sanitize_projected_text(&track.title, 32);
+    let lbl = if !title.is_empty() {
+        Some(title)
     } else {
-        track.player_identity.as_str()
+        Some(sanitize_projected_text(&track.player_identity, 32)).filter(|s| !s.is_empty())
     };
-    let lbl = Some(sanitize_projected_text(raw_lbl, 32)).filter(|s| !s.is_empty());
     let progress_permille = track.length_us.filter(|&l| l > 0).map(|len_us| {
         let extra_us = if playing {
             model

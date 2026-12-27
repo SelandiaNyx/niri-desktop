@@ -8,10 +8,30 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::DiskTelemetry;
 
 use super::grouping::{
+    MAX_DISPLAY_FIELD_CHARS, MAX_DISPLAY_PATH_CHARS, MAX_ERROR_DISPLAY_CHARS,
     count_unique_filesystems, format_hero_badge, format_mount_subtitle, format_nvme_temp_pill,
     format_removable_display_name, format_sensor_tooltip, group_mounts_by_device,
     sanitize_display_text, sanitize_usage_percent,
 };
+
+const ALL_17_BIDI: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+/// All 18 non-ASCII, non-control Unicode `White_Space` code points (excludes ASCII `' '`).
+const UNICODE_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+fn all_65_controls() -> impl Iterator<Item = char> {
+    ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+}
 
 fn disk(mount_point: &str, device: &str, fs_type: &str) -> DiskTelemetry {
     DiskTelemetry {
@@ -272,4 +292,234 @@ fn formatters_sanitize_hostile_device_label_sensor_and_badge_text() {
         format_hero_badge("1 Disks · \u{202E}12\tUnits\x07", &mounts, UiLocale::EnUs),
         "1 Disks · 12 Units"
     );
+}
+
+#[test]
+fn unicode_matrix_17_bidi_65_controls_18_ws_across_formatters() {
+    let mut ctrl_count = 0_usize;
+    for ch in all_65_controls() {
+        ctrl_count += 1;
+        let wrapped = format!("a{ch}b");
+        let expected_single = if matches!(
+            ch,
+            '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}'
+        ) {
+            "a b"
+        } else {
+            "ab"
+        };
+        assert_eq!(
+            sanitize_display_text(&wrapped, 32),
+            expected_single,
+            "control U+{:04X}",
+            ch as u32
+        );
+        assert_eq!(
+            format_sensor_tooltip(&ch.to_string(), &ch.to_string()),
+            None,
+            "tooltip only control U+{:04X}",
+            ch as u32
+        );
+        assert_eq!(
+            format_removable_display_name(&ch.to_string(), "/dev/sdc1"),
+            "/dev/sdc1",
+            "removable label control U+{:04X}",
+            ch as u32
+        );
+    }
+    assert_eq!(ctrl_count, 65);
+
+    for ch in ALL_17_BIDI {
+        let s = format!("x{ch}y");
+        assert_eq!(sanitize_display_text(&s, 32), "xy", "bidi U+{:04X}", ch as u32);
+        assert_eq!(
+            format_sensor_tooltip(&ch.to_string(), "lbl"),
+            Some("lbl".to_string()),
+            "tooltip bidi U+{:04X}",
+            ch as u32
+        );
+        assert_eq!(
+            format_removable_display_name(&ch.to_string(), &format!("{ch}/dev/sdd1")),
+            "/dev/sdd1",
+            "removable bidi U+{:04X}",
+            ch as u32
+        );
+    }
+
+    assert_eq!(UNICODE_WS_18.len(), 18);
+    for ch in UNICODE_WS_18 {
+        assert!(
+            ch.is_whitespace() && !ch.is_control(),
+            "not non-control ws U+{:04X}",
+            ch as u32
+        );
+        assert_eq!(
+            sanitize_display_text(&format!("{ch}a{ch}b{ch}"), 32),
+            "a b",
+            "ws U+{:04X}",
+            ch as u32
+        );
+        assert_eq!(
+            format_removable_display_name(&ch.to_string(), "/dev/sde1"),
+            "/dev/sde1",
+            "removable ws U+{:04X}",
+            ch as u32
+        );
+        assert_eq!(
+            format_sensor_tooltip(&ch.to_string(), &ch.to_string()),
+            None,
+            "tooltip ws U+{:04X}",
+            ch as u32
+        );
+    }
+}
+
+#[test]
+fn group_mounts_edge_cases_whitespace_trim_unicode_paths_and_blank_dedup() {
+    let mounts = vec![
+        disk("/mnt/dup", "", "tmpfs"),
+        disk("/mnt/dup", "   ", "tmpfs"),
+        disk("/mnt/trimmed", "  /dev/sdc1\t", "ext4"),
+        disk("/mnt/c", "/dev/sdc1", "ext4"),
+        // NOTE: group_mounts_by_device trims ASCII/Unicode whitespace only, so a device string
+        // containing only Bidi/control chars is not treated as blank and forms its own group.
+        disk("/mnt/bidi", "\u{202E}\x07", "tmpfs"),
+    ];
+
+    let grouped = group_mounts_by_device(&mounts);
+    assert_eq!(grouped.len(), 3);
+    assert_eq!(count_unique_filesystems(&mounts), 3);
+
+    assert_eq!(grouped[0].primary.mount_point, PathBuf::from("/mnt/dup"));
+    assert_eq!(grouped[0].sub_mounts, vec!["/mnt/dup"]);
+
+    assert_eq!(grouped[1].primary.mount_point, PathBuf::from("/mnt/c"));
+    assert_eq!(grouped[1].sub_mounts, vec!["/mnt/c", "/mnt/trimmed"]);
+
+    assert_eq!(grouped[2].primary.mount_point, PathBuf::from("/mnt/bidi"));
+    assert_eq!(grouped[2].sub_mounts, vec!["/mnt/bidi"]);
+
+    // Tie-break compares byte length before lexicographical order (`"é"` is 2 bytes).
+    let utf8_mounts = vec![
+        disk("/é", "/dev/sdd1", "ext4"),
+        disk("/ab", "/dev/sdd1", "ext4"),
+    ];
+    let utf8_grouped = group_mounts_by_device(&utf8_mounts);
+    assert_eq!(utf8_grouped.len(), 1);
+    assert_eq!(utf8_grouped[0].primary.mount_point, PathBuf::from("/ab"));
+    assert_eq!(utf8_grouped[0].sub_mounts, vec!["/ab", "/é"]);
+}
+
+#[test]
+fn format_hero_badge_handles_empty_multiple_separators_and_long_suffix() {
+    let mounts: Vec<DiskTelemetry> = vec![];
+    assert_eq!(format_hero_badge("", &mounts, UiLocale::EnUs), "0 Disks");
+    assert_eq!(format_hero_badge("", &mounts, UiLocale::ZhCn), "0 个文件系统");
+    assert_eq!(
+        format_hero_badge("3 Disks · ", &mounts, UiLocale::EnUs),
+        "0 Disks"
+    );
+    // NOTE: format_hero_badge uses `.split(" · ").nth(1)`, so any segment after a second
+    // `" · "` separator is dropped instead of preserved.
+    assert_eq!(
+        format_hero_badge("3 Disks · 7 Units · Extra", &mounts, UiLocale::EnUs),
+        "0 Disks · 7 Units"
+    );
+    let long_suffix = format!("3 Disks · {}", "U".repeat(MAX_DISPLAY_FIELD_CHARS + 20));
+    let badge = format_hero_badge(&long_suffix, &mounts, UiLocale::EnUs);
+    let suffix_part = badge.split(" · ").nth(1).unwrap_or("");
+    assert_eq!(suffix_part.chars().count(), MAX_DISPLAY_FIELD_CHARS);
+    assert!(suffix_part.ends_with('…'));
+}
+
+#[test]
+fn format_mount_subtitle_and_removable_name_boundaries_and_truncation() {
+    // Only "/dev/" prefix left after sanitization omits the empty short_dev segment.
+    let dev_only = disk("/", "/dev/\u{202E}\x07 ", "btrfs");
+    assert_eq!(
+        format_mount_subtitle(&dev_only, 1, UiLocale::EnUs).as_deref(),
+        Some("btrfs")
+    );
+    // Non-/dev/ backing device (e.g. tmpfs / remote share) is kept intact.
+    let tmpfs = disk("/run", "tmpfs", "tmpfs");
+    assert_eq!(
+        format_mount_subtitle(&tmpfs, 0, UiLocale::EnUs).as_deref(),
+        Some("tmpfs · tmpfs")
+    );
+    // Blank device and fs_type with multiple subvolumes still surfaces the count.
+    let blank = disk("/mnt/x", " ", "");
+    assert_eq!(
+        format_mount_subtitle(&blank, 2, UiLocale::ZhCn).as_deref(),
+        Some("2 个子卷挂载点")
+    );
+    assert_eq!(
+        format_mount_subtitle(&blank, usize::MAX, UiLocale::EnUs).as_deref(),
+        Some(format!("{} subvolume mounts", usize::MAX).as_str())
+    );
+    assert_eq!(
+        validate_single_language_copy(
+            UiLocale::ZhCn,
+            format_mount_subtitle(&disk("/", "/dev/nvme0n1p2", "btrfs"), 2, UiLocale::ZhCn)
+                .as_deref()
+                .unwrap_or("")
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        validate_single_language_copy(
+            UiLocale::EnUs,
+            format_mount_subtitle(&disk("/", "/dev/nvme0n1p2", "btrfs"), 2, UiLocale::EnUs)
+                .as_deref()
+                .unwrap_or("")
+        ),
+        Ok(())
+    );
+
+    // Removable display name empty/one-sided/max-length truncation.
+    assert_eq!(format_removable_display_name("", ""), "");
+    assert_eq!(format_removable_display_name("Archive", "\u{202E}\x00"), "Archive");
+    let long_label = "L".repeat(MAX_DISPLAY_FIELD_CHARS + 10);
+    let long_dev = format!("/dev/{}", "d".repeat(MAX_DISPLAY_PATH_CHARS + 10));
+    let combined = format_removable_display_name(&long_label, &long_dev);
+    let (lbl_part, dev_part) = combined
+        .split_once(" (")
+        .map(|(l, r)| (l, r.trim_end_matches(')')))
+        .expect("expected label (dev) format");
+    assert_eq!(lbl_part.chars().count(), MAX_DISPLAY_FIELD_CHARS);
+    assert!(lbl_part.ends_with('…'));
+    assert_eq!(dev_part.chars().count(), MAX_DISPLAY_PATH_CHARS);
+    assert!(dev_part.ends_with('…'));
+
+    // Sensor tooltip one-sided and truncation boundaries.
+    assert_eq!(
+        format_sensor_tooltip("nvme", "\u{200B}"),
+        Some("nvme".to_string())
+    );
+    assert_eq!(
+        format_sensor_tooltip("", "Composite"),
+        Some("Composite".to_string())
+    );
+    let long_sub = "S".repeat(MAX_DISPLAY_FIELD_CHARS + 5);
+    let tip = format_sensor_tooltip(&long_sub, "").expect("non-empty tooltip");
+    assert_eq!(tip.chars().count(), MAX_DISPLAY_FIELD_CHARS);
+    assert!(tip.ends_with('…'));
+    const { assert!(MAX_ERROR_DISPLAY_CHARS >= MAX_DISPLAY_FIELD_CHARS) };
+}
+
+#[test]
+fn float_helpers_handle_subnormals_extremes_and_rounding() {
+    assert_eq!(sanitize_usage_percent(f32::MIN), 0.0);
+    assert_eq!(sanitize_usage_percent(f32::MAX), 100.0);
+    assert_eq!(sanitize_usage_percent(f32::MIN_POSITIVE), f32::MIN_POSITIVE);
+    assert_eq!(sanitize_usage_percent(100.0001), 100.0);
+    assert_eq!(sanitize_usage_percent(0.0).to_bits(), 0.0_f32.to_bits());
+    assert_eq!(sanitize_usage_percent(100.0), 100.0);
+
+    assert_eq!(format_nvme_temp_pill(0.0), "NVMe 0°C");
+    assert_eq!(format_nvme_temp_pill(-12.6), "NVMe -13°C");
+    assert_eq!(format_nvme_temp_pill(42.5), "NVMe 42°C");
+    assert_eq!(format_nvme_temp_pill(43.5), "NVMe 44°C");
+    assert_eq!(format_nvme_temp_pill(42.6), "NVMe 43°C");
+    assert!(format_nvme_temp_pill(f32::MAX).starts_with("NVMe "));
+    assert!(format_nvme_temp_pill(f32::MIN).starts_with("NVMe -"));
 }

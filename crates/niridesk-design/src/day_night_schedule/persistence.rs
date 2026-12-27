@@ -72,28 +72,145 @@ fn encode_schedule_json(schedule: &DayNightSchedule) -> Result<String, DayNightS
     Ok(body)
 }
 
-fn value_after_key<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    let quoted = format!("\"{key}\"");
-    let mut offset = 0;
-    while let Some(rel) = text[offset..].find(&quoted) {
-        let after_key = offset + rel + quoted.len();
-        let rest = text[after_key..].trim_start_matches([' ', '\t', '\r', '\n']);
-        if let Some(after_colon) = rest.strip_prefix(':') {
-            return Some(after_colon.trim_start_matches([' ', '\t', '\r', '\n']));
-        }
-        offset = after_key;
+/// Validate outer `{` / `}` JSON object framing (allowing RFC 8259 ASCII whitespace only)
+/// and reject concatenated or unclosed objects such as `{"a":1}{"b":2}` or `{"a":1`.
+fn strip_outer_json_object(text: &str) -> Option<&str> {
+    let trimmed = text.trim_matches([' ', '\t', '\r', '\n']);
+    let bytes = trimmed.as_bytes();
+    if bytes.first() != Some(&b'{') || bytes.last() != Some(&b'}') {
+        return None;
     }
-    None
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 && idx + 1 != bytes.len() {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if in_string || depth != 0 {
+        return None;
+    }
+    Some(&trimmed[1..trimmed.len() - 1])
 }
 
-fn extract_str<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    let inner = value_after_key(text, key)?.strip_prefix('"')?;
-    let end = inner.find('"')?;
-    Some(&inner[..end])
+/// Return the slice immediately after the last top-level `"<key>" :` entry in `inner`.
+///
+/// Scanning strictly at top-level depth (skipping string contents, backslash escapes, and nested
+/// objects/arrays) enforces JSON last-wins duplicate-key semantics without matching key-like text
+/// embedded inside string values.
+fn value_after_key<'a>(inner: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    let mut last_match = None;
+    let mut trailing_comma = false;
+    let skip_ws = |idx: &mut usize| {
+        while *idx < bytes.len() && matches!(bytes[*idx], b' ' | b'\t' | b'\r' | b'\n') {
+            *idx += 1;
+        }
+    };
+    while i < bytes.len() {
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] != b'"' {
+            return None;
+        }
+        trailing_comma = false;
+        let key_start = i + 1;
+        i += 1;
+        let mut escaped = false;
+        let mut closed = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            i += 1;
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                closed = true;
+                break;
+            }
+        }
+        if !closed {
+            return None;
+        }
+        let entry_key = &inner[key_start..i - 1];
+        skip_ws(&mut i);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i += 1;
+        skip_ws(&mut i);
+        if entry_key == key {
+            last_match = Some(&inner[i..]);
+        }
+        let mut in_string = false;
+        let mut esc = false;
+        let mut depth = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_string {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+            } else {
+                match b {
+                    b'"' => in_string = true,
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => depth = depth.checked_sub(1)?,
+                    b',' if depth == 0 => {
+                        trailing_comma = true;
+                        i += 1;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        if in_string || depth != 0 {
+            return None;
+        }
+    }
+    if trailing_comma {
+        return None;
+    }
+    last_match
 }
 
-fn extract_num(text: &str, key: &str) -> Option<f64> {
-    let rest = value_after_key(text, key)?;
+fn extract_str<'a>(inner: &'a str, key: &str) -> Option<&'a str> {
+    let val = value_after_key(inner, key)?.strip_prefix('"')?;
+    let end = val.find('"')?;
+    Some(&val[..end])
+}
+
+fn extract_num(inner: &str, key: &str) -> Option<f64> {
+    let rest = value_after_key(inner, key)?;
     let end = rest
         .find([',', '}', '\n', '\r', '\t', ' '])
         .unwrap_or(rest.len());
@@ -101,8 +218,8 @@ fn extract_num(text: &str, key: &str) -> Option<f64> {
     val.is_finite().then_some(val)
 }
 
-fn parse_exact_minute(text: &str, key: &str) -> Option<u16> {
-    let val = extract_num(text, key)?;
+fn parse_exact_minute(inner: &str, key: &str) -> Option<u16> {
+    let val = extract_num(inner, key)?;
     if !val.is_finite() || val.fract() != 0.0 || !(0.0..f64::from(MINUTES_PER_DAY)).contains(&val) {
         return None;
     }
@@ -114,14 +231,15 @@ pub(super) fn decode_schedule_json(text: &str) -> Option<DayNightSchedule> {
     if text.len() > MAX_SCHEDULE_BYTES {
         return None;
     }
-    let candidate = match extract_str(text, "kind")? {
+    let inner = strip_outer_json_object(text)?;
+    let candidate = match extract_str(inner, "kind")? {
         "off" => DayNightSchedule::Off,
         "fixed_clock" => DayNightSchedule::FixedClock {
-            day_start_min: parse_exact_minute(text, "day_start_min")?,
-            night_start_min: parse_exact_minute(text, "night_start_min")?,
+            day_start_min: parse_exact_minute(inner, "day_start_min")?,
+            night_start_min: parse_exact_minute(inner, "night_start_min")?,
         },
         "solar_latitude" => DayNightSchedule::SolarLatitude {
-            latitude_deg: extract_num(text, "latitude_deg")?,
+            latitude_deg: extract_num(inner, "latitude_deg")?,
         },
         _ => return None,
     };

@@ -93,7 +93,10 @@ pub(super) fn read_proc_thread_count() -> u32 {
     parse_status_threads(&text)
 }
 
-/// Parse the `Threads:` field from `/proc/self/status` text, defaulting to `1` when missing.
+/// Parse the `Threads:` field from `/proc/self/status` text, defaulting to `1` when missing or
+/// invalid and clamping `0` to `1` (a live process reading `/proc/self/status` always has at least
+/// one thread; clamping after `find_map` keeps the first parseable `Threads:` line authoritative
+/// while preserving the `>= 1` contract expected by `read_proc_thread_count`).
 pub(super) fn parse_status_threads(text: &str) -> u32 {
     text.lines()
         .find_map(|line| {
@@ -101,6 +104,7 @@ pub(super) fn parse_status_threads(text: &str) -> u32 {
                 .and_then(|rest| rest.trim().parse::<u32>().ok())
         })
         .unwrap_or(1)
+        .max(1)
 }
 
 /// Count open DMA-BUF file descriptors under `/proc/self/fd` and sum their `fdinfo` sizes in MiB.
@@ -270,6 +274,8 @@ Private_Dirty:      1536 kB
         assert_eq!(parse_status_threads("Name:\tstage\nThreads:\t6\n"), 6);
         assert_eq!(parse_status_threads("Threads:   3\n"), 3);
         assert_eq!(parse_status_threads("Name:\tstage\n"), 1);
+        assert_eq!(parse_status_threads("Threads:\t0\n"), 1);
+        assert_eq!(parse_status_threads("Threads:\t0\nThreads:\t9\n"), 1);
         assert_eq!(parse_status_threads("Threads:\tinvalid\n"), 1);
 
         assert_eq!(

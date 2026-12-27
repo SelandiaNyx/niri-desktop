@@ -51,6 +51,17 @@ pub use self::types::{
     MonkeyThresholds, StageReport,
 };
 
+/// Compute signed RSS delta (`final_kib - baseline_kib`) using `i128` arithmetic clamped to
+/// `i64::MIN..=i64::MAX`, avoiding wraparound or debug overflow on extreme `u64` readings.
+fn compute_rss_delta_kib(baseline_kib: u64, final_kib: u64) -> i64 {
+    let delta = i128::from(final_kib) - i128::from(baseline_kib);
+    i64::try_from(delta).unwrap_or(if delta.is_negative() {
+        i64::MIN
+    } else {
+        i64::MAX
+    })
+}
+
 /// Execute all 5 Chaos Monkey stages deterministically against `config.socket_path`.
 pub async fn run_monkey_suite(
     config: MonkeyConfig,
@@ -224,7 +235,7 @@ pub async fn run_monkey_suite(
         wait_for_reclaim_settled(&mut client, &config.socket_path, config.reclaim_settle_ms)
             .await?;
 
-    let rss_delta_kib = (final_health.rss_kib as i64) - (baseline_health.rss_kib as i64);
+    let rss_delta_kib = compute_rss_delta_kib(baseline_health.rss_kib, final_health.rss_kib);
     let fd_delta = i64::from(final_health.open_fds) - i64::from(baseline_health.open_fds);
 
     if final_snapshot.daemon_pid != initial_snapshot.daemon_pid {

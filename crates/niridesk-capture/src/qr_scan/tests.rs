@@ -145,12 +145,7 @@ fn parses_wifi_payload_with_escapes_open_networks_and_vendor_fields() {
 }
 
 #[test]
-fn wifi_summary_with_empty_some_password_exhibits_inconsistency() {
-    // NOTE: Prod inconsistency in `payload.rs` (`WifiPayload::summary` checks
-    // `self.password.is_some()` instead of `self.copyable_password().is_some()`).
-    // Manually constructed `WifiPayload { password: Some(""), .. }` claims a password is ready
-    // in `summary()`, while `copyable_password()` is `None` and `preferred_copy_text()` returns
-    // the SSID.
+fn wifi_summary_with_empty_some_password_matches_copyable_password() {
     let w = WifiPayload {
         auth: "WPA2".into(),
         ssid: "GuestNet".into(),
@@ -159,8 +154,16 @@ fn wifi_summary_with_empty_some_password_exhibits_inconsistency() {
     };
     assert_eq!(w.copyable_password(), None);
     assert_eq!(QrPayload::Wifi(w.clone()).preferred_copy_text(), "GuestNet");
-    assert!(w.summary(UiLocale::ZhCn).contains("含密码"));
-    assert!(w.summary(UiLocale::EnUs).contains("password ready"));
+    assert!(!w.summary(UiLocale::ZhCn).contains("含密码"));
+    assert!(!w.summary(UiLocale::EnUs).contains("password ready"));
+
+    let with_pw = WifiPayload {
+        password: Some("s3cr3t".into()),
+        ..w
+    };
+    assert_eq!(with_pw.copyable_password(), Some("s3cr3t"));
+    assert!(with_pw.summary(UiLocale::ZhCn).contains("含密码"));
+    assert!(with_pw.summary(UiLocale::EnUs).contains("password ready"));
 }
 
 #[test]
@@ -172,11 +175,9 @@ fn classifies_urls_and_plain_text_without_executing() {
 
     assert!(is_inert_http_url("HTTPS://EXAMPLE.ORG/PATH"));
     assert!(is_inert_http_url("http://ab"));
+    assert!(is_inert_http_url("http://a"));
+    assert!(is_inert_http_url("HTTP://a"));
     assert!(is_inert_http_url("https://a"));
-    // NOTE: Prod bug in `payload.rs:241`: `is_inert_http_url` compares `s.len() > "https://".len()`
-    // (8) regardless of scheme, so valid 1-char `http://a` (len 8) is rejected while `https://a`
-    // (len 9) is accepted.
-    assert!(!is_inert_http_url("http://a"));
     assert!(!is_inert_http_url("https://"));
     assert!(!is_inert_http_url("http://"));
     assert!(!is_inert_http_url("ftp://example.org/file"));
@@ -245,12 +246,16 @@ fn rejects_all_bidi17_controls65_and_unicode_ws18_in_urls_and_summaries() {
         );
     }
 
-    // NOTE: In `payload.rs` (`sanitize_qr_display_preview`), only `\r` and `\n` become `' '`;
-    // `\t`, `\x0B`, `\x0C`, and `\u{0085}` are dropped as controls, fusing adjacent tokens.
-    let tab_text = QrPayload::Text("alpha\tbeta".into());
-    assert_eq!(tab_text.summary(UiLocale::EnUs), "Text: alphabeta");
-    let nl_text = QrPayload::Text("alpha\nbeta".into());
-    assert_eq!(nl_text.summary(UiLocale::EnUs), "Text: alpha beta");
+    // All 6 whitespace controls map to `' '` so adjacent tokens never fuse.
+    for ws_ctrl in ['\t', '\n', '\x0B', '\x0C', '\r', '\u{0085}'] {
+        let text = QrPayload::Text(format!("alpha{ws_ctrl}beta"));
+        assert_eq!(
+            text.summary(UiLocale::EnUs),
+            "Text: alpha beta",
+            "whitespace control U+{:04X} must map to space",
+            ws_ctrl as u32
+        );
+    }
 
     // Wi-Fi SSID containing only control/Bidi chars falls back to localized Unnamed label.
     let mut invisible_ssid: String = BIDI_ALL_17.to_string();

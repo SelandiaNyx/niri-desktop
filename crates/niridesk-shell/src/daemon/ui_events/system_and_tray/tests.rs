@@ -100,10 +100,7 @@ fn wifi_needs_auth_label_handles_empty_unicode_and_special_ssids() {
 }
 
 #[test]
-fn wifi_needs_auth_label_template_holds_for_bidi_controls_ws_and_long_ssids() {
-    // NOTE: Real prod behavior observation — `radio_and_modes::wifi_needs_auth_label` interpolates
-    // `ssid` verbatim into the OSD string without stripping Unicode Bidi overrides or C0/C1
-    // control characters (e.g. `\u{202E}`, `\x1b`, `\n`) from an untrusted AP broadcast name.
+fn wifi_needs_auth_label_sanitizes_bidi_controls_ws_and_keeps_long_ssids() {
     for ch in ALL_17_BIDI
         .iter()
         .copied()
@@ -113,10 +110,21 @@ fn wifi_needs_auth_label_template_holds_for_bidi_controls_ws_and_long_ssids() {
         let ssid = format!("ap{ch}5g");
         let zh = wifi_needs_auth_label(UiLocale::ZhCn, &ssid);
         let en = wifi_needs_auth_label(UiLocale::EnUs, &ssid);
-        assert!(zh.starts_with("连接 ") && zh.ends_with(" 需要密码，请在 Studio 网络页输入"));
-        assert!(en.starts_with(&ssid) && en.ends_with(" requires a password — open Studio Network"));
+        let expected = if ch.is_whitespace() { "ap 5g" } else { "ap5g" };
+        assert_eq!(zh, format!("连接 {expected} 需要密码，请在 Studio 网络页输入"), "{ch:?}");
+        assert_eq!(en, format!("{expected} requires a password — open Studio Network"), "{ch:?}");
         assert!(!contains_cjk(&en), "CJK leaked into EnUs for {ch:?}");
     }
+
+    let spoof = "  \u{202E}Cafe\r\n\tFree\x1b[31m\0\u{2066}  ";
+    assert_eq!(
+        wifi_needs_auth_label(UiLocale::ZhCn, spoof),
+        "连接 Cafe Free[31m 需要密码，请在 Studio 网络页输入"
+    );
+    assert_eq!(
+        wifi_needs_auth_label(UiLocale::EnUs, spoof),
+        "Cafe Free[31m requires a password — open Studio Network"
+    );
 
     let long_ssid = "网络📶".repeat(512);
     let zh_long = wifi_needs_auth_label(UiLocale::ZhCn, &long_ssid);
@@ -271,25 +279,45 @@ fn resolve_polkit_cancel_cookie_handles_unicode_ws_and_boundary_values() {
         );
     }
 
-    // NOTE: Real prod asymmetry — `power_and_polkit::resolve_polkit_cancel_cookie` trims
-    // `requested`, but returns `active` verbatim WITHOUT trimming. A whitespace-only `active`
-    // cookie therefore passes `!cancel_cookie.is_empty()` in `handle_power_or_polkit_event`
-    // and is forwarded to `BackendCommand::CancelPolkit`.
+    // Both `requested` and `active` are stripped of Bidi/controls and trimmed symmetrically.
     assert_eq!(
         resolve_polkit_cancel_cookie(String::new(), Some("   ".to_string())),
-        "   "
+        ""
     );
     assert_eq!(
         resolve_polkit_cancel_cookie("   ".to_string(), Some("  act-2  ".to_string())),
-        "  act-2  "
+        "act-2"
     );
-
-    // NOTE: Invisible Bidi/ZWSP characters are not `char::is_whitespace()`, so a ZWSP-only
-    // `requested` cookie is treated as explicit and shadows `active`.
     assert_eq!(
         resolve_polkit_cancel_cookie("\u{200B}".to_string(), Some("act-2".to_string())),
-        "\u{200B}"
+        "act-2"
     );
+    assert_eq!(
+        resolve_polkit_cancel_cookie(
+            " \u{202E}\x07\x1b ".to_string(),
+            Some(" \u{2066}act-clean\u{FEFF}\x00 ".to_string())
+        ),
+        "act-clean"
+    );
+    assert_eq!(
+        resolve_polkit_cancel_cookie(
+            "\u{200B} req-clean\u{202E}\x07 ".to_string(),
+            Some("act-2".to_string())
+        ),
+        "req-clean"
+    );
+    for ch in ALL_17_BIDI.iter().copied().chain(all_65_controls()) {
+        assert_eq!(
+            resolve_polkit_cancel_cookie(ch.to_string(), Some(format!(" {ch}act{ch} "))),
+            "act",
+            "failed to strip {ch:?}"
+        );
+        assert_eq!(
+            resolve_polkit_cancel_cookie(String::new(), Some(ch.to_string())),
+            "",
+            "active-only {ch:?} should become empty"
+        );
+    }
 }
 
 #[test]

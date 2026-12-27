@@ -406,7 +406,12 @@ fn paint_pango_text(
     Ok(())
 }
 
-fn create_pango_layout(cr: &Context, text: &str, font_size_px: f64, bold: bool) -> pango::Layout {
+fn create_pango_layout(
+    cr: &Context,
+    text: &str,
+    font_size_px: f64,
+    bold: bool,
+) -> super::pango_guard::ScopedPangoLayout {
     create_pango_layout_styled(
         cr,
         text,
@@ -432,7 +437,8 @@ pub(crate) fn create_pango_layout_styled(
     font_size_px: f64,
     weight: Weight,
     tabular_numerals: bool,
-) -> pango::Layout {
+) -> super::pango_guard::ScopedPangoLayout {
+    let guard = super::pango_guard::PangoCairoGuard::acquire();
     // SAFETY: `cr.to_raw_none()` is a valid `cairo_t*`; `pango_cairo_create_layout` returns a fresh
     // owned `PangoLayout*` wrapped safely via `from_glib_full`.
     let layout = unsafe {
@@ -455,7 +461,7 @@ pub(crate) fn create_pango_layout_styled(
     unsafe {
         pango_cairo_update_layout(cr.to_raw_none(), layout.to_glib_none().0);
     }
-    layout
+    super::pango_guard::ScopedPangoLayout::new(layout, guard)
 }
 
 pub(crate) fn show_pango_layout(cr: &Context, layout: &pango::Layout) {

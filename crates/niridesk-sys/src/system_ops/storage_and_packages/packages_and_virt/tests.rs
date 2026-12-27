@@ -138,7 +138,7 @@ fn pacman_desc_strips_all_bidi_17_controls_65_and_bounds_utf8_bytes() {
     let bidi_all: String = BIDI_17.iter().collect();
     let ctrl_non_ws: String = all_controls_65()
         .into_iter()
-        .filter(|c| !matches!(c, '\n' | '\r'))
+        .filter(|c| !c.is_whitespace())
         .collect();
 
     let raw = format!(
@@ -148,6 +148,11 @@ fn pacman_desc_strips_all_bidi_17_controls_65_and_bounds_utf8_bytes() {
     assert_eq!(pkg.name, "yazi");
     assert_eq!(pkg.version, "1.0");
     assert_eq!(pkg.description, "fast tool");
+
+    // Whitespace controls (`\t`, `\x0B`, `\x0C`, `\u{0085}`) inside `%DESC%` map to `' '`.
+    let ws_ctrl_raw = "%NAME%\nyazi\n\n%DESC%\na\tb\x0Bc\x0Cd\u{0085}e\n";
+    let ws_pkg = parse_pacman_desc_entry(ws_ctrl_raw, &empty, &empty).expect("valid ws desc");
+    assert_eq!(ws_pkg.description, "a b c d e");
 
     // Name consisting solely of Bidi/control chars degrades to `None`.
     let ghost = format!("%NAME%\n{bidi_all}{ctrl_non_ws}\n");
@@ -362,8 +367,18 @@ fn parse_ufw_conf_enabled_handles_quotes_comments_case_boundaries_and_missing_fi
     fs::write(&conf, "ENABLED=yes\nENABLED=invalid\nENABLED=no\n").expect("write");
     assert_eq!(parse_ufw_conf_enabled(&conf), Some(false));
 
-    // NOTE: `trim_matches(['"', '\''])` accepts mismatched quote pairs like `"yes'`.
-    fs::write(&conf, "ENABLED=\"yes'\n").expect("write mismatched quotes");
+    // Mismatched or single-sided quotes must be rejected rather than partially stripped.
+    for bad in [
+        "ENABLED=\"yes'\n",
+        "ENABLED='no\"\n",
+        "ENABLED=\"yes\n",
+        "ENABLED=yes'\n",
+        "ENABLED=\"\"yes\"\"\n",
+    ] {
+        fs::write(&conf, bad).expect("write bad quotes");
+        assert_eq!(parse_ufw_conf_enabled(&conf), None, "must reject {bad:?}");
+    }
+    fs::write(&conf, "ENABLED=yes\nENABLED=\"no'\n").expect("write valid then bad");
     assert_eq!(parse_ufw_conf_enabled(&conf), Some(true));
 
     fs::write(&conf, "LOGLEVEL=low\n").expect("write");

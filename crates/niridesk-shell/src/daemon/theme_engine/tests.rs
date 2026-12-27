@@ -209,18 +209,20 @@ fn css_cache_key_handles_float_boundaries_and_opacity_zero_note() {
         CssCacheKey::from_theme(&r2).font_scale_bits
     );
 
-    // NOTE: In `types.rs::CssCacheKey::from_theme`, `opacity_bits` uses
-    // `theme.opacity_override.map_or(0, f32::to_bits)`, so `None` and `Some(0.0)` collide on `0`
-    // (while `Some(-0.0)` hashes distinctly as `0x8000_0000`).
+    // `opacity_bits` uses `Option<u32>` so `None`, `Some(0.0)`, and `Some(-0.0)` never collide.
     let mut op_zero = base.clone();
     op_zero.opacity_override = Some(0.0);
-    assert_eq!(
-        CssCacheKey::from_theme(&base).opacity_bits,
-        CssCacheKey::from_theme(&op_zero).opacity_bits
-    );
+    let k_none = CssCacheKey::from_theme(&base);
+    let k_zero = CssCacheKey::from_theme(&op_zero);
+    assert_eq!(k_none.opacity_bits, None);
+    assert_eq!(k_zero.opacity_bits, Some(0.0_f32.to_bits()));
+    assert_ne!(k_none, k_zero);
     let mut op_neg_zero = base;
     op_neg_zero.opacity_override = Some(-0.0);
-    assert_eq!(CssCacheKey::from_theme(&op_neg_zero).opacity_bits, 0x8000_0000);
+    let k_neg_zero = CssCacheKey::from_theme(&op_neg_zero);
+    assert_eq!(k_neg_zero.opacity_bits, Some(0x8000_0000));
+    assert_ne!(k_zero, k_neg_zero);
+    assert_ne!(k_none, k_neg_zero);
 }
 
 #[test]
@@ -496,12 +498,25 @@ fn day_night_scheduler_sync_from_disk_handles_missing_corrupt_dir_symlink_and_ov
     assert!(sched.sync_from_disk(&subdir));
     assert!(!sched.is_active());
 
-    // NOTE: In `solar_scheduler.rs::sync_from_disk`, the non-regular-file branch resets
-    // `last_file_mtime = None` (so replacing the dir with a regular file still reloads),
-    // though unlike the missing-file branch it does not reset `file_seen = false`.
+    // The non-regular-file branch resets both `file_seen = false` and `last_file_mtime = None`,
+    // so removing the directory afterwards does not emit a spurious change event.
+    assert!(!sched.file_seen);
     let _ = fs::remove_dir(&subdir);
-    assert!(sched.sync_from_disk(&subdir));
+    assert!(!sched.sync_from_disk(&subdir));
     assert!(!sched.is_active());
+
+    // Replacing a previously seen regular file with a directory clears `file_seen` as well.
+    let swap_path = dir.path().join("swap.json");
+    niridesk_design::save_day_night_schedule(&swap_path, &fixed).expect("save swap schedule");
+    assert!(sched.sync_from_disk(&swap_path));
+    assert!(sched.file_seen);
+    fs::remove_file(&swap_path).expect("remove swap file");
+    fs::create_dir(&swap_path).expect("replace with dir");
+    assert!(sched.sync_from_disk(&swap_path));
+    assert!(!sched.file_seen);
+    assert!(!sched.is_active());
+    fs::remove_dir(&swap_path).expect("remove swap dir");
+    assert!(!sched.sync_from_disk(&swap_path));
 }
 
 #[test]

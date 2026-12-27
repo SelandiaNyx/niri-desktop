@@ -78,7 +78,16 @@ pub fn parse_ufw_conf_enabled(conf_path: &Path) -> Option<bool> {
         if let Some((k, v)) = line.split_once('=')
             && k.trim().eq_ignore_ascii_case("ENABLED")
         {
-            let clean = v.trim().trim_matches(['"', '\'']);
+            let v_trimmed = v.trim();
+            let clean = v_trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| {
+                    v_trimmed
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                })
+                .unwrap_or(v_trimmed);
             if clean.eq_ignore_ascii_case("yes") {
                 found = Some(true);
             } else if clean.eq_ignore_ascii_case("no") {

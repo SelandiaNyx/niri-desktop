@@ -237,18 +237,43 @@ fn cpu_sdf_and_smin_guard_negative_nan_and_infinite_inputs() {
     assert!(cpu_smin(2.0, 2.0, -5.0).is_finite());
     assert!(cpu_smin(2.0, 2.0, 0.0).is_finite());
 
-    // NOTE: prod bug / gap in `reference.rs`: `cpu_squircle_sdf_grad` guards non-finite
-    // `hx`/`hy`/`r`/`p_exp`, but does NOT guard non-finite `px`/`py` (returns NaN when both
-    // `px` and `py` are NaN) or extreme finite coordinates (e.g. `f32::MAX` overflows `lp`).
-    let (d_both_nan, _) = cpu_squircle_sdf_grad(f32::NAN, f32::NAN, 26.0, 90.0, 10.0, 4.0);
-    assert!(d_both_nan.is_nan());
-    let (d_max, _) = cpu_squircle_sdf_grad(f32::MAX, f32::MAX, 26.0, 90.0, 10.0, 4.0);
-    assert!(d_max.is_infinite());
+    // Non-finite `px`/`py` sanitize to `0.0` and extreme finite coordinates (`±f32::MAX`) clamp
+    // `lp` overflow so both distance and outward gradient stay finite and unit-length.
+    for (px, py) in [
+        (f32::NAN, f32::NAN),
+        (f32::NAN, 1.0),
+        (1.0, f32::NAN),
+        (f32::INFINITY, f32::INFINITY),
+        (f32::INFINITY, 1.0),
+        (f32::NEG_INFINITY, f32::NEG_INFINITY),
+        (f32::MAX, f32::MAX),
+        (-f32::MAX, f32::MAX),
+        (f32::MAX, 0.0),
+    ] {
+        let (d, [gx, gy]) = cpu_squircle_sdf_grad(px, py, 26.0, 90.0, 10.0, 4.0);
+        assert!(
+            d.is_finite() && gx.is_finite() && gy.is_finite(),
+            "non-finite output for extreme coords ({px}, {py}): d={d}, g=({gx}, {gy})"
+        );
+        let len = (gx * gx + gy * gy).sqrt();
+        assert!(
+            (len - 1.0).abs() < 1e-3,
+            "non-unit gradient for extreme coords ({px}, {py}): len={len}"
+        );
+    }
 
-    // NOTE: prod bug / gap in `reference.rs`: `cpu_smin` guards non-finite `k`, but does NOT
-    // guard non-finite `a` or `b` because IEEE-754 `(a - b) * 0.0` evaluates to NaN.
-    assert!(cpu_smin(f32::NAN, 1.0, 4.0).is_nan());
-    assert!(cpu_smin(f32::INFINITY, 1.0, 4.0).is_nan());
+    // Non-finite `a`/`b` and extreme finite pairs (`±f32::MAX`) never produce NaN/Inf in `cpu_smin`.
+    assert_eq!(cpu_smin(f32::NAN, 1.0, 4.0), 1.0);
+    assert_eq!(cpu_smin(1.0, f32::NAN, 4.0), 1.0);
+    assert_eq!(cpu_smin(f32::INFINITY, 1.0, 4.0), 1.0);
+    assert_eq!(cpu_smin(1.0, f32::INFINITY, 4.0), 1.0);
+    assert_eq!(cpu_smin(f32::NEG_INFINITY, 1.0, 4.0), 1.0);
+    assert_eq!(cpu_smin(1.0, f32::NEG_INFINITY, 4.0), 1.0);
+    assert_eq!(cpu_smin(f32::NAN, f32::INFINITY, 4.0), 0.0);
+    assert_eq!(cpu_smin(f32::NEG_INFINITY, f32::INFINITY, 4.0), 0.0);
+    assert_eq!(cpu_smin(f32::MAX, -f32::MAX, 4.0), -f32::MAX);
+    assert_eq!(cpu_smin(-f32::MAX, f32::MAX, 4.0), -f32::MAX);
+    assert!(cpu_smin(-f32::MAX, -f32::MAX, f32::MAX).is_finite());
 }
 
 fn strip_glsl_line_comments(src: &str) -> String {

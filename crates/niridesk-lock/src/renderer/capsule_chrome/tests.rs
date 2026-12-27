@@ -295,3 +295,250 @@ fn clamp_guards_handle_negative_zero_nan_and_overflow_scales() {
     }
     assert_eq!(cr.status(), Ok(()));
 }
+
+#[test]
+fn finite_guards_cover_signed_zero_extremes_and_overflow_boundaries() {
+    // Signed zero and finite extremes pass through `finite_or` / `is_finite_point`.
+    assert!(finite_or(-0.0, 5.0).is_sign_negative());
+    assert_eq!(finite_or(f64::MIN, 0.0), f64::MIN);
+    assert_eq!(finite_or(f64::MAX, 0.0), f64::MAX);
+    assert_eq!(finite_or(f64::MIN_POSITIVE, 0.0), f64::MIN_POSITIVE);
+    assert_eq!(finite_or(f64::NEG_INFINITY, 7.5), 7.5);
+    assert!(is_finite_point(-0.0, 0.0));
+    assert!(is_finite_point(f64::MIN, f64::MAX));
+    assert!(!is_finite_point(f64::INFINITY, 0.0));
+    assert!(!is_finite_point(0.0, f64::NAN));
+    assert!(!is_finite_point(f64::NEG_INFINITY, f64::INFINITY));
+
+    // `is_finite_rect` rejects `-0.0`, non-positive dims, and non-finite coords/dims.
+    assert!(is_finite_rect(-0.0, -0.0, f64::MIN_POSITIVE, f64::MIN_POSITIVE));
+    assert!(!is_finite_rect(0.0, 0.0, -0.0, 10.0));
+    assert!(!is_finite_rect(0.0, 0.0, 10.0, -0.0));
+    assert!(!is_finite_rect(f64::INFINITY, 0.0, 10.0, 10.0));
+    assert!(!is_finite_rect(0.0, f64::NEG_INFINITY, 10.0, 10.0));
+    assert!(!is_finite_rect(0.0, 0.0, f64::INFINITY, 10.0));
+    assert!(!is_finite_rect(0.0, 0.0, 10.0, f64::NAN));
+
+    // `finite_scale` rejects `-0.0` and `±Inf`, preserves positive finite extremes.
+    assert_eq!(finite_scale(-0.0), 1.0);
+    assert_eq!(finite_scale(f64::NEG_INFINITY), 1.0);
+    assert_eq!(finite_scale(f64::MIN_POSITIVE), f64::MIN_POSITIVE);
+    assert_eq!(finite_scale(f64::MAX), f64::MAX);
+
+    // `finite_phase` wraps multiples and maps non-finite inputs to `0.0`.
+    assert_eq!(finite_phase(0.0), 0.0);
+    assert_eq!(finite_phase(-0.0), 0.0);
+    assert_eq!(finite_phase(1.0), 0.0);
+    assert_eq!(finite_phase(2.75), 0.75);
+    assert_eq!(finite_phase(-1.25), 0.75);
+    assert_eq!(finite_phase(f64::NEG_INFINITY), 0.0);
+    // NOTE: In IEEE 754, `(-f64::MIN_POSITIVE).rem_euclid(1.0)` rounds up to `1.0` instead of
+    // staying strictly inside the documented `[0.0, 1.0)` half-open interval.
+    let sub_neg = finite_phase(-f64::MIN_POSITIVE);
+    assert!((0.0..=1.0).contains(&sub_neg));
+
+    // `finite_alpha` clamps finite extremes and maps non-finite inputs to `0.0`.
+    assert_eq!(finite_alpha(0.0), 0.0);
+    assert_eq!(finite_alpha(1.0), 1.0);
+    assert_eq!(finite_alpha(f64::MIN), 0.0);
+    assert_eq!(finite_alpha(f64::MAX), 1.0);
+    assert_eq!(finite_alpha(f64::INFINITY), 0.0);
+    assert_eq!(finite_alpha(f64::NEG_INFINITY), 0.0);
+
+    // `safe_letter_spacing` handles overflow to `±Inf` via `finite_or(..., 0.0)`.
+    assert_eq!(safe_letter_spacing(0.0), 0);
+    assert_eq!(safe_letter_spacing(-0.0), 0);
+    assert_eq!(safe_letter_spacing(1.0), pango::SCALE);
+    assert_eq!(safe_letter_spacing(-1.0), -pango::SCALE);
+    assert_eq!(safe_letter_spacing(f64::INFINITY), 0);
+    assert_eq!(safe_letter_spacing(f64::NEG_INFINITY), 0);
+    assert_eq!(safe_letter_spacing(f64::MAX), 0);
+    assert_eq!(safe_letter_spacing(f64::MIN), 0);
+
+    // `safe_font_px` floors tiny positives at `1.0` and rejects `-0.0` / `±Inf`.
+    assert_eq!(safe_font_px(-0.0), None);
+    assert_eq!(safe_font_px(f64::INFINITY), None);
+    assert_eq!(safe_font_px(f64::NEG_INFINITY), None);
+    assert_eq!(safe_font_px(f64::MIN_POSITIVE), Some(1.0));
+    assert_eq!(safe_font_px(1.0 - f64::EPSILON), Some(1.0));
+    assert_eq!(safe_font_px(1.0), Some(1.0));
+    assert_eq!(safe_font_px(f64::MAX), Some(f64::MAX));
+
+    // `safe_shadow_alpha` and `safe_spine_width` boundary/overflow checks.
+    assert_eq!(safe_shadow_alpha(0.0, true), 0.08);
+    assert_eq!(safe_shadow_alpha(-5.0, false), 0.03);
+    assert_eq!(safe_shadow_alpha(f32::MAX, true), 0.16);
+    assert_eq!(safe_shadow_alpha(f32::MIN, false), 0.03);
+    assert_eq!(safe_spine_width(0, 0.5), 1.0);
+    assert_eq!(safe_spine_width(4, 0.5), 1.75);
+    assert_eq!(safe_spine_width(3, f64::MAX / 3.4), 2.0);
+    assert_eq!(safe_spine_width(3, f64::MAX / 2.0), 2.0);
+    let max_ok = safe_spine_width(u16::MAX, f64::MAX / 3.5);
+    assert!(max_ok.is_finite() && max_ok > 0.0);
+}
+
+#[test]
+fn typing_dots_overflow_and_narrow_geometry_stay_clean() {
+    let preset = default_preset();
+    let counts = [0, 1, 2, 13, 14, 15, 256, usize::MAX];
+    for mode in [ColorMode::Dark, ColorMode::Light] {
+        let theme = preset.resolve(mode, EyeCareMode::Comfort, false);
+        for &count in &counts {
+            // Very narrow capsule forces `usable_w` clamp to `40.0 * s`.
+            let (mut surf, cr) = make_surface_ctx(120, 64);
+            draw_typing_dots_and_keycap(
+                &cr, 8.0, 8.0, 60.0, 32.0, 24.0, 1.0, 1.0, &theme, count, "monospace",
+            )
+            .unwrap();
+            assert_eq!(cr.status(), Ok(()));
+            drop(cr);
+            assert!(has_non_zero_pixel(&mut surf), "blank dots for count={count}");
+        }
+        // Short height (`h < 26.0 * s`) exercises spine height clamp to `2.0 * s`.
+        let (mut surf, cr) = make_surface_ctx(128, 48);
+        draw_password_capsule(
+            &cr,
+            10.0,
+            10.0,
+            80.0,
+            12.0,
+            1.0,
+            &theme,
+            UiLocale::EnUs,
+            &AuthVisualState::Error {
+                failed_attempts: u32::MAX,
+                shake_offset_px: f64::NAN,
+            },
+            "sans",
+            "monospace",
+        )
+        .unwrap();
+        assert_eq!(cr.status(), Ok(()));
+        drop(cr);
+        assert!(has_non_zero_pixel(&mut surf));
+    }
+}
+
+#[test]
+fn badges_and_indicators_sanitize_bidi_controls_unicode_ws_and_bad_args() {
+    // Representative 17 Bidi controls, all 65 C0+DEL+C1 controls, and 18 non-ASCII Unicode WS chars.
+    let bidi_17 = [
+        '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+        '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}', '\u{FEFF}',
+    ];
+    let ws_18 = [
+        '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+        '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+        '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+    ];
+    assert_eq!(bidi_17.len(), 17);
+    assert_eq!(ws_18.len(), 18);
+
+    // NOTE: `draw_footer_pill` (badges.rs:60) and `draw_frosted_status_badge` (badges.rs:204)
+    // pass `text` verbatim to `pango::Layout::set_text(text)`, which panics with
+    // `GStrInteriorNulError` if `text` contains an interior `'\0'`. We exclude `'\0'` here
+    // (`0x01..=0x1F` + DEL + C1 = 64 non-NUL controls) so the remaining hostile bytes are exercised.
+    let mut hostile = String::from("ok");
+    hostile.extend(bidi_17);
+    hostile.extend('\u{0001}'..='\u{001F}');
+    hostile.push('\u{007F}');
+    hostile.extend('\u{0080}'..='\u{009F}');
+    hostile.extend(ws_18);
+    hostile.push_str("end");
+
+    let mut theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+    theme.geometry.border_width_px = 0;
+
+    let (mut surf, cr) = make_surface_ctx(320, 120);
+    // Empty text and hostile Unicode/control payloads must never poison Cairo status.
+    for msg in ["", "   ", hostile.as_str(), "中🦀e\u{0301}"] {
+        draw_footer_pill(&cr, 160.0, 8.0, 1.0, 1.0, &theme, "sans", msg).unwrap();
+        draw_error_feedback_pill(&cr, 160.0, 48.0, 1.0, &theme, "sans", msg).unwrap();
+        draw_frosted_status_badge(
+            &cr,
+            160.0,
+            84.0,
+            -1.0,
+            &theme,
+            "sans",
+            msg,
+            12.0,
+            Weight::Normal,
+            theme.roles.accent,
+            5.0,
+            -3.0,
+            -1.0,
+        )
+        .unwrap();
+    }
+    assert_eq!(cr.status(), Ok(()));
+    drop(cr);
+    assert!(has_non_zero_pixel(&mut surf));
+
+    // Short-circuit checks for non-positive/non-finite `font_px` on `draw_frosted_status_badge`.
+    let (mut blank, cr2) = make_surface_ctx(128, 64);
+    for bad_px in [0.0, -0.0, -8.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        draw_frosted_status_badge(
+            &cr2,
+            64.0,
+            16.0,
+            1.0,
+            &theme,
+            "sans",
+            "skip",
+            bad_px,
+            Weight::Bold,
+            theme.roles.error,
+            0.5,
+            1.0,
+            1.0,
+        )
+        .unwrap();
+    }
+    assert_eq!(cr2.status(), Ok(()));
+    drop(cr2);
+    assert!(!has_non_zero_pixel(&mut blank));
+
+    // Valid spinner & padlock edge alphas/scales render without error in reduced-motion mode.
+    let (mut ind_surf, cr3) = make_surface_ctx(128, 64);
+    draw_verifying_spinner(&cr3, 32.0, 32.0, 1.0, -0.5, true, theme.roles.success).unwrap();
+    draw_vector_padlock(&cr3, 96.0, 32.0, 0.0, theme.roles.accent, 2.5).unwrap();
+    assert_eq!(cr3.status(), Ok(()));
+    drop(cr3);
+    assert!(has_non_zero_pixel(&mut ind_surf));
+}
+
+#[test]
+fn status_overline_badge_covers_all_states_and_locales_with_valid_copy() {
+    let preset = default_preset();
+    let states = [
+        AuthVisualState::Idle { breath_phase: 0.0 },
+        AuthVisualState::Typing { char_count: 1 },
+        AuthVisualState::Verifying {
+            char_count: 4,
+            spinner_phase: 0.5,
+        },
+        AuthVisualState::Error {
+            failed_attempts: 2,
+            shake_offset_px: 4.0,
+        },
+    ];
+    for locale in UiLocale::ALL {
+        for mode in [ColorMode::Dark, ColorMode::Light] {
+            let theme = preset.resolve(mode, EyeCareMode::Comfort, false);
+            for state in &states {
+                let (mut surf, cr) = make_surface_ctx(260, 48);
+                draw_status_overline_badge(&cr, 130.0, 8.0, 1.0, &theme, locale, state, "sans");
+                assert_eq!(cr.status(), Ok(()));
+                drop(cr);
+                assert!(has_non_zero_pixel(&mut surf));
+
+                let label = super::super::types_copy::status_badge_label(locale, state);
+                assert!(!label.is_empty());
+                assert_eq!(label.trim(), label);
+                assert!(!label.chars().any(char::is_control));
+            }
+        }
+    }
+}

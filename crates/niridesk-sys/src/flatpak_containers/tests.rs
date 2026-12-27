@@ -631,6 +631,15 @@ fn docker_and_podman_parsers_cover_fallbacks_ports_errors_and_limits() {
     assert_eq!(parse_docker_ps_json_lines(&docker_many).ok().map(|v| v.len()), Some(512));
     let podman_many = format!("[{}]", podman_arr.join(","));
     assert_eq!(parse_podman_ps_json(&podman_many).ok().map(|v| v.len()), Some(512));
+
+    // Leading invalid entries (> MAX_CONTAINERS = 512) must not drop a trailing valid container.
+    let mut podman_skip: Vec<String> = (0..520)
+        .map(|i| if i % 2 == 0 { "123".into() } else { r#"{"ID":"-bad","Names":"x"}"#.into() })
+        .collect();
+    podman_skip.push(r#"{"Id":"valid999","Names":"kept","Image":"alpine","State":"running"}"#.into());
+    let kept = parse_podman_ps_json(&format!("[{}]", podman_skip.join(","))).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].id, "valid999");
 }
 
 #[test]

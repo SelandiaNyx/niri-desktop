@@ -123,7 +123,7 @@ fn paint_selector_and_capsule(
     // Place selector row cleanly above the banner/capsule zone.
     let selector_gap = (12.0 * s).round();
     let selector_h = (42.0 * s * fs.clamp(0.95, 1.18)).round();
-    let half_w = ((capsule_w - selector_gap) * 0.5).floor();
+    let half_w = ((capsule_w - selector_gap) * 0.5).floor().max(0.0);
     let base_selector_y =
         (capsule_y - selector_h - (54.0 * s).round()).max(rule_y + (16.0 * s).round());
     let selector_left = (center_x - capsule_w * 0.5).round();
@@ -137,7 +137,7 @@ fn paint_selector_and_capsule(
     let session_rect = HitRect {
         x: selector_left + half_w + selector_gap,
         y: base_selector_y,
-        w: capsule_w - half_w - selector_gap,
+        w: (capsule_w - half_w - selector_gap).max(0.0),
         h: selector_h,
     };
 

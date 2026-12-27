@@ -74,6 +74,7 @@ impl DayNightSchedulerState {
         };
         if !m.file_type().is_file() {
             let changed = self.is_active();
+            self.file_seen = false;
             self.last_file_mtime = None;
             self.set_schedule(DayNightSchedule::Off);
             return changed;

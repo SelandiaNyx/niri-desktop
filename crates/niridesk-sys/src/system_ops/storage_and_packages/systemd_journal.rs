@@ -20,17 +20,22 @@ const MAX_JOURNAL_ENTRIES: usize = 2000;
 const MAX_JOURNAL_ARRAY_BYTES: usize = 64 * 1024;
 const MAX_SYSTEMD_UNITS: usize = 4096;
 
-/// Strip control and canonical 17-char Bidi/format characters and cap UTF-8 byte length.
+/// Normalize whitespace control chars to `' '`, strip other control and canonical 17-char
+/// Bidi/format characters, and cap UTF-8 byte length.
 pub(super) fn sanitize_single_line_text(raw: &str, max_bytes: usize) -> String {
     let mut out = String::with_capacity(raw.len().min(max_bytes));
     for ch in raw.chars() {
-        if ch.is_control() || is_bidi_or_invisible_format(ch) {
+        let mapped = if ch.is_whitespace() && ch.is_control() {
+            ' '
+        } else if ch.is_control() || is_bidi_or_invisible_format(ch) {
             continue;
-        }
-        if out.len().saturating_add(ch.len_utf8()) > max_bytes {
+        } else {
+            ch
+        };
+        if out.len().saturating_add(mapped.len_utf8()) > max_bytes {
             break;
         }
-        out.push(ch);
+        out.push(mapped);
     }
     out
 }
@@ -269,43 +274,41 @@ pub fn sanitize_journal_message(raw: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
+        // 7-bit (`ESC [`) or 8-bit C1 (`U+009B`) CSI: params/interm 0x20..=0x3f, final 0x40..=0x7e.
+        if (b == 0x1b && bytes.get(i + 1) == Some(&b'['))
+            || (b == 0xC2 && bytes.get(i + 1) == Some(&0x9B))
+        {
+            i += 2;
+            while i < bytes.len() && (0x20..=0x3f).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() && (0x40..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            continue;
+        }
         if b == 0x1b {
             // ESC sequence
             if i + 1 < bytes.len() {
-                match bytes[i + 1] {
-                    b'[' => {
-                        // CSI sequence: ESC [ <params 0x30..=0x3f>* <interm 0x20..=0x2f>* <final 0x40..=0x7e>
-                        i += 2;
-                        while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                if bytes[i + 1] == b']' {
+                    // OSC sequence terminated by BEL (0x07) or ST (ESC \)
+                    i += 2;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
                             i += 1;
+                            break;
                         }
-                        if i < bytes.len() {
-                            i += 1;
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
                         }
-                        continue;
+                        i += 1;
                     }
-                    b']' => {
-                        // OSC sequence terminated by BEL (0x07) or ST (ESC \)
-                        i += 2;
-                        while i < bytes.len() {
-                            if bytes[i] == 0x07 {
-                                i += 1;
-                                break;
-                            }
-                            if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                                i += 2;
-                                break;
-                            }
-                            i += 1;
-                        }
-                        continue;
-                    }
-                    _ => {
-                        // 2-byte ESC sequence (e.g. ESC c, ESC =, ESC >)
-                        i += 2;
-                        continue;
-                    }
+                    continue;
                 }
+                // 2-byte ESC sequence (e.g. ESC c, ESC =, ESC >)
+                i += 2;
+                continue;
             }
             i += 1;
             continue;
@@ -358,13 +361,14 @@ pub fn parse_journalctl_json_lines(ndjson: &str, keyword_filter: &str) -> Vec<Jo
         };
         let message = sanitize_journal_message(&raw_message);
 
-        let unit = obj
-            .get("_SYSTEMD_USER_UNIT")
-            .or_else(|| obj.get("_SYSTEMD_UNIT"))
-            .or_else(|| obj.get("SYSLOG_IDENTIFIER"))
-            .and_then(Value::as_str)
-            .map(|s| sanitize_single_line_text(s, 256))
-            .filter(|s| !s.is_empty())
+        let unit = ["_SYSTEMD_USER_UNIT", "_SYSTEMD_UNIT", "SYSLOG_IDENTIFIER"]
+            .into_iter()
+            .find_map(|key| {
+                obj.get(key)
+                    .and_then(Value::as_str)
+                    .map(|s| sanitize_single_line_text(s, 256))
+                    .filter(|s| !s.trim().is_empty())
+            })
             .unwrap_or_else(|| "system".to_string());
 
         if !kw.is_empty()
@@ -383,11 +387,11 @@ pub fn parse_journalctl_json_lines(ndjson: &str, keyword_filter: &str) -> Vec<Jo
             .get("PRIORITY")
             .and_then(|v| {
                 v.as_str()
-                    .and_then(|s| s.parse::<u8>().ok())
-                    .or_else(|| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or_else(|| v.as_u64())
             })
-            .unwrap_or(6)
-            .min(7);
+            .map(|n| n.min(7) as u8)
+            .unwrap_or(6);
         let pid = obj
             .get("_PID")
             .and_then(Value::as_str)

@@ -65,15 +65,17 @@ pub fn unescape_proc_mounts_field(raw: &str) -> String {
             && i + 3 < bytes.len()
             && bytes[i + 1..i + 4].iter().all(|b| matches!(b, b'0'..=b'7'))
         {
-            let val = ((bytes[i + 1] - b'0') << 6)
-                | ((bytes[i + 2] - b'0') << 3)
-                | (bytes[i + 3] - b'0');
-            out.push(val);
-            i += 4;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
+            let val = (u16::from(bytes[i + 1] - b'0') << 6)
+                | (u16::from(bytes[i + 2] - b'0') << 3)
+                | u16::from(bytes[i + 3] - b'0');
+            if let Ok(byte) = u8::try_from(val) {
+                out.push(byte);
+                i += 4;
+                continue;
+            }
         }
+        out.push(bytes[i]);
+        i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -168,18 +170,24 @@ pub fn collect_udisks2_removable(objects: &UdisksManagedObjects) -> Vec<Removabl
         if dev_path.is_empty() {
             continue;
         }
-        let mountpoint = ifaces
+        let mountpoints: Vec<String> = ifaces
             .get("org.freedesktop.UDisks2.Filesystem")
             .and_then(|fs_i| fs_i.get("MountPoints"))
             .and_then(|v| Vec::<Vec<u8>>::try_from(v.clone()).ok())
-            .and_then(|mps| mps.into_iter().next())
-            .map(|b| decode_cstr_bytes(&b))
-            .filter(|s| !s.is_empty());
-        if let Some(ref m) = mountpoint
-            && PROTECTED_SYSTEM_MOUNTPOINTS.contains(&m.as_str())
+            .map(|mps| {
+                mps.into_iter()
+                    .map(|b| decode_cstr_bytes(&b))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if mountpoints
+            .iter()
+            .any(|m| PROTECTED_SYSTEM_MOUNTPOINTS.contains(&m.as_str()))
         {
             continue;
         }
+        let mountpoint = mountpoints.into_iter().next();
 
         let is_removable = block
             .get("Drive")

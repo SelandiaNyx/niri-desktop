@@ -88,15 +88,7 @@ fn sanitize_path_display_collapses_all_18_unicode_whitespace_chars() {
         assert_eq!(sanitize_path_display(&format!("{ws}/a{ws}")), "/a", "ws-edges {ws:?}");
 
         let out = sanitize_path_display(&format!("/a{ws}{ws}b"));
-        // NOTE: Real prod bug — `toolbar.rs:54` guards `c.is_whitespace()` with `!c.is_control()`,
-        // so VT (\u{000B}), FF (\u{000C}), and NEL (\u{0085}) are silently dropped and fuse
-        // adjacent tokens (`/ab`) instead of collapsing to `' '` like `niridesk_sys::text_sanitize`
-        // (documented in `domains/sanitize.rs:8-10`).
-        if matches!(ws, '\u{000B}' | '\u{000C}' | '\u{0085}') {
-            assert_eq!(out, "/ab", "current drop bug for {ws:?}");
-        } else {
-            assert_eq!(out, "/a b", "expected single space collapse for {ws:?}");
-        }
+        assert_eq!(out, "/a b", "expected single space collapse for {ws:?}");
     }
 }
 
@@ -110,11 +102,9 @@ fn sanitize_path_display_handles_all_c0_del_and_c1_controls() {
         assert!(!out.chars().any(char::is_control), "control remained for {ch:?}: {out:?}");
         assert!(!out.chars().any(is_bidi_or_invisible_format), "bidi remained for {ch:?}");
         assert!(out.starts_with("/a") && out.ends_with('b'), "broken tokens for {ch:?}: {out:?}");
-        if matches!(ch, '\r' | '\n' | '\t') {
+        if ch.is_whitespace() {
             assert_eq!(out, "/a b", "expected space collapse for {ch:?}");
         } else {
-            // NOTE: Includes VT (\u{000B}), FF (\u{000C}), and NEL (\u{0085}) which are dropped
-            // rather than collapsed to `' '` because of `!c.is_control()` in `toolbar.rs:54`.
             assert_eq!(out, "/ab", "expected control drop for {ch:?}");
         }
     }
@@ -185,7 +175,7 @@ fn format_fixed_dir_display_compacts_home_and_guards_edge_cases() {
 
 #[test]
 fn format_fixed_dir_display_rejects_partial_prefix_and_normalizes_separators() {
-    let cases: [DirCase<'_>; 10] = [
+    let cases: [DirCase<'_>; 13] = [
         // Component-aware: `/home/user2` must not match `/home/user`.
         ("/home/user2/Walls", Some("/home/user"), "/home/user2/Walls"),
         ("/home/user/Walls", Some("/home/user/"), "~/Walls"),
@@ -196,8 +186,11 @@ fn format_fixed_dir_display_rejects_partial_prefix_and_normalizes_separators() {
         ("/", Some("/home/user"), "/"),
         ("/home/user/.local/share/walls", Some("/home/user"), "~/.local/share/walls"),
         ("/home/user/a/../Walls", Some("/home/user"), "~/a/../Walls"),
-        // NOTE: Whitespace-only or Bidi-only child after `$HOME/` leaves a trailing `~/`.
-        ("/home/user/\u{202E}", Some("/home/user"), "~/"),
+        // Whitespace-only, Bidi-only, or control-only child after `$HOME/` compacts to `~`.
+        ("/home/user/\u{202E}", Some("/home/user"), "~"),
+        ("/home/user/\t\u{000B}\u{000C}\u{0085}", Some("/home/user"), "~"),
+        ("/home/user/\x07\x1b", Some("/home/user"), "~"),
+        ("/home/user/", Some("/home/user"), "~"),
     ];
     for (path, home, expected) in cases {
         assert_eq!(
@@ -207,14 +200,14 @@ fn format_fixed_dir_display_rejects_partial_prefix_and_normalizes_separators() {
         );
     }
 
-    // NOTE: Newline directly after `$HOME/` becomes a space after `~/`.
+    // Leading whitespace directly after `$HOME/` is trimmed before prepending `~/`.
     assert_eq!(
         format_fixed_dir_display(Path::new("/home/user/\r\nWalls"), Some(Path::new("/home/user"))),
-        "~/ Walls"
+        "~/Walls"
     );
     assert_eq!(
         format_fixed_dir_display(Path::new("/home/user/   "), Some(Path::new("/home/user"))),
-        "~/"
+        "~"
     );
 }
 

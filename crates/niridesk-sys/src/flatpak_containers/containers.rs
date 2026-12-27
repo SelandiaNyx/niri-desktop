@@ -266,8 +266,8 @@ pub fn parse_podman_ps_json(raw: &str) -> Result<Vec<LiveContainerInfo>, SystemO
         let arr: Vec<serde_json::Value> = serde_json::from_str(trimmed)?;
         return Ok(arr
             .iter()
-            .take(MAX_CONTAINERS)
             .filter_map(|v| value_to_live_container(ContainerRuntime::Podman, v))
+            .take(MAX_CONTAINERS)
             .collect());
     }
     let mut out = Vec::new();

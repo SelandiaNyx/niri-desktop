@@ -69,7 +69,7 @@ pub(super) fn format_group_op_result(
     summary: &GroupOpSummary,
     locale: UiLocale,
 ) -> String {
-    let handled = summary.succeeded + summary.already_exited;
+    let handled = summary.succeeded.saturating_add(summary.already_exited);
     match locale {
         UiLocale::ZhCn => {
             if summary.failed > 0 || summary.skipped_protected > 0 {

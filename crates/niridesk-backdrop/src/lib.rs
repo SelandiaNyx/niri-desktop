@@ -18,6 +18,7 @@
 //! - Direct `libpangocairo-1.0` FFI calls only pass live valid `cairo_t*` and `PangoLayout*`.
 
 pub mod glass;
+pub mod pango_guard;
 pub mod text_and_badges;
 pub mod wallpaper;
 
@@ -47,6 +48,7 @@ pub use glass::{
     draw_contrast_scrim_halo, draw_liquid_glass_specular_rim, glass_surface_alpha, hero_font_scale,
     optical_scale, pill_corner_radius, rounded_rect, set_rgb_alpha, theme_font_scale,
 };
+pub use pango_guard::{PangoCairoGuard, ScopedPangoLayout};
 pub use text_and_badges::{
     BatteryBadgeSpec, create_pango_layout, draw_battery_badge, draw_centered_text,
     draw_centered_text_inner, draw_vertically_centered_text, hero_clock_colon_rise_ratio,

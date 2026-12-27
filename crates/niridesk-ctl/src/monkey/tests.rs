@@ -30,6 +30,7 @@ use crate::actions::format_response_human;
 use crate::cli::parse_cli_request;
 use crate::mock_daemon::{FaultInjection, MockShellHarness};
 
+use super::compute_rss_delta_kib;
 use super::helpers::{connect_client, wait_for_reclaim_settled, write_report_atomic};
 use super::malformed_ipc::{
     run_desktop_mode_validation_fuzz, run_malformed_ipc_fuzz, run_studio_card_validation_fuzz,
@@ -89,10 +90,7 @@ async fn malformed_ipc_fuzz_rejects_all_bad_frames_and_keeps_ping_healthy() {
 #[tokio::test]
 async fn malformed_ipc_fuzz_catches_permissive_server_accepting_trailing_garbage() {
     // Spawn a deliberately buggy raw Unix server that ignores headers/trailing bytes and replies Pong.
-    let temp_dir = std::env::temp_dir().join(format!(
-        "niridesk-ctl-permissive-{}",
-        std::process::id()
-    ));
+    let temp_dir = std::env::temp_dir().join(format!("niridesk-ctl-permissive-{}", std::process::id()));
     let _ = fs::remove_dir_all(&temp_dir);
     fs::create_dir_all(&temp_dir).unwrap();
     let sock_path = temp_dir.join("buggy.sock");
@@ -145,9 +143,7 @@ async fn malformed_ipc_fuzz_catches_permissive_server_accepting_trailing_garbage
         .await
         .expect("connect buggy server");
     let mut latency = LatencyTracker::default();
-    let out = run_malformed_ipc_fuzz(&cfg, &mut client, &mut latency)
-        .await
-        .expect("fuzz completes");
+    let out = run_malformed_ipc_fuzz(&cfg, &mut client, &mut latency).await.expect("fuzz completes");
 
     srv.abort();
     let _ = fs::remove_dir_all(&temp_dir);
@@ -246,10 +242,7 @@ async fn stage5_spatial_glass_v2_matrix_recovers_hidden_rail_and_restores_state(
     let final_snap = harness.state.lock().await.snapshot.clone();
     assert_eq!(final_snap.rail_visible, initial_snapshot.rail_visible);
     assert_eq!(final_snap.rail_style, initial_snapshot.rail_style);
-    assert_eq!(
-        final_snap.rail_show_telemetry,
-        initial_snapshot.rail_show_telemetry
-    );
+    assert_eq!(final_snap.rail_show_telemetry, initial_snapshot.rail_show_telemetry);
     assert_eq!(final_snap.rail_edge, initial_snapshot.rail_edge);
 }
 
@@ -410,52 +403,12 @@ async fn mock_daemon_rail_style_mirrors_island_namespaces_and_cli_formatting() {
 
 #[test]
 fn write_report_atomic_enforces_0600_rejects_symlinks_and_supports_legacy_json() {
-    let temp_dir = std::env::temp_dir().join(format!(
-        "niridesk-ctl-report-sec-{}",
-        std::process::id()
-    ));
+    let temp_dir = std::env::temp_dir().join(format!("niridesk-ctl-report-sec-{}", std::process::id()));
     let _ = fs::remove_dir_all(&temp_dir);
     fs::create_dir_all(&temp_dir).unwrap();
 
     // Legacy JSON lacking Wave 3B additive fields MUST still deserialize cleanly.
-    let legacy_json = r#"{
-        "passed": true,
-        "seed": 1,
-        "rounds": 1,
-        "daemon_pid_initial": 100,
-        "daemon_pid_final": 100,
-        "baseline_rss_kib": 1024,
-        "final_rss_kib": 1024,
-        "rss_delta_kib": 0,
-        "baseline_open_fds": 10,
-        "final_open_fds": 10,
-        "fd_delta": 0,
-        "total_operations": 5,
-        "total_duration_ms": 1,
-        "overall_latency": {
-            "count": 5,
-            "min_us": 10,
-            "mean_us": 20,
-            "p50_us": 20,
-            "p95_us": 30,
-            "p99_us": 40,
-            "max_us": 40
-        },
-        "dbus_notifications_sent": 0,
-        "dbus_notifications_closed": 0,
-        "presets_exercised": [],
-        "corner_profiles_exercised": [],
-        "gtk_warnings": [],
-        "thresholds": {
-            "max_rss_delta_kib": 24576,
-            "max_fd_delta": 4,
-            "max_p95_latency_us": 8000,
-            "max_p99_latency_us": 16000,
-            "max_single_stall_us": 50000
-        },
-        "stages": [],
-        "failures": []
-    }"#;
+    let legacy_json = r#"{"passed":true,"seed":1,"rounds":1,"daemon_pid_initial":100,"daemon_pid_final":100,"baseline_rss_kib":1024,"final_rss_kib":1024,"rss_delta_kib":0,"baseline_open_fds":10,"final_open_fds":10,"fd_delta":0,"total_operations":5,"total_duration_ms":1,"overall_latency":{"count":5,"min_us":10,"mean_us":20,"p50_us":20,"p95_us":30,"p99_us":40,"max_us":40},"dbus_notifications_sent":0,"dbus_notifications_closed":0,"presets_exercised":[],"corner_profiles_exercised":[],"gtk_warnings":[],"thresholds":{"max_rss_delta_kib":24576,"max_fd_delta":4,"max_p95_latency_us":8000,"max_p99_latency_us":16000,"max_single_stall_us":50000},"stages":[],"failures":[]}"#;
     let decoded: MonkeySuiteReport =
         serde_json::from_str(legacy_json).expect("legacy report deserializes cleanly");
     assert!(decoded.rail_styles_exercised.is_empty());
@@ -507,11 +460,10 @@ async fn desktop_mode_validation_fuzz_rejects_invalid_actions_and_keeps_ping_hea
 
 #[test]
 fn decode_frame_from_slice_enforces_exact_header_and_size_bounds() {
-    let make_header =
-        |magic: [u8; 2], version: u8, codec: u8, len: u32| -> [u8; FRAME_HEADER_LEN] {
-            let le = len.to_le_bytes();
-            [magic[0], magic[1], version, codec, le[0], le[1], le[2], le[3]]
-        };
+    let make_header = |magic: [u8; 2], version: u8, codec: u8, len: u32| -> [u8; FRAME_HEADER_LEN] {
+        let le = len.to_le_bytes();
+        [magic[0], magic[1], version, codec, le[0], le[1], le[2], le[3]]
+    };
 
     // Sub-header lengths (0..FRAME_HEADER_LEN) always fail with UnexpectedEof.
     for trunc_len in [0usize, 1, 2, FRAME_HEADER_LEN - 1] {
@@ -603,10 +555,7 @@ fn decode_frame_from_slice_enforces_exact_header_and_size_bounds() {
 
 #[tokio::test]
 async fn malformed_ipc_fuzz_flags_silent_eof_on_oversized_header() {
-    let temp_dir = std::env::temp_dir().join(format!(
-        "niridesk-ctl-silent-eof-{}",
-        std::process::id()
-    ));
+    let temp_dir = std::env::temp_dir().join(format!("niridesk-ctl-silent-eof-{}", std::process::id()));
     let _ = fs::remove_dir_all(&temp_dir);
     fs::create_dir_all(&temp_dir).unwrap();
     let sock_path = temp_dir.join("silent.sock");
@@ -633,9 +582,7 @@ async fn malformed_ipc_fuzz_flags_silent_eof_on_oversized_header() {
                         Ok(None) => break,
                         // Deliberate defect: silently close on MAX_FRAME_BYTES + 1 instead of
                         // returning Error(InvalidArgument).
-                        Err(IpcError::FrameTooLarge { size })
-                            if size == MAX_FRAME_BYTES.saturating_add(1) =>
-                        {
+                        Err(IpcError::FrameTooLarge { size }) if size == MAX_FRAME_BYTES.saturating_add(1) => {
                             break;
                         }
                         Err(_) => {
@@ -660,9 +607,7 @@ async fn malformed_ipc_fuzz_flags_silent_eof_on_oversized_header() {
         .await
         .expect("connect silent-eof server");
     let mut latency = LatencyTracker::default();
-    let out = run_malformed_ipc_fuzz(&cfg, &mut client, &mut latency)
-        .await
-        .expect("fuzz completes");
+    let out = run_malformed_ipc_fuzz(&cfg, &mut client, &mut latency).await.expect("fuzz completes");
 
     srv.abort();
     let _ = fs::remove_dir_all(&temp_dir);
@@ -677,4 +622,28 @@ async fn malformed_ipc_fuzz_flags_silent_eof_on_oversized_header() {
             && joined.contains("closed silently with EOF"),
         "expected silent EOF failure on oversized_len_max_plus_1, got: {joined}"
     );
+}
+
+#[test]
+fn compute_rss_delta_kib_clamps_extreme_u64_boundaries() {
+    let cases = [
+        (0, 0, 0),
+        (100, 250, 150),
+        (250, 100, -150),
+        (0, i64::MAX as u64, i64::MAX),
+        (0, (i64::MAX as u64) + 1, i64::MAX),
+        (0, u64::MAX, i64::MAX),
+        (i64::MAX as u64, 0, -i64::MAX),
+        ((i64::MAX as u64) + 1, 0, i64::MIN),
+        (u64::MAX, 0, i64::MIN),
+        (u64::MAX, u64::MAX, 0),
+        (u64::MAX, i64::MAX as u64, i64::MIN),
+        (u64::MAX, (i64::MAX as u64) - 1, i64::MIN),
+        (i64::MAX as u64, u64::MAX, i64::MAX),
+        (u64::MAX - 1, u64::MAX, 1),
+        (u64::MAX, u64::MAX - 1, -1),
+    ];
+    for (baseline, final_rss, expected) in cases {
+        assert_eq!(compute_rss_delta_kib(baseline, final_rss), expected);
+    }
 }

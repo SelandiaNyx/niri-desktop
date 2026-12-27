@@ -57,7 +57,10 @@ pub fn parse_lsblk_disks_json(raw: &str) -> HashMap<String, LsblkDiskMeta> {
     };
 
     let mut map = HashMap::new();
-    for item in devs.iter().take(MAX_LSBLK_ENTRIES) {
+    for item in devs {
+        if map.len() >= MAX_LSBLK_ENTRIES {
+            break;
+        }
         let Some(name) = item
             .get("name")
             .and_then(Value::as_str)
@@ -142,9 +145,9 @@ pub fn parse_smartctl_json(raw: &str) -> SmartCtlParsed {
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .take(MAX_SMARTCTL_MESSAGES)
                 .filter_map(|m| m.get("string").and_then(Value::as_str))
                 .filter_map(|s| sanitize_single_line(s, MAX_DETAIL_CHARS))
+                .take(MAX_SMARTCTL_MESSAGES)
                 .collect()
         })
         .unwrap_or_default();

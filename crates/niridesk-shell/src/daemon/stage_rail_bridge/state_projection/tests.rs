@@ -536,19 +536,21 @@ fn rail_state_projects_media_edge_cases_app_grouping_and_scalar_clamps() {
     assert_eq!(s.apps[0].window_count, 12);
     assert_eq!(s.apps[0].window_id, 10);
     assert_eq!(s.apps[0].title, "Focused");
-    // NOTE: Real prod bug in `state_projection/sections.rs::project_media`:
-    // `track.title.trim().is_empty()` is false for Bidi/zero-width-only titles like `" \u{200B} "`,
-    // so `project_media` skips fallback to `track.player_identity` and emits `None` after sanitizing.
-    assert_eq!(s.media_label, None);
+    // Bidi/zero-width-only title must sanitize BEFORE checking emptiness so it falls back to `player_identity`.
+    assert_eq!(s.media_label.as_deref(), Some("MPV"));
     assert_eq!(s.media_progress_permille, Some(1000));
     // `build_stage_rail_state` saturates at `u8::MAX`, then `.sanitized()` caps `active_cast_count` to 99.
     assert_eq!(s.active_cast_count, 99);
     assert!(s.active_cast_dynamic);
     assert_eq!(s.active_cast_label.as_deref(), Some("DYN 260"));
 
-    // ASCII-whitespace-only title DOES fall back to sanitized `player_identity`.
-    model.mpris.as_mut().expect("mpris").title = "   \t\n  ".into();
-    assert_eq!(build_stage_rail_state(&model).media_label.as_deref(), Some("MPV"));
+    // ASCII-whitespace, control, Bidi, and extra-invisible-only titles all fall back cleanly.
+    for empty_title in ["   \t\n  ", "\u{202E}\u{2066}\x07\x1b", "\u{00AD}\u{2061}\u{FEFF}"] {
+        model.mpris.as_mut().expect("mpris").title = empty_title.into();
+        assert_eq!(build_stage_rail_state(&model).media_label.as_deref(), Some("MPV"));
+    }
+    model.mpris.as_mut().expect("mpris").player_identity = "\u{200B}\x07".into();
+    assert_eq!(build_stage_rail_state(&model).media_label, None);
 
     model.brightness_available = true;
     model.mpris.as_mut().expect("mpris").length_us = Some(0);

@@ -414,9 +414,8 @@ fn format_group_op_result_covers_all_summary_branches_and_flags_overflow() {
         assert_eq!(validate_single_language_copy(UiLocale::EnUs, &en), Ok(()));
     }
 
-    // NOTE: `format_group_op_result` (formatters.rs:72) computes
-    // `summary.succeeded + summary.already_exited` with unchecked `+` instead of `saturating_add`.
-    // Test the exact boundary `usize::MAX + 0` without triggering debug overflow panic.
+    // Exact `usize::MAX` boundary and saturating overflow guard (must never panic).
+    let max_str = usize::MAX.to_string();
     let near_max = GroupOpSummary {
         requested: usize::MAX,
         succeeded: usize::MAX,
@@ -426,7 +425,28 @@ fn format_group_op_result_covers_all_summary_branches_and_flags_overflow() {
         first_error: None,
     };
     let max_en = format_group_op_result("已终止", "Terminated", &near_max, UiLocale::EnUs);
-    assert!(max_en.contains(&usize::MAX.to_string()));
+    assert!(max_en.contains(&max_str));
+
+    let overflowing_cases = [
+        (usize::MAX, 1, 0, 0),
+        (usize::MAX, usize::MAX, usize::MAX, usize::MAX),
+    ];
+    for (succeeded, already_exited, skipped_protected, failed) in overflowing_cases {
+        let s = GroupOpSummary {
+            requested: usize::MAX,
+            succeeded,
+            already_exited,
+            skipped_protected,
+            failed,
+            first_error: None,
+        };
+        let zh = format_group_op_result("已终止", "Terminated", &s, UiLocale::ZhCn);
+        let en = format_group_op_result("已终止", "Terminated", &s, UiLocale::EnUs);
+        assert!(zh.contains(&format!("已处理 {max_str} 个进程")), "unexpected zh: {zh:?}");
+        assert!(en.contains(&format!("handled {max_str} processes")), "unexpected en: {en:?}");
+        assert_eq!(validate_single_language_copy(UiLocale::ZhCn, &zh), Ok(()));
+        assert_eq!(validate_single_language_copy(UiLocale::EnUs, &en), Ok(()));
+    }
 }
 
 #[test]

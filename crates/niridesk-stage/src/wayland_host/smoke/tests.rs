@@ -275,8 +275,9 @@ fn parse_smaps_rollup_handles_unicode_ws_duplicates_overflow_and_controls() {
 #[test]
 fn parse_status_threads_boundaries_overflow_bidi_and_controls() {
     assert_eq!(parse_status_threads(""), 1);
-    // NOTE: prod `parse_status_threads` accepts `0` verbatim even though its fallback is `1`.
-    assert_eq!(parse_status_threads("Threads:\t0\n"), 0);
+    // `0` threads is impossible for a live process; clamped to `1` and first parseable line wins.
+    assert_eq!(parse_status_threads("Threads:\t0\n"), 1);
+    assert_eq!(parse_status_threads("Threads:\t0\nThreads:\t9\n"), 1);
     assert_eq!(parse_status_threads("Threads:\t1\n"), 1);
     assert_eq!(
         parse_status_threads(&format!("Threads:\t{}\n", u32::MAX)),

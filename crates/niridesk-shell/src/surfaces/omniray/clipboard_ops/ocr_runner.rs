@@ -223,6 +223,17 @@ fn read_stream_bounded(mut reader: impl Read, max_bytes: usize) -> (Vec<u8>, boo
     let truncated = buf.len() > max_bytes;
     if truncated {
         buf.truncate(max_bytes);
+        // Drain a bounded tail so children emitting > max_bytes do not immediately
+        // fail with exit 141 (SIGPIPE) before the caller receives truncated output.
+        let mut sink = [0u8; 4096];
+        let mut drained = 0usize;
+        let max_drain = 8 * 1024 * 1024usize;
+        while drained < max_drain {
+            match reader.read(&mut sink) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained = drained.saturating_add(n),
+            }
+        }
     }
     (buf, truncated)
 }

@@ -155,10 +155,10 @@ fn parse_string_array_field(obj: &Map<String, Value>, key: &str) -> Vec<String> 
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .take(MAX_AUR_DEP_ENTRIES)
                 .filter_map(Value::as_str)
                 .map(|s| sanitize_single_line(s, MAX_AUR_LABEL_CHARS))
                 .filter(|s| !s.is_empty())
+                .take(MAX_AUR_DEP_ENTRIES)
                 .collect()
         })
         .unwrap_or_default()
@@ -189,7 +189,10 @@ pub fn parse_aur_rpc_v5_results(json_str: &str) -> Result<Vec<AurRpcPackageInfo>
 
     let cap = results.len().min(MAX_AUR_RPC_RESULTS);
     let mut out = Vec::with_capacity(cap);
-    for item in results.iter().take(MAX_AUR_RPC_RESULTS) {
+    for item in results {
+        if out.len() >= MAX_AUR_RPC_RESULTS {
+            break;
+        }
         let Some(rec) = item.as_object() else {
             continue;
         };

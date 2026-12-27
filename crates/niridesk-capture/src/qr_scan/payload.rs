@@ -57,16 +57,17 @@ impl WifiPayload {
         } else {
             ""
         };
+        let has_password = self.copyable_password().is_some();
         match locale {
             UiLocale::ZhCn => {
-                if self.password.is_some() {
+                if has_password {
                     format!("Wi-Fi：{ssid_display}（{auth_label}）{hidden_suffix}，含密码")
                 } else {
                     format!("Wi-Fi：{ssid_display}（{auth_label}）{hidden_suffix}")
                 }
             }
             UiLocale::EnUs => {
-                if self.password.is_some() {
+                if has_password {
                     format!("Wi-Fi: {ssid_display} ({auth_label}){hidden_suffix} — password ready")
                 } else {
                     format!("Wi-Fi: {ssid_display} ({auth_label}){hidden_suffix}")
@@ -219,11 +220,12 @@ pub(super) fn is_bidi_or_control(ch: char) -> bool {
 }
 
 /// Strip control and Unicode Bidi spoofing characters for safe single-line UI display previews,
-/// turning CR/LF line breaks into single spaces.
+/// turning whitespace controls (`\t`, `\n`, `\x0B`, `\x0C`, `\r`, `\u{0085}`) into single spaces
+/// so adjacent tokens do not fuse.
 pub(super) fn sanitize_qr_display_preview(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
-        if matches!(ch, '\r' | '\n') {
+        if matches!(ch, '\t' | '\n' | '\x0B' | '\x0C' | '\r' | '\u{0085}') {
             out.push(' ');
         } else if !is_bidi_or_control(ch) {
             out.push(ch);
@@ -237,9 +239,14 @@ pub(super) fn sanitize_qr_display_preview(s: &str) -> String {
 /// links — never for auto-launching.
 pub fn is_inert_http_url(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
-    (lower.starts_with("http://") || lower.starts_with("https://"))
-        && s.len() > "https://".len()
-        && !s.chars().any(|c| c.is_whitespace() || is_bidi_or_control(c))
+    let scheme_len = if lower.starts_with("https://") {
+        "https://".len()
+    } else if lower.starts_with("http://") {
+        "http://".len()
+    } else {
+        return false;
+    };
+    s.len() > scheme_len && !s.chars().any(|c| c.is_whitespace() || is_bidi_or_control(c))
 }
 
 /// Parse a ZXing/standard `WIFI:T:<auth>;S:<ssid>;P:<pass>;H:<hidden>;;` payload.

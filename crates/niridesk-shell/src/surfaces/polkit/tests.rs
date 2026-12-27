@@ -296,3 +296,119 @@ fn sanitize_polkit_text_utf8_malformed_style_and_idempotence_matrix() {
         }
     }
 }
+
+#[test]
+fn sanitize_polkit_text_handles_18_non_control_unicode_ws_and_ansi_spoofing() {
+    /// The 18 non-ASCII, non-control Unicode White_Space scalar values.
+    const NON_CONTROL_UNICODE_WS_18: [char; 18] = [
+        '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+        '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+        '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+    ];
+    for ch in NON_CONTROL_UNICODE_WS_18 {
+        let s = format!("{ch}auth{ch}{ch}prompt{ch}");
+        let clean = sanitize_polkit_text(&s, 32);
+        assert_eq!(clean, "auth prompt", "non-control WS U+{:04X}", ch as u32);
+        assert!(!clean.contains(ch), "raw WS leaked U+{:04X}", ch as u32);
+    }
+
+    // ANSI CSI / OSC escape sequences lose control bytes (ESC, BEL, C1 CSI).
+    assert_eq!(sanitize_polkit_text("\x1B[31mroot\x1B[0m", 64), "[31mroot[0m");
+    assert_eq!(sanitize_polkit_text("\x1B]0;title\x07ok", 64), "]0;titleok");
+    assert_eq!(sanitize_polkit_text("\u{009B}1;32madmin", 64), "1;32madmin");
+
+    // RLO filename/action spoofing and nested Bidi isolates collapse cleanly.
+    assert_eq!(
+        sanitize_polkit_text("document\u{202E}txt.exe", 64),
+        "documenttxt.exe"
+    );
+    assert_eq!(
+        sanitize_polkit_text("\u{2066}\u{2067}\u{2068}org.free\u{200B}desktop\u{2069}\u{2069}\u{2069}", 64),
+        "org.freedesktop"
+    );
+
+    // Stripped Bidi/control chars do not consume truncation budget.
+    let mut padded = String::new();
+    for _ in 0..120 {
+        padded.push('\u{202E}');
+        padded.push('\x07');
+    }
+    padded.push_str(&"u".repeat(MAX_POLKIT_USERNAME_CHARS));
+    assert_eq!(
+        sanitize_polkit_text(&padded, MAX_POLKIT_USERNAME_CHARS),
+        "u".repeat(MAX_POLKIT_USERNAME_CHARS)
+    );
+
+    // Multi-line spoofed escalation lines collapse into a single space-delimited line.
+    let multiline = "Verify\r\npassword\u{2028}for\u{2029}system\u{0085}update";
+    assert_eq!(
+        sanitize_polkit_text(multiline, MAX_POLKIT_MESSAGE_CHARS),
+        "Verify password for system update"
+    );
+}
+
+#[test]
+fn sanitize_polkit_text_handles_large_inputs_and_extreme_caps_without_panic() {
+    // Huge noise-only payload collapses to empty.
+    let noise: String = "\u{202E}\u{0000}\u{0085}\u{3000}".repeat(2_500);
+    assert_eq!(sanitize_polkit_text(&noise, MAX_POLKIT_MESSAGE_CHARS), "");
+
+    // Huge multibyte payload truncates strictly to `max_chars` with trailing ellipsis.
+    for (limit, unit) in [
+        (MAX_POLKIT_MESSAGE_CHARS, "中"),
+        (MAX_POLKIT_ACTION_ID_CHARS, "é"),
+        (MAX_POLKIT_USERNAME_CHARS, "🦀"),
+        (MAX_POLKIT_ERROR_CHARS, "Ж"),
+    ] {
+        let huge = unit.repeat(limit * 4);
+        let out = sanitize_polkit_text(&huge, limit);
+        assert_eq!(out.chars().count(), limit);
+        assert!(out.ends_with('…'));
+        assert_eq!(sanitize_polkit_text(&out, limit), out);
+    }
+
+    // Extreme cap values never overflow.
+    for cap in [usize::MAX - 1, usize::MAX] {
+        assert_eq!(sanitize_polkit_text("safe", cap), "safe");
+        assert_eq!(sanitize_polkit_text("  a\u{202E}b  ", cap), "ab");
+    }
+
+    // Word boundary right before ellipsis trims trailing space without exceeding `max_chars`.
+    assert_eq!(sanitize_polkit_text("abc def", 4), "abc…");
+    assert_eq!(sanitize_polkit_text("abc def", 5), "abc…");
+    assert_eq!(sanitize_polkit_text("abc def", 6), "abc d…");
+    assert_eq!(sanitize_polkit_text("abc def", 7), "abc def");
+}
+
+#[test]
+fn polkit_static_copy_pairs_are_distinct_bounded_and_sanitize_idempotently() {
+    for &pair in ALL_STATIC_COPY_PAIRS {
+        let (zh, en): CopyPair = pair;
+        assert_ne!(zh, en, "static copy pair must differ across locales: {zh:?}");
+        for locale in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let text = tr_pair(locale, pair);
+            assert!(
+                text.chars().count() < MAX_POLKIT_ERROR_CHARS,
+                "static copy unexpectedly long: {text:?}"
+            );
+            assert!(
+                !text.contains("  "),
+                "double ASCII space in static copy: {text:?}"
+            );
+            assert!(
+                !text.chars().any(|c| c.is_whitespace() && c != ' '),
+                "non-space whitespace in static copy: {text:?}"
+            );
+            assert_eq!(
+                sanitize_polkit_text(text, MAX_POLKIT_MESSAGE_CHARS),
+                text,
+                "static copy mutated by sanitizer: {text:?}"
+            );
+        }
+    }
+
+    assert!(tr_pair(UiLocale::ZhCn, super::COPY_CANCEL_LABEL).contains("Esc"));
+    assert!(tr_pair(UiLocale::EnUs, super::COPY_CANCEL_LABEL).contains("Esc"));
+    assert!(tr_pair(UiLocale::ZhCn, super::COPY_SUBMIT_LABEL).contains("Enter"));
+    assert!(tr_pair(UiLocale::EnUs, super::COPY_SUBMIT_LABEL).contains("Enter"));
+}

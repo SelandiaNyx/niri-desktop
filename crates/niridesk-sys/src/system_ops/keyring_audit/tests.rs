@@ -217,13 +217,26 @@ session optional pam_gnome_keyring.so # auto_start
         assert!(!pam_text_has_keyring_rule(fake, "auth", false), "false positive on {fake:?}");
     }
 
-    // NOTE: `pam_rules.rs` line 31 uses `tokens[0].trim_start_matches('-')` instead of
-    // `strip_prefix('-')`, so repeated dashes like `--auth` are accepted as `auth`.
-    assert!(pam_text_has_keyring_rule(
+    // Repeated leading dashes (e.g. `--auth`, `---session`, `--password`) are invalid PAM syntax
+    // and must be rejected; only a single optional `-` prefix is allowed.
+    for bad_prefix in [
         "--auth optional pam_gnome_keyring.so\n",
-        "auth",
-        false
-    ));
+        "---auth optional pam_gnome_keyring.so\n",
+        "--session optional pam_gnome_keyring.so auto_start\n",
+        "--password optional pam_gnome_keyring.so\n",
+    ] {
+        let kind = if bad_prefix.contains("session") {
+            "session"
+        } else if bad_prefix.contains("password") {
+            "password"
+        } else {
+            "auth"
+        };
+        assert!(
+            !pam_text_has_keyring_rule(bad_prefix, kind, kind == "session"),
+            "must reject repeated dash prefix in {bad_prefix:?}"
+        );
+    }
 }
 
 #[test]
@@ -303,6 +316,14 @@ session    include      system-local-login
     let comment_anchor = "# auth include system-local-login\nauth required pam_unix.so\n";
     let out_comment = render_greetd_pam_with_keyring(comment_anchor).unwrap();
     assert!(out_comment.find("pam_unix.so").unwrap() < out_comment.find("pam_gnome_keyring.so").unwrap());
+
+    // Invalid `--auth` / `--password` anchors are ignored by patchers and valid rules are still added.
+    let dbl_dash_greetd = "--auth include system-local-login\nauth required pam_unix.so\n";
+    let out_dbl = render_greetd_pam_with_keyring(dbl_dash_greetd).unwrap();
+    assert!(out_dbl.find("pam_unix.so").unwrap() < out_dbl.find("pam_gnome_keyring.so").unwrap());
+    let dbl_dash_passwd = "--password include system-auth\npassword required pam_unix.so\n";
+    let out_dbl_pw = render_passwd_pam_with_keyring(dbl_dash_passwd).unwrap();
+    assert!(out_dbl_pw.find("pam_unix.so").unwrap() < out_dbl_pw.find("pam_gnome_keyring.so").unwrap());
 
     // Already-configured text returns verbatim (including missing trailing newline).
     let already = "auth optional pam_gnome_keyring.so\nsession optional pam_gnome_keyring.so auto_start";

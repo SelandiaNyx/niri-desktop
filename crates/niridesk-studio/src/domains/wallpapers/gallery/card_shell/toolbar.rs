@@ -42,16 +42,17 @@ pub(super) struct GalleryToolbarParts {
     pub(super) rf_mature_btn: gtk4::Button,
 }
 
-/// Collapse `\r`/`\n`/`\t` and non-control whitespace runs before stripping the canonical 17
-/// Unicode Bidi/zero-width/BOM format chars and C0/C1 controls strictly at the GTK display
-/// boundary so spoofed `$HOME` or directory names cannot reorder labels or glue words together.
+/// Collapse all Unicode whitespace (including `\r`, `\n`, `\t`, `\u{000B}`, `\u{000C}`, and
+/// `\u{0085}`) *before* stripping the canonical 17 Unicode Bidi/zero-width/BOM format chars and
+/// remaining C0/C1 controls strictly at the GTK display boundary so spoofed `$HOME` or directory
+/// names cannot reorder labels or glue words together.
 pub(super) fn sanitize_path_display(raw: &str) -> String {
     let mut cleaned = String::with_capacity(raw.len());
     // Start true so leading whitespace is suppressed without a separate trim_start pass.
     let mut prev_space = true;
 
     for c in raw.chars() {
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
+        if c.is_whitespace() {
             if !prev_space {
                 cleaned.push(' ');
                 prev_space = true;
@@ -72,20 +73,22 @@ pub(super) fn sanitize_path_display(raw: &str) -> String {
 }
 
 /// Format the local wallpapers directory for display, compacting a non-root `home` prefix to
-/// `~/...` and sanitizing Bidi/control characters without altering the underlying `Path`.
+/// `~/...` (or `~` when the sanitized relative suffix is empty) and sanitizing Bidi/control
+/// characters without altering the underlying `Path`.
 pub(super) fn format_fixed_dir_display(path: &Path, home: Option<&Path>) -> String {
-    let raw = home
+    if let Some(rel) = home
         .filter(|h| !h.as_os_str().is_empty() && *h != Path::new("/"))
         .and_then(|h| path.strip_prefix(h).ok())
-        .map(|rel| {
-            if rel.as_os_str().is_empty() {
-                "~".to_string()
-            } else {
-                format!("~/{}", rel.display())
-            }
-        })
-        .unwrap_or_else(|| path.display().to_string());
-    sanitize_path_display(&raw)
+    {
+        let rel_cleaned = sanitize_path_display(&rel.display().to_string());
+        if rel_cleaned.is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{rel_cleaned}")
+        }
+    } else {
+        sanitize_path_display(&path.display().to_string())
+    }
 }
 
 /// Build the card header badge/cycle button plus the compact 2-row gallery toolbar.

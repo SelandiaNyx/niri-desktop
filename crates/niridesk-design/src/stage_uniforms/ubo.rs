@@ -222,13 +222,7 @@ impl ThemeUniformBlock {
         if to.is_reduced_motion() {
             return *to;
         }
-        let w = if t.is_finite() {
-            t.clamp(0.0, 1.0)
-        } else if t.is_sign_positive() && t.is_infinite() {
-            1.0
-        } else {
-            0.0
-        };
+        let w = clamp_unit(t);
         if w <= 0.0 {
             return *from;
         }

@@ -249,3 +249,299 @@ fn format_container_meta_and_name_sanitize_fields_and_omit_blank_segments() {
         "docker.io/ nginx:latest · Up 2hours"
     );
 }
+
+const ALL_17_BIDI_CHARS: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+const ALL_18_UNICODE_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+const MAX_SCAN_BYTES: usize = 64 * 1024;
+
+fn all_65_c0_c1_controls() -> Vec<char> {
+    let mut out = Vec::with_capacity(65);
+    for cp in 0x00_u32..=0x1F {
+        out.push(char::from_u32(cp).unwrap());
+    }
+    out.push('\u{007F}');
+    for cp in 0x80_u32..=0x9F {
+        out.push(char::from_u32(cp).unwrap());
+    }
+    assert_eq!(out.len(), 65);
+    out
+}
+
+#[test]
+fn runtime_chip_states_cover_unreachable_and_uninstalled_precedence() {
+    for loc in UiLocale::ALL {
+        // Docker uninstalled wins even if daemon_reachable is erroneously true.
+        let bad_docker = LiveContainersReport {
+            docker_installed: false,
+            docker_daemon_reachable: true,
+            ..LiveContainersReport::default()
+        };
+        let (dk, dt) = docker_chip_state(&bad_docker, loc);
+        assert_eq!(dk, BadgeKind::Neutral);
+        assert_eq!(validate_single_language_copy(loc, dt), Ok(()));
+
+        // Podman uninstalled ignores `probed = false` and `podman_reachable = true`.
+        let bad_podman = LiveContainersReport {
+            podman_installed: false,
+            podman_reachable: true,
+            ..LiveContainersReport::default()
+        };
+        let (pk_unprobed, pt_unprobed) = podman_chip_state(&bad_podman, false, loc);
+        let (pk_probed, pt_probed) = podman_chip_state(&bad_podman, true, loc);
+        assert_eq!((pk_unprobed, pt_unprobed), (pk_probed, pt_probed));
+        assert_eq!(pk_probed, BadgeKind::Neutral);
+        assert_eq!(validate_single_language_copy(loc, pt_probed), Ok(()));
+
+        // Installed Podman with `probed = false` always reports probing even if reachable.
+        let podman_ready = LiveContainersReport {
+            podman_installed: true,
+            podman_reachable: true,
+            ..LiveContainersReport::default()
+        };
+        let (pk_wait, pt_wait) = podman_chip_state(&podman_ready, false, loc);
+        let (pk_ok, pt_ok) = podman_chip_state(&podman_ready, true, loc);
+        assert_eq!(pk_wait, BadgeKind::Neutral);
+        assert_eq!(pk_ok, BadgeKind::Ok);
+        assert_ne!(pt_wait, pt_ok);
+        assert_eq!(validate_single_language_copy(loc, pt_wait), Ok(()));
+        assert_eq!(validate_single_language_copy(loc, pt_ok), Ok(()));
+    }
+}
+
+#[test]
+fn empty_containers_message_precedence_and_permission_edge_cases() {
+    let empty_err = LiveContainersReport {
+        docker_installed: true,
+        docker_error: Some(String::new()),
+        ..LiveContainersReport::default()
+    };
+    assert!(!is_docker_permission_denied(&LiveContainersReport::default()));
+    assert!(!is_docker_permission_denied(&empty_err));
+
+    let upper_perm = LiveContainersReport {
+        docker_installed: true,
+        docker_error: Some("\u{202E}PERMISSION DENIED\x07".into()),
+        ..LiveContainersReport::default()
+    };
+    assert!(is_docker_permission_denied(&upper_perm));
+
+    // NOTE: Prod quirk — `is_docker_permission_denied` matches any `"docker.sock"` substring,
+    // even when the error is actually a missing socket / stopped daemon message.
+    let missing_sock = LiveContainersReport {
+        docker_installed: true,
+        docker_error: Some("dial unix /var/run/docker.sock: no such file or directory".into()),
+        ..LiveContainersReport::default()
+    };
+    assert!(is_docker_permission_denied(&missing_sock));
+
+    let docker_down_podman_up = LiveContainersReport {
+        docker_installed: true,
+        docker_daemon_reachable: false,
+        podman_installed: true,
+        podman_reachable: true,
+        ..LiveContainersReport::default()
+    };
+    let podman_only_down = LiveContainersReport {
+        docker_installed: false,
+        podman_installed: true,
+        podman_reachable: false,
+        ..LiveContainersReport::default()
+    };
+    let perm_no_docker = LiveContainersReport {
+        docker_installed: false,
+        podman_installed: true,
+        podman_reachable: true,
+        docker_error: Some("Permission Denied".into()),
+        ..LiveContainersReport::default()
+    };
+
+    for loc in UiLocale::ALL {
+        let probing = empty_containers_message(&upper_perm, false, false, loc);
+        let perm_ro = empty_containers_message(&upper_perm, false, true, loc);
+        assert_ne!(probing, perm_ro);
+
+        // NOTE: Prod quirk — `is_docker_permission_denied` runs before checking whether Docker
+        // is installed or Podman is reachable, and `podman_only_down` falls through to generic empty.
+        let perm_overrides = empty_containers_message(&perm_no_docker, true, false, loc);
+        assert_eq!(perm_overrides, perm_ro);
+
+        let generic_podman_up = empty_containers_message(&docker_down_podman_up, true, false, loc);
+        let generic_podman_down = empty_containers_message(&podman_only_down, true, false, loc);
+        assert_eq!(generic_podman_up, generic_podman_down);
+        assert_eq!(validate_single_language_copy(loc, generic_podman_up), Ok(()));
+    }
+}
+
+#[test]
+fn has_running_container_handles_all_states_and_mixed_lists() {
+    let paused = sample_container("p1", ContainerState::Paused, "");
+    let exited = sample_container("e1", ContainerState::Exited, "");
+    let other = sample_container("o1", ContainerState::Other, "");
+    let running = sample_container("r1", ContainerState::Running, "");
+
+    assert!(!has_running_container(std::slice::from_ref(&paused)));
+    assert!(!has_running_container(std::slice::from_ref(&exited)));
+    assert!(!has_running_container(std::slice::from_ref(&other)));
+    assert!(!has_running_container(&[paused.clone(), exited.clone(), other.clone()]));
+    assert!(has_running_container(&[paused, exited, other, running]));
+}
+
+#[test]
+fn sanitize_strips_all_17_bidi_all_65_controls_and_all_18_unicode_ws() {
+    // All 17 Bidi/invisible format chars (including ZWSP/ZWNJ/ZWJ/WJ missed previously).
+    let mut all_bidi_dirty = String::from("a");
+    for ch in ALL_17_BIDI_CHARS {
+        all_bidi_dirty.push(ch);
+        assert_eq!(sanitize_container_display_text(&format!("x{ch}y"), 16), "xy");
+    }
+    all_bidi_dirty.push('b');
+    assert_eq!(sanitize_container_display_text(&all_bidi_dirty, 32), "ab");
+
+    // All 65 C0+C1 controls, tested both without ESC and with ANSI CSI present.
+    let mut ws_ctrl_count = 0_usize;
+    let mut non_ws_ctrl_count = 0_usize;
+    for ch in all_65_c0_c1_controls() {
+        let plain = format!("a{ch}b");
+        let with_ansi = format!("a\x1b[31m{ch}\x1b[0mb");
+        let clean_plain = sanitize_container_display_text(&plain, 32);
+        let clean_ansi = sanitize_container_display_text(&with_ansi, 32);
+        assert!(!clean_plain.contains(ch), "leaked control {ch:?} in plain");
+        assert!(!clean_ansi.contains(ch), "leaked control {ch:?} in ansi");
+        if ch.is_whitespace() {
+            assert_eq!(clean_plain, "a b", "ws ctrl {ch:?}");
+            assert_eq!(clean_ansi, "a b", "ws ctrl+ansi {ch:?}");
+            ws_ctrl_count += 1;
+        } else {
+            assert_eq!(clean_plain, "ab", "non-ws ctrl {ch:?}");
+            non_ws_ctrl_count += 1;
+        }
+    }
+    assert_eq!((ws_ctrl_count, non_ws_ctrl_count), (6, 59));
+
+    // ANSI CSI, unterminated CSI, OSC (BEL & ST), DCS/APC/PM/SOS, and standalone ESC.
+    assert_eq!(sanitize_container_display_text("\x1b[31;1mred\x1b[0m", 32), "red");
+    assert_eq!(sanitize_container_display_text("pre\x1b[31", 32), "pre");
+    assert_eq!(sanitize_container_display_text("\x1b]0;title\x07ok", 32), "ok");
+    assert_eq!(sanitize_container_display_text("\x1b]0;title\x1b\\ok", 32), "ok");
+    assert_eq!(sanitize_container_display_text("\x1bPdcs\x1b\\\x1b_apc\x07ok", 32), "ok");
+    assert_eq!(sanitize_container_display_text("\x1b^pm\x07\x1bXsos\x1b\\ok", 32), "ok");
+    assert_eq!(sanitize_container_display_text("a\x1b7b", 32), "a7b");
+
+    // All 18 non-control Unicode whitespace chars collapse to ASCII space and trim edges.
+    for ws in ALL_18_UNICODE_WS {
+        assert_eq!(sanitize_container_display_text(&format!("{ws}foo{ws}{ws}bar{ws}"), 32), "foo bar");
+    }
+    assert_eq!(
+        sanitize_container_display_text("a\u{00A0}\u{202E}\u{200B}\r\n\t\u{3000}b", 32),
+        "a b"
+    );
+}
+
+#[test]
+fn sanitize_scan_byte_bound_and_overflow_saturation() {
+    // UTF-8 boundary back-off at 64 KiB scan limit with 3-byte CJK and 4-byte emoji.
+    let mut cjk_edge = "a".repeat(MAX_SCAN_BYTES - 1);
+    cjk_edge.push('中');
+    let out_cjk = sanitize_container_display_text(&cjk_edge, 16);
+    assert_eq!(out_cjk, format!("{}…", "a".repeat(15)));
+
+    let mut emoji_edge = "a".repeat(MAX_SCAN_BYTES - 2);
+    emoji_edge.push('🦀');
+    let out_emoji = sanitize_container_display_text(&emoji_edge, 16);
+    assert_eq!(out_emoji, format!("{}…", "a".repeat(15)));
+
+    let mut spaces_then_secret = " ".repeat(MAX_SCAN_BYTES);
+    spaces_then_secret.push_str("secret");
+    assert_eq!(sanitize_container_display_text(&spaces_then_secret, 32), "");
+
+    let mut ansi_edge = "a".repeat(MAX_SCAN_BYTES - 1);
+    ansi_edge.push_str("\x1b[31m");
+    assert_eq!(sanitize_container_display_text(&ansi_edge, 8), "aaaaaaa…");
+
+    // Saturation check: `max_chars = usize::MAX` must not overflow or over-allocate.
+    assert_eq!(sanitize_container_display_text("hello world", usize::MAX), "hello world");
+
+    // Tight scalar caps with spaces at the cut point.
+    assert_eq!(sanitize_container_display_text("a   b", 2), "a…");
+    assert_eq!(sanitize_container_display_text("a b", 3), "a b");
+    assert_eq!(sanitize_container_display_text("a b c", 4), "a b…");
+    assert_eq!(sanitize_container_display_text("alpha \u{200B}b", 6), "alpha…");
+    let emoji_long = "🦀🚀✨🔥🎯💎";
+    let emoji_cut = sanitize_container_display_text(emoji_long, 4);
+    assert_eq!(emoji_cut, "🦀🚀✨…");
+    assert_eq!(emoji_cut.chars().count(), 4);
+}
+
+#[test]
+fn format_short_id_name_and_meta_cover_caps_and_all_blank_segments() {
+    // ID > 64 chars sanitizes to 64 then slices to 12 without ellipsis.
+    assert_eq!(format_short_container_id(&"a".repeat(80)), "aaaaaaaaaaaa");
+    assert_eq!(format_short_container_id(&"中".repeat(14)).chars().count(), 12);
+    assert_eq!(format_short_container_id("abcdef01234\x1b[31m\x075"), "abcdef012345");
+    assert_eq!(format_short_container_id("abcdef01234\u{00A0}x"), "abcdef01234");
+    assert_eq!(format_short_container_id("\u{200B}\u{2060}\x1b[31m\x00"), "");
+
+    // Name cap: 128 exact vs 129 truncated.
+    let name_128 = "n".repeat(128);
+    let name_129 = "n".repeat(129);
+    assert_eq!(format_container_name(&name_128), name_128);
+    let name_cut = format_container_name(&name_129);
+    assert_eq!(name_cut.chars().count(), 128);
+    assert!(name_cut.ends_with('…'));
+
+    // All-blank metadata yields empty string; single segments never emit stray separators.
+    let all_blank = LiveContainerInfo {
+        runtime: ContainerRuntime::Docker,
+        id: "\u{202E}\u{200B}\x07".into(),
+        name: String::new(),
+        image: " \r\n\u{00A0} ".into(),
+        status: "\x1b[31m\x1b[0m".into(),
+        state: ContainerState::Exited,
+        state_raw: String::new(),
+        ports: "\u{FEFF}\t".into(),
+    };
+    assert_eq!(format_container_meta(&all_blank), "");
+    assert_eq!(
+        format_container_meta(&LiveContainerInfo {
+            id: "deadbeef".into(),
+            ..all_blank.clone()
+        }),
+        "deadbeef"
+    );
+    assert_eq!(
+        format_container_meta(&LiveContainerInfo {
+            ports: "8080/tcp".into(),
+            ..all_blank.clone()
+        }),
+        "8080/tcp"
+    );
+
+    // Per-field scalar caps: image 160, status 120, ports 160.
+    let capped = LiveContainerInfo {
+        id: "1234567890abcdef".into(),
+        image: "i".repeat(161),
+        status: "s".repeat(121),
+        ports: "p".repeat(161),
+        ..all_blank
+    };
+    let meta = format_container_meta(&capped);
+    let parts: Vec<&str> = meta.split(" · ").collect();
+    assert_eq!(parts.len(), 4);
+    assert_eq!(parts[0], "1234567890ab");
+    assert_eq!(parts[1].chars().count(), 160);
+    assert!(parts[1].ends_with('…'));
+    assert_eq!(parts[2].chars().count(), 120);
+    assert!(parts[2].ends_with('…'));
+    assert_eq!(parts[3].chars().count(), 160);
+    assert!(parts[3].ends_with('…'));
+}

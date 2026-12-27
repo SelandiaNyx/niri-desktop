@@ -316,9 +316,10 @@ fn proc_mounts_octal_unescape_decodes_valid_incomplete_utf8_and_overflow_octals(
     assert_eq!(unescape_proc_mounts_field("/mnt/测试\\040U盘"), "/mnt/测试 U盘");
     assert_eq!(unescape_proc_mounts_field("\\377"), "\u{FFFD}");
     assert_eq!(unescape_proc_mounts_field("\\000"), "\0");
-    // NOTE: `unescape_proc_mounts_field` accepts digits `0..=7` at position 1 without checking
-    // `<= 0o377`, so `\400` wraps silently in `u8` to `\0` instead of staying literal.
-    assert_eq!(unescape_proc_mounts_field("\\400"), "\0");
+    // Octal escapes above 0o377 must remain literal rather than wrapping mod 256.
+    assert_eq!(unescape_proc_mounts_field("\\400"), "\\400");
+    assert_eq!(unescape_proc_mounts_field("\\777"), "\\777");
+    assert_eq!(unescape_proc_mounts_field("\\\\400"), "\\\\400");
 }
 
 #[test]
@@ -332,9 +333,9 @@ fn sanitize_single_line_text_strips_bidi_17_controls_65_keeps_ws_18_and_truncate
     let controls = all_65_controls();
     assert_eq!(controls.len(), 65);
     for ch in controls {
-        // NOTE: `sanitize_single_line_text` checks `is_control()` without checking
-        // `is_whitespace()` first, so `\r`/`\n`/`\t`/`\x0B`/`\x0C`/`\u{0085}` fuse words.
-        assert_eq!(sanitize_single_line_text(&format!("a{ch}b"), 16), "ab", "ctrl {ch:?}");
+        // Whitespace control chars (`\t`, `\n`, `\x0B`, `\x0C`, `\r`, `\u{0085}`) map to `' '`.
+        let expected = if ch.is_whitespace() { "a b" } else { "ab" };
+        assert_eq!(sanitize_single_line_text(&format!("a{ch}b"), 16), expected, "ctrl {ch:?}");
     }
     let ws_all: String = UNICODE_WS_18.iter().collect();
     assert_eq!(sanitize_single_line_text(&format!("a{ws_all}b"), 128), format!("a{ws_all}b"));
@@ -363,16 +364,19 @@ fn journal_sanitizer_and_json_parser_strip_ansi_csi_osc_and_control_bytes() {
     assert_eq!(sanitize_journal_message("\x1b]0;x\x1by\x07z"), "z");
     // Bare CR is dropped rather than normalized to LF.
     assert_eq!(sanitize_journal_message("foo\rbar"), "foobar");
-    // NOTE: 8-bit C1 CSI (`U+009B`) is stripped as a C1 char rather than parsed as a CSI sequence,
-    // leaving trailing parameter bytes (`31m`) in the output.
-    assert_eq!(sanitize_journal_message("ok\u{009B}31m!"), "ok31m!");
+    // 8-bit C1 CSI (`U+009B`) strips parameters/intermediate/final bytes without eating UTF-8.
+    assert_eq!(sanitize_journal_message("ok\u{009B}31m!"), "ok!");
+    assert_eq!(sanitize_journal_message("ok\u{009B}31;1m!"), "ok!");
+    assert_eq!(sanitize_journal_message("ok\u{009B}!p!"), "ok!");
+    assert_eq!(sanitize_journal_message("ok\u{009B}31\nline2"), "ok\nline2");
+    assert_eq!(sanitize_journal_message("ok\u{009B}日志"), "ok日志");
 
     for ch in all_65_controls() {
         let out = sanitize_journal_message(&format!("x{ch}y"));
         let expected = match ch {
             '\t' | '\n' => format!("x{ch}y"),
-            // `\x1b` followed by `y` is consumed as a 2-byte ESC sequence.
-            '\x1b' => "x".to_string(),
+            // `\x1b` consumes a 2-byte ESC sequence; `\u{009B}` consumes `y` as CSI final byte.
+            '\x1b' | '\u{009B}' => "x".to_string(),
             _ => "xy".to_string(),
         };
         assert_eq!(out, expected, "journal ctrl {ch:?}");
@@ -406,13 +410,13 @@ fn journal_parser_handles_unit_fallbacks_priority_pid_timestamp_and_caps() {
         r#"{"MESSAGE": null}"#,
         r#"{"_SYSTEMD_UNIT": "sshd.service", "MESSAGE": "ok", "__REALTIME_TIMESTAMP": "18446744073709551615", "_PID": "4294967295", "PRIORITY": 2}"#,
         r#"{"SYSLOG_IDENTIFIER": "kernel", "MESSAGE": "hi", "__REALTIME_TIMESTAMP": "99999999999999999999999", "_PID": "4294967296", "PRIORITY": 256}"#,
-        // NOTE: If `_SYSTEMD_USER_UNIT` is present but empty/Bidi-only, `.or_else()` does not fall
-        // through to `_SYSTEMD_UNIT` / `SYSLOG_IDENTIFIER`, so it resolves to `"system"`.
+        // Blank/Bidi-only `_SYSTEMD_USER_UNIT` falls through to `_SYSTEMD_UNIT` / `SYSLOG_IDENTIFIER`.
         r#"{"_SYSTEMD_USER_UNIT": "\u202e", "_SYSTEMD_UNIT": "fallback.service", "MESSAGE": "m", "PRIORITY": "0"}"#,
+        r#"{"_SYSTEMD_USER_UNIT": "   \t", "_SYSTEMD_UNIT": "\u200b", "SYSLOG_IDENTIFIER": "id1", "MESSAGE": "m2", "PRIORITY": "8"}"#,
     ]
     .join("\n");
     let entries = parse_journalctl_json_lines(&ndjson, "");
-    assert_eq!(entries.len(), 3);
+    assert_eq!(entries.len(), 4);
     assert_eq!(entries[0].unit, "sshd.service");
     assert_eq!(entries[0].timestamp_usec, u64::MAX);
     assert_eq!(entries[0].pid, Some(u32::MAX));
@@ -421,11 +425,14 @@ fn journal_parser_handles_unit_fallbacks_priority_pid_timestamp_and_caps() {
     assert_eq!(entries[1].unit, "kernel");
     assert_eq!(entries[1].timestamp_usec, 0);
     assert_eq!(entries[1].pid, None);
-    // NOTE: Integer `PRIORITY: 256` fails `u8::try_from` and defaults to `6` instead of clamping to `7`.
-    assert_eq!(entries[1].priority, 6);
+    // `PRIORITY >= 8` (including 256) clamps to debug priority `7`.
+    assert_eq!(entries[1].priority, 7);
 
-    assert_eq!(entries[2].unit, "system");
+    assert_eq!(entries[2].unit, "fallback.service");
     assert_eq!(entries[2].priority, 0);
+
+    assert_eq!(entries[3].unit, "id1");
+    assert_eq!(entries[3].priority, 7);
 
     // Keyword filter matches sanitized unit case-insensitively.
     assert_eq!(parse_journalctl_json_lines(&ndjson, "  SSHD ").len(), 1);
@@ -485,13 +492,14 @@ fn collects_udisks2_removable_filesystems_and_skips_protected_root() {
         mp_bytes.push(0);
         insert_fs_block(&mut objects, &format!("/org/freedesktop/UDisks2/block_devices/prot{idx}"), format!("/dev/prot{idx}\0").as_bytes(), "btrfs", None, None, Some(rm_drive.clone()), vec![mp_bytes]);
     }
-    // NOTE: `collect_udisks2_removable` inspects only `MountPoints[0]`, so a secondary mount at
-    // index 1 pointing to a protected OS path (e.g. `/home`) is not filtered out.
-    insert_fs_block(&mut objects, "/org/freedesktop/UDisks2/block_devices/sdg1", b"/dev/sdg1\0", "ext4", Some("DUAL"), None, Some(rm_drive), vec![b"/run/media/test/DUAL\0".to_vec(), b"/home\0".to_vec()]);
+    // Every entry in `MountPoints` is checked so a secondary protected path (e.g. `/home`) or
+    // one preceded by an empty string still excludes the block device.
+    insert_fs_block(&mut objects, "/org/freedesktop/UDisks2/block_devices/sdg1", b"/dev/sdg1\0", "ext4", Some("DUAL"), None, Some(rm_drive.clone()), vec![b"/run/media/test/DUAL\0".to_vec(), b"/home\0".to_vec()]);
+    insert_fs_block(&mut objects, "/org/freedesktop/UDisks2/block_devices/sdh1", b"/dev/sdh1\0", "ext4", Some("EMPTY_FIRST"), None, Some(rm_drive), vec![b"\0".to_vec(), b"/boot\0".to_vec()]);
 
     let drives = collect_udisks2_removable(&objects);
     let devs: Vec<&str> = drives.iter().map(|d| d.block_device.as_str()).collect();
-    assert_eq!(devs, vec!["/dev/mmcblk0p1", "/dev/sdb1", "/dev/sdd1", "/dev/sde1", "/dev/sdg1"]);
+    assert_eq!(devs, vec!["/dev/mmcblk0p1", "/dev/sdb1", "/dev/sdd1", "/dev/sde1"]);
     assert_eq!(drives[0].label, "/dev/mmcblk0p1");
     assert_eq!(drives[0].size_bytes, u64::MAX);
     assert!(drives[0].mountpoint.is_none());
@@ -504,7 +512,8 @@ fn collects_udisks2_removable_filesystems_and_skips_protected_root() {
 #[test]
 fn journal_and_udisks2_strip_canonical_17_bidi_and_bound_array_integers() {
     let bidi_all: String = ALL_17_BIDI.iter().collect();
-    assert_eq!(sanitize_journal_message(&format!("ok{bidi_all}\u{0085}\u{009B}!")), "ok!");
+    assert_eq!(sanitize_journal_message(&format!("ok{bidi_all}\u{0085}\u{009B}31m!")), "ok!");
+    assert_eq!(sanitize_journal_message(&format!("ok{bidi_all}\u{0085}\u{009B}!")), "ok");
 
     let json_line = serde_json::json!({
         "__REALTIME_TIMESTAMP": "1",

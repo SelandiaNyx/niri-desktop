@@ -38,11 +38,16 @@ pub(super) fn safe_frame_scale(raw: f64) -> f64 {
     }
 }
 
-/// Pass through finite strictly-positive font scale factors, defaulting invalid ones to `1.0`.
+/// Maximum font scale factor, matching `niridesk_backdrop::theme_font_scale` and
+/// `capsule_icons::guards::safe_font_scale`.
+pub(super) const MAX_FONT_SCALE: f64 = 1.35;
+
+/// Pass through finite strictly-positive font scale factors capped at [`MAX_FONT_SCALE`],
+/// defaulting invalid ones to `1.0`.
 #[inline]
 pub(super) fn safe_font_scale(raw: f64) -> f64 {
     if raw.is_finite() && raw > 0.0 {
-        raw
+        raw.min(MAX_FONT_SCALE)
     } else {
         1.0
     }

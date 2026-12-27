@@ -197,9 +197,9 @@ fn finite_frame_guards_sanitize_nan_inf_overflow_and_exact_endpoints() {
 
     assert_eq!(safe_font_scale(0.5), 0.5);
     assert_eq!(safe_font_scale(1.15), 1.15);
-    // NOTE: `safe_font_scale` has no upper clamp (unlike `safe_frame_scale`), so `f64::MAX` passes
-    // through and can overflow downstream font pixel sizing `(124.0 * vs * fs_hero).round()`.
-    assert_eq!(safe_font_scale(f64::MAX), f64::MAX);
+    assert_eq!(safe_font_scale(1.35), 1.35);
+    assert_eq!(safe_font_scale(5.0), 1.35);
+    assert_eq!(safe_font_scale(f64::MAX), 1.35);
 
     assert_eq!(safe_shake_offset_px(f64::NAN, 1.25), 0.0);
     assert_eq!(safe_shake_offset_px(f64::INFINITY, 1.25), 0.0);
@@ -390,7 +390,8 @@ fn paint_greeter_frame_renders_all_auth_states_locales_themes_and_chrome()
 }
 
 #[test]
-fn paint_greeter_frame_tiny_dimensions_flag_negative_selector_width() -> Result<(), RenderError> {
+fn paint_greeter_frame_tiny_dimensions_clamp_selector_widths_non_negative()
+-> Result<(), RenderError> {
     let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
     let clock = ClockSnapshot::from_unix_timestamp_for_locale(1_733_659_200, UiLocale::EnUs);
     let backdrop = GreeterBackdropCache::build(64, 64, 4.0, &theme, None)?;
@@ -401,12 +402,10 @@ fn paint_greeter_frame_tiny_dimensions_flag_negative_selector_width() -> Result<
 
     let hit = paint_greeter_frame(&cr, &backdrop, &params)?;
     assert_eq!(cr.status(), Ok(()));
-    assert!(hit.user_pill.x.is_finite() && hit.user_pill.y.is_finite());
-    // NOTE: In `controls_and_footer.rs`, when `capsule_w < selector_gap` (e.g. narrow 64px surface
-    // at 4x scale where `capsule_w == 0` and `selector_gap == 48`), `half_w` is not clamped to 0,
-    // so `GreeterHitMap` exposes negative `user_pill.w` / `session_pill.w` (drawing safely skips).
-    assert!(hit.user_pill.w < 0.0);
-    assert!(hit.session_pill.w < 0.0);
+    assert_non_neg_finite_rect(hit.user_pill, "user_pill");
+    assert_non_neg_finite_rect(hit.session_pill, "session_pill");
+    assert_eq!(hit.user_pill.w, 0.0);
+    assert_eq!(hit.session_pill.w, 0.0);
     Ok(())
 }
 

@@ -44,10 +44,13 @@ pub fn hero_clock_colon_rise_ratio(theme: &ResolvedTheme) -> f64 {
     if is_mono_display { 0.035 } else { 0.06 }
 }
 
-pub fn create_pango_layout(cr: &Context) -> pango::Layout {
+pub fn create_pango_layout(cr: &Context) -> crate::pango_guard::ScopedPangoLayout {
+    let guard = crate::pango_guard::PangoCairoGuard::acquire();
     // SAFETY: `cr.to_raw_none()` is a valid live non-null `cairo_t*`; `pango_cairo_create_layout`
     // returns a newly allocated non-null `PangoLayout*` (transfer full) owned by the caller.
-    unsafe { pango::Layout::from_glib_full(pango_cairo_create_layout(cr.to_raw_none())) }
+    let layout =
+        unsafe { pango::Layout::from_glib_full(pango_cairo_create_layout(cr.to_raw_none())) };
+    crate::pango_guard::ScopedPangoLayout::new(layout, guard)
 }
 
 pub fn show_pango_layout(cr: &Context, layout: &pango::Layout) {

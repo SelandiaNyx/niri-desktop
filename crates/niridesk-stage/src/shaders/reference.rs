@@ -42,10 +42,12 @@ pub fn cpu_squircle_sdf_grad(
     let inner_x = (safe_hx - radius).max(0.0);
     let inner_y = (safe_hy - radius).max(0.0);
 
-    let sx = if px >= 0.0 { 1.0_f32 } else { -1.0_f32 };
-    let sy = if py >= 0.0 { 1.0_f32 } else { -1.0_f32 };
-    let qx = px.abs() - inner_x;
-    let qy = py.abs() - inner_y;
+    let safe_px = if px.is_finite() { px } else { 0.0 };
+    let safe_py = if py.is_finite() { py } else { 0.0 };
+    let sx = if safe_px >= 0.0 { 1.0_f32 } else { -1.0_f32 };
+    let sy = if safe_py >= 0.0 { 1.0_f32 } else { -1.0_f32 };
+    let qx = safe_px.abs() - inner_x;
+    let qy = safe_py.abs() - inner_y;
 
     if qx > 0.0 && qy > 0.0 {
         let m = qx.max(qy);
@@ -57,11 +59,17 @@ pub fn cpu_squircle_sdf_grad(
         let ay = qy / m;
         let k_pow = (ax.powf(p) + ay.powf(p)).max(eps);
         let lp = m * k_pow.powf(1.0 / p);
+        let d = if lp.is_finite() {
+            (lp - radius).clamp(-f32::MAX, f32::MAX)
+        } else {
+            // Extreme finite coordinates (e.g. `f32::MAX`) overflow `m * 2^(1/p)` past `f32::MAX`.
+            f32::MAX
+        };
         let scale = k_pow.powf((1.0 - p) / p);
         let gx = ax.powf(p - 1.0) * scale;
         let gy = ay.powf(p - 1.0) * scale;
         let g_len = (gx * gx + gy * gy).sqrt().max(eps);
-        (lp - radius, [(gx / g_len) * sx, (gy / g_len) * sy])
+        (d, [(gx / g_len) * sx, (gy / g_len) * sy])
     } else {
         let d = qx.max(qy) - radius;
         if qx > qy {
@@ -73,13 +81,27 @@ pub fn cpu_squircle_sdf_grad(
 }
 
 /// Polynomial smooth-minimum (`smin`) for metaball pill morphing.
+///
+/// Guards non-finite `a`, `b`, and `k` (returning the finite operand when only one of `a`/`b` is
+/// non-finite, or `0.0` when both are non-finite) and evaluates the difference in `f64` so extreme
+/// finite inputs (e.g. `±f32::MAX`) never trigger IEEE-754 `Inf * 0.0 = NaN`.
 pub fn cpu_smin(a: f32, b: f32, k: f32) -> f32 {
-    let kk = if k.is_finite() { k.max(1e-6) } else { 1e-6 };
-    let h_raw = 0.5 + 0.5 * (b - a) / kk;
-    let h = if h_raw.is_nan() {
-        0.0
-    } else {
-        h_raw.clamp(0.0, 1.0)
+    let (a, b) = match (a.is_finite(), b.is_finite()) {
+        (true, true) => (a, b),
+        (true, false) => return a,
+        (false, true) => return b,
+        (false, false) => return 0.0,
     };
-    b + (a - b) * h - kk * h * (1.0 - h)
+    let kk = if k.is_finite() { k.max(1e-6) } else { 1e-6 };
+    let diff = f64::from(b) - f64::from(a);
+    let kk_f64 = f64::from(kk);
+    if diff >= kk_f64 {
+        return a;
+    }
+    if diff <= -kk_f64 {
+        return b;
+    }
+    let h = (0.5 + 0.5 * diff / kk_f64).clamp(0.0, 1.0);
+    let res = f64::from(b) + (f64::from(a) - f64::from(b)) * h - kk_f64 * h * (1.0 - h);
+    (res as f32).clamp(-f32::MAX, f32::MAX)
 }

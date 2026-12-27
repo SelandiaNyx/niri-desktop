@@ -3,8 +3,9 @@
 //! ## What This Module Owns
 //! - [`encode_cache_json`]: deterministic, clamped JSON serialization tagged with
 //!   [`COLOR_CACHE_SCHEMA_VERSION`].
-//! - [`decode_cache_json`]: strict fixed-key parser rejecting empty seed lists, invalid hex
-//!   colors, missing `mean_luma`, or mismatched `edge_luma_p95` (4) / `luma_hist` (16) lengths.
+//! - [`decode_cache_json`]: strict fixed-key parser validating `"version"`, rejecting trailing
+//!   commas, empty/unquoted seed entries, JSON-illegal leading `+` floats, invalid hex colors,
+//!   missing `mean_luma`, or mismatched `edge_luma_p95` (4) / `luma_hist` (16) lengths.
 //!
 //! ## What This Module Does NOT Own
 //! - Filesystem I/O, symlink checks, or atomic persistence (owned by `storage`).
@@ -29,6 +30,19 @@ fn clamp_unit_finite(v: f32) -> f32 {
     }
 }
 
+/// Parse a single JSON-legal finite unit-range (`0.0..=1.0`) float, rejecting leading `+`.
+#[inline]
+fn parse_json_unit_f32(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('+') {
+        return None;
+    }
+    trimmed
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+}
+
 /// Strictly parse exactly `N` finite unit-range (`0.0..=1.0`) comma-separated floats.
 fn parse_unit_array<const N: usize>(raw: &str) -> Option<[f32; N]> {
     let mut out = [0.0_f32; N];
@@ -37,12 +51,7 @@ fn parse_unit_array<const N: usize>(raw: &str) -> Option<[f32; N]> {
         if count >= N {
             return None;
         }
-        let val = tok
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))?;
-        out[count] = val;
+        out[count] = parse_json_unit_f32(tok)?;
         count += 1;
     }
     (count == N).then_some(out)
@@ -74,6 +83,15 @@ pub(super) fn encode_cache_json(frame: &ColorFieldFrame) -> String {
 }
 
 pub(super) fn decode_cache_json(text: &str) -> Option<ColorFieldFrame> {
+    let version_needle = "\"version\":";
+    let v_start = text.find(version_needle)? + version_needle.len();
+    let v_rest = text[v_start..].trim_start_matches([' ', '\t', '\r', '\n']);
+    let v_inner = v_rest.strip_prefix('"')?;
+    let v_end = v_inner.find('"')?;
+    if &v_inner[..v_end] != COLOR_CACHE_SCHEMA_VERSION {
+        return None;
+    }
+
     let extract_array = |key: &str| -> Option<&str> {
         let needle = format!("\"{key}\":[");
         let start = text.find(&needle)? + needle.len();
@@ -81,19 +99,16 @@ pub(super) fn decode_cache_json(text: &str) -> Option<ColorFieldFrame> {
         Some(&text[start..start + end])
     };
     let seeds_raw = extract_array("seeds")?;
+    if seeds_raw.trim().is_empty() {
+        return None;
+    }
     let mut seeds = Vec::new();
     for tok in seeds_raw.split(',') {
-        let cleaned = tok.trim().trim_matches('"');
-        if cleaned.is_empty() {
-            continue;
-        }
-        if seeds.len() >= MAX_CANDIDATE_SEEDS {
+        let cleaned = tok.trim().strip_prefix('"')?.strip_suffix('"')?;
+        if cleaned.is_empty() || seeds.len() >= MAX_CANDIDATE_SEEDS {
             return None;
         }
         seeds.push(Rgb::from_hex(cleaned).ok()?);
-    }
-    if seeds.is_empty() {
-        return None;
     }
 
     let edge_luma_p95 = parse_unit_array::<4>(extract_array("edge_luma_p95")?)?;
@@ -103,11 +118,7 @@ pub(super) fn decode_cache_json(text: &str) -> Option<ColorFieldFrame> {
     let m_end = text[m_start..]
         .find([',', '}'])
         .map(|off| m_start + off)?;
-    let mean_luma = text[m_start..m_end]
-        .trim()
-        .parse::<f32>()
-        .ok()
-        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))?;
+    let mean_luma = parse_json_unit_f32(&text[m_start..m_end])?;
 
     let luma_hist = parse_unit_array::<16>(extract_array("luma_hist")?)?;
 

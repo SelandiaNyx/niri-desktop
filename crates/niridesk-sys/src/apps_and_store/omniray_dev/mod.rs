@@ -44,7 +44,8 @@
 //!       (`polybius`), ASCII Atbash (`atbash`), classical Vigenere (`vigenere`), & 26-letter
 //!       5-bit A/B Baconian (`bacon`), 5x5 Playfair (`playfair`), zigzag Rail Fence
 //!       (`railfence`), 5x5 Tap Code (`tapcode`), involutive ASCII ROT47 (`rot47`), Affine mod-26
-//!       (`affine`), & reciprocal Beaufort (`beaufort`).
+//!       (`affine`), reciprocal Beaufort (`beaufort`), ragged-column Scytale (`scytale`), 5x5
+//!       Polybius Bifid (`bifid`), & Vigenere Autokey (`autokey`).
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
@@ -64,7 +65,8 @@
 //!     `"iban"`, `"vin"`, `"crc32c"`, `"b62"`, `"z85"`, `"crc64"`, `"vlq"`, `"b36"`, `"cobs"`,
 //!     `"geohash"`, `"b91"`, `"crc24"`, `"b45"`, `"b32c"`, `"bech32"`, `"b58c"`, `"nato"`,
 //!     `"braille"`, `"soundex"`, `"polybius"`, `"atbash"`, `"vigenere"`, `"bacon"`,
-//!     `"playfair"`, `"railfence"`, `"tapcode"`, `"rot47"`, `"affine"`, `"beaufort"`)
+//!     `"playfair"`, `"railfence"`, `"tapcode"`, `"rot47"`, `"affine"`, `"beaufort"`,
+//!     `"scytale"`, `"bifid"`, `"autokey"`)
 //!     never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
@@ -210,6 +212,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "rot47" => return sysadmin_tools::eval_rot47(arg),
             "affine" => return sysadmin_tools::eval_affine(arg),
             "beaufort" => return sysadmin_tools::eval_beaufort(arg),
+            "scytale" => return sysadmin_tools::eval_scytale(arg),
+            "bifid" => return sysadmin_tools::eval_bifid(arg),
+            "autokey" => return sysadmin_tools::eval_autokey(arg),
             _ => {}
         }
     }

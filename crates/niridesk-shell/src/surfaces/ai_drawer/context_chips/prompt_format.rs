@@ -2,6 +2,7 @@
 //! fence-safe quick-prompt formatting for `ai_drawer::context_chips`.
 
 use niridesk_ipc::UiLocale;
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
 use super::QuickPromptKind;
 
@@ -52,7 +53,7 @@ pub(crate) fn truncate_clipboard_for_prompt(raw: &str, max_bytes: usize) -> &str
     truncate_utf8_bytes(raw.trim(), max_bytes)
 }
 
-/// Return a Markdown backtick fence guaranteed wider than any backtick run in `text` (min 3, max 8).
+/// Return a Markdown backtick fence guaranteed wider than any backtick run in `text` (min 3).
 pub(super) fn code_fence_for_text(text: &str) -> String {
     let mut max_run = 0_usize;
     let mut cur_run = 0_usize;
@@ -64,12 +65,15 @@ pub(super) fn code_fence_for_text(text: &str) -> String {
             cur_run = 0;
         }
     }
-    let len = if max_run >= 3 {
-        (max_run + 1).min(8)
-    } else {
-        3
-    };
+    let len = max_run.saturating_add(1).max(3);
     "`".repeat(len)
+}
+
+/// Return `true` when `text` contains at least one character other than Unicode whitespace,
+/// C0/DEL/C1 controls, or the canonical 17 Bidi/invisible format characters.
+fn has_visible_clipboard_content(text: &str) -> bool {
+    text.chars()
+        .any(|c| !c.is_whitespace() && !c.is_control() && !is_bidi_or_invisible_format(c))
 }
 
 /// Build the composer pre-fill prompt text for a 1-click [`QuickPromptKind`] chip, capping any
@@ -81,7 +85,7 @@ pub(crate) fn build_quick_prompt_text(
 ) -> String {
     let clipped = clipboard_text
         .map(|s| truncate_clipboard_for_prompt(s, MAX_PROMPT_CHIP_CLIPBOARD_BYTES))
-        .filter(|s| !s.is_empty());
+        .filter(|s| has_visible_clipboard_content(s));
 
     match (kind, clipped, locale) {
         (QuickPromptKind::ExplainClipboard, Some(text), UiLocale::ZhCn) => {
