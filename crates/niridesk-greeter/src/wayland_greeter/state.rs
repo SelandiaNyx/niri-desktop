@@ -137,9 +137,17 @@ impl Drop for GreeterState {
     }
 }
 
+fn select_active_session(sessions: &[DesktopSession], active_idx: usize) -> &DesktopSession {
+    static FALLBACK: std::sync::LazyLock<DesktopSession> =
+        std::sync::LazyLock::new(DesktopSession::default_niri);
+    sessions
+        .get(active_idx.min(sessions.len().saturating_sub(1)))
+        .unwrap_or(&FALLBACK)
+}
+
 impl GreeterState {
     pub(super) fn active_session(&self) -> &DesktopSession {
-        &self.sessions[self.active_session_idx.min(self.sessions.len().saturating_sub(1))]
+        select_active_session(&self.sessions, self.active_session_idx)
     }
 
     pub(super) fn bind_layer_surface_for_output(
@@ -398,8 +406,7 @@ impl GreeterState {
             }
         }
 
-        let session =
-            &self.sessions[self.active_session_idx.min(self.sessions.len().saturating_sub(1))];
+        let session = select_active_session(&self.sessions, self.active_session_idx);
         let session_name = session.name.as_str();
         let session_kind = session.kind;
         let auth_visual = compute_auth_visual_state(

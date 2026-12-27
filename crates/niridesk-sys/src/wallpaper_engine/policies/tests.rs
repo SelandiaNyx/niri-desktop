@@ -413,3 +413,105 @@ fn sink_input_pid_match_ignores_init_pid_one() {
     };
     assert!(!is_wallpaper_sink_input(&init_stream, Some(1)));
 }
+
+#[test]
+fn filter_wallpaper_items_strips_all_17_bidi_and_invisible_chars_from_query() {
+    const ALL_17_BIDI: [char; 17] = [
+        '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+        '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}', '\u{FEFF}',
+    ];
+
+    let items = vec![
+        WallpaperItem {
+            id: "ws-neon".to_string(),
+            workshop_id: Some("420099".to_string()),
+            title: "Neon City".to_string(),
+            kind: WallpaperKind::Video,
+            source: WallpaperSource::SteamWorkshop,
+            canonical_key: "workshop:420099".to_string(),
+            project_dir: None,
+            media_path: PathBuf::from("/media/ws/420099/video.mp4"),
+            preview_path: None,
+            tags: vec!["Cyberpunk".to_string()],
+            resolution: WallpaperResolution::Uhd4K,
+            dimensions: Some((3840, 2160)),
+            aspect: AspectCategory::Standard16x9,
+            content_rating: "Everyone".into(),
+            favorite: false,
+            file_size_bytes: 1024,
+            modified_unix_secs: 0,
+        },
+        WallpaperItem {
+            id: "loc-forest".to_string(),
+            workshop_id: None,
+            title: "Misty Forest".to_string(),
+            kind: WallpaperKind::Image,
+            source: WallpaperSource::Local,
+            canonical_key: "/home/u/Pictures/forest.png".to_string(),
+            project_dir: None,
+            media_path: PathBuf::from("/home/u/Pictures/forest.png"),
+            preview_path: None,
+            tags: vec!["Nature".to_string()],
+            resolution: WallpaperResolution::Uhd4K,
+            dimensions: Some((3840, 2160)),
+            aspect: AspectCategory::Standard16x9,
+            content_rating: "Everyone".into(),
+            favorite: false,
+            file_size_bytes: 2048,
+            modified_unix_secs: 0,
+        },
+    ];
+    let ratings = WallpaperRatingFilter::default();
+
+    for ch in ALL_17_BIDI {
+        let only_bidi = WallpaperLibraryFilter {
+            query: format!("  {ch}\t\u{3000}{ch}\n "),
+            ..Default::default()
+        };
+        assert_eq!(
+            filter_wallpaper_items(&items, &only_bidi, &ratings).len(),
+            2,
+            "bidi-only U+{:04X} should act as empty query",
+            ch as u32
+        );
+        assert!(only_bidi.matches(&items[0], &ratings));
+
+        let embedded_title = WallpaperLibraryFilter {
+            query: format!("{ch}  NE{ch}ON city  {ch}"),
+            ..Default::default()
+        };
+        let matched_title = filter_wallpaper_items(&items, &embedded_title, &ratings);
+        assert_eq!(matched_title.len(), 1, "embedded title U+{:04X}", ch as u32);
+        assert_eq!(matched_title[0].id, "ws-neon");
+
+        let embedded_tag = WallpaperLibraryFilter {
+            query: format!("{ch}CYBER{ch}PUNK{ch}"),
+            ..Default::default()
+        };
+        let matched_tag = filter_wallpaper_items(&items, &embedded_tag, &ratings);
+        assert_eq!(matched_tag.len(), 1, "embedded tag U+{:04X}", ch as u32);
+        assert_eq!(matched_tag[0].id, "ws-neon");
+
+        let embedded_wid = WallpaperLibraryFilter {
+            query: format!("{ch}420{ch}099{ch}"),
+            ..Default::default()
+        };
+        let matched_wid = filter_wallpaper_items(&items, &embedded_wid, &ratings);
+        assert_eq!(matched_wid.len(), 1, "embedded wid U+{:04X}", ch as u32);
+        assert_eq!(matched_wid[0].id, "ws-neon");
+    }
+
+    let combined: String = ALL_17_BIDI.into_iter().collect();
+    let combined_filter = WallpaperLibraryFilter {
+        query: combined,
+        ..Default::default()
+    };
+    assert_eq!(filter_wallpaper_items(&items, &combined_filter, &ratings).len(), 2);
+
+    let miss = WallpaperLibraryFilter {
+        query: "\u{200B}NoSuchWallpaper\u{202E}".to_string(),
+        ..Default::default()
+    };
+    assert!(filter_wallpaper_items(&items, &miss, &ratings).is_empty());
+}

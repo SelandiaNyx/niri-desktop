@@ -248,10 +248,11 @@ fn read_trimmed_bounds_nonblock_symlinks_utf8_and_hex_edges() {
         ("0x100\n", None),
         ("zz\n", None),
         ("\n", None),
-        // NOTE: prod bug in `read_hex_u8` (`sysfs.rs:137`): `trim_start_matches("0x")`
-        // rejects uppercase `"0X"` prefix and strips repeated `"0x0x"` prefixes.
-        ("0X03\n", None),
-        ("0x0x0a\n", Some(0x0A)),
+        ("0X03\n", Some(0x03)),
+        ("0XFF\n", Some(0xFF)),
+        ("0x0x0a\n", None),
+        ("0X0X0a\n", None),
+        ("0x\n", None),
     ] {
         fs::write(&hex, raw).unwrap();
         assert_eq!(read_hex_u8(&hex), expected, "raw={raw:?}");
@@ -301,17 +302,12 @@ DRIVER=usbhid\r\n";
     assert_eq!(parse_hid_id("0003:100000000:00007750"), None); // vid overflows u32
     assert_eq!(parse_hid_id("0003:00000CF2:100000000"), None); // pid overflows u32
 
-    // NOTE: prod bugs in `parse_hid_id` (`sysfs.rs:82-88`):
-    // 1) Extra trailing `:segment` is silently ignored instead of returning `None`.
-    assert_eq!(
-        parse_hid_id("0003:00000CF2:00007750:EXTRA"),
-        Some((0x0003, ENE_VID, ENE_MS_ARGB_PID))
-    );
-    // 2) VID/PID values > 0xFFFF silently truncate via `as u16` instead of returning `None`.
-    assert_eq!(
-        parse_hid_id("0003:00010CF2:00017750"),
-        Some((0x0003, ENE_VID, ENE_MS_ARGB_PID))
-    );
+    // Extra `:segment` and VID/PID values > 0xFFFF must be rejected instead of ignored/truncated.
+    assert_eq!(parse_hid_id("0003:00000CF2:00007750:EXTRA"), None);
+    assert_eq!(parse_hid_id("0003:00000CF2:00007750:"), None);
+    assert_eq!(parse_hid_id("0003:00010CF2:00007750"), None);
+    assert_eq!(parse_hid_id("0003:00000CF2:00017750"), None);
+    assert_eq!(parse_hid_id("0003:00010CF2:00017750"), None);
 
     // `parse_phys_input_index` valid & boundary cases.
     assert_eq!(parse_phys_input_index(Some("usb-0/input0")), Some(0));
@@ -322,9 +318,9 @@ DRIVER=usbhid\r\n";
     assert_eq!(parse_phys_input_index(Some("usb-0/input1/")), None);
     assert_eq!(parse_phys_input_index(Some("usb-0000:00:14.0-2")), None);
     assert_eq!(parse_phys_input_index(None), None);
-    // NOTE: prod bug in `parse_phys_input_index` (`sysfs.rs:90-94`): a purely numeric string
-    // without any `"/input"` separator still parses because `rsplit` yields the whole input.
-    assert_eq!(parse_phys_input_index(Some("12")), Some(12));
+    // Missing `"/input"` prefix must return `None` even for numeric strings.
+    assert_eq!(parse_phys_input_index(Some("12")), None);
+    assert_eq!(parse_phys_input_index(Some("input12")), None);
 }
 
 #[test]

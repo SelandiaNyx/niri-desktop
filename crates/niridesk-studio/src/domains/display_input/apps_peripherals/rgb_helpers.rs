@@ -86,12 +86,7 @@ pub(super) fn format_ene_status_badge(
             };
             (BadgeKind::Ok, text, tip)
         }
-        Some(d)
-            if matches!(
-                d.permissions.status,
-                AccessStatus::RootOnlyNeedsUdev | AccessStatus::ReadOnly
-            ) =>
-        {
+        Some(d) if d.permissions.status == AccessStatus::RootOnlyNeedsUdev => {
             let path = sanitize_rgb_display_text(&d.dev_path.display().to_string(), RGB_DISPLAY_MAX_CHARS);
             let text = tr(
                 locale,
@@ -105,6 +100,24 @@ pub(super) fn format_ene_status_badge(
                 ),
                 UiLocale::EnUs => format!(
                     "ENE MS-ARGB (0cf2:7750) detected at {path}; click Install udev Rule above for write access."
+                ),
+            };
+            (BadgeKind::Warn, text, tip)
+        }
+        Some(d) if d.permissions.status == AccessStatus::ReadOnly => {
+            let path = sanitize_rgb_display_text(&d.dev_path.display().to_string(), RGB_DISPLAY_MAX_CHARS);
+            let text = tr(
+                locale,
+                "仅只读 · 65-niridesk-rgb.rules",
+                "Read-Only · 65-niridesk-rgb.rules",
+            )
+            .to_string();
+            let tip = match locale {
+                UiLocale::ZhCn => format!(
+                    "当前对主板 ARGB 控制器 ({path}) 仅有只读权限，请点击右上角「安装权限规则」一键启用写入。"
+                ),
+                UiLocale::EnUs => format!(
+                    "Read-only access to ENE MS-ARGB (0cf2:7750) at {path}; click Install udev Rule above for write access."
                 ),
             };
             (BadgeKind::Warn, text, tip)

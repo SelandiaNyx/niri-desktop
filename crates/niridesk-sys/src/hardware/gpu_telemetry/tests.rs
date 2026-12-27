@@ -343,6 +343,16 @@ fn nvidia_smi_parser_handles_non_finite_clamping_overflow_and_bdf_guards() {
     assert_eq!(hi.power_watts.map(f32::to_bits), Some(0.0_f32.to_bits()));
     assert_eq!(hi.temp_c, Some(150.0));
 
+    // Regression: `-0.0` busy_percent and temp_c must also normalize to `+0.0`.
+    let neg_zero = parse_nvidia_smi_csv_line("-0.0, 1, 1, 1, 1, -0.0, 300.5, -0.0")
+        .expect("negative zero csv");
+    assert_eq!(neg_zero.busy_percent.to_bits(), 0.0_f32.to_bits());
+    assert_eq!(
+        neg_zero.power_watts.map(f32::to_bits),
+        Some(0.0_f32.to_bits())
+    );
+    assert_eq!(neg_zero.temp_c.map(f32::to_bits), Some(0.0_f32.to_bits()));
+
     let neg_small = parse_nvidia_smi_csv_line("50.0, 1, 1, 1, 1, -0.001, 300.5, 50.0")
         .expect("tiny negative power csv");
     assert_eq!(neg_small.power_watts, None);

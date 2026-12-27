@@ -2,7 +2,7 @@
 //! `GreeterState`.
 //!
 //! - **Owns**: `handle_key_event` (hotkey routing, XKB action dispatch, backspace repeat tracking,
-//!   control/whitespace filtering, length caps) and `pop_active_input_char`.
+//!   control/Bidi/whitespace filtering, UTF-8 byte-boundary caps) and `pop_active_input_char`.
 //! - **Does NOT own**: Credential submission / worker messaging (`auth_flow`) or pointer hit-testing
 //!   (`pointer_hotplug`).
 //! - **Safety & isolation**: Zero-GTK; every transient `InsertText(String)` payload returned by
@@ -11,6 +11,7 @@
 
 use std::time::Instant;
 
+use niridesk_design::tokens::is_bidi_format_char;
 use niridesk_lock::security::volatile_zeroize;
 use niridesk_lock::xkb::KeyPressAction;
 
@@ -25,6 +26,32 @@ use crate::renderer::GreeterFocus;
 
 const MAX_USERNAME_BYTES: usize = 64;
 const MAX_VISIBLE_CHALLENGE_BYTES: usize = 256;
+
+/// Append filtered UTF-8 characters into `buf` without exceeding `max_bytes`.
+///
+/// Rejects Unicode control characters and all 17 canonical Bidi/invisible format scalars so
+/// spoofing codepoints cannot enter username or visible PAM challenge inputs. Checks the full
+/// encoded byte length of each scalar before pushing so multi-byte characters never overshoot
+/// `max_bytes`.
+fn append_filtered_input(
+    buf: &mut String,
+    text: &str,
+    max_bytes: usize,
+    reject_whitespace: bool,
+) -> bool {
+    let mut pushed = false;
+    for ch in text.chars() {
+        if !ch.is_control()
+            && !is_bidi_format_char(ch)
+            && (!reject_whitespace || !ch.is_whitespace())
+            && buf.len().saturating_add(ch.len_utf8()) <= max_bytes
+        {
+            buf.push(ch);
+            pushed = true;
+        }
+    }
+    pushed
+}
 
 impl GreeterState {
     pub(in crate::wayland_greeter) fn handle_key_event(&mut self, key: u32, pressed: bool) {
@@ -130,44 +157,32 @@ impl GreeterState {
                 self.pop_active_input_char();
             }
             KeyPressAction::InsertText(mut text) => {
-                self.pending_power_confirm = None;
-                self.error_started = None;
-                let changed = if self.focus == GreeterFocus::Username {
-                    let mut pushed = false;
-                    for ch in text.chars() {
-                        if !ch.is_control()
-                            && !ch.is_whitespace()
-                            && self.username_text.len() < MAX_USERNAME_BYTES
-                        {
-                            self.username_text.push(ch);
-                            pushed = true;
-                        }
-                    }
-                    pushed
-                } else if let Some(ch) = self.active_challenge.as_mut()
-                    && ch.prompt_type == AuthMessageType::Visible
-                {
-                    let mut pushed = false;
-                    for c in text.chars() {
-                        if !c.is_control() && ch.visible_text.len() < MAX_VISIBLE_CHALLENGE_BYTES {
-                            ch.visible_text.push(c);
-                            pushed = true;
-                        }
-                    }
-                    pushed
-                } else {
-                    self.password.push_utf8(&text)
-                };
+                self.apply_insert_text(&text);
                 // SAFETY: Zeroing UTF-8 bytes yields valid NUL UTF-8 bytes before drop.
                 unsafe {
                     volatile_zeroize(text.as_bytes_mut());
                 }
-                if changed {
-                    self.needs_redraw = true;
-                }
             }
             KeyPressAction::NoOp => {}
         }
+    }
+
+    pub(in crate::wayland_greeter) fn apply_insert_text(&mut self, text: &str) -> bool {
+        self.pending_power_confirm = None;
+        self.error_started = None;
+        let changed = if self.focus == GreeterFocus::Username {
+            append_filtered_input(&mut self.username_text, text, MAX_USERNAME_BYTES, true)
+        } else if let Some(ch) = self.active_challenge.as_mut()
+            && ch.prompt_type == AuthMessageType::Visible
+        {
+            append_filtered_input(&mut ch.visible_text, text, MAX_VISIBLE_CHALLENGE_BYTES, false)
+        } else {
+            self.password.push_utf8(text)
+        };
+        if changed {
+            self.needs_redraw = true;
+        }
+        changed
     }
 
     pub(in crate::wayland_greeter) fn pop_active_input_char(&mut self) -> bool {

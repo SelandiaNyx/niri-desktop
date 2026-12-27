@@ -105,12 +105,13 @@ fn stage2_pool_constants_geometry_surfaces_and_keyval_evdev_mappings() {
     }
 
     // NOTE: `gdk_keyval_to_evdev` has no explicit entries for `ISO_Left_Tab` (`0xfe20`) or the
-    // two CJK keyvals (`'夜'` `0x591c`, `'序'` `0x5e8f`), so Phase 2C mirrors them as `EVDEV_KEY_A`.
+    // `0xfe20` (`ISO_Left_Tab`) maps to `EVDEV_KEY_TAB`; the two CJK keyvals (`'夜'` `0x591c`,
+    // `'序'` `0x5e8f`) have no US-QWERTY evdev keycode and fall back to `EVDEV_KEY_A`.
     let expected_maps: [KeyvalMapCase; 16] = [
         (0xff1b, EVDEV_KEY_ESC),
         (0xff0d, EVDEV_KEY_ENTER),
         (0xff09, EVDEV_KEY_TAB),
-        (0xfe20, EVDEV_KEY_A),
+        (0xfe20, EVDEV_KEY_TAB),
         (0xff08, EVDEV_KEY_BACKSPACE),
         (0xff51, EVDEV_KEY_LEFT),
         (0xff52, EVDEV_KEY_UP),

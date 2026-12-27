@@ -121,7 +121,10 @@ pub fn clear_listbox_rows(listbox: &gtk4::ListBox) {
 
 /// Return the first icon name present in the active display `gtk4::IconTheme`.
 pub fn resolve_first_available_icon<'a>(candidates: &[&'a str]) -> &'a str {
-    if let Some(display) = gdk4::Display::default() {
+    if let Some(display) = gtk4::is_initialized_main_thread()
+        .then(gdk4::Display::default)
+        .flatten()
+    {
         let theme = gtk4::IconTheme::for_display(&display);
         for &name in candidates {
             if !name.is_empty() && theme.has_icon(name) {

@@ -12,7 +12,7 @@ use super::driver::{now_ms, sanitize_scroll_dy};
 use super::keymap::{
     EVDEV_KEY_A, EVDEV_KEY_END, EVDEV_KEY_ENTER, EVDEV_KEY_ESC, EVDEV_KEY_HOME,
     EVDEV_KEY_LEFTBRACE, EVDEV_KEY_PAGEDOWN, EVDEV_KEY_PAGEUP, EVDEV_KEY_RIGHTBRACE,
-    EVDEV_KEY_SPACE, MINIMAL_XKB_KEYMAP, create_keymap_memfd, gdk_keyval_to_evdev,
+    EVDEV_KEY_SPACE, EVDEV_KEY_TAB, MINIMAL_XKB_KEYMAP, create_keymap_memfd, gdk_keyval_to_evdev,
 };
 use super::safety_gate::{
     MAX_NIRI_OUTPUTS_RESPONSE_BYTES, SocketProbeResult, check_socket_candidates,
@@ -272,6 +272,8 @@ fn keymap_memfd_and_evdev_table_cover_control_and_fallback_keys() {
 
     assert_eq!(gdk_keyval_to_evdev(0xff1b), EVDEV_KEY_ESC);
     assert_eq!(gdk_keyval_to_evdev(0xff0d), EVDEV_KEY_ENTER);
+    assert_eq!(gdk_keyval_to_evdev(0xff09), EVDEV_KEY_TAB);
+    assert_eq!(gdk_keyval_to_evdev(0xfe20), EVDEV_KEY_TAB);
     assert_eq!(gdk_keyval_to_evdev(0x0020), EVDEV_KEY_SPACE);
     assert_eq!(gdk_keyval_to_evdev(0x9999_9999), EVDEV_KEY_A);
 
@@ -312,6 +314,15 @@ fn gdk_keyval_table_covers_full_alphanumeric_navigation_and_monotonic_clock() {
     std::thread::sleep(std::time::Duration::from_millis(5));
     let t1 = now_ms();
     assert!(t1.wrapping_sub(t0) >= 1);
+}
+
+#[test]
+fn iso_left_tab_maps_to_tab_while_cjk_keyvals_stay_unmapped() {
+    assert_eq!(gdk_keyval_to_evdev(0xff09), EVDEV_KEY_TAB);
+    assert_eq!(gdk_keyval_to_evdev(0xfe20), EVDEV_KEY_TAB);
+    // Non-QWERTY CJK Unicode keyvals intentionally stay unmapped (fallback to `EVDEV_KEY_A`).
+    assert_eq!(gdk_keyval_to_evdev(0x591c), EVDEV_KEY_A); // '夜'
+    assert_eq!(gdk_keyval_to_evdev(0x5e8f), EVDEV_KEY_A); // '序'
 }
 
 #[test]

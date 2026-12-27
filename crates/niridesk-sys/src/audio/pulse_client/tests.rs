@@ -1,9 +1,10 @@
 //! Pure-Rust unit tests for `audio/pulse_client/` string safety, C-string helpers, and card bus
 //! classification (zero daemon, zero env mutation, zero hardcoded host paths).
 
+use std::ffi::CStr;
 use std::ptr;
 
-use super::queries::classify_card_bus;
+use super::queries::{classify_card_bus, resolve_card_meta};
 use super::sanitize::{MAX_AUDIO_DESC_CHARS, MAX_AUDIO_META_CHARS, sanitize_audio_text};
 use super::session::{
     PulseSession, cstr_opt, cstr_to_string, cstring_checked, on_success, proplist_get,
@@ -351,4 +352,90 @@ fn sanitize_audio_text_truncation_edge_cases_and_max_bounds() {
     let desc_trunc = sanitize_audio_text(&desc_over, MAX_AUDIO_DESC_CHARS).expect("non-empty");
     assert_eq!(desc_trunc.chars().count(), MAX_AUDIO_DESC_CHARS);
     assert!(!desc_trunc.contains('…'));
+}
+
+#[test]
+fn resolve_card_meta_aligns_description_fallback_and_bt_address_gating() {
+    fn lookup<'a>(pairs: &'a [(&'a CStr, &'a str)]) -> impl FnMut(&CStr) -> Option<String> + 'a {
+        move |key: &CStr| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| (*v).to_string())
+    }
+
+    // Description skips blank/bidi-only values in priority order down to `alsa.card_name` and `name`.
+    let (desc, bus, bt) = resolve_card_meta(
+        "alsa_card.pci-0",
+        "pci",
+        lookup(&[
+            (c"device.description", "  \t "),
+            (c"device.product.name", "\u{200B}\x07"),
+            (c"device.nick", "  Nick\u{202E} Pro  "),
+            (c"alsa.card_name", "Alsa Name"),
+            (c"api.bluez5.address", "AA:BB:CC:DD:EE:FF"),
+            (c"device.string", "front:CARD=PCH"),
+        ]),
+    );
+    assert_eq!((desc.as_str(), bus, bt), ("Nick Pro", AudioCardBus::Pci, None));
+
+    // `alsa.card_name` fallback participates in bus classification (e.g. HDMI/DisplayPort).
+    let (desc, bus, bt) = resolve_card_meta(
+        "alsa_card.pci-1",
+        "pci",
+        lookup(&[
+            (c"device.description", ""),
+            (c"alsa.card_name", "GPU DisplayPort Audio"),
+            (c"api.bluez5.address", "AA:BB:CC:DD:EE:FF"),
+        ]),
+    );
+    assert_eq!(
+        (desc.as_str(), bus, bt),
+        ("GPU DisplayPort Audio", AudioCardBus::HdmiDisplayPort, None)
+    );
+
+    // All description properties blank/missing falls back to sanitized card name.
+    let (desc, bus, bt) = resolve_card_meta(
+        "  card\u{200B}_fallback  ",
+        "usb",
+        lookup(&[
+            (c"device.description", ""),
+            (c"device.product.name", " "),
+            (c"device.nick", "\u{202E}"),
+            (c"alsa.card_name", "\x07"),
+        ]),
+    );
+    assert_eq!((desc.as_str(), bus, bt), ("card_fallback", AudioCardBus::Usb, None));
+
+    // Non-`bluez_card.` name still resolves BT address when `bus == Bluetooth`.
+    let (_, bus, bt) = resolve_card_meta(
+        "alsa_card.bt-sco",
+        "BlUeToOtH",
+        lookup(&[
+            (c"api.bluez5.address", "  AA:BB:CC:11:22:33\u{200B} "),
+            (c"device.string", "00:11:22:33:44:55"),
+        ]),
+    );
+    assert_eq!((bus, bt.as_deref()), (AudioCardBus::Bluetooth, Some("AA:BB:CC:11:22:33")));
+
+    // Blank/bidi-only `api.bluez5.address` must NOT shadow `device.string` on BT cards.
+    for blank in ["", "   \t ", "\u{200B}\x07"] {
+        let (_, bus, bt) = resolve_card_meta(
+            "alsa_card.bt-fallback",
+            "bluetooth",
+            lookup(&[
+                (c"api.bluez5.address", blank),
+                (c"device.string", "  11:22:33:44:55:66  "),
+            ]),
+        );
+        assert_eq!(
+            (bus, bt.as_deref()),
+            (AudioCardBus::Bluetooth, Some("11:22:33:44:55:66")),
+            "blank={blank:?}"
+        );
+    }
+
+    // Both address keys absent/blank yields None even for Bluetooth cards.
+    let (_, bus, bt) = resolve_card_meta(
+        "bluez_card.AA_BB",
+        "",
+        lookup(&[(c"api.bluez5.address", " "), (c"device.string", "\u{200B}")]),
+    );
+    assert_eq!((bus, bt), (AudioCardBus::Bluetooth, None));
 }

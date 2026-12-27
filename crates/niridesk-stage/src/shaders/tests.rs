@@ -236,4 +236,251 @@ fn cpu_sdf_and_smin_guard_negative_nan_and_infinite_inputs() {
     assert!(cpu_smin(2.0, 2.0, f32::NAN).is_finite());
     assert!(cpu_smin(2.0, 2.0, -5.0).is_finite());
     assert!(cpu_smin(2.0, 2.0, 0.0).is_finite());
+
+    // NOTE: prod bug / gap in `reference.rs`: `cpu_squircle_sdf_grad` guards non-finite
+    // `hx`/`hy`/`r`/`p_exp`, but does NOT guard non-finite `px`/`py` (returns NaN when both
+    // `px` and `py` are NaN) or extreme finite coordinates (e.g. `f32::MAX` overflows `lp`).
+    let (d_both_nan, _) = cpu_squircle_sdf_grad(f32::NAN, f32::NAN, 26.0, 90.0, 10.0, 4.0);
+    assert!(d_both_nan.is_nan());
+    let (d_max, _) = cpu_squircle_sdf_grad(f32::MAX, f32::MAX, 26.0, 90.0, 10.0, 4.0);
+    assert!(d_max.is_infinite());
+
+    // NOTE: prod bug / gap in `reference.rs`: `cpu_smin` guards non-finite `k`, but does NOT
+    // guard non-finite `a` or `b` because IEEE-754 `(a - b) * 0.0` evaluates to NaN.
+    assert!(cpu_smin(f32::NAN, 1.0, 4.0).is_nan());
+    assert!(cpu_smin(f32::INFINITY, 1.0, 4.0).is_nan());
+}
+
+fn strip_glsl_line_comments(src: &str) -> String {
+    src.lines()
+        .map(|line| line.split("//").next().unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn all_shader_sources_are_pure_ascii_balanced_and_free_of_legacy_glsl() {
+    let legacy_tokens = [
+        "attribute ",
+        "varying ",
+        "gl_FragColor",
+        "gl_FragData",
+        "texture2D(",
+        "textureCube(",
+        "discard;",
+    ];
+    let bidi_chars: [char; 17] = [
+        '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+        '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}', '\u{FEFF}',
+    ];
+
+    for (name, src) in ALL_SHADERS {
+        assert!(src.ends_with('\n'), "{name} must end with LF newline");
+        for ch in src.chars() {
+            assert!(
+                !ch.is_control() || ch == '\n',
+                "{name} contains unexpected control byte U+{:04X}",
+                ch as u32
+            );
+            assert!(!bidi_chars.contains(&ch), "{name} contains Bidi char");
+        }
+
+        let code = strip_glsl_line_comments(src);
+        assert!(
+            code.is_ascii(),
+            "{name} GLSL code (outside comments) must stay pure ASCII"
+        );
+        assert_eq!(
+            code.matches("void main()").count(),
+            1,
+            "{name} must declare exactly one `void main()`"
+        );
+        for token in legacy_tokens {
+            assert!(
+                !code.contains(token),
+                "{name} must not contain legacy/forbidden GLSL token `{token}`"
+            );
+        }
+
+        // Verify balanced braces, parentheses, and brackets.
+        let mut stack = Vec::new();
+        for ch in code.chars() {
+            match ch {
+                '{' | '(' | '[' => stack.push(ch),
+                '}' => assert_eq!(stack.pop(), Some('{'), "{name} unbalanced `}}`"),
+                ')' => assert_eq!(stack.pop(), Some('('), "{name} unbalanced `)`"),
+                ']' => assert_eq!(stack.pop(), Some('['), "{name} unbalanced `]`"),
+                _ => {}
+            }
+        }
+        assert!(stack.is_empty(), "{name} has unclosed delimiters: {stack:?}");
+
+        // Stage-specific I/O contracts.
+        if name.ends_with("_VS") {
+            assert!(code.contains("gl_Position ="), "{name} must write gl_Position");
+            assert!(!code.contains("sampler2D"), "{name} must not sample textures");
+            assert!(!code.contains("frag_color"), "{name} must not write frag_color");
+        } else {
+            assert!(
+                code.contains("out vec4 frag_color;"),
+                "{name} must declare `out vec4 frag_color;`"
+            );
+            assert!(!code.contains("gl_Position"), "{name} must not touch gl_Position");
+            assert!(!code.contains("gl_VertexID"), "{name} must not touch gl_VertexID");
+        }
+    }
+}
+
+#[test]
+fn backdrop_blur_and_ui_shader_contracts_hold() {
+    // WALLPAPER_COVER_FS fit modes, clamps, and flip-y / ambient blur contracts.
+    for snippet in [
+        "uniform float u_flip_y;",
+        "clamp(u_zoom, 0.5, 2.5)",
+        "clamp(u_align, vec2(0.0), vec2(1.0))",
+        "eff_mode == 0",
+        "eff_mode == 1",
+        "eff_mode == 2",
+        "eff_mode == 3",
+        "u_blur_backdrop != 0",
+        "mix(ambient * 0.72, u_bg_color, 0.28)",
+    ] {
+        assert!(
+            WALLPAPER_COVER_FS.contains(snippet),
+            "WALLPAPER_COVER_FS missing contract: {snippet}"
+        );
+    }
+
+    // Dual-Kawase energy conservation constants (downsample 4+1+1+1+1 = 8 -> *0.125; upsample 12 -> /12.0).
+    assert!(DUAL_KAWASE_DOWN_FS.contains("* 4.0"));
+    assert!(DUAL_KAWASE_DOWN_FS.contains("* 0.125"));
+    assert_eq!(DUAL_KAWASE_UP_FS.matches("* 2.0").count(), 8); // 4 axis *2 offsets + 4 diagonal *2 weights
+    assert!(DUAL_KAWASE_UP_FS.contains("/ 12.0"));
+
+    // UI shaders: zero-VBO rect placement, premultiplied SDF fill, and clamped sprite alpha.
+    for snippet in ["uniform vec4 u_rect;", "uniform vec4 u_uv_rect;", "uniform vec2 u_resolution;"] {
+        assert!(UI_QUAD_VS.contains(snippet), "UI_QUAD_VS missing {snippet}");
+    }
+    assert!(UI_ROUNDED_FILL_FS.contains("frag_color = vec4(u_color.rgb * a, a);"));
+    assert!(UI_SPRITE_FS.contains("frag_color = s * clamp(u_alpha, 0.0, 1.0);"));
+
+    // Rail shader bounds: 6 pills, 32 FFT bins, clamped glass opacity, adaptive_fade dispersion.
+    assert!(RAIL_OPTICAL_STAGE_FS.contains("clamp(u_pill_count, 0, 6)"));
+    assert!(RAIL_OPTICAL_STAGE_FS.contains("clamp(int(axis_t * 31.0), 0, 31)"));
+    assert!(RAIL_OPTICAL_STAGE_FS.contains("clamp(glass_opacity, 0.56, 0.94)"));
+    assert!(RAIL_OPTICAL_STAGE_FS.contains("0.08 * adaptive_fade"));
+    assert!(RAIL_OPTICAL_STAGE_FS.contains("clamp(geometry_params.x, 2.0, 8.0)"));
+}
+
+#[test]
+fn cpu_squircle_sdf_grad_symmetry_exponent_clamping_and_degenerate_boxes() {
+    let hx = 30.0_f32;
+    let hy = 50.0_f32;
+    let r = 14.0_f32;
+
+    // 4-quadrant mirror symmetry for distance and outward gradient.
+    for (px, py) in [(0.0, 0.0), (12.0, 20.0), (22.0, 42.0), (35.0, 55.0), (30.0, 10.0)] {
+        let (d0, [gx0, gy0]) = cpu_squircle_sdf_grad(px, py, hx, hy, r, 4.0);
+        for (sx, sy) in [(-1.0_f32, 1.0_f32), (1.0, -1.0), (-1.0, -1.0)] {
+            let (d, [gx, gy]) = cpu_squircle_sdf_grad(px * sx, py * sy, hx, hy, r, 4.0);
+            assert!((d - d0).abs() < 1e-5, "asymmetric d at ({px},{py}) sign ({sx},{sy})");
+            if px != 0.0 {
+                assert!((gx - gx0 * sx).abs() < 1e-5);
+            }
+            if py != 0.0 {
+                assert!((gy - gy0 * sy).abs() < 1e-5);
+            }
+        }
+    }
+
+    // p_exp = 2.0 matches exact Euclidean rounded-box SDF formula.
+    let (px, py) = (hx - r + 7.5, hy - r + 10.2);
+    let qx = px - (hx - r);
+    let qy = py - (hy - r);
+    let expected_l2 = (qx * qx + qy * qy).sqrt() - r;
+    let (d_l2, _) = cpu_squircle_sdf_grad(px, py, hx, hy, r, 2.0);
+    assert!((d_l2 - expected_l2).abs() < 1e-4, "p=2 mismatch: {d_l2} vs {expected_l2}");
+
+    // Clamping outside [2.0, 8.0] is exact.
+    assert_eq!(
+        cpu_squircle_sdf_grad(px, py, hx, hy, r, 0.25),
+        cpu_squircle_sdf_grad(px, py, hx, hy, r, 2.0)
+    );
+    assert_eq!(
+        cpu_squircle_sdf_grad(px, py, hx, hy, r, 99.0),
+        cpu_squircle_sdf_grad(px, py, hx, hy, r, 8.0)
+    );
+    assert_eq!(
+        cpu_squircle_sdf_grad(px, py, hx, hy, r, f32::NEG_INFINITY),
+        cpu_squircle_sdf_grad(px, py, hx, hy, r, 4.0)
+    );
+
+    // Higher p_exp monotonically tightens the corner (smaller distance in L_p norm).
+    let d_p2 = cpu_squircle_sdf_grad(px, py, hx, hy, r, 2.0).0;
+    let d_p4 = cpu_squircle_sdf_grad(px, py, hx, hy, r, 4.0).0;
+    let d_p8 = cpu_squircle_sdf_grad(px, py, hx, hy, r, 8.0).0;
+    assert!(d_p2 >= d_p4 && d_p4 >= d_p8, "expected d_p2 >= d_p4 >= d_p8");
+
+    // Radius > min(hx, hy) clamps to min(hx, hy) -> exact circle on a square with p=2.
+    let (d_clamped, _) = cpu_squircle_sdf_grad(0.0, 20.0, 20.0, 20.0, 999.0, 2.0);
+    assert!(d_clamped.abs() < 1e-4);
+
+    // Zero-size box produces finite distance and unit normal with zero NaNs.
+    let (d_zero, [gx, gy]) = cpu_squircle_sdf_grad(3.0, 4.0, 0.0, 0.0, 0.0, 4.0);
+    assert!(d_zero.is_finite() && d_zero > 0.0);
+    assert!(((gx * gx + gy * gy).sqrt() - 1.0).abs() < 1e-4);
+
+    // Corner seam (m <= eps) returns exact 45-degree unit outward normal and d = -r.
+    // Use `hx = hy = r = 1.0` so `inner == 0.0` and `5e-7` is not lost to f32 rounding.
+    let (d_seam, [sx, sy]) = cpu_squircle_sdf_grad(5e-7, 5e-7, 1.0, 1.0, 1.0, 4.0);
+    assert!((d_seam - (-1.0)).abs() < 1e-4);
+    assert!((sx - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+    assert!((sy - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+
+    // Analytic gradient matches central finite difference across p_exp = 2, 4, 8.
+    let h = 1e-3_f32;
+    for p_exp in [2.0_f32, 4.0, 8.0] {
+        let (_, [agx, agy]) = cpu_squircle_sdf_grad(px, py, hx, hy, r, p_exp);
+        let fd_x = (cpu_squircle_sdf_grad(px + h, py, hx, hy, r, p_exp).0
+            - cpu_squircle_sdf_grad(px - h, py, hx, hy, r, p_exp).0)
+            / (2.0 * h);
+        let fd_y = (cpu_squircle_sdf_grad(px, py + h, hx, hy, r, p_exp).0
+            - cpu_squircle_sdf_grad(px, py - h, hx, hy, r, p_exp).0)
+            / (2.0 * h);
+        let fd_len = (fd_x * fd_x + fd_y * fd_y).sqrt();
+        assert!((agx - fd_x / fd_len).abs() < 1e-2, "grad x mismatch for p={p_exp}");
+        assert!((agy - fd_y / fd_len).abs() < 1e-2, "grad y mismatch for p={p_exp}");
+    }
+}
+
+#[test]
+fn cpu_smin_algebraic_properties_and_bounds() {
+    for k in [0.5_f32, 4.0, 12.0] {
+        for a in [-15.0_f32, -2.5, 0.0, 3.0, 20.0] {
+            for b in [-15.0_f32, -1.0, 0.0, 3.0, 20.0] {
+                let ab = cpu_smin(a, b, k);
+                let ba = cpu_smin(b, a, k);
+                let hard_min = a.min(b);
+                assert!((ab - ba).abs() < 1e-4, "non-commutative for ({a}, {b}, {k})");
+                assert!(ab <= hard_min + 1e-5, "exceeded hard min for ({a}, {b}, {k})");
+                assert!(
+                    ab >= hard_min - k * 0.25 - 1e-5,
+                    "dropped below polynomial lower bound for ({a}, {b}, {k})"
+                );
+                if (a - b).abs() >= k {
+                    assert!(
+                        (ab - hard_min).abs() < 1e-5,
+                        "blend leaked outside k for ({a}, {b}, {k})"
+                    );
+                }
+            }
+        }
+    }
+
+    // Monotonicity in k: larger smoothing radius yields smaller-or-equal value.
+    let s1 = cpu_smin(1.0, 2.0, 2.0);
+    let s2 = cpu_smin(1.0, 2.0, 6.0);
+    let s3 = cpu_smin(1.0, 2.0, 16.0);
+    assert!(s1 >= s2 && s2 >= s3, "expected s1 >= s2 >= s3, got {s1}, {s2}, {s3}");
 }

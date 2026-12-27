@@ -241,3 +241,266 @@ fn residence_and_renderer_policies_defaults_slugs_and_single_language_copy() {
         }
     }
 }
+
+#[test]
+fn std140_layout_verifies_every_vec4_offset_and_flag_thresholds() {
+    let theme = default_preset()
+        .resolve(ColorMode::Dark, EyeCareMode::Comfort, false)
+        .with_optical_frost_ring(true);
+    let mut block = ThemeUniformBlock::from_resolved_theme(&theme, [0.1, 0.2, 0.3, 0.4], 0.75);
+    let bytes = block.to_std140_bytes();
+    let expected_vecs = [
+        block.bg_rgba,
+        block.surface_card_rgba,
+        block.surface_high_rgba,
+        block.accent_rgba,
+        block.accent_secondary_rgba,
+        block.ink_rgba,
+        block.ink_muted_rgba,
+        block.border_rgba,
+        block.warning_rgba,
+        block.error_rgba,
+        block.success_rgba,
+        block.rim_highlight_rgba,
+        block.edge_luma_p95,
+        block.optical_params,
+        block.geometry_params,
+        block.motion_flags,
+    ];
+    for (vec_idx, vec) in expected_vecs.iter().enumerate() {
+        for (lane_idx, &expected) in vec.iter().enumerate() {
+            let offset = vec_idx * 16 + lane_idx * 4;
+            let got = f32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap());
+            assert_eq!(got.to_bits(), expected.to_bits(), "mismatch at {offset}");
+        }
+    }
+
+    // Boolean flag getters threshold strictly at 0.5; NaN/below-threshold stay false.
+    block.motion_flags = [0.4999, 0.5, f32::NAN, 1.0];
+    assert!(!block.is_reduced_motion());
+    assert!(block.is_dark_mode());
+    assert!(!block.has_optical_frost_ring());
+    block.motion_flags = [0.5, 0.4999, 0.5, 0.0];
+    assert!(block.is_reduced_motion());
+    assert!(!block.is_dark_mode());
+    assert!(block.has_optical_frost_ring());
+}
+
+#[test]
+fn optical_params_cover_all_corner_profiles_eye_care_modes_and_rim_branches() {
+    use crate::tokens::CornerProfile;
+
+    let base_preset = default_preset();
+    let profiles = [
+        (CornerProfile::SoftTactile, 14.0_f32, 1.45_f32),
+        (CornerProfile::ArchitecturalCrisp, 10.0_f32, 1.45_f32),
+        (CornerProfile::TechnicalChamfer, 7.0_f32, 1.38_f32),
+    ];
+    let eye_modes = [
+        (EyeCareMode::Standard, 1.0_f32, 1.0_f32),
+        (EyeCareMode::Comfort, 0.95_f32, 1.0_f32),
+        (EyeCareMode::NightWarm, 0.85_f32, 0.80_f32),
+    ];
+
+    for (profile, base_refract, expected_ior) in profiles {
+        for (eye_care, refract_scale, fresnel_scale) in eye_modes {
+            for mode in ColorMode::ALL {
+                let mut theme = base_preset.resolve(mode, eye_care, false);
+                theme.corner_profile = profile;
+                theme.geometry.border_width_px = 0; // must clamp up to >= 1.0px
+
+                let b = ThemeUniformBlock::from_resolved_theme(
+                    &theme,
+                    [-0.5, 1.5, f32::NAN, f32::INFINITY],
+                    2.5,
+                );
+                assert_block_finite(&b);
+                assert_eq!(b.edge_luma_p95, [0.0, 1.0, 0.0, 0.0]);
+                assert_eq!(b.adaptive_fade(), 1.0);
+                assert_eq!(b.geometry_params[1], 1.0);
+                assert!((b.optical_params[1] - expected_ior).abs() < 1e-6);
+                assert!((b.effective_refraction_px() - base_refract * refract_scale).abs() < 1e-5);
+                let base_fresnel = if mode.is_dark() { 0.62 } else { 0.42 };
+                assert!((b.fresnel_strength() - base_fresnel * fresnel_scale).abs() < 1e-5);
+            }
+        }
+    }
+
+    // All 4 rim_highlight_rgba branches: (dark/light) x (optical_frost_ring true/false).
+    for (mode, frost, expected_alpha) in [
+        (ColorMode::Dark, true, 0.58_f32),
+        (ColorMode::Light, true, 0.48_f32),
+        (ColorMode::Dark, false, 0.50_f32),
+        (ColorMode::Light, false, 0.42_f32),
+    ] {
+        let theme = base_preset
+            .resolve(mode, EyeCareMode::Standard, false)
+            .with_optical_frost_ring(frost);
+        let b = ThemeUniformBlock::from_resolved_theme(&theme, [0.0; 4], 1.0);
+        assert!((b.rim_highlight_rgba[3] - expected_alpha).abs() < 1e-6);
+        assert_eq!(b.has_optical_frost_ring(), frost);
+    }
+
+    // Fail-closed fade=+Inf clamps to 0.0 in from_resolved_theme.
+    let theme = base_preset.resolve(ColorMode::Dark, EyeCareMode::Standard, false);
+    let inf_fade = ThemeUniformBlock::from_resolved_theme(&theme, [0.5; 4], f32::INFINITY);
+    assert_eq!(inf_fade.adaptive_fade(), 0.0);
+    assert_eq!(inf_fade.effective_refraction_px(), 0.0);
+    assert_eq!(inf_fade.fresnel_strength(), 0.0);
+}
+
+#[test]
+fn lerp_oklch_handles_inf_bounds_flag_threshold_and_overflow_scalars() {
+    let dark = default_preset().resolve(ColorMode::Dark, EyeCareMode::Standard, false);
+    let light = default_preset().resolve(ColorMode::Light, EyeCareMode::NightWarm, false);
+    let a = ThemeUniformBlock::from_resolved_theme(&dark, [0.0; 4], 1.0);
+    let mut b = ThemeUniformBlock::from_resolved_theme(&light, [1.0; 4], 0.2);
+    b.motion_flags[2] = 1.0;
+
+    // NOTE: `lerp_oklch` maps +Inf to `to` (1.0), whereas `clamp_unit(+Inf)` in
+    // `from_resolved_theme` and `lerp_f32` fails closed to 0.0.
+    assert_eq!(ThemeUniformBlock::lerp_oklch(&a, &b, f32::INFINITY), b);
+    assert_eq!(ThemeUniformBlock::lerp_oklch(&a, &b, f32::NEG_INFINITY), a);
+    assert_eq!(ThemeUniformBlock::lerp_oklch(&a, &b, -0.0), a);
+
+    // Discrete flags switch strictly at w >= 0.5 while fft_energy_scale lerps smoothly.
+    let below = ThemeUniformBlock::lerp_oklch(&a, &b, 0.499);
+    assert!(below.is_dark_mode());
+    assert!(!below.has_optical_frost_ring());
+    let at_half = ThemeUniformBlock::lerp_oklch(&a, &b, 0.5);
+    assert!(!at_half.is_dark_mode());
+    assert!(at_half.has_optical_frost_ring());
+
+    // Extreme finite scalar difference (f32::MAX - f32::MIN overflows to +Inf) sanitizes to 0.0.
+    assert_eq!(oklch::lerp_f32(f32::MIN, f32::MAX, 0.5), 0.0);
+    assert_eq!(oklch::lerp_f32(10.0, 20.0, f32::INFINITY), 10.0);
+    assert_eq!(oklch::lerp_f32(f32::NAN, 1.0, 0.5), 0.5);
+    assert_eq!(oklch::sanitize_f32(-0.0), -0.0);
+    assert_eq!(oklch::sanitize_f32(f32::MIN_POSITIVE), f32::MIN_POSITIVE);
+}
+
+#[test]
+fn oklch_interpolation_preserves_shortest_arc_gamut_and_achromatic_hue() {
+    // Pure black to white stays neutral and finite.
+    let mid_gray = oklch::lerp_rgba_oklch([0.0, 0.0, 0.0, 0.2], [1.0, 1.0, 1.0, 0.8], 0.5);
+    for ch in mid_gray {
+        assert!(ch.is_finite() && (0.0..=1.0).contains(&ch));
+    }
+    assert!((mid_gray[0] - mid_gray[1]).abs() < 1e-4);
+    assert!((mid_gray[1] - mid_gray[2]).abs() < 1e-4);
+    assert!((mid_gray[3] - 0.5).abs() < 1e-6);
+
+    // Chromatic wrap-around (magenta/red ~350 deg -> orange ~25 deg) stays warm (r > g && r > b),
+    // never sweeping through cyan (~185 deg).
+    let magenta_red = [1.0_f32, 0.05, 0.25, 1.0];
+    let warm_orange = [1.0_f32, 0.45, 0.05, 1.0];
+    let wrap_mid = oklch::lerp_rgba_oklch(magenta_red, warm_orange, 0.5);
+    assert!(wrap_mid[0] > wrap_mid[1] && wrap_mid[0] > wrap_mid[2], "{wrap_mid:?}");
+
+    // Achromatic gray -> pure green stays green-dominant (inherits chromatic endpoint hue).
+    let gray_to_green = oklch::lerp_rgba_oklch([0.5, 0.5, 0.5, 1.0], [0.0, 1.0, 0.0, 1.0], 0.5);
+    assert!(
+        gray_to_green[1] > gray_to_green[0] && gray_to_green[1] > gray_to_green[2],
+        "{gray_to_green:?}"
+    );
+    let red_to_gray = oklch::lerp_rgba_oklch([1.0, 0.0, 0.0, 1.0], [0.5, 0.5, 0.5, 1.0], 0.5);
+    assert!(
+        red_to_gray[0] > red_to_gray[1] && red_to_gray[0] > red_to_gray[2],
+        "{red_to_gray:?}"
+    );
+
+    // Non-finite channels and out-of-range weights never produce NaN/Inf or out-of-gamut RGB.
+    for w in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -5.0, 5.0] {
+        let out = oklch::lerp_rgba_oklch(
+            [f32::NAN, f32::INFINITY, -2.0, f32::NEG_INFINITY],
+            [2.0, f32::NEG_INFINITY, f32::NAN, 3.0],
+            w,
+        );
+        for ch in out {
+            assert!(ch.is_finite() && (0.0..=1.0).contains(&ch), "w={w} out={out:?}");
+        }
+    }
+}
+
+#[test]
+fn policies_slug_aliases_serde_and_unicode_bidi_control_rejection() {
+    let bidi_chars: [char; 17] = [
+        '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+        '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{0590}', '\u{05D0}',
+        '\u{0600}', '\u{200B}', '\u{FEFF}',
+    ];
+    let unicode_ws: [char; 18] = [
+        '\u{0009}', '\u{000A}', '\u{000B}', '\u{000C}', '\u{000D}', '\u{0020}', '\u{0085}',
+        '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+        '\u{2005}', '\u{2028}', '\u{2029}', '\u{3000}',
+    ];
+
+    // Valid aliases + case-insensitivity + Unicode whitespace trimming.
+    for (slug, expected) in [
+        ("balanced_resident", StageUiResidencePolicy::BalancedResident),
+        ("BALANCED-RESIDENT", StageUiResidencePolicy::BalancedResident),
+        ("\u{3000}resident\u{00A0}", StageUiResidencePolicy::BalancedResident),
+        ("eco-on-demand", StageUiResidencePolicy::EcoOnDemand),
+        ("  ON_DEMAND ", StageUiResidencePolicy::EcoOnDemand),
+        ("ultra-low-latency", StageUiResidencePolicy::UltraLowLatency),
+        ("prewarm", StageUiResidencePolicy::UltraLowLatency),
+    ] {
+        assert_eq!(StageUiResidencePolicy::from_slug(slug), Some(expected));
+    }
+    for (slug, expected) in [
+        ("vulkan_first", UiGtkRendererPreference::VulkanFirst),
+        ("VULKAN-FIRST", UiGtkRendererPreference::VulkanFirst),
+        ("\u{2003}vulkan\u{00A0}", UiGtkRendererPreference::VulkanFirst),
+        ("gl_forced", UiGtkRendererPreference::GlForced),
+        ("OpenGL", UiGtkRendererPreference::GlForced),
+        ("automatic", UiGtkRendererPreference::Auto),
+    ] {
+        assert_eq!(UiGtkRendererPreference::from_slug(slug), Some(expected));
+    }
+
+    // Reject empty, whitespace-only, embedded Bidi, all 65 C0/DEL/C1 controls, and lookalikes.
+    for ch in unicode_ws {
+        let s = ch.to_string();
+        assert_eq!(StageUiResidencePolicy::from_slug(&s), None);
+        assert_eq!(UiGtkRendererPreference::from_slug(&s), None);
+    }
+    for ch in bidi_chars {
+        let s1 = format!("eco{ch}");
+        let s2 = format!("auto{ch}");
+        assert_eq!(StageUiResidencePolicy::from_slug(&s1), None);
+        assert_eq!(UiGtkRendererPreference::from_slug(&s2), None);
+    }
+    let controls = (0x00u8..=0x1F)
+        .chain(std::iter::once(0x7F))
+        .chain(0x80u8..=0x9F)
+        .map(char::from);
+    let mut control_count = 0usize;
+    for ch in controls {
+        control_count += 1;
+        let s1 = format!("eco{ch}x");
+        let s2 = format!("gl{ch}x");
+        assert_eq!(StageUiResidencePolicy::from_slug(&s1), None);
+        assert_eq!(UiGtkRendererPreference::from_slug(&s2), None);
+    }
+    assert_eq!(control_count, 65);
+    assert_eq!(StageUiResidencePolicy::from_slug("ｅｃｏ"), None);
+    assert_eq!(UiGtkRendererPreference::from_slug("ａｕｔｏ"), None);
+
+    // Serde TOML decode & unknown variant rejection (snake_case contract; `toml` has parse only).
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct PolicyWrap<T> {
+        value: T,
+    }
+    for policy in StageUiResidencePolicy::ALL {
+        let encoded = format!("value = \"{}\"", policy.as_str());
+        let decoded: PolicyWrap<StageUiResidencePolicy> = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.value, policy);
+    }
+    for pref in UiGtkRendererPreference::ALL {
+        let encoded = format!("value = \"{}\"", pref.as_str());
+        let decoded: PolicyWrap<UiGtkRendererPreference> = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.value, pref);
+    }
+    assert!(toml::from_str::<PolicyWrap<StageUiResidencePolicy>>("value = \"unknown\"").is_err());
+    assert!(toml::from_str::<PolicyWrap<UiGtkRendererPreference>>("value = \"software\"").is_err());
+}

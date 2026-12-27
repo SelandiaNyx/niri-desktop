@@ -82,14 +82,17 @@ pub(super) fn parse_uevent(text: &str) -> UeventFields {
 pub fn parse_hid_id(raw: &str) -> Option<(u16, u16, u16)> {
     let mut parts = raw.trim().split(':');
     let bus = u16::from_str_radix(parts.next()?, 16).ok()?;
-    let vid = u32::from_str_radix(parts.next()?, 16).ok()? as u16;
-    let pid = u32::from_str_radix(parts.next()?, 16).ok()? as u16;
+    let vid = u16::from_str_radix(parts.next()?, 16).ok()?;
+    let pid = u16::from_str_radix(parts.next()?, 16).ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
     Some((bus, vid, pid))
 }
 
 pub(super) fn parse_phys_input_index(phys: Option<&str>) -> Option<u8> {
     let phys = phys?;
-    let idx = phys.rsplit("/input").next()?;
+    let (_, idx) = phys.rsplit_once("/input")?;
     idx.parse::<u8>().ok()
 }
 
@@ -134,7 +137,11 @@ pub(super) fn read_trimmed(path: &Path) -> Option<String> {
 
 pub(super) fn read_hex_u8(path: &Path) -> Option<u8> {
     let raw = read_trimmed(path)?;
-    u8::from_str_radix(raw.trim_start_matches("0x"), 16).ok()
+    let hex = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(&raw);
+    u8::from_str_radix(hex, 16).ok()
 }
 
 pub(super) fn inspect_permissions(dev_path: &Path) -> DevicePermissions {

@@ -82,6 +82,7 @@ impl LockerState {
         match msg {
             PamResultMsg::Authenticated => {
                 self.password.clear();
+                self.error_started = None;
                 self.last_error_message = None;
                 true
             }

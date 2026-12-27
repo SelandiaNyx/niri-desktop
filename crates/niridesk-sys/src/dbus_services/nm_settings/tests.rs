@@ -510,4 +510,23 @@ fn nm_extractors_sanitize_all_controls_bound_fields_and_respect_entry_caps() {
     let parsed_capped_ns = extract_nameserver_data(capped_ns);
     assert_eq!(parsed_capped_ns.len(), MAX_NM_DNS_SERVERS);
     assert!(!parsed_capped_ns[0].contains('\u{2066}'));
+
+    // Regression: leading malformed entries must not consume the `MAX_NM_DNS_SERVERS` budget.
+    let mut poisoned_ns: Vec<NmVariantMap> =
+        (0..MAX_NM_DNS_SERVERS).map(|_| make_entry(None, None)).collect();
+    poisoned_ns.push(make_entry(Some(owned_str("1.1.1.1")), None));
+    assert_eq!(extract_nameserver_data(poisoned_ns), vec!["1.1.1.1".to_string()]);
+
+    let mut poisoned_capped_ns: Vec<NmVariantMap> = (0..MAX_NM_DNS_SERVERS)
+        .map(|_| make_entry(Some(owned_str(" \u{202E}\x07 ")), None))
+        .collect();
+    for i in 0..(MAX_NM_DNS_SERVERS + 5) {
+        poisoned_capped_ns.push(make_entry(
+            Some(owned_str(&format!("8.8.8.{}", i % 250))),
+            None,
+        ));
+    }
+    let parsed_poisoned_capped_ns = extract_nameserver_data(poisoned_capped_ns);
+    assert_eq!(parsed_poisoned_capped_ns.len(), MAX_NM_DNS_SERVERS);
+    assert_eq!(parsed_poisoned_capped_ns[0], "8.8.8.0");
 }

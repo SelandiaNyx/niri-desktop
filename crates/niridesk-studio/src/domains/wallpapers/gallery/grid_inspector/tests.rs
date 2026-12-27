@@ -498,3 +498,54 @@ fn gallery_grid_formatters_preserve_single_language_copy_and_edge_counts() {
         }
     }
 }
+
+#[test]
+fn is_query_visually_empty_strips_all_17_bidi_for_empty_playlist_copy() {
+    use super::gallery_grid::is_query_visually_empty;
+
+    assert!(is_query_visually_empty(""));
+    assert!(is_query_visually_empty("  \t\r\n\u{3000}\u{00A0}  "));
+    let all_bidi: String = ALL_17_BIDI_CHARS.into_iter().collect();
+    assert!(is_query_visually_empty(&all_bidi));
+    assert!(is_query_visually_empty(&format!(" {all_bidi}\t\n ")));
+
+    for loc in UiLocale::ALL {
+        let empty_pl = format_empty_gallery_message(FilterChip::PlaylistOnly, true, true, loc);
+        let no_match = format_empty_gallery_message(FilterChip::PlaylistOnly, true, false, loc);
+        assert_ne!(empty_pl, no_match);
+
+        for ch in ALL_17_BIDI_CHARS {
+            let bidi_only = format!(" {ch}\u{2003}{ch} ");
+            assert!(
+                is_query_visually_empty(&bidi_only),
+                "expected empty for U+{:04X}",
+                ch as u32
+            );
+            assert_eq!(
+                format_empty_gallery_message(
+                    FilterChip::PlaylistOnly,
+                    true,
+                    is_query_visually_empty(&bidi_only),
+                    loc,
+                ),
+                empty_pl
+            );
+
+            let real_query = format!("{ch} skyline {ch}");
+            assert!(
+                !is_query_visually_empty(&real_query),
+                "expected non-empty for U+{:04X}",
+                ch as u32
+            );
+            assert_eq!(
+                format_empty_gallery_message(
+                    FilterChip::PlaylistOnly,
+                    true,
+                    is_query_visually_empty(&real_query),
+                    loc,
+                ),
+                no_match
+            );
+        }
+    }
+}

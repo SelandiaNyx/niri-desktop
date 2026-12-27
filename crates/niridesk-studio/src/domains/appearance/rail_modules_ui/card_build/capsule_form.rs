@@ -85,7 +85,7 @@ pub(super) fn build_capsule_from_inputs(
             }
         }
         CapsuleKindChoice::SystemdUnit => {
-            if raw_tgt == "." || !is_valid_systemd_unit(&raw_tgt) {
+            if !is_valid_systemd_unit(&raw_tgt) {
                 return Err(tr(loc, "服务名格式无效。", "Invalid systemd unit name."));
             }
             DeclarativeProbeKind::SystemdUnit {

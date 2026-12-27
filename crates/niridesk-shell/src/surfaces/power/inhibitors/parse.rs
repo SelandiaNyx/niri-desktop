@@ -82,13 +82,19 @@ pub(crate) fn parse_inhibitors_output(raw: &str) -> Vec<PowerInhibitor> {
         };
         return rows
             .into_iter()
-            .filter(|r| is_blocking_mode(&r.mode) && blocks_shutdown_or_sleep(&r.what))
-            .map(|r| PowerInhibitor {
-                who: r.who.trim().to_string(),
-                comm: r.comm.trim().to_string(),
-                what: r.what.trim().to_string(),
-                why: r.why.trim().to_string(),
-                mode: r.mode.trim().to_string(),
+            .filter_map(|r| {
+                let mode = r.mode.trim();
+                let what = r.what.trim();
+                if !is_blocking_mode(mode) || !blocks_shutdown_or_sleep(what) {
+                    return None;
+                }
+                Some(PowerInhibitor {
+                    who: r.who.trim().to_string(),
+                    comm: r.comm.trim().to_string(),
+                    what: what.to_string(),
+                    why: r.why.trim().to_string(),
+                    mode: mode.to_string(),
+                })
             })
             .collect();
     }
@@ -141,12 +147,16 @@ pub(crate) fn parse_inhibitors_output(raw: &str) -> Vec<PowerInhibitor> {
 }
 
 /// Splits inhibitor banner copy into a strict single-language prefix and a dynamic detail string
-/// (tagged `.nd-user-content` in the widget tree).
+/// (tagged `.nd-user-content` in the widget tree). Returns `("", "")` when `inhibitors` is empty
+/// so callers never surface a `"0 active blockers:"` banner.
 pub(crate) fn format_inhibitor_banner(
     inhibitors: &[PowerInhibitor],
     locale: UiLocale,
 ) -> (String, String) {
     let count = inhibitors.len();
+    if count == 0 {
+        return (String::new(), String::new());
+    }
     let prefix = match (count, locale) {
         (1, UiLocale::ZhCn) => "检测到活跃阻塞：".to_string(),
         (n, UiLocale::ZhCn) => format!("检测到 {n} 项活跃阻塞："),

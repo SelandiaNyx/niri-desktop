@@ -7,7 +7,7 @@
 //!
 //! What this file does NOT own: session connect/Drop or `wait_op_locked` (`session.rs`).
 
-use std::ffi::{c_int, c_void};
+use std::ffi::{CStr, c_int, c_void};
 
 use super::sanitize::{MAX_AUDIO_DESC_CHARS, MAX_AUDIO_META_CHARS, sanitize_audio_text};
 use super::session::{CollectState, PulseSession, cstr_opt, cstr_to_string, cstring_checked, proplist_get};
@@ -32,6 +32,28 @@ pub(super) fn classify_card_bus(card_name: &str, bus_prop: &str, description: &s
     } else {
         AudioCardBus::Other
     }
+}
+
+/// Resolve card description, bus, and BT-gated address matching `audio_profiles::cards::parse`.
+pub(super) fn resolve_card_meta(
+    name: &str,
+    bus_prop: &str,
+    mut get: impl FnMut(&CStr) -> Option<String>,
+) -> (String, AudioCardBus, Option<String>) {
+    let mut first = |keys: &[&CStr], max: usize| {
+        keys.iter().find_map(|k| get(k).and_then(|s| sanitize_audio_text(&s, max)))
+    };
+    let description = first(
+        &[c"device.description", c"device.product.name", c"device.nick", c"alsa.card_name"],
+        MAX_AUDIO_DESC_CHARS,
+    )
+    .or_else(|| sanitize_audio_text(name, MAX_AUDIO_DESC_CHARS))
+    .unwrap_or_default();
+    let bus = classify_card_bus(name, bus_prop, &description);
+    let bt_addr = (bus == AudioCardBus::Bluetooth)
+        .then(|| first(&[c"api.bluez5.address", c"device.string"], MAX_AUDIO_META_CHARS))
+        .flatten();
+    (description, bus, bt_addr)
 }
 
 impl PulseSession {
@@ -400,31 +422,19 @@ impl PulseSession {
                 }
                 let driver = sanitize_audio_text(&cstr_to_string(i.driver), MAX_AUDIO_META_CHARS)
                     .unwrap_or_default();
-                let description = proplist_get(i.proplist, c"device.description")
-                    .and_then(|s| sanitize_audio_text(&s, MAX_AUDIO_DESC_CHARS))
-                    .or_else(|| {
-                        proplist_get(i.proplist, c"device.product.name")
-                            .and_then(|s| sanitize_audio_text(&s, MAX_AUDIO_DESC_CHARS))
-                    })
-                    .or_else(|| sanitize_audio_text(&name, MAX_AUDIO_DESC_CHARS))
-                    .unwrap_or_default();
                 let bus_raw = proplist_get(i.proplist, c"device.bus")
                     .and_then(|s| sanitize_audio_text(&s, MAX_AUDIO_META_CHARS));
-                let bus_prop = bus_raw.as_deref().unwrap_or("");
                 let icon_name = proplist_get(i.proplist, c"device.icon_name")
                     .and_then(|s| sanitize_audio_text(&s, MAX_AUDIO_META_CHARS));
-                let bluetooth_address = if name.starts_with("bluez_card.") {
-                    proplist_get(i.proplist, c"device.string")
-                        .and_then(|s| sanitize_audio_text(&s, MAX_AUDIO_META_CHARS))
-                } else {
-                    None
-                };
-                let bus = classify_card_bus(&name, bus_prop, &description);
-                let active_profile = if i.active_profile2.is_null() {
-                    None
-                } else {
-                    cstr_opt((*i.active_profile2).name)
-                };
+                // Outer `unsafe` covers `proplist_get`; `i.proplist` stays valid during this callback.
+                let (description, bus, bluetooth_address) = resolve_card_meta(
+                    &name,
+                    bus_raw.as_deref().unwrap_or(""),
+                    |k| proplist_get(i.proplist, k),
+                );
+                let active_profile = (!i.active_profile2.is_null())
+                    .then(|| cstr_opt((*i.active_profile2).name))
+                    .flatten();
                 let mut profiles = Vec::new();
                 if !i.profiles2.is_null() {
                     let mut p_ptr = i.profiles2;
@@ -438,11 +448,9 @@ impl PulseSession {
                                 .or_else(|| sanitize_audio_text(&pname, MAX_AUDIO_DESC_CHARS))
                                 .unwrap_or_default();
                             let active = active_profile.as_deref() == Some(pname.as_str());
-                            let bluetooth_codec = if bus == AudioCardBus::Bluetooth {
-                                BluetoothCodecKind::from_profile_name(&pname)
-                            } else {
-                                None
-                            };
+                            let bluetooth_codec = (bus == AudioCardBus::Bluetooth)
+                                .then(|| BluetoothCodecKind::from_profile_name(&pname))
+                                .flatten();
                             profiles.push(AudioCardProfileInfo {
                                 name: pname,
                                 description: pdesc,
@@ -458,8 +466,7 @@ impl PulseSession {
                         walked += 1;
                     }
                 }
-                profiles
-                    .sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.name.cmp(&b.name)));
+                profiles.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.name.cmp(&b.name)));
                 st.items.push(AudioCardInfo {
                     index: i.index,
                     name,
@@ -475,11 +482,7 @@ impl PulseSession {
             }
         }
 
-        let mut st = CollectState::<AudioCardInfo> {
-            ml: self.ml,
-            done: false,
-            items: Vec::new(),
-        };
+        let mut st = CollectState::<AudioCardInfo> { ml: self.ml, done: false, items: Vec::new() };
         // SAFETY: Lock mainloop before issuing and awaiting `pa_context_get_card_info_list`; `st` outlives `wait_op_locked`.
         unsafe {
             pa_threaded_mainloop_lock(self.ml);

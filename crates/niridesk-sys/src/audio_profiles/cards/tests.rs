@@ -516,3 +516,37 @@ fn command_exists_in_path_enforces_safety_precedence_and_symlinks() {
     assert_eq!(command_exists_in_path("sym-bad", Some(&joined)), None);
     assert_eq!(command_exists_in_path("tool", Some(&OsString::from("."))), None);
 }
+
+#[test]
+fn parse_pactl_cards_json_bt_address_fallback_skips_blank_and_invalid_primary() {
+    let raw = json!([
+        {"name": "bluez_card.empty", "driver": "bluez5", "properties": {"api.bluez5.address": "", "device.string": "11:22:33:44:55:66"}},
+        {"name": "bluez_card.ws", "driver": "bluez5", "properties": {"api.bluez5.address": " \t\n ", "device.string": "  22:33:44:55:66:77  "}},
+        {"name": "bluez_card.null", "driver": "bluez5", "properties": {"api.bluez5.address": null, "device.string": "33:44:55:66:77:88"}},
+        {"name": "bluez_card.num", "driver": "bluez5", "properties": {"api.bluez5.address": 42, "device.string": "44:55:66:77:88:99"}},
+        {"name": "bluez_card.short", "driver": "bluez5", "properties": {"api.bluez5.address": "AA:BB:CC:1", "device.string": "55:66:77:88:99:AA"}},
+        {"name": "bluez_card.nocolon", "driver": "bluez5", "properties": {"api.bluez5.address": "AABBCCDDEEFF", "device.string": "66:77:88:99:AA:BB"}},
+        {"name": "alsa_card.bt_bus", "driver": "alsa", "properties": {"device.bus": "bluetooth", "api.bluez5.address": "   ", "device.string": "77:88:99:AA:BB:CC"}},
+        {"name": "bluez_card.primary", "driver": "bluez5", "properties": {"api.bluez5.address": " AA:BB:CC:DD:EE:FF ", "device.string": "00:11:22:33:44:55"}},
+        {"name": "alsa_card.pci_bt_prop", "driver": "alsa", "properties": {"device.bus": "pci", "api.bluez5.address": " ", "device.string": "front:CARD=PCH"}}
+    ])
+    .to_string();
+    let Ok(cards) = parse_pactl_cards_json(&raw) else {
+        panic!("expected valid BT fallback cards JSON");
+    };
+    let addr = |name: &str| {
+        cards
+            .iter()
+            .find(|c| c.name == name)
+            .and_then(|c| c.bluetooth_address.as_deref())
+    };
+    assert_eq!(addr("bluez_card.empty"), Some("11:22:33:44:55:66"));
+    assert_eq!(addr("bluez_card.ws"), Some("22:33:44:55:66:77"));
+    assert_eq!(addr("bluez_card.null"), Some("33:44:55:66:77:88"));
+    assert_eq!(addr("bluez_card.num"), Some("44:55:66:77:88:99"));
+    assert_eq!(addr("bluez_card.short"), Some("55:66:77:88:99:AA"));
+    assert_eq!(addr("bluez_card.nocolon"), Some("66:77:88:99:AA:BB"));
+    assert_eq!(addr("alsa_card.bt_bus"), Some("77:88:99:AA:BB:CC"));
+    assert_eq!(addr("bluez_card.primary"), Some("AA:BB:CC:DD:EE:FF"));
+    assert_eq!(addr("alsa_card.pci_bt_prop"), None);
+}

@@ -64,8 +64,15 @@ fn full_coverage(expected_presets: usize) -> Stage5Coverage {
             .map(str::to_string)
             .collect(),
         locales_seen: ["en_US", "zh_CN"].into_iter().map(str::to_string).collect(),
-        presets_seen: (0..expected_presets).map(|i| format!("p{i}")).collect(),
-        profiles_seen: ["A", "B", "C"].into_iter().map(str::to_string).collect(),
+        presets_seen: all_presets()
+            .iter()
+            .take(expected_presets)
+            .map(|p| p.id.to_string())
+            .collect(),
+        profiles_seen: ["ArchitecturalCrisp", "SoftTactile", "TechnicalChamfer"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
     }
 }
 
@@ -233,20 +240,42 @@ fn island_namespace_matching_rejects_bidi_control_and_unicode_ws_spoofs() {
         );
     }
 
-    // NOTE: prod bug / gap: in `UnifiedSpine`, `verify_rail_island_namespaces` only checks exact
-    // equality against `SATELLITE_ISLANDS`, so a spoofed/whitespace-padded satellite name like
-    // `"niridesk-rail-apps "` is not flagged as a forbidden satellite.
-    let mut f_spoofed_sat = Vec::new();
+    // In `UnifiedSpine`, spoofed/Bidi/control/whitespace-padded satellite names MUST be rejected
+    // while unrelated surfaces (including `niridesk-rail-tooltip`) stay allowed.
+    for sat in SATELLITE_ISLANDS {
+        for ch in ALL_17_BIDI
+            .into_iter()
+            .chain(c0_c1_controls())
+            .chain(UNICODE_WS_18)
+        {
+            for spoofed in [format!("{sat}{ch}"), format!("{ch}{sat}")] {
+                let mut f_spoofed_sat = Vec::new();
+                verify_rail_island_namespaces(
+                    RailStyle::UnifiedSpine,
+                    DockEdge::Right,
+                    &["niridesk-rail".to_string(), spoofed],
+                    &mut f_spoofed_sat,
+                );
+                assert_eq!(
+                    f_spoofed_sat.len(),
+                    1,
+                    "spoofed satellite {sat:?} with {ch:?} must be rejected in UnifiedSpine"
+                );
+                assert!(f_spoofed_sat[0].contains(sat));
+            }
+        }
+    }
+    let mut f_tooltip = Vec::new();
     verify_rail_island_namespaces(
         RailStyle::UnifiedSpine,
         DockEdge::Right,
         &[
             "niridesk-rail".to_string(),
-            "niridesk-rail-apps\u{202E}".to_string(),
+            "niridesk-rail-tooltip".to_string(),
         ],
-        &mut f_spoofed_sat,
+        &mut f_tooltip,
     );
-    assert!(f_spoofed_sat.is_empty());
+    assert!(f_tooltip.is_empty(), "tooltip surface must stay allowed");
 }
 
 #[test]
@@ -339,10 +368,10 @@ fn evaluate_stage5_gates_fails_closed_individually_and_collectively() {
     c3.locales_seen.remove("en_US");
     single_cov_cases.push(("locales", c3, "locales"));
     let mut c4 = full_coverage(19);
-    c4.presets_seen.remove("p0");
+    c4.presets_seen.remove(all_presets()[0].id);
     single_cov_cases.push(("presets", c4, "presets"));
     let mut c5 = full_coverage(19);
-    c5.profiles_seen.remove("C");
+    c5.profiles_seen.remove("TechnicalChamfer");
     single_cov_cases.push(("profiles", c5, "CornerProfiles"));
 
     for (label, cov, needle) in single_cov_cases {
@@ -390,14 +419,11 @@ fn evaluate_stage5_gates_fails_closed_individually_and_collectively() {
 }
 
 #[test]
-fn evaluate_stage5_gates_documents_rss_u64_cast_overflow_and_coverage_cardinality_bugs() {
+fn evaluate_stage5_gates_rejects_rss_overflow_bogus_coverage_and_formats_thresholds() {
     let thresholds = MonkeyThresholds::default();
     let baseline = sample_health(0, 0, Vec::new());
 
-    // NOTE: real prod bug in `gates.rs:41`:
-    //   `let rss_delta_kib = (post_health.rss_kib as i64) - (baseline_health.rss_kib as i64);`
-    // Casting `u64::MAX` to `i64` yields `-1`, so a catastrophic `u64::MAX` RSS reading silently
-    // passes the RSS delta gate instead of using `i128` / saturating arithmetic.
+    // `u64::MAX` RSS reading must not wrap to `-1` via `u64 as i64` cast.
     let overflow_post = sample_health(u64::MAX, 0, Vec::new());
     let mut overflow_failures = Vec::new();
     let mut overflow_invariants = Vec::new();
@@ -411,15 +437,34 @@ fn evaluate_stage5_gates_documents_rss_u64_cast_overflow_and_coverage_cardinalit
         &mut overflow_failures,
         &mut overflow_invariants,
     );
+    assert_eq!(overflow_failures.len(), 1, "{overflow_failures:?}");
     assert!(
-        overflow_failures.is_empty(),
-        "documents current u64->i64 cast bug in gates.rs:41"
+        overflow_failures[0].contains("+18446744073709551615 KiB"),
+        "expected exact i128 delta, got {:?}",
+        overflow_failures[0]
     );
-    assert!(overflow_invariants[0].contains("RSS delta=-1 KiB"));
+    assert!(overflow_invariants.is_empty());
 
-    // NOTE: real prod bug in `gates.rs:44-75`:
-    // Coverage gates check only `BTreeSet::len()`, not canonical member values, so arbitrary
-    // Bidi/control/whitespace strings satisfy all 5 coverage requirements.
+    // Extreme negative delta (`0 - u64::MAX`) must stay exact and pass cleanly.
+    let mut neg_overflow_failures = Vec::new();
+    let mut neg_overflow_invariants = Vec::new();
+    evaluate_stage5_gates(
+        2,
+        1,
+        &overflow_post,
+        &baseline,
+        &thresholds,
+        &full_coverage(1),
+        &mut neg_overflow_failures,
+        &mut neg_overflow_invariants,
+    );
+    assert!(neg_overflow_failures.is_empty(), "{neg_overflow_failures:?}");
+    assert!(
+        neg_overflow_invariants[0].contains("RSS delta=-18446744073709551615 KiB"),
+        "{neg_overflow_invariants:?}"
+    );
+
+    // Arbitrary Bidi/control/whitespace strings must fail all 5 canonical coverage gates.
     let bogus_cov = Stage5Coverage {
         edges_seen: ["\u{202E}", "\x00", "   ", "bogus"]
             .into_iter()
@@ -442,14 +487,33 @@ fn evaluate_stage5_gates_documents_rss_u64_cast_overflow_and_coverage_cardinalit
         &mut bogus_failures,
         &mut bogus_invariants,
     );
-    assert!(
-        bogus_failures.is_empty(),
-        "documents current cardinality-only coverage gate in gates.rs:44-75"
+    assert_eq!(
+        bogus_failures.len(),
+        5,
+        "all 5 coverage gates must reject non-canonical members: {bogus_failures:?}"
     );
+    assert!(bogus_invariants.is_empty());
 
-    // NOTE: real prod bug in `gates.rs:97`:
-    // The invariant message hardcodes `(<= +24,576 KiB)` and `(<= +4)` instead of formatting
-    // `thresholds.max_rss_delta_kib` and `thresholds.max_fd_delta`.
+    // Even when all canonical members are present, an extra spoofed entry must still fail.
+    let mut extra_cov = full_coverage(19);
+    extra_cov.rail_styles_seen.insert("unified_spine\u{202E}".to_string());
+    let mut extra_failures = Vec::new();
+    let mut extra_invariants = Vec::new();
+    evaluate_stage5_gates(
+        38,
+        19,
+        &baseline,
+        &baseline,
+        &thresholds,
+        &extra_cov,
+        &mut extra_failures,
+        &mut extra_invariants,
+    );
+    assert_eq!(extra_failures.len(), 1, "{extra_failures:?}");
+    assert!(extra_failures[0].contains("RailStyles"));
+    assert!(extra_invariants.is_empty());
+
+    // Summary must format live `thresholds.max_rss_delta_kib` and `thresholds.max_fd_delta`.
     let custom = MonkeyThresholds {
         max_rss_delta_kib: 1024,
         max_fd_delta: 2,
@@ -467,9 +531,16 @@ fn evaluate_stage5_gates_documents_rss_u64_cast_overflow_and_coverage_cardinalit
         &mut custom_failures,
         &mut custom_invariants,
     );
-    assert!(custom_failures.is_empty());
-    assert!(custom_invariants[0].contains("<= +24,576 KiB"));
-    assert!(custom_invariants[0].contains("<= +4"));
+    assert!(custom_failures.is_empty(), "{custom_failures:?}");
+    assert!(
+        custom_invariants[0].contains("<= +1024 KiB"),
+        "{custom_invariants:?}"
+    );
+    assert!(
+        custom_invariants[0].contains("<= +2)"),
+        "{custom_invariants:?}"
+    );
+    assert!(!custom_invariants[0].contains("24,576"));
 }
 
 #[test]

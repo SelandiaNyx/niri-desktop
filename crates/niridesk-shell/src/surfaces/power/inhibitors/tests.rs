@@ -6,7 +6,8 @@
 //!   invariants, JSON/plain inhibitor parsing and `what`/`mode` edge cases, banner `comm`
 //!   fallback / 3-item capping, countdown state clamping and `u8::MAX`, binary resolution
 //!   (symlinks, mode bits, precedence, bad names), and bounded subprocess timeout/truncation.
-//! - Documents observed production edge-case invariants with `NOTE:` comments (zero prod edits).
+//! - Covers regression assertions for trimmed JSON `mode`/`what` filtering and empty-slice
+//!   banner guarding alongside raw-parser Unicode/control passthrough invariants.
 //!
 //! Explicit non-responsibilities / isolation:
 //! - Complementary to `surfaces::power::tests`, which covers widget/hotkey integration.
@@ -174,11 +175,33 @@ fn parse_inhibitors_json_trims_fields_defaults_missing_and_keeps_block_weak() {
 
 #[test]
 fn parse_inhibitors_json_edge_cases_malformed_and_unicode_passthrough() {
-    // NOTE: Prod inconsistency in `parse.rs` lines 85-92: `is_blocking_mode(&r.mode)` and
-    // `blocks_shutdown_or_sleep(&r.what)` are evaluated on UNTRIMMED strings while the returned
-    // `PowerInhibitor` trims them — so leading/trailing spaces drop valid entries silently.
-    let padded = r#"[{"who":"a","comm":"b","what":" shutdown ","mode":" block "}]"#;
-    assert!(parse_inhibitors_output(padded).is_empty());
+    // Padded valid `mode`/`what` values are trimmed before filtering so they are kept and
+    // returned trimmed; padded non-blocking entries remain dropped.
+    let padded = r#"[
+        {"who":"a","comm":"b","what":" shutdown ","why":" busy ","mode":" block "},
+        {"who":"c","comm":"d","what":"\tidle:sleep\n","why":" sync ","mode":"\tblock-weak\n"},
+        {"who":"e","comm":"f","what":" sleep ","why":" skip ","mode":" delay "},
+        {"who":"g","comm":"h","what":" idle ","why":" skip ","mode":" block "}
+    ]"#;
+    assert_eq!(
+        parse_inhibitors_output(padded),
+        vec![
+            PowerInhibitor {
+                who: "a".to_string(),
+                comm: "b".to_string(),
+                what: "shutdown".to_string(),
+                why: "busy".to_string(),
+                mode: "block".to_string(),
+            },
+            PowerInhibitor {
+                who: "c".to_string(),
+                comm: "d".to_string(),
+                what: "idle:sleep".to_string(),
+                why: "sync".to_string(),
+                mode: "block-weak".to_string(),
+            },
+        ]
+    );
 
     // Compound `what` strings: `idle:sleep` kept, key hooks ignored.
     let compound = r#"[
@@ -301,13 +324,11 @@ fn format_inhibitor_banner_falls_back_to_comm_and_caps_multi_list_at_three() {
         "pacman (upgrading)"
     );
 
-    // NOTE: Empty slice returns `"0 active blockers:"` / `"检测到 0 项活跃阻塞："` with empty detail.
+    // Empty slice returns `("", "")` so callers never emit a zero-blocker header.
     let (p0_zh, d0_zh) = format_inhibitor_banner(&[], UiLocale::ZhCn);
     let (p0_en, d0_en) = format_inhibitor_banner(&[], UiLocale::EnUs);
-    assert_eq!((p0_zh.as_str(), d0_zh.as_str()), ("检测到 0 项活跃阻塞：", ""));
-    assert_eq!((p0_en.as_str(), d0_en.as_str()), ("0 active blockers:", ""));
-    assert!(!p0_zh.chars().any(|c| c.is_ascii_alphabetic()));
-    assert!(!has_cjk(&p0_en));
+    assert_eq!((p0_zh.as_str(), d0_zh.as_str()), ("", ""));
+    assert_eq!((p0_en.as_str(), d0_en.as_str()), ("", ""));
 
     let mk = |who: &str, comm: &str| PowerInhibitor {
         who: who.to_string(),

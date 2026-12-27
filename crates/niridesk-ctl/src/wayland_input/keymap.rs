@@ -183,11 +183,16 @@ xkb_symbols "minimal" {
 "#;
 
 /// Map every X11/GDK keyval covered by [`MINIMAL_XKB_KEYMAP`] to its Linux `evdev` keycode.
+///
+/// `ISO_Left_Tab` (`0xfe20`, emitted for `Shift+Tab`) shares the physical Tab keycode
+/// (`EVDEV_KEY_TAB`). Non-QWERTY / CJK Unicode keyvals (for example `'夜'` `0x591c` or `'序'`
+/// `0x5e8f`) are intentionally left unmapped and fall back to [`EVDEV_KEY_A`] because
+/// [`MINIMAL_XKB_KEYMAP`] only covers a minimal US QWERTY XKB v1 layout.
 pub const fn gdk_keyval_to_evdev(keyval: u32) -> u32 {
     match keyval {
         0xff1b => EVDEV_KEY_ESC,
         0xff08 => EVDEV_KEY_BACKSPACE,
-        0xff09 => EVDEV_KEY_TAB,
+        0xff09 | 0xfe20 => EVDEV_KEY_TAB,
         0xff0d => EVDEV_KEY_ENTER,
         0x0020 => EVDEV_KEY_SPACE,
         0xff50 => EVDEV_KEY_HOME,

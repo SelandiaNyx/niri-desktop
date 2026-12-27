@@ -205,10 +205,16 @@ pub fn parse_pactl_cards_json(raw_json: &str) -> Result<Vec<AudioCardInfo>, Audi
         // with strings like `front:CARD=PCH` that also contain ':' and exceed 11 bytes.
         let bluetooth_address = if bus == AudioCardBus::Bluetooth {
             props
-                .and_then(|p| p.get("api.bluez5.address").or_else(|| p.get("device.string")))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| s.contains(':') && s.len() >= 11)
+                .and_then(|p| {
+                    ["api.bluez5.address", "device.string"]
+                        .into_iter()
+                        .find_map(|key| {
+                            p.get(key)
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| s.contains(':') && s.len() >= 11)
+                        })
+                })
                 .map(ToOwned::to_owned)
         } else {
             None

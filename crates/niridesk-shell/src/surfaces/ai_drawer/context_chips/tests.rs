@@ -237,3 +237,116 @@ fn hw_diagnostics_compose_and_split_edge_cases() {
     assert_eq!(q, "PCI?");
     assert_eq!(diag.expect("ascii diagnostics attached").len(), 16_384);
 }
+
+/// 17 Bidi / zero-width format characters (ALM, LRM, RLM, LRE..RLO, LRI..PDI, ZW*, WJ, BOM).
+const BIDI_CHARS: [char; 17] = [
+    '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}',
+    '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}',
+    '\u{FEFF}',
+];
+
+/// 18 non-ASCII Unicode `White_Space` code points (excluding C1 NEL `\u{0085}`).
+const UNICODE_WS_CHARS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+fn all_control_chars() -> Vec<char> {
+    // 32 C0 (0x00..=0x1F) + 1 DEL (0x7F) + 32 C1 (0x80..=0x9F) = 65 control chars.
+    (0x00_u32..=0x1F)
+        .chain(std::iter::once(0x7F))
+        .chain(0x80..=0x9F)
+        .filter_map(char::from_u32)
+        .collect()
+}
+
+#[test]
+fn unicode_whitespace_18_trims_to_empty_and_falls_back_in_all_prompt_chips() {
+    let mut ws_only: String = UNICODE_WS_CHARS.into_iter().collect();
+    ws_only.push('\u{0085}'); // NEL (also counted in C1 controls)
+    assert_eq!(truncate_clipboard_for_prompt(&ws_only, 64), "");
+    assert_eq!(compose_prompt_with_hw_diagnostics(&ws_only, &ws_only), "");
+
+    let padded = format!("{ws_only}core{ws_only}");
+    assert_eq!(truncate_clipboard_for_prompt(&padded, 64), "core");
+
+    for kind in QuickPromptKind::ALL {
+        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let got = build_quick_prompt_text(kind, Some(&ws_only), loc);
+            let want = build_quick_prompt_text(kind, None, loc);
+            assert_eq!(got, want, "kind={kind:?} loc={loc:?}");
+        }
+    }
+}
+
+#[test]
+fn bidi_17_and_controls_65_invariants_and_fence_cap_note() {
+    let controls = all_control_chars();
+    assert_eq!(controls.len(), 65);
+    assert_eq!(BIDI_CHARS.len(), 17);
+    assert_eq!(UNICODE_WS_CHARS.len(), 18);
+
+    let mut bidi_str: String = BIDI_CHARS.into_iter().collect();
+    bidi_str.push('\n');
+    // NOTE: `truncate_clipboard_for_prompt` only calls `str::trim()` (Unicode White_Space);
+    // invisible Bidi/zero-width and C0/C1 control-only clipboards are NOT treated as empty.
+    let bidi_only: String = BIDI_CHARS.into_iter().collect();
+    assert_eq!(truncate_clipboard_for_prompt(&bidi_only, 1024), bidi_only);
+    let ctrl_sample = "\u{0000}\u{0007}\u{001B}\u{007F}\u{009B}";
+    assert_eq!(truncate_clipboard_for_prompt(ctrl_sample, 1024), ctrl_sample);
+
+    // Bidi/controls interleaved inside backtick runs break contiguous ASCII backtick counting.
+    let broken_run = "``\u{200B}```\u{0007}``";
+    assert_eq!(code_fence_for_text(broken_run), "````");
+
+    // NOTE: `code_fence_for_text` caps the outer Markdown fence at 8 backticks, so an 8-backtick
+    // line in untrusted clipboard text matches the closing fence verbatim.
+    let eight_ticks = "````````";
+    let escaped = build_quick_prompt_text(QuickPromptKind::ExplainError, Some(eight_ticks), UiLocale::EnUs);
+    assert!(escaped.contains("\n````````\n````````\n````````"));
+
+    // All 65 controls + 17 Bidi chars survive compose/split round-trip without panicking.
+    let mut mixed_payload = String::from("q:");
+    mixed_payload.extend(BIDI_CHARS);
+    mixed_payload.extend(controls.iter().copied().filter(|c| !c.is_whitespace()));
+    let composed = compose_prompt_with_hw_diagnostics(&mixed_payload, &bidi_str);
+    let (q, diag) = split_user_hw_diagnostics_context(&composed);
+    assert_eq!(q, mixed_payload);
+    assert_eq!(diag, Some(bidi_only.as_str()));
+
+    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+        let prompt = build_quick_prompt_text(QuickPromptKind::ExplainError, Some(&mixed_payload), loc);
+        assert!(prompt.contains(&mixed_payload));
+    }
+}
+
+#[test]
+fn byte_budget_exact_boundaries_and_overflow_safe_max_bytes() {
+    // Exact 8 KiB clipboard boundaries and usize::MAX must never overflow or panic.
+    for len in [8_191_usize, 8_192, 8_193] {
+        let s = "x".repeat(len);
+        let clipped = truncate_clipboard_for_prompt(&s, MAX_PROMPT_CHIP_CLIPBOARD_BYTES);
+        assert_eq!(clipped.len(), len.min(8_192));
+    }
+    assert_eq!(truncate_clipboard_for_prompt("abc", usize::MAX), "abc");
+    assert_eq!(truncate_clipboard_for_prompt("abc", 0), "");
+
+    // Exact 16 KiB hardware-diagnostics boundaries.
+    for len in [16_383_usize, 16_384, 16_385] {
+        let report = "d".repeat(len);
+        let composed = compose_prompt_with_hw_diagnostics("Q", &report);
+        let (q, diag) = split_user_hw_diagnostics_context(&composed);
+        assert_eq!(q, "Q");
+        assert_eq!(diag.unwrap().len(), len.min(16_384));
+    }
+
+    // CRLF marker framing and leading-space marker do not split as structured diagnostics.
+    let crlf = format!("q\r\n\r\n{HW_DIAGNOSTICS_MARKER}\r\nbody");
+    assert_eq!(split_user_hw_diagnostics_context(&crlf), (crlf.as_str(), None));
+    let leading_sp = format!(" {HW_DIAGNOSTICS_MARKER}\nbody");
+    assert_eq!(
+        split_user_hw_diagnostics_context(&leading_sp),
+        (leading_sp.as_str(), None)
+    );
+}

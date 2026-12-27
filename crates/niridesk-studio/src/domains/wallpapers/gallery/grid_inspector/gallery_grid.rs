@@ -26,7 +26,16 @@ use super::super::card_shell::GalleryUi;
 use super::super::tile_widget::{
     FilterChip, GalleryTileContext, build_gallery_tile, sync_playlist_button,
 };
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 use crate::runtime::StudioRuntime;
+
+/// Returns `true` when `raw` contains only whitespace and/or the canonical 17 Bidi/invisible
+/// format scalars, matching backend query normalization when choosing empty-state copy.
+pub(super) fn is_query_visually_empty(raw: &str) -> bool {
+    raw.chars()
+        .filter(|ch| !is_bidi_or_invisible_format(*ch))
+        .all(char::is_whitespace)
+}
 
 /// Build the closure that filters, sorts, paginates, and rebuilds the gallery `FlowBox`.
 pub(super) fn build_gallery_rebuilder(
@@ -86,7 +95,7 @@ pub(super) fn build_gallery_rebuilder(
         let chip = chip_ref.get();
         let fav_only = fav_only_ref.get();
         let query = search_w.text().to_string();
-        let query_empty = query.trim().is_empty();
+        let query_empty = is_query_visually_empty(&query);
 
         let (
             hero_txt,

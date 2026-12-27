@@ -202,11 +202,36 @@ pub(super) async fn run_island_matrix(
     Ok(())
 }
 
+/// Returns `true` for Unicode whitespace, control characters, and Bidi/invisible format scalars
+/// that could disguise a forbidden satellite surface namespace in `UnifiedSpine`.
+fn is_spoof_ignorable(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Normalize a surface namespace for forbidden-satellite comparison by stripping whitespace,
+/// control characters, and Bidi/invisible format scalars.
+fn normalize_for_satellite_check(name: &str) -> String {
+    name.chars().filter(|&ch| !is_spoof_ignorable(ch)).collect()
+}
+
 /// Assert `mapped_surface_namespaces` matches the Spatial Glass v2 contract for `style`.
 ///
 /// In `FloatingIslands`, `apps` and `telemetry` are elastic (only mapped when windows or
-/// telemetry/tray items exist), so we strictly assert the three always-mapped core islands.
-/// In `UnifiedSpine`, all four satellite island windows MUST be absent.
+/// telemetry/tray items exist), so we strictly assert the three always-mapped core islands
+/// by exact equality.
+/// In `UnifiedSpine`, the primary `niridesk-rail` must match strictly by exact equality, while
+/// all four satellite island windows (including Bidi/control/whitespace-spoofed variants) MUST
+/// be absent.
 pub(super) fn verify_rail_island_namespaces(
     style: RailStyle,
     edge: DockEdge,
@@ -230,10 +255,19 @@ pub(super) fn verify_rail_island_namespaces(
                 ));
             }
             for forbidden in SATELLITE_ISLANDS {
-                if mapped_surfaces.iter().any(|s| s == forbidden) {
-                    failures.push(format!(
-                        "Island matrix ({style:?}, {edge:?}): satellite island '{forbidden}' remained mapped in UnifiedSpine {mapped_surfaces:?}"
-                    ));
+                if let Some(matched) = mapped_surfaces
+                    .iter()
+                    .find(|s| normalize_for_satellite_check(s) == forbidden)
+                {
+                    if matched == forbidden {
+                        failures.push(format!(
+                            "Island matrix ({style:?}, {edge:?}): satellite island '{forbidden}' remained mapped in UnifiedSpine {mapped_surfaces:?}"
+                        ));
+                    } else {
+                        failures.push(format!(
+                            "Island matrix ({style:?}, {edge:?}): spoofed satellite island {matched:?} (normalizes to '{forbidden}') remained mapped in UnifiedSpine {mapped_surfaces:?}"
+                        ));
+                    }
                 }
             }
         }

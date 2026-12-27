@@ -170,8 +170,8 @@ pub(super) fn extract_address_data(list: Vec<HashMap<String, OwnedVariant>>) -> 
 }
 
 pub(super) fn extract_nameserver_data(list: Vec<HashMap<String, OwnedVariant>>) -> Vec<String> {
+    // Filter malformed/empty entries before capping so leading junk cannot consume the DNS budget.
     list.into_iter()
-        .take(MAX_NM_DNS_SERVERS)
         .filter_map(|entry| {
             entry
                 .get("address")
@@ -179,6 +179,7 @@ pub(super) fn extract_nameserver_data(list: Vec<HashMap<String, OwnedVariant>>) 
                 .map(|s| sanitize_display_text(&s, MAX_NM_FIELD_CHARS))
                 .filter(|s| !s.is_empty())
         })
+        .take(MAX_NM_DNS_SERVERS)
         .collect()
 }
 

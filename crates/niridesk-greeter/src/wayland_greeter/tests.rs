@@ -305,7 +305,6 @@ fn active_session_clamps_out_of_bounds_and_cycle_respects_guards() {
     let (mut state, _rx) = make_test_state();
 
     // Out-of-bounds indices clamp cleanly to the last session.
-    // NOTE: `GreeterState::active_session` still panics if `self.sessions` is empty (`&self.sessions[0]`).
     state.active_session_idx = 0;
     assert_eq!(state.active_session().id, "niri");
     state.active_session_idx = 1;
@@ -342,6 +341,16 @@ fn active_session_clamps_out_of_bounds_and_cycle_respects_guards() {
     state.needs_redraw = false;
     state.cycle_session();
     assert_eq!(state.active_session_idx, 0);
+    assert!(!state.needs_redraw);
+
+    // Empty sessions fall back to the built-in Niri session without panicking.
+    state.sessions.clear();
+    for idx in [0, 1, usize::MAX] {
+        state.active_session_idx = idx;
+        assert_eq!(state.active_session(), &DesktopSession::default_niri());
+    }
+    state.needs_redraw = false;
+    state.cycle_session();
     assert!(!state.needs_redraw);
 }
 
@@ -530,25 +539,103 @@ fn pointer_click_clears_stale_hover_and_secret_challenge_and_drop_work() {
 }
 
 #[test]
-fn keyboard_filter_invariant_audit_for_bidi_controls_and_unicode_whitespace() {
-    // 65 C0/C1/DEL control chars (0x00..=0x1F, 0x7F..=0x9F) are all rejected by `is_control()`.
-    let control_count = ('\u{0000}'..='\u{009F}')
-        .filter(|c| c.is_control())
-        .count();
-    assert_eq!(control_count, 65);
+fn keyboard_insert_text_filters_bidi_controls_and_enforces_utf8_byte_caps() {
+    let (mut state, _rx) = make_test_state();
 
-    // All 18 sampled Unicode whitespace chars are rejected by `is_whitespace()`.
+    // Verify our test fixtures match the 65 C0/C1/DEL control chars and 18 Unicode whitespace chars.
+    let controls: String = ('\u{0000}'..='\u{009F}')
+        .filter(|c| c.is_control())
+        .collect();
+    assert_eq!(controls.chars().count(), 65);
     assert!(UNICODE_WHITESPACE_CHARS.iter().all(|c| c.is_whitespace()));
 
-    // NOTE: Real prod bug in `input_actions/keyboard.rs` lines 138-140 & 152:
-    // 1) `InsertText` filter only checks `!ch.is_control() && !ch.is_whitespace()`, so all 17
-    //    Bidi/format/invisible codepoints pass straight into `username_text` / `visible_text`!
-    // 2) `self.username_text.len() < MAX_USERNAME_BYTES` (64) and `visible_text.len() < 256`
-    //    are checked BEFORE pushing a multi-byte UTF-8 char, so a 4-byte char at len 63/255
-    //    exceeds the cap by up to 3 bytes (67 / 259).
-    let leaked_bidi = BIDI_AND_FORMAT_CHARS
-        .iter()
-        .filter(|c| !c.is_control() && !c.is_whitespace())
-        .count();
-    assert_eq!(leaked_bidi, 17);
+    let bidi_all: String = BIDI_AND_FORMAT_CHARS.iter().copied().collect();
+    let ws_all: String = UNICODE_WHITESPACE_CHARS.iter().copied().collect();
+
+    // Username focus rejects controls, all 17 Bidi/invisible scalars, and all Unicode whitespace.
+    state.focus = GreeterFocus::Username;
+    state.username_text.clear();
+    state.needs_redraw = false;
+    state.pending_power_confirm = Some((PowerAction::Reboot, Instant::now()));
+    state.error_started = Some(Instant::now());
+    assert!(!state.apply_insert_text(&bidi_all));
+    assert!(!state.apply_insert_text(&controls));
+    assert!(!state.apply_insert_text(&ws_all));
+    assert!(state.username_text.is_empty());
+    assert!(!state.needs_redraw);
+    assert!(state.pending_power_confirm.is_none());
+    assert!(state.error_started.is_none());
+
+    assert!(state.apply_insert_text(&format!("a{bidi_all} {controls}b{ws_all}c")));
+    assert_eq!(state.username_text, "abc");
+    assert!(state.needs_redraw);
+
+    // Username byte cap (64): multi-byte chars that would overshoot are rejected BEFORE pushing.
+    state.username_text = "x".repeat(63);
+    state.needs_redraw = false;
+    assert!(!state.apply_insert_text("😀")); // 4 bytes -> 67 > 64
+    assert!(!state.apply_insert_text("中")); // 3 bytes -> 66 > 64
+    assert!(!state.apply_insert_text("é")); // 2 bytes -> 65 > 64
+    assert_eq!(state.username_text.len(), 63);
+    assert!(!state.needs_redraw);
+    assert!(state.apply_insert_text("y")); // 1 byte -> 64 == 64
+    assert_eq!(state.username_text.len(), 64);
+    assert!(state.needs_redraw);
+    assert!(!state.apply_insert_text("z"));
+    assert_eq!(state.username_text.len(), 64);
+
+    // Exact multi-byte fit (60 + 4 == 64) succeeds without overshooting.
+    state.username_text = "x".repeat(60);
+    assert!(state.apply_insert_text("😀z"));
+    assert_eq!(state.username_text.len(), 64);
+    assert!(state.username_text.ends_with('😀'));
+
+    // Visible PAM challenge rejects controls and all 17 Bidi/invisible scalars, keeps spaces.
+    state.focus = GreeterFocus::Password;
+    state.active_challenge = Some(ActivePamChallenge {
+        prompt_type: AuthMessageType::Visible,
+        prompt: "Challenge:".to_string(),
+        banner: None,
+        visible_text: String::new(),
+    });
+    state.needs_redraw = false;
+    assert!(!state.apply_insert_text(&bidi_all));
+    assert!(!state.apply_insert_text(&controls));
+    assert!(
+        state
+            .active_challenge
+            .as_ref()
+            .unwrap()
+            .visible_text
+            .is_empty()
+    );
+    assert!(!state.needs_redraw);
+
+    assert!(state.apply_insert_text(&format!("ok{bidi_all} {controls}go")));
+    assert_eq!(
+        state.active_challenge.as_ref().unwrap().visible_text,
+        "ok go"
+    );
+
+    // Visible challenge byte cap (256): multi-byte chars that would overshoot are rejected.
+    let ch = state.active_challenge.as_mut().unwrap();
+    ch.visible_text = "v".repeat(255);
+    state.needs_redraw = false;
+    assert!(!state.apply_insert_text("😀")); // 4 bytes -> 259 > 256
+    assert!(!state.apply_insert_text("中")); // 3 bytes -> 258 > 256
+    assert!(!state.apply_insert_text("é")); // 2 bytes -> 257 > 256
+    assert_eq!(state.active_challenge.as_ref().unwrap().visible_text.len(), 255);
+    assert!(!state.needs_redraw);
+    assert!(state.apply_insert_text("!")); // 1 byte -> 256 == 256
+    assert_eq!(state.active_challenge.as_ref().unwrap().visible_text.len(), 256);
+    assert!(state.needs_redraw);
+    assert!(!state.apply_insert_text("x"));
+    assert_eq!(state.active_challenge.as_ref().unwrap().visible_text.len(), 256);
+
+    // Exact multi-byte fit (252 + 4 == 256) succeeds without overshooting.
+    state.active_challenge.as_mut().unwrap().visible_text = "v".repeat(252);
+    assert!(state.apply_insert_text("😀x"));
+    let vis = &state.active_challenge.as_ref().unwrap().visible_text;
+    assert_eq!(vis.len(), 256);
+    assert!(vis.ends_with('😀'));
 }

@@ -34,19 +34,23 @@ pub(in crate::hardware) fn parse_nvidia_smi_csv_line(line: &str) -> Option<Nvidi
             .map_or(0, |mib| mib.saturating_mul(1024 * 1024))
     };
     let parse_u32 = |s: &str| -> u32 { s.parse::<u32>().unwrap_or(0) };
+    // Normalize IEEE-754 `-0.0` to `+0.0` so telemetry never preserves a negative-zero sign bit.
+    let normalize_zero = |v: f32| if v == 0.0 { 0.0 } else { v };
 
     Some(NvidiaSmiSample {
-        busy_percent: parse_f32(cols[0]).unwrap_or(0.0).clamp(0.0, 100.0),
+        busy_percent: normalize_zero(parse_f32(cols[0]).unwrap_or(0.0).clamp(0.0, 100.0)),
         vram_total_bytes: parse_u64_mib(cols[1]),
         vram_used_bytes: parse_u64_mib(cols[2]),
         cur_freq_mhz: parse_u32(cols[3]),
         max_freq_mhz: parse_u32(cols[4]),
-        // Normalize IEEE-754 `-0.0` to `+0.0` and drop negative readings so telemetry never shows `-0.0 W`.
+        // Drop negative readings so telemetry never shows negative power draw.
         power_watts: parse_f32(cols[5])
             .filter(|&w| w >= 0.0)
-            .map(|w| if w == 0.0 { 0.0 } else { w }),
+            .map(normalize_zero),
         power_cap_watts: parse_f32(cols[6]).filter(|&w| w > 0.0),
-        temp_c: parse_f32(cols[7]).filter(|t| (-40.0..=150.0).contains(t)),
+        temp_c: parse_f32(cols[7])
+            .filter(|t| (-40.0..=150.0).contains(t))
+            .map(normalize_zero),
     })
 }
 

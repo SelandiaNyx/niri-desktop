@@ -213,7 +213,9 @@ fn safe_pulse_source_arg(raw: &str, fallback: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('-')
-        || trimmed.contains(['\0', '\n', '\r'])
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || crate::sanitize::is_bidi_or_invisible_format(ch))
     {
         fallback.to_string()
     } else {

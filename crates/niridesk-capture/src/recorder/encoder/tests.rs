@@ -405,22 +405,42 @@ fn ffmpeg_args_option_injection_protocol_and_source_guards() {
         Some("dir/2026:01:01.mp4")
     );
 
-    // Control characters \0, \n, \r in pulse sources fall back safely.
-    for injected in ["sink\0evil", "sink\nevil", "sink\revil"] {
-        spec.desktop_audio_source = injected.to_string();
+    // All 65 C0/DEL/C1 control chars and all 17 canonical Bidi/invisible format chars
+    // in pulse sources (both desktop monitor and microphone) must fall back safely.
+    spec.microphone_source = "valid_mic".to_string();
+    for ch in all_control_chars_65() {
+        let injected = format!("sink{ch}evil");
+        spec.desktop_audio_source = injected.clone();
         let a = build_ffmpeg_record_args(&spec);
         assert!(
             a.iter().any(|x| x == "@DEFAULT_MONITOR@"),
-            "injection {injected:?} was not neutralized"
+            "control U+{:04X} was not neutralized in desktop source",
+            ch as u32
         );
+        assert!(!a.iter().any(|x| x == &injected));
     }
-
-    // NOTE: Potential hardening gap — `safe_pulse_source_arg` currently only rejects
-    // `['\0', '\n', '\r']`, letting other C0/C1 controls (e.g. ESC) and Bidi override chars
-    // (e.g. U+202E) pass through into argv unchanged.
-    spec.desktop_audio_source = "sink\u{202E}name".to_string();
-    let bidi_args = build_ffmpeg_record_args(&spec);
-    assert!(bidi_args.iter().any(|x| x == "sink\u{202E}name"));
+    assert_eq!(crate::sanitize::BIDI_ALL_17.chars().count(), 17);
+    for ch in crate::sanitize::BIDI_ALL_17.chars() {
+        let injected = format!("sink{ch}name");
+        spec.desktop_audio_source = injected.clone();
+        let a = build_ffmpeg_record_args(&spec);
+        assert!(
+            a.iter().any(|x| x == "@DEFAULT_MONITOR@"),
+            "bidi/format U+{:04X} was not neutralized in desktop source",
+            ch as u32
+        );
+        assert!(!a.iter().any(|x| x == &injected));
+    }
+    spec.desktop_audio_source = "alsa_output.monitor".to_string();
+    spec.microphone_source = "mic\u{202E}evil".to_string();
+    let mic_args = build_ffmpeg_record_args(&spec);
+    assert!(mic_args.iter().any(|x| x == "alsa_output.monitor"));
+    assert!(mic_args.iter().any(|x| x == "@DEFAULT_SOURCE@"));
+    assert!(!mic_args.iter().any(|x| x == "mic\u{202E}evil"));
+    spec.microphone_source = "mic\x1B[31mevil".to_string();
+    let mic_ctrl_args = build_ffmpeg_record_args(&spec);
+    assert!(mic_ctrl_args.iter().any(|x| x == "@DEFAULT_SOURCE@"));
+    assert!(!mic_ctrl_args.iter().any(|x| x == "mic\x1B[31mevil"));
 }
 
 #[test]

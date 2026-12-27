@@ -142,18 +142,42 @@ fn pam_result_and_spawn_recovery_reset_verifying_and_track_attempts() {
         AuthVisualState::Error { failed_attempts: 1, .. }
     ));
 
-    // Authenticated result clears password and error message and returns Idle.
-    // NOTE: `apply_pam_result(Authenticated)` leaves `error_started` set; harmless when the
-    // event loop exits immediately on `true`, but clearing it explicitly prevents stale Error
-    // animation state if a caller inspects `current_auth_visual_state` after auth.
+    // Authenticated result clears password, error_started, and error message and returns Idle.
     state.password.push_utf8("secret");
     assert!(state.apply_pam_result(PamResultMsg::Authenticated));
     assert!(state.password.is_empty());
+    assert!(state.error_started.is_none());
     assert_eq!(state.last_error_message, None);
-    state.error_started = None;
-    assert!(!state.is_animating(base + Duration::from_secs(5)));
+    assert!(!state.is_animating(err_t + Duration::from_millis(50)));
     assert!(matches!(
-        state.current_auth_visual_state(base + Duration::from_secs(5)),
+        state.current_auth_visual_state(err_t + Duration::from_millis(50)),
+        AuthVisualState::Idle { .. }
+    ));
+}
+
+#[test]
+fn authenticated_pam_result_clears_error_started_and_shake_animation() {
+    let mut state = make_state();
+    let err_t = Instant::now();
+    state.start_instant = err_t;
+    state.verifying = true;
+    state.verifying_started = Some(err_t);
+    state.verifying_char_count = 6;
+    state.failed_attempts = 2;
+    state.error_started = Some(err_t);
+    state.last_error_message = Some("Authentication failed".to_string());
+    state.password.push_utf8("correct-horse");
+
+    assert!(state.apply_pam_result(PamResultMsg::Authenticated));
+    assert!(!state.verifying);
+    assert!(state.verifying_started.is_none());
+    assert_eq!(state.verifying_char_count, 0);
+    assert!(state.password.is_empty());
+    assert!(state.error_started.is_none());
+    assert!(state.last_error_message.is_none());
+    assert!(!state.is_animating(err_t + Duration::from_millis(10)));
+    assert!(matches!(
+        state.current_auth_visual_state(err_t + Duration::from_millis(10)),
         AuthVisualState::Idle { .. }
     ));
 }

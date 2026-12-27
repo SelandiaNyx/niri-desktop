@@ -1,7 +1,8 @@
 //! Playlist interval/order/trigger enums and wallpaper library filtering.
 //!
 //! - **What this file owns**: `PlaylistInterval`, `PlaylistOrder`, `PlaylistTrigger`,
-//!   `WallpaperLibraryFilter`, and `filter_wallpaper_items` (lowercases the query once per pass).
+//!   `WallpaperLibraryFilter`, and `filter_wallpaper_items` (strips canonical 17 Bidi/invisible
+//!   scalars, trims, and lowercases the query once per pass).
 //! - **Fault-isolation invariants**: Steam Workshop age-rating filters apply strictly to
 //!   Workshop items so local pictures/videos are never hidden by a Workshop rating preset.
 
@@ -110,9 +111,19 @@ pub struct WallpaperLibraryFilter {
     pub query: String,
 }
 
+/// Strips the canonical 17 Unicode Bidi/invisible format scalars before trimming and lowercasing
+/// so invisible-only queries match everything and embedded Bidi marks cannot break searches.
+fn normalize_query(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| !crate::text_sanitize::is_bidi_or_invisible_format(*ch))
+        .collect::<String>()
+        .trim()
+        .to_lowercase()
+}
+
 impl WallpaperLibraryFilter {
     pub fn matches(&self, item: &WallpaperItem, rating_filter: &WallpaperRatingFilter) -> bool {
-        let q_lower = self.query.trim().to_lowercase();
+        let q_lower = normalize_query(&self.query);
         self.matches_with_lower_query(item, rating_filter, &q_lower)
     }
 
@@ -185,7 +196,7 @@ pub fn filter_wallpaper_items<'a>(
     filter: &WallpaperLibraryFilter,
     rating_filter: &WallpaperRatingFilter,
 ) -> Vec<&'a WallpaperItem> {
-    let q_lower = filter.query.trim().to_lowercase();
+    let q_lower = normalize_query(&filter.query);
     items
         .iter()
         .filter(|item| filter.matches_with_lower_query(item, rating_filter, &q_lower))

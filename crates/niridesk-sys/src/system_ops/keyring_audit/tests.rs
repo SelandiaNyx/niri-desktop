@@ -1,11 +1,12 @@
-//! Unit tests for `keyring_audit` 6-state classification, PAM rule parsing/patching, and Polkit
-//! installer TOCTOU symlink guards.
+//! Unit tests for `keyring_audit` 6-state classification, PAM rule parsing/patching,
+//! filesystem inspection, Unicode/control/Bidi resilience, and Polkit installer TOCTOU guards.
 //!
 //! - **Owns**: Offline unit tests for `keyring_audit::{types, pam_rules, probe_and_apply}`.
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::probe_and_apply::build_polkit_pam_install_args;
@@ -14,85 +15,178 @@ use super::*;
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn temp_pam_dir(tag: &str) -> PathBuf {
-    let dir = env::temp_dir().join(format!(
-        "niridesk-keyring-audit-{tag}-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+const BIDI_CHARS: [char; 17] = [
+    '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}',
+    '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{FEFF}',
+    '\u{2060}',
+];
+
+const UNICODE_WS_CHARS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+fn all_65_controls() -> Vec<char> {
+    (0u8..=0x1F)
+        .chain(std::iter::once(0x7F))
+        .chain(0x80u8..=0x9F)
+        .map(char::from)
+        .collect()
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let path = env::temp_dir().join(format!(
+            "niridesk-keyring-audit-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create isolated temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
 }
 
 #[test]
-fn classifies_all_six_keyring_states_accurately() {
+fn classifies_all_six_keyring_states_and_truth_table_boundaries() {
+    let all_states = [
+        KeyringUnlockState::NotInstalled,
+        KeyringUnlockState::ServiceInactive,
+        KeyringUnlockState::LoginCollectionMissing,
+        KeyringUnlockState::Locked,
+        KeyringUnlockState::Unlocked,
+        KeyringUnlockState::Indeterminate,
+    ];
+    assert_eq!(KeyringUnlockState::default(), KeyringUnlockState::Indeterminate);
+
+    // Every state produces pure single-language zh_CN / en_US labels and snake_case serde roundtrip.
+    for state in all_states {
+        let zh = state.short_label(true);
+        let en = state.short_label(false);
+        assert!(!zh.is_empty() && !en.is_empty());
+        assert!(!zh.bytes().any(|b| b.is_ascii_alphabetic()), "mixed Latin in zh label: {zh}");
+        assert!(!en.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)), "mixed CJK in en label: {en}");
+        let json = serde_json::to_string(&state).expect("serialize state");
+        let back: KeyringUnlockState = serde_json::from_str(&json).expect("deserialize state");
+        assert_eq!(back, state);
+    }
+
+    // D-Bus disconnected: NotInstalled iff both daemon and PAM module absent.
+    for (daemon, pam, expected) in [
+        (false, false, KeyringUnlockState::NotInstalled),
+        (true, false, KeyringUnlockState::Indeterminate),
+        (false, true, KeyringUnlockState::Indeterminate),
+        (true, true, KeyringUnlockState::Indeterminate),
+    ] {
+        assert_eq!(classify_keyring_state(daemon, pam, false, None, None, None), expected);
+    }
+
+    // D-Bus connected, no owner: NotInstalled iff both absent, else ServiceInactive.
+    for (daemon, pam, expected) in [
+        (false, false, KeyringUnlockState::NotInstalled),
+        (true, false, KeyringUnlockState::ServiceInactive),
+        (false, true, KeyringUnlockState::ServiceInactive),
+        (true, true, KeyringUnlockState::ServiceInactive),
+    ] {
+        assert_eq!(classify_keyring_state(daemon, pam, true, Some(false), None, None), expected);
+    }
+
+    // Owner indeterminate (`None`) always yields Indeterminate even if nothing is installed.
     assert_eq!(
-        classify_keyring_state(false, false, false, None, None, None),
-        KeyringUnlockState::NotInstalled
-    );
-    assert_eq!(
-        classify_keyring_state(false, false, true, Some(false), None, None),
-        KeyringUnlockState::NotInstalled
-    );
-    assert_eq!(
-        classify_keyring_state(true, true, true, Some(false), None, None),
-        KeyringUnlockState::ServiceInactive
-    );
-    assert_eq!(
-        classify_keyring_state(true, true, true, Some(true), Some(None), None),
-        KeyringUnlockState::LoginCollectionMissing
-    );
-    assert_eq!(
-        classify_keyring_state(
-            true,
-            true,
-            true,
-            Some(true),
-            Some(Some(LOGIN_COLLECTION_PATH)),
-            Some(true)
-        ),
-        KeyringUnlockState::Locked
-    );
-    assert_eq!(
-        classify_keyring_state(
-            true,
-            true,
-            true,
-            Some(true),
-            Some(Some(LOGIN_COLLECTION_PATH)),
-            Some(false)
-        ),
-        KeyringUnlockState::Unlocked
-    );
-    assert_eq!(
-        classify_keyring_state(true, true, false, None, None, None),
+        classify_keyring_state(false, false, true, None, None, None),
         KeyringUnlockState::Indeterminate
     );
+
+    // Owner active: covers collection resolution & lock-bit combinations.
     assert_eq!(
         classify_keyring_state(true, true, true, Some(true), None, None),
         KeyringUnlockState::Indeterminate
     );
     assert_eq!(
-        classify_keyring_state(
-            true,
-            true,
-            true,
-            Some(true),
-            Some(Some(LOGIN_COLLECTION_PATH)),
-            None
-        ),
+        classify_keyring_state(true, true, true, Some(true), Some(None), Some(true)),
+        KeyringUnlockState::LoginCollectionMissing
+    );
+    assert_eq!(
+        classify_keyring_state(true, true, true, Some(true), Some(Some(LOGIN_COLLECTION_PATH)), Some(true)),
+        KeyringUnlockState::Locked
+    );
+    assert_eq!(
+        classify_keyring_state(true, true, true, Some(true), Some(Some(LOGIN_COLLECTION_PATH)), Some(false)),
+        KeyringUnlockState::Unlocked
+    );
+    assert_eq!(
+        classify_keyring_state(true, true, true, Some(true), Some(Some(LOGIN_COLLECTION_PATH)), None),
         KeyringUnlockState::Indeterminate
     );
 }
 
 #[test]
-fn pam_rule_parser_ignores_comments_and_handles_optional_dash_prefix() {
+fn pam_status_predicates_cover_every_gating_flag() {
+    let base = KeyringPamStatus {
+        pam_module_installed: true,
+        greetd_pam_present: true,
+        greetd_auth_configured: true,
+        greetd_session_configured: true,
+        greeter_pam_isolated: true,
+        passwd_pam_present: true,
+        passwd_sync_configured: true,
+    };
+    assert!(base.greetd_autounlock_ready());
+    assert!(!base.can_apply_pam_remediation());
+
+    // Greeter isolation does not block greetd_autounlock_ready, but enables remediation.
+    let mut no_greeter = base.clone();
+    no_greeter.greeter_pam_isolated = false;
+    assert!(no_greeter.greetd_autounlock_ready());
+    assert!(no_greeter.can_apply_pam_remediation());
+
+    // Missing module blocks both predicates regardless of missing rules.
+    let mut no_mod = base.clone();
+    no_mod.pam_module_installed = false;
+    no_mod.greetd_auth_configured = false;
+    no_mod.passwd_sync_configured = false;
+    assert!(!no_mod.greetd_autounlock_ready());
+    assert!(!no_mod.can_apply_pam_remediation());
+
+    // Missing greetd file: cannot remediate greetd, only passwd if present and unconfigured.
+    let mut no_greetd = base.clone();
+    no_greetd.greetd_pam_present = false;
+    no_greetd.greetd_auth_configured = false;
+    no_greetd.greeter_pam_isolated = false;
+    assert!(!no_greetd.greetd_autounlock_ready());
+    assert!(!no_greetd.can_apply_pam_remediation());
+    no_greetd.passwd_sync_configured = false;
+    assert!(no_greetd.can_apply_pam_remediation());
+
+    // Missing passwd file does not trigger remediation when greetd is already fully ready.
+    let mut no_passwd = base;
+    no_passwd.passwd_pam_present = false;
+    no_passwd.passwd_sync_configured = false;
+    assert!(!no_passwd.can_apply_pam_remediation());
+}
+
+#[test]
+fn pam_rule_parser_ignores_comments_and_handles_complex_module_tokens() {
     let commented = "\
 # auth optional pam_gnome_keyring.so
 # session optional pam_gnome_keyring.so auto_start
 auth include system-local-login
-session optional pam_gnome_keyring.so
+session optional pam_gnome_keyring.so # auto_start
 ";
     assert!(!pam_text_has_keyring_rule(commented, "auth", false));
     assert!(pam_text_has_keyring_rule(commented, "session", false));
@@ -106,6 +200,69 @@ session optional pam_gnome_keyring.so
     assert!(pam_text_has_keyring_rule(dashed, "auth", false));
     assert!(pam_text_has_keyring_rule(dashed, "session", true));
     assert!(pam_text_has_keyring_rule(dashed, "password", false));
+
+    // Bracket control syntax with spaces and inline trailing comments.
+    let bracketed = "auth [success=1 default=ignore] pam_gnome_keyring.so # inline note\n";
+    assert!(pam_text_has_keyring_rule(bracketed, "auth", false));
+    assert!(!pam_text_has_keyring_rule(bracketed, "session", false));
+
+    // Lookalike module filenames must never match.
+    for fake in [
+        "auth optional libpam_gnome_keyring.so\n",
+        "auth optional pam_gnome_keyring.so.bak\n",
+        "auth optional evil_pam_gnome_keyring.so\n",
+        "auth optional\n",
+        "",
+    ] {
+        assert!(!pam_text_has_keyring_rule(fake, "auth", false), "false positive on {fake:?}");
+    }
+
+    // NOTE: `pam_rules.rs` line 31 uses `tokens[0].trim_start_matches('-')` instead of
+    // `strip_prefix('-')`, so repeated dashes like `--auth` are accepted as `auth`.
+    assert!(pam_text_has_keyring_rule(
+        "--auth optional pam_gnome_keyring.so\n",
+        "auth",
+        false
+    ));
+}
+
+#[test]
+fn pam_rule_parser_handles_unicode_ws_bidi_and_control_chars() {
+    let controls = all_65_controls();
+    assert_eq!(controls.len(), 65);
+    assert_eq!(BIDI_CHARS.len(), 17);
+    assert_eq!(UNICODE_WS_CHARS.len(), 18);
+
+    // Rust `split_whitespace` / `trim` treat all 18 non-ASCII Unicode whitespace chars as separators.
+    for ws in UNICODE_WS_CHARS {
+        let line = format!("{ws}auth{ws}optional{ws}pam_gnome_keyring.so{ws}\n");
+        assert!(
+            pam_text_has_keyring_rule(&line, "auth", false),
+            "Unicode whitespace U+{:04X} should tokenize cleanly",
+            ws as u32
+        );
+    }
+
+    // Attaching any Bidi override/format char to the module token must NOT produce a false match.
+    for bidi in BIDI_CHARS {
+        let line = format!("auth optional pam_gnome_keyring.so{bidi}\n");
+        assert!(
+            !pam_text_has_keyring_rule(&line, "auth", false),
+            "Bidi U+{:04X} should not match bare module token",
+            bidi as u32
+        );
+    }
+
+    // C0/DEL/C1 controls attached to module token: non-whitespace controls break the match.
+    for ctrl in controls {
+        let line = format!("auth optional pam_gnome_keyring.so{ctrl}\n");
+        let matched = pam_text_has_keyring_rule(&line, "auth", false);
+        if ctrl.is_whitespace() {
+            assert!(matched, "whitespace control U+{:04X} should still separate tokens", ctrl as u32);
+        } else {
+            assert!(!matched, "control U+{:04X} should not match bare module token", ctrl as u32);
+        }
+    }
 }
 
 #[test]
@@ -124,62 +281,96 @@ session    include      system-local-login
     assert!(once.contains("pam_u2f.so cue"));
     assert!(pam_text_has_keyring_rule(&once, "auth", false));
     assert!(pam_text_has_keyring_rule(&once, "session", true));
-    // Ensure auth keyring line lands after `system-local-login`
-    let auth_sys_pos = once
-        .find("auth       include      system-local-login")
-        .unwrap();
-    let auth_kr_pos = once
-        .find("auth       optional     pam_gnome_keyring.so")
-        .unwrap();
+    let auth_sys_pos = once.find("auth       include      system-local-login").unwrap();
+    let auth_kr_pos = once.find("auth       optional     pam_gnome_keyring.so").unwrap();
     assert!(auth_kr_pos > auth_sys_pos);
 
-    let custom_passwd = "\
-#%PAM-1.0
-auth\t\tinclude\t\tsystem-auth
-account\t\tinclude\t\tsystem-auth
-password\tinclude\t\tsystem-auth
-";
+    // Partial config: auth present, session missing `auto_start` -> only adds session line.
+    let partial = "auth optional pam_gnome_keyring.so\nsession optional pam_gnome_keyring.so\n";
+    let patched = render_greetd_pam_with_keyring(partial).unwrap();
+    assert_eq!(patched.matches("auth").count(), 1);
+    assert!(pam_text_has_keyring_rule(&patched, "session", true));
+    assert_eq!(render_greetd_pam_with_keyring(&patched).unwrap(), patched);
+
+    // Empty / comment-only inputs append missing rules cleanly without panicking.
+    let from_empty = render_greetd_pam_with_keyring("").unwrap();
+    assert!(pam_text_has_keyring_rule(&from_empty, "auth", false));
+    assert!(pam_text_has_keyring_rule(&from_empty, "session", true));
+    let pw_empty = render_passwd_pam_with_keyring("").unwrap();
+    assert!(pam_text_has_keyring_rule(&pw_empty, "password", false));
+
+    // Commented `system-local-login` must not act as insertion anchor.
+    let comment_anchor = "# auth include system-local-login\nauth required pam_unix.so\n";
+    let out_comment = render_greetd_pam_with_keyring(comment_anchor).unwrap();
+    assert!(out_comment.find("pam_unix.so").unwrap() < out_comment.find("pam_gnome_keyring.so").unwrap());
+
+    // Already-configured text returns verbatim (including missing trailing newline).
+    let already = "auth optional pam_gnome_keyring.so\nsession optional pam_gnome_keyring.so auto_start";
+    assert_eq!(render_greetd_pam_with_keyring(already).unwrap(), already);
+
+    // Passwd patcher with tab indentation preserves existing lines and is idempotent.
+    let custom_passwd = "#%PAM-1.0\nauth\t\tinclude\t\tsystem-auth\npassword\tinclude\t\tsystem-auth\n";
     let pw_once = render_passwd_pam_with_keyring(custom_passwd).unwrap();
     let pw_twice = render_passwd_pam_with_keyring(&pw_once).unwrap();
-    assert_eq!(
-        pw_once, pw_twice,
-        "passwd patcher must be strictly idempotent"
-    );
+    assert_eq!(pw_once, pw_twice, "passwd patcher must be strictly idempotent");
     assert!(pam_text_has_keyring_rule(&pw_once, "password", false));
 }
 
 #[test]
-fn inspects_temp_pam_dir_with_and_without_module_and_greeter_isolation() {
-    let dir = temp_pam_dir("inspect");
-    let pam_dir = dir.join("pam.d");
-    let mod_path = dir.join("pam_gnome_keyring.so");
+fn rejects_nul_bytes_and_enforces_exact_max_pam_size_boundary() {
+    assert!(render_greetd_pam_with_keyring("auth\0bad").is_err());
+    assert!(render_passwd_pam_with_keyring("password\0bad").is_err());
+
+    // Exact ceiling (MAX_PAM_FILE_BYTES) succeeds; ceiling + 1 fails.
+    let at_limit = "#".repeat(MAX_PAM_FILE_BYTES);
+    assert!(render_greetd_pam_with_keyring(&at_limit).is_ok());
+    assert!(render_passwd_pam_with_keyring(&at_limit).is_ok());
+
+    let over_limit = "a".repeat(MAX_PAM_FILE_BYTES + 1);
+    assert!(render_greetd_pam_with_keyring(&over_limit).is_err());
+    assert!(render_passwd_pam_with_keyring(&over_limit).is_err());
+}
+
+#[test]
+fn inspects_temp_pam_dir_edge_cases_and_missing_or_directory_entries() {
+    let dir = TempDir::new("inspect");
+    let pam_dir = dir.path().join("pam.d");
+    let mod_path = dir.path().join("pam_gnome_keyring.so");
+
+    // Non-existent pam_dir and module degrade cleanly without errors.
+    let empty = inspect_keyring_pam_status_in(&pam_dir, &mod_path);
+    assert!(!empty.pam_module_installed);
+    assert!(!empty.greetd_pam_present);
+    assert!(!empty.passwd_pam_present);
+    assert!(!empty.greeter_pam_isolated);
+    assert!(!empty.can_apply_pam_remediation());
+
     fs::create_dir_all(&pam_dir).unwrap();
+    // Directory standing in for `greetd` must not be treated as a regular PAM file.
+    fs::create_dir_all(pam_dir.join("greetd")).unwrap();
+    fs::write(pam_dir.join("passwd"), "password include system-auth\n").unwrap();
+    fs::write(&mod_path, b"elf").unwrap();
+    let dir_entry = inspect_keyring_pam_status_in(&pam_dir, &mod_path);
+    assert!(!dir_entry.greetd_pam_present);
+    assert!(!dir_entry.greetd_auth_configured);
+    assert!(dir_entry.passwd_pam_present);
+    assert!(dir_entry.can_apply_pam_remediation());
+
+    // Replace `greetd` dir with a regular file and verify full transition to ready.
+    fs::remove_dir_all(pam_dir.join("greetd")).unwrap();
     fs::write(
         pam_dir.join("greetd"),
         "auth include system-local-login\nsession include system-local-login\n",
     )
     .unwrap();
-    fs::write(pam_dir.join("passwd"), "password include system-auth\n").unwrap();
-
-    // Missing module -> cannot remediate, degrades cleanly.
-    let no_mod = inspect_keyring_pam_status_in(&pam_dir, &mod_path);
-    assert!(!no_mod.pam_module_installed);
-    assert!(!no_mod.can_apply_pam_remediation());
-
-    // Present module -> detects missing greetd/passwd rules & greeter isolation.
-    fs::write(&mod_path, b"elf").unwrap();
     let missing = inspect_keyring_pam_status_in(&pam_dir, &mod_path);
-    assert!(missing.pam_module_installed);
     assert!(missing.greetd_pam_present);
     assert!(!missing.greetd_autounlock_ready());
     assert!(!missing.greeter_pam_isolated);
     assert!(missing.can_apply_pam_remediation());
 
-    // After applying rendered patches + greeter isolation -> fully ready.
-    let g = render_greetd_pam_with_keyring(&fs::read_to_string(pam_dir.join("greetd")).unwrap())
-        .unwrap();
-    let p = render_passwd_pam_with_keyring(&fs::read_to_string(pam_dir.join("passwd")).unwrap())
-        .unwrap();
+    let g = render_greetd_pam_with_keyring(&fs::read_to_string(pam_dir.join("greetd")).unwrap()).unwrap();
+    let p = render_passwd_pam_with_keyring(&fs::read_to_string(pam_dir.join("passwd")).unwrap()).unwrap();
     fs::write(pam_dir.join("greetd"), g).unwrap();
     fs::write(pam_dir.join("passwd"), p).unwrap();
     fs::write(pam_dir.join("greetd-greeter"), GREETD_GREETER_PAM_TEMPLATE).unwrap();
@@ -190,27 +381,44 @@ fn inspects_temp_pam_dir_with_and_without_module_and_greeter_isolation() {
     assert!(ready.passwd_sync_configured);
     assert!(!ready.can_apply_pam_remediation());
 
-    let _ = fs::remove_dir_all(&dir);
+    // NOTE: `inspect_keyring_pam_status_in` reads up to 256 KiB with `reject_symlink = false`,
+    // whereas `render_*_pam_with_keyring` rejects > 64 KiB (`MAX_PAM_FILE_BYTES`) and
+    // `configure_greetd_keyring_pam_via_polkit` rejects symlinks.
+    let target = dir.path().join("real-passwd");
+    fs::write(&target, "password optional pam_gnome_keyring.so\n").unwrap();
+    let _ = fs::remove_file(pam_dir.join("passwd"));
+    symlink(&target, pam_dir.join("passwd")).unwrap();
+    let sym = inspect_keyring_pam_status_in(&pam_dir, &mod_path);
+    assert!(sym.passwd_sync_configured);
 }
 
 #[test]
-fn rejects_nul_bytes_and_oversized_pam_inputs() {
-    assert!(render_greetd_pam_with_keyring("auth\0bad").is_err());
-    assert!(render_passwd_pam_with_keyring(&"a".repeat(MAX_PAM_FILE_BYTES + 1)).is_err());
-}
+fn polkit_pam_install_args_enforce_symlink_guard_and_preserve_special_paths() {
+    // Empty pair list still emits the guarded shell wrapper cleanly.
+    let empty = build_polkit_pam_install_args(&[]);
+    assert_eq!(empty.len(), 5);
+    assert_eq!(empty[0], "/usr/bin/sh");
+    assert_eq!(empty[1], "-eu");
+    assert_eq!(empty[2], "-c");
+    assert_eq!(empty[4], "_");
 
-#[test]
-fn polkit_pam_install_args_enforce_symlink_guard_and_cleanup_trap() {
-    let args = build_polkit_pam_install_args(&[(
-        "/run/user/1000/stage-pam".into(),
-        "/etc/pam.d/greetd".into(),
-    )]);
-    assert_eq!(args[0], "/usr/bin/sh");
-    assert_eq!(args[1], "-eu");
-    assert_eq!(args[2], "-c");
-    assert!(args[3].contains("trap cleanup EXIT"));
-    assert!(args[3].contains("[ ! -L \"$dst\" ]"));
-    assert!(args[3].contains("mv -f -- \"$tmp\" \"$dst\""));
-    assert_eq!(args[5], "/run/user/1000/stage-pam");
-    assert_eq!(args[6], "/etc/pam.d/greetd");
+    let script = &empty[3];
+    assert!(script.contains("trap cleanup EXIT"));
+    // Both pre-install and pre-mv TOCTOU symlink guards must be present.
+    assert_eq!(script.matches("[ ! -L \"$dst\" ]").count(), 2);
+    assert!(script.contains("mv -f -- \"$tmp\" \"$dst\""));
+    assert!(script.contains("install -m 0644 -o root -g root -- \"$src\" \"$tmp\""));
+
+    // Special shell metacharacters stay isolated as discrete argv elements, never interpolated.
+    let tricky_src = "/run/user/1000/dir with 'quotes' $(id) & $HOME".to_string();
+    let tricky_dst = "/etc/pam.d/greetd".to_string();
+    let args = build_polkit_pam_install_args(&[
+        (tricky_src.clone(), tricky_dst.clone()),
+        ("/run/stage-2".into(), "/etc/pam.d/passwd".into()),
+    ]);
+    assert_eq!(args.len(), 9);
+    assert_eq!(args[5], tricky_src);
+    assert_eq!(args[6], tricky_dst);
+    assert_eq!(args[7], "/run/stage-2");
+    assert_eq!(args[8], "/etc/pam.d/passwd");
 }

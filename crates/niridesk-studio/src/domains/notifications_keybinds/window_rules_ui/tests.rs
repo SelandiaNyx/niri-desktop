@@ -9,8 +9,8 @@ use niridesk_sys::{
 
 use super::templates_helpers::{
     WINDOW_RULE_TEMPLATES, escape_exact_regex_anchor, format_live_windows_badge,
-    format_opacity_badge, format_rules_badge,
-    format_template_applied_status, format_width_badge,
+    format_opacity_badge, format_picked_window_status, format_rules_badge,
+    format_template_applied_status, format_width_badge, format_workspace_badge,
     resolve_window_rule_name, round_rule_ratio,
 };
 
@@ -239,5 +239,209 @@ use super::templates_helpers::{
             assert!(tpl.opacity.is_none());
             assert!(tpl.default_column_width_proportion.is_none());
             assert!(tpl.open_on_workspace.is_none());
+        }
+    }
+
+    #[test]
+    fn round_rule_ratio_handles_non_finite_overflow_and_invalid_bounds() {
+        // Rounding precision around half-step boundaries.
+        assert!((round_rule_ratio(0.874, 0.1, 1.0) - 0.87).abs() < 1e-5);
+        assert!((round_rule_ratio(0.875, 0.1, 1.0) - 0.88).abs() < 1e-5);
+        assert!((round_rule_ratio(0.876, 0.1, 1.0) - 0.88).abs() < 1e-5);
+
+        // Non-finite raw values fail closed to safe_min.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(round_rule_ratio(bad, 0.2, 1.0), 0.2);
+        }
+        // Extreme finite raw values clamp cleanly without NaN/Inf.
+        assert_eq!(round_rule_ratio(f64::MAX, 0.2, 1.0), 1.0);
+        assert_eq!(round_rule_ratio(f64::MIN, 0.2, 1.0), 0.2);
+        assert_eq!(round_rule_ratio(-0.0, 0.0, 1.0), 0.0);
+
+        // Invalid bounds: NaN min/max, inverted max < min, infinite bounds.
+        assert_eq!(round_rule_ratio(0.5, f32::NAN, 1.0), 0.5);
+        assert_eq!(round_rule_ratio(2.0, f32::NAN, f32::NAN), 1.0);
+        assert_eq!(round_rule_ratio(0.5, 2.0, 1.0), 2.0);
+        assert_eq!(round_rule_ratio(0.5, f32::INFINITY, f32::NEG_INFINITY), 0.5);
+        assert_eq!(round_rule_ratio(5.0, -1.0, -2.0), 1.0);
+    }
+
+    #[test]
+    fn badges_clamp_non_finite_values_and_count_enabled_rules() {
+        let make_rule = |id: &str, enabled: bool| CustomWindowRule {
+            id: id.to_string(),
+            name: id.to_string(),
+            app_id_regex: "^app$".to_string(),
+            title_regex: None,
+            open_floating: false,
+            open_maximized: false,
+            open_fullscreen: false,
+            opacity: None,
+            block_out_from_screencast: false,
+            default_column_width_proportion: None,
+            open_on_workspace: None,
+            enabled,
+        };
+
+        let mixed = [
+            make_rule("r1", true),
+            make_rule("r2", false),
+            make_rule("r3", true),
+        ];
+        assert_eq!(format_rules_badge(&mixed, UiLocale::ZhCn), "2 / 3 条已启用");
+        assert_eq!(format_rules_badge(&mixed, UiLocale::EnUs), "2 / 3 Active");
+
+        let min_op = (MIN_WINDOW_RULE_OPACITY * 100.0).round() as u32;
+        let max_op = (MAX_WINDOW_RULE_OPACITY * 100.0).round() as u32;
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MIN] {
+            assert_eq!(
+                format_opacity_badge(bad, UiLocale::EnUs),
+                format!("Opacity {min_op}%")
+            );
+            assert_eq!(
+                format_width_badge(bad, UiLocale::EnUs),
+                format!(
+                    "Width {}%",
+                    (niridesk_sys::MIN_WINDOW_RULE_COLUMN_PROPORTION * 100.0).round() as u32
+                )
+            );
+        }
+        assert_eq!(
+            format_opacity_badge(f32::MAX, UiLocale::EnUs),
+            format!("Opacity {max_op}%")
+        );
+        assert_eq!(
+            format_width_badge(f32::MAX, UiLocale::ZhCn),
+            format!(
+                "列宽 {}%",
+                (niridesk_sys::MAX_WINDOW_RULE_COLUMN_PROPORTION * 100.0).round() as u32
+            )
+        );
+
+        for loc in UiLocale::ALL {
+            for count in [0usize, 1, 99, usize::MAX] {
+                assert_eq!(
+                    validate_single_language_copy(loc, &format_live_windows_badge(count, loc)),
+                    Ok(())
+                );
+            }
+            assert_eq!(
+                validate_single_language_copy(loc, &format_workspace_badge("2", loc)),
+                Ok(())
+            );
+            assert_eq!(
+                validate_single_language_copy(loc, &format_picked_window_status("", loc)),
+                Ok(())
+            );
+        }
+        assert!(format_workspace_badge("work", UiLocale::EnUs).contains("work"));
+        assert!(format_workspace_badge("2", UiLocale::ZhCn).contains('2'));
+        assert!(format_picked_window_status("org.gnome.Ptyxis", UiLocale::EnUs).contains("org.gnome.Ptyxis"));
+        assert!(format_picked_window_status("org.gnome.Ptyxis", UiLocale::ZhCn).contains("org.gnome.Ptyxis"));
+    }
+
+    #[test]
+    fn resolve_name_and_escape_regex_handle_whitespace_metachars_and_boundaries() {
+        let unicode_ws: [char; 18] = [
+            '\u{0009}', '\u{000A}', '\u{000B}', '\u{000C}', '\u{000D}', '\u{0020}', '\u{0085}',
+            '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+            '\u{2005}', '\u{2028}', '\u{2029}', '\u{3000}',
+        ];
+        for ch in unicode_ws {
+            let ws = ch.to_string();
+            assert_eq!(
+                resolve_window_rule_name(&ws, Some("Kept"), "^a$", 1, UiLocale::EnUs),
+                "Kept"
+            );
+            assert_eq!(
+                resolve_window_rule_name(&ws, Some(&ws), "^fallback$", 9, UiLocale::ZhCn),
+                "^fallback$"
+            );
+            assert_eq!(escape_exact_regex_anchor(&ws), "^$");
+        }
+
+        // Index formatting boundaries including usize::MAX (no panic/overflow).
+        assert_eq!(
+            resolve_window_rule_name("", None, "^x$", 0, UiLocale::EnUs),
+            "Window Rule #00"
+        );
+        assert_eq!(
+            resolve_window_rule_name("", None, "^x$", 100, UiLocale::ZhCn),
+            "窗口规则 #100"
+        );
+        assert!(
+            resolve_window_rule_name("", None, "^x$", usize::MAX, UiLocale::EnUs)
+                .starts_with("Window Rule #")
+        );
+
+        // All 14 regex metacharacters are escaped verbatim and pass validator.
+        let all_meta = r"\.+*?()|[]{}^$";
+        let escaped = escape_exact_regex_anchor(all_meta);
+        assert_eq!(escaped, r"^\\\.\+\*\?\(\)\|\[\]\{\}\^\$$");
+        assert!(validate_window_rule_regex(&escaped).is_ok());
+
+        // CJK and emoji app IDs remain valid anchored regexes.
+        let cjk = escape_exact_regex_anchor("  画中画🚀  ");
+        assert_eq!(cjk, "^画中画🚀$");
+        assert!(validate_window_rule_regex(&cjk).is_ok());
+        assert_eq!(escape_exact_regex_anchor(""), "^$");
+    }
+
+    #[test]
+    fn validator_boundary_for_controls_and_bidi_passed_through_helpers() {
+        // NOTE: `escape_exact_regex_anchor` and `resolve_window_rule_name` only trim and
+        // preserve characters verbatim; security rejection of all 65 C0/DEL/C1 controls
+        // happens downstream in `niridesk_sys::validate_window_rule_regex` /
+        // `validate_custom_window_rule`.
+        let controls = (0x00u8..=0x1F)
+            .chain(std::iter::once(0x7F))
+            .chain(0x80u8..=0x9F)
+            .map(char::from);
+        let mut control_count = 0usize;
+        for ch in controls {
+            control_count += 1;
+            let raw = format!("app{ch}id");
+            let anchored = escape_exact_regex_anchor(&raw);
+            assert!(
+                validate_window_rule_regex(&anchored).is_err(),
+                "control U+{:04X} must be rejected by regex validator",
+                ch as u32
+            );
+            let rule = CustomWindowRule {
+                id: "ctl-check".to_string(),
+                name: resolve_window_rule_name(&raw, None, "^a$", 1, UiLocale::EnUs),
+                app_id_regex: "^ok$".to_string(),
+                title_regex: None,
+                open_floating: true,
+                open_maximized: false,
+                open_fullscreen: false,
+                opacity: None,
+                block_out_from_screencast: false,
+                default_column_width_proportion: None,
+                open_on_workspace: None,
+                enabled: true,
+            };
+            assert!(
+                validate_custom_window_rule(&rule).is_err(),
+                "control U+{:04X} must be rejected in rule name",
+                ch as u32
+            );
+        }
+        assert_eq!(control_count, 65);
+
+        // NOTE: 17 Bidi/zero-width format characters are NOT stripped by
+        // `resolve_window_rule_name` or `escape_exact_regex_anchor`; record current
+        // validator behavior (accepted unless rejected upstream).
+        let bidi_chars: [char; 17] = [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{0590}', '\u{05D0}',
+            '\u{0600}', '\u{200B}', '\u{FEFF}',
+        ];
+        for ch in bidi_chars {
+            let raw = format!("app{ch}name");
+            let anchored = escape_exact_regex_anchor(&raw);
+            assert!(anchored.starts_with('^') && anchored.ends_with('$'));
+            let resolved = resolve_window_rule_name(&raw, None, "^a$", 1, UiLocale::EnUs);
+            assert_eq!(resolved, raw.trim());
         }
     }

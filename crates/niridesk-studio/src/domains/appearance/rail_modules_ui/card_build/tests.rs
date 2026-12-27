@@ -252,8 +252,9 @@ fn build_capsule_validates_systemd_unit_matrix_with_pure_copy() {
             "",
             "   ",
             "\u{202E}\x07\n",
-            // Lone `"."` is rejected explicitly in `capsule_form.rs`.
+            // Lone `"."` and `".."` are rejected by `niridesk_sys::os_convergence::is_valid_systemd_unit`.
             ".",
+            "..",
             "../bad",
             "a..b.service",
             "-flag.service",

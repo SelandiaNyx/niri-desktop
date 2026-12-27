@@ -248,6 +248,30 @@ fn ene_and_razer_status_badges_cover_all_access_statuses_and_sanitize_paths() {
             assert_eq!(validate_single_language_copy(d_loc, &rtip), Ok(()));
         }
 
+        let ene_root = mk_dev("hidraw5", KnownDriver::EneMsArgb, true, AccessStatus::RootOnlyNeedsUdev);
+        let ene_ro = mk_dev("hidraw5", KnownDriver::EneMsArgb, true, AccessStatus::ReadOnly);
+        let (ek_root, etxt_root, etip_root) = format_ene_status_badge(Some(&ene_root), loc);
+        let (ek_ro, etxt_ro, etip_ro) = format_ene_status_badge(Some(&ene_ro), loc);
+        assert_eq!(ek_root, BadgeKind::Warn);
+        assert_eq!(ek_ro, BadgeKind::Warn);
+        assert_ne!(etxt_ro, etxt_root, "ENE ReadOnly must not conflate with RootOnlyNeedsUdev ({loc:?})");
+        assert_ne!(etip_ro, etip_root, "ENE ReadOnly tooltip must differ from RootOnlyNeedsUdev ({loc:?})");
+        assert!(etip_ro.contains("/dev/hidraw5"));
+
+        let rz_ro = mk_dev(
+            "hidraw7",
+            KnownDriver::RazerDeathAdderV3HyperSpeed,
+            true,
+            AccessStatus::ReadOnly,
+        );
+        let (_rk_ro, rtxt_ro, _rtip_ro) = format_razer_status_badge(Some(&rz_ro), loc);
+        assert_eq!(etxt_ro, rtxt_ro, "ENE ReadOnly badge must match Razer parity ({loc:?})");
+        let expected_ro = match loc {
+            UiLocale::ZhCn => "仅只读 · 65-niridesk-rgb.rules",
+            UiLocale::EnUs => "Read-Only · 65-niridesk-rgb.rules",
+        };
+        assert_eq!(etxt_ro, expected_ro);
+
         let (ek_none, etxt_none, etip_none) = format_ene_status_badge(None, loc);
         assert_eq!(ek_none, BadgeKind::Neutral);
         assert_eq!(validate_single_language_copy(d_loc, &etxt_none), Ok(()));

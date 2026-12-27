@@ -220,3 +220,320 @@ fn smoke_report_serializes_expected_json_keys() {
     assert_eq!(val["frames_submitted"], 10);
     assert_eq!(val["wl_display_error"], 0);
 }
+
+#[test]
+fn parse_smaps_rollup_handles_unicode_ws_duplicates_overflow_and_controls() {
+    let mut input = String::new();
+    // 18 non-control Unicode whitespace chars between key and value.
+    let unicode_ws: [char; 18] = [
+        '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+        '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+        '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+    ];
+    for ch in unicode_ws {
+        let line = format!("Rss:{ch}1024 kB\n");
+        let parsed = parse_smaps_rollup(&line);
+        // U+2028 (LS) and U+2029 (PS) are handled by `split_whitespace`, not `str::lines`.
+        assert!((parsed.rss_mib - 1.0).abs() < 1e-9, "failed for U+{:04X}", ch as u32);
+    }
+
+    // All 17 Bidi/invisible format chars prefixed to numeric field must reject cleanly.
+    let bidi_chars: [char; 17] = [
+        '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+        '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}', '\u{FEFF}',
+    ];
+    for ch in bidi_chars {
+        let line = format!("Rss: {ch}2048 kB\n");
+        assert_eq!(parse_smaps_rollup(&line).rss_mib, 0.0, "bidi U+{:04X} must not parse", ch as u32);
+    }
+
+    // Prefix collision, duplicates (first wins), huge overflow (`inf`), negative, and NaN.
+    input.push_str("Rss_Anon:\t99999 kB\n");
+    input.push_str("Rss:\t4096 kB\n");
+    input.push_str("Rss:\t8192 kB\n");
+    input.push_str("Pss:\t1e309 kB\n");
+    input.push_str("Private_Dirty:\t-128 kB\n");
+    let mem = parse_smaps_rollup(&input);
+    assert!((mem.rss_mib - 4.0).abs() < 1e-9);
+    assert_eq!(mem.pss_mib, 0.0);
+    assert_eq!(mem.private_dirty_mib, 0.0);
+
+    // Control characters inside value field (except whitespace controls) fail to parse.
+    for code in (0x00u8..=0x1F).chain(0x7F..=0x9F) {
+        let ch = code as char;
+        if ch.is_whitespace() {
+            continue;
+        }
+        let line = format!("Rss: 1024{ch} kB\n");
+        assert_eq!(parse_smaps_rollup(&line).rss_mib, 0.0, "ctrl 0x{code:02X} must fail");
+    }
+    assert_eq!(parse_smaps_rollup("").rss_mib, 0.0);
+    assert!((parse_smaps_rollup("Rss: 0 kB\n").rss_mib).abs() < 1e-9);
+}
+
+#[test]
+fn parse_status_threads_boundaries_overflow_bidi_and_controls() {
+    assert_eq!(parse_status_threads(""), 1);
+    // NOTE: prod `parse_status_threads` accepts `0` verbatim even though its fallback is `1`.
+    assert_eq!(parse_status_threads("Threads:\t0\n"), 0);
+    assert_eq!(parse_status_threads("Threads:\t1\n"), 1);
+    assert_eq!(
+        parse_status_threads(&format!("Threads:\t{}\n", u32::MAX)),
+        u32::MAX
+    );
+    assert_eq!(
+        parse_status_threads(&format!("Threads:\t{}\n", u64::from(u32::MAX) + 1)),
+        1
+    );
+    assert_eq!(parse_status_threads("Threads:\t-1\n"), 1);
+    assert_eq!(parse_status_threads("Threads:\t12 extra\n"), 1);
+    assert_eq!(parse_status_threads("Threads_Extra:\t99\n"), 1);
+    assert_eq!(parse_status_threads("Threads:\t\u{202E}5\n"), 1);
+    assert_eq!(parse_status_threads("Threads:\t5\u{200B}\n"), 1);
+    assert_eq!(parse_status_threads("Threads:\t5\r\n"), 5);
+    assert_eq!(parse_status_threads("Threads:\u{00A0}9\u{3000}\n"), 9);
+    for code in (0x00u8..=0x1F).chain(0x7F..=0x9F) {
+        let ch = code as char;
+        if ch.is_whitespace() {
+            continue;
+        }
+        let s = format!("Threads:\t{ch}4\n");
+        assert_eq!(parse_status_threads(&s), 1, "ctrl 0x{code:02X} must fall back");
+    }
+}
+
+#[test]
+fn parse_fdinfo_size_and_dmabuf_target_handle_extremes_and_hostile_inputs() {
+    assert_eq!(parse_fdinfo_size(""), None);
+    assert_eq!(parse_fdinfo_size("size:\t0\n"), Some(0));
+    assert_eq!(
+        parse_fdinfo_size(&format!("size:\t{}\n", u64::MAX)),
+        Some(u64::MAX)
+    );
+    assert_eq!(
+        parse_fdinfo_size(&format!("size:\t{}\n", u128::from(u64::MAX) + 1)),
+        None
+    );
+    assert_eq!(parse_fdinfo_size("size:\t-1\n"), None);
+    assert_eq!(parse_fdinfo_size("size:\t4096 bytes\n"), None);
+    assert_eq!(parse_fdinfo_size("size:\t4096\r\n"), Some(4096));
+    assert_eq!(parse_fdinfo_size("size:\u{00A0}2048\u{3000}\n"), Some(2048));
+    assert_eq!(parse_fdinfo_size("size:\t\u{200B}1024\n"), None);
+    assert_eq!(parse_fdinfo_size("size:\t\u{202E}1024\n"), None);
+    assert_eq!(parse_fdinfo_size("size:\t1024\0\n"), None);
+    assert_eq!(parse_fdinfo_size("size:\t\n"), None);
+
+    assert!(is_dmabuf_target("/dmabuf:"));
+    assert!(is_dmabuf_target("/dmabuf:1 (deleted)"));
+    assert!(!is_dmabuf_target(""));
+    assert!(!is_dmabuf_target("/dmabuf"));
+    assert!(!is_dmabuf_target(" /dmabuf:1"));
+    assert!(!is_dmabuf_target("/DMABUF:1"));
+    assert!(!is_dmabuf_target("\u{202E}/dmabuf:1"));
+    assert!(!is_dmabuf_target("\0/dmabuf:1"));
+    assert!(!is_dmabuf_target("anon_inode:dmabuf"));
+}
+
+#[test]
+fn timespec_to_ns_and_bytes_to_mib_cover_exact_overflow_boundaries() {
+    assert_eq!(
+        timespec_to_ns(&libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        }),
+        0
+    );
+    // Negative components clamp independently to zero.
+    assert_eq!(
+        timespec_to_ns(&libc::timespec {
+            tv_sec: -1,
+            tv_nsec: 500,
+        }),
+        500
+    );
+    assert_eq!(
+        timespec_to_ns(&libc::timespec {
+            tv_sec: 1,
+            tv_nsec: -500,
+        }),
+        1_000_000_000
+    );
+    assert_eq!(
+        timespec_to_ns(&libc::timespec {
+            tv_sec: i64::MIN,
+            tv_nsec: i64::MIN,
+        }),
+        0
+    );
+    assert_eq!(
+        timespec_to_ns(&libc::timespec {
+            tv_sec: i64::MAX,
+            tv_nsec: i64::MAX,
+        }),
+        u64::MAX
+    );
+    // Exact u64::MAX boundary: 18_446_744_073 * 1e9 + 709_551_615 == u64::MAX.
+    assert_eq!(
+        timespec_to_ns(&libc::timespec {
+            tv_sec: 18_446_744_073,
+            tv_nsec: 709_551_615,
+        }),
+        u64::MAX
+    );
+    assert_eq!(
+        timespec_to_ns(&libc::timespec {
+            tv_sec: 18_446_744_073,
+            tv_nsec: 709_551_616,
+        }),
+        u64::MAX
+    );
+
+    assert_eq!(bytes_to_mib(0), 0.0);
+    assert!((bytes_to_mib(1024 * 1024) - 1.0).abs() < 1e-12);
+    let max_mib = bytes_to_mib(u64::MAX);
+    assert!(max_mib.is_finite() && max_mib > 0.0);
+}
+
+#[test]
+fn formats_stage_ready_event_for_all_edges_and_negative_ez() {
+    for edge in [
+        StageEdge::Left,
+        StageEdge::Right,
+        StageEdge::Top,
+        StageEdge::Bottom,
+    ] {
+        let layout = compute_rail_layout(edge, 1920, 1080, 56, 8, 14, 0.0);
+        let ready = format_ready_event(1920, 1080, &layout, -1);
+        assert_eq!(ready["output_logical_w"], 1920);
+        assert_eq!(ready["output_logical_h"], 1080);
+        assert_eq!(ready["log_width"], layout.surface_width);
+        assert_eq!(ready["log_height"], layout.surface_height);
+        assert_eq!(ready["exclusive_zone"], -1);
+        let pills = ready["pills"].as_array().expect("pills array");
+        assert_eq!(pills.len(), layout.pills.len());
+        for (pill_json, pill) in pills.iter().zip(layout.pills.iter()) {
+            assert_eq!(
+                pill_json,
+                &serde_json::json!([pill.rect.x, pill.rect.y, pill.rect.width, pill.rect.height])
+            );
+        }
+    }
+}
+
+#[test]
+fn write_report_atomic_handles_empty_unicode_special_paths_symlink_and_dir_error() {
+    let dir = PrivateTempDir::new("atomic-edges");
+
+    // Empty payload writes cleanly with 0o600 permissions.
+    let empty_path = dir.0.join("empty");
+    assert!(write_report_atomic(&empty_path, "").is_ok());
+    assert_eq!(fs::read_to_string(&empty_path).ok().as_deref(), Some(""));
+    assert_eq!(
+        fs::metadata(&empty_path)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0),
+        0o600
+    );
+
+    // Path containing spaces, quotes, '$', '&', '%' and payload containing Bidi/Unicode/controls.
+    let special_dir = dir.0.join("dir 'with' $pec & 100%");
+    let special_path = special_dir.join("out.json");
+    let tricky_json = "{\"t\":\"\u{202E}a\u{0007}\n\u{3000}中文\"}\n";
+    assert!(write_report_atomic(&special_path, tricky_json).is_ok());
+    assert_eq!(
+        fs::read_to_string(&special_path).ok().as_deref(),
+        Some(tricky_json)
+    );
+
+    // Renaming over an existing symlink replaces the symlink itself, never modifying its target.
+    let victim = dir.0.join("victim.txt");
+    let link = dir.0.join("report.link");
+    assert!(fs::write(&victim, "keep-me").is_ok());
+    assert!(std::os::unix::fs::symlink(&victim, &link).is_ok());
+    assert!(write_report_atomic(&link, "{\"replaced\":true}\n").is_ok());
+    assert_eq!(fs::read_to_string(&victim).ok().as_deref(), Some("keep-me"));
+    assert!(
+        !fs::symlink_metadata(&link)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+    );
+
+    // Writing onto an existing directory must fail and clean up its temp file.
+    let target_dir = dir.0.join("existing-dir");
+    assert!(fs::create_dir(&target_dir).is_ok());
+    let err = write_report_atomic(&target_dir, "{\"fail\":true}\n");
+    assert!(err.is_err());
+    let leftovers: Vec<String> = fs::read_dir(&dir.0)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".tmp."))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+}
+
+#[test]
+fn smoke_report_serializes_none_and_non_finite_floats_as_json_null() {
+    let report = StageSmokeReport {
+        main_device_dev_t: None,
+        main_device_render_node: None,
+        bound_render_node: None,
+        main_device_matches_bound: false,
+        gl_renderer: "\u{202E}r".to_string(),
+        gl_version: String::new(),
+        egl_version: String::new(),
+        swap_interval: 0,
+        gbm_probe_ok: false,
+        gbm_probe_detail: String::new(),
+        blur_capability_supported: false,
+        inherited_drm_fds: vec![],
+        self_opened_non_main_drm_fds: 0,
+        self_opened_non_main_drm_fd_list: vec![],
+        edge: "bottom".to_string(),
+        output_logical_size: [0, 0],
+        rail_surface_logical_size: [0, 0],
+        fractional_scale_120: 0,
+        exclusive_zone: 0,
+        squircle_blur_rect_count: 0,
+        input_rect_count: 0,
+        window_adjacent: true,
+        adaptive_fade_factor: f32::NAN,
+        effective_refraction_px: f32::INFINITY,
+        fresnel_strength: f32::NEG_INFINITY,
+        edge_luma_p95: [0.0; 4],
+        mean_luma: 0.0,
+        frames_requested: 0,
+        frames_submitted: 0,
+        frames_presented: 0,
+        discarded: 0,
+        pbo_readbacks_ok: 0,
+        gl_finish_stalls: 0,
+        stray_frame_cbs: 0,
+        idle_ms: 0,
+        idle_cpu_pct: f64::NAN,
+        active_cpu_ms: 0.0,
+        pointer_enters: 0,
+        pill_clicks: 0,
+        gap_clicks: 0,
+        shadow_pad_clicks: 0,
+        rss_mib: 0.0,
+        pss_mib: 0.0,
+        private_dirty_mib: 0.0,
+        threads: 0,
+        dmabuf_fd_count: 0,
+        dmabuf_total_mib: 0.0,
+        wl_display_error: 0,
+    };
+    let val = serde_json::to_value(&report).expect("serialize smoke report");
+    assert!(val["main_device_dev_t"].is_null());
+    assert!(val["main_device_render_node"].is_null());
+    assert!(val["bound_render_node"].is_null());
+    assert!(val["adaptive_fade_factor"].is_null());
+    assert!(val["effective_refraction_px"].is_null());
+    assert!(val["fresnel_strength"].is_null());
+    assert!(val["idle_cpu_pct"].is_null());
+    assert_eq!(val["main_device_matches_bound"], false);
+}
