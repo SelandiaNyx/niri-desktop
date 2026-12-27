@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use crate::deep_kernel::{
     ETC_DEFAULT_SCX_PATH, ETC_SCX_LOADER_CONFIG_PATH, SCX_ROOT_DIR, backup_etc_file_if_readable,
     is_executable_file, read_trimmed_file, run_command_timeout, run_pkexec_sync,
-    sanitize_error_token,
+    sanitize_error_token, strip_bidi_and_control,
 };
 use crate::system_ops::{
     SystemOpsError, ensure_command_available, validate_ini_or_conf_text,
@@ -125,7 +125,8 @@ pub fn wait_for_scx_transition_in(
     let deadline = Instant::now() + timeout;
     loop {
         let state = read_trimmed_file(&scx_root.join("state")).unwrap_or_default();
-        let active_ops = read_trimmed_file(&scx_root.join("root/ops"));
+        let active_ops =
+            read_trimmed_file(&scx_root.join("root/ops")).map(|s| strip_bidi_and_control(&s));
         let reached = match choice {
             ScxSchedulerChoice::DefaultEevdf => state != "enabled",
             target => {

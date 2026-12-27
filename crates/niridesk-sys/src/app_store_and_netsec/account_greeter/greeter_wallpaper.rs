@@ -32,8 +32,77 @@ pub(super) const LEGACY_GREETER_BG_TARGET_PATH: &str =
     "/usr/share/backgrounds/niridesk-greeter-bg.jpg";
 const MAX_GREETER_WALLPAPER_BYTES: u64 = 128 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GreeterImageFormat {
+    Png,
+    Jpeg,
+    Webp,
+}
+
+impl GreeterImageFormat {
+    fn from_extension(ext: &str) -> Option<Self> {
+        match ext.to_ascii_lowercase().as_str() {
+            "png" => Some(Self::Png),
+            "jpg" | "jpeg" => Some(Self::Jpeg),
+            "webp" => Some(Self::Webp),
+            _ => None,
+        }
+    }
+
+    fn detect_magic(bytes: &[u8]) -> Option<Self> {
+        const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+        const JPEG_MAGIC: &[u8] = b"\xFF\xD8\xFF";
+
+        if !crate::fs_safe::has_valid_image_magic(bytes) {
+            return None;
+        }
+        if bytes.len() >= PNG_MAGIC.len() && bytes[..PNG_MAGIC.len()] == *PNG_MAGIC {
+            Some(Self::Png)
+        } else if bytes.len() >= JPEG_MAGIC.len() && bytes[..JPEG_MAGIC.len()] == *JPEG_MAGIC {
+            Some(Self::Jpeg)
+        } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            Some(Self::Webp)
+        } else {
+            None
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpeg",
+            Self::Webp => "webp",
+        }
+    }
+}
+
+fn verify_image_magic_matches_format(
+    bytes: &[u8],
+    expected: GreeterImageFormat,
+) -> Result<(), SystemOpsError> {
+    let actual = GreeterImageFormat::detect_magic(bytes).ok_or_else(|| {
+        SystemOpsError::Validation(
+            "greeter wallpaper file does not match PNG/JPEG/WebP magic bytes".into(),
+        )
+    })?;
+    if actual != expected {
+        return Err(SystemOpsError::Validation(format!(
+            "greeter wallpaper content format '{}' does not match file extension format '{}'",
+            actual.label(),
+            expected.label()
+        )));
+    }
+    Ok(())
+}
+
 /// Validate that `image_path` is a regular, readable image file (`png`, `jpg`, `jpeg`, `webp`).
 pub fn validate_greeter_wallpaper_source(image_path: &Path) -> Result<PathBuf, SystemOpsError> {
+    validate_greeter_wallpaper_source_with_format(image_path).map(|(path, _)| path)
+}
+
+fn validate_greeter_wallpaper_source_with_format(
+    image_path: &Path,
+) -> Result<(PathBuf, GreeterImageFormat), SystemOpsError> {
     let raw_str = image_path.to_string_lossy();
     if raw_str.is_empty()
         || image_path.as_os_str().as_encoded_bytes().contains(&0)
@@ -53,14 +122,11 @@ pub fn validate_greeter_wallpaper_source(image_path: &Path) -> Result<PathBuf, S
                 "greeter wallpaper must have a png/jpg/jpeg/webp extension".into(),
             )
         })?;
-    if !matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "webp"
-    ) {
-        return Err(SystemOpsError::Validation(format!(
+    let expected_format = GreeterImageFormat::from_extension(ext).ok_or_else(|| {
+        SystemOpsError::Validation(format!(
             "unsupported greeter wallpaper format '.{ext}' (expected png, jpg, jpeg, or webp)"
-        )));
-    }
+        ))
+    })?;
 
     // Use `symlink_metadata` so symlinks are rejected instead of followed to arbitrary files.
     let meta = fs::symlink_metadata(image_path).map_err(|e| {
@@ -127,13 +193,14 @@ pub fn validate_greeter_wallpaper_source(image_path: &Path) -> Result<PathBuf, S
             image_path.display()
         ))
     })?;
-    if n == 0 || !crate::fs_safe::has_valid_image_magic(&probe[..n]) {
+    if n == 0 {
         return Err(SystemOpsError::Validation(
             "greeter wallpaper file does not match PNG/JPEG/WebP magic bytes".into(),
         ));
     }
+    verify_image_magic_matches_format(&probe[..n], expected_format)?;
 
-    Ok(image_path.to_path_buf())
+    Ok((image_path.to_path_buf(), expected_format))
 }
 
 /// Build the `pkexec` `install -Dm0644` argument list targeting [`GREETER_BG_TARGET_PATH`].
@@ -154,7 +221,7 @@ pub fn build_greeter_wallpaper_install_args(validated_src: &Path) -> Vec<String>
 pub async fn sync_wallpaper_to_greeter_via_polkit(
     image_path: &Path,
 ) -> Result<PathBuf, SystemOpsError> {
-    let validated_src = validate_greeter_wallpaper_source(image_path)?;
+    let (validated_src, expected_format) = validate_greeter_wallpaper_source_with_format(image_path)?;
     if !command_in_path("install") {
         return Err(SystemOpsError::CommandFailed(
             "install binary is not available in PATH".into(),
@@ -186,11 +253,7 @@ pub async fn sync_wallpaper_to_greeter_via_polkit(
                 "greeter wallpaper file size out of bounds".into(),
             ));
         }
-        if !crate::fs_safe::has_valid_image_magic(&bytes) {
-            return Err(SystemOpsError::Validation(
-                "greeter wallpaper content failed PNG/JPEG/WebP magic validation".into(),
-            ));
-        }
+        verify_image_magic_matches_format(&bytes, expected_format)?;
         Ok(bytes)
     })
     .await

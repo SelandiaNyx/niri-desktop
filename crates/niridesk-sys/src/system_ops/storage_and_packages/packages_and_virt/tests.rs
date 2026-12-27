@@ -154,9 +154,16 @@ fn pacman_desc_strips_all_bidi_17_controls_65_and_bounds_utf8_bytes() {
     let ws_pkg = parse_pacman_desc_entry(ws_ctrl_raw, &empty, &empty).expect("valid ws desc");
     assert_eq!(ws_pkg.description, "a b c d e");
 
-    // Name consisting solely of Bidi/control chars degrades to `None`.
+    // Name consisting solely of Bidi/control chars (or control-shielded whitespace) degrades to `None`.
     let ghost = format!("%NAME%\n{bidi_all}{ctrl_non_ws}\n");
     assert!(parse_pacman_desc_entry(&ghost, &empty, &empty).is_none());
+    for shielded_ws in ["\x07 \x07", "\u{202E} \u{202E}", "\x07\t \x07", "\x07\u{00A0}\x07"] {
+        let raw_ws = format!("%NAME%\n{shielded_ws}\n");
+        assert!(
+            parse_pacman_desc_entry(&raw_ws, &empty, &empty).is_none(),
+            "expected control-shielded whitespace %NAME% {shielded_ws:?} to return None"
+        );
+    }
 
     // Multi-byte UTF-8 truncation respects char boundaries and field byte caps (128 / 128 / 512).
     let name_cjk = "包".repeat(60); // 180 bytes -> capped <= 128 bytes (42 chars = 126 bytes).

@@ -64,21 +64,22 @@ pub fn create_ssh_key(
     application: Option<&str>,
 ) -> Result<SshKeyPublicRecord, PasskeyError> {
     let clean_comment = comment.trim();
-    if clean_comment.is_empty()
+    if has_control_or_bidi(comment)
+        || clean_comment.is_empty()
         || clean_comment.chars().count() > MAX_SSH_COMMENT_CHARS
-        || has_control_or_bidi(clean_comment)
     {
         return Err(PasskeyError::Validation("invalid SSH key comment".into()));
     }
     let app = match algorithm {
         SshKeyAlgorithm::SshEd25519 => None,
         SshKeyAlgorithm::SkSshEd25519 => {
-            let raw = application.unwrap_or("ssh:").trim();
-            if raw.is_empty()
+            let orig = application.unwrap_or("ssh:");
+            let raw = orig.trim();
+            if has_control_or_bidi(orig)
+                || raw.is_empty()
                 || raw.len() > MAX_SSH_APP_BYTES
                 || !raw.starts_with("ssh:")
                 || raw.chars().any(char::is_whitespace)
-                || has_control_or_bidi(raw)
             {
                 return Err(PasskeyError::Validation(
                     "SK SSH application must start with 'ssh:' without whitespace, control, or bidi chars".into(),

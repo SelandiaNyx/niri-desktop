@@ -199,6 +199,15 @@ pub(super) fn load_active() -> CaptureTheme {
     load_from_state_dir(&dir)
 }
 
+/// Strip Bidi/invisible formatting characters and surrounding whitespace before locale matching.
+fn strip_bidi_and_trim(raw: &str) -> String {
+    raw.chars()
+        .filter(|&ch| !crate::sanitize::is_bidi_or_invisible_format(ch))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 /// Resolve UI locale priority: `appearance.{locale,ui_language}` -> `language.{ui_language,session_locale}`
 /// -> process `LC_ALL` / `LANG` -> `EnUs`.
 pub(super) fn resolve_locale(lang: &LanguageJson, app: &AppearanceJson) -> UiLocale {
@@ -211,7 +220,7 @@ pub(super) fn resolve_locale(lang: &LanguageJson, app: &AppearanceJson) -> UiLoc
     .into_iter()
     .flatten()
     {
-        let trimmed = candidate.trim();
+        let trimmed = strip_bidi_and_trim(candidate);
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("system") {
             continue;
         }
@@ -225,7 +234,7 @@ pub(super) fn resolve_locale(lang: &LanguageJson, app: &AppearanceJson) -> UiLoc
     }
     if env::var("LC_ALL")
         .or_else(|_| env::var("LANG"))
-        .is_ok_and(|v| v.to_ascii_lowercase().starts_with("zh"))
+        .is_ok_and(|v| strip_bidi_and_trim(&v).to_ascii_lowercase().starts_with("zh"))
     {
         UiLocale::ZhCn
     } else {

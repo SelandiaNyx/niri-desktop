@@ -28,6 +28,7 @@ use super::greeter_wallpaper::{GREETER_BG_TARGET_PATH, LEGACY_GREETER_BG_TARGET_
 
 const ETC_PASSWD_PATH: &str = "/etc/passwd";
 pub(super) const ETC_SHELLS_PATH: &str = "/etc/shells";
+const MAX_SHELL_PATH_BYTES: usize = 256;
 
 /// Default `greetd` configuration file checked to detect whether `greetd` is configured.
 pub const GREETD_CONFIG_PATH: &str = "/etc/greetd/config.toml";
@@ -46,8 +47,8 @@ pub struct UserAccountInfo {
     pub greeter_bg_synced: bool,
 }
 
-/// Parse `/etc/shells` into deduplicated absolute shell executable paths, ignoring comments and
-/// blank lines.
+/// Parse `/etc/shells` into deduplicated absolute shell executable paths (`<= 256` bytes),
+/// ignoring comments and blank lines.
 pub fn parse_etc_shells(raw: &str) -> Vec<String> {
     let mut shells = Vec::new();
     for raw_line in raw.lines() {
@@ -55,7 +56,8 @@ pub fn parse_etc_shells(raw: &str) -> Vec<String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if !line.starts_with('/')
+        if line.len() > MAX_SHELL_PATH_BYTES
+            || !line.starts_with('/')
             || line
                 .chars()
                 .any(|c| c.is_whitespace() || c.is_control() || is_bidi_or_format_char(c))
@@ -80,7 +82,11 @@ pub fn parse_etc_passwd_for_uid(raw: &str, target_uid: u32) -> Option<(String, S
         if fields.len() < 7 {
             continue;
         }
-        let Ok(uid) = fields[2].trim().parse::<u32>() else {
+        let uid_field = fields[2].trim();
+        if uid_field.is_empty() || !uid_field.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(uid) = uid_field.parse::<u32>() else {
             continue;
         };
         if uid != target_uid {

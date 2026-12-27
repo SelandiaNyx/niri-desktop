@@ -11,6 +11,7 @@
 
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
+use niridesk_sys::text_sanitize::sanitize_single_line;
 use niridesk_sys::{
     EchoCancelStatus, NmSavedConnection, SystemProxyConfig, SystemdTimerInfo,
     WireGuardInterfaceInfo,
@@ -45,25 +46,27 @@ pub fn classify_vpn_signal(
             UiLocale::EnUs => format!("{active_count} Active"),
         };
         if active_count == 1 {
-            if let Some(wg) = wg_active.first()
-                && !wg.interface.trim().is_empty()
-            {
-                return CockpitSignalView {
-                    badge_kind: BadgeKind::Ok,
-                    badge_text,
-                    detail_text: wg.interface.trim().to_string(),
-                    detail_is_raw: true,
-                };
+            if let Some(wg) = wg_active.first() {
+                let clean = sanitize_single_line(&wg.interface, usize::MAX);
+                if !clean.is_empty() {
+                    return CockpitSignalView {
+                        badge_kind: BadgeKind::Ok,
+                        badge_text,
+                        detail_text: clean,
+                        detail_is_raw: true,
+                    };
+                }
             }
-            if let Some(nm) = nm_vpn_active.first()
-                && !nm.name.trim().is_empty()
-            {
-                return CockpitSignalView {
-                    badge_kind: BadgeKind::Ok,
-                    badge_text,
-                    detail_text: nm.name.trim().to_string(),
-                    detail_is_raw: true,
-                };
+            if let Some(nm) = nm_vpn_active.first() {
+                let clean = sanitize_single_line(&nm.name, usize::MAX);
+                if !clean.is_empty() {
+                    return CockpitSignalView {
+                        badge_kind: BadgeKind::Ok,
+                        badge_text,
+                        detail_text: clean,
+                        detail_is_raw: true,
+                    };
+                }
             }
         }
         CockpitSignalView {
@@ -92,6 +95,14 @@ pub fn classify_vpn_signal(
     }
 }
 
+#[derive(Copy, Clone)]
+enum AllProxyKind {
+    None,
+    Socks5,
+    Socks4,
+    Other,
+}
+
 /// Classify isolated session proxy state (`60-niridesk-proxy.conf`) without leaking secrets.
 pub fn classify_proxy_signal(cfg: &SystemProxyConfig, loc: UiLocale) -> CockpitSignalView {
     if !cfg.enabled {
@@ -103,27 +114,37 @@ pub fn classify_proxy_signal(cfg: &SystemProxyConfig, loc: UiLocale) -> CockpitS
         };
     }
 
-    let has_http = !cfg.http_proxy.trim().is_empty() || !cfg.https_proxy.trim().is_empty();
-    let has_all = !cfg.all_proxy.trim().is_empty();
-    let all_is_socks = cfg
-        .all_proxy
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("socks");
+    let has_http = !sanitize_single_line(&cfg.http_proxy, usize::MAX).is_empty()
+        || !sanitize_single_line(&cfg.https_proxy, usize::MAX).is_empty();
+    let all_lower = sanitize_single_line(&cfg.all_proxy, usize::MAX).to_ascii_lowercase();
+    let all_kind = if all_lower.is_empty() {
+        AllProxyKind::None
+    } else if all_lower.starts_with("socks5://") || all_lower.starts_with("socks5h://") {
+        AllProxyKind::Socks5
+    } else if all_lower.starts_with("socks4://") || all_lower.starts_with("socks4a://") {
+        AllProxyKind::Socks4
+    } else {
+        AllProxyKind::Other
+    };
 
-    let detail_text = match (loc, has_http, has_all, all_is_socks) {
-        (UiLocale::ZhCn, true, true, true) => "HTTP/HTTPS/SOCKS5",
-        (UiLocale::ZhCn, true, true, false) => "HTTP/HTTPS 与全局",
-        (UiLocale::ZhCn, true, false, _) => "HTTP/HTTPS",
-        (UiLocale::ZhCn, false, true, true) => "SOCKS5 代理",
-        (UiLocale::ZhCn, false, true, false) => "全局代理",
-        (UiLocale::ZhCn, false, false, _) => "会话代理已启用",
-        (UiLocale::EnUs, true, true, true) => "HTTP & SOCKS5",
-        (UiLocale::EnUs, true, true, false) => "HTTP/HTTPS & All",
-        (UiLocale::EnUs, true, false, _) => "HTTP / HTTPS",
-        (UiLocale::EnUs, false, true, true) => "SOCKS5 Proxy",
-        (UiLocale::EnUs, false, true, false) => "All Traffic",
-        (UiLocale::EnUs, false, false, _) => "Enabled",
+    // NOTE: `niridesk-design::i18n::allowlist::desktop_stack` currently allowlists `"SOCKS5"`
+    // but not `"SOCKS4"`, so `ZhCn` uses generic copy for `AllProxyKind::Socks4` instead of
+    // mislabeling it as SOCKS5 or failing single-language validation.
+    let detail_text = match (loc, has_http, all_kind) {
+        (UiLocale::ZhCn, true, AllProxyKind::Socks5) => "HTTP/HTTPS/SOCKS5",
+        (UiLocale::ZhCn, true, AllProxyKind::Socks4 | AllProxyKind::Other) => "HTTP/HTTPS 与全局",
+        (UiLocale::ZhCn, true, AllProxyKind::None) => "HTTP/HTTPS",
+        (UiLocale::ZhCn, false, AllProxyKind::Socks5) => "SOCKS5 代理",
+        (UiLocale::ZhCn, false, AllProxyKind::Socks4 | AllProxyKind::Other) => "全局代理",
+        (UiLocale::ZhCn, false, AllProxyKind::None) => "会话代理已启用",
+        (UiLocale::EnUs, true, AllProxyKind::Socks5) => "HTTP & SOCKS5",
+        (UiLocale::EnUs, true, AllProxyKind::Socks4) => "HTTP & SOCKS4",
+        (UiLocale::EnUs, true, AllProxyKind::Other) => "HTTP/HTTPS & All",
+        (UiLocale::EnUs, true, AllProxyKind::None) => "HTTP / HTTPS",
+        (UiLocale::EnUs, false, AllProxyKind::Socks5) => "SOCKS5 Proxy",
+        (UiLocale::EnUs, false, AllProxyKind::Socks4) => "SOCKS4 Proxy",
+        (UiLocale::EnUs, false, AllProxyKind::Other) => "All Traffic",
+        (UiLocale::EnUs, false, AllProxyKind::None) => "Enabled",
     };
 
     CockpitSignalView {
@@ -182,19 +203,23 @@ pub fn classify_timers_signal(
 ) -> CockpitSignalView {
     let sys_active = sys_timers
         .iter()
-        .filter(|t| t.active_state == "active")
+        .filter(|t| t.active_state.eq_ignore_ascii_case("active"))
         .count();
     let user_active = user_timers
         .iter()
-        .filter(|t| t.active_state == "active")
+        .filter(|t| t.active_state.eq_ignore_ascii_case("active"))
         .count();
     let total_active = sys_active + user_active;
     let total_all = sys_timers.len() + user_timers.len();
-    let failed = sys_timers
+    let sys_failed = sys_timers
         .iter()
-        .chain(user_timers.iter())
-        .filter(|t| t.active_state == "failed")
+        .filter(|t| t.active_state.eq_ignore_ascii_case("failed"))
         .count();
+    let user_failed = user_timers
+        .iter()
+        .filter(|t| t.active_state.eq_ignore_ascii_case("failed"))
+        .count();
+    let failed = sys_failed + user_failed;
 
     if failed > 0 {
         CockpitSignalView {
@@ -203,9 +228,16 @@ pub fn classify_timers_signal(
                 UiLocale::ZhCn => format!("{failed} 异常"),
                 UiLocale::EnUs => format!("{failed} Failed"),
             },
-            detail_text: match loc {
-                UiLocale::ZhCn => format!("{total_active} 个定时器运行中"),
-                UiLocale::EnUs => format!("{total_active} active timers"),
+            detail_text: if total_active == 0 {
+                match loc {
+                    UiLocale::ZhCn => format!("{sys_failed} 系统 · {user_failed} 用户异常"),
+                    UiLocale::EnUs => format!("{sys_failed} sys · {user_failed} user failed"),
+                }
+            } else {
+                match loc {
+                    UiLocale::ZhCn => format!("{total_active} 个定时器运行中"),
+                    UiLocale::EnUs => format!("{total_active} active timers"),
+                }
             },
             detail_is_raw: false,
         }

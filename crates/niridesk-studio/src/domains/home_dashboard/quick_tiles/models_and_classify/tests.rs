@@ -125,17 +125,17 @@ fn wireless_chip_handles_empty_unreadable_and_single_percentage_boundaries() {
     assert_eq!(mixed_view.pct, 10);
     assert_eq!(mixed_view.badge_kind, BadgeKind::Err);
 
-    for (pct, expected) in [
-        (0_u8, BadgeKind::Err),
-        (10, BadgeKind::Err),
-        (11, BadgeKind::Warn),
-        (25, BadgeKind::Warn),
-        (26, BadgeKind::Ok),
-        (100, BadgeKind::Ok),
-        (u8::MAX, BadgeKind::Ok),
+    for (pct, clamped, expected) in [
+        (0_u8, 0_u8, BadgeKind::Err),
+        (10, 10, BadgeKind::Err),
+        (11, 11, BadgeKind::Warn),
+        (25, 25, BadgeKind::Warn),
+        (26, 26, BadgeKind::Ok),
+        (100, 100, BadgeKind::Ok),
+        (u8::MAX, 100, BadgeKind::Ok),
     ] {
         let v = build_wireless_chip_view(&[mk_wireless("Dev", WirelessDeviceKind::Mouse, Some(pct))], UiLocale::EnUs).unwrap();
-        assert_eq!(v.pct, pct);
+        assert_eq!(v.pct, clamped);
         assert_eq!(v.badge_kind, expected, "pct={pct}");
     }
 }
@@ -160,11 +160,14 @@ fn wireless_chip_handles_blank_unicode_ws_fallback_and_multi_device_summary() {
     assert_eq!(raw_view.localized_label, None);
     assert_eq!(raw_view.badge_kind, BadgeKind::Warn);
 
-    // NOTE: Bidi-only names are non-empty after `str::trim()`, so they pass through `raw_device_name`
-    // and rely on display-boundary `sanitize_display_text` at the GTK layer.
-    let bidi_only: String = ALL_17_BIDI.iter().collect();
+    // Bidi/control-only names fall back cleanly to the localized device-kind label.
+    let bidi_only: String = ALL_17_BIDI.iter().chain(&['\x07', '\u{001B}']).copied().collect();
     let bidi_view = build_wireless_chip_view(&[mk_wireless(&bidi_only, WirelessDeviceKind::Other, Some(80))], UiLocale::EnUs).unwrap();
-    assert_eq!(bidi_view.raw_device_name.as_deref(), Some(bidi_only.as_str()));
+    assert_eq!(bidi_view.raw_device_name, None);
+    assert_eq!(
+        bidi_view.localized_label.as_deref(),
+        Some(crate::domains::performance_gaming::wireless_battery::device_kind_fallback_name(WirelessDeviceKind::Other, UiLocale::EnUs))
+    );
 
     // Multi-device summary ignores unreadable entries and picks global minimum percentage.
     let multi = [
@@ -272,7 +275,15 @@ fn proxy_classifier_covers_all_combinations_ws_and_secret_non_leakage() {
         ),
         (
             SystemProxyConfig { enabled: true, http_proxy: String::new(), https_proxy: String::new(), all_proxy: "  SOCKS4a://proxy:1080".into(), no_proxy: String::new() },
-            BadgeKind::Ok, "SOCKS5 代理", "SOCKS5 Proxy",
+            BadgeKind::Ok, "全局代理", "SOCKS4 Proxy",
+        ),
+        (
+            SystemProxyConfig { enabled: true, http_proxy: secret_http.into(), https_proxy: String::new(), all_proxy: "socks4://127.0.0.1:1080".into(), no_proxy: String::new() },
+            BadgeKind::Ok, "HTTP/HTTPS 与全局", "HTTP & SOCKS4",
+        ),
+        (
+            SystemProxyConfig { enabled: true, http_proxy: String::new(), https_proxy: String::new(), all_proxy: "socksfoo://proxy:1080".into(), no_proxy: String::new() },
+            BadgeKind::Ok, "全局代理", "All Traffic",
         ),
         (
             SystemProxyConfig { enabled: true, http_proxy: String::new(), https_proxy: String::new(), all_proxy: secret_all_http.into(), no_proxy: String::new() },
@@ -323,10 +334,10 @@ fn echo_cancel_and_timer_classifiers_cover_all_branches_and_locales() {
         assert_pure_view(&empty, loc);
     }
 
-    // Configured but non-active/non-failed (note: state match is case-sensitive "active"/"failed")
+    // Configured non-active/non-failed (case-insensitive match, padded whitespace stays idle)
     let idle_sys = [
         mk_timer("a.timer", TimerScope::System, "inactive"),
-        mk_timer("b.timer", TimerScope::System, "ACTIVE"),
+        mk_timer("b.timer", TimerScope::System, " active "),
     ];
     for (loc, expected_badge, expected_detail) in [
         (UiLocale::ZhCn, "均未激活", "已配置 2 个任务"),
@@ -339,14 +350,14 @@ fn echo_cancel_and_timer_classifiers_cover_all_branches_and_locales() {
         assert_pure_view(&idle, loc);
     }
 
-    // Active-only across system and user scopes
+    // Active-only across system and user scopes (case-insensitive)
     for (loc, expected_badge, expected_detail) in [
         (UiLocale::ZhCn, "2 运行中", "1 系统 · 1 用户"),
         (UiLocale::EnUs, "2 Active", "1 sys · 1 user"),
     ] {
         let active = classify_timers_signal(
-            &[mk_timer("s.timer", TimerScope::System, "active")],
-            &[mk_timer("u.timer", TimerScope::User, "active")],
+            &[mk_timer("s.timer", TimerScope::System, "ACTIVE")],
+            &[mk_timer("u.timer", TimerScope::User, "Active")],
             loc,
         );
         assert_eq!(active.badge_kind, BadgeKind::Ok);

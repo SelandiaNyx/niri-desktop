@@ -493,9 +493,7 @@ fn password_capsule_all_states_and_submit_keycap_degenerate_bounds() {
                     prompt: "\u{202E}\x07\u{200B}",
                     text: "",
                 },
-                // NOTE: `capsule_content.rs:191` computes `let is_placeholder = text.is_empty()`
-                // instead of checking `clean_text.is_empty()`, so Bidi/control-only `text` draws
-                // an empty monospace string + caret rather than falling back to the placeholder.
+                // Bidi/control-only visible text sanitizes to empty and renders the placeholder cleanly.
                 GreeterAuthVisualState::TypingVisible {
                     prompt: "OTP",
                     text: "\u{202E}\x07",
@@ -552,6 +550,42 @@ fn password_capsule_all_states_and_submit_keycap_degenerate_bounds() {
     let idle_hit = draw_submit_keycap(&cr, 32.0, 456.0, 59.0, 1.0, &theme, "monospace", false).unwrap();
     assert_eq!(hovered_hit, idle_hit);
     assert!(cr.status().is_ok());
+
+    // Regression: Bidi/control-only visible input must render pixel-identically to empty text
+    // (placeholder branch with no caret).
+    let mut surf_empty = ImageSurface::create(Format::ARgb32, 520, 120).unwrap();
+    let mut surf_bidi = ImageSurface::create(Format::ARgb32, 520, 120).unwrap();
+    for (surface, input) in [
+        (&mut surf_empty, ""),
+        (&mut surf_bidi, "\u{202E}\x07\u{200B}"),
+    ] {
+        let ctx = Context::new(&*surface).unwrap();
+        let hit = draw_password_capsule(
+            &ctx,
+            rect,
+            1.0,
+            &theme,
+            UiLocale::EnUs,
+            GreeterFocus::Password,
+            None,
+            &GreeterAuthVisualState::TypingVisible {
+                prompt: "OTP",
+                text: input,
+            },
+            "sans-serif",
+            "monospace",
+        )
+        .unwrap();
+        assert_ne!(hit, HitRect::default());
+        assert!(ctx.status().is_ok());
+        drop(ctx);
+        surface.flush();
+    }
+    assert_eq!(
+        &*surf_empty.data().unwrap(),
+        &*surf_bidi.data().unwrap(),
+        "Bidi/control-only text must render the placeholder identically to empty text"
+    );
 }
 
 #[test]

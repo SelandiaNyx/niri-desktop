@@ -370,29 +370,18 @@ fn locale_resolution_precedence_and_system_sentinel() {
         UiLocale::ZhCn
     );
 
-    // `app.locale = " SYSTEM "` skips app locale block and falls through to `lang.ui_language`.
-    // NOTE: In `json_config.rs`, `app.locale.as_deref().or(app.ui_language.as_deref())`
-    // short-circuits on `Some("system")` or `Some("invalid")` and never checks `app.ui_language`.
-    fs::write(
-        tmp.path().join("appearance.json"),
-        r#"{"locale":" SYSTEM ","ui_language":"en_US"}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        load_visual_config_from_dir(tmp.path(), None, None, None, None).locale,
-        UiLocale::ZhCn
-    );
-
+    // `app.locale = " SYSTEM "` or invalid falls back to `app.ui_language` before `lang.*`.
+    for bad in [" SYSTEM ", "invalid", ""] {
+        let j = serde_json::json!({"locale": bad, "ui_language": "en_US"}).to_string();
+        fs::write(tmp.path().join("appearance.json"), j).unwrap();
+        assert_eq!(load_visual_config_from_dir(tmp.path(), None, None, None, None).locale, UiLocale::EnUs);
+    }
+    // Both `app.locale` and `app.ui_language` unset/system/invalid fall through to `lang.ui_language`.
+    fs::write(tmp.path().join("appearance.json"), r#"{"locale":"invalid","ui_language":"system"}"#).unwrap();
+    assert_eq!(load_visual_config_from_dir(tmp.path(), None, None, None, None).locale, UiLocale::ZhCn);
     // `lang.ui_language = "system"` falls through to `lang.session_locale`.
-    fs::write(
-        tmp.path().join("language.json"),
-        r#"{"ui_language":"system","session_locale":"en_US"}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        load_visual_config_from_dir(tmp.path(), None, None, None, None).locale,
-        UiLocale::EnUs
-    );
+    fs::write(tmp.path().join("language.json"), r#"{"ui_language":"system","session_locale":"en_US"}"#).unwrap();
+    assert_eq!(load_visual_config_from_dir(tmp.path(), None, None, None, None).locale, UiLocale::EnUs);
 }
 
 #[test]

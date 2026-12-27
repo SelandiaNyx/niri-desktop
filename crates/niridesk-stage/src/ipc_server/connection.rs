@@ -30,6 +30,7 @@ pub(super) struct ClientConn {
     pub(super) subscribed: bool,
     discarding_oversized: bool,
     pending_line_tail: Vec<u8>,
+    read_eof: bool,
 }
 
 impl ClientConn {
@@ -42,6 +43,7 @@ impl ClientConn {
             subscribed: false,
             discarding_oversized: false,
             pending_line_tail: Vec::new(),
+            read_eof: false,
         }
     }
 
@@ -104,6 +106,10 @@ impl ClientConn {
             }
         }
 
+        if self.read_eof {
+            return decoded_this_tick == 0 && self.write_buf.is_empty();
+        }
+
         let mut buf = [0u8; 4096];
         while decoded_this_tick < MAX_REQUESTS_PER_CLIENT_TICK
             && bytes_read_this_tick < MAX_READ_BYTES_PER_CLIENT_TICK
@@ -111,7 +117,14 @@ impl ClientConn {
             let remaining = MAX_READ_BYTES_PER_CLIENT_TICK - bytes_read_this_tick;
             let want = buf.len().min(remaining);
             match self.stream.read(&mut buf[..want]) {
-                Ok(0) => return true,
+                Ok(0) => {
+                    self.read_eof = true;
+                    if decoded_this_tick > 0 || !self.write_buf.is_empty() {
+                        // Keep half-closed client alive until decoded requests' responses flush.
+                        break;
+                    }
+                    return true;
+                }
                 Ok(n) => {
                     bytes_read_this_tick += n;
                     if self.consume_chunk(&buf[..n], out, &mut decoded_this_tick) {

@@ -306,11 +306,329 @@ fn build_ui_icon_specs_emits_strictly_unique_slots_when_all_optional_indicators_
 
 #[test]
 fn env_flag_enabled_parses_disable_stage_overlay_toggles_cleanly() {
-    for truthy in ["1", " 1 ", "\t1\n", "true", "True", " TRUE "] {
+    for truthy in [
+        "1",
+        " 1 ",
+        "\t1\n",
+        "1\r\n",
+        "\u{00A0}1\u{00A0}",
+        "true",
+        "True",
+        "tRuE",
+        " TRUE ",
+    ] {
         assert!(env_flag_enabled(Some(truthy)), "expected true for {truthy:?}");
     }
-    for falsy in ["0", "false", "FALSE", "yes", "on", "2", "", "   "] {
+    for falsy in [
+        "0", "false", "FALSE", "yes", "on", "2", "11", "truee", "enabled", "", "   ",
+    ] {
         assert!(!env_flag_enabled(Some(falsy)), "expected false for {falsy:?}");
     }
     assert!(!env_flag_enabled(None));
+}
+
+const ALL_17_BIDI_CHARS: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+const ALL_18_NON_ASCII_WHITESPACE: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+fn all_65_control_chars() -> Vec<char> {
+    (0x00u32..=0x1Fu32)
+        .chain(0x7Fu32..=0x9Fu32)
+        .filter_map(char::from_u32)
+        .collect()
+}
+
+fn sample_desktop_app(
+    desktop_id: &str,
+    wm_class: Option<&str>,
+    exec_bin: &str,
+) -> niridesk_sys::DesktopAppEntry {
+    niridesk_sys::DesktopAppEntry {
+        desktop_id: desktop_id.to_string(),
+        desktop_path: std::path::PathBuf::from(format!("/applications/{desktop_id}")),
+        name_en: desktop_id.to_string(),
+        name_zh: None,
+        generic_name: None,
+        comment_en: None,
+        comment_zh: None,
+        icon: None,
+        exec_raw: exec_bin.to_string(),
+        exec_argv: vec![exec_bin.to_string()],
+        working_dir: None,
+        terminal: false,
+        categories: Vec::new(),
+        keywords: Vec::new(),
+        startup_wm_class: wm_class.map(str::to_string),
+        prefers_dgpu: false,
+    }
+}
+
+#[test]
+fn tray_icon_hash_handles_attention_fallback_trimming_and_passive_status() {
+    let mut item = sample_sni_item("notify", "bell", None);
+    let h_active = compute_tray_icon_hash(&item);
+
+    item.status = SniItemStatus::Passive;
+    let h_passive = compute_tray_icon_hash(&item);
+    assert_ne!(h_active, h_passive);
+    assert_ne!(h_passive, 0);
+
+    item.status = SniItemStatus::NeedsAttention;
+    item.attention_icon_name = None;
+    let h_attn_none = compute_tray_icon_hash(&item);
+    assert_ne!(h_active, h_attn_none);
+    assert_ne!(h_passive, h_attn_none);
+
+    // Empty attention icon falls back to `icon_name`, matching `None`.
+    item.attention_icon_name = Some(String::new());
+    assert_eq!(compute_tray_icon_hash(&item), h_attn_none);
+
+    // Surrounding whitespace on icon name / attention icon is trimmed identically.
+    item.icon_name = "  bell \t ".to_string();
+    assert_eq!(compute_tray_icon_hash(&item), h_attn_none);
+    item.attention_icon_name = Some("  alert-icon  ".to_string());
+    let h_attn_trimmed = compute_tray_icon_hash(&item);
+    item.attention_icon_name = Some("alert-icon".to_string());
+    assert_eq!(compute_tray_icon_hash(&item), h_attn_trimmed);
+    assert_ne!(h_attn_trimmed, h_attn_none);
+}
+
+#[test]
+fn extract_telemetry_metrics_guards_non_finite_temp_and_net_boundaries() {
+    let base_snap = |cpu_pct: f32, cpu_temp: Option<f32>, mem_pct: f32, rx: u64, tx: u64| {
+        SystemTelemetrySnapshot {
+            cpu: CpuTelemetry {
+                usage_percent: cpu_pct,
+                per_core_percent: vec![cpu_pct],
+                cur_freq_mhz: 2400,
+                min_freq_mhz: 800,
+                max_freq_mhz: 4800,
+                scaling_driver: "amd-pstate".into(),
+                scaling_governor: "powersave".into(),
+                epp: None,
+                available_epp: Vec::new(),
+                package_temp_c: cpu_temp,
+            },
+            memory: MemoryTelemetry {
+                total_bytes: 16 * 1024 * 1024 * 1024,
+                available_bytes: 8 * 1024 * 1024 * 1024,
+                used_bytes: 8 * 1024 * 1024 * 1024,
+                usage_percent: mem_pct,
+                swap_total_bytes: 0,
+                swap_free_bytes: 0,
+                swap_used_bytes: 0,
+                swap_usage_percent: 0.0,
+            },
+            disks: Vec::new(),
+            nvme_temps: Vec::new(),
+            gpus: Vec::new(),
+            network: NetworkTelemetry {
+                interface: Some("eth0".into()),
+                ipv4: None,
+                rx_bytes_per_sec: rx,
+                tx_bytes_per_sec: tx,
+            },
+        }
+    };
+
+    // NaN / +/-inf / out-of-range percentages & temperatures degrade safely without panics.
+    let m_nan = extract_telemetry_metrics(Some(&base_snap(f32::NAN, Some(f32::NAN), f32::INFINITY, 0, 0)));
+    assert_eq!(m_nan.cpu_pct, 0);
+    assert_eq!(m_nan.cpu_temp_c, None);
+    assert_eq!(m_nan.mem_pct, 0);
+    assert_eq!(m_nan.net_pct, 0);
+
+    let m_inf = extract_telemetry_metrics(Some(&base_snap(
+        f32::NEG_INFINITY,
+        Some(f32::INFINITY),
+        142.7,
+        1,
+        0,
+    )));
+    assert_eq!(m_inf.cpu_pct, 0);
+    assert_eq!(m_inf.cpu_temp_c, None);
+    assert_eq!(m_inf.mem_pct, 100);
+    assert_eq!(m_inf.net_pct, 8);
+
+    // Exact temperature bounds: (-40.0, 150.0) open interval.
+    assert_eq!(extract_telemetry_metrics(Some(&base_snap(0.0, Some(-40.0), 0.0, 0, 0))).cpu_temp_c, None);
+    assert_eq!(extract_telemetry_metrics(Some(&base_snap(0.0, Some(-39.6), 0.0, 0, 0))).cpu_temp_c, Some(-40));
+    assert_eq!(extract_telemetry_metrics(Some(&base_snap(0.0, Some(149.4), 0.0, 0, 0))).cpu_temp_c, Some(149));
+    assert_eq!(extract_telemetry_metrics(Some(&base_snap(0.0, Some(150.0), 0.0, 0, 0))).cpu_temp_c, None);
+
+    // u64::MAX network rate saturates cleanly at 100%.
+    let m_max = extract_telemetry_metrics(Some(&base_snap(
+        10.0,
+        Some(45.0),
+        50.0,
+        u64::MAX,
+        NET_ACTIVE_BPS + 1,
+    )));
+    assert_eq!(m_max.net_pct, 100);
+    assert!(m_max.net_rx_active);
+    assert!(m_max.net_tx_active);
+}
+
+#[test]
+fn bilinear_rgba8_resize_covers_extreme_aspect_overflow_and_1x1_dst() {
+    // Empty source slice & multiplication overflow cases return None.
+    assert!(resize_rgba8_bilinear(&[], 1, 1, 2, 2).is_none());
+    assert!(resize_rgba8_bilinear(&[0_u8; 16], u32::MAX, 2, 4, 4).is_none());
+    assert!(resize_rgba8_bilinear(&[0_u8; 16], 2, u32::MAX, 4, 4).is_none());
+    assert!(resize_rgba8_bilinear(&[0_u8; 16], u32::MAX / 2 + 1, 2, 4, 4).is_none());
+
+    // 2x2 -> 1x1 averages the four pixels cleanly.
+    let quad = [
+        0, 100, 200, 255,
+        100, 100, 200, 255,
+        200, 100, 200, 255,
+        100, 100, 200, 255,
+    ];
+    let one = resize_rgba8_bilinear(&quad, 2, 2, 1, 1).expect("1x1 dst ok");
+    assert_eq!(one, vec![100, 100, 200, 255]);
+
+    // Extreme 16x1 strip into 4x4 clamps fit_h >= 1 and produces a centered horizontal band.
+    let strip = vec![255_u8; 16 * 4];
+    let out = resize_rgba8_bilinear(&strip, 16, 1, 4, 4).expect("strip resize ok");
+    assert_eq!(out.len(), 4 * 4 * 4);
+    assert_eq!(&out[0..4], &[0, 0, 0, 0]);
+    let mid_row = (4 + 1) * 4;
+    assert_eq!(out[mid_row + 3], 255);
+}
+
+#[test]
+fn build_stage_rail_state_clamps_bounds_truncates_capsules_and_sanitizes_unicode() {
+    let store = StateStore::open_in_memory().expect("in-memory store");
+    let mut model = ShellModel::new(true, store, UserDesktopState::default());
+    let controls = all_65_control_chars();
+    assert_eq!(controls.len(), 65);
+
+    model.snapshot.audio_volume_percent = 250;
+    model.snapshot.unread_notifications = 50_000;
+    model.snapshot.brightness_percent = 120;
+    model.brightness_available = true;
+    model.wireless_batteries.devices = vec![
+        WirelessBatteryDevice {
+            id: "no-pct".to_string(),
+            name: "No Pct".to_string(),
+            kind: WirelessDeviceKind::Mouse,
+            source: WirelessBatterySource::UPower,
+            percent: None,
+            charging_state: WirelessChargingState::Discharging,
+            needs_udev_permission: false,
+            dev_path: None,
+            vid_pid: None,
+            mac_address: None,
+        },
+        WirelessBatteryDevice {
+            id: "over".to_string(),
+            name: "Over".to_string(),
+            kind: WirelessDeviceKind::Mouse,
+            source: WirelessBatterySource::UPower,
+            percent: Some(135),
+            charging_state: WirelessChargingState::Charging,
+            needs_udev_permission: false,
+            dev_path: None,
+            vid_pid: None,
+            mac_address: None,
+        },
+    ];
+
+    let mut hostile = String::from("a");
+    for ch in ALL_17_BIDI_CHARS {
+        hostile.push(ch);
+    }
+    for ch in &controls {
+        if !ch.is_whitespace() {
+            hostile.push(*ch);
+        }
+    }
+    for ws in ALL_18_NON_ASCII_WHITESPACE {
+        hostile.push(ws);
+    }
+    hostile.push('b');
+
+    let mut dirty_item = sample_sni_item("dirty", "tray-icon", None);
+    dirty_item.title = hostile.clone();
+    model.tray_items = vec![
+        dirty_item,
+        sample_sni_item("dirty-text", "", Some(&hostile)),
+    ];
+    let max_caps = niridesk_ipc::stage::MAX_STAGE_RAIL_CAPSULES;
+    model.evaluated_rail_capsules = (0..max_caps + 4)
+        .map(|i| niridesk_sys::EvaluatedRailCapsule {
+            id: format!("cap-{i}\u{202E}\x07"),
+            label: format!("lbl-{i}"),
+            text: format!("{hostile} {i}"),
+            active: i % 2 == 0,
+            warn: i == 0,
+            tooltip: String::new(),
+        })
+        .collect();
+
+    let state = build_stage_rail_state(&model);
+    assert_eq!(state.volume_pct, 150);
+    assert_eq!(state.unread_notifications, 999);
+    assert_eq!(state.brightness_pct, Some(100));
+    assert_eq!(state.wireless_battery_pct, Some(100));
+    assert_eq!(state.custom_capsules.len(), max_caps);
+    for cap in &state.custom_capsules {
+        assert!(!cap.id.chars().any(|c| c.is_control() || ALL_17_BIDI_CHARS.contains(&c)));
+        assert!(!cap.text.chars().any(|c| c.is_control() || ALL_17_BIDI_CHARS.contains(&c)));
+    }
+    assert_eq!(state.tray_items[0].label, "a b");
+    // NOTE: `is_text_only_tray_item` checks `label.trim().chars().count() <= 3` before stripping
+    // Bidi/control chars, so a visually 3-char `"a b"` padded with invisible chars falls back to
+    // `title` (`"dirty-text Title"`) instead of projecting the sanitized inline label.
+    assert_eq!(state.tray_items[1].label, "dirty-text Title");
+
+    model.brightness_available = false;
+    let state_no_br = build_stage_rail_state(&model);
+    assert_eq!(state_no_br.brightness_pct, None);
+
+    for (mode, slug) in [
+        (niridesk_ipc::PerfMode::Eco, "power_saver"),
+        (niridesk_ipc::PerfMode::Balanced, "balanced"),
+        (niridesk_ipc::PerfMode::Performance, "performance"),
+        (niridesk_ipc::PerfMode::Gaming, "gaming"),
+    ] {
+        model.snapshot.perf_mode = mode;
+        assert_eq!(build_stage_rail_state(&model).perf_mode, slug);
+    }
+}
+
+#[test]
+fn match_desktop_app_for_stage_enforces_priority_and_empty_guards() {
+    let apps = vec![
+        sample_desktop_app("exec-fallback.desktop", None, "/usr/bin/firefox"),
+        sample_desktop_app("wm-match.desktop", Some("org.mozilla.firefox"), "/usr/bin/custom"),
+        sample_desktop_app("firefox.desktop", None, "/usr/bin/other"),
+        sample_desktop_app("org.mozilla.firefox.desktop", None, "/usr/bin/exact"),
+    ];
+
+    assert!(match_desktop_app_for_stage("", &apps).is_none());
+    assert!(match_desktop_app_for_stage("   \t\n  ", &apps).is_none());
+    assert!(match_desktop_app_for_stage("nonexistent.app", &apps).is_none());
+
+    // Exact desktop stem / StartupWMClass beats last-segment and exec basename matches.
+    let exact = match_desktop_app_for_stage("  ORG.MOZILLA.FIREFOX  ", &apps).expect("match");
+    assert_eq!(exact.desktop_id, "wm-match.desktop");
+
+    // Without exact/WMClass match, falls back to last-segment or exec basename.
+    let fallback_apps = vec![
+        sample_desktop_app("runner.desktop", None, "/usr/bin/kitty"),
+        sample_desktop_app("firefox.desktop", None, "/usr/bin/other"),
+    ];
+    let seg = match_desktop_app_for_stage("org.mozilla.firefox", &fallback_apps).expect("seg");
+    assert_eq!(seg.desktop_id, "firefox.desktop");
+    let bin = match_desktop_app_for_stage("dev.term.kitty", &fallback_apps).expect("bin");
+    assert_eq!(bin.desktop_id, "runner.desktop");
 }

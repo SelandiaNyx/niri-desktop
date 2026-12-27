@@ -19,9 +19,43 @@ const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{FEFF}',
 ];
 
+/// All 18 non-ASCII, non-control Unicode `White_Space` code points (excluding ASCII `' '`
+/// and the 6 control whitespace code points `\t`, `\n`, `\x0B`, `\x0C`, `\r`, `\u{0085}`).
+const NON_CONTROL_UNICODE_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+const CONTROL_WHITESPACE_6: [char; 6] = ['\t', '\n', '\x0B', '\x0C', '\r', '\u{0085}'];
+
+const fn char_table_is_strictly_sorted(table: &[char]) -> bool {
+    let mut i = 1;
+    while i < table.len() {
+        if table[i] as u32 <= table[i - 1] as u32 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn c0_del_c1_controls() -> Vec<char> {
+    (0x00_u8..=0x1F)
+        .chain(std::iter::once(0x7F_u8))
+        .chain(0x80_u8..=0x9F)
+        .map(char::from)
+        .collect()
+}
+
 #[test]
 fn display_limit_constants_are_positive_and_ordered() {
     const {
+        assert!(ALL_17_BIDI_CHARS.len() == 17);
+        assert!(NON_CONTROL_UNICODE_WS_18.len() == 18);
+        assert!(CONTROL_WHITESPACE_6.len() == 6);
+        assert!(char_table_is_strictly_sorted(&ALL_17_BIDI_CHARS));
+        assert!(char_table_is_strictly_sorted(&NON_CONTROL_UNICODE_WS_18));
         assert!(MAX_ORPHAN_PREVIEW_ITEMS > 0);
         assert!(MAX_ORPHAN_NAME_DISPLAY_CHARS >= 32);
         assert!(MAX_PENDING_UPDATE_ITEMS > 0);
@@ -29,6 +63,19 @@ fn display_limit_constants_are_positive_and_ordered() {
         assert!(MAX_AUR_HELPER_DISPLAY_CHARS >= 16);
         assert!(MAX_TOOL_PKG_DISPLAY_CHARS >= 32);
     }
+    assert_eq!(c0_del_c1_controls().len(), 65);
+    assert!(
+        NON_CONTROL_UNICODE_WS_18
+            .iter()
+            .copied()
+            .all(|c| c.is_whitespace() && !c.is_control())
+    );
+    assert!(
+        CONTROL_WHITESPACE_6
+            .iter()
+            .copied()
+            .all(|c| c.is_whitespace() && c.is_control())
+    );
 }
 
 #[test]
@@ -309,4 +356,150 @@ fn format_pending_updates_text_covers_empty_bounds_injection_and_max_constants()
     assert_eq!(out_lines[0], "pkg-1 1.0-1 -> 1.1-1");
     assert_eq!(out_lines[MAX_PENDING_UPDATE_ITEMS - 1], "pkg-60 1.0-1 -> 1.1-1");
     assert_eq!(out_lines[MAX_PENDING_UPDATE_ITEMS], "... (+3)");
+}
+
+#[test]
+fn sanitize_display_text_exhaustive_65_controls_and_18_non_control_unicode_ws() {
+    // Every non-control Unicode whitespace char (18 non-ASCII + ASCII space) collapses to ' '
+    // between tokens and trims to "" when standalone.
+    for ch in std::iter::once(' ').chain(NON_CONTROL_UNICODE_WS_18) {
+        let between = format!("pkg{ch}ver");
+        assert_eq!(sanitize_display_text(&between, 32), "pkg ver", "ws {ch:?}");
+        assert_eq!(
+            sanitize_display_text(&format!("{ch}{ch}"), 32),
+            "",
+            "ws-only {ch:?}"
+        );
+    }
+
+    // All 65 C0/DEL/C1 controls: 6 whitespace-controls collapse to ' '; remaining 59 strip cleanly.
+    for ch in c0_del_c1_controls() {
+        let between = format!("left{ch}right");
+        let expected = if ch.is_whitespace() {
+            "left right"
+        } else {
+            "leftright"
+        };
+        assert_eq!(
+            sanitize_display_text(&between, 32),
+            expected,
+            "ctrl {ch:?}"
+        );
+        assert_eq!(
+            sanitize_display_text(&ch.to_string(), 32),
+            "",
+            "ctrl-only {ch:?}"
+        );
+    }
+
+    // Bidi between spaces still yields a single collapsed space between tokens.
+    assert_eq!(sanitize_display_text("a \u{202E} b", 32), "a b");
+    // Mixed consecutive whitespace across all categories collapses to one ASCII space.
+    assert_eq!(
+        sanitize_display_text("a \t\r\n\u{00A0}\u{2005}\u{202F}\u{3000} b", 32),
+        "a b"
+    );
+}
+
+#[test]
+fn sanitize_aur_helper_display_covers_all_17_bidi_18_ws_trim_before_cap_and_emoji() {
+    for ch in ALL_17_BIDI_CHARS {
+        assert_eq!(sanitize_aur_helper_display(Some(&ch.to_string())), None);
+        assert_eq!(
+            sanitize_aur_helper_display(Some(&format!("paru{ch}bin"))),
+            Some("parubin".to_string())
+        );
+    }
+    for ch in NON_CONTROL_UNICODE_WS_18 {
+        assert_eq!(sanitize_aur_helper_display(Some(&ch.to_string())), None);
+    }
+
+    // Leading/trailing whitespace is trimmed before enforcing MAX_AUR_HELPER_DISPLAY_CHARS.
+    let padded_exact = format!("  {}  \r\n", "p".repeat(MAX_AUR_HELPER_DISPLAY_CHARS));
+    assert_eq!(
+        sanitize_aur_helper_display(Some(&padded_exact)),
+        Some("p".repeat(MAX_AUR_HELPER_DISPLAY_CHARS))
+    );
+
+    // 4-byte emoji at exact cap and cap + 1.
+    let emoji_exact = "🦀".repeat(MAX_AUR_HELPER_DISPLAY_CHARS);
+    assert_eq!(
+        sanitize_aur_helper_display(Some(&emoji_exact)),
+        Some(emoji_exact)
+    );
+    let emoji_over = "🦀".repeat(MAX_AUR_HELPER_DISPLAY_CHARS + 1);
+    let emoji_out = sanitize_aur_helper_display(Some(&emoji_over)).unwrap_or_default();
+    assert_eq!(emoji_out.chars().count(), MAX_AUR_HELPER_DISPLAY_CHARS);
+    assert!(emoji_out.ends_with('…'));
+
+    // 2-byte Latin accented at cap + 1.
+    let latin_over = "é".repeat(MAX_AUR_HELPER_DISPLAY_CHARS + 1);
+    let latin_out = sanitize_aur_helper_display(Some(&latin_over)).unwrap_or_default();
+    assert_eq!(latin_out.chars().count(), MAX_AUR_HELPER_DISPLAY_CHARS);
+    assert!(latin_out.ends_with('…'));
+}
+
+#[test]
+fn refresh_guard_idle_finish_drop_clone_and_monotonic_generation() {
+    let g = RefreshGuardState::new();
+    // Calling finish_check while idle returns false regardless of generation passed.
+    assert!(!g.finish_check(0));
+    assert!(!g.finish_check(1));
+    assert!(!g.finish_check(u64::MAX));
+
+    // External bumps while idle advance monotonically without marking guard busy.
+    assert_eq!(g.bump_gen(), 1);
+    assert_eq!(g.bump_gen(), 2);
+    assert_eq!(g.try_begin_check(), Some(3));
+
+    // Dropping a clone does not unlock or reset the shared state.
+    {
+        let temp = g.clone();
+        assert_eq!(temp.try_begin_check(), None);
+        assert_eq!(temp.bump_gen(), 4);
+    }
+    assert_eq!(g.try_begin_check(), None);
+    // Stale generation 3 releases lock and returns false.
+    assert!(!g.finish_check(3));
+    assert_eq!(g.try_begin_check(), Some(5));
+    assert!(g.finish_check(5));
+}
+
+#[test]
+fn formatters_handle_all_blank_extreme_caps_single_char_and_65_controls() {
+    let all_blank = vec![" \x07 ".to_string(), "\u{200B}\u{3000}".to_string()];
+    assert_eq!(format_orphan_preview(&all_blank, 10, 32), "");
+    assert_eq!(format_pending_updates_text(&all_blank, 10, 32), "");
+
+    let pair = vec!["alpha".to_string(), "beta".to_string()];
+    assert_eq!(format_orphan_preview(&pair, 2, 1), "…, …");
+    assert_eq!(format_pending_updates_text(&pair, 2, 1), "…\n…");
+    assert_eq!(format_orphan_preview(&pair, usize::MAX, usize::MAX), "alpha, beta");
+    assert_eq!(
+        format_pending_updates_text(&pair, usize::MAX, usize::MAX),
+        "alpha\nbeta"
+    );
+
+    let single = vec!["only-pkg".to_string()];
+    assert_eq!(format_orphan_preview(&single, 1, 32), "only-pkg");
+    assert_eq!(format_orphan_preview(&single, 0, 32), "(+1)");
+    assert_eq!(format_pending_updates_text(&single, 1, 32), "only-pkg");
+    assert_eq!(format_pending_updates_text(&single, 0, 32), "... (+1)");
+
+    // All 65 C0/DEL/C1 controls + 17 Bidi embedded in one update entry cannot forge extra lines.
+    let mut hostile_line = String::from("pkg");
+    for ch in c0_del_c1_controls() {
+        hostile_line.push(ch);
+    }
+    for ch in ALL_17_BIDI_CHARS {
+        hostile_line.push(ch);
+    }
+    hostile_line.push_str("1.0");
+    let rendered = format_pending_updates_text(&[hostile_line], 5, 64);
+    assert_eq!(rendered.lines().count(), 1);
+    assert!(!rendered.contains('\r'));
+    assert!(!rendered.contains('\x1b'));
+    for ch in ALL_17_BIDI_CHARS {
+        assert!(!rendered.contains(ch), "leaked bidi {ch:?}");
+    }
 }

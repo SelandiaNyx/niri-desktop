@@ -324,6 +324,10 @@ fn safe_color_sanitizers_reject_malformed_injection_bidi_and_controls() {
 
     assert_eq!(safe_rgba_css("rgba(0, 0, 0, 0)", fb_rgba), "rgba(0, 0, 0, 0)");
     assert_eq!(
+        safe_rgba_css("rgba(12.5, 20, 30, 0.5)", fb_rgba),
+        "rgba(12.5, 20, 30, 0.5)"
+    );
+    assert_eq!(
         safe_rgba_css("rgba(255, 255, 255, 1.000)", fb_rgba),
         "rgba(255, 255, 255, 1.000)"
     );
@@ -339,16 +343,17 @@ fn safe_color_sanitizers_reject_malformed_injection_bidi_and_controls() {
         "rgba(1e2, 20, 30, 0.5)",
         "rgba(10, 20, 30, 0.5)/*x*/",
         "rgba(10, 20, 30, 0.5);color:red",
+        "rgba(256, 0, 0, 0.5)",
+        "rgba(0, 256, 0, 0.5)",
+        "rgba(0, 0, 256, 0.5)",
+        "rgba(255.1, 0, 0, 0.5)",
+        "rgba(999, 999, 999, 99.0)",
+        "rgba(10, 20, 30, 1.01)",
+        "rgba(10, 20, 30, 1.00000001)",
         "url(http://evil)",
     ] {
         assert_eq!(safe_rgba_css(bad, fb_rgba), fb_rgba, "rgba accepted {bad:?}");
     }
-    // NOTE (prod observation, css.rs:80-95): `safe_rgba_css` validates syntax & finiteness,
-    // not semantic ranges (`0..=255` for RGB or `0..=1` for alpha).
-    assert_eq!(
-        safe_rgba_css("rgba(999, 999, 999, 99.0)", fb_rgba),
-        "rgba(999, 999, 999, 99.0)"
-    );
 }
 
 #[test]
@@ -467,14 +472,38 @@ fn locale_priority_and_unicode_whitespace_bidi_control_handling() {
         assert_eq!(resolve_locale(&LanguageJson::default(), &app), UiLocale::ZhCn);
     }
 
-    // NOTE (prod observation, loader.rs:214): `trim()` does not strip Bidi/format chars,
-    // so leading U+200B prevents prefix match on `"zh"` / `"en"`.
-    let app_bidi = AppearanceJson {
-        locale: Some("\u{200B}zh_CN".into()),
+    // All 17 Bidi/invisible format chars are stripped before locale prefix matching.
+    for ch in BIDI_17 {
+        let app_zh = AppearanceJson {
+            locale: Some(format!("{ch}z{ch}h_CN")),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_locale(&LanguageJson::default(), &app_zh),
+            UiLocale::ZhCn,
+            "failed to strip Bidi U+{:04X} for zh",
+            ch as u32
+        );
+        let app_en = AppearanceJson {
+            locale: Some(format!("{ch}en_US")),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_locale(&LanguageJson::default(), &app_en),
+            UiLocale::EnUs,
+            "failed to strip Bidi U+{:04X} for en",
+            ch as u32
+        );
+    }
+    let app_bidi_system = AppearanceJson {
+        locale: Some("\u{200B}  system  \u{FEFF}".into()),
+        ui_language: Some("zh_CN".into()),
         ..Default::default()
     };
-    let fallback_expected = resolve_locale(&LanguageJson::default(), &AppearanceJson::default());
-    assert_eq!(resolve_locale(&LanguageJson::default(), &app_bidi), fallback_expected);
+    assert_eq!(
+        resolve_locale(&LanguageJson::default(), &app_bidi_system),
+        UiLocale::ZhCn
+    );
 
     assert!(CaptureTheme {
         theme: default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false),

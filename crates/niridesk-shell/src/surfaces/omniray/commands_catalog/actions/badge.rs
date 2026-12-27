@@ -67,10 +67,10 @@ impl OsActionEntry {
             } else {
                 tr(locale, "未打开", "Closed")
             }),
-            OsActionKind::CastStopAll => Some(if model.niri.casts.is_empty() {
-                tr(locale, "无投屏", "Idle")
-            } else {
+            OsActionKind::CastStopAll => Some(if model.niri.casts.values().any(|c| c.is_active) {
                 tr(locale, "投屏中", "Active")
+            } else {
+                tr(locale, "无投屏", "Idle")
             }),
             OsActionKind::FocusMode
             | OsActionKind::GamingMode

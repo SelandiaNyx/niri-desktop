@@ -46,7 +46,7 @@ pub(super) fn sanitize_theme_err_token(raw: &str) -> String {
         if is_bidi_or_invisible_format(ch) {
             continue;
         }
-        if matches!(ch, '\r' | '\n' | '\t') || (!ch.is_control() && ch.is_whitespace()) {
+        if ch.is_whitespace() {
             pending_space |= !out.is_empty();
             continue;
         }

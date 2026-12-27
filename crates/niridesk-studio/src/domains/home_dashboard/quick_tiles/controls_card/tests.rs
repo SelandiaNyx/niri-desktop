@@ -27,6 +27,22 @@ const ALL_BIDI_AND_INVISIBLE_CHARS: [char; 17] = [
     '\u{FEFF}',
 ];
 
+/// All 18 non-ASCII, non-control Unicode `White_Space` scalar values (`char::is_whitespace()`
+/// excluding ASCII `' '` and the 6 control whitespace chars `\t`, `\n`, `\x0B`, `\x0C`, `\r`,
+/// `\u{0085}`).
+const ALL_NON_CONTROL_UNICODE_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+fn all_c0_c1_controls() -> impl Iterator<Item = char> {
+    (0x00_u32..=0x1F)
+        .chain(std::iter::once(0x7F))
+        .chain(0x80_u32..=0x9F)
+        .filter_map(char::from_u32)
+}
+
 const LOCALE_ERROR_CASES: [LocaleErrorCase; 2] = [
     (
         UiLocale::ZhCn,
@@ -90,23 +106,43 @@ fn sanitize_display_text_handles_empty_and_tiny_max_chars() {
     assert_eq!(sanitize_display_text("ab c", 2), "a…");
     assert_eq!(sanitize_display_text("你好世界", 2), "你…");
 
-    // usize::MAX must not overflow capacity calculation (`saturating_mul(4)`).
-    assert_eq!(sanitize_display_text("hello", usize::MAX), "hello");
+    // usize::MAX and just-past-overflow thresholds must not panic in capacity calculation
+    // (`max_chars.saturating_mul(4)`).
+    for huge in [usize::MAX / 4 + 1, usize::MAX - 1, usize::MAX] {
+        assert_eq!(sanitize_display_text("hello", huge), "hello");
+        assert_eq!(sanitize_display_text("", huge), "");
+    }
 }
 
 #[test]
 fn sanitize_display_text_handles_unicode_whitespace_and_control_whitespace_contract() {
-    // Non-control Unicode whitespace (including NBSP, en/em/ideographic spaces, and line/para sep)
-    // collapses to a single ASCII space.
-    for ws in [
-        '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2002}', '\u{2003}', '\u{2009}', '\u{200A}',
-        '\u{2028}', '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
-    ] {
+    // Verify the constant truly covers every non-ASCII, non-control `char::is_whitespace()`.
+    assert_eq!(ALL_NON_CONTROL_UNICODE_WS.len(), 18);
+    for ws in ALL_NON_CONTROL_UNICODE_WS {
+        assert!(ws.is_whitespace() && !ws.is_control());
         let s = format!("{ws}left{ws}{ws}right{ws}");
         assert_eq!(
             sanitize_display_text(&s, 64),
             "left right",
             "unexpected collapse for U+{:04X}",
+            u32::from(ws)
+        );
+        // Standalone Unicode whitespace collapses and trims to empty.
+        assert_eq!(
+            sanitize_display_text(&ws.to_string(), 64),
+            "",
+            "standalone U+{:04X} should trim to empty",
+            u32::from(ws)
+        );
+    }
+
+    // \t, \n, \r are explicitly collapsed to single ASCII spaces before `is_control()`.
+    for ws in ['\t', '\n', '\r'] {
+        let s = format!("{ws}left{ws}{ws}right{ws}");
+        assert_eq!(
+            sanitize_display_text(&s, 64),
+            "left right",
+            "expected collapse for control ws U+{:04X}",
             u32::from(ws)
         );
     }
@@ -117,20 +153,25 @@ fn sanitize_display_text_handles_unicode_whitespace_and_control_whitespace_contr
     assert_eq!(sanitize_display_text("a\u{000C}b", 64), "ab");
     assert_eq!(sanitize_display_text("a\u{0085}b", 64), "ab");
 
-    // All remaining C0, DEL, and C1 control bytes are dropped.
-    for code in (0x00_u32..=0x1F)
-        .chain(std::iter::once(0x7F))
-        .chain(0x80_u32..=0x9F)
-    {
+    // Exhaustively check all 65 C0 (0x00..=0x1F), DEL (0x7F), and C1 (0x80..=0x9F) controls.
+    let controls: Vec<char> = all_c0_c1_controls().collect();
+    assert_eq!(controls.len(), 65);
+    for ch in controls {
+        let code = u32::from(ch);
         if matches!(code, 0x09 | 0x0A | 0x0D) {
             continue;
         }
-        let ch = char::from_u32(code).expect("valid scalar");
         let s = format!("X{ch}Y");
         assert_eq!(
             sanitize_display_text(&s, 64),
             "XY",
             "control U+{code:04X} was not stripped"
+        );
+        // A dropped control between spaces must not introduce a double space.
+        assert_eq!(
+            sanitize_display_text(&format!("X {ch} Y"), 64),
+            "X Y",
+            "control U+{code:04X} broke space deduplication"
         );
     }
 }
@@ -186,12 +227,28 @@ fn sanitize_display_text_counts_unicode_scalars_and_trims_space_before_ellipsis(
     let spaced = format!("{} tail", "a".repeat(WIRELESS_NAME_MAX_CHARS - 2));
     let trunc_spaced = sanitize_display_text(&spaced, WIRELESS_NAME_MAX_CHARS);
     assert_eq!(trunc_spaced, format!("{}…", "a".repeat(WIRELESS_NAME_MAX_CHARS - 2)));
+
+    // Truncation counts Unicode scalar values, not grapheme clusters; combining acute splits cleanly.
+    // NOTE: `sanitize_display_text` operates on `char` scalars, so NFD `"e\u{0301}x"` at limit 2
+    // splits the base letter from its combining mark (`"e…"`).
+    assert_eq!(sanitize_display_text("e\u{0301}x", 2), "e…");
+    assert_eq!(sanitize_display_text("e\u{0301}x", 3), "e\u{0301}x");
+
+    // Trailing C0/C1/Bidi noise after a word and spaces must not prevent trimming.
+    assert_eq!(sanitize_display_text("wifi   \x00\x07\u{202E}\u{0085}", 64), "wifi");
+    // Mixed `\r\n`, NEL, `\t`, and non-control Unicode WS collapse into a single space.
+    assert_eq!(sanitize_display_text("a\r\n\u{0085}\t\u{2007}\u{3000}b", 64), "a b");
 }
 
 #[test]
 fn sanitize_display_text_preserves_literal_escapes_and_is_idempotent() {
     let literal = r"C:\n\r\t\0 'quoted' & 100% $PATH Café Привет ひらがな";
     assert_eq!(sanitize_display_text(literal, 120), literal);
+
+    let all_bidi: String = ALL_BIDI_AND_INVISIBLE_CHARS.into_iter().collect();
+    let all_ctrl: String = all_c0_c1_controls().collect();
+    let all_ws: String = ALL_NON_CONTROL_UNICODE_WS.into_iter().collect();
+    let combined_hostile = format!("{all_ws}A{all_bidi}B{all_ctrl}C{all_ws}");
 
     let corpus = [
         "",
@@ -200,7 +257,12 @@ fn sanitize_display_text_preserves_literal_escapes_and_is_idempotent() {
         "Home\u{202E}WiFi\t\n5G\u{00A0}Pro",
         "你好 世界 😀😁😂😃😄",
         "abcd efgh ijkl mnop",
+        "e\u{0301}x\u{200B}y\u{00A0}z",
         literal,
+        all_bidi.as_str(),
+        all_ctrl.as_str(),
+        all_ws.as_str(),
+        combined_hostile.as_str(),
     ];
     for input in corpus {
         for limit in [0, 1, 2, 5, 6, 32, WIFI_SSID_MAX_CHARS, TOAST_ERROR_MAX_CHARS] {
@@ -208,8 +270,15 @@ fn sanitize_display_text_preserves_literal_escapes_and_is_idempotent() {
             let twice = sanitize_display_text(&once, limit);
             assert_eq!(twice, once, "non-idempotent for {input:?} limit={limit}");
             assert!(once.chars().count() <= limit);
+            assert!(
+                !once
+                    .chars()
+                    .any(|c| c.is_control() || ALL_BIDI_AND_INVISIBLE_CHARS.contains(&c)),
+                "output leaked control/bidi for {input:?} limit={limit}: {once:?}"
+            );
         }
     }
+    assert_eq!(sanitize_display_text(&combined_hostile, 64), "AB C");
 }
 
 #[test]
@@ -298,5 +367,41 @@ fn error_formatters_enforce_exact_max_chars_boundary_and_single_language_purity(
                 "invalid localized error ({loc:?}): {formatted}"
             );
         }
+
+        // All 17 Bidi + all 65 C0/C1 controls + all 18 Unicode WS alone collapse to localized fallback.
+        let all_invisible: String = ALL_BIDI_AND_INVISIBLE_CHARS
+            .into_iter()
+            .chain(all_c0_c1_controls())
+            .chain(ALL_NON_CONTROL_UNICODE_WS)
+            .collect();
+        for formatted in [
+            format_night_light_save_error(&all_invisible, loc),
+            format_perf_switch_error(&all_invisible, loc),
+            format_dnd_toggle_error(&all_invisible, loc),
+        ] {
+            assert!(formatted.ends_with(empty_fallback));
+            assert!(
+                validate_single_language_copy(loc, &formatted).is_ok(),
+                "invalid fallback copy ({loc:?}): {formatted}"
+            );
+        }
+    }
+}
+
+#[test]
+fn error_formatters_truncate_multibyte_cjk_and_emoji_within_toast_limit() {
+    let cjk_over = "错".repeat(TOAST_ERROR_MAX_CHARS + 20);
+    let emoji_over = "⚠".repeat(TOAST_ERROR_MAX_CHARS + 10);
+
+    for (loc, nl_prefix, perf_prefix, _dnd_prefix, _fallback) in LOCALE_ERROR_CASES {
+        let nl = format_night_light_save_error(&cjk_over, loc);
+        let nl_body = nl.strip_prefix(nl_prefix).expect("nl prefix");
+        assert_eq!(nl_body.chars().count(), TOAST_ERROR_MAX_CHARS);
+        assert!(nl_body.ends_with('…'));
+
+        let perf = format_perf_switch_error(&emoji_over, loc);
+        let perf_body = perf.strip_prefix(perf_prefix).expect("perf prefix");
+        assert_eq!(perf_body.chars().count(), TOAST_ERROR_MAX_CHARS);
+        assert!(perf_body.ends_with('…'));
     }
 }

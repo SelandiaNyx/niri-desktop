@@ -186,7 +186,8 @@ pub(super) fn build_f32le_enum_format_pod() -> AudioFormatPod {
 }
 
 /// Safely parse `(audio_channels, is_planar_f32p)` from a `SPA_TYPE_OBJECT` pod body slice.
-/// Rejects truncated or overflowing `value_size` fields without panicking or over-reading.
+/// Rejects truncated or overflowing `value_size` fields without panicking or over-reading, and
+/// requires `value_type == SPA_TYPE_ID` before decoding `SPA_FORMAT_AUDIO_FORMAT`.
 pub(super) fn parse_audio_format_pod_body(body: &[u8]) -> (Option<u32>, Option<bool>) {
     let header_len = std::mem::size_of::<spa_pod_object_body>();
     if body.len() < header_len {
@@ -208,6 +209,12 @@ pub(super) fn parse_audio_format_pod_body(body: &[u8]) -> (Option<u32>, Option<b
             body[offset + 10],
             body[offset + 11],
         ]) as usize;
+        let value_type = u32::from_ne_bytes([
+            body[offset + 12],
+            body[offset + 13],
+            body[offset + 14],
+            body[offset + 15],
+        ]);
         let payload_off = offset + 16;
         if val_size >= 4
             && let Some(payload_end) = payload_off.checked_add(val_size)
@@ -221,7 +228,7 @@ pub(super) fn parse_audio_format_pod_body(body: &[u8]) -> (Option<u32>, Option<b
             ]);
             if key == SPA_FORMAT_AUDIO_CHANNELS && (1..=16).contains(&val) {
                 channels = Some(val);
-            } else if key == SPA_FORMAT_AUDIO_FORMAT {
+            } else if key == SPA_FORMAT_AUDIO_FORMAT && value_type == SPA_TYPE_ID {
                 planar = Some(val == SPA_AUDIO_FORMAT_F32P);
             }
         }

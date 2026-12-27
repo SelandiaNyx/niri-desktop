@@ -77,6 +77,9 @@ pub fn parse_cpuinfo_model(raw: &str) -> Option<String> {
 /// Parse whole seconds of uptime from `/proc/uptime` content.
 pub fn parse_uptime_secs(raw: &str) -> Option<u64> {
     let first = raw.split_whitespace().next()?;
+    if first.starts_with('-') {
+        return None;
+    }
     let secs = first.parse::<f64>().ok()?;
     (secs.is_finite() && secs >= 0.0).then_some(secs as u64)
 }
@@ -111,7 +114,7 @@ pub(in crate::domains::home_dashboard) fn usage_caption(
     loc: UiLocale,
 ) -> String {
     let pct = if total > 0 {
-        ((used as f64 / total as f64) * 100.0).round() as u64
+        (((used as f64 / total as f64) * 100.0).round() as u64).min(100)
     } else {
         0
     };

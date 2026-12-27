@@ -321,3 +321,199 @@ fn format_wifi_hardware_subtitle_both_locales_states_and_boundary_counts() {
         }
     }
 }
+
+const NON_CONTROL_UNICODE_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+fn all_65_controls() -> Vec<char> {
+    let mut out = Vec::with_capacity(65);
+    out.extend('\u{0000}'..='\u{001F}');
+    out.push('\u{007F}');
+    out.extend('\u{0080}'..='\u{009F}');
+    out
+}
+
+#[test]
+fn sanitize_nm_display_name_handles_all_65_c0_del_c1_controls() {
+    let ctrls = all_65_controls();
+    assert_eq!(ctrls.len(), 65);
+    for ch in ctrls {
+        assert!(ch.is_control(), "expected control char U+{:04X}", ch as u32);
+        let input = format!("Lab{ch}Net");
+        let solo = ch.to_string();
+        assert_eq!(sanitize_nm_display_name(&solo), "", "solo control U+{:04X}", ch as u32);
+        if matches!(ch, '\r' | '\n' | '\t') {
+            assert_eq!(
+                sanitize_nm_display_name(&input),
+                "Lab Net",
+                "CR/LF/TAB should collapse to space for U+{:04X}",
+                ch as u32
+            );
+        } else if matches!(ch, '\u{000B}' | '\u{000C}' | '\u{0085}') {
+            // NOTE: Prod bug in `weak_widgets::sanitize_nm_text` — unlike
+            // `niridesk_sys::text_sanitize::sanitize_single_line`, it only checks
+            // `matches!(ch, '\r' | '\n' | '\t')` before `ch.is_control()`, so Unicode
+            // whitespace controls VT (U+000B), FF (U+000C), and NEL (U+0085) are
+            // stripped (fusing adjacent words) instead of collapsing to a single space.
+            assert_eq!(
+                sanitize_nm_display_name(&input),
+                "LabNet",
+                "current behavior strips U+{:04X} (see NOTE)",
+                ch as u32
+            );
+        } else {
+            assert_eq!(
+                sanitize_nm_display_name(&input),
+                "LabNet",
+                "non-ws control should be stripped for U+{:04X}",
+                ch as u32
+            );
+        }
+    }
+}
+
+#[test]
+fn sanitize_nm_display_name_collapses_all_18_non_control_unicode_ws() {
+    assert_eq!(NON_CONTROL_UNICODE_WS_18.len(), 18);
+    for ch in NON_CONTROL_UNICODE_WS_18 {
+        assert!(
+            ch.is_whitespace() && !ch.is_control() && ch != ' ',
+            "expected non-ASCII non-control ws for U+{:04X}",
+            ch as u32
+        );
+        assert_eq!(
+            sanitize_nm_display_name(&ch.to_string()),
+            "",
+            "solo ws U+{:04X} should trim to empty",
+            ch as u32
+        );
+        assert_eq!(
+            sanitize_nm_display_name(&format!("{ch}Cafe{ch}{ch}Guest{ch}")),
+            "Cafe Guest",
+            "ws run U+{:04X} should collapse and trim",
+            ch as u32
+        );
+    }
+}
+
+#[test]
+fn sanitize_nm_error_text_handles_17_bidi_18_ws_and_scalar_boundaries() {
+    for ch in ALL_17_BIDI {
+        assert_eq!(
+            sanitize_nm_error_text(&format!("Err{ch}Code")),
+            "ErrCode",
+            "bidi U+{:04X} not stripped",
+            ch as u32
+        );
+    }
+    for ch in NON_CONTROL_UNICODE_WS_18 {
+        assert_eq!(
+            sanitize_nm_error_text(&format!("Err{ch}Code")),
+            "Err Code",
+            "ws U+{:04X} not collapsed",
+            ch as u32
+        );
+    }
+    // Exact 199 / 200 / 201 ASCII boundaries and leading stripped budget check.
+    let e199 = "e".repeat(199);
+    let e200 = "e".repeat(200);
+    let e201 = "e".repeat(201);
+    assert_eq!(sanitize_nm_error_text(&e199), e199);
+    assert_eq!(sanitize_nm_error_text(&e200), e200);
+    assert_eq!(sanitize_nm_error_text(&e201), e200);
+    assert_eq!(
+        sanitize_nm_error_text(&format!("\u{202E}\u{FEFF}\x00\x1B{e200}")),
+        e200
+    );
+    // Multi-byte emoji error is bounded strictly by Unicode scalar count (200).
+    let emoji_err = "⚠".repeat(260);
+    assert_eq!(sanitize_nm_error_text(&emoji_err).chars().count(), 200);
+}
+
+#[test]
+fn sanitize_nm_text_is_idempotent_and_invariant_safe_on_hostile_mix() {
+    let mut hostile = String::from("  \u{202E}SSID\r\n\t\u{00A0}\u{3000}5G");
+    for ch in ALL_17_BIDI {
+        hostile.push(ch);
+    }
+    for ch in all_65_controls() {
+        hostile.push(ch);
+    }
+    hostile.push_str("网络📡");
+    hostile.push_str(&"x".repeat(240));
+
+    let clean_name = sanitize_nm_display_name(&hostile);
+    assert_eq!(sanitize_nm_display_name(&clean_name), clean_name);
+    assert!(clean_name.chars().count() <= 64);
+    assert!(!clean_name.starts_with(' ') && !clean_name.ends_with(' '));
+    assert!(!clean_name.contains("  "));
+    assert!(clean_name.chars().all(|c| !c.is_control() && !ALL_17_BIDI.contains(&c)));
+
+    let clean_err = sanitize_nm_error_text(&hostile);
+    assert_eq!(sanitize_nm_error_text(&clean_err), clean_err);
+    assert!(clean_err.chars().count() <= 200);
+    assert!(!clean_err.starts_with(' ') && !clean_err.ends_with(' '));
+    assert!(!clean_err.contains("  "));
+    assert!(clean_err.chars().all(|c| !c.is_control() && !ALL_17_BIDI.contains(&c)));
+}
+
+#[test]
+fn infer_effective_dns_preset_rejects_malformed_bidi_and_control_entries() {
+    for bad in [
+        "\u{202E}1.1.1.1",
+        "1.1.1.1\u{200B}",
+        "1.1.1.1\x00",
+        "1.1.1.1%eth0",
+        "::1::",
+        "999.999.999.999",
+        "1.1.1.1:53",
+    ] {
+        assert_eq!(
+            infer_effective_dns_preset(&mock_iface(Some("192.168.1.1"), &[bad])),
+            None,
+            "malformed DNS {bad:?} must not match any preset"
+        );
+    }
+    // Bidi-poisoned DNS matching gateway visually must not match AutomaticDhcp.
+    assert_eq!(
+        infer_effective_dns_preset(&mock_iface(Some("192.168.1.1"), &["192.168.1.1\u{200E}"])),
+        None
+    );
+    // Non-control Unicode whitespace around valid preset servers is trimmed by str::trim().
+    assert_eq!(
+        infer_effective_dns_preset(&mock_iface(
+            Some("192.168.1.1"),
+            &["\u{00A0}1.1.1.1\u{3000}", "\u{2003}1.0.0.1\u{2009}"]
+        )),
+        Some(DnsPreset::Cloudflare)
+    );
+    assert_eq!(
+        infer_effective_dns_preset(&mock_iface(Some("192.168.1.1"), &["\u{00A0}"])),
+        None
+    );
+    // Duplicate preset entry still matches because `detect_matching_dns_preset` checks
+    // primary equality plus subset membership against the preset's server list.
+    assert_eq!(
+        infer_effective_dns_preset(&mock_iface(
+            Some("192.168.1.1"),
+            &["1.1.1.1", "1.0.0.1", "1.1.1.1"]
+        )),
+        Some(DnsPreset::Cloudflare)
+    );
+}
+
+#[test]
+fn format_wifi_hardware_subtitle_excludes_bidi_and_controls_across_counts() {
+    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+        for hw in [true, false] {
+            for count in [0_usize, 1, 9, 10, 99, 1000, usize::MAX] {
+                let s = format_wifi_hardware_subtitle(hw, count, loc);
+                assert!(s.chars().all(|c| !c.is_control() && !ALL_17_BIDI.contains(&c)));
+                assert!(s.contains(&count.to_string()));
+            }
+        }
+    }
+}

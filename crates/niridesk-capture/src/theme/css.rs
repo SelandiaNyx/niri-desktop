@@ -76,7 +76,8 @@ pub(super) fn safe_hex_color(raw: &str, fallback: &'static str) -> String {
 }
 
 /// Validate a strict `rgba(r, g, b, a)` CSS color token containing only ASCII digits, `,`, `.`,
-/// and spaces inside parentheses; rejects `NaN`, `inf`, comments, semicolons, braces, and `url(`.
+/// and spaces inside parentheses, with RGB components in `0..=255` and alpha in `0.0..=1.0`;
+/// rejects out-of-range values, `NaN`, `inf`, comments, semicolons, braces, and `url(`.
 pub(super) fn safe_rgba_css(raw: &str, fallback: &'static str) -> String {
     let Some(inner) = raw.strip_prefix("rgba(").and_then(|s| s.strip_suffix(')')) else {
         return fallback.to_string();
@@ -84,10 +85,31 @@ pub(super) fn safe_rgba_css(raw: &str, fallback: &'static str) -> String {
     let valid_chars = inner
         .bytes()
         .all(|b| b.is_ascii_digit() || matches!(b, b',' | b'.' | b' '));
-    let parts_ok = inner.split(',').count() == 4
-        && inner
-            .split(',')
-            .all(|part| !part.trim().is_empty() && part.trim().parse::<f32>().is_ok_and(f32::is_finite));
+    let mut parts = inner.split(',');
+    let parts_ok = if let (Some(r), Some(g), Some(b), Some(a), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        // Parse as `f64` so values slightly above 1.0 or 255.0 cannot round down into range.
+        let rgb_ok = [r, g, b].into_iter().all(|part| {
+            let trimmed = part.trim();
+            !trimmed.is_empty()
+                && trimmed
+                    .parse::<f64>()
+                    .is_ok_and(|v| v.is_finite() && (0.0..=255.0).contains(&v))
+        });
+        let alpha_trimmed = a.trim();
+        let alpha_ok = !alpha_trimmed.is_empty()
+            && alpha_trimmed
+                .parse::<f64>()
+                .is_ok_and(|v| v.is_finite() && (0.0..=1.0).contains(&v));
+        rgb_ok && alpha_ok
+    } else {
+        false
+    };
     if valid_chars && parts_ok {
         raw.to_string()
     } else {

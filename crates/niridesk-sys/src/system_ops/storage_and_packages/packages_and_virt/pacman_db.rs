@@ -86,7 +86,7 @@ pub fn parse_pacman_desc_entry(
             _ => {}
         }
     }
-    if name.is_empty() {
+    if name.trim().is_empty() {
         return None;
     }
     let is_foreign = foreign.contains(&name);

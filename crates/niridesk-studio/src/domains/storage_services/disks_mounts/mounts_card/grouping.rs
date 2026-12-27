@@ -15,6 +15,7 @@ pub(super) const MAX_DISPLAY_PATH_CHARS: usize = 256;
 /// Upper bound on displayed UDisks2 error messages.
 pub(in crate::domains::storage_services) const MAX_ERROR_DISPLAY_CHARS: usize = 160;
 
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 pub(in crate::domains::storage_services) use crate::domains::sanitize::sanitize_single_line as sanitize_display_text;
 
 /// Clamp a raw usage percentage into `[0.0, 100.0]`, mapping `NaN`/`±inf` and `-0.0` to `0.0`.
@@ -67,7 +68,10 @@ pub(super) fn group_mounts_by_device(mounts: &[DiskTelemetry]) -> Vec<GroupedFil
     let mut groups: Vec<(String, Vec<&DiskTelemetry>)> = Vec::new();
     for m in mounts {
         let trimmed_dev = m.device.trim();
-        let key = if !trimmed_dev.is_empty() {
+        let has_visible_dev = trimmed_dev
+            .chars()
+            .any(|c| !c.is_whitespace() && !c.is_control() && !is_bidi_or_invisible_format(c));
+        let key = if has_visible_dev {
             trimmed_dev.to_string()
         } else {
             m.mount_point.display().to_string()
@@ -108,7 +112,7 @@ pub(super) fn format_hero_badge(
     mounts: &[DiskTelemetry],
     locale: UiLocale,
 ) -> String {
-    let unit_suffix = prev_badge.split(" · ").nth(1);
+    let unit_suffix = prev_badge.split_once(" · ").map(|(_, rest)| rest);
     let fs_cnt = count_unique_filesystems(mounts);
     let mount_head = match locale {
         UiLocale::ZhCn => format!("{fs_cnt} 个文件系统"),

@@ -111,26 +111,27 @@ fn probe_workshop_preview(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+fn parse_explicit_locale(code: &str) -> Option<UiLocale> {
+    if code.trim().eq_ignore_ascii_case("system") {
+        None
+    } else {
+        UiLocale::try_from_code(code)
+    }
+}
+
 fn resolve_locale_from_json(lang: &LanguageJson, app: &AppearanceJson) -> UiLocale {
-    if let Some(code) = app.locale.as_deref().or(app.ui_language.as_deref())
-        && !code.trim().eq_ignore_ascii_case("system")
-        && let Some(parsed) = UiLocale::try_from_code(code)
-    {
-        return parsed;
-    }
-    if let Some(code) = lang.ui_language.as_deref()
-        && !code.trim().eq_ignore_ascii_case("system")
-        && let Some(parsed) = UiLocale::try_from_code(code)
-    {
-        return parsed;
-    }
-    if let Some(sess) = lang.session_locale.as_deref()
-        && !sess.trim().is_empty()
-        && let Some(parsed) = UiLocale::try_from_code(sess)
-    {
-        return parsed;
-    }
-    UiLocale::from_env()
+    app.locale
+        .as_deref()
+        .and_then(parse_explicit_locale)
+        .or_else(|| app.ui_language.as_deref().and_then(parse_explicit_locale))
+        .or_else(|| lang.ui_language.as_deref().and_then(parse_explicit_locale))
+        .or_else(|| {
+            lang.session_locale
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .and_then(UiLocale::try_from_code)
+        })
+        .unwrap_or_else(UiLocale::from_env)
 }
 
 /// Load the user's active `ResolvedTheme`, `UiLocale`, and wallpaper image path.

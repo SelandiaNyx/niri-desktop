@@ -317,7 +317,7 @@ fn socket_send_buffer_tuner_raises_without_shrinking_and_rejects_invalid_args() 
 }
 
 #[test]
-fn gl_renderer_predicate_rejects_prefixed_bidi_controls_and_unicode_whitespace() {
+fn gl_renderer_predicate_rejects_any_bidi_controls_and_whitespace() {
     let controls = all_65_c0_del_c1_controls();
     let unicode_ws = all_18_non_control_unicode_ws();
     assert_eq!(controls.len(), 65);
@@ -327,21 +327,22 @@ fn gl_renderer_predicate_rejects_prefixed_bidi_controls_and_unicode_whitespace()
         .into_iter()
         .chain(controls)
         .chain(unicode_ws)
+        .chain(std::iter::once(' '))
     {
         for base in ["GskGLRenderer", "GskNglRenderer", "GskOldGLRenderer"] {
-            let prefixed = format!("{ch}{base}");
-            assert!(
-                !is_gl_renderer_type_name(&prefixed),
-                "prefixed U+{:04X} must not match {base:?}",
-                ch as u32
-            );
+            for candidate in [
+                format!("{ch}{base}"),
+                format!("GskGL{ch}Renderer"),
+                format!("{base}{ch}"),
+            ] {
+                assert!(
+                    !is_gl_renderer_type_name(&candidate),
+                    "U+{:04X} must be rejected in {candidate:?}",
+                    ch as u32
+                );
+            }
         }
     }
-
-    // NOTE: `gl_reclaim.rs:24` uses `starts_with` without validating suffix characters, so a
-    // trailing Bidi/control char after a valid prefix (e.g. "GskGL\u{202E}") still returns true.
-    assert!(is_gl_renderer_type_name("GskGL\u{202E}"));
-    assert!(!is_gl_renderer_type_name("\u{202E}GskGLRenderer"));
 }
 
 #[test]

@@ -340,8 +340,8 @@ fn os_release_meminfo_cpuinfo_and_uptime_edge_cases() {
     assert_eq!(parse_uptime_secs("-inf 0.0"), None);
     assert_eq!(parse_uptime_secs("   "), None);
     assert_eq!(parse_uptime_secs(""), None);
-    // NOTE: In IEEE 754 `-0.0 >= 0.0` is true, so `parse_uptime_secs("-0.0 0.0")` yields `Some(0)`.
-    assert_eq!(parse_uptime_secs("-0.0 0.0"), Some(0));
+    assert_eq!(parse_uptime_secs("-0.0 0.0"), None);
+    assert_eq!(parse_uptime_secs("-0 0.0"), None);
 }
 
 #[test]
@@ -372,9 +372,8 @@ fn uptime_and_usage_caption_boundaries_saturation_and_copy_purity() {
     assert_eq!(format_uptime(3_600, UiLocale::EnUs), "Up 1h 0m");
     assert_eq!(format_uptime(86_400, UiLocale::EnUs), "Up 1d 0h");
     assert_eq!(usage_caption(100, 0, UiLocale::EnUs), "0% used, 0B free");
-    // NOTE: When `used > total`, `usage_caption` saturates free bytes to 0 B but does not clamp
-    // `pct` to 100%.
-    assert!(usage_caption(200, 100, UiLocale::EnUs).starts_with("200% used, 0B free"));
+    assert_eq!(usage_caption(200, 100, UiLocale::EnUs), "100% used, 0B free");
+    assert_eq!(usage_caption(200, 100, UiLocale::ZhCn), "已用 100%，剩余 0B");
 }
 
 #[test]

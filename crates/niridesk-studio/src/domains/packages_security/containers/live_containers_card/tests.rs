@@ -93,7 +93,7 @@ fn docker_permission_denied_detection_and_empty_messages_are_pure() {
         docker_error: Some("cannot dial /var/run/docker.sock".into()),
         ..LiveContainersReport::default()
     };
-    assert!(is_docker_permission_denied(&sock_only));
+    assert!(!is_docker_permission_denied(&sock_only));
 
     let benign_err = LiveContainersReport {
         docker_installed: true,
@@ -335,20 +335,34 @@ fn empty_containers_message_precedence_and_permission_edge_cases() {
     };
     assert!(is_docker_permission_denied(&upper_perm));
 
-    // NOTE: Prod quirk — `is_docker_permission_denied` matches any `"docker.sock"` substring,
-    // even when the error is actually a missing socket / stopped daemon message.
+    // Missing socket / daemon-stopped messages mentioning `docker.sock` are not permission denied.
     let missing_sock = LiveContainersReport {
         docker_installed: true,
         docker_error: Some("dial unix /var/run/docker.sock: no such file or directory".into()),
         ..LiveContainersReport::default()
     };
-    assert!(is_docker_permission_denied(&missing_sock));
+    assert!(!is_docker_permission_denied(&missing_sock));
+
+    let eacces_err = LiveContainersReport {
+        docker_installed: true,
+        docker_error: Some("connect unix /var/run/docker.sock: EACCES".into()),
+        ..LiveContainersReport::default()
+    };
+    assert!(is_docker_permission_denied(&eacces_err));
 
     let docker_down_podman_up = LiveContainersReport {
         docker_installed: true,
         docker_daemon_reachable: false,
         podman_installed: true,
         podman_reachable: true,
+        ..LiveContainersReport::default()
+    };
+    let docker_perm_podman_up = LiveContainersReport {
+        docker_installed: true,
+        docker_daemon_reachable: false,
+        podman_installed: true,
+        podman_reachable: true,
+        docker_error: Some("Permission denied".into()),
         ..LiveContainersReport::default()
     };
     let podman_only_down = LiveContainersReport {
@@ -364,21 +378,40 @@ fn empty_containers_message_precedence_and_permission_edge_cases() {
         docker_error: Some("Permission Denied".into()),
         ..LiveContainersReport::default()
     };
+    let perm_neither = LiveContainersReport {
+        docker_installed: false,
+        podman_installed: false,
+        docker_error: Some("Permission Denied".into()),
+        ..LiveContainersReport::default()
+    };
+    assert!(!is_docker_permission_denied(&perm_no_docker));
+    assert!(!is_docker_permission_denied(&perm_neither));
 
     for loc in UiLocale::ALL {
         let probing = empty_containers_message(&upper_perm, false, false, loc);
         let perm_ro = empty_containers_message(&upper_perm, false, true, loc);
         assert_ne!(probing, perm_ro);
 
-        // NOTE: Prod quirk — `is_docker_permission_denied` runs before checking whether Docker
-        // is installed or Podman is reachable, and `podman_only_down` falls through to generic empty.
-        let perm_overrides = empty_containers_message(&perm_no_docker, true, false, loc);
-        assert_eq!(perm_overrides, perm_ro);
-
+        let none_inst = empty_containers_message(&LiveContainersReport::default(), true, false, loc);
+        let daemon_down = empty_containers_message(&missing_sock, true, false, loc);
         let generic_podman_up = empty_containers_message(&docker_down_podman_up, true, false, loc);
-        let generic_podman_down = empty_containers_message(&podman_only_down, true, false, loc);
-        assert_eq!(generic_podman_up, generic_podman_down);
+        let perm_ignored_when_podman_up =
+            empty_containers_message(&docker_perm_podman_up, true, false, loc);
+        let perm_ignored_no_docker = empty_containers_message(&perm_no_docker, true, false, loc);
+        let stale_perm_neither = empty_containers_message(&perm_neither, true, false, loc);
+        let podman_down = empty_containers_message(&podman_only_down, true, false, loc);
+
+        assert_eq!(stale_perm_neither, none_inst);
+        assert_eq!(perm_ignored_no_docker, generic_podman_up);
+        assert_eq!(perm_ignored_when_podman_up, generic_podman_up);
+        assert_ne!(podman_down, generic_podman_up);
+        assert_ne!(podman_down, daemon_down);
+        assert_ne!(podman_down, none_inst);
+        assert_ne!(daemon_down, perm_ro);
         assert_eq!(validate_single_language_copy(loc, generic_podman_up), Ok(()));
+        assert_eq!(validate_single_language_copy(loc, podman_down), Ok(()));
+        assert_eq!(validate_single_language_copy(loc, daemon_down), Ok(()));
+        assert_eq!(validate_single_language_copy(loc, none_inst), Ok(()));
     }
 }
 

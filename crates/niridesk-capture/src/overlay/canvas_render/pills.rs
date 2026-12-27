@@ -3,6 +3,8 @@
 //!
 //! Does NOT format localized copy strings (`copy.rs`) or paint the magnifier loupe (`magnifier.rs`).
 
+use std::borrow::Cow;
+
 use cairo::Context;
 use niridesk_design::{ResolvedTheme, Rgb, WCAG_AA_NORMAL};
 use pango::Weight;
@@ -16,6 +18,16 @@ use crate::theme::CaptureTheme;
 use super::theme_helpers::{
     capture_ui_font_stack, draw_liquid_glass_specular_rim, hud_glass_fill_alpha, hud_pill_radius,
 };
+
+/// Strips interior NUL bytes before passing text to PangoCairo so untrusted window titles cannot
+/// trigger `GStrInteriorNulError` panics inside glib FFI.
+fn strip_interior_nul(text: &str) -> Cow<'_, str> {
+    if text.contains('\0') {
+        Cow::Owned(text.replace('\0', ""))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
 
 pub(in crate::overlay) fn draw_hud_pill(
     cr: &Context,
@@ -37,7 +49,9 @@ pub(in crate::overlay) fn draw_hud_pill(
         1.0
     };
     let font_px = (12.5 * scale).clamp(10.5, 18.0);
-    let layout = create_pango_layout_styled(cr, text, &ui_stack, font_px, Weight::Semibold, true);
+    let clean_text = strip_interior_nul(text);
+    let layout =
+        create_pango_layout_styled(cr, &clean_text, &ui_stack, font_px, Weight::Semibold, true);
     let (pw, ph) = layout.pixel_size();
     let pad_x = 11.0;
     let pad_y = 5.0;
@@ -67,7 +81,9 @@ pub(in crate::overlay) fn draw_centered_top_pill(
         1.0
     };
     let font_px = (12.0 * scale).clamp(10.0, 17.5);
-    let layout = create_pango_layout_styled(cr, text, &ui_stack, font_px, Weight::Semibold, true);
+    let clean_text = strip_interior_nul(text);
+    let layout =
+        create_pango_layout_styled(cr, &clean_text, &ui_stack, font_px, Weight::Semibold, true);
     let (pw, ph) = layout.pixel_size();
     let pad_x = 13.0;
     let pad_y = 5.5;

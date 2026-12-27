@@ -114,12 +114,13 @@ pub(super) fn build_xkb_options(
 
 /// Split an encoded XKB option (`"us(intl)"`, `"fr"`, `"us,cn"`) back into `(layout, variant)`.
 pub(super) fn parse_xkb_option(code: &str) -> (String, String) {
-    if let Some((lay, rest)) = code.split_once('(')
+    let trimmed = code.trim();
+    if let Some((lay, rest)) = trimmed.split_once('(')
         && let Some(var) = rest.strip_suffix(')')
     {
         return (lay.trim().to_string(), var.trim().to_string());
     }
-    (code.trim().to_string(), String::new())
+    (trimmed.to_string(), String::new())
 }
 
 /// Pure single-language label and symbolic icon name for an inferred [`InputDeviceCategory`].

@@ -315,3 +315,162 @@ fn compute_max_visible_app_groups_applies_step_floor_before_guard() {
         );
     }
 }
+
+#[test]
+fn compute_island_should_be_visible_count_and_invariance_laws() {
+    for style in [RailStyle::FloatingIslands, RailStyle::UnifiedSpine] {
+        for has_apps in [false, true] {
+            for has_tele in [false, true] {
+                let hidden_count = (0..=8)
+                    .filter(|&i| {
+                        !compute_island_should_be_visible(false, style, has_apps, has_tele, i)
+                    })
+                    .count();
+                assert_eq!(hidden_count, 9, "hidden rail hides every index");
+
+                let vis_count = (0..=8)
+                    .filter(|&i| {
+                        compute_island_should_be_visible(true, style, has_apps, has_tele, i)
+                    })
+                    .count();
+                let expected = match style {
+                    RailStyle::UnifiedSpine => 1,
+                    RailStyle::FloatingIslands => {
+                        3 + usize::from(has_apps) + usize::from(has_tele)
+                    }
+                };
+                assert_eq!(vis_count, expected, "{style:?} apps={has_apps} tele={has_tele}");
+            }
+        }
+    }
+    for oob in [5, 6, 100, u32::MAX as usize, usize::MAX / 2, usize::MAX] {
+        assert!(!compute_island_should_be_visible(
+            true,
+            RailStyle::FloatingIslands,
+            true,
+            true,
+            oob
+        ));
+        assert!(!compute_island_should_be_visible(
+            true,
+            RailStyle::UnifiedSpine,
+            true,
+            true,
+            oob
+        ));
+    }
+}
+
+#[test]
+fn compute_max_visible_app_groups_odd_truncation_and_step_transition() {
+    // Integer division truncates odd spans and odd center extents identically to even neighbors.
+    for (even, odd) in [(600, 601), (1080, 1081), (1920, 1921)] {
+        assert_eq!(
+            compute_max_visible_app_groups(even, 8, 160, 8, 96, 36),
+            compute_max_visible_app_groups(odd, 8, 160, 8, 96, 36),
+            "even={even} odd={odd}"
+        );
+    }
+    // center_extent=56 and 57 both give center_half=42; 58 gives center_half=43.
+    // For span=1000 (half=500), inset=0, gap=0, step=40, available = 500 - nav - center_half - 16.
+    // At nav=270: center=56/57 => available=172 => (172-12)/40 = 4; center=58 => 171 => 159/40 = 3.
+    assert_eq!(compute_max_visible_app_groups(1000, 0, 270, 0, 56, 40), 4);
+    assert_eq!(compute_max_visible_app_groups(1000, 0, 270, 0, 57, 40), 4);
+    assert_eq!(compute_max_visible_app_groups(1000, 0, 270, 0, 58, 40), 3);
+
+    // Exact 1 -> 2 transition at available = 2 * step + 11 vs 2 * step + 12.
+    for step in [30, 36, 40, 48, 64, 120] {
+        let span = 2 * (2 * step + 12 + 58 + 300);
+        assert_eq!(
+            compute_max_visible_app_groups(span, 0, 301, 0, 56, step),
+            1,
+            "just below 2x step={step}"
+        );
+        assert_eq!(
+            compute_max_visible_app_groups(span, 0, 300, 0, 56, step),
+            2,
+            "exact 2x step={step}"
+        );
+    }
+}
+
+#[test]
+fn compute_max_visible_app_groups_saturation_order_and_negative_offsets() {
+    // Left-to-right saturating_sub is non-associative:
+    // (300 - i32::MAX) = -2_147_483_347 (no saturation); (- i32::MIN) = 301;
+    // (301 - 42 - 16 - 12) / 30 = 231 / 30 = 7.
+    assert_eq!(
+        compute_max_visible_app_groups(600, i32::MAX, i32::MIN, 0, 56, 30),
+        7
+    );
+    // (300 - i32::MIN) saturates to i32::MAX, then (- i32::MAX) returns to 0 -> 1.
+    assert_eq!(
+        compute_max_visible_app_groups(600, i32::MIN, i32::MAX, 0, 56, 30),
+        1
+    );
+    // available == i32::MAX with extreme step boundaries around i32::MAX.
+    assert_eq!(
+        compute_max_visible_app_groups(i32::MAX, i32::MIN, 0, 0, 56, i32::MAX),
+        1
+    );
+    assert_eq!(
+        compute_max_visible_app_groups(i32::MAX, i32::MIN, 0, 0, 56, i32::MAX - 1),
+        1
+    );
+    assert_eq!(
+        compute_max_visible_app_groups(i32::MAX, i32::MIN, 0, 0, 56, i32::MAX / 2),
+        1
+    );
+    assert_eq!(
+        compute_max_visible_app_groups(i32::MAX, i32::MIN, 0, 0, 56, i32::MAX / 12),
+        11
+    );
+
+    // NOTE: Negative inset_px, nav_extent_px, and island_gap_px are NOT clamped to >= 0
+    // (unlike monitor_span_px, center_extent_px, and cell_step_px), so negative offsets
+    // inflate `available` budget beyond half_span.
+    assert_eq!(compute_max_visible_app_groups(600, 0, 0, 0, 56, 30), 7);
+    assert_eq!(compute_max_visible_app_groups(600, -90, 0, 0, 56, 30), 10);
+    assert_eq!(compute_max_visible_app_groups(600, 0, -90, 0, 56, 30), 10);
+    assert_eq!(compute_max_visible_app_groups(600, 0, 0, -90, 56, 30), 10);
+}
+
+#[test]
+fn compute_max_visible_app_groups_grid_matches_reference_bounds() {
+    let spans = [i32::MIN, -1, 0, 599, 600, 601, 720, 1080, 1440, 1920, 2560, 3840, 7680];
+    let insets = [0, 4, 8, 16, 48];
+    let navs = [0, 120, 180, 320];
+    let gaps = [0, 8, 16];
+    let centers = [0, 55, 56, 57, 96, 200];
+    let steps = [0, 29, 30, 36, 48, 64];
+
+    for &span in &spans {
+        for &inset in &insets {
+            for &nav in &navs {
+                for &gap in &gaps {
+                    for &center in &centers {
+                        for &step in &steps {
+                            let got = compute_max_visible_app_groups(
+                                span, inset, nav, gap, center, step,
+                            );
+                            let avail = (span.max(600) / 2)
+                                .saturating_sub(inset)
+                                .saturating_sub(nav)
+                                .saturating_sub(gap)
+                                .saturating_sub((center.max(56) / 2) + 14)
+                                .saturating_sub(16);
+                            let eff_step = step.max(30);
+                            let want = if avail <= eff_step {
+                                1
+                            } else {
+                                (avail.saturating_sub(12) / eff_step).clamp(1, 12) as usize
+                            };
+                            assert_eq!(got, want);
+                            assert!((1..=12).contains(&got));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

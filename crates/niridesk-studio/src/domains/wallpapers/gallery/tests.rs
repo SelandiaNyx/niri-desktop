@@ -2,7 +2,9 @@
 //! playlist/alignment state contracts, and preview-image fallback behavior.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use niridesk_design::{UiLocale as DesignLocale, contains_cjk, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
@@ -10,6 +12,7 @@ use niridesk_sys::{
     AspectCategory, WallpaperFitMode, WallpaperItem, WallpaperKind, WallpaperResolution,
     WallpaperSource, WallpaperStateFile, resolve_effective_fit_mode,
 };
+use serde_json::{Value, json};
 
 use super::super::fit_mode_label;
 use super::tile_widget::{FilterChip, format_inspector_fit_hint};
@@ -20,7 +23,48 @@ const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{FEFF}',
 ];
 
+/// All 18 non-ASCII, non-control Unicode `White_Space` scalar values.
+const ALL_18_UNICODE_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+fn all_65_c0_c1_controls() -> impl Iterator<Item = char> {
+    (0x00_u32..=0x1F)
+        .chain(std::iter::once(0x7F))
+        .chain(0x80_u32..=0x9F)
+        .filter_map(char::from_u32)
+}
+
 type AspectHintCase = (Option<(u32, u32)>, WallpaperFitMode, bool);
+
+static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII temporary directory scoped by PID and monotonic sequence counter.
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("niridesk-gallery-test-{tag}-{pid}-{seq}"));
+        fs::create_dir_all(&path).expect("create isolated temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
 
 fn to_design_locale(loc: UiLocale) -> DesignLocale {
     match loc {
@@ -29,9 +73,13 @@ fn to_design_locale(loc: UiLocale) -> DesignLocale {
     }
 }
 
-fn has_control_or_bidi(s: &str) -> bool {
-    s.chars()
-        .any(|c| c.is_control() || ALL_17_BIDI_CHARS.contains(&c))
+fn has_control_bidi_or_unicode_ws(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_control()
+            || ALL_17_BIDI_CHARS.contains(&c)
+            || ALL_18_UNICODE_WS.contains(&c)
+            || all_65_c0_c1_controls().any(|ctrl| ctrl == c)
+    })
 }
 
 fn make_wallpaper_item(
@@ -85,7 +133,7 @@ fn filter_chip_labels_pass_single_language_copy_validation() {
         for chip in FilterChip::ALL {
             let lbl = chip.label(loc);
             assert!(!lbl.is_empty());
-            assert!(!has_control_or_bidi(lbl));
+            assert!(!has_control_bidi_or_unicode_ws(lbl));
             assert_eq!(validate_single_language_copy(d_loc, lbl), Ok(()));
             match loc {
                 UiLocale::ZhCn => assert!(contains_cjk(lbl)),
@@ -131,7 +179,7 @@ fn format_inspector_fit_hint_covers_full_mode_matrix_single_language() {
             for effective in WallpaperFitMode::ALL {
                 let hint = format_inspector_fit_hint(requested, effective, loc);
                 assert!(!hint.is_empty());
-                assert!(!has_control_or_bidi(&hint));
+                assert!(!has_control_bidi_or_unicode_ws(&hint));
                 assert_eq!(
                     validate_single_language_copy(d_loc, &hint),
                     Ok(()),
@@ -209,6 +257,71 @@ fn auto_fit_resolution_feeds_inspector_fit_hint_across_aspect_ratios() {
 }
 
 #[test]
+fn resolve_effective_fit_mode_threshold_zero_and_extreme_dimensions() {
+    // Exact 1.25 aspect-mismatch boundary (both landscape and portrait directions).
+    assert_eq!(
+        resolve_effective_fit_mode(WallpaperFitMode::Auto, Some((1250, 1000)), Some((1000, 1000))),
+        WallpaperFitMode::Cover
+    );
+    assert_eq!(
+        resolve_effective_fit_mode(WallpaperFitMode::Auto, Some((1251, 1000)), Some((1000, 1000))),
+        WallpaperFitMode::Contain
+    );
+    assert_eq!(
+        resolve_effective_fit_mode(WallpaperFitMode::Auto, Some((1000, 1250)), Some((1000, 1000))),
+        WallpaperFitMode::Cover
+    );
+    assert_eq!(
+        resolve_effective_fit_mode(WallpaperFitMode::Auto, Some((1000, 1251)), Some((1000, 1000))),
+        WallpaperFitMode::Contain
+    );
+
+    // Zero or missing dimensions must safely default Auto to Contain without division by zero.
+    for dims in [None, Some((0, 0)), Some((0, 1080)), Some((1920, 0))] {
+        assert_eq!(
+            resolve_effective_fit_mode(WallpaperFitMode::Auto, dims, Some((1920, 1080))),
+            WallpaperFitMode::Contain
+        );
+        assert_eq!(
+            resolve_effective_fit_mode(WallpaperFitMode::Auto, Some((1920, 1080)), dims),
+            WallpaperFitMode::Contain
+        );
+    }
+
+    // Extreme u32::MAX dimensions must never overflow or panic.
+    assert_eq!(
+        resolve_effective_fit_mode(
+            WallpaperFitMode::Auto,
+            Some((u32::MAX, 1)),
+            Some((1, u32::MAX))
+        ),
+        WallpaperFitMode::Contain
+    );
+    assert_eq!(
+        resolve_effective_fit_mode(
+            WallpaperFitMode::Auto,
+            Some((u32::MAX, u32::MAX)),
+            Some((1080, 1080))
+        ),
+        WallpaperFitMode::Cover
+    );
+
+    // Non-Auto modes bypass aspect resolution even when dims are missing/zero/extreme.
+    for mode in [
+        WallpaperFitMode::Cover,
+        WallpaperFitMode::Contain,
+        WallpaperFitMode::Center,
+        WallpaperFitMode::Stretch,
+    ] {
+        assert_eq!(resolve_effective_fit_mode(mode, None, None), mode);
+        assert_eq!(
+            resolve_effective_fit_mode(mode, Some((0, 0)), Some((u32::MAX, 1))),
+            mode
+        );
+    }
+}
+
+#[test]
 fn playlist_membership_toggle_is_exact_and_reversible() {
     let mut st = WallpaperStateFile::default();
     assert!(!st.is_in_playlist("/virtual/wall.png"));
@@ -230,12 +343,38 @@ fn playlist_membership_toggle_is_exact_and_reversible() {
     assert!(st.toggle_playlist_item("/virtual/wall.png", "preview"));
     assert!(st.is_in_playlist("/virtual/wall.png"));
     assert_eq!(st.playlist.items.len(), 2);
+
+    // Case-sensitive exact matching: differing case must not collide.
+    assert!(!st.is_in_playlist("/virtual/WALL.png"));
+}
+
+#[test]
+fn playlist_membership_handles_hostile_and_blank_keys() {
+    let mut st = WallpaperStateFile::default();
+    let hostile_chars: Vec<char> = ALL_17_BIDI_CHARS
+        .into_iter()
+        .chain(all_65_c0_c1_controls())
+        .chain(ALL_18_UNICODE_WS)
+        .collect();
+    assert_eq!(hostile_chars.len(), 17 + 65 + 18);
+
+    let hostile_key = format!("/virtual/{}wall.png", hostile_chars.iter().collect::<String>());
+    assert!(st.toggle_playlist_item(&hostile_key, "preview"));
+    assert!(st.is_in_playlist(&hostile_key));
+    assert!(!st.is_in_playlist("/virtual/wall.png"));
+    assert!(!st.toggle_playlist_item(&hostile_key, "preview"));
+    assert!(!st.is_in_playlist(&hostile_key));
+
+    // NOTE: `WallpaperStateFile::toggle_playlist_item` does not currently reject empty or
+    // whitespace-only `canonical_key` values (unlike `set_per_wallpaper_alignment`).
+    assert!(st.toggle_playlist_item("", "preview"));
+    assert!(st.is_in_playlist(""));
+    assert!(!st.toggle_playlist_item("", "preview"));
 }
 
 #[test]
 fn effective_preview_image_fallback_for_nonexistent_virtual_paths() {
-    // Without touching disk, preview_path is returned via final fallback when present;
-    // items without preview_path return None because `media_path.is_file()` is false.
+    // Non-existent preview_path and media_path return None so callers cleanly fall back.
     let image_no_preview = make_wallpaper_item(
         "img1",
         "Img 1",
@@ -252,8 +391,6 @@ fn effective_preview_image_fallback_for_nonexistent_virtual_paths() {
         "/virtual/nonexistent/img2.png",
         Some("/virtual/nonexistent/img2_thumb.jpg"),
     );
-    // Non-existent preview paths must not be returned by `effective_preview_image()` so callers
-    // cleanly fall through to `sel.fallback` or `None`.
     assert_eq!(image_with_preview.effective_preview_image(), None);
 
     for kind in [WallpaperKind::Video, WallpaperKind::Scene, WallpaperKind::Web] {
@@ -268,6 +405,44 @@ fn effective_preview_image_fallback_for_nonexistent_virtual_paths() {
             Some("/virtual/nonexistent/preview.jpg"),
         );
         assert_eq!(with_prev.effective_preview_image(), None);
+    }
+}
+
+#[test]
+fn effective_preview_image_prefers_existing_preview_file_over_media_and_ignores_dirs() {
+    let tmp = TempDir::new("preview");
+    let media_file = tmp.path().join("wall.png");
+    let preview_file = tmp.path().join("thumb.jpg");
+    let dir_as_preview = tmp.path().join("not_a_file");
+    fs::write(&media_file, b"png").expect("write media");
+    fs::write(&preview_file, b"jpg").expect("write preview");
+    fs::create_dir(&dir_as_preview).expect("create dir");
+
+    let media_str = media_file.to_str().expect("utf8 media path");
+    let preview_str = preview_file.to_str().expect("utf8 preview path");
+    let dir_str = dir_as_preview.to_str().expect("utf8 dir path");
+
+    // Existing preview_path always wins over media_path for every kind.
+    for kind in [
+        WallpaperKind::Image,
+        WallpaperKind::Video,
+        WallpaperKind::Scene,
+        WallpaperKind::Web,
+    ] {
+        let it = make_wallpaper_item("p", "P", kind, media_str, Some(preview_str));
+        assert_eq!(it.effective_preview_image(), Some(preview_file.as_path()));
+    }
+
+    // When preview_path is a directory or missing file, Image falls back to media_path;
+    // Video/Scene/Web return None instead of returning a non-image media file.
+    for bad_preview in [None, Some("/virtual/missing.jpg"), Some(dir_str)] {
+        let img = make_wallpaper_item("img", "Img", WallpaperKind::Image, media_str, bad_preview);
+        assert_eq!(img.effective_preview_image(), Some(media_file.as_path()));
+
+        for kind in [WallpaperKind::Video, WallpaperKind::Scene, WallpaperKind::Web] {
+            let other = make_wallpaper_item("o", "O", kind, media_str, bad_preview);
+            assert_eq!(other.effective_preview_image(), None);
+        }
     }
 }
 
@@ -298,5 +473,60 @@ fn per_wallpaper_alignment_override_sets_clears_and_isolates_siblings() {
     assert_eq!(
         st.effective_display_for(Some(key_a)).fit_mode(),
         WallpaperFitMode::Auto
+    );
+}
+
+#[test]
+fn per_wallpaper_alignment_recovers_from_malformed_json_and_clamps_overrides() {
+    let mut st = WallpaperStateFile::default();
+    let key = "/virtual/curated.png";
+
+    // Corrupted non-object `wallpaper_properties` is replaced safely on write.
+    st.extra
+        .insert("wallpaper_properties".to_string(), json!("corrupt-string"));
+    st.set_per_wallpaper_alignment(key, Some(WallpaperFitMode::Cover));
+    assert_eq!(
+        st.effective_display_for(Some(key)).fit_mode(),
+        WallpaperFitMode::Cover
+    );
+
+    // Padded key trims consistently between setter and getter.
+    assert_eq!(
+        st.effective_display_for(Some("  /virtual/curated.png  "))
+            .fit_mode(),
+        WallpaperFitMode::Cover
+    );
+
+    // Non-object per-item entry is replaced cleanly without panicking.
+    st.extra["wallpaper_properties"][key] = Value::from(42);
+    st.set_per_wallpaper_alignment(key, Some(WallpaperFitMode::Contain));
+    assert_eq!(
+        st.effective_display_for(Some(key)).fit_mode(),
+        WallpaperFitMode::Contain
+    );
+
+    // Out-of-range alignment sliders and zoom are clamped safely; sibling fields survive clearing.
+    st.extra["wallpaper_properties"][key] = json!({
+        "alignment": "cover",
+        "align_x": 99.0,
+        "align_y": -99.0,
+        "zoom": 99.0,
+        "blur_backdrop": true,
+        "brightness": 0.85
+    });
+    let eff = st.effective_display_for(Some(key));
+    assert_eq!(eff.fit_mode(), WallpaperFitMode::Cover);
+    assert_eq!(eff.align_x, 1.0);
+    assert_eq!(eff.align_y, -1.0);
+    assert_eq!(eff.zoom, 2.5);
+    assert!(eff.blur_backdrop);
+
+    st.set_per_wallpaper_alignment(key, None);
+    let after = st.effective_display_for(Some(key));
+    assert_eq!(after.fit_mode(), WallpaperFitMode::Auto);
+    assert!(after.blur_backdrop);
+    assert_eq!(
+        st.extra["wallpaper_properties"][key]["brightness"].as_f64(),
+        Some(0.85)
     );
 }

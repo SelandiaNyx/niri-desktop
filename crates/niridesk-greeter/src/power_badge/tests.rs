@@ -121,15 +121,29 @@ fn present_zero_empty_bay_is_skipped() {
     );
     assert_eq!(probe_battery_status_in(tmp.path()), None);
 
-    // NOTE: `probe.rs:138-140` checks exact `present == "0"`, so non-canonical values like
-    // `"00"` or `"false"` are treated as present rather than skipped.
-    let tmp_noncanon = TempSysfs::new("present-noncanon");
+    for (idx, raw) in ["0\n", "00\n", "+0\n", "0000\n", "false\n", "FALSE\n", "False\n"]
+        .into_iter()
+        .enumerate()
+    {
+        let tmp_absent = TempSysfs::new(&format!("present-absent-{idx}"));
+        write_entry(
+            tmp_absent.path(),
+            "BAT_ABSENT",
+            &[("type", "Battery\n"), ("present", raw), ("capacity", "55\n"), ("status", "Discharging\n")],
+        );
+        assert_eq!(
+            probe_battery_status_in(tmp_absent.path()),
+            None,
+            "expected present={raw:?} to be skipped as absent"
+        );
+    }
+    let tmp_present = TempSysfs::new("present-one");
     write_entry(
-        tmp_noncanon.path(),
-        "BAT_NC",
-        &[("type", "Battery\n"), ("present", "00\n"), ("capacity", "55\n"), ("status", "Discharging\n")],
+        tmp_present.path(),
+        "BAT_OK",
+        &[("type", "Battery\n"), ("present", "01\n"), ("capacity", "55\n"), ("status", "Discharging\n")],
     );
-    assert_eq!(probe_battery_status_in(tmp_noncanon.path()).map(|s| s.percent), Some(55));
+    assert_eq!(probe_battery_status_in(tmp_present.path()).map(|s| s.percent), Some(55));
 }
 
 #[test]

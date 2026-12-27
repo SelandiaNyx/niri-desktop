@@ -441,8 +441,7 @@ fn live_state_badges_cover_default_toggled_perf_modes_and_cast_edge_case() {
         assert_eq!(find_entry(kind).live_state_badge(&model, UiLocale::EnUs), Some(en));
     }
 
-    // NOTE: `CastStopAll` checks `!model.niri.casts.is_empty()` without checking `cast.is_active`,
-    // so an inactive cast entry still reports "投屏中" / "Active".
+    // Inactive cast entries must report idle ("无投屏" / "Idle").
     model.niri.casts.clear();
     model.niri.casts.insert(
         8,
@@ -458,8 +457,12 @@ fn live_state_badges_cover_default_toggled_perf_modes_and_cast_edge_case() {
         },
     );
     assert_eq!(
+        find_entry(OsActionKind::CastStopAll).live_state_badge(&model, UiLocale::ZhCn),
+        Some("无投屏")
+    );
+    assert_eq!(
         find_entry(OsActionKind::CastStopAll).live_state_badge(&model, UiLocale::EnUs),
-        Some("Active")
+        Some("Idle")
     );
 }
 

@@ -155,7 +155,7 @@ fn transform_to_plain_text_preserves_custom_style_tags_math_lt_and_numeric_entit
 }
 
 #[test]
-fn transform_to_plain_text_handles_script_style_case_fake_close_and_self_close_note() {
+fn transform_to_plain_text_handles_script_style_case_fake_close_and_self_close() {
     assert_eq!(
         transform_to_plain_text("A<SCRIPT type=\"text/js\">x()</ScRiPt>B<STYLE>y</StYlE>C"),
         "A B C"
@@ -177,10 +177,26 @@ fn transform_to_plain_text_handles_script_style_case_fake_close_and_self_close_n
         "ab c d"
     );
 
-    // NOTE: In `strip_ignored_html_blocks`, `is_html_tag_delimiter(..., true)` treats `/` as a
-    // valid opener delimiter for `<script/>`, so it searches for `</script`, finds none, and
-    // drops the remainder `"After"` instead of treating `<script/>` as self-closing.
-    assert_eq!(transform_to_plain_text("Before <script/> After"), "Before");
+    // Self-closing `<script/>`, `<style/>`, and attribute-bearing variants close immediately.
+    assert_eq!(transform_to_plain_text("Before <script/> After"), "Before After");
+    assert_eq!(transform_to_plain_text("Before <style/> After"), "Before After");
+    assert_eq!(
+        transform_to_plain_text("Before <script src=\"https://example.com/a.js\" /> After"),
+        "Before After"
+    );
+    assert_eq!(
+        transform_to_plain_text("Before <style media=\"all\"/> After"),
+        "Before After"
+    );
+    // `/>` or `</script>` inside quoted attributes must not close the block prematurely.
+    assert_eq!(
+        transform_to_plain_text("A<script data-x=\"a/>b\">evil</script>B"),
+        "A B"
+    );
+    assert_eq!(
+        transform_to_plain_text("A<script data-x=\"</script>\">evil</script>B"),
+        "A B"
+    );
 }
 
 #[test]

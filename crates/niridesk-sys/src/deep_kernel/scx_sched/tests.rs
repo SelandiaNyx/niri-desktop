@@ -582,11 +582,10 @@ fn wait_for_scx_transition_in_zero_timeout_and_raw_ops_behavior() {
         Duration::ZERO
     ));
 
-    // NOTE: Unlike `probe_scx_runtime_in`, `wait_for_scx_transition_in` does not call
-    // `strip_bidi_and_control` on `root/ops` before `parse_scx_active_choice`, so injected
-    // Bidi/control chars fail closed instead of matching `ScxLavd`.
+    // `wait_for_scx_transition_in` strips Bidi/control chars on `root/ops` matching
+    // `probe_scx_runtime_in`, so sanitized `la\u{202E}\x07vd_1.0` matches `ScxLavd`.
     fs::write(scx_root.join("root/ops"), "la\u{202E}\x07vd_1.0\n").unwrap();
-    assert!(!wait_for_scx_transition_in(
+    assert!(wait_for_scx_transition_in(
         &scx_root,
         ScxSchedulerChoice::ScxLavd,
         Duration::ZERO

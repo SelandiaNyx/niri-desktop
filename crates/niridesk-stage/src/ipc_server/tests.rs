@@ -489,11 +489,7 @@ fn enforces_max_clients_and_isolates_unsubscribed_broadcasts() {
 }
 
 #[test]
-fn half_close_after_valid_request_drops_client_before_response() {
-    // NOTE: In `connection.rs::read_requests_bounded`, after `consume_chunk` decodes a line from
-    // a client that already called `shutdown(Shutdown::Write)`, the loop immediately issues
-    // another `read()`, receives `Ok(0)`, and returns `true`, causing `StageIpcServer` to drop
-    // the client before the caller can call `send_response(cid, ...)`.
+fn half_close_after_valid_request_delivers_response_before_pruning() {
     let dir = TempDirGuard::new("half-close");
     let sock = dir.join("stage.sock");
     let mut server = StageIpcServer::bind(sock.clone()).unwrap();
@@ -509,9 +505,10 @@ fn half_close_after_valid_request_drops_client_before_response() {
     let reqs = server.read_pending_requests();
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].1, StageRequest::Ping);
-    assert!(
-        server.client_fds().is_empty(),
-        "client was already pruned on EOF before caller could respond"
+    assert_eq!(
+        server.client_fds().len(),
+        1,
+        "half-closed client must remain tracked until caller sends its response"
     );
 
     server.send_response(
@@ -520,7 +517,33 @@ fn half_close_after_valid_request_drops_client_before_response() {
             message: Some("pong".to_string()),
         },
     );
-    let mut resp = String::new();
-    client.read_to_string(&mut resp).unwrap();
-    assert!(resp.is_empty());
+    let mut reader = BufReader::new(client);
+    let resp_line = read_json_line(&mut reader);
+    assert_eq!(
+        serde_json::from_str::<StageResponse>(&resp_line).unwrap(),
+        StageResponse::Ok {
+            message: Some("pong".to_string()),
+        }
+    );
+
+    // Subsequent poll tick prunes the half-closed client once its write buffer is empty.
+    assert!(server.read_pending_requests().is_empty());
+    assert!(server.client_fds().is_empty());
+
+    // Invalid JSON followed immediately by half-close also flushes its Error line before pruning.
+    let mut bad = UnixStream::connect(&sock).unwrap();
+    bad.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    server.accept_pending();
+    bad.write_all(b"{bad}\n").unwrap();
+    bad.shutdown(Shutdown::Write).unwrap();
+    assert!(server.read_pending_requests().is_empty());
+    let mut bad_reader = BufReader::new(bad);
+    let err_line = read_json_line(&mut bad_reader);
+    assert!(matches!(
+        serde_json::from_str::<StageResponse>(&err_line).unwrap(),
+        StageResponse::Error { .. }
+    ));
+    assert!(server.read_pending_requests().is_empty());
+    assert!(server.client_fds().is_empty());
 }

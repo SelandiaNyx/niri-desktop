@@ -30,15 +30,21 @@ const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{FEFF}',
 ];
 
-const UNICODE_WHITESPACE: [char; 17] = [
-    ' ', '\t', '\n', '\x0B', '\x0C', '\r', '\u{0085}', '\u{00A0}', '\u{1680}', '\u{2000}',
-    '\u{2003}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+/// All 18 non-ASCII, non-control Unicode `White_Space` code points (excluding ASCII `' '`
+/// and the 6 control whitespace code points `\t`, `\n`, `\x0B`, `\x0C`, `\r`, `\u{0085}`).
+const NON_CONTROL_UNICODE_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
 ];
 
-const fn bidi_table_is_strictly_sorted() -> bool {
+/// All 6 control Unicode `White_Space` code points (5 C0 + 1 C1).
+const CONTROL_WHITESPACE_6: [char; 6] = ['\t', '\n', '\x0B', '\x0C', '\r', '\u{0085}'];
+
+const fn char_table_is_strictly_sorted(table: &[char]) -> bool {
     let mut i = 1;
-    while i < ALL_17_BIDI_CHARS.len() {
-        if ALL_17_BIDI_CHARS[i] as u32 <= ALL_17_BIDI_CHARS[i - 1] as u32 {
+    while i < table.len() {
+        if table[i] as u32 <= table[i - 1] as u32 {
             return false;
         }
         i += 1;
@@ -73,17 +79,31 @@ fn mk_window(app_id: Option<&str>, title: Option<&str>) -> NiriWindow {
 fn compile_time_invariants_and_canonical_tables_hold() {
     const {
         assert!(ALL_17_BIDI_CHARS.len() == 17);
-        assert!(UNICODE_WHITESPACE.len() == 17);
-        assert!(bidi_table_is_strictly_sorted());
+        assert!(NON_CONTROL_UNICODE_WS_18.len() == 18);
+        assert!(CONTROL_WHITESPACE_6.len() == 6);
+        assert!(char_table_is_strictly_sorted(&ALL_17_BIDI_CHARS));
+        assert!(char_table_is_strictly_sorted(&NON_CONTROL_UNICODE_WS_18));
         assert!(PerfMode::Gaming.pipewire_quantum() > 0);
         assert!(PerfMode::Performance.pipewire_quantum() > 0);
     }
     assert_eq!(c0_del_c1_controls().len(), 65);
     assert!(
-        UNICODE_WHITESPACE
+        NON_CONTROL_UNICODE_WS_18
             .iter()
             .copied()
-            .all(char::is_whitespace)
+            .all(|c| c.is_whitespace() && !c.is_control())
+    );
+    assert!(
+        CONTROL_WHITESPACE_6
+            .iter()
+            .copied()
+            .all(|c| c.is_whitespace() && c.is_control())
+    );
+    assert!(
+        ALL_17_BIDI_CHARS
+            .iter()
+            .copied()
+            .all(|c| !c.is_whitespace() && !c.is_control())
     );
 }
 
@@ -157,6 +177,52 @@ fn perf_policy_and_outcome_roundtrip_and_reject_malformed_json() {
             serde_json::from_str::<PerfTransitionOutcome>(bad_json).is_err(),
             "bad PerfTransitionOutcome json={bad_json:?}"
         );
+    }
+
+    // Forward-compatibility: unknown extra field is ignored on PerfPolicyConfig.
+    let with_extra = r#"{
+        "work_mode":"eco",
+        "auto_dynamic":false,
+        "gaming_vrr":true,
+        "gaming_low_latency_audio":true,
+        "gaming_auto_dnd":true,
+        "gaming_mute_wallpaper":false,
+        "gaming_pause_wallpaper":false,
+        "custom_game_app_ids":[],
+        "future_field":123
+    }"#;
+    let parsed_extra: PerfPolicyConfig =
+        serde_json::from_str(with_extra).expect("ignore unknown field");
+    assert_eq!(parsed_extra.work_mode, PerfMode::Eco);
+    assert!(!parsed_extra.auto_dynamic);
+
+    // Numeric overflow / negative values for u32 `pipewire_force_quantum` must be rejected.
+    for bad_quantum in ["-1", "4294967296", "18446744073709551615", r#""512""#] {
+        let json = format!(
+            r#"{{"mode":"gaming","auto_triggered":true,"ppd_profile":"performance","pipewire_force_quantum":{bad_quantum},"vrr_touched_outputs":[],"recommended_dnd":null,"pause_wallpaper":false,"mute_wallpaper":false}}"#
+        );
+        assert!(
+            serde_json::from_str::<PerfTransitionOutcome>(&json).is_err(),
+            "bad pipewire_force_quantum={bad_quantum}"
+        );
+    }
+
+    // Boundary u32 values (0 and u32::MAX) round-trip cleanly.
+    for q in [Some(0_u32), Some(u32::MAX), None] {
+        let outcome = PerfTransitionOutcome {
+            mode: PerfMode::Balanced,
+            auto_triggered: false,
+            ppd_profile: String::new(),
+            pipewire_force_quantum: q,
+            vrr_touched_outputs: Vec::new(),
+            recommended_dnd: Some(false),
+            pause_wallpaper: false,
+            mute_wallpaper: false,
+        };
+        let encoded = serde_json::to_string(&outcome).expect("serialize boundary outcome");
+        let decoded: PerfTransitionOutcome =
+            serde_json::from_str(&encoded).expect("deserialize boundary outcome");
+        assert_eq!(decoded, outcome);
     }
 }
 
@@ -289,23 +355,155 @@ fn logind_session_id_and_ppd_profile_validators_reject_bidi_controls_whitespace_
     assert!(!is_valid_ppd_profile(""));
 
     for ch in ALL_17_BIDI_CHARS {
-        let sid = format!("c2{ch}x");
-        let prof = format!("bal{ch}anced");
-        assert!(!is_valid_logind_session_id(&sid), "bidi sid={sid:?}");
-        assert!(!is_valid_ppd_profile(&prof), "bidi profile={prof:?}");
+        for sid in [format!("{ch}c2"), format!("c2{ch}x"), format!("c2{ch}")] {
+            assert!(!is_valid_logind_session_id(&sid), "bidi sid={sid:?}");
+        }
+        for prof in [
+            format!("{ch}balanced"),
+            format!("bal{ch}anced"),
+            format!("balanced{ch}"),
+        ] {
+            assert!(!is_valid_ppd_profile(&prof), "bidi profile={prof:?}");
+        }
     }
 
     for ch in c0_del_c1_controls() {
-        let sid = format!("c2{ch}x");
-        let prof = format!("bal{ch}anced");
-        assert!(!is_valid_logind_session_id(&sid), "ctrl sid={sid:?}");
-        assert!(!is_valid_ppd_profile(&prof), "ctrl profile={prof:?}");
+        for sid in [format!("{ch}c2"), format!("c2{ch}x"), format!("c2{ch}")] {
+            assert!(!is_valid_logind_session_id(&sid), "ctrl sid={sid:?}");
+        }
+        for prof in [
+            format!("{ch}balanced"),
+            format!("bal{ch}anced"),
+            format!("balanced{ch}"),
+        ] {
+            assert!(!is_valid_ppd_profile(&prof), "ctrl profile={prof:?}");
+        }
     }
 
-    for ch in UNICODE_WHITESPACE {
-        let sid = format!("c2{ch}x");
-        let prof = format!("bal{ch}anced");
-        assert!(!is_valid_logind_session_id(&sid), "ws sid={sid:?}");
-        assert!(!is_valid_ppd_profile(&prof), "ws profile={prof:?}");
+    for ch in std::iter::once(' ')
+        .chain(CONTROL_WHITESPACE_6)
+        .chain(NON_CONTROL_UNICODE_WS_18)
+    {
+        for sid in [format!("{ch}c2"), format!("c2{ch}x"), format!("c2{ch}")] {
+            assert!(!is_valid_logind_session_id(&sid), "ws sid={sid:?}");
+        }
+        for prof in [
+            format!("{ch}balanced"),
+            format!("bal{ch}anced"),
+            format!("balanced{ch}"),
+        ] {
+            assert!(!is_valid_ppd_profile(&prof), "ws profile={prof:?}");
+        }
     }
+}
+
+#[test]
+fn logind_session_id_and_ppd_profile_multibyte_utf8_byte_boundaries() {
+    // 2-byte UTF-8 (`é`): 64 chars == 128 bytes (valid), 65 chars == 130 bytes (rejected).
+    assert!(is_valid_logind_session_id(&"é".repeat(64)));
+    assert!(!is_valid_logind_session_id(&"é".repeat(65)));
+    // 4-byte UTF-8 (`🦀`): 32 chars == 128 bytes (valid), 33 chars == 132 bytes (rejected).
+    assert!(is_valid_logind_session_id(&"🦀".repeat(32)));
+    assert!(!is_valid_logind_session_id(&"🦀".repeat(33)));
+
+    // PPD profile uses `.len()` (UTF-8 bytes) against MAX_PPD_PROFILE_CHARS (64).
+    assert!(is_valid_ppd_profile(&"é".repeat(32)));
+    assert!(!is_valid_ppd_profile(&"é".repeat(33)));
+    assert!(is_valid_ppd_profile(&"🦀".repeat(16)));
+    assert!(!is_valid_ppd_profile(&"🦀".repeat(17)));
+
+    // NOTE: Validators only reject empty, over-cap bytes, controls, whitespace, and 17 Bidi chars;
+    // punctuation such as `/`, `..`, `:`, and `;` is accepted because values are passed as D-Bus
+    // string parameters rather than shell/path fragments.
+    assert!(is_valid_logind_session_id("../c2:0;a"));
+    assert!(is_valid_ppd_profile("custom/profile:v1"));
+}
+
+#[test]
+fn gaming_window_matcher_edge_cases_custom_whitespace_and_unicode_folding() {
+    // Exclusion still wins over matching CJK game titles and custom rules.
+    let cases: &[GameMatchCase] = &[
+        (Some("steam_app_431960"), Some("鸣潮"), &["鸣潮"], false),
+        (Some("  steam_app_431960\t\n"), Some("Wallpaper"), &[], false),
+        (Some("  niridesk-wallpaper  "), Some("异环"), &[], false),
+        // Exact exclusion for `steam_app_431960` does not catch `steam_app_4319600`.
+        (Some("steam_app_4319600"), None, &[], true),
+        // Prefix-only exclusion check for `steam` does not catch `steam-helper`.
+        (Some("steam-helper"), None, &["steam-helper"], true),
+        // Bare built-in affixes.
+        (Some("steam_app_"), None, &[], true),
+        (Some(".exe"), None, &[], true),
+        (Some("foo-client-win64-shipping-bar"), None, &[], true),
+        (Some("my-prismlauncher"), None, &[], true),
+        (Some("foo.starrail.bar"), None, &[], true),
+        // Non-ASCII case folding: `to_ascii_lowercase()` does NOT fold `Ü` -> `ü`.
+        (Some("org.example.übergame"), None, &["ÜBERGAME"], false),
+        (Some("org.example.übergame"), None, &["übergame"], true),
+        // NOTE: Whitespace-only custom rules are NOT skipped because `matches_gaming_window`
+        // only checks `!rule.is_empty()` without trimming, so `" "` matches any `app_id`
+        // containing an internal space (e.g. `"Google Chrome"`).
+        (Some("Google Chrome"), None, &[" "], true),
+        (Some("firefox"), None, &[" "], false),
+    ];
+
+    for &(app_id, title, custom, expected) in cases {
+        let custom_vec: Vec<String> = custom.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(
+            matches_gaming_window(&mk_window(app_id, title), &custom_vec),
+            expected,
+            "edge app_id={app_id:?} title={title:?} custom={custom:?}"
+        );
+    }
+
+    // Window layout/focus flags do not alter `matches_gaming_window` outcome.
+    let mut win = mk_window(Some("cs2"), Some("Counter-Strike 2"));
+    win.is_focused = false;
+    win.is_floating = true;
+    win.is_urgent = true;
+    assert!(matches_gaming_window(&win, &[]));
+}
+
+#[tokio::test]
+async fn perf_orchestrator_gaming_mode_short_circuits_and_toggle_cycle() {
+    let policy = PerfPolicyConfig {
+        work_mode: PerfMode::Gaming,
+        auto_dynamic: true,
+        ..PerfPolicyConfig::default()
+    };
+    let mut orch = PerfOrchestrator::new(None, None, AudioController::new(false), policy);
+    assert_eq!(orch.current_mode(), PerfMode::Gaming);
+
+    // Already in `Gaming`: focusing a matching game short-circuits without calling `apply_mode`
+    // (strictly side-effect-free, zero `pw-metadata` spawn).
+    assert!(
+        orch.on_focused_window_changed(Some(&mk_window(Some("cs2"), Some("CS2"))))
+            .await
+            .is_none()
+    );
+    // Because `auto_game_active` is false (entered via initial `work_mode`), unfocusing also no-ops.
+    assert!(orch.on_focused_window_changed(None).await.is_none());
+    assert!(
+        orch.on_focused_window_changed(Some(&mk_window(Some("firefox"), None)))
+            .await
+            .is_none()
+    );
+    assert_eq!(orch.current_mode(), PerfMode::Gaming);
+
+    // Toggle `auto_dynamic` off -> custom rule mutation -> back on still preserves state.
+    orch.set_auto_enabled(false);
+    assert!(!orch.is_auto_enabled());
+    orch.policy.custom_game_app_ids.push("org.example.custom".into());
+    assert!(
+        orch.on_focused_window_changed(Some(&mk_window(Some("org.example.custom"), None)))
+            .await
+            .is_none()
+    );
+    orch.set_auto_enabled(true);
+    assert!(orch.is_auto_enabled());
+    assert!(
+        orch.on_focused_window_changed(Some(&mk_window(Some("org.example.custom"), None)))
+            .await
+            .is_none()
+    );
+    assert_eq!(orch.current_mode(), PerfMode::Gaming);
 }

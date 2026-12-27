@@ -3,7 +3,7 @@
 //! Owns:
 //! - Safe bounded reads of sysfs attribute files (`O_NONBLOCK`, `meta.is_file()`, hard byte cap).
 //! - Dynamic enumeration of `/sys/class/power_supply/*` with entry/battery count caps and strict
-//!   filtering for system batteries (`type == "Battery"`, `scope != "Device"`, `present != "0"`).
+//!   filtering for system batteries (`type == "Battery"`, `scope != "Device"`, `present` not absent).
 //! - Atomic `(energy_now, energy_full)` / `(charge_now, charge_full)` pair parsing so µWh and µAh
 //!   attributes are never cross-paired.
 //!
@@ -93,6 +93,12 @@ fn parse_battery_metric(dir: &Path) -> Option<BatteryMetric> {
     parse_capacity_file(&dir.join("capacity")).map(BatteryMetric::CapacityOnly)
 }
 
+/// Return `true` when a sysfs `present` attribute explicitly marks a battery bay absent
+/// (`"0"`, `"00"`, `"+0"`, `"false"` case-insensitively, or any `u64` value equal to `0`).
+fn is_present_absent(raw: &str) -> bool {
+    raw.eq_ignore_ascii_case("false") || raw.parse::<u64>().is_ok_and(|v| v == 0)
+}
+
 /// Probe system laptop batteries from the live Linux `/sys/class/power_supply` hierarchy.
 /// Returns `None` cleanly on desktops or when no readable system battery exists.
 pub fn probe_battery_status() -> Option<BatteryStatus> {
@@ -105,7 +111,8 @@ pub fn probe_battery_status() -> Option<BatteryStatus> {
 /// - Keeps only entries with `type == "Battery"` (case-insensitive).
 /// - Skips entries with `scope == "Device"` so wireless mice/keyboards/headsets on desktops
 ///   never masquerade as a laptop battery.
-/// - Skips entries with `present == "0"` (empty hot-swap / modular battery bays).
+/// - Skips entries whose `present` attribute marks the bay absent (`"0"`, `"00"`, `"false"`,
+///   or any `u64 == 0`, covering empty hot-swap / modular battery bays).
 /// - Skips entries lacking both a valid `capacity` and a complete atomic `(energy_now,
 ///   energy_full)` or `(charge_now, charge_full)` pair (`full > 0`).
 pub fn probe_battery_status_in(power_supply_root: &Path) -> Option<BatteryStatus> {
@@ -136,7 +143,7 @@ pub fn probe_battery_status_in(power_supply_root: &Path) -> Option<BatteryStatus
             continue;
         }
         if let Some(present) = read_trimmed(&dir.join("present"))
-            && present == "0"
+            && is_present_absent(&present)
         {
             continue;
         }

@@ -38,7 +38,8 @@ pub(super) fn finite_scale(scale: f64) -> f64 {
 #[inline]
 pub(super) fn finite_phase(phase: f64) -> f64 {
     if phase.is_finite() {
-        phase.rem_euclid(1.0)
+        let p = phase.rem_euclid(1.0);
+        if p >= 1.0 { 0.0 } else { p }
     } else {
         0.0
     }

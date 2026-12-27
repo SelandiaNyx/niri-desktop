@@ -13,6 +13,17 @@ use crate::niri_snap::RectF;
 
 use super::super::state::{CaptureSessionState, DraftGesture};
 
+/// Sanitizes draft stroke width against `NaN`/`±Inf`, non-positive, and extreme values so Cairo
+/// strokes and derived callout/highlighter geometry stay bounded.
+#[inline]
+pub(super) fn sanitize_draft_stroke_width(raw: f64) -> f64 {
+    if raw.is_finite() {
+        raw.clamp(0.5, 64.0)
+    } else {
+        4.0
+    }
+}
+
 pub(super) fn draw_annotating_canvas(
     cr: &Context,
     st: &CaptureSessionState,
@@ -59,11 +70,7 @@ pub(super) fn draw_annotating_canvas(
     cr.rectangle(canvas.x, canvas.y, canvas.width, canvas.height);
     cr.clip();
     cr.translate(canvas.x, canvas.y);
-    let safe_stroke = if st.stroke_width.is_finite() {
-        st.stroke_width.max(0.5)
-    } else {
-        4.0
-    };
+    let safe_stroke = sanitize_draft_stroke_width(st.stroke_width);
     cr.scale(canvas.width / doc_w, canvas.height / doc_h);
 
     for (idx, item) in st.doc.items().iter().enumerate() {
@@ -86,7 +93,7 @@ pub(super) fn draw_annotating_canvas(
                 let s = AnnotationShape::Rectangle {
                     rect: RectF::from_points(start.x, start.y, current.x, current.y),
                     color: st.color,
-                    stroke_width: st.stroke_width,
+                    stroke_width: safe_stroke,
                     filled: false,
                 };
                 paint_annotation_shape(cr, &s)?;
@@ -95,7 +102,7 @@ pub(super) fn draw_annotating_canvas(
                 let s = AnnotationShape::Ellipse {
                     rect: RectF::from_points(start.x, start.y, current.x, current.y),
                     color: st.color,
-                    stroke_width: st.stroke_width,
+                    stroke_width: safe_stroke,
                     filled: false,
                 };
                 paint_annotation_shape(cr, &s)?;
@@ -105,7 +112,7 @@ pub(super) fn draw_annotating_canvas(
                     start: *start,
                     end: *current,
                     color: st.color,
-                    stroke_width: st.stroke_width,
+                    stroke_width: safe_stroke,
                 };
                 paint_annotation_shape(cr, &s)?;
             }
@@ -113,7 +120,7 @@ pub(super) fn draw_annotating_canvas(
                 let s = AnnotationShape::Pen {
                     points: points.clone(),
                     color: st.color,
-                    stroke_width: st.stroke_width,
+                    stroke_width: safe_stroke,
                 };
                 paint_annotation_shape(cr, &s)?;
             }
@@ -121,7 +128,7 @@ pub(super) fn draw_annotating_canvas(
                 let s = AnnotationShape::Highlighter {
                     points: points.clone(),
                     color: st.color,
-                    stroke_width: st.stroke_width,
+                    stroke_width: safe_stroke,
                 };
                 paint_annotation_shape(cr, &s)?;
             }

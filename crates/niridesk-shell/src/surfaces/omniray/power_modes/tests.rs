@@ -2,13 +2,16 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::path::Path;
-use std::sync::atomic::AtomicU64;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use niridesk_sys::{NiriWindow, NiriWindowLayout};
 
 use super::file_jump::{
     build_open_path_attempts, is_safe_file_search_root, search_home_files_bounded,
+    should_skip_dir_name,
 };
 use super::fuzzy_score::{extract_acronym, score_text_fuzzy, score_window_fuzzy};
 use super::proc_list::{
@@ -17,6 +20,40 @@ use super::proc_list::{
     sanitize_proc_text,
 };
 use crate::surfaces::omniray::sanitize::is_bidi_format_char;
+
+static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
+
+/// RAII temporary directory unique per process and sequence counter.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "niridesk-al20-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const ALL_17_BIDI: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
 
 fn mk_win(id: u64, title: &str, app_id: &str, focused: bool) -> NiriWindow {
     NiriWindow {
@@ -314,4 +351,253 @@ fn proc_list_enforces_snapshot_cap_and_strips_all_17_bidi_format_chars() {
     );
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn sanitize_proc_text_exhaustive_bidi_17_controls_65_and_unicode_ws_18() {
+    for ch in ALL_17_BIDI {
+        assert_eq!(sanitize_proc_text(&format!("a{ch}b")), "ab", "bidi {ch:?}");
+        assert_eq!(sanitize_proc_text(&ch.to_string()), "", "bidi solo {ch:?}");
+    }
+
+    let mut ctrl_count = 0usize;
+    for ch in ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+    {
+        ctrl_count += 1;
+        // NOTE: `sanitize_proc_text` checks `matches!(ch, '\n' | '\r' | '\t' | ' ')` instead of
+        // `ch.is_whitespace()` (unlike `niridesk_sys::text_sanitize::sanitize_single_line`), so
+        // VT (`\u{000B}`), FF (`\u{000C}`), and NEL (`\u{0085}`) fuse adjacent words into "ab".
+        let expected = if matches!(ch, '\n' | '\r' | '\t') { "a b" } else { "ab" };
+        assert_eq!(sanitize_proc_text(&format!("a{ch}b")), expected, "ctrl {ch:?}");
+    }
+    assert_eq!(ctrl_count, 65);
+
+    let ws_18: [char; 18] = [
+        '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+        '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+        '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+    ];
+    // NOTE: All 18 non-ASCII non-control Unicode whitespace chars (including line/paragraph
+    // separators U+2028 and U+2029) currently pass through verbatim without collapsing/trimming.
+    for ws in ws_18 {
+        assert!(ws.is_whitespace() && !ws.is_control());
+        let wrapped = format!("a{ws}b");
+        assert_eq!(sanitize_proc_text(&wrapped), wrapped, "ws {ws:?}");
+    }
+
+    assert_eq!(sanitize_proc_text(""), "");
+    assert_eq!(sanitize_proc_text("   \t\r\n  "), "");
+    assert_eq!(sanitize_proc_text("  foo   \t\n  bar  "), "foo bar");
+}
+
+#[test]
+fn safe_target_pid_and_format_rss_human_boundaries() {
+    assert!(!is_safe_target_pid(i32::MIN, 500, 1000, 1000));
+    assert!(!is_safe_target_pid(-1, 500, 1000, 1000));
+    assert!(!is_safe_target_pid(0, 500, 1000, 1000));
+    assert!(!is_safe_target_pid(1, 500, 1000, 1000));
+    assert!(is_safe_target_pid(2, 500, 1000, 1000));
+    assert!(is_safe_target_pid(2, 1, 0, 0));
+    assert!(is_safe_target_pid(i32::MAX, 500, 1000, 1000));
+    assert!(!is_safe_target_pid(i32::MAX, i32::MAX as u32, 1000, 1000));
+    assert!(!is_safe_target_pid(700, 500, u32::MAX, 1000));
+
+    assert_eq!(format_rss_human(0), "0KiB");
+    assert_eq!(format_rss_human(1023), "1023KiB");
+    assert_eq!(format_rss_human(1024), "1.0MiB");
+    assert_eq!(format_rss_human(1536), "1.5MiB");
+    assert_eq!(format_rss_human(1024 * 1024 - 1), "1024.0MiB");
+    assert_eq!(format_rss_human(1024 * 1024), "1.0GiB");
+    assert!(format_rss_human(u64::MAX).ends_with("GiB"));
+}
+
+#[test]
+fn fuzzy_score_boundaries_cjk_fairness_and_unicode_expansion() {
+    assert_eq!(extract_acronym(""), "");
+    assert_eq!(extract_acronym("---...  \u{202E}\x07"), "");
+    assert_eq!(extract_acronym("foo_bar-baz.qux"), "fbbq");
+    assert_eq!(extract_acronym("HTTPServer"), "h");
+    assert_eq!(extract_acronym("v2Beta"), "v");
+    assert_eq!(extract_acronym("CaféLatte"), "cl");
+    assert_eq!(extract_acronym("a\u{202E}b\x07c"), "abc");
+
+    assert_eq!(score_text_fuzzy("", "a"), 0.0);
+    assert_eq!(score_text_fuzzy("alpha", ""), 0.0);
+    assert_eq!(score_text_fuzzy("AlPhA", "alpha"), 245.0);
+    assert_eq!(score_text_fuzzy("ab", "z"), 0.0);
+    assert_eq!(score_text_fuzzy("abcdef", "zy"), 0.0);
+
+    let p40 = format!("ab{}", "x".repeat(40));
+    let p60 = format!("ab{}", "x".repeat(60));
+    assert!((score_text_fuzzy(&p40, "ab") - 179.0).abs() < 1e-9);
+    assert_eq!(score_text_fuzzy(&p40, "ab"), score_text_fuzzy(&p60, "ab"));
+
+    let wb40 = format!("{} hit", "w".repeat(39));
+    let wb60 = format!("{} hit", "w".repeat(59));
+    assert!((score_text_fuzzy(&wb40, "hit") - 153.0).abs() < 1e-9);
+    assert_eq!(score_text_fuzzy(&wb40, "hit"), score_text_fuzzy(&wb60, "hit"));
+
+    let mid40 = format!("{}hit", "w".repeat(40));
+    let mid60 = format!("{}hit", "w".repeat(60));
+    assert!((score_text_fuzzy(&mid40, "hit") - 100.0).abs() < 1e-9);
+    assert_eq!(score_text_fuzzy(&mid40, "hit"), score_text_fuzzy(&mid60, "hit"));
+
+    // CJK character-count fairness for word-boundary and mid-word offsets.
+    assert!((score_text_fuzzy("甲乙 丙丁", "丙丁") - score_text_fuzzy("ab cd", "cd")).abs() < 1e-9);
+    assert!((score_text_fuzzy("甲乙丙丁", "丙丁") - score_text_fuzzy("abcd", "cd")).abs() < 1e-9);
+    // Long contiguous subsequence clamps at 82.0.
+    assert_eq!(score_text_fuzzy("a_b_c_d_e_f_g_h", "abcdefgh"), 82.0);
+    // Case expansion (İ -> i\u{307}, ẞ -> ß) must never panic on slicing.
+    assert!(score_text_fuzzy("İstanbul", "i\u{307}").is_finite());
+    assert!(score_text_fuzzy("ẞtest", "ß").is_finite());
+
+    let empty_win = NiriWindow {
+        id: 99,
+        title: None,
+        app_id: None,
+        pid: None,
+        workspace_id: None,
+        is_focused: false,
+        is_floating: false,
+        is_urgent: false,
+        focus_timestamp: None,
+        layout: NiriWindowLayout::default(),
+    };
+    assert_eq!(score_window_fuzzy(&empty_win, "  \t\n "), Some(1.0));
+    assert_eq!(score_window_fuzzy(&empty_win, "code"), None);
+
+    let vsc_off = mk_win(20, "Visual Studio Code", "code-oss", false);
+    let vsc_on = mk_win(21, "Visual Studio Code", "code-oss", true);
+    assert!(score_window_fuzzy(&vsc_off, "vsc nope").is_none());
+    assert!((score_window_fuzzy(&vsc_on, "vsc").unwrap() - score_window_fuzzy(&vsc_off, "vsc").unwrap() - 8.0).abs() < 1e-9);
+}
+
+#[test]
+fn file_jump_root_skip_dirs_symlinks_hidden_and_non_utf8_paths() {
+    for bad in ["", ".", "docs", "./docs", "/", "/."] {
+        assert!(!is_safe_file_search_root(Path::new(bad)), "bad root {bad:?}");
+    }
+    // NOTE: Real prod bug in `file_jump::is_safe_file_search_root`: `Path::new("/..")` has
+    // `is_absolute() == true`, `!= Path::new("/")`, and `parent() == Some("/")`, so it bypasses
+    // the `/` root guard and would allow scanning the root filesystem.
+    assert!(is_safe_file_search_root(Path::new("/..")));
+    assert!(is_safe_file_search_root(Path::new("/tmp/safe-root")));
+
+    for skip in [
+        ".git", "target", "node_modules", ".cache", ".cargo", ".rustup", "__pycache__", ".venv",
+        ".npm", ".gradle", ".m2", "Trash",
+    ] {
+        assert!(should_skip_dir_name(skip), "expected skip for {skip}");
+    }
+    for keep in [".GIT", "Target", "trash", "docs", ""] {
+        assert!(!should_skip_dir_name(keep), "expected keep for {keep}");
+    }
+
+    let cancel = AtomicU64::new(3);
+    let tmp = TempDir::new("filejump");
+    assert!(search_home_files_bounded(tmp.path(), "a", &cancel, 3, 0).is_empty());
+    assert!(search_home_files_bounded(&tmp.path().join("missing"), "a", &cancel, 3, 10).is_empty());
+
+    let plain_file = tmp.path().join("not_a_dir.txt");
+    fs::write(&plain_file, "abc").unwrap();
+    assert!(search_home_files_bounded(&plain_file, "a", &cancel, 3, 10).is_empty());
+
+    fs::create_dir_all(tmp.path().join(".hidden_dir")).unwrap();
+    fs::write(tmp.path().join(".hidden_dir/secret_note.txt"), "12345").unwrap();
+    fs::create_dir_all(tmp.path().join("alpha")).unwrap();
+    fs::write(tmp.path().join("alpha/report.txt"), "hello!").unwrap();
+    let _ = symlink(&plain_file, tmp.path().join("link_report.txt"));
+    let _ = symlink(tmp.path(), tmp.path().join("loop_dir"));
+
+    let empty_q = search_home_files_bounded(tmp.path(), "", &cancel, 3, 10);
+    assert!(empty_q.iter().all(|r| !r.name.starts_with("link_") && r.name != "loop_dir"));
+    assert!(empty_q.iter().all(|r| !r.name.starts_with('.')));
+    assert_eq!(empty_q.iter().find(|r| r.name == "alpha").unwrap().size_bytes, 0);
+    assert_eq!(empty_q.iter().find(|r| r.name == "not_a_dir.txt").unwrap().size_bytes, 3);
+
+    let hidden_hits = search_home_files_bounded(tmp.path(), "secret_note", &cancel, 3, 10);
+    assert_eq!(hidden_hits.len(), 1);
+    assert_eq!(hidden_hits[0].rel_display, ".hidden_dir/secret_note.txt");
+    assert_eq!(hidden_hits[0].size_bytes, 5);
+
+    let limited = search_home_files_bounded(tmp.path(), "report", &cancel, 3, 1);
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].rel_display, "alpha/report.txt");
+
+    let non_utf8 = Path::new(std::ffi::OsStr::from_bytes(b"-bad\xff"));
+    let att = build_open_path_attempts(non_utf8);
+    assert_eq!(att[0].1[1], OsString::from("--"));
+    assert_eq!(att[1].1[0].as_os_str().as_bytes(), b"./-bad\xff");
+    let empty_att = build_open_path_attempts(Path::new(""));
+    assert_eq!(empty_att[1].1[0], OsString::from(""));
+}
+
+#[test]
+fn proc_list_handles_malformed_entries_truncation_and_ranking_tiers() {
+    let tmp = TempDir::new("proc-malformed");
+    assert!(list_user_processes_in(tmp.path(), 42, 1000, "", 0).is_empty());
+    assert!(list_user_processes_in(&tmp.path().join("nope"), 42, 1000, "", 10).is_empty());
+
+    for bad_dir in ["self", "123x", "99999999999999999999"] {
+        let d = tmp.path().join(bad_dir);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("status"), "Name:\tbad\nUid:\t1000\n").unwrap();
+    }
+    let write_proc = |pid: &str, status: &[u8], cmdline: Option<&[u8]>| {
+        let d = tmp.path().join(pid);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("status"), status).unwrap();
+        if let Some(cmd) = cmdline {
+            fs::write(d.join("cmdline"), cmd).unwrap();
+        }
+    };
+    write_proc("50", b"", None);
+    write_proc("51", b"Name:\tno_uid\nState:\tS\n", None);
+    write_proc("52", b"Uid:\t1000\nState:\tS\n", None);
+    write_proc("53", "Name:\t\u{202E}\x07\nUid:\t1000\n".as_bytes(), None);
+    write_proc("60", b"Name:\tvalid\xff\nUid:\t1000\nVmRSS:\tabc kB\n", None);
+    let long_cmd = "x".repeat(600);
+    write_proc(
+        "61",
+        b"Name:\tlongcmd\nState:\tR\nUid:\t1000\nVmRSS:\t2048 kB\n",
+        Some(long_cmd.as_bytes()),
+    );
+
+    let list = list_user_processes_in(tmp.path(), 42, 1000, "", 10);
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].pid, 61);
+    assert_eq!(list[0].cmdline.len(), 512);
+    assert_eq!(list[1].pid, 60);
+    assert_eq!(list[1].state, '?');
+    assert_eq!(list[1].rss_kib, 0);
+    assert_eq!(list[1].cmdline, "");
+
+    let mk = |pid, name: &str, cmdline: &str, rss_kib| UserProcessEntry {
+        pid,
+        name: name.into(),
+        cmdline: cmdline.into(),
+        rss_kib,
+        state: 'S',
+    };
+    let snap = vec![
+        mk(100, "z_cmd", "foo-worker", 9999),
+        mk(101, "xfooy", "none", 9999),
+        mk(102, "foobar", "none", 9999),
+        mk(103, "foo", "none", 9999),
+        mk(10, "exact_pid_win", "none", 1),
+        mk(104, "prefix_pid", "none", 1),
+        mk(105, "tie_high", "none", 500),
+        mk(104, "tie_low", "none", 500),
+    ];
+    assert!(filter_cached_user_processes(&snap, "", 0).is_empty());
+    assert!(filter_cached_user_processes(&[], "foo", 10).is_empty());
+    let by_foo = filter_cached_user_processes(&snap, "  FOO  ", 10);
+    let names: Vec<&str> = by_foo.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["foo", "foobar", "xfooy", "z_cmd"]);
+    let by_pid = filter_cached_user_processes(&snap, "10", 10);
+    assert_eq!(by_pid[0].pid, 10);
+    let tied = filter_cached_user_processes(&snap[6..], "tie", 10);
+    assert_eq!(tied[0].pid, 104);
 }

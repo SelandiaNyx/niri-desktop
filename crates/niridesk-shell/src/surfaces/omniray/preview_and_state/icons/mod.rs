@@ -21,6 +21,7 @@ use super::super::list_rendering::{
     texture_from_decoded_bitmap,
 };
 use super::super::query_engine::{APP_ICON_CACHE_CAP, OmniItem};
+use super::super::sanitize::is_bidi_format_char;
 /// Send-safe decoded icon bitmap stored in the bounded process-wide path cache.
 #[derive(Clone)]
 struct CachedIconBitmap {
@@ -214,6 +215,7 @@ pub(in crate::surfaces::omniray) fn enqueue_missing_lazy_icons(
         };
         if icon_name.is_empty()
             || icon_name.ends_with("-symbolic")
+            || icon_name.chars().any(|c| c.is_control() || is_bidi_format_char(c) || (!c.is_ascii() && c.is_whitespace()))
             || is_cached(icon_name)
             || failed.contains(icon_name)
             || queued.contains(icon_name)

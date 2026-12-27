@@ -168,14 +168,13 @@ fn wireless_chip_view_covers_boundaries_ties_bidi_names_and_all_kinds() {
     .unwrap();
     assert_eq!((tie.pct, tie.badge_kind), (20, BadgeKind::Warn));
 
-    // NOTE: `build_wireless_chip_view` does not clamp percentages > 100; 101 and 255 pass
-    // through verbatim with `BadgeKind::Ok`.
-    for (pct, expected) in [
-        (0, BadgeKind::Err), (10, BadgeKind::Err), (11, BadgeKind::Warn), (25, BadgeKind::Warn),
-        (26, BadgeKind::Ok), (100, BadgeKind::Ok), (101, BadgeKind::Ok), (u8::MAX, BadgeKind::Ok),
+    // Percentages > 100 are clamped to 100%.
+    for (pct, clamped, expected) in [
+        (0, 0, BadgeKind::Err), (10, 10, BadgeKind::Err), (11, 11, BadgeKind::Warn), (25, 25, BadgeKind::Warn),
+        (26, 26, BadgeKind::Ok), (100, 100, BadgeKind::Ok), (101, 100, BadgeKind::Ok), (u8::MAX, 100, BadgeKind::Ok),
     ] {
         let view = build_wireless_chip_view(&[mk_wireless("Dev", WirelessDeviceKind::Other, Some(pct))], UiLocale::EnUs).unwrap();
-        assert_eq!((view.pct, view.badge_kind), (pct, expected), "pct={pct}");
+        assert_eq!((view.pct, view.badge_kind), (clamped, expected), "pct={pct}");
     }
 
     for loc in UiLocale::ALL {
@@ -188,12 +187,11 @@ fn wireless_chip_view_covers_boundaries_ties_bidi_names_and_all_kinds() {
         }
     }
 
-    // NOTE: `build_wireless_chip_view` checks `min_dev.name.trim().is_empty()`, so a name made
-    // solely of Bidi/control chars is preserved in `raw_device_name` rather than falling back to
-    // the localized kind label; callers rely on widget-boundary sanitization (`"—"`).
+    // Names made solely of Bidi/control chars fall back to the localized kind label.
     let bidi_only = "\u{202E}\u{200B}\x07";
     let bidi_view = build_wireless_chip_view(&[mk_wireless(bidi_only, WirelessDeviceKind::Mouse, Some(50))], UiLocale::EnUs).unwrap();
-    assert_eq!((bidi_view.raw_device_name.as_deref(), bidi_view.localized_label), (Some(bidi_only), None));
+    assert_eq!(bidi_view.raw_device_name, None);
+    assert!(bidi_view.localized_label.as_deref().is_some_and(|s| !s.is_empty()));
     assert_eq!(sanitize_tile_display_text(bidi_only, 64), "");
 
     let many: Vec<_> = (0..50)
@@ -340,11 +338,13 @@ fn vpn_classifier_edge_cases_operstate_and_malformed_names() {
     assert_eq!((two_nm.badge_text.as_str(), two_nm.detail_is_raw), ("2 在线", false));
     assert_eq!(validate_single_language_copy(UiLocale::ZhCn, &two_nm.detail_text), Ok(()));
 
-    // NOTE: Bidi/control-only WG interface passes `!trim().is_empty()`, relying on the widget
-    // layer (`apply_cockpit_tile_view`) to sanitize it to "—".
+    // Bidi/control-only WG interface falls back to localized tunnel text instead of raw garbage.
     let bidi_wg = classify_vpn_signal(&[mk_wg("\u{202E}\x07", "up")], &[], UiLocale::EnUs);
-    assert!(bidi_wg.detail_is_raw);
-    assert_eq!(sanitize_tile_display_text(&bidi_wg.detail_text, 64), "");
+    assert!(!bidi_wg.detail_is_raw);
+    assert_eq!(bidi_wg.detail_text, "Encrypted tunnel up");
+    let bidi_wg_fallthrough = classify_vpn_signal(&[mk_wg("\u{202E}\x07", "up")], &[mk_nm("\u{202E}Office\x07VPN", true, true)], UiLocale::EnUs);
+    assert!(bidi_wg_fallthrough.detail_is_raw);
+    assert_eq!(bidi_wg_fallthrough.detail_text, "OfficeVPN");
 }
 
 #[test]
@@ -364,16 +364,17 @@ fn proxy_classifier_edge_cases_bidi_and_secret_hygiene() {
         validate_single_language_copy(loc, &view.detail_text).unwrap();
     }
 
-    // NOTE: `starts_with("socks")` labels `socks4://` and arbitrary `"socksfoo"` as SOCKS5.
+    // `socks4://` is distinguished from SOCKS5 and arbitrary `"socksfoo"` maps to generic All Traffic.
     let socks4 = classify_proxy_signal(&SystemProxyConfig { enabled: true, all_proxy: "\u{00A0}socks4://127.0.0.1:1080\u{3000}".into(), ..Default::default() }, UiLocale::EnUs);
-    assert_eq!(socks4.detail_text, "SOCKS5 Proxy");
+    assert_eq!(socks4.detail_text, "SOCKS4 Proxy");
+    let socksfoo = classify_proxy_signal(&SystemProxyConfig { enabled: true, all_proxy: "socksfoo://127.0.0.1:1080".into(), ..Default::default() }, UiLocale::EnUs);
+    assert_eq!(socksfoo.detail_text, "All Traffic");
 
-    // NOTE: Bidi prefix is not stripped by `trim()`, so `\u{202E}socks5://...` is classified
-    // as generic "All Traffic" instead of SOCKS5, and Bidi-only `http_proxy` sets `has_http`.
+    // Bidi/control characters are stripped before emptiness and scheme checks.
     let bidi_socks = classify_proxy_signal(&SystemProxyConfig { enabled: true, all_proxy: "\u{202E}socks5://127.0.0.1:1080".into(), ..Default::default() }, UiLocale::EnUs);
-    assert_eq!(bidi_socks.detail_text, "All Traffic");
+    assert_eq!(bidi_socks.detail_text, "SOCKS5 Proxy");
     let bidi_http = classify_proxy_signal(&SystemProxyConfig { enabled: true, http_proxy: "\u{202E}\x07".into(), ..Default::default() }, UiLocale::EnUs);
-    assert_eq!(bidi_http.detail_text, "HTTP / HTTPS");
+    assert_eq!(bidi_http.detail_text, "Enabled");
 
     let ws_only = classify_proxy_signal(
         &SystemProxyConfig { enabled: true, http_proxy: " \t\u{00A0}".into(), https_proxy: "\r\n".into(), all_proxy: "\u{3000}".into(), no_proxy: String::new() },
@@ -400,16 +401,15 @@ fn echo_cancel_classifier_exhaustive_32_state_matrix() {
 
 #[test]
 fn timers_classifier_covers_case_sensitivity_and_zero_active_failed() {
-    // NOTE: `active_state` comparisons are case-sensitive (`== "active"` / `== "failed"`),
-    // unlike `WireGuardInterfaceInfo::operstate` which uses `eq_ignore_ascii_case`.
+    // `active_state` matches case-insensitively (without trimming padded whitespace).
     let uppercase = classify_timers_signal(&[mk_timer("a.timer", "ACTIVE"), mk_timer("b.timer", "FAILED"), mk_timer("c.timer", " active ")], &[], UiLocale::EnUs);
-    assert_eq!((uppercase.badge_kind, uppercase.badge_text.as_str(), uppercase.detail_text.as_str()), (BadgeKind::Neutral, "Idle", "3 timers configured"));
+    assert_eq!((uppercase.badge_kind, uppercase.badge_text.as_str(), uppercase.detail_text.as_str()), (BadgeKind::Err, "1 Failed", "1 active timers"));
 
     let failed_zero = classify_timers_signal(&[mk_timer("broken.timer", "failed")], &[], UiLocale::EnUs);
-    assert_eq!((failed_zero.badge_kind, failed_zero.badge_text.as_str(), failed_zero.detail_text.as_str()), (BadgeKind::Err, "1 Failed", "0 active timers"));
+    assert_eq!((failed_zero.badge_kind, failed_zero.badge_text.as_str(), failed_zero.detail_text.as_str()), (BadgeKind::Err, "1 Failed", "1 sys · 0 user failed"));
 
-    let failed_zero_zh = classify_timers_signal(&[], &[mk_timer("broken.timer", "failed")], UiLocale::ZhCn);
-    assert_eq!((failed_zero_zh.badge_kind, failed_zero_zh.badge_text.as_str(), failed_zero_zh.detail_text.as_str()), (BadgeKind::Err, "1 异常", "0 个定时器运行中"));
+    let failed_zero_zh = classify_timers_signal(&[], &[mk_timer("broken.timer", "FAILED")], UiLocale::ZhCn);
+    assert_eq!((failed_zero_zh.badge_kind, failed_zero_zh.badge_text.as_str(), failed_zero_zh.detail_text.as_str()), (BadgeKind::Err, "1 异常", "0 系统 · 1 用户异常"));
     validate_single_language_copy(UiLocale::ZhCn, &failed_zero_zh.detail_text).unwrap();
 }
 

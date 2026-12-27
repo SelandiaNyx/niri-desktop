@@ -180,19 +180,30 @@ fn parse_audio_format_pod_body_skips_zero_and_unaligned_size_props_and_exact_end
     body.extend_from_slice(&SPA_AUDIO_FORMAT_F32P.to_ne_bytes());
     assert_eq!(parse_audio_format_pod_body(&body), (Some(4), Some(true)));
 
-    // NOTE: `parse_audio_format_pod_body` does not validate `value_type == SPA_TYPE_ID`, so a
-    // non-ID property with `key == SPA_FORMAT_AUDIO_FORMAT` and `val_size >= 4` is still decoded
-    // as a bare `u32` (harmless for fixated `SPA_PARAM_FORMAT`, risky if passed a `Choice` pod).
+    // Non-`SPA_TYPE_ID` properties (e.g. a `Choice` pod) with `key == SPA_FORMAT_AUDIO_FORMAT`
+    // must be ignored rather than misdecoded as a bare `u32` format ID.
     let mut non_id = Vec::new();
     non_id.extend_from_slice(&SPA_TYPE_OBJECT_FORMAT.to_ne_bytes());
     non_id.extend_from_slice(&SPA_PARAM_FORMAT.to_ne_bytes());
+    push_pod_prop_raw(&mut non_id, SPA_FORMAT_AUDIO_FORMAT, 99, &0u32.to_ne_bytes());
+    push_pod_prop_raw(
+        &mut non_id,
+        SPA_FORMAT_AUDIO_FORMAT,
+        19, // SPA_TYPE_Choice
+        &SPA_AUDIO_FORMAT_F32P.to_ne_bytes(),
+    );
+    assert_eq!(parse_audio_format_pod_body(&non_id), (None, None));
+
+    // A valid `SPA_TYPE_ID` format property after non-ID ones still parses cleanly, and a
+    // trailing non-ID property must not overwrite the previously decoded value.
+    push_pod_prop_u32(&mut non_id, SPA_FORMAT_AUDIO_FORMAT, SPA_AUDIO_FORMAT_F32P);
     push_pod_prop_raw(
         &mut non_id,
         SPA_FORMAT_AUDIO_FORMAT,
         99,
-        &0u32.to_ne_bytes(),
+        &SPA_AUDIO_FORMAT_F32_LE.to_ne_bytes(),
     );
-    assert_eq!(parse_audio_format_pod_body(&non_id), (None, Some(false)));
+    assert_eq!(parse_audio_format_pod_body(&non_id), (None, Some(true)));
 }
 
 #[test]

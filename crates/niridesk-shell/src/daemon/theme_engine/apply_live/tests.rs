@@ -225,12 +225,9 @@ fn sanitize_theme_err_token_handles_all_65_c0_c1_controls_exhaustively() {
         assert!(ch.is_control(), "expected control for U+{:04X}", ch as u32);
         assert_eq!(sanitize_theme_err_token(&ch.to_string()), "", "U+{:04X}", ch as u32);
         let between = sanitize_theme_err_token(&format!("bad{ch}preset"));
-        if matches!(ch, '\r' | '\n' | '\t') {
+        if ch.is_whitespace() {
             assert_eq!(between, "bad preset", "expected space collapse for U+{:04X}", ch as u32);
         } else {
-            // NOTE: Unlike `niridesk_sys::text_sanitize::sanitize_single_line`, `sanitize_theme_err_token`
-            // drops VT (\x0B), FF (\x0C), and NEL (\u{0085}) without turning them into word separators,
-            // so those three fuse adjacent tokens ("bad\x0Bpreset" -> "badpreset").
             assert_eq!(between, "badpreset", "expected drop for U+{:04X}", ch as u32);
         }
     }

@@ -235,11 +235,13 @@ fn xkb_options_handle_empty_whitespace_and_all_builtin_codes() {
 fn parse_xkb_option_handles_malformed_and_edge_shapes() {
     assert_eq!(parse_xkb_option(""), (String::new(), String::new()));
     assert_eq!(parse_xkb_option("   "), (String::new(), String::new()));
-    // NOTE: `parse_xkb_option` calls `strip_suffix(')')` before trimming `code`, so trailing
-    // whitespace after `)` prevents variant extraction (returns whole trimmed string as layout).
     assert_eq!(
         parse_xkb_option(" us ( intl ) "),
-        ("us ( intl )".into(), String::new())
+        ("us".into(), "intl".into())
+    );
+    assert_eq!(
+        parse_xkb_option("\tus(intl)\r\n"),
+        ("us".into(), "intl".into())
     );
     assert_eq!(
         parse_xkb_option("us ( intl )"),

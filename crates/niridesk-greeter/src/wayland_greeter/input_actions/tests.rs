@@ -15,12 +15,32 @@ use niridesk_ipc::UiLocale;
 use niridesk_lock::security::SecretPasswordBuffer;
 use niridesk_lock::xkb::XkbKeyboardState;
 
-use super::super::shm_surface::{ActivePamChallenge, ERROR_BANNER_DURATION, WorkerCmd, WorkerEvent};
+use super::super::shm_surface::{
+    ActivePamChallenge, ERROR_BANNER_DURATION, EVDEV_KEY_DOWN, EVDEV_KEY_F2, EVDEV_KEY_F3,
+    EVDEV_KEY_F11, EVDEV_KEY_F12, EVDEV_KEY_TAB, EVDEV_KEY_UP, WorkerCmd, WorkerEvent,
+};
 use super::super::state::GreeterState;
 use super::{compute_auth_visual_state, compute_pam_banner};
 use crate::ipc::AuthMessageType;
+use crate::power::PowerAction;
 use crate::renderer::{GreeterAuthVisualState, GreeterFocus, HoveredTarget};
 use crate::session::{DesktopSession, LoginUser};
+
+const ALL_17_BIDI: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+    '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+    '\u{2068}', '\u{2069}', '\u{FEFF}',
+];
+
+const NON_CONTROL_UNICODE_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+    '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+];
+
+const EVDEV_KEY_ESC: u32 = 1;
+const EVDEV_KEY_ENTER: u32 = 28;
+const EVDEV_KEY_BACKSPACE: u32 = 14;
 
 fn make_state(users: Vec<LoginUser>) -> (GreeterState, mpsc::Receiver<WorkerCmd>) {
     let Some(mut xkb) = XkbKeyboardState::new() else {
@@ -214,16 +234,10 @@ fn keyboard_enforces_username_and_visible_challenge_caps_and_backspace_target() 
     });
     state.handle_key_event(30, true); // 'a' -> hits 256
     state.handle_key_event(30, true); // dropped at cap
-    let len_after_insert = state
-        .active_challenge
-        .as_ref()
-        .map(|c| c.visible_text.len());
+    let len_after_insert = state.active_challenge.as_ref().map(|c| c.visible_text.len());
     assert_eq!(len_after_insert, Some(256));
     assert!(state.pop_active_input_char());
-    let len_after_pop = state
-        .active_challenge
-        .as_ref()
-        .map(|c| c.visible_text.len());
+    let len_after_pop = state.active_challenge.as_ref().map(|c| c.visible_text.len());
     assert_eq!(len_after_pop, Some(255));
 
     // Releasing held backspace clears repeat tracking even while verifying.
@@ -320,4 +334,315 @@ fn visual_state_and_pam_banner_respect_precedence_and_reduced_motion() {
         visible_text: String::new(),
     };
     assert!(compute_pam_banner(Some(&blank)).is_none());
+}
+
+#[test]
+fn apply_insert_text_filters_17_bidi_65_controls_and_18_unicode_ws() {
+    let (mut state, _rx) = make_state(two_users());
+
+    // Username mode rejects all 17 Bidi chars, all 65 C0+C1 controls, and all 25 Unicode WS.
+    state.focus = GreeterFocus::Username;
+    state.username_text.clear();
+    for ch in ALL_17_BIDI {
+        assert!(!state.apply_insert_text(&ch.to_string()), "bidi {ch:?}");
+    }
+    let controls: Vec<char> = ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+        .collect();
+    assert_eq!(controls.len(), 65);
+    for ch in &controls {
+        assert!(!state.apply_insert_text(&ch.to_string()), "ctrl {ch:?}");
+    }
+    for ws in [' '].into_iter().chain(NON_CONTROL_UNICODE_WS_18) {
+        assert!(!state.apply_insert_text(&ws.to_string()), "ws {ws:?}");
+    }
+    assert!(state.username_text.is_empty());
+
+    // Mixed input keeps only valid printable scalars.
+    assert!(state.apply_insert_text("a\u{202E}\x07\u{00A0} b\u{2066}"));
+    assert_eq!(state.username_text, "ab");
+
+    // Visible PAM challenge rejects Bidi & C0/C1 controls, but accepts the 19 non-control WS chars.
+    state.focus = GreeterFocus::Password;
+    state.active_challenge = Some(ActivePamChallenge {
+        prompt_type: AuthMessageType::Visible,
+        prompt: "Code:".to_string(),
+        banner: None,
+        visible_text: String::new(),
+    });
+    for ch in ALL_17_BIDI {
+        assert!(!state.apply_insert_text(&ch.to_string()), "vis bidi {ch:?}");
+    }
+    for ch in &controls {
+        assert!(!state.apply_insert_text(&ch.to_string()), "vis ctrl {ch:?}");
+    }
+    for ws in [' '].into_iter().chain(NON_CONTROL_UNICODE_WS_18) {
+        assert!(state.apply_insert_text(&ws.to_string()), "vis ws {ws:?}");
+    }
+    assert_eq!(state.active_challenge.as_ref().map(|c| c.visible_text.chars().count()), Some(19));
+}
+
+#[test]
+fn apply_insert_text_respects_utf8_byte_boundaries_without_overshoot() {
+    let (mut state, _rx) = make_state(two_users());
+
+    // Username cap: 64 bytes.
+    state.focus = GreeterFocus::Username;
+    state.username_text = "a".repeat(62);
+    assert!(!state.apply_insert_text("🦀")); // 4 bytes would reach 66
+    assert_eq!(state.username_text.len(), 62);
+    assert!(state.apply_insert_text("é")); // 2 bytes fits exactly at 64
+    assert_eq!(state.username_text.len(), 64);
+    assert!(state.pop_active_input_char());
+    assert_eq!(state.username_text.len(), 62);
+
+    // Visible challenge cap: 256 bytes.
+    state.focus = GreeterFocus::Password;
+    state.active_challenge = Some(ActivePamChallenge {
+        prompt_type: AuthMessageType::Visible,
+        prompt: "Code:".to_string(),
+        banner: None,
+        visible_text: "x".repeat(253),
+    });
+    assert!(!state.apply_insert_text("🦀")); // 4 bytes would reach 257
+    assert!(state.apply_insert_text("中")); // 3 bytes fits exactly at 256
+    assert_eq!(state.active_challenge.as_ref().map(|c| c.visible_text.len()), Some(256));
+    assert!(state.pop_active_input_char());
+    assert_eq!(state.active_challenge.as_ref().map(|c| c.visible_text.len()), Some(253));
+
+    // Empty insert returns false without mutating needs_redraw, but clears pending power confirm.
+    state.needs_redraw = false;
+    state.pending_power_confirm = Some((PowerAction::Reboot, Instant::now()));
+    assert!(!state.apply_insert_text(""));
+    assert!(state.pending_power_confirm.is_none());
+    assert!(!state.needs_redraw);
+}
+
+#[test]
+fn auth_flow_guards_and_session_user_cycling_edges() {
+    let (mut state, rx) = make_state(two_users());
+    let mut alt = DesktopSession::default_niri(); alt.name = "Alt".to_string(); state.sessions.push(alt);
+
+    // Multi-session cycling wraps and clears pending power confirm.
+    state.pending_power_confirm = Some((PowerAction::PowerOff, Instant::now()));
+    state.cycle_session();
+    assert_eq!(state.active_session_idx, 1);
+    assert!(state.pending_power_confirm.is_none());
+    state.cycle_session();
+    assert_eq!(state.active_session_idx, 0);
+
+    // While verifying, cycle_session / cycle_user / toggle_username_focus / submit are no-ops.
+    state.verifying = true;
+    state.active_challenge = Some(ActivePamChallenge {
+        prompt_type: AuthMessageType::Secret,
+        prompt: "OTP:".to_string(),
+        banner: None,
+        visible_text: String::new(),
+    });
+    state.cycle_session();
+    state.cycle_user(1);
+    state.toggle_username_focus();
+    state.arm_or_execute_power(PowerAction::Reboot);
+    state.submit_credentials();
+    assert_eq!(state.active_session_idx, 0);
+    assert_eq!(state.active_user_idx, 0);
+    assert!(state.active_challenge.is_some());
+    assert!(state.pending_power_confirm.is_none());
+    assert!(rx.try_recv().is_err());
+
+    // NOTE: In auth_flow.rs, `cycle_user` clears `error_started` but leaves `error_detail` set,
+    // unlike `submit_credentials` and `KeyPressAction::Clear` which clear both.
+    state.verifying = false;
+    state.error_started = Some(Instant::now());
+    state.error_detail = Some("old error".to_string());
+    state.cycle_user(-3); // rem_euclid wraps to index 1
+    assert_eq!(state.active_user_idx, 1);
+    assert_eq!(state.username_text, "bob");
+    assert!(state.error_started.is_none());
+    assert_eq!(state.error_detail.as_deref(), Some("old error"));
+    assert!(matches!(rx.try_recv(), Ok(WorkerCmd::Cancel)));
+
+    // toggle_username_focus restores active user if blank when returning to password.
+    state.toggle_username_focus();
+    assert_eq!(state.focus, GreeterFocus::Username);
+    state.username_text = "  ".to_string();
+    state.toggle_username_focus();
+    assert_eq!(state.focus, GreeterFocus::Password);
+    assert_eq!(state.username_text, "bob");
+
+    // Normal login trims username and counts UTF-8 chars (not bytes) for password.
+    state.username_text = "  alice  ".to_string();
+    state.password.push_utf8("é中");
+    state.submit_credentials();
+    assert_eq!(state.verifying_char_count, 2);
+    assert!(state.password.is_empty());
+    match rx.try_recv() {
+        Ok(WorkerCmd::BeginLogin { username, secret, .. }) => {
+            assert_eq!(username, "alice");
+            assert_eq!(secret.0, "é中".as_bytes());
+        }
+        _ => panic!("expected WorkerCmd::BeginLogin"),
+    }
+
+    // NOTE: For Visible PAM challenges, `submit_credentials` stores `secret_bytes.len()` (bytes)
+    // in `verifying_char_count`, whereas normal login stores `password.char_count()` (scalars).
+    state.verifying = false;
+    state.active_challenge = Some(ActivePamChallenge {
+        prompt_type: AuthMessageType::Visible,
+        prompt: "Code:".to_string(),
+        banner: None,
+        visible_text: "é".to_string(),
+    });
+    state.submit_credentials();
+    assert_eq!(state.verifying_char_count, 2);
+}
+
+#[test]
+fn hotkeys_and_clear_precedence_and_power_arming() {
+    let (mut state, rx) = make_state(two_users());
+    let mut alt = DesktopSession::default_niri(); alt.name = "Alt".to_string(); state.sessions.push(alt);
+
+    // F2 cycles session, F3 cycles user, Tab toggles username focus.
+    state.handle_key_event(EVDEV_KEY_F2, true);
+    assert_eq!(state.active_session_idx, 1);
+    state.handle_key_event(EVDEV_KEY_F3, true);
+    assert_eq!(state.active_user_idx, 1);
+    state.handle_key_event(EVDEV_KEY_TAB, true);
+    assert_eq!(state.focus, GreeterFocus::Username);
+
+    // Up/Down cycle user while focused on username with multiple users.
+    state.handle_key_event(EVDEV_KEY_UP, true);
+    assert_eq!(state.active_user_idx, 0);
+    state.handle_key_event(EVDEV_KEY_DOWN, true);
+    assert_eq!(state.active_user_idx, 1);
+
+    // Enter in Username focus restores blank username and returns focus to Password.
+    state.username_text = " ".to_string();
+    state.handle_key_event(EVDEV_KEY_ENTER, true);
+    assert_eq!(state.focus, GreeterFocus::Password);
+    assert_eq!(state.username_text, "bob");
+    assert!(rx.try_recv().is_err());
+
+    // F11 arms Reboot; F12 replaces pending action with PowerOff (neither executes on first press).
+    state.handle_key_event(EVDEV_KEY_F11, true);
+    assert_eq!(state.pending_power_confirm.map(|(a, _)| a), Some(PowerAction::Reboot));
+    state.handle_key_event(EVDEV_KEY_F12, true);
+    assert_eq!(state.pending_power_confirm.map(|(a, _)| a), Some(PowerAction::PowerOff));
+
+    // Esc clears pending_power_confirm first before clearing challenge or password.
+    state.password.push_utf8("pw");
+    state.active_challenge = Some(ActivePamChallenge {
+        prompt_type: AuthMessageType::Secret,
+        prompt: "OTP:".to_string(),
+        banner: None,
+        visible_text: String::new(),
+    });
+    state.handle_key_event(EVDEV_KEY_ESC, true);
+    assert!(state.pending_power_confirm.is_none());
+    assert!(state.active_challenge.is_some());
+    assert!(!state.password.is_empty());
+
+    // Next Esc cancels the active challenge and clears password.
+    state.handle_key_event(EVDEV_KEY_ESC, true);
+    assert!(state.active_challenge.is_none());
+    assert!(state.password.is_empty());
+    assert!(matches!(rx.try_recv(), Ok(WorkerCmd::Cancel)));
+
+    // Releasing an unrelated key keeps held_backspace_key intact.
+    state.held_backspace_key = Some(EVDEV_KEY_BACKSPACE);
+    state.handle_key_event(30, false);
+    assert_eq!(state.held_backspace_key, Some(EVDEV_KEY_BACKSPACE));
+    state.handle_key_event(EVDEV_KEY_BACKSPACE, false);
+    assert!(state.held_backspace_key.is_none());
+}
+
+#[test]
+fn visual_state_motion_enabled_clock_skew_and_pam_banner_fallbacks() {
+    let now = Instant::now();
+    let future = now + Duration::from_secs(5);
+    let motion = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+    let mut pw = SecretPasswordBuffer::new();
+
+    // Future start_instant / verifying_started must saturate cleanly to 0.0 (no panic).
+    assert!(matches!(
+        compute_auth_visual_state(
+            now, &motion, true, false, Some(future), 0, None, None, 0, None, &pw, future,
+        ),
+        GreeterAuthVisualState::StartingSession { spinner_phase } if spinner_phase == 0.0
+    ));
+    assert!(matches!(
+        compute_auth_visual_state(
+            now, &motion, false, true, None, 4, None, None, 0, None, &pw, future,
+        ),
+        GreeterAuthVisualState::Verifying { char_count: 4, spinner_phase } if spinner_phase == 0.0
+    ));
+    assert!(matches!(
+        compute_auth_visual_state(
+            now, &motion, false, false, None, 0, None, None, 0, None, &pw, future,
+        ),
+        GreeterAuthVisualState::Idle { breath_phase } if breath_phase == 0.0
+    ));
+
+    // Active Visible challenge outranks unexpired Error banner.
+    let visible = ActivePamChallenge {
+        prompt_type: AuthMessageType::Visible,
+        prompt: "Code:".to_string(),
+        banner: None,
+        visible_text: "42".to_string(),
+    };
+    assert!(matches!(
+        compute_auth_visual_state(
+            now, &motion, false, false, None, 0, Some(&visible), Some(now), 1, Some("err"), &pw, now,
+        ),
+        GreeterAuthVisualState::TypingVisible { prompt: "Code:", text: "42" }
+    ));
+
+    // Error boundary: exact ERROR_BANNER_DURATION counts as expired and falls back to TypingSecret.
+    pw.push_utf8("x");
+    assert!(matches!(
+        compute_auth_visual_state(
+            now, &motion, false, false, None, 0, None, Some(now - ERROR_BANNER_DURATION), 1, Some("e"), &pw, now,
+        ),
+        GreeterAuthVisualState::TypingSecret { char_count: 1 }
+    ));
+
+    // Unexpired Error with motion enabled produces a finite shake offset.
+    let err = compute_auth_visual_state(
+        now, &motion, false, false, None, 0, None, Some(now - Duration::from_millis(50)), 1, Some("bad"), &pw, now,
+    );
+    assert!(matches!(
+        err,
+        GreeterAuthVisualState::Error { failed_attempts: 1, shake_offset_px, detail: Some("bad") } if shake_offset_px.is_finite()
+    ));
+
+    // PAM banner fallbacks.
+    assert!(compute_pam_banner(None).is_none());
+    let prompt_only = ActivePamChallenge {
+        prompt_type: AuthMessageType::Error,
+        prompt: "Retry:".to_string(),
+        banner: Some("  ".to_string()),
+        visible_text: String::new(),
+    };
+    assert_eq!(compute_pam_banner(Some(&prompt_only)).map(|b| (b.kind, b.message)), Some((AuthMessageType::Error, "Retry:")));
+    let banner_overrides_error = ActivePamChallenge {
+        prompt_type: AuthMessageType::Error,
+        prompt: "Retry:".to_string(),
+        banner: Some("Locked".to_string()),
+        visible_text: String::new(),
+    };
+    assert_eq!(compute_pam_banner(Some(&banner_overrides_error)).map(|b| (b.kind, b.message)), Some((AuthMessageType::Info, "Locked")));
+
+    // Double global remove and missing pointer output are safe no-ops.
+    let (mut state, _rx) = make_state(two_users());
+    state.pointer_output = Some(999);
+    state.hovered = Some(HoveredTarget::SubmitButton);
+    state.needs_redraw = false;
+    state.update_pointer_hover();
+    assert!(state.hovered.is_none());
+    assert!(state.needs_redraw);
+    state.handle_global_remove(42);
+    state.handle_global_remove(42);
+    assert!(state.seat_global_name.is_none());
+    state.handle_pointer_click();
 }

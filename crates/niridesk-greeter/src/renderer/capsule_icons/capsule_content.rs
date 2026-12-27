@@ -188,7 +188,7 @@ fn draw_typing_visible_content(
     let pole = if dark { Rgb::WHITE } else { Rgb::BLACK };
     let clean_text = sanitize_visible_input(text, MAX_VISIBLE_INPUT_CHARS);
     let clean_prompt = sanitize_prompt_display(prompt, MAX_VISIBLE_PROMPT_CHARS);
-    let is_placeholder = text.is_empty();
+    let is_placeholder = clean_text.is_empty();
     let show_text = if is_placeholder {
         if !clean_prompt.is_empty() {
             clean_prompt.as_str()

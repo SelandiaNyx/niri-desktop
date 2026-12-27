@@ -154,10 +154,12 @@ fn parses_etc_shells_rejects_bidi_controls_unicode_ws_and_handles_crlf() {
         );
     }
 
-    // NOTE: `parse_etc_shells` intentionally does not enforce the 256-byte limit checked later by
-    // `build_chsh_args_with_shells`; overlong entries are filtered at `build_chsh_args_with_shells`.
-    let overlong = format!("/{}", "a".repeat(300));
-    assert_eq!(parse_etc_shells(&overlong), vec![overlong]);
+    // Enforce the same 256-byte path limit as `build_chsh_args_with_shells`.
+    let exact_256 = format!("/{}", "a".repeat(255));
+    let overlong_257 = format!("/{}", "a".repeat(256));
+    let overlong_300 = format!("/{}", "a".repeat(300));
+    let len_raw = format!("{exact_256}\n{overlong_257}\n{overlong_300}\n/bin/ok\n");
+    assert_eq!(parse_etc_shells(&len_raw), vec![exact_256, "/bin/ok".into()]);
 }
 
 #[test]
@@ -225,13 +227,15 @@ maxuid:x:4294967295:4294967295:Max:/nonexistent:/usr/bin/nologin\r\n";
         Some(("maxuid".into(), "Max".into(), "/usr/bin/nologin".into()))
     );
 
-    // NOTE: `parse_etc_passwd_for_uid` relies on Rust `str::parse::<u32>()`, which accepts a
-    // non-canonical leading `+` sign in the UID field (e.g. `+2000` parses as `2000`).
-    let plus_uid = "quirk:x:+2000:2000:Quirk:/home/quirk:/bin/sh\n";
-    assert_eq!(
-        parse_etc_passwd_for_uid(plus_uid, 2000),
-        Some(("quirk".into(), "Quirk".into(), "/bin/sh".into()))
-    );
+    // Non-canonical UID strings (e.g. leading `+` sign or empty field) must be rejected.
+    for bad_uid in ["+2000", "+0", ""] {
+        let bad_row = format!("quirk:x:{bad_uid}:2000:Quirk:/home/quirk:/bin/sh\n");
+        assert!(
+            parse_etc_passwd_for_uid(&bad_row, 2000).is_none()
+                && parse_etc_passwd_for_uid(&bad_row, 0).is_none(),
+            "expected UID '{bad_uid}' to be rejected"
+        );
+    }
 }
 
 #[test]
@@ -536,11 +540,24 @@ fn greeter_wallpaper_validation_covers_formats_magic_and_symlinks() {
         Err(SystemOpsError::Validation(_))
     ));
 
-    // NOTE: `validate_greeter_wallpaper_source` verifies extension and magic independently, so a
-    // file with valid PNG magic bytes named `.jpg` is accepted.
-    let mismatch = tmp.0.join("png_named.jpg");
-    fs::write(&mismatch, b"\x89PNG\r\n\x1a\n").expect("write mismatched image");
-    assert!(validate_greeter_wallpaper_source(&mismatch).is_ok());
+    // Detected magic format must match the extension family (no cross-format spoofing).
+    for (name, bytes) in [
+        ("png_named.jpg", b"\x89PNG\r\n\x1a\n".as_slice()),
+        ("png_named.jpeg", b"\x89PNG\r\n\x1a\n".as_slice()),
+        ("png_named.webp", b"\x89PNG\r\n\x1a\n".as_slice()),
+        ("jpg_named.png", b"\xff\xd8\xff\xe0\x00\x10JFIF".as_slice()),
+        ("jpg_named.webp", b"\xff\xd8\xff\xe0\x00\x10JFIF".as_slice()),
+        ("webp_named.png", b"RIFF\x00\x00\x00\x00WEBP".as_slice()),
+        ("webp_named.jpg", b"RIFF\x00\x00\x00\x00WEBP".as_slice()),
+        ("webp_named.jpeg", b"RIFF\x00\x00\x00\x00WEBP".as_slice()),
+    ] {
+        let mismatch = tmp.0.join(name);
+        fs::write(&mismatch, bytes).expect("write mismatched image");
+        assert!(
+            matches!(validate_greeter_wallpaper_source(&mismatch), Err(SystemOpsError::Validation(_))),
+            "expected extension/magic mismatch '{name}' to fail Validation"
+        );
+    }
 
     assert_eq!(GREETD_CONFIG_PATH, "/etc/greetd/config.toml");
     assert_eq!(
@@ -560,6 +577,8 @@ async fn async_polkit_entrypoints_reject_invalid_inputs_before_spawn() {
     std::os::unix::fs::symlink(tmp.0.join("missing.png"), &dangling).expect("create dangling");
     let spoofed = tmp.0.join("spoofed.png");
     fs::write(&spoofed, b"not-an-image").expect("write spoofed");
+    let mismatched = tmp.0.join("png_named.jpg");
+    fs::write(&mismatched, b"\x89PNG\r\n\x1a\n").expect("write mismatched");
     let bmp = tmp.0.join("nope.bmp");
 
     assert!(matches!(
@@ -592,6 +611,10 @@ async fn async_polkit_entrypoints_reject_invalid_inputs_before_spawn() {
     ));
     assert!(matches!(
         sync_wallpaper_to_greeter_via_polkit(&spoofed).await,
+        Err(SystemOpsError::Validation(_))
+    ));
+    assert!(matches!(
+        sync_wallpaper_to_greeter_via_polkit(&mismatched).await,
         Err(SystemOpsError::Validation(_))
     ));
     assert!(matches!(

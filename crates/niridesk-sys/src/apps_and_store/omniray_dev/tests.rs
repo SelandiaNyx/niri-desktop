@@ -486,16 +486,18 @@ fn base64_and_url_codecs_cover_all_65_controls_17_bidi_and_truncation() {
     }
     assert_eq!((allowed_url_controls, rejected_url_controls), (3, 62));
 
-    // NOTE: Prod gap — `eval_url_decode` and `eval_b64_decode` only check `char::is_control()`,
-    // so all 17 Bidi/invisible format chars (e.g. `%E2%80%AE` for U+202E RLO) currently pass
-    // through raw in `primary_output` instead of being rejected / shown as hex.
+    // All 17 Bidi/invisible format chars (e.g. `%E2%80%AE` for U+202E RLO) are rejected by
+    // `eval_url_decode` and force binary hex fallback in `eval_b64_decode`.
     for ch in ALL_17_BIDI {
         let mut buf = [0_u8; 4];
         let s: &str = ch.encode_utf8(&mut buf);
         let pct: String = s.as_bytes().iter().map(|b| format!("%{b:02X}")).collect();
-        assert_eq!(eval_url_decode(&pct).unwrap().primary_output, s);
+        assert!(eval_url_decode(&pct).is_none(), "bidi {ch:?} ({pct}) leaked");
         let b64_in = eval_b64_encode(s).unwrap().primary_output;
-        assert!(eval_b64_decode(&b64_in).unwrap().subtitle.contains("UTF-8"));
+        assert!(
+            eval_b64_decode(&b64_in).unwrap().subtitle.contains("binary hex"),
+            "bidi {ch:?} should fall back to binary hex"
+        );
     }
 
     // URL encode leaves RFC 3986 unreserved characters untouched.

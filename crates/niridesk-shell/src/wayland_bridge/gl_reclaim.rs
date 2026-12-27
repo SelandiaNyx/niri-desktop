@@ -16,12 +16,20 @@ use std::time::{Duration, Instant};
 
 use gdk4::prelude::*;
 use gtk4::prelude::*;
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
 use crate::surfaces::{surface_has_incomplete_frame, surface_is_frame_preparing};
 
 /// Pure predicate identifying GTK4 GL GSK renderer GType names (`GskGLRenderer`,
-/// `GskNglRenderer`, `GskOldGLRenderer`), excluding Vulkan, Cairo, and software fallbacks.
+/// `GskNglRenderer`, `GskOldGLRenderer`), excluding Vulkan, Cairo, software fallbacks,
+/// and any string containing Bidi/invisible format, control, or whitespace characters.
 pub(crate) fn is_gl_renderer_type_name(name: &str) -> bool {
+    if name
+        .chars()
+        .any(|c| is_bidi_or_invisible_format(c) || c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
     name.starts_with("GskGL") || name.starts_with("GskNgl") || name.starts_with("GskOldGL")
 }
 

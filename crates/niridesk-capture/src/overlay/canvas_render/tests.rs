@@ -16,6 +16,7 @@ use crate::theme::CaptureTheme;
 
 use super::super::copy::selecting_mode_badge;
 use super::super::state::{CaptureSessionState, DraftGesture, OverlayPhase};
+use super::annotating::sanitize_draft_stroke_width;
 use super::frame::draw_overlay_frame;
 use super::handles::draw_corner_handles;
 use super::pills::{draw_centered_top_pill, draw_hud_pill};
@@ -276,8 +277,8 @@ fn pills_handle_unicode_bidi_controls_non_control_ws_and_extreme_scales() -> Res
     }
     let mut hostile = String::from("120×80 ");
     hostile.extend(BIDI_CHARS);
-    // Exclude interior NUL ('\0') from the main PangoCairo pass (verified separately below).
-    hostile.extend(all_c0_c1_controls().chars().filter(|&c| c != '\0'));
+    // All 65 C0+DEL+C1 controls including interior NUL ('\0') must be safe for HUD pills.
+    hostile.push_str(&all_c0_c1_controls());
     hostile.extend(NON_CONTROL_UNICODE_WS);
     hostile.push_str(" 截图");
 
@@ -319,17 +320,19 @@ fn pills_handle_unicode_bidi_controls_non_control_ws_and_extreme_scales() -> Res
     for y in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         draw_hud_pill(&cr, 10.0, y, 120.0, "ok", &ct)?;
     }
-    // NOTE: Real prod bug — `draw_hud_pill` / `draw_centered_top_pill` pass raw `text` directly
-    // to `pango::Layout::set_text` via `glib` without stripping interior NUL (`\0`), which panics
-    // with `GStrInteriorNulError`. Untrusted window titles in `hovered_target.label` flow here.
-    let nul_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        draw_hud_pill(&cr, 10.0, 10.0, 120.0, "a\0b", &ct)
-    }))
-    .is_err();
-    assert!(nul_panicked, "NOTE: remove catch_unwind once prod strips interior NUL before Pango");
-
     drop(cr);
     assert!(!has_painted_pixel(&mut noop_pill));
+
+    // Interior NUL regression: both HUD pill entrypoints strip `\0` and paint cleanly.
+    let mut nul_pill = ImageSurface::create(Format::ARgb32, 240, 80)?;
+    let nul_cr = Context::new(&nul_pill)?;
+    for text in ["a\0b", "\0", "\0\0\0", "win\0title"] {
+        draw_hud_pill(&nul_cr, 10.0, 10.0, 220.0, text, &ct)?;
+        draw_centered_top_pill(&nul_cr, 220.0, text, &ct)?;
+    }
+    assert_eq!(nul_cr.status(), Ok(()));
+    drop(nul_cr);
+    assert!(has_painted_pixel(&mut nul_pill));
     Ok(())
 }
 
@@ -390,8 +393,16 @@ fn draw_overlay_frame_renders_selecting_annotating_and_standalone_edit_cleanly()
     });
     annotating.doc.select(Some(0));
 
-    // NOTE: `annotating.rs:62-66` computes `safe_stroke` only for Callout radius, while
-    // Rectangle/Ellipse/Arrow/Pen/Highlighter pass raw `st.stroke_width` to `paint_annotation_shape`.
+    // `safe_stroke` sanitizes NaN/±Inf/non-positive/extreme widths for all draft tools.
+    assert_eq!(sanitize_draft_stroke_width(f64::NAN), 4.0);
+    assert_eq!(sanitize_draft_stroke_width(f64::INFINITY), 4.0);
+    assert_eq!(sanitize_draft_stroke_width(f64::NEG_INFINITY), 4.0);
+    assert_eq!(sanitize_draft_stroke_width(-5.0), 0.5);
+    assert_eq!(sanitize_draft_stroke_width(0.0), 0.5);
+    assert_eq!(sanitize_draft_stroke_width(4.0), 4.0);
+    assert_eq!(sanitize_draft_stroke_width(1e9), 64.0);
+    assert_eq!(sanitize_draft_stroke_width(f64::MAX), 64.0);
+
     for tool in [
         ToolKind::Select,
         ToolKind::Text,
@@ -404,21 +415,24 @@ fn draw_overlay_frame_renders_selecting_annotating_and_standalone_edit_cleanly()
         ToolKind::Pixelate,
         ToolKind::Blur,
     ] {
-        for end in [Point::new(16.0, 16.0), Point::new(64.0, 48.0)] {
-            annotating.stroke_width = f64::NAN;
-            annotating.draft = DraftGesture::DrawingShape {
-                tool,
-                start: Point::new(12.0, 14.0),
-                current: end,
-                points: if matches!(tool, ToolKind::Pen | ToolKind::Highlighter) {
-                    Vec::new()
-                } else {
-                    vec![Point::new(12.0, 14.0), Point::new(36.0, 28.0), end]
-                },
-            };
-            draw_overlay_frame(&cr, &annotating, &ct, 320.0, 200.0)?;
+        for bad_stroke in [f64::NAN, -5.0, 0.0, f64::INFINITY, 1e9, f64::MAX] {
+            for end in [Point::new(16.0, 16.0), Point::new(64.0, 48.0)] {
+                annotating.stroke_width = bad_stroke;
+                annotating.draft = DraftGesture::DrawingShape {
+                    tool,
+                    start: Point::new(12.0, 14.0),
+                    current: end,
+                    points: if matches!(tool, ToolKind::Pen | ToolKind::Highlighter) {
+                        vec![Point::new(12.0, 14.0), Point::new(36.0, 28.0), end]
+                    } else {
+                        Vec::new()
+                    },
+                };
+                draw_overlay_frame(&cr, &annotating, &ct, 320.0, 200.0)?;
+            }
         }
     }
+    assert_eq!(cr.status(), Ok(()));
 
     // Annotating with missing base surfaces and non-finite selection cutout.
     annotating.cached_redacted_surface = None;

@@ -152,6 +152,28 @@ fn is_html_tag_delimiter(byte: Option<u8>, allow_slash: bool) -> bool {
     }
 }
 
+/// Scan from right after `<script`/`<style` to the closing `>` of the opening tag, respecting
+/// quoted attributes. Returns `Some((after_gt, self_closing))`.
+fn scan_open_tag_end(bytes: &[u8], from: usize) -> Option<(usize, bool)> {
+    let mut quote: Option<u8> = None;
+    let mut i = from;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            let self_closing = i > from && bytes[i - 1] == b'/';
+            return Some((i + 1, self_closing));
+        }
+        i += 1;
+    }
+    None
+}
+
 fn strip_ignored_html_blocks(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut pos = 0usize;
@@ -182,8 +204,17 @@ fn strip_ignored_html_blocks(input: &str) -> String {
         }
 
         out.push_str(&input[pos..start]);
+        let Some((after_open, self_closing)) = scan_open_tag_end(lower_bytes, open_end) else {
+            // Unclosed `<script`/`<style` opening tag drops the remainder safely.
+            break;
+        };
+        if self_closing {
+            out.push(' ');
+            pos = after_open;
+            continue;
+        }
         let close_needle = format!("</{tag}");
-        let mut search_from = open_end;
+        let mut search_from = after_open;
         let mut closed_at = None;
         while let Some(rel_close) = lower[search_from..].find(&close_needle) {
             let after_close_tag = search_from + rel_close;

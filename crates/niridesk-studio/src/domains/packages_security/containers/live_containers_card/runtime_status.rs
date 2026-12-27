@@ -100,12 +100,22 @@ pub(super) fn podman_chip_state(
     }
 }
 
-/// Detect whether the Docker probe failed due to missing socket access permissions.
+/// Detect whether the Docker probe failed due to socket access permissions (not a missing socket
+/// or stopped daemon).
 pub(super) fn is_docker_permission_denied(rep: &LiveContainersReport) -> bool {
-    rep.docker_error.as_deref().is_some_and(|e| {
-        let lower = e.to_ascii_lowercase();
-        lower.contains("permission denied") || lower.contains("docker.sock")
-    })
+    rep.docker_installed
+        && !rep.docker_daemon_reachable
+        && rep.docker_error.as_deref().is_some_and(|e| {
+            let lower = e.to_ascii_lowercase();
+            let has_perm = lower.contains("permission denied")
+                || lower.contains("operation not permitted")
+                || lower.contains("eacces")
+                || lower.contains("eperm");
+            if !has_perm {
+                return false;
+            }
+            !(lower.contains("no such file or directory") || lower.contains("not found"))
+        })
 }
 
 /// Choose localized guidance copy when no Docker/Podman containers are displayed.
@@ -121,23 +131,35 @@ pub(super) fn empty_containers_message(
             "正在后台探测 Docker / Podman 容器列表…",
             "Probing Docker/Podman containers in the background...",
         )
-    } else if is_docker_permission_denied(rep) {
-        tr(
-            loc,
-            "当前用户无权访问 Docker 套接字 (/var/run/docker.sock)；可将用户加入 docker 组后重新登录，或改用免 root 的 Podman。",
-            "Permission denied accessing /var/run/docker.sock; add your user to the docker group and re-login, or use rootless Podman.",
-        )
     } else if !rep.docker_installed && !rep.podman_installed {
         tr(
             loc,
             "当前系统未安装 Docker 或 Podman 容器运行时。",
             "Neither Docker nor Podman container runtime is installed.",
         )
-    } else if rep.docker_installed && !rep.docker_daemon_reachable && !rep.podman_reachable {
+    } else if rep.podman_reachable {
+        tr(
+            loc,
+            "当前未检测到任何运行中或已停止的 Docker / Podman 容器。",
+            "No running or stopped Docker/Podman containers found.",
+        )
+    } else if is_docker_permission_denied(rep) {
+        tr(
+            loc,
+            "当前用户无权访问 Docker 套接字 (/var/run/docker.sock)；可将用户加入 docker 组后重新登录，或改用免 root 的 Podman。",
+            "Permission denied accessing /var/run/docker.sock; add your user to the docker group and re-login, or use rootless Podman.",
+        )
+    } else if rep.docker_installed && !rep.docker_daemon_reachable {
         tr(
             loc,
             "Docker 守护服务当前未运行，可在上方容器与虚拟化引擎卡片启动后刷新。",
             "Docker daemon is currently stopped; start it in the card above and refresh.",
+        )
+    } else if rep.podman_installed && !rep.podman_reachable {
+        tr(
+            loc,
+            "Podman 当前未连接或无可用会话，请确认用户级 Podman 环境正常后刷新。",
+            "Podman is currently unavailable; verify your rootless Podman session and refresh.",
         )
     } else {
         tr(

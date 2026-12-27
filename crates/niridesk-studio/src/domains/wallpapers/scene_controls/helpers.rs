@@ -49,11 +49,29 @@ pub(super) fn sanitize_scene_slider_bounds(
                 (max, min)
             }
         }
-        (true, false) => (min, min + safe_step),
-        (false, true) => (max - safe_step, max),
+        (true, false) => {
+            let hi = min + safe_step;
+            (min, if hi.is_finite() { hi } else { f64::MAX })
+        }
+        (false, true) => {
+            let lo = max - safe_step;
+            (if lo.is_finite() { lo } else { -f64::MAX }, max)
+        }
         (false, false) => (0.0, 1.0),
     };
-    let adj_max = hi.max(lo + safe_step);
+    let stepped = lo + safe_step;
+    let min_adj = if stepped.is_finite() {
+        if stepped > lo {
+            stepped
+        } else if lo < f64::MAX {
+            lo.next_up()
+        } else {
+            f64::MAX
+        }
+    } else {
+        f64::MAX
+    };
+    let adj_max = hi.max(min_adj);
     let safe_default = if default.is_finite() {
         default.clamp(lo, hi)
     } else {
@@ -125,13 +143,27 @@ pub(super) fn parse_lwe_rgb_tuple_strict(raw: &str) -> Option<(f64, f64, f64)> {
     if parts.len() != 3 || !parts.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 255.0) {
         return None;
     }
-    let (mut r, mut g, mut b) = (parts[0], parts[1], parts[2]);
+    let norm_zero = |v: f64| if v == 0.0 { 0.0 } else { v };
+    let (mut r, mut g, mut b) = (norm_zero(parts[0]), norm_zero(parts[1]), norm_zero(parts[2]));
     if r > 1.0 || g > 1.0 || b > 1.0 {
+        // Reject ambiguous mixed-scale tuples (e.g. `0.5, 0.5, 2`) and near-unit fractional
+        // typos (e.g. `1.0001 0 0`) rather than silently dividing normalized channels by 255.
+        let has_unit_frac = [r, g, b].into_iter().any(|v| v > 0.0 && v < 1.0);
+        let has_near_one_frac = [r, g, b]
+            .into_iter()
+            .any(|v| v > 1.0 && v < 2.0 && v.fract() != 0.0);
+        if has_unit_frac || has_near_one_frac {
+            return None;
+        }
         r /= 255.0;
         g /= 255.0;
         b /= 255.0;
     }
-    Some((r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)))
+    Some((
+        norm_zero(r.clamp(0.0, 1.0)),
+        norm_zero(g.clamp(0.0, 1.0)),
+        norm_zero(b.clamp(0.0, 1.0)),
+    ))
 }
 
 pub(super) fn parse_lwe_rgb_tuple(raw: &str) -> (f64, f64, f64) {

@@ -62,13 +62,18 @@ fn compute_rss_delta_kib(baseline_kib: u64, final_kib: u64) -> i64 {
     })
 }
 
+/// Compute initial `LatencyTracker` capacity without overflowing `usize` for large round counts.
+fn initial_latency_capacity(rounds: u32) -> usize {
+    2048usize.saturating_mul(rounds as usize)
+}
+
 /// Execute all 5 Chaos Monkey stages deterministically against `config.socket_path`.
 pub async fn run_monkey_suite(
     config: MonkeyConfig,
 ) -> Result<MonkeySuiteReport, MonkeyHarnessError> {
     let suite_started = Instant::now();
     let mut rng = MonkeyRng::new(config.seed);
-    let mut overall_latency = LatencyTracker::with_capacity(2048 * config.rounds as usize);
+    let mut overall_latency = LatencyTracker::with_capacity(initial_latency_capacity(config.rounds));
     let mut client = connect_client(&config.socket_path, WireCodec::Bincode).await?;
 
     // -------------------------------------------------------------------------

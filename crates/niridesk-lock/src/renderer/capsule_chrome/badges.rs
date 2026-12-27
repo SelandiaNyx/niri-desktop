@@ -24,6 +24,18 @@ use super::guards::{
     finite_alpha, finite_or, finite_scale, is_finite_point, safe_font_px, safe_letter_spacing,
 };
 
+/// Passes `text` to Pango after stripping interior NUL bytes so untrusted strings cannot trigger
+/// `GStrInteriorNulError` panics inside glib FFI.
+#[inline]
+fn set_layout_text_safe(layout: &pango::Layout, text: &str) {
+    if text.contains('\0') {
+        let sanitized = text.replace('\0', "");
+        layout.set_text(&sanitized);
+    } else {
+        layout.set_text(text);
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // Cairo draw primitive takes explicit layout/theme/text args (8 > 7).
 pub(in super::super) fn draw_footer_pill(
     cr: &Context,
@@ -57,7 +69,7 @@ pub(in super::super) fn draw_footer_pill(
     attrs.insert(AttrFontFeatures::new("tnum=1, zero=1"));
     attrs.insert(AttrInt::new_letter_spacing(safe_letter_spacing(0.4 * s)));
     layout.set_attributes(Some(&attrs));
-    layout.set_text(text);
+    set_layout_text_safe(&layout, text);
 
     let (tw, th) = layout.pixel_size();
     let pad_x = (16.0 * s).round();
@@ -125,7 +137,7 @@ pub(in super::super) fn draw_status_overline_badge(
     let attrs = AttrList::new();
     attrs.insert(AttrInt::new_letter_spacing(safe_letter_spacing(0.8 * s)));
     layout.set_attributes(Some(&attrs));
-    layout.set_text(label);
+    set_layout_text_safe(&layout, label);
 
     let (tw, th) = layout.pixel_size();
     let dot_r = (3.5 * s).round();
@@ -201,7 +213,7 @@ pub(super) fn draw_frosted_status_badge(
     desc.set_weight(weight);
     desc.set_absolute_size(font_px * f64::from(pango::SCALE));
     layout.set_font_description(Some(&desc));
-    layout.set_text(text);
+    set_layout_text_safe(&layout, text);
 
     let (tw, th) = layout.pixel_size();
     let pad_x = (14.0 * s).round();

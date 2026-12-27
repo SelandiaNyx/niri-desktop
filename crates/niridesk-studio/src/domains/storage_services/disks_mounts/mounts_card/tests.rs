@@ -381,14 +381,15 @@ fn group_mounts_edge_cases_whitespace_trim_unicode_paths_and_blank_dedup() {
         disk("/mnt/dup", "   ", "tmpfs"),
         disk("/mnt/trimmed", "  /dev/sdc1\t", "ext4"),
         disk("/mnt/c", "/dev/sdc1", "ext4"),
-        // NOTE: group_mounts_by_device trims ASCII/Unicode whitespace only, so a device string
-        // containing only Bidi/control chars is not treated as blank and forms its own group.
+        // Bidi/control-only device names are treated as blank and fall back to mount_point.
         disk("/mnt/bidi", "\u{202E}\x07", "tmpfs"),
+        disk("/mnt/bidi", "", "tmpfs"),
+        disk("/mnt/bidi2", "\u{202E}\x07", "tmpfs"),
     ];
 
     let grouped = group_mounts_by_device(&mounts);
-    assert_eq!(grouped.len(), 3);
-    assert_eq!(count_unique_filesystems(&mounts), 3);
+    assert_eq!(grouped.len(), 4);
+    assert_eq!(count_unique_filesystems(&mounts), 4);
 
     assert_eq!(grouped[0].primary.mount_point, PathBuf::from("/mnt/dup"));
     assert_eq!(grouped[0].sub_mounts, vec!["/mnt/dup"]);
@@ -398,6 +399,9 @@ fn group_mounts_edge_cases_whitespace_trim_unicode_paths_and_blank_dedup() {
 
     assert_eq!(grouped[2].primary.mount_point, PathBuf::from("/mnt/bidi"));
     assert_eq!(grouped[2].sub_mounts, vec!["/mnt/bidi"]);
+
+    assert_eq!(grouped[3].primary.mount_point, PathBuf::from("/mnt/bidi2"));
+    assert_eq!(grouped[3].sub_mounts, vec!["/mnt/bidi2"]);
 
     // Tie-break compares byte length before lexicographical order (`"é"` is 2 bytes).
     let utf8_mounts = vec![
@@ -419,11 +423,9 @@ fn format_hero_badge_handles_empty_multiple_separators_and_long_suffix() {
         format_hero_badge("3 Disks · ", &mounts, UiLocale::EnUs),
         "0 Disks"
     );
-    // NOTE: format_hero_badge uses `.split(" · ").nth(1)`, so any segment after a second
-    // `" · "` separator is dropped instead of preserved.
     assert_eq!(
         format_hero_badge("3 Disks · 7 Units · Extra", &mounts, UiLocale::EnUs),
-        "0 Disks · 7 Units"
+        "0 Disks · 7 Units · Extra"
     );
     let long_suffix = format!("3 Disks · {}", "U".repeat(MAX_DISPLAY_FIELD_CHARS + 20));
     let badge = format_hero_badge(&long_suffix, &mounts, UiLocale::EnUs);

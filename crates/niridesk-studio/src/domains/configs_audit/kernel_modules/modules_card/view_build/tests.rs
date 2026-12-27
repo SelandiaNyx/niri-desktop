@@ -27,6 +27,13 @@ const ALL_17_BIDI: [char; 17] = [
     '\u{2068}', '\u{2069}', '\u{FEFF}',
 ];
 
+/// All 18 non-ASCII, non-control Unicode whitespace characters (`char::is_whitespace`).
+const ALL_18_NON_CONTROL_UNICODE_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+    '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+];
+
 const CONFIRM_SPECS: [ConfirmPathSpec; 2] = [
     ("autoload", format_autoload_confirm_body, MODULES_LOAD_STUDIO_PATH),
     (
@@ -51,10 +58,21 @@ const _: () = {
     assert!(MODPROBE_BLACKLIST_STUDIO_PATH.len() <= MODULE_PATH_MAX_CHARS);
 };
 
+fn all_65_c0_c1_controls() -> Vec<char> {
+    let mut out = Vec::with_capacity(65);
+    out.extend('\u{0000}'..='\u{001F}');
+    out.extend('\u{007F}'..='\u{009F}');
+    assert_eq!(out.len(), 65, "expected exact 32 C0 + DEL + 32 C1 controls");
+    out
+}
+
 fn assert_clean_single_line(text: &str) {
     assert!(!text.chars().any(char::is_control), "control char in {text:?}");
     for ch in ALL_17_BIDI {
         assert!(!text.contains(ch), "bidi char {ch:?} in {text:?}");
+    }
+    for ws in ALL_18_NON_CONTROL_UNICODE_WS {
+        assert!(!text.contains(ws), "non-ASCII whitespace {ws:?} in {text:?}");
     }
 }
 
@@ -66,7 +84,7 @@ fn assert_single_language(loc: UiLocale, text: &str) {
 
 #[test]
 fn sanitize_display_text_strips_bidi_controls_collapses_ws_and_caps_chars() {
-    let cases: [SanitizeCase; 7] = [
+    let cases: [SanitizeCase; 8] = [
         (
             "  \u{202E}ntsync\u{2066}\x07\u{2069}\t\n\u{200F}ok\u{061C}\r\n  ",
             64,
@@ -78,6 +96,7 @@ fn sanitize_display_text_strips_bidi_controls_collapses_ws_and_caps_chars() {
         ("hello", 5, "hello"),
         ("hello", 0, ""),
         ("hello", 1, "…"),
+        ("a", 1, "a"),
     ];
     for (raw, cap, expected) in cases {
         assert_eq!(sanitize_display_text(raw, cap), expected);
@@ -110,7 +129,70 @@ fn sanitize_display_text_strips_all_17_bidi_c0_c1_and_unicode_whitespace() {
 }
 
 #[test]
-fn sanitize_display_text_handles_multibyte_scalars_and_exact_cap_boundaries() {
+fn sanitize_display_text_exhausts_all_65_c0_c1_controls() {
+    let controls = all_65_c0_c1_controls();
+    let mut ws_count = 0usize;
+    let mut non_ws_count = 0usize;
+
+    for ch in controls {
+        assert!(ch.is_control(), "{ch:?} must classify as control");
+        let isolated = ch.to_string();
+        assert_eq!(
+            sanitize_display_text(&isolated, 16),
+            "",
+            "isolated control {ch:?} must collapse to empty"
+        );
+        let wrapped = format!("a{ch}b");
+        let result = sanitize_display_text(&wrapped, 16);
+        assert_clean_single_line(&result);
+        if ch.is_whitespace() {
+            // Whitespace controls (\t, \n, \v, \f, \r, NEL) separate tokens instead of merging.
+            assert_eq!(result, "a b", "ws control {ch:?} must become single space");
+            ws_count += 1;
+        } else {
+            assert_eq!(result, "ab", "non-ws control {ch:?} must be stripped");
+            non_ws_count += 1;
+        }
+    }
+
+    assert_eq!(ws_count, 6, "expected 6 whitespace C0/C1 controls");
+    assert_eq!(non_ws_count, 59, "expected 59 non-whitespace C0/C1 controls");
+}
+
+#[test]
+fn sanitize_display_text_exhausts_all_18_non_control_unicode_whitespace_chars() {
+    let mut all_ws = String::new();
+    for ws in ALL_18_NON_CONTROL_UNICODE_WS {
+        assert!(ws.is_whitespace(), "{ws:?} must classify as whitespace");
+        assert!(!ws.is_control(), "{ws:?} must not classify as control");
+        assert_eq!(
+            sanitize_display_text(&ws.to_string(), 16),
+            "",
+            "isolated whitespace {ws:?} must trim to empty"
+        );
+        let wrapped = format!("nt{ws}sync");
+        assert_eq!(
+            sanitize_display_text(&wrapped, 16),
+            "nt sync",
+            "whitespace {ws:?} must collapse to single ASCII space"
+        );
+        let doubled = format!("{ws}{ws}nt{ws}{ws}sync{ws}{ws}");
+        assert_eq!(
+            sanitize_display_text(&doubled, 16),
+            "nt sync",
+            "repeated whitespace {ws:?} must collapse and trim"
+        );
+        all_ws.push(ws);
+    }
+    assert_eq!(sanitize_display_text(&all_ws, 64), "");
+    assert_eq!(
+        sanitize_display_text(&format!("left{all_ws}right"), 64),
+        "left right"
+    );
+}
+
+#[test]
+fn sanitize_display_text_handles_multibyte_scalars_huge_caps_and_idempotence() {
     let cjk = "内核模块加载失败提示";
     assert_eq!(cjk.chars().count(), 10);
     assert_eq!(sanitize_display_text(cjk, 11), cjk);
@@ -131,6 +213,27 @@ fn sanitize_display_text_handles_multibyte_scalars_and_exact_cap_boundaries() {
     assert_eq!(sanitize_display_text("模块 列表 异常", 4), "模块…");
     assert_eq!(sanitize_display_text("alpha   beta", 8), "alpha b…");
     assert_eq!(sanitize_display_text("alpha \x07", 5), "alpha");
+
+    // `usize::MAX` cap must not overflow, panic, or truncate short text.
+    assert_eq!(sanitize_display_text("ntsync\u{202E} ok", usize::MAX), "ntsync ok");
+    assert_eq!(sanitize_display_text("", usize::MAX), "");
+
+    // Idempotence: running sanitize twice with the same cap yields the exact same output.
+    let messy = "  \u{202E}模块\u{2066}\n\t\x07🚀\u{3000}error\x1b[0m  ";
+    for cap in [0, 1, 2, 4, 8, 16, 64, usize::MAX] {
+        let once = sanitize_display_text(messy, cap);
+        let twice = sanitize_display_text(&once, cap);
+        assert_eq!(once, twice, "not idempotent for cap={cap}");
+        assert_clean_single_line(&once);
+        assert!(once.chars().count() <= cap);
+    }
+
+    // Long repeated payload remains bounded by cap and omits trailing spaces before ellipsis.
+    let long = "错误 ".repeat(90);
+    let bounded = sanitize_display_text(&long, MODULE_ERROR_MAX_CHARS);
+    assert!(bounded.ends_with('…'));
+    assert!(!bounded.ends_with(" …"));
+    assert!(bounded.chars().count() <= MODULE_ERROR_MAX_CHARS);
 }
 
 #[test]
@@ -151,12 +254,24 @@ fn probe_error_msg_sanitizes_bidi_and_truncates_safely() {
 }
 
 #[test]
-fn probe_error_msg_handles_empty_exact_cap_trailing_space_and_cjk() {
+fn probe_error_msg_handles_empty_exact_cap_trailing_space_and_all_hostile_chars() {
     let exact_ascii = "e".repeat(MODULE_ERROR_MAX_CHARS);
     let over_ascii = format!("{exact_ascii}Z");
     let exact_cjk = "错".repeat(MODULE_ERROR_MAX_CHARS);
     let over_cjk = format!("{exact_cjk}误");
     let spaced_edge = format!("{} tail", "a".repeat(MODULE_ERROR_MAX_CHARS - 2));
+
+    let mut hostile_all = String::from("err");
+    for ch in ALL_17_BIDI {
+        hostile_all.push(ch);
+    }
+    for ch in all_65_c0_c1_controls() {
+        hostile_all.push(ch);
+    }
+    for ch in ALL_18_NON_CONTROL_UNICODE_WS {
+        hostile_all.push(ch);
+    }
+    hostile_all.push_str("end");
 
     for loc in UiLocale::ALL {
         let prefix = format_probe_error_msg("", loc);
@@ -188,6 +303,11 @@ fn probe_error_msg_handles_empty_exact_cap_trailing_space_and_cjk() {
         let spaced_msg = format_probe_error_msg(&spaced_edge, loc);
         assert!(spaced_msg.ends_with('…'));
         assert!(!spaced_msg.ends_with(" …"));
+
+        let hostile_msg = format_probe_error_msg(&hostile_all, loc);
+        assert_clean_single_line(&hostile_msg);
+        let hostile_payload = hostile_msg.strip_prefix(&prefix).expect("prefix preserved");
+        assert_eq!(hostile_payload, "err end");
     }
 }
 
@@ -198,6 +318,8 @@ fn confirm_bodies_include_sanitized_module_name_and_target_paths() {
         assert!(al.contains("ntsync"));
         assert!(!al.contains('\u{202E}'));
         assert!(al.contains(MODULES_LOAD_STUDIO_PATH));
+        // NOTE: In `copy.rs::format_autoload_confirm_body`, ZhCn mentions backing up the existing
+        // file ("并备份原有文件"), while EnUs omits the backup detail ("via Polkit?").
 
         let bl = format_blacklist_confirm_body("pcspkr\u{2066}", loc);
         assert!(bl.contains("pcspkr"));
@@ -221,18 +343,31 @@ fn confirm_bodies_enforce_64_char_cap_strip_hostile_input_and_use_distinct_paths
     let exact_name = "m".repeat(NAME_CAP);
     let over_name = format!("{exact_name}_extra");
     let over_cjk = "模".repeat(NAME_CAP + 12);
+    let spaced_edge = format!("{} tail", "n".repeat(NAME_CAP - 2));
     let truncated_exact = format!("{}…", "m".repeat(NAME_CAP - 1));
     let truncated_cjk = format!("{}…", "模".repeat(NAME_CAP - 1));
+    let truncated_spaced = format!("{}…", "n".repeat(NAME_CAP - 2));
     let hostile = "  \u{202E}ntsync\u{2066}\n\t\x07\x1b[31m\u{0085}ok  ";
+
+    let mut all_bidi_name = String::from("k");
+    for ch in ALL_17_BIDI {
+        all_bidi_name.push(ch);
+    }
+    all_bidi_name.push_str("mod");
 
     for (label, fmt_fn, expected_path) in CONFIRM_SPECS {
         for loc in UiLocale::ALL {
             // Blank / invisible-only names never leak control or Bidi code points.
-            for blank in ["", "   \n\t", "\u{202E}\u{200F}\x00"] {
+            for blank in ["", "   \n\t", "\u{202E}\u{200F}\x00", "\u{00A0}\u{3000}"] {
                 let body = fmt_fn(blank, loc);
                 assert_clean_single_line(&body);
                 assert!(body.contains(expected_path), "{label} missing path");
             }
+
+            // All 17 Bidi code points vanish inside module names without splitting the token.
+            let bidi_body = fmt_fn(&all_bidi_name, loc);
+            assert_clean_single_line(&bidi_body);
+            assert!(bidi_body.contains("kmod"), "{label}: {bidi_body}");
 
             // Hostile mixed payload is collapsed and stripped of all Bidi/control chars.
             let clean_body = fmt_fn(hostile, loc);
@@ -251,6 +386,11 @@ fn confirm_bodies_enforce_64_char_cap_strip_hostile_input_and_use_distinct_paths
             let cjk_body = fmt_fn(&over_cjk, loc);
             assert!(cjk_body.contains(&truncated_cjk), "{label} cjk cap missing");
             assert!(!cjk_body.contains(&"模".repeat(NAME_CAP)));
+
+            // Trailing space before ellipsis is trimmed inside confirmation copy too.
+            let spaced_body = fmt_fn(&spaced_edge, loc);
+            assert!(spaced_body.contains(&truncated_spaced), "{label}: {spaced_body}");
+            assert!(!spaced_body.contains(" …"), "{label}: {spaced_body}");
         }
     }
 
@@ -305,20 +445,27 @@ fn view_build_copy_passes_strict_single_language_audit() {
             // localized framing copy itself passes strict single-language audit.
             [
                 format_autoload_confirm_body("", loc),
+                format_autoload_confirm_body("\u{202E}\x07\u{3000}", loc),
                 format_blacklist_confirm_body("", loc),
+                format_blacklist_confirm_body("\u{2066}\x1b\u{00A0}", loc),
                 format_probe_error_msg("读取失败", loc),
                 format_probe_error_msg("", loc),
+                format_probe_error_msg("   \u{200B}\x00\u{0085}", loc),
             ]
         } else {
             [
                 format_autoload_confirm_body("ntsync", loc),
+                format_autoload_confirm_body("\u{202E}\x07\u{3000}", loc),
                 format_blacklist_confirm_body("pcspkr", loc),
+                format_blacklist_confirm_body("\u{2066}\x1b\u{00A0}", loc),
                 format_probe_error_msg("permission denied", loc),
                 format_probe_error_msg("", loc),
+                format_probe_error_msg("   \u{200B}\x00\u{0085}", loc),
             ]
         };
         for owned in samples {
             assert_single_language(loc, &owned);
+            assert_clean_single_line(&owned);
         }
     }
 }

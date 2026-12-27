@@ -321,3 +321,133 @@ fn pure_segmented_activation_and_callback_guards() {
     assert!(!is_callback_allowed(false, false));
     assert!(is_callback_allowed(false, true));
 }
+
+const ALL_17_BIDI: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+const NON_CONTROL_UNICODE_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+fn all_65_controls() -> Vec<char> {
+    let mut out = Vec::with_capacity(65);
+    out.extend('\u{0000}'..='\u{001F}');
+    out.push('\u{007F}');
+    out.extend('\u{0080}'..='\u{009F}');
+    out
+}
+
+#[test]
+fn pure_disclosure_icon_name_properties_are_stable_and_symbolic() {
+    for state in [false, true] {
+        let icon = disclosure_icon_name(state);
+        assert!(!icon.is_empty());
+        assert!(icon.starts_with("pan-"));
+        assert!(icon.ends_with("-symbolic"));
+        assert!(icon.is_ascii());
+        assert!(
+            icon.chars()
+                .all(|c| c.is_ascii_lowercase() || c == '-')
+        );
+        assert_eq!(icon, disclosure_icon_name(state));
+    }
+}
+
+#[test]
+fn pure_tile_grid_max_cols_is_monotonic_and_floored_at_one() {
+    let samples = [0_u32, 1, 2, 3, 4, 8, 64, u32::MAX / 2, u32::MAX - 1, u32::MAX];
+    let mut prev = 1_u32;
+    for cols in samples {
+        let clamped = clamp_grid_max_cols(cols);
+        assert!(clamped >= 1, "clamped value must stay >= 1 for {cols}");
+        assert!(clamped >= prev, "monotonicity violated at {cols}");
+        if cols >= 1 {
+            assert_eq!(clamped, cols);
+        }
+        prev = clamped;
+    }
+}
+
+#[test]
+fn pure_tile_grid_min_width_full_sign_boundary_matrix() {
+    for w in [i32::MIN, i32::MIN + 1, -1000, -1, 0] {
+        assert_eq!(normalize_min_child_width(w), None, "expected None for {w}");
+    }
+    let positives = [1_i32, 2, 180, i32::MAX / 2, i32::MAX - 1, i32::MAX];
+    let mut prev = 0_i32;
+    for w in positives {
+        let norm = normalize_min_child_width(w);
+        assert_eq!(norm, Some(w));
+        assert!(w > prev);
+        prev = w;
+    }
+}
+
+#[test]
+fn pure_segmented_activation_exact_match_for_bidi_controls_and_unicode_ws() {
+    // 17 Bidi / invisible format chars must compare verbatim (no implicit stripping).
+    for ch in ALL_17_BIDI {
+        let tagged = format!("opt{ch}1");
+        assert!(should_activate_option(tagged.as_str(), tagged.as_str(), false));
+        assert!(!should_activate_option(tagged.as_str(), tagged.as_str(), true));
+        assert!(!should_activate_option(tagged.as_str(), "opt1", false));
+    }
+
+    // All 65 C0 (0x00..=0x1F) + DEL (0x7F) + C1 (0x80..=0x9F) control chars.
+    let ctrls = all_65_controls();
+    assert_eq!(ctrls.len(), 65);
+    for ch in ctrls {
+        assert!(ch.is_control(), "expected control char for U+{:04X}", ch as u32);
+        let tagged = format!("a{ch}b");
+        assert!(should_activate_option(tagged.as_str(), tagged.as_str(), false));
+        assert!(!should_activate_option(tagged.as_str(), "ab", false));
+    }
+
+    // All 18 non-ASCII non-control Unicode whitespace chars.
+    assert_eq!(NON_CONTROL_UNICODE_WS_18.len(), 18);
+    for ch in NON_CONTROL_UNICODE_WS_18 {
+        assert!(
+            ch.is_whitespace() && !ch.is_control(),
+            "expected non-control ws for U+{:04X}",
+            ch as u32
+        );
+        let ws = format!("x{ch}y");
+        assert!(should_activate_option(ws.as_str(), ws.as_str(), false));
+        assert!(!should_activate_option(ws.as_str(), "x y", false));
+    }
+}
+
+#[test]
+fn pure_segmented_activation_custom_enum_and_callback_truth_table() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        A,
+        B,
+        C,
+    }
+    let all = [Mode::A, Mode::B, Mode::C];
+    for val in all {
+        for target in all {
+            for active in [false, true] {
+                assert_eq!(
+                    should_activate_option(val, target, active),
+                    val == target && !active
+                );
+            }
+        }
+    }
+
+    for suppressed in [false, true] {
+        for is_active in [false, true] {
+            assert_eq!(
+                is_callback_allowed(suppressed, is_active),
+                !suppressed && is_active
+            );
+        }
+    }
+}

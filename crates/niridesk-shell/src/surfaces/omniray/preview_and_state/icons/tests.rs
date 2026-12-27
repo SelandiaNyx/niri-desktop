@@ -463,12 +463,15 @@ fn enqueue_missing_lazy_icons_and_cache_handle_unicode_bidi_controls_and_whitesp
     // `-symbolic` suffix is still filtered even if preceded by bidi/control chars.
     items.push(app_item("sym-bidi.desktop", Some("\u{202e}evil-symbolic")));
 
-    // NOTE: `enqueue_missing_lazy_icons` only rejects empty strings and `-symbolic` suffixes;
-    // it does not strip/reject control, bidi, or Unicode whitespace icon names (they fail later
-    // during theme resolution). This asserts current non-panicking behavior.
+    // Control, Bidi/format, and non-ASCII whitespace icon names are rejected before queueing.
     let added = enqueue_missing_lazy_icons(&items, 0, |_| false, &HashSet::new(), &mut queue, &mut queued);
-    assert_eq!(added, all_weird.len().min(APP_ICON_CACHE_CAP));
+    assert_eq!(added, 0);
+    assert!(queue.is_empty());
     assert!(!queued.contains("\u{202e}evil-symbolic"));
+
+    // Valid names and custom paths containing plain ASCII spaces remain accepted.
+    let ok_items = [app_item("space.desktop", Some("/opt/My App/icon.png"))];
+    assert_eq!(enqueue_missing_lazy_icons(&ok_items, 0, |_| false, &HashSet::new(), &mut queue, &mut queued), 1);
 
     // Verify `IconPathCache` and `decode_icon_bitmap_from_path` handle all 100 chars without panic.
     let mut cache = IconPathCache::<u8>::new(128, 128);

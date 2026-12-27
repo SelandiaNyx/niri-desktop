@@ -23,6 +23,7 @@ use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::apps_and_store::omniray_eval::OmniEvalResult;
+use crate::text_sanitize::is_bidi_or_invisible_format;
 
 fn triad_to_symbolic(bits: u8, special_bit: bool, special_lo: char, special_hi: char) -> String {
     let r = if bits & 0b100 != 0 { 'r' } else { '-' };
@@ -222,9 +223,10 @@ pub(super) fn eval_b64_decode(payload: &str) -> Option<OmniEvalResult> {
     let n = bytes.len();
     let bytes = match String::from_utf8(bytes) {
         Ok(text)
-            if !text
-                .chars()
-                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) =>
+            if !text.chars().any(|c| {
+                (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                    || is_bidi_or_invisible_format(c)
+            }) =>
         {
             return Some(OmniEvalResult {
                 primary_output: text,
@@ -294,10 +296,9 @@ pub(super) fn eval_url_decode(payload: &str) -> Option<OmniEvalResult> {
         }
     }
     let text = String::from_utf8(out).ok()?;
-    if text
-        .chars()
-        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-    {
+    if text.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || is_bidi_or_invisible_format(c)
+    }) {
         return None;
     }
     let out_len = text.len();

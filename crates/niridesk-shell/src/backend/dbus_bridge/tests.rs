@@ -1,23 +1,78 @@
-//! Unit tests for `backend::dbus_bridge` FIFO notification tracker and OSD text sanitization.
+//! Unit tests for `backend::dbus_bridge` FIFO notification tracker, relay worker, OSD text
+//! sanitization, and client-absent `DbusBridge` degradation.
 //!
 //! ## Coverage
 //! - Bounded FIFO eviction, `sync_tag` reuse/eviction/compaction, `replaces_id` collision
-//!   avoidance, zero-capacity clamping, and idempotent closes in `notif_relay.rs`.
-//! - Whitespace-first collapsing (`\r`, `\n`, `\t`, and non-control Unicode whitespace before
-//!   `is_control()`), stripping of all 17 Bidi/invisible format chars and remaining C0/DEL/C1
-//!   controls (including `\x0B`, `\x0C`, `\u{0085}`, `\0`), edge trimming, and scalar capping
-//!   without ellipsis in `net_bt_media.rs`.
+//!   avoidance, zero-capacity clamping, idempotent closes, and invariant stress tests.
+//! - `spawn_notification_relay` command routing, timed-out `Notify` skipping, closed `ui_tx`,
+//!   and clean shutdown.
+//! - Whitespace-first collapsing (`\r`, `\n`, `\t`, and all 18 non-control Unicode whitespace
+//!   chars before `is_control()`), stripping of all 17 Bidi/invisible format chars and all 65
+//!   C0/DEL/C1 controls, RTL/ZWJ/combining behavior, overflow-safe caps, and zero-ellipsis truncation.
+//! - Graceful no-op / empty-event degradation when every `DbusBridge` client is `None`.
 
+use tokio::sync::{mpsc, oneshot, watch};
+
+use super::DbusBridge;
 use super::net_bt_media::sanitize_osd_text;
 use super::notif_relay::{
     MAX_ACTIVE_NOTIFICATION_IDS, MAX_SYNC_TAG_ENTRIES, NotificationIdTracker,
+    spawn_notification_relay,
 };
+use crate::notifications_dbus::{DbusNotificationCommand, IncomingDbusNotification};
+use crate::state::UiEvent;
 
 const ALL_17_BIDI: [char; 17] = [
     '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
     '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
     '\u{FEFF}',
 ];
+
+/// All 18 non-control Unicode whitespace scalars (excluding ASCII `' '`).
+const NON_CONTROL_UNICODE_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+fn sample_notification(
+    replaces_id: u32,
+    sync_tag: Option<&str>,
+) -> Box<IncomingDbusNotification> {
+    Box::new(IncomingDbusNotification {
+        app_name: "TestApp".to_string(),
+        replaces_id,
+        sync_tag: sync_tag.map(str::to_string),
+        app_icon: String::new(),
+        summary: "Hello".to_string(),
+        body: "World".to_string(),
+        category: String::new(),
+        desktop_entry: String::new(),
+        urgency: 1,
+        actions: Vec::new(),
+        expire_timeout_ms: 5000,
+    })
+}
+
+fn empty_bridge() -> (DbusBridge, mpsc::UnboundedReceiver<UiEvent>) {
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
+    let (latest_bt_tx, latest_bt_rx) = watch::channel(None);
+    let bridge = DbusBridge {
+        dbus_notif_conn: None,
+        sni_conn: None,
+        nm_client: None,
+        bluez_client: None,
+        latest_bt_tx,
+        latest_bt_rx,
+        logind_mgr: None,
+        logind_inhibit_guard: None,
+        polkit_reg: None,
+        mpris_client: None,
+        ephemeral: true,
+        ui_tx,
+    };
+    (bridge, ui_rx)
+}
 
 #[test]
 fn notification_id_tracker_uses_fifo_eviction_and_cleans_sync_tags_on_close() {
@@ -117,6 +172,7 @@ fn notification_id_tracker_replaces_id_keeps_fifo_order_and_preserves_sync_tags(
 #[test]
 fn notification_id_tracker_close_is_idempotent_and_frees_sync_tag_for_reuse() {
     let mut tracker = NotificationIdTracker::new(4, 2);
+    assert!(!tracker.close(0));
     let id1 = tracker.assign(0, Some("vol"));
     assert_eq!(tracker.assign(0, Some("vol")), id1);
 
@@ -131,6 +187,40 @@ fn notification_id_tracker_close_is_idempotent_and_frees_sync_tag_for_reuse() {
     assert_eq!(id2, 2);
     assert_eq!(tracker.active_len(), 1);
     assert_eq!(tracker.sync_tag_len(), 1);
+}
+
+#[test]
+fn notification_id_tracker_ignores_zero_close_and_tracks_empty_sync_tag() {
+    let mut tracker = NotificationIdTracker::new(1, 1);
+    assert!(!tracker.close(0));
+    let id1 = tracker.assign(0, Some(""));
+    assert_eq!(id1, 1);
+    assert_eq!(tracker.assign(0, Some("")), id1);
+    assert_eq!(tracker.active_len(), 1);
+    assert_eq!(tracker.sync_tag_len(), 1);
+
+    // Fresh allocation with max_active == 1 skips active ID 1, allocates 2, and evicts 1.
+    let id2 = tracker.assign(0, None);
+    assert_eq!(id2, 2);
+    assert!(!tracker.close(id1));
+    assert_eq!(tracker.sync_tag_len(), 0);
+    assert!(tracker.close(id2));
+}
+
+#[test]
+fn notification_id_tracker_repeated_sync_tag_keeps_fifo_position() {
+    let mut tracker = NotificationIdTracker::new(2, 2);
+    let id1 = tracker.assign(0, Some("a"));
+    let id2 = tracker.assign(0, Some("b"));
+    assert_eq!((id1, id2), (1, 2));
+
+    // Refreshing "a" reuses id1 without moving it behind id2 in eviction order.
+    assert_eq!(tracker.assign(0, Some("a")), id1);
+    let id3 = tracker.assign(0, Some("c"));
+    assert_eq!(id3, 3);
+    assert!(!tracker.close(id1));
+    assert!(tracker.close(id2));
+    assert!(tracker.close(id3));
 }
 
 #[test]
@@ -235,6 +325,218 @@ fn notification_id_tracker_enforces_default_capacity_constants() {
 }
 
 #[test]
+fn notification_id_tracker_stress_preserves_capacity_invariants() {
+    for (max_active, max_sync_tags) in [(5, 12), (12, 5)] {
+        let mut tracker = NotificationIdTracker::new(max_active, max_sync_tags);
+        for step in 0_u32..300 {
+            let replaces_id = if step % 17 == 0 {
+                u32::MAX.wrapping_sub(step % 3)
+            } else {
+                0
+            };
+            let tag = (step % 3 != 0).then(|| format!("k{}", step % 9));
+            let id = tracker.assign(replaces_id, tag.as_deref());
+            assert_ne!(id, 0);
+            if step % 5 == 0 {
+                let _ = tracker.close(id);
+            }
+            assert!(tracker.active_len() <= max_active);
+            assert!(tracker.sync_tag_len() <= max_sync_tags);
+            assert!(tracker.sync_tag_len() <= tracker.active_len());
+        }
+    }
+}
+
+#[tokio::test]
+async fn notification_relay_assigns_reuses_closes_and_skips_timed_out_notify() {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+    let handle = spawn_notification_relay(cmd_rx, ui_tx);
+
+    // Timed-out Notify (dropped reply_tx) is skipped without consuming ID 1 or emitting UiEvent.
+    let (dead_tx, dead_rx) = oneshot::channel();
+    drop(dead_rx);
+    cmd_tx
+        .send(DbusNotificationCommand::Notify {
+            payload: sample_notification(0, Some("ghost")),
+            reply_tx: dead_tx,
+        })
+        .unwrap();
+
+    let (tx1, rx1) = oneshot::channel();
+    cmd_tx
+        .send(DbusNotificationCommand::Notify {
+            payload: sample_notification(0, Some("vol")),
+            reply_tx: tx1,
+        })
+        .unwrap();
+    assert_eq!(rx1.await.unwrap(), 1);
+    assert!(matches!(
+        ui_rx.recv().await,
+        Some(UiEvent::DbusNotificationArrived { assigned_id: 1, .. })
+    ));
+
+    // Reuse same sync_tag.
+    let (tx2, rx2) = oneshot::channel();
+    cmd_tx
+        .send(DbusNotificationCommand::Notify {
+            payload: sample_notification(0, Some("vol")),
+            reply_tx: tx2,
+        })
+        .unwrap();
+    assert_eq!(rx2.await.unwrap(), 1);
+    assert!(matches!(
+        ui_rx.recv().await,
+        Some(UiEvent::DbusNotificationArrived { assigned_id: 1, .. })
+    ));
+
+    // Explicit replaces_id.
+    let (tx3, rx3) = oneshot::channel();
+    cmd_tx
+        .send(DbusNotificationCommand::Notify {
+            payload: sample_notification(42, None),
+            reply_tx: tx3,
+        })
+        .unwrap();
+    assert_eq!(rx3.await.unwrap(), 42);
+    assert!(matches!(
+        ui_rx.recv().await,
+        Some(UiEvent::DbusNotificationArrived {
+            assigned_id: 42,
+            ..
+        })
+    ));
+
+    // Close unknown returns false and emits nothing; close active returns true and emits close.
+    let (c0_tx, c0_rx) = oneshot::channel();
+    cmd_tx
+        .send(DbusNotificationCommand::Close {
+            id: 999,
+            reply_tx: c0_tx,
+        })
+        .unwrap();
+    assert!(!c0_rx.await.unwrap());
+
+    let (c1_tx, c1_rx) = oneshot::channel();
+    cmd_tx
+        .send(DbusNotificationCommand::Close {
+            id: 1,
+            reply_tx: c1_tx,
+        })
+        .unwrap();
+    assert!(c1_rx.await.unwrap());
+    assert!(matches!(
+        ui_rx.recv().await,
+        Some(UiEvent::DbusNotificationCloseRequested(1))
+    ));
+
+    // Second close on same ID is idempotent false.
+    let (c2_tx, c2_rx) = oneshot::channel();
+    cmd_tx
+        .send(DbusNotificationCommand::Close {
+            id: 1,
+            reply_tx: c2_tx,
+        })
+        .unwrap();
+    assert!(!c2_rx.await.unwrap());
+
+    // NOTE: Unlike `Notify`, `Close` does not skip when `reply_tx.is_closed()`, so a timed-out
+    // close request still closes active ID 42 and emits `DbusNotificationCloseRequested(42)`.
+    let (dead_close_tx, dead_close_rx) = oneshot::channel();
+    drop(dead_close_rx);
+    cmd_tx
+        .send(DbusNotificationCommand::Close {
+            id: 42,
+            reply_tx: dead_close_tx,
+        })
+        .unwrap();
+    assert!(matches!(
+        ui_rx.recv().await,
+        Some(UiEvent::DbusNotificationCloseRequested(42))
+    ));
+
+    drop(cmd_tx);
+    handle.await.unwrap();
+    assert!(ui_rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn notification_relay_survives_dropped_ui_receiver() {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
+    drop(ui_rx);
+    let handle = spawn_notification_relay(cmd_rx, ui_tx);
+
+    let (tx, rx) = oneshot::channel();
+    cmd_tx
+        .send(DbusNotificationCommand::Notify {
+            payload: sample_notification(0, None),
+            reply_tx: tx,
+        })
+        .unwrap();
+    assert_eq!(rx.await.unwrap(), 1);
+
+    let (ctx, crx) = oneshot::channel();
+    cmd_tx
+        .send(DbusNotificationCommand::Close {
+            id: 1,
+            reply_tx: ctx,
+        })
+        .unwrap();
+    assert!(crx.await.unwrap());
+
+    drop(cmd_tx);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn dbus_bridge_degrades_gracefully_with_all_clients_absent() {
+    let (mut bridge, mut ui_rx) = empty_bridge();
+    assert!(bridge.logind_cloned().is_none());
+    assert!(bridge.latest_bt_rx().borrow().is_none());
+
+    bridge.set_wifi_enabled(true).await;
+    assert!(matches!(
+        ui_rx.try_recv(),
+        Ok(UiEvent::NetworkUpdated {
+            status: None,
+            access_points,
+        }) if access_points.is_empty()
+    ));
+
+    bridge.request_wifi_scan().await;
+    assert!(matches!(
+        ui_rx.try_recv(),
+        Ok(UiEvent::NetworkUpdated {
+            status: None,
+            access_points,
+        }) if access_points.is_empty()
+    ));
+
+    bridge.set_bluetooth_powered(true).await;
+    assert!(matches!(
+        ui_rx.try_recv(),
+        Ok(UiEvent::BluetoothUpdated(_))
+    ));
+
+    bridge.connect_wifi("TestSSID").await;
+    bridge.disconnect_wifi().await;
+    bridge.refresh_network().await;
+    bridge.refresh_bluetooth().await;
+    bridge
+        .set_bluetooth_device_connected("/org/bluez/hci0/dev_AA_BB_CC", true)
+        .await;
+    bridge.set_idle_inhibit_guard(true).await;
+    bridge.set_idle_inhibit_guard(false).await;
+    bridge.media_control(niridesk_ipc::MediaCommand::PlayPause).await;
+    bridge.refresh_mpris().await;
+    assert!(ui_rx.try_recv().is_err());
+
+    bridge.shutdown_drop();
+    bridge.shutdown_drop();
+}
+
+#[test]
 fn sanitize_osd_text_handles_empty_zero_cap_and_invisible_only() {
     assert_eq!(sanitize_osd_text("", 96), "");
     assert_eq!(sanitize_osd_text("   \u{00A0}\u{2003}\u{3000}  ", 96), "");
@@ -244,7 +546,7 @@ fn sanitize_osd_text_handles_empty_zero_cap_and_invisible_only() {
 }
 
 #[test]
-fn sanitize_osd_text_strips_all_17_bidi_and_c0_c1_controls() {
+fn sanitize_osd_text_strips_all_17_bidi_and_65_c0_c1_controls() {
     for ch in ALL_17_BIDI {
         let wrapped = format!("a{ch}b");
         assert_eq!(sanitize_osd_text(&wrapped, 16), "ab", "wrap {ch:?}");
@@ -252,8 +554,6 @@ fn sanitize_osd_text_strips_all_17_bidi_and_c0_c1_controls() {
         assert_eq!(sanitize_osd_text(&alone, 16), "", "alone {ch:?}");
     }
 
-    // `\r`, `\n`, `\t`, and non-control Unicode whitespace collapse to `' '` before `is_control()`,
-    // while remaining C0/DEL/C1 controls (including `\x0B`, `\x0C`, `\u{0085}`, and `\0`) are stripped.
     let controls = ('\u{0000}'..='\u{001F}')
         .chain(std::iter::once('\u{007F}'))
         .chain('\u{0080}'..='\u{009F}');
@@ -273,6 +573,15 @@ fn sanitize_osd_text_strips_all_17_bidi_and_c0_c1_controls() {
     assert_eq!(sanitize_osd_text("a\x0Bb\x0Cc\u{0085}d\0e", 32), "abcde");
     assert_eq!(sanitize_osd_text("\t\n\ra\r\n\tb\tc\r\u{00A0}d\n", 32), "a b c d");
     assert_eq!(sanitize_osd_text("a\u{202E}\n\t\x00b", 32), "a b");
+}
+
+#[test]
+fn sanitize_osd_text_collapses_all_18_non_control_unicode_whitespace() {
+    for ws in NON_CONTROL_UNICODE_WS {
+        let sample = format!("{ws}a{ws}{ws}b{ws}");
+        assert_eq!(sanitize_osd_text(&sample, 32), "a b", "ws {ws:?}");
+        assert_eq!(sanitize_osd_text(&ws.to_string(), 32), "", "ws alone {ws:?}");
+    }
     assert_eq!(
         sanitize_osd_text("\u{00A0}a\u{2003}b\u{2028}c\u{2029}d\u{3000}", 32),
         "a b c d"
@@ -280,7 +589,7 @@ fn sanitize_osd_text_strips_all_17_bidi_and_c0_c1_controls() {
 }
 
 #[test]
-fn sanitize_osd_text_caps_unicode_scalars_and_trims_trailing_space() {
+fn sanitize_osd_text_caps_unicode_scalars_overflow_and_trims_trailing_space() {
     assert_eq!(sanitize_osd_text("你好世界", 2), "你好");
     assert_eq!(sanitize_osd_text("你好世界", 4), "你好世界");
     assert_eq!(sanitize_osd_text("🦀é你a", 3), "🦀é你");
@@ -300,7 +609,14 @@ fn sanitize_osd_text_caps_unicode_scalars_and_trims_trailing_space() {
     assert_eq!(sanitize_osd_text("a \u{202E} b", 10), "a b");
     assert_eq!(sanitize_osd_text("a\t \r\n b", 10), "a b");
     assert_eq!(sanitize_osd_text("  a  ", 10), "a");
+
+    // Saturating capacity math: `max_chars * 4` would overflow without `saturating_mul`.
+    assert_eq!(sanitize_osd_text("a b", usize::MAX / 4 + 1), "a b");
     assert_eq!(sanitize_osd_text("a b", usize::MAX), "a b");
+
+    // RTL letters survive while Bidi override and ZWJ (`U+200D`) are stripped.
+    assert_eq!(sanitize_osd_text("\u{202E}שלום\u{202C}", 16), "שלום");
+    assert_eq!(sanitize_osd_text("👩\u{200D}💻", 16), "👩💻");
 
     let dirty = "  \u{202E}Now\tPlaying:\u{2066} 你好🦀  Live\x07  ";
     let once = sanitize_osd_text(dirty, 16);

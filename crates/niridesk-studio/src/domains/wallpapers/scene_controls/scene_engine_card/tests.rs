@@ -210,17 +210,22 @@ fn scene_slider_bounds_covers_non_finite_overflow_and_precision_edge_cases() {
     assert!((degenerate.step - 0.001).abs() < 1e-12);
     assert_eq!(degenerate.default, 0.0);
 
-    // NOTE: In `sanitize_scene_slider_bounds`, `(true, false)` computes `min + safe_step` and
-    // `(false, true)` computes `max - safe_step` without checking finiteness after addition;
-    // extreme finite inputs overflow to `±inf` (and `default` can become `±inf` if clamped).
+    // Extreme finite inputs stay finite without overflowing `min + safe_step` / `max - safe_step`.
     let overflow_hi = sanitize_scene_slider_bounds(f64::MAX, f64::NAN, f64::MAX, 0.0, 0);
-    assert!(overflow_hi.max.is_infinite() && overflow_hi.max.is_sign_positive());
+    assert!(overflow_hi.min.is_finite() && overflow_hi.max.is_finite());
+    assert!(overflow_hi.adj_max.is_finite() && overflow_hi.default.is_finite());
+    assert_eq!(overflow_hi.max, f64::MAX);
+    assert_eq!(overflow_hi.adj_max, f64::MAX);
     let overflow_lo = sanitize_scene_slider_bounds(f64::NAN, -f64::MAX, f64::MAX, 0.0, 0);
-    assert!(overflow_lo.min.is_infinite() && overflow_lo.min.is_sign_negative());
+    assert!(overflow_lo.min.is_finite() && overflow_lo.max.is_finite());
+    assert!(overflow_lo.adj_max.is_finite() && overflow_lo.default.is_finite());
+    assert_eq!(overflow_lo.min, -f64::MAX);
+    assert_eq!(overflow_lo.adj_max, 0.0);
 
-    // NOTE: At large magnitude (`1e20`), `lo + safe_step == lo` in f64, so `adj_max == min`.
+    // At large magnitude (`1e20`), `lo + safe_step == lo` in f64; `adj_max` advances by 1 ULP.
     let ulp_flat = sanitize_scene_slider_bounds(1e20, 1e20, 0.01, 1e20, 2);
-    assert_eq!(ulp_flat.adj_max, ulp_flat.min);
+    assert!(ulp_flat.adj_max.is_finite() && ulp_flat.adj_max > ulp_flat.min);
+    assert_eq!(ulp_flat.adj_max, 1e20_f64.next_up());
 
     let vals = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -2.0, -0.0, 0.0, 2.0];
     for lo in vals {
@@ -374,20 +379,18 @@ fn lwe_rgb_tuple_parsing_covers_scale_boundaries_scientific_and_malformed_inputs
     assert_eq!(parse_lwe_rgb_tuple_strict(",,0.1,,,0.2,,0.3,,"), Some((0.1, 0.2, 0.3)));
     assert_eq!(parse_lwe_rgb_tuple_strict("1e-2 2e-2 3e-2"), Some((0.01, 0.02, 0.03)));
 
-    // NOTE: Any channel > 1.0 triggers `/ 255.0` scaling across all three channels, causing
-    // a discontinuity at `1.0001` and downscaling unit-range channels in mixed tuples.
-    let (dr, dg, db) = parse_lwe_rgb_tuple_strict("1.0001 0 0").unwrap();
-    assert!((dr - 1.0001 / 255.0).abs() < 1e-12);
-    assert_eq!((dg, db), (0.0, 0.0));
-    let (mr, mg, mb) = parse_lwe_rgb_tuple_strict("0.5, 0.5, 2").unwrap();
-    assert!((mr - 0.5 / 255.0).abs() < 1e-12);
-    assert!((mg - 0.5 / 255.0).abs() < 1e-12);
-    assert!((mb - 2.0 / 255.0).abs() < 1e-12);
+    // Reject near-unit fractional typos and ambiguous mixed-scale tuples instead of `/ 255.0`.
+    assert_eq!(parse_lwe_rgb_tuple_strict("1.0001 0 0"), None);
+    assert_eq!(parse_lwe_rgb_tuple_strict("1.5 0 0"), None);
+    assert_eq!(parse_lwe_rgb_tuple_strict("0.5, 0.5, 2"), None);
+    assert_eq!(parse_lwe_rgb_tuple_strict("0.5, 128, 255"), None);
 
-    // NOTE: `-0.0 >= 0.0` is true in IEEE 754, so negative zero is accepted and preserved.
+    // Negative zero is accepted and normalized to canonical `+0.0`.
     let (zr, zg, zb) = parse_lwe_rgb_tuple_strict("-0.0 0.0 0.0").unwrap();
-    assert!(zr == 0.0 && zr.is_sign_negative());
-    assert_eq!((zg, zb), (0.0, 0.0));
+    assert_eq!(zr.to_bits(), 0.0_f64.to_bits());
+    assert_eq!((zg.to_bits(), zb.to_bits()), (0.0_f64.to_bits(), 0.0_f64.to_bits()));
+    let (zr2, _, _) = parse_lwe_rgb_tuple_strict("-0.0 255 0").unwrap();
+    assert_eq!(zr2.to_bits(), 0.0_f64.to_bits());
 
     for bad in [
         "",

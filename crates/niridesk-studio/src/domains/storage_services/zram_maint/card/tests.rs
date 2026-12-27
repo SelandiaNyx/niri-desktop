@@ -266,7 +266,193 @@ fn format_maint_badge_and_probe_error_boundaries() {
         assert!(!clean_err.contains('\u{202E}'));
         assert!(!clean_err.contains('\n'));
         assert!(clean_err.ends_with('…'));
+
+        let long_raw = "错误 ".repeat(60);
+        let msg = format_probe_error_msg(&long_raw, loc);
+        assert!(msg.ends_with('…'));
+        assert!(!msg.ends_with(" …"));
     }
+}
+
+#[test]
+fn sanitize_display_text_handles_extreme_caps_and_trailing_space_before_ellipsis() {
+    assert_eq!(sanitize_display_text("alpha beta", 6), "alpha…");
+    assert_eq!(sanitize_display_text("a b", 2), "a…");
+    assert_eq!(sanitize_display_text("ab c", 3), "ab…");
+    assert_eq!(sanitize_display_text("   spaced   out   ", 10), "spaced out");
+    assert_eq!(sanitize_display_text("   spaced   out   ", 9), "spaced o…");
+    assert_eq!(sanitize_display_text("ok", usize::MAX - 1), "ok");
+    assert_eq!(sanitize_display_text("ok", u16::MAX as usize), "ok");
+    assert_eq!(sanitize_display_text(" \t\r\n\u{000B}\u{000C}\u{0085} ", 1), "");
+}
+
+#[test]
+fn formatters_strip_every_individual_bidi_control_and_non_ascii_ws_scalar() {
+    let controls = all_65_control_chars();
+    let mut st = sample_status();
+    st.zram_active = true;
+
+    for ch in ALL_17_BIDI_CHARS {
+        let expr = format!("min(ram{ch}/{ch}2)");
+        st.zram_size_expr = expr;
+        st.zram_algo = format!("zs{ch}td");
+        assert_eq!(
+            format_zram_expr_text(&st, UiLocale::EnUs),
+            "min(ram/2)",
+            "bidi leak in expr U+{:04X}",
+            ch as u32
+        );
+        assert_eq!(
+            format_zram_algo_text(&st, UiLocale::ZhCn),
+            "zstd",
+            "bidi leak in algo U+{:04X}",
+            ch as u32
+        );
+        let dev = format!("/dev/{ch}zram0");
+        assert_eq!(
+            format_zram_device_text(&st, &[dev], UiLocale::EnUs),
+            "Active (/dev/zram0)",
+            "bidi leak in device U+{:04X}",
+            ch as u32
+        );
+        let err = format_probe_error_msg(&format!("bad{ch}io"), UiLocale::EnUs);
+        assert!(
+            err.ends_with("badio") && !err.contains(ch),
+            "bidi leak in probe error U+{:04X}",
+            ch as u32
+        );
+    }
+
+    for ch in controls {
+        let expected_pair = if ch.is_whitespace() { "a b" } else { "ab" };
+        st.zram_size_expr = format!("a{ch}b");
+        st.zram_algo = format!("a{ch}b");
+        assert_eq!(
+            format_zram_expr_text(&st, UiLocale::EnUs),
+            expected_pair,
+            "control leak in expr U+{:04X}",
+            ch as u32
+        );
+        assert_eq!(
+            format_zram_algo_text(&st, UiLocale::EnUs),
+            expected_pair,
+            "control leak in algo U+{:04X}",
+            ch as u32
+        );
+        let err = format_probe_error_msg(&format!("a{ch}b"), UiLocale::EnUs);
+        assert!(
+            err.ends_with(expected_pair) && !err.contains(ch),
+            "control leak in probe error U+{:04X}",
+            ch as u32
+        );
+    }
+
+    for ws in ALL_18_NON_ASCII_WHITESPACE {
+        st.zram_size_expr = format!("{ws}ram{ws}{ws}/{ws}2{ws}");
+        assert_eq!(
+            format_zram_expr_text(&st, UiLocale::EnUs),
+            "ram / 2",
+            "non-ASCII ws leak in expr U+{:04X}",
+            ws as u32
+        );
+        let dev = format!("{ws}/dev/zram0{ws}");
+        assert_eq!(
+            format_zram_device_text(&st, &[dev], UiLocale::ZhCn),
+            "已挂载 /dev/zram0",
+            "non-ASCII ws leak in device U+{:04X}",
+            ws as u32
+        );
+        let err = format_probe_error_msg(&format!("{ws}fail{ws}now{ws}"), UiLocale::EnUs);
+        assert!(
+            err.ends_with("fail now"),
+            "non-ASCII ws leak in probe error U+{:04X}",
+            ws as u32
+        );
+    }
+}
+
+#[test]
+fn formatters_truncate_multibyte_cjk_and_emoji_at_exact_scalar_boundaries() {
+    let mut st = sample_status();
+    st.zram_active = true;
+
+    for ch in ['缩', '🚀'] {
+        let exact = std::iter::repeat_n(ch, MAX_ZRAM_FIELD_CHARS).collect::<String>();
+        let over = std::iter::repeat_n(ch, MAX_ZRAM_FIELD_CHARS + 1).collect::<String>();
+        let below = std::iter::repeat_n(ch, MAX_ZRAM_FIELD_CHARS - 1).collect::<String>();
+
+        st.zram_size_expr = below.clone();
+        st.zram_algo = below.clone();
+        assert_eq!(format_zram_expr_text(&st, UiLocale::EnUs), below);
+        assert_eq!(format_zram_algo_text(&st, UiLocale::EnUs), below);
+
+        st.zram_size_expr = exact.clone();
+        st.zram_algo = exact.clone();
+        assert_eq!(format_zram_expr_text(&st, UiLocale::EnUs), exact);
+        assert_eq!(format_zram_algo_text(&st, UiLocale::EnUs), exact);
+
+        st.zram_size_expr = over.clone();
+        st.zram_algo = over.clone();
+        let te = format_zram_expr_text(&st, UiLocale::EnUs);
+        let ta = format_zram_algo_text(&st, UiLocale::EnUs);
+        assert_eq!(te.chars().count(), MAX_ZRAM_FIELD_CHARS);
+        assert!(te.ends_with('…'));
+        assert_eq!(ta.chars().count(), MAX_ZRAM_FIELD_CHARS);
+        assert!(ta.ends_with('…'));
+
+        let td = format_zram_device_text(&st, &[over], UiLocale::ZhCn);
+        assert!(td.starts_with("已挂载 "));
+        assert!(td.ends_with('…'));
+        assert_eq!(
+            td.strip_prefix("已挂载 ").expect("prefix").chars().count(),
+            MAX_ZRAM_FIELD_CHARS
+        );
+
+        let err_below = std::iter::repeat_n(ch, MAX_ERROR_DISPLAY_CHARS - 1).collect::<String>();
+        let err_exact = std::iter::repeat_n(ch, MAX_ERROR_DISPLAY_CHARS).collect::<String>();
+        let err_over = std::iter::repeat_n(ch, MAX_ERROR_DISPLAY_CHARS + 1).collect::<String>();
+        let m_below = format_probe_error_msg(&err_below, UiLocale::ZhCn);
+        let m_exact = format_probe_error_msg(&err_exact, UiLocale::ZhCn);
+        let m_over = format_probe_error_msg(&err_over, UiLocale::ZhCn);
+        assert!(m_below.ends_with(&err_below));
+        assert!(m_exact.ends_with(&err_exact) && !m_exact.ends_with('…'));
+        assert!(m_over.ends_with('…'));
+        let payload = m_over
+            .strip_prefix("探测 ZRAM 与维护服务状态失败：")
+            .expect("zh err prefix");
+        assert_eq!(payload.chars().count(), MAX_ERROR_DISPLAY_CHARS);
+    }
+}
+
+#[test]
+fn format_zram_device_text_handles_inactive_dirty_and_many_devices() {
+    let mut st = sample_status();
+    let dirty_inactive = vec!["\u{202E}/dev/zram0\x00".repeat(20)];
+    for loc in UiLocale::ALL {
+        assert_eq!(
+            format_zram_device_text(&st, &dirty_inactive, loc),
+            tr(loc, "未运行", "Inactive")
+        );
+    }
+
+    st.zram_active = true;
+    let many: Vec<String> = (0..8).map(|i| format!("/dev/zram{i}")).collect();
+    let zh = format_zram_device_text(&st, &many, UiLocale::ZhCn);
+    let en = format_zram_device_text(&st, &many, UiLocale::EnUs);
+    assert_eq!(
+        zh,
+        "已挂载 /dev/zram0, /dev/zram1, /dev/zram2, /dev/zram3, /dev/zram4, /dev/zram5, /dev/zram6, /dev/zram7"
+    );
+    assert_eq!(
+        en,
+        "Active (/dev/zram0, /dev/zram1, /dev/zram2, /dev/zram3, /dev/zram4, /dev/zram5, /dev/zram6, /dev/zram7)"
+    );
+
+    // Internal line breaks inside a device string collapse to spaces rather than injecting newlines.
+    let newline_dev = vec!["\r\n/dev/zram0\u{0085}(swap)\t\n".to_string()];
+    let rendered = format_zram_device_text(&st, &newline_dev, UiLocale::EnUs);
+    assert_eq!(rendered, "Active (/dev/zram0 (swap))");
+    assert!(!rendered.contains('\n') && !rendered.contains('\r'));
 }
 
 #[test]
@@ -282,10 +468,18 @@ fn card_ui_copy_passes_single_language_audit() {
             tr(loc, "前往安装", "Find Package"),
             tr(loc, "ZRAM 容量上限预设", "ZRAM Capacity Preset"),
             tr(loc, "压缩算法选择", "Compression Algorithm"),
+            tr(loc, "应用 ZRAM 配置", "Apply ZRAM Config"),
             tr(loc, "只读预览模式", "Read-only preview"),
             tr(loc, "系统后台维护与防卡死保护", "Background Maintenance Guards"),
+            tr(loc, "内存溢出防卡死保护", "OOM Freeze Protection"),
+            tr(loc, "固态硬盘每周自动 TRIM", "Weekly SSD TRIM"),
             tr(loc, "检测中", "Probing"),
             tr(loc, "探测失败", "Probe Failed"),
+            tr(
+                loc,
+                "ZRAM 内存压缩与后台维护保护",
+                "ZRAM Memory Compression & Maintenance Guards",
+            ),
             tr(
                 loc,
                 "通过 Polkit 将配置写入 /etc/systemd/zram-generator.conf 并尝试立即重载",

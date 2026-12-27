@@ -307,3 +307,112 @@ fn item_fit_choices_labels_are_unique_and_localized_across_locales() {
         }
     }
 }
+
+/// All 18 non-control Unicode `White_Space` code points (includes `U+2001..=U+2008` variants
+/// not covered by `ALL_18_UNICODE_WS` above).
+const ALL_18_NON_CONTROL_UNICODE_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+#[test]
+fn sanitize_path_display_handles_all_18_non_control_unicode_ws_and_interleaved_bidi() {
+    assert_eq!(ALL_18_NON_CONTROL_UNICODE_WS.len(), 18);
+    for ws in ALL_18_NON_CONTROL_UNICODE_WS {
+        assert!(!ws.is_control() && ws.is_whitespace(), "expected non-control ws {ws:?}");
+        assert_eq!(sanitize_path_display(&ws.to_string().repeat(2)), "", "ws-only {ws:?}");
+        assert_eq!(sanitize_path_display(&format!("{ws}/w{ws}")), "/w", "ws-edges {ws:?}");
+        assert_eq!(sanitize_path_display(&format!("/a{ws}{ws}b")), "/a b", "ws-collapse {ws:?}");
+    }
+
+    // Whitespace split by invisible Bidi/control chars still collapses to a single ASCII space.
+    assert_eq!(sanitize_path_display("/a\u{00A0}\u{202E}\x07\t\u{2006}\u{FEFF}b"), "/a b");
+    assert_eq!(sanitize_path_display("\u{202E}\x00 \u{3000}x\u{2069}\x7f\n"), "x");
+}
+
+#[test]
+fn sanitize_path_display_boundary_codepoints_and_zwj_stripping() {
+    // Code points immediately adjacent to stripped control/Bidi ranges are preserved verbatim.
+    for keep in [
+        '~',
+        '\u{061B}',
+        '\u{061D}',
+        '\u{2010}',
+        '\u{2061}',
+        '\u{2065}',
+        '\u{206A}',
+        '\u{FEFE}',
+        '\u{FFFD}',
+        '\u{10FFFF}',
+    ] {
+        let s = format!("/p/{keep}/q");
+        assert_eq!(sanitize_path_display(&s), s, "unexpected strip of {keep:?}");
+    }
+    // Combining marks remain attached to their base scalar.
+    let nfd = "/srv/cafe\u{0301}";
+    assert_eq!(sanitize_path_display(nfd), nfd);
+    // ZWJ (`U+200D`) is part of the canonical 17-char Bidi/invisible set and is stripped.
+    assert_eq!(sanitize_path_display("/srv/\u{1F469}\u{200D}\u{1F4BB}"), "/srv/\u{1F469}\u{1F4BB}");
+}
+
+#[test]
+fn format_fixed_dir_display_edge_separators_unicode_and_relative_homes() {
+    let cases: [DirCase<'_>; 9] = [
+        ("/home/user///Walls///", Some("/home/user///"), "~/Walls"),
+        ("/home/user", Some("/home/user/"), "~"),
+        ("/home/user/", Some("/home/user/"), "~"),
+        ("/home//user/Walls", Some("/home/user"), "~/Walls"),
+        ("/home/壁纸库/风景", Some("/home/壁纸库"), "~/风景"),
+        ("/home/壁纸库2/风景", Some("/home/壁纸库"), "/home/壁纸库2/风景"),
+        ("a/b", Some("a"), "~/b"),
+        ("/home/user/../../etc", Some("/home/user"), "~/../../etc"),
+        (&format!("/home/user/{}", String::from_iter(ALL_17_BIDI)), Some("/home/user"), "~"),
+    ];
+    for (path, home, expected) in cases {
+        let out = format_fixed_dir_display(Path::new(path), home.map(Path::new));
+        assert_eq!(out, expected, "path={path:?} home={home:?}");
+        assert_eq!(sanitize_path_display(&out), out, "not idempotent: {out:?}");
+    }
+
+    // All 65 controls alone under `$HOME/` collapse to `~`.
+    let mut ctrl_child = String::from("/home/user/");
+    ctrl_child.extend(all_65_controls());
+    assert_eq!(format_fixed_dir_display(Path::new(&ctrl_child), Some(Path::new("/home/user"))), "~");
+
+    let deep = format!("/home/user{}", "/sub".repeat(64));
+    let deep_out = format_fixed_dir_display(Path::new(&deep), Some(Path::new("/home/user")));
+    assert!(deep_out.starts_with("~/sub/"));
+    assert_eq!(sanitize_path_display(&deep_out), deep_out);
+}
+
+#[cfg(unix)]
+#[test]
+fn format_fixed_dir_display_handles_non_utf8_home_and_mismatch_unix() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let home = Path::new(OsStr::from_bytes(b"/home/\xffuser"));
+    let child = Path::new(OsStr::from_bytes(b"/home/\xffuser/Walls\xfe\x07"));
+    let out = format_fixed_dir_display(child, Some(home));
+    assert!(out.starts_with("~/Walls"));
+    assert!(out.contains('\u{FFFD}'));
+    assert!(!out.chars().any(char::is_control));
+    assert_eq!(sanitize_path_display(&out), out);
+
+    let other_home = Path::new(OsStr::from_bytes(b"/home/\xfeuser"));
+    let mismatch = format_fixed_dir_display(child, Some(other_home));
+    assert!(!mismatch.starts_with('~'));
+    assert!(!mismatch.chars().any(char::is_control));
+}
+
+#[test]
+fn item_fit_choices_are_deterministic_and_match_design_locale() {
+    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+        let first = build_item_fit_choices(loc);
+        let second = build_item_fit_choices(loc);
+        assert_eq!(first, second);
+        assert_eq!(first[0].0, None);
+        assert_eq!(first.len(), 6);
+    }
+}

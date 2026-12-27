@@ -332,10 +332,10 @@ fn finite_guards_cover_signed_zero_extremes_and_overflow_boundaries() {
     assert_eq!(finite_phase(2.75), 0.75);
     assert_eq!(finite_phase(-1.25), 0.75);
     assert_eq!(finite_phase(f64::NEG_INFINITY), 0.0);
-    // NOTE: In IEEE 754, `(-f64::MIN_POSITIVE).rem_euclid(1.0)` rounds up to `1.0` instead of
-    // staying strictly inside the documented `[0.0, 1.0)` half-open interval.
+    // `(-f64::MIN_POSITIVE).rem_euclid(1.0)` rounds up to `1.0` in IEEE 754; guard clamps to `0.0`.
     let sub_neg = finite_phase(-f64::MIN_POSITIVE);
-    assert!((0.0..=1.0).contains(&sub_neg));
+    assert_eq!(sub_neg, 0.0);
+    assert!((0.0..1.0).contains(&sub_neg));
 
     // `finite_alpha` clamps finite extremes and maps non-finite inputs to `0.0`.
     assert_eq!(finite_alpha(0.0), 0.0);
@@ -435,13 +435,10 @@ fn badges_and_indicators_sanitize_bidi_controls_unicode_ws_and_bad_args() {
     assert_eq!(bidi_17.len(), 17);
     assert_eq!(ws_18.len(), 18);
 
-    // NOTE: `draw_footer_pill` (badges.rs:60) and `draw_frosted_status_badge` (badges.rs:204)
-    // pass `text` verbatim to `pango::Layout::set_text(text)`, which panics with
-    // `GStrInteriorNulError` if `text` contains an interior `'\0'`. We exclude `'\0'` here
-    // (`0x01..=0x1F` + DEL + C1 = 64 non-NUL controls) so the remaining hostile bytes are exercised.
+    // All 65 C0+DEL+C1 controls including interior NUL ('\0') must be safe for PangoCairo.
     let mut hostile = String::from("ok");
     hostile.extend(bidi_17);
-    hostile.extend('\u{0001}'..='\u{001F}');
+    hostile.extend('\u{0000}'..='\u{001F}');
     hostile.push('\u{007F}');
     hostile.extend('\u{0080}'..='\u{009F}');
     hostile.extend(ws_18);
@@ -451,8 +448,8 @@ fn badges_and_indicators_sanitize_bidi_controls_unicode_ws_and_bad_args() {
     theme.geometry.border_width_px = 0;
 
     let (mut surf, cr) = make_surface_ctx(320, 120);
-    // Empty text and hostile Unicode/control payloads must never poison Cairo status.
-    for msg in ["", "   ", hostile.as_str(), "中🦀e\u{0301}"] {
+    // Empty, interior-NUL, and hostile Unicode/control payloads must never panic or poison Cairo.
+    for msg in ["", "   ", "\0", "a\0b\0c", hostile.as_str(), "中🦀e\u{0301}"] {
         draw_footer_pill(&cr, 160.0, 8.0, 1.0, 1.0, &theme, "sans", msg).unwrap();
         draw_error_feedback_pill(&cr, 160.0, 48.0, 1.0, &theme, "sans", msg).unwrap();
         draw_frosted_status_badge(
@@ -475,6 +472,31 @@ fn badges_and_indicators_sanitize_bidi_controls_unicode_ws_and_bad_args() {
     assert_eq!(cr.status(), Ok(()));
     drop(cr);
     assert!(has_non_zero_pixel(&mut surf));
+
+    // Explicit interior-NUL regression check: `draw_footer_pill`, `draw_error_feedback_pill`, and
+    // `draw_frosted_status_badge` strip `\0` and render visible pixels without panicking.
+    let (mut nul_surf, nul_cr) = make_surface_ctx(240, 120);
+    draw_footer_pill(&nul_cr, 120.0, 8.0, 1.0, 1.0, &theme, "sans", "user\0hint").unwrap();
+    draw_error_feedback_pill(&nul_cr, 120.0, 48.0, 1.0, &theme, "sans", "err\0msg").unwrap();
+    draw_frosted_status_badge(
+        &nul_cr,
+        120.0,
+        84.0,
+        1.0,
+        &theme,
+        "sans",
+        "ok\0badge",
+        12.0,
+        Weight::Semibold,
+        theme.roles.accent,
+        0.2,
+        1.0,
+        0.8,
+    )
+    .unwrap();
+    assert_eq!(nul_cr.status(), Ok(()));
+    drop(nul_cr);
+    assert!(has_non_zero_pixel(&mut nul_surf));
 
     // Short-circuit checks for non-positive/non-finite `font_px` on `draw_frosted_status_badge`.
     let (mut blank, cr2) = make_surface_ctx(128, 64);

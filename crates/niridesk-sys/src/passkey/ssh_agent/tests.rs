@@ -399,9 +399,11 @@ fn key_validation_and_formatters_cover_all_bidi_controls_unicode_ws_and_lengths(
         create_ssh_key(&mut vault, "sk-def", SshKeyAlgorithm::SkSshEd25519, None).expect("default sk");
     assert_eq!(default_sk.application.as_deref(), Some("ssh:"));
 
-    // NOTE (prod observation, keys.rs:66,76): `.trim()` strips leading/trailing `\t`/`\n`/`\r`
-    // before `has_control_or_bidi` runs, so trailing control whitespace is silently accepted.
-    assert!(create_ssh_key(&mut vault, "ok\n", SshKeyAlgorithm::SshEd25519, None).is_ok());
+    // Leading/trailing control whitespace (`\t`/`\n`/`\r`) is rejected before `.trim()`.
+    for (c, a) in [("ok\n", "ssh:ok\n"), ("\rok", "\rssh:ok"), ("ok\t", "ssh:ok\t")] {
+        assert!(create_ssh_key(&mut vault, c, SshKeyAlgorithm::SshEd25519, None).is_err());
+        assert!(create_ssh_key(&mut vault, "ok", SshKeyAlgorithm::SkSshEd25519, Some(a)).is_err());
+    }
 }
 
 #[test]

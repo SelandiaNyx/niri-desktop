@@ -30,7 +30,7 @@ use crate::actions::format_response_human;
 use crate::cli::parse_cli_request;
 use crate::mock_daemon::{FaultInjection, MockShellHarness};
 
-use super::compute_rss_delta_kib;
+use super::{compute_rss_delta_kib, initial_latency_capacity};
 use super::helpers::{connect_client, wait_for_reclaim_settled, write_report_atomic};
 use super::malformed_ipc::{
     run_desktop_mode_validation_fuzz, run_malformed_ipc_fuzz, run_studio_card_validation_fuzz,
@@ -627,23 +627,23 @@ async fn malformed_ipc_fuzz_flags_silent_eof_on_oversized_header() {
 #[test]
 fn compute_rss_delta_kib_clamps_extreme_u64_boundaries() {
     let cases = [
-        (0, 0, 0),
-        (100, 250, 150),
-        (250, 100, -150),
-        (0, i64::MAX as u64, i64::MAX),
-        (0, (i64::MAX as u64) + 1, i64::MAX),
-        (0, u64::MAX, i64::MAX),
-        (i64::MAX as u64, 0, -i64::MAX),
-        ((i64::MAX as u64) + 1, 0, i64::MIN),
-        (u64::MAX, 0, i64::MIN),
-        (u64::MAX, u64::MAX, 0),
-        (u64::MAX, i64::MAX as u64, i64::MIN),
-        (u64::MAX, (i64::MAX as u64) - 1, i64::MIN),
-        (i64::MAX as u64, u64::MAX, i64::MAX),
-        (u64::MAX - 1, u64::MAX, 1),
-        (u64::MAX, u64::MAX - 1, -1),
+        (0, 0, 0), (100, 250, 150), (250, 100, -150),
+        (0, i64::MAX as u64, i64::MAX), (0, (i64::MAX as u64) + 1, i64::MAX),
+        (0, u64::MAX, i64::MAX), (i64::MAX as u64, 0, -i64::MAX),
+        ((i64::MAX as u64) + 1, 0, i64::MIN), (u64::MAX, 0, i64::MIN),
+        (u64::MAX, u64::MAX, 0), (u64::MAX, i64::MAX as u64, i64::MIN),
+        (u64::MAX, (i64::MAX as u64) - 1, i64::MIN), (i64::MAX as u64, u64::MAX, i64::MAX),
+        (u64::MAX - 1, u64::MAX, 1), (u64::MAX, u64::MAX - 1, -1),
     ];
     for (baseline, final_rss, expected) in cases {
         assert_eq!(compute_rss_delta_kib(baseline, final_rss), expected);
     }
+}
+
+#[test]
+fn initial_latency_capacity_uses_saturating_mul() {
+    assert_eq!(initial_latency_capacity(0), 0);
+    assert_eq!(initial_latency_capacity(1), 2048);
+    assert_eq!(initial_latency_capacity(4), 8192);
+    assert_eq!(initial_latency_capacity(u32::MAX), 2048usize.saturating_mul(u32::MAX as usize));
 }

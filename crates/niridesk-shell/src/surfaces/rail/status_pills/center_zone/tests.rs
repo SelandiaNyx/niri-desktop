@@ -315,7 +315,101 @@ fn cast_pill_vertical_clamps_label_but_preserves_tooltip_count_and_locale_purity
                             .all(|c| !c.is_control() && !is_bidi_or_invisible_format(c)),
                         "unsafe char in {text:?}"
                     );
+                    assert_eq!(sanitize_center_text(text, 128), *text);
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn sanitize_center_text_zero_cap_and_del_always_clean() {
+    for ch in ALL_17_BIDI {
+        assert_eq!(sanitize_center_text(&format!("x{ch}y"), 0), "", "{ch:?}");
+    }
+    for ch in ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+    {
+        assert_eq!(sanitize_center_text(&format!("x{ch}y"), 0), "", "{ch:?}");
+    }
+    for ws in NON_CONTROL_UNICODE_WS_18 {
+        assert_eq!(sanitize_center_text(&format!("x{ws}y"), 0), "", "{ws:?}");
+    }
+
+    // DEL (U+007F) is C0-adjacent control: stripped standalone, between words keeps collapsed space.
+    assert_eq!(sanitize_center_text("\u{007F}", 8), "");
+    assert_eq!(sanitize_center_text("a\u{007F}b", 8), "ab");
+    assert_eq!(sanitize_center_text("a \u{007F} b", 8), "a b");
+    assert_eq!(sanitize_center_text("a\u{007F}\u{007F} ", 8), "a");
+}
+
+#[test]
+fn sanitize_center_text_handles_ansi_csi_variation_selectors_and_space_at_cap() {
+    // ESC (0x1B) is stripped as a C0 control while printable CSI parameter bytes remain intact.
+    assert_eq!(
+        sanitize_center_text("\x1b[31mRed\x1b[0m", 32),
+        "[31mRed[0m"
+    );
+    // Soft hyphen (U+00AD) and variation selector (U+FE0F) are not in control/Bidi sets.
+    assert_eq!(sanitize_center_text("a\u{00AD}b", 8), "a\u{00AD}b");
+    assert_eq!(sanitize_center_text("❤\u{FE0F}", 8), "❤\u{FE0F}");
+    assert_eq!(sanitize_center_text("❤\u{FE0F}", 1), "❤");
+    // Lone combining mark stays intact and counts as 1 scalar.
+    assert_eq!(sanitize_center_text("\u{0301}", 1), "\u{0301}");
+    assert_eq!(sanitize_center_text("\u{0301}", 0), "");
+
+    // Multi-byte scalar immediately after a word separator at exact cap boundary.
+    assert_eq!(sanitize_center_text("a 🦀", 1), "a");
+    assert_eq!(sanitize_center_text("a 🦀", 2), "a");
+    assert_eq!(sanitize_center_text("a 🦀", 3), "a 🦀");
+    assert_eq!(sanitize_center_text("a\u{2003}\u{200B}b", 2), "a");
+    assert_eq!(sanitize_center_text("a\u{2003}\u{200B}b", 3), "a b");
+    assert_eq!(
+        sanitize_center_text("\x00\u{FEFF}\u{3000}🦀\u{009F}\u{202E} ", 1),
+        "🦀"
+    );
+}
+
+#[test]
+fn sanitize_center_text_cap_sweep_is_idempotent_and_bounded() {
+    let sample = "\u{2066}\x1b[1m甲\u{200D}乙\u{0085}\u{202F}a\u{007F}b\u{00A0}🎵\u{0301}\u{FEFF}";
+    for cap in 0..=16 {
+        let out = sanitize_center_text(sample, cap);
+        assert!(out.chars().count() <= cap, "cap {cap}: {out:?}");
+        assert!(!out.starts_with(' ') && !out.ends_with(' '), "cap {cap}");
+        assert!(!out.contains("  "), "cap {cap}");
+        assert!(
+            out.chars()
+                .all(|c| !c.is_control() && !is_bidi_or_invisible_format(c)),
+            "cap {cap}"
+        );
+        assert_eq!(sanitize_center_text(&out, cap), out, "idempotent cap {cap}");
+    }
+}
+
+#[test]
+fn cast_pill_zero_count_formats_cleanly_without_panicking() {
+    // NOTE: Callers normally hide the cast pill when count == 0; this confirms the pure formatter
+    // still produces clean, single-language, non-empty output if ever invoked with 0.
+    assert_eq!(
+        format_cast_pill_label_and_tooltip(0, false, false, UiLocale::ZhCn).0,
+        "0"
+    );
+    assert_eq!(
+        format_cast_pill_label_and_tooltip(0, false, true, UiLocale::ZhCn).0,
+        "投屏 0"
+    );
+    assert_eq!(
+        format_cast_pill_label_and_tooltip(0, true, true, UiLocale::EnUs).0,
+        "DYN 0"
+    );
+    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+        for is_dynamic in [false, true] {
+            for horizontal in [false, true] {
+                let (lbl, tip) = format_cast_pill_label_and_tooltip(0, is_dynamic, horizontal, loc);
+                assert_eq!(validate_single_language_copy(loc, &lbl), Ok(()), "{lbl}");
+                assert_eq!(validate_single_language_copy(loc, &tip), Ok(()), "{tip}");
             }
         }
     }
