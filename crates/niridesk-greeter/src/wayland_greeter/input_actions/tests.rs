@@ -451,8 +451,8 @@ fn auth_flow_guards_and_session_user_cycling_edges() {
     assert!(state.pending_power_confirm.is_none());
     assert!(rx.try_recv().is_err());
 
-    // NOTE: In auth_flow.rs, `cycle_user` clears `error_started` but leaves `error_detail` set,
-    // unlike `submit_credentials` and `KeyPressAction::Clear` which clear both.
+    // `cycle_user` clears both `error_started` and `error_detail`, matching `submit_credentials`
+    // and `KeyPressAction::Clear`.
     state.verifying = false;
     state.error_started = Some(Instant::now());
     state.error_detail = Some("old error".to_string());
@@ -460,7 +460,7 @@ fn auth_flow_guards_and_session_user_cycling_edges() {
     assert_eq!(state.active_user_idx, 1);
     assert_eq!(state.username_text, "bob");
     assert!(state.error_started.is_none());
-    assert_eq!(state.error_detail.as_deref(), Some("old error"));
+    assert!(state.error_detail.is_none());
     assert!(matches!(rx.try_recv(), Ok(WorkerCmd::Cancel)));
 
     // toggle_username_focus restores active user if blank when returning to password.
@@ -485,8 +485,8 @@ fn auth_flow_guards_and_session_user_cycling_edges() {
         _ => panic!("expected WorkerCmd::BeginLogin"),
     }
 
-    // NOTE: For Visible PAM challenges, `submit_credentials` stores `secret_bytes.len()` (bytes)
-    // in `verifying_char_count`, whereas normal login stores `password.char_count()` (scalars).
+    // Visible PAM challenges store scalar `.chars().count()` in `verifying_char_count`,
+    // matching `password.char_count()` on normal login.
     state.verifying = false;
     state.active_challenge = Some(ActivePamChallenge {
         prompt_type: AuthMessageType::Visible,
@@ -495,7 +495,7 @@ fn auth_flow_guards_and_session_user_cycling_edges() {
         visible_text: "é".to_string(),
     });
     state.submit_credentials();
-    assert_eq!(state.verifying_char_count, 2);
+    assert_eq!(state.verifying_char_count, 1);
 }
 
 #[test]

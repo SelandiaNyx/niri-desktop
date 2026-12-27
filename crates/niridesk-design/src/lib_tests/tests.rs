@@ -340,4 +340,256 @@ fn ubo_and_solar_boundaries_stay_finite() {
     );
     assert!(validate_schedule(&DayNightSchedule::SolarLatitude { latitude_deg: 90.0 }).is_ok());
     assert!(validate_schedule(&DayNightSchedule::SolarLatitude { latitude_deg: -90.0 }).is_ok());
+    assert!(
+        validate_schedule(&DayNightSchedule::SolarLatitude {
+            latitude_deg: 90.0001
+        })
+        .is_err()
+    );
+    assert!(
+        validate_schedule(&DayNightSchedule::SolarLatitude {
+            latitude_deg: -90.0001
+        })
+        .is_err()
+    );
+
+    for doy in [0u16, 1, 172, 355, 365, 366, u16::MAX] {
+        let win = compute_solar_window(39.9, doy);
+        assert!(win.solar_noon_min < 1440);
+    }
+    for mins in [0u16, 1439, 1440, u16::MAX] {
+        let formatted = format_hhmm(mins);
+        assert_eq!(formatted.len(), 5);
+        assert_eq!(formatted.as_bytes()[2], b':');
+    }
+}
+
+const BIDI_CONTROLS: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+const UNICODE_WS_NON_CTRL: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+fn c0_c1_controls() -> Vec<char> {
+    ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+        .collect()
+}
+
+#[test]
+fn css_color_parsing_formatting_and_premul_oklab_edge_cases() {
+    assert_eq!(parse_css_color("TRANSPARENT"), Some((Rgb::BLACK, 0.0)));
+    assert_eq!(parse_css_color("Black"), Some((Rgb::BLACK, 1.0)));
+    assert_eq!(parse_css_color("WHITE"), Some((Rgb::WHITE, 1.0)));
+    assert_eq!(parse_css_color("#f0a"), Some((Rgb::new(255, 0, 170), 1.0)));
+    assert_eq!(
+        parse_css_color("#11223380"),
+        Some((Rgb::new(0x11, 0x22, 0x33), 128.0 / 255.0))
+    );
+    assert_eq!(
+        parse_css_color("rgb(100%, 0%, 50%)"),
+        Some((Rgb::new(255, 0, 128), 1.0))
+    );
+    assert_eq!(
+        parse_css_color("rgb(300, -10, 128)"),
+        Some((Rgb::new(255, 0, 128), 1.0))
+    );
+    assert_eq!(
+        parse_css_color("rgba(0, 0, 0, 150%)"),
+        Some((Rgb::BLACK, 1.0))
+    );
+    assert_eq!(
+        parse_css_color("rgba(0, 0, 0, -50%)"),
+        Some((Rgb::BLACK, 0.0))
+    );
+
+    for bad in [
+        "",
+        "#",
+        "#1",
+        "#12",
+        "#1234",
+        "#12345",
+        "#1234567",
+        "#123456789",
+        "#ggg",
+        "rgb(1, 2)",
+        "rgb(1, 2, 3, 4)",
+        "rgba(1, 2, 3)",
+        "rgba(1, 2, 3, 4, 5)",
+        "rgb(NaN, 0, 0)",
+        "rgb(inf, 0, 0)",
+        "rgba(0, 0, 0, NaN)",
+        "rgba(0, 0, 0, -inf)",
+    ] {
+        assert_eq!(parse_css_color(bad), None, "expected None for {bad:?}");
+    }
+
+    assert_eq!(format_css_color(Rgb::hex("#39c5bb"), 0.0), "rgba(0, 0, 0, 0.000)");
+    assert_eq!(
+        format_css_color(Rgb::hex("#39c5bb"), 0.0005),
+        "rgba(0, 0, 0, 0.000)"
+    );
+    assert_eq!(format_css_color(Rgb::hex("#39c5bb"), 0.9995), "#39c5bb");
+    assert_eq!(format_css_color(Rgb::hex("#39c5bb"), 5.0), "#39c5bb");
+    assert_eq!(format_css_color(Rgb::hex("#39c5bb"), -5.0), "rgba(0, 0, 0, 0.000)");
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(format_css_color(Rgb::hex("#39c5bb"), bad), "rgba(0, 0, 0, 0.000)");
+    }
+
+    // Premultiplied OKLab mixing: zero weights, full transparency, partial weight sum, non-finite inputs.
+    let accent = (Rgb::hex("#39c5bb"), 1.0);
+    let transp = (Rgb::BLACK, 0.0);
+    assert_eq!(mix_oklab_premul(accent, transp, 0.0, 0.0), "rgba(0, 0, 0, 0.000)");
+    assert_eq!(mix_oklab_premul(transp, transp, 0.5, 0.5), "rgba(0, 0, 0, 0.000)");
+    assert_eq!(mix_oklab_premul(accent, transp, 0.4, 0.6), "rgba(57, 197, 187, 0.400)");
+    assert_eq!(mix_oklab_premul(accent, transp, 0.25, 0.25), "rgba(57, 197, 187, 0.250)");
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let out = mix_oklab_premul((Rgb::WHITE, bad), accent, bad, 0.5);
+        assert!(parse_css_color(&out).is_some(), "invalid CSS color emitted: {out}");
+    }
+}
+
+#[test]
+fn css_flatten_malformed_expressions_and_comment_ident_guards() {
+    let tokens = vec![("--nd-accent", "#39c5bb".to_string())];
+
+    for bad_css in [
+        ":root { --a: 1;",
+        ":root --a: 1;",
+        ".a { color: var(--nd-accent; }",
+        ".a { color: var(--missing); }",
+        ".a { background: color-mix(in oklab, #fff, #000; }",
+        ".a { background: color-mix(in oklab, #fff); }",
+        ".a { background: color-mix(in oklab, #fff, #000, #111); }",
+        ".a { background: color-mix(in srgb, #fff, #000); }",
+        ".a { background: color-mix(in oklab, #fff NaN%, #000); }",
+        ".a { background: color-mix(in oklab, #fff, inf% #000); }",
+    ] {
+        assert!(
+            flatten_gtk4_css(bad_css, &tokens).is_err(),
+            "expected error for malformed CSS: {bad_css}"
+        );
+    }
+
+    // Fallbacks (including nested parens), `:root` inside comments, and `myvar(` identifiers.
+    let valid_css = concat!(
+        "/* :root { --keep: 1; } */\n",
+        ".a { color: var(--missing, rgba(10, 20, 30, 0.5)); ",
+        "background: myvar(--untouched); ",
+        "border-color: var(--nd-accent, #000000); }"
+    );
+    let out = flatten_gtk4_css(valid_css, &tokens).expect("valid CSS with guards flattens");
+    assert!(out.contains("/* :root { --keep: 1; } */"));
+    assert!(out.contains("rgba(10, 20, 30, 0.5)"));
+    assert!(out.contains("myvar(--untouched)"));
+    assert!(out.contains("#39c5bb"));
+}
+
+#[test]
+fn unicode_17_bidi_65_c0c1_and_18_ws_across_css_and_i18n_copy() {
+    let controls = c0_c1_controls();
+    assert_eq!(controls.len(), 65);
+    assert_eq!(BIDI_CONTROLS.len(), 17);
+    assert_eq!(UNICODE_WS_NON_CTRL.len(), 18);
+
+    let tokens = vec![("--nd-accent", "#39c5bb".to_string())];
+
+    // Non-control Unicode whitespace: `str::trim()` strips all 18 in `parse_css_color`, and
+    // `:root` / `color-mix(...)` tolerate them without panicking or leaving GTK 4.16 tokens.
+    for ws in UNICODE_WS_NON_CTRL {
+        assert_eq!(
+            parse_css_color(&format!("{ws}#ff0000{ws}")),
+            Some((Rgb::new(255, 0, 0), 1.0))
+        );
+        let css = format!(
+            ":root{ws}{{ --x: 1; }}\n.c {{ color: var(--nd-accent); background: color-mix(in{ws}oklab, #ff0000{ws}50%, transparent); }}"
+        );
+        let out = flatten_gtk4_css(&css, &tokens).expect("unicode ws CSS flattens");
+        assert!(find_gtk416_css_tokens(&out).is_empty());
+    }
+
+    // 17 Bidi + 65 C0/C1 controls: `parse_css_color` rejects non-WS controls safely, and
+    // `validate_single_language_copy` / `contains_cjk` / `flatten_gtk4_css` never panic.
+    for ch in controls.iter().chain(BIDI_CONTROLS.iter()) {
+        if !ch.is_whitespace() {
+            assert_eq!(parse_css_color(&format!("{ch}#ff0000")), None);
+            assert_eq!(parse_css_color(&format!("#ff0000{ch}")), None);
+        }
+        let css = format!("/* {ch} */ .a {{ color: var(--nd-accent); }}");
+        let out = flatten_gtk4_css(&css, &tokens).expect("control in comment flattens");
+        assert!(out.contains("#39c5bb"));
+
+        let zh = format!("外观主题{ch}同步");
+        let en = format!("Theme{ch}sync");
+        assert!(validate_single_language_copy(UiLocale::ZhCn, &zh).is_ok());
+        assert!(validate_single_language_copy(UiLocale::EnUs, &en).is_ok());
+        assert!(contains_cjk(&zh));
+        assert!(!contains_cjk(&en));
+    }
+
+    // NOTE: `css_flatten::flatten::is_css_ident_char` treats non-ASCII non-whitespace chars
+    // (including Bidi zero-width `\u{200B}`) as identifier characters, so `:root\u{200B}{ ... }`
+    // is NOT recognized or stripped as a `:root` block.
+    let bidi_root = ":root\u{200B}{ --a: 1; }";
+    let kept = flatten_gtk4_css(bidi_root, &tokens).expect("bidi :root does not panic");
+    assert!(kept.contains(":root\u{200B}"));
+}
+
+#[test]
+fn single_language_purity_and_apca_monotonicity() {
+    // Valid pure copy with technical allowlist tokens.
+    assert!(validate_single_language_copy(
+        UiLocale::ZhCn,
+        "Wayland 桌面 · 160Hz · 3840x2160 · 65°C · vm.swappiness · config.kdl · libpam.so.0 · Asia/Shanghai · UTC+8 · #39c5bb · @archuser"
+    )
+    .is_ok());
+    assert!(validate_single_language_copy(UiLocale::ZhCn, "按 Super+F1 或 Mod+Left 切换").is_ok());
+    assert!(validate_single_language_copy(UiLocale::EnUs, "Display & theme settings (160Hz)").is_ok());
+
+    // Disallowed mixed-language copy fails closed.
+    assert!(matches!(
+        validate_single_language_copy(UiLocale::ZhCn, "主题 settings"),
+        Err(CopyViolation::DisallowedEnglishInChinese { .. })
+    ));
+    assert!(matches!(
+        validate_single_language_copy(UiLocale::ZhCn, "外观 · Appearance settings"),
+        Err(CopyViolation::BilingualConcatenation { .. })
+    ));
+    assert!(matches!(
+        validate_single_language_copy(UiLocale::ZhCn, "外观 | dark mode"),
+        Err(CopyViolation::BilingualConcatenation { .. })
+    ));
+    assert!(matches!(
+        validate_single_language_copy(UiLocale::EnUs, "Theme · 主题"),
+        Err(CopyViolation::CjkInEnglishCopy { .. })
+    ));
+    assert!(validate_single_language_copy(UiLocale::ZhCn, "主题\u{200B}settings").is_err());
+
+    // APCA polarity, magnitude equality, and strict monotonicity along grayscale ramp.
+    assert_eq!(apca_lc(Rgb::hex("#123456"), Rgb::hex("#123456")), 0.0);
+    assert!(apca_lc(Rgb::BLACK, Rgb::WHITE) > APCA_STRONG_BODY_LC);
+    assert!(apca_lc(Rgb::WHITE, Rgb::BLACK) < -APCA_STRONG_BODY_LC);
+    assert_eq!(
+        apca_abs_lc(Rgb::WHITE, Rgb::BLACK),
+        apca_lc(Rgb::WHITE, Rgb::BLACK).abs()
+    );
+    let mut prev_on_black = -1.0_f64;
+    let mut prev_on_white = 200.0_f64;
+    for step in (0u8..=255).step_by(16) {
+        let gray = Rgb::new(step, step, step);
+        let wob = apca_abs_lc(gray, Rgb::BLACK);
+        let bow = apca_abs_lc(gray, Rgb::WHITE);
+        assert!(wob >= prev_on_black, "WoB non-monotonic at gray={step}");
+        assert!(bow <= prev_on_white, "BoW non-monotonic at gray={step}");
+        prev_on_black = wob;
+        prev_on_white = bow;
+    }
 }

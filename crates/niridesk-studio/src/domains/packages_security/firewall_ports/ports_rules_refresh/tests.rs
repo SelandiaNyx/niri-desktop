@@ -15,16 +15,25 @@ use niridesk_sys::{
 
 use super::super::helpers::{
     FirewallPortInputError, FirewallRuleDeleteKind, classify_firewall_rule_delete,
-    firewall_backend_badge_text, parse_firewall_port_input,
+    firewall_backend_badge_text, format_listening_endpoint, format_ports_exposure_badges,
+    format_process_owner, parse_firewall_port_input, sort_listening_ports,
 };
 use super::empty_and_install::{
     empty_rules_message, firewall_state_badge_spec, sanitize_rule_display_text,
 };
+use niridesk_sys::ListeningPortInfo;
 
 const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
     '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
     '\u{FEFF}',
+];
+
+/// All 18 non-ASCII, non-control Unicode whitespace scalar values (`char::is_whitespace() && !is_control() && != ' '`).
+const ALL_18_NON_CONTROL_UNICODE_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
 ];
 
 fn to_design_locale(loc: UiLocale) -> DesignLocale {
@@ -352,4 +361,149 @@ To                         Action      From
     let targets: Vec<&str> = fwd_rules.iter().map(|r| r.target.as_str()).collect();
     assert_eq!(targets, vec!["22/tcp", "53/udp", "8000-8010/tcp", "443/sctp"]);
     assert!(fwd_rules.iter().all(|r| r.rule_num.is_none() && r.action == "ALLOW"));
+}
+
+#[test]
+fn sanitize_rule_display_text_exhaustively_covers_65_controls_18_ws_and_saturation() {
+    let mut ctrl_count = 0_usize;
+    for ch in ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+    {
+        ctrl_count += 1;
+        // NOTE: `sanitize_rule_display_text` diverges from canonical
+        // `niridesk_sys::text_sanitize::sanitize_single_line`: it collapses only `\r`/`\n`/`\t`
+        // and strips `\x0B`, `\x0C`, and `\u{0085}` (fusing adjacent tokens across VT/FF/NEL),
+        // and it truncates silently without appending `'…'`.
+        let expected = if matches!(ch, '\r' | '\n' | '\t') {
+            "a b"
+        } else {
+            "ab"
+        };
+        assert_eq!(
+            sanitize_rule_display_text(&format!("a{ch}b"), 16),
+            expected,
+            "ctrl {ch:?}"
+        );
+    }
+    assert_eq!(ctrl_count, 65);
+
+    for ws in ALL_18_NON_CONTROL_UNICODE_WS {
+        assert!(ws.is_whitespace() && !ws.is_control(), "ws {ws:?}");
+        assert_eq!(sanitize_rule_display_text(&format!("a{ws}b"), 16), "a b", "ws {ws:?}");
+        assert_eq!(sanitize_rule_display_text(&format!("{ws}a{ws}"), 16), "a", "ws trim {ws:?}");
+    }
+
+    assert_eq!(sanitize_rule_display_text("🦀🔥", 1), "🦀");
+    assert_eq!(sanitize_rule_display_text("ok\u{202E}!", usize::MAX), "ok!");
+    assert_eq!(sanitize_rule_display_text("a\u{200B}\u{202E}b\x07", 2), "ab");
+    assert_eq!(sanitize_rule_display_text("a b", 2), "a");
+}
+
+#[test]
+fn parse_firewall_port_input_handles_unicode_ws_overflow_and_leading_zeros() {
+    assert_eq!(parse_firewall_port_input("\u{00A0}80\u{3000}"), Ok(80));
+    assert_eq!(parse_firewall_port_input("000000000000080"), Ok(80));
+    for overflow in ["99999999999999999999999", "18446744073709551615", "65536"] {
+        assert_eq!(
+            parse_firewall_port_input(overflow),
+            Err(FirewallPortInputError::OutOfRange),
+            "overflow={overflow:?}"
+        );
+    }
+    for invalid in ["+80", "٨٠", "\u{202E}443", "443\u{200B}", "80\x00"] {
+        assert_eq!(
+            parse_firewall_port_input(invalid),
+            Err(FirewallPortInputError::InvalidSyntax),
+            "invalid={invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn listening_port_helpers_handle_ipv6_owner_fallbacks_sorting_and_locale_purity() {
+    let mk_port = |local_addr: &str, port: u16, proto: &str, is_public_bind: bool, name: &str, pid: Option<u32>| {
+        ListeningPortInfo {
+            proto: proto.into(),
+            local_addr: local_addr.into(),
+            port,
+            is_public_bind,
+            process_name: name.into(),
+            pid,
+        }
+    };
+
+    assert_eq!(format_listening_endpoint(&mk_port("0.0.0.0", 0, "tcp", true, "", None)), "0.0.0.0:0");
+    assert_eq!(format_listening_endpoint(&mk_port("::", 65535, "tcp", true, "", None)), "[::]:65535");
+    assert_eq!(format_listening_endpoint(&mk_port("[::1]", 443, "udp", false, "", None)), "[::1]:443");
+    assert_eq!(format_listening_endpoint(&mk_port("fe80::1", 53, "udp", false, "", None)), "[fe80::1]:53");
+
+    let mut ports = vec![
+        mk_port("127.0.0.1", 80, "tcp", false, "nginx", Some(10)),
+        mk_port("0.0.0.0", 443, "udp", true, "quic", Some(20)),
+        mk_port("0.0.0.0", 443, "tcp", true, "nginx", Some(11)),
+        mk_port("::", 22, "tcp", true, "sshd", Some(1)),
+    ];
+    sort_listening_ports(&mut ports);
+    let ordered: Vec<(bool, u16, &str)> = ports
+        .iter()
+        .map(|p| (p.is_public_bind, p.port, p.proto.as_str()))
+        .collect();
+    assert_eq!(
+        ordered,
+        vec![
+            (true, 22, "tcp"),
+            (true, 443, "tcp"),
+            (true, 443, "udp"),
+            (false, 80, "tcp"),
+        ]
+    );
+
+    assert_eq!(format_process_owner(&mk_port("0.0.0.0", 22, "tcp", true, "   ", Some(42)), UiLocale::EnUs), ("PID 42".into(), true));
+    assert_eq!(format_process_owner(&mk_port("0.0.0.0", 22, "tcp", true, "sshd", None), UiLocale::ZhCn), ("sshd".into(), true));
+    assert_eq!(format_process_owner(&mk_port("0.0.0.0", 22, "tcp", true, "sshd", Some(7)), UiLocale::EnUs), ("sshd · PID 7".into(), true));
+
+    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+        let d_loc = to_design_locale(loc);
+        let (owner, known) = format_process_owner(&mk_port("0.0.0.0", 22, "tcp", true, "", None), loc);
+        assert!(!known);
+        assert_eq!(validate_single_language_copy(d_loc, &owner), Ok(()));
+        let (pub_badge, loop_badge) = format_ports_exposure_badges(usize::MAX, 0, loc);
+        assert_eq!(validate_single_language_copy(d_loc, &pub_badge), Ok(()));
+        assert_eq!(validate_single_language_copy(d_loc, &loop_badge), Ok(()));
+    }
+}
+
+#[test]
+fn firewall_arg_builders_and_parsers_handle_max_boundaries_and_empty_inputs() {
+    assert!(build_delete_ufw_rule_args(1).is_ok());
+    assert_eq!(
+        build_delete_ufw_rule_args(u32::MAX).expect("max u32 ufw rule num"),
+        vec!["ufw", "--force", "delete", &u32::MAX.to_string()]
+    );
+    assert!(build_apply_firewall_port_rule_args(FirewallBackendKind::Ufw, 1, "tcp", true).is_ok());
+    assert!(build_apply_firewall_port_rule_args(FirewallBackendKind::Ufw, 65535, "udp", false).is_ok());
+    assert!(build_apply_firewall_port_rule_args(FirewallBackendKind::Firewalld, 65535, "tcp", true).is_ok());
+
+    for raw in ["", "   \r\n\t  "] {
+        let ufw = parse_ufw_status_numbered(raw);
+        assert!(!ufw.active && ufw.rules.is_empty());
+        assert!(parse_ufw_user_rules(raw, raw, false).rules.is_empty());
+        assert!(parse_firewalld_list_ports(raw).is_empty());
+    }
+
+    let ufw_edge = format!(
+        "Status: active\n[{}] 1/tcp ALLOW IN 10.0.0.1\n[99999999999999] 22/tcp ALLOW IN Anywhere\n[1] 65535/udp\u{202E}\x07 DENY IN Anywhere\u{200B}\n",
+        u32::MAX
+    );
+    let parsed_ufw = parse_ufw_status_numbered(&ufw_edge);
+    assert!(parsed_ufw.active);
+    assert_eq!(parsed_ufw.rules.len(), 2);
+    assert_eq!(parsed_ufw.rules[0].rule_num, Some(u32::MAX));
+    assert_eq!(parsed_ufw.rules[1].target, "65535/udp");
+    assert_eq!(parsed_ufw.rules[1].from, "Anywhere");
+
+    let fwd_edge = parse_firewalld_list_ports("1/tcp 65535/udp 80/dccp 80/dccp 65535-65535/tcp");
+    let fwd_targets: Vec<&str> = fwd_edge.iter().map(|r| r.target.as_str()).collect();
+    assert_eq!(fwd_targets, vec!["1/tcp", "65535/udp", "80/dccp", "80/dccp", "65535-65535/tcp"]);
 }

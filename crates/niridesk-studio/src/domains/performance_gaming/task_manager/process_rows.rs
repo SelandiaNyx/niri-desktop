@@ -93,8 +93,8 @@ pub(super) fn sort_filtered_processes(
                     std::cmp::Ordering::Equal
                 };
                 rel.then_with(|| {
-                    let an = a.3.as_deref().unwrap_or(&a.1.name).to_ascii_lowercase();
-                    let bn = b.3.as_deref().unwrap_or(&b.1.name).to_ascii_lowercase();
+                    let an = a.3.as_deref().unwrap_or(&a.1.name).to_lowercase();
+                    let bn = b.3.as_deref().unwrap_or(&b.1.name).to_lowercase();
                     an.cmp(&bn)
                 })
                 .then_with(|| a.1.pid.cmp(&b.1.pid))
@@ -419,7 +419,7 @@ pub(in crate::domains::performance_gaming) fn build_process_row_widget(
             };
             let body = tr(
                 locale,
-                "将向该用户进程发送终止信号 (SIGTERM)，未保存的数据可能会丢失。",
+                "将向该用户进程发送终止信号，未保存的数据可能会丢失。",
                 "This sends SIGTERM to terminate the user process; unsaved work may be lost.",
             );
             let accept = tr(locale, "结束进程", "Terminate");

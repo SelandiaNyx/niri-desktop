@@ -14,6 +14,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::audio::AudioError;
+
 use super::*;
 
 const ALL_17_BIDI: [char; 17] = [
@@ -370,10 +372,13 @@ fn parse_echo_cancel_conf_handles_comments_duplicates_and_malformed_values() {
     assert_eq!(parse_echo_cancel_conf("   \n\t  "), None);
     assert_eq!(parse_echo_cancel_conf("# unrelated config\n"), None);
 
-    // NOTE: `parse_echo_cancel_conf` checks `raw.contains("libpipewire-module-echo-cancel")`
-    // before stripping `#` comments, so a comment-only mention still yields `Some(defaults)`.
+    // Comment-only mentions of `libpipewire-module-echo-cancel` must be ignored; inline comments keep prefix.
     assert_eq!(
         parse_echo_cancel_conf("# disabled libpipewire-module-echo-cancel\n"),
+        None
+    );
+    assert_eq!(
+        parse_echo_cancel_conf("name = libpipewire-module-echo-cancel # active\n"),
         Some(EchoCancelOptions::default())
     );
 
@@ -507,13 +512,12 @@ fn echo_cancel_write_and_probe_handle_corrupt_oversized_and_blocked_paths() {
     assert!(oversized.conf_installed);
     assert_eq!(oversized.options, EchoCancelOptions::default());
 
-    // Broken symlink at conf_path: `is_file()` follows symlinks and returns false.
-    // NOTE: `write_echo_cancel_conf_in(false, ...)` checks `conf_path.is_file()`, so a dangling
-    // symlink is not removed on disable.
+    // Dangling symlink at conf_path must be rejected without following or deleting.
     fs::remove_file(&conf_path).unwrap();
     let missing_target = tmp.path().join("does-not-exist.conf");
     symlink(&missing_target, &conf_path).unwrap();
-    assert!(!write_echo_cancel_conf_in(false, tmp.path(), &EchoCancelOptions::default()).unwrap());
+    let err = write_echo_cancel_conf_in(false, tmp.path(), &EchoCancelOptions::default()).unwrap_err();
+    assert!(matches!(err, AudioError::Io(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied));
     assert!(fs::symlink_metadata(&conf_path).is_ok());
 
     // Parent path blocked by regular file must return Err on enable.
@@ -585,13 +589,17 @@ fn detects_echo_cancel_modules_and_easyeffects_in_isolated_dirs() {
     assert!(!ee.flatpak_installed);
     assert!(ee.running);
 
-    // Flatpak export detection (NOTE: checks `.is_file()` without verifying executable mode bits).
+    // Flatpak export detection requires executable mode bits.
     let flatpak_dir = tmp.path().join("flatpak/bin");
     fs::create_dir_all(&flatpak_dir).unwrap();
-    fs::write(flatpak_dir.join("com.github.wwmm.easyeffects"), b"#!/bin/sh\n").unwrap();
+    let fp_bin = flatpak_dir.join("com.github.wwmm.easyeffects");
+    fs::write(&fp_bin, b"#!/bin/sh\n").unwrap();
+    fs::set_permissions(&fp_bin, fs::Permissions::from_mode(0o644)).unwrap();
     let empty_pv = OsString::from("");
-    let ee_fp =
-        detect_easyeffects_status_in(Some(&empty_pv), &[&flatpak_dir], &tmp.path().join("no-proc"));
+    let no_proc = tmp.path().join("no-proc");
+    assert!(!detect_easyeffects_status_in(Some(&empty_pv), &[&flatpak_dir], &no_proc).flatpak_installed);
+    fs::set_permissions(&fp_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let ee_fp = detect_easyeffects_status_in(Some(&empty_pv), &[&flatpak_dir], &no_proc);
     assert!(ee_fp.installed);
     assert!(ee_fp.flatpak_installed);
     assert!(ee_fp.binary_path.is_none());

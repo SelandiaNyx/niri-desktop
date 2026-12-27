@@ -39,11 +39,18 @@ pub(crate) fn sanitize_ini_unquoted(raw: &str) -> String {
         .collect()
 }
 
-/// Strip line breaks, control characters, and Unicode Bidi formatting chars so header comments
-/// stay strictly single-line and visually trustworthy.
+/// Strip line breaks (`\n`, `\r`, `U+2028`, `U+2029`), control characters, and Unicode Bidi
+/// formatting chars so header comments stay strictly single-line and visually trustworthy.
 pub(crate) fn sanitize_comment_token(raw: &str) -> String {
     raw.chars()
-        .filter(|&c| c != '\n' && c != '\r' && !c.is_control() && !is_bidi_format_char(c))
+        .filter(|&c| {
+            c != '\n'
+                && c != '\r'
+                && c != '\u{2028}'
+                && c != '\u{2029}'
+                && !c.is_control()
+                && !is_bidi_format_char(c)
+        })
         .collect()
 }
 

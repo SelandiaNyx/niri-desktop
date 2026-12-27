@@ -49,9 +49,13 @@ pub(crate) struct FileSearchResult {
     pub size_bytes: u64,
 }
 
-/// Return `true` only if `root` is safe to traverse for `.` quick-jump (never `/` or empty).
+/// Return `true` only if `root` is safe to traverse for `.` quick-jump (never `/`, empty, or
+/// any path containing `..` parent traversal segments such as `/..`).
 pub(crate) fn is_safe_file_search_root(root: &Path) -> bool {
-    root.is_absolute() && root != Path::new("/") && root.parent().is_some()
+    root.is_absolute()
+        && root != Path::new("/")
+        && root.parent().is_some()
+        && !root.components().any(|c| matches!(c, Component::ParentDir))
 }
 
 /// Return `true` if a directory name should be skipped during bounded `$HOME` traversal.

@@ -171,10 +171,11 @@ pub(in super::super) fn build_header_row(
 
 /// Sanitize persisted/external conversation titles for single-line dropdown display.
 ///
-/// Strips the canonical 17 Bidi/BOM/ZWSP format characters first, collapses `\r`, `\n`, `\t`,
-/// and non-control Unicode whitespace (`!ch.is_control() && ch.is_whitespace()`) into a single
-/// ASCII space between visible tokens (trimming leading/trailing runs), and strips remaining
-/// control characters (including `\x0B`, `\x0C`, and `\u{0085}`) without inserting spaces.
+/// Strips the canonical 17 Bidi/BOM/ZWSP format characters first, collapses all whitespace
+/// (`ch.is_whitespace()`, covering ASCII spaces, `\r`, `\n`, `\t`, `\x0B`, `\x0C`, `\u{0085}`,
+/// and all 18 non-ASCII Unicode whitespace chars) before `ch.is_control()` into a single ASCII
+/// space between visible tokens (trimming leading/trailing runs), and strips remaining control
+/// characters without inserting spaces.
 pub(super) fn sanitize_session_title(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut pending_space = false;
@@ -182,7 +183,8 @@ pub(super) fn sanitize_session_title(raw: &str) -> String {
         if is_bidi_or_invisible_format(ch) {
             continue;
         }
-        if matches!(ch, '\r' | '\n' | '\t') || (!ch.is_control() && ch.is_whitespace()) {
+        // Check whitespace BEFORE is_control() so CR/LF/TAB/VT/FF/NEL and Unicode WS separate tokens.
+        if ch.is_whitespace() {
             if !out.is_empty() {
                 pending_space = true;
             }

@@ -437,26 +437,18 @@ fn prepare_overview_gestures_pair_backdrop_color_bidi_controls_and_unicode_ws() 
     }
 
     for ch in controls {
+        assert!(check(ch.to_string()).is_err(), "ctrl U+{:04X} alone", ch as u32);
+        assert!(check(format!("{ch}#1e1e2e")).is_err(), "ctrl U+{:04X} prefix", ch as u32);
         assert!(check(format!("#1e1{ch}e2e")).is_err(), "ctrl U+{:04X} infix", ch as u32);
-        if ch.is_whitespace() {
-            // NOTE: `OverviewSettingsKdl::validate_ranges()` uses `str::trim()`, which strips
-            // C0/C1 whitespace controls (\t, \n, \x0B, \x0C, \r, U+0085), so leading/trailing or
-            // sole whitespace controls pass validation while remaining raw in `backdrop_color`.
-            assert!(check(ch.to_string()).is_ok(), "ws-ctrl U+{:04X} alone", ch as u32);
-            assert!(check(format!("{ch}#1e1e2e")).is_ok(), "ws-ctrl U+{:04X} prefix", ch as u32);
-            assert!(check(format!("#1e1e2e{ch}")).is_ok(), "ws-ctrl U+{:04X} suffix", ch as u32);
-        } else {
-            assert!(check(ch.to_string()).is_err(), "ctrl U+{:04X} alone", ch as u32);
-            assert!(check(format!("{ch}#1e1e2e")).is_err(), "ctrl U+{:04X} prefix", ch as u32);
-            assert!(check(format!("#1e1e2e{ch}")).is_err(), "ctrl U+{:04X} suffix", ch as u32);
-        }
+        assert!(check(format!("#1e1e2e{ch}")).is_err(), "ctrl U+{:04X} suffix", ch as u32);
     }
 
     for ch in NON_CONTROL_UNICODE_WS_18 {
+        assert!(check(ch.to_string()).is_err(), "unicode-ws U+{:04X} alone", ch as u32);
+        assert!(check(format!("{ch}#1e1e2e")).is_err(), "unicode-ws U+{:04X} prefix", ch as u32);
         assert!(check(format!("#1e1{ch}e2e")).is_err(), "unicode-ws U+{:04X} infix", ch as u32);
-        // NOTE: Same `str::trim()` behavior strips all 18 non-control Unicode White_Space chars.
-        assert!(check(ch.to_string()).is_ok(), "unicode-ws U+{:04X} alone", ch as u32);
-        assert!(check(format!("{ch}#1e1e2e{ch}")).is_ok(), "unicode-ws U+{:04X} wrap", ch as u32);
+        assert!(check(format!("#1e1e2e{ch}")).is_err(), "unicode-ws U+{:04X} suffix", ch as u32);
+        assert!(check(format!("{ch}#1e1e2e{ch}")).is_err(), "unicode-ws U+{:04X} wrap", ch as u32);
     }
 }
 

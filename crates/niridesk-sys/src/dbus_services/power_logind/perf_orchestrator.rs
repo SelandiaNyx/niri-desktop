@@ -69,7 +69,7 @@ pub fn matches_gaming_window(window: &NiriWindow, custom_app_ids: &[String]) -> 
         return false;
     }
 
-    let app_lower = app_id.to_ascii_lowercase();
+    let app_lower = app_id.to_lowercase();
     // Never classify Wallpaper Engine (`steam_app_431960` / `linux-wallpaperengine`),
     // native `niridesk-wallpaperd`, `mpvpaper`, or Steam client UI as an active game!
     if app_lower == "steam"
@@ -82,10 +82,10 @@ pub fn matches_gaming_window(window: &NiriWindow, custom_app_ids: &[String]) -> 
         return false;
     }
 
-    if custom_app_ids
-        .iter()
-        .any(|rule| !rule.is_empty() && app_lower.contains(&rule.to_ascii_lowercase()))
-    {
+    if custom_app_ids.iter().any(|rule| {
+        let trimmed = rule.trim();
+        !trimmed.is_empty() && app_lower.contains(&trimmed.to_lowercase())
+    }) {
         return true;
     }
 

@@ -268,12 +268,12 @@ fn ssh_key_rejects_bidi_control_and_bind_refuses_regular_file() {
         .is_err()
     );
 
-    // Direct formatters sanitize Bidi/control chars from comments
+    // Direct formatters sanitize Bidi/control/ws chars from comments and SK applications.
     let (_, ed_line) = format_openssh_ed25519_pubkey(&[0x42; 32], &format!("a{bidi}\x07\nb"));
     assert!(ed_line.ends_with(" a b"));
-    let (_, sk_line) =
-        format_openssh_sk_ed25519_pubkey(&[0x42; 32], "ssh:git", &format!("u{bidi}\x1b"));
+    let (sk_blob, sk_line) = format_openssh_sk_ed25519_pubkey(&[0x42; 32], &format!("ssh:g{bidi}\x1b\n t"), &format!("u{bidi}\x1b"));
     assert!(sk_line.ends_with(" u"));
+    assert_eq!(sk_blob, format_openssh_sk_ed25519_pubkey(&[0x42; 32], "ssh:gt", "u").0);
 
     // Regular non-socket file at socket_path must NOT be unlinked by bind()
     let regular = td.0.join("existing.sock");
@@ -399,9 +399,9 @@ fn key_validation_and_formatters_cover_all_bidi_controls_unicode_ws_and_lengths(
         create_ssh_key(&mut vault, "sk-def", SshKeyAlgorithm::SkSshEd25519, None).expect("default sk");
     assert_eq!(default_sk.application.as_deref(), Some("ssh:"));
 
-    // Leading/trailing control whitespace (`\t`/`\n`/`\r`) is rejected before `.trim()`.
-    for (c, a) in [("ok\n", "ssh:ok\n"), ("\rok", "\rssh:ok"), ("ok\t", "ssh:ok\t")] {
-        assert!(create_ssh_key(&mut vault, c, SshKeyAlgorithm::SshEd25519, None).is_err());
+    // Outer control and non-control Unicode whitespace are rejected before `.trim()`.
+    for (c, a) in [("ok\n", "ssh:ok\n"), ("\rok", "\rssh:ok"), ("ok\t", "ssh:ok\t"), ("\u{00A0}ok", "\u{00A0}ssh:ok"), ("ok\u{3000}", "ssh:ok\u{3000}"), ("ok", " ssh:ok ")] {
+        if c != "ok" { assert!(create_ssh_key(&mut vault, c, SshKeyAlgorithm::SshEd25519, None).is_err()); }
         assert!(create_ssh_key(&mut vault, "ok", SshKeyAlgorithm::SkSshEd25519, Some(a)).is_err());
     }
 }

@@ -8,8 +8,8 @@
 //! - Validates preferred Tesseract `-l` tokens strictly against ASCII `[A-Za-z0-9_-]` without
 //!   leading `-` so CLI `--ocr-lang` can never inject flags or path separators, and validates
 //!   `wl-copy` MIME types while passing `--type=<mime>`.
-//! - Strips Unicode Bidi format/isolate/override chars, ANSI CSI escapes, and control characters
-//!   from error/status strings and strips Bidi/non-layout controls from OCR text.
+//! - Strips Unicode Bidi format/isolate/override chars, ANSI CSI/OSC/DCS/SOS/PM/APC/non-CSI escapes,
+//!   and control characters from error/status strings, and strips Bidi/non-layout controls from OCR text.
 //!
 //! # Non-Responsibilities
 //! - Does NOT decode image files or manage filesystem temp dirs.
@@ -95,8 +95,45 @@ fn resolve_program(program: &str) -> Result<PathBuf, CaptureError> {
     resolve_bin_in_abs_path(program).ok_or_else(|| CaptureError::MissingTool(program.into()))
 }
 
-/// Strip ANSI CSI escapes, Unicode Bidi format chars, and control characters from single-line
-/// error/status strings, collapsing whitespace runs and capping length to `max_chars`.
+/// Consume the payload of a 7-bit `ESC`-initiated sequence (CSI, OSC/DCS/SOS/PM/APC string
+/// sequences terminated by BEL/`\x1b\\`/C1 ST, or ECMA-48 intermediate+final non-CSI escapes).
+fn skip_escape_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    match chars.peek().copied() {
+        Some('[') => {
+            let _ = chars.next();
+            let _ = chars.by_ref().find(|c| ('@'..='~').contains(c));
+        }
+        Some(']' | 'P' | 'X' | '^' | '_') => {
+            let _ = chars.next();
+            while let Some(c) = chars.next() {
+                if c == '\x07' || c == '\u{009C}' {
+                    break;
+                }
+                if c == '\x1b' && chars.peek() == Some(&'\\') {
+                    let _ = chars.next();
+                    break;
+                }
+            }
+        }
+        Some(c) if (' '..='~').contains(&c) => {
+            while let Some(&nc) = chars.peek() {
+                if (' '..='/').contains(&nc) {
+                    let _ = chars.next();
+                    continue;
+                }
+                if ('0'..='~').contains(&nc) {
+                    let _ = chars.next();
+                }
+                break;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Strip ANSI CSI, OSC, DCS/SOS/PM/APC, and non-CSI escape payloads, Unicode Bidi format chars,
+/// and control characters from single-line error/status strings, collapsing whitespace runs and
+/// capping length to `max_chars`.
 pub(super) fn sanitize_status_text(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 { return String::new(); }
     let mut out = String::with_capacity(raw.len().min(max_chars));
@@ -104,10 +141,7 @@ pub(super) fn sanitize_status_text(raw: &str, max_chars: usize) -> String {
     let (mut pending_space, mut count) = (false, 0_usize);
     while let Some(ch) = chars.next() {
         if ch == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                let _ = chars.next();
-                let _ = chars.by_ref().find(|c| ('@'..='~').contains(c));
-            }
+            skip_escape_sequence(&mut chars);
             continue;
         }
         if crate::sanitize::is_bidi_or_invisible_format(ch) { continue; }

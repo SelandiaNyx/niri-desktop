@@ -46,7 +46,8 @@
 //!       (`railfence`), 5x5 Tap Code (`tapcode`), involutive ASCII ROT47 (`rot47`), Affine mod-26
 //!       (`affine`), reciprocal Beaufort (`beaufort`), ragged-column Scytale (`scytale`), 5x5
 //!       Polybius Bifid (`bifid`), Vigenere Autokey (`autokey`), numeric-key Gronsfeld (`gronsfeld`),
-//!       reciprocal Porta (`porta`), & 27-symbol cube Trifid (`trifid`).
+//!       reciprocal Porta (`porta`), 27-symbol cube Trifid (`trifid`), 6x6 ADFGVX (`adfgvx`),
+//!       5x5 additive Polybius Nihilist (`nihilist`), & ragged Columnar Transposition (`columnar`).
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
@@ -67,7 +68,8 @@
 //!     `"geohash"`, `"b91"`, `"crc24"`, `"b45"`, `"b32c"`, `"bech32"`, `"b58c"`, `"nato"`,
 //!     `"braille"`, `"soundex"`, `"polybius"`, `"atbash"`, `"vigenere"`, `"bacon"`,
 //!     `"playfair"`, `"railfence"`, `"tapcode"`, `"rot47"`, `"affine"`, `"beaufort"`,
-//!     `"scytale"`, `"bifid"`, `"autokey"`, `"gronsfeld"`, `"porta"`, `"trifid"`)
+//!     `"scytale"`, `"bifid"`, `"autokey"`, `"gronsfeld"`, `"porta"`, `"trifid"`,
+//!     `"adfgvx"`, `"nihilist"`, `"columnar"`)
 //!     never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
@@ -219,6 +221,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "gronsfeld" => return sysadmin_tools::eval_gronsfeld(arg),
             "porta" => return sysadmin_tools::eval_porta(arg),
             "trifid" => return sysadmin_tools::eval_trifid(arg),
+            "adfgvx" => return sysadmin_tools::eval_adfgvx(arg),
+            "nihilist" => return sysadmin_tools::eval_nihilist(arg),
+            "columnar" => return sysadmin_tools::eval_columnar(arg),
             _ => {}
         }
     }

@@ -436,13 +436,13 @@ fn gaming_window_matcher_edge_cases_custom_whitespace_and_unicode_folding() {
         (Some("foo-client-win64-shipping-bar"), None, &[], true),
         (Some("my-prismlauncher"), None, &[], true),
         (Some("foo.starrail.bar"), None, &[], true),
-        // Non-ASCII case folding: `to_ascii_lowercase()` does NOT fold `Ü` -> `ü`.
-        (Some("org.example.übergame"), None, &["ÜBERGAME"], false),
+        // Non-ASCII Unicode case folding: `to_lowercase()` folds `Ü` -> `ü`.
+        (Some("org.example.übergame"), None, &["ÜBERGAME"], true),
         (Some("org.example.übergame"), None, &["übergame"], true),
-        // NOTE: Whitespace-only custom rules are NOT skipped because `matches_gaming_window`
-        // only checks `!rule.is_empty()` without trimming, so `" "` matches any `app_id`
-        // containing an internal space (e.g. `"Google Chrome"`).
-        (Some("Google Chrome"), None, &[" "], true),
+        // Custom rules are trimmed; whitespace-only rules are ignored.
+        (Some("org.example.mygame"), None, &["  MyGame  "], true),
+        (Some("Google Chrome"), None, &[" "], false),
+        (Some("a\u{00A0}b"), None, &["\u{00A0}"], false),
         (Some("firefox"), None, &[" "], false),
     ];
 

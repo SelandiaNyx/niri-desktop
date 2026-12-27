@@ -325,7 +325,7 @@ fn stage_osd_projection_strips_all_17_bidi_chars_and_65_controls_and_18_unicode_
             1080,
             1400,
         );
-        if matches!(ch, '\r' | '\n' | '\t' | '\u{0085}') {
+        if ch.is_whitespace() {
             assert_eq!(state.title, "A B", "ws control 0x{code:02X} must collapse");
         } else {
             assert_eq!(state.title, "AB", "control 0x{code:02X} must drop");
@@ -476,6 +476,20 @@ fn stage_osd_projection_clamps_timeout_length_progress_and_volume_extremes() {
         assert_eq!(s.value_label, None);
         assert_eq!(s.swatch_rgb, None);
     }
+    let neg_zero = project_osd_payload_to_stage(
+        &OsdPayload::Custom {
+            icon: String::new(),
+            label: "Zero".to_string(),
+            progress: Some(-0.0),
+        },
+        UiLocale::EnUs,
+        1080,
+        1400,
+    );
+    assert_eq!(neg_zero.progress, Some(0.0));
+    assert!(!neg_zero.progress.unwrap().is_sign_negative());
+    assert_eq!(neg_zero.value_label.as_deref(), Some("0%"));
+
     let neg_p = project_osd_payload_to_stage(
         &OsdPayload::Custom {
             icon: "color-swatch:#0a1b2c".to_string(),
@@ -569,6 +583,25 @@ fn stage_osd_projection_covers_all_variants_and_single_language_copy_purity() {
         1400,
     );
     assert_eq!(w2.title, "wall '1' & $2.png");
+
+    // Empty/whitespace/Bidi-only labels & wallpaper basename fall back to localized defaults.
+    for blank in ["", "   ", "\u{202E}\x07"] {
+        let vol = project_osd_payload_to_stage(
+            &OsdPayload::Volume { percent: 40, muted: false, device_label: Some(blank.into()) },
+            UiLocale::EnUs, 1080, 1400,
+        );
+        assert_eq!(vol.title, "Audio Output");
+        let br = project_osd_payload_to_stage(
+            &OsdPayload::Brightness { percent: 40, output_name: Some(blank.into()) },
+            UiLocale::ZhCn, 1080, 1400,
+        );
+        assert_eq!(br.title, "屏幕亮度");
+    }
+    let wp_bidi = project_osd_payload_to_stage(
+        &OsdPayload::WallpaperChanged { path: "/home/demo/\u{202E}".to_string() },
+        UiLocale::ZhCn, 1080, 1400,
+    );
+    assert_eq!(wp_bidi.title, "桌面壁纸");
 
     // Bidi-prefixed desktop mode key fails closed to fallback rather than matching "focus".
     let bidi_mode = project_desktop_mode_to_stage_osd("\u{202E}focus", UiLocale::EnUs, 1080, 1400);

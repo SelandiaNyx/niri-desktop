@@ -342,3 +342,269 @@ fn open_folder_error_toast_passes_single_language_copy() {
         }
     }
 }
+
+const ALL_17_BIDI_CHARS: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+/// Exact 18 non-control non-ASCII Unicode whitespace scalar values
+/// (`char::is_whitespace() && !char::is_control() && ch != ' '`).
+const NON_CONTROL_NON_ASCII_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+fn all_65_c0_del_c1_controls() -> Vec<char> {
+    let mut out = Vec::with_capacity(65);
+    for cp in 0x0000_u32..=0x001F {
+        out.push(char::from_u32(cp).unwrap());
+    }
+    out.push('\u{007F}');
+    for cp in 0x0080_u32..=0x009F {
+        out.push(char::from_u32(cp).unwrap());
+    }
+    out
+}
+
+#[test]
+fn unicode_fixture_sets_and_localized_copy_reject_bidi_controls_and_unicode_ws() {
+    use std::collections::HashSet;
+
+    assert_eq!(ALL_17_BIDI_CHARS.len(), 17);
+    assert_eq!(
+        ALL_17_BIDI_CHARS.iter().copied().collect::<HashSet<_>>().len(),
+        17
+    );
+    assert!(
+        ALL_17_BIDI_CHARS
+            .iter()
+            .all(|&c| is_bidi_or_invisible_format(c))
+    );
+
+    let controls = all_65_c0_del_c1_controls();
+    assert_eq!(controls.len(), 65);
+    assert!(controls.iter().all(|c| c.is_control()));
+
+    assert_eq!(NON_CONTROL_NON_ASCII_WS_18.len(), 18);
+    assert!(
+        NON_CONTROL_NON_ASCII_WS_18
+            .iter()
+            .all(|c| c.is_whitespace() && !c.is_control() && *c != ' ')
+    );
+
+    for loc in UiLocale::ALL {
+        let mut samples = vec![wiring::format_open_folder_error_toast(loc)];
+        for avail in [true, false] {
+            let (_, text, tip) = format_capture_engine_badge(avail, loc);
+            samples.push(text);
+            samples.push(tip);
+        }
+        for sample in samples {
+            assert!(sample.chars().count() <= 128, "copy too long: {sample:?}");
+            for ch in sample.chars() {
+                assert!(!ALL_17_BIDI_CHARS.contains(&ch), "bidi leaked: {sample:?}");
+                assert!(!controls.contains(&ch), "control leaked: {sample:?}");
+                assert!(
+                    !NON_CONTROL_NON_ASCII_WS_18.contains(&ch),
+                    "non-ASCII WS leaked: {sample:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn format_capture_engine_badge_and_toast_are_deterministic() {
+    for loc in UiLocale::ALL {
+        assert_eq!(
+            wiring::format_open_folder_error_toast(loc),
+            wiring::format_open_folder_error_toast(loc)
+        );
+        for avail in [true, false] {
+            assert_eq!(
+                format_capture_engine_badge(avail, loc),
+                format_capture_engine_badge(avail, loc)
+            );
+        }
+    }
+}
+
+#[test]
+fn resolve_existing_folder_target_preserves_bidi_unicode_ws_and_control_dir_names() {
+    let tmp = TempDir::new("cap-unicode-dir");
+    let base = tmp.path();
+    let fallback_home = base.join("home");
+    fs::create_dir_all(&fallback_home).expect("create fallback home");
+
+    // Directory name embedding all 17 Bidi/invisible format chars and 18 non-ASCII WS chars.
+    let mut name = String::from("dir-");
+    for ch in ALL_17_BIDI_CHARS {
+        name.push(ch);
+    }
+    for ch in NON_CONTROL_NON_ASCII_WS_18 {
+        name.push(ch);
+    }
+    name.push_str("-end");
+    let exotic_dir = base.join(&name);
+    fs::create_dir_all(&exotic_dir).expect("create exotic unicode dir");
+
+    // Exact path preserved verbatim for filesystem launch.
+    assert_eq!(
+        resolve_existing_folder_target(&exotic_dir, Some(&fallback_home)),
+        exotic_dir
+    );
+    // Missing child under exotic directory resolves back to the exotic parent.
+    let missing_child = exotic_dir.join("missing/nested");
+    assert_eq!(
+        resolve_existing_folder_target(&missing_child, Some(&fallback_home)),
+        exotic_dir
+    );
+
+    // Safe POSIX control char (BEL \x07, tab \t, newline \n) in directory name is preserved.
+    let ctrl_dir = base.join("cap\x07\t\nctrl");
+    fs::create_dir_all(&ctrl_dir).expect("create ctrl dir");
+    assert_eq!(
+        resolve_existing_folder_target(&ctrl_dir, Some(&fallback_home)),
+        ctrl_dir
+    );
+    assert_eq!(
+        resolve_existing_folder_target(&ctrl_dir.join("nope"), Some(&fallback_home)),
+        ctrl_dir
+    );
+}
+
+#[test]
+fn resolve_existing_folder_target_handles_deep_missing_dot_segments_and_duplicate_slashes() {
+    let tmp = TempDir::new("cap-deep");
+    let base = tmp.path();
+    let fallback_home = base.join("home");
+    fs::create_dir_all(&fallback_home).expect("create fallback home");
+
+    // Build a 64-level non-existent hierarchy under `base`.
+    let mut deep = base.to_path_buf();
+    for i in 0..64_usize {
+        deep.push(format!("lvl-{i}"));
+    }
+    assert_eq!(
+        resolve_existing_folder_target(&deep, Some(&fallback_home)),
+        base
+    );
+
+    // Multiple consecutive slashes resolve cleanly to `base`.
+    let dup_slashes = PathBuf::from(format!("{}///missing//sub///", base.display()));
+    assert_eq!(
+        resolve_existing_folder_target(&dup_slashes, Some(&fallback_home)),
+        base
+    );
+
+    // Duplicate root slashes resolve to "/".
+    assert_eq!(
+        resolve_existing_folder_target(Path::new("//"), Some(&fallback_home)),
+        Path::new("/")
+    );
+
+    // Nested relative missing path falls back to existing home, then "/".
+    let rel_nested = Path::new("no-such-rel/a/b/c");
+    assert_eq!(
+        resolve_existing_folder_target(rel_nested, Some(&fallback_home)),
+        fallback_home
+    );
+    assert_eq!(
+        resolve_existing_folder_target(rel_nested, None),
+        Path::new("/")
+    );
+
+    // Dot/parent segments pointing to an existing directory resolve verbatim.
+    let sub = base.join("sub");
+    fs::create_dir_all(&sub).expect("create sub");
+    let with_dotdot = sub.join("..");
+    assert!(with_dotdot.is_dir());
+    assert_eq!(
+        resolve_existing_folder_target(&with_dotdot, Some(&fallback_home)),
+        with_dotdot
+    );
+}
+
+#[test]
+fn resolve_existing_folder_target_handles_edge_case_home_values() {
+    let tmp = TempDir::new("cap-home-edge");
+    let base = tmp.path();
+    let file_home = base.join("file-home");
+    fs::write(&file_home, b"not a dir").expect("create file home");
+    let orphan = Path::new("/niridesk-definitely-missing-root/a/b");
+
+    // Empty home path is not a directory -> falls back to "/".
+    assert_eq!(
+        resolve_existing_folder_target(orphan, Some(Path::new(""))),
+        Path::new("/")
+    );
+    // Relative missing home path -> falls back to "/".
+    assert_eq!(
+        resolve_existing_folder_target(orphan, Some(Path::new("nonexistent-rel-home"))),
+        Path::new("/")
+    );
+    // Regular file home with trailing slash -> not a directory -> falls back to "/".
+    let file_home_slash = PathBuf::from(format!("{}/", file_home.display()));
+    assert_eq!(
+        resolve_existing_folder_target(orphan, Some(&file_home_slash)),
+        Path::new("/")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_existing_folder_target_handles_symlink_chains_and_cycles() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("cap-symlink-cycle");
+    let base = tmp.path();
+    let real_dir = base.join("real");
+    fs::create_dir_all(&real_dir).expect("create real dir");
+    let fallback_home = base.join("fallback");
+    fs::create_dir_all(&fallback_home).expect("create fallback");
+
+    // Valid 2-hop symlink chain to a directory.
+    let hop1 = base.join("hop1");
+    let hop2 = base.join("hop2");
+    symlink(&real_dir, &hop1).expect("create hop1");
+    symlink(&hop1, &hop2).expect("create hop2");
+    assert_eq!(
+        resolve_existing_folder_target(&hop2, Some(&fallback_home)),
+        hop2
+    );
+
+    // Broken 2-hop symlink chain falls back to parent dir.
+    let bhop1 = base.join("bhop1");
+    let bhop2 = base.join("bhop2");
+    symlink(base.join("gone"), &bhop1).expect("create bhop1");
+    symlink(&bhop1, &bhop2).expect("create bhop2");
+    assert_eq!(
+        resolve_existing_folder_target(&bhop2, Some(&fallback_home)),
+        base
+    );
+
+    // Self-referencing symlink cycle terminates cleanly and falls back to parent dir.
+    let self_loop = base.join("self-loop");
+    symlink(&self_loop, &self_loop).expect("create self loop");
+    assert_eq!(
+        resolve_existing_folder_target(&self_loop, Some(&fallback_home)),
+        base
+    );
+
+    // Mutual symlink cycle terminates cleanly and falls back to parent dir.
+    let cycle_a = base.join("cycle-a");
+    let cycle_b = base.join("cycle-b");
+    symlink(&cycle_b, &cycle_a).expect("create cycle_a");
+    symlink(&cycle_a, &cycle_b).expect("create cycle_b");
+    assert_eq!(
+        resolve_existing_folder_target(&cycle_a, Some(&fallback_home)),
+        base
+    );
+    assert_eq!(
+        resolve_existing_folder_target(&cycle_a.join("child"), Some(&fallback_home)),
+        base
+    );
+}

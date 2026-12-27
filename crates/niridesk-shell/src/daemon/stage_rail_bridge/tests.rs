@@ -585,10 +585,12 @@ fn build_stage_rail_state_clamps_bounds_truncates_capsules_and_sanitizes_unicode
         assert!(!cap.text.chars().any(|c| c.is_control() || ALL_17_BIDI_CHARS.contains(&c)));
     }
     assert_eq!(state.tray_items[0].label, "a b");
-    // NOTE: `is_text_only_tray_item` checks `label.trim().chars().count() <= 3` before stripping
-    // Bidi/control chars, so a visually 3-char `"a b"` padded with invisible chars falls back to
-    // `title` (`"dirty-text Title"`) instead of projecting the sanitized inline label.
-    assert_eq!(state.tray_items[1].label, "dirty-text Title");
+    // Bidi/control-padded label whose sanitized text is `"a b"` (3 chars) is treated as text-only.
+    assert_eq!(state.tray_items[1].label, "a b");
+    assert_eq!(state.tray_items[1].icon_hash, 0);
+    // Longer sanitized label (`"ab cd"`, 5 chars) must NOT be misclassified as text-only.
+    model.tray_items = vec![sample_sni_item("five", "", Some("ab cd"))];
+    assert_eq!(build_stage_rail_state(&model).tray_items[0].label, "five Title");
 
     model.brightness_available = false;
     let state_no_br = build_stage_rail_state(&model);

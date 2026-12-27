@@ -366,10 +366,9 @@ fn sanitize_proc_text_exhaustive_bidi_17_controls_65_and_unicode_ws_18() {
         .chain('\u{0080}'..='\u{009F}')
     {
         ctrl_count += 1;
-        // NOTE: `sanitize_proc_text` checks `matches!(ch, '\n' | '\r' | '\t' | ' ')` instead of
-        // `ch.is_whitespace()` (unlike `niridesk_sys::text_sanitize::sanitize_single_line`), so
-        // VT (`\u{000B}`), FF (`\u{000C}`), and NEL (`\u{0085}`) fuse adjacent words into "ab".
-        let expected = if matches!(ch, '\n' | '\r' | '\t') { "a b" } else { "ab" };
+        // Check `is_whitespace()` before `is_control()` so `\t`, `\n`, `\x0B`, `\x0C`, `\r`,
+        // and `\u{0085}` collapse to `' '` instead of fusing adjacent words.
+        let expected = if ch.is_whitespace() { "a b" } else { "ab" };
         assert_eq!(sanitize_proc_text(&format!("a{ch}b")), expected, "ctrl {ch:?}");
     }
     assert_eq!(ctrl_count, 65);
@@ -379,12 +378,12 @@ fn sanitize_proc_text_exhaustive_bidi_17_controls_65_and_unicode_ws_18() {
         '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
         '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
     ];
-    // NOTE: All 18 non-ASCII non-control Unicode whitespace chars (including line/paragraph
-    // separators U+2028 and U+2029) currently pass through verbatim without collapsing/trimming.
+    // All 18 non-ASCII non-control Unicode whitespace chars (including U+2028 and U+2029)
+    // collapse to `' '` between tokens and trim at edges.
     for ws in ws_18 {
         assert!(ws.is_whitespace() && !ws.is_control());
-        let wrapped = format!("a{ws}b");
-        assert_eq!(sanitize_proc_text(&wrapped), wrapped, "ws {ws:?}");
+        assert_eq!(sanitize_proc_text(&format!("a{ws}b")), "a b", "ws {ws:?}");
+        assert_eq!(sanitize_proc_text(&ws.to_string()), "", "ws solo {ws:?}");
     }
 
     assert_eq!(sanitize_proc_text(""), "");
@@ -476,13 +475,19 @@ fn fuzzy_score_boundaries_cjk_fairness_and_unicode_expansion() {
 
 #[test]
 fn file_jump_root_skip_dirs_symlinks_hidden_and_non_utf8_paths() {
-    for bad in ["", ".", "docs", "./docs", "/", "/."] {
+    for bad in [
+        "",
+        ".",
+        "docs",
+        "./docs",
+        "/",
+        "/.",
+        "/..",
+        "/./..",
+        "/home/user/..",
+    ] {
         assert!(!is_safe_file_search_root(Path::new(bad)), "bad root {bad:?}");
     }
-    // NOTE: Real prod bug in `file_jump::is_safe_file_search_root`: `Path::new("/..")` has
-    // `is_absolute() == true`, `!= Path::new("/")`, and `parent() == Some("/")`, so it bypasses
-    // the `/` root guard and would allow scanning the root filesystem.
-    assert!(is_safe_file_search_root(Path::new("/..")));
     assert!(is_safe_file_search_root(Path::new("/tmp/safe-root")));
 
     for skip in [

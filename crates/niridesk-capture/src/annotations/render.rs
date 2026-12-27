@@ -81,6 +81,10 @@ fn apply_redaction_shape(
     }
 }
 
+fn safe_stroke_width(w: f64) -> f64 {
+    if w.is_finite() { w.clamp(0.5, 64.0) } else { 4.0 }
+}
+
 /// Paint a single non-redaction vector shape onto a Cairo `Context` in logical selection coordinates.
 pub fn paint_annotation_shape(cr: &Context, shape: &AnnotationShape) -> Result<(), CaptureError> {
     cr.save()?;
@@ -98,7 +102,7 @@ pub fn paint_annotation_shape(cr: &Context, shape: &AnnotationShape) -> Result<(
                 cr.fill_preserve()?;
             }
             cr.set_source_rgba(r, g, b, a);
-            cr.set_line_width(*stroke_width);
+            cr.set_line_width(safe_stroke_width(*stroke_width));
             cr.set_line_join(LineJoin::Round);
             cr.stroke()?;
         }
@@ -124,7 +128,7 @@ pub fn paint_annotation_shape(cr: &Context, shape: &AnnotationShape) -> Result<(
                     cr.fill_preserve()?;
                 }
                 cr.set_source_rgba(r, g, b, a);
-                cr.set_line_width(*stroke_width);
+                cr.set_line_width(safe_stroke_width(*stroke_width));
                 cr.stroke()?;
             }
         }
@@ -138,7 +142,7 @@ pub fn paint_annotation_shape(cr: &Context, shape: &AnnotationShape) -> Result<(
             let dy = end.y - start.y;
             let len = dx.hypot(dy);
             if len.is_finite() && len > 1.0 {
-                let safe_stroke = if stroke_width.is_finite() { (*stroke_width).max(0.0) } else { 4.0 };
+                let safe_stroke = safe_stroke_width(*stroke_width);
                 let angle = dy.atan2(dx);
                 let head_len = (safe_stroke * 4.2).clamp(14.0, (len * 0.55).max(14.0));
                 let head_half_angle = 0.44_f64;
@@ -170,14 +174,14 @@ pub fn paint_annotation_shape(cr: &Context, shape: &AnnotationShape) -> Result<(
             color,
             stroke_width,
         } => {
-            paint_smooth_polyline(cr, points, *color, *stroke_width, 1.0)?;
+            paint_smooth_polyline(cr, points, *color, safe_stroke_width(*stroke_width), 1.0)?;
         }
         AnnotationShape::Highlighter {
             points,
             color,
             stroke_width,
         } => {
-            let wide = (*stroke_width * 3.2).max(14.0);
+            let wide = (safe_stroke_width(*stroke_width) * 3.2).max(14.0);
             paint_smooth_polyline(cr, points, *color, wide, 0.36)?;
         }
         AnnotationShape::Redaction { .. } => {
@@ -456,7 +460,11 @@ pub(crate) fn create_pango_layout_styled(
         attrs.insert(AttrFontFeatures::new("\"tnum\" 1"));
         layout.set_attributes(Some(&attrs));
     }
-    layout.set_text(text);
+    if text.contains('\0') {
+        layout.set_text(&text.replace('\0', ""));
+    } else {
+        layout.set_text(text);
+    }
     // SAFETY: Both `cr` and `layout` are valid live pointers.
     unsafe {
         pango_cairo_update_layout(cr.to_raw_none(), layout.to_glib_none().0);

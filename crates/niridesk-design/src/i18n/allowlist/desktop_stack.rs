@@ -22,6 +22,7 @@ pub(super) const DESKTOP_STACK_PROPER_NOUNS: &[&str] = &[
     "WireGuard",
     "OpenVPN",
     "Tailscale",
+    "SOCKS4",
     "SOCKS5",
     "Hosts",
     "NetworkManager",

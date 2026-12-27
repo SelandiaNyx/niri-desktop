@@ -626,3 +626,24 @@ async fn async_polkit_entrypoints_reject_invalid_inputs_before_spawn() {
         Err(SystemOpsError::Validation(_))
     ));
 }
+
+#[test]
+fn validate_opened_wallpaper_file_rechecks_fd_size_bounds() {
+    use super::greeter_wallpaper::{GreeterImageFormat, validate_opened_wallpaper_file};
+    use std::io::Write;
+    let tmp = TempFixtureDir::new("acct-fd-size");
+    for (name, len, expect_ok) in [
+        ("empty.png", 0_u64, false),
+        ("exact.png", MAX_GREETER_WALLPAPER_BYTES, true),
+        ("over.png", MAX_GREETER_WALLPAPER_BYTES + 1, false),
+    ] {
+        let p = tmp.0.join(name);
+        let mut f = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&p).expect("create");
+        if len > 0 { f.write_all(b"\x89PNG\r\n\x1a\n").expect("write png magic"); }
+        f.set_len(len).expect("set sparse len");
+        let mut rd = fs::File::open(&p).expect("reopen");
+        let res = validate_opened_wallpaper_file(&p, GreeterImageFormat::Png, &mut rd);
+        assert_eq!(res.is_ok(), expect_ok, "{name} len={len}: {res:?}");
+        if !expect_ok { assert!(matches!(res, Err(SystemOpsError::Validation(m)) if m.contains("invalid size"))); }
+    }
+}

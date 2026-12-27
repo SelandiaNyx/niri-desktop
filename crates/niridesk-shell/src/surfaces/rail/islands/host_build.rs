@@ -41,9 +41,9 @@ pub(crate) fn compute_max_visible_app_groups(
     let half_span = span / 2;
     let center_half = (center_extent_px.max(56) / 2) + 14;
     let available = half_span
-        .saturating_sub(inset_px)
-        .saturating_sub(nav_extent_px)
-        .saturating_sub(island_gap_px)
+        .saturating_sub(inset_px.max(0))
+        .saturating_sub(nav_extent_px.max(0))
+        .saturating_sub(island_gap_px.max(0))
         .saturating_sub(center_half)
         .saturating_sub(16);
     let step = cell_step_px.max(30);

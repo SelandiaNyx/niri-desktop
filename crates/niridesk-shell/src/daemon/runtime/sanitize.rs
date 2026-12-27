@@ -69,11 +69,11 @@ pub(super) fn extract_panic_message(payload: &(dyn Any + Send), fallback: &str) 
         Some(text) => {
             let clean = sanitize_panic_message(text, MAX_PANIC_MSG_BYTES);
             if clean.is_empty() {
-                fallback.to_string()
+                sanitize_panic_message(fallback, MAX_PANIC_MSG_BYTES)
             } else {
                 clean
             }
         }
-        None => fallback.to_string(),
+        None => sanitize_panic_message(fallback, MAX_PANIC_MSG_BYTES),
     }
 }

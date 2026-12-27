@@ -15,6 +15,21 @@ static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Safety ceiling for managed theme and cross-app config files read for merging/rollback (2 MiB).
 pub(crate) const MAX_THEME_FILE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Standard Linux `NAME_MAX` (bytes) used to bound `.{stem}.tmp-{pid}-{seq}` temp filenames.
+const MAX_TMP_FILENAME_BYTES: usize = 255;
+
+/// Truncate `s` to at most `max_bytes` bytes without splitting a multi-byte UTF-8 code point.
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Read raw bytes from an existing regular file without following symlinks or blocking on FIFOs.
 ///
 /// Opens once with `O_NOFOLLOW | O_NONBLOCK` and verifies `fstat` on the open descriptor so there
@@ -143,12 +158,16 @@ pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<(), Design
     reject_if_symlink_target(path)?;
 
     let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("theme");
+    let pid = std::process::id();
     let mut tmp_path = PathBuf::new();
     let mut file_opt = None;
     let mut last_err = None;
     for _ in 0..32 {
         let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".{stem}.tmp-{}-{seq}", std::process::id()));
+        let suffix = format!(".tmp-{pid}-{seq}");
+        let max_stem_bytes = MAX_TMP_FILENAME_BYTES.saturating_sub(1 + suffix.len());
+        let short_stem = truncate_utf8_bytes(stem, max_stem_bytes);
+        let candidate = parent.join(format!(".{short_stem}{suffix}"));
         match OpenOptions::new()
             .write(true)
             .create_new(true)

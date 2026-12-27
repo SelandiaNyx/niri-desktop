@@ -121,7 +121,7 @@ pub(super) fn poll_daemon_once(
         return Ok(());
     };
 
-    let client_fds = ipc_server.client_fds();
+    let client_fds = ipc_server.client_poll_fds();
     let mut pfds = Vec::with_capacity(3 + client_fds.len());
     pfds.push(libc::pollfd {
         fd: guard.connection_fd().as_raw_fd(),
@@ -138,13 +138,9 @@ pub(super) fn poll_daemon_once(
         events: libc::POLLIN,
         revents: 0,
     });
-    for (cfd, wants_out) in &client_fds {
-        let mut events = libc::POLLIN;
-        if *wants_out {
-            events |= libc::POLLOUT;
-        }
+    for &(cfd, events) in &client_fds {
         pfds.push(libc::pollfd {
-            fd: *cfd,
+            fd: cfd,
             events,
             revents: 0,
         });

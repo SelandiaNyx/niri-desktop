@@ -345,23 +345,11 @@ fn sanitize_nm_display_name_handles_all_65_c0_del_c1_controls() {
         let input = format!("Lab{ch}Net");
         let solo = ch.to_string();
         assert_eq!(sanitize_nm_display_name(&solo), "", "solo control U+{:04X}", ch as u32);
-        if matches!(ch, '\r' | '\n' | '\t') {
+        if matches!(ch, '\r' | '\n' | '\t' | '\u{000B}' | '\u{000C}' | '\u{0085}') {
             assert_eq!(
                 sanitize_nm_display_name(&input),
                 "Lab Net",
-                "CR/LF/TAB should collapse to space for U+{:04X}",
-                ch as u32
-            );
-        } else if matches!(ch, '\u{000B}' | '\u{000C}' | '\u{0085}') {
-            // NOTE: Prod bug in `weak_widgets::sanitize_nm_text` — unlike
-            // `niridesk_sys::text_sanitize::sanitize_single_line`, it only checks
-            // `matches!(ch, '\r' | '\n' | '\t')` before `ch.is_control()`, so Unicode
-            // whitespace controls VT (U+000B), FF (U+000C), and NEL (U+0085) are
-            // stripped (fusing adjacent words) instead of collapsing to a single space.
-            assert_eq!(
-                sanitize_nm_display_name(&input),
-                "LabNet",
-                "current behavior strips U+{:04X} (see NOTE)",
+                "whitespace control should collapse to space for U+{:04X}",
                 ch as u32
             );
         } else {

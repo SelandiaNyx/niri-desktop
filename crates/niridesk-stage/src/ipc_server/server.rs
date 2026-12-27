@@ -62,6 +62,25 @@ impl StageIpcServer {
             .collect()
     }
 
+    /// Return `(fd, events)` pairs for `libc::poll()`, omitting `POLLIN` on half-closed clients
+    /// (`read_eof`) so stalled half-closed writers do not busy-spin `poll()`, and setting `POLLOUT`
+    /// while outbound bytes remain queued. Clients with neither interest are omitted.
+    pub fn client_poll_fds(&self) -> Vec<(RawFd, i16)> {
+        self.clients
+            .iter()
+            .filter_map(|c| {
+                let mut events = 0i16;
+                if c.wants_pollin() {
+                    events |= libc::POLLIN;
+                }
+                if !c.write_buf.is_empty() {
+                    events |= libc::POLLOUT;
+                }
+                (events != 0).then_some((c.fd(), events))
+            })
+            .collect()
+    }
+
     /// Accept queued incoming connections (enforcing [`MAX_CLIENTS`], per-tick accept cap, and `O_NONBLOCK`).
     pub fn accept_pending(&mut self) {
         for _ in 0..MAX_ACCEPTS_PER_TICK {

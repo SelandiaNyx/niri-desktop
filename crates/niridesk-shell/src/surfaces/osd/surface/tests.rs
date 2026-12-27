@@ -122,7 +122,7 @@ fn payload_view_model_matches_stage_projection_across_variants_and_locales() {
                 } else {
                     assert_eq!(stage.swatch_rgb, None);
                 }
-                if matches!(payload, OsdPayload::Volume { .. }) {
+                if matches!(payload, OsdPayload::Volume { .. } | OsdPayload::MicMute { .. }) {
                     let expected_stage_tone = match vm.tone {
                         VolumeOsdTone::Normal => StageOsdTone::Normal,
                         VolumeOsdTone::Overamp => StageOsdTone::Warn,
@@ -354,9 +354,7 @@ fn sanitize_osd_title_strips_all_17_bidi_all_65_controls_and_18_unicode_ws() {
         let out = sanitize_osd_title(&format!("A{ch}B"));
         assert!(!out.contains(ch) && !out.chars().any(char::is_control), "{ch:?}: {out:?}");
         assert!(!out.chars().any(is_bidi_or_invisible_format), "bidi for {ch:?}");
-        // NOTE: `present::sanitize_osd_title` collapses `\r`, `\n`, `\t`, `\u{0085}` to space
-        // but drops `\u{000B}` (VT) and `\u{000C}` (FF) via `ch.is_control()`, gluing `"AB"`.
-        let exp = if matches!(ch, '\r' | '\n' | '\t' | '\u{0085}') { "A B" } else { "AB" };
+        let exp = if ch.is_whitespace() { "A B" } else { "AB" };
         assert_eq!(out, exp, "control {ch:?}");
     }
     assert_eq!(seen_controls, 65);
@@ -449,14 +447,17 @@ fn volume_and_brightness_boundaries_saturation_and_tone_classification() {
         assert_eq!(vm.value_label, format!("{percent}%"));
     }
 
-    // NOTE: Empty / whitespace-only / Bidi-only `device_label` is not treated as absent.
+    // Empty / whitespace-only / Bidi-only `device_label` and `output_name` fall back to default.
     for blank in ["", "   ", "\u{202E}\x07"] {
         let p = OsdPayload::Volume { percent: 40, muted: false, device_label: Some(blank.into()) };
-        assert_eq!(resolve_payload_view_model(&p, UiLocale::EnUs).title, "");
+        assert_eq!(resolve_payload_view_model(&p, UiLocale::EnUs).title, "Audio Output");
+        assert_eq!(project_osd_payload_to_stage(&p, UiLocale::EnUs, 1080, 1400).title, "Audio Output");
+        let b = OsdPayload::Brightness { percent: 40, output_name: Some(blank.into()) };
+        assert_eq!(resolve_payload_view_model(&b, UiLocale::ZhCn).title, "屏幕亮度");
+        assert_eq!(project_osd_payload_to_stage(&b, UiLocale::ZhCn, 1080, 1400).title, "屏幕亮度");
     }
-    // NOTE: Tone parity gap on `MicMute { muted: true }`: GTK emits `Normal`, Stage emits `Muted`.
     let mic = OsdPayload::MicMute { muted: true };
-    assert_eq!(resolve_payload_view_model(&mic, UiLocale::EnUs).tone, VolumeOsdTone::Normal);
+    assert_eq!(resolve_payload_view_model(&mic, UiLocale::EnUs).tone, VolumeOsdTone::Muted);
     assert_eq!(project_osd_payload_to_stage(&mic, UiLocale::EnUs, 1080, 1400).tone, StageOsdTone::Muted);
 }
 
@@ -484,18 +485,18 @@ fn custom_progress_bounds_negative_zero_and_swatch_variants() {
         assert_eq!(stage.value_label.as_deref(), Some(exp_label));
     }
 
-    // NOTE: `(-0.0_f32).clamp(0.0, 1.0)` preserves the IEEE-754 sign bit (`-0.0`), so
-    // `format!("{:.0}%", c * 100.0)` formats `-0.0` as `"-0%"` in both GTK and Stage OSD.
-    let neg_zero = resolve_payload_view_model(
-        &OsdPayload::Custom {
-            icon: String::new(),
-            label: "Zero".to_string(),
-            progress: Some(-0.0),
-        },
-        UiLocale::EnUs,
-    );
+    let neg_zero_payload = OsdPayload::Custom {
+        icon: String::new(),
+        label: "Zero".to_string(),
+        progress: Some(-0.0),
+    };
+    let neg_zero = resolve_payload_view_model(&neg_zero_payload, UiLocale::EnUs);
+    let neg_zero_stage = project_osd_payload_to_stage(&neg_zero_payload, UiLocale::EnUs, 1080, 1400);
     assert_eq!(neg_zero.progress, Some(0.0));
-    assert_eq!(neg_zero.value_label, "-0%");
+    assert!(!neg_zero.progress.unwrap_or(-1.0).is_sign_negative());
+    assert_eq!(neg_zero.value_label, "0%");
+    assert!(!neg_zero_stage.progress.unwrap_or(-1.0).is_sign_negative());
+    assert_eq!(neg_zero_stage.value_label.as_deref(), Some("0%"));
 
     let valid_swatch = resolve_payload_view_model(
         &OsdPayload::Custom {
@@ -551,16 +552,14 @@ fn media_playback_and_wallpaper_edge_cases_and_bidi_only_basename() {
     assert_eq!(trailing_slash.title, "wall");
     assert!(trailing_slash.is_user_content);
 
-    // NOTE: A Bidi-only filename passes `!s.is_empty()` before `sanitize_osd_title`, producing an
-    // empty title with `is_user_content == true` instead of falling back to the default label.
-    let bidi_only = resolve_payload_view_model(
-        &OsdPayload::WallpaperChanged {
-            path: "/home/demo/\u{202E}".to_string(),
-        },
-        UiLocale::ZhCn,
-    );
-    assert_eq!(bidi_only.title, "");
-    assert!(bidi_only.is_user_content);
+    // A Bidi-only / whitespace-only filename falls back to the localized default label.
+    for blank in ["\u{202E}", "   "] {
+        let p = OsdPayload::WallpaperChanged { path: format!("/home/demo/{blank}") };
+        let vm = resolve_payload_view_model(&p, UiLocale::ZhCn);
+        assert_eq!(vm.title, "桌面壁纸");
+        assert!(!vm.is_user_content);
+        assert_eq!(project_osd_payload_to_stage(&p, UiLocale::ZhCn, 1080, 1400).title, "桌面壁纸");
+    }
 }
 
 #[test]

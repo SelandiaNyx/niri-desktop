@@ -83,8 +83,11 @@ impl WallpaperStateFile {
     }
 
     /// Add or remove `canonical_key` from the curated `playlist.items` queue (deduplicated).
-    /// Returns `true` when added and `false` when removed.
+    /// Returns `true` when added and `false` when removed or when `canonical_key` is blank.
     pub fn toggle_playlist_item(&mut self, canonical_key: &str, mode: &str) -> bool {
+        if canonical_key.trim().is_empty() {
+            return false;
+        }
         if self
             .playlist
             .items

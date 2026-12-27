@@ -207,6 +207,36 @@ fn parse_audio_format_pod_body_skips_zero_and_unaligned_size_props_and_exact_end
 }
 
 #[test]
+fn parse_audio_format_pod_body_rejects_wrong_object_type_or_param_id() {
+    for (obj_type, obj_id) in [
+        (0, SPA_PARAM_FORMAT),
+        (SPA_TYPE_OBJECT, SPA_PARAM_FORMAT),
+        (SPA_TYPE_OBJECT_FORMAT + 1, SPA_PARAM_FORMAT),
+        (SPA_TYPE_OBJECT_FORMAT, 0),
+        (SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_ENUM_FORMAT),
+        (SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_FORMAT + 1),
+    ] {
+        let mut body = Vec::new();
+        body.extend_from_slice(&obj_type.to_ne_bytes());
+        body.extend_from_slice(&obj_id.to_ne_bytes());
+        push_pod_prop_u32(&mut body, SPA_FORMAT_AUDIO_CHANNELS, 2);
+        push_pod_prop_u32(&mut body, SPA_FORMAT_AUDIO_FORMAT, SPA_AUDIO_FORMAT_F32P);
+        assert_eq!(
+            parse_audio_format_pod_body(&body),
+            (None, None),
+            "expected rejection for ({obj_type}, {obj_id})"
+        );
+    }
+
+    let mut valid = Vec::new();
+    valid.extend_from_slice(&SPA_TYPE_OBJECT_FORMAT.to_ne_bytes());
+    valid.extend_from_slice(&SPA_PARAM_FORMAT.to_ne_bytes());
+    push_pod_prop_u32(&mut valid, SPA_FORMAT_AUDIO_CHANNELS, 2);
+    push_pod_prop_u32(&mut valid, SPA_FORMAT_AUDIO_FORMAT, SPA_AUDIO_FORMAT_F32P);
+    assert_eq!(parse_audio_format_pod_body(&valid), (Some(2), Some(true)));
+}
+
+#[test]
 fn spsc_audio_ring_handles_wrap_around_and_exact_fifo() {
     let ring = SpscAudioRing::new();
     assert!(ring.is_empty());

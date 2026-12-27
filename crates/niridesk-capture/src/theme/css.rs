@@ -143,6 +143,9 @@ fn sanitize_theme(theme: &ResolvedTheme) -> ResolvedTheme {
     let g = &mut clean.geometry;
     g.border_width_px = g.border_width_px.clamp(1, 4);
     g.accent_spine_px = g.accent_spine_px.min(8);
+    g.island_radius_px = g.island_radius_px.clamp(4, 20);
+    g.card_radius_px = g.card_radius_px.clamp(4, 14);
+    g.control_radius_px = g.control_radius_px.clamp(2, 10);
 
     clean
 }

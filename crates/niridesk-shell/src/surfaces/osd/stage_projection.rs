@@ -6,9 +6,52 @@ use std::path::Path;
 use niridesk_design::{Rgb, tr};
 use niridesk_ipc::stage::{StageOsdState, StageOsdTone};
 use niridesk_ipc::{OsdPayload, UiLocale};
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
 use super::reclaim::compute_osd_bottom_margin;
 use crate::surfaces::resolve_first_available_icon;
+
+/// Sanitize an untrusted OSD title identically across GTK4 and Stage:
+/// whitespace-first collapse (so `\r`, `\n`, `\t`, `\x0B`, `\x0C`, and `\u{0085}` become `' '`),
+/// canonical 17-char Bidi/control strip, and 48-scalar hard cap.
+pub(crate) fn sanitize_osd_title(raw: &str) -> String {
+    const MAX_OSD_TITLE_CHARS: usize = 48;
+    let mut out = String::with_capacity(raw.len().min(MAX_OSD_TITLE_CHARS * 4));
+    let mut prev_space = true;
+    let mut count = 0_usize;
+
+    for ch in raw.chars() {
+        // Check `is_whitespace()` BEFORE `is_control()` so VT (`\x0B`), FF (`\x0C`),
+        // CR, LF, TAB, and NEL act as word separators instead of gluing adjacent tokens.
+        if ch.is_whitespace() {
+            if !prev_space && count < MAX_OSD_TITLE_CHARS {
+                out.push(' ');
+                count += 1;
+                prev_space = true;
+            }
+            continue;
+        }
+        if is_bidi_or_invisible_format(ch) || ch.is_control() {
+            continue;
+        }
+        if count >= MAX_OSD_TITLE_CHARS {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+        prev_space = false;
+    }
+
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Sanitize an optional OSD title, treating empty/whitespace/Bidi-only values as absent.
+pub(crate) fn sanitize_optional_osd_title(raw: Option<&str>) -> Option<String> {
+    raw.map(sanitize_osd_title).filter(|s| !s.is_empty())
+}
 
 /// Resolve `(symbolic_icon_name, title, status_label)` for Desktop Mode switch OSD feedback.
 /// Guaranteed strictly single-language for both `UiLocale::ZhCn` and `UiLocale::EnUs`.
@@ -112,10 +155,8 @@ pub(crate) fn project_osd_payload_to_stage(
                 VolumeOsdTone::Muted => StageOsdTone::Muted,
             };
             state.icon_slot = Some("vol".to_string());
-            state.title = device_label
-                .as_deref()
-                .unwrap_or(tr(locale, "音频输出", "Audio Output"))
-                .to_string();
+            state.title = sanitize_optional_osd_title(device_label.as_deref())
+                .unwrap_or_else(|| tr(locale, "音频输出", "Audio Output").to_string());
             let max_v = if *percent > 100 { 150.0 } else { 100.0 };
             state.progress = Some(if *muted {
                 0.0
@@ -147,10 +188,8 @@ pub(crate) fn project_osd_payload_to_stage(
             output_name,
         } => {
             state.icon_slot = Some("brightness".to_string());
-            state.title = output_name
-                .as_deref()
-                .unwrap_or(tr(locale, "屏幕亮度", "Brightness"))
-                .to_string();
+            state.title = sanitize_optional_osd_title(output_name.as_deref())
+                .unwrap_or_else(|| tr(locale, "屏幕亮度", "Brightness").to_string());
             state.progress = Some((f32::from(*percent) / 100.0).clamp(0.0, 1.0));
             state.value_label = Some(format!("{percent}%"));
         }
@@ -187,9 +226,9 @@ pub(crate) fn project_osd_payload_to_stage(
             state.title = Path::new(path)
                 .file_name()
                 .and_then(|s| s.to_str())
+                .map(sanitize_osd_title)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(tr(locale, "桌面壁纸", "Wallpaper"))
-                .to_string();
+                .unwrap_or_else(|| tr(locale, "桌面壁纸", "Wallpaper").to_string());
             state.value_label = Some(tr(locale, "壁纸已切换", "Wallpaper").to_string());
         }
         OsdPayload::MediaPlayback {
@@ -198,11 +237,11 @@ pub(crate) fn project_osd_payload_to_stage(
             playing,
         } => {
             state.icon_slot = Some("media".to_string());
-            state.title = match (title.trim(), artist.trim()) {
+            state.title = sanitize_osd_title(&match (title.trim(), artist.trim()) {
                 ("", a) => a.to_string(),
                 (t, "") => t.to_string(),
                 (t, a) => format!("{t} · {a}"),
-            };
+            });
             state.value_label = Some(if *playing {
                 tr(locale, "播放", "Playing").to_string()
             } else {
@@ -219,11 +258,13 @@ pub(crate) fn project_osd_payload_to_stage(
             {
                 state.swatch_rgb = Some([rgb.r, rgb.g, rgb.b]);
             }
-            state.title = label.clone();
+            state.title = sanitize_osd_title(label);
             if let Some(p) = progress
                 && p.is_finite()
             {
-                let c = p.clamp(0.0, 1.0);
+                let clamped = p.clamp(0.0, 1.0);
+                // Normalize IEEE-754 `-0.0` so `format!("{:.0}%")` never emits `"-0%"`.
+                let c = if clamped == 0.0 { 0.0 } else { clamped };
                 state.progress = Some(c);
                 state.value_label = Some(format!("{:.0}%", c * 100.0));
             }

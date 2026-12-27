@@ -33,7 +33,7 @@ pub(super) const LEGACY_GREETER_BG_TARGET_PATH: &str =
 const MAX_GREETER_WALLPAPER_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GreeterImageFormat {
+pub(super) enum GreeterImageFormat {
     Png,
     Jpeg,
     Webp,
@@ -174,6 +174,16 @@ fn validate_greeter_wallpaper_source_with_format(
                 ))
             }
         })?;
+    validate_opened_wallpaper_file(image_path, expected_format, &mut f)?;
+
+    Ok((image_path.to_path_buf(), expected_format))
+}
+
+pub(super) fn validate_opened_wallpaper_file(
+    image_path: &Path,
+    expected_format: GreeterImageFormat,
+    f: &mut fs::File,
+) -> Result<(), SystemOpsError> {
     let fmeta = f.metadata().map_err(|e| {
         SystemOpsError::Validation(format!(
             "failed inspecting greeter wallpaper '{}': {e}",
@@ -184,6 +194,13 @@ fn validate_greeter_wallpaper_source_with_format(
         return Err(SystemOpsError::Validation(format!(
             "greeter wallpaper '{}' is not a regular file",
             image_path.display()
+        )));
+    }
+    if fmeta.len() == 0 || fmeta.len() > MAX_GREETER_WALLPAPER_BYTES {
+        return Err(SystemOpsError::Validation(format!(
+            "greeter wallpaper '{}' has invalid size ({} bytes)",
+            image_path.display(),
+            fmeta.len()
         )));
     }
     let mut probe = [0_u8; 16];
@@ -198,9 +215,7 @@ fn validate_greeter_wallpaper_source_with_format(
             "greeter wallpaper file does not match PNG/JPEG/WebP magic bytes".into(),
         ));
     }
-    verify_image_magic_matches_format(&probe[..n], expected_format)?;
-
-    Ok((image_path.to_path_buf(), expected_format))
+    verify_image_magic_matches_format(&probe[..n], expected_format)
 }
 
 /// Build the `pkexec` `install -Dm0644` argument list targeting [`GREETER_BG_TARGET_PATH`].

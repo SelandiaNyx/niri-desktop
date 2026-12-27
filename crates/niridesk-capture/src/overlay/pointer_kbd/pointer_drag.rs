@@ -15,6 +15,16 @@ use crate::niri_snap::{DEFAULT_SNAP_THRESHOLD_PX, RectF, SnapGuides};
 use crate::overlay::state::{CaptureSessionState, DraftGesture, OverlayPhase};
 use crate::overlay::toolbar::OverlayToolbarHandles;
 
+/// Guard and clamp committed annotation stroke width into `[0.5, 64.0]`, falling back to `4.0`
+/// for non-finite (`NaN`/`inf`) values so invalid state never enters the annotation document.
+pub(super) fn sanitize_stroke_width(stroke_width: f64) -> f64 {
+    if stroke_width.is_finite() {
+        stroke_width.clamp(0.5, 64.0)
+    } else {
+        4.0
+    }
+}
+
 pub(super) fn attach_pointer_and_drag_controllers(
     win: &gtk4::Window,
     state: &Rc<RefCell<CaptureSessionState>>,
@@ -343,7 +353,7 @@ pub(super) fn attach_pointer_and_drag_controllers(
                     points,
                 } => {
                     let color = st.color;
-                    let stroke_width = st.stroke_width;
+                    let stroke_width = sanitize_stroke_width(st.stroke_width);
                     let maybe_shape = match tool {
                         ToolKind::Rectangle => {
                             let r = RectF::from_points(start.x, start.y, current.x, current.y);

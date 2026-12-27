@@ -137,6 +137,13 @@ impl OverviewSettingsKdl {
             ));
         }
         if let Some(ref c) = self.backdrop_color {
+            if c.chars()
+                .any(|ch| ch.is_control() || (ch.is_whitespace() && !ch.is_ascii()))
+            {
+                return Err(SystemOpsError::Validation(
+                    "overview backdrop-color must not contain control or non-ASCII whitespace characters".into(),
+                ));
+            }
             let trimmed = c.trim();
             if !trimmed.is_empty() && !is_valid_kdl_hex_color(trimmed) {
                 return Err(SystemOpsError::Validation(

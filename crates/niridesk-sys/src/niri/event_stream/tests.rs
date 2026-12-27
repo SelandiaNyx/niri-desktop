@@ -336,3 +336,259 @@ fn window_layout_and_logical_output_guard_non_finite_geometry() {
     assert_eq!(stored.tile_pos_in_workspace_view, None);
     assert_eq!(stored.window_offset_in_tile, [0.0, -12.5]);
 }
+
+const BIDI_17: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+const UNICODE_WS_18: [char; 18] = [
+    '\u{0085}', '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}',
+    '\u{202F}', '\u{3000}',
+];
+
+fn all_c0_c1_controls_65() -> Vec<char> {
+    (0x00u8..=0x1Fu8)
+        .chain(0x7Fu8..=0x9Fu8)
+        .map(char::from)
+        .collect()
+}
+
+#[test]
+fn parser_unicode_bidi_controls_whitespace_and_numeric_boundaries() {
+    // Escaped C0 controls, raw DEL/C1, 17 Bidi, and 18 non-control Unicode WS inside JSON strings
+    // all decode cleanly without panicking; unescaped C0 syntax errors return Err.
+    let controls = all_c0_c1_controls_65();
+    assert_eq!(controls.len(), 65);
+    for ch in BIDI_17 {
+        let line = format!(r#"{{"ScreenshotCaptured":{{"path":"a{ch}b"}}}}"#);
+        let ev = parse_niri_event(&line).expect("bidi json string");
+        assert_eq!(ev, NiriEvent::ScreenshotCaptured { path: Some(format!("a{ch}b")) });
+    }
+    for ch in controls {
+        let code = ch as u32;
+        if code <= 0x1F {
+            let raw_line = format!(r#"{{"ScreenshotCaptured":{{"path":"a{ch}b"}}}}"#);
+            assert!(parse_niri_event(&raw_line).is_err(), "unescaped C0 U+{code:04X}");
+            let esc_line = format!(r#"{{"ScreenshotCaptured":{{"path":"a\u{code:04x}b"}}}}"#);
+            assert!(matches!(
+                parse_niri_event(&esc_line).expect("escaped C0"),
+                NiriEvent::ScreenshotCaptured { path: Some(_) }
+            ));
+        } else {
+            let line = format!(r#"{{"ScreenshotCaptured":{{"path":"a{ch}b"}}}}"#);
+            assert_eq!(
+                parse_niri_event(&line).expect("DEL/C1 json string"),
+                NiriEvent::ScreenshotCaptured { path: Some(format!("a{ch}b")) }
+            );
+        }
+    }
+    for ch in UNICODE_WS_18 {
+        let inside = format!(r#"{{"ScreenshotCaptured":{{"path":"x{ch}y"}}}}"#);
+        assert_eq!(
+            parse_niri_event(&inside).expect("unicode ws inside string"),
+            NiriEvent::ScreenshotCaptured { path: Some(format!("x{ch}y")) }
+        );
+        // Outside strings, RFC 8259 JSON forbids non-ASCII whitespace.
+        let outside = format!(r#"{ch}"OutputsChanged""#);
+        assert!(parse_niri_event(&outside).is_err(), "RFC 8259 rejects U+{:04X}", ch as u32);
+    }
+
+    // Integer boundaries: MAX decodes, overflow / negative values downgrade safely to Unknown.
+    assert_eq!(
+        parse_niri_event(&format!(r#"{{"CastStopped":{{"stream_id":{}}}}}"#, u64::MAX)).expect("u64 max"),
+        NiriEvent::CastStopped { stream_id: u64::MAX }
+    );
+    assert_eq!(
+        parse_niri_event(r#"{"KeyboardLayoutSwitched":{"idx":255}}"#).expect("u8 max"),
+        NiriEvent::KeyboardLayoutSwitched { idx: u8::MAX }
+    );
+    assert_eq!(
+        parse_niri_event(&format!(
+            r#"{{"WindowFocusTimestampChanged":{{"id":{},"focus_timestamp":{{"secs":{},"nanos":{}}}}}}}"#,
+            u64::MAX,
+            u64::MAX,
+            u32::MAX
+        ))
+        .expect("timestamp max"),
+        NiriEvent::WindowFocusTimestampChanged {
+            id: u64::MAX,
+            focus_timestamp: Some(NiriTimestamp {
+                secs: u64::MAX,
+                nanos: u32::MAX,
+            }),
+        }
+    );
+    for overflow in [
+        r#"{"CastStopped":{"stream_id":18446744073709551616}}"#,
+        r#"{"CastStopped":{"stream_id":-1}}"#,
+        r#"{"KeyboardLayoutSwitched":{"idx":256}}"#,
+        r#"{"KeyboardLayoutSwitched":{"idx":-1}}"#,
+        r#"{"WindowFocusTimestampChanged":{"id":1,"focus_timestamp":{"secs":0,"nanos":4294967296}}}"#,
+        r#"{"WorkspaceActivated":{"id":1,"focused":1}}"#,
+    ] {
+        assert!(
+            matches!(parse_niri_event(overflow).expect("overflow -> Unknown"), NiriEvent::Unknown(_)),
+            "expected Unknown for {overflow}"
+        );
+    }
+
+    // Empty / whitespace-only / truncated / trailing-garbage inputs return Err.
+    for bad in ["", "   \n\t ", "{", r#""OutputsChanged" trailing"#] {
+        assert!(parse_niri_event(bad).is_err(), "expected Err for {bad:?}");
+    }
+
+    // NOTE: In `event_stream/parser.rs`, the object arm `"OutputsChanged" => NiriEvent::OutputsChanged`
+    // discards any payload without validation, so even non-empty/non-object payloads decode as `OutputsChanged`.
+    assert_eq!(
+        parse_niri_event(r#"{"OutputsChanged":{"unexpected":123}}"#).expect("object OutputsChanged"),
+        NiriEvent::OutputsChanged
+    );
+}
+
+#[test]
+fn state_edge_cases_unknown_targets_fallbacks_and_noops() {
+    let mut state = NiriLiveState::default();
+    assert_eq!(state.focused_window(), None);
+    assert_eq!(state.focused_workspace(), None);
+    assert_eq!(state.workspace_column_pips(999), WorkspaceColumnPips::default());
+    assert!(state.casts_sorted().is_empty());
+    assert!(state.stoppable_session_ids().is_empty());
+    assert!(!state.has_dynamic_cast());
+
+    // Workspaces with `output: None`, and `focused_workspace()` fallback to `is_active`.
+    state.apply_event(&NiriEvent::WorkspacesChanged {
+        workspaces: vec![
+            sample_ws(1, 1, None, true, false),
+            sample_ws(2, 2, Some("DP-1"), false, true),
+        ],
+    });
+    assert_eq!(state.focused_workspace().map(|w| w.id), Some(2));
+
+    // NOTE: `WorkspaceActivated` with an unknown `id` computes `target_output = None`,
+    // which clears `is_active` on every workspace with `output: None` and clears `is_focused` globally.
+    state.apply_event(&NiriEvent::WorkspaceActivated { id: 999, focused: true });
+    assert!(!state.workspaces.iter().find(|w| w.id == 1).expect("ws 1").is_active);
+    assert!(!state.workspaces.iter().find(|w| w.id == 2).expect("ws 2").is_focused);
+    assert_eq!(state.focused_workspace(), None);
+
+    // Unknown workspace/window delta events are safe no-ops.
+    let snap = state.clone();
+    state.apply_event(&NiriEvent::WorkspaceActiveWindowChanged {
+        workspace_id: 999,
+        active_window_id: Some(42),
+    });
+    state.apply_event(&NiriEvent::WorkspaceUrgencyChanged { id: 999, urgent: true });
+    state.apply_event(&NiriEvent::WindowUrgencyChanged { id: 999, urgent: true });
+    state.apply_event(&NiriEvent::WindowFocusTimestampChanged {
+        id: 999,
+        focus_timestamp: Some(NiriTimestamp { secs: 1, nanos: 2 }),
+    });
+    state.apply_event(&NiriEvent::WindowLayoutsChanged {
+        changes: vec![(999, NiriWindowLayout::default())],
+    });
+    state.apply_event(&NiriEvent::OutputsChanged);
+    state.apply_event(&NiriEvent::ScreenshotCaptured { path: None });
+    state.apply_event(&NiriEvent::Unknown(serde_json::json!({"Future": 1})));
+    assert_eq!(state, snap);
+
+    // `WindowFocusChanged(Some(missing))` drops focus on existing windows; `focused_window()` is None.
+    state.apply_event(&NiriEvent::WindowsChanged {
+        windows: vec![
+            sample_win(10, 2, Some(1), true),
+            sample_win(11, 2, Some(2), false),
+        ],
+    });
+    state.apply_event(&NiriEvent::WindowFocusChanged { id: Some(999) });
+    assert_eq!(state.focused_window_id, Some(999));
+    assert_eq!(state.focused_window(), None);
+    assert!(!state.windows[&10].is_focused);
+
+    // `workspace_column_pips` uses `ws.active_window_id` even when `is_focused == false`,
+    // and deduplicates multiple tiled rows in the same column.
+    state.apply_event(&NiriEvent::WindowsChanged {
+        windows: vec![
+            sample_win(10, 2, Some(2), false),
+            sample_win(11, 2, Some(2), false),
+            sample_win(12, 2, None, true), // floating
+            sample_win(13, 1, Some(5), true), // other workspace
+        ],
+    });
+    state.apply_event(&NiriEvent::WorkspaceActiveWindowChanged {
+        workspace_id: 2,
+        active_window_id: Some(11),
+    });
+    assert_eq!(
+        state.workspace_column_pips(2),
+        WorkspaceColumnPips {
+            total_columns: 2,
+            focused_column: Some(2),
+        }
+    );
+
+    // `WindowClosed` clears matching `active_window_id` across all workspaces.
+    state.apply_event(&NiriEvent::WorkspaceActiveWindowChanged {
+        workspace_id: 1,
+        active_window_id: Some(11),
+    });
+    state.apply_event(&NiriEvent::WindowClosed { id: 11 });
+    assert!(state.workspaces.iter().all(|w| w.active_window_id.is_none()));
+
+    // `CastsChanged` replaces previous entries and `stoppable_session_ids` excludes non-PipeWire.
+    let copy_only = parse_niri_event(
+        r#"{"CastsChanged":{"casts":[
+            {"stream_id":1,"session_id":5,"kind":"WlrScreencopy","target":{"Nothing":{}},"is_dynamic_target":false,"is_active":true},
+            {"stream_id":1,"session_id":6,"kind":"Other","target":{"Window":{"id":1}},"is_dynamic_target":true,"is_active":false}
+        ]}}"#,
+    )
+    .expect("parse casts");
+    state.apply_event(&copy_only);
+    assert_eq!(state.casts.len(), 1);
+    assert_eq!(state.casts[&1].session_id, 6);
+    assert!(state.stoppable_session_ids().is_empty());
+    assert!(state.has_dynamic_cast());
+    state.apply_event(&NiriEvent::CastsChanged { casts: vec![] });
+    assert!(state.casts.is_empty());
+    assert!(!state.has_dynamic_cast());
+}
+
+#[test]
+fn output_mode_and_layout_extreme_numeric_bounds() {
+    use super::super::models::NiriOutputMode;
+
+    assert_eq!(
+        NiriOutputMode {
+            width: 0,
+            height: 0,
+            refresh_rate: 0,
+            is_preferred: false,
+        }
+        .refresh_hz(),
+        0.0
+    );
+    assert_eq!(
+        NiriOutputMode {
+            width: 3840,
+            height: 2160,
+            refresh_rate: u32::MAX,
+            is_preferred: true,
+        }
+        .refresh_hz(),
+        f64::from(u32::MAX) / 1000.0
+    );
+
+    let mut layout = NiriWindowLayout {
+        pos_in_scrolling_layout: Some([0, 1]),
+        tile_size: [-0.0, f64::MIN_POSITIVE],
+        window_size: [i32::MIN, i32::MAX],
+        tile_pos_in_workspace_view: Some([f64::MIN, f64::MAX]),
+        window_offset_in_tile: [-0.0, f64::MAX],
+    };
+    layout.sanitize_non_finite();
+    assert_eq!(layout.tile_size, [0.0, f64::MIN_POSITIVE]);
+    assert_eq!(layout.window_size, [0, i32::MAX]);
+    assert_eq!(layout.tile_pos_in_workspace_view, Some([f64::MIN, f64::MAX]));
+    assert_eq!(layout.window_offset_in_tile, [0.0, f64::MAX]);
+}

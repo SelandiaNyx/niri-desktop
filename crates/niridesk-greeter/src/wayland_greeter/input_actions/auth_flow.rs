@@ -42,6 +42,7 @@ impl GreeterState {
             self.username_text = self.users[next].username.clone();
             self.password.clear();
             self.error_started = None;
+            self.error_detail = None;
             self.needs_redraw = true;
         } else {
             // Single account on host -> toggle inline custom username editing cleanly!
@@ -106,22 +107,26 @@ impl GreeterState {
         let env = session.session_env();
 
         if let Some(mut challenge) = self.active_challenge.take() {
-            let secret_bytes = match challenge.prompt_type {
+            let (secret_bytes, char_count) = match challenge.prompt_type {
                 AuthMessageType::Visible => {
+                    let count = challenge.visible_text.chars().count();
                     let bytes = challenge.visible_text.as_bytes().to_vec();
                     // SAFETY: Zeroize bytes before drop.
                     unsafe {
                         volatile_zeroize(challenge.visible_text.as_bytes_mut());
                     }
-                    bytes
+                    (bytes, count)
                 }
-                _ => self.password.take_secret_bytes(),
+                _ => {
+                    let count = self.password.char_count();
+                    (self.password.take_secret_bytes(), count)
+                }
             };
             self.error_started = None;
             self.error_detail = None;
             self.verifying = true;
             self.verifying_started = Some(Instant::now());
-            self.verifying_char_count = secret_bytes.len();
+            self.verifying_char_count = char_count;
             self.needs_redraw = true;
             let _ = self.worker_tx.send(WorkerCmd::AnswerChallenge {
                 secret: ZeroizeVecOnDrop(secret_bytes),

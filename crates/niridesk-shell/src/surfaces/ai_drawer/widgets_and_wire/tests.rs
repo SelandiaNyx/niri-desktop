@@ -8,9 +8,10 @@
 //!   checks across all 17 Bidi chars, all 65 C0+DEL+C1 controls, and all 18 non-ASCII non-control
 //!   Unicode whitespace chars, hardware-over-system diagnostic precedence, full flag matrix, and
 //!   strictly monolingual `zh_CN`/`en_US` fallback copy).
-//! - Pure tests for `header_and_sessions::sanitize_session_title` (collapsing `\r`/`\n`/`\t` and
-//!   all 18 non-ASCII non-control Unicode whitespace chars vs stripping the remaining 62 controls
-//!   and the canonical 17 Bidi/invisible format characters, plus long-input stability).
+//! - Pure tests for `header_and_sessions::sanitize_session_title` (collapsing all 6 whitespace
+//!   controls `\r`/`\n`/`\t`/`\x0B`/`\x0C`/`\u{0085}` and all 18 non-ASCII non-control Unicode
+//!   whitespace chars vs stripping the remaining 59 controls and the canonical 17 Bidi/invisible
+//!   format characters, plus long-input stability).
 //!
 //! ## What This Module Does NOT Own
 //! - GTK widget rendering or compositor lifecycle tests (`super::super::lifecycle_tests`).
@@ -243,16 +244,19 @@ fn resolve_effective_prompt_treats_all_17_bidi_and_all_65_controls_as_empty() {
         ""
     );
 
-    // NOTE: When visible text is present, `resolve_effective_prompt` calls `raw.trim()`, which
-    // trims Unicode whitespace only — leading/trailing/internal Bidi and non-whitespace control
-    // chars are preserved verbatim in the returned prompt.
+    // Visible text is sanitized through `sanitize_multiline` before `.trim()`, so leading,
+    // trailing, and internal Bidi/non-`\n`/`\t` control chars are stripped while newlines stay.
     assert_eq!(
         resolve_effective_prompt("  a\u{200B}b  ", true, true, UiLocale::EnUs),
-        "a\u{200B}b"
+        "ab"
     );
     assert_eq!(
         resolve_effective_prompt("\u{200B}hello\u{202E}", true, true, UiLocale::EnUs),
-        "\u{200B}hello\u{202E}"
+        "hello"
+    );
+    assert_eq!(
+        resolve_effective_prompt("\u{200B}  hi\x07\r\n  there  \u{202E}", true, true, UiLocale::EnUs),
+        "hi\n  there"
     );
 }
 
@@ -271,14 +275,11 @@ fn sanitize_session_title_collapses_all_18_unicode_ws_and_handles_all_65_control
         "alpha beta gamma"
     );
 
-    // Every one of the 65 C0+DEL+C1 controls: `\r`/`\n`/`\t` separate words; the other 62 are
-    // stripped without inserting spaces.
-    // NOTE: Unlike `niridesk_sys::text_sanitize::sanitize_single_line` (which checks
-    // `is_whitespace()` before `is_control()` so `\x0B`, `\x0C`, and `\u{0085}` separate tokens),
-    // `sanitize_session_title` intentionally strips `\x0B`, `\x0C`, and `\u{0085}` as controls.
+    // Every one of the 65 C0+DEL+C1 controls: whitespace-first check collapses `\t`, `\n`,
+    // `\x0B`, `\x0C`, `\r`, and `\u{0085}` into `' '`; the remaining 59 are stripped cleanly.
     for ch in all_65_controls() {
         let input = format!("a{ch}b");
-        if matches!(ch, '\r' | '\n' | '\t') {
+        if ch.is_whitespace() {
             assert_eq!(sanitize_session_title(&input), "a b", "ws ctrl {ch:?}");
         } else {
             assert_eq!(sanitize_session_title(&input), "ab", "stripped ctrl {ch:?}");

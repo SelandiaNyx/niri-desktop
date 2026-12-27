@@ -75,10 +75,32 @@ pub(super) fn is_text_only_tray_item(item: &SniItemSnapshot) -> bool {
     if has_visible_pixmap {
         return false;
     }
-    item.label
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty() && s.chars().count() <= 3)
+    item.label.as_deref().is_some_and(|raw| {
+        let mut count = 0_usize;
+        let mut pending_space = false;
+        for ch in raw.chars() {
+            // Check whitespace BEFORE `is_control()` so `\r`/`\n`/`\t`/`\x0B`/`\x0C` separate
+            // tokens instead of gluing characters, matching `sanitize_projected_text`.
+            if ch.is_whitespace() {
+                if count > 0 {
+                    pending_space = true;
+                }
+                continue;
+            }
+            if ch.is_control() || super::sanitize::is_bidi_or_zero_width(ch) {
+                continue;
+            }
+            if pending_space {
+                count += 1;
+                pending_space = false;
+            }
+            count += 1;
+            if count > 3 {
+                return false;
+            }
+        }
+        count > 0
+    })
 }
 
 /// Return `true` if any RGBA8 pixel carries alpha above the visibility threshold (`> 8`).

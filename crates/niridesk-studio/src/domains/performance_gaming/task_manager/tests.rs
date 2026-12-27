@@ -541,13 +541,21 @@ fn sort_filtered_processes_name_friendly_override_case_and_unicode_matrices() {
     let search_pids: Vec<i32> = rows.iter().map(|r| r.1.pid).collect();
     assert_eq!(search_pids, vec![2, 1, 3, 10]);
 
-    // NOTE: `sort_filtered_processes` folds case via `to_ascii_lowercase()`, so non-ASCII
-    // characters like 'É' (U+00C9) sort before ASCII 'a' rather than folding with 'é'.
+    // Unicode `.to_lowercase()` folds non-ASCII case so 'É' (U+00C9) sorts with 'é' (U+00E9)
+    // after ASCII 'z', breaking ties by PID ascending.
     let p_upper_e = make_proc(11, "Éclair", 0.0, 1, None);
-    let p_ascii_a = make_proc(12, "alpha", 0.0, 1, None);
-    let mut non_ascii = vec![(0, &p_ascii_a, None, None), (0, &p_upper_e, None, None)];
+    let p_lower_e = make_proc(10, "éclair", 0.0, 1, None);
+    let p_ascii_z = make_proc(12, "zebra", 0.0, 1, None);
+    let mut non_ascii = vec![
+        (0, &p_upper_e, None, None),
+        (0, &p_ascii_z, None, None),
+        (0, &p_lower_e, None, None),
+    ];
     sort_filtered_processes(&mut non_ascii, ProcSortMode::Name, false);
-    assert_eq!(non_ascii[0].1.pid, 12);
+    assert_eq!(
+        non_ascii.iter().map(|r| r.1.pid).collect::<Vec<_>>(),
+        vec![12, 10, 11]
+    );
 
     // Inject all 17 Bidi, 65 C0+C1 control, and 18 non-control Unicode WS chars into names.
     let mut entries: Vec<ProcessEntry> = Vec::new();
@@ -568,8 +576,8 @@ fn sort_filtered_processes_name_friendly_override_case_and_unicode_matrices() {
     sort_filtered_processes(&mut unicode_rows, ProcSortMode::Name, false);
     assert_eq!(unicode_rows.len(), expected_count);
     for pair in unicode_rows.windows(2) {
-        let an = pair[0].3.as_deref().unwrap_or(&pair[0].1.name).to_ascii_lowercase();
-        let bn = pair[1].3.as_deref().unwrap_or(&pair[1].1.name).to_ascii_lowercase();
+        let an = pair[0].3.as_deref().unwrap_or(&pair[0].1.name).to_lowercase();
+        let bn = pair[1].3.as_deref().unwrap_or(&pair[1].1.name).to_lowercase();
         assert!(
             an < bn || (an == bn && pair[0].1.pid <= pair[1].1.pid),
             "name sort invariant violated: {an:?} ({}) vs {bn:?} ({})",
@@ -599,10 +607,10 @@ fn process_rows_static_ui_copy_is_pure_single_language() {
         }
     }
 
-    // NOTE: Real i18n prod bug in `process_rows.rs:422` — the ZhCn termination confirmation copy
-    // contains the non-allowlisted English token `"SIGTERM"`, failing `validate_single_language_copy`.
-    let sigterm_zh = "将向该用户进程发送终止信号 (SIGTERM)，未保存的数据可能会丢失。";
-    assert!(validate_single_language_copy(UiLocale::ZhCn, sigterm_zh).is_err());
+    assert_clean_ui_copy(
+        UiLocale::ZhCn,
+        "将向该用户进程发送终止信号，未保存的数据可能会丢失。",
+    );
     assert_clean_ui_copy(
         UiLocale::EnUs,
         "This sends SIGTERM to terminate the user process; unsaved work may be lost.",

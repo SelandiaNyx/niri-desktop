@@ -342,3 +342,298 @@ fn human_formatters_strip_canonical_bidi_ansi_and_control_chars() {
     assert!(st_text.contains("[FAIL] ENE ARGB: ENE ARGB"));
     assert!(!st_text.contains('\u{202E}') && !st_text.contains('\x1b'));
 }
+
+const ALL_18_NON_CONTROL_UNICODE_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+fn all_65_control_chars() -> Vec<char> {
+    let mut out = Vec::with_capacity(65);
+    for code in 0x00_u32..=0x1F {
+        out.push(char::from_u32(code).expect("valid C0 scalar"));
+    }
+    out.push('\u{007F}');
+    for code in 0x80_u32..=0x9F {
+        out.push(char::from_u32(code).expect("valid C1 scalar"));
+    }
+    out
+}
+
+#[test]
+fn sanitize_cli_text_strips_17_bidi_65_controls_18_ws_ansi_and_caps_len() {
+    use super::super::sanitize::{MAX_DISPLAY_TEXT_CHARS, sanitize_cli_text};
+    use crate::sanitize::{BIDI_ALL_17, is_bidi_or_invisible_format};
+
+    assert_eq!(BIDI_ALL_17.chars().count(), 17);
+    for ch in BIDI_ALL_17.chars() {
+        assert!(is_bidi_or_invisible_format(ch));
+        assert_eq!(sanitize_cli_text(&ch.to_string(), 64), "");
+        assert_eq!(sanitize_cli_text(&format!("a{ch}b"), 64), "ab");
+    }
+
+    let controls = all_65_control_chars();
+    assert_eq!(controls.len(), 65);
+    for ch in controls {
+        assert!(ch.is_control(), "U+{:04X}", ch as u32);
+        assert_eq!(sanitize_cli_text(&ch.to_string(), 64), "");
+        let between = sanitize_cli_text(&format!("a{ch}b"), 64);
+        if ch.is_whitespace() {
+            assert_eq!(between, "a b", "U+{:04X}", ch as u32);
+        } else {
+            assert_eq!(between, "ab", "U+{:04X}", ch as u32);
+        }
+    }
+
+    assert_eq!(ALL_18_NON_CONTROL_UNICODE_WS.len(), 18);
+    for ch in ALL_18_NON_CONTROL_UNICODE_WS {
+        assert!(ch.is_whitespace() && !ch.is_control(), "U+{:04X}", ch as u32);
+        assert_eq!(sanitize_cli_text(&ch.to_string(), 64), "");
+        assert_eq!(
+            sanitize_cli_text(&format!("{ch}a{ch} {ch}b{ch}"), 64),
+            "a b",
+            "U+{:04X}",
+            ch as u32
+        );
+    }
+
+    // ANSI CSI stripping (SGR, multi-param, private mode, unterminated, bare ESC).
+    assert_eq!(sanitize_cli_text("\x1b[38;5;196mhot\x1b[0m", 64), "hot");
+    assert_eq!(sanitize_cli_text("\x1b[?25lhide\x1b[2J!", 64), "hide!");
+    assert_eq!(sanitize_cli_text("pre\x1b[31", 64), "pre");
+    assert_eq!(sanitize_cli_text("a\x1bb", 64), "ab");
+    // NOTE: sanitize_cli_text only parses CSI (`ESC [`), so OSC (`ESC ]`) strips ESC
+    // and leaves printable payload bytes (`]0;title`) in output.
+    assert_eq!(sanitize_cli_text("\x1b]0;title\x07ok", 64), "]0;titleok");
+
+    // Exact max_chars boundaries: zero, pending space at cap, and 512-char cap.
+    assert_eq!(sanitize_cli_text("hello", 0), "");
+    assert_eq!(sanitize_cli_text("a b", 1), "a");
+    assert_eq!(sanitize_cli_text("ab c", 3), "ab");
+    assert_eq!(sanitize_cli_text("ab c", 4), "ab c");
+    let over_ascii = "x".repeat(MAX_DISPLAY_TEXT_CHARS + 50);
+    assert_eq!(
+        sanitize_cli_text(&over_ascii, MAX_DISPLAY_TEXT_CHARS)
+            .chars()
+            .count(),
+        MAX_DISPLAY_TEXT_CHARS
+    );
+    let over_utf8 = "中".repeat(MAX_DISPLAY_TEXT_CHARS + 10);
+    let capped_utf8 = sanitize_cli_text(&over_utf8, MAX_DISPLAY_TEXT_CHARS);
+    assert_eq!(capped_utf8.chars().count(), MAX_DISPLAY_TEXT_CHARS);
+    assert!(capped_utf8.chars().all(|c| c == '中'));
+}
+
+#[test]
+fn is_bounded_ascii_uint_rejects_signs_non_ascii_and_overflow_lengths() {
+    use super::super::sanitize::is_bounded_ascii_uint;
+
+    assert!(is_bounded_ascii_uint("0"));
+    assert!(is_bounded_ascii_uint("9999999999"));
+    for bad in [
+        "",
+        "10000000000",
+        "+1",
+        "-1",
+        " 1",
+        "1 ",
+        "1a",
+        "١",
+        "１",
+        "1\u{200B}2",
+    ] {
+        assert!(!is_bounded_ascii_uint(bad), "unexpected accept for {bad:?}");
+    }
+}
+
+#[test]
+fn format_probe_human_covers_rw_no_acl_usb_product_fallback_and_report_kinds() {
+    let mk_report = |report_id, kind, bit_length, payload_bytes, usage| HidReportSummary {
+        report_id,
+        numbered: false,
+        kind,
+        bit_length,
+        payload_bytes,
+        hidraw_buffer_bytes: payload_bytes,
+        usage_pages: vec![0xff00],
+        usages: vec![usage],
+    };
+    let mut rw_no_acl = sample_hidraw_info("/dev/hidraw9", AccessStatus::ReadWrite, false, false);
+    rw_no_acl.hid_name = None;
+    rw_no_acl.usb_product = Some("USB Fallback\u{202E}Product".into());
+    rw_no_acl.report_descriptor = Some(ParsedReportDescriptor {
+        raw_len: 12,
+        raw_hex: "06 00 ff".into(),
+        uses_numbered_reports: false,
+        collections: Vec::new(),
+        reports: vec![
+            mk_report(0x01, HidReportKind::Input, 64, 8, 0x01),
+            mk_report(0x02, HidReportKind::Output, 128, 16, 0x02),
+            mk_report(0x03, HidReportKind::Feature, 256, 32, 0x03),
+        ],
+    });
+    let text = format_probe_human(&[rw_no_acl]);
+    assert!(text.contains("access=rw  name=\"USB FallbackProduct\""));
+    assert!(!text.contains("[CONTROL]"));
+    assert!(text.contains("reports=[id=0x01 IN:8B, id=0x02 OUT:16B, id=0x03 FEAT:32B]"));
+
+    // NOTE: format_probe_human uses `hid_name.or(usb_product)` without skipping empty `hid_name`.
+    let mut empty_name = sample_hidraw_info("/dev/hidraw10", AccessStatus::ReadOnly, false, false);
+    empty_name.hid_name = Some(String::new());
+    empty_name.usb_product = Some("ShouldNotFallback".into());
+    empty_name.report_descriptor = Some(ParsedReportDescriptor {
+        raw_len: 0,
+        raw_hex: String::new(),
+        uses_numbered_reports: false,
+        collections: Vec::new(),
+        reports: Vec::new(),
+    });
+    let empty_text = format_probe_human(&[empty_name]);
+    assert!(empty_text.contains("name=\"\""));
+    assert!(empty_text.contains("reports=[]"));
+}
+
+#[test]
+fn format_ene_theme_and_desktop_mode_edge_cases() {
+    let mut theme = resolve_theme_colors(
+        Some("miku_blueprint"),
+        ColorMode::Light,
+        EyeCareMode::Standard,
+        None,
+    );
+    theme.preset_id = "bad\x1b[31m\u{202E}preset".into();
+    theme.label_en = "Blue\u{3000}Print".into();
+    theme.label_zh = "初音\u{200B}蓝图".into();
+
+    let mut plan = plan_set_mode_dry_run(0, RgbMode::Static, theme.accent, 0, 1, None).unwrap();
+    plan.packets.clear();
+    plan.device_path = Some(PathBuf::from("/dev/hidraw\x1b[31m5\u{202E}"));
+    let plan_text = format_ene_plan_human(&plan);
+    assert!(plan_text.contains("Device: /dev/hidraw5") && !plan_text.contains("Packet #"));
+
+    let sync = ThemeSyncOutput { theme: theme.clone(), plans: Vec::new() };
+    assert!(format_theme_sync_human(&sync)
+        .contains("Theme Sync: preset=badpreset (Blue Print / 初音蓝图) mode=light"));
+
+    let lighting = DesktopLightingMode::Focus.lighting_preset(&theme);
+    let skipped = DesktopModeOutput {
+        desktop_mode: DesktopLightingMode::Focus,
+        lighting: lighting.clone(),
+        theme: theme.clone(),
+        applied: false,
+        skipped_reason: Some("no\x1b[33m\u{2066}\ndev".into()),
+        plan: plan.clone(),
+    };
+    assert!(format_desktop_mode_human(&skipped).contains("[skipped (no dev)]"));
+
+    // `applied = true` takes precedence even when `skipped_reason` is populated.
+    let applied_wins = DesktopModeOutput {
+        desktop_mode: DesktopLightingMode::Focus,
+        lighting,
+        theme,
+        applied: true,
+        skipped_reason: Some("ignored".into()),
+        plan,
+    };
+    let applied_text = format_desktop_mode_human(&applied_wins);
+    assert!(applied_text.contains("[applied]") && !applied_text.contains("ignored"));
+}
+
+#[test]
+fn format_mouse_and_self_test_edge_cases() {
+    let status = MouseStatus {
+        device_path: PathBuf::from("/dev/hidraw\x1b[31m2\u{202E}"),
+        model: "Razer DeathAdder V3 HyperSpeed".into(),
+        battery: BatteryStatus { raw_level: 0, percent: 0, charging: false },
+        dpi: DpiPair::uniform(400).unwrap(),
+        dpi_stages: DpiStages::new(1, vec![DpiPair::uniform(400).unwrap()]).unwrap(),
+        polling_rate_hz: 125,
+        idle_sleep_seconds: 60,
+        low_battery_threshold: LowBatteryThreshold::from_raw(0x0D),
+    };
+    let status_text = format_mouse_status_human(&status);
+    assert!(status_text.contains("(/dev/hidraw2)"));
+    assert!(status_text.contains("Battery:    0% (raw 0/255, discharging)"));
+
+    let req = cmd_set_dpi(RAZER_VARSTORE, DpiPair::uniform(800).unwrap()).unwrap();
+    let mut preview = req.preview("summary");
+    preview.args_hex = "01\x1b[31m\u{202E}02".into();
+    preview.report_hex = "aa\x00bb".into();
+    let write_out = MouseWriteOutput {
+        action: "dpi".into(),
+        dry_run: true,
+        device_path: None,
+        summary: "Set\u{200B}\nDPI\x1b[32m!".into(),
+        report: preview,
+    };
+    let write_text = format_mouse_write_human(&write_out);
+    assert!(write_text.contains("[DRY-RUN] Set DPI!"));
+    assert!(write_text.contains("Args:   0102") && write_text.contains("Wire90: aabb"));
+
+    let empty = SelfTestReport { passed: true, total: 0, checks: Vec::new() };
+    assert_eq!(
+        format_self_test_human(&empty),
+        "Self-test summary: 0/0 checks passed (0 bytes written to live hardware)"
+    );
+}
+
+#[test]
+fn execute_cli_dry_run_matrix_and_error_boundaries() {
+    let rgb_json = execute_cli(CliCommand::RgbSet {
+        color: RgbColor::new(0x00, 0xff, 0x7f), mode: RgbMode::Breath,
+        brightness: 0, channel: 7, led_count: 16, dry_run: true, json: true,
+    }).unwrap();
+    let rgb_val: serde_json::Value = serde_json::from_str(&rgb_json).unwrap();
+    assert_eq!((&rgb_val["dry_run"], &rgb_val["channel"], &rgb_val["led_count"]),
+        (&serde_json::json!(true), &serde_json::json!(7), &serde_json::json!(16)));
+
+    for (brightness, channel, led_count) in [(101, 0, 1), (50, 0, 0), (50, 0, 17)] {
+        assert!(execute_cli(CliCommand::RgbSet {
+            color: RgbColor::new(1, 2, 3), mode: RgbMode::Static,
+            brightness, channel, led_count, dry_run: true, json: false,
+        }).is_err());
+    }
+    // NOTE: HELP_TEXT advertises `--channel 0..7`, but `execute_rgb_set` / `plan_set_mode_dry_run`
+    // (`ene_argb/effects.rs`) do not validate `channel <= 7` — only CLI `parse` enforces it.
+    assert!(execute_cli(CliCommand::RgbSet {
+        color: RgbColor::new(1, 2, 3), mode: RgbMode::Static,
+        brightness: 50, channel: 8, led_count: 1, dry_run: true, json: false,
+    }).is_ok());
+
+    let single_json = execute_cli(CliCommand::RgbSyncTheme {
+        mode: RgbMode::Static, brightness: 100, preset: Some("miku_blueprint".into()),
+        include_secondary: false, dry_run: true, json: true,
+    }).unwrap();
+    assert_eq!(serde_json::from_str::<ThemeSyncOutput>(&single_json).unwrap().plans.len(), 1);
+
+    let dual_human = execute_cli(CliCommand::RgbSyncTheme {
+        mode: RgbMode::Breath, brightness: 50, preset: Some("miku_blueprint".into()),
+        include_secondary: true, dry_run: true, json: false,
+    }).unwrap();
+    assert!(dual_human.contains("channel=0") && dual_human.contains("channel=1"));
+
+    let mode_json = execute_cli(CliCommand::RgbModePreset {
+        desktop_mode: DesktopLightingMode::Eco, channel: 0, led_count: 1,
+        preset: Some("miku_blueprint".into()), dry_run: true, json: true,
+    }).unwrap();
+    let mode_out: DesktopModeOutput = serde_json::from_str(&mode_json).unwrap();
+    assert!(!mode_out.applied && mode_out.skipped_reason.as_deref() == Some("dry-run"));
+
+    let mode_human = execute_cli(CliCommand::RgbModePreset {
+        desktop_mode: DesktopLightingMode::Off, channel: 0, led_count: 1,
+        preset: Some("miku_blueprint".into()), dry_run: true, json: false,
+    }).unwrap();
+    assert!(mode_human.contains("[skipped (dry-run)]"));
+
+    let dpi_out: MouseWriteOutput = serde_json::from_str(&execute_cli(CliCommand::MouseDpi {
+        dpi: DpiPair::uniform(1600).unwrap(), dry_run: true, json: true,
+    }).unwrap()).unwrap();
+    assert!(dpi_out.action == "dpi" && dpi_out.dry_run);
+
+    let polling_human = execute_cli(CliCommand::MousePolling {
+        rate: PollingRate::Hz125, dry_run: true, json: false,
+    }).unwrap();
+    assert!(polling_human.contains("[DRY-RUN] Set Razer polling rate to 125 Hz"));
+    assert!(execute_cli(CliCommand::MouseSleep { seconds: 0, dry_run: true, json: false }).is_err());
+}

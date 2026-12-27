@@ -366,9 +366,18 @@ fn sanitize_status_and_ocr_text_strip_all_bidi_controls_and_collapse_unicode_ws(
     assert_eq!(sanitize_status_text("你好世界", 2), "你好");
     assert_eq!(sanitize_status_text("\u{202E}\u{2066}\x07\n ", 32), "");
 
-    // NOTE: `sanitize_status_text` strips CSI (`\x1b[...`) sequences but leaves non-CSI
-    // escape payload characters (e.g. OSC `\x1b]0;title\x07`) after dropping `\x1b`.
-    assert_eq!(sanitize_status_text("\x1b]0;title\x07ok", 64), "]0;titleok");
+    // Strip OSC (BEL / ST / C1 ST / unterminated), DCS/SOS/PM/APC, and non-CSI escape payloads.
+    assert_eq!(sanitize_status_text("\x1b]0;title\x07ok", 64), "ok");
+    assert_eq!(sanitize_status_text("\x1b]0;title\x1b\\ok", 64), "ok");
+    assert_eq!(sanitize_status_text("\x1b]0;title\u{009C}ok", 64), "ok");
+    assert_eq!(sanitize_status_text("\x1b]8;;https://evil.example\x1b\\click\x1b]8;;\x1b\\", 64), "click");
+    assert_eq!(sanitize_status_text("\x1b]0;unterminated", 64), "");
+    assert_eq!(sanitize_status_text("\x1b]0;t\x1b\x1b\\ok", 64), "ok");
+    assert_eq!(sanitize_status_text("\x1bP+q544e\x1b\\d\x1bXfoo\x1b\\s\x1b^bar\x1b\\p\x1b_Ga=T\x1b\\a", 64), "dspa");
+    assert_eq!(sanitize_status_text("\x1b(B\x1b)0\x1b#8\x1bc\x1b=\x1b7ok\x1b8", 64), "ok");
+    assert_eq!(sanitize_status_text("\x1b\x1b[31mhi", 64), "hi");
+    assert_eq!(sanitize_status_text("a\x1b\nb", 64), "a b");
+    assert_eq!(sanitize_status_text("\x1b ", 64), "");
 
     // OCR text strips all 17 Bidi + all C0/C1 controls EXCEPT '\n' and '\t', then trims.
     let controls_no_layout: String = all_c0_c1_controls()

@@ -545,9 +545,15 @@ fn sanitize_metrics_and_optical_motion_geometry_variants() {
     }
     .build_gtk4_css();
     assert!(reduced_css.contains("transition: none;"));
-    let (_, capture_section) = reduced_css
+    let (base_section, capture_section) = reduced_css
         .split_once("/* === niridesk-capture Spatial Glass v2 overlay & annotation toolbar === */")
         .expect("capture css section marker");
+    // Geometry radii must be clamped before `generate_shell_gtk4_css`, not just in capture CSS.
+    assert!(!base_section.contains("border-radius: 99px;"));
+    assert!(!base_section.contains("border-radius: 1px;"));
+    assert!(base_section.contains("border-radius: 20px;"));
+    assert!(base_section.contains("border-radius: 4px;"));
+    assert!(base_section.contains("border-radius: 10px;"));
     assert!(!capture_section.contains("border-left: "));
     assert!(capture_section.contains("border: 4px solid "));
     assert!(capture_section.contains("border-radius: 20px;"));

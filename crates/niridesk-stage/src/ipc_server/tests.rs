@@ -547,3 +547,67 @@ fn half_close_after_valid_request_delivers_response_before_pruning() {
     assert!(server.read_pending_requests().is_empty());
     assert!(server.client_fds().is_empty());
 }
+
+#[test]
+fn half_closed_stalled_writer_omits_pollin_and_keeps_pollout() {
+    let dir = TempDirGuard::new("half-close-poll");
+    let sock = dir.join("stage.sock");
+    let mut server = StageIpcServer::bind(sock.clone()).unwrap();
+
+    // Case 1: half-closed after Ping with empty write_buf omits fd from client_poll_fds entirely.
+    let mut pinger = UnixStream::connect(&sock).unwrap();
+    server.accept_pending();
+    pinger.write_all(b"{\"type\":\"ping\"}\n").unwrap();
+    pinger.shutdown(Shutdown::Write).unwrap();
+    let reqs = server.read_pending_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(server.client_fds().len(), 1);
+    assert!(
+        server.client_poll_fds().is_empty(),
+        "half-closed client with empty write_buf must not register POLLIN"
+    );
+    server.send_response(reqs[0].0, &StageResponse::Ok { message: None });
+    assert!(server.read_pending_requests().is_empty());
+    assert!(server.client_fds().is_empty());
+
+    // Case 2: half-closed subscriber with stalled non-empty write_buf keeps POLLOUT only.
+    let mut stalled = UnixStream::connect(&sock).unwrap();
+    server.accept_pending();
+    stalled.write_all(b"{\"type\":\"subscribe\"}\n").unwrap();
+    let sub_reqs = server.read_pending_requests();
+    assert_eq!(sub_reqs.len(), 1);
+    server.mark_subscriber(sub_reqs[0].0);
+
+    let big_event = StageEvent::WallpaperLoaded {
+        path: "x".repeat(16 * 1024),
+        width: 3840,
+        height: 2160,
+    };
+    let mut buffered = false;
+    for _ in 0..64 {
+        server.broadcast_event(&big_event);
+        if server.client_fds().iter().any(|&(_, wants_out)| wants_out) {
+            buffered = true;
+            break;
+        }
+    }
+    assert!(buffered, "expected kernel send buffer to fill and leave queued bytes");
+    let before = server.client_poll_fds();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].1, libc::POLLIN | libc::POLLOUT);
+
+    stalled.shutdown(Shutdown::Write).unwrap();
+    assert!(server.read_pending_requests().is_empty());
+    let after = server.client_poll_fds();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].1, libc::POLLOUT);
+
+    let mut pfd = libc::pollfd {
+        fd: after[0].0,
+        events: after[0].1,
+        revents: 0,
+    };
+    // SAFETY: `pfd.fd` is owned by `server` for the duration of this poll call.
+    let rc = unsafe { libc::poll(&mut pfd, 1, 20) };
+    assert_eq!(rc, 0, "stalled half-closed writer must sleep instead of spinning POLLIN");
+}

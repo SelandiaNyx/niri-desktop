@@ -7,6 +7,7 @@
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -149,9 +150,11 @@ pub fn detect_easyeffects_status_in(
     proc_root: &Path,
 ) -> EasyEffectsStatus {
     let binary_path = command_exists_in_path("easyeffects", path_var);
-    let flatpak_installed = flatpak_bin_dirs
-        .iter()
-        .any(|dir| dir.join("com.github.wwmm.easyeffects").is_file());
+    let flatpak_installed = flatpak_bin_dirs.iter().any(|dir| {
+        dir.join("com.github.wwmm.easyeffects")
+            .metadata()
+            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+    });
     let installed = binary_path.is_some() || flatpak_installed;
 
     let mut running = false;
@@ -260,7 +263,13 @@ fn extract_spa_bool(raw: &str, key: &str) -> Option<bool> {
 
 /// Parse an existing `52-niridesk-echo-cancel.conf` back into [`EchoCancelOptions`].
 pub fn parse_echo_cancel_conf(raw: &str) -> Option<EchoCancelOptions> {
-    if !raw.contains("libpipewire-module-echo-cancel") {
+    let has_module = raw.lines().any(|line| {
+        line.split('#')
+            .next()
+            .unwrap_or("")
+            .contains("libpipewire-module-echo-cancel")
+    });
+    if !has_module {
         return None;
     }
     let defaults = EchoCancelOptions::default();
@@ -290,8 +299,22 @@ pub fn write_echo_cancel_conf_in(
 ) -> Result<bool, AudioError> {
     let conf_path = xdg_config_dir.join(PIPEWIRE_ECHO_CANCEL_REL);
     if !enable {
-        if conf_path.is_file() {
-            fs::remove_file(&conf_path)?;
+        match fs::symlink_metadata(&conf_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(AudioError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing to remove symlinked echo-cancel drop-in",
+                )));
+            }
+            Ok(meta) if meta.is_file() => fs::remove_file(&conf_path)?,
+            Ok(_) => {
+                return Err(AudioError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing to remove non-regular echo-cancel drop-in",
+                )));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
         return Ok(false);
     }

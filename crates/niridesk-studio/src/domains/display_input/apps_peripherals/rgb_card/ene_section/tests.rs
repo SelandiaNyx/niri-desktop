@@ -31,9 +31,14 @@ const BIDI_ALL_17: [char; 17] = [
     '\u{2068}', '\u{2069}', '\u{FEFF}',
 ];
 
-const UNICODE_WHITESPACE_ALL: [char; 16] = [
-    ' ', '\t', '\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{00A0}', '\u{1680}',
-    '\u{2000}', '\u{2003}', '\u{2028}', '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+/// All 6 control Unicode `White_Space` code points (collapsed to `' '` before control filtering).
+const CONTROL_WS_6: [char; 6] = ['\t', '\n', '\u{000B}', '\u{000C}', '\r', '\u{0085}'];
+
+/// All 18 non-ASCII, non-control Unicode `White_Space` code points.
+const NON_CONTROL_UNICODE_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+    '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
 ];
 
 const ALL_ACCESS_STATES: [Option<AccessStatus>; 5] = [
@@ -227,11 +232,20 @@ fn sanitize_ene_display_text_handles_17_bidi_65_controls_unicode_ws_and_truncati
     assert_eq!(controls.len(), 65);
     assert_eq!(BIDI_ALL_17.len(), 17);
 
-    // Canonical 17 Bidi scalars are completely stripped.
+    // Canonical 17 Bidi scalars are completely stripped individually and together.
+    for ch in BIDI_ALL_17 {
+        assert_eq!(sanitize_ene_display_text(&format!("x{ch}y"), 64), "xy", "bidi {ch:?}");
+        assert_eq!(sanitize_ene_display_text(&ch.to_string(), 64), "", "bidi-only {ch:?}");
+    }
     let bidi_str: String = BIDI_ALL_17.iter().collect();
     assert_eq!(sanitize_ene_display_text(&bidi_str, 64), "");
 
-    // All 65 C0/DEL/C1 scalars: whitespace controls become separator ' '; others vanish.
+    // All 65 C0/DEL/C1 scalars individually: 6 whitespace controls become ' '; others vanish.
+    for ch in &controls {
+        let wrapped = format!("a{ch}b");
+        let expected = if CONTROL_WS_6.contains(ch) { "a b" } else { "ab" };
+        assert_eq!(sanitize_ene_display_text(&wrapped, 64), expected, "ctrl {ch:?}");
+    }
     let mut ctrl_payload = String::from("hidraw5");
     for ch in &controls {
         ctrl_payload.push(*ch);
@@ -239,9 +253,12 @@ fn sanitize_ene_display_text_handles_17_bidi_65_controls_unicode_ws_and_truncati
     ctrl_payload.push_str("ENE");
     assert_eq!(sanitize_ene_display_text(&ctrl_payload, 64), "hidraw5 ENE");
 
-    // All 16 Unicode whitespace scalars collapse into one ASCII space.
+    // All 18 non-control non-ASCII Unicode whitespace scalars individually and combined.
     let mut ws_payload = String::from("ENE");
-    for ws in UNICODE_WHITESPACE_ALL {
+    for ws in NON_CONTROL_UNICODE_WS_18 {
+        assert!(ws.is_whitespace() && !ws.is_control(), "expected non-control ws {ws:?}");
+        assert_eq!(sanitize_ene_display_text(&format!("a{ws}b"), 64), "a b", "ws {ws:?}");
+        assert_eq!(sanitize_ene_display_text(&ws.to_string(), 64), "", "ws-only {ws:?}");
         ws_payload.push(ws);
     }
     ws_payload.push_str("ARGB");
@@ -251,7 +268,7 @@ fn sanitize_ene_display_text_handles_17_bidi_65_controls_unicode_ws_and_truncati
     let raw = "  \u{202E}hidraw5\r\n\t\u{2066}ENE\u{0007}\u{200F}\u{061C}  ARGB\u{0085}\u{2069}  ";
     assert_eq!(sanitize_ene_display_text(raw, 64), "hidraw5 ENE ARGB");
 
-    // Truncation boundaries & scalar safety.
+    // Truncation boundaries, large caps, & scalar safety.
     assert_eq!(sanitize_ene_display_text("anything", 0), "");
     assert_eq!(sanitize_ene_display_text("abc", 1), "…");
     assert_eq!(sanitize_ene_display_text("a", 1), "a");
@@ -259,6 +276,25 @@ fn sanitize_ene_display_text_handles_17_bidi_65_controls_unicode_ws_and_truncati
     assert_eq!(sanitize_ene_display_text("Alpha   Beta", 7), "Alpha…");
     assert_eq!(sanitize_ene_display_text("你好世界测试", 4), "你好世…");
     assert_eq!(sanitize_ene_display_text("🎨🚀✨💡", 3), "🎨🚀…");
+    assert_eq!(sanitize_ene_display_text("ok", usize::MAX), "ok");
+    assert_eq!(sanitize_ene_display_text("ok", usize::MAX / 4 + 1), "ok");
+
+    for cap in [
+        ENE_HEX_MAX_CHARS,
+        ENE_BADGE_MAX_CHARS,
+        ENE_TOOLTIP_MAX_CHARS,
+        ENE_ERROR_MAX_CHARS,
+    ] {
+        let exact = "x".repeat(cap);
+        assert_eq!(sanitize_ene_display_text(&exact, cap), exact);
+        let over = "x".repeat(cap + 1);
+        let cut = sanitize_ene_display_text(&over, cap);
+        assert_eq!(cut.chars().count(), cap);
+        assert!(cut.ends_with('…'));
+        let space_edge = format!("{} tail", "x".repeat(cap - 1));
+        let space_cut = sanitize_ene_display_text(&space_edge, cap);
+        assert!(space_cut.ends_with('…') && !space_cut.ends_with(" …"));
+    }
 }
 
 #[test]
@@ -353,5 +389,155 @@ fn sanitized_rgb_errors_strip_hostile_payloads_cap_length_and_validate_locale() 
         let invisible_cli = format_sanitized_rgb_error(&RgbError::Cli(bidi_all.clone()), loc);
         assert!(!invisible_cli.is_empty());
         assert!(!invisible_cli.chars().any(is_bidi_or_invisible_format));
+    }
+}
+
+#[test]
+fn clamp_brightness_and_swatch_extents_cover_rounding_and_extreme_boundaries() {
+    let cases: &[(f64, u8, u8)] = &[
+        (-0.49, 50, 0),
+        (-0.5, 50, 0),
+        (-0.51, 50, 0),
+        (-1.0, 50, 0),
+        (-1e-320, 50, 0),
+        (0.5, 50, 1),
+        (1.5, 50, 2),
+        (2.5, 50, 3),
+        (99.4, 50, 99),
+        (99.5, 50, 100),
+        (100.4, 50, 100),
+        (100.5, 50, 100),
+        (f64::INFINITY, 200, 100),
+        (f64::INFINITY, u8::MAX, 100),
+        (f64::NEG_INFINITY, 0, 0),
+        (f64::NEG_INFINITY, 50, 50),
+        (f64::from_bits(0x7ff8_0000_0000_0001), 37, 37),
+    ];
+    for &(raw, fallback, expected) in cases {
+        assert_eq!(clamp_brightness_pct(raw, fallback), expected, "raw={raw:?} fb={fallback}");
+    }
+
+    assert_eq!(swatch_inner_extent(0), 2.0);
+    assert_eq!(swatch_inner_extent(4), 2.0);
+    assert_eq!(swatch_inner_extent(5), 3.0);
+    assert_eq!(swatch_border_extent(0), 2.0);
+    assert_eq!(swatch_border_extent(3), 2.0);
+    assert_eq!(swatch_border_extent(4), 3.0);
+    assert_eq!(swatch_inner_extent(i32::MIN), 2.0);
+    assert_eq!(swatch_border_extent(i32::MIN), 2.0);
+    assert_eq!(
+        swatch_border_extent(i32::MAX) - swatch_inner_extent(i32::MAX),
+        1.0
+    );
+}
+
+#[test]
+fn format_success_copy_handles_empty_hex_exact_limits_and_off_mode() {
+    // NOTE: empty/invisible-only hex strings are not replaced with a placeholder, leaving an
+    // empty slot (and a double space in English copy). Flagged here without editing prod code.
+    assert_eq!(
+        format_sync_success_copy("", RgbMode::Static, 80, UiLocale::EnUs),
+        "Synced NiriDesk theme accent  (Static, 80% brightness)."
+    );
+    assert_eq!(
+        format_sync_success_copy("\u{202E}\x07", RgbMode::Static, 80, UiLocale::ZhCn),
+        "已同步主题强调色 （静态常亮，亮度 80%）。"
+    );
+
+    let exact_hex = format!("#{}", "A".repeat(ENE_HEX_MAX_CHARS - 1));
+    let sync_exact = format_sync_success_copy(&exact_hex, RgbMode::Static, 50, UiLocale::EnUs);
+    assert!(sync_exact.contains(&exact_hex));
+    assert!(!sync_exact.contains('…'));
+
+    let over_hex = format!("#{}", "A".repeat(ENE_HEX_MAX_CHARS));
+    let apply_over = format_apply_success_copy(RgbMode::Breath, &over_hex, 50, UiLocale::EnUs);
+    assert!(apply_over.contains('…'));
+
+    // RgbMode::Off ignores hostile hex and out-of-range brightness completely.
+    for loc in UiLocale::ALL {
+        let off_hostile = format_apply_success_copy(
+            RgbMode::Off,
+            "\u{202E}#BAD\nHEX\x07",
+            u8::MAX,
+            loc,
+        );
+        let off_clean = format_apply_success_copy(RgbMode::Off, "#000000", 0, loc);
+        assert_eq!(off_hostile, off_clean);
+        assert_eq!(validate_single_language_copy(design_locale(loc), &off_hostile), Ok(()));
+    }
+}
+
+#[test]
+fn sanitized_rgb_errors_cover_all_remaining_variants_and_truncation() {
+    let hostile = "bad\u{202E}\r\n\t\x07\u{0085}\u{2066}err";
+    let io_err = || std::io::Error::other(hostile);
+    let json_err = serde_json::from_str::<u32>("{bad").unwrap_err();
+    let variants = [
+        RgbError::InvalidColor(hostile.into()),
+        RgbError::OutOfRange {
+            name: "brightness",
+            value: u64::MAX,
+            min: 0,
+            max: 100,
+        },
+        RgbError::InvalidDpiStages(hostile.into()),
+        RgbError::HidIo {
+            path: PathBuf::from(format!("/dev/{hostile}")),
+            source: io_err(),
+        },
+        RgbError::Ioctl {
+            op: "HIDIOCGFEATURE",
+            path: PathBuf::from(format!("/dev/{hostile}")),
+            source: io_err(),
+        },
+        RgbError::ShortTransfer {
+            expected: 64,
+            actual: 0,
+        },
+        RgbError::RazerCrcMismatch {
+            expected: 0xAA,
+            actual: 0x55,
+        },
+        RgbError::RazerCommandError {
+            class: 0x0F,
+            id: 0x02,
+            status: "failed",
+        },
+        RgbError::RazerMalformedResponse(hostile.into()),
+        RgbError::InvalidDescriptor(hostile.into()),
+        RgbError::Io(io_err()),
+        RgbError::Json(json_err),
+    ];
+
+    for loc in UiLocale::ALL {
+        for err in &variants {
+            let msg = format_sanitized_rgb_error(err, loc);
+            assert!(!msg.is_empty());
+            assert!(msg.chars().count() <= ENE_ERROR_MAX_CHARS);
+            assert!(!msg.contains('\r'));
+            assert!(!msg.contains('\n'));
+            assert!(!msg.contains('\x07'));
+            assert!(!msg.chars().any(is_bidi_or_invisible_format));
+        }
+
+        let long_msg = format_sanitized_rgb_error(
+            &RgbError::Cli("Z".repeat(ENE_ERROR_MAX_CHARS + 50)),
+            loc,
+        );
+        match loc {
+            UiLocale::ZhCn => {
+                // ZhCn uses a fixed generic message without echoing raw CLI text.
+                assert_eq!(
+                    validate_single_language_copy(design_locale(loc), &long_msg),
+                    Ok(())
+                );
+                assert!(long_msg.chars().count() < ENE_ERROR_MAX_CHARS);
+                assert!(!long_msg.contains('Z'));
+            }
+            UiLocale::EnUs => {
+                assert_eq!(long_msg.chars().count(), ENE_ERROR_MAX_CHARS);
+                assert!(long_msg.ends_with('…'));
+            }
+        }
     }
 }

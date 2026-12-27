@@ -224,15 +224,8 @@ fn sanitize_handles_all_65_c0_and_c1_controls() {
         let out = sanitize_display_text(&format!("DAC{ch}Out"), 32);
         assert_display_invariants(&out, 32);
         match ch {
-            '\r' | '\n' | '\t' => {
-                assert_eq!(out, "DAC Out", "separator control {ch:?}");
-            }
-            // NOTE: `routing_card::sanitize::sanitize_display_text` checks
-            // `(!c.is_control() && c.is_whitespace())`, so VT (U+000B), FF (U+000C), and NEL
-            // (U+0085) are stripped and fuse adjacent words instead of separating them like
-            // `niridesk_sys::text_sanitize::sanitize_single_line`.
-            '\u{000B}' | '\u{000C}' | '\u{0085}' => {
-                assert_eq!(out, "DACOut", "control-ws {ch:?}");
+            '\r' | '\n' | '\t' | '\u{000B}' | '\u{000C}' | '\u{0085}' => {
+                assert_eq!(out, "DAC Out", "whitespace control {ch:?}");
             }
             _ => {
                 assert_eq!(out, "DACOut", "control {ch:?}");

@@ -175,6 +175,13 @@ fn favorites_playlist_queue_and_roots_handle_dedup_bounds_and_unicode_ws() {
     assert!(st.toggle_playlist_item("/wp/a", "preview"));
     assert!(st.toggle_playlist_item("/wp/b", "scene"));
     assert!(st.toggle_playlist_item("/wp/c", "video"));
+    // Empty and Unicode whitespace-only keys are rejected without mutating the queue.
+    assert!(!st.toggle_playlist_item("", "preview"));
+    for ws in UNICODE_WS {
+        let s = ws.to_string();
+        assert!(!st.toggle_playlist_item(&s, "preview"), "ws U+{:04X}", ws as u32);
+    }
+    assert_eq!(st.playlist.items.len(), 3);
     assert!(st.is_in_playlist("/wp/b"));
     assert!(!st.move_playlist_item(1, 1));
     assert!(!st.move_playlist_item(0, 3));

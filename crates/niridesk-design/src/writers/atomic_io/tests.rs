@@ -216,15 +216,11 @@ fn atomic_write_text_handles_overwrite_utf8_special_names_errors_and_tmp_cleanup
         .collect();
     assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
 
-    // NOTE: `atomic_write_text` formats `.{stem}.tmp-{pid}-{seq}` without truncating `stem`,
-    // so a legal 250-byte filename (under Linux NAME_MAX=255) fails with ENAMETOOLONG.
-    let long_name = "a".repeat(250);
-    let long_path = sandbox.path().join(&long_name);
-    match atomic_write_text(&long_path, "x") {
-        Err(DesignWriteError::Io { source, .. }) => {
-            assert_eq!(source.raw_os_error(), Some(libc::ENAMETOOLONG));
-        }
-        other => panic!("expected ENAMETOOLONG for 250-byte stem, got {other:?}"),
+    // Legal 250-byte ASCII and multi-byte UTF-8 filenames (under Linux NAME_MAX=255) succeed.
+    for (name, body) in [("a".repeat(250), "x"), (format!("a{}", "中".repeat(83)), "u")] {
+        let long_path = sandbox.path().join(&name);
+        atomic_write_text(&long_path, body).expect("250-byte filename atomic write succeeds");
+        assert_eq!(read_existing_non_symlink(&long_path).unwrap().as_deref(), Some(body));
     }
 }
 
@@ -356,13 +352,12 @@ fn sanitize_ini_unquoted_and_comment_token_cover_bidi_controls_and_ws() {
             format!("k{ws}v"),
             "ini ws {ws:?}"
         );
-        // NOTE: `sanitize_comment_token` documents single-line safety, yet does not strip
-        // Unicode line/paragraph separators `U+2028` and `U+2029` (not `char::is_control()`).
-        assert_eq!(
-            sanitize_comment_token(&format!("k{ws}v")),
-            format!("k{ws}v"),
-            "comment ws {ws:?}"
-        );
+        let expected = if matches!(ws, '\u{2028}' | '\u{2029}') {
+            "kv".to_string()
+        } else {
+            format!("k{ws}v")
+        };
+        assert_eq!(sanitize_comment_token(&format!("k{ws}v")), expected, "comment ws {ws:?}");
     }
 }
 
@@ -584,12 +579,10 @@ fn resolve_strict_executable_and_sanitized_env_enforce_boundaries() {
         None
     );
 
-    // NOTE: `is_safe_abs_path` only forbids `Component::ParentDir`, so `/./` passes through.
     let curdir_exec = format!("{}/./helper-ok", bin_late.display());
-    assert_eq!(
-        commands::resolve_strict_executable(&curdir_exec, None),
-        Some(PathBuf::from(&curdir_exec))
-    );
+    assert_eq!(commands::resolve_strict_executable(&curdir_exec, None), None);
+    let curdir_path = OsString::from(format!("{}/.", bin_late.display()));
+    assert_eq!(commands::resolve_strict_executable("helper-ok", Some(&curdir_path)), None);
 
     for bad in [
         "",

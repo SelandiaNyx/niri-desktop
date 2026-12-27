@@ -62,7 +62,7 @@ pub(super) fn format_autoload_confirm_body(valid_name: &str, loc: UiLocale) -> S
     if loc.is_zh() {
         format!("将把内核模块“{safe_name}”添加到 {safe_path} 并备份原有文件。是否继续？")
     } else {
-        format!("Add module {safe_name} to {safe_path} via Polkit?")
+        format!("Add module {safe_name} to {safe_path} and back up any existing file via Polkit?")
     }
 }
 

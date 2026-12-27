@@ -342,3 +342,141 @@ fn sanitize_theme_err_token_preserves_valid_tokens_and_satisfies_invariants() {
         assert_eq!(sanitize_theme_err_token(&out), out, "not idempotent");
     }
 }
+
+#[test]
+fn sanitize_opacity_override_ulp_and_signaling_nan_boundaries() {
+    for snan in [f32::from_bits(0x7f80_0001), f32::from_bits(0xff80_0001)] {
+        assert_eq!(sanitize_opacity_override(Some(snan)), None, "snan={snan:?}");
+    }
+
+    let below_min_ulp = f32::from_bits(MIN_OPACITY_OVERRIDE.to_bits() - 1);
+    let above_max_ulp = f32::from_bits(MAX_OPACITY_OVERRIDE.to_bits() + 1);
+    assert_eq!(
+        sanitize_opacity_override(Some(below_min_ulp)),
+        Some(MIN_OPACITY_OVERRIDE)
+    );
+    assert_eq!(
+        sanitize_opacity_override(Some(above_max_ulp)),
+        Some(MAX_OPACITY_OVERRIDE)
+    );
+
+    let interior_min_ulp = f32::from_bits(MIN_OPACITY_OVERRIDE.to_bits() + 1);
+    let interior_max_ulp = f32::from_bits(MAX_OPACITY_OVERRIDE.to_bits() - 1);
+    assert_eq!(sanitize_opacity_override(Some(interior_min_ulp)), Some(interior_min_ulp));
+    assert_eq!(sanitize_opacity_override(Some(interior_max_ulp)), Some(interior_max_ulp));
+    assert_eq!(sanitize_opacity_override(Some(MIN_OPACITY_OVERRIDE - f32::EPSILON)), Some(MIN_OPACITY_OVERRIDE));
+    assert_eq!(sanitize_opacity_override(Some(MAX_OPACITY_OVERRIDE + f32::EPSILON)), Some(MAX_OPACITY_OVERRIDE));
+}
+
+#[test]
+fn sanitize_font_scale_ulp_signaling_nan_and_subnormal_fallbacks() {
+    let below_min_ulp = f32::from_bits(MIN_FONT_SCALE.to_bits() - 1);
+    let above_max_ulp = f32::from_bits(MAX_FONT_SCALE.to_bits() + 1);
+    assert_eq!(sanitize_font_scale(Some(below_min_ulp), 1.0), MIN_FONT_SCALE);
+    assert_eq!(sanitize_font_scale(Some(above_max_ulp), 1.0), MAX_FONT_SCALE);
+
+    let subnormal_pos = f32::from_bits(1);
+    let subnormal_neg = f32::from_bits(0x8000_0001);
+    for bad_opt in [
+        None,
+        Some(f32::from_bits(0x7f80_0001)),
+        Some(f32::from_bits(0xff80_0001)),
+    ] {
+        assert_eq!(sanitize_font_scale(bad_opt, f32::from_bits(0x7f80_0001)), 1.0);
+        assert_eq!(sanitize_font_scale(bad_opt, f32::from_bits(0xff80_0001)), 1.0);
+        for sub in [subnormal_pos, subnormal_neg, -0.0, 0.0] {
+            let out = sanitize_font_scale(bad_opt, sub);
+            assert_eq!(out, MIN_FONT_SCALE);
+            assert!(out.is_sign_positive());
+        }
+    }
+
+    for sample in [MIN_FONT_SCALE, 0.95, 1.0, 1.2, MAX_FONT_SCALE] {
+        let out = sanitize_font_scale(Some(sample), sample);
+        assert_eq!(sanitize_font_scale(Some(out), out), out);
+    }
+}
+
+#[test]
+fn sanitize_mono_size_ulp_and_signaling_nan_boundaries() {
+    let subnormal_neg = f64::from_bits(0x8000_0000_0000_0001);
+    for bad in [
+        f64::from_bits(0x7ff0_0000_0000_0001),
+        f64::from_bits(0xfff0_0000_0000_0001),
+        subnormal_neg,
+        -f64::MIN_POSITIVE,
+        f64::from_bits(6.0_f64.to_bits() - 1),
+        f64::from_bits(32.0_f64.to_bits() + 1),
+    ] {
+        assert_eq!(sanitize_mono_size(bad), None, "expected None for {bad:?}");
+    }
+
+    for valid in [
+        6.0_f64,
+        f64::from_bits(6.0_f64.to_bits() + 1),
+        f64::from_bits(32.0_f64.to_bits() - 1),
+        32.0_f64,
+    ] {
+        assert_eq!(sanitize_mono_size(valid), Some(valid as f32), "valid={valid:?}");
+    }
+
+    // Stepping 1 ULP farther from 11.5 stays outside the dead-zone; 1 ULP closer enters it.
+    let low_edge = 11.5_f64 - 0.05;
+    let high_edge = 11.5_f64 + 0.05;
+    let low_far = f64::from_bits(low_edge.to_bits() - 1);
+    let high_far = f64::from_bits(high_edge.to_bits() + 1);
+    assert_eq!(sanitize_mono_size(low_far), Some(low_far as f32));
+    assert_eq!(sanitize_mono_size(high_far), Some(high_far as f32));
+    assert_eq!(sanitize_mono_size(f64::from_bits(low_edge.to_bits() + 1)), None);
+    assert_eq!(sanitize_mono_size(f64::from_bits(high_edge.to_bits() - 1)), None);
+    // Stepping strictly inside `0.05` distance returns None.
+    assert_eq!(sanitize_mono_size(11.45000000000001), None);
+    assert_eq!(sanitize_mono_size(11.54999999999999), None);
+}
+
+#[test]
+fn sanitize_theme_err_token_unicode_ws_truncation_osc_and_purity() {
+    // NOTE: sanitize_theme_err_token strips ESC (\x1B) and BEL (\x07) as control chars,
+    // without parsing ANSI CSI/OSC sequences; printable payloads remain in output.
+    assert_eq!(sanitize_theme_err_token("\x1B]0;title\x07ok"), "]0;titleok");
+
+    // Non-control Unicode whitespace at the 63/64 truncation boundary must collapse & trim before '…'.
+    for ws in ALL_18_NON_CONTROL_UNICODE_WS {
+        let near_cap = format!("{}{ws}z", "a".repeat(63));
+        assert_eq!(
+            sanitize_theme_err_token(&near_cap),
+            format!("{}…", "a".repeat(63)),
+            "U+{:04X}",
+            ws as u32
+        );
+        let past_cap = format!("{}{ws}z", "b".repeat(64));
+        assert_eq!(
+            sanitize_theme_err_token(&past_cap),
+            format!("{}…", "b".repeat(63)),
+            "U+{:04X}",
+            ws as u32
+        );
+    }
+
+    // All 65 controls + 17 Bidi + 18 WS combined alone must reduce to empty string.
+    let mut all_noise: String = all_65_control_chars().into_iter().collect();
+    all_noise.extend(ALL_17_BIDI);
+    all_noise.extend(ALL_18_NON_CONTROL_UNICODE_WS);
+    assert_eq!(sanitize_theme_err_token(&all_noise), "");
+
+    // Overflow-sized adversarial payload stays bounded, clean, and idempotent.
+    let huge = format!("{all_noise}tok").repeat(1000);
+    let huge_out = sanitize_theme_err_token(&huge);
+    assert!(huge_out.chars().count() <= 64);
+    assert!(!huge_out.starts_with(' ') && !huge_out.ends_with(' '));
+    assert!(!huge_out.contains("  "));
+    assert!(!huge_out.ends_with(" …"));
+    for ch in huge_out.chars() {
+        assert!(!ch.is_control() && !is_bidi_or_invisible_format(ch));
+    }
+    assert_eq!(sanitize_theme_err_token(&huge_out), huge_out);
+
+    // Pure single-language tokens pass through untouched.
+    assert_eq!(sanitize_theme_err_token("主题预设错误"), "主题预设错误");
+    assert_eq!(sanitize_theme_err_token("unknown-preset"), "unknown-preset");
+}

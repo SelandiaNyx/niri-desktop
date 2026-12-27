@@ -646,4 +646,5 @@ fn initial_latency_capacity_uses_saturating_mul() {
     assert_eq!(initial_latency_capacity(1), 2048);
     assert_eq!(initial_latency_capacity(4), 8192);
     assert_eq!(initial_latency_capacity(u32::MAX), 2048usize.saturating_mul(u32::MAX as usize));
+    for (cap, exp) in [(0, 0), (16, 16), (1_048_576, 1_048_576), (1_048_577, 1_048_576), (usize::MAX, 1_048_576)] { assert_eq!(LatencyTracker::with_capacity(cap).capacity(), exp); }
 }

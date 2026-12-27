@@ -118,11 +118,19 @@ pub struct LatencyTracker {
     samples_us: Vec<u64>,
 }
 
+/// Hard cap on initial sample pre-allocation (8 MiB) so huge `rounds` cannot OOM-abort.
+const MAX_INITIAL_LATENCY_CAP: usize = 1_048_576;
+
 impl LatencyTracker {
     pub fn with_capacity(cap: usize) -> Self {
         Self {
-            samples_us: Vec::with_capacity(cap),
+            samples_us: Vec::with_capacity(cap.min(MAX_INITIAL_LATENCY_CAP)),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        self.samples_us.capacity()
     }
 
     pub fn record(&mut self, duration: Duration) {

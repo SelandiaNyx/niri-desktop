@@ -206,14 +206,16 @@ fn format_smart_fstab_summary_covers_edge_counts_and_locales() {
         assert!(contains_cjk(&zh));
         assert!(!has_control_or_bidi(&zh));
 
-        // NOTE: Minor EnUs grammar defect in `smart_fstab_card::format_smart_fstab_summary` —
-        // `drives == 1` emits `"1 Drives · ..."` instead of `"1 Drive · ..."`.
         let en = format_smart_fstab_summary(drives, entries, UiLocale::EnUs);
-        assert_eq!(en, format!("{drives} Drives · {entries} fstab"));
+        let expected_noun = if drives == 1 { "Drive" } else { "Drives" };
+        assert_eq!(en, format!("{drives} {expected_noun} · {entries} fstab"));
         assert_eq!(validate_single_language_copy(UiLocale::EnUs, &en), Ok(()));
         assert!(!contains_cjk(&en));
         assert!(!has_control_or_bidi(&en));
     }
+    assert_eq!(format_smart_fstab_summary(1, 3, UiLocale::EnUs), "1 Drive · 3 fstab");
+    assert_eq!(format_smart_fstab_summary(0, 3, UiLocale::EnUs), "0 Drives · 3 fstab");
+    assert_eq!(format_smart_fstab_summary(2, 3, UiLocale::EnUs), "2 Drives · 3 fstab");
 }
 
 #[test]

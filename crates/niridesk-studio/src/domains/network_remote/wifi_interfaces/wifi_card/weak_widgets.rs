@@ -23,17 +23,18 @@ use crate::runtime::StudioRuntime;
 const MAX_NM_DISPLAY_CHARS: usize = 64;
 const MAX_NM_ERROR_CHARS: usize = 200;
 
-/// Strip control and Unicode Bidi/invisible format chars, collapse whitespace runs (collapsing
-/// `\r`, `\n`, `\t`, and non-control whitespace before `is_control()`), and cap length for display
-/// without appending an ellipsis. Never use on raw identifiers passed back to NetworkManager D-Bus APIs.
+/// Strip control and Unicode Bidi/invisible format chars, collapse whitespace runs (checking
+/// `ch.is_whitespace()` before `ch.is_control()` so `\r`, `\n`, `\t`, VT, FF, and NEL also collapse
+/// to a single space), and cap length for display without appending an ellipsis. Never use on raw
+/// identifiers passed back to NetworkManager D-Bus APIs.
 fn sanitize_nm_text(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut prev_ws = true;
     let mut count = 0_usize;
     for ch in raw.chars() {
-        // Collapse CR/LF/TAB and non-control whitespace BEFORE checking is_control(), because Rust
-        // classifies '\r', '\n', and '\t' as control characters.
-        if matches!(ch, '\r' | '\n' | '\t') || (!ch.is_control() && ch.is_whitespace()) {
+        // Check is_whitespace() BEFORE is_control() because Rust classifies CR, LF, TAB, VT, FF,
+        // and NEL as control characters.
+        if ch.is_whitespace() {
             if !prev_ws && count < max_chars {
                 out.push(' ');
                 count += 1;

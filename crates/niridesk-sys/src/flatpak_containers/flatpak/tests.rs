@@ -297,40 +297,243 @@ fn flatpak_override_args_cover_all_twenty_permission_flag_mappings() {
 #[test]
 fn flatpak_launch_spec_rejects_non_executable_and_relative_systemd_run() {
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    let tmp = std::env::temp_dir().join(format!(
-        "niridesk-fp-exec-check-{}-{}",
-        std::process::id(),
-        crate::system_ops::current_unix_ms()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp);
-    assert!(std::fs::create_dir_all(&tmp).is_ok());
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    struct TempDir(std::path::PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "niridesk-fp-{tag}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            assert!(std::fs::create_dir_all(&path).is_ok());
+            Self(path)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
-    let non_exec = tmp.join("systemd-run");
+    let tmp_non_exec = TempDir::new("nonexec");
+    let non_exec = tmp_non_exec.0.join("systemd-run");
     assert!(std::fs::write(&non_exec, "#!/bin/sh\nexit 0\n").is_ok());
     if let Ok(meta) = std::fs::metadata(&non_exec) {
         let mut perms = meta.permissions();
         perms.set_mode(0o644);
         assert!(std::fs::set_permissions(&non_exec, perms).is_ok());
     }
+    let spec = build_flatpak_launch_spec("org.example.App", Some(tmp_non_exec.0.as_os_str()), true)
+        .expect("valid launch spec");
+    assert!(!spec.use_systemd_scope);
+    assert_eq!(spec.program, "flatpak");
 
-    let spec = build_flatpak_launch_spec("org.example.App", Some(tmp.as_os_str()), true);
-    assert!(spec.is_ok());
-    if let Ok(s) = spec {
-        assert!(!s.use_systemd_scope);
-        assert_eq!(s.program, "flatpak");
-    }
+    // Directory named `systemd-run` must not count as an executable binary.
+    let tmp_dir_bin = TempDir::new("dirbin");
+    assert!(std::fs::create_dir_all(tmp_dir_bin.0.join("systemd-run")).is_ok());
+    let dir_spec =
+        build_flatpak_launch_spec("org.example.App", Some(tmp_dir_bin.0.as_os_str()), true)
+            .expect("valid dir launch spec");
+    assert!(!dir_spec.use_systemd_scope);
+    assert_eq!(dir_spec.program, "flatpak");
 
+    // Relative PATH segment must be ignored.
     let rel_spec = build_flatpak_launch_spec(
         "org.example.App",
         Some(std::ffi::OsStr::new("relative/bin")),
         true,
+    )
+    .expect("valid rel launch spec");
+    assert!(!rel_spec.use_systemd_scope);
+    assert_eq!(rel_spec.program, "flatpak");
+
+    // Multi-segment PATH: non-exec first dir shadowed by executable second dir.
+    let tmp_exec = TempDir::new("exec");
+    let exec_bin = tmp_exec.0.join("systemd-run");
+    assert!(std::fs::write(&exec_bin, "#!/bin/sh\nexit 0\n").is_ok());
+    if let Ok(meta) = std::fs::metadata(&exec_bin) {
+        let mut perms = meta.permissions();
+        perms.set_mode(0o755);
+        assert!(std::fs::set_permissions(&exec_bin, perms).is_ok());
+    }
+    let joined = std::env::join_paths([&tmp_non_exec.0, &tmp_exec.0]).expect("join paths");
+    let scoped = build_flatpak_launch_spec("org.example.App", Some(joined.as_os_str()), true)
+        .expect("scoped launch spec");
+    assert!(scoped.use_systemd_scope);
+    assert_eq!(scoped.program, "systemd-run");
+    assert_eq!(
+        scoped.args,
+        vec![
+            "--user",
+            "--scope",
+            "--slice=app.slice",
+            "--quiet",
+            "--collect",
+            "--",
+            "flatpak",
+            "run",
+            "org.example.App",
+        ]
     );
-    assert!(rel_spec.is_ok());
-    if let Ok(s) = rel_spec {
-        assert!(!s.use_systemd_scope);
-        assert_eq!(s.program, "flatpak");
+
+    // Even with executable `systemd-run`, inactive user systemd falls back directly.
+    let inactive = build_flatpak_launch_spec("org.example.App", Some(joined.as_os_str()), false)
+        .expect("inactive systemd launch spec");
+    assert!(!inactive.use_systemd_scope);
+    assert_eq!(inactive.program, "flatpak");
+    assert_eq!(inactive.args, vec!["run", "org.example.App"]);
+}
+
+const BIDI_17: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+const UNICODE_WS_18: [char; 18] = [
+    '\u{0085}', '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}',
+    '\u{202F}', '\u{3000}',
+];
+
+fn all_c0_c1_controls_65() -> Vec<char> {
+    (0x00u8..=0x1Fu8)
+        .chain(0x7Fu8..=0x9Fu8)
+        .map(char::from)
+        .collect()
+}
+
+#[test]
+fn flatpak_metadata_strips_17_bidi_65_controls_and_handles_18_unicode_ws() {
+    let controls = all_c0_c1_controls_65();
+    assert_eq!(controls.len(), 65);
+
+    // Every 17 Bidi char is stripped from `app_id`, list `name`, and `raw_overrides`.
+    for ch in BIDI_17 {
+        let p = parse_flatpak_permissions(&format!("org.ex{ch}ample.App"), "", &format!("K=v{ch}w"));
+        assert!(!p.app_id.contains(ch), "bidi U+{:04X} leaked into app_id", ch as u32);
+        assert_eq!(p.app_id, "org.example.App");
+        assert!(!p.raw_overrides.contains(ch), "bidi U+{:04X} leaked into raw_overrides", ch as u32);
+        assert_eq!(p.raw_overrides, "K=vw");
+
+        let row = format!("org.example.App\tMy{ch}App\t1.0\tstable\tflathub\tuser\t1 MB\n");
+        let apps = parse_flatpak_list_output(&row);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].name, "MyApp");
+        assert!(build_flatpak_override_args(&format!("org.ex{ch}App.Id"), FlatpakPermission::Network, true).is_err());
+        assert!(build_flatpak_launch_spec(&format!("org.ex{ch}App.Id"), None, false).is_err());
     }
 
-    let _ = std::fs::remove_dir_all(&tmp);
+    // All 65 C0+C1 control chars: never leak verbatim into `app_id` or `name`.
+    for ch in controls {
+        let p = parse_flatpak_permissions(&format!("A{ch}B"), "", "");
+        assert!(!p.app_id.chars().any(char::is_control), "control U+{:04X} leaked", ch as u32);
+        // NOTE: In `flatpak_containers/common.rs`, `sanitize_single_line` invokes
+        // `sanitize_terminal_text` first, which drops VT (`\x0B`), FF (`\x0C`), and NEL (`\u{0085}`)
+        // before whitespace collapsing; only `\t`, `\n`, `\r` normalize to spaces while
+        // VT/FF/NEL fuse adjacent tokens (`"A\x0BB"` -> `"AB"`).
+        if matches!(ch, '\t' | '\n' | '\r') {
+            assert_eq!(p.app_id, "A B", "expected space for U+{:04X}", ch as u32);
+        } else if ch != '\x1b' {
+            assert_eq!(p.app_id, "AB", "expected strip for U+{:04X}", ch as u32);
+        }
+    }
+
+    // 18 non-control/NEL Unicode whitespace chars normalize to space in `sanitize_single_line`
+    // (except U+0085 NEL which is dropped by `sanitize_terminal_text` first, see NOTE above).
+    for ch in UNICODE_WS_18 {
+        let p = parse_flatpak_permissions(&format!("Foo{ch}Bar"), "", "");
+        if ch == '\u{0085}' {
+            assert_eq!(p.app_id, "FooBar");
+        } else {
+            assert_eq!(p.app_id, "Foo Bar", "ws U+{:04X} not normalized", ch as u32);
+        }
+    }
+}
+
+#[test]
+fn flatpak_list_exact_byte_boundary_column_counts_and_field_caps() {
+    // Exact 4 MiB byte boundary succeeds; 4 MiB + 1 byte returns empty Vec.
+    let single = "org.example.Boundary\tB\t1.0\tstable\tflathub\tuser\t1 MB\n";
+    let pad_len = 4 * 1024 * 1024 - single.len();
+    let exact = format!("{single}{}", " ".repeat(pad_len));
+    assert_eq!(exact.len(), 4 * 1024 * 1024);
+    assert_eq!(parse_flatpak_list_output(&exact).len(), 1);
+    let over = format!("{exact} ");
+    assert_eq!(over.len(), 4 * 1024 * 1024 + 1);
+    assert!(parse_flatpak_list_output(&over).is_empty());
+
+    // 5-col, 6-col, and 8-col (extra trailing col ignored) rows + per-field char caps (128 / 64).
+    let long_name = "n".repeat(160);
+    let long_ver = "v".repeat(90);
+    let rows = format!(
+        "org.example.Five\tfive\t1.0\tstable\tflathub\n\
+         org.example.Six\tsix\t2.0\tbeta\tflathub\tuser\n\
+         org.example.Eight\t{long_name}\t{long_ver}\t{long_ver}\t{long_ver}\tsystem\t{long_ver}\textra\n"
+    );
+    let apps = parse_flatpak_list_output(&rows);
+    assert_eq!(apps.len(), 3);
+    assert_eq!(apps[0].app_id, "org.example.Five");
+    assert_eq!(apps[0].scope, FlatpakScope::System);
+    assert_eq!(apps[0].size, "");
+    assert_eq!(apps[1].app_id, "org.example.Eight");
+    assert_eq!(apps[1].name.chars().count(), 128);
+    assert_eq!(apps[1].version.chars().count(), 64);
+    assert_eq!(apps[1].branch.chars().count(), 64);
+    assert_eq!(apps[1].origin.chars().count(), 64);
+    assert_eq!(apps[1].size.chars().count(), 64);
+    assert_eq!(apps[2].app_id, "org.example.Six");
+    assert_eq!(apps[2].scope, FlatpakScope::User);
+    assert_eq!(apps[2].size, "");
+}
+
+#[test]
+fn flatpak_permissions_ansi_variants_exact_64kib_and_section_boundaries() {
+    // Strip CSI, OSC (BEL & ST), DCS, APC, PM, SOS, and bare ESC sequences from `raw_overrides`.
+    let raw = concat!(
+        "[Context]\n",
+        "shared=network;\x1b[1;32m\x1b]0;title\x07\x1b]8;;https://ex\x1b\\\n",
+        "\x1bPdcs\x1b\\\x1b_apc\x1b\\\x1b^pm\x1b\\\x1bXsos\x1b\\\n",
+        "[Context] # trailing comment is not an exact header match\n",
+        "sockets=wayland;\n",
+        "[Environment]\n",
+        "sockets=x11;\n",
+    );
+    let p = parse_flatpak_permissions("org.example.Esc", "", raw);
+    assert!(p.network);
+    // NOTE: `apply_keyfile_text` checks `line.eq_ignore_ascii_case("[Context]")` after checking
+    // `line.starts_with('[') && line.ends_with(']')`, so `[Context] # comment` neither leaves
+    // nor enters `[Context]` — `sockets=wayland;` leaks into the previous `[Context]` section.
+    assert!(p.wayland);
+    assert!(!p.x11);
+    assert!(!p.raw_overrides.contains('\x1b'));
+    assert!(!p.raw_overrides.contains("title"));
+    assert!(!p.raw_overrides.contains("dcs"));
+    assert!(!p.raw_overrides.contains("apc"));
+    assert!(!p.raw_overrides.contains("pm"));
+    assert!(!p.raw_overrides.contains("sos"));
+
+    // Exact 64 KiB boundary keeps all bytes; 64 KiB + 1 truncates to 64 KiB.
+    let prefix = "[Environment]\nA=";
+    let exact_ovr = format!("{prefix}{}", "x".repeat(64 * 1024 - prefix.len()));
+    assert_eq!(exact_ovr.len(), 64 * 1024);
+    let p_exact = parse_flatpak_permissions("org.example.Kib", "", &exact_ovr);
+    assert_eq!(p_exact.raw_overrides.len(), 64 * 1024);
+    let p_over = parse_flatpak_permissions("org.example.Kib", "", &format!("{exact_ovr}y"));
+    assert_eq!(p_over.raw_overrides.len(), 64 * 1024);
+
+    // Override `app_id` length validation boundaries (255 ok, 256 err, empty, single segment, dot edge).
+    let id_255 = format!("a.{}", "b".repeat(253));
+    let id_256 = format!("a.{}", "b".repeat(254));
+    assert_eq!(id_255.len(), 255);
+    assert!(build_flatpak_override_args(&id_255, FlatpakPermission::Ipc, true).is_ok());
+    assert!(build_flatpak_override_args(&id_256, FlatpakPermission::Ipc, true).is_err());
+    for bad in ["", "single", "a.", ".b", "a..b", "a.b ", " a.b", "a.b/c"] {
+        assert!(build_flatpak_override_args(bad, FlatpakPermission::Ipc, true).is_err(), "accepted {bad:?}");
+        assert!(build_flatpak_launch_spec(bad, None, false).is_err(), "accepted {bad:?}");
+    }
 }

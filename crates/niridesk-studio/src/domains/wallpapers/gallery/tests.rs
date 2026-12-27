@@ -365,11 +365,11 @@ fn playlist_membership_handles_hostile_and_blank_keys() {
     assert!(!st.toggle_playlist_item(&hostile_key, "preview"));
     assert!(!st.is_in_playlist(&hostile_key));
 
-    // NOTE: `WallpaperStateFile::toggle_playlist_item` does not currently reject empty or
-    // whitespace-only `canonical_key` values (unlike `set_per_wallpaper_alignment`).
-    assert!(st.toggle_playlist_item("", "preview"));
-    assert!(st.is_in_playlist(""));
+    // `WallpaperStateFile::toggle_playlist_item` rejects empty and whitespace-only keys.
     assert!(!st.toggle_playlist_item("", "preview"));
+    assert!(!st.is_in_playlist(""));
+    assert!(!st.toggle_playlist_item("   \t\n", "preview"));
+    assert!(!st.is_in_playlist("   \t\n"));
 }
 
 #[test]

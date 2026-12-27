@@ -14,11 +14,11 @@ use std::path::Path;
 use gtk4::prelude::*;
 use niridesk_design::{Rgb, tr};
 use niridesk_ipc::{OsdPayload, UiLocale};
-use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
 use super::MicroOsdSurface;
+pub(super) use crate::surfaces::osd::stage_projection::sanitize_osd_title;
 use crate::surfaces::osd::stage_projection::{
-    VolumeOsdTone, classify_volume_osd_tone, format_desktop_mode_osd,
+    VolumeOsdTone, classify_volume_osd_tone, format_desktop_mode_osd, sanitize_optional_osd_title,
 };
 use crate::surfaces::{notification_bell_icon_name, perf_mode_icon_name, wallpaper_icon_name};
 
@@ -57,42 +57,6 @@ pub(super) fn resolve_desktop_mode_view_model(mode_key: &str, locale: UiLocale) 
     }
 }
 
-/// Sanitize an untrusted OSD title identically to `StageOsdState::sanitized()`:
-/// whitespace-first collapse, canonical 17-char Bidi/control strip, and 48-scalar hard cap.
-pub(super) fn sanitize_osd_title(raw: &str) -> String {
-    const MAX_OSD_TITLE_CHARS: usize = 48;
-    let mut out = String::with_capacity(raw.len().min(MAX_OSD_TITLE_CHARS * 4));
-    let mut prev_space = true;
-    let mut count = 0_usize;
-
-    for ch in raw.chars() {
-        if matches!(ch, '\r' | '\n' | '\t' | '\u{0085}')
-            || (!ch.is_control() && ch.is_whitespace())
-        {
-            if !prev_space && count < MAX_OSD_TITLE_CHARS {
-                out.push(' ');
-                count += 1;
-                prev_space = true;
-            }
-            continue;
-        }
-        if is_bidi_or_invisible_format(ch) || ch.is_control() {
-            continue;
-        }
-        if count >= MAX_OSD_TITLE_CHARS {
-            break;
-        }
-        out.push(ch);
-        count += 1;
-        prev_space = false;
-    }
-
-    while out.ends_with(' ') {
-        out.pop();
-    }
-    out
-}
-
 /// Project an [`OsdPayload`] into a GTK4 OSD view model matching `project_osd_payload_to_stage`.
 pub(super) fn resolve_payload_view_model(payload: &OsdPayload, loc: UiLocale) -> OsdViewModel {
     match payload {
@@ -119,11 +83,8 @@ pub(super) fn resolve_payload_view_model(payload: &OsdPayload, loc: UiLocale) ->
             };
             OsdViewModel {
                 visual: OsdVisual::StaticIcon(icon),
-                title: sanitize_osd_title(
-                    device_label
-                        .as_deref()
-                        .unwrap_or(tr(loc, "音频输出", "Audio Output")),
-                ),
+                title: sanitize_optional_osd_title(device_label.as_deref())
+                    .unwrap_or_else(|| tr(loc, "音频输出", "Audio Output").to_string()),
                 is_user_content: false,
                 progress: Some(progress),
                 value_label: if *muted {
@@ -151,18 +112,19 @@ pub(super) fn resolve_payload_view_model(payload: &OsdPayload, loc: UiLocale) ->
             }
             .to_string(),
             value_width_chars: -1,
-            tone: VolumeOsdTone::Normal,
+            tone: if *muted {
+                VolumeOsdTone::Muted
+            } else {
+                VolumeOsdTone::Normal
+            },
         },
         OsdPayload::Brightness {
             percent,
             output_name,
         } => OsdViewModel {
             visual: OsdVisual::StaticIcon("display-brightness-symbolic"),
-            title: sanitize_osd_title(
-                output_name
-                    .as_deref()
-                    .unwrap_or(tr(loc, "屏幕亮度", "Brightness")),
-            ),
+            title: sanitize_optional_osd_title(output_name.as_deref())
+                .unwrap_or_else(|| tr(loc, "屏幕亮度", "Brightness").to_string()),
             is_user_content: false,
             progress: Some((f64::from(*percent) / 100.0).clamp(0.0, 1.0)),
             value_label: format!("{percent}%"),
@@ -215,11 +177,12 @@ pub(super) fn resolve_payload_view_model(payload: &OsdPayload, loc: UiLocale) ->
             let disp_opt = Path::new(path)
                 .file_name()
                 .and_then(|s| s.to_str())
+                .map(sanitize_osd_title)
                 .filter(|s| !s.is_empty());
             // Mark dynamic wallpaper filename as user content so `zh_CN` static copy checks
             // stay strict while never exposing the full home directory path.
             let (title, is_user_content) = match disp_opt {
-                Some(fname) => (sanitize_osd_title(fname), true),
+                Some(fname) => (fname, true),
                 None => (tr(loc, "桌面壁纸", "Wallpaper").to_string(), false),
             };
             OsdViewModel {
@@ -279,7 +242,9 @@ pub(super) fn resolve_payload_view_model(payload: &OsdPayload, loc: UiLocale) ->
             // GTK fallback never renders an invalid fill bar or "NaN%" label.
             let (norm_progress, value_label, value_width_chars) = match progress {
                 Some(p) if p.is_finite() => {
-                    let c = f64::from(p.clamp(0.0, 1.0));
+                    let clamped = p.clamp(0.0, 1.0);
+                    // Normalize IEEE-754 `-0.0` so `format!("{:.0}%")` never emits `"-0%"`.
+                    let c = f64::from(if clamped == 0.0 { 0.0 } else { clamped });
                     (Some(c), format!("{:.0}%", c * 100.0), 5)
                 }
                 _ => (None, String::new(), -1),

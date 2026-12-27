@@ -341,3 +341,285 @@ fn scroll_dy_guard_and_display_name_validation_fail_closed() {
         );
     }
 }
+
+const BIDI_CONTROLS: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+const UNICODE_WS_NON_CTRL: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+fn c0_c1_controls() -> Vec<char> {
+    ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+        .collect()
+}
+
+fn spawn_raw_reply_server(sock_path: &Path, reply: Vec<u8>) -> std::thread::JoinHandle<()> {
+    let listener = UnixListener::bind(sock_path).unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(&stream);
+            let mut req = String::new();
+            let _ = reader.read_line(&mut req);
+            let _ = stream.write_all(&reply);
+            let _ = stream.flush();
+        }
+    })
+}
+
+#[test]
+fn safety_gate_short_circuits_and_rejects_malformed_auth_values_and_json() {
+    // Explicit "1" must short-circuit without invoking the nested-output probe closure.
+    let mut called = false;
+    assert!(is_probe_authorized_with(Some("1"), None, || {
+        called = true;
+        false
+    }));
+    assert!(!called);
+    assert!(is_probe_authorized_with(None, Some("1"), || {
+        called = true;
+        false
+    }));
+    assert!(!called);
+
+    // Non-exact strings (whitespace, Bidi, numeric != 1, truthy words) must fall through.
+    for non_exact in ["", "0", "2", "true", " 1", "1 ", "1\n", "1\u{200B}", "1\u{00A0}"] {
+        let mut fell_through = false;
+        assert!(!is_probe_authorized_with(
+            Some(non_exact),
+            Some(non_exact),
+            || {
+                fell_through = true;
+                false
+            }
+        ));
+        assert!(fell_through, "expected fallthrough for {non_exact:?}");
+    }
+
+    // Case-insensitive virtual output prefixes are accepted; malformed JSON & mixed outputs fail closed.
+    assert!(verify_nested_niri_outputs_json(
+        r#"{"Ok":{"Outputs":{"WINIT-0":{},"Headless-2":{}}}}"#
+    ));
+    for bad_json in [
+        "",
+        "not-json",
+        "null",
+        "[]",
+        r#"{"Ok":null}"#,
+        r#"{"Ok":{}}"#,
+        r#"{"Ok":{"Outputs":null}}"#,
+        r#"{"Ok":{"Outputs":[]}}"#,
+        r#"{"Ok":{"Outputs":{}}}"#,
+        r#"{"Ok":{"Outputs":{"headless-0":{},"eDP-1":{}}}}"#,
+        r#"{"Ok":{"Outputs":{"winit-0":{},"DP-2":{}}}}"#,
+        r#"{"Ok":{"Outputs":{"headless-0":{}}}} trailing"#,
+        r#"{"Ok":{"Outputs":{"DP-1\u202Ewinit":{}}}}"#,
+        r#"{"Ok":{"Outputs":{"\u200Bheadless-0":{}}}}"#,
+    ] {
+        assert!(
+            !verify_nested_niri_outputs_json(bad_json),
+            "expected rejection for malformed/physical JSON {bad_json:?}"
+        );
+    }
+
+    // NOTE: `verify_nested_niri_outputs_json` only checks `lower.starts_with("winit") ||
+    // lower.starts_with("headless")`, so a virtual-prefix key carrying trailing Bidi/control
+    // chars currently passes the JSON gate.
+    assert!(verify_nested_niri_outputs_json(
+        "{\"Ok\":{\"Outputs\":{\"winit-0\\u202EDP-1\":{}}}}"
+    ));
+}
+
+#[test]
+fn safety_gate_socket_size_cap_exact_boundary_invalid_utf8_and_candidates() {
+    let sock_dir = TempSockDir::new("bounds");
+    let cap = MAX_NIRI_OUTPUTS_RESPONSE_BYTES as usize;
+
+    // Regular file (not a socket) and missing path are unreachable.
+    let reg_file = sock_dir.join("not-a-socket.sock");
+    fs::write(&reg_file, b"plain").unwrap();
+    assert_eq!(
+        probe_niri_outputs_on_socket(&reg_file),
+        SocketProbeResult::Unreachable
+    );
+    assert_eq!(
+        probe_niri_outputs_on_socket(&sock_dir.join("absent.sock")),
+        SocketProbeResult::Unreachable
+    );
+
+    // Exact 64 KiB valid nested JSON response (including trailing newline) is accepted.
+    let prefix = br#"{"Ok":{"Outputs":{"headless-0":{}}}}"#;
+    let mut exact_ok = Vec::with_capacity(cap);
+    exact_ok.extend_from_slice(prefix);
+    exact_ok.resize(cap - 1, b' ');
+    exact_ok.push(b'\n');
+    let exact_sock = sock_dir.join("niri.exact.sock");
+    let exact_srv = spawn_raw_reply_server(&exact_sock, exact_ok);
+    assert_eq!(
+        probe_niri_outputs_on_socket(&exact_sock),
+        SocketProbeResult::NestedOnly
+    );
+    let _ = exact_srv.join();
+
+    // 64 KiB + 1 byte valid nested JSON response must fail closed.
+    let mut over_ok = Vec::with_capacity(cap + 1);
+    over_ok.extend_from_slice(prefix);
+    over_ok.resize(cap, b' ');
+    over_ok.push(b'\n');
+    let over_sock = sock_dir.join("niri.over.sock");
+    let over_srv = spawn_raw_reply_server(&over_sock, over_ok);
+    assert_eq!(
+        probe_niri_outputs_on_socket(&over_sock),
+        SocketProbeResult::HasPhysicalOrInvalid
+    );
+    let _ = over_srv.join();
+
+    // Invalid UTF-8 and empty-line responses fail closed without panicking.
+    let utf8_sock = sock_dir.join("niri.badutf8.sock");
+    let utf8_srv = spawn_raw_reply_server(&utf8_sock, vec![0xFF, 0xFE, 0x80, b'\n']);
+    assert_eq!(
+        probe_niri_outputs_on_socket(&utf8_sock),
+        SocketProbeResult::HasPhysicalOrInvalid
+    );
+    let _ = utf8_srv.join();
+
+    let empty_sock = sock_dir.join("niri.empty.sock");
+    let empty_srv = spawn_raw_reply_server(&empty_sock, b"\n".to_vec());
+    assert_eq!(
+        probe_niri_outputs_on_socket(&empty_sock),
+        SocketProbeResult::HasPhysicalOrInvalid
+    );
+    let _ = empty_srv.join();
+
+    // Silent server triggers read timeout and fails closed.
+    let hang_sock = sock_dir.join("niri.hang.sock");
+    let hang_listener = UnixListener::bind(&hang_sock).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let hang_srv = std::thread::spawn(move || {
+        if let Ok((_stream, _)) = hang_listener.accept() {
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+        }
+    });
+    assert_eq!(
+        probe_niri_outputs_on_socket(&hang_sock),
+        SocketProbeResult::HasPhysicalOrInvalid
+    );
+    let _ = tx.send(());
+    let _ = hang_srv.join();
+
+    // Candidate list edge cases: empty, all-unreachable, and short-circuit on first nested socket.
+    assert!(!check_socket_candidates(&[]));
+    assert!(!check_socket_candidates(std::slice::from_ref(&reg_file)));
+    let first_nested = sock_dir.join("niri.first.sock");
+    let first_srv = spawn_nested_reply_server(&first_nested);
+    let second_sock = sock_dir.join("niri.second.sock");
+    let second_listener = UnixListener::bind(&second_sock).unwrap();
+    second_listener.set_nonblocking(true).unwrap();
+    assert!(check_socket_candidates(&[reg_file, first_nested, second_sock]));
+    assert!(
+        matches!(second_listener.accept(), Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock),
+        "subsequent candidate must not be contacted after a verified nested socket"
+    );
+    let _ = first_srv.join();
+}
+
+#[test]
+fn unicode_controls_bidi_and_ws_never_panic_display_validation_or_keymap() {
+    let controls = c0_c1_controls();
+    assert_eq!(controls.len(), 65);
+    assert_eq!(BIDI_CONTROLS.len(), 17);
+    assert_eq!(UNICODE_WS_NON_CTRL.len(), 18);
+
+    for ch in controls
+        .iter()
+        .chain(BIDI_CONTROLS.iter())
+        .chain(UNICODE_WS_NON_CTRL.iter())
+    {
+        let display = format!("wayland-probe-{ch}x");
+        let _ = find_niri_sockets_for_wayland_display(&display);
+        assert_eq!(gdk_keyval_to_evdev(*ch as u32), EVDEV_KEY_A);
+    }
+
+    // NOTE: `find_niri_sockets_for_wayland_display("sub/wayland-1")` uses `Path::file_name()`
+    // rather than rejecting embedded `/` separators; verified not to panic for path-like input.
+    let _ = find_niri_sockets_for_wayland_display("sub/wayland-1");
+}
+
+#[test]
+fn keymap_covers_all_26_letters_uniquely_and_seals_fd_against_writes() {
+    let mut seen = std::collections::HashSet::new();
+    for lower in b'a'..=b'z' {
+        let upper = lower.to_ascii_uppercase();
+        let ev_lo = gdk_keyval_to_evdev(u32::from(lower));
+        let ev_hi = gdk_keyval_to_evdev(u32::from(upper));
+        assert_eq!(ev_lo, ev_hi, "case mismatch for ASCII letter {}", lower as char);
+        assert!(
+            seen.insert(ev_lo),
+            "duplicate evdev keycode {ev_lo} for letter {}",
+            lower as char
+        );
+    }
+    assert_eq!(seen.len(), 26);
+
+    // Bracket shift pairs & extreme keyval boundaries.
+    assert_eq!(gdk_keyval_to_evdev(b'{' as u32), EVDEV_KEY_LEFTBRACE);
+    assert_eq!(gdk_keyval_to_evdev(b'}' as u32), EVDEV_KEY_RIGHTBRACE);
+    assert_eq!(gdk_keyval_to_evdev(0), EVDEV_KEY_A);
+    assert_eq!(gdk_keyval_to_evdev(u32::MAX), EVDEV_KEY_A);
+
+    // Every exported keycode must have `evdev + 8` declared inside `MINIMAL_XKB_KEYMAP`.
+    for key in [
+        EVDEV_KEY_ESC,
+        EVDEV_KEY_ENTER,
+        EVDEV_KEY_TAB,
+        EVDEV_KEY_SPACE,
+        EVDEV_KEY_HOME,
+        EVDEV_KEY_PAGEUP,
+        EVDEV_KEY_PAGEDOWN,
+        EVDEV_KEY_END,
+        EVDEV_KEY_LEFTBRACE,
+        EVDEV_KEY_RIGHTBRACE,
+        EVDEV_KEY_A,
+    ] {
+        let xkb = key + 8;
+        assert!(
+            MINIMAL_XKB_KEYMAP.contains(&format!("= {xkb};")),
+            "MINIMAL_XKB_KEYMAP missing xkb keycode {xkb} (evdev {key})"
+        );
+    }
+
+    // Attempting to write to the sealed memfd must fail (F_SEAL_WRITE).
+    let (fd, _) = create_keymap_memfd().expect("create keymap memfd");
+    let mut file = fs::File::from(fd);
+    let err = file.write(b"mutated").expect_err("sealed memfd must reject writes");
+    assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+}
+
+#[test]
+fn scroll_dy_saturation_boundaries_and_monotonic_clock_ordering() {
+    assert_eq!(sanitize_scroll_dy(0.0), Some(0.0));
+    assert_eq!(sanitize_scroll_dy(-0.0), Some(-0.0));
+    assert_eq!(sanitize_scroll_dy(-f64::NAN), None);
+    assert_eq!(sanitize_scroll_dy(10_000.0), Some(10_000.0));
+    assert_eq!(sanitize_scroll_dy(-10_000.0), Some(-10_000.0));
+    assert_eq!(sanitize_scroll_dy(10_000.001), Some(10_000.0));
+    assert_eq!(sanitize_scroll_dy(-10_000.001), Some(-10_000.0));
+    assert_eq!(sanitize_scroll_dy(f64::MAX), Some(10_000.0));
+    assert_eq!(sanitize_scroll_dy(f64::MIN), Some(-10_000.0));
+    assert_eq!(sanitize_scroll_dy(f64::MIN_POSITIVE), Some(f64::MIN_POSITIVE));
+    assert_eq!(sanitize_scroll_dy(f64::EPSILON), Some(f64::EPSILON));
+
+    let mut prev = now_ms();
+    for _ in 0..32 {
+        let cur = now_ms();
+        assert!(cur.wrapping_sub(prev) < 10_000);
+        prev = cur;
+    }
+}

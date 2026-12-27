@@ -26,6 +26,13 @@ const ALL_17_BIDI: [char; 17] = [
     '\u{2068}', '\u{2069}', '\u{FEFF}',
 ];
 
+/// All 18 non-ASCII, non-control Unicode `White_Space` code points.
+const NON_CONTROL_UNICODE_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+    '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+];
+
 #[test]
 fn sanitize_display_text_strips_bidi_controls_and_collapses_whitespace_first() {
     let dirty = "  pre\u{202E}\n\tupgrade\r\n\x07\x1b\u{2066}check\u{2069}\u{061C}\u{200B}\u{FEFF}  ";
@@ -352,4 +359,170 @@ fn clipboard_limit_and_display_constants_satisfy_invariants() {
     assert!(clamped.ends_with('…'));
     assert!(!clamped.contains('\u{202E}'));
     assert!(!clamped.contains('\x07'));
+}
+
+#[test]
+fn sanitize_display_text_collapses_all_18_non_control_unicode_ws_and_handles_edge_caps() {
+    for ch in NON_CONTROL_UNICODE_WS_18 {
+        assert!(
+            ch.is_whitespace() && !ch.is_control(),
+            "expected non-control Unicode whitespace: {ch:?}"
+        );
+        let wrapped = format!("a{ch}b");
+        assert_eq!(sanitize_display_text(&wrapped, 16), "a b", "ws {ch:?}");
+        assert_eq!(sanitize_display_text(&ch.to_string(), 16), "", "ws-only {ch:?}");
+    }
+
+    let mut combined = String::from("left");
+    combined.extend(NON_CONTROL_UNICODE_WS_18);
+    combined.push_str("right");
+    assert_eq!(sanitize_display_text(&combined, 32), "left right");
+
+    // Near-MAX caps must never overflow capacity calculations or panic.
+    assert_eq!(sanitize_display_text("ok", usize::MAX / 4 + 1), "ok");
+    assert_eq!(sanitize_display_text("a", 1), "a");
+    assert_eq!(sanitize_display_text("🦀", 1), "🦀");
+    assert_eq!(sanitize_display_text("🦀a", 1), "…");
+    assert_eq!(sanitize_display_text("ab   cd", 5), "ab cd");
+    assert_eq!(sanitize_display_text("ab   cd", 4), "ab…");
+}
+
+#[test]
+fn sanitize_multiline_text_handles_18_non_control_ws_and_prev_cr_edges() {
+    for ch in NON_CONTROL_UNICODE_WS_18 {
+        let wrapped = format!("a{ch}b");
+        assert_eq!(
+            sanitize_multiline_text(&wrapped, 16),
+            wrapped,
+            "multiline keeps internal non-control ws {ch:?}"
+        );
+        assert_eq!(
+            sanitize_multiline_text(&format!("end{ch}"), 16),
+            "end",
+            "multiline trims trailing non-control ws {ch:?}"
+        );
+    }
+
+    // NOTE: `truncate_chars` only strips `[' ', '\n', '\t']` before appending '…', so truncating
+    // immediately after a non-ASCII Unicode whitespace like U+00A0 or U+3000 preserves it.
+    assert_eq!(sanitize_multiline_text("a\u{00A0}bc", 3), "a\u{00A0}…");
+    assert_eq!(sanitize_multiline_text("a\u{3000}bc", 3), "a\u{3000}…");
+
+    let cr_cases: [MultilineCase<'_>; 6] = [
+        ("\r", 16, ""),
+        ("a\r", 16, "a"),
+        ("a\r\n", 16, "a"),
+        ("\r\nb", 16, "\nb"),
+        ("a\r\t\nb", 16, "a\n\t\nb"),
+        ("a\r\x07\nb", 16, "a\n\nb"),
+    ];
+    for (raw, cap, expected) in cr_cases {
+        assert_eq!(sanitize_multiline_text(raw, cap), expected, "cr case {raw:?}");
+    }
+
+    // Large cap near usize::MAX/4 must not overflow `saturating_mul(4)`.
+    assert_eq!(sanitize_multiline_text("ok\nline2", usize::MAX / 4 + 1), "ok\nline2");
+}
+
+#[test]
+fn format_error_toast_handles_combined_hostile_invisible_payloads_and_exact_bounds() {
+    let mut hostile_only = String::new();
+    hostile_only.extend(ALL_17_BIDI);
+    hostile_only.extend(NON_CONTROL_UNICODE_WS_18);
+    hostile_only.extend(
+        ('\u{0000}'..='\u{001F}')
+            .chain(std::iter::once('\u{007F}'))
+            .chain('\u{0080}'..='\u{009F}'),
+    );
+
+    for loc in UiLocale::ALL {
+        let fallback = format_error_toast(&hostile_only, loc);
+        assert!(!fallback.is_empty());
+        assert_eq!(validate_single_language_copy(loc, &fallback), Ok(()));
+    }
+
+    let exact_minus_one = "e".repeat(ERROR_DISPLAY_MAX_CHARS - 1);
+    assert_eq!(format_error_toast(&exact_minus_one, UiLocale::EnUs), exact_minus_one);
+    let exact = "e".repeat(ERROR_DISPLAY_MAX_CHARS);
+    assert_eq!(format_error_toast(&exact, UiLocale::EnUs), exact);
+    let exact_plus_one = "e".repeat(ERROR_DISPLAY_MAX_CHARS + 1);
+    let cut = format_error_toast(&exact_plus_one, UiLocale::EnUs);
+    assert_eq!(cut.chars().count(), ERROR_DISPLAY_MAX_CHARS);
+    assert!(cut.ends_with('…'));
+}
+
+#[test]
+fn format_snapper_coredump_and_restore_cover_exact_length_and_grammar_notes() {
+    // Snapper config cap = 64.
+    let cfg_exact = "c".repeat(64);
+    assert_eq!(
+        format_snapper_tile(UiLocale::EnUs, &cfg_exact, 2),
+        format!("{cfg_exact} · 2 snapshots")
+    );
+    let cfg_over = "c".repeat(65);
+    let snapper_cut = format_snapper_tile(UiLocale::EnUs, &cfg_over, 2);
+    let cfg_part = snapper_cut.split(" · ").next().unwrap_or("");
+    assert_eq!(cfg_part.chars().count(), 64);
+    assert!(cfg_part.ends_with('…'));
+
+    let cfg_space = format!("{} x", "c".repeat(63));
+    let snapper_space = format_snapper_tile(UiLocale::EnUs, &cfg_space, 2);
+    assert!(snapper_space.starts_with(&format!("{}… · ", "c".repeat(63))));
+
+    let cjk_cfg_exact = "配".repeat(64);
+    assert_eq!(
+        format_snapper_tile(UiLocale::ZhCn, &cjk_cfg_exact, 5),
+        format!("{cjk_cfg_exact} · 5 个快照")
+    );
+
+    // NOTE: English formatters currently use plural nouns even when `count == 1`
+    // ("1 snapshots", "1 dumps", "1 changed files"). Flagged here without modifying prod code.
+    assert_eq!(
+        format_snapper_tile(UiLocale::EnUs, "root", 1),
+        "root · 1 snapshots"
+    );
+    assert_eq!(
+        format_diff_header(UiLocale::EnUs, 3, 1),
+        "Snapshot #3 diff: 1 changed files (showing up to 30)"
+    );
+
+    // NOTE: `format_coredump_tile` leaves a trailing " · " when `size_label` is empty or
+    // invisible-only (unlike `format_snapper_tile`, which omits the separator when cfg is empty).
+    assert_eq!(format_coredump_tile(UiLocale::ZhCn, 7, ""), "7 个 · ");
+    assert_eq!(
+        format_coredump_tile(UiLocale::EnUs, 7, "\u{202E}\x07"),
+        "7 dumps · "
+    );
+
+    // Coredump size cap = 32.
+    let size_exact = "s".repeat(32);
+    assert_eq!(
+        format_coredump_tile(UiLocale::EnUs, 4, &size_exact),
+        format!("4 dumps · {size_exact}")
+    );
+    let size_space = format!("{} B", "9".repeat(31));
+    let cd_space = format_coredump_tile(UiLocale::EnUs, 4, &size_space);
+    assert!(cd_space.ends_with(&format!("{}…", "9".repeat(31))));
+
+    // Restore confirm body path cap = LABEL_DISPLAY_MAX_CHARS.
+    let path_space = format!("/{} x", "p".repeat(LABEL_DISPLAY_MAX_CHARS - 2));
+    let restore_space = format_restore_confirm_body(UiLocale::EnUs, 1, &path_space);
+    assert!(restore_space.contains(&format!("/{}…", "p".repeat(LABEL_DISPLAY_MAX_CHARS - 2))));
+    assert!(!restore_space.contains(" …"));
+
+    let path_over = format!("/{}", "p".repeat(LABEL_DISPLAY_MAX_CHARS));
+    let restore_over = format_restore_confirm_body(UiLocale::EnUs, 0, &path_over);
+    assert!(restore_over.contains('…'));
+    assert!(restore_over.contains("#0"));
+
+    // Clipboard exact boundary (-1 / exact / +1).
+    let cb_minus = "f".repeat(COREDUMP_CLIPBOARD_MAX_CHARS - 1);
+    assert_eq!(
+        sanitize_multiline_text(&cb_minus, COREDUMP_CLIPBOARD_MAX_CHARS).len(),
+        COREDUMP_CLIPBOARD_MAX_CHARS - 1
+    );
+    let cb_plus = "f".repeat(COREDUMP_CLIPBOARD_MAX_CHARS + 1);
+    let cb_cut = sanitize_multiline_text(&cb_plus, COREDUMP_CLIPBOARD_MAX_CHARS);
+    assert_eq!(cb_cut.chars().count(), COREDUMP_CLIPBOARD_MAX_CHARS);
+    assert!(cb_cut.ends_with('…'));
 }

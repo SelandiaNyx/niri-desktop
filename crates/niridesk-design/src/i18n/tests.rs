@@ -227,6 +227,25 @@ fn validator_accepts_resource_io_units_and_socket_nouns() {
 }
 
 #[test]
+fn validator_accepts_socks4_and_socks5_proxy_nouns() {
+    for copy in [
+        "SOCKS4 与 SOCKS5 代理配置",
+        "支持 SOCKS4 协议转发",
+        "支持 SOCKS5 协议转发",
+    ] {
+        assert_eq!(
+            validate_single_language_copy(UiLocale::ZhCn, copy),
+            Ok(()),
+            "expected ZhCn validator to accept proxy noun copy: {copy:?}"
+        );
+    }
+    assert_eq!(
+        validate_single_language_copy(UiLocale::EnUs, "SOCKS4 and SOCKS5 proxy"),
+        Ok(())
+    );
+}
+
+#[test]
 fn validator_accepts_all_in_one_aur_ime_and_terminal_proper_nouns() {
     let valid_zh = [
         "一键安装 paru-bin 或 yay-bin（自动检测 base-devel 与 git，免手动 makepkg）",

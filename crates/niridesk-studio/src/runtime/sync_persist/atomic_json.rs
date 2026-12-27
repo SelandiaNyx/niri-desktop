@@ -17,9 +17,12 @@ static JSON_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Serialize `val` as pretty JSON and atomically replace `path` without following symlinks.
 pub fn write_json_atomic<T: serde::Serialize>(path: &Path, val: &T) -> std::io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory")
-    })?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory")
+        })?;
     fs::create_dir_all(parent)?;
     // Refuse replacing a symlink target directly in state directories so redirects can't
     // trick atomic writes into overwriting unrelated files.

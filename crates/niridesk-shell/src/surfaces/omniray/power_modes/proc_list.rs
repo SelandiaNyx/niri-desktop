@@ -39,6 +39,8 @@ pub(crate) struct UserProcessEntry {
 
 /// Strip Unicode Bidi override/isolate format characters and ASCII/C1 control characters
 /// from untrusted `/proc` process metadata so spoofing/wrapping cannot corrupt UI rows.
+/// Collapses whitespace (`is_whitespace()`) before `is_control()` so `\n`, `\r`, `\t`, `\x0B`,
+/// `\x0C`, `\u{0085}`, and all 18 non-ASCII Unicode whitespace chars separate tokens cleanly.
 pub(super) fn sanitize_proc_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut pending_space = false;
@@ -46,7 +48,8 @@ pub(super) fn sanitize_proc_text(raw: &str) -> String {
         if is_bidi_format_char(ch) {
             continue;
         }
-        if matches!(ch, '\n' | '\r' | '\t' | ' ') {
+        // Check whitespace BEFORE is_control() so CR/LF/TAB/VT/FF/NEL and Unicode WS separate tokens.
+        if ch.is_whitespace() {
             if !out.is_empty() {
                 pending_space = true;
             }

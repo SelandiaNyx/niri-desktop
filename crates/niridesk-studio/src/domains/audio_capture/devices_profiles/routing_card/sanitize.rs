@@ -5,9 +5,10 @@
 //!   [`sanitize_display_text`], and [`format_device_display_name`].
 //! - **Does NOT own**: GTK widgets, async audio IPC, or raw PipeWire/Pulse sink/source identifiers
 //!   (`sink.name` / `src.name` remain untouched so routing commands always target the exact node).
-//! - **Safety**: Pure, zero `unsafe`, zero panicking paths. Collapses `\r`, `\n`, `\t`, and
-//!   non-control whitespace into a single ASCII space **before** checking `is_control()` so line
-//!   breaks and tabs remain word separators while Bidi spoofing marks and C0/C1 controls vanish.
+//! - **Safety**: Pure, zero `unsafe`, zero panicking paths. Collapses all Unicode whitespace
+//!   (`char::is_whitespace()`, including `\r`, `\n`, `\t`, VT, FF, and NEL) into a single ASCII
+//!   space **before** checking `is_control()` so whitespace controls remain word separators while
+//!   Bidi spoofing marks and remaining C0/C1 controls vanish.
 
 use niridesk_ipc::UiLocale;
 
@@ -48,8 +49,8 @@ pub(super) fn clamp_level_percent(raw: f64, max_percent: u16) -> u16 {
 
 /// Sanitize untrusted PipeWire/BlueZ/USB display text for single-line GTK labels and tooltips.
 ///
-/// - Collapses `\r`, `\n`, `\t`, and non-control whitespace runs to a single ASCII space
-///   **before** checking `is_control()`.
+/// - Collapses all Unicode whitespace runs (`char::is_whitespace()`, including `\r`, `\n`, `\t`,
+///   VT, FF, and NEL) to a single ASCII space **before** checking `is_control()`.
 /// - Strips Unicode Bidi/invisible format controls (`U+061C`, `U+200B..=U+200F`,
 ///   `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`) and remaining C0/C1 control
 ///   characters.
@@ -66,7 +67,7 @@ pub(super) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
     let mut truncated = false;
 
     for c in raw.chars() {
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
+        if c.is_whitespace() {
             prev_space = true;
             continue;
         }

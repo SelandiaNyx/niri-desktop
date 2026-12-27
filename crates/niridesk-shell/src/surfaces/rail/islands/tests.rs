@@ -250,22 +250,22 @@ fn compute_max_visible_app_groups_saturates_i32_extremes() {
         1
     );
 
-    // Huge negative subtractions must saturate high and clamp to 12 instead of panicking/wrapping.
+    // Negative inset/nav/gap clamp to 0 instead of inflating budget beyond half_span.
     assert_eq!(
         compute_max_visible_app_groups(i32::MAX, i32::MIN, i32::MIN, i32::MIN, i32::MIN, 30),
         12
     );
     assert_eq!(
         compute_max_visible_app_groups(600, i32::MIN, 0, 0, 56, 30),
-        12
+        7
     );
     assert_eq!(
         compute_max_visible_app_groups(600, 0, i32::MIN, 0, 56, 30),
-        12
+        7
     );
     assert_eq!(
         compute_max_visible_app_groups(600, 0, 0, i32::MIN, 56, 30),
-        12
+        7
     );
 
     // Extreme cell_step_px values must stay safe alongside extreme available budgets.
@@ -396,19 +396,16 @@ fn compute_max_visible_app_groups_odd_truncation_and_step_transition() {
 
 #[test]
 fn compute_max_visible_app_groups_saturation_order_and_negative_offsets() {
-    // Left-to-right saturating_sub is non-associative:
-    // (300 - i32::MAX) = -2_147_483_347 (no saturation); (- i32::MIN) = 301;
-    // (301 - 42 - 16 - 12) / 30 = 231 / 30 = 7.
+    // Negative inset_px, nav_extent_px, and island_gap_px clamp to 0 before subtraction.
     assert_eq!(
         compute_max_visible_app_groups(600, i32::MAX, i32::MIN, 0, 56, 30),
-        7
+        1
     );
-    // (300 - i32::MIN) saturates to i32::MAX, then (- i32::MAX) returns to 0 -> 1.
     assert_eq!(
         compute_max_visible_app_groups(600, i32::MIN, i32::MAX, 0, 56, 30),
         1
     );
-    // available == i32::MAX with extreme step boundaries around i32::MAX.
+    // span=i32::MAX -> half_span=1_073_741_823, inset clamped to 0 -> available=1_073_741_765.
     assert_eq!(
         compute_max_visible_app_groups(i32::MAX, i32::MIN, 0, 0, 56, i32::MAX),
         1
@@ -423,24 +420,21 @@ fn compute_max_visible_app_groups_saturation_order_and_negative_offsets() {
     );
     assert_eq!(
         compute_max_visible_app_groups(i32::MAX, i32::MIN, 0, 0, 56, i32::MAX / 12),
-        11
+        5
     );
 
-    // NOTE: Negative inset_px, nav_extent_px, and island_gap_px are NOT clamped to >= 0
-    // (unlike monitor_span_px, center_extent_px, and cell_step_px), so negative offsets
-    // inflate `available` budget beyond half_span.
     assert_eq!(compute_max_visible_app_groups(600, 0, 0, 0, 56, 30), 7);
-    assert_eq!(compute_max_visible_app_groups(600, -90, 0, 0, 56, 30), 10);
-    assert_eq!(compute_max_visible_app_groups(600, 0, -90, 0, 56, 30), 10);
-    assert_eq!(compute_max_visible_app_groups(600, 0, 0, -90, 56, 30), 10);
+    assert_eq!(compute_max_visible_app_groups(600, -90, 0, 0, 56, 30), 7);
+    assert_eq!(compute_max_visible_app_groups(600, 0, -90, 0, 56, 30), 7);
+    assert_eq!(compute_max_visible_app_groups(600, 0, 0, -90, 56, 30), 7);
 }
 
 #[test]
 fn compute_max_visible_app_groups_grid_matches_reference_bounds() {
     let spans = [i32::MIN, -1, 0, 599, 600, 601, 720, 1080, 1440, 1920, 2560, 3840, 7680];
-    let insets = [0, 4, 8, 16, 48];
-    let navs = [0, 120, 180, 320];
-    let gaps = [0, 8, 16];
+    let insets = [-24, 0, 4, 8, 16, 48];
+    let navs = [-24, 0, 120, 180, 320];
+    let gaps = [-16, 0, 8, 16];
     let centers = [0, 55, 56, 57, 96, 200];
     let steps = [0, 29, 30, 36, 48, 64];
 
@@ -454,9 +448,9 @@ fn compute_max_visible_app_groups_grid_matches_reference_bounds() {
                                 span, inset, nav, gap, center, step,
                             );
                             let avail = (span.max(600) / 2)
-                                .saturating_sub(inset)
-                                .saturating_sub(nav)
-                                .saturating_sub(gap)
+                                .saturating_sub(inset.max(0))
+                                .saturating_sub(nav.max(0))
+                                .saturating_sub(gap.max(0))
                                 .saturating_sub((center.max(56) / 2) + 14)
                                 .saturating_sub(16);
                             let eff_step = step.max(30);

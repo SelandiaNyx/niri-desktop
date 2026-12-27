@@ -133,6 +133,11 @@ pub(super) fn spawn_notification_relay(
                     });
                 }
                 DbusNotificationCommand::Close { id, reply_tx } => {
+                    // Drop commands whose D-Bus caller already timed out before relay dequeue so
+                    // timed-out requests never close active notifications unexpectedly.
+                    if reply_tx.is_closed() {
+                        continue;
+                    }
                     let existed = tracker.close(id);
                     let _ = reply_tx.send(existed);
                     if existed {

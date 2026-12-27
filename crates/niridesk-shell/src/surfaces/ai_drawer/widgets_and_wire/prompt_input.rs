@@ -27,7 +27,7 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::AiCancelHandle;
-use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
+use niridesk_sys::text_sanitize::sanitize_multiline;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::super::context_chips::{AiContextChips, LastUserPrompt};
@@ -95,19 +95,19 @@ pub(in super::super) struct PromptWireCtx<'a> {
     pub ui_tx: &'a UnboundedSender<UiEvent>,
 }
 
-/// Resolve the prompt sent to the backend, substituting localized diagnostic instructions (or an
-/// empty string when no diagnostic chip is active) if `raw` contains only whitespace, control
-/// characters, or the canonical 17 Bidi/invisible format characters.
+/// Resolve the prompt sent to the backend, stripping Bidi/invisible format characters and
+/// non-`\n`/`\t` controls (while normalizing `\r\n`/`\r` to `\n`) before checking visibility and
+/// trimming, and substituting localized diagnostic instructions (or an empty string when no
+/// diagnostic chip is active) if nothing visible remains.
 pub(super) fn resolve_effective_prompt(
     raw: &str,
     attach_sys_diag: bool,
     attach_hw_diag: bool,
     loc: UiLocale,
 ) -> String {
-    let is_effectively_empty = raw
-        .chars()
-        .all(|c| c.is_whitespace() || c.is_control() || is_bidi_or_invisible_format(c));
-    if is_effectively_empty {
+    let cleaned = sanitize_multiline(raw, usize::MAX);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
         if attach_hw_diag {
             tr(
                 loc,
@@ -126,7 +126,7 @@ pub(super) fn resolve_effective_prompt(
             String::new()
         }
     } else {
-        raw.trim().to_string()
+        trimmed.to_string()
     }
 }
 

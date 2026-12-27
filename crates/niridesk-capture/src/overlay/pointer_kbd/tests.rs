@@ -407,3 +407,22 @@ fn keyboard_undo_redo_delete_and_redaction_cache_stay_in_sync() -> Result<(), Ca
     assert!(st.cached_redacted_surface.is_none());
     Ok(())
 }
+
+#[test]
+fn sanitize_stroke_width_guards_non_finite_and_clamps_bounds() {
+    let f = super::pointer_drag::sanitize_stroke_width;
+    for bad in [f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(f(bad), 4.0);
+    }
+    assert_eq!(f(-10.0), 0.5);
+    assert_eq!(f(0.0), 0.5);
+    assert_eq!(f(0.49), 0.5);
+    assert_eq!(f(0.5), 0.5);
+    assert_eq!(f(64.0), 64.0);
+    assert_eq!(f(64.1), 64.0);
+    assert_eq!(f(f64::MAX), 64.0);
+    assert_eq!(f(f64::MIN), 0.5);
+    for preset in STROKE_WIDTH_PRESETS {
+        assert_eq!(f(preset), preset);
+    }
+}

@@ -107,11 +107,12 @@ impl ActiveThemeConfig {
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(MIN_CHROMA_SCALE as f32, MAX_CHROMA_SCALE as f32));
 
-        let ui_font_ov = (!app_file.font.trim().is_empty() && app_file.font != "Noto Sans CJK SC")
-            .then(|| app_file.font.trim().to_string());
-        let mono_font_ov = (!app_file.mono_font.trim().is_empty()
-            && app_file.mono_font != "JetBrainsMono Nerd Font")
-            .then(|| app_file.mono_font.trim().to_string());
+        let ui_font = app_file.font.trim();
+        let ui_font_ov =
+            (!ui_font.is_empty() && ui_font != "Noto Sans CJK SC").then(|| ui_font.to_string());
+        let mono_font = app_file.mono_font.trim();
+        let mono_font_ov = (!mono_font.is_empty() && mono_font != "JetBrainsMono Nerd Font")
+            .then(|| mono_font.to_string());
         let mono_sz_ov = ((app_file.mono_size - 11.5).abs() > 0.05
             && app_file.mono_size.is_finite()
             && (6.0..=48.0).contains(&app_file.mono_size))

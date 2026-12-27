@@ -143,7 +143,10 @@ pub(in crate::domains::storage_services) fn build_smart_fstab_card(
 pub(super) fn format_smart_fstab_summary(drives: usize, fstab_entries: usize, locale: UiLocale) -> String {
     match locale {
         UiLocale::ZhCn => format!("{drives} 块硬盘 · {fstab_entries} 项挂载"),
-        UiLocale::EnUs => format!("{drives} Drives · {fstab_entries} fstab"),
+        UiLocale::EnUs => {
+            let drive_noun = if drives == 1 { "Drive" } else { "Drives" };
+            format!("{drives} {drive_noun} · {fstab_entries} fstab")
+        }
     }
 }
 

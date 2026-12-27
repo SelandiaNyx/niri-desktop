@@ -343,3 +343,284 @@ fn format_replacement_reason_and_confirm_copy_sanitize_without_mutating_inputs()
     assert_eq!(raw_old, "\u{202E}old\r\npkg\x07");
     assert_eq!(raw_new, "\u{2066}new\tpkg\u{FEFF}");
 }
+
+#[test]
+fn sanitize_migration_display_text_handles_all_17_bidi_65_controls_and_18_unicode_ws() {
+    const ALL_17_BIDI: [char; 17] = [
+        '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+        '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}', '\u{FEFF}',
+    ];
+    const ALL_18_NON_CONTROL_WS: [char; 18] = [
+        '\u{0020}', '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}',
+        '\u{2004}', '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}',
+        '\u{2028}', '\u{2029}', '\u{202F}', '\u{205F}',
+    ];
+    // Note: U+3000 (ideographic space) is the 19th non-control Unicode WS if including CJK space;
+    // test it explicitly alongside the 18 above.
+    for ch in ALL_17_BIDI {
+        assert_eq!(
+            sanitize_migration_display_text(&format!("a{ch}b"), 16),
+            "ab",
+            "Bidi U+{:04X} leaked or split tokens",
+            ch as u32
+        );
+        assert_eq!(sanitize_migration_display_text(&ch.to_string(), 16), "");
+    }
+
+    let controls: Vec<char> = (0x00u8..=0x1Fu8)
+        .map(char::from)
+        .chain(std::iter::once('\x7F'))
+        .chain((0x80u8..=0x9Fu8).map(char::from))
+        .collect();
+    assert_eq!(controls.len(), 65);
+    for ch in controls {
+        let wrapped = format!("a{ch}b");
+        let got = sanitize_migration_display_text(&wrapped, 16);
+        let expected = if ch.is_whitespace() { "a b" } else { "ab" };
+        assert_eq!(
+            got, expected,
+            "control U+{:04X} sanitized unexpectedly",
+            ch as u32
+        );
+        assert_eq!(sanitize_migration_display_text(&ch.to_string(), 16), "");
+    }
+
+    for ch in ALL_18_NON_CONTROL_WS
+        .into_iter()
+        .chain(std::iter::once('\u{3000}'))
+    {
+        assert!(ch.is_whitespace() && !ch.is_control());
+        assert_eq!(
+            sanitize_migration_display_text(&format!("a{ch}b"), 16),
+            "a b",
+            "Unicode WS U+{:04X} did not collapse to single ASCII space",
+            ch as u32
+        );
+        assert_eq!(sanitize_migration_display_text(&ch.to_string(), 16), "");
+    }
+}
+
+#[test]
+fn filter_and_counter_edge_cases_empty_order_and_healthy_items() {
+    let empty: Vec<FlaggedPackageAuditItem> = Vec::new();
+    assert_eq!(count_flagged_by_status(&empty), (0, 0, 0, 0));
+    for f in MigrationFilter::ALL {
+        assert!(filter_flagged_items(&empty, f).is_empty());
+    }
+
+    // NOTE: `count_flagged_by_status` returns `items.len()` as element 0 rather than
+    // `removed + orphaned + out_of_date`, so callers must pass pre-filtered flagged items.
+    let mixed = vec![
+        sample_item("rem-1", ForeignPackageHealthStatus::RemovedFromAur),
+        sample_item("ok-1", ForeignPackageHealthStatus::Healthy),
+        sample_item("orp-1", ForeignPackageHealthStatus::Orphaned),
+        sample_item(
+            "ood-1",
+            ForeignPackageHealthStatus::OutOfDate { flagged_epoch: 0 },
+        ),
+        sample_item("rem-2", ForeignPackageHealthStatus::RemovedFromAur),
+        sample_item(
+            "ood-2",
+            ForeignPackageHealthStatus::OutOfDate {
+                flagged_epoch: u64::MAX,
+            },
+        ),
+    ];
+    assert_eq!(count_flagged_by_status(&mixed), (6, 2, 1, 2));
+
+    let removed_names: Vec<&str> = filter_flagged_items(&mixed, MigrationFilter::RemovedFromAur)
+        .into_iter()
+        .map(|i| i.name.as_str())
+        .collect();
+    assert_eq!(removed_names, vec!["rem-1", "rem-2"]);
+
+    let ood_names: Vec<&str> = filter_flagged_items(&mixed, MigrationFilter::OutOfDate)
+        .into_iter()
+        .map(|i| i.name.as_str())
+        .collect();
+    assert_eq!(ood_names, vec!["ood-1", "ood-2"]);
+    assert_eq!(filter_flagged_items(&mixed, MigrationFilter::All).len(), 6);
+}
+
+#[test]
+fn header_badge_toast_and_chip_boundary_states_are_locale_pure() {
+    use crate::domains::BadgeKind;
+
+    let clean_empty = DeprecatedPackagesAuditReport {
+        total_foreign: 0,
+        flagged: Vec::new(),
+        healthy_count: 0,
+        aur_reachable: true,
+        warning: None,
+    };
+    let clean_max = DeprecatedPackagesAuditReport {
+        total_foreign: usize::MAX,
+        flagged: Vec::new(),
+        healthy_count: usize::MAX,
+        aur_reachable: true,
+        warning: None,
+    };
+    let offline_with_flagged = DeprecatedPackagesAuditReport {
+        total_foreign: 2,
+        flagged: vec![sample_item("a", ForeignPackageHealthStatus::Orphaned)],
+        healthy_count: 1,
+        aur_reachable: false,
+        warning: Some("dns error".into()),
+    };
+    let flagged_rep = DeprecatedPackagesAuditReport {
+        total_foreign: 2,
+        flagged: vec![sample_item("a", ForeignPackageHealthStatus::RemovedFromAur)],
+        healthy_count: 1,
+        aur_reachable: true,
+        warning: None,
+    };
+
+    for loc in UiLocale::ALL {
+        let (pending_txt, pending_kind) = format_migration_header_badge(false, None, loc);
+        assert_eq!(pending_kind, BadgeKind::Neutral);
+        validate_single_language_copy(loc, &pending_txt).unwrap();
+
+        let (scan_with_rep, scan_kind) =
+            format_migration_header_badge(true, Some(&flagged_rep), loc);
+        assert_eq!(scan_kind, BadgeKind::Warn);
+        assert!(scan_with_rep.contains('1'));
+        validate_single_language_copy(loc, &scan_with_rep).unwrap();
+
+        let (off_txt, off_kind) =
+            format_migration_header_badge(true, Some(&offline_with_flagged), loc);
+        assert_eq!(off_kind, BadgeKind::Warn);
+        validate_single_language_copy(loc, &off_txt).unwrap();
+
+        let (ok_txt, ok_kind) = format_migration_header_badge(true, Some(&clean_empty), loc);
+        assert_eq!(ok_kind, BadgeKind::Ok);
+        validate_single_language_copy(loc, &ok_txt).unwrap();
+
+        for rep in [&clean_empty, &clean_max, &offline_with_flagged, &flagged_rep] {
+            let toast = format_scan_toast(rep, loc);
+            validate_single_language_copy(loc, &toast).unwrap();
+        }
+        assert!(format_scan_toast(&clean_max, loc).contains(&usize::MAX.to_string()));
+        assert!(
+            format_scan_toast(&offline_with_flagged, loc)
+                .to_ascii_lowercase()
+                .contains("aur")
+        );
+
+        for count in [0_usize, usize::MAX] {
+            for f in MigrationFilter::ALL {
+                let lbl = format_filter_pill_label(f, count, loc);
+                assert!(lbl.ends_with(&format!("({count})")));
+                validate_single_language_copy(loc, &lbl).unwrap();
+            }
+        }
+    }
+
+    for votes in [0_u64, u64::MAX] {
+        let cand = PackageReplacementCandidate {
+            repo: "aur".into(),
+            name: "pkg".into(),
+            version: "1.0-1".into(),
+            description: String::new(),
+            maintainer: None,
+            num_votes: votes,
+            popularity: 0.0,
+            is_official: false,
+            is_installed: false,
+            out_of_date: None,
+            score: 0,
+            match_reason_zh: String::new(),
+            match_reason_en: String::new(),
+        };
+        for loc in UiLocale::ALL {
+            let (chip, cls, is_uc) = format_candidate_repo_chip(&cand, loc);
+            assert_eq!(cls, "nd-badge-accent");
+            assert!(!is_uc);
+            assert!(chip.contains(&votes.to_string()));
+            validate_single_language_copy(loc, &chip).unwrap();
+        }
+    }
+}
+
+#[test]
+fn formatters_bound_oversized_inputs_and_preserve_empty_and_locale_isolation() {
+    use super::helpers::{
+        MAX_MAINTAINER_CHARS, MAX_MATCH_REASON_CHARS, MAX_PKG_NAME_CHARS, MAX_PKG_VERSION_CHARS,
+        MAX_REPO_NAME_CHARS,
+    };
+
+    assert_eq!(format_package_version_meta("", None), "");
+    assert_eq!(format_package_version_meta("", Some("")), "");
+    assert_eq!(
+        format_package_version_meta(" 1.0-1 ", Some("\u{200B}1.0-1\u{2060}")),
+        "1.0-1"
+    );
+
+    let long_ver = "9".repeat(MAX_PKG_VERSION_CHARS + 20);
+    let long_meta = format_package_version_meta(&long_ver, Some("2.0-1"));
+    let (lhs, rhs) = long_meta.split_once(" -> ").expect("expected arrow");
+    assert_eq!(lhs.chars().count(), MAX_PKG_VERSION_CHARS);
+    assert!(lhs.ends_with('…'));
+    assert_eq!(rhs, "2.0-1");
+
+    let empty_cand = PackageReplacementCandidate {
+        repo: "x".repeat(MAX_REPO_NAME_CHARS + 10),
+        name: "n".repeat(MAX_PKG_NAME_CHARS + 10),
+        version: "1".into(),
+        description: String::new(),
+        maintainer: None,
+        num_votes: 1,
+        popularity: 0.0,
+        is_official: true,
+        is_installed: false,
+        out_of_date: None,
+        score: 0,
+        match_reason_zh: String::new(),
+        match_reason_en: String::new(),
+    };
+    assert_eq!(format_replacement_reason(&empty_cand, UiLocale::ZhCn), "");
+    assert_eq!(format_replacement_reason(&empty_cand, UiLocale::EnUs), "");
+    let (repo_chip, _, _) = format_candidate_repo_chip(&empty_cand, UiLocale::EnUs);
+    let repo_part = repo_chip.strip_prefix("Official ").expect("official prefix");
+    assert_eq!(repo_part.chars().count(), MAX_REPO_NAME_CHARS);
+    assert!(repo_part.ends_with('…'));
+
+    let long_cand = PackageReplacementCandidate {
+        maintainer: Some("m".repeat(MAX_MAINTAINER_CHARS + 15)),
+        match_reason_zh: "中".repeat(MAX_MATCH_REASON_CHARS + 15),
+        match_reason_en: "e".repeat(MAX_MATCH_REASON_CHARS + 15),
+        ..empty_cand
+    };
+    let reason_zh = format_replacement_reason(&long_cand, UiLocale::ZhCn);
+    let reason_en = format_replacement_reason(&long_cand, UiLocale::EnUs);
+    let (m_zh, r_zh) = reason_zh.split_once(" · ").unwrap();
+    assert_eq!(
+        m_zh.strip_prefix("维护者：").unwrap().chars().count(),
+        MAX_MAINTAINER_CHARS
+    );
+    assert_eq!(r_zh.chars().count(), MAX_MATCH_REASON_CHARS);
+    assert!(r_zh.ends_with('…'));
+    let (m_en, r_en) = reason_en.split_once(" · ").unwrap();
+    assert_eq!(
+        m_en.strip_prefix("Maintainer: ").unwrap().chars().count(),
+        MAX_MAINTAINER_CHARS
+    );
+    assert_eq!(r_en.chars().count(), MAX_MATCH_REASON_CHARS);
+    assert!(r_en.ends_with('…'));
+    assert!(!reason_zh.contains('e'));
+    assert!(!reason_en.contains('中'));
+
+    let long_old = "a".repeat(MAX_PKG_NAME_CHARS + 10);
+    let long_new = "b".repeat(MAX_PKG_NAME_CHARS + 10);
+    for new_is_aur in [false, true] {
+        let (heading_en, body_en) =
+            format_migrate_confirm_copy(&long_old, &long_new, new_is_aur, UiLocale::EnUs);
+        assert!(body_en.contains("never -Rns"));
+        assert!(heading_en.contains('…'));
+        assert!(body_en.contains("pacman -Rn"));
+        let (heading_zh, body_zh) =
+            format_migrate_confirm_copy("旧包", "新包", new_is_aur, UiLocale::ZhCn);
+        validate_single_language_copy(UiLocale::ZhCn, &heading_zh).unwrap();
+        validate_single_language_copy(UiLocale::ZhCn, &body_zh).unwrap();
+    }
+}

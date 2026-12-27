@@ -55,6 +55,10 @@ impl ClientConn {
         !self.pending_line_tail.is_empty()
     }
 
+    pub(super) fn wants_pollin(&self) -> bool {
+        !self.read_eof
+    }
+
     pub(super) fn queue_bytes(&mut self, bytes: &[u8]) -> bool {
         if self.write_buf.len().saturating_add(bytes.len()) > MAX_WRITE_BUF_BYTES {
             return false;

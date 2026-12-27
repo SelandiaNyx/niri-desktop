@@ -153,12 +153,14 @@ fn write_json_atomic_rejects_symlinks_bare_paths_and_existing_dirs() {
         .collect();
     assert!(leftovers.is_empty(), "leftover tmp files after dir error: {leftovers:?}");
 
-    // Empty path has `parent() == None`, rejected with `InvalidInput`.
-    // (NOTE: A bare relative filename like `"bare.json"` has `parent() == Some("")`, for which
-    // `fs::create_dir_all("")` returns `Ok(())` on Linux, so it writes into CWD.)
-    let empty_err = write_json_atomic(Path::new(""), &serde_json::json!({ "a": 1 }))
-        .expect_err("empty path must be rejected");
-    assert_eq!(empty_err.kind(), std::io::ErrorKind::InvalidInput);
+    // Empty path (`parent() == None`) and bare relative filenames (`parent() == Some("")`)
+    // must both be rejected with `InvalidInput` instead of writing into CWD.
+    for bad in ["", "bare.json"] {
+        let bad_err = write_json_atomic(Path::new(bad), &serde_json::json!({ "a": 1 }))
+            .expect_err("empty or bare relative path must be rejected");
+        assert_eq!(bad_err.kind(), std::io::ErrorKind::InvalidInput, "path={bad:?}");
+    }
+    assert!(!Path::new("bare.json").exists());
 
     // Nested missing parent directories are created automatically.
     let nested = sandbox.path().join("a/b/c/state.json");
@@ -403,7 +405,7 @@ fn active_theme_config_recompute_preserves_font_overrides() {
 }
 
 #[test]
-fn active_theme_config_font_override_edges_and_padding_bug_note() {
+fn active_theme_config_font_override_edges_and_padded_defaults() {
     let user_state = UserDesktopState::default();
     let lang_file = LanguageConfigFile::default();
 
@@ -434,9 +436,7 @@ fn active_theme_config_font_override_edges_and_padding_bug_note() {
     assert_eq!(cfg.mono_font_override, None);
     assert_eq!(cfg.mono_size_override, None);
 
-    // NOTE: In `theme_config.rs` (`from_files`), `app_file.font != "Noto Sans CJK SC"` and
-    // `app_file.mono_font != "JetBrainsMono Nerd Font"` compare BEFORE `.trim()`, unlike
-    // `set_ui_font_override` / `set_mono_font_override`, so padded default names leak as overrides.
+    // `from_files` trims font names before comparing against defaults, matching the setters.
     let padded_default = ActiveThemeConfig::from_files(
         &user_state,
         &AppearanceConfigFile {
@@ -447,8 +447,8 @@ fn active_theme_config_font_override_edges_and_padding_bug_note() {
         &lang_file,
         1.0,
     );
-    assert_eq!(padded_default.ui_font_override.as_deref(), Some("Noto Sans CJK SC"));
-    assert_eq!(padded_default.mono_font_override.as_deref(), Some("JetBrainsMono Nerd Font"));
+    assert_eq!(padded_default.ui_font_override, None);
+    assert_eq!(padded_default.mono_font_override, None);
 }
 
 #[test]

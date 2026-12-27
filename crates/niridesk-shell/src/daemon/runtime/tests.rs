@@ -351,11 +351,15 @@ fn extract_panic_message_enforces_max_panic_msg_bytes_and_payload_types() {
     assert_eq!(extract_panic_message(boxed_opaque.as_ref(), "fb"), "fb");
     assert_eq!(extract_panic_message(&(), ""), "");
 
-    // NOTE: `extract_panic_message` returns `fallback` verbatim without routing it through
-    // `sanitize_panic_message`. Safe for current static ASCII callers in `pumps.rs`, but any
-    // future dynamic fallback caller must sanitize it first.
+    // `fallback` is also routed through `sanitize_panic_message` so opaque or empty-after-sanitize
+    // payloads can never bypass control/Bidi stripping or `MAX_PANIC_MSG_BYTES`.
     let raw_fb = "fb\u{202E}\x07";
-    assert_eq!(extract_panic_message(&(), raw_fb), raw_fb);
+    assert_eq!(extract_panic_message(&(), raw_fb), "fb");
+    assert_eq!(extract_panic_message(&"\u{202E}\x07", raw_fb), "fb");
+    assert_eq!(
+        extract_panic_message(&(), &"f".repeat(MAX_PANIC_MSG_BYTES + 32)).len(),
+        MAX_PANIC_MSG_BYTES
+    );
 }
 
 #[test]

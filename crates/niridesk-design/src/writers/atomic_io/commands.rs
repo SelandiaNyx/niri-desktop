@@ -9,7 +9,7 @@ use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -32,11 +32,12 @@ fn has_control_byte(bytes: &[u8]) -> bool {
 
 fn is_safe_abs_path(val: &OsStr) -> bool {
     let bytes = val.as_bytes();
+    // Split raw bytes because `Path::components()` normalizes away non-leading `CurDir` (`/./`, `/.`).
     bytes.starts_with(b"/")
         && !has_control_byte(bytes)
-        && !Path::new(val)
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
+        && !bytes
+            .split(|&b| b == b'/')
+            .any(|seg| seg == b"." || seg == b"..")
 }
 
 fn is_safe_dbus_addr(val: &OsStr) -> bool {
@@ -53,7 +54,7 @@ fn is_executable_file(path: &Path) -> bool {
 /// Resolve `program` to a validated absolute executable path.
 ///
 /// Rejects empty names, `.`, `..`, leading `-`, control/NUL bytes, and relative paths containing
-/// `/`. Bare binary names are searched only across validated absolute non-`..` entries of `path_var`.
+/// `/`. Bare binary names are searched only across validated absolute non-`.`/non-`..` entries of `path_var`.
 pub(super) fn resolve_strict_executable(
     program: &str,
     path_var: Option<&OsStr>,

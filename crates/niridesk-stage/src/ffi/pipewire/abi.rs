@@ -186,11 +186,17 @@ pub(super) fn build_f32le_enum_format_pod() -> AudioFormatPod {
 }
 
 /// Safely parse `(audio_channels, is_planar_f32p)` from a `SPA_TYPE_OBJECT` pod body slice.
-/// Rejects truncated or overflowing `value_size` fields without panicking or over-reading, and
+/// Requires the 8-byte object header to match `(SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_FORMAT)`,
+/// rejects truncated or overflowing `value_size` fields without panicking or over-reading, and
 /// requires `value_type == SPA_TYPE_ID` before decoding `SPA_FORMAT_AUDIO_FORMAT`.
 pub(super) fn parse_audio_format_pod_body(body: &[u8]) -> (Option<u32>, Option<bool>) {
     let header_len = std::mem::size_of::<spa_pod_object_body>();
     if body.len() < header_len {
+        return (None, None);
+    }
+    let obj_type = u32::from_ne_bytes([body[0], body[1], body[2], body[3]]);
+    let obj_id = u32::from_ne_bytes([body[4], body[5], body[6], body[7]]);
+    if obj_type != SPA_TYPE_OBJECT_FORMAT || obj_id != SPA_PARAM_FORMAT {
         return (None, None);
     }
     let mut channels = None;

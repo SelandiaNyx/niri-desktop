@@ -696,3 +696,41 @@ fn redaction_kernels_guard_overflow_and_non_finite_rects() {
     assert_eq!(read_blue(&mut blur, 0, 0), 240);
     assert_eq!(read_blue(&mut blur, 1, 0), 20);
 }
+
+#[test]
+fn pango_layout_strips_interior_nul_and_paint_clamps_stroke_width_across_shapes() {
+    let surf = ImageSurface::create(Format::ARgb32, 80, 80).unwrap();
+    let cr = Context::new(&surf).unwrap();
+    let layout = super::render::create_pango_layout_styled(
+        &cr, "ab\0cd\0", "Sans", 14.0, pango::Weight::Normal, true,
+    );
+    assert_eq!(layout.text().as_str(), "abcd");
+
+    let red = Rgba::rgb(255, 0, 0);
+    let r = RectF::new(10.0, 10.0, 50.0, 50.0);
+    let pts = vec![Point::new(10.0, 10.0), Point::new(60.0, 60.0)];
+    for w in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -5.0, 0.0, 0.1, 1000.0] {
+        for shape in [
+            AnnotationShape::Rectangle { rect: r, color: red, stroke_width: w, filled: false },
+            AnnotationShape::Ellipse { rect: r, color: red, stroke_width: w, filled: false },
+            AnnotationShape::Arrow { start: pts[0], end: pts[1], color: red, stroke_width: w },
+            AnnotationShape::Pen { points: pts.clone(), color: red, stroke_width: w },
+            AnnotationShape::Highlighter { points: pts.clone(), color: red, stroke_width: w },
+        ] {
+            paint_annotation_shape(&cr, &shape).expect("clamped stroke shape must paint safely");
+        }
+    }
+    paint_annotation_shape(&cr, &AnnotationShape::Text {
+        anchor: Point::new(4.0, 4.0), text: "ok\0hi".into(), font_size: 14.0, color: red, background_pill: true,
+    }).expect("text with interior NUL must paint safely");
+
+    // Verify NaN/zero/negative stroke_width actually renders visible stroke pixels via fallback/clamp.
+    let mut probe = ImageSurface::create(Format::ARgb32, 40, 40).unwrap();
+    {
+        let pcr = Context::new(&probe).unwrap();
+        paint_annotation_shape(&pcr, &AnnotationShape::Rectangle {
+            rect: RectF::new(10.0, 10.0, 20.0, 20.0), color: red, stroke_width: f64::NAN, filled: false,
+        }).unwrap();
+    }
+    assert!(probe.data().unwrap().iter().any(|&b| b != 0));
+}

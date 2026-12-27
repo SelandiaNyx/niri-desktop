@@ -17,7 +17,27 @@ const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{FEFF}',
 ];
 
+/// All 18 non-ASCII, non-control Unicode `White_Space` code points (excluding ASCII `' '`).
+const ALL_18_NON_CONTROL_UNICODE_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
 type WarningCase = (Option<&'static str>, Option<&'static str>, bool, bool);
+
+fn all_65_c0_c1_controls() -> Vec<char> {
+    let mut out = Vec::with_capacity(65);
+    for cp in 0x00u32..=0x1F {
+        out.push(char::from_u32(cp).expect("valid C0 scalar"));
+    }
+    out.push('\u{007F}');
+    for cp in 0x80u32..=0x9F {
+        out.push(char::from_u32(cp).expect("valid C1 scalar"));
+    }
+    assert_eq!(out.len(), 65);
+    out
+}
 
 fn has_control_or_bidi(s: &str) -> bool {
     s.chars()
@@ -46,10 +66,13 @@ fn sanitize_keybind_display_text_collapses_whitespace_strips_bidi_and_trims_elli
 }
 
 #[test]
-fn sanitize_strips_all_17_bidi_chars_and_keeps_safe_neighbors() {
+fn sanitize_strips_all_17_bidi_chars_individually_and_keeps_safe_neighbors() {
     let mut only_bidi = String::new();
     let mut embedded = String::from("pre");
     for ch in ALL_17_BIDI_CHARS {
+        assert_eq!(sanitize_keybind_display_text(&ch.to_string(), 64), "", "U+{:04X}", ch as u32);
+        let pair = format!("a{ch}b");
+        assert_eq!(sanitize_keybind_display_text(&pair, 64), "ab", "U+{:04X}", ch as u32);
         only_bidi.push(ch);
         embedded.push(ch);
     }
@@ -65,21 +88,29 @@ fn sanitize_strips_all_17_bidi_chars_and_keeps_safe_neighbors() {
 }
 
 #[test]
-fn sanitize_collapses_ascii_and_unicode_whitespace_and_documents_vt_ff_nel_divergence() {
-    // Standard line breaks, tabs, NBSP, and ideographic space collapse to single ASCII spaces.
-    assert_eq!(
-        sanitize_keybind_display_text("  a\r\nb\rc\nd\te\u{00A0}f\u{3000}g  ", 64),
-        "a b c d e f g"
-    );
-    // Remaining C0/C1 non-whitespace controls are dropped cleanly.
-    assert_eq!(
-        sanitize_keybind_display_text("err\x00\x07\x08\x1B\x7F\u{009B}code", 64),
-        "errcode"
-    );
-    // Known prod divergence vs canonical `niridesk_sys::text_sanitize::sanitize_single_line`:
-    // VT (\x0B), FF (\x0C), and NEL (\u{0085}) satisfy both `is_control()` and `is_whitespace()`,
-    // so `sanitize_keybind_display_text` strips them without inserting a space (fusing tokens),
-    // whereas canonical `sanitize_single_line` checks `is_whitespace()` first and inserts `' '`.
+fn sanitize_handles_all_65_c0_c1_controls_and_flags_vt_ff_nel_divergence() {
+    let controls = all_65_c0_c1_controls();
+    for ch in controls {
+        let solo = ch.to_string();
+        let between = format!("left{ch}right");
+        let solo_out = sanitize_keybind_display_text(&solo, 64);
+        assert_eq!(solo_out, "", "control U+{:04X} must vanish standalone", ch as u32);
+
+        let between_out = sanitize_keybind_display_text(&between, 64);
+        assert!(!has_control_or_bidi(&between_out), "control U+{:04X} leaked", ch as u32);
+
+        if matches!(ch, '\t' | '\n' | '\r') {
+            assert_eq!(between_out, "left right", "U+{:04X} should collapse to space", ch as u32);
+        } else {
+            assert_eq!(between_out, "leftright", "U+{:04X} should be stripped", ch as u32);
+        }
+    }
+
+    // NOTE: Prod divergence vs canonical `niridesk_sys::text_sanitize::sanitize_single_line`:
+    // VT (\x0B), FF (\x0C), and NEL (\u{0085}) satisfy both `is_control()` and `is_whitespace()`.
+    // `sanitize_keybind_display_text` only special-cases `\r`, `\n`, `\t`, so VT/FF/NEL are
+    // stripped without inserting a space (fusing adjacent tokens), whereas canonical
+    // `sanitize_single_line` checks `is_whitespace()` first and inserts `' '`.
     assert_eq!(sanitize_single_line("tok\x0Bsep\x0Cmid\u{0085}end", 64), "tok sep mid end");
     assert_eq!(
         sanitize_keybind_display_text("tok\x0Bsep\x0Cmid\u{0085}end", 64),
@@ -88,29 +119,65 @@ fn sanitize_collapses_ascii_and_unicode_whitespace_and_documents_vt_ff_nel_diver
 }
 
 #[test]
-fn sanitize_truncation_handles_exact_fit_tiny_bounds_and_multibyte_utf8() {
+fn sanitize_collapses_all_18_non_control_unicode_whitespace_chars() {
+    let mut mixed_only = String::new();
+    let mut chain = String::from("a");
+    for ws in ALL_18_NON_CONTROL_UNICODE_WS {
+        assert!(!ws.is_control(), "U+{:04X} must be non-control", ws as u32);
+        assert!(ws.is_whitespace(), "U+{:04X} must be Unicode White_Space", ws as u32);
+
+        assert_eq!(sanitize_keybind_display_text(&ws.to_string(), 64), "");
+        assert_eq!(
+            sanitize_keybind_display_text(&format!("x{ws}y"), 64),
+            "x y",
+            "U+{:04X} must collapse to single ASCII space",
+            ws as u32
+        );
+        assert_eq!(
+            sanitize_keybind_display_text(&format!("x{ws}{ws} y"), 64),
+            "x y",
+            "repeated U+{:04X} must collapse with ASCII space",
+            ws as u32
+        );
+        mixed_only.push(ws);
+        chain.push(ws);
+    }
+    chain.push('b');
+
+    assert_eq!(sanitize_keybind_display_text(&mixed_only, 64), "");
+    assert_eq!(sanitize_keybind_display_text(&chain, 64), "a b");
+}
+
+#[test]
+fn sanitize_truncation_handles_exact_fit_tiny_bounds_saturation_and_multibyte_utf8() {
     assert_eq!(sanitize_keybind_display_text("", 10), "");
     assert_eq!(sanitize_keybind_display_text("a", 1), "a");
     assert_eq!(sanitize_keybind_display_text("ab", 1), "…");
     assert_eq!(sanitize_keybind_display_text("   \t\r\n", 1), "");
+    assert_eq!(sanitize_keybind_display_text("a b", 2), "a…");
 
     // Exact fit must never append an ellipsis.
     assert_eq!(sanitize_keybind_display_text("abcdef", 6), "abcdef");
     assert_eq!(sanitize_keybind_display_text("你好世界", 4), "你好世界");
     // Collapsing runs happens before measuring against max_chars.
     assert_eq!(sanitize_keybind_display_text("a    b", 3), "a b");
+    // Stripping bidi/control happens before measuring against max_chars.
+    assert_eq!(sanitize_keybind_display_text("a\u{202E}\x00b\u{2066}c", 3), "abc");
 
     // One character over limit truncates and keeps total scalar count <= max_chars.
     assert_eq!(sanitize_keybind_display_text("abcdefg", 6), "abcde…");
     assert_eq!(sanitize_keybind_display_text("你好世界!", 4), "你好世…");
     assert_eq!(sanitize_keybind_display_text("🦀🚀🔥🎯", 3), "🦀🚀…");
 
-    // Trailing space before ellipsis is trimmed even when it lands right at max_chars - 1.
+    // Trailing space (including collapsed Unicode WS + bidi) before ellipsis is trimmed.
     assert_eq!(sanitize_keybind_display_text("abc def", 5), "abc…");
     assert_eq!(sanitize_keybind_display_text("abc def", 4), "abc…");
+    assert_eq!(sanitize_keybind_display_text("abc\u{3000}\u{202E}def", 5), "abc…");
 
-    // Extreme max_chars must not overflow capacity calculation.
+    // Extreme max_chars values must saturate capacity calculation without overflow.
     assert_eq!(sanitize_keybind_display_text("ok", usize::MAX), "ok");
+    assert_eq!(sanitize_keybind_display_text("ok", usize::MAX - 1), "ok");
+    assert_eq!(sanitize_keybind_display_text("ok", usize::MAX / 4 + 1), "ok");
 }
 
 #[test]
@@ -203,11 +270,12 @@ fn format_save_warnings_covers_all_option_combinations_and_omits_empty_segments(
             }
         }
 
-        // Empty/invisible-only error details omit dangling label segments while preserving base warning.
+        // Empty/invisible/VT/FF/NEL-only details omit dangling label segments while keeping base.
         for (p, r) in [
             (Some("\u{202E}\x07"), None),
             (None, Some("   \x00\t")),
             (Some(""), Some("\r\n\u{2066}\x1B")),
+            (Some("\x0B\x0C\u{0085}"), Some("\u{00A0}\u{3000}")),
         ] {
             let msg = format_save_warnings_message(p, r, loc)
                 .expect("reported warning must keep base message");
@@ -292,7 +360,7 @@ fn format_save_error_handles_exact_bound_overflow_and_invisible_inputs() {
             UiLocale::ZhCn => "Niri 配置校验失败，已拦截写入并保留原有 custom-binds.kdl。",
             UiLocale::EnUs => "Niri config validation failed; custom-binds.kdl left unchanged.",
         };
-        for empty_input in ["", "   \r\n\t", "\u{202E}\x00\t"] {
+        for empty_input in ["", "   \r\n\t", "\u{202E}\x00\t", "\x0B\x0C\u{0085}\u{FEFF}"] {
             let msg = format_save_error_message(empty_input, loc);
             assert_eq!(msg, expected_base);
             assert!(!msg.contains(" ()"));
@@ -323,7 +391,11 @@ fn raw_kdl_validators_accept_edge_valid_forms_and_reject_hostile_inputs() {
         "Mod++T",
         "Mod+Shift T",
         "Mod+\nT",
+        "Mod+\rT",
+        "Mod+\x00T",
         "Mod+\u{202E}T",
+        "Mod+\u{200B}T",
+        "Mod+\u{FEFF}T",
         "Mod+\"T\"",
         "Mod+{T}",
         "Mod+T;",
@@ -348,8 +420,10 @@ fn raw_kdl_validators_accept_edge_valid_forms_and_reject_hostile_inputs() {
         "alacritty 'unclosed",
         "alacritty \"dangling\\",
         "alacritty\nwhoami",
+        "alacritty\rwhoami",
         "alacritty\0whoami",
         "alacritty \u{202E}foo",
+        "alacritty \u{2066}foo",
     ] {
         assert!(
             split_command_args(invalid_cmd).is_err(),

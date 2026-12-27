@@ -4,8 +4,8 @@
 //! ## Coverage
 //! - Bounded FIFO eviction, `sync_tag` reuse/eviction/compaction, `replaces_id` collision
 //!   avoidance, zero-capacity clamping, idempotent closes, and invariant stress tests.
-//! - `spawn_notification_relay` command routing, timed-out `Notify` skipping, closed `ui_tx`,
-//!   and clean shutdown.
+//! - `spawn_notification_relay` command routing, timed-out `Notify`/`Close` skipping, closed
+//!   `ui_tx`, and clean shutdown.
 //! - Whitespace-first collapsing (`\r`, `\n`, `\t`, and all 18 non-control Unicode whitespace
 //!   chars before `is_control()`), stripping of all 17 Bidi/invisible format chars and all 65
 //!   C0/DEL/C1 controls, RTL/ZWJ/combining behavior, overflow-safe caps, and zero-ellipsis truncation.
@@ -440,8 +440,8 @@ async fn notification_relay_assigns_reuses_closes_and_skips_timed_out_notify() {
         .unwrap();
     assert!(!c2_rx.await.unwrap());
 
-    // NOTE: Unlike `Notify`, `Close` does not skip when `reply_tx.is_closed()`, so a timed-out
-    // close request still closes active ID 42 and emits `DbusNotificationCloseRequested(42)`.
+    // Timed-out `Close` (dropped reply_tx) is skipped, matching `Notify`, so active ID 42 remains
+    // open until a live close request arrives.
     let (dead_close_tx, dead_close_rx) = oneshot::channel();
     drop(dead_close_rx);
     cmd_tx
@@ -450,6 +450,14 @@ async fn notification_relay_assigns_reuses_closes_and_skips_timed_out_notify() {
             reply_tx: dead_close_tx,
         })
         .unwrap();
+    let (c42_tx, c42_rx) = oneshot::channel();
+    cmd_tx
+        .send(DbusNotificationCommand::Close {
+            id: 42,
+            reply_tx: c42_tx,
+        })
+        .unwrap();
+    assert!(c42_rx.await.unwrap());
     assert!(matches!(
         ui_rx.recv().await,
         Some(UiEvent::DbusNotificationCloseRequested(42))

@@ -17,7 +17,7 @@ use zeroize::Zeroize;
 
 use super::super::crypto::{random_bytes, sha256_bytes};
 use super::super::vault::{SshKeyAlgorithm, SshKeyPublicRecord, UnlockedVault, now_unix_ms};
-use super::super::{PasskeyError, has_control_or_bidi, sanitize_label_text};
+use super::super::{PasskeyError, has_control_or_bidi, is_bidi_or_format_char, sanitize_label_text};
 use super::{SK_SSH_ED25519_TYPE, SSH_ED25519_TYPE, write_ssh_string};
 
 const MAX_SSH_COMMENT_CHARS: usize = 256;
@@ -33,16 +33,31 @@ pub fn format_openssh_ed25519_pubkey(pub_bytes: &[u8; 32], comment: &str) -> (Ve
     (blob, line)
 }
 
+fn sanitize_sk_application(application: &str) -> String {
+    let mut out = String::with_capacity(application.len().min(MAX_SSH_APP_BYTES));
+    for ch in application.chars() {
+        if ch.is_control() || is_bidi_or_format_char(ch) || ch.is_whitespace() {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > MAX_SSH_APP_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Format OpenSSH wire public key blob and authorized_keys line for `sk-ssh-ed25519@openssh.com`.
 pub fn format_openssh_sk_ed25519_pubkey(
     pub_bytes: &[u8; 32],
     application: &str,
     comment: &str,
 ) -> (Vec<u8>, String) {
-    let mut blob = Vec::with_capacity(80 + application.len());
+    let clean_app = sanitize_sk_application(application);
+    let mut blob = Vec::with_capacity(80 + clean_app.len());
     write_ssh_string(&mut blob, SK_SSH_ED25519_TYPE.as_bytes());
     write_ssh_string(&mut blob, pub_bytes);
-    write_ssh_string(&mut blob, application.as_bytes());
+    write_ssh_string(&mut blob, clean_app.as_bytes());
     let clean_comment = sanitize_label_text(comment, MAX_SSH_COMMENT_CHARS);
     let line = format!(
         "{SK_SSH_ED25519_TYPE} {} {clean_comment}",
@@ -63,8 +78,13 @@ pub fn create_ssh_key(
     algorithm: SshKeyAlgorithm,
     application: Option<&str>,
 ) -> Result<SshKeyPublicRecord, PasskeyError> {
+    let has_outer_non_space_ws = |s: &str| {
+        s.starts_with(|c: char| c.is_whitespace() && c != ' ')
+            || s.ends_with(|c: char| c.is_whitespace() && c != ' ')
+    };
     let clean_comment = comment.trim();
     if has_control_or_bidi(comment)
+        || has_outer_non_space_ws(comment)
         || clean_comment.is_empty()
         || clean_comment.chars().count() > MAX_SSH_COMMENT_CHARS
     {
@@ -74,18 +94,17 @@ pub fn create_ssh_key(
         SshKeyAlgorithm::SshEd25519 => None,
         SshKeyAlgorithm::SkSshEd25519 => {
             let orig = application.unwrap_or("ssh:");
-            let raw = orig.trim();
             if has_control_or_bidi(orig)
-                || raw.is_empty()
-                || raw.len() > MAX_SSH_APP_BYTES
-                || !raw.starts_with("ssh:")
-                || raw.chars().any(char::is_whitespace)
+                || orig.is_empty()
+                || orig.len() > MAX_SSH_APP_BYTES
+                || !orig.starts_with("ssh:")
+                || orig.chars().any(char::is_whitespace)
             {
                 return Err(PasskeyError::Validation(
                     "SK SSH application must start with 'ssh:' without whitespace, control, or bidi chars".into(),
                 ));
             }
-            Some(raw.to_string())
+            Some(orig.to_string())
         }
     };
 

@@ -318,8 +318,14 @@ fn confirm_bodies_include_sanitized_module_name_and_target_paths() {
         assert!(al.contains("ntsync"));
         assert!(!al.contains('\u{202E}'));
         assert!(al.contains(MODULES_LOAD_STUDIO_PATH));
-        // NOTE: In `copy.rs::format_autoload_confirm_body`, ZhCn mentions backing up the existing
-        // file ("并备份原有文件"), while EnUs omits the backup detail ("via Polkit?").
+        if loc.is_zh() {
+            assert!(al.contains("备份原有文件"));
+        } else {
+            let al_lower = al.to_ascii_lowercase();
+            assert!(al_lower.contains("back up"), "missing back up: {al}");
+            assert!(al_lower.contains("existing file"), "missing existing file: {al}");
+            assert!(al_lower.contains("polkit"), "missing polkit: {al}");
+        }
 
         let bl = format_blacklist_confirm_body("pcspkr\u{2066}", loc);
         assert!(bl.contains("pcspkr"));
