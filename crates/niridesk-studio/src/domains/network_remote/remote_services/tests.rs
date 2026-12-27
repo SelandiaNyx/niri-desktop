@@ -450,3 +450,52 @@ fn error_formatters_sanitize_hostile_payloads_bound_length_and_localize_fallback
         REMOTE_ERROR_MAX_CHARS
     );
 }
+
+#[test]
+fn sanitize_remote_error_preserves_scripts_and_trims_before_ellipsis() {
+    // Combining marks and non-Bidi RTL letters survive while enclosing Bidi isolates are stripped.
+    assert_eq!(
+        sanitize_remote_error("\u{2067}cafe\u{0301}\u{2069} \u{202E}خطأ\u{202C}", 32),
+        "cafe\u{0301} خطأ"
+    );
+    // ZWJ (U+200D) is in ALL_17_BIDI_INVISIBLE and is intentionally stripped.
+    assert_eq!(sanitize_remote_error("a\u{200D}b", 16), "ab");
+
+    // Trailing whitespace immediately before the truncation cut must not leave " …".
+    assert_eq!(sanitize_remote_error("ab   cd", 4), "ab…");
+    assert_eq!(sanitize_remote_error("ab\u{3000}\u{00A0}cd", 4), "ab…");
+
+    // Mixed line breaks (CRLF, NEL, LS, PS) collapse cleanly to single ASCII spaces.
+    assert_eq!(
+        sanitize_remote_error("line1\r\nline2\u{0085}line3\u{2028}line4\u{2029}line5", 64),
+        "line1 line2 line3 line4 line5"
+    );
+
+    // Confirm all-Bidi/whitespace PermissionDenied and Validation errors never leak invisible chars.
+    let bidi_only = "\u{202E}\u{2066}\u{200B}\u{3000}\r\n";
+    let perm_err = SystemOpsError::PermissionDenied(bidi_only.into());
+    for (ipc_loc, des_loc) in LOCALE_PAIRS {
+        let toggle_msg = format_remote_toggle_error(&perm_err, ipc_loc);
+        let portal_msg = format_portal_restart_error(&perm_err, ipc_loc);
+        assert!(!toggle_msg.is_empty() && !portal_msg.is_empty());
+        for ch in ALL_17_BIDI_INVISIBLE {
+            assert!(!toggle_msg.contains(ch), "leaked bidi U+{:04X}", ch as u32);
+            assert!(!portal_msg.contains(ch), "leaked bidi U+{:04X}", ch as u32);
+        }
+        // Prefix + sanitized error text must remain free of trailing outer whitespace.
+        assert_eq!(toggle_msg, toggle_msg.trim());
+        assert_eq!(portal_msg, portal_msg.trim());
+        let _ = des_loc;
+    }
+
+    // Distinctness of confirmation action labels across on/off states for every service & locale.
+    for (ipc_loc, des_loc) in LOCALE_PAIRS {
+        for svc in RemoteServiceKind::ALL {
+            let (_, _, act_on) = remote_service_confirm_copy(svc, true, ipc_loc);
+            let (_, _, act_off) = remote_service_confirm_copy(svc, false, ipc_loc);
+            assert_ne!(act_on, act_off);
+            assert_eq!(validate_single_language_copy(des_loc, act_on), Ok(()));
+            assert_eq!(validate_single_language_copy(des_loc, act_off), Ok(()));
+        }
+    }
+}

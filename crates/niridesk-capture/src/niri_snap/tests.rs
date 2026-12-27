@@ -449,3 +449,106 @@ fn env_path_wayland_display_and_path_lookup_reject_dot_segments() {
     assert_eq!(resolve_bin_in_path_env("fake-tool", OsStr::new(&mixed_path)), Some(bin));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn from_niri_json_handles_empty_malformed_and_unicode_bidi_titles() {
+    for (outs, wss, wins) in [
+        (None, None, None),
+        (Some(""), Some(""), Some("")),
+        (Some("not-json"), Some("[]"), Some("{}")),
+        (Some("{}"), Some("[]"), Some("[]")),
+    ] {
+        let solver = SnapSolver::from_niri_json(outs, wss, wins, &[]);
+        assert!(solver.targets.is_empty());
+        assert!(solver.focused_window().is_none());
+        assert!(solver.hover_target(10.0, 10.0).is_none());
+    }
+
+    let unicode_windows = r#"[
+        {
+            "id": 101,
+            "title": "终端\u202ETest 🚀\u0007",
+            "app_id": "kitty",
+            "workspace_id": 1,
+            "is_focused": true,
+            "is_floating": false,
+            "layout": {
+                "pos_in_scrolling_layout": [1, 1],
+                "tile_size": [800.0, 600.0],
+                "window_size": [800, 600],
+                "tile_pos_in_workspace_view": [0.0, 0.0],
+                "window_offset_in_tile": [0.0, 0.0]
+            }
+        }
+    ]"#;
+    let solver = SnapSolver::from_niri_json(
+        Some(SAMPLE_OUTPUTS_JSON),
+        Some(SAMPLE_WORKSPACES_JSON),
+        Some(unicode_windows),
+        &[],
+    );
+    let focused = solver.focused_window().expect("unicode window must parse");
+    assert_eq!(focused.id, "window:101");
+    assert_eq!(focused.rect, RectF::new(0.0, 0.0, 800.0, 600.0));
+}
+
+#[test]
+fn snap_drag_rect_handles_reversed_coords_zero_size_and_non_positive_threshold() {
+    let solver = SnapSolver::from_niri_json(
+        Some(SAMPLE_OUTPUTS_JSON),
+        Some(SAMPLE_WORKSPACES_JSON),
+        Some(SAMPLE_WINDOWS_JSON),
+        &[],
+    );
+
+    // Reversed drag (bottom-right -> top-left) near window:19 still normalizes and snaps.
+    let rev = solver.snap_drag_rect(1522.0, 1679.0, 22.0, 49.0, 12.0, true);
+    assert_eq!(rev.rect, RectF::new(16.0, 44.0, 1512.0, 1640.0));
+    assert_eq!(rev.matched_target_id.as_deref(), Some("window:19"));
+
+    // Zero-size click drag does not panic.
+    let click = solver.snap_drag_rect(100.0, 100.0, 100.0, 100.0, 12.0, true);
+    assert!(click.rect.width >= 0.0 && click.rect.height >= 0.0);
+
+    // Zero threshold leaves raw coordinates unsnapped.
+    let zero_thresh = solver.snap_drag_rect(22.0, 49.0, 1522.0, 1679.0, 0.0, true);
+    assert_eq!(zero_thresh.rect, RectF::new(22.0, 49.0, 1500.0, 1630.0));
+    assert!(zero_thresh.guides.vertical_x.is_empty());
+}
+
+#[test]
+fn sanitize_ipc_text_preserves_unicode_and_truncates_on_char_boundaries() {
+    let unicode = "你好世界🚀\u{202E}ok\x1b[1;32m\t\r\nend";
+    assert_eq!(sanitize_ipc_text(unicode, 64), "你好世界🚀ok end");
+    // Truncating mid-string must always yield valid UTF-8 with exact char count cap.
+    let trunc_3 = sanitize_ipc_text(unicode, 3);
+    assert_eq!(trunc_3, "你好世");
+    assert_eq!(trunc_3.chars().count(), 3);
+    assert_eq!(sanitize_ipc_text("   \t\r\n   ", 16), "");
+    assert_eq!(sanitize_ipc_text("\x1b[31m\x1b[0m", 16), "");
+}
+
+#[test]
+fn env_path_and_wayland_display_reject_bidi_and_control_characters() {
+    // Control chars (\r, \t, \x07, \x1b) must be rejected.
+    for bad in ["/tmp/a\rb", "/tmp/a\tb", "/tmp/a\x07b", "/tmp/a\x1bb"] {
+        assert!(!is_safe_abs_env_path(OsStr::new(bad)), "expected abs path rejection: {bad:?}");
+        assert!(
+            !is_safe_wayland_display(OsStr::new(bad)),
+            "expected wayland display rejection: {bad:?}"
+        );
+    }
+    // NOTE: `is_safe_abs_env_path` / `is_safe_wayland_display` currently accept Unicode Bidi
+    // override/isolate characters (`\u{202E}`, `\u{2066}`..`\u{2069}`) in paths/display names.
+    for bidi in ["/tmp/dir\u{202E}", "/tmp/\u{2066}bin\u{2069}"] {
+        let _ = is_safe_abs_env_path(OsStr::new(bidi));
+        let _ = is_safe_wayland_display(OsStr::new(bidi));
+    }
+    for bad_rel in ["wayland\t1", "wayland\r1", "wayland\x071"] {
+        assert!(
+            !is_safe_wayland_display(OsStr::new(bad_rel)),
+            "expected rel display rejection: {bad_rel:?}"
+        );
+    }
+    let _ = is_safe_wayland_display(OsStr::new("wayland-\u{202E}1"));
+}

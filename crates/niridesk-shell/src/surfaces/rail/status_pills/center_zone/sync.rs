@@ -128,7 +128,7 @@ impl CenterZoneSection {
 
     pub fn sync_cast_pill(&self, model: &ShellModel, horizontal: bool, rail_w: i32) {
         let loc = model.locale();
-        let count = model.niri.casts.len();
+        let count = model.niri.casts.values().filter(|c| c.is_active).count();
         if count == 0 {
             let hidden_lbl = tr(loc, "投屏", "CAST");
             if self.cast_pill_btn.label().as_deref() != Some(hidden_lbl) {
@@ -139,7 +139,11 @@ impl CenterZoneSection {
             }
             return;
         }
-        let is_dynamic = model.niri.has_dynamic_cast();
+        let is_dynamic = model
+            .niri
+            .casts
+            .values()
+            .any(|c| c.is_active && c.is_dynamic_target);
         let dims = RailCellDims::for_rail(rail_w);
         let (label, tip) = format_cast_pill_label_and_tooltip(count, is_dynamic, horizontal, loc);
         self.cast_pill_btn.set_label(&label);

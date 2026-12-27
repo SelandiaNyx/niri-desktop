@@ -436,3 +436,78 @@ fn build_validated_fit_request_validates_outputs_and_maps_all_fit_modes() {
         assert_eq!(req.finite_playback, Some(false));
     }
 }
+
+#[test]
+fn error_formatters_preserve_unicode_and_bound_multibyte_payloads() {
+    let mixed_zh = "壁纸\u{200B}同步\t失败\u{3000}🎨\u{202E}\u{000C}重试\x7f";
+    let mixed_en = "sync\u{2066}failed\u{00A0}🎨\u{202C}\u{000B}retry\x1b";
+
+    for msg in [
+        format_save_output_error(mixed_zh, UiLocale::ZhCn),
+        format_sync_displays_error(mixed_zh, UiLocale::ZhCn),
+        format_shuffle_displays_error(mixed_zh, UiLocale::ZhCn),
+    ] {
+        assert!(msg.contains("壁纸同步 失败 🎨 重试"));
+        assert!(!msg.contains(['\u{200B}', '\u{202E}', '\u{000C}', '\x7f', '\t']));
+        assert_single_lang(UiLocale::ZhCn, &msg);
+    }
+
+    for msg in [
+        format_save_output_error(mixed_en, UiLocale::EnUs),
+        format_sync_displays_error(mixed_en, UiLocale::EnUs),
+        format_shuffle_displays_error(mixed_en, UiLocale::EnUs),
+    ] {
+        assert!(msg.contains("syncfailed 🎨 retry"));
+        assert!(!msg.contains(['\u{2066}', '\u{202C}', '\u{000B}', '\x1b', '\u{00A0}']));
+        assert_single_lang(UiLocale::EnUs, &msg);
+    }
+
+    // Multi-byte CJK + emoji payloads truncate cleanly on scalar boundaries at exact limit.
+    let long_cjk = "壁纸错误".repeat(ASSIGNMENT_ERROR_MAX_CHARS);
+    let zh_msg = format_sync_displays_error(&long_cjk, UiLocale::ZhCn);
+    let zh_body = zh_msg.strip_prefix("同步多屏壁纸失败：").unwrap_or_default();
+    assert_eq!(zh_body.chars().count(), ASSIGNMENT_ERROR_MAX_CHARS);
+    assert!(zh_body.ends_with('…'));
+    assert_single_lang(UiLocale::ZhCn, &zh_msg);
+
+    let long_emoji = "🖥".repeat(ASSIGNMENT_LOG_TOKEN_MAX_CHARS + 20);
+    let tok = sanitize_assignment_display_text(&long_emoji, ASSIGNMENT_LOG_TOKEN_MAX_CHARS);
+    assert_eq!(tok.chars().count(), ASSIGNMENT_LOG_TOKEN_MAX_CHARS);
+    assert!(tok.ends_with('…'));
+    assert_eq!(sanitize_assignment_display_text(&tok, ASSIGNMENT_LOG_TOKEN_MAX_CHARS), tok);
+}
+
+#[test]
+fn request_builders_boundary_volumes_colors_and_degenerate_floats() {
+    // Negative zero and subnormal values stay finite within bounds.
+    let neg_zero = clamp_finite_f64(-0.0, -1.0, 1.0, 0.5);
+    assert!(neg_zero.is_finite() && neg_zero == 0.0);
+    let subnormal = f64::MIN_POSITIVE / 2.0;
+    assert_eq!(clamp_finite_f64(subnormal, 0.0, 1.0, 0.5), subnormal);
+
+    // Volume boundary values: 99, 100, and 101 clamp cleanly to max 100.
+    let prefs = make_prefs("cover", 0.0, 0.0, 1.0, false, "");
+    for (raw_vol, expected_vol) in [(0_u8, 0_u8), (99, 99), (100, 100), (101, 100)] {
+        let req = build_validated_load_request(
+            "DP-1",
+            "walls/space\u{00A0}name.png".to_string(),
+            &prefs,
+            Some((false, raw_vol, false)),
+        )
+        .expect("valid request with volume boundary");
+        assert_eq!(req.volume, Some(expected_vol));
+        assert_eq!(req.bg_color.as_deref(), Some("#0b0f14"));
+    }
+
+    // Fit request rejects output names with internal/trailing Unicode space or control chars.
+    for bad_out in ["DP-1\u{00A0}", "DP\u{2003}-1", "DP-1\x7f", "DP-1\u{0085}"] {
+        assert!(build_validated_fit_request(bad_out, &prefs, true).is_none());
+    }
+
+    // Case/whitespace-padded fit mode strings normalize cleanly to Cover.
+    let fallback_prefs = make_prefs(" COVER ", 0.0, 0.0, 1.0, true, "#123456");
+    let fit = build_validated_fit_request("DP-1", &fallback_prefs, false)
+        .expect("valid fit request with normalized mode");
+    assert_eq!(fit.fit_mode, WallpaperdFitMode::Cover);
+    assert_eq!(fit.bg_color.as_deref(), Some("#123456"));
+}

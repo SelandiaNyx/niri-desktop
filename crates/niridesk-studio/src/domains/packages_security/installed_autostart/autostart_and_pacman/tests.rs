@@ -446,3 +446,93 @@ fn package_tooltip_and_origin_badge_spec_handle_all_states_and_locales() {
     assert_eq!(package_origin_badge_spec(&dep, UiLocale::EnUs), ("Dep", None));
     assert_eq!(package_origin_badge_spec(&dep, UiLocale::ZhCn), ("依赖", None));
 }
+
+#[test]
+fn sanitize_display_text_handles_combining_marks_rtl_and_bidi_spam() {
+    assert_eq!(sanitize_display_text("cafe\u{0301}", 16), "cafe\u{0301}");
+    assert_eq!(
+        sanitize_display_text("שלום\u{202E} עולם\u{200F}", 16),
+        "שלום עולם"
+    );
+    let spam = "\u{202E}\u{200B}  \u{2066}".repeat(32) + "ok" + &"\u{FEFF}\t".repeat(16);
+    assert_eq!(sanitize_display_text(&spam, 16), "ok");
+}
+
+#[test]
+fn filter_and_sort_autostart_entries_handles_unicode_query_and_empty_fields() {
+    let entries = vec![
+        sample_autostart("cjk.desktop", "输入法助手", "自动启动", "fcitx5", None),
+        sample_autostart("empty.desktop", "", "", "", None),
+        sample_autostart("accent.desktop", "Café Sync", "sync café", "cafe-sync", None),
+    ];
+
+    let cjk = filter_and_sort_autostart_entries(&entries, "输入法");
+    assert_eq!(cjk.len(), 1);
+    assert_eq!(cjk[0].1.desktop_id, "cjk.desktop");
+
+    let accented = filter_and_sort_autostart_entries(&entries, "café");
+    assert_eq!(accented.len(), 1);
+    assert_eq!(accented[0].1.desktop_id, "accent.desktop");
+
+    let all = filter_and_sort_autostart_entries(&entries, "");
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].1.desktop_id, "empty.desktop");
+}
+
+#[test]
+fn filter_and_sort_packages_handles_empty_input_and_overlapping_flags() {
+    let empty: Vec<InstalledPackageInfo> = Vec::new();
+    for tab in [
+        PkgBrowserTab::AllPackages,
+        PkgBrowserTab::Explicit,
+        PkgBrowserTab::Foreign,
+        PkgBrowserTab::Orphans,
+        PkgBrowserTab::DesktopApps,
+        PkgBrowserTab::Autostart,
+    ] {
+        for mode in [PkgSortMode::Name, PkgSortMode::Size] {
+            assert!(filter_and_sort_packages(&empty, tab, mode, "").is_empty());
+        }
+    }
+
+    let pkgs = vec![sample_pkg(
+        "aur-orphan",
+        "1.0",
+        "both foreign and orphan",
+        512,
+        false,
+        true,
+        true,
+    )];
+    assert_eq!(
+        filter_and_sort_packages(&pkgs, PkgBrowserTab::Foreign, PkgSortMode::Name, "").len(),
+        1
+    );
+    assert_eq!(
+        filter_and_sort_packages(&pkgs, PkgBrowserTab::Orphans, PkgSortMode::Name, "").len(),
+        1
+    );
+    assert!(
+        filter_and_sort_packages(&pkgs, PkgBrowserTab::Explicit, PkgSortMode::Name, "").is_empty()
+    );
+    assert!(
+        filter_and_sort_packages(&pkgs, PkgBrowserTab::AllPackages, PkgSortMode::Name, "nope")
+            .is_empty()
+    );
+}
+
+#[test]
+fn autostart_toggle_toast_handles_empty_and_dirty_names() {
+    assert_eq!(
+        autostart_toggle_toast(true, "", UiLocale::EnUs),
+        "Enabled autostart for "
+    );
+    assert_eq!(
+        autostart_toggle_toast(false, "", UiLocale::ZhCn),
+        "已关闭开机自启："
+    );
+    assert_eq!(
+        autostart_toggle_toast(true, "App\u{202E}\nName", UiLocale::EnUs),
+        "Enabled autostart for App\u{202E}\nName"
+    );
+}

@@ -228,10 +228,15 @@ pub(super) fn project_tray(model: &ShellModel) -> (Vec<StageRailTrayItem>, u16) 
 }
 
 pub(super) fn project_active_cast_label(model: &ShellModel) -> Option<String> {
-    let count = model.niri.casts.len();
+    let count = model.niri.casts.values().filter(|c| c.is_active).count();
     if count == 0 {
         None
-    } else if model.niri.has_dynamic_cast() {
+    } else if model
+        .niri
+        .casts
+        .values()
+        .any(|c| c.is_active && c.is_dynamic_target)
+    {
         Some(if count == 1 {
             "DYN".to_string()
         } else {
@@ -243,5 +248,46 @@ pub(super) fn project_active_cast_label(model: &ShellModel) -> Option<String> {
         } else {
             format!("CAST {count}")
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use niridesk_sys::{NiriCast, NiriCastKind, NiriCastTarget, StateStore, UserDesktopState};
+
+    use super::*;
+    use crate::daemon::stage_rail_bridge::state_projection::rail_state::build_stage_rail_state;
+
+    fn make_cast(id: u64, is_active: bool, is_dynamic_target: bool) -> NiriCast {
+        NiriCast {
+            stream_id: id,
+            session_id: id,
+            kind: NiriCastKind::PipeWire,
+            target: NiriCastTarget::Nothing {},
+            is_dynamic_target,
+            is_active,
+            pid: None,
+            pw_node_id: None,
+        }
+    }
+
+    #[test]
+    fn inactive_casts_are_excluded_from_stage_projection() {
+        let store = StateStore::open_in_memory().unwrap();
+        let mut model = ShellModel::new(true, store, UserDesktopState::default());
+        model.niri.casts.insert(1, make_cast(1, false, true));
+
+        assert_eq!(project_active_cast_label(&model), None);
+        let state = build_stage_rail_state(&model);
+        assert_eq!(state.active_cast_count, 0);
+        assert!(!state.active_cast_dynamic);
+        assert_eq!(state.active_cast_label, None);
+
+        // Adding an active static cast must still ignore the inactive dynamic cast.
+        model.niri.casts.insert(2, make_cast(2, true, false));
+        let state = build_stage_rail_state(&model);
+        assert_eq!(state.active_cast_count, 1);
+        assert!(!state.active_cast_dynamic);
+        assert_eq!(state.active_cast_label.as_deref(), Some("CAST"));
     }
 }

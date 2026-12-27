@@ -47,18 +47,26 @@ impl NiriLiveState {
         list
     }
 
-    /// Return `true` when at least one tracked screencast accepts dynamic target switching.
-    pub fn has_dynamic_cast(&self) -> bool {
-        self.casts.values().any(|c| c.is_dynamic_target)
+    /// Return the count of currently active screencast streams.
+    pub fn active_cast_count(&self) -> usize {
+        self.casts.values().filter(|c| c.is_active).count()
     }
 
-    /// Return deduplicated sorted `session_id`s for stoppable `PipeWire` screencast sessions.
-    /// `WlrScreencopy` streams are read-only and excluded because Niri only stops `PipeWire` casts.
+    /// Return `true` when at least one active screencast accepts dynamic target switching.
+    pub fn has_dynamic_cast(&self) -> bool {
+        self.casts
+            .values()
+            .any(|c| c.is_active && c.is_dynamic_target)
+    }
+
+    /// Return deduplicated sorted `session_id`s for active stoppable `PipeWire` screencast sessions.
+    /// Inactive streams and read-only `WlrScreencopy` streams are excluded because Niri only stops
+    /// active `PipeWire` casts.
     pub fn stoppable_session_ids(&self) -> Vec<u64> {
         let mut ids: Vec<u64> = self
             .casts
             .values()
-            .filter(|c| c.kind == NiriCastKind::PipeWire)
+            .filter(|c| c.is_active && c.kind == NiriCastKind::PipeWire)
             .map(|c| c.session_id)
             .collect();
         ids.sort_unstable();

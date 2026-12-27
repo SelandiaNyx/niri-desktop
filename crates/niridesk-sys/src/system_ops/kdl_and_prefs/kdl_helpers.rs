@@ -115,55 +115,71 @@ pub(super) fn find_kdl_token(line: &str, keyword: &str) -> Option<usize> {
     if keyword.is_empty() {
         return None;
     }
-    let bytes = line.as_bytes();
     let mut search_from = 0;
     while let Some(rel) = line[search_from..].find(keyword) {
         let idx = search_from + rel;
-        let left_ok = idx == 0
-            || bytes[idx - 1].is_ascii_whitespace()
-            || matches!(bytes[idx - 1], b'{' | b';');
+        let left_ok = line[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_whitespace() || matches!(c, '{' | ';'));
         let after_idx = idx + keyword.len();
-        let right_ok = after_idx >= bytes.len()
-            || bytes[after_idx].is_ascii_whitespace()
-            || matches!(bytes[after_idx], b'{' | b';' | b'"' | b'=');
+        let right_ok = line[after_idx..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || matches!(c, '{' | ';' | '"' | '='));
         if left_ok && right_ok {
             return Some(idx);
         }
-        search_from = idx + keyword.len();
+        search_from = after_idx;
     }
     None
 }
 
-fn decode_kdl_escape(chars: &mut std::str::Chars<'_>) -> Option<char> {
-    let esc = chars.next()?;
+fn decode_kdl_escape(chars: &mut std::str::Chars<'_>, out: &mut String) {
+    let Some(esc) = chars.next() else {
+        // Preserve dangling trailing backslash inside a quoted string.
+        out.push('\\');
+        return;
+    };
     match esc {
-        'n' => Some('\n'),
-        'r' => Some('\r'),
-        't' => Some('\t'),
-        '\\' => Some('\\'),
-        '"' => Some('"'),
+        'n' => out.push('\n'),
+        'r' => out.push('\r'),
+        't' => out.push('\t'),
+        '\\' => out.push('\\'),
+        '"' => out.push('"'),
         'u' => {
-            if chars.next()? != '{' {
-                return None;
+            let mut lookahead = chars.clone();
+            if lookahead.next() != Some('{') {
+                out.push('\\');
+                out.push('u');
+                return;
             }
             let mut hex = String::with_capacity(6);
             let mut closed = false;
-            for c in chars.by_ref() {
+            for c in lookahead.by_ref() {
                 if c == '}' {
                     closed = true;
                     break;
                 }
                 if hex.len() >= 6 || !c.is_ascii_hexdigit() {
-                    return None;
+                    break;
                 }
                 hex.push(c);
             }
-            if !closed || hex.is_empty() {
-                return None;
+            if closed
+                && !hex.is_empty()
+                && let Some(decoded) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
+            {
+                *chars = lookahead;
+                out.push(decoded);
+            } else {
+                // Invalid or unclosed `\u{...}`: leave `chars` untouched so following chars
+                // (including quotes or delimiters) are never swallowed.
+                out.push('\\');
+                out.push('u');
             }
-            u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
         }
-        other => Some(other),
+        other => out.push(other),
     }
 }
 
@@ -178,9 +194,7 @@ pub(super) fn extract_kdl_quoted_after(line: &str, keyword: &str) -> Option<Stri
     let mut chars = body.chars();
     while let Some(c) = chars.next() {
         if c == '\\' {
-            if let Some(decoded) = decode_kdl_escape(&mut chars) {
-                out.push(decoded);
-            }
+            decode_kdl_escape(&mut chars, &mut out);
         } else if c == '"' {
             return Some(out);
         } else {
@@ -199,9 +213,7 @@ pub(super) fn extract_all_kdl_quoted(s: &str) -> Vec<String> {
             let mut closed = false;
             while let Some(inner) = chars.next() {
                 if inner == '\\' {
-                    if let Some(decoded) = decode_kdl_escape(&mut chars) {
-                        cur.push(decoded);
-                    }
+                    decode_kdl_escape(&mut chars, &mut cur);
                 } else if inner == '"' {
                     closed = true;
                     break;

@@ -447,3 +447,82 @@ fn save_helper_confs_reject_symlink_targets_in_temp_dir() {
     assert_eq!(fs::read_to_string(&real_paru).expect("read paru"), "[options]\n");
     assert_eq!(fs::read_to_string(&real_yay).expect("read yay"), "{}\n");
 }
+
+#[test]
+fn aur_url_input_handles_root_slash_mixed_case_scheme_and_utf8_boundaries() {
+    assert_eq!(
+        validate_aur_url_input("https://aur.archlinux.org/", UiLocale::EnUs),
+        Ok(Some("https://aur.archlinux.org".to_string()))
+    );
+    assert_eq!(
+        validate_aur_url_input("https://aur.archlinux.org////", UiLocale::ZhCn),
+        Ok(Some("https://aur.archlinux.org".to_string()))
+    );
+    // Mixed/uppercase `https://` scheme prefixes are accepted per RFC 3986 case-insensitive scheme.
+    for upper in [
+        "HTTPS://aur.archlinux.org",
+        "Https://aur.archlinux.org",
+        "hTTps://aur.archlinux.org",
+    ] {
+        assert!(
+            validate_aur_url_input(upper, UiLocale::EnUs).is_ok(),
+            "mixed/upper https scheme should be accepted: {upper:?}"
+        );
+    }
+    // Multibyte UTF-8 in path pushes byte length past 256 while char count is still < 256.
+    let prefix = "https://aur.example.org/";
+    let utf8_256 = format!("{prefix}{}", "中".repeat((256 - prefix.len()) / 3));
+    assert!(utf8_256.len() <= 256);
+    let utf8_over = format!("{utf8_256}中");
+    assert!(utf8_over.len() > 256);
+    assert!(validate_aur_url_input(&utf8_over, UiLocale::ZhCn).is_err());
+}
+
+#[test]
+fn save_helper_confs_roundtrip_and_reject_directory_targets_in_temp_dir() {
+    let dir = TempDirGuard::new("roundtrip");
+    let paru_conf = dir.path.join("paru").join("paru.conf");
+    let yay_json = dir.path.join("yay").join("config.json");
+    let backups = dir.path.join("backups");
+
+    let prefs_with_url = AurHelperPrefs {
+        bottom_up: true,
+        sudo_loop: true,
+        devel: false,
+        clean_after: true,
+        aur_url: Some("https://aur.archlinux.org".to_string()),
+    };
+    save_paru_conf_in(&paru_conf, &backups, &prefs_with_url).expect("save paru conf");
+    save_yay_config_json_in(&yay_json, &backups, &prefs_with_url).expect("save yay json");
+
+    let paru_text = fs::read_to_string(&paru_conf).expect("read saved paru conf");
+    let yay_text = fs::read_to_string(&yay_json).expect("read saved yay json");
+    assert!(paru_text.contains("https://aur.archlinux.org"));
+    assert!(yay_text.contains("https://aur.archlinux.org"));
+
+    // Second save with `aur_url: None` overwrites cleanly.
+    let prefs_no_url = AurHelperPrefs {
+        aur_url: None,
+        ..prefs_with_url
+    };
+    save_paru_conf_in(&paru_conf, &backups, &prefs_no_url).expect("resave paru conf");
+    save_yay_config_json_in(&yay_json, &backups, &prefs_no_url).expect("resave yay json");
+
+    // Passing a directory as target config file must fail cleanly.
+    let target_dir = dir.path.join("not-a-file");
+    fs::create_dir_all(&target_dir).expect("create target dir");
+    assert!(save_paru_conf_in(&target_dir, &backups, &prefs_no_url).is_err());
+    assert!(save_yay_config_json_in(&target_dir, &backups, &prefs_no_url).is_err());
+}
+
+#[test]
+fn format_aur_status_badge_preserves_custom_and_empty_helper_names() {
+    assert_eq!(
+        format_aur_status_badge(Some(""), UiLocale::EnUs),
+        ("Ready · ".to_string(), BadgeKind::Ok)
+    );
+    assert_eq!(
+        format_aur_status_badge(Some("pikaur"), UiLocale::ZhCn),
+        ("已就绪 · pikaur".to_string(), BadgeKind::Ok)
+    );
+}

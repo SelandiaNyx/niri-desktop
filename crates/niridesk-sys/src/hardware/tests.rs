@@ -445,3 +445,60 @@ use std::time::Instant;
         };
         assert_eq!(snap.memory_temp_c(), Some(41.0));
     }
+
+    #[test]
+    fn gpu_text_parsers_handle_malformed_empty_and_boundary_inputs() {
+        // `pp_dpm_sclk` edge cases: empty, whitespace, missing active marker, malformed lines.
+        assert_eq!(parse_amdgpu_pp_dpm_sclk(""), (0, 0));
+        assert_eq!(parse_amdgpu_pp_dpm_sclk("   \n\t\n"), (0, 0));
+        assert_eq!(parse_amdgpu_pp_dpm_sclk("0: 500Mhz\n1: 2400Mhz\n"), (0, 2400));
+        assert_eq!(parse_amdgpu_pp_dpm_sclk("bad line\n0: notamhz\n1: 1200MHz *\n"), (1200, 1200));
+
+        // `nvidia-smi` CSV edge cases: empty, truncated, garbage fields.
+        assert!(parse_nvidia_smi_csv_line("").is_none());
+        assert!(parse_nvidia_smi_csv_line("10, 2048, 512").is_none());
+        // NOTE: `parse_nvidia_smi_csv_line` accepts 8 non-numeric fields and defaults them to 0/None
+        // rather than returning `None`.
+        let garbage = parse_nvidia_smi_csv_line("not,a,valid,csv,line,at,all,here")
+            .expect("8-field CSV currently parses with zeroed defaults");
+        assert_eq!(garbage.busy_percent, 0.0);
+        assert_eq!(garbage.vram_total_bytes, 0);
+        assert_eq!(garbage.vram_used_bytes, 0);
+        assert_eq!(garbage.power_watts, None);
+        assert_eq!(garbage.power_cap_watts, None);
+        assert_eq!(garbage.temp_c, None);
+
+        // `format_dri_prime_pci_tag` edge cases.
+        assert_eq!(format_dri_prime_pci_tag(""), None);
+        assert_eq!(format_dri_prime_pci_tag("0000:0a:00.0").as_deref(), Some("pci-0000_0a_00_0"));
+        assert_eq!(format_dri_prime_pci_tag("0000:0A:00.0").as_deref(), Some("pci-0000_0a_00_0"));
+        assert_eq!(format_dri_prime_pci_tag("invalid/path"), None);
+    }
+
+    #[test]
+    fn meminfo_and_display_name_sanitizer_handle_controls_and_unicode() {
+        // `/proc/meminfo` with missing MemAvailable, zero MemTotal, and non-numeric values.
+        let zero_total = parse_meminfo_str("MemTotal: 0 kB\nMemAvailable: 0 kB\n");
+        assert_eq!(zero_total.total_bytes, 0);
+        assert_eq!(zero_total.usage_percent, 0.0);
+
+        let noisy_mem = parse_meminfo_str(
+            "MemTotal:\t4096 kB\nMemAvailable:   1024 kB\nSwapTotal: bogus kB\nSwapFree: 50 kB\n",
+        );
+        assert_eq!(noisy_mem.total_bytes, 4096 * 1024);
+        assert_eq!(noisy_mem.available_bytes, 1024 * 1024);
+        assert_eq!(noisy_mem.used_bytes, 3072 * 1024);
+        assert_eq!(noisy_mem.swap_total_bytes, 0);
+
+        // `sanitize_display_name` strips C0/DEL/C1 controls while preserving CJK/emoji and collapsing spaces.
+        assert_eq!(sanitize_display_name("   \t\r\n  "), "");
+        let mut raw = String::from("GPU ");
+        for b in (0x00u8..=0x1F).chain(std::iter::once(0x7F)).chain(0x80u8..=0x9F) {
+            raw.push(char::from(b));
+        }
+        raw.push_str("  显卡🚀");
+        let cleaned = sanitize_display_name(&raw);
+        assert!(!cleaned.chars().any(|c| c.is_control()));
+        assert!(cleaned.starts_with("GPU "));
+        assert!(cleaned.ends_with("显卡🚀"));
+    }

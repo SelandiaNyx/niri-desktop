@@ -539,10 +539,10 @@ fn identity_edge_boundaries_and_error_message_purity() {
         parse_os_release_pretty_name("PRETTY_NAME=\"Arch \\\"Pro\\\" \\\\ Linux\"\n"),
         "Arch \"Pro\" \\ Linux"
     );
-    // NOTE: Dangling trailing backslash inside double quotes is silently dropped.
+    // Dangling trailing backslash inside double quotes is preserved.
     assert_eq!(
         parse_os_release_pretty_name("PRETTY_NAME=\"Arch\\\"\n"),
-        "Arch"
+        "Arch\\"
     );
     assert_eq!(parse_os_release_pretty_name("PRETTY_NAME=\"\n"), "\"");
     assert_eq!(

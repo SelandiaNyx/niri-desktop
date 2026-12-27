@@ -134,8 +134,8 @@ pub(crate) fn filter_cached_user_processes(
 
 /// List running user-owned processes from `/proc`, excluding PID 1 and the current process.
 pub(crate) fn list_user_processes(query: &str, limit: usize) -> Vec<UserProcessEntry> {
-    // SAFETY: `getuid()` is thread-safe and infallible.
-    let current_uid = unsafe { libc::getuid() };
+    // SAFETY: `geteuid()` is thread-safe and infallible.
+    let current_uid = unsafe { libc::geteuid() };
     let own_pid = std::process::id();
     list_user_processes_in(Path::new("/proc"), own_pid, current_uid, query, limit)
 }

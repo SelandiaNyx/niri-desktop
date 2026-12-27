@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-use super::search::score_entry_token;
+use super::search::{cmp_ranked, score_entry_token};
 use super::{EMOJI_TABLE, EmojiCategory, EmojiEntry, e, search_emojis};
 
 /// `(category, expected_contiguous_count)` slice specification matching `catalog_*.rs`.
@@ -469,11 +469,40 @@ fn omniray_emoji_search_bilingual_boundaries_and_dedup_invariants() {
     assert!(score_entry_token(&fire, "焰") > score_entry_token(&fire, "ir"));
 
     // Multi-token query hitting exact-glyph vs summed scores stays duplicate-free.
-    // NOTE: In `search_emojis`, `exact_match` is hard-capped at score 1000 while multi-token
-    // non-exact entries sum `score_entry_token` across tokens (so 3+ high-scoring tokens can
-    // theoretically sum > 1000 and outrank an exact space-containing glyph).
+    // `exact_match` ranks via `(is_exact, score)` so it always strictly outranks any
+    // non-exact multi-token sum > 1000 without clamping relative multi-token ordering.
     let space_exact = search_emojis("(－_－) zzZ", 50);
     assert_eq!(space_exact.first().map(|e| e.glyph), Some("(－_－) zzZ"));
     let unique: HashSet<&str> = space_exact.iter().map(|e| e.glyph).collect();
     assert_eq!(unique.len(), space_exact.len());
+}
+
+#[test]
+fn omniray_emoji_exact_match_outranks_four_token_non_exact_sum() {
+    use std::cmp::Ordering;
+
+    // A 4-token query ("fire fire fire fire") produces an unclamped sum > 1000 for matching
+    // entries; verify exact `(true, 1000)` still strictly outranks any non-exact sum and
+    // relative ordering among non-exact multi-token sums above 1000 is preserved.
+    let fire = find_entry("🔥");
+    let four_tok_score: u32 = ["fire", "fire", "fire", "fire"]
+        .iter()
+        .map(|tok| score_entry_token(&fire, tok))
+        .fold(0_u32, u32::saturating_add);
+    assert_eq!(four_tok_score, 1680);
+    assert!(four_tok_score > 1000);
+
+    // Exact match strictly beats a 4-token non-exact sum even from a later table index.
+    assert_eq!(
+        cmp_ranked((true, 1000, 381), (false, four_tok_score, 0)),
+        Ordering::Less
+    );
+    // Relative ordering between two non-exact multi-token sums above 1000 is preserved.
+    assert_eq!(
+        cmp_ranked((false, four_tok_score, 10), (false, four_tok_score - 60, 0)),
+        Ordering::Less
+    );
+    // End-to-end 4-token query still returns exact top match deterministically.
+    let res = search_emojis("fire fire fire fire", 5);
+    assert_eq!(res.first().map(|e| e.glyph), Some("🔥"));
 }

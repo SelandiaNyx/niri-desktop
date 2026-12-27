@@ -450,3 +450,88 @@ fn parse_hex_rgb_rejects_malformed_multibyte_control_and_all_17_bidi_inputs() {
         assert_rgb_close(parse_hex_rgb(invalid), FALLBACK_RGB, invalid);
     }
 }
+
+#[test]
+fn parse_hex_rgb_survives_all_65_controls_and_18_unicode_ws() {
+    let mut controls = Vec::with_capacity(65);
+    controls.extend('\u{0000}'..='\u{001F}');
+    controls.push('\u{007F}');
+    controls.extend('\u{0080}'..='\u{009F}');
+    assert_eq!(controls.len(), 65);
+
+    for ch in controls {
+        let embedded = format!("#39{ch}5bb");
+        let parsed = parse_hex_rgb(&embedded);
+        assert!(parsed.0.is_finite() && parsed.1.is_finite() && parsed.2.is_finite());
+        assert!((0.0..=1.0).contains(&parsed.0));
+        assert!((0.0..=1.0).contains(&parsed.1));
+        assert!((0.0..=1.0).contains(&parsed.2));
+        if ch.is_ascii() {
+            assert_rgb_close(parsed, FALLBACK_RGB, &format!("ctrl U+{:04X}", ch as u32));
+        } else {
+            // Non-ASCII C1 controls encode to 2 UTF-8 bytes, altering the 6-byte length.
+            assert_rgb_close(
+                parsed,
+                FALLBACK_RGB,
+                &format!("c1 ctrl U+{:04X}", ch as u32),
+            );
+        }
+    }
+
+    const NON_CONTROL_WS: [char; 18] = [
+        '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+        '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+        '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+    ];
+    for ws in NON_CONTROL_WS {
+        let wrapped = format!("{ws}#39c5bb{ws}");
+        assert_rgb_close(
+            parse_hex_rgb(&wrapped),
+            MIKU_TEAL_RGB,
+            &format!("wrapped ws U+{:04X}", ws as u32),
+        );
+        let embedded = format!("#39{ws}5bb");
+        assert_rgb_close(
+            parse_hex_rgb(&embedded),
+            FALLBACK_RGB,
+            &format!("embedded ws U+{:04X}", ws as u32),
+        );
+    }
+}
+
+#[test]
+fn curated_oobe_presets_accent_hex_is_case_insensitive_and_prefix_optional() {
+    for id in CURATED_OOBE_PRESETS {
+        let preset = match find_preset(id) {
+            Some(p) => p,
+            None => panic!("missing OOBE preset '{id}'"),
+        };
+        for accent in [preset.dark.accent, preset.light.accent] {
+            let hex = accent.to_hex();
+            let lower = hex.to_ascii_lowercase();
+            let upper = hex.to_ascii_uppercase();
+            let bare = hex.strip_prefix('#').unwrap_or(&hex);
+            let expected = parse_hex_rgb(&hex);
+            assert_rgb_close(parse_hex_rgb(&lower), expected, &format!("{id} lower"));
+            assert_rgb_close(parse_hex_rgb(&upper), expected, &format!("{id} upper"));
+            assert_rgb_close(parse_hex_rgb(bare), expected, &format!("{id} bare"));
+        }
+    }
+}
+
+#[test]
+fn step_badge_and_next_label_differ_across_locales_and_have_no_bidi_or_controls() {
+    for step in [0, 1, 2, 3, OOBE_STEP_COUNT, usize::MAX] {
+        let zh_badge = step_badge_text(step, UiLocale::ZhCn);
+        let en_badge = step_badge_text(step, UiLocale::EnUs);
+        assert_ne!(zh_badge, en_badge, "badge must localize for step {step}");
+        assert!(!has_control_or_bidi(&zh_badge));
+        assert!(!has_control_or_bidi(&en_badge));
+
+        let zh_next = next_button_label(step, UiLocale::ZhCn);
+        let en_next = next_button_label(step, UiLocale::EnUs);
+        assert_ne!(zh_next, en_next, "next label must localize for step {step}");
+        assert!(!has_control_or_bidi(zh_next));
+        assert!(!has_control_or_bidi(en_next));
+    }
+}

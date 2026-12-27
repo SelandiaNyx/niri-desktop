@@ -453,3 +453,95 @@ fn verifies_zh_and_en_formatting_purity_across_full_1900_to_2100_range() {
     assert_eq!(invalid.full_en_label(), "Lunar ? 1");
     assert!(invalid.full_en_label().is_ascii());
 }
+
+#[test]
+fn verifies_invalid_negative_and_extreme_date_inputs_never_panic() {
+    for (y, m, d) in [
+        (i32::MIN, 1, 1),
+        (i32::MAX, 12, 31),
+        (0, 1, 1),
+        (-1, 6, 15),
+        (2026, i32::MIN, 1),
+        (2026, i32::MAX, 1),
+        (2026, -1, 1),
+        (2026, 6, i32::MIN),
+        (2026, 6, i32::MAX),
+        (2026, 6, -5),
+        (2026, 2, 30),
+        (2026, 11, 31),
+    ] {
+        assert_eq!(
+            gregorian_to_lunar(y, m, d),
+            None,
+            "lunar should reject ({y}, {m}, {d})"
+        );
+        assert_eq!(
+            solar_term_for_date(y, m, d),
+            None,
+            "solar_term should reject ({y}, {m}, {d})"
+        );
+    }
+}
+
+#[test]
+fn verifies_sexagenary_60_year_cycle_and_monotonic_lunar_day_stepping() {
+    // 1900-01-31 is 庚子鼠年; 60 lunar years later (1960-01-28) is 庚子鼠年 again.
+    let y1900 = gregorian_to_lunar(1900, 1, 31).unwrap();
+    let y1960 = gregorian_to_lunar(1960, 1, 28).unwrap();
+    assert_eq!(y1900.lunar_year, 1900);
+    assert_eq!(y1960.lunar_year, 1960);
+    assert_eq!((y1960.lunar_month, y1960.lunar_day), (1, 1));
+    assert_eq!(y1900.ganzhi_year, y1960.ganzhi_year);
+    assert_eq!(y1900.zodiac, y1960.zodiac);
+
+    // Every day across 2025 (a leap-6th-month year) advances cleanly by +1 or rolls over to day 1.
+    let mut prev = gregorian_to_lunar(2025, 1, 1).unwrap();
+    for month in 1..=12 {
+        for day in 1..=test_days_in_month(2025, month) {
+            if month == 1 && day == 1 {
+                continue;
+            }
+            let cur = gregorian_to_lunar(2025, month, day).unwrap();
+            if cur.lunar_day == 1 {
+                assert!(
+                    prev.lunar_day == 29 || prev.lunar_day == 30,
+                    "month ended on {} at 2025-{month:02}-{day:02}",
+                    prev.lunar_day
+                );
+            } else {
+                assert_eq!(cur.lunar_day, prev.lunar_day + 1);
+                assert_eq!(cur.lunar_month, prev.lunar_month);
+                assert_eq!(cur.is_leap_month, prev.is_leap_month);
+            }
+            prev = cur;
+        }
+    }
+}
+
+#[test]
+fn verifies_cell_short_label_priority_and_day_boundary_names() {
+    // Regular non-festival, non-term day returns its day_name without highlight.
+    let regular = gregorian_to_lunar(2026, 12, 20).unwrap();
+    assert_eq!(regular.cell_short_label(), ("十二", false));
+
+    // Month day 1 without festival/solar term returns month_name without highlight.
+    let first = gregorian_to_lunar(2026, 12, 9).unwrap();
+    assert_eq!(first.lunar_day, 1);
+    assert_eq!(first.festival, None);
+    assert_eq!(first.solar_term, None);
+    assert_eq!(first.cell_short_label(), (first.month_name.as_str(), false));
+
+    // Milestone day names: 初十, 十一, 二十, 廿一, 三十.
+    let mut seen_days = Vec::new();
+    for day in 1..=31 {
+        if let Some(ld) = gregorian_to_lunar(2025, 7, day) {
+            seen_days.push((ld.lunar_day, ld.day_name));
+        }
+    }
+    for (num, name) in [(10, "初十"), (11, "十一"), (20, "二十"), (21, "廿一"), (30, "三十")] {
+        assert!(
+            seen_days.contains(&(num, name)),
+            "expected ({num}, {name}) in {seen_days:?}"
+        );
+    }
+}

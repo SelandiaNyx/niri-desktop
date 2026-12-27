@@ -447,3 +447,62 @@ fn editor_access_tier_labels_and_statuses_are_distinct_across_tiers() {
         assert_eq!(statuses.len(), 6, "all 6 tier/existence statuses must be distinct");
     }
 }
+
+#[test]
+fn format_display_config_path_handles_repeated_slashes_and_trailing_controls() {
+    assert_eq!(format_display_config_path(Path::new("//etc///niri//config.kdl")), "//etc///niri//config.kdl");
+    assert_eq!(format_display_config_path(Path::new("/etc/niri/\u{0000}\u{001F}\u{007F}\u{009F}")), "/etc/niri/");
+    assert_eq!(format_display_config_path(Path::new("/etc/niri/dir/\t\n\u{00A0}\u{3000}")), "/etc/niri/dir/");
+    assert_eq!(format_display_config_path(Path::new("/.\u{202E}/..\u{200B}/cfg.kdl")), "/./../cfg.kdl");
+}
+
+#[test]
+fn format_display_config_path_preserves_scripts_combining_marks_and_strips_bidi() {
+    let raw = "/etc/配置/cafe\u{0301}/مرحبا\u{202E}שלום/👩\u{200D}💻.kdl";
+    let clean = format_display_config_path(Path::new(raw));
+    assert!(!clean.chars().any(is_bidi_or_invisible_format));
+    assert!(clean.contains("配置"));
+    assert!(clean.contains("cafe\u{0301}"));
+    assert!(clean.contains("مرحبا"));
+    assert!(clean.contains("שלום"));
+    assert_eq!(format_display_config_path(Path::new(&clean)), clean);
+}
+
+#[test]
+fn format_display_config_path_lone_esc_and_unterminated_csi_osc() {
+    assert_eq!(
+        format_display_config_path(Path::new("/etc/niri/\x1bcfg.kdl")),
+        "/etc/niri/cfg.kdl"
+    );
+    assert_eq!(
+        format_display_config_path(Path::new("/etc/niri/a\x1b[31;1")),
+        "/etc/niri/a"
+    );
+    assert_eq!(
+        format_display_config_path(Path::new("/etc/niri/a\x1b]0;unterminated")),
+        "/etc/niri/a"
+    );
+    assert_eq!(
+        format_display_config_path(Path::new("/etc/niri/a\x1b[31;1mb\x1b[0mc.kdl")),
+        "/etc/niri/abc.kdl"
+    );
+}
+
+#[test]
+fn editor_access_tier_empty_ro_tip_and_backup_zero_vs_one() {
+    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+        let global_ro = resolve_editor_access_tier_copy(false, true, false, true, 0, "", loc);
+        assert_eq!(global_ro.save_tooltip, "");
+        assert_eq!(global_ro.undo_tooltip, Some(""));
+        assert_eq!(global_ro.backup_kind, BadgeKind::Neutral);
+        assert_eq!(global_ro.backup_label, if loc.is_zh() { "0 份备份" } else { "0 Backups" });
+
+        let editable_one = resolve_editor_access_tier_copy(false, false, false, true, 1, "", loc);
+        assert_eq!(editable_one.backup_kind, BadgeKind::Ok);
+        assert_eq!(editable_one.backup_label, if loc.is_zh() { "1 份备份" } else { "1 Backups" });
+
+        let polkit_zero = resolve_editor_access_tier_copy(false, false, true, true, 0, "", loc);
+        assert_eq!(polkit_zero.backup_kind, BadgeKind::Neutral);
+        assert_eq!(polkit_zero.backup_label, if loc.is_zh() { "0 份备份" } else { "0 Backups" });
+    }
+}

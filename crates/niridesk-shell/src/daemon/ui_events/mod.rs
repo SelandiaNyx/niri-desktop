@@ -281,8 +281,12 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
 
 /// Mirror active Niri 26.04 screencast and Overview states onto `ShellStateSnapshot`.
 pub(super) fn sync_niri_cast_snapshot(model: &mut crate::state::ShellModel) {
-    let count = model.niri.casts.len();
-    let is_dyn = model.niri.has_dynamic_cast();
+    let count = model.niri.casts.values().filter(|c| c.is_active).count();
+    let is_dyn = model
+        .niri
+        .casts
+        .values()
+        .any(|c| c.is_active && c.is_dynamic_target);
     model.snapshot.active_cast_count = u32::try_from(count).unwrap_or(u32::MAX);
     model.snapshot.active_cast_dynamic = is_dyn;
     model.snapshot.overview_open = model.niri.overview_open;
@@ -402,5 +406,30 @@ mod tests {
             // Invalid action slug must degrade cleanly as IPC InvalidArgument without panicking.
             handle_ui_event(&coord, UiEvent::ApplyDesktopMode("not-a-mode".to_string()));
         });
+    }
+
+    #[test]
+    fn sync_niri_cast_snapshot_ignores_inactive_casts() {
+        use niridesk_sys::{NiriCast, NiriCastKind, NiriCastTarget};
+
+        let store = StateStore::open_in_memory().unwrap();
+        let mut model = ShellModel::new(true, store, UserDesktopState::default());
+        model.niri.casts.insert(
+            1,
+            NiriCast {
+                stream_id: 1,
+                session_id: 1,
+                kind: NiriCastKind::PipeWire,
+                target: NiriCastTarget::Nothing {},
+                is_dynamic_target: true,
+                is_active: false,
+                pid: None,
+                pw_node_id: None,
+            },
+        );
+        sync_niri_cast_snapshot(&mut model);
+        assert_eq!(model.snapshot.active_cast_count, 0);
+        assert!(!model.snapshot.active_cast_dynamic);
+        assert_eq!(model.snapshot.active_cast_summary, None);
     }
 }

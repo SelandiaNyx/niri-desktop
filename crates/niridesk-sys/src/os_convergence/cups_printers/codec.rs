@@ -6,7 +6,7 @@
 //!   - Request encoder ([`encode_ipp_request`]) and bounded frame parser ([`parse_ipp_response`]).
 //! - **Explicitly does NOT own**: Socket I/O, HTTP framing, or CUPS domain structs.
 //! - **Safety invariants**: Rejects truncated headers/names/values cleanly with `Err(String)`;
-//!   rejects leading `-`, empty names, `>127` bytes, and non-ASCII/special characters.
+//!   rejects leading `-`/`.`, empty names, `>127` bytes, and non-ASCII/special characters.
 
 use std::collections::HashMap;
 
@@ -41,6 +41,7 @@ pub fn validate_cups_printer_name(name: &str) -> Result<&str, SystemOpsError> {
     if s.is_empty()
         || s.len() > 127
         || s.starts_with('-')
+        || s.starts_with('.')
         || !s
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
@@ -106,6 +107,7 @@ pub fn parse_ipp_response(body: &[u8]) -> Result<IppResponse, String> {
     let mut groups: Vec<IppGroup> = Vec::new();
     let mut cur_group: Option<IppGroup> = None;
     let mut last_name = String::new();
+    let mut saw_end_tag = false;
 
     while pos < body.len() {
         let tag = body[pos];
@@ -114,6 +116,7 @@ pub fn parse_ipp_response(body: &[u8]) -> Result<IppResponse, String> {
             if let Some(g) = cur_group.take() {
                 groups.push(g);
             }
+            saw_end_tag = true;
             break;
         }
         if tag == 0x00 {
@@ -172,8 +175,8 @@ pub fn parse_ipp_response(body: &[u8]) -> Result<IppResponse, String> {
             }
         }
     }
-    if let Some(g) = cur_group {
-        groups.push(g);
+    if !saw_end_tag {
+        return Err("missing IPP end-of-attributes tag".into());
     }
     Ok(IppResponse {
         status_code,

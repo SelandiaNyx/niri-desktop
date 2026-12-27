@@ -454,3 +454,56 @@ fn drawers_css_stock_control_geometry_and_popover_shell_invariants() {
     ));
     assert!(osd.contains("popover > contents {{\n  background-color: {popover_bg};"));
 }
+
+#[test]
+fn drawers_css_unicode_font_families_and_empty_fallbacks() {
+    let mut theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Standard, false);
+    theme.ui_sans_family = "   \t\u{200B}\u{FEFF}  ".to_string();
+    theme.cjk_fallback_family = "思源黑体".to_string();
+    theme.display_family = "".to_string();
+    theme.mono_family = "JetBrains Mono\u{202E}".to_string();
+
+    let css = generate_shell_gtk4_css(&theme);
+    assert!(css.contains("font-family: \"sans-serif\", \"思源黑体\", sans-serif;"));
+    assert!(css.contains("font-family: \"monospace\", \"思源黑体\", monospace;"));
+    assert!(!css.chars().any(is_bidi_format_char));
+    assert_eq!(css.matches('{').count(), css.matches('}').count());
+}
+
+#[test]
+fn drawers_css_flattener_multiple_exprs_and_nested_var_fallback() {
+    let tokens = vec![
+        ("--nd-a", "#112233".to_string()),
+        ("--nd-b", "#445566".to_string()),
+    ];
+    // NOTE: `flatten_gtk4_css` performs single-pass `var()` fallback substitution, so a nested
+    // `var(--nd-b)` inside the fallback is emitted verbatim rather than recursively expanded.
+    let out = flatten_gtk4_css(
+        "border-color: var(--nd-a) var(--missing, var(--nd-b));",
+        &tokens,
+    )
+    .unwrap();
+    assert_eq!(out, "border-color: #112233 var(--nd-b);");
+
+    let multi = flatten_gtk4_css(
+        "background: linear-gradient(var(--nd-a), var(--nd-b));",
+        &tokens,
+    )
+    .unwrap();
+    assert_eq!(multi, "background: linear-gradient(#112233, #445566);");
+
+    let empty_out = flatten_gtk4_css("", &tokens).unwrap();
+    assert!(empty_out.is_empty());
+}
+
+#[test]
+fn drawers_css_template_renderer_utf8_boundaries_and_empty_vars() {
+    let empty: [(&str, &str); 0] = [];
+    assert_eq!(render_css_template("/* 中文 */ {x} {{y}}", &empty), "/* 中文 */ {x} {y}");
+
+    let vars = [("k", "★")];
+    assert_eq!(render_css_template("前{k}后", &vars), "前★后");
+    assert_eq!(render_css_template("{{{k}}}", &vars), "{★}");
+    assert_eq!(render_css_template("{{{{}}}}", &vars), "{{}}");
+    assert_eq!(render_css_template("unterminated {k", &vars), "unterminated {k");
+}

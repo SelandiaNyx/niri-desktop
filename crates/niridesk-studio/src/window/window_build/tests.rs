@@ -453,3 +453,63 @@ fn nav_history_replay_guard_preserves_forward_tail_and_push_truncates_it() {
     assert_eq!(h.len(), 4);
     assert_eq!(h.back_target().map(|l| l.tab), Some(StudioTab::Wallpapers));
 }
+
+#[test]
+fn sanitize_niri_version_handles_bidi_isolates_combining_marks_and_zwj() {
+    // Bidi isolate markers wrap spoofed tokens without fusing adjacent words.
+    let isolated = "\u{2066}25.02\u{2069}\u{200D}\u{2067}(main)\u{2069}";
+    let cleaned = sanitize_niri_version_input(isolated);
+    assert_eq!(cleaned, "25.02(main)");
+    assert!(!cleaned.chars().any(char::is_control));
+
+    // Combining diacritical marks are preserved as valid Unicode scalars and counted accurately.
+    let combining = format!("{}e\u{0301}", "a".repeat(62));
+    assert_eq!(combining.chars().count(), 64);
+    assert_eq!(sanitize_niri_version_input(&combining), combining);
+
+    let combining_over = format!("{}e\u{0301}", "a".repeat(63));
+    assert_eq!(combining_over.chars().count(), 65);
+    let trunc = sanitize_niri_version_input(&combining_over);
+    assert_eq!(trunc.chars().count(), 64);
+    assert!(trunc.ends_with('…'));
+}
+
+#[test]
+fn format_niri_version_badge_accepts_numeric_versions_in_both_locales() {
+    for raw in ["0.1.10", "25.02", "25.02.1", "\u{202E}  25.02\t(extra)\r\n"] {
+        let clean = sanitize_niri_version_input(raw);
+        let expected_tok = clean.split_whitespace().next().unwrap_or("Wayland");
+        let expected = format!("Niri {expected_tok}");
+        for loc in UiLocale::ALL {
+            let badge = format_niri_version_badge(Some(&clean), loc);
+            assert_eq!(badge, expected, "raw={raw:?}, loc={loc:?}");
+            assert_eq!(validate_single_language_copy(loc, &badge), Ok(()));
+        }
+    }
+}
+
+#[test]
+fn nav_history_push_from_middle_at_capacity_truncates_forward_without_evicting_oldest() {
+    let mut h = NavHistory::new(StudioTab::Home);
+    for i in 1..MAX_NAV_HISTORY {
+        let tab = StudioTab::ALL[i % StudioTab::ALL.len()];
+        h.push(tab, Some(format!("cap-{i}")));
+    }
+    assert_eq!(h.len(), MAX_NAV_HISTORY);
+
+    // Step back once and push a new item: forward tail is dropped, oldest Home stays intact.
+    let dropped = h.go_back().expect("step back from tail");
+    let _ = dropped;
+    h.push(StudioTab::ConfigsAudit, Some("branch-new".into()));
+    assert_eq!(h.len(), MAX_NAV_HISTORY);
+    assert!(!h.can_go_forward());
+
+    let mut oldest = None;
+    while let Some(prev) = h.go_back() {
+        oldest = Some(prev);
+    }
+    assert_eq!(
+        oldest.map(|l| (l.tab, l.card_id)),
+        Some((StudioTab::Home, None))
+    );
+}

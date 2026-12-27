@@ -461,8 +461,9 @@ fn kdl_helpers_exhaustive_bidi_controls_and_unicode_ws() {
     assert_eq!(kdl_helpers::count_kdl_braces_outside_quotes(r#"x "{}" { y "}" }"#), (1, 1));
     assert_eq!(kdl_helpers::find_kdl_token("layout {}", ""), None);
     assert_eq!(kdl_helpers::find_kdl_token("layout-extra {}", "layout"), None);
-    // NOTE: `find_kdl_token` checks `is_ascii_whitespace()`, so non-ASCII WS is not a delimiter.
-    assert_eq!(kdl_helpers::find_kdl_token("layout\u{00A0}{}", "layout"), None);
+    // `find_kdl_token` recognizes Unicode whitespace as token delimiters.
+    assert_eq!(kdl_helpers::find_kdl_token("layout\u{00A0}{}", "layout"), Some(0));
+    assert_eq!(kdl_helpers::find_kdl_token("\u{00A0}layout\u{3000}{}", "layout"), Some("\u{00A0}".len()));
     // `kdl_line_opens_block` ignores `{` inside quoted strings.
     assert!(!kdl_helpers::kdl_line_opens_block("layout \"{\"", "layout"));
     assert!(kdl_helpers::kdl_line_opens_block("layout \"{\" {", "layout"));
@@ -470,10 +471,26 @@ fn kdl_helpers_exhaustive_bidi_controls_and_unicode_ws() {
     assert_eq!(kdl_helpers::extract_kdl_number_after::<i32>("left=12", "left"), None);
     // `extract_all_kdl_quoted` ignores trailing unclosed quote content.
     assert_eq!(kdl_helpers::extract_all_kdl_quoted(r#""a" "unclosed"#), vec!["a"]);
-    // NOTE: `decode_kdl_escape` silently drops invalid `\u{...}` sequences and consumed chars.
+    // `decode_kdl_escape` preserves invalid or unclosed `\u{...}` sequences without swallowing chars.
     assert_eq!(
         kdl_helpers::extract_kdl_quoted_after(r#"k "a\u{xyz}z""#, "k").as_deref(),
-        Some("ayz}z")
+        Some(r"a\u{xyz}z")
+    );
+    assert_eq!(
+        kdl_helpers::extract_kdl_quoted_after(r#"k "a\u{}z""#, "k").as_deref(),
+        Some(r"a\u{}z")
+    );
+    assert_eq!(
+        kdl_helpers::extract_kdl_quoted_after(r#"k "a\u{110000}z""#, "k").as_deref(),
+        Some(r"a\u{110000}z")
+    );
+    assert_eq!(
+        kdl_helpers::extract_kdl_quoted_after(r#"k "a\u{D800}z""#, "k").as_deref(),
+        Some(r"a\u{D800}z")
+    );
+    assert_eq!(
+        kdl_helpers::extract_kdl_quoted_after(r#"k "a\u{123""#, "k").as_deref(),
+        Some(r"a\u{123")
     );
 }
 

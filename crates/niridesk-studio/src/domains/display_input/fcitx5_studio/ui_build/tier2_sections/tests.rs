@@ -446,3 +446,89 @@ fn promote_im_to_default_and_im_label_helpers_cover_edge_cases() {
         bundle_cta_label(false, false, UiLocale::EnUs)
     );
 }
+
+#[test]
+fn sanitize_tooltip_display_handles_all_65_controls_and_usize_max() {
+    let controls = ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}');
+    let mut seen = 0_usize;
+    for ch in controls {
+        seen += 1;
+        let wrapped = format!("x{ch}y");
+        let expected = if ch.is_whitespace() { "x y" } else { "xy" };
+        assert_eq!(sanitize_tooltip_display(&wrapped, 16), expected, "ch={ch:?}");
+    }
+    assert_eq!(seen, 65);
+    assert_eq!(sanitize_tooltip_display("safe", usize::MAX), "safe");
+}
+
+#[test]
+fn sanitize_tooltip_display_handles_combining_marks_and_zwj_emoji() {
+    // Combining marks are preserved while ZWJ (U+200D) is stripped as an invisible control.
+    assert_eq!(sanitize_tooltip_display("e\u{0301}x", 16), "e\u{0301}x");
+    assert_eq!(
+        sanitize_tooltip_display("👨\u{200D}💻 dev", 16),
+        "👨‍💻 dev".replace('\u{200D}', "")
+    );
+    assert_eq!(sanitize_tooltip_display("مرحبا\u{202E} عالم", 16), "مرحبا عالم");
+    assert_eq!(
+        sanitize_tooltip_display("one   \t\n  two   three", 9),
+        "one two…"
+    );
+}
+
+#[test]
+fn fcitx5_core_and_ui_config_edge_cases_for_length_and_unicode() {
+    let exact_len_key = Fcitx5CoreConfig {
+        trigger_keys: vec!["k".repeat(160)],
+        ..Fcitx5CoreConfig::default()
+    };
+    assert!(exact_len_key.sanitized().is_ok());
+
+    let bad_cr_font = Fcitx5UiConfig {
+        font: "Noto\rSans 11".to_string(),
+        ..Fcitx5UiConfig::default()
+    };
+    assert!(bad_cr_font.sanitized().is_err());
+
+    let bad_nul_font = Fcitx5UiConfig {
+        font: "Noto\0Sans 11".to_string(),
+        ..Fcitx5UiConfig::default()
+    };
+    assert!(bad_nul_font.sanitized().is_err());
+
+    let bad_bidi_font = Fcitx5UiConfig {
+        font: "Noto\u{202E}Sans 11".to_string(),
+        ..Fcitx5UiConfig::default()
+    };
+    assert!(bad_bidi_font.sanitized().is_err());
+
+    let unicode_font = Fcitx5UiConfig {
+        font: "  思源黑体 11  ".to_string(),
+        ..Fcitx5UiConfig::default()
+    };
+    assert_eq!(
+        unicode_font.sanitized().ok().map(|u| u.font),
+        Some("思源黑体 11".to_string())
+    );
+}
+
+#[test]
+fn promote_im_to_default_handles_single_and_already_default_entries() {
+    let mut single = vec!["pinyin".to_string()];
+    promote_im_to_default(&mut single, "pinyin");
+    assert_eq!(single, vec!["pinyin"]);
+
+    let mut already_first_kb = vec!["keyboard-us".to_string(), "pinyin".to_string()];
+    promote_im_to_default(&mut already_first_kb, "keyboard-us");
+    assert_eq!(already_first_kb, vec!["keyboard-us", "pinyin"]);
+
+    let mut already_first_im = vec![
+        "keyboard-us".to_string(),
+        "pinyin".to_string(),
+        "rime".to_string(),
+    ];
+    promote_im_to_default(&mut already_first_im, "pinyin");
+    assert_eq!(already_first_im, vec!["keyboard-us", "pinyin", "rime"]);
+}

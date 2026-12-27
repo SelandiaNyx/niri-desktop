@@ -441,3 +441,74 @@ fn all_presets_pass_reduced_motion_and_brace_balance_in_both_modes() {
         }
     }
 }
+
+#[test]
+fn style_vars_base_size_extremes_and_accent_spine_edges() {
+    let preset = find_preset("miku_snow").expect("missing miku_snow preset");
+
+    // Negative base_size_px still enforces all minimum typography floors.
+    let mut neg_theme = preset.resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+    neg_theme.base_size_px = -12.0;
+    let v_neg = tokens::StyleVars::from_theme(&neg_theme);
+    assert!(v_neg.row_title_px >= 12.5);
+    assert!(v_neg.nav_title_px >= 12.0);
+    assert!(v_neg.ctrl_sm_px >= 11.5);
+    assert!(v_neg.nav_sub_px >= 10.5);
+    assert!(v_neg.badge_px >= 10.5);
+    assert!(v_neg.kbd_px >= 10.0);
+    assert!(v_neg.metric_big_px >= 16.0);
+    assert!(v_neg.metric_sm_px >= 11.0);
+    assert!(v_neg.code_px >= 11.0);
+
+    // Large base_size_px stays finite, rounded to 0.1px, and strictly monotonic.
+    let mut big_theme = preset.resolve(ColorMode::Light, EyeCareMode::Comfort, false);
+    big_theme.base_size_px = 48.0;
+    let v_big = tokens::StyleVars::from_theme(&big_theme);
+    for sz in [
+        v_big.row_title_px,
+        v_big.nav_title_px,
+        v_big.ctrl_sm_px,
+        v_big.nav_sub_px,
+        v_big.badge_px,
+        v_big.kbd_px,
+        v_big.metric_big_px,
+        v_big.metric_sm_px,
+        v_big.code_px,
+    ] {
+        assert!(sz.is_finite() && sz > 0.0);
+        assert!(((sz * 10.0) - (sz * 10.0).round()).abs() < 1e-4);
+    }
+    assert!(v_big.metric_big_px > v_big.row_title_px);
+    assert!(v_big.row_title_px >= v_big.nav_title_px);
+
+    // Zero accent_spine_px produces empty spine rules; positive values format border-left.
+    let mut no_spine = preset.resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+    no_spine.geometry.accent_spine_px = 0;
+    let v_no = tokens::StyleVars::from_theme(&no_spine);
+    assert!(v_no.selected_spine_rule.is_empty());
+    assert!(v_no.hero_spine_rule.is_empty());
+
+    no_spine.geometry.accent_spine_px = 4;
+    let v_yes = tokens::StyleVars::from_theme(&no_spine);
+    assert_eq!(v_yes.selected_spine_rule, "border-left: 4px solid var(--nd-accent);");
+    assert_eq!(v_yes.hero_spine_rule, "border-left: 4px solid var(--nd-accent);");
+}
+
+#[test]
+fn generate_studio_css_mode_contrast_and_legacy_token_absence() {
+    let preset = find_preset("miku_snow").expect("missing miku_snow preset");
+    for eye_care in EyeCareMode::ALL {
+        let dark = preset.resolve(ColorMode::Dark, eye_care, false);
+        let light = preset.resolve(ColorMode::Light, eye_care, false);
+        let css_dark = generate_studio_css(&dark);
+        let css_light = generate_studio_css(&light);
+        assert_ne!(css_dark, css_light, "dark and light CSS must differ for {eye_care:?}");
+        for css in [&css_dark, &css_light] {
+            assert!(!css.contains(":root"));
+            assert!(!css.contains("@media"));
+            assert!(!css.contains("color-mix("));
+            assert!(!css.contains("var(--"));
+            assert!(css.to_ascii_lowercase().contains("tnum"));
+        }
+    }
+}

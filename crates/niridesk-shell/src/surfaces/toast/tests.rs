@@ -110,7 +110,8 @@ fn toast_constants_and_canonical_17_bidi_exhaustively_stripped() {
             safe as u32
         );
         let s = safe.to_string();
-        assert_eq!(sanitize_toast_text(&s, 8, true), s);
+        let expected_sl = if safe.is_whitespace() { " " } else { s.as_str() };
+        assert_eq!(sanitize_toast_text(&s, 8, true), expected_sl);
         assert_eq!(sanitize_toast_text(&s, 8, false), s);
     }
 
@@ -130,15 +131,9 @@ fn sanitize_toast_text_exhaustive_65_controls_and_word_fusion_notes() {
         let wrapped = format!("a{ch}b");
 
         let single = sanitize_toast_text(&wrapped, 16, true);
-        // NOTE: In `single_line = true`, `sanitize_toast_text` only maps `\r`, `\n`, `\t` to ' '.
-        // VT (`\u{000B}`), FF (`\u{000C}`), and NEL (`\u{0085}`) are dropped by `!ch.is_control()`,
-        // fusing adjacent tokens into `"ab"` instead of separating them with `' '` (unlike
-        // `niridesk_sys::text_sanitize::sanitize_single_line`).
-        let expected_single = if matches!(ch, '\r' | '\n' | '\t') {
-            "a b"
-        } else {
-            "ab"
-        };
+        // `single_line = true` checks `is_whitespace()` before `is_control()`, so `\t`, `\n`,
+        // VT (`\u{000B}`), FF (`\u{000C}`), `\r`, and NEL (`\u{0085}`) all map to `' '`.
+        let expected_single = if ch.is_whitespace() { "a b" } else { "ab" };
         assert_eq!(single, expected_single, "single ctrl U+{:04X}", ch as u32);
         assert_toast_output_clean(&single, 16, true, "ctrl_single");
 
@@ -151,8 +146,8 @@ fn sanitize_toast_text_exhaustive_65_controls_and_word_fusion_notes() {
     }
     assert_eq!(control_count, 65);
 
-    // NOTE: `single_line = true` does not collapse runs of whitespace, so CRLF becomes two spaces.
-    assert_eq!(sanitize_toast_text("a\r\nb", 16, true), "a  b");
+    // `single_line = true` collapses whitespace runs so CRLF becomes a single space.
+    assert_eq!(sanitize_toast_text("a\r\nb", 16, true), "a b");
     assert_eq!(sanitize_toast_text("a\r\nb", 16, false), "a\nb");
     // ANSI/OSC escape sequences lose ESC/BEL while printable payload bytes remain.
     assert_eq!(
@@ -162,17 +157,19 @@ fn sanitize_toast_text_exhaustive_65_controls_and_word_fusion_notes() {
 }
 
 #[test]
-fn sanitize_toast_text_preserves_all_18_non_control_unicode_whitespace() {
+fn sanitize_toast_text_handles_all_18_non_control_unicode_whitespace() {
     for ws in NON_CONTROL_UNICODE_WS_18 {
         assert!(ws.is_whitespace(), "expected whitespace U+{:04X}", ws as u32);
         assert!(!ws.is_control(), "expected non-control U+{:04X}", ws as u32);
         let wrapped = format!("x{ws}y");
-        // Both modes preserve non-control Unicode whitespace verbatim (no ASCII space folding).
-        for single_line in [true, false] {
-            let cleaned = sanitize_toast_text(&wrapped, 16, single_line);
-            assert_eq!(cleaned, wrapped, "ws U+{:04X} sl={single_line}", ws as u32);
-            assert_toast_output_clean(&cleaned, 16, single_line, "unicode_ws");
-        }
+        // `single_line = true` folds all Unicode whitespace to ASCII ' '; multiline preserves it.
+        let single = sanitize_toast_text(&wrapped, 16, true);
+        assert_eq!(single, "x y", "ws U+{:04X} sl=true", ws as u32);
+        assert_toast_output_clean(&single, 16, true, "unicode_ws_sl");
+
+        let multi = sanitize_toast_text(&wrapped, 16, false);
+        assert_eq!(multi, wrapped, "ws U+{:04X} sl=false", ws as u32);
+        assert_toast_output_clean(&multi, 16, false, "unicode_ws_ml");
     }
 }
 
@@ -216,26 +213,41 @@ fn sanitize_toast_text_truncation_overflow_safety_idempotence_and_card_budgets()
         }
     }
 
-    // NOTE: `build_toast_card` trims AFTER `sanitize_toast_text`, so leading whitespace consumes
-    // the entire `max_chars` budget and trims away real text (falling back to "Notification" for
-    // `app_name`, or omitting `summary`/`body`). Action labels are not trimmed at all.
+    // Fixed: `build_toast_card` and `sanitize_action_label` trim before char-cap truncation so
+    // leading whitespace does not consume the visible text budget.
     let starved = format!("{}{}", " ".repeat(64), "ImportantApp");
-    assert_eq!(sanitize_toast_text(&starved, 64, true).trim(), "");
+    assert_eq!(sanitize_toast_text(starved.trim(), 64, true), "ImportantApp");
+    let starved_action = format!("{}{}", " ".repeat(32), "Open");
+    assert_eq!(sanitize_action_label(&starved_action), Some("Open".to_string()));
 
-    // NOTE: `push_toast` (`mod.rs:196`) pops the oldest item when full even if `sticky_critical`.
-    let edge_item = ToastItem {
-        db_id: i64::MIN,
-        external_id: u32::MAX,
+    // Fixed: `push_toast` evicts the oldest non-sticky item first when full.
+    let make_item = |id: u32, sticky: bool| ToastItem {
+        db_id: i64::from(id),
+        external_id: id,
         app_name: String::new(),
-        summary: "Test".to_string(),
+        summary: format!("Toast {id}"),
         body: String::new(),
-        urgency: u8::MAX,
+        urgency: if sticky { 2 } else { 1 },
         actions: Vec::new(),
-        remaining_ms: 0,
-        sticky_critical: true,
+        remaining_ms: 4000,
+        sticky_critical: sticky,
     };
-    assert!(edge_item.sticky_critical);
-    assert_eq!(edge_item.external_id, u32::MAX);
+    let mut q = VecDeque::new();
+    push_toast_into_queue(&mut q, make_item(1, true));
+    push_toast_into_queue(&mut q, make_item(2, false));
+    push_toast_into_queue(&mut q, make_item(3, true));
+    push_toast_into_queue(&mut q, make_item(4, false));
+    push_toast_into_queue(&mut q, make_item(5, false));
+    let ids: Vec<u32> = q.iter().map(|t| t.external_id).collect();
+    assert_eq!(ids, vec![1, 3, 4, 5]);
+
+    // When every queued item is sticky_critical, evict the oldest item overall.
+    let mut all_sticky = VecDeque::new();
+    for id in 1..=5 {
+        push_toast_into_queue(&mut all_sticky, make_item(id, true));
+    }
+    let sticky_ids: Vec<u32> = all_sticky.iter().map(|t| t.external_id).collect();
+    assert_eq!(sticky_ids, vec![2, 3, 4, 5]);
 
     // Fixed: `ensure_timer_running` uses `saturating_sub` for `remaining_ms` and forwards
     // `toast.db_id` on expiry; `sync_visible_toasts` starts the timer when non-sticky items are
@@ -264,8 +276,8 @@ fn sanitize_toast_text_multibyte_boundaries_and_locale_purity() {
     let adv = "\u{202E}\x00\u{0085}Hi\u{00A0}\t\r\n\x1b[32m世界\u{3000}\u{2069}\x7f";
     let sl = sanitize_toast_text(adv, 64, true);
     let ml = sanitize_toast_text(adv, 64, false);
-    // `\t\r\n` each map to a separate ASCII space in single-line mode (no collapsing).
-    assert_eq!(sl, "Hi\u{00A0}   [32m世界\u{3000}");
+    // NEL (`\u{0085}`), `\u{00A0}\t\r\n`, and `\u{3000}` each collapse to a single ASCII space.
+    assert_eq!(sl, " Hi [32m世界 ");
     assert_eq!(ml, "Hi\u{00A0}\n[32m世界\u{3000}");
     assert_toast_output_clean(&sl, 64, true, "mixed_adv_sl");
     assert_toast_output_clean(&ml, 64, false, "mixed_adv_ml");

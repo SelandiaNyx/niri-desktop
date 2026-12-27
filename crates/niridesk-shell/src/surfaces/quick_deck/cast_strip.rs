@@ -105,15 +105,23 @@ impl CastStripSection {
                 btn.set_label(lbl);
             }
         }
-        let cast_count = model.niri.casts.len();
+        let cast_count = model.niri.casts.values().filter(|c| c.is_active).count();
         if cast_count == 0 {
             if self.bar.is_visible() {
                 self.bar.set_visible(false);
             }
             return;
         }
-        let is_dyn = model.niri.has_dynamic_cast();
-        let has_stoppable = !model.niri.stoppable_session_ids().is_empty();
+        let is_dyn = model
+            .niri
+            .casts
+            .values()
+            .any(|c| c.is_active && c.is_dynamic_target);
+        let has_stoppable = model
+            .niri
+            .casts
+            .values()
+            .any(|c| c.is_active && c.kind == niridesk_sys::NiriCastKind::PipeWire);
         let txt = match (loc, is_dyn) {
             (UiLocale::ZhCn, true) => format!("动态投屏 {cast_count} 路"),
             (UiLocale::ZhCn, false) => format!("活跃投屏 {cast_count} 路"),

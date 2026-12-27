@@ -212,7 +212,14 @@ fn strip_ini_comment(raw: &str) -> &str {
         } else if b == b'"' {
             in_dq = true;
         } else if b == b'\'' {
-            in_sq = true;
+            // Only enter single-quoted mode when `'` starts a token; literal apostrophes inside
+            // unquoted words (e.g. `Name=It's fine # comment`) must not mask inline comments.
+            let starts_quote = i == 0
+                || bytes[i - 1].is_ascii_whitespace()
+                || matches!(bytes[i - 1], b'=' | b',' | b':' | b'(' | b'[' | b'{');
+            if starts_quote {
+                in_sq = true;
+            }
         } else if b == b'#' || b == b';' {
             return raw[..i].trim();
         }

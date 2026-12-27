@@ -445,3 +445,87 @@ use super::templates_helpers::{
             assert_eq!(resolved, raw.trim());
         }
     }
+
+    #[test]
+    fn badges_cover_all_disabled_all_enabled_and_exact_ratio_bounds() {
+        let make_rule = |id: &str, enabled: bool| CustomWindowRule {
+            id: id.to_string(),
+            name: id.to_string(),
+            app_id_regex: "^app$".to_string(),
+            title_regex: None,
+            open_floating: false,
+            open_maximized: false,
+            open_fullscreen: false,
+            opacity: None,
+            block_out_from_screencast: false,
+            default_column_width_proportion: None,
+            open_on_workspace: None,
+            enabled,
+        };
+
+        let all_off = [make_rule("a", false), make_rule("b", false)];
+        assert_eq!(format_rules_badge(&all_off, UiLocale::EnUs), "0 / 2 Active");
+        assert_eq!(format_rules_badge(&all_off, UiLocale::ZhCn), "0 / 2 条已启用");
+
+        let all_on = [make_rule("a", true), make_rule("b", true)];
+        assert_eq!(format_rules_badge(&all_on, UiLocale::EnUs), "2 / 2 Active");
+        assert_eq!(format_rules_badge(&all_on, UiLocale::ZhCn), "2 / 2 条已启用");
+
+        assert_eq!(
+            format_opacity_badge(MIN_WINDOW_RULE_OPACITY, UiLocale::EnUs),
+            format!("Opacity {}%", (MIN_WINDOW_RULE_OPACITY * 100.0).round() as u32)
+        );
+        assert_eq!(
+            format_opacity_badge(MAX_WINDOW_RULE_OPACITY, UiLocale::ZhCn),
+            format!("透明度 {}%", (MAX_WINDOW_RULE_OPACITY * 100.0).round() as u32)
+        );
+        assert_eq!(
+            format_opacity_badge(-0.0, UiLocale::EnUs),
+            format!("Opacity {}%", (MIN_WINDOW_RULE_OPACITY * 100.0).round() as u32)
+        );
+        assert_eq!(
+            format_width_badge(0.505, UiLocale::EnUs),
+            "Width 51%"
+        );
+
+        for loc in UiLocale::ALL {
+            assert_eq!(
+                validate_single_language_copy(loc, &format_opacity_badge(0.75, loc)),
+                Ok(())
+            );
+            assert_eq!(
+                validate_single_language_copy(loc, &format_width_badge(0.33, loc)),
+                Ok(())
+            );
+            assert_eq!(
+                validate_single_language_copy(loc, &format_rules_badge(&all_on, loc)),
+                Ok(())
+            );
+            assert_eq!(
+                validate_single_language_copy(loc, &format_workspace_badge("   ", loc)),
+                Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_name_and_escape_regex_handle_already_anchored_and_trimmed_inputs() {
+        // Already-anchored strings are escaped literally so they never double-anchor unescaped.
+        let anchored = escape_exact_regex_anchor("^firefox$");
+        assert_eq!(anchored, r"^\^firefox\$$");
+        assert!(validate_window_rule_regex(&anchored).is_ok());
+
+        // Non-empty input with surrounding Unicode whitespace is trimmed and takes priority.
+        assert_eq!(
+            resolve_window_rule_name("\u{3000}My Rule\u{00A0}", Some("Old"), "^a$", 2, UiLocale::EnUs),
+            "My Rule"
+        );
+        // Whitespace-only existing name falls back to app_pat instead of returning blanks.
+        assert_eq!(
+            resolve_window_rule_name("", Some("\t  \n"), "^term$", 4, UiLocale::EnUs),
+            "^term$"
+        );
+        // Unicode/emoji in workspace badge and picked window status are preserved intact.
+        assert!(format_workspace_badge("工作", UiLocale::ZhCn).contains("工作"));
+        assert!(format_picked_window_status("画中画🚀", UiLocale::EnUs).contains("画中画🚀"));
+    }

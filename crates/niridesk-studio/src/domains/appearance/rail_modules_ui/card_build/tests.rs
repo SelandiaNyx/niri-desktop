@@ -446,3 +446,62 @@ fn build_capsule_all_error_variants_are_distinct_across_locales() {
         assert_ne!(zh, en, "localized error copy should differ for {kind:?}");
     }
 }
+
+#[test]
+fn build_capsule_id_slug_handles_exact_18_char_boundary_and_punctuation() {
+    // Only `api_2` exists: base slug `api` is still free and must be reused.
+    let existing = vec![dummy_capsule("api_2", "API 2")];
+    let reused = build_capsule_from_inputs(
+        CapsuleKindChoice::LocalPort,
+        "API",
+        "8080",
+        &existing,
+        UiLocale::EnUs,
+    )
+    .expect("base slug should be selected when only _2 exists");
+    assert_eq!(reused.id, "api");
+
+    // 17, 18, and 19 ASCII character labels cap the derived ID at 18 chars.
+    for (len, expected_len) in [(17, 17), (18, 18), (19, 18)] {
+        let label = "a".repeat(len);
+        let cap = build_capsule_from_inputs(
+            CapsuleKindChoice::LocalPort,
+            &label,
+            "9001",
+            &[],
+            UiLocale::EnUs,
+        )
+        .expect("ASCII label should succeed");
+        assert_eq!(cap.id.len(), expected_len, "label len={len}");
+        assert_eq!(cap.id, "a".repeat(expected_len));
+    }
+
+    // Punctuation collapses cleanly without leading/trailing underscores.
+    let punct = build_capsule_from_inputs(
+        CapsuleKindChoice::LocalPort,
+        "  My--API__v2!!  ",
+        "9002",
+        &[],
+        UiLocale::EnUs,
+    )
+    .expect("punctuated label should succeed");
+    assert!(!punct.id.starts_with('_'));
+    assert!(!punct.id.ends_with('_'));
+    assert_eq!(punct.label, "My--API__v2!!");
+}
+
+#[test]
+fn sanitize_capsule_text_handles_combining_marks_and_tight_trailing_space_trim() {
+    // Combining acute accent is preserved; truncation counts Unicode scalar values.
+    assert_eq!(sanitize_capsule_text("e\u{0301}你", 1), "e");
+    assert_eq!(sanitize_capsule_text("e\u{0301}你", 2), "e\u{0301}");
+    assert_eq!(sanitize_capsule_text("e\u{0301}你", 3), "e\u{0301}你");
+
+    // Repeated Unicode whitespace collapses to a single space, and trailing space
+    // exposed right at the truncation boundary is trimmed.
+    let messy = "  \u{202E}one\u{00A0}\u{3000}\u{200B}two\u{FEFF}\r\nthree  ";
+    assert_eq!(sanitize_capsule_text(messy, usize::MAX), "one two three");
+    assert_eq!(sanitize_capsule_text(messy, 4), "one");
+    assert_eq!(sanitize_capsule_text(messy, 5), "one t");
+    assert_eq!(sanitize_capsule_text(messy, 8), "one two");
+}

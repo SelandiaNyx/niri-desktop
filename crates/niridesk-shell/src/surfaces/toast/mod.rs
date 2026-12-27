@@ -35,6 +35,23 @@ use crate::surfaces::{clear_box_children, init_layer_window};
 
 const MAX_VISIBLE_TOASTS: usize = 4;
 
+/// Insert or replace a toast in `q`; when full, evict the oldest non-sticky item first, falling
+/// back to the oldest item overall only if every queued item is `sticky_critical`.
+pub(super) fn push_toast_into_queue(q: &mut VecDeque<ToastItem>, item: ToastItem) {
+    if let Some(existing) = q.iter_mut().find(|t| t.external_id == item.external_id) {
+        *existing = item;
+        return;
+    }
+    if q.len() >= MAX_VISIBLE_TOASTS {
+        if let Some(idx) = q.iter().position(|t| !t.sticky_critical) {
+            q.remove(idx);
+        } else {
+            q.pop_front();
+        }
+    }
+    q.push_back(item);
+}
+
 #[derive(Debug, Clone)]
 pub struct ToastItem {
     pub db_id: i64,
@@ -190,14 +207,7 @@ impl ToastOverlaySurface {
     pub fn push_toast(&self, item: ToastItem) {
         {
             let mut q = self.items.borrow_mut();
-            if let Some(existing) = q.iter_mut().find(|t| t.external_id == item.external_id) {
-                *existing = item;
-            } else {
-                if q.len() >= MAX_VISIBLE_TOASTS {
-                    q.pop_front();
-                }
-                q.push_back(item);
-            }
+            push_toast_into_queue(&mut q, item);
         }
         self.unmap_seq.set(self.unmap_seq.get().wrapping_add(1));
         if !self.window.is_visible() {

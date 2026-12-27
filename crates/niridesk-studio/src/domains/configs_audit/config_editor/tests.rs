@@ -446,3 +446,94 @@ fn save_and_undo_messages_cover_full_matrix_and_sanitize_hostile_errors() {
         }
     }
 }
+
+#[test]
+fn sanitize_editor_display_text_small_caps_and_c1_controls() {
+    assert_eq!(sanitize_editor_display_text("hello", 0), "");
+    assert_eq!(sanitize_editor_display_text("hello", 1), "…");
+    assert_eq!(sanitize_editor_display_text("a", 1), "a");
+    assert_eq!(sanitize_editor_display_text("ab", 2), "ab");
+    assert_eq!(sanitize_editor_display_text("abc", 2), "a…");
+    assert_eq!(sanitize_editor_display_text("a bc", 3), "a…");
+
+    // C1 control range (0x80..=0x9F) must never survive sanitization.
+    let mut c1_payload = String::from("head");
+    for code in 0x80_u32..=0x9F {
+        if let Some(ch) = char::from_u32(code) {
+            c1_payload.push(ch);
+        }
+    }
+    c1_payload.push_str("tail");
+    let cleaned = sanitize_editor_display_text(&c1_payload, EDITOR_ERROR_MAX_CHARS);
+    assert_clean_single_line(&cleaned);
+    assert!(cleaned.starts_with("head") && cleaned.ends_with("tail"));
+
+    // Trailing spaces and invisible chars around the truncation point must not produce " …".
+    let spaced = "a ".repeat(EDITOR_ERROR_MAX_CHARS);
+    let trunc = sanitize_editor_display_text(&spaced, EDITOR_ERROR_MAX_CHARS);
+    assert!(trunc.ends_with('…'));
+    assert!(!trunc.ends_with(" …"));
+    assert!(trunc.chars().count() <= EDITOR_ERROR_MAX_CHARS);
+    assert_clean_single_line(&trunc);
+}
+
+#[test]
+fn guard_predicates_are_monotone_and_async_gating_rejects_control_chars() {
+    for ch in ['\x00', '\n', '\r', '\t', '\x1b', '\u{0085}', '\u{202E}'] {
+        let dirty = format!("niri.layout{ch}");
+        assert!(!should_apply_async_editor_result(
+            7,
+            7,
+            Some(&dirty),
+            "niri.layout"
+        ));
+    }
+    assert!(!should_apply_async_editor_result(0, 1, Some("a"), "a"));
+    assert!(!should_apply_async_editor_result(1, 0, Some("a"), "a"));
+
+    // Flipping any guard lock from false -> true can never turn a false predicate into true.
+    for mask in 0u8..16 {
+        let (a, b, c, d) = (
+            mask & 1 != 0,
+            mask & 2 != 0,
+            mask & 4 != 0,
+            mask & 8 != 0,
+        );
+        let base_edit = can_edit_editor_buffer(a, b, c, d);
+        let base_save = can_save_editor_buffer(a, b, c, d);
+        assert!(base_edit || !can_edit_editor_buffer(true, b, c, d));
+        assert!(base_edit || !can_edit_editor_buffer(a, true, c, d));
+        assert!(base_edit || !can_edit_editor_buffer(a, b, true, d));
+        assert!(base_edit || !can_edit_editor_buffer(a, b, c, true));
+        assert!(base_save || !can_save_editor_buffer(true, b, c, d));
+        assert!(base_save || !can_save_editor_buffer(a, true, c, d));
+        assert!(base_save || !can_save_editor_buffer(a, b, true, d));
+        assert!(base_save || !can_save_editor_buffer(a, b, c, true));
+    }
+}
+
+#[test]
+fn save_and_undo_messages_handle_empty_missing_tool_and_exact_error_bounds() {
+    let exact_ok: String = std::iter::repeat_n('错', EDITOR_ERROR_MAX_CHARS).collect();
+    let exact_over: String = std::iter::repeat_n('错', EDITOR_ERROR_MAX_CHARS + 1).collect();
+    let outcomes = [
+        LiveReloadOutcome::MissingTool(""),
+        LiveReloadOutcome::MissingTool("\u{202E}\u{0080}\t"),
+        LiveReloadOutcome::Failed(exact_ok),
+        LiveReloadOutcome::Failed(exact_over),
+    ];
+    for loc in UiLocale::ALL {
+        for outcome in &outcomes {
+            for is_polkit in [false, true] {
+                let (warn, msg) = format_save_success_message(is_polkit, outcome, loc);
+                assert_eq!(warn, matches!(outcome, LiveReloadOutcome::Failed(_)));
+                assert!(!msg.is_empty());
+                assert_clean_single_line(&msg);
+            }
+            let (warn, msg) = format_undo_success_message(outcome, loc);
+            assert_eq!(warn, matches!(outcome, LiveReloadOutcome::Failed(_)));
+            assert!(!msg.is_empty());
+            assert_clean_single_line(&msg);
+        }
+    }
+}

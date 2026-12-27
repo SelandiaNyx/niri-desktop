@@ -451,3 +451,56 @@ fn pure_segmented_activation_custom_enum_and_callback_truth_table() {
         }
     }
 }
+
+#[test]
+fn pure_segmented_activation_preserves_nfc_nfd_zwj_and_homoglyphs() {
+    let nfc = "\u{00E9}";
+    let nfd = "e\u{0301}";
+    assert!(should_activate_option(nfc, nfc, false));
+    assert!(should_activate_option(nfd, nfd, false));
+    assert!(!should_activate_option(nfc, nfd, false));
+
+    let zwj_dev = "👨\u{200D}💻";
+    let plain_pair = "👨💻";
+    assert!(should_activate_option(zwj_dev, zwj_dev, false));
+    assert!(!should_activate_option(zwj_dev, plain_pair, false));
+
+    let latin_a = "admin";
+    let cyrillic_a = "\u{0430}dmin";
+    assert!(should_activate_option(latin_a, latin_a, false));
+    assert!(!should_activate_option(latin_a, cyrillic_a, false));
+}
+
+#[test]
+fn pure_segmented_activation_signed_and_unsigned_extremes() {
+    for (a, b) in [
+        (i64::MIN, i64::MIN),
+        (i64::MAX, i64::MAX),
+        (0_i64, -1_i64),
+        (i64::MIN, i64::MAX),
+    ] {
+        assert_eq!(should_activate_option(a, b, false), a == b);
+        assert!(!should_activate_option(a, b, true));
+    }
+
+    for (a, b) in [
+        (0_u64, 0_u64),
+        (u64::MAX, u64::MAX),
+        (0_u64, u64::MAX),
+        (1_u64, u64::MAX - 1),
+    ] {
+        assert_eq!(should_activate_option(a, b, false), a == b);
+        assert!(!should_activate_option(a, b, true));
+    }
+}
+
+#[test]
+fn pure_tile_grid_helpers_match_dense_range_contracts() {
+    for cols in 0_u32..=64 {
+        assert_eq!(clamp_grid_max_cols(cols), cols.max(1));
+    }
+    for width in -64_i32..=64 {
+        let expected = (width > 0).then_some(width);
+        assert_eq!(normalize_min_child_width(width), expected);
+    }
+}

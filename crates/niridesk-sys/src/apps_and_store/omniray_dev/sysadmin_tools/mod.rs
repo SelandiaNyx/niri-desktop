@@ -44,7 +44,8 @@
 //! - `grid_cipher_tools`: ASCII Caesar shift (`caesar`), 5x5 Four-Square digraph cipher (`four_square`), and 28-symbol Straddling Checkerboard (`straddling`).
 //! - `wire_text_tools`: RFC 2045 Quoted-Printable (`qp`), DJB Netstring (`netstr`), and A=1..Z=26 letter-index cipher (`a1z26`).
 //! - `wire_frame_tools`: ASCII Run-Length Encoding (`rle`), BitTorrent Bencode (`bencode`), and two's-complement LRC + XOR BCC (`lrc`).
-//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, `tests_v11`, `tests_v12`, `tests_v13`, `tests_v14`, `tests_v15`, `tests_v16`, `tests_v17`, `tests_v18`, `tests_v19`, `tests_v20`, `tests_v21`, `tests_v22`, `tests_v23`, `tests_v24`, `tests_v25`, `tests_v26`, `tests_v27`, `tests_v28`, `tests_v29`, `tests_v30`, `tests_v31`, `tests_v32`, `tests_v33`, `tests_v34`, `tests_v35`, `tests_v36`, `tests_v37`, `tests_v38`, `tests_v39`, `tests_v40`, `tests_v41`, & `tests_v42`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, v11 slug/glob/IEEE-754 tools, v12 `wc`/`rot13`/`dur` tools, v13 `b32`/`json`/`roman` tools, v14 `gcd`/`prime`/`entropy` tools, v15 `lev`/`morse`/`url` tools, v16 `contrast`/`subnet`/`puny` tools, v17 `uuid5`/`b58`/`comb` tools, v18 `ip6`/`b85`/`ham` tools, v19 `cidr6`/`ulid`/`fnv` tools, v20 `uuid7`/`crc16`/`endian` tools, v21 `b64u`/`varint`/`ipint` tools, v22 `adler`/`ieee64`/`mask6` tools, v23 `fletcher`/`ieee16`/`q16` tools, v24 `crc8`/`gray`/`xxh32` tools, v25 `siphash`/`bcd`/`luhn` tools, v26 `damm`/`isbn`/`ean` tools, v27 `verhoeff`/`iban`/`vin` tools, v28 `crc32c`/`b62`/`z85` tools, v29 `crc64`/`vlq`/`b36` tools, v30 `cobs`/`geohash`/`b91` tools, v31 `crc24`/`b45`/`b32c` tools, v32 `bech32`/`b58c`/`nato` tools, v33 `braille`/`soundex`/`polybius` tools, v34 `atbash`/`vigenere`/`bacon` tools, v35 `playfair`/`railfence`/`tapcode` tools, v36 `rot47`/`affine`/`beaufort` tools, v37 `scytale`/`bifid`/`autokey` tools, v38 `gronsfeld`/`porta`/`trifid` tools, v39 `adfgvx`/`nihilist`/`columnar` tools, v40 `caesar`/`four_square`/`straddling` tools, v41 `qp`/`netstr`/`a1z26` tools, and v42 `rle`/`bencode`/`lrc` tools plus Unicode whitespace split safety.
+//! - `embedded_wire_tools`: Intel HEX record codec (`ihex`), NMEA-0183 XOR checksum codec (`nmea`), and ISO 7064 MOD-97-10 check digits (`mod97`).
+//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, `tests_v11`, `tests_v12`, `tests_v13`, `tests_v14`, `tests_v15`, `tests_v16`, `tests_v17`, `tests_v18`, `tests_v19`, `tests_v20`, `tests_v21`, `tests_v22`, `tests_v23`, `tests_v24`, `tests_v25`, `tests_v26`, `tests_v27`, `tests_v28`, `tests_v29`, `tests_v30`, `tests_v31`, `tests_v32`, `tests_v33`, `tests_v34`, `tests_v35`, `tests_v36`, `tests_v37`, `tests_v38`, `tests_v39`, `tests_v40`, `tests_v41`, `tests_v42`, & `tests_v43`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, v11 slug/glob/IEEE-754 tools, v12 `wc`/`rot13`/`dur` tools, v13 `b32`/`json`/`roman` tools, v14 `gcd`/`prime`/`entropy` tools, v15 `lev`/`morse`/`url` tools, v16 `contrast`/`subnet`/`puny` tools, v17 `uuid5`/`b58`/`comb` tools, v18 `ip6`/`b85`/`ham` tools, v19 `cidr6`/`ulid`/`fnv` tools, v20 `uuid7`/`crc16`/`endian` tools, v21 `b64u`/`varint`/`ipint` tools, v22 `adler`/`ieee64`/`mask6` tools, v23 `fletcher`/`ieee16`/`q16` tools, v24 `crc8`/`gray`/`xxh32` tools, v25 `siphash`/`bcd`/`luhn` tools, v26 `damm`/`isbn`/`ean` tools, v27 `verhoeff`/`iban`/`vin` tools, v28 `crc32c`/`b62`/`z85` tools, v29 `crc64`/`vlq`/`b36` tools, v30 `cobs`/`geohash`/`b91` tools, v31 `crc24`/`b45`/`b32c` tools, v32 `bech32`/`b58c`/`nato` tools, v33 `braille`/`soundex`/`polybius` tools, v34 `atbash`/`vigenere`/`bacon` tools, v35 `playfair`/`railfence`/`tapcode` tools, v36 `rot47`/`affine`/`beaufort` tools, v37 `scytale`/`bifid`/`autokey` tools, v38 `gronsfeld`/`porta`/`trifid` tools, v39 `adfgvx`/`nihilist`/`columnar` tools, v40 `caesar`/`four_square`/`straddling` tools, v41 `qp`/`netstr`/`a1z26` tools, v42 `rle`/`bencode`/`lrc` tools, and v43 `ihex`/`nmea`/`mod97` tools plus Unicode whitespace split safety.
 //!
 //! - **Explicitly does NOT own**: Core crypto/encoding/CIDR tools (`core_tools.rs`) or launcher UI.
 
@@ -61,6 +62,7 @@ mod crypto_text_tools;
 mod data_tools;
 mod dev_calc;
 mod dev_formats;
+mod embedded_wire_tools;
 mod encoding_tools;
 mod fs_codec_tools;
 mod grid_cipher_tools;
@@ -170,6 +172,8 @@ mod tests_v40;
 mod tests_v41;
 #[cfg(test)]
 mod tests_v42;
+#[cfg(test)]
+mod tests_v43;
 
 pub(super) use addr_phonetic_tools::{eval_b58c, eval_bech32, eval_nato};
 pub(super) use arch_vercmp::eval_arch_vercmp;
@@ -186,6 +190,7 @@ pub(super) use crypto_text_tools::{eval_case, eval_crc32, eval_sha512};
 pub(super) use data_tools::{eval_bits, eval_hex, eval_ip};
 pub(super) use dev_calc::{eval_base, eval_freq, eval_netmask, eval_period, eval_ppi};
 pub(super) use dev_formats::{eval_glob, eval_ieee, eval_slug};
+pub(super) use embedded_wire_tools::{eval_ihex, eval_mod97, eval_nmea};
 pub(super) use encoding_tools::{eval_b32, eval_json, eval_roman};
 pub(super) use fs_codec_tools::{eval_b62, eval_crc32c, eval_z85};
 pub(super) use grid_cipher_tools::{eval_caesar, eval_four_square, eval_straddling};

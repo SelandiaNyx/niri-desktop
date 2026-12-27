@@ -28,6 +28,7 @@ use crate::state::UiEvent;
 pub(super) fn sanitize_toast_text(s: &str, max_chars: usize, single_line: bool) -> String {
     let mut out = String::with_capacity(s.len().min(max_chars.saturating_mul(4)));
     let mut count = 0_usize;
+    let mut prev_space = false;
     for ch in s.chars() {
         if count >= max_chars {
             break;
@@ -36,12 +37,17 @@ pub(super) fn sanitize_toast_text(s: &str, max_chars: usize, single_line: bool) 
             continue;
         }
         if single_line {
-            if matches!(ch, '\r' | '\n' | '\t') {
-                out.push(' ');
-                count += 1;
+            // Check whitespace before control so VT/FF/NEL and all Unicode WS map to `' '`.
+            if ch.is_whitespace() {
+                if !prev_space {
+                    out.push(' ');
+                    count += 1;
+                    prev_space = true;
+                }
             } else if !ch.is_control() {
                 out.push(ch);
                 count += 1;
+                prev_space = false;
             }
         } else if ch == '\n' {
             out.push('\n');
@@ -56,7 +62,7 @@ pub(super) fn sanitize_toast_text(s: &str, max_chars: usize, single_line: bool) 
 
 /// Sanitize and trim a toast action button label, returning `None` if empty/whitespace/Bidi-only.
 pub(super) fn sanitize_action_label(lbl: &str) -> Option<String> {
-    let cleaned = sanitize_toast_text(lbl, 32, true);
+    let cleaned = sanitize_toast_text(lbl.trim(), 32, true);
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         None
@@ -141,7 +147,7 @@ pub(super) fn build_toast_card(
     card.set_halign(gtk4::Align::End);
 
     let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let clean_app = sanitize_toast_text(&item.app_name, 64, true);
+    let clean_app = sanitize_toast_text(item.app_name.trim(), 64, true);
     let app_trimmed = clean_app.trim();
     let app_lbl = gtk4::Label::new(Some(if app_trimmed.is_empty() {
         tr(loc, "系统通知", "Notification")
@@ -181,7 +187,7 @@ pub(super) fn build_toast_card(
     top.append(&close_btn);
     card.append(&top);
 
-    let sum_snip = sanitize_toast_text(&item.summary, 120, true);
+    let sum_snip = sanitize_toast_text(item.summary.trim(), 120, true);
     if !sum_snip.trim().is_empty() {
         let sum = gtk4::Label::new(Some(sum_snip.trim()));
         sum.add_css_class("nd-toast-title");
@@ -197,7 +203,7 @@ pub(super) fn build_toast_card(
         card.append(&sum);
     }
 
-    let snippet = sanitize_toast_text(&item.body, 140, false);
+    let snippet = sanitize_toast_text(item.body.trim(), 140, false);
     if !snippet.trim().is_empty() {
         let body = gtk4::Label::new(Some(snippet.trim()));
         body.set_use_markup(false);

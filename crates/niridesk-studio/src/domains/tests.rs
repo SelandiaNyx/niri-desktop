@@ -450,3 +450,42 @@ fn coordinator_unwraps_viewport_handles_hidden_cards_and_audits_ancestors() {
         win.close();
     });
 }
+
+#[test]
+fn sanitize_and_bidi_adjacent_boundaries_plus_search_edge_cases() {
+    // Adjacent non-format scalars immediately outside the 17 Bidi/invisible ranges must not match.
+    for adjacent in [
+        '\u{061B}', '\u{061D}', '\u{200A}', '\u{2010}', '\u{2029}', '\u{202F}', '\u{205F}',
+        '\u{2061}', '\u{2065}', '\u{206A}', '\u{FEFE}', '\u{FF00}',
+    ] {
+        assert!(
+            !is_bidi_or_invisible_format(adjacent),
+            "false positive at U+{:04X}",
+            adjacent as u32
+        );
+    }
+
+    // Combining diacritics survive; trailing Unicode whitespace before ellipsis is trimmed.
+    assert_eq!(sanitize_single_line("cafe\u{0301}", 16), "cafe\u{0301}");
+    assert_eq!(sanitize_single_line("ab\u{00A0}\u{3000}cd", 4), "ab…");
+    assert_eq!(sanitize_single_line("alpha", usize::MAX), "alpha");
+    assert_eq!(sanitize_single_line("🚀🔧", 1), "…");
+    assert_eq!(sanitize_single_line("🚀🔧", 2), "🚀🔧");
+    assert_eq!(
+        sanitize_single_line_optional("\u{202E}ok\u{2069}", usize::MAX),
+        Some("ok".to_string())
+    );
+
+    // Search scoring: case folding, duplicate tokens, empty haystack, and punctuation-only query.
+    assert_eq!(score_search_match("PIPEWIRE", &["pipewire"], &[]), Some(120));
+    assert_eq!(score_search_match("ok ok", &["ok"], &[]), Some(240));
+    assert_eq!(score_search_match("missing", &[], &[]), None);
+    assert_eq!(score_search_match("---", &["audio-wire"], &[]), None);
+    assert_eq!(score_search_match("!!!", &["audio-wire"], &[]), None);
+
+    // Scroll math: negative upper bounds and tiny positive subnormal values stay finite and >= 0.
+    assert_eq!(compute_settled_scroll_y(10.0, -100.0, 500.0), 0.0);
+    assert_eq!(compute_centered_pill_x(10.0, 20.0, -100.0, 500.0), 0.0);
+    assert_eq!(compute_settled_scroll_y(f64::MIN_POSITIVE, 100.0, 50.0), 0.0);
+    assert!(compute_centered_pill_x(f64::MIN_POSITIVE, 10.0, 100.0, 50.0).is_finite());
+}

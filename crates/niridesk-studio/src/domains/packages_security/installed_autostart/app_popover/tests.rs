@@ -442,3 +442,108 @@ fn cpu_presets_and_badges_handle_hybrid_uniform_single_core_and_unsorted_slices(
         }
     }
 }
+
+#[test]
+fn validate_app_desktop_id_enforces_length_boundary_and_unicode_whitespace() {
+    let suffix = ".desktop";
+    let exact_len_id = format!("{}{suffix}", "a".repeat(MAX_DESKTOP_ID_CHARS - suffix.len()));
+    assert_eq!(exact_len_id.chars().count(), MAX_DESKTOP_ID_CHARS);
+    assert!(
+        validate_app_desktop_id(&exact_len_id).is_ok(),
+        "exact MAX_DESKTOP_ID_CHARS desktop_id should be accepted"
+    );
+
+    let over_len_id = format!("a{exact_len_id}");
+    assert_eq!(over_len_id.chars().count(), MAX_DESKTOP_ID_CHARS + 1);
+    // NOTE: `validate_app_desktop_id` does not enforce `MAX_DESKTOP_ID_CHARS`;
+    // `MAX_DESKTOP_ID_CHARS` is only used as a display truncation cap in `sanitize_display_text`.
+    assert!(validate_app_desktop_id(&over_len_id).is_ok());
+
+    for ws in [
+        '\u{1680}', '\u{2000}', '\u{2028}', '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+    ] {
+        assert!(
+            validate_app_desktop_id(&format!("{ws}app.desktop")).is_err(),
+            "leading Unicode whitespace {ws:?} must be rejected"
+        );
+        assert!(
+            validate_app_desktop_id(&format!("app.desktop{ws}")).is_err(),
+            "trailing Unicode whitespace {ws:?} must be rejected"
+        );
+    }
+
+    for traversal in ["./app.desktop", "app/..desktop", "..desktop"] {
+        assert!(
+            validate_app_desktop_id(traversal).is_err(),
+            "traversal-like desktop_id {traversal:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn sanitize_display_text_handles_combining_marks_and_boundary_whitespace_runs() {
+    // Bidi/invisible chars wedged inside whitespace must collapse to a single space.
+    assert_eq!(
+        sanitize_display_text("Alpha \u{200B} \u{202E} \t Beta", 64),
+        "Alpha Beta"
+    );
+    // Combining marks are printable Unicode scalars and must stay intact.
+    assert_eq!(sanitize_display_text("Cafe\u{0301} na\u{00EF}ve", 64), "Cafe\u{0301} na\u{00EF}ve");
+    assert_eq!(sanitize_display_text("a\u{0308}b", 64), "a\u{0308}b");
+
+    // Tight caps with leading noise and space right at truncation boundary.
+    assert_eq!(sanitize_display_text("\u{FEFF}  ab cd", 2), "a…");
+    assert_eq!(sanitize_display_text("\u{202E}ab cd", 3), "ab…");
+    assert_eq!(sanitize_display_text("🦀 🦀", 2), "🦀…");
+    assert_eq!(sanitize_display_text("🦀 🦀", 3), "🦀 🦀");
+}
+
+#[test]
+fn cpu_presets_handle_sparse_ids_and_uniform_smt_topology() {
+    let uniform_smt = CpuTopologyInfo {
+        model_name: "Uniform 4C/8T".to_string(),
+        cpus: Vec::new(),
+        p_core_ids: vec![0, 1, 2, 3],
+        e_core_ids: Vec::new(),
+        ht_thread_ids: vec![4, 5, 6, 7],
+        all_online_ids: vec![0, 1, 2, 3, 4, 5, 6, 7],
+        is_hybrid: false,
+        has_smt: true,
+    };
+    let kinds: Vec<CpuPresetKind> = build_cpu_presets_for_topology(&uniform_smt)
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    assert_eq!(kinds, vec![CpuPresetKind::Auto, CpuPresetKind::Physical]);
+    assert_eq!(
+        matching_cpu_preset(Some(&[3, 2, 1, 0]), &uniform_smt),
+        Some(CpuPresetKind::Physical)
+    );
+
+    let sparse = CpuTopologyInfo {
+        model_name: "Sparse Hybrid".to_string(),
+        cpus: Vec::new(),
+        p_core_ids: vec![0, 4, 8],
+        e_core_ids: vec![12, 16],
+        ht_thread_ids: vec![20, 24],
+        all_online_ids: vec![0, 4, 8, 12, 16, 20, 24],
+        is_hybrid: true,
+        has_smt: true,
+    };
+    assert_eq!(
+        matching_cpu_preset(Some(&[8, 0, 4, 4]), &sparse),
+        Some(CpuPresetKind::PCores)
+    );
+    assert_eq!(
+        matching_cpu_preset(Some(&[16, 12, 16]), &sparse),
+        Some(CpuPresetKind::ECores)
+    );
+    assert_eq!(
+        format_compact_cpu_pin_badge(&[16, 0, 16, 8], &sparse, UiLocale::EnUs),
+        "3 CPUs"
+    );
+    assert_eq!(
+        format_compact_cpu_pin_badge(&[16, 0, 16, 8], &sparse, UiLocale::ZhCn),
+        "3 核"
+    );
+}

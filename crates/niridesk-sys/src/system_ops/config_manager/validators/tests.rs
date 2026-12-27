@@ -493,10 +493,10 @@ fn structured_validators_edge_cases_and_documented_quirks() {
     assert!(validate_toml_or_ini("[a.\"b]c\"]\n", true).is_ok());
     assert!(validate_toml_or_ini("[a] [b]\n", true).is_err());
     assert!(validate_toml_or_ini("[[a]] [[b]]\n", true).is_err());
-    // NOTE: `strip_ini_comment` enters `in_sq = true` on literal apostrophes, so `#` after an
-    // apostrophe is retained as part of the value rather than stripped as an inline comment.
+    // Literal apostrophes inside unquoted words do not enter `in_sq`, so inline `#` comments strip.
     assert!(validate_ini_or_conf_text("Name=It's fine # comment\n").is_ok());
-    assert!(validate_ini_or_conf_text("Name=It's fine # \"unclosed\n").is_err());
+    assert!(validate_ini_or_conf_text("Name=It's fine # \"unclosed\n").is_ok());
+    assert!(validate_ini_or_conf_text("Name='keep # inside' # \"unclosed\n").is_ok());
 }
 
 #[test]

@@ -148,8 +148,13 @@ pub(crate) fn build_stage_rail_state(model: &ShellModel) -> StageRailState {
         unread_notifications: model.snapshot.unread_notifications.min(999) as u16,
         dnd_enabled: model.snapshot.dnd_enabled,
         perf_mode: perf_mode_stage_slug(model.snapshot.perf_mode).to_string(),
-        active_cast_count: u8::try_from(model.niri.casts.len()).unwrap_or(u8::MAX),
-        active_cast_dynamic: model.niri.has_dynamic_cast(),
+        active_cast_count: u8::try_from(model.niri.casts.values().filter(|c| c.is_active).count())
+            .unwrap_or(u8::MAX),
+        active_cast_dynamic: model
+            .niri
+            .casts
+            .values()
+            .any(|c| c.is_active && c.is_dynamic_target),
         active_cast_label: project_active_cast_label(model),
         ui_icons,
         show_workspaces: model.rail_layout.show_workspaces,

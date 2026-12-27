@@ -447,3 +447,90 @@ fn mock_greetd_server_refuses_symlink_and_regular_file_and_sets_0600_mode() {
     let mode = fs::symlink_metadata(server.socket_path()).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 }
+
+#[test]
+fn wire_codec_exact_max_frame_bytes_boundary() {
+    // JSON envelope `{"type":"create_session","username":"..."}` has fixed overhead.
+    let empty_req = GreetdRequest::CreateSession { username: String::new() };
+    let mut empty_wire = Vec::new();
+    write_wire_message(&mut empty_wire, &empty_req).unwrap();
+    let overhead = empty_wire.len() - 4;
+    let max_username_len = MAX_FRAME_BYTES - overhead;
+
+    let exact_req = GreetdRequest::CreateSession { username: "a".repeat(max_username_len) };
+    let mut exact_wire = Vec::new();
+    write_wire_message(&mut exact_wire, &exact_req).unwrap();
+    assert_eq!(exact_wire.len() - 4, MAX_FRAME_BYTES);
+    assert_eq!(read_wire_message::<_, GreetdRequest>(&mut &exact_wire[..]).unwrap(), exact_req);
+
+    let over_by_one = GreetdRequest::CreateSession { username: "a".repeat(max_username_len + 1) };
+    let mut out = Vec::new();
+    let err = write_wire_message(&mut out, &over_by_one).unwrap_err();
+    assert!(matches!(err, GreetdIpcError::InvalidFrameLength(n) if n == MAX_FRAME_BYTES + 1));
+    assert!(out.is_empty());
+}
+
+#[test]
+fn cancel_active_session_and_drive_challenge_handle_dropped_peer_gracefully() {
+    let (client_end, server_end) = UnixStream::pair().unwrap();
+    drop(server_end);
+    // Must not panic when peer closed before CancelSession.
+    cancel_active_session(GreetdClient::from_stream(client_end));
+
+    let (client_end2, server_end2) = UnixStream::pair().unwrap();
+    drop(server_end2);
+    let mut otp = b"987654".to_vec();
+    let err = drive_challenge_response(
+        GreetdClient::from_stream(client_end2),
+        &mut otp,
+        vec!["niri-session".into()],
+        vec![],
+    );
+    assert!(matches!(err, Err(GreetdIpcError::Io(_))));
+    assert!(otp.iter().all(|&b| b == 0), "OTP secret must be zeroized on dropped peer");
+}
+
+#[test]
+fn greetd_ipc_error_display_is_non_empty_for_all_variants() {
+    let cases = [
+        GreetdIpcError::InvalidFrameLength(0),
+        GreetdIpcError::InvalidUtf8Secret,
+        GreetdIpcError::TooManyPamRounds,
+        GreetdIpcError::Io(io::Error::new(io::ErrorKind::BrokenPipe, "pipe broke")),
+        GreetdIpcError::Connect {
+            path: PathBuf::from("/run/nonexistent.sock"),
+            source: io::Error::new(io::ErrorKind::NotFound, "missing"),
+        },
+    ];
+    for err in cases {
+        let msg = err.to_string();
+        assert!(!msg.trim().is_empty(), "empty Display for {err:?}");
+    }
+}
+
+#[test]
+fn mock_greetd_server_handles_unicode_banner_and_empty_start_env() {
+    let tmp = TempDir::new("unicode-banner");
+    let banner_text = format!("欢迎 {} 🔑", ALL_17_BIDI[0]);
+    let server = MockGreetdServer::spawn(
+        tmp.join("greetd.sock"),
+        mock_cfg("pässwörd-🚀", Some(&banner_text), None),
+    )
+    .expect("spawn mock greetd");
+
+    let mut pw = "pässwörd-🚀".as_bytes().to_vec();
+    let outcome = drive_initial_login(
+        server.socket_path(),
+        "alice",
+        &mut pw,
+        vec!["niri-session".to_string()],
+        Vec::new(),
+    )
+    .expect("login roundtrip");
+    assert!(pw.iter().all(|&b| b == 0));
+    assert!(matches!(outcome, AuthFlowOutcome::SessionStarted));
+
+    let transcript = server.transcript();
+    assert_eq!(transcript.started_cmd, Some(vec!["niri-session".to_string()]));
+    assert_eq!(transcript.started_env, Some(Vec::new()));
+}

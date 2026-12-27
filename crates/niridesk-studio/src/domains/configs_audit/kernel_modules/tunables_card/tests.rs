@@ -446,3 +446,84 @@ fn tunables_card_widget_copy_passes_strict_single_language_audit() {
         assert_single_language(loc, tr(loc, "应用", "Apply"));
     }
 }
+
+#[test]
+fn thp_badge_copy_rejects_case_variants_padding_and_empty_inputs() {
+    let invalid_modes = [
+        "",
+        " ",
+        "MADVISE",
+        "Always",
+        "NEVER",
+        " madvise",
+        "madvise ",
+        "always\n",
+        "never\t",
+        "\u{202E}madvise",
+        "madvise\u{200B}",
+        "unknown",
+    ];
+    for mode in invalid_modes {
+        for loc in LOCALES {
+            let (label, kind) = thp_badge_copy(mode, loc);
+            assert_eq!(kind, BadgeKind::Neutral, "mode={mode:?} loc={loc:?}");
+            assert!(!label.is_empty());
+            assert_single_language(loc, label);
+            for ch in label.chars() {
+                assert!(!ch.is_control() && !is_bidi_or_invisible_format(ch));
+            }
+        }
+    }
+}
+
+#[test]
+fn format_vm_readout_handles_partial_options_and_hostile_thp_strings() {
+    let swappiness_opts = [None, Some(0), Some(60), Some(100), Some(u32::MAX)];
+    let max_map_opts = [None, Some(65_530), Some(1_048_576), Some(u64::MAX)];
+    let hostile_thp = format!(
+        "madvise{}\x1b[31m\u{0085}\u{3000}",
+        ALL_17_BIDI_CHARS.iter().copied().collect::<String>()
+    );
+    for &sw in &swappiness_opts {
+        for &mm in &max_map_opts {
+            let snap = KernelTunablesSnapshot {
+                thp_enabled: hostile_thp.clone(),
+                thp_defrag: "defer\u{202E}".into(),
+                vm_swappiness: sw,
+                vm_max_map_count: mm,
+                vm_vfs_cache_pressure: sw,
+                pacman_parallel_downloads: Some(PD_DEFAULT),
+                pacman_color_enabled: false,
+            };
+            for loc in LOCALES {
+                let readout = format_vm_readout(&snap, loc);
+                assert!(!readout.is_empty());
+                assert_single_language(loc, &readout);
+                for ch in readout.chars() {
+                    assert!(
+                        !ch.is_control() && !is_bidi_or_invisible_format(ch),
+                        "dirty char {ch:?} in readout {readout:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sanitize_single_line_handles_emoji_cjk_and_c1_boundary_overflows() {
+    for ch in ['x', '调', '⚙'] {
+        let fit: String = std::iter::repeat_n(ch, 8).collect();
+        let over: String = std::iter::repeat_n(ch, 9).collect();
+        assert_eq!(sanitize_single_line(&fit, 8), fit);
+        let trunc = sanitize_single_line(&over, 8);
+        assert!(trunc.ends_with('…'), "expected ellipsis for {ch:?}");
+        assert!(trunc.chars().count() <= 8);
+    }
+    let mixed = "a\u{0080}\u{009F}\u{202E}调⚙\u{200B}b";
+    let clean = sanitize_single_line(mixed, 16);
+    assert_eq!(clean, "a调⚙b");
+    for ch in clean.chars() {
+        assert!(!ch.is_control() && !is_bidi_or_invisible_format(ch));
+    }
+}

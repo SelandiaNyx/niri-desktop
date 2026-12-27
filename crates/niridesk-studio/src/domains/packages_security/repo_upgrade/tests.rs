@@ -445,3 +445,63 @@ fn format_upgrade_result_banner_covers_all_branches_sanitization_and_truncation(
     );
     validate_single_language_copy(UiLocale::ZhCn, &long_zh).unwrap();
 }
+
+#[test]
+fn format_upgrade_result_banner_handles_exact_unicode_bounds_and_all_bidi_controls() {
+    const ALL_17_BIDI: [char; 17] = [
+        '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+        '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}', '\u{FEFF}',
+    ];
+
+    for ch in ALL_17_BIDI {
+        let only = ch.to_string();
+        let zh = format_upgrade_result_banner(&sample_outcome(true, Some(&only)), UiLocale::ZhCn);
+        assert_eq!(zh, "已完成全系统更新。", "bidi-only {ch:?}");
+        validate_single_language_copy(UiLocale::ZhCn, &zh).unwrap();
+
+        let wrapped = format!("4{ch}2");
+        let en = format_upgrade_result_banner(&sample_outcome(true, Some(&wrapped)), UiLocale::EnUs);
+        assert_eq!(
+            en,
+            "Created Snapper root snapshot #42 and completed full system upgrade.",
+            "bidi-wrapped {ch:?}"
+        );
+        validate_single_language_copy(UiLocale::EnUs, &en).unwrap();
+    }
+
+    // Exact MAX_SNAP_ID_DISPLAY_CHARS boundary: ASCII and multibyte Unicode.
+    for (unit, loc) in [("7", UiLocale::EnUs), ("🦀", UiLocale::ZhCn)] {
+        let exact = unit.repeat(MAX_SNAP_ID_DISPLAY_CHARS);
+        let got_exact = format_upgrade_result_banner(&sample_outcome(true, Some(&exact)), loc);
+        assert!(got_exact.contains(&format!("#{exact}")), "exact cap should not truncate");
+        assert!(!got_exact.contains('…'));
+        validate_single_language_copy(loc, &got_exact).unwrap();
+
+        let over = unit.repeat(MAX_SNAP_ID_DISPLAY_CHARS + 1);
+        let expected_trunc = format!("{}…", unit.repeat(MAX_SNAP_ID_DISPLAY_CHARS - 1));
+        let got_over = format_upgrade_result_banner(&sample_outcome(true, Some(&over)), loc);
+        assert!(got_over.contains(&format!("#{expected_trunc}")), "over cap must truncate with '…'");
+        validate_single_language_copy(loc, &got_over).unwrap();
+    }
+}
+
+#[test]
+fn format_mirror_rtt_badge_ignores_disabled_flag_and_hostile_metadata_fields() {
+    let entry = ArchMirrorEntry {
+        id: usize::MAX,
+        url: "https://\u{202E}evil.example/\x07\n$repo/os/$arch".into(),
+        enabled: false,
+        region_header: Some("\u{2066}Region\x00".into()),
+        comment_header: Some("\u{FEFF}Comment\r\n".into()),
+        rtt_ms: Some(123),
+        probe_status: MirrorProbeStatus::Reachable,
+        probe_detail: Some("\x1b[31merror\u{202E}".into()),
+    };
+
+    for (loc, want) in [(UiLocale::ZhCn, "123ms"), (UiLocale::EnUs, "123ms")] {
+        let (txt, kind) = format_mirror_rtt_badge(&entry, loc);
+        assert_eq!((txt.as_str(), kind), (want, BadgeKind::Ok));
+        validate_single_language_copy(loc, &txt).unwrap();
+    }
+}

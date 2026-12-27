@@ -444,3 +444,107 @@ fn badge_formatters_and_custom_keybind_ui_copy_pass_single_language_audit() {
         }
     }
 }
+
+#[test]
+fn chord_normalization_handles_unicode_tokens_and_separator_whitespace() {
+    assert_eq!(
+        normalize_chord_key("\u{00A0}Mod\u{3000}+\u{2003}T\u{202F}"),
+        "mod+t"
+    );
+    assert_eq!(normalize_chord_key("Shift+Mod+Minus"), "mod+shift+minus");
+    assert_eq!(normalize_chord_key("Mod+BracketLeft"), "mod+bracketleft");
+    assert_eq!(normalize_chord_key("Mod+1"), "mod+1");
+    // NOTE: `normalize_chord_key` folds ASCII case only (`to_ascii_lowercase`),
+    // so non-ASCII letters preserve their original Unicode case.
+    assert_eq!(normalize_chord_key("Mod+Ä"), "mod+Ä");
+    assert_eq!(normalize_chord_key("Shift+É"), "shift+É");
+
+    // Repeated/leading/trailing separators around Unicode whitespace collapse cleanly.
+    assert_eq!(
+        normalize_chord_key(" + \u{2000}Shift + + \u{2003}Alt + + K + "),
+        "alt+shift+k"
+    );
+
+    // Embedded Bidi/invisible and control characters must never panic during normalization.
+    for ch in BIDI_AND_INVISIBLE_CHARS {
+        let out = normalize_chord_key(&format!("Mod+{ch}T"));
+        assert!(!out.is_empty());
+    }
+    for ch in c0_del_c1_controls() {
+        let out = normalize_chord_key(&format!("Mod+{ch}T"));
+        assert!(!out.is_empty());
+    }
+}
+
+#[test]
+fn builtin_conflict_detection_returns_first_match_and_handles_missing_title() {
+    let binds = vec![
+        make_bind(
+            "Shift+Mod+D",
+            None,
+            "spawn \"wofi\"",
+            "conf/binds/apps.kdl",
+        ),
+        make_bind(
+            "Mod+Shift+D",
+            Some("Duplicate Launcher"),
+            "spawn \"fuzzel\"",
+            "conf/binds/extra.kdl",
+        ),
+        make_bind(
+            "Mod+Alt+R",
+            Some("Case Variant Custom"),
+            "spawn \"rofi\"",
+            "CONF/CUSTOM-BINDS.KDL",
+        ),
+    ];
+
+    let hit = find_conflicting_builtin_keybind(&binds, "mod+shift+d")
+        .expect("should match first normalized built-in bind");
+    assert_eq!(hit.chord, "Shift+Mod+D");
+    assert_eq!(hit.action, "spawn \"wofi\"");
+
+    for loc in UiLocale::ALL {
+        let (msg, is_builtin) =
+            format_chord_conflict_hint(&binds, &[], "Mod+Shift+D", loc).unwrap();
+        assert!(is_builtin);
+        assert_eq!(validate_single_language_copy(loc, &msg), Ok(()));
+    }
+
+    // Uppercase filename does not equal lowercase `custom-binds.kdl` on case-sensitive Linux.
+    assert!(find_conflicting_builtin_keybind(&binds, "Alt+Mod+R").is_some());
+}
+
+#[test]
+fn upsert_and_remove_preserve_order_across_positions_and_unicode_whitespace() {
+    let mut entries = vec![
+        make_custom("Mod+1", "cmd1", false, "One"),
+        make_custom("Mod+2", "cmd2", false, "Two"),
+        make_custom("Mod+3", "cmd3", false, "Three"),
+    ];
+
+    // Updating the middle entry keeps its position in the slice.
+    let replaced = upsert_custom_keybind_normalized(
+        &mut entries,
+        make_custom("\u{00A0}mod + 2\u{3000}", "cmd2-new", true, "Two Updated"),
+    );
+    assert!(replaced);
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].command, vec!["cmd1"]);
+    assert_eq!(entries[1].command, vec!["cmd2-new"]);
+    assert!(entries[1].allow_when_locked);
+    assert_eq!(entries[2].command, vec!["cmd3"]);
+
+    // Removing middle, then end, then start keeps remaining entries in original order.
+    assert!(remove_custom_keybind_normalized(&mut entries, "MOD+2"));
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].chord, "Mod+1");
+    assert_eq!(entries[1].chord, "Mod+3");
+
+    assert!(remove_custom_keybind_normalized(&mut entries, "Mod+3"));
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].chord, "Mod+1");
+
+    assert!(remove_custom_keybind_normalized(&mut entries, "mod+1"));
+    assert!(entries.is_empty());
+}

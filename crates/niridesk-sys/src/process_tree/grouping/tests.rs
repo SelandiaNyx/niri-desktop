@@ -436,9 +436,14 @@ fn display_name_sanitizes_all_bidi_17_c0_del_c1_65_and_preserves_unicode_ws_18()
     let procs = vec![mk_proc(9002, 1, 1000, true, "  \tfoo\n\rbar\t  ", 1.0, 10, Some(10), "/")];
     let groups = build_process_groups(&procs, ProcessGroupSort::Cpu, 999_999, |_| None);
     assert_eq!(groups[0].display_name, "foo bar");
-    // NOTE: `assemble.rs` synthesizes `comm:{uid}:{name}` keys without `sanitize_display_text`,
-    // so raw control/Bidi chars can remain in `ProcessGroup::key` for ungrouped fallback entries.
     assert_eq!(groups[0].key, "pid:9002");
+    // Multi-member fallback `comm:{uid}:{name}` keys strip control/Bidi chars via sanitize_display_text.
+    let comm_procs = vec![
+        mk_proc(9010, 1, 1000, true, "Evil\u{202E}\x07Svc", 1.0, 10, Some(10), "/"),
+        mk_proc(9011, 1, 1000, true, "Evil\u{202E}\x07Svc", 1.0, 10, Some(10), "/"),
+    ];
+    let comm_groups = build_process_groups(&comm_procs, ProcessGroupSort::Cpu, 999_999, |_| None);
+    assert_eq!(comm_groups[0].key, "comm:1000:evilsvc");
 
     // Non-control non-ASCII Unicode whitespace is preserved verbatim by `sanitize_display_text`.
     for ws in UNICODE_WS_18 {

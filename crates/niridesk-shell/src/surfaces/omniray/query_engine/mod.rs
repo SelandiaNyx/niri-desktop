@@ -89,6 +89,8 @@ mod tests_v40;
 mod tests_v41;
 #[cfg(test)]
 mod tests_v42;
+#[cfg(test)]
+mod tests_v43;
 
 use std::cmp::Ordering;
 

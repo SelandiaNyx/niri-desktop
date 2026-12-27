@@ -101,6 +101,8 @@ fn unquote_os_release_value(raw: &str) -> String {
             if ch == '\\' {
                 if let Some(next) = chars.next() {
                     out.push(next);
+                } else {
+                    out.push('\\');
                 }
             } else {
                 out.push(ch);

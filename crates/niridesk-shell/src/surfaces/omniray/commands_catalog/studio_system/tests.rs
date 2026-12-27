@@ -444,3 +444,78 @@ fn sanitize_catalog_text_respects_utf8_byte_bounds_and_round_trips_safely() {
         assert_eq!(sanitize_catalog_text(&clean, cap), clean, "not idempotent for cap={cap}");
     }
 }
+
+#[test]
+fn studio_system_entries_survive_catalog_sanitizer_losslessly() {
+    for entry in STUDIO_SETTINGS_SYSTEM {
+        assert_eq!(
+            sanitize_catalog_text(entry.card_id, MAX_CATALOG_ID_BYTES),
+            entry.card_id,
+            "card_id changed under sanitizer: {}",
+            entry.card_id
+        );
+        assert_eq!(
+            sanitize_catalog_text(entry.icon_name, MAX_CATALOG_ID_BYTES),
+            entry.icon_name,
+            "icon_name changed under sanitizer: {}",
+            entry.card_id
+        );
+        assert_eq!(
+            sanitize_catalog_text(entry.keywords, MAX_CATALOG_KEYWORDS_BYTES),
+            entry.keywords,
+            "keywords changed under sanitizer: {}",
+            entry.card_id
+        );
+        for loc in UiLocale::ALL {
+            assert_eq!(
+                sanitize_catalog_text(entry.title(loc), MAX_CATALOG_COPY_BYTES),
+                entry.title(loc),
+                "title changed under sanitizer for {} ({loc:?})",
+                entry.card_id
+            );
+            assert_eq!(
+                sanitize_catalog_text(entry.subtitle(loc), MAX_CATALOG_COPY_BYTES),
+                entry.subtitle(loc),
+                "subtitle changed under sanitizer for {} ({loc:?})",
+                entry.card_id
+            );
+        }
+    }
+}
+
+#[test]
+fn validate_catalog_field_safety_handles_multi_violation_and_unicode_script_edges() {
+    // Non-ASCII valid scripts (CJK, accented Latin, Cyrillic, Greek, full-width punctuation).
+    for sample in [
+        "系统设置：网络与代理（高级）",
+        "Café & Résumé — 参数",
+        "Параметры · Ρυθμίσεις",
+        "a\u{0301}e\u{0302}", // combining acute / circumflex marks are allowed
+    ] {
+        assert_eq!(
+            validate_catalog_field_safety("script", sample, MAX_CATALOG_COPY_BYTES, true),
+            Ok(()),
+            "valid Unicode sample rejected: {sample:?}"
+        );
+    }
+
+    // Multiple simultaneous violations still deterministically return Err with the field label.
+    for hostile in [
+        format!("{}\0\u{202E}", "a".repeat(MAX_CATALOG_ID_BYTES + 10)),
+        format!("\x1b\u{2066}{}", " ".repeat(MAX_CATALOG_ID_BYTES + 4)),
+        format!("ok\u{200D}\x7f\n{}", "中".repeat(40)),
+    ] {
+        let err = validate_catalog_field_safety("multi", &hostile, MAX_CATALOG_ID_BYTES, true)
+            .expect_err("multi-violation input must be rejected");
+        assert!(err.contains("multi"), "missing label in {err:?}");
+    }
+
+    // Emoji ZWJ sequence contains U+200D (stripped by sanitizer, rejected by strict validator).
+    let zwj_emoji = "👨\u{200D}💻";
+    assert!(validate_catalog_field_safety("zwj", zwj_emoji, 32, true).is_err());
+    assert_eq!(sanitize_catalog_text(zwj_emoji, 32), "👨💻");
+    assert_eq!(
+        validate_catalog_field_safety("zwj", &sanitize_catalog_text(zwj_emoji, 32), 32, true),
+        Ok(())
+    );
+}

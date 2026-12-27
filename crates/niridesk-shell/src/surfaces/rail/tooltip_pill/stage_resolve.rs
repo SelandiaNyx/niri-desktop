@@ -71,8 +71,12 @@ pub(crate) fn resolve_stage_rail_tooltip_rich(
             Some(tr(loc, "点击停止录制", "Click to stop").to_string()),
         )),
         "cast" => {
-            let count = model.niri.casts.len();
-            let is_dyn = model.niri.has_dynamic_cast();
+            let count = model.niri.casts.values().filter(|c| c.is_active).count();
+            let is_dyn = model
+                .niri
+                .casts
+                .values()
+                .any(|c| c.is_active && c.is_dynamic_target);
             let primary = match (loc, is_dyn) {
                 (UiLocale::ZhCn, true) => format!("活跃投屏 {count} 路（动态目标）"),
                 (UiLocale::ZhCn, false) => format!("活跃投屏 {count} 路（固定目标）"),

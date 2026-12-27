@@ -445,3 +445,69 @@ fn sanitize_audio_display_text_strips_17_bidi_c0_c1_unicode_ws_and_truncates() {
         assert_eq!(sanitize_audio_display_text(&out, limit), out);
     }
 }
+
+#[test]
+fn audio_guard_badge_multi_sink_warn_precedence_is_order_independent() {
+    let healthy = make_usb_sink("Healthy 192k", 192_000, 2048, 0);
+    let underbuf = make_usb_sink("Underbuf 96k", 96_000, 512, 1);
+
+    for sinks in [
+        vec![healthy.clone(), underbuf.clone()],
+        vec![underbuf, healthy],
+    ] {
+        for (wp, pulse) in [(false, false), (true, false), (false, true), (true, true)] {
+            let st = make_guard_status(wp, pulse, sinks.clone());
+            for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+                let (kind, txt): GuardBadge = format_audio_guard_badge(&st, loc);
+                assert_eq!(
+                    kind,
+                    BadgeKind::Warn,
+                    "underbuffered sink must win regardless of ordering (wp={wp}, pulse={pulse})"
+                );
+                assert_single_lang(loc, txt);
+            }
+        }
+    }
+}
+
+#[test]
+fn quantum_formatters_handle_44100hz_cd_and_88200hz_rates_cleanly() {
+    for (q, rate, exp_ms) in [
+        (256_u32, 44_100_u32, "5.8"),
+        (512, 44_100, "11.6"),
+        (1024, 44_100, "23.2"),
+        (512, 88_200, "5.8"),
+    ] {
+        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let cap = format_quantum_caption(q, rate, loc);
+            let choice = format_quantum_choice_label(Some(q), rate, loc);
+            assert!(cap.contains(&format!("{exp_ms}ms")), "cap={cap:?}");
+            assert!(choice.contains(&format!("{exp_ms}ms")), "choice={choice:?}");
+            assert_eq!(cap, cap.trim());
+            assert_eq!(choice, choice.trim());
+            assert!(!cap.contains("  ") && !choice.contains("  "));
+            assert_single_lang(loc, &cap);
+            assert_single_lang(loc, &choice);
+        }
+    }
+}
+
+#[test]
+fn sanitize_audio_display_text_idempotence_sweep_and_zwj_rtl_edges() {
+    let hostile = "  \u{202E}声卡\r\n\u{0085}\x00👨\u{200D}💻\tUSB\u{2066}\u{3000}DAC  ";
+    for cap in 0..=20 {
+        let out = sanitize_audio_display_text(hostile, cap);
+        assert!(out.chars().count() <= cap, "exceeded cap={cap}: {out:?}");
+        assert!(!out.starts_with(' ') && !out.ends_with(' '));
+        assert!(!out.contains("  "));
+        assert!(!out.contains(['\r', '\n', '\t', '\x00', '\u{200D}', '\u{202E}', '\u{2066}']));
+        assert_eq!(sanitize_audio_display_text(&out, cap), out, "not idempotent at cap={cap}");
+    }
+
+    // Combining marks and RTL Arabic/Hebrew letters survive when non-invisible.
+    assert_eq!(sanitize_audio_display_text("Cafe\u{0301} שלום", 32), "Cafe\u{0301} שלום");
+    // Multi-byte CJK/emoji at cap=1 and cap=2 never split UTF-8 code points.
+    assert_eq!(sanitize_audio_display_text("🎧音频", 1), "…");
+    assert_eq!(sanitize_audio_display_text("🎧音频", 2), "🎧…");
+    assert_eq!(sanitize_audio_display_text("🎧", 1), "🎧");
+}

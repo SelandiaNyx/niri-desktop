@@ -51,7 +51,9 @@
 //!       ASCII Caesar shift (`caesar`), 5x5 Four-Square (`four_square`), & 28-symbol Straddling
 //!       Checkerboard (`straddling`), RFC 2045 Quoted-Printable (`qp`), DJB Netstring (`netstr`),
 //!       A=1..Z=26 letter-index cipher (`a1z26`), ASCII Run-Length Encoding (`rle`), BitTorrent
-//!       Bencode (`bencode`), & two's-complement LRC + XOR BCC (`lrc`).
+//!       Bencode (`bencode`), two's-complement LRC + XOR BCC (`lrc`), Intel HEX record codec
+//!       (`ihex`), NMEA-0183 XOR checksum codec (`nmea`), & ISO 7064 MOD-97-10 check digits
+//!       (`mod97`).
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
@@ -74,7 +76,8 @@
 //!     `"playfair"`, `"railfence"`, `"tapcode"`, `"rot47"`, `"affine"`, `"beaufort"`,
 //!     `"scytale"`, `"bifid"`, `"autokey"`, `"gronsfeld"`, `"porta"`, `"trifid"`,
 //!     `"adfgvx"`, `"nihilist"`, `"columnar"`, `"caesar"`, `"four_square"`, `"straddling"`,
-//!     `"qp"`, `"netstr"`, `"a1z26"`, `"rle"`, `"bencode"`, `"lrc"`)
+//!     `"qp"`, `"netstr"`, `"a1z26"`, `"rle"`, `"bencode"`, `"lrc"`, `"ihex"`, `"nmea"`,
+//!     `"mod97"`)
 //!     never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
@@ -238,6 +241,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "rle" => return sysadmin_tools::eval_rle(arg),
             "bencode" => return sysadmin_tools::eval_bencode(arg),
             "lrc" => return sysadmin_tools::eval_lrc(arg),
+            "ihex" => return sysadmin_tools::eval_ihex(arg),
+            "nmea" => return sysadmin_tools::eval_nmea(arg),
+            "mod97" => return sysadmin_tools::eval_mod97(arg),
             _ => {}
         }
     }

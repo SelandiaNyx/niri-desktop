@@ -176,7 +176,11 @@ fn resolve_group_presentation(
         } else if let Some(cg_lbl) = cgroup_label {
             format!("cg:{cg_lbl}")
         } else {
-            format!("comm:{}:{}", leader.uid, leader.name.to_ascii_lowercase())
+            format!(
+                "comm:{}:{}",
+                leader.uid,
+                sanitize_display_text(&leader.name).to_ascii_lowercase()
+            )
         };
         (id.display_name.clone(), id.icon.clone(), key)
     } else {
@@ -188,7 +192,11 @@ fn resolve_group_presentation(
         } else if member_indices.len() == 1 {
             format!("pid:{}", leader.pid)
         } else {
-            format!("comm:{}:{}", leader.uid, leader.name.to_ascii_lowercase())
+            format!(
+                "comm:{}:{}",
+                leader.uid,
+                sanitize_display_text(&leader.name).to_ascii_lowercase()
+            )
         };
         (leader.name.clone(), fallback_icon, key)
     }

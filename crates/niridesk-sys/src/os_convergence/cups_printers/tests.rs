@@ -459,8 +459,7 @@ fn validate_cups_printer_name_rejects_unicode_bidi_and_control_chars() {
             "expected invalid printer name for {bad:?}"
         );
     }
-    // NOTE: prod `validate_cups_printer_name` currently allows leading '.' (e.g. ".hidden").
-    assert!(validate_cups_printer_name(".hidden").is_ok());
+    assert!(validate_cups_printer_name(".hidden").is_err());
     assert_eq!(validate_cups_printer_name("a").unwrap(), "a");
     assert_eq!(validate_cups_printer_name("0_9.a-Z").unwrap(), "0_9.a-Z");
 }
@@ -515,8 +514,7 @@ fn parse_ipp_response_rejects_empty_and_unterminated_frames() {
     assert!(parse_ipp_response(&[]).is_err());
     assert!(parse_ipp_response(&[2, 0, 0, 0, 0, 0, 0]).is_err());
     assert!(parse_ipp_response(&[2, 0, 0, 0, 0, 0, 0, 1]).is_err());
-    // NOTE: prod `parse_ipp_response` currently accepts a group tag without a trailing 0x03 end tag.
-    assert!(parse_ipp_response(&[2, 0, 0, 0, 0, 0, 0, 1, TAG_PRINTER_ATTRS]).is_ok());
+    assert!(parse_ipp_response(&[2, 0, 0, 0, 0, 0, 0, 1, TAG_PRINTER_ATTRS]).is_err());
     let empty_ok = parse_ipp_response(&[2, 0, 0, 0, 0, 0, 0, 1, 0x03]).expect("minimal valid");
     assert!(empty_ok.groups.is_empty());
 }

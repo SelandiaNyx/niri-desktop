@@ -448,22 +448,46 @@ fn codec_canonical_unicode_whitespace_and_parser_quirks() {
         assert!(decode_cache_json(&padded).is_none(), "expected reject for non-RFC ws {ws:?}");
     }
 
-    // NOTE: PROD BUG in `codec.rs` — `parse_json_unit_f32` accepts non-RFC-8259 floats (`.5`,
-    // `0.`, `01`), and `Rgb::from_hex` lets seeds omit `#` and embed surrounding whitespace.
-    let non_rfc_nums = r##"{"version":"v1","seeds":["39c5bb"],"edge_luma_p95":[.5,0.,01,0],"mean_luma":.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##;
-    assert!(decode_cache_json(non_rfc_nums).is_some());
-    let ws_hex = "{\"version\":\"v1\",\"seeds\":[\"\u{3000}#AABBCC\u{00A0}\"],\"edge_luma_p95\":[0,0,0,0],\"mean_luma\":0.5,\"luma_hist\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}";
-    assert_eq!(decode_cache_json(ws_hex).unwrap().seeds, vec![Rgb::new(0xAA, 0xBB, 0xCC)]);
+    // Strict RFC 8259 numbers reject `.5`, `0.`, `01`, `00.5`, leading `+`, and trailing garbage.
+    for bad_num in [
+        r##"{"version":"v1","seeds":["#39c5bb"],"edge_luma_p95":[.5,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+        r##"{"version":"v1","seeds":["#39c5bb"],"edge_luma_p95":[0.,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+        r##"{"version":"v1","seeds":["#39c5bb"],"edge_luma_p95":[01,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+        r##"{"version":"v1","seeds":["#39c5bb"],"edge_luma_p95":[00.5,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+        r##"{"version":"v1","seeds":["#39c5bb"],"edge_luma_p95":[0,0,0,0],"mean_luma":.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+        r##"{"version":"v1","seeds":["#39c5bb"],"edge_luma_p95":[0,0,0,0],"mean_luma":0.5x,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+        r##"{"version":"v1","seeds":["#39c5bb"],"edge_luma_p95":[0,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1e]}"##,
+    ] {
+        assert!(decode_cache_json(bad_num).is_none(), "accepted non-RFC number: {bad_num}");
+    }
+    // Seeds strictly require exact `#` + 6 ASCII hex digits (no omitted `#` or whitespace).
+    for bad_hex in [
+        r##"{"version":"v1","seeds":["39c5bb"],"edge_luma_p95":[0,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+        "{\"version\":\"v1\",\"seeds\":[\"\u{3000}#AABBCC\u{00A0}\"],\"edge_luma_p95\":[0,0,0,0],\"mean_luma\":0.5,\"luma_hist\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}",
+        r##"{"version":"v1","seeds":["#abc"],"edge_luma_p95":[0,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+        r##"{"version":"v1","seeds":["#39c5bb "],"edge_luma_p95":[0,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##,
+    ] {
+        assert!(decode_cache_json(bad_hex).is_none(), "accepted invalid seed hex: {bad_hex}");
+    }
 
-    // Outer `{` .. `}` JSON framing is enforced, rejecting missing braces and trailing garbage.
+    // Outer `{` .. `}` framing, top-level key scanning, and RFC 8259 whitespace around `:` are enforced.
     let no_braces_trailing = r##""version":"v1","seeds":["#39c5bb"],"edge_luma_p95":[0,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}GARBAGE"##;
     assert!(decode_cache_json(no_braces_trailing).is_none());
-    // NOTE: PROD BUG (out of scope) in `codec.rs` — substring `.find(...)` still accepts
-    // spoofed `"note"` keys before a bad `"version"` and rejects RFC 8259 whitespace before `:`.
     let spoofed_ver = r##"{"note":{"version":"v1"},"version":"v999","seeds":["#39c5bb"],"edge_luma_p95":[0,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##;
-    assert!(decode_cache_json(spoofed_ver).is_some());
+    assert!(decode_cache_json(spoofed_ver).is_none());
+    let spoofed_nested_only = r##"{"note":{"version":"v1","seeds":["#39c5bb"]},"edge_luma_p95":[0,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##;
+    assert!(decode_cache_json(spoofed_nested_only).is_none());
     let rfc_space = r##"{"version" : "v1","seeds": ["#39c5bb"],"edge_luma_p95":[0,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##;
-    assert!(decode_cache_json(rfc_space).is_none());
+    assert!(decode_cache_json(rfc_space).is_some());
+    // Trailing comma, duplicate key, and malformed nested object are rejected.
+    let trailing_obj_comma = r##"{"version":"v1","seeds":["#39c5bb"],"edge_luma_p95":[0,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],}"##;
+    assert!(decode_cache_json(trailing_obj_comma).is_none());
+    let dup_ver = r##"{"version":"v1","version":"v1","seeds":["#39c5bb"],"edge_luma_p95":[0,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##;
+    assert!(decode_cache_json(dup_ver).is_none());
+    let bad_nested = r##"{"note":{"x":[1,2]},"version":"v1","seeds":["#39c5bb"],"edge_luma_p95":[0,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##;
+    assert!(decode_cache_json(bad_nested).is_some());
+    let unclosed_nested = r##"{"note":{"x":[1,2},"version":"v1","seeds":["#39c5bb"],"edge_luma_p95":[0,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##;
+    assert!(decode_cache_json(unclosed_nested).is_none());
 
     // `encode_cache_json` clamps `seeds.len()` to `MAX_CANDIDATE_SEEDS`; empty seeds are still rejected.
     let mut empty_seeds = sample_frame();

@@ -447,3 +447,81 @@ fn readonly_core_guards_and_polkit_args_deduplicate_and_block_protected_packages
     assert!(build_polkit_install_packages_args(&["-bad".to_string()]).is_err());
     assert!(build_polkit_uninstall_packages_args(&[".bad".to_string()]).is_err());
 }
+
+#[test]
+fn search_query_validator_enforces_exact_byte_and_term_count_boundaries() {
+    let exact_128 = "a".repeat(128);
+    assert_eq!(
+        validate_arch_search_query(&exact_128).ok(),
+        Some(vec![exact_128])
+    );
+    assert!(validate_arch_search_query(&"a".repeat(129)).is_err());
+
+    let sixteen_terms = (0..16)
+        .map(|i| format!("p{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let parsed = validate_arch_search_query(&sixteen_terms).expect("16 terms should pass");
+    assert_eq!(parsed.len(), 16);
+    assert_eq!(parsed[0], "p0");
+    assert_eq!(parsed[15], "p15");
+
+    let seventeen_terms = format!("{sixteen_terms} p16");
+    assert!(validate_arch_search_query(&seventeen_terms).is_err());
+
+    // Exact 128 bytes with leading/trailing whitespace trims before checking, or rejects if raw cap.
+    let padded_128 = format!("  {}  ", "b".repeat(124));
+    assert_eq!(padded_128.len(), 128);
+    assert_eq!(
+        validate_arch_search_query(&padded_128).ok(),
+        Some(vec!["b".repeat(124)])
+    );
+}
+
+#[test]
+fn polkit_builders_reject_mixed_protected_or_bidi_tainted_package_lists() {
+    // Mixed valid + protected core package must fail atomically.
+    let mixed = vec!["yazi".to_string(), "systemd".to_string(), "mpv".to_string()];
+    assert!(build_polkit_uninstall_packages_args(&mixed).is_err());
+
+    // Any Bidi or control character inside a package name must be rejected by both builders.
+    for ch in ALL_17_BIDI_CHARS {
+        let tainted = format!("ya{ch}zi");
+        assert!(
+            build_polkit_install_packages_args(std::slice::from_ref(&tainted)).is_err(),
+            "install builder must reject bidi char U+{:04X}",
+            ch as u32
+        );
+        assert!(
+            build_polkit_uninstall_packages_args(std::slice::from_ref(&tainted)).is_err(),
+            "uninstall builder must reject bidi char U+{:04X}",
+            ch as u32
+        );
+    }
+
+    for bad in ["", "   ", "ya\x00zi", "ya\x1bzi", "ya zi", "yazi;id", "-Syu"] {
+        let slice = [bad.to_string()];
+        assert!(
+            build_polkit_install_packages_args(&slice).is_err(),
+            "install builder must reject {bad:?}"
+        );
+        assert!(
+            build_polkit_uninstall_packages_args(&slice).is_err(),
+            "uninstall builder must reject {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn formatters_handle_extreme_counts_and_keep_locale_purity() {
+    for loc in UiLocale::ALL {
+        for (shown, total) in [(usize::MAX, usize::MAX), (12, 3), (1, 100_000)] {
+            let badge = format_store_installed_badge(shown, total, loc);
+            let summary = format_store_filter_summary(shown, total, loc);
+            assert_eq!(validate_single_language_copy(loc, &badge), Ok(()));
+            assert_eq!(validate_single_language_copy(loc, &summary), Ok(()));
+            assert!(!badge.chars().any(char::is_control));
+            assert!(!summary.chars().any(char::is_control));
+        }
+    }
+}

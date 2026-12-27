@@ -231,7 +231,7 @@ impl SpatialRailSurface {
     /// Refresh the Cast quick menu in-place if it is currently visible and casts remain active.
     pub fn sync_cast_menu_if_open(&self, model: &ShellModel) {
         if self.cast_menu.is_open() {
-            if model.niri.casts.is_empty() {
+            if !model.niri.casts.values().any(|c| c.is_active) {
                 self.cast_menu.dismiss();
             } else {
                 self.cast_menu.present(model);

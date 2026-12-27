@@ -452,3 +452,63 @@ fn select_lru_eviction_hash_enforces_capacity_and_deterministic_tie_breaking() {
     assert_eq!(evicted, vec![99, 100, 1]);
     assert_eq!(slots.len(), MAX_ICON_CACHE_SLOTS - 1);
 }
+
+#[test]
+fn sanitize_fill_rect_handles_extreme_finite_and_negative_zero_params() {
+    let white: RgbaF = [1.0; 4];
+    // Extreme finite coordinates and dimensions remain finite and clamp radius to half min side.
+    let (rect, radius, color) =
+        sanitize_fill_rect(-f32::MAX, f32::MAX, f32::MAX, f32::MAX, f32::MAX, white)
+            .expect("extreme finite fill rect stays valid");
+    assert_eq!(rect, [-f32::MAX, f32::MAX, f32::MAX, f32::MAX]);
+    assert!(radius.is_finite() && radius > 0.0 && radius <= f32::MAX * 0.5);
+    assert_eq!(color, white);
+
+    // Negative zero radius and RGB channels clamp safely to non-negative `[0, 1]`.
+    let (rect_nz, radius_nz, color_nz) =
+        sanitize_fill_rect(-0.0, -0.0, 12.0, 12.0, -0.0, [-0.0, -0.0, -0.0, 0.5])
+            .expect("negative zero inputs stay valid");
+    assert_eq!(rect_nz, [0.0, 0.0, 12.0, 12.0]);
+    assert_eq!(radius_nz, 0.0);
+    assert_eq!(color_nz, [0.0, 0.0, 0.0, 0.5]);
+
+    // Square rect clamps radius to exactly half the side length.
+    assert_eq!(
+        sanitize_fill_rect(0.0, 0.0, 8.0, 8.0, 10.0, white),
+        Some(([0.0, 0.0, 8.0, 8.0], 4.0, white))
+    );
+}
+
+#[test]
+fn premultiply_rgba8_preserves_all_short_tail_lengths_and_idempotency() {
+    for tail_len in 1..=3_usize {
+        let mut buf = vec![255_u8, 128, 64, 128];
+        buf.extend((0..tail_len).map(|i| 0xE0 + i as u8));
+        premultiply_rgba8(&mut buf);
+        assert_eq!(&buf[..4], &[128, 64, 32, 128]);
+        for (i, &byte) in buf[4..].iter().enumerate() {
+            assert_eq!(byte, 0xE0 + i as u8, "tail_len={tail_len}, idx={i}");
+        }
+    }
+
+    // Opaque and transparent pixels are strictly idempotent across repeated passes.
+    let mut fixed = [12_u8, 34, 56, 255, 255, 200, 150, 0];
+    premultiply_rgba8(&mut fixed);
+    let after_first = fixed;
+    premultiply_rgba8(&mut fixed);
+    assert_eq!(fixed, after_first);
+}
+
+#[test]
+fn select_lru_eviction_hash_handles_usize_max_and_reverse_tie_insertions() {
+    let mut slots = SlotMap::new();
+    for hash in [50_u64, 10, 40, 20, 30] {
+        slots.insert(hash, make_slot(hash as u32, 77));
+    }
+    assert_eq!(select_lru_eviction_hash(&slots, usize::MAX), None);
+    assert_eq!(select_lru_eviction_hash(&slots, 5), Some(10));
+    slots.remove(&10);
+    assert_eq!(select_lru_eviction_hash(&slots, 4), Some(20));
+    slots.remove(&20);
+    assert_eq!(select_lru_eviction_hash(&slots, 3), Some(30));
+}

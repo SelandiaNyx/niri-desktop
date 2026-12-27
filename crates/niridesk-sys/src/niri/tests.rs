@@ -407,14 +407,14 @@ fn cast_wire_schema_primary_key_asymmetry_and_actions_match_niri_26_04() {
     state.apply_event(&ev_stop1);
     assert_eq!(state.casts.len(), 2);
     assert!(state.casts.contains_key(&102) && state.casts.contains_key(&201));
-    assert_eq!(state.stoppable_session_ids(), vec![9]);
+    assert!(state.stoppable_session_ids().is_empty()); // stream 102 is inactive
 
     let ev_upd = parse_niri_event(
         r#"{"CastStartedOrChanged":{"cast":{"stream_id":102,"session_id":9,"kind":"PipeWire","target":{"Output":{"name":"DP-1"}},"is_dynamic_target":false,"is_active":true,"pid":1000,"pw_node_id":56}}}"#,
     )
     .unwrap();
     state.apply_event(&ev_upd);
-    assert!(!state.has_dynamic_cast());
+    assert!(!state.has_dynamic_cast() && state.stoppable_session_ids() == vec![9]);
     assert_eq!(state.casts[&102].target, NiriCastTarget::Output { name: "DP-1".into() });
 }
 

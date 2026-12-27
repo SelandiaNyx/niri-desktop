@@ -78,7 +78,8 @@ fn cast_three_event_contract_and_stream_session_key_asymmetry() {
     state.apply_event(&stop_101);
     assert_eq!(state.casts.len(), 3);
     assert!(state.casts.contains_key(&102));
-    assert_eq!(state.stoppable_session_ids(), vec![9]);
+    // Stream 102 is inactive (`is_active: false`), so session 9 is no longer stoppable.
+    assert!(state.stoppable_session_ids().is_empty());
 
     // Passing session_id instead of stream_id downgrades safely to Unknown.
     let bad_stop =
@@ -572,10 +573,39 @@ fn state_edge_cases_unknown_targets_fallbacks_and_noops() {
     assert_eq!(state.casts.len(), 1);
     assert_eq!(state.casts[&1].session_id, 6);
     assert!(state.stoppable_session_ids().is_empty());
-    assert!(state.has_dynamic_cast());
+    assert!(!state.has_dynamic_cast());
+    assert_eq!(state.active_cast_count(), 0);
     state.apply_event(&NiriEvent::CastsChanged { casts: vec![] });
     assert!(state.casts.is_empty());
     assert!(!state.has_dynamic_cast());
+}
+
+#[test]
+fn state_filters_inactive_casts() {
+    let mut state = NiriLiveState::default();
+    let ev = parse_niri_event(
+        r#"{"CastsChanged":{"casts":[
+            {"stream_id":1,"session_id":10,"kind":"PipeWire","target":{"Output":{"name":"DP-1"}},"is_dynamic_target":true,"is_active":false},
+            {"stream_id":2,"session_id":20,"kind":"WlrScreencopy","target":{"Nothing":{}},"is_dynamic_target":false,"is_active":true},
+            {"stream_id":3,"session_id":30,"kind":"PipeWire","target":{"Window":{"id":7}},"is_dynamic_target":false,"is_active":true},
+            {"stream_id":4,"session_id":30,"kind":"PipeWire","target":{"Window":{"id":8}},"is_dynamic_target":true,"is_active":true}
+        ]}}"#,
+    )
+    .expect("parse casts");
+    state.apply_event(&ev);
+    assert_eq!(state.casts.len(), 4);
+    assert_eq!(state.active_cast_count(), 3);
+    assert!(state.has_dynamic_cast());
+    assert_eq!(state.stoppable_session_ids(), vec![30]);
+
+    let deactivate = parse_niri_event(
+        r#"{"CastStartedOrChanged":{"cast":{"stream_id":4,"session_id":30,"kind":"PipeWire","target":{"Window":{"id":8}},"is_dynamic_target":true,"is_active":false}}}"#,
+    )
+    .expect("parse cast update");
+    state.apply_event(&deactivate);
+    assert_eq!(state.active_cast_count(), 2);
+    assert!(!state.has_dynamic_cast());
+    assert_eq!(state.stoppable_session_ids(), vec![30]);
 }
 
 #[test]

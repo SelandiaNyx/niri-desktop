@@ -448,3 +448,72 @@ fn non_square_svg_and_extreme_tints_preserve_exact_buffer_invariants() {
     assert_downloaded_bgra_matches_tint(&black_px, Rgb::BLACK, "black_ai_tex");
     assert_downloaded_bgra_matches_tint(&white_px, Rgb::WHITE, "white_ai_tex");
 }
+
+#[test]
+fn resolve_bundled_asset_path_rejects_bidi_controls_backslashes_and_unicode() {
+    let long_name = format!("icons/{}.svg", "a".repeat(512));
+    let rejected = [
+        "icons/\u{202E}foo.svg",
+        "icons/\u{2066}foo.svg\u{2069}",
+        "icons/foo\n.svg",
+        "icons/foo\r.svg",
+        "icons/foo\t.svg",
+        "icons/foo\x07.svg",
+        "icons\\foo.svg",
+        "..\\foo.svg",
+        " icons/foo.svg",
+        "icons/foo.svg ",
+        "icons//foo.svg",
+        "%2e%2e/foo.svg",
+        "icons/图标_🧪.svg",
+        long_name.as_str(),
+    ];
+    for rel in rejected {
+        assert!(
+            resolve_bundled_asset_path(rel).is_none(),
+            "expected None for adversarial path {rel:?}"
+        );
+    }
+}
+
+#[test]
+fn rasterize_svg_handles_malformed_utf8_nul_and_zero_dimension_svgs() {
+    let invalid_utf8: &[u8] = &[0xFF, 0xFE, 0x00, b'<', b's', b'v', b'g', b'>'];
+    let whitespace_only: &[u8] = b"   \n\t\r  ";
+    let nul_in_svg: &[u8] =
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#fff"/>\0</svg>"##;
+    let zero_dim_svg: &[u8] =
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" viewBox="0 0 0 0"></svg>"##;
+    let empty_svg: &[u8] =
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"></svg>"##;
+
+    for bad in [invalid_utf8, whitespace_only, zero_dim_svg, empty_svg] {
+        assert!(rasterize_svg_rgba8(bad, 16, 16, None).is_none());
+        assert!(extract_symbolic_alpha_mask_32(bad).is_none());
+    }
+    // Embedded NUL inside an otherwise valid XML element must not panic.
+    let _ = rasterize_svg_rgba8(nul_in_svg, 16, 16, None);
+    let _ = try_rasterize_svg_in_process(invalid_utf8, 16, 16, None);
+}
+
+#[test]
+fn texture_from_alpha_mask_32_handles_all_zero_and_all_opaque_masks() {
+    let mid_tint = Rgb::new(0x7f, 0x40, 0xc8);
+
+    // All-zero mask yields strictly zeroed premultiplied BGRA pixels.
+    let zero_mask = vec![0_u8; 32 * 32];
+    let zero_tex = texture_from_alpha_mask_32(&zero_mask, mid_tint);
+    let mut zero_px = vec![0_u8; 32 * 32 * 4];
+    zero_tex.download(&mut zero_px, 32 * 4);
+    assert!(zero_px.iter().all(|&b| b == 0), "all-zero mask must stay fully zero");
+
+    // All-opaque mask yields exact straight/premultiplied BGRA match for every pixel.
+    let opaque_mask = vec![255_u8; 32 * 32];
+    let opaque_tex = texture_from_alpha_mask_32(&opaque_mask, mid_tint);
+    let mut opaque_px = vec![0_u8; 32 * 32 * 4];
+    opaque_tex.download(&mut opaque_px, 32 * 4);
+    for px in opaque_px.as_chunks::<4>().0 {
+        assert_eq!(px[3], 255);
+    }
+    assert_downloaded_bgra_matches_tint(&opaque_px, mid_tint, "all_opaque_mask");
+}
