@@ -207,7 +207,7 @@ impl SyntheticDbusMenu {
         let item_quit = build_leaf(
             12,
             &[
-                ("label", Variant::from("Fcitx5".to_string())),
+                ("label", Variant::from(format!("Quit {}", self.title))),
                 ("enabled", Variant::Bool(true)),
                 ("visible", Variant::Bool(true)),
             ],

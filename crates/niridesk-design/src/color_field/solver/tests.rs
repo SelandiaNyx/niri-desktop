@@ -589,12 +589,8 @@ fn resolve_dynamic_theme_pair_font_scale_and_full_matrix_preserve_invariants() {
         assert!(((d.mono_size_pt * 10.0).round() - d.mono_size_pt * 10.0).abs() < 1e-4);
     }
 
-    // Extreme black/white seeds across all variants, modes, and eye-care presets.
-    // NOTE: Prod bug in `solver/synthesize.rs:118-119` (and `:138-140` for secondary_container):
-    // mixing `surface_card` with `accent` at 0.22 in dark mode can produce a mid-tone container
-    // where even pure `Rgb::WHITE` falls below WCAG AAA 7.0:1 (e.g. TonalSpot Dark Comfort #000000
-    // gives 6.852:1 vs white and 3.065:1 vs black). Track exact AAA breaches while enforcing AA.
-    let mut container_aaa_breaches = 0_usize;
+    // Extreme black/white seeds across all 96 variant × mode × eye-care × seed combinations must
+    // satisfy WCAG AAA `>= 7.0:1` on both `accent_container` and `secondary_container`.
     for variant in DynamicVariant::ALL {
         for mode in ColorMode::ALL {
             for eye_care in EyeCareMode::ALL {
@@ -620,14 +616,14 @@ fn resolve_dynamic_theme_pair_font_scale_and_full_matrix_preserve_invariants() {
                     let sc_ratio = r
                         .on_secondary_container
                         .contrast_ratio(r.secondary_container);
-                    assert!(ac_ratio >= WCAG_AA_NORMAL, "on_accent_container AA {ac_ratio}");
-                    assert!(sc_ratio >= WCAG_AA_NORMAL, "on_secondary_container AA {sc_ratio}");
-                    if ac_ratio < WCAG_AAA_NORMAL {
-                        container_aaa_breaches += 1;
-                    }
-                    if sc_ratio < WCAG_AAA_NORMAL {
-                        container_aaa_breaches += 1;
-                    }
+                    assert!(
+                        ac_ratio >= WCAG_AAA_NORMAL,
+                        "on_accent_container AAA {ac_ratio} ({variant:?}/{mode:?}/{eye_care:?}/{seed})"
+                    );
+                    assert!(
+                        sc_ratio >= WCAG_AAA_NORMAL,
+                        "on_secondary_container AAA {sc_ratio} ({variant:?}/{mode:?}/{eye_care:?}/{seed})"
+                    );
                     for sem in [r.success, r.warning, r.error] {
                         for surf in [r.surface_sunken, r.background, r.surface_card, r.surface_high] {
                             assert!(sem.contrast_ratio(surf) >= WCAG_AA_NORMAL);
@@ -637,5 +633,4 @@ fn resolve_dynamic_theme_pair_font_scale_and_full_matrix_preserve_invariants() {
             }
         }
     }
-    assert!(container_aaa_breaches > 0, "update NOTE if synthesize.rs container AAA is fixed");
 }

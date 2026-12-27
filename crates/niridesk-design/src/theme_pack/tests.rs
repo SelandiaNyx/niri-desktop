@@ -3,13 +3,9 @@
 //!
 //! - **Does NOT touch**: prod code, GTK display, host XDG dirs, `env::set_var`, or `niri/theme/*`.
 //! - **Real prod findings documented via `NOTE:` comments below**:
-//!   1. `validate_metadata_text` (`schema.rs`) only checks `char::is_control()`, so the canonical
-//!      17 Unicode Bidi/invisible format chars (including lone `\u{200B}` names) pass validation.
-//!   2. `validate_theme_pack` / `decode_theme_pack_json` trim `schema_version` before comparing to
-//!      `"v1"` without checking for control chars, so `"\tv1\r\n"` is accepted and normalized.
-//!   3. `json_parser.rs` decodes `\uXXXX` via `char::from_u32`, rejecting valid RFC 8259 UTF-16
+//!   1. `json_parser.rs` decodes `\uXXXX` via `char::from_u32`, rejecting valid RFC 8259 UTF-16
 //!      surrogate pairs (e.g. `\uD83D\uDE00`).
-//!   4. `decode_theme_pack_json` narrows `req_num` from `f64` to `f32`, silently accepting values
+//!   2. `decode_theme_pack_json` narrows `req_num` from `f64` to `f32`, silently accepting values
 //!      slightly outside `[MIN_*, MAX_*]` when they round to a boundary `f32`.
 
 use std::env;
@@ -262,14 +258,32 @@ fn theme_pack_validation_controls_bidi_unicode_ws_and_bounds_matrix() {
         assert_invalid_field(validate_theme_pack(&p), expected_field);
     }
 
-    for bad_schema in ["", "v0", "v2", "V1", "v99", "v1\0", "v1\u{200B}"] {
+    for bad_schema in [
+        "",
+        "v0",
+        "v2",
+        "V1",
+        "v99",
+        "v1\0",
+        "v1\u{200B}",
+        "\tv1\r\n",
+        "\u{202E}v1",
+        "v1\n",
+    ] {
         let p = ThemePack { schema_version: bad_schema.to_string(), ..Default::default() };
-        assert!(matches!(validate_theme_pack(&p), Err(ThemePackError::UnsupportedSchema(_))));
+        assert!(
+            matches!(validate_theme_pack(&p), Err(ThemePackError::UnsupportedSchema(_))),
+            "expected UnsupportedSchema for {bad_schema:?}"
+        );
     }
-    // NOTE: `validate_theme_pack` / `decode_theme_pack_json` call `.trim()` on `schema_version`
-    // without rejecting control chars first, so `"\tv1\r\n"` is currently accepted and normalized.
-    let padded = ThemePack { schema_version: "\tv1\r\n".to_string(), ..Default::default() };
-    assert_eq!(validate_theme_pack(&padded).expect("trim quirk").schema_version, "v1");
+    let base_json = encode_theme_pack_json(&ThemePack::default()).expect("encode default");
+    for bad_json_schema in ["\"\\tv1\\r\\n\"", "\"\\u200Bv1\""] {
+        let doc = replace_json_field(&base_json, "schema_version", bad_json_schema);
+        assert!(
+            matches!(decode_theme_pack_json(&doc), Err(ThemePackError::UnsupportedSchema(_))),
+            "expected UnsupportedSchema from decode for {bad_json_schema}"
+        );
+    }
 
     // Metadata length bounds (scalar count, not bytes): 64 accepted, 65 rejected.
     let cjk_64 = "极".repeat(64);
@@ -294,13 +308,19 @@ fn theme_pack_validation_controls_bidi_unicode_ws_and_bounds_matrix() {
         }
     }
 
-    // NOTE: Real prod gap in `schema.rs::validate_metadata_text`: it checks only `c.is_control()`
-    // and does NOT reject the canonical 17 Unicode Bidi/invisible format characters.
+    // All 17 canonical Unicode Bidi/invisible format characters must be rejected in metadata.
     for ch in BIDI_INVISIBLE_17 {
-        assert!(
-            validate_theme_pack(&ThemePack { name: ch.to_string(), ..Default::default() }).is_ok(),
-            "NOTE: update when validate_metadata_text rejects Bidi/format U+{:04X}",
-            ch as u32
+        assert_invalid_field(
+            validate_theme_pack(&ThemePack { name: ch.to_string(), ..Default::default() }),
+            "name",
+        );
+        assert_invalid_field(
+            validate_theme_pack(&ThemePack { name: format!("A{ch}B"), ..Default::default() }),
+            "name",
+        );
+        assert_invalid_field(
+            validate_theme_pack(&ThemePack { author: format!("A{ch}B"), ..Default::default() }),
+            "author",
         );
     }
 }

@@ -61,8 +61,9 @@ pub(super) const fn preset_profile_id(preset: AiProviderPreset) -> &'static str 
 
 /// Sanitize untrusted text strictly for single-line GTK label display.
 ///
-/// Whitespace (`\r`, `\n`, `\t`, and non-control Unicode whitespace) is collapsed BEFORE checking
-/// `ch.is_control()` so control whitespace separates words instead of gluing them together.
+/// Whitespace (`ch.is_whitespace()`, including `\r`, `\n`, `\t`, VT, FF, NEL, and Unicode
+/// whitespace) is collapsed BEFORE checking `ch.is_control()` so control whitespace separates
+/// words instead of gluing them together.
 /// Trailing spaces are trimmed before appending `'…'`, keeping output `<= max_chars` scalars.
 #[cfg(test)]
 pub(super) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
@@ -81,8 +82,9 @@ fn strip_bidi_controls_and_collapse_ws(raw: &str) -> String {
         if is_bidi_or_invisible_format(ch) {
             continue;
         }
-        // Collapse `\r`, `\n`, `\t`, and Unicode spaces BEFORE skipping remaining controls.
-        if matches!(ch, '\r' | '\n' | '\t') || (!ch.is_control() && ch.is_whitespace()) {
+        // Check `is_whitespace()` BEFORE skipping remaining controls so `\r`, `\n`, `\t`,
+        // VT (`\x0B`), FF (`\x0C`), NEL (`\u{0085}`), and Unicode spaces separate words.
+        if ch.is_whitespace() {
             if !cleaned.is_empty() {
                 pending_space = true;
             }
@@ -146,6 +148,12 @@ fn looks_like_bare_api_key(token: &str) -> bool {
         ("xoxr-", 16),
         ("xoxs-", 16),
     ];
+    let token = token.trim_matches(|ch: char| {
+        matches!(
+            ch,
+            '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`' | '<' | '>' | ',' | ';'
+        )
+    });
     PREFIXES.iter().any(|(prefix, min_len)| {
         token.len() >= *min_len
             && token.starts_with(prefix)
@@ -166,10 +174,11 @@ pub(super) fn format_provider_status_text(
     locale: UiLocale,
 ) -> String {
     let pname = preset_single_lang_label(preset, locale);
+    let cleaned = strip_bidi_controls_and_collapse_ws(raw_model);
     // Keep arbitrary ASCII model identifiers out of `zh_CN` status text so strict
     // single-language copy audits remain 100% pure Chinese.
     if locale.is_zh() {
-        if raw_model.trim().is_empty() {
+        if cleaned.is_empty() {
             format!("当前推理服务：{pname}（默认）")
         } else {
             format!("当前推理服务：{pname}")
@@ -177,7 +186,6 @@ pub(super) fn format_provider_status_text(
     } else {
         // Mask secrets AFTER stripping Bidi/controls and BEFORE truncating so long pasted
         // API keys become `[REDACTED]` instead of leaking their first 63 characters + '…'.
-        let cleaned = strip_bidi_controls_and_collapse_ws(raw_model);
         let display_model = if cleaned.is_empty() {
             "default".to_string()
         } else {
@@ -202,7 +210,7 @@ pub(super) fn validate_settings_inputs(
     if validate_and_classify_endpoint(&endpoint).is_err() {
         return Err(CfgFeedback::InvalidUrl);
     }
-    if model.is_empty() {
+    if strip_bidi_controls_and_collapse_ws(&model).is_empty() {
         return Err(CfgFeedback::EmptyModel);
     }
     Ok(ValidatedSettingsInput {

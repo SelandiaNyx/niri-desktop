@@ -9,9 +9,53 @@ use crate::annotations::{ANNOTATION_SWATCHES, ToolKind, localized_swatch_label};
 use crate::error::CaptureError;
 use crate::pin_window::collect_pin_ui_copy;
 use crate::qr_scan::collect_qr_ui_copy;
+use crate::sanitize::is_bidi_or_invisible_format;
+
+/// Strip the canonical 17 Bidi/invisible format scalars and all Unicode control characters,
+/// collapse whitespace runs (including CR/LF/TAB) to a single ASCII space, trim ends, and
+/// optionally cap the output to `max_chars` Unicode scalar values without trailing whitespace.
+fn sanitize_single_line(raw: &str, max_chars: Option<usize>) -> String {
+    let limit = max_chars.unwrap_or(usize::MAX);
+    if limit == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(limit));
+    let mut pending_space = false;
+    let mut count = 0_usize;
+    for ch in raw.chars() {
+        if is_bidi_or_invisible_format(ch) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if pending_space {
+            // Avoid emitting a dangling space right at the character cap.
+            if count + 1 >= limit {
+                break;
+            }
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count >= limit {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
 
 pub(super) fn edit_window_title(locale: UiLocale, file_name: Option<&str>) -> String {
-    match (locale, file_name.filter(|s| !s.trim().is_empty())) {
+    let clean = file_name
+        .map(|s| sanitize_single_line(s, None))
+        .filter(|s| !s.is_empty());
+    match (locale, clean) {
         (UiLocale::ZhCn, Some(name)) => format!("NiriDesk 截图编辑 — {name}"),
         (UiLocale::ZhCn, None) => "NiriDesk 截图编辑".to_string(),
         (UiLocale::EnUs, Some(name)) => format!("NiriDesk Capture — {name}"),
@@ -39,7 +83,8 @@ pub(super) fn tool_button_tooltip(tool: ToolKind, locale: UiLocale) -> String {
 }
 
 pub(super) fn format_ocr_language_label(lang_spec: &str, locale: UiLocale) -> String {
-    match (locale, lang_spec.trim()) {
+    let clean = sanitize_single_line(lang_spec, Some(64));
+    match (locale, clean.as_str()) {
         (UiLocale::ZhCn, "chi_sim+eng") => "中英双语".to_string(),
         (UiLocale::ZhCn, "chi_sim") => "简体中文".to_string(),
         (UiLocale::ZhCn, "chi_tra") => "繁体中文".to_string(),
@@ -108,7 +153,14 @@ pub(super) fn format_ocr_error_toast(locale: UiLocale, err: &CaptureError) -> St
             _ => "OCR 文字识别失败，请重试".to_string(),
         },
         UiLocale::EnUs => match err {
-            CaptureError::MissingTool(tool) => format!("Missing required tool: {tool}"),
+            CaptureError::MissingTool(tool) => {
+                let clean = sanitize_single_line(tool, Some(64));
+                if clean.is_empty() {
+                    "Missing required system tool".to_string()
+                } else {
+                    format!("Missing required tool: {clean}")
+                }
+            }
             CaptureError::CommandFailed(_) => {
                 "OCR recognition failed; check Tesseract language packs".to_string()
             }
@@ -117,7 +169,14 @@ pub(super) fn format_ocr_error_toast(locale: UiLocale, err: &CaptureError) -> St
             | CaptureError::Cairo(_)
             | CaptureError::CairoBorrow(_)
             | CaptureError::CairoIo(_) => "OCR image render failed".to_string(),
-            _ => format!("OCR error: {err}"),
+            _ => {
+                let detail = sanitize_single_line(&err.to_string(), Some(128));
+                if detail.is_empty() {
+                    "OCR error".to_string()
+                } else {
+                    format!("OCR error: {detail}")
+                }
+            }
         },
     }
 }
@@ -156,8 +215,10 @@ pub(super) fn format_selection_hud_text(
     phys_w: u32,
     phys_h: u32,
 ) -> String {
-    if let Some(label) = hovered_label {
-        let title_short: String = label.chars().take(28).collect();
+    let clean_label = hovered_label
+        .map(|label| sanitize_single_line(label, Some(28)))
+        .filter(|label| !label.is_empty());
+    if let Some(title_short) = clean_label {
         format!("{title_short} · {phys_w}×{phys_h}px")
     } else {
         format!("{logical_w}×{logical_h} ({phys_w}×{phys_h}px)")

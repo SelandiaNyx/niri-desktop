@@ -25,13 +25,19 @@ use super::actions::PersistCfgFn;
 use super::layout::RailCardWidgets;
 
 /// Sanitize via [`sanitize_capsule_input`] (which strips the canonical 17 Bidi/invisible format
-/// and control characters), then cap length by scalar count without appending `'…'`.
+/// and control characters), then cap length by scalar count without appending `'…'`, trimming any
+/// trailing ASCII space exposed at the cut boundary.
 pub(super) fn sanitize_capsule_text(raw: &str, max_chars: usize) -> String {
     let cleaned = sanitize_capsule_input(raw);
     if max_chars == usize::MAX {
         cleaned
     } else {
-        cleaned.chars().take(max_chars).collect()
+        cleaned
+            .chars()
+            .take(max_chars)
+            .collect::<String>()
+            .trim_end_matches(' ')
+            .to_string()
     }
 }
 
@@ -59,18 +65,27 @@ pub(super) fn build_capsule_from_inputs(
         return Err(tr(loc, "请输入胶囊短名。", "Please enter a short label."));
     }
     let probe = match kind {
-        CapsuleKindChoice::LocalPort => match raw_tgt.parse::<u16>() {
-            Ok(p) if p > 0 => DeclarativeProbeKind::LocalTcpPort { port: p },
-            _ => {
+        CapsuleKindChoice::LocalPort => {
+            if !raw_tgt.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(tr(
                     loc,
                     "请输入有效端口（1–65535）。",
                     "Enter a valid port (1–65535).",
                 ));
             }
-        },
+            match raw_tgt.parse::<u16>() {
+                Ok(p) if p > 0 => DeclarativeProbeKind::LocalTcpPort { port: p },
+                _ => {
+                    return Err(tr(
+                        loc,
+                        "请输入有效端口（1–65535）。",
+                        "Enter a valid port (1–65535).",
+                    ));
+                }
+            }
+        }
         CapsuleKindChoice::SystemdUnit => {
-            if !is_valid_systemd_unit(&raw_tgt) {
+            if raw_tgt == "." || !is_valid_systemd_unit(&raw_tgt) {
                 return Err(tr(loc, "服务名格式无效。", "Invalid systemd unit name."));
             }
             DeclarativeProbeKind::SystemdUnit {

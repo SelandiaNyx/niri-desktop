@@ -222,8 +222,11 @@ pub fn localize_wallpaper_tags(tags: &[String], locale: UiLocale) -> String {
     if tags.is_empty() {
         return tr(locale, "无标签", "No Tags").to_string();
     }
-    let mut out = Vec::new();
-    for raw in tags.iter().take(4) {
+    let mut out = Vec::with_capacity(4);
+    for raw in tags {
+        if out.len() >= 4 {
+            break;
+        }
         let mapped = match locale {
             UiLocale::ZhCn => match raw.trim().to_ascii_lowercase().as_str() {
                 "anime" => "动漫".to_string(),

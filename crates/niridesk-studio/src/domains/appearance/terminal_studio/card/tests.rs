@@ -285,14 +285,16 @@ fn card_resolve_reset_targets_matrix() {
         vec![TerminalKind::Ghostty, TerminalKind::Alacritty]
     );
 
-    // NOTE: `resolve_reset_targets` does not deduplicate repeated entries in `state.terminals`.
+    // Deduplicate repeated entries while preserving first-seen order.
     let dup_state = make_state(vec![
         make_terminal_info(TerminalKind::Kitty, true),
+        make_terminal_info(TerminalKind::Ghostty, true),
         make_terminal_info(TerminalKind::Kitty, true),
+        make_terminal_info(TerminalKind::Ghostty, true),
     ]);
     assert_eq!(
         resolve_reset_targets(Some(&dup_state)),
-        vec![TerminalKind::Kitty, TerminalKind::Kitty]
+        vec![TerminalKind::Kitty, TerminalKind::Ghostty]
     );
 }
 

@@ -115,8 +115,19 @@ pub(super) fn resolve_dynamic_theme_inner(
         .mix(ink_pole, 0.16)
         .enforce_contrast(ink_pole, surface_card, WCAG_AA_NORMAL);
     let on_accent = accent.ideal_on_color(if dark { Rgb::hex("#051316") } else { Rgb::WHITE });
-    let accent_container = surface_card.mix(accent, if dark { 0.22 } else { 0.16 });
-    let on_accent_container = ink.enforce_contrast(ink_pole, accent_container, WCAG_AAA_NORMAL);
+    let container_pole = if dark { Rgb::BLACK } else { Rgb::WHITE };
+    let derive_container = |tint: Rgb, light_w: f64| -> (Rgb, Rgb) {
+        let raw = surface_card.mix(tint, if dark { 0.18 } else { light_w });
+        // Guarantee WCAG AAA headroom against `ink_pole` even under `NightWarm` or bright seeds.
+        let container = if ink_pole.contrast_ratio(raw) >= WCAG_AAA_NORMAL {
+            raw
+        } else {
+            raw.enforce_contrast(container_pole, ink_pole, WCAG_AAA_NORMAL)
+        };
+        let on_container = ink.enforce_contrast(ink_pole, container, WCAG_AAA_NORMAL);
+        (container, on_container)
+    };
+    let (accent_container, on_accent_container) = derive_container(accent, 0.16);
 
     let secondary_h = (base_hue + prof.secondary_hue_shift).rem_euclid(360.0);
     let secondary_c = if prof.monochrome {
@@ -135,9 +146,7 @@ pub(super) fn resolve_dynamic_theme_inner(
     );
     let on_secondary =
         secondary.ideal_on_color(if dark { Rgb::hex("#180610") } else { Rgb::WHITE });
-    let secondary_container = surface_card.mix(secondary, if dark { 0.22 } else { 0.15 });
-    let on_secondary_container =
-        ink.enforce_contrast(ink_pole, secondary_container, WCAG_AAA_NORMAL);
+    let (secondary_container, on_secondary_container) = derive_container(secondary, 0.15);
 
     // Semantic statuses (green/amber/red) harmonized gently while keeping strict readability.
     let guard_semantic = |hue: f64| -> Rgb {

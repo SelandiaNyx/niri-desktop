@@ -133,17 +133,14 @@ fn sanitize_capsule_text_collapses_unicode_whitespace_and_handles_caps() {
         assert_eq!(sanitize_capsule_text(&ws.to_string(), usize::MAX), "");
     }
 
-    // NOTE: `sanitize_capsule_text` calls `cleaned.chars().take(max_chars)` after
-    // `sanitize_capsule_input`, so when `max_chars != usize::MAX` it truncates WITHOUT
-    // appending `'…'` and WITHOUT trimming a trailing space exposed at the cut boundary
-    // (e.g. `("alpha beta", 6) -> "alpha "`). Callers passing error text (`actions.rs`
-    // passes `180`) receive raw hard-cut text instead of `sanitize_error_text`.
+    // NOTE: `sanitize_capsule_text` truncates WITHOUT appending `'…'` (unlike
+    // `sanitize_error_text`), while trimming any trailing space exposed at the cut boundary.
     let cap_cases: [SanitizeCapCase; 10] = [
         ("", 10, ""),
         ("abc", 0, ""),
         ("abc", 1, "a"),
         ("abc", 3, "abc"),
-        ("alpha beta", 6, "alpha "),
+        ("alpha beta", 6, "alpha"),
         ("alpha beta", 7, "alpha b"),
         ("你好世界", 2, "你好"),
         ("🦀é你", 2, "🦀é"),
@@ -181,15 +178,13 @@ fn build_capsule_sanitizes_bidi_and_controls_and_dedupes_id() {
 #[test]
 fn build_capsule_validates_local_port_matrix_with_pure_copy() {
     for loc in UiLocale::ALL {
-        let valid_ports: [(&str, u16); 7] = [
+        let valid_ports: [(&str, u16); 6] = [
             ("1", 1),
             ("80", 80),
             ("65535", 65535),
             ("  8080\u{202E}\x07 ", 8080),
             ("8\u{200B}0\x008\u{FEFF}0", 8080),
-            // NOTE: `str::parse::<u16>()` accepts leading `'+'` and leading zeros; if strict
-            // canonical decimal ports are desired, reject non-digit prefixes explicitly.
-            ("+443", 443),
+            // Leading zeros remain accepted; non-digit prefixes like `'+'` are rejected below.
             ("00080", 80),
         ];
         for (raw, expected) in valid_ports {
@@ -210,6 +205,7 @@ fn build_capsule_validates_local_port_matrix_with_pure_copy() {
             "65536",
             "99999999999",
             "-1",
+            "+443",
             "abc",
             "80a",
             "80 80",
@@ -237,9 +233,6 @@ fn build_capsule_validates_systemd_unit_matrix_with_pure_copy() {
             "user@1000.service",
             "dev-disk:by_label.mount",
             max_unit.as_str(),
-            // NOTE: `is_valid_systemd_unit` rejects `".."` but allows a lone `"."` and
-            // punctuation-only names like `"@@@"` because it checks a byte allowlist only.
-            ".",
             "dock\x07\u{202E}er.service",
         ];
         for unit in valid_units {
@@ -259,6 +252,8 @@ fn build_capsule_validates_systemd_unit_matrix_with_pure_copy() {
             "",
             "   ",
             "\u{202E}\x07\n",
+            // Lone `"."` is rejected explicitly in `capsule_form.rs`.
+            ".",
             "../bad",
             "a..b.service",
             "-flag.service",

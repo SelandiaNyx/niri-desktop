@@ -41,7 +41,8 @@
 //!       CRC-24 (`crc24`), RFC 9285 Base45 (`b45`), & Crockford Base32 (`b32c`), BIP-173/350
 //!       Bech32/Bech32m (`bech32`), Bitcoin Base58Check (`b58c`), & NATO/ICAO phonetic (`nato`),
 //!       8-dot Unicode Braille (`braille`), American Soundex (`soundex`), & 5x5 Polybius
-//!       (`polybius`).
+//!       (`polybius`), ASCII Atbash (`atbash`), classical Vigenere (`vigenere`), & 26-letter
+//!       5-bit A/B Baconian (`bacon`).
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
@@ -60,7 +61,7 @@
 //!     `"xxh32"`, `"siphash"`, `"bcd"`, `"luhn"`, `"damm"`, `"isbn"`, `"ean"`, `"verhoeff"`,
 //!     `"iban"`, `"vin"`, `"crc32c"`, `"b62"`, `"z85"`, `"crc64"`, `"vlq"`, `"b36"`, `"cobs"`,
 //!     `"geohash"`, `"b91"`, `"crc24"`, `"b45"`, `"b32c"`, `"bech32"`, `"b58c"`, `"nato"`,
-//!     `"braille"`, `"soundex"`, `"polybius"`)
+//!     `"braille"`, `"soundex"`, `"polybius"`, `"atbash"`, `"vigenere"`, `"bacon"`)
 //!     never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
@@ -197,6 +198,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "braille" => return sysadmin_tools::eval_braille(arg.trim()),
             "soundex" => return sysadmin_tools::eval_soundex(arg.trim()),
             "polybius" => return sysadmin_tools::eval_polybius(arg.trim()),
+            "atbash" => return sysadmin_tools::eval_atbash(arg.trim()),
+            "vigenere" => return sysadmin_tools::eval_vigenere(arg.trim()),
+            "bacon" => return sysadmin_tools::eval_bacon(arg.trim()),
             _ => {}
         }
     }

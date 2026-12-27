@@ -13,7 +13,11 @@ use std::path::{Path, PathBuf};
 use niridesk_design::tr;
 use niridesk_ipc::{RailStyle, UiLocale};
 
+use crate::domains::sanitize::sanitize_single_line;
 use crate::runtime::ActiveThemeConfig;
+
+/// Maximum normalized diagnostic error characters emitted by `niri_anim_error_message`.
+const MAX_ERROR_DISPLAY_CHARS: usize = 240;
 
 /// Opacity cutoff below which surfaces count as translucent frosted glass.
 const FROSTED_OPACITY_THRESHOLD: f32 = 0.99;
@@ -60,10 +64,14 @@ pub(super) fn resolve_frosted_opacity_override(preset_id: &str, frosted: bool) -
 
 /// Resolve the sibling `conf/desktop-settings.kdl` path relative to the active Niri root config.
 pub(super) fn desktop_settings_path(niri_root_config: &Path) -> PathBuf {
-    niri_root_config
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("conf/desktop-settings.kdl")
+    let base = niri_root_config.parent().unwrap_or_else(|| {
+        if niri_root_config.is_absolute() {
+            Path::new("/")
+        } else {
+            Path::new(".")
+        }
+    });
+    base.join("conf/desktop-settings.kdl")
 }
 
 /// Return the localized tooltip describing each [`RailStyle`] option.
@@ -147,9 +155,13 @@ pub(super) fn niri_anim_result_message(loc: UiLocale, enabled: bool) -> &'static
 }
 
 /// Format the localized error message when updating `conf/desktop-settings.kdl` fails.
+///
+/// Strips control and Unicode Bidi/invisible format characters and bounds output length so
+/// callers cannot accidentally render spoofed or multi-line diagnostics.
 pub(super) fn niri_anim_error_message(loc: UiLocale, err: &dyn fmt::Display) -> String {
+    let clean = sanitize_single_line(&err.to_string(), MAX_ERROR_DISPLAY_CHARS);
     match loc {
-        UiLocale::ZhCn => format!("更新 Niri 动画配置失败：{err}"),
-        UiLocale::EnUs => format!("Failed updating Niri animations: {err}"),
+        UiLocale::ZhCn => format!("更新 Niri 动画配置失败：{clean}"),
+        UiLocale::EnUs => format!("Failed updating Niri animations: {clean}"),
     }
 }

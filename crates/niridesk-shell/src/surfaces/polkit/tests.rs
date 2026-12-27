@@ -1,4 +1,9 @@
 //! Unit tests for Polkit prompt sanitization and single-language static copy purity.
+//!
+//! - **Owns**: Deterministic pure-Rust edge-case tests for [`sanitize_polkit_text`], length-cap
+//!   constants, Unicode Bidi/control/whitespace stripping, UTF-8 truncation boundaries,
+//!   idempotence, and single-language static copy purity (`ALL_STATIC_COPY_PAIRS`).
+//! - **Does NOT own**: Live GTK widget rendering, D-Bus Polkit agent registration, or PAM auth.
 
 use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::UiLocale;
@@ -9,9 +14,47 @@ use super::sanitize::{
 };
 use super::{ALL_STATIC_COPY_PAIRS, tr_pair};
 
+type CopyPair = (&'static str, &'static str);
+type LimitCase = (usize, char);
+
+const CANONICAL_17_BIDI: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+    '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+    '\u{2068}', '\u{2069}', '\u{FEFF}',
+];
+
+/// All 25 Unicode White_Space scalar values (Unicode Standard, PropList.txt).
+const UNICODE_25_WHITESPACE: [char; 25] = [
+    '\u{0009}', '\u{000A}', '\u{000B}', '\u{000C}', '\u{000D}', '\u{0020}', '\u{0085}',
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+    '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+];
+
+const LIMIT_CASES: [LimitCase; 4] = [
+    (MAX_POLKIT_MESSAGE_CHARS, 'm'),
+    (MAX_POLKIT_ACTION_ID_CHARS, 'a'),
+    (MAX_POLKIT_USERNAME_CHARS, 'u'),
+    (MAX_POLKIT_ERROR_CHARS, 'e'),
+];
+
+const _: () = {
+    assert!(MAX_POLKIT_MESSAGE_CHARS == 320);
+    assert!(MAX_POLKIT_ACTION_ID_CHARS == 160);
+    assert!(MAX_POLKIT_USERNAME_CHARS == 64);
+    assert!(MAX_POLKIT_ERROR_CHARS == 240);
+    assert!(MAX_POLKIT_MESSAGE_CHARS >= MAX_POLKIT_ERROR_CHARS);
+    assert!(MAX_POLKIT_ERROR_CHARS >= MAX_POLKIT_ACTION_ID_CHARS);
+    assert!(MAX_POLKIT_ACTION_ID_CHARS >= MAX_POLKIT_USERNAME_CHARS);
+    assert!(ALL_STATIC_COPY_PAIRS.len() == 18);
+    assert!(CANONICAL_17_BIDI.len() == 17);
+    assert!(UNICODE_25_WHITESPACE.len() == 25);
+};
+
 #[test]
 fn sanitize_polkit_text_strips_bidi_controls_and_caps_length() {
-    let spoofed = "  \u{202E}Admin\u{2066}\0\x07\x1B\u{0085}\u{200E}\u{200F}\u{061C}\r\n\tAction\u{2069}   \u{202A}Now\u{202C}  ";
+    let spoofed =
+        "  \u{202E}Admin\u{2066}\0\x07\x1B\u{0085}\u{200E}\u{200F}\u{061C}\r\n\tAction\u{2069}   \u{202A}Now\u{202C}  ";
     assert_eq!(sanitize_polkit_text(spoofed, 64), "Admin Action Now");
 
     // Control/Bidi-only payloads collapse to empty so callers fall back to localized defaults.
@@ -41,7 +84,7 @@ fn sanitize_polkit_text_strips_bidi_controls_and_caps_length() {
     assert_eq!(capped_err.chars().count(), MAX_POLKIT_ERROR_CHARS);
     assert!(capped_err.ends_with('…'));
 
-    // Edge cases: trailing space stripped before ellipsis and zero max length.
+    // Edge cases: trailing space stripped before ellipsis and zero/one max length.
     assert_eq!(sanitize_polkit_text("hello world", 7), "hello…");
     assert_eq!(sanitize_polkit_text("hello", 0), "");
     assert_eq!(sanitize_polkit_text("hello", 1), "…");
@@ -49,10 +92,24 @@ fn sanitize_polkit_text_strips_bidi_controls_and_caps_length() {
 
 #[test]
 fn polkit_static_copy_passes_single_language_audit() {
-    assert!(ALL_STATIC_COPY_PAIRS.len() >= 18);
-    for locale in [UiLocale::ZhCn, UiLocale::EnUs] {
-        for &pair in ALL_STATIC_COPY_PAIRS {
+    for &pair in ALL_STATIC_COPY_PAIRS {
+        let pair: CopyPair = pair;
+        assert_eq!(tr_pair(UiLocale::ZhCn, pair), pair.0);
+        assert_eq!(tr_pair(UiLocale::EnUs, pair), pair.1);
+        for locale in [UiLocale::ZhCn, UiLocale::EnUs] {
             let text = tr_pair(locale, pair);
+            assert!(!text.is_empty(), "empty copy for {locale:?}");
+            assert_eq!(
+                text.trim(),
+                text,
+                "untrimmed static copy for {locale:?}: {text:?}"
+            );
+            assert!(
+                !text
+                    .chars()
+                    .any(|c| c.is_control() || CANONICAL_17_BIDI.contains(&c)),
+                "control/bidi char in static copy for {locale:?}: {text:?}"
+            );
             assert_eq!(
                 validate_single_language_copy(locale, text),
                 Ok(()),
@@ -62,22 +119,21 @@ fn polkit_static_copy_passes_single_language_audit() {
     }
 }
 
-const CANONICAL_17_BIDI: [char; 17] = [
-    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
-    '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
-    '\u{2068}', '\u{2069}', '\u{FEFF}',
-];
-
 #[test]
 fn sanitize_polkit_text_strips_all_17_canonical_bidi_chars_and_preserves_neighbors() {
     for ch in CANONICAL_17_BIDI {
-        let input = format!("left{ch}right");
+        let wrapped = format!("left{ch}right");
         assert_eq!(
-            sanitize_polkit_text(&input, 64),
+            sanitize_polkit_text(&wrapped, 64),
             "leftright",
             "Bidi char U+{:04X} must be stripped",
             ch as u32
         );
+        let leading = format!("{ch}token");
+        assert_eq!(sanitize_polkit_text(&leading, 64), "token");
+        let trailing = format!("token{ch}");
+        assert_eq!(sanitize_polkit_text(&trailing, 64), "token");
+        assert_eq!(sanitize_polkit_text(&ch.to_string(), 64), "");
     }
 
     let mut combined = String::from("safe");
@@ -87,15 +143,84 @@ fn sanitize_polkit_text_strips_all_17_canonical_bidi_chars_and_preserves_neighbo
 
     // Non-Bidi neighbors and punctuation remain untouched.
     assert_eq!(
-        sanitize_polkit_text("a\u{061B}\u{2010}中…b", 64),
-        "a\u{061B}\u{2010}中…b"
+        sanitize_polkit_text("a\u{061B}\u{061D}\u{2010}\u{2061}\u{2065}\u{206A}\u{FEFE}中…b", 64),
+        "a\u{061B}\u{061D}\u{2010}\u{2061}\u{2065}\u{206A}\u{FEFE}中…b"
     );
+}
+
+#[test]
+fn sanitize_polkit_text_exhaustively_handles_all_65_c0_del_c1_controls() {
+    // NOTE: `sanitize_polkit_text` delegates to `niridesk_sys::text_sanitize::sanitize_single_line`,
+    // which intentionally checks `char::is_whitespace()` before `char::is_control()`, so
+    // TAB/LF/VT/FF/CR/NEL act as word separators instead of fusing adjacent words.
+    let controls = ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}');
+    let mut count = 0_usize;
+    for ch in controls {
+        count += 1;
+        let wrapped = format!("a{ch}b");
+        let expected = if matches!(
+            ch,
+            '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}'
+        ) {
+            "a b"
+        } else {
+            "ab"
+        };
+        assert_eq!(
+            sanitize_polkit_text(&wrapped, 16),
+            expected,
+            "control U+{:04X}",
+            ch as u32
+        );
+        assert_eq!(
+            sanitize_polkit_text(&ch.to_string(), 16),
+            "",
+            "solo control U+{:04X}",
+            ch as u32
+        );
+    }
+    assert_eq!(count, 65);
+}
+
+#[test]
+fn sanitize_polkit_text_exhaustively_collapses_all_25_unicode_whitespace_chars() {
+    for ch in UNICODE_25_WHITESPACE {
+        let wrapped = format!("{ch}alpha{ch}{ch}beta{ch}");
+        assert_eq!(
+            sanitize_polkit_text(&wrapped, 32),
+            "alpha beta",
+            "whitespace U+{:04X}",
+            ch as u32
+        );
+        assert_eq!(
+            sanitize_polkit_text(&ch.to_string(), 32),
+            "",
+            "solo whitespace U+{:04X}",
+            ch as u32
+        );
+    }
+
+    let mut all_ws = String::from("x");
+    all_ws.extend(UNICODE_25_WHITESPACE);
+    all_ws.push('y');
+    assert_eq!(sanitize_polkit_text(&all_ws, 32), "x y");
+
+    // Whitespace, control, and Bidi-only payload collapses to empty.
+    let mut only_noise = String::new();
+    only_noise.extend(UNICODE_25_WHITESPACE);
+    only_noise.extend('\u{0000}'..='\u{001F}');
+    only_noise.push('\u{007F}');
+    only_noise.extend('\u{0080}'..='\u{009F}');
+    only_noise.extend(CANONICAL_17_BIDI);
+    assert_eq!(sanitize_polkit_text(&only_noise, 64), "");
 }
 
 #[test]
 fn sanitize_polkit_text_truncation_boundaries_zero_one_exact_and_over() {
     // max_chars == 0 always returns empty.
-    for input in ["", "a", "你好", "   ", "\u{202E}\x07\u{0085}"] {
+    for input in ["", "a", "你好", "🦀", "   ", "\u{202E}\x07\u{0085}"] {
         assert_eq!(sanitize_polkit_text(input, 0), "");
     }
 
@@ -110,13 +235,17 @@ fn sanitize_polkit_text_truncation_boundaries_zero_one_exact_and_over() {
     assert_eq!(sanitize_polkit_text("a b", 1), "…");
     assert_eq!(sanitize_polkit_text("中", 1), "中");
     assert_eq!(sanitize_polkit_text("中文", 1), "…");
+    assert_eq!(sanitize_polkit_text("🦀", 1), "🦀");
+    assert_eq!(sanitize_polkit_text("🦀a", 1), "…");
 
-    // Exact fit vs over-by-1 across ASCII, CJK, whitespace-control separators, and stripped chars.
+    // Exact fit vs over-by-1 across ASCII, CJK, 4-byte emoji, combining marks, and stripped chars.
     assert_eq!(sanitize_polkit_text("abcde", 5), "abcde");
     assert_eq!(sanitize_polkit_text("  abcde  ", 5), "abcde");
     assert_eq!(sanitize_polkit_text("abcdef", 5), "abcd…");
     assert_eq!(sanitize_polkit_text("你好世界", 4), "你好世界");
     assert_eq!(sanitize_polkit_text("你好世界", 3), "你好…");
+    assert_eq!(sanitize_polkit_text("🦀é你", 3), "🦀é你");
+    assert_eq!(sanitize_polkit_text("🦀é你a", 3), "🦀é…");
     assert_eq!(sanitize_polkit_text("abc d", 4), "abc…");
     assert_eq!(sanitize_polkit_text("abc de", 5), "abc…");
     assert_eq!(sanitize_polkit_text("ab c", 3), "ab…");
@@ -125,12 +254,7 @@ fn sanitize_polkit_text_truncation_boundaries_zero_one_exact_and_over() {
     assert_eq!(sanitize_polkit_text("a\u{202E}b\x07c\u{0085}d", 5), "abc d");
 
     // Exact fit vs over-by-1 for all 4 production Polkit length constants.
-    for (limit, fill) in [
-        (MAX_POLKIT_MESSAGE_CHARS, 'm'),
-        (MAX_POLKIT_ACTION_ID_CHARS, 'a'),
-        (MAX_POLKIT_USERNAME_CHARS, 'u'),
-        (MAX_POLKIT_ERROR_CHARS, 'e'),
-    ] {
+    for (limit, fill) in LIMIT_CASES {
         let exact: String = std::iter::repeat_n(fill, limit).collect();
         assert_eq!(sanitize_polkit_text(&exact, limit), exact);
 
@@ -139,39 +263,36 @@ fn sanitize_polkit_text_truncation_boundaries_zero_one_exact_and_over() {
         assert_eq!(truncated.chars().count(), limit);
         assert!(truncated.ends_with('…'));
     }
+
+    // `usize::MAX` cap must not overflow allocation math or panic.
+    assert_eq!(sanitize_polkit_text("ok", usize::MAX), "ok");
 }
 
 #[test]
-fn sanitize_polkit_text_control_chars_c0_del_c1_vt_ff_nel_and_whitespace_collapse() {
-    // Polkit delegates to `niridesk_sys::text_sanitize::sanitize_single_line`, which checks
-    // `is_whitespace()` before `is_control()`, so CR/LF/TAB/VT/FF/NEL collapse to spaces.
-    assert_eq!(
-        sanitize_polkit_text("a\rb\nc\td\x0Be\x0Cf\u{0085}g", 64),
-        "a b c d e f g"
-    );
-
-    // Non-whitespace Unicode space separators collapse to a single ASCII space.
-    assert_eq!(
-        sanitize_polkit_text(
-            "a\u{00A0}\u{1680}\u{2003}\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}b",
-            64
-        ),
-        "a b"
-    );
-
-    // Non-whitespace C0 controls, DEL, and non-NEL C1 controls are stripped without inserting spaces.
-    assert_eq!(
-        sanitize_polkit_text(
-            "a\x00b\x01c\x07d\x08e\x0Ef\x1Bg\x1Fh\x7Fi\u{0080}j\u{0081}k\u{0084}l\u{0086}m\u{0090}n\u{009B}o\u{009C}p\u{009D}q\u{009F}r",
-            64
-        ),
-        "abcdefghijklmnopqr"
-    );
-
-    // Whitespace, control, and Bidi-only payloads collapse to empty string.
-    let mut only_noise = String::from(
-        "  \r\n\t\x0B\x0C\u{0085}\u{00A0}\u{2003}\u{2028}\u{2029}\u{3000}\x00\x07\x1B\x7F\u{0080}\u{009B}\u{009F}",
-    );
-    only_noise.extend(CANONICAL_17_BIDI);
-    assert_eq!(sanitize_polkit_text(&only_noise, 64), "");
+fn sanitize_polkit_text_utf8_malformed_style_and_idempotence_matrix() {
+    let samples = [
+        "",
+        "   ",
+        "\u{FFFD}bad\u{FFFD}",
+        "e\u{0301}clair\u{200B}🦀\u{202E}test",
+        "org.freedesktop.policykit.exec\r\n\t/usr/bin/env\x1b[31m",
+        "密码\u{3000}验证\u{0085}\u{202E}Spoof\u{2069}",
+        "a\u{00A0}b\u{2003}c\u{2028}d\u{2029}e",
+        "  \x00\x01\x07\x08\x0b\x0c\x1b\x1f\x7f\u{0080}\u{009b}\u{009f}  ",
+    ];
+    for max_chars in [0, 1, 2, 5, 12, 64] {
+        for raw in samples {
+            let once = sanitize_polkit_text(raw, max_chars);
+            let twice = sanitize_polkit_text(&once, max_chars);
+            assert_eq!(once, twice, "not idempotent for max={max_chars} raw={raw:?}");
+            assert!(once.chars().count() <= max_chars);
+            assert!(
+                !once
+                    .chars()
+                    .any(|c| c.is_control() || CANONICAL_17_BIDI.contains(&c)),
+                "residual control/bidi for max={max_chars} raw={raw:?} -> {once:?}"
+            );
+            assert_eq!(once.trim(), once);
+        }
+    }
 }

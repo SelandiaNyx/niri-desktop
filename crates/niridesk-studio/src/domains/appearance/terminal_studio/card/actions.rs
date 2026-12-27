@@ -24,15 +24,18 @@ use super::super::snapshot_and_tiles::{TerminalSnapshotCtx, apply_terminal_probe
 use crate::domains::{DomainCoordinator, confirm_action};
 use crate::runtime::StudioRuntime;
 
-/// Resolve override-capable terminals to reset, falling back to the standard 4-terminal set.
+/// Resolve override-capable terminals to reset (deduplicated, preserving first-seen order),
+/// falling back to the standard 4-terminal set.
 pub(super) fn resolve_reset_targets(state: Option<&TerminalStudioState>) -> Vec<TerminalKind> {
     state
         .map(|s| {
-            s.terminals
-                .iter()
-                .filter(|t| t.supports_overrides)
-                .map(|t| t.kind)
-                .collect()
+            let mut out = Vec::new();
+            for t in s.terminals.iter().filter(|t| t.supports_overrides) {
+                if !out.contains(&t.kind) {
+                    out.push(t.kind);
+                }
+            }
+            out
         })
         .unwrap_or_else(|| {
             vec![

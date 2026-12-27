@@ -33,7 +33,7 @@ pub fn parse_css_color(raw: &str) -> Option<(Rgb, f64)> {
         return Some((Rgb::WHITE, 1.0));
     }
     if let Some(hex) = s.strip_prefix('#') {
-        if !hex.is_ascii() {
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         return match hex.len() {

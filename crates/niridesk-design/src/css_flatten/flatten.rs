@@ -20,7 +20,7 @@ use crate::gtk_css::niridesk_css_tokens;
 use crate::tokens::ResolvedTheme;
 
 use super::CssFlattenError;
-use super::color_mix::{find_matching_paren, resolve_all_color_mixes};
+use super::color_mix::{find_ascii_ci, find_matching_paren, resolve_all_color_mixes};
 
 /// Flatten `var(--*)`, `:root { ... }` blocks, and `color-mix(in oklab, ...)` into static GTK 4.12 CSS.
 pub fn flatten_gtk4_css(css: &str, tokens: &[(&str, String)]) -> Result<String, CssFlattenError> {
@@ -48,29 +48,69 @@ pub fn flatten_niridesk_css(raw_css: &str, theme: &ResolvedTheme) -> String {
     }
 }
 
+fn is_css_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || (!ch.is_ascii() && !ch.is_whitespace())
+}
+
 fn strip_root_blocks(css: &str) -> Result<String, CssFlattenError> {
     let mut out = String::with_capacity(css.len());
     let mut rest = css;
-    while let Some(pos) = rest.find(":root") {
-        out.push_str(&rest[..pos]);
-        let after_root = &rest[pos + ":root".len()..];
-        let Some(brace_open) = after_root.find('{') else {
-            return Err(CssFlattenError::UnterminatedExpression(":root block"));
-        };
-        let Some(brace_close) = after_root[brace_open + 1..].find('}') else {
-            return Err(CssFlattenError::UnterminatedExpression(":root block"));
-        };
-        let next_start = brace_open + 1 + brace_close + 1;
-        rest = after_root[next_start..].trim_start_matches(['\r', '\n']);
+    while !rest.is_empty() {
+        let next_comment = rest.find("/*");
+        let next_root = find_ascii_ci(rest, ":root");
+        match (next_comment, next_root) {
+            // Preserve `/* ... */` comments verbatim so `:root` inside a comment is never stripped.
+            (Some(c_pos), Some(r_pos)) if c_pos < r_pos => {
+                let after_open = &rest[c_pos + 2..];
+                if let Some(close_rel) = after_open.find("*/") {
+                    let end = c_pos + 2 + close_rel + 2;
+                    out.push_str(&rest[..end]);
+                    rest = &rest[end..];
+                } else {
+                    out.push_str(rest);
+                    return Ok(out);
+                }
+            }
+            (_, Some(pos)) => {
+                let after_root = &rest[pos + ":root".len()..];
+                if after_root.chars().next().is_some_and(is_css_ident_char) {
+                    out.push_str(&rest[..pos + ":root".len()]);
+                    rest = after_root;
+                    continue;
+                }
+                out.push_str(&rest[..pos]);
+                let Some(brace_open) = after_root.find('{') else {
+                    return Err(CssFlattenError::UnterminatedExpression(":root block"));
+                };
+                let Some(brace_close) = after_root[brace_open + 1..].find('}') else {
+                    return Err(CssFlattenError::UnterminatedExpression(":root block"));
+                };
+                let next_start = brace_open + 1 + brace_close + 1;
+                rest = after_root[next_start..].trim_start_matches(['\r', '\n']);
+            }
+            _ => {
+                out.push_str(rest);
+                break;
+            }
+        }
     }
-    out.push_str(rest);
     Ok(out)
 }
 
 fn substitute_css_vars(css: &str, tokens: &[(&str, String)]) -> Result<String, CssFlattenError> {
     let mut out = String::with_capacity(css.len());
     let mut rest = css;
-    while let Some(pos) = rest.find("var(") {
+    while let Some(pos) = find_ascii_ci(rest, "var(") {
+        if rest[..pos]
+            .chars()
+            .next_back()
+            .is_some_and(is_css_ident_char)
+        {
+            let end_kw = pos + "var(".len();
+            out.push_str(&rest[..end_kw]);
+            rest = &rest[end_kw..];
+            continue;
+        }
         out.push_str(&rest[..pos]);
         let after = &rest[pos + "var(".len()..];
         let Some(end) = find_matching_paren(after) else {

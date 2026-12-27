@@ -152,7 +152,7 @@ pub(super) async fn run_sni_tray_churn(
         } else {
             invariants.push(format!(
                 "Registered 4 synthetic org.kde.StatusNotifierItem + com.canonical.dbusmenu objects with ARGB32 IconPixmap bytes (tray_item_count >= {}), dropped connections, and verified NameOwnerChanged pruned tray_item_count cleanly back to {baseline_tray}",
-                baseline_tray + 4
+                baseline_tray.saturating_add(4)
             ));
         }
     }

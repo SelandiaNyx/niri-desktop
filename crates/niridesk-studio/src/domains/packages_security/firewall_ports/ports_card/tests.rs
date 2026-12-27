@@ -95,7 +95,7 @@ fn sanitize_display_text_collapses_whitespace_before_controls_and_strips_bidi() 
             "a\u{061C}\u{200B}\u{200E}\u{200F}\u{202A}\u{202E}\u{2066}\u{2069}\u{FEFF}\x07\x0B\x0C\x1B\u{0085}b",
             64
         ),
-        "ab"
+        "a b"
     );
     // Bounded truncation reserves one scalar slot for '…' and trims trailing space before '…'.
     assert_eq!(sanitize_display_text("alpha beta gamma", 6), "alpha…");
@@ -135,13 +135,12 @@ fn sanitize_display_text_strips_all_17_bidi_individually_and_combined() {
 
 #[test]
 fn sanitize_display_text_handles_all_65_c0_del_c1_and_unicode_whitespace() {
-    // NOTE: intentional divergence from `domains::sanitize::sanitize_single_line`:
-    // `ports_card::sanitize::sanitize_display_text` collapses only `\r`, `\n`, `\t` and
-    // non-control Unicode whitespace to `' '`, while stripping `\x0B`, `\x0C`, and `\u{0085}`.
+    // Aligned with `domains::sanitize::sanitize_single_line`: all Unicode whitespace controls
+    // (`\t`, `\n`, `\x0B`, `\x0C`, `\r`, `\u{0085}`) collapse to `' '` before remaining controls drop.
     for ch in all_65_c0_del_c1_controls() {
         let out = sanitize_display_text(&format!("a{ch}b"), 16);
         assert_clean_single_line(&out);
-        if matches!(ch, '\r' | '\n' | '\t') {
+        if ch.is_whitespace() {
             assert_eq!(out, "a b", "expected separator for {ch:?}");
         } else {
             assert_eq!(out, "ab", "expected stripped control for {ch:?}");
@@ -313,10 +312,9 @@ fn parse_firewall_port_input_covers_bounds_malformed_and_localized_messages() {
         ("80\u{202E}", Err(FirewallPortInputError::InvalidSyntax)),
         ("80\x07", Err(FirewallPortInputError::InvalidSyntax)),
         ("80\n90", Err(FirewallPortInputError::InvalidSyntax)),
-        // NOTE: prod quirks in `helpers.rs`: `str::parse::<u32>()` accepts leading `'+'` (`"+80"`),
-        // and values exceeding `u32::MAX` report `InvalidSyntax` instead of `OutOfRange`.
-        ("+80", Ok(80)),
-        ("99999999999999999999", Err(FirewallPortInputError::InvalidSyntax)),
+        // Strict ASCII digits only: reject leading `'+'` and classify numeric overflow as `OutOfRange`.
+        ("+80", Err(FirewallPortInputError::InvalidSyntax)),
+        ("99999999999999999999", Err(FirewallPortInputError::OutOfRange)),
     ];
     for (raw, expected) in cases {
         assert_eq!(parse_firewall_port_input(raw), expected, "input={raw:?}");
@@ -352,7 +350,7 @@ fn endpoint_and_owner_formatters_are_bounded_and_bidi_safe() {
     assert_eq!(ep, "0.0.0.0 :8443");
     assert_clean_single_line(&ep);
 
-    // NOTE: prod quirk in `helpers.rs`: IPv6 addresses are formatted unbracketed (`::1:8080`).
+    // Bare IPv6 addresses are bracketed; already-bracketed addresses are preserved unchanged.
     let ipv6 = ListeningPortInfo {
         proto: "tcp6".to_string(),
         local_addr: "::1".to_string(),
@@ -361,7 +359,12 @@ fn endpoint_and_owner_formatters_are_bounded_and_bidi_safe() {
         process_name: String::new(),
         pid: None,
     };
-    assert_eq!(format_listening_endpoint(&ipv6), "::1:8080");
+    assert_eq!(format_listening_endpoint(&ipv6), "[::1]:8080");
+    let ipv6_bracketed = ListeningPortInfo {
+        local_addr: "[::]".to_string(),
+        ..ipv6.clone()
+    };
+    assert_eq!(format_listening_endpoint(&ipv6_bracketed), "[::]:8080");
 
     let long_ep = ListeningPortInfo {
         local_addr: "a".repeat(200),

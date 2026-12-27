@@ -10,9 +10,7 @@
 //! - **Explicitly does NOT touch**: prod code, host `/var/lib/pacman`, network repos, `pkexec`,
 //!   `env::set_var`, or hardcoded host paths.
 //! - **Real prod notes documented via `NOTE:` comments below**:
-//!   1. `validate_arch_search_query` calls `query.trim()` before checking `char::is_control()`, so
-//!      leading/trailing control-whitespace (`\t`, `\n`, `\r`, `\x0B`, `\x0C`, `\u{0085}`) passes.
-//!   2. `validate_arch_package_name` rejects leading `-` and `.` but permits leading `@`, `_`, `+`.
+//!   1. `validate_arch_package_name` rejects leading `-` and `.` but permits leading `@`, `_`, `+`.
 
 use std::collections::HashSet;
 
@@ -32,7 +30,6 @@ use super::sanitize::{
 };
 use super::search::{MAX_SEARCH_RESULTS, parse_pacman_ss_output};
 
-type ValidationResult<T> = Result<T, SystemOpsError>;
 type TailCase = (&'static [u8], &'static [u8], &'static str);
 
 const BIDI_INVISIBLE_17: [char; 17] = [
@@ -92,27 +89,24 @@ fn search_query_validation_bidi_control_unicode_ws_and_bounds() {
         );
     }
 
-    // All 65 C0/DEL/C1 control characters: embedded controls always fail; non-whitespace edge
-    // controls always fail.
+    // All 65 C0/DEL/C1 control characters must be rejected whether embedded, leading, or
+    // wrapping whitespace-control edges (`\t`, `\n`, `\r`, `\x0B`, `\x0C`, `\u{0085}`, etc.).
     for ch in c0_del_c1_chars() {
         assert!(
             validate_arch_search_query(&format!("foo{ch}bar")).is_err(),
             "embedded control U+{:04X} must be rejected",
             ch as u32
         );
-        if !ch.is_whitespace() {
-            assert!(
-                validate_arch_search_query(&format!("{ch}firefox")).is_err(),
-                "leading non-ws control U+{:04X} must be rejected",
-                ch as u32
-            );
-        } else {
-            // NOTE: `validate_arch_search_query` trims `query` before checking `is_control()`,
-            // so leading/trailing `\t`, `\n`, `\r`, `\x0B`, `\x0C`, and C1 NEL `\u{0085}` pass.
-            let res: ValidationResult<Vec<String>> =
-                validate_arch_search_query(&format!("{ch}firefox{ch}"));
-            assert_eq!(res.expect("current trim behavior"), vec!["firefox"]);
-        }
+        assert!(
+            validate_arch_search_query(&format!("{ch}firefox")).is_err(),
+            "leading control U+{:04X} must be rejected",
+            ch as u32
+        );
+        assert!(
+            validate_arch_search_query(&format!("{ch}firefox{ch}")).is_err(),
+            "wrapping control U+{:04X} must be rejected",
+            ch as u32
+        );
     }
 
     // All 25 Unicode whitespace chars: solo rejected; non-control whitespace splits terms.

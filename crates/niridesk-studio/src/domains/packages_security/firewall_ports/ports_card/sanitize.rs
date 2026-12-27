@@ -2,9 +2,9 @@
 //! `packages_security::firewall_ports::ports_card`.
 //!
 //! - **Owns**:
-//!   - `sanitize_display_text`: Collapses `\r`, `\n`, `\t`, and non-control Unicode whitespace
-//!     before stripping C0/C1 controls and Bidi/zero-width format characters, bounded in-loop so
-//!     untrusted `ss`/Polkit strings never exceed `max_chars` scalar values or spoof layout.
+//!   - `sanitize_display_text`: Re-export of canonical `domains::sanitize::sanitize_single_line`
+//!     so CR/LF/TAB/VT/FF/NEL and Unicode whitespace collapse to `' '` before stripping remaining
+//!     C0/C1 controls and Bidi/zero-width format characters, bounded in-loop with `'…'`.
 //!   - Pure badge/confirmation/toast copy formatters (`format_proto_badge`,
 //!     `format_exposure_badge_text`, `rule_confirm_copy`, `rule_apply_success_toast`,
 //!     `rule_apply_error_toast`).
@@ -16,8 +16,6 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{FirewallBackendKind, SystemOpsError};
 
-use crate::domains::sanitize::is_bidi_or_invisible_format;
-
 /// Maximum Unicode scalar values displayed for a listening endpoint (`addr:port`).
 pub(super) const MAX_ENDPOINT_DISPLAY_CHARS: usize = 80;
 /// Maximum Unicode scalar values displayed for an owning process label.
@@ -25,68 +23,11 @@ pub(super) const MAX_OWNER_DISPLAY_CHARS: usize = 96;
 /// Maximum Unicode scalar values displayed for a Polkit/firewall error toast.
 pub(super) const MAX_ERROR_DISPLAY_CHARS: usize = 200;
 
-/// Sanitize untrusted text strictly for single-line GTK display.
-///
-/// Collapses `\r`, `\n`, `\t`, and non-control Unicode whitespace into a single `' '` **before**
-/// filtering `char::is_control()` so line breaks separate tokens instead of gluing them together,
-/// strips Unicode Bidi/zero-width format controls, and bounds length in-loop (reserving one scalar
-/// slot for `'…'` and trimming trailing spaces before `'…'`).
+/// Sanitize untrusted text strictly for single-line GTK display (canonical whitespace-first
+/// Bidi/control stripper with scalar-bounded `'…'` truncation).
 ///
 /// **Never** pass the returned string to Polkit or shell helpers.
-pub(super) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut prev_ws = true;
-    let mut count = 0_usize;
-    let mut truncated = false;
-
-    for ch in raw.chars() {
-        if is_bidi_or_invisible_format(ch) {
-            continue;
-        }
-        // Collapse CR/LF/TAB and non-control Unicode whitespace BEFORE `is_control()` so line
-        // breaks and tabs act as word separators while C0/C1 controls like `\x0B`/`\x0C`/`\u{0085}`
-        // are stripped cleanly.
-        if matches!(ch, '\r' | '\n' | '\t') || (!ch.is_control() && ch.is_whitespace()) {
-            if !prev_ws {
-                prev_ws = true;
-            }
-            continue;
-        }
-        if ch.is_control() {
-            continue;
-        }
-        let need_space = prev_ws && !out.is_empty();
-        let need = usize::from(need_space) + 1;
-        if count.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if need_space {
-            out.push(' ');
-            count += 1;
-        }
-        out.push(ch);
-        count += 1;
-        prev_ws = false;
-    }
-
-    if truncated {
-        // Reserve one scalar slot for the ellipsis so output never exceeds `max_chars`.
-        while count >= max_chars && out.pop().is_some() {
-            count -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    } else if out.ends_with(' ') {
-        out.pop();
-    }
-    out
-}
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_display_text;
 
 pub(super) fn format_proto_badge(proto: &str) -> &'static str {
     if proto.eq_ignore_ascii_case("tcp") {

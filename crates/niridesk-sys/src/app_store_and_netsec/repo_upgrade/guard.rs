@@ -75,18 +75,18 @@ pub const PROTECTED_CORE_PACKAGES: &[&str] = &[
 /// Validate a live package search query (non-empty, `<= 128` bytes, `<= 16` terms, no leading `-`
 /// on any token, and zero control or Unicode Bidi/invisible format characters).
 pub fn validate_arch_search_query(query: &str) -> Result<Vec<String>, SystemOpsError> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_SEARCH_QUERY_BYTES {
-        return Err(SystemOpsError::Validation(
-            "package search query must be between 1 and 128 bytes".into(),
-        ));
-    }
-    if trimmed
+    if query
         .chars()
         .any(|c| c.is_control() || is_bidi_or_format_char(c))
     {
         return Err(SystemOpsError::Validation(
             "package search query contains forbidden control or format characters".into(),
+        ));
+    }
+    let trimmed = query.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_SEARCH_QUERY_BYTES {
+        return Err(SystemOpsError::Validation(
+            "package search query must be between 1 and 128 bytes".into(),
         ));
     }
     if trimmed.starts_with('-') {

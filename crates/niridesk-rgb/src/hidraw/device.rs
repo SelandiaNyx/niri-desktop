@@ -167,8 +167,12 @@ impl HidTransport for HidrawDevice {
     }
 
     fn read_input_report(&mut self, buf: &mut [u8], timeout_ms: i32) -> Result<usize, RgbError> {
-        let deadline = (timeout_ms >= 0)
+        let deadline = (timeout_ms > 0)
             .then(|| Instant::now() + Duration::from_millis(timeout_ms as u64));
+        // `timeout_ms == 0` requests a single non-blocking `poll(fd, 1, 0)` probe; handling it
+        // separately ensures queued readable bytes are not skipped by `now >= deadline` while
+        // preventing spurious `WouldBlock` wakeups or `EINTR` from looping indefinitely.
+        let mut zero_timeout_polled = false;
 
         loop {
             let remain_ms = match deadline {
@@ -180,6 +184,13 @@ impl HidTransport for HidrawDevice {
                     dl.saturating_duration_since(now)
                         .as_millis()
                         .clamp(1, i32::MAX as u128) as i32
+                }
+                None if timeout_ms == 0 => {
+                    if zero_timeout_polled {
+                        return Err(RgbError::Timeout { timeout_ms });
+                    }
+                    zero_timeout_polled = true;
+                    0
                 }
                 None => -1,
             };

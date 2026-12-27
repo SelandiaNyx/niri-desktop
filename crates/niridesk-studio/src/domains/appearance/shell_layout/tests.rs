@@ -372,10 +372,8 @@ fn desktop_settings_path_resolves_nested_bare_edge_and_special_paths() {
         ("./config.kdl", "./conf/desktop-settings.kdl"),
         ("nested/dir/config.kdl", "nested/dir/conf/desktop-settings.kdl"),
         ("", "./conf/desktop-settings.kdl"),
-        // NOTE: Real prod quirk in `helpers::desktop_settings_path`:
-        // `Path::new("/").parent()` is `None`, so `.unwrap_or_else(|| Path::new("."))`
-        // returns relative `./conf/desktop-settings.kdl` instead of `/conf/desktop-settings.kdl`.
-        ("/", "./conf/desktop-settings.kdl"),
+        // Absolute root keeps `/` as its parent instead of degrading to relative `./`.
+        ("/", "/conf/desktop-settings.kdl"),
         (
             "dir with 'quotes' $var & \\slash/config.kdl",
             "dir with 'quotes' $var & \\slash/conf/desktop-settings.kdl",
@@ -431,20 +429,27 @@ fn niri_anim_messages_and_badge_labels_match_locale_and_pass_through_errors() {
         "Disabled Niri compositor window and workspace animations."
     );
 
-    // NOTE: `niri_anim_error_message` itself formats `err` verbatim without stripping
-    // control/Bidi chars; sanitization happens upstream in `wiring.rs::sanitize_error_display`.
+    // `niri_anim_error_message` sanitizes control/Bidi/invisible format chars and collapses whitespace.
     let bidi_str: String = BIDI_INVISIBLE_17.into_iter().collect();
     let ctrl_str: String = C0_DEL_C1_65.into_iter().collect();
     let ws_str: String = UNICODE_WHITESPACE_25.into_iter().collect();
-    let error_samples = ["", "io error", "line1\nline2", &bidi_str, &ctrl_str, &ws_str];
-    for sample in error_samples {
+    let error_samples = [
+        ("", ""),
+        ("io error", "io error"),
+        ("line1\nline2", "line1 line2"),
+        (&bidi_str, ""),
+        (&ctrl_str, ""),
+        (&ws_str, ""),
+        ("bad\u{202E}\x07\t\nerr\u{0085}!", "bad err !"),
+    ];
+    for (sample, expected) in error_samples {
         assert_eq!(
             niri_anim_error_message(UiLocale::ZhCn, &sample),
-            format!("更新 Niri 动画配置失败：{sample}")
+            format!("更新 Niri 动画配置失败：{expected}")
         );
         assert_eq!(
             niri_anim_error_message(UiLocale::EnUs, &sample),
-            format!("Failed updating Niri animations: {sample}")
+            format!("Failed updating Niri animations: {expected}")
         );
     }
 }

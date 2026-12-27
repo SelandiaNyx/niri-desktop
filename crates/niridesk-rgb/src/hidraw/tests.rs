@@ -297,10 +297,14 @@ fn hidraw_poll_and_write_handle_data_partial_reads_timeout_and_hup() {
     assert_eq!(reader.device_path(), Path::new("virtual-hidraw-reader"));
     let mut buf = [0_u8; 16];
 
-    // Timeout when no input arrives.
+    // Timeout when no input arrives (both timed and zero-timeout non-blocking probe).
     assert!(matches!(
         reader.read_input_report(&mut buf, 20),
         Err(RgbError::Timeout { timeout_ms: 20 })
+    ));
+    assert!(matches!(
+        reader.read_input_report(&mut buf, 0),
+        Err(RgbError::Timeout { timeout_ms: 0 })
     ));
 
     // Readable data arrives cleanly; empty buffer returns Ok(0) without consuming bytes.
@@ -308,18 +312,17 @@ fn hidraw_poll_and_write_handle_data_partial_reads_timeout_and_hup() {
     let mut empty = [];
     assert_eq!(reader.read_input_report(&mut empty, 200).expect("zero read"), 0);
 
-    // NOTE: In `device.rs` lines 170-179, `timeout_ms == 0` sets `deadline = Instant::now()`, so
-    // `now >= dl` triggers `Timeout { timeout_ms: 0 }` BEFORE calling `poll(fd, 1, 0)` even when
-    // input bytes are already queued and readable in the kernel pipe buffer.
-    assert!(matches!(
-        reader.read_input_report(&mut buf, 0),
-        Err(RgbError::Timeout { timeout_ms: 0 })
-    ));
+    // `timeout_ms == 0` performs at least one `poll(fd, 1, 0)` attempt and reads queued bytes.
+    let mut zero_buf = [0_u8; 2];
+    let n0 = reader
+        .read_input_report(&mut zero_buf, 0)
+        .expect("non-blocking read with queued bytes");
+    assert_eq!(&zero_buf[..n0], &[1, 2]);
 
     // Partial read slices across two calls, plus `timeout_ms == -1` (infinite poll) when ready.
-    let mut small = [0_u8; 4];
-    let n1 = reader.read_input_report(&mut small, -1).expect("read first 4");
-    assert_eq!(&small[..n1], &[1, 2, 3, 4]);
+    let mut small = [0_u8; 2];
+    let n1 = reader.read_input_report(&mut small, -1).expect("read next 2");
+    assert_eq!(&small[..n1], &[3, 4]);
     let n2 = reader.read_input_report(&mut buf, 200).expect("read tail");
     assert_eq!(&buf[..n2], &[5, 6]);
 

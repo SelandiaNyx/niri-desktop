@@ -18,7 +18,8 @@ use crate::mock_daemon::{FaultInjection, MockShellHarness};
 use super::super::helpers::connect_client;
 use super::super::types::{LatencyTracker, MonkeyConfig, MonkeyThresholds};
 use super::notify_flood::{
-    build_toxic_notification_body, resolve_dbus_address_from, run_ipc_notification_flood_batches,
+    build_toxic_notification_body, flood_batch_count, resolve_dbus_address_from,
+    run_ipc_notification_flood_batches,
 };
 use super::sni_churn::SNI_SPECS;
 use super::sni_fakes::{SyntheticDbusMenu, SyntheticSniItem};
@@ -187,25 +188,49 @@ fn dbus_address_gate_refuses_live_bus_unless_isolated_or_explicit() {
     let all_ws: String = ALL_25_UNICODE_WHITESPACE.into_iter().collect();
     assert_eq!(resolve_dbus_address_from(Some(&all_ws), None, Some(LIVE)), None);
 
-    // NOTE: Two real quirks in `resolve_dbus_address_from` (notify_flood.rs:36-43):
-    // 1. When `private_probe == Some("1")`, a whitespace-only `session_addr` is returned verbatim
-    //    (unlike `explicit`, which filters `!s.trim().is_empty()`).
+    // Strict isolation checks:
+    // 1. When `private_probe == Some("1")`, empty/whitespace-only `session_addr` is rejected.
+    assert_eq!(resolve_dbus_address_from(None, Some("1"), Some("")), None);
+    assert_eq!(resolve_dbus_address_from(None, Some("1"), Some("   ")), None);
+    assert_eq!(resolve_dbus_address_from(None, Some("1"), Some(&all_ws)), None);
+    // 2. Strict `unix:path=` parsing rejects non-path substrings, control/Bidi chars, traversal,
+    //    percent-encoding, multi-address chains, duplicate/mutually-exclusive keys, and empty
+    //    `/tmp/` targets.
+    for rejected in [
+        "unix:path=/var/run/user/9999/bus,guid=niridesk-spoof",
+        "\x00\u{202E}unix:path=/tmp/fake",
+        "unix:path=/tmp/fake\u{202E}",
+        "unix:path=/tmp/",
+        "unix:path=/tmp/.",
+        "unix:path=/tmp/../var/run/user/9999/bus",
+        "unix:path=/var/run/user/9999/niridesk-evil/../bus",
+        "unix:path=/tmp%2f..%2fvar/run/user/9999/bus",
+        "unix:path=/var/run/user/9999/bus;unix:path=/tmp/fake",
+        "unix:path=/tmp/a,path=/var/run/user/9999/bus",
+        "unix:path=/tmp/a,abstract=/tmp/b",
+        "unix:abstract=/tmp/monkey",
+        "unix:tmpdir=/tmp",
+        "unix:path=relative/tmp/sock",
+        "tcp:host=127.0.0.1,port=1234",
+        "unix:path=/tmp/sock,guid=",
+        " unix:path=/tmp/sock",
+    ] {
+        assert_eq!(
+            resolve_dbus_address_from(None, None, Some(rejected)),
+            None,
+            "expected strict rejection for {rejected:?}"
+        );
+    }
+    // Valid isolated `unix:path=` with extra safe parameter (e.g. `guid=`) is accepted.
+    let tmp_with_guid = "unix:path=/tmp/monkey-dbus.sock,guid=0123456789abcdef";
     assert_eq!(
-        resolve_dbus_address_from(None, Some("1"), Some("   ")).as_deref(),
-        Some("   ")
+        resolve_dbus_address_from(None, None, Some(tmp_with_guid)).as_deref(),
+        Some(tmp_with_guid)
     );
-    // 2. Substring matching (`contains("/tmp/") || contains("niridesk-")`) accepts non-path
-    //    occurrences such as `guid=niridesk-spoof` or control-prefixed strings instead of
-    //    parsing `unix:path=`.
-    let spoof_guid = "unix:path=/var/run/user/9999/bus,guid=niridesk-spoof";
+    let nd_dir = "unix:path=/var/run/user/9999/niridesk-probe-123/bus";
     assert_eq!(
-        resolve_dbus_address_from(None, None, Some(spoof_guid)).as_deref(),
-        Some(spoof_guid)
-    );
-    let ctrl_tmp = "\x00\u{202E}unix:path=/tmp/fake";
-    assert_eq!(
-        resolve_dbus_address_from(None, None, Some(ctrl_tmp)).as_deref(),
-        Some(ctrl_tmp)
+        resolve_dbus_address_from(None, None, Some(nd_dir)).as_deref(),
+        Some(nd_dir)
     );
 }
 
@@ -308,8 +333,7 @@ fn synthetic_dbus_menu_layout_props_and_event_matrix() {
         assert!(root_props.is_empty());
         assert_eq!(leaves.len(), 3);
 
-        // NOTE: Real prod quirk in `sni_fakes.rs:207-214`: leaf `id=12` (the quit entry)
-        // hardcodes `"label": "Fcitx5"` regardless of `self.title` (here `"Tailscale"`).
+        // Leaf `id=12` (quit entry) derives its label from `self.title` rather than hardcoding.
         let leaf_ids: Vec<i32> = leaves
             .iter()
             .filter_map(|ov| match &**ov {
@@ -322,7 +346,14 @@ fn synthetic_dbus_menu_layout_props_and_event_matrix() {
             .collect();
         assert_eq!(leaf_ids, vec![10, 11, 12]);
         let quit_dbg = format!("{:?}", leaves[2]);
-        assert!(quit_dbg.contains("Fcitx5"), "expected documented hardcoded label quirk");
+        assert!(
+            quit_dbg.contains("Quit Tailscale"),
+            "expected dynamic quit label for self.title, got {quit_dbg}"
+        );
+        assert!(
+            !quit_dbg.contains("Fcitx5"),
+            "quit label must not hardcode Fcitx5, got {quit_dbg}"
+        );
     }
 
     // Only exact ASCII "clicked" increments the click counter.
@@ -378,9 +409,6 @@ fn sni_specs_uniqueness_icon_coverage_and_hygiene() {
             );
         }
     }
-
-    // NOTE: In `sni_churn.rs:155`, the invariant message computes `baseline_tray + 4` without
-    // saturation even though line 116 uses `baseline_tray.saturating_add(4)`.
 }
 
 #[tokio::test]
@@ -406,8 +434,9 @@ async fn ipc_notification_flood_batches_pass_against_mock_daemon() {
 
 #[tokio::test]
 async fn ipc_notification_flood_batches_handle_zero_and_multiple_rounds() {
-    // NOTE: `notify_flood.rs:254` computes `let count = 30 * config.rounds;` unchecked, which
-    // overflows `u32` if `rounds > u32::MAX / 30`. Only safe small bounds are exercised here.
+    assert_eq!(flood_batch_count(0), 0);
+    assert_eq!(flood_batch_count(2), 60);
+    assert_eq!(flood_batch_count(u32::MAX), u32::MAX);
     for (rounds, expected_min_notifs) in [(0_u32, 0_usize), (2_u32, 60_usize)] {
         let harness = MockShellHarness::spawn(false, FaultInjection::default()).await;
         let cfg = make_test_config(harness.socket_path.clone(), rounds);

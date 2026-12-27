@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::color_field::DynamicVariant;
-use crate::tokens::{ColorMode, CornerProfile};
+use crate::tokens::{ColorMode, CornerProfile, is_bidi_format_char};
 
 use super::json_parser::{JsonParser, JsonValue};
 use super::schema::{
@@ -143,7 +143,11 @@ pub fn decode_theme_pack_json(input: &str) -> Result<ThemePack, ThemePackError> 
     };
 
     let schema_version = req_str("schema_version")?;
-    if schema_version.trim() != THEME_PACK_SCHEMA_VERSION {
+    if schema_version
+        .chars()
+        .any(|c| c.is_control() || is_bidi_format_char(c))
+        || schema_version.trim() != THEME_PACK_SCHEMA_VERSION
+    {
         return Err(ThemePackError::UnsupportedSchema(schema_version));
     }
 

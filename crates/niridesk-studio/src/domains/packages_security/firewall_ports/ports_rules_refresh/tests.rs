@@ -187,7 +187,7 @@ fn parse_firewall_port_input_handles_boundaries_and_malformed_strings() {
             "range_like={range_like:?}"
         );
     }
-    for out_of_range in ["0", "0000", "65536", "4294967295"] {
+    for out_of_range in ["0", "0000", "65536", "4294967295", "4294967296"] {
         assert_eq!(
             parse_firewall_port_input(out_of_range),
             Err(FirewallPortInputError::OutOfRange),
@@ -195,7 +195,6 @@ fn parse_firewall_port_input_handles_boundaries_and_malformed_strings() {
         );
     }
     for invalid in [
-        "4294967296",
         "80/tcp",
         "80\u{202E}",
         "80 81",

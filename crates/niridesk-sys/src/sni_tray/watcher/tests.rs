@@ -257,18 +257,25 @@ fn watcher_registry_enforces_global_per_owner_caps_and_reregister_at_limit() {
         assert_eq!(reg.insert_item(addr), Ok(true));
     }
 
-    // NOTE: Prod bug — re-registering an existing item owned by `:1.11` with
-    // `unique_owner: Some(":1.20")` takes the early return before checking `MAX_ITEMS_PER_OWNER`,
-    // allowing `:1.20` to hold `MAX_ITEMS_PER_OWNER + 1` (33) items.
+    // Re-registering an existing item owned by `:1.11` with `unique_owner: Some(":1.20")` must
+    // enforce `MAX_ITEMS_PER_OWNER` before reassigning, leaving ownership and count unchanged.
     let transfer_into_full =
         make_addr("org.example.App0", "/StatusNotifierItem", Some(":1.20"));
-    assert_eq!(reg.insert_item(transfer_into_full), Ok(false));
+    assert_eq!(
+        reg.insert_item(transfer_into_full),
+        Err(RegistryLimitError::OwnerItems)
+    );
+    assert_eq!(reg.items[0].unique_owner.as_deref(), Some(":1.11"));
     let full_owner_count = reg
         .items
         .iter()
         .filter(|item| item.unique_owner.as_deref() == Some(":1.20"))
         .count();
-    assert_eq!(full_owner_count, MAX_ITEMS_PER_OWNER + 1);
+    assert_eq!(full_owner_count, MAX_ITEMS_PER_OWNER);
+
+    // Same-owner re-registration remains allowed even when that owner is at `MAX_ITEMS_PER_OWNER`.
+    let same_owner_rereg = make_addr("org.example.Full0", "/Item", Some(":1.20"));
+    assert_eq!(reg.insert_item(same_owner_rereg), Ok(false));
 
     // Fill remaining global slots across distinct owners up to `MAX_WATCHER_ITEMS`.
     let mut idx = reg.items.len();
@@ -290,7 +297,7 @@ fn watcher_registry_enforces_global_per_owner_caps_and_reregister_at_limit() {
     assert_eq!(reg.insert_item(rereg_global), Ok(false));
     assert_eq!(reg.items[1].unique_owner.as_deref(), Some(":1.12"));
 
-    // Pruning `:1.10` removes the 30 items still owned by `:1.10` (App0 moved to `:1.20`, App1 to `:1.12`).
+    // Pruning `:1.10` removes the 30 items still owned by `:1.10` (App0 moved to `:1.11`, App1 to `:1.12`).
     let removed = reg.prune_owner(":1.10");
     assert_eq!(removed.len(), MAX_ITEMS_PER_OWNER - 2);
     assert!(reg.items.len() < MAX_WATCHER_ITEMS);
@@ -371,18 +378,44 @@ fn watcher_registry_fallback_owner_key_empty_owner_and_order_preservation() {
     assert_eq!(reg.registered_ids(), vec!["org.example.B/1"]);
     assert!(!reg.hosts.contains(":1.1"));
 
-    // NOTE: `unique_owner: Some("")` is stored in the `""` owner bucket, and `prune_owner("")`
-    // returns early so those entries cannot be removed by unique owner (only by `bus_name`).
+    // `unique_owner: Some("")` is normalized to `None` (falling back to `bus_name`), so it can
+    // never land in an un-prunable `""` bucket or bypass `MAX_ITEMS_PER_OWNER`.
     assert_eq!(
         reg.insert_item(make_addr("org.example.EmptyOwner", "/Item", Some(""))),
         Ok(true)
     );
+    let empty_item = reg
+        .items
+        .iter()
+        .find(|item| item.registered_id == "org.example.EmptyOwner/Item");
+    assert_eq!(empty_item.and_then(|item| item.unique_owner.as_deref()), None);
     assert!(reg.prune_owner("").is_empty());
     assert_eq!(reg.items.len(), 2);
+    assert_eq!(
+        reg.prune_owner("org.example.EmptyOwner"),
+        vec!["org.example.EmptyOwner/Item"]
+    );
+    assert_eq!(reg.items.len(), 1);
+
+    for i in 0..MAX_ITEMS_PER_OWNER {
+        assert_eq!(
+            reg.insert_item(make_addr(
+                "org.example.EmptyBucket",
+                &format!("/Item{i}"),
+                Some("")
+            )),
+            Ok(true)
+        );
+    }
+    assert_eq!(
+        reg.insert_item(make_addr("org.example.EmptyBucket", "/Overflow", None)),
+        Err(RegistryLimitError::OwnerItems)
+    );
+    assert_eq!(reg.prune_owner("org.example.EmptyBucket").len(), MAX_ITEMS_PER_OWNER);
 }
 
 #[test]
-fn watcher_registry_enforces_host_cap_and_notes_direct_insert_trust() {
+fn watcher_registry_enforces_host_cap_and_rejects_invalid_direct_inserts() {
     let mut reg = WatcherRegistry::default();
     for i in 0..MAX_WATCHER_HOSTS {
         assert_eq!(reg.insert_host(format!("org.example.Host-{i}")), Ok(true));
@@ -400,14 +433,29 @@ fn watcher_registry_enforces_host_cap_and_notes_direct_insert_trust() {
         Ok(true)
     );
 
-    // NOTE: `insert_host` trusts callers (`register_host`) to call `validate_host_id` first;
-    // empty or control-bearing host IDs are accepted if inserted directly, and `""` cannot be
-    // pruned via `prune_owner("")`.
+    // Defense-in-depth: `insert_host` validates directly rather than trusting callers alone.
     let mut unchecked = WatcherRegistry::default();
-    assert_eq!(unchecked.insert_host(String::new()), Ok(true));
-    assert_eq!(unchecked.insert_host("\u{202E}raw".to_string()), Ok(true));
-    assert!(unchecked.prune_owner("").is_empty());
-    assert!(unchecked.hosts.contains(""));
+    for bad in [
+        String::new(),
+        "   ".to_string(),
+        "\u{202E}raw".to_string(),
+        "host\n".to_string(),
+        "h".repeat(MAX_HOST_ID_BYTES + 1),
+    ] {
+        assert!(
+            matches!(
+                unchecked.insert_host(bad.clone()),
+                Err(RegistryLimitError::InvalidHostId(_))
+            ),
+            "expected InvalidHostId for {bad:?}"
+        );
+    }
+    assert!(unchecked.hosts.is_empty());
+    assert_eq!(
+        unchecked.insert_host("  org.example.Trimmed  ".to_string()),
+        Ok(true)
+    );
+    assert!(unchecked.hosts.contains("org.example.Trimmed"));
 }
 
 #[test]
@@ -416,6 +464,10 @@ fn registry_limit_error_display_and_sni_watcher_event_serde_round_trip() {
         (RegistryLimitError::GlobalItems, "128"),
         (RegistryLimitError::OwnerItems, "32"),
         (RegistryLimitError::Hosts, "64"),
+        (
+            RegistryLimitError::InvalidHostId("host identifier must not be empty"),
+            "empty",
+        ),
     ];
     for (err, expected_cap) in errors {
         let cloned = err.clone();

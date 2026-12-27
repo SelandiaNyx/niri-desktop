@@ -162,10 +162,25 @@ pub(super) fn format_region_capture_error(err: &CaptureError, loc: UiLocale) -> 
 }
 
 pub(super) fn format_compositor_screenshot_error(err: &CaptureError, loc: UiLocale) -> String {
-    let safe_err = sanitize_error_or_fallback(&err.to_string(), loc);
     match loc {
-        UiLocale::ZhCn => format!("合成器截图失败：{safe_err}"),
-        UiLocale::EnUs => format!("Compositor screenshot failed: {safe_err}"),
+        UiLocale::EnUs => {
+            let safe_err = sanitize_error_or_fallback(&err.to_string(), loc);
+            format!("Compositor screenshot failed: {safe_err}")
+        }
+        UiLocale::ZhCn => {
+            let detail = match err {
+                CaptureError::Io(_) => "文件读写异常".to_string(),
+                CaptureError::Niri(_) => "合成器通信异常".to_string(),
+                CaptureError::Store(_) => "本地存储异常".to_string(),
+                CaptureError::Json(_) => "数据解析异常".to_string(),
+                CaptureError::Cancelled => "用户已取消操作".to_string(),
+                CaptureError::MissingTool(tool) => {
+                    format!("缺少截图工具：{}", sanitize_error_or_fallback(tool, loc))
+                }
+                CaptureError::CommandFailed(raw) => sanitize_error_or_fallback(raw, loc),
+            };
+            format!("合成器截图失败：{detail}")
+        }
     }
 }
 

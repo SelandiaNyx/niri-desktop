@@ -364,14 +364,30 @@ fn localized_copy_and_formatters_pass_single_language_checks() {
             );
         }
 
-        // NOTE: Prod bug — on `UiLocale::ZhCn`, `format_compositor_screenshot_error` interpolates
-        // `CaptureError`'s English `Display` text (`"capture operation failed: ..."`) directly,
-        // violating single-language copy purity (`DisallowedEnglishInChinese { token: "capture" }`).
         let comp_text = format_compositor_screenshot_error(&err, loc);
         assert_no_control_or_bidi(&comp_text);
-        match loc {
-            UiLocale::ZhCn => assert!(validate_single_language_copy(loc, &comp_text).is_err()),
-            UiLocale::EnUs => assert_eq!(validate_single_language_copy(loc, &comp_text), Ok(())),
+        assert_eq!(
+            validate_single_language_copy(loc, &comp_text),
+            Ok(()),
+            "locale={loc:?} text={comp_text:?}"
+        );
+        if loc == UiLocale::ZhCn {
+            for non_tool_err in [
+                CaptureError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied path",
+                )),
+                CaptureError::Cancelled,
+                make_json_error(),
+            ] {
+                let localized = format_compositor_screenshot_error(&non_tool_err, loc);
+                assert_no_control_or_bidi(&localized);
+                assert_eq!(
+                    validate_single_language_copy(loc, &localized),
+                    Ok(()),
+                    "text={localized:?}"
+                );
+            }
         }
     }
 }

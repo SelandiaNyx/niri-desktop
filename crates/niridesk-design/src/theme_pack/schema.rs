@@ -14,7 +14,7 @@ use crate::color_field::{
 use crate::contrast::Rgb;
 use crate::tokens::{
     ColorMode, CornerProfile, MAX_FONT_SCALE, MAX_OPACITY_OVERRIDE, MIN_FONT_SCALE,
-    MIN_OPACITY_OVERRIDE, ResolvedTheme,
+    MIN_OPACITY_OVERRIDE, ResolvedTheme, is_bidi_format_char,
 };
 
 /// Current portable `.ndtheme` schema version tag.
@@ -126,10 +126,13 @@ fn validate_metadata_text(
     raw: &str,
     allow_empty: bool,
 ) -> Result<String, ThemePackError> {
-    if raw.chars().any(|c| c.is_control()) {
+    if raw
+        .chars()
+        .any(|c| c.is_control() || is_bidi_format_char(c))
+    {
         return Err(ThemePackError::InvalidField {
             field,
-            reason: "control characters are forbidden".to_string(),
+            reason: "control or invisible Bidi format characters are forbidden".to_string(),
         });
     }
     let trimmed = raw.trim();
@@ -150,7 +153,12 @@ fn validate_metadata_text(
 
 /// Strictly validate and normalize every field in `pack`.
 pub fn validate_theme_pack(pack: &ThemePack) -> Result<ThemePack, ThemePackError> {
-    if pack.schema_version.trim() != THEME_PACK_SCHEMA_VERSION {
+    if pack
+        .schema_version
+        .chars()
+        .any(|c| c.is_control() || is_bidi_format_char(c))
+        || pack.schema_version.trim() != THEME_PACK_SCHEMA_VERSION
+    {
         return Err(ThemePackError::UnsupportedSchema(
             pack.schema_version.clone(),
         ));

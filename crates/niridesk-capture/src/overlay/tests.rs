@@ -162,11 +162,20 @@ fn copy_edit_window_title_and_selection_hud_edge_cases() {
         "NiriDesk Capture — shot-1.png"
     );
 
-    // NOTE: `edit_window_title` does not strip Bidi/control chars or reject Bidi/control-only
-    // filenames because it only checks `!s.trim().is_empty()`.
+    // Bidi/control chars are stripped and Bidi/control-only filenames fall back cleanly.
     let bidi_name = "invoice\u{202E}gnp.exe\x07";
-    assert!(edit_window_title(UiLocale::EnUs, Some(bidi_name)).contains('\u{202E}'));
-    assert!(edit_window_title(UiLocale::ZhCn, Some(BIDI_ALL_17)).contains('\u{202E}'));
+    assert_eq!(
+        edit_window_title(UiLocale::EnUs, Some(bidi_name)),
+        "NiriDesk Capture — invoicegnp.exe"
+    );
+    assert_eq!(
+        edit_window_title(UiLocale::ZhCn, Some(BIDI_ALL_17)),
+        "NiriDesk 截图编辑"
+    );
+    assert_eq!(
+        edit_window_title(UiLocale::EnUs, Some("\x00\x07\x1b\u{009B}")),
+        "NiriDesk Capture — Edit"
+    );
 
     assert_eq!(
         format_selection_hud_text(None, 0, 0, 0, 0),
@@ -190,12 +199,25 @@ fn copy_edit_window_title_and_selection_hud_edge_cases() {
         assert_eq!(formatted, format!("{expected_prefix} · {pw}×{ph}px"));
     }
 
-    // NOTE: `format_selection_hud_text` neither strips Bidi/controls/newlines nor collapses
-    // whitespace from `hovered_label`, and emits a leading `" · "` separator for `Some("")`.
-    assert_eq!(format_selection_hud_text(Some(""), 10, 10, 10, 10), " · 10×10px");
+    // Empty/noise-only `hovered_label` omits separator; Bidi/controls are stripped & whitespace collapsed.
+    assert_eq!(format_selection_hud_text(Some(""), 10, 10, 10, 10), "10×10 (10×10px)");
+    assert_eq!(
+        format_selection_hud_text(Some(&format!("  \n\x07{BIDI_ALL_17} ")), 10, 10, 10, 10),
+        "10×10 (10×10px)"
+    );
+    assert_eq!(
+        format_selection_hud_text(Some("  foo\t\n\u{3000}bar  "), 100, 50, 200, 100),
+        "foo bar · 200×100px"
+    );
     let dirty_label = format!("win\u{202E}\x07\n{}", BIDI_ALL_17);
-    let dirty_hud = format_selection_hud_text(Some(&dirty_label), 100, 50, 200, 100);
-    assert!(dirty_hud.contains('\u{202E}') && dirty_hud.contains('\x07') && dirty_hud.contains('\n'));
+    assert_eq!(
+        format_selection_hud_text(Some(&dirty_label), 100, 50, 200, 100),
+        "win · 200×100px"
+    );
+    assert_eq!(
+        format_selection_hud_text(Some(&format!("{} b", "a".repeat(27))), 10, 10, 20, 20),
+        format!("{} · 20×20px", "a".repeat(27))
+    );
 }
 
 #[test]
@@ -217,15 +239,14 @@ fn copy_ocr_formatters_cover_all_error_variants_and_note_unsanitized_en_paths() 
     assert_eq!(format_ocr_language_label("deu", UiLocale::ZhCn), "自动语言");
     assert_eq!(format_ocr_language_label("deu", UiLocale::EnUs), "deu");
 
-    // NOTE: In `EnUs`, unknown `lang_spec` values are echoed verbatim without stripping
-    // Bidi/C0/C1 controls or capping length, and `format_ocr_result_toast` inherits them.
+    // In `EnUs`, unknown `lang_spec` values are stripped of Bidi/controls and capped cleanly,
+    // and `format_ocr_result_toast` inherits the sanitized label.
     let hostile_lang = "deu\u{202E}\x07\u{009B}";
+    assert_eq!(format_ocr_language_label(hostile_lang, UiLocale::EnUs), "deu");
+    assert_eq!(format_ocr_language_label(BIDI_ALL_17, UiLocale::EnUs), "Auto");
     assert_eq!(
-        format_ocr_language_label(hostile_lang, UiLocale::EnUs),
-        hostile_lang
-    );
-    assert!(
-        format_ocr_result_toast(UiLocale::EnUs, 3, hostile_lang, true).contains('\u{202E}')
+        format_ocr_result_toast(UiLocale::EnUs, 3, hostile_lang, true),
+        "OCR copied 3 chars (deu)"
     );
 
     for locale in UiLocale::ALL {
@@ -259,18 +280,21 @@ fn copy_ocr_formatters_cover_all_error_variants_and_note_unsanitized_en_paths() 
         assert!(!zh_msg.contains('\u{202E}') && !zh_msg.contains('\x07'));
     }
 
-    // NOTE: In `EnUs`, `MissingTool` and fallback `Display` errors interpolate untrusted text
-    // verbatim without Bidi/control stripping (unlike `ZhCn`'s strict tool allowlist).
+    // In `EnUs`, `MissingTool` and fallback `Display` errors strip Bidi/control chars cleanly.
     let en_untrusted = format_ocr_error_toast(
         UiLocale::EnUs,
         &CaptureError::MissingTool("evil\u{202E}\x07bin".into()),
     );
-    assert!(en_untrusted.contains('\u{202E}') && en_untrusted.contains('\x07'));
+    assert_eq!(en_untrusted, "Missing required tool: evilbin");
+    assert_eq!(
+        format_ocr_error_toast(UiLocale::EnUs, &CaptureError::MissingTool(BIDI_ALL_17.into())),
+        "Missing required system tool"
+    );
     let en_fallback = format_ocr_error_toast(
         UiLocale::EnUs,
         &CaptureError::Cli("bad\u{2066}\x1bflag".into()),
     );
-    assert!(en_fallback.contains('\u{2066}') && en_fallback.contains('\x1b'));
+    assert_eq!(en_fallback, "OCR error: invalid CLI arguments: badflag");
 }
 
 #[test]
@@ -311,6 +335,10 @@ fn overlay_state_geometry_dpi_and_standalone_edit_mapping() -> TestResult {
         no_surf.current_canvas_rect(f64::NAN, f64::NAN),
         RectF::new(0.0, 0.0, 1.0, 1.0)
     );
+    assert_eq!(
+        no_surf.current_canvas_rect(f64::INFINITY, f64::NEG_INFINITY),
+        RectF::new(0.0, 0.0, 1.0, 1.0)
+    );
     assert_eq!(no_surf.logical_doc_size(), (120.0, 80.0));
 
     // Small standalone image never upscales above 1.0 and centers inside asymmetric chrome pads.
@@ -345,12 +373,16 @@ fn overlay_state_geometry_dpi_and_standalone_edit_mapping() -> TestResult {
         Point::new(200.0, 100.0)
     );
 
-    // NOTE: In standalone edit with a surface, NaN `widget_w` propagates NaN into `canvas.x`
-    // (safe in `draw_annotating_canvas`, which checks `is_finite()`, while `y` stays finite because
-    // `avail_h` uses `max(64.0)`).
-    let nan_rect = st_big.current_canvas_rect(f64::NAN, f64::NAN);
-    assert!(nan_rect.x.is_nan());
-    assert!((nan_rect.y - 36.0).abs() < 1e-9);
+    // Non-finite `widget_w`/`widget_h` fall back to 0.0 so `canvas` stays completely finite.
+    for (w, h) in [
+        (f64::NAN, f64::NAN),
+        (f64::INFINITY, f64::NEG_INFINITY),
+        (f64::NEG_INFINITY, f64::INFINITY),
+    ] {
+        let non_finite_rect = st_big.current_canvas_rect(w, h);
+        assert!(non_finite_rect.x.is_finite() && non_finite_rect.y.is_finite());
+        assert_eq!(non_finite_rect, RectF::new(-32.0, 36.0, 64.0, 32.0));
+    }
 
     // Region mode returns `selection_local` verbatim and clamps logical_doc_size to >= 1.0.
     let mut region = make_session(OverlayPhase::Annotating, false, None, None);
@@ -395,10 +427,11 @@ fn commit_selection_crop_hidpi_negative_origin_and_redaction_cache() -> TestResu
     st.commit_selection_crop(RectF::new(10.0, 10.0, 0.5, 0.5))?;
     assert_eq!(st.selection_local, RectF::new(10.0, 10.0, 4.0, 4.0));
 
-    // NOTE: `commit_selection_crop` clamps `width`/`height` independently against `max_w`/`max_h`
-    // rather than `max_w - clamped.x`, so `selection_local` can extend past the right/bottom edge.
+    // Width/height clamp to remaining extent so `selection_local` never crosses right/bottom edge.
     st.commit_selection_crop(RectF::new(190.0, 110.0, 200.0, 120.0))?;
-    assert_eq!(st.selection_local, RectF::new(190.0, 110.0, 200.0, 120.0));
+    assert_eq!(st.selection_local, RectF::new(190.0, 110.0, 10.0, 10.0));
+    st.commit_selection_crop(RectF::new(199.0, 119.0, 50.0, 50.0))?;
+    assert_eq!(st.selection_local, RectF::new(199.0, 119.0, 1.0, 1.0));
 
     // Non-finite coords fall back safely to (0, 0, max_w, max_h).
     st.commit_selection_crop(RectF::new(f64::NAN, f64::NEG_INFINITY, f64::INFINITY, f64::NAN))?;

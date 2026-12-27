@@ -215,7 +215,7 @@ use niridesk_design::validate_single_language_copy;
         );
         assert_eq!(
             i18n_helpers::localize_keychord_badge("Print", UiLocale::ZhCn),
-            "Print"
+            "截屏键"
         );
         assert_eq!(
             i18n_helpers::localize_keychord_badge("XF86Calculator", UiLocale::ZhCn),

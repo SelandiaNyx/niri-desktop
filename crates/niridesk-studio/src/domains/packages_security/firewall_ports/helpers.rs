@@ -45,9 +45,12 @@ pub(in crate::domains::packages_security) fn parse_firewall_port_input(raw: &str
     if trimmed.contains(':') || trimmed.contains('-') {
         return Err(FirewallPortInputError::RangeNotSupported);
     }
+    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(FirewallPortInputError::InvalidSyntax);
+    }
     let val = trimmed
         .parse::<u32>()
-        .map_err(|_| FirewallPortInputError::InvalidSyntax)?;
+        .map_err(|_| FirewallPortInputError::OutOfRange)?;
     if !(1..=65535).contains(&val) {
         return Err(FirewallPortInputError::OutOfRange);
     }
@@ -65,7 +68,12 @@ pub(in crate::domains::packages_security) fn sort_listening_ports(ports: &mut [L
 }
 
 pub(in crate::domains::packages_security) fn format_listening_endpoint(info: &ListeningPortInfo) -> String {
-    format!("{}:{}", info.local_addr, info.port)
+    let addr = info.local_addr.as_str();
+    if addr.contains(':') && !(addr.starts_with('[') && addr.ends_with(']')) {
+        format!("[{addr}]:{}", info.port)
+    } else {
+        format!("{addr}:{}", info.port)
+    }
 }
 
 pub(in crate::domains::packages_security) fn format_process_owner(info: &ListeningPortInfo, loc: UiLocale) -> (String, bool) {

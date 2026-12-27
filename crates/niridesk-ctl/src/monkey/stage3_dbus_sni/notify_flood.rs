@@ -23,6 +23,73 @@ pub(super) fn resolve_safe_monkey_dbus_address(explicit: Option<&str>) -> Option
     resolve_dbus_address_from(explicit, private_probe.as_deref(), session_addr.as_deref())
 }
 
+/// Return `true` only when `addr` is a single, clean `unix:path=/...` D-Bus address whose parsed
+/// filesystem path lies under `/tmp/` or contains a path component prefixed with `niridesk-`.
+fn is_isolated_unix_dbus_address(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if trimmed.is_empty()
+        || trimmed != addr
+        || addr.contains(';')
+        || addr.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2060}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+    {
+        return false;
+    }
+    let Some(params) = addr.strip_prefix("unix:") else {
+        return false;
+    };
+    let mut path_val: Option<&str> = None;
+    for pair in params.split(',') {
+        let Some((key, val)) = pair.split_once('=') else {
+            return false;
+        };
+        if key.is_empty() || val.is_empty() {
+            return false;
+        }
+        if matches!(key, "abstract" | "tmpdir" | "dir") {
+            return false;
+        }
+        if key == "path" {
+            if path_val.is_some() {
+                return false;
+            }
+            path_val = Some(val);
+        }
+    }
+    let Some(path) = path_val else {
+        return false;
+    };
+    if !path.starts_with('/') || path.ends_with('/') || path.ends_with("/.") || path.contains('%') {
+        return false;
+    }
+    let fs_path = std::path::Path::new(path);
+    if fs_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+        || fs_path.file_name().is_none()
+    {
+        return false;
+    }
+    if path.starts_with("/tmp/") && path.len() > "/tmp/".len() {
+        return true;
+    }
+    fs_path.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.starts_with("niridesk-"))
+    })
+}
+
 /// Pure isolation gate used by [`resolve_safe_monkey_dbus_address`] so unit tests can verify
 /// every allow/refuse branch without mutating process environment variables.
 pub(super) fn resolve_dbus_address_from(
@@ -34,11 +101,11 @@ pub(super) fn resolve_dbus_address_from(
         return Some(addr.to_string());
     }
     if private_probe == Some("1") {
-        return session_addr.map(str::to_string);
+        return session_addr
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
     }
-    if let Some(addr) = session_addr
-        && (addr.contains("/tmp/") || addr.contains("niridesk-"))
-    {
+    if let Some(addr) = session_addr.filter(|s| is_isolated_unix_dbus_address(s)) {
         return Some(addr.to_string());
     }
     None
@@ -243,6 +310,11 @@ pub(super) async fn run_dbus_notification_flood(
     Ok((dbus_sent, dbus_closed))
 }
 
+/// Compute the per-batch notification flood count with saturating multiplication.
+pub(super) fn flood_batch_count(rounds: u32) -> u32 {
+    30u32.saturating_mul(rounds)
+}
+
 /// Exercise `MonkeyAction::NotificationFlood` across urgencies 0, 1, 2, 255 with rapid DND flips.
 pub(super) async fn run_ipc_notification_flood_batches(
     config: &MonkeyConfig,
@@ -251,7 +323,7 @@ pub(super) async fn run_ipc_notification_flood_batches(
     failures: &mut Vec<String>,
 ) -> Result<(), MonkeyHarnessError> {
     for (batch_idx, urgency) in [0u8, 1, 2, 255].into_iter().enumerate() {
-        let count = 30 * config.rounds;
+        let count = flood_batch_count(config.rounds);
         let resp = timed_call(
             client,
             &config.socket_path,

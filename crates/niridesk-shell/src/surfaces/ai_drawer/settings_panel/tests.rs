@@ -124,11 +124,12 @@ fn sanitize_display_text_strips_all_17_bidi_all_65_controls_and_collapses_unicod
     for ch in controls {
         control_count += 1;
         let out = sanitize_display_text(&format!("a{ch}b"), 16);
-        // NOTE: `strip_bidi_controls_and_collapse_ws` only exempts `\r | \n | \t` and checks
-        // `!ch.is_control() && ch.is_whitespace()`, so VT (`\x0B`), FF (`\x0C`), and NEL (`\u{0085}`)
-        // are dropped and glue adjacent words instead of collapsing to `' '` like
-        // `niridesk_sys::text_sanitize::sanitize_single_line`.
-        let expected = if matches!(ch, '\t' | '\n' | '\r') {
+        // Match `niridesk_sys::text_sanitize::sanitize_single_line`: collapse `\t`, `\n`,
+        // VT (`\x0B`), FF (`\x0C`), `\r`, and NEL (`\u{0085}`) to `' '` before dropping controls.
+        let expected = if matches!(
+            ch,
+            '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}'
+        ) {
             "a b"
         } else {
             "ab"
@@ -227,11 +228,28 @@ fn mask_secret_like_display_value_covers_prefixes_boundaries_and_known_secrets()
         );
     }
 
-    // NOTE: Punctuation wrapping a bare key (e.g. parentheses or trailing comma) causes
-    // `looks_like_bare_api_key` to reject the token because it checks every byte against
-    // `[A-Za-z0-9\-_.]`.
-    let wrapped = "(sk-proj-1234567890abcdefghijklmnop)";
-    assert_eq!(mask_secret_like_display_value(wrapped, None), wrapped);
+    // Surrounding punctuation delimiters are stripped before matching bare API key prefixes.
+    for wrapped in [
+        "(sk-proj-1234567890abcdefghijklmnop)",
+        "[sk-proj-1234567890abcdefghijklmnop]",
+        "{sk-proj-1234567890abcdefghijklmnop}",
+        "\"sk-proj-1234567890abcdefghijklmnop\"",
+        "'sk-proj-1234567890abcdefghijklmnop'",
+        "`sk-proj-1234567890abcdefghijklmnop`",
+        "<sk-proj-1234567890abcdefghijklmnop>",
+        "sk-proj-1234567890abcdefghijklmnop,",
+        "sk-proj-1234567890abcdefghijklmnop;",
+        "(\"sk-proj-1234567890abcdefghijklmnop\"),;",
+    ] {
+        assert_eq!(
+            mask_secret_like_display_value(wrapped, None),
+            "[REDACTED]",
+            "wrapped={wrapped:?}"
+        );
+    }
+    for safe_wrapped in ["(gpt-4o-mini)", "(sk-short)", "(org/sk-12345678901234567890)"] {
+        assert_eq!(mask_secret_like_display_value(safe_wrapped, None), safe_wrapped);
+    }
 }
 
 #[test]
@@ -251,13 +269,11 @@ fn format_provider_status_text_zh_en_parity_bidi_secret_and_truncation() {
         "当前推理服务：OpenAI"
     );
 
-    // NOTE: Locale parity bug — for Bidi/control-only `raw_model`, `ZhCn` checks
-    // `raw_model.trim().is_empty()` (false) and omits `（默认）`, whereas `EnUs` strips
-    // Bidi/controls first and emits `"default"`.
+    // Both locales strip Bidi/controls before checking emptiness, keeping default parity.
     let bidi_only = "\u{202E}\u{200B}\x00\x07";
     assert_eq!(
         format_provider_status_text(AiProviderPreset::OpenAiCompatible, bidi_only, None, UiLocale::ZhCn),
-        "当前推理服务：OpenAI"
+        "当前推理服务：OpenAI（默认）"
     );
     assert_eq!(
         format_provider_status_text(AiProviderPreset::OpenAiCompatible, bidi_only, None, UiLocale::EnUs),
@@ -384,14 +400,29 @@ fn validate_settings_inputs_ssrf_boundaries_and_raw_preservation() {
     assert_eq!(validated.model, long_model);
     assert_eq!(validated.api_key_env, "MY_CUSTOM_OPENAI_KEY");
 
-    // NOTE: `validate_settings_inputs` checks only `model.trim().is_empty()` and does not
-    // validate `api_key_env` identifiers, so Bidi/control-only models and malformed env names pass.
-    let bidi_ok = validate_settings_inputs(
-        "https://api.openai.com/v1",
+    // Bidi/control-only models are rejected cleanly as `EmptyModel`.
+    for empty_bidi_model in [
         "\u{202E}\u{200B}\x00\x07",
+        "\u{000B}\u{000C}\u{0085}",
+        "\u{2066}\u{FEFF}\u{2069}",
+    ] {
+        assert_eq!(
+            validate_settings_inputs(
+                "https://api.openai.com/v1",
+                empty_bidi_model,
+                "OPENAI_API_KEY",
+            ),
+            Err(CfgFeedback::EmptyModel),
+            "expected EmptyModel for {empty_bidi_model:?}"
+        );
+    }
+    // NOTE: `validate_settings_inputs` still does not validate `api_key_env` identifiers.
+    let env_unvalidated = validate_settings_inputs(
+        "https://api.openai.com/v1",
+        "gpt-4o-mini",
         "BAD ENV;\u{202E}KEY",
     );
-    assert!(bidi_ok.is_ok());
+    assert!(env_unvalidated.is_ok());
 }
 
 #[test]

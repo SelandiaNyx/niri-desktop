@@ -4,7 +4,15 @@
 use niridesk_design::{UiLocale as DesignLocale, contains_cjk, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
 use niridesk_sys::NiriKeybind;
-use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
+use niridesk_sys::text_sanitize::{is_bidi_or_invisible_format, sanitize_single_line};
+
+/// Match standalone ASCII word `"ai"` (on pre-lowercased input) without matching substrings
+/// such as `"air"`, `"main"`, or `"wait"`.
+fn has_ai_word(lower: &str) -> bool {
+    lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .any(|tok| tok == "ai")
+}
 
 /// Localize a Niri keybind category slug (`apps`, `windows`, `workspaces`, `media-system`, `layout`, `shell`).
 pub fn localize_keybind_category(cat: &str, locale: UiLocale) -> String {
@@ -41,21 +49,20 @@ pub fn localize_keybind_category(cat: &str, locale: UiLocale) -> String {
 
 /// Format a Niri keychord into `<kbd>` badge text that passes single-language validation in both locales.
 pub fn localize_keychord_badge(chord: &str, locale: UiLocale) -> String {
-    let trimmed = chord.trim();
+    let clean = sanitize_single_line(chord, usize::MAX);
     match locale {
         UiLocale::EnUs => {
-            if contains_cjk(trimmed) {
+            if contains_cjk(&clean) {
                 "Mod+Key".to_string()
             } else {
-                trimmed.to_string()
+                clean
             }
         }
         UiLocale::ZhCn => {
-            if validate_single_language_copy(DesignLocale::ZhCn, trimmed).is_ok() {
-                return trimmed.to_string();
-            }
-            // Localize standalone XF86 multimedia or directional keys without inventing a `Mod+` prefix.
-            match trimmed {
+            // Localize known standalone keys BEFORE `validate_single_language_copy` so
+            // allowlisted single-word English tokens (`Print`, `Escape`, `Return`, `Space`, `Tab`)
+            // emit their Chinese labels instead of returning verbatim.
+            match clean.as_str() {
                 "XF86AudioRaiseVolume" => "音量增加键".to_string(),
                 "XF86AudioLowerVolume" => "音量减小键".to_string(),
                 "XF86AudioMute" => "静音键".to_string(),
@@ -72,8 +79,9 @@ pub fn localize_keychord_badge(chord: &str, locale: UiLocale) -> String {
                 "Return" => "回车键".to_string(),
                 "Space" => "空格键".to_string(),
                 "Tab" => "制表键".to_string(),
-                _ if trimmed.starts_with("XF86") => "多媒体功能键".to_string(),
-                _ if trimmed.contains('+') => "组合快捷键".to_string(),
+                _ if validate_single_language_copy(DesignLocale::ZhCn, &clean).is_ok() => clean,
+                _ if clean.starts_with("XF86") => "多媒体功能键".to_string(),
+                _ if clean.contains('+') => "组合快捷键".to_string(),
                 _ => "功能快捷键".to_string(),
             }
         }
@@ -147,7 +155,7 @@ fn humanize_niri_action_zh(action: &str) -> String {
         "打开 Studio 系统设置中心".to_string()
     } else if lower.contains("notifications") {
         "打开通知与日历抽屉".to_string()
-    } else if lower.contains(" ai") || lower.ends_with("\"ai\"") {
+    } else if has_ai_word(&lower) {
         "呼出 AI 智能助手侧栏".to_string()
     } else if lower.contains("ocr") {
         "执行离线屏幕区域识字 OCR".to_string()
@@ -187,7 +195,7 @@ fn humanize_niri_action_en(action: &str) -> String {
         if lower.contains("notifications") {
             return "Toggle Notifications & Calendar".to_string();
         }
-        if lower.contains(" ai") || lower.ends_with("\"ai\"") {
+        if has_ai_word(&lower) {
             return "Toggle AI Assistant Drawer".to_string();
         }
         if lower.contains("ocr") {
@@ -269,12 +277,18 @@ pub fn localize_systemd_unit_label(unit: &str, locale: UiLocale) -> String {
 
 /// Localize systemd service description cleanly for both `ZhCn` and `EnUs`.
 pub fn localize_systemd_description(unit: &str, raw_desc: &str, locale: UiLocale) -> String {
+    let desc_clean = sanitize_single_line(raw_desc, usize::MAX);
     match locale {
         UiLocale::EnUs => {
-            if !raw_desc.trim().is_empty() && !contains_cjk(raw_desc) {
-                raw_desc.trim().to_string()
+            if !desc_clean.is_empty() && !contains_cjk(&desc_clean) {
+                desc_clean
             } else {
-                unit.to_string()
+                let unit_clean = sanitize_single_line(unit, usize::MAX);
+                if !unit_clean.is_empty() && !contains_cjk(&unit_clean) {
+                    unit_clean
+                } else {
+                    "systemd.service".to_string()
+                }
             }
         }
         UiLocale::ZhCn => {
@@ -307,10 +321,10 @@ pub fn localize_systemd_description(unit: &str, raw_desc: &str, locale: UiLocale
                 "Polkit 权限认证守护服务".to_string()
             } else if u.contains("ufw") || u.contains("firewalld") {
                 "主机防火墙安全保护服务".to_string()
-            } else if !raw_desc.trim().is_empty()
-                && validate_single_language_copy(DesignLocale::ZhCn, raw_desc.trim()).is_ok()
+            } else if !desc_clean.is_empty()
+                && validate_single_language_copy(DesignLocale::ZhCn, &desc_clean).is_ok()
             {
-                raw_desc.trim().to_string()
+                desc_clean
             } else {
                 "systemd 系统与会话单元".to_string()
             }

@@ -320,16 +320,36 @@ fn wallpaper_title_and_tags_cover_fallbacks_dedup_and_cap() {
     let en_tags = vec!["Cyberpunk".into(), "像素".into(), "  ".into(), "Nature".into()];
     assert_eq!(localize_wallpaper_tags(&en_tags, UiLocale::EnUs), "Cyberpunk / Nature");
 
-    // NOTE: `localize_wallpaper_tags` applies `.take(4)` *before* filtering invalid/foreign tags,
-    // so 4 filtered tags followed by a valid 5th tag collapse to `"无标签"` / `"No Tags"`.
-    let dropped_5th = vec![
+    // Invalid/foreign tags and duplicates are filtered before the 4-tag cap,
+    // so a valid 5th tag is kept while 6 distinct valid tags still cap at 4.
+    let kept_5th = vec![
         "unknown english phrase one".into(),
         "unknown english phrase two".into(),
         "unknown english phrase three".into(),
         "unknown english phrase four".into(),
         "anime".into(),
     ];
-    assert_eq!(localize_wallpaper_tags(&dropped_5th, UiLocale::ZhCn), "无标签");
+    assert_eq!(localize_wallpaper_tags(&kept_5th, UiLocale::ZhCn), "动漫");
+    let capped_6 = vec![
+        "anime".into(),
+        "sci-fi".into(),
+        "nature".into(),
+        "music".into(),
+        "fantasy".into(),
+        "game".into(),
+    ];
+    assert_eq!(
+        localize_wallpaper_tags(&capped_6, UiLocale::ZhCn),
+        "动漫 / 科幻 / 自然 / 音乐"
+    );
+    let en_kept_5th = vec![
+        "像素".into(),
+        "  ".into(),
+        "中文".into(),
+        "自然".into(),
+        "Cyberpunk".into(),
+    ];
+    assert_eq!(localize_wallpaper_tags(&en_kept_5th, UiLocale::EnUs), "Cyberpunk");
 }
 
 #[test]
@@ -393,14 +413,11 @@ fn keybind_category_and_keychord_cover_mappings_and_edge_cases() {
         ("XF86AudioPrev", "上一曲键"),
         ("XF86AudioStop", "停止播放键"),
         ("XF86Calculator", "计算器键"),
-        // NOTE: `localize_keychord_badge` checks `validate_single_language_copy(ZhCn, trimmed)`
-        // *before* its `match trimmed` table, so allowlisted single-word key names (`Print`,
-        // `Escape`, `Return`, `Space`, `Tab`) return verbatim and their ZhCn match arms are dead.
-        ("Print", "Print"),
-        ("Escape", "Escape"),
-        ("Return", "Return"),
-        ("Space", "Space"),
-        ("Tab", "Tab"),
+        ("Print", "截屏键"),
+        ("Escape", "退出键"),
+        ("Return", "回车键"),
+        ("Space", "空格键"),
+        ("Tab", "制表键"),
         ("XF86CustomVendorKey", "多媒体功能键"),
         ("Super+Shift+CustomLongName", "组合快捷键"),
     ];
@@ -411,8 +428,7 @@ fn keybind_category_and_keychord_cover_mappings_and_edge_cases() {
     }
     assert_eq!(localize_keychord_badge("Mod+中文", UiLocale::EnUs), "Mod+Key");
     assert_eq!(localize_keychord_badge("Mod+Q", UiLocale::EnUs), "Mod+Q");
-    // NOTE: EnUs branches return non-CJK input verbatim without stripping Bidi/control chars.
-    assert_eq!(localize_keychord_badge("\u{202E}Mod+Q", UiLocale::EnUs), "\u{202E}Mod+Q");
+    assert_eq!(localize_keychord_badge("  \u{202E}Mod+Q\r\n\x07 ", UiLocale::EnUs), "Mod+Q");
 }
 
 #[test]
@@ -463,9 +479,11 @@ fn keybind_title_covers_custom_titles_and_action_branches() {
     assert_eq!(localize_keybind_title(&make_keybind(None, "未知动作"), UiLocale::EnUs), "Trigger Compositor Shortcut Action");
     assert_eq!(localize_keybind_title(&make_keybind(None, "spawn \"omniray\""), UiLocale::EnUs), "Toggle Omni-Ray Launcher");
 
-    // NOTE: `contains(" ai")` matches words starting with `ai` (e.g. `"air"`), while standalone `"ai"` misses.
-    assert_eq!(localize_keybind_title(&make_keybind(None, "open air"), UiLocale::EnUs), "Toggle AI Assistant Drawer");
-    assert_eq!(localize_keybind_title(&make_keybind(None, "ai"), UiLocale::ZhCn), "执行 Niri 合成器快捷动作");
+    // Standalone `"ai"` matches on word boundaries without false-positiving on `"air"`.
+    assert_eq!(localize_keybind_title(&make_keybind(None, "open air"), UiLocale::EnUs), "open air");
+    assert_eq!(localize_keybind_title(&make_keybind(None, "open air"), UiLocale::ZhCn), "执行 Niri 合成器快捷动作");
+    assert_eq!(localize_keybind_title(&make_keybind(None, "ai"), UiLocale::ZhCn), "呼出 AI 智能助手侧栏");
+    assert_eq!(localize_keybind_title(&make_keybind(None, "ai"), UiLocale::EnUs), "Toggle AI Assistant Drawer");
 }
 
 #[test]
@@ -523,6 +541,7 @@ fn process_and_systemd_localizers_cover_17_bidi_65_controls_and_utf8() {
     assert_eq!(localize_systemd_description("custom.service", "unknown prose desc", UiLocale::ZhCn), "systemd 系统与会话单元");
     assert_eq!(localize_systemd_description("custom.service", "  Custom Daemon  ", UiLocale::EnUs), "Custom Daemon");
     assert_eq!(localize_systemd_description("custom.service", "中文描述", UiLocale::EnUs), "custom.service");
-    // NOTE: `EnUs` fallback returns `unit` verbatim without trimming or rejecting CJK.
-    assert_eq!(localize_systemd_description(" 中文.service ", "", UiLocale::EnUs), " 中文.service ");
+    assert_eq!(localize_systemd_description("custom.service", "  Custom\u{202E}\r\nDaemon\x07 ", UiLocale::EnUs), "Custom Daemon");
+    assert_eq!(localize_systemd_description(" \u{202E}custom.service\n ", "中文描述", UiLocale::EnUs), "custom.service");
+    assert_eq!(localize_systemd_description(" 中文.service ", "", UiLocale::EnUs), "systemd.service");
 }

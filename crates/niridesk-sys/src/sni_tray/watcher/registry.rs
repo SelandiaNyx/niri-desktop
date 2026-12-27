@@ -31,12 +31,13 @@ pub enum SniWatcherEvent {
     HostRegistered(String),
 }
 
-/// Capacity violation returned by [`WatcherRegistry`] mutations.
+/// Capacity or validation error returned by [`WatcherRegistry`] mutations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RegistryLimitError {
     GlobalItems,
     OwnerItems,
     Hosts,
+    InvalidHostId(&'static str),
 }
 
 impl fmt::Display for RegistryLimitError {
@@ -45,6 +46,7 @@ impl fmt::Display for RegistryLimitError {
             Self::GlobalItems => write!(f, "SNI global item limit ({MAX_WATCHER_ITEMS}) exceeded"),
             Self::OwnerItems => write!(f, "SNI per-owner limit ({MAX_ITEMS_PER_OWNER}) exceeded"),
             Self::Hosts => write!(f, "SNI host limit ({MAX_WATCHER_HOSTS}) exceeded"),
+            Self::InvalidHostId(msg) => f.write_str(msg),
         }
     }
 }
@@ -84,46 +86,88 @@ impl WatcherRegistry {
         Ok(trimmed.to_string())
     }
 
+    /// Resolve the effective per-owner bucket key, treating `None` or `Some("")` as `bus_name`.
+    ///
+    /// Prevents items from landing in an un-prunable `""` bucket since `prune_owner("")` is a no-op.
+    fn effective_owner_key<'a>(unique_owner: Option<&'a str>, bus_name: &'a str) -> &'a str {
+        match unique_owner {
+            Some(owner) if !owner.is_empty() => owner,
+            _ => bus_name,
+        }
+    }
+
+    fn owner_item_count(&self, owner_key: &str) -> usize {
+        self.items
+            .iter()
+            .filter(|item| {
+                Self::effective_owner_key(item.unique_owner.as_deref(), &item.bus_name) == owner_key
+            })
+            .count()
+    }
+
     /// Insert or refresh an SNI item while enforcing global and per-owner caps.
     ///
-    /// Re-registering an existing `registered_id` refreshes `unique_owner` even when the
-    /// registry is already at capacity and returns `Ok(false)`.
-    pub(super) fn insert_item(&mut self, addr: SniServiceAddress) -> Result<bool, RegistryLimitError> {
-        if let Some(existing) = self
+    /// Empty `unique_owner: Some("")` values are normalized to `None` so items fall back to
+    /// `bus_name` instead of entering an un-prunable `""` bucket. Re-registering an existing
+    /// `registered_id` refreshes `unique_owner` in place even when the global registry is full,
+    /// but rejects reassigning it to a different owner already at [`MAX_ITEMS_PER_OWNER`].
+    pub(super) fn insert_item(
+        &mut self,
+        mut addr: SniServiceAddress,
+    ) -> Result<bool, RegistryLimitError> {
+        if addr.unique_owner.as_deref().is_some_and(str::is_empty) {
+            addr.unique_owner = None;
+        }
+        if let Some(existing_idx) = self
             .items
-            .iter_mut()
-            .find(|item| item.registered_id == addr.registered_id)
+            .iter()
+            .position(|item| item.registered_id == addr.registered_id)
         {
-            existing.unique_owner = addr.unique_owner;
+            let existing = &self.items[existing_idx];
+            let existing_owner =
+                Self::effective_owner_key(existing.unique_owner.as_deref(), &existing.bus_name);
+            // Match against `existing.bus_name` because only `unique_owner` is updated in place.
+            let new_owner =
+                Self::effective_owner_key(addr.unique_owner.as_deref(), &existing.bus_name);
+            if new_owner != existing_owner
+                && self.owner_item_count(new_owner) >= MAX_ITEMS_PER_OWNER
+            {
+                return Err(RegistryLimitError::OwnerItems);
+            }
+            self.items[existing_idx].unique_owner = addr.unique_owner;
             return Ok(false);
         }
         if self.items.len() >= MAX_WATCHER_ITEMS {
             return Err(RegistryLimitError::GlobalItems);
         }
-        let owner_key = addr.unique_owner.as_deref().unwrap_or(&addr.bus_name);
-        let owner_count = self
-            .items
-            .iter()
-            .filter(|item| item.unique_owner.as_deref().unwrap_or(&item.bus_name) == owner_key)
-            .count();
-        if owner_count >= MAX_ITEMS_PER_OWNER {
+        let owner_key = Self::effective_owner_key(addr.unique_owner.as_deref(), &addr.bus_name);
+        if self.owner_item_count(owner_key) >= MAX_ITEMS_PER_OWNER {
             return Err(RegistryLimitError::OwnerItems);
         }
         self.items.push(addr);
         Ok(true)
     }
 
-    /// Insert an external host identifier while enforcing [`MAX_WATCHER_HOSTS`].
+    /// Insert an external host identifier after validating it and enforcing [`MAX_WATCHER_HOSTS`].
     ///
-    /// Re-registering an already present host is idempotent and returns `Ok(false)`.
+    /// Rejects empty/whitespace-only IDs as well as control, NUL, Bidi, or overlong IDs as
+    /// defense-in-depth matching [`Self::validate_host_id`]. Re-registering an already present
+    /// host is idempotent and returns `Ok(false)`.
     pub(super) fn insert_host(&mut self, host_id: String) -> Result<bool, RegistryLimitError> {
-        if self.hosts.contains(&host_id) {
+        let validated =
+            Self::validate_host_id(&host_id).map_err(RegistryLimitError::InvalidHostId)?;
+        if validated.is_empty() {
+            return Err(RegistryLimitError::InvalidHostId(
+                "host identifier must not be empty",
+            ));
+        }
+        if self.hosts.contains(&validated) {
             return Ok(false);
         }
         if self.hosts.len() >= MAX_WATCHER_HOSTS {
             return Err(RegistryLimitError::Hosts);
         }
-        self.hosts.insert(host_id);
+        self.hosts.insert(validated);
         Ok(true)
     }
 
@@ -206,7 +250,10 @@ impl WatcherSharedState {
             })
             .await
         {
-            addr.unique_owner = Some(owner.to_string());
+            let owner = owner.to_string();
+            if !owner.is_empty() {
+                addr.unique_owner = Some(owner);
+            }
         }
 
         let reg_id = addr.registered_id.clone();
@@ -244,6 +291,7 @@ impl WatcherSharedState {
             header
                 .sender()
                 .map(|s| s.to_string())
+                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "org.niridesk.StatusNotifierHost".to_string())
         } else {
             validated
@@ -251,9 +299,12 @@ impl WatcherSharedState {
 
         let inserted = {
             let mut guard = self.registry.write().await;
-            guard
-                .insert_host(host_id.clone())
-                .map_err(|e| zbus::fdo::Error::LimitsExceeded(e.to_string()))?
+            guard.insert_host(host_id.clone()).map_err(|e| match e {
+                RegistryLimitError::InvalidHostId(msg) => {
+                    zbus::fdo::Error::InvalidArgs(msg.to_string())
+                }
+                other => zbus::fdo::Error::LimitsExceeded(other.to_string()),
+            })?
         };
         if inserted {
             let _ = self

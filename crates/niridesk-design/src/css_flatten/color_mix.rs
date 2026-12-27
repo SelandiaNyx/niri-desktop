@@ -19,10 +19,22 @@ use crate::contrast::Rgb;
 use super::CssFlattenError;
 use super::color::{mix_oklab_premul, parse_css_color};
 
+/// Find the first byte offset of an ASCII lowercase needle in `haystack` (case-insensitive).
+///
+/// Only ASCII bytes are compared, so every returned offset lies on a valid UTF-8 char boundary.
+pub(super) fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
+}
+
 pub(super) fn resolve_all_color_mixes(css: &str) -> Result<String, CssFlattenError> {
     let mut out = String::with_capacity(css.len());
     let mut rest = css;
-    while let Some(pos) = rest.find("color-mix(") {
+    while let Some(pos) = find_ascii_ci(rest, "color-mix(") {
         out.push_str(&rest[..pos]);
         let after = &rest[pos + "color-mix(".len()..];
         let Some(close_idx) = find_matching_paren(after) else {

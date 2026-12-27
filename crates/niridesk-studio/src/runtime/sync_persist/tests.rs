@@ -1,18 +1,22 @@
 //! Focused unit tests for `niridesk_studio::runtime::sync_persist`.
 //!
-//! - **Owns**: Isolated tests for `write_json_atomic` (nested dir creation, overwrite,
-//!   symlink refusal), `ThemePersistSnapshot` mapping, and `read_only_mode` guards.
+//! - **Owns**: Isolated pure-Rust tests for `write_json_atomic` (nested dir creation, overwrite,
+//!   overwrite storm, UTF-8/Bidi/control/whitespace JSON round-trip, directory/missing-parent/
+//!   serialization errors, symlink & dangling-symlink refusal), `ThemePersistSnapshot` field
+//!   mapping across enum matrices, and `read_only_mode` guards + single-language copy audit.
 //! - **Does NOT own**: Concurrent-thread collision test (kept in `runtime/tests.rs`).
 
 use std::cell::RefCell;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use niridesk_design::{
     ColorMode, CornerProfile, EyeCareMode, StageUiResidencePolicy, UiGtkRendererPreference,
+    validate_single_language_copy,
 };
 use niridesk_ipc::{DockEdge, RailStyle, UiLocale};
 use niridesk_sys::{AppearanceConfigFile, LanguageConfigFile, UserDesktopState};
@@ -22,57 +26,182 @@ use super::theme_sync::ThemePersistSnapshot;
 use crate::runtime::init_and_ipc::StudioRuntime;
 use crate::runtime::theme_config::ActiveThemeConfig;
 
-fn make_sandbox(label: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    std::env::temp_dir().join(format!(
-        "niridesk-sync-persist-{label}-{}-{nanos}",
-        std::process::id()
-    ))
+type AsyncTzResult = Rc<RefCell<Option<Result<String, String>>>>;
+type ErrKind = ErrorKind;
+
+const CANONICAL_17_BIDI: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+    '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+    '\u{2068}', '\u{2069}', '\u{FEFF}',
+];
+
+const UNICODE_25_WHITESPACE: [char; 25] = [
+    '\u{0009}', '\u{000A}', '\u{000B}', '\u{000C}', '\u{000D}', '\u{0020}', '\u{0085}',
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+    '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+];
+
+const _: () = {
+    assert!(std::mem::size_of::<ThemePersistSnapshot>() > 0);
+    assert!(DockEdge::ALL.len() == 4);
+    assert!(RailStyle::ALL.len() == 2);
+    assert!(EyeCareMode::ALL.len() == 3);
+    assert!(CANONICAL_17_BIDI.len() == 17);
+    assert!(UNICODE_25_WHITESPACE.len() == 25);
+};
+
+static SANDBOX_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII temp directory removed automatically on drop (including assertion panics).
+struct SandboxDir(PathBuf);
+
+impl SandboxDir {
+    fn new(label: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "niridesk-sync-persist-{label}-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
 }
 
-#[test]
-fn write_json_atomic_creates_nested_dirs_and_replaces_existing_file() {
-    let sandbox = make_sandbox("nested");
-    let target = sandbox.join("a").join("b").join("state.json");
+impl Drop for SandboxDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
-    write_json_atomic(&target, &serde_json::json!({ "step": 1 })).expect("initial write ok");
-    write_json_atomic(&target, &serde_json::json!({ "step": 2 })).expect("overwrite ok");
-
-    let raw = fs::read_to_string(&target).expect("read state.json");
-    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse json");
-    assert_eq!(parsed["step"], serde_json::json!(2));
-
-    let parent = target.parent().expect("parent exists");
+fn assert_no_tmp_leftovers(parent: &Path) {
     let leftovers: Vec<_> = fs::read_dir(parent)
         .expect("read parent")
         .filter_map(Result::ok)
         .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
         .collect();
     assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
-    let _ = fs::remove_dir_all(&sandbox);
+}
+
+struct FailingSerialize;
+
+impl serde::Serialize for FailingSerialize {
+    fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom("intentional serialize failure"))
+    }
+}
+
+#[test]
+fn write_json_atomic_creates_nested_dirs_and_replaces_existing_file() {
+    let sandbox = SandboxDir::new("nested");
+    let target = sandbox.path().join("a").join("b").join("state.json");
+
+    write_json_atomic(&target, &serde_json::json!({ "step": 1 })).expect("initial write ok");
+    for step in 2..=8 {
+        write_json_atomic(&target, &serde_json::json!({ "step": step })).expect("overwrite ok");
+    }
+
+    let raw = fs::read_to_string(&target).expect("read state.json");
+    assert!(raw.contains('\n'), "expected pretty-printed JSON");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse json");
+    assert_eq!(parsed["step"], serde_json::json!(8));
+    assert_no_tmp_leftovers(target.parent().expect("parent exists"));
+}
+
+#[test]
+fn write_json_atomic_roundtrips_utf8_bidi_controls_and_unicode_whitespace() {
+    let sandbox = SandboxDir::new("utf8");
+    let target = sandbox.path().join("unicode.json");
+
+    let mut payload = String::from("你好🦀é\u{FFFD}");
+    payload.extend(CANONICAL_17_BIDI);
+    payload.extend(UNICODE_25_WHITESPACE);
+    payload.extend('\u{0000}'..='\u{001F}');
+    payload.push('\u{007F}');
+    payload.extend('\u{0080}'..='\u{009F}');
+
+    let mut expected_controls = 0_usize;
+    for _ in ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+    {
+        expected_controls += 1;
+    }
+    assert_eq!(expected_controls, 65);
+
+    write_json_atomic(&target, &serde_json::json!({ "text": payload })).expect("write utf8 json");
+    let raw = fs::read_to_string(&target).expect("read utf8 json");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse utf8 json");
+    assert_eq!(parsed["text"].as_str(), Some(payload.as_str()));
+    assert_no_tmp_leftovers(sandbox.path());
+}
+
+#[test]
+fn write_json_atomic_rejects_missing_parent_directory_target_and_serialize_error() {
+    let empty_err = write_json_atomic(Path::new(""), &serde_json::json!({ "a": 1 }))
+        .expect_err("empty path has no parent");
+    assert_eq!(empty_err.kind(), ErrKind::InvalidInput);
+
+    let root_err = write_json_atomic(Path::new("/"), &serde_json::json!({ "a": 1 }))
+        .expect_err("root path has no parent");
+    assert_eq!(root_err.kind(), ErrKind::InvalidInput);
+
+    let sandbox = SandboxDir::new("errors");
+    let dir_target = sandbox.path().join("existing-dir");
+    fs::create_dir_all(&dir_target).expect("create dir target");
+    let dir_err = write_json_atomic(&dir_target, &serde_json::json!({ "a": 1 }))
+        .expect_err("rename over directory must fail");
+    assert_ne!(dir_err.kind(), ErrKind::WouldBlock);
+    assert!(dir_target.is_dir());
+    assert_no_tmp_leftovers(sandbox.path());
+
+    // Serialization failure must not clobber an existing file or leave temp files behind.
+    let existing = sandbox.path().join("keep.json");
+    write_json_atomic(&existing, &serde_json::json!({ "kept": true })).expect("seed file");
+    let ser_err = write_json_atomic(&existing, &FailingSerialize)
+        .expect_err("failing serializer must return Err");
+    assert_eq!(ser_err.kind(), ErrKind::Other);
+    let kept: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&existing).expect("read kept")).expect("parse");
+    assert_eq!(kept["kept"], serde_json::json!(true));
+    assert_no_tmp_leftovers(sandbox.path());
 }
 
 #[cfg(unix)]
 #[test]
-fn write_json_atomic_refuses_to_overwrite_symlink_target() {
-    let sandbox = make_sandbox("symlink");
-    fs::create_dir_all(&sandbox).expect("create sandbox");
-    let victim = sandbox.join("victim.json");
+fn write_json_atomic_refuses_to_overwrite_symlink_and_dangling_symlink() {
+    let sandbox = SandboxDir::new("symlink");
+    fs::create_dir_all(sandbox.path()).expect("create sandbox");
+
+    let victim = sandbox.path().join("victim.json");
     fs::write(&victim, "{\"safe\":true}\n").expect("write victim");
-    let link = sandbox.join("redirect.json");
+    let link = sandbox.path().join("redirect.json");
     std::os::unix::fs::symlink(&victim, &link).expect("create symlink");
 
     let err = write_json_atomic(&link, &serde_json::json!({ "safe": false }))
         .expect_err("symlink overwrite must fail");
-    assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    assert_eq!(err.kind(), ErrKind::PermissionDenied);
     assert_eq!(
         fs::read_to_string(&victim).expect("read victim"),
         "{\"safe\":true}\n"
     );
-    let _ = fs::remove_dir_all(&sandbox);
+
+    // Dangling symlink must also be refused without creating the target.
+    let missing_target = sandbox.path().join("never-created.json");
+    let dangling = sandbox.path().join("dangling.json");
+    std::os::unix::fs::symlink(&missing_target, &dangling).expect("create dangling symlink");
+    let dangling_err = write_json_atomic(&dangling, &serde_json::json!({ "bad": true }))
+        .expect_err("dangling symlink overwrite must fail");
+    assert_eq!(dangling_err.kind(), ErrKind::PermissionDenied);
+    assert!(!missing_target.exists());
+    assert_no_tmp_leftovers(sandbox.path());
 }
 
 #[test]
@@ -88,7 +217,7 @@ fn theme_persist_snapshot_transfers_fields_and_preserves_empty_dynamic_seeds() {
         custom_opacity: Some(true),
         font_scale: 1.15,
         rail_edge: DockEdge::Right,
-        rail_style: RailStyle::default(),
+        rail_style: RailStyle::UnifiedSpine,
         rail_show_telemetry: false,
         dynamic_palette_active: true,
         wallpaper_seed: Some("#39c5bb".into()),
@@ -115,6 +244,7 @@ fn theme_persist_snapshot_transfers_fields_and_preserves_empty_dynamic_seeds() {
     );
     assert!(dst.reduced_motion);
     assert_eq!(dst.rail_edge, DockEdge::Right);
+    assert_eq!(dst.rail_style, RailStyle::UnifiedSpine);
     assert!(!dst.rail_show_telemetry);
     assert_eq!(dst.custom_opacity, Some(true));
     assert!((dst.opacity - 0.84).abs() < 0.001);
@@ -134,12 +264,49 @@ fn theme_persist_snapshot_transfers_fields_and_preserves_empty_dynamic_seeds() {
     dark_cfg.mode = ColorMode::Dark;
     dark_cfg.dynamic_seeds = vec!["#abcdef".into()];
     dark_cfg.opacity_override = None;
+    dark_cfg.dynamic_palette_active = false;
+    dark_cfg.optical_frost_ring = None;
+    dark_cfg.hue_nudge_deg = None;
+    dark_cfg.chroma_scale = None;
+    dark_cfg.corner_override = None;
     dark_cfg.recompute();
     ThemePersistSnapshot::from_config(&dark_cfg).apply_to(&mut dst);
     assert_eq!(dst.color_mode, "dark");
     assert_eq!(dst.custom_opacity, Some(false));
-    assert!(!dst.dynamic_seeds.is_empty());
+    assert!(!dst.dynamic_palette_active);
+    assert!(!dst.wallpaper_colors);
+    assert_eq!(dst.corner_profile, None);
+    assert_eq!(dst.optical_frost_ring, None);
+    assert_eq!(dst.hue_nudge_deg, None);
+    assert_eq!(dst.chroma_scale, None);
     assert_eq!(dst.dynamic_seeds, vec!["#abcdef"]);
+}
+
+#[test]
+fn theme_persist_snapshot_roundtrips_all_dock_edges_rail_styles_and_eye_care_modes() {
+    let user_state = UserDesktopState::default();
+    let lang_file = LanguageConfigFile::default();
+    let mut dst = AppearanceConfigFile::default();
+
+    for edge in DockEdge::ALL {
+        for style in RailStyle::ALL {
+            for eye_care in EyeCareMode::ALL {
+                let app_file = AppearanceConfigFile {
+                    rail_edge: edge,
+                    rail_style: style,
+                    eye_care: eye_care.as_str().into(),
+                    optical_frost_ring: Some(false),
+                    ..AppearanceConfigFile::default()
+                };
+                let cfg = ActiveThemeConfig::from_files(&user_state, &app_file, &lang_file, 1.0);
+                ThemePersistSnapshot::from_config(&cfg).apply_to(&mut dst);
+                assert_eq!(dst.rail_edge, edge);
+                assert_eq!(dst.rail_style, style);
+                assert_eq!(dst.eye_care, eye_care.as_str());
+                assert_eq!(dst.optical_frost_ring, Some(false));
+            }
+        }
+    }
 }
 
 #[test]
@@ -157,22 +324,37 @@ fn read_only_mode_skips_timezone_change_with_localized_message_and_noops_writes(
     );
     rt.persist_and_broadcast_locale(&cfg);
     rt.persist_and_broadcast_clock_timezone(true, None);
+    rt.persist_and_broadcast_clock_timezone(false, Some("UTC".into()));
 
+    let hostile_tzs = [
+        "",
+        "UTC",
+        "   ",
+        "Asia/\u{202E}Shanghai\x00\x07",
+        "时区\u{3000}测试",
+    ];
     for (locale, needle) in [
         (UiLocale::ZhCn, "预览模式"),
         (UiLocale::EnUs, "Preview mode"),
     ] {
         rt.theme_state.borrow_mut().locale = locale;
-        let result: Rc<RefCell<Option<Result<String, String>>>> = Rc::new(RefCell::new(None));
-        let slot = Rc::clone(&result);
-        rt.apply_system_timezone_async("UTC".into(), true, None, move |res| {
-            *slot.borrow_mut() = Some(res);
-        });
-        let err = result
-            .borrow_mut()
-            .take()
-            .expect("callback invoked synchronously")
-            .expect_err("preview mode returns Err");
-        assert!(err.contains(needle), "unexpected message: {err}");
+        for tz in hostile_tzs {
+            let result: AsyncTzResult = Rc::new(RefCell::new(None));
+            let slot = Rc::clone(&result);
+            rt.apply_system_timezone_async(tz.into(), true, None, move |res| {
+                *slot.borrow_mut() = Some(res);
+            });
+            let err = result
+                .borrow_mut()
+                .take()
+                .expect("callback invoked synchronously")
+                .expect_err("preview mode returns Err");
+            assert!(err.contains(needle), "unexpected message: {err}");
+            assert_eq!(
+                validate_single_language_copy(locale, &err),
+                Ok(()),
+                "preview-mode timezone error violates single-language copy: {err:?}"
+            );
+        }
     }
 }

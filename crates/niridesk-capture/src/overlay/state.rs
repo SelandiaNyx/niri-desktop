@@ -97,20 +97,22 @@ pub(super) struct CaptureSessionState {
 impl CaptureSessionState {
     pub(super) fn current_canvas_rect(&self, widget_w: f64, widget_h: f64) -> RectF {
         if self.is_standalone_edit {
+            let safe_w = if widget_w.is_finite() { widget_w } else { 0.0 };
+            let safe_h = if widget_h.is_finite() { widget_h } else { 0.0 };
             let Some(ref surf) = self.crop_base_surface else {
-                return RectF::new(0.0, 0.0, widget_w.max(1.0), widget_h.max(1.0));
+                return RectF::new(0.0, 0.0, safe_w.max(1.0), safe_h.max(1.0));
             };
             let img_w = f64::from(surf.width().max(1));
             let img_h = f64::from(surf.height().max(1));
             let pad_x = 24.0;
             let pad_top = 20.0;
             let pad_bottom = 84.0;
-            let avail_w = (widget_w - pad_x * 2.0).max(64.0);
-            let avail_h = (widget_h - pad_top - pad_bottom).max(64.0);
+            let avail_w = (safe_w - pad_x * 2.0).max(64.0);
+            let avail_h = (safe_h - pad_top - pad_bottom).max(64.0);
             let scale = (avail_w / img_w).min(avail_h / img_h).min(1.0);
             let draw_w = img_w * scale;
             let draw_h = img_h * scale;
-            let x = (widget_w - draw_w) * 0.5;
+            let x = (safe_w - draw_w) * 0.5;
             let y = pad_top + (avail_h - draw_h) * 0.5;
             RectF::new(x, y, draw_w, draw_h)
         } else {
@@ -230,11 +232,17 @@ impl CaptureSessionState {
         } else {
             max_h
         };
+        let clamped_x = safe_x.clamp(0.0, max_x);
+        let clamped_y = safe_y.clamp(0.0, max_y);
+        // Clamp width/height to the remaining frame extent so `selection_local` never crosses
+        // the right/bottom edge.
+        let rem_w = (max_w - clamped_x).max(1.0);
+        let rem_h = (max_h - clamped_y).max(1.0);
         let clamped = RectF::new(
-            safe_x.clamp(0.0, max_x),
-            safe_y.clamp(0.0, max_y),
-            safe_w.clamp(4.0_f64.min(max_w), max_w),
-            safe_h.clamp(4.0_f64.min(max_h), max_h),
+            clamped_x,
+            clamped_y,
+            safe_w.clamp(4.0_f64.min(rem_w), rem_w),
+            safe_h.clamp(4.0_f64.min(rem_h), rem_h),
         );
         let global_region = CaptureRegion::new(
             frame.logical_x + clamped.x.round() as i32,

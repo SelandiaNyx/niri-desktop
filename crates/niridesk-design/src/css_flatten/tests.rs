@@ -261,14 +261,9 @@ fn parse_css_color_covers_keywords_hex_lengths_rgb_and_malformed_inputs() {
     assert_eq!(parse_css_color("rgb(1, 2, 3) junk"), None);
     assert_eq!(parse_css_color("112233"), None);
 
-    // NOTE: prod bug in `color.rs` (`parse_css_color`, 8-digit hex branch):
-    // `u8::from_str_radix(&hex[6..8], 16)` does not verify `is_ascii_hexdigit()`, so a leading
-    // `'+'` in the alpha byte is accepted (unlike `Rgb::from_hex` which rejects `"+1"` in RGB).
-    assert_color_approx(
-        parse_css_color("#112233+f"),
-        Some((Rgb::new(0x11, 0x22, 0x33), 15.0 / 255.0)),
-        "#112233+f",
-    );
+    // 8-digit hex alpha must reject leading `'+'` / `'-'` just like `Rgb::from_hex`.
+    assert_eq!(parse_css_color("#112233+f"), None);
+    assert_eq!(parse_css_color("#112233-f"), None);
     assert_eq!(parse_css_color("#+12233ff"), None);
 }
 
@@ -432,12 +427,11 @@ fn flatten_color_mix_and_matching_paren_edge_cases() {
         assert_eq!(flatten_gtk4_css(input, &[]), Err(expected), "input={input}");
     }
 
-    // NOTE: prod bug in `color_mix.rs`: `rest.find("color-mix(")` is case-sensitive, so uppercase
-    // `COLOR-MIX(...)` passes through untouched even though `find_gtk416_css_tokens` flags it.
+    // ASCII case-insensitive `COLOR-MIX(...)` is flattened cleanly.
     let upper = ".a { color: COLOR-MIX(in oklab, #fff, #000); }";
-    let upper_out = flatten_gtk4_css(upper, &[]).expect("passes through");
-    assert_eq!(upper_out, upper);
-    assert_eq!(find_gtk416_css_tokens(&upper_out), vec!["color-mix("]);
+    let upper_out = flatten_gtk4_css(upper, &[]).expect("case-insensitive color-mix flattens");
+    assert!(find_gtk416_css_tokens(&upper_out).is_empty(), "residual: {upper_out}");
+    assert!(upper_out.contains("#"), "expected static hex color: {upper_out}");
 }
 
 #[test]
@@ -480,27 +474,38 @@ fn flatten_root_and_var_substitution_cover_fallbacks_utf8_and_quirks() {
         Err(CssFlattenError::UnknownToken("--颜色".to_string()))
     );
 
-    // NOTE: prod bug in `flatten.rs` (`strip_root_blocks`): substring match on `:root` matches
-    // class/comment/string occurrences such as `.my:root-like` and fails closed on missing `{`.
+    // `:root` inside `/* ... */` comments and ident-prefixed `:root-like` are preserved.
     assert_eq!(
         flatten_gtk4_css("/* :root */ .x { color: red; }", &[]),
-        Ok("/* ".to_string())
+        Ok("/* :root */ .x { color: red; }".to_string())
     );
-    // NOTE: prod bug in `flatten.rs` (`substitute_css_vars`): substring match on `var(` matches
-    // identifiers like `myvar(--x)`, and substitution is single-pass so `var(--m, var(--nd-a))`
-    // leaves the inner `var(--nd-a)` unresolved.
+    assert_eq!(
+        flatten_gtk4_css("/* :root */ :root { --a: 1; }\n.x { color: red; }", &[]),
+        Ok("/* :root */ .x { color: red; }".to_string())
+    );
+    assert_eq!(
+        flatten_gtk4_css(".my:root-like { color: red; }", &[]),
+        Ok(".my:root-like { color: red; }".to_string())
+    );
+    // `var(` requires a non-ident boundary before it, so `myvar(--x)` is untouched.
     assert_eq!(
         flatten_gtk4_css(".x { background: myvar(--x); }", &[]),
-        Err(CssFlattenError::UnknownToken("--x".to_string()))
+        Ok(".x { background: myvar(--x); }".to_string())
     );
+    assert_eq!(
+        flatten_gtk4_css(".x { background: my-var(--x); }", &[]),
+        Ok(".x { background: my-var(--x); }".to_string())
+    );
+    // NOTE: substitution is single-pass so `var(--m, var(--nd-a))` leaves inner `var(--nd-a)`.
     assert_eq!(
         flatten_gtk4_css(".x { color: var(--missing, var(--nd-a)); }", &tokens),
         Ok(".x { color: var(--nd-a); }".to_string())
     );
-    // Case-sensitivity mismatch: uppercase `:ROOT` and `VAR(--nd-a)` bypass flattening.
+    // ASCII case-insensitive `:ROOT` and `VAR(--nd-a)` are flattened cleanly.
     let upper = ":ROOT { --x: 1; } .a { color: VAR(--nd-a); }";
-    assert_eq!(flatten_gtk4_css(upper, &tokens), Ok(upper.to_string()));
-    assert_eq!(find_gtk416_css_tokens(upper), vec!["var(--", ":root"]);
+    let upper_out = flatten_gtk4_css(upper, &tokens).expect("case-insensitive flatten ok");
+    assert_eq!(upper_out, " .a { color: #112233; }");
+    assert!(find_gtk416_css_tokens(&upper_out).is_empty());
 }
 
 #[test]

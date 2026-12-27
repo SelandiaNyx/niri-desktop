@@ -1,8 +1,9 @@
 //! Unit tests for pure copy, badge/subtitle mapping, and Bidi-safe error sanitization in
 //! `network_remote::remote_services`.
 //!
-//! - **Owns**: Headless assertions covering single-language copy purity, Unicode Bidi/control
-//!   sanitization, graceful `Not installed` / `Checking…` badge states, and sanitized error toasts.
+//! - **Owns**: Headless assertions covering compile-time constants, single-language copy purity,
+//!   canonical 17 Bidi/invisible + 65 C0/DEL/C1 + Unicode whitespace sanitization, UTF-8 scalar-safe
+//!   truncation, exhaustive badge/subtitle state matrices, and sanitized error toast formatters.
 //! - **Does NOT own**: GTK display-server tests or live `pkexec`/systemd invocations.
 
 use niridesk_design::{UiLocale as DesignLocale, validate_single_language_copy};
@@ -12,11 +13,39 @@ use niridesk_sys::{RemoteSecurityReport, RemoteServiceKind, SystemOpsError};
 use crate::domains::BadgeKind;
 
 use super::copy::{
-    format_portal_restart_error, format_remote_toggle_error, portal_badge_state,
-    remote_service_confirm_copy, remote_service_toggled_toast, remote_service_tooltip,
-    sanitize_error_or_unknown, sanitize_remote_error, ssh_badge_state, ssh_subtitle,
-    tailscale_badge_state, tailscale_subtitle,
+    REMOTE_ERROR_MAX_CHARS, format_portal_restart_error, format_remote_toggle_error,
+    portal_badge_state, remote_service_confirm_copy, remote_service_toggled_toast,
+    remote_service_tooltip, sanitize_error_or_unknown, sanitize_remote_error, ssh_badge_state,
+    ssh_subtitle, tailscale_badge_state, tailscale_subtitle,
 };
+
+type LocalePair = (UiLocale, DesignLocale);
+
+const LOCALE_PAIRS: [LocalePair; 2] = [
+    (UiLocale::ZhCn, DesignLocale::ZhCn),
+    (UiLocale::EnUs, DesignLocale::EnUs),
+];
+
+/// Canonical 17 Unicode Bidi override/isolate and invisible zero-width format characters.
+const ALL_17_BIDI_INVISIBLE: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+/// Representative Unicode whitespace characters outside ASCII space.
+const UNICODE_WHITESPACE: [char; 16] = [
+    '\u{0085}', '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+    '\u{2005}', '\u{2006}', '\u{2008}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}', '\u{3000}',
+];
+
+fn all_65_c0_del_c1_controls() -> Vec<char> {
+    (0x00_u32..=0x1F)
+        .chain(std::iter::once(0x7F_u32))
+        .chain(0x80_u32..=0x9F)
+        .filter_map(char::from_u32)
+        .collect()
+}
 
 fn sample_report(
     sshd_active: bool,
@@ -34,131 +63,284 @@ fn sample_report(
 }
 
 #[test]
-fn sanitize_remote_error_strips_bidi_controls_collapses_ws_and_truncates() {
-    let raw = " \u{202E}bad\r\n\tservice\u{0007}\u{2066}status\u{200F}\u{061C}  failed  ";
-    let clean = sanitize_remote_error(raw, 64);
-    assert_eq!(clean, "bad servicestatus failed");
-    for forbidden in [
-        '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}', '\u{200E}', '\u{200F}', '\u{061C}',
-        '\u{0007}', '\r', '\n', '\t',
-    ] {
-        assert!(!clean.contains(forbidden));
+fn remote_services_constants_satisfy_compile_time_invariants() {
+    const {
+        assert!(REMOTE_ERROR_MAX_CHARS == 240);
+        assert!(ALL_17_BIDI_INVISIBLE.len() == 17);
+        assert!(LOCALE_PAIRS.len() == 2);
+        assert!(RemoteServiceKind::ALL.len() == 2);
     }
+    assert_eq!(all_65_c0_del_c1_controls().len(), 65);
+}
+
+#[test]
+fn sanitize_remote_error_strips_all_17_bidi_65_controls_and_collapses_unicode_ws() {
+    let raw = " \u{202E}bad\r\n\tservice\u{0007}\u{2066}status\u{200F}\u{061C}  failed  ";
+    assert_eq!(sanitize_remote_error(raw, 64), "bad servicestatus failed");
+
+    let mut hostile = String::from("  alpha");
+    for ch in ALL_17_BIDI_INVISIBLE {
+        hostile.push(ch);
+    }
+    hostile.push_str("\r\n\t\u{000B}\u{000C}");
+    for ws in UNICODE_WHITESPACE {
+        hostile.push(ws);
+    }
+    hostile.push_str("beta");
+    for ctrl in all_65_c0_del_c1_controls() {
+        hostile.push(ctrl);
+    }
+    hostile.push_str("gamma  ");
+
+    let clean = sanitize_remote_error(&hostile, 128);
+    assert!(clean.starts_with("alpha beta"));
+    assert!(clean.ends_with("gamma"));
+    for ch in ALL_17_BIDI_INVISIBLE {
+        assert!(!clean.contains(ch), "leaked bidi U+{:04X}", ch as u32);
+    }
+    for ch in all_65_c0_del_c1_controls() {
+        assert!(!clean.contains(ch), "leaked ctrl U+{:04X}", ch as u32);
+    }
+    for ws in UNICODE_WHITESPACE {
+        assert!(!clean.contains(ws), "leaked unicode ws U+{:04X}", ws as u32);
+    }
+
+    // All-invisible / all-control / all-whitespace inputs collapse to empty string.
+    let mut invisible_only = String::new();
+    invisible_only.extend(ALL_17_BIDI_INVISIBLE);
+    invisible_only.extend(all_65_c0_del_c1_controls());
+    invisible_only.extend(UNICODE_WHITESPACE);
+    assert_eq!(sanitize_remote_error(&invisible_only, 64), "");
+    assert_eq!(sanitize_remote_error("", 64), "");
+}
+
+#[test]
+fn sanitize_remote_error_truncates_utf8_scalars_and_handles_cap_boundaries() {
     assert_eq!(sanitize_remote_error("alpha beta gamma", 7), "alpha…");
     assert_eq!(sanitize_remote_error("abcdefg", 7), "abcdefg");
     assert_eq!(sanitize_remote_error("abcdefgh", 7), "abcdef…");
     assert_eq!(sanitize_remote_error("abcdef g", 7), "abcdef…");
     assert_eq!(sanitize_remote_error("abc", 0), "");
-    assert_eq!(sanitize_remote_error("\u{202E}\n\t ", 16), "");
+    assert_eq!(sanitize_remote_error("abc", 1), "…");
+    assert_eq!(sanitize_remote_error("a", 1), "a");
+    assert_eq!(sanitize_remote_error("你好世界测试", 4), "你好世…");
+    assert_eq!(sanitize_remote_error("🚀🔥✨💎🎯", 3), "🚀🔥…");
+    assert_eq!(sanitize_remote_error("🚀🔥✨", 3), "🚀🔥✨");
+
+    let exact = "错".repeat(REMOTE_ERROR_MAX_CHARS);
+    assert_eq!(sanitize_remote_error(&exact, REMOTE_ERROR_MAX_CHARS), exact);
+    let over = "错".repeat(REMOTE_ERROR_MAX_CHARS + 10);
+    let truncated = sanitize_remote_error(&over, REMOTE_ERROR_MAX_CHARS);
+    assert!(truncated.ends_with('…'));
+    assert_eq!(truncated.chars().count(), REMOTE_ERROR_MAX_CHARS);
 }
 
 #[test]
-fn badge_states_and_subtitles_cover_checking_missing_active_agent_only_and_standby() {
-    let rep_active = sample_report(true, true, true, true);
-    let rep_agent = sample_report(false, true, false, false);
-    let rep_idle = sample_report(false, false, true, false);
-
-    assert_eq!(
-        ssh_badge_state(&rep_idle, None, UiLocale::EnUs),
-        (BadgeKind::Neutral, "Checking…")
-    );
-    assert_eq!(
-        ssh_badge_state(&rep_idle, Some(false), UiLocale::EnUs),
-        (BadgeKind::Warn, "Not installed")
-    );
-    assert_eq!(
-        ssh_badge_state(&rep_active, Some(true), UiLocale::ZhCn),
-        (BadgeKind::Ok, "运行中")
-    );
-    assert_eq!(
-        ssh_badge_state(&rep_agent, Some(true), UiLocale::EnUs),
-        (BadgeKind::Neutral, "Agent Only")
-    );
-    assert_eq!(
-        ssh_badge_state(&rep_idle, Some(true), UiLocale::ZhCn),
-        (BadgeKind::Neutral, "待机")
-    );
-
-    assert_eq!(
-        tailscale_badge_state(&rep_active, UiLocale::EnUs),
-        (BadgeKind::Ok, "Active")
-    );
-    assert_eq!(
-        tailscale_badge_state(&rep_agent, UiLocale::ZhCn),
-        (BadgeKind::Warn, "未安装")
-    );
-    assert_eq!(
-        tailscale_badge_state(&rep_idle, UiLocale::EnUs),
-        (BadgeKind::Neutral, "Standby")
-    );
-
-    assert_eq!(
-        portal_badge_state(None, UiLocale::EnUs),
-        (BadgeKind::Neutral, "Checking…")
-    );
-    assert_eq!(
-        portal_badge_state(Some(false), UiLocale::ZhCn),
-        (BadgeKind::Warn, "未激活")
-    );
-    assert_eq!(
-        portal_badge_state(Some(true), UiLocale::EnUs),
-        (BadgeKind::Ok, "Active")
-    );
-
-    assert!(ssh_subtitle(&rep_idle, Some(false), UiLocale::EnUs).contains("openssh"));
-    assert!(ssh_subtitle(&rep_active, Some(true), UiLocale::ZhCn).contains("运行中"));
-    assert!(tailscale_subtitle(&rep_agent, UiLocale::EnUs).contains("Not Installed"));
-    assert!(tailscale_subtitle(&rep_active, UiLocale::ZhCn).contains("已在线"));
-}
-
-#[test]
-fn remote_service_copy_and_toasts_pass_single_language_audit() {
-    for (ipc_loc, des_loc) in [
-        (UiLocale::ZhCn, DesignLocale::ZhCn),
-        (UiLocale::EnUs, DesignLocale::EnUs),
-    ] {
-        for svc in RemoteServiceKind::ALL {
-            for enable in [true, false] {
-                assert_eq!(
-                    validate_single_language_copy(
-                        des_loc,
-                        remote_service_tooltip(svc, enable, ipc_loc)
-                    ),
-                    Ok(())
-                );
-                let (h, b, a) = remote_service_confirm_copy(svc, enable, ipc_loc);
-                for s in [h, b, a] {
-                    assert_eq!(validate_single_language_copy(des_loc, s), Ok(()));
+fn ssh_badge_state_covers_full_matrix_with_single_language_copy() {
+    for installed in [None, Some(false), Some(true)] {
+        for active in [false, true] {
+            for agent in [false, true] {
+                let rep = sample_report(active, agent, false, false);
+                for (ipc_loc, des_loc) in LOCALE_PAIRS {
+                    let (kind, label) = ssh_badge_state(&rep, installed, ipc_loc);
+                    let expected_kind = match installed {
+                        None => BadgeKind::Neutral,
+                        Some(false) => BadgeKind::Warn,
+                        Some(true) if active => BadgeKind::Ok,
+                        Some(true) => BadgeKind::Neutral,
+                    };
+                    assert_eq!(kind, expected_kind);
+                    assert_eq!(validate_single_language_copy(des_loc, label), Ok(()));
                 }
-                assert_eq!(
-                    validate_single_language_copy(
-                        des_loc,
-                        remote_service_toggled_toast(svc, enable, ipc_loc)
-                    ),
-                    Ok(())
-                );
+                let en = ssh_badge_state(&rep, installed, UiLocale::EnUs).1;
+                let zh = ssh_badge_state(&rep, installed, UiLocale::ZhCn).1;
+                match installed {
+                    None => assert_eq!((en, zh), ("Checking…", "检测中…")),
+                    Some(false) => assert_eq!((en, zh), ("Not installed", "未安装")),
+                    Some(true) if active => assert_eq!((en, zh), ("Active", "运行中")),
+                    Some(true) if agent => assert_eq!((en, zh), ("Agent Only", "仅密钥代理")),
+                    Some(true) => assert_eq!((en, zh), ("Standby", "待机")),
+                }
             }
         }
     }
 }
 
 #[test]
-fn error_formatters_sanitize_embedded_bidi_and_control_sequences() {
-    let err = SystemOpsError::CommandFailed("systemctl: unit\u{202E}\n\x1b[31mfailed\x1b[0m".into());
-    let toggle_zh = format_remote_toggle_error(&err, UiLocale::ZhCn);
-    let portal_en = format_portal_restart_error(&err, UiLocale::EnUs);
+fn tailscale_and_portal_badges_cover_full_matrix_with_single_language_copy() {
+    for installed in [false, true] {
+        for active in [false, true] {
+            let rep = sample_report(false, false, installed, active);
+            for (ipc_loc, des_loc) in LOCALE_PAIRS {
+                let (kind, label) = tailscale_badge_state(&rep, ipc_loc);
+                // NOTE: `tailscale_badge_state` checks `rep.tailscale_active` before
+                // `!rep.tailscale_installed`, so `(installed=false, active=true)` yields `Ok/Active`.
+                let expected_kind = if active {
+                    BadgeKind::Ok
+                } else if !installed {
+                    BadgeKind::Warn
+                } else {
+                    BadgeKind::Neutral
+                };
+                assert_eq!(kind, expected_kind);
+                assert_eq!(validate_single_language_copy(des_loc, label), Ok(()));
+            }
+        }
+    }
+    assert_eq!(
+        tailscale_badge_state(&sample_report(false, false, false, true), UiLocale::EnUs),
+        (BadgeKind::Ok, "Active")
+    );
+    assert_eq!(
+        tailscale_badge_state(&sample_report(false, false, false, true), UiLocale::ZhCn),
+        (BadgeKind::Ok, "已在线")
+    );
+    assert_eq!(
+        tailscale_badge_state(&sample_report(false, false, false, false), UiLocale::EnUs),
+        (BadgeKind::Warn, "Not installed")
+    );
+    assert_eq!(
+        tailscale_badge_state(&sample_report(false, false, true, false), UiLocale::ZhCn),
+        (BadgeKind::Neutral, "待机")
+    );
 
-    assert!(toggle_zh.starts_with("切换远程服务失败："));
-    assert!(portal_en.starts_with("Failed restarting desktop portal: "));
-    for msg in [toggle_zh, portal_en] {
-        assert!(!msg.contains('\u{202E}'));
-        assert!(!msg.contains('\n'));
-        assert!(!msg.contains('\x1b'));
+    for (portal_ok, exp_kind, exp_en, exp_zh) in [
+        (None, BadgeKind::Neutral, "Checking…", "检测中…"),
+        (Some(false), BadgeKind::Warn, "Inactive", "未激活"),
+        (Some(true), BadgeKind::Ok, "Active", "运行中"),
+    ] {
+        assert_eq!(portal_badge_state(portal_ok, UiLocale::EnUs), (exp_kind, exp_en));
+        assert_eq!(portal_badge_state(portal_ok, UiLocale::ZhCn), (exp_kind, exp_zh));
+        assert_eq!(validate_single_language_copy(DesignLocale::EnUs, exp_en), Ok(()));
+        assert_eq!(validate_single_language_copy(DesignLocale::ZhCn, exp_zh), Ok(()));
+    }
+}
+
+#[test]
+fn subtitles_cover_all_state_combinations_and_pass_single_language_audit() {
+    for installed in [None, Some(false), Some(true)] {
+        for active in [false, true] {
+            for agent in [false, true] {
+                let rep = sample_report(active, agent, installed.unwrap_or(false), active);
+                for (ipc_loc, des_loc) in LOCALE_PAIRS {
+                    let s_sub = ssh_subtitle(&rep, installed, ipc_loc);
+                    assert!(!s_sub.is_empty());
+                    assert_eq!(validate_single_language_copy(des_loc, &s_sub), Ok(()));
+                }
+            }
+        }
+    }
+    for installed in [false, true] {
+        for active in [false, true] {
+            let rep = sample_report(false, false, installed, active);
+            for (ipc_loc, des_loc) in LOCALE_PAIRS {
+                let t_sub = tailscale_subtitle(&rep, ipc_loc);
+                assert!(!t_sub.is_empty());
+                assert_eq!(validate_single_language_copy(des_loc, &t_sub), Ok(()));
+            }
+        }
     }
 
-    assert_eq!(sanitize_error_or_unknown(" \u{202E}\n\t ", UiLocale::ZhCn), "未知错误");
+    let rep_active = sample_report(true, true, true, true);
+    let rep_missing = sample_report(false, false, false, false);
+    assert!(ssh_subtitle(&rep_missing, Some(false), UiLocale::EnUs).contains("openssh"));
+    assert!(ssh_subtitle(&rep_missing, Some(false), UiLocale::ZhCn).contains("openssh"));
+    assert!(ssh_subtitle(&rep_active, Some(true), UiLocale::ZhCn).contains("已挂载"));
+    assert!(ssh_subtitle(&rep_active, Some(true), UiLocale::EnUs).contains("Present"));
+    assert!(tailscale_subtitle(&rep_missing, UiLocale::EnUs).contains("Not Installed"));
+    assert!(tailscale_subtitle(&rep_missing, UiLocale::ZhCn).contains("未安装"));
+    assert!(tailscale_subtitle(&rep_active, UiLocale::ZhCn).contains("已在线"));
+    assert!(tailscale_subtitle(&rep_active, UiLocale::EnUs).contains("Online"));
+}
+
+#[test]
+fn remote_service_copy_and_toasts_are_distinct_and_pass_single_language_audit() {
+    for (ipc_loc, des_loc) in LOCALE_PAIRS {
+        for svc in RemoteServiceKind::ALL {
+            let tip_on = remote_service_tooltip(svc, true, ipc_loc);
+            let tip_off = remote_service_tooltip(svc, false, ipc_loc);
+            assert_ne!(tip_on, tip_off);
+
+            let (h_on, b_on, a_on) = remote_service_confirm_copy(svc, true, ipc_loc);
+            let (h_off, b_off, a_off) = remote_service_confirm_copy(svc, false, ipc_loc);
+            assert_ne!(h_on, h_off);
+            assert_ne!(b_on, b_off);
+            assert_ne!(a_on, a_off);
+
+            let toast_on = remote_service_toggled_toast(svc, true, ipc_loc);
+            let toast_off = remote_service_toggled_toast(svc, false, ipc_loc);
+            assert_ne!(toast_on, toast_off);
+
+            for s in [tip_on, tip_off, h_on, b_on, a_on, h_off, b_off, a_off, toast_on, toast_off] {
+                assert!(!s.is_empty());
+                assert_eq!(validate_single_language_copy(des_loc, s), Ok(()));
+            }
+        }
+        assert_ne!(
+            remote_service_tooltip(RemoteServiceKind::Sshd, true, ipc_loc),
+            remote_service_tooltip(RemoteServiceKind::Tailscaled, true, ipc_loc)
+        );
+        assert_ne!(
+            remote_service_toggled_toast(RemoteServiceKind::Sshd, true, ipc_loc),
+            remote_service_toggled_toast(RemoteServiceKind::Tailscaled, true, ipc_loc)
+        );
+    }
+}
+
+#[test]
+fn error_formatters_sanitize_hostile_payloads_bound_length_and_localize_fallbacks() {
+    let mut invisible_only = String::new();
+    invisible_only.extend(ALL_17_BIDI_INVISIBLE);
+    invisible_only.extend(all_65_c0_del_c1_controls());
+    invisible_only.extend(UNICODE_WHITESPACE);
+
+    let fallback_zh = sanitize_error_or_unknown(&invisible_only, UiLocale::ZhCn);
+    let fallback_en = sanitize_error_or_unknown(&invisible_only, UiLocale::EnUs);
+    assert_eq!(fallback_zh, "未知错误");
+    assert_eq!(fallback_en, "unknown error");
+    assert_eq!(validate_single_language_copy(DesignLocale::ZhCn, &fallback_zh), Ok(()));
+    assert_eq!(validate_single_language_copy(DesignLocale::EnUs, &fallback_en), Ok(()));
+
+    let hostile_variants = [
+        SystemOpsError::CommandFailed("systemctl: unit\u{202E}\n\x1b[31mfailed\x1b[0m".into()),
+        SystemOpsError::PermissionDenied("polkit\u{2066}\t\r\ncancelled\u{FEFF}".into()),
+        SystemOpsError::Validation("invalid\u{061C}\u{0007}unit\u{3000}name".into()),
+    ];
+    for err in &hostile_variants {
+        for msg in [
+            format_remote_toggle_error(err, UiLocale::ZhCn),
+            format_remote_toggle_error(err, UiLocale::EnUs),
+            format_portal_restart_error(err, UiLocale::ZhCn),
+            format_portal_restart_error(err, UiLocale::EnUs),
+        ] {
+            for ch in ALL_17_BIDI_INVISIBLE {
+                assert!(!msg.contains(ch), "leaked bidi U+{:04X}", ch as u32);
+            }
+            for ch in all_65_c0_del_c1_controls() {
+                assert!(!msg.contains(ch), "leaked ctrl U+{:04X}", ch as u32);
+            }
+            for ws in UNICODE_WHITESPACE {
+                assert!(!msg.contains(ws), "leaked unicode ws U+{:04X}", ws as u32);
+            }
+        }
+    }
+
+    let long_err = SystemOpsError::CommandFailed("错误".repeat(REMOTE_ERROR_MAX_CHARS + 50));
+    let toggle_zh = format_remote_toggle_error(&long_err, UiLocale::ZhCn);
+    let portal_en = format_portal_restart_error(&long_err, UiLocale::EnUs);
+    assert!(toggle_zh.starts_with("切换远程服务失败："));
+    assert!(portal_en.starts_with("Failed restarting desktop portal: "));
+    assert!(toggle_zh.ends_with('…'));
+    assert!(portal_en.ends_with('…'));
     assert_eq!(
-        sanitize_error_or_unknown("\t\u{0007}\u{2066}", UiLocale::EnUs),
-        "unknown error"
+        toggle_zh.trim_start_matches("切换远程服务失败：").chars().count(),
+        REMOTE_ERROR_MAX_CHARS
+    );
+    assert_eq!(
+        portal_en
+            .trim_start_matches("Failed restarting desktop portal: ")
+            .chars()
+            .count(),
+        REMOTE_ERROR_MAX_CHARS
     );
 }
