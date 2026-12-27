@@ -427,3 +427,73 @@ fn net_cell_offline_localized_fallback_and_activity_colors() {
     assert_eq!(rx_arrow.map(|t| t.color_rgba), Some(pal.accent_u8));
     assert_eq!(tx_arrow.map(|t| t.color_rgba), Some(pal.muted_u8));
 }
+
+#[test]
+fn sanitize_telem_label_handles_astral_unicode_and_bidi_space_folding() {
+    // Bidi between spaces must not prevent consecutive whitespace collapsing.
+    assert_eq!(sanitize_telem_label("  12  \u{202E}  G  ", 12), "12 G");
+    assert_eq!(sanitize_telem_label("1\u{200B} \u{2066} \u{FEFF}2", 12), "1 2");
+    // Astral scalars (4-byte UTF-8) count as single chars under `max_chars`.
+    assert_eq!(sanitize_telem_label("🦀🚀🔥", 2), "🦀🚀");
+    assert_eq!(sanitize_telem_label("🦀\u{202E}🚀", 2), "🦀🚀");
+    // Combining marks are preserved cleanly as non-control, non-Bidi scalars.
+    assert_eq!(sanitize_telem_label("e\u{0301} ok", 12), "e\u{0301} ok");
+    // Truncating right after a space trims the trailing space cleanly.
+    assert_eq!(sanitize_telem_label("ab cd", 3), "ab");
+    assert_eq!(sanitize_telem_label("", 12), "");
+}
+
+#[test]
+fn compact_vertical_rate_handles_empty_whitespace_and_dot_edges() {
+    assert_eq!(compact_vertical_rate(""), "");
+    assert_eq!(compact_vertical_rate("   \t\n\u{3000}"), "");
+    assert_eq!(compact_vertical_rate("1234"), "1234");
+    assert_eq!(compact_vertical_rate("9.9M"), "9.9M");
+    assert_eq!(compact_vertical_rate("12.3"), "12.3");
+    assert_eq!(compact_vertical_rate("1.2.3M"), "1M");
+    assert_eq!(compact_vertical_rate("1234."), "1234.");
+}
+
+#[test]
+fn emit_telemetry_cells_clamps_overflow_pct_mem_hot_and_negative_origin() {
+    let pal = test_palette(ColorMode::Dark);
+    let mut state = base_state();
+    state.cpu_pct = u8::MAX;
+    state.cpu_temp_c = Some(0);
+    state.gpu_pct = 0;
+    state.gpu_temp_c = None;
+    state.mem_pct = 180;
+    state.mem_temp_c = Some(95);
+    state.mem_used_label = None;
+
+    let mut sink = Sink::default();
+    let end = emit_telemetry_cells(
+        sink.as_out(),
+        &state,
+        &pal,
+        false,
+        false,
+        -10,
+        -20,
+        44,
+        128.0,
+        None,
+    );
+    assert_eq!(end, -10 + telem_core_span(false, false));
+    assert_eq!(sink.hit_boxes.len(), 4);
+    assert_eq!(sink.hit_boxes[0].rect.x, -10);
+    // Horizontal cells are centered on the cross axis (y = cross_origin + (44 - 34) / 2).
+    assert_eq!(sink.hit_boxes[0].rect.y, -15);
+    for pair in sink.hit_boxes.windows(2) {
+        assert_eq!(pair[0].rect.x + pair[0].rect.width + TELEM_GAP, pair[1].rect.x);
+    }
+
+    // Meter fill fractions clamp to [0.0, 1.0] even on overflow u8 percentages.
+    assert_eq!(sink.meters.len(), 3);
+    assert_eq!(sink.meters[0].fill_fraction, 1.0);
+    assert_eq!(sink.meters[1].fill_fraction, 0.0);
+    assert_eq!(sink.meters[2].fill_fraction, 1.0);
+    // Hot MEM emits its danger chip backdrop and clamps corner radius to <= 64.0.
+    assert!(sink.fills.iter().any(|f| f.rgba == pal.telem_hot_chip_f));
+    assert!(sink.fills.iter().all(|f| f.radius_px == 64.0));
+}

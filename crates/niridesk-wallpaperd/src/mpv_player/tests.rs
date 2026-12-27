@@ -595,10 +595,7 @@ fn headless_mpv_controls_error_paths_bounds_and_fit_threshold_edges() {
     assert_eq!(player.pending_load_paths.back().map(String::as_str), Some("nonexistent-newest.mp4"));
     assert_eq!(player.video_dims(), None);
 
-    // NOTE: `MpvPlayer::stop()` (controls_render.rs:48-62) clears `current_path`,
-    // `pending_load_paths`, `entry_paths`, `active_entry_id`, and `has_rendered_frame_for_current`,
-    // but does NOT clear `video_width` / `video_height` (unlike `load_file()` lines 41-42),
-    // leaving stale `video_dims()` until the next `load_file()`.
+    // `MpvPlayer::stop()` clears playback tracking AND stale `video_width`/`video_height`.
     player.video_width = Some(1920);
     player.video_height = Some(1080);
     player.active_entry_id = Some(7);
@@ -610,15 +607,15 @@ fn headless_mpv_controls_error_paths_bounds_and_fit_threshold_edges() {
     assert!(player.entry_paths.is_empty());
     assert_eq!(player.active_entry_id, None);
     assert!(!player.has_rendered_frame_for_current());
-    assert_eq!(player.video_dims(), Some((1920, 1080)));
+    assert_eq!(player.video_dims(), None);
 
-    // NOTE: `set_hwdec` (controls_render.rs:94-103) and `MpvPlayer::new` (lifecycle.rs:90-94)
-    // store raw trimmed input in `requested_hwdec` even when it contains Bidi/NUL chars, while
-    // `build_hwdec_fallback_chain` safely normalizes the value sent to libmpv.
+    // `set_hwdec` and `MpvPlayer::new` store canonicalized hwdec tokens (never raw Bidi/NUL).
     player.set_hwdec("  \u{202E}no  ").expect("fallback chain normalizes Bidi input");
-    assert_eq!(player.requested_hwdec(), "\u{202E}no");
+    assert_eq!(player.requested_hwdec(), "vaapi");
     player.set_hwdec("vaapi\0bad").expect("fallback chain strips invalid NUL token");
-    assert_eq!(player.requested_hwdec(), "vaapi\0bad");
+    assert_eq!(player.requested_hwdec(), "vaapi");
+    player.set_hwdec("  NVDEC  ").expect("valid hwdec normalizes cleanly");
+    assert_eq!(player.requested_hwdec(), "nvdec");
     player.set_hwdec("\u{3000}").expect("Unicode WS resets to vaapi");
     assert_eq!(player.requested_hwdec(), "vaapi");
 

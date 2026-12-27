@@ -524,9 +524,11 @@ fn identity_parsers_and_validators_all_18_non_control_unicode_ws() {
         assert!(validate_rfc1123_hostname(&format!("node{ws}01")).is_err(), "hostname U+{:04X}", ws as u32);
         assert!(validate_custom_keybind_chord(&format!("Mod{ws}+T")).is_err(), "chord U+{:04X}", ws as u32);
         assert_eq!(split_command_args(&format!("alacritty{ws}--help")).unwrap(), vec!["alacritty", "--help"]);
-        // NOTE: `validate_rfc1123_hostname` calls `name.trim()` which strips non-ASCII Unicode
-        // whitespace (e.g. U+00A0, U+3000) instead of rejecting it.
-        assert_eq!(validate_rfc1123_hostname(&format!("{ws}node01{ws}")).unwrap(), "node01");
+        assert!(
+            validate_rfc1123_hostname(&format!("{ws}node01{ws}")).is_err(),
+            "hostname outer ws U+{:04X}",
+            ws as u32
+        );
     }
 }
 

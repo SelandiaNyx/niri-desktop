@@ -589,6 +589,47 @@ fn waydroid_leader_priority_paradox_scope_key_and_pass4_exclusions() {
     assert_eq!(groups.iter().filter(|g| g.display_name == "Generic Tool").count(), 2);
 }
 
-// NOTE: `passes.rs::merge_cross_scope_root_pid` matches `AppScope { root_pid: Some(rpid), .. }`
-// without checking `is_distinct_game_scope`, so a game scope sharing `root_pid` with another
-// `run-p*` scope under the same UID would merge in Pass 2 despite the comment.
+#[test]
+fn pass2_does_not_merge_distinct_game_scope_with_same_root_pid() {
+    let procs = vec![
+        mk_proc(
+            4200,
+            1,
+            1000,
+            true,
+            "hoi4",
+            10.0,
+            500_000,
+            Some(500_000),
+            "/app.slice/app-steam-app394360-4200.scope",
+        ),
+        mk_proc(
+            4201,
+            1,
+            1000,
+            true,
+            "helper",
+            1.0,
+            20_000,
+            Some(20_000),
+            "/app.slice/run-p4200-i99.scope",
+        ),
+        mk_proc(
+            4202,
+            1,
+            1000,
+            true,
+            "pdx",
+            2.0,
+            100_000,
+            Some(100_000),
+            "/app.slice/app-paradox\\x2dlauncher-4200.scope",
+        ),
+    ];
+
+    let groups = build_process_groups(&procs, ProcessGroupSort::Cpu, 999_999, |_| None);
+    assert_eq!(groups.len(), 3, "distinct game scopes must stay separate in Pass 2");
+    assert!(groups.iter().any(|g| g.leader_pid == 4200 && g.members.len() == 1));
+    assert!(groups.iter().any(|g| g.leader_pid == 4201 && g.members.len() == 1));
+    assert!(groups.iter().any(|g| g.leader_pid == 4202 && g.members.len() == 1));
+}

@@ -5,7 +5,8 @@
 //!   (delegated to `niridesk-sys`), or cross-app theme file rendering.
 //! - **Safety invariants**: Refuses to overwrite a symlink target directly (prevents symlink
 //!   redirect attacks inside state directories), creates sibling temp files with
-//!   `create_new(true)` (`O_EXCL`), flushes via `sync_all()` before atomic `rename`, cleans up
+//!   `create_new(true)` (`O_EXCL`) and mode `0o600` on Unix, flushes via `sync_all()` before
+//!   atomic `rename`, best-effort `fsync`s the parent directory after `rename` on Unix, cleans up
 //!   the temp file on any error, and contains zero `.unwrap()`/`.expect()`.
 
 use std::fs;
@@ -42,10 +43,14 @@ pub fn write_json_atomic<T: serde::Serialize>(path: &Path, val: &T) -> std::io::
     let tmp = parent.join(format!(".{fname}.tmp-{}-{seq}", std::process::id()));
     let bytes = serde_json::to_vec_pretty(val).map_err(std::io::Error::other)?;
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
         Ok(())
@@ -57,6 +62,11 @@ pub fn write_json_atomic<T: serde::Serialize>(path: &Path, val: &T) -> std::io::
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
+    }
+    // Best-effort parent directory fsync ensures the rename entry survives power loss on POSIX.
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
     }
     Ok(())
 }

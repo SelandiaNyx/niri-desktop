@@ -441,3 +441,52 @@ fn pin_ui_copy_passes_strict_single_language_validator() {
         }
     }
 }
+
+#[test]
+fn sanitize_and_title_handle_astral_utf8_exact_limits_and_unicode_digits() {
+    // Astral-plane (4-byte UTF-8) chars truncate cleanly on scalar boundaries without panicking.
+    assert_eq!(sanitize_pin_text("🚀🎉🔥✨", 2), "🚀🎉");
+    assert_eq!(sanitize_pin_text("  🚀\u{202E}\t🎉  ", 3), "🚀 🎉");
+
+    // Multiple consecutive ANSI CSI sequences collapse cleanly without stray fragments.
+    assert_eq!(
+        sanitize_pin_text("\x1b[1m\x1b[32mhello\x1b[0m\x1b[K world\x1b[m", 32),
+        "hello world"
+    );
+
+    // Exact MAX_PIN_TITLE_NAME_CHARS vs +1 boundary for ZhCn locale.
+    let exact_name = "图".repeat(MAX_PIN_TITLE_NAME_CHARS);
+    let over_name = "图".repeat(MAX_PIN_TITLE_NAME_CHARS + 1);
+    let expected_zh = format!("NiriDesk 贴图 — {exact_name}");
+    assert_eq!(pin_window_title(UiLocale::ZhCn, Some(&exact_name)), expected_zh);
+    assert_eq!(pin_window_title(UiLocale::ZhCn, Some(&over_name)), expected_zh);
+
+    // Exact valid milli-value roundtrip in PinViewState::from_args.
+    let args_mid = PinArgs {
+        file: PathBuf::from("mid.png"),
+        opacity_milli: Some(500),
+        scale_milli: Some(1250),
+        json: false,
+    };
+    let mid = PinViewState::from_args(&args_mid);
+    assert_eq!(mid.opacity, 0.5);
+    assert_eq!(mid.scale, 1.25);
+    assert_eq!(mid.opacity_label(), "50%");
+    assert_eq!(mid.scale_label(), "1.25×");
+
+    // Window dimensions clamp both min and max bounds under extreme scales.
+    assert_eq!(
+        PinViewState::new(1.0, 4.0).window_dimensions(1200, 1200),
+        (3840, 3840)
+    );
+    assert_eq!(
+        PinViewState::new(1.0, 0.25).window_dimensions(200, 200),
+        (PIN_MIN_WINDOW_PX, PIN_MIN_WINDOW_PX)
+    );
+
+    // Fullwidth digits and non-ASCII whitespace-only inputs are rejected by CLI numeric parsers.
+    for raw in ["０.５", "５０%", "\u{00A0}", "\u{3000}", "\u{2003}"] {
+        assert!(parse_opacity_milli(raw).is_err(), "opacity should reject {raw:?}");
+        assert!(parse_scale_milli(raw).is_err(), "scale should reject {raw:?}");
+    }
+}

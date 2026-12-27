@@ -59,7 +59,7 @@ fn rule_display_text_sanitizes_bidi_and_control_chars() {
     assert_eq!(sanitize_rule_display_text(all_17, 96), "XY Z W Q");
 
     // Trailing whitespace before cap is trimmed and non-whitespace controls do not add spaces.
-    assert_eq!(sanitize_rule_display_text("alpha\t\x07beta", 6), "alpha");
+    assert_eq!(sanitize_rule_display_text("alpha\t\x07beta", 6), "alpha…");
     assert_eq!(sanitize_rule_display_text("a\u{00A0}\u{0085}b", 16), "a b");
     assert_eq!(sanitize_rule_display_text("abc", 0), "");
 
@@ -182,7 +182,7 @@ fn sanitize_rule_display_text_collapses_unicode_ws_without_fusing_or_doubling() 
     assert_eq!(sanitize_rule_display_text("foo\x00\x07\x1B\x7Fbar", 32), "foobar");
     // Leading whitespace/controls/Bidi must not consume `max_chars`.
     assert_eq!(sanitize_rule_display_text("   \u{202E}\x07alpha", 5), "alpha");
-    assert_eq!(sanitize_rule_display_text("\n\t\u{FEFF}\x07alpha", 3), "alp");
+    assert_eq!(sanitize_rule_display_text("\n\t\u{FEFF}\x07alpha", 3), "al…");
 
     // Near-overflow `max_chars` must not panic in `max_chars.saturating_mul(4)` capacity hint.
     for huge in [usize::MAX / 4 + 1, usize::MAX - 1, usize::MAX] {
@@ -193,15 +193,15 @@ fn sanitize_rule_display_text_collapses_unicode_ws_without_fusing_or_doubling() 
 
 #[test]
 fn sanitize_rule_display_text_caps_unicode_scalars_and_preserves_regex_chars() {
-    // Multi-byte CJK and 4-byte emoji truncate cleanly on scalar boundaries.
-    assert_eq!(sanitize_rule_display_text("中文规则测试标题", 4), "中文规则");
-    assert_eq!(sanitize_rule_display_text("🚀🎯🔒🛡", 2), "🚀🎯");
-    assert_eq!(sanitize_rule_display_text("🚀🎯", 1), "🚀");
+    // Multi-byte CJK and 4-byte emoji truncate cleanly on scalar boundaries with `'…'`.
+    assert_eq!(sanitize_rule_display_text("中文规则测试标题", 4), "中文规…");
+    assert_eq!(sanitize_rule_display_text("🚀🎯🔒🛡", 2), "🚀…");
+    assert_eq!(sanitize_rule_display_text("🚀🎯", 1), "…");
     assert_eq!(sanitize_rule_display_text("🚀🎯", 0), "");
 
-    // Trailing space right at `max_chars` boundary is trimmed.
-    assert_eq!(sanitize_rule_display_text("ab cd", 3), "ab");
-    assert_eq!(sanitize_rule_display_text("ab cd", 4), "ab c");
+    // Trailing space right at `max_chars` boundary is trimmed before appending `'…'`.
+    assert_eq!(sanitize_rule_display_text("ab cd", 3), "ab…");
+    assert_eq!(sanitize_rule_display_text("ab cd", 4), "ab…");
     assert_eq!(sanitize_rule_display_text("a   b", 3), "a b");
 
     // Regex metacharacters and non-bidi Unicode letters/punctuation stay intact.
@@ -254,9 +254,9 @@ fn resolve_rule_display_title_covers_all_fallback_and_cap_branches() {
     );
     assert_eq!(
         resolve_rule_display_title("   ", "abcdefghij", 5),
-        "abcde"
+        "abcd…"
     );
-    assert_eq!(resolve_rule_display_title("abcdef", "xyz", 3), "abc");
+    assert_eq!(resolve_rule_display_title("abcdef", "xyz", 3), "ab…");
     assert_eq!(resolve_rule_display_title("abc", "xyz", 0), "");
     assert_eq!(
         resolve_rule_display_title("  \u{061B}App\u{2010}Rule  ", "^fallback$", 96),
@@ -276,14 +276,12 @@ fn resolve_rule_display_title_covers_all_fallback_and_cap_branches() {
 fn format_error_with_detail_truncates_and_sanitizes_at_exact_cap() {
     assert_eq!(MAX_RULE_ERROR_DISPLAY_CHARS, 200);
 
-    // Overlong ASCII detail is capped at exactly 200 scalar chars.
-    // NOTE: `sanitize_rule_display_text` silently truncates without appending `'…'`, unlike
-    // `controls_card::display_sanitize::sanitize_display_text`.
+    // Overlong ASCII detail is capped at exactly 200 scalar chars and appends `'…'`.
     let long_ascii = "e".repeat(260);
     let formatted = format_error_with_detail("Save failed", &long_ascii);
-    assert_eq!(formatted, format!("Save failed ({})", "e".repeat(200)));
+    assert_eq!(formatted, format!("Save failed ({}…)", "e".repeat(199)));
 
-    // Exact 200-char detail is preserved verbatim; trailing space at index 199 is trimmed.
+    // Exact 200-char detail is preserved verbatim; over-cap with trailing space trims before `'…'`.
     let exact_ascii = "x".repeat(200);
     assert_eq!(
         format_error_with_detail("Save failed", &exact_ascii),
@@ -293,18 +291,18 @@ fn format_error_with_detail_truncates_and_sanitizes_at_exact_cap() {
     boundary_ws.push_str(" trailing");
     assert_eq!(
         format_error_with_detail("Save failed", &boundary_ws),
-        format!("Save failed ({})", "a".repeat(199))
+        format!("Save failed ({}…)", "a".repeat(199))
     );
 
-    // Multi-byte UTF-8 detail truncates safely at 200 Unicode scalars and keeps locale purity.
+    // Multi-byte UTF-8 detail truncates safely at 200 Unicode scalars with `'…'` and keeps purity.
     let long_cjk = "错".repeat(250);
     let zh_fmt = format_error_with_detail("保存失败", &long_cjk);
-    assert_eq!(zh_fmt, format!("保存失败 ({})", "错".repeat(200)));
+    assert_eq!(zh_fmt, format!("保存失败 ({}…)", "错".repeat(199)));
     assert_eq!(validate_single_language_copy(UiLocale::ZhCn, &zh_fmt), Ok(()));
     let long_emoji = "⚠".repeat(220);
     assert_eq!(
         format_error_with_detail("Save failed", &long_emoji),
-        format!("Save failed ({})", "⚠".repeat(200))
+        format!("Save failed ({}…)", "⚠".repeat(199))
     );
 
     // Empty / whitespace / all-17-Bidi / all-65-control / all-18-Unicode-WS omit parentheses.
@@ -327,9 +325,9 @@ fn format_error_with_detail_truncates_and_sanitizes_at_exact_cap() {
         format_error_with_detail("Save failed", "line1\r\n\tline2\x0c\u{0085}line3"),
         "Save failed (line1 line2 line3)"
     );
-    // NOTE: Empty `base` with non-empty `detail` emits a leading space `" (bad)"`.
+    // Empty `base` with non-empty `detail` omits any leading space.
     assert_eq!(format_error_with_detail("", "\u{200B}"), "");
-    assert_eq!(format_error_with_detail("", "bad"), " (bad)");
+    assert_eq!(format_error_with_detail("", "bad"), "bad");
     // Localized base + detail obey single-language purity in both locales.
     assert_eq!(
         validate_single_language_copy(
@@ -428,9 +426,8 @@ fn clamp_rule_ratio_matrix_is_finite_widening_consistent_and_monotonic() {
     assert_eq!(clamp_rule_ratio_f32(f32::NAN, -5.0, -1.0), -5.0);
     assert_eq!(clamp_rule_ratio_f32(f32::NAN, -1.0, f32::NAN), -1.0);
     assert_eq!(clamp_rule_ratio_f32(0.5, f32::NEG_INFINITY, 0.1), 0.5);
-    // NOTE: When bounds are inverted (`min > max`), `safe_max` falls back to `safe_min.max(1.0)`
-    // instead of `safe_min`, so values in `safe_min..=1.0` pass through instead of clamping to `min`.
-    assert_eq!(clamp_rule_ratio_f32(0.95, 0.8, 0.4), 0.95);
+    // Inverted finite bounds (`min > max`) collapse `safe_max` to `safe_min`, clamping to `min`.
+    assert_eq!(clamp_rule_ratio_f32(0.95, 0.8, 0.4), 0.8);
 
     // Monotonicity across production opacity range.
     let mut prev = clamp_rule_ratio_f32(-1.0, MIN_WINDOW_RULE_OPACITY, MAX_WINDOW_RULE_OPACITY);
@@ -554,9 +551,9 @@ fn resolve_ratio_editor_state_resets_defaults_when_none_and_clamps_some() {
         assert_eq!(txt, format!("{expected:.2}"));
     }
 
-    // NOTE: `clamp_rule_ratio_f32` preserves `-0.0` sign bit when `min <= 0.0 <= max`,
-    // so `resolve_ratio_editor_state` formats `Some(-0.0)` as `"-0.00"`.
-    let (active_neg_zero, _val_nz, txt_nz) = resolve_ratio_editor_state(Some(-0.0), -1.0, 1.0, 0.5);
+    // `clamp_rule_ratio_f32` normalizes `-0.0` to `+0.0`, so `resolve_ratio_editor_state` formats `"0.00"`.
+    let (active_neg_zero, val_nz, txt_nz) = resolve_ratio_editor_state(Some(-0.0), -1.0, 1.0, 0.5);
     assert!(active_neg_zero);
-    assert_eq!(txt_nz, "-0.00");
+    assert_eq!(val_nz.to_bits(), 0.0_f64.to_bits());
+    assert_eq!(txt_nz, "0.00");
 }

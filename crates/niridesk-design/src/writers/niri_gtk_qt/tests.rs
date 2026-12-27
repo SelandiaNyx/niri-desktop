@@ -350,13 +350,19 @@ fn niri_kdl_rail_style_frost_ring_blur_sat_and_non_finite_guards() {
     nf_light.elevation.shadow_alpha = f32::NAN;
     assert!(render_niri_kdl(&nf_light).contains(r##"color "#0000001a""##));
 
-    // NOTE: PROD BUG in `niri_kdl.rs` — unlike `shadow_alpha`, `elevation.niri_noise` is
-    // formatted raw with `{noise:.3}` without `is_finite()` / clamping, emitting invalid KDL
-    // (`noise NaN`, `noise inf`, `noise -0.500`) if a preset/override carries a bad float.
+    // `elevation.niri_noise` sanitizes non-finite inputs to 0.0 and clamps to 0.0..=1.0.
     let mut bad_noise = dark.clone();
-    for (val, needle) in [(f32::NAN, "noise NaN"), (f32::INFINITY, "noise inf"), (-0.5, "noise -0.500")] {
+    for (val, needle) in [
+        (f32::NAN, "noise 0.000"),
+        (f32::INFINITY, "noise 0.000"),
+        (f32::NEG_INFINITY, "noise 0.000"),
+        (-0.5, "noise 0.000"),
+        (1.5, "noise 1.000"),
+    ] {
         bad_noise.elevation.niri_noise = val;
-        assert!(render_niri_kdl(&bad_noise).contains(needle));
+        let rendered = render_niri_kdl(&bad_noise);
+        assert!(rendered.contains(needle), "expected {needle} for {val}");
+        assert!(!rendered.contains("NaN") && !rendered.contains("inf"));
     }
 
     // Hostile preset_id: header comment strips all 17 Bidi, 65 controls, and U+2028/U+2029.
@@ -445,11 +451,12 @@ fn qt6ct_color_scheme_and_ini_mergers_preserve_user_data_and_handle_edges() {
     assert!(merged_qt.contains("; comment\n") && merged_qt.contains("force_raster_widgets=1\n"));
     assert_eq!(merged_qt.matches("icon_theme=").count(), 1);
     assert!(merged_qt.contains("style=Fusion\n") && merged_qt.contains("[Fonts]\n"));
-    // NOTE: `merge_ini_sections` matches sections case-sensitively (`[appearance]` ignored)
-    // and clears `emitted_keys` on entering a second `[Appearance]`, duplicating managed keys.
-    assert!(merged_qt.contains("[appearance]\nstyle=KeepLower"));
+    // `merge_ini_sections` matches sections ASCII case-insensitively and preserves emitted keys
+    // across duplicate `[Appearance]` headers so managed keys are never emitted twice.
+    assert!(!merged_qt.contains("style=KeepLower"));
+    assert_eq!(merged_qt.matches("style=Fusion").count(), 1);
     let dup_qt = sync_qt6ct_conf(Some("[Appearance]\nstyle=A\n[Appearance]\nstyle=B\n"), &dark, scheme_path);
-    assert_eq!(dup_qt.matches("style=Fusion").count(), 2);
+    assert_eq!(dup_qt.matches("style=Fusion").count(), 1);
 }
 
 #[test]
@@ -514,20 +521,20 @@ fn gtk_portal_canonical_unicode_guards_and_strict_path_bin_lookup() {
         gtk_portal::apply_gsettings_env_with(&mut cmd, Some(OsStr::new("/h\x7f")), Some(OsStr::new("/r\x00")), Some(OsStr::new(bad_addr)), None);
         assert_eq!(collect_env(&cmd).len(), 3, "unexpected env leak for {bad_addr:?}");
     }
-    // NOTE: PROD BUG in `gtk_portal.rs` — `is_safe_dbus_addr` checks only ASCII whitespace and
-    // bytes `< 0x20 | 0x7f`, so non-ASCII Unicode WS-only addresses, C1 controls (0x80..=0x9F),
-    // and all 17 Bidi controls pass into `DBUS_SESSION_BUS_ADDRESS`.
+    // `is_safe_dbus_addr` rejects non-ASCII Unicode WS, C1 controls (0x80..=0x9F),
+    // and all 17 Bidi/invisible chars.
     for ws in UNICODE_WS_CHARS {
-        let s = ws.to_string();
-        let mut cmd = Command::new("gsettings");
-        gtk_portal::apply_gsettings_env_with(&mut cmd, None, None, Some(OsStr::new(&s)), None);
-        assert!(collect_env(&cmd).contains_key(OsStr::new("DBUS_SESSION_BUS_ADDRESS")));
+        for s in [ws.to_string(), format!("unix:path=/run/{ws}bus")] {
+            let mut cmd = Command::new("gsettings");
+            gtk_portal::apply_gsettings_env_with(&mut cmd, None, None, Some(OsStr::new(&s)), None);
+            assert!(!collect_env(&cmd).contains_key(OsStr::new("DBUS_SESSION_BUS_ADDRESS")), "accepted {s:?}");
+        }
     }
     for ch in BIDI_CHARS.into_iter().chain((0x80_u32..=0x9F).filter_map(char::from_u32)) {
         let s = format!("unix:path=/run/{ch}");
         let mut cmd = Command::new("gsettings");
         gtk_portal::apply_gsettings_env_with(&mut cmd, None, None, Some(OsStr::new(&s)), None);
-        assert!(collect_env(&cmd).contains_key(OsStr::new("DBUS_SESSION_BUS_ADDRESS")));
+        assert!(!collect_env(&cmd).contains_key(OsStr::new("DBUS_SESSION_BUS_ADDRESS")), "accepted {s:?}");
     }
 
     // `is_live_gtk4_settings_target` must always return `false` under `cfg!(test)`.

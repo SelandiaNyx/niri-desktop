@@ -438,4 +438,60 @@ fn resolve_card_meta_aligns_description_fallback_and_bt_address_gating() {
         lookup(&[(c"api.bluez5.address", " "), (c"device.string", "\u{200B}")]),
     );
     assert_eq!((bus, bt), (AudioCardBus::Bluetooth, None));
+
+    // `device.description` takes precedence over all fallback keys, and non-BT bus gates BT addr.
+    let (desc, bus, bt) = resolve_card_meta(
+        "alsa_card.usb-0",
+        "usb",
+        lookup(&[
+            (c"device.description", "  Studio\u{200B} DAC\x07  "),
+            (c"device.product.name", "Ignored Product"),
+            (c"device.nick", "Ignored Nick"),
+            (c"alsa.card_name", "Ignored Alsa"),
+            (c"api.bluez5.address", "AA:BB:CC:DD:EE:FF"),
+        ]),
+    );
+    assert_eq!((desc.as_str(), bus, bt), ("Studio DAC", AudioCardBus::Usb, None));
+
+    // Completely blank/bidi-only card name and properties yields empty description without panic.
+    let (desc, bus, bt) = resolve_card_meta("\u{202E}\x07  ", "", lookup(&[]));
+    assert_eq!((desc.as_str(), bus, bt), ("", AudioCardBus::Other, None));
+}
+
+#[test]
+fn cstring_checked_and_cstr_helpers_preserve_bidi_and_long_utf8() {
+    let bidi = "sink\u{202E}_\u{200B}name";
+    let cs = cstring_checked(bidi, "sink_name").expect("no interior NUL");
+    assert_eq!(cs.to_str().expect("valid utf8"), bidi);
+
+    let long = "音".repeat(512);
+    let cs_long = cstring_checked(&long, "app_name").expect("long valid utf8");
+    assert_eq!(cs_long.to_str().expect("valid utf8"), long);
+
+    let raw = c"dac\u{202E}\u{200B}🎧";
+    // SAFETY: `raw` is a static valid NUL-terminated C string.
+    assert_eq!(unsafe { cstr_to_string(raw.as_ptr()) }, "dac\u{202E}\u{200B}🎧");
+    // SAFETY: `raw` is a static valid NUL-terminated C string.
+    assert_eq!(
+        unsafe { cstr_opt(raw.as_ptr()) }.as_deref(),
+        Some("dac\u{202E}\u{200B}🎧")
+    );
+}
+
+#[test]
+fn sanitize_audio_text_handles_bidi_between_spaces_and_leading_controls() {
+    // Bidi/control chars sitting between whitespace must not create double spaces.
+    assert_eq!(
+        sanitize_audio_text("\x07\u{202E}  a \u{200B} \x1B b  \u{FEFF}\x00", 32).as_deref(),
+        Some("a b")
+    );
+    // Combining marks and supplementary-plane emoji survive intact within char ceiling.
+    assert_eq!(
+        sanitize_audio_text("e\u{0301} \u{2066}🎹\u{2069} x", 16).as_deref(),
+        Some("e\u{0301} 🎹 x")
+    );
+    assert_eq!(
+        sanitize_audio_text("   \u{200E}\u{200F}\u{061C}\u{2060}   ", 16),
+        None
+    );
 }

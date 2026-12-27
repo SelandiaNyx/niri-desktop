@@ -69,16 +69,16 @@ pub fn assign_distinct_shuffle_per_output(
         return Vec::new();
     }
 
-    // Deduplicate library items by canonical key preserving first-seen order (`O(N)` lookup map).
+    // Deduplicate library items by trimmed canonical key preserving first-seen order (`O(N)` lookup).
     let mut item_by_key: HashMap<&str, &WallpaperItem> = HashMap::with_capacity(items.len());
     let mut keys: Vec<String> = Vec::with_capacity(items.len());
     for item in items {
-        let key = item.canonical_key.as_str();
-        if !key.trim().is_empty()
+        let key = item.canonical_key.trim();
+        if !key.is_empty()
             && let Entry::Vacant(vacant) = item_by_key.entry(key)
         {
             vacant.insert(item);
-            keys.push(item.canonical_key.clone());
+            keys.push(key.to_string());
         }
     }
     if item_by_key.is_empty() {

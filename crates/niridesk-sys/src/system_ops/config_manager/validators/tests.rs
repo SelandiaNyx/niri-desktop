@@ -444,11 +444,8 @@ fn env_dropin_validators_exhaust_17_bidi_65_controls_and_18_unicode_ws() {
         assert!(validate_user_env_dropin_text(&user_line).is_err(), "user env bidi {ch:?}");
         let proxy_url_line = format!("HTTP_PROXY=\"http://127.0.0.1:7890{ch}\"\n");
         assert!(validate_proxy_env_dropin_text(&proxy_url_line).is_err(), "proxy url bidi {ch:?}");
-        // NOTE: In `env_and_kernel.rs`, `validate_proxy_env_dropin_text`'s `_` match arm for
-        // non-proxy keys checks `char::is_control` and `is_empty()` only — it does NOT reject
-        // the 17 Bidi/invisible format characters (`OTHER="a\u{202E}b"` passes).
         let other_proxy_line = format!("OTHER=\"a{ch}b\"\n");
-        assert!(validate_proxy_env_dropin_text(&other_proxy_line).is_ok(), "known gap bidi {ch:?}");
+        assert!(validate_proxy_env_dropin_text(&other_proxy_line).is_err(), "proxy other bidi {ch:?}");
     }
 
     for ch in controls {
@@ -493,9 +490,9 @@ fn structured_validators_edge_cases_and_documented_quirks() {
     // Strict TOML: empty, single-line triple quotes, and dotted section headers.
     assert!(validate_toml_or_ini("", true).is_ok());
     assert!(validate_toml_or_ini("a = \"\"\"inline\"\"\"\n[sec.sub]\n[[arr.tbl]]\n", true).is_ok());
-    // NOTE: `validate_strict_toml` checks `starts_with('[') && ends_with(']')` for container
-    // headers without verifying there is only one header on the line, so `"[a] [b]"` passes.
-    assert!(validate_toml_or_ini("[a] [b]\n", true).is_ok());
+    assert!(validate_toml_or_ini("[a.\"b]c\"]\n", true).is_ok());
+    assert!(validate_toml_or_ini("[a] [b]\n", true).is_err());
+    assert!(validate_toml_or_ini("[[a]] [[b]]\n", true).is_err());
     // NOTE: `strip_ini_comment` enters `in_sq = true` on literal apostrophes, so `#` after an
     // apostrophe is retained as part of the value rather than stripped as an inline comment.
     assert!(validate_ini_or_conf_text("Name=It's fine # comment\n").is_ok());

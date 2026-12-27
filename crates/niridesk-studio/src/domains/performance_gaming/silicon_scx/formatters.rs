@@ -171,23 +171,24 @@ pub fn localized_epp_label(raw: &str, loc: UiLocale) -> Option<&'static str> {
 }
 
 /// Map Linux sysfs PCIe link speed strings (e.g. `"16.0 GT/s PCIe"`) to compact `GenX` notation.
-/// Unknown raw speed strings are sanitized against control and Bidi/invisible format characters.
+/// Sanitizes Bidi/BOM/control characters and trims whitespace BEFORE prefix matching so leading
+/// invisible characters cannot bypass `GenX` classification.
 pub fn pcie_speed_to_gen(speed: &str) -> String {
-    let trimmed = speed.trim();
-    if trimmed.starts_with("2.5") {
+    let cleaned = sanitize_sysfs_display_token(speed);
+    if cleaned.starts_with("2.5") {
         "Gen1".to_string()
-    } else if trimmed.starts_with("5.0") {
+    } else if cleaned.starts_with("5.0") {
         "Gen2".to_string()
-    } else if trimmed.starts_with("8.0") {
+    } else if cleaned.starts_with("8.0") {
         "Gen3".to_string()
-    } else if trimmed.starts_with("16.0") {
+    } else if cleaned.starts_with("16.0") {
         "Gen4".to_string()
-    } else if trimmed.starts_with("32.0") {
+    } else if cleaned.starts_with("32.0") {
         "Gen5".to_string()
-    } else if trimmed.starts_with("64.0") {
+    } else if cleaned.starts_with("64.0") {
         "Gen6".to_string()
     } else {
-        sanitize_sysfs_display_token(trimmed)
+        cleaned
     }
 }
 

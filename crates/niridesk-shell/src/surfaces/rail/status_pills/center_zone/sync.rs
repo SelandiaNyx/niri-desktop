@@ -20,6 +20,17 @@ use crate::surfaces::rail::status_pills::helpers::{
     apply_focus_timer_badge_widgets, compute_activity_capsule_sig, render_recording_pill,
 };
 
+/// Format the MPRIS tooltip summary, omitting the em-dash separator when either field is empty.
+pub(super) fn format_mpris_summary(title: &str, artist: &str) -> String {
+    if artist.is_empty() {
+        title.to_string()
+    } else if title.is_empty() {
+        artist.to_string()
+    } else {
+        format!("{title} — {artist}")
+    }
+}
+
 impl CenterZoneSection {
     /// Refresh tabular clock using the user's configured [`RailClockFormat`] and lunar toggle.
     pub fn refresh_clock(
@@ -355,11 +366,7 @@ impl CenterZoneSection {
         }
         self.mpris_btn.set_visible(mpris_visible);
         let mpris_tip = if model.mpris.is_some() {
-            let summary = if mpris_artist.is_empty() {
-                mpris_title
-            } else {
-                format!("{mpris_title} — {mpris_artist}")
-            };
+            let summary = format_mpris_summary(&mpris_title, &mpris_artist);
             match loc {
                 UiLocale::ZhCn => format!("{summary}（点击或悬停展开灵动岛 · 中键播放暂停）"),
                 UiLocale::EnUs => {

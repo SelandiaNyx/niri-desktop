@@ -234,15 +234,39 @@ pub(super) fn resolve_window_size(layout: &NiriWindowLayoutRaw) -> (f64, f64) {
     (w.max(0.0), h.max(0.0))
 }
 
-/// Build a [`SnapTarget`] for a Niri window with title -> app_id -> `"Window"` label fallback.
+/// Strip canonical Bidi/format and C0/DEL/C1 control characters from window metadata,
+/// mapping whitespace (including whitespace controls like `\n`/`\t`/NEL) to `' '` first so
+/// adjacent tokens never fuse, then trimming surrounding spaces.
+fn sanitize_window_label(raw: &str) -> String {
+    raw.chars()
+        .filter_map(|ch| {
+            if ch.is_whitespace() {
+                Some(' ')
+            } else if ch.is_control() || crate::sanitize::is_bidi_or_invisible_format(ch) {
+                None
+            } else {
+                Some(ch)
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Build a [`SnapTarget`] for a Niri window with sanitized title -> app_id -> `"Window"` fallback.
 pub(super) fn make_window_target(win: &NiriWindowRaw, output_name: &str, rect: RectF) -> SnapTarget {
+    let app_id = win
+        .app_id
+        .as_deref()
+        .map(sanitize_window_label)
+        .filter(|s| !s.is_empty());
     let label = win
         .title
         .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or(win.app_id.as_deref())
-        .unwrap_or("Window")
-        .to_string();
+        .map(sanitize_window_label)
+        .filter(|s| !s.is_empty())
+        .or_else(|| app_id.clone())
+        .unwrap_or_else(|| "Window".to_string());
     SnapTarget {
         id: format!("window:{}", win.id),
         kind: if win.is_floating {
@@ -251,7 +275,7 @@ pub(super) fn make_window_target(win: &NiriWindowRaw, output_name: &str, rect: R
             SnapTargetKind::TiledWindow
         },
         label,
-        app_id: win.app_id.clone(),
+        app_id,
         output_name: Some(output_name.to_string()),
         rect,
         is_focused: win.is_focused,

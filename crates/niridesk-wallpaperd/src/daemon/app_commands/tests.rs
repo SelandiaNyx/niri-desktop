@@ -434,3 +434,104 @@ fn load_request_and_set_fit_mode_request_round_trip_json() {
         })
     );
 }
+
+#[test]
+fn media_path_validator_handles_4byte_utf8_cap_curdir_and_unicode_whitespace() {
+    for ws in ["\u{2000}", "\u{200B}", "\u{3000}"] {
+        if ws.trim().is_empty() {
+            assert_eq!(
+                validate_wallpaper_media_path(ws),
+                Err("wallpaper path must be non-empty")
+            );
+        } else {
+            assert!(validate_wallpaper_media_path(ws).is_err());
+        }
+    }
+
+    // 4-byte UTF-8 scalar ('🖼'): 1023 * 4 + 4 = 4096 bytes exactly.
+    let exact_4b = format!("/{}", "a".repeat(3) + &"🖼".repeat(1023));
+    assert_eq!(exact_4b.len(), MAX_MEDIA_PATH_BYTES);
+    assert!(validate_wallpaper_media_path(&exact_4b).is_ok());
+    let over_4b = format!("{exact_4b}!");
+    assert_eq!(over_4b.len(), MAX_MEDIA_PATH_BYTES + 1);
+    assert_eq!(
+        validate_wallpaper_media_path(&over_4b),
+        Err("wallpaper path exceeds 4096 bytes")
+    );
+
+    // Current-dir `.` segments are permitted; combined Bidi + traversal still rejects.
+    assert!(validate_wallpaper_media_path("./walls/./loop.mp4").is_ok());
+    assert_eq!(
+        validate_wallpaper_media_path("/tmp/\u{202E}/../wall.png"),
+        Err("wallpaper path must contain no NUL, control, or Bidi format characters")
+    );
+}
+
+#[test]
+fn hwdec_sanitizer_rejects_bidi_and_unicode_whitespace_and_allows_single_char() {
+    assert_eq!(sanitize_hwdec_token("a"), Some("a".to_string()));
+    assert_eq!(sanitize_hwdec_token("vaapi\u{3000}"), Some("vaapi".to_string()));
+    assert_eq!(sanitize_hwdec_token("VAAPI+Vulkan,auto_2-copy"), Some("VAAPI+Vulkan,auto_2-copy".to_string()));
+    for bad in [
+        "vaapi\u{202E}",
+        "\u{200B}vaapi",
+        "vaapi\u{FEFF}copy",
+        "vaapi\u{00A0}copy",
+        "vaapi@1",
+        "vaapi:1",
+    ] {
+        assert_eq!(sanitize_hwdec_token(bad), None, "expected None for {bad:?}");
+    }
+}
+
+#[test]
+fn display_options_sanitizer_handles_exact_bounds_and_uppercase_argb_hex() {
+    let mut opts = FitDisplayOptions::default();
+    apply_sanitized_display_options(
+        &mut opts,
+        Some(WallpaperFitMode::Contain),
+        Some(-1.0),
+        Some(1.0),
+        Some(0.5),
+        Some("  #FF112233  "),
+        Some(true),
+    );
+    assert_eq!(opts.fit_mode, WallpaperFitMode::Contain);
+    assert_eq!(opts.align_x, -1.0);
+    assert_eq!(opts.align_y, 1.0);
+    assert_eq!(opts.zoom, 0.5);
+    assert_eq!(opts.bg_color, "#112233");
+    assert!(opts.blur_backdrop);
+
+    // Bidi character inside bg hex string falls back to DEFAULT_BG_HEX.
+    apply_sanitized_display_options(
+        &mut opts,
+        None,
+        None,
+        None,
+        Some(2.5),
+        Some("#11\u{202E}2233"),
+        None,
+    );
+    assert_eq!(opts.zoom, 2.5);
+    assert_eq!(opts.bg_color, DEFAULT_BG_HEX);
+
+    // Explicit JSON nulls deserialize cleanly to None for SetFitModeRequest.
+    let null_fit: IpcRequest = serde_json::from_str(
+        r#"{"cmd":"set_fit_mode","fit_mode":"cover","align_x":null,"align_y":null,"zoom":null,"bg_color":null,"blur_backdrop":null,"output":null}"#,
+    )
+    .expect("deserialize null-field SetFitMode request");
+    assert_eq!(
+        null_fit,
+        IpcRequest::SetFitMode(SetFitModeRequest {
+            fit_mode: WallpaperFitMode::Cover,
+            align_x: None,
+            align_y: None,
+            zoom: None,
+            bg_color: None,
+            blur_backdrop: None,
+            finite_playback: None,
+            output: None,
+        })
+    );
+}

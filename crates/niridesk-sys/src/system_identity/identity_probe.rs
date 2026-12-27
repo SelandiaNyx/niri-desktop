@@ -345,7 +345,8 @@ pub fn validate_rfc1123_hostname(name: &str) -> Result<String, SystemOpsError> {
             "hostname must not contain control, Bidi, or newline characters".into(),
         ));
     }
-    let clean = name.trim();
+    // Only trim ASCII space/tab so non-ASCII Unicode whitespace is explicitly rejected below.
+    let clean = name.trim_matches([' ', '\t']);
     if clean.is_empty() || clean.len() > 63 {
         return Err(SystemOpsError::Validation(
             "hostname must be between 1 and 63 characters".into(),

@@ -27,11 +27,30 @@ fn is_safe_abs_path(val: &OsStr) -> bool {
             .any(|c| matches!(c, Component::ParentDir))
 }
 
+fn is_bidi_or_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 fn is_safe_dbus_addr(val: &OsStr) -> bool {
     let bytes = val.as_bytes();
-    !bytes.is_empty()
-        && !bytes.iter().all(u8::is_ascii_whitespace)
-        && !bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+    if bytes.is_empty() || bytes.iter().any(|&b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let Some(s) = val.to_str() else {
+        return false;
+    };
+    !s.chars().all(char::is_whitespace)
+        && !s.chars().any(|c| {
+            c.is_control() || is_bidi_or_invisible(c) || (!c.is_ascii() && c.is_whitespace())
+        })
 }
 
 /// Allowlist strictly the three standard GSettings backends so sanitized `gsettings`

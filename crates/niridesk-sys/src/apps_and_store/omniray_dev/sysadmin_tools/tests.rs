@@ -421,3 +421,108 @@ fn dispatcher_enforces_bare_word_anti_hijack_unicode_whitespace_and_control_reje
     assert!(try_eval_dev_tool("port \u{202E}5432").is_none());
     assert!(try_eval_dev_tool(&format!("utf8 {}", "a".repeat(MAX_DEV_INPUT_BYTES + 20))).is_none());
 }
+
+#[test]
+fn cron_dom_dow_or_semantics_negative_tz_and_describe_branches() {
+    // 2025-01-03 23:30:00 UTC (Friday).
+    let base_utc = days_from_civil(2025, 1, 3) * 86_400 + 23 * 3600 + 30 * 60;
+
+    // Strict round-up to next minute: 2025-01-03 23:30:00 must fire at 23:31, not 23:30.
+    let next_min = eval_cron_at("* * * * *", base_utc, 0).expect("every minute");
+    assert_eq!(next_min.primary_output, "Every minute");
+    assert!(next_min.subtitle.contains("Next: 2025-01-03 23:31"));
+
+    // Negative timezone offset crossing backward across day and year boundary.
+    let ny_base = days_from_civil(2025, 1, 1) * 86_400 + 2 * 3600; // 2024-12-31 21:00 UTC-5
+    let ny_fire = eval_cron_at("30 21 31 12 *", ny_base, -5 * 3600).expect("tz-5 year wrap");
+    assert!(ny_fire.subtitle.contains("Next: 2024-12-31 21:30"));
+
+    // Vixie cron OR semantics when both DOM and DOW are restricted:
+    // 2025-01-04 is Saturday (matches DOW=6), even though DOM=15 is far away.
+    let or_match = eval_cron_at("0 9 15 * 6", base_utc, 0).expect("dom/dow OR");
+    assert!(or_match.subtitle.contains("Next: 2025-01-04 09:00"));
+
+    // Case-insensitive macro and Unicode whitespace padding around cron expression.
+    let ci_macro = eval_cron_at("\u{2003}@DAILY\u{00A0}", base_utc, 0).expect("padded @DAILY");
+    assert!(ci_macro.subtitle.contains("0 0 * * *"));
+
+    // Describe branches: single hour, minute list + single hour, month list, single-hour minute step.
+    let step_hr = eval_cron_at("*/15 9 * * *", base_utc, 0).expect("step single hour");
+    assert_eq!(step_hr.primary_output, "Every 15 min, hour 9");
+    let list_hr = eval_cron_at("0,30 9 1,15 1,7 *", base_utc, 0).expect("list hour/dom/month");
+    assert_eq!(list_hr.primary_output, "min 0,30, hour 9, day 1,15, month 1,7");
+
+    // Malformed step/range/list syntaxes must all reject cleanly.
+    for bad in [
+        "*/2/3 * * * *",
+        "1-5-7 * * * *",
+        "1-5/0 * * * *",
+        "0 0 1 janx *",
+        "0 0 * * monx",
+        "0 0 * * *,",
+        ",0 0 * * *",
+        "0 0 * * 0-7/0",
+    ] {
+        assert!(eval_cron_at(bad, base_utc, 0).is_none(), "expected None for {bad:?}");
+    }
+}
+
+#[test]
+fn unicode_utf8_and_tables_cover_boundary_and_overflow_inputs() {
+    // Multi-char padded single visible char, leading-zero hex, lowercase hex, NUL hex.
+    assert_eq!(eval_unicode_char("  A  ").expect("padded A").primary_output, "U+0041 · A");
+    assert_eq!(eval_unicode_char("U+0000").expect("hex NUL").primary_output, "U+0000 · NUL");
+    assert_eq!(eval_unicode_char("0x1f600").expect("emoji hex").primary_output, "U+1F600 · 😀");
+    assert_eq!(eval_unicode_char("U+000041").expect("6-digit hex").primary_output, "U+0041 · A");
+    assert!(eval_unicode_char("\u{202E}U+0041").is_none());
+
+    // Exact 8-char UTF-8 preview omits ellipsis; 9 chars adds ellipsis; 4-byte emoji encodes cleanly.
+    let eight = eval_utf8_bytes("abcdefgh").expect("8 chars");
+    assert!(!eight.subtitle.ends_with('…'));
+    let nine = eval_utf8_bytes("abcdefghi").expect("9 chars");
+    assert!(nine.subtitle.ends_with('…'));
+    let emoji = eval_utf8_bytes("🐱").expect("cat emoji");
+    assert_eq!(emoji.primary_output, "F0 9F 90 B1");
+    assert_eq!(emoji.subtitle, "4 B · 1 chars · U+1F431");
+    // 16 four-byte emojis == exact 64-byte cap; adding 1 ASCII byte exceeds cap.
+    assert!(eval_utf8_bytes(&"🐱".repeat(16)).is_some());
+    assert!(eval_utf8_bytes(&format!("{}x", "🐱".repeat(16))).is_none());
+
+    // Tables: case-insensitive substring, leading zeros, integer overflow, and exact cap.
+    assert_eq!(eval_http_status("TEAPOT").expect("teapot").primary_output, "418 I'm a teapot");
+    assert!(eval_http_status(" 200").is_none());
+    assert!(eval_http_status(&"z".repeat(TEST_MAX_TABLE_BYTES)).is_none());
+
+    assert_eq!(eval_linux_errno("00011").expect("leading zero 11").primary_output, "EAGAIN (11)");
+    assert_eq!(eval_linux_errno("pipe").expect("pipe substring").primary_output, "EPIPE (32)");
+    assert!(eval_linux_errno("999999999999999999999").is_none());
+    assert!(eval_linux_errno("-1").is_none());
+
+    assert_eq!(eval_linux_signal("09").expect("leading zero 9").primary_output, "SIGKILL (9)");
+    assert_eq!(eval_linux_signal("SiGkIlL").expect("mixed case").primary_output, "SIGKILL (9)");
+    assert!(eval_linux_signal("poll").is_none());
+    assert!(eval_linux_signal("999999999999999999999").is_none());
+}
+
+#[test]
+fn ports_and_display_cover_unlisted_precedence_unicode_sep_and_rounding() {
+    // Unlisted port returns generic IANA band output; description/prefix precedence holds.
+    let unlisted = eval_port_lookup("12345").expect("unlisted registered");
+    assert_eq!(unlisted.primary_output, "Port 12345");
+    assert!(unlisted.subtitle.contains("IANA Registered port (unlisted in quick table)"));
+    assert_eq!(eval_port_lookup("dock").expect("prefix dock").primary_output, "2375/TCP · Docker");
+    assert_eq!(eval_port_lookup("valkey").expect("desc valkey").primary_output, "6379/TCP · Redis");
+    assert!(eval_port_lookup("99999999").is_none());
+    assert!(eval_port_lookup(" 5432").is_none());
+
+    // Unicode whitespace around `×`, fractional-scale rounding on 1366×768, 32:9 DQHD, 8K UHD.
+    let uw_sep = eval_display_aspect("1920\u{2003}×\u{00A0}1080").expect("unicode sep");
+    assert_eq!(uw_sep.primary_output, "16:9 · 2.07 MP (FHD)");
+    let odd = eval_display_aspect("1366x768").expect("odd rounding");
+    assert!(odd.subtitle.contains("1.25× 1093×614 · 1.5× 911×512 · 2× 683×384"));
+    let dqhd = eval_display_aspect("5120x1440").expect("dqhd");
+    assert_eq!(dqhd.primary_output, "32:9 · 7.37 MP (DQHD)");
+    let uhd8k = eval_display_aspect("7680x4320").expect("8k");
+    assert_eq!(uhd8k.primary_output, "16:9 · 33.18 MP (8K UHD)");
+    assert!(eval_display_aspect("9999999999x1080").is_none());
+}

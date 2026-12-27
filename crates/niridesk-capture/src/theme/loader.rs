@@ -61,10 +61,7 @@ fn strict_abs_path(raw: &OsStr) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
     }
-    if path
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
+    if bytes.split(|&b| b == b'/').any(|seg| seg == b"." || seg == b"..") {
         return None;
     }
     Some(path.to_path_buf())

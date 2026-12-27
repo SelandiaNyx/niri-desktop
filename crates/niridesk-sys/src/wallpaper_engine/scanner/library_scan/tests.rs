@@ -434,3 +434,68 @@ fn rejects_symlink_standalone_non_media_and_bounds_workshop_id_tags_and_control_
     assert!(item.preview_path.is_none());
     assert!(item.tags.is_empty());
 }
+
+#[test]
+fn handles_video_uppercase_extensions_zero_axis_dimensions_and_missing_paths() {
+    let root = TempDir::new("ext-and-bounds");
+    let state = WallpaperStateFile::default();
+
+    // Non-existent path and directory must return None cleanly from dimension sniffer.
+    assert!(sniff_file_dimensions_fast(&root.path().join("missing.png")).is_none());
+    assert!(sniff_file_dimensions_fast(root.path()).is_none());
+
+    // Uppercase PNG extension and lowercase video extension are both recognized.
+    let upper_png = root.path().join("Sunset_View.PNG");
+    fs::write(&upper_png, minimal_png_header(2560, 1440)).expect("write upper png");
+    let img_item = describe_standalone_media_file(&upper_png, &state).expect("upper png item");
+    assert_eq!(img_item.kind, WallpaperKind::Image);
+    assert_eq!(img_item.source, WallpaperSource::Local);
+    assert_eq!(img_item.resolution, WallpaperResolution::Qhd2K);
+    assert_eq!(img_item.aspect, AspectCategory::Standard16x9);
+
+    let video = root.path().join("loop_bg.webm");
+    fs::write(&video, b"WEBM_STUB").expect("write webm");
+    let vid_item = describe_standalone_media_file(&video, &state).expect("webm item");
+    assert_eq!(vid_item.kind, WallpaperKind::Video);
+    assert_eq!(vid_item.title, "loop bg");
+
+    // Single zero axis and missing dimensions must not divide by zero or panic (default aspect is 16:9).
+    assert_eq!(
+        classify_resolution_and_aspect(&[], Some((0, 1080))),
+        (WallpaperResolution::Unknown, AspectCategory::Standard16x9)
+    );
+    assert_eq!(
+        classify_resolution_and_aspect(&[], Some((1920, 0))),
+        (WallpaperResolution::Unknown, AspectCategory::Standard16x9)
+    );
+    assert_eq!(
+        classify_resolution_and_aspect(&[], None),
+        (WallpaperResolution::Unknown, AspectCategory::Standard16x9)
+    );
+
+    // Non-numeric workshopid string and empty tags array are handled gracefully.
+    let proj_dir = root.path().join("str_id_proj");
+    fs::create_dir_all(&proj_dir).expect("mkdir proj");
+    fs::write(proj_dir.join("preview.jpg"), b"JPG_STUB").expect("write preview.jpg");
+    let json_path = proj_dir.join("project.json");
+    fs::write(
+        &json_path,
+        serde_json::json!({
+            "title": "Unicode 壁紙 🌃",
+            "type": "web",
+            "workshopid": "not-a-number",
+            "tags": []
+        })
+        .to_string(),
+    )
+    .expect("write project.json");
+    let item = parse_workshop_project_dir(&proj_dir, &json_path, &state).expect("parse web proj");
+    assert_eq!(item.title, "Unicode 壁紙 🌃");
+    assert!(item.workshop_id.is_none());
+    assert!(item.tags.is_empty());
+    assert_eq!(
+        item.preview_path.as_deref(),
+        Some(fs::canonicalize(proj_dir.join("preview.jpg")).expect("canon").as_path())
+    );
+}
+

@@ -512,9 +512,18 @@ fn cast_pill_copy_diverges_across_locales_and_modes_and_notes_mpris_quirk() {
         }
     }
 
-    // NOTE (prod bug/quirk in center_zone/sync.rs `sync_activity_capsule`, lines 357-368):
-    // When `model.mpris` is `Some` and both `title` and `player_identity` sanitize to empty
-    // (e.g., Bidi/control-only metadata) while `artist` is non-empty, `summary` formats as
-    // `" — {artist}"` (leading em-dash with empty title prefix) instead of falling back to
-    // `artist` alone.
+    // Fixed: `center_zone/sync.rs` `format_mpris_summary` omits the leading `" — "` separator
+    // when title and player_identity sanitize to empty while artist is non-empty.
+}
+
+#[test]
+fn format_mpris_summary_handles_empty_title_or_artist_without_dangling_dash() {
+    use super::sync::format_mpris_summary;
+
+    assert_eq!(format_mpris_summary("Track", "Artist"), "Track — Artist");
+    assert_eq!(format_mpris_summary("Track", ""), "Track");
+    // When both title and player_identity sanitize to empty while artist is non-empty,
+    // emit artist alone with no leading " — ".
+    assert_eq!(format_mpris_summary("", "Artist"), "Artist");
+    assert_eq!(format_mpris_summary("", ""), "");
 }

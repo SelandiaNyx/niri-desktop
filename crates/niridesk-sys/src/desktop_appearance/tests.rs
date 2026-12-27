@@ -436,3 +436,64 @@ fn validation_and_ini_codecs_block_bidi_crlf_nul_and_ini_injection() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn parses_empty_or_comment_only_ini_and_dedups_fc_list_fonts() {
+    // Empty and comment-only INI yield None for all optional fields.
+    let empty_parsed = parse_gtk_settings_ini("");
+    assert!(empty_parsed.font_name.is_none());
+    assert!(empty_parsed.icon_theme_name.is_none());
+    assert!(empty_parsed.cursor_theme_name.is_none());
+    assert!(empty_parsed.cursor_theme_size.is_none());
+
+    let comment_only = parse_gtk_settings_ini("# comment\n; another\n[Other]\ngtk-font-name=Skip 10\n");
+    assert!(comment_only.font_name.is_none());
+
+    // Invalid non-numeric cursor size is ignored cleanly.
+    let bad_size = parse_gtk_settings_ini("[Settings]\ngtk-cursor-theme-size=not-a-num\n");
+    assert!(bad_size.cursor_theme_size.is_none());
+
+    // `patch_input_kdl_cursor(None, ...)` creates a clean cursor block that round-trips.
+    let created = patch_input_kdl_cursor(None, "FreshCursor", 24).unwrap();
+    let parsed_created = InputSettingsKdl::parse_kdl(&created);
+    assert_eq!(parsed_created.xcursor_theme, "FreshCursor");
+    assert_eq!(parsed_created.xcursor_size, 24);
+
+    // `parse_fc_list_fonts` handles empty input, blank lines, and deduplicates repeats.
+    let empty_fonts = parse_fc_list_fonts("", None);
+    assert!(empty_fonts.ui_fonts.is_empty());
+    assert!(empty_fonts.mono_fonts.is_empty());
+    assert!(empty_fonts.nerd_fonts.is_empty());
+    assert!(!empty_fonts.has_nerd_font);
+
+    let dup_fonts = parse_fc_list_fonts("\nInter\n  \nInter\nAdwaita Mono\nAdwaita Mono\n", None);
+    assert_eq!(dup_fonts.ui_fonts, vec!["Inter"]);
+    assert_eq!(dup_fonts.mono_fonts, vec!["Adwaita Mono"]);
+}
+
+#[test]
+fn validation_rejects_control_chars_dot_segments_and_handles_split_font_edge_cases() {
+    assert!(validate_theme_id(".").is_err());
+    assert!(validate_theme_id("..").is_err());
+    assert!(validate_theme_id("").is_err());
+    assert!(validate_theme_id("   ").is_err());
+    assert!(validate_font_family_name("   ").is_err());
+    for ctrl in ['\0', '\x07', '\x1b', '\r', '\n'] {
+        assert!(
+            validate_font_family_name(&format!("Font{ctrl}Name")).is_err(),
+            "font allowed ctrl={ctrl:?}"
+        );
+        assert!(
+            validate_theme_id(&format!("Theme{ctrl}Id")).is_err(),
+            "theme allowed ctrl={ctrl:?}"
+        );
+    }
+
+    assert_eq!(split_gtk_font_name(""), ("".to_string(), None));
+    assert_eq!(split_gtk_font_name("   "), ("".to_string(), None));
+    assert_eq!(
+        split_gtk_font_name("Inter Regular 10.2"),
+        ("Inter Regular".to_string(), Some(10))
+    );
+}
+

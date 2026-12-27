@@ -57,6 +57,8 @@ impl MpvPlayer {
         self.pending_load_paths.clear();
         self.entry_paths.clear();
         self.active_entry_id = None;
+        self.video_width = None;
+        self.video_height = None;
         self.has_rendered_frame_for_current = false;
         Ok(())
     }
@@ -92,14 +94,10 @@ impl MpvPlayer {
 
     /// Update requested `hwdec` preference live with graceful fallback.
     pub fn set_hwdec(&mut self, requested: &str) -> Result<(), MpvError> {
-        let norm = if requested.trim().is_empty() {
-            "vaapi"
-        } else {
-            requested.trim()
-        };
+        let chain = build_hwdec_fallback_chain(requested);
+        let norm = chain.first().copied().unwrap_or("vaapi");
         self.requested_hwdec = norm.to_string();
-        let chain = build_hwdec_fallback_chain(norm).join(",");
-        self.set_property_str_async("hwdec", &chain)
+        self.set_property_str_async("hwdec", &chain.join(","))
     }
 
     /// Apply fit mode, alignment, zoom, and background color properties to libmpv.

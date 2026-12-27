@@ -33,6 +33,14 @@ pub fn executable_exists(program: &str) -> bool {
     }
     let path = Path::new(trimmed);
     if trimmed.contains('/') {
+        if !path.is_absolute()
+            || trimmed
+                .as_bytes()
+                .split(|&b| b == b'/')
+                .any(|seg| seg == b"." || seg == b"..")
+        {
+            return false;
+        }
         return is_executable_file(path);
     }
     if matches!(trimmed, "." | "..") {

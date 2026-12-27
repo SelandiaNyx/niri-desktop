@@ -225,6 +225,9 @@ impl ToastOverlaySurface {
             self.window.set_visible(true);
             let _ = self.ui_tx.send(UiEvent::SyncCompositorBlur);
         }
+        if self.items.borrow().iter().any(|t| !t.sticky_critical) {
+            self.ensure_timer_running();
+        }
     }
 
     pub fn remove_by_external_id(&self, ext_id: u32) {
@@ -372,26 +375,26 @@ impl ToastOverlaySurface {
                 return glib::ControlFlow::Continue;
             }
 
-            let mut expired_ids = Vec::new();
+            let mut expired = Vec::new();
             {
                 let mut q = items_ref.borrow_mut();
                 for toast in q.iter_mut() {
                     if !toast.sticky_critical {
-                        toast.remaining_ms -= elapsed_ms;
+                        toast.remaining_ms = toast.remaining_ms.saturating_sub(elapsed_ms);
                         if toast.remaining_ms <= 0 {
-                            expired_ids.push(toast.external_id);
+                            expired.push((toast.db_id, toast.external_id));
                         }
                     }
                 }
-                if !expired_ids.is_empty() {
-                    q.retain(|t| !expired_ids.contains(&t.external_id));
+                if !expired.is_empty() {
+                    q.retain(|t| !expired.iter().any(|(_, ext_id)| *ext_id == t.external_id));
                 }
             }
 
-            if !expired_ids.is_empty() {
-                for ext_id in expired_ids {
+            if !expired.is_empty() {
+                for (db_id, ext_id) in expired {
                     let _ = tx.send(UiEvent::DismissNotification {
-                        db_id: -1,
+                        db_id,
                         external_id: Some(ext_id),
                         reason: NotificationCloseReason::Expired,
                     });

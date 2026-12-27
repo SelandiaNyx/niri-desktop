@@ -398,3 +398,95 @@ fn error_toasts_sanitize_hostile_dbus_errors_and_bound_length_without_space_elli
         assert_clean_display(&clean_msg);
     }
 }
+
+#[test]
+fn count_active_vpn_tunnels_strips_bidi_and_controls_in_keys_and_checks_operstate() {
+    let wg = vec![
+        make_wg(" \u{202E}WG\x070\u{200B} ", "UP"),
+        make_wg("wg\u{FEFF}1\x1b", "up"),
+        // Control/Bidi-only interface names normalize to empty and are skipped.
+        make_wg("\u{202E}\x07\x1b\u{FEFF}", "up"),
+        // Non-exact operstate values (trailing Bidi/newline) are excluded.
+        make_wg("wg-bidi-state", "up\u{200B}"),
+        make_wg("wg-nl-state", "UP\n"),
+    ];
+    let nm = vec![
+        // Collides with dirty WG0 after control/Bidi stripping.
+        make_nm("aaaa-0001", "wg0-clean", Some("wg0"), true, true),
+        // Collides with dirty WG1 when NM device carries different controls/Bidi.
+        make_nm("bbbb-0002", "wg1-dirty", Some("\u{200D}WG\x001\u{2069}"), true, true),
+        // Control/Bidi-only device falls back to normalized UUID.
+        make_nm(" \u{202E}CCCC-0003\x07 ", "FallbackUuid", Some("\u{202E}\x07"), true, true),
+        // Same UUID without controls deduplicates with the entry above.
+        make_nm("cccc-0003", "DupUuid", None, true, true),
+        // Control/Bidi-only device AND UUID is skipped entirely.
+        make_nm("\u{200B}\x1b\u{FEFF}", "Ghost", Some("\u{202A}\x00"), true, true),
+    ];
+    // Unique active keys: `if:wg0`, `if:wg1`, `uuid:cccc-0003`.
+    assert_eq!(count_active_vpn_tunnels(&wg, &nm), 3);
+}
+
+#[test]
+fn vpn_error_toasts_and_sanitize_handle_exact_cap_cjk_emoji_and_quote_symmetry() {
+    let err_fns: [NameCopyFn; 2] = [
+        format_autoconnect_error_toast,
+        format_tunnel_toggle_error_toast,
+    ];
+    let exact_err = "e".repeat(VPN_ERROR_MAX_CHARS);
+    let over_err = format!("{}{}", "x".repeat(VPN_ERROR_MAX_CHARS - 1), "隧道");
+    let cjk_emoji = "🔒办公节点连接超时";
+
+    for loc in LOCALES {
+        let exact_expected = format!(": {exact_err}");
+        let exact_zh_expected = format!("：{exact_err}");
+        for f in err_fns {
+            // Exact cap fits without ellipsis.
+            let exact_msg = f(&exact_err, loc);
+            assert!(!exact_msg.ends_with('…'));
+            match loc {
+                UiLocale::ZhCn => assert!(exact_msg.ends_with(&exact_zh_expected)),
+                UiLocale::EnUs => assert!(exact_msg.ends_with(&exact_expected)),
+            }
+
+            // Cap+1 with trailing multi-byte CJK never splits UTF-8 and preserves exact scalar cap.
+            let over_msg = f(&over_err, loc);
+            assert!(over_msg.ends_with('…'));
+            let sep = match loc {
+                UiLocale::ZhCn => '：',
+                UiLocale::EnUs => ':',
+            };
+            let detail = over_msg
+                .split_once(sep)
+                .map(|(_, rest)| rest.trim_start())
+                .unwrap_or("");
+            assert_eq!(detail.chars().count(), VPN_ERROR_MAX_CHARS);
+
+            // CJK + emoji payload passes through intact and clean.
+            let ce_msg = f(cjk_emoji, loc);
+            assert!(ce_msg.contains(cjk_emoji));
+            assert_clean_display(&ce_msg);
+        }
+
+        // Verify locale-specific quote delimiters stay balanced for toast & heading copy.
+        let (open_q, close_q) = match loc {
+            UiLocale::ZhCn => ('“', '”'),
+            UiLocale::EnUs => ('"', '"'),
+        };
+        let samples = [
+            format_autoconnect_toast("wg0", true, loc),
+            format_autoconnect_toast("wg0", false, loc),
+            format_tunnel_toggle_toast("wg0", true, loc),
+            format_tunnel_toggle_toast("wg0", false, loc),
+            format_disconnect_heading("wg0", loc),
+        ];
+        for s in samples {
+            assert!(s.contains(&format!("{open_q}wg0{close_q}")), "quote mismatch: {s:?}");
+            assert_clean_display(&s);
+        }
+    }
+
+    // Multi-byte CJK truncation right after a space trims the space before '…'.
+    assert_eq!(sanitize_vpn_display_text("办公 隧道", 4), "办公…");
+    assert_eq!(sanitize_vpn_or_dash("办公 隧道", 4), "办公…");
+    assert_eq!(sanitize_vpn_or_dash("  \u{3000}\u{00A0}\u{2003} ", 8), "—");
+}

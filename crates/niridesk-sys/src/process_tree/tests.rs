@@ -443,20 +443,20 @@ fn cgroup_parser_rejects_all_bidi_17_c0_del_c1_65_and_checks_unicode_ws_18() {
         assert_eq!(extract_cgroup_grouping_unit(&p), None, "control {ch:?}");
     }
 
-    // NOTE: `extract_cgroup_grouping_unit` calls `cgroup_path.trim()` BEFORE checking
-    // `c.is_control()`, so leading/trailing control whitespace (`\t`, `\n`, `\r`, `\x0B`, `\x0C`,
-    // `\u{0085}`) is silently stripped and accepted instead of rejected.
+    // Leading/trailing control whitespace (`\t`, `\n`, `\r`, `\x0B`, `\x0C`, `\u{0085}`) must be
+    // rejected BEFORE `.trim()`.
     for ctrl_ws in ['\t', '\n', '\r', '\x0B', '\x0C', '\u{0085}'] {
         let p = format!("{ctrl_ws}/app.slice/app-ok-42.scope{ctrl_ws}");
-        assert!(extract_cgroup_grouping_unit(&p).is_some(), "trimmed {ctrl_ws:?}");
+        assert_eq!(extract_cgroup_grouping_unit(&p), None, "ctrl_ws {ctrl_ws:?}");
     }
 
     for ws in UNICODE_WS_18 {
         let lxc = format!("/lxc.payload.foo{ws}bar");
         assert_eq!(extract_cgroup_grouping_unit(&lxc), None, "lxc ws {ws:?}");
-        // NOTE: `.scope` names do not reject non-control non-ASCII Unicode whitespace.
         let scope = format!("/app.slice/app-foo{ws}bar-123.scope");
-        assert!(extract_cgroup_grouping_unit(&scope).is_some(), "scope ws {ws:?}");
+        assert_eq!(extract_cgroup_grouping_unit(&scope), None, "scope ws {ws:?}");
+        let service = format!("/app.slice/foo{ws}bar.service");
+        assert_eq!(extract_cgroup_grouping_unit(&service), None, "service ws {ws:?}");
     }
 
     // Exact 4096-byte boundary accepted; 4097 bytes rejected.
@@ -490,9 +490,9 @@ fn cgroup_parser_rejects_all_bidi_17_c0_del_c1_65_and_checks_unicode_ws_18() {
     for bad in ["/lxc.payload.", "/lxc.payload.a\\b", "/lxc.payload..hidden", "/"] {
         assert_eq!(extract_cgroup_grouping_unit(bad), None, "bad {bad:?}");
     }
-    // NOTE: `extract_cgroup_grouping_unit` does not require a non-empty stem before `.scope`/`.service`.
-    assert!(extract_cgroup_grouping_unit("/app.slice/.scope").is_some());
-    assert!(extract_cgroup_grouping_unit("/app.slice/.service").is_some());
+    // Empty stem before `.scope`/`.service` must be rejected.
+    assert_eq!(extract_cgroup_grouping_unit("/app.slice/.scope"), None);
+    assert_eq!(extract_cgroup_grouping_unit("/app.slice/.service"), None);
 }
 
 #[test]

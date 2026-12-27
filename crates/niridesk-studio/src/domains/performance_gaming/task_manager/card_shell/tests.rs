@@ -434,3 +434,80 @@ fn clear_source_id_is_idempotent_borrow_safe_and_cancels_glib_source() {
         "cancelled idle source must never fire"
     );
 }
+
+#[test]
+fn sanitize_display_text_collapses_unicode_ws_and_is_idempotent() {
+    const NON_CONTROL_UNICODE_WS: [char; 18] = [
+        '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+        '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+        '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+    ];
+
+    for ws in NON_CONTROL_UNICODE_WS {
+        let input = format!("{ws}alpha{ws}{ws}beta{ws}");
+        assert_eq!(
+            sanitize_display_text(&input, 32),
+            "alpha beta",
+            "whitespace U+{:04X} was not collapsed",
+            ws as u32
+        );
+        let only = format!("{ws}\u{202E}{ws}\x07");
+        assert_eq!(sanitize_display_text(&only, 32), "");
+    }
+
+    let combining = "e\u{0301}e\u{0301}z";
+    let trunc = sanitize_display_text(combining, 3);
+    assert_eq!(trunc.chars().count(), 3);
+    assert!(trunc.ends_with('…'));
+
+    let mixed = "  \u{202E}a\r\n\u{3000}b\x1b[31m\x07\u{FEFF}c  ";
+    for cap in [0, 1, 2, 3, 4, 8, usize::MAX] {
+        let once = sanitize_display_text(mixed, cap);
+        let twice = sanitize_display_text(&once, cap);
+        assert_eq!(twice, once, "non-idempotent at cap={cap}");
+    }
+}
+
+#[test]
+fn clamp_cpu_percent_normalizes_negative_zero_and_subnormals() {
+    use super::sanitize::clamp_cpu_percent;
+
+    let neg_zero = clamp_cpu_percent(-0.0);
+    assert_eq!(neg_zero, 0.0);
+    assert!(neg_zero.is_finite());
+
+    let subnormal = f32::from_bits(1);
+    assert_eq!(clamp_cpu_percent(subnormal), subnormal);
+    assert_eq!(clamp_cpu_percent(-subnormal), 0.0);
+    assert_eq!(clamp_cpu_percent(f32::MIN_POSITIVE), f32::MIN_POSITIVE);
+    assert_eq!(clamp_cpu_percent(f32::NEG_INFINITY), 0.0);
+}
+
+#[test]
+fn clear_source_id_in_preborrowed_slot_leaves_source_armed() {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::state::clear_source_id_in;
+
+    let ctx = glib::MainContext::new();
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_cb = Arc::clone(&fired);
+    let source = glib::idle_source_new(None, glib::Priority::DEFAULT_IDLE, move || {
+        fired_cb.store(true, Ordering::SeqCst);
+        glib::ControlFlow::Break
+    });
+    let slot = RefCell::new(Some(source.attach(Some(&ctx))));
+
+    let _guard = slot.borrow_mut();
+    clear_source_id_in(&slot, &ctx);
+    drop(_guard);
+
+    assert!(slot.borrow().is_some(), "pre-borrowed slot must not clear");
+    while ctx.iteration(false) {}
+    assert!(
+        fired.load(Ordering::SeqCst),
+        "source left armed by pre-borrowed no-op must still fire"
+    );
+}

@@ -424,3 +424,107 @@ fn descriptor_navigation_targets_uniqueness_and_copy_purity() {
         assert_eq!(validate_single_language_copy(UiLocale::EnUs, spec.desc_en), Ok(()));
     }
 }
+
+#[test]
+fn vpn_classifier_handles_nm_only_active_inactive_saved_and_bidi_name() {
+    let nm_inactive = NmSavedConnection {
+        name: "Home WG".into(),
+        is_active: false,
+        is_vpn_or_tunnel: true,
+        ..Default::default()
+    };
+    for loc in UiLocale::ALL {
+        let saved = classify_vpn_signal(&[], std::slice::from_ref(&nm_inactive), loc);
+        assert_eq!(saved.badge_kind, BadgeKind::Neutral);
+        assert!(saved.badge_text.starts_with('1'), "badge={}", saved.badge_text);
+        assert_pure_view(&saved, loc);
+    }
+
+    let nm_active = NmSavedConnection {
+        name: "  Corp\u{202E}VPN  ".into(),
+        is_active: true,
+        is_vpn_or_tunnel: true,
+        ..Default::default()
+    };
+    for (loc, expected_badge) in [(UiLocale::ZhCn, "1 在线"), (UiLocale::EnUs, "1 Active")] {
+        let active = classify_vpn_signal(&[], std::slice::from_ref(&nm_active), loc);
+        assert_eq!(active.badge_kind, BadgeKind::Ok);
+        assert_eq!(active.badge_text, expected_badge);
+        assert_eq!(active.detail_text, "CorpVPN");
+        assert!(active.detail_is_raw);
+    }
+}
+
+#[test]
+fn proxy_classifier_handles_https_only_and_uppercase_socks_without_leaks() {
+    let cases = [
+        (
+            SystemProxyConfig {
+                enabled: true,
+                http_proxy: String::new(),
+                https_proxy: "https://secret:pass@proxy.internal:8443".into(),
+                all_proxy: String::new(),
+                no_proxy: "localhost,127.0.0.1".into(),
+            },
+            BadgeKind::Ok,
+            "HTTP/HTTPS",
+            "HTTP / HTTPS",
+        ),
+        (
+            SystemProxyConfig {
+                enabled: true,
+                http_proxy: String::new(),
+                https_proxy: String::new(),
+                all_proxy: "  SOCKS5://user:pw\u{202E}@10.0.0.1:1080".into(),
+                no_proxy: String::new(),
+            },
+            BadgeKind::Ok,
+            "SOCKS5 代理",
+            "SOCKS5 Proxy",
+        ),
+    ];
+    for (cfg, kind, zh_detail, en_detail) in cases {
+        for (loc, expected) in [(UiLocale::ZhCn, zh_detail), (UiLocale::EnUs, en_detail)] {
+            let view = classify_proxy_signal(&cfg, loc);
+            assert_eq!(view.badge_kind, kind);
+            assert_eq!(view.detail_text, expected);
+            for leak in ["secret", "pass", "proxy.internal", "8443", "10.0.0.1", "1080", "\u{202E}"] {
+                assert!(!view.detail_text.contains(leak) && !view.badge_text.contains(leak));
+            }
+            assert_pure_view(&view, loc);
+        }
+    }
+}
+
+#[test]
+fn timer_classifier_handles_user_only_active_and_case_insensitive_failed() {
+    let user_active = [
+        mk_timer("u1.timer", TimerScope::User, "ACTIVE"),
+        mk_timer("u2.timer", TimerScope::User, "active"),
+    ];
+    for (loc, expected_badge, expected_detail) in [
+        (UiLocale::ZhCn, "2 运行中", "0 系统 · 2 用户"),
+        (UiLocale::EnUs, "2 Active", "0 sys · 2 user"),
+    ] {
+        let view = classify_timers_signal(&[], &user_active, loc);
+        assert_eq!(view.badge_kind, BadgeKind::Ok);
+        assert_eq!(view.badge_text, expected_badge);
+        assert_eq!(view.detail_text, expected_detail);
+        assert_pure_view(&view, loc);
+    }
+
+    let padded_failed = [mk_timer("x.timer", TimerScope::User, " failed ")];
+    for loc in UiLocale::ALL {
+        let view = classify_timers_signal(&[], &padded_failed, loc);
+        assert_eq!(view.badge_kind, BadgeKind::Neutral);
+        assert_pure_view(&view, loc);
+    }
+
+    let user_failed = [mk_timer("f.timer", TimerScope::User, "FaIlEd")];
+    for (loc, expected_badge) in [(UiLocale::ZhCn, "1 异常"), (UiLocale::EnUs, "1 Failed")] {
+        let view = classify_timers_signal(&[], &user_failed, loc);
+        assert_eq!(view.badge_kind, BadgeKind::Err);
+        assert_eq!(view.badge_text, expected_badge);
+        assert_pure_view(&view, loc);
+    }
+}

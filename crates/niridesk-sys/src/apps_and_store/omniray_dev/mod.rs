@@ -50,7 +50,8 @@
 //!       5x5 additive Polybius Nihilist (`nihilist`), & ragged Columnar Transposition (`columnar`),
 //!       ASCII Caesar shift (`caesar`), 5x5 Four-Square (`four_square`), & 28-symbol Straddling
 //!       Checkerboard (`straddling`), RFC 2045 Quoted-Printable (`qp`), DJB Netstring (`netstr`),
-//!       & A=1..Z=26 letter-index cipher (`a1z26`).
+//!       A=1..Z=26 letter-index cipher (`a1z26`), ASCII Run-Length Encoding (`rle`), BitTorrent
+//!       Bencode (`bencode`), & two's-complement LRC + XOR BCC (`lrc`).
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
@@ -73,7 +74,7 @@
 //!     `"playfair"`, `"railfence"`, `"tapcode"`, `"rot47"`, `"affine"`, `"beaufort"`,
 //!     `"scytale"`, `"bifid"`, `"autokey"`, `"gronsfeld"`, `"porta"`, `"trifid"`,
 //!     `"adfgvx"`, `"nihilist"`, `"columnar"`, `"caesar"`, `"four_square"`, `"straddling"`,
-//!     `"qp"`, `"netstr"`, `"a1z26"`)
+//!     `"qp"`, `"netstr"`, `"a1z26"`, `"rle"`, `"bencode"`, `"lrc"`)
 //!     never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
@@ -234,6 +235,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "qp" => return sysadmin_tools::eval_qp(arg),
             "netstr" => return sysadmin_tools::eval_netstr(arg),
             "a1z26" => return sysadmin_tools::eval_a1z26(arg),
+            "rle" => return sysadmin_tools::eval_rle(arg),
+            "bencode" => return sysadmin_tools::eval_bencode(arg),
+            "lrc" => return sysadmin_tools::eval_lrc(arg),
             _ => {}
         }
     }

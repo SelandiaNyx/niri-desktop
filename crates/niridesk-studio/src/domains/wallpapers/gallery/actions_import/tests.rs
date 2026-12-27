@@ -116,15 +116,7 @@ fn sanitize_import_display_text_handles_all_65_controls_and_unicode_whitespace()
     for ch in controls {
         seen += 1;
         let got = sanitize_import_display_text(&format!("a{ch}b"), 32);
-        // NOTE: `copy_and_sanitize.rs` only treats `\r`, `\n`, `\t` as control-whitespace and
-        // guards Unicode whitespace with `!c.is_control()`, so VT (\x0B), FF (\x0C), and NEL
-        // (\u{0085}) are currently dropped (fusing words) instead of collapsing to ' ' like
-        // `niridesk_sys::text_sanitize::sanitize_single_line`.
-        let expected = if matches!(ch, '\r' | '\n' | '\t') {
-            "a b"
-        } else {
-            "ab"
-        };
+        let expected = if ch.is_whitespace() { "a b" } else { "ab" };
         assert_eq!(got, expected, "unexpected handling for U+{:04X}", ch as u32);
         assert_clean_single_line_invariants(&got, 32);
     }
@@ -143,7 +135,7 @@ fn sanitize_import_display_text_handles_all_65_controls_and_unicode_whitespace()
 }
 
 #[test]
-fn sanitize_import_display_text_matches_canonical_except_vt_ff_nel_divergence() {
+fn sanitize_import_display_text_matches_canonical_including_vt_ff_nel() {
     for ch in ['\u{000B}', '\u{000C}', '\u{0085}'] {
         let sample = format!("foo{ch}bar");
         assert_eq!(
@@ -154,8 +146,8 @@ fn sanitize_import_display_text_matches_canonical_except_vt_ff_nel_divergence() 
         );
         assert_eq!(
             sanitize_import_display_text(&sample, 32),
-            "foobar",
-            "current copy_and_sanitize.rs drops U+{:04X} (diverges from canonical)",
+            "foo bar",
+            "copy_and_sanitize.rs must collapse U+{:04X} to space like canonical",
             ch as u32
         );
     }
@@ -381,9 +373,6 @@ fn error_formatters_strip_all_17_bidi_65_controls_and_18_unicode_ws() {
             assert!(!msg.chars().any(char::is_control), "{name} control leaked");
             assert!(!msg.chars().any(is_bidi_or_invisible_format), "{name} bidi leaked");
             let tail = msg.split_once(sep).map(|(_, rest)| rest).unwrap_or_default();
-            // NOTE: `\u{000B}`, `\u{000C}`, and `\u{0085}` are dropped instead of collapsed to
-            // `' '` by `copy_and_sanitize.rs` (only `\r`, `\n`, `\t` are treated as control WS);
-            // here `tok_c` stays separated only because `\t`/`\r`/`\n` appear earlier in the run.
             assert_eq!(tail, expected_tail, "{name} unexpected tail: {tail:?}");
             assert_clean_single_line_invariants(tail, IMPORT_ERROR_MAX_CHARS);
         }

@@ -463,12 +463,13 @@ fn kdl_helpers_exhaustive_bidi_controls_and_unicode_ws() {
     assert_eq!(kdl_helpers::find_kdl_token("layout-extra {}", "layout"), None);
     // NOTE: `find_kdl_token` checks `is_ascii_whitespace()`, so non-ASCII WS is not a delimiter.
     assert_eq!(kdl_helpers::find_kdl_token("layout\u{00A0}{}", "layout"), None);
-    // NOTE: `kdl_line_opens_block` scans `{` without skipping quoted strings.
-    assert!(kdl_helpers::kdl_line_opens_block("layout \"{\"", "layout"));
+    // `kdl_line_opens_block` ignores `{` inside quoted strings.
+    assert!(!kdl_helpers::kdl_line_opens_block("layout \"{\"", "layout"));
+    assert!(kdl_helpers::kdl_line_opens_block("layout \"{\" {", "layout"));
     assert_eq!(kdl_helpers::extract_kdl_number_after::<i32>("left -12;", "left"), Some(-12));
     assert_eq!(kdl_helpers::extract_kdl_number_after::<i32>("left=12", "left"), None);
-    // NOTE: `extract_all_kdl_quoted` emits trailing unclosed quote content.
-    assert_eq!(kdl_helpers::extract_all_kdl_quoted(r#""a" "unclosed"#), vec!["a", "unclosed"]);
+    // `extract_all_kdl_quoted` ignores trailing unclosed quote content.
+    assert_eq!(kdl_helpers::extract_all_kdl_quoted(r#""a" "unclosed"#), vec!["a"]);
     // NOTE: `decode_kdl_escape` silently drops invalid `\u{...}` sequences and consumed chars.
     assert_eq!(
         kdl_helpers::extract_kdl_quoted_after(r#"k "a\u{xyz}z""#, "k").as_deref(),
@@ -499,12 +500,13 @@ fn desktop_kdl_validation_boundaries_and_load_parse_edges() {
     assert!(DesktopSettingsKdl { center_focused_column: "bogus".into(), ..base.clone() }.validate_ranges().is_err());
 
     assert!(DesktopSettingsKdl { preset_column_widths: vec![0.5; 33], ..base.clone() }.validate_ranges().is_err());
-    // NOTE: finite preset_column_widths outside 0.1..=1.0 pass validate_ranges() and are silently omitted by render_kdl().
-    let oob_preset = DesktopSettingsKdl { preset_column_widths: vec![0.05, 0.5, 1.5], ..base.clone() };
-    assert!(oob_preset.validate_ranges().is_ok());
-    let oob_rendered = oob_preset.render_kdl().unwrap();
-    assert!(!oob_rendered.contains("0.05000") && !oob_rendered.contains("1.50000"));
-    assert!(oob_rendered.contains("0.50000"));
+    // Finite preset_column_widths outside 0.1..=1.0 are rejected by validate_ranges().
+    assert!(DesktopSettingsKdl { preset_column_widths: vec![0.05, 0.5], ..base.clone() }.validate_ranges().is_err());
+    assert!(DesktopSettingsKdl { preset_column_widths: vec![0.5, 1.5], ..base.clone() }.validate_ranges().is_err());
+    let edge_presets = DesktopSettingsKdl { preset_column_widths: vec![0.1, 0.5, 1.0], ..base.clone() };
+    assert!(edge_presets.validate_ranges().is_ok());
+    let edge_rendered = edge_presets.render_kdl().unwrap();
+    assert!(edge_rendered.contains("0.10000") && edge_rendered.contains("0.50000") && edge_rendered.contains("1.00000"));
 
     // Startup command limits & exhaustive Bidi/control rejection.
     assert!(DesktopSettingsKdl { startup_commands: vec![vec!["a".into()]; 65], ..base.clone() }.validate_ranges().is_err());

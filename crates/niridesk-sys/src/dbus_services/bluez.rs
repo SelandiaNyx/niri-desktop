@@ -22,7 +22,7 @@ const MAX_BT_PATH_BYTES: usize = 256;
 
 #[inline]
 pub(super) fn is_valid_bluez_path(path: &str) -> bool {
-    path.starts_with("/org/bluez/")
+    path.strip_prefix("/org/bluez/").is_some_and(|rest| !rest.is_empty())
         && path.len() <= MAX_BT_PATH_BYTES
         && !path
             .chars()

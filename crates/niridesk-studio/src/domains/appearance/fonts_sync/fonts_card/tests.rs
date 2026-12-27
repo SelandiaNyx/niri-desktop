@@ -432,3 +432,75 @@ fn fonts_card_static_copy_and_fallbacks_pass_single_language_purity() {
         assert_clean_single_language(loc, &format_icon_badge_text("", loc));
     }
 }
+
+#[test]
+fn sanitize_handles_combining_marks_zwj_and_leading_trailing_noise() {
+    // Combining acute accent is preserved (visible graphic mark), while ZWJ (U+200D) is stripped.
+    assert_eq!(sanitize_display_text("Cafe\u{0301}", 32), "Cafe\u{0301}");
+    assert_eq!(
+        sanitize_display_text("👩\u{200D}💻", 32),
+        "👩💻"
+    );
+    // Leading/trailing mixed Unicode whitespace + Bidi around a single scalar.
+    assert_eq!(
+        sanitize_display_text("\u{3000}\u{202E}\u{00A0}A\u{2069}\u{FEFF}\t", 1),
+        "A"
+    );
+    // Ellipsis already present in input does not break truncation cap.
+    let repeated_ellipsis = "…".repeat(MAX_DISPLAY_TEXT_CHARS + 10);
+    let cut = sanitize_display_text(&repeated_ellipsis, MAX_DISPLAY_TEXT_CHARS);
+    assert_eq!(cut.chars().count(), MAX_DISPLAY_TEXT_CHARS);
+    assert!(cut.ends_with('…'));
+}
+
+#[test]
+fn clamp_f64_handles_subnormal_negative_nan_and_half_ties() {
+    let subnormal = f64::from_bits(1);
+    let neg_nan = -f64::NAN;
+
+    assert_eq!(clamp_font_size_f64(subnormal, 12), FONT_SIZE_MIN_PT);
+    assert_eq!(clamp_font_size_f64(neg_nan, 12), 12);
+    assert_eq!(clamp_font_size_f64(neg_nan, 0), FONT_SIZE_MIN_PT);
+    assert_eq!(clamp_font_size_f64(neg_nan, 999), FONT_SIZE_MAX_PT);
+    assert_eq!(clamp_font_size_f64(5.49, 12), FONT_SIZE_MIN_PT);
+    assert_eq!(clamp_font_size_f64(5.5, 12), FONT_SIZE_MIN_PT);
+    assert_eq!(clamp_font_size_f64(48.49, 12), FONT_SIZE_MAX_PT);
+    assert_eq!(clamp_font_size_f64(48.5, 12), FONT_SIZE_MAX_PT);
+
+    assert_eq!(clamp_cursor_size_f64(subnormal, 24), CURSOR_SIZE_MIN_PX);
+    assert_eq!(clamp_cursor_size_f64(neg_nan, 24), 24);
+    assert_eq!(clamp_cursor_size_f64(neg_nan, 1), CURSOR_SIZE_MIN_PX);
+    assert_eq!(clamp_cursor_size_f64(neg_nan, 512), CURSOR_SIZE_MAX_PX);
+    assert_eq!(clamp_cursor_size_f64(15.49, 24), CURSOR_SIZE_MIN_PX);
+    assert_eq!(clamp_cursor_size_f64(15.5, 24), CURSOR_SIZE_MIN_PX);
+    assert_eq!(clamp_cursor_size_f64(96.49, 24), CURSOR_SIZE_MAX_PX);
+    assert_eq!(clamp_cursor_size_f64(96.5, 24), CURSOR_SIZE_MAX_PX);
+}
+
+#[test]
+fn badge_and_meta_formatters_strip_ansi_esc_and_preserve_cjk_names() {
+    assert_eq!(
+        format_font_badge_text("\x1b[31m思源黑体\x1b[0m", 11, UiLocale::ZhCn),
+        "[31m思源黑体[0m 11"
+    );
+    assert_eq!(
+        format_icon_badge_text("\x1b[1mPapirus\u{202E}\x07", UiLocale::EnUs),
+        "[1mPapirus"
+    );
+    assert_eq!(
+        format_icon_meta_text(Some("\x00\x1b\u{2066}\u{2069}"), "icons/霞鹜文楷"),
+        "icons/霞鹜文楷"
+    );
+    assert_eq!(
+        format_cursor_badge_text("Bibata\u{200B}\x1b[0m", 32),
+        "Bibata[0m · 32px"
+    );
+    for out in [
+        format_font_badge_text("\x1b[31m思源黑体\x1b[0m", 11, UiLocale::ZhCn),
+        format_icon_badge_text("\x1b[1mPapirus\u{202E}\x07", UiLocale::EnUs),
+        format_icon_meta_text(Some("\x00\x1b\u{2066}\u{2069}"), "icons/霞鹜文楷"),
+        format_cursor_badge_text("Bibata\u{200B}\x1b[0m", 32),
+    ] {
+        assert_no_control_or_bidi(&out);
+    }
+}

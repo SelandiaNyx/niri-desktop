@@ -138,14 +138,14 @@ pub struct GroupOpSummary {
 /// Returns `None` for generic session/root slices, traversal segments (`.` / `..`), relative
 /// paths, oversized strings, or control/Bidi characters so unrelated or hostile paths never merge.
 pub fn extract_cgroup_grouping_unit(cgroup_path: &str) -> Option<CgroupGroupUnit> {
-    let raw_trimmed = cgroup_path.trim();
-    if raw_trimmed.is_empty()
-        || raw_trimmed.len() > 4096
-        || !raw_trimmed.starts_with('/')
-        || raw_trimmed
-            .chars()
-            .any(|c| c.is_control() || crate::process_ctrl::is_bidi_format_char(c))
+    if cgroup_path
+        .chars()
+        .any(|c| c.is_control() || crate::process_ctrl::is_bidi_format_char(c))
     {
+        return None;
+    }
+    let raw_trimmed = cgroup_path.trim();
+    if raw_trimmed.is_empty() || raw_trimmed.len() > 4096 || !raw_trimmed.starts_with('/') {
         return None;
     }
     let trimmed = raw_trimmed.trim_matches('/');
@@ -195,7 +195,10 @@ pub fn extract_cgroup_grouping_unit(cgroup_path: &str) -> Option<CgroupGroupUnit
         return None;
     }
 
-    if leaf.ends_with(".scope") {
+    if let Some(stem) = leaf.strip_suffix(".scope") {
+        if stem.is_empty() || leaf.chars().any(char::is_whitespace) {
+            return None;
+        }
         let lower = leaf.to_ascii_lowercase();
         let is_distinct_game_scope =
             lower.starts_with("app-steam-app") || lower.contains("paradox\\x2dlauncher");
@@ -207,7 +210,10 @@ pub fn extract_cgroup_grouping_unit(cgroup_path: &str) -> Option<CgroupGroupUnit
         });
     }
 
-    if leaf.ends_with(".service") {
+    if let Some(stem) = leaf.strip_suffix(".service") {
+        if stem.is_empty() || leaf.chars().any(char::is_whitespace) {
+            return None;
+        }
         return Some(CgroupGroupUnit::Service {
             unit: leaf.to_string(),
         });

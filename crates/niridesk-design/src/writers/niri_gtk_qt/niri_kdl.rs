@@ -43,6 +43,11 @@ pub fn render_niri_kdl_with_rail_style(theme: &ResolvedTheme, flush_unified_spin
 
     let blur_bool = if e.niri_blur_enabled { "true" } else { "false" };
     let xray_bool = if e.niri_xray { "true" } else { "false" };
+    let noise = if e.niri_noise.is_finite() {
+        e.niri_noise.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     // Calibrate backdrop saturation per luminance polarity and eye-care filter so Light / NightWarm
     // glass surfaces stay refined without garish neon wallpaper bleed.
     let blur_sat: f32 = match (theme.mode.is_dark(), theme.eye_care) {
@@ -100,7 +105,7 @@ layer-rule {{
             rail_r = g.rail_radius_px,
             island_r = g.island_radius_px,
             card_r = g.card_radius_px,
-            noise = e.niri_noise,
+            noise = noise,
         )
     } else {
         format!(
@@ -124,7 +129,7 @@ layer-rule {{
 }}"#,
             island_r = g.island_radius_px,
             card_r = g.card_radius_px,
-            noise = e.niri_noise,
+            noise = noise,
         )
     };
 
@@ -276,6 +281,6 @@ layer-rule {{
         blur_bool = blur_bool,
         xray_bool = xray_bool,
         blur_sat = blur_sat,
-        noise = e.niri_noise,
+        noise = noise,
     )
 }

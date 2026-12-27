@@ -437,3 +437,94 @@ fn tooltip_surface_builds_two_line_semantic_widgets_with_200ms_delay() {
         surface.hide_immediately();
     });
 }
+
+#[test]
+fn tooltip_margins_bottom_right_and_oversized_pill_clamp_safely() {
+    let (bot_cross, bot_left) =
+        compute_tooltip_margins(DockEdge::Bottom, 8, 1058, 1920, 1080, 200, 48);
+    assert_eq!(bot_cross, TOOLTIP_RAIL_GAP_PX);
+    assert_eq!(bot_left, TOOLTIP_EDGE_CLAMP_PX);
+
+    let (_, bot_right) =
+        compute_tooltip_margins(DockEdge::Bottom, 1915, 1058, 1920, 1080, 200, 48);
+    assert_eq!(bot_right, 1920 - 200 - TOOLTIP_EDGE_CLAMP_PX);
+
+    let (right_cross, right_top) =
+        compute_tooltip_margins(DockEdge::Right, 1896, 10, 1920, 1080, 200, 48);
+    assert_eq!(right_cross, TOOLTIP_RAIL_GAP_PX);
+    assert_eq!(right_top, TOOLTIP_EDGE_CLAMP_PX);
+
+    let (_, right_bot) =
+        compute_tooltip_margins(DockEdge::Right, 1896, 1070, 1920, 1080, 200, 48);
+    assert_eq!(right_bot, 1080 - 48 - TOOLTIP_EDGE_CLAMP_PX);
+
+    // Oversized tooltip pill larger than monitor must clamp to edge gap without underflow.
+    let (ov_cross, ov_main) =
+        compute_tooltip_margins(DockEdge::Top, 100, 20, 320, 240, 500, 300);
+    assert_eq!(ov_cross, TOOLTIP_RAIL_GAP_PX);
+    assert_eq!(ov_main, TOOLTIP_EDGE_CLAMP_PX);
+}
+
+#[test]
+fn resolve_stage_rail_tooltip_handles_unknown_malformed_and_bidi_keys() {
+    let store = StateStore::open_in_memory().unwrap();
+    let mut model = ShellModel::new(true, store, UserDesktopState::default());
+    model.snapshot.locale = UiLocale::EnUs;
+
+    for key in [
+        "",
+        "nonexistent-widget",
+        "ws:",
+        "ws:abc",
+        "tray:",
+        "tray::1.999/missing",
+        "app:missing-id",
+        "ai\u{202e}",
+        "ws:1\n2",
+    ] {
+        assert!(
+            resolve_stage_rail_tooltip_rich(&model, key).is_none(),
+            "unexpected tooltip for {key:?}"
+        );
+        assert!(resolve_stage_rail_tooltip(&model, key).is_none());
+    }
+}
+
+#[test]
+fn running_app_and_tray_identity_handle_missing_fields_and_unicode() {
+    use niridesk_sys::NiriWindowLayout;
+
+    let win = NiriWindow {
+        id: 42,
+        title: None,
+        app_id: None,
+        pid: None,
+        workspace_id: None,
+        is_focused: false,
+        is_floating: false,
+        is_urgent: false,
+        layout: NiriWindowLayout::default(),
+        focus_timestamp: None,
+    };
+    let copy = resolve_running_app_identity(&win, 0, None, &[], UiLocale::EnUs);
+    assert!(!copy.primary.is_empty());
+
+    let unicode_tray = make_tray(
+        ":1.90/StatusNotifierItem",
+        "custom_status_icon_x",
+        "  日本語アプリ  ",
+        "Title",
+        "Title",
+        Some(900),
+        Some("unicode-app"),
+    );
+    let tray_copy = resolve_tray_item_identity(&unicode_tray, &[], UiLocale::ZhCn);
+    assert!(!tray_copy.primary.is_empty());
+
+    let formatted = format_gtk4_fallback_tooltip(&RailTooltipCopy::new(
+        "App \u{200b}名",
+        Some(String::new()),
+        Some(String::new()),
+    ));
+    assert!(formatted.contains("App"));
+}

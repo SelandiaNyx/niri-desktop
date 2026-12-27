@@ -436,3 +436,87 @@ async fn mock_unix_socket_rejects_http_error_oversize_and_zero_job_id() {
 
     server.await.expect("mock hardening server");
 }
+
+#[test]
+fn validate_cups_printer_name_rejects_unicode_bidi_and_control_chars() {
+    for bad in [
+        "printer\u{202E}1",
+        "printer\u{200B}1",
+        "printer\t1",
+        "printer\n1",
+        "printer\r1",
+        "printer\x001",
+        "打印机",
+        "a/b",
+        "a\\b",
+        "a:b",
+        "a#b",
+        "a?b",
+        "a@b",
+    ] {
+        assert!(
+            validate_cups_printer_name(bad).is_err(),
+            "expected invalid printer name for {bad:?}"
+        );
+    }
+    // NOTE: prod `validate_cups_printer_name` currently allows leading '.' (e.g. ".hidden").
+    assert!(validate_cups_printer_name(".hidden").is_ok());
+    assert_eq!(validate_cups_printer_name("a").unwrap(), "a");
+    assert_eq!(validate_cups_printer_name("0_9.a-Z").unwrap(), "0_9.a-Z");
+}
+
+#[test]
+fn extract_printers_and_jobs_cover_state_marker_and_unicode_edges() {
+    let mut raw = start_ipp_response(0, 11);
+    raw.push(TAG_PRINTER_ATTRS);
+    push_attr(&mut raw, 0x42, "printer-name", b"StoppedP");
+    push_attr(&mut raw, 0x23, "printer-state", &5_u32.to_be_bytes());
+    push_attr(&mut raw, 0x21, "marker-levels", &0_u32.to_be_bytes());
+    push_attr(
+        &mut raw,
+        0x41,
+        "printer-info",
+        "办公室 \u{202E}激光\x07\u{200B}".as_bytes(),
+    );
+
+    raw.push(TAG_PRINTER_ATTRS);
+    push_attr(&mut raw, 0x42, "printer-name", b"FullP");
+    push_attr(&mut raw, 0x23, "printer-state", &99_u32.to_be_bytes());
+    push_attr(&mut raw, 0x21, "marker-levels", &100_u32.to_be_bytes());
+
+    raw.push(TAG_JOB_ATTRS);
+    push_attr(&mut raw, 0x21, "job-id", &77_u32.to_be_bytes());
+    push_attr(&mut raw, 0x45, "job-printer-uri", b"ipp://localhost/FullP");
+    push_attr(&mut raw, 0x42, "job-name", "报告\u{2066}.pdf\u{2069}".as_bytes());
+    push_attr(&mut raw, 0x23, "job-state", &4_u32.to_be_bytes());
+    raw.push(0x03);
+
+    let resp = parse_ipp_response(&raw).expect("valid edge-case response");
+    let printers = extract_printers(&resp, "");
+    assert_eq!(printers.len(), 2);
+
+    let stopped = printers.iter().find(|p| p.name == "StoppedP").unwrap();
+    assert_eq!(stopped.state, PrinterState::Stopped);
+    assert_eq!(stopped.marker_level_pct, Some(0));
+    assert_eq!(stopped.info, "办公室 激光");
+
+    let full = printers.iter().find(|p| p.name == "FullP").unwrap();
+    assert_eq!(full.marker_level_pct, Some(100));
+
+    let jobs = extract_jobs(&resp);
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].id, 77);
+    assert_eq!(jobs[0].title, "报告.pdf");
+    assert_eq!(jobs[0].state, "held");
+}
+
+#[test]
+fn parse_ipp_response_rejects_empty_and_unterminated_frames() {
+    assert!(parse_ipp_response(&[]).is_err());
+    assert!(parse_ipp_response(&[2, 0, 0, 0, 0, 0, 0]).is_err());
+    assert!(parse_ipp_response(&[2, 0, 0, 0, 0, 0, 0, 1]).is_err());
+    // NOTE: prod `parse_ipp_response` currently accepts a group tag without a trailing 0x03 end tag.
+    assert!(parse_ipp_response(&[2, 0, 0, 0, 0, 0, 0, 1, TAG_PRINTER_ATTRS]).is_ok());
+    let empty_ok = parse_ipp_response(&[2, 0, 0, 0, 0, 0, 0, 1, 0x03]).expect("minimal valid");
+    assert!(empty_ok.groups.is_empty());
+}

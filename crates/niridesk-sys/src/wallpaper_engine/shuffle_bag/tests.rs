@@ -605,3 +605,26 @@ fn multi_output_helpers_edge_cases_and_mode_mapping() {
         Some(WallpaperFitMode::Cover)
     );
 }
+
+#[test]
+fn assign_distinct_shuffle_per_output_matches_padded_canonical_keys() {
+    let mut padded_a = mk_item(10, WallpaperKind::Image);
+    padded_a.canonical_key = "  /wp/padded-a.png \u{3000}".into();
+    let mut padded_b = mk_item(11, WallpaperKind::Video);
+    padded_b.canonical_key = "\t/wp/padded-b.mp4 ".into();
+    let mut dup_a = mk_item(12, WallpaperKind::Video);
+    dup_a.canonical_key = "/wp/padded-a.png".into();
+
+    let mut state = WallpaperStateFile::default();
+    let outputs = vec!["DP-1".to_string(), "HDMI-A-1".to_string()];
+    let assigned = assign_distinct_shuffle_per_output(&mut state, &outputs, &[padded_a, padded_b, dup_a], 99);
+    assert_eq!(assigned.len(), 2, "trimmed keys must match deck output");
+    let picked: HashSet<&str> = assigned.iter().map(|(_, k)| k.as_str()).collect();
+    assert_eq!(picked, HashSet::from(["/wp/padded-a.png", "/wp/padded-b.mp4"]));
+    for (out, key) in &assigned {
+        let sel = state.output_override(out).and_then(|o| o.selection.as_ref()).expect("selection");
+        assert_eq!(sel.path.trim(), key.as_str());
+    }
+    let a_out = assigned.iter().find(|(_, k)| k == "/wp/padded-a.png").map(|(o, _)| o.as_str()).expect("padded-a");
+    assert_eq!(state.output_override(a_out).and_then(|o| o.selection.as_ref()).map(|s| s.mode.as_str()), Some("preview"));
+}

@@ -413,6 +413,8 @@ fn isolated_runner_rejects_invalid_and_unsafe_binary_paths() {
         .expect("create broken symlink");
 
     let traversal = temp.path().join("..").join("bin").join("sh");
+    let dot_seg = temp.path().join(".").join("sh");
+    let dot_end = temp.path().join(".");
     let ctrl_path = PathBuf::from(format!("{}/bad\nbin", temp.path().display()));
     let nul_path = PathBuf::from(format!("{}/bad\0bin", temp.path().display()));
 
@@ -420,6 +422,8 @@ fn isolated_runner_rejects_invalid_and_unsafe_binary_paths() {
         PathBuf::new(),
         PathBuf::from("sh"),
         traversal,
+        dot_seg,
+        dot_end,
         ctrl_path,
         nul_path,
         temp.path().to_path_buf(),

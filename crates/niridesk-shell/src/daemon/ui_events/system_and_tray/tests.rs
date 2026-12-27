@@ -442,3 +442,68 @@ fn archetype_preset_cycle_advances_across_all_three_corner_profiles() {
         .map(|p| p.corner_profile);
     assert_eq!(p3, Some(start));
 }
+
+#[test]
+fn wifi_needs_auth_label_preserves_combining_marks_and_non_cjk_scripts() {
+    let combining = "Cafe\u{0301}-5G";
+    assert_eq!(
+        wifi_needs_auth_label(UiLocale::ZhCn, combining),
+        "连接 Cafe\u{0301}-5G 需要密码，请在 Studio 网络页输入"
+    );
+    let en = wifi_needs_auth_label(UiLocale::EnUs, combining);
+    assert_eq!(en, "Cafe\u{0301}-5G requires a password — open Studio Network");
+    assert!(!contains_cjk(&en));
+
+    let cyrillic = "Домашняя\u{202E}-WiFi\x07";
+    assert_eq!(
+        wifi_needs_auth_label(UiLocale::EnUs, cyrillic),
+        "Домашняя-WiFi requires a password — open Studio Network"
+    );
+    assert!(!contains_cjk(&wifi_needs_auth_label(UiLocale::EnUs, cyrillic)));
+}
+
+#[test]
+fn resolve_polkit_cancel_cookie_handles_long_tokens_and_mixed_noise_fallbacks() {
+    let long_cookie = format!("2-{}:{}", "a".repeat(256), "b".repeat(256));
+    assert_eq!(
+        resolve_polkit_cancel_cookie(long_cookie.clone(), Some("act-short".to_string())),
+        long_cookie
+    );
+    assert_eq!(
+        resolve_polkit_cancel_cookie(
+            "\t\u{200B}\u{202E}\x07\x1b\u{00A0}\u{3000}".to_string(),
+            Some("\u{FEFF}  \u{2066}act/1:2_3-4\u{2069}\x00  ".to_string())
+        ),
+        "act/1:2_3-4"
+    );
+    assert_eq!(
+        resolve_polkit_cancel_cookie(
+            "\u{200B}\u{202E}".to_string(),
+            Some("\u{2066}\x07\u{00A0}".to_string())
+        ),
+        ""
+    );
+}
+
+#[test]
+fn studio_app_id_and_perf_mode_slug_reject_combining_and_interior_bidi_noise() {
+    for rejected_id in [
+        "org.niridesk.Studio\u{0301}",
+        "org.niridesk.\u{0301}Studio",
+        "org.niridesk.S\u{202E}tudio",
+        "org.niridesk.S\x07tudio",
+    ] {
+        assert!(!is_studio_app_id(Some(rejected_id)), "id={rejected_id:?}");
+    }
+
+    for rejected_slug in [
+        "eco\u{0301}",
+        "e\u{200B}co",
+        "bal\x07anced",
+        "perf\u{202E}ormance",
+        "gam\u{00A0}ing",
+        "ｅｃｏ",
+    ] {
+        assert_eq!(PerfMode::from_slug(rejected_slug), None, "slug={rejected_slug:?}");
+    }
+}

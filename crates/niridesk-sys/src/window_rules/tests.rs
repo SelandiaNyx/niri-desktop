@@ -492,3 +492,67 @@ fn notify_args_and_history_boundary_cases() {
     assert_eq!(rows[0].app_name, "App2");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn marker_scan_and_parser_ignore_nested_block_comments_and_multiline_strings() {
+    let real_rule = CustomWindowRule {
+        id: "real-rule".into(),
+        name: "Real Rule".into(),
+        app_id_regex: "^real$".into(),
+        title_regex: None,
+        open_floating: true,
+        open_maximized: false,
+        open_fullscreen: false,
+        opacity: None,
+        block_out_from_screencast: false,
+        default_column_width_proportion: None,
+        open_on_workspace: None,
+        enabled: true,
+    };
+    let decoy_json = serde_json::to_string(&CustomWindowRule {
+        id: "decoy".into(),
+        name: "Decoy".into(),
+        app_id_regex: "^decoy$".into(),
+        ..real_rule.clone()
+    })
+    .unwrap();
+    let real_block = super::kdl_codec::render_custom_window_rules_block(std::slice::from_ref(&real_rule)).unwrap();
+    let doc = format!(
+        "/* outer /* inner\n\
+         {CUSTOM_WINDOW_RULES_BEGIN_MARKER}\n\
+         */ still outer\n\
+         {CUSTOM_WINDOW_RULES_END_MARKER}\n\
+         */\n\
+         note \"\n\
+         {CUSTOM_WINDOW_RULES_BEGIN_MARKER}\n\
+         \"\n\
+         raw-note r#\"\n\
+         {CUSTOM_WINDOW_RULES_END_MARKER}\n\
+         \"#\n\
+         // /* unclosed in line comment must not poison state\n\
+         {real_block}"
+    );
+    let parsed = parse_custom_window_rules_from_kdl(&doc);
+    assert_eq!(parsed, vec![real_rule.clone()]);
+
+    // Decoy markers/metadata inside block comments and raw strings within the managed block are ignored.
+    let inner_decoys = format!(
+        "{CUSTOM_WINDOW_RULES_BEGIN_MARKER}\n\
+         /* nested /* comment\n\
+         // @niridesk-window-rule {decoy_json}\n\
+         window-rule {{ match app-id=\"^decoy-c$\"; }}\n\
+         */ */\n\
+         raw-note r#\"\n\
+         {CUSTOM_WINDOW_RULES_END_MARKER}\n\
+         // @niridesk-window-rule {decoy_json}\n\
+         \"#\n\
+         window-rule {{\n\
+             match app-id=\"^kept$\"\n\
+         }}\n\
+         {CUSTOM_WINDOW_RULES_END_MARKER}\n"
+    );
+    let parsed_inner = parse_custom_window_rules_from_kdl(&inner_decoys);
+    assert_eq!(parsed_inner.len(), 1);
+    assert_eq!(parsed_inner[0].app_id_regex, "^kept$");
+    assert_eq!(upsert_custom_window_rules_in_kdl(&doc, &[real_rule]).unwrap().matches(CUSTOM_WINDOW_RULES_BEGIN_MARKER).count(), 3);
+}

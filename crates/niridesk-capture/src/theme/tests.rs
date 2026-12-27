@@ -165,6 +165,10 @@ fn state_dir_and_bounded_loader_reject_relative_paths_symlinks_and_oversized_jso
         state_dir_from_env(Some(OsStr::new("/tmp/../etc")), Some(OsStr::new("rel")), Some(Path::new("/var/u"))),
         Some(PathBuf::from("/var/u/.local/state/niridesk"))
     );
+    assert_eq!(
+        state_dir_from_env(Some(OsStr::new("/tmp/./state")), Some(OsStr::new("/tmp/.")), None),
+        None
+    );
     assert_eq!(state_dir_from_env(Some(nul_path), Some(OsStr::new("")), None), None);
     assert_eq!(
         state_dir_from_env(Some(OsStr::new("/run/user/1000/state")), None, None),

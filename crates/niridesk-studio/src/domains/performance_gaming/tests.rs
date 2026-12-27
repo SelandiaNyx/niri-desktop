@@ -410,3 +410,138 @@ fn polkit_err_ellipsis_is_not_clipped_by_caller() {
     assert!(formatted_zh.chars().count() > 200);
     assert!(formatted_zh.ends_with('…'));
 }
+
+#[test]
+fn format_perf_hero_desc_handles_exact_96_bound_space_trim_and_emoji_gpu_names() {
+    // None and empty string produce identical fallback descriptions in both locales.
+    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+        assert_eq!(format_perf_hero_desc(None, loc), format_perf_hero_desc(Some(""), loc));
+    }
+
+    // Exact 96-char GPU model fits without ellipsis, even with outer whitespace.
+    let exact_96 = "R".repeat(96);
+    let padded_exact = format!("  {exact_96}  ");
+    let desc_exact = format_perf_hero_desc(Some(&padded_exact), UiLocale::EnUs);
+    assert!(desc_exact.contains(&exact_96));
+    assert!(!desc_exact.contains('…'));
+
+    // 97-char GPU model truncates cleanly to 95 chars + '…'.
+    let over_97 = "R".repeat(97);
+    let desc_over = format_perf_hero_desc(Some(&over_97), UiLocale::EnUs);
+    assert!(desc_over.contains(&format!("{}…", "R".repeat(95))));
+    assert!(!desc_over.contains(&"R".repeat(96)));
+
+    // Truncation landing after whitespace trims the trailing space before '…'.
+    let spaced_over = format!("{} tail", "A".repeat(94));
+    let desc_spaced = format_perf_hero_desc(Some(&spaced_over), UiLocale::EnUs);
+    assert!(desc_spaced.contains(&format!("{}…", "A".repeat(94))));
+    assert!(!desc_spaced.contains(" …"));
+
+    // Emoji-bearing model name stays clean without leaking controls or Bidi chars.
+    let emoji_gpu = "GPU ⚡ Pro\u{202E}\x07";
+    let desc_emoji = format_perf_hero_desc(Some(emoji_gpu), UiLocale::EnUs);
+    assert!(desc_emoji.contains("GPU ⚡ Pro"));
+    assert!(
+        !desc_emoji
+            .chars()
+            .any(|c| c.is_control() || ALL_17_BIDI_CHARS.contains(&c))
+    );
+}
+
+#[test]
+fn format_polkit_err_handles_exact_200_bound_unicode_ws_and_cjk_details() {
+    // `SystemOpsError::Validation` formats with `"validation error: "` (18 chars),
+    // so 182 payload chars fit at exactly 200 scalars with no ellipsis.
+    let prefix_len = "validation error: ".chars().count();
+    let exact_payload = "v".repeat(200 - prefix_len);
+    let exact_err = SystemOpsError::Validation(exact_payload.clone());
+    let en_exact = format_polkit_err(
+        &exact_err,
+        "已取消",
+        "Cancelled",
+        "失败",
+        "Failed",
+        UiLocale::EnUs,
+    );
+    assert_eq!(en_exact, format!("Failed: validation error: {exact_payload}"));
+    assert!(!en_exact.ends_with('…'));
+
+    // 183 payload chars trigger truncation at 199 chars + '…'.
+    let over_err = SystemOpsError::Validation("v".repeat(201 - prefix_len));
+    let en_over = format_polkit_err(
+        &over_err,
+        "已取消",
+        "Cancelled",
+        "失败",
+        "Failed",
+        UiLocale::EnUs,
+    );
+    let over_detail = en_over.strip_prefix("Failed: ").unwrap_or("");
+    assert_eq!(over_detail.chars().count(), 200);
+    assert!(over_detail.ends_with('…'));
+
+    // All exotic Unicode whitespace scalars collapse cleanly to a single ASCII space.
+    let ws_err = SystemOpsError::CommandFailed(
+        "segA\u{000B}\u{000C}\u{0085}\u{00A0}\u{2003}\u{3000}segB".into(),
+    );
+    let zh_ws = format_polkit_err(
+        &ws_err,
+        "已取消",
+        "Cancelled",
+        "执行失败",
+        "Exec failed",
+        UiLocale::ZhCn,
+    );
+    assert_eq!(zh_ws, "执行失败：command failed: segA segB");
+
+    // Multi-byte CJK + Bidi error detail stays intact and clean when within budget.
+    let cjk_err = SystemOpsError::CommandFailed("权限\u{202E}不足\x07".into());
+    let zh_cjk = format_polkit_err(
+        &cjk_err,
+        "已取消",
+        "Cancelled",
+        "操作失败",
+        "Op failed",
+        UiLocale::ZhCn,
+    );
+    assert_eq!(zh_cjk, "操作失败：command failed: 权限不足");
+}
+
+#[test]
+fn perf_modes_and_power_timers_errors_cover_exact_200_bound_and_cjk_truncation() {
+    let exact_200 = "p".repeat(200);
+    let zh_exact = format_perf_apply_err(&exact_200, UiLocale::ZhCn);
+    assert_eq!(zh_exact, format!("应用性能模式失败（已回滚）：{exact_200}"));
+    assert!(!zh_exact.ends_with('…'));
+
+    let spaced_over = format!("{} tail", "p".repeat(198));
+    let en_spaced = format_perf_apply_err(&spaced_over, UiLocale::EnUs);
+    assert!(en_spaced.ends_with(&format!("{}…", "p".repeat(198))));
+    assert!(!en_spaced.ends_with(" …"));
+
+    // Power timer error helper preserves exact 200-char tooltip and mirrors it in toast.
+    let (tip_exact, toast_exact) = format_power_timer_err(
+        &exact_200,
+        "保存空闲电源策略失败",
+        "Failed saving idle power policy",
+        UiLocale::EnUs,
+    );
+    assert_eq!(tip_exact, exact_200);
+    assert!(!tip_exact.ends_with('…'));
+    assert_eq!(
+        toast_exact,
+        format!("Failed saving idle power policy: {exact_200}")
+    );
+
+    // Multi-byte CJK truncation at 200 chars never splits UTF-8.
+    let cjk_long = "错".repeat(220);
+    let (tip_cjk, toast_cjk) = format_power_timer_err(
+        &cjk_long,
+        "保存空闲电源策略失败",
+        "Failed saving idle power policy",
+        UiLocale::ZhCn,
+    );
+    assert_eq!(tip_cjk.chars().count(), 200);
+    assert!(tip_cjk.ends_with('…'));
+    assert_eq!(toast_cjk, format!("保存空闲电源策略失败：{tip_cjk}"));
+}

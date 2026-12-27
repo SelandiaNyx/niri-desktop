@@ -10,7 +10,7 @@
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
-use crate::domains::sanitize::is_bidi_or_invisible_format;
+use crate::domains::sanitize::sanitize_single_line;
 use crate::i18n_helpers::format_bytes_compact;
 
 /// Maximum displayed character count (including trailing `'…'`) for backend error strings.
@@ -19,51 +19,12 @@ pub(super) const IMPORT_ERROR_MAX_CHARS: usize = 240;
 /// Sanitize untrusted backend errors (which may embed arbitrary filenames via `Path::display()`)
 /// before inserting them into single-line GTK status labels or toast notifications.
 ///
-/// - Collapses `\r`, `\n`, `\t`, and non-control Unicode whitespace BEFORE checking
-///   `c.is_control()` so adjacent words never glue together.
-/// - Strips the canonical 17 Unicode Bidi/zero-width/BOM format chars via
-///   [`is_bidi_or_invisible_format`] and C0/C1 control characters.
-/// - Trims leading/trailing spaces and truncates to `max_chars` scalar values ending with `'…'`,
-///   trimming any trailing space immediately before `'…'`.
+/// Delegates to [`sanitize_single_line`] so all Unicode whitespace (including `\r`, `\n`, `\t`,
+/// VT `\u{000B}`, FF `\u{000C}`, and NEL `\u{0085}`) collapses to `' '` before `is_control()`,
+/// the canonical 17 Bidi/zero-width/BOM format chars and C0/C1 controls are stripped, and output
+/// is scalar-bounded to `max_chars` with `'…'`.
 pub(super) fn sanitize_import_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-
-    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    // Start true so leading whitespace is suppressed without a separate trim_start pass.
-    let mut prev_space = true;
-
-    for c in raw.chars() {
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
-            if !prev_space {
-                cleaned.push(' ');
-                prev_space = true;
-            }
-            continue;
-        }
-        if is_bidi_or_invisible_format(c) || c.is_control() {
-            continue;
-        }
-        cleaned.push(c);
-        prev_space = false;
-    }
-
-    while cleaned.ends_with(' ') {
-        cleaned.pop();
-    }
-
-    if cleaned.chars().count() <= max_chars {
-        return cleaned;
-    }
-
-    let keep = max_chars.saturating_sub(1);
-    let mut truncated: String = cleaned.chars().take(keep).collect();
-    while truncated.ends_with(' ') {
-        truncated.pop();
-    }
-    truncated.push('…');
-    truncated
+    sanitize_single_line(raw, max_chars)
 }
 
 pub(super) fn format_import_error_message(err: &str, loc: UiLocale) -> String {

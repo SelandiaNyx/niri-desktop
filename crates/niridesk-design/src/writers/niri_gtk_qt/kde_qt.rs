@@ -273,15 +273,18 @@ fn merge_ini_sections(existing: Option<&str>, managed_ini: &str) -> String {
         return managed_ini.to_string();
     };
     let mut managed_order: Vec<String> = Vec::new();
+    let mut managed_headers: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     let mut managed_map: std::collections::BTreeMap<String, Vec<(String, String)>> =
         std::collections::BTreeMap::new();
     let mut cur_sec = String::new();
     for line in managed_ini.lines() {
         let t = line.trim();
         if t.starts_with('[') && t.ends_with(']') {
-            cur_sec = t.to_string();
+            cur_sec = t.to_ascii_lowercase();
             if !managed_map.contains_key(&cur_sec) {
                 managed_order.push(cur_sec.clone());
+                managed_headers.insert(cur_sec.clone(), t.to_string());
                 managed_map.insert(cur_sec.clone(), Vec::new());
             }
         } else if !cur_sec.is_empty()
@@ -299,30 +302,33 @@ fn merge_ini_sections(existing: Option<&str>, managed_ini: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut seen_sections: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut active_sec: Option<String> = None;
-    let mut emitted_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut emitted_by_sec: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
 
-    let flush_section_missing = |sec: &str,
-                                 emitted: &mut std::collections::BTreeSet<String>,
-                                 out: &mut Vec<String>| {
-        if let Some(entries) = managed_map.get(sec) {
-            for (k, v) in entries {
-                if emitted.insert(k.clone()) {
-                    out.push(format!("{k}={v}"));
+    let flush_section_missing =
+        |sec: &str,
+         emitted_map: &mut std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+         out: &mut Vec<String>| {
+            if let Some(entries) = managed_map.get(sec) {
+                let emitted = emitted_map.entry(sec.to_string()).or_default();
+                for (k, v) in entries {
+                    if emitted.insert(k.clone()) {
+                        out.push(format!("{k}={v}"));
+                    }
                 }
             }
-        }
-    };
+        };
 
     for line in src.lines() {
         let t = line.trim();
         if t.starts_with('[') && t.ends_with(']') {
             if let Some(prev) = active_sec.take() {
-                flush_section_missing(&prev, &mut emitted_keys, &mut out);
-                emitted_keys.clear();
+                flush_section_missing(&prev, &mut emitted_by_sec, &mut out);
             }
-            if managed_map.contains_key(t) {
-                active_sec = Some(t.to_string());
-                seen_sections.insert(t.to_string());
+            let sec_key = t.to_ascii_lowercase();
+            if managed_map.contains_key(&sec_key) {
+                seen_sections.insert(sec_key.clone());
+                active_sec = Some(sec_key);
             }
             out.push(line.to_string());
             continue;
@@ -338,7 +344,8 @@ fn merge_ini_sections(existing: Option<&str>, managed_ini: &str) -> String {
                 .get(sec)
                 .and_then(|entries| entries.iter().find(|(mk, _)| mk == key))
             {
-                if emitted_keys.insert(key.to_string()) {
+                let emitted = emitted_by_sec.entry(sec.clone()).or_default();
+                if emitted.insert(key.to_string()) {
                     out.push(format!("{key}={val}"));
                 }
                 continue;
@@ -347,7 +354,7 @@ fn merge_ini_sections(existing: Option<&str>, managed_ini: &str) -> String {
         out.push(line.to_string());
     }
     if let Some(prev) = active_sec.take() {
-        flush_section_missing(&prev, &mut emitted_keys, &mut out);
+        flush_section_missing(&prev, &mut emitted_by_sec, &mut out);
     }
 
     for sec in managed_order {
@@ -357,7 +364,8 @@ fn merge_ini_sections(existing: Option<&str>, managed_ini: &str) -> String {
         if !out.is_empty() && !out.last().is_some_and(String::is_empty) {
             out.push(String::new());
         }
-        out.push(sec.clone());
+        let header = managed_headers.get(&sec).unwrap_or(&sec);
+        out.push(header.clone());
         if let Some(entries) = managed_map.get(&sec) {
             for (k, v) in entries {
                 out.push(format!("{k}={v}"));

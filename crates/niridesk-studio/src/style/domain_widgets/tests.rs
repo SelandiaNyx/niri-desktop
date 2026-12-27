@@ -423,3 +423,68 @@ fn domain_widgets_tabular_numerals_and_archetype_copy_audit_pass() {
     let bad_no_tnum = ".nd-x { color: #112233; }";
     assert!(!check_css_blacklist(bad_no_tnum).is_empty());
 }
+
+#[test]
+fn domain_widgets_append_css_preserves_prefix_and_unique_archetype_classes() {
+    let theme = miku_theme(ColorMode::Dark, CornerProfile::ArchitecturalCrisp, false);
+    let vars = StyleVars::from_theme(&theme);
+
+    let prefix = "/* existing-prefix */\n.sentinel { color: #112233; }\n";
+    let mut with_prefix = String::from(prefix);
+    append_css(&mut with_prefix, &vars);
+    assert!(with_prefix.starts_with(prefix));
+
+    let mut standalone = String::new();
+    append_css(&mut standalone, &vars);
+    assert_eq!(&with_prefix[prefix.len()..], standalone.as_str());
+
+    let classes: Vec<&str> = ALL_PROFILES.iter().map(|&p| archetype_css_class(p)).collect();
+    for (i, a) in classes.iter().enumerate() {
+        assert!(!a.is_empty());
+        assert!(a.is_ascii(), "archetype CSS class must be ASCII: {a:?}");
+        for b in &classes[i + 1..] {
+            assert_ne!(a, b, "duplicate archetype CSS class: {a}");
+        }
+    }
+}
+
+#[test]
+fn domain_widgets_extreme_font_sizes_and_negative_blacklist_tokens() {
+    for base in [0.0_f32, 64.0_f32] {
+        let mut theme = miku_theme(ColorMode::Light, CornerProfile::TechnicalChamfer, true);
+        theme.base_size_px = base;
+        let flat = render_flattened(&theme);
+        assert!(!flat.is_empty(), "empty CSS for base_size_px={base}");
+        assert_eq!(flat.matches('{').count(), flat.matches('}').count());
+        assert!(check_css_blacklist(&flat).is_empty());
+        let Some(badge_px) = extract_px_value(&flat, ".nd-badge {", "font-size:") else {
+            panic!("missing .nd-badge font-size for base_size_px={base}");
+        };
+        assert!(badge_px.is_finite() && badge_px >= 10.5, "got {badge_px}");
+    }
+
+    for sample in [
+        ".nd-a { color: color-mix(in srgb, #000 50%, #fff); font-feature-settings: \"tnum\" 1; }",
+        ":root { --nd-x: #112233; font-feature-settings: \"tnum\" 1; }",
+        "@media (prefers-color-scheme: dark) { .nd-a { color: #000; font-feature-settings: \"tnum\" 1; } }",
+    ] {
+        assert!(
+            !check_css_blacklist(sample).is_empty(),
+            "expected blacklist hit for: {sample}"
+        );
+    }
+}
+
+#[test]
+fn domain_widgets_unicode_and_bidi_font_names_keep_balanced_css() {
+    let mut theme = miku_theme(ColorMode::Dark, CornerProfile::SoftTactile, false);
+    theme.mono_family = "Fira Code \u{200E}Mono".into();
+    theme.cjk_fallback_family = "Noto Sans CJK\u{00A0}SC".into();
+    let flat = render_flattened(&theme);
+    assert!(flat.contains("\"Fira Code \u{200E}Mono\""));
+    assert!(flat.contains("\"Noto Sans CJK\u{00A0}SC\""));
+    assert_eq!(flat.matches('{').count(), flat.matches('}').count());
+    assert_eq!(flat.matches("/*").count(), flat.matches("*/").count());
+    assert!(find_gtk416_css_tokens(&flat).is_empty());
+    assert!(check_css_blacklist(&flat).is_empty());
+}

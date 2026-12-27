@@ -351,7 +351,7 @@ fn pure_normalize_preferred_app_icon_handles_empty_whitespace_bidi_and_cjk() {
     );
     assert_eq!(
         normalize_preferred_app_icon(Some(" \u{202E}icon\u{202C} ")),
-        Some("\u{202E}icon\u{202C}")
+        Some("icon")
     );
 }
 
@@ -391,9 +391,9 @@ fn pure_resolve_safe_icon_name_fallback_order_and_edge_cases() {
     let bidi_hit = resolve_safe_icon_name(
         Some("\u{202E}rtl-icon\u{202C}"),
         "fallback-sym",
-        |name| name == "\u{202E}rtl-icon\u{202C}",
+        |name| name == "rtl-icon",
     );
-    assert_eq!(bidi_hit, "\u{202E}rtl-icon\u{202C}");
+    assert_eq!(bidi_hit, "rtl-icon");
 }
 
 #[test]
@@ -438,12 +438,12 @@ fn pure_resolve_app_icon_theme_name_case_extension_and_probe_order() {
     assert_eq!(no_dup, None);
     assert_eq!(probes, vec!["steam.png", "steam"]);
 
-    // Case-sensitive `strip_suffix`: uppercase `.PNG` falls back via lowercase full name.
+    // ASCII case-insensitive extension stripping: uppercase `.PNG` probes stem and lowercase stem.
     let upper_ext_full =
         resolve_app_icon_theme_name("Foo.PNG", |name| name == "foo.png");
     assert_eq!(upper_ext_full.as_deref(), Some("foo.png"));
     let upper_ext_stem = resolve_app_icon_theme_name("Foo.PNG", |name| name == "foo");
-    assert_eq!(upper_ext_stem, None);
+    assert_eq!(upper_ext_stem.as_deref(), Some("foo"));
 
     // Empty, bare extension, CJK, and Bidi inputs never panic on miss.
     for edge in ["", ".png", "图标.svg", "\u{202E}app\u{202C}.ico"] {
@@ -465,7 +465,7 @@ fn pure_resolve_app_icon_theme_name_case_extension_and_probe_order() {
         upper_probes.push(name.to_string());
         false
     });
-    assert_eq!(upper_probes, vec!["Foo.PNG", "foo.png"]);
+    assert_eq!(upper_probes, vec!["Foo.PNG", "foo.png", "Foo", "foo"]);
 }
 
 #[test]
@@ -540,30 +540,34 @@ fn pure_normalize_preferred_app_icon_unicode_sweep_flags_unstripped_bidi_and_con
         assert_eq!(normalize_preferred_app_icon(Some(&padded)), Some("firefox"));
     }
 
-    // NOTE: prod bug: `icons_text::normalize_preferred_app_icon` only calls `.trim()`, so it does
-    // NOT strip the 17 Unicode Bidi/invisible format chars or the 59 non-whitespace C0/DEL/C1
-    // control chars (including NUL '\0', BEL '\x07', ESC '\x1b', DEL '\x7f').
+    // `icons_text::normalize_preferred_app_icon` strips the 17 Unicode Bidi/invisible format chars
+    // and all 65 C0/DEL/C1 control chars, returning `None` for invisible/control-only inputs and
+    // rejecting internal Bidi/controls.
     for ch in ALL_17_INVISIBLE_CHARS {
         let only = ch.to_string();
         assert_eq!(
             normalize_preferred_app_icon(Some(&only)),
-            Some(only.as_str()),
-            "documenting unstripped Bidi/invisible scalar {ch:?}"
+            None,
+            "expected None for Bidi/invisible scalar {ch:?}"
         );
+        let wrapped = format!("{ch}firefox{ch}");
+        assert_eq!(normalize_preferred_app_icon(Some(&wrapped)), Some("firefox"));
+        let internal = format!("fire{ch}fox");
+        assert_eq!(normalize_preferred_app_icon(Some(&internal)), None);
     }
 
     let mut ctrl_count = 0_usize;
     for ch in c0_del_c1_controls() {
         ctrl_count += 1;
         let only = ch.to_string();
-        if is_ws_control(ch) {
-            assert_eq!(normalize_preferred_app_icon(Some(&only)), None);
-        } else {
-            assert_eq!(
-                normalize_preferred_app_icon(Some(&only)),
-                Some(only.as_str()),
-                "documenting unstripped non-whitespace control {ch:?}"
-            );
+        assert_eq!(
+            normalize_preferred_app_icon(Some(&only)),
+            None,
+            "expected None for control {ch:?}"
+        );
+        if !is_ws_control(ch) {
+            let internal = format!("fire{ch}fox");
+            assert_eq!(normalize_preferred_app_icon(Some(&internal)), None);
         }
     }
     assert_eq!(ctrl_count, 65);
@@ -571,18 +575,15 @@ fn pure_normalize_preferred_app_icon_unicode_sweep_flags_unstripped_bidi_and_con
 
 #[test]
 fn pure_resolve_safe_icon_name_empty_fallback_and_invisible_edges() {
-    // NOTE: prod bug: `icons_text::resolve_safe_icon_name` guards `!p.is_empty()` for `preferred`,
-    // but omits `!fallback.is_empty()` before calling `has_icon(fallback)`. If a predicate accepts
-    // "", it returns "" instead of `FALLBACK_ICON_NAME`.
-    assert_eq!(resolve_safe_icon_name(None, "", |_| true), "");
+    // Empty `fallback` is rejected before calling `has_icon`.
+    assert_eq!(resolve_safe_icon_name(None, "", |_| true), FALLBACK_ICON_NAME);
     assert_eq!(resolve_safe_icon_name(None, "", |_| false), FALLBACK_ICON_NAME);
 
-    // NOTE: prod quirk: `resolve_safe_icon_name` checks `!p.is_empty()` without trimming whitespace
-    // or rejecting Bidi/control-only strings.
-    assert_eq!(resolve_safe_icon_name(Some("   "), "fallback-sym", |_| true), "   ");
+    // `preferred` is normalized (whitespace/Bidi/controls stripped) before calling `has_icon`.
+    assert_eq!(resolve_safe_icon_name(Some("   "), "fallback-sym", |_| true), "fallback-sym");
     assert_eq!(
         resolve_safe_icon_name(Some("\u{202E}"), "fallback-sym", |n| n == "\u{202E}"),
-        "\u{202E}"
+        FALLBACK_ICON_NAME
     );
     assert_eq!(
         resolve_safe_icon_name(Some("\u{202E}"), "fallback-sym", |n| n == "fallback-sym"),

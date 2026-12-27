@@ -7,7 +7,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Component, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -71,7 +71,7 @@ fn resolve_system_bin_in_path(program: &str, path_var: &OsStr) -> Option<PathBuf
             || bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
             || dir.to_str().is_some_and(|s| s.chars().any(char::is_control))
             || !dir.is_absolute()
-            || dir.components().any(|c| matches!(c, Component::ParentDir))
+            || bytes.split(|&b| b == b'/').any(|seg| seg == b"." || seg == b"..")
         {
             return None;
         }
@@ -236,6 +236,8 @@ mod tests {
         assert!(resolve_system_bin_in_path("true\n", safe_path).is_none());
         assert!(resolve_system_bin_in_path("true\0", safe_path).is_none());
         assert!(resolve_system_bin_in_path("true", OsStr::new("/usr/../usr/bin")).is_none());
+        assert!(resolve_system_bin_in_path("true", OsStr::new("/usr/./bin")).is_none());
+        assert!(resolve_system_bin_in_path("true", OsStr::new("/usr/bin/.")).is_none());
         assert!(resolve_system_bin_in_path("true", safe_path).is_some_and(|p| p.is_absolute()));
     }
 

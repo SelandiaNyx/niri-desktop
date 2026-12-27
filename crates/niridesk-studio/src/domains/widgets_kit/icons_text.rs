@@ -16,6 +16,8 @@ use std::path::Path;
 
 use gtk4::prelude::*;
 
+use crate::domains::sanitize::is_bidi_or_invisible_format;
+
 pub(super) const FALLBACK_ICON_NAME: &str = "emblem-system-symbolic";
 pub(super) const ICON_MIN_PX: i32 = 16;
 pub(super) const ICON_MAX_PX: i32 = 64;
@@ -29,9 +31,22 @@ pub(super) fn normalize_ellipsize_max_chars(max_chars: i32) -> Option<i32> {
     (max_chars > 0).then_some(max_chars)
 }
 
+fn is_icon_trim_char(ch: char) -> bool {
+    ch.is_whitespace() || ch.is_control() || is_bidi_or_invisible_format(ch)
+}
+
+fn strip_suffix_ascii_case_insensitive<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let split = s.len().checked_sub(suffix.len())?;
+    let tail = s.get(split..)?;
+    tail.eq_ignore_ascii_case(suffix).then(|| &s[..split])
+}
+
 pub(super) fn normalize_preferred_app_icon(preferred: Option<&str>) -> Option<&str> {
-    let raw = preferred?.trim();
-    (!raw.is_empty()).then_some(raw)
+    let raw = preferred?.trim_matches(is_icon_trim_char);
+    if raw.is_empty() || raw.chars().any(|c| c.is_control() || is_bidi_or_invisible_format(c)) {
+        return None;
+    }
+    Some(raw)
 }
 
 pub(super) fn resolve_safe_icon_name<'a>(
@@ -39,13 +54,12 @@ pub(super) fn resolve_safe_icon_name<'a>(
     fallback: &'a str,
     mut has_icon: impl FnMut(&str) -> bool,
 ) -> &'a str {
-    if let Some(p) = preferred
-        && !p.is_empty()
+    if let Some(p) = normalize_preferred_app_icon(preferred)
         && has_icon(p)
     {
         return p;
     }
-    if has_icon(fallback) {
+    if !fallback.is_empty() && has_icon(fallback) {
         return fallback;
     }
     FALLBACK_ICON_NAME
@@ -63,7 +77,7 @@ pub(super) fn resolve_app_icon_theme_name(
         return Some(lower);
     }
     for ext in ICON_EXTENSIONS {
-        if let Some(stem) = raw.strip_suffix(ext) {
+        if let Some(stem) = strip_suffix_ascii_case_insensitive(raw, ext) {
             if has_icon(stem) {
                 return Some(stem.to_string());
             }

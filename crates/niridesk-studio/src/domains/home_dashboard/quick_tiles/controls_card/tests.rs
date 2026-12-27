@@ -148,21 +148,18 @@ fn sanitize_display_text_handles_unicode_whitespace_and_control_whitespace_contr
         );
     }
 
-    // Documented contract: control whitespace other than \r/\n/\t (VT, FF, NEL) is intentionally
-    // dropped rather than collapsed to ' '.
-    // NOTE: This diverges from canonical `niridesk_sys::text_sanitize::sanitize_single_line`
-    // (used by `rules_list::weak_editor` and `domains::sanitize`), which collapses VT/FF/NEL to
-    // `' '` to prevent token-fusing spoofing (e.g. `"admin\u{0085}user"` -> `"adminuser"` here).
-    assert_eq!(sanitize_display_text("a\u{000B}b", 64), "ab");
-    assert_eq!(sanitize_display_text("a\u{000C}b", 64), "ab");
-    assert_eq!(sanitize_display_text("a\u{0085}b", 64), "ab");
+    // All 6 control whitespace chars (TAB, LF, VT, FF, CR, NEL) collapse to `' '` before
+    // `is_control()` so adjacent tokens never fuse.
+    assert_eq!(sanitize_display_text("a\u{000B}b", 64), "a b");
+    assert_eq!(sanitize_display_text("a\u{000C}b", 64), "a b");
+    assert_eq!(sanitize_display_text("a\u{0085}b", 64), "a b");
 
     // Exhaustively check all 65 C0 (0x00..=0x1F), DEL (0x7F), and C1 (0x80..=0x9F) controls.
     let controls: Vec<char> = all_c0_c1_controls().collect();
     assert_eq!(controls.len(), 65);
     for ch in controls {
         let code = u32::from(ch);
-        if matches!(code, 0x09 | 0x0A | 0x0D) {
+        if matches!(code, 0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x85) {
             continue;
         }
         let s = format!("X{ch}Y");

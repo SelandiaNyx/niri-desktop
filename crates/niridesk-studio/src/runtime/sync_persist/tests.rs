@@ -223,9 +223,12 @@ fn write_json_atomic_handles_shrink_overwrite_quoted_unicode_dirs_and_file_paren
     assert!(write_json_atomic(&child_target, &serde_json::json!({ "a": 1 })).is_err());
     assert_eq!(fs::read_to_string(&file_as_parent).expect("read file"), "intact");
 
-    // NOTE: In `sync_persist/atomic_json.rs`, temp files are created via `OpenOptions::create_new`
-    // without explicit `0o600` mode (inheriting process umask) and parent dir is not fsynced after
-    // `rename`. Consider aligning mode with `niridesk_sys::fs_safe` for strict hardening.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&target).expect("stat target").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "write_json_atomic must enforce 0o600 file mode");
+    }
 }
 
 #[cfg(unix)]

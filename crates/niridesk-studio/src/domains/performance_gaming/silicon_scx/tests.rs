@@ -330,10 +330,10 @@ fn gpu_pcie_gen_and_rebar_helpers_handle_all_gens_mixed_fields_and_locales() {
     ] {
         assert_eq!(pcie_speed_to_gen(raw), expected, "speed={raw:?}");
     }
-    // NOTE: pcie_speed_to_gen calls speed.trim() before starts_with(), so leading Bidi/BOM chars
-    // bypass GenX classification and fall through to sanitize_sysfs_display_token.
-    assert_eq!(pcie_speed_to_gen("\u{FEFF}16.0 GT/s PCIe"), "16.0 GT/s PCIe");
-    assert_eq!(pcie_speed_to_gen("\u{202E}32.0 GT/s PCIe"), "32.0 GT/s PCIe");
+    // Leading Bidi/BOM/control chars are stripped before starts_with(), preserving GenX mapping.
+    assert_eq!(pcie_speed_to_gen("\u{FEFF}16.0 GT/s PCIe"), "Gen4");
+    assert_eq!(pcie_speed_to_gen("\u{202E}32.0 GT/s PCIe"), "Gen5");
+    assert_eq!(pcie_speed_to_gen("\x078.0 GT/s PCIe"), "Gen3");
 
     let dgpu = sample_gpu();
     assert_eq!(

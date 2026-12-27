@@ -439,14 +439,13 @@ fn codec_canonical_unicode_whitespace_and_parser_quirks() {
         assert_eq!(decode_cache_json(&sep_ver).is_some(), expect_ok, "version sep {ch:?}");
     }
 
-    // NOTE: PROD BUG in `codec.rs` — `parse_json_unit_f32` and seed token trimming use Rust
-    // `str::trim()` (stripping all 18 non-ASCII Unicode WS + C1 NEL `\u{0085}` + `\x0b`/`\x0c`),
-    // inconsistent with `"version"` which strictly accepts only ` `, `\t`, `\r`, `\n`.
+    // `parse_json_unit_f32` and seed token trimming strictly accept only RFC 8259 WS
+    // (` `, `\t`, `\r`, `\n`), rejecting all 18 non-ASCII Unicode WS, `\u{0085}`, `\x0b`, `\x0c`.
     for ws in UNICODE_WS_CHARS.into_iter().chain(['\u{0085}', '\x0b', '\x0c']) {
         let padded = format!(
             "{{\"version\":\"v1\",\"seeds\":[{ws}\"#39c5bb\"{ws}],\"edge_luma_p95\":[{ws}0.1{ws},0.2,0.3,0.4],\"mean_luma\":{ws}0.5{ws},\"luma_hist\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}"
         );
-        assert!(decode_cache_json(&padded).is_some(), "current str::trim behavior for {ws:?}");
+        assert!(decode_cache_json(&padded).is_none(), "expected reject for non-RFC ws {ws:?}");
     }
 
     // NOTE: PROD BUG in `codec.rs` — `parse_json_unit_f32` accepts non-RFC-8259 floats (`.5`,
@@ -456,24 +455,23 @@ fn codec_canonical_unicode_whitespace_and_parser_quirks() {
     let ws_hex = "{\"version\":\"v1\",\"seeds\":[\"\u{3000}#AABBCC\u{00A0}\"],\"edge_luma_p95\":[0,0,0,0],\"mean_luma\":0.5,\"luma_hist\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}";
     assert_eq!(decode_cache_json(ws_hex).unwrap().seeds, vec![Rgb::new(0xAA, 0xBB, 0xCC)]);
 
-    // NOTE: PROD BUG in `codec.rs` — substring `.find(...)` without outer `{`/`}` validation
-    // accepts missing braces, trailing garbage, and spoofed `"note"` keys before a bad `"version"`,
-    // while rejecting valid RFC 8259 whitespace around `:` (`"version" : "v1"`).
+    // Outer `{` .. `}` JSON framing is enforced, rejecting missing braces and trailing garbage.
     let no_braces_trailing = r##""version":"v1","seeds":["#39c5bb"],"edge_luma_p95":[0,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}GARBAGE"##;
-    assert!(decode_cache_json(no_braces_trailing).is_some());
+    assert!(decode_cache_json(no_braces_trailing).is_none());
+    // NOTE: PROD BUG (out of scope) in `codec.rs` — substring `.find(...)` still accepts
+    // spoofed `"note"` keys before a bad `"version"` and rejects RFC 8259 whitespace before `:`.
     let spoofed_ver = r##"{"note":{"version":"v1"},"version":"v999","seeds":["#39c5bb"],"edge_luma_p95":[0,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##;
     assert!(decode_cache_json(spoofed_ver).is_some());
     let rfc_space = r##"{"version" : "v1","seeds": ["#39c5bb"],"edge_luma_p95":[0,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##;
     assert!(decode_cache_json(rfc_space).is_none());
 
-    // NOTE: PROD BUG in `codec.rs` — `encode_cache_json` does not clamp `seeds.len()` to
-    // `1..=MAX_CANDIDATE_SEEDS`, emitting JSON that `decode_cache_json` immediately rejects.
+    // `encode_cache_json` clamps `seeds.len()` to `MAX_CANDIDATE_SEEDS`; empty seeds are still rejected.
     let mut empty_seeds = sample_frame();
     empty_seeds.seeds.clear();
     assert!(decode_cache_json(&encode_cache_json(&empty_seeds)).is_none());
     let mut too_many = sample_frame();
     too_many.seeds = vec![Rgb::hex("#112233"); MAX_CANDIDATE_SEEDS + 1];
-    assert!(decode_cache_json(&encode_cache_json(&too_many)).is_none());
+    assert_eq!(decode_cache_json(&encode_cache_json(&too_many)).unwrap().seeds.len(), MAX_CANDIDATE_SEEDS);
 
     // Verify all 16 `luma_hist` bins sanitize `NaN`/`±Inf`/out-of-range values and `-0.0` round-trips.
     let mut hist_edge = sample_frame();

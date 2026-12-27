@@ -106,10 +106,13 @@ impl DesktopSettingsKdl {
             ));
         }
         if self.preset_column_widths.len() > MAX_PRESET_WIDTHS
-            || self.preset_column_widths.iter().any(|p| !p.is_finite())
+            || self
+                .preset_column_widths
+                .iter()
+                .any(|p| !p.is_finite() || !(0.1..=1.0).contains(p))
         {
             return Err(SystemOpsError::Validation(
-                "preset column widths must contain at most 32 finite values".into(),
+                "preset column widths must contain at most 32 finite values in 0.1..=1.0".into(),
             ));
         }
         if !matches!(

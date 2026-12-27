@@ -138,8 +138,16 @@ pub(super) fn sanitize_bounded_url(raw: &str, max_chars: usize) -> Option<String
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    (lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("file://"))
-        .then(|| trimmed.to_string())
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        let r = lower.strip_prefix("file://")?;
+        return (!r.is_empty()).then(|| trimmed.to_string());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    (!authority.is_empty()).then(|| trimmed.to_string())
 }
 
 /// Clamp daemon-reported byte percentage properties (battery / signal strength) to `0..=100`.

@@ -442,3 +442,88 @@ fn wireless_batteries_signature_tracks_all_rendered_fields_and_ignores_extra_met
         compute_wireless_batteries_signature(&[same_rendered], UiLocale::ZhCn)
     );
 }
+
+#[test]
+fn wifi_tile_subtitle_treats_every_bidi_only_ssid_as_blank() {
+    for ch in ALL_17_BIDI {
+        let bidi_only = ch.to_string();
+        let wired = NetworkStatus {
+            primary_connection_type: "802-3-ethernet".to_string(),
+            ..sample_net_status(true, true, Some(&bidi_only))
+        };
+        assert_eq!(
+            format_wifi_tile_subtitle(Some(&wired), UiLocale::ZhCn),
+            "有线网络在线",
+            "bidi char U+{:04X} was not treated as blank",
+            ch as u32
+        );
+        assert_eq!(
+            format_wifi_tile_subtitle(Some(&wired), UiLocale::EnUs),
+            "Wired Connected"
+        );
+
+        let wireless = sample_net_status(true, true, Some(&bidi_only));
+        assert_eq!(
+            format_wifi_tile_subtitle(Some(&wireless), UiLocale::EnUs),
+            "Connected"
+        );
+    }
+
+    let c1_and_ansi = sample_net_status(true, true, Some("\u{0080}\u{009B}Café\u{00AD}\u{009F}"));
+    let rendered = format_wifi_tile_subtitle(Some(&c1_and_ansi), UiLocale::EnUs);
+    assert!(!rendered.chars().any(|c| c.is_control()));
+    assert!(rendered.contains("Café"));
+}
+
+#[test]
+fn bluetooth_device_row_strips_all_bidi_and_preserves_unicode_and_boundaries() {
+    for ch in ALL_17_BIDI {
+        let dev = sample_bt_device(&format!("A{ch}B"), true, Some(50));
+        assert_eq!(
+            format_bluetooth_device_row(&dev, UiLocale::EnUs),
+            "● AB · 50%",
+            "bidi char U+{:04X} leaked into row",
+            ch as u32
+        );
+        let blank_dev = sample_bt_device(&ch.to_string(), false, Some(1));
+        assert_eq!(
+            format_bluetooth_device_row(&blank_dev, UiLocale::ZhCn),
+            "○  · 电量 1%"
+        );
+    }
+
+    let unicode = sample_bt_device("机械键盘 · ⌨️", true, Some(99));
+    assert_eq!(
+        format_bluetooth_device_row(&unicode, UiLocale::ZhCn),
+        "● 机械键盘 · ⌨️ · 电量 99%"
+    );
+    let boundary_100 = sample_bt_device("Pad", false, Some(100));
+    let boundary_101 = sample_bt_device("Pad", false, Some(101));
+    assert_eq!(
+        format_bluetooth_device_row(&boundary_100, UiLocale::EnUs),
+        "○ Pad · 100%"
+    );
+    assert_eq!(
+        format_bluetooth_device_row(&boundary_101, UiLocale::EnUs),
+        "○ Pad · 100%"
+    );
+}
+
+#[test]
+fn wireless_batteries_signature_handles_unicode_bidi_and_percent_boundaries() {
+    let mut d_bidi = sample_wireless_device("d-bidi");
+    d_bidi.name = "\u{202E}无线鼠标\u{200B}".to_string();
+    d_bidi.percent = Some(0);
+    let sig_zero = compute_wireless_batteries_signature(&[d_bidi.clone()], UiLocale::ZhCn);
+    d_bidi.percent = Some(1);
+    let sig_one = compute_wireless_batteries_signature(&[d_bidi.clone()], UiLocale::ZhCn);
+    assert_ne!(sig_zero, sig_one);
+
+    // Distinct charging states with None percent remain distinct.
+    d_bidi.percent = None;
+    d_bidi.charging_state = WirelessChargingState::Charging;
+    let sig_chg = compute_wireless_batteries_signature(&[d_bidi.clone()], UiLocale::EnUs);
+    d_bidi.charging_state = WirelessChargingState::NotCharging;
+    let sig_not_chg = compute_wireless_batteries_signature(&[d_bidi], UiLocale::EnUs);
+    assert_ne!(sig_chg, sig_not_chg);
+}

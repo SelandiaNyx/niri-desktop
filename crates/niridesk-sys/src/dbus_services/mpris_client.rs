@@ -420,7 +420,7 @@ pub fn cycle_mpris_player_bus(tracks: &[MprisTrackInfo], current_bus: Option<&st
 }
 
 pub(super) fn is_valid_mpris_bus_name(name: &str) -> bool {
-    name.starts_with("org.mpris.MediaPlayer2.")
+    name.strip_prefix("org.mpris.MediaPlayer2.").is_some_and(|rest| !rest.is_empty())
         && name.len() <= 255
         && !name.chars().any(|c| c.is_control() || c.is_whitespace() || is_bidi_or_format_char(c))
         && !is_excluded_mpris_bus_name(name)

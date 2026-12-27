@@ -18,7 +18,7 @@ use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -55,9 +55,7 @@ fn is_valid_abs_executable(path: &Path) -> bool {
             .to_str()
             .is_some_and(|s| s.chars().any(char::is_control))
         || !path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
+        || bytes.split(|&b| b == b'/').any(|seg| seg == b"." || seg == b"..")
     {
         return false;
     }

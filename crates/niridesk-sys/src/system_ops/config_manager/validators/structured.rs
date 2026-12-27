@@ -221,6 +221,43 @@ fn strip_ini_comment(raw: &str) -> &str {
     raw.trim()
 }
 
+fn is_single_toml_header(line: &str, is_array: bool) -> bool {
+    let bytes = line.as_bytes();
+    let start = if is_array { 2 } else { 1 };
+    let mut i = start;
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_dq {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_dq = false;
+            }
+        } else if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+        } else if b == b'"' {
+            in_dq = true;
+        } else if b == b'\'' {
+            in_sq = true;
+        } else if b == b']' {
+            return if is_array {
+                i + 2 == bytes.len() && bytes[i + 1] == b']'
+            } else {
+                i + 1 == bytes.len()
+            };
+        }
+        i += 1;
+    }
+    false
+}
+
 fn validate_strict_toml(text: &str) -> Result<(), SystemOpsError> {
     let mut bracket_depth: i32 = 0;
     let mut brace_depth: i32 = 0;
@@ -347,12 +384,12 @@ fn validate_strict_toml(text: &str) -> Result<(), SystemOpsError> {
         let line_started_container = !started_nested && line.starts_with('[');
         if line_started_container {
             if line.starts_with("[[") {
-                if !line.ends_with("]]") || line.len() <= 4 {
+                if !line.ends_with("]]") || line.len() <= 4 || !is_single_toml_header(line, true) {
                     return Err(SystemOpsError::Validation(format!(
                         "invalid TOML array-of-tables header on line {line_no}"
                     )));
                 }
-            } else if !line.ends_with(']') || line.len() <= 2 {
+            } else if !line.ends_with(']') || line.len() <= 2 || !is_single_toml_header(line, false) {
                 return Err(SystemOpsError::Validation(format!(
                     "unclosed or empty section header on line {line_no}"
                 )));

@@ -37,8 +37,8 @@ fn has_dot_segment(bytes: &[u8]) -> bool {
 pub(super) fn resolve_bin_in_path_env(bin: &str, path_var: &OsStr) -> Option<PathBuf> {
     if bin.is_empty()
         || bin == "."
+        || bin == ".."
         || bin.starts_with('-')
-        || bin.contains("..")
         || bin.contains('/')
         || bin.contains('\\')
         || bin.contains('\0')

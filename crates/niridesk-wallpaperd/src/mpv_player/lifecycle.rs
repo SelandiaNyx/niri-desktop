@@ -87,11 +87,11 @@ impl MpvPlayer {
             pending_load_paths: VecDeque::new(),
             entry_paths: HashMap::new(),
             active_entry_id: None,
-            requested_hwdec: if config.hwdec.trim().is_empty() {
-                "vaapi".to_string()
-            } else {
-                config.hwdec.trim().to_string()
-            },
+            requested_hwdec: build_hwdec_fallback_chain(&config.hwdec)
+                .first()
+                .copied()
+                .unwrap_or("vaapi")
+                .to_string(),
             active_hwdec: None,
             video_width: None,
             video_height: None,

@@ -399,7 +399,7 @@ Exec=ignored\r\n";
 
 #[test]
 fn executable_exists_checks_permissions_dirs_nul_and_dot_segments() {
-    for bad in ["", "   ", ".", "..", "foo\0bar"] {
+    for bad in ["", "   ", ".", "..", "foo\0bar", "./sh", "../bin/sh", "bin/sh"] {
         assert!(!executable_exists(bad), "expected false for {bad:?}");
     }
 
@@ -422,6 +422,8 @@ fn executable_exists_checks_permissions_dirs_nul_and_dot_segments() {
     fs::set_permissions(&dir_path, fs::Permissions::from_mode(0o755)).unwrap();
 
     assert!(executable_exists(&exec_u.to_string_lossy()));
+    assert!(!executable_exists(&format!("{}/./exec-user", base.path().display())));
+    assert!(!executable_exists(&format!("{}/sub/../exec-user", base.path().display())));
     assert!(executable_exists(&exec_g.to_string_lossy()));
     assert!(executable_exists(&exec_o.to_string_lossy()));
     assert!(!executable_exists(&plain_path.to_string_lossy()));

@@ -618,4 +618,10 @@ fn recorder_env_guards_and_path_lookup_reject_dot_segments() {
     assert_eq!(resolve_bin_in_path_env("fake-ffmpeg", OsStr::new(&bad_only)), None);
     let mixed = format!("{dot_sub}:{dotdot_sub}:{}", bin_dir.display());
     assert_eq!(resolve_bin_in_path_env("fake-ffmpeg", OsStr::new(&mixed)), Some(fake));
+    let dotdot_name = bin_dir.join("foo..bar");
+    fs::write(&dotdot_name, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&dotdot_name, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(resolve_bin_in_path_env("foo..bar", OsStr::new(&mixed)), Some(dotdot_name));
+    assert_eq!(resolve_bin_in_path_env(".", OsStr::new(&mixed)), None);
+    assert_eq!(resolve_bin_in_path_env("..", OsStr::new(&mixed)), None);
 }

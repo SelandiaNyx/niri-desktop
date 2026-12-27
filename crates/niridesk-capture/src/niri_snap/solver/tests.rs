@@ -463,36 +463,34 @@ fn make_window_target_characterizes_17_bidi_65_controls_and_18_unicode_ws() {
         );
     }
 
-    // NOTE(prod bug): `json_ingest::make_window_target` does NOT strip invisible Bidi/format
-    // codepoints or control characters, and only checks `!s.trim().is_empty()` on `title`.
-    // As a result, titles containing solely a Bidi/format char (all 17) or non-whitespace
-    // control char (59 of 65) bypass the `app_id` / `"Window"` fallback and emit raw poison.
+    // All 17 Bidi/format chars and all 65 C0/DEL/C1 control chars are stripped (whitespace-first)
+    // so poison-only titles fall back cleanly to `app_id` or `"Window"`.
     for &ch in BIDI_17 {
-        let raw = ch.to_string();
-        let win = make_win(Some(raw.clone()), Some("kitty".to_string()));
+        let win = make_win(Some(ch.to_string()), Some("kitty".to_string()));
         assert_eq!(
             make_window_target(&win, "DP-1", rect).label,
-            raw,
-            "NOTE: Bidi U+{:04X} currently bypasses fallback",
+            "kitty",
+            "Bidi U+{:04X} must fall back to app_id",
             ch as u32
         );
     }
     for &ch in &controls {
-        let raw = ch.to_string();
-        let win = make_win(Some(raw.clone()), Some("kitty".to_string()));
-        let expected = if ch.is_whitespace() { "kitty" } else { raw.as_str() };
+        let win = make_win(Some(ch.to_string()), Some("kitty".to_string()));
         assert_eq!(
             make_window_target(&win, "DP-1", rect).label,
-            expected,
-            "control U+{:04X} label mismatch",
+            "kitty",
+            "control U+{:04X} must fall back to app_id",
             ch as u32
         );
     }
+    let sep = make_win(Some("a\nb\u{0085}c".to_string()), Some("kitty".to_string()));
+    assert_eq!(make_window_target(&sep, "DP-1", rect).label, "a b c");
 
-    // NOTE(prod bug): `make_window_target` does NOT filter blank/whitespace-only `app_id`
-    // via `.filter(|s| !s.trim().is_empty())`, so `app_id = Some("   ")` wins over `"Window"`.
-    let blank_app = make_win(Some("   ".to_string()), Some("\u{3000} ".to_string()));
-    assert_eq!(make_window_target(&blank_app, "DP-1", rect).label, "\u{3000} ");
+    // Blank/whitespace-only or poison-only `app_id` also falls back to `"Window"`.
+    let blank_app = make_win(Some("   ".to_string()), Some("\u{3000}\u{202E} ".to_string()));
+    let target = make_window_target(&blank_app, "DP-1", rect);
+    assert_eq!(target.label, "Window");
+    assert_eq!(target.app_id, None);
 }
 
 #[test]

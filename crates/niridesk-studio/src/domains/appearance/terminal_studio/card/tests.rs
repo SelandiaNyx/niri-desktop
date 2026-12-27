@@ -426,3 +426,73 @@ fn card_error_toasts_sanitize_fallback_and_cap_at_200_scalars() {
         }
     }
 }
+
+#[test]
+fn card_sanitize_terminal_error_extreme_caps_pre_strip_and_idempotence() {
+    assert_eq!(sanitize_terminal_error("ok", usize::MAX), "ok");
+    assert_eq!(sanitize_terminal_error("ok", usize::MAX - 1), "ok");
+    assert_eq!(sanitize_terminal_error("ok", usize::MAX / 4 + 1), "ok");
+
+    // Bidi/control stripping and whitespace collapsing happen before counting against max_chars.
+    assert_eq!(sanitize_terminal_error("a\u{202E}\x00b\u{2066}c", 3), "abc");
+    assert_eq!(sanitize_terminal_error("a\u{3000}\u{00A0}\t b", 3), "a b");
+    assert_eq!(sanitize_terminal_error("abc\u{3000}\u{202E}def", 5), "abc…");
+    assert_eq!(sanitize_terminal_error("abc\u{0085}\x0B\x0Cdef", 4), "abc…");
+
+    let mixed_samples = [
+        " \u{202E}终端\u{200B}错误\r\n\t\x07\u{0085}🦀  end ",
+        "\u{FEFF}\u{061C}e\u{0301}\u{200D}x\x1B[31mred\x1B[0m",
+        "   \u{00A0}\u{3000}\u{2028}\u{2029}  ",
+        "a b c d e f g h i j",
+    ];
+    for sample in mixed_samples {
+        for cap in [0, 1, 2, 4, 8, 32, EXPECTED_ERROR_CAP] {
+            let once = sanitize_terminal_error(sample, cap);
+            let twice = sanitize_terminal_error(&once, cap);
+            assert_eq!(twice, once, "not idempotent for cap={cap}: {sample:?}");
+            assert!(once.chars().count() <= cap, "cap={cap}: {once:?}");
+            assert_eq!(once, once.trim_matches(' '), "leading/trailing space: {once:?}");
+            assert!(!once.contains("  "), "double space leaked: {once:?}");
+            assert!(
+                !once.chars().any(|c| c.is_control() || ALL_17_BIDI.contains(&c)),
+                "control/bidi leaked in {once:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn card_preview_helpers_are_monotonic_and_idempotent() {
+    let mut prev = preview_line_spacing(i8::MIN);
+    for offset in (i8::MIN + 1)..=i8::MAX {
+        let cur = preview_line_spacing(offset);
+        assert!(cur >= prev, "non-monotonic at offset={offset}: {cur} < {prev}");
+        prev = cur;
+    }
+
+    for raw in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.40, 0.73, 0.91, 1.5] {
+        let s1 = snap_opacity(raw);
+        let s2 = snap_opacity(s1 as f64);
+        assert!((s1 - s2).abs() < 1e-6, "snap_opacity not idempotent: {raw} -> {s1} -> {s2}");
+
+        let f1 = clamp_font_size(raw);
+        let f2 = clamp_font_size(f1 as f64);
+        assert!((f1 - f2).abs() < 1e-6, "clamp_font_size not idempotent: {raw} -> {f1} -> {f2}");
+    }
+}
+
+#[test]
+fn card_error_toasts_preserve_unicode_and_strip_mixed_bidi_controls() {
+    let hostile = " \u{202E}权限\u{200B}不足\x00\u{0085}\u{00A0}🦀\u{2066}fail\x1B ";
+    for loc in UiLocale::ALL {
+        let apply = format_apply_error_toast(loc, hostile);
+        let reset = format_reset_error_toast(loc, hostile);
+        for msg in [&apply, &reset] {
+            assert!(msg.ends_with("权限不足 🦀fail"), "{loc:?}: {msg}");
+            assert!(
+                !msg.chars().any(|c| c.is_control() || ALL_17_BIDI.contains(&c)),
+                "control/bidi leaked in {msg:?}"
+            );
+        }
+    }
+}

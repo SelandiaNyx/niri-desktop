@@ -442,3 +442,75 @@ fn checked_add_point_rejects_overflow_and_non_finite_operands() {
         assert_eq!(add(Point::new(1.0, 1.0), 1.0, bad), None);
     }
 }
+
+#[test]
+fn clamp_text_box_origin_handles_subnormals_and_exact_margin_edges() {
+    let sub_pos = f64::from_bits(1);
+    let sub_neg = -f64::from_bits(1);
+    assert_eq!(clamp_text_box_origin(sub_pos, sub_neg, 1920.0, 1080.0), (12, 12));
+    assert_eq!(clamp_text_box_origin(100.0, 100.0, sub_pos, sub_pos), (12, 12));
+    assert_eq!(clamp_text_box_origin(12.0, 12.0, 1920.0, 1080.0), (12, 12));
+    assert_eq!(clamp_text_box_origin(12.5, 12.5, 1920.0, 1080.0), (13, 13));
+    assert_eq!(clamp_text_box_origin(500.0, 500.0, 271.9, 75.9), (12, 12));
+    assert_eq!(clamp_text_box_origin(500.0, 500.0, 272.0, 76.0), (12, 12));
+    assert_eq!(clamp_text_box_origin(500.0, 500.0, 272.9, 76.9), (12, 12));
+}
+
+#[test]
+fn callout_radius_is_monotonic_and_guards_subnormal_inputs() {
+    let sub_pos = f64::from_bits(1);
+    assert_eq!(compute_callout_radius(sub_pos), 13.0);
+    assert_eq!(compute_callout_radius(-sub_pos), 13.0);
+    assert_eq!(compute_callout_radius(f64::MIN_POSITIVE), 13.0);
+    assert_eq!(compute_callout_radius(0.5), 13.0);
+
+    let mut prev = compute_callout_radius(0.0);
+    for step in 1..=25 {
+        let width = f64::from(step) * 0.5;
+        let radius = compute_callout_radius(width);
+        assert!(radius.is_finite() && (13.0..=24.0).contains(&radius));
+        assert!(radius >= prev, "non-monotonic at width={width}: {radius} < {prev}");
+        prev = radius;
+    }
+    assert_eq!(prev, 24.0);
+}
+
+#[test]
+fn widget_to_doc_point_handles_negative_selection_origin_and_offset_hover() {
+    let sel = RectF::new(-100.0, -50.0, 200.0, 100.0);
+    let st = make_session_state(OverlayPhase::Annotating, false, sel, None, None);
+    assert_eq!(st.logical_doc_size(), (200.0, 100.0));
+    assert_eq!(
+        st.widget_to_doc_point(Point::new(-100.0, -50.0), 800.0, 600.0),
+        Point::new(0.0, 0.0)
+    );
+    assert_eq!(
+        st.widget_to_doc_point(Point::new(0.0, 0.0), 800.0, 600.0),
+        Point::new(100.0, 50.0)
+    );
+    assert_eq!(
+        st.widget_to_doc_point(Point::new(100.0, 50.0), 800.0, 600.0),
+        Point::new(200.0, 100.0)
+    );
+
+    let mut hover_st = make_session_state(
+        OverlayPhase::Selecting,
+        false,
+        RectF::default(),
+        None,
+        Some(make_frame(-1920, -100, 1920, 1080)),
+    );
+    hover_st.hovered_target = Some(SnapTarget {
+        id: "win:neg".into(),
+        kind: SnapTargetKind::TiledWindow,
+        label: "Secondary".into(),
+        app_id: None,
+        output_name: Some("DP-2".into()),
+        rect: RectF::new(-1820.0, 0.0, 400.0, 300.0),
+        is_focused: false,
+    });
+    assert_eq!(
+        compute_live_selection_rect(&hover_st),
+        Some(RectF::new(100.0, 100.0, 400.0, 300.0))
+    );
+}

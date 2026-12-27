@@ -433,3 +433,73 @@ fn clear_imported_preview_state_clears_cached_preview_safely() {
     clear_imported_preview_state(&state, &empty_widgets, false);
     assert!(state.preview.borrow().is_none());
 }
+
+#[test]
+fn clear_imported_preview_state_is_idempotent_when_empty_or_busy() {
+    let state = BundleState {
+        busy: Rc::new(Cell::new(true)),
+        preview: Rc::new(RefCell::new(None)),
+    };
+    let empty_widgets = WeakBundleWidgets {
+        btn_export: glib::WeakRef::new(),
+        btn_preview: glib::WeakRef::new(),
+        btn_import: glib::WeakRef::new(),
+        status_lbl: glib::WeakRef::new(),
+        preview_panel: glib::WeakRef::new(),
+        prev_path_lbl: glib::WeakRef::new(),
+        prev_count_badge: glib::WeakRef::new(),
+        prev_list_box: glib::WeakRef::new(),
+    };
+    clear_imported_preview_state(&state, &empty_widgets, false);
+    clear_imported_preview_state(&state, &empty_widgets, true);
+    assert!(state.preview.borrow().is_none());
+    assert!(state.busy.get());
+}
+
+#[test]
+fn ensure_bundle_export_extension_handles_dots_unicode_and_suffixes() {
+    assert_eq!(
+        ensure_bundle_export_extension(PathBuf::from("/tmp/my.backup.v2")),
+        PathBuf::from("/tmp/my.backup.v2.tar.gz")
+    );
+    assert_eq!(
+        ensure_bundle_export_extension(PathBuf::from("/tmp/配置包")),
+        PathBuf::from("/tmp/配置包.tar.gz")
+    );
+    assert_eq!(
+        ensure_bundle_export_extension(PathBuf::from("/tmp/dir/file.tar.gz.bak")),
+        PathBuf::from("/tmp/dir/file.tar.gz.bak.tar.gz")
+    );
+    let dotfile = PathBuf::from("/tmp/.tar.gz");
+    assert_eq!(ensure_bundle_export_extension(dotfile.clone()), dotfile);
+}
+
+#[test]
+fn format_bundle_count_badge_handles_large_counts_and_purity() {
+    for count in [1_000_000_usize, usize::MAX] {
+        for loc in UiLocale::ALL {
+            let badge = format_bundle_count_badge(count, loc);
+            assert!(badge.contains(&count.to_string()), "missing {count} in {badge:?}");
+            validate_single_language_copy(loc, &badge).unwrap();
+        }
+    }
+}
+
+#[test]
+fn sanitize_bundle_display_text_handles_all_c0_del_c1_and_emoji_zwj() {
+    for code in (0x00_u32..=0x1F)
+        .chain(std::iter::once(0x7F))
+        .chain(0x80_u32..=0x9F)
+    {
+        let ch = char::from_u32(code).expect("valid control scalar");
+        let input = format!("a{ch}b");
+        let expected = if ch.is_whitespace() { "a b" } else { "ab" };
+        assert_eq!(
+            sanitize_bundle_display_text(&input, BUNDLE_PATH_MAX_CHARS),
+            expected,
+            "control U+{code:04X} mismatch"
+        );
+    }
+    assert_eq!(sanitize_bundle_display_text("Cafe\u{0301}", 32), "Cafe\u{0301}");
+    assert_eq!(sanitize_bundle_display_text("👩\u{200D}💻", 32), "👩💻");
+}

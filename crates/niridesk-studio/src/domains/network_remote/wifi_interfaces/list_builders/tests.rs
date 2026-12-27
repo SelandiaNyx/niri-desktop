@@ -436,3 +436,63 @@ fn format_wifi_overflow_caption_handles_boundary_counts_and_locale_purity() {
         assert_eq!(validate_single_language_copy(DesignLocale::EnUs, &en), Ok(()));
     }
 }
+
+#[test]
+fn sanitize_wifi_display_text_handles_rtl_scripts_and_ansi_prefixes() {
+    // Arabic/Hebrew letters survive while surrounding Bidi overrides are stripped.
+    let rtl = "\u{202E}شبكة\u{200F} \u{2066}רשת\u{2069} 5G";
+    let clean_rtl = sanitize_wifi_display_text(rtl, 64);
+    assert_eq!(clean_rtl, "شبكة רשת 5G");
+    for bidi in CANONICAL_17_BIDI {
+        assert!(!clean_rtl.contains(bidi));
+    }
+
+    // ESC control char is stripped without introducing whitespace.
+    let ansi = "net\x1b[31mwork\x00name";
+    assert_eq!(sanitize_wifi_display_text(ansi, 64), "net[31mworkname");
+
+    // Trailing spaces immediately before truncation are removed before appending '…'.
+    let padded_break = "abcdef   ghijkl";
+    let trunc = sanitize_wifi_display_text(padded_break, 8);
+    assert_eq!(trunc, "abcdef…");
+    assert!(!trunc.ends_with(" …"));
+}
+
+#[test]
+fn format_wifi_error_trims_space_before_ellipsis_and_handles_unicode_ws() {
+    let prefix = format_wifi_error("", WifiErrorKind::PskConnect, UiLocale::EnUs)
+        .strip_suffix("Unknown error")
+        .expect("en fallback suffix")
+        .to_string();
+
+    // Place a Unicode whitespace boundary right before WIFI_ERROR_MAX_CHARS - 1.
+    let mut raw = "a".repeat(WIFI_ERROR_MAX_CHARS - 2);
+    raw.push('\u{3000}');
+    raw.push_str("tail");
+
+    let msg = format_wifi_error(&raw, WifiErrorKind::PskConnect, UiLocale::EnUs);
+    let payload = msg.strip_prefix(&prefix).expect("prefix preserved");
+    assert_eq!(payload.chars().count(), WIFI_ERROR_MAX_CHARS - 1);
+    assert!(payload.ends_with('…'));
+    assert!(!payload.ends_with(" …"));
+
+    // Unicode-whitespace-only payload collapses to the localized unknown-error fallback.
+    let ws_only: String = NON_CONTROL_UNICODE_WS_18.into_iter().collect();
+    for loc in BOTH_LOCALES {
+        let fallback_msg = format_wifi_error(&ws_only, WifiErrorKind::Disconnect, loc);
+        assert_eq!(
+            fallback_msg,
+            format_wifi_error("", WifiErrorKind::Disconnect, loc)
+        );
+        assert_eq!(validate_single_language_copy(to_design_locale(loc), &fallback_msg), Ok(()));
+    }
+}
+
+#[test]
+fn extract_primary_ipv4_handles_repeated_slashes_and_unicode_whitespace() {
+    assert_eq!(extract_primary_ipv4(" \u{2003}198.51.100.7/24\u{202F} "), "198.51.100.7");
+    assert_eq!(extract_primary_ipv4("198.51.100.7/24/8"), "198.51.100.7");
+    assert_eq!(extract_primary_ipv4("///"), "");
+    assert_eq!(extract_primary_ipv4(" / 24 "), "");
+    assert_eq!(extract_primary_ipv4("2001:db8::1/64"), "2001:db8::1");
+}

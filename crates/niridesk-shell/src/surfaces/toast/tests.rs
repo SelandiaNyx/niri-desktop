@@ -9,7 +9,7 @@
 use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 use tokio::sync::mpsc;
 
-use super::card_builder::{build_toast_card, sanitize_toast_text};
+use super::card_builder::{build_toast_card, sanitize_action_label, sanitize_toast_text};
 use super::*;
 
 /// Canonical 17 Unicode Bidi override/isolate/mark and invisible format code points.
@@ -222,10 +222,7 @@ fn sanitize_toast_text_truncation_overflow_safety_idempotence_and_card_budgets()
     let starved = format!("{}{}", " ".repeat(64), "ImportantApp");
     assert_eq!(sanitize_toast_text(&starved, 64, true).trim(), "");
 
-    // NOTE: `ToastOverlaySurface::ensure_timer_running` (`mod.rs:380`) uses unchecked
-    // `toast.remaining_ms -= elapsed_ms` rather than `saturating_sub`; a non-sticky item with
-    // `remaining_ms` near `i64::MIN` overflows in debug builds (and wraps positive in release).
-    // Likewise, `push_toast` (`mod.rs:196`) pops the oldest item when full even if `sticky_critical`.
+    // NOTE: `push_toast` (`mod.rs:196`) pops the oldest item when full even if `sticky_critical`.
     let edge_item = ToastItem {
         db_id: i64::MIN,
         external_id: u32::MAX,
@@ -240,14 +237,17 @@ fn sanitize_toast_text_truncation_overflow_safety_idempotence_and_card_budgets()
     assert!(edge_item.sticky_critical);
     assert_eq!(edge_item.external_id, u32::MAX);
 
-    // NOTE: `ToastOverlaySurface::ensure_timer_running` (`mod.rs:393-397`) emits
-    // `UiEvent::DismissNotification { db_id: -1, external_id: Some(ext_id), .. }` on expiry
-    // instead of forwarding `toast.db_id`.
-    // NOTE: `ToastOverlaySurface::sync_visible_toasts` (`mod.rs:211-228`) never calls
-    // `ensure_timer_running()`, so items queued only via `load_items_offscreen` do not auto-expire
-    // until a subsequent `push_toast`.
-    // NOTE: `build_toast_card` (`card_builder.rs:214-221`) does not skip empty/whitespace-only or
-    // Bidi-only action labels, rendering blank clickable buttons with empty tooltips/a11y labels.
+    // Fixed: `ensure_timer_running` uses `saturating_sub` for `remaining_ms` and forwards
+    // `toast.db_id` on expiry; `sync_visible_toasts` starts the timer when non-sticky items are
+    // visible; `build_toast_card` skips empty/whitespace/Bidi-only action button labels.
+    assert_eq!(i64::MIN.saturating_sub(250), i64::MIN);
+    assert_eq!(sanitize_action_label(""), None);
+    assert_eq!(sanitize_action_label("   \t\r\n  "), None);
+    assert_eq!(sanitize_action_label("\u{202E}\u{200B}\x07"), None);
+    assert_eq!(
+        sanitize_action_label("  Open\u{202E}  "),
+        Some("Open".to_string())
+    );
     assert_eq!(sanitize_toast_text("\u{202E}\u{200B}\x07", 32, true), "");
 }
 

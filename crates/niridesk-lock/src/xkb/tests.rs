@@ -531,3 +531,31 @@ fn xkb_compose_unicode_bidi_controls_and_modifier_boundaries() {
         assert!(!xkb.is_backspace_key(extreme));
     }
 }
+
+#[test]
+fn xkb_direct_utf8_path_filters_bidi_and_non_ascii_whitespace() {
+    let mut xkb = XkbKeyboardState::new().expect("xkbcommon context must initialize");
+    if let Some(cs) = xkb.compose_state.take() {
+        // SAFETY: `cs` was taken from `xkb.compose_state` and is unref'd once.
+        unsafe { xkb_compose_state_unref(cs.as_ptr()) };
+    }
+    let keymap = "\
+xkb_keymap {
+  xkb_keycodes \"t\" { minimum=8; maximum=16; <K1>=9; <K2>=10; <K3>=11; <K4>=12; <K5>=13; };
+  xkb_types \"t\" { type \"ONE_LEVEL\" { modifiers=none; map[None]=Level1; level_name[Level1]=\"B\"; }; };
+  xkb_compatibility \"t\" { interpret Any+AnyOf(all) { action=NoAction(); }; };
+  xkb_symbols \"t\" {
+    key <K1> { [ U200B ] };
+    key <K2> { [ U202E ] };
+    key <K3> { [ nobreakspace ] };
+    key <K4> { [ space ] };
+    key <K5> { [ a ] };
+  };
+};";
+    assert!(xkb.load_keymap_from_bytes(keymap.as_bytes()));
+    assert_eq!(xkb.translate_key_press(1), KeyPressAction::NoOp);
+    assert_eq!(xkb.translate_key_press(2), KeyPressAction::NoOp);
+    assert_eq!(xkb.translate_key_press(3), KeyPressAction::NoOp);
+    assert_eq!(xkb.translate_key_press(4), KeyPressAction::InsertText(" ".into()));
+    assert_eq!(xkb.translate_key_press(5), KeyPressAction::InsertText("a".into()));
+}

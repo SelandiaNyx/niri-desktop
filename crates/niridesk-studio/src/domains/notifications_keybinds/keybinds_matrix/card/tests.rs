@@ -428,3 +428,82 @@ fn raw_kdl_validators_accept_edge_valid_forms_and_reject_hostile_inputs() {
         );
     }
 }
+
+#[test]
+fn sanitize_keybind_display_text_is_idempotent_across_mixed_unicode() {
+    let samples = [
+        " \u{202E}按键\u{200B}冲突\r\n\t\x07\u{0085}🦀  end ",
+        "\u{FEFF}\u{061C}e\u{0301}\u{200D}x\x1B[31mred\x1B[0m",
+        "   \u{00A0}\u{1680}\u{2003}\u{2028}\u{2029}\u{3000}  ",
+        "tok\x0Bsep\x0Cmid\u{0085}end\u{202E}tail",
+        "a b c d e f g h i j",
+    ];
+    for sample in samples {
+        for max_chars in [0, 1, 2, 4, 8, 32, KEYBIND_ERROR_MAX_CHARS] {
+            let once = sanitize_keybind_display_text(sample, max_chars);
+            let twice = sanitize_keybind_display_text(&once, max_chars);
+            assert_eq!(twice, once, "not idempotent for max={max_chars}: {sample:?}");
+            assert!(once.chars().count() <= max_chars, "max={max_chars}: {once:?}");
+            assert_eq!(once, once.trim_matches(' '), "outer space leaked: {once:?}");
+            assert!(!once.contains("  "), "double space leaked: {once:?}");
+            assert!(!has_control_or_bidi(&once), "control/bidi leaked: {once:?}");
+        }
+    }
+}
+
+#[test]
+fn format_save_feedback_trims_overcap_cjk_and_emoji_payloads() {
+    for unit in ["错", "🦀", "错 "] {
+        let payload = unit.repeat(KEYBIND_ERROR_MAX_CHARS + 30);
+        let expected_capped = sanitize_keybind_display_text(&payload, KEYBIND_ERROR_MAX_CHARS);
+        assert_eq!(expected_capped.chars().count(), KEYBIND_ERROR_MAX_CHARS);
+        assert!(expected_capped.ends_with('…'));
+        assert!(!expected_capped.ends_with(" …"));
+
+        for loc in UiLocale::ALL {
+            let warn = format_save_warnings_message(Some(&payload), Some(&payload), loc)
+                .expect("expected warning message");
+            assert_eq!(warn.matches(&expected_capped).count(), 2);
+            assert!(!has_control_or_bidi(&warn));
+
+            let err = format_save_error_message(&payload, loc);
+            assert!(err.ends_with(&format!("({expected_capped})")));
+            assert!(!has_control_or_bidi(&err));
+        }
+    }
+}
+
+#[test]
+fn raw_kdl_validators_handle_whitespace_and_quote_nesting_edges() {
+    for invalid_chord in [
+        " Mod+T",
+        "Mod+T ",
+        "Mod+\tT",
+        "Mod+\x0BT",
+        "Mod+\x0CT",
+        "Mod+\u{0085}T",
+        "Mod+\u{00A0}T",
+        "Mod+\u{3000}T",
+    ] {
+        assert!(
+            validate_custom_keybind_chord(invalid_chord).is_err(),
+            "chord should be rejected: {invalid_chord:?}"
+        );
+    }
+
+    assert_eq!(
+        split_command_args("alacritty\t-e\t'echo \"hi\"' \"it's\"").expect("valid quoted argv"),
+        vec!["alacritty", "-e", "echo \"hi\"", "it's"]
+    );
+    for invalid_cmd in [
+        "alacritty \x07bell",
+        "alacritty \x1B[31mred",
+        "alacritty \u{200B}zwsp",
+        "alacritty \u{FEFF}bom",
+    ] {
+        assert!(
+            split_command_args(invalid_cmd).is_err(),
+            "command should be rejected: {invalid_cmd:?}"
+        );
+    }
+}

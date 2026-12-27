@@ -431,3 +431,64 @@ fn mask_proxy_credentials_redacts_delimiters_nested_schemes_and_sibling_edges() 
         "\"http://***@127.0.0.1:7890\""
     );
 }
+
+#[test]
+fn sanitize_proxy_error_idempotence_boundaries_and_credential_edge_cases() {
+    // Idempotence across mixed credentials, Bidi, C0/DEL/C1 controls, and Unicode whitespace.
+    let hostile = "  http://alice:p\u{202E}w@127.0.0.1:7890\r\n\x07\x1b[31m\u{00A0}中😀\u{FEFF}  ";
+    let once_display = sanitize_proxy_display_text(hostile, 128);
+    assert_eq!(sanitize_proxy_display_text(&once_display, 128), once_display);
+    assert!(!once_display.chars().any(char::is_control));
+
+    let once_masked = mask_proxy_credentials(hostile);
+    assert_eq!(mask_proxy_credentials(&once_masked), once_masked);
+    assert!(!once_masked.contains("alice"));
+    assert!(once_masked.contains("http://***@127.0.0.1:7890"));
+
+    let once_err = sanitize_proxy_error(hostile, PROXY_ERROR_MAX_CHARS);
+    assert_eq!(sanitize_proxy_error(&once_err, PROXY_ERROR_MAX_CHARS), once_err);
+    assert!(!once_err.contains("alice"));
+    assert!(once_err.contains("http://***@127.0.0.1:7890"));
+
+    // Exact PROXY_ERROR_MAX_CHARS vs +1 boundaries for ASCII, CJK, and 4-byte emoji.
+    for scalar in ['a', '中', '🔒'] {
+        let exact = std::iter::repeat_n(scalar, PROXY_ERROR_MAX_CHARS).collect::<String>();
+        let mut exact_with_noise = exact.clone();
+        exact_with_noise.push_str("  \r\n\t\x00\x07\x7f\u{0085}");
+        exact_with_noise.extend(ALL_17_BIDI_CHARS);
+        assert_eq!(sanitize_proxy_error(&exact_with_noise, PROXY_ERROR_MAX_CHARS), exact);
+
+        let over = std::iter::repeat_n(scalar, PROXY_ERROR_MAX_CHARS + 1).collect::<String>();
+        let bounded = sanitize_proxy_error(&over, PROXY_ERROR_MAX_CHARS);
+        assert_eq!(bounded.chars().count(), PROXY_ERROR_MAX_CHARS);
+        assert!(bounded.ends_with('…'));
+        assert!(!bounded.ends_with(" …"));
+    }
+
+    // Degenerate caps and empty/invisible inputs.
+    assert_eq!(sanitize_proxy_error("http://u:p@127.0.0.1:7890", 0), "");
+    assert_eq!(sanitize_proxy_error("http://u:p@127.0.0.1:7890", 1), "…");
+    assert_eq!(sanitize_proxy_error("\u{202E}\r\n\x00", PROXY_ERROR_MAX_CHARS), "");
+
+    // Empty username, empty password, wrapped punctuation, and mixed email + proxy URLs.
+    assert_eq!(
+        mask_proxy_credentials("http://user:@127.0.0.1:7890"),
+        "http://***@127.0.0.1:7890"
+    );
+    assert_eq!(
+        mask_proxy_credentials("http://:secret@127.0.0.1:7890"),
+        "http://***@127.0.0.1:7890"
+    );
+    assert_eq!(
+        mask_proxy_credentials("[http://alice:pw@127.0.0.1:7890] <https://bob:pw2@127.0.0.1:8080>"),
+        "[http://***@127.0.0.1:7890] <https://***@127.0.0.1:8080>"
+    );
+    assert_eq!(
+        mask_proxy_credentials("contact ops@example.com via socks5://u:p@127.0.0.1:1080"),
+        "contact ops@example.com via socks5://***@127.0.0.1:1080"
+    );
+    assert_eq!(
+        mask_proxy_credentials("\"http://alice:pw@127.0.0.1:7890"),
+        "\"http://***@127.0.0.1:7890"
+    );
+}

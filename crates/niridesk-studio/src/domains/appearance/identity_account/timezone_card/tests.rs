@@ -357,7 +357,7 @@ fn hostname_validator_accepts_rfc1123_bounds_and_rejects_injection_paths_units()
         ("HOST-01", true),
         ("a-b-c", true),
         ("  my-host  ", true),
-        ("\u{00A0}my-host\u{3000}", true),
+        ("\u{00A0}my-host\u{3000}", false),
         (max_63.as_str(), true),
         (mixed_63.as_str(), true),
         ("", false),

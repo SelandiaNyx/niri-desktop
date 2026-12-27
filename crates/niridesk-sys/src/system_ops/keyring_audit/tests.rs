@@ -442,4 +442,61 @@ fn polkit_pam_install_args_enforce_symlink_guard_and_preserve_special_paths() {
     assert_eq!(args[6], tricky_dst);
     assert_eq!(args[7], "/run/stage-2");
     assert_eq!(args[8], "/etc/pam.d/passwd");
+
+    // Paths containing newlines, tabs, and backslashes must also remain intact as raw argv entries.
+    let weird_src = "/run/user/1000/line1\nline2\t\\esc".to_string();
+    let weird_dst = "/etc/pam.d/greetd.bak\\1".to_string();
+    let weird_args = build_polkit_pam_install_args(&[(weird_src.clone(), weird_dst.clone())]);
+    assert_eq!(weird_args.len(), 7);
+    assert_eq!(weird_args[5], weird_src);
+    assert_eq!(weird_args[6], weird_dst);
+}
+
+#[test]
+fn pam_rule_parser_handles_crlf_auto_start_lookalikes_and_unicode_comments() {
+    // CRLF line endings must parse identically to LF for auth, session, and password rules.
+    let crlf = "auth optional pam_gnome_keyring.so\r\nsession optional pam_gnome_keyring.so auto_start\r\npassword optional /usr/lib/security/pam_gnome_keyring.so # sync\r\n";
+    assert!(pam_text_has_keyring_rule(crlf, "auth", false));
+    assert!(pam_text_has_keyring_rule(crlf, "session", true));
+    assert!(pam_text_has_keyring_rule(crlf, "password", false));
+
+    // Patchers handle CRLF inputs idempotently without losing existing rules.
+    let crlf_base = "auth include system-local-login\r\nsession include system-local-login\r\n";
+    let g_once = render_greetd_pam_with_keyring(crlf_base).unwrap();
+    let g_twice = render_greetd_pam_with_keyring(&g_once).unwrap();
+    assert_eq!(g_once, g_twice);
+    assert!(pam_text_has_keyring_rule(&g_once, "auth", false));
+    assert!(pam_text_has_keyring_rule(&g_once, "session", true));
+
+    // `auto_start` lookalike tokens must not satisfy `require_auto_start = true`.
+    for fake_arg in [
+        "session optional pam_gnome_keyring.so auto_start_extra\n",
+        "session optional pam_gnome_keyring.so no_auto_start\n",
+        "session optional pam_gnome_keyring.so auto_start=1\n",
+        "session optional pam_gnome_keyring.so only_if=login # auto_start\n",
+    ] {
+        assert!(
+            pam_text_has_keyring_rule(fake_arg, "session", false),
+            "module itself is valid in {fake_arg:?}"
+        );
+        assert!(
+            !pam_text_has_keyring_rule(fake_arg, "session", true),
+            "lookalike must not satisfy auto_start in {fake_arg:?}"
+        );
+    }
+
+    // Comments indented with Unicode whitespace must still be ignored.
+    for ws in ['\u{00A0}', '\u{2003}', '\u{3000}'] {
+        let commented = format!("{ws}# auth optional pam_gnome_keyring.so\n");
+        assert!(
+            !pam_text_has_keyring_rule(&commented, "auth", false),
+            "Unicode-indented comment U+{:04X} must be ignored",
+            ws as u32
+        );
+    }
+
+    // The greeter isolation template must never load pam_gnome_keyring.so in any PAM phase.
+    assert!(!pam_text_has_keyring_rule(GREETD_GREETER_PAM_TEMPLATE, "auth", false));
+    assert!(!pam_text_has_keyring_rule(GREETD_GREETER_PAM_TEMPLATE, "session", false));
+    assert!(!pam_text_has_keyring_rule(GREETD_GREETER_PAM_TEMPLATE, "password", false));
 }

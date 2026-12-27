@@ -440,3 +440,56 @@ fn calendar_panel_copy_and_dynamic_labels_are_strict_single_language() {
         assert!(validate_single_language_copy(UiLocale::EnUs, en_dyn).is_ok());
     }
 }
+
+#[test]
+fn format_ymd_handles_extreme_years_and_single_digit_components() {
+    assert_eq!(format_ymd(0, 1, 1), "0000-01-01");
+    assert_eq!(format_ymd(1, 2, 3), "0001-02-03");
+    assert_eq!(format_ymd(9999, 12, 31), "9999-12-31");
+    assert_eq!(format_ymd(10000, 1, 1), "10000-01-01");
+}
+
+#[test]
+fn reminder_input_parser_handles_mixed_bidi_controls_combining_and_unicode_whitespace() {
+    // Valid time prefix followed by only whitespace, controls, and Bidi markers is rejected.
+    assert_eq!(parse_reminder_input("08:15 \u{200B}\u{202E}\x1b\u{00A0}\u{3000}"), None);
+    assert_eq!(parse_reminder_input("23：59\t\u{202A}\x00\u{FEFF}\r\n"), None);
+
+    // Combining marks and non-Latin scripts survive sanitization intact.
+    assert_eq!(
+        parse_reminder_input("09:30 Cafe\u{0301} — Привет"),
+        Some((Some("09:30".to_string()), "Cafe\u{0301} — Привет".to_string()))
+    );
+    assert_eq!(
+        sanitize_reminder_title("a\u{0301}\u{200B}b\u{0308}"),
+        "a\u{0301}b\u{0308}"
+    );
+
+    // Re-sanitizing an already sanitized title is strictly idempotent.
+    for raw in [
+        "  \u{202E}周会\r\n\t讨论\x07\u{2069}  ",
+        "14:30 \u{00A0}同步\u{2003}进度\u{FEFF}",
+        "Cafe\u{0301} 日本語 🚀",
+    ] {
+        let once = sanitize_reminder_title(raw);
+        let twice = sanitize_reminder_title(&once);
+        assert_eq!(once, twice, "non-idempotent sanitization for {raw:?}");
+    }
+}
+
+#[test]
+fn step_year_month_multi_year_rollover_and_round_trip_invariants() {
+    for (y, m, delta, expected) in [
+        (2024, 1, 0, (2024, 1)),
+        (2024, 12, 1, (2025, 1)),
+        (2025, 1, -1, (2024, 12)),
+        (2024, 6, 24, (2026, 6)),
+        (2024, 6, -24, (2022, 6)),
+        (2000, 1, -1, (1999, 12)),
+        (1999, 12, 1, (2000, 1)),
+    ] {
+        assert_eq!(step_year_month(y, m, delta), expected, "{y}-{m:02} + {delta}");
+        let (ny, nm) = step_year_month(y, m, delta);
+        assert_eq!(step_year_month(ny, nm, -delta), (y, m), "round-trip {y}-{m:02} + {delta}");
+    }
+}

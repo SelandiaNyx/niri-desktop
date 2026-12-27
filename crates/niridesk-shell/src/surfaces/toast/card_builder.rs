@@ -54,6 +54,17 @@ pub(super) fn sanitize_toast_text(s: &str, max_chars: usize, single_line: bool) 
     out
 }
 
+/// Sanitize and trim a toast action button label, returning `None` if empty/whitespace/Bidi-only.
+pub(super) fn sanitize_action_label(lbl: &str) -> Option<String> {
+    let cleaned = sanitize_toast_text(lbl, 32, true);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn toast_item_sig(item: &ToastItem, loc: UiLocale) -> u64 {
     let mut h = DefaultHasher::new();
     loc.as_code().hash(&mut h);
@@ -211,7 +222,9 @@ pub(super) fn build_toast_card(
             act_row.append(&otp_btn);
         }
         for (k, lbl) in item.actions.iter().take(3) {
-            let act_snip = sanitize_toast_text(lbl, 32, true);
+            let Some(act_snip) = sanitize_action_label(lbl) else {
+                continue;
+            };
             let b = gtk4::Button::with_label(&act_snip);
             b.add_css_class("nd-action-btn");
             b.add_css_class("nd-user-content");
@@ -232,7 +245,9 @@ pub(super) fn build_toast_card(
             });
             act_row.append(&b);
         }
-        card.append(&act_row);
+        if act_row.first_child().is_some() {
+            card.append(&act_row);
+        }
     }
 
     card

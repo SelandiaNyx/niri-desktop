@@ -429,3 +429,58 @@ fn recorder_target_and_codec_index_mappings_round_trip_and_clamp() {
         assert_eq!(index_to_codec(out_of_range), RecordCodec::Auto);
     }
 }
+
+#[test]
+fn sanitize_and_formatters_handle_combining_marks_idempotence_and_edge_bounds() {
+    let hostile = "  e\u{0301}\u{202E}ok\x00\x1b[31m\t\r\n中😀\u{2066}\u{FEFF}\u{00A0}end  ";
+    let once_err = sanitize_error_text(hostile, 64);
+    assert_eq!(sanitize_error_text(&once_err, 64), once_err);
+    assert_no_control_or_bidi(&once_err);
+    assert_eq!(once_err, "e\u{0301}ok[31m 中😀 end");
+
+    let hostile_path = "/dir/e\u{0301}\u{202E}file\t\n\x07\x7f\u{0085}.mp4";
+    let once_path = sanitize_path_display(hostile_path);
+    assert_eq!(sanitize_path_display(&once_path), once_path);
+    assert_no_control_or_bidi(&once_path);
+    assert_eq!(once_path, "/dir/e\u{0301}file  .mp4");
+
+    // Multi-byte scalar boundary caps at max_chars = 1 and 2 with trailing noise.
+    assert_eq!(sanitize_error_text("中\u{202E}\x00", 1), "中");
+    assert_eq!(sanitize_error_text("😀\u{202E}\x00", 1), "😀");
+    assert_eq!(sanitize_error_text("中a", 1), "…");
+    assert_eq!(sanitize_error_text("😀a", 1), "…");
+    assert_eq!(sanitize_error_text("中\u{200B} ", 2), "中");
+    assert_eq!(sanitize_error_text("中 a", 2), "中…");
+
+    // `sanitize_path_display` preserves combining marks and normal spaces across noise.
+    let exact_rtl = "مجلد\u{202E}ملف";
+    let clean_rtl = sanitize_path_display(exact_rtl);
+    assert_eq!(clean_rtl, "مجلدملف");
+    assert_no_control_or_bidi(&clean_rtl);
+
+    // Exact ERROR_TEXT_MAX_CHARS vs +1 boundary on recorder and daemon-reply formatters.
+    let exact = "x".repeat(ERROR_TEXT_MAX_CHARS);
+    let over = "x".repeat(ERROR_TEXT_MAX_CHARS + 1);
+    for loc in UiLocale::ALL {
+        let rec_exact = format_recorder_error(&exact, loc);
+        let rec_over = format_recorder_error(&over, loc);
+        assert!(rec_exact.ends_with(&exact), "locale={loc:?} rec_exact={rec_exact:?}");
+        assert!(!rec_exact.ends_with('…'));
+        assert!(rec_over.ends_with('…'));
+        assert_no_control_or_bidi(&rec_exact);
+        assert_no_control_or_bidi(&rec_over);
+
+        let reply_exact = format_unexpected_daemon_reply(&exact, loc);
+        let reply_over = format_unexpected_daemon_reply(&over, loc);
+        assert!(reply_exact.ends_with(&exact), "locale={loc:?} reply_exact={reply_exact:?}");
+        assert!(!reply_exact.ends_with('…'));
+        assert!(reply_over.ends_with('…'));
+        assert_no_control_or_bidi(&reply_exact);
+        assert_no_control_or_bidi(&reply_over);
+
+        for fps in [0_u32, 60, 144, u32::MAX] {
+            let status = format_recording_started_status(fps, loc);
+            assert!(status.contains(&fps.to_string()), "fps={fps} missing in {status:?}");
+        }
+    }
+}

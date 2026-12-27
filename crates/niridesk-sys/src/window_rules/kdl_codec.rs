@@ -22,6 +22,81 @@ use super::validation::{
 };
 
 const MAX_CUSTOM_WINDOW_RULES: usize = 256;
+/// Upper bound on `#` delimiter count for KDL raw strings (`r###"..."###`) to match `kdl_syntax.rs`.
+const MAX_KDL_RAW_HASHES: usize = 64;
+
+fn is_raw_string_prefix_start(bytes: &[u8], i: usize) -> bool {
+    i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'-')
+}
+
+/// Lexer state tracking nested `/* ... */` comments, `"..."` strings, and `r#"..."#` raw strings
+/// across line boundaries (matching `health_audit::types_and_guards::kdl_syntax::KdlScanState`).
+#[derive(Default)]
+struct KdlScanState {
+    block_comment_depth: usize,
+    in_string: bool,
+    escaped: bool,
+    raw_hashes: Option<usize>,
+}
+
+impl KdlScanState {
+    fn is_top_level(&self) -> bool {
+        self.block_comment_depth == 0 && !self.in_string && self.raw_hashes.is_none()
+    }
+
+    /// Scan `bytes`, updating comment/string state and returning the top-level `{` - `}` delta.
+    fn scan_slice(&mut self, bytes: &[u8]) -> Result<i32, SystemOpsError> {
+        let (len, mut i, mut brace_delta) = (bytes.len(), 0_usize, 0_i32);
+        while i < len {
+            if self.block_comment_depth > 0 {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    self.block_comment_depth += 1; i += 2;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    self.block_comment_depth -= 1; i += 2;
+                } else { i += 1; }
+                continue;
+            }
+            if let Some(hashes) = self.raw_hashes {
+                if bytes[i] == b'"' {
+                    let mut m = 0_usize;
+                    while m < hashes && i + 1 + m < len && bytes[i + 1 + m] == b'#' { m += 1; }
+                    if m == hashes { i += 1 + hashes; self.raw_hashes = None; continue; }
+                }
+                i += 1; continue;
+            }
+            if self.in_string {
+                let b = bytes[i]; i += 1;
+                if self.escaped { self.escaped = false; }
+                else if b == b'\\' { self.escaped = true; }
+                else if b == b'"' { self.in_string = false; }
+                continue;
+            }
+            match bytes[i] {
+                b'/' if i + 1 < len && bytes[i + 1] == b'/' => {
+                    i += 2;
+                    while i < len && bytes[i] != b'\n' { i += 1; }
+                }
+                b'/' if i + 1 < len && bytes[i + 1] == b'*' => { self.block_comment_depth += 1; i += 2; }
+                b'r' if is_raw_string_prefix_start(bytes, i) => {
+                    let (mut hashes, mut j) = (0_usize, i + 1);
+                    while j < len && bytes[j] == b'#' {
+                        hashes += 1;
+                        if hashes > MAX_KDL_RAW_HASHES {
+                            return Err(SystemOpsError::Validation("KDL raw string delimiter exceeds max hash count".into()));
+                        }
+                        j += 1;
+                    }
+                    if j < len && bytes[j] == b'"' { self.raw_hashes = Some(hashes); i = j + 1; } else { i += 1; }
+                }
+                b'"' => { self.in_string = true; self.escaped = false; i += 1; }
+                b'{' => { brace_delta += 1; i += 1; }
+                b'}' => { brace_delta -= 1; i += 1; }
+                _ => i += 1,
+            }
+        }
+        Ok(brace_delta)
+    }
+}
 
 fn render_single_rule_kdl(rule: &CustomWindowRule) -> Vec<String> {
     let mut lines = Vec::with_capacity(10);
@@ -36,34 +111,19 @@ fn render_single_rule_kdl(rule: &CustomWindowRule) -> Vec<String> {
     }
     lines.push(match_line);
 
-    if rule.open_floating {
-        lines.push("    open-floating true".to_string());
-    }
-    if rule.open_maximized {
-        lines.push("    open-maximized true".to_string());
-    }
-    if rule.open_fullscreen {
-        lines.push("    open-fullscreen true".to_string());
-    }
-    if let Some(opacity) = rule.opacity
-        && opacity.is_finite()
-    {
+    if rule.open_floating { lines.push("    open-floating true".to_string()); }
+    if rule.open_maximized { lines.push("    open-maximized true".to_string()); }
+    if rule.open_fullscreen { lines.push("    open-fullscreen true".to_string()); }
+    if let Some(opacity) = rule.opacity && opacity.is_finite() {
         let clamped = opacity.clamp(MIN_WINDOW_RULE_OPACITY, MAX_WINDOW_RULE_OPACITY);
         lines.push(format!("    opacity {clamped:.2}"));
     }
     if rule.block_out_from_screencast {
         lines.push("    block-out-from \"screen-capture\"".to_string());
     }
-    if let Some(prop) = rule.default_column_width_proportion
-        && prop.is_finite()
-    {
-        let clamped = prop.clamp(
-            MIN_WINDOW_RULE_COLUMN_PROPORTION,
-            MAX_WINDOW_RULE_COLUMN_PROPORTION,
-        );
-        lines.push(format!(
-            "    default-column-width {{ proportion {clamped:.2}; }}"
-        ));
+    if let Some(prop) = rule.default_column_width_proportion && prop.is_finite() {
+        let clamped = prop.clamp(MIN_WINDOW_RULE_COLUMN_PROPORTION, MAX_WINDOW_RULE_COLUMN_PROPORTION);
+        lines.push(format!("    default-column-width {{ proportion {clamped:.2}; }}"));
     }
     if let Some(ref ws) = rule.open_on_workspace {
         lines.push(format!("    open-on-workspace \"{}\"", escape_kdl_string(ws)));
@@ -118,41 +178,39 @@ pub fn render_custom_window_rules_block(
 }
 
 fn find_marker_line_span(raw: &str) -> Result<Option<(usize, usize)>, SystemOpsError> {
-    let mut begin_byte: Option<usize> = None;
-    let mut end_byte: Option<usize> = None;
-    let mut offset = 0_usize;
-
+    let (mut begin_byte, mut end_byte, mut offset) = (None, None, 0_usize);
+    let mut state = KdlScanState::default();
     for segment in raw.split_inclusive('\n') {
-        let line_no_nl = segment.trim_end_matches(&['\r', '\n'][..]).trim();
-        if line_no_nl == CUSTOM_WINDOW_RULES_BEGIN_MARKER {
-            if begin_byte.is_some() {
-                return Err(SystemOpsError::Validation(
-                    "duplicate BEGIN NIRIDESK CUSTOM WINDOW RULES marker in custom window rules KDL"
-                        .into(),
-                ));
+        let line_end = offset + segment.len();
+        if state.is_top_level() {
+            let line_no_nl = segment.trim_end_matches(['\r', '\n']).trim();
+            if line_no_nl == CUSTOM_WINDOW_RULES_BEGIN_MARKER {
+                if begin_byte.is_some() {
+                    return Err(SystemOpsError::Validation("duplicate BEGIN NIRIDESK CUSTOM WINDOW RULES marker in custom window rules KDL".into()));
+                }
+                begin_byte = Some(offset);
+                offset = line_end;
+                continue;
+            } else if line_no_nl == CUSTOM_WINDOW_RULES_END_MARKER {
+                if begin_byte.is_none() || end_byte.is_some() {
+                    return Err(SystemOpsError::Validation("unmatched END NIRIDESK CUSTOM WINDOW RULES marker in custom window rules KDL".into()));
+                }
+                end_byte = Some(line_end);
+                offset = line_end;
+                continue;
+            } else if line_no_nl.starts_with("//") {
+                offset = line_end;
+                continue;
             }
-            begin_byte = Some(offset);
-        } else if line_no_nl == CUSTOM_WINDOW_RULES_END_MARKER {
-            if begin_byte.is_none() || end_byte.is_some() {
-                return Err(SystemOpsError::Validation(
-                    "unmatched END NIRIDESK CUSTOM WINDOW RULES marker in custom window rules KDL"
-                        .into(),
-                ));
-            }
-            end_byte = Some(offset + segment.len());
         }
-        offset += segment.len();
+        let _ = state.scan_slice(segment.as_bytes())?;
+        offset = line_end;
     }
-
     match (begin_byte, end_byte) {
         (None, None) => Ok(None),
         (Some(b), Some(e)) => Ok(Some((b, e))),
-        (Some(_), None) => Err(SystemOpsError::Validation(
-            "unclosed BEGIN NIRIDESK CUSTOM WINDOW RULES marker in custom window rules KDL".into(),
-        )),
-        (None, Some(_)) => Err(SystemOpsError::Validation(
-            "unmatched END NIRIDESK CUSTOM WINDOW RULES marker in custom window rules KDL".into(),
-        )),
+        (Some(_), None) => Err(SystemOpsError::Validation("unclosed BEGIN NIRIDESK CUSTOM WINDOW RULES marker in custom window rules KDL".into())),
+        (None, Some(_)) => Err(SystemOpsError::Validation("unmatched END NIRIDESK CUSTOM WINDOW RULES marker in custom window rules KDL".into())),
     }
 }
 
@@ -274,19 +332,33 @@ pub fn parse_custom_window_rules_from_kdl(raw: &str) -> Vec<CustomWindowRule> {
     let section = &raw[begin_idx..end_idx];
 
     let mut rules = Vec::new();
-    let mut skip_next_rule_block = false;
-    let mut in_raw_block = false;
-    let mut brace_depth = 0_i32;
-    let mut raw_buf = String::new();
-    let mut fallback_idx = 1_usize;
-
-    for raw_line in section.lines() {
+    let (mut skip_next_rule_block, mut in_raw_block, mut brace_depth) = (false, false, 0_i32);
+    let (mut raw_buf, mut fallback_idx, mut state) = (String::new(), 1_usize, KdlScanState::default());
+    // Use `split_inclusive('\n')` so trailing `\` escapes before newlines survive lexer tracking.
+    for segment in section.split_inclusive('\n') {
+        let raw_line = segment.trim_end_matches(['\r', '\n']);
         let trimmed = raw_line.trim();
-        if trimmed == CUSTOM_WINDOW_RULES_BEGIN_MARKER || trimmed == CUSTOM_WINDOW_RULES_END_MARKER
-        {
+        if !state.is_top_level() {
+            let Ok(delta) = state.scan_slice(segment.as_bytes()) else { return Vec::new(); };
+            if in_raw_block {
+                raw_buf.push_str(raw_line);
+                raw_buf.push('\n');
+                brace_depth += delta;
+                if brace_depth <= 0 && state.is_top_level() {
+                    if let Some(parsed) = parse_raw_window_rule_block(&raw_buf, fallback_idx) {
+                        rules.push(parsed);
+                        fallback_idx += 1;
+                    }
+                    in_raw_block = false;
+                    brace_depth = 0;
+                    raw_buf.clear();
+                }
+            }
             continue;
         }
-
+        if trimmed == CUSTOM_WINDOW_RULES_BEGIN_MARKER || trimmed == CUSTOM_WINDOW_RULES_END_MARKER {
+            continue;
+        }
         if let Some(json_str) = trimmed.strip_prefix(WINDOW_RULE_META_PREFIX) {
             if let Ok(parsed) = serde_json::from_str::<CustomWindowRule>(json_str.trim())
                 && let Ok(clean) = validate_custom_window_rule(&parsed)
@@ -300,62 +372,41 @@ pub fn parse_custom_window_rules_from_kdl(raw: &str) -> Vec<CustomWindowRule> {
             }
             skip_next_rule_block = false;
         }
-
         if skip_next_rule_block {
             let uncommented = trimmed.strip_prefix("//").map_or(trimmed, str::trim);
             if uncommented.starts_with("window-rule") && uncommented.contains('{') {
                 brace_depth = count_kdl_braces_outside_quotes(uncommented);
-                if brace_depth <= 0 {
-                    brace_depth = 0;
-                    skip_next_rule_block = false;
-                }
+                if brace_depth <= 0 { brace_depth = 0; skip_next_rule_block = false; }
                 continue;
             }
             if brace_depth > 0 {
                 brace_depth += count_kdl_braces_outside_quotes(uncommented);
-                if brace_depth <= 0 {
-                    brace_depth = 0;
-                    skip_next_rule_block = false;
-                }
+                if brace_depth <= 0 { brace_depth = 0; skip_next_rule_block = false; }
                 continue;
             }
-            if !trimmed.is_empty() && !trimmed.starts_with("//") {
-                skip_next_rule_block = false;
-            } else {
-                continue;
-            }
+            if !trimmed.is_empty() && !trimmed.starts_with("//") { skip_next_rule_block = false; } else { continue; }
         }
-
-        if !in_raw_block {
-            if trimmed.starts_with("window-rule") && trimmed.contains('{') {
-                in_raw_block = true;
-                raw_buf.clear();
-                raw_buf.push_str(raw_line);
-                raw_buf.push('\n');
-                brace_depth = count_kdl_braces_outside_quotes(trimmed);
-                if brace_depth <= 0 {
-                    if let Some(parsed) = parse_raw_window_rule_block(&raw_buf, fallback_idx) {
-                        rules.push(parsed);
-                        fallback_idx += 1;
-                    }
-                    in_raw_block = false;
-                    brace_depth = 0;
-                    raw_buf.clear();
-                }
-            }
-        } else {
+        if trimmed.starts_with("//") { continue; }
+        let Ok(delta) = state.scan_slice(segment.as_bytes()) else { return Vec::new(); };
+        if !in_raw_block && trimmed.starts_with("window-rule") && trimmed.contains('{') {
+            in_raw_block = true;
+            raw_buf.clear();
             raw_buf.push_str(raw_line);
             raw_buf.push('\n');
-            brace_depth += count_kdl_braces_outside_quotes(trimmed);
-            if brace_depth <= 0 {
-                if let Some(parsed) = parse_raw_window_rule_block(&raw_buf, fallback_idx) {
-                    rules.push(parsed);
-                    fallback_idx += 1;
-                }
-                in_raw_block = false;
-                brace_depth = 0;
-                raw_buf.clear();
+            brace_depth = delta;
+        } else if in_raw_block {
+            raw_buf.push_str(raw_line);
+            raw_buf.push('\n');
+            brace_depth += delta;
+        }
+        if in_raw_block && brace_depth <= 0 && state.is_top_level() {
+            if let Some(parsed) = parse_raw_window_rule_block(&raw_buf, fallback_idx) {
+                rules.push(parsed);
+                fallback_idx += 1;
             }
+            in_raw_block = false;
+            brace_depth = 0;
+            raw_buf.clear();
         }
     }
 
@@ -363,36 +414,7 @@ pub fn parse_custom_window_rules_from_kdl(raw: &str) -> Vec<CustomWindowRule> {
 }
 
 fn count_kdl_braces_outside_quotes(line: &str) -> i32 {
-    let mut delta = 0_i32;
-    let mut in_quote = false;
-    let mut escaped = false;
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
-        if in_quote {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_quote = false;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
-            break;
-        }
-        match ch {
-            '"' => in_quote = true,
-            '{' => delta += 1,
-            '}' => delta -= 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    delta
+    KdlScanState::default().scan_slice(line.as_bytes()).unwrap_or(0)
 }
 
 /// Upsert or remove the `// BEGIN NIRIDESK CUSTOM WINDOW RULES` .. `// END NIRIDESK CUSTOM WINDOW RULES`

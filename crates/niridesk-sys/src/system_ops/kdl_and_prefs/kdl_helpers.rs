@@ -108,7 +108,7 @@ pub(super) fn kdl_line_opens_block(line: &str, keyword: &str) -> bool {
     let Some(idx) = find_kdl_token(line, keyword) else {
         return false;
     };
-    line[idx + keyword.len()..].contains('{')
+    count_kdl_braces_outside_quotes(&line[idx + keyword.len()..]).0 > 0
 }
 
 pub(super) fn find_kdl_token(line: &str, keyword: &str) -> Option<usize> {
@@ -196,18 +196,22 @@ pub(super) fn extract_all_kdl_quoted(s: &str) -> Vec<String> {
     while let Some(c) = chars.next() {
         if c == '"' {
             let mut cur = String::new();
+            let mut closed = false;
             while let Some(inner) = chars.next() {
                 if inner == '\\' {
                     if let Some(decoded) = decode_kdl_escape(&mut chars) {
                         cur.push(decoded);
                     }
                 } else if inner == '"' {
+                    closed = true;
                     break;
                 } else {
                     cur.push(inner);
                 }
             }
-            out.push(cur);
+            if closed {
+                out.push(cur);
+            }
         }
     }
     out

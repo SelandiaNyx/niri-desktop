@@ -430,3 +430,82 @@ fn resolve_host_theme_targets_returns_absolute_paths_under_xdg_or_home() {
     assert_ne!(targets.niri_theme_kdl, targets.alacritty_toml);
     assert_ne!(targets.gtk3_css, targets.gtk4_css);
 }
+
+#[test]
+fn is_safe_abs_executable_and_path_lookup_reject_bidi_control_and_traversal() {
+    let tmp = TempDir::new("bidi-exec");
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let real_bin = bin_dir.join("valid-tool");
+    write_file_with_mode(&real_bin, 0o755);
+    let non_exec = bin_dir.join("plain.txt");
+    write_file_with_mode(&non_exec, 0o644);
+
+    assert!(is_safe_abs_executable(&real_bin));
+    assert!(!is_safe_abs_executable(&non_exec));
+    assert!(!is_safe_abs_executable(&bin_dir));
+    assert!(!is_safe_abs_executable(Path::new("valid-tool")));
+    assert!(!is_safe_abs_executable(Path::new("/tmp/../bin/valid-tool")));
+
+    for bad_path in [
+        "/tmp/bad\u{200b}bin",
+        "/tmp/bad\u{202e}bin",
+        "/tmp/bad\u{2066}bin",
+        "/tmp/bad\u{feff}bin",
+        "/tmp/bad\u{0085}bin",
+        "/tmp/bad\x00bin",
+    ] {
+        assert!(!is_safe_abs_executable(Path::new(bad_path)), "must reject {bad_path:?}");
+    }
+
+    let search = format!("::{}::/nonexistent-niridesk-dir", bin_dir.to_string_lossy());
+    assert_eq!(
+        resolve_binary_in_dirs("valid-tool", None, Some(OsStr::new(&search))),
+        Some(real_bin)
+    );
+    assert!(executable_in_path("valid-tool", Some(&search)));
+    assert!(!executable_in_path("plain.txt", Some(&search)));
+
+    for bad_name in [
+        "valid\u{200b}tool",
+        "valid\u{202e}tool",
+        "valid\u{2066}tool",
+        "valid\u{feff}tool",
+        "valid\u{009b}tool",
+        "dir/valid-tool",
+    ] {
+        assert_eq!(resolve_binary_in_dirs(bad_name, Some(&bin_dir), Some(OsStr::new(&search))), None);
+        assert!(!executable_in_path(bad_name, Some(&search)));
+    }
+}
+
+#[test]
+fn build_studio_launch_spec_edge_combinations_and_unicode_bin_path() {
+    // Tab preserved even when invalid card_id is dropped; warm activation also drops bad card_id.
+    let spec = build_studio_launch_spec(
+        Path::new("/usr/bin/niridesk-studio"),
+        Some(StudioTab::Home),
+        Some("bad\u{202e}id"),
+        None,
+        false,
+    );
+    assert!(!spec.use_systemd_scope);
+    assert_eq!(spec.args, vec!["--tab", "home"]);
+
+    let warm = build_studio_launch_spec_for_activation(
+        Path::new("/usr/bin/niridesk-studio"),
+        Some(StudioTab::Appearance),
+        Some("../escape"),
+        Some("/nonexistent-bin"),
+        true,
+        true,
+    );
+    assert!(!warm.use_systemd_scope);
+    assert_eq!(warm.args, vec!["--tab", "appearance"]);
+
+    // Welcome launch falls back to direct execution when systemd-run cannot be resolved.
+    let welcome = build_studio_welcome_launch_spec(Path::new("/opt/中文/studio"), None, true);
+    assert!(!welcome.use_systemd_scope);
+    assert_eq!(welcome.program, "/opt/中文/studio");
+    assert_eq!(welcome.args, vec!["--welcome"]);
+}

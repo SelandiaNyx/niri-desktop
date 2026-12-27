@@ -146,6 +146,14 @@ pub(crate) fn validate_proxy_env_dropin_text(raw: &str) -> Result<(), SystemOpsE
                         "environment variable '{key}' has empty value on line {line_no}"
                     )));
                 }
+                if unquoted
+                    .chars()
+                    .any(crate::text_sanitize::is_bidi_or_invisible_format)
+                {
+                    return Err(SystemOpsError::Validation(format!(
+                        "invisible or Bidi override characters are forbidden in environment variable '{key}' on line {line_no}"
+                    )));
+                }
             }
         }
     }

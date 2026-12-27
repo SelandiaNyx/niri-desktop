@@ -426,3 +426,192 @@ fn rule_count_cap_id_bounds_and_canonical_17_char_bidi_sanitization() {
     many.truncate(MAX_NOTIFICATION_RULES);
     assert!(upsert_silence_app_rule(&mut many, "New App").is_err());
 }
+
+#[test]
+fn dnd_schedule_wraps_minute_inputs_defaults_partial_json_and_sets_0600() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let wrap = DndScheduleConfig {
+        quiet_hours_enabled: true,
+        start_minute: 1439,
+        end_minute: 0,
+    };
+    assert!(wrap.is_quiet_at_minute(1439));
+    assert!(!wrap.is_quiet_at_minute(0));
+    assert!(!wrap.is_quiet_at_minute(1438));
+    // Minute-of-day wraps modulo 1440.
+    assert!(wrap.is_quiet_at_minute(1440 + 1439));
+    assert!(!wrap.is_quiet_at_minute(1440));
+
+    // Out-of-range start/end clamp to 1439 inside is_quiet_at_minute.
+    let clamped = DndScheduleConfig {
+        quiet_hours_enabled: true,
+        start_minute: 5000,
+        end_minute: 9000,
+    };
+    assert!(!clamped.is_quiet_at_minute(1439));
+
+    let dir = std::env::temp_dir().join(format!(
+        "niridesk-dnd-perm-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("dnd_schedule.json");
+
+    // Partial JSON object `{}` fills serde defaults cleanly.
+    fs::write(&path, "{}").unwrap();
+    assert_eq!(load_dnd_schedule_from(&path), DndScheduleConfig::default());
+
+    // Whitespace-only JSON degrades safely to default.
+    fs::write(&path, "   \n\t  ").unwrap();
+    assert_eq!(load_dnd_schedule_from(&path), DndScheduleConfig::default());
+
+    // Atomic save enforces owner-only 0600 permissions.
+    save_dnd_schedule_to(&path, &wrap).unwrap();
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sanitize_helpers_cover_zero_cap_unicode_truncation_and_swaync_id_bounds() {
+    use super::engine::escape_regex_literal;
+    use super::sanitize::{
+        MAX_NOTIFICATION_RULE_ID_BYTES, sanitize_notification_rule_label, sanitize_swaync_rule_id,
+    };
+
+    assert_eq!(sanitize_notification_rule_label("hello", 0), "");
+    // Unicode whitespace collapses to single ASCII space; trailing space after cap is trimmed.
+    assert_eq!(
+        sanitize_notification_rule_label("ab\u{2003}cd\u{00A0}ef\u{3000}gh", 3),
+        "ab"
+    );
+    // Multi-byte CJK/emoji truncation respects char boundaries, never panicking on UTF-8.
+    assert_eq!(sanitize_notification_rule_label("你好🐱世界", 3), "你好🐱");
+
+    // Valid keys up to exact 256-byte limit are preserved verbatim; 257-byte keys are hashed.
+    let exact_id = "k".repeat(MAX_NOTIFICATION_RULE_ID_BYTES);
+    assert_eq!(sanitize_swaync_rule_id(&exact_id), exact_id);
+    let over_id = "k".repeat(MAX_NOTIFICATION_RULE_ID_BYTES + 1);
+    let norm_over = sanitize_swaync_rule_id(&over_id);
+    assert!(norm_over.starts_with("swaync-"));
+    assert!(norm_over.len() <= MAX_NOTIFICATION_RULE_ID_BYTES);
+    assert!(sanitize_swaync_rule_id("").starts_with("swaync-rule-"));
+    assert!(sanitize_swaync_rule_id("\u{202E}\u{200B}").starts_with("swaync-rule-"));
+    assert!(sanitize_swaync_rule_id("a\nb\x1bc\0d").starts_with("swaync-"));
+
+    // All 12 regex metacharacters are escaped verbatim.
+    assert_eq!(
+        escape_regex_literal(r"\.*+?()[]^$|"),
+        r"\\\.\*\+\?\(\)\[\]\^\$\|"
+    );
+}
+
+#[test]
+fn swaync_json_import_multiline_body_fault_isolation_and_store_clearing() {
+    use super::engine::build_silence_app_rule;
+
+    let swaync = serde_json::json!({
+        "notification-visibility": {
+            "not-an-object": "skip-me",
+            "disabled-rule": { "state": "disabled", "app-name": ".*" },
+            "ignored-beats-urgency": { "state": "ignored", "override-urgency": "critical", "app-name": "Spam" },
+            "muted-beats-urgency": { "state": "muted", "override-urgency": "low", "app-name": "Noisy" },
+            "promote-crit": { "state": "enabled", "override-urgency": "CRITICAL", "summary": "^alert$" },
+            "unknown-urg": { "state": "enabled", "override-urgency": "extreme", "app-name": "Other" },
+            "\u{202E}\x07": { "state": "muted", "app-name": "BidiApp", "body": "" }
+        }
+    });
+    let imported = NotificationRuleEngine::from_swaync_json(&swaync);
+    let rules = imported.rules();
+    assert_eq!(rules.len(), 6);
+    assert!(rules.iter().all(|r| !r.id.chars().any(char::is_control)));
+
+    // Disabled rule is skipped; ignored beats override-urgency.
+    let ign = imported.evaluate(&NotificationEvalInput {
+        app_name: "Spam",
+        summary: "x",
+        body: "y",
+        category: "",
+        desktop_entry: "",
+        urgency: 0,
+    });
+    assert!(!ign.show_popup && !ign.archive_to_drawer);
+
+    // Body regex is non-multiline while summary regex IS multiline (SwayNC parity).
+    let ml_engine = NotificationRuleEngine::new(vec![
+        NotificationRule {
+            id: "broken-re".into(),
+            name: "Broken".into(),
+            enabled: true,
+            app_name_regex: Some("(unclosed".into()),
+            summary_regex: None,
+            body_regex: None,
+            category_regex: None,
+            desktop_entry_regex: None,
+            urgency_regex: None,
+            action: NotificationRuleAction::IgnoreCompletely,
+        },
+        NotificationRule {
+            id: "body-no-ml".into(),
+            name: "Body non-multiline".into(),
+            enabled: true,
+            app_name_regex: None,
+            summary_regex: None,
+            body_regex: Some("^second$".into()),
+            category_regex: None,
+            desktop_entry_regex: None,
+            urgency_regex: None,
+            action: NotificationRuleAction::MuteToDrawer,
+        },
+        NotificationRule {
+            id: "sum-ml".into(),
+            name: "Summary multiline".into(),
+            enabled: true,
+            app_name_regex: None,
+            summary_regex: Some("^second$".into()),
+            body_regex: None,
+            category_regex: None,
+            desktop_entry_regex: None,
+            urgency_regex: None,
+            action: NotificationRuleAction::OverrideUrgency(9),
+        },
+    ]);
+    let d_body = ml_engine.evaluate(&NotificationEvalInput {
+        app_name: "App",
+        summary: "first\nsecond",
+        body: "first\nsecond",
+        category: "",
+        desktop_entry: "",
+        urgency: 7,
+    });
+    // Broken rule skipped; body `^second$` did NOT match multiline body; summary matched & clamped urgency to 2.
+    assert_eq!(d_body.matched_rule_id.as_deref(), Some("sum-ml"));
+    assert_eq!(d_body.effective_urgency, 2);
+
+    // Exact MAX_SILENCE_APP_NAME_CHARS (128 CJK chars) succeeds; 129 fails.
+    assert!(build_silence_app_rule(&"猫".repeat(128)).is_ok());
+    assert!(build_silence_app_rule(&"猫".repeat(129)).is_err());
+
+    // Saving empty list clears both SQLite and JSON so deleted rules are never resurrected.
+    let dir = std::env::temp_dir().join(format!(
+        "niridesk-notif-clear-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let json_path = dir.join("notification_rules.json");
+    let mut store = StateStore::open_in_memory().unwrap();
+    silence_app_in_store("ClearMe", Some(&mut store), Some(&json_path)).unwrap();
+    assert_eq!(NotificationRuleEngine::load(Some(&store), Some(&json_path)).rules().len(), 1);
+    NotificationRuleEngine::default().save(Some(&mut store), Some(&json_path)).unwrap();
+    assert!(NotificationRuleEngine::load(Some(&store), Some(&json_path)).rules().is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}

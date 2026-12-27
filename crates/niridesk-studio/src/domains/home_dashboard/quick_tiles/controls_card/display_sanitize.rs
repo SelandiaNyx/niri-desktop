@@ -23,11 +23,9 @@ pub(super) const TOAST_ERROR_MAX_CHARS: usize = 200;
 /// Sanitize untrusted external text (Wi-Fi SSIDs, peripheral names, IPC/I/O errors) for display
 /// inside single-line GTK labels, badges, or toast notifications.
 ///
-/// Kept local (delegating only the 17-char Bidi predicate) because non-`\r`/`\n`/`\t` control
-/// whitespace such as `\u{0085}` is intentionally dropped rather than collapsed to `' '`.
-///
-/// - Collapses `\r`, `\n`, `\t`, and non-control whitespace runs into a single ASCII space
-///   **before** filtering `is_control()`, trimming leading and trailing spaces.
+/// - Collapses all Unicode whitespace (including `\r`, `\n`, `\t`, `\x0B`, `\x0C`, `\u{0085}`)
+///   runs into a single ASCII space **before** filtering `is_control()`, trimming leading and
+///   trailing spaces.
 /// - Strips Unicode Bidi overrides/isolates/marks, zero-width formatters, and BOM
 ///   (`U+061C`, `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`)
 ///   as well as remaining C0/C1 control characters.
@@ -43,7 +41,9 @@ pub(super) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
     let mut prev_space = true;
 
     for c in raw.chars() {
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
+        // Check whitespace BEFORE `is_control()` so CR/LF/TAB/VT/FF/NEL collapse to `' '`
+        // instead of fusing adjacent words.
+        if c.is_whitespace() {
             if !prev_space {
                 cleaned.push(' ');
                 prev_space = true;
@@ -132,7 +132,7 @@ mod tests {
             "\u{2066}\u{2067}\u{2068}\u{2069}",
             "\0\x07\x1B\x7F\u{0085}\u{009B}F",
         );
-        assert_eq!(sanitize_display_text(hostile, 64), "ABCDEF");
+        assert_eq!(sanitize_display_text(hostile, 64), "ABCDE F");
     }
 
     #[test]

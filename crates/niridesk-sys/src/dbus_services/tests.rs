@@ -366,10 +366,13 @@ use tokio::net::UnixStream;
             sanitize_bounded_url("file:///tmp/cover.png", 128).as_deref(),
             Some("file:///tmp/cover.png")
         );
-        // NOTE: `sanitize_bounded_url` only checks scheme prefix and forbidden chars; bare `"https://"` is accepted.
-        assert_eq!(sanitize_bounded_url("https://", 128).as_deref(), Some("https://"));
         for bad_url in [
             "",
+            "http://",
+            "https://",
+            "http:///no-host",
+            "https://?query=1",
+            "file://",
             "javascript:alert(1)",
             "data:image/svg+xml;base64,AAAA",
             "ftp://example.com/a.png",
@@ -479,9 +482,8 @@ use tokio::net::UnixStream;
         let bz_prefix = "/org/bluez/";
         assert!(is_valid_bluez_path(&format!("{bz_prefix}{}", "a".repeat(256 - bz_prefix.len()))));
         assert!(!is_valid_bluez_path(&format!("{bz_prefix}{}", "a".repeat(257 - bz_prefix.len()))));
-        // NOTE: `is_valid_bluez_path` and `is_valid_mpris_bus_name` accept bare prefix-only strings.
-        assert!(is_valid_bluez_path("/org/bluez/"));
-        assert!(is_valid_mpris_bus_name("org.mpris.MediaPlayer2."));
+        assert!(!is_valid_bluez_path("/org/bluez/"));
+        assert!(!is_valid_mpris_bus_name("org.mpris.MediaPlayer2."));
 
         let mpris_prefix = "org.mpris.MediaPlayer2.";
         assert!(is_valid_mpris_bus_name(&format!("{mpris_prefix}{}", "a".repeat(255 - mpris_prefix.len()))));

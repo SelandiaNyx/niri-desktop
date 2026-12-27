@@ -13,6 +13,8 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::ptr::{self, NonNull};
 
+use niridesk_design::tokens::is_bidi_format_char;
+
 use crate::security::volatile_zeroize;
 
 use super::ffi::{
@@ -378,7 +380,15 @@ impl XkbKeyboardState {
         let parsed = CStr::from_bytes_until_nul(&utf8_buf[..=len])
             .ok()
             .and_then(|c| c.to_str().ok())
-            .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
+            .map(|s| {
+                s.chars()
+                    .filter(|&c| {
+                        !c.is_control()
+                            && !is_bidi_format_char(c)
+                            && !(c != ' ' && c.is_whitespace())
+                    })
+                    .collect::<String>()
+            })
             .unwrap_or_default();
         volatile_zeroize(&mut utf8_buf);
 

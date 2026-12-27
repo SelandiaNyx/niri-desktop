@@ -68,6 +68,7 @@ fn merge_cross_scope_root_pid(
     for (i, cg) in cgroups.iter().enumerate() {
         if let Some(CgroupGroupUnit::AppScope {
             root_pid: Some(rpid),
+            is_distinct_game_scope: false,
             ..
         }) = cg
         {
@@ -80,6 +81,13 @@ fn merge_cross_scope_root_pid(
             if let Some(&root_idx) = pid_to_idx.get(rpid)
                 && !is_session_barrier_process(&procs[root_idx])
                 && procs[root_idx].uid == procs[i].uid
+                && !matches!(
+                    cgroups[root_idx],
+                    Some(CgroupGroupUnit::AppScope {
+                        is_distinct_game_scope: true,
+                        ..
+                    })
+                )
             {
                 uf.union(root_idx, i);
             }
