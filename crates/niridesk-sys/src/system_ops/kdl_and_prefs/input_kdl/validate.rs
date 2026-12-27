@@ -31,7 +31,8 @@ impl InputSettingsKdl {
         {
             return Err(SystemOpsError::Validation("invalid XKB variant string".into()));
         }
-        if self.xkb_options.len() > 256
+        if (!self.xkb_options.is_empty() && self.xkb_options.trim().is_empty())
+            || self.xkb_options.len() > 256
             || !self
                 .xkb_options
                 .chars()

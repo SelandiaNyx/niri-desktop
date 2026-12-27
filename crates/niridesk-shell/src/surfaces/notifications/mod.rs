@@ -30,8 +30,6 @@ mod tests;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-#[cfg(test)]
-use gtk4::prelude::*;
 use niridesk_ipc::UiLocale;
 use tokio::sync::mpsc::UnboundedSender;
 

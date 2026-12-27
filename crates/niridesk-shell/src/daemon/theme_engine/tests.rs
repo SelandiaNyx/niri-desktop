@@ -273,7 +273,11 @@ fn disk_reload_font_sync_persists_and_handles_unicode_whitespace_and_size_bounds
     sync_appearance_fonts_from_disk(&mut appearance, &disk_cfg);
     assert_eq!(
         resolve_font_overrides_from_appearance(&appearance),
-        (Some("IBM Plex Sans"), Some("FiraCode Nerd Font"), Some(13.0))
+        (
+            Some("IBM Plex Sans".to_string()),
+            Some("FiraCode Nerd Font".to_string()),
+            Some(13.0),
+        )
     );
     assert_eq!(appearance.icon_theme.as_deref(), Some("Tela-dark"));
 
@@ -320,16 +324,29 @@ fn disk_reload_font_sync_persists_and_handles_unicode_whitespace_and_size_bounds
         assert_eq!(got, expected, "unexpected mono_size override for {sz:?}");
     }
 
-    // Bidi and control chars do not panic in `resolve_font_overrides_from_appearance`.
-    // NOTE: `resolve_font_overrides_from_appearance` does not strip Bidi/control chars; callers
-    // rely on upstream `AppearanceConfigFile` sanitization or CSS escaping.
+    // C0/DEL/C1 controls and canonical 17 Bidi/invisible format chars are stripped;
+    // empty results and sanitized default names normalize to `None`.
     let bidi_str: String = BIDI_17.iter().collect();
     let ctrl_str: String = all_controls_65().into_iter().collect();
     appearance.font = format!("Sans{bidi_str}");
     appearance.mono_font = format!("Mono{ctrl_str}");
     let (ui_ov, mono_ov, _) = resolve_font_overrides_from_appearance(&appearance);
-    assert!(ui_ov.is_some());
-    assert!(mono_ov.is_some());
+    assert_eq!(ui_ov.as_deref(), Some("Sans"));
+    assert_eq!(mono_ov.as_deref(), Some("Mono"));
+
+    appearance.font = bidi_str.clone();
+    appearance.mono_font = ctrl_str.clone();
+    assert_eq!(resolve_font_overrides_from_appearance(&appearance), (None, None, None));
+
+    appearance.font = format!(" \u{00A0}{bidi_str}Noto Sans CJK SC{ctrl_str}\u{3000} ");
+    appearance.mono_font = format!("{ctrl_str}JetBrainsMono Nerd Font{bidi_str}");
+    assert_eq!(resolve_font_overrides_from_appearance(&appearance), (None, None, None));
+
+    appearance.font = format!("IBM{bidi_str}\x00Plex");
+    appearance.mono_font = format!("Fira\x07{ctrl_str}Code");
+    let (ui_mid, mono_mid, _) = resolve_font_overrides_from_appearance(&appearance);
+    assert_eq!(ui_mid.as_deref(), Some("IBMPlex"));
+    assert_eq!(mono_mid.as_deref(), Some("FiraCode"));
 }
 
 #[test]

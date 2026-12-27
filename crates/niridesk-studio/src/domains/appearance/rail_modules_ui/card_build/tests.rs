@@ -394,12 +394,10 @@ fn build_capsule_enforces_limit_precedence_empty_label_and_id_collisions() {
 }
 
 #[test]
-fn build_capsule_label_cap_drifts_on_rail_layout_sanitize() {
-    // NOTE: Real mismatch between `build_capsule_from_inputs` (calls `sanitize_capsule_text`
-    // with `usize::MAX`) and `RailLayoutConfig::sanitized()` (delegates to
-    // `passkey::sanitize_label_text(raw, 8)`, which hard-truncates to 8 chars and trims trailing
-    // spaces without `'…'`). Users see a long label accepted, `id` derived from the first 18 ASCII
-    // chars, and then persistence silently rewrites `label` to `"My Long"` while keeping `id`.
+fn build_capsule_label_cap_matches_rail_layout_sanitize() {
+    // `build_capsule_from_inputs` caps `label` to 8 Unicode scalars (trimming trailing space
+    // without `'…'`) while deriving `id` from the full sanitized label (up to 18 ASCII chars),
+    // so `RailLayoutConfig::sanitized()` never silently mutates the label on save.
     let built = build_capsule_from_inputs(
         CapsuleKindChoice::LocalPort,
         "My Long API",
@@ -407,9 +405,10 @@ fn build_capsule_label_cap_drifts_on_rail_layout_sanitize() {
         &[],
         UiLocale::EnUs,
     )
-    .expect("long label currently passes build_capsule_from_inputs");
+    .expect("long label should construct with 8-char capped label");
     assert_eq!(built.id, "my_long_api");
-    assert_eq!(built.label, "My Long API");
+    assert_eq!(built.label, "My Long");
+    assert!(!built.label.contains('…'));
 
     let cfg = RailLayoutConfig {
         capsules: vec![built],
@@ -487,7 +486,7 @@ fn build_capsule_id_slug_handles_exact_18_char_boundary_and_punctuation() {
     .expect("punctuated label should succeed");
     assert!(!punct.id.starts_with('_'));
     assert!(!punct.id.ends_with('_'));
-    assert_eq!(punct.label, "My--API__v2!!");
+    assert_eq!(punct.label, "My--API_");
 }
 
 #[test]

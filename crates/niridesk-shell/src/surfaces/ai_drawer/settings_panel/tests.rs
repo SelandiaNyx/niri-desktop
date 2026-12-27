@@ -416,13 +416,36 @@ fn validate_settings_inputs_ssrf_boundaries_and_raw_preservation() {
             "expected EmptyModel for {empty_bidi_model:?}"
         );
     }
-    // NOTE: `validate_settings_inputs` still does not validate `api_key_env` identifiers.
-    let env_unvalidated = validate_settings_inputs(
-        "https://api.openai.com/v1",
-        "gpt-4o-mini",
+    // Non-empty `api_key_env` must be a strict POSIX identifier (`^[A-Za-z_][A-Za-z0-9_]{0,63}$`).
+    let max_env = "a".repeat(64);
+    let overlong_env = "a".repeat(65);
+    for bad_env in [
         "BAD ENV;\u{202E}KEY",
-    );
-    assert!(env_unvalidated.is_ok());
+        "BAD ENV",
+        "1OPENAI_KEY",
+        "OPENAI-API-KEY",
+        "OPENAI.KEY",
+        "OPENAI_KEY\u{202E}",
+        "\u{200B}OPENAI_KEY",
+        "OPENAI\x00KEY",
+        "OPENAI\nKEY",
+        "密钥",
+        overlong_env.as_str(),
+    ] {
+        assert_eq!(
+            validate_settings_inputs("https://api.openai.com/v1", "gpt-4o-mini", bad_env),
+            Err(CfgFeedback::InvalidApiKeyEnv),
+            "expected InvalidApiKeyEnv for {bad_env:?}"
+        );
+    }
+    for good_env in ["", "   ", "_", "a", "my_Key_09", max_env.as_str()] {
+        let res = validate_settings_inputs("https://api.openai.com/v1", "gpt-4o-mini", good_env);
+        assert_eq!(
+            res.map(|v| v.api_key_env),
+            Ok(good_env.trim().to_string()),
+            "expected Ok for api_key_env {good_env:?}"
+        );
+    }
 }
 
 #[test]

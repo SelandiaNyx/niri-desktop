@@ -34,7 +34,16 @@ const SANITIZED_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:
 
 fn is_safe_env_value(val: &OsStr) -> bool {
     let bytes = val.as_bytes();
-    !bytes.is_empty() && !bytes.iter().any(u8::is_ascii_control)
+    if bytes.is_empty() || bytes.iter().any(u8::is_ascii_control) {
+        return false;
+    }
+    // Reject canonical 17 Bidi/invisible format chars even when surrounded by non-UTF-8 POSIX bytes.
+    !bytes.utf8_chunks().any(|chunk| {
+        chunk
+            .valid()
+            .chars()
+            .any(crate::sanitize::is_bidi_or_invisible_format)
+    })
 }
 
 /// Reject raw `.` / `..` path segments without `Path::components()` normalizing internal `CurDir`.

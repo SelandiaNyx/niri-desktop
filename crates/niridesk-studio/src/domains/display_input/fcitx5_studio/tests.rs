@@ -311,47 +311,51 @@ fn trigger_hotkey_choice_from_core_handles_presets_whitespace_bidi_and_malformed
         assert_eq!(TriggerHotkeyChoice::from_core(&core), (variant, None));
     }
 
-    // NOTE: `TriggerHotkeyChoice::from_core` inspects only `trigger_keys.first()` without
-    // skipping empty/whitespace-only entries (unlike `Fcitx5CoreConfig::sanitized()`), so
-    // `["", "Shift_L"]` returns `(CtrlSpace, Some(""))` instead of recognizing `"Shift_L"`.
+    // `TriggerHotkeyChoice::from_core` skips empty/whitespace/invisible-only entries before
+    // matching, aligning with `Fcitx5CoreConfig::sanitized()`.
     let leading_blank = Fcitx5CoreConfig {
-        trigger_keys: vec!["   ".to_string(), "Shift_L".to_string()],
+        trigger_keys: vec!["".to_string(), "   ".to_string(), "\u{202E}\x07 ".to_string(), "Shift_L".to_string()],
         ..Fcitx5CoreConfig::default()
     };
     assert_eq!(
         TriggerHotkeyChoice::from_core(&leading_blank),
-        (TriggerHotkeyChoice::CtrlSpace, Some(String::new()))
+        (TriggerHotkeyChoice::ShiftL, None)
     );
 
-    // NOTE: `Fcitx5HotkeyPreset::from_fcitx_value` calls `.trim()` only and does NOT strip
-    // canonical 17 Bidi/invisible chars or C0/DEL/C1 controls, so callers must sanitize `Custom`.
+    // `Fcitx5HotkeyPreset::from_fcitx_value` strips the canonical 17 Bidi/invisible chars and
+    // C0/DEL/C1 controls via `sanitize_single_line(..., usize::MAX)` before matching.
     for ch in ALL_17_BIDI_CHARS {
         let raw = format!("Shift_L{ch}");
         let core = Fcitx5CoreConfig {
-            trigger_keys: vec![raw.clone()],
+            trigger_keys: vec![raw],
             ..Fcitx5CoreConfig::default()
         };
         assert_eq!(
             TriggerHotkeyChoice::from_core(&core),
-            (TriggerHotkeyChoice::CtrlSpace, Some(raw)),
+            (TriggerHotkeyChoice::ShiftL, None),
             "bidi={ch:?}"
         );
     }
     for ch in c0_del_c1_controls() {
-        if ch.is_whitespace() {
-            continue;
-        }
         let raw = format!("Shift_L{ch}");
         let core = Fcitx5CoreConfig {
-            trigger_keys: vec![raw.clone()],
+            trigger_keys: vec![raw],
             ..Fcitx5CoreConfig::default()
         };
         assert_eq!(
             TriggerHotkeyChoice::from_core(&core),
-            (TriggerHotkeyChoice::CtrlSpace, Some(raw)),
+            (TriggerHotkeyChoice::ShiftL, None),
             "ctrl={ch:?}"
         );
     }
+    let tainted_custom = Fcitx5CoreConfig {
+        trigger_keys: vec!["Meta\u{202E}+Z\x07".to_string()],
+        ..Fcitx5CoreConfig::default()
+    };
+    assert_eq!(
+        TriggerHotkeyChoice::from_core(&tainted_custom),
+        (TriggerHotkeyChoice::CtrlSpace, Some("Meta+Z".to_string()))
+    );
 }
 
 #[test]

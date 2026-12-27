@@ -49,6 +49,7 @@ use widgets_wire::{PanelWireCtx, wire_panel_signals};
 pub(crate) enum CfgFeedback {
     InvalidUrl,
     EmptyModel,
+    InvalidApiKeyEnv,
     Saved,
 }
 

@@ -92,13 +92,18 @@ impl WallpaperStateFile {
 
     /// Persist a single per-scene property override into `extra["scene_properties"][canonical_key]`.
     pub fn set_scene_property(&mut self, canonical_key: &str, prop_key: &str, value: &str) {
+        let has_forbidden = |s: &str| {
+            s.chars()
+                .any(|c| c.is_control() || crate::text_sanitize::is_bidi_or_invisible_format(c))
+        };
         let key = canonical_key.trim().trim_end_matches('/');
         let pkey = prop_key.trim();
         if key.is_empty()
             || pkey.is_empty()
             || pkey.contains('=')
-            || pkey.contains('\0')
-            || value.contains('\0')
+            || has_forbidden(canonical_key)
+            || has_forbidden(prop_key)
+            || has_forbidden(value)
         {
             return;
         }

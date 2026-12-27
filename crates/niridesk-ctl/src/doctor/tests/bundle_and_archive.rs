@@ -1,0 +1,397 @@
+//! Shared synthetic fixtures plus PII redaction and `.tar.gz` doctor bundle integrity tests.
+//!
+//! - **Owns**: `temp_dir`, `sample_ctx`, `sample_report` helpers and tests for
+//!   `doctor::{redact,archive}`.
+//! - **Does NOT own**: Live host mutations, sysfs topology probes, or CLI/IPC tests.
+//! - **Safety boundary**: All temporary files and directories are cleaned up at test exit.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use flate2::read::GzDecoder;
+use tar::Archive;
+
+use super::*;
+
+pub(super) fn temp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "niridesk-doctor-{tag}-{}-{nanos}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+pub(super) fn sample_ctx() -> RedactionContext {
+    RedactionContext {
+        username: Some("aliceuser".into()),
+        home_dir: Some("/home/aliceuser".into()),
+        hostname: Some("workstation99".into()),
+    }
+}
+
+pub(super) fn sample_report() -> DoctorReport {
+    DoctorReport {
+        version: "0.2.0".into(),
+        redactions_applied: 3,
+        topology: DoctorTopology {
+            os_pretty_name: "Arch Linux".into(),
+            kernel_release: "6.14.2-zen1-1-zen".into(),
+            arch: "x86_64".into(),
+            mem_total_mib: 32768,
+            mem_available_mib: 24576,
+            zram_active: true,
+            cpu_model: "Sample CPU".into(),
+            cpu_online: "0-15".into(),
+            cpu_core_list: Some("0-7".into()),
+            cpu_atom_list: Some("8-15".into()),
+            cpu_lowpower_list: None,
+            scaling_governor: Some("powersave".into()),
+            sched_ext_state: "enabled".into(),
+            sched_ext_ops: Some("lavd".into()),
+            gpus: vec![
+                DoctorGpuEntry {
+                    card: "card0".into(),
+                    vendor_id: "0x8086".into(),
+                    device_id: "0x7d55".into(),
+                    driver: "xe".into(),
+                    runtime_status: "active".into(),
+                    connected_connectors: Some(1),
+                },
+                DoctorGpuEntry {
+                    card: "card1".into(),
+                    vendor_id: "0x1002".into(),
+                    device_id: "0x744c".into(),
+                    driver: "amdgpu".into(),
+                    runtime_status: "suspended".into(),
+                    connected_connectors: None,
+                },
+            ],
+        },
+        niri_validate: NiriValidateResult {
+            status: "ok".into(),
+            config_path: "/home/aliceuser/.config/niri/config.kdl".into(),
+            ok: true,
+            output: "config is valid".into(),
+        },
+        units: vec![DoctorUnitStatus {
+            id: "niridesk-shell.service".into(),
+            load_state: "loaded".into(),
+            active_state: "active".into(),
+            sub_state: "running".into(),
+            result: "success".into(),
+            n_restarts: 0,
+            memory_current_bytes: Some(96 * 1024 * 1024),
+        }],
+        shell: DoctorShellProbe {
+            reachable: true,
+            error: None,
+            ipc_rtt_us: Some(115),
+            uptime_ms: Some(12345),
+            rail_visible: Some(true),
+            rail_edge: Some("left".into()),
+            rail_style: Some("floating_islands".into()),
+            rail_show_telemetry: Some(true),
+            open_surfaces: vec![],
+            perf_mode: Some("balanced".into()),
+            perf_auto: Some(true),
+            idle_inhibited: Some(false),
+            dnd_enabled: Some(false),
+            unread_notifications: Some(0),
+            active_theme_preset: Some("niridesk_architectural".into()),
+            dark_mode: Some(true),
+            locale: Some("zh_CN".into()),
+            recording_active: Some(false),
+            tray_item_count: Some(2),
+            running_window_count: Some(3),
+            active_cast_count: Some(0),
+            active_cast_dynamic: Some(false),
+            overview_open: Some(false),
+        },
+        stage: DoctorStageProbe {
+            reachable: true,
+            error: None,
+            ipc_rtt_us: Some(92),
+            role: Some("full".into()),
+            bound_render_node: Some("/dev/dri/renderD129".into()),
+            main_device_matches: Some(true),
+            swap_interval: Some(0),
+            wallpaper_visible: Some(true),
+            rail_visible: Some(true),
+            rail_style: Some("floating_islands".into()),
+            dock_edge: Some("left".into()),
+            output_scale_120: Some(150),
+            output_policy: Some("primary".into()),
+            outputs: vec![niridesk_ipc::stage::StageOutputInfo {
+                registry_name: 1,
+                connector: Some("OUT-1".into()),
+                logical_w: 3072,
+                logical_h: 1728,
+                scale_120: 150,
+                refresh_mhz: 160_000,
+            }],
+        },
+        env_audit: DoctorEnvAudit {
+            vars: Default::default(),
+            niri_socket_set: true,
+            dbus_session_set: true,
+            binaries: Default::default(),
+        },
+        journal_included: true,
+        journal_warning_lines: 0,
+        journal_digest: "aliceuser@workstation99 /home/aliceuser/.config Authorization: Bearer abcdef123456\n".into(),
+        checks: vec![
+            DoctorCheck {
+                id: "niri-config".into(),
+                severity: CheckSeverity::Ok,
+                detail: "ok".into(),
+            },
+            DoctorCheck {
+                id: "shell-ipc".into(),
+                severity: CheckSeverity::Ok,
+                detail: "115us".into(),
+            },
+            DoctorCheck {
+                id: "stage-engine".into(),
+                severity: CheckSeverity::Ok,
+                detail: "92us".into(),
+            },
+        ],
+    }
+}
+
+#[test]
+fn redact_text_scrubs_pii_and_preserves_pci_bdf_and_semver() {
+    let ctx = sample_ctx();
+    let sample = "\
+user=aliceuser path=/home/aliceuser/src host=workstation99 other=/home/bobsmith/cfg
+Authorization: Bearer secret_token_value_99
+token=ghp_1234567890abcdefghijklmnop
+api_key=sk-abcdefghijklmnop
+ssid=\"MyHomeWifi5G\"
+serial=SN9876543210 machine-id=0123456789abcdef0123456789abcdef
+mac=aa:bb:cc:dd:ee:ff ipv4=192.168.1.42 ipv6=fe80::1ff:fe23:4567:890a
+keep pci=0000:03:00.0 usb=1532:00c5 kernel=6.14.2 ver=0.2.0 time=12:34:56
+";
+    let (redacted, count) = redact_text(sample, &ctx);
+    assert!(count >= 10, "expected >= 10 redactions, got {count}");
+    for forbidden in [
+        "aliceuser",
+        "bobsmith",
+        "workstation99",
+        "secret_token_value_99",
+        "ghp_",
+        "sk-abcdefghijklmnop",
+        "MyHomeWifi5G",
+        "SN9876543210",
+        "aa:bb:cc:dd:ee:ff",
+        "192.168.1.42",
+        "fe80::1ff:fe23:4567:890a",
+    ] {
+        assert!(!redacted.contains(forbidden), "leaked '{forbidden}' in:\n{redacted}");
+    }
+    for preserved in ["0000:03:00.0", "1532:00c5", "6.14.2", "0.2.0", "12:34:56"] {
+        assert!(
+            redacted.contains(preserved),
+            "expected '{preserved}' preserved in:\n{redacted}"
+        );
+    }
+    assert!(audit_no_pii_leaks(&redacted, &ctx).is_ok());
+    assert!(audit_no_pii_leaks("leaked /home/aliceuser/x", &ctx).is_err());
+    assert!(audit_no_pii_leaks("leaked ghp_1234567890", &ctx).is_err());
+    assert!(audit_no_pii_leaks("Authorization: Bearer rawsecret", &ctx).is_err());
+    assert!(audit_no_pii_leaks("Cookie: session_id=abc123; csrftoken=xyz789", &ctx).is_err());
+}
+
+#[test]
+fn redact_text_scrubs_multi_cookie_and_full_sensitive_headers() {
+    let ctx = sample_ctx();
+    let sample = "\
+Cookie: session_id=abc123; csrftoken=xyz789; theme=dark
+Set-Cookie: sid=secret999; Path=/; HttpOnly
+Proxy-Authorization: Basic dXNlcjpwYXNz
+X-Api-Key: secret_val_42
+X-Auth-Token: token_val_99
+";
+    let (redacted, count) = redact_text(sample, &ctx);
+    assert!(count >= 5, "expected >= 5 header redactions, got {count}");
+    for leaked in [
+        "abc123",
+        "csrftoken",
+        "xyz789",
+        "theme=dark",
+        "secret999",
+        "HttpOnly",
+        "dXNlcjpwYXNz",
+        "secret_val_42",
+        "token_val_99",
+    ] {
+        assert!(
+            !redacted.contains(leaked),
+            "sensitive header segment '{leaked}' leaked in:\n{redacted}"
+        );
+    }
+    assert!(audit_no_pii_leaks(&redacted, &ctx).is_ok());
+}
+
+#[test]
+fn write_doctor_bundle_creates_normalized_0600_tar_gz_and_rejects_symlinks() {
+    let dir = temp_dir("bundle");
+    let ctx = sample_ctx();
+    let report = sample_report();
+    let out_path = dir.join("support.tar.gz");
+
+    let outcome = write_doctor_bundle(&out_path, &report, &ctx).unwrap();
+    assert_eq!(outcome.entries, 9);
+    assert!(outcome.bytes > 0);
+    let mode = fs::metadata(&out_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "bundle archive must be 0600");
+
+    let gz = GzDecoder::new(File::open(&out_path).unwrap());
+    let mut ar = Archive::new(gz);
+    let mut names = BTreeSet::new();
+    for entry in ar.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let hdr = entry.header();
+        assert_eq!(hdr.uid().unwrap(), 0);
+        assert_eq!(hdr.gid().unwrap(), 0);
+        assert_eq!(hdr.mtime().unwrap(), 0);
+        let name = entry.path().unwrap().to_string_lossy().into_owned();
+        let mut body = String::new();
+        entry.read_to_string(&mut body).unwrap();
+        assert!(audit_no_pii_leaks(&body, &ctx).is_ok(), "PII leaked in {name}");
+        if name.ends_with(".json") {
+            let _: serde_json::Value = serde_json::from_str(&body)
+                .unwrap_or_else(|e| panic!("invalid JSON in {name}: {e}"));
+        }
+        names.insert(name);
+    }
+    assert_eq!(names.len(), 9);
+    assert!(names.contains("niridesk-doctor/manifest.json"));
+    assert!(names.contains("niridesk-doctor/summary.md"));
+    assert!(names.contains("niridesk-doctor/stage-snapshot.json"));
+    assert!(names.contains("niridesk-doctor/journal-errors.txt"));
+
+    // Symlink target must be rejected cleanly.
+    let link_path = dir.join("link.tar.gz");
+    symlink(&out_path, &link_path).unwrap();
+    assert!(write_doctor_bundle(&link_path, &report, &ctx).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn write_doctor_bundle_scrubs_pem_ssh_and_auth_headers_with_zero_pii_audit() {
+    let dir = temp_dir("bundle-hardened");
+    let ctx = sample_ctx();
+    let mut report = sample_report();
+    report.niri_validate.output = "\
+ok
+X-API-Key=niri_eq_secret_99
+X-Auth-Token: niri_colon_tok_77
+"
+    .into();
+    report.journal_digest = "\
+aliceuser@workstation99 /home/aliceuser/.ssh/id_ed25519
+-----BEGIN RSA PRIVATE KEY-----
+MIIEvFakeBundleRsaBodyLine==
+-----END RSA PRIVATE KEY-----
+-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEFakeBundle==
+-----END OPENSSH PRIVATE KEY-----
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl aliceuser@workstation99
+x-api-key: journal_api_secret_55
+x-auth-token=journal_auth_secret_44
+"
+    .into();
+
+    let out_path = dir.join("hardened.tar.gz");
+    let outcome = write_doctor_bundle(&out_path, &report, &ctx).unwrap();
+    assert!(outcome.redactions_applied > report.redactions_applied);
+
+    let gz = GzDecoder::new(File::open(&out_path).unwrap());
+    let mut ar = Archive::new(gz);
+    for entry in ar.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let name = entry.path().unwrap().to_string_lossy().into_owned();
+        let mut body = String::new();
+        entry.read_to_string(&mut body).unwrap();
+        assert!(
+            audit_no_pii_leaks(&body, &ctx).is_ok(),
+            "PII audit failed in {name}:\n{body}"
+        );
+        for leaked in [
+            "aliceuser",
+            "workstation99",
+            "niri_eq_secret_99",
+            "niri_colon_tok_77",
+            "MIIEvFakeBundleRsaBodyLine",
+            "b3BlbnNzaC1rZXktdjEFakeBundle",
+            "BEGIN RSA PRIVATE KEY",
+            "BEGIN OPENSSH PRIVATE KEY",
+            "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+            "journal_api_secret_55",
+            "journal_auth_secret_44",
+        ] {
+            assert!(!body.contains(leaked), "leaked '{leaked}' in {name}:\n{body}");
+        }
+    }
+
+    // Existing directory destination must be rejected cleanly.
+    let sub_dir = dir.join("existing-dir");
+    fs::create_dir_all(&sub_dir).unwrap();
+    assert!(write_doctor_bundle(&sub_dir, &report, &ctx).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn write_doctor_bundle_tar_headers_strip_host_metadata_and_match_manifest() {
+    let dir = temp_dir("bundle-meta");
+    let ctx = sample_ctx();
+    let report = sample_report();
+    let out_path = dir.join("meta.tar.gz");
+
+    let outcome = write_doctor_bundle(&out_path, &report, &ctx).unwrap();
+    assert_eq!(outcome.entries, 9);
+    assert_eq!(fs::metadata(&out_path).unwrap().permissions().mode() & 0o777, 0o600);
+
+    let gz = GzDecoder::new(File::open(&out_path).unwrap());
+    let mut ar = Archive::new(gz);
+    let mut actual_files = BTreeSet::new();
+    let mut manifest_files = BTreeSet::new();
+    for entry in ar.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let hdr = entry.header();
+        assert_eq!(hdr.uid().unwrap(), 0);
+        assert_eq!(hdr.gid().unwrap(), 0);
+        assert_eq!(hdr.mtime().unwrap(), 0);
+        assert_eq!(hdr.mode().unwrap() & 0o777, 0o644);
+        assert_eq!(hdr.username().unwrap().unwrap_or(""), "");
+        assert_eq!(hdr.groupname().unwrap().unwrap_or(""), "");
+        let name = entry.path().unwrap().to_string_lossy().into_owned();
+        let mut body = String::new();
+        entry.read_to_string(&mut body).unwrap();
+        assert!(audit_no_pii_leaks(&body, &ctx).is_ok(), "PII leaked in {name}");
+        if name == "niridesk-doctor/manifest.json" {
+            let val: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(val["schema"], "niridesk.doctor.v1");
+            for item in val["files"].as_array().unwrap() {
+                manifest_files.insert(item.as_str().unwrap().to_string());
+            }
+        }
+        actual_files.insert(name);
+    }
+    assert_eq!(manifest_files, actual_files);
+
+    let _ = fs::remove_dir_all(&dir);
+}

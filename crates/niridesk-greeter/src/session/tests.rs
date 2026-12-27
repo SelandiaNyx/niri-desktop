@@ -12,6 +12,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use super::*;
 
@@ -487,13 +488,32 @@ valid_whitespace:x:1007:1007:  Jane  :/home/j:/bin/zsh
     assert_eq!(users[1].username, "valid_whitespace");
     assert_eq!(users[1].display_name.as_deref(), Some("Jane"));
 
-    // NSS bounded enumeration: 0 returns None, small bound returns valid entries including root.
-    // NOTE: In `login_users.rs`, `run_getent_passwd_bounded(_max_bytes)` ignores its byte-limit
-    // parameter and caps strictly by `NSS_PASSWD_MAX_ENTRIES` (4096 records).
+    // NSS bounded enumeration: 0 returns None, small entry bound returns valid entries incl. root;
+    // `run_getent_passwd_bounded` enforces both `NSS_PASSWD_MAX_ENTRIES` (4096) and `max_bytes`.
     assert!(enumerate_nss_passwd_bounded(0).is_none());
     let passwd_out = enumerate_nss_passwd_bounded(64).expect("NSS passwd should yield entries");
     assert!(passwd_out.lines().any(|l| l.starts_with("root:")));
     assert!(passwd_out.lines().count() <= 64);
+    assert!(super::login_users::run_getent_passwd_bounded(Duration::from_millis(500), 0).is_none());
+    let byte_capped =
+        super::login_users::run_getent_passwd_bounded(Duration::from_millis(500), passwd_out.len())
+            .expect("NSS passwd within full byte budget should yield entries");
+    assert!(byte_capped.len() <= passwd_out.len());
+    if let Some(first_len) = byte_capped.lines().next().map(|l| l.len() + 1)
+        && first_len > 0
+    {
+        let tight =
+            super::login_users::run_getent_passwd_bounded(Duration::from_millis(500), first_len)
+                .expect("single-line byte budget should yield first NSS entry");
+        assert!(tight.len() <= first_len);
+        assert!(
+            super::login_users::run_getent_passwd_bounded(
+                Duration::from_millis(500),
+                first_len - 1
+            )
+            .is_none()
+        );
+    }
 
     let merged = "\
 root:x:0:0:root:/root:/usr/bin/bash

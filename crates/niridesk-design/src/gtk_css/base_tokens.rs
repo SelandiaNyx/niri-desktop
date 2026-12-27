@@ -17,11 +17,18 @@ fn finite_px(value: f32, fallback: f32) -> f32 {
     }
 }
 
-/// Strip control chars, canonical Bidi format chars, and `*`/`/` so untrusted or deserialized
-/// `preset_id` values can never break out of CSS `/* ... */` header comments.
+/// Strip control chars, canonical Bidi format chars, U+2028/U+2029, non-ASCII Unicode whitespace,
+/// and `*`/`/` so untrusted or deserialized `preset_id` values can never break out of CSS comments.
 pub(super) fn sanitize_css_comment_token(raw: &str) -> String {
     raw.chars()
-        .filter(|&c| !c.is_control() && !is_bidi_format_char(c) && c != '*' && c != '/')
+        .filter(|&c| {
+            !c.is_control()
+                && !is_bidi_format_char(c)
+                && !matches!(c, '\u{2028}' | '\u{2029}')
+                && !(!c.is_ascii() && c.is_whitespace())
+                && c != '*'
+                && c != '/'
+        })
         .collect()
 }
 

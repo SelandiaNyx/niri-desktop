@@ -24,6 +24,10 @@ use super::super::helpers::{
 use super::actions::PersistCfgFn;
 use super::layout::RailCardWidgets;
 
+/// Maximum display length enforced on built declarative capsule labels, matching
+/// `RailLayoutConfig::sanitized()` so persisted labels never silently mutate after creation.
+const MAX_CAPSULE_LABEL_CHARS: usize = 8;
+
 /// Sanitize via [`sanitize_capsule_input`] (which strips the canonical 17 Bidi/invisible format
 /// and control characters), then cap length by scalar count without appending `'…'`, trimming any
 /// trailing ASCII space exposed at the cut boundary.
@@ -59,11 +63,12 @@ pub(super) fn build_capsule_from_inputs(
             "Maximum of 4 custom capsules reached.",
         ));
     }
-    let label = sanitize_capsule_text(raw_label, usize::MAX);
+    let full_label = sanitize_capsule_text(raw_label, usize::MAX);
     let raw_tgt = sanitize_capsule_text(raw_target, usize::MAX);
-    if label.is_empty() {
+    if full_label.is_empty() {
         return Err(tr(loc, "请输入胶囊短名。", "Please enter a short label."));
     }
+    let label = sanitize_capsule_text(&full_label, MAX_CAPSULE_LABEL_CHARS);
     let probe = match kind {
         CapsuleKindChoice::LocalPort => {
             if !raw_tgt.bytes().all(|b| b.is_ascii_digit()) {
@@ -107,7 +112,7 @@ pub(super) fn build_capsule_from_inputs(
             }
         }
     };
-    let id = unique_capsule_id(&label, existing);
+    let id = unique_capsule_id(&full_label, existing);
     Ok(DeclarativeStatusCapsule {
         id,
         label,

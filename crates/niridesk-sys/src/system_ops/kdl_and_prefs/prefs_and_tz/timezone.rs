@@ -6,25 +6,32 @@
 //!   and `/etc/timezone`; system D-Bus `org.freedesktop.timedate1.SetTimezone`.
 //! - **Explicitly does NOT own**: Per-user clock override persistence (`language.rs`) or direct
 //!   writes to `/etc/localtime`.
-//! - **Safety invariants**: Validates IANA identifiers against length, traversal (`..`, `//`,
-//!   leading/trailing `/`), ASCII character allowlist, and file existence under
-//!   `/usr/share/zoneinfo`; passes `interactive = true` to `SetTimezone` for Polkit auth.
+//! - **Safety invariants**: Validates raw IANA identifiers before trimming ASCII spaces against
+//!   control chars, non-ASCII whitespace, length, traversal (`..`, `//`, leading/trailing `/`),
+//!   ASCII character allowlist, and file existence under `/usr/share/zoneinfo`; sanitizes and caps
+//!   echoed invalid inputs in error messages; passes `interactive = true` to `SetTimezone` for
+//!   Polkit auth.
 
 use std::fs;
 use std::path::Path;
 
 use crate::system_ops::SystemOpsError;
+use crate::text_sanitize::strip_bidi_and_controls;
 
 const ZONEINFO_ROOT: &str = "/usr/share/zoneinfo";
 
 /// Validate that `tz` is a safe, installed IANA timezone identifier under `/usr/share/zoneinfo`.
 pub fn is_valid_iana_timezone(tz: &str) -> bool {
-    // Reject control chars (including trailing `\n`/`\r`/`\t`) before trimming spaces so
-    // header/line-injection payloads never slip past the ASCII allowlist.
-    if tz.chars().any(char::is_control) {
+    // Reject control chars (including trailing `\n`/`\r`/`\t`) and non-ASCII Unicode whitespace
+    // before trimming ASCII spaces so header/line-injection or invisible-padding payloads never
+    // slip past the ASCII allowlist.
+    if tz
+        .chars()
+        .any(|c| c.is_control() || (c.is_whitespace() && !c.is_ascii()))
+    {
         return false;
     }
-    let trimmed = tz.trim();
+    let trimmed = tz.trim_matches(' ');
     if trimmed.is_empty()
         || trimmed.len() > 64
         || trimmed.starts_with('/')
@@ -114,12 +121,13 @@ pub fn list_available_timezones() -> Vec<String> {
 /// Switch the OS system timezone via `systemd-timedated` (`org.freedesktop.timedate1.SetTimezone`)
 /// with interactive Polkit authentication enabled.
 pub async fn set_system_timezone(tz: &str) -> Result<(), SystemOpsError> {
-    let clean = tz.trim();
-    if !is_valid_iana_timezone(clean) {
+    if !is_valid_iana_timezone(tz) {
+        let safe_tz = strip_bidi_and_controls(tz.trim(), 64);
         return Err(SystemOpsError::Validation(format!(
-            "invalid IANA timezone: {clean}"
+            "invalid IANA timezone: {safe_tz}"
         )));
     }
+    let clean = tz.trim_matches(' ');
     let conn = zbus::Connection::system().await?;
     conn.call_method(
         Some("org.freedesktop.timedate1"),

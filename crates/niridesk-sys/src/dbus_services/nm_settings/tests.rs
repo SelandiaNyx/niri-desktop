@@ -314,12 +314,15 @@ fn nm_connection_name_validator_checks_bidi_controls_whitespace_and_utf8_byte_ca
         validate_nm_connection_name_dbus("Wired connection 1").unwrap(),
         "Wired connection 1"
     );
-    // NOTE: `validate_nm_connection_name_dbus` returns the raw `name` slice untrimmed and checks
-    // UTF-8 byte length (`name.len() > 256`), whereas `MAX_NM_CONN_NAME_CHARS` is 128 chars.
+    // `validate_nm_connection_name_dbus` checks controls/Bidi before trimming, returns the trimmed
+    // slice, and checks UTF-8 byte length (`name.len() > 256`, vs `MAX_NM_CONN_NAME_CHARS` = 128).
     assert_eq!(
         validate_nm_connection_name_dbus("  家庭网络 🚀  ").unwrap(),
-        "  家庭网络 🚀  "
+        "家庭网络 🚀"
     );
+    assert!(validate_nm_connection_name_dbus("\n家庭网络").is_err());
+    assert!(validate_nm_connection_name_dbus("\u{202E}家庭网络").is_err());
+    assert!(validate_nm_connection_name_dbus("家庭网络\x07").is_err());
     assert_eq!(
         validate_nm_connection_name_dbus(&"w".repeat(256)).unwrap().len(),
         256

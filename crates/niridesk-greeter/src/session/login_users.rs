@@ -128,7 +128,17 @@ impl Drop for PwEntGuard {
 }
 
 /// Enumerate NSS `passwd` records purely via `libc::{setpwent, getpwent, endpwent}` (zero `getent`).
+#[cfg(test)]
 pub(super) fn enumerate_nss_passwd_bounded(max_entries: usize) -> Option<String> {
+    enumerate_nss_passwd_limited(max_entries, usize::MAX)
+}
+
+/// Enumerate NSS `passwd` records capped by both entry count and UTF-8 byte budget, stopping
+/// before appending any line that would exceed `max_bytes`.
+fn enumerate_nss_passwd_limited(max_entries: usize, max_bytes: usize) -> Option<String> {
+    if max_entries == 0 || max_bytes == 0 {
+        return None;
+    }
     let _guard = NSS_PASSWD_LOCK.lock().ok()?;
     // SAFETY: Protected by `NSS_PASSWD_LOCK`; `endpwent()` always runs on drop.
     unsafe {
@@ -160,22 +170,32 @@ pub(super) fn enumerate_nss_passwd_bounded(max_entries: usize) -> Option<String>
         let gecos = cstr_lossy(pw.pw_gecos);
         let dir = cstr_lossy(pw.pw_dir);
         let shell = cstr_lossy(pw.pw_shell);
-        out.push_str(&format!(
+        let line = format!(
             "{name}:x:{}:{}:{gecos}:{dir}:{shell}\n",
             pw.pw_uid, pw.pw_gid
-        ));
+        );
+        if out.len().saturating_add(line.len()) > max_bytes {
+            break;
+        }
+        out.push_str(&line);
     }
     if out.is_empty() { None } else { Some(out) }
 }
 
-/// Query NSS passwd records on a worker thread with a bounded wall-clock timeout so unreachable
-/// LDAP/SSSD backends can never stall the greeter UI.
-fn run_getent_passwd_bounded(timeout: Duration, _max_bytes: usize) -> Option<String> {
+/// Query NSS passwd records on a worker thread with a bounded wall-clock timeout and byte budget
+/// so unreachable LDAP/SSSD backends or huge directories cannot stall or bloat the greeter UI.
+pub(super) fn run_getent_passwd_bounded(timeout: Duration, max_bytes: usize) -> Option<String> {
+    if max_bytes == 0 {
+        return None;
+    }
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("niridesk-greeter-nss".to_string())
         .spawn(move || {
-            let _ = tx.send(enumerate_nss_passwd_bounded(NSS_PASSWD_MAX_ENTRIES));
+            let _ = tx.send(enumerate_nss_passwd_limited(
+                NSS_PASSWD_MAX_ENTRIES,
+                max_bytes,
+            ));
         })
         .ok()?;
     rx.recv_timeout(timeout).ok().flatten()

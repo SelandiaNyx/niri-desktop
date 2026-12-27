@@ -6,8 +6,9 @@
 //! - **Explicitly does NOT own**: `language.json` (`language.rs`), CSS generation
 //!   (`niridesk-design`), or Niri theme KDL rendering.
 //! - **Safety invariants**: Reads via `fs_safe::read_bytes_bounded_strict` (256 KiB cap,
-//!   `O_NOFOLLOW`), rejects non-finite floats before clamping to safe ranges, preserves unknown
-//!   keys via `#[serde(flatten)]`, and persists via `fs_safe::atomic_write_bytes_strict(..., true)`.
+//!   `O_NOFOLLOW`), sanitizes/clamps floats, mode strings, and Bidi/control chars identically on
+//!   both `load_from` and `save_to`, preserves unknown keys via `#[serde(flatten)]`, and persists
+//!   via `fs_safe::atomic_write_bytes_strict(..., true)`.
 
 use std::path::{Path, PathBuf};
 
@@ -160,50 +161,43 @@ impl AppearanceConfigFile {
         state_root_dir().join("appearance.json")
     }
 
-    pub fn load_from(path: &Path) -> Self {
-        crate::fs_safe::read_bytes_bounded_strict(path, 256 * 1024, true)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
-    }
-
-    pub fn save_to(&self, path: &Path) -> Result<(), SystemOpsError> {
-        let mut clamped = self.clone();
-        clamped.font_size = if clamped.font_size.is_finite() {
-            clamped.font_size.clamp(6.0, 48.0)
+    fn sanitize_in_place(&mut self) {
+        self.font_size = if self.font_size.is_finite() {
+            self.font_size.clamp(6.0, 48.0)
         } else {
-            Self::default().font_size
+            default_ui_font_size()
         };
-        clamped.mono_size = if clamped.mono_size.is_finite() {
-            clamped.mono_size.clamp(6.0, 48.0)
+        self.mono_size = if self.mono_size.is_finite() {
+            self.mono_size.clamp(6.0, 48.0)
         } else {
-            Self::default().mono_size
+            default_mono_font_size()
         };
-        clamped.font = strip_control_and_bidi(&clamped.font, 128);
-        clamped.mono_font = strip_control_and_bidi(&clamped.mono_font, 128);
-        clamped.icon_theme = clamped
+        self.font = strip_control_and_bidi(&self.font, 128);
+        self.mono_font = strip_control_and_bidi(&self.mono_font, 128);
+        self.icon_theme = self
             .icon_theme
+            .take()
             .map(|s| strip_control_and_bidi(&s, 128))
             .filter(|s| !s.is_empty());
-        clamped.opacity = if clamped.opacity.is_finite() {
-            clamped.opacity.clamp(0.65, 1.0)
+        self.opacity = if self.opacity.is_finite() {
+            self.opacity.clamp(0.65, 1.0)
         } else {
-            Self::default().opacity
+            default_panel_opacity()
         };
-        clamped.font_scale = if clamped.font_scale.is_finite() {
-            clamped.font_scale.clamp(0.85, 1.35)
+        self.font_scale = if self.font_scale.is_finite() {
+            self.font_scale.clamp(0.85, 1.35)
         } else {
-            Self::default().font_scale
+            default_font_scale()
         };
-        clamped.hue_nudge_deg = clamped
+        self.hue_nudge_deg = self
             .hue_nudge_deg
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(-30.0, 30.0));
-        clamped.chroma_scale = clamped
+        self.chroma_scale = self
             .chroma_scale
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.50, 1.35));
-        clamped.stage_ui_residence = match clamped
+        self.stage_ui_residence = match self
             .stage_ui_residence
             .trim()
             .to_ascii_lowercase()
@@ -220,17 +214,26 @@ impl AppearanceConfigFile {
             }
             _ => default_stage_ui_residence(),
         };
-        clamped.ui_gtk_renderer = match clamped
-            .ui_gtk_renderer
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
+        self.ui_gtk_renderer = match self.ui_gtk_renderer.trim().to_ascii_lowercase().as_str() {
             "vulkan_first" | "vulkan-first" | "vulkan" => "vulkan_first".to_string(),
             "gl_forced" | "gl-forced" | "gl" | "opengl" => "gl_forced".to_string(),
             "auto" | "automatic" => "auto".to_string(),
             _ => default_ui_gtk_renderer(),
         };
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let mut cfg: Self = crate::fs_safe::read_bytes_bounded_strict(path, 256 * 1024, true)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        cfg.sanitize_in_place();
+        cfg
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<(), SystemOpsError> {
+        let mut clamped = self.clone();
+        clamped.sanitize_in_place();
         let mut bytes = serde_json::to_vec_pretty(&clamped)?;
         bytes.push(b'\n');
         crate::fs_safe::atomic_write_bytes_strict(path, &bytes, 0o644, true)?;

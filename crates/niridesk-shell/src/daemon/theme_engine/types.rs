@@ -9,6 +9,7 @@
 use niridesk_design::{CornerProfile, EyeCareMode};
 use niridesk_ipc::{DockEdge, RailStyle, UiLocale};
 use niridesk_sys::AppearanceConfigFile;
+use niridesk_sys::text_sanitize::strip_bidi_and_controls;
 
 pub(in crate::daemon) const MAX_DYNAMIC_CSS_CACHE_ENTRIES: usize = 2;
 
@@ -124,15 +125,21 @@ pub(super) fn sync_appearance_fonts_from_disk(
     appearance.icon_theme = app_cfg.icon_theme.clone();
 }
 
-/// Extract explicit non-default font overrides from `user_state.appearance`.
+/// Strip C0/DEL/C1 controls and the canonical 17 Bidi/invisible format chars, then trim
+/// outer Unicode whitespace. Returns `None` when empty or equal to `default_family`.
+fn sanitize_font_override(raw: &str, default_family: &str) -> Option<String> {
+    let cleaned = strip_bidi_and_controls(raw, raw.len());
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty() && trimmed != default_family).then(|| trimmed.to_string())
+}
+
+/// Extract explicit non-default font overrides from `user_state.appearance`, stripping
+/// C0/DEL/C1 controls and the canonical 17 Bidi/invisible format chars.
 pub(super) fn resolve_font_overrides_from_appearance(
     appearance: &niridesk_sys::apps_and_store::state_store::MigratedAppearanceState,
-) -> (Option<&str>, Option<&str>, Option<f32>) {
-    let saved_ui = appearance.font.trim();
-    let ui_override = (!saved_ui.is_empty() && saved_ui != "Noto Sans CJK SC").then_some(saved_ui);
-    let saved_mono = appearance.mono_font.trim();
-    let mono_override = (!saved_mono.is_empty() && saved_mono != "JetBrainsMono Nerd Font")
-        .then_some(saved_mono);
+) -> (Option<String>, Option<String>, Option<f32>) {
+    let ui_override = sanitize_font_override(&appearance.font, "Noto Sans CJK SC");
+    let mono_override = sanitize_font_override(&appearance.mono_font, "JetBrainsMono Nerd Font");
     let mono_sz = appearance.mono_size;
     let mono_size_override =
         (mono_sz.is_finite() && (6.0..=32.0).contains(&mono_sz) && (mono_sz - 11.5).abs() > 0.05)

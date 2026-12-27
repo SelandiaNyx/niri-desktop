@@ -482,10 +482,23 @@ fn scene_properties_and_embedded_workshop_roots_enforce_safety_bounds() {
     assert_eq!(st.scene_property_value(wp_key, "a_key").as_deref(), Some("1"));
     assert_eq!(st.scene_property_value(wp_key, "bad=key"), None);
 
-    // NOTE: `scene_props.rs` rejects `=` and `\0` in property keys/values, but does not filter
-    // other C0/C1 control chars like `\n` or Bidi overrides.
+    // `set_scene_property` rejects `=`, all C0/DEL/C1 controls, and the 17 Bidi/invisible chars.
     st.set_scene_property(wp_key, "ctl_val", "a\nb\u{202E}");
-    assert_eq!(st.scene_property_value(wp_key, "ctl_val").as_deref(), Some("a\nb\u{202E}"));
+    assert_eq!(st.scene_property_value(wp_key, "ctl_val"), None);
+    for ch in all_65_controls() {
+        st.set_scene_property(wp_key, &format!("k{ch}"), "v");
+        st.set_scene_property(wp_key, "v_ctrl", &format!("a{ch}b"));
+        assert_eq!(st.scene_property_value(wp_key, &format!("k{ch}")), None);
+        assert_eq!(st.scene_property_value(wp_key, "v_ctrl"), None);
+    }
+    for ch in BIDI_CHARS {
+        st.set_scene_property(wp_key, &format!("bk{ch}"), "v");
+        st.set_scene_property(wp_key, "v_bidi", &format!("a{ch}b"));
+        assert_eq!(st.scene_property_value(wp_key, &format!("bk{ch}")), None);
+        assert_eq!(st.scene_property_value(wp_key, "v_bidi"), None);
+    }
+    st.set_scene_property(&format!("{wp_key}\u{202E}"), "k_bidi_wp", "v");
+    assert_eq!(st.scene_property_value(&format!("{wp_key}\u{202E}"), "k_bidi_wp"), None);
 
     assert!(st.reset_scene_properties(wp_key));
     assert!(!st.reset_scene_properties(wp_key));

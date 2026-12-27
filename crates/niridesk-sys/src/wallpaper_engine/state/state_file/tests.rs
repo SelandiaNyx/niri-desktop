@@ -429,13 +429,13 @@ fn scene_properties_crud_filters_invalid_keys_coerces_types_and_notes_unfiltered
     // without trimming, so padded lookup returns `None`.
     assert_eq!(st.scene_property_value(trimmed, " speed "), None);
 
-    // NOTE: `set_scene_property` only rejects `=` and `\0` in `prop_key` (and `\0` in `value`);
-    // other ASCII control chars (e.g. `\x07`) and Bidi formatting chars currently pass through.
-    st.set_scene_property(key, "bidi\u{202e}", "val\x07");
-    assert_eq!(
-        st.scene_property_value(trimmed, "bidi\u{202e}").as_deref(),
-        Some("val\x07")
-    );
+    // `set_scene_property` rejects `=`, all C0/DEL/C1 controls, and the 17 Bidi/invisible chars.
+    st.set_scene_property(key, "bidi\u{202e}", "val");
+    st.set_scene_property(key, "ctl_key", "val\x07");
+    st.set_scene_property(key, "bidi_val", "val\u{200b}");
+    assert_eq!(st.scene_property_value(trimmed, "bidi\u{202e}"), None);
+    assert_eq!(st.scene_property_value(trimmed, "ctl_key"), None);
+    assert_eq!(st.scene_property_value(trimmed, "bidi_val"), None);
     assert!(st.reset_scene_properties(key));
     st.set_scene_property(key, "speed", "1.5");
 

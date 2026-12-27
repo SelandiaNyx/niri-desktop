@@ -58,6 +58,7 @@ fn validate_ranges_rejects_invalid_xkb_accel_cursor_and_warp_values() {
         ("xkb_layout whitespace", |c| c.xkb_layout = "   ".into()),
         ("xkb_variant shell inject", |c| c.xkb_variant = "dvorak\n}".into()),
         ("xkb_options brace", |c| c.xkb_options = "grp:{bad}".into()),
+        ("xkb_options spaces only", |c| c.xkb_options = "   ".into()),
         ("track_layout invalid", |c| c.track_layout = "other".into()),
         ("repeat_delay low", |c| c.repeat_delay_ms = 50),
         ("repeat_rate high", |c| c.repeat_rate = 120),
@@ -92,11 +93,9 @@ fn validate_ranges_boundary_caps_and_exact_endpoints() {
         ("xkb_layout punctuation", |c| c.xkb_layout = "us,de-nodeadkeys_v2+alt".into()),
         ("xkb_variant empty", |c| c.xkb_variant.clear()),
         ("xkb_variant len 128", |c| c.xkb_variant = "v".repeat(128)),
+        ("xkb_options empty", |c| c.xkb_options.clear()),
         ("xkb_options len 256", |c| c.xkb_options = "o".repeat(256)),
         ("xkb_options colon space", |c| c.xkb_options = "grp:alt_shift_toggle caps:escape".into()),
-        // NOTE: `xkb_options` allows ASCII space without trimming check, so spaces-only passes
-        // `validate_ranges()` and is omitted by `render_kdl()`.
-        ("xkb_options spaces only", |c| c.xkb_options = "   ".into()),
         ("track_layout global", |c| c.track_layout = "global".into()),
         ("track_layout window", |c| c.track_layout = "window".into()),
         ("repeat_delay 100", |c| c.repeat_delay_ms = 100),
@@ -463,9 +462,9 @@ fn render_kdl_roundtrip_escapes_and_scroll_factor_omission_band() {
     };
     assert!(bad.render_kdl().is_err());
 
-    // Whitespace-only xkb_options and empty xcursor_theme are omitted when rendered.
+    // Empty xkb_options and empty xcursor_theme are omitted when rendered.
     let omitted_fields = InputSettingsKdl {
-        xkb_options: "   ".into(),
+        xkb_options: String::new(),
         xcursor_theme: String::new(),
         ..InputSettingsKdl::default()
     };

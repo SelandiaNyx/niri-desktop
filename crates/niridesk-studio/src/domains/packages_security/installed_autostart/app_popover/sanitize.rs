@@ -18,5 +18,10 @@ pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_displa
 
 /// Validate an XDG `.desktop` identifier before invoking backend autostart, GPU, or CPU APIs.
 pub(super) fn validate_app_desktop_id(desktop_id: &str) -> Result<(), String> {
+    if desktop_id.chars().count() > MAX_DESKTOP_ID_CHARS {
+        return Err(format!(
+            "desktop_id exceeds maximum length of {MAX_DESKTOP_ID_CHARS} characters"
+        ));
+    }
     validate_desktop_id(desktop_id).map_err(|e| e.to_string())
 }

@@ -196,6 +196,17 @@ pub(super) fn format_provider_status_text(
     }
 }
 
+/// Validate a strict POSIX environment variable identifier (`^[A-Za-z_][A-Za-z0-9_]{0,63}$`).
+fn is_valid_posix_env_var_name(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let Some((&first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    bytes.len() <= 64
+        && (first.is_ascii_alphabetic() || first == b'_')
+        && rest.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
 /// Validate raw entry values and return trimmed raw strings suitable for saving without
 /// display-layer truncation or redaction.
 pub(super) fn validate_settings_inputs(
@@ -212,6 +223,9 @@ pub(super) fn validate_settings_inputs(
     }
     if strip_bidi_controls_and_collapse_ws(&model).is_empty() {
         return Err(CfgFeedback::EmptyModel);
+    }
+    if !api_key_env.is_empty() && !is_valid_posix_env_var_name(&api_key_env) {
+        return Err(CfgFeedback::InvalidApiKeyEnv);
     }
     Ok(ValidatedSettingsInput {
         endpoint,
@@ -281,6 +295,15 @@ pub(super) fn apply_cfg_feedback(lbl: &gtk4::Label, state: Option<&CfgFeedback>,
                 loc,
                 "模型名称不能为空",
                 "Model identifier must not be empty",
+            ));
+            lbl.set_visible(true);
+        }
+        Some(CfgFeedback::InvalidApiKeyEnv) => {
+            lbl.add_css_class("error");
+            lbl.set_text(tr(
+                loc,
+                "密钥环境变量名格式无效：须以英文字母或下划线开头，仅含字母、数字和下划线（最多 64 个字符）",
+                "Invalid API key variable name: start with an ASCII letter or underscore, using only letters, digits, or underscores (max 64 chars)",
             ));
             lbl.set_visible(true);
         }

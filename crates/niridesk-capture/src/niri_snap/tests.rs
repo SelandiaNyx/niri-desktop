@@ -538,11 +538,29 @@ fn env_path_and_wayland_display_reject_bidi_and_control_characters() {
             "expected wayland display rejection: {bad:?}"
         );
     }
-    // NOTE: `is_safe_abs_env_path` / `is_safe_wayland_display` currently accept Unicode Bidi
-    // override/isolate characters (`\u{202E}`, `\u{2066}`..`\u{2069}`) in paths/display names.
+    // Canonical 17 Bidi/invisible format chars must be rejected in paths and display names.
+    for ch in crate::sanitize::BIDI_ALL_17.chars() {
+        let abs = format!("/tmp/dir{ch}x");
+        assert!(
+            !is_safe_abs_env_path(OsStr::new(&abs)),
+            "expected abs path Bidi rejection for U+{:04X}",
+            ch as u32
+        );
+        assert!(
+            !is_safe_wayland_display(OsStr::new(&abs)),
+            "expected abs wayland display Bidi rejection for U+{:04X}",
+            ch as u32
+        );
+        let rel = format!("wayland-{ch}1");
+        assert!(
+            !is_safe_wayland_display(OsStr::new(&rel)),
+            "expected rel wayland display Bidi rejection for U+{:04X}",
+            ch as u32
+        );
+    }
     for bidi in ["/tmp/dir\u{202E}", "/tmp/\u{2066}bin\u{2069}"] {
-        let _ = is_safe_abs_env_path(OsStr::new(bidi));
-        let _ = is_safe_wayland_display(OsStr::new(bidi));
+        assert!(!is_safe_abs_env_path(OsStr::new(bidi)));
+        assert!(!is_safe_wayland_display(OsStr::new(bidi)));
     }
     for bad_rel in ["wayland\t1", "wayland\r1", "wayland\x071"] {
         assert!(
@@ -550,5 +568,5 @@ fn env_path_and_wayland_display_reject_bidi_and_control_characters() {
             "expected rel display rejection: {bad_rel:?}"
         );
     }
-    let _ = is_safe_wayland_display(OsStr::new("wayland-\u{202E}1"));
+    assert!(!is_safe_wayland_display(OsStr::new("wayland-\u{202E}1")));
 }

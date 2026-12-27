@@ -124,11 +124,8 @@ pub(super) fn validate_nm_uuid(uuid: &str) -> Result<&str, SystemOpsError> {
 }
 
 pub(super) fn validate_nm_connection_name_dbus(name: &str) -> Result<&str, SystemOpsError> {
-    let trimmed = name.trim();
     if name.is_empty()
-        || trimmed.is_empty()
         || name.len() > 256
-        || name.contains('\0')
         || name
             .chars()
             .any(|c| c.is_control() || is_bidi_or_format_char(c))
@@ -137,7 +134,13 @@ pub(super) fn validate_nm_connection_name_dbus(name: &str) -> Result<&str, Syste
             "invalid NetworkManager connection name: {name:?}"
         )));
     }
-    Ok(name)
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(SystemOpsError::Validation(format!(
+            "invalid NetworkManager connection name: {name:?}"
+        )));
+    }
+    Ok(trimmed)
 }
 
 pub(super) fn is_uuid_or_path_active(

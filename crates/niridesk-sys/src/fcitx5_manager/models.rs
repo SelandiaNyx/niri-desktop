@@ -68,8 +68,8 @@ impl Fcitx5HotkeyPreset {
     }
 
     pub fn from_fcitx_value(raw: &str) -> Self {
-        let trimmed = raw.trim();
-        match trimmed {
+        let cleaned = crate::text_sanitize::sanitize_single_line(raw, usize::MAX);
+        match cleaned.as_str() {
             "Control+space" | "Ctrl+space" | "Control+Space" => Self::CtrlSpace,
             "Shift_L" => Self::ShiftL,
             "Super+space" | "Super+Space" => Self::SuperSpace,

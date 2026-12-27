@@ -455,9 +455,10 @@ fn validate_app_desktop_id_enforces_length_boundary_and_unicode_whitespace() {
 
     let over_len_id = format!("a{exact_len_id}");
     assert_eq!(over_len_id.chars().count(), MAX_DESKTOP_ID_CHARS + 1);
-    // NOTE: `validate_app_desktop_id` does not enforce `MAX_DESKTOP_ID_CHARS`;
-    // `MAX_DESKTOP_ID_CHARS` is only used as a display truncation cap in `sanitize_display_text`.
-    assert!(validate_app_desktop_id(&over_len_id).is_ok());
+    assert!(
+        validate_app_desktop_id(&over_len_id).is_err(),
+        "desktop_id exceeding MAX_DESKTOP_ID_CHARS must be rejected"
+    );
 
     for ws in [
         '\u{1680}', '\u{2000}', '\u{2028}', '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',

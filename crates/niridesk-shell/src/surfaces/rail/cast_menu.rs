@@ -51,7 +51,12 @@ impl CastMenuHost {
     /// Open (or refresh in-place) the non-focus-stealing Cast quick menu anchored near the rail edge.
     pub fn present(&self, model: &ShellModel) {
         self.dismiss();
-        let casts = model.niri.casts_sorted();
+        let casts: Vec<_> = model
+            .niri
+            .casts_sorted()
+            .into_iter()
+            .filter(|c| c.is_active)
+            .collect();
         if casts.is_empty() {
             return;
         }

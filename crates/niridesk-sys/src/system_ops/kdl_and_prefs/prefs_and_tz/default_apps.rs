@@ -5,11 +5,12 @@
 //!   for the 6 Studio-managed MIME categories.
 //! - **Explicitly does NOT own**: Extended MIME roles (`input_devices::mime_roles`), `.desktop`
 //!   file parsing, or JSON appearance/language preferences.
-//! - **Safety invariants**: Rejects empty, option-like (`-`), path-containing (`/`), or
-//!   non-`.desktop` entry IDs before spawning `xdg-mime`; launches via `cmd_env::sanitized_tokio_command`
-//!   (`SessionEnvScope::UserBus`, absolute binary resolution, cleared env) and bounds every subprocess
+//! - **Safety invariants**: Rejects control/Bidi/non-ASCII-whitespace characters before trimming,
+//!   rejects empty, overlong, option-like (`-`), hidden/empty-basename (`.`), path-containing (`/`),
+//!   or non-`.desktop` entry IDs before spawning `xdg-mime`; launches via `cmd_env::sanitized_tokio_command`
+//!   (`SessionEnvScope::UserBus`, absolute binary resolution, cleared env), bounds every subprocess
 //!   via `polkit::run_command_output_bounded_async` (hard timeout, `Stdio::null()`, `kill_on_drop(true)`,
-//!   and 256 KiB stdout/stderr pipe cap).
+//!   and 256 KiB stdout/stderr pipe cap), and sanitizes stderr before returning errors.
 
 use std::collections::HashMap;
 use std::io;
@@ -115,16 +116,29 @@ pub async fn set_default_app(
     role: DefaultAppRole,
     desktop_id: &str,
 ) -> Result<(), SystemOpsError> {
+    // Check controls, Bidi chars, and non-ASCII whitespace BEFORE trimming so leading/trailing
+    // whitespace-controls (`\t`, `\n`, `\r`, `\x0B`, `\x0C`, `\u{0085}`) and Unicode whitespace
+    // can never be silently stripped into an accepted ID.
+    if has_control_or_bidi(desktop_id)
+        || desktop_id
+            .chars()
+            .any(|c| c.is_whitespace() && !c.is_ascii())
+    {
+        let safe_id = strip_control_and_bidi(desktop_id.trim(), 128);
+        return Err(SystemOpsError::Validation(format!(
+            "invalid desktop entry ID: {safe_id}"
+        )));
+    }
     let trimmed = desktop_id.trim();
     if trimmed.is_empty()
         || trimmed.len() > 255
         || trimmed.starts_with('-')
+        || trimmed.starts_with('.')
         || !trimmed.ends_with(".desktop")
         || trimmed.contains('/')
         || trimmed.contains('\\')
         || trimmed.contains("..")
         || trimmed.chars().any(char::is_whitespace)
-        || has_control_or_bidi(trimmed)
     {
         let safe_id = strip_control_and_bidi(trimmed, 128);
         return Err(SystemOpsError::Validation(format!(
@@ -154,9 +168,10 @@ pub async fn set_default_app(
         other => SystemOpsError::CommandFailed(other.to_string()),
     })?;
     if !res.status.success() {
-        return Err(SystemOpsError::CommandFailed(
-            String::from_utf8_lossy(&res.stderr).trim().to_string(),
-        ));
+        let stderr = strip_control_and_bidi(&String::from_utf8_lossy(&res.stderr), 512)
+            .trim()
+            .to_string();
+        return Err(SystemOpsError::CommandFailed(stderr));
     }
     Ok(())
 }

@@ -104,20 +104,18 @@ fn typed_defaults_and_mode_helpers_match_expected_baselines() {
 
 #[test]
 fn appearance_is_dark_and_full_serde_roundtrip_boundaries() {
-    for mode in ["light", "LIGHT", "LiGhT"] {
+    for mode in ["light", "LIGHT", "LiGhT", " light ", "\tlight\n"] {
         let s = MigratedAppearanceState {
             color_mode: mode.into(),
             ..Default::default()
         };
         assert!(!s.is_dark(), "expected {mode:?} to be light");
     }
-    for mode in ["dark", "", "system", " light "] {
+    for mode in ["dark", "", "   ", "system"] {
         let s = MigratedAppearanceState {
             color_mode: mode.into(),
             ..Default::default()
         };
-        // NOTE: MigratedAppearanceState::is_dark() uses eq_ignore_ascii_case("light") without
-        // .trim(), so whitespace-padded " light " evaluates as dark (true).
         assert!(s.is_dark(), "expected {mode:?} to evaluate as dark");
     }
 
@@ -195,7 +193,7 @@ fn resolved_static_backdrop_prefers_existing_fallback_then_path_then_raw_fallbac
     };
     assert_eq!(primary_only.resolved_static_backdrop(), Some(primary));
 
-    // Neither file exists on disk, non-empty fallback -> returns fallback PathBuf.
+    // Neither file exists on disk -> returns None (only real files qualify).
     let missing_primary = tmp.path().join("missing-primary.png");
     let raw_fb_only = MigratedWallpaperState {
         selection: WallpaperSelection {
@@ -205,7 +203,7 @@ fn resolved_static_backdrop_prefers_existing_fallback_then_path_then_raw_fallbac
         },
         ..Default::default()
     };
-    assert_eq!(raw_fb_only.resolved_static_backdrop(), Some(missing_fb));
+    assert_eq!(raw_fb_only.resolved_static_backdrop(), None);
 
     // Empty selection -> None.
     assert_eq!(MigratedWallpaperState::default().resolved_static_backdrop(), None);
@@ -266,8 +264,7 @@ fn resolved_static_backdrop_handles_empty_fallback_directories_and_unicode_paths
     };
     assert_eq!(dir_primary_only.resolved_static_backdrop(), None);
 
-    // NOTE: resolved_static_backdrop() final branch only checks `!s.is_empty()` and does not
-    // verify `is_file()`, so a directory fallback is still returned when primary does not exist.
+    // Directory and whitespace-only fallbacks are rejected when primary does not exist.
     let dir_fb_no_primary = MigratedWallpaperState {
         selection: WallpaperSelection {
             path: tmp.path().join("absent.png").to_string_lossy().into_owned(),
@@ -276,7 +273,16 @@ fn resolved_static_backdrop_handles_empty_fallback_directories_and_unicode_paths
         },
         ..Default::default()
     };
-    assert_eq!(dir_fb_no_primary.resolved_static_backdrop(), Some(dir_path));
+    assert_eq!(dir_fb_no_primary.resolved_static_backdrop(), None);
+    let ws_fb_no_primary = MigratedWallpaperState {
+        selection: WallpaperSelection {
+            path: "   ".into(),
+            mode: "live".into(),
+            fallback: Some(" \t\n ".into()),
+        },
+        ..Default::default()
+    };
+    assert_eq!(ws_fb_no_primary.resolved_static_backdrop(), None);
 }
 
 #[test]

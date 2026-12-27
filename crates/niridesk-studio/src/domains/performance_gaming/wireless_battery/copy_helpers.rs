@@ -9,6 +9,7 @@ use niridesk_sys::{
 };
 
 use crate::domains::BadgeKind;
+use crate::domains::sanitize::sanitize_single_line;
 
 /// Classify a battery percentage (`0..=100`) into semantic badge severity (`Ok` >25%, `Warn` 11–25%, `Err` <=10%).
 pub const fn battery_percent_badge_kind(percent: u8) -> BadgeKind {
@@ -158,20 +159,14 @@ pub fn unreported_caption_copy(loc: UiLocale) -> &'static str {
 
 pub(super) fn format_device_raw_meta(dev: &WirelessBatteryDevice) -> Option<String> {
     let mut parts = Vec::with_capacity(3);
-    if let Some(ref vp) = dev.vid_pid
-        && !vp.trim().is_empty()
+    for val in [&dev.vid_pid, &dev.mac_address, &dev.dev_path]
+        .into_iter()
+        .flatten()
     {
-        parts.push(vp.trim().to_string());
-    }
-    if let Some(ref mac) = dev.mac_address
-        && !mac.trim().is_empty()
-    {
-        parts.push(mac.trim().to_string());
-    }
-    if let Some(ref path) = dev.dev_path
-        && !path.trim().is_empty()
-    {
-        parts.push(path.trim().to_string());
+        let clean = sanitize_single_line(val, usize::MAX);
+        if !clean.is_empty() {
+            parts.push(clean);
+        }
     }
     if parts.is_empty() {
         None

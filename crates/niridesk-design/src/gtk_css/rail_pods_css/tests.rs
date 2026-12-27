@@ -581,12 +581,16 @@ fn rail_pods_css_theme_flag_branches_and_untrusted_font_and_preset_inputs() {
         assert!(!first_line.contains(ch), "header leaked U+{:04X}", ch as u32);
         assert!(rendered.contains("font-family: \"monospace\", \"sans-serif\", monospace;"));
     }
-    // NOTE: `sanitize_css_comment_token` (base_tokens.rs:22) does NOT strip U+2028/U+2029 or
-    // other non-control Unicode WS chars, and `is_safe_token_name` (tokens/schema.rs:31) only
-    // rejects U+2028/U+2029 while allowing the other 16 interior non-ASCII WS chars in font names.
+    // NOTE: `sanitize_css_comment_token` (base_tokens.rs:22) strips U+2028/U+2029 and all
+    // non-ASCII Unicode whitespace from header comments; `is_safe_token_name` (tokens/schema.rs:31)
+    // only rejects U+2028/U+2029 while allowing the other 16 interior non-ASCII WS chars in font names.
     for ch in UNICODE_WS_18 {
+        hostile.preset_id = format!("p{ch}*/bad");
         hostile.mono_family = format!("Jet{ch}Brains");
         let rendered = generate_shell_gtk4_css(&hostile);
+        let first_line = rendered.lines().next().unwrap_or("");
+        assert_eq!(first_line.matches("*/").count(), 1);
+        assert!(!first_line.contains(ch), "header leaked U+{:04X}", ch as u32);
         if ch == '\u{2028}' || ch == '\u{2029}' {
             assert!(rendered.contains("font-family: \"monospace\""));
         } else {

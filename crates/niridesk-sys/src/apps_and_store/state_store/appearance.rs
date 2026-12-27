@@ -167,6 +167,6 @@ impl Default for MigratedAppearanceState {
 
 impl MigratedAppearanceState {
     pub fn is_dark(&self) -> bool {
-        !self.color_mode.eq_ignore_ascii_case("light")
+        !self.color_mode.trim().eq_ignore_ascii_case("light")
     }
 }

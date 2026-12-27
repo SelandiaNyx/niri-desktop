@@ -476,18 +476,26 @@ fn format_device_raw_meta_matrix_and_whitespace_trimming() {
 }
 
 #[test]
-fn format_device_raw_meta_documents_unstripped_bidi_and_non_ws_controls() {
-    // NOTE: `copy_helpers::format_device_raw_meta` only invokes `.trim()` without stripping
-    // Bidi/invisible format scalars or non-whitespace control characters (it relies on upstream
-    // `niridesk-sys` normalization). Passing unsanitized records directly emits those scalars.
+fn format_device_raw_meta_strips_all_17_bidi_and_65_controls() {
+    // `copy_helpers::format_device_raw_meta` sanitizes every field via
+    // `sanitize_single_line(..., usize::MAX)`, stripping all 17 canonical Bidi/invisible format
+    // scalars and all 65 C0/DEL/C1 controls (returning `None` when nothing visible remains).
     for ch in CANONICAL_17_BIDI {
         let mut dev = sample_device("bidi", Some(50), false);
         dev.vid_pid = Some(ch.to_string());
-        let expected = ch.to_string();
         assert_eq!(
-            format_device_raw_meta(&dev).as_deref(),
-            Some(expected.as_str()),
-            "unexpected change for Bidi U+{:04X}",
+            format_device_raw_meta(&dev),
+            None,
+            "expected Bidi U+{:04X} to be stripped",
+            ch as u32
+        );
+
+        let mut embedded = sample_device("bidi-emb", Some(50), false);
+        embedded.vid_pid = Some(format!("15{ch}32:00c5"));
+        assert_eq!(
+            format_device_raw_meta(&embedded).as_deref(),
+            Some("1532:00c5"),
+            "embedded Bidi U+{:04X}",
             ch as u32
         );
     }
@@ -500,14 +508,18 @@ fn format_device_raw_meta_documents_unstripped_bidi_and_non_ws_controls() {
         ctrl_count += 1;
         let mut dev = sample_device("ctrl", Some(50), false);
         dev.dev_path = Some(ch.to_string());
-        let is_ws_ctrl = matches!(ch, '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}');
-        let expected = if is_ws_ctrl { None } else { Some(ch.to_string()) };
         assert_eq!(
             format_device_raw_meta(&dev),
-            expected,
+            None,
             "control U+{:04X}",
             ch as u32
         );
     }
     assert_eq!(ctrl_count, 65);
+
+    let mut mixed = sample_device("mixed", Some(50), false);
+    mixed.vid_pid = Some("\u{202E}\x07\u{FEFF}".to_string());
+    mixed.mac_address = Some("AA\u{200B}:BB\x07:CC".to_string());
+    mixed.dev_path = Some("  \t\r\n  ".to_string());
+    assert_eq!(format_device_raw_meta(&mixed).as_deref(), Some("AA:BB:CC"));
 }

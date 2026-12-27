@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::super::kdl_helpers::has_control_or_bidi;
 use super::timezone::is_valid_iana_timezone;
 use crate::db::state_root_dir;
 use crate::system_ops::{SystemOpsError, default_true_val};
@@ -45,6 +46,20 @@ impl Default for LanguageConfigFile {
     }
 }
 
+fn normalize_ui_language(raw: &str) -> &'static str {
+    let trimmed = raw.trim_matches([' ', '\t']);
+    // Reject Bidi/control chars rather than stripping them so payloads like `"en\u{202E}"`
+    // fall back to `"zh_CN"` instead of collapsing into `"en_US"`.
+    if has_control_or_bidi(trimmed) {
+        return "zh_CN";
+    }
+    let bytes = trimmed.as_bytes();
+    let is_en = bytes.len() >= 2
+        && bytes[..2].eq_ignore_ascii_case(b"en")
+        && (bytes.len() == 2 || matches!(bytes[2], b'_' | b'-'));
+    if is_en { "en_US" } else { "zh_CN" }
+}
+
 impl LanguageConfigFile {
     pub fn default_path() -> PathBuf {
         state_root_dir().join("language.json")
@@ -72,11 +87,7 @@ impl LanguageConfigFile {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), SystemOpsError> {
-        let normalized = if self.ui_language.starts_with("en") {
-            "en_US"
-        } else {
-            "zh_CN"
-        };
+        let normalized = normalize_ui_language(&self.ui_language);
         let clean_tz = self.clock_timezone.trim();
         let valid_tz = if !clean_tz.is_empty() && is_valid_iana_timezone(clean_tz) {
             clean_tz.to_string()

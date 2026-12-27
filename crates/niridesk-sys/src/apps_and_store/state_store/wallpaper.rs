@@ -7,8 +7,8 @@
 //! - **Explicitly does NOT own**: Filesystem loading (`loader.rs`), live wallpaper rendering
 //!   (`niridesk-backdrop`), or mutating `wallpaper.json`.
 //! - **Safety & degradation invariants**: Missing fields default cleanly; static backdrop
-//!   resolution prefers an existing fallback file, then an existing primary file, and finally
-//!   returns a non-empty fallback path string without panicking or mutating disk state.
+//!   resolution prefers an existing fallback file, then an existing primary file, and returns
+//!   `None` for blank strings, directories, or missing files without panicking or mutating disk state.
 
 use std::path::{Path, PathBuf};
 
@@ -85,18 +85,14 @@ impl MigratedWallpaperState {
     /// (returning the cached Workshop PNG `fallback` when `selection.mode == "live"`).
     pub fn resolved_static_backdrop(&self) -> Option<PathBuf> {
         if let Some(ref fb) = self.selection.fallback
-            && !fb.is_empty()
+            && !fb.trim().is_empty()
             && Path::new(fb).is_file()
         {
             return Some(PathBuf::from(fb));
         }
-        if !self.selection.path.is_empty() && Path::new(&self.selection.path).is_file() {
+        if !self.selection.path.trim().is_empty() && Path::new(&self.selection.path).is_file() {
             return Some(PathBuf::from(&self.selection.path));
         }
-        self.selection
-            .fallback
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
+        None
     }
 }

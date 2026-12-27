@@ -4,14 +4,16 @@
 //! Polkit priority, mixed-media wallpaper transitions, and wireless battery HUD synchronization.
 //!
 //! - `copy_audit`: offscreen GTK4 widget tree single-language copy audit.
-//! - `reflow_and_rules`: 4-way `DockEdge` reflow, `Mod+I` Studio toggle & notification rules.
+//! - `reflow`: 4-way `DockEdge` reflow, `RailStyle`, `Mod+I` Studio toggle & overlay exclusion.
+//! - `rules`: `NotificationRuleEngine`, Toast expiry, mixed-media wallpaper & `OpenStudioCard` IPC.
 //! - `wallpaper_and_scrim`: wallpaper color extraction race/damper/persistence/adaptive scrim.
 //! - `modes_and_island`: desktop mode, deferred drawer sync & Dynamic Island lifecycle.
 //! - `startup_and_reminders`: startup timer teardown safety and calendar reminder sanitization.
 
 mod copy_audit;
 mod modes_and_island;
-mod reflow_and_rules;
+mod reflow;
+mod rules;
 mod startup_and_reminders;
 mod wallpaper_and_scrim;
 

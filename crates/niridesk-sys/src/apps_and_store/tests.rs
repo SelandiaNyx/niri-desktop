@@ -3,10 +3,11 @@
 //! color evaluation, and read-only `$XDG_STATE_HOME` / SQLite WAL roundtrips).
 //!
 //! - **What this file owns**: Shared isolated `TempTestDir` RAII fixture and submodule test
-//!   declarations (`launch_and_gpu`, `omniray_and_colors`, `scanner_and_state`).
+//!   declarations (`gpu_routing`, `launch_spec`, `omniray_and_colors`, `scanner_and_state`).
 //! - **Explicitly does NOT own**: Production application indexing, evaluation, or launch logic.
 
-mod launch_and_gpu;
+mod gpu_routing;
+mod launch_spec;
 mod omniray_and_colors;
 mod scanner_and_state;
 

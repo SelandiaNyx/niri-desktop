@@ -365,12 +365,12 @@ impl ShellCoordinator {
         dark_theme = dark_theme.with_icon_theme(disk_fonts.icon_theme.clone());
         light_theme = light_theme.with_icon_theme(disk_fonts.icon_theme);
         let (ui_ov, mono_ov, sz_ov) = if explicit_empty_reload {
-            (disk_fonts.ui_font.as_deref(), disk_fonts.mono_font.as_deref(), disk_fonts.mono_size)
+            (disk_fonts.ui_font, disk_fonts.mono_font, disk_fonts.mono_size)
         } else {
             resolve_font_overrides_from_appearance(appearance)
         };
-        dark_theme = dark_theme.with_font_overrides(ui_ov, mono_ov, sz_ov);
-        light_theme = light_theme.with_font_overrides(ui_ov, mono_ov, sz_ov);
+        dark_theme = dark_theme.with_font_overrides(ui_ov.as_deref(), mono_ov.as_deref(), sz_ov);
+        light_theme = light_theme.with_font_overrides(ui_ov.as_deref(), mono_ov.as_deref(), sz_ov);
         let resolved = if dark { dark_theme.clone() } else { light_theme.clone() };
         let theme_changed = resolved != self.model.theme;
         let edge_changed = target_edge != self.model.snapshot.rail_edge;

@@ -117,6 +117,9 @@ async fn default_app_role_mime_types_serde_and_id_validation() {
         "firefox.DESKTOP",
         "firefox.desk",
         "firefox.desktop.bak",
+        ".desktop",
+        ".hidden.desktop",
+        "..desktop",
         "app name.desktop",
         overlong_256.as_str(),
     ] {
@@ -132,13 +135,9 @@ async fn default_app_role_mime_types_serde_and_id_validation() {
 
 #[tokio::test]
 async fn default_app_rejects_all_17_bidi_all_65_controls_and_18_unicode_ws() {
-    // NOTE: Prod bug in `default_apps.rs:118` — `desktop_id.trim()` runs BEFORE
-    // `has_control_or_bidi` and `is_whitespace`, so leading/trailing whitespace-controls
-    // (`\t`, `\n`, `\x0B`, `\x0C`, `\r`, `\u{0085}`) and all 18 Unicode whitespace chars would
-    // be silently stripped and pass validation (never tested here to avoid invoking live
-    // `xdg-mime`). `default_apps.rs:119-128` also accepts `".desktop"` (empty basename) and
-    // hidden dotfiles like `".hidden.desktop"`, and line 158 returns raw `stderr.trim()` without
-    // Bidi/control sanitization.
+    // Controls, Bidi chars, and non-ASCII whitespace are rejected BEFORE `.trim()`, so leading
+    // and trailing whitespace-controls and Unicode whitespace fail validation without touching
+    // live `xdg-mime`.
     for ch in ALL_17_BIDI_CHARS {
         for payload in [
             format!("{ch}app.desktop"),
@@ -158,13 +157,11 @@ async fn default_app_rejects_all_17_bidi_all_65_controls_and_18_unicode_ws() {
     }
 
     for ch in all_65_control_chars() {
-        // Test whitespace-controls strictly interior so we never trigger the `trim()` bug above.
-        let mut cases = vec![format!("app{ch}.desktop")];
-        if !ch.is_whitespace() {
-            cases.push(format!("{ch}app.desktop"));
-            cases.push(format!("app.desktop{ch}"));
-        }
-        for payload in cases {
+        for payload in [
+            format!("{ch}app.desktop"),
+            format!("app{ch}.desktop"),
+            format!("app.desktop{ch}"),
+        ] {
             let err = set_default_app(DefaultAppRole::Editor, &payload)
                 .await
                 .expect_err("control desktop ID must be rejected");
@@ -178,11 +175,16 @@ async fn default_app_rejects_all_17_bidi_all_65_controls_and_18_unicode_ws() {
     }
 
     for ws in ALL_18_NON_ASCII_WHITESPACE {
-        let payload = format!("app{ws}name.desktop");
-        let err = set_default_app(DefaultAppRole::Terminal, &payload)
-            .await
-            .expect_err("interior unicode whitespace must be rejected");
-        assert!(matches!(err, SystemOpsError::Validation(_)));
+        for payload in [
+            format!("{ws}app.desktop"),
+            format!("app{ws}name.desktop"),
+            format!("app.desktop{ws}"),
+        ] {
+            let err = set_default_app(DefaultAppRole::Terminal, &payload)
+                .await
+                .expect_err("unicode whitespace must be rejected");
+            assert!(matches!(err, SystemOpsError::Validation(_)));
+        }
     }
 
     // Error message strips hostile chars and caps echoed ID at 128 bytes.
@@ -338,13 +340,13 @@ fn appearance_config_sanitizes_bidi_controls_truncates_utf8_and_rejects_symlinks
     assert_eq!(loaded_emoji.font.len(), 128);
     assert_eq!(loaded_emoji.icon_theme.as_deref(), Some("   "));
 
-    // NOTE: `appearance.rs:163-168` `load_from` does not clamp floats or strip Bidi/controls on
-    // read — only `save_to` sanitizes. Tampered files pass through raw until next save.
+    // `load_from` clamps floats and strips Bidi/controls on read (matching `save_to`).
     let raw_tampered = r#"{"opacity":0.1,"font":"Evil\u202ESans"}"#;
     fs::write(&path, raw_tampered).unwrap();
     let raw_loaded = AppearanceConfigFile::load_from(&path);
-    assert_eq!(raw_loaded.opacity, 0.1);
-    assert!(raw_loaded.font.contains('\u{202E}'));
+    assert_eq!(raw_loaded.opacity, 0.65);
+    assert_eq!(raw_loaded.font, "EvilSans");
+    assert!(!raw_loaded.font.contains('\u{202E}'));
 
     // Corrupt JSON, directory, symlink, and >256 KiB files fall back to defaults; save refuses symlink.
     fs::write(&path, b"{not valid json").unwrap();
@@ -424,19 +426,22 @@ fn language_config_permissions_boundaries_and_locale_sanitization() {
     );
     assert!(LanguageConfigFile::default().save_to(&link).is_err());
 
-    // ui_language normalization.
-    // NOTE: `language.rs:75` uses `self.ui_language.starts_with("en")` without trimming or exact
-    // prefix checks, so `"en\u{202E}"` normalizes to `"en_US"` while `" EN_US"` / `"EN_US"`
-    // fall back to `"zh_CN"`.
+    // ui_language normalization: trims ASCII `' '`/`'\t'`, rejects Bidi/controls, and matches
+    // `"en"` or `"en_"`/`"en-"` prefix ASCII case-insensitively.
     for (raw, expected) in [
         ("en", "en_US"),
         ("en_GB", "en_US"),
         ("en-AU", "en_US"),
-        ("en\u{202E}", "en_US"),
+        ("EN_US", "en_US"),
+        (" en_US", "en_US"),
+        ("\ten-GB\t", "en_US"),
+        ("en\u{202E}", "zh_CN"),
+        ("en_US\x07", "zh_CN"),
+        ("en\n", "zh_CN"),
+        ("\u{00A0}en_US", "zh_CN"),
+        ("english", "zh_CN"),
         ("zh_CN", "zh_CN"),
         ("fr_FR", "zh_CN"),
-        ("EN_US", "zh_CN"),
-        (" en_US", "zh_CN"),
         ("", "zh_CN"),
     ] {
         LanguageConfigFile {
@@ -570,9 +575,10 @@ async fn iana_timezone_validation_system_queries_and_set_errors() {
 
     if is_valid_iana_timezone("UTC") {
         assert!(is_valid_iana_timezone(" UTC "));
-        // NOTE: `timezone.rs:24-27` rejects `is_control()` before `trim()`, but does NOT reject
-        // leading/trailing non-ASCII Unicode whitespace before `trim()`.
-        assert!(is_valid_iana_timezone("\u{00A0}UTC"));
+        for ws in ALL_18_NON_ASCII_WHITESPACE {
+            assert!(!is_valid_iana_timezone(&format!("{ws}UTC")));
+            assert!(!is_valid_iana_timezone(&format!("UTC{ws}")));
+        }
         assert!(list_available_timezones().iter().any(|z| z == "UTC"));
     }
 
@@ -586,18 +592,23 @@ async fn iana_timezone_validation_system_queries_and_set_errors() {
     assert_eq!(zones, sorted_dedup);
     assert!(zones.iter().all(|z| is_valid_iana_timezone(z)));
 
-    // NOTE: Two prod bugs in `timezone.rs:117-121`:
-    // 1. `set_system_timezone` calls `tz.trim()` BEFORE `is_valid_iana_timezone`, bypassing the
-    //    pre-trim `is_control()` guard for inputs like `"UTC\n"` (not invoked here to avoid
-    //    touching live `systemd-timedated` D-Bus).
-    // 2. The Validation error echoes raw `clean` without stripping Bidi/control chars or capping
-    //    length (unlike `default_apps.rs:129`).
-    for bad in ["../UTC", "", len_65.as_str(), "/UTC", "UTC/", "Asia//Shanghai"] {
+    // `set_system_timezone` validates raw `tz` before trimming and sanitizes/caps echoed input.
+    for bad in [
+        "../UTC", "", len_65.as_str(), "/UTC", "UTC/", "Asia//Shanghai",
+        "UTC\n", "\tUTC", "\u{00A0}UTC", "UTC\u{3000}",
+    ] {
         let err = set_system_timezone(bad).await.expect_err("must reject");
         assert!(matches!(err, SystemOpsError::Validation(_)));
     }
-    let bidi_err = set_system_timezone("\u{202E}evil")
+    let prefix = "invalid IANA timezone: ";
+    let hostile = format!("{}\u{202E}\x07", "你".repeat(80));
+    let bidi_err = set_system_timezone(&hostile)
         .await
-        .expect_err("must reject bidi tz");
-    assert!(matches!(bidi_err, SystemOpsError::Validation(msg) if msg.contains('\u{202E}')));
+        .expect_err("must reject bidi/control/overlong tz");
+    let SystemOpsError::Validation(msg) = bidi_err else {
+        panic!("expected Validation error");
+    };
+    let echoed = msg.strip_prefix(prefix).expect("prefix");
+    assert_eq!(echoed.chars().count(), 64);
+    assert!(!msg.contains('\u{202E}') && !msg.contains('\x07'));
 }

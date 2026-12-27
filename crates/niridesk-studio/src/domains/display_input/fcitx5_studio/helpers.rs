@@ -11,6 +11,7 @@ use niridesk_sys::{
     Fcitx5AvailableIm, Fcitx5CoreConfig, Fcitx5Diagnostics, Fcitx5FullState, Fcitx5HotkeyPreset,
 };
 
+use crate::domains::sanitize::sanitize_single_line;
 use crate::domains::{BadgeKind, set_pointer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,10 +24,15 @@ pub(super) enum TriggerHotkeyChoice {
 
 impl TriggerHotkeyChoice {
     pub(super) fn from_core(core: &Fcitx5CoreConfig) -> (Self, Option<String>) {
-        let Some(first) = core.trigger_keys.first() else {
+        let Some(first) = core
+            .trigger_keys
+            .iter()
+            .map(|k| sanitize_single_line(k, usize::MAX))
+            .find(|k| !k.is_empty())
+        else {
             return (Self::CtrlSpace, None);
         };
-        match Fcitx5HotkeyPreset::from_fcitx_value(first) {
+        match Fcitx5HotkeyPreset::from_fcitx_value(&first) {
             Fcitx5HotkeyPreset::CtrlSpace => (Self::CtrlSpace, None),
             Fcitx5HotkeyPreset::SuperSpace => (Self::SuperSpace, None),
             Fcitx5HotkeyPreset::ShiftL => (Self::ShiftL, None),
