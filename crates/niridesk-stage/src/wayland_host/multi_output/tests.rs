@@ -472,8 +472,7 @@ fn numeric_boundaries_overflow_guards_and_secondary_size_edge_cases() {
     assert_eq!(sanitize_fade_factor(subnormal), subnormal);
     assert_eq!(sanitize_fade_factor(-f32::MIN_POSITIVE), 0.0);
     assert_eq!(sanitize_fade_factor(-0.0), 0.0);
-    // Rust's `f32::clamp` preserves `-0.0` because `-0.0 < 0.0` is false; numerically equals `0.0`.
-    assert!(sanitize_fade_factor(-0.0).is_sign_negative());
+    assert!(sanitize_fade_factor(-0.0).is_sign_positive());
     assert_eq!(sanitize_fade_factor(1.0 - f32::EPSILON), 1.0 - f32::EPSILON);
     assert_eq!(sanitize_fade_factor(1.0 + f32::EPSILON), 1.0);
     let fft_bad = [quiet_nan; 32];

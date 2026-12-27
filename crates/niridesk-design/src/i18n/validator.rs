@@ -4,6 +4,10 @@
 //! sysctl/config filenames, and IANA timezone names. Does NOT own locale parsing
 //! ([`super::locale`]) or static word lists ([`super::allowlist`]).
 
+use std::borrow::Cow;
+
+use crate::tokens::is_bidi_format_char;
+
 use super::allowlist::{
     ALLOWED_ZH_LATIN_PROPER_NOUNS, FORBIDDEN_META_ASCII_LOWER, FORBIDDEN_META_CJK,
 };
@@ -306,8 +310,21 @@ pub fn validate_single_language_copy(
 ) -> Result<(), CopyViolation> {
     let loc = locale.into_ui_locale();
 
+    // Strip canonical 17 Bidi/invisible format chars and control chars before meta-phrase checks
+    // so injected zero-width/control scalars cannot split and evade substring matching.
+    let meta_sanitized: Cow<'_, str> =
+        if text.chars().any(|c| c.is_control() || is_bidi_format_char(c)) {
+            Cow::Owned(
+                text.chars()
+                    .filter(|&c| !c.is_control() && !is_bidi_format_char(c))
+                    .collect(),
+            )
+        } else {
+            Cow::Borrowed(text)
+        };
+
     for &phrase in FORBIDDEN_META_CJK {
-        if text.contains(phrase) {
+        if meta_sanitized.contains(phrase) {
             return Err(CopyViolation::ForbiddenMetaPhrase {
                 phrase,
                 text: text.to_string(),
@@ -315,7 +332,7 @@ pub fn validate_single_language_copy(
         }
     }
 
-    let lower = text.to_ascii_lowercase();
+    let lower = meta_sanitized.to_ascii_lowercase();
     for &phrase in FORBIDDEN_META_ASCII_LOWER {
         if lower.contains(phrase) {
             return Err(CopyViolation::ForbiddenMetaPhrase {

@@ -464,11 +464,11 @@ fn sanitizers_handle_all_18_unicode_ws_and_ansi_boundary_cases() {
     assert_eq!(big_out.chars().count(), MAX_FLATPAK_OVERRIDES_CHARS);
     assert!(big_out.ends_with('…'));
 
-    // NOTE: In `sanitize_flatpak_single_line`, only U+000B/U+000C are replaced with `' '` before
-    // `sanitize_terminal_text`; NEL (U+0085) is stripped by ANSI sanitization when ESC is present.
+    // NEL (U+0085) is pre-replaced with `' '` alongside U+000B/U+000C before `sanitize_terminal_text`
+    // so ESC-containing payloads preserve token separation.
     assert_eq!(
         sanitize_flatpak_single_line("foo\x1b[31m\u{0085}\x1b[0mbar", 64),
-        "foobar"
+        "foo bar"
     );
 }
 

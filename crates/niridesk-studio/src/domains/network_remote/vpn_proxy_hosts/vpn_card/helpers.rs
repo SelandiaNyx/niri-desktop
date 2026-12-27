@@ -10,6 +10,7 @@
 
 use std::collections::HashSet;
 
+use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{NmSavedConnection, WireGuardInterfaceInfo};
 
@@ -107,8 +108,17 @@ pub(super) fn format_autoconnect_toast(safe_name: &str, want: bool, locale: UiLo
     }
 }
 
+fn sanitize_vpn_error(err: &str, locale: UiLocale) -> String {
+    let safe = sanitize_vpn_display_text(err, VPN_ERROR_MAX_CHARS);
+    if safe.is_empty() {
+        tr(locale, "未知错误", "Unknown error").to_string()
+    } else {
+        safe
+    }
+}
+
 pub(super) fn format_autoconnect_error_toast(err: &str, locale: UiLocale) -> String {
-    let safe_err = sanitize_vpn_display_text(err, VPN_ERROR_MAX_CHARS);
+    let safe_err = sanitize_vpn_error(err, locale);
     match locale {
         UiLocale::ZhCn => format!("修改自动连接失败：{safe_err}"),
         UiLocale::EnUs => format!("Failed updating autoconnect: {safe_err}"),
@@ -129,7 +139,7 @@ pub(super) fn format_tunnel_toggle_toast(
 }
 
 pub(super) fn format_tunnel_toggle_error_toast(err: &str, locale: UiLocale) -> String {
-    let safe_err = sanitize_vpn_display_text(err, VPN_ERROR_MAX_CHARS);
+    let safe_err = sanitize_vpn_error(err, locale);
     match locale {
         UiLocale::ZhCn => format!("隧道切换失败：{safe_err}"),
         UiLocale::EnUs => format!("Failed toggling VPN tunnel: {safe_err}"),

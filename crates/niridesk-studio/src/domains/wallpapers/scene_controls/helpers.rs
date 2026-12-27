@@ -108,7 +108,14 @@ pub(super) fn format_scene_slider_value(v: f64, precision: usize) -> String {
         return "0".to_string();
     }
     if precision == 0 {
-        format!("{}", v.round() as i64)
+        let rounded = v.round();
+        if rounded == 0.0 {
+            "0".to_string()
+        } else if rounded.abs() < 1e15 {
+            format!("{}", rounded as i64)
+        } else {
+            format!("{rounded:.0}")
+        }
     } else {
         let s = format!("{v:.precision$}");
         let trimmed = s.trim_end_matches('0').trim_end_matches('.');

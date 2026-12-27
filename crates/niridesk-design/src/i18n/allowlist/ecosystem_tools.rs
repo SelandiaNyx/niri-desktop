@@ -106,7 +106,6 @@ pub(super) const ECOSYSTEM_TOOL_PROPER_NOUNS: &[&str] = &[
     "GameMode",
     "gamemoded",
     "MangoHud",
-    "mangohud",
     "MangoHud.conf",
     "Proton",
     "Wine",

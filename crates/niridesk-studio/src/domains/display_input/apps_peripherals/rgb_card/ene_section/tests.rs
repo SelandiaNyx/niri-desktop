@@ -442,6 +442,18 @@ fn format_success_copy_handles_empty_hex_exact_limits_and_off_mode() {
         format_sync_success_copy("\u{202E}\x07", RgbMode::Static, 80, UiLocale::ZhCn),
         "已同步主题强调色（静态常亮，亮度 80%）。"
     );
+    assert_eq!(
+        format_apply_success_copy(RgbMode::Static, "", 80, UiLocale::EnUs),
+        "Applied ARGB: Static · 80% brightness."
+    );
+    assert_eq!(
+        format_apply_success_copy(RgbMode::Static, "\u{202E}\x07", 80, UiLocale::ZhCn),
+        "已应用主板 ARGB：静态常亮 · 亮度 80%。"
+    );
+    assert_eq!(
+        format_apply_success_copy(RgbMode::Breath, "  \t\n", 50, UiLocale::EnUs),
+        "Applied ARGB: Breath · 50% brightness."
+    );
 
     let exact_hex = format!("#{}", "A".repeat(ENE_HEX_MAX_CHARS - 1));
     let sync_exact = format_sync_success_copy(&exact_hex, RgbMode::Static, 50, UiLocale::EnUs);

@@ -88,8 +88,8 @@ fn bounded_scan_slice(raw: &str) -> &str {
 
 /// Sanitize untrusted single-line Flatpak metadata/errors strictly for UI display.
 ///
-/// Strips ANSI CSI/OSC escapes (preserving `\x0B`/`\x0C` as spaces), collapses all Unicode
-/// whitespace (including `\r`, `\n`, `\t`, NBSP) into a single ASCII `' '` *before*
+/// Strips ANSI CSI/OSC escapes (preserving `\x0B`/`\x0C`/`\u{0085}` as spaces), collapses all
+/// Unicode whitespace (including `\r`, `\n`, `\t`, NEL, NBSP) into a single ASCII `' '` *before*
 /// `char::is_control()` runs so line breaks separate tokens instead of fusing them, removes the
 /// canonical 17 Bidi/BOM/ZWSP format chars and controls, and truncates safely to `max_chars`
 /// scalars reserving `'…'` when cut. **Never** pass the result to backend Flatpak commands.
@@ -99,8 +99,8 @@ pub(super) fn sanitize_flatpak_single_line(raw: &str, max_chars: usize) -> Strin
     }
     let slice = bounded_scan_slice(raw);
     let no_ansi: Cow<'_, str> = if slice.contains('\x1b') {
-        let normalized: Cow<'_, str> = if slice.contains(['\u{000B}', '\u{000C}']) {
-            Cow::Owned(slice.replace(['\u{000B}', '\u{000C}'], " "))
+        let normalized: Cow<'_, str> = if slice.contains(['\u{000B}', '\u{000C}', '\u{0085}']) {
+            Cow::Owned(slice.replace(['\u{000B}', '\u{000C}', '\u{0085}'], " "))
         } else {
             Cow::Borrowed(slice)
         };

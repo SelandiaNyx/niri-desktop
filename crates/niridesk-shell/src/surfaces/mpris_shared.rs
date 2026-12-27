@@ -21,6 +21,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::MprisTrackInfo;
 use niridesk_sys::dbus_services::clamp_mpris_seek_position_us;
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
 pub(crate) const ALBUM_ART_CACHE_CAP: usize = 4;
 pub(crate) const ALBUM_ART_SIZE_PX: i32 = 48;
@@ -192,8 +193,9 @@ pub(crate) fn format_mpris_elapsed_total(pos_us: i64, len_us: Option<i64>) -> St
 }
 
 /// Strictly validate a local `file://` MPRIS `mpris:artUrl` against safe path rules.
-/// Rejects remote URLs (`http://`, `https://`, `data:`), remote hosts, NUL bytes, non-image
-/// extensions, symlinks, directories, and oversized files (`> 8 MiB`).
+/// Rejects remote URLs (`http://`, `https://`, `data:`), remote hosts, C0/DEL/C1 control chars
+/// (including NUL), canonical Bidi/invisible format chars, non-image extensions, symlinks,
+/// directories, and oversized files (`> 8 MiB`).
 pub(crate) fn validate_local_art_path(art_url: &str) -> Option<PathBuf> {
     let rest = art_url.trim().strip_prefix("file://")?;
     let raw_path = if rest.starts_with('/') {
@@ -207,7 +209,11 @@ pub(crate) fn validate_local_art_path(art_url: &str) -> Option<PathBuf> {
 
 fn validate_decoded_art_path(raw_path: &str) -> Option<PathBuf> {
     let decoded = percent_decode_utf8(raw_path)?;
-    if decoded.contains('\0') || !decoded.starts_with('/') {
+    if !decoded.starts_with('/')
+        || decoded
+            .chars()
+            .any(|c| c.is_control() || is_bidi_or_invisible_format(c))
+    {
         return None;
     }
     let path = PathBuf::from(&decoded);

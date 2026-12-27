@@ -19,7 +19,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -37,31 +37,31 @@ fn is_safe_env_value(val: &OsStr) -> bool {
     !bytes.is_empty() && !bytes.iter().any(u8::is_ascii_control)
 }
 
-fn is_safe_abs_env_path(val: &OsStr) -> bool {
-    if !is_safe_env_value(val) {
-        return false;
-    }
-    let p = Path::new(val);
-    p.is_absolute() && !p.components().any(|c| matches!(c, Component::ParentDir))
+/// Reject raw `.` / `..` path segments without `Path::components()` normalizing internal `CurDir`.
+fn has_dot_segment(bytes: &[u8]) -> bool {
+    bytes.split(|&b| b == b'/').any(|seg| seg == b"." || seg == b"..")
 }
 
-fn is_safe_wayland_display(val: &OsStr) -> bool {
+pub(super) fn is_safe_abs_env_path(val: &OsStr) -> bool {
+    let bytes = val.as_bytes();
+    is_safe_env_value(val) && bytes.starts_with(b"/") && !has_dot_segment(bytes)
+}
+
+pub(super) fn is_safe_wayland_display(val: &OsStr) -> bool {
     if !is_safe_env_value(val) {
         return false;
     }
     let bytes = val.as_bytes();
     if bytes.starts_with(b"/") {
-        !Path::new(val)
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
+        !has_dot_segment(bytes)
     } else {
         bytes != b"." && bytes != b".." && !bytes.contains(&b'/')
     }
 }
 
-/// Strictly resolve a bare executable name in absolute, traversal-free, control-free `$PATH`
+/// Strictly resolve a bare executable name in absolute, dot-segment-free, control-free `path_var`
 /// segments so subprocess launches never consult CWD or parent `PATH` after `env_clear()`.
-fn resolve_bin_in_abs_path(bin: &str) -> Option<PathBuf> {
+pub(super) fn resolve_bin_in_path_env(bin: &str, path_var: &OsStr) -> Option<PathBuf> {
     if bin.is_empty()
         || bin == "."
         || bin == ".."
@@ -70,13 +70,12 @@ fn resolve_bin_in_abs_path(bin: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    let path_var = env::var_os("PATH")?;
-    env::split_paths(&path_var).find_map(|dir| {
+    env::split_paths(path_var).find_map(|dir| {
         let bytes = dir.as_os_str().as_bytes();
         if bytes.is_empty()
             || bytes.iter().any(u8::is_ascii_control)
-            || !dir.is_absolute()
-            || dir.components().any(|c| matches!(c, Component::ParentDir))
+            || !bytes.starts_with(b"/")
+            || has_dot_segment(bytes)
         {
             return None;
         }
@@ -87,6 +86,12 @@ fn resolve_bin_in_abs_path(bin: &str) -> Option<PathBuf> {
     })
 }
 
+/// Strictly resolve a bare executable name in absolute, dot-segment-free, control-free `$PATH`
+/// segments so subprocess launches never consult CWD or parent `PATH` after `env_clear()`.
+fn resolve_bin_in_abs_path(bin: &str) -> Option<PathBuf> {
+    resolve_bin_in_path_env(bin, &env::var_os("PATH")?)
+}
+
 #[cfg(test)]
 fn resolve_niri_program(program: &str, safe_prog: &str) -> Result<PathBuf, String> {
     if program.is_empty() || program.starts_with('-') || program.contains('\0') {
@@ -94,11 +99,10 @@ fn resolve_niri_program(program: &str, safe_prog: &str) -> Result<PathBuf, Strin
     }
     #[cfg(test)]
     if program.starts_with('/') {
-        let p = Path::new(program);
-        return if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return if has_dot_segment(program.as_bytes()) {
             Err(format!("rejected unsafe command name: {safe_prog}"))
         } else {
-            Ok(p.to_path_buf())
+            Ok(PathBuf::from(program))
         };
     }
     if program.contains('/') {
@@ -318,7 +322,7 @@ fn run_niri_cli_path_bounded(
 ) -> Result<String, String> {
     if !exe.is_absolute()
         || exe.as_os_str().as_bytes().contains(&0)
-        || exe.components().any(|c| matches!(c, Component::ParentDir))
+        || has_dot_segment(exe.as_os_str().as_bytes())
     {
         return Err(format!("rejected unsafe command name: {safe_prog}"));
     }

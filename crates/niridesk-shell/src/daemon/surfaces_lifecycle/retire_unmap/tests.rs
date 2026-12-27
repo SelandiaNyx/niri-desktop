@@ -15,6 +15,7 @@ use super::policy::{
     is_pending_unmap_active, is_surface_burst_active, is_within_burst_window, next_surface_seq,
     partition_keyboard_mode_updates, should_clear_pending_seq, should_retry_burst_unmap,
 };
+use super::presentation::{keyboard_mode_flush_delay_ms, should_apply_retire_opacity};
 
 type ModeUpdate<'a> = (&'a str, KeyboardMode);
 type ModeOwnedUpdate = (String, KeyboardMode);
@@ -23,14 +24,16 @@ type UnrealizeCase = (bool, bool, u8, UnrealizeStepDecision);
 
 /// Canonical 17 Bidi / zero-width / invisible formatting codepoints.
 const BIDI_AND_INVISIBLE: [char; 17] = [
-    '\u{00AD}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
     '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
     '\u{FEFF}',
 ];
 
-/// Representative Unicode whitespace characters.
-const UNICODE_WHITESPACE: [char; 8] = [
-    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2003}', '\u{2009}', '\u{202F}', '\u{205F}', '\u{3000}',
+/// All 18 non-control, non-ASCII Unicode whitespace characters.
+const NON_CONTROL_UNICODE_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
 ];
 
 /// Canonical 65 C0 (`0x00..=0x1F`), DEL (`0x7F`), and C1 (`0x80..=0x9F`) control characters.
@@ -77,6 +80,14 @@ const _: () = {
     assert!(should_retry_burst_unmap(true, MAX_BURST_UNMAP_RETRIES - 1));
     assert!(!should_retry_burst_unmap(true, MAX_BURST_UNMAP_RETRIES));
     assert!(!should_retry_burst_unmap(false, 0));
+    assert!(keyboard_mode_flush_delay_ms(false) == 0);
+    assert!(keyboard_mode_flush_delay_ms(true) == 16);
+    assert!(should_apply_retire_opacity(false, true, true, false, false));
+    assert!(!should_apply_retire_opacity(true, true, true, false, false));
+    assert!(!should_apply_retire_opacity(false, false, true, false, false));
+    assert!(!should_apply_retire_opacity(false, true, false, false, false));
+    assert!(!should_apply_retire_opacity(false, true, true, true, false));
+    assert!(!should_apply_retire_opacity(false, true, true, false, true));
 };
 
 #[test]
@@ -374,11 +385,12 @@ fn keyboard_mode_partition_releases_before_grabs_preserving_relative_order() {
         ]
     );
 
-    // Partitioning must pass arbitrary target strings (bidi, controls, unicode whitespace) intact.
+    // Partitioning must pass arbitrary target strings (all 17 Bidi, 18 non-control non-ASCII WS,
+    // and 65 C0/DEL/C1 controls) intact without altering byte content or relative order.
     let mut exotic: Vec<ModeOwnedUpdate> = Vec::new();
     for (idx, ch) in BIDI_AND_INVISIBLE
         .into_iter()
-        .chain(UNICODE_WHITESPACE)
+        .chain(NON_CONTROL_UNICODE_WS_18)
         .chain(c0_del_c1_controls())
         .enumerate()
     {
@@ -403,6 +415,89 @@ fn keyboard_mode_partition_releases_before_grabs_preserving_relative_order() {
     assert_eq!(partitioned.len(), expected_releases.len() + expected_grabs.len());
     assert_eq!(&partitioned[..expected_releases.len()], expected_releases.as_slice());
     assert_eq!(&partitioned[expected_releases.len()..], expected_grabs.as_slice());
+
+    // NOTE: `partition_keyboard_mode_updates` assumes deduplicated map entries from
+    // `HashMap::drain()`. If called on a raw sequence with duplicate keys where a grab precedes
+    // a later release (`[("dup", Exclusive), ("dup", None)]`), moving `None` ahead of
+    // `Exclusive` leaves the duplicate target ending in `Exclusive`.
+    let dup_input: [ModeUpdate<'_>; 2] = [
+        ("dup", KeyboardMode::Exclusive),
+        ("dup", KeyboardMode::None),
+    ];
+    let dup_out = partition_keyboard_mode_updates(dup_input);
+    assert_eq!(
+        dup_out,
+        vec![
+            ("dup", KeyboardMode::None),
+            ("dup", KeyboardMode::Exclusive),
+        ]
+    );
+}
+
+#[test]
+fn canonical_unicode_character_tables_are_disjoint_and_complete() {
+    let mut bidi_sorted = BIDI_AND_INVISIBLE;
+    bidi_sorted.sort_unstable();
+    for pair in bidi_sorted.windows(2) {
+        assert_ne!(pair[0], pair[1], "duplicate bidi char {:?}", pair[0]);
+    }
+    for ch in BIDI_AND_INVISIBLE {
+        assert!(!ch.is_ascii() && !ch.is_control(), "bad bidi char {ch:?}");
+    }
+
+    let mut ws_sorted = NON_CONTROL_UNICODE_WS_18;
+    ws_sorted.sort_unstable();
+    for pair in ws_sorted.windows(2) {
+        assert_ne!(pair[0], pair[1], "duplicate ws char {:?}", pair[0]);
+    }
+    for ch in NON_CONTROL_UNICODE_WS_18 {
+        assert!(
+            !ch.is_ascii() && ch.is_whitespace() && !ch.is_control(),
+            "bad unicode ws char {ch:?}"
+        );
+    }
+
+    let controls = c0_del_c1_controls();
+    assert_eq!(controls.len(), 65);
+    for ch in controls {
+        assert!(ch.is_control(), "expected control char {ch:?}");
+        assert!(!BIDI_AND_INVISIBLE.contains(&ch));
+        assert!(!NON_CONTROL_UNICODE_WS_18.contains(&ch));
+    }
+}
+
+#[test]
+fn retire_opacity_and_keyboard_flush_delay_cover_full_truth_table() {
+    for preserve_opacity in [false, true] {
+        for is_visible in [false, true] {
+            for is_mapped in [false, true] {
+                for burst_active in [false, true] {
+                    for has_incomplete_frame in [false, true] {
+                        let expected = !preserve_opacity
+                            && is_visible
+                            && is_mapped
+                            && !burst_active
+                            && !has_incomplete_frame;
+                        assert_eq!(
+                            should_apply_retire_opacity(
+                                preserve_opacity,
+                                is_visible,
+                                is_mapped,
+                                burst_active,
+                                has_incomplete_frame,
+                            ),
+                            expected,
+                            "preserve={preserve_opacity} vis={is_visible} map={is_mapped} \
+                             burst={burst_active} inc={has_incomplete_frame}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    assert_eq!(keyboard_mode_flush_delay_ms(false), 0);
+    assert_eq!(keyboard_mode_flush_delay_ms(true), 16);
 }
 
 #[test]

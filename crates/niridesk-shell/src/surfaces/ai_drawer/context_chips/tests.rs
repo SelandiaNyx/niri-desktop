@@ -367,14 +367,21 @@ fn bidi_17_and_controls_65_invariants_and_fence_cap_note() {
         }
     }
 
-    // All 65 controls + 17 Bidi chars survive compose/split round-trip without panicking.
+    // Invisible-only reports are dropped, while visible-prefixed payloads carrying all 65
+    // controls + 17 Bidi chars survive compose/split round-trip without panicking.
     let mut mixed_payload = String::from("q:");
     mixed_payload.extend(BIDI_CHARS);
     mixed_payload.extend(controls.iter().copied().filter(|c| !c.is_whitespace()));
-    let composed = compose_prompt_with_hw_diagnostics(&mixed_payload, &bidi_str);
+    let composed_dropped = compose_prompt_with_hw_diagnostics(&mixed_payload, &bidi_str);
+    assert_eq!(
+        split_user_hw_diagnostics_context(&composed_dropped),
+        (mixed_payload.as_str(), None)
+    );
+    let mixed_report = format!("d:{bidi_only}");
+    let composed = compose_prompt_with_hw_diagnostics(&mixed_payload, &mixed_report);
     let (q, diag) = split_user_hw_diagnostics_context(&composed);
     assert_eq!(q, mixed_payload);
-    assert_eq!(diag, Some(bidi_only.as_str()));
+    assert_eq!(diag, Some(mixed_report.as_str()));
 
     for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
         let prompt = build_quick_prompt_text(QuickPromptKind::ExplainError, Some(&mixed_payload), loc);
@@ -413,31 +420,36 @@ fn byte_budget_exact_boundaries_and_overflow_safe_max_bytes() {
 }
 
 #[test]
-fn hw_diagnostics_bidi_controls_and_leading_marker_notes() {
+fn hw_diagnostics_filters_bidi_controls_and_prefers_leading_marker() {
     let bidi_only: String = BIDI_CHARS.into_iter().collect();
     let ctrl_only = "\u{0000}\u{0007}\u{001B}\u{007F}\u{009B}";
 
-    // NOTE: `compose_prompt_with_hw_diagnostics` only calls `str::trim()` (Unicode White_Space),
-    // unlike `build_quick_prompt_text` which filters via `has_visible_clipboard_content`.
-    // As a result, Bidi/zero-width-only or control-only reports are still attached under
-    // `HW_DIAGNOSTICS_MARKER`, and Bidi/control-only user prompts are not treated as empty.
-    let composed_bidi = compose_prompt_with_hw_diagnostics("Q", &bidi_only);
-    assert!(composed_bidi.contains(HW_DIAGNOSTICS_MARKER));
-    let composed_ctrl = compose_prompt_with_hw_diagnostics(ctrl_only, ctrl_only);
-    assert!(composed_ctrl.starts_with(ctrl_only));
-    assert!(composed_ctrl.contains(HW_DIAGNOSTICS_MARKER));
+    // `compose_prompt_with_hw_diagnostics` checks `has_visible_clipboard_content`, so
+    // Bidi/zero-width-only or control-only prompts and reports are treated as empty.
+    assert_eq!(compose_prompt_with_hw_diagnostics("Q", &bidi_only), "Q");
+    assert_eq!(compose_prompt_with_hw_diagnostics("Q", ctrl_only), "Q");
+    assert_eq!(compose_prompt_with_hw_diagnostics(ctrl_only, ctrl_only), "");
+    assert_eq!(compose_prompt_with_hw_diagnostics(&bidi_only, &bidi_only), "");
+    let expected_diag = format!("{HW_DIAGNOSTICS_MARKER}\nCPU: OK");
+    assert_eq!(
+        compose_prompt_with_hw_diagnostics(&bidi_only, "CPU: OK"),
+        expected_diag
+    );
+    assert_eq!(
+        compose_prompt_with_hw_diagnostics(ctrl_only, "CPU: OK"),
+        expected_diag
+    );
+    let overflow_invisible = format!("{}real_after_cap", "\u{200B}".repeat(8_000));
+    assert_eq!(compose_prompt_with_hw_diagnostics("Q", &overflow_invisible), "Q");
 
-    // NOTE: `split_user_hw_diagnostics_context` checks `find("\n\n{marker}\n")` before
-    // `strip_prefix(marker)`, so an empty-prompt payload whose report contains a nested
-    // `\n\n{marker}\n` splits inside the report body instead of at the leading marker.
+    // `split_user_hw_diagnostics_context` checks `strip_prefix(marker)` before
+    // `find("\n\n{marker}\n")`, so an empty-prompt payload whose report contains a nested
+    // `\n\n{marker}\n` splits at the leading marker and preserves the full report body.
     let nested_in_diag = format!("part1\n\n{HW_DIAGNOSTICS_MARKER}\npart2");
     let diag_only = compose_prompt_with_hw_diagnostics("", &nested_in_diag);
     assert_eq!(
         split_user_hw_diagnostics_context(&diag_only),
-        (
-            format!("{HW_DIAGNOSTICS_MARKER}\npart1").as_str(),
-            Some("part2")
-        )
+        ("", Some(nested_in_diag.as_str()))
     );
 }
 

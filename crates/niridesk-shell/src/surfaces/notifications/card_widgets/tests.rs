@@ -233,11 +233,12 @@ fn icon_lookup_name_enforces_255_byte_limit_separators_controls_and_bidi() {
         assert!(!is_safe_icon_lookup_name(&bad), "ctrl {ch:?}");
     }
 
-    // NOTE: `is_safe_icon_lookup_name` only rejects NUL, `is_control()`, and `is_bidi_format_char()`,
-    // so non-control non-ASCII Unicode whitespace chars currently pass when <= 255 UTF-8 bytes.
+    // `is_safe_icon_lookup_name` rejects ASCII space `' '` and all 18 non-control non-ASCII Unicode
+    // whitespace chars.
+    assert!(!is_safe_icon_lookup_name("icon name"));
     for ws in ALL_18_UNICODE_WS {
         let with_ws = format!("icon{ws}name");
-        assert!(is_safe_icon_lookup_name(&with_ws), "ws={ws:?}");
+        assert!(!is_safe_icon_lookup_name(&with_ws), "ws={ws:?}");
     }
 
     // Length cap is enforced in UTF-8 bytes (255 allowed, 256+ rejected).

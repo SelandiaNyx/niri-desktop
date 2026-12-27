@@ -15,7 +15,7 @@ use niridesk_sys::WallpaperFitMode;
 use super::super::super::fit_mode_label;
 use super::inspector_pane::{DEFAULT_VISIBLE_LIMIT, build_item_fit_choices};
 use super::toolbar::{format_fixed_dir_display, sanitize_path_display};
-use crate::domains::sanitize::is_bidi_or_invisible_format;
+use crate::domains::sanitize::{is_bidi_or_invisible_format, sanitize_single_line};
 
 type FitChoice = (Option<WallpaperFitMode>, &'static str);
 type DirCase<'a> = (&'a str, Option<&'a str>, &'a str);
@@ -414,5 +414,86 @@ fn item_fit_choices_are_deterministic_and_match_design_locale() {
         assert_eq!(first, second);
         assert_eq!(first[0].0, None);
         assert_eq!(first.len(), 6);
+        for (_, label) in first {
+            assert_eq!(sanitize_single_line(label, usize::MAX), label);
+        }
+    }
+}
+
+#[test]
+fn sanitize_path_display_matches_canonical_sanitize_single_line_parity() {
+    for ch in ALL_17_BIDI {
+        let sample = format!("/p/{ch}q");
+        assert_eq!(sanitize_path_display(&sample), sanitize_single_line(&sample, usize::MAX));
+    }
+    for ch in all_65_controls() {
+        let sample = format!("/a{ch}b");
+        assert_eq!(
+            sanitize_path_display(&sample),
+            sanitize_single_line(&sample, usize::MAX),
+            "control parity mismatch for U+{:04X}",
+            ch as u32
+        );
+    }
+    for ws in ALL_18_NON_CONTROL_UNICODE_WS {
+        let sample = format!("  {ws}/a{ws}{ws}b{ws}  ");
+        assert_eq!(
+            sanitize_path_display(&sample),
+            sanitize_single_line(&sample, usize::MAX),
+            "ws parity mismatch for U+{:04X}",
+            ws as u32
+        );
+    }
+    for raw in [
+        "",
+        "   \t\r\n\u{000B}\u{000C}\u{0085}\u{00A0}\u{3000}  ",
+        "/srv/\u{202E}wall\r\n\t\x07\x1b\x7f\u{2066}paper\u{2069}  ",
+        "/srv/壁纸 🦀/'a&b' $VAR 100% \\",
+    ] {
+        assert_eq!(sanitize_path_display(raw), sanitize_single_line(raw, usize::MAX));
+    }
+}
+
+#[test]
+fn format_fixed_dir_display_compacts_18_non_control_ws_and_bidi_children_to_tilde() {
+    let home = Path::new("/home/user");
+    for ws in ALL_18_NON_CONTROL_UNICODE_WS {
+        assert_eq!(
+            format_fixed_dir_display(Path::new(&format!("/home/user/{ws}")), Some(home)),
+            "~",
+            "ws-only child U+{:04X}",
+            ws as u32
+        );
+        assert_eq!(
+            format_fixed_dir_display(Path::new(&format!("/home/user/{ws}Walls{ws}")), Some(home)),
+            "~/Walls",
+            "ws-wrapped child U+{:04X}",
+            ws as u32
+        );
+    }
+    for ch in ALL_17_BIDI {
+        assert_eq!(
+            format_fixed_dir_display(Path::new(&format!("/home/user/{ch}")), Some(home)),
+            "~",
+            "bidi-only child U+{:04X}",
+            ch as u32
+        );
+    }
+    // Spoofed home with trailing Bidi char must not falsely match `/home/user/Walls`.
+    let bidi_home = Path::new("/home/user/\u{202E}");
+    assert_eq!(
+        format_fixed_dir_display(Path::new("/home/user/Walls"), Some(bidi_home)),
+        "/home/user/Walls"
+    );
+}
+
+#[test]
+fn item_fit_choices_labels_are_disjoint_across_locales() {
+    let zh = build_item_fit_choices(UiLocale::ZhCn);
+    let en = build_item_fit_choices(UiLocale::EnUs);
+    for (_, zh_lbl) in zh {
+        for (_, en_lbl) in en {
+            assert_ne!(zh_lbl, en_lbl, "cross-locale collision: {zh_lbl:?}");
+        }
     }
 }

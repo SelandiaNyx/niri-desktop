@@ -308,6 +308,7 @@ impl XkbKeyboardState {
             return KeyPressAction::NoOp;
         };
         if self.is_alt_or_super_active() {
+            self.reset_compose();
             return KeyPressAction::NoOp;
         }
         let xkb_key = evdev_key.saturating_add(8);
@@ -350,6 +351,7 @@ impl XkbKeyboardState {
         }
 
         if ctrl {
+            self.reset_compose();
             return KeyPressAction::NoOp;
         }
 

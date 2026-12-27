@@ -408,38 +408,50 @@ fn unicode_ws_filtered_and_bidi_controls_flagged_in_candidates() {
     assert_eq!(deck.sync_and_draw(&ctrl_ws, None), None);
     assert_eq!(pick_next_anti_repeat(&ctrl_ws, None, &[], 11), None);
 
-    // NOTE: `dedup_candidates` only checks `!raw.trim().is_empty()`, so all 17 Bidi/invisible
-    // format chars and all 59 non-whitespace C0/DEL/C1 controls pass through as non-empty keys.
+    // All 17 Bidi/invisible format chars and all 65 C0/DEL/C1 controls are rejected both as
+    // standalone keys and inside `with_last_drawn` / `pick_next_anti_repeat`.
     for ch in ALL_17_BIDI {
         let solo = vec![ch.to_string()];
-        assert_eq!(deck.sync_and_draw(&solo, None).as_deref(), Some(solo[0].as_str()));
+        assert_eq!(deck.sync_and_draw(&solo, None), None, "bidi {ch:?}");
+        assert_eq!(pick_next_anti_repeat(&solo, None, &[], 1), None, "stateless bidi {ch:?}");
         assert_eq!(
             ShuffleDeck::with_last_drawn(1, Some(ch.to_string())).last_drawn(),
-            Some(solo[0].as_str())
+            None,
+            "with_last_drawn bidi {ch:?}"
         );
     }
     for ch in controls {
         let solo = vec![ch.to_string()];
-        let expected = if ch.is_whitespace() { None } else { Some(solo[0].as_str()) };
-        assert_eq!(deck.sync_and_draw(&solo, None).as_deref(), expected, "ctrl {ch:?}");
+        assert_eq!(deck.sync_and_draw(&solo, None), None, "ctrl {ch:?}");
+        assert_eq!(pick_next_anti_repeat(&solo, None, &[], 1), None, "stateless ctrl {ch:?}");
         assert_eq!(
-            pick_next_anti_repeat(&solo, None, &[], 1).as_deref(),
-            expected,
-            "stateless ctrl {ch:?}"
+            ShuffleDeck::with_last_drawn(1, Some(ch.to_string())).last_drawn(),
+            None,
+            "with_last_drawn ctrl {ch:?}"
         );
     }
 
-    // Embedded Bidi/controls/WS do not panic deck accounting or multi-output pinning.
+    // Embedded Bidi/controls are rejected, while non-control Unicode WS survives and padded
+    // duplicates are trimmed and deduplicated cleanly.
     let mixed = vec![
         "/wp/\u{202E}rtl.png".to_string(),
         "/wp/\x07bel.png".to_string(),
+        " \u{3000}/wp/ok.png\t ".to_string(),
+        "/wp/ok.png".to_string(),
         "/wp/\u{3000}cjk.png".to_string(),
     ];
     let mut mixed_deck = ShuffleDeck::new(0x51);
-    let seen: HashSet<String> = (0..3)
+    let seen: HashSet<String> = (0..2)
         .map(|_| mixed_deck.sync_and_draw(&mixed, None).unwrap())
         .collect();
-    assert_eq!(seen.len(), 3);
+    assert_eq!(
+        seen,
+        HashSet::from(["/wp/ok.png".to_string(), "/wp/\u{3000}cjk.png".to_string()])
+    );
+    assert_eq!(
+        ShuffleDeck::with_last_drawn(1, Some(" /wp/ok.png ".to_string())).last_drawn(),
+        Some("/wp/ok.png")
+    );
 }
 
 #[test]
@@ -517,20 +529,20 @@ fn draw_distinct_batch_and_stateless_picker_edges() {
     assert!(pick_next_anti_repeat(&pool, Some("\u{00A0}\t"), &[], 123).is_some());
     assert!(pick_next_anti_repeat(&pool, Some("/wp/unknown.png"), &[], 123).is_some());
 
-    // NOTE: `pick_next_anti_repeat` trims `current` but `dedup_candidates` preserves raw untrimmed
-    // keys, so an untrimmed candidate `" /wp/a.png "` will not match `cur = "/wp/a.png"` and can
-    // repeat immediately even when another valid candidate exists.
+    // Both `dedup_candidates` and `pick_next_anti_repeat` trim keys consistently, so padded
+    // candidates match `current` and never repeat immediately when another candidate exists.
     let padded_pool = vec![" /wp/a.png ".to_string(), "/wp/b.png".to_string()];
-    let mut saw_untrimmed_repeat = false;
+    assert_eq!(
+        super::deck::dedup_candidates(&[" /wp/a.png ".to_string(), "/wp/a.png".to_string()]),
+        vec!["/wp/a.png".to_string()]
+    );
     for seed in 1..64_u64 {
-        if pick_next_anti_repeat(&padded_pool, Some(" /wp/a.png "), &[], seed).as_deref()
-            == Some(" /wp/a.png ")
-        {
-            saw_untrimmed_repeat = true;
-            break;
-        }
+        assert_eq!(
+            pick_next_anti_repeat(&padded_pool, Some(" /wp/a.png "), &[], seed).as_deref(),
+            Some("/wp/b.png"),
+            "seed={seed} must avoid trimmed current key"
+        );
     }
-    assert!(saw_untrimmed_repeat, "documents trim mismatch in pick_next_anti_repeat");
 }
 
 #[test]

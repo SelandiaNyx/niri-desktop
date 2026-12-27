@@ -20,11 +20,57 @@ use crate::power::PowerAction;
 use crate::power_badge::BatteryStatus;
 use crate::session::SessionKind;
 
-    use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-    use niridesk_design::{
-        ColorMode, EyeCareMode, all_presets, default_preset, validate_single_language_copy,
-    };
+use niridesk_design::{
+    ColorMode, EyeCareMode, all_presets, default_preset, validate_single_language_copy,
+};
+
+use super::frame::compute_error_shake_px;
+use super::types_copy::{GreeterHitMap, HitRect, error_feedback_message};
+
+const BIDI_17: &[char] = &[
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+const UNICODE_WS_18: &[char] = &[
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+fn all_controls_65() -> Vec<char> {
+    (0x00u32..=0x1F)
+        .chain(std::iter::once(0x7F))
+        .chain(0x80u32..=0x9F)
+        .map(|cp| char::from_u32(cp).expect("valid control scalar"))
+        .collect()
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 
     #[test]
@@ -162,14 +208,8 @@ use crate::session::SessionKind;
         }
 
         // Verify PNG preview roundtrip on disk (PNG magic header `\x89PNG\r\n\x1a\n`).
-        let png_path = std::env::temp_dir().join(format!(
-            "niridesk-greeter-preview-{}-{}.png",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let temp = TempDir::new("niridesk-greeter-preview");
+        let png_path = temp.path().join("preview.png");
         let params = GreeterFrameParams {
             theme: &theme,
             username: "alice",
@@ -193,7 +233,6 @@ use crate::session::SessionKind;
         let bytes = std::fs::read(&png_path).unwrap();
         assert!(bytes.len() > 1024);
         assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n");
-        let _ = std::fs::remove_file(&png_path);
 
         // Prompt-only fallback (`username = ""`) renders cleanly without panics.
         let empty_user_params = GreeterFrameParams {
@@ -361,15 +400,8 @@ use crate::session::SessionKind;
     fn render_greeter_preview_png_sets_0600_and_rejects_symlinks() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-greeter-png-safe-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = TempDir::new("niridesk-greeter-png-safe");
+        let dir = temp.path();
         let target = dir.join("preview.png");
         let link = dir.join("preview-link.png");
         std::fs::write(&target, b"keep-me").unwrap();
@@ -403,6 +435,170 @@ use crate::session::SessionKind;
         render_greeter_preview_png(&fresh, 320, 180, None, &params).unwrap();
         let mode = std::fs::symlink_metadata(&fresh).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        let _ = std::fs::remove_dir_all(&dir);
     }
+
+#[test]
+fn error_feedback_message_sanitizes_17_bidi_65_controls_and_18_unicode_ws() {
+    let controls = all_controls_65();
+    assert_eq!(BIDI_17.len(), 17);
+    assert_eq!(controls.len(), 65);
+    assert_eq!(UNICODE_WS_18.len(), 18);
+
+    // Every Bidi/format codepoint is stripped; generic messages still fall back after stripping.
+    for &ch in BIDI_17 {
+        let msg = format!("bad{ch}token");
+        assert_eq!(
+            error_feedback_message(UiLocale::EnUs, 2, Some(&msg)),
+            "badtoken",
+            "must strip U+{:04X}",
+            ch as u32
+        );
+        let generic = format!("authentication{ch} failure");
+        assert!(
+            error_feedback_message(UiLocale::EnUs, 3, Some(&generic)).contains("attempt 3"),
+            "bidi-poisoned generic detail with U+{:04X} must fall back",
+            ch as u32
+        );
+    }
+
+    // All 65 controls: whitespace controls normalize to single space; others are dropped.
+    for &ch in &controls {
+        let msg = format!("pam{ch}err");
+        let expected = if ch.is_whitespace() { "pam err" } else { "pamerr" };
+        assert_eq!(
+            error_feedback_message(UiLocale::ZhCn, 1, Some(&msg)),
+            expected,
+            "control U+{:04X} mismatch",
+            ch as u32
+        );
+    }
+
+    // All 18 non-control non-ASCII Unicode whitespace chars collapse to single ASCII space,
+    // and whitespace-only details fall back to localized attempt counter.
+    for &ws in UNICODE_WS_18 {
+        assert_eq!(
+            error_feedback_message(UiLocale::EnUs, 1, Some(&format!("x{ws}{ws}y"))),
+            "x y",
+            "unicode ws U+{:04X} must collapse",
+            ws as u32
+        );
+        assert!(
+            error_feedback_message(UiLocale::ZhCn, 0, Some(&format!("{ws}{ws}"))).contains("第 1 次"),
+            "ws-only U+{:04X} must fall back with attempt clamped to 1",
+            ws as u32
+        );
+    }
+
+    // Generic variants (case-insensitive) and length cap (200 chars with ellipsis).
+    for g in ["AUTHENTICATION FAILURE", "  auth_error\t", "Authentication Error"] {
+        assert!(error_feedback_message(UiLocale::EnUs, 0, Some(g)).contains("attempt 1"));
+    }
+    let long = "E".repeat(260);
+    let sanitized = error_feedback_message(UiLocale::EnUs, 1, Some(&long));
+    assert_eq!(sanitized.chars().count(), 200);
+    assert!(sanitized.ends_with('…'));
+}
+
+#[test]
+fn hit_rect_and_hit_map_enforce_finite_bounds_and_overlap_priority() {
+    let r = HitRect { x: 10.0, y: 20.0, w: 30.0, h: 40.0 };
+    assert!(r.contains(10.0, 20.0) && r.contains(40.0, 60.0));
+    assert!(!r.contains(9.99, 20.0) && !r.contains(40.01, 60.0));
+    assert!(!r.contains(10.0, 19.99) && !r.contains(10.0, 60.01));
+
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(!r.contains(bad, 25.0));
+        assert!(!r.contains(15.0, bad));
+        assert!(!HitRect { x: bad, ..r }.contains(15.0, 25.0));
+        assert!(!HitRect { y: bad, ..r }.contains(15.0, 25.0));
+        assert!(!HitRect { w: bad, ..r }.contains(15.0, 25.0));
+        assert!(!HitRect { h: bad, ..r }.contains(15.0, 25.0));
+    }
+    assert!(!HitRect { w: 0.0, ..r }.contains(10.0, 25.0));
+    assert!(!HitRect { h: -1.0, ..r }.contains(15.0, 20.0));
+
+    // Empty default hit map matches nothing.
+    assert_eq!(GreeterHitMap::default().hit_test(15.0, 25.0), None);
+
+    // Overlapping regions follow strict precedence:
+    // SubmitButton > UserPill > SessionPill > InputCapsule > RebootPill > PowerOffPill.
+    let mut map = GreeterHitMap {
+        user_pill: r,
+        session_pill: r,
+        input_capsule: r,
+        submit_button: r,
+        reboot_pill: r,
+        poweroff_pill: r,
+    };
+    let expected_order = [
+        HoveredTarget::SubmitButton,
+        HoveredTarget::UserPill,
+        HoveredTarget::SessionPill,
+        HoveredTarget::InputCapsule,
+        HoveredTarget::RebootPill,
+        HoveredTarget::PowerOffPill,
+    ];
+    for (idx, target) in expected_order.iter().enumerate() {
+        assert_eq!(map.hit_test(15.0, 25.0), Some(*target));
+        match idx {
+            0 => map.submit_button = HitRect::default(),
+            1 => map.user_pill = HitRect::default(),
+            2 => map.session_pill = HitRect::default(),
+            3 => map.input_capsule = HitRect::default(),
+            4 => map.reboot_pill = HitRect::default(),
+            _ => map.poweroff_pill = HitRect::default(),
+        }
+    }
+    assert_eq!(map.hit_test(15.0, 25.0), None);
+}
+
+#[test]
+fn shm_buffer_validation_backdrop_errors_and_shake_boundaries() {
+    let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+    let clock = ClockSnapshot::from_unix_timestamp_for_locale(1_733_659_200, UiLocale::EnUs);
+    let params = GreeterFrameParams {
+        theme: &theme,
+        username: "alice",
+        multiple_users: false,
+        session_name: "Niri",
+        session_kind: SessionKind::Wayland,
+        multiple_sessions: false,
+        clock: &clock,
+        focus: GreeterFocus::Password,
+        auth_state: GreeterAuthVisualState::Idle { breath_phase: 0.0 },
+        pam_banner: None,
+        pending_power_confirm: None,
+        hovered: None,
+        caps_lock_active: false,
+        layout_short_name: None,
+        battery: None,
+        scale_factor: 1.0,
+        locale: UiLocale::EnUs,
+    };
+
+    // Invalid backdrop dimensions fail cleanly.
+    assert!(GreeterBackdropCache::build(0, 100, 1.0, &theme, None).is_err());
+    assert!(GreeterBackdropCache::build(100, -10, 1.0, &theme, None).is_err());
+
+    // Missing wallpaper path gracefully falls back to gradient backdrop.
+    let missing_wp = Path::new("/nonexistent/niridesk-greeter-wp.png");
+    let backdrop = GreeterBackdropCache::build(160, 90, 1.0, &theme, Some(missing_wp)).unwrap();
+    assert_eq!(backdrop.dimensions(), (160, 90));
+
+    // Short / empty SHM buffers return Err without panicking or partial writes.
+    let mut empty = [];
+    assert!(render_greeter_into_shm_buffer(&mut empty, &backdrop, &params).is_err());
+    let mut short = vec![0_u8; 160 * 90 * 4 - 1];
+    assert!(render_greeter_into_shm_buffer(&mut short, &backdrop, &params).is_err());
+
+    // Damped shake boundary behavior.
+    assert_eq!(compute_error_shake_px(0.1, 0.4, true), 0.0);
+    assert_eq!(compute_error_shake_px(0.0, 0.4, false), 0.0);
+    assert_eq!(compute_error_shake_px(-0.1, 0.4, false), 0.0);
+    assert_eq!(compute_error_shake_px(0.4, 0.4, false), 0.0);
+    assert_eq!(compute_error_shake_px(0.1, 0.0, false), 0.0);
+    assert!(compute_error_shake_px(0.05, 0.4, false).is_finite());
+    assert_eq!(compute_error_shake_px(f64::NAN, 0.4, false), 0.0);
+    assert_eq!(compute_error_shake_px(f64::INFINITY, 0.4, false), 0.0);
+}
 

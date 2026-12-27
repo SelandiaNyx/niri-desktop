@@ -50,13 +50,21 @@ const CANONICAL_BIDI_CHARS: [char; 17] = [
     '\u{2068}', '\u{2069}', '\u{FEFF}',
 ];
 
-/// ASCII control characters used to probe query sanitization and table hygiene.
-const ASCII_CONTROL_CHARS: [char; 10] = [
-    '\0', '\x07', '\x08', '\t', '\n', '\x0B', '\x0C', '\r', '\x1B', '\x7F',
+/// All 18 non-control non-ASCII Unicode whitespace characters (`char::is_whitespace()` minus ASCII & U+0085).
+const UNICODE_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+    '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
 ];
 
-/// Unicode whitespace characters beyond plain ASCII `' '`.
-const UNICODE_WHITESPACE: [char; 5] = ['\u{0085}', '\u{00A0}', '\u{2003}', '\u{2009}', '\u{3000}'];
+fn all_65_controls() -> Vec<char> {
+    let ctrls: Vec<char> = ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+        .collect();
+    assert_eq!(ctrls.len(), 65);
+    ctrls
+}
 
 // Compile-time invariants over catalog counts and `const fn e(...)` constructor.
 const _: () = {
@@ -258,8 +266,8 @@ fn omniray_emoji_search_ranking_hierarchy_and_case_insensitivity() {
 #[test]
 fn omniray_emoji_search_multi_token_duplicate_tokens_and_limits() {
     // Whitespace-only (ASCII + Unicode) query acts like empty query and keeps catalog order.
-    let mut blank_query = String::from("  \t\r\n");
-    for ws in UNICODE_WHITESPACE {
+    let mut blank_query = String::from("  \t\r\n\u{0085}");
+    for ws in UNICODE_WS_18 {
         blank_query.push(ws);
     }
     for blank in ["", "   \t  ", blank_query.as_str()] {
@@ -338,15 +346,57 @@ fn omniray_emoji_search_survives_bidi_control_case_expansion_and_long_queries() 
         );
     }
 
-    // ASCII control chars must never panic; whitespace controls split cleanly.
-    for ctrl in ASCII_CONTROL_CHARS {
+    // Exhaustive 65 C0/DEL/C1 control chars: whitespace controls split cleanly, others yield empty.
+    for ctrl in all_65_controls() {
         let q = format!("{ctrl}fire{ctrl}");
         let res = search_emojis(&q, 5);
         if ctrl.is_whitespace() {
-            assert_eq!(res.first().map(|e| e.glyph), Some("🔥"));
+            assert_eq!(
+                res.first().map(|e| e.glyph),
+                Some("🔥"),
+                "whitespace control U+{:04X} failed to split token",
+                ctrl as u32
+            );
         } else {
-            assert!(res.is_empty());
+            assert!(
+                res.is_empty(),
+                "non-whitespace control U+{:04X} unexpectedly matched: {res:?}",
+                ctrl as u32
+            );
         }
+        let solo = ctrl.to_string();
+        let solo_res = search_emojis(&solo, 3);
+        if ctrl.is_whitespace() {
+            assert_eq!(solo_res.len(), 3);
+            assert_eq!(solo_res[0].glyph, EMOJI_TABLE[0].glyph);
+        } else {
+            assert!(solo_res.is_empty());
+        }
+    }
+
+    // Exhaustive 18 non-control non-ASCII Unicode whitespace chars act as trim & token delimiters.
+    for ws in UNICODE_WS_18 {
+        let solo = ws.to_string();
+        assert_eq!(
+            search_emojis(&solo, 3).iter().map(|e| e.glyph).collect::<Vec<_>>(),
+            vec!["😀", "😃", "😄"],
+            "unicode ws U+{:04X} solo did not preserve catalog order",
+            ws as u32
+        );
+        let wrapped = format!("{ws}fire{ws}");
+        assert_eq!(
+            search_emojis(&wrapped, 5).first().map(|e| e.glyph),
+            Some("🔥"),
+            "unicode ws U+{:04X} failed to trim",
+            ws as u32
+        );
+        let joined = format!("green{ws}check");
+        assert_eq!(
+            search_emojis(&joined, 5).first().map(|e| e.glyph),
+            Some("✅"),
+            "unicode ws U+{:04X} failed to split multi-token query",
+            ws as u32
+        );
     }
 
     // Unicode case-folding expansion (`İ` -> `i\u{0307}`, `ß`, Kelvin `K` -> `k`) never panics.
@@ -390,4 +440,40 @@ fn omniray_emoji_search_survives_bidi_control_case_expansion_and_long_queries() 
         search_emojis("(－_－) ZZZ", 5).first().map(|e| e.glyph),
         Some("(－_－) zzZ")
     );
+}
+
+#[test]
+fn omniray_emoji_search_bilingual_boundaries_and_dedup_invariants() {
+    // Every category's search_hint token returns bounded, duplicate-free results.
+    for cat in ALL_CATEGORIES {
+        for tok in cat.search_hint().split_whitespace() {
+            let res = search_emojis(tok, 25);
+            assert!(res.len() <= 25);
+            let unique: HashSet<&str> = res.iter().map(|e| e.glyph).collect();
+            assert_eq!(unique.len(), res.len(), "duplicate glyph for hint token {tok:?}");
+        }
+    }
+
+    // ZWJ multi-codepoint emojis preserve exact-glyph 1000 score and rank first without duplicates.
+    for zwj in ["❤️‍🔥", "🧑‍💻"] {
+        let res = search_emojis(zwj, 10);
+        assert_eq!(res.first().map(|e| e.glyph), Some(zwj));
+        assert_eq!(res.iter().filter(|e| e.glyph == zwj).count(), 1);
+        assert_eq!(score_entry_token(&find_entry(zwj), zwj), 1000);
+    }
+
+    // Chinese exact/prefix/substring beats English equivalents for identical entry.
+    let fire = find_entry("🔥");
+    assert!(score_entry_token(&fire, "火焰") > score_entry_token(&fire, "fire"));
+    assert!(score_entry_token(&fire, "火") > score_entry_token(&fire, "fir"));
+    assert!(score_entry_token(&fire, "焰") > score_entry_token(&fire, "ir"));
+
+    // Multi-token query hitting exact-glyph vs summed scores stays duplicate-free.
+    // NOTE: In `search_emojis`, `exact_match` is hard-capped at score 1000 while multi-token
+    // non-exact entries sum `score_entry_token` across tokens (so 3+ high-scoring tokens can
+    // theoretically sum > 1000 and outrank an exact space-containing glyph).
+    let space_exact = search_emojis("(－_－) zzZ", 50);
+    assert_eq!(space_exact.first().map(|e| e.glyph), Some("(－_－) zzZ"));
+    let unique: HashSet<&str> = space_exact.iter().map(|e| e.glyph).collect();
+    assert_eq!(unique.len(), space_exact.len());
 }

@@ -479,19 +479,26 @@ fn deep_link_edge_cases_and_pacnew_zero_substring_bug_note() {
         (StudioTab::ConfigsAudit, "pacnew-resolver")
     );
 
-    // NOTE: PROD BUG in `classify_and_links.rs::detail_mentions_pending_pacnew`!
-    // The fallback heuristic checks `!lower.contains("0 .pacnew") && !lower.contains("0 pending")`
-    // without a word boundary, so multi-digit counts ending in `0` (`"10 .pacnew files"`,
-    // `"10 pending .pacsave"`) falsely match `"0 .pacnew"` / `"0 pending"` and misroute away
-    // from `"pacnew-resolver"` to `"kernel-tunables"`.
+    // Multi-digit counts ending in `0` must NOT falsely match `"0 .pacnew"` / `"0 pending"`;
+    // they route to `"pacnew-resolver"`, while true `0` boundaries still route to `"kernel-tunables"`.
     let l6_ten_pacnew = audit_item(6, AuditSeverity::Warn, "10 .pacnew files");
     assert_eq!(
         deep_link_for_audit_item(&l6_ten_pacnew),
-        (StudioTab::ConfigsAudit, "kernel-tunables")
+        (StudioTab::ConfigsAudit, "pacnew-resolver")
     );
     let l6_ten_pending = audit_item(6, AuditSeverity::Warn, "10 pending .pacsave");
     assert_eq!(
         deep_link_for_audit_item(&l6_ten_pending),
+        (StudioTab::ConfigsAudit, "pacnew-resolver")
+    );
+    let l6_zero_word = audit_item(6, AuditSeverity::Warn, "0 .pacnew files");
+    assert_eq!(
+        deep_link_for_audit_item(&l6_zero_word),
+        (StudioTab::ConfigsAudit, "kernel-tunables")
+    );
+    let l6_zero_pending = audit_item(6, AuditSeverity::Warn, "0 pending .pacsave");
+    assert_eq!(
+        deep_link_for_audit_item(&l6_zero_pending),
         (StudioTab::ConfigsAudit, "kernel-tunables")
     );
 
@@ -530,14 +537,30 @@ fn sanitize_copy_unicode_ws_and_bidi_passthrough_note() {
         "默认"
     );
 
-    // NOTE: `sanitize_copy` trims Unicode whitespace and validates single-language purity, but
-    // does NOT strip canonical Bidi/invisible or C0/DEL/C1 control chars (unlike
-    // `autofix_strips::sanitize::sanitize_display_text`). Callers passing untrusted external
-    // strings should sanitize controls before display.
+    // Canonical 17 Bidi/invisible format chars and all 65 C0/DEL/C1 controls are stripped
+    // (with whitespace controls collapsed to `' '` before control stripping).
     let bidi_wrapped = format!("{}Ready{}", ALL_17_BIDI_CHARS[10], '\x07');
     assert_eq!(
         sanitize_copy(&bidi_wrapped, "默认", "Default", UiLocale::EnUs),
-        bidi_wrapped
+        "Ready"
+    );
+    let bidi_all: String = ALL_17_BIDI_CHARS.iter().copied().collect();
+    assert_eq!(
+        sanitize_copy(&format!("{bidi_all}系统就绪{bidi_all}\x07"), "默认", "Default", UiLocale::ZhCn),
+        "系统就绪"
+    );
+    assert_eq!(
+        sanitize_copy(&bidi_all, "默认", "Default", UiLocale::EnUs),
+        "Default"
+    );
+    let ctrls_only: String = all_65_c0_del_c1_controls().collect();
+    assert_eq!(
+        sanitize_copy(&ctrls_only, "默认", "Default", UiLocale::EnUs),
+        "Default"
+    );
+    assert_eq!(
+        sanitize_copy("System\u{000B}ready\u{0085}now", "默认", "Default", UiLocale::EnUs),
+        "System ready now"
     );
     assert_eq!(ALL_17_BIDI_CHARS.len(), 17);
     assert_eq!(all_65_c0_del_c1_controls().count(), 65);

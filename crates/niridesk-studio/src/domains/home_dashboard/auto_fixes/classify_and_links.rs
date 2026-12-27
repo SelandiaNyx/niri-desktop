@@ -55,6 +55,24 @@ fn parse_pending_pacnew_count(detail_en: &str) -> Option<usize> {
     token.parse::<usize>().ok()
 }
 
+/// Returns `true` when `haystack` contains `needle` with no alphanumeric character immediately
+/// before the match (so `"10 .pacnew"` / `"10 pending"` do not match `"0 .pacnew"` / `"0 pending"`).
+fn contains_token_boundary(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let prev_is_alnum = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric);
+        if !prev_is_alnum {
+            return true;
+        }
+        start = idx + needle.len();
+    }
+    false
+}
+
 /// Detect whether `detail_en` reports one or more pending `.pacnew`/`.pacsave` residuals.
 ///
 /// Explicitly distinguishes `pending .pacnew/.pacsave: 0` (clean) from counts `> 0`, while also
@@ -65,8 +83,8 @@ fn detail_mentions_pending_pacnew(detail_en: &str) -> bool {
     }
     let lower = detail_en.to_ascii_lowercase();
     (lower.contains(".pacnew") || lower.contains(".pacsave"))
-        && !lower.contains("0 .pacnew")
-        && !lower.contains("0 pending")
+        && !contains_token_boundary(&lower, "0 .pacnew")
+        && !contains_token_boundary(&lower, "0 pending")
 }
 
 /// Detect whether Layer 6 `detail_en` reports a missing/inactive ZRAM issue.
@@ -439,16 +457,17 @@ pub fn format_pacnew_attention_copy(
     (badge, desc)
 }
 
-/// Return `text` when it is pure single-language copy for `loc`, otherwise a safe fallback.
+/// Strip the canonical 17 Bidi/invisible format chars and controls (collapsing whitespace first),
+/// and return pure single-language copy for `loc`, otherwise a safe fallback.
 pub(super) fn sanitize_copy(
     text: &str,
     fallback_zh: &'static str,
     fallback_en: &'static str,
     loc: UiLocale,
 ) -> String {
-    let trimmed = text.trim();
-    if !trimmed.is_empty() && validate_single_language_copy(loc, trimmed).is_ok() {
-        trimmed.to_string()
+    let cleaned = crate::domains::sanitize::sanitize_single_line(text, usize::MAX);
+    if !cleaned.is_empty() && validate_single_language_copy(loc, &cleaned).is_ok() {
+        cleaned
     } else {
         tr(loc, fallback_zh, fallback_en).to_string()
     }

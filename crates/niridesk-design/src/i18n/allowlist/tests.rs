@@ -467,25 +467,29 @@ fn unicode_bidi_controls_and_whitespace_robustness_and_meta_bypass_notes() {
         ));
     }
 
-    // NOTE: `validator::validate_single_language_copy` checks `FORBIDDEN_META_CJK` and
-    // `FORBIDDEN_META_ASCII_LOWER` via raw substring `.contains(phrase)` without stripping
-    // zero-width/Bidi/control characters, so inserting U+200B inside a forbidden phrase bypasses
-    // `ForbiddenMetaPhrase` detection in both locales.
+    // `validator::validate_single_language_copy` strips zero-width/Bidi and control characters
+    // before checking `FORBIDDEN_META_CJK` and `FORBIDDEN_META_ASCII_LOWER`, so U+200B inside a
+    // forbidden phrase cannot bypass `ForbiddenMetaPhrase` detection in either locale.
     assert_eq!(
         validate_single_language_copy(UiLocale::ZhCn, "当前界面取\u{200B}代说明"),
-        Ok(())
+        Err(CopyViolation::ForbiddenMetaPhrase {
+            phrase: "取代",
+            text: "当前界面取\u{200B}代说明".to_string(),
+        })
     );
     assert_eq!(
         validate_single_language_copy(UiLocale::EnUs, "Status ext-\u{200B}session-lock notice"),
-        Ok(())
+        Err(CopyViolation::ForbiddenMetaPhrase {
+            phrase: "ext-session-lock",
+            text: "Status ext-\u{200B}session-lock notice".to_string(),
+        })
     );
 }
 
 #[test]
 fn single_language_purity_boundaries_and_case_insensitive_uniqueness() {
-    // NOTE: `ALLOWED_ZH_LATIN_PROPER_NOUNS` currently contains 7 case-insensitive duplicates
-    // even though `matches_allowed_proper_noun` uses `eq_ignore_ascii_case`. Pin the exact set
-    // so no new case-folded collisions slip in.
+    // `ALLOWED_ZH_LATIN_PROPER_NOUNS` must have zero case-insensitive duplicates to match
+    // `matches_allowed_proper_noun`'s `eq_ignore_ascii_case` semantics.
     let mut seen_lower = HashSet::with_capacity(ALLOWED_ZH_LATIN_PROPER_NOUNS.len());
     let mut ci_dups = Vec::new();
     for &entry in ALLOWED_ZH_LATIN_PROPER_NOUNS {
@@ -494,9 +498,9 @@ fn single_language_purity_boundaries_and_case_insensitive_uniqueness() {
             ci_dups.push(entry);
         }
     }
-    assert_eq!(
-        ci_dups,
-        vec!["mangohud", "xe", "ffmpeg", "niridesk", "FONT", "X-ray", "fps"]
+    assert!(
+        ci_dups.is_empty(),
+        "case-insensitive allowlist duplicates found: {ci_dups:?}"
     );
 
     // Pure empty/punctuation strings pass both locales.

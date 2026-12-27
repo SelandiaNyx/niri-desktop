@@ -88,7 +88,10 @@ pub(super) fn format_scx_ops_short(raw: &str) -> String {
         return String::new();
     }
     let parts: Vec<&str> = cleaned.split('_').collect();
-    if parts.len() >= 2 && parts[1].chars().next().is_some_and(|c| c.is_ascii_digit()) {
+    if parts.len() >= 2
+        && !parts[0].is_empty()
+        && parts[1].chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
         // Since `parts` was split on `'_'`, equality with `"scx"` enforces an underscore/end
         // boundary so identifiers like `"scxlavd"` still receive the `"scx_"` prefix.
         let name = if parts[0] == "scx" {

@@ -179,13 +179,19 @@ pub(super) fn format_apply_success_copy(
     let safe_hex = sanitize_ene_display_text(color_hex, ENE_HEX_MAX_CHARS);
     let safe_br = brightness.min(100);
     let mode_lbl = format_rgb_mode_label(mode, loc);
-    match (mode, loc) {
-        (RgbMode::Off, UiLocale::ZhCn) => "已关闭主板 ARGB 灯光。".to_string(),
-        (RgbMode::Off, UiLocale::EnUs) => "Motherboard ARGB lighting turned off.".to_string(),
-        (_, UiLocale::ZhCn) => {
+    match (mode, safe_hex.is_empty(), loc) {
+        (RgbMode::Off, _, UiLocale::ZhCn) => "已关闭主板 ARGB 灯光。".to_string(),
+        (RgbMode::Off, _, UiLocale::EnUs) => "Motherboard ARGB lighting turned off.".to_string(),
+        (_, true, UiLocale::ZhCn) => {
+            format!("已应用主板 ARGB：{mode_lbl} · 亮度 {safe_br}%。")
+        }
+        (_, true, UiLocale::EnUs) => {
+            format!("Applied ARGB: {mode_lbl} · {safe_br}% brightness.")
+        }
+        (_, false, UiLocale::ZhCn) => {
             format!("已应用主板 ARGB：{mode_lbl} · {safe_hex} · 亮度 {safe_br}%。")
         }
-        (_, UiLocale::EnUs) => {
+        (_, false, UiLocale::EnUs) => {
             format!("Applied ARGB: {mode_lbl} · {safe_hex} · {safe_br}% brightness.")
         }
     }

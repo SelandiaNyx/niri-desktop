@@ -38,6 +38,13 @@ const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{FEFF}',
 ];
 
+/// Canonical 18 non-control, non-ASCII Unicode `White_Space` code points.
+const ALL_18_NON_CONTROL_NON_ASCII_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
 const _: () = {
     assert!(MAX_HEX_CHARS >= 9); // fits `#RRGGBBAA`
     assert!(MAX_RGB_CSS_CHARS >= 22); // fits `rgba(255,255,255,1.0)`
@@ -50,6 +57,7 @@ const _: () = {
     assert!(OCR_COLUMN_MIN_WIDTH >= 300);
     assert!(OCR_TEXT_MIN_HEIGHT >= 120);
     assert!(ALL_17_BIDI_CHARS.len() == 17);
+    assert!(ALL_18_NON_CONTROL_NON_ASCII_WS.len() == 18);
 };
 
 fn to_design_locale(loc: UiLocale) -> DesignLocale {
@@ -77,6 +85,31 @@ fn const_invariants_and_canonical_bidi_table_match_predicate() {
         assert!(
             is_bidi_or_invisible_format(ch),
             "canonical bidi char missing from predicate: {ch:?}"
+        );
+    }
+    for safe in [
+        'a', ' ', '\n', '\r', '\t', '…', '中', '🦀', '\x00', '\x7F', '\u{0085}', '\u{061B}',
+        '\u{061D}', '\u{200A}', '\u{2010}', '\u{2029}', '\u{202F}', '\u{205F}', '\u{2061}',
+        '\u{2065}', '\u{206A}', '\u{FEFE}', '\u{FFFD}',
+    ] {
+        assert!(
+            !is_bidi_or_invisible_format(safe),
+            "non-bidi char falsely flagged by predicate: {safe:?}"
+        );
+    }
+    for pair in ALL_18_NON_CONTROL_NON_ASCII_WS.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "non-ASCII whitespace table must be strictly sorted"
+        );
+    }
+    for ws in ALL_18_NON_CONTROL_NON_ASCII_WS {
+        assert!(ws.is_whitespace(), "expected whitespace: {ws:?}");
+        assert!(!ws.is_ascii(), "expected non-ASCII: {ws:?}");
+        assert!(!ws.is_control(), "expected non-control: {ws:?}");
+        assert!(
+            !is_bidi_or_invisible_format(ws),
+            "whitespace falsely flagged as bidi: {ws:?}"
         );
     }
 }
@@ -274,9 +307,13 @@ fn sanitize_ocr_display_text_handles_all_controls_and_unicode_whitespace() {
     let controls = ('\u{0000}'..='\u{001F}')
         .chain(std::iter::once('\u{007F}'))
         .chain('\u{0080}'..='\u{009F}');
+    let mut invisible_only = String::new();
+    invisible_only.extend(ALL_17_BIDI_CHARS);
+    invisible_only.extend(ALL_18_NON_CONTROL_NON_ASCII_WS);
     let mut count = 0_usize;
     for ch in controls {
         count += 1;
+        invisible_only.push(ch);
         let sample = format!("tok{ch}end");
         let expected = if matches!(ch, '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}') {
             "tok end"
@@ -290,6 +327,21 @@ fn sanitize_ocr_display_text_handles_all_controls_and_unicode_whitespace() {
         );
     }
     assert_eq!(count, 65);
+
+    for ws in ALL_18_NON_CONTROL_NON_ASCII_WS {
+        let sample = format!("{ws}#1A{ws}{ws}2B{ws}");
+        assert_eq!(
+            sanitize_ocr_display_text(&sample, 32),
+            "#1A 2B",
+            "non-ASCII whitespace {ws:?} did not collapse cleanly"
+        );
+    }
+
+    assert_eq!(sanitize_ocr_display_text(&invisible_only, 64), "");
+    let hostile = format!("{invisible_only}tok{invisible_only}end{invisible_only}");
+    let once = sanitize_ocr_display_text(&hostile, 64);
+    assert_eq!(once, "tok end");
+    assert_eq!(sanitize_ocr_display_text(&once, 64), once);
 
     let ws_raw = "\u{00A0}\u{2003}#1A\u{2028}2B\u{2029}3C\u{3000}\r\n\t\u{0085}rgba(1, 2, 3, 0.5)\u{000B}\u{000C}\x1B[31m\x7F";
     assert_eq!(
@@ -369,14 +421,32 @@ fn pick_color_failed_error_sanitizes_all_bidi_controls_and_cjk_overflow() {
 
     // Invisible-only failure payload collapses to empty body after the localized prefix.
     let empty_err = PickColorErr::Failed("\u{202E}\u{2066}\x00\r\n\t ".to_string());
+    for (loc, want) in [
+        (UiLocale::ZhCn, "屏幕取色失败："),
+        (UiLocale::EnUs, "Color pick failed: "),
+    ] {
+        let formatted = format_pick_color_error(&empty_err, loc);
+        assert_eq!(formatted, want);
+        assert_eq!(
+            niridesk_design::validate_single_language_copy(to_design_locale(loc), formatted.trim()),
+            Ok(())
+        );
+    }
+
+    // Exact cap followed by trailing WS/bidi/controls must not truncate; space crossing cap trims.
+    let exact = "色".repeat(MAX_ERROR_CHARS);
+    let exact_tail = PickColorErr::Failed(format!("{exact}  \u{3000}\u{202E}\x07"));
     assert_eq!(
-        format_pick_color_error(&empty_err, UiLocale::ZhCn),
-        "屏幕取色失败："
+        format_pick_color_error(&exact_tail, UiLocale::EnUs)
+            .strip_prefix("Color pick failed: "),
+        Some(exact.as_str())
     );
-    assert_eq!(
-        format_pick_color_error(&empty_err, UiLocale::EnUs),
-        "Color pick failed: "
-    );
+    let cross_space = PickColorErr::Failed(format!("{}  \u{2003}x", "色".repeat(MAX_ERROR_CHARS - 1)));
+    let cross_out = format_pick_color_error(&cross_space, UiLocale::ZhCn);
+    let cross_body = cross_out.strip_prefix("屏幕取色失败：").expect("zh prefix");
+    assert_eq!(cross_body.chars().count(), MAX_ERROR_CHARS);
+    assert!(cross_body.ends_with('…'));
+    assert!(!cross_body.ends_with(" …"));
 }
 
 #[test]
@@ -414,12 +484,26 @@ fn format_ocr_error_sanitizes_all_bidi_controls_cjk_and_exact_boundary() {
         );
     }
 
+    for (loc, want) in [
+        (UiLocale::ZhCn, "屏幕识字未完成："),
+        (UiLocale::EnUs, "Screen OCR failed: "),
+    ] {
+        let formatted = format_ocr_error(" \u{200B}\u{FEFF}\x00\n ", loc);
+        assert_eq!(formatted, want);
+        assert_eq!(
+            niridesk_design::validate_single_language_copy(to_design_locale(loc), formatted.trim()),
+            Ok(())
+        );
+    }
+
+    // Trailing WS/bidi/controls after exact cap must not truncate; all 18 WS collapse before controls.
+    let exact_tail = format_ocr_error(&format!("{exact} \u{3000}\u{2066}\x00"), UiLocale::EnUs);
     assert_eq!(
-        format_ocr_error(" \u{200B}\u{FEFF}\x00\n ", UiLocale::ZhCn),
-        "屏幕识字未完成："
+        exact_tail.strip_prefix("Screen OCR failed: "),
+        Some(exact.as_str())
     );
-    assert_eq!(
-        format_ocr_error(" \u{200B}\u{FEFF}\x00\n ", UiLocale::EnUs),
-        "Screen OCR failed: "
-    );
+    for ws in ALL_18_NON_CONTROL_NON_ASCII_WS {
+        let msg = format_ocr_error(&format!("ocr{ws}\x00err"), UiLocale::EnUs);
+        assert_eq!(msg, "Screen OCR failed: ocr err", "ws={ws:?}");
+    }
 }

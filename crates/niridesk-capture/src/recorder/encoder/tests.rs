@@ -2,9 +2,10 @@
 //! selection, CLI parsing, option-injection guards (including Bidi/control/Unicode-whitespace
 //! vectors), bounded pipe draining, and timeout reaping.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -574,4 +575,47 @@ fn wait_child_bounded_handles_success_failure_and_timeout() {
         Err(CaptureError::CommandFailed(msg)) => assert!(msg.contains("timed out"), "{msg}"),
         other => panic!("expected timeout error, got {other:?}"),
     }
+}
+
+#[test]
+fn recorder_env_guards_and_path_lookup_reject_dot_segments() {
+    use super::super::{is_safe_abs_env_path, is_safe_display, is_safe_ffmpeg_env, is_safe_wayland_display};
+    use super::process_utils::resolve_bin_in_path_env;
+
+    for good in ["/run/user/1000", "/usr/bin", "/opt/a..b/c", "/.config/app"] {
+        let os = OsStr::new(good);
+        assert!(is_safe_abs_env_path(os), "expected safe abs path: {good}");
+        assert!(is_safe_wayland_display(os), "expected safe wayland display: {good}");
+        assert!(is_safe_display(os), "expected safe display: {good}");
+    }
+    for bad in ["", "rel/dir", "/a/./b", "/./x", "/a/.", "/a/../b", "/..", "/a/b/.."] {
+        let os = OsStr::new(bad);
+        assert!(!is_safe_abs_env_path(os), "expected rejected abs path: {bad:?}");
+        assert!(!is_safe_wayland_display(os), "expected rejected wayland display: {bad:?}");
+    }
+    for bad_remote in ["", "/a/./b", "/./x", "/a/.", "/a/../b", "/..", "/a/b/..", ".", "..", "./pipewire-0", "a/./b"] {
+        assert!(!is_safe_ffmpeg_env("PIPEWIRE_REMOTE", OsStr::new(bad_remote)), "expected rejected remote: {bad_remote:?}");
+    }
+    for bad_abs in ["/a/./b", "/a/../b", "/."] {
+        assert!(!is_safe_display(OsStr::new(bad_abs)), "expected rejected display: {bad_abs:?}");
+    }
+    assert!(is_safe_ffmpeg_env("PIPEWIRE_REMOTE", OsStr::new("pipewire-0")));
+    assert!(is_safe_wayland_display(OsStr::new("wayland-0")));
+    assert!(!is_safe_wayland_display(OsStr::new(".")));
+    assert!(!is_safe_wayland_display(OsStr::new("..")));
+
+    let tmp = TempDir::new("dot-path");
+    let bin_dir = tmp.path.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let fake = bin_dir.join("fake-ffmpeg");
+    fs::write(&fake, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let dot_sub = format!("{}/./bin", tmp.path.display());
+    let dotdot_sub = format!("{}/bin/../bin", tmp.path.display());
+    let dot_end = format!("{}/.", tmp.path.display());
+    let bad_only = format!("{dot_sub}:{dotdot_sub}:{dot_end}");
+    assert_eq!(resolve_bin_in_path_env("fake-ffmpeg", OsStr::new(&bad_only)), None);
+    let mixed = format!("{dot_sub}:{dotdot_sub}:{}", bin_dir.display());
+    assert_eq!(resolve_bin_in_path_env("fake-ffmpeg", OsStr::new(&mixed)), Some(fake));
 }

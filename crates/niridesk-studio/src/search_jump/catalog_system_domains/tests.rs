@@ -7,7 +7,9 @@
 use std::collections::{HashMap, HashSet};
 
 use niridesk_design::tokens::is_bidi_format_char;
+use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::{StudioTab, UiLocale};
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
 use super::super::catalog_core_domains::CORE_DOMAIN_CARDS;
 use super::super::model_and_search::{JumpAction, build_jump_catalog, search_jump_catalog};
@@ -96,6 +98,14 @@ const UNICODE_WS_18: [char; 18] = [
     '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
     '\u{205F}', '\u{3000}',
 ];
+
+// Canonical 65 C0 (0x00..=0x1F), DEL (0x7F), and C1 (0x80..=0x9F) control scalars.
+fn all_65_controls() -> Vec<char> {
+    (0x00u8..=0x1F)
+        .chain(0x7Fu8..=0x9F)
+        .map(char::from)
+        .collect()
+}
 
 #[test]
 fn system_domain_cards_preserve_exact_order_and_group_concatenation() {
@@ -258,11 +268,33 @@ fn system_domain_cards_have_valid_tab_slugs_and_card_id_boundaries() {
 
 #[test]
 fn system_domain_cards_have_nonempty_fields_pure_copy_and_unicode_hygiene() {
-    // Verify our reference tables match Unicode definitions.
-    assert!(BIDI_17.iter().all(|&c| is_bidi_format_char(c)));
-    assert!(UNICODE_WS_18.iter().all(|c| c.is_whitespace() && !c.is_control()));
+    let controls = all_65_controls();
+    assert_eq!(controls.len(), 65);
+    assert!(controls.iter().all(|c| c.is_control()));
+    // Verify our reference tables match both design and sys Unicode definitions.
+    assert!(
+        BIDI_17
+            .iter()
+            .all(|&c| is_bidi_format_char(c) && is_bidi_or_invisible_format(c))
+    );
+    assert!(
+        UNICODE_WS_18
+            .iter()
+            .all(|c| c.is_whitespace() && !c.is_control() && !c.is_ascii())
+    );
 
     for spec in SYSTEM_DOMAIN_CARDS {
+        assert_ne!(
+            spec.zh, spec.en,
+            "zh and en titles must differ for {}",
+            spec.card_id
+        );
+        assert_ne!(
+            spec.sub_zh, spec.sub_en,
+            "zh and en subtitles must differ for {}",
+            spec.card_id
+        );
+
         for (label, value) in [
             ("card_id", spec.card_id),
             ("zh", spec.zh),
@@ -289,13 +321,15 @@ fn system_domain_cards_have_nonempty_fields_pure_copy_and_unicode_hygiene() {
             );
             for ch in value.chars() {
                 assert!(
-                    !is_bidi_format_char(ch) && !BIDI_17.contains(&ch),
+                    !is_bidi_format_char(ch)
+                        && !is_bidi_or_invisible_format(ch)
+                        && !BIDI_17.contains(&ch),
                     "Bidi/invisible U+{:04X} in {label} for {}",
                     ch as u32,
                     spec.card_id
                 );
                 assert!(
-                    !ch.is_control(),
+                    !ch.is_control() && !controls.contains(&ch),
                     "control U+{:04X} in {label} for {}",
                     ch as u32,
                     spec.card_id
@@ -310,28 +344,28 @@ fn system_domain_cards_have_nonempty_fields_pure_copy_and_unicode_hygiene() {
         }
 
         assert_eq!(
-            niridesk_design::validate_single_language_copy(UiLocale::ZhCn, spec.zh),
+            validate_single_language_copy(UiLocale::ZhCn, spec.zh),
             Ok(()),
             "zh title purity violation for {}: {:?}",
             spec.card_id,
             spec.zh
         );
         assert_eq!(
-            niridesk_design::validate_single_language_copy(UiLocale::EnUs, spec.en),
+            validate_single_language_copy(UiLocale::EnUs, spec.en),
             Ok(()),
             "en title purity violation for {}: {:?}",
             spec.card_id,
             spec.en
         );
         assert_eq!(
-            niridesk_design::validate_single_language_copy(UiLocale::ZhCn, spec.sub_zh),
+            validate_single_language_copy(UiLocale::ZhCn, spec.sub_zh),
             Ok(()),
             "zh subtitle purity violation for {}: {:?}",
             spec.card_id,
             spec.sub_zh
         );
         assert_eq!(
-            niridesk_design::validate_single_language_copy(UiLocale::EnUs, spec.sub_en),
+            validate_single_language_copy(UiLocale::EnUs, spec.sub_en),
             Ok(()),
             "en subtitle purity violation for {}: {:?}",
             spec.card_id,
@@ -418,4 +452,92 @@ fn system_domain_cards_are_disjoint_from_core_and_reachable_in_jump_catalog() {
     // Empty query returns a bounded non-empty catalog slice.
     assert_eq!(search_jump_catalog(&catalog, "", 5).len(), 5);
     assert_eq!(search_jump_catalog(&catalog, "   ", 0).len(), 0);
+}
+
+#[test]
+fn jump_catalog_badges_are_pure_and_pkg_browser_anchors_remain_distinct() {
+    let catalog = build_jump_catalog(&[]);
+    let mut pkg_browser_entries = Vec::new();
+    for entry in &catalog {
+        if let JumpAction::NavigateCard { tab, card_id } = entry.action {
+            if SYSTEM_DOMAIN_CARDS
+                .iter()
+                .any(|s| s.tab == tab && s.card_id == card_id)
+            {
+                assert_eq!(
+                    validate_single_language_copy(UiLocale::ZhCn, entry.badge(UiLocale::ZhCn)),
+                    Ok(()),
+                    "zh badge purity violation for {card_id}: {:?}",
+                    entry.badge(UiLocale::ZhCn)
+                );
+                assert_eq!(
+                    validate_single_language_copy(UiLocale::EnUs, entry.badge(UiLocale::EnUs)),
+                    Ok(()),
+                    "en badge purity violation for {card_id}: {:?}",
+                    entry.badge(UiLocale::EnUs)
+                );
+            }
+            if tab == StudioTab::PackagesSecurity && card_id == "pkg-browser" {
+                pkg_browser_entries.push(entry);
+            }
+        }
+    }
+
+    assert_eq!(pkg_browser_entries.len(), 2);
+    assert_ne!(pkg_browser_entries[0].title_zh, pkg_browser_entries[1].title_zh);
+    assert_ne!(pkg_browser_entries[0].title_en, pkg_browser_entries[1].title_en);
+    assert_ne!(pkg_browser_entries[0].subtitle_zh, pkg_browser_entries[1].subtitle_zh);
+    assert_ne!(pkg_browser_entries[0].subtitle_en, pkg_browser_entries[1].subtitle_en);
+    assert_ne!(pkg_browser_entries[0].keywords, pkg_browser_entries[1].keywords);
+}
+
+#[test]
+fn jump_search_handles_unicode_ws_case_folding_and_limit_boundaries() {
+    let catalog = build_jump_catalog(&[]);
+    assert!(search_jump_catalog(&catalog, "kernel", 0).is_empty());
+    assert_eq!(search_jump_catalog(&catalog, "kernel", 1).len(), 1);
+    let unbounded = search_jump_catalog(&catalog, "", usize::MAX);
+    assert_eq!(unbounded.len(), catalog.len());
+
+    // All 18 non-control non-ASCII Unicode whitespace chars are treated as blank query delimiters.
+    for ws in UNICODE_WS_18 {
+        let blank = format!("{ws}{ws}");
+        assert_eq!(search_jump_catalog(&catalog, &blank, 4).len(), 4);
+
+        let split_q = format!("kernel{ws}tunables");
+        let hits = search_jump_catalog(&catalog, &split_q, 5);
+        assert!(
+            hits.iter().any(|h| {
+                h.item.action
+                    == JumpAction::NavigateCard {
+                        tab: StudioTab::ConfigsAudit,
+                        card_id: "kernel-tunables",
+                    }
+            }),
+            "unicode ws U+{:04X} broke multi-token search",
+            ws as u32
+        );
+    }
+
+    // English uppercase queries still locate exact cards.
+    let upper_hits = search_jump_catalog(&catalog, "KERNEL TUNABLES", 5);
+    assert!(upper_hits.iter().any(|h| {
+        h.item.action
+            == JumpAction::NavigateCard {
+                tab: StudioTab::ConfigsAudit,
+                card_id: "kernel-tunables",
+            }
+    }));
+
+    // Single-char non-substring noise or injected Bidi/control chars do not panic.
+    let hostile_q = hostile_bidi_controls_query();
+    let _ = search_jump_catalog(&catalog, &hostile_q, 5);
+}
+
+fn hostile_bidi_controls_query() -> String {
+    let mut s = String::new();
+    s.extend(BIDI_17);
+    s.extend(all_65_controls());
+    s.extend(UNICODE_WS_18);
+    s
 }

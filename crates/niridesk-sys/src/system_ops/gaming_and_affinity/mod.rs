@@ -26,12 +26,26 @@ pub(super) fn has_control_or_bidi(s: &str) -> bool {
 
 pub(super) fn sanitize_single_line_text(raw: &str, max_bytes: usize) -> String {
     let mut out = String::with_capacity(raw.len().min(max_bytes));
+    let mut pending_space = false;
     for ch in raw.chars() {
+        // Check whitespace BEFORE is_control() so CR/LF/TAB/VT/FF/NEL collapse to a single `' '`
+        // token separator instead of fusing adjacent words (matching `text_sanitize::sanitize_single_line`).
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
         if ch.is_control() || is_bidi_or_invisible_format(ch) {
             continue;
         }
-        if out.len().saturating_add(ch.len_utf8()) > max_bytes {
+        let need_bytes = usize::from(pending_space).saturating_add(ch.len_utf8());
+        if out.len().saturating_add(need_bytes) > max_bytes {
             break;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
         }
         out.push(ch);
     }

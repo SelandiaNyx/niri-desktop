@@ -26,11 +26,8 @@ pub fn is_waydroid_container_desktop_id(desktop_id: &str) -> bool {
 /// If `desktop_id` is a Waydroid-exported Android sub-app (`waydroid.<android.pkg>.desktop`),
 /// return its lowercase Android package identifier (e.g. `"com.bilibili.azurlane"`).
 pub fn waydroid_subapp_android_package(desktop_id: &str) -> Option<String> {
-    let stem = desktop_id
-        .trim()
-        .strip_suffix(".desktop")
-        .unwrap_or(desktop_id.trim())
-        .to_ascii_lowercase();
+    let lower = desktop_id.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix(".desktop").unwrap_or(&lower);
     let rest = stem.strip_prefix("waydroid.")?;
     if rest.is_empty()
         || rest.len() > 255
@@ -44,6 +41,28 @@ pub fn waydroid_subapp_android_package(desktop_id: &str) -> Option<String> {
         return None;
     }
     Some(rest.to_string())
+}
+
+/// Validate strict Linux kernel cpulist syntax (`<u32>` or `<u32>-<u32>` with `start <= end`,
+/// comma-separated non-empty ASCII-digit tokens, max 256 bytes).
+fn is_valid_linux_cpulist(spec: &str) -> bool {
+    if spec.is_empty() || spec.len() > 256 {
+        return false;
+    }
+    spec.split(',').all(|token| {
+        if token.is_empty() {
+            return false;
+        }
+        if let Some((a, b)) = token.split_once('-') {
+            !a.is_empty()
+                && !b.is_empty()
+                && a.bytes().all(|c| c.is_ascii_digit())
+                && b.bytes().all(|c| c.is_ascii_digit())
+                && matches!((a.parse::<u32>(), b.parse::<u32>()), (Ok(start), Ok(end)) if start <= end)
+        } else {
+            token.bytes().all(|c| c.is_ascii_digit()) && token.parse::<u32>().is_ok()
+        }
+    })
 }
 
 /// Pure helper updating `lxc.cgroup2.cpuset.cpus` inside a Waydroid LXC config string.
@@ -67,12 +86,7 @@ pub fn update_waydroid_lxc_cpuset_text(existing: &str, cpulist: &str) -> String 
         out.push('\n');
     }
     let clean = cpulist.trim();
-    if !clean.is_empty()
-        && clean.len() <= 256
-        && clean
-            .chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, ',' | '-'))
-    {
+    if is_valid_linux_cpulist(clean) {
         out.push_str(&format!("lxc.cgroup2.cpuset.cpus = {clean}\n"));
     }
     out
@@ -108,12 +122,7 @@ fn validate_strict_cpulist(cpus: Option<&[u32]>) -> Result<String, SystemOpsErro
         ));
     }
     let formatted = format_linux_cpulist(list);
-    if formatted.starts_with('-')
-        || formatted.len() > 256
-        || !formatted
-            .chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, ',' | '-'))
-    {
+    if !is_valid_linux_cpulist(&formatted) {
         return Err(SystemOpsError::Validation(format!(
             "invalid cpulist string: {formatted}"
         )));

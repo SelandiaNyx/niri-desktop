@@ -73,8 +73,8 @@ pub fn parse_desktop_file_str(
     let mut exec_raw: Option<String> = None;
     let mut desktop_names_raw: Option<String> = None;
     let mut try_exec: Option<String> = None;
-    let mut hidden = false;
-    let mut no_display = false;
+    let mut hidden: Option<bool> = None;
+    let mut no_display: Option<bool> = None;
 
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -114,17 +114,17 @@ pub fn parse_desktop_file_str(
                     try_exec = Some(val.to_string());
                 }
             }
-            "Hidden" => {
-                hidden = val.eq_ignore_ascii_case("true");
+            "Hidden" if hidden.is_none() && !val.is_empty() => {
+                hidden = Some(val.eq_ignore_ascii_case("true"));
             }
-            "NoDisplay" => {
-                no_display = val.eq_ignore_ascii_case("true");
+            "NoDisplay" if no_display.is_none() && !val.is_empty() => {
+                no_display = Some(val.eq_ignore_ascii_case("true"));
             }
             _ => {}
         }
     }
 
-    if hidden || no_display {
+    if hidden == Some(true) || no_display == Some(true) {
         return None;
     }
 

@@ -193,6 +193,7 @@ impl Dispatch<WpFractionalScaleV1, u32> for LockerState {
         _: &QueueHandle<Self>,
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
+            && scale > 0
             && let Some(out) = state.outputs.get_mut(output_name)
         {
             out.preferred_scale_120 = Some(scale);

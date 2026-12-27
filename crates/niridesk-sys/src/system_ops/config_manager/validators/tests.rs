@@ -62,6 +62,19 @@ const CANONICAL_17_BIDI: [char; 17] = [
     '\u{FEFF}',
 ];
 
+const CANONICAL_18_NON_ASCII_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+fn all_65_controls() -> Vec<char> {
+    ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+        .collect()
+}
+
 struct LocalTempDir(PathBuf);
 
 impl LocalTempDir {
@@ -412,4 +425,125 @@ fn staged_polkit_file_validator_enforces_regular_non_symlink_0600() {
     assert!(validate_staged_polkit_file(&dir).is_err());
 
     assert!(validate_staged_polkit_file(&tmp.path().join("nonexistent.conf")).is_err());
+}
+
+#[test]
+fn env_dropin_validators_exhaust_17_bidi_65_controls_and_18_unicode_ws() {
+    let controls = all_65_controls();
+    assert_eq!(controls.len(), 65);
+    assert_eq!(CANONICAL_17_BIDI.len(), 17);
+    assert_eq!(CANONICAL_18_NON_ASCII_WS.len(), 18);
+
+    // Exact 64-byte POSIX env key boundary passes for both drop-in validators.
+    let key_64 = "A".repeat(64);
+    assert!(validate_user_env_dropin_text(&format!("{key_64}=ok\n")).is_ok());
+    assert!(validate_proxy_env_dropin_text(&format!("{key_64}=ok\n")).is_ok());
+
+    for ch in CANONICAL_17_BIDI {
+        let user_line = format!("FOO=\"a{ch}b\"\n");
+        assert!(validate_user_env_dropin_text(&user_line).is_err(), "user env bidi {ch:?}");
+        let proxy_url_line = format!("HTTP_PROXY=\"http://127.0.0.1:7890{ch}\"\n");
+        assert!(validate_proxy_env_dropin_text(&proxy_url_line).is_err(), "proxy url bidi {ch:?}");
+        // NOTE: In `env_and_kernel.rs`, `validate_proxy_env_dropin_text`'s `_` match arm for
+        // non-proxy keys checks `char::is_control` and `is_empty()` only — it does NOT reject
+        // the 17 Bidi/invisible format characters (`OTHER="a\u{202E}b"` passes).
+        let other_proxy_line = format!("OTHER=\"a{ch}b\"\n");
+        assert!(validate_proxy_env_dropin_text(&other_proxy_line).is_ok(), "known gap bidi {ch:?}");
+    }
+
+    for ch in controls {
+        let user_line = format!("FOO=\"a{ch}b\"\n");
+        assert!(validate_user_env_dropin_text(&user_line).is_err(), "user env ctrl {ch:?}");
+        let other_proxy_line = format!("OTHER=\"a{ch}b\"\n");
+        assert!(validate_proxy_env_dropin_text(&other_proxy_line).is_err(), "proxy other ctrl {ch:?}");
+        let proxy_url_line = format!("HTTP_PROXY=\"http://127.0.0.1:7890{ch}\"\n");
+        assert!(validate_proxy_env_dropin_text(&proxy_url_line).is_err(), "proxy url ctrl {ch:?}");
+    }
+
+    for ch in CANONICAL_18_NON_ASCII_WS {
+        let ws_only = format!("FOO=\"{ch}\"\n");
+        assert!(validate_user_env_dropin_text(&ws_only).is_err(), "user env ws-only {ch:?}");
+        let proxy_ws_only = format!("OTHER=\"{ch}\"\n");
+        assert!(validate_proxy_env_dropin_text(&proxy_ws_only).is_ok(), "proxy other ws-only {ch:?}");
+        let proxy_ws_url = format!("HTTP_PROXY=\"http://127.0.0.1:7890{ch}x\"\n");
+        assert!(validate_proxy_env_dropin_text(&proxy_ws_url).is_err(), "proxy url ws {ch:?}");
+    }
+
+    // All lowercase proxy keys and trailing slashes are supported.
+    assert!(validate_proxy_env_dropin_text(
+        "http_proxy=http://127.0.0.1:8080/\nhttps_proxy=https://127.0.0.1:8443\nftp_proxy=http://127.0.0.1:2121\nno_proxy=localhost\n"
+    ).is_ok());
+}
+
+#[test]
+fn structured_validators_edge_cases_and_documented_quirks() {
+    // JSONC: comments, empty containers, and C0 control bytes inside JSON strings.
+    assert!(validate_jsonc_text("{}").is_ok());
+    assert!(validate_jsonc_text("[]").is_ok());
+    assert!(validate_jsonc_text("{\"a\":1 /* line1\nline2 */ ,}").is_ok());
+    assert!(validate_jsonc_text("{\"a\":\"x\x07y\"}").is_err());
+    assert!(validate_jsonc_text("{\"a\":\"unclosed}").is_err());
+
+    // PipeWire SPA-JSON: empty/comment-only, `#` inside quotes, trailing escaped backslash.
+    assert!(validate_spa_json_text("").is_ok());
+    assert!(validate_spa_json_text("# only comment { [\n").is_ok());
+    assert!(validate_spa_json_text("k = \"keep # inside quotes\" # trailing\n").is_ok());
+    assert!(validate_spa_json_text("k = \"slash\\\\\"\n").is_ok());
+
+    // Strict TOML: empty, single-line triple quotes, and dotted section headers.
+    assert!(validate_toml_or_ini("", true).is_ok());
+    assert!(validate_toml_or_ini("a = \"\"\"inline\"\"\"\n[sec.sub]\n[[arr.tbl]]\n", true).is_ok());
+    // NOTE: `validate_strict_toml` checks `starts_with('[') && ends_with(']')` for container
+    // headers without verifying there is only one header on the line, so `"[a] [b]"` passes.
+    assert!(validate_toml_or_ini("[a] [b]\n", true).is_ok());
+    // NOTE: `strip_ini_comment` enters `in_sq = true` on literal apostrophes, so `#` after an
+    // apostrophe is retained as part of the value rather than stripped as an inline comment.
+    assert!(validate_ini_or_conf_text("Name=It's fine # comment\n").is_ok());
+    assert!(validate_ini_or_conf_text("Name=It's fine # \"unclosed\n").is_err());
+}
+
+#[test]
+fn kernel_module_and_kdl_validators_exhaust_unicode_classes_and_boundaries() {
+    let mod_64 = "m".repeat(64);
+    assert!(validate_modules_load_text(&format!("{mod_64}\n")).is_ok());
+
+    let controls = all_65_controls();
+    for ch in CANONICAL_17_BIDI {
+        assert!(validate_modules_load_text(&format!("nt{ch}sync\n")).is_err(), "mod bidi {ch:?}");
+        assert!(validate_window_rule_regex(&format!("a{ch}b")).is_err(), "rx bidi {ch:?}");
+        assert_eq!(escape_kdl_string(&format!("x{ch}y")), "xy");
+        assert_eq!(strip_bidi_and_controls(&format!("x{ch}y"), 8), "xy");
+        assert_eq!(sanitize_single_line(&format!("x{ch}y"), 8), "xy");
+    }
+    for ch in controls {
+        if ch == '\n' {
+            // `str::lines()` splits `\n` into two valid module-name lines ("nt" and "sync").
+            assert!(validate_modules_load_text(&format!("nt{ch}sync\n")).is_ok());
+        } else {
+            assert!(validate_modules_load_text(&format!("nt{ch}sync\n")).is_err(), "mod ctrl {ch:?}");
+        }
+        assert!(validate_window_rule_regex(&format!("a{ch}b")).is_err(), "rx ctrl {ch:?}");
+        let expected_single = if matches!(ch, '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}') {
+            "x y"
+        } else {
+            "xy"
+        };
+        assert_eq!(sanitize_single_line(&format!("x{ch}y"), 8), expected_single, "single ctrl {ch:?}");
+    }
+    for ch in CANONICAL_18_NON_ASCII_WS {
+        // Pure Unicode whitespace lines are trimmed to empty and skipped by `modules-load.d`.
+        assert!(validate_modules_load_text(&format!("{ch}\n")).is_ok(), "mod ws-blank {ch:?}");
+        assert!(validate_modules_load_text(&format!("nt{ch}sync\n")).is_err(), "mod ws-mid {ch:?}");
+        assert_eq!(sanitize_single_line(&format!("x{ch}y"), 8), "x y", "single ws {ch:?}");
+    }
+
+    // `generate_unified_diff` DP ceiling boundary: 500*500 == 250_000 (DP), 501*500 == 250_500 (fallback).
+    let old_500: String = (0..500).map(|i| format!("a-{i}\n")).collect();
+    let new_500: String = (0..500).map(|i| if i == 250 { "SHARED\n".into() } else { format!("b-{i}\n") }).collect();
+    let dp_diff = generate_unified_diff(&old_500, &new_500, "dp.conf");
+    assert!(dp_diff.contains("-a-499\n") && dp_diff.contains("+b-499\n"));
+
+    let old_501: String = (0..501).map(|i| format!("a-{i}\n")).collect();
+    let fb_diff = generate_unified_diff(&old_501, &new_500, "fb.conf");
+    assert!(fb_diff.contains("-a-500\n") && fb_diff.contains("+b-499\n"));
 }

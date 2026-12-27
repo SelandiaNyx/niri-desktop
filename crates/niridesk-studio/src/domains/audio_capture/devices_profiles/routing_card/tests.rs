@@ -13,6 +13,7 @@ use super::sanitize::{
     DEVICE_DISPLAY_MAX_CHARS, MASTER_BASE_MAX_PERCENT, MASTER_OVERAMP_MAX_PERCENT, MIC_MAX_PERCENT,
     clamp_level_percent, format_device_display_name, master_max_percent, sanitize_display_text,
 };
+use crate::domains::sanitize::sanitize_single_line;
 
 const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
@@ -150,7 +151,12 @@ fn level_clamping_rounding_subnormals_and_extreme_caps() {
         assert_eq!(clamp_level_percent(val, 0), 0);
     }
 
-    // u16::MAX ceiling must saturate cleanly without overflow or wrap.
+    // `usize::MAX` and `1` ceilings saturate cleanly without overflow or wrap.
+    assert_eq!(clamp_level_percent(0.49, 1), 0);
+    assert_eq!(clamp_level_percent(0.5, 1), 1);
+    assert_eq!(clamp_level_percent(1.5, 1), 1);
+    assert_eq!(clamp_level_percent(0.5 - f64::EPSILON, MASTER_BASE_MAX_PERCENT), 0);
+    assert_eq!(clamp_level_percent(65_533.5, u16::MAX - 1), u16::MAX - 1);
     assert_eq!(clamp_level_percent(65_534.4, u16::MAX), u16::MAX - 1);
     assert_eq!(clamp_level_percent(65_534.5, u16::MAX), u16::MAX);
     assert_eq!(
@@ -391,4 +397,89 @@ fn format_device_display_name_handles_fallbacks_saturation_and_single_language()
     let long_disp = format_device_display_name(&long_raw, false, 0, UiLocale::EnUs);
     assert_display_invariants(&long_disp, DEVICE_DISPLAY_MAX_CHARS);
     assert!(long_disp.ends_with('…'));
+
+    // Mixed CJK + Bidi + control descriptions clean cleanly without leaking spoofing marks.
+    let mixed = "内置\u{202E}扬声器\x07\u{0085}Stereo\u{FEFF}";
+    assert_eq!(
+        format_device_display_name(mixed, false, 0, UiLocale::ZhCn),
+        "内置扬声器 Stereo"
+    );
+    assert_eq!(
+        format_device_display_name("\u{000B}\u{000C}\u{0085}", true, 1, UiLocale::ZhCn),
+        "音频输入 #2"
+    );
+    assert_eq!(
+        format_device_display_name("\u{000B}\u{000C}\u{0085}", true, 1, UiLocale::EnUs),
+        "Audio Input #2"
+    );
+
+    // Long Bidi/noise prefix must not prevent visible name from fitting inside DEVICE_DISPLAY_MAX_CHARS.
+    let noisy_prefix = "\u{202E}\u{200B}\x07".repeat(80);
+    assert_eq!(
+        format_device_display_name(&format!("{noisy_prefix}Line Out"), false, 0, UiLocale::EnUs),
+        "Line Out"
+    );
+}
+
+#[test]
+fn canonical_unicode_tables_are_complete_and_disjoint() {
+    let mut bidi_sorted = ALL_17_BIDI_CHARS;
+    bidi_sorted.sort_unstable();
+    for pair in bidi_sorted.windows(2) {
+        assert_ne!(pair[0], pair[1], "duplicate bidi char {:?}", pair[0]);
+    }
+    for ch in ALL_17_BIDI_CHARS {
+        assert!(!ch.is_ascii() && !ch.is_control(), "bad bidi char {ch:?}");
+    }
+
+    let mut ws_sorted = NON_CONTROL_UNICODE_WS_18;
+    ws_sorted.sort_unstable();
+    for pair in ws_sorted.windows(2) {
+        assert_ne!(pair[0], pair[1], "duplicate ws char {:?}", pair[0]);
+    }
+    for ch in NON_CONTROL_UNICODE_WS_18 {
+        assert!(
+            !ch.is_ascii() && ch.is_whitespace() && !ch.is_control(),
+            "bad unicode ws char {ch:?}"
+        );
+    }
+
+    let controls = all_65_controls();
+    for ch in &controls {
+        assert!(ch.is_control(), "expected control char {ch:?}");
+        assert!(!ALL_17_BIDI_CHARS.contains(ch));
+        assert!(!NON_CONTROL_UNICODE_WS_18.contains(ch));
+    }
+}
+
+#[test]
+fn sanitize_display_text_matches_shared_sanitize_single_line() {
+    // NOTE: `routing_card::sanitize::sanitize_display_text` currently duplicates
+    // `domains::sanitize::sanitize_single_line` instead of delegating directly.
+    // Guard equivalence across every canonical control, Bidi, whitespace, and cap boundary.
+    let mut corpus = String::from("  USB\r\n");
+    corpus.extend(ALL_17_BIDI_CHARS);
+    corpus.push_str("Mic");
+    corpus.extend(NON_CONTROL_UNICODE_WS_18);
+    corpus.push_str("Pro");
+    corpus.extend(all_65_controls());
+    corpus.push_str("🎧声  ");
+
+    let samples = [
+        "",
+        "   ",
+        " a b ",
+        " \u{0085} \u{2028} a ",
+        "ab ",
+        "a\u{00AD}b",
+        corpus.as_str(),
+    ];
+    for sample in samples {
+        for cap in [0, 1, 2, 3, 5, 12, 32, DEVICE_DISPLAY_MAX_CHARS] {
+            let local = sanitize_display_text(sample, cap);
+            let shared = sanitize_single_line(sample, cap);
+            assert_eq!(local, shared, "mismatch at cap={cap} sample={sample:?}");
+            assert_display_invariants(&local, cap);
+        }
+    }
 }

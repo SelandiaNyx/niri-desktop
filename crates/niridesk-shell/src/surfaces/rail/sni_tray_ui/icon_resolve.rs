@@ -22,8 +22,8 @@ pub(super) const MAX_DYNAMIC_ICON_THEME_PATHS: usize = 32;
 /// Validate an SNI `icon_name` before joining it onto a theme directory.
 ///
 /// Rejects empty strings, names > 255 bytes, `.`, `..`, path separators, `..` substrings,
-/// NUL bytes, and ASCII/Unicode control characters so untrusted D-Bus names can never traverse
-/// outside `theme_dir`.
+/// NUL bytes, whitespace, ASCII/Unicode control characters, and Bidi/invisible format characters
+/// so untrusted D-Bus names can never traverse outside `theme_dir` or spoof lookups.
 pub(crate) fn is_safe_icon_lookup_name(icon_name: &str) -> bool {
     if icon_name.is_empty() || icon_name.len() > 255 {
         return false;
@@ -36,7 +36,7 @@ pub(crate) fn is_safe_icon_lookup_name(icon_name: &str) -> bool {
     }
     !icon_name
         .chars()
-        .any(|c| c == '\0' || c.is_control() || is_bidi_format_char(c))
+        .any(|c| c == '\0' || c.is_whitespace() || c.is_control() || is_bidi_format_char(c))
 }
 
 /// Return `true` if `path` has a recognized image file extension (ASCII case-insensitive).

@@ -382,10 +382,14 @@ Exec=ignored\r\n";
     assert!(parse_desktop_file_str("[Desktop Entry]\nName=Bad\nExec=\"unterminated\n", "m", SessionKind::Wayland, None, false).is_none());
     assert!(parse_desktop_file_str("[Desktop Entry]\nName=OnlyCode\nExec=%f %u\n", "m", SessionKind::Wayland, None, false).is_none());
 
-    // NOTE: Unlike `Name`/`Exec`/`DesktopNames`/`TryExec` (first wins), `Hidden`/`NoDisplay`
-    // overwrite on repeat keys (last wins).
-    let overridden = "[Desktop Entry]\nName=Show\nExec=wm\nHidden=true\nHidden=false\n";
-    assert!(parse_desktop_file_str(overridden, "s", SessionKind::Wayland, None, false).is_some());
+    // `Hidden` and `NoDisplay` follow the same first-wins rule as `Name`/`Exec`/`DesktopNames`/`TryExec`.
+    assert!(parse_desktop_file_str("[Desktop Entry]\nName=Hide\nExec=wm\nHidden=true\nHidden=false\n", "h1", SessionKind::Wayland, None, false).is_none());
+    assert!(parse_desktop_file_str("[Desktop Entry]\nName=Show\nExec=wm\nHidden=false\nHidden=true\n", "h2", SessionKind::Wayland, None, false).is_some());
+    assert!(parse_desktop_file_str("[Desktop Entry]\nName=Hide\nExec=wm\nNoDisplay=true\nNoDisplay=false\n", "n1", SessionKind::Wayland, None, false).is_none());
+    assert!(parse_desktop_file_str("[Desktop Entry]\nName=Show\nExec=wm\nNoDisplay=false\nNoDisplay=true\n", "n2", SessionKind::Wayland, None, false).is_some());
+    // Empty `Hidden=`/`NoDisplay=` is ignored so the first non-empty value wins.
+    assert!(parse_desktop_file_str("[Desktop Entry]\nName=Hide\nExec=wm\nHidden=\nHidden=true\n", "h3", SessionKind::Wayland, None, false).is_none());
+    assert!(parse_desktop_file_str("[Desktop Entry]\nName=Hide\nExec=wm\nNoDisplay=\nNoDisplay=true\n", "n3", SessionKind::Wayland, None, false).is_none());
 
     let missing_try_exec =
         "[Desktop Entry]\nName=Missing\nExec=wm\nTryExec=/nonexistent/niridesk-bin\n";

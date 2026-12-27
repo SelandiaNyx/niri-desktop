@@ -19,6 +19,7 @@ use super::env_and_kernel::{
 };
 use super::kdl_syntax::{validate_custom_window_rules_kdl_text, validate_kdl_structural_syntax};
 use super::models::{AuditSeverity, HealthAuditItem, SystemHealthAuditReport};
+use super::niri_guards::inspect_niri_guard_kdls;
 use crate::arch_mirrors_bundle::USER_ENV_DROPIN_REL_PATH;
 use crate::net_advanced::PROXY_DROPIN_REL_PATH;
 use crate::window_rules::{CUSTOM_WINDOW_RULES_BEGIN_MARKER, CUSTOM_WINDOW_RULES_END_MARKER};
@@ -264,11 +265,11 @@ fn validate_kdl_structural_syntax_covers_comments_strings_raw_strings_and_braces
         assert!(res.is_ok(), "expected ok for {case:?}, got {res:?}");
     }
 
-    // NOTE (prod observation): `kdl_syntax.rs` line 54 only excludes ASCII alphanumeric and `_`
-    // before `r"..."`, not `-` (a valid KDL identifier character), so `foo-r"unclosed` triggers
-    // raw-string scanning instead of plain string scanning.
-    let hyphen_raw = "foo-r\"quoted\" {}\n";
+    // Hyphenated identifier ending in `r` must not trigger raw-string scanning.
+    let hyphen_raw = "foo-r\"escaped \\\" quote\" {}\n";
     assert!(validate_kdl_structural_syntax(hyphen_raw).is_ok());
+    let hyphen_unclosed = validate_kdl_structural_syntax("foo-r\"unclosed");
+    assert_eq!(hyphen_unclosed, Err("unclosed KDL string literal".into()));
     // NOTE (prod observation): `kdl_syntax.rs` rejects NUL (`\0`) only; other C0/DEL/C1 controls
     // (e.g. ESC `\x1B`, DEL `\x7F`) and Bidi formatting chars are accepted by the structural pass.
     for ch in c0_del_c1_chars() {
@@ -369,11 +370,34 @@ fn validate_custom_window_rules_kdl_checks_markers_metadata_and_syntax() {
     );
     assert!(validate_custom_window_rules_kdl_text(&indented).is_ok());
 
-    // NOTE (prod observation): `validate_custom_window_rules_kdl_text` scans line-trimmed markers
-    // and `// @niridesk-window-rule ` prefixes without tracking `/* ... */` block comments or raw
-    // strings, so a commented-out invalid metadata line inside `/* ... */` still fails validation.
+    // Commented-out invalid metadata and markers inside `/* ... */` (including nested comments)
+    // and inside multiline quoted/raw strings are ignored cleanly.
     let meta_in_block_comment = "/*\n// @niridesk-window-rule {not json}\n*/\n";
-    assert!(validate_custom_window_rules_kdl_text(meta_in_block_comment).is_err());
+    assert!(validate_custom_window_rules_kdl_text(meta_in_block_comment).is_ok());
+    let meta_in_nested_comment = format!(
+        "/* outer\n/* inner */\n{CUSTOM_WINDOW_RULES_BEGIN_MARKER}\n\
+         // @niridesk-window-rule {{not json}}\n*/\n"
+    );
+    assert!(validate_custom_window_rules_kdl_text(&meta_in_nested_comment).is_ok());
+    let meta_in_quoted_string = format!(
+        "node \"line1\n{CUSTOM_WINDOW_RULES_BEGIN_MARKER}\n\
+         // @niridesk-window-rule {{not json}}\n\"\n"
+    );
+    assert!(validate_custom_window_rules_kdl_text(&meta_in_quoted_string).is_ok());
+    let meta_in_raw_string = format!(
+        "node r#\"line1\n{CUSTOM_WINDOW_RULES_END_MARKER}\n\
+         // @niridesk-window-rule {{not json}}\n\"#\n"
+    );
+    assert!(validate_custom_window_rules_kdl_text(&meta_in_raw_string).is_ok());
+
+    // Closing a block comment, raw string containing `/*`, line comment containing `/*`, or
+    // backslash-escaped newline in a multiline string restores top-level metadata validation.
+    let after_raw_open_comment = "node r#\"/* not a comment\"#\n// @niridesk-window-rule {not json}\n";
+    assert!(validate_custom_window_rules_kdl_text(after_raw_open_comment).is_err());
+    let after_line_comment = "// /* not a block comment\n// @niridesk-window-rule {not json}\n";
+    assert!(validate_custom_window_rules_kdl_text(after_line_comment).is_err());
+    let after_escaped_nl = "node \"a\\\n\"\n// @niridesk-window-rule {not json}\n";
+    assert!(validate_custom_window_rules_kdl_text(after_escaped_nl).is_err());
 }
 
 #[test]
@@ -441,10 +465,6 @@ fn inspect_session_env_dropins_validates_files_boundaries_and_rejects_symlinks_o
     );
 
     // Invalid UTF-8 bytes in proxy drop-in -> rejected; exact MAX_AUDIT_CONFIG_BYTES user-env -> ok.
-    // NOTE (prod observation): in `niri_guards.rs`, line 71 checks `meta.len()` on
-    // `symlink_metadata`, which measures the symlink path length rather than the target file size
-    // (though `read_string_bounded_strict` enforces the true bound on open); line 65 also leaves
-    // `niri_canon` unused.
     let edge_root = TempDir::new("session-env-edge");
     fs::create_dir_all(edge_root.path().join("environment.d")).expect("create env dir");
     fs::write(edge_root.path().join(PROXY_DROPIN_REL_PATH), [0xFF_u8, 0xFE_u8, b'A'])
@@ -474,4 +494,44 @@ fn inspect_session_env_dropins_validates_files_boundaries_and_rejects_symlinks_o
             .expect("write adversarial user-env");
         let _ = inspect_session_env_dropins(adv_root.path());
     }
+}
+
+#[tokio::test]
+async fn inspect_niri_guard_kdls_handles_symlinks_and_true_target_size_bounds() {
+    let dir = TempDir::new("niri-guards");
+    let niri_dir = dir.path().join("niri");
+    let conf_dir = niri_dir.join("conf");
+    let store_dir = dir.path().join("dotfiles");
+    fs::create_dir_all(&conf_dir).expect("create conf dir");
+    fs::create_dir_all(&store_dir).expect("create store dir");
+
+    // Valid regular-file symlink (Stow / chezmoi layout) passes size & structure checks.
+    let real_rules = store_dir.join("custom-window-rules.kdl");
+    fs::write(&real_rules, "window-rule {}\n").expect("write valid rules target");
+    symlink(&real_rules, conf_dir.join("custom-window-rules.kdl")).expect("symlink valid rules");
+
+    // Symlink to an oversized target is rejected via `read_string_bounded_strict`'s fstat check.
+    let huge_binds = store_dir.join("custom-binds.kdl");
+    fs::write(
+        &huge_binds,
+        format!("// {}\n", "a".repeat(MAX_AUDIT_CONFIG_BYTES as usize + 1)),
+    )
+    .expect("write huge binds target");
+    symlink(&huge_binds, conf_dir.join("custom-binds.kdl")).expect("symlink huge binds");
+
+    // Dangling symlink and oversized regular file are rejected cleanly.
+    symlink(store_dir.join("missing.kdl"), conf_dir.join("render-guard.kdl"))
+        .expect("symlink dangling render guard");
+    fs::write(
+        conf_dir.join("workspaces.kdl"),
+        format!("// {}\n", "w".repeat(MAX_AUDIT_CONFIG_BYTES as usize + 1)),
+    )
+    .expect("write huge workspaces");
+
+    let audit = inspect_niri_guard_kdls(&niri_dir).await;
+    assert!(audit.missing.is_empty());
+    assert!(!audit.invalid.contains(&"custom-window-rules.kdl"));
+    assert!(audit.invalid.contains(&"custom-binds.kdl"));
+    assert!(audit.invalid.contains(&"render-guard.kdl"));
+    assert!(audit.invalid.contains(&"workspaces.kdl"));
 }

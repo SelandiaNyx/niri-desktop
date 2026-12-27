@@ -312,8 +312,8 @@ fn xkb_compose_rejects_control_output_and_preserves_single_layout_none() {
     // Single US layout returns `None` from `active_layout_short_name`.
     assert_eq!(xkb.active_layout_short_name(), None);
 
-    // NOTE: `feed_compose_keysym` filters `char::is_control()` (e.g. U+0007 BEL -> NoOp)
-    // but intentionally does not strip non-control Unicode format chars.
+    // `feed_compose_keysym` filters controls, canonical 17 Bidi/invisible format chars, and
+    // non-ASCII whitespace (e.g. U+0007 BEL -> NoOp).
     assert!(xkb.load_compose_from_buffer(
         b"<dead_acute> <x> : \"\x07\" U0007\n",
         "en_US.UTF-8",
@@ -326,6 +326,23 @@ fn xkb_compose_rejects_control_output_and_preserves_single_layout_none() {
         xkb.feed_compose_keysym(u32::from(b'x')),
         Some(KeyPressAction::NoOp)
     );
+    for ch in ALL_17_BIDI
+        .into_iter()
+        .chain(NON_CONTROL_NON_ASCII_WS_18)
+    {
+        let rule = format!("<dead_acute> <y> : \"{ch}\"\n");
+        assert!(xkb.load_compose_from_buffer(rule.as_bytes(), "en_US.UTF-8"));
+        assert_eq!(
+            xkb.feed_compose_keysym(XKB_KEY_DEAD_ACUTE),
+            Some(KeyPressAction::NoOp)
+        );
+        assert_eq!(
+            xkb.feed_compose_keysym(u32::from(b'y')),
+            Some(KeyPressAction::NoOp),
+            "expected filtered compose output for U+{:04X}",
+            ch as u32
+        );
+    }
 }
 
 #[test]
@@ -454,30 +471,21 @@ fn xkb_compose_unicode_bidi_controls_and_modifier_boundaries() {
     }
 
     // Install deterministic rules for control vs. non-control Bidi / Unicode WS Compose output.
-    // NOTE: `compose_and_layout::feed_compose_keysym` filters `char::is_control()` (dropping all
-    // 65 C0/DEL/C1 controls, including U+0085 NEL), but does NOT strip non-control Bidi format
-    // characters (e.g. U+200B ZWSP, U+202E RLO) or non-ASCII Unicode whitespace (e.g. U+00A0).
+    // `compose_and_layout::feed_compose_keysym` filters controls (all 65 C0/DEL/C1 including
+    // U+0085 NEL), all 17 canonical Bidi/format chars, and all non-ASCII whitespace.
     let rules = b"<dead_acute> <c> : \"\xc2\x85\" U0085\n\
                   <dead_acute> <b> : \"\xe2\x80\x8b\" U200B\n\
                   <dead_acute> <w> : \"\xc2\xa0\" nobreakspace\n\
                   <dead_acute> <a> : \"\xc3\xa1\" aacute\n";
     assert!(xkb.load_compose_from_buffer(rules, "en_US.UTF-8"));
 
-    // C1 control U+0085 (NEL) is filtered by `char::is_control()` -> NoOp.
+    // C1 control U+0085 (NEL), Bidi U+200B (ZWSP), and non-ASCII WS U+00A0 (NBSP) -> NoOp.
     assert_eq!(xkb.feed_compose_keysym(XKB_KEY_DEAD_ACUTE), Some(KeyPressAction::NoOp));
     assert_eq!(xkb.feed_compose_keysym(u32::from(b'c')), Some(KeyPressAction::NoOp));
-
-    // Non-control Bidi U+200B and Unicode WS U+00A0 pass through verbatim.
     assert_eq!(xkb.feed_compose_keysym(XKB_KEY_DEAD_ACUTE), Some(KeyPressAction::NoOp));
-    assert_eq!(
-        xkb.feed_compose_keysym(u32::from(b'b')),
-        Some(KeyPressAction::InsertText("\u{200B}".to_string()))
-    );
+    assert_eq!(xkb.feed_compose_keysym(u32::from(b'b')), Some(KeyPressAction::NoOp));
     assert_eq!(xkb.feed_compose_keysym(XKB_KEY_DEAD_ACUTE), Some(KeyPressAction::NoOp));
-    assert_eq!(
-        xkb.feed_compose_keysym(u32::from(b'w')),
-        Some(KeyPressAction::InsertText("\u{00A0}".to_string()))
-    );
+    assert_eq!(xkb.feed_compose_keysym(u32::from(b'w')), Some(KeyPressAction::NoOp));
 
     // Ctrl+Backspace while composing resets compose and returns Clear.
     assert_eq!(xkb.feed_compose_keysym(XKB_KEY_DEAD_ACUTE), Some(KeyPressAction::NoOp));
@@ -495,19 +503,25 @@ fn xkb_compose_unicode_bidi_controls_and_modifier_boundaries() {
     assert_eq!(xkb.translate_key_press(1), KeyPressAction::Clear);
     assert_eq!(xkb.translate_key_press(30), KeyPressAction::InsertText("a".to_string()));
 
-    // NOTE: Holding Alt/Super (state.rs:310) or Ctrl with a non-U/non-Backspace key (state.rs:352)
-    // returns `NoOp` without calling `reset_compose()`, so a pending dead key survives the chord.
+    // Holding Alt/Super or Ctrl with a non-U/non-Backspace key resets compose before returning
+    // `NoOp`, so a pending dead key never leaks into the next key press.
     assert_eq!(xkb.feed_compose_keysym(XKB_KEY_DEAD_ACUTE), Some(KeyPressAction::NoOp));
     xkb.update_key_direction(56, true); // Left Alt
     assert_eq!(xkb.translate_key_press(30), KeyPressAction::NoOp);
     xkb.update_key_direction(56, false);
-    assert_eq!(xkb.translate_key_press(30), KeyPressAction::InsertText("á".to_string()));
+    assert_eq!(xkb.translate_key_press(30), KeyPressAction::InsertText("a".to_string()));
+
+    assert_eq!(xkb.feed_compose_keysym(XKB_KEY_DEAD_ACUTE), Some(KeyPressAction::NoOp));
+    xkb.update_key_direction(125, true); // Left Super
+    assert_eq!(xkb.translate_key_press(30), KeyPressAction::NoOp);
+    xkb.update_key_direction(125, false);
+    assert_eq!(xkb.translate_key_press(30), KeyPressAction::InsertText("a".to_string()));
 
     assert_eq!(xkb.feed_compose_keysym(XKB_KEY_DEAD_ACUTE), Some(KeyPressAction::NoOp));
     xkb.update_key_direction(29, true); // Left Ctrl
     assert_eq!(xkb.translate_key_press(30), KeyPressAction::NoOp); // Ctrl+A
     xkb.update_key_direction(29, false);
-    assert_eq!(xkb.translate_key_press(30), KeyPressAction::InsertText("á".to_string()));
+    assert_eq!(xkb.translate_key_press(30), KeyPressAction::InsertText("a".to_string()));
 
     // `saturating_add(8)` boundary values do not panic.
     for extreme in [0_u32, u32::MAX - 8, u32::MAX - 7, u32::MAX] {

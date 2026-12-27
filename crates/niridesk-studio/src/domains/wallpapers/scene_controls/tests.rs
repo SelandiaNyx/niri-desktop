@@ -549,8 +549,11 @@ fn align_zoom_and_slider_edge_cases_cover_nan_payloads_subnormals_and_extremes()
     assert_eq!(format_scene_slider_value(-0.4, 0), "0");
     assert_eq!(format_scene_slider_value(0.0004, 2), "0");
     assert_eq!(format_scene_slider_value(-0.0004, 2), "0");
-    // NOTE: In `helpers.rs::format_scene_slider_value`, `precision == 0` casts `v.round() as i64`,
-    // so large finite floats like `1e20` saturate to `i64::MAX` (`"9223372036854775807"`).
-    assert_eq!(format_scene_slider_value(1e20, 0), i64::MAX.to_string());
-    assert_eq!(format_scene_slider_value(-1e20, 0), i64::MIN.to_string());
+    // Huge finite floats (`>= 1e15`) format via `{:.0}` instead of saturating `as i64`.
+    assert_eq!(format_scene_slider_value(1e15, 0), "1000000000000000");
+    assert_eq!(format_scene_slider_value(-1e15, 0), "-1000000000000000");
+    assert_eq!(format_scene_slider_value(1e20, 0), format!("{:.0}", 1e20_f64));
+    assert_eq!(format_scene_slider_value(-1e20, 0), format!("{:.0}", -1e20_f64));
+    assert_ne!(format_scene_slider_value(1e20, 0), i64::MAX.to_string());
+    assert_ne!(format_scene_slider_value(-1e20, 0), i64::MIN.to_string());
 }

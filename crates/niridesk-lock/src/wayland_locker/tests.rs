@@ -436,13 +436,17 @@ fn c0_del_c1_chars() -> Vec<char> {
                 reject(&mut st, format!("{ws}Account locked{ws}"));
                 assert_eq!(validate_single_language_copy(locale, st.last_error_message.as_deref().unwrap()), Ok(()));
             }
-            // NOTE: `renderer/types_copy.rs::sanitize_pam_error_message` filters only `c.is_control()`,
-            // NOT Bidi/invisible format chars (`Cf`): embedded Bidi masks the `faillock` keyword.
+            // `renderer/types_copy.rs::sanitize_pam_error_message` strips all canonical 17
+            // Bidi/invisible format chars alongside `c.is_control()`, so solo Bidi returns `None`
+            // and embedded Bidi cannot mask the `faillock` keyword.
             for bidi in CANONICAL_17_BIDI {
                 reject(&mut st, bidi.to_string());
                 assert_eq!(st.last_error_message, None);
                 reject(&mut st, format!("fail{bidi}lock"));
-                assert_eq!(st.last_error_message, None, "bidi U+{:04X} masked keyword", bidi as u32);
+                let msg = st.last_error_message.as_deref().unwrap_or_else(|| {
+                    panic!("bidi-injected faillock U+{:04X} must match", bidi as u32)
+                });
+                assert_eq!(validate_single_language_copy(locale, msg), Ok(()));
             }
             // `.take(240)` runs after control stripping and `"authentication failed: "` (23 chars):
             // 23 + 209 + 8 = 240 fits; 23 + 210 + 8 = 241 truncates `faillock`.
@@ -532,13 +536,19 @@ fn c0_del_c1_chars() -> Vec<char> {
         <LockerState as Dispatch<wl_output::WlOutput, u32>>::event(&mut st, &out_a, wl_output::Event::Scale { factor: -5 }, &10, &conn, &qh);
         assert_eq!(st.outputs.get(&10).unwrap().buffer_scale_int, 1);
 
-        // NOTE: `dispatch.rs` stores `PreferredScale { scale: 0 }` verbatim and sets `needs_redraw`,
-        // even though `compute_physical_dimensions` ignores `Some(0)` (minor redundant redraw).
+        // `dispatch.rs` ignores `PreferredScale { scale: 0 }` without storing `Some(0)` or setting `needs_redraw`.
         st.needs_redraw = false;
         let fs = reg.bind::<WpFractionalScaleV1, _, _>(4, 1, &qh, 10);
         <LockerState as Dispatch<WpFractionalScaleV1, u32>>::event(&mut st, &fs, wp_fractional_scale_v1::Event::PreferredScale { scale: 0 }, &10, &conn, &qh);
-        assert_eq!(st.outputs.get(&10).unwrap().preferred_scale_120, Some(0));
+        assert_eq!(st.outputs.get(&10).unwrap().preferred_scale_120, None);
+        assert!(!st.needs_redraw);
+        <LockerState as Dispatch<WpFractionalScaleV1, u32>>::event(&mut st, &fs, wp_fractional_scale_v1::Event::PreferredScale { scale: 150 }, &10, &conn, &qh);
+        assert_eq!(st.outputs.get(&10).unwrap().preferred_scale_120, Some(150));
         assert!(st.needs_redraw);
+        st.needs_redraw = false;
+        <LockerState as Dispatch<WpFractionalScaleV1, u32>>::event(&mut st, &fs, wp_fractional_scale_v1::Event::PreferredScale { scale: 0 }, &10, &conn, &qh);
+        assert_eq!(st.outputs.get(&10).unwrap().preferred_scale_120, Some(150));
+        assert!(!st.needs_redraw);
 
         // `wl_buffer::Release` tolerates unknown output / OOB slot and clears `deferred_redraw`.
         st.needs_redraw = false;

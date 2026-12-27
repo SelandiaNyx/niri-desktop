@@ -373,9 +373,20 @@ fn error_toasts_sanitize_hostile_dbus_errors_and_bound_length_without_space_elli
             assert_clean_display(&long_msg);
             assert!(long_msg.ends_with('…'));
             assert!(!long_msg.ends_with(" …"));
+            // Empty / control-only / Bidi-only errors fall back to the localized unknown-error text.
+            let expected_fallback = match loc {
+                UiLocale::ZhCn => "未知错误",
+                UiLocale::EnUs => "Unknown error",
+            };
+            let empty_msg = f("", loc);
+            assert!(empty_msg.ends_with(expected_fallback));
+            assert_clean_display(&empty_msg);
+            assert_pure_copy(loc, &empty_msg);
+            assert_eq!(f(" \u{202E}\u{200B}\x07\r\n ", loc), empty_msg);
             // Verify the prefix itself matches the clean single-language template.
-            let prefix = f("", loc);
-            assert!(long_msg.starts_with(&prefix));
+            let prefix = empty_msg.strip_suffix(expected_fallback).unwrap_or("");
+            assert!(!prefix.is_empty());
+            assert!(long_msg.starts_with(prefix));
             let err_part = &long_msg[prefix.len()..];
             assert!(err_part.chars().count() <= VPN_ERROR_MAX_CHARS);
         }

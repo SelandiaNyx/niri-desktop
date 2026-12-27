@@ -75,14 +75,29 @@ pub(super) fn resolve_display_history_row(
     }
 }
 
-/// Strip the canonical 17 Bidi/invisible format characters, trim whitespace, and lowercase
-/// for consistent case-insensitive matching across search queries and displayed row fields.
+/// Normalize text for case-insensitive history search using the same whitespace-first collapsing
+/// and control/Bidi stripping rules as [`sanitize_history_display_text`], without scalar capping.
 fn normalize_filter_text(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| !is_bidi_or_invisible_format(c))
-        .collect::<String>()
-        .trim()
-        .to_lowercase()
+    let mut out = String::with_capacity(raw.len());
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        // Check whitespace BEFORE is_control() so CR/LF/TAB/VT/FF/NEL act as word separators.
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    out.to_lowercase()
 }
 
 /// Filter notification history rows case-insensitively across app name, summary, and body,

@@ -36,25 +36,30 @@ pub(super) fn validate_wallpaper_dims(
     height: u32,
     byte_len: usize,
 ) -> Result<(i32, i32), String> {
+    if width == 0 || height == 0 {
+        return Err("invalid wallpaper RGBA buffer dimensions".to_string());
+    }
     let w = i32::try_from(width).map_err(|_| "wallpaper width overflows i32")?;
     let h = i32::try_from(height).map_err(|_| "wallpaper height overflows i32")?;
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|p| p.checked_mul(4))
         .ok_or_else(|| "wallpaper byte length overflow".to_string())?;
-    if w <= 0 || h <= 0 || byte_len < expected {
+    if byte_len < expected {
         return Err("invalid wallpaper RGBA buffer dimensions".to_string());
     }
     Ok((w, h))
 }
 
 /// Convert normalized `[0.0, 1.0]` edge luminance p95 values into clamped `0..=1000` permille.
+///
+/// Maps `+inf` to `1000` while scrubbing `NaN` and `-inf` to `0`.
 pub(super) fn edge_luma_p95_to_permille(luma: [f32; 4]) -> [u16; 4] {
     luma.map(|v| {
-        if v.is_finite() {
-            (v.clamp(0.0, 1.0) * 1000.0).round() as u16
-        } else {
+        if v.is_nan() {
             0
+        } else {
+            (v.clamp(0.0, 1.0) * 1000.0).round() as u16
         }
     })
 }

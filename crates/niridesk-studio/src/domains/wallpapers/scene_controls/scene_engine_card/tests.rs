@@ -276,10 +276,13 @@ fn scene_slider_value_and_formatting_handle_negative_zero_saturation_and_extreme
     assert_eq!(format_scene_slider_value(3.7, 0), "4");
     assert_eq!(format_scene_slider_value(-0.4, 0), "0");
 
-    // NOTE: `precision == 0` casts `v.round() as i64`, saturating large magnitudes to `i64::MAX` /
-    // `i64::MIN` instead of printing the true rounded integer.
-    assert_eq!(format_scene_slider_value(1e25, 0), i64::MAX.to_string());
-    assert_eq!(format_scene_slider_value(-1e25, 0), i64::MIN.to_string());
+    // `precision == 0` formats large magnitudes via `{:.0}` without `as i64` saturation.
+    let pos_huge = format_scene_slider_value(1e25, 0);
+    let neg_huge = format_scene_slider_value(-1e25, 0);
+    assert_eq!(pos_huge, format!("{:.0}", 1e25_f64.round()));
+    assert_eq!(neg_huge, format!("{:.0}", (-1e25_f64).round()));
+    assert_ne!(pos_huge, i64::MAX.to_string());
+    assert_ne!(neg_huge, i64::MIN.to_string());
 
     assert_eq!(format_signed_percent(i32::MIN), format!("{}%", i32::MIN));
     assert_eq!(format_signed_percent(-100), "-100%");

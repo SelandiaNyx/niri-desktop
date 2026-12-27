@@ -361,9 +361,8 @@ fn preserve_rtt_across_reload_matches_verbatim_raw_urls_only() {
     preserve_rtt_across_reload(&current, &mut empty);
     assert!(empty.is_empty());
 
-    // NOTE: In `preserve_rtt_across_reload`, duplicate raw URLs in `current` use last-entry-wins
-    // `HashMap::collect()`, so a trailing `Untested` duplicate overwrites an earlier `Reachable`
-    // measurement (and `probe_detail` is not copied).
+    // Duplicate raw URLs in `current` preserve the earlier `Reachable` measurement (and copy
+    // `probe_detail`) instead of letting a trailing `Untested` duplicate overwrite it.
     let dup_url = "https://dup.example.org/arch/$repo/os/$arch";
     let dup_current = vec![
         probed_entry(1, dup_url, true, MirrorProbeStatus::Reachable, Some(15), Some("ok")),
@@ -371,8 +370,9 @@ fn preserve_rtt_across_reload_matches_verbatim_raw_urls_only() {
     ];
     let mut dup_reloaded = vec![sample_entry(99, dup_url, true)];
     preserve_rtt_across_reload(&dup_current, &mut dup_reloaded);
-    assert_eq!(dup_reloaded[0].probe_status, MirrorProbeStatus::Untested);
-    assert_eq!(dup_reloaded[0].rtt_ms, None);
+    assert_eq!(dup_reloaded[0].probe_status, MirrorProbeStatus::Reachable);
+    assert_eq!(dup_reloaded[0].rtt_ms, Some(15));
+    assert_eq!(dup_reloaded[0].probe_detail.as_deref(), Some("ok"));
 }
 
 #[test]

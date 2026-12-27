@@ -18,6 +18,29 @@ use niridesk_sys::{LanguageConfigFile, read_system_timezone, set_system_timezone
 use crate::runtime::init_and_ipc::StudioRuntime;
 use crate::runtime::theme_config::ActiveThemeConfig;
 
+/// Trim an optional clock timezone string, collapsing empty/blank values to `None`.
+pub(super) fn normalize_clock_timezone(timezone: Option<&str>) -> Option<String> {
+    timezone
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Build `DaemonRequest::SetClockTimezone` with trimmed timezone (`None` when blank or synced).
+pub(super) fn build_clock_timezone_request(
+    sync_with_system: bool,
+    timezone: Option<&str>,
+) -> DaemonRequest {
+    DaemonRequest::SetClockTimezone {
+        sync_with_system,
+        timezone: if sync_with_system {
+            None
+        } else {
+            normalize_clock_timezone(timezone)
+        },
+    }
+}
+
 impl StudioRuntime {
     /// Persist `UiLocale` to `language.json` and send `DaemonRequest::SetLocale` serialized under
     /// `theme_write_lock` (avoiding concurrent dual-spawn writes against `appearance.json`).
@@ -66,11 +89,10 @@ impl StudioRuntime {
             let _guard = write_lock.lock().await;
             let lang_path = LanguageConfigFile::default_path();
             let mut lang_cfg = LanguageConfigFile::load_from(&lang_path);
+            let normalized_tz = normalize_clock_timezone(timezone.as_deref());
             lang_cfg.clock_sync_system_tz = sync_with_system;
-            if let Some(ref tz) = timezone
-                && !tz.trim().is_empty()
-            {
-                lang_cfg.clock_timezone = tz.trim().to_string();
+            if let Some(ref tz) = normalized_tz {
+                lang_cfg.clock_timezone = tz.clone();
             }
             if let Err(err) = lang_cfg.save_to(&lang_path) {
                 tracing::warn!(?err, path = %lang_path.display(), "failed saving clock timezone");
@@ -80,10 +102,7 @@ impl StudioRuntime {
                 Duration::from_millis(500),
                 IpcClient::send_oneshot(
                     &sock,
-                    DaemonRequest::SetClockTimezone {
-                        sync_with_system,
-                        timezone: if sync_with_system { None } else { timezone },
-                    },
+                    build_clock_timezone_request(sync_with_system, normalized_tz.as_deref()),
                 ),
             )
             .await
@@ -126,10 +145,7 @@ impl StudioRuntime {
                     Duration::from_millis(500),
                     IpcClient::send_oneshot(
                         &sock,
-                        DaemonRequest::SetClockTimezone {
-                            sync_with_system: clock_sync_system_tz,
-                            timezone: if clock_sync_system_tz { None } else { clock_tz },
-                        },
+                        build_clock_timezone_request(clock_sync_system_tz, clock_tz.as_deref()),
                     ),
                 )
                 .await;

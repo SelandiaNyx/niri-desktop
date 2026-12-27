@@ -148,7 +148,7 @@ fn edge_luma_p95_to_permille_clamps_and_rounds() {
     );
     assert_eq!(
         edge_luma_p95_to_permille([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5]),
-        [0, 0, 0, 500]
+        [0, 1000, 0, 500]
     );
 }
 
@@ -592,16 +592,13 @@ fn reload_wallpaper_tx_covers_generation_sequence_float_bounds_and_fit_modes() {
 fn validate_wallpaper_dims_edge_luma_bits_and_shader_constants_hold() {
     assert!(validate_wallpaper_dims(1, 1, 3).is_err());
     assert_eq!(validate_wallpaper_dims(1, 1, 4), Ok((1, 1)));
-    // NOTE: In `wallpaper_state.rs::validate_wallpaper_dims`, `i32::try_from(width/height)` runs
-    // before the `w <= 0 || h <= 0` check, so `(0, u32::MAX)` reports height overflow rather than
-    // invalid dims (still safely returns `Err`).
+    // Zero-dimension check runs before `i32::try_from`, so both pairs report invalid dims.
     let zero_and_h_ovf = validate_wallpaper_dims(0, (i32::MAX as u32) + 1, usize::MAX).unwrap_err();
-    assert!(zero_and_h_ovf.contains("height overflows i32"), "unexpected: {zero_and_h_ovf}");
+    assert!(zero_and_h_ovf.contains("invalid wallpaper RGBA buffer dimensions"), "unexpected: {zero_and_h_ovf}");
     let w_ovf_and_zero = validate_wallpaper_dims((i32::MAX as u32) + 1, 0, usize::MAX).unwrap_err();
-    assert!(w_ovf_and_zero.contains("width overflows i32"), "unexpected: {w_ovf_and_zero}");
+    assert!(w_ovf_and_zero.contains("invalid wallpaper RGBA buffer dimensions"), "unexpected: {w_ovf_and_zero}");
 
-    // IEEE-754 bit patterns: +inf, -inf, quiet NaN, signaling NaN all scrub to 0.
-    // NOTE: `edge_luma_p95_to_permille` maps `+inf` to `0` (not `1000`) via `!v.is_finite()`.
+    // IEEE-754 bit patterns: +inf saturates to 1000; -inf, quiet NaN, and signaling NaN scrub to 0.
     assert_eq!(
         edge_luma_p95_to_permille([
             f32::from_bits(0x7f80_0000),
@@ -609,7 +606,7 @@ fn validate_wallpaper_dims_edge_luma_bits_and_shader_constants_hold() {
             f32::from_bits(0x7f80_0001),
             f32::from_bits(0xff80_0001),
         ]),
-        [0, 0, 0, 0]
+        [1000, 0, 0, 0]
     );
     assert_eq!(
         edge_luma_p95_to_permille([

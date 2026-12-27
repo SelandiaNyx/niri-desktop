@@ -412,3 +412,147 @@ fn polkit_static_copy_pairs_are_distinct_bounded_and_sanitize_idempotently() {
     assert!(tr_pair(UiLocale::ZhCn, super::COPY_SUBMIT_LABEL).contains("Enter"));
     assert!(tr_pair(UiLocale::EnUs, super::COPY_SUBMIT_LABEL).contains("Enter"));
 }
+
+#[test]
+fn canonical_17_bidi_and_18_non_control_ws_match_full_unicode_scan() {
+    use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
+
+    let scanned_bidi: Vec<char> = ('\u{0000}'..=char::MAX)
+        .filter(|&c| is_bidi_or_invisible_format(c))
+        .collect();
+    assert_eq!(
+        scanned_bidi.as_slice(),
+        &CANONICAL_17_BIDI,
+        "CANONICAL_17_BIDI drifted from is_bidi_or_invisible_format"
+    );
+
+    let scanned_ws: Vec<char> = ('\u{0000}'..=char::MAX)
+        .filter(|c| c.is_whitespace())
+        .collect();
+    assert_eq!(
+        scanned_ws.as_slice(),
+        &UNICODE_25_WHITESPACE,
+        "UNICODE_25_WHITESPACE drifted from Unicode White_Space"
+    );
+
+    let non_ctrl_non_ascii_ws: Vec<char> = scanned_ws
+        .into_iter()
+        .filter(|c| !c.is_control() && !c.is_ascii())
+        .collect();
+    assert_eq!(non_ctrl_non_ascii_ws.len(), 18);
+    for ch in non_ctrl_non_ascii_ws {
+        assert_eq!(
+            sanitize_polkit_text(&format!("{ch}\u{202E}\x07x{ch}y\u{0085}{ch}"), 8),
+            "x y",
+            "combined non-control WS U+{:04X}",
+            ch as u32
+        );
+    }
+}
+
+#[test]
+fn sanitize_polkit_text_all_65_controls_edge_positions_and_tight_caps() {
+    let controls: Vec<char> = ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+        .collect();
+    assert_eq!(controls.len(), 65);
+
+    for ch in controls {
+        let is_ws = matches!(
+            ch,
+            '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}'
+        );
+        // Leading/trailing controls never emit stray spaces or consume budget.
+        assert_eq!(sanitize_polkit_text(&format!("{ch}x{ch}"), 1), "x", "U+{:04X}", ch as u32);
+        assert_eq!(sanitize_polkit_text(&format!("a {ch} b"), 4), "a b", "ws U+{:04X}", ch as u32);
+        assert_eq!(sanitize_polkit_text(&format!("a{ch}b"), 0), "", "cap0 U+{:04X}", ch as u32);
+        assert_eq!(sanitize_polkit_text(&format!("a{ch}b"), 1), "…", "cap1 U+{:04X}", ch as u32);
+        // Separator controls expand to a space at cap=2 and trigger ellipsis trimming ("a…").
+        assert_eq!(
+            sanitize_polkit_text(&format!("a{ch}b"), 2),
+            if is_ws { "a…" } else { "ab" },
+            "cap2 U+{:04X}",
+            ch as u32
+        );
+    }
+}
+
+#[test]
+fn sanitize_polkit_text_bidi_between_spaces_and_rtl_preservation() {
+    for ch in CANONICAL_17_BIDI {
+        // Stripping an invisible Bidi char between spaces must not double-space or break trim.
+        assert_eq!(sanitize_polkit_text(&format!("a {ch} b"), 16), "a b", "U+{:04X}", ch as u32);
+        assert_eq!(sanitize_polkit_text(&format!("a {ch}"), 16), "a", "trail U+{:04X}", ch as u32);
+        assert_eq!(sanitize_polkit_text(&format!("{ch} a"), 16), "a", "lead U+{:04X}", ch as u32);
+    }
+    // Plain RTL text (Arabic/Hebrew) without Bidi override marks is preserved verbatim.
+    assert_eq!(sanitize_polkit_text("مرحبا\u{3000}\tبالعالم", 32), "مرحبا بالعالم");
+    assert_eq!(sanitize_polkit_text("שלום\u{202E} עולם", 32), "שלום עולם");
+    // ZWJ (U+200D) is stripped while surrounding base emoji scalars remain.
+    assert_eq!(sanitize_polkit_text("👨\u{200D}👩\u{200D}👧", 8), "👨👩👧");
+    assert_eq!(sanitize_polkit_text("👨\u{200D}👩\u{200D}👧", 2), "👨…");
+}
+
+#[test]
+fn sanitize_polkit_text_adversarial_cap_sweep_and_word_boundary_truncation() {
+    // Interleaved 17 Bidi + 65 controls + 18 non-control WS + ASCII/CJK/emoji.
+    let mut raw = String::from("  \u{202E}\x00\u{00A0}Auth");
+    raw.extend(CANONICAL_17_BIDI);
+    raw.push('\u{2028}');
+    raw.push_str("验证");
+    raw.extend('\u{0000}'..='\u{001F}');
+    raw.push('\u{007F}');
+    raw.extend('\u{0080}'..='\u{009F}');
+    raw.push_str("🦀ok  ");
+
+    for cap in 0..=24 {
+        let out = sanitize_polkit_text(&raw, cap);
+        assert!(out.chars().count() <= cap, "cap {cap}: {out:?}");
+        assert_eq!(out.trim(), out, "cap {cap}: {out:?}");
+        assert!(!out.contains("  "), "cap {cap}: {out:?}");
+        assert!(
+            !out.chars()
+                .any(|c| c.is_control() || CANONICAL_17_BIDI.contains(&c)),
+            "cap {cap}: {out:?}"
+        );
+        assert_eq!(sanitize_polkit_text(&out, cap), out, "idempotent cap {cap}");
+    }
+
+    // All 4 production limits at `limit - 1`, `limit`, and `limit + 1`.
+    for (limit, fill) in LIMIT_CASES {
+        let under: String = std::iter::repeat_n(fill, limit - 1).collect();
+        let exact: String = std::iter::repeat_n(fill, limit).collect();
+        let over: String = std::iter::repeat_n(fill, limit + 1).collect();
+        assert_eq!(sanitize_polkit_text(&under, limit), under);
+        assert_eq!(sanitize_polkit_text(&exact, limit), exact);
+        assert_eq!(sanitize_polkit_text(&over, limit).chars().count(), limit);
+        assert!(sanitize_polkit_text(&over, limit).ends_with('…'));
+    }
+
+    // NOTE (prod observation, sanitize_single_line / polkit/state_sync.rs):
+    // 1. `sanitize_single_line` strips ESC/BEL/C1 CSI but retains printable ANSI CSI/OSC payload
+    //    bytes (`[31m`, `]0;title`), which is safe for GTK labels (no terminal emulation) though
+    //    unusual polkitd error strings may show raw brackets.
+    // 2. When `populate_prompt` renders a prompt whose `message` or `action_id` sanitizes to empty,
+    //    it falls back cleanly to `COPY_PROMPT_EMPTY_MESSAGE` / `COPY_DEFAULT_ACTION`.
+}
+
+#[test]
+fn polkit_static_copy_table_has_no_duplicate_entries_and_passes_locale_divergence() {
+    use std::collections::HashSet;
+
+    let mut seen_zh = HashSet::new();
+    let mut seen_en = HashSet::new();
+    for &(zh, en) in ALL_STATIC_COPY_PAIRS {
+        assert!(seen_zh.insert(zh), "duplicate zh_CN static copy: {zh:?}");
+        assert!(seen_en.insert(en), "duplicate en_US static copy: {en:?}");
+        assert_eq!(validate_single_language_copy(UiLocale::ZhCn, zh), Ok(()));
+        assert_eq!(validate_single_language_copy(UiLocale::EnUs, en), Ok(()));
+        // Ellipsis (if used) must be typographic U+2026, never three ASCII dots.
+        assert!(!zh.contains("..."), "ASCII ellipsis in zh_CN copy: {zh:?}");
+        assert!(!en.contains("..."), "ASCII ellipsis in en_US copy: {en:?}");
+    }
+    assert_eq!(seen_zh.len(), ALL_STATIC_COPY_PAIRS.len());
+    assert_eq!(seen_en.len(), ALL_STATIC_COPY_PAIRS.len());
+}

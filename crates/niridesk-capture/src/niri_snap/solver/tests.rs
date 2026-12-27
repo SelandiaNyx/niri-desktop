@@ -4,9 +4,29 @@
 use niridesk_wayland::{OutputInfo, OutputTransform};
 
 use super::super::types::{NiriWindowLayoutRaw, NiriWindowRaw, RectF, SnapTarget, SnapTargetKind};
-use super::json_ingest::resolve_window_size;
+use super::json_ingest::{make_window_target, resolve_window_size};
 use super::scrolling_strip::reconstruct_scrolling_strip_targets;
 use super::SnapSolver;
+
+const BIDI_17: &[char] = &[
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+const UNICODE_WS_18: &[char] = &[
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+fn all_controls_65() -> Vec<char> {
+    (0x00u32..=0x1F)
+        .chain(std::iter::once(0x7F))
+        .chain(0x80u32..=0x9F)
+        .map(|cp| char::from_u32(cp).expect("valid control scalar"))
+        .collect()
+}
 
 fn make_output(name: &str, x: i32, y: i32, w: u32, h: u32, scale: f64) -> OutputInfo {
     OutputInfo {
@@ -411,4 +431,178 @@ fn from_targets_driftsort_handles_interleaved_nan_inf_and_finite_areas() {
     assert!(solver.targets[..20]
         .windows(2)
         .all(|pair| pair[0].rect.area().total_cmp(&pair[1].rect.area()).is_le()));
+}
+
+#[test]
+fn make_window_target_characterizes_17_bidi_65_controls_and_18_unicode_ws() {
+    let controls = all_controls_65();
+    assert_eq!(BIDI_17.len(), 17);
+    assert_eq!(controls.len(), 65);
+    assert_eq!(UNICODE_WS_18.len(), 18);
+
+    let rect = RectF::new(0.0, 0.0, 640.0, 480.0);
+    let make_win = |title: Option<String>, app_id: Option<String>| NiriWindowRaw {
+        id: 42,
+        title,
+        app_id,
+        workspace_id: Some(1),
+        is_focused: false,
+        is_floating: false,
+        layout: NiriWindowLayoutRaw::default(),
+    };
+
+    // All 18 non-control non-ASCII Unicode whitespace chars are trimmed by `str::trim()`,
+    // so a title composed solely of Unicode whitespace falls back to `app_id`.
+    for &ws in UNICODE_WS_18 {
+        let win = make_win(Some(ws.to_string()), Some("kitty".to_string()));
+        assert_eq!(
+            make_window_target(&win, "DP-1", rect).label,
+            "kitty",
+            "title of U+{:04X} should fall back to app_id",
+            ws as u32
+        );
+    }
+
+    // NOTE(prod bug): `json_ingest::make_window_target` does NOT strip invisible Bidi/format
+    // codepoints or control characters, and only checks `!s.trim().is_empty()` on `title`.
+    // As a result, titles containing solely a Bidi/format char (all 17) or non-whitespace
+    // control char (59 of 65) bypass the `app_id` / `"Window"` fallback and emit raw poison.
+    for &ch in BIDI_17 {
+        let raw = ch.to_string();
+        let win = make_win(Some(raw.clone()), Some("kitty".to_string()));
+        assert_eq!(
+            make_window_target(&win, "DP-1", rect).label,
+            raw,
+            "NOTE: Bidi U+{:04X} currently bypasses fallback",
+            ch as u32
+        );
+    }
+    for &ch in &controls {
+        let raw = ch.to_string();
+        let win = make_win(Some(raw.clone()), Some("kitty".to_string()));
+        let expected = if ch.is_whitespace() { "kitty" } else { raw.as_str() };
+        assert_eq!(
+            make_window_target(&win, "DP-1", rect).label,
+            expected,
+            "control U+{:04X} label mismatch",
+            ch as u32
+        );
+    }
+
+    // NOTE(prod bug): `make_window_target` does NOT filter blank/whitespace-only `app_id`
+    // via `.filter(|s| !s.trim().is_empty())`, so `app_id = Some("   ")` wins over `"Window"`.
+    let blank_app = make_win(Some("   ".to_string()), Some("\u{3000} ".to_string()));
+    assert_eq!(make_window_target(&blank_app, "DP-1", rect).label, "\u{3000} ");
+}
+
+#[test]
+fn json_ingest_handles_malformed_json_workspace_focus_and_clip_boundaries() {
+    let fallback = vec![make_output("DP-1", 0, 0, 1000, 800, 1.0)];
+
+    // Malformed JSON across all three streams degrades cleanly to Wayland fallback outputs.
+    let bad = SnapSolver::from_niri_json(Some("{bad"), Some("[bad"), Some("nope"), &fallback);
+    assert_eq!(bad.targets.len(), 1);
+    assert_eq!(bad.targets[0].id, "output:DP-1");
+
+    // Active workspace filtering + output focus propagation + 8px clip boundary.
+    let outputs = r#"{
+        "DP-1": { "name": "DP-1", "logical": { "x": 0, "y": 0, "width": 1000, "height": 800, "scale": 1.0 } },
+        "DP-2": { "name": "DP-2", "logical": { "x": 1000, "y": 0, "width": 1000, "height": 800, "scale": 1.0 } }
+    }"#;
+    let workspaces = r#"[
+        { "id": 10, "output": "DP-1", "is_active": true, "is_focused": false },
+        { "id": 20, "output": "DP-2", "is_active": true, "is_focused": true },
+        { "id": 30, "output": "DP-1", "is_active": false, "is_focused": false }
+    ]"#;
+    let windows = r#"[
+        {
+            "id": 1, "title": "OnInactive", "app_id": "a", "workspace_id": 30,
+            "is_focused": false, "is_floating": false,
+            "layout": { "tile_size": [200.0, 200.0], "window_size": [200, 200], "tile_pos_in_workspace_view": [10.0, 10.0] }
+        },
+        {
+            "id": 2, "title": "ClipKeep8", "app_id": "b", "workspace_id": 10,
+            "is_focused": false, "is_floating": false,
+            "layout": { "tile_size": [100.0, 100.0], "window_size": [100, 100], "tile_pos_in_workspace_view": [992.0, 10.0] }
+        },
+        {
+            "id": 3, "title": "ClipDrop7", "app_id": "c", "workspace_id": 10,
+            "is_focused": false, "is_floating": false,
+            "layout": { "tile_size": [100.0, 100.0], "window_size": [100, 100], "tile_pos_in_workspace_view": [993.0, 10.0] }
+        }
+    ]"#;
+    let solver = SnapSolver::from_niri_json(Some(outputs), Some(workspaces), Some(windows), &[]);
+    let dp1 = solver.targets.iter().find(|t| t.id == "output:DP-1").unwrap();
+    let dp2 = solver.targets.iter().find(|t| t.id == "output:DP-2").unwrap();
+    assert!(!dp1.is_focused && dp2.is_focused);
+    assert!(!solver.targets.iter().any(|t| t.id == "window:1"));
+    assert_eq!(
+        solver.targets.iter().find(|t| t.id == "window:2").unwrap().rect,
+        RectF::new(992.0, 10.0, 8.0, 100.0)
+    );
+    assert!(!solver.targets.iter().any(|t| t.id == "window:3"));
+}
+
+#[test]
+fn scrolling_strip_and_magnetism_cover_fullscreen_disabled_and_non_finite_edges() {
+    let out_rect = RectF::new(0.0, 0.0, 1000.0, 800.0);
+    let full_w = NiriWindowRaw {
+        id: 11,
+        title: Some("Full".to_string()),
+        app_id: None,
+        workspace_id: Some(1),
+        is_focused: true,
+        is_floating: false,
+        layout: NiriWindowLayoutRaw {
+            pos_in_scrolling_layout: Some([2, 1]),
+            tile_size: [1000.0, 800.0],
+            window_size: [1000, 800],
+            tile_pos_in_workspace_view: None,
+            window_offset_in_tile: [0.0, 0.0],
+        },
+    };
+    let shifted_out = NiriWindowRaw {
+        id: 12,
+        title: Some("Off".to_string()),
+        app_id: None,
+        workspace_id: Some(1),
+        is_focused: false,
+        is_floating: false,
+        layout: NiriWindowLayoutRaw {
+            pos_in_scrolling_layout: Some([5, 1]),
+            tile_size: [400.0, 400.0],
+            window_size: [400, 400],
+            tile_pos_in_workspace_view: None,
+            window_offset_in_tile: [0.0, 0.0],
+        },
+    };
+    let strip = reconstruct_scrolling_strip_targets("DP-1", out_rect, &[&shifted_out, &full_w]);
+    assert_eq!(strip.len(), 1);
+    assert_eq!(strip[0].id, "window:11");
+    assert_eq!(strip[0].rect, out_rect);
+
+    let solver = SnapSolver::from_targets(vec![make_target(
+        "w1",
+        SnapTargetKind::TiledWindow,
+        RectF::new(100.0, 200.0, 300.0, 400.0),
+        true,
+    )]);
+
+    // Exact threshold boundary snaps; beyond threshold does not.
+    assert_eq!(solver.snap_point(90.0, 190.0, 10.0).0, 100.0);
+    assert_eq!(solver.snap_point(89.99, 189.99, 10.0).0, 89.99);
+    // Negative threshold, NaN coordinates, and disabled drag return unsnapped values.
+    assert_eq!(solver.snap_point(99.0, 199.0, -5.0).0, 99.0);
+    assert!(solver.snap_point(f64::NAN, 200.0, 10.0).0.is_nan());
+    assert!(solver.hover_target(f64::NAN, 250.0).is_none());
+
+    let disabled = solver.snap_drag_rect(99.0, 199.0, 401.0, 601.0, 10.0, false);
+    assert_eq!(disabled.rect, RectF::new(99.0, 199.0, 302.0, 402.0));
+    assert!(disabled.guides.vertical_x.is_empty() && disabled.matched_target_id.is_none());
+
+    // Target match tolerance boundary: 1.5px matches, 1.51px does not.
+    let exact = solver.snap_drag_rect(101.5, 200.0, 400.0, 600.0, 0.5, true);
+    assert_eq!(exact.matched_target_id.as_deref(), Some("w1"));
+    let missed = solver.snap_drag_rect(101.51, 200.0, 400.0, 600.0, 0.5, true);
+    assert!(missed.matched_target_id.is_none());
 }

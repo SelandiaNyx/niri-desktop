@@ -326,7 +326,7 @@ fn sanitize_history_display_text_is_idempotent_and_exact_at_field_caps() {
 }
 
 #[test]
-fn filter_history_rows_handles_empty_input_unicode_ws_and_flags_control_gap() {
+fn filter_history_rows_handles_empty_input_unicode_ws_and_controls() {
     assert!(filter_history_rows(&[], "steam").is_empty());
 
     let rows = vec![
@@ -342,15 +342,12 @@ fn filter_history_rows_handles_empty_input_unicode_ws_and_flags_control_gap() {
         assert_eq!(filter_history_rows(&rows, &padded).len(), 1, "pad U+{:04X}", ch as u32);
     }
 
-    // NOTE: Real prod bug in `history_card/sanitize.rs::normalize_filter_text`:
-    // It only strips `is_bidi_or_invisible_format(c)` and trims/lowercases, instead of reusing
-    // whitespace-first + control-stripping normalization. As a result, rows rendered on screen as
-    // "Line 1 Line 2", "FooBar", and "Alpha Beta" fail to match those literal queries, and a
-    // control-only query like "\x07" does not collapse to empty (leaking which row has controls).
-    assert!(filter_history_rows(&rows, "line 1 line 2").is_empty());
-    assert!(filter_history_rows(&rows, "alpha beta").is_empty());
-    assert!(filter_history_rows(&rows, "foobar").is_empty());
-    assert_eq!(filter_history_rows(&rows, "\x07").len(), 1);
+    // Filter normalization mirrors whitespace-first + control/Bidi stripping on rendered rows,
+    // and control-only queries collapse to empty so they cannot probe which rows contain controls.
+    assert_eq!(filter_history_rows(&rows, "line 1 line 2").len(), 1);
+    assert_eq!(filter_history_rows(&rows, "alpha beta").len(), 1);
+    assert_eq!(filter_history_rows(&rows, "foobar").len(), 1);
+    assert_eq!(filter_history_rows(&rows, "\x07").len(), 2);
 }
 
 #[test]

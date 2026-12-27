@@ -22,7 +22,7 @@ use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -151,11 +151,14 @@ fn is_safe_env_value(val: &OsStr) -> bool {
         && val.to_str().is_none_or(|s| !s.chars().any(char::is_control))
 }
 
+/// Reject raw `.` / `..` path segments without `Path::components()` normalizing internal `CurDir`.
+fn has_dot_segment(bytes: &[u8]) -> bool {
+    bytes.split(|&b| b == b'/').any(|seg| seg == b"." || seg == b"..")
+}
+
 fn is_safe_abs_env_path(val: &OsStr) -> bool {
-    let p = Path::new(val);
-    is_safe_env_value(val)
-        && p.is_absolute()
-        && !p.components().any(|c| matches!(c, Component::ParentDir))
+    let b = val.as_bytes();
+    is_safe_env_value(val) && b.starts_with(b"/") && !has_dot_segment(b)
 }
 
 fn is_safe_driver_token(val: &OsStr) -> bool {
@@ -172,9 +175,7 @@ fn is_safe_display(val: &OsStr) -> bool {
         return false;
     }
     if b.starts_with(b"/") {
-        !Path::new(val)
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
+        !has_dot_segment(b)
     } else {
         b.iter().all(u8::is_ascii_graphic) && b.contains(&b':')
     }
@@ -186,9 +187,7 @@ fn is_safe_wayland_display(val: &OsStr) -> bool {
         return false;
     }
     if b.starts_with(b"/") {
-        !Path::new(val)
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
+        !has_dot_segment(b)
     } else {
         b != b"." && b != b".." && !b.contains(&b'/') && !b.contains(&b'\\')
     }
@@ -207,13 +206,7 @@ fn is_safe_ffmpeg_env(key: &str, val: &OsStr) -> bool {
         "PULSE_SERVER" => {
             is_safe_env_value(val) && !val.as_bytes().iter().any(u8::is_ascii_whitespace)
         }
-        "PIPEWIRE_REMOTE" => {
-            val.as_bytes() != b"."
-                && is_safe_env_value(val)
-                && !Path::new(val)
-                    .components()
-                    .any(|c| matches!(c, Component::ParentDir))
-        }
+        "PIPEWIRE_REMOTE" => is_safe_env_value(val) && !has_dot_segment(val.as_bytes()),
         "NVIDIA_DRIVER_CAPABILITIES" => {
             let b = val.as_bytes();
             !b.is_empty()

@@ -34,7 +34,6 @@ pub(in crate::system_ops::health_audit) async fn inspect_niri_guard_kdls(niri_di
         ("conf/workspaces.kdl", "workspaces.kdl", false),
     ];
 
-    let niri_canon = fs::canonicalize(niri_dir).ok();
     let mut audit = NiriGuardsAudit::default();
     let mut niri_validate_targets: Vec<(&'static str, PathBuf)> = Vec::new();
 
@@ -62,17 +61,13 @@ pub(in crate::system_ops::health_audit) async fn inspect_niri_guard_kdls(niri_di
                 audit.invalid.push(label);
                 continue;
             }
-            let _ = &niri_canon;
         } else if !meta.is_file() {
             audit.invalid.push(label);
             continue;
         }
 
-        if meta.len() > MAX_AUDIT_CONFIG_BYTES {
-            audit.invalid.push(label);
-            continue;
-        }
-
+        // Rely on `read_string_bounded_strict` for the true `fstat` regular-file and byte-limit
+        // checks so symlinks are judged by their target's size rather than the link path length.
         let Ok(raw) = crate::fs_safe::read_string_bounded_strict(
             &path,
             MAX_AUDIT_CONFIG_BYTES as usize,

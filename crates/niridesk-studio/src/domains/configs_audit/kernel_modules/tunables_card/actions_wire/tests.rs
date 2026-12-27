@@ -8,7 +8,7 @@
 
 use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
+use niridesk_sys::text_sanitize::{is_bidi_or_invisible_format, sanitize_single_line};
 
 use super::messages::{
     PolkitMutationKind, VM_PRESET_BALANCED, VM_PRESET_GAMING, VmPresetSpec,
@@ -31,6 +31,18 @@ const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
     '\u{2068}', '\u{2069}', '\u{FEFF}',
 ];
+const UNICODE_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+// Canonical 65 C0 (0x00..=0x1F), DEL (0x7F), and C1 (0x80..=0x9F) control scalars.
+fn all_65_controls() -> Vec<char> {
+    (0x00u8..=0x1F)
+        .chain(0x7Fu8..=0x9F)
+        .map(char::from)
+        .collect()
+}
 // Mirrors private `messages::TUNABLE_ERROR_MAX_CHARS`.
 const EXPECTED_DETAIL_MAX_CHARS: usize = 240;
 
@@ -268,6 +280,153 @@ fn polkit_progress_and_outcome_matrix_covers_all_kinds_and_locale_purity() {
             assert!(fail_msg.contains("exit 1"));
             assert_locale_purity(&fail_msg, loc, "polkit failed");
         }
+    }
+}
+
+#[test]
+fn canonical_strict_single_language_copy_passes_for_all_static_and_ok_formatters() {
+    for loc in LOCALES {
+        let mut samples = vec![
+            (format_probe_error("", loc), "empty probe"),
+            (probe_ok_status(loc).to_string(), "probe ok"),
+            (
+                format_vm_preset_confirm_body(VM_PRESET_BALANCED, loc),
+                "vm balanced confirm",
+            ),
+            (
+                format_vm_preset_confirm_body(VM_PRESET_GAMING, loc),
+                "vm gaming confirm",
+            ),
+            (
+                format_pacman_confirm_body(8, true, loc),
+                "pacman confirm on",
+            ),
+            (
+                format_pacman_confirm_body(5, false, loc),
+                "pacman confirm off",
+            ),
+        ];
+        for kind in ALL_KINDS {
+            samples.push((format_polkit_progress(kind, loc).to_string(), "progress"));
+            samples.push((format_polkit_outcome(kind, &Ok(()), loc).0, "outcome ok"));
+            samples.push((
+                format_polkit_outcome(kind, &Err(PolkitOpError::CancelledOrDenied(String::new())), loc).0,
+                "outcome denied empty",
+            ));
+            samples.push((
+                format_polkit_outcome(kind, &Err(PolkitOpError::Failed(String::new())), loc).0,
+                "outcome failed empty",
+            ));
+        }
+        for (text, label) in samples {
+            assert_eq!(
+                validate_single_language_copy(loc, &text),
+                Ok(()),
+                "{label}/{loc:?} failed validate_single_language_copy: {text:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sanitizes_all_17_bidi_all_65_controls_and_all_18_unicode_ws_individually() {
+    let controls = all_65_controls();
+    assert_eq!(controls.len(), 65);
+    assert!(controls.iter().all(|c| c.is_control()));
+    assert!(ALL_17_BIDI_CHARS.iter().all(|&c| is_bidi_or_invisible_format(c)));
+    assert!(
+        UNICODE_WS_18
+            .iter()
+            .all(|c| c.is_whitespace() && !c.is_control() && !c.is_ascii())
+    );
+
+    // Every single one of the 17 Bidi chars must strip cleanly without fusing or leaking.
+    for ch in ALL_17_BIDI_CHARS {
+        let raw = format!("ab{ch}cd");
+        for loc in LOCALES {
+            let prefix = with_detail_separator(&format_probe_error("", loc), loc);
+            let out = format_probe_error(&raw, loc);
+            assert_clean_display_line(&out, "single bidi");
+            assert_eq!(
+                extract_detail(&out, &prefix),
+                "abcd",
+                "bidi U+{:04X} not stripped for {loc:?}",
+                ch as u32
+            );
+        }
+    }
+
+    // Every single one of the 18 non-control non-ASCII Unicode whitespace chars must collapse to ' '.
+    for ws in UNICODE_WS_18 {
+        let raw = format!("{ws}alpha{ws}{ws}beta{ws}");
+        for loc in LOCALES {
+            let prefix = with_detail_separator(&format_probe_error("", loc), loc);
+            let out = format_probe_error(&raw, loc);
+            assert_clean_display_line(&out, "single unicode ws");
+            assert_eq!(
+                extract_detail(&out, &prefix),
+                "alpha beta",
+                "unicode ws U+{:04X} did not collapse cleanly for {loc:?}",
+                ws as u32
+            );
+        }
+    }
+
+    // Every single one of the 65 C0/DEL/C1 controls: whitespace controls collapse to ' ';
+    // non-whitespace controls are dropped cleanly without leaking.
+    for ctrl in controls {
+        let raw = format!("tok1{ctrl}tok2");
+        let expected = if ctrl.is_whitespace() {
+            "tok1 tok2"
+        } else {
+            "tok1tok2"
+        };
+        assert_eq!(sanitize_single_line(&raw, EXPECTED_DETAIL_MAX_CHARS), expected);
+        for loc in LOCALES {
+            let prefix = with_detail_separator(&format_probe_error("", loc), loc);
+            let out = format_probe_error(&raw, loc);
+            assert_clean_display_line(&out, "single control");
+            assert_eq!(
+                extract_detail(&out, &prefix),
+                expected,
+                "control U+{:04X} mishandled for {loc:?}",
+                ctrl as u32
+            );
+        }
+    }
+}
+
+#[test]
+fn truncates_details_with_leading_control_ws_and_cjk_tail_boundaries() {
+    let exact_239 = "a".repeat(EXPECTED_DETAIL_MAX_CHARS - 1);
+    let under_with_trailing_ws = format!("{exact_239}\u{3000}\u{00A0}\u{202E}\x07");
+    let over_mixed = format!(
+        "{}\u{200B}\u{0085}错🦀",
+        "x".repeat(EXPECTED_DETAIL_MAX_CHARS - 2)
+    );
+    let only_controls_and_ws: String = all_65_controls()
+        .into_iter()
+        .chain(ALL_17_BIDI_CHARS)
+        .chain(UNICODE_WS_18)
+        .collect();
+
+    for loc in LOCALES {
+        let probe_prefix = with_detail_separator(&format_probe_error("", loc), loc);
+        let under_out = format_probe_error(&under_with_trailing_ws, loc);
+        assert_eq!(extract_detail(&under_out, &probe_prefix), exact_239.as_str());
+        assert!(!under_out.ends_with('…'));
+
+        let mixed_out = format_probe_error(&over_mixed, loc);
+        let mixed_detail = extract_detail(&mixed_out, &probe_prefix);
+        assert_eq!(mixed_detail.chars().count(), EXPECTED_DETAIL_MAX_CHARS - 1);
+        assert!(mixed_detail.ends_with('…'));
+        assert!(!mixed_detail.ends_with(" …"));
+        assert_clean_display_line(&mixed_out, "mixed truncation");
+
+        assert_eq!(
+            format_probe_error(&only_controls_and_ws, loc),
+            format_probe_error("", loc)
+        );
     }
 }
 

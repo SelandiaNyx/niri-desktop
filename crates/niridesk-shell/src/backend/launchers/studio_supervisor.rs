@@ -259,7 +259,7 @@ fn is_valid_binary_name(name: &str) -> bool {
         && name != "."
         && name != ".."
         && !name.contains(['/', '\0'])
-        && !name.chars().any(char::is_control)
+        && !name.chars().any(|c| c.is_control() || is_bidi_or_invisible_format(c))
 }
 
 /// Resolve an executable binary checking `sibling_dir` first (for cargo `target/` runs without

@@ -209,25 +209,51 @@ pub(super) fn merge_benchmark_results(
     (reachable, fastest_ms, current.len())
 }
 
-/// Preserve measured RTT badges across a post-save reload by matching raw mirror URLs verbatim.
+fn probe_status_rank(status: MirrorProbeStatus) -> u8 {
+    match status {
+        MirrorProbeStatus::Untested => 0,
+        MirrorProbeStatus::Unreachable | MirrorProbeStatus::Timeout => 1,
+        MirrorProbeStatus::Reachable => 2,
+    }
+}
+
+/// Preserve measured RTT badges and probe details across a post-save reload by matching raw
+/// mirror URLs verbatim. Duplicate raw URLs in `current` keep the highest-signal status
+/// (`Reachable` > `Timeout`/`Unreachable` > `Untested`) and never let a trailing `Untested`
+/// or sentinel-RTT entry overwrite an earlier valid measurement.
 pub(super) fn preserve_rtt_across_reload(
     current: &[ArchMirrorEntry],
     reloaded: &mut [ArchMirrorEntry],
 ) {
-    let rtt_map: HashMap<&str, (Option<u64>, MirrorProbeStatus)> = current
-        .iter()
-        .map(|e| {
-            (
-                e.url.as_str(),
-                (normalize_rtt_ms(e.probe_status, e.rtt_ms), e.probe_status),
-            )
-        })
-        .collect();
+    let mut rtt_map: HashMap<&str, (Option<u64>, MirrorProbeStatus, Option<&str>)> =
+        HashMap::new();
+    for e in current {
+        let candidate = (
+            normalize_rtt_ms(e.probe_status, e.rtt_ms),
+            e.probe_status,
+            e.probe_detail.as_deref(),
+        );
+        let replace = match rtt_map.get(e.url.as_str()) {
+            None => true,
+            Some(&(prev_rtt, prev_st, _)) => {
+                let prev_rank = probe_status_rank(prev_st);
+                let cand_rank = probe_status_rank(candidate.1);
+                cand_rank > prev_rank
+                    || (cand_rank == prev_rank && (candidate.0.is_some() || prev_rtt.is_none()))
+            }
+        };
+        if replace {
+            rtt_map.insert(e.url.as_str(), candidate);
+        }
+    }
 
     for e in reloaded.iter_mut() {
-        if let Some(&(rtt, st)) = rtt_map.get(e.url.as_str()) {
+        if let Some(&(rtt, st, det)) = rtt_map.get(e.url.as_str()) {
             e.rtt_ms = rtt;
             e.probe_status = st;
+            if e.probe_detail.is_none() {
+                e.probe_detail = det.map(str::to_string);
+            }
         }
     }
 }

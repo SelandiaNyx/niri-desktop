@@ -1,6 +1,7 @@
 //! Unit tests for `niri_snap` priority snapping, scrolling-strip reconstruction, and direct
 //! `$NIRI_SOCKET` IPC envelope parsing and bounds enforcement.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -12,8 +13,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::ipc_query::{
-    ChildReapGuard, MAX_NIRI_JSON_BYTES, is_safe_niri_subcmd, is_safe_niri_variant,
-    query_niri_socket_variant, run_niri_cli_bounded, sanitize_ipc_text, unwrap_niri_variant_json,
+    ChildReapGuard, MAX_NIRI_JSON_BYTES, is_safe_abs_env_path, is_safe_niri_subcmd,
+    is_safe_niri_variant, is_safe_wayland_display, query_niri_socket_variant,
+    resolve_bin_in_path_env, run_niri_cli_bounded, sanitize_ipc_text, unwrap_niri_variant_json,
 };
 use super::{RectF, SnapSolver, SnapTargetKind};
 
@@ -410,4 +412,40 @@ fn child_reap_guard_kills_and_reaps_running_child_on_drop() {
         let _guard = ChildReapGuard::new(child);
     }
     assert!(!proc_dir.exists(), "reaped child pid {pid} must not linger");
+}
+
+#[test]
+fn env_path_wayland_display_and_path_lookup_reject_dot_segments() {
+    for good in ["/run/user/1000/niri.sock", "/usr/bin", "/opt/foo..bar/bin", "/a/.hidden/b"] {
+        assert!(is_safe_abs_env_path(OsStr::new(good)), "expected safe abs path: {good}");
+        assert!(is_safe_wayland_display(OsStr::new(good)), "expected safe wayland display: {good}");
+    }
+    for bad in ["", "rel/path", "/a/./b", "/./bin", "/a/.", "/a/../b", "/..", "/a/b/..", "/a\n/b"] {
+        assert!(!is_safe_abs_env_path(OsStr::new(bad)), "expected rejected abs path: {bad:?}");
+        assert!(!is_safe_wayland_display(OsStr::new(bad)), "expected rejected wayland display: {bad:?}");
+    }
+    assert!(is_safe_wayland_display(OsStr::new("wayland-1")));
+    for bad_rel in [".", "..", "a/b", "wayland-1\0"] {
+        assert!(!is_safe_wayland_display(OsStr::new(bad_rel)), "expected rejected rel display: {bad_rel:?}");
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("niridesk-snap-dot-{}-{nanos}", std::process::id()));
+    let good_bin_dir = dir.join("bin");
+    fs::create_dir_all(&good_bin_dir).unwrap();
+    let bin = good_bin_dir.join("fake-tool");
+    fs::write(&bin, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let dot_dir = format!("{}/.", dir.display());
+    let dot_sub = format!("{}/./bin", dir.display());
+    let dotdot_sub = format!("{}/bin/../bin", dir.display());
+    let bad_path = format!("{dot_dir}:{dot_sub}:{dotdot_sub}");
+    assert_eq!(resolve_bin_in_path_env("fake-tool", OsStr::new(&bad_path)), None);
+    let mixed_path = format!("{dot_sub}:{dotdot_sub}:{}", good_bin_dir.display());
+    assert_eq!(resolve_bin_in_path_env("fake-tool", OsStr::new(&mixed_path)), Some(bin));
+    let _ = fs::remove_dir_all(&dir);
 }

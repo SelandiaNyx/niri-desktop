@@ -16,7 +16,7 @@ use super::super::helpers::{
     can_validate_editor_buffer, format_backup_count_badge, sanitize_editor_display_text,
     should_apply_async_editor_result,
 };
-use crate::domains::sanitize::is_bidi_or_invisible_format;
+use crate::domains::sanitize::sanitize_single_line;
 use crate::domains::{BadgeKind, DomainCoordinator, set_badge_state};
 use crate::runtime::StudioRuntime;
 
@@ -49,7 +49,8 @@ pub(super) struct EditorAccessTierCopy {
 }
 
 /// Resolve a relative catalog path against `current_dir` (fallback `/`), collapse whitespace
-/// before dropping remaining controls, and strip Bidi/invisible formatting chars for UI display.
+/// (including VT/FF/NEL) to `' '` before stripping ANSI CSI/OSC sequences, controls, and
+/// canonical 17 Bidi/invisible formatting chars for UI display.
 pub(super) fn format_display_config_path(path: &Path) -> String {
     let abs_path = if path.is_absolute() {
         path.to_path_buf()
@@ -59,26 +60,17 @@ pub(super) fn format_display_config_path(path: &Path) -> String {
             .join(path)
     };
     let raw = abs_path.display().to_string();
-    let mut cleaned = String::with_capacity(raw.len());
-    let mut prev_space = true;
-    for c in raw.chars() {
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
-            if !prev_space {
-                cleaned.push(' ');
-                prev_space = true;
-            }
-            continue;
-        }
-        if is_bidi_or_invisible_format(c) || c.is_control() {
-            continue;
-        }
-        cleaned.push(c);
-        prev_space = false;
-    }
-    while cleaned.ends_with(' ') {
-        cleaned.pop();
-    }
-    cleaned
+    let no_ansi: std::borrow::Cow<'_, str> = if raw.contains('\x1b') {
+        let pre = if raw.contains(['\u{000B}', '\u{000C}', '\u{0085}']) {
+            std::borrow::Cow::Owned(raw.replace(['\u{000B}', '\u{000C}', '\u{0085}'], " "))
+        } else {
+            std::borrow::Cow::Borrowed(raw.as_str())
+        };
+        std::borrow::Cow::Owned(niridesk_sys::sanitize_terminal_text(&pre))
+    } else {
+        std::borrow::Cow::Borrowed(raw.as_str())
+    };
+    sanitize_single_line(&no_ansi, usize::MAX)
 }
 
 pub(super) fn resolve_editor_access_tier_copy(

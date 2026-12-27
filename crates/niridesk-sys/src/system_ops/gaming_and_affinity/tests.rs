@@ -437,19 +437,21 @@ fn sanitize_helpers_cover_canonical_bidi_controls_and_unicode_ws() {
         assert!(has_control_or_bidi(&s), "bidi {ch:?}");
         assert_eq!(sanitize_single_line_text(&s, 64), "ab", "bidi {ch:?}");
     }
-    // NOTE: Unlike `text_sanitize::sanitize_single_line`, `sanitize_single_line_text` strips
-    // control whitespace (`\r`, `\n`, `\t`, VT, FF, NEL) directly instead of replacing with `' '`,
-    // which fuses adjacent words (`"a\nb"` -> `"ab"`).
+    // Control whitespace (`\r`, `\n`, `\t`, VT, FF, NEL) and non-ASCII Unicode whitespace
+    // collapse to `' '` instead of fusing adjacent words, matching `text_sanitize::sanitize_single_line`.
     for ch in controls {
         let s = format!("a{ch}b");
         assert!(has_control_or_bidi(&s), "ctrl {ch:?}");
-        assert_eq!(sanitize_single_line_text(&s, 64), "ab", "ctrl {ch:?}");
+        let expected = if ch.is_whitespace() { "a b" } else { "ab" };
+        assert_eq!(sanitize_single_line_text(&s, 64), expected, "ctrl {ch:?}");
     }
     for ch in ALL_18_NON_ASCII_WS {
         let s = format!("a{ch}b");
         assert!(!has_control_or_bidi(&s), "non-ctrl ws {ch:?}");
-        assert_eq!(sanitize_single_line_text(&s, 64), s, "non-ctrl ws {ch:?}");
+        assert_eq!(sanitize_single_line_text(&s, 64), "a b", "non-ctrl ws {ch:?}");
     }
+    assert_eq!(sanitize_single_line_text("  \t\na\r\n\u{000B}\u{000C}\u{0085}b \u{3000} ", 64), "a b");
+    assert_eq!(sanitize_single_line_text("a b", 2), "a");
 
     // Strict UTF-8 byte boundary truncation never splits a multi-byte scalar.
     assert_eq!(sanitize_single_line_text("你好世界", 0), "");
@@ -462,7 +464,7 @@ fn sanitize_helpers_cover_canonical_bidi_controls_and_unicode_ws() {
 
 #[test]
 fn proc_parsers_handle_unicode_controls_and_numeric_boundaries() {
-    // All 17 Bidi + 65 controls are stripped from `comm`, while 18 non-control WS survive.
+    // All 17 Bidi + non-WS controls are stripped from `comm`; control WS collapses to `' '`.
     let mut hostile_comm = String::from("ok");
     hostile_comm.extend(ALL_17_BIDI);
     hostile_comm.extend(all_65_controls());
@@ -470,7 +472,7 @@ fn proc_parsers_handle_unicode_controls_and_numeric_boundaries() {
     // Replace any accidental `) ` sequence impossibility: controls/bidi contain neither ')' nor ' '.
     let stat = format!("42 ({hostile_comm}) S 7 42 42 0 -1 0 0 0 0 0 100 50 0 0 20 0 1 0 999 0\n");
     let (comm, ppid, ticks, start) = parse_proc_stat_fields(&stat).unwrap();
-    assert_eq!(comm, "ok!");
+    assert_eq!(comm, "ok !");
     assert_eq!((ppid, ticks, start), (7, 150, 999));
 
     // `utime + stime` saturates at `u64::MAX` instead of panicking/wrapping.
@@ -547,11 +549,14 @@ fn waydroid_classifiers_lxc_cpuset_and_privileged_pid_guards() {
     assert_eq!(waydroid_subapp_android_package(&max_ok).as_deref().map(str::len), Some(255));
     let too_long = format!("waydroid.{}.desktop", "a".repeat(256));
     assert_eq!(waydroid_subapp_android_package(&too_long), None);
-    // NOTE: `waydroid_subapp_android_package` calls `.strip_suffix(".desktop")` *before*
-    // `.to_ascii_lowercase()`, so an uppercase `.DESKTOP` suffix is left attached as `.desktop`.
+    // `.desktop` suffix is stripped ASCII case-insensitively before extracting package ID.
     assert_eq!(
         waydroid_subapp_android_package("waydroid.com.example.app.DESKTOP").as_deref(),
-        Some("com.example.app.desktop")
+        Some("com.example.app")
+    );
+    assert_eq!(
+        waydroid_subapp_android_package("WAYDROID.Com.Example.App.DeSkToP").as_deref(),
+        Some("com.example.app")
     );
 
     // LXC cpuset editor rejects Bidi/controls/non-ASCII WS and >256-byte payloads.
@@ -566,9 +571,21 @@ fn waydroid_classifiers_lxc_cpuset_and_privileged_pid_guards() {
     }
     let over_256 = "0,".repeat(129);
     assert_eq!(update_waydroid_lxc_cpuset_text(base, &over_256), base);
-    // NOTE: `update_waydroid_lxc_cpuset_text` only checks `[0-9,-]` and `len <= 256`, so
-    // syntactically invalid cpulists like `"-"` or `"3-1"` are accepted verbatim.
-    assert!(update_waydroid_lxc_cpuset_text(base, "-").contains("lxc.cgroup2.cpuset.cpus = -\n"));
+    // Strict Linux cpulist syntax rejects malformed tokens, reversed ranges, empty segments, and signs.
+    for invalid in [
+        "-", "3-1", "0-", "-1", "0-1-2", "0,,1", ",0", "0,", "+0", "0-+1", "0-4294967296",
+        "4294967296",
+    ] {
+        assert_eq!(update_waydroid_lxc_cpuset_text(base, invalid), base, "invalid {invalid:?}");
+    }
+    assert_eq!(
+        update_waydroid_lxc_cpuset_text(base, "0-3,8,10-12"),
+        format!("{base}lxc.cgroup2.cpuset.cpus = 0-3,8,10-12\n")
+    );
+    assert_eq!(
+        update_waydroid_lxc_cpuset_text(base, "4-4"),
+        format!("{base}lxc.cgroup2.cpuset.cpus = 4-4\n")
+    );
 
     // Empty / protected-only PID lists short-circuit to `Ok(0)` without invoking `pkexec`.
     assert_eq!(apply_privileged_pids_cpu_affinity(&[], &[0]).unwrap(), 0);

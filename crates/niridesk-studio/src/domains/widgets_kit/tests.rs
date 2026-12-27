@@ -11,6 +11,7 @@
 //! Does NOT present blocking modal `AlertDialog` windows, touch host config files, or use D-Bus.
 
 use gtk4::prelude::*;
+use niridesk_design::{UiLocale as DesignLocale, validate_single_language_copy};
 use niridesk_ipc::StudioTab;
 
 use super::badges_dialogs::{BADGE_VARIANT_CLASSES, badge_css_class, confirm_cancel_label};
@@ -21,6 +22,49 @@ use super::icons_text::{
 };
 use super::*;
 use crate::domains::coordinator::DomainCoordinator;
+
+/// Canonical 17 Unicode Bidi override/isolate/mark and invisible format scalars, sorted ascending.
+const ALL_17_INVISIBLE_CHARS: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+/// Canonical 18 non-control non-ASCII Unicode whitespace scalars, sorted ascending.
+const UNICODE_NON_ASCII_NON_CONTROL_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+const fn chars_strictly_sorted(chars: &[char]) -> bool {
+    let mut idx = 1;
+    while idx < chars.len() {
+        if (chars[idx] as u32) <= (chars[idx - 1] as u32) {
+            return false;
+        }
+        idx += 1;
+    }
+    true
+}
+
+fn c0_del_c1_controls() -> impl Iterator<Item = char> {
+    ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+}
+
+fn is_ws_control(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}')
+}
+
+fn assert_pure_single_language(loc: DesignLocale, text: &str) {
+    assert_eq!(
+        validate_single_language_copy(loc, text),
+        Ok(()),
+        "single-language purity check failed for ({loc:?}): {text:?}"
+    );
+}
 
 #[test]
 fn set_badge_state_replaces_sibling_classes_atomically() {
@@ -405,4 +449,147 @@ fn pure_resolve_app_icon_theme_name_case_extension_and_probe_order() {
     for edge in ["", ".png", "图标.svg", "\u{202E}app\u{202C}.ico"] {
         assert_eq!(resolve_app_icon_theme_name(edge, |_| false), None);
     }
+
+    // Multi-dot, double-extension, and trailing-dot behavior.
+    assert_eq!(
+        resolve_app_icon_theme_name("org.example.App.svg", |name| name == "org.example.App"),
+        Some("org.example.App".to_string())
+    );
+    assert_eq!(
+        resolve_app_icon_theme_name("app.png.svg", |name| name == "app.png"),
+        Some("app.png".to_string())
+    );
+    assert_eq!(resolve_app_icon_theme_name("app.", |name| name == "app"), None);
+    let mut upper_probes = Vec::new();
+    let _ = resolve_app_icon_theme_name("Foo.PNG", |name| {
+        upper_probes.push(name.to_string());
+        false
+    });
+    assert_eq!(upper_probes, vec!["Foo.PNG", "foo.png"]);
+}
+
+#[test]
+fn pure_canonical_tables_and_confirm_cancel_label_unicode_sweep_with_purity() {
+    const { assert!(ALL_17_INVISIBLE_CHARS.len() == 17) };
+    const { assert!(chars_strictly_sorted(&ALL_17_INVISIBLE_CHARS)) };
+    const { assert!(UNICODE_NON_ASCII_NON_CONTROL_WS.len() == 18) };
+    const { assert!(chars_strictly_sorted(&UNICODE_NON_ASCII_NON_CONTROL_WS)) };
+
+    let controls: Vec<char> = c0_del_c1_controls().collect();
+    assert_eq!(controls.len(), 65);
+    for ws in UNICODE_NON_ASCII_NON_CONTROL_WS {
+        assert!(ws.is_whitespace() && !ws.is_control() && !ws.is_ascii());
+        assert!(!ALL_17_INVISIBLE_CHARS.contains(&ws));
+    }
+
+    // All 17 Bidi + 65 C0/DEL/C1 + 18 non-control non-ASCII WS + ASCII space alone -> "Cancel",
+    // except `'\u{3000}'` (IDEOGRAPHIC SPACE).
+    // NOTE: `niridesk_design::contains_cjk` / `locale::is_cjk_char` classifies `U+3000` (ideographic
+    // space) as CJK, so standalone `"\u{3000}"` returns `"取消"` instead of `"Cancel"`.
+    for ch in ALL_17_INVISIBLE_CHARS
+        .iter()
+        .copied()
+        .chain(controls.iter().copied())
+        .chain(UNICODE_NON_ASCII_NON_CONTROL_WS.iter().copied())
+        .chain(std::iter::once('\u{0020}'))
+    {
+        let s = ch.to_string();
+        let actual = confirm_cancel_label(&s, &s);
+        if ch == '\u{3000}' {
+            assert_eq!(actual, "取消", "documenting U+3000 classified as CJK");
+            assert_pure_single_language(DesignLocale::ZhCn, actual);
+        } else {
+            assert_eq!(actual, "Cancel", "expected Cancel for standalone {ch:?}");
+            assert_pure_single_language(DesignLocale::EnUs, actual);
+        }
+
+        let heading_zh = format!("{ch}删除{ch}");
+        let accept_zh = format!("{ch}确认{ch}");
+        let zh = confirm_cancel_label(&heading_zh, &accept_zh);
+        assert_eq!(zh, "取消", "expected 取消 for CJK wrapped with {ch:?}");
+        assert_pure_single_language(DesignLocale::ZhCn, zh);
+    }
+
+    // CJK script range boundary points (BMP Unified, Extension A, Hiragana, Katakana, Hangul, Ext B).
+    for cjk in ['\u{4E00}', '\u{9FFF}', '\u{3400}', '\u{3042}', '\u{30A2}', '\u{AC00}', '\u{20000}'] {
+        let s = cjk.to_string();
+        assert_eq!(confirm_cancel_label(&s, "OK"), "取消");
+        assert_eq!(confirm_cancel_label("OK", &s), "取消");
+    }
+
+    // NOTE: prod bug / design limitation: `confirm_cancel_label` infers locale via `contains_cjk`
+    // rather than taking `UiLocale`, so Chinese dialogs with only ASCII acronyms (e.g. "VPN")
+    // fall back to English "Cancel" instead of "取消".
+    assert_eq!(confirm_cancel_label("VPN", "DNS"), "Cancel");
+}
+
+#[test]
+fn pure_normalize_preferred_app_icon_unicode_sweep_flags_unstripped_bidi_and_controls() {
+    for ws in UNICODE_NON_ASCII_NON_CONTROL_WS
+        .iter()
+        .copied()
+        .chain(std::iter::once('\u{0020}'))
+    {
+        let only = ws.to_string();
+        assert_eq!(
+            normalize_preferred_app_icon(Some(&only)),
+            None,
+            "whitespace-only {ws:?} should normalize to None"
+        );
+        let padded = format!("{ws}firefox{ws}");
+        assert_eq!(normalize_preferred_app_icon(Some(&padded)), Some("firefox"));
+    }
+
+    // NOTE: prod bug: `icons_text::normalize_preferred_app_icon` only calls `.trim()`, so it does
+    // NOT strip the 17 Unicode Bidi/invisible format chars or the 59 non-whitespace C0/DEL/C1
+    // control chars (including NUL '\0', BEL '\x07', ESC '\x1b', DEL '\x7f').
+    for ch in ALL_17_INVISIBLE_CHARS {
+        let only = ch.to_string();
+        assert_eq!(
+            normalize_preferred_app_icon(Some(&only)),
+            Some(only.as_str()),
+            "documenting unstripped Bidi/invisible scalar {ch:?}"
+        );
+    }
+
+    let mut ctrl_count = 0_usize;
+    for ch in c0_del_c1_controls() {
+        ctrl_count += 1;
+        let only = ch.to_string();
+        if is_ws_control(ch) {
+            assert_eq!(normalize_preferred_app_icon(Some(&only)), None);
+        } else {
+            assert_eq!(
+                normalize_preferred_app_icon(Some(&only)),
+                Some(only.as_str()),
+                "documenting unstripped non-whitespace control {ch:?}"
+            );
+        }
+    }
+    assert_eq!(ctrl_count, 65);
+}
+
+#[test]
+fn pure_resolve_safe_icon_name_empty_fallback_and_invisible_edges() {
+    // NOTE: prod bug: `icons_text::resolve_safe_icon_name` guards `!p.is_empty()` for `preferred`,
+    // but omits `!fallback.is_empty()` before calling `has_icon(fallback)`. If a predicate accepts
+    // "", it returns "" instead of `FALLBACK_ICON_NAME`.
+    assert_eq!(resolve_safe_icon_name(None, "", |_| true), "");
+    assert_eq!(resolve_safe_icon_name(None, "", |_| false), FALLBACK_ICON_NAME);
+
+    // NOTE: prod quirk: `resolve_safe_icon_name` checks `!p.is_empty()` without trimming whitespace
+    // or rejecting Bidi/control-only strings.
+    assert_eq!(resolve_safe_icon_name(Some("   "), "fallback-sym", |_| true), "   ");
+    assert_eq!(
+        resolve_safe_icon_name(Some("\u{202E}"), "fallback-sym", |n| n == "\u{202E}"),
+        "\u{202E}"
+    );
+    assert_eq!(
+        resolve_safe_icon_name(Some("\u{202E}"), "fallback-sym", |n| n == "fallback-sym"),
+        "fallback-sym"
+    );
+    assert_eq!(
+        resolve_safe_icon_name(Some("pref-sym"), "fallback-sym", |n| n == "fallback-sym"),
+        "fallback-sym"
+    );
 }

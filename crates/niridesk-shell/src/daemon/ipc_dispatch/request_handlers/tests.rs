@@ -74,7 +74,7 @@ fn ipc_validators_reject_empty_bidi_control_and_oversized_inputs() {
 #[test]
 fn sanitize_error_snippet_strips_bidi_controls_and_caps_length() {
     let raw = "abc\u{202E}\u{0007}\ndef";
-    assert_eq!(sanitize_error_snippet(raw, 64), "abcdef");
+    assert_eq!(sanitize_error_snippet(raw, 64), "abc def");
 
     let long = "甲乙丙丁戊己庚辛";
     assert_eq!(sanitize_error_snippet(long, 4), "甲乙丙丁…");
@@ -369,16 +369,20 @@ fn sanitize_error_snippet_handles_zero_cap_unicode_and_all_hostile_chars() {
     assert_eq!(sanitize_error_snippet("abcd\u{202E}\x00\n\x1b", 4), "abcd");
     assert_eq!(sanitize_error_snippet("ab\u{202E}c\x07d\u{FEFF}", 4), "abcd");
 
-    // Ordinary spaces are preserved while control whitespace (\t, \r, \n) is stripped.
-    assert_eq!(sanitize_error_snippet("err: bad\tpath\r\nnow", 64), "err: badpathnow");
-    assert_eq!(sanitize_error_snippet("  \u{202E}ok  ", 64), "  ok  ");
+    // All Unicode/ASCII whitespace (including \t, \r, \n) collapses to a single ASCII space and trims edges.
+    assert_eq!(
+        sanitize_error_snippet("err: bad\tpath\r\nnow", 64),
+        "err: bad path now"
+    );
+    assert_eq!(sanitize_error_snippet("  \u{202E}ok  ", 64), "ok");
+    assert_eq!(sanitize_error_snippet("a b", 2), "a…");
 
-    // Exhaustive strip of all 17 Bidi + 65 C0/DEL/C1 control characters.
+    // Exhaustive strip of all 17 Bidi + 65 C0/DEL/C1 controls (6 whitespace controls collapse to ' ').
     let mut hostile = String::from("ok");
     hostile.extend(ALL_17_BIDI);
     hostile.extend(all_c0_del_c1_controls());
     hostile.push('!');
-    assert_eq!(sanitize_error_snippet(&hostile, MAX_IPC_LABEL_CHARS), "ok!");
+    assert_eq!(sanitize_error_snippet(&hostile, MAX_IPC_LABEL_CHARS), "ok !");
 
     // IPC label cap (64 scalars) boundary.
     let exact_64 = "x".repeat(MAX_IPC_LABEL_CHARS);
@@ -452,13 +456,17 @@ fn ipc_validators_and_snippet_handle_all_18_non_control_unicode_whitespace_chars
             "ws inner wp={ws:?}"
         );
 
-        // NOTE: `sanitize_error_snippet` only strips `is_control()` and Bidi/invisible format
-        // chars, so all 18 non-control non-ASCII Unicode whitespace chars (including U+2028 LINE
-        // SEPARATOR and U+2029 PARAGRAPH SEPARATOR) pass through verbatim in error echoes.
+        // All 18 non-control non-ASCII Unicode whitespace chars (including U+2028 LINE SEPARATOR
+        // and U+2029 PARAGRAPH SEPARATOR) collapse to a single ASCII space in error echoes.
         assert_eq!(
             sanitize_error_snippet(&format!("a{ws}b"), MAX_IPC_LABEL_CHARS),
-            format!("a{ws}b"),
+            "a b",
             "ws snippet={ws:?}"
+        );
+        assert_eq!(
+            sanitize_error_snippet(&ws.to_string(), MAX_IPC_LABEL_CHARS),
+            "",
+            "ws solo snippet={ws:?}"
         );
     }
 }
@@ -537,16 +545,18 @@ fn ipc_validators_enforce_solo_control_precedence_emoji_bytes_and_sibling_sweeps
         Err("wallpaper path exceeds 4096 bytes")
     );
 
-    // NOTE: `validate_wallpaper_ipc_path` checks byte cap, control/NUL/Bidi chars, and POSIX `..`
-    // path components, but does NOT enforce `Path::is_absolute()` or reject literal backslashes
-    // (relative/backslash strings pass validation and are left to downstream handlers).
+    // `validate_wallpaper_ipc_path` rejects relative paths and literal backslashes.
     assert_eq!(
         validate_wallpaper_ipc_path("wp.png"),
-        Ok("wp.png".to_string())
+        Err("wallpaper path must be absolute")
     );
     assert_eq!(
         validate_wallpaper_ipc_path("a\\..\\b.png"),
-        Ok("a\\..\\b.png".to_string())
+        Err("wallpaper path must not contain backslashes")
+    );
+    assert_eq!(
+        validate_wallpaper_ipc_path("/tmp/a\\b.png"),
+        Err("wallpaper path must not contain backslashes")
     );
 
     // Exhaustive Bidi, control, and Unicode WS sweep for sibling validators.
@@ -583,6 +593,8 @@ fn sanitize_error_snippet_and_validator_messages_stay_single_lang_and_safe() {
             .unwrap_err(),
         validate_wallpaper_ipc_path("/a\0b").unwrap_err(),
         validate_wallpaper_ipc_path("/a/../b").unwrap_err(),
+        validate_wallpaper_ipc_path("wp.png").unwrap_err(),
+        validate_wallpaper_ipc_path("/a\\b.png").unwrap_err(),
     ];
     for msg in errs {
         assert!(!msg.is_empty());

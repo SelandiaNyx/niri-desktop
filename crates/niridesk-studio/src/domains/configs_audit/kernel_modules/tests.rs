@@ -356,13 +356,13 @@ fn contains_module_norm_normalizes_case_separators_and_whitespace() {
     assert!(!contains_module_norm(&list, ""));
     assert!(!contains_module_norm(&list, "   \t"));
 
-    // Bidi and control chars are NOT stripped by `contains_module_norm`.
-    assert!(!contains_module_norm(&list, "nt_sync\u{202E}"));
-    assert!(!contains_module_norm(&list, "\u{200B}nt_sync"));
-    assert!(!contains_module_norm(&list, "nt_sync\x07"));
+    // Bidi and non-WS control chars are stripped by `contains_module_norm`, and blanks never match.
+    assert!(contains_module_norm(&list, "nt_sync\u{202E}"));
+    assert!(contains_module_norm(&list, "\u{200B}nt_sync"));
+    assert!(contains_module_norm(&list, "nt_sync\x07"));
     let bidi_list = vec!["ntsync\u{202E}".to_string(), "   ".to_string()];
-    assert!(!contains_module_norm(&bidi_list, "ntsync"));
-    assert!(contains_module_norm(&bidi_list, ""));
+    assert!(contains_module_norm(&bidi_list, "ntsync"));
+    assert!(!contains_module_norm(&bidi_list, ""));
 }
 
 #[test]
@@ -390,10 +390,10 @@ fn toggle_module_in_list_deduplicates_and_preserves_unrelated_order() {
     let removed_norm = toggle_module_in_list(&list, "NT-SYNC", false);
     assert_eq!(removed_norm, vec!["ext4", "btrfs"]);
 
-    // Bidi-contaminated removal target must not delete the clean entry.
+    // Bidi-contaminated removal target strips Bidi and removes the clean entry.
     assert_eq!(
         toggle_module_in_list(&added, "nt-sync\u{202E}", false),
-        added
+        vec!["ext4", "btrfs"]
     );
 
     // Removing then re-adding restores membership without duplicates.
@@ -487,23 +487,26 @@ fn module_state_and_loaded_badge_boundaries_hide_hostile_payloads() {
 fn module_list_helpers_cover_bidi_controls_unicode_ws_and_empty_name_bugs() {
     let clean_list = vec!["nt_sync".to_string(), "snd-hda-intel".to_string()];
 
-    // All 17 Bidi chars are not stripped by `contains_module_norm` or `toggle_module_in_list`.
+    // All 17 Bidi chars are stripped by `contains_module_norm` and `toggle_module_in_list`.
     for ch in ALL_17_BIDI {
         let spoofed = format!("nt_sync{ch}");
-        assert!(!contains_module_norm(&clean_list, &spoofed), "bidi {ch:?}");
-        assert_eq!(toggle_module_in_list(&clean_list, &spoofed, false), clean_list);
+        assert!(contains_module_norm(&clean_list, &spoofed), "bidi {ch:?}");
+        assert_eq!(
+            toggle_module_in_list(&clean_list, &spoofed, false),
+            vec!["snd-hda-intel".to_string()]
+        );
     }
 
-    // All 65 C0/DEL/C1 controls: WS controls are trimmed by `str::trim()`, non-WS are not.
+    // All 65 C0/DEL/C1 controls: WS controls are trimmed by `str::trim()`, non-WS are stripped.
     let mut ctrl_count = 0usize;
     for ch in all_65_controls() {
         ctrl_count += 1;
         let wrapped = format!("{ch}nt_sync{ch}");
-        let is_ws = matches!(ch, '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}');
-        assert_eq!(contains_module_norm(&clean_list, &wrapped), is_ws, "ctrl {ch:?}");
-        if !is_ws {
-            assert_eq!(toggle_module_in_list(&clean_list, &wrapped, false), clean_list);
-        }
+        assert!(contains_module_norm(&clean_list, &wrapped), "ctrl {ch:?}");
+        assert_eq!(
+            toggle_module_in_list(&clean_list, &wrapped, false),
+            vec!["snd-hda-intel".to_string()]
+        );
     }
     assert_eq!(ctrl_count, 65);
 
@@ -514,26 +517,21 @@ fn module_list_helpers_cover_bidi_controls_unicode_ws_and_empty_name_bugs() {
         assert_eq!(toggled, vec!["snd-hda-intel".to_string()]);
     }
 
-    // NOTE(prod-bug): `toggle_module_in_list` does not reject empty or whitespace-only
-    // `module_name` values: adding `""` / `"   "` / `"\u{00A0}"` pushes an empty string `""`
-    // into the policy list, and removing `""` silently deletes blank entries in `list`.
-    assert_eq!(
-        toggle_module_in_list(&clean_list, "\u{00A0}  \t", true),
-        vec!["nt_sync", "snd-hda-intel", ""]
-    );
+    // Empty, whitespace-only, or Bidi/control-only `module_name` values are rejected cleanly.
+    for blank in ["", "\u{00A0}  \t", "\u{202E}\u{200B}\x07"] {
+        assert_eq!(toggle_module_in_list(&clean_list, blank, true), clean_list);
+        assert_eq!(toggle_module_in_list(&clean_list, blank, false), clean_list);
+    }
     let list_with_blank = vec!["ext4".to_string(), "\u{3000}".to_string()];
-    assert!(contains_module_norm(&list_with_blank, ""));
+    assert!(!contains_module_norm(&list_with_blank, ""));
     assert_eq!(
         toggle_module_in_list(&list_with_blank, "   ", false),
-        vec!["ext4".to_string()]
+        list_with_blank
     );
 
-    // NOTE(prod-bug): `toggle_module_in_list` and `contains_module_norm` do not strip Bidi or
-    // non-WS control characters, so adding `"nt_sync\u{202E}"` stores a spoofed duplicate
-    // alongside clean `"nt_sync"`.
+    // Bidi and non-WS controls are stripped so `"nt_sync\u{202E}"` deduplicates onto clean `"nt_sync"`.
     let with_bidi_dup = toggle_module_in_list(&clean_list, "nt_sync\u{202E}", true);
-    assert_eq!(with_bidi_dup.len(), 3);
-    assert_eq!(with_bidi_dup[2], "nt_sync\u{202E}");
+    assert_eq!(with_bidi_dup, vec!["snd-hda-intel", "nt_sync"]);
 
     // Mixed `-`/`_` separators normalize equivalently and preserve caller's trimmed casing.
     let mixed = vec!["a-b_c".to_string(), "A_B-C".to_string(), "ext4".to_string()];

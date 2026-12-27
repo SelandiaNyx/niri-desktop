@@ -8,6 +8,8 @@
 use std::ffi::{CStr, CString, c_char};
 use std::ptr::NonNull;
 
+use niridesk_design::tokens::is_bidi_format_char;
+
 use crate::security::volatile_zeroize;
 
 use super::ffi::{
@@ -171,7 +173,15 @@ impl XkbKeyboardState {
                     let parsed = CStr::from_bytes_until_nul(&utf8_buf[..=len])
                         .ok()
                         .and_then(|c| c.to_str().ok())
-                        .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
+                        .map(|s| {
+                            s.chars()
+                                .filter(|&c| {
+                                    !c.is_control()
+                                        && !is_bidi_format_char(c)
+                                        && !(c != ' ' && c.is_whitespace())
+                                })
+                                .collect::<String>()
+                        })
                         .unwrap_or_default();
                     if parsed.is_empty() {
                         KeyPressAction::NoOp

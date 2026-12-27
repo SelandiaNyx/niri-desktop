@@ -76,10 +76,12 @@ fn format_display_config_path_handles_all_c0_and_c1_controls() {
     for ch in controls {
         let raw = format!("/etc/niri/a{ch}b.kdl");
         let out = format_display_config_path(Path::new(&raw));
-        // NOTE: `format_display_config_path` checks `matches!(c, '\r'|'\n'|'\t') || (!c.is_control()
-        // && c.is_whitespace())`, so VT (U+000B), FF (U+000C), and NEL (U+0085) are currently
-        // dropped and fuse adjacent tokens, diverging from `niridesk_sys::text_sanitize::sanitize_single_line`.
-        let expected = if matches!(ch, '\r' | '\n' | '\t') {
+        // All 6 whitespace controls (`\t`, `\n`, VT, FF, `\r`, NEL) collapse to `' '`
+        // whitespace-first, matching `niridesk_sys::text_sanitize::sanitize_single_line`.
+        let expected = if matches!(
+            ch,
+            '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}'
+        ) {
             "/etc/niri/a b.kdl"
         } else {
             "/etc/niri/ab.kdl"
@@ -135,11 +137,18 @@ fn format_display_config_path_mixed_hostile_cluster_ansi_and_long_paths() {
     assert!(!out.chars().any(is_bidi_or_invisible_format));
     assert!(!out.ends_with(' '));
 
-    // NOTE: `format_display_config_path` drops ESC (U+001B) as a control char without parsing
-    // ANSI CSI/OSC sequences, so parameter payloads like `[31m` remain visible in the path label.
+    // ANSI CSI/OSC sequences are stripped cleanly, and VT/FF/NEL between escapes collapse to `' '`.
     assert_eq!(
         format_display_config_path(Path::new("/etc/niri/\x1b[31mcfg.kdl")),
-        "/etc/niri/[31mcfg.kdl"
+        "/etc/niri/cfg.kdl"
+    );
+    assert_eq!(
+        format_display_config_path(Path::new("/etc/niri/\x1b]0;title\x07cfg.kdl")),
+        "/etc/niri/cfg.kdl"
+    );
+    assert_eq!(
+        format_display_config_path(Path::new("/etc/niri/a\x1b[31m\x0b\x0c\u{0085}\x1b[0mb.kdl")),
+        "/etc/niri/a b.kdl"
     );
 
     let ws_rel = format_display_config_path(Path::new("  \t\u{00A0}\u{3000}"));

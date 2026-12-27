@@ -414,3 +414,107 @@ fn cast_pill_zero_count_formats_cleanly_without_panicking() {
         }
     }
 }
+
+#[test]
+fn sanitize_center_text_all_65_controls_edge_positions_and_tight_caps() {
+    let controls: Vec<char> = ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+        .collect();
+    assert_eq!(controls.len(), 65);
+
+    for ch in controls {
+        let is_ws = matches!(
+            ch,
+            '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}'
+        );
+        assert_eq!(sanitize_center_text(&ch.to_string(), 8), "", "solo U+{:04X}", ch as u32);
+        assert_eq!(sanitize_center_text(&format!("{ch}x{ch}"), 8), "x", "pad U+{:04X}", ch as u32);
+        assert_eq!(sanitize_center_text(&format!("{ch}x{ch}"), 1), "x", "cap1 U+{:04X}", ch as u32);
+        assert_eq!(sanitize_center_text(&format!("a {ch} b"), 8), "a b", "ws U+{:04X}", ch as u32);
+        assert_eq!(
+            sanitize_center_text(&format!("a{ch}b"), 2),
+            if is_ws { "a" } else { "ab" },
+            "cap2 U+{:04X}",
+            ch as u32
+        );
+        assert_eq!(
+            sanitize_center_text(&format!("a{ch}b"), 3),
+            if is_ws { "a b" } else { "ab" },
+            "cap3 U+{:04X}",
+            ch as u32
+        );
+    }
+}
+
+#[test]
+fn sanitize_center_text_18_non_control_unicode_ws_exhaustive_positions() {
+    assert_eq!(NON_CONTROL_UNICODE_WS_18.len(), 18);
+    for ch in NON_CONTROL_UNICODE_WS_18 {
+        assert!(!ch.is_control() && !ch.is_ascii() && ch.is_whitespace());
+        assert_eq!(sanitize_center_text(&ch.to_string(), 8), "", "solo U+{:04X}", ch as u32);
+        assert_eq!(sanitize_center_text(&format!("{ch}a{ch}"), 8), "a", "pad U+{:04X}", ch as u32);
+        assert_eq!(
+            sanitize_center_text(&format!("{ch}{ch}a{ch}{ch}b{ch}{ch}"), 8),
+            "a b",
+            "runs U+{:04X}",
+            ch as u32
+        );
+        // Hard-truncation contract (no ellipsis, unlike `sanitize_polkit_text`).
+        assert_eq!(sanitize_center_text(&format!("a{ch}b"), 1), "a", "cap1 U+{:04X}", ch as u32);
+        assert_eq!(sanitize_center_text(&format!("a{ch}b"), 2), "a", "cap2 U+{:04X}", ch as u32);
+        assert_eq!(sanitize_center_text(&format!("a{ch}b"), 3), "a b", "cap3 U+{:04X}", ch as u32);
+    }
+}
+
+#[test]
+fn sanitize_center_text_hard_truncates_without_ellipsis_and_handles_extreme_caps() {
+    // Unlike `sanitize_polkit_text` (which appends '…'), `sanitize_center_text` hard-cuts.
+    assert_eq!(sanitize_center_text("abcdef", 5), "abcde");
+    assert_eq!(sanitize_center_text("你好世界", 3), "你好世");
+    assert_eq!(sanitize_center_text("🦀é你", 2), "🦀é");
+    assert_eq!(sanitize_center_text("hello world", 6), "hello");
+    assert!(!sanitize_center_text("abcdef", 3).contains('…'));
+
+    for cap in [usize::MAX - 1, usize::MAX] {
+        assert_eq!(sanitize_center_text("  Track\u{202E}\x07Title  ", cap), "TrackTitle");
+        assert_eq!(sanitize_center_text("a\u{3000}\u{0085}b", cap), "a b");
+    }
+
+    // Combined 17 Bidi + 65 controls + 18 non-control WS-only payload collapses to empty.
+    let mut noise = String::new();
+    noise.extend(ALL_17_BIDI);
+    noise.extend('\u{0000}'..='\u{001F}');
+    noise.push('\u{007F}');
+    noise.extend('\u{0080}'..='\u{009F}');
+    noise.extend(NON_CONTROL_UNICODE_WS_18);
+    assert_eq!(sanitize_center_text(&noise, 128), "");
+    assert_eq!(sanitize_center_text(&noise, 1), "");
+    assert_eq!(sanitize_center_text(&noise, 0), "");
+}
+
+#[test]
+fn cast_pill_copy_diverges_across_locales_and_modes_and_notes_mpris_quirk() {
+    for count in [1, 2, 9, 10, 42] {
+        for is_dynamic in [false, true] {
+            let (zh_h, zh_tip) = format_cast_pill_label_and_tooltip(count, is_dynamic, true, UiLocale::ZhCn);
+            let (en_h, en_tip) = format_cast_pill_label_and_tooltip(count, is_dynamic, true, UiLocale::EnUs);
+            assert_ne!(zh_h, en_h, "horizontal label must differ by locale");
+            assert_ne!(zh_tip, en_tip, "tooltip must differ by locale");
+            assert!(!zh_tip.contains("...") && !en_tip.contains("..."));
+        }
+
+        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let (dyn_lbl, dyn_tip) = format_cast_pill_label_and_tooltip(count, true, true, loc);
+            let (fix_lbl, fix_tip) = format_cast_pill_label_and_tooltip(count, false, true, loc);
+            assert_ne!(dyn_lbl, fix_lbl, "dynamic vs fixed label must differ for {loc:?}");
+            assert_ne!(dyn_tip, fix_tip, "dynamic vs fixed tooltip must differ for {loc:?}");
+        }
+    }
+
+    // NOTE (prod bug/quirk in center_zone/sync.rs `sync_activity_capsule`, lines 357-368):
+    // When `model.mpris` is `Some` and both `title` and `player_identity` sanitize to empty
+    // (e.g., Bidi/control-only metadata) while `artist` is non-empty, `summary` formats as
+    // `" — {artist}"` (leading em-dash with empty title prefix) instead of falling back to
+    // `artist` alone.
+}

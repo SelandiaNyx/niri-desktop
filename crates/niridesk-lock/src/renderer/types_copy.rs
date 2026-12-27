@@ -3,6 +3,7 @@
 
 use std::f64::consts::{PI, TAU};
 
+use niridesk_design::tokens::is_bidi_format_char;
 use niridesk_design::{ResolvedTheme, tr};
 use niridesk_ipc::UiLocale;
 
@@ -88,7 +89,7 @@ pub(super) fn error_feedback_message(locale: UiLocale, failed_attempts: u32) -> 
 pub fn sanitize_pam_error_message(locale: UiLocale, raw: &str) -> Option<String> {
     let clean: String = raw
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|&c| !c.is_control() && !is_bidi_format_char(c))
         .take(240)
         .collect::<String>()
         .to_ascii_lowercase();

@@ -34,14 +34,15 @@ pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_user_e
 
 /// Heuristic detector for environment variable names likely holding credentials or tokens.
 ///
-/// Strips the canonical 17 Unicode Bidi/invisible format characters before trimming and matching
-/// so visually spoofed names (e.g. `"\u{202E}TOKEN"` or `"TOKEN\u{200B}"`) cannot bypass masking.
+/// Strips the canonical 17 Unicode Bidi/invisible format characters and C0/DEL/C1 control chars
+/// before trimming and matching so visually spoofed names (e.g. `"\u{202E}TOKEN"`, `"TOKEN\u{200B}"`,
+/// or `"TO\x07KEN"`) cannot bypass masking.
 /// Intentionally avoids broad substrings like `KEY` or `PWD` so ordinary desktop variables
 /// (`KEYMAP`, `HOTKEY`, `PWD`, `SSH_AUTH_SOCK`, `GTK_THEME`) remain readable in clear text.
 pub(super) fn is_sensitive_env_key(key: &str) -> bool {
     let stripped: String = key
         .chars()
-        .filter(|&ch| !is_bidi_or_invisible_format(ch))
+        .filter(|&ch| !is_bidi_or_invisible_format(ch) && !ch.is_control())
         .collect();
     let upper = stripped.trim().to_ascii_uppercase();
     if upper.is_empty() {
@@ -116,11 +117,16 @@ pub(super) fn default_user_env_status_copy(loc: UiLocale) -> &'static str {
 
 pub(super) fn format_user_env_io_error(loc: UiLocale, is_save: bool, raw_err: &str) -> String {
     let safe = sanitize_user_env_display(raw_err, USER_ENV_ERROR_MAX_CHARS);
+    let detail = if safe.is_empty() {
+        tr(loc, "未知错误", "unknown error")
+    } else {
+        safe.as_str()
+    };
     match (loc, is_save) {
-        (UiLocale::ZhCn, true) => format!("保存环境变量失败：{safe}"),
-        (UiLocale::EnUs, true) => format!("Failed saving environment drop-in: {safe}"),
-        (UiLocale::ZhCn, false) => format!("读取会话环境变量失败：{safe}"),
-        (UiLocale::EnUs, false) => format!("Failed loading environment drop-in: {safe}"),
+        (UiLocale::ZhCn, true) => format!("保存环境变量失败：{detail}"),
+        (UiLocale::EnUs, true) => format!("Failed saving environment drop-in: {detail}"),
+        (UiLocale::ZhCn, false) => format!("读取会话环境变量失败：{detail}"),
+        (UiLocale::EnUs, false) => format!("Failed loading environment drop-in: {detail}"),
     }
 }
 

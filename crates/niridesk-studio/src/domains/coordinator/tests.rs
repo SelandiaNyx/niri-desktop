@@ -34,15 +34,18 @@ const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{FEFF}',
 ];
 
-const UNICODE_WHITESPACE_SAMPLES: [char; 14] = [
-    ' ', '\t', '\n', '\u{000B}', '\u{000C}', '\r', '\u{0085}', '\u{00A0}', '\u{1680}', '\u{2003}',
-    '\u{2028}', '\u{2029}', '\u{202F}', '\u{3000}',
+const ALL_18_NON_CONTROL_NON_ASCII_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
 ];
 
-const fn bidi_table_is_strictly_sorted() -> bool {
+const ASCII_WHITESPACE_SAMPLES: [char; 6] = [' ', '\t', '\n', '\u{000B}', '\u{000C}', '\r'];
+
+const fn is_strictly_sorted(chars: &[char]) -> bool {
     let mut i = 1;
-    while i < ALL_17_BIDI_CHARS.len() {
-        if (ALL_17_BIDI_CHARS[i - 1] as u32) >= (ALL_17_BIDI_CHARS[i] as u32) {
+    while i < chars.len() {
+        if (chars[i - 1] as u32) >= (chars[i] as u32) {
             return false;
         }
         i += 1;
@@ -79,7 +82,9 @@ fn coordinator_constants_satisfy_compile_time_invariants() {
     const { assert!(MAX_TOAST_CHARS == 240) };
     const { assert!(MAX_TOAST_CHARS >= 80 && MAX_TOAST_CHARS <= 512) };
     const { assert!(ALL_17_BIDI_CHARS.len() == 17) };
-    const { assert!(bidi_table_is_strictly_sorted()) };
+    const { assert!(is_strictly_sorted(&ALL_17_BIDI_CHARS)) };
+    const { assert!(ALL_18_NON_CONTROL_NON_ASCII_WS.len() == 18) };
+    const { assert!(is_strictly_sorted(&ALL_18_NON_CONTROL_NON_ASCII_WS)) };
     const { assert!(UiLocale::ALL.len() == 2) };
     const { assert!(StudioTab::ALL.len() == 11) };
 }
@@ -113,18 +118,50 @@ fn sanitize_toast_text_strips_all_17_bidi_c0_c1_and_unicode_whitespace() {
         assert_eq!(sanitize_toast_text(&format!("Saved{ch}ok")), "Savedok");
     }
 
-    for ws in UNICODE_WHITESPACE_SAMPLES {
+    // Neighbor code points outside the canonical 17 Bidi/invisible set must not false-positive.
+    for safe in [
+        'a', ' ', '\n', '\r', '\t', '…', '中', '🦀', '\x00', '\x7F', '\u{0085}', '\u{061B}',
+        '\u{061D}', '\u{200A}', '\u{2010}', '\u{2029}', '\u{202F}', '\u{205F}', '\u{2061}',
+        '\u{2065}', '\u{206A}', '\u{FEFE}', '\u{FFFD}',
+    ] {
+        assert!(!is_bidi_or_invisible_format(safe), "false positive {safe:?}");
+    }
+
+    for ws in ASCII_WHITESPACE_SAMPLES {
         let input = format!("{ws}Applied{ws}{ws}preset{ws}");
         assert_eq!(
             sanitize_toast_text(&input),
             "Applied preset",
-            "whitespace {ws:?} did not collapse cleanly"
+            "ASCII whitespace {ws:?} did not collapse cleanly"
         );
     }
 
-    // All C0 (0x00..=0x1F), DEL (0x7F), and C1 (0x80..=0x9F).
-    for code in (0x00_u32..=0x1F).chain(std::iter::once(0x7F)).chain(0x80_u32..=0x9F) {
+    for ws in ALL_18_NON_CONTROL_NON_ASCII_WS {
+        assert!(ws.is_whitespace(), "expected whitespace for {ws:?}");
+        assert!(!ws.is_ascii(), "expected non-ASCII for {ws:?}");
+        assert!(!ws.is_control(), "expected non-control for {ws:?}");
+        assert!(!is_bidi_or_invisible_format(ws), "unexpected bidi {ws:?}");
+        let input = format!("{ws}Applied{ws}{ws}preset{ws}");
+        assert_eq!(
+            sanitize_toast_text(&input),
+            "Applied preset",
+            "non-ASCII whitespace {ws:?} did not collapse cleanly"
+        );
+    }
+
+    // All 65 C0 (0x00..=0x1F), DEL (0x7F), and C1 (0x80..=0x9F).
+    let mut control_count = 0_usize;
+    let mut invisible_only = String::new();
+    invisible_only.extend(ALL_17_BIDI_CHARS);
+    invisible_only.extend(ASCII_WHITESPACE_SAMPLES);
+    invisible_only.extend(ALL_18_NON_CONTROL_NON_ASCII_WS);
+    for code in (0x00_u32..=0x1F)
+        .chain(std::iter::once(0x7F))
+        .chain(0x80_u32..=0x9F)
+    {
+        control_count += 1;
         let ch = char::from_u32(code).expect("valid C0/DEL/C1 scalar");
+        invisible_only.push(ch);
         let input = format!("Msg{ch}End");
         let expected = if ch.is_whitespace() {
             "Msg End"
@@ -137,16 +174,18 @@ fn sanitize_toast_text_strips_all_17_bidi_c0_c1_and_unicode_whitespace() {
             "control U+{code:04X} handled incorrectly"
         );
     }
+    assert_eq!(control_count, 65);
 
     assert_eq!(sanitize_toast_text(""), "");
     assert_eq!(sanitize_toast_text("  …"), "…");
+    assert_eq!(sanitize_toast_text("   \t\u{3000}…"), "…");
     assert_eq!(sanitize_toast_text("…   …"), "……");
-
-    let mut invisible_only = String::new();
-    invisible_only.extend(ALL_17_BIDI_CHARS);
-    invisible_only.extend(UNICODE_WHITESPACE_SAMPLES);
-    invisible_only.extend(['\u{0000}', '\u{0007}', '\u{001B}', '\u{007F}', '\u{009B}']);
     assert_eq!(sanitize_toast_text(&invisible_only), "");
+
+    let hostile = format!("{invisible_only}Saved{invisible_only}ok{invisible_only}");
+    let once = sanitize_toast_text(&hostile);
+    assert_eq!(once, "Saved ok");
+    assert_eq!(sanitize_toast_text(&once), once);
 }
 
 #[test]
@@ -173,6 +212,23 @@ fn sanitize_toast_text_enforces_exact_max_chars_and_scalar_bounds() {
     assert_eq!(space_edge_cut.chars().count(), MAX_TOAST_CHARS);
     assert!(space_edge_cut.ends_with('…'));
     assert!(!space_edge_cut.ends_with(" …"));
+
+    // Non-ASCII WS run + next char crossing the cap trims cleanly before ellipsis.
+    let ws_edge_cut = sanitize_toast_text(&format!("{exact_minus_one}  \u{3000}b"));
+    assert_eq!(ws_edge_cut.chars().count(), MAX_TOAST_CHARS);
+    assert!(ws_edge_cut.ends_with('…'));
+    assert!(!ws_edge_cut.ends_with(" …"));
+
+    // Literal '…' after spaces at exact cap truncates one char to stay within MAX_TOAST_CHARS.
+    let exact_then_ellipsis = sanitize_toast_text(&format!("{exact}  …"));
+    assert_eq!(exact_then_ellipsis.chars().count(), MAX_TOAST_CHARS);
+    assert!(exact_then_ellipsis.ends_with('…'));
+    assert!(!exact_then_ellipsis.ends_with(" …"));
+
+    // Bidi between exact_minus_one and overflowing char still triggers truncation.
+    let bidi_edge = sanitize_toast_text(&format!("{exact_minus_one}\u{200B}bc"));
+    assert_eq!(bidi_edge.chars().count(), MAX_TOAST_CHARS);
+    assert!(bidi_edge.ends_with('…'));
 
     // Collapsed run + next char fitting exactly at MAX_TOAST_CHARS must not truncate.
     let fit_with_space = format!("{}   b", "A".repeat(MAX_TOAST_CHARS - 2));
@@ -223,6 +279,7 @@ fn scroll_y_math_covers_offsets_bounds_non_finite_and_monotonicity() {
         (0.0, 0.0, 0.0, 0.0),
         (100.0, 400.0, 400.0, 0.0),
         (100.0, 300.0, 400.0, 0.0),
+        (-0.0, 800.0, 400.0, 0.0),
         (15.5, 800.0, 400.0, 0.0),
         (16.0, 800.0, 400.0, 0.0),
         (16.5, 800.0, 400.0, 0.5),

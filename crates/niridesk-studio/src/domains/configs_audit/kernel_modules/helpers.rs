@@ -98,21 +98,42 @@ pub(in crate::domains::configs_audit) fn format_module_state_badge(
     }
 }
 
+fn clean_module_name(raw: &str) -> String {
+    raw.chars()
+        .filter(|&ch| {
+            !crate::domains::sanitize::is_bidi_or_invisible_format(ch)
+                && (!ch.is_control() || ch.is_whitespace())
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn normalize_module_key(raw: &str) -> String {
+    clean_module_name(raw).to_ascii_lowercase().replace('-', "_")
+}
+
 pub(super) fn contains_module_norm(list: &[String], candidate: &str) -> bool {
-    let key = candidate.trim().to_ascii_lowercase().replace('-', "_");
-    list.iter()
-        .any(|m| m.trim().to_ascii_lowercase().replace('-', "_") == key)
+    let key = normalize_module_key(candidate);
+    if key.is_empty() {
+        return false;
+    }
+    list.iter().any(|m| normalize_module_key(m) == key)
 }
 
 pub(super) fn toggle_module_in_list(list: &[String], module_name: &str, add: bool) -> Vec<String> {
-    let key = module_name.trim().to_ascii_lowercase().replace('-', "_");
+    let cleaned = clean_module_name(module_name);
+    let key = cleaned.to_ascii_lowercase().replace('-', "_");
+    if key.is_empty() {
+        return list.to_vec();
+    }
     let mut out: Vec<String> = list
         .iter()
-        .filter(|m| m.trim().to_ascii_lowercase().replace('-', "_") != key)
+        .filter(|m| normalize_module_key(m) != key)
         .cloned()
         .collect();
     if add {
-        out.push(module_name.trim().to_string());
+        out.push(cleaned);
     }
     out
 }

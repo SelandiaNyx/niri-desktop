@@ -12,15 +12,27 @@
 
 use std::env;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AOrd};
 
 use super::super::quantize::{ColorFieldFrame, MAX_CANDIDATE_SEEDS};
 use super::codec::{decode_cache_json, encode_cache_json};
-use super::storage::{MAX_CACHE_JSON_BYTES, read_cached_frame, write_cached_frame_atomic};
-use super::{extract_or_load_cached_color_field, sha256_bytes, sha256_file};
+use super::storage::{
+    MAX_CACHE_JSON_BYTES, next_tmp_seq, read_cached_frame, write_cached_frame_atomic,
+};
+use super::{default_color_cache_dir, extract_or_load_cached_color_field, sha256_bytes, sha256_file};
 use crate::contrast::Rgb;
+
+/// Helper creating a POSIX FIFO without shelling out; returns `false` if unavailable.
+fn make_fifo(path: &Path) -> bool {
+    let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `cpath` is a valid NUL-terminated path buffer kept alive across the call.
+    unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) == 0 }
+}
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -399,4 +411,185 @@ fn storage_enforces_modes_symlink_guards_size_cap_and_tmp_cleanup() {
     assert!(read_cached_frame(&bad_utf8).is_none());
     assert!(read_cached_frame(&cache_dir).is_none());
     assert!(read_cached_frame(&cache_dir.join("absent_v1.json")).is_none());
+}
+
+#[test]
+fn codec_canonical_unicode_whitespace_and_parser_quirks() {
+    let controls = all_control_chars();
+    assert_eq!(BIDI_CHARS.len(), 17);
+    assert_eq!(controls.len(), 65);
+    assert_eq!(UNICODE_WS_CHARS.len(), 18);
+
+    // Every single one of 17 Bidi, 65 controls, and 18 Unicode WS is rejected inside `"version"`
+    // and inside a seed hex token.
+    for ch in BIDI_CHARS.into_iter().chain(controls.iter().copied()).chain(UNICODE_WS_CHARS) {
+        let bad_ver = format!(
+            "{{\"version\":\"v1{ch}\",\"seeds\":[\"#39c5bb\"],\"edge_luma_p95\":[0,0,0,0],\"mean_luma\":0.5,\"luma_hist\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}"
+        );
+        assert!(decode_cache_json(&bad_ver).is_none(), "bad version char {ch:?}");
+        let bad_seed = format!(
+            "{{\"version\":\"v1\",\"seeds\":[\"#39c{ch}5bb\"],\"edge_luma_p95\":[0,0,0,0],\"mean_luma\":0.5,\"luma_hist\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}"
+        );
+        assert!(decode_cache_json(&bad_seed).is_none(), "bad seed char {ch:?}");
+        // Between `"version":` and `"`, only RFC 8259 WS (` `, `\t`, `\r`, `\n`) is accepted.
+        let sep_ver = format!(
+            "{{\"version\":{ch}\"v1\",\"seeds\":[\"#39c5bb\"],\"edge_luma_p95\":[0,0,0,0],\"mean_luma\":0.5,\"luma_hist\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}"
+        );
+        let expect_ok = matches!(ch, '\t' | '\r' | '\n');
+        assert_eq!(decode_cache_json(&sep_ver).is_some(), expect_ok, "version sep {ch:?}");
+    }
+
+    // NOTE: PROD BUG in `codec.rs` — `parse_json_unit_f32` and seed token trimming use Rust
+    // `str::trim()` (stripping all 18 non-ASCII Unicode WS + C1 NEL `\u{0085}` + `\x0b`/`\x0c`),
+    // inconsistent with `"version"` which strictly accepts only ` `, `\t`, `\r`, `\n`.
+    for ws in UNICODE_WS_CHARS.into_iter().chain(['\u{0085}', '\x0b', '\x0c']) {
+        let padded = format!(
+            "{{\"version\":\"v1\",\"seeds\":[{ws}\"#39c5bb\"{ws}],\"edge_luma_p95\":[{ws}0.1{ws},0.2,0.3,0.4],\"mean_luma\":{ws}0.5{ws},\"luma_hist\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}"
+        );
+        assert!(decode_cache_json(&padded).is_some(), "current str::trim behavior for {ws:?}");
+    }
+
+    // NOTE: PROD BUG in `codec.rs` — `parse_json_unit_f32` accepts non-RFC-8259 floats (`.5`,
+    // `0.`, `01`), and `Rgb::from_hex` lets seeds omit `#` and embed surrounding whitespace.
+    let non_rfc_nums = r##"{"version":"v1","seeds":["39c5bb"],"edge_luma_p95":[.5,0.,01,0],"mean_luma":.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##;
+    assert!(decode_cache_json(non_rfc_nums).is_some());
+    let ws_hex = "{\"version\":\"v1\",\"seeds\":[\"\u{3000}#AABBCC\u{00A0}\"],\"edge_luma_p95\":[0,0,0,0],\"mean_luma\":0.5,\"luma_hist\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}";
+    assert_eq!(decode_cache_json(ws_hex).unwrap().seeds, vec![Rgb::new(0xAA, 0xBB, 0xCC)]);
+
+    // NOTE: PROD BUG in `codec.rs` — substring `.find(...)` without outer `{`/`}` validation
+    // accepts missing braces, trailing garbage, and spoofed `"note"` keys before a bad `"version"`,
+    // while rejecting valid RFC 8259 whitespace around `:` (`"version" : "v1"`).
+    let no_braces_trailing = r##""version":"v1","seeds":["#39c5bb"],"edge_luma_p95":[0,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}GARBAGE"##;
+    assert!(decode_cache_json(no_braces_trailing).is_some());
+    let spoofed_ver = r##"{"note":{"version":"v1"},"version":"v999","seeds":["#39c5bb"],"edge_luma_p95":[0,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##;
+    assert!(decode_cache_json(spoofed_ver).is_some());
+    let rfc_space = r##"{"version" : "v1","seeds": ["#39c5bb"],"edge_luma_p95":[0,0,0,0],"mean_luma":0.5,"luma_hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"##;
+    assert!(decode_cache_json(rfc_space).is_none());
+
+    // NOTE: PROD BUG in `codec.rs` — `encode_cache_json` does not clamp `seeds.len()` to
+    // `1..=MAX_CANDIDATE_SEEDS`, emitting JSON that `decode_cache_json` immediately rejects.
+    let mut empty_seeds = sample_frame();
+    empty_seeds.seeds.clear();
+    assert!(decode_cache_json(&encode_cache_json(&empty_seeds)).is_none());
+    let mut too_many = sample_frame();
+    too_many.seeds = vec![Rgb::hex("#112233"); MAX_CANDIDATE_SEEDS + 1];
+    assert!(decode_cache_json(&encode_cache_json(&too_many)).is_none());
+
+    // Verify all 16 `luma_hist` bins sanitize `NaN`/`±Inf`/out-of-range values and `-0.0` round-trips.
+    let mut hist_edge = sample_frame();
+    hist_edge.mean_luma = -0.0;
+    hist_edge.luma_hist = [f32::NAN; 16];
+    hist_edge.luma_hist[1] = f32::INFINITY;
+    hist_edge.luma_hist[2] = f32::NEG_INFINITY;
+    hist_edge.luma_hist[3] = 3.5;
+    hist_edge.luma_hist[4] = -0.25;
+    let dec = decode_cache_json(&encode_cache_json(&hist_edge)).expect("sanitized hist decodes");
+    assert_eq!(dec.mean_luma, 0.0);
+    assert_eq!(dec.luma_hist[3], 1.0);
+    for (i, &v) in dec.luma_hist.iter().enumerate() {
+        if i != 3 {
+            assert_eq!(v, 0.0, "bin {i}");
+        }
+    }
+}
+
+#[test]
+fn sha256_file_fifo_nonblocking_size_ceiling_and_unicode_filenames() {
+    // Verified reference digests (computed with GNU `sha256sum`) at exact padding boundaries.
+    assert_eq!(sha256_bytes(&[b'a'; 55]), "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318");
+    assert_eq!(sha256_bytes(&[b'a'; 64]), "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb");
+    assert_eq!(sha256_bytes(&[b'a'; 120]), "2f3d335432c70b580af0e8e1b3674a7c020d683aa5f73aaaedfdc55af904c21c");
+
+    let dir = TempDir::new("sha-edge");
+    // Exact 64 KiB - 1, 128 KiB, and 128 KiB + 1 streaming read buffer boundaries.
+    for size in [65_535_usize, 131_072, 131_073] {
+        let data: Vec<u8> = (0..size).map(|i| (i.wrapping_mul(17) & 0xff) as u8).collect();
+        let p = dir.path().join(format!("b-{size}.bin"));
+        fs::write(&p, &data).unwrap();
+        assert_eq!(sha256_file(&p).as_deref(), Some(sha256_bytes(&data).as_str()), "size={size}");
+    }
+
+    // Sparse file at 128 MiB + 1 hits `meta.len() > MAX_HASH_FILE_BYTES` immediately without I/O.
+    let sparse = dir.path().join("sparse-over-cap.bin");
+    let f = fs::File::create(&sparse).unwrap();
+    f.set_len(128 * 1024 * 1024 + 1).unwrap();
+    drop(f);
+    assert!(sha256_file(&sparse).is_none());
+
+    // FIFO must not block (`O_NONBLOCK`) and must return None (`!meta.is_file()`).
+    let fifo = dir.path().join("pipe.fifo");
+    if make_fifo(&fifo) {
+        assert!(sha256_file(&fifo).is_none());
+        assert!(read_cached_frame(&fifo).is_none());
+    }
+
+    // Filename carrying all 17 Bidi + 18 Unicode WS chars hashes identically.
+    let name: String = std::iter::once('w').chain(BIDI_CHARS).chain(UNICODE_WS_CHARS).collect();
+    let uni_file = dir.path().join(name);
+    fs::write(&uni_file, b"unicode-wall-bytes").unwrap();
+    assert_eq!(sha256_file(&uni_file).as_deref(), Some(sha256_bytes(b"unicode-wall-bytes").as_str()));
+}
+
+#[test]
+fn storage_permission_tightening_error_paths_unicode_names_and_seq_monotonicity() {
+    let dir = TempDir::new("storage-edge");
+    let cache_dir = dir.path().join("cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Pre-existing permissive 0o755 cache_dir is tightened to 0o700 on write.
+    let frame = sample_frame();
+    let target = cache_dir.join("tighten_v1.json");
+    write_cached_frame_atomic(&cache_dir, &target, &frame).unwrap();
+    assert_eq!(fs::metadata(&cache_dir).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // `target_file` containing all 17 Bidi + 18 Unicode WS chars round-trips cleanly.
+    let uni_name: String = "c".chars().chain(BIDI_CHARS).chain(UNICODE_WS_CHARS).chain(".json".chars()).collect();
+    let uni_target = cache_dir.join(uni_name);
+    write_cached_frame_atomic(&cache_dir, &uni_target, &frame).unwrap();
+    assert!(read_cached_frame(&uni_target).is_some());
+
+    // `cache_dir` pointing to a regular file returns Err (cannot mkdir / open as O_DIRECTORY).
+    let file_as_dir = dir.path().join("not-a-dir");
+    fs::write(&file_as_dir, b"file").unwrap();
+    assert!(write_cached_frame_atomic(&file_as_dir, &file_as_dir.join("x.json"), &frame).is_err());
+
+    // NOTE: `write_cached_frame_atomic` intentionally returns `Ok(())` silently when refusing
+    // symlinked `cache_dir`/`target_file`, so callers cannot distinguish skip from write success.
+    let a = next_tmp_seq();
+    let b = next_tmp_seq();
+    let c = next_tmp_seq();
+    assert!(a < b && b < c);
+
+    // When `sha256_file` returns None (missing input image), `extract_or_load_cached_color_field`
+    // still invokes `decode_rgba`, returns `Some(frame)`, and writes no cache entry.
+    let e2e_cache = dir.path().join("e2e-miss-hash");
+    let missing_img = dir.path().join("missing-wall.bin");
+    let got = extract_or_load_cached_color_field(Some(&e2e_cache), &missing_img, |_| {
+        Some(([0x39, 0xC5, 0xBB, 0xFF].repeat(8 * 8), 8, 8))
+    });
+    assert!(got.is_some());
+    assert!(!e2e_cache.exists());
+
+    // Symlinked cache_dir passed to `extract_or_load_cached_color_field` still succeeds non-fatally.
+    let real_img = dir.path().join("img.bin");
+    fs::write(&real_img, b"img-bytes").unwrap();
+    let real_target = dir.path().join("real-target");
+    fs::create_dir_all(&real_target).unwrap();
+    let sym_cache = dir.path().join("sym-cache");
+    symlink(&real_target, &sym_cache).unwrap();
+    assert!(
+        extract_or_load_cached_color_field(Some(&sym_cache), &real_img, |_| {
+            Some(([0xE0, 0x5A, 0x47, 0xFF].repeat(8 * 8), 8, 8))
+        })
+        .is_some()
+    );
+    assert!(fs::read_dir(&real_target).unwrap().next().is_none());
+
+    // Read-only sanity check of `default_color_cache_dir()` (zero `env::set_var`).
+    if let Some(p) = default_color_cache_dir() {
+        assert!(p.is_absolute());
+        assert!(p.ends_with("niridesk/color-cache"));
+    }
 }

@@ -9,6 +9,8 @@
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::text_sanitize::is_bidi_or_invisible_format;
+
 /// Golden-ratio odd fallback seed used when callers supply `0` (Xorshift64* requires non-zero state).
 const FALLBACK_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 const XORSHIFT_MULT: u64 = 0x2545_f491_4f6c_dd1d;
@@ -26,13 +28,30 @@ fn xorshift64_star(state: &mut u64) -> u64 {
     x.wrapping_mul(XORSHIFT_MULT)
 }
 
-/// Normalize a raw candidate slice into unique, non-empty strings preserving first-seen order.
+/// Validate and trim a candidate key, rejecting empty/whitespace-only keys as well as any key
+/// containing C0/DEL/C1 control characters or the canonical 17 Bidi/invisible format characters.
+fn normalize_candidate_key(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || is_bidi_or_invisible_format(c))
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Normalize a raw candidate slice into unique, trimmed, control-/Bidi-free non-empty strings
+/// preserving first-seen order.
 pub(super) fn dedup_candidates(candidates: &[String]) -> Vec<String> {
     let mut seen = HashSet::with_capacity(candidates.len());
     let mut unique = Vec::with_capacity(candidates.len());
     for raw in candidates {
-        if !raw.trim().is_empty() && seen.insert(raw.as_str()) {
-            unique.push(raw.clone());
+        if let Some(clean) = normalize_candidate_key(raw)
+            && seen.insert(clean)
+        {
+            unique.push(clean.to_string());
         }
     }
     unique
@@ -82,7 +101,10 @@ impl ShuffleDeck {
     /// the very first draw after a restart avoids repeating it.
     pub fn with_last_drawn(seed: u64, last_drawn: Option<String>) -> Self {
         let mut deck = Self::new(seed);
-        deck.last_drawn = last_drawn.filter(|s| !s.trim().is_empty());
+        deck.last_drawn = last_drawn
+            .as_deref()
+            .and_then(normalize_candidate_key)
+            .map(ToOwned::to_owned);
         deck
     }
 
@@ -131,7 +153,7 @@ impl ShuffleDeck {
 
         // Determine the single key we must not emit back-to-back on this draw.
         let blocked = avoid_immediate
-            .filter(|s| !s.trim().is_empty())
+            .and_then(normalize_candidate_key)
             .or(self.last_drawn.as_deref())
             .map(ToOwned::to_owned);
 
@@ -280,7 +302,7 @@ pub fn pick_next_anti_repeat(
         return Some(unique[0].clone());
     }
 
-    let cur = current.map(str::trim).filter(|s| !s.is_empty());
+    let cur = current.and_then(normalize_candidate_key);
     let mut rng = if seed == 0 { FALLBACK_SEED } else { seed };
     let unique_set: HashSet<&str> = unique.iter().map(String::as_str).collect();
 
@@ -292,8 +314,10 @@ pub fn pick_next_anti_repeat(
         if recent_set.len() >= window {
             break;
         }
-        if unique_set.contains(entry.as_str()) {
-            recent_set.insert(entry.as_str());
+        if let Some(key) = normalize_candidate_key(entry)
+            && unique_set.contains(key)
+        {
+            recent_set.insert(key);
         }
     }
 

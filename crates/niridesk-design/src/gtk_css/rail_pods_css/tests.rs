@@ -31,6 +31,13 @@ const C0_DEL_C1_CONTROLS: [char; 65] = [
     '\u{009F}',
 ];
 
+/// Canonical 18 non-control, non-ASCII Unicode whitespace characters.
+const UNICODE_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
 const fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut i = 0;
@@ -84,6 +91,7 @@ const fn count_byte(hay: &[u8], target: u8) -> usize {
 const _: () = {
     assert!(CANONICAL_BIDI_INVISIBLE.len() == 17);
     assert!(C0_DEL_C1_CONTROLS.len() == 65);
+    assert!(UNICODE_WS_18.len() == 18);
     assert!(PARTS.len() == 4);
     assert!(!rail_telemetry::RAIL_TELEMETRY_CSS.is_empty());
     assert!(!notif_tooltip::NOTIF_TOOLTIP_CSS.is_empty());
@@ -154,8 +162,44 @@ fn has_disallowed_control_or_bidi(css: &str) -> Option<char> {
         if ch == '\n' {
             return false;
         }
-        CANONICAL_BIDI_INVISIBLE.contains(&ch) || C0_DEL_C1_CONTROLS.contains(&ch)
+        CANONICAL_BIDI_INVISIBLE.contains(&ch)
+            || C0_DEL_C1_CONTROLS.contains(&ch)
+            || UNICODE_WS_18.contains(&ch)
     })
+}
+
+fn assert_comments_balanced(css: &str, label: &str) {
+    let bytes = css.as_bytes();
+    let mut in_comment = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if !in_comment && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            in_comment = true;
+            i += 2;
+        } else if in_comment && i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            in_comment = false;
+            i += 2;
+        } else if !in_comment && i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            panic!("{label}: stray closing */ comment delimiter at byte {i}");
+        } else {
+            i += 1;
+        }
+    }
+    assert!(!in_comment, "{label}: unclosed /* comment");
+}
+
+fn extract_css_var_refs(css: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = css;
+    while let Some(pos) = rest.find("var(--") {
+        let after = &rest[pos + 4..];
+        let end = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .unwrap_or(after.len());
+        out.push(&after[..end]);
+        rest = &after[end..];
+    }
+    out
 }
 
 #[test]
@@ -402,4 +446,151 @@ fn find_unresolved_placeholder_handles_escapes_unicode_and_boundaries() {
     assert_eq!(find_unresolved_placeholder("a {foo} b"), Some("{foo}"));
     assert_eq!(find_unresolved_placeholder("a {_tok} b"), Some("{_tok}"));
     assert_eq!(find_unresolved_placeholder("{{x}}"), Some("{x}"));
+}
+
+#[test]
+fn rail_pods_css_sanitizer_rejects_17_bidi_65_controls_and_18_ws() {
+    use std::collections::HashSet;
+
+    let bidi_set: HashSet<char> = CANONICAL_BIDI_INVISIBLE.into_iter().collect();
+    let ctrl_set: HashSet<char> = C0_DEL_C1_CONTROLS.into_iter().collect();
+    let ws_set: HashSet<char> = UNICODE_WS_18.into_iter().collect();
+    assert_eq!(bidi_set.len(), 17);
+    assert_eq!(ctrl_set.len(), 65);
+    assert_eq!(ws_set.len(), 18);
+    assert!(ctrl_set.iter().all(|c| c.is_control()));
+    assert!(ws_set.iter().all(|c| !c.is_control() && !c.is_ascii() && c.is_whitespace()));
+    assert!(bidi_set.iter().all(|&c| crate::tokens::is_bidi_format_char(c)));
+
+    for ch in CANONICAL_BIDI_INVISIBLE {
+        let sample = format!(".nd-rail-divider {{ /* {ch} */ }}");
+        assert_eq!(has_disallowed_control_or_bidi(&sample), Some(ch));
+    }
+    for ch in C0_DEL_C1_CONTROLS {
+        let sample = format!(".nd-rail-divider {{/*{ch}*/}}");
+        if ch == '\n' {
+            assert_eq!(has_disallowed_control_or_bidi(&sample), None);
+        } else {
+            assert_eq!(has_disallowed_control_or_bidi(&sample), Some(ch));
+        }
+    }
+    for ch in UNICODE_WS_18 {
+        let sample = format!(".nd-rail-divider{ch}{{}}");
+        assert_eq!(has_disallowed_control_or_bidi(&sample), Some(ch));
+    }
+}
+
+#[test]
+fn extract_template_placeholders_covers_escapes_errors_and_control_tokens() {
+    assert_eq!(extract_template_placeholders(""), Ok(vec![]));
+    assert_eq!(extract_template_placeholders("{{}} {{literal}} a }} b"), Ok(vec![]));
+    assert_eq!(
+        extract_template_placeholders("{{x}} {a} {_0} {telem_num_px}"),
+        Ok(vec!["a", "_0", "telem_num_px"])
+    );
+    assert!(extract_template_placeholders("{unclosed").unwrap_err().contains("unclosed"));
+    assert!(extract_template_placeholders("a } b").unwrap_err().contains("stray closing"));
+    for bad in [
+        "{}",
+        "{Foo}",
+        "{foo-bar}",
+        "{ foo }",
+        "{\u{202E}tok}",
+        "{\u{0007}tok}",
+        "{\u{00A0}tok}",
+    ] {
+        let err = extract_template_placeholders(bad).expect_err("expected invalid token error");
+        assert!(err.contains("invalid placeholder token"), "unexpected err for {bad:?}: {err}");
+    }
+}
+
+#[test]
+fn rail_pods_css_parts_comments_and_var_refs_are_consistent() {
+    use crate::gtk_css::niridesk_css_tokens;
+    use std::collections::HashSet;
+
+    assert_eq!(PARTS[0], rail_telemetry::RAIL_TELEMETRY_CSS);
+    assert_eq!(PARTS[1], notif_tooltip::NOTIF_TOOLTIP_CSS);
+    assert_eq!(PARTS[2], calendar::CALENDAR_CSS);
+    assert_eq!(PARTS[3], power_osd::POWER_OSD_CSS);
+    for (name, chunk) in [
+        ("rail_telemetry", rail_telemetry::RAIL_TELEMETRY_CSS),
+        ("notif_tooltip", notif_tooltip::NOTIF_TOOLTIP_CSS),
+        ("calendar", calendar::CALENDAR_CSS),
+        ("power_osd", power_osd::POWER_OSD_CSS),
+    ] {
+        assert_comments_balanced(chunk, name);
+    }
+
+    let theme = all_presets()[0].resolve(ColorMode::Dark, EyeCareMode::Standard, false);
+    let known: HashSet<&str> = niridesk_css_tokens(&theme)
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    let refs = extract_css_var_refs(RAIL_PODS_AND_TELEM_CSS);
+    assert!(!refs.is_empty());
+    for var_name in refs {
+        assert!(
+            known.contains(var_name),
+            "rail_pods_css references undefined token var({var_name})"
+        );
+    }
+}
+
+#[test]
+fn rail_pods_css_theme_flag_branches_and_untrusted_font_and_preset_inputs() {
+    use crate::presets::default_preset;
+
+    let mut dark = default_preset().resolve(ColorMode::Dark, EyeCareMode::Standard, false);
+    dark.tabular_numerals = false;
+    dark.geometry.accent_spine_px = 0;
+    dark.reduced_motion = true;
+    let css_off = generate_shell_gtk4_css(&dark);
+    assert!(css_off.contains("font-feature-settings: normal;"));
+    assert!(css_off.contains("transition: none;"));
+    assert!(css_off.contains("rgba(4, 7, 11, 0.62)"));
+
+    dark.tabular_numerals = true;
+    dark.geometry.accent_spine_px = 4;
+    dark.reduced_motion = false;
+    let css_on = generate_shell_gtk4_css(&dark);
+    assert!(css_on.contains("font-feature-settings: \"tnum\" 1;"));
+    assert!(css_on.contains("transition: background-color 140ms ease"));
+    let stack_start = css_on.find(".nd-notif-stack-wrap.selected > .nd-notif-card {").unwrap();
+    let stack_end = css_on[stack_start..].find('}').unwrap();
+    assert!(css_on[stack_start..=stack_start + stack_end].contains("border-left: 4px solid"));
+
+    let light = default_preset().resolve(ColorMode::Light, EyeCareMode::Standard, false);
+    let css_light = generate_shell_gtk4_css(&light);
+    assert!(css_light.contains("rgba(15, 23, 32, 0.34)"));
+    let b_dark = css_on.find(".nd-caps-banner {").unwrap();
+    let b_light = css_light.find(".nd-caps-banner {").unwrap();
+    let bd = &css_on[b_dark..=b_dark + css_on[b_dark..].find('}').unwrap()];
+    let bl = &css_light[b_light..=b_light + css_light[b_light..].find('}').unwrap()];
+    assert_ne!(bd, bl, "dark and light .nd-caps-banner should flatten to distinct colors");
+
+    // Probe untrusted theme fields with canonical 17 Bidi + 65 controls + 18 Unicode WS.
+    let mut hostile = default_preset().resolve(ColorMode::Dark, EyeCareMode::Standard, false);
+    for ch in CANONICAL_BIDI_INVISIBLE.into_iter().chain(C0_DEL_C1_CONTROLS) {
+        hostile.preset_id = format!("p{ch}*/bad");
+        hostile.mono_family = format!("Jet{ch}Brains");
+        hostile.cjk_fallback_family = format!("Noto{ch}CJK");
+        let rendered = generate_shell_gtk4_css(&hostile);
+        let first_line = rendered.lines().next().unwrap_or("");
+        assert_eq!(first_line.matches("*/").count(), 1);
+        assert!(!first_line.contains(ch), "header leaked U+{:04X}", ch as u32);
+        assert!(rendered.contains("font-family: \"monospace\", \"sans-serif\", monospace;"));
+    }
+    // NOTE: `sanitize_css_comment_token` (base_tokens.rs:22) does NOT strip U+2028/U+2029 or
+    // other non-control Unicode WS chars, and `is_safe_token_name` (tokens/schema.rs:31) only
+    // rejects U+2028/U+2029 while allowing the other 16 interior non-ASCII WS chars in font names.
+    for ch in UNICODE_WS_18 {
+        hostile.mono_family = format!("Jet{ch}Brains");
+        let rendered = generate_shell_gtk4_css(&hostile);
+        if ch == '\u{2028}' || ch == '\u{2029}' {
+            assert!(rendered.contains("font-family: \"monospace\""));
+        } else {
+            assert!(rendered.contains(&format!("font-family: \"Jet{ch}Brains\"")));
+        }
+    }
 }

@@ -11,7 +11,7 @@ use super::group_actions::{
 use super::grouping::build_process_groups;
 use super::models_and_classify::{
     CgroupGroupUnit, ProcessAppIdentity, ProcessGroupSort, SubprocessRole,
-    extract_cgroup_grouping_unit,
+    classify_subprocess_role, extract_cgroup_grouping_unit,
 };
 
 // Test-only fixture builder keeping in-memory `ProcessEntry` test cases compact.
@@ -406,4 +406,179 @@ fn cgroup_parser_rejects_traversal_bidi_controls_and_malformed_root_pid() {
             is_distinct_game_scope: false,
         })
     );
+}
+
+/// Canonical 17 Unicode Bidi override/isolate/mark and invisible format characters.
+const BIDI_17: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+/// Canonical 18 non-ASCII non-control Unicode `White_Space` characters (plus ASCII `' '`).
+const UNICODE_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+fn all_c0_c1_controls_65() -> Vec<char> {
+    ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+        .collect()
+}
+
+#[test]
+fn cgroup_parser_rejects_all_bidi_17_c0_del_c1_65_and_checks_unicode_ws_18() {
+    let controls = all_c0_c1_controls_65();
+    assert_eq!(controls.len(), 65);
+
+    for ch in BIDI_17 {
+        let p = format!("/app.slice/app-{ch}evil-123.scope");
+        assert_eq!(extract_cgroup_grouping_unit(&p), None, "bidi {ch:?}");
+    }
+    for ch in controls {
+        let p = format!("/app.slice/app-{ch}evil-123.scope");
+        assert_eq!(extract_cgroup_grouping_unit(&p), None, "control {ch:?}");
+    }
+
+    // NOTE: `extract_cgroup_grouping_unit` calls `cgroup_path.trim()` BEFORE checking
+    // `c.is_control()`, so leading/trailing control whitespace (`\t`, `\n`, `\r`, `\x0B`, `\x0C`,
+    // `\u{0085}`) is silently stripped and accepted instead of rejected.
+    for ctrl_ws in ['\t', '\n', '\r', '\x0B', '\x0C', '\u{0085}'] {
+        let p = format!("{ctrl_ws}/app.slice/app-ok-42.scope{ctrl_ws}");
+        assert!(extract_cgroup_grouping_unit(&p).is_some(), "trimmed {ctrl_ws:?}");
+    }
+
+    for ws in UNICODE_WS_18 {
+        let lxc = format!("/lxc.payload.foo{ws}bar");
+        assert_eq!(extract_cgroup_grouping_unit(&lxc), None, "lxc ws {ws:?}");
+        // NOTE: `.scope` names do not reject non-control non-ASCII Unicode whitespace.
+        let scope = format!("/app.slice/app-foo{ws}bar-123.scope");
+        assert!(extract_cgroup_grouping_unit(&scope).is_some(), "scope ws {ws:?}");
+    }
+
+    // Exact 4096-byte boundary accepted; 4097 bytes rejected.
+    let prefix = "/app.slice/";
+    let suffix = ".scope";
+    let pad = 4096 - prefix.len() - suffix.len();
+    let exact_4096 = format!("{prefix}{}{suffix}", "a".repeat(pad));
+    assert_eq!(exact_4096.len(), 4096);
+    assert!(extract_cgroup_grouping_unit(&exact_4096).is_some());
+    assert_eq!(extract_cgroup_grouping_unit(&format!("{exact_4096}x")), None);
+
+    // Container variants and LXC rejection cases.
+    assert_eq!(
+        extract_cgroup_grouping_unit("/lxc.monitor.waydroid"),
+        Some(CgroupGroupUnit::Container {
+            container_key: "lxc:waydroid".into(),
+        })
+    );
+    assert_eq!(
+        extract_cgroup_grouping_unit("/system.slice/docker-abc123.scope"),
+        Some(CgroupGroupUnit::Container {
+            container_key: "docker-abc123.scope".into(),
+        })
+    );
+    assert_eq!(
+        extract_cgroup_grouping_unit("/user.slice/libpod-deadbeef.scope"),
+        Some(CgroupGroupUnit::Container {
+            container_key: "libpod-deadbeef.scope".into(),
+        })
+    );
+    for bad in ["/lxc.payload.", "/lxc.payload.a\\b", "/lxc.payload..hidden", "/"] {
+        assert_eq!(extract_cgroup_grouping_unit(bad), None, "bad {bad:?}");
+    }
+    // NOTE: `extract_cgroup_grouping_unit` does not require a non-empty stem before `.scope`/`.service`.
+    assert!(extract_cgroup_grouping_unit("/app.slice/.scope").is_some());
+    assert!(extract_cgroup_grouping_unit("/app.slice/.service").is_some());
+}
+
+#[test]
+fn parse_scope_root_pid_and_distinct_game_scope_boundaries() {
+    let cases = [
+        ("/app.slice/run-p0-i1.scope", None, false),
+        ("/app.slice/run-p1-i1.scope", None, false),
+        ("/app.slice/app-foo-0.scope", None, false),
+        ("/app.slice/app-foo-1.scope", None, false),
+        ("/app.slice/app-foo-2.scope", Some(2), false),
+        ("/app.slice/app-foo-2147483647.scope", Some(i32::MAX), false),
+        ("/app.slice/app-foo-2147483648.scope", None, false),
+        ("/app.slice/run-p99999999999999999999-i1.scope", None, false),
+        ("/app.slice/app-flatpak-org.mozilla.firefox-12345.scope", Some(12345), false),
+        ("/app.slice/app-paradox\\x2dlauncher-777.scope", Some(777), true),
+    ];
+    for (path, expected_pid, expected_game) in cases {
+        let leaf = path.rsplit('/').next().unwrap();
+        assert_eq!(
+            extract_cgroup_grouping_unit(path),
+            Some(CgroupGroupUnit::AppScope {
+                unit: leaf.to_string(),
+                root_pid: expected_pid,
+                is_distinct_game_scope: expected_game,
+            }),
+            "case {path}"
+        );
+    }
+
+    for generic in [
+        "///",
+        "/user.slice/app.slice",
+        "/user.slice/session.slice",
+        "/user.slice/user-1000.slice/user@1000.service",
+        "/user.slice/session-1.scope",
+        "/user.slice/init.scope",
+        "/app.slice/plain-dir",
+    ] {
+        assert_eq!(extract_cgroup_grouping_unit(generic), None, "generic {generic}");
+    }
+}
+
+#[test]
+fn classify_subprocess_role_covers_all_variants_and_precedence() {
+    let cases = [
+        ("chrome", "chrome --type=GPU-process", Some(SubprocessRole::GpuProcess)),
+        ("chrome", "chrome --type=renderer", Some(SubprocessRole::Renderer)),
+        ("Isolated Web Co", "firefox", Some(SubprocessRole::Renderer)),
+        ("Web Content", "firefox", Some(SubprocessRole::Renderer)),
+        ("chrome", "chrome --type=utility", Some(SubprocessRole::Utility)),
+        ("chrome", "chrome --type=zygote", Some(SubprocessRole::Zygote)),
+        ("crashpad_handler", "handler", Some(SubprocessRole::CrashReporter)),
+        ("helper", "app --type=crashpad", Some(SubprocessRole::CrashReporter)),
+        ("steamwebhelper", "steamwebhelper", Some(SubprocessRole::WebHelper)),
+        ("Xwayland", "Xwayland :0", Some(SubprocessRole::WaylandBridge)),
+        ("xwayland-sat", "xwayland-satellite", Some(SubprocessRole::WaylandBridge)),
+        ("wineserver", "wineserver", Some(SubprocessRole::WineProton)),
+        ("wine64-preloader", "game.exe", Some(SubprocessRole::WineProton)),
+        ("proton", "proton run", Some(SubprocessRole::WineProton)),
+        ("pv-adverb", "pv-adverb", Some(SubprocessRole::WineProton)),
+        ("srt-bwrap", "srt-bwrap", Some(SubprocessRole::WineProton)),
+        ("reaper", "reaper", Some(SubprocessRole::WineProton)),
+        ("wireplumber", "wireplumber", Some(SubprocessRole::AudioService)),
+        ("pipewire-pulse", "pipewire-pulse", Some(SubprocessRole::AudioService)),
+        ("pactl", "pactl subscribe", Some(SubprocessRole::AudioService)),
+        ("bash", "bash script.sh", Some(SubprocessRole::ShellHelper)),
+        ("srt-logger", "srt-logger", Some(SubprocessRole::ShellHelper)),
+        // Precedence: gpu-process beats renderer and shell helper.
+        ("bash", "bash --type=gpu-process --type=renderer", Some(SubprocessRole::GpuProcess)),
+        ("firefox", "firefox", None),
+    ];
+    for (name, cmd, expected) in cases {
+        let p = mk_proc(100, 1, name, cmd, 0.0, 1, Some(1), "/", false);
+        assert_eq!(classify_subprocess_role(&p), expected, "{name} / {cmd}");
+    }
+}
+
+#[test]
+fn batch_group_ops_reject_empty_negative_and_duplicate_protected_pids() {
+    let self_pid = std::process::id() as i32;
+    for bad in [&[][..], &[i32::MIN, -1, 0, 1, self_pid, 0, 1, self_pid][..]] {
+        assert!(terminate_user_process_group(bad, false).is_err());
+        assert!(terminate_user_process_group(bad, true).is_err());
+        assert!(suspend_or_resume_process_group(bad, true).is_err());
+        assert!(suspend_or_resume_process_group(bad, false).is_err());
+        assert!(apply_cpu_affinity_to_group(bad, &[0]).is_err());
+    }
+    assert!(apply_cpu_affinity_to_group(&[], &[]).is_err());
 }

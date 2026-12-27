@@ -27,6 +27,13 @@ const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{FEFF}',
 ];
 
+/// All 18 non-control non-ASCII Unicode `White_Space` code points.
+const ALL_18_NON_CONTROL_UNICODE_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
 const ERROR_FORMATTERS: [(&str, ErrorFormatter); 3] = [
     ("import", format_import_error_message),
     ("open_dir", format_open_dir_error_message),
@@ -36,6 +43,7 @@ const ERROR_FORMATTERS: [(&str, ErrorFormatter); 3] = [
 const _: () = {
     assert!(IMPORT_ERROR_MAX_CHARS == 240);
     assert!(ALL_17_BIDI_CHARS.len() == 17);
+    assert!(ALL_18_NON_CONTROL_UNICODE_WS.len() == 18);
     assert!(ERROR_FORMATTERS.len() == 3);
 };
 
@@ -290,7 +298,101 @@ fn error_formatters_bound_long_inputs_and_handle_empty_or_invisible_only() {
 }
 
 #[test]
+fn sanitize_import_display_text_collapses_all_18_non_control_unicode_ws_and_interleaved_bidi() {
+    for ws in ALL_18_NON_CONTROL_UNICODE_WS {
+        assert!(!ws.is_control() && !ws.is_ascii() && ws.is_whitespace(), "unexpected ws {ws:?}");
+        assert_eq!(sanitize_import_display_text(&ws.to_string().repeat(2), 32), "");
+        assert_eq!(sanitize_import_display_text(&format!("{ws}w{ws}"), 32), "w");
+        let collapsed = sanitize_import_display_text(&format!("a{ws}{ws}b"), 32);
+        assert_eq!(collapsed, "a b", "expected single space collapse for U+{:04X}", ws as u32);
+        assert_eq!(collapsed, sanitize_single_line(&format!("a{ws}{ws}b"), 32));
+        assert_clean_single_line_invariants(&collapsed, 32);
+    }
+
+    // Whitespace split by invisible Bidi/control chars still collapses to a single ASCII space.
+    assert_eq!(sanitize_import_display_text("a\u{00A0}\u{202E}\x07\t\u{2006}\u{FEFF}b", 64), "a b");
+    assert_eq!(sanitize_import_display_text("\u{202E}\x00 \u{3000}x\u{2069}\x7f\n", 64), "x");
+}
+
+#[test]
+fn sanitize_import_display_text_boundary_codepoints_combining_marks_and_zwj() {
+    // Code points immediately adjacent to stripped control/Bidi ranges are preserved verbatim.
+    for keep in [
+        '~',
+        '\u{061B}',
+        '\u{061D}',
+        '\u{2010}',
+        '\u{2061}',
+        '\u{2065}',
+        '\u{206A}',
+        '\u{FEFE}',
+        '\u{FFFD}',
+        '\u{10FFFF}',
+    ] {
+        let s = format!("p{keep}q");
+        assert_eq!(sanitize_import_display_text(&s, 64), s, "unexpected strip of {keep:?}");
+    }
+    assert_eq!(sanitize_import_display_text("cafe\u{0301}", 64), "cafe\u{0301}");
+    assert_eq!(
+        sanitize_import_display_text("\u{1F469}\u{200D}\u{1F4BB}", 64),
+        "\u{1F469}\u{1F4BB}"
+    );
+
+    let mut huge = String::with_capacity(4096);
+    huge.push_str("  \u{202E}");
+    for i in 0..128 {
+        huge.push('壁');
+        huge.push(ALL_17_BIDI_CHARS[i % ALL_17_BIDI_CHARS.len()]);
+        if i % 4 == 0 {
+            huge.push(ALL_18_NON_CONTROL_UNICODE_WS[i % ALL_18_NON_CONTROL_UNICODE_WS.len()]);
+        }
+        huge.push('\x07');
+        huge.push('🦀');
+    }
+    let once = sanitize_import_display_text(&huge, IMPORT_ERROR_MAX_CHARS);
+    assert_eq!(sanitize_import_display_text(&once, IMPORT_ERROR_MAX_CHARS), once);
+    assert_clean_single_line_invariants(&once, IMPORT_ERROR_MAX_CHARS);
+    assert!(once.ends_with('…'));
+}
+
+#[test]
+fn error_formatters_strip_all_17_bidi_65_controls_and_18_unicode_ws() {
+    for loc in UiLocale::ALL {
+        let (tok_a, tok_b, tok_c, sep) = match loc {
+            UiLocale::ZhCn => ("甲", "乙", "丙", "："),
+            UiLocale::EnUs => ("a", "b", "c", ": "),
+        };
+        let mut dirty = String::from(tok_a);
+        dirty.extend(ALL_17_BIDI_CHARS);
+        dirty.extend(ALL_18_NON_CONTROL_UNICODE_WS);
+        dirty.push_str(tok_b);
+        for ch in ('\u{0000}'..='\u{001F}')
+            .chain(std::iter::once('\u{007F}'))
+            .chain('\u{0080}'..='\u{009F}')
+        {
+            dirty.push(ch);
+        }
+        dirty.push_str(tok_c);
+        let expected_tail = format!("{tok_a} {tok_b} {tok_c}");
+
+        for (name, fmt) in ERROR_FORMATTERS {
+            let msg = fmt(&dirty, loc);
+            assert_eq!(validate_single_language_copy(loc, &msg), Ok(()), "{name} ({loc:?})");
+            assert!(!msg.chars().any(char::is_control), "{name} control leaked");
+            assert!(!msg.chars().any(is_bidi_or_invisible_format), "{name} bidi leaked");
+            let tail = msg.split_once(sep).map(|(_, rest)| rest).unwrap_or_default();
+            // NOTE: `\u{000B}`, `\u{000C}`, and `\u{0085}` are dropped instead of collapsed to
+            // `' '` by `copy_and_sanitize.rs` (only `\r`, `\n`, `\t` are treated as control WS);
+            // here `tok_c` stays separated only because `\t`/`\r`/`\n` appear earlier in the run.
+            assert_eq!(tail, expected_tail, "{name} unexpected tail: {tail:?}");
+            assert_clean_single_line_invariants(tail, IMPORT_ERROR_MAX_CHARS);
+        }
+    }
+}
+
+#[test]
 fn import_outcome_messages_cover_all_8_combinations_distinctly() {
+    let mut all_8: Vec<&'static str> = Vec::with_capacity(8);
     for loc in UiLocale::ALL {
         let msgs = [
             format_import_outcome_message(true, true, loc),
@@ -308,6 +410,7 @@ fn import_outcome_messages_cover_all_8_combinations_distinctly() {
                     assert_ne!(msg, other, "outcomes {i} and {j} collided for {loc:?}");
                 }
             }
+            all_8.push(msg);
         }
         match loc {
             UiLocale::ZhCn => {
@@ -320,6 +423,12 @@ fn import_outcome_messages_cover_all_8_combinations_distinctly() {
                 assert!(msgs[3].contains("deduplicated"));
                 assert!(msgs[2].contains("unreachable"));
             }
+        }
+    }
+    assert_eq!(all_8.len(), 8);
+    for i in 0..all_8.len() {
+        for j in (i + 1)..all_8.len() {
+            assert_ne!(all_8[i], all_8[j], "cross-locale collision at {i}/{j}");
         }
     }
 }

@@ -5,22 +5,69 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
-use crate::system_ops::{command_in_path, current_unix_ms};
+use crate::system_ops::command_in_path;
+
+/// Canonical 17 Unicode Bidi / zero-width / BOM invisible format characters.
+const ALL_17_BIDI: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+    '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+    '\u{2068}', '\u{2069}', '\u{FEFF}',
+];
+
+/// All 18 non-control non-ASCII Unicode whitespace characters (`char::is_whitespace()` minus ASCII and U+0085).
+const UNICODE_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+    '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+];
+
+fn all_65_controls() -> Vec<char> {
+    let ctrls: Vec<char> = ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+        .collect();
+    assert_eq!(ctrls.len(), 65);
+    ctrls
+}
+
+/// RAII temporary directory keyed by PID + atomic counter, cleaned up on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!(
+            "niridesk-kdl-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 #[tokio::test]
 async fn input_and_desktop_kdl_configurators_roundtrip_and_pass_real_niri_validate() {
-    let tmp = env::temp_dir().join(format!(
-        "niridesk-sysops-kdl-{}-{}",
-        std::process::id(),
-        current_unix_ms()
-    ));
-    fs::create_dir_all(tmp.join("conf")).unwrap();
-    let root_cfg = tmp.join("config.kdl");
-    let input_path = tmp.join("conf/input.kdl");
-    let desktop_path = tmp.join("conf/desktop-settings.kdl");
+    let tmp = TempDir::new("sysops");
+    fs::create_dir_all(tmp.path().join("conf")).unwrap();
+    let root_cfg = tmp.path().join("config.kdl");
+    let input_path = tmp.path().join("conf/input.kdl");
+    let desktop_path = tmp.path().join("conf/desktop-settings.kdl");
     fs::write(
         &root_cfg,
         "include \"conf/input.kdl\"\ninclude \"conf/desktop-settings.kdl\"\n",
@@ -75,8 +122,6 @@ async fn input_and_desktop_kdl_configurators_roundtrip_and_pass_real_niri_valida
         reparsed_desk.startup_commands,
         vec![vec!["fcitx5".to_string(), "-d".to_string()]]
     );
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -170,13 +215,8 @@ async fn input_kdl_preserves_tap_button_map_hide_after_inactive_and_warp_mouse()
     assert_eq!(InputSettingsKdl::parse_kdl(&rendered_bare), bare);
 
     if command_in_path("niri") {
-        let tmp_dir = env::temp_dir().join(format!(
-            "niridesk-input-kdl-val-{}-{}",
-            std::process::id(),
-            current_unix_ms()
-        ));
-        fs::create_dir_all(&tmp_dir).unwrap();
-        let tmp_kdl = tmp_dir.join("input.kdl");
+        let tmp_dir = TempDir::new("input-val");
+        let tmp_kdl = tmp_dir.path().join("input.kdl");
         bare.save_validated(&tmp_kdl, &tmp_kdl)
             .await
             .expect("bare warp-mouse-to-focus + tap-button-map must pass niri validate");
@@ -184,7 +224,6 @@ async fn input_kdl_preserves_tap_button_map_hide_after_inactive_and_warp_mouse()
             .save_validated(&tmp_kdl, &tmp_kdl)
             .await
             .expect("mode=\"center-xy\" must pass niri validate");
-        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
 
@@ -213,13 +252,8 @@ fn fuzz_kdl_parsers_never_panics() {
 
 #[test]
 fn appearance_config_roundtrips_and_clamps_hue_nudge_and_chroma_scale() {
-    let tmp_dir = env::temp_dir().join(format!(
-        "niridesk-app-tuning-{}-{}",
-        std::process::id(),
-        current_unix_ms()
-    ));
-    fs::create_dir_all(&tmp_dir).unwrap();
-    let path = tmp_dir.join("appearance.json");
+    let tmp_dir = TempDir::new("app-tuning");
+    let path = tmp_dir.path().join("appearance.json");
 
     // Legacy JSON missing both fields deserializes cleanly as `None`.
     fs::write(&path, r#"{"preset":"niridesk_architectural"}"#).unwrap();
@@ -258,8 +292,6 @@ fn appearance_config_roundtrips_and_clamps_hue_nudge_and_chroma_scale() {
     let loaded_nan = AppearanceConfigFile::load_from(&path);
     assert_eq!(loaded_nan.hue_nudge_deg, None);
     assert_eq!(loaded_nan.chroma_scale, None);
-
-    let _ = fs::remove_dir_all(&tmp_dir);
 }
 
 #[tokio::test]
@@ -317,14 +349,9 @@ async fn gestures_and_overview_kdl_roundtrip_and_pass_niri_validate() {
     assert!(bad_desk.render_kdl().is_err());
 
     if command_in_path("niri") {
-        let tmp_dir = env::temp_dir().join(format!(
-            "niridesk-gestures-ov-{}-{}",
-            std::process::id(),
-            current_unix_ms()
-        ));
-        fs::create_dir_all(&tmp_dir).unwrap();
-        let in_path = tmp_dir.join("input.kdl");
-        let desk_path = tmp_dir.join("desktop-settings.kdl");
+        let tmp_dir = TempDir::new("gestures-ov");
+        let in_path = tmp_dir.path().join("input.kdl");
+        let desk_path = tmp_dir.path().join("desktop-settings.kdl");
         custom_in
             .save_validated(&in_path, &in_path)
             .await
@@ -333,7 +360,6 @@ async fn gestures_and_overview_kdl_roundtrip_and_pass_niri_validate() {
             .save_validated(&desk_path, &desk_path)
             .await
             .expect("overview desktop-settings.kdl must pass niri validate");
-        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
 
@@ -389,4 +415,161 @@ fn kdl_helpers_escape_controls_and_desktop_kdl_rejects_injection_and_non_finite(
     );
     assert!(parsed.startup_commands.is_empty());
     assert!(parsed.animation_slowdown.is_finite());
+}
+
+#[test]
+fn kdl_helpers_exhaustive_bidi_controls_and_unicode_ws() {
+    assert_eq!(UNICODE_WS_18.len(), 18);
+    let controls = all_65_controls();
+
+    for ch in ALL_17_BIDI.into_iter().chain(controls.iter().copied()) {
+        let wrapped = format!("a{ch}b");
+        assert!(kdl_helpers::has_control_or_bidi(&wrapped), "missed {ch:?}");
+        assert_eq!(kdl_helpers::strip_control_and_bidi(&wrapped, 16), "ab");
+        let esc = kdl_helpers::escape_kdl_str(&wrapped);
+        let line = format!("k \"{esc}\"");
+        assert_eq!(
+            kdl_helpers::extract_kdl_quoted_after(&line, "k").as_deref(),
+            Some(wrapped.as_str()),
+            "escape/decode round-trip failed for {ch:?}"
+        );
+    }
+    for ws in UNICODE_WS_18 {
+        let wrapped = format!("a{ws}b");
+        assert!(!kdl_helpers::has_control_or_bidi(&wrapped));
+        assert_eq!(kdl_helpers::strip_control_and_bidi(&wrapped, 16), wrapped);
+    }
+
+    // `strip_control_and_bidi` respects UTF-8 byte cap without splitting scalars.
+    assert_eq!(kdl_helpers::strip_control_and_bidi("你好", 0), "");
+    assert_eq!(kdl_helpers::strip_control_and_bidi("你好", 4), "你");
+    assert_eq!(kdl_helpers::strip_control_and_bidi("你好", 6), "你好");
+
+    // `is_valid_kdl_hex_color` boundaries.
+    for ok in ["#000000", "#abcdef", "#ABCDEF", "#12345678", "#00ff00FF"] {
+        assert!(kdl_helpers::is_valid_kdl_hex_color(ok), "expected valid {ok}");
+    }
+    for bad in ["", "123456", "#123", "#1234", "#12345", "#1234567", "#123456789", "#12345g"] {
+        assert!(!kdl_helpers::is_valid_kdl_hex_color(bad), "expected invalid {bad}");
+    }
+
+    // Quote-aware comment stripping, brace counting, token/number helpers.
+    assert_eq!(
+        kdl_helpers::strip_kdl_line_comment(r#"spawn "a//b" // trailing"#),
+        r#"spawn "a//b""#
+    );
+    assert_eq!(kdl_helpers::count_kdl_braces_outside_quotes(r#"x "{}" { y "}" }"#), (1, 1));
+    assert_eq!(kdl_helpers::find_kdl_token("layout {}", ""), None);
+    assert_eq!(kdl_helpers::find_kdl_token("layout-extra {}", "layout"), None);
+    // NOTE: `find_kdl_token` checks `is_ascii_whitespace()`, so non-ASCII WS is not a delimiter.
+    assert_eq!(kdl_helpers::find_kdl_token("layout\u{00A0}{}", "layout"), None);
+    // NOTE: `kdl_line_opens_block` scans `{` without skipping quoted strings.
+    assert!(kdl_helpers::kdl_line_opens_block("layout \"{\"", "layout"));
+    assert_eq!(kdl_helpers::extract_kdl_number_after::<i32>("left -12;", "left"), Some(-12));
+    assert_eq!(kdl_helpers::extract_kdl_number_after::<i32>("left=12", "left"), None);
+    // NOTE: `extract_all_kdl_quoted` emits trailing unclosed quote content.
+    assert_eq!(kdl_helpers::extract_all_kdl_quoted(r#""a" "unclosed"#), vec!["a", "unclosed"]);
+    // NOTE: `decode_kdl_escape` silently drops invalid `\u{...}` sequences and consumed chars.
+    assert_eq!(
+        kdl_helpers::extract_kdl_quoted_after(r#"k "a\u{xyz}z""#, "k").as_deref(),
+        Some("ayz}z")
+    );
+}
+
+#[test]
+fn desktop_kdl_validation_boundaries_and_load_parse_edges() {
+    let base = DesktopSettingsKdl::default();
+    assert!(DesktopSettingsKdl { gaps: 0, ..base.clone() }.validate_ranges().is_ok());
+    assert!(DesktopSettingsKdl { gaps: 64, ..base.clone() }.validate_ranges().is_ok());
+    assert!(DesktopSettingsKdl { gaps: 65, ..base.clone() }.validate_ranges().is_err());
+
+    assert!(DesktopSettingsKdl { struts_left: -256, struts_right: 512, ..base.clone() }.validate_ranges().is_ok());
+    assert!(DesktopSettingsKdl { struts_left: -257, ..base.clone() }.validate_ranges().is_err());
+    assert!(DesktopSettingsKdl { struts_top: 513, ..base.clone() }.validate_ranges().is_err());
+
+    assert!(DesktopSettingsKdl { focus_ring_width: 0, ..base.clone() }.validate_ranges().is_err());
+    assert!(DesktopSettingsKdl { focus_ring_width: 17, ..base.clone() }.validate_ranges().is_err());
+    assert!(DesktopSettingsKdl { border_width: 0, ..base.clone() }.validate_ranges().is_err());
+    assert!(DesktopSettingsKdl { border_width: 17, ..base.clone() }.validate_ranges().is_err());
+
+    assert!(DesktopSettingsKdl { default_column_width: 0.14, ..base.clone() }.validate_ranges().is_err());
+    assert!(DesktopSettingsKdl { default_column_width: 1.01, ..base.clone() }.validate_ranges().is_err());
+    assert!(DesktopSettingsKdl { animation_slowdown: 0.09, ..base.clone() }.validate_ranges().is_err());
+    assert!(DesktopSettingsKdl { animation_slowdown: 5.01, ..base.clone() }.validate_ranges().is_err());
+    assert!(DesktopSettingsKdl { center_focused_column: "bogus".into(), ..base.clone() }.validate_ranges().is_err());
+
+    assert!(DesktopSettingsKdl { preset_column_widths: vec![0.5; 33], ..base.clone() }.validate_ranges().is_err());
+    // NOTE: finite preset_column_widths outside 0.1..=1.0 pass validate_ranges() and are silently omitted by render_kdl().
+    let oob_preset = DesktopSettingsKdl { preset_column_widths: vec![0.05, 0.5, 1.5], ..base.clone() };
+    assert!(oob_preset.validate_ranges().is_ok());
+    let oob_rendered = oob_preset.render_kdl().unwrap();
+    assert!(!oob_rendered.contains("0.05000") && !oob_rendered.contains("1.50000"));
+    assert!(oob_rendered.contains("0.50000"));
+
+    // Startup command limits & exhaustive Bidi/control rejection.
+    assert!(DesktopSettingsKdl { startup_commands: vec![vec!["a".into()]; 65], ..base.clone() }.validate_ranges().is_err());
+    assert!(DesktopSettingsKdl { startup_commands: vec![vec!["a".into(); 65]], ..base.clone() }.validate_ranges().is_err());
+    assert!(DesktopSettingsKdl { startup_commands: vec![vec!["x".repeat(4097)]], ..base.clone() }.validate_ranges().is_err());
+    for ch in ALL_17_BIDI.into_iter().chain(all_65_controls()) {
+        assert!(
+            DesktopSettingsKdl { startup_commands: vec![vec!["app".into(), format!("a{ch}b")]], ..base.clone() }
+                .validate_ranges()
+                .is_err(),
+            "startup arg failed to reject {ch:?}"
+        );
+    }
+    let empty_cmd = DesktopSettingsKdl { startup_commands: vec![vec![]], ..base.clone() };
+    assert!(!empty_cmd.render_kdl().unwrap().contains("spawn-at-startup"));
+
+    // Missing file returns default; parse handles blocks & caps.
+    let tmp = TempDir::new("load-edges");
+    assert_eq!(DesktopSettingsKdl::load_from(&tmp.path().join("missing.kdl")).unwrap(), base);
+    let parsed = DesktopSettingsKdl::parse_kdl(
+        "layout {\n  focus-ring { off; }\n  border { on; width 5; }\n  preset-column-widths {\n",
+    );
+    assert!(parsed.focus_ring_explicit && !parsed.focus_ring_enabled);
+    assert!(parsed.border_enabled && parsed.border_width == 5);
+}
+
+#[test]
+fn gestures_and_overview_validation_boundaries() {
+    let g_base = GesturesSettingsKdl::default();
+    assert!(!g_base.any_hot_corner_enabled());
+    assert!(GesturesSettingsKdl { hot_corners_top_right: true, ..g_base.clone() }.any_hot_corner_enabled());
+    assert!(GesturesSettingsKdl { hot_corners_bottom_left: true, ..g_base.clone() }.any_hot_corner_enabled());
+    assert!(GesturesSettingsKdl { dnd_edge_view_scroll_trigger_width: 0, ..g_base.clone() }.validate_ranges().is_err());
+    assert!(GesturesSettingsKdl { dnd_edge_view_scroll_trigger_width: 501, ..g_base.clone() }.validate_ranges().is_err());
+    assert!(GesturesSettingsKdl { dnd_edge_workspace_switch_trigger_height: 0, ..g_base.clone() }.validate_ranges().is_err());
+    assert!(GesturesSettingsKdl { dnd_edge_workspace_switch_delay_ms: 5001, ..g_base.clone() }.validate_ranges().is_err());
+    assert!(GesturesSettingsKdl { dnd_edge_view_scroll_max_speed: 0, ..g_base.clone() }.validate_ranges().is_err());
+    assert!(GesturesSettingsKdl { dnd_edge_workspace_switch_max_speed: 10_001, ..g_base }.validate_ranges().is_err());
+
+    let ov_ws = OverviewSettingsKdl { backdrop_color: Some("   ".into()), ..OverviewSettingsKdl::default() };
+    assert!(ov_ws.is_empty());
+    assert!(ov_ws.validate_ranges().is_ok());
+
+    for bad_z in [0.24, 1.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(OverviewSettingsKdl { zoom: Some(bad_z), ..OverviewSettingsKdl::default() }.validate_ranges().is_err());
+    }
+    for ok_z in [0.25, 1.0] {
+        assert!(OverviewSettingsKdl { zoom: Some(ok_z), ..OverviewSettingsKdl::default() }.validate_ranges().is_ok());
+    }
+    // All 18 non-control non-ASCII WS, 65 C0/DEL/C1 controls, and 17 Bidi rejected in backdrop_color.
+    for ch in UNICODE_WS_18.into_iter().chain(all_65_controls()).chain(ALL_17_BIDI) {
+        let ov = OverviewSettingsKdl {
+            backdrop_color: Some(format!("{ch}#1e1e2e")),
+            ..OverviewSettingsKdl::default()
+        };
+        assert!(ov.validate_ranges().is_err(), "backdrop_color accepted {ch:?}");
+    }
+    // NOTE: OverviewSettingsKdl::validate_ranges checks is_control() and non-ASCII is_whitespace(),
+    // not is_bidi_or_invisible_format(); Bidi chars are still rejected indirectly by is_valid_kdl_hex_color().
+    assert!(
+        OverviewSettingsKdl {
+            backdrop_color: Some("\u{202E}".into()),
+            ..OverviewSettingsKdl::default()
+        }
+        .validate_ranges()
+        .is_err()
+    );
 }

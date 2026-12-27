@@ -306,9 +306,8 @@ fn format_scx_ops_short_handles_versions_prefixes_and_hostile_input() {
     assert_eq!(format_scx_ops_short("custom"), "custom");
     assert_eq!(format_scx_ops_short(""), "");
     assert_eq!(format_scx_ops_short("\u{202E}\u{200B}\x07\r\n"), "");
-    // NOTE: Leading underscore before a digit produces "scx_ 1.2.3" because parts[0] is empty
-    // and format_scx_ops_short unconditionally prefixes "scx_" when !parts[0].starts_with("scx").
-    assert_eq!(format_scx_ops_short("_1.2.3"), "scx_ 1.2.3");
+    // Empty `parts[0]` (leading underscore before a digit) stays raw instead of `"scx_ 1.2.3"`.
+    assert_eq!(format_scx_ops_short("_1.2.3"), "_1.2.3");
 
     let long_ops = format!("lavd_1.0_{}", "a".repeat(MAX_SYSFS_DISPLAY_CHARS + 10));
     assert_eq!(format_scx_ops_short(&long_ops), "scx_lavd 1.0");

@@ -8,12 +8,13 @@
 //! What this file does NOT own: DRM discovery or `ffmpeg` CLI generation (`discovery_and_args.rs`).
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Component, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,9 +27,14 @@ pub(super) const SANITIZED_PATH: &str =
 pub(in crate::recorder) const MAX_FFMPEG_STDERR_BYTES: usize = 64 * 1024;
 const MAX_FFMPEG_PROBE_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 
-/// Resolve a bare executable strictly within absolute, traversal-free, control-free `$PATH`
+/// Reject raw `.` / `..` path segments without `Path::components()` normalizing internal `CurDir`.
+fn has_dot_segment(bytes: &[u8]) -> bool {
+    bytes.split(|&b| b == b'/').any(|seg| seg == b"." || seg == b"..")
+}
+
+/// Resolve a bare executable strictly within absolute, dot-segment-free, control-free `path_var`
 /// segments so subprocess launches never consult CWD or rely on parent `PATH` after `env_clear()`.
-pub(super) fn resolve_bin_in_abs_path(bin: &str) -> Option<PathBuf> {
+pub(super) fn resolve_bin_in_path_env(bin: &str, path_var: &OsStr) -> Option<PathBuf> {
     if bin.is_empty()
         || bin == "."
         || bin.starts_with('-')
@@ -40,14 +46,13 @@ pub(super) fn resolve_bin_in_abs_path(bin: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    let path_var = env::var_os("PATH")?;
-    env::split_paths(&path_var).find_map(|dir| {
+    env::split_paths(path_var).find_map(|dir| {
         let bytes = dir.as_os_str().as_bytes();
         if bytes.is_empty()
             || bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
             || dir.to_str().is_some_and(|s| s.chars().any(char::is_control))
-            || !dir.is_absolute()
-            || dir.components().any(|c| matches!(c, Component::ParentDir))
+            || !bytes.starts_with(b"/")
+            || has_dot_segment(bytes)
         {
             return None;
         }
@@ -56,6 +61,12 @@ pub(super) fn resolve_bin_in_abs_path(bin: &str) -> Option<PathBuf> {
             .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
             .then_some(candidate)
     })
+}
+
+/// Resolve a bare executable strictly within absolute, dot-segment-free, control-free `$PATH`
+/// segments so subprocess launches never consult CWD or rely on parent `PATH` after `env_clear()`.
+pub(super) fn resolve_bin_in_abs_path(bin: &str) -> Option<PathBuf> {
+    resolve_bin_in_path_env(bin, &env::var_os("PATH")?)
 }
 
 /// Drain `reader` completely to EOF so a child process never blocks on a full OS pipe buffer,

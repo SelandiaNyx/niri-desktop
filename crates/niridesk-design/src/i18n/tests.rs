@@ -578,17 +578,29 @@ fn validator_bidi_control_and_unicode_whitespace_edge_cases() {
         let _ = validate_single_language_copy(UiLocale::EnUs, &format!("Status{ch}OK"));
     }
 
-    // NOTE (prod gap in validator.rs:309-336): `validate_single_language_copy` does NOT strip or
-    // reject Bidi/invisible format chars (17) or control chars (65), allowing `meta` phrases to
-    // bypass substring checks when split by NUL/ZWSP (e.g. "domain\0 01", "取\u{200B}代").
-    assert_eq!(
-        validate_single_language_copy(UiLocale::EnUs, "domain\u{200B} 01"),
-        Ok(())
-    );
-    assert_eq!(
-        validate_single_language_copy(UiLocale::ZhCn, "取\u{200B}代"),
-        Ok(())
-    );
+    // `validate_single_language_copy` strips canonical 17 Bidi/invisible format chars and control
+    // chars before meta-phrase checks, so split phrases (e.g. "domain\0 01", "取\u{200B}代") are
+    // rejected as `ForbiddenMetaPhrase`.
+    for ch in BIDI_17.into_iter().chain(CONTROL_65) {
+        let en_split = format!("domain{ch} 01");
+        assert!(
+            matches!(
+                validate_single_language_copy(UiLocale::EnUs, &en_split),
+                Err(CopyViolation::ForbiddenMetaPhrase { phrase: "domain 01", .. })
+            ),
+            "expected meta bypass blocked for U+{:04X}",
+            ch as u32
+        );
+        let zh_split = format!("取{ch}代");
+        assert!(
+            matches!(
+                validate_single_language_copy(UiLocale::ZhCn, &zh_split),
+                Err(CopyViolation::ForbiddenMetaPhrase { phrase: "取代", .. })
+            ),
+            "expected CJK meta bypass blocked for U+{:04X}",
+            ch as u32
+        );
+    }
     assert_eq!(
         validate_single_language_copy(UiLocale::EnUs, "ok\u{202E}ok"),
         Ok(())

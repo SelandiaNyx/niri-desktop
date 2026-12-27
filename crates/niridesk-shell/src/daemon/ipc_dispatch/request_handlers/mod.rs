@@ -15,8 +15,8 @@
 //! - **Safety & invariants**:
 //!   - Never holds a `RefCell` borrow across `handle_ui_event`, `set_surface_visibility`, or
 //!     `schedule_deferred_theme_housekeeping`.
-//!   - Rejects empty, oversized, control-character, Unicode Bidi formatting, and parent-directory
-//!     (`..`) path inputs at the IPC boundary and sanitizes echoed error snippets.
+//!   - Rejects empty, oversized, relative, backslash, control-character, Unicode Bidi formatting,
+//!     and parent-directory (`..`) path inputs at the IPC boundary and sanitizes echoed error snippets.
 
 mod clock_cast_workspace;
 mod media_perf_theme;
@@ -110,21 +110,43 @@ pub(super) fn validate_wallpaper_ipc_path(raw: &str) -> Result<String, &'static 
     {
         return Err("wallpaper path must not contain parent directory (..) segments");
     }
+    if trimmed.contains('\\') {
+        return Err("wallpaper path must not contain backslashes");
+    }
+    if !Path::new(trimmed).is_absolute() {
+        return Err("wallpaper path must be absolute");
+    }
     Ok(trimmed.to_string())
 }
 
-/// Strip control and Unicode Bidi characters and cap length with `'…'` when truncated.
+/// Collapse all ASCII/Unicode whitespace to single ASCII spaces before stripping controls and
+/// Unicode Bidi characters, trim edges, and cap length with `'…'` appended when truncated.
 pub(super) fn sanitize_error_snippet(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut count = 0_usize;
+    let mut pending_space = false;
     let mut truncated = false;
     for ch in raw.chars() {
+        // Check whitespace BEFORE is_control() so CR/LF/TAB/VT/FF/NEL and U+2028/U+2029 separate
+        // tokens instead of fusing words or leaking line/paragraph separators into error echoes.
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
         if ch.is_control() || is_bidi_or_invisible_format(ch) {
             continue;
         }
-        if count >= max_chars {
+        let need = usize::from(pending_space) + 1;
+        if count.saturating_add(need) > max_chars {
             truncated = true;
             break;
+        }
+        if pending_space {
+            out.push(' ');
+            count += 1;
+            pending_space = false;
         }
         out.push(ch);
         count += 1;

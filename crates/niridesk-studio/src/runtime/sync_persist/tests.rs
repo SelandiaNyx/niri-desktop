@@ -18,10 +18,11 @@ use niridesk_design::{
     ColorMode, CornerProfile, EyeCareMode, StageUiResidencePolicy, UiGtkRendererPreference,
     validate_single_language_copy,
 };
-use niridesk_ipc::{DockEdge, RailStyle, UiLocale};
+use niridesk_ipc::{DaemonRequest, DockEdge, RailStyle, UiLocale};
 use niridesk_sys::{AppearanceConfigFile, LanguageConfigFile, UserDesktopState};
 
 use super::atomic_json::write_json_atomic;
+use super::locale_timezone::{build_clock_timezone_request, normalize_clock_timezone};
 use super::theme_sync::ThemePersistSnapshot;
 use crate::runtime::init_and_ipc::StudioRuntime;
 use crate::runtime::theme_config::ActiveThemeConfig;
@@ -430,9 +431,34 @@ fn read_only_mode_skips_timezone_change_with_localized_message_and_noops_writes(
     rt.persist_and_broadcast_clock_timezone(true, None);
     rt.persist_and_broadcast_clock_timezone(false, Some("UTC".into()));
 
-    // NOTE: In `sync_persist/locale_timezone.rs::persist_and_broadcast_clock_timezone`,
-    // `lang_cfg.clock_timezone` is trimmed before saving to `language.json`, but the raw untrimmed
-    // `timezone` Option is forwarded verbatim to `DaemonRequest::SetClockTimezone`.
+    assert_eq!(normalize_clock_timezone(None), None);
+    assert_eq!(normalize_clock_timezone(Some("")), None);
+    assert_eq!(normalize_clock_timezone(Some("  \t\r\n\u{00A0}\u{3000} ")), None);
+    assert_eq!(
+        normalize_clock_timezone(Some("  Asia/Shanghai \t")),
+        Some("Asia/Shanghai".to_string())
+    );
+    assert!(matches!(
+        build_clock_timezone_request(false, Some("  UTC \n")),
+        DaemonRequest::SetClockTimezone {
+            sync_with_system: false,
+            timezone: Some(ref tz),
+        } if tz == "UTC"
+    ));
+    assert!(matches!(
+        build_clock_timezone_request(false, Some("   \u{3000} ")),
+        DaemonRequest::SetClockTimezone {
+            sync_with_system: false,
+            timezone: None,
+        }
+    ));
+    assert!(matches!(
+        build_clock_timezone_request(true, Some("  Asia/Tokyo ")),
+        DaemonRequest::SetClockTimezone {
+            sync_with_system: true,
+            timezone: None,
+        }
+    ));
     let hostile_bidi: String = CANONICAL_17_BIDI.into_iter().collect();
     let hostile_controls: String = all_65_control_chars().into_iter().collect();
     let hostile_ws: String = NON_CONTROL_NON_ASCII_WS_18.into_iter().collect();

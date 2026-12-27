@@ -20,12 +20,17 @@ pub(crate) const MAX_PROMPT_CHIP_CLIPBOARD_BYTES: usize = 8_192;
 /// Append a bounded zero-PII hardware diagnostic Markdown block after the user's question so
 /// conversation title snippets remain readable while full hardware context reaches the model.
 pub(crate) fn compose_prompt_with_hw_diagnostics(user_prompt: &str, report: &str) -> String {
-    let trimmed_prompt = user_prompt.trim();
+    let prompt_visible = has_visible_clipboard_content(user_prompt);
+    let trimmed_prompt = if prompt_visible {
+        user_prompt.trim()
+    } else {
+        ""
+    };
     let trimmed_report = truncate_utf8_bytes(report.trim(), MAX_HW_DIAGNOSTICS_BYTES);
-    if trimmed_report.is_empty() {
+    if !has_visible_clipboard_content(trimmed_report) {
         return trimmed_prompt.to_string();
     }
-    if trimmed_prompt.is_empty() {
+    if !prompt_visible {
         format!("{HW_DIAGNOSTICS_MARKER}\n{trimmed_report}")
     } else {
         format!("{trimmed_prompt}\n\n{HW_DIAGNOSTICS_MARKER}\n{trimmed_report}")
@@ -34,16 +39,16 @@ pub(crate) fn compose_prompt_with_hw_diagnostics(user_prompt: &str, report: &str
 
 /// Split a recorded user prompt bubble into `(visible_user_question, optional_hw_diagnostics)`.
 pub(crate) fn split_user_hw_diagnostics_context(content: &str) -> (&str, Option<&str>) {
-    if let Some(pos) = content.find(&format!("\n\n{HW_DIAGNOSTICS_MARKER}\n")) {
-        let before = content[..pos].trim_end();
-        let after = content[pos + 2 + HW_DIAGNOSTICS_MARKER.len() + 1..].trim();
-        return (before, (!after.is_empty()).then_some(after));
-    }
     if let Some(rest) = content.strip_prefix(HW_DIAGNOSTICS_MARKER)
         && let Some(after) = rest.strip_prefix('\n')
     {
         let trimmed = after.trim();
         return ("", (!trimmed.is_empty()).then_some(trimmed));
+    }
+    if let Some(pos) = content.find(&format!("\n\n{HW_DIAGNOSTICS_MARKER}\n")) {
+        let before = content[..pos].trim_end();
+        let after = content[pos + 2 + HW_DIAGNOSTICS_MARKER.len() + 1..].trim();
+        return (before, (!after.is_empty()).then_some(after));
     }
     (content, None)
 }

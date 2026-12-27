@@ -7,6 +7,7 @@
 
 use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::UiLocale;
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
 use super::display_sanitize::{
     TOAST_ERROR_MAX_CHARS, WIFI_SSID_MAX_CHARS, WIRELESS_NAME_MAX_CHARS, format_dnd_toggle_error,
@@ -149,6 +150,9 @@ fn sanitize_display_text_handles_unicode_whitespace_and_control_whitespace_contr
 
     // Documented contract: control whitespace other than \r/\n/\t (VT, FF, NEL) is intentionally
     // dropped rather than collapsed to ' '.
+    // NOTE: This diverges from canonical `niridesk_sys::text_sanitize::sanitize_single_line`
+    // (used by `rules_list::weak_editor` and `domains::sanitize`), which collapses VT/FF/NEL to
+    // `' '` to prevent token-fusing spoofing (e.g. `"admin\u{0085}user"` -> `"adminuser"` here).
     assert_eq!(sanitize_display_text("a\u{000B}b", 64), "ab");
     assert_eq!(sanitize_display_text("a\u{000C}b", 64), "ab");
     assert_eq!(sanitize_display_text("a\u{0085}b", 64), "ab");
@@ -179,6 +183,11 @@ fn sanitize_display_text_handles_unicode_whitespace_and_control_whitespace_contr
 #[test]
 fn sanitize_display_text_strips_every_bidi_and_invisible_format_char_individually() {
     for ch in ALL_BIDI_AND_INVISIBLE_CHARS {
+        assert!(
+            is_bidi_or_invisible_format(ch),
+            "canonical predicate missing U+{:04X}",
+            u32::from(ch)
+        );
         let alone = ch.to_string();
         assert_eq!(
             sanitize_display_text(&alone, 64),
@@ -206,6 +215,15 @@ fn sanitize_display_text_strips_every_bidi_and_invisible_format_char_individuall
     // Leading/trailing invisible chars adjacent to spaces must not leave stray spaces.
     assert_eq!(sanitize_display_text("\u{FEFF}\0\t  foo", 64), "foo");
     assert_eq!(sanitize_display_text("foo \u{202E}\0\t ", 64), "foo");
+
+    // Non-bidi lookalike punctuation/letters and ellipsis remain untouched.
+    assert_eq!(
+        sanitize_display_text("a\u{061B}b\u{2010}c…中", 64),
+        "a\u{061B}b\u{2010}c…中"
+    );
+    // NOTE: U+200D (ZWJ) is in the canonical 17 Bidi/invisible strip set, so ZWJ emoji sequences
+    // are split into their constituent code points.
+    assert_eq!(sanitize_display_text("👨\u{200D}💻", 64), "👨💻");
 }
 
 #[test]
@@ -270,15 +288,28 @@ fn sanitize_display_text_preserves_literal_escapes_and_is_idempotent() {
             let twice = sanitize_display_text(&once, limit);
             assert_eq!(twice, once, "non-idempotent for {input:?} limit={limit}");
             assert!(once.chars().count() <= limit);
+            assert!(!once.starts_with(' ') && !once.ends_with(' '));
+            assert!(!once.contains("  "), "double space in {once:?}");
             assert!(
-                !once
-                    .chars()
-                    .any(|c| c.is_control() || ALL_BIDI_AND_INVISIBLE_CHARS.contains(&c)),
-                "output leaked control/bidi for {input:?} limit={limit}: {once:?}"
+                !once.chars().any(|c| {
+                    c.is_control()
+                        || is_bidi_or_invisible_format(c)
+                        || ALL_NON_CONTROL_UNICODE_WS.contains(&c)
+                }),
+                "output leaked control/bidi/unicode-ws for {input:?} limit={limit}: {once:?}"
             );
         }
     }
     assert_eq!(sanitize_display_text(&combined_hostile, 64), "AB C");
+    // Noise prefix longer than `max_chars` must not consume visible scalar budget.
+    let long_noise = all_bidi.repeat(20) + &all_ctrl.repeat(4) + &all_ws.repeat(4);
+    assert_eq!(sanitize_display_text(&format!("{long_noise}ok"), 2), "ok");
+    // Leading/trailing noise around exact WIFI_SSID_MAX_CHARS must not trigger ellipsis.
+    let padded_exact = format!("{long_noise}{}{long_noise}", "S".repeat(WIFI_SSID_MAX_CHARS));
+    assert_eq!(
+        sanitize_display_text(&padded_exact, WIFI_SSID_MAX_CHARS),
+        "S".repeat(WIFI_SSID_MAX_CHARS)
+    );
 }
 
 #[test]
@@ -317,12 +348,18 @@ fn error_formatters_sanitize_untrusted_payload_and_preserve_single_language_pref
 
 #[test]
 fn error_formatters_enforce_exact_max_chars_boundary_and_single_language_purity() {
+    assert_eq!(LOCALE_ERROR_CASES.len(), UiLocale::ALL.len());
     let exact = "e".repeat(TOAST_ERROR_MAX_CHARS);
+    let under_one = "e".repeat(TOAST_ERROR_MAX_CHARS - 1);
     let over_one = "e".repeat(TOAST_ERROR_MAX_CHARS + 1);
     let space_at_cut = format!("{} tail", "e".repeat(TOAST_ERROR_MAX_CHARS - 2));
     let unicode_ws_only = "\u{00A0}\u{3000}\u{2028}\u{2029}\u{FEFF}";
 
     for (loc, nl_prefix, perf_prefix, dnd_prefix, empty_fallback) in LOCALE_ERROR_CASES {
+        assert_eq!(
+            format_night_light_save_error(&under_one, loc),
+            format!("{nl_prefix}{under_one}")
+        );
         assert_eq!(
             format_night_light_save_error(&exact, loc),
             format!("{nl_prefix}{exact}")
@@ -393,15 +430,38 @@ fn error_formatters_truncate_multibyte_cjk_and_emoji_within_toast_limit() {
     let cjk_over = "错".repeat(TOAST_ERROR_MAX_CHARS + 20);
     let emoji_over = "⚠".repeat(TOAST_ERROR_MAX_CHARS + 10);
 
-    for (loc, nl_prefix, perf_prefix, _dnd_prefix, _fallback) in LOCALE_ERROR_CASES {
+    for (loc, nl_prefix, perf_prefix, dnd_prefix, _fallback) in LOCALE_ERROR_CASES {
         let nl = format_night_light_save_error(&cjk_over, loc);
         let nl_body = nl.strip_prefix(nl_prefix).expect("nl prefix");
         assert_eq!(nl_body.chars().count(), TOAST_ERROR_MAX_CHARS);
         assert!(nl_body.ends_with('…'));
+        if loc.is_zh() {
+            assert_eq!(validate_single_language_copy(loc, &nl), Ok(()));
+        }
 
         let perf = format_perf_switch_error(&emoji_over, loc);
         let perf_body = perf.strip_prefix(perf_prefix).expect("perf prefix");
         assert_eq!(perf_body.chars().count(), TOAST_ERROR_MAX_CHARS);
         assert!(perf_body.ends_with('…'));
+
+        let dnd = format_dnd_toggle_error(&cjk_over, loc);
+        let dnd_body = dnd.strip_prefix(dnd_prefix).expect("dnd prefix");
+        assert_eq!(dnd_body.chars().count(), TOAST_ERROR_MAX_CHARS);
+        assert!(dnd_body.ends_with('…'));
+
+        // Mixed 17 Bidi + 65 C0/DEL/C1 + 18 Unicode WS inside a valid body leaves zero leaks.
+        let mixed = format!(
+            "{}ok\u{202E}\x07\u{2003}end{}",
+            ALL_BIDI_AND_INVISIBLE_CHARS.iter().collect::<String>(),
+            ALL_NON_CONTROL_UNICODE_WS.iter().collect::<String>(),
+        );
+        for (msg, prefix) in [
+            (format_night_light_save_error(&mixed, loc), nl_prefix),
+            (format_perf_switch_error(&mixed, loc), perf_prefix),
+            (format_dnd_toggle_error(&mixed, loc), dnd_prefix),
+        ] {
+            let body = msg.strip_prefix(prefix).expect("prefix");
+            assert_eq!(body, "ok end");
+        }
     }
 }

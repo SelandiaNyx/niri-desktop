@@ -390,3 +390,205 @@ fn iterative_tree_builder_handles_deep_ppid_chain_and_clamps_depth() {
     assert_eq!(groups[0].members[0].depth, 0);
     assert_eq!(groups[0].members.last().unwrap().depth, 4);
 }
+
+/// Canonical 17 Unicode Bidi override/isolate/mark and invisible format characters.
+const BIDI_17: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+/// Canonical 18 non-ASCII non-control Unicode `White_Space` characters (plus ASCII `' '`).
+const UNICODE_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+fn all_c0_c1_controls_65() -> Vec<char> {
+    ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+        .collect()
+}
+
+#[test]
+fn display_name_sanitizes_all_bidi_17_c0_del_c1_65_and_preserves_unicode_ws_18() {
+    let controls = all_c0_c1_controls_65();
+    assert_eq!(controls.len(), 65);
+
+    for ch in BIDI_17 {
+        let name = format!("pre{ch}post");
+        let procs = vec![mk_proc(9000, 1, 1000, true, &name, 1.0, 10, Some(10), "/")];
+        let groups = build_process_groups(&procs, ProcessGroupSort::Cpu, 999_999, |_| None);
+        assert_eq!(groups[0].display_name, "prepost", "bidi {ch:?} must be stripped");
+    }
+
+    for ch in controls {
+        let name = format!("a{ch}b");
+        let procs = vec![mk_proc(9001, 1, 1000, true, &name, 1.0, 10, Some(10), "/")];
+        let groups = build_process_groups(&procs, ProcessGroupSort::Cpu, 999_999, |_| None);
+        let expected = if matches!(ch, '\t' | '\n' | '\r') { "a b" } else { "ab" };
+        assert_eq!(groups[0].display_name, expected, "control {ch:?}");
+    }
+
+    // Outer ASCII spaces and layout controls are trimmed and collapsed in `display_name`.
+    let procs = vec![mk_proc(9002, 1, 1000, true, "  \tfoo\n\rbar\t  ", 1.0, 10, Some(10), "/")];
+    let groups = build_process_groups(&procs, ProcessGroupSort::Cpu, 999_999, |_| None);
+    assert_eq!(groups[0].display_name, "foo bar");
+    // NOTE: `assemble.rs` synthesizes `comm:{uid}:{name}` keys without `sanitize_display_text`,
+    // so raw control/Bidi chars can remain in `ProcessGroup::key` for ungrouped fallback entries.
+    assert_eq!(groups[0].key, "pid:9002");
+
+    // Non-control non-ASCII Unicode whitespace is preserved verbatim by `sanitize_display_text`.
+    for ws in UNICODE_WS_18 {
+        let name = format!("x{ws}y");
+        let procs = vec![mk_proc(9003, 1, 1000, true, &name, 1.0, 10, Some(10), "/")];
+        let groups = build_process_groups(&procs, ProcessGroupSort::Cpu, 999_999, |_| None);
+        assert_eq!(groups[0].display_name, name, "unicode ws {ws:?} preserved");
+    }
+}
+
+#[test]
+fn pass5_singleton_comm_fallback_merges_daemons_and_excludes_wrappers_and_barriers() {
+    let procs = vec![
+        mk_proc(1100, 1, 1000, true, "myworker", 1.0, 10, Some(10), "/"),
+        mk_proc(1101, 1, 1000, true, "MYWORKER", 2.0, 20, Some(20), "/"),
+        mk_proc(1102, 1, 1001, false, "myworker", 3.0, 30, Some(30), "/"),
+        mk_proc(1200, 1, 1000, true, "bash", 0.1, 5, Some(5), "/"),
+        mk_proc(1201, 1, 1000, true, "bash", 0.2, 5, Some(5), "/"),
+        mk_proc(1300, 1, 1000, true, "python3", 0.1, 5, Some(5), "/"),
+        mk_proc(1301, 1, 1000, true, "python3", 0.2, 5, Some(5), "/"),
+        mk_proc(1400, 1, 1000, true, "dbus-broker", 0.1, 5, Some(5), "/"),
+        mk_proc(1401, 1, 1000, true, "dbus-broker", 0.2, 5, Some(5), "/"),
+    ];
+    let groups = build_process_groups(&procs, ProcessGroupSort::Name, 999_999, |_| None);
+    let worker_groups: Vec<_> = groups
+        .iter()
+        .filter(|g| g.display_name.eq_ignore_ascii_case("myworker"))
+        .collect();
+    assert_eq!(worker_groups.len(), 2, "same-UID merged, foreign-UID isolated");
+    let owned = worker_groups.iter().find(|g| g.owned_by_current_user).expect("owned");
+    assert_eq!(owned.key, "comm:1000:myworker");
+    assert_eq!(owned.controllable_pids, vec![1100, 1101]);
+    assert_eq!(groups.iter().filter(|g| g.display_name == "bash").count(), 2);
+    assert_eq!(groups.iter().filter(|g| g.display_name == "python3").count(), 2);
+    assert_eq!(groups.iter().filter(|g| g.display_name == "dbus-broker").count(), 2);
+}
+
+#[test]
+fn sort_tie_breakers_is_last_sibling_and_empty_input_invariants() {
+    assert!(build_process_groups(&[], ProcessGroupSort::Cpu, 1, |_| None).is_empty());
+
+    let procs = vec![
+        // Zero-RSS + no-PSS member must not break `all_pss_exact` for a sibling with positive PSS.
+        mk_proc(2000, 1, 1000, true, "zeta", 2.0, 100, Some(100), "/app.slice/app-zeta-2000.scope"),
+        mk_proc(2001, 2000, 1000, true, "zeta-a", 1.0, 0, None, "/app.slice/app-zeta-2000.scope"),
+        mk_proc(2002, 2000, 1000, true, "zeta-b", 1.0, 0, None, "/app.slice/app-zeta-2000.scope"),
+        // All-zero group: uses_pss=false, all_pss_exact=false.
+        mk_proc(2100, 1, 1000, true, "empty", 0.0, 0, None, "/app.slice/app-empty-2100.scope"),
+        // Tie-breaker partner with identical CPU and mem as `zeta` (total_cpu=4.0, mem=100).
+        mk_proc(1900, 1, 1000, true, "alpha", 4.0, 100, Some(100), "/app.slice/app-alpha-1900.scope"),
+        // Self-loop ppid == pid treated as root.
+        mk_proc(2200, 2200, 1000, true, "selfloop", 0.0, 50, Some(50), "/"),
+        // Protected-only group has empty controllable_pids.
+        mk_proc(1, 0, 0, false, "init", 0.0, 10, Some(10), "/"),
+    ];
+
+    let by_cpu = build_process_groups(&procs, ProcessGroupSort::Cpu, 2200, |_| None);
+    assert_eq!(by_cpu[0].leader_pid, 1900, "lower leader_pid breaks CPU+mem tie");
+    assert_eq!(by_cpu[1].leader_pid, 2000);
+    assert!(by_cpu[1].uses_pss && by_cpu[1].all_pss_exact);
+    assert!(!by_cpu[1].members[0].is_last_sibling || by_cpu[1].members[0].depth == 0);
+    assert!(!by_cpu[1].members[1].is_last_sibling);
+    assert!(by_cpu[1].members[2].is_last_sibling);
+
+    let by_name = build_process_groups(&procs, ProcessGroupSort::Name, 2200, |_| None);
+    assert_eq!(by_name[0].display_name, "alpha");
+    assert_eq!(by_name.last().unwrap().display_name, "zeta");
+
+    let empty = by_name.iter().find(|g| g.leader_pid == 2100).unwrap();
+    assert!(!empty.uses_pss && !empty.all_pss_exact);
+    let selfloop = by_name.iter().find(|g| g.leader_pid == 2200).unwrap();
+    assert!(selfloop.controllable_pids.is_empty());
+    assert_eq!(selfloop.members[0].depth, 0);
+}
+
+#[test]
+fn waydroid_leader_priority_paradox_scope_key_and_pass4_exclusions() {
+    let procs = vec![
+        mk_proc(3000, 1, 1000, true, "subapp", 1.0, 500, Some(500), "/lxc.payload.waydroid"),
+        mk_proc(3001, 1, 1000, true, "waydroid", 0.5, 50, Some(50), "/lxc.payload.waydroid"),
+        // Non-container `waydroid.*` entry must not unify with another `waydroid.*` in Pass 4.
+        mk_proc(3010, 1, 1000, true, "android-a", 0.2, 10, Some(10), "/app.slice/app-a-3010.scope"),
+        mk_proc(3011, 1, 1000, true, "android-b", 0.2, 10, Some(10), "/app.slice/app-b-3011.scope"),
+        // Paradox distinct game scope uses `scope:<label>` key even with desktop app identity.
+        mk_proc(
+            3100,
+            1,
+            1000,
+            true,
+            "pdx",
+            1.0,
+            200,
+            Some(200),
+            "/app.slice/app-paradox\\x2dlauncher-3100.scope",
+        ),
+        // Non-desktop identity uses `cg:<label>` and does not merge across scopes in Pass 4.
+        mk_proc(3200, 1, 1000, true, "tool-a", 0.3, 30, Some(30), "/app.slice/run-p3200-i1.scope"),
+        mk_proc(3201, 3200, 1000, true, "tool-b", 0.3, 30, Some(30), "/app.slice/app-tool-3200.scope"),
+        mk_proc(3300, 1, 1000, true, "tool-c", 0.3, 30, Some(30), "/app.slice/app-tool-3300.scope"),
+    ];
+
+    let groups = build_process_groups(&procs, ProcessGroupSort::Cpu, 999_999, |p| match p.pid {
+        3000 => Some(ProcessAppIdentity {
+            app_key: "waydroid.com.game".into(),
+            display_name: "Android Game".into(),
+            icon: None,
+            is_desktop_app: true,
+        }),
+        3001 => Some(ProcessAppIdentity {
+            app_key: "waydroid".into(),
+            display_name: "Waydroid Host".into(),
+            icon: None,
+            is_desktop_app: true,
+        }),
+        3010 | 3011 => Some(ProcessAppIdentity {
+            app_key: "waydroid.com.other".into(),
+            display_name: "Other Android".into(),
+            icon: None,
+            is_desktop_app: true,
+        }),
+        3100 => Some(ProcessAppIdentity {
+            app_key: "steam".into(),
+            display_name: "Paradox".into(),
+            icon: None,
+            is_desktop_app: true,
+        }),
+        3200 | 3201 | 3300 => Some(ProcessAppIdentity {
+            app_key: "generic".into(),
+            display_name: "Generic Tool".into(),
+            icon: None,
+            is_desktop_app: false,
+        }),
+        _ => None,
+    });
+
+    let wd = groups.iter().find(|g| g.key == "container:waydroid").expect("waydroid");
+    assert_eq!(wd.display_name, "Waydroid Host");
+    assert_eq!(wd.icon.as_deref(), Some("waydroid"));
+    assert_eq!(groups.iter().filter(|g| g.display_name == "Other Android").count(), 2);
+
+    let pdx = groups.iter().find(|g| g.leader_pid == 3100).expect("paradox");
+    assert_eq!(pdx.key, "scope:app-paradox\\x2dlauncher-3100.scope");
+
+    // `run-p3200-i1.scope` and `app-tool-3200.scope` merge in Pass 2; label prefers `app-*`.
+    let tool = groups.iter().find(|g| g.leader_pid == 3200).expect("tool");
+    assert_eq!(tool.cgroup_label.as_deref(), Some("app-tool-3200.scope"));
+    assert_eq!(tool.key, "cg:app-tool-3200.scope");
+    assert_eq!(groups.iter().filter(|g| g.display_name == "Generic Tool").count(), 2);
+}
+
+// NOTE: `passes.rs::merge_cross_scope_root_pid` matches `AppScope { root_pid: Some(rpid), .. }`
+// without checking `is_distinct_game_scope`, so a game scope sharing `root_pid` with another
+// `run-p*` scope under the same UID would merge in Pass 2 despite the comment.

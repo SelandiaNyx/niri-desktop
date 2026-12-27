@@ -141,7 +141,7 @@ fn scx_ops_short_and_labels_handle_edge_tokens_and_all_choices() {
     );
     assert_eq!(format_scx_ops_short("custom_ops_name"), "custom_ops_name");
     assert_eq!(format_scx_ops_short("single"), "single");
-    assert_eq!(format_scx_ops_short("_1.2.3"), "scx_ 1.2.3");
+    assert_eq!(format_scx_ops_short("_1.2.3"), "_1.2.3");
 
     let expected_short = ["EEVDF", "scx_lavd", "scx_bpfland", "scx_rusty", "scx_flash"];
     for (choice, short) in ScxSchedulerChoice::ALL.into_iter().zip(expected_short) {
@@ -425,9 +425,8 @@ fn cpu_freq_badge_and_scx_ops_short_cover_anomalous_and_truncated_inputs() {
     assert_eq!(format_scx_ops_short("lavd_١.٢.٣"), "lavd_١.٢.٣");
     // `"scx"` requires an underscore/end boundary so `"scxlavd"` gets prefixed.
     assert_eq!(format_scx_ops_short("scxlavd_2.0.1_x86_64"), "scx_scxlavd 2.0.1");
-    // NOTE: `format_scx_ops_short` still formats an empty `parts[0]` (`"_1.2.3_x86_64"`) as
-    // `"scx_ 1.2.3"` with an empty scheduler suffix.
-    assert_eq!(format_scx_ops_short("_1.2.3_x86_64"), "scx_ 1.2.3");
+    // Empty `parts[0]` (`"_1.2.3_x86_64"`) returns cleanly instead of `"scx_ 1.2.3"`.
+    assert_eq!(format_scx_ops_short("_1.2.3_x86_64"), "_1.2.3_x86_64");
     assert_eq!(format_scx_ops_short("scx_1.2.3"), "scx 1.2.3");
 
     // Truncation happens before splitting on `_`, so an oversized `ops` token keeps `…`.

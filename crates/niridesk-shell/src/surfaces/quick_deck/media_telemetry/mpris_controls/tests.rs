@@ -302,9 +302,39 @@ fn validate_local_art_path_rejects_remote_malformed_traversal_bidi_and_dirs() {
         assert_eq!(validate_local_art_path(&local_url), Some(file), "accept {local_url}");
     }
 
-    // NOTE(prod-audit): `validate_decoded_art_path` rejects NUL (`\0`) and `..` traversal,
-    // symlinks, directories, non-image extensions, and files > 8 MiB, but does not explicitly
-    // filter percent-encoded Bidi/C0/C1 control chars if such a filename existed on disk.
+    // `validate_decoded_art_path` rejects all C0/DEL/C1 control chars (including NUL) and all 17
+    // canonical Bidi/invisible format chars, both literal and percent-encoded, even on disk.
+    for ch in ALL_17_BIDI_CHARS.into_iter().chain(c0_del_c1_controls()) {
+        let mut buf = [0u8; 4];
+        let encoded = ch
+            .encode_utf8(&mut buf)
+            .as_bytes()
+            .iter()
+            .map(|b| format!("%{b:02X}"))
+            .collect::<String>();
+        let pct_url = format!(
+            "file://{}/art_{encoded}.png",
+            tmp.path.to_string_lossy()
+        );
+        assert!(
+            validate_local_art_path(&pct_url).is_none(),
+            "should reject percent-encoded {ch:?}: {pct_url}"
+        );
+        if ch != '\0' && ch != '/' {
+            let real_hostile = tmp.path.join(format!("art_{ch}.png"));
+            if std::fs::write(&real_hostile, b"stub").is_ok() {
+                let raw_url = format!("file://{}", real_hostile.to_string_lossy());
+                assert!(
+                    validate_local_art_path(&raw_url).is_none(),
+                    "should reject on-disk hostile filename {ch:?}"
+                );
+                assert!(
+                    validate_local_art_path(&pct_url).is_none(),
+                    "should reject percent-encoded on-disk hostile filename {ch:?}"
+                );
+            }
+        }
+    }
     let bad_urls = [
         "",
         "   \r\n\t\u{00A0}\u{202F}\u{205F}\u{3000}  ",

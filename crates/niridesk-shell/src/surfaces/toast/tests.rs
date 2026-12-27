@@ -239,6 +239,58 @@ fn sanitize_toast_text_truncation_overflow_safety_idempotence_and_card_budgets()
     };
     assert!(edge_item.sticky_critical);
     assert_eq!(edge_item.external_id, u32::MAX);
+
+    // NOTE: `ToastOverlaySurface::ensure_timer_running` (`mod.rs:393-397`) emits
+    // `UiEvent::DismissNotification { db_id: -1, external_id: Some(ext_id), .. }` on expiry
+    // instead of forwarding `toast.db_id`.
+    // NOTE: `ToastOverlaySurface::sync_visible_toasts` (`mod.rs:211-228`) never calls
+    // `ensure_timer_running()`, so items queued only via `load_items_offscreen` do not auto-expire
+    // until a subsequent `push_toast`.
+    // NOTE: `build_toast_card` (`card_builder.rs:214-221`) does not skip empty/whitespace-only or
+    // Bidi-only action labels, rendering blank clickable buttons with empty tooltips/a11y labels.
+    assert_eq!(sanitize_toast_text("\u{202E}\u{200B}\x07", 32, true), "");
+}
+
+#[test]
+fn sanitize_toast_text_multibyte_boundaries_and_locale_purity() {
+    // Exact scalar-count truncation across 1-, 2-, 3-, and 4-byte UTF-8 characters.
+    let mixed = "aé中🦀z";
+    for (cap, expected) in [(0, ""), (1, "a"), (2, "aé"), (3, "aé中"), (4, "aé中🦀"), (5, mixed)] {
+        assert_eq!(sanitize_toast_text(mixed, cap, true), expected);
+        assert_eq!(sanitize_toast_text(mixed, cap, false), expected);
+    }
+
+    // Mixed adversarial payload: Bidi, C0/C1 controls, CRLF, tab, and non-control Unicode WS.
+    let adv = "\u{202E}\x00\u{0085}Hi\u{00A0}\t\r\n\x1b[32m世界\u{3000}\u{2069}\x7f";
+    let sl = sanitize_toast_text(adv, 64, true);
+    let ml = sanitize_toast_text(adv, 64, false);
+    // `\t\r\n` each map to a separate ASCII space in single-line mode (no collapsing).
+    assert_eq!(sl, "Hi\u{00A0}   [32m世界\u{3000}");
+    assert_eq!(ml, "Hi\u{00A0}\n[32m世界\u{3000}");
+    assert_toast_output_clean(&sl, 64, true, "mixed_adv_sl");
+    assert_toast_output_clean(&ml, 64, false, "mixed_adv_ml");
+
+    // Single-language purity check for all `tr()` strings used by toast surface & card builder.
+    let pairs = [
+        ("NiriDesk 通知横幅", "NiriDesk Toast Stack"),
+        ("系统通知", "Notification"),
+        ("关闭通知", "Dismiss notification"),
+    ];
+    let is_cjk = |c: char| matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}');
+    for (zh, en) in pairs {
+        let zh_out = niridesk_design::tr(UiLocale::ZhCn, zh, en);
+        let en_out = niridesk_design::tr(UiLocale::EnUs, zh, en);
+        assert!(!zh_out.is_empty() && !en_out.is_empty());
+        assert!(zh_out.chars().any(is_cjk), "expected CJK in zh_CN: {zh_out:?}");
+        assert!(en_out.chars().all(|c| !is_cjk(c)), "CJK leaked in en_US: {en_out:?}");
+        let zh_no_brand = zh_out.replace("NiriDesk", "");
+        assert!(
+            zh_no_brand.chars().all(|c| !c.is_ascii_alphabetic()),
+            "stray Latin letters in zh_CN: {zh_out:?}"
+        );
+        assert_toast_output_clean(zh_out, 64, true, "tr_zh");
+        assert_toast_output_clean(en_out, 64, true, "tr_en");
+    }
 }
 
 #[test]

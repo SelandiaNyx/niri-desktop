@@ -344,16 +344,23 @@ fn desktop_file_parser_and_override_edge_cases() {
         ]
     );
 
-    // NOTE: In `desktop_sessions/discovery.rs`, `Hidden=`/`NoDisplay=` use last-value-wins while
-    // `Name=`/`Exec=`/`DesktopNames=`/`TryExec=` use first-value-wins. Verify current behavior:
-    let toggled = parse_desktop_file_str(
+    // `Hidden=`/`NoDisplay=` match `Name=`/`Exec=`/`DesktopNames=`/`TryExec=` with first-value-wins.
+    let hidden_first = parse_desktop_file_str(
         "[Desktop Entry]\nName=First\nName=Second\nExec=wm\nHidden=true\nHidden=false\n",
-        "toggled",
+        "hidden_first",
         SessionKind::Wayland,
         None,
         false,
     );
-    assert_eq!(toggled.unwrap().name, "First");
+    assert!(hidden_first.is_none());
+    let visible_first = parse_desktop_file_str(
+        "[Desktop Entry]\nName=First\nName=Second\nExec=wm\nHidden=false\nHidden=true\n",
+        "visible_first",
+        SessionKind::Wayland,
+        None,
+        false,
+    );
+    assert_eq!(visible_first.unwrap().name, "First");
 }
 
 #[test]

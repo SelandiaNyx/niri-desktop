@@ -255,16 +255,27 @@ fn count_badge_status_copy_and_io_errors_cover_locales_caps_and_sanitization() {
         assert_clean_single_line(status);
         assert_single_language(loc, status);
 
-        let save_prefix = format_user_env_io_error(loc, true, "");
-        let load_prefix = format_user_env_io_error(loc, false, "");
-        assert_ne!(save_prefix, load_prefix);
-        assert_single_language(loc, &save_prefix);
-        assert_single_language(loc, &load_prefix);
+        let save_fallback = format_user_env_io_error(loc, true, "");
+        let load_fallback = format_user_env_io_error(loc, false, "");
+        assert_ne!(save_fallback, load_fallback);
+        assert_single_language(loc, &save_fallback);
+        assert_single_language(loc, &load_fallback);
 
         for is_save in [true, false] {
-            let prefix = format_user_env_io_error(loc, is_save, "");
+            let (prefix, fallback) = match (loc, is_save) {
+                (UiLocale::ZhCn, true) => ("保存环境变量失败：", "保存环境变量失败：未知错误"),
+                (UiLocale::EnUs, true) => (
+                    "Failed saving environment drop-in: ",
+                    "Failed saving environment drop-in: unknown error",
+                ),
+                (UiLocale::ZhCn, false) => ("读取会话环境变量失败：", "读取会话环境变量失败：未知错误"),
+                (UiLocale::EnUs, false) => (
+                    "Failed loading environment drop-in: ",
+                    "Failed loading environment drop-in: unknown error",
+                ),
+            };
             for blank in ["", "  \t\r\n", "\u{202E}\u{2066}\x07\x1b"] {
-                assert_eq!(format_user_env_io_error(loc, is_save, blank), prefix);
+                assert_eq!(format_user_env_io_error(loc, is_save, blank), fallback);
             }
 
             let raw_err = match loc {
@@ -280,17 +291,17 @@ fn count_badge_status_copy_and_io_errors_cover_locales_caps_and_sanitization() {
             }
 
             let exact = format_user_env_io_error(loc, is_save, &exact_err);
-            assert_eq!(exact.strip_prefix(&prefix), Some(exact_err.as_str()));
+            assert_eq!(exact.strip_prefix(prefix), Some(exact_err.as_str()));
             assert!(!exact.ends_with('…'));
 
             let over = format_user_env_io_error(loc, is_save, &over_err);
-            let over_payload = over.strip_prefix(&prefix).expect("prefix preserved");
+            let over_payload = over.strip_prefix(prefix).expect("prefix preserved");
             assert!(over_payload.ends_with('…'));
             assert_eq!(over_payload.chars().count(), USER_ENV_ERROR_MAX_CHARS);
             assert!(!over_payload.contains('Z'));
 
             let over_cjk = format_user_env_io_error(loc, is_save, &over_cjk_err);
-            let cjk_payload = over_cjk.strip_prefix(&prefix).expect("prefix preserved");
+            let cjk_payload = over_cjk.strip_prefix(prefix).expect("prefix preserved");
             assert!(cjk_payload.ends_with('…'));
             assert_eq!(cjk_payload.chars().count(), USER_ENV_ERROR_MAX_CHARS);
 
@@ -441,17 +452,17 @@ fn is_sensitive_env_key_handles_controls_unicode_ws_and_boundary_cases() {
     for ch in all_65_controls() {
         ctrl_count += 1;
         let wrapped = format!("{ch}TOKEN{ch}");
-        if is_ws_control(ch) {
-            // `str::trim()` strips whitespace controls, so outer WS controls still mask.
-            assert!(is_sensitive_env_key(&wrapped), "ws-ctrl {ch:?} must mask");
-        } else {
-            // NOTE(prod-bug): `is_sensitive_env_key` strips only `ALL_17_BIDI` before matching
-            // and does NOT strip C0/DEL/C1 control chars (`\x00..=\x1F`, `\x7F`, `\x80..=\x9F`),
-            // so embedded or outer non-WS control chars bypass secret masking even though
-            // `sanitize_user_env_display` strips them from the rendered key label.
-            assert!(!is_sensitive_env_key(&wrapped), "current unstripped ctrl {ch:?}");
-            assert!(!is_sensitive_env_key(&format!("TO{ch}KEN")), "embedded ctrl {ch:?}");
-        }
+        // All 65 C0/DEL/C1 controls (WS and non-WS) are stripped before matching so they cannot
+        // bypass secret masking when wrapped around or embedded inside a sensitive key name.
+        assert!(is_sensitive_env_key(&wrapped), "ctrl {ch:?} must mask");
+        assert!(
+            is_sensitive_env_key(&format!("TO{ch}KEN")),
+            "embedded ctrl {ch:?} must mask"
+        );
+        assert!(
+            !is_sensitive_env_key(&format!("{ch}EDITOR{ch}")),
+            "ordinary key wrapped in {ch:?} must stay visible"
+        );
     }
     assert_eq!(ctrl_count, 65);
 
@@ -499,16 +510,26 @@ fn io_error_formatter_strips_all_65_controls_17_bidi_and_18_unicode_ws() {
             let formatted = format_user_env_io_error(loc, is_save, &hostile);
             assert_clean_single_line(&formatted);
             assert_single_language(loc, &formatted);
-            let prefix = format_user_env_io_error(loc, is_save, "");
+            let (prefix, fallback) = match (loc, is_save) {
+                (UiLocale::ZhCn, true) => ("保存环境变量失败：", "保存环境变量失败：未知错误"),
+                (UiLocale::EnUs, true) => (
+                    "Failed saving environment drop-in: ",
+                    "Failed saving environment drop-in: unknown error",
+                ),
+                (UiLocale::ZhCn, false) => ("读取会话环境变量失败：", "读取会话环境变量失败：未知错误"),
+                (UiLocale::EnUs, false) => (
+                    "Failed loading environment drop-in: ",
+                    "Failed loading environment drop-in: unknown error",
+                ),
+            };
             assert_eq!(
-                formatted.strip_prefix(&prefix),
+                formatted.strip_prefix(prefix),
                 Some(expected),
                 "expected controls/ws collapsed between head and tail"
             );
-            // NOTE(prod-minor): blank/control-only `raw_err` leaves a trailing colon/space
-            // from the prefix template rather than omitting the separator.
+            // Blank/control/Bidi-only `raw_err` emits the localized unknown-error fallback.
             let ws_only: String = ALL_18_UNICODE_WS.into_iter().chain(ALL_17_BIDI).collect();
-            assert_eq!(format_user_env_io_error(loc, is_save, &ws_only), prefix);
+            assert_eq!(format_user_env_io_error(loc, is_save, &ws_only), fallback);
         }
     }
 }

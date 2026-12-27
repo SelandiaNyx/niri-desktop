@@ -514,7 +514,7 @@ fn adjacent_window_detector_ignores_none_workspace_and_focused_inactive() {
 }
 
 #[test]
-fn executable_in_path_rejects_controls_unsafe_dirs_and_flags_bidi_name_note() {
+fn executable_in_path_rejects_controls_bidi_names_and_unsafe_dirs() {
     use std::os::unix::fs::PermissionsExt;
 
     let controls = all_control_chars();
@@ -558,13 +558,14 @@ fn executable_in_path_rejects_controls_unsafe_dirs_and_flags_bidi_name_note() {
         );
     }
 
-    // NOTE: `is_valid_binary_name` rejects all 65 C0/DEL/C1 controls and `/`/`\0`, but does NOT
-    // call `is_bidi_or_invisible_format` (unlike `is_safe_abs_dir` right above it).
-    let bidi_name = "my\u{200B}bin";
-    let bidi_file = tmp.path().join(bidi_name);
-    std::fs::write(&bidi_file, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&bidi_file, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(executable_in_path(bidi_name, Some(path_str.as_ref())));
+    // Binary names containing any of the 17 canonical Bidi/invisible format chars are rejected.
+    for bidi in BIDI_CHARS {
+        let bidi_name = format!("my{bidi}bin");
+        let bidi_file = tmp.path().join(&bidi_name);
+        std::fs::write(&bidi_file, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&bidi_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!executable_in_path(&bidi_name, Some(path_str.as_ref())), "bidi={bidi:?}");
+    }
 }
 
 #[test]

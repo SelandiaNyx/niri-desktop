@@ -38,12 +38,23 @@ const ALL_17_INVISIBLE_CHARS: [char; 17] = [
     '\u{FEFF}',
 ];
 
-/// Non-control Unicode whitespace scalars (`is_whitespace() && !is_control()`), sorted ascending.
-const UNICODE_NON_CONTROL_WS: [char; 19] = [
-    '\u{0020}', '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
-    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}',
-    '\u{202F}', '\u{205F}', '\u{3000}',
+/// Non-control non-ASCII Unicode whitespace scalars (`is_whitespace() && !is_control() && !is_ascii()`),
+/// sorted ascending. Paired with ASCII `' '` (`\u{0020}`), covers all 19 non-control Unicode WS chars.
+const UNICODE_NON_ASCII_NON_CONTROL_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
 ];
+
+fn c0_del_c1_controls() -> impl Iterator<Item = char> {
+    ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+}
+
+fn is_ws_control(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}')
+}
 
 const fn chars_strictly_sorted(chars: &[char]) -> bool {
     let mut idx = 1;
@@ -88,8 +99,12 @@ fn format_constants_and_canonical_tables_hold_invariants() {
     const { assert!(ALL_ERROR_KINDS.len() == 3) };
     const { assert!(ALL_17_INVISIBLE_CHARS.len() == 17) };
     const { assert!(chars_strictly_sorted(&ALL_17_INVISIBLE_CHARS)) };
-    const { assert!(UNICODE_NON_CONTROL_WS.len() == 19) };
-    const { assert!(chars_strictly_sorted(&UNICODE_NON_CONTROL_WS)) };
+    const { assert!(UNICODE_NON_ASCII_NON_CONTROL_WS.len() == 18) };
+    const { assert!(chars_strictly_sorted(&UNICODE_NON_ASCII_NON_CONTROL_WS)) };
+    for ws in UNICODE_NON_ASCII_NON_CONTROL_WS {
+        assert!(ws.is_whitespace() && !ws.is_control() && !ws.is_ascii());
+        assert!(!ALL_17_INVISIBLE_CHARS.contains(&ws));
+    }
 }
 
 #[test]
@@ -106,16 +121,9 @@ fn sanitize_profile_display_text_strips_all_17_bidi_and_c0_c1_whitespace_first()
     }
 
     let mut control_count = 0_usize;
-    for ch in ('\u{0000}'..='\u{001F}')
-        .chain(std::iter::once('\u{007F}'))
-        .chain('\u{0080}'..='\u{009F}')
-    {
+    for ch in c0_del_c1_controls() {
         control_count += 1;
-        let expected = if matches!(ch, '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}') {
-            "a b"
-        } else {
-            "ab"
-        };
+        let expected = if is_ws_control(ch) { "a b" } else { "ab" };
         assert_eq!(
             sanitize_profile_display_text(&format!("a{ch}b"), 16),
             expected,
@@ -124,7 +132,11 @@ fn sanitize_profile_display_text_strips_all_17_bidi_and_c0_c1_whitespace_first()
     }
     assert_eq!(control_count, 65);
 
-    for ws in UNICODE_NON_CONTROL_WS {
+    for ws in UNICODE_NON_ASCII_NON_CONTROL_WS
+        .iter()
+        .copied()
+        .chain(std::iter::once('\u{0020}'))
+    {
         assert_eq!(
             sanitize_profile_display_text(&format!("{ws}home{ws}{ws}wifi{ws}"), 32),
             "home wifi",
@@ -213,6 +225,32 @@ fn format_profile_name_display_tags_real_names_and_handles_all_fallbacks() {
             assert_pure_single_language(loc, &fallback);
         }
     }
+
+    // Full canonical sweep: standalone invisible/control/non-ASCII WS falls back to localized placeholder.
+    for ch in ALL_17_INVISIBLE_CHARS
+        .iter()
+        .copied()
+        .chain(c0_del_c1_controls())
+        .chain(UNICODE_NON_ASCII_NON_CONTROL_WS.iter().copied())
+    {
+        let single = ch.to_string();
+        for loc in ALL_LOCALES {
+            let (fallback, is_real_fb) = format_profile_name_display(&single, loc);
+            assert!(!is_real_fb, "standalone {ch:?} must trigger fallback");
+            assert_pure_single_language(loc, &fallback);
+        }
+    }
+
+    // Exact 63/64/65 scalar boundary with multi-byte emoji.
+    let emoji_63 = "📶".repeat(PROFILE_NAME_MAX_CHARS - 1);
+    let emoji_64 = "📶".repeat(PROFILE_NAME_MAX_CHARS);
+    let emoji_65 = "📶".repeat(PROFILE_NAME_MAX_CHARS + 1);
+    assert_eq!(format_profile_name_display(&emoji_63, UiLocale::EnUs), (emoji_63, true));
+    assert_eq!(format_profile_name_display(&emoji_64, UiLocale::EnUs), (emoji_64, true));
+    let (e65_disp, e65_real) = format_profile_name_display(&emoji_65, UiLocale::EnUs);
+    assert!(e65_real);
+    assert_eq!(e65_disp.chars().count(), PROFILE_NAME_MAX_CHARS);
+    assert!(e65_disp.ends_with('…'));
 }
 
 #[test]
@@ -248,6 +286,33 @@ fn format_profile_device_and_uuid_enforce_bounds_and_strip_hostiles() {
     assert_eq!(format_profile_device_display(&exact_dev), exact_dev);
     assert_eq!(format_profile_device_display(&format!(" {exact_dev}\u{200B} ")), exact_dev);
     assert_eq!(format_profile_device_display(&format!(" {invisible} ", invisible = invisible_string())), "");
+
+    // Full canonical sweep across device & UUID formatters (17 Bidi + 65 controls + 18 non-ASCII WS).
+    for ch in ALL_17_INVISIBLE_CHARS
+        .iter()
+        .copied()
+        .chain(c0_del_c1_controls())
+        .chain(UNICODE_NON_ASCII_NON_CONTROL_WS.iter().copied())
+    {
+        let single = ch.to_string();
+        assert_eq!(format_profile_device_display(&single), "");
+        assert_eq!(format_profile_uuid_tooltip(&single), "");
+        let wrapped = format!("eth0{ch}1");
+        let expected = if is_ws_control(ch) || ch.is_whitespace() { "eth0 1" } else { "eth01" };
+        assert_eq!(format_profile_device_display(&wrapped), expected);
+        assert_eq!(format_profile_uuid_tooltip(&wrapped), expected);
+    }
+
+    // Exact 47/48/49 boundary on device display and 63/64/65 on UUID tooltip.
+    let dev_47 = "e".repeat(PROFILE_DEVICE_MAX_CHARS - 1);
+    let dev_49 = "e".repeat(PROFILE_DEVICE_MAX_CHARS + 1);
+    assert_eq!(format_profile_device_display(&dev_47), dev_47);
+    let dev_49_out = format_profile_device_display(&dev_49);
+    assert_eq!(dev_49_out.chars().count(), PROFILE_DEVICE_MAX_CHARS);
+    assert!(dev_49_out.ends_with('…'));
+
+    let uuid_63 = "u".repeat(PROFILE_UUID_MAX_CHARS - 1);
+    assert_eq!(format_profile_uuid_tooltip(&uuid_63), uuid_63);
 }
 
 #[test]
@@ -317,6 +382,12 @@ fn toasts_and_headings_cover_all_states_and_preserve_single_language_purity() {
     // Empty display name stays non-panicking and valid.
     assert_eq!(format_delete_toast("", UiLocale::EnUs), "Deleted profile \"\".");
     assert_eq!(format_delete_heading("", UiLocale::ZhCn), "删除网络配置“”？");
+
+    // NOTE: prod contract caveat: `format_*_toast` / `format_*_heading` interpolate `display_name`
+    // verbatim without re-sanitizing internally; safety depends on callers running
+    // `format_profile_name_display` / `actions.rs::sanitize_display_name` first.
+    let raw_bidi = "a\u{202E}b";
+    assert!(format_delete_toast(raw_bidi, UiLocale::EnUs).contains('\u{202E}'));
 }
 
 #[test]
@@ -377,6 +448,35 @@ fn format_profile_error_covers_all_kinds_bounds_sanitization_and_empty_behavior(
     assert!(body.ends_with('…'));
     assert_pure_single_language(UiLocale::ZhCn, &over_zh);
 
+    // Full canonical sweep across all error kinds and locales: standalone noise omits separator.
+    for ch in ALL_17_INVISIBLE_CHARS
+        .iter()
+        .copied()
+        .chain(c0_del_c1_controls())
+        .chain(UNICODE_NON_ASCII_NON_CONTROL_WS.iter().copied())
+    {
+        let single = ch.to_string();
+        for kind in ALL_ERROR_KINDS {
+            for loc in ALL_LOCALES {
+                let out = format_profile_error(&single, kind, loc);
+                assert!(!out.contains('：') && !out.contains(':'), "unexpected separator for {ch:?}: {out:?}");
+                assert_pure_single_language(loc, &out);
+            }
+        }
+    }
+
+    // Exact 239/240/241 boundary with emoji scalar (4-byte UTF-8) + purity for empty error strings.
+    let err_239 = "⚠".repeat(PROFILE_ERROR_MAX_CHARS - 1);
+    let err_241 = "⚠".repeat(PROFILE_ERROR_MAX_CHARS + 1);
+    let out_239 = format_profile_error(&err_239, ProfileActionErrorKind::Autoconnect, UiLocale::EnUs);
+    assert!(out_239.ends_with(&err_239) && !out_239.contains('…'));
+    let out_241 = format_profile_error(&err_241, ProfileActionErrorKind::Autoconnect, UiLocale::EnUs);
+    let body_241 = out_241
+        .strip_prefix("Failed updating autoconnect: ")
+        .expect("en autoconnect error prefix");
+    assert_eq!(body_241.chars().count(), PROFILE_ERROR_MAX_CHARS);
+    assert!(body_241.ends_with('…'));
+
     // Empty/invisible-only sanitized error details omit the trailing `：` / `: ` separator
     // (matching `snapshots_card/helpers.rs::format_reload_warning_suffix`).
     let invisible_only = format!(" {} \r\n\x07 ", invisible_string());
@@ -404,4 +504,9 @@ fn format_profile_error_covers_all_kinds_bounds_sanitization_and_empty_behavior(
         format_profile_error("", ProfileActionErrorKind::Delete, UiLocale::EnUs),
         "Failed deleting profile"
     );
+    for kind in ALL_ERROR_KINDS {
+        for loc in ALL_LOCALES {
+            assert_pure_single_language(loc, &format_profile_error("", kind, loc));
+        }
+    }
 }

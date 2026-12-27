@@ -189,10 +189,11 @@ pub(super) fn resolve_rail_logical_size(
     }
 }
 
-/// Guard a float fade factor against `NaN`/`Inf` and clamp into `[0.0, 1.0]`.
+/// Guard a float fade factor against `NaN`/`Inf`, clamp into `[0.0, 1.0]`, and normalize `-0.0` to `+0.0`.
 pub(super) fn sanitize_fade_factor(value: f32) -> f32 {
     if value.is_finite() {
-        value.clamp(0.0, 1.0)
+        let clamped = value.clamp(0.0, 1.0);
+        if clamped == 0.0 { 0.0 } else { clamped }
     } else {
         0.0
     }
