@@ -492,12 +492,20 @@ fn output_surface_renderer_accessors_snapshot_and_rollback_state_machine() {
     assert!(!only_prev.has_prev_target());
     assert_eq!(only_prev.curr_target.as_ref().map(|t| (t.fbo, t.tex)), Some((7, 70)));
 
-    // NOTE: Inconsistent synthetic state (`has_prev_frame = true`, `prev_target = None`, `curr_target = None`):
-    // `rollback_snapshot_on_error` flips `has_curr_frame = true` without checking `self.prev_target.is_some()`.
+    // Inconsistent synthetic state (`has_prev_frame = true`, `prev_target = None`):
+    // `rollback_snapshot_on_error` clears `has_prev_frame` and never sets `has_curr_frame = true`.
     let mut inconsistent = dummy_renderer(1920, 1080, None, None, true, false);
     inconsistent.rollback_snapshot_on_error();
-    assert!(inconsistent.has_curr_frame());
+    assert!(!inconsistent.has_prev_frame());
+    assert!(!inconsistent.has_curr_frame());
     assert!(inconsistent.curr_target.is_none());
+
+    let mut only_curr = dummy_renderer(1920, 1080, None, Some(synthetic_target(9, 90)), true, false);
+    only_curr.rollback_snapshot_on_error();
+    assert!(!only_curr.has_prev_frame());
+    assert!(!only_curr.has_curr_frame());
+    assert_eq!(only_curr.curr_target.as_ref().map(|t| t.fbo), Some(9));
+    assert!(only_curr.prev_target.is_none());
 
     // Both frames present: rollback must NOT clobber the active transition.
     let mut both = dummy_renderer(

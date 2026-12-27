@@ -9,7 +9,8 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::fd::AsFd;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use niridesk_wayland::virtual_input::MINIMAL_US_EVDEV_XKB_KEYMAP;
 
@@ -28,8 +29,12 @@ const ALL_17_BIDI: [char; 17] = [
     '\u{2068}', '\u{2069}', '\u{FEFF}',
 ];
 
-const UNICODE_WS: [char; 6] = [
-    '\u{00A0}', '\u{2003}', '\u{2009}', '\u{2028}', '\u{2029}', '\u{3000}',
+/// Canonical 18 non-control, non-ASCII Unicode whitespace codepoints (U+0085 is excluded because
+/// it belongs to the C1 control block `0x80..=0x9F`).
+const NON_CONTROL_NON_ASCII_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+    '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
 ];
 
 fn all_65_c0_del_c1() -> Vec<char> {
@@ -48,18 +53,32 @@ fn all_65_c0_del_c1() -> Vec<char> {
     out
 }
 
-fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "niridesk-lock-xkb-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp test dir");
-    dir
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII temp directory keyed by `PID + AtomicU64` so panics never leak files.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "niridesk-lock-xkb-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 #[test]
@@ -68,10 +87,17 @@ fn xkb_test_constants_satisfy_compile_time_invariants() {
         assert!(MAX_KEYMAP_BYTES == 16 * 1024 * 1024);
         assert!(XKB_KEY_DEAD_ACUTE == 0xfe51);
         assert!(ALL_17_BIDI.len() == 17);
-        assert!(UNICODE_WS.len() == 6);
+        assert!(NON_CONTROL_NON_ASCII_WS_18.len() == 18);
         assert!(!MINIMAL_US_EVDEV_XKB_KEYMAP.is_empty());
     }
     assert_eq!(all_65_c0_del_c1().len(), 65);
+    assert!(
+        NON_CONTROL_NON_ASCII_WS_18
+            .iter()
+            .all(|c| !c.is_ascii() && !c.is_control() && c.is_whitespace())
+    );
+    assert!(all_65_c0_del_c1().into_iter().all(char::is_control));
+    assert!(ALL_17_BIDI.iter().all(|c| !c.is_ascii() && !c.is_control()));
 }
 
 #[test]
@@ -189,7 +215,7 @@ fn xkb_load_keymap_from_bytes_rejects_malformed_and_preserves_previous_keymap() 
         let s = ch.to_string();
         assert!(!xkb.load_keymap_from_bytes(s.as_bytes()));
     }
-    for ch in UNICODE_WS {
+    for ch in NON_CONTROL_NON_ASCII_WS_18 {
         let s = ch.to_string();
         assert!(!xkb.load_keymap_from_bytes(s.as_bytes()));
     }
@@ -345,17 +371,21 @@ fn xkb_methods_degrade_safely_when_keymap_and_state_are_absent() {
 
 #[test]
 fn load_keymap_from_fd_rejects_zero_oversized_non_regular_and_truncated_fds() {
-    let dir = unique_temp_dir("fd-guard");
+    let dir = TempDir::new("fd-guard");
     let mut xkb = XkbKeyboardState::new().expect("xkbcommon context must initialize");
 
     // 16-byte file paired with claimed size=4096 must be rejected before mmap (zero SIGBUS).
-    let short_path = dir.join("short.xkb");
+    let short_path = dir.path().join("short.xkb");
     {
         let mut f = File::create(&short_path).expect("create short.xkb");
         f.write_all(b"0123456789abcdef").expect("write short.xkb");
     }
     let short_file = File::open(&short_path).expect("open short.xkb");
     assert_eq!(validate_keymap_fd_size(short_file.as_fd(), 0), None);
+    assert_eq!(
+        validate_keymap_fd_size(short_file.as_fd(), MAX_KEYMAP_BYTES),
+        None
+    );
     assert_eq!(
         validate_keymap_fd_size(short_file.as_fd(), MAX_KEYMAP_BYTES + 1),
         None
@@ -368,13 +398,20 @@ fn load_keymap_from_fd_rejects_zero_oversized_non_regular_and_truncated_fds() {
     assert!(!xkb.load_keymap_from_fd(short_file.as_fd(), 0));
     assert!(!xkb.load_keymap_from_fd(short_file.as_fd(), MAX_KEYMAP_BYTES + 1));
 
+    // Empty 0-byte regular file must be rejected even for claimed size=1.
+    let empty_path = dir.path().join("empty.xkb");
+    File::create(&empty_path).expect("create empty.xkb");
+    let empty_file = File::open(&empty_path).expect("open empty.xkb");
+    assert_eq!(validate_keymap_fd_size(empty_file.as_fd(), 1), None);
+    assert!(!xkb.load_keymap_from_fd(empty_file.as_fd(), 1));
+
     // Directory FD (non-regular file) must be rejected.
-    let dir_file = File::open(&dir).expect("open temp dir fd");
+    let dir_file = File::open(dir.path()).expect("open temp dir fd");
     assert_eq!(validate_keymap_fd_size(dir_file.as_fd(), 16), None);
     assert!(!xkb.load_keymap_from_fd(dir_file.as_fd(), 16));
 
     // Valid full keymap file loads cleanly.
-    let valid_path = dir.join("valid.xkb");
+    let valid_path = dir.path().join("valid.xkb");
     fs::write(&valid_path, MINIMAL_US_EVDEV_XKB_KEYMAP.as_bytes()).expect("write valid.xkb");
     let valid_file = File::open(&valid_path).expect("open valid.xkb");
     let valid_len = u32::try_from(MINIMAL_US_EVDEV_XKB_KEYMAP.len()).expect("keymap fits u32");
@@ -384,5 +421,99 @@ fn load_keymap_from_fd_rejects_zero_oversized_non_regular_and_truncated_fds() {
         KeyPressAction::InsertText("v".to_string())
     );
 
-    let _ = fs::remove_dir_all(&dir);
+    // Valid-sized file with garbage contents must fail and preserve previous valid keymap.
+    assert!(!xkb.load_keymap_from_fd(short_file.as_fd(), 16));
+    assert_eq!(
+        xkb.translate_key_press(47),
+        KeyPressAction::InsertText("v".to_string())
+    );
+}
+
+#[test]
+fn xkb_compose_unicode_bidi_controls_and_modifier_boundaries() {
+    let mut xkb = XkbKeyboardState::new().expect("xkbcommon context must initialize");
+    assert!(xkb.load_default_rmlvo());
+
+    // Verify all 65 C0/DEL/C1 controls, 17 Bidi chars, and 18 non-control non-ASCII WS chars
+    // never panic when passed through `load_compose_from_buffer` locale or body.
+    for ch in all_65_c0_del_c1() {
+        let s = ch.to_string();
+        if ch == '\0' {
+            assert!(!xkb.load_compose_from_buffer(b"<dead_acute> <a> : \"a\"\n", &s));
+        } else {
+            let _ = xkb.load_compose_from_buffer(s.as_bytes(), "C");
+        }
+    }
+    for ch in ALL_17_BIDI {
+        let s = ch.to_string();
+        let _ = xkb.load_compose_from_buffer(s.as_bytes(), &s);
+    }
+    for ch in NON_CONTROL_NON_ASCII_WS_18 {
+        let s = ch.to_string();
+        let _ = xkb.load_compose_from_buffer(s.as_bytes(), &s);
+    }
+
+    // Install deterministic rules for control vs. non-control Bidi / Unicode WS Compose output.
+    // NOTE: `compose_and_layout::feed_compose_keysym` filters `char::is_control()` (dropping all
+    // 65 C0/DEL/C1 controls, including U+0085 NEL), but does NOT strip non-control Bidi format
+    // characters (e.g. U+200B ZWSP, U+202E RLO) or non-ASCII Unicode whitespace (e.g. U+00A0).
+    let rules = b"<dead_acute> <c> : \"\xc2\x85\" U0085\n\
+                  <dead_acute> <b> : \"\xe2\x80\x8b\" U200B\n\
+                  <dead_acute> <w> : \"\xc2\xa0\" nobreakspace\n\
+                  <dead_acute> <a> : \"\xc3\xa1\" aacute\n";
+    assert!(xkb.load_compose_from_buffer(rules, "en_US.UTF-8"));
+
+    // C1 control U+0085 (NEL) is filtered by `char::is_control()` -> NoOp.
+    assert_eq!(xkb.feed_compose_keysym(XKB_KEY_DEAD_ACUTE), Some(KeyPressAction::NoOp));
+    assert_eq!(xkb.feed_compose_keysym(u32::from(b'c')), Some(KeyPressAction::NoOp));
+
+    // Non-control Bidi U+200B and Unicode WS U+00A0 pass through verbatim.
+    assert_eq!(xkb.feed_compose_keysym(XKB_KEY_DEAD_ACUTE), Some(KeyPressAction::NoOp));
+    assert_eq!(
+        xkb.feed_compose_keysym(u32::from(b'b')),
+        Some(KeyPressAction::InsertText("\u{200B}".to_string()))
+    );
+    assert_eq!(xkb.feed_compose_keysym(XKB_KEY_DEAD_ACUTE), Some(KeyPressAction::NoOp));
+    assert_eq!(
+        xkb.feed_compose_keysym(u32::from(b'w')),
+        Some(KeyPressAction::InsertText("\u{00A0}".to_string()))
+    );
+
+    // Ctrl+Backspace while composing resets compose and returns Clear.
+    assert_eq!(xkb.feed_compose_keysym(XKB_KEY_DEAD_ACUTE), Some(KeyPressAction::NoOp));
+    xkb.update_key_direction(29, true); // Left Ctrl
+    assert_eq!(xkb.translate_key_press(14), KeyPressAction::Clear);
+    xkb.update_key_direction(29, false);
+    assert_eq!(xkb.translate_key_press(30), KeyPressAction::InsertText("a".to_string()));
+
+    // Return and Escape while composing reset compose and emit Submit / Clear.
+    assert_eq!(xkb.feed_compose_keysym(XKB_KEY_DEAD_ACUTE), Some(KeyPressAction::NoOp));
+    assert_eq!(xkb.translate_key_press(28), KeyPressAction::Submit);
+    assert_eq!(xkb.translate_key_press(30), KeyPressAction::InsertText("a".to_string()));
+
+    assert_eq!(xkb.feed_compose_keysym(XKB_KEY_DEAD_ACUTE), Some(KeyPressAction::NoOp));
+    assert_eq!(xkb.translate_key_press(1), KeyPressAction::Clear);
+    assert_eq!(xkb.translate_key_press(30), KeyPressAction::InsertText("a".to_string()));
+
+    // NOTE: Holding Alt/Super (state.rs:310) or Ctrl with a non-U/non-Backspace key (state.rs:352)
+    // returns `NoOp` without calling `reset_compose()`, so a pending dead key survives the chord.
+    assert_eq!(xkb.feed_compose_keysym(XKB_KEY_DEAD_ACUTE), Some(KeyPressAction::NoOp));
+    xkb.update_key_direction(56, true); // Left Alt
+    assert_eq!(xkb.translate_key_press(30), KeyPressAction::NoOp);
+    xkb.update_key_direction(56, false);
+    assert_eq!(xkb.translate_key_press(30), KeyPressAction::InsertText("á".to_string()));
+
+    assert_eq!(xkb.feed_compose_keysym(XKB_KEY_DEAD_ACUTE), Some(KeyPressAction::NoOp));
+    xkb.update_key_direction(29, true); // Left Ctrl
+    assert_eq!(xkb.translate_key_press(30), KeyPressAction::NoOp); // Ctrl+A
+    xkb.update_key_direction(29, false);
+    assert_eq!(xkb.translate_key_press(30), KeyPressAction::InsertText("á".to_string()));
+
+    // `saturating_add(8)` boundary values do not panic.
+    for extreme in [0_u32, u32::MAX - 8, u32::MAX - 7, u32::MAX] {
+        xkb.update_key_direction(extreme, true);
+        xkb.update_key_direction(extreme, false);
+        assert_eq!(xkb.media_key_command(extreme), None);
+        assert!(!xkb.is_backspace_key(extreme));
+    }
 }

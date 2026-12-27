@@ -8,6 +8,7 @@ use niridesk_design::{ColorMode, CornerProfile, EyeCareMode, all_presets, contai
 use niridesk_ipc::UiLocale;
 
 use super::super::format_wcag_contrast_badge;
+use super::super::sync_hooks::compact_theme_badge_label;
 use super::{
     FONT_SCALE_PCT_DEFAULT, FONT_SCALE_PCT_MAX, FONT_SCALE_PCT_MIN, OPACITY_PCT_DEFAULT,
     OPACITY_PCT_MAX, OPACITY_PCT_MIN, clamp_slider_pct, font_scale_from_slider,
@@ -16,10 +17,81 @@ use super::{
 
 type ClampCase = (f64, f64, f64, f64, f64);
 
+const ALL_17_BIDI_INVISIBLE: &str = concat!(
+    "\u{061C}",
+    "\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}",
+    "\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}",
+    "\u{2060}",
+    "\u{2066}\u{2067}\u{2068}\u{2069}",
+    "\u{FEFF}",
+);
+
+const UNICODE_WHITESPACES: &[char] = &[
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+    '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+];
+
+fn all_65_c0_del_c1() -> String {
+    (0x00u32..=0x1F)
+        .chain(std::iter::once(0x7F))
+        .chain(0x80u32..=0x9F)
+        .filter_map(char::from_u32)
+        .collect()
+}
+
+fn to_design_locale(loc: UiLocale) -> niridesk_design::UiLocale {
+    match loc {
+        UiLocale::ZhCn => niridesk_design::UiLocale::ZhCn,
+        UiLocale::EnUs => niridesk_design::UiLocale::EnUs,
+    }
+}
+
+fn assert_no_bidi_or_control(text: &str, ctx: &str) {
+    for ch in text.chars() {
+        assert!(
+            !ALL_17_BIDI_INVISIBLE.contains(ch),
+            "{ctx}: leaked bidi/invisible char U+{:04X} in {text:?}",
+            ch as u32
+        );
+        assert!(
+            !ch.is_control(),
+            "{ctx}: leaked control char U+{:04X} in {text:?}",
+            ch as u32
+        );
+    }
+}
+
 fn assert_close_f64(actual: f64, expected: f64, tol: f64, ctx: &str) {
     assert!(
         (actual - expected).abs() <= tol,
         "{ctx}: expected {expected}, got {actual}"
+    );
+}
+
+#[test]
+fn canonical_character_sets_have_exact_distinct_counts() {
+    const { assert!(UNICODE_WHITESPACES.len() == 18) };
+    let mut bidi: Vec<char> = ALL_17_BIDI_INVISIBLE.chars().collect();
+    assert_eq!(bidi.len(), 17);
+    bidi.sort_unstable();
+    bidi.dedup();
+    assert_eq!(bidi.len(), 17);
+
+    let mut ctrls: Vec<char> = all_65_c0_del_c1().chars().collect();
+    assert_eq!(ctrls.len(), 65);
+    ctrls.sort_unstable();
+    ctrls.dedup();
+    assert_eq!(ctrls.len(), 65);
+
+    let mut ws = UNICODE_WHITESPACES.to_vec();
+    ws.sort_unstable();
+    ws.dedup();
+    assert_eq!(ws.len(), 18);
+    assert!(
+        UNICODE_WHITESPACES
+            .iter()
+            .all(|c| c.is_whitespace() && !c.is_ascii() && !c.is_control())
     );
 }
 
@@ -123,6 +195,11 @@ fn wcag_tier_badge_checks_exact_thresholds_and_bilingual_purity() {
             "对比度偏低 4.4:1",
         ),
         (4.5, "WCAG AA 4.5:1", "WCAG AA 4.5:1"),
+        (
+            f64::from_bits(4.5_f64.to_bits() + 1),
+            "WCAG AA 4.5:1",
+            "WCAG AA 4.5:1",
+        ),
         (6.94, "WCAG AA 6.9:1", "WCAG AA 6.9:1"),
         (6.99, "WCAG AA 6.9:1", "WCAG AA 6.9:1"),
         (7.0 - 1e-12, "WCAG AA 6.9:1", "WCAG AA 6.9:1"),
@@ -132,8 +209,14 @@ fn wcag_tier_badge_checks_exact_thresholds_and_bilingual_purity() {
             "WCAG AA 6.9:1",
         ),
         (7.0, "WCAG AAA 7.0:1", "WCAG AAA 7.0:1"),
+        (
+            f64::from_bits(7.0_f64.to_bits() + 1),
+            "WCAG AAA 7.0:1",
+            "WCAG AAA 7.0:1",
+        ),
         (21.0, "WCAG AAA 21.0:1", "WCAG AAA 21.0:1"),
         (42.56, "WCAG AAA 42.5:1", "WCAG AAA 42.5:1"),
+        (f64::from_bits(1), "Low Contrast 0.0:1", "对比度偏低 0.0:1"),
     ];
     for (ratio, expected_en, expected_zh) in cases {
         let en = format_wcag_contrast_badge(ratio, UiLocale::EnUs);
@@ -141,13 +224,54 @@ fn wcag_tier_badge_checks_exact_thresholds_and_bilingual_purity() {
         assert_eq!(en, expected_en, "EnUs mismatch for {ratio}");
         assert_eq!(zh, expected_zh, "ZhCn mismatch for {ratio}");
         assert!(!contains_cjk(&en), "EnUs badge leaked CJK: {en}");
+        assert_no_bidi_or_control(&en, "wcag badge en");
+        assert_no_bidi_or_control(&zh, "wcag badge zh");
+        assert_eq!(
+            niridesk_design::validate_single_language_copy(to_design_locale(UiLocale::EnUs), &en),
+            Ok(())
+        );
         assert!(en.ends_with(":1") && zh.ends_with(":1"));
     }
 
-    // Extremely large finite ratios must not overflow to `inf` when scaling for floor.
-    let huge_en = format_wcag_contrast_badge(f64::MAX, UiLocale::EnUs);
-    assert!(huge_en.starts_with("WCAG AAA ") && huge_en.ends_with(":1"));
-    assert!(!huge_en.contains("inf") && !huge_en.contains("NaN"));
+    // Values straddling the `1e15` skip-scaling threshold must stay finite and well-formed.
+    for huge in [1e15 - 0.5, 1e15, f64::MAX] {
+        let huge_en = format_wcag_contrast_badge(huge, UiLocale::EnUs);
+        assert!(huge_en.starts_with("WCAG AAA ") && huge_en.ends_with(":1"));
+        assert!(!huge_en.contains("inf") && !huge_en.contains("NaN"));
+        assert_no_bidi_or_control(&huge_en, "wcag huge badge");
+    }
+}
+
+#[test]
+fn compact_theme_badge_label_sanitizes_bidi_controls_and_unicode_ws() {
+    let presets = all_presets();
+    for preset in presets {
+        for mode in [ColorMode::Dark, ColorMode::Light] {
+            let resolved = preset.resolve(mode, EyeCareMode::Standard, false);
+            let en = compact_theme_badge_label(&resolved, UiLocale::EnUs);
+            let zh = compact_theme_badge_label(&resolved, UiLocale::ZhCn);
+            assert!(en.contains(" · ") && en.ends_with(":1"));
+            assert!(zh.contains(" · ") && zh.ends_with(":1"));
+            assert!(!en.starts_with("NiriDesk "), "prefix not stripped: {en}");
+            assert!(!contains_cjk(&en), "EnUs compact badge leaked CJK: {en}");
+            assert_no_bidi_or_control(&en, "compact badge en");
+            assert_no_bidi_or_control(&zh, "compact badge zh");
+        }
+    }
+
+    let c0_del_c1 = all_65_c0_del_c1();
+    let unicode_ws: String = UNICODE_WHITESPACES.iter().collect();
+    let mut poisoned = presets[0].resolve(ColorMode::Dark, EyeCareMode::Standard, false);
+    poisoned.label_en = format!("NiriDesk {ALL_17_BIDI_INVISIBLE}Alpha{c0_del_c1}{unicode_ws}Beta");
+    poisoned.label_zh = format!("极夜{ALL_17_BIDI_INVISIBLE}{c0_del_c1}{unicode_ws}青锋");
+    let clean_en = compact_theme_badge_label(&poisoned, UiLocale::EnUs);
+    let clean_zh = compact_theme_badge_label(&poisoned, UiLocale::ZhCn);
+    assert_no_bidi_or_control(&clean_en, "poisoned compact badge en");
+    assert_no_bidi_or_control(&clean_zh, "poisoned compact badge zh");
+    assert!(clean_en.contains(" · ") && clean_en.ends_with(":1"));
+    assert!(clean_zh.contains(" · ") && clean_zh.ends_with(":1"));
+    assert!(!clean_en.contains('\n') && !clean_en.contains('\r') && !clean_en.contains('\t'));
+    assert!(!clean_zh.contains('\n') && !clean_zh.contains('\r') && !clean_zh.contains('\t'));
 }
 
 #[test]
@@ -194,10 +318,12 @@ fn clamp_slider_pct_handles_swapped_or_non_finite_bounds() {
     assert_eq!(clamp_slider_pct(120.0, f64::NAN, 100.0, 50.0), 100.0);
     assert_eq!(clamp_slider_pct(f64::INFINITY, f64::NAN, f64::INFINITY, 50.0), 50.0);
 
-    let extra_cases: [ClampCase; 8] = [
+    let extra_cases: [ClampCase; 10] = [
         (-5.0, f64::NEG_INFINITY, 100.0, 50.0, 0.0),
         (55.4, 0.0, f64::INFINITY, 50.0, 55.0),
         (f64::NAN, f64::NAN, f64::NAN, f64::INFINITY, 0.0),
+        (f64::NAN, f64::NAN, f64::INFINITY, 150.0, 100.0),
+        (f64::from_bits(1), 0.0, 100.0, 50.0, 0.0),
         (f64::NAN, 135.0, 85.0, 200.0, 135.0),
         (f64::NEG_INFINITY, 135.0, 85.0, 10.0, 85.0),
         (f64::NAN, 65.0, 100.0, f64::NEG_INFINITY, 65.0),
@@ -299,10 +425,17 @@ fn opacity_and_font_scale_helpers_are_monotone_across_full_sweep() {
     }
 
     assert!((opacity_ratio_from_slider(64.5) - op_lo).abs() < 1e-6);
+    assert!((opacity_ratio_from_slider(65.5) - 0.66).abs() < 1e-6);
+    assert!((opacity_ratio_from_slider(99.4) - 0.99).abs() < 1e-6);
     assert!((opacity_ratio_from_slider(99.5) - op_hi).abs() < 1e-6);
+    assert!((opacity_ratio_from_slider(-0.0) - op_lo).abs() < 1e-6);
+    assert!(opacity_ratio_from_slider(-0.0).is_sign_positive());
     assert!((opacity_ratio_from_slider(f64::from_bits(0x7ff8_0000_0000_0001)) - 0.95).abs() < 1e-6);
     assert!((font_scale_from_slider(84.5) - fs_lo).abs() < 1e-6);
+    assert!((font_scale_from_slider(85.5) - 0.86).abs() < 1e-6);
+    assert!((font_scale_from_slider(134.4) - 1.34).abs() < 1e-6);
     assert!((font_scale_from_slider(134.5) - fs_hi).abs() < 1e-6);
+    assert!(font_scale_from_slider(-0.0).is_sign_positive());
     assert!((font_scale_from_slider(f64::MAX) - fs_hi).abs() < 1e-6);
     assert!((font_scale_from_slider(f64::MIN) - fs_lo).abs() < 1e-6);
 }
@@ -362,6 +495,22 @@ fn format_geometry_badge_handles_all_presets_without_empty_or_mixed_copy() {
             assert!(zh.contains(&format!("{}px", g.card_radius_px)));
             assert!(en.starts_with("Rail ") && en.contains(" · Window ") && en.contains(" · Card "));
             assert!(!contains_cjk(&en));
+            assert_no_bidi_or_control(&zh, "geometry badge zh");
+            assert_no_bidi_or_control(&en, "geometry badge en");
+            assert_eq!(
+                niridesk_design::validate_single_language_copy(
+                    to_design_locale(UiLocale::ZhCn),
+                    &zh
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                niridesk_design::validate_single_language_copy(
+                    to_design_locale(UiLocale::EnUs),
+                    &en
+                ),
+                Ok(())
+            );
         }
     }
 }

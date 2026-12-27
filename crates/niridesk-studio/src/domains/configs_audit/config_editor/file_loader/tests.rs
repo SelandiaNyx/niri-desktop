@@ -23,6 +23,20 @@ const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{2068}', '\u{2069}', '\u{FEFF}',
 ];
 
+/// Canonical 18 non-ASCII, non-control Unicode whitespace scalar values (`char::is_whitespace`).
+const UNICODE_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+fn all_65_c0_del_c1_controls() -> Vec<char> {
+    ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+        .collect()
+}
+
 fn to_design_locale(loc: UiLocale) -> DesignLocale {
     match loc {
         UiLocale::ZhCn => DesignLocale::ZhCn,
@@ -57,12 +71,9 @@ fn format_display_config_path_strips_all_17_bidi_and_invisible_chars() {
 
 #[test]
 fn format_display_config_path_handles_all_c0_and_c1_controls() {
-    let controls = ('\u{0000}'..='\u{001F}')
-        .chain(std::iter::once('\u{007F}'))
-        .chain('\u{0080}'..='\u{009F}');
-    let mut count = 0_usize;
+    let controls = all_65_c0_del_c1_controls();
+    assert_eq!(controls.len(), 65);
     for ch in controls {
-        count += 1;
         let raw = format!("/etc/niri/a{ch}b.kdl");
         let out = format_display_config_path(Path::new(&raw));
         // NOTE: `format_display_config_path` checks `matches!(c, '\r'|'\n'|'\t') || (!c.is_control()
@@ -76,7 +87,70 @@ fn format_display_config_path_handles_all_c0_and_c1_controls() {
         assert_eq!(out, expected, "unexpected output for control {ch:?}");
         assert!(!out.chars().any(char::is_control));
     }
-    assert_eq!(count, 65);
+}
+
+#[test]
+fn format_display_config_path_collapses_all_18_unicode_ws_chars() {
+    assert_eq!(UNICODE_WS_18.len(), 18);
+    assert!(
+        UNICODE_WS_18
+            .iter()
+            .all(|c| c.is_whitespace() && !c.is_control() && !c.is_ascii())
+    );
+    for ws in UNICODE_WS_18 {
+        let embedded = format!("/etc/niri/a{ws}b.kdl");
+        let out = format_display_config_path(Path::new(&embedded));
+        assert_eq!(out, "/etc/niri/a b.kdl", "failed embedded ws {ws:?}");
+        assert!(!out.contains(ws));
+
+        let repeated = format!("/etc/niri/a{ws}{ws}b.kdl{ws}");
+        assert_eq!(
+            format_display_config_path(Path::new(&repeated)),
+            "/etc/niri/a b.kdl",
+            "failed repeated/trailing ws {ws:?}"
+        );
+
+        let after_root = format!("/{ws}a.kdl");
+        assert_eq!(
+            format_display_config_path(Path::new(&after_root)),
+            "/ a.kdl",
+            "failed post-root ws {ws:?}"
+        );
+    }
+
+    let all_ws: String = UNICODE_WS_18.iter().collect();
+    let combined = format!("/etc/niri/a{all_ws}b.kdl{all_ws}");
+    assert_eq!(format_display_config_path(Path::new(&combined)), "/etc/niri/a b.kdl");
+}
+
+#[test]
+fn format_display_config_path_mixed_hostile_cluster_ansi_and_long_paths() {
+    let bidi: String = ALL_17_BIDI_CHARS.iter().collect();
+    let ctrls: String = all_65_c0_del_c1_controls().into_iter().collect();
+    let ws: String = UNICODE_WS_18.iter().collect();
+    let hostile = format!("/etc/niri/{bidi}alpha{ctrls}{ws}beta{bidi}.kdl{ws}{bidi}");
+    let out = format_display_config_path(Path::new(&hostile));
+    assert_eq!(out, "/etc/niri/alpha beta.kdl");
+    assert!(!out.chars().any(char::is_control));
+    assert!(!out.chars().any(is_bidi_or_invisible_format));
+    assert!(!out.ends_with(' '));
+
+    // NOTE: `format_display_config_path` drops ESC (U+001B) as a control char without parsing
+    // ANSI CSI/OSC sequences, so parameter payloads like `[31m` remain visible in the path label.
+    assert_eq!(
+        format_display_config_path(Path::new("/etc/niri/\x1b[31mcfg.kdl")),
+        "/etc/niri/[31mcfg.kdl"
+    );
+
+    let ws_rel = format_display_config_path(Path::new("  \t\u{00A0}\u{3000}"));
+    assert!(!ws_rel.ends_with(' '));
+    assert!(ws_rel.starts_with('/'));
+
+    let long_seg = "x".repeat(4096);
+    let long_path = format!("/etc/niri/{long_seg}.kdl");
+    let long_out = format_display_config_path(Path::new(&long_path));
+    assert_eq!(long_out, long_path);
+    assert_eq!(format_display_config_path(Path::new(&long_out)), long_out);
 }
 
 #[test]

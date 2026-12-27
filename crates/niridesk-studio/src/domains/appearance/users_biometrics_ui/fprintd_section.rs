@@ -49,10 +49,9 @@ pub(super) fn format_fprintd_summary(loc: UiLocale, fp: &FprintdPosture) -> Stri
                 "missing"
             };
             if fp.fprintd_available {
-                format!(
-                    "fprintd ready ({} enrolled fingers). PAM module: {pam}",
-                    fp.enrolled_fingers.len()
-                )
+                let count = fp.enrolled_fingers.len();
+                let noun = if count == 1 { "finger" } else { "fingers" };
+                format!("fprintd ready ({count} enrolled {noun}). PAM module: {pam}")
             } else {
                 format!("No active fprintd reader detected. PAM module: {pam}")
             }

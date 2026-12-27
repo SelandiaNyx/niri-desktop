@@ -98,16 +98,21 @@ pub(super) enum WifiErrorKind {
 /// Format a localized Wi-Fi error string with Bidi/control sanitization applied to backend output.
 pub(super) fn format_wifi_error(err: &str, kind: WifiErrorKind, locale: UiLocale) -> String {
     let safe_err = sanitize_wifi_display_text(err, WIFI_ERROR_MAX_CHARS);
+    let detail = if safe_err.is_empty() {
+        tr(locale, "未知错误", "Unknown error")
+    } else {
+        safe_err.as_str()
+    };
     match (kind, locale) {
-        (WifiErrorKind::Disconnect, UiLocale::ZhCn) => format!("断开无线网络失败：{safe_err}"),
+        (WifiErrorKind::Disconnect, UiLocale::ZhCn) => format!("断开无线网络失败：{detail}"),
         (WifiErrorKind::Disconnect, UiLocale::EnUs) => {
-            format!("Failed disconnecting Wi-Fi: {safe_err}")
+            format!("Failed disconnecting Wi-Fi: {detail}")
         }
-        (WifiErrorKind::OpenConnect, UiLocale::ZhCn) => format!("连接失败：{safe_err}"),
-        (WifiErrorKind::OpenConnect, UiLocale::EnUs) => format!("Connection failed: {safe_err}"),
-        (WifiErrorKind::PskConnect, UiLocale::ZhCn) => format!("无线认证失败：{safe_err}"),
+        (WifiErrorKind::OpenConnect, UiLocale::ZhCn) => format!("连接失败：{detail}"),
+        (WifiErrorKind::OpenConnect, UiLocale::EnUs) => format!("Connection failed: {detail}"),
+        (WifiErrorKind::PskConnect, UiLocale::ZhCn) => format!("无线认证失败：{detail}"),
         (WifiErrorKind::PskConnect, UiLocale::EnUs) => {
-            format!("Authentication failed: {safe_err}")
+            format!("Authentication failed: {detail}")
         }
     }
 }

@@ -433,15 +433,14 @@ fn clamp_brightness_and_swatch_extents_cover_rounding_and_extreme_boundaries() {
 
 #[test]
 fn format_success_copy_handles_empty_hex_exact_limits_and_off_mode() {
-    // NOTE: empty/invisible-only hex strings are not replaced with a placeholder, leaving an
-    // empty slot (and a double space in English copy). Flagged here without editing prod code.
+    // Empty/invisible-only hex strings omit the empty slot and avoid double/dangling spaces.
     assert_eq!(
         format_sync_success_copy("", RgbMode::Static, 80, UiLocale::EnUs),
-        "Synced NiriDesk theme accent  (Static, 80% brightness)."
+        "Synced NiriDesk theme accent (Static, 80% brightness)."
     );
     assert_eq!(
         format_sync_success_copy("\u{202E}\x07", RgbMode::Static, 80, UiLocale::ZhCn),
-        "已同步主题强调色 （静态常亮，亮度 80%）。"
+        "已同步主题强调色（静态常亮，亮度 80%）。"
     );
 
     let exact_hex = format!("#{}", "A".repeat(ENE_HEX_MAX_CHARS - 1));

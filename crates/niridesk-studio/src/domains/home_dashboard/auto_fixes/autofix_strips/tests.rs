@@ -17,6 +17,29 @@ use super::sanitize::{
     format_pacnew_samples_text, format_wireless_fix_error, format_wireless_perm_devices,
     sanitize_display_text,
 };
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
+
+const ALL_17_BIDI_CHARS: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+/// All 18 non-ASCII, non-control Unicode `White_Space` scalar values (`char::is_whitespace()`
+/// excluding ASCII `' '` and the 6 control whitespace chars `\t`, `\n`, `\x0B`, `\x0C`, `\r`,
+/// `\u{0085}`).
+const ALL_18_NON_CONTROL_UNICODE_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+fn all_65_c0_del_c1_controls() -> impl Iterator<Item = char> {
+    (0x00_u32..=0x1F)
+        .chain(std::iter::once(0x7F))
+        .chain(0x80_u32..=0x9F)
+        .filter_map(char::from_u32)
+}
 
 fn mk_audit_item(layer_index: u8, severity: AuditSeverity, detail_en: &str) -> HealthAuditItem {
     HealthAuditItem {
@@ -359,4 +382,157 @@ fn pacnew_report_transitions_between_empty_blank_relpath_and_overflow() {
         validate_single_language_copy(loc, &d_save).expect("pacsave copy");
         validate_single_language_copy(loc, &d_mix).expect("mixed copy");
     }
+}
+
+#[test]
+fn sanitize_display_text_canonical_17_bidi_chars_stripped_and_invisible() {
+    assert_eq!(ALL_17_BIDI_CHARS.len(), 17);
+    let mut joined = String::new();
+    for ch in ALL_17_BIDI_CHARS {
+        assert!(
+            is_bidi_or_invisible_format(ch),
+            "expected U+{:04X} to be classified as Bidi/invisible",
+            ch as u32
+        );
+        assert_eq!(sanitize_display_text(&ch.to_string(), 16), "");
+        let wrapped = format!("A{ch}B");
+        assert_eq!(
+            sanitize_display_text(&wrapped, 16),
+            "AB",
+            "Bidi U+{:04X} should be stripped without injecting space",
+            ch as u32
+        );
+        assert_eq!(
+            sanitize_display_text(&wrapped, 2),
+            "AB",
+            "Bidi U+{:04X} must not consume max_chars budget",
+            ch as u32
+        );
+        joined.push(ch);
+    }
+    assert_eq!(sanitize_display_text(&joined, 64), "");
+    assert_eq!(sanitize_display_text(&format!("X{joined}Y"), 2), "XY");
+}
+
+#[test]
+fn sanitize_display_text_canonical_65_c0_del_c1_controls_contract() {
+    let controls: Vec<char> = all_65_c0_del_c1_controls().collect();
+    assert_eq!(controls.len(), 65);
+    let mut dropped_all = String::new();
+    for ch in controls {
+        assert!(ch.is_control(), "U+{:04X} must be a control char", ch as u32);
+        assert_eq!(
+            sanitize_display_text(&ch.to_string(), 16),
+            "",
+            "standalone control U+{:04X} must yield empty",
+            ch as u32
+        );
+        let wrapped = format!("A{ch}B");
+        if matches!(ch, '\r' | '\n' | '\t') {
+            assert_eq!(sanitize_display_text(&wrapped, 16), "A B");
+        } else {
+            // Includes `\x0B`, `\x0C`, and `\u{0085}` which this strip intentionally drops.
+            assert_eq!(
+                sanitize_display_text(&wrapped, 16),
+                "AB",
+                "control U+{:04X} should be dropped without space",
+                ch as u32
+            );
+            dropped_all.push(ch);
+        }
+    }
+    assert_eq!(sanitize_display_text(&dropped_all, 64), "");
+    assert_eq!(sanitize_display_text(&format!("P{dropped_all}Q"), 2), "PQ");
+}
+
+#[test]
+fn sanitize_display_text_canonical_18_non_control_unicode_ws_collapse() {
+    assert_eq!(ALL_18_NON_CONTROL_UNICODE_WS.len(), 18);
+    let mut all_ws = String::new();
+    for ch in ALL_18_NON_CONTROL_UNICODE_WS {
+        assert!(!ch.is_ascii());
+        assert!(!ch.is_control());
+        assert!(
+            ch.is_whitespace(),
+            "U+{:04X} must be Unicode whitespace",
+            ch as u32
+        );
+        assert_eq!(sanitize_display_text(&ch.to_string(), 16), "");
+        assert_eq!(
+            sanitize_display_text(&format!("A{ch}B"), 16),
+            "A B",
+            "Unicode WS U+{:04X} must collapse to ASCII space",
+            ch as u32
+        );
+        all_ws.push(ch);
+    }
+    assert_eq!(sanitize_display_text(&all_ws, 64), "");
+    assert_eq!(
+        sanitize_display_text(&format!("{all_ws}left{all_ws}right{all_ws}"), 64),
+        "left right"
+    );
+}
+
+#[test]
+fn sanitize_display_text_boundary_idempotence_and_huge_cap() {
+    for huge in [usize::MAX / 4 + 1, usize::MAX - 1, usize::MAX] {
+        assert_eq!(sanitize_display_text("hello", huge), "hello");
+        assert_eq!(sanitize_display_text("", huge), "");
+    }
+    assert_eq!(sanitize_display_text("a b", 2), "a…");
+    assert_eq!(sanitize_display_text("ab c", 2), "a…");
+    assert_eq!(sanitize_display_text("你好世界", 2), "你…");
+
+    let samples = [
+        "",
+        " \t\r\n\u{00A0}\u{3000}",
+        "\u{FEFF}\u{202E}/etc/pacman\u{0007}.conf\u{0085}\u{2066}.pacnew",
+        "alpha\u{200B} beta\u{2003}gamma\u{0000}delta",
+        "你好\u{202E}世界 🦀 test",
+    ];
+    for sample in samples {
+        for cap in [0, 1, 2, 7, 16, 64] {
+            let once = sanitize_display_text(sample, cap);
+            let twice = sanitize_display_text(&once, cap);
+            assert_eq!(once, twice, "not idempotent for cap={cap} sample={sample:?}");
+            assert!(once.chars().count() <= cap);
+            assert!(!once.ends_with(" …"));
+            assert!(!once.chars().any(|c| is_bidi_or_invisible_format(c) || c.is_control()));
+        }
+    }
+}
+
+#[test]
+fn formatters_strip_canonical_controls_and_maintain_locale_purity() {
+    let mut hostile = String::new();
+    hostile.extend(ALL_17_BIDI_CHARS);
+    hostile.extend(all_65_c0_del_c1_controls());
+    hostile.extend(ALL_18_NON_CONTROL_UNICODE_WS);
+
+    assert_eq!(format_pacnew_samples_text(&[hostile.clone()], 5), None);
+    assert_eq!(format_wireless_perm_devices(&[&hostile]), None);
+    for loc in UiLocale::ALL {
+        let fallback = format_wireless_fix_error(&hostile, loc);
+        validate_single_language_copy(loc, &fallback).expect("fallback purity");
+        let empty = format_wireless_fix_error("", loc);
+        assert_eq!(fallback, empty);
+    }
+
+    // `sanitize_copy` treats Unicode whitespace as empty and falls back cleanly.
+    let unicode_ws: String = ALL_18_NON_CONTROL_UNICODE_WS.iter().collect();
+    assert_eq!(
+        sanitize_copy(&unicode_ws, "回退", "Fallback", UiLocale::ZhCn),
+        "回退"
+    );
+    assert_eq!(
+        sanitize_copy(&unicode_ws, "回退", "Fallback", UiLocale::EnUs),
+        "Fallback"
+    );
+
+    // Mixed valid + invisible entries retain `extra_count` because at least one path survived.
+    let paths = vec![hostile, " /etc/fstab.pacnew ".to_string()];
+    assert_eq!(
+        format_pacnew_samples_text(&paths, 3),
+        Some("/etc/fstab.pacnew (+3)".to_string())
+    );
 }

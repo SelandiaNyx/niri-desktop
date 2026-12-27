@@ -325,14 +325,15 @@ fn subtitles_cover_all_state_combinations_and_pass_single_language_audit() {
     assert!(tailscale_subtitle(&rep_active, UiLocale::ZhCn).contains("已在线"));
     assert!(tailscale_subtitle(&rep_active, UiLocale::EnUs).contains("Online"));
 
-    // NOTE: Unlike `tailscale_badge_state` (which masks `tailscale_active` behind
-    // `!rep.tailscale_installed`), `tailscale_subtitle` reports both flags independently, so an
-    // inconsistent `(!installed, active)` report renders "Not Installed" alongside "Online".
+    // Match `tailscale_badge_state`: mask `tailscale_active` behind `rep.tailscale_installed` so
+    // an inconsistent `(!installed, active)` report never claims "Online" alongside "Not Installed".
     let rep_inconsistent = sample_report(false, false, false, true);
     let inc_en = tailscale_subtitle(&rep_inconsistent, UiLocale::EnUs);
     let inc_zh = tailscale_subtitle(&rep_inconsistent, UiLocale::ZhCn);
-    assert!(inc_en.contains("Not Installed") && inc_en.contains("Online"));
-    assert!(inc_zh.contains("未安装") && inc_zh.contains("已在线"));
+    assert!(inc_en.contains("Not Installed") && inc_en.contains("Standby"));
+    assert!(!inc_en.contains("Online"));
+    assert!(inc_zh.contains("未安装") && inc_zh.contains("未连接"));
+    assert!(!inc_zh.contains("已在线"));
 }
 
 #[test]

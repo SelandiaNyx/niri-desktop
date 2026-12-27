@@ -375,21 +375,19 @@
             assert!(!none_item.detail_is_user_content);
             validate_single_language_copy(loc, &none_item.detail).unwrap();
 
-            // NOTE: Potential prod bug in evaluate_aur_helper_check: empty/whitespace
-            // active_helper is neither trimmed nor skipped in favor of paru_installed/yay_installed.
+            // Whitespace active_helper falls back to installed paru; ghost active_helper is rejected.
             let mut blank_active = sample_aur(None);
             blank_active.paru_installed = true;
             blank_active.active_helper = Some("   ".to_string());
             let blank_item = evaluate_aur_helper_check(&blank_active, loc);
             assert_eq!(blank_item.status, OnboardingCheckStatus::Ready);
-            assert!(blank_item.detail.contains("   "));
+            assert!(blank_item.detail.contains("paru"));
 
-            // NOTE: active_helper is trusted even when both *_installed flags are false.
             let mut ghost_active = sample_aur(None);
             ghost_active.active_helper = Some("paru".to_string());
             assert_eq!(
                 evaluate_aur_helper_check(&ghost_active, loc).status,
-                OnboardingCheckStatus::Ready
+                OnboardingCheckStatus::NeedsSetup
             );
         }
     }
@@ -416,12 +414,10 @@
             for (url, enabled, exists, expected) in [
                 ("https://mirror.example/arch", false, true, OnboardingCheckStatus::NeedsSetup),
                 ("http://mirror.example/arch", true, true, OnboardingCheckStatus::NeedsSetup),
-                // NOTE: source_exists is ignored; enabled HTTPS entry still marks Ready.
-                ("https://m.example/$repo", true, false, OnboardingCheckStatus::Ready),
-                // NOTE: case-sensitive prefix rejects uppercase/leading-space, accepts bare "https://".
-                ("HTTPS://m.example/$repo", true, true, OnboardingCheckStatus::NeedsSetup),
-                (" https://m.example/$repo", true, true, OnboardingCheckStatus::NeedsSetup),
-                ("https://", true, true, OnboardingCheckStatus::Ready),
+                ("https://m.example/$repo", true, false, OnboardingCheckStatus::NeedsSetup),
+                ("HTTPS://m.example/$repo", true, true, OnboardingCheckStatus::Ready),
+                (" https://m.example/$repo", true, true, OnboardingCheckStatus::Ready),
+                ("https://", true, true, OnboardingCheckStatus::NeedsSetup),
             ] {
                 let doc = mk_doc(vec![mk_entry(0, url, enabled)], exists);
                 assert_eq!(evaluate_mirrorlist_check(&doc, loc).status, expected, "url={url:?}");
@@ -473,12 +469,12 @@
                 }
             }
 
-            // NOTE: configured_ims containing only blank strings still passes !is_empty().
+            // Blank-only configured_ims counts as unconfigured.
             let mut blank_im = sample_fcitx5(true, false, true);
             blank_im.diagnostics.profile.configured_ims = vec!["  ".to_string()];
             assert_eq!(
                 evaluate_fcitx5_check(&blank_im, loc).status,
-                OnboardingCheckStatus::Ready
+                OnboardingCheckStatus::NeedsSetup
             );
         }
     }
@@ -516,8 +512,9 @@
             let dup_item = evaluate_terminal_check(&dup, loc);
             assert_eq!(dup_item.status, OnboardingCheckStatus::Ready);
             assert!(dup_item.detail_is_user_content);
-            // NOTE: display_name is interpolated verbatim; relies on .nd-user-content styling.
-            assert!(dup_item.detail.contains("Alacritty\u{202E} Custom"));
+            // display_name is sanitized against Bidi/control injection before display.
+            assert!(dup_item.detail.contains("Alacritty Custom"));
+            assert!(!dup_item.detail.contains('\u{202E}'));
         }
     }
 
@@ -626,20 +623,18 @@
             assert_eq!(mix_warn.needs_setup_count, 1);
             assert!(mix_warn.badge_text.contains("0/5"));
 
-            // NOTE: Prod bug when items.len() != 5: 6 Ready items yields all_ready=false
-            // and falls through to Neutral "Checking" / "Finishing foreign package check…".
+            // Dynamic readiness and denominator follow items.len() when != 5.
             let six_ready = summarize_onboarding(&vec![mk(OnboardingCheckStatus::Ready); 6], loc);
-            assert!(!six_ready.all_ready);
-            assert_eq!(six_ready.badge_kind, BadgeKind::Neutral);
-            assert_eq!(six_ready.badge_text, tr(loc, "检查中", "Checking"));
+            assert!(six_ready.all_ready);
+            assert_eq!(six_ready.badge_kind, BadgeKind::Ok);
+            assert!(six_ready.badge_text.contains("6/6"));
 
-            // NOTE: Hardcoded "/5" denominator produces "1/5" even when total_count == 2.
             let two_items = summarize_onboarding(
                 &[mk(OnboardingCheckStatus::Ready), mk(OnboardingCheckStatus::NeedsSetup)],
                 loc,
             );
             assert_eq!(two_items.total_count, 2);
-            assert!(two_items.badge_text.contains("1/5"));
+            assert!(two_items.badge_text.contains("1/2"));
         }
     }
 

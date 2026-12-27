@@ -15,6 +15,7 @@
 //!   `crate::polkit::run_command_output_bounded_async`; `pre_exec` calls only async-signal-safe
 //!   `libc::setsid()`.
 
+use std::borrow::Cow;
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -258,12 +259,20 @@ pub fn sanitize_terminal_text(raw: &str) -> String {
 }
 
 /// Sanitize untrusted single-line metadata (strips ANSI escapes, 17-char Bidi, and control chars;
-/// collapses whitespace before `is_control()` so `\t`/`\n`/`\r` normalize to single spaces).
+/// collapses all Unicode whitespace including `\t`/`\n`/`\r`/`\x0B`/`\x0C`/`\u{0085}` to single
+/// spaces *before* non-whitespace control stripping so adjacent tokens never fuse).
 pub(super) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    let stripped = sanitize_terminal_text(raw);
+    // `sanitize_terminal_text` drops control-class whitespace (VT, FF, NEL); normalize those to
+    // ASCII spaces first so ANSI/Bidi stripping still runs without fusing adjacent words.
+    let pre_normalized: Cow<'_, str> = if raw.contains(['\x0B', '\x0C', '\u{0085}']) {
+        Cow::Owned(raw.replace(['\x0B', '\x0C', '\u{0085}'], " "))
+    } else {
+        Cow::Borrowed(raw)
+    };
+    let stripped = sanitize_terminal_text(&pre_normalized);
     let mut out = String::new();
     let mut prev_ws = true;
     let mut count = 0_usize;

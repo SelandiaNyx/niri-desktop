@@ -155,9 +155,15 @@ pub(super) fn format_sync_success_copy(
     let safe_hex = sanitize_ene_display_text(accent_hex, ENE_HEX_MAX_CHARS);
     let safe_br = brightness.min(100);
     let mode_lbl = format_rgb_mode_label(mode, loc);
-    match loc {
-        UiLocale::ZhCn => format!("已同步主题强调色 {safe_hex}（{mode_lbl}，亮度 {safe_br}%）。"),
-        UiLocale::EnUs => {
+    match (safe_hex.is_empty(), loc) {
+        (true, UiLocale::ZhCn) => format!("已同步主题强调色（{mode_lbl}，亮度 {safe_br}%）。"),
+        (true, UiLocale::EnUs) => {
+            format!("Synced NiriDesk theme accent ({mode_lbl}, {safe_br}% brightness).")
+        }
+        (false, UiLocale::ZhCn) => {
+            format!("已同步主题强调色 {safe_hex}（{mode_lbl}，亮度 {safe_br}%）。")
+        }
+        (false, UiLocale::EnUs) => {
             format!("Synced NiriDesk theme accent {safe_hex} ({mode_lbl}, {safe_br}% brightness).")
         }
     }

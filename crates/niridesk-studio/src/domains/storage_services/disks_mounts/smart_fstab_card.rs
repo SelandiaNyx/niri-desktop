@@ -117,7 +117,7 @@ pub(in crate::domains::storage_services) fn build_smart_fstab_card(
                     if let Some(badge_done) = badge_done_w.upgrade() {
                         set_badge_state(
                             &badge_done,
-                            BadgeKind::Ok,
+                            smart_report_summary_badge_kind(&health.devices),
                             &format_smart_fstab_summary(health.devices.len(), fstab.len(), loc),
                         );
                     }
@@ -138,6 +138,28 @@ pub(in crate::domains::storage_services) fn build_smart_fstab_card(
     }
 
     card
+}
+
+pub(super) fn smart_report_summary_badge_kind(devices: &[BlockDeviceHealthInfo]) -> BadgeKind {
+    let mut has_warn = false;
+    let mut has_healthy = false;
+    for dev in devices {
+        match dev.smart_status {
+            SmartHealthStatus::Failed => return BadgeKind::Err,
+            SmartHealthStatus::Warning => has_warn = true,
+            SmartHealthStatus::Healthy => has_healthy = true,
+            SmartHealthStatus::PermissionRequired
+            | SmartHealthStatus::ToolUnavailable
+            | SmartHealthStatus::Unsupported => {}
+        }
+    }
+    if has_warn {
+        BadgeKind::Warn
+    } else if has_healthy {
+        BadgeKind::Ok
+    } else {
+        BadgeKind::Neutral
+    }
 }
 
 pub(super) fn format_smart_fstab_summary(drives: usize, fstab_entries: usize, locale: UiLocale) -> String {

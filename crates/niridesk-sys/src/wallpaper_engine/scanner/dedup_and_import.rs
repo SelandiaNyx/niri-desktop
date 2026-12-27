@@ -82,12 +82,14 @@ pub fn parse_vdf_library_paths(vdf_text: &str) -> Vec<String> {
         }
         let mut val = String::new();
         let mut chars = rest[1..].chars();
+        let mut closed = false;
         while let Some(ch) = chars.next() {
             if ch == '\\' {
                 if let Some(escaped) = chars.next() {
                     val.push(escaped);
                 }
             } else if ch == '"' {
+                closed = true;
                 break;
             } else {
                 val.push(ch);
@@ -96,9 +98,12 @@ pub fn parse_vdf_library_paths(vdf_text: &str) -> Vec<String> {
                 break;
             }
         }
-        if val.starts_with('/')
+        if closed
+            && val.starts_with('/')
             && val.len() <= MAX_VDF_PATH_BYTES
-            && !val.bytes().any(|b| b < 0x20 || b == 0x7f)
+            && !val
+                .chars()
+                .any(|c| c.is_control() || is_bidi_or_format_char(c))
             && !out.contains(&val)
         {
             out.push(val);

@@ -6,9 +6,10 @@
 //!   avoidance, zero-capacity clamping, idempotent closes, and invariant stress tests.
 //! - `spawn_notification_relay` command routing, timed-out `Notify`/`Close` skipping, closed
 //!   `ui_tx`, and clean shutdown.
-//! - Whitespace-first collapsing (`\r`, `\n`, `\t`, and all 18 non-control Unicode whitespace
-//!   chars before `is_control()`), stripping of all 17 Bidi/invisible format chars and all 65
-//!   C0/DEL/C1 controls, RTL/ZWJ/combining behavior, overflow-safe caps, and zero-ellipsis truncation.
+//! - Whitespace-first collapsing (`\r`, `\n`, `\t`, `\x0B`, `\x0C`, `\u{0085}`, and all 18
+//!   non-control Unicode whitespace chars before `is_control()`), stripping of all 17 Bidi/invisible
+//!   format chars and remaining C0/DEL/C1 controls, RTL/ZWJ/combining behavior, overflow-safe caps,
+//!   and zero-ellipsis truncation.
 //! - Graceful no-op / empty-event degradation when every `DbusBridge` client is `None`.
 
 use tokio::sync::{mpsc, oneshot, watch};
@@ -569,16 +570,12 @@ fn sanitize_osd_text_strips_all_17_bidi_and_65_c0_c1_controls() {
     for ch in controls {
         seen += 1;
         let sample = format!("a{ch}b");
-        let expected = if matches!(ch, '\r' | '\n' | '\t') {
-            "a b"
-        } else {
-            "ab"
-        };
+        let expected = if ch.is_whitespace() { "a b" } else { "ab" };
         assert_eq!(sanitize_osd_text(&sample, 16), expected, "control {ch:?}");
     }
     assert_eq!(seen, 65);
 
-    assert_eq!(sanitize_osd_text("a\x0Bb\x0Cc\u{0085}d\0e", 32), "abcde");
+    assert_eq!(sanitize_osd_text("a\x0Bb\x0Cc\u{0085}d\0e", 32), "a b c de");
     assert_eq!(sanitize_osd_text("\t\n\ra\r\n\tb\tc\r\u{00A0}d\n", 32), "a b c d");
     assert_eq!(sanitize_osd_text("a\u{202E}\n\t\x00b", 32), "a b");
 }

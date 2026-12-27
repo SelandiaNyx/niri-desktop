@@ -525,10 +525,8 @@ fn greeter_wallpaper_validation_covers_formats_magic_and_symlinks() {
 
     // Exact 128 MiB size boundary via sparse file (`set_len` allocates zero data blocks).
     let at_limit = tmp.0.join("at_limit.png");
-    let f = fs::File::create(&at_limit).expect("create at_limit");
-    use std::io::Write;
-    let mut f = f;
-    f.write_all(b"\x89PNG\r\n\x1a\n").expect("write magic");
+    let mut f = fs::File::create(&at_limit).expect("create at_limit");
+    std::io::Write::write_all(&mut f, b"\x89PNG\r\n\x1a\n").expect("write magic");
     f.set_len(MAX_GREETER_WALLPAPER_BYTES).expect("set exact limit");
     assert!(validate_greeter_wallpaper_source(&at_limit).is_ok());
 
@@ -629,7 +627,7 @@ async fn async_polkit_entrypoints_reject_invalid_inputs_before_spawn() {
 
 #[test]
 fn validate_opened_wallpaper_file_rechecks_fd_size_bounds() {
-    use super::greeter_wallpaper::{GreeterImageFormat, validate_opened_wallpaper_file};
+    use super::greeter_wallpaper::{GreeterImageFormat, read_validated_wallpaper_bytes, validate_opened_wallpaper_file};
     use std::io::Write;
     let tmp = TempFixtureDir::new("acct-fd-size");
     for (name, len, expect_ok) in [
@@ -644,6 +642,9 @@ fn validate_opened_wallpaper_file_rechecks_fd_size_bounds() {
         let mut rd = fs::File::open(&p).expect("reopen");
         let res = validate_opened_wallpaper_file(&p, GreeterImageFormat::Png, &mut rd);
         assert_eq!(res.is_ok(), expect_ok, "{name} len={len}: {res:?}");
-        if !expect_ok { assert!(matches!(res, Err(SystemOpsError::Validation(m)) if m.contains("invalid size"))); }
+        if !expect_ok {
+            assert!(matches!(res, Err(SystemOpsError::Validation(m)) if m.contains("invalid size")));
+            assert!(matches!(read_validated_wallpaper_bytes(&p, GreeterImageFormat::Png), Err(SystemOpsError::Validation(m)) if m.contains("invalid size")));
+        }
     }
 }

@@ -4,13 +4,13 @@
 //! - **Isolation**: Pure in-memory unit tests; zero live Wayland/EGL, zero `env::set_var`, zero host paths.
 
 use niridesk_design::{ColorMode, EyeCareMode};
-use niridesk_ipc::stage::StageOsdState;
+use niridesk_ipc::stage::{StageOsdState, StageOsdTone};
 
 use super::super::multi_output::safe_phys_size;
 use super::state::{
-    MAX_FRACTIONAL_SCALE_120, MAX_LOGICAL_SURFACE_DIM, MAX_PENDING_POINTER_BUTTONS,
-    MAX_PENDING_POINTER_SCROLLS, MAX_PHYSICAL_SURFACE_DIM, MIN_FRACTIONAL_SCALE_120,
-    StageWaylandState, clamp_fractional_scale_120, clamp_logical_dim,
+    FeedbackSource, MAX_FRACTIONAL_SCALE_120, MAX_LOGICAL_SURFACE_DIM, MAX_PENDING_POINTER_BUTTONS,
+    MAX_PENDING_POINTER_SCROLLS, MAX_PHYSICAL_SURFACE_DIM, MIN_FRACTIONAL_SCALE_120, ScaleTarget,
+    StageWaylandState, SurfaceKind, clamp_fractional_scale_120, clamp_logical_dim,
 };
 use crate::cli::StageEdge;
 use crate::output_manager::OutputDescriptor;
@@ -18,6 +18,7 @@ use crate::overlay_layout::{
     OSD_SURFACE_HEIGHT_PX, OVERLAY_SHADOW_PAD_PX, build_osd_scene_in_width,
     compute_stage_osd_bottom_margin,
 };
+use crate::sanitize::is_bidi_or_invisible_format;
 
 const ALL_17_BIDI: [char; 17] = [
     '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
@@ -25,10 +26,11 @@ const ALL_17_BIDI: [char; 17] = [
     '\u{FEFF}',
 ];
 
+/// Exact 18 non-control, non-ASCII Unicode whitespace scalar values (`\u{0085}` belongs to C1).
 const UNICODE_WS_18: [char; 18] = [
-    '\u{0085}', '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
-    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}',
-    '\u{202F}', '\u{205F}',
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
 ];
 
 fn all_65_controls() -> impl Iterator<Item = char> {
@@ -367,4 +369,223 @@ fn osd_bottom_margin_clears_only_visible_bottom_rail_and_clamps_extremes() {
         compute_stage_osd_bottom_margin(i32::MAX, StageEdge::Bottom, true, i32::MAX),
         160 + 256 - pad
     );
+    // Exact clamp boundary values around [24, 160] margin and [0, 256] rail clearance.
+    for (m, z, expected) in [
+        (23, -1, 24 - pad),
+        (24, 0, 24 - pad),
+        (25, 1, 26 - pad),
+        (159, 255, 414 - pad),
+        (160, 256, 416 - pad),
+        (161, 257, 416 - pad),
+    ] {
+        assert_eq!(compute_stage_osd_bottom_margin(m, StageEdge::Bottom, true, z), expected);
+    }
+}
+
+#[test]
+fn canonical_unicode_sets_are_exact_and_pairwise_disjoint() {
+    let mut found_bidi: Vec<char> = Vec::new();
+    let mut found_ctrl: Vec<char> = Vec::new();
+    let mut found_non_ctrl_ws: Vec<char> = Vec::new();
+    for ch in (0_u32..=char::MAX as u32).filter_map(char::from_u32) {
+        if is_bidi_or_invisible_format(ch) {
+            found_bidi.push(ch);
+        }
+        if ch.is_control() {
+            found_ctrl.push(ch);
+        } else if !ch.is_ascii() && ch.is_whitespace() {
+            found_non_ctrl_ws.push(ch);
+        }
+    }
+    let expected_ctrl: Vec<char> = all_65_controls().collect();
+    assert_eq!(found_bidi.len(), 17);
+    assert_eq!(found_bidi, ALL_17_BIDI.to_vec());
+    assert_eq!(found_ctrl.len(), 65);
+    assert_eq!(found_ctrl, expected_ctrl);
+    assert_eq!(found_non_ctrl_ws.len(), 18);
+    assert_eq!(found_non_ctrl_ws, UNICODE_WS_18.to_vec());
+    assert!(!ALL_17_BIDI.iter().any(|c| expected_ctrl.contains(c)));
+    assert!(!ALL_17_BIDI.iter().any(|c| UNICODE_WS_18.contains(c)));
+    assert!(!UNICODE_WS_18.iter().any(|c| expected_ctrl.contains(c)));
+}
+
+#[test]
+fn state_markers_idle_flags_and_queue_overflow_edges_behave_deterministically() {
+    // Exhaustive marker enum distinctness including 0 and u32::MAX payloads.
+    let kinds = [
+        SurfaceKind::Background,
+        SurfaceKind::Rail,
+        SurfaceKind::Osd,
+        SurfaceKind::Tooltip,
+        SurfaceKind::SecondaryBg(0),
+        SurfaceKind::SecondaryBg(u32::MAX),
+        SurfaceKind::SecondaryRail(0),
+        SurfaceKind::SecondaryRail(u32::MAX),
+    ];
+    for (i, a) in kinds.iter().enumerate() {
+        for (j, b) in kinds.iter().enumerate() {
+            assert_eq!(a == b, i == j, "{a:?} vs {b:?}");
+        }
+    }
+    let targets = [
+        ScaleTarget::Primary,
+        ScaleTarget::Osd,
+        ScaleTarget::Tooltip,
+        ScaleTarget::Secondary(0),
+        ScaleTarget::Secondary(u32::MAX),
+    ];
+    for (i, a) in targets.iter().enumerate() {
+        for (j, b) in targets.iter().enumerate() {
+            assert_eq!(a == b, i == j, "{a:?} vs {b:?}");
+        }
+    }
+    assert_ne!(FeedbackSource::Surface, FeedbackSource::Default);
+
+    // Additional default flags on `StageWaylandState::new()`.
+    let mut state = StageWaylandState::new();
+    assert!(!state.outputs_changed && !state.blur_supported && !state.bg_needs_redraw);
+    assert!(!state.scale_changed && !state.dmabuf_feedback_done && !state.in_idle_phase);
+    assert!(!state.bg_frame_cb_pending && !state.bg_frame_cb_ready);
+    assert!(!state.rail_frame_cb_pending && !state.rail_frame_cb_ready);
+    assert!(!state.needs_redraw && state.rail_frame_cb.is_none());
+    assert!(state.main_device_dev_t.is_none() && state.rail_surface_id.is_none());
+    assert!(state.layout.is_none());
+    assert_eq!(
+        (state.frames_presented, state.frames_discarded, state.presentation_pending),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        (state.pointer_enters, state.pill_clicks, state.gap_clicks, state.shadow_pad_clicks),
+        (0, 0, 0, 0)
+    );
+
+    // Pointer position rejects quiet NaN payload while accepting subnormal finite coordinates.
+    let subnormal = f64::from_bits(1);
+    let quiet_nan = f64::from_bits(0x7FF8_0000_0000_0001);
+    assert!(state.record_pointer_position(subnormal, -subnormal));
+    assert!(!state.record_pointer_position(quiet_nan, 1.0));
+    assert_eq!((state.cursor_x.to_bits(), state.cursor_y.to_bits()), (subnormal.to_bits(), (-subnormal).to_bits()));
+
+    // Exact button queue boundary: 63 -> 64 accepted, 65 dropped (FIFO retention).
+    for i in 0..(MAX_PENDING_POINTER_BUTTONS - 1) {
+        state.push_pointer_button(i as u32, i as f64, 0.0);
+    }
+    state.push_pointer_button(u32::MAX, subnormal, f64::MAX);
+    assert_eq!(state.pending_pointer_buttons.len(), MAX_PENDING_POINTER_BUTTONS);
+    state.push_pointer_button(0, 1.0, 2.0);
+    assert_eq!(state.pending_pointer_buttons.len(), MAX_PENDING_POINTER_BUTTONS);
+    assert_eq!(state.pending_pointer_buttons.last().copied(), Some((u32::MAX, subnormal, f64::MAX)));
+
+    // Scroll queue: subnormal & exact +/-0.01 rejected; just outside accepted; cancellation merges to 0.0.
+    state.push_pointer_scroll(subnormal, 0.0, 0.0);
+    state.push_pointer_scroll(-subnormal, 0.0, 0.0);
+    assert!(state.pending_pointer_scrolls.is_empty());
+    state.push_pointer_scroll(0.01 + f64::EPSILON, 1.0, 2.0);
+    state.push_pointer_scroll(-0.01 - f64::EPSILON, 3.0, 4.0);
+    assert_eq!(state.pending_pointer_scrolls.len(), 2);
+    while state.pending_pointer_scrolls.len() < MAX_PENDING_POINTER_SCROLLS - 1 {
+        state.push_pointer_scroll(1.0, 0.0, 0.0);
+    }
+    state.push_pointer_scroll(15.0, 5.0, 6.0);
+    assert_eq!(state.pending_pointer_scrolls.len(), MAX_PENDING_POINTER_SCROLLS);
+    // NaN/Inf at cap do not perturb the tail.
+    state.push_pointer_scroll(quiet_nan, 9.0, 9.0);
+    state.push_pointer_scroll(f64::INFINITY, 9.0, 9.0);
+    assert_eq!(state.pending_pointer_scrolls.last().copied(), Some((15.0, 5.0, 6.0)));
+    // Exact finite cancellation merges to 0.0 and updates coordinates.
+    state.push_pointer_scroll(-15.0, 7.0, 8.0);
+    assert_eq!(state.pending_pointer_scrolls.last().copied(), Some((0.0, 7.0, 8.0)));
+    // `f64::MAX + (-10.0)` remains finite and updates tail.
+    if let Some(last) = state.pending_pointer_scrolls.last_mut() {
+        *last = (f64::MAX, 1.0, 2.0);
+    }
+    state.push_pointer_scroll(-10.0, 3.0, 4.0);
+    assert_eq!(state.pending_pointer_scrolls.last().copied(), Some((f64::MAX, 3.0, 4.0)));
+}
+
+#[test]
+fn osd_scene_covers_all_tones_swatches_viewport_bounds_and_flags_vt_ff_fusion_bug() {
+    let theme = niridesk_design::default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+
+    // Every tone variant renders cleanly with both dark (<110 lum) and bright (>=110 lum) swatches.
+    for tone in [StageOsdTone::Normal, StageOsdTone::Warn, StageOsdTone::Muted] {
+        for swatch in [None, Some([0, 0, 0]), Some([255, 255, 255])] {
+            let s = build_osd_scene_in_width(
+                &StageOsdState {
+                    title: String::new(),
+                    value_label: Some("   ".to_string()),
+                    progress: Some(0.5),
+                    swatch_rgb: swatch,
+                    tone,
+                    ..StageOsdState::default()
+                },
+                &theme,
+                Some(i32::MAX),
+            );
+            assert_eq!(s.geometry.surface_width, 16_384);
+            assert_eq!(s.meters.len(), 1);
+            assert!((s.meters[0].fill_fraction - 0.5).abs() < f32::EPSILON);
+            assert_eq!(s.texts.len(), 1); // whitespace-only value_label suppressed
+            let pill = s.geometry.pills[0].rect;
+            assert!((pill.x - (16_384 - pill.right())).abs() <= 1);
+        }
+    }
+
+    // Clamp progress boundaries and reject negative/zero/i32::MIN viewport widths safely.
+    for (raw, expected) in [(-0.5, 0.0), (0.0, 0.0), (1.0, 1.0), (2.5, 1.0)] {
+        let s = build_osd_scene_in_width(
+            &StageOsdState { progress: Some(raw), ..StageOsdState::default() },
+            &theme,
+            Some(i32::MIN),
+        );
+        assert_eq!(s.meters[0].fill_fraction, expected);
+        assert_eq!(s.geometry.surface_width, s.geometry.pills[0].rect.width + OVERLAY_SHADOW_PAD_PX * 2);
+    }
+
+    // Hostile icon_slot + title + value_label with all 17 Bidi, 65 controls, and 18 non-control WS.
+    let mut hostile = String::from("X");
+    hostile.extend(ALL_17_BIDI);
+    hostile.extend(all_65_controls());
+    hostile.extend(UNICODE_WS_18);
+    hostile.push('Y');
+    let clean = build_osd_scene_in_width(
+        &StageOsdState {
+            title: hostile.clone(),
+            value_label: Some(hostile.clone()),
+            icon_slot: Some(hostile),
+            ..StageOsdState::default()
+        },
+        &theme,
+        Some(1920),
+    );
+    for text in &clean.texts {
+        assert!(!text.text.chars().any(|c| ALL_17_BIDI.contains(&c) || c.is_control()));
+        assert!(!text.text.chars().any(|c| UNICODE_WS_18.contains(&c)));
+    }
+
+    // `niridesk-ipc/src/stage/types.rs` (`sanitize_label`) collapses VT (`\u{000B}`) and FF
+    // (`\u{000C}`) to ASCII spaces before non-whitespace control stripping.
+    let vt_ff = build_osd_scene_in_width(
+        &StageOsdState {
+            title: "A\x0BB\x0CC".to_string(),
+            ..StageOsdState::default()
+        },
+        &theme,
+        Some(1920),
+    );
+    assert_eq!(vt_ff.texts[0].text, "A B C");
+
+    // Verify `phys_size` rounding and exact saturation boundaries match `multi_output`.
+    let mut state = StageWaylandState::new();
+    for (s120, lw, lh, expected) in [
+        (59, 100, 100, (50, 50)),
+        (119, 120, 120, (119, 119)),
+        (180, 1, 3, (2, 5)),
+        (479, 4096, 4096, (16_350, 16_350)),
+        (480, 4096, 4096, (MAX_PHYSICAL_SURFACE_DIM, MAX_PHYSICAL_SURFACE_DIM)),
+    ] {
+        state.fractional_scale_120 = s120;
+        assert_eq!(state.phys_size(lw, lh), expected);
+        assert_eq!(safe_phys_size(lw, lh, s120), expected);
+    }
 }

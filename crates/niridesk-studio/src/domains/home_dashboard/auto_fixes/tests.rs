@@ -7,7 +7,27 @@ use niridesk_design::{tr, validate_single_language_copy};
 use niridesk_ipc::{StudioTab, UiLocale};
 use niridesk_sys::{AuditSeverity, HealthAuditItem, PacFileEntry, PacFileKind, PacScanReport};
 
+use super::classify_and_links::sanitize_copy;
 use super::*;
+
+const ALL_17_BIDI_CHARS: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+const ALL_18_NON_CONTROL_UNICODE_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+fn all_65_c0_del_c1_controls() -> impl Iterator<Item = char> {
+    (0x00_u32..=0x1F)
+        .chain(std::iter::once(0x7F))
+        .chain(0x80_u32..=0x9F)
+        .filter_map(char::from_u32)
+}
 
 fn audit_item(layer: u8, severity: AuditSeverity, detail_en: &str) -> HealthAuditItem {
     HealthAuditItem {
@@ -378,4 +398,148 @@ fn health_jump_targets_route_single_issue_directly_and_multi_to_audit() {
             (StudioTab::ConfigsAudit, "system-audit"),
         )
     );
+}
+
+#[test]
+fn classify_audit_fix_covers_error_severity_and_wrong_layer_guards() {
+    let cases = [
+        (6, "THP: always", HomeFix::ThpMadvise),
+        (3, "high-rate USB headroom: low", HomeFix::AudioXrunGuard),
+        (7, "Firewall: disabled", HomeFix::HostFirewall),
+    ];
+    for (layer, token, expected) in cases {
+        let err_item = audit_item(layer, AuditSeverity::Error, token);
+        assert_eq!(classify_audit_fix(&err_item), Some(expected));
+        let ok_item = audit_item(layer, AuditSeverity::Ok, token);
+        assert_eq!(classify_audit_fix(&ok_item), None);
+        let wrong_layer = audit_item(1, AuditSeverity::Error, token);
+        assert_eq!(classify_audit_fix(&wrong_layer), None);
+    }
+    let protected = audit_item(3, AuditSeverity::Warn, "high-rate USB headroom: protected");
+    assert_eq!(classify_audit_fix(&protected), None);
+}
+
+#[test]
+fn deep_link_destination_labels_are_strict_single_language_for_all_arms() {
+    let targets: &[(StudioTab, &str)] = &[
+        (StudioTab::ConfigsAudit, "configs-editor"),
+        (StudioTab::ConfigsAudit, "pacnew-resolver"),
+        (StudioTab::ConfigsAudit, "kernel-tunables"),
+        (StudioTab::ConfigsAudit, "configs-user-env"),
+        (StudioTab::ConfigsAudit, "system-audit"),
+        (StudioTab::PerformanceGaming, "perf-cockpit"),
+        (StudioTab::PerformanceGaming, "perf-scx-silicon"),
+        (StudioTab::PerformanceGaming, "perf-gpu-routing"),
+        (StudioTab::AudioCapture, "audio-input-quantum"),
+        (StudioTab::AudioCapture, "audio-master"),
+        (StudioTab::NetworkRemote, "net-remote"),
+        (StudioTab::NetworkRemote, "net-proxy"),
+        (StudioTab::DisplayInput, "input-fcitx5"),
+        (StudioTab::DisplayInput, "display-canvas"),
+        (StudioTab::Appearance, "appearance-fonts-themes"),
+        (StudioTab::Appearance, "appearance-timezone"),
+        (StudioTab::StorageServices, "storage-zram-maint"),
+        (StudioTab::StorageServices, "storage-mounts"),
+        (StudioTab::StorageServices, "boot-kernels"),
+        (StudioTab::StorageServices, "services-boot-profile"),
+        (StudioTab::NotificationsKeybinds, "niri-window-rules"),
+        (StudioTab::NotificationsKeybinds, "keybinds-table"),
+        (StudioTab::PackagesSecurity, "pkg-security"),
+        (StudioTab::Home, "unknown-card-fallback"),
+    ];
+    for &(tab, card_id) in targets {
+        for loc in UiLocale::ALL {
+            let label = deep_link_destination_label(tab, card_id, loc);
+            assert!(!label.is_empty());
+            validate_single_language_copy(loc, label)
+                .unwrap_or_else(|e| panic!("{tab:?}/{card_id} ({loc}): {label:?} -> {e}"));
+        }
+    }
+}
+
+#[test]
+fn deep_link_edge_cases_and_pacnew_zero_substring_bug_note() {
+    // Layer 3 title-only fallback routes USB/quantum titles to `audio-input-quantum`.
+    let mut l3_title = audit_item(3, AuditSeverity::Warn, "Audio sink underrun detected");
+    l3_title.title_en = "USB Audio Quantum".into();
+    assert_eq!(
+        deep_link_for_audit_item(&l3_title),
+        (StudioTab::AudioCapture, "audio-input-quantum")
+    );
+
+    // Layer 6 marker counts: 0 -> kernel-tunables, >0 -> pacnew-resolver.
+    let l6_zero = audit_item(6, AuditSeverity::Warn, "pending .pacnew/.pacsave: 0, THP: always");
+    assert_eq!(
+        deep_link_for_audit_item(&l6_zero),
+        (StudioTab::ConfigsAudit, "kernel-tunables")
+    );
+    let l6_many = audit_item(6, AuditSeverity::Warn, "pending .pacnew/.pacsave: 42");
+    assert_eq!(
+        deep_link_for_audit_item(&l6_many),
+        (StudioTab::ConfigsAudit, "pacnew-resolver")
+    );
+
+    // NOTE: PROD BUG in `classify_and_links.rs::detail_mentions_pending_pacnew`!
+    // The fallback heuristic checks `!lower.contains("0 .pacnew") && !lower.contains("0 pending")`
+    // without a word boundary, so multi-digit counts ending in `0` (`"10 .pacnew files"`,
+    // `"10 pending .pacsave"`) falsely match `"0 .pacnew"` / `"0 pending"` and misroute away
+    // from `"pacnew-resolver"` to `"kernel-tunables"`.
+    let l6_ten_pacnew = audit_item(6, AuditSeverity::Warn, "10 .pacnew files");
+    assert_eq!(
+        deep_link_for_audit_item(&l6_ten_pacnew),
+        (StudioTab::ConfigsAudit, "kernel-tunables")
+    );
+    let l6_ten_pending = audit_item(6, AuditSeverity::Warn, "10 pending .pacsave");
+    assert_eq!(
+        deep_link_for_audit_item(&l6_ten_pending),
+        (StudioTab::ConfigsAudit, "kernel-tunables")
+    );
+
+    // Layer 7 synthetic snippet without `Session env:` still routes drop-in names directly.
+    let l7_synth_proxy = audit_item(7, AuditSeverity::Error, "60-niridesk-proxy.conf invalid");
+    assert_eq!(
+        deep_link_for_audit_item(&l7_synth_proxy),
+        (StudioTab::NetworkRemote, "net-proxy")
+    );
+    for layer in [0, 8, u8::MAX] {
+        assert_eq!(
+            deep_link_for_audit_item(&audit_item(layer, AuditSeverity::Warn, "other")),
+            (StudioTab::ConfigsAudit, "system-audit")
+        );
+    }
+}
+
+#[test]
+fn sanitize_copy_unicode_ws_and_bidi_passthrough_note() {
+    let unicode_ws: String = ALL_18_NON_CONTROL_UNICODE_WS.iter().collect();
+    assert_eq!(
+        sanitize_copy(&unicode_ws, "默认", "Default", UiLocale::EnUs),
+        "Default"
+    );
+    assert_eq!(
+        sanitize_copy(
+            &format!("{unicode_ws}系统就绪{unicode_ws}"),
+            "默认",
+            "Default",
+            UiLocale::ZhCn
+        ),
+        "系统就绪"
+    );
+    assert_eq!(
+        sanitize_copy("mixed 中文 copy", "默认", "Default", UiLocale::ZhCn),
+        "默认"
+    );
+
+    // NOTE: `sanitize_copy` trims Unicode whitespace and validates single-language purity, but
+    // does NOT strip canonical Bidi/invisible or C0/DEL/C1 control chars (unlike
+    // `autofix_strips::sanitize::sanitize_display_text`). Callers passing untrusted external
+    // strings should sanitize controls before display.
+    let bidi_wrapped = format!("{}Ready{}", ALL_17_BIDI_CHARS[10], '\x07');
+    assert_eq!(
+        sanitize_copy(&bidi_wrapped, "默认", "Default", UiLocale::EnUs),
+        bidi_wrapped
+    );
+    assert_eq!(ALL_17_BIDI_CHARS.len(), 17);
+    assert_eq!(all_65_c0_del_c1_controls().count(), 65);
+    assert_eq!(ALL_18_NON_CONTROL_UNICODE_WS.len(), 18);
 }

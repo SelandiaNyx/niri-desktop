@@ -37,7 +37,7 @@ pub(crate) fn is_safe_token_name(s: &str) -> bool {
         && !s.chars().any(|c| {
             c.is_control()
                 || is_bidi_format_char(c)
-                || matches!(c, '\0' | ';' | '{' | '}' | '"' | '\'' | '\\')
+                || matches!(c, '\0' | ';' | '{' | '}' | '"' | '\'' | '\\' | '\u{2028}' | '\u{2029}')
         })
 }
 

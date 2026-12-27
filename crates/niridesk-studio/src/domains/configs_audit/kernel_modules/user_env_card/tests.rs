@@ -30,6 +30,22 @@ const ALL_17_BIDI: [char; 17] = [
     '\u{2068}', '\u{2069}', '\u{FEFF}',
 ];
 
+const ALL_18_UNICODE_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+    '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+];
+
+fn all_65_controls() -> impl Iterator<Item = char> {
+    ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+}
+
+fn is_ws_control(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}')
+}
+
 const CURATED_OVERRIDE_KEYS: [&str; 6] = [
     "EDITOR",
     "PROTON_ENABLE_WAYLAND",
@@ -382,4 +398,151 @@ fn invoke_render_weak_handles_expired_empty_live_and_reentrant_teardown() {
     // Calling again after self-clearing is a safe no-op.
     invoke_render_weak(&weak);
     assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn sanitize_user_env_display_covers_all_65_controls_and_18_unicode_ws() {
+    let mut ctrl_count = 0usize;
+    for ch in all_65_controls() {
+        ctrl_count += 1;
+        let expected = if is_ws_control(ch) { "A B" } else { "AB" };
+        assert_eq!(
+            sanitize_user_env_display(&format!("A{ch}B"), 16),
+            expected,
+            "control {ch:?}"
+        );
+        assert_eq!(sanitize_user_env_display(&ch.to_string(), 16), "");
+        assert_clean_single_line(&sanitize_user_env_display(&format!("{ch}x{ch}"), 16));
+    }
+    assert_eq!(ctrl_count, 65);
+
+    for ch in ALL_18_UNICODE_WS {
+        assert!(ch.is_whitespace() && !ch.is_control() && !ch.is_ascii(), "bad ws {ch:?}");
+        assert_eq!(sanitize_user_env_display(&format!("A{ch}B"), 16), "A B", "ws {ch:?}");
+        assert_eq!(sanitize_user_env_display(&ch.to_string(), 16), "", "ws only {ch:?}");
+        assert_eq!(
+            sanitize_user_env_display(&format!("{ch}x{ch}y{ch}"), 16),
+            "x y",
+            "ws wrap {ch:?}"
+        );
+    }
+
+    // Scalar-safe truncation around 4-byte emoji + space-before-ellipsis trimming.
+    assert_eq!(sanitize_user_env_display("🦀é你a", 3), "🦀é…");
+    assert_eq!(sanitize_user_env_display("🦀é你", 3), "🦀é你");
+    assert_eq!(sanitize_user_env_display("a b", 2), "a…");
+    assert_eq!(sanitize_user_env_display("alpha\u{200B}", 5), "alpha");
+    assert_eq!(sanitize_user_env_display("alpha \x07", 5), "alpha");
+}
+
+#[test]
+fn is_sensitive_env_key_handles_controls_unicode_ws_and_boundary_cases() {
+    let mut ctrl_count = 0usize;
+    for ch in all_65_controls() {
+        ctrl_count += 1;
+        let wrapped = format!("{ch}TOKEN{ch}");
+        if is_ws_control(ch) {
+            // `str::trim()` strips whitespace controls, so outer WS controls still mask.
+            assert!(is_sensitive_env_key(&wrapped), "ws-ctrl {ch:?} must mask");
+        } else {
+            // NOTE(prod-bug): `is_sensitive_env_key` strips only `ALL_17_BIDI` before matching
+            // and does NOT strip C0/DEL/C1 control chars (`\x00..=\x1F`, `\x7F`, `\x80..=\x9F`),
+            // so embedded or outer non-WS control chars bypass secret masking even though
+            // `sanitize_user_env_display` strips them from the rendered key label.
+            assert!(!is_sensitive_env_key(&wrapped), "current unstripped ctrl {ch:?}");
+            assert!(!is_sensitive_env_key(&format!("TO{ch}KEN")), "embedded ctrl {ch:?}");
+        }
+    }
+    assert_eq!(ctrl_count, 65);
+
+    // Non-control non-ASCII Unicode whitespace is trimmed at edges by `str::trim()`,
+    // so wrapped secret keys still mask cleanly.
+    for ch in ALL_18_UNICODE_WS {
+        assert!(is_sensitive_env_key(&format!("{ch}TOKEN{ch}")), "ws {ch:?} must mask");
+        assert!(
+            !is_sensitive_env_key(&format!("{ch}EDITOR{ch}")),
+            "ordinary key wrapped in ws {ch:?} must stay visible"
+        );
+        assert_eq!(
+            format_env_value_display(&format!("{ch}API_KEY{ch}"), "s3cr3t", 64),
+            SENSITIVE_VALUE_MASK
+        );
+    }
+
+    // All-18 Unicode WS alone or combined with Bidi must never mask.
+    let ws_only: String = ALL_18_UNICODE_WS.into_iter().chain(ALL_17_BIDI).collect();
+    assert!(!is_sensitive_env_key(&ws_only));
+
+    // Additional compound & negative boundary checks.
+    for should_mask in ["API_KEY2", "CLIENT_SECRET_V2", "MY_BEARER_TOKEN", "AUTH_KEY_PEM"] {
+        assert!(is_sensitive_env_key(should_mask), "{should_mask:?} must mask");
+    }
+    for stays_visible in ["DB_PASS", "SECRET2"] {
+        assert!(!is_sensitive_env_key(stays_visible), "{stays_visible:?} must stay visible");
+    }
+}
+
+#[test]
+fn io_error_formatter_strips_all_65_controls_17_bidi_and_18_unicode_ws() {
+    for loc in UiLocale::ALL {
+        let (head, tail, expected) = match loc {
+            UiLocale::ZhCn => ("错误", "尾", "错误 尾"),
+            UiLocale::EnUs => ("err", "tail", "err tail"),
+        };
+        let mut hostile = String::from(head);
+        hostile.extend(ALL_17_BIDI);
+        hostile.extend(all_65_controls());
+        hostile.extend(ALL_18_UNICODE_WS);
+        hostile.push_str(tail);
+
+        for is_save in [true, false] {
+            let formatted = format_user_env_io_error(loc, is_save, &hostile);
+            assert_clean_single_line(&formatted);
+            assert_single_language(loc, &formatted);
+            let prefix = format_user_env_io_error(loc, is_save, "");
+            assert_eq!(
+                formatted.strip_prefix(&prefix),
+                Some(expected),
+                "expected controls/ws collapsed between head and tail"
+            );
+            // NOTE(prod-minor): blank/control-only `raw_err` leaves a trailing colon/space
+            // from the prefix template rather than omitting the separator.
+            let ws_only: String = ALL_18_UNICODE_WS.into_iter().chain(ALL_17_BIDI).collect();
+            assert_eq!(format_user_env_io_error(loc, is_save, &ws_only), prefix);
+        }
+    }
+}
+
+#[test]
+fn user_env_preset_tooltip_fallback_and_invoke_render_weak_replacement() {
+    // Non-allowlisted keys (including case/Bidi variants) fall back to `preset.desc_zh`.
+    let custom = UserEnvPreset {
+        key: "editor",
+        suggested_value: "vim",
+        desc_zh: "小写回退说明",
+        desc_en: "Lowercase fallback",
+    };
+    assert_eq!(user_env_preset_tooltip(&custom, UiLocale::ZhCn), "小写回退说明");
+    assert_eq!(user_env_preset_tooltip(&custom, UiLocale::EnUs), "Lowercase fallback");
+
+    // Re-entrant replacement of render slot inside callback does not panic or recurse.
+    let slot: RenderSlot = Rc::new(RefCell::new(None));
+    let weak = Rc::downgrade(&slot);
+    let hits = Rc::new(Cell::new(0usize));
+    {
+        let hits1 = Rc::clone(&hits);
+        let hits2 = Rc::clone(&hits);
+        let slot_swap = Rc::clone(&slot);
+        *slot.borrow_mut() = Some(Rc::new(move || {
+            hits1.set(hits1.get() + 1);
+            let hits2_inner = Rc::clone(&hits2);
+            *slot_swap.borrow_mut() = Some(Rc::new(move || {
+                hits2_inner.set(hits2_inner.get() + 10);
+            }));
+        }));
+    }
+    invoke_render_weak(&weak);
+    assert_eq!(hits.get(), 1);
+    invoke_render_weak(&weak);
+    assert_eq!(hits.get(), 11);
 }

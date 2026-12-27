@@ -6,12 +6,13 @@ use std::path::PathBuf;
 
 use niridesk_design::{contains_cjk, tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{DiskTelemetry, DriveMediaKind, SmartHealthStatus};
+use niridesk_sys::{BlockDeviceHealthInfo, DiskTelemetry, DriveMediaKind, SmartHealthStatus};
 
 use super::cleaner_card::format_cache_stat;
 use super::mounts_card::{MAX_ERROR_DISPLAY_CHARS, count_unique_filesystems, sanitize_display_text};
 use super::smart_fstab_card::{
-    drive_media_badge, format_smart_fstab_summary, smart_status_badge_spec,
+    drive_media_badge, format_smart_fstab_summary, smart_report_summary_badge_kind,
+    smart_status_badge_spec,
 };
 use crate::domains::BadgeKind;
 
@@ -487,4 +488,61 @@ fn reexported_sanitize_display_text_enforces_truncation_ellipsis_and_idempotence
         assert!(!has_control_or_bidi(&once));
         assert_eq!(sanitize_display_text(&once, limit), once);
     }
+}
+
+#[test]
+fn smart_report_summary_badge_kind_follows_worst_drive_health() {
+    let mk_dev = |smart_status| BlockDeviceHealthInfo {
+        name: "nvme0n1".into(),
+        dev_path: "/dev/nvme0n1".into(),
+        model: "Model".into(),
+        serial: None,
+        firmware_rev: None,
+        transport: "nvme".into(),
+        media_kind: DriveMediaKind::NvmeSsd,
+        rotational: false,
+        size_bytes: 1024,
+        temp_c: None,
+        temp_crit_c: None,
+        nvme_wear_percent_used: None,
+        nvme_available_spare_percent: None,
+        power_on_hours: None,
+        media_errors: None,
+        pcie_link_speed: None,
+        nvme_state: None,
+        smart_status,
+        smart_detail: None,
+    };
+
+    assert_eq!(smart_report_summary_badge_kind(&[]), BadgeKind::Neutral);
+    assert_eq!(
+        smart_report_summary_badge_kind(&[
+            mk_dev(SmartHealthStatus::PermissionRequired),
+            mk_dev(SmartHealthStatus::ToolUnavailable),
+            mk_dev(SmartHealthStatus::Unsupported),
+        ]),
+        BadgeKind::Neutral
+    );
+    assert_eq!(
+        smart_report_summary_badge_kind(&[
+            mk_dev(SmartHealthStatus::Healthy),
+            mk_dev(SmartHealthStatus::PermissionRequired),
+        ]),
+        BadgeKind::Ok
+    );
+    assert_eq!(
+        smart_report_summary_badge_kind(&[
+            mk_dev(SmartHealthStatus::Healthy),
+            mk_dev(SmartHealthStatus::Warning),
+        ]),
+        BadgeKind::Warn
+    );
+    assert_eq!(
+        smart_report_summary_badge_kind(&[
+            mk_dev(SmartHealthStatus::Healthy),
+            mk_dev(SmartHealthStatus::Warning),
+            mk_dev(SmartHealthStatus::Failed),
+        ]),
+        BadgeKind::Err
+    );
 }

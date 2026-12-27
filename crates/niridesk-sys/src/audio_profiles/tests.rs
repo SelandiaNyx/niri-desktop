@@ -512,13 +512,21 @@ fn echo_cancel_write_and_probe_handle_corrupt_oversized_and_blocked_paths() {
     assert!(oversized.conf_installed);
     assert_eq!(oversized.options, EchoCancelOptions::default());
 
-    // Dangling symlink at conf_path must be rejected without following or deleting.
+    // Dangling and live symlinks at conf_path must be rejected by both write and probe.
     fs::remove_file(&conf_path).unwrap();
     let missing_target = tmp.path().join("does-not-exist.conf");
     symlink(&missing_target, &conf_path).unwrap();
     let err = write_echo_cancel_conf_in(false, tmp.path(), &EchoCancelOptions::default()).unwrap_err();
     assert!(matches!(err, AudioError::Io(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied));
     assert!(fs::symlink_metadata(&conf_path).is_ok());
+    assert!(!probe_echo_cancel_status_in(tmp.path(), false, true, true, EasyEffectsStatus::default()).conf_installed);
+    let real_target = tmp.path().join("real-target.conf");
+    fs::write(&real_target, "libpipewire-module-echo-cancel\nmonitor.mode = false\n").unwrap();
+    fs::remove_file(&conf_path).unwrap();
+    symlink(&real_target, &conf_path).unwrap();
+    let sym_st = probe_echo_cancel_status_in(tmp.path(), false, true, true, EasyEffectsStatus::default());
+    assert!(!sym_st.conf_installed);
+    assert_eq!(sym_st.options, EchoCancelOptions::default());
 
     // Parent path blocked by regular file must return Err on enable.
     let blocked = TempDir::new("niridesk-echo-cancel-blocked");

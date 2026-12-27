@@ -250,7 +250,7 @@ fn format_coredump_tile_covers_boundary_counts_sanitizes_size_and_locales() {
     assert_eq!(format_coredump_tile(UiLocale::ZhCn, 0, "0 B"), "0 个 · 0 B");
     assert_eq!(format_coredump_tile(UiLocale::EnUs, 0, "0 B"), "0 dumps · 0 B");
     assert_eq!(format_coredump_tile(UiLocale::ZhCn, 1, "4.2 MB"), "1 个 · 4.2 MB");
-    assert_eq!(format_coredump_tile(UiLocale::EnUs, 1, "4.2 MB"), "1 dumps · 4.2 MB");
+    assert_eq!(format_coredump_tile(UiLocale::EnUs, 1, "4.2 MB"), "1 dump · 4.2 MB");
     let max_str = usize::MAX.to_string();
     assert!(format_coredump_tile(UiLocale::EnUs, usize::MAX, "99 GiB").contains(&max_str));
     assert!(format_coredump_tile(UiLocale::ZhCn, 42, "").contains("42"));
@@ -403,10 +403,9 @@ fn sanitize_multiline_text_handles_18_non_control_ws_and_prev_cr_edges() {
         );
     }
 
-    // NOTE: `truncate_chars` only strips `[' ', '\n', '\t']` before appending '…', so truncating
-    // immediately after a non-ASCII Unicode whitespace like U+00A0 or U+3000 preserves it.
-    assert_eq!(sanitize_multiline_text("a\u{00A0}bc", 3), "a\u{00A0}…");
-    assert_eq!(sanitize_multiline_text("a\u{3000}bc", 3), "a\u{3000}…");
+    // `truncate_chars` pops any Unicode `char::is_whitespace()` before appending `'…'`.
+    assert_eq!(sanitize_multiline_text("a\u{00A0}bc", 3), "a…");
+    assert_eq!(sanitize_multiline_text("a\u{3000}bc", 3), "a…");
 
     let cr_cases: [MultilineCase<'_>; 6] = [
         ("\r", 16, ""),
@@ -475,24 +474,24 @@ fn format_snapper_coredump_and_restore_cover_exact_length_and_grammar_notes() {
         format!("{cjk_cfg_exact} · 5 个快照")
     );
 
-    // NOTE: English formatters currently use plural nouns even when `count == 1`
-    // ("1 snapshots", "1 dumps", "1 changed files"). Flagged here without modifying prod code.
+    // English formatters use singular nouns when `count == 1`.
     assert_eq!(
         format_snapper_tile(UiLocale::EnUs, "root", 1),
-        "root · 1 snapshots"
+        "root · 1 snapshot"
     );
+    assert_eq!(format_snapper_tile(UiLocale::EnUs, "", 1), "1 snapshot");
     assert_eq!(
         format_diff_header(UiLocale::EnUs, 3, 1),
-        "Snapshot #3 diff: 1 changed files (showing up to 30)"
+        "Snapshot #3 diff: 1 changed file (showing up to 30)"
     );
 
-    // NOTE: `format_coredump_tile` leaves a trailing " · " when `size_label` is empty or
-    // invisible-only (unlike `format_snapper_tile`, which omits the separator when cfg is empty).
-    assert_eq!(format_coredump_tile(UiLocale::ZhCn, 7, ""), "7 个 · ");
+    // `format_coredump_tile` omits " · " when `size_label` is empty or invisible-only.
+    assert_eq!(format_coredump_tile(UiLocale::ZhCn, 7, ""), "7 个");
     assert_eq!(
         format_coredump_tile(UiLocale::EnUs, 7, "\u{202E}\x07"),
-        "7 dumps · "
+        "7 dumps"
     );
+    assert_eq!(format_coredump_tile(UiLocale::EnUs, 1, ""), "1 dump");
 
     // Coredump size cap = 32.
     let size_exact = "s".repeat(32);

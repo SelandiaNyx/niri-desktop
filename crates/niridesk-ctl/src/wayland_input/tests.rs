@@ -429,12 +429,19 @@ fn safety_gate_short_circuits_and_rejects_malformed_auth_values_and_json() {
         );
     }
 
-    // NOTE: `verify_nested_niri_outputs_json` only checks `lower.starts_with("winit") ||
-    // lower.starts_with("headless")`, so a virtual-prefix key carrying trailing Bidi/control
-    // chars currently passes the JSON gate.
-    assert!(verify_nested_niri_outputs_json(
+    // Virtual-prefix keys carrying any C0/C1 control or canonical 17 Bidi char must fail closed.
+    assert!(!verify_nested_niri_outputs_json(
         "{\"Ok\":{\"Outputs\":{\"winit-0\\u202EDP-1\":{}}}}"
     ));
+    for ch in c0_c1_controls().into_iter().chain(BIDI_CONTROLS) {
+        let key = format!("winit-0{ch}tail");
+        let payload = serde_json::json!({ "Ok": { "Outputs": { key: {} } } }).to_string();
+        assert!(
+            !verify_nested_niri_outputs_json(&payload),
+            "expected rejection for control/Bidi char U+{:04X}",
+            ch as u32
+        );
+    }
 }
 
 #[test]
@@ -547,9 +554,21 @@ fn unicode_controls_bidi_and_ws_never_panic_display_validation_or_keymap() {
         assert_eq!(gdk_keyval_to_evdev(*ch as u32), EVDEV_KEY_A);
     }
 
-    // NOTE: `find_niri_sockets_for_wayland_display("sub/wayland-1")` uses `Path::file_name()`
-    // rather than rejecting embedded `/` separators; verified not to panic for path-like input.
-    let _ = find_niri_sockets_for_wayland_display("sub/wayland-1");
+    // Path separators (`/` / `\`), NUL, and `..` must be rejected directly instead of taking basename.
+    for bad in [
+        "sub/wayland-1",
+        "/wayland-1",
+        "sub\\wayland-1",
+        "wayland-1\0evil",
+        "a..b",
+        "..wayland-1",
+        "wayland-1..",
+    ] {
+        assert!(
+            find_niri_sockets_for_wayland_display(bad).is_empty(),
+            "expected rejection for path-like display {bad:?}"
+        );
+    }
 }
 
 #[test]

@@ -88,7 +88,7 @@ fn sanitize_strips_all_17_bidi_chars_individually_and_keeps_safe_neighbors() {
 }
 
 #[test]
-fn sanitize_handles_all_65_c0_c1_controls_and_flags_vt_ff_nel_divergence() {
+fn sanitize_handles_all_65_c0_c1_controls_and_matches_canonical_vt_ff_nel() {
     let controls = all_65_c0_c1_controls();
     for ch in controls {
         let solo = ch.to_string();
@@ -99,22 +99,19 @@ fn sanitize_handles_all_65_c0_c1_controls_and_flags_vt_ff_nel_divergence() {
         let between_out = sanitize_keybind_display_text(&between, 64);
         assert!(!has_control_or_bidi(&between_out), "control U+{:04X} leaked", ch as u32);
 
-        if matches!(ch, '\t' | '\n' | '\r') {
+        if matches!(ch, '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}') {
             assert_eq!(between_out, "left right", "U+{:04X} should collapse to space", ch as u32);
         } else {
             assert_eq!(between_out, "leftright", "U+{:04X} should be stripped", ch as u32);
         }
     }
 
-    // NOTE: Prod divergence vs canonical `niridesk_sys::text_sanitize::sanitize_single_line`:
-    // VT (\x0B), FF (\x0C), and NEL (\u{0085}) satisfy both `is_control()` and `is_whitespace()`.
-    // `sanitize_keybind_display_text` only special-cases `\r`, `\n`, `\t`, so VT/FF/NEL are
-    // stripped without inserting a space (fusing adjacent tokens), whereas canonical
-    // `sanitize_single_line` checks `is_whitespace()` first and inserts `' '`.
+    // Matches canonical `niridesk_sys::text_sanitize::sanitize_single_line`:
+    // VT (\x0B), FF (\x0C), and NEL (\u{0085}) collapse to `' '` before control filtering.
     assert_eq!(sanitize_single_line("tok\x0Bsep\x0Cmid\u{0085}end", 64), "tok sep mid end");
     assert_eq!(
         sanitize_keybind_display_text("tok\x0Bsep\x0Cmid\u{0085}end", 64),
-        "toksepmidend"
+        "tok sep mid end"
     );
 }
 

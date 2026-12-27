@@ -372,11 +372,10 @@ fn token_name_blocks_all_65_controls_checks_unicode_ws_and_byte_length_bounds() 
     for ch in ALL_18_NON_CONTROL_WS {
         assert!(ch.is_whitespace() && !ch.is_control());
     }
-    // NOTE: `is_safe_token_name` currently relies on `char::is_control()` and `is_bidi_format_char()`,
-    // so Unicode line/paragraph separators U+2028 and U+2029 are NOT rejected even though some
-    // CSS/INI/KDL parsers treat them as line breaks.
-    assert!(is_safe_token_name("Font\u{2028}Name"));
-    assert!(is_safe_token_name("Font\u{2029}Name"));
+    // Unicode line/paragraph separators U+2028 and U+2029 are explicitly rejected because
+    // some CSS/INI/KDL parsers treat them as line breaks.
+    assert!(!is_safe_token_name("Font\u{2028}Name"));
+    assert!(!is_safe_token_name("Font\u{2029}Name"));
 
     // Byte-length boundary is strictly `<= 128` UTF-8 bytes (not chars).
     assert!(is_safe_token_name(&"a".repeat(128)));

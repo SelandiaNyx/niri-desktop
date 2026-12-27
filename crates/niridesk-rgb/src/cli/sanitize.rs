@@ -14,7 +14,7 @@ pub(super) const MAX_DISPLAY_TEXT_CHARS: usize = 512;
 /// Maximum byte length accepted for unsigned ASCII integer CLI arguments (`u8`/`u16`).
 pub(super) const MAX_UINT_TOKEN_BYTES: usize = 10;
 
-/// Strip ANSI CSI escapes, canonical 17-char Unicode Bidi/format scalars, and control characters
+/// Strip ANSI CSI/OSC escapes, canonical 17-char Unicode Bidi/format scalars, and control characters
 /// from single-line CLI display/error strings, collapsing whitespace runs and capping length to
 /// `max_chars`.
 pub(super) fn sanitize_cli_text(raw: &str, max_chars: usize) -> String {
@@ -28,13 +28,28 @@ pub(super) fn sanitize_cli_text(raw: &str, max_chars: usize) -> String {
 
     while let Some(ch) = chars.next() {
         if ch == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                let _ = chars.next();
-                for seq_ch in chars.by_ref() {
-                    if ('@'..='~').contains(&seq_ch) {
-                        break;
+            match chars.peek() {
+                Some(&'[') => {
+                    let _ = chars.next();
+                    for seq_ch in chars.by_ref() {
+                        if ('@'..='~').contains(&seq_ch) {
+                            break;
+                        }
                     }
                 }
+                Some(&']') => {
+                    let _ = chars.next();
+                    while let Some(seq_ch) = chars.next() {
+                        if seq_ch == '\x07' || seq_ch == '\u{009C}' {
+                            break;
+                        }
+                        if seq_ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
             }
             continue;
         }

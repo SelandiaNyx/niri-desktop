@@ -17,7 +17,7 @@
 //!   to returning `raw_css` rather than panicking in release builds.
 
 use crate::gtk_css::niridesk_css_tokens;
-use crate::tokens::ResolvedTheme;
+use crate::tokens::{ResolvedTheme, is_bidi_format_char};
 
 use super::CssFlattenError;
 use super::color_mix::{find_ascii_ci, find_matching_paren, resolve_all_color_mixes};
@@ -49,7 +49,13 @@ pub fn flatten_niridesk_css(raw_css: &str, theme: &ResolvedTheme) -> String {
 }
 
 fn is_css_ident_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || (!ch.is_ascii() && !ch.is_whitespace())
+    ch.is_ascii_alphanumeric()
+        || ch == '-'
+        || ch == '_'
+        || (!ch.is_ascii()
+            && !ch.is_whitespace()
+            && !ch.is_control()
+            && !is_bidi_format_char(ch))
 }
 
 fn strip_root_blocks(css: &str) -> Result<String, CssFlattenError> {

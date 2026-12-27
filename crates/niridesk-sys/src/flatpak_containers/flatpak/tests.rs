@@ -432,26 +432,19 @@ fn flatpak_metadata_strips_17_bidi_65_controls_and_handles_18_unicode_ws() {
     for ch in controls {
         let p = parse_flatpak_permissions(&format!("A{ch}B"), "", "");
         assert!(!p.app_id.chars().any(char::is_control), "control U+{:04X} leaked", ch as u32);
-        // NOTE: In `flatpak_containers/common.rs`, `sanitize_single_line` invokes
-        // `sanitize_terminal_text` first, which drops VT (`\x0B`), FF (`\x0C`), and NEL (`\u{0085}`)
-        // before whitespace collapsing; only `\t`, `\n`, `\r` normalize to spaces while
-        // VT/FF/NEL fuse adjacent tokens (`"A\x0BB"` -> `"AB"`).
-        if matches!(ch, '\t' | '\n' | '\r') {
+        // Every whitespace control char (HT, LF, VT, FF, CR, NEL) collapses to a single space
+        // without fusing adjacent tokens; all other non-ESC controls are stripped.
+        if ch.is_whitespace() {
             assert_eq!(p.app_id, "A B", "expected space for U+{:04X}", ch as u32);
         } else if ch != '\x1b' {
             assert_eq!(p.app_id, "AB", "expected strip for U+{:04X}", ch as u32);
         }
     }
 
-    // 18 non-control/NEL Unicode whitespace chars normalize to space in `sanitize_single_line`
-    // (except U+0085 NEL which is dropped by `sanitize_terminal_text` first, see NOTE above).
+    // All 18 Unicode whitespace chars (including U+0085 NEL) normalize to space.
     for ch in UNICODE_WS_18 {
         let p = parse_flatpak_permissions(&format!("Foo{ch}Bar"), "", "");
-        if ch == '\u{0085}' {
-            assert_eq!(p.app_id, "FooBar");
-        } else {
-            assert_eq!(p.app_id, "Foo Bar", "ws U+{:04X} not normalized", ch as u32);
-        }
+        assert_eq!(p.app_id, "Foo Bar", "ws U+{:04X} not normalized", ch as u32);
     }
 }
 
@@ -498,18 +491,21 @@ fn flatpak_permissions_ansi_variants_exact_64kib_and_section_boundaries() {
         "[Context]\n",
         "shared=network;\x1b[1;32m\x1b]0;title\x07\x1b]8;;https://ex\x1b\\\n",
         "\x1bPdcs\x1b\\\x1b_apc\x1b\\\x1b^pm\x1b\\\x1bXsos\x1b\\\n",
-        "[Context] # trailing comment is not an exact header match\n",
+        "[Context] # trailing comment is stripped cleanly\n",
         "sockets=wayland;\n",
-        "[Environment]\n",
+        "[Environment] # switching away with trailing comment\n",
         "sockets=x11;\n",
+        "[Context]   # re-enter with whitespace + comment\n",
+        "features=bluetooth;\n",
+        "[Context] trailing-garbage\n",
+        "devices=all;\n",
     );
     let p = parse_flatpak_permissions("org.example.Esc", "", raw);
     assert!(p.network);
-    // NOTE: `apply_keyfile_text` checks `line.eq_ignore_ascii_case("[Context]")` after checking
-    // `line.starts_with('[') && line.ends_with(']')`, so `[Context] # comment` neither leaves
-    // nor enters `[Context]` — `sockets=wayland;` leaks into the previous `[Context]` section.
     assert!(p.wayland);
     assert!(!p.x11);
+    assert!(p.bluetooth);
+    assert!(!p.all_devices);
     assert!(!p.raw_overrides.contains('\x1b'));
     assert!(!p.raw_overrides.contains("title"));
     assert!(!p.raw_overrides.contains("dcs"));

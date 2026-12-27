@@ -14,46 +14,13 @@ use super::super::super::shared::{
     AppControlShared, DomainSyncHooks, confirm_suggested_action, sync_after_package_mutation,
     toast_polkit_package_error,
 };
-use crate::domains::sanitize::is_bidi_or_invisible_format;
 use crate::domains::{DomainCoordinator, make_pill_button, set_pointer};
 use crate::runtime::StudioRuntime;
 
-/// Strip control and Unicode Bidi chars, collapse whitespace runs, and cap length for display.
+/// Strip control and Unicode Bidi chars, collapse whitespace (including VT/FF/NEL) before control
+/// filtering, and cap length with `'…'` on truncation via the canonical Studio sanitizer.
 /// Never apply to raw identifiers passed back to Polkit mutation helpers.
-pub(super) fn sanitize_rule_display_text(raw: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    let mut prev_ws = true;
-    let mut count = 0_usize;
-    for ch in raw.chars() {
-        if is_bidi_or_invisible_format(ch) {
-            continue;
-        }
-        // Collapse CR/LF/TAB and non-control Unicode whitespace BEFORE `is_control()` so line
-        // breaks and tabs separate tokens while C0/C1 controls like `\x0B`/`\x0C`/`\u{0085}` are
-        // stripped cleanly.
-        if matches!(ch, '\r' | '\n' | '\t') || (!ch.is_control() && ch.is_whitespace()) {
-            if !prev_ws && count < max_chars {
-                out.push(' ');
-                count += 1;
-                prev_ws = true;
-            }
-            continue;
-        }
-        if ch.is_control() {
-            continue;
-        }
-        if count >= max_chars {
-            break;
-        }
-        out.push(ch);
-        count += 1;
-        prev_ws = false;
-    }
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
-}
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_rule_display_text;
 
 pub(super) fn firewall_state_badge_spec(
     backend: FirewallBackendKind,

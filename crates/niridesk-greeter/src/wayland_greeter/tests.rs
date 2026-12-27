@@ -270,13 +270,17 @@ fn shm_surface_constants_errors_zeroize_and_free_slot_selection() {
     // All empty triple-buffer slots select slot 0 immediately.
     assert_eq!(select_free_buffer_slot(&[None, None, None]), Some(0));
 
-    // ZeroizeVecOnDrop stores bytes and drops cleanly for empty and multi-byte payloads.
-    let empty = ZeroizeVecOnDrop(Vec::new());
-    assert!(empty.0.is_empty());
-    drop(empty);
+    // ZeroizeVecOnDrop & ActivePamChallenge volatile-zeroize cleanly without panicking.
+    drop(ZeroizeVecOnDrop(Vec::new()));
     let secret = ZeroizeVecOnDrop("p@ss-密码".as_bytes().to_vec());
     assert_eq!(secret.0.len(), 11);
     drop(secret);
+    let mut ch = ActivePamChallenge { prompt_type: AuthMessageType::Visible, prompt: String::new(), banner: None, visible_text: "otp-42-秘密".into() };
+    let (ch_ptr, ch_len) = (ch.visible_text.as_ptr(), ch.visible_text.len());
+    ch.wipe_visible_text();
+    // SAFETY: `ch.visible_text` retains its live heap buffer after `clear()` with `capacity >= ch_len`.
+    assert!(ch.visible_text.is_empty() && (0..ch_len).all(|i| unsafe { ch_ptr.add(i).read_volatile() } == 0));
+    drop(ch);
 
     assert!(
         WaylandGreeterError::MissingGlobal("wl_shm")

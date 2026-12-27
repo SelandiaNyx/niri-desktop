@@ -25,7 +25,7 @@ pub(super) fn sanitize_inline_annotation_text(raw: &str) -> String {
     let mut prev_ws = true;
     let mut count = 0_usize;
     for ch in raw.chars() {
-        if ch.is_control() || crate::sanitize::is_bidi_or_invisible_format(ch) {
+        if crate::sanitize::is_bidi_or_invisible_format(ch) {
             continue;
         }
         if ch.is_whitespace() {
@@ -34,6 +34,9 @@ pub(super) fn sanitize_inline_annotation_text(raw: &str) -> String {
                 count += 1;
                 prev_ws = true;
             }
+            continue;
+        }
+        if ch.is_control() {
             continue;
         }
         if count >= MAX_INLINE_TEXT_CHARS {

@@ -109,8 +109,16 @@ impl ContextPermAccum {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if line.starts_with('[') && line.ends_with(']') {
-                in_context = line.eq_ignore_ascii_case("[Context]");
+            if let Some(rest) = line.strip_prefix('[') {
+                if let Some((section, after)) = rest.split_once(']') {
+                    let after_trimmed = after.trim();
+                    if after_trimmed.is_empty() || after_trimmed.starts_with('#') {
+                        in_context = section.eq_ignore_ascii_case("Context");
+                        continue;
+                    }
+                }
+                // Malformed or trailing-garbage header exits `[Context]` instead of leaking keys.
+                in_context = false;
                 continue;
             }
             if !in_context {

@@ -192,7 +192,15 @@ pub fn parse_niri_event(line: &str) -> Result<NiriEvent, serde_json::Error> {
                 NiriEvent::OverviewOpenedOrClosed { is_open: p.is_open }
             })
         }
-        "OutputsChanged" => NiriEvent::OutputsChanged,
+        "OutputsChanged" => match payload.as_object() {
+            Some(map)
+                if map.is_empty()
+                    || (map.len() == 1 && map.get("outputs").is_some_and(Value::is_object)) =>
+            {
+                NiriEvent::OutputsChanged
+            }
+            _ => NiriEvent::Unknown(val),
+        },
         "ConfigLoaded" => {
             #[derive(Deserialize)]
             struct P {

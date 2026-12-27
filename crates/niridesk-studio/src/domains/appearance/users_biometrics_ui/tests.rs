@@ -260,8 +260,7 @@ fn fprintd_summary_and_pam_toasts_cover_all_states_in_both_locales() {
             "fprintd ready (2 enrolled fingers). PAM module: installed",
         ),
         (
-            // NOTE: `format_fprintd_summary` uses plural `"fingers"` even when count is 1 in
-            // `en_US` (`"1 enrolled fingers"`). Hostile finger names are not surfaced.
+            // Singular `"finger"` in `en_US` when count is 1; hostile finger names are not surfaced.
             FprintdPosture {
                 fprintd_available: true,
                 enrolled_fingers: vec!["\u{202E}right-index\r\n\x07".to_string()],
@@ -271,7 +270,7 @@ fn fprintd_summary_and_pam_toasts_cover_all_states_in_both_locales() {
                 polkit_pam_enabled: true,
             },
             "fprintd 已就绪，已录入 1 枚指纹。PAM 模块：已安装",
-            "fprintd ready (1 enrolled fingers). PAM module: installed",
+            "fprintd ready (1 enrolled finger). PAM module: installed",
         ),
         (
             FprintdPosture {
@@ -485,13 +484,9 @@ fn user_row_dialogs_and_error_toasts_sanitize_hostile_inputs_and_caps() {
         format_shell_subtitle("/bin/\u{202E}bash\r\n\u{200B}"),
         Some("/bin/bash".to_string())
     );
-    // NOTE: `format_shell_subtitle` checks `shell.is_empty()` before sanitizing, so whitespace-,
-    // control-, or Bidi-only non-empty strings yield `Some("—")` rather than `None`.
+    // Sanitizes before emptiness check so whitespace-, control-, or Bidi-only shells yield `None`.
     for invis in ["   \t\r\n", "\x00\x07\x1b", "\u{2066}\x07\u{FEFF}"] {
-        assert_eq!(
-            format_shell_subtitle(invis),
-            Some(EMPTY_FIELD_FALLBACK.to_string())
-        );
+        assert_eq!(format_shell_subtitle(invis), None);
     }
     let exact_shell = format!("/{}", "a".repeat(MAX_SHELL_CHARS - 1));
     assert_eq!(format_shell_subtitle(&exact_shell), Some(exact_shell.clone()));
@@ -591,13 +586,17 @@ fn trigger_refresh_handles_empty_dropped_and_reentrant_slots() {
         calls_in_cb.set(calls_in_cb.get() + 1);
         // Clearing inside callback must not panic because `trigger_refresh` releases the borrow
         // after cloning the `Rc` callback.
-        // NOTE: `trigger_refresh` in `mod.rs:39` uses `s.borrow()` rather than `try_borrow()`
-        // (unlike `network_remote::sync_hooks`), so calling it while an external caller holds
-        // `slot.borrow_mut()` would panic.
         slot_in_cb.borrow_mut().take();
         trigger_refresh(&Rc::downgrade(&slot_in_cb));
     });
     *slot.borrow_mut() = Some(cb);
+
+    // Calling while an external caller holds `borrow_mut()` uses `try_borrow()` and is a no-op.
+    {
+        let _locked = slot.borrow_mut();
+        trigger_refresh(&weak);
+    }
+    assert_eq!(calls.get(), 0);
 
     trigger_refresh(&weak);
     assert_eq!(calls.get(), 1);

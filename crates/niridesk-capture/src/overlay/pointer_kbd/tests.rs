@@ -426,3 +426,19 @@ fn sanitize_stroke_width_guards_non_finite_and_clamps_bounds() {
         assert_eq!(f(preset), preset);
     }
 }
+
+#[test]
+fn checked_add_point_rejects_overflow_and_non_finite_operands() {
+    let add = super::pointer_drag::checked_add_point;
+    assert_eq!(add(Point::new(10.0, -5.0), 2.5, 7.5), Some(Point::new(12.5, 2.5)));
+    assert_eq!(add(Point::new(f64::MAX, 0.0), 0.0, 1.0), Some(Point::new(f64::MAX, 1.0)));
+    assert_eq!(add(Point::new(-f64::MAX, 0.0), f64::MAX, 0.0), Some(Point::new(0.0, 0.0)));
+    assert_eq!(add(Point::new(f64::MAX, 0.0), f64::MAX, 0.0), None);
+    assert_eq!(add(Point::new(0.0, f64::MAX), 0.0, 1.0e308), None);
+    assert_eq!(add(Point::new(f64::MIN, 0.0), f64::MIN, 0.0), None);
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(add(Point::new(bad, 1.0), 1.0, 1.0), None);
+        assert_eq!(add(Point::new(1.0, 1.0), bad, 1.0), None);
+        assert_eq!(add(Point::new(1.0, 1.0), 1.0, bad), None);
+    }
+}

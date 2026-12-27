@@ -68,7 +68,9 @@ fn sanitize_rule_display_text_strips_bidi_controls_and_caps_length() {
         sanitize_rule_display_text("  443/tcp\u{202E}\u{0007}\t  ALLOW  ", 32),
         "443/tcp ALLOW"
     );
-    assert_eq!(sanitize_rule_display_text(&"x".repeat(100), 16).len(), 16);
+    let capped = sanitize_rule_display_text(&"x".repeat(100), 16);
+    assert_eq!(capped.chars().count(), 16);
+    assert!(capped.ends_with('…'));
 }
 
 #[test]
@@ -160,23 +162,24 @@ fn sanitize_rule_display_text_strips_all_17_bidi_c0_c1_and_respects_scalar_cap()
         sanitize_rule_display_text("80/tcp\r\n\t\u{00A0}\u{2003}\u{3000}ALLOW\nIN", 64),
         "80/tcp ALLOW IN"
     );
-    // C0/C1 control chars (`\x0B`, `\x0C`, `\u{0085}`, `\x1B`, `\x7F`, `\u{009B}`) are dropped.
+    // Whitespace controls (`\x0B`, `\x0C`, `\u{0085}`) collapse to `' '`; other C0/C1 controls drop.
     assert_eq!(
         sanitize_rule_display_text("a\x00\x07\x0B\x0C\x1B\x7F\u{0085}\u{009B}b", 64),
-        "ab"
+        "a b"
     );
     assert_eq!(sanitize_rule_display_text(" \r\n\t\u{00A0}\u{202E}\x07 ", 32), "");
     assert_eq!(sanitize_rule_display_text("443/tcp", 0), "");
 
-    // Trailing space at the exact character cap is trimmed cleanly (no ellipsis appended).
-    assert_eq!(sanitize_rule_display_text("abc def", 4), "abc");
-    assert_eq!(sanitize_rule_display_text("abc def", 5), "abc d");
+    // Truncation appends `'…'` and trims any trailing space immediately before it.
+    assert_eq!(sanitize_rule_display_text("abc def", 4), "abc…");
+    assert_eq!(sanitize_rule_display_text("abc def", 5), "abc…");
     // Invisible Bidi chars do not consume the scalar budget.
     assert_eq!(sanitize_rule_display_text("a\u{202E}\u{200B}b", 2), "ab");
     // Multi-byte CJK scalars are counted by `char`, never truncated mid-code-point.
-    assert_eq!(sanitize_rule_display_text("防火墙规则限制", 3), "防火墙");
+    assert_eq!(sanitize_rule_display_text("防火墙规则限制", 3), "防火…");
     let capped_summary = sanitize_rule_display_text(&"限".repeat(200), 120);
     assert_eq!(capped_summary.chars().count(), 120);
+    assert!(capped_summary.ends_with('…'));
 }
 
 #[test]
@@ -371,11 +374,9 @@ fn sanitize_rule_display_text_exhaustively_covers_65_controls_18_ws_and_saturati
         .chain('\u{0080}'..='\u{009F}')
     {
         ctrl_count += 1;
-        // NOTE: `sanitize_rule_display_text` diverges from canonical
-        // `niridesk_sys::text_sanitize::sanitize_single_line`: it collapses only `\r`/`\n`/`\t`
-        // and strips `\x0B`, `\x0C`, and `\u{0085}` (fusing adjacent tokens across VT/FF/NEL),
-        // and it truncates silently without appending `'…'`.
-        let expected = if matches!(ch, '\r' | '\n' | '\t') {
+        // Matches canonical `niridesk_sys::text_sanitize::sanitize_single_line`:
+        // `is_whitespace()` is checked before `is_control()`, collapsing VT/FF/NEL too.
+        let expected = if matches!(ch, '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}') {
             "a b"
         } else {
             "ab"
@@ -394,10 +395,10 @@ fn sanitize_rule_display_text_exhaustively_covers_65_controls_18_ws_and_saturati
         assert_eq!(sanitize_rule_display_text(&format!("{ws}a{ws}"), 16), "a", "ws trim {ws:?}");
     }
 
-    assert_eq!(sanitize_rule_display_text("🦀🔥", 1), "🦀");
+    assert_eq!(sanitize_rule_display_text("🦀🔥", 1), "…");
     assert_eq!(sanitize_rule_display_text("ok\u{202E}!", usize::MAX), "ok!");
     assert_eq!(sanitize_rule_display_text("a\u{200B}\u{202E}b\x07", 2), "ab");
-    assert_eq!(sanitize_rule_display_text("a b", 2), "a");
+    assert_eq!(sanitize_rule_display_text("a b", 2), "a…");
 }
 
 #[test]

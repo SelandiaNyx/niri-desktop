@@ -31,6 +31,30 @@ const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{FEFF}',
 ];
 
+/// Canonical 18 non-control, non-ASCII Unicode whitespace scalars (`char::is_whitespace()`).
+const NON_CONTROL_NON_ASCII_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+const fn is_strictly_ascending_chars<const N: usize>(chars: [char; N]) -> bool {
+    let mut i = 1;
+    while i < N {
+        if (chars[i - 1] as u32) >= (chars[i] as u32) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn c0_del_c1_controls() -> impl Iterator<Item = char> {
+    ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+}
+
 const CORE_DOMAIN_RANGES: [DomainRange; 6] = [
     (StudioTab::Home, 0, 6),
     (StudioTab::Appearance, 6, 18),
@@ -84,6 +108,10 @@ const _: () = {
     );
     assert!(STUDIO_SETTINGS_CORE.len() == 47);
     assert!(CORE_DOMAIN_RANGES.len() + SYSTEM_TABS.len() == StudioTab::ALL.len());
+    assert!(ALL_17_BIDI_CHARS.len() == 17);
+    assert!(is_strictly_ascending_chars(ALL_17_BIDI_CHARS));
+    assert!(NON_CONTROL_NON_ASCII_WS_18.len() == 18);
+    assert!(is_strictly_ascending_chars(NON_CONTROL_NON_ASCII_WS_18));
     assert!(bytes_eq(
         STUDIO_SETTINGS_CORE[0].card_id.as_bytes(),
         b"home-onboarding"
@@ -120,9 +148,56 @@ fn assert_entry_fields_eq(actual: &StudioSettingEntry, expected: &StudioSettingE
 fn is_clean_single_line(text: &str) -> bool {
     !text.is_empty()
         && text == text.trim()
-        && !text
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '\r' | '\n' | '\t') || ALL_17_BIDI_CHARS.contains(&c))
+        && !text.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\r' | '\n' | '\t')
+                || ALL_17_BIDI_CHARS.contains(&c)
+                || NON_CONTROL_NON_ASCII_WS_18.contains(&c)
+        })
+}
+
+#[test]
+fn clean_single_line_guard_rejects_all_17_bidi_65_controls_and_18_unicode_ws() {
+    assert!(!is_clean_single_line(""));
+    assert!(!is_clean_single_line(" leading"));
+    assert!(!is_clean_single_line("trailing "));
+    assert!(is_clean_single_line("Clean Title 123"));
+
+    for ch in ALL_17_BIDI_CHARS {
+        assert!(!is_clean_single_line(&format!("a{ch}b")), "bidi {ch:?}");
+        assert!(!is_clean_single_line(&ch.to_string()), "solo bidi {ch:?}");
+    }
+
+    let mut ctrl_count = 0usize;
+    for ch in c0_del_c1_controls() {
+        ctrl_count += 1;
+        assert!(!is_clean_single_line(&format!("a{ch}b")), "ctrl {ch:?}");
+        assert!(!is_clean_single_line(&ch.to_string()), "solo ctrl {ch:?}");
+    }
+    assert_eq!(ctrl_count, 65);
+
+    for ch in NON_CONTROL_NON_ASCII_WS_18 {
+        assert!(ch.is_whitespace() && !ch.is_ascii() && !ch.is_control(), "ws {ch:?}");
+        assert!(!is_clean_single_line(&format!("a{ch}b")), "ws {ch:?}");
+        assert!(!is_clean_single_line(&format!("{ch}a")), "leading ws {ch:?}");
+        assert!(!is_clean_single_line(&format!("a{ch}")), "trailing ws {ch:?}");
+    }
+}
+
+#[test]
+fn studio_core_domain_ranges_are_contiguous_and_system_tabs_distinct() {
+    let mut cursor = 0usize;
+    for (tab, start, end) in CORE_DOMAIN_RANGES {
+        assert_eq!(start, cursor, "gap or overlap before {tab:?}");
+        assert!(start < end, "empty range for {tab:?}");
+        cursor = end;
+    }
+    assert_eq!(cursor, STUDIO_SETTINGS_CORE.len());
+
+    let mut sys_seen = HashSet::with_capacity(SYSTEM_TABS.len());
+    for tab in SYSTEM_TABS {
+        assert!(sys_seen.insert(tab), "duplicate system tab {tab:?}");
+    }
 }
 
 #[test]
@@ -254,6 +329,16 @@ fn studio_core_entries_preserve_locale_accessors_and_copy_purity() {
 
         assert_ne!(entry.title_zh, entry.title_en, "{}", entry.card_id);
         assert_ne!(entry.subtitle_zh, entry.subtitle_en, "{}", entry.card_id);
+        assert_ne!(entry.badge(UiLocale::ZhCn), entry.badge(UiLocale::EnUs), "{}", entry.card_id);
+        assert!(contains_cjk(entry.title_zh), "title_zh missing CJK for {}", entry.card_id);
+        assert!(contains_cjk(entry.subtitle_zh), "subtitle_zh missing CJK for {}", entry.card_id);
+        assert!(!contains_cjk(entry.title_en), "title_en contains CJK for {}", entry.card_id);
+        assert!(!contains_cjk(entry.subtitle_en), "subtitle_en contains CJK for {}", entry.card_id);
+        assert!(
+            entry.title_en.bytes().any(|b| b.is_ascii_alphabetic()),
+            "title_en missing ASCII letters for {}",
+            entry.card_id
+        );
 
         for loc in UiLocale::ALL {
             let title = entry.title(loc);

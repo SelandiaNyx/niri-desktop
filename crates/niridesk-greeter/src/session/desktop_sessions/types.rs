@@ -69,7 +69,9 @@ impl DesktopSession {
             .first()
             .and_then(|c| Path::new(c).file_name())
             .and_then(|n| n.to_str())
-            .is_some_and(|bin| bin == "niri-session" || bin == "niri")
+            .is_some_and(|bin| {
+                bin.eq_ignore_ascii_case("niri-session") || bin.eq_ignore_ascii_case("niri")
+            })
     }
 
     /// Build `KEY=VALUE` environment variables passed to `greetd` `start_session.env`.

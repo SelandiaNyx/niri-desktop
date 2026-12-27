@@ -209,23 +209,32 @@ pub(crate) fn build_open_path_attempts(path: &Path) -> [(&'static str, Vec<std::
 const STRIPPED_GUI_ENV_VARS: &[&str] = &["LD_PRELOAD", "LD_AUDIT", "BASH_ENV", "ENV", "CDPATH"];
 
 /// Resolve a bare opener binary strictly from absolute `$PATH` entries (no relative/cwd lookup,
-/// no `..`, no control/NUL bytes) and require a regular executable file.
-fn resolve_opener_in_path(name: &str, search_path: Option<&OsStr>) -> Option<PathBuf> {
+/// no `..`, no control/NUL/Bidi chars) and require a regular executable file.
+pub(super) fn resolve_opener_in_path(name: &str, search_path: Option<&OsStr>) -> Option<PathBuf> {
+    use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
     use std::os::unix::fs::PermissionsExt;
+
+    let has_forbidden_char = |s: &str| {
+        s.chars()
+            .any(|ch| ch.is_control() || is_bidi_or_invisible_format(ch))
+    };
 
     if name.is_empty()
         || name == "."
         || name == ".."
         || name.contains(['/', '\0'])
-        || name.chars().any(char::is_control)
+        || has_forbidden_char(name)
     {
         return None;
     }
     let path_var = search_path?;
     for dir in std::env::split_paths(path_var) {
         let raw = dir.as_os_str().as_encoded_bytes();
+        // Use `to_string_lossy()` so UTF-8 C1 controls and 17 Bidi chars are rejected even when
+        // paired with invalid trailing bytes in a non-UTF-8 `$PATH` entry.
         if raw.is_empty()
             || raw.iter().any(|&b| b < 0x20 || b == 0x7f)
+            || has_forbidden_char(&dir.to_string_lossy())
             || !dir.is_absolute()
             || dir.components().any(|c| matches!(c, Component::ParentDir))
         {

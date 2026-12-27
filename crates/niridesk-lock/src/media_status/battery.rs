@@ -154,12 +154,16 @@ pub fn probe_system_battery_in(power_supply_root: &Path) -> Option<BatterySnapsh
         }
 
         let capacity = parse_capacity_file(&dir.join("capacity"));
-        // Prefer `energy_*` (µWh), falling back to `charge_*` (µAh) for capacity-weighted average.
-        let energy_now = parse_u64_file(&dir.join("energy_now"))
-            .or_else(|| parse_u64_file(&dir.join("charge_now")));
-        let energy_full = parse_u64_file(&dir.join("energy_full"))
-            .or_else(|| parse_u64_file(&dir.join("charge_full")))
-            .filter(|&full| full > 0);
+        // Prefer a matched `energy_*` (µWh) pair, falling back to a matched `charge_*` (µAh) pair
+        // so incompatible physical units are never cross-paired.
+        let energy_pair = parse_u64_file(&dir.join("energy_now"))
+            .zip(parse_u64_file(&dir.join("energy_full")).filter(|&full| full > 0));
+        let charge_pair = parse_u64_file(&dir.join("charge_now"))
+            .zip(parse_u64_file(&dir.join("charge_full")).filter(|&full| full > 0));
+        let (energy_now, energy_full) = match energy_pair.or(charge_pair) {
+            Some((now, full)) => (Some(now), Some(full)),
+            None => (None, None),
+        };
 
         // Require at least one valid percentage or energy reading so corrupt entries are skipped.
         if capacity.is_none() && (energy_now.is_none() || energy_full.is_none()) {

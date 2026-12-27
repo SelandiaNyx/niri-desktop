@@ -734,3 +734,46 @@ fn pango_layout_strips_interior_nul_and_paint_clamps_stroke_width_across_shapes(
     }
     assert!(probe.data().unwrap().iter().any(|&b| b != 0));
 }
+
+#[test]
+fn paint_guards_non_finite_coords_and_callout_radius_without_poisoning_cairo() {
+    let mut surf = ImageSurface::create(Format::ARgb32, 64, 64).unwrap();
+    let red = Rgba::rgb(255, 0, 0);
+    {
+        let cr = Context::new(&surf).unwrap();
+        let bad_pt = Point::new(f64::NAN, 10.0);
+        let inf_pt = Point::new(f64::INFINITY, -f64::INFINITY);
+        let ok_pt = Point::new(24.0, 24.0);
+        let bad_rect = RectF::new(f64::NAN, 0.0, 20.0, 20.0);
+        let inf_rect = RectF::new(10.0, 10.0, f64::INFINITY, 20.0);
+        let max_rect = RectF::new(f64::MAX, f64::MAX, f64::MAX, f64::MAX);
+        for shape in [
+            AnnotationShape::Rectangle { rect: bad_rect, color: red, stroke_width: 2.0, filled: true },
+            AnnotationShape::Rectangle { rect: inf_rect, color: red, stroke_width: 2.0, filled: false },
+            AnnotationShape::Ellipse { rect: bad_rect, color: red, stroke_width: 2.0, filled: true },
+            AnnotationShape::Ellipse { rect: max_rect, color: red, stroke_width: 2.0, filled: false },
+            AnnotationShape::Arrow { start: bad_pt, end: ok_pt, color: red, stroke_width: 2.0 },
+            AnnotationShape::Arrow { start: ok_pt, end: inf_pt, color: red, stroke_width: 2.0 },
+            AnnotationShape::Pen { points: vec![bad_pt, inf_pt], color: red, stroke_width: 3.0 },
+            AnnotationShape::Pen { points: vec![ok_pt, bad_pt, Point::new(40.0, 40.0)], color: red, stroke_width: 3.0 },
+            AnnotationShape::Highlighter { points: vec![bad_pt, Point::new(f64::MAX, 10.0)], color: red, stroke_width: 4.0 },
+            AnnotationShape::Redaction { rect: bad_rect, mode: RedactionMode::Blur { radius: 4 } },
+            AnnotationShape::Redaction { rect: inf_rect, mode: RedactionMode::Pixelate { block_size: 8 } },
+            AnnotationShape::Callout { number: 1, center: bad_pt, tail: None, radius: 14.0, color: red },
+            AnnotationShape::Callout { number: 2, center: ok_pt, tail: Some(inf_pt), radius: f64::NAN, color: red },
+            AnnotationShape::Callout { number: 3, center: ok_pt, tail: Some(Point::new(50.0, 50.0)), radius: f64::INFINITY, color: red },
+            AnnotationShape::Callout { number: 4, center: ok_pt, tail: None, radius: -12.0, color: red },
+            AnnotationShape::Callout { number: 5, center: ok_pt, tail: None, radius: f64::MAX, color: red },
+            AnnotationShape::Text { anchor: bad_pt, text: "skip".into(), font_size: 14.0, color: red, background_pill: true },
+        ] {
+            paint_annotation_shape(&cr, &shape).expect("non-finite shape must paint safely");
+            assert_eq!(cr.status(), Ok(()));
+        }
+        // Selection highlight with non-finite bounds is a no-op.
+        let bad_item = AnnotationItem { id: 99, shape: AnnotationShape::Rectangle { rect: bad_rect, color: red, stroke_width: 2.0, filled: false } };
+        super::render::paint_selection_highlight(&cr, &bad_item, red).unwrap();
+        assert_eq!(cr.status(), Ok(()));
+    }
+    // Mixed polyline + fallback Callout radius still rendered visible pixels.
+    assert!(surf.data().unwrap().iter().any(|&b| b != 0));
+}

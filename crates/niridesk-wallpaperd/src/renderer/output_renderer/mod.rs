@@ -223,8 +223,11 @@ impl OutputSurfaceRenderer {
     /// Restore `prev_target` back to `curr_target` if an incoming media transition fails.
     pub fn rollback_snapshot_on_error(&mut self) {
         if self.has_prev_frame && !self.has_curr_frame {
-            std::mem::swap(&mut self.prev_target, &mut self.curr_target);
-            self.has_curr_frame = true;
+            let has_prev = self.prev_target.is_some();
+            if has_prev {
+                std::mem::swap(&mut self.prev_target, &mut self.curr_target);
+            }
+            self.has_curr_frame = has_prev;
             self.has_prev_frame = false;
         }
     }

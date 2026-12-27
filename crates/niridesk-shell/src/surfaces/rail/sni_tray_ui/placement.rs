@@ -41,16 +41,22 @@ pub(crate) fn compute_standalone_tray_menu_placement(
 
     let safe_w = mon_w.max(320);
     let safe_h = mon_h.max(240);
-    let mw = menu_w.clamp(160, (safe_w - 2 * OUTER_MARGIN_PX).max(160));
-    let mh = menu_h.clamp(44, (safe_h - 2 * OUTER_MARGIN_PX).max(44));
-    let max_left = (safe_w - mw - OUTER_MARGIN_PX).max(OUTER_MARGIN_PX);
-    let max_top = (safe_h - mh - OUTER_MARGIN_PX).max(OUTER_MARGIN_PX);
+    let mw = menu_w.clamp(160, safe_w.saturating_sub(2 * OUTER_MARGIN_PX).max(160));
+    let mh = menu_h.clamp(44, safe_h.saturating_sub(2 * OUTER_MARGIN_PX).max(44));
+    let max_left = safe_w
+        .saturating_sub(mw)
+        .saturating_sub(OUTER_MARGIN_PX)
+        .max(OUTER_MARGIN_PX);
+    let max_top = safe_h
+        .saturating_sub(mh)
+        .saturating_sub(OUTER_MARGIN_PX)
+        .max(OUTER_MARGIN_PX);
 
     match edge {
         DockEdge::Top => {
             let ax = anchor_xy
                 .map(|(x, _)| x)
-                .unwrap_or(safe_w - mw / 2 - OUTER_MARGIN_PX);
+                .unwrap_or_else(|| safe_w.saturating_sub(mw / 2).saturating_sub(OUTER_MARGIN_PX));
             StandaloneTrayMenuPlacement {
                 anchor_top: true,
                 anchor_bottom: false,
@@ -58,14 +64,14 @@ pub(crate) fn compute_standalone_tray_menu_placement(
                 anchor_right: false,
                 margin_top: BRIDGE_GAP_PX,
                 margin_bottom: 0,
-                margin_left: (ax - mw / 2).clamp(OUTER_MARGIN_PX, max_left),
+                margin_left: ax.saturating_sub(mw / 2).clamp(OUTER_MARGIN_PX, max_left),
                 margin_right: 0,
             }
         }
         DockEdge::Bottom => {
             let ax = anchor_xy
                 .map(|(x, _)| x)
-                .unwrap_or(safe_w - mw / 2 - OUTER_MARGIN_PX);
+                .unwrap_or_else(|| safe_w.saturating_sub(mw / 2).saturating_sub(OUTER_MARGIN_PX));
             StandaloneTrayMenuPlacement {
                 anchor_top: false,
                 anchor_bottom: true,
@@ -73,7 +79,7 @@ pub(crate) fn compute_standalone_tray_menu_placement(
                 anchor_right: false,
                 margin_top: 0,
                 margin_bottom: BRIDGE_GAP_PX,
-                margin_left: (ax - mw / 2).clamp(OUTER_MARGIN_PX, max_left),
+                margin_left: ax.saturating_sub(mw / 2).clamp(OUTER_MARGIN_PX, max_left),
                 margin_right: 0,
             }
         }
@@ -84,7 +90,7 @@ pub(crate) fn compute_standalone_tray_menu_placement(
                 anchor_bottom: false,
                 anchor_left: true,
                 anchor_right: false,
-                margin_top: (ay - 18).clamp(OUTER_MARGIN_PX, max_top),
+                margin_top: ay.saturating_sub(18).clamp(OUTER_MARGIN_PX, max_top),
                 margin_bottom: 0,
                 margin_left: BRIDGE_GAP_PX,
                 margin_right: 0,
@@ -97,7 +103,7 @@ pub(crate) fn compute_standalone_tray_menu_placement(
                 anchor_bottom: false,
                 anchor_left: false,
                 anchor_right: true,
-                margin_top: (ay - 18).clamp(OUTER_MARGIN_PX, max_top),
+                margin_top: ay.saturating_sub(18).clamp(OUTER_MARGIN_PX, max_top),
                 margin_bottom: 0,
                 margin_left: 0,
                 margin_right: BRIDGE_GAP_PX,

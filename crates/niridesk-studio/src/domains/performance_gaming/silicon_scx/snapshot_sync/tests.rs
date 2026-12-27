@@ -134,7 +134,7 @@ fn scx_ops_short_and_labels_handle_edge_tokens_and_all_choices() {
         format_scx_ops_short("lavd_1.1.5_x86_64_unknown_linux_gnu"),
         "scx_lavd 1.1.5"
     );
-    assert_eq!(format_scx_ops_short("scxlavd_2.0.1_x86_64"), "scxlavd 2.0.1");
+    assert_eq!(format_scx_ops_short("scxlavd_2.0.1_x86_64"), "scx_scxlavd 2.0.1");
     assert_eq!(
         format_scx_ops_short("scx_bpfland_1.0.9_x86_64"),
         "scx_bpfland_1.0.9_x86_64"
@@ -423,9 +423,10 @@ fn cpu_freq_badge_and_scx_ops_short_cover_anomalous_and_truncated_inputs() {
 
     // Non-ASCII digits do not trigger the compact `scx_<name> <ver>` rewrite.
     assert_eq!(format_scx_ops_short("lavd_١.٢.٣"), "lavd_١.٢.٣");
-    // NOTE: `format_scx_ops_short` checks `parts[0].starts_with("scx")` without requiring an
-    // underscore/end boundary (e.g. `"scxlavd_2.0.1"` keeps `"scxlavd"` instead of `"scx_scxlavd"`,
-    // and `"_1.2.3"` yields `"scx_ 1.2.3"` with an empty scheduler suffix).
+    // `"scx"` requires an underscore/end boundary so `"scxlavd"` gets prefixed.
+    assert_eq!(format_scx_ops_short("scxlavd_2.0.1_x86_64"), "scx_scxlavd 2.0.1");
+    // NOTE: `format_scx_ops_short` still formats an empty `parts[0]` (`"_1.2.3_x86_64"`) as
+    // `"scx_ 1.2.3"` with an empty scheduler suffix.
     assert_eq!(format_scx_ops_short("_1.2.3_x86_64"), "scx_ 1.2.3");
     assert_eq!(format_scx_ops_short("scx_1.2.3"), "scx 1.2.3");
 

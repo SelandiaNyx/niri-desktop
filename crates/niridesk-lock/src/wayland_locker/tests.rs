@@ -6,13 +6,19 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Instant;
 
-use niridesk_design::{ColorMode, EyeCareMode, default_preset};
+use niridesk_design::{ColorMode, EyeCareMode, default_preset, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
 use niridesk_wayland::clipboard::create_nonblocking_pipe;
-use wayland_client::{Connection, Dispatch, EventQueue};
-use niridesk_wayland::official::ext_session_lock_v1::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
+use niridesk_wayland::official::ext_session_lock_v1::{
+    ext_session_lock_manager_v1::ExtSessionLockManagerV1,
+    ext_session_lock_v1::{self, ExtSessionLockV1},
+};
+use niridesk_wayland::official::wp_fractional_scale_v1::wp_fractional_scale_v1::{
+    self, WpFractionalScaleV1,
+};
 use niridesk_wayland::official::wp_viewporter::wp_viewporter::WpViewporter;
-use wayland_client::protocol::{wl_compositor, wl_output};
+use wayland_client::protocol::{wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer};
+use wayland_client::{Connection, Dispatch, EventQueue};
 
 use super::shm_surface::{
     PamResultMsg, checked_shm_layout, compute_physical_dimensions, select_free_slot_from_flags,
@@ -21,9 +27,32 @@ use super::state::LockerState;
 use crate::media_status::{
     LockStatusSnapshot, MediaControlAction, MediaHitTargets,
 };
-use crate::security::{LockAuthError, SecretPasswordBuffer};
+use crate::security::{LockAuthError, MAX_PASSWORD_BYTES, SecretPasswordBuffer};
 use crate::state_loader::ClockSnapshot;
 use crate::xkb::XkbKeyboardState;
+
+const CANONICAL_17_BIDI: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+/// All 18 non-control, non-ASCII Unicode `White_Space` code points (excluding ASCII WS and U+0085).
+const NON_CONTROL_NON_ASCII_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+const C0_DEL_C1_COUNT: usize = 32 + 1 + 32;
+
+fn c0_del_c1_chars() -> Vec<char> {
+    let mut out = Vec::with_capacity(C0_DEL_C1_COUNT);
+    out.extend((0x00u8..=0x1Fu8).map(char::from));
+    out.push('\u{007F}');
+    out.extend((0x80u8..=0x9Fu8).map(char::from));
+    out
+}
 
 
     fn make_test_locker_state(xkb: XkbKeyboardState) -> (LockerState, mpsc::Receiver<PamResultMsg>) {
@@ -381,5 +410,179 @@ use crate::xkb::XkbKeyboardState;
             compute_physical_dimensions(u32::MAX, 0x4000_0000, 4, None, false),
             (i32::MAX, i32::MAX, 4.0)
         );
+    }
+
+    #[test]
+    fn pam_rejection_and_password_buffer_handle_bidi_controls_and_unicode_ws() {
+        const { assert!(CANONICAL_17_BIDI.len() == 17 && NON_CONTROL_NON_ASCII_WS_18.len() == 18 && C0_DEL_C1_COUNT == 65); }
+        let controls = c0_del_c1_chars();
+        assert_eq!(controls.len(), 65);
+        let reject = |st: &mut LockerState, m: String| assert!(!st.apply_pam_result(PamResultMsg::Rejected(LockAuthError::Rejected { message: m })));
+
+        for locale in [UiLocale::EnUs, UiLocale::ZhCn] {
+            let (mut st, _rx) = make_test_locker_state(XkbKeyboardState::new().unwrap());
+            st.locale = locale;
+            // All 65 C0/DEL/C1 controls are stripped by `sanitize_pam_error_message` before matching.
+            for &ch in &controls {
+                reject(&mut st, format!("fail{ch}lock"));
+                let msg = st.last_error_message.as_deref().expect("control-injected faillock must match");
+                assert_eq!(validate_single_language_copy(locale, msg), Ok(()));
+            }
+            // All 18 non-control non-ASCII Unicode WS chars trim to empty solo and preserve wrapping.
+            for ws in NON_CONTROL_NON_ASCII_WS_18 {
+                assert!(ws.is_whitespace() && !ws.is_control());
+                reject(&mut st, ws.to_string());
+                assert_eq!(st.last_error_message, None, "solo ws U+{:04X}", ws as u32);
+                reject(&mut st, format!("{ws}Account locked{ws}"));
+                assert_eq!(validate_single_language_copy(locale, st.last_error_message.as_deref().unwrap()), Ok(()));
+            }
+            // NOTE: `renderer/types_copy.rs::sanitize_pam_error_message` filters only `c.is_control()`,
+            // NOT Bidi/invisible format chars (`Cf`): embedded Bidi masks the `faillock` keyword.
+            for bidi in CANONICAL_17_BIDI {
+                reject(&mut st, bidi.to_string());
+                assert_eq!(st.last_error_message, None);
+                reject(&mut st, format!("fail{bidi}lock"));
+                assert_eq!(st.last_error_message, None, "bidi U+{:04X} masked keyword", bidi as u32);
+            }
+            // `.take(240)` runs after control stripping and `"authentication failed: "` (23 chars):
+            // 23 + 209 + 8 = 240 fits; 23 + 210 + 8 = 241 truncates `faillock`.
+            reject(&mut st, format!("{}faillock", "a".repeat(209)));
+            assert!(st.last_error_message.is_some());
+            reject(&mut st, format!("{}\x07\x1bfaillock", "a".repeat(209)));
+            assert!(st.last_error_message.is_some());
+            reject(&mut st, format!("{}faillock", "a".repeat(210)));
+            assert_eq!(st.last_error_message, None);
+        }
+
+        // `SecretPasswordBuffer::push_utf8` skips all 65 C0/DEL/C1 controls, keeps Bidi/WS scalars,
+        // pops across multi-byte UTF-8 boundaries, and refuses partial writes past `MAX_PASSWORD_BYTES`.
+        let mut pw = SecretPasswordBuffer::new();
+        for ch in controls {
+            assert!(!pw.push_utf8(&ch.to_string()), "ctrl U+{:04X} ignored", ch as u32);
+        }
+        assert!(pw.is_empty() && pw.byte_len() == 0 && pw.char_count() == 0);
+        for ch in CANONICAL_17_BIDI.into_iter().chain(NON_CONTROL_NON_ASCII_WS_18) {
+            assert!(pw.push_utf8(&ch.to_string()) && pw.char_count() == 1 && pw.pop_char() && pw.is_empty());
+            assert!(pw.raw_storage_bytes().iter().all(|&b| b == 0));
+        }
+        assert!(pw.push_utf8(&"x".repeat(MAX_PASSWORD_BYTES - 2)));
+        assert!(!pw.push_utf8("中") && pw.byte_len() == MAX_PASSWORD_BYTES - 2);
+    }
+
+    #[test]
+    fn checked_shm_layout_physical_dims_and_slot_selection_cover_exact_boundaries() {
+        let max_w = i32::MAX / 4;
+        assert_eq!(checked_shm_layout(1, 1).ok(), Some((4, 4, 4)));
+        assert!(checked_shm_layout(i32::MIN, 1).is_err() && checked_shm_layout(1, i32::MIN).is_err());
+        assert!(checked_shm_layout(max_w, 1).is_ok() && checked_shm_layout(max_w + 1, 1).is_err());
+        assert!(checked_shm_layout(1, max_w).is_ok() && checked_shm_layout(1, max_w + 1).is_err());
+        assert!(checked_shm_layout(32_768, 16_383).is_ok() && checked_shm_layout(32_768, 16_384).is_err());
+        assert_eq!(checked_shm_layout(3840, 2160).ok(), Some((15_360, 3840 * 2160 * 4, 3840 * 2160 * 4)));
+        assert_eq!(checked_shm_layout(7680, 4320).ok(), Some((30_720, 7680 * 4320 * 4, 7680 * 4320 * 4)));
+
+        assert_eq!(compute_physical_dimensions(0, 0, 1, None, false), (1, 1, 1.0));
+        assert_eq!(compute_physical_dimensions(1920, 1080, 2, Some(0), true), (3840, 2160, 2.0));
+        assert_eq!(compute_physical_dimensions(1920, 1080, 2, Some(150), false), (3840, 2160, 2.0));
+        assert_eq!(compute_physical_dimensions(100, 100, i32::MIN, None, false), (100, 100, 1.0));
+        assert_eq!(compute_physical_dimensions(100, 100, 0, None, false), (100, 100, 1.0));
+        assert_eq!(compute_physical_dimensions(100, 100, i32::MAX, None, false), (400, 400, 4.0));
+        assert_eq!(compute_physical_dimensions(1, 1, 1, Some(180), true), (2, 2, 1.5));
+        assert_eq!(compute_physical_dimensions(1, 1, 1, Some(120), true), (1, 1, 1.0));
+
+        assert_eq!(select_free_slot_from_flags(&[]), None);
+        for s0 in [false, true] {
+            for s1 in [false, true] {
+                for s2 in [false, true] {
+                    let flags = [s0, s1, s2];
+                    assert_eq!(select_free_slot_from_flags(&flags), flags.iter().position(|&b| !b));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_guards_handle_scale_release_repeat_info_and_state_edges() {
+        let (sock_client, _sock_server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(sock_client).unwrap();
+        let eq: EventQueue<LockerState> = conn.new_event_queue();
+        let qh = eq.handle();
+        let reg = conn.display().get_registry(&qh, ());
+        let mut xkb = XkbKeyboardState::new().unwrap();
+        assert!(xkb.load_default_rmlvo());
+        let (mut st, _rx) = make_test_locker_state(xkb);
+        st.compositor = Some(reg.bind::<wl_compositor::WlCompositor, _, _>(1, 6, &qh, ()));
+        let lock = reg.bind::<ExtSessionLockManagerV1, _, _>(2, 1, &qh, ()).lock(&qh, ());
+        st.session_lock = Some(lock.clone());
+
+        let (out_a, out_b, out_c) = (
+            reg.bind::<wl_output::WlOutput, _, _>(10, 4, &qh, 10),
+            reg.bind::<wl_output::WlOutput, _, _>(20, 4, &qh, 20),
+            reg.bind::<wl_output::WlOutput, _, _>(30, 4, &qh, 30),
+        );
+        st.pending_outputs.extend([(20, out_b), (30, out_c)]);
+        st.bind_lock_surface_for_output(10, out_a.clone(), &qh);
+        st.handle_global_remove(20);
+        assert_eq!(st.pending_outputs.iter().map(|(n, _)| *n).collect::<Vec<_>>(), vec![30]);
+
+        {
+            let s = st.outputs.get_mut(&10).unwrap();
+            assert_eq!(s.logical_to_physical_point(10.0, 20.0), (10.0, 20.0));
+            (s.logical_width, s.logical_height, s.configured, s.deferred_redraw) = (800, 600, true, true);
+        }
+        <LockerState as Dispatch<wl_output::WlOutput, u32>>::event(&mut st, &out_a, wl_output::Event::Scale { factor: -5 }, &10, &conn, &qh);
+        assert_eq!(st.outputs.get(&10).unwrap().buffer_scale_int, 1);
+
+        // NOTE: `dispatch.rs` stores `PreferredScale { scale: 0 }` verbatim and sets `needs_redraw`,
+        // even though `compute_physical_dimensions` ignores `Some(0)` (minor redundant redraw).
+        st.needs_redraw = false;
+        let fs = reg.bind::<WpFractionalScaleV1, _, _>(4, 1, &qh, 10);
+        <LockerState as Dispatch<WpFractionalScaleV1, u32>>::event(&mut st, &fs, wp_fractional_scale_v1::Event::PreferredScale { scale: 0 }, &10, &conn, &qh);
+        assert_eq!(st.outputs.get(&10).unwrap().preferred_scale_120, Some(0));
+        assert!(st.needs_redraw);
+
+        // `wl_buffer::Release` tolerates unknown output / OOB slot and clears `deferred_redraw`.
+        st.needs_redraw = false;
+        let buf = reg.bind::<wl_buffer::WlBuffer, _, _>(5, 1, &qh, (10, 99));
+        <LockerState as Dispatch<wl_buffer::WlBuffer, (u32, usize)>>::event(&mut st, &buf, wl_buffer::Event::Release, &(999, 0), &conn, &qh);
+        assert!(!st.needs_redraw);
+        <LockerState as Dispatch<wl_buffer::WlBuffer, (u32, usize)>>::event(&mut st, &buf, wl_buffer::Event::Release, &(10, 99), &conn, &qh);
+        assert!(!st.outputs.get(&10).unwrap().deferred_redraw && st.needs_redraw);
+
+        // NOTE: `dispatch.rs` clamps `RepeatInfo` delay to `100..=2000`, while `event_loop.rs` floors at 120ms.
+        let kbd = reg.bind::<wl_keyboard::WlKeyboard, _, _>(6, 8, &qh, ());
+        <LockerState as Dispatch<wl_keyboard::WlKeyboard, ()>>::event(&mut st, &kbd, wl_keyboard::Event::RepeatInfo { rate: -10, delay: -5 }, &(), &conn, &qh);
+        assert_eq!((st.repeat_rate_hz, st.repeat_delay_ms), (0, 100));
+        <LockerState as Dispatch<wl_keyboard::WlKeyboard, ()>>::event(&mut st, &kbd, wl_keyboard::Event::RepeatInfo { rate: 999, delay: 9999 }, &(), &conn, &qh);
+        assert_eq!((st.repeat_rate_hz, st.repeat_delay_ms), (100, 2000));
+
+        <LockerState as Dispatch<ExtSessionLockV1, ()>>::event(&mut st, &lock, ext_session_lock_v1::Event::Locked, &(), &conn, &qh);
+        <LockerState as Dispatch<ExtSessionLockV1, ()>>::event(&mut st, &lock, ext_session_lock_v1::Event::Finished, &(), &conn, &qh);
+        assert!(st.is_locked && st.lock_finished);
+
+        // Pointer NaN motion and Leave clear hover and request redraw.
+        let ptr = reg.bind::<wl_pointer::WlPointer, _, _>(7, 8, &qh, ());
+        st.pointer_output = Some(10);
+        st.hovered_media_btn = Some(MediaControlAction::Next);
+        st.needs_redraw = false;
+        <LockerState as Dispatch<wl_pointer::WlPointer, ()>>::event(&mut st, &ptr, wl_pointer::Event::Motion { time: 1, surface_x: f64::NAN, surface_y: 12.0 }, &(), &conn, &qh);
+        assert!(st.hovered_media_btn.is_none() && st.needs_redraw);
+        st.hovered_media_btn = Some(MediaControlAction::Previous);
+        st.needs_redraw = false;
+        let surf = st.outputs.get(&10).unwrap().wl_surface.clone();
+        <LockerState as Dispatch<wl_pointer::WlPointer, ()>>::event(&mut st, &ptr, wl_pointer::Event::Leave { serial: 2, surface: surf }, &(), &conn, &qh);
+        assert!(st.pointer_output.is_none() && st.hovered_media_btn.is_none() && st.needs_redraw);
+
+        // Unrelated key release keeps Backspace armed; verifying ignores presses; `failed_attempts` saturates.
+        st.held_backspace_key = Some(14);
+        st.held_backspace_since = Some(Instant::now());
+        st.handle_key_event(30, false);
+        assert_eq!(st.held_backspace_key, Some(14));
+        st.verifying = true;
+        st.handle_key_event(30, true);
+        assert!(st.password.is_empty());
+        st.failed_attempts = u32::MAX;
+        assert!(!st.apply_pam_result(PamResultMsg::Rejected(LockAuthError::Rejected { message: "denied".into() })));
+        assert_eq!(st.failed_attempts, u32::MAX);
+        drop(st);
     }
 

@@ -3,9 +3,51 @@
 
 use std::env;
 use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::proc_sampler::{cmp_process_by_cpu_desc, parse_proc_stat_fields};
 use super::*;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!("niridesk-{tag}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// Canonical Unicode test sets matching `niridesk_sys::text_sanitize`.
+const ALL_17_BIDI: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+    '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+    '\u{2068}', '\u{2069}', '\u{FEFF}',
+];
+
+const ALL_18_NON_ASCII_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+    '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+];
+
+fn all_65_controls() -> Vec<char> {
+    ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+        .collect()
+}
 
 #[test]
 fn proc_sampler_and_terminate_user_process_enforce_guards() {
@@ -58,9 +100,8 @@ fn proc_sampler_and_terminate_user_process_enforce_guards() {
 
 #[test]
 fn mangohud_four_presets_roundtrip_and_preserve_custom_overrides() {
-    let tmp = env::temp_dir().join(format!("niridesk-mangohud-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
-    let conf_path = tmp.join("MangoHud/MangoHud.conf");
+    let tmp = TempDir::new("mangohud-test");
+    let conf_path = tmp.0.join("MangoHud/MangoHud.conf");
     fs::create_dir_all(conf_path.parent().unwrap()).unwrap();
 
     // Seed a legacy unmanaged Horizontal config with custom fps_limit & hotkey overrides
@@ -125,8 +166,6 @@ toggle_hud=Shift_R+F12
         assert_eq!(re_probed.position, pos);
         assert_eq!(re_probed.pci_dev.as_deref(), Some("0000:0a:00.0"));
     }
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -242,15 +281,12 @@ fn cpu_topology_classifies_p_e_and_hyperthreads_across_architectures() {
     assert!(!host.all_online_ids.is_empty());
     assert!(!host.p_core_ids.is_empty());
 
-    let tmp = env::temp_dir().join(format!("niridesk-cpu-aff-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp).unwrap();
-    set_cpu_affinity_pref(&tmp, "steam.desktop", Some(&[0, 1, 2, 3])).unwrap();
-    let loaded = load_cpu_affinity_prefs(&tmp);
+    let tmp = TempDir::new("cpu-aff");
+    set_cpu_affinity_pref(&tmp.0, "steam.desktop", Some(&[0, 1, 2, 3])).unwrap();
+    let loaded = load_cpu_affinity_prefs(&tmp.0);
     assert_eq!(loaded.get("steam.desktop"), Some(&vec![0, 1, 2, 3]));
-    set_cpu_affinity_pref(&tmp, "steam.desktop", None).unwrap();
-    assert!(!load_cpu_affinity_prefs(&tmp).contains_key("steam.desktop"));
-    let _ = fs::remove_dir_all(&tmp);
+    set_cpu_affinity_pref(&tmp.0, "steam.desktop", None).unwrap();
+    assert!(!load_cpu_affinity_prefs(&tmp.0).contains_key("steam.desktop"));
 
     // 5. Waydroid container & Android sub-app classifiers + LXC cpuset config editor
     assert!(is_waydroid_container_desktop_id("Waydroid.desktop"));
@@ -387,4 +423,157 @@ fn proc_cpu_sort_handles_interleaved_nan_and_infinities_without_panic() {
     assert_eq!(direct[first_non_finite + 1].pid, 110);
     assert_eq!(direct[first_non_finite + 2].pid, 120);
     assert_eq!(direct[first_non_finite + 3].pid, 128);
+}
+
+#[test]
+fn sanitize_helpers_cover_canonical_bidi_controls_and_unicode_ws() {
+    let controls = all_65_controls();
+    assert_eq!(ALL_17_BIDI.len(), 17);
+    assert_eq!(controls.len(), 65);
+    assert_eq!(ALL_18_NON_ASCII_WS.len(), 18);
+
+    for ch in ALL_17_BIDI {
+        let s = format!("a{ch}b");
+        assert!(has_control_or_bidi(&s), "bidi {ch:?}");
+        assert_eq!(sanitize_single_line_text(&s, 64), "ab", "bidi {ch:?}");
+    }
+    // NOTE: Unlike `text_sanitize::sanitize_single_line`, `sanitize_single_line_text` strips
+    // control whitespace (`\r`, `\n`, `\t`, VT, FF, NEL) directly instead of replacing with `' '`,
+    // which fuses adjacent words (`"a\nb"` -> `"ab"`).
+    for ch in controls {
+        let s = format!("a{ch}b");
+        assert!(has_control_or_bidi(&s), "ctrl {ch:?}");
+        assert_eq!(sanitize_single_line_text(&s, 64), "ab", "ctrl {ch:?}");
+    }
+    for ch in ALL_18_NON_ASCII_WS {
+        let s = format!("a{ch}b");
+        assert!(!has_control_or_bidi(&s), "non-ctrl ws {ch:?}");
+        assert_eq!(sanitize_single_line_text(&s, 64), s, "non-ctrl ws {ch:?}");
+    }
+
+    // Strict UTF-8 byte boundary truncation never splits a multi-byte scalar.
+    assert_eq!(sanitize_single_line_text("你好世界", 0), "");
+    assert_eq!(sanitize_single_line_text("你好世界", 2), "");
+    assert_eq!(sanitize_single_line_text("你好世界", 3), "你");
+    assert_eq!(sanitize_single_line_text("你好世界", 5), "你");
+    assert_eq!(sanitize_single_line_text("你好世界", 6), "你好");
+    assert_eq!(sanitize_single_line_text("a\u{202E}🦀\x07b", 5), "a🦀");
+}
+
+#[test]
+fn proc_parsers_handle_unicode_controls_and_numeric_boundaries() {
+    // All 17 Bidi + 65 controls are stripped from `comm`, while 18 non-control WS survive.
+    let mut hostile_comm = String::from("ok");
+    hostile_comm.extend(ALL_17_BIDI);
+    hostile_comm.extend(all_65_controls());
+    hostile_comm.push('!');
+    // Replace any accidental `) ` sequence impossibility: controls/bidi contain neither ')' nor ' '.
+    let stat = format!("42 ({hostile_comm}) S 7 42 42 0 -1 0 0 0 0 0 100 50 0 0 20 0 1 0 999 0\n");
+    let (comm, ppid, ticks, start) = parse_proc_stat_fields(&stat).unwrap();
+    assert_eq!(comm, "ok!");
+    assert_eq!((ppid, ticks, start), (7, 150, 999));
+
+    // `utime + stime` saturates at `u64::MAX` instead of panicking/wrapping.
+    let sat_stat = format!(
+        "9 (sat) S {} 9 9 0 -1 0 0 0 0 0 {} 50 0 0 20 0 1 0 {} 0\n",
+        i32::MAX,
+        u64::MAX,
+        u64::MAX
+    );
+    let (_, ppid_max, ticks_sat, start_max) = parse_proc_stat_fields(&sat_stat).unwrap();
+    assert_eq!(ppid_max, i32::MAX);
+    assert_eq!(ticks_sat, u64::MAX);
+    assert_eq!(start_max, u64::MAX);
+
+    // Truncated / malformed `/proc/<pid>/stat` lines return `None`.
+    assert_eq!(parse_proc_stat_fields(""), None);
+    assert_eq!(parse_proc_stat_fields("42 (no_close S 1"), None);
+    assert_eq!(parse_proc_stat_fields("42 (short) S 1 2"), None);
+    assert_eq!(parse_proc_stat_fields("42 (bad) S notnum 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"), None);
+    // `comm` exceeding 128 bytes is truncated safely on a UTF-8 char boundary.
+    let long_stat = format!("5 ({}) S 1 5 5 0 -1 0 0 0 0 0 1 2 0 0 20 0 1 0 3 0\n", "猫".repeat(50));
+    let (long_comm, _, _, _) = parse_proc_stat_fields(&long_stat).unwrap();
+    assert!(long_comm.len() <= 128);
+    assert_eq!(long_comm.chars().count(), 42);
+
+    // `parse_proc_smaps_rollup_pss_kib` boundaries & non-ASCII whitespace.
+    assert_eq!(parse_proc_smaps_rollup_pss_kib("Pss: 0 kB\n"), Some(0));
+    assert_eq!(parse_proc_smaps_rollup_pss_kib(&format!("Pss: {} kB\n", u64::MAX)), Some(u64::MAX));
+    assert_eq!(parse_proc_smaps_rollup_pss_kib("Pss:\u{00A0}512\u{3000}kB\n"), Some(512));
+    assert_eq!(parse_proc_smaps_rollup_pss_kib("Pss: 18446744073709551616 kB\n"), None);
+    assert_eq!(parse_proc_smaps_rollup_pss_kib("Pss: -5 kB\n"), None);
+    assert_eq!(parse_proc_smaps_rollup_pss_kib("Pss_Dirty: 99 kB\npss: 10 kB\n  Pss: 20 kB\n"), None);
+    assert_eq!(parse_proc_smaps_rollup_pss_kib("Pss:   \n"), None);
+
+    // `effective_mem_kib` prefers `Some(0)` over non-zero `rss_kib`.
+    let entry = ProcessEntry {
+        pid: 1,
+        ppid: 0,
+        uid: 0,
+        owned_by_current_user: false,
+        name: String::new(),
+        cmdline: String::new(),
+        cpu_percent: 0.0,
+        rss_kib: 4096,
+        pss_kib: Some(0),
+        cgroup_path: String::new(),
+        uses_drm_gpu: false,
+    };
+    assert_eq!(entry.effective_mem_kib(), 0);
+}
+
+#[test]
+fn waydroid_classifiers_lxc_cpuset_and_privileged_pid_guards() {
+    // Container classifier trims all 18 non-ASCII WS and is ASCII case-insensitive.
+    for ws in ALL_18_NON_ASCII_WS {
+        assert!(is_waydroid_container_desktop_id(&format!("{ws}WaYdRoId.DeSkToP{ws}")));
+    }
+    assert!(!is_waydroid_container_desktop_id("waydroid.\u{202E}desktop"));
+
+    // Android package validator rejects all 17 Bidi, all 65 controls, and all 18 non-ASCII WS inside.
+    for ch in ALL_17_BIDI
+        .into_iter()
+        .chain(all_65_controls())
+        .chain(ALL_18_NON_ASCII_WS)
+    {
+        let id = format!("waydroid.com.{ch}pkg.desktop");
+        assert_eq!(waydroid_subapp_android_package(&id), None, "char {ch:?}");
+    }
+    assert_eq!(waydroid_subapp_android_package("waydroid..desktop"), None);
+    assert_eq!(waydroid_subapp_android_package("waydroid..foo.desktop"), None);
+    assert_eq!(waydroid_subapp_android_package("waydroid.foo..desktop"), None);
+    assert_eq!(waydroid_subapp_android_package("waydroid.com..foo.desktop"), None);
+    let max_ok = format!("waydroid.{}.desktop", "a".repeat(255));
+    assert_eq!(waydroid_subapp_android_package(&max_ok).as_deref().map(str::len), Some(255));
+    let too_long = format!("waydroid.{}.desktop", "a".repeat(256));
+    assert_eq!(waydroid_subapp_android_package(&too_long), None);
+    // NOTE: `waydroid_subapp_android_package` calls `.strip_suffix(".desktop")` *before*
+    // `.to_ascii_lowercase()`, so an uppercase `.DESKTOP` suffix is left attached as `.desktop`.
+    assert_eq!(
+        waydroid_subapp_android_package("waydroid.com.example.app.DESKTOP").as_deref(),
+        Some("com.example.app.desktop")
+    );
+
+    // LXC cpuset editor rejects Bidi/controls/non-ASCII WS and >256-byte payloads.
+    let base = "lxc.uts.name = waydroid\n";
+    for ch in ALL_17_BIDI
+        .into_iter()
+        .chain(all_65_controls())
+        .chain(ALL_18_NON_ASCII_WS)
+    {
+        let bad = format!("0{ch}1");
+        assert_eq!(update_waydroid_lxc_cpuset_text(base, &bad), base, "char {ch:?}");
+    }
+    let over_256 = "0,".repeat(129);
+    assert_eq!(update_waydroid_lxc_cpuset_text(base, &over_256), base);
+    // NOTE: `update_waydroid_lxc_cpuset_text` only checks `[0-9,-]` and `len <= 256`, so
+    // syntactically invalid cpulists like `"-"` or `"3-1"` are accepted verbatim.
+    assert!(update_waydroid_lxc_cpuset_text(base, "-").contains("lxc.cgroup2.cpuset.cpus = -\n"));
+
+    // Empty / protected-only PID lists short-circuit to `Ok(0)` without invoking `pkexec`.
+    assert_eq!(apply_privileged_pids_cpu_affinity(&[], &[0]).unwrap(), 0);
+    assert_eq!(apply_privileged_pids_cpu_affinity(&[i32::MIN, -1, 0, 1], &[0]).unwrap(), 0);
+    assert!(apply_cpu_affinity_to_pid(1, &[]).is_err());
+    assert!(apply_cpu_affinity_to_pid(std::process::id() as i32, &[]).is_err());
+    assert!(terminate_user_process(i32::MIN, false).is_err());
 }

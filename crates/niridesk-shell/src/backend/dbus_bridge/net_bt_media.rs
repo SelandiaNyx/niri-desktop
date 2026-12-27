@@ -12,10 +12,11 @@ use crate::state::UiEvent;
 
 const MAX_OSD_MEDIA_CHARS: usize = 96;
 
-/// Collapse `\r`/`\n`/`\t` and non-control Unicode whitespace to `' '` before stripping remaining
-/// C0/DEL/C1 controls and Unicode Bidi chars, trim edges, and cap scalar count without ellipsis.
+/// Collapse all Unicode whitespace (`\r`/`\n`/`\t`/`\x0B`/`\x0C`/`\u{0085}` and non-control
+/// whitespace) to `' '` before stripping remaining C0/DEL/C1 controls and Unicode Bidi chars,
+/// trim edges, and cap scalar count without ellipsis.
 // Cannot delegate directly to `niridesk_sys::text_sanitize::sanitize_single_line`: that helper
-// appends `'…'` on truncation and treats VT/FF/NEL (`\x0B`/`\x0C`/`\u{0085}`) as separators.
+// appends `'…'` on truncation.
 pub(super) fn sanitize_osd_text(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 || raw.is_empty() {
         return String::new();
@@ -24,9 +25,9 @@ pub(super) fn sanitize_osd_text(raw: &str, max_chars: usize) -> String {
     let mut pending_space = false;
     let mut count = 0_usize;
     for ch in raw.chars() {
-        // Collapse CR/LF/TAB and non-control Unicode whitespace before `is_control()` so line
-        // breaks and tabs separate tokens instead of fusing words, while VT/FF/NEL stay stripped.
-        if matches!(ch, '\r' | '\n' | '\t') || (!ch.is_control() && ch.is_whitespace()) {
+        // Check `is_whitespace()` before `is_control()` so CR/LF/TAB/VT/FF/NEL and Unicode
+        // whitespace collapse to `' '` instead of fusing adjacent words.
+        if ch.is_whitespace() {
             if !out.is_empty() {
                 pending_space = true;
             }

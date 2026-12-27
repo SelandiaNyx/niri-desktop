@@ -66,9 +66,9 @@ const fn is_bidi_format_char(ch: char) -> bool {
 
 /// Sanitize an untrusted IPC label into a single-line, Bidi-safe string capped at `max_chars`.
 ///
-/// Ordering matters: `\r`, `\n`, `\t`, `\u{0085}`, and non-control Unicode whitespace are
-/// collapsed into a single ASCII `' '` **before** `char::is_control()` drops remaining C0/C1
-/// controls (otherwise newlines/tabs would vanish and glue adjacent tokens together).
+/// Ordering matters: all Unicode whitespace (including control whitespace `\t`, `\n`, `\x0B`,
+/// `\x0C`, `\r`, `\u{0085}`) is collapsed into a single ASCII `' '` **before** `char::is_control()`
+/// drops remaining C0/C1 controls (otherwise newlines/tabs would vanish and glue tokens together).
 /// Bidi format controls are stripped, leading/trailing spaces are trimmed, and allocation is
 /// strictly bounded inside the loop to at most `max_chars` characters (hard-capped without
 /// appending `'…'` so identifier fields like `item_id`, `app_id`, and `cap.id` stay valid).
@@ -83,10 +83,8 @@ pub(super) fn sanitize_label(raw: &str, max_chars: usize) -> String {
     let mut count = 0_usize;
 
     for ch in raw.chars() {
-        // Check whitespace BEFORE `is_control()` because `\r`, `\n`, `\t`, and `\u{0085}` match both.
-        if matches!(ch, '\r' | '\n' | '\t' | '\u{0085}')
-            || (!ch.is_control() && ch.is_whitespace())
-        {
+        // Check whitespace BEFORE `is_control()` so `\t`/`\n`/`\x0B`/`\x0C`/`\r`/`\u{0085}` collapse.
+        if ch.is_whitespace() {
             if !prev_space && count < max_chars {
                 out.push(' ');
                 count += 1;

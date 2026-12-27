@@ -30,6 +30,13 @@ const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{FEFF}',
 ];
 
+/// Canonical 18 non-control, non-ASCII Unicode whitespace characters (plus 6 ASCII + U+0085 = 25 total).
+const ALL_18_UNICODE_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
 fn assert_no_bidi_or_controls(text: &str) {
     for ch in text.chars() {
         assert!(!ch.is_control(), "unexpected control char {ch:?} in {text:?}");
@@ -38,6 +45,50 @@ fn assert_no_bidi_or_controls(text: &str) {
             "unexpected Bidi/format char {ch:?} in {text:?}"
         );
     }
+}
+
+#[test]
+fn exhaustive_17_bidi_65_controls_and_18_unicode_ws() {
+    const {
+        assert!(ALL_17_BIDI_CHARS.len() == 17);
+        assert!(ALL_18_UNICODE_WS.len() == 18);
+    }
+
+    for ch in ALL_17_BIDI_CHARS {
+        assert_eq!(sanitize_action_text(&format!("a{ch}b"), 32), "ab", "bidi {ch:?}");
+        assert_eq!(sanitize_action_name(&ch.to_string(), 77), "PID 77", "bidi-only {ch:?}");
+    }
+
+    let mut ctrl_count = 0_usize;
+    for ch in ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+    {
+        ctrl_count += 1;
+        let expected = if matches!(ch, '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}') {
+            "a b"
+        } else {
+            "ab"
+        };
+        assert_eq!(sanitize_action_text(&format!("a{ch}b"), 32), expected, "ctrl {ch:?}");
+        assert_eq!(sanitize_action_name(&ch.to_string(), 88), "PID 88", "ctrl-only {ch:?}");
+        let msg = format_kill_err_msg(UiLocale::EnUs, &format!("err{ch}msg"));
+        assert_no_bidi_or_controls(&msg);
+    }
+    assert_eq!(ctrl_count, 65);
+
+    for ch in ALL_18_UNICODE_WS {
+        assert!(ch.is_whitespace() && !ch.is_control() && !ch.is_ascii(), "ws {ch:?}");
+        assert_eq!(sanitize_action_text(&format!("a{ch}b"), 32), "a b", "ws {ch:?}");
+        assert_eq!(sanitize_action_name(&ch.to_string(), 99), "PID 99", "ws-only {ch:?}");
+        let msg = format_affinity_ok_msg(UiLocale::EnUs, 99, &ch.to_string(), 2);
+        assert_eq!(msg, "Pinned PID 99 to selected CPUs (2 threads).", "ws {ch:?}");
+    }
+
+    // `usize::MAX` cap must not overflow capacity calculation.
+    assert_eq!(sanitize_action_text("  safe\ttext  ", usize::MAX), "safe text");
+    // Neighboring non-Bidi, non-WS punctuation stays intact.
+    assert_eq!(sanitize_action_text("\u{061B}\u{2010}…ok", 32), "\u{061B}\u{2010}…ok");
 }
 
 #[test]
@@ -370,6 +421,46 @@ fn popover_action_formatters_sanitize_inputs_and_respect_locale() {
         let kill_ok = format_kill_ok_msg(loc, 77);
         assert!(pause_ok.contains("77") && resume_ok.contains("77") && kill_ok.contains("77"));
         assert_ne!(pause_ok, resume_ok);
+    }
+}
+
+#[test]
+fn all_formatters_pass_single_language_purity_in_both_locales() {
+    for loc in UiLocale::ALL {
+        let aff_label = if loc.is_zh() { "性能核" } else { "P-cores" };
+        let proc_name = if loc.is_zh() { "工作进程" } else { "worker" };
+        let samples = [
+            format_affinity_ok_msg(loc, 42, aff_label, 4),
+            format_affinity_ok_msg(loc, 42, "\u{202E}\u{00A0}", 4),
+            format_affinity_err_msg(loc, ""),
+            format_renice_ok_msg(loc, 42, -5),
+            format_renice_ok_msg(loc, 42, 0),
+            format_renice_ok_msg(loc, 42, 10),
+            format_renice_cancelled_msg(loc),
+            format_renice_err_msg(loc, ""),
+            format_renice_confirm_heading(loc, proc_name, 42, -5),
+            format_state_ok_msg(loc, 42, true),
+            format_state_ok_msg(loc, 42, false),
+            format_state_err_msg(loc, ""),
+            format_pause_confirm_heading(loc, proc_name, 42),
+            format_kill_ok_msg(loc, 42),
+            format_kill_err_msg(loc, ""),
+            format_kill_confirm_heading(loc, proc_name, 42),
+        ];
+        for msg in samples {
+            assert_no_bidi_or_controls(&msg);
+            assert!(!msg.contains("  "), "double space in {msg:?}");
+            assert_eq!(validate_single_language_copy(loc, &msg), Ok(()), "msg={msg:?}");
+        }
+    }
+
+    // NOTE: `popover_actions/mod.rs` pre-sanitizes `disp_name` via `sanitize_action_name` before
+    // calling `wire_priority_actions`/`wire_state_actions`/`wire_force_kill_action`, which invoke
+    // `format_*_confirm_heading` (calling `sanitize_action_name` a second time). Verify idempotence.
+    for raw in ["", " \u{202E}\x00 ", "app\n\t\u{3000}name", &"x".repeat(ACTION_NAME_MAX_CHARS + 5)] {
+        let once = sanitize_action_name(raw, 42);
+        let twice = sanitize_action_name(&once, 42);
+        assert_eq!(once, twice, "double sanitization diverged for {raw:?}");
     }
 }
 

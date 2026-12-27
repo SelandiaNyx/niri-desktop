@@ -535,12 +535,16 @@ fn unicode_17_bidi_65_c0c1_and_18_ws_across_css_and_i18n_copy() {
         assert!(!contains_cjk(&en));
     }
 
-    // NOTE: `css_flatten::flatten::is_css_ident_char` treats non-ASCII non-whitespace chars
-    // (including Bidi zero-width `\u{200B}`) as identifier characters, so `:root\u{200B}{ ... }`
-    // is NOT recognized or stripped as a `:root` block.
-    let bidi_root = ":root\u{200B}{ --a: 1; }";
-    let kept = flatten_gtk4_css(bidi_root, &tokens).expect("bidi :root does not panic");
-    assert!(kept.contains(":root\u{200B}"));
+    // Bidi/invisible format chars and control chars are NOT CSS identifier chars, so
+    // `:root\u{200B}{ ... }` and siblings cannot bypass `:root` stripping.
+    for ch in BIDI_CONTROLS
+        .iter()
+        .chain(controls.iter().filter(|c| !c.is_whitespace()))
+    {
+        let crafted = format!(":root{ch}{{ --a: 1; }}");
+        let stripped = flatten_gtk4_css(&crafted, &tokens).expect("crafted :root flattens");
+        assert!(stripped.is_empty(), "bypassed :root strip with U+{:04X}: {stripped:?}", *ch as u32);
+    }
 }
 
 #[test]

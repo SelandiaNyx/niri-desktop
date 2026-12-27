@@ -44,7 +44,8 @@ pub(super) fn format_probe_human(devices: &[HidrawDeviceInfo]) -> String {
         let name = d
             .hid_name
             .as_deref()
-            .or(d.usb_product.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| d.usb_product.as_deref().filter(|s| !s.trim().is_empty()))
             .unwrap_or("Unknown HID");
         let ctrl_tag = if d.is_control_interface {
             " [CONTROL]"

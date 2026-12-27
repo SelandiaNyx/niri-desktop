@@ -31,16 +31,18 @@ const ALL_17_BIDI: [char; 17] = [
     '\u{2068}', '\u{2069}', '\u{FEFF}',
 ];
 
-const UNICODE_WS: [char; 11] = [
-    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2003}', '\u{2009}', '\u{2028}', '\u{2029}',
-    '\u{202F}', '\u{205F}', '\u{3000}', '\u{0085}',
+/// Canonical 18 non-control, non-ASCII Unicode whitespace characters.
+const UNICODE_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
 ];
 
 const _: () = {
     assert!(MAX_AUDIT_CONFIG_BYTES == 512 * 1024);
     assert!(MAX_THP_READ_BYTES == 4 * 1024);
     assert!(ALL_17_BIDI.len() == 17);
-    assert!(UNICODE_WS.len() == 11);
+    assert!(UNICODE_WS_18.len() == 18);
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -141,19 +143,35 @@ fn parse_transparent_hugepage_mode_handles_all_tokens_and_adversarial_whitespace
     assert_eq!(parse_transparent_hugepage_mode(""), "unavailable");
     // First bracketed token wins.
     assert_eq!(parse_transparent_hugepage_mode("[never] [always]"), "never");
+    assert_eq!(parse_transparent_hugepage_mode("[madvise"), "unavailable");
+    assert_eq!(parse_transparent_hugepage_mode("madvise]"), "unavailable");
+    assert_eq!(parse_transparent_hugepage_mode("[ always ]"), "unavailable");
+    assert_eq!(parse_transparent_hugepage_mode("[[always]]"), "unknown");
 
-    for ws in UNICODE_WS {
+    let controls = c0_del_c1_chars();
+    assert!(
+        UNICODE_WS_18.iter().all(|c| !c.is_control() && !c.is_ascii() && c.is_whitespace()),
+        "UNICODE_WS_18 must contain only non-control non-ASCII Unicode whitespace"
+    );
+    assert!(UNICODE_WS_18.iter().all(|c| !controls.contains(c)));
+
+    for ws in UNICODE_WS_18 {
         let input = format!("always{ws}[madvise]{ws}never");
         assert_eq!(parse_transparent_hugepage_mode(&input), "madvise");
     }
 
     // Bidi/invisible or non-whitespace C0/DEL/C1 adjacent to brackets prevents false match.
     for ch in ALL_17_BIDI {
-        let tainted = format!("always [{ch}madvise] never");
-        assert_eq!(parse_transparent_hugepage_mode(&tainted), "unknown");
+        let tainted_inner = format!("always [{ch}madvise] never");
+        assert_eq!(parse_transparent_hugepage_mode(&tainted_inner), "unknown");
+        let tainted_outer = format!("always {ch}[always] never");
+        assert_eq!(parse_transparent_hugepage_mode(&tainted_outer), "unavailable");
     }
-    for ch in c0_del_c1_chars() {
-        if !ch.is_whitespace() {
+    for ch in controls {
+        if ch.is_whitespace() {
+            let separated = format!("always{ch}[never]{ch}madvise");
+            assert_eq!(parse_transparent_hugepage_mode(&separated), "never");
+        } else {
             let tainted = format!("always [{ch}always] never");
             assert_eq!(parse_transparent_hugepage_mode(&tainted), "unknown");
         }
@@ -201,8 +219,22 @@ fn models_bilingual_accessors_and_serde_roundtrip() {
         (AuditSeverity::Warn, "\"warn\""),
         (AuditSeverity::Error, "\"error\""),
     ] {
-        assert_eq!(serde_json::to_string(&sev).expect("serialize severity"), expected);
+        let s = serde_json::to_string(&sev).expect("serialize severity");
+        assert_eq!(s, expected);
+        assert_eq!(serde_json::from_str::<AuditSeverity>(&s).expect("deserialize"), sev);
     }
+    assert!(serde_json::from_str::<AuditSeverity>("\"critical\"").is_err());
+
+    // Empty report roundtrip.
+    let empty = SystemHealthAuditReport {
+        generated_at_ms: 0,
+        ok_count: 0,
+        warn_count: 0,
+        error_count: 0,
+        items: Vec::new(),
+    };
+    let ej = serde_json::to_string(&empty).expect("serialize empty report");
+    assert_eq!(serde_json::from_str::<SystemHealthAuditReport>(&ej).expect("deserialize"), empty);
 }
 
 #[test]
@@ -220,10 +252,39 @@ fn validate_kdl_structural_syntax_covers_comments_strings_raw_strings_and_braces
         "foo_r\"quoted\" {}\n",
         // Lone `r#` without opening quote is treated as plain text.
         "r# plain {}\n",
+        // Line comment containing `/*` does not open a block comment.
+        "// /* not a block comment\nnode {}\n",
+        // Block comment containing `//` does not suppress closing `*/`.
+        "/* // still block comment */ node {}\n",
+        // Raw string containing comment markers, braces, and backslash.
+        "node r#\"/* { \\ \"#\" } */\"#\n",
     ];
     for case in ok_cases {
         let res: KdlValidationResult = validate_kdl_structural_syntax(case);
         assert!(res.is_ok(), "expected ok for {case:?}, got {res:?}");
+    }
+
+    // NOTE (prod observation): `kdl_syntax.rs` line 54 only excludes ASCII alphanumeric and `_`
+    // before `r"..."`, not `-` (a valid KDL identifier character), so `foo-r"unclosed` triggers
+    // raw-string scanning instead of plain string scanning.
+    let hyphen_raw = "foo-r\"quoted\" {}\n";
+    assert!(validate_kdl_structural_syntax(hyphen_raw).is_ok());
+    // NOTE (prod observation): `kdl_syntax.rs` rejects NUL (`\0`) only; other C0/DEL/C1 controls
+    // (e.g. ESC `\x1B`, DEL `\x7F`) and Bidi formatting chars are accepted by the structural pass.
+    for ch in c0_del_c1_chars() {
+        let sample = format!("node \"{ch}\"\n");
+        let res = validate_kdl_structural_syntax(&sample);
+        if ch == '\0' {
+            assert!(res.is_err(), "NUL must be rejected");
+        } else {
+            assert!(res.is_ok(), "expected current prod pass for control U+{:04X}", ch as u32);
+        }
+    }
+    for ch in ALL_17_BIDI {
+        assert!(validate_kdl_structural_syntax(&format!("node \"{ch}\"\n")).is_ok());
+    }
+    for ch in UNICODE_WS_18 {
+        assert!(validate_kdl_structural_syntax(&format!("node{ch}{{}}\n")).is_ok());
     }
 
     let err_cases: &[&str] = &[
@@ -300,6 +361,19 @@ fn validate_custom_window_rules_kdl_checks_markers_metadata_and_syntax() {
          {CUSTOM_WINDOW_RULES_END_MARKER}\n"
     );
     assert!(validate_custom_window_rules_kdl_text(&nul_meta).is_err());
+
+    // Whitespace around markers is trimmed cleanly; empty file is valid.
+    assert!(validate_custom_window_rules_kdl_text("").is_ok());
+    let indented = format!(
+        "   {CUSTOM_WINDOW_RULES_BEGIN_MARKER}   \n   {CUSTOM_WINDOW_RULES_END_MARKER}   \n"
+    );
+    assert!(validate_custom_window_rules_kdl_text(&indented).is_ok());
+
+    // NOTE (prod observation): `validate_custom_window_rules_kdl_text` scans line-trimmed markers
+    // and `// @niridesk-window-rule ` prefixes without tracking `/* ... */` block comments or raw
+    // strings, so a commented-out invalid metadata line inside `/* ... */` still fails validation.
+    let meta_in_block_comment = "/*\n// @niridesk-window-rule {not json}\n*/\n";
+    assert!(validate_custom_window_rules_kdl_text(meta_in_block_comment).is_err());
 }
 
 #[test]
@@ -365,4 +439,39 @@ fn inspect_session_env_dropins_validates_files_boundaries_and_rejects_symlinks_o
         sym_dir_res.invalid,
         vec!["60-niridesk-proxy.conf", "61-niridesk-user-env.conf"]
     );
+
+    // Invalid UTF-8 bytes in proxy drop-in -> rejected; exact MAX_AUDIT_CONFIG_BYTES user-env -> ok.
+    // NOTE (prod observation): in `niri_guards.rs`, line 71 checks `meta.len()` on
+    // `symlink_metadata`, which measures the symlink path length rather than the target file size
+    // (though `read_string_bounded_strict` enforces the true bound on open); line 65 also leaves
+    // `niri_canon` unused.
+    let edge_root = TempDir::new("session-env-edge");
+    fs::create_dir_all(edge_root.path().join("environment.d")).expect("create env dir");
+    fs::write(edge_root.path().join(PROXY_DROPIN_REL_PATH), [0xFF_u8, 0xFE_u8, b'A'])
+        .expect("write bad utf8 proxy");
+    let exact_tail = "EDITOR=nvim\n";
+    let exact_user_env = format!(
+        "#{}\n{exact_tail}",
+        "v".repeat(MAX_AUDIT_CONFIG_BYTES as usize - exact_tail.len() - 2)
+    );
+    assert_eq!(exact_user_env.len(), MAX_AUDIT_CONFIG_BYTES as usize);
+    fs::write(edge_root.path().join(USER_ENV_DROPIN_REL_PATH), exact_user_env)
+        .expect("write exact user-env");
+    let edge = inspect_session_env_dropins(edge_root.path());
+    assert_eq!(edge.present_ok, vec!["61-niridesk-user-env.conf"]);
+    assert_eq!(edge.invalid, vec!["60-niridesk-proxy.conf"]);
+
+    // Adversarial Bidi / Unicode WS / C0-DEL-C1 values never panic the inspector.
+    let adv_root = TempDir::new("session-env-adv");
+    fs::create_dir_all(adv_root.path().join("environment.d")).expect("create adv env dir");
+    for ch in ALL_17_BIDI
+        .into_iter()
+        .chain(UNICODE_WS_18)
+        .chain(c0_del_c1_chars())
+    {
+        let payload = format!("EDITOR=vim{ch}\n");
+        fs::write(adv_root.path().join(USER_ENV_DROPIN_REL_PATH), payload)
+            .expect("write adversarial user-env");
+        let _ = inspect_session_env_dropins(adv_root.path());
+    }
 }

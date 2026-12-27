@@ -22,7 +22,7 @@ use niridesk_design::{
     default_preset,
 };
 
-use super::css::{clamp_finite, safe_hex_color, safe_rgba_css};
+use super::css::{clamp_finite, safe_hex_color, safe_rgba_css, sanitize_theme};
 use super::loader::{
     AppearanceJson, LanguageJson, MAX_STATE_JSON_BYTES, load_from_state_dir, resolve_locale,
     sanitize_font_scale, sanitize_opacity_override, state_dir_from_env,
@@ -592,4 +592,36 @@ fn sanitize_metrics_and_optical_motion_geometry_variants() {
         collected.borrow().clone()
     };
     assert!(parse_errors.is_empty(), "extreme light CSS parse errors: {parse_errors:?}");
+
+    // Verify all sibling geometry & shadow fields clamp safely without disturbing presets.
+    let mut wide = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+    wide.geometry.rail_width_px = u16::MAX;
+    wide.geometry.rail_radius_px = u16::MAX;
+    wide.geometry.window_radius_px = u16::MAX;
+    wide.geometry.deck_radius_px = u16::MAX;
+    wide.geometry.pill_radius_px = u16::MAX;
+    wide.geometry.badge_radius_px = u16::MAX;
+    wide.geometry.layout_gap_px = u16::MAX;
+    wide.elevation.shadow_offset_y_px = i16::MAX;
+    wide.elevation.shadow_blur_px = u16::MAX;
+    wide.elevation.shadow_spread_px = u16::MAX;
+    let clamped_hi = sanitize_theme(&wide);
+    assert_eq!(clamped_hi.geometry.rail_width_px, 96);
+    assert_eq!(clamped_hi.geometry.rail_radius_px, 32);
+    assert_eq!(clamped_hi.geometry.window_radius_px, 32);
+    assert_eq!(clamped_hi.geometry.deck_radius_px, 32);
+    assert_eq!(clamped_hi.geometry.pill_radius_px, 999);
+    assert_eq!(clamped_hi.geometry.badge_radius_px, 16);
+    assert_eq!(clamped_hi.geometry.layout_gap_px, 32);
+    assert_eq!(clamped_hi.elevation.shadow_offset_y_px, 32);
+    assert_eq!(clamped_hi.elevation.shadow_blur_px, 64);
+    assert_eq!(clamped_hi.elevation.shadow_spread_px, 16);
+
+    wide.geometry.rail_width_px = 0;
+    wide.geometry.layout_gap_px = 0;
+    wide.elevation.shadow_offset_y_px = i16::MIN;
+    let clamped_lo = sanitize_theme(&wide);
+    assert_eq!(clamped_lo.geometry.rail_width_px, 24);
+    assert_eq!(clamped_lo.geometry.layout_gap_px, 4);
+    assert_eq!(clamped_lo.elevation.shadow_offset_y_px, -32);
 }

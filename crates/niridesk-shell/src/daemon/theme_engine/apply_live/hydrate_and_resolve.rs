@@ -37,12 +37,88 @@ fn truncate_with_ellipsis(out: String) -> String {
     capped
 }
 
-/// Strip C0/C1 control chars and Unicode Bidi overrides/isolates/marks, collapse whitespace,
-/// trim, and cap at 64 Unicode scalar values with `'…'` (trimming trailing space before `'…'`).
+#[derive(Clone, Copy)]
+enum AnsiState {
+    Normal,
+    Esc,
+    Csi,
+    Osc,
+    OscEsc,
+}
+
+/// Strip 7-bit/C1 ANSI CSI and OSC escape sequences, C0/C1 control chars, and Unicode Bidi
+/// overrides/isolates/marks, collapse whitespace, trim, and cap at 64 Unicode scalar values with
+/// `'…'` (trimming trailing space before `'…'`).
 pub(super) fn sanitize_theme_err_token(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(MAX_THEME_ERR_TOKEN_CHARS * 4));
     let (mut pending_space, mut count) = (false, 0usize);
+    let mut state = AnsiState::Normal;
     for ch in raw.chars() {
+        match state {
+            AnsiState::Normal => {}
+            AnsiState::Esc => match ch {
+                '[' => {
+                    state = AnsiState::Csi;
+                    continue;
+                }
+                ']' => {
+                    state = AnsiState::Osc;
+                    continue;
+                }
+                _ => {
+                    // Bare ESC without `[`/`]`: drop ESC and reprocess `ch` normally.
+                    state = AnsiState::Normal;
+                }
+            },
+            AnsiState::Csi => {
+                // ECMA-48 CSI: parameter/intermediate bytes 0x20..=0x3F, final byte 0x40..=0x7E.
+                if ('\u{0020}'..='\u{003F}').contains(&ch) {
+                    continue;
+                }
+                state = AnsiState::Normal;
+                if ('\u{0040}'..='\u{007E}').contains(&ch) {
+                    continue;
+                }
+            }
+            AnsiState::Osc => {
+                // OSC terminated by BEL (0x07), C1 ST (U+009C), or 7-bit ST (`ESC \`).
+                if ch == '\x07' || ch == '\u{009C}' {
+                    state = AnsiState::Normal;
+                } else if ch == '\x1B' {
+                    state = AnsiState::OscEsc;
+                }
+                continue;
+            }
+            AnsiState::OscEsc => match ch {
+                '\\' => {
+                    state = AnsiState::Normal;
+                    continue;
+                }
+                '[' => {
+                    state = AnsiState::Csi;
+                    continue;
+                }
+                ']' => {
+                    state = AnsiState::Osc;
+                    continue;
+                }
+                _ => {
+                    state = AnsiState::Normal;
+                }
+            },
+        }
+        if ch == '\x1B' {
+            state = AnsiState::Esc;
+            continue;
+        }
+        if ch == '\u{009B}' {
+            state = AnsiState::Csi;
+            continue;
+        }
+        if ch == '\u{009D}' {
+            state = AnsiState::Osc;
+            continue;
+        }
         if is_bidi_or_invisible_format(ch) {
             continue;
         }

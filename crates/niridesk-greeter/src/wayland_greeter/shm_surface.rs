@@ -121,6 +121,24 @@ pub(super) struct ActivePamChallenge {
     pub(super) visible_text: String,
 }
 
+impl ActivePamChallenge {
+    /// Volatile-zeroize `visible_text` in place and reset length to zero.
+    pub(super) fn wipe_visible_text(&mut self) {
+        // SAFETY: `volatile_zeroize` overwrites every byte with `0x00` (valid UTF-8 ASCII NUL),
+        // and `clear()` immediately resets length to `0` before returning.
+        unsafe {
+            volatile_zeroize(self.visible_text.as_bytes_mut());
+        }
+        self.visible_text.clear();
+    }
+}
+
+impl Drop for ActivePamChallenge {
+    fn drop(&mut self) {
+        self.wipe_visible_text();
+    }
+}
+
 pub(super) struct ShmBufferSlot {
     pub(super) width: i32,
     pub(super) height: i32,

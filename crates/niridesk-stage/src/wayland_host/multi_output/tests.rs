@@ -1,7 +1,7 @@
 //! Pure-Rust unit tests for `wayland_host::multi_output`: compile-time bounds invariants,
 //! configure gating, per-output multi-DPI scaling, logical size resolution via
 //! `StageWaylandState::new()`, defensive hardening guards, `wl_output::release` gating, and
-//! whitespace-first Bidi/control/truncation output-label sanitization.
+//! canonical whitespace-first Bidi/control/Unicode-WS/truncation output-label sanitization.
 //!
 //! - **Runtime guarantees**: Zero Wayland/EGL/GPU display requirement, zero `env::set_var`, and
 //!   zero hardcoded host paths or connector names.
@@ -33,6 +33,22 @@ const CANONICAL_17_BIDI: [char; 17] = [
     '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
     '\u{FEFF}',
 ];
+
+/// Exact 18 non-control, non-ASCII Unicode whitespace scalar values (`char::is_whitespace`).
+const UNICODE_NON_CTRL_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+/// Control characters that `sanitize_output_label` treats as word-separating whitespace.
+const CTRL_WS_6: [char; 6] = ['\t', '\n', '\u{000B}', '\u{000C}', '\r', '\u{0085}'];
+
+fn all_65_controls() -> impl Iterator<Item = char> {
+    ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+}
 
 const ALL_EDGES: [StageEdge; 4] = [
     StageEdge::Top,
@@ -357,4 +373,195 @@ fn sanitize_output_label_normalizes_whitespace_before_stripping_bidi() {
             assert!(out.ends_with('…'), "expected ellipsis at cap={cap}, got {out:?}");
         }
     }
+}
+
+#[test]
+fn sanitize_output_label_handles_every_bidi_control_and_unicode_ws_individually() {
+    // Confirm the three canonical character classes have exact expected cardinalities.
+    assert_eq!(all_65_controls().count(), 65);
+    assert_eq!(CANONICAL_17_BIDI.len(), 17);
+    assert_eq!(UNICODE_NON_CTRL_WS_18.len(), 18);
+    assert!(UNICODE_NON_CTRL_WS_18.iter().all(|c| !c.is_ascii() && !c.is_control() && c.is_whitespace()));
+
+    // All 17 Bidi/format chars strip cleanly in prefix, middle, suffix, and standalone positions.
+    for ch in CANONICAL_17_BIDI {
+        let cp = ch as u32;
+        assert_eq!(sanitize_output_label(&format!("{ch}"), 16), "", "solo U+{cp:04X}");
+        assert_eq!(sanitize_output_label(&format!("{ch}A"), 16), "A", "prefix U+{cp:04X}");
+        assert_eq!(sanitize_output_label(&format!("A{ch}B"), 16), "AB", "mid U+{cp:04X}");
+        assert_eq!(sanitize_output_label(&format!("A{ch}"), 16), "A", "suffix U+{cp:04X}");
+        // Bidi adjacent to whitespace still collapses whitespace cleanly without leaving holes.
+        assert_eq!(sanitize_output_label(&format!("A {ch} B"), 16), "A B", "ws+bidi U+{cp:04X}");
+    }
+
+    // All 65 C0/DEL/C1 controls: 6 whitespace controls fold to ' '; remaining 59 strip silently.
+    for ch in all_65_controls() {
+        let cp = ch as u32;
+        assert_eq!(sanitize_output_label(&format!("{ch}"), 16), "", "solo ctrl U+{cp:04X}");
+        assert_eq!(sanitize_output_label(&format!("{ch}A{ch}"), 16), "A", "wrap ctrl U+{cp:04X}");
+        let expected_mid = if CTRL_WS_6.contains(&ch) { "A B" } else { "AB" };
+        assert_eq!(
+            sanitize_output_label(&format!("A{ch}B"), 16),
+            expected_mid,
+            "mid ctrl U+{cp:04X}"
+        );
+    }
+
+    // All 18 non-control non-ASCII Unicode whitespace chars collapse to a single ASCII space.
+    for ch in UNICODE_NON_CTRL_WS_18 {
+        let cp = ch as u32;
+        assert_eq!(sanitize_output_label(&format!("{ch}"), 16), "", "solo ws U+{cp:04X}");
+        assert_eq!(sanitize_output_label(&format!("{ch}A{ch}"), 16), "A", "wrap ws U+{cp:04X}");
+        assert_eq!(sanitize_output_label(&format!("A{ch}{ch}B"), 16), "A B", "run ws U+{cp:04X}");
+    }
+
+    // Tight truncation boundaries with pending spaces, stripped Bidi, and `usize::MAX`.
+    assert_eq!(sanitize_output_label("a ", 1), "a");
+    assert_eq!(sanitize_output_label("a\u{202E}", 1), "a");
+    assert_eq!(sanitize_output_label("a \u{202E}", 1), "a");
+    assert_eq!(sanitize_output_label("a b", 1), "…");
+    assert_eq!(sanitize_output_label("a b", 2), "a…");
+    assert_eq!(sanitize_output_label("a b", 3), "a b");
+    assert_eq!(sanitize_output_label("a b c", 3), "a…");
+    assert_eq!(sanitize_output_label("a b", usize::MAX), "a b");
+    assert_eq!(sanitize_output_label("A\u{061C}é\u{202E}中🎵", 4), "Aé中🎵");
+    assert_eq!(sanitize_output_label("A\u{061C}é\u{202E}中🎵", 3), "Aé…");
+}
+
+#[test]
+fn numeric_boundaries_overflow_guards_and_secondary_size_edge_cases() {
+    // `cap_target_additions` saturates across usize boundaries.
+    assert_eq!(cap_target_additions(0, usize::MAX), usize::MAX);
+    assert_eq!(cap_target_additions(usize::MAX, usize::MAX), 0);
+    assert_eq!(cap_target_additions(MAX_SECONDARY_OUTPUTS - 1, MAX_SECONDARY_OUTPUTS), 1);
+    assert_eq!(cap_target_additions(MAX_SECONDARY_OUTPUTS + 1, MAX_SECONDARY_OUTPUTS), 0);
+
+    // Exact +/-1 boundaries around every scale/dimension clamp.
+    assert_eq!(clamp_scale_120(MIN_SCALE_120 - 1), MIN_SCALE_120);
+    assert_eq!(clamp_scale_120(MIN_SCALE_120), MIN_SCALE_120);
+    assert_eq!(clamp_scale_120(MAX_SCALE_120), MAX_SCALE_120);
+    assert_eq!(clamp_scale_120(MAX_SCALE_120 + 1), MAX_SCALE_120);
+    assert_eq!(clamp_scale_120(u32::MAX), MAX_SCALE_120);
+    assert_eq!(clamp_int_scale(MIN_INT_SCALE - 1), MIN_INT_SCALE);
+    assert_eq!(clamp_int_scale(MAX_INT_SCALE + 1), MAX_INT_SCALE);
+    assert_eq!(clamp_int_scale(i32::MAX), MAX_INT_SCALE);
+    assert_eq!(
+        clamp_logical_size(MIN_LOGICAL_DIM - 1, MAX_LOGICAL_DIM + 1),
+        (MIN_LOGICAL_DIM, MAX_LOGICAL_DIM)
+    );
+    assert_eq!(clamp_logical_size(i32::MIN, i32::MAX), (MIN_LOGICAL_DIM, MAX_LOGICAL_DIM));
+    assert_eq!(safe_u32_size(0), 0);
+    assert_eq!(safe_u32_size(1), 1);
+    assert_eq!(safe_u32_size(MAX_PHYS_DIM), MAX_PHYS_DIM as u32);
+    assert_eq!(safe_u32_size(MAX_PHYS_DIM + 1), MAX_PHYS_DIM as u32);
+
+    // Rail thickness & exclusive zone exact threshold and negative-overflow combinations.
+    assert_eq!(clamp_rail_thickness(MIN_RAIL_THICKNESS - 1, 0, 0), MIN_RAIL_THICKNESS);
+    assert_eq!(clamp_rail_thickness(MAX_RAIL_THICKNESS + 1, 0, 0), MAX_RAIL_THICKNESS);
+    assert_eq!(clamp_rail_thickness(i32::MIN, i32::MIN, i32::MIN), MIN_RAIL_THICKNESS);
+    assert_eq!(clamp_rail_thickness(MAX_RAIL_THICKNESS, 1, 1), MAX_RAIL_THICKNESS);
+    assert_eq!(clamp_rail_exclusive_zone(i32::MIN, i32::MIN), 0);
+    assert_eq!(clamp_rail_exclusive_zone(0, 0), 0);
+    assert_eq!(clamp_rail_exclusive_zone(MAX_RAIL_THICKNESS, 1), MAX_RAIL_THICKNESS);
+    assert_eq!(clamp_rail_exclusive_zone(MAX_RAIL_THICKNESS + 1, -50), MAX_RAIL_THICKNESS);
+
+    // Subnormal, -0.0 sign, epsilon, and NaN payload checks for float sanitizers.
+    let subnormal = f32::from_bits(1);
+    let quiet_nan = f32::from_bits(0x7FC0_0001);
+    assert_eq!(sanitize_fade_factor(quiet_nan), 0.0);
+    assert_eq!(sanitize_fade_factor(subnormal), subnormal);
+    assert_eq!(sanitize_fade_factor(-f32::MIN_POSITIVE), 0.0);
+    assert_eq!(sanitize_fade_factor(-0.0), 0.0);
+    // Rust's `f32::clamp` preserves `-0.0` because `-0.0 < 0.0` is false; numerically equals `0.0`.
+    assert!(sanitize_fade_factor(-0.0).is_sign_negative());
+    assert_eq!(sanitize_fade_factor(1.0 - f32::EPSILON), 1.0 - f32::EPSILON);
+    assert_eq!(sanitize_fade_factor(1.0 + f32::EPSILON), 1.0);
+    let fft_bad = [quiet_nan; 32];
+    assert!(sanitize_fft_bins(&fft_bad).iter().all(|&v| v == 0.0 && v.is_sign_positive()));
+    let mut fft_edges = [0.0_f32; 32];
+    fft_edges[0] = subnormal;
+    fft_edges[15] = 1.0 + f32::EPSILON;
+    fft_edges[31] = -subnormal;
+    let fft_clean = sanitize_fft_bins(&fft_edges);
+    assert_eq!(fft_clean[0], subnormal);
+    assert_eq!(fft_clean[15], 1.0);
+    assert_eq!(fft_clean[31], 0.0);
+
+    // `should_render_secondary_surface` isolates multiple outputs including `u32::MAX`.
+    let mut configured = HashMap::new();
+    configured.insert(0, true);
+    configured.insert(u32::MAX, false);
+    assert!(should_render_secondary_surface(&configured, 0));
+    assert!(!should_render_secondary_surface(&configured, u32::MAX));
+    configured.remove(&0);
+    assert!(!should_render_secondary_surface(&configured, 0));
+    assert_eq!(
+        initial_secondary_rail_phys_size(None, StageEdge::Right, i32::MAX),
+        (MAX_RAIL_THICKNESS, 1080)
+    );
+    let mut extreme = OutputDescriptor::new(u32::MAX);
+    extreme.logical_w = i32::MIN;
+    extreme.logical_h = i32::MAX;
+    extreme.fractional_scale_120 = u32::MAX;
+    assert_eq!(
+        initial_secondary_rail_phys_size(Some(&extreme), StageEdge::Left, 40),
+        (160, MAX_PHYS_DIM)
+    );
+    assert_eq!(
+        initial_secondary_rail_phys_size(Some(&extreme), StageEdge::Bottom, 40),
+        (MIN_RAIL_LOGICAL_W * MAX_INT_SCALE, 160)
+    );
+}
+
+#[test]
+fn resolve_sizes_and_log_label_edge_cases_cover_partial_overrides_and_fallbacks() {
+    let mut state = StageWaylandState::new();
+    let hostile: String = all_65_controls()
+        .chain(CANONICAL_17_BIDI)
+        .chain(UNICODE_NON_CTRL_WS_18)
+        .collect();
+
+    // Missing output with `secondary_rail_sizes` override still uses `(1920, 1080)` base.
+    state.secondary_rail_sizes.insert(u32::MAX, (500, 600));
+    assert_eq!(resolve_rail_logical_size(&state, u32::MAX, StageEdge::Left), (1920, 600));
+    assert_eq!(resolve_rail_logical_size(&state, u32::MAX, StageEdge::Top), (500, 1080));
+
+    // Partial non-positive pairs override only the axis matching the edge orientation.
+    state.output_manager.register_output(11);
+    state.output_manager.update_mode(11, 2560, 1440, 60_000);
+    state.secondary_rail_sizes.insert(11, (i32::MIN, 500));
+    assert_eq!(resolve_rail_logical_size(&state, 11, StageEdge::Left), (2560, 500));
+    assert_eq!(resolve_rail_logical_size(&state, 11, StageEdge::Top), (2560, 1440));
+    state.secondary_rail_sizes.insert(11, (500, i32::MIN));
+    assert_eq!(resolve_rail_logical_size(&state, 11, StageEdge::Right), (2560, 1440));
+    assert_eq!(resolve_rail_logical_size(&state, 11, StageEdge::Bottom), (500, 1440));
+    state.secondary_rail_sizes.insert(11, (i32::MAX, i32::MAX));
+    assert_eq!(resolve_rail_logical_size(&state, 11, StageEdge::Left), (2560, MAX_LOGICAL_DIM));
+    assert_eq!(resolve_rail_logical_size(&state, 11, StageEdge::Top), (MAX_LOGICAL_DIM, 1440));
+
+    // `update_name` with all controls+Bidi+Unicode-WS sanitizes to None so description wins.
+    state.output_manager.update_description(11, "Fallback Panel".to_string());
+    state.output_manager.update_name(11, hostile);
+    assert_eq!(format_output_log_label(&state, 11), "Fallback Panel");
+
+    // Exact OUTPUT_LABEL_MAX_CHARS boundary: exact fits without ellipsis; +1 truncates with '…'.
+    state.output_manager.update_name(11, "N".repeat(64));
+    assert_eq!(format_output_log_label(&state, 11).chars().count(), 64);
+    assert!(!format_output_log_label(&state, 11).ends_with('…'));
+    state.output_manager.update_name(11, String::new());
+    state.output_manager.update_description(11, "E".repeat(OUTPUT_LABEL_MAX_CHARS));
+    let exact = format_output_log_label(&state, 11);
+    assert_eq!(exact.chars().count(), OUTPUT_LABEL_MAX_CHARS);
+    assert!(!exact.ends_with('…'));
+    state.output_manager.update_description(11, "E".repeat(OUTPUT_LABEL_MAX_CHARS + 1));
+    let over = format_output_log_label(&state, 11);
+    assert_eq!(over.chars().count(), OUTPUT_LABEL_MAX_CHARS);
+    assert!(over.ends_with('…'));
+
+    // Both connector and description sanitized to empty -> falls back to "unknown".
+    state.output_manager.update_name(11, "\u{202E}\u{3000}".to_string());
+    state.output_manager.update_description(11, all_65_controls().chain(CANONICAL_17_BIDI).collect());
+    assert_eq!(format_output_log_label(&state, 11), "unknown");
+    assert_eq!(format_output_log_label(&state, 0), "unknown");
+    assert_eq!(format_output_log_label(&state, u32::MAX), "unknown");
 }

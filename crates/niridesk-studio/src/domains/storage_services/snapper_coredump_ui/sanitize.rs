@@ -38,7 +38,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         return "…".to_string();
     }
     let mut out: String = prefix.chars().take(max_chars - 1).collect();
-    while out.ends_with([' ', '\n', '\t']) {
+    while out.ends_with(char::is_whitespace) {
         out.pop();
     }
     out.push('…');
@@ -97,20 +97,24 @@ pub(super) fn format_error_toast(raw: &str, loc: UiLocale) -> String {
 /// Format the Snapper stat tile summary with a sanitized config name.
 pub(super) fn format_snapper_tile(loc: UiLocale, cfg: &str, count: usize) -> String {
     let safe_cfg = sanitize_display_text(cfg, 64);
+    let en_noun = if count == 1 { "snapshot" } else { "snapshots" };
     match (safe_cfg.is_empty(), loc) {
         (true, UiLocale::ZhCn) => format!("{count} 个快照"),
-        (true, UiLocale::EnUs) => format!("{count} snapshots"),
+        (true, UiLocale::EnUs) => format!("{count} {en_noun}"),
         (false, UiLocale::ZhCn) => format!("{safe_cfg} · {count} 个快照"),
-        (false, UiLocale::EnUs) => format!("{safe_cfg} · {count} snapshots"),
+        (false, UiLocale::EnUs) => format!("{safe_cfg} · {count} {en_noun}"),
     }
 }
 
 /// Format the coredump stat tile summary with a sanitized size label.
 pub(super) fn format_coredump_tile(loc: UiLocale, count: usize, size_label: &str) -> String {
     let safe_size = sanitize_display_text(size_label, 32);
-    match loc {
-        UiLocale::ZhCn => format!("{count} 个 · {safe_size}"),
-        UiLocale::EnUs => format!("{count} dumps · {safe_size}"),
+    let en_noun = if count == 1 { "dump" } else { "dumps" };
+    match (safe_size.is_empty(), loc) {
+        (true, UiLocale::ZhCn) => format!("{count} 个"),
+        (true, UiLocale::EnUs) => format!("{count} {en_noun}"),
+        (false, UiLocale::ZhCn) => format!("{count} 个 · {safe_size}"),
+        (false, UiLocale::EnUs) => format!("{count} {en_noun} · {safe_size}"),
     }
 }
 
@@ -121,7 +125,12 @@ pub(super) fn format_diff_header(loc: UiLocale, snap_id: u32, count: usize) -> S
             format!("快照 #{snap_id} 差异：共 {count} 项变更（最多显示前 30 项）")
         }
         UiLocale::EnUs => {
-            format!("Snapshot #{snap_id} diff: {count} changed files (showing up to 30)")
+            let noun = if count == 1 {
+                "changed file"
+            } else {
+                "changed files"
+            };
+            format!("Snapshot #{snap_id} diff: {count} {noun} (showing up to 30)")
         }
     }
 }

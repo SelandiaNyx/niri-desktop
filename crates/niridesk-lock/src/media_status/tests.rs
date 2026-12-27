@@ -282,8 +282,7 @@ fn battery_probe_weights_mixed_and_multi_batteries_and_respects_present_zero() {
     assert_eq!(snap.percent, 34);
     assert_eq!(snap.state, BatteryChargeState::Unknown);
 
-    // NOTE: In `battery.rs`, `energy_now` (µWh) can fall back-pair with `charge_full` (µAh)
-    // when `energy_full` is absent, mixing incompatible physical units without failing closed.
+    // Never cross-pair `energy_now` (µWh) with `charge_full` (µAh) or vice versa.
     let cross_unit = TempDirGuard::new("niridesk-lock-bat-cross-unit");
     write_supply(
         cross_unit.path(),
@@ -294,7 +293,16 @@ fn battery_probe_weights_mixed_and_multi_batteries_and_respects_present_zero() {
             ("charge_full", "2000\n"),
         ],
     );
-    assert_eq!(probe_system_battery_in(cross_unit.path()).map(|s| s.percent), Some(50));
+    write_supply(
+        cross_unit.path(),
+        "BAT1",
+        &[
+            ("type", "Battery\n"),
+            ("charge_now", "1000\n"),
+            ("energy_full", "2000\n"),
+        ],
+    );
+    assert_eq!(probe_system_battery_in(cross_unit.path()), None);
 }
 
 #[test]
@@ -368,8 +376,7 @@ fn mpris_snapshot_excludes_wallpaper_daemons_handles_status_and_fallbacks() {
     stopped_empty.status = MprisPlaybackStatus::Stopped;
     assert_eq!(NowPlayingSnapshot::from_mpris_track(&stopped_empty), None);
 
-    // NOTE: `from_mpris_track` checks `track.title.trim().is_empty()` before stripping Bidi/control
-    // characters, so a stopped track whose title is only invisible Bidi/NUL chars is NOT filtered.
+    // Stopped tracks whose titles contain only invisible Bidi/control chars must be filtered out.
     let mut stopped_bidi_only = sample_track(
         "org.mpris.MediaPlayer2.spotify",
         "Spotify",
@@ -377,9 +384,7 @@ fn mpris_snapshot_excludes_wallpaper_daemons_handles_status_and_fallbacks() {
         "Artist",
     );
     stopped_bidi_only.status = MprisPlaybackStatus::Stopped;
-    let bidi_snap = NowPlayingSnapshot::from_mpris_track(&stopped_bidi_only)
-        .expect("current behavior keeps stopped Bidi-only title");
-    assert!(bidi_snap.title.is_empty());
+    assert_eq!(NowPlayingSnapshot::from_mpris_track(&stopped_bidi_only), None);
 
     // Stopped with visible title stays visible with `playing == false`.
     let mut stopped_titled = sample_track("org.mpris.MediaPlayer2.vlc", "VLC", "Nocturne", "Chopin");
@@ -566,8 +571,16 @@ fn media_hit_targets_handle_boundaries_degenerate_non_finite_and_priority() {
         assert!(!bad.contains(0.0, 0.0));
     }
 
-    // NOTE: `HitRect::contains` does not require `w`/`h` to be finite, so an infinite extent matches `inf`.
-    assert!(HitRect::new(0.0, 0.0, f64::INFINITY, 10.0).contains(f64::INFINITY, 5.0));
+    // Non-finite rect origin or extent never matches, even for infinite query points.
+    for bad in [
+        HitRect::new(0.0, 0.0, f64::INFINITY, 10.0),
+        HitRect::new(0.0, 0.0, 10.0, f64::INFINITY),
+        HitRect::new(f64::NEG_INFINITY, 0.0, 10.0, 10.0),
+        HitRect::new(0.0, f64::INFINITY, 10.0, 10.0),
+    ] {
+        assert!(!bad.contains(f64::INFINITY, 5.0));
+        assert!(!bad.contains(0.0, 5.0));
+    }
 
     let targets = MediaHitTargets {
         card: HitRect::new(100.0, 200.0, 400.0, 64.0),

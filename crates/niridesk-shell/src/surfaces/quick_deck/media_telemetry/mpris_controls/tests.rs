@@ -3,12 +3,16 @@
 //! ## What This Module Owns
 //! - Pure-Rust unit tests for compile-time constants, `seek_scale_secs_to_us`,
 //!   `should_run_playback_timer`, `compute_tick_position_us`, `format_mpris_time_us`,
-//!   `format_mpris_elapsed_total`, `validate_local_art_path`, and Bidi/whitespace/locale purity
-//!   of `sanitize_mpris_text` / `sanitize_mpris_labels`.
+//!   `format_mpris_elapsed_total`, `validate_local_art_path`, and exhaustive 17-Bidi /
+//!   65-control / 18-Unicode-WS / locale-purity checks of `sanitize_mpris_text` and
+//!   `sanitize_mpris_labels`.
 //! - Existing GTK-thread lifecycle test validating transport routing, art generation invalidation,
 //!   and unmapped timer suppression (skips gracefully when no display is available).
-//! - Safety boundaries: zero `env::set_var`, zero hardcoded host paths, and tempdir cleanup.
+//! - Safety boundaries: zero `env::set_var`, zero hardcoded host paths, and RAII `TempDir`
+//!   (PID + `AtomicU64`) cleanup.
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gtk4::prelude::*;
@@ -25,8 +29,8 @@ use super::lifecycle::{compute_tick_position_us, should_run_playback_timer};
 use super::{FALLBACK_ART_ICON, MediaTelemetrySection, PLAYBACK_TICK_SECS, SEEK_DEBOUNCE_MS};
 use crate::state::{ShellModel, UiEvent};
 use crate::surfaces::mpris_shared::{
-    ALBUM_ART_SIZE_PX, MAX_MPRIS_ARTIST_CHARS, MAX_MPRIS_PLAYER_CHARS, MAX_MPRIS_TITLE_CHARS,
-    sanitize_mpris_labels, sanitize_mpris_text,
+    ALBUM_ART_SIZE_PX, MAX_MPRIS_ALBUM_CHARS, MAX_MPRIS_ARTIST_CHARS, MAX_MPRIS_PLAYER_CHARS,
+    MAX_MPRIS_TITLE_CHARS, sanitize_mpris_labels, sanitize_mpris_text,
 };
 
 /// `(scale_secs, length_us, expected_us)` case for [`seek_scale_secs_to_us`].
@@ -45,11 +49,19 @@ const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{FEFF}',
 ];
 
-/// Unicode whitespace characters that must collapse to single ASCII spaces before control stripping.
-const UNICODE_WHITESPACE_SAMPLES: [char; 23] = [
-    ' ', '\t', '\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{00A0}', '\u{1680}', '\u{2000}',
+/// Canonical 18 non-control, non-ASCII Unicode whitespace scalars (`char::is_whitespace()`).
+const NON_CONTROL_NON_ASCII_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+/// Unicode whitespace characters (6 ASCII + 1 C1 + 18 non-control non-ASCII = 25) that must
+/// collapse to single ASCII spaces before control stripping.
+const UNICODE_WHITESPACE_SAMPLES: [char; 25] = [
+    '\t', '\n', '\u{000B}', '\u{000C}', '\r', ' ', '\u{0085}', '\u{00A0}', '\u{1680}', '\u{2000}',
     '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}',
-    '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{3000}',
+    '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
 ];
 
 const fn is_strictly_ascending_chars<const N: usize>(chars: [char; N]) -> bool {
@@ -61,6 +73,37 @@ const fn is_strictly_ascending_chars<const N: usize>(chars: [char; N]) -> bool {
         i += 1;
     }
     true
+}
+
+static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TestTempDir {
+    path: PathBuf,
+}
+
+impl TestTempDir {
+    fn new(prefix: &str) -> Self {
+        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "niridesk_{prefix}_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create isolated test tempdir");
+        Self { path }
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn c0_del_c1_controls() -> impl Iterator<Item = char> {
+    ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
 }
 
 fn empty_track() -> MprisTrackInfo {
@@ -86,9 +129,14 @@ fn compile_time_invariants_hold() {
     const { assert!(ALBUM_ART_SIZE_PX >= 16 && ALBUM_ART_SIZE_PX <= 128) };
     const { assert!(MAX_MPRIS_TITLE_CHARS > 0) };
     const { assert!(MAX_MPRIS_ARTIST_CHARS > 0) };
+    const { assert!(MAX_MPRIS_ALBUM_CHARS > 0) };
     const { assert!(MAX_MPRIS_PLAYER_CHARS > 0) };
     const { assert!(ALL_17_BIDI_CHARS.len() == 17) };
     const { assert!(is_strictly_ascending_chars(ALL_17_BIDI_CHARS)) };
+    const { assert!(NON_CONTROL_NON_ASCII_WS_18.len() == 18) };
+    const { assert!(is_strictly_ascending_chars(NON_CONTROL_NON_ASCII_WS_18)) };
+    const { assert!(UNICODE_WHITESPACE_SAMPLES.len() == 25) };
+    const { assert!(is_strictly_ascending_chars(UNICODE_WHITESPACE_SAMPLES)) };
     const { assert!(UiLocale::ALL.len() == 2) };
 }
 
@@ -230,19 +278,40 @@ fn format_mpris_time_and_elapsed_total_handle_bounds_and_hours() {
 
 #[test]
 fn validate_local_art_path_rejects_remote_malformed_traversal_bidi_and_dirs() {
-    let base = std::env::temp_dir().join(format!(
-        "niridesk_mpris_art_test_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&base);
-    let dir_as_png = base.join("folder.png");
-    let created = std::fs::create_dir_all(&dir_as_png).is_ok();
+    let tmp = TestTempDir::new("mpris_art_test");
+    let dir_as_png = tmp.path.join("folder.png");
+    std::fs::create_dir_all(&dir_as_png).expect("create directory with .png suffix");
 
+    // Accepted regular files across all 7 allowed image extensions (case-insensitive) and spaces.
+    for name in [
+        "a.png",
+        "b.JPG",
+        "c.JpEg",
+        "d.webp",
+        "e.gif",
+        "f.bmp",
+        "g.avif",
+        "cover art.png",
+    ] {
+        let file = tmp.path.join(name);
+        std::fs::write(&file, b"stub").expect("write stub art file");
+        let encoded = name.replace(' ', "%20");
+        let url = format!("file://{}/{encoded}", tmp.path.to_string_lossy());
+        assert_eq!(validate_local_art_path(&url), Some(file.clone()), "accept {url}");
+        let local_url = format!("file://localhost/{}/{encoded}", tmp.path.to_string_lossy().trim_start_matches('/'));
+        assert_eq!(validate_local_art_path(&local_url), Some(file), "accept {local_url}");
+    }
+
+    // NOTE(prod-audit): `validate_decoded_art_path` rejects NUL (`\0`) and `..` traversal,
+    // symlinks, directories, non-image extensions, and files > 8 MiB, but does not explicitly
+    // filter percent-encoded Bidi/C0/C1 control chars if such a filename existed on disk.
     let bad_urls = [
         "",
-        "   \r\n\t\u{00A0}\u{3000}  ",
+        "   \r\n\t\u{00A0}\u{202F}\u{205F}\u{3000}  ",
         "http://example.com/cover.png",
         "https://example.com/cover.png",
+        "HTTP://example.com/cover.png",
+        "FILE:///no_such_dir/cover.png",
         "ftp://example.com/cover.jpg",
         "data:image/png;base64,iVBORw0KGgo=",
         "javascript:alert(1)",
@@ -251,6 +320,7 @@ fn validate_local_art_path_rejects_remote_malformed_traversal_bidi_and_dirs() {
         "file://relative/cover.png",
         "file:///no_such_dir/../cover.png",
         "file:///no_such_dir/%2e%2e/cover.png",
+        "file:///no_such_dir/%2E%2E/cover.png",
         "file:///no_such_dir/cover%00.png",
         "file:///no_such_dir/cover%.png",
         "file:///no_such_dir/cover%2.png",
@@ -267,13 +337,19 @@ fn validate_local_art_path_rejects_remote_malformed_traversal_bidi_and_dirs() {
         assert!(validate_local_art_path(url).is_none(), "should reject {url:?}");
     }
 
-    if created {
-        let dir_url = format!("file://{}", dir_as_png.to_string_lossy());
-        assert!(
-            validate_local_art_path(&dir_url).is_none(),
-            "directory with .png suffix must be rejected"
-        );
-        let _ = std::fs::remove_dir_all(&base);
+    let dir_url = format!("file://{}", dir_as_png.to_string_lossy());
+    assert!(
+        validate_local_art_path(&dir_url).is_none(),
+        "directory with .png suffix must be rejected"
+    );
+
+    #[cfg(unix)]
+    {
+        let target = tmp.path.join("a.png");
+        let link = tmp.path.join("symlink_art.png");
+        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+        let link_url = format!("file://{}", link.to_string_lossy());
+        assert!(validate_local_art_path(&link_url).is_none(), "symlink must be rejected");
     }
 }
 
@@ -282,8 +358,29 @@ fn mpris_text_sanitization_and_fallback_labels_are_bidi_safe_and_locale_pure() {
     let mut all_bidi = String::new();
     for ch in ALL_17_BIDI_CHARS {
         all_bidi.push(ch);
+        assert_eq!(sanitize_mpris_text(&format!("x{ch}y"), 16), "xy", "bidi {ch:?}");
+        assert_eq!(sanitize_mpris_text(&ch.to_string(), 16), "", "solo bidi {ch:?}");
     }
     assert_eq!(sanitize_mpris_text(&all_bidi, 64), "");
+
+    let mut ctrl_count = 0usize;
+    for ch in c0_del_c1_controls() {
+        ctrl_count += 1;
+        let expected = if matches!(ch, '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}') {
+            "a b"
+        } else {
+            "ab"
+        };
+        assert_eq!(sanitize_mpris_text(&format!("a{ch}b"), 16), expected, "ctrl {ch:?}");
+        assert_eq!(sanitize_mpris_text(&ch.to_string(), 16), "", "solo ctrl {ch:?}");
+    }
+    assert_eq!(ctrl_count, 65);
+
+    for ch in NON_CONTROL_NON_ASCII_WS_18 {
+        assert!(ch.is_whitespace() && !ch.is_ascii() && !ch.is_control(), "ws {ch:?}");
+        assert_eq!(sanitize_mpris_text(&format!("a{ch}b"), 16), "a b", "ws {ch:?}");
+        assert_eq!(sanitize_mpris_text(&ch.to_string(), 16), "", "solo ws {ch:?}");
+    }
 
     let mut hostile = String::from("  Track");
     hostile.push_str(&all_bidi);
@@ -296,12 +393,18 @@ fn mpris_text_sanitization_and_fallback_labels_are_bidi_safe_and_locale_pure() {
     assert_eq!(sanitize_mpris_text("abc", 0), "");
     assert_eq!(sanitize_mpris_text("abc", 1), "…");
     assert_eq!(sanitize_mpris_text("你好世界测试", 4), "你好世…");
+    assert_eq!(sanitize_mpris_text("🦀é你a", 3), "🦀é…");
+
+    // Non-Bidi neighbors must be preserved untouched.
+    for safe in ['\u{061B}', '\u{061D}', '\u{2061}', '\u{2065}', '\u{FEFE}', '\u{FFFD}'] {
+        assert_eq!(sanitize_mpris_text(&format!("a{safe}b"), 8), format!("a{safe}b"));
+    }
 
     let mut dirty = empty_track();
     dirty.player_identity = all_bidi.clone();
     dirty.title = UNICODE_WHITESPACE_SAMPLES.into_iter().collect();
     dirty.artist = "\x00\x07\x1b\u{202E}".to_string();
-    dirty.album = "\u{FEFF}\n\t".to_string();
+    dirty.album = "\u{FEFF}\n\t\u{202F}\u{205F}".to_string();
     for loc in UiLocale::ALL {
         let labels = sanitize_mpris_labels(&dirty, loc);
         assert!(!labels.title_is_user_content);
@@ -321,6 +424,45 @@ fn mpris_text_sanitization_and_fallback_labels_are_bidi_safe_and_locale_pure() {
             );
         }
     }
+}
+
+#[test]
+fn sanitize_mpris_labels_covers_fallback_matrix_and_field_bounds() {
+    // Player identity fallback when title/artist/album are blank.
+    let mut id_only = empty_track();
+    id_only.player_identity = "  \u{202E}Player\u{00A0}One\x07  ".to_string();
+    let labels = sanitize_mpris_labels(&id_only, UiLocale::EnUs);
+    assert_eq!(labels.player_label, "Player One");
+    assert_eq!(labels.title, "Player One");
+    assert_eq!(labels.artist, "Player One");
+    assert_eq!(labels.subtitle, "Player One");
+    assert!(labels.title_is_user_content && labels.artist_is_user_content);
+    assert!(labels.subtitle_is_user_content && labels.player_is_user_content);
+
+    // Subtitle combinations: (artist, album).
+    let mut artist_only = empty_track();
+    artist_only.artist = "Artist".to_string();
+    assert_eq!(sanitize_mpris_labels(&artist_only, UiLocale::ZhCn).subtitle, "Artist");
+
+    let mut album_only = empty_track();
+    album_only.album = "Album".to_string();
+    assert_eq!(sanitize_mpris_labels(&album_only, UiLocale::ZhCn).subtitle, "Album");
+
+    let mut both = empty_track();
+    both.title = "好".repeat(MAX_MPRIS_TITLE_CHARS + 5);
+    both.artist = "A".repeat(MAX_MPRIS_ARTIST_CHARS + 5);
+    both.album = "B".repeat(MAX_MPRIS_ALBUM_CHARS + 5);
+    both.player_identity = "P".repeat(MAX_MPRIS_PLAYER_CHARS + 5);
+    let bounded = sanitize_mpris_labels(&both, UiLocale::ZhCn);
+    assert_eq!(bounded.title.chars().count(), MAX_MPRIS_TITLE_CHARS);
+    assert!(bounded.title.ends_with('…'));
+    assert_eq!(bounded.artist.chars().count(), MAX_MPRIS_ARTIST_CHARS);
+    assert_eq!(bounded.player_identity.chars().count(), MAX_MPRIS_PLAYER_CHARS);
+    assert!(bounded.subtitle.contains(" · "));
+    assert_eq!(
+        bounded.subtitle.chars().count(),
+        MAX_MPRIS_ARTIST_CHARS + 3 + MAX_MPRIS_ALBUM_CHARS
+    );
 }
 
 #[test]

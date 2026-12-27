@@ -56,6 +56,13 @@ pub(in crate::domains::performance_gaming) fn cmp_cpu_percent_desc(
     kb.total_cmp(&ka)
 }
 
+/// Format a finite, non-negative CPU badge label (`NaN`, `±Inf`, and negatives clamp to `0.0%`).
+#[inline]
+pub(super) fn format_cpu_percent_pill(cpu_percent: f32) -> String {
+    let pct = if cpu_percent.is_finite() { cpu_percent.max(0.0) } else { 0.0 };
+    format!("CPU {pct:.1}%")
+}
+
 pub(super) fn sort_filtered_processes(
     filtered: &mut [(u32, &ProcessEntry, Option<String>, Option<String>)],
     sort: ProcSortMode,
@@ -313,7 +320,7 @@ pub(in crate::domains::performance_gaming) fn build_process_row_widget(
     pid_pill.add_css_class("nd-badge");
     pid_pill.add_css_class("nd-tabular");
 
-    let cpu_pill = gtk4::Label::new(Some(&format!("CPU {:.1}%", proc.cpu_percent)));
+    let cpu_pill = gtk4::Label::new(Some(&format_cpu_percent_pill(proc.cpu_percent)));
     cpu_pill.add_css_class("nd-badge");
     cpu_pill.add_css_class("nd-tabular");
 

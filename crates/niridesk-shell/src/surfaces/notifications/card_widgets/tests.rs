@@ -5,7 +5,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use niridesk_design::{contains_cjk, tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
@@ -20,13 +20,26 @@ const ALL_17_BIDI: [char; 17] = [
     '\u{FEFF}',
 ];
 
+/// Canonical 18 non-control non-ASCII Unicode whitespace scalar values (`is_whitespace() && !is_control()`).
+const ALL_18_UNICODE_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+fn all_c0_del_c1_controls() -> impl Iterator<Item = char> {
+    ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+}
+
 struct TempDir {
     path: PathBuf,
 }
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
             "niridesk-card-widgets-test-{tag}-{}-{id}",
@@ -95,11 +108,8 @@ fn sanitize_notification_text_strips_all_17_canonical_bidi_and_invisible_format_
 fn sanitize_notification_text_collapses_crlf_tab_and_unicode_ws_and_strips_other_controls() {
     // `\r`, `\n`, `\t`, and non-control Unicode whitespace collapse to `' '` before `is_control()`,
     // while remaining C0/DEL/C1 controls (including `\x0B`, `\x0C`, `\u{0085}`, and `\0`) are stripped.
-    let controls = ('\u{0000}'..='\u{001F}')
-        .chain(std::iter::once('\u{007F}'))
-        .chain('\u{0080}'..='\u{009F}');
     let mut count = 0_usize;
-    for ch in controls {
+    for ch in all_c0_del_c1_controls() {
         count += 1;
         let wrapped = format!("a{ch}b");
         let expected = if matches!(ch, '\r' | '\n' | '\t') {
@@ -114,6 +124,29 @@ fn sanitize_notification_text_collapses_crlf_tab_and_unicode_ws_and_strips_other
         );
     }
     assert_eq!(count, 65);
+
+    // Exhaustively verify all 18 non-control non-ASCII Unicode whitespace chars collapse to `' '`
+    // internally and trim at edges.
+    assert_eq!(ALL_18_UNICODE_WS.len(), 18);
+    for ws in ALL_18_UNICODE_WS {
+        assert!(ws.is_whitespace() && !ws.is_control(), "ws={ws:?}");
+        assert_eq!(sanitize_notification_text(&ws.to_string(), 16), "", "solo {ws:?}");
+        assert_eq!(
+            sanitize_notification_text(&format!("{ws}alpha{ws}"), 16),
+            "alpha",
+            "outer {ws:?}"
+        );
+        assert_eq!(
+            sanitize_notification_text(&format!("a{ws}b"), 16),
+            "a b",
+            "inner {ws:?}"
+        );
+        assert_eq!(
+            sanitize_notification_text(&format!("a{ws}\r\n\t\u{202E}\x00{ws}b"), 16),
+            "a b",
+            "mixed {ws:?}"
+        );
+    }
 
     assert_eq!(sanitize_notification_text("a\x0Bb\x0Cc\u{0085}d\0e", 32), "abcde");
     assert_eq!(
@@ -155,6 +188,13 @@ fn sanitize_notification_text_respects_unicode_scalar_caps_without_ellipsis() {
     assert_eq!(sanitize_notification_text("a\u{200B} ", 2), "a");
     assert_eq!(sanitize_notification_text("a b", 3), "a b");
     assert_eq!(sanitize_notification_text("a b", usize::MAX), "a b");
+    assert_eq!(sanitize_notification_text("a b", 1), "a");
+    assert_eq!(sanitize_notification_text("  a  ", 1), "a");
+    assert_eq!(sanitize_notification_text("\u{202E}ab", 1), "a");
+    assert_eq!(sanitize_notification_text("\u{0085}ab", 1), "a");
+    assert_eq!(sanitize_notification_text("e\u{0301}x", 2), "e\u{0301}");
+    assert_eq!(sanitize_notification_text("", 16), "");
+    assert_eq!(sanitize_notification_text(&"\u{202E}\x07".repeat(20), 4), "");
 
     // Card field caps used in `group_header.rs` and `notif_card.rs`: 32, 48, 120, 160.
     for cap in [32_usize, 48, 120, 160] {
@@ -188,12 +228,16 @@ fn icon_lookup_name_enforces_255_byte_limit_separators_controls_and_bidi() {
         assert!(!is_safe_icon_lookup_name(&bad), "bidi {ch:?}");
     }
 
-    for ch in ('\u{0000}'..='\u{001F}')
-        .chain(std::iter::once('\u{007F}'))
-        .chain('\u{0080}'..='\u{009F}')
-    {
+    for ch in all_c0_del_c1_controls() {
         let bad = format!("icon{ch}name");
         assert!(!is_safe_icon_lookup_name(&bad), "ctrl {ch:?}");
+    }
+
+    // NOTE: `is_safe_icon_lookup_name` only rejects NUL, `is_control()`, and `is_bidi_format_char()`,
+    // so non-control non-ASCII Unicode whitespace chars currently pass when <= 255 UTF-8 bytes.
+    for ws in ALL_18_UNICODE_WS {
+        let with_ws = format!("icon{ws}name");
+        assert!(is_safe_icon_lookup_name(&with_ws), "ws={ws:?}");
     }
 
     // Length cap is enforced in UTF-8 bytes (255 allowed, 256+ rejected).
@@ -202,12 +246,26 @@ fn icon_lookup_name_enforces_255_byte_limit_separators_controls_and_bidi() {
     assert!(is_safe_icon_lookup_name(&ascii_255));
     assert!(!is_safe_icon_lookup_name(&ascii_256));
 
+    let two_byte_ok = "é".repeat(127);
+    let two_byte_over = "é".repeat(128);
+    assert_eq!(two_byte_ok.len(), 254);
+    assert_eq!(two_byte_over.len(), 256);
+    assert!(is_safe_icon_lookup_name(&two_byte_ok));
+    assert!(!is_safe_icon_lookup_name(&two_byte_over));
+
     let cjk_255_bytes = "中".repeat(85);
     let cjk_258_bytes = "中".repeat(86);
     assert_eq!(cjk_255_bytes.len(), 255);
     assert_eq!(cjk_258_bytes.len(), 258);
     assert!(is_safe_icon_lookup_name(&cjk_255_bytes));
     assert!(!is_safe_icon_lookup_name(&cjk_258_bytes));
+
+    let emoji_ok = "🦀".repeat(63);
+    let emoji_over = "🦀".repeat(64);
+    assert_eq!(emoji_ok.len(), 252);
+    assert_eq!(emoji_over.len(), 256);
+    assert!(is_safe_icon_lookup_name(&emoji_ok));
+    assert!(!is_safe_icon_lookup_name(&emoji_over));
 
     for ok in [
         "dialog-information-symbolic",
@@ -304,9 +362,31 @@ fn icon_absolute_file_and_bounded_read_handle_symlinks_and_size_cap() {
     let dir_link_png = dir.path.join("dir_link.png");
     symlink(&sub, &dir_link_png).expect("create dir symlink");
 
-    // Dangling and directory symlinks fail `is_file()`; symlinks to regular files pass.
+    let target_svg = dir.path.join("target.svg");
+    fs::write(&target_svg, b"<svg/>").expect("write target svg");
+    let cross_ext_png = dir.path.join("cross_ext.png");
+    symlink(&target_svg, &cross_ext_png).expect("create cross-extension symlink");
+    let chain_png = dir.path.join("chain.png");
+    symlink(&cross_ext_png, &chain_png).expect("create chained symlink");
+    let evil_ext_link = dir.path.join("evil.sh");
+    symlink(&real_png, &evil_ext_link).expect("create bad-ext symlink");
+    let bad_chain_png = dir.path.join("bad_chain.png");
+    symlink(&masked_png, &bad_chain_png).expect("create bad chained symlink");
+
+    // Dangling, directory, disallowed-extension, and bad-target symlink chains are rejected;
+    // valid image-to-image symlink chains pass.
     assert!(is_safe_absolute_icon_file(dangling_png.to_str().expect("utf8 path")).is_none());
     assert!(is_safe_absolute_icon_file(dir_link_png.to_str().expect("utf8 path")).is_none());
+    assert!(is_safe_absolute_icon_file(evil_ext_link.to_str().expect("utf8 path")).is_none());
+    assert!(is_safe_absolute_icon_file(bad_chain_png.to_str().expect("utf8 path")).is_none());
+    assert_eq!(
+        is_safe_absolute_icon_file(cross_ext_png.to_str().expect("utf8 path")),
+        Some(cross_ext_png.as_path())
+    );
+    assert_eq!(
+        is_safe_absolute_icon_file(chain_png.to_str().expect("utf8 path")),
+        Some(chain_png.as_path())
+    );
     assert_eq!(
         is_safe_absolute_icon_file(link_png.to_str().expect("utf8 path")),
         Some(link_png.as_path())
@@ -345,6 +425,17 @@ fn icon_absolute_file_and_bounded_read_handle_symlinks_and_size_cap() {
     let err_huge =
         read_bytes_bounded_strict(&huge_png, MAX_NOTIF_ICON_BYTES, false).expect_err("over max cap");
     assert_eq!(err_huge.kind(), ErrorKind::InvalidData);
+
+    // Zero-byte file and zero-byte cap boundary.
+    let empty_png = dir.path.join("empty.png");
+    fs::write(&empty_png, b"").expect("write empty file");
+    assert_eq!(
+        read_bytes_bounded_strict(&empty_png, 0, true).expect("empty file fits 0 cap"),
+        Vec::<u8>::new()
+    );
+    let err_zero =
+        read_bytes_bounded_strict(&real_png, 0, false).expect_err("non-empty exceeds 0 cap");
+    assert_eq!(err_zero.kind(), ErrorKind::InvalidData);
 }
 
 #[test]
@@ -375,8 +466,16 @@ fn card_widget_single_language_copy_passes_validator_for_both_locales() {
         let en_out = tr(UiLocale::EnUs, zh, en);
         assert_eq!(zh_out, zh);
         assert_eq!(en_out, en);
+        assert_ne!(zh_out, en_out);
         assert!(contains_cjk(zh_out), "zh missing CJK: {zh_out:?}");
         assert!(!contains_cjk(en_out), "en contains CJK: {en_out:?}");
+        for copy in [zh_out, en_out] {
+            assert!(
+                !copy.chars().any(|c| c.is_control() || ALL_17_BIDI.contains(&c)),
+                "copy contains control/bidi: {copy:?}"
+            );
+            assert_eq!(sanitize_notification_text(copy, 120), copy);
+        }
         assert!(
             validate_single_language_copy(UiLocale::ZhCn, zh_out).is_ok(),
             "zh copy failed validator: {zh_out:?}"

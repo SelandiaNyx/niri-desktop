@@ -278,6 +278,14 @@ fn unicode_whitespace_18_trims_to_empty_and_falls_back_in_all_prompt_chips() {
             assert_eq!(got, want, "kind={kind:?} loc={loc:?}");
         }
     }
+
+    // Verify each of the 18 non-ASCII Unicode White_Space chars (+ NEL) trims individually.
+    for ch in UNICODE_WS_CHARS.into_iter().chain(std::iter::once('\u{0085}')) {
+        let single = ch.to_string();
+        assert_eq!(truncate_clipboard_for_prompt(&single, 16), "", "ws={ch:?}");
+        let wrapped = format!("{ch}x{ch}");
+        assert_eq!(truncate_clipboard_for_prompt(&wrapped, 16), "x", "ws={ch:?}");
+    }
 }
 
 #[test]
@@ -333,6 +341,32 @@ fn bidi_17_and_controls_65_invariants_and_fence_cap_note() {
         }
     }
 
+    // Every single one of the 17 Bidi chars and 65 controls individually falls back to empty.
+    for kind in QuickPromptKind::ALL {
+        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let want = build_quick_prompt_text(kind, None, loc);
+            for ch in BIDI_CHARS.into_iter().chain(controls.iter().copied()) {
+                let s = ch.to_string();
+                let got = build_quick_prompt_text(kind, Some(&s), loc);
+                assert_eq!(got, want, "kind={kind:?} loc={loc:?} ch={ch:?}");
+            }
+        }
+    }
+
+    // A single visible character surrounded by all invisible scalars survives every chip.
+    let surrounded = format!("{all_invisible}Z{all_invisible}");
+    for kind in [
+        QuickPromptKind::ExplainClipboard,
+        QuickPromptKind::ExplainError,
+        QuickPromptKind::RewriteConcise,
+    ] {
+        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let got = build_quick_prompt_text(kind, Some(&surrounded), loc);
+            assert_ne!(got, build_quick_prompt_text(kind, None, loc));
+            assert!(got.contains('Z'), "kind={kind:?} loc={loc:?}");
+        }
+    }
+
     // All 65 controls + 17 Bidi chars survive compose/split round-trip without panicking.
     let mut mixed_payload = String::from("q:");
     mixed_payload.extend(BIDI_CHARS);
@@ -376,4 +410,50 @@ fn byte_budget_exact_boundaries_and_overflow_safe_max_bytes() {
         split_user_hw_diagnostics_context(&leading_sp),
         (leading_sp.as_str(), None)
     );
+}
+
+#[test]
+fn hw_diagnostics_bidi_controls_and_leading_marker_notes() {
+    let bidi_only: String = BIDI_CHARS.into_iter().collect();
+    let ctrl_only = "\u{0000}\u{0007}\u{001B}\u{007F}\u{009B}";
+
+    // NOTE: `compose_prompt_with_hw_diagnostics` only calls `str::trim()` (Unicode White_Space),
+    // unlike `build_quick_prompt_text` which filters via `has_visible_clipboard_content`.
+    // As a result, Bidi/zero-width-only or control-only reports are still attached under
+    // `HW_DIAGNOSTICS_MARKER`, and Bidi/control-only user prompts are not treated as empty.
+    let composed_bidi = compose_prompt_with_hw_diagnostics("Q", &bidi_only);
+    assert!(composed_bidi.contains(HW_DIAGNOSTICS_MARKER));
+    let composed_ctrl = compose_prompt_with_hw_diagnostics(ctrl_only, ctrl_only);
+    assert!(composed_ctrl.starts_with(ctrl_only));
+    assert!(composed_ctrl.contains(HW_DIAGNOSTICS_MARKER));
+
+    // NOTE: `split_user_hw_diagnostics_context` checks `find("\n\n{marker}\n")` before
+    // `strip_prefix(marker)`, so an empty-prompt payload whose report contains a nested
+    // `\n\n{marker}\n` splits inside the report body instead of at the leading marker.
+    let nested_in_diag = format!("part1\n\n{HW_DIAGNOSTICS_MARKER}\npart2");
+    let diag_only = compose_prompt_with_hw_diagnostics("", &nested_in_diag);
+    assert_eq!(
+        split_user_hw_diagnostics_context(&diag_only),
+        (
+            format!("{HW_DIAGNOSTICS_MARKER}\npart1").as_str(),
+            Some("part2")
+        )
+    );
+}
+
+#[test]
+fn non_empty_clipboard_prompts_preserve_single_language_purity() {
+    for kind in QuickPromptKind::ALL {
+        for (loc, sample) in [
+            (UiLocale::ZhCn, "报错示例"),
+            (UiLocale::EnUs, "sample error"),
+        ] {
+            let prompt = build_quick_prompt_text(kind, Some(sample), loc);
+            assert_eq!(
+                validate_single_language_copy(loc, &prompt),
+                Ok(()),
+                "kind={kind:?} loc={loc:?} prompt={prompt:?}"
+            );
+        }
+    }
 }

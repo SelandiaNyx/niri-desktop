@@ -591,8 +591,9 @@ fn rail_state_sanitizes_control_order_and_custom_capsules() {
 
 #[test]
 fn sanitize_label_collapses_whitespace_before_controls_and_strips_bidi() {
-    let raw = "  \u{202E}Alpha\r\n\t\u{0085}\u{00A0}\u{3000}Beta\x1b\x00\x07\u{2066}!\u{061C}\u{200E}\u{200F}\u{202A}\u{2069}  ";
+    let raw = "  \u{202E}Alpha\r\n\t\x0B\x0C\u{0085}\u{00A0}\u{3000}Beta\x1b\x00\x07\u{2066}!\u{061C}\u{200E}\u{200F}\u{202A}\u{2069}  ";
     assert_eq!(sanitize_label(raw, 64), "Alpha Beta!");
+    assert_eq!(sanitize_label("a\x0Bb\x0Cc", 16), "a b c");
 
     for bidi in [
         '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',

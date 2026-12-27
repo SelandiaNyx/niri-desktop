@@ -42,6 +42,40 @@ const UNICODE_25_WHITESPACE: [char; 25] = [
     '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
 ];
 
+/// Exact canonical set of 18 non-control, non-ASCII Unicode whitespace characters.
+const NON_CONTROL_NON_ASCII_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+/// Exact set of 65 control characters: C0 (`0x00..=0x1F`), DEL (`0x7F`), and C1 (`0x80..=0x9F`).
+const fn all_65_control_chars() -> [char; 65] {
+    let mut out = ['\0'; 65];
+    let mut idx = 0_usize;
+    let mut code = 0_u32;
+    while code <= 0x1F {
+        out[idx] = match char::from_u32(code) {
+            Some(c) => c,
+            None => unreachable!(),
+        };
+        idx += 1;
+        code += 1;
+    }
+    out[idx] = '\u{007F}';
+    idx += 1;
+    code = 0x80;
+    while code <= 0x9F {
+        out[idx] = match char::from_u32(code) {
+            Some(c) => c,
+            None => unreachable!(),
+        };
+        idx += 1;
+        code += 1;
+    }
+    out
+}
+
 const _: () = {
     assert!(std::mem::size_of::<ThemePersistSnapshot>() > 0);
     assert!(DockEdge::ALL.len() == 4);
@@ -49,6 +83,8 @@ const _: () = {
     assert!(EyeCareMode::ALL.len() == 3);
     assert!(CANONICAL_17_BIDI.len() == 17);
     assert!(UNICODE_25_WHITESPACE.len() == 25);
+    assert!(NON_CONTROL_NON_ASCII_WS_18.len() == 18);
+    assert!(all_65_control_chars().len() == 65);
 };
 
 static SANDBOX_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -123,23 +159,87 @@ fn write_json_atomic_roundtrips_utf8_bidi_controls_and_unicode_whitespace() {
     let mut payload = String::from("你好🦀é\u{FFFD}");
     payload.extend(CANONICAL_17_BIDI);
     payload.extend(UNICODE_25_WHITESPACE);
-    payload.extend('\u{0000}'..='\u{001F}');
-    payload.push('\u{007F}');
-    payload.extend('\u{0080}'..='\u{009F}');
+    payload.extend(NON_CONTROL_NON_ASCII_WS_18);
+    payload.extend(all_65_control_chars());
 
-    let mut expected_controls = 0_usize;
-    for _ in ('\u{0000}'..='\u{001F}')
-        .chain(std::iter::once('\u{007F}'))
-        .chain('\u{0080}'..='\u{009F}')
-    {
-        expected_controls += 1;
+    for ch in CANONICAL_17_BIDI {
+        assert!(!ch.is_whitespace());
     }
-    assert_eq!(expected_controls, 65);
+    for ch in all_65_control_chars() {
+        assert!(ch.is_control());
+        assert!(!CANONICAL_17_BIDI.contains(&ch));
+    }
+    for ch in NON_CONTROL_NON_ASCII_WS_18 {
+        assert!(ch.is_whitespace() && !ch.is_control() && !ch.is_ascii());
+    }
 
-    write_json_atomic(&target, &serde_json::json!({ "text": payload })).expect("write utf8 json");
+    let mut map = serde_json::Map::new();
+    map.insert(payload.clone(), serde_json::json!(payload));
+    write_json_atomic(&target, &serde_json::Value::Object(map)).expect("write utf8 json");
     let raw = fs::read_to_string(&target).expect("read utf8 json");
     let parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse utf8 json");
-    assert_eq!(parsed["text"].as_str(), Some(payload.as_str()));
+    assert_eq!(parsed[&payload].as_str(), Some(payload.as_str()));
+    assert_no_tmp_leftovers(sandbox.path());
+}
+
+#[test]
+fn write_json_atomic_handles_shrink_overwrite_quoted_unicode_dirs_and_file_parent() {
+    let sandbox = SandboxDir::new("edges");
+    let target = sandbox
+        .path()
+        .join("dir with 'quotes' & spaces")
+        .join("你好")
+        .join("state.json");
+
+    // Large payload replaced by a much smaller one must leave zero trailing bytes.
+    write_json_atomic(&target, &serde_json::json!({ "blob": "x".repeat(4096) }))
+        .expect("large write");
+    write_json_atomic(&target, &serde_json::json!({ "ok": 1 })).expect("small overwrite");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&target).expect("read small")).expect("parse");
+    assert_eq!(parsed, serde_json::json!({ "ok": 1 }));
+    assert_no_tmp_leftovers(target.parent().expect("parent exists"));
+
+    // Relative dot paths have no valid parent directory.
+    assert_eq!(
+        write_json_atomic(Path::new("."), &serde_json::json!({ "a": 1 }))
+            .expect_err("dot path")
+            .kind(),
+        ErrKind::InvalidInput
+    );
+    assert_eq!(
+        write_json_atomic(Path::new(".."), &serde_json::json!({ "a": 1 }))
+            .expect_err("dotdot path")
+            .kind(),
+        ErrKind::InvalidInput
+    );
+
+    // Existing regular file used as parent directory must fail without clobbering it.
+    let file_as_parent = sandbox.path().join("not-a-dir");
+    fs::create_dir_all(sandbox.path()).expect("create sandbox");
+    fs::write(&file_as_parent, "intact").expect("seed file");
+    let child_target = file_as_parent.join("state.json");
+    assert!(write_json_atomic(&child_target, &serde_json::json!({ "a": 1 })).is_err());
+    assert_eq!(fs::read_to_string(&file_as_parent).expect("read file"), "intact");
+
+    // NOTE: In `sync_persist/atomic_json.rs`, temp files are created via `OpenOptions::create_new`
+    // without explicit `0o600` mode (inheriting process umask) and parent dir is not fsynced after
+    // `rename`. Consider aligning mode with `niridesk_sys::fs_safe` for strict hardening.
+}
+
+#[cfg(unix)]
+#[test]
+fn write_json_atomic_handles_non_utf8_filename_via_fallback_tmp_name() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let sandbox = SandboxDir::new("nonutf8");
+    let fname = OsString::from_vec(b"state-\xff.json".to_vec());
+    let target = sandbox.path().join(fname);
+    write_json_atomic(&target, &serde_json::json!({ "ok": true })).expect("non-utf8 write ok");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&target).expect("read")).expect("parse");
+    assert_eq!(parsed["ok"], serde_json::json!(true));
     assert_no_tmp_leftovers(sandbox.path());
 }
 
@@ -236,6 +336,7 @@ fn theme_persist_snapshot_transfers_fields_and_preserves_empty_dynamic_seeds() {
     };
     ThemePersistSnapshot::from_config(&cfg).apply_to(&mut dst);
 
+    assert_eq!(dst.preset, cfg.preset_id);
     assert_eq!(dst.color_mode, "light");
     assert_eq!(dst.eye_care, EyeCareMode::NightWarm.as_str());
     assert_eq!(
@@ -264,6 +365,7 @@ fn theme_persist_snapshot_transfers_fields_and_preserves_empty_dynamic_seeds() {
     dark_cfg.mode = ColorMode::Dark;
     dark_cfg.dynamic_seeds = vec!["#abcdef".into()];
     dark_cfg.opacity_override = None;
+    dark_cfg.wallpaper_seed = None;
     dark_cfg.dynamic_palette_active = false;
     dark_cfg.optical_frost_ring = None;
     dark_cfg.hue_nudge_deg = None;
@@ -273,6 +375,8 @@ fn theme_persist_snapshot_transfers_fields_and_preserves_empty_dynamic_seeds() {
     ThemePersistSnapshot::from_config(&dark_cfg).apply_to(&mut dst);
     assert_eq!(dst.color_mode, "dark");
     assert_eq!(dst.custom_opacity, Some(false));
+    assert!((dst.opacity - f64::from(dark_cfg.resolved.elevation.studio_opacity)).abs() < 0.001);
+    assert_eq!(dst.wallpaper_seed, None);
     assert!(!dst.dynamic_palette_active);
     assert!(!dst.wallpaper_colors);
     assert_eq!(dst.corner_profile, None);
@@ -326,12 +430,21 @@ fn read_only_mode_skips_timezone_change_with_localized_message_and_noops_writes(
     rt.persist_and_broadcast_clock_timezone(true, None);
     rt.persist_and_broadcast_clock_timezone(false, Some("UTC".into()));
 
+    // NOTE: In `sync_persist/locale_timezone.rs::persist_and_broadcast_clock_timezone`,
+    // `lang_cfg.clock_timezone` is trimmed before saving to `language.json`, but the raw untrimmed
+    // `timezone` Option is forwarded verbatim to `DaemonRequest::SetClockTimezone`.
+    let hostile_bidi: String = CANONICAL_17_BIDI.into_iter().collect();
+    let hostile_controls: String = all_65_control_chars().into_iter().collect();
+    let hostile_ws: String = NON_CONTROL_NON_ASCII_WS_18.into_iter().collect();
     let hostile_tzs = [
         "",
         "UTC",
         "   ",
         "Asia/\u{202E}Shanghai\x00\x07",
         "时区\u{3000}测试",
+        hostile_bidi.as_str(),
+        hostile_controls.as_str(),
+        hostile_ws.as_str(),
     ];
     for (locale, needle) in [
         (UiLocale::ZhCn, "预览模式"),
@@ -350,6 +463,7 @@ fn read_only_mode_skips_timezone_change_with_localized_message_and_noops_writes(
                 .expect("callback invoked synchronously")
                 .expect_err("preview mode returns Err");
             assert!(err.contains(needle), "unexpected message: {err}");
+            assert!(!err.contains('\u{202E}') && !err.contains('\x07'));
             assert_eq!(
                 validate_single_language_copy(locale, &err),
                 Ok(()),

@@ -25,6 +25,13 @@ const ALL_17_BIDI: [char; 17] = [
     '\u{FEFF}',
 ];
 
+/// Canonical 18 non-control non-ASCII Unicode whitespace scalar values (`is_whitespace() && !is_control()`).
+const ALL_18_UNICODE_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
 fn all_c0_del_c1_controls() -> impl Iterator<Item = char> {
     ('\u{0000}'..='\u{001F}')
         .chain(std::iter::once('\u{007F}'))
@@ -385,4 +392,205 @@ fn sanitize_error_snippet_handles_zero_cap_unicode_and_all_hostile_chars() {
         sanitize_error_snippet(&accented_100, MAX_IPC_LABEL_CHARS),
         format!("{}…", "é".repeat(MAX_IPC_LABEL_CHARS))
     );
+}
+
+#[test]
+fn ipc_validators_and_snippet_handle_all_18_non_control_unicode_whitespace_chars() {
+    assert_eq!(ALL_18_UNICODE_WS.len(), 18);
+    for ws in ALL_18_UNICODE_WS {
+        assert!(
+            ws.is_whitespace() && !ws.is_control() && !is_bidi_or_invisible_format(ws),
+            "unexpected unicode ws classification for {ws:?}"
+        );
+
+        let solo = ws.to_string();
+        assert_eq!(
+            validate_workspace_name(&solo),
+            Err("workspace name must be non-empty"),
+            "ws solo workspace={ws:?}"
+        );
+        assert_eq!(
+            validate_workspace_name(&format!("{ws}dev{ws}")),
+            Ok("dev".to_string()),
+            "ws outer workspace={ws:?}"
+        );
+        assert_eq!(
+            validate_workspace_name(&format!("dev{ws}1")),
+            Ok(format!("dev{ws}1")),
+            "ws inner workspace={ws:?}"
+        );
+
+        assert_eq!(
+            validate_cast_output_name(Some(solo.clone())),
+            Err("cast output name must be non-empty"),
+            "ws solo cast={ws:?}"
+        );
+        assert_eq!(
+            validate_cast_output_name(Some(format!("{ws}DP-1{ws}"))),
+            Ok(Some("DP-1".to_string())),
+            "ws outer cast={ws:?}"
+        );
+        assert_eq!(
+            validate_cast_output_name(Some(format!("DP{ws}1"))),
+            Ok(Some(format!("DP{ws}1"))),
+            "ws inner cast={ws:?}"
+        );
+
+        assert_eq!(
+            validate_wallpaper_ipc_path(&solo),
+            Err("wallpaper path must be non-empty"),
+            "ws solo wp={ws:?}"
+        );
+        assert_eq!(
+            validate_wallpaper_ipc_path(&format!("{ws}/tmp/wp.png{ws}")),
+            Ok("/tmp/wp.png".to_string()),
+            "ws outer wp={ws:?}"
+        );
+        assert_eq!(
+            validate_wallpaper_ipc_path(&format!("/tmp/a{ws}b.png")),
+            Ok(format!("/tmp/a{ws}b.png")),
+            "ws inner wp={ws:?}"
+        );
+
+        // NOTE: `sanitize_error_snippet` only strips `is_control()` and Bidi/invisible format
+        // chars, so all 18 non-control non-ASCII Unicode whitespace chars (including U+2028 LINE
+        // SEPARATOR and U+2029 PARAGRAPH SEPARATOR) pass through verbatim in error echoes.
+        assert_eq!(
+            sanitize_error_snippet(&format!("a{ws}b"), MAX_IPC_LABEL_CHARS),
+            format!("a{ws}b"),
+            "ws snippet={ws:?}"
+        );
+    }
+}
+
+#[test]
+fn ipc_validators_enforce_solo_control_precedence_emoji_bytes_and_sibling_sweeps() {
+    // Solo control chars: whitespace controls (\t, \n, \x0B, \x0C, \r, \u{0085}) are trimmed
+    // into the empty-input error first, while all other 59 controls hit the hostile-char error.
+    let mut ctrl_count = 0_usize;
+    let mut ws_ctrl_count = 0_usize;
+    for ch in all_c0_del_c1_controls() {
+        ctrl_count += 1;
+        let solo = ch.to_string();
+        if ch.is_whitespace() {
+            ws_ctrl_count += 1;
+            assert_eq!(
+                validate_workspace_name(&solo),
+                Err("workspace name must be non-empty"),
+                "solo ws ctrl={ch:?}"
+            );
+            assert_eq!(
+                validate_cast_output_name(Some(solo.clone())),
+                Err("cast output name must be non-empty"),
+                "solo ws ctrl={ch:?}"
+            );
+            assert_eq!(
+                validate_wallpaper_ipc_path(&solo),
+                Err("wallpaper path must be non-empty"),
+                "solo ws ctrl={ch:?}"
+            );
+        } else {
+            assert_eq!(
+                validate_workspace_name(&solo),
+                Err("workspace name must contain no control or bidi formatting characters"),
+                "solo ctrl={ch:?}"
+            );
+            assert_eq!(
+                validate_cast_output_name(Some(solo.clone())),
+                Err("cast output name must contain no control or bidi formatting characters"),
+                "solo ctrl={ch:?}"
+            );
+            assert_eq!(
+                validate_wallpaper_ipc_path(&solo),
+                Err("wallpaper path must contain no control, NUL, or bidi formatting characters"),
+                "solo ctrl={ch:?}"
+            );
+        }
+    }
+    assert_eq!(ctrl_count, 65);
+    assert_eq!(ws_ctrl_count, 6);
+
+    // Length check runs before control/Bidi checks on oversized hostile payloads.
+    let oversized_ws = format!("{}\u{202E}", "w".repeat(MAX_IPC_LABEL_CHARS));
+    assert_eq!(
+        validate_workspace_name(&oversized_ws),
+        Err("workspace name exceeds 64 characters")
+    );
+    assert_eq!(
+        validate_cast_output_name(Some(oversized_ws)),
+        Err("cast output name exceeds 64 characters")
+    );
+    let oversized_wp = format!("/{}\0", "a".repeat(MAX_WALLPAPER_PATH_BYTES));
+    assert_eq!(
+        validate_wallpaper_ipc_path(&oversized_wp),
+        Err("wallpaper path exceeds 4096 bytes")
+    );
+
+    // 4-byte UTF-8 emoji byte-length boundary for wallpaper IPC paths (1 + 1023*4 = 4093 <= 4096).
+    let emoji_ok = format!("/{}", "🦀".repeat((MAX_WALLPAPER_PATH_BYTES - 1) / 4));
+    assert_eq!(emoji_ok.len(), 4093);
+    assert_eq!(validate_wallpaper_ipc_path(&emoji_ok), Ok(emoji_ok));
+    let emoji_over = format!("/{}", "🦀".repeat(((MAX_WALLPAPER_PATH_BYTES - 1) / 4) + 1));
+    assert_eq!(emoji_over.len(), 4097);
+    assert_eq!(
+        validate_wallpaper_ipc_path(&emoji_over),
+        Err("wallpaper path exceeds 4096 bytes")
+    );
+
+    // NOTE: `validate_wallpaper_ipc_path` checks byte cap, control/NUL/Bidi chars, and POSIX `..`
+    // path components, but does NOT enforce `Path::is_absolute()` or reject literal backslashes
+    // (relative/backslash strings pass validation and are left to downstream handlers).
+    assert_eq!(
+        validate_wallpaper_ipc_path("wp.png"),
+        Ok("wp.png".to_string())
+    );
+    assert_eq!(
+        validate_wallpaper_ipc_path("a\\..\\b.png"),
+        Ok("a\\..\\b.png".to_string())
+    );
+
+    // Exhaustive Bidi, control, and Unicode WS sweep for sibling validators.
+    for ch in ALL_17_BIDI
+        .into_iter()
+        .chain(all_c0_del_c1_controls())
+        .chain(ALL_18_UNICODE_WS)
+    {
+        assert!(!is_valid_studio_card_id(&format!("card{ch}1")), "card={ch:?}");
+        assert!(!is_valid_iana_timezone(&format!("UTC{ch}1")), "tz={ch:?}");
+    }
+}
+
+#[test]
+fn sanitize_error_snippet_and_validator_messages_stay_single_lang_and_safe() {
+    // Cap edge cases: `max_chars == 1` and `usize::MAX` (no overflow).
+    assert_eq!(sanitize_error_snippet("a", 1), "a");
+    assert_eq!(sanitize_error_snippet("ab", 1), "a…");
+    assert_eq!(sanitize_error_snippet("\u{202E}a\x00", 1), "a");
+    assert_eq!(sanitize_error_snippet("\u{202E}ab", 1), "a…");
+    assert_eq!(sanitize_error_snippet("e\u{0301}x", 2), "e\u{0301}…");
+    assert_eq!(sanitize_error_snippet("ok\u{202E}\x07!", usize::MAX), "ok!");
+
+    // All static validator error strings must remain pure ASCII English with zero CJK/Bidi/controls.
+    let errs = [
+        validate_workspace_name("").unwrap_err(),
+        validate_workspace_name(&"w".repeat(MAX_IPC_LABEL_CHARS + 1)).unwrap_err(),
+        validate_workspace_name("w\u{202E}").unwrap_err(),
+        validate_cast_output_name(Some(" ".to_string())).unwrap_err(),
+        validate_cast_output_name(Some("o".repeat(MAX_IPC_LABEL_CHARS + 1))).unwrap_err(),
+        validate_cast_output_name(Some("o\0".to_string())).unwrap_err(),
+        validate_wallpaper_ipc_path("").unwrap_err(),
+        validate_wallpaper_ipc_path(&format!("/{}", "a".repeat(MAX_WALLPAPER_PATH_BYTES)))
+            .unwrap_err(),
+        validate_wallpaper_ipc_path("/a\0b").unwrap_err(),
+        validate_wallpaper_ipc_path("/a/../b").unwrap_err(),
+    ];
+    for msg in errs {
+        assert!(!msg.is_empty());
+        assert!(msg.is_ascii(), "expected pure ASCII error msg: {msg:?}");
+        assert!(
+            !msg.chars()
+                .any(|c| c.is_control() || is_bidi_or_invisible_format(c)),
+            "error msg contains control/bidi: {msg:?}"
+        );
+    }
 }

@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use niridesk_wayland::{CapturedFrame, OutputTransform, ShmPixelFormat};
 
 use super::clipboard_ocr::{
-    is_valid_mime_type, read_pipe_capped_and_drain, run_command_with_timeout,
-    run_stdin_only_with_timeout, sanitize_ocr_text, sanitize_status_text,
+    is_safe_abs_env_path, is_valid_mime_type, read_pipe_capped_and_drain,
+    resolve_bin_in_path_env, run_command_with_timeout, run_stdin_only_with_timeout,
+    sanitize_ocr_text, sanitize_status_text,
 };
 use super::*;
 use crate::cli::SaveTarget;
@@ -386,6 +387,51 @@ fn sanitize_status_and_ocr_text_strip_all_bidi_controls_and_collapse_unicode_ws(
         .collect();
     let ocr_dirty = format!("  line1{BIDI_ALL_17}{controls_no_layout}\n\tline2{BIDI_ALL_17}  ");
     assert_eq!(sanitize_ocr_text(&ocr_dirty), "line1\n\tline2");
+
+    // OCR text also strips ANSI CSI/OSC/DCS/SOS/PM/APC/non-CSI escape sequences while keeping \n/\t.
+    let ocr_ansi = "\x1b[31mred\x1b[0m\n\t\x1b]0;title\x07ok\x1b]8;;https://evil.example\x1b\\!\x1bP+q\x1b\\\x1bXfoo\x1b\\\x1b^bar\x1b\\\x1b_Ga=T\x1b\\\x1b(B";
+    assert_eq!(sanitize_ocr_text(ocr_ansi), "red\n\tok!");
+    assert_eq!(sanitize_ocr_text("\x1b]0;unterminated"), "");
+    assert_eq!(sanitize_ocr_text("\x1b[1;31"), "");
+    assert_eq!(sanitize_ocr_text("a\x1b\nb"), "a\nb");
+}
+
+#[test]
+fn abs_env_and_path_resolution_reject_raw_cur_and_parent_dot_segments() {
+    use std::ffi::OsStr;
+    for bad in [
+        "",
+        "rel/path",
+        "/.",
+        "/..",
+        "/usr/./bin",
+        "/usr/bin/.",
+        "/usr/../bin",
+        "/usr/bin/..",
+        "/usr/bin\0",
+        "/usr/\nbin",
+    ] {
+        assert!(!is_safe_abs_env_path(OsStr::new(bad)), "expected reject for {bad:?}");
+    }
+    for ok in ["/usr/bin", "/usr/bin/", "/opt/.hidden/bin", "/opt/a..b/bin"] {
+        assert!(is_safe_abs_env_path(OsStr::new(ok)), "expected accept for {ok:?}");
+    }
+
+    let tmp = TempDirGuard::new("path-dot");
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let exe = bin_dir.join("mocktool");
+    fs::write(&exe, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Rust `Path::components()` normalizes internal `.`, so verify raw byte rejection directly.
+    let dot_mid = format!("{}/./bin", tmp.path().display());
+    let dot_end = format!("{}/.", bin_dir.display());
+    let dotdot_mid = format!("{}/../bin", bin_dir.display());
+    for bad_path in [dot_mid, dot_end, dotdot_mid, "bin".to_string()] {
+        assert_eq!(resolve_bin_in_path_env("mocktool", OsStr::new(&bad_path)), None, "{bad_path}");
+    }
+    assert_eq!(resolve_bin_in_path_env("mocktool", bin_dir.as_os_str()), Some(exe));
 }
 
 #[test]

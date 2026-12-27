@@ -24,6 +24,7 @@ pub(super) const VPN_ALLOWED_IPS_MAX_CHARS: usize = 160;
 /// Max visible scalar values for sanitized backend error messages in toasts.
 pub(super) const VPN_ERROR_MAX_CHARS: usize = 240;
 
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_vpn_display_text;
 
 /// Sanitize untrusted text for display, returning `"—"` if empty after stripping controls.
@@ -36,6 +37,14 @@ pub(super) fn sanitize_vpn_or_dash(raw: &str, max_chars: usize) -> String {
     }
 }
 
+fn normalize_tunnel_key(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !is_bidi_or_invisible_format(*c) && !(c.is_control() && !c.is_whitespace()))
+        .collect();
+    cleaned.trim().to_ascii_lowercase()
+}
+
 /// Deduplicated union of active kernel WireGuard interfaces and active NM VPN/tunnel profiles.
 /// Avoids under-counting when e.g. one kernel WireGuard interface and one OpenVPN profile run
 /// simultaneously, while avoiding double-counting a single NM-managed WireGuard tunnel.
@@ -46,7 +55,7 @@ pub(in crate::domains::network_remote) fn count_active_vpn_tunnels(
     let mut keys: HashSet<String> = HashSet::new();
     for iface in wg_ifaces {
         if iface.operstate.eq_ignore_ascii_case("up") {
-            let name = iface.interface.trim().to_ascii_lowercase();
+            let name = normalize_tunnel_key(&iface.interface);
             if !name.is_empty() {
                 keys.insert(format!("if:{name}"));
             }
@@ -54,12 +63,15 @@ pub(in crate::domains::network_remote) fn count_active_vpn_tunnels(
     }
     for conn in nm_conns {
         if conn.is_vpn_or_tunnel && conn.is_active {
-            if let Some(ref dev) = conn.device
-                && !dev.trim().is_empty()
-            {
-                keys.insert(format!("if:{}", dev.trim().to_ascii_lowercase()));
+            let dev_key = conn
+                .device
+                .as_deref()
+                .map(normalize_tunnel_key)
+                .filter(|s| !s.is_empty());
+            if let Some(dev) = dev_key {
+                keys.insert(format!("if:{dev}"));
             } else {
-                let uuid = conn.uuid.trim().to_ascii_lowercase();
+                let uuid = normalize_tunnel_key(&conn.uuid);
                 if !uuid.is_empty() {
                     keys.insert(format!("uuid:{uuid}"));
                 }

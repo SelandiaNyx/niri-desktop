@@ -119,11 +119,14 @@ impl NiriLiveState {
                 self.workspaces = sorted;
             }
             NiriEvent::WorkspaceActivated { id, focused } => {
-                let target_output = self
+                let Some(target_output) = self
                     .workspaces
                     .iter()
                     .find(|w| w.id == *id)
-                    .and_then(|w| w.output.clone());
+                    .map(|w| w.output.clone())
+                else {
+                    return;
+                };
                 for ws in &mut self.workspaces {
                     if ws.output == target_output {
                         ws.is_active = ws.id == *id;

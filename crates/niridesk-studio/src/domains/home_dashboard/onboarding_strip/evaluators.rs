@@ -9,6 +9,7 @@ use niridesk_sys::{
 };
 
 use crate::domains::BadgeKind;
+use crate::domains::sanitize::sanitize_single_line;
 
 /// Stable identifier for each of the 5 beginner readiness checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -62,7 +63,16 @@ pub fn evaluate_aur_helper_check(
 ) -> OnboardingCheckItem {
     let title = tr(loc, "AUR 助手", "AUR Helper");
     let target = (StudioTab::PackagesSecurity, "pkg-aur-onboarding");
-    let helper = status.active_helper.as_deref().or(if status.paru_installed {
+    let installed_active = status
+        .active_helper
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| match *h {
+            "paru" => status.paru_installed,
+            "yay" => status.yay_installed,
+            _ => false,
+        });
+    let helper = installed_active.or(if status.paru_installed {
         Some("paru")
     } else if status.yay_installed {
         Some("yay")
@@ -102,11 +112,29 @@ pub fn evaluate_mirrorlist_check(
 ) -> OnboardingCheckItem {
     let title = tr(loc, "软件源镜像", "Mirrorlist");
     let target = (StudioTab::PackagesSecurity, "pkg-mirrorlist");
-    let https_count = doc
-        .entries
-        .iter()
-        .filter(|e| e.enabled && e.url.starts_with("https://"))
-        .count();
+    let https_count = if doc.source_exists {
+        doc.entries
+            .iter()
+            .filter(|e| {
+                if !e.enabled {
+                    return false;
+                }
+                let trimmed = e.url.trim();
+                let Some(rest) = trimmed
+                    .get(..8)
+                    .filter(|p| p.eq_ignore_ascii_case("https://"))
+                    .and_then(|_| trimmed.get(8..))
+                else {
+                    return false;
+                };
+                // Require a non-empty host before any path/query/fragment delimiter.
+                let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+                !host.trim().is_empty()
+            })
+            .count()
+    } else {
+        0
+    };
 
     if https_count >= 1 {
         OnboardingCheckItem {
@@ -139,7 +167,12 @@ pub fn evaluate_fcitx5_check(state: &Fcitx5FullState, loc: UiLocale) -> Onboardi
     let title = tr(loc, "中文输入法", "Input Method");
     let target = (StudioTab::DisplayInput, "input-fcitx5");
     let installed = state.diagnostics.binary_installed;
-    let has_im = !state.diagnostics.profile.configured_ims.is_empty();
+    let has_im = state
+        .diagnostics
+        .profile
+        .configured_ims
+        .iter()
+        .any(|im| !im.trim().is_empty());
     let running = state.diagnostics.running_pid.is_some();
 
     if installed && has_im && running {
@@ -189,13 +222,19 @@ pub fn evaluate_terminal_check(state: &TerminalStudioState, loc: UiLocale) -> On
     });
 
     if let Some(info) = active_installed {
+        let safe_name = sanitize_single_line(&info.display_name, 64);
+        let display = if safe_name.is_empty() {
+            info.kind.binary_name()
+        } else {
+            safe_name.as_str()
+        };
         OnboardingCheckItem {
             id: OnboardingCheckId::Terminal,
             status: OnboardingCheckStatus::Ready,
             title,
             detail: match loc {
-                UiLocale::ZhCn => format!("默认终端：{}", info.display_name),
-                UiLocale::EnUs => format!("Default: {}", info.display_name),
+                UiLocale::ZhCn => format!("默认终端：{display}"),
+                UiLocale::EnUs => format!("Default: {display}"),
             },
             detail_is_user_content: true,
             action_label: tr(loc, "选择终端", "Choose"),
@@ -316,7 +355,7 @@ pub fn summarize_onboarding(items: &[OnboardingCheckItem], loc: UiLocale) -> Onb
         .filter(|i| i.status == OnboardingCheckStatus::Offline)
         .count();
 
-    let all_ready = total_count == 5 && ready_count == 5;
+    let all_ready = total_count > 0 && ready_count == total_count;
 
     if all_ready {
         return OnboardingSummary {
@@ -327,7 +366,10 @@ pub fn summarize_onboarding(items: &[OnboardingCheckItem], loc: UiLocale) -> Onb
             offline_count,
             all_ready: true,
             badge_kind: BadgeKind::Ok,
-            badge_text: tr(loc, "全部就绪 · 5/5", "All Ready · 5/5").to_string(),
+            badge_text: match loc {
+                UiLocale::ZhCn => format!("全部就绪 · {ready_count}/{total_count}"),
+                UiLocale::EnUs => format!("All Ready · {ready_count}/{total_count}"),
+            },
             summary_text: tr(
                 loc,
                 "AUR、镜像源、输入法、终端与软件包检查全部通过",
@@ -361,8 +403,8 @@ pub fn summarize_onboarding(items: &[OnboardingCheckItem], loc: UiLocale) -> Onb
             all_ready: false,
             badge_kind: BadgeKind::Neutral,
             badge_text: match loc {
-                UiLocale::ZhCn => format!("已就绪 {ready_count}/5"),
-                UiLocale::EnUs => format!("Ready {ready_count}/5"),
+                UiLocale::ZhCn => format!("已就绪 {ready_count}/{total_count}"),
+                UiLocale::EnUs => format!("Ready {ready_count}/{total_count}"),
             },
             summary_text: tr(
                 loc,
@@ -380,8 +422,8 @@ pub fn summarize_onboarding(items: &[OnboardingCheckItem], loc: UiLocale) -> Onb
     };
     let badge_text = if needs_setup_count > 0 {
         match loc {
-            UiLocale::ZhCn => format!("待配置 · {ready_count}/5"),
-            UiLocale::EnUs => format!("Needs Setup · {ready_count}/5"),
+            UiLocale::ZhCn => format!("待配置 · {ready_count}/{total_count}"),
+            UiLocale::EnUs => format!("Needs Setup · {ready_count}/{total_count}"),
         }
     } else {
         tr(loc, "检查中", "Checking").to_string()

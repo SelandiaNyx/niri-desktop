@@ -225,15 +225,23 @@ fn sanitize_theme_err_token_handles_all_65_c0_c1_controls_exhaustively() {
         assert!(ch.is_control(), "expected control for U+{:04X}", ch as u32);
         assert_eq!(sanitize_theme_err_token(&ch.to_string()), "", "U+{:04X}", ch as u32);
         let between = sanitize_theme_err_token(&format!("bad{ch}preset"));
-        if ch.is_whitespace() {
-            assert_eq!(between, "bad preset", "expected space collapse for U+{:04X}", ch as u32);
-        } else {
-            assert_eq!(between, "badpreset", "expected drop for U+{:04X}", ch as u32);
-        }
+        let expected = match ch {
+            c if c.is_whitespace() => "bad preset",
+            '\u{009B}' => "badreset",
+            '\u{009D}' => "bad",
+            _ => "badpreset",
+        };
+        assert_eq!(between, expected, "U+{:04X}", ch as u32);
     }
 
-    // ESC is stripped while printable ANSI CSI tail remains untouched.
-    assert_eq!(sanitize_theme_err_token("\x1B[31mred\x1B[0m"), "[31mred[0m");
+    // 7-bit and 8-bit C1 ANSI CSI sequences are stripped completely.
+    assert_eq!(sanitize_theme_err_token("\x1B[31mred\x1B[0m"), "red");
+    assert_eq!(sanitize_theme_err_token("\u{009B}1;32mgreen\u{009B}0m"), "green");
+    assert_eq!(sanitize_theme_err_token("\x1B[0 qcursor"), "cursor");
+    assert_eq!(sanitize_theme_err_token("\x1B[31"), "");
+    assert_eq!(sanitize_theme_err_token("\x1B[31\x1B[0mok"), "ok");
+    assert_eq!(sanitize_theme_err_token("a\x1B[31\nb"), "a b");
+    assert_eq!(sanitize_theme_err_token(&format!("\x1B[31m{}", "a".repeat(64))), "a".repeat(64));
 }
 
 #[test]
@@ -436,9 +444,14 @@ fn sanitize_mono_size_ulp_and_signaling_nan_boundaries() {
 
 #[test]
 fn sanitize_theme_err_token_unicode_ws_truncation_osc_and_purity() {
-    // NOTE: sanitize_theme_err_token strips ESC (\x1B) and BEL (\x07) as control chars,
-    // without parsing ANSI CSI/OSC sequences; printable payloads remain in output.
-    assert_eq!(sanitize_theme_err_token("\x1B]0;title\x07ok"), "]0;titleok");
+    // ANSI OSC sequences terminated by BEL, 7-bit ST (`ESC \`), or C1 ST (`U+009C`) are stripped.
+    assert_eq!(sanitize_theme_err_token("\x1B]0;title\x07ok"), "ok");
+    assert_eq!(sanitize_theme_err_token("\x1B]8;;https://evil.example\x1B\\link\x1B]8;;\x1B\\"), "link");
+    assert_eq!(sanitize_theme_err_token("\x1B]52;c;dGVzdA==\u{009C}after"), "after");
+    assert_eq!(sanitize_theme_err_token("\u{009D}0;title\x07ok"), "ok");
+    assert_eq!(sanitize_theme_err_token("\u{009D}0;title\u{009C}ok"), "ok");
+    assert_eq!(sanitize_theme_err_token("\x1B]0;title\x1B[31mred"), "red");
+    assert_eq!(sanitize_theme_err_token("\x1B]0;unterminated"), "");
 
     // Non-control Unicode whitespace at the 63/64 truncation boundary must collapse & trim before '…'.
     for ws in ALL_18_NON_CONTROL_UNICODE_WS {

@@ -366,25 +366,23 @@ fn vdf_edge_cases_escapes_boundaries_and_c0_c1_bidi_audit() {
         ]
     );
 
-    // All C0 controls (except `\n`/`\r` line breaks) + DEL (0x7F) must be rejected.
-    for ch in ('\u{0000}'..='\u{001F}').chain(std::iter::once('\u{007F}')) {
+    // All C0/C1 controls (except `\n`/`\r` line breaks) + DEL (0x7F) must be rejected.
+    for ch in c0_c1_controls() {
         if matches!(ch, '\n' | '\r') {
             continue;
         }
         let sample = format!("\"path\" \"/mnt/bad{ch}lib\"");
-        assert!(parse_vdf_library_paths(&sample).is_empty(), "C0/DEL {ch:?}");
+        assert!(parse_vdf_library_paths(&sample).is_empty(), "C0/DEL/C1 {ch:?}");
     }
-    // NOTE: In `dedup_and_import.rs::parse_vdf_library_paths`, an unclosed quote (e.g. from a
-    // split line after `\n`) is silently accepted because the loop finishes without verifying a
-    // closing `"` was seen.
-    assert_eq!(parse_vdf_library_paths("\"path\" \"/mnt/bad\nlib\""), vec!["/mnt/bad"]);
-    // NOTE: Real prod hardening gap in `dedup_and_import.rs::parse_vdf_library_paths`:
-    // the filter `!val.bytes().any(|b| b < 0x20 || b == 0x7f)` rejects C0 + DEL only, so C1
-    // controls (`U+0080..=U+009F`) and the 17 Bidi/invisible format chars pass through unstripped.
-    let c1_sample = "\"path\" \"/mnt/lib\u{0085}x\"";
-    let bidi_sample = "\"path\" \"/mnt/lib\u{202E}x\"";
-    assert_eq!(parse_vdf_library_paths(c1_sample).len(), 1);
-    assert_eq!(parse_vdf_library_paths(bidi_sample).len(), 1);
+    // Unclosed quotes (e.g. from a split line after `\n`, EOF, or trailing `\`) must be rejected.
+    assert!(parse_vdf_library_paths("\"path\" \"/mnt/bad\nlib\"").is_empty());
+    assert!(parse_vdf_library_paths("\"path\" \"/mnt/unclosed").is_empty());
+    assert!(parse_vdf_library_paths("\"path\" \"/mnt/dangling\\\"").is_empty());
+    // All 17 canonical Bidi/invisible format scalars must be rejected.
+    for ch in ALL_17_BIDI {
+        let sample = format!("\"path\" \"/mnt/lib{ch}x\"");
+        assert!(parse_vdf_library_paths(&sample).is_empty(), "Bidi {ch:?}");
+    }
 
     // Verify our 18 non-control Unicode whitespace constant is exact.
     assert!(ALL_18_UNICODE_WS.iter().all(|c| c.is_whitespace() && !c.is_control()));

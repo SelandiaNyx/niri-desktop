@@ -3,7 +3,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -125,7 +125,6 @@ pub(crate) fn reject_if_symlink_target(path: &Path) -> Result<(), DesignWriteErr
     {
         return Err(DesignWriteError::SymlinkRejected(parent.to_path_buf()));
     }
-    use std::os::unix::fs::MetadataExt;
     let current_uid = fs::metadata("/proc/self").ok().map(|m| m.uid());
     let mut cursor = parent;
     while let Some(next) = cursor.parent() {
@@ -157,6 +156,13 @@ pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<(), Design
     })?;
     reject_if_symlink_target(path)?;
 
+    // Preserve an existing regular file's Unix mode (`mode & 0o777`) instead of widening to 0o644.
+    let existing_mode = fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map(|m| m.mode() & 0o777);
+    let create_mode = existing_mode.unwrap_or(0o644);
+
     let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("theme");
     let pid = std::process::id();
     let mut tmp_path = PathBuf::new();
@@ -171,7 +177,7 @@ pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<(), Design
         match OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o644)
+            .mode(create_mode)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&candidate)
         {
@@ -202,6 +208,10 @@ pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<(), Design
 
     let write_res = (|| -> io::Result<()> {
         file.write_all(content.as_bytes())?;
+        // Re-apply via `fchmod` so process umask cannot drop bits from an existing file's mode.
+        if let Some(mode) = existing_mode {
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
         file.sync_all()?;
         Ok(())
     })();

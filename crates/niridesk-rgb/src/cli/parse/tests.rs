@@ -566,15 +566,13 @@ fn sanitizes_all_bidi_17_controls_65_unicode_ws_18_ansi_csi_and_length_caps() {
         assert_eq!(extract_first_quoted(&msg).chars().count(), MAX_CLI_ERR_ECHO_CHARS);
     }
 
-    // Unterminated ANSI CSI is dropped cleanly; OSC sequence payload is not stripped.
+    // Unterminated ANSI CSI and OSC (`ESC ] ... BEL`) sequences are stripped cleanly.
     let unterminated = "pre\x1b[1234";
     let msg = parse_cli(&args(&[unterminated])).unwrap_err().to_string();
     assert_eq!(extract_first_quoted(&msg), "pre");
 
-    // NOTE: `sanitize_cli_text` strips ANSI CSI (`ESC [`), not OSC (`ESC ] ... BEL`), so
-    // OSC control bytes vanish while its printable payload (`]0;title`) remains visible.
     let osc = "ok\x1b]0;title\x07end";
     let osc_msg = parse_cli(&args(&[osc])).unwrap_err().to_string();
     assert_no_bidi_or_controls(&osc_msg);
-    assert_eq!(extract_first_quoted(&osc_msg), "ok]0;titleend");
+    assert_eq!(extract_first_quoted(&osc_msg), "okend");
 }

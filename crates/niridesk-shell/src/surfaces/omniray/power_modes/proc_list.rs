@@ -302,7 +302,12 @@ fn parse_proc_status_summary(status_txt: &str) -> Option<(String, u32, u64, char
         if let Some(rest) = line.strip_prefix("Name:") {
             name = sanitize_proc_text(rest);
         } else if let Some(rest) = line.strip_prefix("Uid:") {
-            uid = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+            // Linux `/proc/<pid>/status` orders `real effective saved fs`; match effective UID
+            // (col 1) so setuid processes are rejected, falling back to col 0 for 1-col mocks.
+            let mut cols = rest.split_whitespace();
+            let real_uid = cols.next();
+            let effective_uid = cols.next();
+            uid = effective_uid.or(real_uid).and_then(|s| s.parse().ok());
         } else if let Some(rest) = line.strip_prefix("VmRSS:") {
             rss_kib = rest
                 .split_whitespace()
@@ -310,7 +315,7 @@ fn parse_proc_status_summary(status_txt: &str) -> Option<(String, u32, u64, char
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
         } else if let Some(rest) = line.strip_prefix("State:") {
-            state = rest.trim().chars().next().unwrap_or('?');
+            state = sanitize_proc_text(rest).chars().next().unwrap_or('?');
         }
     }
     let resolved_uid = uid?;

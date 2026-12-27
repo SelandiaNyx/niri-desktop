@@ -25,7 +25,7 @@ use crate::runtime::StudioRuntime;
 
 use super::sanitize::{
     MAX_GROUP_CHARS, MAX_SHELL_CHARS, MAX_USERNAME_CHARS, format_error_toast,
-    sanitize_field_or_fallback,
+    sanitize_display_text, sanitize_field_or_fallback,
 };
 use super::{WeakRefreshSlot, trigger_refresh};
 
@@ -50,10 +50,8 @@ pub(super) fn format_user_row_title(username: &str, uid: u32) -> String {
 }
 
 pub(super) fn format_shell_subtitle(shell: &str) -> Option<String> {
-    if shell.is_empty() {
-        return None;
-    }
-    Some(sanitize_field_or_fallback(shell, MAX_SHELL_CHARS))
+    let safe = sanitize_display_text(shell, MAX_SHELL_CHARS);
+    if safe.is_empty() { None } else { Some(safe) }
 }
 
 pub(super) fn format_group_confirm_body(

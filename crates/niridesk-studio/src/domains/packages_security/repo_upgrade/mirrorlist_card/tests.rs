@@ -26,6 +26,13 @@ const ALL_17_BIDI: [char; 17] = [
     '\u{2068}', '\u{2069}', '\u{FEFF}',
 ];
 
+/// Canonical 18 non-control, non-ASCII Unicode whitespace characters (plus 6 ASCII + U+0085 = 25 total).
+const ALL_18_UNICODE_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
 fn sample_entry(id: usize, url: &str, enabled: bool) -> ArchMirrorEntry {
     ArchMirrorEntry {
         id,
@@ -78,6 +85,37 @@ fn constants_and_bidi_strip_invariants() {
         sanitize_display_text("\u{061B}\u{2010}…ok", MAX_ERROR_DISPLAY_CHARS),
         "\u{061B}\u{2010}…ok"
     );
+
+    // Exhaustive per-char check for all 17 Bidi/invisible format code points.
+    for ch in ALL_17_BIDI {
+        assert_eq!(sanitize_display_text(&format!("a{ch}b"), 32), "ab", "bidi {ch:?}");
+        assert_eq!(sanitize_display_text(&ch.to_string(), 32), "", "bidi-only {ch:?}");
+    }
+
+    // Exhaustive 65 C0/DEL/C1 control characters: whitespace controls collapse to ' ', others drop.
+    let mut ctrl_count = 0_usize;
+    for ch in ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+    {
+        ctrl_count += 1;
+        let expected = if matches!(ch, '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}') {
+            "a b"
+        } else {
+            "ab"
+        };
+        assert_eq!(sanitize_display_text(&format!("a{ch}b"), 32), expected, "ctrl {ch:?}");
+        assert_eq!(sanitize_display_text(&ch.to_string(), 32), "", "ctrl-only {ch:?}");
+    }
+    assert_eq!(ctrl_count, 65);
+
+    // Exhaustive 18 non-control non-ASCII Unicode whitespace code points collapse to ASCII ' '.
+    const { assert!(ALL_18_UNICODE_WS.len() == 18); }
+    for ch in ALL_18_UNICODE_WS {
+        assert!(ch.is_whitespace() && !ch.is_control() && !ch.is_ascii(), "ws {ch:?}");
+        assert_eq!(sanitize_display_text(&format!("a{ch}b"), 32), "a b", "ws {ch:?}");
+        assert_eq!(sanitize_display_text(&ch.to_string(), 32), "", "ws-only {ch:?}");
+    }
 }
 
 #[test]
@@ -322,6 +360,19 @@ fn preserve_rtt_across_reload_matches_verbatim_raw_urls_only() {
     let mut empty: Vec<ArchMirrorEntry> = Vec::new();
     preserve_rtt_across_reload(&current, &mut empty);
     assert!(empty.is_empty());
+
+    // NOTE: In `preserve_rtt_across_reload`, duplicate raw URLs in `current` use last-entry-wins
+    // `HashMap::collect()`, so a trailing `Untested` duplicate overwrites an earlier `Reachable`
+    // measurement (and `probe_detail` is not copied).
+    let dup_url = "https://dup.example.org/arch/$repo/os/$arch";
+    let dup_current = vec![
+        probed_entry(1, dup_url, true, MirrorProbeStatus::Reachable, Some(15), Some("ok")),
+        probed_entry(2, dup_url, false, MirrorProbeStatus::Untested, None, None),
+    ];
+    let mut dup_reloaded = vec![sample_entry(99, dup_url, true)];
+    preserve_rtt_across_reload(&dup_current, &mut dup_reloaded);
+    assert_eq!(dup_reloaded[0].probe_status, MirrorProbeStatus::Untested);
+    assert_eq!(dup_reloaded[0].rtt_ms, None);
 }
 
 #[test]
@@ -345,10 +396,27 @@ fn card_specific_status_and_error_copy_passes_single_language_audit() {
             UiLocale::ZhCn => "保存 Mirrorlist 失败：权限异常".to_string(),
             UiLocale::EnUs => format!("Failed saving mirrorlist: {hostile_err}"),
         };
+        let save_body = if loc.is_zh() {
+            format!(
+                "将把 {enabled} 个已启用镜像与当前排序写入 /etc/pacman.d/mirrorlist（写入前自动创建配置备份并请求 Polkit 授权）。是否继续？"
+            )
+        } else {
+            format!(
+                "Write {enabled} enabled mirrors in current order to /etc/pacman.d/mirrorlist via Polkit? Existing file will be backed up to config-backups first."
+            )
+        };
         for msg in [
             loaded.as_str(),
             load_err.as_str(),
             save_err.as_str(),
+            save_body.as_str(),
+            tr(
+                loc,
+                "拒绝保存：至少需要保留 1 个已启用的软件源镜像。",
+                "Refused save: at least one enabled mirror is required.",
+            ),
+            tr(loc, "保存 Arch Mirrorlist", "Save Arch Mirrorlist"),
+            tr(loc, "鉴权并保存", "Authorize & Save"),
             tr(
                 loc,
                 "未检测到 /etc/pacman.d/mirrorlist 中的镜像配置。",

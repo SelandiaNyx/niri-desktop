@@ -292,14 +292,16 @@ fn format_scx_ops_short_handles_versions_prefixes_and_hostile_input() {
         format_scx_ops_short("lavd_1.2.3\u{2066}\u{0007}\u{200B}_x86_64"),
         "scx_lavd 1.2.3"
     );
-    // NOTE: Splitting on '_' makes "scx_rusty_1.0.2_..." yield parts = ["scx", "rusty", "1.0.2", ...],
-    // so parts[1] is "rusty" (not a digit) and the starts_with("scx") branch is bypassed for real
-    // "scx_<name>_<ver>" strings; it only hits names like "scxfoo_1.0.2".
+    // `parts[0] == "scx"` requires an exact underscore/end boundary, so `"scxfoo_1.0.2"` is
+    // prefixed consistently with other unprefixed scheduler names.
     assert_eq!(
         format_scx_ops_short("scx_rusty_1.0.2_x86_64_unknown_linux_gnu"),
         "scx_rusty_1.0.2_x86_64_unknown_linux_gnu"
     );
-    assert_eq!(format_scx_ops_short("scxfoo_1.0.2_x86_64"), "scxfoo 1.0.2");
+    assert_eq!(
+        format_scx_ops_short("scxfoo_1.0.2_x86_64"),
+        "scx_scxfoo 1.0.2"
+    );
     assert_eq!(format_scx_ops_short("bpfland_git_abc"), "bpfland_git_abc");
     assert_eq!(format_scx_ops_short("custom"), "custom");
     assert_eq!(format_scx_ops_short(""), "");

@@ -228,6 +228,46 @@ pub fn build_greeter_wallpaper_install_args(validated_src: &Path) -> Vec<String>
     ]
 }
 
+pub(super) fn read_validated_wallpaper_bytes(
+    validated_src: &Path,
+    expected_format: GreeterImageFormat,
+) -> Result<Vec<u8>, SystemOpsError> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(validated_src)
+        .map_err(|e| {
+            SystemOpsError::PermissionDenied(format!(
+                "refusing non-regular or symlink wallpaper '{}': {e}",
+                validated_src.display()
+            ))
+        })?;
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() {
+        return Err(SystemOpsError::PermissionDenied(format!(
+            "refusing non-regular wallpaper '{}'",
+            validated_src.display()
+        )));
+    }
+    if fmeta.len() == 0 || fmeta.len() > MAX_GREETER_WALLPAPER_BYTES {
+        return Err(SystemOpsError::Validation(format!(
+            "greeter wallpaper '{}' has invalid size ({} bytes)",
+            validated_src.display(),
+            fmeta.len()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_GREETER_WALLPAPER_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_GREETER_WALLPAPER_BYTES {
+        return Err(SystemOpsError::Validation(
+            "greeter wallpaper file size out of bounds".into(),
+        ));
+    }
+    verify_image_magic_matches_format(&bytes, expected_format)?;
+    Ok(bytes)
+}
+
 /// Sync a user wallpaper image (`png`/`jpg`/`jpeg`/`webp`) to the world-readable system greeter
 /// backdrop [`GREETER_BG_TARGET_PATH`] via `pkexec install -Dm0644`.
 ///
@@ -242,34 +282,8 @@ pub async fn sync_wallpaper_to_greeter_via_polkit(
             "install binary is not available in PATH".into(),
         ));
     }
-    let staged_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, SystemOpsError> {
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&validated_src)
-            .map_err(|e| {
-                SystemOpsError::PermissionDenied(format!(
-                    "refusing non-regular or symlink wallpaper '{}': {e}",
-                    validated_src.display()
-                ))
-            })?;
-        let fmeta = file.metadata()?;
-        if !fmeta.is_file() {
-            return Err(SystemOpsError::PermissionDenied(format!(
-                "refusing non-regular wallpaper '{}'",
-                validated_src.display()
-            )));
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_GREETER_WALLPAPER_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.is_empty() || bytes.len() as u64 > MAX_GREETER_WALLPAPER_BYTES {
-            return Err(SystemOpsError::Validation(
-                "greeter wallpaper file size out of bounds".into(),
-            ));
-        }
-        verify_image_magic_matches_format(&bytes, expected_format)?;
-        Ok(bytes)
+    let staged_bytes = tokio::task::spawn_blocking(move || {
+        read_validated_wallpaper_bytes(&validated_src, expected_format)
     })
     .await
     .map_err(|e| SystemOpsError::Io(std::io::Error::other(e.to_string())))??;

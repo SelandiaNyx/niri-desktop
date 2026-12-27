@@ -81,20 +81,15 @@ fn apply_redaction_shape(
     }
 }
 
-fn safe_stroke_width(w: f64) -> f64 {
-    if w.is_finite() { w.clamp(0.5, 64.0) } else { 4.0 }
-}
+fn safe_stroke_width(w: f64) -> f64 { if w.is_finite() { w.clamp(0.5, 64.0) } else { 4.0 } }
+fn fin_pt(p: Point) -> bool { p.x.is_finite() && p.y.is_finite() }
+fn fin_rect(r: RectF) -> bool { r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite() }
 
 /// Paint a single non-redaction vector shape onto a Cairo `Context` in logical selection coordinates.
 pub fn paint_annotation_shape(cr: &Context, shape: &AnnotationShape) -> Result<(), CaptureError> {
     cr.save()?;
     match shape {
-        AnnotationShape::Rectangle {
-            rect,
-            color,
-            stroke_width,
-            filled,
-        } => {
+        AnnotationShape::Rectangle { rect, color, stroke_width, filled } if fin_rect(*rect) => {
             let (r, g, b, a) = color.to_cairo();
             cr.rectangle(rect.x, rect.y, rect.width, rect.height);
             if *filled {
@@ -106,18 +101,13 @@ pub fn paint_annotation_shape(cr: &Context, shape: &AnnotationShape) -> Result<(
             cr.set_line_join(LineJoin::Round);
             cr.stroke()?;
         }
-        AnnotationShape::Ellipse {
-            rect,
-            color,
-            stroke_width,
-            filled,
-        } => {
-            if rect.width > 0.5 && rect.height > 0.5 {
+        AnnotationShape::Ellipse { rect, color, stroke_width, filled }
+            if fin_rect(*rect) && rect.width > 0.5 && rect.height > 0.5 =>
+        {
+            let (rx, ry) = (rect.width * 0.5, rect.height * 0.5);
+            let (cx, cy) = (rect.x + rx, rect.y + ry);
+            if cx.is_finite() && cy.is_finite() {
                 let (r, g, b, a) = color.to_cairo();
-                let rx = rect.width * 0.5;
-                let ry = rect.height * 0.5;
-                let cx = rect.x + rx;
-                let cy = rect.y + ry;
                 cr.save()?;
                 cr.translate(cx, cy);
                 cr.scale(rx, ry);
@@ -132,12 +122,9 @@ pub fn paint_annotation_shape(cr: &Context, shape: &AnnotationShape) -> Result<(
                 cr.stroke()?;
             }
         }
-        AnnotationShape::Arrow {
-            start,
-            end,
-            color,
-            stroke_width,
-        } => {
+        AnnotationShape::Arrow { start, end, color, stroke_width }
+            if fin_pt(*start) && fin_pt(*end) =>
+        {
             let dx = end.x - start.x;
             let dy = end.y - start.y;
             let len = dx.hypot(dy);
@@ -187,26 +174,17 @@ pub fn paint_annotation_shape(cr: &Context, shape: &AnnotationShape) -> Result<(
         AnnotationShape::Redaction { .. } => {
             // Pixel redactions are already baked directly into the underlying pixel buffer.
         }
-        AnnotationShape::Callout {
-            number,
-            center,
-            tail,
-            radius,
-            color,
-        } => {
+        AnnotationShape::Callout { number, center, tail, radius, color } if fin_pt(*center) => {
+            let rad = if radius.is_finite() { radius.clamp(0.0, 256.0) } else { 14.0 };
             let (r, g, b, a) = color.to_cairo();
 
             // Optional pointer tail wedge extending from circle toward `tail`.
-            if let Some(tip) = tail
-                && tip.dist(*center) > *radius * 1.1
-            {
+            if let Some(tip) = tail && fin_pt(*tip) && tip.dist(*center) > rad * 1.1 {
                 let angle = (tip.y - center.y).atan2(tip.x - center.x);
                 let perp = angle + PI * 0.5;
-                let base_r = radius * 0.45;
-                let p1x = center.x + base_r * perp.cos();
-                let p1y = center.y + base_r * perp.sin();
-                let p2x = center.x - base_r * perp.cos();
-                let p2y = center.y - base_r * perp.sin();
+                let base_r = rad * 0.45;
+                let (p1x, p1y) = (center.x + base_r * perp.cos(), center.y + base_r * perp.sin());
+                let (p2x, p2y) = (center.x - base_r * perp.cos(), center.y - base_r * perp.sin());
                 cr.move_to(tip.x, tip.y);
                 cr.line_to(p1x, p1y);
                 cr.line_to(p2x, p2y);
@@ -216,12 +194,12 @@ pub fn paint_annotation_shape(cr: &Context, shape: &AnnotationShape) -> Result<(
             }
 
             // Subtle drop shadow for separation on bright/dark screenshots.
-            cr.arc(center.x, center.y + 1.5, *radius + 1.5, 0.0, 2.0 * PI);
+            cr.arc(center.x, center.y + 1.5, rad + 1.5, 0.0, 2.0 * PI);
             cr.set_source_rgba(0.0, 0.0, 0.0, 0.38);
             cr.fill()?;
 
             // Filled badge disk + crisp white/dark ring.
-            cr.arc(center.x, center.y, *radius, 0.0, 2.0 * PI);
+            cr.arc(center.x, center.y, rad, 0.0, 2.0 * PI);
             cr.set_source_rgba(r, g, b, a);
             cr.fill_preserve()?;
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.92);
@@ -230,25 +208,16 @@ pub fn paint_annotation_shape(cr: &Context, shape: &AnnotationShape) -> Result<(
 
             // Centered bold number via PangoCairo.
             let label = number.to_string();
-            let font_px = (*radius * 1.05).clamp(11.0, 28.0);
-            let fg = if color.is_light() {
-                Rgba::rgb(15, 23, 32)
-            } else {
-                Rgba::rgb(255, 255, 255)
-            };
+            let font_px = (rad * 1.05).clamp(11.0, 28.0);
+            let fg = if color.is_light() { Rgba::rgb(15, 23, 32) } else { Rgba::rgb(255, 255, 255) };
             paint_pango_text(cr, &label, *center, font_px, fg, true, true)?;
         }
-        AnnotationShape::Text {
-            anchor,
-            text,
-            font_size,
-            color,
-            background_pill,
-        } => {
-            if !text.is_empty() {
-                paint_text_annotation(cr, *anchor, text, *font_size, *color, *background_pill)?;
-            }
+        AnnotationShape::Text { anchor, text, font_size, color, background_pill }
+            if !text.is_empty() && fin_pt(*anchor) =>
+        {
+            paint_text_annotation(cr, *anchor, text, *font_size, *color, *background_pill)?;
         }
+        _ => {} // Non-finite coordinates or empty text safely skipped with balanced save/restore.
     }
     cr.restore()?;
     Ok(())
@@ -261,6 +230,9 @@ pub fn paint_selection_highlight(
     accent: Rgba,
 ) -> Result<(), CaptureError> {
     let b = item.bounds();
+    if !fin_rect(b) {
+        return Ok(());
+    }
     let (r, g, b_c, _) = accent.to_cairo();
     cr.save()?;
     cr.rectangle(b.x - 4.0, b.y - 4.0, b.width + 8.0, b.height + 8.0);
@@ -310,36 +282,32 @@ fn paint_smooth_polyline(
     stroke_width: f64,
     alpha_mul: f64,
 ) -> Result<(), CaptureError> {
-    if points.is_empty() {
+    if !stroke_width.is_finite() || !alpha_mul.is_finite() {
         return Ok(());
     }
+    let mut it = points.iter().copied().filter(|&p| fin_pt(p));
+    let Some(first) = it.next() else {
+        return Ok(());
+    };
     let (r, g, b, a) = color.to_cairo();
     cr.set_source_rgba(r, g, b, (a * alpha_mul).clamp(0.0, 1.0));
     cr.set_line_width(stroke_width);
     cr.set_line_cap(LineCap::Round);
     cr.set_line_join(LineJoin::Round);
 
-    if points.len() == 1 {
-        cr.arc(points[0].x, points[0].y, stroke_width * 0.5, 0.0, 2.0 * PI);
+    let Some(mut prev) = it.next() else {
+        cr.arc(first.x, first.y, stroke_width * 0.5, 0.0, 2.0 * PI);
         cr.fill()?;
         return Ok(());
+    };
+    cr.move_to(first.x, first.y);
+    // Halve each operand before summing so huge finite coords (e.g. `f64::MAX`) cannot overflow.
+    cr.line_to(first.x * 0.5 + prev.x * 0.5, first.y * 0.5 + prev.y * 0.5);
+    for curr in it {
+        cr.curve_to(prev.x, prev.y, prev.x, prev.y, prev.x * 0.5 + curr.x * 0.5, prev.y * 0.5 + curr.y * 0.5);
+        prev = curr;
     }
-
-    cr.move_to(points[0].x, points[0].y);
-    for i in 1..points.len() {
-        let prev = points[i - 1];
-        let curr = points[i];
-        let mid_x = (prev.x + curr.x) * 0.5;
-        let mid_y = (prev.y + curr.y) * 0.5;
-        if i == 1 {
-            cr.line_to(mid_x, mid_y);
-        } else {
-            cr.curve_to(prev.x, prev.y, prev.x, prev.y, mid_x, mid_y);
-        }
-    }
-    if let Some(last) = points.last() {
-        cr.line_to(last.x, last.y);
-    }
+    cr.line_to(prev.x, prev.y);
     cr.stroke()?;
     Ok(())
 }

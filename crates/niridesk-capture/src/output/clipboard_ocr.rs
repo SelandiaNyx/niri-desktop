@@ -21,7 +21,7 @@ use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,32 +42,32 @@ fn is_safe_env_value(val: &OsStr) -> bool {
     !b.is_empty() && !b.iter().any(u8::is_ascii_control)
 }
 
-fn is_safe_abs_env_path(val: &OsStr) -> bool {
-    is_safe_env_value(val)
-        && Path::new(val).is_absolute()
-        && !Path::new(val).components().any(|c| matches!(c, Component::ParentDir))
+/// Reject raw `.` / `..` path segments without `Path::components()` normalizing internal `CurDir`.
+fn has_dot_segment(bytes: &[u8]) -> bool {
+    bytes.split(|&b| b == b'/').any(|seg| seg == b"." || seg == b"..")
+}
+
+pub(super) fn is_safe_abs_env_path(val: &OsStr) -> bool {
+    let b = val.as_bytes();
+    is_safe_env_value(val) && b.starts_with(b"/") && !has_dot_segment(b)
 }
 
 fn is_safe_wayland_display(val: &OsStr) -> bool {
     let b = val.as_bytes();
     if !is_safe_env_value(val) { return false; }
-    if b.starts_with(b"/") {
-        !Path::new(val).components().any(|c| matches!(c, Component::ParentDir))
-    } else {
-        b != b"." && b != b".." && !b.contains(&b'/')
-    }
+    if b.starts_with(b"/") { !has_dot_segment(b) } else { b != b"." && b != b".." && !b.contains(&b'/') }
 }
 
-/// Strictly resolve a bare executable name in absolute, traversal-free, control-free `$PATH`
+/// Strictly resolve a bare executable name in absolute, dot-segment-free, control-free `path_var`
 /// segments so subprocess launches never consult CWD or parent `PATH` after `env_clear()`.
-fn resolve_bin_in_abs_path(bin: &str) -> Option<PathBuf> {
+pub(super) fn resolve_bin_in_path_env(bin: &str, path_var: &OsStr) -> Option<PathBuf> {
     if bin.is_empty() || bin == "." || bin == ".." || bin.starts_with('-') || bin.contains(['/', '\0']) {
         return None;
     }
-    env::split_paths(&env::var_os("PATH")?).find_map(|dir| {
+    env::split_paths(path_var).find_map(|dir| {
         let bytes = dir.as_os_str().as_bytes();
-        if bytes.is_empty() || bytes.iter().any(u8::is_ascii_control) || !dir.is_absolute()
-            || dir.components().any(|c| matches!(c, Component::ParentDir))
+        if bytes.is_empty() || bytes.iter().any(u8::is_ascii_control) || !bytes.starts_with(b"/")
+            || has_dot_segment(bytes)
         {
             return None;
         }
@@ -78,18 +78,19 @@ fn resolve_bin_in_abs_path(bin: &str) -> Option<PathBuf> {
     })
 }
 
+fn resolve_bin_in_abs_path(bin: &str) -> Option<PathBuf> {
+    resolve_bin_in_path_env(bin, &env::var_os("PATH")?)
+}
+
 #[cfg(test)]
 fn resolve_program(program: &str) -> Result<PathBuf, CaptureError> {
     let reject = || CaptureError::CommandFailed(format!(
         "rejected unsafe command name: {}", sanitize_status_text(program, 64)
     ));
-    if program.is_empty() || program.starts_with('-') || program.contains('\0') {
-        return Err(reject());
-    }
+    if program.is_empty() || program.starts_with('-') || program.contains('\0') { return Err(reject()); }
     #[cfg(test)]
     if program.starts_with('/') {
-        let p = Path::new(program);
-        return if p.components().any(|c| matches!(c, Component::ParentDir)) { Err(reject()) } else { Ok(p.to_path_buf()) };
+        return if has_dot_segment(program.as_bytes()) { Err(reject()) } else { Ok(PathBuf::from(program)) };
     }
     if program.contains('/') { return Err(reject()); }
     resolve_bin_in_abs_path(program).ok_or_else(|| CaptureError::MissingTool(program.into()))
@@ -160,16 +161,19 @@ pub(super) fn sanitize_status_text(raw: &str, max_chars: usize) -> String {
     out
 }
 
-/// Strip Trojan Source Bidi overrides/isolates and non-layout control chars from OCR text while
-/// preserving normal line breaks (`\n`) and tabs (`\t`).
+/// Strip ANSI escape sequences, Trojan Source Bidi overrides/isolates, and non-layout control
+/// chars from OCR text while preserving normal line breaks (`\n`) and tabs (`\t`).
 pub(super) fn sanitize_ocr_text(raw: &str) -> String {
-    let out: String = raw
-        .chars()
-        .filter(|&ch| {
-            !crate::sanitize::is_bidi_or_invisible_format(ch)
-                && (!ch.is_control() || matches!(ch, '\n' | '\t'))
-        })
-        .collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' { skip_escape_sequence(&mut chars); continue; }
+        if !crate::sanitize::is_bidi_or_invisible_format(ch)
+            && (!ch.is_control() || matches!(ch, '\n' | '\t'))
+        {
+            out.push(ch);
+        }
+    }
     out.trim().to_string()
 }
 
@@ -259,10 +263,8 @@ fn run_subprocess_with_timeout(
     max_stdout: Option<usize>,
     forward_wayland: bool,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), CaptureError> {
-    if !exe.is_absolute()
-        || exe.as_os_str().as_bytes().contains(&0)
-        || exe.components().any(|c| matches!(c, Component::ParentDir))
-    {
+    let exe_bytes = exe.as_os_str().as_bytes();
+    if !exe_bytes.starts_with(b"/") || exe_bytes.contains(&0) || has_dot_segment(exe_bytes) {
         return Err(CaptureError::CommandFailed(format!(
             "rejected unsafe command name: {}",
             sanitize_status_text(label, 64)

@@ -359,12 +359,21 @@ fn format_wifi_error_sanitizes_truncates_and_keeps_distinct_pure_prefixes() {
             assert_eq!(copied, kind);
             assert!(!format!("{kind:?}").is_empty());
 
-            // Empty and invisible-only payloads keep a clean, locale-pure prefix.
-            // NOTE: Unlike `remote_services::copy::sanitize_error_or_unknown`, `format_wifi_error`
-            // does not substitute a localized "unknown error" fallback, so empty or
-            // invisible-only errors render with a trailing colon (`"…："`, `"…: "`).
-            let prefix = format_wifi_error(" \u{202E}\x07\n ", kind, loc);
-            assert_eq!(prefix, format_wifi_error("", kind, loc));
+            // Empty and invisible-only payloads substitute a localized unknown-error fallback
+            // instead of leaving a dangling trailing colon.
+            let fallback = match loc {
+                UiLocale::ZhCn => "未知错误",
+                UiLocale::EnUs => "Unknown error",
+            };
+            let empty_msg = format_wifi_error(" \u{202E}\x07\n ", kind, loc);
+            assert_eq!(empty_msg, format_wifi_error("", kind, loc));
+            assert!(empty_msg.ends_with(fallback));
+            assert!(!empty_msg.ends_with('：') && !empty_msg.ends_with(": "));
+            assert_eq!(validate_single_language_copy(d_loc, &empty_msg), Ok(()));
+            let prefix = empty_msg
+                .strip_suffix(fallback)
+                .expect("fallback suffix present")
+                .to_string();
             assert!(!prefix.is_empty());
             assert_eq!(validate_single_language_copy(d_loc, &prefix), Ok(()));
             distinct.insert(prefix.clone());

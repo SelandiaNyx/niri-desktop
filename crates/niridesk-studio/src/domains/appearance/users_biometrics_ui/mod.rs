@@ -36,7 +36,10 @@ type RefreshSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type WeakRefreshSlot = Weak<RefCell<Option<Rc<dyn Fn()>>>>;
 
 fn trigger_refresh(slot: &WeakRefreshSlot) {
-    if let Some(cb) = slot.upgrade().and_then(|s| s.borrow().clone()) {
+    if let Some(cb) = slot
+        .upgrade()
+        .and_then(|s| s.try_borrow().ok().and_then(|guard| guard.clone()))
+    {
         cb();
     }
 }

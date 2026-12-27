@@ -403,9 +403,10 @@ fn sanitize_cli_text_strips_17_bidi_65_controls_18_ws_ansi_and_caps_len() {
     assert_eq!(sanitize_cli_text("\x1b[?25lhide\x1b[2J!", 64), "hide!");
     assert_eq!(sanitize_cli_text("pre\x1b[31", 64), "pre");
     assert_eq!(sanitize_cli_text("a\x1bb", 64), "ab");
-    // NOTE: sanitize_cli_text only parses CSI (`ESC [`), so OSC (`ESC ]`) strips ESC
-    // and leaves printable payload bytes (`]0;title`) in output.
-    assert_eq!(sanitize_cli_text("\x1b]0;title\x07ok", 64), "]0;titleok");
+    // ANSI OSC stripping (`ESC ] ... BEL / ST / C1 ST \u{009C} / EOF`).
+    assert_eq!(sanitize_cli_text("\x1b]0;title\x07ok", 64), "ok");
+    assert_eq!(sanitize_cli_text("\x1b]8;;https://ex\x1b\\link\x1b]8;;\u{009C}!", 64), "link!");
+    assert_eq!(sanitize_cli_text("pre\x1b]0;unterminated", 64), "pre");
 
     // Exact max_chars boundaries: zero, pending space at cap, and 512-char cap.
     assert_eq!(sanitize_cli_text("hello", 0), "");
@@ -478,10 +479,10 @@ fn format_probe_human_covers_rw_no_acl_usb_product_fallback_and_report_kinds() {
     assert!(!text.contains("[CONTROL]"));
     assert!(text.contains("reports=[id=0x01 IN:8B, id=0x02 OUT:16B, id=0x03 FEAT:32B]"));
 
-    // NOTE: format_probe_human uses `hid_name.or(usb_product)` without skipping empty `hid_name`.
+    // Empty or whitespace-only `hid_name` falls back to `usb_product` (and then "Unknown HID").
     let mut empty_name = sample_hidraw_info("/dev/hidraw10", AccessStatus::ReadOnly, false, false);
-    empty_name.hid_name = Some(String::new());
-    empty_name.usb_product = Some("ShouldNotFallback".into());
+    empty_name.hid_name = Some("  \t ".into());
+    empty_name.usb_product = Some("FallbackProduct".into());
     empty_name.report_descriptor = Some(ParsedReportDescriptor {
         raw_len: 0,
         raw_hex: String::new(),
@@ -490,7 +491,7 @@ fn format_probe_human_covers_rw_no_acl_usb_product_fallback_and_report_kinds() {
         reports: Vec::new(),
     });
     let empty_text = format_probe_human(&[empty_name]);
-    assert!(empty_text.contains("name=\"\""));
+    assert!(empty_text.contains("name=\"FallbackProduct\""));
     assert!(empty_text.contains("reports=[]"));
 }
 
@@ -588,18 +589,13 @@ fn execute_cli_dry_run_matrix_and_error_boundaries() {
     assert_eq!((&rgb_val["dry_run"], &rgb_val["channel"], &rgb_val["led_count"]),
         (&serde_json::json!(true), &serde_json::json!(7), &serde_json::json!(16)));
 
-    for (brightness, channel, led_count) in [(101, 0, 1), (50, 0, 0), (50, 0, 17)] {
+    for (brightness, channel, led_count) in [(101, 0, 1), (50, 8, 1), (50, 0, 0), (50, 0, 17)] {
         assert!(execute_cli(CliCommand::RgbSet {
             color: RgbColor::new(1, 2, 3), mode: RgbMode::Static,
             brightness, channel, led_count, dry_run: true, json: false,
         }).is_err());
     }
-    // NOTE: HELP_TEXT advertises `--channel 0..7`, but `execute_rgb_set` / `plan_set_mode_dry_run`
-    // (`ene_argb/effects.rs`) do not validate `channel <= 7` — only CLI `parse` enforces it.
-    assert!(execute_cli(CliCommand::RgbSet {
-        color: RgbColor::new(1, 2, 3), mode: RgbMode::Static,
-        brightness: 50, channel: 8, led_count: 1, dry_run: true, json: false,
-    }).is_ok());
+    assert!(plan_set_mode_dry_run(8, RgbMode::Static, RgbColor::new(1, 2, 3), 50, 1, None).is_err());
 
     let single_json = execute_cli(CliCommand::RgbSyncTheme {
         mode: RgbMode::Static, brightness: 100, preset: Some("miku_blueprint".into()),

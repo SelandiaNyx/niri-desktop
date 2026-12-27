@@ -222,6 +222,16 @@ fn atomic_write_text_handles_overwrite_utf8_special_names_errors_and_tmp_cleanup
         atomic_write_text(&long_path, body).expect("250-byte filename atomic write succeeds");
         assert_eq!(read_existing_non_symlink(&long_path).unwrap().as_deref(), Some(body));
     }
+
+    // Overwriting preserves existing regular file modes (e.g. 0o600/0o755) via fchmod.
+    let mode_path = sandbox.path().join("mode-keep.conf");
+    atomic_write_text(&mode_path, "new").expect("initial write");
+    assert_eq!(fs::metadata(&mode_path).unwrap().permissions().mode() & 0o777, 0o644);
+    for mode in [0o600, 0o755, 0o664] {
+        fs::set_permissions(&mode_path, fs::Permissions::from_mode(mode)).unwrap();
+        atomic_write_text(&mode_path, "upd").expect("overwrite preserves mode");
+        assert_eq!(fs::metadata(&mode_path).unwrap().permissions().mode() & 0o777, mode);
+    }
 }
 
 #[test]

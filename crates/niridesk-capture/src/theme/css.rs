@@ -119,7 +119,7 @@ pub(super) fn safe_rgba_css(raw: &str, fallback: &'static str) -> String {
 
 /// Return a copy of `theme` with all float and geometry fields guaranteed finite and bounded so
 /// downstream `generate_shell_gtk4_css` and `flatten_niridesk_css` cannot emit `NaN`/`inf`.
-fn sanitize_theme(theme: &ResolvedTheme) -> ResolvedTheme {
+pub(super) fn sanitize_theme(theme: &ResolvedTheme) -> ResolvedTheme {
     let mut clean = theme.clone();
     clean.base_size_px = clamp_finite(clean.base_size_px, 14.0, 10.0, 24.0);
     clean.mono_size_pt = clamp_finite(clean.mono_size_pt, 10.5, 8.0, 20.0);
@@ -139,6 +139,9 @@ fn sanitize_theme(theme: &ResolvedTheme) -> ResolvedTheme {
     e.shadow_alpha = clamp_finite(e.shadow_alpha, 0.36, 0.0, 1.0);
     e.hairline_alpha = clamp_finite(e.hairline_alpha, 0.12, 0.0, 1.0);
     e.hairline_strong_alpha = clamp_finite(e.hairline_strong_alpha, 0.22, 0.0, 1.0);
+    e.shadow_offset_y_px = e.shadow_offset_y_px.clamp(-32, 32);
+    e.shadow_blur_px = e.shadow_blur_px.min(64);
+    e.shadow_spread_px = e.shadow_spread_px.min(16);
 
     let g = &mut clean.geometry;
     g.border_width_px = g.border_width_px.clamp(1, 4);
@@ -146,6 +149,13 @@ fn sanitize_theme(theme: &ResolvedTheme) -> ResolvedTheme {
     g.island_radius_px = g.island_radius_px.clamp(4, 20);
     g.card_radius_px = g.card_radius_px.clamp(4, 14);
     g.control_radius_px = g.control_radius_px.clamp(2, 10);
+    g.rail_width_px = g.rail_width_px.clamp(24, 96);
+    g.rail_radius_px = g.rail_radius_px.min(32);
+    g.window_radius_px = g.window_radius_px.min(32);
+    g.deck_radius_px = g.deck_radius_px.min(32);
+    g.pill_radius_px = g.pill_radius_px.min(999);
+    g.badge_radius_px = g.badge_radius_px.min(16);
+    g.layout_gap_px = g.layout_gap_px.clamp(4, 32);
 
     clean
 }

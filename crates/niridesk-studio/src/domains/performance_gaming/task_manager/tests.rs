@@ -10,7 +10,8 @@ use super::popover_inspect::{
     format_socket_state_badge, process_priority_presets,
 };
 use super::process_rows::{
-    cmp_cpu_percent_desc, format_mem_badge_tooltip, sort_filtered_processes,
+    cmp_cpu_percent_desc, format_cpu_percent_pill, format_mem_badge_tooltip,
+    sort_filtered_processes,
 };
 
 /// Canonical 17 Unicode Bidi override/isolate/mark and invisible format scalars (ascending).
@@ -615,4 +616,15 @@ fn process_rows_static_ui_copy_is_pure_single_language() {
         UiLocale::EnUs,
         "This sends SIGTERM to terminate the user process; unsaved work may be lost.",
     );
+}
+
+#[test]
+fn format_cpu_percent_pill_clamps_non_finite_and_negative_values() {
+    assert_eq!(format_cpu_percent_pill(f32::NAN), "CPU 0.0%");
+    assert_eq!(format_cpu_percent_pill(f32::INFINITY), "CPU 0.0%");
+    assert_eq!(format_cpu_percent_pill(f32::NEG_INFINITY), "CPU 0.0%");
+    assert_eq!(format_cpu_percent_pill(-0.0), "CPU 0.0%");
+    assert_eq!(format_cpu_percent_pill(-12.5), "CPU 0.0%");
+    assert_eq!(format_cpu_percent_pill(0.0), "CPU 0.0%");
+    assert_eq!(format_cpu_percent_pill(42.34), "CPU 42.3%");
 }

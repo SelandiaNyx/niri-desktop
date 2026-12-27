@@ -74,13 +74,44 @@ fn compile_time_bounds_and_character_sets_are_canonical() {
     const { assert!(ZOOM_PCT_MAX == 250.0) };
     const { assert!(ZOOM_PCT_MIN < 100.0 && ZOOM_PCT_MAX > 100.0) };
     const { assert!(UNICODE_WHITESPACES.len() == 18) };
-    assert_eq!(ALL_17_BIDI_INVISIBLE.chars().count(), 17);
-    assert_eq!(all_65_c0_del_c1().chars().count(), 65);
+    let bidi: Vec<char> = ALL_17_BIDI_INVISIBLE.chars().collect();
+    let mut bidi_sorted = bidi.clone();
+    bidi_sorted.sort_unstable();
+    bidi_sorted.dedup();
+    assert_eq!(bidi.len(), 17);
+    assert_eq!(bidi_sorted.len(), 17);
+
+    let ctrls: Vec<char> = all_65_c0_del_c1().chars().collect();
+    let mut ctrls_sorted = ctrls.clone();
+    ctrls_sorted.sort_unstable();
+    ctrls_sorted.dedup();
+    assert_eq!(ctrls.len(), 65);
+    assert_eq!(ctrls_sorted.len(), 65);
+
+    let mut ws_sorted = UNICODE_WHITESPACES.to_vec();
+    ws_sorted.sort_unstable();
+    ws_sorted.dedup();
+    assert_eq!(ws_sorted.len(), 18);
     assert!(
         UNICODE_WHITESPACES
             .iter()
-            .all(|c| c.is_whitespace() && !c.is_ascii())
+            .all(|c| c.is_whitespace() && !c.is_ascii() && !c.is_control())
     );
+}
+
+fn assert_no_bidi_or_control(text: &str, ctx: &str) {
+    for ch in text.chars() {
+        assert!(
+            !ALL_17_BIDI_INVISIBLE.contains(ch),
+            "{ctx}: leaked bidi/invisible char U+{:04X} in {text:?}",
+            ch as u32
+        );
+        assert!(
+            !ch.is_control(),
+            "{ctx}: leaked control char U+{:04X} in {text:?}",
+            ch as u32
+        );
+    }
 }
 
 #[test]
@@ -88,6 +119,8 @@ fn scene_fallback_badges_and_fit_copy_pass_single_language_validation() {
     for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
         let d_loc = to_design_locale(loc);
         let notice = scene_preview_fallback_notice(loc);
+        assert!(!notice.is_empty());
+        assert_no_bidi_or_control(notice, "scene_preview_fallback_notice");
         assert_eq!(
             niridesk_design::validate_single_language_copy(d_loc, notice),
             Ok(())
@@ -96,28 +129,51 @@ fn scene_fallback_badges_and_fit_copy_pass_single_language_validation() {
 
         for (is_bottom, mouse_on) in [(true, true), (true, false), (false, true), (false, false)] {
             let badge = format_scene_layer_badge(is_bottom, mouse_on, loc);
+            assert!(!badge.is_empty());
+            assert_no_bidi_or_control(badge, "format_scene_layer_badge");
             assert_eq!(
                 niridesk_design::validate_single_language_copy(d_loc, badge),
                 Ok(()),
                 "is_bottom={is_bottom} mouse_on={mouse_on} loc={loc:?} badge={badge:?}"
             );
         }
+        assert_ne!(
+            format_scene_layer_badge(true, true, loc),
+            format_scene_layer_badge(true, false, loc)
+        );
+        assert_ne!(
+            format_scene_layer_badge(true, false, loc),
+            format_scene_layer_badge(false, false, loc)
+        );
         assert_eq!(
             format_scene_layer_badge(false, true, loc),
             format_scene_layer_badge(false, false, loc)
         );
 
         for mode in WallpaperFitMode::ALL {
+            let label = fit_mode_label(mode, loc);
+            let tip = fit_mode_tooltip(mode, loc);
+            assert!(!label.is_empty() && !tip.is_empty());
+            assert_no_bidi_or_control(label, "fit_mode_label");
+            assert_no_bidi_or_control(tip, "fit_mode_tooltip");
             assert_eq!(
-                niridesk_design::validate_single_language_copy(d_loc, fit_mode_label(mode, loc)),
+                niridesk_design::validate_single_language_copy(d_loc, label),
                 Ok(())
             );
             assert_eq!(
-                niridesk_design::validate_single_language_copy(d_loc, fit_mode_tooltip(mode, loc)),
+                niridesk_design::validate_single_language_copy(d_loc, tip),
                 Ok(())
             );
         }
     }
+    assert_ne!(
+        scene_preview_fallback_notice(UiLocale::ZhCn),
+        scene_preview_fallback_notice(UiLocale::EnUs)
+    );
+    assert_ne!(
+        format_scene_layer_badge(true, true, UiLocale::ZhCn),
+        format_scene_layer_badge(true, true, UiLocale::EnUs)
+    );
 }
 
 #[test]
@@ -131,8 +187,8 @@ fn parse_lwe_rgb_tuple_strict_covers_hex_numeric_malformed_and_control_chars() {
         ("255, 0, 0", Some((1.0, 0.0, 0.0))),
         ("0, 255, 127.5", Some((0.0, 1.0, 0.5))),
         ("  0.25 , 0.50 \t 0.75  ", Some((0.25, 0.5, 0.75))),
-        // NOTE: Values in `(1.0, 255.0]` trigger `/ 255.0` normalization across
-        // all three channels whenever any single component exceeds `1.0`.
+        // Pure integer/zero tuples with a channel in `(1.0, 255.0]` divide all channels by 255;
+        // mixed-scale unit fractions and near-one fractional typos are rejected below.
         ("0.0, 2.0, 0.0", Some((0.0, 2.0 / 255.0, 0.0))),
         ("", None),
         ("   ", None),
@@ -158,25 +214,116 @@ fn parse_lwe_rgb_tuple_strict_covers_hex_numeric_malformed_and_control_chars() {
 
     assert_eq!(parse_lwe_rgb_tuple_strict("-inf 0 0"), None);
     assert_eq!(parse_lwe_rgb_tuple_strict("bad-color"), None);
+    // Mixed-scale and near-one fractional typos are rejected rather than mis-scaled by 255.
+    assert_eq!(parse_lwe_rgb_tuple_strict("0.5, 0.5, 2"), None);
+    assert_eq!(parse_lwe_rgb_tuple_strict("2, 0.5, 0"), None);
+    assert_eq!(parse_lwe_rgb_tuple_strict("1.0001 0 0"), None);
+    assert_eq!(parse_lwe_rgb_tuple_strict("0 1.5 2.0"), None);
+    assert!(rgb_approx_eq(
+        parse_lwe_rgb_tuple_strict("2.0, 2.0, 2.0"),
+        Some((2.0 / 255.0, 2.0 / 255.0, 2.0 / 255.0))
+    ));
+    assert!(rgb_approx_eq(
+        parse_lwe_rgb_tuple_strict("1.0, 255.0, 0.0"),
+        Some((1.0 / 255.0, 1.0, 0.0))
+    ));
+    assert!(rgb_approx_eq(
+        parse_lwe_rgb_tuple_strict("1e-1 2e-1 3e-1"),
+        Some((0.1, 0.2, 0.3))
+    ));
+    assert!(rgb_approx_eq(
+        parse_lwe_rgb_tuple_strict("#aAbBcC"),
+        Some((0xAA as f64 / 255.0, 0xBB as f64 / 255.0, 0xCC as f64 / 255.0))
+    ));
+    assert!(rgb_approx_eq(
+        parse_lwe_rgb_tuple_strict(",0.5,,0.5,1.0,"),
+        Some((0.5, 0.5, 1.0))
+    ));
+    let neg_zero = parse_lwe_rgb_tuple_strict("-0.0, -0.0, -0.0").expect("valid zero tuple");
+    assert!(
+        neg_zero.0.is_sign_positive()
+            && neg_zero.1.is_sign_positive()
+            && neg_zero.2.is_sign_positive()
+    );
 
     let c0_del_c1 = all_65_c0_del_c1();
     for ch in ALL_17_BIDI_INVISIBLE.chars() {
-        let injected = format!("{ch}#39c5bb{ch}");
-        assert_eq!(parse_lwe_rgb_tuple_strict(&injected), None);
+        assert_eq!(
+            parse_lwe_rgb_tuple_strict(&format!("{ch}#39c5bb{ch}")),
+            None,
+            "bidi surround U+{:04X}",
+            ch as u32
+        );
+        assert_eq!(
+            parse_lwe_rgb_tuple_strict(&format!("#39c{ch}5bb")),
+            None,
+            "bidi inside hex U+{:04X}",
+            ch as u32
+        );
+        assert_eq!(
+            parse_lwe_rgb_tuple_strict(&format!("0.5{ch}0.5{ch}1.0")),
+            None,
+            "bidi between channels U+{:04X}",
+            ch as u32
+        );
+    }
+    for ch in c0_del_c1.chars() {
+        assert_eq!(
+            parse_lwe_rgb_tuple_strict(&format!("#39c{ch}5bb")),
+            None,
+            "ctrl inside hex U+{:04X}",
+            ch as u32
+        );
+        if ch.is_whitespace() {
+            assert_eq!(
+                parse_lwe_rgb_tuple_strict(&format!("{ch}0.5{ch}0.25{ch}1.0{ch}")),
+                Some((0.5, 0.25, 1.0)),
+                "ascii ws delimiter U+{:04X}",
+                ch as u32
+            );
+        } else {
+            assert_eq!(
+                parse_lwe_rgb_tuple_strict(&format!("{ch}0.5 0.5 1.0")),
+                None,
+                "ctrl prefix U+{:04X}",
+                ch as u32
+            );
+            assert_eq!(
+                parse_lwe_rgb_tuple_strict(&format!("0.5{ch}0.5 1.0")),
+                None,
+                "ctrl delimiter U+{:04X}",
+                ch as u32
+            );
+        }
     }
     assert_eq!(
         parse_lwe_rgb_tuple_strict(&format!("{c0_del_c1}0.5 0.5 1.0")),
         None
     );
 
-    let unicode_ws: String = UNICODE_WHITESPACES.iter().collect();
-    assert_eq!(
-        parse_lwe_rgb_tuple_strict(&format!("{unicode_ws}0.5{unicode_ws}0.25{unicode_ws}1.0")),
-        Some((0.5, 0.25, 1.0))
-    );
+    for &ws in UNICODE_WHITESPACES {
+        assert_eq!(
+            parse_lwe_rgb_tuple_strict(&format!("{ws}0.5{ws}0.25{ws}1.0{ws}")),
+            Some((0.5, 0.25, 1.0)),
+            "unicode ws U+{:04X}",
+            ws as u32
+        );
+        assert!(rgb_approx_eq(
+            parse_lwe_rgb_tuple_strict(&format!("{ws}#ff8000{ws}")),
+            Some((1.0, 128.0 / 255.0, 0.0))
+        ));
+        assert_eq!(
+            parse_lwe_rgb_tuple_strict(&format!("#ff8{ws}000")),
+            None,
+            "unicode ws inside hex U+{:04X}",
+            ws as u32
+        );
+    }
 
     // Fallback wrapper returns the canonical slate-blue tuple on any invalid input.
     assert_eq!(parse_lwe_rgb_tuple("bad-color"), (0.5, 0.6, 0.8));
+    assert_eq!(parse_lwe_rgb_tuple("\u{202E}#39c5bb"), (0.5, 0.6, 0.8));
+    assert_eq!(parse_lwe_rgb_tuple("0.5, 0.5, 2"), (0.5, 0.6, 0.8));
     assert_eq!(parse_lwe_rgb_tuple("#000000"), (0.0, 0.0, 0.0));
 }
 
@@ -359,4 +506,51 @@ fn scene_slider_value_clamps_and_formats_edge_cases() {
             "val={val:?} prec={prec}"
         );
     }
+}
+
+#[test]
+fn align_zoom_and_slider_edge_cases_cover_nan_payloads_subnormals_and_extremes() {
+    let qnan_payload = f64::from_bits(0x7ff8_0000_0000_0001);
+    let subnormal = f64::from_bits(1);
+    assert_eq!(clamp_align_percent(qnan_payload), 0);
+    assert_eq!(clamp_align_percent(subnormal), 0);
+    assert_eq!(clamp_align_percent(f64::MIN_POSITIVE), 0);
+    assert_eq!(clamp_zoom_percent(qnan_payload), 100);
+    assert_eq!(clamp_zoom_percent(subnormal), 50);
+    assert_eq!(clamp_zoom_percent(f64::MIN_POSITIVE), 50);
+
+    for pct in -120..=270 {
+        let a1 = clamp_align_percent(f64::from(pct) + 0.2);
+        assert_eq!(a1, clamp_align_percent(f64::from(a1)));
+        let z1 = clamp_zoom_percent(f64::from(pct) + 0.2);
+        assert_eq!(z1, clamp_zoom_percent(f64::from(z1)));
+    }
+
+    let max_deg = sanitize_scene_slider_bounds(f64::MAX, f64::MAX, 1.0, f64::MAX, 2);
+    assert_eq!(max_deg.min, f64::MAX);
+    assert_eq!(max_deg.max, f64::MAX);
+    assert_eq!(max_deg.adj_max, f64::MAX);
+    assert_eq!(max_deg.default, f64::MAX);
+
+    let min_half = sanitize_scene_slider_bounds(-f64::MAX, f64::NEG_INFINITY, 1.0, f64::NAN, 1);
+    assert_eq!(min_half.min, -f64::MAX);
+    assert!(min_half.max.is_finite() && min_half.max >= min_half.min);
+
+    let tiny_step = sanitize_scene_slider_bounds(0.0, 0.0, f64::MIN_POSITIVE, 0.0, 2);
+    assert!(tiny_step.adj_max > tiny_step.min && tiny_step.adj_max.is_finite());
+
+    assert_eq!(clamp_scene_slider_value(qnan_payload, 0.0, 2.0, 1.0), 1.0);
+    assert_eq!(
+        clamp_scene_slider_value(qnan_payload, f64::NAN, f64::INFINITY, f64::NEG_INFINITY),
+        0.0
+    );
+    assert_eq!(clamp_scene_slider_value(f64::MIN, -1.0, 1.0, 0.0), -1.0);
+    assert_eq!(clamp_scene_slider_value(f64::MAX, -1.0, 1.0, 0.0), 1.0);
+    assert_eq!(format_scene_slider_value(-0.4, 0), "0");
+    assert_eq!(format_scene_slider_value(0.0004, 2), "0");
+    assert_eq!(format_scene_slider_value(-0.0004, 2), "0");
+    // NOTE: In `helpers.rs::format_scene_slider_value`, `precision == 0` casts `v.round() as i64`,
+    // so large finite floats like `1e20` saturate to `i64::MAX` (`"9223372036854775807"`).
+    assert_eq!(format_scene_slider_value(1e20, 0), i64::MAX.to_string());
+    assert_eq!(format_scene_slider_value(-1e20, 0), i64::MIN.to_string());
 }

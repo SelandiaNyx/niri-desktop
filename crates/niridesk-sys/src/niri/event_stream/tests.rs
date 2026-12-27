@@ -440,12 +440,34 @@ fn parser_unicode_bidi_controls_whitespace_and_numeric_boundaries() {
         assert!(parse_niri_event(bad).is_err(), "expected Err for {bad:?}");
     }
 
-    // NOTE: In `event_stream/parser.rs`, the object arm `"OutputsChanged" => NiriEvent::OutputsChanged`
-    // discards any payload without validation, so even non-empty/non-object payloads decode as `OutputsChanged`.
-    assert_eq!(
-        parse_niri_event(r#"{"OutputsChanged":{"unexpected":123}}"#).expect("object OutputsChanged"),
-        NiriEvent::OutputsChanged
-    );
+    // Valid Niri `{"outputs": {...}}` map payloads decode to `OutputsChanged`; invalid or
+    // unexpected keys/types downgrade safely to `NiriEvent::Unknown`.
+    for ok_outputs in [
+        r#"{"OutputsChanged":{"outputs":{}}}"#,
+        r#"{"OutputsChanged":{"outputs":{"DP-1":{"name":"DP-1"}}}}"#,
+    ] {
+        assert_eq!(
+            parse_niri_event(ok_outputs).expect("valid OutputsChanged"),
+            NiriEvent::OutputsChanged,
+            "expected OutputsChanged for {ok_outputs}"
+        );
+    }
+    for bad_outputs in [
+        r#"{"OutputsChanged":{"unexpected":123}}"#,
+        r#"{"OutputsChanged":{"outputs":{},"unexpected":123}}"#,
+        r#"{"OutputsChanged":{"outputs":[]}}"#,
+        r#"{"OutputsChanged":{"outputs":null}}"#,
+        r#"{"OutputsChanged":null}"#,
+        r#"{"OutputsChanged":123}"#,
+    ] {
+        assert!(
+            matches!(
+                parse_niri_event(bad_outputs).expect("bad OutputsChanged -> Unknown"),
+                NiriEvent::Unknown(_)
+            ),
+            "expected Unknown for {bad_outputs}"
+        );
+    }
 }
 
 #[test]
@@ -467,12 +489,14 @@ fn state_edge_cases_unknown_targets_fallbacks_and_noops() {
     });
     assert_eq!(state.focused_workspace().map(|w| w.id), Some(2));
 
-    // NOTE: `WorkspaceActivated` with an unknown `id` computes `target_output = None`,
-    // which clears `is_active` on every workspace with `output: None` and clears `is_focused` globally.
+    // Unknown workspace activation is a safe no-op (leaves `output: None` active & global focus intact).
+    let before_unknown_activate = state.clone();
     state.apply_event(&NiriEvent::WorkspaceActivated { id: 999, focused: true });
-    assert!(!state.workspaces.iter().find(|w| w.id == 1).expect("ws 1").is_active);
-    assert!(!state.workspaces.iter().find(|w| w.id == 2).expect("ws 2").is_focused);
-    assert_eq!(state.focused_workspace(), None);
+    state.apply_event(&NiriEvent::WorkspaceActivated { id: 999, focused: false });
+    assert_eq!(state, before_unknown_activate);
+    assert!(state.workspaces.iter().find(|w| w.id == 1).expect("ws 1").is_active);
+    assert!(state.workspaces.iter().find(|w| w.id == 2).expect("ws 2").is_focused);
+    assert_eq!(state.focused_workspace().map(|w| w.id), Some(2));
 
     // Unknown workspace/window delta events are safe no-ops.
     let snap = state.clone();

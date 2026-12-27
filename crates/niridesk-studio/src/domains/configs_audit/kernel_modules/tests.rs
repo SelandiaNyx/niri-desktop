@@ -23,6 +23,18 @@ const ALL_17_BIDI: [char; 17] = [
     '\u{2068}', '\u{2069}', '\u{FEFF}',
 ];
 
+const ALL_18_UNICODE_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+    '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+];
+
+fn all_65_controls() -> impl Iterator<Item = char> {
+    ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+}
+
 fn assert_single_language(loc: UiLocale, text: &str) {
     assert_eq!(
         validate_single_language_copy(loc, text),
@@ -388,4 +400,145 @@ fn toggle_module_in_list_deduplicates_and_preserves_unrelated_order() {
     let readded = toggle_module_in_list(&removed_norm, "nt_sync", true);
     assert_eq!(readded, vec!["ext4", "btrfs", "nt_sync"]);
     assert!(contains_module_norm(&readded, "nt-sync"));
+}
+
+#[test]
+fn thp_helpers_reject_all_65_controls_17_bidi_and_18_unicode_ws() {
+    let safe_zh = format_thp_confirm_body("unknown", UiLocale::ZhCn);
+    let safe_en = format_thp_confirm_body("unknown", UiLocale::EnUs);
+    assert_single_language(UiLocale::ZhCn, &safe_zh);
+    assert_single_language(UiLocale::EnUs, &safe_en);
+
+    let mut ctrl_count = 0usize;
+    for ch in all_65_controls() {
+        ctrl_count += 1;
+        for spoofed in [
+            format!("{ch}madvise"),
+            format!("always{ch}"),
+            format!("nev{ch}er"),
+        ] {
+            assert_eq!(thp_mode_label(&spoofed, UiLocale::ZhCn), "未知");
+            assert_eq!(thp_mode_label(&spoofed, UiLocale::EnUs), "unknown");
+            assert_eq!(
+                thp_badge_copy(&spoofed, UiLocale::ZhCn),
+                ("透明大页：未启用", BadgeKind::Neutral)
+            );
+            assert_eq!(
+                thp_badge_copy(&spoofed, UiLocale::EnUs),
+                ("THP: unavailable", BadgeKind::Neutral)
+            );
+            let zh_body = format_thp_confirm_body(&spoofed, UiLocale::ZhCn);
+            let en_body = format_thp_confirm_body(&spoofed, UiLocale::EnUs);
+            assert_eq!(zh_body, safe_zh);
+            assert_eq!(en_body, safe_en);
+            assert!(!zh_body.contains(ch) && !en_body.contains(ch));
+        }
+    }
+    assert_eq!(ctrl_count, 65);
+
+    for ch in ALL_18_UNICODE_WS {
+        assert!(ch.is_whitespace() && !ch.is_control() && !ch.is_ascii(), "bad ws {ch:?}");
+        for spoofed in [
+            format!("{ch}madvise"),
+            format!("madvise{ch}"),
+            format!("mad{ch}vise"),
+        ] {
+            assert_eq!(thp_mode_label(&spoofed, UiLocale::ZhCn), "未知");
+            assert_eq!(thp_mode_label(&spoofed, UiLocale::EnUs), "unknown");
+            assert_eq!(
+                thp_badge_copy(&spoofed, UiLocale::ZhCn),
+                ("透明大页：未启用", BadgeKind::Neutral)
+            );
+            assert_eq!(
+                thp_badge_copy(&spoofed, UiLocale::EnUs),
+                ("THP: unavailable", BadgeKind::Neutral)
+            );
+            assert_eq!(format_thp_confirm_body(&spoofed, UiLocale::ZhCn), safe_zh);
+            assert_eq!(format_thp_confirm_body(&spoofed, UiLocale::EnUs), safe_en);
+        }
+    }
+}
+
+#[test]
+fn module_state_and_loaded_badge_boundaries_hide_hostile_payloads() {
+    let mut hostile = String::from("Live");
+    hostile.extend(ALL_17_BIDI);
+    hostile.extend(all_65_controls());
+    hostile.extend(ALL_18_UNICODE_WS);
+    hostile.push_str("INJECTED");
+
+    let state = KernelModuleState::Unknown(hostile);
+    let zh = format_module_state_badge(&state, UiLocale::ZhCn);
+    let en = format_module_state_badge(&state, UiLocale::EnUs);
+    assert_eq!(zh, ("未知", BadgeKind::Neutral));
+    assert_eq!(en, ("Unknown", BadgeKind::Neutral));
+    assert_single_language(UiLocale::ZhCn, zh.0);
+    assert_single_language(UiLocale::EnUs, en.0);
+
+    for count in [0, 1, MAX_RENDERED_MODULES - 1, MAX_RENDERED_MODULES, MAX_RENDERED_MODULES + 1, usize::MAX] {
+        let zh_badge = format_loaded_modules_badge(count, UiLocale::ZhCn);
+        let en_badge = format_loaded_modules_badge(count, UiLocale::EnUs);
+        assert_single_language(UiLocale::ZhCn, &zh_badge);
+        assert_single_language(UiLocale::EnUs, &en_badge);
+    }
+}
+
+#[test]
+fn module_list_helpers_cover_bidi_controls_unicode_ws_and_empty_name_bugs() {
+    let clean_list = vec!["nt_sync".to_string(), "snd-hda-intel".to_string()];
+
+    // All 17 Bidi chars are not stripped by `contains_module_norm` or `toggle_module_in_list`.
+    for ch in ALL_17_BIDI {
+        let spoofed = format!("nt_sync{ch}");
+        assert!(!contains_module_norm(&clean_list, &spoofed), "bidi {ch:?}");
+        assert_eq!(toggle_module_in_list(&clean_list, &spoofed, false), clean_list);
+    }
+
+    // All 65 C0/DEL/C1 controls: WS controls are trimmed by `str::trim()`, non-WS are not.
+    let mut ctrl_count = 0usize;
+    for ch in all_65_controls() {
+        ctrl_count += 1;
+        let wrapped = format!("{ch}nt_sync{ch}");
+        let is_ws = matches!(ch, '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}');
+        assert_eq!(contains_module_norm(&clean_list, &wrapped), is_ws, "ctrl {ch:?}");
+        if !is_ws {
+            assert_eq!(toggle_module_in_list(&clean_list, &wrapped, false), clean_list);
+        }
+    }
+    assert_eq!(ctrl_count, 65);
+
+    // All 18 non-control non-ASCII Unicode whitespace chars are trimmed at edges.
+    for ch in ALL_18_UNICODE_WS {
+        assert!(contains_module_norm(&clean_list, &format!("{ch}NT-SYNC{ch}")), "ws {ch:?}");
+        let toggled = toggle_module_in_list(&clean_list, &format!("{ch}NT-SYNC{ch}"), false);
+        assert_eq!(toggled, vec!["snd-hda-intel".to_string()]);
+    }
+
+    // NOTE(prod-bug): `toggle_module_in_list` does not reject empty or whitespace-only
+    // `module_name` values: adding `""` / `"   "` / `"\u{00A0}"` pushes an empty string `""`
+    // into the policy list, and removing `""` silently deletes blank entries in `list`.
+    assert_eq!(
+        toggle_module_in_list(&clean_list, "\u{00A0}  \t", true),
+        vec!["nt_sync", "snd-hda-intel", ""]
+    );
+    let list_with_blank = vec!["ext4".to_string(), "\u{3000}".to_string()];
+    assert!(contains_module_norm(&list_with_blank, ""));
+    assert_eq!(
+        toggle_module_in_list(&list_with_blank, "   ", false),
+        vec!["ext4".to_string()]
+    );
+
+    // NOTE(prod-bug): `toggle_module_in_list` and `contains_module_norm` do not strip Bidi or
+    // non-WS control characters, so adding `"nt_sync\u{202E}"` stores a spoofed duplicate
+    // alongside clean `"nt_sync"`.
+    let with_bidi_dup = toggle_module_in_list(&clean_list, "nt_sync\u{202E}", true);
+    assert_eq!(with_bidi_dup.len(), 3);
+    assert_eq!(with_bidi_dup[2], "nt_sync\u{202E}");
+
+    // Mixed `-`/`_` separators normalize equivalently and preserve caller's trimmed casing.
+    let mixed = vec!["a-b_c".to_string(), "A_B-C".to_string(), "ext4".to_string()];
+    assert_eq!(
+        toggle_module_in_list(&mixed, "  A-b_C  ", true),
+        vec!["ext4".to_string(), "A-b_C".to_string()]
+    );
 }

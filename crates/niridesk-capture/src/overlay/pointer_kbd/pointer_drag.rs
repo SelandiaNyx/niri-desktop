@@ -15,6 +15,14 @@ use crate::niri_snap::{DEFAULT_SNAP_THRESHOLD_PX, RectF, SnapGuides};
 use crate::overlay::state::{CaptureSessionState, DraftGesture, OverlayPhase};
 use crate::overlay::toolbar::OverlayToolbarHandles;
 
+/// Sum a finite origin and offset, returning `None` if either operand or the result overflows to a
+/// non-finite float (for example `f64::MAX + f64::MAX`).
+pub(super) fn checked_add_point(base: Point, dx: f64, dy: f64) -> Option<Point> {
+    let (x, y) = (base.x + dx, base.y + dy);
+    (is_finite_pair(base.x, base.y) && is_finite_pair(dx, dy) && is_finite_pair(x, y))
+        .then_some(Point::new(x, y))
+}
+
 /// Guard and clamp committed annotation stroke width into `[0.5, 64.0]`, falling back to `4.0`
 /// for non-finite (`NaN`/`inf`) values so invalid state never enters the annotation document.
 pub(super) fn sanitize_stroke_width(stroke_width: f64) -> f64 {
@@ -147,7 +155,9 @@ pub(super) fn attach_pointer_and_drag_controllers(
 
             match st.draft.clone() {
                 DraftGesture::Selecting { anchor, .. } => {
-                    let curr = Point::new(anchor.x + ox, anchor.y + oy);
+                    let Some(curr) = checked_add_point(anchor, ox, oy) else {
+                        return;
+                    };
                     let moved = ox.hypot(oy) >= 4.0;
                     st.cursor = Some(curr);
                     if moved && let Some(ref frame) = st.full_frame {
@@ -192,7 +202,10 @@ pub(super) fn attach_pointer_and_drag_controllers(
                     if !is_finite_pair(sx, sy) {
                         return;
                     }
-                    let doc_pt = st.widget_to_doc_point(Point::new(sx + ox, sy + oy), w, h);
+                    let Some(wpt) = checked_add_point(Point::new(sx, sy), ox, oy) else {
+                        return;
+                    };
+                    let doc_pt = st.widget_to_doc_point(wpt, w, h);
                     let dx = doc_pt.x - last_pt.x;
                     let dy = doc_pt.y - last_pt.y;
                     let moved_redaction = st
@@ -219,7 +232,10 @@ pub(super) fn attach_pointer_and_drag_controllers(
                     if !is_finite_pair(sx, sy) {
                         return;
                     }
-                    let doc_pt = st.widget_to_doc_point(Point::new(sx + ox, sy + oy), w, h);
+                    let Some(wpt) = checked_add_point(Point::new(sx, sy), ox, oy) else {
+                        return;
+                    };
+                    let doc_pt = st.widget_to_doc_point(wpt, w, h);
                     if matches!(tool, ToolKind::Pen | ToolKind::Highlighter)
                         && points.len() < MAX_FREEHAND_POINTS
                         && points.last().is_none_or(|p| p.dist(doc_pt) >= 2.0)
@@ -264,10 +280,18 @@ pub(super) fn attach_pointer_and_drag_controllers(
                         return;
                     };
                     let chosen_local = if moved {
+                        let Some(end) = checked_add_point(anchor, ox, oy)
+                            .or_else(|| is_finite_pair(current.x, current.y).then_some(current))
+                        else {
+                            return;
+                        };
                         let gx0 = f64::from(frame.logical_x) + anchor.x;
                         let gy0 = f64::from(frame.logical_y) + anchor.y;
-                        let gx1 = f64::from(frame.logical_x) + (anchor.x + ox);
-                        let gy1 = f64::from(frame.logical_y) + (anchor.y + oy);
+                        let gx1 = f64::from(frame.logical_x) + end.x;
+                        let gy1 = f64::from(frame.logical_y) + end.y;
+                        if !is_finite_pair(gx0, gy0) || !is_finite_pair(gx1, gy1) {
+                            return;
+                        }
                         let snapped = st.snap_solver.snap_drag_rect(
                             gx0,
                             gy0,

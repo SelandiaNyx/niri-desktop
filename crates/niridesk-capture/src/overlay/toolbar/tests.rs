@@ -62,7 +62,7 @@ fn make_session_state(crop_base_surface: Option<ImageSurface>) -> CaptureSession
 #[test]
 fn inline_annotation_text_sanitizes_bidi_controls_and_caps_length() {
     let dirty = "  hello\u{202E}\u{0000}\n\tworld\u{2066}   test\u{061C}  ";
-    assert_eq!(sanitize_inline_annotation_text(dirty), "helloworld test");
+    assert_eq!(sanitize_inline_annotation_text(dirty), "hello world test");
 
     let long: String = "a".repeat(MAX_INLINE_TEXT_CHARS + 50);
     assert_eq!(
@@ -95,7 +95,7 @@ fn inline_annotation_text_strips_all_17_bidi_scalars_and_controls() {
 
     let controls =
         "foo\u{0000}\u{0007}\u{0008}\u{0009}\u{000A}\u{000B}\u{000C}\u{000D}\u{001F}\u{007F}\u{0085}\u{009F}bar";
-    assert_eq!(sanitize_inline_annotation_text(controls), "foobar");
+    assert_eq!(sanitize_inline_annotation_text(controls), "foo bar");
 
     // ESC itself is a control scalar and dropped, while printable following bytes stay literal.
     assert_eq!(sanitize_inline_annotation_text("hi\x1b[31m!"), "hi[31m!");
@@ -336,7 +336,7 @@ fn toolbar_render_final_errors_without_base_and_renders_sanitized_text() -> Resu
     let mut st = make_session_state(Some(base));
     let txt = sanitize_inline_annotation_text(&format!("  Hello\u{202E}  world\t!{BIDI_ALL_17}"));
     let font_size = compute_annotation_font_size(f64::NAN);
-    assert_eq!(txt, "Hello world!");
+    assert_eq!(txt, "Hello world !");
     assert_eq!(font_size, 24.0);
     st.doc.push(AnnotationShape::Text {
         anchor: Point::new(8.0, 12.0),
@@ -368,9 +368,9 @@ fn inline_annotation_text_strips_all_65_c0_c1_controls() {
     }
     assert_eq!(controls.len(), 65);
 
-    // NOTE: sanitize_inline_annotation_text checks `is_control()` before `is_whitespace()`,
-    // so HT/LF/VT/FF/CR/NEL are dropped rather than collapsed to `' '` (unlike
-    // `overlay::copy::sanitize_single_line`, which collapses them to a single space).
+    // `sanitize_inline_annotation_text` checks `is_whitespace()` before `is_control()` (matching
+    // `overlay::copy::sanitize_single_line`), so HT/LF/VT/FF/CR/NEL collapse to `' '` between
+    // neighbors and trim to empty at edges, while all other C0/DEL/C1 controls are dropped.
     let mut all_controls = String::new();
     for ch in controls {
         all_controls.push(ch);
@@ -381,10 +381,11 @@ fn inline_annotation_text_strips_all_65_c0_c1_controls() {
             ch as u32
         );
         let wrapped = format!("A{ch}B");
+        let expected = if ch.is_whitespace() { "A B" } else { "AB" };
         assert_eq!(
             sanitize_inline_annotation_text(&wrapped),
-            "AB",
-            "control U+{:04X} must be stripped between neighbors",
+            expected,
+            "control U+{:04X} mismatch between neighbors",
             ch as u32
         );
     }

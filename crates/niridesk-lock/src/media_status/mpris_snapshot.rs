@@ -34,11 +34,10 @@ impl NowPlayingSnapshot {
         {
             return None;
         }
-        if track.status == MprisPlaybackStatus::Stopped && track.title.trim().is_empty() {
+        let clean_title = sanitize_and_truncate(&track.title, MAX_MEDIA_TITLE_CHARS);
+        if track.status == MprisPlaybackStatus::Stopped && clean_title.is_empty() {
             return None;
         }
-
-        let clean_title = sanitize_and_truncate(&track.title, MAX_MEDIA_TITLE_CHARS);
         let clean_artist = sanitize_and_truncate(&track.artist, MAX_MEDIA_SUBTITLE_CHARS);
         let clean_identity =
             sanitize_and_truncate(&track.player_identity, MAX_MEDIA_SUBTITLE_CHARS);
@@ -173,7 +172,13 @@ impl HitRect {
 
     /// Return `true` when point `(px, py)` lies inside `[x, x + w] × [y, y + h]`.
     pub fn contains(&self, px: f64, py: f64) -> bool {
-        self.w > 0.0
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.w.is_finite()
+            && self.h.is_finite()
+            && px.is_finite()
+            && py.is_finite()
+            && self.w > 0.0
             && self.h > 0.0
             && px >= self.x
             && px <= self.x + self.w

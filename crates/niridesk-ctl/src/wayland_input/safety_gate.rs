@@ -15,6 +15,8 @@ use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use niridesk_design::tokens::is_bidi_format_char;
+
 /// Hard cap on the Niri `"Outputs"` IPC response read during nested-output verification.
 pub(super) const MAX_NIRI_OUTPUTS_RESPONSE_BYTES: u64 = 64 * 1024;
 
@@ -61,6 +63,9 @@ pub(super) fn verify_nested_niri_outputs_json(line: &str) -> bool {
 
     !outputs_obj.is_empty()
         && outputs_obj.keys().all(|name| {
+            if name.chars().any(|c| c.is_control() || is_bidi_format_char(c)) {
+                return false;
+            }
             let lower = name.to_ascii_lowercase();
             lower.starts_with("winit") || lower.starts_with("headless")
         })
@@ -174,16 +179,14 @@ fn is_unix_socket_path(path: &Path) -> bool {
 }
 
 pub(super) fn find_niri_sockets_for_wayland_display(wl_display: &str) -> Vec<PathBuf> {
-    if wl_display.contains('\0') {
+    if wl_display.is_empty()
+        || wl_display == "."
+        || wl_display.contains("..")
+        || wl_display.contains(['/', '\\', '\0'])
+    {
         return Vec::new();
     }
-    let Some(wl_base) = Path::new(wl_display).file_name().and_then(|s| s.to_str()) else {
-        return Vec::new();
-    };
-    if wl_base.is_empty() || wl_base == "." || wl_base == ".." || wl_base.contains('/') {
-        return Vec::new();
-    }
-    let prefix = format!("niri.{wl_base}.");
+    let prefix = format!("niri.{wl_display}.");
 
     let mut candidates = Vec::new();
     if let Some(env_sock) = std::env::var_os("NIRI_SOCKET")

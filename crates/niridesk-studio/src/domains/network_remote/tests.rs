@@ -487,15 +487,14 @@ fn vpn_active_count_uses_deduplicated_union_across_kernel_wg_and_nm_profiles() {
         );
     }
 
-    // NOTE: `count_active_vpn_tunnels` only runs `.trim().to_ascii_lowercase()` and does NOT
-    // strip the 17 Bidi/invisible chars or 59 non-whitespace C0+C1 controls, so a poisoned
-    // interface name like `"wg0\u{200B}"` fails to deduplicate against `"wg0"` (counts 2).
+    // All 17 Bidi/invisible chars and all 65 C0+C1 controls are stripped or trimmed before
+    // ASCII lowercasing so poisoned names like `"wg0\u{200B}"` still deduplicate against `"wg0"`.
     for ch in CANONICAL_17_BIDI {
         let wg_bidi = vec![wg_iface(&format!("wg0{ch}"), "up")];
         let nm_clean = vec![nm_conn("1", "wg0", "wireguard", Some("wg0"), true, true)];
         assert_eq!(
             vpn_proxy_hosts::count_active_vpn_tunnels(&wg_bidi, &nm_clean),
-            2,
+            1,
             "bidi U+{:04X}",
             ch as u32
         );
@@ -504,10 +503,9 @@ fn vpn_active_count_uses_deduplicated_union_across_kernel_wg_and_nm_profiles() {
         let ch = char::from_u32(code).expect("valid control scalar");
         let wg_ctrl = vec![wg_iface(&format!("wg0{ch}"), "up")];
         let nm_clean = vec![nm_conn("1", "wg0", "wireguard", Some("wg0"), true, true)];
-        let expected = if ch.is_whitespace() { 1 } else { 2 };
         assert_eq!(
             vpn_proxy_hosts::count_active_vpn_tunnels(&wg_ctrl, &nm_clean),
-            expected,
+            1,
             "control U+{code:04X}"
         );
     }

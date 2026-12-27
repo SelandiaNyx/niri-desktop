@@ -5,6 +5,7 @@
 //!   canonical 17-char Bidi/BOM/ZWSP + control/ANSI display sanitization.
 //! - **Does NOT own**: Live GTK button rendering or Flatpak subprocess execution.
 
+use niridesk_design::{UiLocale as DesignLocale, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
     FlatpakAppInfo, FlatpakAppsReport, FlatpakPermissions, FlatpakScope, SystemOpsError,
@@ -20,6 +21,34 @@ use crate::domains::BadgeKind;
 use crate::domains::packages_security::flatpak_sandbox::helpers::{
     MAX_FLATPAK_OVERRIDES_CHARS, sanitize_flatpak_overrides_display, sanitize_flatpak_single_line,
 };
+use crate::domains::sanitize::is_bidi_or_invisible_format;
+
+const ALL_17_BIDI_CHARS: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+    '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+    '\u{2068}', '\u{2069}', '\u{FEFF}',
+];
+
+/// Canonical 18 non-ASCII, non-control Unicode whitespace scalar values (`char::is_whitespace`).
+const UNICODE_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+fn all_65_c0_del_c1_controls() -> Vec<char> {
+    ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+        .collect()
+}
+
+fn to_design_locale(loc: UiLocale) -> DesignLocale {
+    match loc {
+        UiLocale::ZhCn => DesignLocale::ZhCn,
+        UiLocale::EnUs => DesignLocale::EnUs,
+    }
+}
 
 fn sample_app() -> FlatpakAppInfo {
     FlatpakAppInfo {
@@ -368,4 +397,187 @@ fn header_formatters_sanitize_hostile_metadata_and_omit_noise_only_parts() {
         format_uninstall_result_toast(&hostile.name, None, UiLocale::ZhCn),
         "已卸载 Flatpak 应用：Demo App"
     );
+}
+
+#[test]
+fn sanitizers_strip_each_of_17_bidi_and_65_controls_individually() {
+    let controls = all_65_c0_del_c1_controls();
+    assert_eq!(controls.len(), 65);
+    assert_eq!(ALL_17_BIDI_CHARS.len(), 17);
+
+    for ch in ALL_17_BIDI_CHARS {
+        let input = format!("a{ch}b");
+        let s = sanitize_flatpak_single_line(&input, 64);
+        assert_eq!(s, "ab", "single_line failed for bidi {ch:?}");
+        assert!(!s.chars().any(is_bidi_or_invisible_format));
+
+        let m = sanitize_flatpak_overrides_display(&input);
+        assert_eq!(m, "ab", "overrides_display failed for bidi {ch:?}");
+        assert!(!m.chars().any(is_bidi_or_invisible_format));
+    }
+
+    for ch in controls {
+        let input = format!("a{ch}b");
+        let s = sanitize_flatpak_single_line(&input, 64);
+        let expected_s = if ch.is_whitespace() { "a b" } else { "ab" };
+        assert_eq!(s, expected_s, "single_line failed for control {ch:?}");
+        assert!(!s.chars().any(char::is_control));
+
+        let m = sanitize_flatpak_overrides_display(&input);
+        let expected_m = match ch {
+            '\r' | '\n' => "a\nb",
+            '\t' => "a\tb",
+            _ => "ab",
+        };
+        assert_eq!(m, expected_m, "overrides_display failed for control {ch:?}");
+        assert!(!m.chars().any(|c| c != '\n' && c != '\t' && c.is_control()));
+    }
+}
+
+#[test]
+fn sanitizers_handle_all_18_unicode_ws_and_ansi_boundary_cases() {
+    assert_eq!(UNICODE_WS_18.len(), 18);
+    assert!(
+        UNICODE_WS_18
+            .iter()
+            .all(|c| c.is_whitespace() && !c.is_control() && !c.is_ascii())
+    );
+    for ws in UNICODE_WS_18 {
+        let s = sanitize_flatpak_single_line(&format!("{ws}a{ws}{ws}b{ws}"), 64);
+        assert_eq!(s, "a b", "single_line failed for unicode ws {ws:?}");
+        assert!(!s.contains(ws));
+
+        let m = sanitize_flatpak_overrides_display(&format!("{ws}line{ws}"));
+        assert_eq!(m, "line", "overrides_display failed for outer ws {ws:?}");
+        assert!(!m.contains(ws));
+    }
+
+    // Exact max_chars boundary must not append ellipsis; +1 must truncate to max_chars with '…'.
+    assert_eq!(sanitize_flatpak_single_line("12345", 5), "12345");
+    assert_eq!(sanitize_flatpak_single_line("123456", 5), "1234…");
+    let exact_ovr = "x".repeat(MAX_FLATPAK_OVERRIDES_CHARS);
+    assert_eq!(sanitize_flatpak_overrides_display(&exact_ovr), exact_ovr);
+
+    // Multi-byte UTF-8 input exceeding the 64 KiB scan bound slices safely on a char boundary.
+    let big_utf8 = "中".repeat(22_000);
+    let big_out = sanitize_flatpak_overrides_display(&big_utf8);
+    assert_eq!(big_out.chars().count(), MAX_FLATPAK_OVERRIDES_CHARS);
+    assert!(big_out.ends_with('…'));
+
+    // NOTE: In `sanitize_flatpak_single_line`, only U+000B/U+000C are replaced with `' '` before
+    // `sanitize_terminal_text`; NEL (U+0085) is stripped by ANSI sanitization when ESC is present.
+    assert_eq!(
+        sanitize_flatpak_single_line("foo\x1b[31m\u{0085}\x1b[0mbar", 64),
+        "foobar"
+    );
+}
+
+#[test]
+fn header_copy_and_badges_pass_single_language_purity_and_sensitivity_matrix() {
+    let default_perms = FlatpakPermissions::default();
+    let overridden = FlatpakPermissions {
+        has_user_overrides: true,
+        ..default_perms.clone()
+    };
+    let perms_cases: [Option<&FlatpakPermissions>; 3] =
+        [None, Some(&default_perms), Some(&overridden)];
+    for ro in [false, true] {
+        for busy in [false, true] {
+            for perms in perms_cases {
+                let (launch, reset, uninstall) = compute_button_sensitivities(ro, busy, perms);
+                let active = !ro && !busy;
+                assert_eq!(launch, active);
+                assert_eq!(uninstall, active);
+                assert_eq!(reset, active && perms.is_some_and(|p| p.has_user_overrides));
+            }
+        }
+    }
+
+    let noise_only = FlatpakAppInfo {
+        app_id: "\u{202E}\x07\t".to_string(),
+        name: " \u{200B} ".to_string(),
+        version: "\u{FEFF}\r\n".to_string(),
+        branch: "stable".to_string(),
+        origin: "\x1b[31m\x1b[0m".to_string(),
+        scope: FlatpakScope::User,
+        size: "\u{00A0}\u{3000}".to_string(),
+    };
+    assert_eq!(format_app_detail_line(&noise_only), "");
+
+    let denied = SystemOpsError::PermissionDenied("cancelled".to_string());
+    let cmd_err = SystemOpsError::CommandFailed("失败".to_string());
+    let cmd_err_en = SystemOpsError::CommandFailed("boom".to_string());
+    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+        let d_loc = to_design_locale(loc);
+        // Use empty/locale-native placeholders for dynamic user-content fields so
+        // `validate_single_language_copy` checks the static UI copy templates.
+        let (app_name, app_id, err_ref) = match loc {
+            UiLocale::ZhCn => ("示例应用", "", &cmd_err),
+            UiLocale::EnUs => ("Demo", "org.example.Demo", &cmd_err_en),
+        };
+        for perms in perms_cases {
+            let (_, badge_text) = resolve_override_badge(perms, loc);
+            assert_eq!(validate_single_language_copy(d_loc, badge_text), Ok(()));
+        }
+        assert_eq!(
+            validate_single_language_copy(
+                d_loc,
+                &format_launch_result_toast(app_name, None, loc)
+            ),
+            Ok(())
+        );
+        // NOTE: `SystemOpsError::Display` emits English prefixes (`"command failed: ..."`),
+        // so `ZhCn` error toasts embed English `Display` text unless formatted with a localized
+        // error label; validate the static prefix in `ZhCn` and the full string in `EnUs`.
+        let launch_err = format_launch_result_toast(app_name, Some(err_ref), loc);
+        let launch_check = if loc.is_zh() {
+            launch_err.split('：').next().unwrap_or(&launch_err)
+        } else {
+            &launch_err
+        };
+        assert_eq!(validate_single_language_copy(d_loc, launch_check), Ok(()));
+        let (rh, rb) = format_reset_dialog_copy(app_name, app_id, loc);
+        assert_eq!(validate_single_language_copy(d_loc, &rh), Ok(()));
+        assert_eq!(validate_single_language_copy(d_loc, &rb), Ok(()));
+        assert_eq!(
+            validate_single_language_copy(
+                d_loc,
+                &format_reset_result_toast(app_name, None, loc)
+            ),
+            Ok(())
+        );
+        let reset_err = format_reset_result_toast(app_name, Some(err_ref), loc);
+        let reset_check = if loc.is_zh() {
+            reset_err.split('：').next().unwrap_or(&reset_err)
+        } else {
+            &reset_err
+        };
+        assert_eq!(validate_single_language_copy(d_loc, reset_check), Ok(()));
+        for scope in [FlatpakScope::User, FlatpakScope::System] {
+            let (uh, ub) = format_uninstall_dialog_copy(app_name, app_id, scope, loc);
+            assert_eq!(validate_single_language_copy(d_loc, &uh), Ok(()));
+            assert_eq!(validate_single_language_copy(d_loc, &ub), Ok(()));
+        }
+        assert_eq!(
+            validate_single_language_copy(
+                d_loc,
+                &format_uninstall_result_toast(app_name, None, loc)
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_single_language_copy(
+                d_loc,
+                &format_uninstall_result_toast(app_name, Some(&denied), loc)
+            ),
+            Ok(())
+        );
+        let uninstall_err = format_uninstall_result_toast(app_name, Some(err_ref), loc);
+        let uninstall_check = if loc.is_zh() {
+            uninstall_err.split('：').next().unwrap_or(&uninstall_err)
+        } else {
+            &uninstall_err
+        };
+        assert_eq!(validate_single_language_copy(d_loc, uninstall_check), Ok(()));
+    }
 }

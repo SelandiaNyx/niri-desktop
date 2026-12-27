@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use niridesk_sys::{NiriWindow, NiriWindowLayout};
 
 use super::file_jump::{
-    build_open_path_attempts, is_safe_file_search_root, search_home_files_bounded,
-    should_skip_dir_name,
+    build_open_path_attempts, is_safe_file_search_root, resolve_opener_in_path,
+    search_home_files_bounded, should_skip_dir_name,
 };
 use super::fuzzy_score::{extract_acronym, score_text_fuzzy, score_window_fuzzy};
 use super::proc_list::{
@@ -605,4 +605,45 @@ fn proc_list_handles_malformed_entries_truncation_and_ranking_tiers() {
     assert_eq!(by_pid[0].pid, 10);
     let tied = filter_cached_user_processes(&snap[6..], "tie", 10);
     assert_eq!(tied[0].pid, 104);
+}
+
+#[test]
+fn opener_rejects_c1_and_bidi_and_proc_uses_euid_and_sanitizes_state() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("opener-euid");
+    let exe_dir = tmp.path().join("bin");
+    fs::create_dir_all(&exe_dir).unwrap();
+    let exe = exe_dir.join("gio");
+    fs::write(&exe, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(resolve_opener_in_path("gio", Some(exe_dir.as_os_str())), Some(exe));
+    for ch in ALL_17_BIDI.into_iter().chain('\u{0080}'..='\u{009F}') {
+        assert!(resolve_opener_in_path(&format!("gio{ch}"), Some(exe_dir.as_os_str())).is_none());
+        let bad_dir = tmp.path().join(format!("b{ch}"));
+        fs::create_dir_all(&bad_dir).unwrap();
+        let bad_exe = bad_dir.join("gio");
+        fs::write(&bad_exe, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&bad_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(resolve_opener_in_path("gio", Some(bad_dir.as_os_str())).is_none());
+    }
+    let mixed = std::ffi::OsStr::from_bytes(b"/tmp/bad\xe2\x80\xae\xff");
+    assert!(resolve_opener_in_path("gio", Some(mixed)).is_none());
+
+    let p = tmp.path().join("proc");
+    for (pid, status) in [
+        ("70", "Name:\tsetuid\nState:\tR\nUid:\t1000\t0\t1000\t1000\n"),
+        ("71", "Name:\tbad_euid\nState:\tR\nUid:\t1000\txxx\t1000\t1000\n"),
+        ("72", "Name:\tclean_st\nState:\t\u{202E}\x07R (running)\nUid:\t1001\t1000\t1000\t1000\n"),
+        ("73", "Name:\tempty_st\nState:\t\u{202E}\x07\nUid:\t1000\n"),
+    ] {
+        let d = p.join(pid);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("status"), status).unwrap();
+    }
+    let hits = list_user_processes_in(&p, 42, 1000, "", 10);
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].pid, 72);
+    assert_eq!(hits[0].state, 'R');
+    assert_eq!(hits[1].pid, 73);
+    assert_eq!(hits[1].state, '?');
 }

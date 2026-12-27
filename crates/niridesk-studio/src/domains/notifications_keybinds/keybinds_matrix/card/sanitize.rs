@@ -12,62 +12,13 @@
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
-use crate::domains::sanitize::is_bidi_or_invisible_format;
-
 /// Maximum displayed character count (including trailing `'…'`) for backend error details.
 pub(in crate::domains::notifications_keybinds::keybinds_matrix) const KEYBIND_ERROR_MAX_CHARS: usize = 240;
 
 /// Sanitize untrusted backend parse/reload/validation error strings before rendering them in
-/// single-line or wrapped GTK status labels and toasts.
-///
-/// Ordering matters: `\r`, `\n`, `\t`, and non-control Unicode whitespace (`!is_control() &&
-/// is_whitespace()`) are collapsed into a single ASCII space **before** `char::is_control()` drops
-/// remaining C0/C1 control characters (so line breaks and tabs separate tokens instead of gluing
-/// them together). Control-whitespace characters VT (`\x0B`), FF (`\x0C`), and NEL (`\u{0085}`)
-/// satisfy `is_control()` and are therefore **stripped** rather than collapsed to `' '` (unlike
-/// `niridesk_sys::text_sanitize::sanitize_single_line`). Invisible/Bidi format controls (`U+061C`,
-/// `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`) are stripped as
-/// well, and any trailing space immediately preceding `'…'` is trimmed on truncation.
-pub(in crate::domains::notifications_keybinds::keybinds_matrix) fn sanitize_keybind_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-
-    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    // Start true so leading whitespace is suppressed without a separate trim_start pass.
-    let mut prev_space = true;
-
-    for c in raw.chars() {
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
-            if !prev_space {
-                cleaned.push(' ');
-                prev_space = true;
-            }
-            continue;
-        }
-        if is_bidi_or_invisible_format(c) || c.is_control() {
-            continue;
-        }
-        cleaned.push(c);
-        prev_space = false;
-    }
-
-    while cleaned.ends_with(' ') {
-        cleaned.pop();
-    }
-
-    if cleaned.chars().count() <= max_chars {
-        return cleaned;
-    }
-
-    let keep = max_chars.saturating_sub(1);
-    let mut truncated: String = cleaned.chars().take(keep).collect();
-    while truncated.ends_with(' ') {
-        truncated.pop();
-    }
-    truncated.push('…');
-    truncated
-}
+/// single-line or wrapped GTK status labels and toasts via the canonical Studio sanitizer
+/// (checking `is_whitespace()` before `is_control()` so VT/FF/NEL collapse to `' '`).
+pub(in crate::domains::notifications_keybinds::keybinds_matrix) use crate::domains::sanitize::sanitize_single_line as sanitize_keybind_display_text;
 
 /// Format post-save parse/reload warnings with sanitized backend details, or `None` if neither
 /// warning was reported. Empty or invisible-only detail strings omit their dangling label segment

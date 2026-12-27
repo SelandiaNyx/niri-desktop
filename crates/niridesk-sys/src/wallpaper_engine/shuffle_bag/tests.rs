@@ -366,3 +366,230 @@ fn scheduler_uses_shuffle_deck_for_full_cycle_anti_repeat() {
         assert_eq!(seen.len(), items.len());
     }
 }
+
+// Canonical Unicode test sets matching `niridesk_sys::text_sanitize`.
+const ALL_17_BIDI: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+    '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+    '\u{2068}', '\u{2069}', '\u{FEFF}',
+];
+
+const ALL_18_NON_ASCII_WS: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+    '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+];
+
+fn all_65_controls() -> Vec<char> {
+    ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+        .collect()
+}
+
+#[test]
+fn unicode_ws_filtered_and_bidi_controls_flagged_in_candidates() {
+    let controls = all_65_controls();
+    assert_eq!(controls.len(), 65);
+    assert_eq!(ALL_17_BIDI.len(), 17);
+    assert_eq!(ALL_18_NON_ASCII_WS.len(), 18);
+
+    // All 18 non-control non-ASCII Unicode whitespace chars are trimmed to empty and dropped.
+    let ws_only: Vec<String> = ALL_18_NON_ASCII_WS.iter().map(|c| c.to_string()).collect();
+    let mut deck = ShuffleDeck::new(11);
+    assert_eq!(deck.sync_and_draw(&ws_only, None), None);
+    assert_eq!(pick_next_anti_repeat(&ws_only, None, &ws_only, 11), None);
+
+    // Control whitespace chars (`\t`, `\n`, VT, FF, `\r`, NEL) are also dropped by `trim()`.
+    let ctrl_ws: Vec<String> = ['\t', '\n', '\u{000B}', '\u{000C}', '\r', '\u{0085}']
+        .into_iter()
+        .map(|c| c.to_string())
+        .collect();
+    assert_eq!(deck.sync_and_draw(&ctrl_ws, None), None);
+    assert_eq!(pick_next_anti_repeat(&ctrl_ws, None, &[], 11), None);
+
+    // NOTE: `dedup_candidates` only checks `!raw.trim().is_empty()`, so all 17 Bidi/invisible
+    // format chars and all 59 non-whitespace C0/DEL/C1 controls pass through as non-empty keys.
+    for ch in ALL_17_BIDI {
+        let solo = vec![ch.to_string()];
+        assert_eq!(deck.sync_and_draw(&solo, None).as_deref(), Some(solo[0].as_str()));
+        assert_eq!(
+            ShuffleDeck::with_last_drawn(1, Some(ch.to_string())).last_drawn(),
+            Some(solo[0].as_str())
+        );
+    }
+    for ch in controls {
+        let solo = vec![ch.to_string()];
+        let expected = if ch.is_whitespace() { None } else { Some(solo[0].as_str()) };
+        assert_eq!(deck.sync_and_draw(&solo, None).as_deref(), expected, "ctrl {ch:?}");
+        assert_eq!(
+            pick_next_anti_repeat(&solo, None, &[], 1).as_deref(),
+            expected,
+            "stateless ctrl {ch:?}"
+        );
+    }
+
+    // Embedded Bidi/controls/WS do not panic deck accounting or multi-output pinning.
+    let mixed = vec![
+        "/wp/\u{202E}rtl.png".to_string(),
+        "/wp/\x07bel.png".to_string(),
+        "/wp/\u{3000}cjk.png".to_string(),
+    ];
+    let mut mixed_deck = ShuffleDeck::new(0x51);
+    let seen: HashSet<String> = (0..3)
+        .map(|_| mixed_deck.sync_and_draw(&mixed, None).unwrap())
+        .collect();
+    assert_eq!(seen.len(), 3);
+}
+
+#[test]
+fn zero_seed_matches_fallback_and_max_seed_and_lifecycle_boundaries() {
+    let pool = mk_keys(5);
+    // Seed 0 maps to `FALLBACK_SEED` (0x9e37_79b9_7f4a_7c15) identically in stateful & stateless APIs.
+    const FALLBACK: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut d_zero = ShuffleDeck::new(0);
+    let mut d_fb = ShuffleDeck::new(FALLBACK);
+    for _ in 0..10 {
+        assert_eq!(d_zero.sync_and_draw(&pool, None), d_fb.sync_and_draw(&pool, None));
+    }
+    assert_eq!(
+        pick_next_anti_repeat(&pool, Some(&pool[0]), &[], 0),
+        pick_next_anti_repeat(&pool, Some(&pool[0]), &[], FALLBACK)
+    );
+
+    // `u64::MAX` seed and `from_system_time()` / `Default` operate cleanly.
+    let mut d_max = ShuffleDeck::new(u64::MAX);
+    assert!(d_max.sync_and_draw(&pool, None).is_some());
+    let mut d_default = ShuffleDeck::default();
+    assert!(d_default.sync_and_draw(&pool, None).is_some());
+
+    // `with_last_drawn` avoids the given key on the very first draw; blank strings are ignored.
+    let blank_init = ShuffleDeck::with_last_drawn(9, Some(" \u{2003}\t ".to_string()));
+    assert_eq!(blank_init.last_drawn(), None);
+    let two = mk_keys(2);
+    let mut seeded = ShuffleDeck::with_last_drawn(9, Some(two[0].clone()));
+    assert_eq!(seeded.last_drawn(), Some(two[0].as_str()));
+    assert_eq!(seeded.sync_and_draw(&two, None).as_deref(), Some(two[1].as_str()));
+
+    // `reset_cycle` clears remaining count while preserving `last_drawn` anti-repeat guard.
+    seeded.reset_cycle();
+    assert_eq!(seeded.remaining_count(), 0);
+    assert_eq!(seeded.last_drawn(), Some(two[1].as_str()));
+    assert_eq!(seeded.sync_and_draw(&two, None).as_deref(), Some(two[0].as_str()));
+
+    // Mid-cycle rollover when the sole remaining card equals caller's `avoid_immediate`.
+    let mut edge = ShuffleDeck::new(3);
+    let first = edge.sync_and_draw(&two, None).unwrap();
+    let other = if first == two[0] { &two[1] } else { &two[0] };
+    assert_eq!(edge.remaining_count(), 1);
+    let next = edge.sync_and_draw(&two, Some(other)).unwrap();
+    assert_eq!(next, first, "must refill instead of emitting blocked sole remaining key");
+}
+
+#[test]
+fn draw_distinct_batch_and_stateless_picker_edges() {
+    let pool = mk_keys(3);
+    let mut deck = ShuffleDeck::new(77);
+    assert!(deck.draw_distinct_batch(&pool, 0, None).is_empty());
+    assert!(deck.draw_distinct_batch(&[], 4, None).is_empty());
+
+    // 1-item pool with count > 1 emits repeated sole item.
+    let solo = mk_keys(1);
+    assert_eq!(deck.draw_distinct_batch(&solo, 3, None), vec![solo[0].clone(); 3]);
+
+    // `avoid_first` is honored on element 0 when pool has >= 2 items.
+    let batch = deck.draw_distinct_batch(&pool, 3, Some(&pool[0]));
+    assert_eq!(batch.len(), 3);
+    assert_ne!(batch[0], pool[0]);
+    assert_eq!(batch.iter().collect::<HashSet<_>>().len(), 3);
+
+    // Unknown/stale history entries must not shrink the anti-repeat window.
+    let stale_history = vec![
+        "/wp/removed-1.png".to_string(),
+        "/wp/removed-2.png".to_string(),
+        pool[0].clone(),
+        pool[1].clone(),
+    ];
+    let picked = pick_next_anti_repeat(&pool, Some(&pool[1]), &stale_history, 123);
+    assert_eq!(picked.as_deref(), Some(pool[2].as_str()));
+
+    // Whitespace-only `current` is ignored; unknown `current` is ignored.
+    assert!(pick_next_anti_repeat(&pool, Some("\u{00A0}\t"), &[], 123).is_some());
+    assert!(pick_next_anti_repeat(&pool, Some("/wp/unknown.png"), &[], 123).is_some());
+
+    // NOTE: `pick_next_anti_repeat` trims `current` but `dedup_candidates` preserves raw untrimmed
+    // keys, so an untrimmed candidate `" /wp/a.png "` will not match `cur = "/wp/a.png"` and can
+    // repeat immediately even when another valid candidate exists.
+    let padded_pool = vec![" /wp/a.png ".to_string(), "/wp/b.png".to_string()];
+    let mut saw_untrimmed_repeat = false;
+    for seed in 1..64_u64 {
+        if pick_next_anti_repeat(&padded_pool, Some(" /wp/a.png "), &[], seed).as_deref()
+            == Some(" /wp/a.png ")
+        {
+            saw_untrimmed_repeat = true;
+            break;
+        }
+    }
+    assert!(saw_untrimmed_repeat, "documents trim mismatch in pick_next_anti_repeat");
+}
+
+#[test]
+fn multi_output_helpers_edge_cases_and_mode_mapping() {
+    let img = mk_item(0, WallpaperKind::Image);
+    let vid = mk_item(1, WallpaperKind::Video);
+    let scene = mk_item(2, WallpaperKind::Scene);
+    let web = mk_item(3, WallpaperKind::Web);
+    assert_eq!(selection_entry_for_item(&img).mode, "preview");
+    assert_eq!(selection_entry_for_item(&vid).mode, "live");
+    assert_eq!(selection_entry_for_item(&scene).mode, "live");
+    assert_eq!(selection_entry_for_item(&web).mode, "live");
+    assert_eq!(
+        selection_entry_for_item(&vid).fallback,
+        vid.effective_preview_image()
+            .map(|p| p.to_string_lossy().into_owned())
+    );
+
+    // Syncing ignores whitespace-only pinned paths, empty outputs, and unknown connectors.
+    let mut state = WallpaperStateFile::default();
+    state.set_output_wallpaper(
+        "DP-1",
+        Some(WallpaperSelectionEntry {
+            path: " \u{3000}\t ".into(),
+            mode: "preview".into(),
+            fallback: None,
+        }),
+    );
+    assert_eq!(sync_active_wallpaper_to_all_outputs(&mut state, &[]), 0);
+    assert_eq!(
+        sync_active_wallpaper_to_all_outputs(&mut state, &["DP-1".into(), "UNKNOWN-9".into()]),
+        0
+    );
+
+    // Duplicate/blank canonical keys and blank outputs are filtered safely.
+    let mut blank_item = mk_item(9, WallpaperKind::Image);
+    blank_item.canonical_key = "\u{2003}\t".into();
+    let outputs = vec!["\u{00A0}".into(), "DP-1".into(), "DP-1".into()];
+    assert!(assign_distinct_shuffle_per_output(&mut state, &outputs, &[blank_item.clone()], 1).is_empty());
+    assert!(assign_distinct_shuffle_per_output(&mut state, &[" \n".into()], std::slice::from_ref(&img), 1).is_empty());
+
+    // Duplicate items preserve the first-seen entry's metadata (mode/fallback).
+    let mut dup_vid = vid.clone();
+    dup_vid.canonical_key = img.canonical_key.clone();
+    state.set_output_fit_mode("DP-1", Some(WallpaperFitMode::Cover));
+    let assigned = assign_distinct_shuffle_per_output(
+        &mut state,
+        &["DP-1".into()],
+        &[img.clone(), dup_vid, blank_item],
+        42,
+    );
+    assert_eq!(assigned.len(), 1);
+    assert_eq!(assigned[0].1, img.canonical_key);
+    assert_eq!(
+        state.output_override("DP-1").and_then(|o| o.selection.as_ref()).map(|s| s.mode.as_str()),
+        Some("preview")
+    );
+    assert_eq!(
+        state.output_override("DP-1").and_then(|o| o.parsed_fit_mode()),
+        Some(WallpaperFitMode::Cover)
+    );
+}

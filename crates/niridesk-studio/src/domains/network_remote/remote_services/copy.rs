@@ -244,6 +244,7 @@ pub(super) fn ssh_subtitle(
 
 /// Format the descriptive subtitle for the Tailscale row.
 pub(super) fn tailscale_subtitle(rep: &RemoteSecurityReport, locale: UiLocale) -> String {
+    let tunnel_active = rep.tailscale_installed && rep.tailscale_active;
     match locale {
         UiLocale::ZhCn => format!(
             "客户端：{} · 隧道状态：{}",
@@ -252,7 +253,7 @@ pub(super) fn tailscale_subtitle(rep: &RemoteSecurityReport, locale: UiLocale) -
             } else {
                 "未安装"
             },
-            if rep.tailscale_active {
+            if tunnel_active {
                 "已在线"
             } else {
                 "未连接"
@@ -265,7 +266,7 @@ pub(super) fn tailscale_subtitle(rep: &RemoteSecurityReport, locale: UiLocale) -
             } else {
                 "Not Installed"
             },
-            if rep.tailscale_active {
+            if tunnel_active {
                 "Online"
             } else {
                 "Standby"

@@ -107,18 +107,19 @@ fn session_kind_and_is_niri_and_session_env_cover_all_variants() {
         ]
     );
 
-    // NOTE: `is_niri()` compares binary basename case-sensitively (`"niri-session" | "niri"`),
-    // while `id`, `name`, and `desktop_names` use `eq_ignore_ascii_case`.
-    let upper_bin = DesktopSession {
-        id: "other".to_string(),
-        name: "Other".to_string(),
-        exec_raw: "/usr/bin/NIRI".to_string(),
-        command: vec!["/usr/bin/NIRI".to_string()],
-        desktop_names: Vec::new(),
-        kind: SessionKind::Wayland,
-        source_path: None,
-    };
-    assert!(!upper_bin.is_niri());
+    // `is_niri()` compares binary basename ASCII case-insensitively like `id`/`name`/`desktop_names`.
+    for exe in ["/usr/bin/NIRI", "/usr/bin/Niri-Session"] {
+        let upper_bin = DesktopSession {
+            id: "other".to_string(),
+            name: "Other".to_string(),
+            exec_raw: exe.to_string(),
+            command: vec![exe.to_string()],
+            desktop_names: Vec::new(),
+            kind: SessionKind::Wayland,
+            source_path: None,
+        };
+        assert!(upper_bin.is_niri(), "expected is_niri() for {exe}");
+    }
 
     let non_niri = DesktopSession {
         id: "sway".to_string(),

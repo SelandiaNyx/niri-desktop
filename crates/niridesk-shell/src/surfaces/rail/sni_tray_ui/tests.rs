@@ -196,17 +196,22 @@ fn standalone_tray_menu_placement_fallback_anchors_and_extreme_bounds() {
     assert_eq!(min_mon.margin_left, 6);
     assert_eq!(min_mon.margin_top, 8);
 
-    // NOTE: `placement.rs` computes `ax - mw / 2` and `ay - 18` without `saturating_sub`, so
-    // passing `ax = i32::MIN` or `ay = i32::MIN` overflows in debug builds.
-    let near_min_left = compute_standalone_tray_menu_placement(
-        DockEdge::Left,
-        1920,
-        1080,
-        200,
-        200,
-        Some((0, i32::MIN + 18)),
-    );
-    assert_eq!(near_min_left.margin_top, 8);
+    // Saturating bounds math prevents overflow at `i32::MIN` / `i32::MAX` across all 4 edges.
+    for edge in [DockEdge::Top, DockEdge::Bottom, DockEdge::Left, DockEdge::Right] {
+        for (mon_w, mon_h, menu_w, menu_h, anchor) in [
+            (1920, 1080, 200, 200, Some((i32::MIN, i32::MIN))),
+            (i32::MAX, i32::MAX, i32::MAX, i32::MAX, Some((i32::MIN, i32::MIN))),
+            (i32::MAX, i32::MAX, i32::MAX, i32::MAX, Some((i32::MAX, i32::MAX))),
+            (i32::MIN, i32::MIN, i32::MIN, i32::MIN, None),
+        ] {
+            let p = compute_standalone_tray_menu_placement(edge, mon_w, mon_h, menu_w, menu_h, anchor);
+            assert!(p.margin_top >= 0 && p.margin_bottom >= 0 && p.margin_left >= 0 && p.margin_right >= 0);
+        }
+    }
+    let min_left = compute_standalone_tray_menu_placement(DockEdge::Left, 1920, 1080, 200, 200, Some((0, i32::MIN)));
+    assert_eq!(min_left.margin_top, 8);
+    let min_top = compute_standalone_tray_menu_placement(DockEdge::Top, 1920, 1080, 200, 200, Some((i32::MIN, 0)));
+    assert_eq!(min_top.margin_left, 8);
 }
 
 #[test]

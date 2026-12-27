@@ -23,6 +23,36 @@ const DOMAIN_SLICES: [DomainSlice; 4] = [
     ("system_keycaps", SYSTEM_KEYCAP_PROPER_NOUNS),
 ];
 
+const ALL_17_BIDI: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+    '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+    '\u{2068}', '\u{2069}', '\u{FEFF}',
+];
+
+/// Canonical 18 non-control, non-ASCII Unicode whitespace codepoints (U+0085 is excluded because
+/// it belongs to the C1 control block `0x80..=0x9F`).
+const NON_CONTROL_NON_ASCII_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+    '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+];
+
+fn all_65_c0_del_c1() -> Vec<char> {
+    let mut out = Vec::with_capacity(65);
+    for cp in 0x00_u32..=0x1F {
+        if let Some(ch) = char::from_u32(cp) {
+            out.push(ch);
+        }
+    }
+    out.push('\u{007F}');
+    for cp in 0x80_u32..=0x9F {
+        if let Some(ch) = char::from_u32(cp) {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 const fn all_non_empty_ascii(table: &[&str]) -> bool {
     let mut i = 0;
     while i < table.len() {
@@ -364,4 +394,169 @@ fn common_prose_words_rejected_while_keycap_chords_pass() {
         assert_eq!(validate_single_language_copy(UiLocale::ZhCn, &chord), Ok(()));
     }
     assert!(validate_single_language_copy(UiLocale::ZhCn, "Mod+Settings").is_err());
+}
+
+#[test]
+fn unicode_bidi_controls_and_whitespace_robustness_and_meta_bypass_notes() {
+    assert_eq!(ALL_17_BIDI.len(), 17);
+    assert_eq!(NON_CONTROL_NON_ASCII_WS_18.len(), 18);
+    assert_eq!(all_65_c0_del_c1().len(), 65);
+    assert!(
+        NON_CONTROL_NON_ASCII_WS_18
+            .iter()
+            .all(|c| !c.is_ascii() && !c.is_control() && c.is_whitespace())
+    );
+    assert!(all_65_c0_del_c1().into_iter().all(char::is_control));
+
+    // Allowlist and forbidden tables stay free of Bidi, C0/DEL/C1 controls, and non-ASCII WS.
+    let controls = all_65_c0_del_c1();
+    for &entry in ALLOWED_ZH_LATIN_PROPER_NOUNS
+        .iter()
+        .chain(FORBIDDEN_META_CJK.iter())
+        .chain(FORBIDDEN_META_ASCII_LOWER.iter())
+    {
+        for ch in ALL_17_BIDI
+            .iter()
+            .chain(NON_CONTROL_NON_ASCII_WS_18.iter())
+            .chain(controls.iter())
+        {
+            assert!(!entry.contains(*ch), "table entry {entry:?} contains {ch:?}");
+        }
+    }
+
+    // Standalone/surrounding Bidi, C0/DEL/C1, and Unicode WS never panic and preserve separation.
+    for ch in ALL_17_BIDI
+        .iter()
+        .copied()
+        .chain(controls.iter().copied())
+        .chain(NON_CONTROL_NON_ASCII_WS_18.iter().copied())
+    {
+        let ws_only = ch.to_string();
+        assert_eq!(validate_single_language_copy(UiLocale::ZhCn, &ws_only), Ok(()));
+        // NOTE: `locale::is_cjk_char` classifies `0x3000..=0x303F` (which includes U+3000
+        // IDEOGRAPHIC SPACE) as CJK, so `EnUs` rejects standalone U+3000 as `CjkInEnglishCopy`.
+        if ch == '\u{3000}' {
+            assert_eq!(
+                validate_single_language_copy(UiLocale::EnUs, &ws_only),
+                Err(CopyViolation::CjkInEnglishCopy { text: ws_only })
+            );
+        } else {
+            assert_eq!(validate_single_language_copy(UiLocale::EnUs, &ws_only), Ok(()));
+        }
+
+        let zh_valid = format!("已启用 {ch}Wi-Fi{ch} 功能");
+        assert_eq!(validate_single_language_copy(UiLocale::ZhCn, &zh_valid), Ok(()));
+
+        let zh_bad = format!("已启用 {ch}Settings{ch} 功能");
+        assert!(matches!(
+            validate_single_language_copy(UiLocale::ZhCn, &zh_bad),
+            Err(CopyViolation::DisallowedEnglishInChinese { ref token, .. })
+                if token == "Settings"
+        ));
+
+        let zh_split = format!("已启用 Wi{ch}Fi 功能");
+        assert!(matches!(
+            validate_single_language_copy(UiLocale::ZhCn, &zh_split),
+            Err(CopyViolation::DisallowedEnglishInChinese { .. })
+        ));
+
+        let en_cjk = format!("Enabled {ch}中文{ch} mode");
+        assert!(matches!(
+            validate_single_language_copy(UiLocale::EnUs, &en_cjk),
+            Err(CopyViolation::CjkInEnglishCopy { .. })
+        ));
+    }
+
+    // NOTE: `validator::validate_single_language_copy` checks `FORBIDDEN_META_CJK` and
+    // `FORBIDDEN_META_ASCII_LOWER` via raw substring `.contains(phrase)` without stripping
+    // zero-width/Bidi/control characters, so inserting U+200B inside a forbidden phrase bypasses
+    // `ForbiddenMetaPhrase` detection in both locales.
+    assert_eq!(
+        validate_single_language_copy(UiLocale::ZhCn, "当前界面取\u{200B}代说明"),
+        Ok(())
+    );
+    assert_eq!(
+        validate_single_language_copy(UiLocale::EnUs, "Status ext-\u{200B}session-lock notice"),
+        Ok(())
+    );
+}
+
+#[test]
+fn single_language_purity_boundaries_and_case_insensitive_uniqueness() {
+    // NOTE: `ALLOWED_ZH_LATIN_PROPER_NOUNS` currently contains 7 case-insensitive duplicates
+    // even though `matches_allowed_proper_noun` uses `eq_ignore_ascii_case`. Pin the exact set
+    // so no new case-folded collisions slip in.
+    let mut seen_lower = HashSet::with_capacity(ALLOWED_ZH_LATIN_PROPER_NOUNS.len());
+    let mut ci_dups = Vec::new();
+    for &entry in ALLOWED_ZH_LATIN_PROPER_NOUNS {
+        let low = entry.to_ascii_lowercase();
+        if !seen_lower.insert(low) {
+            ci_dups.push(entry);
+        }
+    }
+    assert_eq!(
+        ci_dups,
+        vec!["mangohud", "xe", "ffmpeg", "niridesk", "FONT", "X-ray", "fps"]
+    );
+
+    // Pure empty/punctuation strings pass both locales.
+    for empty_or_punct in ["", "   ", "· | () [] {} :;,.!?"] {
+        assert_eq!(validate_single_language_copy(UiLocale::ZhCn, empty_or_punct), Ok(()));
+        assert_eq!(validate_single_language_copy(UiLocale::EnUs, empty_or_punct), Ok(()));
+    }
+
+    // Mixed-case forbidden ASCII meta phrase is rejected in both locales.
+    assert!(matches!(
+        validate_single_language_copy(UiLocale::EnUs, "Using ExT-sEsSiOn-LoCk backend"),
+        Err(CopyViolation::ForbiddenMetaPhrase { phrase: "ext-session-lock", .. })
+    ));
+    assert!(matches!(
+        validate_single_language_copy(UiLocale::ZhCn, "使用 ExT-sEsSiOn-LoCk 后端"),
+        Err(CopyViolation::ForbiddenMetaPhrase { phrase: "ext-session-lock", .. })
+    ));
+
+    // Bilingual concatenation detection on both `·` and `|` separators, without false positives
+    // on allowlisted nouns or keychords.
+    for sep in ['·', '|'] {
+        assert!(matches!(
+            validate_single_language_copy(UiLocale::ZhCn, &format!("系统设置 {sep} Open settings")),
+            Err(CopyViolation::BilingualConcatenation { .. })
+        ));
+        assert_eq!(
+            validate_single_language_copy(UiLocale::ZhCn, &format!("桌面组件 {sep} Wi-Fi")),
+            Ok(())
+        );
+        assert_eq!(
+            validate_single_language_copy(UiLocale::ZhCn, &format!("快捷键 {sep} Mod+Left")),
+            Ok(())
+        );
+    }
+
+    // Validator-trimmed surrounding punctuation around allowlisted entries passes cleanly.
+    for wrapped in ["(Wi-Fi)", "[PipeWire]", "{Alacritty}", "\"MangoHud\"", "'VRR'", "OKLab,"] {
+        assert_eq!(validate_single_language_copy(UiLocale::ZhCn, wrapped), Ok(()));
+    }
+
+    // Function keys, units, hex colors, handles, paths, sysctl/filenames, and IANA timezones.
+    for ok_tok in [
+        "F1", "F12", "F24", "v1.0", "V2.3.4", "3840x2160", "1.25x", "160Hz", "65°C", "512MiB",
+        "1080p", "#39c5bb", "#39c5bbff", "@archuser", "/etc/fstab", "~/.config/niri",
+        "vm.swappiness", "config.kdl", "libpam.so.0", "UTC", "UTC+8", "GMT-5:30",
+        "Asia/Shanghai", "Mod+Wheel", "Ctrl+Shift+Page_Up", "XF86+AudioPlay",
+    ] {
+        assert_eq!(
+            validate_single_language_copy(UiLocale::ZhCn, ok_tok),
+            Ok(()),
+            "expected ZhCn ok for {ok_tok:?}"
+        );
+    }
+    for bad_tok in ["F0", "F25", "Fn", "#1234a", "#39c5bg", "foo.bar", "Mars/Olympus", "Mod+hello"] {
+        assert!(
+            matches!(
+                validate_single_language_copy(UiLocale::ZhCn, bad_tok),
+                Err(CopyViolation::DisallowedEnglishInChinese { .. })
+            ),
+            "expected ZhCn rejection for {bad_tok:?}"
+        );
+    }
 }

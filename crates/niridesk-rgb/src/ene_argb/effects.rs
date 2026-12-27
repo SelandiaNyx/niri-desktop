@@ -4,7 +4,7 @@
 //!   (`0x36`), commit (`0x3F 0x55`), and chunked direct-streaming (`0x40`) packets, plus
 //!   brightness-scaled mode sequences and side-effect-free dry-run plans.
 //! - **Does NOT own**: Wire constants/types (`protocol`) or HID transport I/O (`controller`).
-//! - **Safety boundaries**: Pure safe Rust with strict range checks (`brightness <= 100`,
+//! - **Safety boundaries**: Pure safe Rust with strict range checks (`channel <= 7`, `brightness <= 100`,
 //!   `start_led + led_count <= 16` for `0x36`, `1..=512` LEDs for `0x40`); never opens devices.
 
 use std::path::PathBuf;
@@ -124,6 +124,14 @@ pub fn build_set_mode_packets(
     led_count: u8,
     commit: bool,
 ) -> Result<(RgbColor, Vec<EnePacket>), RgbError> {
+    if channel > 7 {
+        return Err(RgbError::OutOfRange {
+            name: "channel",
+            value: u64::from(channel),
+            min: 0,
+            max: 7,
+        });
+    }
     if brightness > 100 {
         return Err(RgbError::OutOfRange {
             name: "brightness",
