@@ -10,8 +10,9 @@ use niridesk_sys::{
 use super::helpers::{
     MigrationFilter, count_flagged_by_status, filter_flagged_items, format_candidate_repo_chip,
     format_filter_pill_label, format_migrate_confirm_copy, format_migration_header_badge,
-    format_package_version_meta, format_replacement_reason, format_scan_toast,
-    format_severity_pill, sanitize_migration_display_text,
+    format_no_replacement_copy, format_package_version_meta, format_replacement_reason,
+    format_scan_toast, format_severity_pill, sanitize_migration_display_text,
+    format_candidate_version_line,
 };
 
 fn sample_item(name: &str, status: ForeignPackageHealthStatus) -> FlaggedPackageAuditItem {
@@ -131,6 +132,9 @@ fn deprecated_migration_copy_passes_strict_single_language_validation() {
             let (txt, _) = format_severity_pill(&st, loc);
             validate_single_language_copy(loc, txt)
                 .unwrap_or_else(|e| panic!("severity {txt:?} ({loc}) -> {e}"));
+            let (nr_t, nr_h) = format_no_replacement_copy(&st, loc);
+            validate_single_language_copy(loc, nr_t).unwrap();
+            validate_single_language_copy(loc, nr_h).unwrap();
         }
 
         let (aur_chip, _, is_uc) = format_candidate_repo_chip(&aur_cand, loc);
@@ -549,6 +553,7 @@ fn formatters_bound_oversized_inputs_and_preserve_empty_and_locale_isolation() {
         MAX_REPO_NAME_CHARS,
     };
 
+    assert_eq!(format_candidate_version_line(" 2.42.0-1\u{202E}\x07 "), "2.42.0-1");
     assert_eq!(format_package_version_meta("", None), "");
     assert_eq!(format_package_version_meta("", Some("")), "");
     assert_eq!(

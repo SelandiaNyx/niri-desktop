@@ -35,6 +35,40 @@ pub(super) fn format_package_version_meta(installed: &str, aur: Option<&str>) ->
     }
 }
 
+/// Sanitize a replacement candidate's version string for display beneath its name/selector.
+pub(super) fn format_candidate_version_line(version: &str) -> String {
+    sanitize_migration_display_text(version, MAX_PKG_VERSION_CHARS)
+}
+
+/// Return locale-pure empty-replacement copy tailored to whether a package is merely `OutOfDate`.
+pub(super) fn format_no_replacement_copy(
+    status: &ForeignPackageHealthStatus,
+    loc: UiLocale,
+) -> (&'static str, &'static str) {
+    match status {
+        ForeignPackageHealthStatus::OutOfDate { .. } => (
+            tr(
+                loc,
+                "当前已是较新版本，暂无更优替代",
+                "No newer replacement available",
+            ),
+            tr(
+                loc,
+                "维护者更新后通过系统更新即可升级，无需迁移",
+                "Upgrade normally once the maintainer updates; no migration needed",
+            ),
+        ),
+        _ => (
+            tr(loc, "暂无自动推荐替代包", "No automatic replacement found"),
+            tr(
+                loc,
+                "可保留现状或安全卸载此孤立外部包",
+                "Keep as-is or safely remove if unused",
+            ),
+        ),
+    }
+}
+
 /// Format a replacement candidate's sanitized maintainer and match reason line.
 pub(super) fn format_replacement_reason(
     cand: &PackageReplacementCandidate,

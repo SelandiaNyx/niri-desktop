@@ -153,7 +153,7 @@ fn rpmvercmp(a: &str, b: &str) -> Ordering {
 }
 
 /// Pure-Rust exact `libalpm` package version comparator (`alpm_pkg_vercmp`).
-pub(super) fn alpm_pkg_vercmp(a: &str, b: &str) -> Ordering {
+pub(crate) fn alpm_pkg_vercmp(a: &str, b: &str) -> Ordering {
     if a == b {
         return Ordering::Equal;
     }

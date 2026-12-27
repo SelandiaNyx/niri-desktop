@@ -18,8 +18,9 @@ use super::super::shared::{
 };
 use super::helpers::{
     MAX_ERROR_TOAST_CHARS, MAX_PKG_DESC_CHARS, MAX_PKG_NAME_CHARS, format_candidate_repo_chip,
-    format_migrate_confirm_copy, format_package_version_meta, format_replacement_reason,
-    format_severity_pill, sanitize_migration_display_text,
+    format_candidate_version_line, format_migrate_confirm_copy, format_no_replacement_copy,
+    format_package_version_meta, format_replacement_reason, format_severity_pill,
+    sanitize_migration_display_text,
 };
 use crate::domains::{
     DomainCoordinator, confirm_destructive, configure_ellipsize, make_pill_button, safe_icon,
@@ -114,19 +115,12 @@ pub(super) fn build_migration_row(
     let selected_idx = Rc::new(Cell::new(0_usize));
 
     if item.replacements.is_empty() {
-        let no_rep = gtk4::Label::new(Some(tr(
-            loc,
-            "暂无自动推荐替代包",
-            "No automatic replacement found",
-        )));
+        let (no_rep_txt, hint_txt) = format_no_replacement_copy(&item.status, loc);
+        let no_rep = gtk4::Label::new(Some(no_rep_txt));
         no_rep.add_css_class("nd-caption");
         no_rep.set_halign(gtk4::Align::Start);
 
-        let hint = gtk4::Label::new(Some(tr(
-            loc,
-            "可保留现状或安全卸载此孤立外部包",
-            "Keep as-is or safely remove if unused",
-        )));
+        let hint = gtk4::Label::new(Some(hint_txt));
         hint.add_css_class("nd-caption");
         hint.set_halign(gtk4::Align::Start);
         hint.set_wrap(true);
@@ -141,6 +135,13 @@ pub(super) fn build_migration_row(
         repo_chip.add_css_class("nd-badge");
         repo_chip.set_valign(gtk4::Align::Center);
 
+        let cand_ver_lbl = gtk4::Label::new(None);
+        cand_ver_lbl.add_css_class("nd-caption");
+        cand_ver_lbl.add_css_class("nd-tabular");
+        cand_ver_lbl.add_css_class("nd-user-content");
+        cand_ver_lbl.set_halign(gtk4::Align::Start);
+        configure_ellipsize(&cand_ver_lbl, 34);
+
         let reason_lbl = gtk4::Label::new(None);
         reason_lbl.add_css_class("nd-caption");
         reason_lbl.add_css_class("nd-user-content");
@@ -150,6 +151,7 @@ pub(super) fn build_migration_row(
         let update_cand_display = {
             let cands = item.replacements.clone();
             let chip_w = repo_chip.clone();
+            let ver_w = cand_ver_lbl.clone();
             let reas_w = reason_lbl.clone();
             move |idx: usize| {
                 let Some(cand) = cands.get(idx) else {
@@ -164,6 +166,10 @@ pub(super) fn build_migration_row(
                     chip_w.add_css_class("nd-user-content");
                 }
                 chip_w.set_text(&chip_txt);
+
+                let ver_txt = format_candidate_version_line(&cand.version);
+                ver_w.set_text(&ver_txt);
+                ver_w.set_visible(!ver_txt.is_empty());
 
                 let full_reason = format_replacement_reason(cand, loc);
                 reas_w.set_text(&full_reason);
@@ -208,6 +214,7 @@ pub(super) fn build_migration_row(
 
         right_top.append(&repo_chip);
         right.append(&right_top);
+        right.append(&cand_ver_lbl);
         right.append(&reason_lbl);
         update_cand_display(0);
     }

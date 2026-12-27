@@ -87,6 +87,7 @@ mod sysadmin_tools;
 mod tests;
 
 use super::omniray_eval::OmniEvalResult;
+pub(crate) use sysadmin_tools::alpm_pkg_vercmp;
 
 pub(super) const MAX_DEV_INPUT_BYTES: usize = 4096;
 

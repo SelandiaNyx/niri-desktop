@@ -176,6 +176,7 @@ mod tests_v42;
 mod tests_v43;
 
 pub(super) use addr_phonetic_tools::{eval_b58c, eval_bech32, eval_nato};
+pub(crate) use arch_vercmp::alpm_pkg_vercmp;
 pub(super) use arch_vercmp::eval_arch_vercmp;
 pub(super) use binary_proto_tools::{eval_crc16, eval_endian, eval_uuid7, eval_uuid7_new};
 pub(super) use checkdigit_tools::{eval_damm, eval_ean, eval_isbn};

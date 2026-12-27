@@ -19,8 +19,9 @@ use super::deprecated_rank::{
     AurRpcPackageInfo, DeprecatedPackagesAuditReport, FlaggedPackageAuditItem,
     ForeignPackageHealthStatus, aur_package_web_url, classify_foreign_package,
     normalize_package_stem, parse_aur_rpc_v5_results, parse_pacman_qm_output,
-    rank_replacement_candidates, url_encode_path_segment,
+    url_encode_path_segment,
 };
+use super::deprecated_scoring::{FlaggedPackageContext, rank_replacement_candidates_with_context};
 use super::helper_detect::resolve_terminal_exec_argv;
 use super::{
     AUR_CURL_MAX_TIME_SECS, AUR_INFO_BATCH_SIZE, AUR_RPC_V5_BASE, AUR_SUBPROCESS_GUARD_TIMEOUT,
@@ -335,27 +336,25 @@ pub async fn audit_foreign_packages_and_replacements() -> DeprecatedPackagesAudi
     for (idx, item) in flagged.iter().take(audit_limit).enumerate() {
         let permit_sem = Arc::clone(&sem);
         let installed_ref = Arc::clone(&installed_arc);
-        let pkg_name = item.name.clone();
+        let (pkg_name, status, inst_ver, aur_ver, votes) = (
+            item.name.clone(), item.status.clone(), item.installed_version.clone(),
+            item.aur_version.clone(), item.num_votes,
+        );
         set.spawn(async move {
             let _permit = permit_sem.acquire_owned().await;
             let stem = normalize_package_stem(&pkg_name);
             let search_url = format!("{AUR_RPC_V5_BASE}/search/{}", url_encode_path_segment(&stem));
-            let (official_hits, aur_hits) = tokio::join!(
-                search_official_repo_for_stem(&stem),
-                async {
-                    match run_aur_curl_get(&search_url).await {
-                        Ok(body) => parse_aur_rpc_v5_results(&body).unwrap_or_default(),
-                        Err(_) => Vec::new(),
-                    }
+            let (official_hits, aur_hits) = tokio::join!(search_official_repo_for_stem(&stem), async {
+                match run_aur_curl_get(&search_url).await {
+                    Ok(body) => parse_aur_rpc_v5_results(&body).unwrap_or_default(),
+                    Err(_) => Vec::new(),
                 }
-            );
-            let replacements = rank_replacement_candidates(
-                &pkg_name,
-                &stem,
-                &official_hits,
-                &aur_hits,
-                &installed_ref,
-            );
+            });
+            let ctx = FlaggedPackageContext {
+                name: &pkg_name, stem: &stem, status: &status,
+                installed_version: &inst_ver, aur_version: aur_ver.as_deref(), num_votes: votes,
+            };
+            let replacements = rank_replacement_candidates_with_context(&ctx, &official_hits, &aur_hits, &installed_ref);
             (idx, replacements)
         });
     }

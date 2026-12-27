@@ -66,7 +66,7 @@ pub use crate::arch_mirrors_bundle::{
 };
 pub use crate::aur_onboarding::{
     AurEnvironmentStatus, AurHelperChoice, AurHelperPrefs, AurProbePaths, AurRpcPackageInfo,
-    AurUrlPreset, DeprecatedPackagesAuditReport, FlaggedPackageAuditItem,
+    AurUrlPreset, DeprecatedPackagesAuditReport, FlaggedPackageAuditItem, FlaggedPackageContext,
     ForeignPackageHealthStatus, InstalledForeignPkg, MirrorPresetUrl, MirrorRegionPreset,
     MirrorRegionPresetSpec, PackageReplacementCandidate, audit_foreign_packages_and_replacements,
     aur_package_web_url, build_aur_helper_install_command, build_terminal_migrate_package_command,
@@ -74,7 +74,8 @@ pub use crate::aur_onboarding::{
     merge_mirror_preset_into_doc, normalize_package_stem, parse_aur_rpc_v5_results,
     parse_pacman_conf_enabled_repos, parse_pacman_qm_output, parse_paru_conf,
     parse_yay_config_json, patch_paru_conf, patch_yay_config_json, probe_aur_environment,
-    probe_aur_environment_in, rank_replacement_candidates, save_paru_conf, save_paru_conf_in,
+    probe_aur_environment_in, rank_replacement_candidates, rank_replacement_candidates_with_context,
+    save_paru_conf, save_paru_conf_in,
     save_yay_config_json, save_yay_config_json_in, url_encode_path_segment, validate_aur_url,
 };
 pub use crate::autostart::{

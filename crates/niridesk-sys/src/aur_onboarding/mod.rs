@@ -8,6 +8,7 @@ use std::time::Duration;
 
 mod deprecated_rank;
 mod deprecated_rpc;
+mod deprecated_scoring;
 mod helper_conf;
 mod helper_detect;
 mod region_mirrors;
@@ -19,8 +20,10 @@ pub use deprecated_rank::{
     AurRpcPackageInfo, DeprecatedPackagesAuditReport, FlaggedPackageAuditItem,
     ForeignPackageHealthStatus, InstalledForeignPkg, PackageReplacementCandidate,
     aur_package_web_url, classify_foreign_package, normalize_package_stem,
-    parse_aur_rpc_v5_results, parse_pacman_qm_output, rank_replacement_candidates,
-    url_encode_path_segment,
+    parse_aur_rpc_v5_results, parse_pacman_qm_output, url_encode_path_segment,
+};
+pub use deprecated_scoring::{
+    FlaggedPackageContext, rank_replacement_candidates, rank_replacement_candidates_with_context,
 };
 pub use deprecated_rpc::{
     audit_foreign_packages_and_replacements, build_terminal_migrate_package_command,

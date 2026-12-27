@@ -2,6 +2,7 @@
 
 use super::deprecated_rank::*;
 use super::deprecated_rpc::*;
+use super::deprecated_scoring::*;
 use super::helper_conf::*;
 use super::helper_detect::*;
 use super::region_mirrors::*;
@@ -545,4 +546,71 @@ use std::path::PathBuf;
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].name, "after-skip-pkg");
         assert_eq!(parsed[0].provides, vec!["valid-dep=2.0"]);
+    }
+
+    #[test]
+    fn out_of_date_package_rejects_downgrades_and_unrelated_companions() {
+        let ctx = FlaggedPackageContext {
+            name: "antigravity", stem: "antigravity",
+            status: &ForeignPackageHealthStatus::OutOfDate { flagged_epoch: 1797638880 },
+            installed_version: "2.42.0-1", aur_version: Some("2.42.0-1"), num_votes: 30,
+        };
+        let aur = vec![
+            AurRpcPackageInfo {
+                name: "antigravity-appimage".into(), version: "2.31.2-1".into(),
+                maintainer: Some("spinualexandru".into()), ..Default::default()
+            },
+            AurRpcPackageInfo {
+                name: "antigravity-ide".into(), version: "2.10.0-1".into(),
+                maintainer: Some("kIERO".into()), num_votes: 86, popularity: 2.32, ..Default::default()
+            },
+            AurRpcPackageInfo {
+                name: "antigravity-tools-bin".into(), version: "5.0.8-2".into(),
+                maintainer: Some("theorangeguo".into()), num_votes: 6, popularity: 0.48, ..Default::default()
+            },
+        ];
+        assert!(rank_replacement_candidates_with_context(&ctx, &[], &aur, &HashSet::new()).is_empty());
+
+        let mut with_newer = aur;
+        with_newer.push(AurRpcPackageInfo {
+            name: "antigravity-bin".into(), version: "2.44.0-1".into(),
+            maintainer: Some("alice".into()), num_votes: 2, ..Default::default()
+        });
+        let r1 = rank_replacement_candidates_with_context(&ctx, &[], &with_newer, &HashSet::new());
+        assert_eq!(r1.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["antigravity-bin"]);
+
+        let official = vec![RepoSearchResult {
+            repo: "extra".into(), name: "antigravity".into(), version: "2.42.0-1".into(),
+            description: "Official".into(), installed: false, is_aur: false,
+        }];
+        let r2 = rank_replacement_candidates_with_context(&ctx, &official, &with_newer, &HashSet::new());
+        assert_eq!(r2[0].name, "antigravity");
+        assert!(r2[0].is_official);
+    }
+
+    #[test]
+    fn orphaned_package_prefers_newer_exact_stem_and_drops_zero_vote_downgrade() {
+        let ctx = FlaggedPackageContext {
+            name: "antigravity-latest-bin", stem: "antigravity",
+            status: &ForeignPackageHealthStatus::Orphaned,
+            installed_version: "2.40.0-1", aur_version: Some("2.40.0-1"), num_votes: 0,
+        };
+        let aur = vec![
+            AurRpcPackageInfo {
+                name: "antigravity".into(), version: "2.42.0-1".into(),
+                maintainer: Some("AlphaLynx".into()), num_votes: 30, popularity: 5.6,
+                out_of_date: Some(1797638880), ..Default::default()
+            },
+            AurRpcPackageInfo {
+                name: "antigravity-tools-bin".into(), version: "5.0.8-2".into(),
+                maintainer: Some("theorangeguo".into()), num_votes: 6, popularity: 0.48, ..Default::default()
+            },
+            AurRpcPackageInfo {
+                name: "antigravity-appimage".into(), version: "2.31.2-1".into(),
+                maintainer: Some("spinualexandru".into()), ..Default::default()
+            },
+        ];
+        let ranked = rank_replacement_candidates_with_context(&ctx, &[], &aur, &HashSet::new());
+        assert_eq!(ranked[0].name, "antigravity");
+        assert!(!ranked.iter().any(|c| c.name == "antigravity-appimage"));
     }
