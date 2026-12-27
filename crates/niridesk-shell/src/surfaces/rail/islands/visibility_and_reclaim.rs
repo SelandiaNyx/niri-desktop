@@ -9,7 +9,56 @@ use gtk4_layer_shell::{Edge, LayerShell};
 use niridesk_ipc::{DockEdge, RailStyle};
 
 use super::RailIslandHost;
-use crate::surfaces::{disarm_window_tooltip_query, unmap_window_when_frame_idle};
+use crate::surfaces::{
+    disarm_window_tooltip_query, surface_is_frame_preparing, unmap_window_when_frame_idle,
+};
+
+const UNREALIZE_FRAME_RETRY_MS: u64 = 24;
+const MAX_UNREALIZE_PREPARING_RETRIES: u8 = 125;
+
+/// Disarm tooltips and unrealize a hidden/unmapped island only when no `GdkFrameClock` frame is
+/// actively `GDK_FRAME_PREPARING`, re-deferring briefly instead of forcing synchronous teardown.
+fn schedule_safe_island_unrealize(
+    win_weak: glib::WeakRef<gtk4::ApplicationWindow>,
+    still_hidden: Rc<dyn Fn() -> bool>,
+    trim_allocator: bool,
+    retries: u8,
+) {
+    let Some(win) = win_weak.upgrade() else {
+        return;
+    };
+    if !still_hidden() || win.is_visible() || win.is_mapped() || !win.is_realized() {
+        return;
+    }
+    disarm_window_tooltip_query(&win);
+    if surface_is_frame_preparing(&win) {
+        if retries < MAX_UNREALIZE_PREPARING_RETRIES {
+            glib::timeout_add_local_once(
+                std::time::Duration::from_millis(UNREALIZE_FRAME_RETRY_MS),
+                move || {
+                    schedule_safe_island_unrealize(
+                        win_weak,
+                        still_hidden,
+                        trim_allocator,
+                        retries.saturating_add(1),
+                    );
+                },
+            );
+        } else {
+            tracing::warn!(retries, "skipping island unrealize after preparing frame-clock ceiling");
+        }
+        return;
+    }
+    let was_gl = crate::wayland_bridge::window_uses_gl_renderer(&win);
+    crate::wayland_bridge::WaylandBlurManager::release_window_blur_if_bound(win.upcast_ref());
+    WidgetExt::unrealize(&win);
+    if was_gl {
+        crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
+    }
+    if trim_allocator {
+        crate::daemon::schedule_coalesced_allocator_trim();
+    }
+}
 
 /// Pure visibility predicate for island index `0..=4` (`nav`, `apps`, `center`, `telemetry`, `end`).
 pub(crate) fn compute_island_should_be_visible(
@@ -51,29 +100,51 @@ impl RailIslandHost {
         next
     }
 
+    fn hidden_reclaim_pred(&self, idx: usize, hide_id: u64) -> Rc<dyn Fn() -> bool> {
+        let gen_ref = Rc::clone(self.island_hide_gen(idx));
+        let stage_ref = Rc::clone(&self.stage_suspended);
+        let vis_ref = Rc::clone(&self.rail_visible);
+        let style_ref = Rc::clone(&self.active_style);
+        let apps_ref = Rc::clone(&self.has_running_apps);
+        let tele_ref = Rc::clone(&self.has_telemetry_or_tray);
+        Rc::new(move || {
+            gen_ref.get() == hide_id
+                && (stage_ref.get()
+                    || !compute_island_should_be_visible(
+                        vis_ref.get(),
+                        style_ref.get(),
+                        apps_ref.get(),
+                        tele_ref.get(),
+                        idx,
+                    ))
+        })
+    }
+
+    fn show_island(&self, idx: usize, win: &gtk4::ApplicationWindow) {
+        self.bump_hide_gen(idx);
+        win.set_opacity(1.0);
+        win.set_can_target(true);
+        if !win.is_visible() {
+            win.set_visible(true);
+        }
+    }
+
     fn defer_hide_island(&self, idx: usize, win: &gtk4::ApplicationWindow) {
         // Clear pointer hit-targeting and disarm any pending GTK4 tooltip timeout before
         // hiding/unmapping so GTK4 never invokes `gdk_surface_get_device_position(NULL)`.
         disarm_window_tooltip_query(win);
         if !win.is_visible() {
             if win.is_realized() && !win.is_mapped() && !self.island_should_be_visible(idx) {
-                let was_gl = crate::wayland_bridge::window_uses_gl_renderer(win);
-                WidgetExt::unrealize(win);
-                if was_gl {
-                    crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
-                }
+                let hide_id = self.bump_hide_gen(idx);
+                let pred = self.hidden_reclaim_pred(idx, hide_id);
+                schedule_safe_island_unrealize(win.downgrade(), pred, false, 0);
             }
             return;
         }
         let hide_id = self.bump_hide_gen(idx);
         let gen_ref = Rc::clone(self.island_hide_gen(idx));
-        let gen_reclaim = Rc::clone(&gen_ref);
+        let pred = self.hidden_reclaim_pred(idx, hide_id);
         let win_reclaim = win.downgrade();
-        let stage_ref = Rc::clone(&self.stage_suspended);
-        let vis_ref = Rc::clone(&self.rail_visible);
-        let style_ref = Rc::clone(&self.active_style);
-        let apps_ref = Rc::clone(&self.has_running_apps);
-        let tele_ref = Rc::clone(&self.has_telemetry_or_tray);
         unmap_window_when_frame_idle(
             win.clone(),
             move || gen_ref.get() == hide_id,
@@ -85,28 +156,7 @@ impl RailIslandHost {
                     std::time::Duration::from_millis(crate::daemon::island_reclaim_delay_ms(idx)),
                     glib::Priority::LOW,
                     move || {
-                        if gen_reclaim.get() == hide_id
-                            && (stage_ref.get()
-                                || !compute_island_should_be_visible(
-                                    vis_ref.get(),
-                                    style_ref.get(),
-                                    apps_ref.get(),
-                                    tele_ref.get(),
-                                    idx,
-                                ))
-                            && let Some(win_reclaim) = win_reclaim.upgrade()
-                            && !win_reclaim.is_visible()
-                            && !win_reclaim.is_mapped()
-                            && win_reclaim.is_realized()
-                        {
-                            let was_gl =
-                                crate::wayland_bridge::window_uses_gl_renderer(&win_reclaim);
-                            WidgetExt::unrealize(&win_reclaim);
-                            if was_gl {
-                                crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
-                            }
-                            crate::daemon::schedule_coalesced_allocator_trim();
-                        }
+                        schedule_safe_island_unrealize(win_reclaim.clone(), Rc::clone(&pred), true, 0);
                         glib::ControlFlow::Break
                     },
                 );
@@ -153,19 +203,22 @@ impl RailIslandHost {
             return;
         }
         let gen_ref = Rc::clone(&self.remap_gen);
+        let gen_idle = Rc::clone(&self.remap_gen);
         let win_remap = win.clone();
         let host_remap = self.clone();
         unmap_window_when_frame_idle(
             win.clone(),
             move || gen_ref.get() == remap_id,
             move || {
-                // Re-check current visibility flags so an empty elastic island (`apps` / `telemetry`)
-                // hidden during the frame-idle window is never resurrected by a stale remap callback.
-                if host_remap.island_should_be_visible(idx) {
-                    win_remap.set_can_target(true);
-                    win_remap.set_visible(true);
-                    host_remap.sync_dynamic_offsets();
-                }
+                // Defer remap by one idle turn so Wayland completes unmap before re-showing, and
+                // re-check generation + visibility so stale callbacks never resurrect hidden islands.
+                glib::idle_add_local_once(move || {
+                    if gen_idle.get() == remap_id && host_remap.island_should_be_visible(idx) {
+                        win_remap.set_can_target(true);
+                        win_remap.set_visible(true);
+                        host_remap.sync_dynamic_offsets();
+                    }
+                });
             },
         );
     }
@@ -255,50 +308,33 @@ impl RailIslandHost {
                         DockEdge::Top => (Edge::Top, Edge::Left, Edge::Right),
                         DockEdge::Bottom => (Edge::Bottom, Edge::Left, Edge::Right),
                     };
-
                     let reset_win = |w: &gtk4::ApplicationWindow| {
                         for e in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
                             w.set_anchor(e, false);
                             w.set_margin(e, 0);
                         }
                     };
-
-                    // 1. Center Dynamic Island: anchored ONLY to `primary` -> auto-centered + owns
-                    //    the single authoritative `exclusive_zone` (`rail_w + inset`).
+                    // 1. Center Dynamic Island: single-edge anchor -> auto-centered + owns the
+                    //    single authoritative `exclusive_zone` (`rail_w + inset`).
                     reset_win(&self.center_window);
                     self.center_window.set_anchor(primary, true);
                     self.center_window.set_margin(primary, inset);
                     self.center_window.auto_exclusive_zone_enable();
-
-                    // 2. Navigation Island (`niridesk-rail`): `primary + start_edge`, `exclusive_zone = -1`
-                    reset_win(&self.nav_window);
-                    self.nav_window.set_anchor(primary, true);
-                    self.nav_window.set_anchor(start_edge, true);
-                    self.nav_window.set_margin(primary, inset);
-                    self.nav_window.set_margin(start_edge, inset);
-                    self.nav_window.set_exclusive_zone(-1);
-
-                    // 3. Running Apps Island: `primary + start_edge`, offset after `nav_window`
-                    reset_win(&self.apps_window);
-                    self.apps_window.set_anchor(primary, true);
-                    self.apps_window.set_anchor(start_edge, true);
-                    self.apps_window.set_margin(primary, inset);
-                    self.apps_window.set_exclusive_zone(-1);
-
-                    // 4. End System Controls Island: `primary + end_edge`, `exclusive_zone = -1`
-                    reset_win(&self.end_window);
-                    self.end_window.set_anchor(primary, true);
-                    self.end_window.set_anchor(end_edge, true);
-                    self.end_window.set_margin(primary, inset);
-                    self.end_window.set_margin(end_edge, inset);
-                    self.end_window.set_exclusive_zone(-1);
-
-                    // 5. Telemetry & Tray Island: `primary + end_edge`, offset before `end_window`
-                    reset_win(&self.telemetry_window);
-                    self.telemetry_window.set_anchor(primary, true);
-                    self.telemetry_window.set_anchor(end_edge, true);
-                    self.telemetry_window.set_margin(primary, inset);
-                    self.telemetry_window.set_exclusive_zone(-1);
+                    for (w, sec, sec_margin) in [
+                        (&self.nav_window, start_edge, Some(inset)),
+                        (&self.apps_window, start_edge, None),
+                        (&self.end_window, end_edge, Some(inset)),
+                        (&self.telemetry_window, end_edge, None),
+                    ] {
+                        reset_win(w);
+                        w.set_anchor(primary, true);
+                        w.set_anchor(sec, true);
+                        w.set_margin(primary, inset);
+                        if let Some(m) = sec_margin {
+                            w.set_margin(sec, m);
+                        }
+                        w.set_exclusive_zone(-1);
+                    }
                 }
 
                 self.sync_dynamic_offsets();
@@ -332,40 +368,15 @@ impl RailIslandHost {
                         self.nav_window.set_anchor(e, false);
                         self.nav_window.set_margin(e, 0);
                     }
-                    let spine_inset = inset;
-                    match edge {
-                        DockEdge::Left => {
-                            self.nav_window.set_anchor(Edge::Left, true);
-                            self.nav_window.set_anchor(Edge::Top, true);
-                            self.nav_window.set_anchor(Edge::Bottom, true);
-                            self.nav_window.set_margin(Edge::Left, spine_inset);
-                            self.nav_window.set_margin(Edge::Top, spine_inset);
-                            self.nav_window.set_margin(Edge::Bottom, spine_inset);
-                        }
-                        DockEdge::Right => {
-                            self.nav_window.set_anchor(Edge::Right, true);
-                            self.nav_window.set_anchor(Edge::Top, true);
-                            self.nav_window.set_anchor(Edge::Bottom, true);
-                            self.nav_window.set_margin(Edge::Right, spine_inset);
-                            self.nav_window.set_margin(Edge::Top, spine_inset);
-                            self.nav_window.set_margin(Edge::Bottom, spine_inset);
-                        }
-                        DockEdge::Top => {
-                            self.nav_window.set_anchor(Edge::Left, true);
-                            self.nav_window.set_anchor(Edge::Right, true);
-                            self.nav_window.set_anchor(Edge::Top, true);
-                            self.nav_window.set_margin(Edge::Top, spine_inset);
-                            self.nav_window.set_margin(Edge::Left, spine_inset);
-                            self.nav_window.set_margin(Edge::Right, spine_inset);
-                        }
-                        DockEdge::Bottom => {
-                            self.nav_window.set_anchor(Edge::Left, true);
-                            self.nav_window.set_anchor(Edge::Right, true);
-                            self.nav_window.set_anchor(Edge::Bottom, true);
-                            self.nav_window.set_margin(Edge::Bottom, spine_inset);
-                            self.nav_window.set_margin(Edge::Left, spine_inset);
-                            self.nav_window.set_margin(Edge::Right, spine_inset);
-                        }
+                    let edges = match edge {
+                        DockEdge::Left => [Edge::Left, Edge::Top, Edge::Bottom],
+                        DockEdge::Right => [Edge::Right, Edge::Top, Edge::Bottom],
+                        DockEdge::Top => [Edge::Top, Edge::Left, Edge::Right],
+                        DockEdge::Bottom => [Edge::Bottom, Edge::Left, Edge::Right],
+                    };
+                    for e in edges {
+                        self.nav_window.set_anchor(e, true);
+                        self.nav_window.set_margin(e, inset);
                     }
                     self.nav_window.auto_exclusive_zone_enable();
                 }
@@ -419,11 +430,9 @@ impl RailIslandHost {
                 if win.is_visible() && win.opacity() > 0.01 {
                     self.defer_hide_island(idx, win);
                 } else if !win.is_visible() && win.is_realized() && !win.is_mapped() {
-                    let was_gl = crate::wayland_bridge::window_uses_gl_renderer(win);
-                    WidgetExt::unrealize(win);
-                    if was_gl {
-                        crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
-                    }
+                    let hide_id = self.bump_hide_gen(idx);
+                    let pred = self.hidden_reclaim_pred(idx, hide_id);
+                    schedule_safe_island_unrealize(win.downgrade(), pred, false, 0);
                 }
             }
             return;
@@ -431,59 +440,23 @@ impl RailIslandHost {
 
         match self.active_style.get() {
             RailStyle::FloatingIslands => {
-                self.bump_hide_gen(0);
-                self.nav_window.set_opacity(1.0);
-                self.nav_window.set_can_target(true);
-                if !self.nav_window.is_visible() {
-                    self.nav_window.set_visible(true);
-                }
-
-                let show_apps = self.has_running_apps.get();
-                if show_apps {
-                    self.bump_hide_gen(1);
-                    self.apps_window.set_opacity(1.0);
-                    self.apps_window.set_can_target(true);
-                    if !self.apps_window.is_visible() {
-                        self.apps_window.set_visible(true);
-                    }
+                self.show_island(0, &self.nav_window);
+                if self.has_running_apps.get() {
+                    self.show_island(1, &self.apps_window);
                 } else {
                     self.defer_hide_island(1, &self.apps_window);
                 }
-
-                self.bump_hide_gen(2);
-                self.center_window.set_opacity(1.0);
-                self.center_window.set_can_target(true);
-                if !self.center_window.is_visible() {
-                    self.center_window.set_visible(true);
-                }
-
-                let show_tele = self.has_telemetry_or_tray.get();
-                if show_tele {
-                    self.bump_hide_gen(3);
-                    self.telemetry_window.set_opacity(1.0);
-                    self.telemetry_window.set_can_target(true);
-                    if !self.telemetry_window.is_visible() {
-                        self.telemetry_window.set_visible(true);
-                    }
+                self.show_island(2, &self.center_window);
+                if self.has_telemetry_or_tray.get() {
+                    self.show_island(3, &self.telemetry_window);
                 } else {
                     self.defer_hide_island(3, &self.telemetry_window);
                 }
-
-                self.bump_hide_gen(4);
-                self.end_window.set_opacity(1.0);
-                self.end_window.set_can_target(true);
-                if !self.end_window.is_visible() {
-                    self.end_window.set_visible(true);
-                }
+                self.show_island(4, &self.end_window);
                 self.sync_dynamic_offsets();
             }
             RailStyle::UnifiedSpine => {
-                self.bump_hide_gen(0);
-                self.nav_window.set_opacity(1.0);
-                self.nav_window.set_can_target(true);
-                if !self.nav_window.is_visible() {
-                    self.nav_window.set_visible(true);
-                }
+                self.show_island(0, &self.nav_window);
                 for (idx, secondary) in [
                     (1, &self.apps_window),
                     (2, &self.center_window),

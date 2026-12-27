@@ -248,6 +248,8 @@ pub fn hue_distance_deg(h1: f64, h2: f64) -> f64 {
     if !h1.is_finite() || !h2.is_finite() {
         return 0.0;
     }
-    let diff = (h1 - h2).rem_euclid(360.0);
+    // Reduce each angle modulo 360 before subtracting so extreme finite values
+    // such as `(f64::MAX, -f64::MAX)` cannot overflow to `inf` and produce `NaN`.
+    let diff = (h1.rem_euclid(360.0) - h2.rem_euclid(360.0)).rem_euclid(360.0);
     if diff > 180.0 { 360.0 - diff } else { diff }
 }

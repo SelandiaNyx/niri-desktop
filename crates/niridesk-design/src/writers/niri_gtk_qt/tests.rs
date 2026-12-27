@@ -270,3 +270,130 @@ use crate::tokens::{ColorMode, EyeCareMode};
             "slate"
         );
     }
+
+#[test]
+fn gtk_portal_gsettings_backend_allowlist_accepts_only_known_backends() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    for ok in ["memory", "keyfile", "dconf"] {
+        assert!(
+            gtk_portal::is_safe_gsettings_backend(OsStr::new(ok)),
+            "expected allowlisted backend to pass: {ok:?}"
+        );
+    }
+
+    for bad in [
+        "",
+        "../../evil",
+        "memory\0",
+        "\0memory",
+        "dconf ",
+        " memory",
+        "keyfile\n",
+        "dconf\t",
+        "memory\r",
+        "memory\x1b",
+        "memory\x7f",
+        "memory\u{202e}",
+        "\u{2066}dconf",
+        "MEMORY",
+        "Dconf",
+        "custom-plugin",
+        "null",
+        "/usr/lib/evil.so",
+    ] {
+        assert!(
+            !gtk_portal::is_safe_gsettings_backend(OsStr::new(bad)),
+            "expected unsafe backend to be rejected: {bad:?}"
+        );
+    }
+
+    assert!(!gtk_portal::is_safe_gsettings_backend(OsStr::from_bytes(
+        b"\xff\xfe"
+    )));
+}
+
+#[test]
+fn gtk_portal_apply_gsettings_env_filters_backend_and_clears_untrusted_vars() {
+    use std::collections::BTreeMap;
+    use std::ffi::{OsStr, OsString};
+
+    let collect_env = |cmd: &Command| -> BTreeMap<OsString, Option<OsString>> {
+        cmd.get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
+            .collect()
+    };
+
+    for ok in ["memory", "keyfile", "dconf"] {
+        let mut cmd = Command::new("gsettings");
+        cmd.env("UNTRUSTED_VAR", "evil").env("LD_PRELOAD", "/bad.so");
+        gtk_portal::apply_gsettings_env_with(
+            &mut cmd,
+            Some(OsStr::new("/home/tester")),
+            Some(OsStr::new("/run/user/1000")),
+            Some(OsStr::new("unix:path=/run/user/1000/bus")),
+            Some(OsStr::new(ok)),
+        );
+        let envs = collect_env(&cmd);
+        assert_eq!(
+            envs.get(OsStr::new("GSETTINGS_BACKEND")),
+            Some(&Some(OsString::from(ok)))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("PATH")),
+            Some(&Some(OsString::from(
+                "/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/bin"
+            )))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("LC_ALL")),
+            Some(&Some(OsString::from("C")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("NO_COLOR")),
+            Some(&Some(OsString::from("1")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("HOME")),
+            Some(&Some(OsString::from("/home/tester")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("XDG_RUNTIME_DIR")),
+            Some(&Some(OsString::from("/run/user/1000")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("DBUS_SESSION_BUS_ADDRESS")),
+            Some(&Some(OsString::from("unix:path=/run/user/1000/bus")))
+        );
+        assert!(!envs.contains_key(OsStr::new("UNTRUSTED_VAR")));
+        assert!(!envs.contains_key(OsStr::new("LD_PRELOAD")));
+    }
+
+    for bad in [
+        None,
+        Some(""),
+        Some("../../evil"),
+        Some("memory\0"),
+        Some("dconf "),
+        Some("memory\u{202e}"),
+    ] {
+        let mut cmd = Command::new("gsettings");
+        gtk_portal::apply_gsettings_env_with(
+            &mut cmd,
+            Some(OsStr::new("/home/../escape")),
+            Some(OsStr::new("relative/runtime")),
+            Some(OsStr::new("unix:path=/bad\n")),
+            bad.map(OsStr::new),
+        );
+        let envs = collect_env(&cmd);
+        assert!(
+            !envs.contains_key(OsStr::new("GSETTINGS_BACKEND")),
+            "unexpected GSETTINGS_BACKEND for {bad:?}"
+        );
+        assert!(!envs.contains_key(OsStr::new("HOME")));
+        assert!(!envs.contains_key(OsStr::new("XDG_RUNTIME_DIR")));
+        assert!(!envs.contains_key(OsStr::new("DBUS_SESSION_BUS_ADDRESS")));
+        assert_eq!(envs.len(), 3, "expected only PATH, LC_ALL, NO_COLOR");
+    }
+}

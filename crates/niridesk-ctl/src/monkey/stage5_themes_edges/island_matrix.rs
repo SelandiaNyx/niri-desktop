@@ -11,6 +11,7 @@
 use niridesk_ipc::{DaemonRequest, DaemonResponse, DockEdge, IpcClient, RailStyle};
 
 use super::gates::Stage5Coverage;
+use super::stage5_pace_delay;
 use super::super::helpers::{ensure_rail_visible, fetch_snapshot_timed, fetch_tree, timed_call};
 use super::super::types::{LatencyTracker, MonkeyConfig, MonkeyHarnessError};
 
@@ -64,6 +65,9 @@ pub(super) async fn run_island_matrix(
                 "SetRailStyle({target_style:?}) failed {code:?}: {message}"
             ));
         }
+        if let Some(delay) = stage5_pace_delay(config) {
+            tokio::time::sleep(delay).await;
+        }
 
         let snap = fetch_snapshot_timed(client, &config.socket_path, latency).await?;
         if snap.rail_style != target_style {
@@ -94,6 +98,9 @@ pub(super) async fn run_island_matrix(
                 "ReloadRailLayout under {target_style:?} failed {code:?}: {message}"
             ));
         }
+        if let Some(delay) = stage5_pace_delay(config) {
+            tokio::time::sleep(delay).await;
+        }
         let reload_tree = fetch_tree(client, &config.socket_path, latency).await?;
         if !reload_tree.ok || !reload_tree.warnings.is_empty() {
             failures.push(format!(
@@ -120,6 +127,9 @@ pub(super) async fn run_island_matrix(
                 failures.push(format!(
                     "SetDockEdge({target_edge:?}) under {target_style:?} step #{step_idx} failed {code:?}: {message}"
                 ));
+            }
+            if let Some(delay) = stage5_pace_delay(config) {
+                tokio::time::sleep(delay).await;
             }
 
             let snap = fetch_snapshot_timed(client, &config.socket_path, latency).await?;
@@ -172,6 +182,9 @@ pub(super) async fn run_island_matrix(
             failures.push(format!(
                 "SetRailStyle(FloatingIslands, show_telemetry={desired_telem}) failed {code:?}: {message}"
             ));
+        }
+        if let Some(delay) = stage5_pace_delay(config) {
+            tokio::time::sleep(delay).await;
         }
         let snap = fetch_snapshot_timed(client, &config.socket_path, latency).await?;
         if snap.rail_show_telemetry != desired_telem {

@@ -12,6 +12,7 @@ use niridesk_design::DesignPreset;
 use niridesk_ipc::{DaemonRequest, DaemonResponse, IpcClient, MonkeyAction, StudioTab, UiLocale};
 
 use super::gates::Stage5Coverage;
+use super::stage5_pace_delay;
 use super::super::helpers::{fetch_health, fetch_snapshot_timed, timed_call};
 use super::super::types::{LatencyTracker, MonkeyConfig, MonkeyHarnessError, MonkeyRng};
 
@@ -179,6 +180,9 @@ pub(super) async fn run_theme_preset_storm(
         if step == cycles / 2 {
             let _ = timed_call(client, &config.socket_path, DaemonRequest::QuickDeck, latency)
                 .await?;
+        }
+        if let Some(delay) = stage5_pace_delay(config) {
+            tokio::time::sleep(delay).await;
         }
     }
 

@@ -15,8 +15,59 @@ use std::time::Duration;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{KeyboardMode, LayerShell};
 
-/// Return `true` when `window`'s Wayland `GdkFrameClock` currently has an in-flight frame
+/// Maximum number of recent `GdkFrameClock` history entries inspected per lifecycle check so
+/// wrapped, corrupted, or huge `history_start..=frame_counter` ranges can never stall the loop.
+const FRAME_HISTORY_SCAN_CAP: i64 = 16;
+
+/// Compute the bounded inclusive `GdkFrameClock` history range to inspect (`<= 16` latest frames).
+pub(crate) fn bounded_frame_history_range(
+    history_start: i64,
+    frame_counter: i64,
+) -> Option<std::ops::RangeInclusive<i64>> {
+    if frame_counter < 0 || history_start > frame_counter {
+        return None;
+    }
+    let start = history_start
+        .max(0)
+        .max(frame_counter.saturating_sub(FRAME_HISTORY_SCAN_CAP - 1));
+    if start > frame_counter {
+        None
+    } else {
+        Some(start..=frame_counter)
+    }
+}
+
+fn any_frame_timing_matches<W: IsA<gtk4::Window>>(
+    window: &W,
+    mut pred: impl FnMut(&gdk4::FrameTimings) -> bool,
+) -> bool {
+    let Some(clock) = window.as_ref().frame_clock() else {
+        return false;
+    };
+    if let Some(current) = clock.current_timings()
+        && pred(&current)
+    {
+        return true;
+    }
+    if let Some(range) = bounded_frame_history_range(clock.history_start(), clock.frame_counter()) {
+        for counter in range.rev() {
+            if let Some(timings) = clock.timings(counter)
+                && pred(&timings)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Return `true` when `window`'s active Wayland `GdkFrameClock` frame is currently in flight
 /// (`GDK_FRAME_PREPARING` or `GDK_FRAME_OUTSTANDING`, i.e. `!timings.is_complete()`).
+///
+/// Inspects only the latest/current frame (NOT the 16-frame history ring buffer) because
+/// discarded or superseded frames on headless compositors stay `!is_complete()` until evicted,
+/// which would stall overlay unmap/reclaim and pin SHM backing buffers. Active `GDK_FRAME_PREPARING`
+/// history scanning lives in [`surface_is_frame_preparing`].
 ///
 /// Unmapping a `gtk4-layer-shell` surface (`set_visible(false)`) while a frame is in flight
 /// destroys `zwlr_layer_surface_v1` / detaches `wl_buffer` mid-frame, triggering
@@ -63,17 +114,11 @@ pub fn surface_is_frame_preparing<W: IsA<gtk4::Window>>(window: &W) -> bool {
         return false;
     };
 
-    let Some(clock) = window.as_ref().frame_clock() else {
-        return false;
-    };
-    let timings = clock
-        .current_timings()
-        .or_else(|| clock.timings(clock.frame_counter()));
-    timings.is_some_and(|t| {
+    any_frame_timing_matches(window, |t| {
         !t.is_complete() && {
             // SAFETY: `t` is a valid live `GdkFrameTimings` boxed instance for the duration of the call.
             let raw: *mut gdk4::ffi::GdkFrameTimings =
-                ToGlibPtr::<*const gdk4::ffi::GdkFrameTimings>::to_glib_none(&t).0 as *mut _;
+                ToGlibPtr::<*const gdk4::ffi::GdkFrameTimings>::to_glib_none(t).0 as *mut _;
             !raw.is_null() && unsafe { get_result(raw) == GDK_FRAME_PREPARING }
         }
     })
@@ -180,4 +225,23 @@ pub fn retire_and_destroy_transient_window(win: gtk4::Window) {
             win_for_destroy.destroy();
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bounded_frame_history_range;
+
+    #[test]
+    fn bounded_frame_history_range_caps_and_rejects_invalid_spans() {
+        assert_eq!(bounded_frame_history_range(0, -1), None);
+        assert_eq!(bounded_frame_history_range(10, 9), None);
+        assert_eq!(bounded_frame_history_range(0, 0), Some(0..=0));
+        assert_eq!(bounded_frame_history_range(-4, 2), Some(0..=2));
+        assert_eq!(bounded_frame_history_range(3, 8), Some(3..=8));
+        assert_eq!(bounded_frame_history_range(0, 20), Some(5..=20));
+        assert_eq!(
+            bounded_frame_history_range(i64::MIN, i64::MAX).map(Iterator::count),
+            Some(16)
+        );
+    }
 }

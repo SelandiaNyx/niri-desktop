@@ -8,10 +8,16 @@ use wayland_client::protocol::{wl_callback, wl_compositor, wl_output, wl_pointer
 use crate::layout::StageSurfaceGeometry;
 use crate::output_manager::OutputManager;
 
+/// Minimum supported `wp_fractional_scale_v1` numerator (`0.5×`, aligned with `output_manager` & `multi_output::geometry`).
 pub(super) const MIN_FRACTIONAL_SCALE_120: u32 = 60;
-pub(super) const MAX_FRACTIONAL_SCALE_120: u32 = 960;
+/// Maximum supported `wp_fractional_scale_v1` numerator (`4.0×`, aligned with `MAX_INT_SCALE = 4`,
+/// `output_manager::MAX_SCALE_120`, and `multi_output::geometry::MAX_SCALE_120`).
+pub(super) const MAX_FRACTIONAL_SCALE_120: u32 = 480;
+/// Maximum logical surface dimension accepted from compositor events (matches `output_manager` & `multi_output::geometry`).
 pub(super) const MAX_LOGICAL_SURFACE_DIM: i32 = 16_384;
-pub(super) const MAX_PHYSICAL_SURFACE_DIM: i32 = 32_768;
+/// Maximum physical framebuffer dimension passed to EGL/GLES 3.2 surface allocation (matches `MAX_PHYS_DIM`
+/// and conservative `GL_MAX_TEXTURE_SIZE` / VRAM bounds; a 32 768² RGBA8 target would require 4 GiB).
+pub(super) const MAX_PHYSICAL_SURFACE_DIM: i32 = 16_384;
 pub(super) const MAX_PENDING_POINTER_BUTTONS: usize = 64;
 pub(super) const MAX_PENDING_POINTER_SCROLLS: usize = 128;
 

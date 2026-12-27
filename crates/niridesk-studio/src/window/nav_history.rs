@@ -33,7 +33,9 @@ pub fn compute_adaptive_window_size() -> (i32, i32) {
                 && let Ok(mon) = obj.downcast::<gdk4::Monitor>()
             {
                 let geom = mon.geometry();
-                if geom.width() * geom.height() > best_w * best_h {
+                if i64::from(geom.width()) * i64::from(geom.height())
+                    > i64::from(best_w) * i64::from(best_h)
+                {
                     best_w = geom.width();
                     best_h = geom.height();
                 }

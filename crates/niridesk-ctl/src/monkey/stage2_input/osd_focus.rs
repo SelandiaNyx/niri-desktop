@@ -9,11 +9,16 @@
 //! Does NOT handle interactive input fuzzing (`geometry_fuzz.rs`) or virtual keyboard injection
 //! (`wayland_gate.rs`).
 
+use std::path::Path;
+use std::time::Duration;
+
 use niridesk_ipc::{
     DaemonRequest, DaemonResponse, IpcClient, MonkeyAction, OsdPayload, UiLocale,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
+
+const NIRI_SOCKET_TIMEOUT: Duration = Duration::from_secs(2);
 
 use super::super::helpers::{
     close_all_interactive_surfaces, fetch_snapshot, fetch_snapshot_timed, timed_call,
@@ -132,11 +137,90 @@ async fn query_nested_niri_focused_window_id() -> Option<Option<u64>> {
         return None;
     }
     let sock = std::env::var_os("NIRI_SOCKET")?;
-    let mut stream = UnixStream::connect(sock).await.ok()?;
-    stream.write_all(b"\"FocusedWindow\"\n").await.ok()?;
-    stream.flush().await.ok()?;
+    query_niri_focused_window_at(Path::new(&sock), NIRI_SOCKET_TIMEOUT).await
+}
+
+/// Connects to a Niri IPC Unix socket with strict per-op timeouts and parses `"FocusedWindow"`.
+pub(super) async fn query_niri_focused_window_at(
+    sock: &Path,
+    timeout: Duration,
+) -> Option<Option<u64>> {
+    let mut stream = tokio::time::timeout(timeout, UnixStream::connect(sock))
+        .await
+        .ok()?
+        .ok()?;
+    tokio::time::timeout(timeout, stream.write_all(b"\"FocusedWindow\"\n"))
+        .await
+        .ok()?
+        .ok()?;
+    tokio::time::timeout(timeout, stream.flush())
+        .await
+        .ok()?
+        .ok()?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    reader.read_line(&mut line).await.ok()?;
+    let bytes = tokio::time::timeout(timeout, reader.read_line(&mut line))
+        .await
+        .ok()?
+        .ok()?;
+    if bytes == 0 {
+        return None;
+    }
     parse_focused_window_id(&line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn query_niri_focused_window_at_parses_response_and_times_out_on_hang() {
+        let dir = std::env::temp_dir().join(format!(
+            "niridesk-ctl-niri-focus-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        if std::fs::create_dir_all(&dir).is_err() {
+            panic!("create temp dir");
+        }
+
+        let ok_sock = dir.join("ok.sock");
+        let Ok(ok_listener) = UnixListener::bind(&ok_sock) else {
+            panic!("bind ok listener");
+        };
+        let ok_srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = ok_listener.accept().await {
+                let mut reader = BufReader::new(&mut s);
+                let mut req = String::new();
+                let _ = reader.read_line(&mut req).await;
+                let _ = s
+                    .write_all(b"{\"Ok\":{\"FocusedWindow\":{\"id\":42}}}\n")
+                    .await;
+                let _ = s.flush().await;
+            }
+        });
+        assert_eq!(
+            query_niri_focused_window_at(&ok_sock, Duration::from_secs(1)).await,
+            Some(Some(42))
+        );
+        ok_srv.abort();
+
+        let hang_sock = dir.join("hang.sock");
+        let Ok(hang_listener) = UnixListener::bind(&hang_sock) else {
+            panic!("bind hang listener");
+        };
+        let hang_srv = tokio::spawn(async move {
+            if let Ok((_s, _)) = hang_listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+        assert_eq!(
+            query_niri_focused_window_at(&hang_sock, Duration::from_millis(50)).await,
+            None
+        );
+        hang_srv.abort();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

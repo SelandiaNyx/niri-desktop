@@ -8,7 +8,7 @@
 //! - Stage 3 (`stage3_dbus_sni`): `org.freedesktop.Notifications` flood & 4-item SNI/DBusMenu churn.
 //! - Stage 4 (`stage4_clipboard`): binary, corrupt-image, 2 MiB, duplicate, secret, and UTF-8 fuzz.
 //! - Stage 5 (`stage5_themes_edges`): Spatial Glass v2 `RailStyle` × 4-edge `DockEdge` matrix,
-//!   dual-locale switching, and all 18 WCAG AAA presets (`36` Dark/Light swaps).
+//!   dual-locale switching, and all 19 WCAG AAA presets (`38` Dark/Light swaps).
 //!
 //! Does NOT own CLI parsing (`crate::cli`), IPC wire types (`niridesk-ipc`), or live daemon code
 //! (`niridesk-shell`). All acceptance gates (PID continuity, zero warnings, `<16ms` p99,
@@ -134,6 +134,16 @@ pub async fn run_monkey_suite(
     // -------------------------------------------------------------------------
     let (mut stage1, mut s1_lat) =
         run_stage_1_surface_thrash(&config, &mut client, &mut rng, initial_snapshot.locale).await?;
+    // Allow deferred overlay unmaps from Stage 1A to drain before Stage 1B's post-probe `Ping`
+    // latency gates run (skipped in fast `reclaim_settle_ms == 0` mock runs).
+    if config.reclaim_settle_ms > 0 {
+        let _ = wait_for_reclaim_settled(
+            &mut client,
+            &config.socket_path,
+            config.reclaim_settle_ms.min(150),
+        )
+        .await?;
+    }
     let malformed_outcome = run_malformed_ipc_fuzz(&config, &mut client, &mut s1_lat).await?;
     let card_outcome = run_studio_card_validation_fuzz(&config, &mut client, &mut s1_lat).await?;
     let mode_fuzz_outcome =
@@ -191,7 +201,7 @@ pub async fn run_monkey_suite(
     stages.push(stage4);
 
     // -------------------------------------------------------------------------
-    // Stage 5: Spatial Glass v2 Island Matrix, Dual-Locale & 18-Preset × Dark/Light Storm
+    // Stage 5: Spatial Glass v2 Island Matrix, Dual-Locale & 19-Preset × Dark/Light Storm
     // -------------------------------------------------------------------------
     let stage5_out = run_stage_5_theme_dock_locale_storm(
         &config,

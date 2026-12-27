@@ -13,6 +13,10 @@ use niridesk_ipc::UiLocale;
 
 use super::super::QUICK_TIMEZONES;
 use crate::domains::BadgeKind;
+use crate::domains::sanitize::{is_bidi_or_invisible_format, sanitize_single_line};
+
+/// RFC-1123 hostname maximum length used to bound confirmation dialog display text.
+const HOSTNAME_DISPLAY_MAX_CHARS: usize = 63;
 
 /// Outcome bucket for privileged Polkit identity/NTP mutations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +49,19 @@ pub(super) struct ResolvedTimezones {
     pub(super) available_zones: Vec<String>,
 }
 
+/// Trim a timezone value and reject empty strings or any control / canonical Bidi character.
+fn normalize_timezone(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || is_bidi_or_invisible_format(c))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 /// Resolve initial timezone settings with safe fallbacks to `"UTC"` and `QUICK_TIMEZONES`.
 pub(super) fn resolve_timezone_defaults(
     raw_sys_tz: &str,
@@ -52,16 +69,8 @@ pub(super) fn resolve_timezone_defaults(
     raw_clock_tz: &str,
     available: &[String],
 ) -> ResolvedTimezones {
-    let system_tz = if !raw_sys_tz.trim().is_empty() {
-        raw_sys_tz.trim().to_string()
-    } else {
-        "UTC".to_string()
-    };
-    let clock_tz = if !raw_clock_tz.trim().is_empty() {
-        raw_clock_tz.trim().to_string()
-    } else {
-        system_tz.clone()
-    };
+    let system_tz = normalize_timezone(raw_sys_tz).unwrap_or_else(|| "UTC".to_string());
+    let clock_tz = normalize_timezone(raw_clock_tz).unwrap_or_else(|| system_tz.clone());
     let available_zones = if available.is_empty() {
         QUICK_TIMEZONES
             .iter()
@@ -148,12 +157,13 @@ pub(super) fn ntp_toggle_feedback(
 
 /// Build the localized confirmation body for changing the system hostname.
 pub(super) fn hostname_confirm_body(clean: &str, loc: UiLocale) -> String {
+    let safe = sanitize_single_line(clean, HOSTNAME_DISPLAY_MAX_CHARS);
     match loc {
         UiLocale::ZhCn => {
-            format!("即将通过系统鉴权将本机主机名更改为 “{clean}”。是否继续？")
+            format!("即将通过系统鉴权将本机主机名更改为 “{safe}”。是否继续？")
         }
         UiLocale::EnUs => {
-            format!("Change system hostname to \"{clean}\" via Polkit authentication?")
+            format!("Change system hostname to \"{safe}\" via Polkit authentication?")
         }
     }
 }

@@ -11,8 +11,10 @@
 //!   without blur capability; validates GObject types before reading foreign Wayland pointers and
 //!   uses a dedicated `EventQueue` so GDK's own Wayland queue remains undisturbed.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::rc::{Rc, Weak};
 
 use gdk4::prelude::*;
 use glib::translate::ToGlibPtr;
@@ -117,9 +119,41 @@ pub(crate) fn compute_blur_region_rect(
     }
 }
 
+struct BlurSharedState {
+    conn: Connection,
+    bound_surfaces: HashMap<usize, SurfaceBlurEffect>,
+}
+
+thread_local! {
+    static ACTIVE_BLUR_STATE: RefCell<Option<Weak<RefCell<BlurSharedState>>>> =
+        const { RefCell::new(None) };
+}
+
+fn wayland_surface_ptrs(
+    window: &gtk4::Window,
+) -> Option<(gdk4::Surface, *mut gdk4::ffi::GdkSurface, *mut c_void)> {
+    let gdk_surf = window.surface()?;
+    let surf_ptr: *mut gdk4::ffi::GdkSurface = gdk_surf.to_glib_none().0;
+    if surf_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `surf_ptr` is a valid `GdkSurface` GObject instance kept alive by `gdk_surf`.
+    let is_wayland = unsafe {
+        g_type_check_instance_is_a(surf_ptr.cast::<c_void>(), gdk_wayland_surface_get_type()) != 0
+    };
+    if !is_wayland {
+        return None;
+    }
+    // SAFETY: Verified `GdkWaylandSurface`.
+    let wl_surf_ptr = unsafe { gdk_wayland_surface_get_wl_surface(surf_ptr) };
+    if wl_surf_ptr.is_null() {
+        return None;
+    }
+    Some((gdk_surf, surf_ptr, wl_surf_ptr))
+}
+
 /// Foreign Wayland compositor blur manager bound to GTK4's active `GdkWaylandDisplay`.
 pub struct WaylandBlurManager {
-    conn: Connection,
     _event_queue: EventQueue<BlurRegistryState>,
     qh: QueueHandle<BlurRegistryState>,
     state: BlurRegistryState,
@@ -127,7 +161,23 @@ pub struct WaylandBlurManager {
     /// every `wl_surface` at creation time; attaching a second object on the same `wl_surface`
     /// violates `ext_background_effect_manager_v1::error::background_effect_exists` (code 0).
     gdk_owns_surface_effect: bool,
-    bound_surfaces: HashMap<usize, SurfaceBlurEffect>,
+    shared: Rc<RefCell<BlurSharedState>>,
+}
+
+impl Drop for WaylandBlurManager {
+    fn drop(&mut self) {
+        let self_rc = &self.shared;
+        let _ = ACTIVE_BLUR_STATE.try_with(|slot| {
+            let mut active = slot.borrow_mut();
+            if active
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .is_some_and(|cur| Rc::ptr_eq(&cur, self_rc))
+            {
+                *active = None;
+            }
+        });
+    }
 }
 
 impl WaylandBlurManager {
@@ -184,17 +234,28 @@ impl WaylandBlurManager {
             return None;
         }
 
-        Some(Self {
+        let shared = Rc::new(RefCell::new(BlurSharedState {
             conn,
+            bound_surfaces: HashMap::new(),
+        }));
+        let weak_shared = Rc::downgrade(&shared);
+        let _ = ACTIVE_BLUR_STATE.try_with(|slot| {
+            *slot.borrow_mut() = Some(weak_shared);
+        });
+        Some(Self {
             _event_queue: event_queue,
             qh,
             state,
             gdk_owns_surface_effect,
-            bound_surfaces: HashMap::new(),
+            shared,
         })
     }
 
-    fn commit_surface_blur(&self, surf_ptr: *mut gdk4::ffi::GdkSurface, wl_surf_ptr: *mut c_void) {
+    fn commit_surface_blur(
+        conn: &Connection,
+        surf_ptr: *mut gdk4::ffi::GdkSurface,
+        wl_surf_ptr: *mut c_void,
+    ) {
         if let Some(force_next_commit) = resolve_force_next_commit() {
             // SAFETY: `surf_ptr` is a verified `GdkWaylandSurface` and `force_next_commit` was
             // dynamically resolved from `libgtk-4.so`.
@@ -203,15 +264,41 @@ impl WaylandBlurManager {
             }
         } else {
             // GTK 4.12–4.16 fallback: commit the foreign `wl_surface` directly.
-            // SAFETY: `wl_surf_ptr` is GDK's live `struct wl_surface *` proxy on `self.conn`.
+            // SAFETY: `wl_surf_ptr` is GDK's live `struct wl_surface *` proxy on `conn`.
             if let Ok(obj_id) = unsafe {
                 ObjectId::from_ptr(wl_surface::WlSurface::interface(), wl_surf_ptr.cast())
-            } && let Ok(wl_surf) = wl_surface::WlSurface::from_id(&self.conn, obj_id)
+            } && let Ok(wl_surf) = wl_surface::WlSurface::from_id(conn, obj_id)
             {
                 wl_surf.commit();
             }
         }
-        let _ = self.conn.flush();
+    }
+
+    /// Flush queued foreign Wayland blur protocol requests once after a batch update.
+    pub fn flush(&self) {
+        let _ = self.shared.borrow().conn.flush();
+    }
+
+    /// Synchronously release any bound `ext_background_effect_surface_v1` handle for `window`
+    /// via the active main-thread [`WaylandBlurManager`] (if any), flushing the destroy request
+    /// before `WidgetExt::unrealize` destroys the underlying `wl_surface`.
+    ///
+    /// Instant no-op on GTK >= 4.22, headless, X11, or when `window` has no bound blur surface.
+    pub fn release_window_blur_if_bound(window: &gtk4::Window) {
+        let Some((_gdk_surf, _surf_ptr, wl_surf_ptr)) = wayland_surface_ptrs(window) else {
+            return;
+        };
+        let key = wl_surf_ptr as usize;
+        let _ = ACTIVE_BLUR_STATE.try_with(|slot| {
+            let Some(shared) = slot.borrow().as_ref().and_then(Weak::upgrade) else {
+                return;
+            };
+            if let Ok(mut inner) = shared.try_borrow_mut()
+                && inner.bound_surfaces.remove(&key).is_some()
+            {
+                let _ = inner.conn.flush();
+            }
+        });
     }
 
     /// Whether the active Wayland compositor advertised `ext_background_effect_manager_v1` blur support.
@@ -219,59 +306,44 @@ impl WaylandBlurManager {
         self.state.blur_supported
     }
 
-    /// Update native compositor blur region on a realized GTK4 window according to `enabled`.
-    pub fn sync_window_blur(&mut self, window: &gtk4::Window, enabled: bool) {
+    /// Update native compositor blur region on a realized GTK4 window without flushing the
+    /// Wayland connection. Returns `true` when protocol requests were enqueued and [`Self::flush`]
+    /// should be called after the batch finishes.
+    pub fn sync_window_blur_no_flush(&mut self, window: &gtk4::Window, enabled: bool) -> bool {
         if self.gdk_owns_surface_effect {
-            return;
+            return false;
         }
-        let Some(gdk_surf) = window.surface() else {
-            return;
+        let Some((gdk_surf, surf_ptr, wl_surf_ptr)) = wayland_surface_ptrs(window) else {
+            return false;
         };
-        let surf_ptr: *mut gdk4::ffi::GdkSurface = gdk_surf.to_glib_none().0;
-        if surf_ptr.is_null() {
-            return;
-        }
-
-        // SAFETY: `surf_ptr` is a valid `GdkSurface` GObject instance.
-        let is_wayland = unsafe {
-            g_type_check_instance_is_a(surf_ptr.cast::<c_void>(), gdk_wayland_surface_get_type())
-                != 0
-        };
-        if !is_wayland {
-            return;
-        }
-
-        // SAFETY: Verified `GdkWaylandSurface`.
-        let wl_surf_ptr = unsafe { gdk_wayland_surface_get_wl_surface(surf_ptr) };
-        if wl_surf_ptr.is_null() {
-            return;
-        }
 
         let key = wl_surf_ptr as usize;
+        let mut inner = self.shared.borrow_mut();
         if !enabled {
-            if let Some(effect) = self.bound_surfaces.remove(&key) {
+            if let Some(effect) = inner.bound_surfaces.remove(&key) {
                 effect.clear_blur_region();
-                self.commit_surface_blur(surf_ptr, wl_surf_ptr);
+                Self::commit_surface_blur(&inner.conn, surf_ptr, wl_surf_ptr);
+                return true;
             }
-            return;
+            return false;
         }
 
         let (Some(mgr), Some(comp)) = (&self.state.effect_mgr, &self.state.compositor) else {
-            return;
+            return false;
         };
 
-        if !self.bound_surfaces.contains_key(&key) {
-            // SAFETY: `wl_surf_ptr` is GDK's live `struct wl_surface *` proxy on `self.conn`.
+        if !inner.bound_surfaces.contains_key(&key) {
+            // SAFETY: `wl_surf_ptr` is GDK's live `struct wl_surface *` proxy on `inner.conn`.
             let Ok(obj_id) = (unsafe {
                 ObjectId::from_ptr(wl_surface::WlSurface::interface(), wl_surf_ptr.cast())
             }) else {
-                return;
+                return false;
             };
-            let Ok(wl_surf) = wl_surface::WlSurface::from_id(&self.conn, obj_id) else {
-                return;
+            let Ok(wl_surf) = wl_surface::WlSurface::from_id(&inner.conn, obj_id) else {
+                return false;
             };
             let effect = SurfaceBlurEffect::bind(mgr, &wl_surf, &self.qh);
-            self.bound_surfaces.insert(key, effect);
+            inner.bound_surfaces.insert(key, effect);
         }
 
         let rect = compute_blur_region_rect(
@@ -280,34 +352,40 @@ impl WaylandBlurManager {
             window.width(),
             window.height(),
         );
-        if let Some(effect) = self.bound_surfaces.get(&key) {
+        if let Some(effect) = inner.bound_surfaces.get(&key) {
             effect.set_blur_region(comp, &self.qh, &[rect]);
-            self.commit_surface_blur(surf_ptr, wl_surf_ptr);
+            Self::commit_surface_blur(&inner.conn, surf_ptr, wl_surf_ptr);
+            return true;
+        }
+        false
+    }
+
+    /// Update native compositor blur region on a realized GTK4 window according to `enabled`,
+    /// flushing the Wayland connection immediately when protocol requests were queued.
+    pub fn sync_window_blur(&mut self, window: &gtk4::Window, enabled: bool) {
+        if self.sync_window_blur_no_flush(window, enabled) {
+            self.flush();
         }
     }
 
-    /// Release any bound blur surface associated with `window` when unmapping.
+    /// Release any bound blur surface associated with `window` when unmapping without flushing
+    /// the Wayland connection. Returns `true` when a bound blur handle was removed.
+    pub fn release_window_blur_no_flush(&mut self, window: &gtk4::Window) -> bool {
+        let Some((_gdk_surf, _surf_ptr, wl_surf_ptr)) = wayland_surface_ptrs(window) else {
+            return false;
+        };
+        self.shared
+            .borrow_mut()
+            .bound_surfaces
+            .remove(&(wl_surf_ptr as usize))
+            .is_some()
+    }
+
+    /// Release any bound blur surface associated with `window` when unmapping, flushing the
+    /// Wayland connection immediately when a bound blur handle was removed.
     pub fn release_window_blur(&mut self, window: &gtk4::Window) {
-        let Some(gdk_surf) = window.surface() else {
-            return;
-        };
-        let surf_ptr: *mut gdk4::ffi::GdkSurface = gdk_surf.to_glib_none().0;
-        if surf_ptr.is_null() {
-            return;
-        }
-        // SAFETY: `surf_ptr` is a valid `GdkSurface` GObject instance.
-        let is_wayland = unsafe {
-            g_type_check_instance_is_a(surf_ptr.cast::<c_void>(), gdk_wayland_surface_get_type())
-                != 0
-        };
-        if !is_wayland {
-            return;
-        }
-        // SAFETY: Verified `GdkWaylandSurface`.
-        let wl_surf_ptr = unsafe { gdk_wayland_surface_get_wl_surface(surf_ptr) };
-        if !wl_surf_ptr.is_null() {
-            self.bound_surfaces.remove(&(wl_surf_ptr as usize));
-            let _ = self.conn.flush();
+        if self.release_window_blur_no_flush(window) {
+            self.flush();
         }
     }
 }

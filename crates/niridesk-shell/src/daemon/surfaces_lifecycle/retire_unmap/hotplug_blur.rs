@@ -115,11 +115,12 @@ impl ShellCoordinator {
         let Some(ref mut mgr) = self.blur_mgr else {
             return;
         };
+        let mut dirty = false;
         for win in self.rail.all_windows() {
             if rail_vis && win.is_visible() {
-                mgr.sync_window_blur(win.upcast_ref(), blur_on);
+                dirty |= mgr.sync_window_blur_no_flush(win.upcast_ref(), blur_on);
             } else {
-                mgr.release_window_blur(win.upcast_ref());
+                dirty |= mgr.release_window_blur_no_flush(win.upcast_ref());
             }
         }
         for (win, vis) in [
@@ -134,10 +135,13 @@ impl ShellCoordinator {
             (&self.polkit.window, polkit_vis),
         ] {
             if vis && win.is_visible() {
-                mgr.sync_window_blur(win.upcast_ref(), blur_on);
+                dirty |= mgr.sync_window_blur_no_flush(win.upcast_ref(), blur_on);
             } else {
-                mgr.release_window_blur(win.upcast_ref());
+                dirty |= mgr.release_window_blur_no_flush(win.upcast_ref());
             }
+        }
+        if dirty {
+            mgr.flush();
         }
     }
 }

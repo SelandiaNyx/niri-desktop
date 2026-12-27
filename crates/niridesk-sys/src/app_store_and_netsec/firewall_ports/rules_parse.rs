@@ -212,28 +212,33 @@ fn parse_ufw_tuple_lines(
         if toks.len() < 6 {
             continue;
         }
-        let action_spec = toks[0];
-        let proto = toks[1];
-        let dport = toks[2];
-        let dst = toks[3];
+        let action_spec = sanitize_single_line_bounded(toks[0], MAX_RULE_FIELD_CHARS);
+        let proto = sanitize_single_line_bounded(toks[1], MAX_RULE_FIELD_CHARS);
+        let dport = sanitize_single_line_bounded(toks[2], MAX_RULE_FIELD_CHARS);
+        let dst = sanitize_single_line_bounded(toks[3], MAX_RULE_FIELD_CHARS);
         let _sport = toks[4];
-        let src = toks[5];
+        let src = sanitize_single_line_bounded(toks[5], MAX_RULE_FIELD_CHARS);
+        if action_spec.is_empty() || proto.is_empty() || dport.is_empty() {
+            continue;
+        }
 
         let mut iface_dir: Option<&str> = None;
-        let mut iface_name: Option<&str> = None;
+        let mut iface_name: Option<String> = None;
         for &tok in &toks[6..] {
             if tok.starts_with("comment=") {
                 break;
             }
             if let Some(dev) = tok.strip_prefix("in_") {
                 iface_dir = Some("IN");
-                if !dev.is_empty() {
-                    iface_name = Some(dev);
+                let clean_dev = sanitize_single_line_bounded(dev, MAX_RULE_FIELD_CHARS);
+                if !clean_dev.is_empty() {
+                    iface_name = Some(clean_dev);
                 }
             } else if let Some(dev) = tok.strip_prefix("out_") {
                 iface_dir = Some("OUT");
-                if !dev.is_empty() {
-                    iface_name = Some(dev);
+                let clean_dev = sanitize_single_line_bounded(dev, MAX_RULE_FIELD_CHARS);
+                if !clean_dev.is_empty() {
+                    iface_name = Some(clean_dev);
                 }
             } else if tok == "in" {
                 iface_dir = Some("IN");
@@ -245,8 +250,11 @@ fn parse_ufw_tuple_lines(
         let (base_action, is_route) = if let Some(rest) = action_spec.strip_prefix("route:") {
             (rest, true)
         } else {
-            (action_spec, false)
+            (action_spec.as_str(), false)
         };
+        if base_action.is_empty() {
+            continue;
+        }
         let dir_label = if is_route {
             "FWD"
         } else {
@@ -257,13 +265,13 @@ fn parse_ufw_tuple_lines(
         let mut target = if dport == "any" {
             "Anywhere".to_string()
         } else if proto == "any" {
-            dport.to_string()
+            dport
         } else {
             format!("{dport}/{proto}")
         };
-        if dst != "0.0.0.0/0" && dst != "::/0" && dst != "any" {
+        if !dst.is_empty() && dst != "0.0.0.0/0" && dst != "::/0" && dst != "any" {
             if target == "Anywhere" {
-                target = dst.to_string();
+                target = dst;
             } else {
                 target = format!("{dst} {target}");
             }
@@ -282,14 +290,21 @@ fn parse_ufw_tuple_lines(
                 "Anywhere".to_string()
             }
         } else {
-            src.to_string()
+            src
         };
+
+        let target = sanitize_single_line_bounded(&target, MAX_RULE_FIELD_CHARS);
+        let action = sanitize_single_line_bounded(&action, MAX_RULE_FIELD_CHARS);
+        let from = sanitize_single_line_bounded(&from, MAX_RULE_FIELD_CHARS);
+        if target.is_empty() || action.is_empty() {
+            continue;
+        }
 
         out.push(FirewallPortRule {
             rule_num: Some(*next_num),
-            target: sanitize_single_line_bounded(&target, MAX_RULE_FIELD_CHARS),
-            action: sanitize_single_line_bounded(&action, MAX_RULE_FIELD_CHARS),
-            from: sanitize_single_line_bounded(&from, MAX_RULE_FIELD_CHARS),
+            target,
+            action,
+            from,
         });
         *next_num = next_num.saturating_add(1);
     }

@@ -262,12 +262,17 @@ fn count_active_vpn_tunnels_deduplicates_cases_namespaces_and_filters_inactive()
     // Unique active keys: `if:wg0`, `if:1111-aaaa`, `uuid:1111-aaaa`, `uuid:2222-bbbb`, `if:tun0`.
     assert_eq!(count_active_vpn_tunnels(&wg, &nm), 5);
 
-    // Current behavior: blank UUID on a deviceless active VPN still inserts `"uuid:"` once.
+    // Blank or whitespace-only UUIDs on deviceless active VPNs must be skipped (not inserted as "uuid:").
     let blank_uuid_nm = vec![
         make_nm("", "BlankA", None, true, true),
         make_nm("   ", "BlankB", Some("  "), true, true),
+        make_nm("\u{00A0}\u{3000}\t\n", "BlankC", None, true, true),
     ];
-    assert_eq!(count_active_vpn_tunnels(&[], &blank_uuid_nm), 1);
+    assert_eq!(count_active_vpn_tunnels(&[], &blank_uuid_nm), 0);
+
+    // Blank UUID with a valid device name still counts under the `if:` namespace.
+    let blank_uuid_with_dev = vec![make_nm("   ", "DevOnly", Some("wg9"), true, true)];
+    assert_eq!(count_active_vpn_tunnels(&[], &blank_uuid_with_dev), 1);
 }
 
 #[test]

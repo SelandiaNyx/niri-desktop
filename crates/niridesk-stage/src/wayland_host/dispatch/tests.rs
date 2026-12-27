@@ -8,19 +8,69 @@ use super::state::{
 
 #[test]
 fn clamps_fractional_scale_and_surface_dims_against_overflow() {
+    // Keep dispatch caps aligned with `output_manager` and `multi_output::geometry` (4.0× / 16 384 px).
+    assert_eq!(MIN_FRACTIONAL_SCALE_120, 60);
+    assert_eq!(MAX_FRACTIONAL_SCALE_120, 480);
+    assert_eq!(MAX_LOGICAL_SURFACE_DIM, 16_384);
+    assert_eq!(MAX_PHYSICAL_SURFACE_DIM, 16_384);
+
     assert_eq!(clamp_fractional_scale_120(0), MIN_FRACTIONAL_SCALE_120);
+    assert_eq!(clamp_fractional_scale_120(59), MIN_FRACTIONAL_SCALE_120);
+    assert_eq!(clamp_fractional_scale_120(60), 60);
     assert_eq!(clamp_fractional_scale_120(120), 120);
+    assert_eq!(clamp_fractional_scale_120(480), 480);
+    assert_eq!(clamp_fractional_scale_120(481), MAX_FRACTIONAL_SCALE_120);
+    assert_eq!(clamp_fractional_scale_120(960), MAX_FRACTIONAL_SCALE_120);
     assert_eq!(clamp_fractional_scale_120(u32::MAX), MAX_FRACTIONAL_SCALE_120);
 
+    assert_eq!(clamp_logical_dim(0), 0);
     assert_eq!(clamp_logical_dim(1920), 1920);
+    assert_eq!(clamp_logical_dim(16_384), MAX_LOGICAL_SURFACE_DIM);
+    assert_eq!(clamp_logical_dim(16_385), MAX_LOGICAL_SURFACE_DIM);
     assert_eq!(clamp_logical_dim(u32::MAX), MAX_LOGICAL_SURFACE_DIM);
 
     let mut state = StageWaylandState::new();
-    state.fractional_scale_120 = u32::MAX;
-    assert_eq!(
-        state.phys_size(i32::MAX, -50),
-        (MAX_PHYSICAL_SURFACE_DIM, 8)
-    );
+    for (scale_120, lw, lh, expected) in [
+        (0, 1920, 1080, (960, 540)),
+        (480, 1920, 1080, (7680, 4320)),
+        (480, 4096, 4096, (MAX_PHYSICAL_SURFACE_DIM, MAX_PHYSICAL_SURFACE_DIM)),
+        (481, 4097, 4097, (MAX_PHYSICAL_SURFACE_DIM, MAX_PHYSICAL_SURFACE_DIM)),
+        (960, 5000, 3000, (MAX_PHYSICAL_SURFACE_DIM, 12_000)),
+        (u32::MAX, i32::MAX, -50, (MAX_PHYSICAL_SURFACE_DIM, 4)),
+    ] {
+        state.fractional_scale_120 = scale_120;
+        assert_eq!(
+            state.phys_size(lw, lh),
+            expected,
+            "phys_size({lw}, {lh}) @ scale_120={scale_120}"
+        );
+    }
+}
+
+#[test]
+fn dispatch_caps_match_output_manager_and_multi_output_geometry() {
+    use crate::output_manager::OutputDescriptor;
+    use super::super::multi_output::safe_phys_size;
+
+    let mut state = StageWaylandState::new();
+    let mut desc = OutputDescriptor::new(1);
+    for scale_120 in [0, 60, 120, 180, 240, 480, 481, 960, u32::MAX] {
+        state.fractional_scale_120 = scale_120;
+        desc.fractional_scale_120 = scale_120;
+        for (lw, lh) in [(-50, 0), (1920, 1080), (4096, 4096), (16_384, 4000), (i32::MAX, i32::MAX)] {
+            let from_dispatch = state.phys_size(lw, lh);
+            assert_eq!(
+                from_dispatch,
+                desc.phys_size(lw, lh),
+                "dispatch vs OutputDescriptor mismatch for ({lw}, {lh}) @ {scale_120}"
+            );
+            assert_eq!(
+                from_dispatch,
+                safe_phys_size(lw, lh, scale_120),
+                "dispatch vs multi_output mismatch for ({lw}, {lh}) @ {scale_120}"
+            );
+        }
+    }
 }
 
 #[test]

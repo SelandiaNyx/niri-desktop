@@ -177,7 +177,7 @@ pub(super) fn bluez_toggle_success_toast(desired: bool, loc: UiLocale) -> &'stat
         tr(
             loc,
             "已关闭 BlueZ 实验电量报告并重载蓝牙服务。",
-            "Disabled BlueZ Experimental battery reporting.",
+            "Disabled BlueZ Experimental battery reporting and reloaded bluetooth.service.",
         )
     }
 }

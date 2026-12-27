@@ -23,15 +23,17 @@ fn is_bidi_invisible_or_control(ch: char) -> bool {
 /// Re-exported canonical single-line sanitizer for untrusted snapshot labels and backend errors.
 pub(in crate::domains::configs_audit::backup_reset) use crate::domains::sanitize::sanitize_single_line as sanitize_snapshot_display;
 
-/// Sanitize a user-provided snapshot label: collapse whitespace runs, strip the canonical 17
-/// invisible/Bidi/BOM/ZWSP and control characters, cap at 120 Unicode chars (without ellipsis for
-/// stored labels), and supply a localized fallback when empty.
+/// Sanitize a user-provided snapshot label: collapse Unicode whitespace runs (including CR/LF/TAB,
+/// VT, FF, and NEL before control filtering, matching `niridesk_sys::text_sanitize::sanitize_single_line`),
+/// strip the canonical 17 invisible/Bidi/BOM/ZWSP and remaining control characters, cap at 120 Unicode
+/// chars (without ellipsis for stored labels), and supply a localized fallback when empty.
 pub(super) fn sanitize_snapshot_label(raw: &str, loc: UiLocale) -> String {
     let mut out = String::new();
     let mut prev_ws = true;
     let mut char_count = 0usize;
     for ch in raw.chars() {
-        if matches!(ch, '\r' | '\n' | '\t') || (!ch.is_control() && ch.is_whitespace()) {
+        // Check whitespace BEFORE is_control() so CR/LF/TAB/VT/FF/NEL act as word separators.
+        if ch.is_whitespace() {
             if !prev_ws {
                 if char_count >= MAX_SNAPSHOT_LABEL_CHARS {
                     break;

@@ -22,7 +22,7 @@ mod toggles_and_restore;
 #[cfg(test)]
 mod tests;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use niridesk_design::all_presets;
 use niridesk_ipc::{IpcClient, MonkeyProbeReport, ShellStateSnapshot};
@@ -33,6 +33,18 @@ use self::theme_storm::{run_locale_cycle, run_theme_preset_storm};
 use self::toggles_and_restore::{restore_initial_stage5_state, run_wave_4_5_toggles_and_clamping};
 use super::helpers::{close_all_interactive_surfaces, wait_for_reclaim_settled};
 use super::types::{LatencyTracker, MonkeyConfig, MonkeyHarnessError, MonkeyRng, StageReport};
+
+/// Gentle pacing delay between strip rebuilds and theme hot-swaps on a live/nested compositor.
+/// Returns `None` for fast in-memory mock tests (`reclaim_settle_ms == 0 && !wayland_input`).
+pub(super) fn stage5_pace_delay(config: &MonkeyConfig) -> Option<Duration> {
+    if config.wayland_input {
+        Some(Duration::from_millis(6))
+    } else if config.reclaim_settle_ms > 0 {
+        Some(Duration::from_millis(4))
+    } else {
+        None
+    }
+}
 
 pub(super) struct Stage5Outcome {
     pub report: StageReport,
@@ -108,7 +120,14 @@ pub(super) async fn run_stage_5_theme_dock_locale_storm(
     .await?;
 
     // Restore original rail style, visibility, dock edge, locale, theme preset, and polarity cleanly.
-    restore_initial_stage5_state(config, client, initial_snapshot, &mut latency).await?;
+    restore_initial_stage5_state(
+        config,
+        client,
+        initial_snapshot,
+        &mut latency,
+        &mut failures,
+    )
+    .await?;
 
     close_all_interactive_surfaces(client, &config.socket_path).await?;
     let post_health =
@@ -128,7 +147,10 @@ pub(super) async fn run_stage_5_theme_dock_locale_storm(
     let summary = latency.summarize();
     let report = StageReport {
         stage_number: 5,
-        name: "Spatial Glass v2 Island Matrix, Dual-Locale & 36-Variant Theme Storm".to_string(),
+        name: format!(
+            "Spatial Glass v2 Island Matrix, Dual-Locale & {}-Preset ({cycles}-Swap) Theme Storm",
+            presets.len()
+        ),
         passed: failures.is_empty(),
         operations: summary.count,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -146,4 +168,30 @@ pub(super) async fn run_stage_5_theme_dock_locale_storm(
         presets_seen: coverage.presets_seen.into_iter().collect(),
         profiles_seen: coverage.profiles_seen.into_iter().collect(),
     })
+}
+
+#[cfg(test)]
+mod pace_tests {
+    use super::*;
+    use crate::monkey::types::MonkeyThresholds;
+    use std::path::PathBuf;
+
+    #[test]
+    fn stage5_pace_delay_skips_mocks_and_paces_live_and_nested() {
+        let cfg = |wayland_input, reclaim_settle_ms| MonkeyConfig {
+            socket_path: PathBuf::from("/nonexistent.sock"),
+            seed: 1,
+            rounds: 1,
+            warmup_ops: 0,
+            jitter_max_ms: 0,
+            reclaim_settle_ms,
+            dbus_address: None,
+            wayland_input,
+            report_path: None,
+            thresholds: MonkeyThresholds::default(),
+        };
+        assert_eq!(stage5_pace_delay(&cfg(false, 0)), None);
+        assert_eq!(stage5_pace_delay(&cfg(false, 850)), Some(Duration::from_millis(4)));
+        assert_eq!(stage5_pace_delay(&cfg(true, 850)), Some(Duration::from_millis(6)));
+    }
 }

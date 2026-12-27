@@ -663,3 +663,89 @@ fn scan_desktop_apps_in_scopes_visited_dirs_per_root_and_breaks_intra_root_loops
         ]
     );
 }
+
+#[test]
+fn renamed_shadow_dedup_folds_sparse_name_zh_without_merging_distinct_localized_apps() {
+    let tmp = TempDir::new("renamed_zh");
+    let root_user = tmp.path().join("user_apps");
+    let root_sys = tmp.path().join("sys_apps");
+    let wrapper = tmp.path().join("bins/wrapper");
+    write_exec_stub(&wrapper);
+    let w = wrapper.display();
+
+    // 1. Cross-root sparse user override (no `Name[zh_CN]`, different flags) wins over system.
+    write_file(
+        &root_user.join("echo-user.desktop"),
+        &format!(
+            "[Desktop Entry]\nType=Application\nName=Echo\nIcon=echo\nStartupWMClass=Echo\nExec={w} --user\n"
+        ),
+    );
+    write_file(
+        &root_sys.join("echo-sys.desktop"),
+        &format!(
+            "[Desktop Entry]\nType=Application\nName=Echo\nName[zh_CN]=回声\nIcon=echo\nStartupWMClass=Echo\nExec={w} --sys\n"
+        ),
+    );
+
+    // 2. Same-root renamed shadow with equal metadata except `Name[zh_CN]`: richer entry wins.
+    write_file(
+        &root_sys.join("gamma-a.desktop"),
+        &format!(
+            "[Desktop Entry]\nType=Application\nName=Gamma\nIcon=gamma\nStartupWMClass=Gamma\nExec={w} --ga\n"
+        ),
+    );
+    write_file(
+        &root_sys.join("gamma-b.desktop"),
+        &format!(
+            "[Desktop Entry]\nType=Application\nName=Gamma\nName[zh_CN]=伽马\nIcon=gamma\nStartupWMClass=Gamma\nExec={w} --gb\n"
+        ),
+    );
+
+    // 3. Distinct localized apps sharing a wrapper `exec_bin` stay separate even with sparse override.
+    write_file(
+        &root_user.join("wrap-user.desktop"),
+        &format!(
+            "[Desktop Entry]\nType=Application\nName=Client\nIcon=client\nStartupWMClass=Client\nExec={w} --cu\n"
+        ),
+    );
+    write_file(
+        &root_sys.join("wrap-a.desktop"),
+        &format!(
+            "[Desktop Entry]\nType=Application\nName=Client\nName[zh_CN]=客户端甲\nIcon=client\nStartupWMClass=Client\nExec={w} --ca\n"
+        ),
+    );
+    write_file(
+        &root_sys.join("wrap-b.desktop"),
+        &format!(
+            "[Desktop Entry]\nType=Application\nName=Client\nName[zh_CN]=客户端乙\nIcon=client\nStartupWMClass=Client\nExec={w} --cb\n"
+        ),
+    );
+
+    // 4. Same-root distinct localized apps sharing a wrapper stay separate (no sparse override).
+    write_file(
+        &root_sys.join("dual-a.desktop"),
+        &format!(
+            "[Desktop Entry]\nType=Application\nName=Dual\nName[zh_CN]=双子甲\nIcon=dual\nStartupWMClass=Dual\nExec={w} --da\n"
+        ),
+    );
+    write_file(
+        &root_sys.join("dual-b.desktop"),
+        &format!(
+            "[Desktop Entry]\nType=Application\nName=Dual\nName[zh_CN]=双子乙\nIcon=dual\nStartupWMClass=Dual\nExec={w} --db\n"
+        ),
+    );
+
+    let apps = scan_desktop_apps_in(&[root_user, root_sys]);
+    let ids: Vec<&str> = apps.iter().map(|a| a.desktop_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "wrap-user.desktop",
+            "wrap-b.desktop",
+            "dual-a.desktop",
+            "dual-b.desktop",
+            "echo-user.desktop",
+            "gamma-b.desktop",
+        ]
+    );
+}

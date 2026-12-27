@@ -15,6 +15,7 @@ pub(super) const ROUTE_DROPDOWN_MAX_CHARS: i32 = 18;
 pub(super) fn format_stream_count(count: usize, locale: UiLocale) -> String {
     match locale {
         UiLocale::ZhCn => format!("{count} 个活动音频流"),
+        UiLocale::EnUs if count == 1 => "1 Active Stream".to_string(),
         UiLocale::EnUs => format!("{count} Active Streams"),
     }
 }
@@ -53,8 +54,10 @@ pub(super) fn format_quantum_choice_label(
         (256, UiLocale::EnUs) => format!("256 ({ms:.1}ms Ultra-Low)"),
         (512, UiLocale::ZhCn) => format!("512 ({ms:.1}ms 均衡)"),
         (512, UiLocale::EnUs) => format!("512 ({ms:.1}ms Balanced)"),
-        (_, UiLocale::ZhCn) => format!("{q} ({ms:.1}ms 节能)"),
-        (_, UiLocale::EnUs) => format!("{q} ({ms:.1}ms Power-Save)"),
+        (1024, UiLocale::ZhCn) => format!("1024 ({ms:.1}ms 节能)"),
+        (1024, UiLocale::EnUs) => format!("1024 ({ms:.1}ms Power-Save)"),
+        (_, UiLocale::ZhCn) => format!("{q} ({ms:.1}ms 自定义)"),
+        (_, UiLocale::EnUs) => format!("{q} ({ms:.1}ms Custom)"),
     }
 }
 

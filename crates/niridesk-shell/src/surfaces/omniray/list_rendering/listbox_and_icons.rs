@@ -7,7 +7,7 @@
 //! - **Does NOT own**: Right-pane preview builders (`preview_items_media`, `preview_items_tools`)
 //!   or OKLCH color swatch rendering (`color_swatches`).
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
@@ -15,6 +15,7 @@ use niridesk_design::tr;
 use niridesk_ipc::{RailStyle, UiLocale};
 use niridesk_sys::DesktopAppEntry;
 use niridesk_sys::apps_and_store::SnippetCommand;
+use niridesk_sys::fs_safe::read_bytes_bounded_strict;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::super::power_modes::format_rss_human;
@@ -23,7 +24,8 @@ use super::super::query_engine::{
 };
 use super::super::sanitize::sanitize_single_line;
 use crate::state::{UiEvent, format_bytes_human};
-use crate::surfaces::clear_listbox_rows;
+use crate::surfaces::rail::bundled_icons::rasterize_svg_rgba8;
+use crate::surfaces::{clear_listbox_rows, decode_file_to_rgba_bounded};
 
 /// Lightweight main-loop action callbacks passed into preview footer buttons for local
 /// power-mode actions that do not require new `UiEvent` variants in `state.rs`.
@@ -85,19 +87,12 @@ pub(crate) fn populate_omni_listbox(
             OmniItem::Clipboard(clip) => {
                 user_content_title = true;
                 let label = if clip.mime_type.starts_with("image/") {
+                    let sz = format_bytes_human(clip.payload_len);
                     match (clip.dimensions(), locale) {
-                        (Some((w, h)), UiLocale::ZhCn) => {
-                            format!("图像 {w}×{h} ({})", format_bytes_human(clip.payload_len))
-                        }
-                        (Some((w, h)), UiLocale::EnUs) => {
-                            format!("Image {w}×{h} ({})", format_bytes_human(clip.payload_len))
-                        }
-                        (None, UiLocale::ZhCn) => {
-                            format!("图像数据 ({})", format_bytes_human(clip.payload_len))
-                        }
-                        (None, UiLocale::EnUs) => {
-                            format!("Image Data ({})", format_bytes_human(clip.payload_len))
-                        }
+                        (Some((w, h)), UiLocale::ZhCn) => format!("图像 {w}×{h} ({sz})"),
+                        (Some((w, h)), UiLocale::EnUs) => format!("Image {w}×{h} ({sz})"),
+                        (None, UiLocale::ZhCn) => format!("图像数据 ({sz})"),
+                        (None, UiLocale::EnUs) => format!("Image Data ({sz})"),
                     }
                 } else {
                     let raw_prev = clip.text_preview.as_deref().unwrap_or("");
@@ -330,12 +325,53 @@ pub(crate) fn populate_omni_listbox(
 }
 
 /// Pure CPU `Send` bitmap decoded off the GTK main thread for zero-stall icon caching.
+#[derive(Clone)]
 pub(crate) struct DecodedIconBitmap {
     pub(crate) width: i32,
     pub(crate) height: i32,
     pub(crate) has_alpha: bool,
     pub(crate) rowstride: usize,
     pub(crate) pixels: Vec<u8>,
+}
+
+const MAX_ICON_SVG_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ICON_RASTER_BYTES: u64 = 4 * 1024 * 1024;
+
+fn has_recognized_icon_extension(path: &Path) -> bool {
+    const EXTS: [&str; 8] = ["svg", "svgz", "png", "xpm", "ico", "webp", "jpg", "jpeg"];
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| EXTS.iter().any(|k| ext.eq_ignore_ascii_case(k)))
+}
+
+fn is_svg_icon_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"))
+}
+
+/// Validate `path` is an absolute regular image file (or symlink chain to one) with no NUL/`..`.
+fn resolve_safe_icon_file(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().as_encoded_bytes().contains(&0)
+        || !path.is_absolute()
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+        || !has_recognized_icon_extension(path)
+    {
+        return None;
+    }
+    let ft = std::fs::symlink_metadata(path).ok()?.file_type();
+    if ft.is_file() {
+        return Some(path.to_path_buf());
+    }
+    if !ft.is_symlink() {
+        return None;
+    }
+    let target = std::fs::canonicalize(path).ok()?;
+    if target.as_os_str().as_encoded_bytes().contains(&0) || !has_recognized_icon_extension(&target)
+    {
+        return None;
+    }
+    std::fs::symlink_metadata(&target).ok()?.file_type().is_file().then_some(target)
 }
 
 /// Resolve a non-symbolic desktop icon name to its on-disk path on the GTK main thread
@@ -362,66 +398,42 @@ pub(crate) fn resolve_app_icon_path(theme: &gtk4::IconTheme, icon_name: &str) ->
     file.path()
 }
 
-/// Decode a desktop icon file strictly on CPU (`GdkPixbuf`) into an owned `Send` bitmap.
-/// Safe to execute inside `gio::spawn_blocking` so SVG/PNG decoding never stalls the GTK main loop.
+/// Decode a desktop icon file strictly on CPU into an owned `Send` RGBA8 bitmap.
+/// Uses in-process `librsvg` (via `rasterize_svg_rgba8`) for `.svg`/`.svgz` to avoid Arch
+/// `gdk-pixbuf 2.44`'s `libglycin-2` thread bursts, and `O_NOFOLLOW` bounded reads for all files.
 pub(crate) fn decode_icon_bitmap_from_path(path: &Path) -> Option<DecodedIconBitmap> {
-    let pb = gdk4::gdk_pixbuf::Pixbuf::from_file_at_scale(
-        path,
-        APP_ICON_CACHE_SIZE,
-        APP_ICON_CACHE_SIZE,
-        true,
-    )
-    .ok()?;
-    let width = pb.width();
-    let height = pb.height();
-    let has_alpha = pb.has_alpha();
-    let rowstride = usize::try_from(pb.rowstride()).ok()?;
-    let pixels = pb.read_pixel_bytes().to_vec();
-    let bpp = if has_alpha { 4usize } else { 3usize };
-    let min_row_bytes = usize::try_from(width).ok()?.checked_mul(bpp)?;
-    let h_minus_1 = usize::try_from(height.checked_sub(1)?).ok()?;
-    let min_len = h_minus_1.checked_mul(rowstride)?.checked_add(min_row_bytes)?;
-    if width <= 0 || height <= 0 || rowstride < min_row_bytes || pixels.len() < min_len {
+    let read_path = resolve_safe_icon_file(path)?;
+    let (width, height, pixels) = if is_svg_icon_path(path) || is_svg_icon_path(&read_path) {
+        let bytes = read_bytes_bounded_strict(&read_path, MAX_ICON_SVG_BYTES, true).ok()?;
+        let dim = u16::try_from(APP_ICON_CACHE_SIZE).ok()?;
+        let (w, h, px) = rasterize_svg_rgba8(&bytes, dim, dim, None)?;
+        (i32::from(w), i32::from(h), px)
+    } else {
+        let (px, w, h) = decode_file_to_rgba_bounded(&read_path, APP_ICON_CACHE_SIZE, APP_ICON_CACHE_SIZE, MAX_ICON_RASTER_BYTES)?;
+        (i32::try_from(w).ok()?, i32::try_from(h).ok()?, px)
+    };
+    let rowstride = usize::try_from(width).ok()?.checked_mul(4)?;
+    if width <= 0 || height <= 0 || pixels.len() < rowstride.checked_mul(usize::try_from(height).ok()?)? {
         return None;
     }
-    Some(DecodedIconBitmap {
-        width,
-        height,
-        has_alpha,
-        rowstride,
-        pixels,
-    })
+    Some(DecodedIconBitmap { width, height, has_alpha: true, rowstride, pixels })
 }
 
 /// Wrap an already-decoded CPU bitmap into a `gdk4::MemoryTexture` without DMA-BUF retention.
 pub(crate) fn texture_from_decoded_bitmap(bmp: DecodedIconBitmap) -> gdk4::Texture {
-    let fmt = if bmp.has_alpha {
-        gdk4::MemoryFormat::R8g8b8a8
-    } else {
-        gdk4::MemoryFormat::R8g8b8
-    };
-    gdk4::MemoryTexture::new(
-        bmp.width,
-        bmp.height,
-        fmt,
-        &glib::Bytes::from_owned(bmp.pixels),
-        bmp.rowstride,
-    )
-    .upcast::<gdk4::Texture>()
-}
-
-fn load_pixbuf_as_memory_texture(path: &Path) -> Option<gdk4::Texture> {
-    decode_icon_bitmap_from_path(path).map(texture_from_decoded_bitmap)
+    let fmt = if bmp.has_alpha { gdk4::MemoryFormat::R8g8b8a8 } else { gdk4::MemoryFormat::R8g8b8 };
+    gdk4::MemoryTexture::new(bmp.width, bmp.height, fmt, &glib::Bytes::from_owned(bmp.pixels), bmp.rowstride)
+        .upcast::<gdk4::Texture>()
 }
 
 pub(crate) fn rasterize_app_icon_texture(
     theme: &gtk4::IconTheme,
     icon_name: &str,
 ) -> Option<gdk4::Texture> {
-    // Rasterize strictly on CPU via GdkPixbuf -> MemoryTexture instead of calling
-    // `GskRenderer::render_texture`, which retains a kernel `/dmabuf:` FD per icon in Mesa/GSK.
+    // Rasterize strictly on CPU -> MemoryTexture instead of `GskRenderer::render_texture`, which
+    // retains a kernel `/dmabuf:` FD per icon in Mesa/GSK.
     let path = resolve_app_icon_path(theme, icon_name)?;
-    load_pixbuf_as_memory_texture(&path)
+    decode_icon_bitmap_from_path(&path).map(texture_from_decoded_bitmap)
 }
 
 fn make_omni_icon_image_with_theme(

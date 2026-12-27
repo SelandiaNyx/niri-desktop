@@ -5,13 +5,16 @@
 //! deferred unmap timers ([`crate::daemon::surfaces_lifecycle::retire_unmap`]).
 //!
 //! ## Safety & Frame-Clock Invariants
-//! - When handing keyboard focus to an external top-level window (Studio), pending
-//!   `KeyboardMode::None` changes are flushed and retired overlay input regions are cleared
-//!   synchronously without forcing an immediate swapchain unmap (`GDK_FRAME_PREPARING`).
-//! - `RefCell` borrows of `ShellCoordinator` MUST be dropped before scheduling deferred unmaps
-//!   or eco-idle trim timers.
+//! - When handing keyboard focus to a real external Studio window (`spawn_studio_process && !ephemeral`),
+//!   pending `KeyboardMode::None` releases are flushed and retired overlay input regions are cleared
+//!   without forcing an immediate swapchain unmap (`GDK_FRAME_PREPARING`), while Wayland display
+//!   flushing is coalesced onto `idle_add_local_once` to avoid synchronous socket `EAGAIN`.
+//! - In ephemeral or non-spawning probe mode, keyboard-mode release and empty input-region masking
+//!   stay deferred to the main-loop idle queue.
+//! - `RefCell` borrows of `ShellCoordinator` MUST be dropped before scheduling deferred unmaps,
+//!   keyboard-mode flushes, display flushes, or eco-idle trim timers.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -25,6 +28,41 @@ use crate::daemon::stage_rail_bridge::schedule_or_cancel_eco_idle_trim;
 use crate::daemon::{STUDIO_APP_ID, ShellCoordinator};
 use crate::state::BackendCommand;
 use crate::wayland_bridge::apply_empty_input_region;
+
+thread_local! {
+    static DISPLAY_FLUSH_QUEUED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether handing focus to Studio should synchronously drain `pending_kb_modes` and clear
+/// retired overlay input regions before sending `OpenStudio` / `FocusWindow`.
+///
+/// Non-spawning probe calls and ephemeral sessions never hand focus to a real external Studio
+/// window, so their cleanup stays coalesced onto the main-loop idle queue.
+pub(super) const fn should_flush_external_focus_sync(
+    spawn_studio_process: bool,
+    ephemeral: bool,
+) -> bool {
+    spawn_studio_process && !ephemeral
+}
+
+/// Coalesce Wayland display flushes onto a single `idle_add_local_once` turn so back-to-back
+/// Studio focus handoffs never issue synchronous `DisplayExt::flush` calls that trigger `EAGAIN`.
+fn schedule_coalesced_display_flush() {
+    if !gtk4_layer_shell::is_supported() {
+        return;
+    }
+    DISPLAY_FLUSH_QUEUED.with(|queued| {
+        if queued.replace(true) {
+            return;
+        }
+        glib::idle_add_local_once(|| {
+            DISPLAY_FLUSH_QUEUED.with(|q| q.set(false));
+            if let Some(display) = gdk4::Display::default() {
+                DisplayExt::flush(&display);
+            }
+        });
+    });
+}
 
 /// Pure transition plan computed for a `ShellSurface::Studio` visibility request.
 #[derive(Debug)]
@@ -145,10 +183,20 @@ impl ShellCoordinator {
         find_studio_window_in(&self.model.niri.windows)
     }
 
-    /// Synchronously release pending Wayland keyboard grabs (`KeyboardMode::None`) and clear
-    /// pointer input masks for retired overlays right before focusing an external window like
-    /// Studio, without forcing an immediate swapchain unmap (`GDK_FRAME_PREPARING`).
-    pub(super) fn flush_retired_overlays_for_external_focus(&mut self) {
+    /// Release pending Wayland keyboard grabs (`KeyboardMode::None`) and clear pointer input
+    /// masks for retired overlays right before focusing a real external Studio window, without
+    /// forcing an immediate swapchain unmap (`GDK_FRAME_PREPARING`) or synchronous socket flush.
+    ///
+    /// Returns `true` when Wayland state changed and the caller should schedule a coalesced
+    /// [`schedule_coalesced_display_flush`] after dropping its `RefCell` borrow.
+    pub(super) fn flush_retired_overlays_for_external_focus(
+        &mut self,
+        spawn_studio_process: bool,
+    ) -> bool {
+        if !should_flush_external_focus_sync(spawn_studio_process, self.model.ephemeral) {
+            return false;
+        }
+        let mut touched_wayland = !self.pending_kb_modes.is_empty();
         self.flush_pending_keyboard_modes();
         let overlay_windows: [(&'static str, gtk4::ApplicationWindow); 6] = [
             ("niridesk-omniray", self.omniray.window.clone()),
@@ -164,13 +212,10 @@ impl ShellCoordinator {
                 && self.input_region_cleared.insert(key)
             {
                 apply_empty_input_region(&win);
+                touched_wayland = true;
             }
         }
-        if gtk4_layer_shell::is_supported()
-            && let Some(display) = gdk4::Display::default()
-        {
-            DisplayExt::flush(&display);
-        }
+        touched_wayland && gtk4_layer_shell::is_supported()
     }
 
     /// Open or focus NiriDesk Studio and deep-jump directly to `(tab, card_id)`.
@@ -180,10 +225,11 @@ impl ShellCoordinator {
         card_id: String,
         spawn_studio_process: bool,
     ) -> bool {
-        let sibling_unmaps = {
+        let (sibling_unmaps, need_display_flush) = {
             let mut this = rc_self.borrow_mut();
             let sibling_unmaps = this.close_sibling_overlays("niridesk-studio");
-            this.flush_retired_overlays_for_external_focus();
+            let need_display_flush =
+                this.flush_retired_overlays_for_external_focus(spawn_studio_process);
 
             // Forward `--tab <slug> --card <id>` even when Studio is already running on the
             // current or another Niri workspace, then emit `FocusWindow` so the backend awaits
@@ -206,8 +252,12 @@ impl ShellCoordinator {
                 surface: "niridesk-studio".to_string(),
                 visible: true,
             });
-            sibling_unmaps
+            (sibling_unmaps, need_display_flush)
         };
+        Self::schedule_keyboard_mode_flush(rc_self);
+        if need_display_flush {
+            schedule_coalesced_display_flush();
+        }
         for (key, seq, win) in sibling_unmaps {
             Self::schedule_deferred_unmap(rc_self, key, seq, win);
         }
@@ -223,7 +273,7 @@ impl ShellCoordinator {
         action: SurfaceAction,
         spawn_studio_process: bool,
     ) -> bool {
-        let (target_open, sibling_unmaps) = {
+        let (target_open, sibling_unmaps, need_display_flush) = {
             let mut this = rc_self.borrow_mut();
             let studio_win = this.find_studio_window();
             let currently_open = this.open_interactive.contains("niridesk-studio");
@@ -236,12 +286,12 @@ impl ShellCoordinator {
                 studio_win.as_ref(),
                 currently_open,
             );
-            let sibling_unmaps = if plan.close_siblings_and_flush {
+            let (sibling_unmaps, need_display_flush) = if plan.close_siblings_and_flush {
                 let unmaps = this.close_sibling_overlays("niridesk-studio");
-                this.flush_retired_overlays_for_external_focus();
-                unmaps
+                let flush = this.flush_retired_overlays_for_external_focus(spawn_studio_process);
+                (unmaps, flush)
             } else {
-                Vec::new()
+                (Vec::new(), false)
             };
             for cmd in plan.commands {
                 this.backend.send(cmd);
@@ -259,12 +309,29 @@ impl ShellCoordinator {
                 surface: "niridesk-studio".to_string(),
                 visible: plan.target_open,
             });
-            (plan.target_open, sibling_unmaps)
+            (plan.target_open, sibling_unmaps, need_display_flush)
         };
+        Self::schedule_keyboard_mode_flush(rc_self);
+        if need_display_flush {
+            schedule_coalesced_display_flush();
+        }
         for (key, seq, win) in sibling_unmaps {
             Self::schedule_deferred_unmap(rc_self, key, seq, win);
         }
         schedule_or_cancel_eco_idle_trim(rc_self);
         target_open
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_flush_external_focus_sync;
+
+    #[test]
+    fn external_focus_sync_flush_only_runs_for_real_non_ephemeral_studio_handoff() {
+        assert!(should_flush_external_focus_sync(true, false));
+        assert!(!should_flush_external_focus_sync(false, false));
+        assert!(!should_flush_external_focus_sync(true, true));
+        assert!(!should_flush_external_focus_sync(false, true));
     }
 }

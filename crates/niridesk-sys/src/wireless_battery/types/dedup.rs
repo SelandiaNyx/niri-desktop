@@ -157,16 +157,16 @@ pub fn deduplicate_battery_devices(
     out
 }
 
-/// Sort devices cleanly: readable devices lowest `percent` first, then `needs_udev_permission`
-/// devices, tie-broken alphabetically by `name` (then `id`).
+/// Sort devices cleanly: readable devices lowest `percent` first (with `None` explicitly after
+/// `Some(255)` so missing readings never collide with un-clamped values), then
+/// `needs_udev_permission` devices, tie-broken alphabetically by `name` (then `id`).
 pub fn sort_battery_devices(devices: &mut [WirelessBatteryDevice]) {
     devices.sort_by(|a, b| {
         a.needs_udev_permission
             .cmp(&b.needs_udev_permission)
             .then_with(|| {
-                a.percent
-                    .unwrap_or(u8::MAX)
-                    .cmp(&b.percent.unwrap_or(u8::MAX))
+                (a.percent.is_none(), a.percent.unwrap_or(0))
+                    .cmp(&(b.percent.is_none(), b.percent.unwrap_or(0)))
             })
             .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
             .then_with(|| a.name.cmp(&b.name))

@@ -150,44 +150,30 @@ impl WallpaperSurface {
     /// GTK4's `64 MiB` (`2 × 32 MiB` @ 4K) wallpaper DMA-BUF surface once an external
     /// `Layer::Background` renderer (`niridesk-stage` / `niridesk-wallpaperd`) owns the screen.
     pub fn suspend_for_external(&mut self) {
-        self.load_seq.set(self.load_seq.get().wrapping_add(1));
+        let seq = self.load_seq.get().wrapping_add(1);
+        self.load_seq.set(seq);
         self.pic_a.set_paintable(gdk4::Paintable::NONE);
         self.pic_b.set_paintable(gdk4::Paintable::NONE);
         self.texture_cache.borrow_mut().clear();
         self.last_path = None;
         self.using_procedural.set(true);
-        let was_gl = crate::wayland_bridge::window_uses_gl_renderer(&self.window);
-        if self.window.is_visible() {
-            crate::surfaces::disarm_window_tooltip_query(&self.window);
-            self.window.set_visible(false);
-        }
-        self.window.set_opacity(1.0);
-        if self.window.is_realized() && !self.window.is_visible() {
-            if !self.window.is_mapped() {
-                WidgetExt::unrealize(&self.window);
-                if was_gl {
-                    crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
-                }
-                crate::daemon::trim_allocator_memory();
-            } else {
-                // Defer `unrealize` until after the active frame finishes unmapping so GTK4 never
-                // violates `GDK_FRAME_PREPARING`.
-                let win_w = self.window.downgrade();
-                glib::idle_add_local_once(move || {
-                    let Some(win) = win_w.upgrade() else {
-                        return;
-                    };
-                    if !win.is_visible() && !win.is_mapped() && win.is_realized() {
-                        let deferred_was_gl = crate::wayland_bridge::window_uses_gl_renderer(&win);
-                        WidgetExt::unrealize(&win);
-                        if deferred_was_gl {
-                            crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
-                        }
-                        crate::daemon::trim_allocator_memory();
-                    }
-                });
-            }
-        }
+        let seq_for_unmap = Rc::clone(&self.load_seq);
+        let seq_for_reclaim = Rc::clone(&self.load_seq);
+        let win_w = self.window.downgrade();
+        // Route hiding through `unmap_window_when_frame_idle` with `load_seq` generation guarding
+        // so rapid resume (`apply_wallpaper`) cancels a stale suspend and `set_visible(false)` is
+        // never invoked while a frame is incomplete or `GDK_FRAME_PREPARING`.
+        crate::surfaces::unmap_window_when_frame_idle(
+            self.window.clone(),
+            move || seq_for_unmap.get() == seq,
+            move || {
+                let Some(win) = win_w.upgrade() else {
+                    return;
+                };
+                win.set_opacity(1.0);
+                schedule_safe_wallpaper_unrealize(win.downgrade(), seq_for_reclaim, seq, 0);
+            },
+        );
     }
 
     /// Update fit mode, alignment, zoom, blur backdrop, or background color immediately
@@ -373,6 +359,73 @@ impl Drop for WallpaperSurface {
         // surface never mutates an orphaned ApplicationWindow still registered on the app.
         self.load_seq.set(self.load_seq.get().wrapping_add(1));
     }
+}
+
+const WALLPAPER_UNREALIZE_RETRY_MS: u64 = 24;
+const MAX_WALLPAPER_INCOMPLETE_RETRIES: u8 = 44;
+const MAX_WALLPAPER_PREPARING_RETRIES: u8 = 125;
+
+/// Disarm tooltips and unrealize a hidden/unmapped wallpaper window only after `GdkFrameClock`
+/// reports zero incomplete/`GDK_FRAME_PREPARING` frames, guarded by `load_seq`.
+fn schedule_safe_wallpaper_unrealize(
+    win_w: glib::WeakRef<gtk4::ApplicationWindow>,
+    load_seq: Rc<Cell<u64>>,
+    expected_seq: u64,
+    retries: u8,
+) {
+    let Some(win) = win_w.upgrade() else {
+        return;
+    };
+    if load_seq.get() != expected_seq || win.is_visible() || !win.is_realized() {
+        return;
+    }
+    let preparing = crate::surfaces::surface_is_frame_preparing(&win);
+    let busy = win.is_mapped() || preparing || crate::surfaces::surface_has_incomplete_frame(&win);
+    if busy {
+        let cap = if preparing {
+            MAX_WALLPAPER_PREPARING_RETRIES
+        } else {
+            MAX_WALLPAPER_INCOMPLETE_RETRIES
+        };
+        if retries < cap {
+            if retries == 0 && win.is_mapped() {
+                glib::idle_add_local_once(move || {
+                    schedule_safe_wallpaper_unrealize(
+                        win_w,
+                        load_seq,
+                        expected_seq,
+                        retries.saturating_add(1),
+                    );
+                });
+            } else {
+                glib::timeout_add_local_once(
+                    Duration::from_millis(WALLPAPER_UNREALIZE_RETRY_MS),
+                    move || {
+                        schedule_safe_wallpaper_unrealize(
+                            win_w,
+                            load_seq,
+                            expected_seq,
+                            retries.saturating_add(1),
+                        );
+                    },
+                );
+            }
+        } else {
+            tracing::warn!(
+                retries,
+                preparing,
+                "skipping wallpaper unrealize after frame-clock ceiling"
+            );
+        }
+        return;
+    }
+    crate::surfaces::disarm_window_tooltip_query(&win);
+    let was_gl = crate::wayland_bridge::window_uses_gl_renderer(&win);
+    WidgetExt::unrealize(&win);
+    if was_gl {
+        crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
+    }
+    crate::daemon::trim_allocator_memory();
 }
 
 // Flat GTK stack/picture refs + sequence guard (8 args) avoid a single-use swap struct.

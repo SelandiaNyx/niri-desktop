@@ -16,7 +16,6 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::{DaemonRequest, IpcClient, UiLocale};
 
-use crate::domains::sanitize::is_bidi_or_invisible_format;
 use crate::domains::{
     DomainCoordinator, clear_box_children, configure_ellipsize, safe_icon, set_pointer,
 };
@@ -31,56 +30,10 @@ const QUEUE_TITLE_MAX_CHARS: usize = 160;
 /// Maximum visible scalar values for playlist row path tooltips.
 const QUEUE_TOOLTIP_MAX_CHARS: usize = 512;
 
-/// Whitespace-first bounded Bidi/control sanitizer for untrusted wallpaper titles and paths
-/// rendered in GTK labels and tooltips.
-pub(super) fn sanitize_queue_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut out_chars = 0usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-
-    for c in raw.chars() {
-        // Collapse CR/LF/TAB and non-control whitespace before is_control() so words stay separated
-        // while C1 control whitespace like U+0085 is stripped.
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
-            if out_chars > 0 {
-                pending_space = true;
-            }
-            continue;
-        }
-        if is_bidi_or_invisible_format(c) || c.is_control() {
-            continue;
-        }
-        let needed = 1 + usize::from(pending_space);
-        if out_chars + needed > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_chars += 1;
-            pending_space = false;
-        }
-        out.push(c);
-        out_chars += 1;
-    }
-
-    if !truncated {
-        return out;
-    }
-    let keep = max_chars.saturating_sub(1);
-    while out_chars > keep && out.pop().is_some() {
-        out_chars -= 1;
-    }
-    while out.ends_with(' ') {
-        out.pop();
-    }
-    out.push('…');
-    out
-}
+/// Canonical whitespace-first bounded Bidi/control sanitizer (collapses Unicode whitespace
+/// including CR/LF/TAB, VT, FF, and NEL to `' '` before stripping remaining controls and the 17
+/// invisible/Bidi scalars, then truncates with `'…'`), re-exported from `domains::sanitize`.
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_queue_display_text;
 
 // Single internal call site (`playlist_schedule::card`); captures 9 weak widget/runtime/callback handles into the rebuilder closure.
 #[allow(clippy::too_many_arguments)]

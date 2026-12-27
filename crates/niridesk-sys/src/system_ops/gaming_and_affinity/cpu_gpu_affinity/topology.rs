@@ -151,11 +151,11 @@ pub fn classify_cpu_topology_entries(
         let primary_sib = sibs.first().copied().unwrap_or(s.cpu_id);
         let is_smt_sibling = sibs.len() >= 2 && s.cpu_id != primary_sib;
 
-        let is_eff = if has_pmu_hybrid {
+        let is_eff = if !pmu_e_set.is_empty() {
+            // Propagate E-core classification to SMT siblings whether both PMU masks are present
+            // or only E/LP-E masks (`cpu_atom`/`cpu_lowpower`) are populated.
             pmu_e_set.contains(&s.cpu_id)
                 || (is_smt_sibling && pmu_e_set.contains(&primary_sib))
-        } else if !pmu_e_set.is_empty() {
-            pmu_e_set.contains(&s.cpu_id)
         } else if let Some(cutoff) = freq_cutoff_khz {
             s.max_freq_khz.is_some_and(|f| f < cutoff)
         } else {

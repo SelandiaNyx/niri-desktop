@@ -16,6 +16,7 @@
 
 use niridesk_ipc::{DaemonRequest, DaemonResponse, IpcClient, ShellStateSnapshot};
 
+use super::stage5_pace_delay;
 use super::super::helpers::{ensure_rail_visible, fetch_health, fetch_snapshot_timed, timed_call};
 use super::super::types::{LatencyTracker, MonkeyConfig, MonkeyHarnessError};
 
@@ -215,14 +216,34 @@ pub(super) async fn run_wave_4_5_toggles_and_clamping(
     Ok(())
 }
 
+/// Asserts a Stage 5 restore IPC call returned `DaemonResponse::Ack`, recording errors.
+pub(super) fn check_restore_ack(
+    label: &str,
+    resp: &DaemonResponse,
+    failures: &mut Vec<String>,
+) {
+    match resp {
+        DaemonResponse::Ack { .. } => {}
+        DaemonResponse::Error { code, message } => {
+            failures.push(format!("Stage 5 restore {label} failed {code:?}: {message}"));
+        }
+        other => {
+            failures.push(format!(
+                "Stage 5 restore {label} expected Ack, got {other:?}"
+            ));
+        }
+    }
+}
+
 /// Restore original rail style, visibility, dock edge, locale, theme preset, and polarity.
 pub(super) async fn restore_initial_stage5_state(
     config: &MonkeyConfig,
     client: &mut IpcClient,
     initial_snapshot: &ShellStateSnapshot,
     latency: &mut LatencyTracker,
+    failures: &mut Vec<String>,
 ) -> Result<(), MonkeyHarnessError> {
-    let _ = timed_call(
+    let rail_style_resp = timed_call(
         client,
         &config.socket_path,
         DaemonRequest::SetRailStyle {
@@ -232,6 +253,11 @@ pub(super) async fn restore_initial_stage5_state(
         latency,
     )
     .await?;
+    check_restore_ack("SetRailStyle", &rail_style_resp, failures);
+    if let Some(delay) = stage5_pace_delay(config) {
+        tokio::time::sleep(delay).await;
+    }
+
     ensure_rail_visible(
         client,
         &config.socket_path,
@@ -239,7 +265,8 @@ pub(super) async fn restore_initial_stage5_state(
         latency,
     )
     .await?;
-    let _ = timed_call(
+
+    let edge_resp = timed_call(
         client,
         &config.socket_path,
         DaemonRequest::SetDockEdge {
@@ -248,7 +275,12 @@ pub(super) async fn restore_initial_stage5_state(
         latency,
     )
     .await?;
-    let _ = timed_call(
+    check_restore_ack("SetDockEdge", &edge_resp, failures);
+    if let Some(delay) = stage5_pace_delay(config) {
+        tokio::time::sleep(delay).await;
+    }
+
+    let locale_resp = timed_call(
         client,
         &config.socket_path,
         DaemonRequest::SetLocale {
@@ -257,7 +289,9 @@ pub(super) async fn restore_initial_stage5_state(
         latency,
     )
     .await?;
-    let _ = timed_call(
+    check_restore_ack("SetLocale", &locale_resp, failures);
+
+    let theme_resp = timed_call(
         client,
         &config.socket_path,
         DaemonRequest::ReloadTheme {
@@ -281,5 +315,49 @@ pub(super) async fn restore_initial_stage5_state(
         latency,
     )
     .await?;
+    check_restore_ack("ReloadTheme", &theme_resp, failures);
+    if let Some(delay) = stage5_pace_delay(config) {
+        tokio::time::sleep(delay).await;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use niridesk_ipc::ErrorCode;
+
+    #[test]
+    fn check_restore_ack_accepts_ack_and_records_errors() {
+        let mut failures = Vec::new();
+        check_restore_ack(
+            "SetDockEdge",
+            &DaemonResponse::Ack {
+                message: "rail_edge=left".to_string(),
+            },
+            &mut failures,
+        );
+        assert!(failures.is_empty());
+
+        check_restore_ack(
+            "SetLocale",
+            &DaemonResponse::Error {
+                code: ErrorCode::InternalError,
+                message: "boom".to_string(),
+            },
+            &mut failures,
+        );
+        check_restore_ack(
+            "ReloadTheme",
+            &DaemonResponse::Pong {
+                pid: 1,
+                protocol_version: 1,
+                timestamp_ns: 0,
+            },
+            &mut failures,
+        );
+        assert_eq!(failures.len(), 2);
+        assert!(failures[0].contains("SetLocale"));
+        assert!(failures[1].contains("ReloadTheme"));
+    }
 }

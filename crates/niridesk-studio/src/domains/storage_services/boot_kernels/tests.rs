@@ -12,7 +12,7 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::{BootKernelStatus, BootloaderKind, InstalledKernelEntry};
 
 use super::{
-    MAX_SNAPSHOT_DESC_BYTES, MAX_SNAPSHOT_DESC_CHARS, bootloader_label,
+    MAX_DEFAULT_KERNEL_CHARS, MAX_SNAPSHOT_DESC_BYTES, MAX_SNAPSHOT_DESC_CHARS, bootloader_label,
     default_snapshot_description, localize_snapper_type, resolve_default_kernel_display,
     sanitize_error_text, sanitize_snapper_display_field, sanitize_snapshot_description,
 };
@@ -92,6 +92,7 @@ fn boot_kernels_constants_satisfy_compile_time_invariants() {
     const { assert!(ALL_17_BIDI_CHARS.len() == 17) };
     const { assert!(MAX_BOOT_ERROR_CHARS >= 80) };
     const { assert!(MAX_BOOT_ERROR_CHARS <= 512) };
+    const { assert!(MAX_DEFAULT_KERNEL_CHARS == 160) };
     const { assert!(MAX_SNAPSHOT_DESC_CHARS == 200) };
     const { assert!(MAX_SNAPSHOT_DESC_BYTES == 800) };
     const { assert!(MAX_SNAPSHOT_DESC_CHARS * 4 <= MAX_SNAPSHOT_DESC_BYTES) };
@@ -453,43 +454,81 @@ fn resolve_default_kernel_display_follows_priority_and_fallback_rules() {
             let resolved = resolve_default_kernel_display(&status, loc);
             let expected = tr(loc, "未指定", "Unspecified");
             assert_eq!(resolved, expected);
-            assert_clean_single_line_copy(loc, resolved);
+            assert_clean_single_line_copy(loc, &resolved);
         }
     }
 
     // Empty/invisible-only `display_name` on the first `is_default` entry falls back to
     // sanitized `grub_default_entry`, or localized `"Unspecified"` when that is also blank/noise.
-    for blank in ["", "   \t\n  ", "\u{202E}\u{200B}\x07\u{FEFF}"] {
+    let all_17: String = ALL_17_BIDI_CHARS.iter().collect();
+    for blank in ["", "   \t\n  ", "\u{202E}\u{200B}\x07\u{FEFF}", all_17.as_str()] {
         let blank_default_name = make_boot_status(
             BootloaderKind::Grub,
             vec![make_kernel_entry("linux-blank", blank, false, true)],
-            Some("  \u{202E}saved-entry\n  "),
+            Some(&format!("  \u{202E}saved\r\nentry{all_17}\x07\t0  ")),
         );
-        assert_eq!(
-            resolve_default_kernel_display(&blank_default_name, UiLocale::EnUs),
-            "saved-entry"
-        );
+        let fallback_resolved =
+            resolve_default_kernel_display(&blank_default_name, UiLocale::EnUs);
+        assert_eq!(fallback_resolved, "saved entry 0");
+        assert_no_control_or_bidi(&fallback_resolved);
 
         let all_blank = make_boot_status(
             BootloaderKind::Grub,
             vec![make_kernel_entry("linux-blank", blank, false, true)],
-            Some(" \u{200B}\x07 "),
+            Some(&format!(" {all_17}\x07 ")),
         );
         for loc in UiLocale::ALL {
             let resolved = resolve_default_kernel_display(&all_blank, loc);
             assert_eq!(resolved, tr(loc, "未指定", "Unspecified"));
-            assert_clean_single_line_copy(loc, resolved);
+            assert_clean_single_line_copy(loc, &resolved);
         }
     }
 
-    // Outer controls/Bidi/whitespace are trimmed from a valid `display_name`.
+    // Outer AND interior whitespace/newlines/controls/17-char Bidi collapse cleanly.
     let noisy_default = make_boot_status(
         BootloaderKind::SystemdBoot,
-        vec![make_kernel_entry("linux", " \u{202E}Linux LTS\x07\n ", false, true)],
+        vec![make_kernel_entry(
+            "linux",
+            &format!(" \u{202E}Linux\r\nLTS\t6.12\u{0085}\u{00A0}\u{3000}x{all_17}\x07y\n "),
+            false,
+            true,
+        )],
         Some("fallback"),
     );
-    assert_eq!(
-        resolve_default_kernel_display(&noisy_default, UiLocale::EnUs),
-        "Linux LTS"
+    let collapsed = resolve_default_kernel_display(&noisy_default, UiLocale::EnUs);
+    assert_eq!(collapsed, "Linux LTS 6.12 xy");
+    assert_no_control_or_bidi(&collapsed);
+
+    // Each canonical Bidi/invisible char embedded inside `display_name` is stripped.
+    for ch in ALL_17_BIDI_CHARS {
+        let status = make_boot_status(
+            BootloaderKind::SystemdBoot,
+            vec![make_kernel_entry(
+                "linux-bidi",
+                &format!("Arch{ch}Linux"),
+                false,
+                true,
+            )],
+            Some("fallback"),
+        );
+        let resolved = resolve_default_kernel_display(&status, UiLocale::EnUs);
+        assert_eq!(resolved, "ArchLinux", "embedded bidi leaked: {ch:?}");
+        assert_no_control_or_bidi(&resolved);
+    }
+
+    // Overlong `display_name` truncates scalar-safely to `MAX_DEFAULT_KERNEL_CHARS` with `'…'`.
+    let overlong = make_boot_status(
+        BootloaderKind::Grub,
+        vec![make_kernel_entry(
+            "linux-long",
+            &"k".repeat(MAX_DEFAULT_KERNEL_CHARS + 25),
+            false,
+            true,
+        )],
+        Some("fallback"),
     );
+    let truncated = resolve_default_kernel_display(&overlong, UiLocale::EnUs);
+    assert_eq!(truncated.chars().count(), MAX_DEFAULT_KERNEL_CHARS);
+    assert!(truncated.ends_with('…'));
+    assert_no_control_or_bidi(&truncated);
 }

@@ -26,6 +26,10 @@ use crate::state::UiEvent;
 
 const UI_EVENT_BATCH_LIMIT: u8 = 4;
 const IPC_CALL_BATCH_LIMIT: u8 = 8;
+/// Run the IPC RPC pump at `HIGH` priority so replies stay well under the 16ms budget even
+/// during Cairo software repaints, while yielding every 8 calls (`IPC_CALL_BATCH_LIMIT`) so
+/// GDK's Wayland socket read/flush source runs cleanly between surface bursts.
+const IPC_CALL_PRIORITY: glib::Priority = glib::Priority::HIGH;
 
 /// Wait for either `SIGTERM` or `SIGINT`, logging registration errors explicitly.
 pub(super) async fn await_termination_signal() {
@@ -98,7 +102,7 @@ pub(super) fn spawn_ipc_call_pump(
     mut rx_ipc: mpsc::UnboundedReceiver<MainLoopIpcCall>,
 ) {
     let coord_ipc = Rc::clone(coord);
-    glib::MainContext::default().spawn_local_with_priority(glib::Priority::HIGH, async move {
+    glib::MainContext::default().spawn_local_with_priority(IPC_CALL_PRIORITY, async move {
         if std::env::var_os("NIRIDESK_PREWARM_OVERLAYS").is_some_and(|v| v == "1") {
             prewarm_overlay_surfaces_async(&coord_ipc).await;
         }
@@ -127,4 +131,16 @@ pub(super) fn spawn_ipc_call_pump(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IPC_CALL_BATCH_LIMIT, IPC_CALL_PRIORITY, UI_EVENT_BATCH_LIMIT};
+
+    #[test]
+    fn ipc_call_pump_keeps_high_priority_with_bounded_batch_yield() {
+        assert_eq!(IPC_CALL_PRIORITY, glib::Priority::HIGH);
+        assert_eq!(IPC_CALL_BATCH_LIMIT, 8);
+        assert_eq!(UI_EVENT_BATCH_LIMIT, 4);
+    }
 }

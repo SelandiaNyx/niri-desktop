@@ -17,7 +17,7 @@ use crate::style::{check_css_blacklist, generate_studio_css};
 use crate::window::{STUDIO_WINDOW_HEIGHT, STUDIO_WINDOW_WIDTH, build_studio_window};
 use crate::{APP_ID, STUDIO_DOMAINS, linked_adwaita_version};
 
-/// Validate all 18 presets × Dark/Light × 3 `CornerProfile` Studio stylesheets against both the
+/// Validate all 19 presets × Dark/Light × 4 `CornerProfile` variants against both the
 /// static GTK 4.24.2 blacklist AND a live `gtk4::CssProvider` parser (`0` errors, `0` warnings).
 pub fn validate_all_studio_stylesheets_live() -> Result<usize, String> {
     let mut checked = 0_usize;

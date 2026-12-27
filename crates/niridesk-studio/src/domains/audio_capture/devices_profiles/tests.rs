@@ -155,10 +155,34 @@ fn echo_cancel_sanitizer_strips_all_17_bidi_c0_c1_and_collapses_whitespace() {
         "a b c d e f g h"
     );
 
-    // Known prod divergence in `echo_cancel.rs:43`: gating `is_whitespace()` behind `!c.is_control()`
-    // drops VT (\u{000B}), FF (\u{000C}), and NEL (\u{0085}) instead of collapsing them to spaces,
-    // unlike `domains::sanitize::sanitize_single_line`.
-    assert_eq!(sanitize_canonical_text("x\u{000B}y\u{000C}z\u{0085}w", 64), "xyzw");
+    // All Unicode whitespace, including control whitespace VT (\u{000B}), FF (\u{000C}), and
+    // NEL (\u{0085}), must collapse to a single ASCII space before `is_control()` strips controls.
+    assert_eq!(sanitize_canonical_text("x\u{000B}y\u{000C}z\u{0085}w", 64), "x y z w");
+    assert_eq!(
+        sanitize_canonical_text("\u{000B}lead\u{000C}\u{0085}mid\u{000B}\u{000C}trail\u{0085}", 64),
+        "lead mid trail"
+    );
+    // Exact parity with the canonical shared sanitizer across all C0/DEL/C1 controls.
+    for code in (0x00_u32..=0x1F)
+        .chain(std::iter::once(0x7F))
+        .chain(0x80_u32..=0x9F)
+    {
+        if let Some(ch) = char::from_u32(code) {
+            let sample = format!("a{ch}b");
+            let expected = if matches!(ch, '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}')
+            {
+                "a b"
+            } else {
+                "ab"
+            };
+            assert_eq!(sanitize_canonical_text(&sample, 16), expected, "control U+{code:04X}");
+            assert_eq!(
+                sanitize_canonical_text(&sample, 16),
+                crate::domains::sanitize::sanitize_single_line(&sample, 16),
+                "parity mismatch U+{code:04X}"
+            );
+        }
+    }
 
     // Invisible/control/whitespace-only inputs always collapse to empty.
     let mut only_noise =

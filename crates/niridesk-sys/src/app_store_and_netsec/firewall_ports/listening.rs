@@ -71,19 +71,22 @@ fn parse_ss_users_column(line: &str) -> (String, Option<u32>) {
     };
     let tail = &line[users_idx + "users:(".len()..];
 
-    let process_name = if let Some(q_start) = tail.find("(\"") {
+    let (process_name, pid_search) = if let Some(q_start) = tail.find("(\"") {
         let after_q = &tail[q_start + 2..];
         if let Some(q_end) = after_q.find('"') {
-            sanitize_proc_name(&after_q[..q_end])
+            // Search strictly after the closing quote so a process named `foo-pid=999`
+            // cannot spoof the socket's owning PID.
+            (sanitize_proc_name(&after_q[..q_end]), &after_q[q_end + 1..])
         } else {
-            String::new()
+            // Unterminated quote: keep scanning `tail` for malformed truncated `ss` rows.
+            (String::new(), tail)
         }
     } else {
-        String::new()
+        (String::new(), tail)
     };
 
-    let pid = tail.find("pid=").and_then(|pid_pos| {
-        let digits_start = &tail[pid_pos + 4..];
+    let pid = pid_search.find("pid=").and_then(|pid_pos| {
+        let digits_start = &pid_search[pid_pos + 4..];
         let end = digits_start
             .find(|c: char| !c.is_ascii_digit())
             .unwrap_or(digits_start.len());
@@ -123,6 +126,9 @@ pub fn parse_ss_tulpn_output(raw: &str) -> Vec<ListeningPortInfo> {
         let Some((addr_part, port_part)) = local_endpoint.rsplit_once(':') else {
             continue;
         };
+        if port_part.is_empty() || !port_part.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
         let Ok(port) = port_part.parse::<u16>() else {
             continue;
         };

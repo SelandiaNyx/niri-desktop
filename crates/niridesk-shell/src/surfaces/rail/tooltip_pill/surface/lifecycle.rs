@@ -122,9 +122,10 @@ impl RailTooltipSurface {
         sync_window_monitor(&self.window, target);
     }
 
-    /// Immediately cancel any armed hover dwell timer and hide the tooltip surface.
+    /// Immediately cancel any armed hover dwell timer and hide the tooltip surface once frame-idle.
     pub fn hide_immediately(&self) {
-        self.hover_gen.set(self.hover_gen.get().wrapping_add(1));
+        let hide_gen = self.hover_gen.get().wrapping_add(1);
+        self.hover_gen.set(hide_gen);
         if let Some(src) = self.pending_timer.borrow_mut().take() {
             src.remove();
         }
@@ -135,8 +136,12 @@ impl RailTooltipSurface {
             let _ = self.ui_tx.send(UiEvent::StageTooltipPush(None));
         }
         if self.window.is_visible() {
-            crate::surfaces::disarm_window_tooltip_query(&self.window);
-            self.window.set_visible(false);
+            let gen_ref = Rc::clone(&self.hover_gen);
+            crate::surfaces::unmap_window_when_frame_idle(
+                self.window.clone(),
+                move || gen_ref.get() == hide_gen,
+                || {},
+            );
         }
     }
 
@@ -250,6 +255,8 @@ impl RailTooltipSurface {
         anchor_x: i32,
         anchor_y: i32,
     ) {
+        // Bump generation so a rapid warm-glide show cancels any in-flight deferred hide.
+        self.hover_gen.set(self.hover_gen.get().wrapping_add(1));
         if self.stage_delegated.get() {
             let _ = self
                 .ui_tx

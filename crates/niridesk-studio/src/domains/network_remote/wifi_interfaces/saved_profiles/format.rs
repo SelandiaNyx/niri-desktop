@@ -99,30 +99,26 @@ pub(super) enum ProfileActionErrorKind {
 }
 
 /// Format a localized saved-profile error toast with Bidi/control sanitization on backend output.
+/// Omits the trailing separator when the sanitized error detail is empty.
 pub(super) fn format_profile_error(
     err: &str,
     kind: ProfileActionErrorKind,
     loc: UiLocale,
 ) -> String {
+    let prefix = match (kind, loc) {
+        (ProfileActionErrorKind::Autoconnect, UiLocale::ZhCn) => "修改自动连接失败",
+        (ProfileActionErrorKind::Autoconnect, UiLocale::EnUs) => "Failed updating autoconnect",
+        (ProfileActionErrorKind::Toggle, UiLocale::ZhCn) => "切换连接状态失败",
+        (ProfileActionErrorKind::Toggle, UiLocale::EnUs) => "Failed toggling connection",
+        (ProfileActionErrorKind::Delete, UiLocale::ZhCn) => "删除网络配置失败",
+        (ProfileActionErrorKind::Delete, UiLocale::EnUs) => "Failed deleting profile",
+    };
     let safe_err = sanitize_profile_display_text(err, PROFILE_ERROR_MAX_CHARS);
-    match (kind, loc) {
-        (ProfileActionErrorKind::Autoconnect, UiLocale::ZhCn) => {
-            format!("修改自动连接失败：{safe_err}")
-        }
-        (ProfileActionErrorKind::Autoconnect, UiLocale::EnUs) => {
-            format!("Failed updating autoconnect: {safe_err}")
-        }
-        (ProfileActionErrorKind::Toggle, UiLocale::ZhCn) => {
-            format!("切换连接状态失败：{safe_err}")
-        }
-        (ProfileActionErrorKind::Toggle, UiLocale::EnUs) => {
-            format!("Failed toggling connection: {safe_err}")
-        }
-        (ProfileActionErrorKind::Delete, UiLocale::ZhCn) => {
-            format!("删除网络配置失败：{safe_err}")
-        }
-        (ProfileActionErrorKind::Delete, UiLocale::EnUs) => {
-            format!("Failed deleting profile: {safe_err}")
-        }
+    if safe_err.is_empty() {
+        return prefix.to_string();
+    }
+    match loc {
+        UiLocale::ZhCn => format!("{prefix}：{safe_err}"),
+        UiLocale::EnUs => format!("{prefix}: {safe_err}"),
     }
 }

@@ -43,6 +43,22 @@ impl NtpWiringState {
     }
 }
 
+fn ntp_switch_tooltip(available: bool, loc: UiLocale) -> &'static str {
+    if available {
+        tr(
+            loc,
+            "启用或停用系统网络自动校时",
+            "Enable or disable OS network time synchronization",
+        )
+    } else {
+        tr(
+            loc,
+            "当前系统未启用可检测的网络时间同步服务",
+            "No supported network time sync service detected on this host",
+        )
+    }
+}
+
 fn apply_ntp_badge(
     badge: &gtk4::Label,
     enabled: Option<bool>,
@@ -138,11 +154,7 @@ pub(super) fn spawn_identity_probe(
                 state_ref.available.set(false);
                 sw.set_sensitive(false);
                 if !ro {
-                    sw.set_tooltip_text(Some(tr(
-                        loc,
-                        "当前系统未启用可检测的网络时间同步服务",
-                        "No supported network time sync service detected on this host",
-                    )));
+                    sw.set_tooltip_text(Some(ntp_switch_tooltip(false, loc)));
                 }
             }
         },
@@ -202,8 +214,13 @@ pub(super) fn wire_ntp_switch(
                     PolkitOutcome::Applied => want,
                     PolkitOutcome::Cancelled | PolkitOutcome::Failed => !want,
                 });
+                let ntp_available = info.ntp_enabled.is_some();
+                state_done.available.set(ntp_available);
                 if let Some(sw_done) = sw_done_w.upgrade() {
-                    sw_done.set_sensitive(!rt_done.read_only_mode);
+                    sw_done.set_sensitive(!rt_done.read_only_mode && ntp_available);
+                    if !rt_done.read_only_mode {
+                        sw_done.set_tooltip_text(Some(ntp_switch_tooltip(ntp_available, loc)));
+                    }
                     state_done.updating_ui.set(true);
                     sw_done.set_active(effective);
                     sw_done.set_state(effective);

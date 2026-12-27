@@ -59,7 +59,10 @@ pub(in crate::domains::network_remote) fn count_active_vpn_tunnels(
             {
                 keys.insert(format!("if:{}", dev.trim().to_ascii_lowercase()));
             } else {
-                keys.insert(format!("uuid:{}", conn.uuid.trim().to_ascii_lowercase()));
+                let uuid = conn.uuid.trim().to_ascii_lowercase();
+                if !uuid.is_empty() {
+                    keys.insert(format!("uuid:{uuid}"));
+                }
             }
         }
     }

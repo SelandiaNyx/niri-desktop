@@ -224,6 +224,9 @@ pub(crate) fn compute_ambient_blur_rect(
     sanitize_wallpaper_rect(bx, by, bw, bh)
 }
 
+/// Resolve crossfade duration in milliseconds, delegating sanitization to
+/// [`WallpaperDisplayPrefs::clamped_duration`] (`0.0` disables crossfade immediately; negative or
+/// non-finite values fall back to `0.6` s / `600` ms; positive values clamp to `120..=1500` ms).
 pub(crate) fn resolve_crossfade_duration_ms(
     prefs: &WallpaperDisplayPrefs,
     animate: bool,
@@ -235,8 +238,11 @@ pub(crate) fn resolve_crossfade_duration_ms(
     if prefs.transition.trim().eq_ignore_ascii_case("none") {
         return 0;
     }
-    if !prefs.duration.is_finite() {
-        return 600;
+    // Delegate to `clamped_duration` so negative/non-finite inputs fall back to 0.6 s and `0.0`
+    // (including `-0.0`) returns `0` ms instead of forcing a 120 ms crossfade.
+    let seconds = prefs.clamped_duration();
+    if seconds == 0.0 {
+        return 0;
     }
-    (prefs.duration * 1000.0).round().clamp(120.0, 1500.0) as u32
+    (seconds * 1000.0).round().clamp(120.0, 1500.0) as u32
 }

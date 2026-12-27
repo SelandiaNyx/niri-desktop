@@ -34,7 +34,8 @@
 //! - `wire_geo_tools`: Consistent Overhead Byte Stuffing (`cobs`), base32 Geohash (`geohash`), and basE91 binary-to-text codec (`b91`).
 //! - `rfc_codec_tools`: OpenPGP RFC 4880 §6.1 CRC-24 (`crc24`), RFC 9285 Base45 (`b45`), and unpadded Crockford Base32 (`b32c`).
 //! - `addr_phonetic_tools`: BIP-173/350 Bech32/Bech32m checksum (`bech32`), Bitcoin Base58Check (`b58c`), and NATO/ICAO phonetic alphabet (`nato`).
-//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, `tests_v11`, `tests_v12`, `tests_v13`, `tests_v14`, `tests_v15`, `tests_v16`, `tests_v17`, `tests_v18`, `tests_v19`, `tests_v20`, `tests_v21`, `tests_v22`, `tests_v23`, `tests_v24`, `tests_v25`, `tests_v26`, `tests_v27`, `tests_v28`, `tests_v29`, `tests_v30`, `tests_v31`, & `tests_v32`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, v11 slug/glob/IEEE-754 tools, v12 `wc`/`rot13`/`dur` tools, v13 `b32`/`json`/`roman` tools, v14 `gcd`/`prime`/`entropy` tools, v15 `lev`/`morse`/`url` tools, v16 `contrast`/`subnet`/`puny` tools, v17 `uuid5`/`b58`/`comb` tools, v18 `ip6`/`b85`/`ham` tools, v19 `cidr6`/`ulid`/`fnv` tools, v20 `uuid7`/`crc16`/`endian` tools, v21 `b64u`/`varint`/`ipint` tools, v22 `adler`/`ieee64`/`mask6` tools, v23 `fletcher`/`ieee16`/`q16` tools, v24 `crc8`/`gray`/`xxh32` tools, v25 `siphash`/`bcd`/`luhn` tools, v26 `damm`/`isbn`/`ean` tools, v27 `verhoeff`/`iban`/`vin` tools, v28 `crc32c`/`b62`/`z85` tools, v29 `crc64`/`vlq`/`b36` tools, v30 `cobs`/`geohash`/`b91` tools, v31 `crc24`/`b45`/`b32c` tools, and v32 `bech32`/`b58c`/`nato` tools plus Unicode whitespace split safety.
+//! - `cipher_phonetic_tools`: 8-dot Unicode Braille Patterns (`braille`), American Soundex phonetic code (`soundex`), and 5x5 Polybius square cipher (`polybius`).
+//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, `tests_v11`, `tests_v12`, `tests_v13`, `tests_v14`, `tests_v15`, `tests_v16`, `tests_v17`, `tests_v18`, `tests_v19`, `tests_v20`, `tests_v21`, `tests_v22`, `tests_v23`, `tests_v24`, `tests_v25`, `tests_v26`, `tests_v27`, `tests_v28`, `tests_v29`, `tests_v30`, `tests_v31`, `tests_v32`, & `tests_v33`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, v11 slug/glob/IEEE-754 tools, v12 `wc`/`rot13`/`dur` tools, v13 `b32`/`json`/`roman` tools, v14 `gcd`/`prime`/`entropy` tools, v15 `lev`/`morse`/`url` tools, v16 `contrast`/`subnet`/`puny` tools, v17 `uuid5`/`b58`/`comb` tools, v18 `ip6`/`b85`/`ham` tools, v19 `cidr6`/`ulid`/`fnv` tools, v20 `uuid7`/`crc16`/`endian` tools, v21 `b64u`/`varint`/`ipint` tools, v22 `adler`/`ieee64`/`mask6` tools, v23 `fletcher`/`ieee16`/`q16` tools, v24 `crc8`/`gray`/`xxh32` tools, v25 `siphash`/`bcd`/`luhn` tools, v26 `damm`/`isbn`/`ean` tools, v27 `verhoeff`/`iban`/`vin` tools, v28 `crc32c`/`b62`/`z85` tools, v29 `crc64`/`vlq`/`b36` tools, v30 `cobs`/`geohash`/`b91` tools, v31 `crc24`/`b45`/`b32c` tools, v32 `bech32`/`b58c`/`nato` tools, and v33 `braille`/`soundex`/`polybius` tools plus Unicode whitespace split safety.
 //!
 //! - **Explicitly does NOT own**: Core crypto/encoding/CIDR tools (`core_tools.rs`) or launcher UI.
 
@@ -43,6 +44,7 @@ mod arch_vercmp;
 mod binary_proto_tools;
 mod checkdigit_tools;
 mod checksum_float_tools;
+mod cipher_phonetic_tools;
 mod color_net_tools;
 mod cron;
 mod crypto_text_tools;
@@ -130,12 +132,15 @@ mod tests_v30;
 mod tests_v31;
 #[cfg(test)]
 mod tests_v32;
+#[cfg(test)]
+mod tests_v33;
 
 pub(super) use addr_phonetic_tools::{eval_b58c, eval_bech32, eval_nato};
 pub(super) use arch_vercmp::eval_arch_vercmp;
 pub(super) use binary_proto_tools::{eval_crc16, eval_endian, eval_uuid7, eval_uuid7_new};
 pub(super) use checkdigit_tools::{eval_damm, eval_ean, eval_isbn};
 pub(super) use checksum_float_tools::{eval_adler, eval_ieee64, eval_mask6};
+pub(super) use cipher_phonetic_tools::{eval_braille, eval_polybius, eval_soundex};
 pub(super) use color_net_tools::{eval_contrast, eval_puny, eval_subnet};
 pub(super) use cron::eval_cron;
 #[cfg(test)]

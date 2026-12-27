@@ -149,7 +149,7 @@ fn resolve_timezone_defaults_handles_blanks_unicode_ws_and_empty_zone_list() {
 }
 
 #[test]
-fn resolve_timezone_defaults_preserves_caller_zone_order_and_documents_raw_passthrough() {
+fn resolve_timezone_defaults_preserves_caller_zone_order_and_rejects_bidi_or_controls() {
     const { assert!(ALL_17_BIDI_CHARS.len() == 17) };
 
     let ordered = vec![
@@ -169,11 +169,39 @@ fn resolve_timezone_defaults_preserves_caller_zone_order_and_documents_raw_passt
         assert!(!zone.starts_with('/') && !zone.ends_with('/'));
     }
 
-    // Current behavior: `resolve_timezone_defaults` uses `.trim()` only (no Bidi/control strip).
+    // Bidi/invisible and control-only inputs must fall back to "UTC" rather than pass through.
     let bidi_only = "\u{200B}\u{202E}\u{FEFF}";
-    let passthrough = resolve_timezone_defaults(bidi_only, false, "\x07", &[]);
-    assert_eq!(passthrough.system_tz, bidi_only);
-    assert_eq!(passthrough.clock_tz, "\x07");
+    let rejected = resolve_timezone_defaults(bidi_only, false, "\x07", &[]);
+    assert_eq!(rejected.system_tz, "UTC");
+    assert_eq!(rejected.clock_tz, "UTC");
+
+    // Invalid clock_tz falls back to valid system_tz; every canonical Bidi char is rejected.
+    let clock_fallback = resolve_timezone_defaults("Asia/Tokyo", false, "\x07", &[]);
+    assert_eq!(clock_fallback.system_tz, "Asia/Tokyo");
+    assert_eq!(clock_fallback.clock_tz, "Asia/Tokyo");
+
+    for ch in ALL_17_BIDI_CHARS {
+        let wrapped = format!("{ch}Asia/Tokyo");
+        let internal = format!("Asia/{ch}Tokyo");
+        let solo = ch.to_string();
+        for bad in [wrapped, internal, solo] {
+            let res = resolve_timezone_defaults(&bad, false, &bad, &[]);
+            assert_eq!(res.system_tz, "UTC", "system_tz leaked Bidi {ch:?} in {bad:?}");
+            assert_eq!(res.clock_tz, "UTC", "clock_tz leaked Bidi {ch:?} in {bad:?}");
+        }
+    }
+
+    // Embedded or non-whitespace C0/DEL/C1 controls are rejected cleanly.
+    for code in (0x00_u8..=0x1F_u8)
+        .chain(std::iter::once(0x7F_u8))
+        .chain(0x80_u8..=0x9F_u8)
+    {
+        let ch = code as char;
+        let internal = format!("Asia/{ch}Tokyo");
+        let res = resolve_timezone_defaults(&internal, false, &internal, &[]);
+        assert_eq!(res.system_tz, "UTC", "system_tz leaked ctrl {ch:?}");
+        assert_eq!(res.clock_tz, "UTC", "clock_tz leaked ctrl {ch:?}");
+    }
 }
 
 #[test]
@@ -293,10 +321,23 @@ fn hostname_confirm_body_preserves_templates_bounds_and_single_language_copy() {
         }
     }
 
-    // Current behavior: `hostname_confirm_body` relies on `wiring.rs` validating via
-    // `validate_rfc1123_hostname` first and does not sanitize raw Bidi/controls internally.
-    let raw_bidi = "host\u{202E}name";
-    assert!(hostname_confirm_body(raw_bidi, UiLocale::EnUs).contains('\u{202E}'));
+    // Defense-in-depth: `hostname_confirm_body` sanitizes raw Bidi/controls and bounds length.
+    let raw_hostile = "\u{200B}host\r\n\t\x07\u{202E}name\u{FEFF}";
+    for loc in LOCALES {
+        let body = hostname_confirm_body(raw_hostile, loc);
+        assert!(!has_forbidden_display_char(&body));
+        assert!(body.contains("host name"));
+
+        let over = hostname_confirm_body(&"z".repeat(80), loc);
+        assert!(!has_forbidden_display_char(&over));
+        assert!(over.contains(&format!("{}…", "z".repeat(62))));
+    }
+    for ch in ALL_17_BIDI_CHARS {
+        let injected = format!("host{ch}name");
+        let body = hostname_confirm_body(&injected, UiLocale::EnUs);
+        assert!(!body.contains(ch), "Bidi char {ch:?} leaked in {body:?}");
+        assert!(body.contains("hostname"));
+    }
 }
 
 #[test]

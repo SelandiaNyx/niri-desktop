@@ -99,11 +99,10 @@ fn layout_constants_and_stream_count_formatting_bounds() {
         assert!(ALL_17_BIDI_CHARS.len() == 17);
     }
 
-    // Covers zero, singular (known minor EN pluralization defect at `formatters.rs:18`),
-    // normal counts, and `usize::MAX` without overflow or panic.
+    // Covers zero, singular EN ("1 Active Stream"), plural counts, and `usize::MAX` without overflow.
     let cases = [
         (0_usize, "0 个活动音频流", "0 Active Streams"),
-        (1, "1 个活动音频流", "1 Active Streams"),
+        (1, "1 个活动音频流", "1 Active Stream"),
         (3, "3 个活动音频流", "3 Active Streams"),
         (1000, "1000 个活动音频流", "1000 Active Streams"),
     ];
@@ -237,14 +236,22 @@ fn quantum_choice_labels_cover_presets_wildcards_and_single_language_purity() {
         "1024 (21.3ms Power-Save)"
     );
 
-    // Known prod classification defect at `formatters.rs:56-57`: values below 256 (e.g. 128)
-    // fall into the `_` wildcard and are labeled Power-Save / 节能.
-    let q128_zh = format_quantum_choice_label(Some(128), 48_000, UiLocale::ZhCn);
-    let q128_en = format_quantum_choice_label(Some(128), 48_000, UiLocale::EnUs);
-    assert_eq!(q128_zh, "128 (2.7ms 节能)");
-    assert_eq!(q128_en, "128 (2.7ms Power-Save)");
-    assert_single_lang(UiLocale::ZhCn, &q128_zh);
-    assert_single_lang(UiLocale::EnUs, &q128_en);
+    // Non-preset quantum values (including < 256 like 128 and > 1024 like 2048) match
+    // `format_quantum_short_label` and report Custom / 自定义 instead of Power-Save / 节能.
+    for (q, rate, exp_ms) in [
+        (64_u32, 48_000_u32, "1.3"),
+        (128, 48_000, "2.7"),
+        (384, 48_000, "8.0"),
+        (768, 48_000, "16.0"),
+        (2048, 96_000, "21.3"),
+    ] {
+        let zh = format_quantum_choice_label(Some(q), rate, UiLocale::ZhCn);
+        let en = format_quantum_choice_label(Some(q), rate, UiLocale::EnUs);
+        assert_eq!(zh, format!("{q} ({exp_ms}ms 自定义)"));
+        assert_eq!(en, format!("{q} ({exp_ms}ms Custom)"));
+        assert_single_lang(UiLocale::ZhCn, &zh);
+        assert_single_lang(UiLocale::EnUs, &en);
+    }
 
     for (q, rate) in [(0, 48_000), (2048, 96_000), (256, 0), (u32::MAX, 0), (u32::MAX, u32::MAX)] {
         for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
@@ -388,7 +395,7 @@ fn sanitize_audio_display_text_strips_17_bidi_c0_c1_unicode_ws_and_truncates() {
         );
     }
 
-    // Unlike `echo_cancel::sanitize_canonical_text`, `mixer_guard` reuses the canonical
+    // Both `echo_cancel::sanitize_canonical_text` and `mixer_guard` reuse the canonical
     // `niridesk_sys::text_sanitize::sanitize_single_line`, so VT/FF/NEL collapse to spaces too.
     assert_eq!(
         sanitize_audio_display_text("a\rb\nc\td\u{000B}e\u{000C}f\u{0085}g\u{00A0}h\u{3000}i", 64),

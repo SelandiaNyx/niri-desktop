@@ -74,29 +74,32 @@ pub fn format_nic_kind_label(kind: NetInterfaceKind, loc: UiLocale) -> &'static 
     }
 }
 
+#[inline]
+fn sanitize_non_negative_rate(value: f64) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
 /// Format one live network interface stat badge strictly in `loc`.
 pub fn format_nic_metrics(nic: &NetInterfaceIoRate, loc: UiLocale) -> String {
-    let rx_pkts = if nic.rx_packets_per_sec.is_finite() {
-        nic.rx_packets_per_sec.max(0.0)
-    } else {
-        0.0
-    };
-    let tx_pkts = if nic.tx_packets_per_sec.is_finite() {
-        nic.tx_packets_per_sec.max(0.0)
-    } else {
-        0.0
-    };
+    let rx_bps = sanitize_non_negative_rate(nic.rx_bytes_per_sec);
+    let tx_bps = sanitize_non_negative_rate(nic.tx_bytes_per_sec);
+    if !nic.is_up && rx_bps <= 0.0 && tx_bps <= 0.0 {
+        return tr(loc, "未连接", "Down").to_string();
+    }
+    let rx_pkts = sanitize_non_negative_rate(nic.rx_packets_per_sec);
+    let tx_pkts = sanitize_non_negative_rate(nic.tx_packets_per_sec);
     let total_pkts = rx_pkts + tx_pkts;
     let pkts = if total_pkts.is_finite() {
         total_pkts.round().min(u64::MAX as f64) as u64
     } else {
         0
     };
-    if !nic.is_up && nic.rx_bytes_per_sec <= 0.0 && nic.tx_bytes_per_sec <= 0.0 {
-        return tr(loc, "未连接", "Down").to_string();
-    }
-    let rx = format_rate_compact(nic.rx_bytes_per_sec);
-    let tx = format_rate_compact(nic.tx_bytes_per_sec);
+    let rx = format_rate_compact(rx_bps);
+    let tx = format_rate_compact(tx_bps);
     match loc {
         UiLocale::ZhCn => format!("接收 {rx} · 发送 {tx} · {pkts} 包/秒"),
         UiLocale::EnUs => format!("RX {rx} · TX {tx} · {pkts} pkt/s"),

@@ -237,6 +237,22 @@ fn hue_distance_deg_handles_nan_inf_neg_zero_wraparound_and_symmetry() {
             assert!((ab - ba).abs() < 1e-9, "asymmetric ({a}, {b}): {ab} vs {ba}");
         }
     }
+
+    // Extreme opposite finite angles must stay finite, bounded, and symmetric.
+    let ext_ab = hue_distance_deg(f64::MAX, -f64::MAX);
+    let ext_ba = hue_distance_deg(-f64::MAX, f64::MAX);
+    assert!(
+        ext_ab.is_finite() && (0.0..=180.0).contains(&ext_ab),
+        "non-finite or out-of-range result for (f64::MAX, -f64::MAX): {ext_ab}"
+    );
+    assert!(
+        ext_ba.is_finite() && (0.0..=180.0).contains(&ext_ba),
+        "non-finite or out-of-range result for (-f64::MAX, f64::MAX): {ext_ba}"
+    );
+    assert!(
+        (ext_ab - ext_ba).abs() < 1e-9,
+        "asymmetric (f64::MAX, -f64::MAX): {ext_ab} vs {ext_ba}"
+    );
 }
 
 #[test]

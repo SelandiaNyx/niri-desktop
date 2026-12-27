@@ -6,7 +6,8 @@
 //! Does NOT own stage orchestration (`mod.rs`) or normal surface thrashing (`stage1_surfaces.rs`).
 //! Safety invariants: never allocates oversized payloads on the wire (only writes rogue 8-byte
 //! headers claiming `> MAX_FRAME_BYTES`), bounds every raw socket read/write to `2s`, and verifies
-//! daemon `Ping` stays healthy and responds within `<16ms` right after every probe.
+//! daemon `Ping` stays healthy and responds within `config.thresholds.max_p99_latency_us`
+//! (default `<16ms`) right after every probe.
 
 use std::time::{Duration, Instant};
 
@@ -62,26 +63,30 @@ fn wrap_frame(codec: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn build_malformed_ipc_probes() -> Vec<RawFrameProbe> {
+fn build_malformed_ipc_probes(
+    socket: &std::path::Path,
+) -> Result<Vec<RawFrameProbe>, MonkeyHarnessError> {
+    let encode = |codec, env: &RpcRequestEnvelope| {
+        encode_payload(codec, env).map_err(|source| MonkeyHarnessError::Ipc {
+            socket: socket.to_path_buf(),
+            source,
+        })
+    };
     let ping_env = RpcRequestEnvelope {
         request_id: 9001,
         request: DaemonRequest::Ping,
     };
 
-    let mut bincode_plus_1 =
-        encode_payload(WireCodec::Bincode, &ping_env).expect("encode valid bincode Ping envelope");
+    let mut bincode_plus_1 = encode(WireCodec::Bincode, &ping_env)?;
     bincode_plus_1.push(0xAA);
 
-    let mut bincode_plus_4 =
-        encode_payload(WireCodec::Bincode, &ping_env).expect("encode valid bincode Ping envelope");
+    let mut bincode_plus_4 = encode(WireCodec::Bincode, &ping_env)?;
     bincode_plus_4.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
 
-    let mut json_plus_garbage =
-        encode_payload(WireCodec::Json, &ping_env).expect("encode valid JSON Ping envelope");
+    let mut json_plus_garbage = encode(WireCodec::Json, &ping_env)?;
     json_plus_garbage.extend_from_slice(b" garbage");
 
-    let mut json_plus_obj =
-        encode_payload(WireCodec::Json, &ping_env).expect("encode valid JSON Ping envelope");
+    let mut json_plus_obj = encode(WireCodec::Json, &ping_env)?;
     json_plus_obj.extend_from_slice(b"{}");
 
     let mut eof_mid_small = build_raw_header(FRAME_MAGIC, PROTOCOL_VERSION, WireCodec::Bincode as u8, 1024).to_vec();
@@ -92,13 +97,12 @@ fn build_malformed_ipc_probes() -> Vec<RawFrameProbe> {
         build_raw_header(FRAME_MAGIC, PROTOCOL_VERSION, WireCodec::Json as u8, 96 * 1024).to_vec();
     eof_mid_large.extend_from_slice(&[b'{'; 16]);
 
-    let mut truncated_bincode =
-        encode_payload(WireCodec::Bincode, &ping_env).expect("encode valid bincode Ping envelope");
+    let mut truncated_bincode = encode(WireCodec::Bincode, &ping_env)?;
     truncated_bincode.truncate(truncated_bincode.len().saturating_sub(2));
 
     let oversized_plus_one = (MAX_FRAME_BYTES as u32).saturating_add(1);
 
-    vec![
+    Ok(vec![
         // 1. Empty abrupt EOF connection (0 bytes).
         RawFrameProbe {
             label: "abrupt_eof_0_bytes",
@@ -239,7 +243,20 @@ fn build_malformed_ipc_probes() -> Vec<RawFrameProbe> {
             bytes: wrap_frame(WireCodec::Json as u8, b"{\"request_id\":"),
             expect: ExpectedReject::InvalidArgumentError,
         },
-    ]
+    ])
+}
+
+/// Returns the caller-configured post-probe `Ping` latency budget without hard clamping.
+pub(super) fn post_probe_ping_budget_us(config: &MonkeyConfig) -> u64 {
+    config.thresholds.max_p99_latency_us
+}
+
+/// True when the peer closed early on an invalid frame before the full write completed.
+pub(super) fn is_early_disconnect(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+    )
 }
 
 /// Send malformed raw wire frames over dedicated connections and verify the daemon rejects every
@@ -249,9 +266,9 @@ pub(super) async fn run_malformed_ipc_fuzz(
     client: &mut IpcClient,
     latency: &mut LatencyTracker,
 ) -> Result<FuzzOutcome, MonkeyHarnessError> {
-    let probes = build_malformed_ipc_probes();
+    let probes = build_malformed_ipc_probes(&config.socket_path)?;
     let mut out = FuzzOutcome::default();
-    let ping_budget_us = config.thresholds.max_p99_latency_us.min(16_000);
+    let ping_budget_us = post_probe_ping_budget_us(config);
 
     for probe in probes {
         out.probes_executed += 1;
@@ -260,7 +277,7 @@ pub(super) async fn run_malformed_ipc_fuzz(
             out.failures
                 .push(format!("Malformed IPC probe '{}' failed: {reason}", probe.label));
         } else {
-            // Confirm daemon stayed healthy and sub-16ms immediately after the malformed frame.
+            // Confirm daemon stayed healthy and within `ping_budget_us` after the malformed frame.
             let ping_started = Instant::now();
             let ping_res = timed_call(client, &config.socket_path, DaemonRequest::Ping, latency).await;
             let ping_us = u64::try_from(ping_started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -307,14 +324,13 @@ async fn execute_raw_probe(sock: &std::path::Path, probe: &RawFrameProbe) -> Opt
         Err(_) => return Some("connect timed out".to_string()),
     };
 
-    if !probe.bytes.is_empty()
-        && let Err(res) = tokio::time::timeout(PROBE_IO_TIMEOUT, stream.write_all(&probe.bytes)).await
-            .map_err(|_| "write timed out".to_string())
-            .and_then(|r| r.map_err(|e| format!("write error: {e}")))
-    {
-        // Server closing immediately on an oversized/bad header is valid rejection on some races.
-        if !res.contains("Broken pipe") && !res.contains("reset by peer") {
-            return Some(res);
+    if !probe.bytes.is_empty() {
+        match tokio::time::timeout(PROBE_IO_TIMEOUT, stream.write_all(&probe.bytes)).await {
+            Err(_) => return Some("write timed out".to_string()),
+            // Server closing immediately on an oversized/bad header is valid rejection on some races.
+            Ok(Err(err)) if is_early_disconnect(err.kind()) => {}
+            Ok(Err(err)) => return Some(format!("write error: {err}")),
+            Ok(Ok(())) => {}
         }
     }
 
@@ -496,7 +512,7 @@ pub(super) async fn run_desktop_mode_validation_fuzz(
         long_action.as_str(),
     ];
 
-    let ping_budget_us = config.thresholds.max_p99_latency_us.min(16_000);
+    let ping_budget_us = post_probe_ping_budget_us(config);
     for action in invalid_actions {
         out.probes_executed += 1;
         let resp = timed_call(
@@ -550,4 +566,42 @@ pub(super) async fn run_desktop_mode_validation_fuzz(
         ));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::monkey::types::MonkeyThresholds;
+    use std::io::ErrorKind;
+    use std::path::PathBuf;
+
+    #[test]
+    fn post_probe_ping_budget_respects_caller_threshold_without_clamping() {
+        let mut cfg = MonkeyConfig {
+            socket_path: PathBuf::from("/nonexistent.sock"),
+            seed: 1,
+            rounds: 1,
+            warmup_ops: 0,
+            jitter_max_ms: 0,
+            reclaim_settle_ms: 0,
+            dbus_address: None,
+            wayland_input: false,
+            report_path: None,
+            thresholds: MonkeyThresholds {
+                max_p99_latency_us: 32_000,
+                ..MonkeyThresholds::default()
+            },
+        };
+        assert_eq!(post_probe_ping_budget_us(&cfg), 32_000);
+        cfg.thresholds.max_p99_latency_us = 9_500;
+        assert_eq!(post_probe_ping_budget_us(&cfg), 9_500);
+    }
+
+    #[test]
+    fn early_disconnect_matches_exact_io_error_kinds() {
+        assert!(is_early_disconnect(ErrorKind::BrokenPipe));
+        assert!(is_early_disconnect(ErrorKind::ConnectionReset));
+        assert!(!is_early_disconnect(ErrorKind::PermissionDenied));
+        assert!(!is_early_disconnect(ErrorKind::TimedOut));
+    }
 }

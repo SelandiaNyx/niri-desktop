@@ -8,19 +8,44 @@
 
 use super::models::WirelessDeviceKind;
 
+/// Parse a 17-byte ASCII MAC window requiring one uniform separator (`:`, `-`, or `_`) and 12
+/// ASCII hex digits. Used by both [`normalize_mac_key`] and [`extract_embedded_mac`] so standalone
+/// and embedded matching apply identical rules (mixed separators are rejected uniformly).
+fn parse_uniform_sep_mac_bytes(win: &[u8]) -> Option<String> {
+    if win.len() != 17 {
+        return None;
+    }
+    let sep = win[2];
+    if !matches!(sep, b':' | b'-' | b'_') {
+        return None;
+    }
+    let mut out = String::with_capacity(12);
+    for idx in 0..6 {
+        let off = idx * 3;
+        let hi = win[off];
+        let lo = win[off + 1];
+        if !hi.is_ascii_hexdigit()
+            || !lo.is_ascii_hexdigit()
+            || (idx < 5 && win[off + 2] != sep)
+        {
+            return None;
+        }
+        out.push(char::from(hi.to_ascii_uppercase()));
+        out.push(char::from(lo.to_ascii_uppercase()));
+    }
+    Some(out)
+}
+
 /// Normalize a Bluetooth or HID MAC address into uppercase 12-hex digits (e.g. `"AABBCCDDEEFF"`)
-/// for cross-source deduplication. Returns `None` if the input is not a 12-hex MAC address so
-/// arbitrary non-MAC serial numbers cannot collide.
+/// for cross-source deduplication. Accepts only bare 12-hex strings or 17-char addresses using a
+/// single uniform separator (`:`, `-`, or `_`); mixed separators and non-MAC serials return `None`.
 pub fn normalize_mac_key(raw: &str) -> Option<String> {
-    let stripped: String = raw
-        .trim()
-        .chars()
-        .filter(|c| !matches!(c, ':' | '-' | '_'))
-        .collect();
-    if stripped.len() == 12 && stripped.chars().all(|c| c.is_ascii_hexdigit()) {
-        Some(stripped.to_ascii_uppercase())
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 12 && bytes.iter().all(u8::is_ascii_hexdigit) {
+        Some(trimmed.to_ascii_uppercase())
     } else {
-        None
+        parse_uniform_sep_mac_bytes(bytes)
     }
 }
 
@@ -40,6 +65,7 @@ fn format_mac_colon_upper(hex12: &str) -> String {
 
 /// Extract the first valid 12-hex MAC address embedded inside strings such as
 /// `/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF`, `hid-aa:bb:cc:dd:ee:ff-battery`, or `ps-controller-battery-11:22:33:44:55:66`.
+/// Mixed separators are rejected uniformly, matching [`normalize_mac_key`].
 pub fn extract_embedded_mac(text: &str) -> Option<String> {
     if let Some(direct) = normalize_mac_key(text) {
         return Some(format_mac_colon_upper(&direct));
@@ -48,21 +74,7 @@ pub fn extract_embedded_mac(text: &str) -> Option<String> {
     // Scan raw ASCII byte windows (never slice `&str` at arbitrary offsets — prevents UTF-8 panics).
     if bytes.len() >= 17 {
         for start in 0..=bytes.len() - 17 {
-            let win = &bytes[start..start + 17];
-            let sep = win[2];
-            if !matches!(sep, b':' | b'-' | b'_') {
-                continue;
-            }
-            let valid = (0..6).all(|idx| {
-                let off = idx * 3;
-                win[off].is_ascii_hexdigit()
-                    && win[off + 1].is_ascii_hexdigit()
-                    && (idx == 5 || win[off + 2] == sep)
-            });
-            if valid
-                && let Ok(ascii_slice) = std::str::from_utf8(win)
-                && let Some(hex12) = normalize_mac_key(ascii_slice)
-            {
+            if let Some(hex12) = parse_uniform_sep_mac_bytes(&bytes[start..start + 17]) {
                 return Some(format_mac_colon_upper(&hex12));
             }
         }
@@ -297,22 +309,31 @@ fn parse_hex_u16_strict(raw: &str) -> Option<u16> {
     u16::try_from(val).ok()
 }
 
-/// Extract normalized `vvvv:pppp` from `HID_ID=BBBB:VVVVVVVV:PPPPPPPP` or `PRODUCT=bus/vid/pid/ver`.
+/// Extract normalized `vvvv:pppp` from the first valid `HID_ID=BBBB:VVVVVVVV:PPPPPPPP` or
+/// `PRODUCT=bus/vid/pid/ver` line, skipping malformed earlier lines instead of aborting early.
 pub(in crate::wireless_battery) fn extract_vid_pid_from_uevent(uevent_text: &str) -> Option<String> {
     for line in uevent_text.lines() {
         let line = line.trim();
-        if let Some(val) = line.strip_prefix("HID_ID=") {
+        let parsed = if let Some(val) = line.strip_prefix("HID_ID=") {
             let mut parts = val.split(':');
-            let _bus = parts.next()?;
-            let vid = parse_hex_u16_strict(parts.next()?)?;
-            let pid = parse_hex_u16_strict(parts.next()?)?;
-            return Some(format!("{vid:04x}:{pid:04x}"));
-        }
-        if let Some(val) = line.strip_prefix("PRODUCT=") {
+            parts.next().and_then(|_| {
+                Some((
+                    parse_hex_u16_strict(parts.next()?)?,
+                    parse_hex_u16_strict(parts.next()?)?,
+                ))
+            })
+        } else if let Some(val) = line.strip_prefix("PRODUCT=") {
             let mut parts = val.split('/');
-            let _bus = parts.next()?;
-            let vid = parse_hex_u16_strict(parts.next()?)?;
-            let pid = parse_hex_u16_strict(parts.next()?)?;
+            parts.next().and_then(|_| {
+                Some((
+                    parse_hex_u16_strict(parts.next()?)?,
+                    parse_hex_u16_strict(parts.next()?)?,
+                ))
+            })
+        } else {
+            None
+        };
+        if let Some((vid, pid)) = parsed {
             return Some(format!("{vid:04x}:{pid:04x}"));
         }
     }

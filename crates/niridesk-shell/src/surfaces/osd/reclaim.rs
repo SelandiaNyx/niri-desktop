@@ -16,6 +16,8 @@ pub(super) const OSD_TIMEOUT_MS: u64 = 1400;
 pub(super) const OSD_EPHEMERAL_TIMEOUT_MS: u64 = 180;
 pub(super) const OSD_RECLAIM_DELAY_MS: u64 = 350;
 pub(super) const OSD_EPHEMERAL_RECLAIM_DELAY_MS: u64 = 150;
+const OSD_RECLAIM_FRAME_RETRY_MS: u64 = 24;
+const OSD_RECLAIM_MAX_FRAME_RETRIES: u8 = 12;
 
 /// Compute bottom-center offset for `Micro-OSD` proportionally to active monitor height so the
 /// pill breathes cleanly above the bottom edge from `720p` through `4K`.
@@ -48,6 +50,7 @@ fn schedule_osd_reclaim(
     unmap_seq: Rc<Cell<u64>>,
     seq: u64,
     reclaim_delay_ms: u64,
+    frame_retries: u8,
 ) {
     glib::source::timeout_add_local_full(
         Duration::from_millis(reclaim_delay_ms),
@@ -60,7 +63,23 @@ fn schedule_osd_reclaim(
                 && !win.is_mapped()
                 && win.is_realized()
             {
+                if crate::surfaces::surface_is_frame_preparing(&win) {
+                    if frame_retries < OSD_RECLAIM_MAX_FRAME_RETRIES {
+                        schedule_osd_reclaim(
+                            win_weak.clone(),
+                            Rc::clone(&active),
+                            Rc::clone(&unmap_seq),
+                            seq,
+                            OSD_RECLAIM_FRAME_RETRY_MS,
+                            frame_retries.saturating_add(1),
+                        );
+                    }
+                    return glib::ControlFlow::Break;
+                }
                 let was_gl = crate::wayland_bridge::window_uses_gl_renderer(&win);
+                crate::wayland_bridge::WaylandBlurManager::release_window_blur_if_bound(
+                    win.upcast_ref(),
+                );
                 WidgetExt::unrealize(&win);
                 if was_gl {
                     crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
@@ -100,13 +119,15 @@ pub(super) fn schedule_osd_unmap(
                         seq_done,
                         seq,
                         reclaim_delay_ms,
+                        0,
                     );
                 }
             },
         );
         return;
     }
-    win.set_opacity(0.0);
+    // Avoid calling `win.set_opacity(0.0)` before unmapping: on GTK4 Layer-Shell surfaces it
+    // schedules a brand-new `GDK_FRAME_PREPARING` frame solely to paint an invisible surface.
     let win_weak = win.downgrade();
     glib::timeout_add_local_once(Duration::from_millis(fade_ms), move || {
         let Some(win) = win_weak.upgrade() else {
@@ -129,6 +150,7 @@ pub(super) fn schedule_osd_unmap(
                             seq_done,
                             seq,
                             reclaim_delay_ms,
+                            0,
                         );
                     }
                 },

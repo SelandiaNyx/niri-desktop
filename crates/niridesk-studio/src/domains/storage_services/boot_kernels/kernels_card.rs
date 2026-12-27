@@ -141,8 +141,8 @@ pub(in super::super) fn build_boot_kernels_card(
                 status.running_kernel.trim()
             });
             let def_txt = resolve_default_kernel_display(status, loc);
-            def_lbl.set_text(def_txt);
-            def_lbl.set_tooltip_text(Some(def_txt));
+            def_lbl.set_text(&def_txt);
+            def_lbl.set_tooltip_text(Some(&def_txt));
 
             clear_box_children(&list_box);
             if status.installed_kernels.is_empty() {

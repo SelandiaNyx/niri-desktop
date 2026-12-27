@@ -79,13 +79,20 @@ pub(super) async fn run_stage_1_surface_thrash(
         }));
     }
 
-    for handle in tasks {
+    let mut task_iter = tasks.into_iter();
+    while let Some(handle) = task_iter.next() {
         match handle.await {
             Ok(Ok((wlat, werrs))) => {
                 latency.extend_from(&wlat);
                 failures.extend(werrs);
             }
-            Ok(Err(err)) => return Err(err),
+            Ok(Err(err)) => {
+                // Abort remaining burst workers so we never detach tasks or leak sockets on error.
+                for remaining in task_iter {
+                    remaining.abort();
+                }
+                return Err(err);
+            }
             Err(join_err) => failures.push(format!("concurrent burst task panicked: {join_err}")),
         }
     }
@@ -144,37 +151,27 @@ pub(super) async fn run_stage_1_surface_thrash(
             "Stage 1 CastClearTarget probe expected Ack(cast_target=cleared), got {other:?}"
         )),
     }
-    match timed_call(
+    let overview_open_resp = timed_call(
         client,
         &config.socket_path,
         DaemonRequest::ToggleOverview,
         &mut latency,
     )
-    .await?
-    {
-        DaemonResponse::Ack { message } if message.starts_with("overview_open=") => {}
-        other => failures.push(format!(
-            "Stage 1 ToggleOverview open probe expected Ack(overview_open=*), got {other:?}"
-        )),
-    }
+    .await?;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    match timed_call(
+    let overview_close_resp = timed_call(
         client,
         &config.socket_path,
         DaemonRequest::ToggleOverview,
         &mut latency,
     )
-    .await?
-    {
-        DaemonResponse::Ack { message } if message.starts_with("overview_open=") => {}
-        other => failures.push(format!(
-            "Stage 1 ToggleOverview close probe expected Ack(overview_open=*), got {other:?}"
-        )),
+    .await?;
+    if verify_toggle_overview_flip(&overview_open_resp, &overview_close_resp, &mut failures) {
+        invariants.push(
+            "Exercised Niri 26.04 CastClearTarget and verified ToggleOverview open->closed flip"
+                .to_string(),
+        );
     }
-    invariants.push(
-        "Exercised Niri 26.04 CastClearTarget and balanced ToggleOverview round-trip probes"
-            .to_string(),
-    );
 
     // Verify clean idempotent convergence when all interactive overlays are closed.
     close_all_interactive_surfaces(client, &config.socket_path).await?;
@@ -272,5 +269,124 @@ pub(super) fn random_interactive_surface(rng: &mut MonkeyRng) -> ShellSurface {
         4 => ShellSurface::Studio(Some(*rng.choose(&StudioTab::ALL))),
         5 => ShellSurface::Notifications,
         _ => ShellSurface::PowerMenu,
+    }
+}
+
+/// Strictly parses `DaemonResponse::Ack { message: "overview_open=true|false" }`.
+pub(super) fn parse_overview_open_ack(resp: &DaemonResponse) -> Option<bool> {
+    match resp {
+        DaemonResponse::Ack { message } => match message.as_str() {
+            "overview_open=true" => Some(true),
+            "overview_open=false" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Verifies that a balanced `ToggleOverview` pair strictly flipped `true -> false`.
+pub(super) fn verify_toggle_overview_flip(
+    open_resp: &DaemonResponse,
+    close_resp: &DaemonResponse,
+    failures: &mut Vec<String>,
+) -> bool {
+    let open_ok = match parse_overview_open_ack(open_resp) {
+        Some(true) => true,
+        Some(false) => {
+            failures.push(
+                "Stage 1 ToggleOverview open probe expected overview_open=true, got overview_open=false"
+                    .to_string(),
+            );
+            false
+        }
+        None => {
+            failures.push(format!(
+                "Stage 1 ToggleOverview open probe expected Ack(overview_open=true|false), got {open_resp:?}"
+            ));
+            false
+        }
+    };
+    let close_ok = match parse_overview_open_ack(close_resp) {
+        Some(false) => true,
+        Some(true) => {
+            failures.push(
+                "Stage 1 ToggleOverview close probe expected overview_open=false, got overview_open=true"
+                    .to_string(),
+            );
+            false
+        }
+        None => {
+            failures.push(format!(
+                "Stage 1 ToggleOverview close probe expected Ack(overview_open=true|false), got {close_resp:?}"
+            ));
+            false
+        }
+    };
+    open_ok && close_ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_overview_open_ack_is_strict() {
+        let ack_true = DaemonResponse::Ack {
+            message: "overview_open=true".to_string(),
+        };
+        let ack_false = DaemonResponse::Ack {
+            message: "overview_open=false".to_string(),
+        };
+        assert_eq!(parse_overview_open_ack(&ack_true), Some(true));
+        assert_eq!(parse_overview_open_ack(&ack_false), Some(false));
+
+        for bad in [
+            "overview_open=maybe",
+            "overview_open=true ",
+            "overview_open=1",
+            "cast_target=cleared",
+        ] {
+            let resp = DaemonResponse::Ack {
+                message: bad.to_string(),
+            };
+            assert_eq!(parse_overview_open_ack(&resp), None, "should reject {bad:?}");
+        }
+        assert_eq!(
+            parse_overview_open_ack(&DaemonResponse::Pong {
+                pid: 1,
+                protocol_version: 1,
+                timestamp_ns: 0,
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn verify_toggle_overview_flip_requires_true_then_false() {
+        let t = DaemonResponse::Ack {
+            message: "overview_open=true".to_string(),
+        };
+        let f = DaemonResponse::Ack {
+            message: "overview_open=false".to_string(),
+        };
+        let bad = DaemonResponse::Ack {
+            message: "overview_open=unknown".to_string(),
+        };
+
+        let mut failures = Vec::new();
+        assert!(verify_toggle_overview_flip(&t, &f, &mut failures));
+        assert!(failures.is_empty());
+
+        let mut same_true = Vec::new();
+        assert!(!verify_toggle_overview_flip(&t, &t, &mut same_true));
+        assert_eq!(same_true.len(), 1);
+
+        let mut inverted = Vec::new();
+        assert!(!verify_toggle_overview_flip(&f, &t, &mut inverted));
+        assert_eq!(inverted.len(), 2);
+
+        let mut malformed = Vec::new();
+        assert!(!verify_toggle_overview_flip(&bad, &f, &mut malformed));
+        assert_eq!(malformed.len(), 1);
     }
 }

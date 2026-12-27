@@ -50,6 +50,8 @@ fn normalize_exec_bin(cmd: &str, search_path: Option<&str>) -> String {
     cmd.to_string()
 }
 
+/// Exact normalized-argv dedup key. Omits `name_zh` so sparse user overrides with identical `Exec=`
+/// fold cleanly onto system entries; distinct args are already separated by `exec_norm`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ExactExecDupKey {
     name_en: String,
@@ -58,10 +60,12 @@ struct ExactExecDupKey {
     working_dir: Option<PathBuf>,
 }
 
+/// Renamed/shadowed dedup key matching `argv[0]` plus icon and `StartupWMClass`. Omits `name_zh`
+/// from the hash key so sparse (`None`) overrides still fold, while `name_zh_compatible` +
+/// `bound_name_zh` prevent distinct `Name[zh_CN]` apps sharing a launcher wrapper from colliding.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct RenamedShadowDupKey {
     name_en: String,
-    name_zh: Option<String>,
     exec_bin: String,
     icon: String,
     startup_wm_class: String,
@@ -73,6 +77,13 @@ struct ScannedCandidate {
     root_idx: usize,
     backed_by_lower_root: bool,
     entry: DesktopAppEntry,
+}
+
+struct KeptCandidate {
+    cand: ScannedCandidate,
+    /// First non-empty normalized `Name[zh_CN]` bound to this bucket so a sparse (`None`) entry
+    /// cannot transitively merge two conflicting localized apps that share a launcher wrapper.
+    bound_name_zh: Option<String>,
 }
 
 fn candidate_rank(
@@ -113,6 +124,21 @@ fn exact_exec_dup_key(entry: &DesktopAppEntry, search_path: Option<&str>) -> Exa
     }
 }
 
+fn normalize_name_zh(entry: &DesktopAppEntry) -> Option<String> {
+    entry
+        .name_zh
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+fn name_zh_compatible(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(lhs), Some(rhs)) => lhs == rhs,
+        _ => true,
+    }
+}
+
 fn renamed_shadow_dup_key(
     entry: &DesktopAppEntry,
     search_path: Option<&str>,
@@ -125,11 +151,6 @@ fn renamed_shadow_dup_key(
     }
     Some(RenamedShadowDupKey {
         name_en: entry.name_en.trim().to_ascii_lowercase(),
-        name_zh: entry
-            .name_zh
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty()),
         exec_bin: normalize_exec_bin(first, search_path),
         icon: icon.to_ascii_lowercase(),
         startup_wm_class: wm.to_ascii_lowercase(),
@@ -203,42 +224,57 @@ pub fn scan_desktop_apps_in(search_dirs: &[PathBuf]) -> Vec<DesktopAppEntry> {
     }
 
     // Fold semantic duplicates deterministically while preserving distinct apps.
-    let mut kept: Vec<Option<ScannedCandidate>> = Vec::with_capacity(candidates.len());
+    let mut kept: Vec<KeptCandidate> = Vec::with_capacity(candidates.len());
     let mut by_exact: HashMap<ExactExecDupKey, usize> = HashMap::new();
-    let mut by_renamed: HashMap<RenamedShadowDupKey, usize> = HashMap::new();
+    let mut by_renamed: HashMap<RenamedShadowDupKey, Vec<usize>> = HashMap::new();
 
     for cand in candidates {
         let exact_key = exact_exec_dup_key(&cand.entry, search_path);
         let renamed_key = renamed_shadow_dup_key(&cand.entry, search_path);
+        let norm_zh = normalize_name_zh(&cand.entry);
 
         let existing_idx = by_exact.get(&exact_key).copied().or_else(|| {
-            renamed_key
-                .as_ref()
-                .and_then(|rk| by_renamed.get(rk).copied())
+            renamed_key.as_ref().and_then(|rk| {
+                by_renamed.get(rk).and_then(|slots| {
+                    slots.iter().copied().find(|&slot_idx| {
+                        name_zh_compatible(
+                            norm_zh.as_deref(),
+                            kept[slot_idx].bound_name_zh.as_deref(),
+                        )
+                    })
+                })
+            })
         });
 
         if let Some(idx) = existing_idx {
-            let replace = kept[idx]
-                .as_ref()
-                .is_none_or(|prev| candidate_rank(&cand) > candidate_rank(prev));
-            if replace {
-                kept[idx] = Some(cand);
+            let slot = &mut kept[idx];
+            if candidate_rank(&cand) > candidate_rank(&slot.cand) {
+                slot.cand = cand;
+            }
+            if slot.bound_name_zh.is_none() {
+                slot.bound_name_zh = norm_zh;
             }
             by_exact.entry(exact_key).or_insert(idx);
             if let Some(rk) = renamed_key {
-                by_renamed.entry(rk).or_insert(idx);
+                let slots = by_renamed.entry(rk).or_default();
+                if !slots.contains(&idx) {
+                    slots.push(idx);
+                }
             }
         } else {
             let idx = kept.len();
-            kept.push(Some(cand));
+            kept.push(KeptCandidate {
+                cand,
+                bound_name_zh: norm_zh,
+            });
             by_exact.insert(exact_key, idx);
             if let Some(rk) = renamed_key {
-                by_renamed.insert(rk, idx);
+                by_renamed.entry(rk).or_default().push(idx);
             }
         }
     }
 
-    let mut apps: Vec<DesktopAppEntry> = kept.into_iter().flatten().map(|c| c.entry).collect();
+    let mut apps: Vec<DesktopAppEntry> = kept.into_iter().map(|k| k.cand.entry).collect();
     apps.sort_by_cached_key(|a| a.name_en.to_lowercase());
     apps
 }

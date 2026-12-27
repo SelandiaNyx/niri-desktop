@@ -22,7 +22,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{BootKernelStatus, BootloaderKind};
 
-use crate::domains::sanitize::{is_bidi_or_invisible_format, sanitize_single_line};
+use crate::domains::sanitize::sanitize_single_line;
 
 pub(super) use kernels_card::build_boot_kernels_card;
 pub(super) use snapper_card::build_snapper_card;
@@ -74,29 +74,27 @@ pub(super) fn bootloader_label(kind: BootloaderKind, locale: UiLocale) -> &'stat
     }
 }
 
-fn is_invisible_or_noise(ch: char) -> bool {
-    ch.is_whitespace() || ch.is_control() || is_bidi_or_invisible_format(ch)
-}
+/// Scalar limit for the single-line default boot kernel summary label and tooltip.
+pub(super) const MAX_DEFAULT_KERNEL_CHARS: usize = 160;
 
-/// Resolve the default kernel label, trimming outer whitespace/control/Bidi noise and falling
-/// back to `grub_default_entry` or localized `"Unspecified"` when empty/invisible-only.
-///
-/// NOTE: returns `&str` to preserve compatibility with `kernels_card.rs` (`set_text(def_txt)`);
-/// switching callers to owned `String` would allow interior whitespace/Bidi collapsing as well.
-pub(super) fn resolve_default_kernel_display(status: &BootKernelStatus, locale: UiLocale) -> &str {
+/// Resolve the default kernel label as an owned single-line string, collapsing interior
+/// whitespace/newlines/controls and stripping all 17 canonical Bidi/invisible format chars via
+/// [`sanitize_single_line`], falling back from empty/invisible-only `display_name` to sanitized
+/// `grub_default_entry` or localized `"Unspecified"`.
+pub(super) fn resolve_default_kernel_display(status: &BootKernelStatus, locale: UiLocale) -> String {
     if let Some(def_entry) = status.installed_kernels.iter().find(|k| k.is_default) {
-        let trimmed = def_entry.display_name.trim_matches(is_invisible_or_noise);
-        if !trimmed.is_empty() {
-            return trimmed;
+        let cleaned = sanitize_single_line(&def_entry.display_name, MAX_DEFAULT_KERNEL_CHARS);
+        if !cleaned.is_empty() {
+            return cleaned;
         }
     }
     if let Some(raw) = status.grub_default_entry.as_deref() {
-        let trimmed = raw.trim_matches(is_invisible_or_noise);
-        if !trimmed.is_empty() {
-            return trimmed;
+        let cleaned = sanitize_single_line(raw, MAX_DEFAULT_KERNEL_CHARS);
+        if !cleaned.is_empty() {
+            return cleaned;
         }
     }
-    tr(locale, "未指定", "Unspecified")
+    tr(locale, "未指定", "Unspecified").to_string()
 }
 
 pub(super) fn localize_snapper_type(snap_type: &str, locale: UiLocale) -> &'static str {

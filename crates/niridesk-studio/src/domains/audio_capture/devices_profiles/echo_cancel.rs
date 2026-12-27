@@ -7,7 +7,7 @@
 //!   (`card_profiles`).
 //! - **Safety & lifecycle**: Every signal/async closure captures `glib::WeakRef` handles so no
 //!   strong widget reference cycle retains the card; displayed paths and error toasts pass through
-//!   [`sanitize_canonical_text`] (canonical 17-char invisible/Bidi/BOM/ZWSP + C0/C1/DEL stripping)
+//!   [`sanitize_canonical_text`] (delegating to [`crate::domains::sanitize::sanitize_single_line`])
 //!   while the raw path is kept exclusively for clipboard copy.
 
 use std::cell::{Cell, RefCell};
@@ -24,52 +24,18 @@ use niridesk_sys::{
 use super::super::{AudioDomainShared, build_icon_pill, set_switch_pointer};
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_disclosure, build_list, build_list_row, build_section_card,
-    make_pill_button, sanitize::is_bidi_or_invisible_format, set_badge_state, set_pointer,
+    make_pill_button, sanitize::sanitize_single_line, set_badge_state, set_pointer,
 };
 use crate::runtime::StudioRuntime;
 
 const PATH_DISPLAY_MAX_CHARS: usize = 512;
 const ERROR_DISPLAY_MAX_CHARS: usize = 200;
 
-/// Sanitize untrusted display text using the canonical 17-char invisible/Bidi/BOM/ZWSP set plus
-/// C0/C1/DEL controls, collapsing whitespace before `is_control()` and capping length with `'…'`.
+/// Sanitize untrusted display text via the shared canonical single-line sanitizer
+/// (collapses all Unicode whitespace incl. VT/FF/NEL before `is_control()`, strips C0/C1/DEL and
+/// the 17 invisible/Bidi/BOM/ZWSP chars, and caps length on scalar boundaries with `'…'`).
 pub(super) fn sanitize_canonical_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let (mut len, mut prev_ws, mut cut) = (0_usize, true, false);
-    for c in raw.chars() {
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
-            prev_ws = true;
-            continue;
-        }
-        if c.is_control() || is_bidi_or_invisible_format(c) {
-            continue;
-        }
-        let sp = prev_ws && !out.is_empty();
-        if len.saturating_add(usize::from(sp) + 1) > max_chars {
-            cut = true;
-            break;
-        }
-        if sp {
-            out.push(' ');
-            len += 1;
-        }
-        out.push(c);
-        len += 1;
-        prev_ws = false;
-    }
-    if cut {
-        while len >= max_chars && out.pop().is_some() {
-            len -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-    out
+    sanitize_single_line(raw, max_chars)
 }
 
 pub(in crate::domains::audio_capture) fn format_echo_cancel_badge(

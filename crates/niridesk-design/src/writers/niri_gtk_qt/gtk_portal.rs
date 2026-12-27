@@ -34,6 +34,13 @@ fn is_safe_dbus_addr(val: &OsStr) -> bool {
         && !bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
 }
 
+/// Allowlist strictly the three standard GSettings backends so sanitized `gsettings`
+/// calls honor isolated test harnesses (`GSETTINGS_BACKEND=memory`) without passing
+/// arbitrary GIO extension names, paths, whitespace, control bytes, NUL, or Bidi controls.
+pub(super) fn is_safe_gsettings_backend(val: &OsStr) -> bool {
+    matches!(val.as_bytes(), b"memory" | b"keyfile" | b"dconf")
+}
+
 fn resolve_strict_bin_in_path(bin: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
     if bin.is_empty()
         || bin == "."
@@ -61,21 +68,41 @@ fn resolve_strict_bin_in_path(bin: &str, path_var: Option<&OsStr>) -> Option<Pat
     })
 }
 
-fn apply_gsettings_env(cmd: &mut std::process::Command) {
+/// Apply the sanitized environment allowlist to a `gsettings` child command using
+/// explicit values so tests can verify propagation without mutating process env.
+pub(super) fn apply_gsettings_env_with(
+    cmd: &mut std::process::Command,
+    home: Option<&OsStr>,
+    runtime_dir: Option<&OsStr>,
+    dbus_addr: Option<&OsStr>,
+    gsettings_backend: Option<&OsStr>,
+) {
     cmd.env_clear()
         .env("PATH", SANITIZED_PATH)
         .env("LC_ALL", "C")
         .env("NO_COLOR", "1");
-    if let Some(home) = std::env::var_os("HOME").filter(|v| is_safe_abs_path(v)) {
+    if let Some(home) = home.filter(|v| is_safe_abs_path(v)) {
         cmd.env("HOME", home);
     }
-    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| is_safe_abs_path(v)) {
+    if let Some(dir) = runtime_dir.filter(|v| is_safe_abs_path(v)) {
         cmd.env("XDG_RUNTIME_DIR", dir);
     }
-    if let Some(addr) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").filter(|v| is_safe_dbus_addr(v))
-    {
+    if let Some(addr) = dbus_addr.filter(|v| is_safe_dbus_addr(v)) {
         cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
     }
+    if let Some(backend) = gsettings_backend.filter(|v| is_safe_gsettings_backend(v)) {
+        cmd.env("GSETTINGS_BACKEND", backend);
+    }
+}
+
+fn apply_gsettings_env(cmd: &mut std::process::Command) {
+    apply_gsettings_env_with(
+        cmd,
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        std::env::var_os("DBUS_SESSION_BUS_ADDRESS").as_deref(),
+        std::env::var_os("GSETTINGS_BACKEND").as_deref(),
+    );
 }
 
 /// Canonical `org.gnome.desktop.interface` values synchronized with `xdg-desktop-portal`

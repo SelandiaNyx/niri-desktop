@@ -163,14 +163,21 @@ fn listening_port_parser_handles_formats_sanitization_and_caps() {
          tcp LISTEN 0 128 0.0.0.0 0.0.0.0:*\n\
          tcp LISTEN 0 128 0.0.0.0:0 0.0.0.0:*\n\
          tcp LISTEN 0 128 0.0.0.0:65536 0.0.0.0:*\n\
+         tcp LISTEN 0 128 0.0.0.0:+80 0.0.0.0:*\n\
+         tcp LISTEN 0 128 0.0.0.0:-80 0.0.0.0:*\n\
+         tcp LISTEN 0 128 0.0.0.0: 0.0.0.0:*\n\
+         tcp LISTEN 0 128 0.0.0.0:80\u{202E} 0.0.0.0:*\n\
          TCP LISTEN 0 128 [::ffff:127.0.0.1]:8080 [::]:* users:((\"{dirty_name}\",pid=42,fd=3))\n\
          UDP UNCONN 0 0 0.0.0.0%waydroid0:67 0.0.0.0:* users:((\"dnsmasq\",pid=77,fd=4))\n\
          tcp LISTEN 0 128 [::]:22 [::]:* users:((\"unterminated,pid=88,fd=2))\n\
          tcp LISTEN 0 128 :::8081 [::]:* users:((\"app\",pid=abc,fd=2))\n\
+         tcp LISTEN 0 128 127.0.0.1:9100 0.0.0.0:* users:((\"foo-pid=999\",pid=123,fd=4))\n\
+         tcp LISTEN 0 128 127.0.0.1:9101 0.0.0.0:* users:((\"foo-pid=999\",fd=4))\n\
+         tcp LISTEN 0 128 127.0.0.1:9102 0.0.0.0:* users:((\"foo-pid=999\",pid=abc,fd=4))\n\
          tcp LISTEN 0 128 *:65535 *:*\n"
     );
     let ports = parse_ss_tulpn_output(&sample);
-    assert_eq!(ports.len(), 5);
+    assert_eq!(ports.len(), 8);
 
     assert_eq!(ports[0].proto, "tcp");
     assert_eq!(ports[0].port, 8080);
@@ -197,9 +204,21 @@ fn listening_port_parser_handles_formats_sanitization_and_caps() {
     assert_eq!(ports[3].process_name, "app");
     assert_eq!(ports[3].pid, None);
 
-    assert_eq!(ports[4].local_addr, "*");
-    assert_eq!(ports[4].port, 65_535);
-    assert!(ports[4].is_public_bind);
+    assert_eq!(ports[4].port, 9100);
+    assert_eq!(ports[4].process_name, "foo-pid=999");
+    assert_eq!(ports[4].pid, Some(123));
+
+    assert_eq!(ports[5].port, 9101);
+    assert_eq!(ports[5].process_name, "foo-pid=999");
+    assert_eq!(ports[5].pid, None);
+
+    assert_eq!(ports[6].port, 9102);
+    assert_eq!(ports[6].process_name, "foo-pid=999");
+    assert_eq!(ports[6].pid, None);
+
+    assert_eq!(ports[7].local_addr, "*");
+    assert_eq!(ports[7].port, 65_535);
+    assert!(ports[7].is_public_bind);
 
     // Long process name is bounded to 128 scalar chars.
     let long_name = "w".repeat(220);
@@ -388,12 +407,20 @@ fn parse_ufw_user_rules_handles_tuples_ifaces_routes_comments_and_cap() {
     let v4 = "\
 # ignored comment
 ### tuple ### allow tcp 22
+### tuple ### allow tcp \u{202E} 0.0.0.0/0 any 0.0.0.0/0 in
+### tuple ### allow any \u{202E} 0.0.0.0/0 any 0.0.0.0/0 in_eth0
+### tuple ### \u{202E} tcp 443 0.0.0.0/0 any 0.0.0.0/0 in
+### tuple ### route:\u{202E} tcp 443 0.0.0.0/0 any 0.0.0.0/0 in
+### tuple ### allow \u{202E} 443 0.0.0.0/0 any 0.0.0.0/0 in
 ### tuple ### allow tcp 443 0.0.0.0/0 any 0.0.0.0/0 in_eth\u{202E}0
 ### tuple ### route:allow udp any 10.0.0.5 any 192.168.1.0/24 out_wg0 comment=deadbeef in_fake
 ### tuple ### deny any 8080 0.0.0.0/0 any 0.0.0.0/0 in_
 ### tuple ### limit tcp any 0.0.0.0/0 any 0.0.0.0/0 out
 ";
-    let v6 = "### tuple ### allow tcp 8443 ::/0 any ::/0 in\n";
+    let v6 = "\
+### tuple ### allow tcp \u{202E} ::/0 any ::/0 in
+### tuple ### allow tcp 8443 ::/0 any ::/0 in
+";
     let snap = parse_ufw_user_rules(v4, v6, true);
     assert_eq!(snap.rules.len(), 5);
 

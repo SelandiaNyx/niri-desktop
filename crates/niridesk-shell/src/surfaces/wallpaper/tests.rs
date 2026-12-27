@@ -113,7 +113,7 @@ fn compile_time_wallpaper_constants_and_fit_mode_invariants() {
 
 #[test]
 fn crossfade_duration_honors_prefs_reduced_motion_and_clamping() {
-    let cases: [DurationCase; 16] = [
+    let cases: [DurationCase; 17] = [
         ("fade", 0.6, true, false, 600),
         ("fade", 0.6, false, false, 0),
         ("fade", 0.6, true, true, 0),
@@ -125,9 +125,10 @@ fn crossfade_duration_honors_prefs_reduced_motion_and_clamping() {
         ("crossfade", 0.1244, true, false, 124),
         ("crossfade", 0.1246, true, false, 125),
         ("fade", 0.02, true, false, 120),
-        ("fade", 0.0, true, false, 120),
-        ("fade", -0.0, true, false, 120),
-        ("fade", -5.0, true, false, 120),
+        ("fade", 0.0, true, false, 0),
+        ("fade", -0.0, true, false, 0),
+        ("fade", -0.001, true, false, 600),
+        ("fade", -5.0, true, false, 600),
         ("fade", 1.5, true, false, 1500),
         ("fade", 4.5, true, false, 1500),
     ];
@@ -159,27 +160,31 @@ fn crossfade_duration_honors_prefs_reduced_motion_and_clamping() {
     };
     assert_eq!(resolve_crossfade_duration_ms(&huge, true, false), 1500);
 
-    // Contract comparison with `WallpaperDisplayPrefs::clamped_duration` (0.0..=5.0, neg -> 0.6).
-    assert!(approx_eq(
-        WallpaperDisplayPrefs { duration: -1.0, ..Default::default() }.clamped_duration(),
-        0.6,
-        1e-9
-    ));
-    assert!(approx_eq(
-        WallpaperDisplayPrefs { duration: 0.0, ..Default::default() }.clamped_duration(),
-        0.0,
-        1e-9
-    ));
-    assert!(approx_eq(
-        WallpaperDisplayPrefs { duration: 9.0, ..Default::default() }.clamped_duration(),
-        5.0,
-        1e-9
-    ));
-    assert!(approx_eq(
-        WallpaperDisplayPrefs { duration: f64::NAN, ..Default::default() }.clamped_duration(),
-        0.6,
-        1e-9
-    ));
+    // Parity verification against `WallpaperDisplayPrefs::clamped_duration` (0.0..=5.0, neg/non-finite -> 0.6).
+    for (raw, expected_s, expected_ms) in [
+        (-5.0, 0.6, 600_u32),
+        (-0.001, 0.6, 600),
+        (-0.0, 0.0, 0),
+        (0.0, 0.0, 0),
+        (0.02, 0.02, 120),
+        (0.6, 0.6, 600),
+        (1.25, 1.25, 1250),
+        (9.0, 5.0, 1500),
+        (f64::NAN, 0.6, 600),
+        (f64::INFINITY, 0.6, 600),
+        (f64::NEG_INFINITY, 0.6, 600),
+    ] {
+        let prefs = WallpaperDisplayPrefs {
+            duration: raw,
+            ..Default::default()
+        };
+        assert!(approx_eq(prefs.clamped_duration(), expected_s, 1e-9), "raw={raw}");
+        assert_eq!(
+            resolve_crossfade_duration_ms(&prefs, true, false),
+            expected_ms,
+            "raw={raw}"
+        );
+    }
 }
 
 #[test]
