@@ -15,7 +15,7 @@ use niridesk_sys::{
 };
 
 use super::super::tile_widget::FilterChip;
-use crate::domains::sanitize::is_bidi_or_invisible_format;
+use crate::domains::sanitize::sanitize_single_line;
 
 /// Maximum visible scalar values shown for inspector wallpaper title and tooltip.
 pub(super) const INSPECTOR_TITLE_MAX_CHARS: usize = 160;
@@ -23,53 +23,11 @@ pub(super) const INSPECTOR_TITLE_MAX_CHARS: usize = 160;
 pub(super) const INSPECTOR_TAGS_MAX_CHARS: usize = 200;
 
 /// Whitespace-first in-loop bounded Bidi/control sanitizer for untrusted wallpaper titles/tags.
+///
+/// Delegates to the canonical [`sanitize_single_line`] so CR/LF/TAB/VT/FF/NEL and all Unicode
+/// whitespace collapse to a single ASCII space before control filtering.
 pub(super) fn sanitize_inspector_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut out_chars = 0usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-
-    for c in raw.chars() {
-        // Collapse CR/LF/TAB and non-control whitespace before is_control() so words stay separated
-        // while C1 control whitespace like U+0085 is stripped.
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
-            if out_chars > 0 {
-                pending_space = true;
-            }
-            continue;
-        }
-        if is_bidi_or_invisible_format(c) || c.is_control() {
-            continue;
-        }
-        let needed = 1 + usize::from(pending_space);
-        if out_chars + needed > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_chars += 1;
-            pending_space = false;
-        }
-        out.push(c);
-        out_chars += 1;
-    }
-
-    if !truncated {
-        return out;
-    }
-    let keep = max_chars.saturating_sub(1);
-    while out_chars > keep && out.pop().is_some() {
-        out_chars -= 1;
-    }
-    while out.ends_with(' ') {
-        out.pop();
-    }
-    out.push('…');
-    out
+    sanitize_single_line(raw, max_chars)
 }
 
 /// Returns `true` when `key` matches either the item's canonical key or raw media path string.

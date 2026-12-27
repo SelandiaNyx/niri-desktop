@@ -223,10 +223,17 @@ fn codec_classification_matrix_handles_precedence_case_and_unicode() {
         assert_eq!(BluetoothCodecKind::from_profile_name(name), expected, "profile {name:?}");
     }
     assert_eq!(BluetoothCodecKind::from_profile_name("bap-sink"), Some(Other));
-    // NOTE: `from_profile_name` uses `str::trim()`, which does not strip invisible Bidi chars;
-    // embedded or trailing zero-width scalars degrade detection to `Other`.
-    assert_eq!(BluetoothCodecKind::from_profile_name("a2dp-sink-l\u{200B}dac"), Some(Other));
-    assert_eq!(BluetoothCodecKind::from_profile_name("a2dp-sink\u{200B}"), Some(Other));
+    // Invisible Bidi/format scalars are stripped before trimming and codec matching.
+    assert_eq!(BluetoothCodecKind::from_profile_name("a2dp-sink-l\u{200B}dac"), Some(Ldac));
+    assert_eq!(BluetoothCodecKind::from_profile_name("a2dp-sink\u{200B}"), Some(Sbc));
+    assert_eq!(BluetoothCodecKind::from_profile_name("\u{200B}  off  \u{202E}"), None);
+    assert_eq!(BluetoothCodecKind::from_profile_name("headset-\u{2066}head-unit\u{2069}"), Some(HeadsetUnit));
+    for ch in ALL_17_BIDI_CHARS {
+        assert_eq!(BluetoothCodecKind::from_profile_name(&format!("{ch}")), None, "only U+{:04X}", ch as u32);
+        assert_eq!(BluetoothCodecKind::from_profile_name(&format!(" {ch}off{ch} ")), None, "off U+{:04X}", ch as u32);
+        assert_eq!(BluetoothCodecKind::from_profile_name(&format!("{ch}a2dp-sink-l{ch}dac{ch}")), Some(Ldac), "ldac U+{:04X}", ch as u32);
+        assert_eq!(BluetoothCodecKind::from_profile_name(&format!("a2dp-sink{ch}")), Some(Sbc), "sbc U+{:04X}", ch as u32);
+    }
 
     let mut short_labels = HashSet::new();
     for codec in ALL_CODECS {
@@ -377,19 +384,39 @@ fn parse_pactl_cards_json_covers_fallbacks_sorting_and_malformed_shapes() {
     assert_eq!(cards[1].profiles[0].bluetooth_codec, Some(BluetoothCodecKind::Ldac));
 
     let pci = &cards[3];
-    // NOTE: In `parse.rs`, `device.description.or_else(device.product.name).or_else(device.nick)`
-    // short-circuits on the first present key even when its value is blank/whitespace, so `"  "`
-    // skips `device.nick` and falls all the way back to `card.name`.
-    assert!(!pci.is_bluetooth() && pci.description == "alsa_card.pci-0000_00_1f.3");
-    // NOTE: Non-BT `device.string` values with `:` and len >= 11 populate `bluetooth_address`.
-    assert_eq!(pci.bluetooth_address.as_deref(), Some("front:CARD=PCH"));
+    // Blank/whitespace `device.description` and `device.product.name` are skipped for `device.nick`.
+    assert!(!pci.is_bluetooth() && pci.description == "Onboard Nick");
+    // Non-BT `device.string` values such as `front:CARD=PCH` must not populate `bluetooth_address`.
+    assert_eq!(pci.bluetooth_address, None);
     let p_names: Vec<&str> = pci.profiles.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(p_names, vec!["a_avail", "b_avail", "off", "unavail_hi", "unavail_lo"]);
     assert_eq!(pci.active_profile_info().map(|p| p.name.as_str()), Some("a_avail"));
     assert_eq!(pci.profiles[2].description, "off");
 
-    assert_eq!((cards[4].index, cards[4].driver.as_str(), cards[4].description.as_str()), (0, "pipewire", "virtual_z"));
+    assert_eq!(cards[4].index, 0);
+    assert_eq!((cards[4].driver.as_str(), cards[4].description.as_str()), ("pipewire", "virtual_z"));
     assert!(cards[4].profiles.is_empty());
+
+    // Description fallback chain skips blank/whitespace/null/non-string keys in priority order.
+    let desc_raw = json!([
+        {"name": "c_prod", "properties": {"device.description": " \t\u{00A0} ", "device.product.name": "Prod Name", "device.nick": "Nick"}},
+        {"name": "c_nick", "properties": {"device.description": null, "device.product.name": 42, "device.nick": "Nick Name", "alsa.card_name": "Alsa"}},
+        {"name": "c_alsa", "properties": {"device.description": "", "device.product.name": "  ", "device.nick": "\u{3000}", "alsa.card_name": "Alsa Card"}},
+        {"name": "c_name", "properties": {"device.description": " ", "device.product.name": "", "device.nick": "\n", "alsa.card_name": "\t"}},
+        {"name": "alsa_card.usb-DAC-01", "driver": "alsa", "properties": {"device.bus": "usb", "api.bluez5.address": "AA:BB:CC:DD:EE:FF", "device.string": "front:CARD=USB"}},
+        {"name": "bluez_card.22_33", "driver": "bluez5", "properties": {"device.string": "22:33:44:55:66:77"}}
+    ])
+    .to_string();
+    let Ok(fb_cards) = parse_pactl_cards_json(&desc_raw) else {
+        panic!("expected valid fallback JSON");
+    };
+    let by_name = |n: &str| fb_cards.iter().find(|c| c.name == n);
+    assert_eq!(by_name("c_prod").map(|c| c.description.as_str()), Some("Prod Name"));
+    assert_eq!(by_name("c_nick").map(|c| c.description.as_str()), Some("Nick Name"));
+    assert_eq!(by_name("c_alsa").map(|c| c.description.as_str()), Some("Alsa Card"));
+    assert_eq!(by_name("c_name").map(|c| c.description.as_str()), Some("c_name"));
+    assert_eq!(by_name("alsa_card.usb-DAC-01").and_then(|c| c.bluetooth_address.as_deref()), None);
+    assert_eq!(by_name("bluez_card.22_33").and_then(|c| c.bluetooth_address.as_deref()), Some("22:33:44:55:66:77"));
 
     let default_probe = AudioCardsProbe::default();
     assert!(!default_probe.pactl_available && !default_probe.pipewire_online);
@@ -404,11 +431,18 @@ fn validate_pactl_identifier_matrix_rejects_bidi_controls_unicode_ws_and_flags()
     assert!(validate_card_name(&too_long).is_err() && validate_profile_name(&too_long).is_err());
     assert!(validate_card_name("a_b.c:d+e-f09AZ").is_ok());
     assert!(validate_profile_name("output:analog-stereo+input:analog-stereo").is_ok());
-    for ok in ["a", "Z", "0", "_", ".", ":", "+"] {
+    for ok in ["a", "Z", "0", "_", ":", "+", "a.b", "a..b"] {
         assert!(validate_card_name(ok).is_ok(), "ok: {ok:?}");
     }
-    // NOTE: Leading `'-'` is rejected for CLI flag safety; `.` and `..` pass since `/` is banned.
-    assert!(validate_card_name("..").is_ok());
+    // Reject `.` and `..` traversal tokens as well as leading `'-'` CLI flag injection.
+    for dot in [".", ".."] {
+        let c_err = validate_card_name(dot).err().map(|e| e.to_string());
+        let p_err = validate_profile_name(dot).err().map(|e| e.to_string());
+        assert!(c_err.as_deref().is_some_and(|s| s.contains("card name")), "card {dot:?}");
+        assert!(p_err.as_deref().is_some_and(|s| s.contains("profile name")), "prof {dot:?}");
+        assert!(build_set_card_profile_args(dot, "a2dp-sink-ldac").is_err());
+        assert!(build_set_card_profile_args("valid_card", dot).is_err());
+    }
     for bad_flag in ["-", "--", "-flag", "---a"] {
         let err = validate_card_name(bad_flag).err().map(|e| e.to_string());
         assert!(err.as_deref().is_some_and(|s| s.contains("card name")));

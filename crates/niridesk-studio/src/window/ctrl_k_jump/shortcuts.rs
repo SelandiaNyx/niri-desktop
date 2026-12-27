@@ -92,10 +92,16 @@ pub(super) fn compute_row_scroll_target(
     }
     let row_bottom = row_top + row_height.max(0.0);
     let view_bottom = view_top + page_size;
+    if !row_bottom.is_finite() || !view_bottom.is_finite() {
+        return None;
+    }
     if row_top < view_top {
         Some(row_top.max(0.0))
     } else if row_bottom > view_bottom && page_size > 0.0 {
-        Some((row_bottom - page_size).max(0.0))
+        // Clamp to `row_top` so oversized rows (`row_height > page_size`) align their header at
+        // the top of the viewport instead of scrolling their start out of view.
+        let target = (row_bottom - page_size).min(row_top).max(0.0);
+        (target > view_top).then_some(target)
     } else {
         None
     }

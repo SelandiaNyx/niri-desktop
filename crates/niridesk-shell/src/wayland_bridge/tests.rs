@@ -14,7 +14,10 @@ use niridesk_wayland::idle_and_effects::capabilities_support_blur;
 use niridesk_wayland::official::ext_background_effect_v1::ext_background_effect_manager_v1::Capability as BgCapability;
 use niridesk_wayland::wayland_client::WEnum;
 
-use super::{compute_blur_region_rect, create_empty_input_region, is_gl_renderer_type_name};
+use super::{
+    compute_blur_region_rect, create_empty_input_region, is_gl_renderer_type_name,
+    tune_socket_send_buffer_fd,
+};
 
 #[test]
 fn gl_renderer_predicate_matches_only_gl_backends() {
@@ -250,4 +253,22 @@ fn blur_capabilities_bitflag_decoding_handles_known_and_unknown_values() {
     assert!(!capabilities_support_blur(WEnum::Unknown(2)));
     assert!(capabilities_support_blur(WEnum::Unknown(3)));
     assert!(capabilities_support_blur(WEnum::Unknown(u32::MAX)));
+}
+
+#[test]
+fn socket_send_buffer_tuner_raises_without_shrinking_and_rejects_invalid_args() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    assert_eq!(tune_socket_send_buffer_fd(-1, 2 * 1024 * 1024), None);
+    let (sock, _peer) = UnixStream::pair().expect("create unix socket pair");
+    let fd = sock.as_raw_fd();
+    assert_eq!(tune_socket_send_buffer_fd(fd, 0), None);
+    assert_eq!(tune_socket_send_buffer_fd(fd, -4096), None);
+
+    let initial = tune_socket_send_buffer_fd(fd, 1).expect("read initial SO_SNDBUF");
+    let raised = tune_socket_send_buffer_fd(fd, 2 * 1024 * 1024).expect("raise SO_SNDBUF");
+    assert!(raised >= initial, "expected raised={raised} >= initial={initial}");
+    let kept = tune_socket_send_buffer_fd(fd, 16 * 1024).expect("keep SO_SNDBUF");
+    assert_eq!(kept, raised, "smaller target must never shrink SO_SNDBUF");
 }

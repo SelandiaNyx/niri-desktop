@@ -175,10 +175,10 @@ pub(super) fn tailscale_badge_state(
     rep: &RemoteSecurityReport,
     locale: UiLocale,
 ) -> (BadgeKind, &'static str) {
-    if rep.tailscale_active {
-        (BadgeKind::Ok, tr(locale, "已在线", "Active"))
-    } else if !rep.tailscale_installed {
+    if !rep.tailscale_installed {
         (BadgeKind::Warn, tr(locale, "未安装", "Not installed"))
+    } else if rep.tailscale_active {
+        (BadgeKind::Ok, tr(locale, "已在线", "Active"))
     } else {
         (BadgeKind::Neutral, tr(locale, "待机", "Standby"))
     }

@@ -14,13 +14,25 @@ use crate::hardware::types::{
 };
 
 pub(in crate::hardware) fn parse_xe_power_profile(raw: &str) -> String {
-    // `xe` formats active profile in brackets: `"[base]    power_saving"`
-    let selected = raw
-        .split_whitespace()
-        .find(|tok| tok.starts_with('[') && tok.ends_with(']') && tok.len() >= 2)
-        .map(|tok| &tok[1..tok.len() - 1])
-        .unwrap_or(raw);
-    sanitize_display_name(selected)
+    // `xe` formats active profile in brackets: `"[base]    power_saving"`.
+    // Skip empty brackets (including ones empty after stripping bidi/control chars)
+    // so `"[] [base]"` resolves to `"base"` instead of `""`.
+    let mut saw_empty_bracket = false;
+    let selected = raw.split_whitespace().find_map(|tok| {
+        let inner = tok.strip_prefix('[')?.strip_suffix(']')?;
+        let cleaned = sanitize_display_name(inner);
+        if cleaned.is_empty() {
+            saw_empty_bracket = true;
+            None
+        } else {
+            Some(cleaned)
+        }
+    });
+    match selected {
+        Some(name) => name,
+        None if saw_empty_bracket => String::new(),
+        None => sanitize_display_name(raw),
+    }
 }
 
 pub(in crate::hardware) fn read_gpu_clocks_and_profile(gpu: &GpuDeviceInfo) -> (u32, u32, u32, Option<String>) {

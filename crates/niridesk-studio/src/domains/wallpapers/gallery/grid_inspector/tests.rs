@@ -83,13 +83,9 @@ const NON_CONTROL_UNICODE_WS: [char; 17] = [
 /// Narrow/mathematical spaces also classified as non-control Unicode whitespace.
 const EXTRA_UNICODE_WS: [char; 2] = ['\u{202F}', '\u{205F}'];
 
-/// Control characters that `sanitize_inspector_text` deliberately collapses as word separators
-/// (unlike other controls which are stripped).
-const COLLAPSED_CONTROL_WS: [char; 3] = ['\t', '\r', '\n'];
-
-/// Control characters with `is_whitespace() == true` that `sanitize_inspector_text` strips
-/// instead of collapsing to `' '`.
-const STRIPPED_CONTROL_WS: [char; 3] = ['\u{000B}', '\u{000C}', '\u{0085}'];
+/// Control characters with `is_whitespace() == true` that `sanitize_inspector_text` collapses
+/// to ASCII `' '` *before* `is_control()` runs (matching `niridesk_sys::text_sanitize`).
+const COLLAPSED_CONTROL_WS: [char; 6] = ['\t', '\n', '\u{000B}', '\u{000C}', '\r', '\u{0085}'];
 
 const _: () = {
     assert!(INSPECTOR_TITLE_MAX_CHARS == 160);
@@ -377,17 +373,14 @@ fn sanitize_inspector_text_strips_all_17_bidi_and_65_controls() {
         if COLLAPSED_CONTROL_WS.contains(&ch) {
             assert_eq!(got, "A B", "collapsed control U+{:04X}", ch as u32);
         } else {
-            // NOTE: `sanitize_inspector_text` diverges from canonical
-            // `niridesk_sys::text_sanitize::sanitize_single_line` on VT (`U+000B`), FF (`U+000C`),
-            // and NEL (`U+0085`): it strips them instead of collapsing to `' '`, fusing adjacent
-            // tokens (`"A\u{000B}B"` -> `"AB"`).
             assert_eq!(got, "AB", "stripped control U+{:04X}", ch as u32);
         }
     }
 
-    for ch in STRIPPED_CONTROL_WS {
+    for ch in ['\u{000B}', '\u{000C}', '\u{0085}'] {
         assert!(ch.is_control() && ch.is_whitespace());
-        assert_eq!(sanitize_inspector_text(&format!("left{ch}right"), 64), "leftright");
+        assert_eq!(sanitize_inspector_text(&format!("left{ch}right"), 64), "left right");
+        assert_eq!(sanitize_inspector_text(&format!("{ch}{ch}title{ch}{ch}"), 64), "title");
     }
 }
 

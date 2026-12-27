@@ -437,8 +437,6 @@ fn audio_shared_empty_dispatch_ordering_and_clone_aliasing() {
     );
 
     // Clear on clone breaks listeners on original; re-registering afterwards works cleanly.
-    // NOTE: `apply_snapshot` clears `suppress_feedback` without a `Drop` guard, so a panicking
-    // listener would leave `suppress_feedback == true`.
     cloned.clear_hooks();
     trace.borrow_mut().clear();
     shared.apply_snapshot(&rich);
@@ -603,4 +601,34 @@ fn domain_sanitizer_handles_canonical_17_bidi_65_controls_unicode_ws_and_caps() 
     }
     assert_eq!(sanitize_single_line(utf8_sample, 0), "");
     assert_eq!(sanitize_single_line(utf8_sample, 10), utf8_sample);
+}
+
+#[test]
+fn audio_shared_apply_snapshot_restores_suppress_feedback_on_panic_and_reentry() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let (shared, second_ran) = (AudioDomainShared::new(), Rc::new(Cell::new(false)));
+    let (nested_panic_caught, outer_after_nested) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+    // Re-entrant nested dispatch that panics must keep `suppress_feedback == true` for outer caller.
+    let (s_outer, npc, oan) = (shared.clone(), Rc::clone(&nested_panic_caught), Rc::clone(&outer_after_nested));
+    let (ne, spt) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+    let (ne_cb, spt_cb) = (Rc::clone(&ne), Rc::clone(&spt));
+    shared.on_snapshot(Rc::new(move |snap| {
+        if spt_cb.get() { panic!("simulated top-level listener panic"); }
+        if ne_cb.replace(true) { panic!("simulated nested panic"); }
+        let s_inner = s_outer.clone();
+        npc.set(catch_unwind(AssertUnwindSafe(|| s_inner.apply_snapshot(snap))).is_err());
+        oan.set(s_outer.suppress_feedback.get());
+    }));
+    let sr = Rc::clone(&second_ran);
+    shared.on_snapshot(Rc::new(move |_| sr.set(true)));
+    let snap = AudioSnapshot::default();
+    shared.apply_snapshot(&snap);
+    assert!(nested_panic_caught.get() && outer_after_nested.get() && second_ran.get());
+    assert!(!shared.suppress_feedback.get());
+    // Top-level listener panic must unwind and restore `suppress_feedback == false`.
+    second_ran.set(false);
+    spt.set(true);
+    assert!(catch_unwind(AssertUnwindSafe(|| shared.apply_snapshot(&snap))).is_err());
+    assert!(!second_ran.get() && !shared.suppress_feedback.get());
 }

@@ -11,7 +11,7 @@
 //!
 //! Decomposed into:
 //! - `mod.rs`: public CLI argument structs, JSON result schema, and help banner.
-//! - `parser`: strict argument parser with empty/NUL value guards.
+//! - `parser`: strict argument parser with empty/whitespace/control/Bidi value guards.
 //! - `tests`: unit tests covering all subcommands and adversarial inputs.
 
 mod parser;

@@ -21,6 +21,9 @@ mod tests;
 pub(crate) use blur::compute_blur_region_rect;
 pub use blur::WaylandBlurManager;
 #[cfg(test)]
+pub(crate) use ffi::tune_socket_send_buffer_fd;
+pub use ffi::tune_default_wayland_display_send_buffer;
+#[cfg(test)]
 pub(crate) use gl_reclaim::is_gl_renderer_type_name;
 pub use gl_reclaim::{
     cancel_pending_gl_dmabuf_reclaim, register_gl_reclaim_surface, schedule_gl_dmabuf_reclaim,

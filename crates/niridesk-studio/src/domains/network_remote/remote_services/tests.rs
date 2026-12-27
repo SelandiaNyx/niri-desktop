@@ -173,12 +173,12 @@ fn tailscale_and_portal_badges_cover_full_matrix_with_single_language_copy() {
             let rep = sample_report(false, false, installed, active);
             for (ipc_loc, des_loc) in LOCALE_PAIRS {
                 let (kind, label) = tailscale_badge_state(&rep, ipc_loc);
-                // NOTE: `tailscale_badge_state` checks `rep.tailscale_active` before
-                // `!rep.tailscale_installed`, so `(installed=false, active=true)` yields `Ok/Active`.
-                let expected_kind = if active {
-                    BadgeKind::Ok
-                } else if !installed {
+                // Check `!tailscale_installed` before `tailscale_active` to match `ssh_badge_state`
+                // and `rows.rs` (never show `Ok/Active` alongside the `Find Package` button).
+                let expected_kind = if !installed {
                     BadgeKind::Warn
+                } else if active {
+                    BadgeKind::Ok
                 } else {
                     BadgeKind::Neutral
                 };
@@ -189,10 +189,18 @@ fn tailscale_and_portal_badges_cover_full_matrix_with_single_language_copy() {
     }
     assert_eq!(
         tailscale_badge_state(&sample_report(false, false, false, true), UiLocale::EnUs),
-        (BadgeKind::Ok, "Active")
+        (BadgeKind::Warn, "Not installed")
     );
     assert_eq!(
         tailscale_badge_state(&sample_report(false, false, false, true), UiLocale::ZhCn),
+        (BadgeKind::Warn, "未安装")
+    );
+    assert_eq!(
+        tailscale_badge_state(&sample_report(false, false, true, true), UiLocale::EnUs),
+        (BadgeKind::Ok, "Active")
+    );
+    assert_eq!(
+        tailscale_badge_state(&sample_report(false, false, true, true), UiLocale::ZhCn),
         (BadgeKind::Ok, "已在线")
     );
     assert_eq!(

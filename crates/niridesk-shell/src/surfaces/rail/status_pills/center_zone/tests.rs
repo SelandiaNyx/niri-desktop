@@ -1,4 +1,8 @@
 //! Focused unit tests for `rail::status_pills::center_zone`.
+//!
+//! Pure CPU-only tests (zero GTK display, zero env mutation, zero host paths) verifying Bidi
+//! stripping, C0/C1 control filtering, Unicode whitespace collapsing, scalar-boundary capping,
+//! and single-language cast pill formatting invariants.
 
 use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::UiLocale;
@@ -12,6 +16,15 @@ const ALL_17_BIDI: [char; 17] = [
     '\u{2068}', '\u{2069}', '\u{FEFF}',
 ];
 
+/// All 18 non-control Unicode `White_Space` codepoints (excluding the 6 ASCII whitespace chars
+/// and U+0085 NEL, which is also a C1 control). Together with those 7, `char::is_whitespace`
+/// covers exactly 25 Unicode scalar values.
+const NON_CONTROL_UNICODE_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+    '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+];
+
 #[test]
 fn sanitize_center_text_strips_bidi_controls_and_caps_length() {
     assert_eq!(
@@ -20,6 +33,21 @@ fn sanitize_center_text_strips_bidi_controls_and_caps_length() {
     );
     assert_eq!(sanitize_center_text("甲乙丙丁戊己", 3), "甲乙丙");
     assert_eq!(sanitize_center_text("\u{2066}\u{2069}\n", 8), "");
+}
+
+#[test]
+fn all_17_bidi_constant_matches_full_unicode_scan() {
+    let mut found = Vec::new();
+    for ch in '\u{0000}'..=char::MAX {
+        if is_bidi_or_invisible_format(ch) {
+            found.push(ch);
+        }
+    }
+    assert_eq!(
+        found.as_slice(),
+        &ALL_17_BIDI,
+        "is_bidi_or_invisible_format set drifted from ALL_17_BIDI"
+    );
 }
 
 #[test]
@@ -37,6 +65,10 @@ fn sanitize_center_text_strips_all_17_bidi_and_invisible_format_chars() {
         // Stripping an invisible char between spaces must keep `prev_ws` true so runs stay collapsed.
         let between_ws = format!("a {ch} b");
         assert_eq!(sanitize_center_text(&between_ws, 8), "a b", "ws {ch:?}");
+
+        // Trailing whitespace followed only by invisible Bidi chars must still trim cleanly.
+        let trailing = format!("a {ch}");
+        assert_eq!(sanitize_center_text(&trailing, 8), "a", "trailing {ch:?}");
     }
 
     // Bidi format chars are skipped before counting toward `max_chars`.
@@ -74,7 +106,63 @@ fn sanitize_center_text_handles_c0_c1_controls_and_unicode_whitespace() {
         "ab c"
     );
     assert_eq!(sanitize_center_text("\x07\t\x1bfoo", 16), "foo");
-    assert_eq!(sanitize_center_text("…\u{FFFD}\u{2010}中🦀", 16), "…\u{FFFD}\u{2010}中🦀");
+    assert_eq!(
+        sanitize_center_text("…\u{FFFD}\u{2010}中🦀", 16),
+        "…\u{FFFD}\u{2010}中🦀"
+    );
+}
+
+#[test]
+fn sanitize_center_text_collapses_all_25_unicode_whitespace_chars() {
+    let all_ws: Vec<char> = ('\u{0000}'..=char::MAX)
+        .filter(|c| c.is_whitespace())
+        .collect();
+    assert_eq!(all_ws.len(), 25, "expected 25 Unicode White_Space scalars");
+
+    let non_ctrl: Vec<char> = all_ws.iter().copied().filter(|c| !c.is_control()).collect();
+    let expected_non_ctrl: Vec<char> = [' '].into_iter().chain(NON_CONTROL_UNICODE_WS_18).collect();
+    assert_eq!(non_ctrl, expected_non_ctrl);
+
+    for ws in all_ws {
+        assert_eq!(
+            sanitize_center_text(&ws.to_string(), 8),
+            "",
+            "standalone ws {ws:?}"
+        );
+        assert_eq!(
+            sanitize_center_text(&format!("a{ws}b"), 8),
+            "a b",
+            "between words ws {ws:?}"
+        );
+        assert_eq!(
+            sanitize_center_text(
+                &format!("{ws}\u{202E}\x07{ws}x{ws}\u{0000}\u{2066}{ws}y{ws}"),
+                8
+            ),
+            "x y",
+            "mixed run ws {ws:?}"
+        );
+        assert_eq!(
+            sanitize_center_text(&format!("{ws}{ws}z{ws}{ws}"), 1),
+            "z",
+            "cap 1 ws {ws:?}"
+        );
+    }
+}
+
+#[test]
+fn sanitize_center_text_preserves_combining_marks_rtl_text_and_strips_zwj() {
+    // Combining acute accent counts as its own scalar (2 scalars total for "e\u{0301}").
+    assert_eq!(sanitize_center_text("e\u{0301}", 2), "e\u{0301}");
+    assert_eq!(sanitize_center_text("e\u{0301}", 1), "e");
+
+    // Plain RTL text (without Bidi override controls) is preserved verbatim.
+    assert_eq!(sanitize_center_text("مرحبا  \tبالعالم", 32), "مرحبا بالعالم");
+    assert_eq!(sanitize_center_text("שלום\u{202E} עולם", 32), "שלום עולם");
+
+    // ZWJ (`\u{200D}`) is in `ALL_17_BIDI` and is stripped while base emoji scalars remain.
+    assert_eq!(sanitize_center_text("👨\u{200D}👩\u{200D}👧", 8), "👨👩👧");
+    assert_eq!(sanitize_center_text("👨\u{200D}👩\u{200D}👧", 2), "👨👩");
 }
 
 #[test]
@@ -85,15 +173,20 @@ fn sanitize_center_text_respects_char_boundaries_and_trailing_space_trim() {
     assert_eq!(sanitize_center_text("abc", 0), "");
     assert_eq!(sanitize_center_text("甲乙丙", 0), "");
     assert_eq!(sanitize_center_text("🦀", 0), "");
+    assert_eq!(sanitize_center_text("a\u{202E}\x07b", usize::MAX), "ab");
+    assert_eq!(sanitize_center_text(" \u{200B}\u{00A0} ", usize::MAX), "");
 
     // Word separator occupies a char slot before trailing-space pop trims it.
     assert_eq!(sanitize_center_text("ab cd", 2), "ab");
     assert_eq!(sanitize_center_text("ab cd", 3), "ab");
     assert_eq!(sanitize_center_text("ab cd", 4), "ab c");
+    assert_eq!(sanitize_center_text("a b c", 1), "a");
+    assert_eq!(sanitize_center_text("a b c", 2), "a");
+    assert_eq!(sanitize_center_text("a b c", 3), "a b");
+    assert_eq!(sanitize_center_text("a b c", 4), "a b");
+    assert_eq!(sanitize_center_text("a b c", 5), "a b c");
     assert_eq!(sanitize_center_text("a ", 1), "a");
-    assert_eq!(sanitize_center_text("a b", 1), "a");
-    assert_eq!(sanitize_center_text("a b", 2), "a");
-    assert_eq!(sanitize_center_text("a b", 3), "a b");
+    assert_eq!(sanitize_center_text("a\t\u{0007}\u{200B}", 4), "a");
     assert_eq!(sanitize_center_text("ab   ", 5), "ab");
 
     // Multi-byte UTF-8 scalars (2/3/4 bytes) are bounded by scalar count, never byte index.
@@ -104,10 +197,13 @@ fn sanitize_center_text_respects_char_boundaries_and_trailing_space_trim() {
 
     let mut huge = "a\u{202E}".repeat(20_000);
     huge.push_str(&" b\t\n".repeat(10_000));
-    for cap in [3, 32, 96, 128] {
+    for cap in [0, 1, 2, 3, 4, 32, 96, 128] {
         let out = sanitize_center_text(&huge, cap);
         assert!(out.chars().count() <= cap, "cap {cap}");
-        assert!(!out.starts_with(' ') && !out.ends_with(' '), "cap {cap}: {out:?}");
+        assert!(
+            !out.starts_with(' ') && !out.ends_with(' '),
+            "cap {cap}: {out:?}"
+        );
         assert!(!out.contains("  "), "cap {cap}: {out:?}");
         assert!(
             out.chars()
@@ -115,6 +211,27 @@ fn sanitize_center_text_respects_char_boundaries_and_trailing_space_trim() {
             "cap {cap}"
         );
         assert_eq!(sanitize_center_text(&out, cap), out, "idempotent cap {cap}");
+    }
+}
+
+#[test]
+fn sanitize_center_text_matches_sync_callsite_budgets() {
+    // Mirrors exact limits in `sync.rs`: vertical capsule (3), horizontal capsule (32),
+    // MPRIS artist (64), MPRIS title (96), and custom capsule tooltip (128).
+    let adversarial = "\u{FEFF}\u{202E}\x1b\u{0085}🎵\u{3000}Alpha\u{0000}\u{200B}Beta\u{2028}Gamma\u{009F} "
+        .repeat(12);
+    for cap in [3, 32, 64, 96, 128] {
+        let out = sanitize_center_text(&adversarial, cap);
+        assert!(!out.is_empty(), "cap {cap} should retain visible content");
+        assert!(out.chars().count() <= cap, "cap {cap} exceeded");
+        assert!(!out.starts_with(' ') && !out.ends_with(' '), "cap {cap}");
+        assert!(!out.contains("  "), "cap {cap}");
+        assert!(
+            out.chars()
+                .all(|c| !c.is_control() && !is_bidi_or_invisible_format(c)),
+            "cap {cap} leaked unsafe char"
+        );
+        assert_eq!(sanitize_center_text(&out, cap), out, "cap {cap} idempotent");
     }
 }
 
@@ -165,7 +282,7 @@ fn cast_pill_dynamic_and_fixed_exact_labels_and_tooltips() {
 
 #[test]
 fn cast_pill_vertical_clamps_label_but_preserves_tooltip_count_and_locale_purity() {
-    let counts = [0, 1, 2, 8, 9, 10, 42, 999, usize::MAX];
+    let counts = [0, 1, 2, 8, 9, 10, 42, 99, 999, 1000, usize::MAX];
     for count in counts {
         let count_str = count.to_string();
         let expected_vertical = count.min(9).to_string();
@@ -176,19 +293,23 @@ fn cast_pill_vertical_clamps_label_but_preserves_tooltip_count_and_locale_purity
                 let (v_lbl, v_tip) =
                     format_cast_pill_label_and_tooltip(count, is_dynamic, false, loc);
                 assert_eq!(v_lbl, expected_vertical, "vertical label count={count}");
+                assert_eq!(v_lbl.len(), 1, "vertical label must be single ASCII digit");
+                assert!(v_lbl.as_bytes()[0].is_ascii_digit(), "{v_lbl:?}");
                 assert!(v_tip.starts_with(&expected_tip_prefix), "{v_tip}");
                 assert_eq!(validate_single_language_copy(loc, &v_lbl), Ok(()), "{v_lbl}");
                 assert_eq!(validate_single_language_copy(loc, &v_tip), Ok(()), "{v_tip}");
 
                 let (h_lbl, h_tip) =
                     format_cast_pill_label_and_tooltip(count, is_dynamic, true, loc);
-                assert!(h_lbl.contains(&count_str), "{h_lbl}");
+                assert!(h_lbl.ends_with(&count_str), "{h_lbl}");
                 assert_eq!(h_tip, v_tip, "tooltip must not depend on orientation");
                 assert_eq!(validate_single_language_copy(loc, &h_lbl), Ok(()), "{h_lbl}");
                 assert_eq!(validate_single_language_copy(loc, &h_tip), Ok(()), "{h_tip}");
 
                 for text in [&v_lbl, &v_tip, &h_lbl, &h_tip] {
                     assert!(!text.is_empty());
+                    assert_eq!(text.trim(), *text, "unexpected edge whitespace in {text:?}");
+                    assert!(!text.contains("  "), "double space in {text:?}");
                     assert!(
                         text.chars()
                             .all(|c| !c.is_control() && !is_bidi_or_invisible_format(c)),

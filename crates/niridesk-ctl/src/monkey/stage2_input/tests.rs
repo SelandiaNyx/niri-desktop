@@ -257,10 +257,8 @@ fn record_surface(
 
 #[test]
 fn osd_request_rotation_covers_bounds_locales_and_single_language_copy() {
-    // NOTE: In `build_osd_request`, `(idx as u16 * 3) % 101` overflows `u16` at `idx >= 21_846`
-    // (debug panic / release wrap); safe for standard `50 * rounds` runs when `rounds <= 436`.
-    // Also because `idx = 5k + 1`, `((idx * 5) % 100 + 1) = (25k + 5) % 100 + 1` only cycles
-    // through `{6, 31, 56, 81}` (4 levels total, never reaching 100).
+    // NOTE: `Brightness` uses `idx = 5k + 1`, so `(((idx % 20) * 5) + 1) = (25k + 5) % 100 + 1`
+    // only cycles through `{6, 31, 56, 81}` (4 levels total, never reaching 100).
     let mut saw_brightness = BTreeSet::new();
     let mut saw_mic_true = false;
     let mut saw_mic_false = false;
@@ -335,6 +333,31 @@ fn osd_request_rotation_covers_bounds_locales_and_single_language_copy() {
         saw_brightness,
         BTreeSet::from([6_u8, 31, 56, 81])
     );
+
+    // High-index overflow regressions (`u16` multiplication boundary at `idx >= 21_846`,
+    // truncation boundary at `idx >= 65_536`, and `usize::MAX` boundary).
+    let vol_max_aligned = usize::MAX - (usize::MAX % 5);
+    for idx in [21_845_usize, 21_850, 65_535, 65_540, 100_000, vol_max_aligned] {
+        match build_osd_request(idx, UiLocale::EnUs) {
+            DaemonRequest::Osd(OsdPayload::Volume { percent, .. }) => {
+                let expected = (((idx % 101) * 3) % 101) as u16;
+                assert!(percent <= 100);
+                assert_eq!(percent, expected, "volume mismatch at idx={idx}");
+            }
+            other => panic!("expected Volume for idx={idx}, got {other:?}"),
+        }
+    }
+    let bright_max_aligned = usize::MAX - ((usize::MAX - 1) % 5);
+    for idx in [21_846_usize, 65_536, 100_001, bright_max_aligned] {
+        match build_osd_request(idx, UiLocale::EnUs) {
+            DaemonRequest::Osd(OsdPayload::Brightness { percent, .. }) => {
+                let expected = (((idx % 20) * 5) + 1) as u8;
+                assert!((1..=100).contains(&percent));
+                assert_eq!(percent, expected, "brightness mismatch at idx={idx}");
+            }
+            other => panic!("expected Brightness for idx={idx}, got {other:?}"),
+        }
+    }
 }
 
 #[test]
@@ -414,15 +437,22 @@ fn osd_focus_invariants_matrix_handles_steals_niri_focus_and_hostile_ids() {
             Some(None),
             &["changed from Some(7) to None"],
         ),
-        // NOTE: Focus-steal substring checks are case-sensitive (`"NIRIDESK-OSD"` only trips
-        // `altered focused_app_id`, not `CRITICAL FOCUS STEAL`).
+        // Case-insensitive focus-steal detection catches uppercase/mixed-case OSD & Toast app IDs.
         (
             35,
             Some("foot"),
             Some("NIRIDESK-OSD"),
             None,
             None,
-            &["altered focused_app_id"],
+            &["CRITICAL FOCUS STEAL", "NIRIDESK-OSD", "altered focused_app_id", "#35"],
+        ),
+        (
+            36,
+            Some("foot"),
+            Some("NiriDesk-Toast-Banner"),
+            None,
+            None,
+            &["CRITICAL FOCUS STEAL", "NiriDesk-Toast-Banner", "altered focused_app_id", "#36"],
         ),
     ];
 
@@ -507,12 +537,11 @@ fn parse_focused_window_id_matrix_handles_utf8_controls_bidi_and_malformed_json(
         (r#"{"Ok":{"FocusedWindow":{"id":[]}}}"#, Some(None)),
         (r#"{"Ok":{"FocusedWindow":{"id":{}}}}"#, Some(None)),
         (u64_over_line, Some(None)),
-        // NOTE: Non-object/non-null `FocusedWindow` values yield `Some(None)` because
-        // `serde_json::Value::get("id")` returns `None` instead of rejecting the shape.
-        (r#"{"Ok":{"FocusedWindow":[]}}"#, Some(None)),
-        (r#"{"Ok":{"FocusedWindow":42}}"#, Some(None)),
-        (r#"{"Ok":{"FocusedWindow":"win"}}"#, Some(None)),
-        (r#"{"Ok":{"FocusedWindow":true}}"#, Some(None)),
+        // Non-object / non-null `FocusedWindow` values are malformed and return `None`.
+        (r#"{"Ok":{"FocusedWindow":[]}}"#, None),
+        (r#"{"Ok":{"FocusedWindow":42}}"#, None),
+        (r#"{"Ok":{"FocusedWindow":"win"}}"#, None),
+        (r#"{"Ok":{"FocusedWindow":true}}"#, None),
         ("", None),
         ("   \t\r\n  ", None),
         ("{}", None),

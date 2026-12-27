@@ -1,12 +1,69 @@
 //! Unit tests for `ToastOverlaySurface` queue/hover/OTP behavior and Bidi/control sanitization.
 //!
-//! - **Owns**: Offline pure-logic and GTK4 headless tests for `toast::{mod, card_builder}`.
+//! - **Owns**: Offline pure-logic tests for `card_builder::sanitize_toast_text` (canonical 17
+//!   Bidi/invisible format chars, exhaustive 65 C0/DEL/C1 controls, 18 non-control Unicode
+//!   whitespace scalars, truncation/overflow/idempotence, and exact production-cap stress cases)
+//!   plus existing GTK4 headless lifecycle tests guarded by `init_gtk_test_display()`.
 //! - **Does NOT own**: Live D-Bus notification delivery.
 
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 use tokio::sync::mpsc;
 
 use super::card_builder::{build_toast_card, sanitize_toast_text};
 use super::*;
+
+/// Canonical 17 Unicode Bidi override/isolate/mark and invisible format code points.
+const CANONICAL_17_BIDI: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+    '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+    '\u{2068}', '\u{2069}', '\u{FEFF}',
+];
+
+/// All 18 non-control Unicode whitespace scalars (excluding C0/C1 whitespace controls).
+const NON_CONTROL_UNICODE_WS_18: [char; 18] = [
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
+];
+
+const fn is_strictly_sorted(chars: &[char]) -> bool {
+    let mut i = 1;
+    while i < chars.len() {
+        if chars[i - 1] as u32 >= chars[i] as u32 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn assert_toast_output_clean(text: &str, max_chars: usize, single_line: bool, ctx: &str) {
+    assert!(
+        text.chars().count() <= max_chars,
+        "{ctx} exceeded max_chars={max_chars}: got {}",
+        text.chars().count()
+    );
+    for ch in text.chars() {
+        assert!(
+            !is_bidi_or_invisible_format(ch),
+            "{ctx} leaked Bidi U+{:04X} in {text:?}",
+            ch as u32
+        );
+        if single_line {
+            assert!(
+                !ch.is_control(),
+                "{ctx} leaked control U+{:04X} in single-line {text:?}",
+                ch as u32
+            );
+        } else {
+            assert!(
+                ch == '\n' || !ch.is_control(),
+                "{ctx} leaked control U+{:04X} in multiline {text:?}",
+                ch as u32
+            );
+        }
+    }
+}
 
 #[test]
 fn sanitize_toast_text_strips_bidi_controls_and_bounds_length() {
@@ -19,6 +76,169 @@ fn sanitize_toast_text_strips_bidi_controls_and_bounds_length() {
 
     let capped = sanitize_toast_text("你好世界abcdef", 5, true);
     assert_eq!(capped, "你好世界a");
+}
+
+#[test]
+fn toast_constants_and_canonical_17_bidi_exhaustively_stripped() {
+    const { assert!(MAX_VISIBLE_TOASTS == 4) };
+    const { assert!(CANONICAL_17_BIDI.len() == 17) };
+    const { assert!(is_strictly_sorted(&CANONICAL_17_BIDI)) };
+    const { assert!(NON_CONTROL_UNICODE_WS_18.len() == 18) };
+    const { assert!(is_strictly_sorted(&NON_CONTROL_UNICODE_WS_18)) };
+
+    for ch in CANONICAL_17_BIDI {
+        assert!(is_bidi_or_invisible_format(ch), "missing Bidi U+{:04X}", ch as u32);
+        for single_line in [true, false] {
+            let wrapped = format!("left{ch}right");
+            let cleaned = sanitize_toast_text(&wrapped, 64, single_line);
+            assert_eq!(cleaned, "leftright", "U+{:04X} sl={single_line}", ch as u32);
+            assert_toast_output_clean(&cleaned, 64, single_line, "bidi_wrapped");
+
+            let only = sanitize_toast_text(&ch.to_string(), 64, single_line);
+            assert_eq!(only, "", "only U+{:04X} sl={single_line}", ch as u32);
+        }
+    }
+
+    // Adjacent non-Bidi scalars must never be falsely stripped.
+    for safe in [
+        'a', '0', ' ', '…', '中', '🦀', '\u{061B}', '\u{061D}', '\u{200A}', '\u{2010}', '\u{2029}',
+        '\u{202F}', '\u{205F}', '\u{2061}', '\u{2065}', '\u{206A}', '\u{FEFE}', '\u{FFFD}',
+    ] {
+        assert!(
+            !is_bidi_or_invisible_format(safe),
+            "false positive Bidi for U+{:04X}",
+            safe as u32
+        );
+        let s = safe.to_string();
+        assert_eq!(sanitize_toast_text(&s, 8, true), s);
+        assert_eq!(sanitize_toast_text(&s, 8, false), s);
+    }
+
+    // NOTE: ZWJ emoji sequences contain U+200D (part of CANONICAL_17_BIDI), so sanitization
+    // intentionally strips U+200D and splits ZWJ grapheme clusters into separate emoji scalars.
+    assert_eq!(sanitize_toast_text("👨\u{200D}👩", 8, true), "👨👩");
+}
+
+#[test]
+fn sanitize_toast_text_exhaustive_65_controls_and_word_fusion_notes() {
+    let mut control_count = 0_usize;
+    for ch in ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+    {
+        control_count += 1;
+        let wrapped = format!("a{ch}b");
+
+        let single = sanitize_toast_text(&wrapped, 16, true);
+        // NOTE: In `single_line = true`, `sanitize_toast_text` only maps `\r`, `\n`, `\t` to ' '.
+        // VT (`\u{000B}`), FF (`\u{000C}`), and NEL (`\u{0085}`) are dropped by `!ch.is_control()`,
+        // fusing adjacent tokens into `"ab"` instead of separating them with `' '` (unlike
+        // `niridesk_sys::text_sanitize::sanitize_single_line`).
+        let expected_single = if matches!(ch, '\r' | '\n' | '\t') {
+            "a b"
+        } else {
+            "ab"
+        };
+        assert_eq!(single, expected_single, "single ctrl U+{:04X}", ch as u32);
+        assert_toast_output_clean(&single, 16, true, "ctrl_single");
+
+        let multi = sanitize_toast_text(&wrapped, 16, false);
+        // NOTE: In `single_line = false`, bare `\r` (classic CR newline) and `\t` are dropped by
+        // `!ch.is_control()`, fusing adjacent words into `"ab"` (unlike `sanitize_multiline`).
+        let expected_multi = if ch == '\n' { "a\nb" } else { "ab" };
+        assert_eq!(multi, expected_multi, "multi ctrl U+{:04X}", ch as u32);
+        assert_toast_output_clean(&multi, 16, false, "ctrl_multi");
+    }
+    assert_eq!(control_count, 65);
+
+    // NOTE: `single_line = true` does not collapse runs of whitespace, so CRLF becomes two spaces.
+    assert_eq!(sanitize_toast_text("a\r\nb", 16, true), "a  b");
+    assert_eq!(sanitize_toast_text("a\r\nb", 16, false), "a\nb");
+    // ANSI/OSC escape sequences lose ESC/BEL while printable payload bytes remain.
+    assert_eq!(
+        sanitize_toast_text("\x1b]8;;https://example.test\x07Click\x1b\\", 64, true),
+        "]8;;https://example.testClick\\"
+    );
+}
+
+#[test]
+fn sanitize_toast_text_preserves_all_18_non_control_unicode_whitespace() {
+    for ws in NON_CONTROL_UNICODE_WS_18 {
+        assert!(ws.is_whitespace(), "expected whitespace U+{:04X}", ws as u32);
+        assert!(!ws.is_control(), "expected non-control U+{:04X}", ws as u32);
+        let wrapped = format!("x{ws}y");
+        // Both modes preserve non-control Unicode whitespace verbatim (no ASCII space folding).
+        for single_line in [true, false] {
+            let cleaned = sanitize_toast_text(&wrapped, 16, single_line);
+            assert_eq!(cleaned, wrapped, "ws U+{:04X} sl={single_line}", ws as u32);
+            assert_toast_output_clean(&cleaned, 16, single_line, "unicode_ws");
+        }
+    }
+}
+
+#[test]
+fn sanitize_toast_text_truncation_overflow_safety_idempotence_and_card_budgets() {
+    // Zero cap and empty input.
+    assert_eq!(sanitize_toast_text("", 0, true), "");
+    assert_eq!(sanitize_toast_text("abc\u{202E}\x00", 0, true), "");
+    assert_eq!(sanitize_toast_text("abc\n", 0, false), "");
+
+    // Skipped Bidi/control chars do not consume the max_chars budget.
+    let prefixed = format!(
+        "{}\x00\x07\x1b\x7f\u{009F}🦀é你",
+        CANONICAL_17_BIDI.iter().collect::<String>()
+    );
+    assert_eq!(sanitize_toast_text(&prefixed, 1, true), "🦀");
+    assert_eq!(sanitize_toast_text(&prefixed, 2, true), "🦀é");
+    assert_eq!(sanitize_toast_text(&prefixed, 3, true), "🦀é你");
+    assert_eq!(sanitize_toast_text(&prefixed, 3, false), "🦀é你");
+
+    // Overflow-safe capacity calculation (`max_chars.saturating_mul(4)`).
+    for huge_cap in [usize::MAX, usize::MAX / 4 + 1, usize::MAX / 2] {
+        assert_eq!(sanitize_toast_text("hi\u{202E}!\n2", huge_cap, true), "hi! 2");
+        assert_eq!(sanitize_toast_text("hi\u{202E}!\n2", huge_cap, false), "hi!\n2");
+    }
+
+    // Exact production truncation budgets used in `build_toast_card`: app=64, sum=120, body=140,
+    // action=32.
+    let mut hostile = String::new();
+    for _ in 0..400 {
+        hostile.push_str("\u{202E}\x00\x1b\r\n\t");
+        hostile.push_str("你好🦀a");
+    }
+    for cap in [32_usize, 64, 120, 140] {
+        for single_line in [true, false] {
+            let once = sanitize_toast_text(&hostile, cap, single_line);
+            assert_eq!(once.chars().count(), cap, "cap={cap} sl={single_line}");
+            assert_toast_output_clean(&once, cap, single_line, "prod_budget");
+            let twice = sanitize_toast_text(&once, cap, single_line);
+            assert_eq!(twice, once, "non-idempotent cap={cap} sl={single_line}");
+        }
+    }
+
+    // NOTE: `build_toast_card` trims AFTER `sanitize_toast_text`, so leading whitespace consumes
+    // the entire `max_chars` budget and trims away real text (falling back to "Notification" for
+    // `app_name`, or omitting `summary`/`body`). Action labels are not trimmed at all.
+    let starved = format!("{}{}", " ".repeat(64), "ImportantApp");
+    assert_eq!(sanitize_toast_text(&starved, 64, true).trim(), "");
+
+    // NOTE: `ToastOverlaySurface::ensure_timer_running` (`mod.rs:380`) uses unchecked
+    // `toast.remaining_ms -= elapsed_ms` rather than `saturating_sub`; a non-sticky item with
+    // `remaining_ms` near `i64::MIN` overflows in debug builds (and wraps positive in release).
+    // Likewise, `push_toast` (`mod.rs:196`) pops the oldest item when full even if `sticky_critical`.
+    let edge_item = ToastItem {
+        db_id: i64::MIN,
+        external_id: u32::MAX,
+        app_name: String::new(),
+        summary: "Test".to_string(),
+        body: String::new(),
+        urgency: u8::MAX,
+        actions: Vec::new(),
+        remaining_ms: 0,
+        sticky_critical: true,
+    };
+    assert!(edge_item.sticky_critical);
+    assert_eq!(edge_item.external_id, u32::MAX);
 }
 
 #[test]

@@ -169,14 +169,32 @@ fn editable_monitor_handles_empty_modes_out_of_bounds_index_and_non_finite_scale
     mon_no_mode.transform = "90".into();
     assert_eq!(mon_no_mode.logical_size(), (1080, 1920));
 
-    // NOTE: When `active_mode()` is `None` and `raw.logical` is `Some`,
-    // `logical_size()` returns `(l.width, l.height)` verbatim without applying
-    // quarter-turn rotation swap.
+    // When `active_mode()` is `None` and `raw.logical` is `Some`, quarter-turn swap
+    // is applied iff the requested transform parity differs from `raw.logical.transform`.
     let mut no_mode_with_logical = test_hidpi_output();
     no_mode_with_logical.modes.clear();
     let mut mon_fallback_logical = EditableMonitor::from_niri(no_mode_with_logical);
-    mon_fallback_logical.transform = "90".into();
     assert_eq!(mon_fallback_logical.logical_size(), (3072, 1728));
+    mon_fallback_logical.transform = "90".into();
+    assert_eq!(mon_fallback_logical.logical_size(), (1728, 3072));
+    mon_fallback_logical.transform = "flipped-270".into();
+    assert_eq!(mon_fallback_logical.logical_size(), (1728, 3072));
+    mon_fallback_logical.transform = "180".into();
+    assert_eq!(mon_fallback_logical.logical_size(), (3072, 1728));
+
+    let mut pre_rotated = test_hidpi_output();
+    pre_rotated.modes.clear();
+    if let Some(ref mut l) = pre_rotated.logical {
+        l.width = 1728;
+        l.height = 3072;
+        l.transform = "90".into();
+    }
+    let mut mon_pre_rotated = EditableMonitor::from_niri(pre_rotated);
+    assert_eq!(mon_pre_rotated.logical_size(), (1728, 3072));
+    mon_pre_rotated.transform = "270".into();
+    assert_eq!(mon_pre_rotated.logical_size(), (1728, 3072));
+    mon_pre_rotated.transform = "normal".into();
+    assert_eq!(mon_pre_rotated.logical_size(), (3072, 1728));
 
     let mut dpi_mon = EditableMonitor::from_niri(test_hidpi_output());
     let scale_cases: [(f64, (u32, u32)); 6] = [
@@ -251,13 +269,40 @@ fn monitors_differ_detects_every_field_and_scale_epsilon() {
         std::slice::from_ref(&scale_over_eps)
     ));
 
-    // NOTE: IEEE-754 `(NaN - 1.25).abs() > 0.005` evaluates to `false`, so
-    // `monitors_differ` currently fails to detect a `NaN` scale mutation.
+    // Non-finite scale mutations must be detected symmetrically, while staying reflexive.
     let mut nan_scale = a.clone();
     nan_scale.scale = f64::NAN;
-    assert!(!monitors_differ(
+    assert!(monitors_differ(
         std::slice::from_ref(&a),
         std::slice::from_ref(&nan_scale)
+    ));
+    assert!(monitors_differ(
+        std::slice::from_ref(&nan_scale),
+        std::slice::from_ref(&a)
+    ));
+    assert!(!monitors_differ(
+        std::slice::from_ref(&nan_scale),
+        std::slice::from_ref(&nan_scale)
+    ));
+    let mut inf_scale = a.clone();
+    inf_scale.scale = f64::INFINITY;
+    assert!(monitors_differ(
+        std::slice::from_ref(&a),
+        std::slice::from_ref(&inf_scale)
+    ));
+    assert!(monitors_differ(
+        std::slice::from_ref(&nan_scale),
+        std::slice::from_ref(&inf_scale)
+    ));
+    assert!(!monitors_differ(
+        std::slice::from_ref(&inf_scale),
+        std::slice::from_ref(&inf_scale)
+    ));
+    let mut neg_inf_scale = a.clone();
+    neg_inf_scale.scale = f64::NEG_INFINITY;
+    assert!(monitors_differ(
+        std::slice::from_ref(&inf_scale),
+        std::slice::from_ref(&neg_inf_scale)
     ));
 
     let mut mutated_name = a.clone();
@@ -387,10 +432,19 @@ output "DP-5 { variable-refresh-rate on-demand=true }
     assert!(!parsed.contains_key("DP-4"));
     assert!(!parsed.contains_key("DP-5"));
 
-    // NOTE: Tab-separated `output\t"DP-6"` is not matched because the parser
-    // checks `strip_prefix("output ")` strictly with an ASCII space.
-    let tabbed = "output\t\"DP-6\" { variable-refresh-rate on-demand=true }\n";
-    assert!(parse_display_kdl_vrr_on_demand(tabbed).is_empty());
+    // Tab-separated and multi-whitespace `output` declarations must parse cleanly,
+    // while glued tokens (`output"DP-8"`, `output_x "DP-9"`) and stray words are rejected.
+    let tabbed = "output\t\"DP-6\" { variable-refresh-rate on-demand=true }\n\
+output \t \"DP-7\" { variable-refresh-rate on-demand=false }\n\
+output\"DP-8\" { variable-refresh-rate on-demand=true }\n\
+output_x \"DP-9\" { variable-refresh-rate on-demand=true }\n\
+output foo \"DP-10\" { variable-refresh-rate on-demand=true }\n";
+    let tabbed_parsed = parse_display_kdl_vrr_on_demand(tabbed);
+    assert_eq!(tabbed_parsed.get("DP-6"), Some(&true));
+    assert_eq!(tabbed_parsed.get("DP-7"), Some(&false));
+    assert!(!tabbed_parsed.contains_key("DP-8"));
+    assert!(!tabbed_parsed.contains_key("DP-9"));
+    assert!(!tabbed_parsed.contains_key("DP-10"));
     assert!(parse_display_kdl_vrr_on_demand("").is_empty());
 }
 

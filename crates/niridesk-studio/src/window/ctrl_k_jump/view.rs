@@ -22,8 +22,18 @@ use super::sanitize::{
     MAX_JUMP_BADGE_CHARS, MAX_JUMP_SUBTITLE_CHARS, MAX_JUMP_TITLE_CHARS, sanitize_jump_label,
 };
 use crate::domains::{build_empty_state, configure_ellipsize, set_pointer};
-use crate::search_jump::{JumpItem, search_jump_catalog};
+use crate::search_jump::{JumpItem, ScoredJumpItem, search_jump_catalog};
 use crate::window::nav_history::RefreshJumpLocaleFn;
+
+/// Maximum number of ranked results rendered inside the `Ctrl+K` jump list.
+pub(super) const MAX_JUMP_RESULTS: usize = 14;
+
+/// Sanitize a live or programmatic query before fuzzy search so embedded Unicode Bidi/control
+/// characters never glue onto tokens or bypass the query length bound.
+pub(super) fn search_sanitized_jumps(catalog: &[JumpItem], query: &str) -> Vec<ScoredJumpItem> {
+    let clean_query = super::sanitize::sanitize_query_seed(query);
+    search_jump_catalog(catalog, &clean_query, MAX_JUMP_RESULTS)
+}
 
 /// Overlay widget handles created once per Studio window.
 pub(super) struct OverlayWidgets {
@@ -214,7 +224,7 @@ pub(super) fn build_repopulate_fn(
         while let Some(c) = list_now.first_child() {
             list_now.remove(&c);
         }
-        let ranked = search_jump_catalog(&cat.borrow(), query, 14);
+        let ranked = search_sanitized_jumps(&cat.borrow(), query);
         if ranked.is_empty() {
             list_now.append(&build_empty_row(loc));
             *hits_ref.borrow_mut() = ranked;

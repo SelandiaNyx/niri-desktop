@@ -1,8 +1,8 @@
 //! Strict identifier validation and argument construction for PipeWire/PulseAudio card and
 //! profile names.
 //!
-//! Rejects empty/untrimmed input, oversized identifiers, leading `-` flag injection, path
-//! separators, control bytes, and shell metacharacters. Does NOT invoke `pactl` or `libpulse`
+//! Rejects empty/untrimmed input, oversized identifiers, leading `-` flag injection, `.`/`..`,
+//! path separators, control bytes, and shell metacharacters. Does NOT invoke `pactl` or `libpulse`
 //! ([`super::probe`]).
 
 use crate::audio::AudioError;
@@ -34,6 +34,11 @@ pub(super) fn validate_pactl_identifier<'a>(raw: &'a str, field: &str) -> Result
     if raw.starts_with('-') {
         return Err(AudioError::CommandFailed(format!(
             "invalid {field}: cannot start with '-'"
+        )));
+    }
+    if matches!(raw, "." | "..") {
+        return Err(AudioError::CommandFailed(format!(
+            "invalid {field}: cannot be '.' or '..'"
         )));
     }
     if !raw

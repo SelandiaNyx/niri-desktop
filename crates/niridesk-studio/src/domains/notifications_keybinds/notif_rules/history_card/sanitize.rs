@@ -14,6 +14,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::NotificationRow;
 
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_history_display_text;
 
 /// Maximum displayed character count (including trailing `'…'`) for app names.
@@ -74,20 +75,31 @@ pub(super) fn resolve_display_history_row(
     }
 }
 
-/// Filter notification history rows case-insensitively across app name, summary, and body.
+/// Strip the canonical 17 Bidi/invisible format characters, trim whitespace, and lowercase
+/// for consistent case-insensitive matching across search queries and displayed row fields.
+fn normalize_filter_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !is_bidi_or_invisible_format(c))
+        .collect::<String>()
+        .trim()
+        .to_lowercase()
+}
+
+/// Filter notification history rows case-insensitively across app name, summary, and body,
+/// stripping Bidi/invisible format characters consistently from both query and row fields.
 pub(super) fn filter_history_rows<'a>(
     rows: &'a [NotificationRow],
     query: &str,
 ) -> Vec<&'a NotificationRow> {
-    let q_trim = query.trim().to_lowercase();
+    let q_norm = normalize_filter_text(query);
+    if q_norm.is_empty() {
+        return rows.iter().collect();
+    }
     rows.iter()
         .filter(|r| {
-            if q_trim.is_empty() {
-                return true;
-            }
-            r.app_name.to_lowercase().contains(&q_trim)
-                || r.summary.to_lowercase().contains(&q_trim)
-                || r.body.to_lowercase().contains(&q_trim)
+            normalize_filter_text(&r.app_name).contains(&q_norm)
+                || normalize_filter_text(&r.summary).contains(&q_norm)
+                || normalize_filter_text(&r.body).contains(&q_norm)
         })
         .collect()
 }

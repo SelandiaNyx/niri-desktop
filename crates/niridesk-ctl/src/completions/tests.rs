@@ -303,13 +303,90 @@ fn generated_bash_script_passes_bash_n_and_fish_zsh_have_valid_structure() {
     assert!(zsh_script.contains("_niridesk_ctl \"$@\""));
     assert_eq!(zsh_script.matches('\'').count() % 2, 0, "unbalanced single quotes in zsh");
 
-    // NOTE: In `generate_bash_completion`, `case "$prev"` only handles file/enum flags
-    // (`--socket`, `--report`, `--bundle`, `--edge`, `--eye-care`, `--corner`, `--locale`,
-    // `--format`, `--tab`); value-taking flags such as `--preset`, `--card`, `--seed`,
-    // `--rounds`, and `--count` are omitted from `case "$prev"`.
     assert!(bash_script.contains("--socket|-s|--report|--bundle|-b"));
-    assert!(!bash_script.contains("--preset|-p)"));
-    assert!(!bash_script.contains("--card|-c)"));
+    assert!(bash_script.contains("--preset|-p)"));
+    assert!(bash_script.contains("--card|-c)"));
+    for flag in [
+        "--seed",
+        "--rounds",
+        "--count",
+        "-n",
+        "--limit",
+        "--opacity",
+        "--font-scale",
+        "--dbus-address",
+        "--jitter-max-ms",
+        "--journal-lines",
+    ] {
+        assert!(
+            bash_script.contains(flag),
+            "bash completion missing value-taking flag '{flag}'"
+        );
+    }
+    for preset in niridesk_design::all_presets() {
+        assert!(
+            bash_script.contains(preset.id),
+            "bash completion missing preset '{}' for --preset|-p",
+            preset.id
+        );
+    }
+}
+
+#[test]
+fn bash_completion_prev_case_handles_value_taking_flags_at_runtime() {
+    let bash_script = generate_completion(CompletionShell::Bash);
+    let probe = format!(
+        "{bash_script}\n\
+         check_empty() {{\n\
+             local cmd=\"$1\" flag=\"$2\" cur=\"${{3:-}}\"\n\
+             COMP_WORDS=(niridesk-ctl \"$cmd\" \"$flag\" \"$cur\")\n\
+             COMP_CWORD=3\n\
+             COMPREPLY=()\n\
+             _niridesk_ctl_completions\n\
+             if (( ${{#COMPREPLY[@]}} != 0 )); then\n\
+                 echo \"expected empty COMPREPLY for $cmd $flag, got: ${{COMPREPLY[*]}}\" >&2\n\
+                 exit 1\n\
+             fi\n\
+         }}\n\
+         check_empty studio --card\n\
+         check_empty studio -c\n\
+         check_empty monkey --seed\n\
+         check_empty monkey --rounds\n\
+         check_empty monkey --dbus-address\n\
+         check_empty monkey --jitter-max-ms\n\
+         check_empty events --count\n\
+         check_empty events -n\n\
+         check_empty events --limit\n\
+         check_empty theme-reload --opacity\n\
+         check_empty theme-reload --font-scale\n\
+         check_empty doctor --journal-lines\n\
+         for flag in --preset -p; do\n\
+             COMP_WORDS=(niridesk-ctl theme-reload \"$flag\" \"miku_\")\n\
+             COMP_CWORD=3\n\
+             COMPREPLY=()\n\
+             _niridesk_ctl_completions\n\
+             if (( ${{#COMPREPLY[@]}} == 0 )); then\n\
+                 echo \"expected preset matches for $flag miku_\" >&2\n\
+                 exit 1\n\
+             fi\n\
+             for item in \"${{COMPREPLY[@]}}\"; do\n\
+                 case \"$item\" in\n\
+                     miku_*) ;;\n\
+                     *) echo \"unexpected preset match '$item' for $flag\" >&2; exit 1 ;;\n\
+                 esac\n\
+             done\n\
+         done\n"
+    );
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(&probe)
+        .output()
+        .expect("invoke bash runtime completion check");
+    assert!(
+        output.status.success(),
+        "bash completion runtime check failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

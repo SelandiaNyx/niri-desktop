@@ -123,14 +123,20 @@ pub fn parse_pactl_cards_json(raw_json: &str) -> Result<Vec<AudioCardInfo>, Audi
 
         let description = props
             .and_then(|p| {
-                p.get("device.description")
-                    .or_else(|| p.get("device.product.name"))
-                    .or_else(|| p.get("device.nick"))
-                    .or_else(|| p.get("alsa.card_name"))
+                [
+                    "device.description",
+                    "device.product.name",
+                    "device.nick",
+                    "alsa.card_name",
+                ]
+                .into_iter()
+                .find_map(|key| {
+                    p.get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
             })
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
             .unwrap_or(&name)
             .to_string();
 
@@ -139,13 +145,6 @@ pub fn parse_pactl_cards_json(raw_json: &str) -> Result<Vec<AudioCardInfo>, Audi
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-
-        let bluetooth_address = props
-            .and_then(|p| p.get("api.bluez5.address").or_else(|| p.get("device.string")))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| s.contains(':') && s.len() >= 11)
             .map(ToOwned::to_owned);
 
         let active_profile = item
@@ -201,6 +200,19 @@ pub fn parse_pactl_cards_json(raw_json: &str) -> Result<Vec<AudioCardInfo>, Audi
         });
 
         let (bus, bus_raw) = classify_card_bus(&name, &driver, props, &profiles);
+
+        // Only Bluetooth cards carry a BlueZ address; ALSA cards populate `device.string`
+        // with strings like `front:CARD=PCH` that also contain ':' and exceed 11 bytes.
+        let bluetooth_address = if bus == AudioCardBus::Bluetooth {
+            props
+                .and_then(|p| p.get("api.bluez5.address").or_else(|| p.get("device.string")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| s.contains(':') && s.len() >= 11)
+                .map(ToOwned::to_owned)
+        } else {
+            None
+        };
 
         cards.push(AudioCardInfo {
             index,

@@ -132,11 +132,32 @@ fn generate_bash_completion() -> String {
     out.push_str("            COMPREPLY=( $(compgen -W \"hex rgb hsl\" -- \"$cur\") )\n");
     out.push_str("            return 0\n");
     out.push_str("            ;;\n");
+    let presets_joined = escape_bash_dq(
+        &niridesk_design::all_presets()
+            .iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
     out.push_str("        --tab|-t)\n");
     let tabs_joined = escape_bash_dq(&resolve_arg_values(ArgValues::StudioTabs).join(" "));
     out.push_str(&format!(
         "            COMPREPLY=( $(compgen -W \"{tabs_joined}\" -- \"$cur\") )\n"
     ));
+    out.push_str("            return 0\n");
+    out.push_str("            ;;\n");
+    out.push_str("        --preset|-p)\n");
+    out.push_str(&format!(
+        "            COMPREPLY=( $(compgen -W \"{presets_joined}\" -- \"$cur\") )\n"
+    ));
+    out.push_str("            return 0\n");
+    out.push_str("            ;;\n");
+    out.push_str("        --card|-c)\n");
+    out.push_str("            COMPREPLY=()\n");
+    out.push_str("            return 0\n");
+    out.push_str("            ;;\n");
+    out.push_str("        --seed|--rounds|--count|-n|--limit|--opacity|--font-scale|--dbus-address|--jitter-max-ms|--journal-lines)\n");
+    out.push_str("            COMPREPLY=()\n");
     out.push_str("            return 0\n");
     out.push_str("            ;;\n");
     out.push_str("    esac\n\n");

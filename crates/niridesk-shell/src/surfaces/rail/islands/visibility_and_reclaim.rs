@@ -60,6 +60,32 @@ fn schedule_safe_island_unrealize(
     }
 }
 
+/// Update Layer-Shell anchors and margins only where they differ from current state.
+///
+/// Clearing removed edges first without toggling unchanged shared edges avoids redundant
+/// `zwlr_layer_surface_v1.{set_anchor,set_margin}` floods during rapid 240 Hz edge/style swaps.
+fn sync_window_anchors_and_margins(
+    win: &gtk4::ApplicationWindow,
+    anchors: [(Edge, bool); 4],
+    margins: [(Edge, i32); 4],
+) {
+    for (e, want) in anchors {
+        if !want && win.is_anchor(e) {
+            win.set_anchor(e, false);
+        }
+    }
+    for (e, want) in anchors {
+        if want && !win.is_anchor(e) {
+            win.set_anchor(e, true);
+        }
+    }
+    for (e, want) in margins {
+        if win.margin(e) != want {
+            win.set_margin(e, want);
+        }
+    }
+}
+
 /// Pure visibility predicate for island index `0..=4` (`nav`, `apps`, `center`, `telemetry`, `end`).
 pub(crate) fn compute_island_should_be_visible(
     rail_visible: bool,
@@ -302,37 +328,32 @@ impl RailIslandHost {
                 }
 
                 if gtk4_layer_shell::is_supported() {
-                    let (primary, start_edge, end_edge) = match edge {
-                        DockEdge::Left => (Edge::Left, Edge::Top, Edge::Bottom),
-                        DockEdge::Right => (Edge::Right, Edge::Top, Edge::Bottom),
-                        DockEdge::Top => (Edge::Top, Edge::Left, Edge::Right),
-                        DockEdge::Bottom => (Edge::Bottom, Edge::Left, Edge::Right),
-                    };
-                    let reset_win = |w: &gtk4::ApplicationWindow| {
-                        for e in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
-                            w.set_anchor(e, false);
-                            w.set_margin(e, 0);
-                        }
+                    let (primary, opp, start_edge, end_edge) = match edge {
+                        DockEdge::Left => (Edge::Left, Edge::Right, Edge::Top, Edge::Bottom),
+                        DockEdge::Right => (Edge::Right, Edge::Left, Edge::Top, Edge::Bottom),
+                        DockEdge::Top => (Edge::Top, Edge::Bottom, Edge::Left, Edge::Right),
+                        DockEdge::Bottom => (Edge::Bottom, Edge::Top, Edge::Left, Edge::Right),
                     };
                     // 1. Center Dynamic Island: single-edge anchor -> auto-centered + owns the
                     //    single authoritative `exclusive_zone` (`rail_w + inset`).
-                    reset_win(&self.center_window);
-                    self.center_window.set_anchor(primary, true);
-                    self.center_window.set_margin(primary, inset);
+                    sync_window_anchors_and_margins(
+                        &self.center_window,
+                        [(primary, true), (opp, false), (start_edge, false), (end_edge, false)],
+                        [(primary, inset), (opp, 0), (start_edge, 0), (end_edge, 0)],
+                    );
                     self.center_window.auto_exclusive_zone_enable();
-                    for (w, sec, sec_margin) in [
-                        (&self.nav_window, start_edge, Some(inset)),
-                        (&self.apps_window, start_edge, None),
-                        (&self.end_window, end_edge, Some(inset)),
-                        (&self.telemetry_window, end_edge, None),
+                    for (w, sec, other, sec_margin) in [
+                        (&self.nav_window, start_edge, end_edge, Some(inset)),
+                        (&self.apps_window, start_edge, end_edge, None),
+                        (&self.end_window, end_edge, start_edge, Some(inset)),
+                        (&self.telemetry_window, end_edge, start_edge, None),
                     ] {
-                        reset_win(w);
-                        w.set_anchor(primary, true);
-                        w.set_anchor(sec, true);
-                        w.set_margin(primary, inset);
-                        if let Some(m) = sec_margin {
-                            w.set_margin(sec, m);
-                        }
+                        let keep_sec_m = sec_margin.unwrap_or_else(|| if w.is_anchor(sec) { w.margin(sec) } else { 0 });
+                        sync_window_anchors_and_margins(
+                            w,
+                            [(primary, true), (sec, true), (opp, false), (other, false)],
+                            [(primary, inset), (sec, keep_sec_m), (opp, 0), (other, 0)],
+                        );
                         w.set_exclusive_zone(-1);
                     }
                 }
@@ -364,20 +385,17 @@ impl RailIslandHost {
                     if horizontal { rail_w } else { 0 },
                 );
                 if gtk4_layer_shell::is_supported() {
-                    for e in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
-                        self.nav_window.set_anchor(e, false);
-                        self.nav_window.set_margin(e, 0);
-                    }
-                    let edges = match edge {
-                        DockEdge::Left => [Edge::Left, Edge::Top, Edge::Bottom],
-                        DockEdge::Right => [Edge::Right, Edge::Top, Edge::Bottom],
-                        DockEdge::Top => [Edge::Top, Edge::Left, Edge::Right],
-                        DockEdge::Bottom => [Edge::Bottom, Edge::Left, Edge::Right],
+                    let (a, b, c, off) = match edge {
+                        DockEdge::Left => (Edge::Left, Edge::Top, Edge::Bottom, Edge::Right),
+                        DockEdge::Right => (Edge::Right, Edge::Top, Edge::Bottom, Edge::Left),
+                        DockEdge::Top => (Edge::Top, Edge::Left, Edge::Right, Edge::Bottom),
+                        DockEdge::Bottom => (Edge::Bottom, Edge::Left, Edge::Right, Edge::Top),
                     };
-                    for e in edges {
-                        self.nav_window.set_anchor(e, true);
-                        self.nav_window.set_margin(e, inset);
-                    }
+                    sync_window_anchors_and_margins(
+                        &self.nav_window,
+                        [(a, true), (b, true), (c, true), (off, false)],
+                        [(a, inset), (b, inset), (c, inset), (off, 0)],
+                    );
                     self.nav_window.auto_exclusive_zone_enable();
                 }
 

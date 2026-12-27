@@ -14,7 +14,7 @@ use crate::domains::sanitize::is_bidi_or_invisible_format;
 
 use super::helpers::{
     MAX_AUR_HELPER_DISPLAY_CHARS, MAX_ERROR_DISPLAY_CHARS, MAX_LOG_LINE_DISPLAY_CHARS,
-    MAX_LOG_TAIL_LINES, MAX_REPO_SEARCH_QUERY_BYTES, MAX_REPO_SEARCH_RESULTS,
+    MAX_LOG_TAIL_LINES, MAX_REPO_SEARCH_QUERY_BYTES, MAX_REPO_SEARCH_RESULTS, MAX_SEARCH_TERMS,
     MAX_SNAP_ID_DISPLAY_CHARS, SearchGenState, SearchQueryError, format_repo_search_error,
     format_repo_search_summary, format_search_query_error, format_upgrade_result_banner,
     sanitize_aur_helper_display, sanitize_display_text, sanitize_snapshot_id_display,
@@ -52,6 +52,7 @@ fn constants_and_canonical_bidi_predicate_matrix() {
     const {
         assert!(MAX_REPO_SEARCH_RESULTS == 40);
         assert!(MAX_REPO_SEARCH_QUERY_BYTES == 128);
+        assert!(MAX_SEARCH_TERMS == 16);
         assert!(MAX_AUR_HELPER_DISPLAY_CHARS == 64);
         assert!(MAX_SNAP_ID_DISPLAY_CHARS == 64);
         assert!(MAX_ERROR_DISPLAY_CHARS == 256);
@@ -101,15 +102,16 @@ fn sanitize_display_text_exhausts_bidi_controls_and_unicode_whitespace() {
         );
     }
 
-    // NOTE: Unlike `niridesk_sys::text_sanitize::sanitize_single_line` (which checks
-    // `is_whitespace()` before `is_control()` and turns VT/FF/NEL into `' '`),
-    // `repo_search::helpers::sanitize_display_text` only special-cases `\r`, `\n`, `\t`,
-    // so `\x0B` (VT), `\x0C` (FF), and `\u{0085}` (NEL) are dropped and fuse tokens.
+    // Like `niridesk_sys::text_sanitize::sanitize_single_line`, `sanitize_display_text` checks
+    // `is_whitespace()` before `is_control()`, turning CR/LF/TAB/VT/FF/NEL into `' '`.
     let controls = all_65_controls();
     assert_eq!(controls.len(), 65);
     for ch in controls {
         let wrapped = format!("a{ch}b");
-        let expected = if matches!(ch, '\t' | '\n' | '\r') {
+        let expected = if matches!(
+            ch,
+            '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}'
+        ) {
             "a b"
         } else {
             "ab"
@@ -125,6 +127,7 @@ fn sanitize_display_text_exhausts_bidi_controls_and_unicode_whitespace() {
             "solo control {ch:?}"
         );
     }
+    assert_eq!(sanitize_display_text("a\x0Bb\x0Cc\u{0085}d", 16), "a b c d");
 
     for ws in UNICODE_WHITESPACE {
         assert!(ws.is_whitespace() && !ws.is_control(), "ws class {ws:?}");
@@ -141,7 +144,7 @@ fn sanitize_display_text_exhausts_bidi_controls_and_unicode_whitespace() {
     hostile.push_str("\x1b[31m\x00\x07\x0B\x0C\x7f\u{0085}\u{009F}gamma  ");
     assert_eq!(
         sanitize_display_text(&hostile, 64),
-        "alpha beta[31mgamma"
+        "alpha beta[31m gamma"
     );
 }
 
@@ -357,7 +360,7 @@ fn validate_repo_search_query_matrix_and_prod_drift_notes() {
         ("x--y", Ok("x--y")),
         ("中文包", Ok("中文包")),
         ("", Err(SearchQueryError::Empty)),
-        ("   \t\r\n ", Err(SearchQueryError::Empty)),
+        ("   \t\r\n ", Err(SearchQueryError::ControlChar)),
         ("\u{00A0}\u{2003}\u{3000}", Err(SearchQueryError::Empty)),
         (ascii_128.as_str(), Ok(ascii_128.as_str())),
         (padded_128.as_str(), Ok(ascii_128.as_str())),
@@ -371,7 +374,7 @@ fn validate_repo_search_query_matrix_and_prod_drift_notes() {
         ("\x7ffoo", Err(SearchQueryError::ControlChar)),
         ("\u{009F}foo", Err(SearchQueryError::ControlChar)),
         (ctrl_and_dash, Err(SearchQueryError::ControlChar)),
-        (too_long_and_ctrl.as_str(), Err(SearchQueryError::TooLong)),
+        (too_long_and_ctrl.as_str(), Err(SearchQueryError::ControlChar)),
         ("-S", Err(SearchQueryError::LeadingDash)),
         ("-Ss firefox", Err(SearchQueryError::LeadingDash)),
         ("--help", Err(SearchQueryError::LeadingDash)),
@@ -384,42 +387,54 @@ fn validate_repo_search_query_matrix_and_prod_drift_notes() {
         assert_eq!(got.as_deref().map_err(|&e| e), expected, "query={raw:?}");
     }
 
-    // All 65 C0/DEL/C1 controls inside a token fail with `SearchQueryError::ControlChar`.
+    // All 65 C0/DEL/C1 controls fail with `SearchQueryError::ControlChar` anywhere in `raw`,
+    // including leading/trailing whitespace controls checked before `raw.trim()`.
     for ch in all_65_controls() {
-        let q = format!("foo{ch}bar");
-        assert_eq!(
-            validate_repo_search_query(&q),
-            Err(SearchQueryError::ControlChar),
-            "interior control {ch:?}"
-        );
+        for q in [format!("foo{ch}bar"), format!("{ch}firefox"), format!("firefox{ch}")] {
+            assert_eq!(
+                validate_repo_search_query(&q),
+                Err(SearchQueryError::ControlChar),
+                "control {ch:?} in {q:?}"
+            );
+        }
     }
 
-    // NOTE: Leading/trailing whitespace controls are stripped by `raw.trim()` before
-    // `char::is_control()` runs, so they pass validation silently.
-    for ws_ctrl in ['\t', '\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}'] {
-        let q = format!("{ws_ctrl}firefox{ws_ctrl}");
-        assert_eq!(
-            validate_repo_search_query(&q),
-            Ok("firefox".to_string()),
-            "trimmed ws control {ws_ctrl:?}"
-        );
+    // All 17 canonical Bidi/invisible format scalars fail with `SearchQueryError::ControlChar`.
+    for ch in ALL_17_BIDI {
+        for q in [
+            ch.to_string(),
+            format!("{ch}firefox"),
+            format!("firefox{ch}"),
+            format!("fire{ch}fox"),
+            format!("{ch}-Ss"),
+        ] {
+            assert_eq!(
+                validate_repo_search_query(&q),
+                Err(SearchQueryError::ControlChar),
+                "bidi {ch:?} in {q:?}"
+            );
+        }
     }
 
-    // NOTE: Real prod drift vs `niridesk_sys::validate_arch_search_query`:
-    // 1. Canonical 17 Bidi/invisible format characters are NOT rejected client-side.
-    // 2. `MAX_SEARCH_TERMS` (16) is NOT enforced client-side (17 terms pass here).
-    assert_eq!(
-        validate_repo_search_query("\u{202E}firefox"),
-        Ok("\u{202E}firefox".to_string())
-    );
-    assert_eq!(
-        validate_repo_search_query("\u{200B}-Ss"),
-        Ok("\u{200B}-Ss".to_string())
-    );
-    let seventeen_terms = vec!["a"; 17].join(" ");
+    // `MAX_SEARCH_TERMS` (16) parity with `niridesk_sys::validate_arch_search_query`.
+    let sixteen_terms = vec!["a"; MAX_SEARCH_TERMS].join(" ");
+    let seventeen_terms = vec!["a"; MAX_SEARCH_TERMS + 1].join(" ");
+    assert_eq!(validate_repo_search_query(&sixteen_terms), Ok(sixteen_terms));
     assert_eq!(
         validate_repo_search_query(&seventeen_terms),
-        Ok(seventeen_terms)
+        Err(SearchQueryError::TooManyTerms)
+    );
+    let mut sixteen_with_dash = vec!["a"; MAX_SEARCH_TERMS - 1];
+    sixteen_with_dash.push("-flag");
+    assert_eq!(
+        validate_repo_search_query(&sixteen_with_dash.join(" ")),
+        Err(SearchQueryError::LeadingDash)
+    );
+    let mut seventeen_with_dash = vec!["a"; MAX_SEARCH_TERMS];
+    seventeen_with_dash.push("-flag");
+    assert_eq!(
+        validate_repo_search_query(&seventeen_with_dash.join(" ")),
+        Err(SearchQueryError::TooManyTerms)
     );
 }
 
@@ -429,6 +444,7 @@ fn localized_copy_helpers_enforce_single_language_and_sanitization() {
         for err in [
             SearchQueryError::Empty,
             SearchQueryError::TooLong,
+            SearchQueryError::TooManyTerms,
             SearchQueryError::ControlChar,
             SearchQueryError::LeadingDash,
         ] {

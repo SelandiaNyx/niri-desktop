@@ -407,12 +407,13 @@ pub fn is_valid_capsule_id(raw: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
 }
 
-/// Validate a systemd unit name (`1..=128`, safe characters, no leading `-`, no `/` or `..`).
+/// Validate a systemd unit name (`1..=128`, safe characters, no leading `-`, no `/`, not `.`, and no `..`).
 pub fn is_valid_systemd_unit(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 128
         || trimmed.starts_with('-')
+        || matches!(trimmed, "." | "..")
         || trimmed.contains("..")
         || trimmed.contains('/')
     {
@@ -434,4 +435,18 @@ pub fn is_valid_thermal_zone_query(raw: &str) -> bool {
 
 pub(super) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
     crate::passkey::sanitize_label_text(raw, max_chars)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_valid_systemd_unit_rejects_lone_dot_and_dotdot() {
+        for bad in [".", " . ", "\t.\n", "..", " .. ", "a..b", "../x", "-bad"] {
+            assert!(!is_valid_systemd_unit(bad), "expected invalid unit {bad:?}");
+        }
+        assert!(is_valid_systemd_unit("sshd.service"));
+        assert!(is_valid_systemd_unit("pipewire@1000.service"));
+    }
 }

@@ -217,3 +217,130 @@ fn gtk_css_generators_neutralize_injected_preset_and_font_tokens() {
         );
     }
 }
+
+#[test]
+fn all_19_presets_containers_and_semantic_on_colors_meet_wcag_aaa() {
+    use crate::all_presets;
+    use crate::contrast::{Rgb, WCAG_AAA_NORMAL};
+
+    let presets = all_presets();
+    assert_eq!(presets.len(), 19);
+
+    for preset in presets {
+        for mode in ColorMode::ALL {
+            let dark = mode.is_dark();
+            let ink_pole = if dark { Rgb::WHITE } else { Rgb::BLACK };
+            for eye_care in EyeCareMode::ALL {
+                for opacity in [None, Some(MIN_OPACITY_OVERRIDE), Some(MAX_OPACITY_OVERRIDE)] {
+                    let theme = preset.resolve_with_overrides(
+                        mode,
+                        eye_care,
+                        false,
+                        opacity,
+                        None,
+                    );
+                    let r = &theme.roles;
+
+                    // Semantic containers (`accent_container`, `secondary_container`) keep AAA
+                    // contrast and matching polarity headroom against `ink_pole`.
+                    for (label, fg, bg) in [
+                        ("accent_container", r.on_accent_container, r.accent_container),
+                        (
+                            "secondary_container",
+                            r.on_secondary_container,
+                            r.secondary_container,
+                        ),
+                    ] {
+                        let pole_cr = ink_pole.contrast_ratio(bg);
+                        assert!(
+                            pole_cr >= WCAG_AAA_NORMAL,
+                            "{label} ink_pole headroom {pole_cr:.3} < 7.0 ({} {mode:?} {eye_care:?} op={opacity:?})",
+                            preset.id
+                        );
+                        let fg_cr = fg.contrast_ratio(bg);
+                        assert!(
+                            fg_cr >= WCAG_AAA_NORMAL,
+                            "{label} fg contrast {fg_cr:.3} < 7.0 ({} {mode:?} {eye_care:?} op={opacity:?})",
+                            preset.id
+                        );
+                        let fg_lum = fg.relative_luminance();
+                        let bg_lum = bg.relative_luminance();
+                        assert!(
+                            if dark { fg_lum > bg_lum } else { fg_lum < bg_lum },
+                            "{label} polarity flipped ({} {mode:?} {eye_care:?} op={opacity:?})",
+                            preset.id
+                        );
+                    }
+
+                    // Solid semantic surfaces (`success`, `warning`, `error`) also carry AAA `on_*`.
+                    for (label, fg, bg) in [
+                        ("on_success/success", r.on_success, r.success),
+                        ("on_warning/warning", r.on_warning, r.warning),
+                        ("on_error/error", r.on_error, r.error),
+                    ] {
+                        let cr = fg.contrast_ratio(bg);
+                        assert!(
+                            cr >= WCAG_AAA_NORMAL,
+                            "{label} contrast {cr:.3} < 7.0 ({} {mode:?} {eye_care:?} op={opacity:?})",
+                            preset.id
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn extreme_surface_and_accent_presets_keep_container_aaa_and_polarity() {
+    use crate::contrast::{Rgb, WCAG_AAA_NORMAL};
+
+    let mut extreme = *default_preset();
+    // Push dark surfaces and accents into the zone where a raw 0.18/0.22 mix breaches `L > 0.10`
+    // (dropping white contrast below 7.0:1 and risking polarity flip to black).
+    extreme.dark.surface = Rgb::hex("#525252");
+    extreme.dark.surface_raised = Rgb::hex("#5e5e5e");
+    extreme.dark.accent = Rgb::WHITE;
+    extreme.dark.secondary = Rgb::WHITE;
+    // Mirror on light mode: darker light surface + black accents pushing below `L < 0.30`.
+    extreme.light.surface_sunken = Rgb::hex("#707070");
+    extreme.light.background = Rgb::hex("#7a7a7a");
+    extreme.light.surface = Rgb::hex("#848484");
+    extreme.light.surface_raised = Rgb::hex("#909090");
+    extreme.light.accent = Rgb::BLACK;
+    extreme.light.secondary = Rgb::BLACK;
+
+    for mode in ColorMode::ALL {
+        let dark = mode.is_dark();
+        let ink_pole = if dark { Rgb::WHITE } else { Rgb::BLACK };
+        for eye_care in EyeCareMode::ALL {
+            let theme = extreme.resolve(mode, eye_care, false);
+            let r = &theme.roles;
+            for (label, fg, bg) in [
+                ("accent_container", r.on_accent_container, r.accent_container),
+                (
+                    "secondary_container",
+                    r.on_secondary_container,
+                    r.secondary_container,
+                ),
+            ] {
+                let pole_cr = ink_pole.contrast_ratio(bg);
+                let fg_cr = fg.contrast_ratio(bg);
+                assert!(
+                    pole_cr >= WCAG_AAA_NORMAL,
+                    "extreme {label} ink_pole headroom {pole_cr:.3} < 7.0 ({mode:?} {eye_care:?})"
+                );
+                assert!(
+                    fg_cr >= WCAG_AAA_NORMAL,
+                    "extreme {label} fg contrast {fg_cr:.3} < 7.0 ({mode:?} {eye_care:?})"
+                );
+                let fg_lum = fg.relative_luminance();
+                let bg_lum = bg.relative_luminance();
+                assert!(
+                    if dark { fg_lum > bg_lum } else { fg_lum < bg_lum },
+                    "extreme {label} polarity flipped ({mode:?} {eye_care:?})"
+                );
+            }
+        }
+    }
+}

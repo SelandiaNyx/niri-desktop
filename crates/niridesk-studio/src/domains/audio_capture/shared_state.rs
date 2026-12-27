@@ -6,8 +6,9 @@
 //! - **Does NOT own**: GTK widget construction for individual sub-tabs, PipeWire IPC subscriptions
 //!   (see `workspace.rs`), or compact row-grammar widgets (see `row_helpers.rs`).
 //! - **Lifecycle & fault-isolation boundary**: Listeners are cloned before invocation so callbacks
-//!   cannot hold `RefCell` borrows across re-entrant UI updates; `clear_hooks` releases every
-//!   stored closure on `outer_scroller.connect_destroy` to break `Rc` reference cycles.
+//!   cannot hold `RefCell` borrows across re-entrant UI updates; an RAII `Drop` guard restores
+//!   `suppress_feedback` on normal exit, re-entrant nesting, or panic unwind; `clear_hooks`
+//!   releases every stored closure on `outer_scroller.connect_destroy` to break `Rc` cycles.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -27,6 +28,28 @@ pub(in crate::domains) struct AudioDomainShared {
     pub snapshot_listeners: Rc<RefCell<Vec<SnapshotListener>>>,
     pub overamp_listeners: Rc<RefCell<Vec<OverampListener>>>,
     pub refresh_cards_hook: RefreshHookSlot,
+}
+
+/// RAII guard that sets `suppress_feedback` to `true` and restores its previous value on drop,
+/// keeping the flag consistent across normal returns, re-entrant calls, and panic unwinds.
+struct SuppressFeedbackGuard<'a> {
+    flag: &'a Cell<bool>,
+    prev: bool,
+}
+
+impl<'a> SuppressFeedbackGuard<'a> {
+    fn enter(flag: &'a Cell<bool>) -> Self {
+        Self {
+            flag,
+            prev: flag.replace(true),
+        }
+    }
+}
+
+impl Drop for SuppressFeedbackGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.set(self.prev);
+    }
 }
 
 impl AudioDomainShared {
@@ -49,13 +72,13 @@ impl AudioDomainShared {
 
     pub fn apply_snapshot(&self, snap: &AudioSnapshot) {
         // Guard against GTK signal feedback loops while programmatically syncing sliders/toggles;
-        // cloning the listener list ensures no RefCell borrow stays held during callbacks.
-        self.suppress_feedback.set(true);
+        // cloning the listener list ensures no RefCell borrow stays held during callbacks, and the
+        // RAII guard restores the prior flag even on re-entrant calls or panic unwinds.
+        let _guard = SuppressFeedbackGuard::enter(&self.suppress_feedback);
         let listeners: Vec<SnapshotListener> = self.snapshot_listeners.borrow().clone();
         for cb in listeners {
             cb(snap);
         }
-        self.suppress_feedback.set(false);
     }
 
     pub fn notify_overamp(&self, enabled: bool) {

@@ -471,12 +471,23 @@ fn nm_extractors_sanitize_all_controls_bound_fields_and_respect_entry_caps() {
         .collect();
     assert_eq!(extract_address_data(capped_addrs).len(), MAX_NM_ADDR_ENTRIES);
 
-    // NOTE: `.take(MAX_NM_ADDR_ENTRIES)` runs before `.filter_map(...)`, so leading malformed
-    // entries consume the entry budget and can hide later valid entries.
+    // Regression: leading malformed entries must not consume the `MAX_NM_ADDR_ENTRIES` budget.
     let mut poisoned_addrs: Vec<NmVariantMap> =
         (0..MAX_NM_ADDR_ENTRIES).map(|_| make_entry(None, None)).collect();
     poisoned_addrs.push(make_entry(Some(owned_str("10.0.0.99")), Some(owned_u32(24))));
-    assert!(extract_address_data(poisoned_addrs).is_empty());
+    assert_eq!(extract_address_data(poisoned_addrs), vec!["10.0.0.99/24".to_string()]);
+
+    let mut poisoned_capped: Vec<NmVariantMap> =
+        (0..MAX_NM_ADDR_ENTRIES).map(|_| make_entry(Some(owned_str(" \u{202E}\x07 ")), None)).collect();
+    for i in 0..(MAX_NM_ADDR_ENTRIES + 5) {
+        poisoned_capped.push(make_entry(
+            Some(owned_str(&format!("10.1.0.{}", i % 250))),
+            Some(owned_u32(24)),
+        ));
+    }
+    let parsed_poisoned_capped = extract_address_data(poisoned_capped);
+    assert_eq!(parsed_poisoned_capped.len(), MAX_NM_ADDR_ENTRIES);
+    assert_eq!(parsed_poisoned_capped[0], "10.1.0.0/24");
 
     let ns_cases = vec![
         make_entry(None, None),

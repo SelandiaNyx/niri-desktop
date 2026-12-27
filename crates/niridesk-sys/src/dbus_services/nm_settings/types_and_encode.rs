@@ -151,8 +151,8 @@ pub(super) fn is_uuid_or_path_active(
 }
 
 pub(super) fn extract_address_data(list: Vec<HashMap<String, OwnedVariant>>) -> Vec<String> {
+    // Filter malformed/empty entries before capping so leading junk cannot consume the entry budget.
     list.into_iter()
-        .take(MAX_NM_ADDR_ENTRIES)
         .filter_map(|entry| {
             let addr = entry
                 .get("address")
@@ -165,6 +165,7 @@ pub(super) fn extract_address_data(list: Vec<HashMap<String, OwnedVariant>>) -> 
                 None => addr,
             })
         })
+        .take(MAX_NM_ADDR_ENTRIES)
         .collect()
 }
 

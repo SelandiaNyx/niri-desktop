@@ -168,6 +168,10 @@ impl ShellCoordinator {
             dynamic_css_order,
         } = build_initial_css_providers(&model.theme, &css_errors);
 
+        if let Some(sndbuf_bytes) = crate::wayland_bridge::tune_default_wayland_display_send_buffer()
+        {
+            tracing::debug!(sndbuf_bytes, "tuned GDK Wayland display socket SO_SNDBUF");
+        }
         let blur_mgr = WaylandBlurManager::try_from_default_display();
         let loc = model.locale();
 

@@ -299,31 +299,78 @@ fn rejects_empty_required_values_nul_paths_and_out_of_range_fps() {
     assert!(parse(&["record", "--audio", "bogus"]).is_err());
     assert!(parse(&["record", "--codec", "vp9"]).is_err());
 
-    // NOTE: Asymmetric `--save` empty-value behavior: `--save=` succeeds as DefaultDir,
-    // whereas `--save ""` fails `validate_non_empty_no_nul`.
-    let empty_save = parse(&["region", "--save="]).unwrap();
-    match empty_save {
-        CliCommand::Region(args) => assert_eq!(args.save, SaveTarget::DefaultDir),
-        other => panic!("expected Region command, got {other:?}"),
+    // Symmetric `--save` empty-value behavior: both `--save=` and `--save ""` resolve to
+    // DefaultDir, and both preserve trailing flags without swallowing them.
+    for args in [
+        &["region", "--save="][..],
+        &["region", "--save", ""][..],
+        &["screen", "--save="][..],
+        &["screen", "--save", ""][..],
+        &["window", "--save="][..],
+        &["window", "--save", ""][..],
+    ] {
+        match parse(args).unwrap() {
+            CliCommand::Region(r) => assert_eq!(r.save, SaveTarget::DefaultDir, "{args:?}"),
+            CliCommand::Screen(s) => assert_eq!(s.save, SaveTarget::DefaultDir, "{args:?}"),
+            CliCommand::Window(w) => assert_eq!(w.save, SaveTarget::DefaultDir, "{args:?}"),
+            other => panic!("unexpected command {other:?} for {args:?}"),
+        }
     }
-    assert!(parse(&["region", "--save", ""]).is_err());
-
-    // NOTE: `take_optional_save_path` checks `!next.starts_with('-')`, so `--save -dash.png`
-    // errors as unexpected flag, while `--save=-dash.png` accepts it as a path.
-    assert!(parse(&["region", "--save", "-dash.png"]).is_err());
-    match parse(&["region", "--save=-dash.png"]).unwrap() {
-        CliCommand::Region(r) => assert_eq!(r.save, SaveTarget::Path(PathBuf::from("-dash.png"))),
-        other => panic!("expected Region, got {other:?}"),
-    }
-
-    // NOTE: `take_required_value` does NOT reject leading `-`, so `--output --json` consumes
-    // `--json` as the monitor name instead of raising a missing-value error.
-    match parse(&["region", "--output", "--json"]).unwrap() {
+    match parse(&["region", "--save", "", "--json"]).unwrap() {
         CliCommand::Region(r) => {
-            assert_eq!(r.output_name.as_deref(), Some("--json"));
-            assert!(!r.json);
+            assert_eq!(r.save, SaveTarget::DefaultDir);
+            assert!(r.json);
         }
         other => panic!("expected Region, got {other:?}"),
+    }
+    assert!(parse(&["region", "--save", "   "]).is_err());
+    assert!(parse(&["region", "--save=   "]).is_err());
+
+    // Symmetric dash-prefixed filename handling: both `--save -dash.png` and
+    // `--save=-dash.png` accept `-dash.png`, while real/unknown flags stay unconsumed.
+    for args in [
+        &["region", "--save", "-dash.png"][..],
+        &["region", "--save=-dash.png"][..],
+    ] {
+        match parse(args).unwrap() {
+            CliCommand::Region(r) => {
+                assert_eq!(r.save, SaveTarget::Path(PathBuf::from("-dash.png")), "{args:?}");
+            }
+            other => panic!("expected Region, got {other:?}"),
+        }
+    }
+    match parse(&["region", "--save", "-c"]).unwrap() {
+        CliCommand::Region(r) => {
+            assert_eq!(r.save, SaveTarget::DefaultDir);
+            assert!(r.copy);
+        }
+        other => panic!("expected Region, got {other:?}"),
+    }
+    assert!(parse(&["region", "--save", "--bogus"]).is_err());
+    assert!(parse(&["region", "--save", "-x"]).is_err());
+
+    // Required-value flags must reject flag-like tokens instead of consuming the next flag.
+    for args in [
+        &["region", "--output", "--json"][..],
+        &["region", "--output", "-c"][..],
+        &["region", "--lang", "--json"][..],
+        &["screen", "--output", "--cursor"][..],
+        &["edit", "a.png", "--output", "--json"][..],
+        &["edit", "a.png", "-o", "-c"][..],
+        &["pin", "a.png", "--opacity", "--json"][..],
+        &["pin", "a.png", "--scale", "--json"][..],
+        &["record", "--output", "--json"][..],
+        &["record", "--target", "--json"][..],
+        &["record", "--fps", "--json"][..],
+        &["record", "--codec", "--json"][..],
+        &["record", "--audio", "--json"][..],
+    ] {
+        assert!(parse(args).is_err(), "expected missing-value error for {args:?}");
+    }
+    // Dash-prefixed output path in `edit` remains accepted when not flag-like.
+    match parse(&["edit", "a.png", "--output", "-dash.png"]).unwrap() {
+        CliCommand::Edit(e) => assert_eq!(e.output, Some(PathBuf::from("-dash.png"))),
+        other => panic!("expected Edit, got {other:?}"),
     }
 }
 
@@ -470,29 +517,35 @@ fn canonical_bidi_c0_del_c1_unicode_ws_and_shell_metachar_matrix() {
         assert!(parse(&["record", &format!("--output={payload}")]).is_err());
     }
 
-    // NOTE: `validate_non_empty_no_nul` checks only `raw.is_empty() || raw.contains('\0')`;
-    // non-NUL C0/DEL/C1 controls, the 17 canonical Bidi/invisible chars, and Unicode whitespace
-    // (including whitespace-only values) are accepted verbatim.
+    // `validate_non_empty_no_nul` rejects all 64 non-NUL C0/DEL/C1 controls, the canonical
+    // 17 Bidi/invisible format scalars, and ASCII/Unicode whitespace-only strings across parsers.
     for ch in controls.into_iter().filter(|&c| c != '\0') {
         let val = format!("a{ch}b");
-        match parse(&["region", &format!("--output={val}")]).unwrap() {
-            CliCommand::Region(r) => assert_eq!(r.output_name.as_deref(), Some(val.as_str())),
-            other => panic!("expected Region, got {other:?}"),
-        }
+        assert!(parse(&["region", &format!("--output={val}")]).is_err(), "U+{:04X}", ch as u32);
+        assert!(parse(&["region", &format!("--save={val}")]).is_err(), "U+{:04X}", ch as u32);
+        assert!(parse(&["region", "--save", &val]).is_err(), "U+{:04X}", ch as u32);
+        assert!(parse(&["edit", &val]).is_err(), "U+{:04X}", ch as u32);
+        assert!(parse(&["pin", &val]).is_err(), "U+{:04X}", ch as u32);
+        assert!(parse(&["record", &format!("--target={val}")]).is_err(), "U+{:04X}", ch as u32);
     }
     for ch in CANONICAL_17_BIDI {
         let val = format!("pre{ch}post");
-        match parse(&["edit", &val]).unwrap() {
-            CliCommand::Edit(e) => assert_eq!(e.file, PathBuf::from(&val)),
-            other => panic!("expected Edit, got {other:?}"),
-        }
+        assert!(parse(&["region", &format!("--output={val}")]).is_err(), "U+{:04X}", ch as u32);
+        assert!(parse(&["region", &format!("--lang={val}")]).is_err(), "U+{:04X}", ch as u32);
+        assert!(parse(&["region", &format!("--save={val}")]).is_err(), "U+{:04X}", ch as u32);
+        assert!(parse(&["edit", &val]).is_err(), "U+{:04X}", ch as u32);
+        assert!(parse(&["pin", &val]).is_err(), "U+{:04X}", ch as u32);
+        assert!(parse(&["record", &format!("--output={val}")]).is_err(), "U+{:04X}", ch as u32);
     }
-    for ch in UNICODE_WHITESPACE {
-        let ws = ch.to_string();
-        match parse(&["region", &format!("--lang={ws}")]).unwrap() {
-            CliCommand::Region(r) => assert_eq!(r.ocr_lang.as_deref(), Some(ws.as_str())),
-            other => panic!("expected Region, got {other:?}"),
-        }
+    for ws in [" ", "   ", "\t", "\n", "\r"].into_iter().map(str::to_string).chain(
+        UNICODE_WHITESPACE.into_iter().map(|c| c.to_string()),
+    ) {
+        assert!(parse(&["region", &format!("--lang={ws}")]).is_err(), "ws={ws:?}");
+        assert!(parse(&["region", &format!("--output={ws}")]).is_err(), "ws={ws:?}");
+        assert!(parse(&["region", &format!("--save={ws}")]).is_err(), "ws={ws:?}");
+        assert!(parse(&["region", "--save", &ws]).is_err(), "ws={ws:?}");
+        assert!(parse(&["edit", &ws]).is_err(), "ws={ws:?}");
+        assert!(parse(&["pin", &ws]).is_err(), "ws={ws:?}");
     }
 
     // Shell metacharacters and traversal tokens are preserved verbatim without shell expansion.

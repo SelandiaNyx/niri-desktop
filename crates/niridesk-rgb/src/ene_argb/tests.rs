@@ -24,9 +24,9 @@ type HexParseCase = (&'static str, Option<RgbColor>);
 type MaskCase = (u8, u8, u16);
 type DirectChunkCase = (usize, usize, u8, u8, u8);
 
-/// Canonical 17 Bidi / zero-width / invisible formatting codepoints.
+/// Canonical 17 Bidi / zero-width / invisible formatting codepoints (`niridesk_design::tokens`).
 const BIDI_AND_INVISIBLE: [char; 17] = [
-    '\u{00AD}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
     '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
     '\u{FEFF}',
 ];
@@ -175,13 +175,28 @@ fn color_hex_and_brightness_scaling_round_and_validate_bounds() {
     assert_eq!(parsed.to_hex(), "#ff8040");
     assert_eq!(parsed.to_string(), "#ff8040");
 
-    // NOTE: `u8::from_str_radix("+a", 16)` accepts a leading ASCII `'+'` sign in Rust std,
-    // so `RgbColor::from_hex("+a+b+c")` currently parses as `RgbColor::new(10, 11, 12)` instead
-    // of rejecting non-hex sign characters.
-    assert_eq!(
-        RgbColor::from_hex("+a+b+c").ok(),
-        Some(RgbColor::new(0x0A, 0x0B, 0x0C))
-    );
+    // `u8::from_str_radix` accepts a leading ASCII `'+'` sign in Rust std; `from_hex` must
+    // reject any non-hex ASCII byte (signs, separators, fullwidth digits, etc.) up front.
+    for invalid_hex in [
+        "+a+b+c",
+        "+1+2+3",
+        "#+a0b0c",
+        "-1-2-3",
+        "+00000",
+        "#00+000",
+        "0000+a",
+        "#0000+f",
+        "#11\t223",
+        "#11\n223",
+        "１２３４５６",
+        "#11223#",
+        "112233#",
+    ] {
+        assert!(
+            RgbColor::from_hex(invalid_hex).is_err(),
+            "expected invalid hex rejection for {invalid_hex:?}"
+        );
+    }
 
     assert_eq!(
         parsed.scale_brightness(50).expect("50% brightness"),
@@ -254,7 +269,8 @@ fn color_hex_and_mode_slug_reject_bidi_controls_and_handle_unicode_whitespace() 
         assert_eq!(RgbMode::from_slug(&mode_s), Some(RgbMode::Breath));
     }
 
-    for ch in BIDI_AND_INVISIBLE {
+    // Soft hyphen (U+00AD) is also non-hex and must be rejected alongside canonical 17 Bidi.
+    for ch in BIDI_AND_INVISIBLE.into_iter().chain(['\u{00AD}']) {
         let prefix = format!("{ch}#112233");
         let suffix = format!("#112233{ch}");
         let inner = format!("#11{ch}2233");
@@ -262,9 +278,11 @@ fn color_hex_and_mode_slug_reject_bidi_controls_and_handle_unicode_whitespace() 
         assert!(RgbColor::from_hex(&suffix).is_err(), "bidi suffix U+{:04X}", ch as u32);
         assert!(RgbColor::from_hex(&inner).is_err(), "bidi inner U+{:04X}", ch as u32);
 
-        assert_eq!(RgbMode::from_slug(&format!("{ch}static")), None);
-        assert_eq!(RgbMode::from_slug(&format!("static{ch}")), None);
-        assert_eq!(RgbMode::from_slug(&format!("sta{ch}tic")), None);
+        if ch != '\u{00AD}' {
+            assert_eq!(RgbMode::from_slug(&format!("{ch}static")), None);
+            assert_eq!(RgbMode::from_slug(&format!("static{ch}")), None);
+            assert_eq!(RgbMode::from_slug(&format!("sta{ch}tic")), None);
+        }
     }
 
     for ch in c0_del_c1_controls() {

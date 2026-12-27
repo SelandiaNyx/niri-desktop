@@ -244,9 +244,26 @@ fn filter_history_rows_matches_unicode_case_insensitively_across_displayed_field
     assert!(filter_history_rows(&rows, "hidden-category-token").is_empty());
     assert!(filter_history_rows(&rows, "hidden-icon-token").is_empty());
 
-    // NOTE: `filter_history_rows` runs `str::trim()` and matches raw fields without stripping
-    // Bidi/invisible format characters, so a ZWSP-only query does not collapse to empty.
-    assert!(filter_history_rows(&rows, "\u{200B}").is_empty());
+    // Bidi/invisible-only queries collapse to empty so they cannot probe which rows contain Bidi,
+    // and embedded Bidi/ZWSP characters are stripped symmetrically on both query and row fields.
+    assert_eq!(filter_history_rows(&rows, "\u{200B}").len(), 3);
+    let mut all_bidi_query = String::new();
+    for ch in ALL_17_BIDI_CHARS {
+        all_bidi_query.push(ch);
+    }
+    assert_eq!(filter_history_rows(&rows, &all_bidi_query).len(), 3);
+
+    let mut bidi_rows = vec![
+        sample_row("Plain", "No hidden chars", "Clean body"),
+        sample_row("St\u{200B}eam", "\u{202E}Hidden", "Has \u{FEFF}ZWSP"),
+    ];
+    bidi_rows[0].body.push('\u{2066}');
+    assert_eq!(filter_history_rows(&bidi_rows, "\u{200B}").len(), 2);
+    assert_eq!(filter_history_rows(&bidi_rows, "\u{202E}").len(), 2);
+    assert_eq!(filter_history_rows(&bidi_rows, "steam").len(), 1);
+    assert_eq!(filter_history_rows(&bidi_rows, "ste\u{200B}am").len(), 1);
+    assert_eq!(filter_history_rows(&bidi_rows, "\u{202E}pl\u{2069}ain").len(), 1);
+    assert_eq!(filter_history_rows(&bidi_rows, "has zwsp").len(), 1);
 }
 
 #[test]

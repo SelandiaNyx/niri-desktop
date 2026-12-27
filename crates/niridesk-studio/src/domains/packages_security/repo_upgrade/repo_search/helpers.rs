@@ -7,9 +7,10 @@
 //!   `format_repo_search_summary`, and `format_repo_search_error`.
 //! - **Does NOT own**: GTK widget construction, async command spawning, or package name
 //!   sanitization (raw package names must stay untouched for `pacman`, `paru`/`yay`, and Polkit).
-//! - **Safety invariant**: `sanitize_display_text` collapses `\r`/`\n`/`\t` and non-control
-//!   Unicode whitespace into a single `' '` BEFORE checking `char::is_control()`, strips Unicode
-//!   Bidi format controls, and trims trailing spaces before appending `'…'`.
+//! - **Safety invariant**: `sanitize_display_text` delegates to `sanitize_single_line` so
+//!   `\r`/`\n`/`\t`/VT/FF/NEL and Unicode whitespace collapse to a single `' '` BEFORE
+//!   `char::is_control()`, strips the 17 Unicode Bidi/invisible format scalars, and trims
+//!   trailing spaces before appending `'…'`.
 
 use std::cell::Cell;
 use std::fmt::Display;
@@ -20,11 +21,13 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::PackageOpOutcome;
 
-use crate::domains::sanitize::is_bidi_or_invisible_format;
+use crate::domains::sanitize::{is_bidi_or_invisible_format, sanitize_single_line};
 
 pub(super) const MAX_REPO_SEARCH_RESULTS: usize = 40;
 /// Matches `niridesk_sys::validate_arch_search_query` 128-byte limit.
 pub(super) const MAX_REPO_SEARCH_QUERY_BYTES: usize = 128;
+/// Matches `niridesk_sys::validate_arch_search_query` 16-term limit.
+pub(super) const MAX_SEARCH_TERMS: usize = 16;
 pub(super) const MAX_AUR_HELPER_DISPLAY_CHARS: usize = 64;
 pub(super) const MAX_SNAP_ID_DISPLAY_CHARS: usize = 64;
 pub(super) const MAX_ERROR_DISPLAY_CHARS: usize = 256;
@@ -74,6 +77,7 @@ impl SearchGenState {
 pub(super) enum SearchQueryError {
     Empty,
     TooLong,
+    TooManyTerms,
     ControlChar,
     LeadingDash,
 }
@@ -83,6 +87,14 @@ pub(super) enum SearchQueryError {
 /// Mirrors `niridesk_sys::validate_arch_search_query` bounds so invalid input fails
 /// fast with localized UI copy without mutating valid query characters.
 pub(super) fn validate_repo_search_query(raw: &str) -> Result<String, SearchQueryError> {
+    // Reject all C0/DEL/C1 controls (including leading/trailing `\t`, `\r`, `\n`, VT, FF, NEL)
+    // and canonical 17 Bidi/invisible format scalars BEFORE `trim()`.
+    if raw
+        .chars()
+        .any(|ch| ch.is_control() || is_bidi_or_invisible_format(ch))
+    {
+        return Err(SearchQueryError::ControlChar);
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(SearchQueryError::Empty);
@@ -90,10 +102,13 @@ pub(super) fn validate_repo_search_query(raw: &str) -> Result<String, SearchQuer
     if trimmed.len() > MAX_REPO_SEARCH_QUERY_BYTES {
         return Err(SearchQueryError::TooLong);
     }
-    if trimmed.chars().any(char::is_control) {
-        return Err(SearchQueryError::ControlChar);
+    if trimmed.starts_with('-') {
+        return Err(SearchQueryError::LeadingDash);
     }
-    if trimmed.starts_with('-') || trimmed.split_whitespace().any(|t| t.starts_with('-')) {
+    if trimmed.split_whitespace().count() > MAX_SEARCH_TERMS {
+        return Err(SearchQueryError::TooManyTerms);
+    }
+    if trimmed.split_whitespace().any(|t| t.starts_with('-')) {
         return Err(SearchQueryError::LeadingDash);
     }
     Ok(trimmed.to_string())
@@ -111,6 +126,11 @@ pub(super) fn format_search_query_error(err: SearchQueryError, loc: UiLocale) ->
             "搜索关键词过长，请控制在 128 字节以内。",
             "Search query is too long; keep it within 128 bytes.",
         ),
+        SearchQueryError::TooManyTerms => tr(
+            loc,
+            "搜索词数量过多，请控制在 16 个词以内。",
+            "Too many search terms; keep it within 16 terms.",
+        ),
         SearchQueryError::ControlChar => tr(
             loc,
             "搜索关键词包含非法控制字符，请移除后重试。",
@@ -126,65 +146,14 @@ pub(super) fn format_search_query_error(err: SearchQueryError, loc: UiLocale) ->
 
 /// Sanitize untrusted text strictly for single-line UI display.
 ///
-/// Collapses `\r`, `\n`, `\t`, and non-control Unicode whitespace into a single `' '`
-/// **before** filtering `char::is_control()` so line breaks never glue adjacent tokens
-/// together; strips Unicode Bidi format controls; and trims trailing space before `'…'`
+/// Delegates to [`sanitize_single_line`] so `\r`, `\n`, `\t`, VT, FF, NEL, and non-control
+/// Unicode whitespace collapse into a single `' '` **before** filtering `char::is_control()`;
+/// strips the 17 Unicode Bidi/invisible format controls; and trims trailing space before `'…'`
 /// when visible output exceeds `max_chars`.
 ///
 /// **Never** pass the returned string to `pacman`, `paru`/`yay`, or Polkit helpers.
 pub(super) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::new();
-    let mut prev_ws = true;
-    let mut count = 0_usize;
-    let mut truncated = false;
-
-    for ch in raw.chars() {
-        if is_bidi_or_invisible_format(ch) {
-            continue;
-        }
-        // Collapse CR/LF/TAB and non-control Unicode whitespace BEFORE `is_control()` so line
-        // breaks and tabs act as word separators while C0/C1 controls like `\x0B`/`\x0C`/`\u{0085}`
-        // are stripped cleanly.
-        if matches!(ch, '\r' | '\n' | '\t') || (!ch.is_control() && ch.is_whitespace()) {
-            if !prev_ws {
-                prev_ws = true;
-            }
-            continue;
-        }
-        if ch.is_control() {
-            continue;
-        }
-        let need_space = prev_ws && !out.is_empty();
-        let need = usize::from(need_space) + 1;
-        if count.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if need_space {
-            out.push(' ');
-            count += 1;
-        }
-        out.push(ch);
-        count += 1;
-        prev_ws = false;
-    }
-
-    if truncated {
-        // Reserve one scalar slot for the ellipsis so output never exceeds `max_chars`.
-        while count >= max_chars && out.pop().is_some() {
-            count -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    } else if out.ends_with(' ') {
-        out.pop();
-    }
-    out
+    sanitize_single_line(raw, max_chars)
 }
 
 pub(super) fn sanitize_aur_helper_display(raw: Option<&str>) -> Option<String> {

@@ -42,7 +42,8 @@
 //!       Bech32/Bech32m (`bech32`), Bitcoin Base58Check (`b58c`), & NATO/ICAO phonetic (`nato`),
 //!       8-dot Unicode Braille (`braille`), American Soundex (`soundex`), & 5x5 Polybius
 //!       (`polybius`), ASCII Atbash (`atbash`), classical Vigenere (`vigenere`), & 26-letter
-//!       5-bit A/B Baconian (`bacon`).
+//!       5-bit A/B Baconian (`bacon`), 5x5 Playfair (`playfair`), zigzag Rail Fence
+//!       (`railfence`), & 5x5 Tap Code (`tapcode`).
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
@@ -61,7 +62,8 @@
 //!     `"xxh32"`, `"siphash"`, `"bcd"`, `"luhn"`, `"damm"`, `"isbn"`, `"ean"`, `"verhoeff"`,
 //!     `"iban"`, `"vin"`, `"crc32c"`, `"b62"`, `"z85"`, `"crc64"`, `"vlq"`, `"b36"`, `"cobs"`,
 //!     `"geohash"`, `"b91"`, `"crc24"`, `"b45"`, `"b32c"`, `"bech32"`, `"b58c"`, `"nato"`,
-//!     `"braille"`, `"soundex"`, `"polybius"`, `"atbash"`, `"vigenere"`, `"bacon"`)
+//!     `"braille"`, `"soundex"`, `"polybius"`, `"atbash"`, `"vigenere"`, `"bacon"`,
+//!     `"playfair"`, `"railfence"`, `"tapcode"`)
 //!     never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
@@ -201,6 +203,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "atbash" => return sysadmin_tools::eval_atbash(arg.trim()),
             "vigenere" => return sysadmin_tools::eval_vigenere(arg.trim()),
             "bacon" => return sysadmin_tools::eval_bacon(arg.trim()),
+            "playfair" => return sysadmin_tools::eval_playfair(arg.trim()),
+            "railfence" => return sysadmin_tools::eval_railfence(arg.trim()),
+            "tapcode" => return sysadmin_tools::eval_tapcode(arg.trim()),
             _ => {}
         }
     }

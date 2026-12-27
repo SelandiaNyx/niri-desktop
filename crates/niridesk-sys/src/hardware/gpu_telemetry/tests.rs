@@ -186,9 +186,13 @@ fn parse_xe_power_profile_strips_bidi_controls_and_handles_unicode_whitespace() 
     assert_eq!(parse_xe_power_profile("  custom_only  "), "custom_only");
     assert_eq!(parse_xe_power_profile(""), "");
 
-    // NOTE: `parse_xe_power_profile` matches `tok.len() >= 2`, so an empty `[]` token wins
-    // ahead of a subsequent `[base]` token and yields "".
-    assert_eq!(parse_xe_power_profile("[] [base]"), "");
+    // Regression: empty brackets (raw or empty after sanitization) are skipped in favor of
+    // subsequent active bracketed tokens, and empty-only brackets yield "".
+    assert_eq!(parse_xe_power_profile("[] [base]"), "base");
+    assert_eq!(parse_xe_power_profile("[\u{200B}\u{202E}] [base]"), "base");
+    assert_eq!(parse_xe_power_profile("[]"), "");
+    assert_eq!(parse_xe_power_profile("[] []"), "");
+    assert_eq!(parse_xe_power_profile("[\u{202E}]"), "");
 
     for ws in UNICODE_WS {
         let input = format!("base{ws}[power_saving]{ws}turbo");
@@ -335,9 +339,13 @@ fn nvidia_smi_parser_handles_non_finite_clamping_overflow_and_bdf_guards() {
 
     let hi = parse_nvidia_smi_csv_line("50.0, 1, 1, 1, 1, -0.0, 300.5, 150.0")
         .expect("upper boundary csv");
-    // NOTE: `-0.0 >= 0.0` evaluates true in IEEE-754 so `power_watts` preserves `Some(-0.0)`.
-    assert!(hi.power_watts.is_some_and(|w| w == 0.0));
+    // Regression: `-0.0` power_watts must normalize to `+0.0` (never preserve negative zero sign bit).
+    assert_eq!(hi.power_watts.map(f32::to_bits), Some(0.0_f32.to_bits()));
     assert_eq!(hi.temp_c, Some(150.0));
+
+    let neg_small = parse_nvidia_smi_csv_line("50.0, 1, 1, 1, 1, -0.001, 300.5, 50.0")
+        .expect("tiny negative power csv");
+    assert_eq!(neg_small.power_watts, None);
 
     let out_lo = parse_nvidia_smi_csv_line("10, 0, 0, 0, 0, 1.0, 1.0, -40.1").expect("out_lo");
     let out_hi = parse_nvidia_smi_csv_line("10, 0, 0, 0, 0, 1.0, 1.0, 150.1").expect("out_hi");

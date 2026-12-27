@@ -62,11 +62,13 @@ impl RgbColor {
         Self { r, g, b }
     }
 
-    /// Parse `#RRGGBB` or `RRGGBB` (case-insensitive).
+    /// Parse `#RRGGBB` or `RRGGBB` (case-insensitive ASCII hex digits only).
     pub fn from_hex(raw: &str) -> Result<Self, RgbError> {
         let trimmed = raw.trim();
         let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
-        if hex.len() != 6 || !hex.is_ascii() {
+        // Require ASCII hex digits up front: `u8::from_str_radix` accepts a leading `+`
+        // (e.g. `"+a+b+c"`), which would otherwise decode as `RgbColor::new(0x0A, 0x0B, 0x0C)`.
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(RgbError::InvalidColor(raw.to_string()));
         }
         let r = u8::from_str_radix(&hex[0..2], 16)

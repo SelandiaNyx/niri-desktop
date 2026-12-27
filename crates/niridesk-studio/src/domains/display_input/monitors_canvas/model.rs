@@ -73,7 +73,12 @@ impl EditableMonitor {
                 (lw, lh)
             }
         } else if let Some(ref l) = self.raw.logical {
-            (l.width, l.height)
+            if is_quarter_turn_transform(&self.transform) != is_quarter_turn_transform(&l.transform)
+            {
+                (l.height, l.width)
+            } else {
+                (l.width, l.height)
+            }
         } else if is_quarter_turn_transform(&self.transform) {
             (1080, 1920)
         } else {
@@ -192,7 +197,9 @@ pub(super) fn parse_display_kdl_vrr_on_demand(kdl: &str) -> std::collections::Ha
             continue;
         }
         if brace_depth == 0
-            && let Some(rest) = line.strip_prefix("output ")
+            && let Some(rest) = line.strip_prefix("output")
+            && rest.starts_with(|c: char| c.is_ascii_whitespace())
+            && rest.trim_start().starts_with('"')
             && let Some(first_q) = rest.find('"')
             && let Some(rel_end) = rest[first_q + 1..].find('"')
         {
@@ -236,6 +243,15 @@ pub(in crate::domains::display_input) fn initial_monitors_and_hero_summary(
     (list, summary)
 }
 
+fn scales_differ(a: f64, b: f64) -> bool {
+    if a.is_finite() && b.is_finite() {
+        (a - b).abs() > 0.005
+    } else {
+        // Reflexive for `(NaN, NaN)` and `(±INF, ±INF)`, while catching finite-vs-NaN/INF changes.
+        !(a.is_nan() && b.is_nan()) && a != b
+    }
+}
+
 pub(super) fn monitors_differ(a: &[EditableMonitor], b: &[EditableMonitor]) -> bool {
     if a.len() != b.len() {
         return true;
@@ -243,7 +259,7 @@ pub(super) fn monitors_differ(a: &[EditableMonitor], b: &[EditableMonitor]) -> b
     a.iter().zip(b.iter()).any(|(x, y)| {
         x.raw.name != y.raw.name
             || x.selected_mode_idx != y.selected_mode_idx
-            || (x.scale - y.scale).abs() > 0.005
+            || scales_differ(x.scale, y.scale)
             || x.transform != y.transform
             || x.pos_x != y.pos_x
             || x.pos_y != y.pos_y

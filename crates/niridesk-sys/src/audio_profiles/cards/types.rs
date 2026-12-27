@@ -60,7 +60,14 @@ pub enum BluetoothCodecKind {
 impl BluetoothCodecKind {
     /// Parse a PipeWire BlueZ card profile identifier into a [`BluetoothCodecKind`].
     pub fn from_profile_name(profile_name: &str) -> Option<Self> {
-        let low = profile_name.trim().to_ascii_lowercase();
+        let mut low = String::with_capacity(profile_name.len());
+        for ch in profile_name.chars() {
+            if !crate::text_sanitize::is_bidi_or_invisible_format(ch) {
+                low.push(ch);
+            }
+        }
+        low.make_ascii_lowercase();
+        let low = low.trim();
         if low.is_empty() || low == "off" {
             return None;
         }

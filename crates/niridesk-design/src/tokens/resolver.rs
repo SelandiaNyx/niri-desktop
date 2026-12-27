@@ -237,18 +237,29 @@ impl DesignPreset {
             .enforce_contrast(ink_pole, surface_card, WCAG_AA_NORMAL);
         let on_accent = accent.ideal_on_color(if dark { Rgb::hex("#051316") } else { Rgb::WHITE });
 
-        let accent_container = surface_card.mix(accent, if dark { 0.22 } else { 0.16 });
-        let on_accent_container =
-            ink.enforce_contrast(ink_pole, accent_container, WCAG_AAA_NORMAL);
+        // Mirror `color_field::solver::synthesize::derive_container`: guarantee WCAG AAA
+        // headroom against `ink_pole` so even bright dark-mode or dark light-mode presets never
+        // drop into the mid-luminance dead zone (`0.10 < L < 0.30`) where `on_*_container` either
+        // flips polarity or falls below `7.0:1`.
+        let container_pole = if dark { Rgb::BLACK } else { Rgb::WHITE };
+        let derive_container = |tint: Rgb, light_w: f64| -> (Rgb, Rgb) {
+            let raw_container = surface_card.mix(tint, if dark { 0.18 } else { light_w });
+            let container = if ink_pole.contrast_ratio(raw_container) >= WCAG_AAA_NORMAL {
+                raw_container
+            } else {
+                raw_container.enforce_contrast(container_pole, ink_pole, WCAG_AAA_NORMAL)
+            };
+            let on_container = ink.enforce_contrast(ink_pole, container, WCAG_AAA_NORMAL);
+            (container, on_container)
+        };
+        let (accent_container, on_accent_container) = derive_container(accent, 0.16);
 
         let secondary = raw
             .secondary
             .enforce_contrast(ink_pole, surface_card, WCAG_AA_NORMAL);
         let on_secondary =
             secondary.ideal_on_color(if dark { Rgb::hex("#180610") } else { Rgb::WHITE });
-        let secondary_container = surface_card.mix(secondary, if dark { 0.22 } else { 0.15 });
-        let on_secondary_container =
-            ink.enforce_contrast(ink_pole, secondary_container, WCAG_AAA_NORMAL);
+        let (secondary_container, on_secondary_container) = derive_container(secondary, 0.15);
 
         // Guard semantic statuses across base surfaces plus tinted danger/badge containers.
         let guard_semantic = |seed: Rgb| -> Rgb {

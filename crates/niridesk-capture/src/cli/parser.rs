@@ -3,9 +3,11 @@
 //! - **What this file owns**: [`parse_cli_args`] and per-subcommand parsers for `region`,
 //!   `screen`, `window`, `edit`, `pin`, and `record`.
 //! - **Does NOT own**: Public data structs (`mod.rs`) or capture execution.
-//! - **Hardening invariants**: Rejects empty values and embedded NUL (`\0`) bytes on required
-//!   flags, `--save=<path>`, and positional file arguments (preserving bare `--save=` as
-//!   `SaveTarget::DefaultDir`).
+//! - **Hardening invariants**: Rejects empty required values, whitespace-only strings, all
+//!   C0/DEL/C1 control characters (including NUL `\0`), and the canonical 17 Bidi/invisible
+//!   format scalars; keeps `--save ""` and `--save=` symmetric as `SaveTarget::DefaultDir`,
+//!   keeps `--save -dash.png` and `--save=-dash.png` symmetric as explicit paths, and prevents
+//!   required-value flags (e.g. `--output --json`) from swallowing flag-like tokens.
 
 use std::path::PathBuf;
 
@@ -16,12 +18,22 @@ use crate::recorder::{RecordArgs, RecordCodecArg, RecordTargetArg};
 use super::{CliCommand, EditArgs, PinArgs, RegionArgs, SaveTarget, ScreenArgs, WindowArgs};
 
 fn validate_non_empty_no_nul(raw: &str, context: &str) -> Result<String, CaptureError> {
-    if raw.is_empty() || raw.contains('\0') {
+    if raw.trim().is_empty()
+        || raw
+            .chars()
+            .any(|ch| ch.is_control() || crate::sanitize::is_bidi_or_invisible_format(ch))
+    {
         return Err(CaptureError::Cli(format!(
-            "{context} must be non-empty without NUL bytes"
+            "{context} must be non-empty without whitespace-only, control, or Bidi format characters"
         )));
     }
     Ok(raw.to_string())
+}
+
+/// Return `true` when `tok` looks like a CLI flag rather than a dash-prefixed filename or number.
+fn is_flag_like(tok: &str) -> bool {
+    tok.starts_with("--")
+        || (tok.len() == 2 && tok.starts_with('-') && tok.as_bytes()[1].is_ascii_alphabetic())
 }
 
 /// Parse CLI arguments (excluding `argv[0]`).
@@ -67,11 +79,10 @@ where
 
 fn take_optional_save_path(tokens: &[String], idx: &mut usize) -> Result<SaveTarget, CaptureError> {
     if let Some(next) = tokens.get(*idx + 1)
-        && !next.starts_with('-')
+        && !is_flag_like(next)
     {
         *idx += 1;
-        let path = validate_non_empty_no_nul(next, "--save path")?;
-        return Ok(SaveTarget::Path(PathBuf::from(path)));
+        return parse_save_eq_value(next);
     }
     Ok(SaveTarget::DefaultDir)
 }
@@ -84,6 +95,11 @@ fn take_required_value(
     let Some(next) = tokens.get(*idx + 1) else {
         return Err(CaptureError::Cli(format!("flag '{flag}' requires a value")));
     };
+    if is_flag_like(next) {
+        return Err(CaptureError::Cli(format!(
+            "flag '{flag}' requires a value (got flag '{next}')"
+        )));
+    }
     *idx += 1;
     validate_non_empty_no_nul(next, flag)
 }

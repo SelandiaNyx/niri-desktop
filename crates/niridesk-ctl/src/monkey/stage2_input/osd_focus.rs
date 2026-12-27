@@ -29,12 +29,14 @@ use super::super::types::{LatencyTracker, MonkeyConfig, MonkeyHarnessError};
 pub(super) fn build_osd_request(idx: usize, locale: UiLocale) -> DaemonRequest {
     match idx % 5 {
         0 => DaemonRequest::Osd(OsdPayload::Volume {
-            percent: (idx as u16 * 3) % 101,
+            // Reduce modulo 101 before multiplying so arbitrary `usize` indices (including >= 21_846) never overflow.
+            percent: (((idx % 101) * 3) % 101) as u16,
             muted: false,
             device_label: Some("PipeWire".to_string()),
         }),
         1 => DaemonRequest::Osd(OsdPayload::Brightness {
-            percent: ((idx * 5) % 100 + 1) as u8,
+            // Reduce modulo 20 (since `gcd(5, 100) == 5`) to prevent `idx * 5` overflow near `usize::MAX`.
+            percent: (((idx % 20) * 5) + 1) as u8,
             output_name: Some("OUTPUT-1".to_string()),
         }),
         2 => DaemonRequest::Osd(OsdPayload::MicMute {
@@ -62,7 +64,8 @@ pub(super) fn check_osd_focus_invariants(
     failures: &mut Vec<String>,
 ) {
     let focused_app = after_app_id.as_deref().unwrap_or("");
-    if focused_app.contains("niridesk-osd") || focused_app.contains("niridesk-toast") {
+    let focused_lower = focused_app.to_ascii_lowercase();
+    if focused_lower.contains("niridesk-osd") || focused_lower.contains("niridesk-toast") {
         failures.push(format!(
             "CRITICAL FOCUS STEAL: focused_app_id became '{focused_app}' after OSD/Toast trigger #{idx}"
         ));
@@ -127,7 +130,8 @@ pub(super) fn parse_focused_window_id(line: &str) -> Option<Option<u64>> {
     if win.is_null() {
         Some(None)
     } else {
-        Some(win.get("id").and_then(serde_json::Value::as_u64))
+        let obj = win.as_object()?;
+        Some(obj.get("id").and_then(serde_json::Value::as_u64))
     }
 }
 
