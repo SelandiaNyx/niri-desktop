@@ -10,7 +10,7 @@
 
 ```bash
 ./check.sh --config         # <2s 完成 config.kdl + preview.kdl + workspaces.kdl + custom-{window-rules,binds}.kdl + local.kdl + niri-greeter.kdl 校验、FileChooser=gtk;、5/5 悬浮岛规则对等、155 条键位去重、43 项 Rust 永久门禁（含空文件 / `<=650`&`<=500` 行 / `.unwrap()` / 桩代码 / Rule 1 / `fs::read*` / `FS_WRITE` / `FS_COPY` / `FILE_CREATE` / `thread::spawn` / `CMD_OUTPUT` / `BARE_CMD` / `BIDI_PARITY` / `UNSAFE_API` / `ENV_MUT` / `TEMP_DIR` / `SAFETY:` / `PROCESS_EXIT` / `UNCHECKED_MEM` / `FLOAT_PARTIAL_CMP` / `DBG_ABORT` / `UNREACHABLE_MACRO` / `STATIC_MUT` / `DEPRECATED_HOME_DIR` / `PROD_PANIC_MACRO` / `SET_CURRENT_DIR` / `ALLOW_WARNINGS` / `LIBC_SYSTEM_EXEC` / `LIBC_UNSAFE_C_API` / `BIND_ALL_INTERFACES` / `INLINE_ASM` / `BLANKET_INNER_ALLOW` / `LIBC_PROC_INTERCEPT` / `UNSAFE_TRAIT` / `EXPOSED_PROVENANCE` / `PANIC_SET_HOOK` / `SYMBOL_EXPORT_ATTR` / `EXTERN_SYSTEM_ABI` / `MANUALLY_DROP` / `WORLD_WRITABLE_PERM` / `UNSPECIFIED_BIND` / `HINT_BLACK_BOX` / `DEV_MEM_ACCESS`）/ 0 Python / 活跃文档完整性，22 脚本 shellcheck（含 tools/lib/ 12 库）、hostile-path systemd-analyze 及无损脚本自检矩阵
-./check.sh --tests          # clippy -D warnings + 14-crate（5 库 + 9 二进制）全工作区测试（最新计数见 ../VALIDATION.md）+ 全部 8 个支持 --self-test 的原生组件（lock / shell / wallpaperd / stage 10/10 / greeter / capture / rgb / studio）
+./check.sh --tests          # 依赖边界、Clippy、16 个 Crate 的测试、Release 链接审计与自检，详见 VALIDATION.md
 ./control.sh clean-cache    # 清理过期 Cargo 调试构建缓存（优先 cargo-sweep --time 14，否则安全清理 target/debug 并保留 target/release）
 ./control.sh repair         # install 的等价修复别名（重建链接与用户单元并刷新渲染守护）
 ./control.sh status         # 检查全部 9 个 ~/.local/bin 软链接与源码过期状态、systemd 单元模板漂移、可选工具及系统级 cutover 状态

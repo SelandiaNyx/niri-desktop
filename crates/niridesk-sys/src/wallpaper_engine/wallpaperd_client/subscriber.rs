@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use niridesk_wallpaperd::WallpaperEvent as WallpaperdEvent;
+use niridesk_ipc::wallpaper::WallpaperEvent as WallpaperdEvent;
 
 use super::sanitize::{
     MAX_WALLPAPERD_RECENT_EVENTS, WALLPAPERD_SUBSCRIBE_TIMEOUT, validate_runtime_socket_path,

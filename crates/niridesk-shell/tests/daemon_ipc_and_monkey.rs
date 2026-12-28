@@ -4,11 +4,10 @@
 //! all `DaemonRequest` & `MonkeyAction` variants, CSS hot-swap zero-warnings, and `SIGTERM` exit `0`.
 
 use std::collections::HashMap;
-use std::env;
-use std::fs;
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+mod daemon_fixture;
+
+use daemon_fixture::IsolatedDaemonFixture;
+use std::time::{Duration, Instant};
 
 use niridesk_design::all_presets;
 use niridesk_ipc::{
@@ -62,157 +61,14 @@ impl MockSniItem {
     fn scroll(&self, _delta: i32, _orientation: &str) {}
 }
 
-struct IsolatedDaemonFixture {
-    temp_dir: PathBuf,
-    socket_path: PathBuf,
-    dbus_addr: Option<String>,
-    dbus_child: Option<Child>,
-    shell_child: Option<Child>,
-}
-
-impl IsolatedDaemonFixture {
-    async fn spawn_if_display_available() -> Option<Self> {
-        if env::var_os("WAYLAND_DISPLAY").is_none() && env::var_os("DISPLAY").is_none() {
-            return None;
-        }
-
-        let temp_dir = env::temp_dir().join(format!(
-            "niridesk-shell-e2e-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&temp_dir).unwrap();
-
-        let dbus_sock = temp_dir.join("private-session.sock");
-        let dbus_addr_str = format!("unix:path={}", dbus_sock.display());
-        let mut dbus_child = Command::new("dbus-daemon")
-            .args([
-                "--session",
-                "--nofork",
-                "--nopidfile",
-                "--nosyslog",
-                &format!("--address={dbus_addr_str}"),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok();
-
-        let dbus_addr = if dbus_child.is_some() {
-            for _ in 0..100 {
-                if dbus_sock.exists() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            dbus_sock.exists().then_some(dbus_addr_str)
-        } else {
-            None
-        };
-
-        let socket_path = temp_dir.join("niridesk-shell.sock");
-        let bin = env!("CARGO_BIN_EXE_niridesk-shell");
-
-        let cfg_dir = temp_dir.join("config");
-        let data_dir = temp_dir.join("data");
-        let state_dir = temp_dir.join("state");
-        let _ = fs::create_dir_all(&cfg_dir);
-        let _ = fs::create_dir_all(&data_dir);
-        let _ = fs::create_dir_all(&state_dir);
-
-        let mut cmd = Command::new(bin);
-        cmd.args([
-            "--ephemeral",
-            "--socket",
-            socket_path.to_str().unwrap(),
-        ])
-        .env("GSETTINGS_BACKEND", "memory")
-        .env("NIRIDESK_TEST_ISOLATE", "1")
-        .env("XDG_CONFIG_HOME", &cfg_dir)
-        .env("XDG_DATA_HOME", &data_dir)
-        .env("XDG_STATE_HOME", &state_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-        if let Some(ref addr) = dbus_addr {
-            cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
-        }
-
-        let mut shell_child = cmd.spawn().expect("spawn niridesk-shell binary");
-
-        // Wait up to 4s for `niridesk-shell` GTK4 + Tokio IPC listener to accept Ping
-        let deadline = Instant::now() + Duration::from_secs(4);
-        let mut ready = false;
-        while Instant::now() < deadline {
-            if let Ok(Some(status)) = shell_child.try_wait() {
-                let mut err_buf = String::new();
-                if let Some(mut stderr) = shell_child.stderr.take() {
-                    use std::io::Read;
-                    let _ = stderr.read_to_string(&mut err_buf);
-                }
-                panic!(
-                    "niridesk-shell exited prematurely before socket ready: {status}\nstderr:\n{err_buf}"
-                );
-            }
-            if socket_path.exists()
-                && matches!(
-                    IpcClient::send_oneshot(&socket_path, DaemonRequest::Ping).await,
-                    Ok(DaemonResponse::Pong { .. })
-                )
-            {
-                ready = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(ready, "niridesk-shell failed to respond to Ping within 4s");
-
-        if dbus_addr.is_none()
-            && let Some(mut c) = dbus_child.take()
-        {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-
-        Some(Self {
-            temp_dir,
-            socket_path,
-            dbus_addr,
-            dbus_child,
-            shell_child: Some(shell_child),
-        })
-    }
-}
-
-impl Drop for IsolatedDaemonFixture {
-    fn drop(&mut self) {
-        if let Some(mut sh) = self.shell_child.take() {
-            let _ = sh.kill();
-            let _ = sh.wait();
-        }
-        if let Some(mut db) = self.dbus_child.take() {
-            let _ = db.kill();
-            let _ = db.wait();
-        }
-        let _ = fs::remove_dir_all(&self.temp_dir);
-    }
-}
-
 #[test]
 fn cli_self_test_and_version_succeed() {
-    let bin = env!("CARGO_BIN_EXE_niridesk-shell");
-
-    let ver = Command::new(bin).arg("--version").output().unwrap();
+    let ver = daemon_fixture::cli("--version");
     assert!(ver.status.success());
     let stdout = String::from_utf8_lossy(&ver.stdout);
     assert!(stdout.contains("org.niridesk.Shell"));
 
-    let st = Command::new(bin).arg("--self-test").output().unwrap();
+    let st = daemon_fixture::cli("--self-test");
     assert!(
         st.status.success(),
         "self-test stderr: {}",
@@ -298,7 +154,8 @@ async fn live_ephemeral_daemon_handles_all_rpc_dbus_monkey_and_graceful_sigterm(
     assert!(tree.mapped_surfaces.contains(&"niridesk-rail".to_string()));
 
     // 3. Exercise D-Bus `org.freedesktop.Notifications` on isolated private bus
-    if let Some(ref addr) = fixture.dbus_addr {
+    {
+        let addr = &fixture.dbus_addr;
         // Wait briefly for zbus name registration on private session bus
         tokio::time::sleep(Duration::from_millis(80)).await;
         let conn = zbus::connection::Builder::address(addr.as_str())
@@ -658,7 +515,7 @@ async fn live_ephemeral_daemon_handles_all_rpc_dbus_monkey_and_graceful_sigterm(
         .await
         .unwrap();
 
-    // 4. Exercise MonkeyProbe ClipboardInject (corrupt PNG + secret + valid UTF-8), OSD non-focus-steal, and all 12 theme hot-swaps
+    // 4. Exercise MonkeyProbe ClipboardInject (corrupt PNG + secret + valid UTF-8), OSD non-focus-steal, and every theme hot-swap
     for (mime, bytes) in [
         ("image/png", b"\x89PNG\r\n\x1a\ncorrupt".to_vec()),
         ("x-kde-passwordManagerHint", b"secret".to_vec()),
@@ -749,20 +606,5 @@ async fn live_ephemeral_daemon_handles_all_rpc_dbus_monkey_and_graceful_sigterm(
     drop(ev_stream);
 
     // 5. Verify graceful `SIGTERM` exits with status `0` and cleans up socket!
-    let mut shell_proc = fixture.shell_child.take().unwrap();
-    // SAFETY: `shell_proc.id()` is the live PID of the child spawned by this test.
-    unsafe {
-        libc::kill(shell_proc.id() as i32, libc::SIGTERM);
-    }
-    let status = tokio::task::spawn_blocking(move || shell_proc.wait().unwrap())
-        .await
-        .unwrap();
-    assert!(
-        status.success(),
-        "expected exit code 0 on SIGTERM, got {status}"
-    );
-    assert!(
-        !fixture.socket_path.exists(),
-        "socket path should be unlinked on clean shutdown"
-    );
+    fixture.terminate().await;
 }

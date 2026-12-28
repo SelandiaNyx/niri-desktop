@@ -27,7 +27,7 @@ impl HeadlessDaemonHarness {
     /// Start a headless wallpaper daemon on `socket_path` with a virtual 4K @ 1.25x output `"SELFTEST-OUT-1"`.
     pub async fn start(socket_path: PathBuf) -> Result<Self, IpcError> {
         let listener = bind_private_socket(&socket_path).await?;
-        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<IncomingIpcCommand>();
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<IncomingIpcCommand>(32);
         let (event_tx, _event_rx) = broadcast::channel::<WallpaperEvent>(64);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -68,6 +68,7 @@ impl HeadlessDaemonHarness {
             };
 
             while let Some(cmd) = cmd_rx.recv().await {
+                if cmd.reply_tx.is_closed() { continue; }
                 let mut should_stop = false;
                 let resp = match cmd.request {
                     IpcRequest::Ping => IpcResponse::Pong {

@@ -9,103 +9,16 @@ use serde::{Deserialize, Serialize};
 
 use super::DEFAULT_BG_HEX;
 
-/// Target `zwlr_layer_shell_v1` layer for wallpaper surfaces.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WallpaperLayer {
-    /// Compositor background layer (`Niri` `place-within-backdrop` / behind overview).
-    #[default]
-    Background,
-    /// Bottom shell layer (just above background, below tiled windows).
-    Bottom,
-}
+pub use niridesk_ipc::wallpaper::{WallpaperFitMode, WallpaperLayer};
 
-impl WallpaperLayer {
-    /// Parse a layer name, matching `WallpaperEnginePrefs::sanitized_layer()` semantics.
-    /// Defaults to `Background` for `"background"` and `Bottom` for `"bottom"`;
-    /// returns `None` for unrecognized values.
-    pub fn parse_strict(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "background" | "bg" => Some(Self::Background),
-            "bottom" => Some(Self::Bottom),
-            _ => None,
-        }
-    }
-
-    /// Sanitize an arbitrary string to a valid layer (defaults to `Background`).
-    pub fn parse_lossy(raw: &str) -> Self {
-        Self::parse_strict(raw).unwrap_or(Self::Background)
-    }
-
-    /// Canonical wire/CLI string (`"background"` or `"bottom"`).
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Background => "background",
-            Self::Bottom => "bottom",
-        }
-    }
-
-    /// Convert to `zwlr_layer_shell_v1::Layer`.
-    pub const fn to_wlr_layer(
-        self,
-    ) -> niridesk_wayland::wlr::zwlr_layer_shell_v1::zwlr_layer_shell_v1::Layer {
-        use niridesk_wayland::wlr::zwlr_layer_shell_v1::zwlr_layer_shell_v1::Layer;
-        match self {
-            Self::Background => Layer::Background,
-            Self::Bottom => Layer::Bottom,
-        }
-    }
-}
-
-/// Supported wallpaper display/aspect-ratio adaptation modes across resolutions.
-///
-/// Variant names and parsing aliases match `niridesk_sys::wallpaper_engine::WallpaperFitMode`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WallpaperFitMode {
-    /// Automatically choose `Cover` when aspect ratios are close (`<= 1.25x` mismatch)
-    /// and `Contain` when wildly different (e.g. portrait/square on 16:9).
-    #[default]
-    Auto,
-    /// Proportional fill covering the entire display edge-to-edge (may crop excess margins).
-    Cover,
-    /// Proportional fit showing 100% of the wallpaper with no cropping.
-    Contain,
-    /// Non-proportional stretch filling the exact display bounds.
-    Stretch,
-    /// Native 1:1 centered size (scaled down proportionally if larger than the display).
-    Center,
-}
-
-impl WallpaperFitMode {
-    pub const ALL: [Self; 5] = [
-        Self::Auto,
-        Self::Cover,
-        Self::Contain,
-        Self::Stretch,
-        Self::Center,
-    ];
-
-    /// Parse a fit mode string (matching `niridesk-sys` aliases).
-    pub fn parse(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "auto" | "smart" | "adaptive" | "" => Self::Auto,
-            "cover" | "fill" | "crop" => Self::Cover,
-            "contain" | "fit" | "letterbox" | "inside" => Self::Contain,
-            "stretch" | "fill-stretch" | "fill_stretch" | "distort" => Self::Stretch,
-            "center" | "original" | "original_center" | "none" | "unscaled" => Self::Center,
-            _ => Self::Auto,
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Cover => "cover",
-            Self::Contain => "contain",
-            Self::Stretch => "stretch",
-            Self::Center => "center",
-        }
+/// Translate the wire value here so protocol consumers never depend on Wayland.
+pub(crate) const fn to_wlr_layer(
+    layer: WallpaperLayer,
+) -> niridesk_wayland::wlr::zwlr_layer_shell_v1::zwlr_layer_shell_v1::Layer {
+    use niridesk_wayland::wlr::zwlr_layer_shell_v1::zwlr_layer_shell_v1::Layer;
+    match layer {
+        WallpaperLayer::Background => Layer::Background,
+        WallpaperLayer::Bottom => Layer::Bottom,
     }
 }
 

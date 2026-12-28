@@ -15,9 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use zbus::Variant;
 
-use super::packages_and_virt::{
-    build_terminal_install_command, build_terminal_uninstall_command, parse_pacman_desc_entry,
-};
+use super::packages_and_virt::parse_pacman_desc_entry;
+use crate::aur_onboarding::build_aur_package_command;
+use crate::app_store_and_netsec::{build_polkit_install_packages_args,build_polkit_uninstall_packages_args};
 use super::storage_drives::{
     UdisksManagedObjects, collect_udisks2_removable, udisks2_mount_removable,
     udisks2_unmount_removable, unescape_proc_mounts_field,
@@ -135,8 +135,8 @@ fn insert_fs_block(
 
 #[test]
 fn terminal_pacman_cmd_desc_parser_and_safe_cache_cleaner_enforce_guards() {
-    // Pacman terminal install/uninstall commands use `-S --needed --` and `-Rn --` (never `-Sy` / `-Rns`).
-    let cmd = build_terminal_install_command(&[" yazi ", "tesseract", "yazi"], false).unwrap();
+    // Native package changes always include an explicit end-of-options boundary.
+    let cmd = build_polkit_install_packages_args(&["yazi".into(), "tesseract".into(), "yazi".into()]).unwrap();
     let sep = cmd.iter().position(|a| a == "--").unwrap();
     assert!(cmd[..sep].contains(&"pacman".to_string()));
     assert!(cmd[..sep].contains(&"-S".to_string()));
@@ -144,17 +144,17 @@ fn terminal_pacman_cmd_desc_parser_and_safe_cache_cleaner_enforce_guards() {
     assert!(!cmd.iter().any(|a| a.contains("-Sy")));
     assert_eq!(&cmd[sep + 1..], &["yazi".to_string(), "tesseract".to_string()]);
 
-    let rm_cmd = build_terminal_uninstall_command(&["yazi", " yazi "]).unwrap();
+    let rm_cmd = build_polkit_uninstall_packages_args(&["yazi".into(), "yazi".into()]).unwrap();
     let rm_sep = rm_cmd.iter().position(|a| a == "--").unwrap();
-    assert!(rm_cmd[..rm_sep].contains(&"-Rn".to_string()));
+    assert!(rm_cmd[..rm_sep].contains(&"-R".to_string()));
     assert!(!rm_cmd.iter().any(|a| a.contains("-Rns")));
     assert_eq!(&rm_cmd[rm_sep + 1..], &["yazi".to_string()]);
 
     // AUR mode either selects paru/yay with `-S --needed --` or fails cleanly when absent.
-    match build_terminal_install_command(&["yazi"], true) {
+    match build_aur_package_command(&["yazi"]) {
         Ok(aur_cmd) => {
             assert!(aur_cmd.iter().any(|a| a == "paru" || a == "yay"));
-            assert!(aur_cmd.contains(&"--needed".to_string()));
+            assert!(aur_cmd.ends_with(&["--aur","--needed","--","yazi"].map(String::from)));
             assert!(!aur_cmd.iter().any(|a| a.contains("-Sy")));
         }
         Err(SystemOpsError::CommandFailed(_)) => {}
@@ -187,14 +187,14 @@ fn terminal_pacman_commands_reject_injection_bidi_controls_unicode_ws_and_bounds
     ] {
         assert!(
             matches!(
-                build_terminal_install_command(bad, false),
+                build_aur_package_command(bad),
                 Err(SystemOpsError::Validation(_))
             ),
             "install must reject {bad:?}"
         );
         assert!(
             matches!(
-                build_terminal_uninstall_command(bad),
+                build_polkit_uninstall_packages_args(&bad.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
                 Err(SystemOpsError::Validation(_))
             ),
             "uninstall must reject {bad:?}"
@@ -202,7 +202,7 @@ fn terminal_pacman_commands_reject_injection_bidi_controls_unicode_ws_and_bounds
     }
     let too_many: Vec<&str> = vec!["yazi"; 257];
     assert!(matches!(
-        build_terminal_install_command(&too_many, false),
+        build_aur_package_command(&too_many),
         Err(SystemOpsError::Validation(_))
     ));
 }

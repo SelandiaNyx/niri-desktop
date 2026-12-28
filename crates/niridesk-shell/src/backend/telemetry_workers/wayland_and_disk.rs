@@ -36,25 +36,19 @@ use super::super::launchers::SessionLockerHandle;
 pub(super) fn start_clipboard_daemon(
     allow_compositor_connect: bool,
     ui_tx: mpsc::UnboundedSender<UiEvent>,
-    bg_tasks: &mut Vec<JoinHandle<()>>,
 ) -> Option<ClipboardDaemonHandle> {
     if !allow_compositor_connect || env::var_os("WAYLAND_DISPLAY").is_none() {
         return None;
     }
-    match ClipboardDaemonHandle::spawn() {
-        Ok((handle, mut clip_rx)) => {
-            bg_tasks.push(tokio::spawn(async move {
-                while let Some(ev) = clip_rx.recv().await {
-                    if let ClipboardEvent::SelectionCaptured {
-                        mime_type, bytes, ..
-                    } = ev
-                    {
-                        let _ = ui_tx.send(UiEvent::WaylandClipboardCaptured { mime_type, bytes });
-                    }
-                }
-            }));
-            Some(handle)
-        }
+    // Forward the owned payload once. A second unbounded channel and a dedicated
+    // forwarding task previously kept large images queued twice under pressure.
+    match ClipboardDaemonHandle::spawn(move |event| match event {
+        ClipboardEvent::SelectionCaptured { mime_type, bytes, .. } => ui_tx
+            .send(UiEvent::WaylandClipboardCaptured { mime_type, bytes })
+            .is_ok(),
+        _ => !ui_tx.is_closed(),
+    }) {
+        Ok(handle) => Some(handle),
         Err(err) => {
             tracing::debug!(?err, "Wayland clipboard daemon unavailable");
             None
@@ -83,8 +77,11 @@ pub(super) fn start_idle_watcher(
             .then(|| Duration::from_secs(u64::from(user_state.power.suspend_minutes) * 60)),
         lock_ignores_inhibitors: false,
     };
-    match IdleWatcherHandle::spawn(schedule) {
-        Ok((handle, mut idle_rx)) => {
+    // Only the consumer needs async D-Bus and Niri I/O. Keep the Wayland
+    // polling thread independent from the shell's choice of runtime.
+    let (idle_tx, mut idle_rx) = mpsc::unbounded_channel();
+    match IdleWatcherHandle::spawn(schedule, move |ev| idle_tx.send(ev).is_ok()) {
+        Ok(handle) => {
             bg_tasks.push(tokio::spawn(async move {
                 while let Some(ev) = idle_rx.recv().await {
                     if matches!(ev, IdleEvent::Resumed(IdleStage::DpmsOff)) {

@@ -8,7 +8,7 @@ use niridesk_design::{tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
     AutostartEntry, CpuTopologyInfo, CuratedAppCategory, DesktopAppEntry, PackageOpOutcome,
-    ProcessEntry, build_terminal_install_command, build_terminal_uninstall_command,
+    ProcessEntry, build_aur_package_command, build_polkit_uninstall_packages_args,
     curated_app_store_catalog,
 };
 
@@ -30,8 +30,8 @@ use crate::domains::{DesktopAppIndex, score_search_match};
         assert_eq!(format_aur_badge_text(None, UiLocale::ZhCn), "官方仓库 pacman");
         assert_eq!(format_aur_badge_text(None, UiLocale::EnUs), "Official pacman");
 
-        assert!(build_terminal_install_command(&[], false).is_err());
-        assert!(build_terminal_uninstall_command(&[]).is_err());
+        assert!(build_aur_package_command(&[]).is_err());
+        assert!(build_polkit_uninstall_packages_args(&[]).is_err());
     }
 
     #[test]
@@ -182,19 +182,21 @@ use crate::domains::{DesktopAppIndex, score_search_match};
             exec: "foo".into(),
             enabled: true,
             is_system_provided: true,
+            restriction: None,
+            can_undo: false,
             user_override_path: None,
             source_path: PathBuf::from("/etc/xdg/autostart/foo.desktop"),
         };
 
         for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
             for is_apps in [true, false] {
-                let s = format_browser_summary(42, 42, 120, is_apps, loc);
+                let s = format_browser_summary(0..42, 42, 120, is_apps, loc);
                 assert!(
                     validate_single_language_copy(loc, &s).is_ok(),
                     "invalid browser summary ({loc:?}): {s}"
                 );
             }
-            let auto_sum = format_autostart_summary(5, 5, 3, 7, loc);
+            let auto_sum = format_autostart_summary(0..5, 5, 3, 7, loc);
             assert!(
                 validate_single_language_copy(loc, &auto_sum).is_ok(),
                 "invalid autostart summary ({loc:?}): {auto_sum}"

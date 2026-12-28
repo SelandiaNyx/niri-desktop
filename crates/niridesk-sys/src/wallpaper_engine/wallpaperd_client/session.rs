@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use niridesk_wallpaperd::{
+use niridesk_ipc::wallpaper::{
     SetFitModeRequest as WallpaperdSetFitModeRequest, WallpaperEvent as WallpaperdEvent,
     WallpaperdClient, default_socket_path as default_wallpaperd_socket_path,
 };

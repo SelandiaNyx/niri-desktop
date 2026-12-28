@@ -7,22 +7,26 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{
-    probe_arch_packages, probe_curated_app_store, scan_autostart_entries_for_locale,
-    scan_desktop_apps,
-};
 
 use super::super::shared::{
-    AppControlShared, BrowserRenderState, DomainSyncHooks,
-    PkgBrowserTab, PkgSortMode, connect_debounced_search, format_hero_pkg_badge,
+    AppControlShared, DomainSyncHooks,
+    PkgBrowserTab, PkgSortMode, connect_debounced_search,
 };
 use super::autostart_and_pacman::{populate_arch_packages_tab, populate_autostart_tab};
+use super::super::pagination::BrowserPager;
 use super::desktop_apps_tab::populate_desktop_apps_tab;
 use crate::domains::{
-    DesktopAppIndex, DomainCoordinator, build_section_card, clear_box_children,
+    DomainCoordinator, build_section_card, clear_box_children,
     make_pill_button, set_pill_active,
 };
 use crate::runtime::StudioRuntime;
+
+pub(super) struct BrowserRenderState<'a> {
+    pub(super) tab: PkgBrowserTab,
+    pub(super) sort: PkgSortMode,
+    pub(super) query: &'a str,
+    pub(super) pager: &'a BrowserPager,
+}
 
 pub(in crate::domains::packages_security) fn build_installed_browser_card(
     runtime: &StudioRuntime,
@@ -57,7 +61,6 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
 
     let browser_tab = Rc::new(Cell::new(PkgBrowserTab::DesktopApps));
     let browser_sort = Rc::new(Cell::new(PkgSortMode::Name));
-    let browser_show_all = Rc::new(Cell::new(false));
 
     let browser_search = gtk4::SearchEntry::builder()
         .placeholder_text(tr(
@@ -90,19 +93,18 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
     browser_summary_lbl.add_css_class("nd-tabular");
     browser_summary_lbl.set_halign(gtk4::Align::Start);
     browser_summary_lbl.set_hexpand(true);
+    browser_summary_lbl.set_xalign(0.0);
+    browser_summary_lbl.set_wrap(true);
+    browser_summary_lbl.set_max_width_chars(34);
 
     let btn_sort_name = make_pill_button(tr(loc, "按名称", "By Name"), true);
     let btn_sort_size = make_pill_button(tr(loc, "按体积", "By Size"), false);
     btn_sort_name.set_visible(false);
     btn_sort_size.set_visible(false);
 
-    let btn_browser_expand = make_pill_button(tr(loc, "展开全部", "Show All"), false);
-    btn_browser_expand.set_visible(false);
-
     browser_meta_bar.append(&browser_summary_lbl);
     browser_meta_bar.append(&btn_sort_name);
     browser_meta_bar.append(&btn_sort_size);
-    browser_meta_bar.append(&btn_browser_expand);
     browser_body.append(&browser_meta_bar);
 
     let browser_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
@@ -116,6 +118,7 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
         .child(&browser_list_box)
         .build();
     browser_body.append(&browser_scroller);
+    let pager = BrowserPager::new(&browser_meta_bar, &browser_scroller, loc);
 
     let render_browser: Rc<dyn Fn()> = {
         let rt = runtime.clone();
@@ -124,12 +127,11 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
         let hooks_c = hooks.clone();
         let tab_c = Rc::clone(&browser_tab);
         let sort_c = Rc::clone(&browser_sort);
-        let show_all_c = Rc::clone(&browser_show_all);
+        let pager_c = pager.clone();
         let search_w = browser_search.downgrade();
         let list_w = browser_list_box.downgrade();
         let badge_w = browser_count_badge.downgrade();
         let sum_w = browser_summary_lbl.downgrade();
-        let expand_w = btn_browser_expand.downgrade();
         let sort_n_w = btn_sort_name.downgrade();
         let sort_s_w = btn_sort_size.downgrade();
 
@@ -139,7 +141,6 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
                 Some(list_w),
                 Some(badge_w),
                 Some(sum_w),
-                Some(expand_w),
                 Some(sort_n_w),
                 Some(sort_s_w),
             ) = (
@@ -147,7 +148,6 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
                 list_w.upgrade(),
                 badge_w.upgrade(),
                 sum_w.upgrade(),
-                expand_w.upgrade(),
                 sort_n_w.upgrade(),
                 sort_s_w.upgrade(),
             )
@@ -165,13 +165,12 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
                 tab: active_tab,
                 sort: sort_c.get(),
                 query: &q,
-                show_all: show_all_c.get(),
+                pager: &pager_c,
             };
             populate_software_browser(
                 &list_w,
                 &badge_w,
                 &sum_w,
-                &expand_w,
                 &shared_c,
                 &hooks_c,
                 &state,
@@ -182,7 +181,8 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
         })
     };
 
-    *hooks.refresh_browser_ui.borrow_mut() = Some(Rc::clone(&render_browser));
+    shared.autostart.set_refresh(Rc::downgrade(&render_browser));
+    DomainSyncHooks::bind_renderer(&hooks.refresh_browser_ui, &render_browser);
     {
         let hook_slot = Rc::clone(&hooks.refresh_browser_ui);
         browser_card.connect_destroy(move |_| {
@@ -193,9 +193,9 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
 
     {
         let render_fn = Rc::clone(&render_browser);
-        let show_all_c = Rc::clone(&browser_show_all);
+        let pager_c = pager.clone();
         connect_debounced_search(&browser_search, 150, move || {
-            show_all_c.set(false);
+            pager_c.jump(0);
             render_fn();
         });
     }
@@ -217,12 +217,12 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
     for (target_tab, btn) in &tab_buttons {
         let t_tab = *target_tab;
         let tab_c = Rc::clone(&browser_tab);
-        let show_all_c = Rc::clone(&browser_show_all);
+        let pager_c = pager.clone();
         let all_btns = Rc::clone(&tab_buttons_weak);
         let render_fn = Rc::clone(&render_browser);
         btn.connect_clicked(move |_| {
             tab_c.set(t_tab);
-            show_all_c.set(false);
+            pager_c.jump(0);
             for (tb, bw) in all_btns.iter() {
                 if let Some(b) = bw.upgrade() {
                     set_pill_active(&b, *tb == t_tab);
@@ -234,10 +234,12 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
 
     {
         let sort_c = Rc::clone(&browser_sort);
+        let pager_c = pager.clone();
         let b_name_w = btn_sort_name.downgrade();
         let b_size_w = btn_sort_size.downgrade();
         let render_fn = Rc::clone(&render_browser);
         btn_sort_name.connect_clicked(move |_| {
+            pager_c.jump(0);
             sort_c.set(PkgSortMode::Name);
             if let Some(b_name) = b_name_w.upgrade() {
                 set_pill_active(&b_name, true);
@@ -250,10 +252,12 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
     }
     {
         let sort_c = Rc::clone(&browser_sort);
+        let pager_c = pager.clone();
         let b_name_w = btn_sort_name.downgrade();
         let b_size_w = btn_sort_size.downgrade();
         let render_fn = Rc::clone(&render_browser);
         btn_sort_size.connect_clicked(move |_| {
+            pager_c.jump(0);
             sort_c.set(PkgSortMode::Size);
             if let Some(b_name) = b_name_w.upgrade() {
                 set_pill_active(&b_name, false);
@@ -264,89 +268,21 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
             render_fn();
         });
     }
-    {
-        let show_all_c = Rc::clone(&browser_show_all);
-        let render_fn = Rc::clone(&render_browser);
-        btn_browser_expand.connect_clicked(move |_| {
-            show_all_c.set(true);
-            render_fn();
-        });
-    }
+    pager.connect(&render_browser);
 
-    // Wire Refresh button (rescans `.desktop` apps, XDG autostart entries, curated store, and pacman DB!)
-    {
-        let rt = runtime.clone();
-        let shared_ref = shared.clone();
-        let hooks_ref = hooks.clone();
-        let render_fn = Rc::clone(&render_browser);
-        let coord_c = coord.clone();
-        let locale_code = loc.as_code().to_string();
-
-        browser_refresh_btn.connect_clicked(move |btn| {
-            btn.set_sensitive(false);
-            let btn_done = btn.clone();
-            let shared_done = shared_ref.clone();
-            let hooks_done = hooks_ref.clone();
-            let render_done = Rc::clone(&render_fn);
-            let coord_done = coord_c.clone();
-            let loc_code = locale_code.clone();
-
-            coord_c.spawn_scoped(
-                &rt,
-                async move {
-                    let (apps_res, auto_res, curated_res, pkg_rep) = tokio::join!(
-                        tokio::task::spawn_blocking(scan_desktop_apps),
-                        tokio::task::spawn_blocking(move || {
-                            scan_autostart_entries_for_locale(&loc_code)
-                        }),
-                        tokio::task::spawn_blocking(probe_curated_app_store),
-                        probe_arch_packages(false),
-                    );
-                    (
-                        apps_res.unwrap_or_default(),
-                        auto_res.unwrap_or_default(),
-                        curated_res.unwrap_or_default(),
-                        pkg_rep,
-                    )
-                },
-                move |(apps, autostart, curated, rep)| {
-                    btn_done.set_sensitive(true);
-                    let new_idx = DesktopAppIndex::from_apps(&apps);
-                    *shared_done.desktop_apps.borrow_mut() = apps;
-                    *shared_done.app_index.borrow_mut() = new_idx;
-                    *shared_done.autostart_entries.borrow_mut() = autostart;
-                    *shared_done.curated_entries.borrow_mut() = curated;
-                    *shared_done.installed_pkgs.borrow_mut() = rep.installed_packages.clone();
-                    *shared_done.orphan_pkgs.borrow_mut() = rep.orphan_packages.clone();
-                    *shared_done.aur_helper.borrow_mut() = rep.aur_helper.clone();
-
-                    hooks_done
-                        .hero_badge
-                        .set_text(&format_hero_pkg_badge(rep.installed_count, loc));
-                    hooks_done.trigger_inventory(rep, false);
-                    hooks_done.trigger_store();
-                    hooks_done.trigger_repo();
-                    render_done();
-                    coord_done.toast(tr(
-                        loc,
-                        "已刷新桌面应用、开机自启与软件包列表。",
-                        "Refreshed desktop apps, autostart entries, and package inventory.",
-                    ));
-                },
-            );
-        });
-    }
+    super::super::catalog_sync::wire_refresh(
+        &browser_refresh_btn, runtime, coord, shared, hooks, loc,
+    );
 
     browser_card
 }
 
-// Single internal call site (`browser_card.rs`); dispatches 10 shared widget/runtime/hook handles to the active tab builder.
+// Single internal call site (`browser_card.rs`); dispatches shared widget/runtime/hook handles to the active tab builder.
 #[allow(clippy::too_many_arguments)]
 fn populate_software_browser(
     container: &gtk4::Box,
     count_badge: &gtk4::Label,
     summary_lbl: &gtk4::Label,
-    expand_btn: &gtk4::Button,
     shared: &AppControlShared,
     hooks: &DomainSyncHooks,
     state: &BrowserRenderState<'_>,
@@ -361,8 +297,8 @@ fn populate_software_browser(
             container,
             count_badge,
             summary_lbl,
-            expand_btn,
             shared,
+            hooks,
             state,
             rt,
             coord,
@@ -372,7 +308,6 @@ fn populate_software_browser(
             container,
             count_badge,
             summary_lbl,
-            expand_btn,
             shared,
             state,
             rt,
@@ -386,7 +321,6 @@ fn populate_software_browser(
             container,
             count_badge,
             summary_lbl,
-            expand_btn,
             shared,
             hooks,
             state,

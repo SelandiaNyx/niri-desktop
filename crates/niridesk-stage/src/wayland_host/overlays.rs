@@ -12,7 +12,7 @@
 use std::time::{Duration, Instant};
 
 use niridesk_design::ResolvedTheme;
-use niridesk_ipc::stage::{StageOsdState, StageTooltipState};
+use niridesk_protocol::stage::{StageOsdState, StageTooltipState};
 use niridesk_wayland::idle_and_effects::SurfaceBlurEffect;
 use niridesk_wayland::official::wp_fractional_scale_v1::wp_fractional_scale_v1::WpFractionalScaleV1;
 use niridesk_wayland::official::wp_viewporter::wp_viewport::WpViewport;

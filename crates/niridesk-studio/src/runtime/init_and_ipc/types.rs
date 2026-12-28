@@ -80,11 +80,56 @@ pub struct StudioInitialData {
     pub available_timezones: Vec<String>,
 }
 
-/// Shared runtime services passed cleanly across all 10 Studio domains.
+/// Only GTK owns the shared editable theme. Cloning a runtime for a row used
+/// to duplicate paths and controller handles. All domains now share one service
+/// set. The Rc deliberately prevents a UI runtime crossing threads.
 #[derive(Clone)]
 pub struct StudioRuntime {
-    pub tokio_rt: Arc<tokio::runtime::Runtime>,
     pub read_only_mode: bool,
+    pub theme_state: Rc<RefCell<ActiveThemeConfig>>,
+    pub(super) services: Arc<StudioServices>,
+}
+
+impl std::ops::Deref for StudioRuntime {
+    type Target = StudioServices;
+
+    fn deref(&self) -> &Self::Target {
+        &self.services
+    }
+}
+
+/// Transfer object for startup. The compiler enforces Send at the GIO boundary.
+/// It can be fully hydrated for exports before GTK attaches any state.
+pub(crate) struct PreparedStudio {
+    pub(super) read_only_mode: bool,
+    pub(super) services: StudioServices,
+    pub(super) theme: ActiveThemeConfig,
+    pub(super) initial: StudioInitialData,
+}
+
+impl PreparedStudio {
+    pub(crate) fn attach(self) -> (StudioRuntime, StudioInitialData) {
+        let runtime = StudioRuntime {
+            read_only_mode: self.read_only_mode,
+            theme_state: Rc::new(RefCell::new(self.theme)),
+            services: Arc::new(self.services),
+        };
+        (runtime, self.initial)
+    }
+}
+
+impl std::ops::Deref for StudioServices {
+    type Target = super::workers::StudioWorkers;
+
+    fn deref(&self) -> &Self::Target {
+        &self.workers
+    }
+}
+
+/// Window-specific backend handles delegate shared work to the session.
+#[derive(Clone)]
+pub struct StudioServices {
+    pub(crate) workers: Arc<super::workers::StudioWorkers>,
     pub socket_path: PathBuf,
     pub audio: AudioController,
     pub brightness: BrightnessController,
@@ -96,11 +141,7 @@ pub struct StudioRuntime {
     pub screen_recorder: Arc<tokio::sync::Mutex<ScreenRecorderController>>,
     pub wallpaper_ctrl: Arc<tokio::sync::Mutex<WallpaperBackendController>>,
     pub perf_orchestrator: Arc<tokio::sync::Mutex<PerfOrchestrator>>,
-    pub theme_state: Rc<RefCell<ActiveThemeConfig>>,
     pub niri_root_config: PathBuf,
-    pub theme_write_lock: Arc<tokio::sync::Mutex<()>>,
-    pub perf_write_lock: Arc<tokio::sync::Mutex<()>>,
-    pub notif_write_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Debug, Clone)]

@@ -145,6 +145,8 @@ pub fn build_display_input_domain(
     let outer_scroller = frame.outer_scroller;
     let pane = frame.pane;
     let hero_badge = frame.status_badge;
+    // Connector names belong to the compositor and may use any script.
+    hero_badge.add_css_class("nd-user-content");
 
     // Sub-tab 1 ("monitors"): "display-canvas"
     let canvas_card =

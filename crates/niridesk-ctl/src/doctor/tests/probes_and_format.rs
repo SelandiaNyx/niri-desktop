@@ -142,7 +142,7 @@ async fn probe_stage_ipc_reads_pong_omits_wallpaper_path_and_flags_mismatches() 
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
 
-    let dir = temp_dir("stage-probe");
+    let dir = niridesk_fs::sockets::SocketWorkspace::new().unwrap();
     let sock = dir.join("stage.sock");
     let listener = UnixListener::bind(&sock).unwrap();
 
@@ -213,7 +213,6 @@ async fn probe_stage_ipc_reads_pong_omits_wallpaper_path_and_flags_mismatches() 
         "swap_interval_nonzero"
     );
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

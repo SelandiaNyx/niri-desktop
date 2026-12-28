@@ -33,39 +33,8 @@ jobs:
       - name: Build release workspace & audit dynamic ELF linkage
         run: |
           cargo build --workspace --release --locked
-          for bin in niridesk-shell niridesk-studio niridesk-ctl niridesk-lock niridesk-wallpaperd niridesk-stage niridesk-greeter niridesk-capture niridesk-rgb; do
-            path="./target/release/$bin"
-            echo "=== Auditing $bin ==="
-            if ldd "$path" | grep -i "not found"; then
-              echo "FAIL: unresolved shared library in $bin" >&2
-              exit 1
-            fi
-            if readelf -d "$path" | grep -qi libddcutil; then
-              echo "FAIL: unexpected libddcutil NEEDED entry in $bin" >&2
-              exit 1
-            fi
-          done
-          if ldd ./target/release/niridesk-stage | grep -Ei 'libgtk-4|libgdk-4|libadwaita|libmpv|libglycin|libgdk_pixbuf|libcairo|libpango'; then
-            echo "FAIL: niridesk-stage links forbidden UI/media library" >&2
-            exit 1
-          fi
-          for ui_free in niridesk-lock niridesk-greeter; do
-            if ldd "./target/release/$ui_free" | grep -Ei 'libgtk-4|libgdk-4|libadwaita'; then
-              echo "FAIL: $ui_free links forbidden GTK/Adwaita library" >&2
-              exit 1
-            fi
-          done
-
-      - name: Verify minimum GTK 4.12 / Libadwaita 1.5 ABI symbols
-        run: |
-          if nm -D ./target/release/niridesk-shell | grep -E "gdk_wayland_surface_force_next_commit|gdk_frame_timings_get_result"; then
-            echo "FAIL: static GTK >=4.18/4.24 symbol leaked into niridesk-shell" >&2
-            exit 1
-          fi
-          if nm -D ./target/release/niridesk-studio | grep -E "adw_toast_overlay_dismiss_all"; then
-            echo "FAIL: static Libadwaita >=1.7 symbol leaked into niridesk-studio" >&2
-            exit 1
-          fi
+          ./tools/check-dependencies.sh
+          ./tools/check-linkage.sh ./target/release
 
       - name: Run headless component self-tests on latest Arch rolling
         run: |

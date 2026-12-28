@@ -11,7 +11,7 @@
 //! - Does NOT create Wayland surfaces, arm timers, or call EGL/GLES directly.
 
 use niridesk_design::ResolvedTheme;
-use niridesk_ipc::stage::{StageOsdState, StageOsdTone, StageTooltipState};
+use niridesk_protocol::stage::{StageOsdState, StageOsdTone, StageTooltipState};
 
 use crate::cli::StageEdge;
 use crate::layout::{IntRect, StagePillSpec, StageSurfaceGeometry};

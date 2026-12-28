@@ -1,8 +1,6 @@
 //! End-to-end `--self-test` verification for `niridesk-greeter`.
 
-use std::fs;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use niridesk_sys::fs_safe::sockets::SocketWorkspace;
 
 use niridesk_greeter::{
     AuthFlowOutcome, BatteryStatus, ClockSnapshot, ErrorType, GreeterAuthVisualState,
@@ -59,27 +57,8 @@ pub(super) fn run_self_test(opts: &CliOptions) -> Result<(), String> {
     let active_session = &sessions[session_idx];
 
     // 4. Real Unix socket mock `greetd` end-to-end authentication & retry test in a private 0o700 dir.
-    struct TempDirGuard(PathBuf);
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let private_base = niridesk_sys::fs_safe::private_runtime_or_temp_dir("greeter-selftest")
+    let stage_dir = SocketWorkspace::new()
         .map_err(|e| format!("failed to prepare private self-test dir: {e}"))?;
-    let stage_dir = private_base.join(format!("run-{}-{nanos}", std::process::id()));
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&stage_dir)
-            .map_err(|e| format!("failed to create private self-test dir: {e}"))?;
-    }
-    let _stage_guard = TempDirGuard(stage_dir.clone());
     let mock_sock = stage_dir.join("greetd.sock");
     let server = MockGreetdServer::spawn(
         mock_sock,

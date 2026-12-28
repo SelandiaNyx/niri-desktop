@@ -11,6 +11,7 @@ use crate::system_ops::current_unix_ms;
 
 mod parsing_and_paths;
 mod toggles_and_security;
+mod transactions;
 
 const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',

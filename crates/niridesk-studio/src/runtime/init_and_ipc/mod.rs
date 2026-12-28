@@ -5,7 +5,8 @@
 //!   - `types`: [`StudioInitialData`], [`StudioRuntime`], and [`EcoSyncState`].
 //!   - `eco_targets`: `$PATH` executable probing, XDG target path resolution, and
 //!     9-app ecosystem sync status evaluation.
-//!   - `fast_init`: resilient Tokio runtime builder and non-blocking `<10ms`
+//!   - `workers`: application-scoped Tokio executor and write serialization.
+//!   - `fast_init`: worker-side baseline for
 //!     [`StudioRuntime::initialize_fast`].
 //!   - `bridge_ipc`: full hydration entry, `primary_niri_output` selector,
 //!     [`StudioRuntime::spawn_on_main`], and [`StudioRuntime::send_daemon_ipc`].
@@ -19,6 +20,9 @@ mod bridge_ipc;
 mod eco_targets;
 mod fast_init;
 mod types;
+mod workers;
+
+pub(crate) use workers::StudioWorkers;
 
 #[cfg(test)]
 mod tests;

@@ -2,11 +2,11 @@
 //!
 //! - **What this file owns**: `ContainerRowCtx`, `format_container_meta`, and `build_container_row`
 //!   (runtime badge, ellipsized name/metadata, state badge, Start/Stop/Restart controls, and lazy
-//!   logs popover trigger with destroy cleanup).
+//!   logs popover trigger with GTK-managed ownership).
 //! - **Explicitly does NOT touch**: Popover contents (`actions_and_logs.rs`), container list
 //!   refresh orchestration (`refresh.rs`), or Waydroid apps (`waydroid_section.rs`).
 //! - **Safety & cycle discipline**: Uses `WeakRefreshContainersSlot`, `WeakRenderContainersSlot`,
-//!   and `glib::WeakRef` for button wiring; clears the lazy popover on `MenuButton::destroy`.
+//!   and `glib::WeakRef` for button wiring. GTK disposes its own popover.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -204,12 +204,11 @@ fn build_logs_menu_button(
     let cont_owned = cont.clone();
     let rt_log = runtime.clone();
     let coord_log = coord.clone();
+    // GtkMenuButton disposes its own popup before emitting destroy. A late
+    // set_popover call would update accessibility on a freed toggle.
     logs_btn.set_create_popup_func(move |mb| {
         let pop = build_container_logs_popover(&cont_owned, &rt_log, &coord_log, loc);
         mb.set_popover(Some(&pop));
-    });
-    logs_btn.connect_destroy(|mb| {
-        mb.set_popover(gtk4::Popover::NONE);
     });
     logs_btn
 }

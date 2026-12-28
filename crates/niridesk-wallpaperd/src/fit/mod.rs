@@ -31,6 +31,7 @@ pub use geometry::{
     DrawRect, compute_draw_rect, physical_size_from_scale_120, resolve_effective_fit_mode,
 };
 pub use mpv_policy::{MpvScaleProperties, build_hwdec_fallback_chain, mpv_scale_properties};
+pub(crate) use types::to_wlr_layer;
 pub use types::{
     FitDisplayOptions, WallpaperFitMode, WallpaperLayer, parse_bg_hex_rgb, sanitize_bg_hex,
 };

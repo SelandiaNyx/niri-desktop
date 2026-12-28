@@ -19,7 +19,7 @@ use niridesk_ipc::StudioTab;
 use super::sanitize::sanitize_niri_version_input;
 use crate::domains::{safe_icon, set_pointer};
 use crate::runtime::{ActiveThemeConfig, StudioInitialData};
-use crate::style::{archetype_css_class, generate_studio_css};
+use crate::style::{apply_studio_style, archetype_css_class};
 use crate::window::nav_history::{
     LEFT_RAIL_WIDTH, compute_adaptive_window_size, domain_descriptor, format_back_button_tooltip,
     format_ipc_status_line, format_niri_version_badge, format_window_title, hdr_mode_icon_name,
@@ -60,7 +60,7 @@ pub(super) fn build_studio_chrome(
 
     // Install Studio GTK 4.12+ flattened CssProvider at APPLICATION priority
     let css_provider = gtk4::CssProvider::new();
-    css_provider.load_from_string(&generate_studio_css(&init_cfg.resolved));
+    apply_studio_style(&css_provider, &init_cfg.resolved);
     if let Some(display) = gdk4::Display::default() {
         gtk4::style_context_add_provider_for_display(
             &display,

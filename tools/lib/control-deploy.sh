@@ -113,7 +113,7 @@ print_sudo_cleanup() {
 
     printf '%s\n' "$(msg_tr '==> Obsolete Legacy Package Cleanup Guide (no sudo executed):' '==> 旧版组件清理指引（不会自动执行 sudo）：')"
     if (( ${#removable[@]} > 0 )); then
-        printf '  sudo pacman -Rn -- %s\n' "${removable[*]}"
+        printf '  sudo pacman -R -- %s\n' "${removable[*]}"
     else
         printf '  %s\n' "$(msg_tr 'No removable obsolete shell packages are currently installed.' '当前未安装需要清理的旧版桌面组件包。')"
     fi

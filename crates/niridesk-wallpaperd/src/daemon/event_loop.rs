@@ -1,15 +1,16 @@
 //! Blocking `libc::poll` Wayland + Tokio IPC bridge main loop for `niridesk-wallpaperd`.
 
 use std::ffi::c_void;
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd};
+use std::sync::Arc;
 use std::thread;
 
 use tokio::sync::{broadcast, mpsc, watch};
 use wayland_client::{Connection, EventQueue};
 
 use crate::ipc::{
-    IncomingIpcCommand, IpcError, IpcRequest, WallpaperEvent, bind_private_socket, run_ipc_server,
+    IncomingIpcCommand, IpcError, WallpaperEvent, bind_private_socket, run_ipc_server,
 };
 use crate::renderer::EglState;
 
@@ -24,9 +25,10 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
     let egl = unsafe { EglState::new_wayland(wl_display_ptr)? };
 
     let (wakeup_read, wakeup_write) = create_wakeup_pipe()?;
-    let wakeup_write_raw = wakeup_write.as_raw_fd();
+    let wakeup_write = Arc::new(std::fs::File::from(wakeup_write));
+    let ipc_wakeup = Arc::clone(&wakeup_write);
 
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<IncomingIpcCommand>();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<IncomingIpcCommand>(32);
     let (event_tx, _event_rx) = broadcast::channel::<WallpaperEvent>(128);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -66,7 +68,7 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
 
                 // Graceful SIGTERM / SIGINT bridge into daemon wakeup pipe.
                 let sig_shutdown = ipc_shutdown_tx.clone();
-                let sig_cmd_tx = cmd_tx.clone();
+                let signal_wakeup = Arc::clone(&ipc_wakeup);
                 tokio::spawn(async move {
                     let mut sigterm =
                         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -90,21 +92,10 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
                             }
                         } => {}
                     }
-                    let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
-                    let _ = sig_cmd_tx.send(IncomingIpcCommand {
-                        request: IpcRequest::Shutdown,
-                        reply_tx,
-                    });
-                    let byte = [1_u8];
-                    // SAFETY: Non-blocking wakeup write.
-                    unsafe {
-                        let _ = libc::write(
-                            wakeup_write_raw,
-                            byte.as_ptr().cast::<c_void>(),
-                            1,
-                        );
-                    }
+                    // Signal shutdown out of band so even a saturated command
+                    // queue can never discard SIGTERM. Publish before waking.
                     let _ = sig_shutdown.send(true);
+                    let _ = (&*signal_wakeup).write(&[1]);
                 });
 
                 run_ipc_server(
@@ -113,7 +104,7 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
                     cmd_tx,
                     ipc_event_tx,
                     shutdown_rx,
-                    Some(wakeup_write_raw),
+                    Some(ipc_wakeup),
                 )
                 .await;
             });
@@ -134,7 +125,7 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
     let display = conn.display();
     let _registry = display.get_registry(&qh, ());
 
-    let mut app = DaemonApp::new(config, egl, wakeup_write_raw, event_tx);
+    let mut app = DaemonApp::new(config, egl, wakeup_write.as_raw_fd(), event_tx);
 
     // Initial roundtrip discovers compositor, layer-shell, viewporter, fractional-scale, and outputs.
     if let Err(err) = event_queue.roundtrip(&mut app) {
@@ -170,16 +161,21 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
     let wake_fd = wakeup_read.as_raw_fd();
 
     let mut loop_err: Option<DaemonError> = None;
-    while !app.should_shutdown {
-        // 1. Drain any incoming NDJSON IPC commands immediately.
-        while let Ok(cmd) = cmd_rx.try_recv() {
+    while !app.should_shutdown && !*shutdown_tx.borrow() {
+        // 1. Limit each batch so sustained traffic cannot starve Wayland.
+        // An abandoned command that timed out in the queue must not apply.
+        for _ in 0..32 {
+            let Ok(cmd) = cmd_rx.try_recv() else { break };
+            if cmd.reply_tx.is_closed() {
+                continue;
+            }
             let resp = app.handle_ipc_command(cmd.request);
             let _ = cmd.reply_tx.send(resp);
-            if app.should_shutdown {
+            if app.should_shutdown || *shutdown_tx.borrow() {
                 break;
             }
         }
-        if app.should_shutdown {
+        if app.should_shutdown || *shutdown_tx.borrow() {
             break;
         }
 

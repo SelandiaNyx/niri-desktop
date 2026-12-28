@@ -28,6 +28,8 @@ pub(super) struct WeakInventoryWidgets {
     pub(super) sum_grid: glib::WeakRef<gtk4::Grid>,
     pub(super) upd_expander: glib::WeakRef<gtk4::Expander>,
     pub(super) tools_box: glib::WeakRef<gtk4::Box>,
+    pub(super) check_tool: glib::WeakRef<gtk4::Button>,
+    pub(super) fakeroot: glib::WeakRef<gtk4::Button>,
     pub(super) cmd_lbl: glib::WeakRef<gtk4::Label>,
     pub(super) clean_orphans_btn: glib::WeakRef<gtk4::Button>,
     pub(super) aur_badge: glib::WeakRef<gtk4::Label>,
@@ -138,4 +140,65 @@ pub(super) fn format_pending_updates_text(
         }
     }
     text
+}
+
+pub(super) fn update_metric(
+    status: niridesk_sys::RepositoryUpdateStatus,
+    count: usize,
+    loc: niridesk_ipc::UiLocale,
+) -> String {
+    use niridesk_design::tr;
+    use niridesk_sys::RepositoryUpdateStatus as Status;
+    match status {
+        Status::Checked => count.to_string(),
+        Status::Unchecked => tr(loc, "未检查", "Unchecked").into(),
+        Status::ToolMissing | Status::FakerootMissing => tr(loc, "缺少工具", "Unavailable").into(),
+        Status::Failed => tr(loc, "检查失败", "Check failed").into(),
+    }
+}
+
+pub(super) fn update_feedback(
+    status: niridesk_sys::RepositoryUpdateStatus,
+    count: usize,
+    loc: niridesk_ipc::UiLocale,
+) -> String {
+    use niridesk_design::tr;
+    use niridesk_ipc::UiLocale;
+    use niridesk_sys::RepositoryUpdateStatus as Status;
+    match status {
+        Status::Checked if count == 0 => tr(
+            loc,
+            "仓库中没有待更新的软件包。",
+            "No pending repository updates.",
+        )
+        .into(),
+        Status::Checked => match loc {
+            UiLocale::ZhCn => format!("有 {count} 个软件包可更新。"),
+            UiLocale::EnUs => format!("Pending package updates — {count}"),
+        },
+        Status::Unchecked => tr(
+            loc,
+            "检查更新会联网读取仓库信息，不会修改系统软件包。",
+            "Checking updates contacts repositories without changing system packages.",
+        )
+        .into(),
+        Status::ToolMissing => tr(
+            loc,
+            "缺少更新检查工具，可安装 pacman-contrib 后重试。",
+            "Install pacman-contrib to check for updates.",
+        )
+        .into(),
+        Status::FakerootMissing => tr(
+            loc,
+            "缺少检查所需的 fakeroot，可安装后重试。",
+            "Install fakeroot to check for updates.",
+        )
+        .into(),
+        Status::Failed => tr(
+            loc,
+            "未能确认可用更新，请检查网络与软件源后重试。",
+            "Could not verify updates. Check your connection and repositories, then retry.",
+        )
+        .into(),
+    }
 }

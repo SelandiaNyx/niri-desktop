@@ -21,8 +21,6 @@ mod core_checks;
 mod runtime_checks;
 
 use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
@@ -116,11 +114,11 @@ pub fn run_self_test() -> Result<StageSelfTestReport, String> {
     if ok {
         Ok(report)
     } else {
-        let failed: Vec<&str> = report
+        let failed: Vec<_> = report
             .checks
             .iter()
             .filter(|c| !c.passed)
-            .map(|c| c.name)
+            .map(|c| (c.name, c.detail.as_str()))
             .collect();
         Err(format!("self-test failed checks: {failed:?}"))
     }
@@ -163,55 +161,10 @@ fn scan_proc_maps_for_forbidden_libs() -> Result<Vec<String>, String> {
     Ok(found)
 }
 
-pub(super) struct SelfTestTempDir(PathBuf);
-
-impl SelfTestTempDir {
-    pub(super) fn new(prefix: &str) -> Result<Self, String> {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        // SAFETY: `geteuid` has no preconditions and always succeeds.
-        let euid = unsafe { libc::geteuid() };
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|dir| {
-                std::fs::symlink_metadata(dir)
-                    .map(|m| m.is_dir() && m.uid() == euid && (m.mode() & 0o077) == 0)
-                    .unwrap_or(false)
-            })
-            .unwrap_or_else(std::env::temp_dir);
-
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = base.join(format!(
-            "niridesk-stage-{prefix}-{}-{}-{seq}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .map_err(|e| format!("failed to create private temp dir '{}': {e}", dir.display()))?;
-        Ok(Self(dir))
-    }
-
-    pub(super) fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for SelfTestTempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use niridesk_fs::sockets::SocketWorkspace;
 
     #[test]
     fn headless_self_test_suite_passes_all_10_checks() {
@@ -225,12 +178,12 @@ mod tests {
     fn self_test_temp_dir_uses_private_0700_mode_and_cleans_up_on_drop() {
         use std::os::unix::fs::MetadataExt;
 
-        let guard = SelfTestTempDir::new("unit-mode").expect("create private temp dir");
+        let guard = SocketWorkspace::new().expect("create private temp dir");
         let path = guard.path().to_path_buf();
         let meta = std::fs::symlink_metadata(&path).expect("stat temp dir");
         assert!(meta.is_dir());
         assert_eq!(meta.mode() & 0o777, 0o700);
         drop(guard);
-        assert!(!path.exists(), "SelfTestTempDir must remove dir on drop");
+        assert!(!path.exists(), "SocketWorkspace must remove dir on drop");
     }
 }

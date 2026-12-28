@@ -101,7 +101,7 @@ fn install_background_timers(
 
 /// Launch the production `niridesk-shell` single-process GTK4 + Tokio spatial desktop daemon.
 pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
-    crate::daemon::gtk_log_guard::install_gtk_critical_capture();
+    crate::daemon::gtk_log_guard::install_gtk_diagnostic_capture();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(TOKIO_WORKER_THREADS)
         .thread_name("niridesk-tokio")

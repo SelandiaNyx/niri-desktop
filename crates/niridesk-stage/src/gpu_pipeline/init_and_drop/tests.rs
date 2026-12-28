@@ -11,7 +11,7 @@
 
 use niridesk_design::ThemeUniformBlock;
 use niridesk_design::color_field::{ColorFieldFrame, SAMPLE_HEIGHT, SAMPLE_WIDTH};
-use niridesk_ipc::stage::{DEFAULT_STAGE_BG_COLOR, StageDisplayPrefs, StageWallpaperFitMode};
+use niridesk_protocol::stage::{DEFAULT_STAGE_BG_COLOR, StageDisplayPrefs, StageWallpaperFitMode};
 
 use crate::shaders::{
     DUAL_KAWASE_DOWN_FS, DUAL_KAWASE_UP_FS, FULLSCREEN_QUAD_VS, RAIL_OPTICAL_STAGE_FS,

@@ -93,6 +93,22 @@ pub const fn archetype_labels(
     }
 }
 
+/// Native dialogs and menus are drawn outside the window's styled subtree.
+/// Follow the same resolved light/dark mode as Studio, even when a portal is
+/// missing or reports a different desktop preference. This is process-local.
+pub(crate) fn apply_studio_style(provider: &gtk4::CssProvider, theme: &ResolvedTheme) {
+    let manager = libadwaita::StyleManager::default();
+    let scheme = if theme.mode.is_dark() {
+        libadwaita::ColorScheme::ForceDark
+    } else {
+        libadwaita::ColorScheme::ForceLight
+    };
+    if manager.color_scheme() != scheme {
+        manager.set_color_scheme(scheme);
+    }
+    provider.load_from_string(&generate_studio_css(theme));
+}
+
 /// Generate the complete GTK 4.12+ static flattened CSS for `niridesk-studio` combining
 /// `niridesk-design` base tokens with fixed `240px` rail, 3-tier surface system
 /// (`.nd-domain-card` / borderless `.nd-list` > `.nd-row` / `.nd-tile`), GTK content-box

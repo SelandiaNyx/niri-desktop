@@ -5,7 +5,7 @@
 //! - `center_and_bounds`: `center` island, narrow-monitor clamping, and disjointness invariants.
 
 use niridesk_design::{ColorMode, EyeCareMode, ResolvedTheme, default_preset};
-use niridesk_ipc::stage::{StageRailApp, StageRailUiIcon, StageRailWorkspace};
+use niridesk_protocol::stage::{StageRailApp, StageRailUiIcon, StageRailWorkspace};
 
 use super::super::types::{RailHitTarget, RailSceneLayout};
 use crate::layout::IntRect;

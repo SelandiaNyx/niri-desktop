@@ -111,7 +111,7 @@ impl DaemonApp {
         let layer_surface = layer_shell.get_layer_surface(
             &wl_surface,
             Some(&wl_output),
-            layer.to_wlr_layer(),
+            crate::fit::to_wlr_layer(layer),
             LAYER_SHELL_NAMESPACE.to_string(),
             qh,
             global_name,

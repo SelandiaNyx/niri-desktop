@@ -35,7 +35,8 @@ fn unique_tmp_path(tag: &str, ext: &str) -> PathBuf {
 
 #[test]
 fn mock_greetd_socket_full_login_and_wrong_password_retry() {
-    let sock = unique_tmp_path("mock-login", ".sock");
+    let work = niridesk_sys::fs_safe::sockets::SocketWorkspace::new().unwrap();
+    let sock = work.join("mock-login.sock");
     let server = MockGreetdServer::spawn(
         sock,
         MockGreetdConfig {
@@ -108,7 +109,8 @@ fn mock_greetd_socket_full_login_and_wrong_password_retry() {
 
 #[test]
 fn mock_greetd_socket_raw_protocol_and_mid_challenge_cancel() {
-    let sock = unique_tmp_path("raw-proto", ".sock");
+    let work = niridesk_sys::fs_safe::sockets::SocketWorkspace::new().unwrap();
+    let sock = work.join("raw-proto.sock");
     let server = MockGreetdServer::spawn(
         sock,
         MockGreetdConfig {

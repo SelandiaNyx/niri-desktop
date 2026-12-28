@@ -2,9 +2,23 @@
 //! for the NiriDesk native Wayland desktop suite.
 
 pub mod framing;
-pub mod protocol;
-pub mod stage;
+use niridesk_fs::real_uid as current_uid;
+
+/// Shell wire types and compatibility exports for default local socket paths.
+pub mod protocol {
+    pub use niridesk_fs::sockets::{DEFAULT_SOCKET_NAME, default_socket_path};
+    pub use niridesk_protocol::shell::*;
+}
+
+/// Stage messages do not depend on this asynchronous transport.
+pub mod stage {
+    pub use niridesk_fs::sockets::{
+        DEFAULT_STAGE_SOCKET_FILENAME, default_stage_socket_path, resolve_default_stage_socket_path,
+    };
+    pub use niridesk_protocol::stage::*;
+}
 pub mod transport;
+pub mod wallpaper;
 
 pub use framing::{
     FRAME_HEADER_LEN, FRAME_MAGIC, IpcError, MAX_FRAME_BYTES, WireCodec, decode_frame_from_slice,
@@ -24,28 +38,9 @@ pub use stage::{
     StageWallpaperFitMode, default_stage_socket_path, resolve_default_stage_socket_path,
 };
 pub use transport::{
-    IpcClient, IpcEventStream, IpcServerHandle, bind_unix_listener, spawn_ipc_server,
+    IpcClient, IpcEventStream, IpcServerHandle, PrivateListener, bind_unix_listener, spawn_ipc_server,
     spawn_ipc_server_with_shutdown,
 };
 
 #[cfg(test)]
 mod tests;
-
-pub(crate) fn current_uid() -> u32 {
-    // SAFETY: `getuid()` is thread-safe, infallible, and takes no pointers.
-    unsafe { libc::getuid() }
-}
-
-/// Reject empty, relative, `..`-containing, or ASCII-control directory paths from env vars.
-pub(crate) fn is_safe_socket_dir(path: &std::path::Path) -> bool {
-    !path.as_os_str().is_empty()
-        && path.is_absolute()
-        && !path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-        && !path
-            .as_os_str()
-            .as_encoded_bytes()
-            .iter()
-            .any(|&b| b < 0x20 || b == 0x7f)
-}

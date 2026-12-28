@@ -18,10 +18,10 @@ use crate::system_ops::SystemOpsError;
 
 use super::*;
 
-struct TempDirGuard(PathBuf);
+pub(super) struct TempDirGuard(pub(super) PathBuf);
 
 impl TempDirGuard {
-    fn new(label: &str) -> Self {
+    pub(super) fn new(label: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
@@ -230,14 +230,14 @@ fn package_validation_protected_core_and_polkit_arg_builders_enforce_guards() {
             .unwrap();
     assert_eq!(
         install_args,
-        vec!["pacman", "-Syu", "--needed", "--noconfirm", "--", "firefox", "gimp"]
+        vec!["pacman", "-S", "--needed", "--noconfirm", "--", "firefox", "gimp"]
     );
     assert!(!install_args.iter().any(|a| a == "-Sy"));
 
     assert!(build_polkit_uninstall_packages_args(&["linux-zen".into()]).is_err());
     assert!(build_polkit_uninstall_packages_args(&["niri".into()]).is_err());
     let rm_args = build_polkit_uninstall_packages_args(&["gimp".into()]).unwrap();
-    assert_eq!(rm_args, vec!["pacman", "-Rn", "--noconfirm", "--", "gimp"]);
+    assert_eq!(rm_args, vec!["pacman", "-R", "--noconfirm", "--", "gimp"]);
     assert!(!rm_args.iter().any(|a| a.contains("-Rns")));
 
     assert_eq!(

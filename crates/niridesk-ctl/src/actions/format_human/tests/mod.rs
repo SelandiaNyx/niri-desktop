@@ -24,6 +24,7 @@ pub(super) fn sample_latency(p95_us: u64, p99_us: u64) -> LatencySummary {
         p95_us,
         p99_us,
         max_us: p99_us.saturating_add(200),
+        ..LatencySummary::default()
     }
 }
 

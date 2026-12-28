@@ -85,6 +85,10 @@ fn load_rsvg_ffi() -> Option<&'static RsvgFfi> {
     .as_ref()
 }
 
+pub(super) fn renderer_available() -> bool {
+    load_rsvg_ffi().is_some()
+}
+
 /// Fast, zero-subprocess in-process SVG rasterizer via `dlopen("librsvg-2.so.2")` + Cairo.
 pub(super) fn try_rasterize_svg_in_process(
     svg_bytes: &[u8],

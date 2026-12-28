@@ -11,6 +11,7 @@ mod theme_config;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use init_and_ipc::StudioWorkers;
 pub use hydrate::primary_niri_output;
 pub use init_and_ipc::{EcoSyncState, StudioInitialData, StudioRuntime};
 pub use sync_persist::write_json_atomic;

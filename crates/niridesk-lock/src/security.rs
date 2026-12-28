@@ -1,7 +1,6 @@
 //! Process security hardening (`PR_SET_DUMPABLE = 0`), volatile-zeroized password buffer,
 //! and multi-service PAM unlock authentication (`niridesk-lock` -> `swaylock` -> `login`).
 
-use std::ffi::CStr;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{Ordering, compiler_fence};
@@ -71,64 +70,15 @@ pub fn candidate_pam_services() -> Vec<&'static str> {
 /// Resolve the current POSIX username via `getuid()` + reentrant `getpwuid_r`
 /// (retrying with doubled buffer capacity on `ERANGE`, never trusting `$USER` / `$LOGNAME`).
 pub fn current_unix_username() -> Option<String> {
-    // SAFETY: `getuid()` is thread-safe and infallible.
-    let uid = unsafe { libc::getuid() };
-    resolve_unix_username_with_initial_cap(uid, 4096)
+    let account = niridesk_sys::fs_safe::lookup_user_passwd(niridesk_sys::fs_safe::real_uid()).ok()?;
+    Some(account.username)
 }
 
 /// Resolve the current POSIX home directory via `getuid()` + reentrant `getpwuid_r`
 /// (retrying with doubled buffer capacity on `ERANGE`, never trusting `$HOME` when unset).
 pub(crate) fn current_unix_home_dir() -> Option<PathBuf> {
-    // SAFETY: `getuid()` is thread-safe and infallible.
-    let uid = unsafe { libc::getuid() };
-    resolve_unix_passwd_field(uid, 4096, |pwd| pwd.pw_dir).map(PathBuf::from)
-}
-
-fn resolve_unix_username_with_initial_cap(uid: libc::uid_t, initial_cap: usize) -> Option<String> {
-    resolve_unix_passwd_field(uid, initial_cap, |pwd| pwd.pw_name)
-}
-
-fn resolve_unix_passwd_field(
-    uid: libc::uid_t,
-    initial_cap: usize,
-    pick: fn(&libc::passwd) -> *mut libc::c_char,
-) -> Option<String> {
-    // SAFETY: `libc::passwd` is a plain C struct where all-zero bytes are valid before `getpwuid_r`.
-    let mut pwd = unsafe { std::mem::zeroed::<libc::passwd>() };
-    let mut result: *mut libc::passwd = ptr::null_mut();
-    let mut cap = initial_cap.max(1);
-    const MAX_CAP: usize = 1024 * 1024;
-
-    loop {
-        let mut buf = vec![0_u8; cap];
-        // SAFETY: `pwd`, `buf`, and `result` are valid stack/heap allocations for `getpwuid_r`.
-        let rc = unsafe {
-            libc::getpwuid_r(
-                uid,
-                &raw mut pwd,
-                buf.as_mut_ptr().cast::<libc::c_char>(),
-                buf.len(),
-                &raw mut result,
-            )
-        };
-        if rc == libc::ERANGE {
-            let next = cap.checked_mul(2)?;
-            if next > MAX_CAP {
-                return None;
-            }
-            cap = next;
-            continue;
-        }
-        let field_ptr = pick(&pwd);
-        if rc != 0 || result.is_null() || field_ptr.is_null() {
-            return None;
-        }
-        // SAFETY: `field_ptr` points to a NUL-terminated C string inside `buf`.
-        let text = unsafe { CStr::from_ptr(field_ptr) }
-            .to_string_lossy()
-            .into_owned();
-        return (!text.is_empty()).then_some(text);
-    }
+    let account = niridesk_sys::fs_safe::lookup_user_passwd(niridesk_sys::fs_safe::real_uid()).ok()?;
+    account.home_dir.is_absolute().then_some(account.home_dir)
 }
 
 /// Overwrite `buf` with zeros using volatile byte writes + compiler fence so dead-store
@@ -330,12 +280,9 @@ mod tests {
     }
 
     #[test]
-    fn getpwuid_r_retries_cleanly_on_erange() {
-        // SAFETY: `libc::getuid()` is thread-safe and infallible.
-        let uid = unsafe { libc::getuid() };
-        let expected = current_unix_username();
-        let retried = resolve_unix_username_with_initial_cap(uid, 2);
-        assert_eq!(retried, expected);
-        assert!(retried.is_some());
+    fn lock_uses_the_real_uid_for_both_login_fields() {
+        let account = niridesk_sys::fs_safe::lookup_user_passwd(niridesk_sys::fs_safe::real_uid()).unwrap();
+        assert_eq!(current_unix_username(), Some(account.username));
+        assert_eq!(current_unix_home_dir(), Some(account.home_dir));
     }
 }

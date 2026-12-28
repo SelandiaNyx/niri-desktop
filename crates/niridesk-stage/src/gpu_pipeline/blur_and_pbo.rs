@@ -15,7 +15,7 @@
 //!   discarded without stalling.
 
 use niridesk_design::color_field::{SAMPLE_HEIGHT, SAMPLE_WIDTH, extract_color_field_from_rgba};
-use niridesk_ipc::stage::StageWallpaperFitMode;
+use niridesk_protocol::stage::StageWallpaperFitMode;
 
 use crate::ffi::gles::{
     GL_ALREADY_SIGNALED, GL_BLEND, GL_COLOR_BUFFER_BIT, GL_CONDITION_SATISFIED, GL_DEPTH_TEST,

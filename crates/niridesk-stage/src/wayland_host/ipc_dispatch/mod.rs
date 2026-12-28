@@ -19,7 +19,7 @@ mod session_control;
 mod wallpaper_theme;
 
 use niridesk_design::ResolvedTheme;
-use niridesk_ipc::stage::{StageRequest, StageRole};
+use niridesk_protocol::stage::{StageRequest, StageRole};
 
 use crate::cli::StageEdge;
 use crate::egl_device::{StageEglContext, StageWindowSurface};

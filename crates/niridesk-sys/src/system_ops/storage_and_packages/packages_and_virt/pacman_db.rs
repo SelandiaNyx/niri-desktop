@@ -35,6 +35,9 @@ pub struct ArchPackageReport {
     pub installed_count: usize,
     pub orphan_packages: Vec<String>,
     pub pacman_cache_bytes: u64,
+    /// Unchecked and failed probes must not look like a verified zero.
+    #[serde(default)]
+    pub update_status: super::RepositoryUpdateStatus,
     pub pending_repo_updates: Vec<String>,
     pub aur_helper: Option<String>,
     pub optional_tools: Vec<OptionalToolInfo>,

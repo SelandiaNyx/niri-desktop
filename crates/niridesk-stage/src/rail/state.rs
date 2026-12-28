@@ -10,7 +10,7 @@
 //!   emits `StageEvent::NeedTrayIcon` strictly on cache miss.
 
 use niridesk_design::ResolvedTheme;
-use niridesk_ipc::stage::StageRailState;
+use niridesk_protocol::stage::StageRailState;
 
 use super::icon_cache::{PendingIconRequest, TrayIconCache};
 use super::input::RailInputState;

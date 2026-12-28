@@ -335,6 +335,7 @@ pub fn generate_shell_gtk4_css(theme: &ResolvedTheme) -> String {
     raw.push_str(&render_css_template(rail_css::SHELL_BASE_AND_RAIL_CSS, &all_vars));
     raw.push_str(&render_css_template(drawers_css::DRAWERS_AND_STOCK_CSS, &all_vars));
     raw.push_str(&render_css_template(rail_pods_css::RAIL_PODS_AND_TELEM_CSS, &all_vars));
+    raw.push_str(rail_css::SCROLL_EDGE_CSS);
     flatten_niridesk_css(&raw, theme)
 }
 

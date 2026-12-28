@@ -1,18 +1,9 @@
-//! Resilient Tokio runtime construction and non-blocking `<10ms` Studio fast init.
-//!
-//! - **Owns**: [`build_studio_tokio_runtime`] (multi-thread with `current_thread`
-//!   fallback) and [`StudioRuntime::initialize_fast`].
-//! - **Does NOT own**: Async full-domain hydration (`bridge_ipc.rs` / `hydrate.rs`),
-//!   IPC dispatch (`bridge_ipc.rs`), or theme file persistence (`sync_persist.rs`).
-//! - **Latency & Safety**: `initialize_fast` performs zero subprocess spawns, zero
-//!   network/D-Bus awaits, and zero `.unwrap()`/`.expect()` calls. Heavy scans
-//!   (snapshots, swatches, SQLite rules, `$PATH` probes, `zone1970.tab`) are
-//!   deferred to `build_hydration_future` for sub-30ms cold start.
+//! Prepare Studio services, configuration and first-paint data on a worker.
+//! No GTK objects are created during preparation. Only PreparedStudio::attach
+//! constructs the UI state. Expensive live telemetry follows in hydrate.rs.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use niridesk_ipc::{ShellStateSnapshot, default_socket_path};
@@ -30,35 +21,22 @@ use niridesk_sys::{
 use crate::runtime::hydrate::{build_fast_seed_wallpaper_library, resolve_best_niri_config_path};
 use crate::runtime::theme_config::ActiveThemeConfig;
 
-use super::{StudioInitialData, StudioRuntime};
-
-pub(super) fn build_studio_tokio_runtime() -> Arc<tokio::runtime::Runtime> {
-    if let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(3)
-        .enable_all()
-        .thread_name("niridesk-studio-io")
-        .build()
-    {
-        return Arc::new(rt);
-    }
-    eprintln!("niridesk-studio: multi-thread tokio runtime unavailable; falling back to current-thread");
-    match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => Arc::new(rt),
-        Err(err) => {
-            eprintln!("niridesk-studio: fatal tokio runtime initialization error: {err}");
-            std::process::exit(1);
-        }
-    }
-}
+use super::types::{PreparedStudio, StudioServices};
+use super::{StudioInitialData, StudioRuntime, StudioWorkers};
 
 impl StudioRuntime {
-    /// Non-blocking `<10ms` initialization for instant single-press `<60ms` window presentation!
-    /// Performs zero subprocess invocations and zero network/D-Bus awaits on the UI thread.
-    pub fn initialize_fast(read_only_mode: bool) -> (Self, StudioInitialData) {
-        let tokio_rt = build_studio_tokio_runtime();
+    /// Synchronous bridge for diagnostics and tests. The application uses the
+    /// Send-only preparation step on the GIO pool before attaching on GTK.
+    pub fn initialize_fast(read_only_mode: bool) -> std::io::Result<(Self, StudioInitialData)> {
+        Ok(Self::prepare(read_only_mode)?.attach())
+    }
+
+    pub(crate) fn prepare(read_only_mode: bool) -> std::io::Result<PreparedStudio> {
+        Ok(Self::prepare_in(read_only_mode, StudioWorkers::start()?))
+    }
+
+    pub(crate) fn prepare_in(read_only_mode: bool, workers: Arc<StudioWorkers>) -> PreparedStudio {
+        let tokio_rt = &workers.tokio_rt;
 
         let state_dir = state_root_dir();
         let user_state = load_user_desktop_state();
@@ -129,7 +107,7 @@ impl StudioRuntime {
             policy,
         )));
 
-        // Fast local config reads (< 2ms total, zero subprocesses)
+        // Read local configuration on the startup worker.
         let desktop_kdl =
             DesktopSettingsKdl::load_from(&niri_dir.join("conf/desktop-settings.kdl"))
                 .unwrap_or_default();
@@ -137,7 +115,7 @@ impl StudioRuntime {
             InputSettingsKdl::load_from(&niri_dir.join("conf/input.kdl")).unwrap_or_default();
         let keybinds = parse_niri_keybinds(&niri_root_config).unwrap_or_default();
         // Defer snapshot dir walks, JSON swatch loads, SQLite rule reads, $PATH scans,
-        // and zone1970.tab parsing to `build_hydration_future` for sub-30ms cold start.
+        // and zone1970.tab parsing to `build_hydration_future` after the first window is presented.
         let snapshots = Vec::new();
         let color_swatches = Vec::new();
         let notification_rules = Vec::new();
@@ -247,6 +225,7 @@ impl StudioRuntime {
                 installed_count: 0,
                 orphan_packages: Vec::new(),
                 pacman_cache_bytes: 0,
+                update_status: Default::default(),
                 pending_repo_updates: Vec::new(),
                 aur_helper: None,
                 optional_tools,
@@ -266,9 +245,8 @@ impl StudioRuntime {
             available_timezones,
         };
 
-        let runtime = Self {
-            tokio_rt,
-            read_only_mode,
+        let services = StudioServices {
+            workers,
             socket_path,
             audio,
             brightness,
@@ -280,13 +258,14 @@ impl StudioRuntime {
             screen_recorder,
             wallpaper_ctrl,
             perf_orchestrator,
-            theme_state: Rc::new(RefCell::new(theme_cfg)),
             niri_root_config,
-            theme_write_lock: Arc::new(tokio::sync::Mutex::new(())),
-            perf_write_lock: Arc::new(tokio::sync::Mutex::new(())),
-            notif_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
 
-        (runtime, initial)
+        PreparedStudio {
+            read_only_mode,
+            services,
+            theme: theme_cfg,
+            initial,
+        }
     }
 }

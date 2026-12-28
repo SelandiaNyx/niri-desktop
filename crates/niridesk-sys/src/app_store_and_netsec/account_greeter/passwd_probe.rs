@@ -110,103 +110,30 @@ pub(super) fn is_admin_wheel_member(groups: &[String]) -> bool {
 }
 
 fn lookup_pwuid_libc(target_uid: u32) -> Option<(String, String, String)> {
-    let mut pwd = libc::passwd {
-        pw_name: ptr::null_mut(),
-        pw_passwd: ptr::null_mut(),
-        pw_uid: 0,
-        pw_gid: 0,
-        pw_gecos: ptr::null_mut(),
-        pw_dir: ptr::null_mut(),
-        pw_shell: ptr::null_mut(),
-    };
-    let mut result: *mut libc::passwd = ptr::null_mut();
-    let mut buf = vec![0_u8; 4096];
-
-    // SAFETY: `pwd`, `buf`, and `result` are valid writable buffers for `libc::getpwuid_r`.
-    let rc = unsafe {
-        libc::getpwuid_r(
-            target_uid,
-            &raw mut pwd,
-            buf.as_mut_ptr().cast::<libc::c_char>(),
-            buf.len(),
-            &raw mut result,
-        )
-    };
-    if rc != 0 || result.is_null() || pwd.pw_name.is_null() {
-        return None;
-    }
-
-    // SAFETY: Non-null pointers inside `pwd` point into `buf` as NUL-terminated C strings.
-    let username = unsafe { CStr::from_ptr(pwd.pw_name) }
-        .to_string_lossy()
-        .into_owned();
-    let gecos = if pwd.pw_gecos.is_null() {
-        String::new()
-    } else {
-        // SAFETY: Non-null `pw_gecos` is NUL-terminated in `buf`.
-        unsafe { CStr::from_ptr(pwd.pw_gecos) }
-            .to_string_lossy()
-            .split(',')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string()
-    };
-    let login_shell = if pwd.pw_shell.is_null() {
-        String::new()
-    } else {
-        // SAFETY: Non-null `pw_shell` is NUL-terminated in `buf`.
-        unsafe { CStr::from_ptr(pwd.pw_shell) }
-            .to_string_lossy()
-            .into_owned()
-    };
-
-    let real_name = if gecos.is_empty() {
-        username.clone()
-    } else {
-        gecos
-    };
-    Some((username, real_name, login_shell))
+    let account = crate::fs_safe::lookup_user_passwd(target_uid).ok()?;
+    let name = account.gecos.split(',').next().unwrap_or("").trim();
+    let real_name = if name.is_empty() { account.username.clone() } else { name.to_owned() };
+    Some((account.username, real_name, account.login_shell.to_string_lossy().into_owned()))
 }
 
 /// Resolve all supplementary group names for `uid` using pure-Rust `libc::getpwuid_r`,
 /// `libc::getgrouplist`, and `libc::getgrgid_r` (zero `id` subprocesses).
 pub fn probe_user_groups_libc(uid: u32) -> Vec<String> {
-    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
-    let mut pw_buf = vec![0_i8; 4096];
-    let mut pw_result: *mut libc::passwd = ptr::null_mut();
-    // SAFETY: `pw_buf` and `pwd` are valid writable buffers matching `pw_buf.len()`;
-    // `getpwuid_r` writes pointers strictly inside `pw_buf`.
-    let rc = unsafe {
-        libc::getpwuid_r(
-            uid,
-            pwd.as_mut_ptr(),
-            pw_buf.as_mut_ptr(),
-            pw_buf.len(),
-            &mut pw_result,
-        )
-    };
-    if rc != 0 || pw_result.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: `getpwuid_r` succeeded with non-null `pw_result`, initializing `pwd`.
-    let pwd = unsafe { pwd.assume_init() };
-    if pwd.pw_name.is_null() {
-        return Vec::new();
-    }
+    let Ok(account) = crate::fs_safe::lookup_user_passwd(uid) else { return Vec::new() };
+    let Ok(username) = std::ffi::CString::new(account.username) else { return Vec::new() };
 
     let mut ngroups: libc::c_int = 32;
     let mut gids = vec![0 as libc::gid_t; ngroups as usize];
-    // SAFETY: `pwd.pw_name` is a NUL-terminated C string inside `pw_buf`, and `gids` has
+    // SAFETY: `username` is a live, NUL-terminated CString, and `gids` has
     // length `ngroups`.
-    let first = unsafe { libc::getgrouplist(pwd.pw_name, pwd.pw_gid, gids.as_mut_ptr(), &mut ngroups) };
+    let first = unsafe { libc::getgrouplist(username.as_ptr(), account.primary_gid, gids.as_mut_ptr(), &mut ngroups) };
     if first < 0 {
         let needed = (ngroups as usize).clamp(1, 1024);
         gids.resize(needed, 0);
         ngroups = needed as libc::c_int;
         // SAFETY: Same preconditions as above with resized `gids`.
         let second =
-            unsafe { libc::getgrouplist(pwd.pw_name, pwd.pw_gid, gids.as_mut_ptr(), &mut ngroups) };
+            unsafe { libc::getgrouplist(username.as_ptr(), account.primary_gid, gids.as_mut_ptr(), &mut ngroups) };
         if second < 0 {
             return Vec::new();
         }

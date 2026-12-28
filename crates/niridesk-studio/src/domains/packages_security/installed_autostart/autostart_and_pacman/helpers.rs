@@ -22,7 +22,6 @@ pub(super) const MAX_ENTRY_NAME_CHARS: usize = 128;
 pub(super) const MAX_DESKTOP_ID_CHARS: usize = 128;
 pub(super) const MAX_SUBTEXT_CHARS: usize = 192;
 pub(super) const MAX_TOOLTIP_FIELD_CHARS: usize = 256;
-pub(super) const MAX_ERROR_CHARS: usize = 200;
 pub(super) const MAX_PKG_NAME_CHARS: usize = 128;
 pub(super) const MAX_PKG_VERSION_CHARS: usize = 96;
 pub(super) const MAX_PKG_DESC_CHARS: usize = 256;
@@ -145,7 +144,7 @@ pub(super) fn autostart_tooltip(entry: &AutostartEntry) -> String {
 }
 
 /// Format the localized toast message after an autostart toggle completes.
-pub(super) fn autostart_toggle_toast(
+pub(in crate::domains::packages_security::installed_autostart) fn autostart_toggle_toast(
     new_state: bool,
     display_name: &str,
     locale: UiLocale,

@@ -114,6 +114,7 @@ pub fn init_layer_window(
 
     if gtk4_layer_shell::is_supported() {
         win.init_layer_shell();
+        super::frame_clock::complete_event_only_frames(win);
         win.set_namespace(Some(namespace));
         win.set_layer(layer);
         win.set_keyboard_mode(keyboard_mode);
@@ -282,6 +283,23 @@ pub fn anchor_flyout_beside_rail(
     anchor_flyout_for_kind(window, rail_edge, kind);
 }
 
+/// A normal Entry::grab_focus also selects the whole buffer. Wayland focus can
+/// arrive after the first keystroke, so re-grabbing must preserve the user's
+/// partial query, caret and selection. Re-selecting during a blink tick can also
+/// leave GtkText blinking an active selection. Other controls keep native focus.
+fn focus_layer_target(target: &gtk4::Widget) {
+    // GtkEntry directly calls gtk_root_set_focus(). A freshly created or
+    // detached entry has no root yet. Let map/activation retry after parenting.
+    if target.root().is_none() {
+        return;
+    }
+    if let Some(entry) = target.downcast_ref::<gtk4::Entry>() {
+        let _ = entry.grab_focus_without_selecting();
+    } else {
+        let _ = target.grab_focus();
+    }
+}
+
 /// Wire `connect_map` and `connect_is_active_notify` on an interactive Layer-Shell window so its
 /// primary focus widget receives focus the exact moment Niri grants `wl_keyboard.enter`.
 ///
@@ -301,7 +319,7 @@ pub fn install_reliable_focus_grab<W>(
             if flag_map.get()
                 && let Some(t) = target_map.upgrade()
             {
-                let _ = t.grab_focus();
+                focus_layer_target(&t);
             }
         });
     }
@@ -314,7 +332,7 @@ pub fn install_reliable_focus_grab<W>(
                 && (flag_act.replace(false) || GtkWindowExt::focus(win).is_none())
                 && let Some(t) = target_act.upgrade()
             {
-                let _ = t.grab_focus();
+                focus_layer_target(&t);
             }
         });
     }
@@ -330,13 +348,13 @@ where
     W: IsA<gtk4::Widget> + Clone + 'static,
 {
     let already_pending = pending_flag.replace(true);
-    let _ = target.as_ref().grab_focus();
+    focus_layer_target(target.as_ref());
     let target_idle = target.as_ref().downgrade();
     glib::idle_add_local_once(move || {
         if let Some(t) = target_idle.upgrade()
-            && (t.is_mapped() || t.is_visible())
+            && t.is_mapped()
         {
-            let _ = t.grab_focus();
+            focus_layer_target(&t);
         }
     });
     if !already_pending {
@@ -360,7 +378,7 @@ where
                 if !gtk4_layer_shell::is_supported() {
                     win.present();
                 }
-                let _ = t.grab_focus();
+                focus_layer_target(&t);
             }
         });
     }

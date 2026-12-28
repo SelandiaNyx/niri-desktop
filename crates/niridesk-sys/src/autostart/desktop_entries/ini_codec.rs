@@ -100,18 +100,11 @@ pub(super) fn resolve_localized_field(
     None
 }
 
-/// Evaluate whether merged `[Desktop Entry]` fields represent an enabled autostart item.
-///
-/// Follows Freedesktop + GNOME conventions: `Hidden=true` or
-/// `X-GNOME-Autostart-enabled=false` (case-insensitive) disables launch.
+/// The systemd XDG generator used by Niri checks Hidden, not the GNOME extension.
+/// Keep writing both for interoperability, but do not report a GNOME-only opt-out as
+/// disabled when the login service will still be generated.
 pub(super) fn fields_enabled_state(fields: &HashMap<String, String>) -> bool {
-    let hidden = fields
-        .get("Hidden")
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
-    let gnome_enabled = fields
-        .get("X-GNOME-Autostart-enabled")
-        .is_none_or(|v| !v.trim().eq_ignore_ascii_case("false"));
-    !hidden && gnome_enabled
+    !fields.get("Hidden").is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
 }
 
 /// Render a clean, enabled user autostart `.desktop` file from a [`DesktopAppEntry`].
@@ -119,8 +112,10 @@ pub(super) fn render_new_autostart_desktop_file(
     app: &DesktopAppEntry,
 ) -> Result<String, SystemOpsError> {
     let name_en = sanitize_desktop_value(&app.name_en);
-    let exec_raw = sanitize_desktop_value(&app.exec_raw);
-    if name_en.is_empty() || exec_raw.is_empty() {
+    // Sanitizing an executable string can join two tokens into a *different* command.
+    // Only human-readable metadata may be cleaned on output.
+    let exec_raw = app.exec_raw.trim();
+    if name_en.is_empty() || !valid_command(&app.exec_raw) {
         return Err(SystemOpsError::Validation(format!(
             "cannot generate autostart entry for {} without Name and Exec",
             app.desktop_id
@@ -163,73 +158,117 @@ fn push_optional_line(lines: &mut Vec<String>, key: &str, raw: Option<&str>) {
     }
 }
 
-fn sanitize_preserved_line(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| !c.is_control() && !is_bidi_or_format_char(c))
-        .collect()
+fn valid_command(raw: &str) -> bool {
+    if raw
+        .chars()
+        .any(|c| (c.is_control() && c != '\t') || is_bidi_or_format_char(c))
+    {
+        return false;
+    }
+    let mut quoted = false;
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.next().is_none() => return false,
+            '"' => quoted = !quoted,
+            _ => {}
+        }
+    }
+    !quoted && !crate::apps_and_store::parse_xdg_exec_argv(raw).is_empty()
 }
 
-/// Rewrite or insert `Hidden=` and `X-GNOME-Autostart-enabled=` inside `[Desktop Entry]`,
-/// preserving all unrelated keys and subsequent sections (e.g. `[Desktop Action ...]`).
+/// Refuse ambiguous files instead of "repairing" a different command or section. Scanning
+/// remains tolerant so one broken entry never prevents browsing other applications.
+pub(super) fn checked_fields(content: &str) -> Result<HashMap<String, String>, SystemOpsError> {
+    let invalid = || SystemOpsError::Validation("invalid or ambiguous autostart entry".into());
+    if content.len() > super::MAX_AUTOSTART_FILE_BYTES || content.contains('\0') {
+        return Err(invalid());
+    }
+    let mut header_seen = false;
+    let mut main = false;
+    let mut fields = HashMap::new();
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            main = line == "[Desktop Entry]";
+            // The main section must come first and cannot recur after an action.
+            if main == header_seen {
+                return Err(invalid());
+            }
+            header_seen = true;
+        } else if !header_seen {
+            return Err(invalid());
+        } else if main {
+            let (k, v) = line.split_once('=').ok_or_else(invalid)?;
+            let key = k.trim();
+            if key.is_empty() || fields.insert(key.to_owned(), v.trim().to_owned()).is_some() {
+                return Err(invalid());
+            }
+        }
+    }
+    if !header_seen
+        || fields.get("Type").is_some_and(|v| v != "Application")
+        || fields.get("Exec").is_some_and(|s| !valid_command(s))
+        || ["Hidden", "X-GNOME-Autostart-enabled"].iter().any(|key| {
+            fields.get(*key).is_some_and(|v| {
+                !v.eq_ignore_ascii_case("true") && !v.eq_ignore_ascii_case("false")
+            })
+        })
+    {
+        return Err(invalid());
+    }
+    Ok(fields)
+}
+
+/// Change only the two login keys. Keep comments, spaces, line endings, Exec arguments and
+/// every action section byte-for-byte. A missing Type needs repair on enable because the
+/// systemd XDG generator ignores entries without an explicit Type=Application.
 pub(super) fn upsert_desktop_autostart_flags(
     content: &str,
     hidden: bool,
     gnome_enabled: bool,
 ) -> String {
-    let mut out_lines: Vec<String> = Vec::new();
-    let mut in_desktop_entry = false;
-    let mut saw_desktop_entry = false;
-    let mut flags_written = false;
-
-    let hidden_line = format!("Hidden={hidden}");
-    let gnome_line = format!("X-GNOME-Autostart-enabled={gnome_enabled}");
-
-    for raw_line in content.lines() {
-        let clean_line = sanitize_preserved_line(raw_line);
-        let trimmed = clean_line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if in_desktop_entry && !flags_written {
-                out_lines.push(hidden_line.clone());
-                out_lines.push(gnome_line.clone());
-                flags_written = true;
-            }
-            in_desktop_entry = trimmed == "[Desktop Entry]";
-            if in_desktop_entry {
-                saw_desktop_entry = true;
-            }
-            out_lines.push(clean_line);
-            continue;
+    let eol = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut output = String::with_capacity(content.len() + 80);
+    let mut main = false;
+    let mut has_type = false;
+    let write_flags = |out: &mut String, has_type: bool| {
+        if !out.ends_with('\n') {
+            out.push_str(eol);
         }
-        if in_desktop_entry
-            && let Some((key, _)) = trimmed.split_once('=')
-        {
-            let k = key.trim();
-            if k == "Hidden" || k == "X-GNOME-Autostart-enabled" {
-                continue;
+        if !has_type && !hidden {
+            out.push_str("Type=Application");
+            out.push_str(eol);
+        }
+        out.push_str(&format!(
+            "Hidden={hidden}{eol}X-GNOME-Autostart-enabled={gnome_enabled}{eol}"
+        ));
+    };
+    for raw in content.split_inclusive('\n') {
+        let line = raw.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            if main {
+                write_flags(&mut output, has_type);
+            }
+            main = line == "[Desktop Entry]";
+        } else if main && let Some((key, _)) = line.split_once('=') {
+            match key.trim() {
+                "Hidden" | "X-GNOME-Autostart-enabled" => continue,
+                "Type" => has_type = true,
+                _ => {}
             }
         }
-        out_lines.push(clean_line);
+        output.push_str(raw);
     }
-
-    if !saw_desktop_entry {
-        let mut fallback = vec![
-            "[Desktop Entry]".to_string(),
-            "Type=Application".to_string(),
-            hidden_line,
-            gnome_line,
-        ];
-        fallback.extend(out_lines);
-        let mut out = fallback.join("\n");
-        out.push('\n');
-        return out;
+    if main {
+        write_flags(&mut output, has_type);
     }
-
-    if in_desktop_entry && !flags_written {
-        out_lines.push(hidden_line);
-        out_lines.push(gnome_line);
-    }
-
-    let mut out = out_lines.join("\n");
-    out.push('\n');
-    out
+    output
 }

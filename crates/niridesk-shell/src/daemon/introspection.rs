@@ -2,7 +2,7 @@
 //! `MonkeyProbeReport` assembly for `ShellCoordinator`.
 //!
 //! Responsibilities:
-//! - Drain captured CSS parsing errors and GLib/GTK runtime criticals into `model.gtk_warnings`.
+//! - Drain captured CSS parsing errors and GLib/GTK runtime diagnostics into `model.gtk_warnings`.
 //! - Expose cheap open-state predicates for every spatial surface and floating rail island.
 //! - Rate-limit wireless battery refresh dispatches and mirror open surfaces onto the IPC snapshot.
 //! - Enumerate mapped surface namespaces, count live GTK4 widgets, and assemble `MonkeyProbeReport`.
@@ -77,13 +77,13 @@ impl ShellCoordinator {
             }
         }
         drop(errs);
-        let runtime_criticals = gtk_log_guard::take_captured_gtk_criticals();
-        if !runtime_criticals.is_empty() {
+        let diagnostics = gtk_log_guard::take_captured_gtk_diagnostics();
+        if !diagnostics.is_empty() {
             let remaining = MAX_GTK_WARNINGS.saturating_sub(self.model.gtk_warnings.len());
             if remaining > 0 {
                 self.model
                     .gtk_warnings
-                    .extend(runtime_criticals.into_iter().take(remaining));
+                    .extend(diagnostics.into_iter().take(remaining));
             }
         }
     }

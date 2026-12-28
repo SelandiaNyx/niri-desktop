@@ -15,6 +15,7 @@ mod units;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use boot_and_snapper::is_safe_snapper_config_name;
 pub use boot_and_snapper::{
     BootBlameEntry, BootPerformanceReport, BootTimeSummary, SnapperSnapshotEntry,
     parse_snapper_configs_json, parse_snapper_json, parse_systemd_analyze_blame,

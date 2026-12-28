@@ -81,11 +81,12 @@ pub(super) fn build_named_workspaces_card(
     };
 
     let render_persistent: Rc<dyn Fn()> = {
-        let list_c = persistent_list.clone();
+        let list_w = persistent_list.downgrade();
         let st = Rc::clone(&specs_state);
         let ro = runtime.read_only_mode;
-        let rebuild_slot = Rc::clone(&rebuild_persistent);
+        let rebuild_slot = Rc::downgrade(&rebuild_persistent);
         Rc::new(move || {
+            let Some(list_c) = list_w.upgrade() else { return; };
             while let Some(child) = list_c.first_child() {
                 list_c.remove(&child);
             }
@@ -129,7 +130,7 @@ pub(super) fn build_named_workspaces_card(
                 set_pointer(&rm_btn);
                 {
                     let s = Rc::clone(&st);
-                    let rb = Rc::clone(&rebuild_slot);
+                    let rb = rebuild_slot.clone();
                     rm_btn.connect_clicked(move |_| {
                         let removed = {
                             let mut guard = s.borrow_mut();
@@ -141,7 +142,8 @@ pub(super) fn build_named_workspaces_card(
                             }
                         };
                         if removed
-                            && let Some(f) = rb.borrow().clone()
+                            && let Some(slot) = rb.upgrade()
+                            && let Some(f) = slot.borrow().clone()
                         {
                             f();
                         }
@@ -195,8 +197,13 @@ pub(super) fn build_named_workspaces_card(
     name_entry.set_sensitive(!runtime.read_only_mode);
     add_box.append(&name_entry);
 
-    let out_refs: Vec<&str> = output_choices.iter().map(String::as_str).collect();
+    // Keep the original names for Niri. Bounded labels are presentation only.
+    let display_names = output_choices.iter()
+        .map(|name| crate::domains::sanitize::sanitize_single_line(name, 32))
+        .collect::<Vec<_>>();
+    let out_refs: Vec<&str> = display_names.iter().map(String::as_str).collect();
     let out_dd = gtk4::DropDown::from_strings(&out_refs);
+    out_dd.add_css_class("nd-user-content");
     out_dd.set_sensitive(!runtime.read_only_mode);
     add_box.append(&out_dd);
 

@@ -11,6 +11,7 @@ description = "Sub-millisecond Unix socket CLI controller & 5-stage chaos monkey
 workspace = true
 
 [dependencies]
+niridesk-fs = { workspace = true }
 flate2 = { workspace = true }
 libc = { workspace = true }
 niridesk-design = { workspace = true }

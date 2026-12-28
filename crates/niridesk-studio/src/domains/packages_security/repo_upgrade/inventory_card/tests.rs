@@ -503,3 +503,17 @@ fn formatters_handle_all_blank_extreme_caps_single_char_and_65_controls() {
         assert!(!rendered.contains(ch), "leaked bidi {ch:?}");
     }
 }
+
+#[test]
+fn unverified_package_updates_never_display_a_zero_count() {
+    use super::helpers::{update_metric, update_feedback};
+    use niridesk_sys::RepositoryUpdateStatus as Status;
+    use niridesk_ipc::UiLocale;
+    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+        assert_eq!(update_metric(Status::Checked, 0, loc), "0");
+        for status in [Status::Unchecked, Status::Failed, Status::ToolMissing, Status::FakerootMissing] {
+            assert_ne!(update_metric(status, 0, loc), "0");
+            assert_ne!(update_feedback(status, 0, loc), update_feedback(Status::Checked, 0, loc));
+        }
+    }
+}

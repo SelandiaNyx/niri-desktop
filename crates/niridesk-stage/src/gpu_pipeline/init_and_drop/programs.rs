@@ -13,7 +13,7 @@
 //! # Safety & Invariants
 //! - [`compile_pipeline_programs`] requires a valid EGL/GLES 3.0+ context current on this thread.
 
-use niridesk_ipc::stage::StageRole;
+use niridesk_protocol::stage::StageRole;
 
 use crate::ffi::gles::{GL_INVALID_INDEX, GLuint, glGetUniformBlockIndex, glUniformBlockBinding};
 use crate::shaders::{

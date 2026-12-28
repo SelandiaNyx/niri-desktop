@@ -13,7 +13,7 @@
 
 use std::path::Path;
 
-use niridesk_ipc::stage::{StageDisplayPrefs, StageEvent, StageResponse, StageRole};
+use niridesk_protocol::stage::{StageDisplayPrefs, StageEvent, StageResponse, StageRole};
 
 use crate::ffi::image_io::load_static_image_rgba;
 use crate::rail::{rail_cross_thickness_px, rail_edge_margin_px};

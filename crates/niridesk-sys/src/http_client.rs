@@ -307,6 +307,21 @@ pub(crate) fn build_http_client(
         }
     });
 
+    build_client(https_only, connect_timeout, request_timeout, redirect_policy)
+}
+
+/// A disclosed destination (e.g. the AUR package lookup) cannot delegate a request
+/// containing user-selected package names to another origin. Reject every redirect.
+pub(crate) fn build_direct_https_client(timeout: Duration) -> Result<Client, reqwest::Error> {
+    build_client(true, timeout, Some(timeout), Policy::none())
+}
+
+fn build_client(
+    https_only: bool,
+    connect_timeout: Duration,
+    request_timeout: Option<Duration>,
+    redirect_policy: Policy,
+) -> Result<Client, reqwest::Error> {
     let mut builder = Client::builder()
         .user_agent("NiriDesk/0.2")
         .min_tls_version(Version::TLS_1_2)

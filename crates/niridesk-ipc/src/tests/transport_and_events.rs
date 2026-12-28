@@ -13,15 +13,8 @@ use crate::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_64_client_stress_and_event_broadcast() {
-    let unique_dir = std::env::temp_dir().join(format!(
-        "niridesk-ipc-stress-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&unique_dir).unwrap();
+    let workspace = niridesk_fs::sockets::SocketWorkspace::new().unwrap();
+    let unique_dir = workspace.path();
     let sock_path = unique_dir.join("niridesk-shell.sock");
 
     let listener = bind_unix_listener(&sock_path).await.expect("bind socket");
@@ -150,19 +143,12 @@ async fn concurrent_64_client_stress_and_event_broadcast() {
     assert!(matches!(ev, DaemonEvent::PerfModeChanged { .. }));
 
     server_handle.abort();
-    let _ = std::fs::remove_dir_all(&unique_dir);
 }
 
 #[tokio::test]
 async fn bind_unix_listener_preserves_socket_on_non_refused_errors_and_cleans_stale() {
-    let unique_dir = std::env::temp_dir().join(format!(
-        "niridesk-ipc-bind-guard-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let workspace = niridesk_fs::sockets::SocketWorkspace::new().unwrap();
+    let unique_dir = workspace.path();
     let sock_dir = unique_dir.join("sockdir");
     let sock_path = sock_dir.join("test.sock");
 
@@ -208,7 +194,6 @@ async fn bind_unix_listener_preserves_socket_on_non_refused_errors_and_cleans_st
         .await
         .expect("stale socket with ConnectionRefused must rebind cleanly");
     drop(rebound);
-    let _ = std::fs::remove_dir_all(&unique_dir);
 }
 
 #[tokio::test]
@@ -248,15 +233,8 @@ async fn read_frame_handles_partial_chunks_and_capped_large_header_eof() {
 
 #[tokio::test]
 async fn server_recovers_from_lagged_event_stream_and_replies_to_malformed_frames() {
-    let unique_dir = std::env::temp_dir().join(format!(
-        "niridesk-ipc-fault-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&unique_dir).unwrap();
+    let workspace = niridesk_fs::sockets::SocketWorkspace::new().unwrap();
+    let unique_dir = workspace.path();
     let sock_path = unique_dir.join("daemon.sock");
 
     // Intentionally tiny broadcast capacity (4) to force `RecvError::Lagged`
@@ -350,17 +328,12 @@ async fn server_recovers_from_lagged_event_stream_and_replies_to_malformed_frame
     ));
 
     server_handle.abort();
-    let _ = std::fs::remove_dir_all(&unique_dir);
 }
 
 #[tokio::test]
 async fn client_timeout_and_graceful_server_shutdown_preserve_replaced_socket() {
-    let unique_dir = std::env::temp_dir().join(format!(
-        "niridesk-ipc-shutdown-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&unique_dir);
-    std::fs::create_dir_all(&unique_dir).unwrap();
+    let workspace = niridesk_fs::sockets::SocketWorkspace::new().unwrap();
+    let unique_dir = workspace.path();
 
     // 1. Wedged server that accepts but never replies triggers TimedOut on `send_oneshot_with_timeout`
     let wedged_sock = unique_dir.join("wedged.sock");
@@ -422,17 +395,12 @@ async fn client_timeout_and_graceful_server_shutdown_preserve_replaced_socket() 
         "shutdown must never unlink a newer daemon socket with different inode"
     );
 
-    let _ = std::fs::remove_dir_all(&unique_dir);
 }
 
 #[tokio::test]
 async fn slow_stalled_ipc_clients_timeout_without_starving_healthy_pings() {
-    let unique_dir = std::env::temp_dir().join(format!(
-        "niridesk-ipc-slow-dos-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&unique_dir);
-    std::fs::create_dir_all(&unique_dir).unwrap();
+    let workspace = niridesk_fs::sockets::SocketWorkspace::new().unwrap();
+    let unique_dir = workspace.path();
     let sock_path = unique_dir.join("slow.sock");
 
     let listener = bind_unix_listener(&sock_path).await.unwrap();
@@ -498,5 +466,4 @@ async fn slow_stalled_ipc_clients_timeout_without_starving_healthy_pings() {
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_millis(350), srv).await;
-    let _ = std::fs::remove_dir_all(&unique_dir);
 }

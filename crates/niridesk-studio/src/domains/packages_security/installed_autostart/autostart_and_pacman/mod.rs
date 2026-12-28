@@ -17,6 +17,7 @@
 
 mod autostart_tab;
 mod helpers;
+pub(super) use helpers::autostart_toggle_toast;
 mod pacman_tab;
 #[cfg(test)]
 mod tests;

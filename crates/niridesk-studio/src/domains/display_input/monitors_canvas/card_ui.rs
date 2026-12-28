@@ -142,7 +142,7 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
     let out_labels: Vec<String> = monitors
         .borrow()
         .iter()
-        .map(|m| m.raw.name.clone())
+        .map(EditableMonitor::display_name)
         .collect();
     let has_monitor = !out_labels.is_empty();
     let out_refs: Vec<&str> = out_labels.iter().map(String::as_str).collect();
@@ -416,6 +416,8 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
         "Display settings will be validated and saved to display-settings.kdl upon confirmation.",
     )));
     display_status_lbl.add_css_class("nd-caption");
+    display_status_lbl.set_wrap(true);
+    display_status_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
     display_status_lbl.set_halign(gtk4::Align::Start);
     canvas_body.append(&display_status_lbl);
 

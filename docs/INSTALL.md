@@ -30,7 +30,7 @@
 `bootstrap.sh` 自动完成的全部底层工作（严格遵守 `AGENTS.md` 规则 1–3）：
 1. **全硬件动态探测（零写死）**：识别 CPU 厂商自动匹配 `intel-ucode` / `amd-ucode`，遍历 PCI 显卡自动匹配 Intel (`mesa` + `vulkan-intel` + `intel-media-driver`) / AMD (`mesa` + `vulkan-radeon`，注：原独立 `libva-mesa-driver` 已并入 `extra/mesa` 无需单独请求) / NVIDIA (`nvidia-open` 用于无 DKMS 需求的标准 `linux` 内核，其余内核或存在多内核时使用 **`nvidia-open-dkms`** + `nvidia-utils`) 驱动，自动识别笔记本电源/背光、蓝牙及 `>= 96 kHz` 高采样率 USB 声卡。
 2. **安全官方仓同步（严禁 `pacman -Sy`）**：统一使用 `pacman -Syu --needed` 安装 Niri、中文输入法（Fcitx5 + Rime）、字体、PipeWire 音频、greetd 登录器、UFW 防火墙、ZRAM、桌面门户（`niri-portals.conf` 显式固定 `FileChooser=gtk;`，无 Nautilus 的环境同样可用；默认光标为官方 **`Adwaita`**）与所选档位（`lite` / `standard` / `full`）的官方仓库软件；`standard` / `full` 自动启用按需激活的 `cups.socket`。
-3. **编译并部署全套原生 Rust 桌面与控制中心**：自动调用 `./control.sh install --no-packages` 构建 14 个 Rust Crate、链接全部 9 个原生二进制、同步用户态配置与高采样率 USB/Wine 防爆音护盾。
+3. **编译并部署全套原生 Rust 桌面与控制中心**：自动调用 `./control.sh install --no-packages` 构建 16 个 Rust Crate、链接全部 9 个原生二进制、同步用户态配置与高采样率 USB/Wine 防爆音护盾。
 4. **安全系统级配置（保护宿主既有设定）**：部署 `/usr/local/bin/niridesk-greeter`、`/etc/greetd/`、`65-niridesk-rgb.rules`（Razer `uaccess` 严格收束至鼠标 HID 接口 `03/01/02`）、`99-niridesk-thp-madvise.conf`、`99-niridesk-studio.conf`、隔离 ZRAM drop-in **`/etc/systemd/zram-generator.conf.d/50-niridesk.conf`**（仅在不存在该文件且无旧版 `/etc/systemd/zram-generator.conf` 时创建，绝不覆盖既有配置）、`UFW` 默认入站拒绝（已启用防火墙不覆盖既有规则）与 `NetworkManager`/`bluetooth`/`greetd` 等服务。
 
 重启进入图形登录界面后，按 **`Super+I`** 打开 **All-in-One Studio (`niridesk-studio`)**——所有后续系统设置、软件安装、内核切换、防火墙端口、硬件调优与整机体检都可直接在图形界面内完成。
@@ -89,10 +89,10 @@ NiriDesk 已原生集成状态栏、启动器、系统托盘、D-Bus 通知、�
 ./tools/system_optimize.sh --dry-run
 ```
 
-在确认没有其他第三方桌面依赖的前提下，可在终端手动执行打印出的 `pacman -Rn` 命令移除旧包（**务必使用 `pacman -Rn`，严禁使用 `-Rns`**，以免级联卸载曾以 `--asdeps` 安装的核心守护进程；`swaylock` 默认可保留作应急回退）：
+先核对 `./control.sh print-sudo-cleanup` 输出的本机清单和反向依赖。确需移除旧桌面组件时，逐项确认后使用 `pacman -R`，保留软件包的备份文件处理和依赖保护。以下包名仅作示例，可保留 `swaylock` 用于应急。
 
 ```bash
-sudo pacman -Rn -- eww gtk-layer-shell anyrun swaync swaybg swayidle cliphist wlsunset
+sudo pacman -R -- eww gtk-layer-shell anyrun swaync swaybg swayidle cliphist wlsunset
 ```
 
 > **关于 PAM 锁屏兼容性**：卸载 `swaylock` 会移除 `/etc/pam.d/swaylock`。`niridesk-lock` 与 `niridesk-sys::pam` 内置三级无特权回退探测（`/etc/pam.d/niridesk-lock` $\rightarrow$ `/etc/pam.d/swaylock` $\rightarrow$ `util-linux` 自带的 `/etc/pam.d/login`），解锁链路始终可用。
@@ -101,11 +101,11 @@ sudo pacman -Rn -- eww gtk-layer-shell anyrun swaync swaybg swayidle cliphist wl
 
 ## 3. 可选官方仓库增强包与系统级切换（零 AUR 依赖）
 
-核心桌面依赖（含 `mpv`（提供 `libmpv`）、`tesseract`、`tesseract-data-eng`、`qt6ct`、`papirus-icon-theme`、`xdg-desktop-portal-gnome`）已全部纳入 `packages.txt`（**0 必需 AUR 包**）。如需额外开启硬件屏幕录制 (`Mod+Shift+R`)、简体中文 OCR 字库、`sched_ext` 调度器、GameMode、ZRAM、硬件传感器或 `greetd` 原生登录，可按硬件与需求从 Arch 官方 `extra` 仓库选装（也可在 `niridesk-studio` 内直接浏览可选增强工具与终端安装命令）：
+核心桌面仅依赖 `packages.txt` 列出的官方仓库必需包。截图与剪贴板可在未安装文字识别引擎时正常使用。需要文字识别时可选装 `tesseract` 和对应语言包。录屏、性能调度、传感器、开发工具和登录管理器也可按需选择。以下为可选套装示例。
 
 ```bash
 # 通用现代开发与桌面伴侣（按需增删）：
-sudo pacman -Syu --needed -- greetd nautilus yazi zed neovim fd fzf lazygit rust-analyzer lua-language-server doggo power-profiles-daemon scx-scheds gamemode earlyoom zram-generator lm_sensors nvtop btop ffmpeg tesseract-data-chi_sim pacman-contrib mangohud
+sudo pacman -Syu --needed -- greetd nautilus yazi zed neovim fd fzf lazygit rust-analyzer lua-language-server doggo power-profiles-daemon scx-scheds gamemode earlyoom zram-generator lm_sensors nvtop btop ffmpeg tesseract tesseract-data-eng tesseract-data-chi_sim pacman-contrib mangohud
 
 # 按实际显卡选装驱动/遥测伴侣（仅安装本机存在的硬件对应包）：
 # Intel:  intel-media-driver mesa

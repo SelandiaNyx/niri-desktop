@@ -19,7 +19,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use niridesk_ipc::stage::{
+use niridesk_protocol::stage::{
     MAX_STAGE_ICON_PIXELS, MAX_STAGE_TRAY_ICON_PX, StageRailState, StageRailTrayItem,
 };
 

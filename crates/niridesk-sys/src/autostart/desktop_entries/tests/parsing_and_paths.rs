@@ -52,20 +52,19 @@ fn ini_parse_localize_enabled_render_and_upsert_handle_edge_cases() {
     assert!(!fields_enabled_state(&disabled));
     disabled.clear();
     disabled.insert("X-GNOME-Autostart-enabled".into(), "FaLsE".into());
-    assert!(!fields_enabled_state(&disabled));
+    assert!(fields_enabled_state(&disabled));
 
     // Reject empty or control/Bidi-only Name or Exec.
     assert!(render_new_autostart_desktop_file(&sample_app("\u{202E}\n\0", "app")).is_err());
     assert!(render_new_autostart_desktop_file(&sample_app("App", "\x07\u{200B}")).is_err());
 
-    let rendered =
-        render_new_autostart_desktop_file(&sample_app("My\nApp", "/usr/bin/app\nHidden=true\0"))
-            .unwrap();
+    assert!(render_new_autostart_desktop_file(&sample_app("My\nApp", "/usr/bin/app\nHidden=true\0")).is_err());
+    let rendered = render_new_autostart_desktop_file(&sample_app("My\nApp", "/usr/bin/app")).unwrap();
     assert!(rendered.contains("Name=MyApp\n"));
     assert!(rendered.contains("Name[zh_CN]=示例应用\n"));
     assert!(rendered.contains("Comment=Demo app\n"));
     assert!(rendered.contains("Comment[zh_CN]=说明内容\n"));
-    assert!(rendered.contains("Exec=/usr/bin/appHidden=true\n"));
+    assert!(rendered.contains("Exec=/usr/bin/app\n"));
     assert!(rendered.contains("Icon=sample-icon\n"));
     assert!(rendered.contains("Path=/opt/sample\n"));
     assert!(rendered.contains("Terminal=true\n"));
@@ -82,22 +81,10 @@ fn ini_parse_localize_enabled_render_and_upsert_handle_edge_cases() {
         "[Desktop Entry]\nType=Application\nExec=foo\nHidden=false\nX-GNOME-Autostart-enabled=true\n[Desktop Action A]\nExec=bar\n"
     );
 
-    let upserted_fallback = upsert_desktop_autostart_flags("Exec=orphan\n", true, false);
-    assert_eq!(
-        upserted_fallback,
-        "[Desktop Entry]\nType=Application\nHidden=true\nX-GNOME-Autostart-enabled=false\nExec=orphan\n"
-    );
-
-    let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
-    let upserted_clean = upsert_desktop_autostart_flags(
-        &format!("[Desktop Entry]\nName=App{bidi_all}\r\0\x1b\nExec=/usr/bin/app\n"),
-        false,
-        true,
-    );
-    assert_eq!(
-        upserted_clean,
-        "[Desktop Entry]\nName=App\nExec=/usr/bin/app\nHidden=false\nX-GNOME-Autostart-enabled=true\n"
-    );
+    // Ambiguous input must fail before the lossless patcher runs.
+    for invalid in ["Exec=orphan\n", "[Desktop Entry]\nName=App\0\nExec=cmd\n"] {
+        assert!(super::super::ini_codec::checked_fields(invalid).is_err());
+    }
 }
 
 #[test]
@@ -260,7 +247,7 @@ fn resolve_localized_field_and_enabled_state_cover_full_fallback_chains() {
         "X-GNOME-Autostart-enabled".to_string(),
         "  FaLsE ".to_string(),
     );
-    assert!(!fields_enabled_state(&gnome_false));
+    assert!(fields_enabled_state(&gnome_false));
 
     let mut non_bool = HashMap::new();
     non_bool.insert("Hidden".to_string(), "1".to_string());
@@ -298,11 +285,7 @@ fn render_and_upsert_handle_optional_omission_duplicates_spacing_and_crlf()
         "[Desktop Entry]\nType=Application\nName=Minimal\nExec=/usr/bin/minimal\nHidden=false\nX-GNOME-Autostart-enabled=true\n"
     );
 
-    assert_eq!(
-        upsert_desktop_autostart_flags("", true, false),
-        "[Desktop Entry]\nType=Application\nHidden=true\nX-GNOME-Autostart-enabled=false\n"
-    );
-
+    assert!(super::super::ini_codec::checked_fields("").is_err());
     let complex = "\
 [Other]\r
 Hidden=true\r
@@ -322,18 +305,19 @@ X-GNOME-Autostart-enabled=false\r
     assert_eq!(
         upserted,
         concat!(
-            "[Other]\n",
-            "Hidden=true\n",
-            "[Desktop Entry]\n",
-            "  Name=Spaced  \n",
-            "hidden=true\n",
-            "OnlyShowIn=GNOME;\n",
-            "NotShowIn=KDE;\n",
-            "Hidden=false\n",
-            "X-GNOME-Autostart-enabled=true\n",
-            "[Desktop Action Alt]\n",
-            "Hidden=true\n",
-            "X-GNOME-Autostart-enabled=false\n",
+            "[Other]\r\n",
+            "Hidden=true\r\n",
+            "[Desktop Entry]\r\n",
+            "  Name=Spaced  \r\n",
+            "hidden=true\r\n",
+            "OnlyShowIn=GNOME;\r\n",
+            "NotShowIn=KDE;\r\n",
+            "Type=Application\r\n",
+            "Hidden=false\r\n",
+            "X-GNOME-Autostart-enabled=true\r\n",
+            "[Desktop Action Alt]\r\n",
+            "Hidden=true\r\n",
+            "X-GNOME-Autostart-enabled=false\r\n",
         )
     );
     Ok(())

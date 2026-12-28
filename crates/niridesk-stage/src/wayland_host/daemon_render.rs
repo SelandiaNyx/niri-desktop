@@ -14,7 +14,7 @@
 
 use std::time::Instant;
 
-use niridesk_ipc::stage::{StageEvent, StageRole};
+use niridesk_protocol::stage::{StageEvent, StageRole};
 
 use crate::rail::rail_edge_margin_px;
 

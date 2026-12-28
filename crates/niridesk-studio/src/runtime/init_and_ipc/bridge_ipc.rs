@@ -20,26 +20,14 @@ use niridesk_sys::NiriOutput;
 
 use crate::runtime::hydrate::{hydrate_all_domains_async, primary_niri_output};
 
+use super::types::{PreparedStudio, StudioServices};
 use super::{StudioInitialData, StudioRuntime};
 
 impl StudioRuntime {
     /// Construct the runtime AND complete full system hydration (used by `--self-test` and
     /// `--render-screenshots` so every domain renders live hardware, wallpaper, and audit data).
-    pub fn initialize(read_only_mode: bool) -> (Self, StudioInitialData) {
-        let (runtime, fast) = Self::initialize_fast(read_only_mode);
-        let fut = runtime.build_hydration_future(fast);
-        let hydrated = runtime.tokio_rt.block_on(fut);
-
-        if let Some(scale) = primary_niri_output(
-            &hydrated.niri_outputs,
-            hydrated.primary_output_name.as_deref(),
-        )
-        .and_then(|o| o.logical.as_ref().map(|l| l.scale))
-        .filter(|s| s.is_finite() && (0.5..=4.0).contains(s))
-        {
-            runtime.theme_state.borrow_mut().output_scale = scale;
-        }
-        (runtime, hydrated)
+    pub fn initialize(read_only_mode: bool) -> std::io::Result<(Self, StudioInitialData)> {
+        Ok(Self::prepare(read_only_mode)?.hydrate().attach())
     }
 
     /// Resolve the focused/active primary output before falling back to alphabetical `first()`.
@@ -49,7 +37,28 @@ impl StudioRuntime {
     ) -> Option<&'a NiriOutput> {
         primary_niri_output(outputs, preferred_name)
     }
+}
 
+impl PreparedStudio {
+    /// A deterministic export needs all data before its first frame. The blocking
+    /// wait here is confined to a worker or a synchronous diagnostic process.
+    pub(crate) fn hydrate(mut self) -> Self {
+        let future = self.services.build_hydration_future(self.initial);
+        self.initial = self.services.tokio_rt.block_on(future);
+        if let Some(scale) = primary_niri_output(
+            &self.initial.niri_outputs,
+            self.initial.primary_output_name.as_deref(),
+        )
+        .and_then(|o| o.logical.as_ref().map(|l| l.scale))
+        .filter(|s| s.is_finite() && (0.5..=4.0).contains(s))
+        {
+            self.theme.output_scale = scale;
+        }
+        self
+    }
+}
+
+impl StudioServices {
     /// Build a `Send + 'static` future that probes all async D-Bus, IPC, PipeWire, `/proc`,
     /// Steam Workshop `431960`, systemd, and 7-Layer Health Audit backends concurrently off the UI thread.
     pub fn build_hydration_future(
@@ -80,7 +89,9 @@ impl StudioRuntime {
             .await
         }
     }
+}
 
+impl StudioRuntime {
     /// Spawn a background Tokio future and deliver its result onto the GTK main thread.
     pub fn spawn_on_main<T, Fut, F>(&self, fut: Fut, on_done: F)
     where

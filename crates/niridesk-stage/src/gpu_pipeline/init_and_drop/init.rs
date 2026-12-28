@@ -18,7 +18,7 @@ use std::ffi::c_void;
 use niridesk_design::color_field::{
     ColorFieldDamper, ColorFieldDampingConfig, SAMPLE_HEIGHT, SAMPLE_WIDTH,
 };
-use niridesk_ipc::stage::{StageDisplayPrefs, StageRole};
+use niridesk_protocol::stage::{StageDisplayPrefs, StageRole};
 
 use crate::ffi::gles::{
     GL_CLAMP_TO_EDGE, GL_DYNAMIC_DRAW, GL_LINEAR, GL_NO_ERROR, GL_PIXEL_PACK_BUFFER, GL_RGBA,

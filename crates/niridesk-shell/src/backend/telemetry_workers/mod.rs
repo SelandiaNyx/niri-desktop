@@ -226,7 +226,7 @@ impl TelemetryState {
         }
 
         let clipboard_daemon =
-            start_clipboard_daemon(allow_compositor_connect, ui_tx.clone(), bg_tasks);
+            start_clipboard_daemon(allow_compositor_connect, ui_tx.clone());
         let (inh_tx, inh_rx) = watch::channel(false);
         let idle_watcher = start_idle_watcher(
             ephemeral,

@@ -5,12 +5,9 @@
 //! Existing D-Bus/helper tests in sibling `dbus_services/tests.rs` remain untouched verbatim.
 
 use std::collections::HashMap;
-use std::env;
-use std::fs::{self, DirBuilder};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -47,32 +44,7 @@ const MAX_HELPER_LINES: usize = 128;
 const MAX_HELPER_LINE_BYTES: usize = 4096;
 const MAX_HELPER_PROMPTS: usize = 8;
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(tag: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!(
-            "niridesk-polkit-agent-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&path)
-            .expect("create private temp dir");
-        Self(path)
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::fs_safe::sockets::SocketWorkspace;
 
 #[test]
 fn sanitize_display_fields_strips_bidi_and_preserves_raw_identifiers() {
@@ -392,10 +364,10 @@ async fn pending_registry_cancel_disarm_token_mismatch_and_try_drain() {
 
 #[test]
 fn helper_path_hygiene_rejects_symlinks_and_writable_binaries() {
-    let dir = TempDirGuard::new("hygiene");
-    let sock_path = dir.0.join("agent-helper.socket");
+    let dir = SocketWorkspace::new().unwrap();
+    let sock_path = dir.join("agent-helper.socket");
     let _listener = UnixListener::bind(&sock_path).expect("bind test unix socket");
-    let sock_link = dir.0.join("sock-link");
+    let sock_link = dir.join("sock-link");
     symlink(&sock_path, &sock_link).expect("symlink socket");
 
     let sock_meta = fs::symlink_metadata(&sock_path).expect("socket meta");
@@ -403,14 +375,14 @@ fn helper_path_hygiene_rejects_symlinks_and_writable_binaries() {
     assert!(is_trusted_helper_socket_meta(&sock_meta, false));
     assert!(!is_trusted_helper_socket_meta(&sock_link_meta, false));
 
-    let dir_meta = fs::symlink_metadata(&dir.0).expect("dir meta");
+    let dir_meta = fs::symlink_metadata(dir.path()).expect("dir meta");
     assert!(!is_trusted_helper_socket_meta(&dir_meta, false));
     assert!(!is_trusted_helper_binary_meta(&dir_meta, false));
 
-    let bin_path = dir.0.join("polkit-agent-helper-1");
+    let bin_path = dir.join("polkit-agent-helper-1");
     fs::write(&bin_path, b"#!/bin/sh\n").expect("write mock helper");
     fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).expect("chmod 755");
-    let bin_link = dir.0.join("bin-link");
+    let bin_link = dir.join("bin-link");
     symlink(&bin_path, &bin_link).expect("symlink bin");
 
     let bin_meta = fs::symlink_metadata(&bin_path).expect("bin meta");

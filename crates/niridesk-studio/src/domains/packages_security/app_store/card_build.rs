@@ -14,7 +14,7 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{CuratedAppCategory, probe_curated_app_store};
+use niridesk_sys::CuratedAppCategory;
 
 use super::filters::{
     filter_curated_apps, format_store_filter_summary, format_store_installed_badge,
@@ -43,8 +43,8 @@ pub(in crate::domains::packages_security) fn build_app_store_card(
         tr(loc, "精选软件商店", "Curated App Store"),
         Some(tr(
             loc,
-            "严选日常高频开源与主流桌面软件，直接展示原始软件名，支持按分类检索并通过 Polkit 或 AUR 助手一键安装卸载。",
-            "Hand-picked mainstream desktop software using original app names, with instant category filtering and one-click Polkit or AUR install/removal.",
+            "按分类查找应用。安装或卸载前可查看将受影响的软件包，社区软件由本机助手处理。",
+            "Browse by category and review affected packages before installing or removing apps. Community builds use your local helper.",
         )),
     );
 
@@ -200,7 +200,7 @@ pub(in crate::domains::packages_security) fn build_app_store_card(
         })
     };
 
-    *hooks.refresh_store_ui.borrow_mut() = Some(Rc::clone(&render_store));
+    DomainSyncHooks::bind_renderer(&hooks.refresh_store_ui, &render_store);
     {
         let hook_slot = Rc::clone(&hooks.refresh_store_ui);
         store_card.connect_destroy(move |_| {
@@ -231,51 +231,7 @@ pub(in crate::domains::packages_security) fn build_app_store_card(
         });
     }
 
-    {
-        let rt_c = runtime.clone();
-        let coord_c = coord.clone();
-        let shared_c = shared.clone();
-        let render_fn = Rc::clone(&render_store);
-        refresh_btn.connect_clicked(move |btn| {
-            btn.set_sensitive(false);
-            let btn_w = btn.downgrade();
-            let shared_done = shared_c.clone();
-            let render_done = Rc::clone(&render_fn);
-            let coord_done = coord_c.clone();
-            coord_c.spawn_scoped(
-                &rt_c,
-                async move {
-                    tokio::task::spawn_blocking(probe_curated_app_store)
-                        .await
-                        .map_err(|e| e.to_string())
-                },
-                move |res| {
-                    if let Some(btn_done) = btn_w.upgrade() {
-                        btn_done.set_sensitive(true);
-                    }
-                    match res {
-                        Ok(entries) => {
-                            *shared_done.curated_entries.borrow_mut() = entries;
-                            shared_done.curated_loaded.set(true);
-                            render_done();
-                            coord_done.toast(tr(
-                                loc,
-                                "已刷新精选软件安装状态。",
-                                "Refreshed curated app store status.",
-                            ));
-                        }
-                        Err(err) => {
-                            let msg = match loc {
-                                UiLocale::ZhCn => format!("刷新精选软件商店失败：{err}"),
-                                UiLocale::EnUs => format!("Failed refreshing curated store: {err}"),
-                            };
-                            coord_done.toast(&msg);
-                        }
-                    }
-                },
-            );
-        });
-    }
+    super::super::catalog_sync::wire_refresh(&refresh_btn, runtime, coord, shared, hooks, loc);
 
     store_card
 }

@@ -8,16 +8,14 @@
 //! per-read/per-write timeouts, handles `RecvError::Lagged` without dropping subscribers, and
 //! unlinks the socket path on shutdown/drop only when its `(dev, ino)` still matches ownership.
 
-use std::fs;
 use std::future::Future;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::net::UnixListener;
+use super::listener::{PrivateListener, SocketCleanup};
 use tokio::sync::{Semaphore, broadcast, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::current_uid;
 use crate::framing::{WireCodec, read_frame, write_frame};
@@ -34,28 +32,16 @@ const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct IpcServerHandle {
     shutdown_tx: watch::Sender<bool>,
     join: Option<JoinHandle<()>>,
-    owned_socket: Option<(PathBuf, u64, u64)>,
+    owned_socket: Option<SocketCleanup>,
 }
 
 impl IpcServerHandle {
-    fn unlink_if_owned(&mut self) {
-        let Some((path, expected_dev, expected_ino)) = self.owned_socket.take() else {
-            return;
-        };
-        if let Ok(meta) = fs::symlink_metadata(&path)
-            && meta.file_type().is_socket()
-            && meta.uid() == current_uid()
-            && meta.dev() == expected_dev
-            && meta.ino() == expected_ino
-        {
-            let _ = fs::remove_file(&path);
-        }
-    }
-
     /// Signal the server + active client tasks to stop, remove the owned socket path, and await exit.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
-        self.unlink_if_owned();
+        if let Some(owned) = self.owned_socket.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(owned)).await;
+        }
         if let Some(join) = self.join.take() {
             let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
         }
@@ -65,7 +51,7 @@ impl IpcServerHandle {
 impl Drop for IpcServerHandle {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
-        self.unlink_if_owned();
+        drop(self.owned_socket.take());
         if let Some(join) = self.join.take() {
             join.abort();
         }
@@ -87,7 +73,7 @@ pub(super) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
 /// Spawn an asynchronous multi-client IPC server task handling both request/response RPC
 /// and `SubscribeEvents` push streams, replying in each client's chosen `WireCodec`.
 pub fn spawn_ipc_server<H, Fut>(
-    listener: UnixListener,
+    listener: impl Into<PrivateListener>,
     event_tx: broadcast::Sender<DaemonEvent>,
     handler: H,
 ) -> JoinHandle<()>
@@ -102,7 +88,7 @@ where
 /// Spawn a managed IPC server returning an [`IpcServerHandle`] that gracefully cancels active
 /// connections and unlinks `socket_path` on shutdown only if its `(dev, ino)` still matches.
 pub fn spawn_ipc_server_with_shutdown<H, Fut>(
-    listener: UnixListener,
+    listener: impl Into<PrivateListener>,
     socket_path: Option<&Path>,
     event_tx: broadcast::Sender<DaemonEvent>,
     handler: H,
@@ -111,12 +97,7 @@ where
     H: Fn(DaemonRequest) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = DaemonResponse> + Send + 'static,
 {
-    let owned_socket = socket_path.and_then(|p| {
-        let meta = fs::symlink_metadata(p).ok()?;
-        meta.file_type()
-            .is_socket()
-            .then(|| (p.to_path_buf(), meta.dev(), meta.ino()))
-    });
+    let (listener, owned_socket) = listener.into().split(socket_path);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let join = spawn_ipc_server_loop(listener, event_tx, handler, shutdown_rx);
     IpcServerHandle {
@@ -127,7 +108,7 @@ where
 }
 
 fn spawn_ipc_server_loop<H, Fut>(
-    listener: UnixListener,
+    listener: impl Into<PrivateListener>,
     event_tx: broadcast::Sender<DaemonEvent>,
     handler: H,
     shutdown_rx: watch::Receiver<bool>,
@@ -148,7 +129,7 @@ where
 }
 
 pub(crate) fn spawn_ipc_server_loop_with_limits<H, Fut>(
-    listener: UnixListener,
+    listener: impl Into<PrivateListener>,
     event_tx: broadcast::Sender<DaemonEvent>,
     handler: H,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -160,13 +141,16 @@ where
     H: Fn(DaemonRequest) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = DaemonResponse> + Send + 'static,
 {
+    let listener = listener.into().into_inner();
     let handler = Arc::new(handler);
     let conn_limit = Arc::new(Semaphore::new(max_clients.max(1)));
     let own_uid = current_uid();
     tokio::spawn(async move {
-        let mut active_clients: Vec<JoinHandle<()>> = Vec::new();
+        // Dropping the accept task must cancel every outstanding RPC, including
+        // a handler waiting indefinitely when the unmanaged server is aborted.
+        let mut active_clients = JoinSet::new();
         loop {
-            active_clients.retain(|h| !h.is_finished());
+            while active_clients.try_join_next().is_some() {}
             let accepted = tokio::select! {
                 biased;
                 _ = wait_for_shutdown(&mut shutdown_rx) => break,
@@ -210,7 +194,7 @@ where
             let handler = Arc::clone(&handler);
             let event_tx = event_tx.clone();
             let mut client_shutdown = shutdown_rx.clone();
-            let client_task = tokio::spawn(async move {
+            active_clients.spawn(async move {
                 let _permit = permit;
                 loop {
                     let frame_res = tokio::select! {
@@ -282,7 +266,9 @@ where
                                     }
                                 }
                                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                                    tracing::debug!("IPC event subscriber lagged by {skipped} events");
+                                    tracing::debug!(
+                                        "IPC event subscriber lagged by {skipped} events"
+                                    );
                                 }
                                 Err(broadcast::error::RecvError::Closed) => return,
                             }
@@ -310,19 +296,11 @@ where
                     }
                 }
             });
-            active_clients.push(client_task);
         }
-        let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
-        for mut client in active_clients {
-            if client.is_finished() {
-                continue;
-            }
-            if tokio::time::timeout_at(drain_deadline, &mut client)
-                .await
-                .is_err()
-            {
-                client.abort();
-            }
-        }
+        let _ = tokio::time::timeout(Duration::from_millis(250), async {
+            while active_clients.join_next().await.is_some() {}
+        })
+        .await;
+        // JoinSet aborts clients that did not drain within the grace period.
     })
 }

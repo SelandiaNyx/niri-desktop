@@ -19,7 +19,7 @@ use niridesk_sys::{
 };
 
 use super::helpers::{
-    TargetHelper, build_aur_helper_argv, format_aur_helper_tile_copy, format_aur_pref_copy,
+    TargetHelper, format_aur_helper_tile_copy, format_aur_pref_copy,
     format_aur_status_badge, format_toolchain_chip_state, validate_aur_url_input,
 };
 use crate::domains::BadgeKind;
@@ -397,27 +397,12 @@ fn aur_url_input_rejects_all_17_canonical_bidi_controls_and_internal_unicode_ws(
 }
 
 #[test]
-fn build_aur_helper_argv_preserves_safe_positional_script_invariants() {
+fn helper_actions_start_with_review_instead_of_an_implicit_system_upgrade() {
     for choice in [AurHelperChoice::ParuBin, AurHelperChoice::YayBin] {
-        let argv = build_aur_helper_argv(choice);
-        assert!(argv.len() >= 6, "argv too short: {argv:?}");
-        let tail = &argv[argv.len() - 6..];
-        assert_eq!(tail[0], "bash");
-        assert_eq!(tail[1], "-c");
-        let script = &tail[2];
-        assert_eq!(tail[3], "_");
-        assert_eq!(tail[4], choice.aur_git_url());
-        assert_eq!(tail[5], choice.package_name());
-        assert!(tail[4].starts_with("https://aur.archlinux.org/"));
-
-        assert!(script.contains("pacman -Syu --needed"));
-        assert!(!script.contains("pacman -Sy "));
-        assert!(!script.contains("pacman -Rns"));
-        assert!(script.contains("mktemp -d"));
-        assert!(script.contains("trap 'rm -rf -- \"$tmpdir\"' EXIT"));
-        assert!(script.contains("git clone --depth 1 -- \"$url\""));
-        assert!(!script.contains(choice.aur_git_url()));
-        assert!(!script.contains(choice.package_name()));
+        let (_, _, zh) = format_aur_helper_tile_copy(choice, UiLocale::ZhCn);
+        let (_, _, en) = format_aur_helper_tile_copy(choice, UiLocale::EnUs);
+        assert!(zh.contains("审阅") && en.contains("Review"));
+        assert!(zh.contains(choice.binary_name()) && en.contains(choice.binary_name()));
     }
 }
 

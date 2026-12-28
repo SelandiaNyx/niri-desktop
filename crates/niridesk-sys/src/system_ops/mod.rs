@@ -302,11 +302,12 @@ pub use notification_rules::{
     NotificationEvalInput, NotificationRule, NotificationRuleAction, NotificationRuleDecision,
     NotificationRuleEngine, validate_notification_regex,
 };
+pub(crate) use storage_and_packages::check_updates;
 pub use storage_and_packages::{
-    ArchPackageReport, ContainerVirtReport, InstalledPackageInfo, JournalLogEntry,
+    ArchPackageReport, RepositoryUpdateStatus, ContainerVirtReport, InstalledPackageInfo, JournalLogEntry,
     JournalLogFilter, OptionalToolInfo, RemoteSecurityReport, RemovableDriveInfo, SafeCacheTarget,
     StorageOverview, SystemdServiceInfo, SystemdUnitAction, UserCacheInspection,
-    build_terminal_install_command, build_terminal_uninstall_command, clean_specific_cache_dir,
+    clean_specific_cache_dir,
     clean_user_cache, control_systemd_user_unit, detect_optional_tools, inspect_user_caches,
     list_systemd_services, parse_journalctl_json_lines, parse_pacman_desc_entry,
     parse_ufw_conf_enabled, probe_arch_packages, probe_containers_and_virt,

@@ -30,7 +30,7 @@ use crate::domains::{DomainCoordinator, safe_icon, set_pointer};
 use crate::i18n_helpers::localize_gtk_stock_chrome;
 use crate::runtime::{StudioInitialData, StudioRuntime};
 use crate::search_jump::{JumpItem, build_jump_catalog};
-use crate::style::{archetype_css_class, generate_studio_css};
+use crate::style::{apply_studio_style, archetype_css_class};
 
 pub(super) fn build_domain_page(
     tab: StudioTab,
@@ -336,7 +336,7 @@ pub(super) fn build_rebuild_all_fn(ctx: RebuildUiCtx<'_>) -> Rc<dyn Fn()> {
                     if let Some(rm) = reduced_motion_w.upgrade() {
                         rm.set(new_cfg.reduced_motion);
                     }
-                    prov_c.load_from_string(&generate_studio_css(&new_cfg.resolved));
+                    apply_studio_style(&prov_c, &new_cfg.resolved);
                     if let Some(mb) = mode_btn_weak.upgrade() {
                         let tip = hdr_mode_tip(new_cfg.mode, new_cfg.locale);
                         if let Some(mi) = mode_icon_weak.upgrade() {
@@ -382,6 +382,6 @@ pub(super) fn build_rebuild_all_fn(ctx: RebuildUiCtx<'_>) -> Rc<dyn Fn()> {
             } else {
                 prev_transition
             });
-            prov.load_from_string(&generate_studio_css(&cfg.resolved));
+            apply_studio_style(&prov, &cfg.resolved);
         })
 }

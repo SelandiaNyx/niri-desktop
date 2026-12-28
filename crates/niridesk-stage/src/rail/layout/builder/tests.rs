@@ -3,7 +3,7 @@
 //! dark/light palette & hover emission, Bidi/control title guards, and squircle scanlines.
 
 use niridesk_design::{ColorMode, EyeCareMode, default_preset};
-use niridesk_ipc::stage::{
+use niridesk_protocol::stage::{
     StageRailApp, StageRailCapsule, StageRailState, StageRailTrayItem, StageRailUiIcon,
     StageRailWorkspace,
 };

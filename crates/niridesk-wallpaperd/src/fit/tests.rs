@@ -119,8 +119,8 @@ fn layer_lossy_as_str_and_wlr_mapping() {
     assert_eq!(WallpaperLayer::parse_lossy("unknown"), WallpaperLayer::Background);
     assert_eq!(WallpaperLayer::Background.as_str(), "background");
     assert_eq!(WallpaperLayer::Bottom.as_str(), "bottom");
-    assert!(matches!(WallpaperLayer::Background.to_wlr_layer(), Layer::Background));
-    assert!(matches!(WallpaperLayer::Bottom.to_wlr_layer(), Layer::Bottom));
+    assert!(matches!(crate::fit::to_wlr_layer(WallpaperLayer::Background), Layer::Background));
+    assert!(matches!(crate::fit::to_wlr_layer(WallpaperLayer::Bottom), Layer::Bottom));
 }
 
 #[test]

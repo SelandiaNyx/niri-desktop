@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use niridesk_wallpaperd::{
+use niridesk_ipc::wallpaper::{
     LoadRequest as WallpaperdLoadRequest, WallpaperLayer as WallpaperdLayer,
     normalize_output_target,
 };

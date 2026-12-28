@@ -51,7 +51,7 @@ pub struct RepoSearchResult {
     pub is_aur: bool,
 }
 
-fn is_valid_repo_prefix(repo: &str) -> bool {
+pub(super) fn is_valid_repo_prefix(repo: &str) -> bool {
     !repo.is_empty()
         && repo.len() <= 64
         && repo

@@ -5,13 +5,12 @@ use std::os::unix::fs::symlink;
 use std::time::Duration;
 
 use niridesk_design::{ColorMode, EyeCareMode};
-use niridesk_ipc::stage::{
+use niridesk_protocol::stage::{
     StageDisplayPrefs, StageEvent, StageOsdState, StageOsdTone, StageRailAction,
     StageRailOutputPolicy, StageRailState, StageRailTrayItem, StageRequest, StageResponse,
     StageRole, StageTooltipState, StageWallpaperFitMode, decode_rgba_base64, encode_rgba_base64,
 };
 
-use super::SelfTestTempDir;
 use crate::cli::StageEdge;
 use crate::ffi::image_io::probe_image_codecs;
 use crate::ffi::pipewire::{
@@ -23,10 +22,16 @@ use crate::ipc_server::StageIpcServer;
 use crate::output_manager::OutputManager;
 use crate::overlay_layout::{build_osd_scene, build_tooltip_scene};
 use crate::rail::{StageRailController, target_icon_phys_px};
+use niridesk_fs::sockets::SocketWorkspace;
 
 pub(super) fn check_passive_pipewire_fft_and_silence_gate() -> Result<String, String> {
     let keys: Vec<&str> = PASSIVE_MONITOR_PROPERTIES.iter().map(|(k, _)| *k).collect();
-    for forbidden in ["node.latency", "node.force-quantum", "node.rate", "node.force-rate"] {
+    for forbidden in [
+        "node.latency",
+        "node.force-quantum",
+        "node.rate",
+        "node.force-rate",
+    ] {
         if keys.contains(&forbidden) {
             return Err(format!(
                 "passive PipeWire properties contain forbidden key '{forbidden}'"
@@ -65,9 +70,9 @@ pub(super) fn check_passive_pipewire_fft_and_silence_gate() -> Result<String, St
         .max_by(|x, y| x.1.total_cmp(y.1))
         .ok_or_else(|| "empty FFT bands".to_string())?;
     let expected_bin = freq * FFT_WINDOW_LEN as f32 / sample_rate;
-    let expected_band =
-        (FFT_BAND_COUNT as f32 * expected_bin.ln() / (FFT_WINDOW_LEN as f32 * 0.5).ln()).round()
-            as isize;
+    let expected_band = (FFT_BAND_COUNT as f32 * expected_bin.ln()
+        / (FFT_WINDOW_LEN as f32 * 0.5).ln())
+    .round() as isize;
     if peak_val < 0.6 || (peak_band as isize - expected_band).abs() > 1 {
         return Err(format!(
             "440 Hz FFT peak mismatch: band={peak_band} expected~={expected_band} val={peak_val}"
@@ -145,7 +150,7 @@ pub(super) fn check_ipc_protocol_and_image_codecs() -> Result<String, String> {
         return Err("StageEvent JSON round-trip mismatch".to_string());
     }
 
-    let dir_guard = SelfTestTempDir::new("selftest-ipc")?;
+    let dir_guard = SocketWorkspace::new().map_err(|err| err.to_string())?;
     let dir = dir_guard.path();
     let target = dir.join("target.txt");
     let link = dir.join("stage.sock");
@@ -198,10 +203,7 @@ pub(super) fn check_text_atlas_tray_cache_and_rail_idle() -> Result<String, Stri
     }
 
     let mut fb = TextAtlas::new_fallback_only(120, 16);
-    if fb
-        .get_or_rasterize("ND", 12.0, true, true, color)
-        .is_none()
-    {
+    if fb.get_or_rasterize("ND", 12.0, true, true, color).is_none() {
         return Err("fallback bitmap rasterizer failed".to_string());
     }
 

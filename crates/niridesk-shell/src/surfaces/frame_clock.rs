@@ -10,10 +10,54 @@
 //! What this file does NOT own: surface anchoring, weak focus grabs (`anchoring_and_focus.rs`),
 //! or widget traversal/icon helpers (`tree_and_icons.rs`).
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gtk4::prelude::*;
 use gtk4_layer_shell::{KeyboardMode, LayerShell};
+
+fn needs_event_frame_completion(major: u32, minor: u32, micro: u32) -> bool {
+    matches!((major, minor, micro), (4, 24, 0..=2))
+}
+
+/// GTK 4.24.0–4.24.2 starts a timing record even for FLUSH_EVENTS alone, but only
+/// schedules AFTER_PAINT for visual phases. A pointer or scroll event with no damage
+/// can thus leave PREPARING in the history until the next Wayland callback thaws the
+/// clock. GTK then warns in gdk_frame_timings_throttling_hint(), and retirement may
+/// wait for a frame that was never submitted. See gdkframeclock.c in GTK 4.24.2,
+/// gdk_frame_clock_run_before_paint() and gdk_frame_clock_run_after_paint().
+///
+/// Request the missing phase inside the *existing* flush. The clock coalesces it with
+/// any visual update in this cycle. This does not start an animation or queue a draw.
+/// Layer windows can be unrealized and reused, so the hook follows their frame clock.
+pub(super) fn complete_event_only_frames(window: &gtk4::Window) {
+    if !needs_event_frame_completion(
+        gtk4::major_version(),
+        gtk4::minor_version(),
+        gtk4::micro_version(),
+    ) {
+        return;
+    }
+    let binding = Rc::new(RefCell::new(None));
+    let on_realize = binding.clone();
+    window.connect_realize(move |win| {
+        if let Some(clock) = win.frame_clock() {
+            let handler = clock.connect_flush_events(|clock| {
+                clock.request_phase(gdk4::FrameClockPhase::AFTER_PAINT);
+            });
+            on_realize.replace(Some((clock.downgrade(), handler)));
+        }
+    });
+    window.connect_unrealize(move |_| {
+        let previous = binding.take();
+        if let Some((weak, handler)) = previous
+            && let Some(clock) = weak.upgrade()
+        {
+            clock.disconnect(handler);
+        }
+    });
+}
 
 /// Maximum number of recent `GdkFrameClock` history entries inspected per lifecycle check so
 /// wrapped, corrupted, or huge `history_start..=frame_counter` ranges can never stall the loop.
@@ -97,12 +141,8 @@ pub fn surface_is_frame_preparing<W: IsA<gtk4::Window>>(window: &W) -> bool {
     static GET_RESULT: OnceLock<Option<GetResultFn>> = OnceLock::new();
     let Some(get_result) = *GET_RESULT.get_or_init(|| {
         // SAFETY: `RTLD_DEFAULT` and a static NUL-terminated symbol name are valid for `dlsym`.
-        let ptr = unsafe {
-            libc::dlsym(
-                libc::RTLD_DEFAULT,
-                c"gdk_frame_timings_get_result".as_ptr(),
-            )
-        };
+        let ptr =
+            unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"gdk_frame_timings_get_result".as_ptr()) };
         if ptr.is_null() {
             None
         } else {
@@ -212,7 +252,9 @@ where
 pub fn retire_and_destroy_transient_window(win: gtk4::Window) {
     disarm_window_tooltip_query(&win);
     win.set_opacity(0.0);
-    if gtk4_layer_shell::is_supported() {
+    // Backend support does not imply this particular window was initialized
+    // as a layer surface. Ordinary GTK fallback windows have no layer role.
+    if gtk4_layer_shell::is_supported() && win.is_layer_window() {
         win.set_keyboard_mode(KeyboardMode::None);
     }
     if let Some(surf) = win.surface() {
@@ -220,16 +262,20 @@ pub fn retire_and_destroy_transient_window(win: gtk4::Window) {
         surf.set_input_region(Some(&empty));
     }
     let win_for_destroy = win.clone();
-    unmap_window_when_frame_idle(win, || true, move || {
-        glib::idle_add_local_once(move || {
-            win_for_destroy.destroy();
-        });
-    });
+    unmap_window_when_frame_idle(
+        win,
+        || true,
+        move || {
+            glib::idle_add_local_once(move || {
+                win_for_destroy.destroy();
+            });
+        },
+    );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::bounded_frame_history_range;
+    use super::{bounded_frame_history_range, needs_event_frame_completion};
 
     #[test]
     fn bounded_frame_history_range_caps_and_rejects_invalid_spans() {
@@ -243,5 +289,15 @@ mod tests {
             bounded_frame_history_range(i64::MIN, i64::MAX).map(Iterator::count),
             Some(16)
         );
+    }
+
+    #[test]
+    fn event_only_workaround_is_scoped_to_affected_releases() {
+        for micro in 0..=2 {
+            assert!(needs_event_frame_completion(4, 24, micro));
+        }
+        for (major, minor, micro) in [(4, 12, 0), (4, 22, 2), (4, 24, 3), (4, 26, 0), (5, 0, 0)] {
+            assert!(!needs_event_frame_completion(major, minor, micro));
+        }
     }
 }

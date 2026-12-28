@@ -1,0 +1,16 @@
+# Shared POSIX file and identity primitives. Never pull in a UI, executor or system service.
+[package]
+name = "niridesk-fs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Minimal POSIX filesystem, identity, XDG and private socket path primitives"
+
+[lints]
+workspace = true
+
+[dependencies]
+libc = { workspace = true }
+rustix = { workspace = true, features = ["net"] }

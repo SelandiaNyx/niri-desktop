@@ -481,7 +481,7 @@ fn rasterize_svg_handles_malformed_utf8_nul_and_zero_dimension_svgs() {
     let invalid_utf8: &[u8] = &[0xFF, 0xFE, 0x00, b'<', b's', b'v', b'g', b'>'];
     let whitespace_only: &[u8] = b"   \n\t\r  ";
     let nul_in_svg: &[u8] =
-        br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#fff"/>\0</svg>"##;
+        b"<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><rect width='16' height='16'/>\0</svg>";
     let zero_dim_svg: &[u8] =
         br##"<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" viewBox="0 0 0 0"></svg>"##;
     let empty_svg: &[u8] =
@@ -492,7 +492,7 @@ fn rasterize_svg_handles_malformed_utf8_nul_and_zero_dimension_svgs() {
         assert!(extract_symbolic_alpha_mask_32(bad).is_none());
     }
     // Embedded NUL inside an otherwise valid XML element must not panic.
-    let _ = rasterize_svg_rgba8(nul_in_svg, 16, 16, None);
+    assert!(rasterize_svg_rgba8(nul_in_svg, 16, 16, None).is_none());
     let _ = try_rasterize_svg_in_process(invalid_utf8, 16, 16, None);
 }
 

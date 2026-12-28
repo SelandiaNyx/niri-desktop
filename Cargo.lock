@@ -1165,6 +1165,7 @@ dependencies = [
  "gtk4-layer-shell",
  "libc",
  "niridesk-design",
+ "niridesk-fs",
  "niridesk-wayland",
  "pango",
  "serde",
@@ -1182,6 +1183,7 @@ dependencies = [
  "flate2",
  "libc",
  "niridesk-design",
+ "niridesk-fs",
  "niridesk-ipc",
  "serde",
  "serde_json",
@@ -1203,6 +1205,14 @@ dependencies = [
  "serde",
  "thiserror",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "niridesk-fs"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "rustix",
 ]
 
 [[package]]
@@ -1235,6 +1245,8 @@ version = "0.2.0"
 dependencies = [
  "bincode",
  "libc",
+ "niridesk-fs",
+ "niridesk-protocol",
  "serde",
  "serde_json",
  "thiserror",
@@ -1263,6 +1275,14 @@ dependencies = [
  "tracing",
  "wayland-client",
  "wayland-protocols",
+]
+
+[[package]]
+name = "niridesk-protocol"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1307,7 +1327,8 @@ version = "0.2.0"
 dependencies = [
  "libc",
  "niridesk-design",
- "niridesk-ipc",
+ "niridesk-fs",
+ "niridesk-protocol",
  "niridesk-wayland",
  "serde",
  "serde_json",
@@ -1350,11 +1371,13 @@ dependencies = [
  "flate2",
  "futures-util",
  "libc",
+ "niridesk-fs",
  "niridesk-ipc",
  "niridesk-wallpaperd",
  "reqwest",
  "ring",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "subtle",
@@ -1372,6 +1395,7 @@ version = "0.2.0"
 dependencies = [
  "libc",
  "niridesk-design",
+ "niridesk-ipc",
  "niridesk-wayland",
  "serde",
  "serde_json",
@@ -1389,7 +1413,6 @@ version = "0.2.0"
 dependencies = [
  "libc",
  "thiserror",
- "tokio",
  "tracing",
  "wayland-client",
  "wayland-protocols",

@@ -54,7 +54,7 @@ load_packages_manifest() {
     )
     (( ${#SUITE_STANDARD_PACKAGES[@]} > 0 )) || SUITE_STANDARD_PACKAGES=(
         firefox evince ffmpeg fish yazi neovim zed btop nvtop fd fzf lazygit git base-devel
-        tesseract-data-chi_sim pacman-contrib lm_sensors cups cups-pdf gamemode mangohud
+        tesseract tesseract-data-eng tesseract-data-chi_sim pacman-contrib lm_sensors cups cups-pdf gamemode mangohud
     )
     (( ${#SUITE_FULL_PACKAGES[@]} > 0 )) || SUITE_FULL_PACKAGES=(
         docker podman libvirt qemu-desktop dnsmasq virt-manager flatpak

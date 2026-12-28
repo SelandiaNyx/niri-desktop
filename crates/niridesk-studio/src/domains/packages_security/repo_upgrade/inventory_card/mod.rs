@@ -24,13 +24,14 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::ArchPackageReport;
 
-use self::actions::{wire_cache_cleanup, wire_check_updates, wire_orphan_cleanup};
-use self::helpers::{
-    RefreshGuardState, WeakInventoryWidgets, sanitize_aur_helper_display,
-};
+use self::actions::{update_orphan_button, wire_check_updates};
+use self::helpers::{RefreshGuardState, WeakInventoryWidgets, sanitize_aur_helper_display};
 use self::sections::{
     build_pkg_summary_grid, populate_optional_tools, populate_pending_updates_expander,
     populate_pkg_summary_grid,
+};
+use super::super::package_actions::{
+    Source, install_button, wire_cache_cleanup, wire_orphan_cleanup,
 };
 use super::super::shared::{AppControlShared, DomainSyncHooks, format_aur_badge_text};
 use super::mirrorlist_card::build_mirrorlist_card;
@@ -46,11 +47,15 @@ pub(in crate::domains::packages_security) fn build_inventory_card(
     loc: UiLocale,
 ) -> gtk4::Box {
     let (pkg_card, pkg_actions, pkg_body) = build_section_card(
-        tr(loc, "软件包统计与安全维护", "Arch Package Summary & Maintenance"),
+        tr(
+            loc,
+            "软件包统计与安全维护",
+            "Arch Package Summary & Maintenance",
+        ),
         Some(tr(
             loc,
-            "只读统计系统已安装包与缓存占用；孤立包与缓存清理在交互式终端内安全执行。",
-            "Read-only pacman statistics and safe interactive terminal maintenance (never runs silent sudo or partial upgrades).",
+            "查看软件包和缓存占用，选择不再需要的依赖。",
+            "Check package and cache usage, then choose which unneeded dependencies to remove.",
         )),
     );
 
@@ -71,17 +76,17 @@ pub(in crate::domains::packages_security) fn build_inventory_card(
     pkg_body.append(&pkg_summary_grid);
 
     let pkg_maint_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let pkg_maint_lbl = gtk4::Label::new(Some(tr(
-        loc,
-        "日常清理维护：",
-        "Package Maintenance:",
-    )));
+    let pkg_maint_lbl = gtk4::Label::new(Some(tr(loc, "日常清理维护：", "Package Maintenance:")));
     pkg_maint_lbl.add_css_class("nd-caption");
     pkg_maint_lbl.set_halign(gtk4::Align::Start);
     pkg_maint_lbl.set_hexpand(true);
 
     let btn_clean_orphans = make_pill_button(tr(loc, "清理孤立依赖", "Clean Orphans"), false);
-    btn_clean_orphans.set_visible(!initial.arch_packages.orphan_packages.is_empty());
+    update_orphan_button(
+        &btn_clean_orphans,
+        &initial.arch_packages.orphan_packages,
+        loc,
+    );
     let btn_clean_cache = make_pill_button(tr(loc, "清理软件缓存", "Clean Cache"), false);
 
     if runtime.read_only_mode {
@@ -90,15 +95,10 @@ pub(in crate::domains::packages_security) fn build_inventory_card(
         btn_clean_cache.set_sensitive(false);
         btn_clean_cache.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
     } else {
-        btn_clean_orphans.set_tooltip_text(Some(tr(
-            loc,
-            "在交互式终端中安全移除不再被依赖的孤立软件包",
-            "Safely remove unrequired orphan packages in an interactive terminal",
-        )));
         btn_clean_cache.set_tooltip_text(Some(tr(
             loc,
-            "在交互式终端中安全清理冗余 pacman 软件包缓存",
-            "Safely prune old pacman package cache tarballs in an interactive terminal",
+            "查看将要清理的旧安装包和预计释放的空间",
+            "Review old archives and estimated space savings",
         )));
     }
 
@@ -119,11 +119,7 @@ pub(in crate::domains::packages_security) fn build_inventory_card(
     pkg_body.append(&upd_expander);
 
     let tools_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    let pkg_cmd_lbl = gtk4::Label::new(Some(tr(
-        loc,
-        "所有安装、卸载与维护命令均在用户终端窗口中透明执行，严格遵循完整系统同步与安全卸载规范。",
-        "All package installs, removals, and maintenance tasks open interactively in your terminal emulator.",
-    )));
+    let pkg_cmd_lbl = gtk4::Label::new(None);
     pkg_cmd_lbl.add_css_class("nd-caption");
     pkg_cmd_lbl.set_halign(gtk4::Align::Start);
     pkg_cmd_lbl.set_wrap(true);
@@ -136,7 +132,6 @@ pub(in crate::domains::packages_security) fn build_inventory_card(
             &initial.arch_packages,
             &idx,
             runtime,
-            &pkg_cmd_lbl,
             coord,
             shared,
             hooks,
@@ -144,14 +139,31 @@ pub(in crate::domains::packages_security) fn build_inventory_card(
         );
     }
 
-    pkg_body.append(&tools_box);
+    pkg_cmd_lbl.set_text(&helpers::update_feedback(
+        initial.arch_packages.update_status,
+        initial.arch_packages.pending_repo_updates.len(),
+        loc,
+    ));
     pkg_body.append(&pkg_cmd_lbl);
+    let missing_tool = |name: &str| {
+        let button = install_button(name, Source::Default, runtime, coord, shared, hooks, loc);
+        button.set_label(tr(loc, "安装检查工具", "Install update checker"));
+        button.set_halign(gtk4::Align::Start);
+        button.set_visible(false);
+        pkg_body.append(&button);
+        button
+    };
+    let check_tool = missing_tool("pacman-contrib");
+    let fakeroot = missing_tool("fakeroot");
+    pkg_body.append(&tools_box);
 
     let guard = RefreshGuardState::new();
     let widgets = WeakInventoryWidgets {
         sum_grid: pkg_summary_grid.downgrade(),
         upd_expander: upd_expander.downgrade(),
         tools_box: tools_box.downgrade(),
+        check_tool: check_tool.downgrade(),
+        fakeroot: fakeroot.downgrade(),
         cmd_lbl: pkg_cmd_lbl.downgrade(),
         clean_orphans_btn: btn_clean_orphans.downgrade(),
         aur_badge: aur_badge.downgrade(),
@@ -164,12 +176,11 @@ pub(in crate::domains::packages_security) fn build_inventory_card(
         let rt_c = runtime.clone();
         let coord_c = coord.clone();
         let shared_c = shared.clone();
-        let hooks_c = hooks.clone();
         let widgets_c = widgets.clone();
         let guard_c = guard.clone();
 
-        *hooks.refresh_inventory_ui.borrow_mut() =
-            Some(Rc::new(move |rep: ArchPackageReport, clear_pending: bool| {
+        *hooks.refresh_inventory_ui.borrow_mut() = Some(Rc::new(
+            move |hooks_c, rep: ArchPackageReport, _clear_pending: bool| {
                 guard_c.bump_gen();
                 if let Some(ab) = widgets_c.aur_badge.upgrade() {
                     let aur_disp = sanitize_aur_helper_display(rep.aur_helper.as_deref());
@@ -178,31 +189,18 @@ pub(in crate::domains::packages_security) fn build_inventory_card(
                 if let Some(sg) = widgets_c.sum_grid.upgrade() {
                     populate_pkg_summary_grid(&sg, &rep, loc);
                 }
-                if let Some(exp) = widgets_c.upd_expander.upgrade()
-                    && (clear_pending || !rep.pending_repo_updates.is_empty())
-                {
-                    populate_pending_updates_expander(&exp, &rep.pending_repo_updates, loc);
-                }
+                actions::show_check_result(&widgets_c, &rep, loc);
                 if let Some(ob) = widgets_c.clean_orphans_btn.upgrade() {
-                    ob.set_visible(!rep.orphan_packages.is_empty());
+                    update_orphan_button(&ob, &rep.orphan_packages, loc);
                 }
-                if let (Some(tb), Some(cmd)) =
-                    (widgets_c.tools_box.upgrade(), widgets_c.cmd_lbl.upgrade())
-                {
+                if let Some(tb) = widgets_c.tools_box.upgrade() {
                     let idx = shared_c.app_index.borrow();
                     populate_optional_tools(
-                        &tb,
-                        &rep,
-                        &idx,
-                        &rt_c,
-                        &cmd,
-                        &coord_c,
-                        &shared_c,
-                        &hooks_c,
-                        loc,
+                        &tb, &rep, &idx, &rt_c, &coord_c, &shared_c, hooks_c, loc,
                     );
                 }
-            }));
+            },
+        ));
     }
     {
         let hook_slot = Rc::clone(&hooks.refresh_inventory_ui);
@@ -211,24 +209,8 @@ pub(in crate::domains::packages_security) fn build_inventory_card(
         });
     }
 
-    wire_orphan_cleanup(
-        &btn_clean_orphans,
-        &pkg_cmd_lbl,
-        runtime,
-        coord,
-        shared,
-        hooks,
-        loc,
-    );
-    wire_cache_cleanup(
-        &btn_clean_cache,
-        &pkg_cmd_lbl,
-        runtime,
-        coord,
-        shared,
-        hooks,
-        loc,
-    );
+    wire_orphan_cleanup(&btn_clean_orphans, runtime, coord, shared, hooks, loc);
+    wire_cache_cleanup(&btn_clean_cache, runtime, coord, shared, hooks, loc);
     wire_check_updates(
         &check_upd_btn,
         widgets,

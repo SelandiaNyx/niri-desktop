@@ -12,7 +12,7 @@
 
 use std::time::{Duration, Instant};
 
-use niridesk_ipc::stage::StageRailAction;
+use niridesk_protocol::stage::StageRailAction;
 
 use super::layout::{RailHitTarget, RailSceneLayout};
 
@@ -230,7 +230,7 @@ impl RailInputState {
 #[cfg(test)]
 mod tests {
     use niridesk_design::{ColorMode, EyeCareMode, default_preset};
-    use niridesk_ipc::stage::{StageRailState, StageRailTrayItem, StageRailWorkspace};
+    use niridesk_protocol::stage::{StageRailState, StageRailTrayItem, StageRailWorkspace};
 
     use super::*;
     use crate::cli::StageEdge;

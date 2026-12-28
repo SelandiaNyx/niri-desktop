@@ -4,7 +4,7 @@
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{AurHelperChoice, build_aur_helper_install_command, validate_aur_url};
+use niridesk_sys::{AurHelperChoice, validate_aur_url};
 
 use crate::domains::BadgeKind;
 
@@ -60,7 +60,7 @@ pub(super) fn format_aur_helper_tile_copy(
                 "现代高性能 AUR 助手，预编译二进制免去漫长源码编译。",
                 "Modern Rust AUR helper; prebuilt binary skips Rust compile wait.",
             ),
-            tr(loc, "终端安装 paru", "Install paru-bin in Terminal"),
+            tr(loc, "获取并审阅 paru", "Review paru-bin"),
         ),
         AurHelperChoice::YayBin => (
             tr(loc, "经典", "Classic"),
@@ -69,7 +69,7 @@ pub(super) fn format_aur_helper_tile_copy(
                 "经典轻量 AUR 助手，交互风格贴近 pacman 命令习惯。",
                 "Lightweight Go AUR helper with familiar pacman-style flags.",
             ),
-            tr(loc, "终端安装 yay", "Install yay-bin in Terminal"),
+            tr(loc, "获取并审阅 yay", "Review yay-bin"),
         ),
     }
 }
@@ -124,14 +124,6 @@ pub(super) fn validate_aur_url_input(raw: &str, loc: UiLocale) -> Result<Option<
         )
         .to_string()
     })
-}
-
-pub(super) fn build_aur_helper_argv(choice: AurHelperChoice) -> Vec<String> {
-    let (prog, mut args) = build_aur_helper_install_command(choice);
-    let mut argv = Vec::with_capacity(1 + args.len());
-    argv.push(prog);
-    argv.append(&mut args);
-    argv
 }
 
 pub(super) fn build_toolchain_chip(

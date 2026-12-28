@@ -19,6 +19,7 @@ name = "niridesk-capture"
 path = "src/main.rs"
 
 [dependencies]
+niridesk-fs = { workspace = true }
 cairo-rs = { workspace = true, features = ["png"] }
 gdk4 = { workspace = true }
 gio = { workspace = true }

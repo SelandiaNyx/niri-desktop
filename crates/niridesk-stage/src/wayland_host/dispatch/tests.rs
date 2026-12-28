@@ -4,7 +4,7 @@
 //! - **Isolation**: Pure in-memory unit tests; zero live Wayland/EGL, zero `env::set_var`, zero host paths.
 
 use niridesk_design::{ColorMode, EyeCareMode};
-use niridesk_ipc::stage::{StageOsdState, StageOsdTone};
+use niridesk_protocol::stage::{StageOsdState, StageOsdTone};
 
 use super::super::multi_output::safe_phys_size;
 use super::state::{
@@ -563,7 +563,7 @@ fn osd_scene_covers_all_tones_swatches_viewport_bounds_and_flags_vt_ff_fusion_bu
         assert!(!text.text.chars().any(|c| UNICODE_WS_18.contains(&c)));
     }
 
-    // `niridesk-ipc/src/stage/types.rs` (`sanitize_label`) collapses VT (`\u{000B}`) and FF
+    // `niridesk-protocol/src/stage/types.rs` (`sanitize_label`) collapses VT (`\u{000B}`) and FF
     // (`\u{000C}`) to ASCII spaces before non-whitespace control stripping.
     let vt_ff = build_osd_scene_in_width(
         &StageOsdState {

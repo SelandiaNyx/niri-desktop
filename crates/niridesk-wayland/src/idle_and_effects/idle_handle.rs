@@ -1,7 +1,7 @@
-//! Async-friendly background thread handle streaming [`IdleEvent`]s over a Tokio channel.
+//! Wayland thread delivering idle events to a nonblocking consumer callback.
 //!
 //! Spawns a dedicated `niridesk-wl-idle` thread woken by a non-blocking pipe so idle schedule
-//! updates and shutdown never busy-poll or block the Tokio runtime. Does NOT own Wayland protocol
+//! updates and shutdown never busy-poll or block the event consumer. Does NOT own Wayland protocol
 //! dispatch ([`super::idle_watcher`]).
 
 use std::io;
@@ -9,8 +9,6 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::mpsc::{self as std_mpsc, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-
-use tokio::sync::mpsc;
 
 use crate::clipboard::create_nonblocking_pipe;
 
@@ -22,7 +20,7 @@ enum IdleCommand {
     Shutdown,
 }
 
-/// Async-friendly background thread handle streaming [`IdleEvent`]s over a Tokio channel.
+/// Wayland thread delivering idle events to a nonblocking consumer callback.
 pub struct IdleWatcherHandle {
     cmd_tx: std_mpsc::Sender<IdleCommand>,
     wakeup_write: OwnedFd,
@@ -30,14 +28,15 @@ pub struct IdleWatcherHandle {
 }
 
 impl IdleWatcherHandle {
-    /// Spawn a dedicated Wayland `ext_idle_notifier_v1` watcher thread.
+    /// The sink runs on the dedicated watcher thread. It must not block.
+    /// Returning false terminates the loop when its consumer is gone.
     pub fn spawn(
         schedule: IdlePowerSchedule,
-    ) -> Result<(Self, mpsc::UnboundedReceiver<IdleEvent>), EffectsError> {
+        mut deliver: impl FnMut(IdleEvent) -> bool + Send + 'static,
+    ) -> Result<Self, EffectsError> {
         let configs = schedule.to_configs();
         let (wakeup_read, wakeup_write) = create_nonblocking_pipe()?;
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<IdleCommand>();
-        let (evt_tx, evt_rx) = mpsc::unbounded_channel::<IdleEvent>();
         let (init_tx, init_rx) = std_mpsc::sync_channel::<Result<(), EffectsError>>(1);
 
         let join_handle = thread::Builder::new()
@@ -78,7 +77,7 @@ impl IdleWatcherHandle {
                         break;
                     }
                     for ev in std::mem::take(&mut watcher.state.events) {
-                        if evt_tx.send(ev).is_err() {
+                        if !deliver(ev) {
                             return;
                         }
                     }
@@ -148,7 +147,7 @@ impl IdleWatcherHandle {
                         break;
                     }
                     for ev in std::mem::take(&mut watcher.state.events) {
-                        if evt_tx.send(ev).is_err() {
+                        if !deliver(ev) {
                             return;
                         }
                     }
@@ -157,14 +156,11 @@ impl IdleWatcherHandle {
 
         init_rx.recv().map_err(|_| EffectsError::ChannelClosed)??;
 
-        Ok((
-            Self {
-                cmd_tx,
-                wakeup_write,
-                join_handle: Some(join_handle),
-            },
-            evt_rx,
-        ))
+        Ok(Self {
+            cmd_tx,
+            wakeup_write,
+            join_handle: Some(join_handle),
+        })
     }
 
     /// Dynamically hot-update the lock/DPMS/suspend idle schedule without restarting the daemon.

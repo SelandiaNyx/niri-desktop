@@ -20,7 +20,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use niridesk_design::{ColorMode, EyeCareMode, ResolvedTheme, default_preset};
-use niridesk_ipc::stage::{StageRole, resolve_default_stage_socket_path};
+use niridesk_fs::sockets::resolve_default_stage_socket_path;
+use niridesk_protocol::stage::StageRole;
 use wayland_client::Proxy;
 
 use crate::cli::{StageDaemonOptions, StageEdge};

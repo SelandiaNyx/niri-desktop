@@ -17,7 +17,7 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 use std::time::Duration;
 
-use niridesk_wallpaperd::MAX_CROSSFADE_MS as WALLPAPERD_MAX_CROSSFADE_MS;
+use niridesk_ipc::wallpaper::MAX_CROSSFADE_MS as WALLPAPERD_MAX_CROSSFADE_MS;
 
 use super::super::WallpaperError;
 use super::super::state::WallpaperEnginePrefs;

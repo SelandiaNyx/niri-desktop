@@ -1,7 +1,7 @@
 //! Cast pill, configurable modules/capsules, sanitization, and clamping unit tests.
 
 use niridesk_design::{ColorMode, EyeCareMode, default_preset};
-use niridesk_ipc::stage::{StageRailApp, StageRailState, StageRailTrayItem, StageRailWorkspace};
+use niridesk_protocol::stage::{StageRailApp, StageRailState, StageRailTrayItem, StageRailWorkspace};
 
 use super::super::*;
 use super::sample_state;
@@ -58,7 +58,7 @@ fn cast_pill_has_zero_footprint_when_idle_and_renders_when_active() {
 
 #[test]
 fn configurable_rail_hides_modules_reorders_controls_and_places_capsules() {
-    use niridesk_ipc::stage::StageRailCapsule;
+    use niridesk_protocol::stage::StageRailCapsule;
 
     let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
     let margin = rail_edge_margin_px(&theme);
@@ -239,7 +239,7 @@ fn shadow_pad_never_alters_exclusive_zone_and_pills_stay_disjoint_all_edges() {
 
 #[test]
 fn empty_state_and_overflow_counts_stay_bounded_without_overlap() {
-    use niridesk_ipc::stage::StageRailCapsule;
+    use niridesk_protocol::stage::StageRailCapsule;
 
     let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
     let margin = rail_edge_margin_px(&theme);

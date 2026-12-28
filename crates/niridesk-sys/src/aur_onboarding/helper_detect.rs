@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::fs_safe::{read_string_bounded_strict, resolve_xdg_dir_strict};
-use crate::system_ops::{SystemOpsError, command_in_path};
 use super::helper_conf::{AurHelperPrefs, parse_paru_conf, parse_yay_config_json};
 use super::{PACMAN_CONF_PATH, PACMAN_LOCAL_DB_PATH, PARU_CONF_REL_PATH, YAY_CONFIG_REL_PATH};
+use crate::fs_safe::{read_string_bounded_strict, resolve_xdg_dir_strict};
+use crate::system_ops::command_in_path;
 
 // ============================================================================
 // 1. AUR & Toolchain Environment Probe
@@ -145,10 +145,7 @@ pub fn probe_aur_environment_in(
     let paru_conf_exists = paru_raw.is_some();
     let yay_conf_exists = yay_raw.is_some();
 
-    let paru_prefs = paru_raw
-        .as_deref()
-        .map(parse_paru_conf)
-        .unwrap_or_default();
+    let paru_prefs = paru_raw.as_deref().map(parse_paru_conf).unwrap_or_default();
     let yay_prefs = yay_raw
         .as_deref()
         .and_then(|s| parse_yay_config_json(s).ok())
@@ -236,59 +233,3 @@ impl AurHelperChoice {
         }
     }
 }
-
-/// Resolve an installed terminal emulator honoring `$TERMINAL` and all 6 Studio terminals.
-pub(super) fn resolve_terminal_exec_argv() -> Result<Vec<String>, SystemOpsError> {
-    crate::system_ops::resolve_installed_terminal_exec_argv()
-}
-
-// Static script receiving `url` as `$1` and `pkg` as `$2` (zero shell string interpolation).
-// Strictly runs `pacman -Syu --needed` (never partial upgrade `-Sy`) and guarantees `mktemp -d`
-// cleanup via `trap EXIT` before pausing so the user can inspect success/failure output.
-const INSTALL_AUR_HELPER_SCRIPT: &str = r#"set -uo pipefail
-url="$1"
-pkg="$2"
-echo "=== NiriDesk Studio: Installing $pkg ==="
-echo "Step 1/3: Updating system & ensuring base-devel git (pacman -Syu --needed)"
-if sudo pacman -Syu --needed base-devel git; then
-  tmpdir="$(mktemp -d -t niridesk-aur-XXXXXX)" || exit 1
-  trap 'rm -rf -- "$tmpdir"' EXIT
-  echo "Step 2/3: Cloning $url"
-  if git clone --depth 1 -- "$url" "$tmpdir/src"; then
-    echo "Step 3/3: Building & installing $pkg (makepkg -si)"
-    (cd -- "$tmpdir/src" && makepkg -si)
-    rc=$?
-  else
-    rc=$?
-  fi
-else
-  rc=$?
-fi
-echo
-if [ "$rc" -eq 0 ]; then
-  echo "Done! $pkg installed successfully."
-else
-  echo "Installation exited with status $rc."
-fi
-read -r -p "Press Enter to close... " _ || true
-exit "$rc""#;
-
-/// Build a safe interactive terminal `(program, args)` invocation to install `paru-bin` or `yay-bin`.
-///
-/// Always uses static enum values passed as positional arguments (`$1`, `$2`) to `bash -c` so
-/// there are zero shell-injection vectors, and strictly invokes `sudo pacman -Syu --needed`.
-pub fn build_aur_helper_install_command(choice: AurHelperChoice) -> (String, Vec<String>) {
-    let mut prefix = resolve_terminal_exec_argv()
-        .unwrap_or_else(|_| vec!["alacritty".to_string(), "-e".to_string()]);
-    let term = prefix.remove(0);
-    prefix.extend([
-        "bash".to_string(),
-        "-c".to_string(),
-        INSTALL_AUR_HELPER_SCRIPT.to_string(),
-        "_".to_string(),
-        choice.aur_git_url().to_string(),
-        choice.package_name().to_string(),
-    ]);
-    (term, prefix)
-}
-

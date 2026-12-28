@@ -6,7 +6,7 @@
 
 ## 1. 演进全景
 
-当前 NiriDesk 已完成 **`v0.2.0`–`v0.4.0` 14-Crate 纯 Rust 2024** 核心底座（5 核心库含零 GTK 共享渲染库 `niridesk-backdrop` + 9 可执行组件）、`niridesk-stage --role full` 光学接管基线（实机合并 `PSS = 98.31–104.45 MiB`，静置 `0` CPU ticks）及 `v1.0.0` OOBE / `doctor --bundle` 代码实现；最新测试与门禁计数详见 [../HANDOVER.md](../HANDOVER.md) 与 [../VALIDATION.md](../VALIDATION.md)。全版本演进按 **4 个阶梯里程碑**推进：
+工作区使用 Rust 2024，由 7 个库和 9 个原生组件组成。独立的文件安全库、协议库与传输层让工具可以共享能力，光学舞台保持零 GTK、零 Tokio。版本验收分别记录代码、隔离会话与实机验证结果，详见 [VALIDATION.md](../VALIDATION.md)。
 
 ```mermaid
 flowchart LR

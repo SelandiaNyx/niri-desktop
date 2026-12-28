@@ -5,47 +5,15 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 use std::time::Duration;
 
-use niridesk_ipc::stage::{MAX_STAGE_IPC_LINE_BYTES, StageEvent, StageRequest, StageResponse, StageRole};
+use niridesk_protocol::stage::{MAX_STAGE_IPC_LINE_BYTES, StageEvent, StageRequest, StageResponse, StageRole};
 
 use super::connection::{MAX_REQUESTS_PER_CLIENT_TICK, MAX_WRITE_BUF_BYTES};
 use super::{MAX_CLIENTS, StageIpcServer};
 
-static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(tag: &str) -> Self {
-        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-stage-ipc-{tag}-{}-{seq}",
-            std::process::id(),
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use niridesk_fs::sockets::SocketWorkspace;
 
 fn read_json_line<R: BufRead>(reader: &mut R) -> String {
     let mut line = String::new();
@@ -56,7 +24,7 @@ fn read_json_line<R: BufRead>(reader: &mut R) -> String {
 
 #[test]
 fn binds_0600_serves_ping_subscribe_broadcast_and_unlinks_on_drop() {
-    let dir = TempDirGuard::new("roundtrip");
+    let dir = SocketWorkspace::new().unwrap();
     let sock = dir.join("stage.sock");
     let mut server = StageIpcServer::bind(sock.clone()).expect("bind stage IPC server");
     assert_eq!(server.socket_path(), sock.as_path());
@@ -116,7 +84,7 @@ fn binds_0600_serves_ping_subscribe_broadcast_and_unlinks_on_drop() {
             output_scale_120: 120,
             osd_visible: false,
             tooltip_visible: false,
-            output_policy: niridesk_ipc::stage::StageRailOutputPolicy::Primary,
+            output_policy: niridesk_protocol::stage::StageRailOutputPolicy::Primary,
             outputs: Vec::new(),
         },
     );
@@ -165,7 +133,7 @@ fn refuses_empty_symlinks_non_sockets_dirs_and_creates_private_parent() {
     let err = StageIpcServer::bind(PathBuf::new()).err().unwrap();
     assert!(err.contains("empty"), "unexpected err: {err}");
 
-    let dir = TempDirGuard::new("guards");
+    let dir = SocketWorkspace::new().unwrap();
     let nested_parent = dir.join("nested").join("private");
     let nested_sock = nested_parent.join("stage.sock");
     let nested_server = StageIpcServer::bind(nested_sock.clone()).unwrap();
@@ -232,7 +200,7 @@ fn refuses_empty_symlinks_non_sockets_dirs_and_creates_private_parent() {
 
 #[test]
 fn stale_socket_file_is_replaced_cleanly_on_bind() {
-    let dir = TempDirGuard::new("stale");
+    let dir = SocketWorkspace::new().unwrap();
     let sock = dir.join("stage.sock");
     {
         let _listener = UnixListener::bind(&sock).unwrap();
@@ -251,7 +219,7 @@ fn stale_socket_file_is_replaced_cleanly_on_bind() {
 
 #[test]
 fn drop_preserves_replaced_socket_inode() {
-    let dir = TempDirGuard::new("inode");
+    let dir = SocketWorkspace::new().unwrap();
     let sock = dir.join("stage.sock");
     let server = StageIpcServer::bind(sock.clone()).unwrap();
     let _ = fs::remove_file(&sock);
@@ -267,7 +235,7 @@ fn drop_preserves_replaced_socket_inode() {
 
 #[test]
 fn read_pending_requests_bounds_per_tick_flood_without_dropping_subsequent_requests() {
-    let dir = TempDirGuard::new("flood");
+    let dir = SocketWorkspace::new().unwrap();
     let sock = dir.join("stage.sock");
     let mut server = StageIpcServer::bind(sock.clone()).unwrap();
     let mut client = UnixStream::connect(&sock).unwrap();
@@ -300,7 +268,7 @@ fn read_pending_requests_bounds_per_tick_flood_without_dropping_subsequent_reque
 
 #[test]
 fn broadcast_evicts_stalled_subscriber_when_write_buffer_overflows() {
-    let dir = TempDirGuard::new("stalled");
+    let dir = SocketWorkspace::new().unwrap();
     let sock = dir.join("stage.sock");
     let mut server = StageIpcServer::bind(sock.clone()).unwrap();
     let mut stalled = UnixStream::connect(&sock).unwrap();
@@ -333,7 +301,7 @@ fn broadcast_evicts_stalled_subscriber_when_write_buffer_overflows() {
 
 #[test]
 fn handles_whitespace_malformed_utf8_bidi_controls_and_fragmented_lines() {
-    let dir = TempDirGuard::new("malformed");
+    let dir = SocketWorkspace::new().unwrap();
     let sock = dir.join("stage.sock");
     let mut server = StageIpcServer::bind(sock.clone()).unwrap();
     let client = UnixStream::connect(&sock).unwrap();
@@ -377,7 +345,7 @@ fn handles_whitespace_malformed_utf8_bidi_controls_and_fragmented_lines() {
 
 #[test]
 fn multi_chunk_oversized_line_emits_single_error_and_recovers() {
-    let dir = TempDirGuard::new("oversized-chunk");
+    let dir = SocketWorkspace::new().unwrap();
     let sock = dir.join("stage.sock");
     let mut server = StageIpcServer::bind(sock.clone()).unwrap();
     let client = UnixStream::connect(&sock).unwrap();
@@ -426,7 +394,7 @@ fn multi_chunk_oversized_line_emits_single_error_and_recovers() {
 
 #[test]
 fn enforces_max_clients_and_isolates_unsubscribed_broadcasts() {
-    let dir = TempDirGuard::new("clients");
+    let dir = SocketWorkspace::new().unwrap();
     let sock = dir.join("stage.sock");
     let mut server = StageIpcServer::bind(sock.clone()).unwrap();
 
@@ -490,7 +458,7 @@ fn enforces_max_clients_and_isolates_unsubscribed_broadcasts() {
 
 #[test]
 fn half_close_after_valid_request_delivers_response_before_pruning() {
-    let dir = TempDirGuard::new("half-close");
+    let dir = SocketWorkspace::new().unwrap();
     let sock = dir.join("stage.sock");
     let mut server = StageIpcServer::bind(sock.clone()).unwrap();
     let mut client = UnixStream::connect(&sock).unwrap();
@@ -550,7 +518,7 @@ fn half_close_after_valid_request_delivers_response_before_pruning() {
 
 #[test]
 fn half_closed_stalled_writer_omits_pollin_and_keeps_pollout() {
-    let dir = TempDirGuard::new("half-close-poll");
+    let dir = SocketWorkspace::new().unwrap();
     let sock = dir.join("stage.sock");
     let mut server = StageIpcServer::bind(sock.clone()).unwrap();
 

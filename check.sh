@@ -61,7 +61,7 @@ source "${root}/tools/lib/check-config-guards.sh"
 # shellcheck source=tools/lib/check-config-suite.sh
 source "${root}/tools/lib/check-config-suite.sh"
 
-resolve_workspace_bin() {
+resolve_runtime_bin() {
     local name="$1"
     local cand
     for cand in "${root}/target/release/${name}" "${root}/target/debug/${name}" "${XDG_BIN_HOME:-$HOME/.local/bin}/${name}"; do
@@ -74,33 +74,15 @@ resolve_workspace_bin() {
 }
 
 run_component_self_test() {
-    local pkg="$1"
-    local headless="${2:-false}"
-    local bin_path=""
-    if bin_path="$(resolve_workspace_bin "${pkg}")"; then
-        local ok=false
-        if [[ "${headless}" == "true" ]]; then
-            timeout --kill-after=2s 30s env -u WAYLAND_DISPLAY -u DISPLAY "${bin_path}" --self-test && ok=true
-        else
-            timeout --kill-after=2s 30s "${bin_path}" --self-test && ok=true
-        fi
-        if "${ok}"; then
-            step_ok "${pkg} --self-test (${bin_path#"${root}/"})"
-        else
-            step_fail "${pkg} --self-test (${bin_path#"${root}/"})"
-        fi
+    local dir="$1" pkg="$2" headless="${3:-false}"
+    local -a command=()
+    if [[ "$headless" == true ]]; then
+        command=(env -u WAYLAND_DISPLAY -u DISPLAY)
+    fi
+    if G_DEBUG="${G_DEBUG:+$G_DEBUG,}fatal-criticals" timeout --kill-after=2s 30s "${command[@]}" "$dir/$pkg" --self-test; then
+        step_ok "$pkg --self-test (${dir#"$root/"}/$pkg)"
     else
-        local ok=false
-        if [[ "${headless}" == "true" ]]; then
-            ( cd -- "${root}" && timeout --kill-after=2s 60s env -u WAYLAND_DISPLAY -u DISPLAY cargo run --quiet -p "${pkg}" --offline -- --self-test ) && ok=true
-        else
-            ( cd -- "${root}" && timeout --kill-after=2s 60s cargo run --quiet -p "${pkg}" --offline -- --self-test ) && ok=true
-        fi
-        if "${ok}"; then
-            step_ok "${pkg} --self-test (via cargo run)"
-        else
-            step_fail "${pkg} --self-test"
-        fi
+        step_fail "$pkg --self-test ($dir/$pkg)"
     fi
 }
 
@@ -111,28 +93,51 @@ run_rust_tests() {
         return 1
     fi
 
-    if ( cd -- "${root}" && cargo clippy --workspace --all-targets --offline -- -D warnings ); then
-        step_ok "cargo clippy --workspace --all-targets --offline -- -D warnings"
+    if "$root/tools/check-dependencies.sh"; then
+        step_ok "Rust runtime dependency boundaries"
     else
-        step_fail "cargo clippy --workspace --all-targets --offline -- -D warnings"
+        step_fail "Rust runtime dependency boundaries"
     fi
 
-    if ( cd -- "${root}" && cargo test --workspace --offline ); then
-        step_ok "cargo test --workspace --offline"
+    if ( cd -- "${root}" && cargo clippy --workspace --all-targets --offline --locked -- -D warnings ); then
+        step_ok "cargo clippy --workspace --all-targets --offline --locked -- -D warnings"
     else
-        step_fail "cargo test --workspace --offline"
+        step_fail "cargo clippy --workspace --all-targets --offline --locked -- -D warnings"
     fi
 
-    run_component_self_test "niridesk-lock" true
-    run_component_self_test "niridesk-shell" false
-    run_component_self_test "niridesk-wallpaperd" true
-    run_component_self_test "niridesk-stage" true
-    run_component_self_test "niridesk-greeter" true
-    run_component_self_test "niridesk-capture" true
-    run_component_self_test "niridesk-rgb" true
+    # Exit status must include GLib criticals, even when a test harness captures
+    # normal stderr. Preserve additional diagnostics selected by the caller.
+    if ( cd -- "${root}" && G_DEBUG="${G_DEBUG:+$G_DEBUG,}fatal-criticals" cargo test --workspace --offline --locked ); then
+        step_ok "cargo test --workspace --offline --locked"
+    else
+        step_fail "cargo test --workspace --offline --locked"
+    fi
+
+    # Build before inspecting or executing anything. An installed binary, old debug
+    # build or a stale release from another checkout cannot validate this source tree.
+    local build_dir="${CARGO_TARGET_DIR:-$root/target}" release_dir pkg
+    [[ "$build_dir" == /* ]] || build_dir="$root/$build_dir"
+    release_dir="$build_dir/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release"
+    if ! ( cd -- "$root" && cargo build --workspace --release --offline --locked --target-dir "$build_dir" ); then
+        step_fail "cargo build --workspace --release --offline --locked"
+        return 1
+    fi
+    step_ok "Built current workspace release"
+    if ! "$root/tools/lib/check-linkage-fixtures.sh" "$build_dir"; then
+        step_fail "Release audit regression fixtures"
+        return 1
+    fi
+    if ! "$root/tools/check-linkage.sh" "$release_dir"; then
+        step_fail "Release ELF dependency and ABI checks"
+        return 1
+    fi
+    for pkg in lock wallpaperd stage greeter capture rgb; do
+        run_component_self_test "$release_dir" "niridesk-$pkg" true
+    done
+    run_component_self_test "$release_dir" niridesk-shell
 
     if [[ -n "${WAYLAND_DISPLAY:-}" || -n "${DISPLAY:-}" ]]; then
-        run_component_self_test "niridesk-studio" false
+        run_component_self_test "$release_dir" niridesk-studio
     else
         printf '  [SKIP] niridesk-studio --self-test (requires active WAYLAND_DISPLAY or DISPLAY)\n'
     fi
@@ -150,7 +155,6 @@ run_runtime_and_session_checks() {
         wl-copy
         wl-paste
         notify-send
-        tesseract
         wpctl
         pw-metadata
         pactl
@@ -182,10 +186,16 @@ run_runtime_and_session_checks() {
         printf '  [INFO] Optional ddcutil CLI not installed (external DDC/CI brightness degrades gracefully; laptop sysfs backlight unaffected).\n'
     fi
 
+    if command -v tesseract >/dev/null 2>&1; then
+        step_ok "optional binary available: tesseract (offline OCR)"
+    else
+        printf '  [INFO] Offline OCR unavailable. Screenshot and annotation tools remain usable.\n'
+    fi
+
     local capture_bin=""
     if [[ -x "${XDG_BIN_HOME:-$HOME/.local/bin}/niridesk-capture" ]]; then
         capture_bin="${XDG_BIN_HOME:-$HOME/.local/bin}/niridesk-capture"
-    elif capture_bin="$(resolve_workspace_bin "niridesk-capture")"; then
+    elif capture_bin="$(resolve_runtime_bin "niridesk-capture")"; then
         :
     elif capture_bin="$(command -v niridesk-capture 2>/dev/null || true)" && [[ -n "${capture_bin}" && -x "${capture_bin}" ]]; then
         :
@@ -210,7 +220,6 @@ run_runtime_and_session_checks() {
             gnome-keyring
             fcitx5-gtk
             fcitx5-qt
-            tesseract-data-eng
         )
         local pkg
         for pkg in "${pkgs[@]}"; do

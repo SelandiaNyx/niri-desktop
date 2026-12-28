@@ -9,6 +9,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{AurEnvironmentStatus, AurHelperChoice, probe_aur_environment};
 
+use super::super::package_actions::{Source, install_button};
 use super::helpers::{TargetHelper, build_toolchain_chip, format_aur_status_badge};
 use super::install_tiles::build_helper_install_tile;
 use super::prefs_section::render_helper_prefs_section;
@@ -124,7 +125,45 @@ pub(in super::super) fn build_aur_onboarding_card(
 
             clear_box_children(&box_c);
 
+            // Installing either helper needs the same tools, even when the
+            // other helper remains usable. Keep its preferences available.
+            let mut missing = false;
+            if !status.paru_installed || !status.yay_installed {
+                for (available, tool) in [
+                    (status.git_installed, "git"),
+                    (status.base_devel_installed, "base-devel"),
+                ] {
+                    if !available {
+                        missing = true;
+                        let install = install_button(
+                            tool,
+                            Source::Default,
+                            &rt_c,
+                            &coord_c,
+                            &shared_c,
+                            &hooks_c,
+                            loc,
+                        );
+                        let label = if tool == "git" {
+                            tr(loc, "安装源码获取工具", "Install Git")
+                        } else {
+                            tr(loc, "安装构建工具", "Install build tools")
+                        };
+                        install.set_label(label);
+                        install.set_halign(gtk4::Align::Start);
+                        box_c.append(&install);
+                    }
+                }
+            }
             if status.active_helper.is_none() {
+                if missing {
+                    st_lbl.set_text(tr(
+                        loc,
+                        "请先核对并安装缺少的构建工具，再选择社区助手。",
+                        "Review missing build tools before choosing a community helper.",
+                    ));
+                    return;
+                }
                 let grid = build_tile_grid(2);
                 let paru_tile = build_helper_install_tile(
                     AurHelperChoice::ParuBin,
@@ -132,7 +171,6 @@ pub(in super::super) fn build_aur_onboarding_card(
                     &coord_c,
                     &shared_c,
                     &hooks_c,
-                    &st_lbl,
                     loc,
                 );
                 let yay_tile = build_helper_install_tile(
@@ -141,7 +179,6 @@ pub(in super::super) fn build_aur_onboarding_card(
                     &coord_c,
                     &shared_c,
                     &hooks_c,
-                    &st_lbl,
                     loc,
                 );
                 append_tile_to_grid(&grid, &paru_tile, 260);
@@ -150,8 +187,8 @@ pub(in super::super) fn build_aur_onboarding_card(
 
                 st_lbl.set_text(tr(
                     loc,
-                    "未检测到 paru 或 yay，推荐点击上方一键安装 paru 后即可在仓库搜索中直接构建 AUR 软件。",
-                    "No paru or yay helper detected; install paru above to build AUR packages directly.",
+                    "选择助手后将从 AUR 获取构建文件，核对后再决定是否构建。",
+                    "Choose a helper to fetch its files from the AUR for review. Building needs separate confirmation.",
                 ));
                 return;
             }
@@ -191,7 +228,11 @@ pub(in super::super) fn build_aur_onboarding_card(
 
             coord_c.spawn_scoped(
                 &rt_c,
-                async move { tokio::task::spawn_blocking(probe_aur_environment).await.ok() },
+                async move {
+                    tokio::task::spawn_blocking(probe_aur_environment)
+                        .await
+                        .ok()
+                },
                 move |status_opt| {
                     probing_done.set(false);
                     if let Some(rb) = ref_done.upgrade() {
@@ -207,7 +248,10 @@ pub(in super::super) fn build_aur_onboarding_card(
                         hooks_done.trigger_store();
                     }
                     let unchanged = !force_render
-                        && env_done.borrow().as_ref().is_some_and(|prev| prev == &status);
+                        && env_done
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|prev| prev == &status);
                     if unchanged {
                         return;
                     }

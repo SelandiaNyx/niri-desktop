@@ -10,6 +10,7 @@
 //!   `is_protected_core_package`; never runs `-Rns` or `pacman -Sy <pkg>`.
 
 mod card;
+mod consent;
 mod helpers;
 mod row_widget;
 

@@ -9,8 +9,11 @@ use std::time::Duration;
 mod deprecated_rank;
 mod deprecated_rpc;
 mod deprecated_scoring;
+mod foreign_inventory;
 mod helper_conf;
 mod helper_detect;
+pub(crate) mod interactive;
+mod recipe;
 mod region_mirrors;
 
 #[cfg(test)]
@@ -22,21 +25,22 @@ pub use deprecated_rank::{
     aur_package_web_url, classify_foreign_package, normalize_package_stem,
     parse_aur_rpc_v5_results, parse_pacman_qm_output, url_encode_path_segment,
 };
+pub use deprecated_rpc::audit_foreign_packages_and_replacements;
 pub use deprecated_scoring::{
     FlaggedPackageContext, rank_replacement_candidates, rank_replacement_candidates_with_context,
 };
-pub use deprecated_rpc::{
-    audit_foreign_packages_and_replacements, build_terminal_migrate_package_command,
-};
+pub use foreign_inventory::{ForeignInventory, ForeignSelection, probe_foreign_inventory};
 pub use helper_conf::{
-    AurHelperPrefs, AurUrlPreset, curated_aur_url_presets, parse_paru_conf,
-    parse_yay_config_json, patch_paru_conf, patch_yay_config_json, save_paru_conf,
-    save_paru_conf_in, save_yay_config_json, save_yay_config_json_in, validate_aur_url,
+    AurHelperPrefs, AurUrlPreset, curated_aur_url_presets, parse_paru_conf, parse_yay_config_json,
+    patch_paru_conf, patch_yay_config_json, save_paru_conf, save_paru_conf_in,
+    save_yay_config_json, save_yay_config_json_in, validate_aur_url,
 };
 pub use helper_detect::{
-    AurEnvironmentStatus, AurHelperChoice, AurProbePaths, build_aur_helper_install_command,
-    parse_pacman_conf_enabled_repos, probe_aur_environment, probe_aur_environment_in,
+    AurEnvironmentStatus, AurHelperChoice, AurProbePaths, parse_pacman_conf_enabled_repos,
+    probe_aur_environment, probe_aur_environment_in,
 };
+pub use interactive::{CommunityBuild, build_aur_package_command};
+pub use recipe::{HelperRecipe, review_aur_helper};
 pub use region_mirrors::{
     MirrorPresetUrl, MirrorRegionPreset, MirrorRegionPresetSpec, curated_mirror_region_presets,
     merge_mirror_preset_into_doc,

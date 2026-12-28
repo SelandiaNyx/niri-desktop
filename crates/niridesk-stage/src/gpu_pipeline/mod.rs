@@ -12,7 +12,7 @@ mod init_and_drop;
 mod render_passes;
 
 use niridesk_design::color_field::{ColorFieldDamper, ColorFieldFrame, SAMPLE_HEIGHT, SAMPLE_WIDTH};
-use niridesk_ipc::stage::{StageDisplayPrefs, StageRole};
+use niridesk_protocol::stage::{StageDisplayPrefs, StageRole};
 
 use crate::ffi::gles::{GLint, GLsync, GLuint};
 use crate::rail::RailUiOverlayPass;

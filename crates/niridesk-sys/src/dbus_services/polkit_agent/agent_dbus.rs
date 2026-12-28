@@ -151,37 +151,7 @@ pub fn extract_polkit_usernames(
 }
 
 fn username_from_uid(uid: u32) -> Option<String> {
-    let mut pwd = libc::passwd {
-        pw_name: std::ptr::null_mut(),
-        pw_passwd: std::ptr::null_mut(),
-        pw_uid: 0,
-        pw_gid: 0,
-        pw_gecos: std::ptr::null_mut(),
-        pw_dir: std::ptr::null_mut(),
-        pw_shell: std::ptr::null_mut(),
-    };
-    let mut result: *mut libc::passwd = std::ptr::null_mut();
-    let mut buf = vec![0_u8; 4096];
-    // SAFETY: `pwd`, `buf`, and `result` are valid writable buffers owned by this frame.
-    let rc = unsafe {
-        libc::getpwuid_r(
-            uid,
-            &raw mut pwd,
-            buf.as_mut_ptr().cast::<std::ffi::c_char>(),
-            buf.len(),
-            &raw mut result,
-        )
-    };
-    if rc == 0 && !result.is_null() && !pwd.pw_name.is_null() {
-        // SAFETY: `pwd.pw_name` points to a NUL-terminated string inside `buf`.
-        let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }
-            .to_string_lossy()
-            .into_owned();
-        if !name.is_empty() {
-            return Some(name);
-        }
-    }
-    None
+    crate::fs_safe::lookup_user_passwd(uid).ok().map(|user| user.username)
 }
 
 enum PolkitSubject {

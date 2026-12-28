@@ -620,9 +620,9 @@ fn formatters_bound_oversized_inputs_and_preserve_empty_and_locale_isolation() {
     for new_is_aur in [false, true] {
         let (heading_en, body_en) =
             format_migrate_confirm_copy(&long_old, &long_new, new_is_aur, UiLocale::EnUs);
-        assert!(body_en.contains("never -Rns"));
+        assert!(body_en.contains("separately"));
         assert!(heading_en.contains('…'));
-        assert!(body_en.contains("pacman -Rn"));
+        assert!(body_en.contains("review removal"));
         let (heading_zh, body_zh) =
             format_migrate_confirm_copy("旧包", "新包", new_is_aur, UiLocale::ZhCn);
         validate_single_language_copy(UiLocale::ZhCn, &heading_zh).unwrap();

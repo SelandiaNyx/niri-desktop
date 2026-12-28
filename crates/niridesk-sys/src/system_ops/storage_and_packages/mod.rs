@@ -7,8 +7,7 @@
 //! - `storage_drives`: `RemovableDriveInfo`, `StorageOverview`, `/proc/mounts` unescaping,
 //!   UDisks2 + sysfs removable drive enumeration, and mount/unmount safety guards.
 //! - `user_caches`: symlink-refusing `~/.cache/thumbnails` and Trash inspection/cleanup.
-//! - `packages_and_virt`: pacman local DB parser, optional tool detection, safe terminal install
-//!   / uninstall argv builders (`-S --needed` / `-Rn`), container/virt & remote/security probes.
+//! - `packages_and_virt`: pacman local DB parser, optional tool detection, local inventory, container/virt & remote/security probes.
 //! - `tests`: unit tests migrated verbatim from the former `storage_and_packages.rs` monolith.
 //!
 //! - **Backward compatibility**: Re-exports every public symbol from `system_ops::*`.
@@ -20,10 +19,10 @@ mod user_caches;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use packages_and_virt::check_updates;
 pub use packages_and_virt::{
-    ArchPackageReport, ContainerVirtReport, InstalledPackageInfo, OptionalToolInfo,
-    RemoteSecurityReport, build_terminal_install_command, build_terminal_uninstall_command,
-    detect_optional_tools, parse_pacman_desc_entry, parse_ufw_conf_enabled, probe_arch_packages,
+    ArchPackageReport, RepositoryUpdateStatus, ContainerVirtReport, InstalledPackageInfo, OptionalToolInfo,
+    RemoteSecurityReport, detect_optional_tools, parse_pacman_desc_entry, parse_ufw_conf_enabled, probe_arch_packages,
     probe_containers_and_virt, probe_remote_and_security,
 };
 pub use storage_drives::{

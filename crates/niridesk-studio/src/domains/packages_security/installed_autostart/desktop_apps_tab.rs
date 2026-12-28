@@ -5,13 +5,14 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
+use super::browser_card::BrowserRenderState;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
     CpuTopologyInfo, DesktopAppEntry, GpuLaunchMode, launch_desktop_app_with_affinity,
 };
 
-use super::super::shared::{AppControlShared, BrowserRenderState, PKG_BROWSER_DEFAULT_LIMIT};
+use super::super::shared::{AppControlShared, DomainSyncHooks};
 use super::app_popover::build_app_manage_popover;
 use super::helpers::{format_browser_summary, format_compact_cpu_pin_badge};
 use crate::domains::{
@@ -21,21 +22,21 @@ use crate::domains::{
 };
 use crate::runtime::StudioRuntime;
 
-// Single internal call site (`browser_card.rs`); mirrors the 9-arg sibling tab builder signature without a wrapper struct.
+// Single internal call site (`browser_card.rs`); shares the tab builder interface.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn populate_desktop_apps_tab(
     container: &gtk4::Box,
     count_badge: &gtk4::Label,
     summary_lbl: &gtk4::Label,
-    expand_btn: &gtk4::Button,
     shared: &AppControlShared,
+    hooks: &DomainSyncHooks,
     state: &BrowserRenderState<'_>,
     rt: &StudioRuntime,
     coord: &DomainCoordinator,
     locale: UiLocale,
 ) {
     let desktop_apps = shared.desktop_apps.borrow();
-    let autostart_entries = shared.autostart_entries.borrow();
+    let autostart_entries = shared.autostart.entries.borrow();
     let gpu_prefs = shared.gpu_prefs.borrow();
     let cpu_prefs = shared.cpu_prefs.borrow();
 
@@ -82,24 +83,19 @@ pub(super) fn populate_desktop_apps_tab(
     });
 
     let total = matched.len();
-    let display_cap = if state.show_all || !state.query.is_empty() {
-        total
-    } else {
-        total.min(PKG_BROWSER_DEFAULT_LIMIT)
-    };
+    let page = state.pager.window(total);
 
     count_badge.set_text(&match locale {
         UiLocale::ZhCn => format!("{total} 款应用"),
         UiLocale::EnUs => format!("{total} Apps"),
     });
     summary_lbl.set_text(&format_browser_summary(
-        display_cap,
+        page.clone(),
         total,
         desktop_apps.len(),
         true,
         locale,
     ));
-    expand_btn.set_visible(display_cap < total);
 
     if matched.is_empty() {
         let empty = gtk4::Label::new(Some(tr(
@@ -114,7 +110,7 @@ pub(super) fn populate_desktop_apps_tab(
     }
 
     let apps_list = build_list();
-    for (_, app) in matched.into_iter().take(display_cap) {
+    for (_, app) in matched.into_iter().skip(page.start).take(page.len()) {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         row.add_css_class("nd-row");
         row.add_css_class("compact");
@@ -196,28 +192,29 @@ pub(super) fn populate_desktop_apps_tab(
         } else {
             manage_btn.set_tooltip_text(Some(tr(
                 locale,
-                "配置此应用的开机自启、显卡运行策略与 CPU 核心绑定",
-                "Configure autostart, GPU routing, and CPU affinity for this app",
+                "管理开机自启、显卡与处理器分配，查看所属软件包或卸载",
+                "Manage autostart, GPU routing, CPU affinity, and the owning package or uninstall",
             )));
             let app_owned = app.clone();
             let shared_c = shared.clone();
+            let hooks_c = hooks.clone();
             let pills_weak = status_pills_box.downgrade();
             let rt_c = rt.clone();
             let coord_c = coord.clone();
+            // GtkMenuButton disposes its own popup before emitting destroy. A late
+            // set_popover call would update accessibility on a freed toggle.
             manage_btn.set_create_popup_func(move |mb| {
                 let pop = build_app_manage_popover(
                     mb,
                     &pills_weak,
                     &app_owned,
                     &shared_c,
+                    &hooks_c,
                     &rt_c,
                     &coord_c,
                     locale,
                 );
                 mb.set_popover(Some(&pop));
-            });
-            manage_btn.connect_destroy(|mb| {
-                mb.set_popover(gtk4::Popover::NONE);
             });
         }
 

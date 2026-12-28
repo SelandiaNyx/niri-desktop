@@ -4,9 +4,7 @@
 //! host paths (temporary directories are isolated per test and removed on `Drop`).
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
 use niridesk_design::{UiLocale as DesignLocale, tr, validate_single_language_copy};
 use niridesk_ipc::{
@@ -20,7 +18,6 @@ use super::state_and_rows::{
 use crate::domains::packages_security::firewall_ports::helpers::format_keyring_security_summary;
 
 type FirewallRowExpectation = (bool, Option<HostFirewallBackend>, bool, bool);
-type TempPath = PathBuf;
 
 const ALL_FIREWALL_BACKENDS: [Option<HostFirewallBackend>; 3] = [
     None,
@@ -36,38 +33,7 @@ const ALL_KEYRING_STATES: [KeyringUnlockState; 6] = [
     KeyringUnlockState::Indeterminate,
 ];
 
-static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDirGuard(TempPath);
-
-impl TempDirGuard {
-    fn new(tag: &str) -> Self {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk_sec_card_{tag}_{}_{}_{}",
-            std::process::id(),
-            stamp,
-            seq
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create isolated temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_sys::fs_safe::sockets::SocketWorkspace;
 
 fn to_design_locale(loc: UiLocale) -> DesignLocale {
     match loc {
@@ -78,7 +44,7 @@ fn to_design_locale(loc: UiLocale) -> DesignLocale {
 
 #[test]
 fn probe_screencast_rules_present_checks_kdl_content_and_niri_presence() {
-    let tmp = TempDirGuard::new("markers");
+    let tmp = SocketWorkspace::new().unwrap();
     let base = tmp.path();
     fs::create_dir_all(base.join("conf")).expect("create conf dir");
     fs::create_dir_all(base.join("theme")).expect("create theme dir");
@@ -149,7 +115,7 @@ fn probe_screencast_rules_present_rejects_dirs_oversized_invalid_utf8_and_handle
     assert!(!probe_screencast_rules_present(Path::new(""), false));
     assert!(!probe_screencast_rules_present(Path::new("/"), true));
 
-    let tmp = TempDirGuard::new("dirs_special");
+    let tmp = SocketWorkspace::new().unwrap();
     let base = tmp.path().join("dir's & spaces");
     fs::create_dir_all(base.join("conf/layer-rules.kdl")).expect("create dir named layer-rules");
     fs::create_dir_all(base.join("theme/theme.kdl")).expect("create dir named theme");
@@ -183,7 +149,7 @@ fn probe_screencast_rules_present_rejects_dirs_oversized_invalid_utf8_and_handle
 fn probe_screencast_rules_present_rejects_symlinks_and_unreadable_files() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    let tmp = TempDirGuard::new("symlinks");
+    let tmp = SocketWorkspace::new().unwrap();
     let base = tmp.path();
     fs::create_dir_all(base.join("conf")).expect("create conf dir");
     fs::create_dir_all(base.join("theme")).expect("create theme dir");
@@ -230,7 +196,7 @@ fn probe_polkit_agent_online_tracks_daemon_ping_response() {
         .build()
         .expect("build test tokio runtime");
 
-    let tmp = TempDirGuard::new("polkit_ipc");
+    let tmp = SocketWorkspace::new().unwrap();
     let missing_sock = tmp.path().join("missing.sock");
     assert!(!rt.block_on(probe_polkit_agent_online(&missing_sock)));
 

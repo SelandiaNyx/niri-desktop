@@ -7,9 +7,12 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{DeprecatedPackagesAuditReport, audit_foreign_packages_and_replacements};
+use niridesk_sys::{
+    DeprecatedPackagesAuditReport, ForeignSelection, audit_foreign_packages_and_replacements,
+};
 
 use super::super::shared::{AppControlShared, DomainSyncHooks, set_flow_children_unfocusable};
+use super::consent;
 use super::helpers::{
     MigrationFilter, count_flagged_by_status, filter_flagged_items, format_filter_pill_label,
     format_migration_header_badge, format_scan_toast,
@@ -37,20 +40,20 @@ pub(in super::super) fn build_deprecated_migration_card(
         ),
         Some(tr(
             loc,
-            "比对本机外部软件包与 AUR / 官方仓库状态，识别已下架、无维护者或过时包，并提供安全替代方案。",
-            "Compare local foreign packages against AUR and official repos to spot dropped, orphaned, or out-of-date packages.",
+            "先从本机选择外部包，再向 AUR 查询维护状态。替代包安装和旧包卸载分开确认。",
+            "Choose local packages to check against the AUR. Review replacement and removal separately.",
         )),
     );
 
-    let count_badge = gtk4::Label::new(Some(tr(loc, "巡检中…", "Scanning…")));
+    let count_badge = gtk4::Label::new(None);
     count_badge.add_css_class("nd-badge");
     count_badge.add_css_class("nd-tabular");
 
-    let scan_btn = make_pill_button(tr(loc, "立即巡检", "Scan Now"), true);
+    let scan_btn = make_pill_button(tr(loc, "选择核验", "Choose packages"), true);
     scan_btn.set_tooltip_text(Some(tr(
         loc,
-        "比对本机外部包与 AUR RPC 及官方仓库最新元数据",
-        "Check local foreign packages against AUR RPC and official repositories",
+        "选择可以发送到 AUR 核验的软件包名称",
+        "Choose which package names to send to the AUR",
     )));
 
     actions.append(&count_badge);
@@ -67,13 +70,12 @@ pub(in super::super) fn build_deprecated_migration_card(
         .homogeneous(false)
         .hexpand(true)
         .build();
-    let filter_btns: Rc<RefCell<Vec<(MigrationFilter, gtk4::Button)>>> =
-        Rc::new(RefCell::new(Vec::new()));
+    let mut filter_btns = Vec::new();
     for f in MigrationFilter::ALL {
         let lbl = format_filter_pill_label(f, 0, loc);
         let btn = make_pill_button(&lbl, f == MigrationFilter::All);
         filter_flow.insert(&btn, -1);
-        filter_btns.borrow_mut().push((f, btn));
+        filter_btns.push((f, btn));
     }
     set_flow_children_unfocusable(&filter_flow);
     body.append(&filter_flow);
@@ -136,7 +138,11 @@ pub(in super::super) fn build_deprecated_migration_card(
     // Healthy / filtered empty state
     let empty_healthy = build_empty_state(
         "emblem-ok-symbolic",
-        tr(loc, "外部软件包状态全部正常", "All Foreign Packages Healthy"),
+        tr(
+            loc,
+            "外部软件包状态全部正常",
+            "All Foreign Packages Healthy",
+        ),
         tr(
             loc,
             "未发现需迁移的过期或异常外部包",
@@ -175,11 +181,6 @@ pub(in super::super) fn build_deprecated_migration_card(
     let report_state: Rc<RefCell<Option<DeprecatedPackagesAuditReport>>> =
         Rc::new(RefCell::new(None));
     let scanning_flag = Rc::new(Cell::new(false));
-    let migrating_pkgs: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
-
-    type RenderSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
-    let render_slot: RenderSlot = Rc::new(RefCell::new(None));
-
     let render_fn: Rc<dyn Fn()> = {
         let rt_c = runtime.clone();
         let coord_c = coord.clone();
@@ -188,8 +189,12 @@ pub(in super::super) fn build_deprecated_migration_card(
         let rep_r = Rc::clone(&report_state);
         let scan_r = Rc::clone(&scanning_flag);
         let filter_r = Rc::clone(&active_filter);
-        let fbtns_r = Rc::clone(&filter_btns);
-        let mig_r = Rc::clone(&migrating_pkgs);
+        // Each filter button retains the renderer. Only weak refs can point back.
+        let fbtns_r: Vec<_> = filter_btns
+            .iter()
+            .map(|(f, b)| (*f, b.downgrade()))
+            .collect();
+        let flow = filter_flow.downgrade();
         let badge_w = count_badge.downgrade();
         let load_w = loading_box.downgrade();
         let off_w = offline_banner.downgrade();
@@ -198,7 +203,6 @@ pub(in super::super) fn build_deprecated_migration_card(
         let emp_flt_w = empty_filtered.downgrade();
         let scr_w = rows_scroller.downgrade();
         let rows_w = rows_box.downgrade();
-        let r_slot = Rc::downgrade(&render_slot);
 
         Rc::new(move || {
             let (
@@ -224,7 +228,28 @@ pub(in super::super) fn build_deprecated_migration_card(
                 return;
             };
 
-            let rep_opt = rep_r.borrow().clone();
+            let mut rep_opt = rep_r.borrow().clone();
+            if let Some(flow) = flow.upgrade() {
+                flow.set_visible(rep_opt.as_ref().is_some_and(|rep| !rep.flagged.is_empty()));
+            }
+            // Refresh the local part of the audit after a package action. A network
+            // check never runs in response to a mutation, hydration or page rebuild.
+            if let Some(report) = rep_opt.as_mut() {
+                let installed = shared_c.installed_pkgs.borrow();
+                if !installed.is_empty() {
+                    let names: HashSet<_> = installed.iter().map(|p| p.name.as_str()).collect();
+                    let before = report.flagged.len();
+                    report.flagged.retain(|p| names.contains(p.name.as_str()));
+                    report.total_foreign = report
+                        .total_foreign
+                        .saturating_sub(before - report.flagged.len());
+                    for item in &mut report.flagged {
+                        for candidate in &mut item.replacements {
+                            candidate.is_installed = names.contains(candidate.name.as_str());
+                        }
+                    }
+                }
+            }
             let is_scanning = scan_r.get();
             let (b_txt, b_kind) = format_migration_header_badge(is_scanning, rep_opt.as_ref(), loc);
             set_badge_state(&badge, b_kind, &b_txt);
@@ -241,7 +266,10 @@ pub(in super::super) fn build_deprecated_migration_card(
 
             let (cnt_all, cnt_rem, cnt_orp, cnt_ood) = count_flagged_by_status(&rep.flagged);
             let cur_filter = filter_r.get();
-            for (f, btn) in fbtns_r.borrow().iter() {
+            for (f, button) in &fbtns_r {
+                let Some(btn) = button.upgrade() else {
+                    continue;
+                };
                 let c = match f {
                     MigrationFilter::All => cnt_all,
                     MigrationFilter::RemovedFromAur => cnt_rem,
@@ -249,26 +277,32 @@ pub(in super::super) fn build_deprecated_migration_card(
                     MigrationFilter::OutOfDate => cnt_ood,
                 };
                 btn.set_label(&format_filter_pill_label(*f, c, loc));
-                set_pill_active(btn, *f == cur_filter);
+                set_pill_active(&btn, *f == cur_filter);
             }
 
+            // Never display raw HTTP errors. They can contain the complete query URL.
+            let incomplete =
+                rep.healthy_count.saturating_add(rep.flagged.len()) < rep.total_foreign;
+            off_det.set_text(tr(
+                loc,
+                "部分软件包尚未核验。",
+                "Some packages could not be checked.",
+            ));
+            off_det.set_visible(incomplete && rep.aur_reachable);
+            off_b.set_visible(!rep.aur_reachable || incomplete);
             if !rep.aur_reachable {
-                off_det.set_text(rep.warning.as_deref().unwrap_or(""));
-                off_det.set_visible(rep.warning.as_deref().is_some_and(|s| !s.is_empty()));
-                off_b.set_visible(true);
                 emp_ok.set_visible(false);
                 emp_flt.set_visible(false);
                 scr_b.set_visible(false);
                 return;
             }
-            off_b.set_visible(false);
 
             clear_box_children(&rows_b);
             let visible_items = filter_flagged_items(&rep.flagged, cur_filter);
 
             if visible_items.is_empty() {
                 let all_clean = rep.flagged.is_empty();
-                emp_ok.set_visible(all_clean);
+                emp_ok.set_visible(all_clean && !incomplete);
                 emp_flt.set_visible(!all_clean);
                 scr_b.set_visible(false);
                 return;
@@ -280,32 +314,15 @@ pub(in super::super) fn build_deprecated_migration_card(
 
             let list = build_list();
             for item in visible_items {
-                let row = build_migration_row(
-                    item,
-                    &rt_c,
-                    &coord_c,
-                    &shared_c,
-                    &hooks_c,
-                    &mig_r,
-                    &r_slot,
-                    loc,
-                );
+                let row = build_migration_row(item, &rt_c, &coord_c, &shared_c, &hooks_c, loc);
                 list.append(&row);
             }
             rows_b.append(&list);
         })
     };
 
-    *render_slot.borrow_mut() = Some(Rc::clone(&render_fn));
-    {
-        let rs_clear = Rc::clone(&render_slot);
-        card.connect_destroy(move |_| {
-            rs_clear.borrow_mut().take();
-        });
-    }
-
     // Wire filter pill clicks
-    for (f, btn) in filter_btns.borrow().iter() {
+    for (f, btn) in &filter_btns {
         let f_val = *f;
         let filter_c = Rc::clone(&active_filter);
         let r_c = Rc::clone(&render_fn);
@@ -315,7 +332,7 @@ pub(in super::super) fn build_deprecated_migration_card(
         });
     }
 
-    let trigger_scan: Rc<dyn Fn(bool)> = {
+    let trigger_scan: Rc<dyn Fn(ForeignSelection)> = {
         let rt_c = runtime.clone();
         let coord_c = coord.clone();
         let rep_r = Rc::clone(&report_state);
@@ -324,7 +341,7 @@ pub(in super::super) fn build_deprecated_migration_card(
         let scan_btn_w = scan_btn.downgrade();
         let retry_btn_w = retry_btn.downgrade();
 
-        Rc::new(move |notify_toast: bool| {
+        Rc::new(move |selection: ForeignSelection| {
             if scan_r.get() {
                 return;
             }
@@ -347,12 +364,12 @@ pub(in super::super) fn build_deprecated_migration_card(
 
             coord_c.spawn_scoped(
                 &rt_c,
-                async move { audit_foreign_packages_and_replacements().await },
+                async move { audit_foreign_packages_and_replacements(selection).await },
                 move |rep| {
                     scan_done.set(false);
                     if let Some(b) = scan_btn_done.upgrade() {
                         b.set_sensitive(true);
-                        b.set_label(tr(loc, "立即巡检", "Scan Now"));
+                        b.set_label(tr(loc, "选择核验", "Choose packages"));
                     }
                     if let Some(rb) = retry_btn_done.upgrade() {
                         rb.set_sensitive(true);
@@ -360,44 +377,15 @@ pub(in super::super) fn build_deprecated_migration_card(
                     let msg = format_scan_toast(&rep, loc);
                     *rep_done.borrow_mut() = Some(rep);
                     r_done();
-                    if notify_toast {
-                        coord_done.toast(&msg);
-                    }
+                    coord_done.toast(&msg);
                 },
             );
         })
     };
 
-    {
-        let ts = Rc::clone(&trigger_scan);
-        let mig_c = Rc::clone(&migrating_pkgs);
-        scan_btn.connect_clicked(move |_| {
-            mig_c.borrow_mut().clear();
-            ts(true);
-        });
-    }
-    {
-        let ts = Rc::clone(&trigger_scan);
-        retry_btn.connect_clicked(move |_| ts(true));
-    }
-
-    // Automatically re-scan after any terminal migration finishes or fails to spawn.
-    {
-        let card_w = card.downgrade();
-        let mig_c = Rc::clone(&migrating_pkgs);
-        let ts = Rc::clone(&trigger_scan);
-        *hooks.refresh_deprecated_migration_ui.borrow_mut() = Some(Rc::new(move || {
-            if card_w.upgrade().is_some() && !mig_c.borrow().is_empty() {
-                mig_c.borrow_mut().clear();
-                ts(false);
-            }
-        }));
-        let hook_slot = Rc::clone(&hooks.refresh_deprecated_migration_ui);
-        card.connect_destroy(move |_| {
-            let _ = hook_slot.borrow_mut().take();
-        });
-    }
-
-    trigger_scan(false);
+    consent::wire(&scan_btn, runtime, coord, loc, trigger_scan.clone());
+    consent::wire(&retry_btn, runtime, coord, loc, trigger_scan);
+    DomainSyncHooks::bind_renderer(&hooks.refresh_deprecated_migration_ui, &render_fn);
+    render_fn();
     card
 }

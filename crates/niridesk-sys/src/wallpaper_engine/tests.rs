@@ -9,11 +9,8 @@ mod playlist_and_scenes;
 mod stage_e2e;
 mod wallpaperd_e2e;
 
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::scanner::{
     AspectCategory, WallpaperItem, WallpaperKind, WallpaperResolution, WallpaperSource,
@@ -22,17 +19,8 @@ use super::scanner::{
 pub(super) struct TempTestDir(pub(super) PathBuf);
 
 impl TempTestDir {
-    pub(super) fn new(prefix: &str) -> Self {
-        static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = env::temp_dir().join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+    pub(super) fn new(_prefix: &str) -> Self {
+        Self(crate::fs_safe::sockets::SocketWorkspace::new().unwrap().into_path())
     }
 
     pub(super) fn path(&self) -> &Path {

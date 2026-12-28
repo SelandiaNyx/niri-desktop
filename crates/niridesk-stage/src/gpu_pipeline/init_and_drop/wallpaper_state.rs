@@ -19,7 +19,7 @@
 use std::ffi::c_void;
 
 use niridesk_design::color_field::ColorFieldFrame;
-use niridesk_ipc::stage::{StageDisplayPrefs, StageRole};
+use niridesk_protocol::stage::{StageDisplayPrefs, StageRole};
 
 use crate::ffi::gles::{
     GL_CLAMP_TO_EDGE, GL_LINEAR, GL_RGBA, GL_RGBA8, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,

@@ -2,7 +2,7 @@
 //! for `rail::layout::builder`.
 
 use niridesk_design::ResolvedTheme;
-use niridesk_ipc::stage::StageRailState;
+use niridesk_protocol::stage::StageRailState;
 
 use crate::cli::StageEdge;
 use crate::rail::layout::types::rail_cross_thickness_px;

@@ -16,6 +16,7 @@
 mod ini_codec;
 mod io_and_paths;
 mod manager;
+mod transaction;
 
 #[cfg(test)]
 mod tests;
@@ -30,7 +31,7 @@ pub use io_and_paths::{
 pub use manager::{
     scan_autostart_entries, scan_autostart_entries_for_locale,
     scan_autostart_entries_for_locale_in, scan_autostart_entries_in, set_app_autostart,
-    set_app_autostart_in,
+    set_app_autostart_in, undo_app_autostart, undo_app_autostart_in,
 };
 
 /// Upper byte bound enforced when reading any system or user `.desktop` autostart file.
@@ -45,8 +46,23 @@ pub struct AutostartEntry {
     pub comment: String,
     pub icon: Option<String>,
     pub exec: String,
+    /// Configured intent. A desktop or executable condition may still prevent login launch.
     pub enabled: bool,
+    #[serde(default)]
+    pub restriction: Option<AutostartRestriction>,
+    #[serde(default)]
+    pub can_undo: bool,
     pub is_system_provided: bool,
     pub user_override_path: Option<PathBuf>,
     pub source_path: PathBuf,
+}
+
+/// Known login conditions. The scanner never starts a process to test an executable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AutostartRestriction {
+    OtherDesktop,
+    MissingExecutable,
+    SkippedByGenerator,
+    MissingType,
+    LinkedFile,
 }

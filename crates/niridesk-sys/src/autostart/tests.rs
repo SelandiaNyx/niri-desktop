@@ -116,11 +116,12 @@ Exec=/usr/bin/fcitx5-configtool
 Type=Application
 Name=Disabled Tool
 Exec=/usr/bin/disabled-tool
+Hidden=true
 X-GNOME-Autostart-enabled=false
 ";
     fs::write(dirs.system_dir.join("disabled.desktop"), sys_disabled).unwrap();
 
-    // User-only entry initially disabled via X-GNOME-Autostart-enabled=false
+    // User-only entry disabled in both Niri and GNOME
     let user_custom = "\
 [Desktop Entry]
 Type=Application
@@ -128,6 +129,7 @@ Name=Custom Tray
 Name[zh_CN]=自定义托盘
 Exec=/usr/bin/custom-tray --minimized
 Icon=custom-tray
+Hidden=true
 X-GNOME-Autostart-enabled=false
 ";
     fs::write(dirs.user_dir.join("custom-tray.desktop"), user_custom).unwrap();
@@ -260,7 +262,7 @@ X-GNOME-Autostart-enabled=false
     assert!(custom_txt.contains("Exec=/usr/bin/custom-tray --minimized"));
     assert!(custom_txt.contains("X-GNOME-Autostart-enabled=true"));
 
-    // 6. Enable new DesktopAppEntry & then disable user-only entry (deletes user file)
+    // 6. Enable new DesktopAppEntry & then disable user-only entry without removing it
     let alacritty = sample_app("Alacritty.desktop");
     assert!(
         set_app_autostart_in(
@@ -293,246 +295,14 @@ X-GNOME-Autostart-enabled=false
         )
         .unwrap()
     );
-    assert!(!dirs.user_dir.join("Alacritty.desktop").exists());
+    assert!(dirs.user_dir.join("Alacritty.desktop").is_file());
     let after_del =
         scan_autostart_entries_for_locale_in(&dirs.system_dir, &dirs.user_dir, "zh_CN");
     assert!(
         after_del
             .iter()
-            .all(|e| e.desktop_id != "Alacritty.desktop")
+            .any(|e| e.desktop_id == "Alacritty.desktop" && !e.enabled && e.can_undo)
     );
-}
-
-#[test]
-fn firewall_container_allowlist_and_maintenance_commands_enforce_safety() {
-    assert_eq!(
-        build_host_firewall_toggle_command(HostFirewallBackend::Ufw, true),
-        vec!["pkexec", "ufw", "--force", "enable"]
-    );
-    assert_eq!(
-        build_host_firewall_toggle_command(HostFirewallBackend::Ufw, false),
-        vec!["pkexec", "ufw", "disable"]
-    );
-    assert_eq!(
-        build_host_firewall_toggle_command(HostFirewallBackend::Firewalld, true),
-        vec!["pkexec", "systemctl", "enable", "--now", "firewalld.service"]
-    );
-    assert_eq!(
-        build_host_firewall_toggle_command(HostFirewallBackend::Firewalld, false),
-        vec!["pkexec", "systemctl", "disable", "--now", "firewalld.service"]
-    );
-
-    // Container unit allowlist rejects arbitrary units before ever touching pkexec
-    assert!(control_container_runtime_via_polkit("sshd.service", true).is_err());
-    assert!(control_container_runtime_via_polkit("../docker.service", true).is_err());
-    assert!(control_container_runtime_via_polkit("docker.service;rm", false).is_err());
-
-    // Orphan cleanup command uses `-Rn --` (NEVER `-Rns`) and rejects flag injection
-    assert!(build_terminal_orphan_cleanup_command(&[]).is_err());
-    assert!(build_terminal_orphan_cleanup_command(&["--noconfirm".to_string()]).is_err());
-    assert!(build_terminal_orphan_cleanup_command(&["foo;rm -rf /".to_string()]).is_err());
-    let orphan_cmd = build_terminal_orphan_cleanup_command(&[
-        "libfoo".to_string(),
-        "libbar".to_string(),
-        "libfoo".to_string(),
-    ])
-    .unwrap();
-    assert!(orphan_cmd.contains(&"pacman".to_string()));
-    assert!(orphan_cmd.contains(&"-Rn".to_string()));
-    assert!(!orphan_cmd.iter().any(|a| a.contains("-Rns")));
-    assert_eq!(
-        orphan_cmd.iter().filter(|a| a.as_str() == "libfoo").count(),
-        1
-    );
-
-    let paccache_cmd =
-        build_terminal_cache_clean_command_with(vec!["alacritty".into(), "-e".into()], true)
-            .unwrap();
-    assert_eq!(
-        paccache_cmd,
-        vec!["alacritty", "-e", "sudo", "paccache", "-rk2"]
-    );
-
-    let pacman_sc_cmd =
-        build_terminal_cache_clean_command_with(vec!["kitty".into(), "--".into()], false).unwrap();
-    assert_eq!(
-        pacman_sc_cmd,
-        vec!["kitty", "--", "sudo", "pacman", "-Sc"]
-    );
-    assert!(build_terminal_cache_clean_command().is_ok());
-}
-
-#[test]
-fn host_firewall_backend_as_str_serde_and_argv_invariants()
--> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(HostFirewallBackend::Ufw.as_str(), "ufw");
-    assert_eq!(HostFirewallBackend::Firewalld.as_str(), "firewalld");
-    assert_eq!(serde_json::to_string(&HostFirewallBackend::Ufw)?, "\"ufw\"");
-    assert_eq!(
-        serde_json::to_string(&HostFirewallBackend::Firewalld)?,
-        "\"firewalld\""
-    );
-    assert_eq!(
-        serde_json::from_str::<HostFirewallBackend>("\"ufw\"")?,
-        HostFirewallBackend::Ufw
-    );
-    assert_eq!(
-        serde_json::from_str::<HostFirewallBackend>("\"firewalld\"")?,
-        HostFirewallBackend::Firewalld
-    );
-    assert!(serde_json::from_str::<HostFirewallBackend>("\"nftables\"").is_err());
-
-    for backend in [HostFirewallBackend::Ufw, HostFirewallBackend::Firewalld] {
-        for enable in [true, false] {
-            let argv = build_host_firewall_toggle_command(backend, enable);
-            assert_eq!(argv.first().map(String::as_str), Some("pkexec"));
-            assert!(argv.iter().all(|a| {
-                !a.is_empty()
-                    && !a.contains(';')
-                    && !a.contains('&')
-                    && !a.contains('|')
-                    && !a.contains('\0')
-                    && !a.contains("-Rns")
-            }));
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn container_runtime_allowlist_rejects_exact_mismatch_whitespace_bidi_and_injection() {
-    assert_eq!(
-        ALLOWED_CONTAINER_RUNTIME_UNITS,
-        &[
-            "docker.service",
-            "podman.socket",
-            "waydroid-container.service",
-            "libvirtd.service",
-        ]
-    );
-
-    for bad in [
-        "",
-        " ",
-        " docker.service",
-        "docker.service ",
-        "DOCKER.SERVICE",
-        "docker",
-        "podman.service",
-        "libvirtd.socket",
-        "waydroid.service",
-        "docker@.service",
-        "docker.service\n",
-        "docker.service\0",
-        "docker.service\u{202E}",
-        "docker.service;id",
-        "../docker.service",
-        "--version",
-        "sshd.service",
-        "containerd.service",
-    ] {
-        for start in [true, false] {
-            assert!(
-                matches!(
-                    control_container_runtime_via_polkit(bad, start),
-                    Err(SystemOpsError::Validation(_))
-                ),
-                "expected allowlist rejection for {bad:?} (start={start})"
-            );
-        }
-    }
-}
-
-#[test]
-fn orphan_cleanup_validates_trims_dedups_and_uses_safe_pacman_flags()
--> Result<(), Box<dyn std::error::Error>> {
-    for bad_list in [
-        vec!["   ".to_string(), "\t\n".to_string()],
-        vec!["  --noconfirm  ".to_string()],
-        vec!["-Syu".to_string()],
-        vec!["-r".to_string()],
-        vec!["foo bar".to_string()],
-        vec!["foo/bar".to_string()],
-        vec!["foo\\bar".to_string()],
-        vec!["foo$(id)".to_string()],
-        vec!["foo\0bar".to_string()],
-        vec!["foo\u{202E}bar".to_string()],
-        vec!["foo:bar".to_string()],
-        vec!["foo=1".to_string()],
-        vec!["foo@1".to_string()],
-        vec!["foo*".to_string()],
-        vec!["包名".to_string()],
-    ] {
-        assert!(
-            matches!(
-                build_terminal_orphan_cleanup_command(&bad_list),
-                Err(SystemOpsError::Validation(_))
-            ),
-            "expected invalid package list rejected: {bad_list:?}"
-        );
-    }
-
-    let pkgs = [
-        "  z-pkg  ",
-        "a-pkg",
-        "\tz-pkg\n",
-        "lib32-gcc-libs",
-        "g++",
-        "foo_bar.1+git",
-    ]
-    .map(String::from);
-    let cmd = build_terminal_orphan_cleanup_command(&pkgs)?;
-    let expected_tail = [
-        "sudo",
-        "pacman",
-        "-Rn",
-        "--",
-        "z-pkg",
-        "a-pkg",
-        "lib32-gcc-libs",
-        "g++",
-        "foo_bar.1+git",
-    ]
-    .map(String::from);
-    assert!(
-        cmd.ends_with(&expected_tail),
-        "unexpected orphan cleanup tail: {cmd:?}"
-    );
-    assert!(
-        cmd.iter()
-            .all(|a| !a.contains("-Rns") && !a.contains("-Sy") && !a.contains("-Scc"))
-    );
-    Ok(())
-}
-
-#[test]
-fn cache_clean_command_with_rejects_empty_prefix_and_preserves_multi_arg_terminal()
--> Result<(), Box<dyn std::error::Error>> {
-    for has_paccache in [true, false] {
-        assert!(matches!(
-            build_terminal_cache_clean_command_with(vec![], has_paccache),
-            Err(SystemOpsError::Validation(_))
-        ));
-    }
-
-    let prefix = ["wezterm", "start", "--"].map(String::from).to_vec();
-    let with_paccache = build_terminal_cache_clean_command_with(prefix.clone(), true)?;
-    assert_eq!(
-        with_paccache,
-        ["wezterm", "start", "--", "sudo", "paccache", "-rk2"]
-    );
-    let without_paccache = build_terminal_cache_clean_command_with(prefix, false)?;
-    assert_eq!(
-        without_paccache,
-        ["wezterm", "start", "--", "sudo", "pacman", "-Sc"]
-    );
-    assert!(
-        with_paccache
-            .iter()
-            .chain(without_paccache.iter())
-            .all(|a| !a.contains("-Scc") && !a.contains("-Rns"))
-    );
-    Ok(())
 }
 
 #[test]

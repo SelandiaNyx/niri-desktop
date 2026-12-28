@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::optional_tools::{OptionalToolInfo, detect_optional_tools};
-use super::pacman_cmds::validate_arch_package_list;
+use crate::aur_onboarding::interactive::validate_arch_package_list;
 use super::pacman_db::{
     ArchPackageReport, InstalledPackageInfo, parse_pacman_desc_entry,
     scan_installed_pacman_packages,

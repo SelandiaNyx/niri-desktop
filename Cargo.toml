@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/niridesk-fs",
+    "crates/niridesk-protocol",
     "crates/niridesk-ipc",
     "crates/niridesk-design",
     "crates/niridesk-backdrop",
@@ -30,6 +32,8 @@ unused_must_use = "deny"
 
 [workspace.dependencies]
 # Internal workspace crates
+niridesk-fs = { path = "crates/niridesk-fs" }
+niridesk-protocol = { path = "crates/niridesk-protocol" }
 niridesk-ipc = { path = "crates/niridesk-ipc" }
 niridesk-design = { path = "crates/niridesk-design" }
 niridesk-backdrop = { path = "crates/niridesk-backdrop" }
@@ -95,6 +99,8 @@ wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
 
 # System FFI & Native SQLite 3.54.1
 libc = "0.2.191"
+# Safe poll/fcntl for deadline-bound synchronous command capture (also used by zbus).
+rustix = { version = "1.1.6", features = ["fs"] }
 rusqlite = { version = "0.43.0", default-features = false, features = [
     "cache",
     "libsqlite3-sys",

@@ -1,8 +1,8 @@
 //! `niridesk-wallpaperd` — Zero-child-process native Wayland layer-shell + `libmpv` +
 //! `EGL 1.5` / `GLES 3.2` GPU crossfade wallpaper daemon replacing `mpvpaper`.
 //!
-//! Public modules & re-exports are designed for direct embedding by `niridesk-sys` and
-//! `niridesk-shell` via [`WallpaperdClient`] and [`WallpaperdSubscriber`].
+//! The renderer consumes the shared transport. Clients use `niridesk_ipc::wallpaper`
+//! directly without depending on Wayland, the decoder or the daemon event loop.
 
 pub mod color_sample;
 pub mod crossfade;
@@ -10,7 +10,7 @@ pub mod daemon;
 pub mod ffi;
 pub mod fit;
 pub mod image_decode;
-pub mod ipc;
+pub use niridesk_ipc::wallpaper as ipc;
 pub mod mpv_player;
 pub mod renderer;
 

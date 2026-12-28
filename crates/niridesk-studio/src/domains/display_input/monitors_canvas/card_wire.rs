@@ -83,7 +83,7 @@ pub(super) fn wire_monitors_canvas_controls(
                 let raw_hz = m.active_mode().map_or(60.0, NiriOutputMode::refresh_hz);
                 let hz = if raw_hz.is_finite() && raw_hz > 0.0 { raw_hz } else { 60.0 };
                 let sc = if m.scale.is_finite() { m.scale.clamp(0.5, 4.0) } else { 1.0 };
-                let hero_txt = format!("{} · {hz:.0}Hz · {sc:.2}x ({lw}x{lh})", m.raw.name);
+                let hero_txt = format!("{} · {hz:.0}Hz · {sc:.2}x ({lw}x{lh})", m.display_name());
                 let vrr_txt = if !m.vrr_enabled {
                     tr(loc, "已关闭", "Off")
                 } else if m.vrr_on_demand {
@@ -92,8 +92,8 @@ pub(super) fn wire_monitors_canvas_controls(
                     tr(loc, "始终开启", "Always On")
                 };
                 let status_txt = match loc {
-                    UiLocale::ZhCn => format!("输出 {} · 坐标 ({}, {}) · 逻辑分辨率 {lw}x{lh} · VRR：{vrr_txt}", m.raw.name, m.pos_x, m.pos_y),
-                    UiLocale::EnUs => format!("Output {} · Position ({}, {}) · Logical {lw}x{lh} · VRR: {vrr_txt}", m.raw.name, m.pos_x, m.pos_y),
+                    UiLocale::ZhCn => format!("输出 {} · 坐标 ({}, {}) · 逻辑分辨率 {lw}x{lh} · VRR：{vrr_txt}", m.display_name(), m.pos_x, m.pos_y),
+                    UiLocale::EnUs => format!("Output {} · Position ({}, {}) · Logical {lw}x{lh} · VRR: {vrr_txt}", m.display_name(), m.pos_x, m.pos_y),
                 };
                 let (raw_selector, reason) = format_selector_hint(loc, m, &peers);
                 let scale_idx = SCALE_PRESETS.iter().position(|&p| (p - sc).abs() < 0.02);
@@ -102,8 +102,10 @@ pub(super) fn wire_monitors_canvas_controls(
             };
             if let Some(hero_badge) = hero_badge_w.upgrade() {
                 hero_badge.set_text(&hero_txt);
+                hero_badge.set_tooltip_text(Some(&hero_txt));
             }
             if let Some(status_lbl) = status_lbl_w.upgrade() {
+                status_lbl.add_css_class("nd-user-content");
                 status_lbl.set_text(&status_txt);
             }
             if let Some(sub) = id_sub_w.as_ref().and_then(glib::WeakRef::upgrade) {

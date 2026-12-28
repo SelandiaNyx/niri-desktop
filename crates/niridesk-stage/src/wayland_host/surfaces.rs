@@ -9,7 +9,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
-use niridesk_ipc::stage::StageRole;
+use niridesk_protocol::stage::StageRole;
 use niridesk_wayland::idle_and_effects::{BlurRegionRect, SurfaceBlurEffect};
 use niridesk_wayland::official::wp_fractional_scale_v1::wp_fractional_scale_v1::WpFractionalScaleV1;
 use niridesk_wayland::official::wp_viewporter::wp_viewport::WpViewport;

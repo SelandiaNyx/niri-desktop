@@ -11,8 +11,6 @@ use std::sync::mpsc::{self as std_mpsc, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
-
 use super::engine::ClipboardEngine;
 use super::pipe_io::create_nonblocking_pipe;
 use super::protocol_mime::{
@@ -34,12 +32,13 @@ pub struct ClipboardDaemonHandle {
 }
 
 impl ClipboardDaemonHandle {
-    /// Spawn the native Wayland clipboard listener & publisher thread, returning the control handle
-    /// and a Tokio `UnboundedReceiver<ClipboardEvent>` stream.
-    pub fn spawn() -> Result<(Self, mpsc::UnboundedReceiver<ClipboardEvent>), ClipboardError> {
+    /// Deliver on the Wayland thread. The sink must not block or call back into
+    /// the engine. Returning false indicates that its receiver has gone away.
+    pub fn spawn(
+        mut deliver: impl FnMut(ClipboardEvent) -> bool + Send + 'static,
+    ) -> Result<Self, ClipboardError> {
         let (wakeup_read, wakeup_write) = create_nonblocking_pipe()?;
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<DaemonCommand>();
-        let (evt_tx, evt_rx) = mpsc::unbounded_channel::<ClipboardEvent>();
         let (init_tx, init_rx) = std_mpsc::sync_channel::<Result<DataControlProtocol, ClipboardError>>(1);
 
         let join_handle = thread::Builder::new()
@@ -51,7 +50,9 @@ impl ClipboardDaemonHandle {
                         let initial = std::mem::take(&mut eng.state.events);
                         let _ = init_tx.send(Ok(proto));
                         for ev in initial {
-                            let _ = evt_tx.send(ev);
+                            if !deliver(ev) {
+                                return;
+                            }
                         }
                         eng
                     }
@@ -92,7 +93,7 @@ impl ClipboardDaemonHandle {
                     }
                     engine.drain_ready_pipes_nonblocking();
                     for ev in std::mem::take(&mut engine.state.events) {
-                        if evt_tx.send(ev).is_err() {
+                        if !deliver(ev) {
                             return;
                         }
                     }
@@ -193,7 +194,7 @@ impl ClipboardDaemonHandle {
                     }
                     engine.drain_ready_pipes_nonblocking();
                     for ev in std::mem::take(&mut engine.state.events) {
-                        if evt_tx.send(ev).is_err() {
+                        if !deliver(ev) {
                             return;
                         }
                     }
@@ -204,15 +205,12 @@ impl ClipboardDaemonHandle {
             .recv()
             .map_err(|_| ClipboardError::ChannelClosed)??;
 
-        Ok((
-            Self {
-                cmd_tx,
-                wakeup_write,
-                protocol,
-                join_handle: Some(join_handle),
-            },
-            evt_rx,
-        ))
+        Ok(Self {
+            cmd_tx,
+            wakeup_write,
+            protocol,
+            join_handle: Some(join_handle),
+        })
     }
 
     /// Negotiated Wayland data-control protocol (`ExtV1` or `ZwlrV1`).

@@ -3,7 +3,7 @@
 # Runs `run_rust_guards_extra` as Gates 14–28 appended to `check_rust_production_guards`:
 #   - Gate 14 (`UNSAFE_API`): forbids unchecked UTF-8, `mem::forget`/`uninitialized`, direct link APIs.
 #   - Gate 15 (`ENV_MUT`): forbids `env::set_var`/`remove_var` outside `*/main.rs`.
-#   - Gate 16 (`TEMP_DIR`): forbids `env::temp_dir()` outside audited `0o700` private-dir helpers.
+#   - Gate 16 (`TEMP_DIR`): forbids `env::temp_dir()` outside tests.
 #   - Gate 17 (`SAFETY`): requires `// SAFETY:` or `# Safety` within 12 lines of `unsafe` items.
 #   - Gate 18 (`PROCESS_EXIT`): forbids `(std::)?process::exit(` outside `*/main.rs` and 2 audited files.
 #   - Gate 19 (`UNCHECKED_MEM`): forbids `(Box|Vec|String)::leak(` and `*_unchecked(` in prod code.
@@ -216,11 +216,15 @@ FNR == 1 {
         if (code_no_str ~ /(^|[^A-Za-z0-9_])(from_utf8_unchecked|mem::(forget|uninitialized)|fs::(hard_link|soft_link)|unix::fs::symlink)[[:space:]]*\(/) {
             printf "UNSAFE_API\t%s\t%d\t%s\n", FILENAME, FNR, $0
         }
+        if (FILENAME !~ /(^|\/)crates\/niridesk-fs\/src\/identity\.rs$/ &&
+            code_no_str ~ /(^|[^A-Za-z0-9_])getpwuid_r[[:space:]]*\(/) {
+            printf "UNSAFE_API\t%s\t%d\t%s\n", FILENAME, FNR, $0
+        }
         if (FILENAME !~ /(^|\/)(main|tests[^\/]*)\.rs$/ &&
             code_no_str ~ /(^|[^A-Za-z0-9_])(std::)?env::(set_var|remove_var)[[:space:]]*\(/) {
             printf "ENV_MUT\t%s\t%d\t%s\n", FILENAME, FNR, $0
         }
-        if (FILENAME !~ /(^|\/)(crates\/niridesk-sys\/src\/fs_safe\/private_dirs\.rs|crates\/niridesk-capture\/src\/output\/paths_and_io\.rs|tests[^\/]*\.rs|tests\/.+)$/ &&
+        if (FILENAME !~ /(^|\/)(tests[^\/]*\.rs|tests\/.+)$/ &&
             code_no_str ~ /(^|[^A-Za-z0-9_])(std::)?env::temp_dir[[:space:]]*\(/) {
             printf "TEMP_DIR\t%s\t%d\t%s\n", FILENAME, FNR, $0
         }
@@ -273,6 +277,8 @@ AWK_EOF
     extra_grep_re+='|(^|[^A-Za-z0-9_])static[[:space:]]+mut([^A-Za-z0-9_]|$)'
     extra_grep_re+='|#[[:space:]]*!?[[:space:]]*\[[[:space:]]*allow[[:space:]]*\(([^)]*[^A-Za-z0-9_])?warnings([^A-Za-z0-9_]|$)'
     extra_grep_re+='|(^|[^A-Za-z0-9_])libc::(system|popen|execv|execl|execvp|execlp|execve)([^A-Za-z0-9_]|$)'
+
+    extra_grep_re+='|(^|[^A-Za-z0-9_])getpwuid_r[[:space:]]*\('
 
     local extra_cand_rs=()
     local ecand=""
@@ -338,7 +344,7 @@ AWK_EOF
         done
     fi
 
-    # Gate 16 (Temp-Dir): forbid `env::temp_dir(` outside the 2 audited 0o700 private-dir helpers.
+    # Gate 16 (Temp-Dir): forbid `env::temp_dir(` in production, including fallback code.
     if (( ${#temp_dir_hits[@]} == 0 )); then
         step_ok "Zero unaudited env::temp_dir() calls in production Rust code (${bounded_io_count} files)"
     else

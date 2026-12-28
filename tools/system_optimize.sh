@@ -182,10 +182,10 @@ done
 if [[ "${mode}" == "all" || "${mode}" == "cleanup" ]]; then
     if (( ${#to_remove[@]} > 0 )); then
         printf '==> Superseded packages safe to remove (%d):\n' "${#to_remove[@]}"
-        printf '    sudo pacman -Rn -- %s\n' "${to_remove[*]}"
+        printf '    sudo pacman -R -- %s\n' "${to_remove[*]}"
         if "${execute}"; then
-            # Always use -Rn (NEVER -Rns) so core daemons installed --asdeps are never cascade-removed.
-            sudo pacman -Rn -- "${to_remove[@]}"
+            # Plain -R keeps normal backup-file handling and never removes extra dependencies.
+            sudo pacman -R -- "${to_remove[@]}"
         fi
     else
         printf '==> No superseded packages remaining.\n'

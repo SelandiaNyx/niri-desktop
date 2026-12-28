@@ -46,8 +46,8 @@ pub(super) fn build_search_section(
 
     let search_hdr = gtk4::Label::new(Some(tr(
         loc,
-        "实时软件源与 AUR 检索",
-        "Live Arch Repo & AUR Search",
+        "搜索软件源",
+        "Package Search",
     )));
     search_hdr.add_css_class("nd-group-label");
     search_hdr.set_halign(gtk4::Align::Start);
@@ -57,21 +57,23 @@ pub(super) fn build_search_section(
     let repo_search_entry = gtk4::SearchEntry::builder()
         .placeholder_text(tr(
             loc,
-            "输入关键词搜索 Arch 官方仓库或 AUR 软件包（如：Zed、Yazi、Steam）…",
-            "Search official Arch repos & AUR packages (e.g. firefox, zed)...",
+            "按软件包名或说明搜索…",
+            "Search by package name or description…",
         ))
         .hexpand(true)
         .build();
 
-    let aur_toggle = gtk4::CheckButton::with_label(tr(loc, "包含 AUR", "Include AUR"));
-    aur_toggle.set_active(shared.aur_helper.borrow().is_some());
+    let aur_toggle = gtk4::CheckButton::with_label(tr(loc, "包含社区软件源", "Include AUR"));
+    // A helper on PATH is a capability, not consent to disclose a search.
+    aur_toggle.set_active(false);
     aur_toggle.set_valign(gtk4::Align::Center);
     set_pointer(&aur_toggle);
     if shared.aur_helper.borrow().is_none() {
+        aur_toggle.set_sensitive(false);
         aur_toggle.set_tooltip_text(Some(tr(
             loc,
-            "未检测到 paru 或 yay，检索时将自动回退至官方仓库。",
-            "No paru or yay helper detected; search falls back cleanly to official repos.",
+            "未检测到社区软件源助手，目前仅搜索本地软件库。",
+            "No AUR helper found. Only the local repository index is available.",
         )));
     }
 
@@ -83,8 +85,8 @@ pub(super) fn build_search_section(
 
     let search_status_lbl = gtk4::Label::new(Some(tr(
         loc,
-        "输入关键词后点击「搜索软件源」或按 Enter 开始检索（官方包支持一键 Polkit 安装）。",
-        "Enter a keyword and click Search Repos (or press Enter); official packages support one-click Polkit install.",
+        "输入关键词后按回车。勾选社区软件源会将关键词发送给所用的查询服务。",
+        "Press Enter to search. Including the AUR sends your search terms to the configured service.",
     )));
     search_status_lbl.add_css_class("nd-caption");
     search_status_lbl.set_halign(gtk4::Align::Start);
@@ -125,7 +127,7 @@ pub(super) fn build_search_section(
         loc,
     );
 
-    *hooks.refresh_repo_ui.borrow_mut() = Some(Rc::clone(&render_results));
+    DomainSyncHooks::bind_renderer(&hooks.refresh_repo_ui, &render_results);
 
     let trigger_search = build_trigger_search(
         widgets,
@@ -170,7 +172,9 @@ fn build_render_results(
             ab.set_text(&format_aur_badge_text(helper_disp.as_deref(), loc));
         }
         if let Some(at) = widgets.aur_toggle.upgrade() {
+            at.set_sensitive(helper_opt.is_some());
             if helper_opt.is_none() {
+                at.set_active(false);
                 at.set_tooltip_text(Some(tr(
                     loc,
                     "未检测到 paru 或 yay，检索时将自动回退至官方仓库。",
@@ -179,8 +183,8 @@ fn build_render_results(
             } else {
                 at.set_tooltip_text(Some(tr(
                     loc,
-                    "同时检索官方仓库与 AUR 社区软件包",
-                    "Search official repos and AUR community packages",
+                    "勾选后，搜索词会发送给社区助手配置的 AUR 服务。",
+                    "When checked, the helper sends your search to its configured AUR server.",
                 )));
             }
         }
@@ -206,19 +210,16 @@ fn build_render_results(
         }
 
         let idx = shared_c.app_index.borrow().clone();
-        let has_aur_helper = helper_opt.is_some();
 
         let res_list = build_list();
         for item in results {
             let row = build_repo_result_row(
                 &item,
                 &idx,
-                has_aur_helper,
                 &rt_c,
                 &coord_c,
                 &shared_c,
                 &hooks_c,
-                &res_ref,
                 loc,
             );
             res_list.append(&row);

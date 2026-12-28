@@ -10,7 +10,7 @@
 //! - Does NOT decode wallpapers, resolve themes, or alter output placement policies.
 //! - Zero-GTK / Zero-`tokio`.
 
-use niridesk_ipc::stage::{
+use niridesk_protocol::stage::{
     StageEvent, StageOsdState, StageRailState, StageResponse, StageRole, StageTooltipState,
     decode_rgba_base64,
 };

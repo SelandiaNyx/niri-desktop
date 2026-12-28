@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use niridesk_ipc::stage::{MAX_STAGE_ICON_PIXELS, MAX_STAGE_TRAY_ICON_PX};
+use niridesk_protocol::stage::{MAX_STAGE_ICON_PIXELS, MAX_STAGE_TRAY_ICON_PX};
 
 use crate::ffi::text_atlas::{ATLAS_HEIGHT, ATLAS_WIDTH};
 

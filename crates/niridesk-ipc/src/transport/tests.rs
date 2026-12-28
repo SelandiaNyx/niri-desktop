@@ -10,8 +10,6 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
@@ -28,31 +26,7 @@ use crate::protocol::{
     DaemonEvent, DaemonRequest, DaemonResponse, ErrorCode, RpcRequestEnvelope, RpcResponseEnvelope,
 };
 
-struct TempTestDir(PathBuf);
-
-impl TempTestDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-ipc-trans-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempTestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_fs::sockets::SocketWorkspace;
 
 /// 17 Unicode Bidi/invisible formatting characters.
 const BIDI_CHARS: [char; 17] = [
@@ -110,7 +84,7 @@ async fn wait_for_shutdown_handles_immediate_transition_and_dropped_sender() {
 
 #[tokio::test]
 async fn bind_unix_listener_refuses_non_socket_regular_file() {
-    let dir = TempTestDir::new("regular-file");
+    let dir = SocketWorkspace::new().unwrap();
     let path = dir.path().join("not-a-socket.sock");
     fs::write(&path, b"preserve-me").unwrap();
 
@@ -123,7 +97,7 @@ async fn bind_unix_listener_refuses_non_socket_regular_file() {
 
 #[tokio::test]
 async fn bind_unix_listener_refuses_symlink_and_stages_shared_dir_with_0600() {
-    let dir = TempTestDir::new("symlink-and-shared");
+    let dir = SocketWorkspace::new().unwrap();
     let target = dir.path().join("target-file");
     fs::write(&target, b"keep").unwrap();
     let link_path = dir.path().join("link.sock");
@@ -159,7 +133,7 @@ async fn bind_unix_listener_refuses_symlink_and_stages_shared_dir_with_0600() {
 
 #[tokio::test]
 async fn bind_unix_listener_refuses_directory_and_active_socket_and_replaces_stale_socket() {
-    let dir = TempTestDir::new("dir-active-stale");
+    let dir = SocketWorkspace::new().unwrap();
 
     // Existing directory must be rejected without deletion.
     let sub_dir = dir.path().join("is-a-dir.sock");
@@ -190,7 +164,7 @@ async fn bind_unix_listener_refuses_directory_and_active_socket_and_replaces_sta
 
 #[tokio::test]
 async fn bind_unix_listener_creates_private_parent_and_rejects_oversized_sun_path() {
-    let dir = TempTestDir::new("parent-and-long");
+    let dir = SocketWorkspace::new().unwrap();
     let nested_parent = dir.path().join("a").join("b");
     let sock_path = nested_parent.join("shell.sock");
     let listener = bind_unix_listener(&sock_path)
@@ -216,7 +190,7 @@ async fn bind_unix_listener_creates_private_parent_and_rejects_oversized_sun_pat
 
 #[tokio::test]
 async fn ipc_client_detects_request_id_mismatch() {
-    let dir = TempTestDir::new("id-mismatch");
+    let dir = SocketWorkspace::new().unwrap();
     let sock_path = dir.path().join("server.sock");
     let listener = bind_unix_listener(&sock_path).await.unwrap();
 
@@ -253,7 +227,7 @@ async fn ipc_client_detects_request_id_mismatch() {
 
 #[tokio::test]
 async fn ipc_client_json_codec_monotonic_ids_and_unexpected_eof() {
-    let dir = TempTestDir::new("json-ids-eof");
+    let dir = SocketWorkspace::new().unwrap();
     let sock_path = dir.path().join("server.sock");
     let listener = bind_unix_listener(&sock_path).await.unwrap();
 
@@ -305,7 +279,7 @@ async fn ipc_client_json_codec_monotonic_ids_and_unexpected_eof() {
 
 #[tokio::test]
 async fn ipc_client_timeouts_and_missing_socket() {
-    let dir = TempTestDir::new("timeouts");
+    let dir = SocketWorkspace::new().unwrap();
     let missing = dir.path().join("does-not-exist.sock");
     let err = match IpcClient::connect_with_codec_timeout(
         &missing,
@@ -347,7 +321,7 @@ async fn ipc_client_timeouts_and_missing_socket() {
 
 #[tokio::test]
 async fn ipc_client_subscribe_events_reports_error_and_unexpected_response() {
-    let dir = TempTestDir::new("subscribe-err");
+    let dir = SocketWorkspace::new().unwrap();
 
     for (name, response, expected_substr) in [
         (
@@ -401,7 +375,7 @@ async fn ipc_client_subscribe_events_reports_error_and_unexpected_response() {
 
 #[tokio::test]
 async fn server_handle_drop_unlinks_owned_socket() {
-    let dir = TempTestDir::new("drop-cleanup");
+    let dir = SocketWorkspace::new().unwrap();
     let sock_path = dir.path().join("owned.sock");
     let (event_tx, _) = broadcast::channel::<DaemonEvent>(4);
     let listener = bind_unix_listener(&sock_path).await.unwrap();
@@ -421,7 +395,7 @@ async fn server_handle_drop_unlinks_owned_socket() {
 
 #[tokio::test]
 async fn server_handle_preserves_replaced_inode_and_unowned_path() {
-    let dir = TempTestDir::new("inode-guard");
+    let dir = SocketWorkspace::new().unwrap();
 
     // Replacing the socket with a new socket inode must prevent drop from unlinking the replacement.
     let sock_path = dir.path().join("replaced-sock.sock");
@@ -470,7 +444,7 @@ async fn server_handle_preserves_replaced_inode_and_unowned_path() {
 
 #[tokio::test]
 async fn ipc_server_sends_json_error_on_corrupt_frame_and_clamps_zero_max_clients() {
-    let dir = TempTestDir::new("corrupt-and-clamp");
+    let dir = SocketWorkspace::new().unwrap();
     let sock_path = dir.path().join("server.sock");
     let (event_tx, _) = broadcast::channel::<DaemonEvent>(4);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -533,7 +507,7 @@ async fn ipc_server_sends_json_error_on_corrupt_frame_and_clamps_zero_max_client
 
 #[tokio::test]
 async fn ipc_event_stream_roundtrips_json_and_handles_lag_and_close() {
-    let dir = TempTestDir::new("event-lag-close");
+    let dir = SocketWorkspace::new().unwrap();
     let sock_path = dir.path().join("events.sock");
     let (event_tx, _) = broadcast::channel::<DaemonEvent>(2);
     let listener = bind_unix_listener(&sock_path).await.unwrap();
@@ -595,7 +569,7 @@ async fn ipc_transport_roundtrips_bidi_controls_and_unicode_whitespace() {
     payload.push_str(&all_control_chars());
     payload.extend(UNICODE_WS_CHARS);
 
-    let dir = TempTestDir::new("unicode-payload");
+    let dir = SocketWorkspace::new().unwrap();
     let sock_path = dir.path().join("unicode.sock");
     let (event_tx, _) = broadcast::channel::<DaemonEvent>(4);
     let listener = bind_unix_listener(&sock_path).await.unwrap();

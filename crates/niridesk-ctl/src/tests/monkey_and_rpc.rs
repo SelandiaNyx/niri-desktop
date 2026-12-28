@@ -205,7 +205,7 @@ async fn monkey_suite_catches_osd_focus_steal_css_warnings_and_resource_leaks() 
         synthetic_rss_leak_kib: 0,
         synthetic_fd_leak: 0,
     };
-    let harness = MockShellHarness::spawn(false, faults).await;
+    let harness = MockShellHarness::spawn(true, faults).await;
 
     let state_ref = std::sync::Arc::clone(&harness.state);
     let leak_injector = tokio::spawn(async move {
@@ -222,7 +222,8 @@ async fn monkey_suite_catches_osd_focus_steal_css_warnings_and_resource_leaks() 
         warmup_ops: 10,
         jitter_max_ms: 1,
         reclaim_settle_ms: 0,
-        dbus_address: None,
+        // Negative tests must not inject notification traffic into the login bus.
+        dbus_address: Some(harness.dbus_address.clone().expect("private test bus")),
         wayland_input: false,
         report_path: None,
         thresholds: MonkeyThresholds::default(),

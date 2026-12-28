@@ -13,6 +13,9 @@
 //!   `exports_core` or `exports_desktop`.
 
 pub use crate::app_store_and_netsec::{
+    CacheCleanupPlan, preview_cache_cleanup,
+    DesktopPackage, InstallPlan, InstallTarget, PackageError, RemovalPlan, RemovalScope, RemovalTarget,
+    preview_package_install, preview_repository_install, preview_package_removal, preview_replacement_removal, probe_desktop_package,
     CuratedAppCategory, CuratedAppEntry, FirewallBackendKind, FirewallPortRule,
     FirewallRulesSnapshot, GREETD_CONFIG_PATH, GREETER_BG_TARGET_PATH, ListeningPortInfo,
     PROTECTED_CORE_PACKAGES, PackageOpOutcome, RepoSearchResult, UserAccountInfo,
@@ -26,7 +29,7 @@ pub use crate::app_store_and_netsec::{
     parse_etc_shells, parse_firewalld_list_ports, parse_pacman_ss_output, parse_ss_tulpn_output,
     parse_ufw_status_numbered, parse_ufw_user_rules, probe_curated_app_store,
     probe_curated_app_store_in, probe_firewall_rules, probe_installed_package_names_in,
-    probe_listening_ports, probe_user_account_info, run_safe_system_upgrade_via_polkit,
+    probe_listening_ports, probe_user_account_info, run_safe_system_upgrade_via_polkit, SystemUpgradePlan, UpgradeFailure, preview_system_upgrade,
     search_arch_packages, set_user_login_shell_via_polkit, sync_wallpaper_to_greeter_via_polkit,
     uninstall_packages_via_polkit, validate_arch_package_name, validate_arch_search_query,
     validate_greeter_wallpaper_source, validate_posix_username,
@@ -68,8 +71,10 @@ pub use crate::aur_onboarding::{
     AurEnvironmentStatus, AurHelperChoice, AurHelperPrefs, AurProbePaths, AurRpcPackageInfo,
     AurUrlPreset, DeprecatedPackagesAuditReport, FlaggedPackageAuditItem, FlaggedPackageContext,
     ForeignPackageHealthStatus, InstalledForeignPkg, MirrorPresetUrl, MirrorRegionPreset,
+    ForeignInventory, ForeignSelection, probe_foreign_inventory,
+    build_aur_package_command,
     MirrorRegionPresetSpec, PackageReplacementCandidate, audit_foreign_packages_and_replacements,
-    aur_package_web_url, build_aur_helper_install_command, build_terminal_migrate_package_command,
+    aur_package_web_url, CommunityBuild, HelperRecipe, review_aur_helper,
     classify_foreign_package, curated_aur_url_presets, curated_mirror_region_presets,
     merge_mirror_preset_into_doc, normalize_package_stem, parse_aur_rpc_v5_results,
     parse_pacman_conf_enabled_repos, parse_pacman_qm_output, parse_paru_conf,
@@ -79,13 +84,12 @@ pub use crate::aur_onboarding::{
     save_yay_config_json, save_yay_config_json_in, url_encode_path_segment, validate_aur_url,
 };
 pub use crate::autostart::{
-    ALLOWED_CONTAINER_RUNTIME_UNITS, AutostartEntry, HostFirewallBackend,
-    build_host_firewall_toggle_command, build_terminal_cache_clean_command,
-    build_terminal_orphan_cleanup_command, control_container_runtime_via_polkit,
+    ALLOWED_CONTAINER_RUNTIME_UNITS, AutostartEntry, AutostartRestriction, HostFirewallBackend,
+    build_host_firewall_toggle_command, control_container_runtime_via_polkit,
     default_system_autostart_dir, default_user_autostart_dir, detect_installed_host_firewall,
     probe_podman_socket_active, scan_autostart_entries, scan_autostart_entries_for_locale,
     scan_autostart_entries_for_locale_in, scan_autostart_entries_in, set_app_autostart,
-    set_app_autostart_in, toggle_host_firewall_via_polkit, validate_desktop_id,
+    set_app_autostart_in, undo_app_autostart, undo_app_autostart_in, toggle_host_firewall_via_polkit, validate_desktop_id,
 };
 pub use crate::fcitx5_manager::{
     ELECTRON_IME_BEGIN_MARKER, ELECTRON_IME_END_MARKER, ElectronWaylandImeStatus,
@@ -139,7 +143,7 @@ pub use crate::system_identity::{
     validate_custom_keybind_chord, validate_rfc1123_hostname,
 };
 pub use crate::system_ops::{
-    AppearanceConfigFile, ArchPackageReport, AuditSeverity, BOOTSTRAP_PROFILE_FILENAME,
+    AppearanceConfigFile, ArchPackageReport, RepositoryUpdateStatus, AuditSeverity, BOOTSTRAP_PROFILE_FILENAME,
     BootstrapProfileRecord, BootstrapProfileTier, ConfigBackupMeta, ConfigCatalogEntry,
     ConfigCategory, ConfigFilesManager, ConfigSyntaxKind, ContainerVirtReport, CpuCoreClass,
     CpuTopologyInfo, DefaultAppRole, DesktopSettingsKdl, FactoryResetOutcome,
@@ -155,7 +159,6 @@ pub use crate::system_ops::{
     SystemdUnitAction, UserCacheInspection, WaydroidAffinityOutcome, apply_cpu_affinity_to_pid,
     apply_cpu_affinity_to_pids, apply_mangohud_preset, apply_mangohud_preset_at,
     apply_privileged_pids_cpu_affinity, apply_waydroid_container_cpu_affinity, build_libc_cpu_set,
-    build_terminal_install_command, build_terminal_uninstall_command,
     classify_cpu_topology_entries, classify_keyring_state, clean_specific_cache_dir,
     clean_user_cache, configure_greetd_keyring_pam_via_polkit, control_systemd_user_unit,
     default_login_keyring_file_path, default_mangohud_config_path, detect_cpu_topology,

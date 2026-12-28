@@ -1,4 +1,4 @@
-//! Card `"pkg-repo-search"`: One-click safe system upgrade strip (with optional Snapper
+//! Card `"pkg-repo-search"`: Reviewed full system upgrade (with optional Snapper
 //! pre-upgrade snapshot) and live Arch official repo / AUR search.
 //!
 //! - **Owns**: composing the `"pkg-repo-search"` section card header/AUR badge, delegating
@@ -13,6 +13,7 @@
 
 mod helpers;
 mod search_section;
+mod upgrade_review;
 mod upgrade_strip;
 
 #[cfg(test)]
@@ -46,8 +47,8 @@ pub(in crate::domains::packages_security) fn build_repo_search_card(
         tr(loc, "安全系统更新与软件源搜索", "Safe System Upgrade & Live Repo Search"),
         Some(tr(
             loc,
-            "先建 Snapper 快照再执行完整系统更新；实时检索 Arch 官方仓库与 AUR 软件包并快速安装或卸载。",
-            "Run full Arch system upgrades with optional pre-upgrade Snapper snapshots, and search official repos & AUR live.",
+            "核对更新清单与快照选项。软件搜索默认只查本机仓库索引。",
+            "Review updates and snapshot options. Package searches use local indexes by default.",
         )),
     );
 

@@ -1,7 +1,7 @@
 //! Island 4 (Telemetry instrument strip + SNI system tray) and Island 5
 //! (End controls pod + wireless battery + actions pod).
 
-use niridesk_ipc::stage::StageRailState;
+use niridesk_protocol::stage::StageRailState;
 
 use super::super::telemetry_cells::{TelemOut, TelemPalette, emit_telemetry_cells};
 use super::builder::{RailDrawCtx, RailDrawOut};

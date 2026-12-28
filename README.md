@@ -2,9 +2,9 @@
 
 **NiriDesk** 是面向 **所有 `x86_64` Arch Linux 系发行版（Arch Linux、EndeavourOS、CachyOS、Garuda、Manjaro 等）与任意 CPU / GPU / 显示器硬件** 构建的纯原生 **Rust 2024 + GTK `>= 4.12`（参考校准机 `4.24`）+ `gtk4-layer-shell` `>= 1.0` + `libadwaita` `>= 1.5`（仅 Studio）** 空间桌面环境（全仓无 Python 运行时依赖，0 必需 AUR 包，0 `libddcutil` 硬链接依赖，无需额外第三方状态栏、通知、锁屏、截图或剪贴板后台服务）。
 
-整套桌面由 **14 个原生 Rust Crate** 与 **一键从零部署引导器 `bootstrap.sh`** 协同构成：常驻空间守护进程 `niridesk-shell`（默认 `VulkanFirst` 渲染器与 `StageUiResidencePolicy::BalancedResident`）、**All-in-One 全系统控制中枢 `niridesk-studio`**（`Home` 系统总览 + 10 大控制域 + 页内分段子标签，深入 Linux 内核与硬件底层又像现代控制台般简单直观）、零 GTK 共享磨砂背景库 `niridesk-backdrop`、`<0.5ms` CLI 控制器 `niridesk-ctl`、原生 `ext-session-lock-v1` + `libpam` 会话锁 `niridesk-lock`、GPU 交叉淡入动态壁纸守护进程 `niridesk-wallpaperd`、Phase 2 零 GTK 单 `EGL/GLES 3.2` 光学舞台进程 **`niridesk-stage`**（`--role full` 统一承载 4K 静态壁纸与单边光学 `Spatial Rail`、活跃投屏胶囊、Pango/Cairo `dlopen` 文字图集、Hash 增量 HiDPI SNI 托盘图标、强制 `adaptive_fade` Squircle Snell 折射、`eglSwapInterval(0)` + 严格 Idle 0 FPS、`main_device` 显式验卡与被动 PipeWire FFT）、原生 `greetd` 登录界面 `niridesk-greeter`、纯 Rust 截图标注与 OCR 套件 `niridesk-capture`，以及零常驻 `hidraw` 硬件灯效/外设控制器 `niridesk-rgb`。
+整套桌面由 **16 个原生 Rust Crate** 与 **一键从零部署引导器 `bootstrap.sh`** 协同构成：常驻空间守护进程 `niridesk-shell`（默认 `VulkanFirst` 渲染器与 `StageUiResidencePolicy::BalancedResident`）、**All-in-One 全系统控制中枢 `niridesk-studio`**（`Home` 系统总览 + 10 大控制域 + 页内分段子标签，深入 Linux 内核与硬件底层又像现代控制台般简单直观）、零 GTK 共享磨砂背景库 `niridesk-backdrop`、`<0.5ms` CLI 控制器 `niridesk-ctl`、原生 `ext-session-lock-v1` + `libpam` 会话锁 `niridesk-lock`、GPU 交叉淡入动态壁纸守护进程 `niridesk-wallpaperd`、Phase 2 零 GTK 单 `EGL/GLES 3.2` 光学舞台进程 **`niridesk-stage`**（`--role full` 统一承载 4K 静态壁纸与单边光学 `Spatial Rail`、活跃投屏胶囊、Pango/Cairo `dlopen` 文字图集、Hash 增量 HiDPI SNI 托盘图标、强制 `adaptive_fade` Squircle Snell 折射、`eglSwapInterval(0)` + 严格 Idle 0 FPS、`main_device` 显式验卡与被动 PipeWire FFT）、原生 `greetd` 登录界面 `niridesk-greeter`、纯 Rust 截图标注与 OCR 套件 `niridesk-capture`，以及零常驻 `hidraw` 硬件灯效/外设控制器 `niridesk-rgb`。
 
-> **工程治理与仓库地图**：任何开发者或 AI 代理在修改代码或配置前，请先阅读 [AGENTS.md](AGENTS.md)（六大最高工程准则）、[docs/FILE_MAP.md](docs/FILE_MAP.md)（全仓 14-Crate、模块化子系统、分布式 KDL 与故障隔离地图）、[docs/ROADMAP.md](docs/ROADMAP.md)（`v0.2.0 → v1.0.0` 路线图）与 [CHANGELOG.md](CHANGELOG.md)。
+> **工程治理与仓库地图**：任何开发者或 AI 代理在修改代码或配置前，请先阅读 [AGENTS.md](AGENTS.md)（六大最高工程准则）、[docs/FILE_MAP.md](docs/FILE_MAP.md)（全仓 16-Crate、模块化子系统、分布式 KDL 与故障隔离地图）、[docs/ROADMAP.md](docs/ROADMAP.md)（`v0.2.0 → v1.0.0` 路线图）与 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -39,14 +39,16 @@
 
 ---
 
-## 2. 14-Crate 工作区与分布式配置拓扑
+## 2. 16-Crate 工作区与分布式配置拓扑
 
 ```text
 NiriDesk/
 ├── AGENTS.md              # 最高工程准则（规则 1 通用适配 / 规则 2 All-in-One Studio / 规则 3 模块化与隔离文档）
 ├── CHANGELOG.md           # 版本变更记录 (v0.2.0 / v0.1.0)
-├── crates/                # 14 个纯 Rust 2024 Crate（5 核心库 + 9 可执行组件；完整文件职责见 docs/FILE_MAP.md）
-│   ├── niridesk-ipc/      # 8-byte (b"ND" + ver + codec + LE len) framed Bincode/Json Unix socket RPC、Niri 26.04 投屏/命名工作区/总览协议、SetRailStyle、11 页 StudioTab、UiLocale 与事件流
+├── crates/                # 16 个 Rust 2024 Crate（7 个库与 9 个可执行组件，完整职责见 docs/FILE_MAP.md）
+│   ├── niridesk-fs/       # 可信用户与 XDG 路径、私有文件原子写入、Unix 套接字与临时工作区
+│   ├── niridesk-protocol/ # Shell、Stage 和壁纸服务的共享消息类型，不依赖异步运行时
+│   ├── niridesk-ipc/      # Shell 的 8 字节双编码帧、事件流与壁纸服务传输，兼容原消息类型导出
 │   ├── niridesk-design/   # 3 种几何原型 × 19 套 WCAG AAA 深浅预设、OKLab 展平 GTK 4.12 CSS、APCA 辅助、Wu+WSMeans 壁纸动态色场与共享 SHA-256 缓存、256 B std140 ThemeUniformBlock & StageUiResidencePolicy、光学中性霜环、单语文案校验与 writers/ 31 文件双极性同步器
 │   ├── niridesk-backdrop/ # 零 GTK 共享 Cairo/Pango/GdkPixbuf 磨砂背景库（3-pass 盒式模糊、三角 PDF 抖动、对比度光晕与电池徽章；供 lock/greeter 复用）
 │   ├── niridesk-wayland/  # 纯 Rust data-control 剪贴板、虚拟键鼠、idle-notify、gamma LUT、screencopy、zwp_linux_dmabuf_v1 / wp_presentation 与 D3cold 无打开 dmabuf_device 探测
@@ -66,7 +68,7 @@ NiriDesk/
 │   │       ├── flatpak_containers/ # Flatseal 风格 Flatpak 用户权限覆写、Live Docker/Podman 容器控制与 Waydroid 应用启动器
 │   │       ├── device_tree/      # 零子进程 PCIe/IOMMU & USB 设备树、零 PII 脱敏诊断报告与统一单应用启动配方 (app_launch_profiles.json)
 │   │       ├── arch_mirrors_bundle/ # Arch mirrorlist 有界延迟测速、隔离 61-niridesk-user-env.conf 与防 Tar-Slip 便携 .tar.gz 迁移包
-│   │       ├── aur_onboarding/   # AUR 助手引导 (paru-bin/yay-bin)、5 地区 HTTPS 镜像预设、助手配置无损读写与 AUR RPC v5 过期/移出包迁移推荐引擎
+│   │       ├── aur_onboarding/   # 本地外部包清单、按勾选项联网检查、社区助手构建文件审阅与偏好设置
 │   │       ├── fcitx5_manager/   # 官方 Arch Fcitx5 套装 Polkit 一键安装、输入法排序/热键/候选框/云拼音无损配置与 Electron Wayland IME 隔离区块
 │   │       ├── terminal_config/  # 多终端动态发现 (Alacritty/Foot/Kitty/Ghostty/WezTerm/Konsole)、Mod+Return 默认终端切换与独立覆写文件治理
 │   │       ├── resource_io/      # 零子进程 /proc/net/dev & /proc/diskstats 吞吐/IOPS 采样与单进程 FD/Socket/I/O 检视器
@@ -86,7 +88,7 @@ NiriDesk/
 │   │       ├── process_ctrl/     # /proc 深度检视、nice/pkexec renice、SIGSTOP/SIGCONT 挂起恢复
 │   │       ├── system_identity/  # OS/内核/主机名/NTP 校时 + 独立 conf/custom-binds.kdl 视觉快捷键管理
 │   │       ├── systemd_ctrl/     # User+System Polkit 单元启停/自启、systemctl cat、启动耗时分析、Snapper 概览
-│   │       ├── fs_safe/          # 安全 POSIX 原语：getpwuid_r 可信用户/家目录、严格 XDG 解析、O_NOFOLLOW 原子写/有界读取、0700 私有目录与图像魔数校验
+│   │       ├── lib.rs            # 通过 fs_safe 重导出 niridesk-fs，供后端统一调用
 │   │       ├── polkit.rs         # 加固 Polkit (pkexec) 与有界子进程 I/O（env_clear 清空危险环境变量、超时杀除与 stdout/stderr 字节上限）
 │   │       └── hardware.rs / niri/ / audio.rs / brightness.rs / dbus_services.rs / sni_tray.rs / ai/ / capture/ / db/ / pam/ / telemetry.rs / wireless_battery/
 │   ├── niridesk-shell/    # 常驻空间守护进程（默认 VulkanFirst 渲染器 + StageUiResidencePolicy；src/backend/ 7 子模块 + src/daemon/ 11 子模块 + src/surfaces/ 含 rail/、quick_deck/、dynamic_island/、omniray/、notifications/、ai_drawer/ 等）
@@ -107,13 +109,13 @@ NiriDesk/
 ├── systemd/               # 用户单元与可选系统模板（greetd / 仅鼠标 HID 的 65-niridesk-rgb.rules / tmpfiles THP madvise / snapper 重试 / zram 50-niridesk.conf 引导）
 ├── portals/               # xdg-desktop-portal-gnome 优先并显式固定 FileChooser=gtk;、回退 wlr + gtk 的门户路由配置
 ├── tools/                 # lib-gpu-topology.sh (共享 PCI GPU 拓扑分类库)、niri-render-guard.sh (通用 PCI 拓扑守护) 与 system_optimize.sh (包清理审计)
-├── packages.txt           # 纯 Arch 官方仓库依赖清单（45 个核心必需包，ddcutil 已改为按需 CLI 可选增强 + 36 条 # bootstrap 套装注释，0 必需 AUR 包）
+├── packages.txt           # 官方仓库必需包与可选套装，外接屏调光、文字识别按需安装，零必需 AUR 包
 ├── packaging/             # Arch Linux x86-64 基准打包（packaging/arch/niridesk/PKGBUILD 与 packaging/aur/niridesk-bin/{PKGBUILD,.SRCINFO}）
 ├── .github/workflows/     # Arch CI、x86-64 可复现构建/可选 GPG 发布流水线与每周 Arch Rolling ABI 金丝雀探针
 ├── bootstrap.sh           # 一键从零三档引导器（lite ⊂ standard ⊂ full，0 AUR；主控 + tools/lib/*.sh）
 ├── control.sh             # 桌面生命周期管理脚本 (bootstrap/install/repair/build/update/status/doctor/check/clean-cache/uninstall/print-sudo-cleanup/print-cutover)
 ├── install.sh             # 兼容安装入口（转发至 control.sh）
-└── check.sh               # 全量校验门禁 (--config / --tests / all；覆盖 19 个 shell 脚本与 hostile-path systemd 渲染校验)
+└── check.sh               # 配置、脚本、测试、依赖隔离、本次构建的二进制与会话验证
 ```
 
 更多细节请参阅 [docs/FILE_MAP.md](docs/FILE_MAP.md) 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
@@ -133,14 +135,14 @@ NiriDesk/
 
 ```bash
 ./control.sh bootstrap            # 等价调用 ./bootstrap.sh（一键零基础安装）
-./control.sh install              # 编译 14-crate release、原子链接 ~/.local/bin 全部 9 个二进制并部署 Niri 与 systemd 用户服务
+./control.sh install              # 编译 16-crate release、原子链接 ~/.local/bin 全部 9 个二进制并部署 Niri 与 systemd 用户服务
 ./control.sh repair               # install 的等价修复别名（重建链接与用户单元并刷新渲染守护）
 ./control.sh build                # 仅编译 cargo build --workspace --release 并更新 ~/.local/bin 软链接
 ./control.sh status               # 只读审计 Arch 依赖包、全部 9 个原生二进制、配置软链接、systemd 与系统级 cutover 状态
 ./control.sh check                # 运行完整自检 (niri validate + 155 条键位去重 + 19 脚本 shellcheck + hostile-path systemd-analyze + clippy + tests + 8 端 self-test)
 ./control.sh clean-cache          # 清理过期 Cargo 调试构建缓存（优先 cargo-sweep --time 14，未装则安全清理 target/debug 并严格保留 target/release）
 ./control.sh print-cutover        # 只读核查可选系统级文件（greetd / udev RGB / THP tmpfiles / snapper drop-in + ZRAM 50-niridesk.conf / sysctl / BT Experimental）并输出手动 sudo 指引
-./control.sh print-sudo-cleanup   # 检查逆向依赖并输出精确的 sudo pacman -Rn 清理命令（绝不自动执行 sudo）
+./control.sh print-sudo-cleanup   # 检查逆向依赖并输出精确的 sudo pacman -R 清理命令（绝不自动执行 sudo）
 ./control.sh uninstall --dry-run  # 预览卸载与备份恢复计划
 ```
 
@@ -191,7 +193,7 @@ NiriDesk/
 5. **网络、蓝牙与远程 (`NetworkRemote`，4 分段子标签：网络与连接 / VPN、代理与 Hosts / 蓝牙与设备 / 远程与门户)**：纯 `zbus` NetworkManager Wi-Fi 扫描/连接（真实 SSID/蓝牙设备名通过 `.nd-user-content` 原样保留）、活跃接口详情（IP/网关/DNS/一键复制）与 5 档快速 DNS 预设切换、**NM 已保存连接配置管理**、**WireGuard 隧道与 NM VPN 状态**、**隔离用户会话代理 (`~/.config/environment.d/60-niridesk-proxy.conf`)**、**可视化 `/etc/hosts` 隔离区块 (`# BEGIN NIRIDESK HOSTS`) 备份写回**、BlueZ 蓝牙设备与电量卡片，以及 `SSH` / `Tailscale` Polkit 实时启停与 `XDG Portal` 重启。
 6. **性能、游戏与进程 (`PerformanceGaming`，5 分段子标签：性能与调度 / 监控与传感器 / 游戏与绑核 / 任务管理器 / 外设与电源)**：四档性能模式与自动游戏识别、**实时 `sched_ext`/`scx` 内核调度器热切换 + CPU 调速器/EPP/睿频控制**、多厂商 CPU + GPU 实时 Cairo 波形图（含 `amdgpu` `drm-engine-*`/`gpu_busy_percent`/`pp_dpm_sclk` 与有界 `nvidia-smi` 回退）+ GPU PCIe/ReBAR/Vulkan/VA-API 硬件深度 + **零子进程网络 RX/TX 与物理盘 Read/Write + IOPS 实时双波形（按子标签可见按需采样）** + 全系统 `hwmon` 温度与风扇 RPM 矩阵 + **可检索 PCIe/IOMMU/USB 硬件设备树与一键复制零 PII 脱敏 Markdown 诊断报告**、MangoHud 4 预设一键切换、**通用多厂商单应用核显/独显/APU 分流 (`gpu_app_prefs.json`)** + 动态 CPU 绑核（含 Waydroid LXC cgroup v2 `cpuset.cpus`）+ **统一单应用启动配方（`GameMode` / `MangoHud` / `Force Wayland` / `custom_env` 写回 `app_launch_profiles.json`）**、2s 实时刷新任务管理器（`/proc` 详情、`nice`、`SIGSTOP`/`SIGCONT` 与 **零特权单进程 Disk I/O、有界 `/proc/<pid>/fd` 分类及 TCP/UDP 套接字检视**）、无线外设电量中心（含 **Polkit 一键安装仅匹配鼠标 HID 接口的 `65-niridesk-rgb.rules` `uaccess` 规则** 与 `BlueZ Experimental`）+ USB 防休眠断连 + 笔记本电池充电上限 + `logind` 电源键/合盖策略（详见 [docs/GPU_MONITORING.md](docs/GPU_MONITORING.md)）。
 7. **存储、服务与日志 (`StorageServices`，4 分段子标签：磁盘与内存优化 / 内核引导与快照 / 系统服务与定时任务 / 实时系统日志)**：磁盘挂载与 NVMe 温度、UDisks2 移动存储挂载/弹出、**物理块设备 SMART/NVMe 健康与只读 `/etc/fstab` 检验**、**可视化 ZRAM 隔离 drop-in (`/etc/systemd/zram-generator.conf.d/50-niridesk.conf`) 与 `systemd-oomd`/`fstrim.timer` 维护开关**、缓存与回收站清理、GRUB/`systemd-boot` 默认内核切换与 Snapper 快照创建、User + System (`Polkit`) `systemd` 服务与 **`.timer` 定时任务管理/立即触发**、`systemd-analyze` 启动耗时分析及 `journalctl` 实时日志检视器。
-8. **软件、容器与安全 (`PackagesSecurity`，5 分段子标签：精选软件商店 / 仓库与滚更 / 已装软件与自启 / 防火墙与端口 / 容器与虚拟化)**：6 大类 77 款原名精选主流软件商店（一键安装/卸载）、**AUR 社区软件源助手一键引导与镜像/行为配置 (`pkg-aur-onboarding`：`paru-bin`/`yay-bin` + `AurUrl` + `BottomUp`/`SudoLoop`/`CleanAfter`)**、更新前自动 Snapper 快照安全全系统滚更（内置 **38 项核心受保护包护盾** `PROTECTED_CORE_PACKAGES`）+ 实时 Arch 仓库/AUR 搜索 + **过期/无维护者/移出 AUR 软件包迁移助手 (`pkg-deprecated-migration`：自动比对 AUR RPC v5 与官方仓并推荐替代包一键终端安全迁移)** + **5 地区 Arch HTTPS 镜像预设与 `/etc/pacman.d/mirrorlist` 延迟测速重排**、全系统桌面应用统一控制与内联 GPU/CPU/自启弹出层 + 完整 XDG 开机自启 + `pacman` 浏览器 + **内置 Flatseal 风格 Flatpak 应用管理与可视化用户级沙箱权限治理 (`flatpak override --user`)**、动态检测 `UFW` / `firewalld` 的 Polkit 主机防火墙（含 `firewalld` `--remove-port` 规则删除）与实时监听端口/规则管理，以及 Docker/Podman/Waydroid/Libvirt 服务控制 + **实时 Docker/Podman 容器启停重启与 80 行日志检视及 Waydroid Android 应用启动器**。
+8. **软件、容器与安全 (`PackagesSecurity`)**。在商店、仓库和已安装应用中查看软件来源、版本和依赖，确认后安装或移除。应用菜单可调整显卡、处理器和登录自启，自启变更支持撤销。软件包统计页可逐项清理孤立依赖、预览缓存和检查更新。系统升级单独确认，可选根分区快照。外部软件包列表默认留在本机，只有选中并确认的包名才会提交到 AUR 检查。这里也能管理社区助手、镜像、Flatpak 权限、防火墙、监听端口、Docker 和 Podman 容器、虚拟化服务及 Waydroid 应用。
 9. **通知与快捷键 (`NotificationsKeybinds`，3 分段子标签：通知规则与历史 / 快捷键管理与矩阵 / 应用窗口规则)**：单应用通知正则/紧急度过滤规则增删改查、快捷勿扰/清空控制、**SQLite 通知历史 (`shell.db`) 与实时测试通知发送**、可视化自定义 Niri 快捷键管理器（冲突检测后隔离写入 `niri/conf/custom-binds.kdl`）、可搜索全局快捷键矩阵，以及 **可视化 Niri 应用窗口规则构建器（校验后隔离写入 `niri/conf/custom-window-rules.kdl`）**。
 10. **配置管理与体检 (`ConfigsAudit`，4 分段子标签：内核与模块调优 / 全系统配置编辑 / 健康体检与 Pacnew / 备份与出厂重置)**：快速内核与包管理器调优面板（THP `madvise`、`sysctl` VM/游戏预设、`pacman.conf` 并行下载与彩色输出）、**零子进程 `/proc/modules` 内核模块浏览器与隔离 `modules-load.d`/`modprobe.d` drop-in 治理**、**隔离用户会话环境变量编辑器 (`~/.config/environment.d/61-niridesk-user-env.conf`)**、全 OS 三分类配置编辑器（全面纳管 Wave 1–6 隔离 drop-in，含 Polkit 编辑 `/etc`、统一 Diff、语法校验、备份与撤销）、深化 Layer 6/7 的 7 层健康体检 + **Arch `.pacnew`/`.pacsave` 扫描与 Polkit 事务合并/清理**、KDL 快照、两步恢复出厂默认（保留 `render-guard.kdl`、`custom-binds.kdl`、`custom-window-rules.kdl` 与 `local.kdl`）、本地 `.bak` 归档浏览清理，以及 **防 Tar-Slip 便携式 `.tar.gz` 跨机迁移配置包导出、预览与校验导入**。
 
@@ -201,7 +203,7 @@ NiriDesk/
 
 ```bash
 ./check.sh --config   # 校验 niri/config.kdl（含无本地文件全新克隆）& preview.kdl & workspaces.kdl & niri-greeter.kdl、FileChooser=gtk;、5/5 悬浮岛规则对等、155 条键位去重、8 条永久回归门禁（2,327 个 src .rs max 796 LoC / 1,880 prod max 500 LoC / 1,865 生产 0 unwrap/expect / 1,868 生产 0 无界 fs::read & 0 裸 thread::spawn / 297 unsafe 0 缺失 // SAFETY: / 10 活文档 0 断链 0 陈旧 / Zero-GTK / 0 Python / 0 libddcutil）、19 脚本 shellcheck 零警告、hostile-path systemd-analyze 及无损脚本自检矩阵
-./check.sh --tests    # cargo clippy -D warnings + 14-crate 全工作区 39 套件测试（2,131 passed / 0 failed / 0 ignored）+ 全部 8 个原生组件 --self-test（含 niridesk-stage 10/10 与 niridesk-studio 19 预设/109 唯一卡片/111 跳转锚点）
+./check.sh --tests    # 检查依赖边界、Clippy 和工作区测试，重建 Release 并审计 9 个二进制和 8 项自检（Studio 需图形会话）
 ./check.sh            # 全量配置 + 编译测试 + 26 项核心运行 CLI 工具与 12 个官方运行包 + 当前活跃 Niri 会话健康检查
 ```
 

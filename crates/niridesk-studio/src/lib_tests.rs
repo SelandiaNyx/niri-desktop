@@ -97,7 +97,7 @@ use niridesk_design::validate_single_language_copy;
     #[test]
     fn studio_shell_navigate_to_card_switches_tab_and_survives_hydration() {
         crate::run_on_adw_test_thread(|| {
-        let (runtime, fast_initial) = StudioRuntime::initialize_fast(true);
+        let (runtime, fast_initial) = StudioRuntime::initialize_fast(true).unwrap();
         let shell = build_studio_window(None, &runtime, &fast_initial, StudioTab::Home);
         shell.navigate_to_card(StudioTab::PerformanceGaming, "perf-scx-silicon");
         assert_eq!(
@@ -110,7 +110,7 @@ use niridesk_design::validate_single_language_copy;
         );
         assert!(shell.coord.has_card("perf-scx-silicon"));
 
-        let (_, hydrated) = StudioRuntime::initialize(true);
+        let (_, hydrated) = StudioRuntime::initialize(true).unwrap();
         shell.apply_hydrated_data(hydrated);
         assert_eq!(
             *shell.coord.active_tab.borrow(),
@@ -135,13 +135,13 @@ use niridesk_design::validate_single_language_copy;
         assert!(shell.can_go_back());
 
         // Cold-start initial card replaces initial slot cleanly without creating redundant Back history.
-        let (rt2, fast2) = StudioRuntime::initialize_fast(true);
+        let (rt2, fast2) = StudioRuntime::initialize_fast(true).unwrap();
         let cold_shell = build_studio_window(None, &rt2, &fast2, StudioTab::ConfigsAudit);
         cold_shell.navigate_to_initial_card(StudioTab::ConfigsAudit, "pacnew-resolver");
         assert!(!cold_shell.can_go_back());
         // Preserve pending card jump even when `preserve_active` branch runs (`editor_dirty = true`).
         cold_shell.coord.editor_dirty.set(true);
-        let (_, hydrated2) = StudioRuntime::initialize(true);
+        let (_, hydrated2) = StudioRuntime::initialize(true).unwrap();
         cold_shell.apply_hydrated_data(hydrated2);
         assert_eq!(*cold_shell.coord.active_tab.borrow(), StudioTab::ConfigsAudit);
         assert!(cold_shell.coord.has_card("pacnew-resolver"));

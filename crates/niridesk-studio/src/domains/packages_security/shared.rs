@@ -1,9 +1,9 @@
-//! Shared state, cross-card synchronization hooks, terminal maintenance launcher, and
+//! Shared state, cross-card synchronization hooks, and
 //! formatting helpers for Domain 8 (`StudioTab::PackagesSecurity`).
 //!
 //! - **Owns**: `AppControlShared`, `DomainSyncHooks`, `PkgBrowserTab`, `PkgSortMode`,
-//!   `BrowserRenderState`, `confirm_suggested_action`, `debounce_search`,
-//!   `spawn_terminal_command_with_refresh`, `sync_after_package_mutation`, and
+//!   `confirm_suggested_action`, `debounce_search`,
+//!   `sync_after_package_mutation`, and
 //!   shared Polkit package feedback helpers.
 //! - **Does NOT own**: UI card construction (`app_store`, `repo_upgrade`, `installed_autostart`,
 //!   `firewall_ports`, `containers`) or any `niridesk-sys` implementation.
@@ -13,28 +13,18 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
-use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gtk4::prelude::*;
 use libadwaita::prelude::{AlertDialogExt, AlertDialogExtManual};
-use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
-    ArchPackageReport, AutostartEntry, CpuTopologyInfo, CuratedAppEntry, DesktopAppEntry,
-    GpuLaunchMode, InstalledPackageInfo, SystemOpsError, probe_arch_packages,
-    probe_curated_app_store, scan_desktop_apps,
+    ArchPackageReport, CpuTopologyInfo, CuratedAppEntry, DesktopAppEntry,
+    GpuLaunchMode, InstalledPackageInfo,
 };
 
-use crate::domains::{DesktopAppIndex, DomainCoordinator};
-use crate::runtime::StudioRuntime;
-
-pub(super) const PKG_BROWSER_DEFAULT_LIMIT: usize = 160;
-const SANITIZED_TERM_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+use crate::domains::DesktopAppIndex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PkgBrowserTab {
@@ -52,35 +42,27 @@ pub(super) enum PkgSortMode {
     Size,
 }
 
-pub(super) struct BrowserRenderState<'a> {
-    pub tab: PkgBrowserTab,
-    pub sort: PkgSortMode,
-    pub query: &'a str,
-    pub show_all: bool,
-}
-
 /// Shared mutable state synchronized across App Store, Repo Search, Package Summary, and
 /// Installed Applications cards.
 #[derive(Clone)]
 pub(super) struct AppControlShared {
+    pub scans: Rc<super::catalog_sync::CatalogScans>,
     pub desktop_apps: Rc<RefCell<Vec<DesktopAppEntry>>>,
     pub app_index: Rc<RefCell<DesktopAppIndex>>,
     pub installed_pkgs: Rc<RefCell<Vec<InstalledPackageInfo>>>,
     pub orphan_pkgs: Rc<RefCell<Vec<String>>>,
-    pub autostart_entries: Rc<RefCell<Vec<AutostartEntry>>>,
+    pub autostart: Rc<super::installed_autostart::AutostartState>,
     pub gpu_prefs: Rc<RefCell<HashMap<String, GpuLaunchMode>>>,
     pub cpu_prefs: Rc<RefCell<HashMap<String, Vec<u32>>>>,
     pub cpu_topo: Rc<RefCell<CpuTopologyInfo>>,
     pub curated_entries: Rc<RefCell<Vec<CuratedAppEntry>>>,
     /// Becomes `true` once the initial async `probe_curated_app_store` scan finishes.
     pub curated_loaded: Rc<Cell<bool>>,
-    /// Guards privileged `pacman` Polkit operations so only one DB transaction runs at a time.
-    pub pkg_op_busy: Rc<Cell<bool>>,
     pub aur_helper: Rc<RefCell<Option<String>>>,
 }
 
 pub(super) type VoidHook = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
-pub(super) type ReportHook = Rc<RefCell<Option<Rc<dyn Fn(ArchPackageReport, bool)>>>>;
+pub(super) type ReportHook = Rc<RefCell<Option<Rc<dyn Fn(&DomainSyncHooks, ArchPackageReport, bool)>>>>;
 
 /// Weakly coupled cross-card refresh callbacks so a mutation in one sub-tab keeps sibling cards
 /// (Store, Repo Search, Summary, Installed Browser, Firewall/Ports, Live Containers) consistent without tight loops.
@@ -112,6 +94,17 @@ impl DomainSyncHooks {
         }
     }
 
+    /// Buttons retain their renderers. A renderer needs these hooks to build each row,
+    /// so retaining it again here would keep the entire page alive after a rebuild.
+    pub fn bind_renderer(slot: &VoidHook, renderer: &Rc<dyn Fn()>) {
+        let weak = Rc::downgrade(renderer);
+        *slot.borrow_mut() = Some(Rc::new(move || {
+            if let Some(render) = weak.upgrade() {
+                render();
+            }
+        }));
+    }
+
     fn trigger_void(slot: &VoidHook) {
         let cb = slot.borrow().clone();
         if let Some(f) = cb { f(); }
@@ -122,7 +115,7 @@ impl DomainSyncHooks {
     pub fn trigger_browser(&self) { Self::trigger_void(&self.refresh_browser_ui); }
     pub fn trigger_inventory(&self, rep: ArchPackageReport, refresh_updates: bool) {
         let cb = self.refresh_inventory_ui.borrow().clone();
-        if let Some(f) = cb { f(rep, refresh_updates); }
+        if let Some(f) = cb { f(self, rep, refresh_updates); }
     }
     pub fn trigger_ports_rules(&self) { Self::trigger_void(&self.refresh_ports_rules); }
     pub fn trigger_live_containers(&self) { Self::trigger_void(&self.refresh_live_containers_ui); }
@@ -160,7 +153,7 @@ pub(super) fn confirm_suggested_action(
     dialog.add_response("cancel", cancel_label);
     dialog.add_response("confirm", accept_label);
     dialog.set_response_appearance("confirm", libadwaita::ResponseAppearance::Suggested);
-    dialog.set_default_response(Some("confirm"));
+    dialog.set_default_response(Some("cancel"));
     dialog.set_close_response("cancel");
 
     let confirm_cb = RefCell::new(Some(on_confirm));
@@ -227,243 +220,4 @@ pub(super) fn format_aur_badge_text(aur_helper: Option<&str>, locale: UiLocale) 
     }
 }
 
-pub(super) fn toast_polkit_package_error(
-    coord: &DomainCoordinator,
-    err: &SystemOpsError,
-    action_zh: &str,
-    action_en: &str,
-    loc: UiLocale,
-) {
-    match err {
-        SystemOpsError::PermissionDenied(_) => {
-            coord.toast(tr(
-                loc,
-                "已取消 Polkit 授权，软件包状态未变更。",
-                "Polkit authentication cancelled; packages unchanged.",
-            ));
-        }
-        other => {
-            let err_disp = sanitize_single_line(&other.to_string(), 160);
-            let msg = match loc {
-                UiLocale::ZhCn => format!("{action_zh}失败：{err_disp}"),
-                UiLocale::EnUs => format!("Failed to {action_en}: {err_disp}"),
-            };
-            coord.toast(&msg);
-        }
-    }
-}
-
-/// Re-probe curated store, local pacman inventory, and desktop applications after any Polkit
-/// install, uninstall, or safe system upgrade completes.
-pub(super) fn sync_after_package_mutation(
-    runtime: &StudioRuntime,
-    coord: &DomainCoordinator,
-    shared: &AppControlShared,
-    hooks: &DomainSyncHooks,
-    loc: UiLocale,
-    clear_pending_updates: bool,
-) {
-    let shared_done = shared.clone();
-    let hooks_done = hooks.clone();
-    coord.spawn_scoped(
-        runtime,
-        async move {
-            let (curated_res, apps_res, pkg_rep) = tokio::join!(
-                tokio::task::spawn_blocking(probe_curated_app_store),
-                tokio::task::spawn_blocking(scan_desktop_apps),
-                probe_arch_packages(false),
-            );
-            (
-                curated_res.ok(),
-                apps_res.ok(),
-                pkg_rep,
-            )
-        },
-        move |(curated_opt, apps_opt, rep)| {
-            if let Some(curated) = curated_opt {
-                *shared_done.curated_entries.borrow_mut() = curated;
-                shared_done.curated_loaded.set(true);
-            }
-            if let Some(apps) = apps_opt {
-                let new_idx = DesktopAppIndex::from_apps(&apps);
-                *shared_done.desktop_apps.borrow_mut() = apps;
-                *shared_done.app_index.borrow_mut() = new_idx;
-            }
-            *shared_done.installed_pkgs.borrow_mut() = rep.installed_packages.clone();
-            *shared_done.orphan_pkgs.borrow_mut() = rep.orphan_packages.clone();
-            *shared_done.aur_helper.borrow_mut() = rep.aur_helper.clone();
-
-            hooks_done
-                .hero_badge
-                .set_text(&format_hero_pkg_badge(rep.installed_count, loc));
-            hooks_done.trigger_store();
-            hooks_done.trigger_repo();
-            hooks_done.trigger_inventory(rep, clear_pending_updates);
-            hooks_done.trigger_browser();
-            hooks_done.trigger_aur_onboarding();
-            hooks_done.trigger_deprecated_migration();
-        },
-    );
-}
-
-fn is_safe_env_value(val: &OsStr) -> bool {
-    let b = val.as_bytes();
-    !b.is_empty() && !b.iter().any(u8::is_ascii_control)
-}
-fn is_safe_abs_path(val: &OsStr) -> bool {
-    is_safe_env_value(val)
-        && val.as_bytes().starts_with(b"/")
-        && !Path::new(val).components().any(|c| matches!(c, Component::ParentDir))
-}
-fn is_safe_wayland_display(val: &OsStr) -> bool {
-    let b = val.as_bytes();
-    is_safe_env_value(val) && if b.starts_with(b"/") { is_safe_abs_path(val) } else { b != b"." && b != b".." && !b.contains(&b'/') }
-}
-fn resolve_term_bin(bin: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let is_exec = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0);
-    if bin.is_empty() || bin.as_bytes().iter().any(u8::is_ascii_control) { return None; }
-    if bin.contains('/') {
-        let p = Path::new(bin);
-        return (is_safe_abs_path(p.as_os_str()) && is_exec(p)).then(|| p.to_path_buf());
-    }
-    if matches!(bin, "." | "..") || bin.starts_with('-') { return None; }
-    let path_var = std::env::var_os("PATH")?;
-    std::env::split_paths(&path_var).find_map(|d| is_safe_abs_path(d.as_os_str()).then(|| d.join(bin)).filter(|c| is_exec(c)))
-}
-
-// Shared helper across 7 `packages_security` submodules (8 call sites); keeps 10 explicit command/message/runtime args flat at callsites.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_terminal_command_with_refresh(
-    argv_res: Result<Vec<String>, SystemOpsError>,
-    ok_msg: &str,
-    err_prefix: &str,
-    invalid_msg: &str,
-    cmd_lbl: Option<&gtk4::Label>,
-    runtime: &StudioRuntime,
-    coord: &DomainCoordinator,
-    shared: &AppControlShared,
-    hooks: &DomainSyncHooks,
-    locale: UiLocale,
-) {
-    let Ok(argv) = argv_res else {
-        if let Some(lbl) = cmd_lbl {
-            lbl.set_text(invalid_msg);
-        }
-        coord.toast(invalid_msg);
-        return;
-    };
-    if argv.is_empty() || argv[0].is_empty() {
-        return;
-    }
-
-    let ok_owned = ok_msg.to_string();
-    let err_owned = err_prefix.to_string();
-    let lbl_weak = cmd_lbl.map(|l| l.downgrade());
-    let rt_done = runtime.clone();
-    let coord_done = coord.clone();
-    let shared_done = shared.clone();
-    let hooks_done = hooks.clone();
-
-    let (tx, rx) = tokio::sync::oneshot::channel::<Option<i32>>();
-    let coord_spawn = coord.clone();
-    let ok_spawn = ok_owned.clone();
-    let err_spawn = err_owned.clone();
-    let lbl_spawn = lbl_weak.clone();
-
-    // Fork/exec the terminal emulator off the GTK main thread, then wait for exit to refresh
-    // Studio state and surface non-zero exit status honestly.
-    coord.spawn_scoped(
-        runtime,
-        async move {
-            tokio::task::spawn_blocking(move || {
-                let bin = resolve_term_bin(&argv[0])
-                    .ok_or_else(|| "terminal executable not found in absolute PATH".to_string())?;
-                let mut cmd = std::process::Command::new(bin);
-                cmd.args(&argv[1..])
-                    .env_clear()
-                    .env("PATH", SANITIZED_TERM_PATH)
-                    .env("LC_ALL", "C")
-                    .env("NO_COLOR", "1")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                for key in ["HOME", "XDG_RUNTIME_DIR", "NIRI_SOCKET"] {
-                    if let Some(v) = std::env::var_os(key).filter(|v| is_safe_abs_path(v)) { cmd.env(key, v); }
-                }
-                if let Some(v) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").filter(|v| is_safe_env_value(v)) {
-                    cmd.env("DBUS_SESSION_BUS_ADDRESS", v);
-                }
-                if let Some(v) = std::env::var_os("WAYLAND_DISPLAY").filter(|v| is_safe_wayland_display(v)) {
-                    cmd.env("WAYLAND_DISPLAY", v);
-                }
-                let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-                let _ = std::thread::Builder::new()
-                    .name("niridesk-term-wait".to_string())
-                    .spawn(move || {
-                        let code = child.wait().ok().and_then(|s| s.code());
-                        let _ = tx.send(code);
-                    });
-                Ok::<(), String>(())
-            })
-            .await
-            .map_err(|e| e.to_string())?
-        },
-        move |res| match res {
-            Ok(()) => {
-                if let Some(lbl) = lbl_spawn.as_ref().and_then(|w| w.upgrade()) {
-                    lbl.set_text(&ok_spawn);
-                }
-                coord_spawn.toast(&ok_spawn);
-
-                let coord_exit = coord_done.clone();
-                let rt_exit = rt_done.clone();
-                let shared_exit = shared_done.clone();
-                let hooks_exit = hooks_done.clone();
-                let lbl_exit = lbl_weak.clone();
-                coord_done.spawn_scoped(
-                    &rt_done,
-                    async move { rx.await.ok().flatten() },
-                    move |exit_code| {
-                        if let Some(code) = exit_code
-                            && code != 0
-                        {
-                            let warn = match locale {
-                                UiLocale::ZhCn => {
-                                    format!("外部终端命令已结束，返回退出码 {code}；正在重新同步状态。")
-                                }
-                                UiLocale::EnUs => {
-                                    format!("Terminal session exited with code {code}; refreshing package state.")
-                                }
-                            };
-                            if let Some(lbl) = lbl_exit.as_ref().and_then(|w| w.upgrade()) {
-                                lbl.set_text(&warn);
-                            }
-                            coord_exit.toast(&warn);
-                        }
-                        sync_after_package_mutation(
-                            &rt_exit,
-                            &coord_exit,
-                            &shared_exit,
-                            &hooks_exit,
-                            locale,
-                            false,
-                        );
-                    },
-                );
-            }
-            Err(err) => {
-                let err_disp = sanitize_single_line(&err, 160);
-                let msg = match locale {
-                    UiLocale::ZhCn => format!("{err_spawn}：{err_disp}"),
-                    UiLocale::EnUs => format!("{err_spawn}: {err_disp}"),
-                };
-                if let Some(lbl) = lbl_spawn.as_ref().and_then(|w| w.upgrade()) {
-                    lbl.set_text(&msg);
-                }
-                hooks_done.trigger_deprecated_migration();
-                coord_spawn.toast(&msg);
-            }
-        },
-    );
-}
+pub(super) use super::catalog_sync::sync_after_package_mutation;

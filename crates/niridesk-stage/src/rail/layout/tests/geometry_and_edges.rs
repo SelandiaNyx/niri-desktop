@@ -1,7 +1,7 @@
 //! 4-edge rail geometry, exclusive zone, and telemetry island unit tests.
 
 use niridesk_design::{ColorMode, EyeCareMode, default_preset};
-use niridesk_ipc::stage::{StageRailApp, StageRailTrayItem};
+use niridesk_protocol::stage::{StageRailApp, StageRailTrayItem};
 
 use super::super::super::telemetry_cells::{TelemPalette, choose_compact, telem_core_span};
 use super::super::*;

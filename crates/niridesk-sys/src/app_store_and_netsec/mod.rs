@@ -8,7 +8,7 @@
 //!   `/var/lib/pacman/local` installed-package DB probe.
 //! - `repo_upgrade`: Live `pacman`/`paru`/`yay -Ss` search parser & validator, strict Arch package
 //!   name and 38-package core-OS uninstallation guard, Polkit install/uninstall (`-Syu --needed`
-//!   and `-Rn`, never `-Sy` or `-Rns`), and optional Snapper pre-upgrade snapshot + full upgrade.
+//!   and `-R`, never `-Sy` or `-Rns`), and optional Snapper pre-upgrade snapshot + full upgrade.
 //! - `firewall_ports`: Live `ss -H -tulpn` TCP/UDP listening socket & process probe plus unified
 //!   `ufw` / `firewalld` rule parser (unprivileged `/etc/ufw/user{,6}.rules` + `firewall-cmd`)
 //!   and Polkit rule mutations.
@@ -27,6 +27,7 @@
 pub mod account_greeter;
 pub mod catalog_store;
 pub mod firewall_ports;
+pub mod host_controls;
 pub mod repo_upgrade;
 
 #[cfg(test)]
@@ -182,7 +183,7 @@ pub(super) async fn run_pkexec_captured(
             ));
         }
         Err(crate::polkit::PkexecError::AuthOrExecFailed(msg)) => {
-            return Err(SystemOpsError::PermissionDenied(msg));
+            return Err(SystemOpsError::CommandFailed(msg));
         }
         Err(other) => return Err(SystemOpsError::CommandFailed(other.to_string())),
     };
@@ -191,7 +192,7 @@ pub(super) async fn run_pkexec_captured(
     let stderr_str = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
         if code == 127 {
-            return Err(SystemOpsError::PermissionDenied(
+            return Err(SystemOpsError::CommandFailed(
                 crate::polkit::PkexecError::from_exit(127, stderr_str.trim()).to_string(),
             ));
         }
@@ -251,10 +252,13 @@ pub use firewall_ports::{
     probe_listening_ports,
 };
 pub use repo_upgrade::{
+    CacheCleanupPlan, preview_cache_cleanup,
+    DesktopPackage, InstallPlan, InstallTarget, PackageError, RemovalPlan, RemovalScope, RemovalTarget,
+    preview_package_install, preview_repository_install, preview_package_removal, preview_replacement_removal, probe_desktop_package,
     PROTECTED_CORE_PACKAGES, PackageOpOutcome, RepoSearchResult,
     build_polkit_install_packages_args, build_polkit_snapper_pre_upgrade_args,
     build_polkit_system_upgrade_args, build_polkit_uninstall_packages_args,
     install_official_packages_via_polkit, is_protected_core_package, parse_pacman_ss_output,
-    run_safe_system_upgrade_via_polkit, search_arch_packages, uninstall_packages_via_polkit,
+    run_safe_system_upgrade_via_polkit, SystemUpgradePlan, UpgradeFailure, preview_system_upgrade, search_arch_packages, uninstall_packages_via_polkit,
     validate_arch_package_name, validate_arch_search_query,
 };

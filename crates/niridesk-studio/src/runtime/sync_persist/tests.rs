@@ -419,7 +419,7 @@ fn theme_persist_snapshot_roundtrips_all_dock_edges_rail_styles_and_eye_care_mod
 
 #[test]
 fn read_only_mode_skips_timezone_change_with_localized_message_and_noops_writes() {
-    let (rt, _) = StudioRuntime::initialize_fast(true);
+    let (rt, _) = StudioRuntime::initialize_fast(true).unwrap();
     let cfg = rt.theme_state.borrow().clone();
 
     // All fire-and-forget persistence entry points must be instant no-ops in preview mode.

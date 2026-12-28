@@ -8,7 +8,7 @@
 //! # Non-Responsibilities
 //! - Does NOT spawn background threads, initialize `tokio`, or execute Wayland/EGL commands.
 //! - Does NOT fall back to `/tmp` (callers supply an explicit path or
-//!   `niridesk_ipc::stage::resolve_default_stage_socket_path()`).
+//!   `niridesk_fs::sockets::resolve_default_stage_socket_path()`).
 
 mod connection;
 mod server;

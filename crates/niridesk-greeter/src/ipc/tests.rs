@@ -4,12 +4,9 @@
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::{env, fs, io::{self, Write}, thread};
+use std::{fs, io::{self, Write}, thread};
 
 use super::*;
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const ALL_17_BIDI: [char; 17] = [
     '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
@@ -22,27 +19,7 @@ const ALL_18_NON_CONTROL_UNICODE_WS: [char; 18] = [
     '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
 ];
 
-/// RAII temporary directory using `PID + AtomicU64` so test sockets never leak or collide.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("niridesk-greeter-ipc-{tag}-{}-{id}", std::process::id()));
-        fs::create_dir_all(&path).expect("create RAII temp dir");
-        Self(path)
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_sys::fs_safe::sockets::SocketWorkspace;
 
 struct FailingWriter;
 impl Write for FailingWriter {
@@ -198,7 +175,7 @@ fn post_secret_response_zeroizes_on_invalid_utf8_empty_success_and_io_error() {
 
 #[test]
 fn mock_greetd_server_full_login_and_wrong_password_cancel_retry_flow() {
-    let tmp = TempDir::new("login-retry");
+    let tmp = SocketWorkspace::new().unwrap();
     let server = MockGreetdServer::spawn(tmp.join("greetd.sock"), mock_cfg("correct-horse-battery", None, None))
         .expect("spawn mock greetd");
 
@@ -253,7 +230,7 @@ fn mock_greetd_server_full_login_and_wrong_password_cancel_retry_flow() {
 
 #[test]
 fn mock_greetd_server_handles_info_banner_and_visible_otp_challenge_flow() {
-    let tmp = TempDir::new("otp-flow");
+    let tmp = SocketWorkspace::new().unwrap();
     let server = MockGreetdServer::spawn(
         tmp.join("greetd.sock"),
         mock_cfg("nd-pass", Some("Welcome to NiriDesk"), Some("424242")),
@@ -294,7 +271,7 @@ fn mock_greetd_server_handles_info_banner_and_visible_otp_challenge_flow() {
 
 #[test]
 fn drive_pam_loop_handles_exact_round_limit_blank_banners_and_start_session_errors() {
-    let tmp = TempDir::new("pam-edge");
+    let tmp = SocketWorkspace::new().unwrap();
 
     // 1. `MAX_PAM_ROUNDS - 1` banners followed by `Success` succeeds cleanly.
     let ok_sock = tmp.join("ok-limit.sock");
@@ -357,7 +334,7 @@ fn drive_pam_loop_handles_exact_round_limit_blank_banners_and_start_session_erro
 
 #[test]
 fn drive_pam_loop_prompts_for_second_secret_and_preserves_banner() {
-    let tmp = TempDir::new("second-secret");
+    let tmp = SocketWorkspace::new().unwrap();
     let sock = tmp.join("second-secret.sock");
     let listener = UnixListener::bind(&sock).unwrap();
     let server = thread::spawn(move || {
@@ -395,7 +372,7 @@ fn drive_pam_loop_prompts_for_second_secret_and_preserves_banner() {
 
 #[test]
 fn drive_initial_login_zeroizes_secret_on_connect_error_and_pam_round_limit() {
-    let tmp = TempDir::new("connect-loop");
+    let tmp = SocketWorkspace::new().unwrap();
 
     let mut pw_missing = b"super-secret-pw".to_vec();
     assert!(matches!(
@@ -431,7 +408,7 @@ fn drive_initial_login_zeroizes_secret_on_connect_error_and_pam_round_limit() {
 
 #[test]
 fn mock_greetd_server_refuses_symlink_and_regular_file_and_sets_0600_mode() {
-    let tmp = TempDir::new("socket-perms");
+    let tmp = SocketWorkspace::new().unwrap();
     let target = tmp.join("target-file");
     let link = tmp.join("symlink.sock");
     fs::write(&target, b"preserve-me").unwrap();
@@ -510,7 +487,7 @@ fn greetd_ipc_error_display_is_non_empty_for_all_variants() {
 
 #[test]
 fn mock_greetd_server_handles_unicode_banner_and_empty_start_env() {
-    let tmp = TempDir::new("unicode-banner");
+    let tmp = SocketWorkspace::new().unwrap();
     let banner_text = format!("欢迎 {} 🔑", ALL_17_BIDI[0]);
     let server = MockGreetdServer::spawn(
         tmp.join("greetd.sock"),

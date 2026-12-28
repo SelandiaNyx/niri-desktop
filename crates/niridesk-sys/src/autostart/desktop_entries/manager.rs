@@ -13,20 +13,19 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use niridesk_ipc::UiLocale;
 
-use super::AutostartEntry;
 use super::ini_codec::{
-    fields_enabled_state, parse_desktop_entry_fields, render_new_autostart_desktop_file,
-    resolve_localized_field, upsert_desktop_autostart_flags,
+    checked_fields, fields_enabled_state, parse_desktop_entry_fields,
+    render_new_autostart_desktop_file, resolve_localized_field, upsert_desktop_autostart_flags,
 };
 use super::io_and_paths::{
-    atomic_write_file, collect_autostart_desktop_ids, default_system_autostart_dir,
-    default_user_autostart_dir, read_bounded_desktop_file, sanitize_desktop_value,
-    validate_desktop_id,
+    collect_autostart_desktop_ids, default_system_autostart_dir, default_user_autostart_dir,
+    read_bounded_desktop_file, sanitize_desktop_value, validate_desktop_id,
 };
+use super::{AutostartEntry, AutostartRestriction, transaction};
 use crate::apps_and_store::DesktopAppEntry;
 use crate::system_ops::SystemOpsError;
 
@@ -36,87 +35,125 @@ pub fn scan_autostart_entries_in(system_dir: &Path, user_dir: &Path) -> Vec<Auto
     scan_autostart_entries_for_locale_in(system_dir, user_dir, UiLocale::from_env().as_code())
 }
 
-/// Scan and merge `/etc/xdg/autostart/*.desktop` and `$XDG_CONFIG_HOME/autostart/*.desktop`.
+fn system_dirs() -> Vec<PathBuf> {
+    let config = std::env::var_os("XDG_CONFIG_DIRS").unwrap_or_default();
+    let dirs: Vec<_> = std::env::split_paths(&config)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("autostart"))
+        .collect();
+    if dirs.is_empty() {
+        vec![default_system_autostart_dir()]
+    } else {
+        dirs
+    }
+}
+
+/// XDG resolution is by *file*, never by key. A bad higher-priority file must not
+/// silently expose an unrelated command from the next directory.
+fn system_path(dirs: &[PathBuf], id: &str) -> Option<PathBuf> {
+    dirs.iter().map(|dir| dir.join(id)).find(|path| {
+        !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
 pub fn scan_autostart_entries() -> Vec<AutostartEntry> {
     scan_autostart_entries_for_locale(UiLocale::from_env().as_code())
 }
 
-/// Scan and merge `/etc/xdg/autostart/*.desktop` and `$XDG_CONFIG_HOME/autostart/*.desktop`
-/// resolving `Name[zh_CN]` / `Comment[zh_CN]` according to `locale` (`"zh_CN"` vs `"en_US"`).
 pub fn scan_autostart_entries_for_locale(locale: &str) -> Vec<AutostartEntry> {
-    let sys_dir = default_system_autostart_dir();
-    let user_dir = default_user_autostart_dir().unwrap_or_default();
-    scan_autostart_entries_for_locale_in(&sys_dir, &user_dir, locale)
+    let user = default_user_autostart_dir().unwrap_or_default();
+    scan(&system_dirs(), &user, locale)
 }
 
-/// Scan and merge XDG autostart entries across explicit directories for a specific `locale`.
 pub fn scan_autostart_entries_for_locale_in(
     system_dir: &Path,
     user_dir: &Path,
     locale: &str,
 ) -> Vec<AutostartEntry> {
+    scan(&[system_dir.to_path_buf()], user_dir, locale)
+}
+
+pub(super) fn scan(dirs: &[PathBuf], user_dir: &Path, locale: &str) -> Vec<AutostartEntry> {
     let prefer_zh = locale.trim().to_ascii_lowercase().starts_with("zh");
-    let mut desktop_ids = BTreeSet::new();
-    collect_autostart_desktop_ids(system_dir, &mut desktop_ids);
-    collect_autostart_desktop_ids(user_dir, &mut desktop_ids);
+    let mut ids = BTreeSet::new();
+    for dir in dirs {
+        collect_autostart_desktop_ids(dir, &mut ids);
+    }
+    collect_autostart_desktop_ids(user_dir, &mut ids);
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "niri".into());
 
     let mut out = Vec::new();
-    for desktop_id in desktop_ids {
-        let sys_path = system_dir.join(&desktop_id);
+    for desktop_id in ids {
+        let sys_path = system_path(dirs, &desktop_id);
+        let sys_fields = sys_path
+            .as_deref()
+            .and_then(read_bounded_desktop_file)
+            .and_then(|raw| parse_desktop_entry_fields(&raw));
         let user_path = user_dir.join(&desktop_id);
-
-        let sys_fields =
-            read_bounded_desktop_file(&sys_path).and_then(|c| parse_desktop_entry_fields(&c));
-        let user_fields = if !user_dir.as_os_str().is_empty() {
-            read_bounded_desktop_file(&user_path).and_then(|c| parse_desktop_entry_fields(&c))
-        } else {
+        let mut linked = false;
+        let user_fields = if user_dir.as_os_str().is_empty() {
             None
-        };
-
-        let is_system_provided = sys_fields.is_some();
-        let has_user_override = user_fields.is_some();
-        if !is_system_provided && !has_user_override {
-            continue;
-        }
-
-        let mut merged: HashMap<String, String> = sys_fields.unwrap_or_default();
-        if let Some(uf) = user_fields {
-            for (k, v) in uf {
-                merged.insert(k, v);
+        } else {
+            match fs::symlink_metadata(&user_path) {
+                Ok(meta) => {
+                    linked = meta.is_symlink();
+                    let Some(fields) = read_bounded_desktop_file(&user_path)
+                        .and_then(|raw| parse_desktop_entry_fields(&raw))
+                    else {
+                        continue;
+                    };
+                    Some(fields)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => continue,
             }
-        }
-
-        if let Some(entry_type) = merged.get("Type")
-            && entry_type.trim() != "Application"
-        {
+        };
+        let Some(active) = user_fields.as_ref().or(sys_fields.as_ref()) else {
+            continue;
+        };
+        if active.get("Type").is_some_and(|t| t != "Application") {
             continue;
         }
 
-        let exec = merged
+        // A mask doesn't carry a command. Borrow *display* metadata only to make the
+        // disabled system row recognizable. Never inherit Hidden, Exec or localized names
+        // for a real override. The systemd generator reads just the first matching file.
+        let enabled = fields_enabled_state(active);
+        let fields = if !enabled && !active.contains_key("Exec") {
+            let Some(sys) = sys_fields.as_ref() else {
+                continue;
+            };
+            sys
+        } else {
+            active
+        };
+        let exec = fields
             .get("Exec")
             .map(|s| sanitize_desktop_value(s))
             .unwrap_or_default();
         if exec.is_empty() {
             continue;
         }
-
         let stem = desktop_id.strip_suffix(".desktop").unwrap_or(&desktop_id);
-        let name = resolve_localized_field(&merged, "Name", prefer_zh)
-            .unwrap_or_else(|| stem.to_string());
-        let comment = resolve_localized_field(&merged, "Comment", prefer_zh).unwrap_or_default();
-        let icon = merged
+        let name =
+            resolve_localized_field(fields, "Name", prefer_zh).unwrap_or_else(|| stem.to_string());
+        let comment = resolve_localized_field(fields, "Comment", prefer_zh).unwrap_or_default();
+        let icon = fields
             .get("Icon")
             .map(|s| sanitize_desktop_value(s))
             .filter(|s| !s.is_empty());
-        let enabled = fields_enabled_state(&merged);
-
-        let (source_path, user_override_path) = if is_system_provided {
-            (sys_path, has_user_override.then_some(user_path))
+        let is_system_provided = sys_fields.is_some();
+        let user_override_path =
+            (is_system_provided && user_fields.is_some()).then(|| user_path.clone());
+        let source_path = sys_path.filter(|_| is_system_provided).unwrap_or(user_path);
+        let restriction = if linked {
+            Some(AutostartRestriction::LinkedFile)
         } else {
-            (user_path, None)
+            login_restriction(fields, &desktop)
         };
-
         out.push(AutostartEntry {
+            can_undo: transaction::can_undo(user_dir, &desktop_id),
+            restriction,
             desktop_id,
             name,
             comment,
@@ -128,19 +165,138 @@ pub fn scan_autostart_entries_for_locale_in(
             source_path,
         });
     }
-
-    out.sort_by(|a, b| {
-        a.name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then_with(|| a.desktop_id.cmp(&b.desktop_id))
-    });
+    out.sort_by_cached_key(|entry| (entry.name.to_lowercase(), entry.desktop_id.clone()));
     out
 }
 
-/// Enable or disable XDG autostart for `desktop_id` within explicit system & user autostart dirs.
-///
-/// Returns the resulting autostart enabled state (`Ok(true)` when enabled, `Ok(false)` when disabled).
+pub(super) fn login_restriction(
+    fields: &HashMap<String, String>,
+    desktop: &str,
+) -> Option<AutostartRestriction> {
+    use AutostartRestriction::*;
+    let matches_session = |list: &String| {
+        list.split(';')
+            .filter(|v| !v.is_empty())
+            .any(|v| desktop.split(':').any(|d| d == v.trim()))
+    };
+    if !fields.contains_key("Type") {
+        return Some(MissingType);
+    }
+    if fields
+        .get("OnlyShowIn")
+        .is_some_and(|list| !matches_session(list))
+        || fields.get("NotShowIn").is_some_and(matches_session)
+    {
+        return Some(OtherDesktop);
+    }
+    if fields
+        .get("X-systemd-skip")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    {
+        return Some(SkippedByGenerator);
+    }
+    if let Some(bin) = fields.get("TryExec").filter(|v| !v.is_empty()) {
+        use std::os::unix::fs::PermissionsExt;
+        let available = if Path::new(bin).is_absolute() {
+            fs::metadata(bin).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        } else {
+            crate::system_ops::command_in_path(bin)
+        };
+        if !available {
+            return Some(MissingExecutable);
+        }
+    }
+    None
+}
+
+const MASK: &str =
+    "[Desktop Entry]\nType=Application\nHidden=true\nX-GNOME-Autostart-enabled=false\n";
+
+/// Only remove a minimal mask. A file containing custom keys, comments or extra sections
+/// is not disposable, even when the user did not give it an Exec key.
+fn is_mask(raw: &str) -> bool {
+    let mut fields = raw.lines().map(str::trim).filter(|s| !s.is_empty());
+    fields.clone().any(|s| s == "Hidden=true")
+        && fields.all(|s| {
+            matches!(
+                s,
+                "[Desktop Entry]"
+                    | "Type=Application"
+                    | "Hidden=true"
+                    | "X-GNOME-Autostart-enabled=false"
+            )
+        })
+}
+
+fn plan_update(
+    current: Option<&str>,
+    sys_path: Option<&Path>,
+    enabled: bool,
+    app: Option<&DesktopAppEntry>,
+) -> Result<Option<String>, SystemOpsError> {
+    let invalid = || SystemOpsError::Validation("autostart entry has no usable command".into());
+    if let Some(raw) = current {
+        let fields = checked_fields(raw)?;
+        if fields.contains_key("Exec") {
+            if fields_enabled_state(&fields) == enabled && (!enabled || fields.contains_key("Type"))
+            {
+                return Ok(Some(raw.to_owned()));
+            }
+            return Ok(Some(upsert_desktop_autostart_flags(raw, !enabled, enabled)));
+        }
+        if !is_mask(raw) {
+            return Err(invalid());
+        }
+        if !enabled {
+            return Ok(Some(raw.to_owned()));
+        }
+    }
+    if let Some(path) = sys_path {
+        let sys = crate::fs_safe::read_string_bounded_strict(
+            path,
+            super::MAX_AUTOSTART_FILE_BYTES,
+            false,
+        )?;
+        let fields = checked_fields(&sys)?;
+        if !fields.contains_key("Exec") {
+            return Err(invalid());
+        }
+        if fields_enabled_state(&fields) == enabled && (!enabled || fields.contains_key("Type")) {
+            return Ok(None);
+        }
+        if enabled {
+            return Ok(Some(upsert_desktop_autostart_flags(&sys, false, true)));
+        }
+        return Ok(Some(MASK.to_owned()));
+    }
+    if !enabled {
+        return Ok(None);
+    }
+    if current.is_some() {
+        return Err(invalid());
+    }
+    render_new_autostart_desktop_file(app.ok_or_else(invalid)?).map(Some)
+}
+
+fn set_in_dirs(
+    id: &str,
+    enabled: bool,
+    app: Option<&DesktopAppEntry>,
+    dirs: &[PathBuf],
+    user: &Path,
+) -> Result<bool, SystemOpsError> {
+    validate_desktop_id(id)?;
+    if app.is_some_and(|app| app.desktop_id != id) || dirs.iter().any(|dir| dir == user) {
+        return Err(SystemOpsError::Validation(
+            "mismatched autostart target".into(),
+        ));
+    }
+    transaction::update(user, id, |current| {
+        plan_update(current, system_path(dirs, id).as_deref(), enabled, app)
+    })?;
+    Ok(enabled)
+}
+
 pub fn set_app_autostart_in(
     desktop_id: &str,
     enabled: bool,
@@ -148,84 +304,34 @@ pub fn set_app_autostart_in(
     system_autostart_dir: &Path,
     user_autostart_dir: &Path,
 ) -> Result<bool, SystemOpsError> {
-    validate_desktop_id(desktop_id)?;
-
-    let sys_path = system_autostart_dir.join(desktop_id);
-    let user_path = user_autostart_dir.join(desktop_id);
-
-    let sys_raw = read_bounded_desktop_file(&sys_path);
-    let sys_fields = sys_raw.as_deref().and_then(parse_desktop_entry_fields);
-    let sys_exists = sys_fields.is_some();
-
-    if enabled {
-        if let Some(sf) = sys_fields {
-            let sys_default_enabled = fields_enabled_state(&sf);
-            if user_path.is_file() {
-                let user_raw = read_bounded_desktop_file(&user_path).unwrap_or_default();
-                let user_fields = parse_desktop_entry_fields(&user_raw).unwrap_or_default();
-                let user_has_custom_exec = user_fields
-                    .get("Exec")
-                    .is_some_and(|e| !sanitize_desktop_value(e).is_empty());
-                if sys_default_enabled && !user_has_custom_exec {
-                    fs::remove_file(&user_path)?;
-                    return Ok(true);
-                }
-                let updated = upsert_desktop_autostart_flags(&user_raw, false, true);
-                atomic_write_file(&user_path, updated.as_bytes(), 0o644)?;
-                return Ok(true);
-            }
-            if sys_default_enabled {
-                return Ok(true);
-            }
-            let base_raw = sys_raw.unwrap_or_default();
-            let updated = upsert_desktop_autostart_flags(&base_raw, false, true);
-            atomic_write_file(&user_path, updated.as_bytes(), 0o644)?;
-            return Ok(true);
-        }
-
-        if user_path.is_file() {
-            let user_raw = read_bounded_desktop_file(&user_path).unwrap_or_default();
-            let user_fields = parse_desktop_entry_fields(&user_raw).unwrap_or_default();
-            if user_fields
-                .get("Exec")
-                .is_some_and(|e| !sanitize_desktop_value(e).is_empty())
-            {
-                let updated = upsert_desktop_autostart_flags(&user_raw, false, true);
-                atomic_write_file(&user_path, updated.as_bytes(), 0o644)?;
-                return Ok(true);
-            }
-        }
-
-        let Some(app) = app_entry else {
-            return Err(SystemOpsError::Validation(format!(
-                "cannot enable autostart for {desktop_id}: no existing autostart or DesktopAppEntry provided"
-            )));
-        };
-        let rendered = render_new_autostart_desktop_file(app)?;
-        atomic_write_file(&user_path, rendered.as_bytes(), 0o644)?;
-        return Ok(true);
-    }
-
-    // Disabling autostart
-    if sys_exists {
-        let mask_override =
-            "[Desktop Entry]\nType=Application\nHidden=true\nX-GNOME-Autostart-enabled=false\n";
-        atomic_write_file(&user_path, mask_override.as_bytes(), 0o644)?;
-    } else if fs::symlink_metadata(&user_path).is_ok() {
-        fs::remove_file(&user_path)?;
-    }
-    Ok(false)
+    set_in_dirs(
+        desktop_id,
+        enabled,
+        app_entry,
+        &[system_autostart_dir.to_path_buf()],
+        user_autostart_dir,
+    )
 }
 
-/// Enable or disable XDG autostart for `desktop_id` in `/etc/xdg/autostart` + `$XDG_CONFIG_HOME/autostart`.
-///
-/// Returns the resulting autostart enabled state (`Ok(true)` when enabled, `Ok(false)` when disabled).
 pub fn set_app_autostart(
     desktop_id: &str,
     enabled: bool,
     app_entry: Option<&DesktopAppEntry>,
 ) -> Result<bool, SystemOpsError> {
-    let sys_dir = default_system_autostart_dir();
-    let user_dir = default_user_autostart_dir()?;
-    set_app_autostart_in(desktop_id, enabled, app_entry, &sys_dir, &user_dir)
+    set_in_dirs(
+        desktop_id,
+        enabled,
+        app_entry,
+        &system_dirs(),
+        &default_user_autostart_dir()?,
+    )
+}
+
+/// Restore the exact prior user file (or absence) only if the last write is still current.
+pub fn undo_app_autostart_in(desktop_id: &str, user_dir: &Path) -> Result<(), SystemOpsError> {
+    transaction::undo(user_dir, desktop_id)
+}
+
+pub fn undo_app_autostart(desktop_id: &str) -> Result<(), SystemOpsError> {
+    undo_app_autostart_in(desktop_id, &default_user_autostart_dir()?)
 }

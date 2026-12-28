@@ -6,6 +6,7 @@
 //!   - `sanitize.rs`: Display text Bidi/control sanitization and desktop ID validation wrapper.
 //!   - `autostart_section.rs`: XDG autostart toggle section with off-thread persistence.
 //!   - `gpu_section.rs`: Optimistic GPU routing pill selector with rollback and generation guard.
+//!   - `package_section.rs`: Lazy package ownership query and shared removal review.
 //!   - `cpu_section.rs`: Dynamic CPU core affinity preset selector (native + Waydroid paths).
 //!   - `tests.rs`: Pure unit tests for sanitization and desktop ID validation.
 //! - **Does NOT own**: Desktop app row list (`desktop_apps_tab.rs`), autostart/pacman tabs
@@ -18,6 +19,7 @@
 mod autostart_section;
 mod cpu_section;
 mod gpu_section;
+mod package_section;
 mod sanitize;
 #[cfg(test)]
 mod tests;
@@ -32,16 +34,18 @@ use self::autostart_section::build_autostart_section;
 use self::cpu_section::build_cpu_section;
 use self::gpu_section::build_gpu_section;
 use self::sanitize::{MAX_APP_TITLE_CHARS, MAX_DESKTOP_ID_CHARS, sanitize_display_text};
-use super::super::shared::AppControlShared;
+use super::super::shared::{AppControlShared, DomainSyncHooks};
 use super::desktop_apps_tab::refresh_desktop_row_status;
 use crate::domains::{DomainCoordinator, app_icon_widget, configure_ellipsize};
 use crate::runtime::StudioRuntime;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_app_manage_popover(
     manage_btn: &gtk4::MenuButton,
     status_box_weak: &glib::WeakRef<gtk4::Box>,
     app: &DesktopAppEntry,
     shared: &AppControlShared,
+    hooks: &DomainSyncHooks,
     rt: &StudioRuntime,
     coord: &DomainCoordinator,
     loc: UiLocale,
@@ -93,7 +97,7 @@ pub(super) fn build_app_manage_popover(
                 return;
             };
             let auto_on = shared_c
-                .autostart_entries
+                .autostart.entries
                 .borrow()
                 .iter()
                 .any(|e| e.desktop_id == did && e.enabled);
@@ -151,6 +155,15 @@ pub(super) fn build_app_manage_popover(
     );
     root.append(&cpu_card);
 
-    popover.set_child(Some(&root));
+    root.append(&package_section::build(&app.desktop_path, shared, hooks, rt, coord, loc));
+
+    // Keep every control reachable when affinity options or localized labels expand.
+    let scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .max_content_height(420)
+        .propagate_natural_height(true)
+        .child(&root)
+        .build();
+    popover.set_child(Some(&scroll));
     popover
 }

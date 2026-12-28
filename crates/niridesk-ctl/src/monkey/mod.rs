@@ -14,6 +14,7 @@
 //! (`niridesk-shell`). All acceptance gates (PID continuity, zero warnings, `<16ms` p99,
 //! `<= +24 MiB` RSS delta, `<= +4` FD delta) fail closed in the emitted [`MonkeySuiteReport`].
 
+mod diagnostics;
 mod helpers;
 mod malformed_ipc;
 mod stage1_surfaces;
@@ -22,15 +23,14 @@ mod stage3_dbus_sni;
 mod stage4_clipboard;
 mod stage5_themes_edges;
 mod types;
+mod warmup;
 
 #[cfg(test)]
 mod tests;
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use niridesk_ipc::{
-    DaemonRequest, MonkeyAction, OsdPayload, ShellSurface, StudioTab, SurfaceAction, WireCodec,
-};
+use niridesk_ipc::WireCodec;
 
 pub(crate) use self::helpers::write_report_atomic;
 use self::helpers::{
@@ -73,68 +73,14 @@ pub async fn run_monkey_suite(
 ) -> Result<MonkeySuiteReport, MonkeyHarnessError> {
     let suite_started = Instant::now();
     let mut rng = MonkeyRng::new(config.seed);
-    let mut overall_latency = LatencyTracker::with_capacity(initial_latency_capacity(config.rounds));
+    let mut overall_latency =
+        LatencyTracker::with_capacity(initial_latency_capacity(config.rounds));
     let mut client = connect_client(&config.socket_path, WireCodec::Bincode).await?;
 
     // -------------------------------------------------------------------------
     // 0. Post-Warmup Baseline Capture (`warmup_ops` operations)
     // -------------------------------------------------------------------------
-    // Exercise every lazy interactive surface family once during warmup so one-time process-level
-    // library/GPU atlas initialization (`gvfs`, `glycin`, GSK glyph atlas) settles before capturing
-    // `baseline_health`, while keeping Stages 1-5 strictly gated on steady-state leaks.
-    for step in 0..config.warmup_ops {
-        let req = match step % 10 {
-            0 => DaemonRequest::Ping,
-            1 => DaemonRequest::Launcher,
-            2 => DaemonRequest::Clipboard,
-            3 => DaemonRequest::QuickDeck,
-            4 => DaemonRequest::AiDrawer,
-            5 => DaemonRequest::Notifications,
-            6 => DaemonRequest::PowerMenu,
-            7 => DaemonRequest::Studio(Some(StudioTab::Appearance)),
-            8 => DaemonRequest::GetStateSnapshot,
-            _ => DaemonRequest::MonkeyProbe(MonkeyAction::HealthMetrics),
-        };
-        let _ = client
-            .call(req)
-            .await
-            .map_err(|source| MonkeyHarnessError::Ipc {
-                socket: config.socket_path.clone(),
-                source,
-            })?;
-        // Give lazy Omni-Ray icon rasterization & GSK atlas allocation one brief idle turn on a
-        // real daemon before closing warmup surfaces (skipped in fast `reclaim_settle_ms == 0` mocks).
-        if step == 1 && config.reclaim_settle_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-        }
-    }
-    if config.warmup_ops > 0 && config.reclaim_settle_ms > 0 {
-        let warmup_osd = OsdPayload::Volume {
-            percent: 50,
-            muted: false,
-            device_label: None,
-        };
-        let _ = client
-            .call(DaemonRequest::Surface {
-                surface: ShellSurface::Osd(warmup_osd.clone()),
-                action: SurfaceAction::Open,
-            })
-            .await
-            .map_err(|source| MonkeyHarnessError::Ipc {
-                socket: config.socket_path.clone(),
-                source,
-            })?;
-        let _ = client
-            .call(DaemonRequest::Surface {
-                surface: ShellSurface::Osd(warmup_osd),
-                action: SurfaceAction::Close,
-            })
-            .await
-            .map_err(|source| MonkeyHarnessError::Ipc {
-                socket: config.socket_path.clone(),
-                source,
-            })?;
-    }
+    let warmup_max_us = warmup::prepare(&mut client, &config).await?;
     close_all_interactive_surfaces(&mut client, &config.socket_path).await?;
 
     let initial_snapshot = fetch_snapshot(&mut client, &config.socket_path).await?;
@@ -150,6 +96,12 @@ pub async fn run_monkey_suite(
     // -------------------------------------------------------------------------
     let (mut stage1, mut s1_lat) =
         run_stage_1_surface_thrash(&config, &mut client, &mut rng, initial_snapshot.locale).await?;
+    if config.warmup_ops > 0 {
+        stage1.invariants_verified.push(format!(
+            "Pre-baseline warmup: {} requests plus surface probes, peak dispatch {} µs",
+            config.warmup_ops, warmup_max_us
+        ));
+    }
     // Allow deferred overlay unmaps from Stage 1A to drain before Stage 1B's post-probe `Ping`
     // latency gates run (skipped in fast `reclaim_settle_ms == 0` mock runs).
     if config.reclaim_settle_ms > 0 {
@@ -171,9 +123,13 @@ pub async fn run_monkey_suite(
     stage1.operations += malformed_outcome.probes_executed
         + card_outcome.probes_executed
         + mode_fuzz_outcome.probes_executed;
-    stage1.invariants_verified.extend(malformed_outcome.invariants);
+    stage1
+        .invariants_verified
+        .extend(malformed_outcome.invariants);
     stage1.invariants_verified.extend(card_outcome.invariants);
-    stage1.invariants_verified.extend(mode_fuzz_outcome.invariants);
+    stage1
+        .invariants_verified
+        .extend(mode_fuzz_outcome.invariants);
     stage1.failures.extend(malformed_outcome.failures);
     stage1.failures.extend(card_outcome.failures);
     stage1.failures.extend(mode_fuzz_outcome.failures);

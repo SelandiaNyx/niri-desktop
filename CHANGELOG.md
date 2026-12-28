@@ -5,6 +5,14 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Studio software management and desktop reliability
+
+- Split wire types and private filesystem operations into two small libraries. Stage and Wayland no longer pull in Tokio. Shell, Stage and wallpaper IPC publish private sockets without replacing an active listener.
+- Move Studio startup work off GTK and share operation locks across window lifetimes. Preserve custom XDG autostart entries and offer conflict-aware undo.
+- Review native package changes and file ownership before authentication. Separate installation, cache maintenance and system upgrade. Recheck selected candidates and report snapshot creation independently.
+- Keep foreign package discovery local. Request explicit approval for the names sent to the community registry. Show helper build inputs before staging the reviewed bytes.
+- Fix focus and frame lifecycle defects, refresh software lists together, and report slow operations without recording their content. Build the release binaries under test and check both Rust and ELF dependencies.
+
 ### Wave 59 Batch I138: **Grand Finale — Permanent `<= 650` All / `<= 500` Prod Rule 3 Dual Ceiling!** (`2,561` `.rs` / `max 650` / `5,271` Tests!)
 - **6 final `> 650`-LoC lossless test splits (`as01..as06`, pure-edit zero disk bloat, `OVERLAP=0`, 0 prod code changes)**:
   - `as01`: `crates/niridesk-studio/src/search_jump/tests.rs` (`671`, 9 `#[test]`) -> `tests/{mod (65), catalog_and_resolve (369, 6), scroll_and_edges (267, 3)}.rs`.

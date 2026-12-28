@@ -2,7 +2,7 @@
 //! assembly.
 
 use niridesk_design::ResolvedTheme;
-use niridesk_ipc::stage::StageRailState;
+use niridesk_protocol::stage::StageRailState;
 
 use super::ctx::{RailDrawCtx, RailDrawOut};
 use super::measure::{measure_rail_metrics, sanitize_ws_slide_offset};

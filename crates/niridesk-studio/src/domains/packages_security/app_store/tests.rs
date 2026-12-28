@@ -405,7 +405,7 @@ fn readonly_core_guards_and_polkit_args_deduplicate_and_block_protected_packages
         assert!(!is_protected_core_package(normal));
     }
 
-    // Dedup preserves first-seen order, uses `-Rn` (never `-Rns`), and places `--` separator.
+    // Dedup preserves first-seen order, uses `-R` (never `-Rns`), and places `--` separator.
     let uninstall_args = build_polkit_uninstall_packages_args(&[
         "yazi".to_string(),
         "mpv".to_string(),
@@ -415,7 +415,7 @@ fn readonly_core_guards_and_polkit_args_deduplicate_and_block_protected_packages
         uninstall_args.ok(),
         Some(vec![
             "pacman".to_string(),
-            "-Rn".to_string(),
+            "-R".to_string(),
             "--noconfirm".to_string(),
             "--".to_string(),
             "yazi".to_string(),
@@ -423,7 +423,7 @@ fn readonly_core_guards_and_polkit_args_deduplicate_and_block_protected_packages
         ])
     );
 
-    // Install builder deduplicates, uses `-Syu --needed --noconfirm --` (never `-Sy` partial).
+    // Install builder deduplicates, uses `-S --needed --noconfirm --` (never `-Sy` partial).
     let install_args = build_polkit_install_packages_args(&[
         "vlc".to_string(),
         "btop".to_string(),
@@ -433,7 +433,7 @@ fn readonly_core_guards_and_polkit_args_deduplicate_and_block_protected_packages
         install_args.ok(),
         Some(vec![
             "pacman".to_string(),
-            "-Syu".to_string(),
+            "-S".to_string(),
             "--needed".to_string(),
             "--noconfirm".to_string(),
             "--".to_string(),

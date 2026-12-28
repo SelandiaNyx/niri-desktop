@@ -10,7 +10,7 @@
 //! ## Isolation
 //! Pure draw-list emission; Zero-GTK, Zero-`tokio`, zero `unsafe`.
 
-use niridesk_ipc::stage::StageRailState;
+use niridesk_protocol::stage::StageRailState;
 
 use super::TelemOut;
 use super::palette::{TelemPalette, net_cell_span, sanitize_telem_label};

@@ -14,7 +14,7 @@
 //! sanitized via [`sanitize_telem_label`] and meter fractions via [`meter_fill_fraction`].
 
 use niridesk_design::telemetry_policy::{Severity, TelemKind, cell_severity, usage_severity};
-use niridesk_ipc::stage::StageRailState;
+use niridesk_protocol::stage::StageRailState;
 
 use super::TelemOut;
 use super::palette::{

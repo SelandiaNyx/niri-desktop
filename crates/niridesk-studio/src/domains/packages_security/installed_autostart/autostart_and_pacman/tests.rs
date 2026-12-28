@@ -45,6 +45,8 @@ fn sample_autostart(
         exec: exec.to_string(),
         enabled: true,
         is_system_provided: false,
+        restriction: None,
+        can_undo: false,
         user_override_path: override_path.map(PathBuf::from),
         source_path: PathBuf::from(format!("/xdg/sys/autostart/{desktop_id}")),
     }

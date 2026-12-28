@@ -6,7 +6,9 @@
 //! - `notify_theme_changed` snapshots `Rc` listeners and drops the `RefCell` borrow before
 //!   invocation so listeners can safely register, prune, or clear coordinator state.
 
+use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gtk4::prelude::*;
 use niridesk_ipc::{StudioTab, UiLocale};
@@ -62,7 +64,59 @@ pub(super) fn sanitize_toast_text(raw: &str) -> String {
     out
 }
 
+/// Only the operation that started this notice may dismiss it. The source
+/// removes itself before presenting, so cancellation can never remove a
+/// recycled GLib source ID. A stale generation drops the guard as well.
+struct PendingNotice {
+    source: Rc<RefCell<Option<glib::SourceId>>>,
+    displayed: Rc<RefCell<Option<glib::WeakRef<libadwaita::Toast>>>>,
+}
+
+impl Drop for PendingNotice {
+    fn drop(&mut self) {
+        if let Some(id) = self.source.take() {
+            id.remove();
+        }
+        if let Some(toast) = self.displayed.take().and_then(|t| t.upgrade()) {
+            toast.dismiss();
+        }
+    }
+}
+
 impl DomainCoordinator {
+    /// Avoid flashing a progress message for fast local probes. Holding the
+    /// guard across an operation keeps its lifetime independent of other toasts.
+    #[must_use]
+    pub(crate) fn progress_notice(&self, msg: &str) -> impl Drop + use<> {
+        let guard = PendingNotice {
+            source: Rc::default(),
+            displayed: Rc::default(),
+        };
+        let source = guard.source.clone();
+        let displayed = guard.displayed.clone();
+        let coord = self.clone();
+        let generation = self.generation();
+        let clean = sanitize_toast_text(msg);
+        let timer = glib::timeout_add_local_once(Duration::from_millis(200), move || {
+            source.take();
+            if coord.generation() != generation || !coord.toast_overlay.is_mapped() {
+                return;
+            }
+            let toast = libadwaita::Toast::builder()
+                .title(clean)
+                .use_markup(false)
+                .timeout(0)
+                .build();
+            *displayed.borrow_mut() = Some(toast.downgrade());
+            toast.connect_dismissed(move |_| {
+                displayed.take();
+            });
+            coord.present_toast(toast);
+        });
+        *guard.source.borrow_mut() = Some(timer);
+        guard
+    }
+
     /// Open the first-run OOBE welcome wizard overlay if installed by the Studio window shell.
     pub fn open_oobe_wizard(&self) {
         let hook = self.open_oobe_hook.borrow().clone();

@@ -3,10 +3,9 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
 use super::driver::{now_ms, sanitize_scroll_dy};
 use super::keymap::{
@@ -20,38 +19,7 @@ use super::safety_gate::{
     verify_nested_niri_outputs_json, verify_nested_niri_outputs_on_socket,
 };
 
-static NEXT_TEMP_DIR_ID: AtomicU64 = AtomicU64::new(0);
-
-/// Unique private temp directory with RAII cleanup on drop (including test panics).
-struct TempSockDir {
-    path: PathBuf,
-}
-
-impl TempSockDir {
-    fn new(label: &str) -> Self {
-        let pid = std::process::id();
-        let base = std::env::temp_dir();
-        loop {
-            let seq = NEXT_TEMP_DIR_ID.fetch_add(1, Ordering::Relaxed);
-            let path = base.join(format!("niridesk-ctl-wli-{label}-{pid}-{seq}"));
-            match fs::DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return Self { path },
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => panic!("create temp sock dir {}: {err}", path.display()),
-            }
-        }
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-}
-
-impl Drop for TempSockDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use niridesk_fs::sockets::SocketWorkspace;
 
 /// Bind and immediately shut down a Unix listener without unlinking, leaving a genuine stale
 /// socket file on disk.
@@ -110,7 +78,7 @@ fn safety_gate_authorizes_explicit_env_and_nested_outputs_but_blocks_physical_ou
     assert!(!verify_nested_niri_outputs_json(r#"{"Err":"nope"}"#));
 
     // Live Unix socket handshake verification
-    let sock_dir = TempSockDir::new("auth");
+    let sock_dir = SocketWorkspace::new().unwrap();
     let sock_path = sock_dir.join("niri-mock.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
 
@@ -140,7 +108,7 @@ fn safety_gate_authorizes_explicit_env_and_nested_outputs_but_blocks_physical_ou
 
 #[test]
 fn safety_gate_skips_stale_socket_and_caps_oversized_response() {
-    let sock_dir = TempSockDir::new("stale");
+    let sock_dir = SocketWorkspace::new().unwrap();
 
     // Create a stale socket path (shut down and dropped without unlinking).
     let stale_sock = sock_dir.join("niri.wl-test.stale.sock");
@@ -202,7 +170,7 @@ fn safety_gate_skips_stale_socket_and_caps_oversized_response() {
 
 #[test]
 fn safety_gate_fails_closed_on_live_eof_and_reset_without_skipping_to_nested() {
-    let sock_dir = TempSockDir::new("failclosed");
+    let sock_dir = SocketWorkspace::new().unwrap();
 
     // Live server reads request and immediately closes with EOF.
     let eof_sock = sock_dir.join("niri.wl-test.eof.sock");
@@ -446,7 +414,7 @@ fn safety_gate_short_circuits_and_rejects_malformed_auth_values_and_json() {
 
 #[test]
 fn safety_gate_socket_size_cap_exact_boundary_invalid_utf8_and_candidates() {
-    let sock_dir = TempSockDir::new("bounds");
+    let sock_dir = SocketWorkspace::new().unwrap();
     let cap = MAX_NIRI_OUTPUTS_RESPONSE_BYTES as usize;
 
     // Regular file (not a socket) and missing path are unreachable.

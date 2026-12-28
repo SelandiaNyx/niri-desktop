@@ -10,10 +10,11 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 
-use niridesk_ipc::stage::{StageEvent, StageRequest, StageResponse};
+use niridesk_protocol::stage::{StageEvent, StageRequest, StageResponse};
 
 use super::connection::{ClientConn, serialize_response};
-use super::socket_bind::{bind_private_listener, unlink_if_same_inode};
+use super::socket_bind::bind_private_listener;
+use niridesk_fs::sockets::SocketPublication;
 
 /// Hard cap on simultaneous connected IPC clients (command + event subscribers).
 pub const MAX_CLIENTS: usize = 16;
@@ -23,8 +24,7 @@ const MAX_ACCEPTS_PER_TICK: usize = MAX_CLIENTS * 2;
 
 /// Pure non-blocking NDJSON Unix-domain socket server integrated into `libc::poll()`.
 pub struct StageIpcServer {
-    socket_path: PathBuf,
-    bound_inode: Option<(u64, u64)>,
+    publication: SocketPublication,
     listener: UnixListener,
     clients: Vec<ClientConn>,
     next_client_id: usize,
@@ -36,18 +36,17 @@ impl StageIpcServer {
     /// Refuses symlinks, regular files/directories, foreign-UID sockets, and any socket path
     /// where a live daemon is listening.
     pub fn bind(socket_path: PathBuf) -> Result<Self, String> {
-        let (listener, bound_inode) = bind_private_listener(&socket_path)?;
+        let bound = bind_private_listener(&socket_path)?;
         Ok(Self {
-            socket_path,
-            bound_inode,
-            listener,
+            publication: bound.publication,
+            listener: bound.listener,
             clients: Vec::with_capacity(4),
             next_client_id: 1,
         })
     }
 
     pub fn socket_path(&self) -> &Path {
-        &self.socket_path
+        self.publication.path()
     }
 
     pub fn listener_fd(&self) -> RawFd {
@@ -200,6 +199,6 @@ impl StageIpcServer {
 
 impl Drop for StageIpcServer {
     fn drop(&mut self) {
-        unlink_if_same_inode(&self.socket_path, self.bound_inode);
+        let _ = self.publication.remove_if_owned();
     }
 }

@@ -51,6 +51,7 @@ pub(super) async fn run_stage_1_surface_thrash(
         }
     }
 
+
     // Concurrent multi-client pipelined burst (alternating Bincode + Json wire framing).
     let mut tasks = Vec::with_capacity(burst_clients);
     for worker_idx in 0..burst_clients {
@@ -349,7 +350,11 @@ mod tests {
             let resp = DaemonResponse::Ack {
                 message: bad.to_string(),
             };
-            assert_eq!(parse_overview_open_ack(&resp), None, "should reject {bad:?}");
+            assert_eq!(
+                parse_overview_open_ack(&resp),
+                None,
+                "should reject {bad:?}"
+            );
         }
         assert_eq!(
             parse_overview_open_ack(&DaemonResponse::Pong {

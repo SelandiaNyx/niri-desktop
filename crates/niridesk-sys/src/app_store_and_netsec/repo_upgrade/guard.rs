@@ -7,7 +7,7 @@
 //!   - Strict validation for search queries (`validate_arch_search_query`), package names
 //!     (`validate_arch_package_name`), and deduplicated batch lists (`validate_and_dedup_package_list`).
 //!   - Pure argument-vector builders for search (`-Ss --color never --`), official install
-//!     (`-Syu --needed --noconfirm --`), safe removal (`-Rn --noconfirm --`), Snapper pre-upgrade
+//!     (`-S --needed --noconfirm --`), safe removal (`-R --noconfirm --`), Snapper pre-upgrade
 //!     snapshot creation, and full system upgrade (`-Syu --noconfirm`).
 //! - **Explicitly does NOT touch**: Subprocess spawning, output parsing, or Polkit execution.
 //! - **Safety & fault-isolation boundaries**:
@@ -142,7 +142,9 @@ pub fn is_protected_core_package(name: &str) -> bool {
     PROTECTED_CORE_PACKAGES.contains(&trimmed)
 }
 
-fn validate_and_dedup_package_list(packages: &[String]) -> Result<Vec<String>, SystemOpsError> {
+pub(super) fn validate_and_dedup_package_list(
+    packages: &[String],
+) -> Result<Vec<String>, SystemOpsError> {
     let mut clean = Vec::with_capacity(packages.len().min(MAX_PACKAGES_PER_OP));
     for raw in packages {
         validate_arch_package_name(raw)?;
@@ -176,14 +178,14 @@ pub(super) fn build_search_args(terms: &[String]) -> Vec<String> {
 }
 
 /// Build the validated `pkexec` argument vector for official package installation:
-/// `pacman -Syu --needed --noconfirm -- <pkgs...>` (never partial-upgrade `-Sy`).
+/// `pacman -S --needed --noconfirm -- <pkgs...>` (never partial-upgrade `-Sy`).
 pub fn build_polkit_install_packages_args(
     packages: &[String],
 ) -> Result<Vec<String>, SystemOpsError> {
     let clean = validate_and_dedup_package_list(packages)?;
     let mut args = vec![
         "pacman".to_string(),
-        "-Syu".to_string(),
+        "-S".to_string(),
         "--needed".to_string(),
         "--noconfirm".to_string(),
         "--".to_string(),
@@ -193,11 +195,25 @@ pub fn build_polkit_install_packages_args(
 }
 
 /// Build the validated `pkexec` argument vector for safe package removal:
-/// `pacman -Rn --noconfirm -- <pkgs...>` (strictly `-Rn`, never `-Rns`, blocking protected core
+/// `pacman -R --noconfirm -- <pkgs...>` (strictly `-R`, never `-Rns`, blocking protected core
 /// packages).
 pub fn build_polkit_uninstall_packages_args(
     packages: &[String],
 ) -> Result<Vec<String>, SystemOpsError> {
+    let clean = validate_removal_targets(packages)?;
+    let mut args = vec![
+        "pacman".to_string(),
+        "-R".to_string(),
+        "--noconfirm".to_string(),
+        "--".to_string(),
+    ];
+    args.extend(clean);
+    Ok(args)
+}
+
+/// Both simulation and execution must apply the same validation before launching pacman.
+/// Plain `-R` keeps dependency checks and pacman’s regular backup-file policy enabled.
+pub(super) fn validate_removal_targets(packages: &[String]) -> Result<Vec<String>, SystemOpsError> {
     let clean = validate_and_dedup_package_list(packages)?;
     for pkg in &clean {
         if is_protected_core_package(pkg) {
@@ -206,22 +222,19 @@ pub fn build_polkit_uninstall_packages_args(
             )));
         }
     }
-    let mut args = vec![
-        "pacman".to_string(),
-        "-Rn".to_string(),
-        "--noconfirm".to_string(),
-        "--".to_string(),
-    ];
-    args.extend(clean);
-    Ok(args)
+    Ok(clean)
 }
 
 /// Build the `pkexec` argument vector for creating a pre-upgrade Snapper `root` snapshot.
 pub fn build_polkit_snapper_pre_upgrade_args() -> Vec<String> {
+    snapshot_args("root")
+}
+
+pub(super) fn snapshot_args(config: &str) -> Vec<String> {
     vec![
         "snapper".to_string(),
         "-c".to_string(),
-        "root".to_string(),
+        config.to_string(),
         "create".to_string(),
         "--print-number".to_string(),
         "--description".to_string(),

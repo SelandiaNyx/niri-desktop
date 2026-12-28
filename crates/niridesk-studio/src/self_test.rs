@@ -94,11 +94,11 @@ pub fn run_self_test() -> Result<(), String> {
 
     // 1. Verify non-blocking fast cold-start initialization time
     let t_fast = Instant::now();
-    let (_fast_rt, _fast_init) = StudioRuntime::initialize_fast(true);
+    let (_fast_rt, _fast_init) = StudioRuntime::initialize_fast(true).map_err(|e| e.to_string())?;
     let fast_ms = t_fast.elapsed().as_millis();
 
     // 2. Construct hydrated 11-page Studio window (lands on `Home`, exactly like a real launch)
-    let (runtime, initial) = StudioRuntime::initialize(true);
+    let (runtime, initial) = StudioRuntime::initialize(true).map_err(|e| e.to_string())?;
     let shell = build_studio_window(None, &runtime, &initial, StudioTab::Home);
     if *shell.coord.active_tab.borrow() != StudioTab::Home {
         return Err("Studio did not land on the Home overview".into());

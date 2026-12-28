@@ -25,6 +25,7 @@
 
 mod app_store;
 mod aur_onboarding;
+mod catalog_sync;
 mod containers;
 mod deprecated_migration;
 mod firewall_ports;
@@ -32,6 +33,8 @@ mod firmware_trust_ui;
 mod flatpak_sandbox;
 mod installed_autostart;
 mod passkey_vault;
+mod package_actions;
+mod pagination;
 mod repo_upgrade;
 mod shared;
 
@@ -116,19 +119,19 @@ pub fn build_packages_security_domain(
 
     let need_cpu_probe = initial.cpu_topology.all_online_ids.is_empty();
     let shared = AppControlShared {
+        scans: Rc::default(),
         desktop_apps: Rc::new(RefCell::new(initial.desktop_apps.clone())),
         app_index: Rc::new(RefCell::new(DesktopAppIndex::from_apps(&initial.desktop_apps))),
         installed_pkgs: Rc::new(RefCell::new(
             initial.arch_packages.installed_packages.clone(),
         )),
         orphan_pkgs: Rc::new(RefCell::new(initial.arch_packages.orphan_packages.clone())),
-        autostart_entries: Rc::new(RefCell::new(Vec::new())),
+        autostart: Rc::default(),
         gpu_prefs: Rc::new(RefCell::new(initial.gpu_app_prefs.clone())),
         cpu_prefs: Rc::new(RefCell::new(initial.cpu_affinity_prefs.clone())),
         cpu_topo: Rc::new(RefCell::new(initial.cpu_topology.clone())),
         curated_entries: Rc::new(RefCell::new(Vec::new())),
         curated_loaded: Rc::new(Cell::new(false)),
-        pkg_op_busy: Rc::new(Cell::new(false)),
         aur_helper: Rc::new(RefCell::new(initial.arch_packages.aur_helper.clone())),
     };
     let hooks = DomainSyncHooks::new(hero_badge);
@@ -272,6 +275,8 @@ pub fn build_packages_security_domain(
     // Hydrate pacman curated store, XDG autostart entries, and fallback CPU topology off the GTK
     // main thread so switching into Domain 8 never stalls UI rendering.
     {
+        let catalog_generation = shared.scans.current();
+        let scan_generation = shared.autostart.start_scan();
         let shared_init = shared;
         let hooks_init = hooks;
         let loc_code = loc.as_code().to_string();
@@ -294,12 +299,14 @@ pub fn build_packages_security_domain(
                 (curated_res.ok(), auto_res.ok(), cpu_res)
             },
             move |(curated_opt, auto_opt, cpu_opt)| {
-                if let Some(curated) = curated_opt {
-                    *shared_init.curated_entries.borrow_mut() = curated;
+                if shared_init.scans.current() == catalog_generation {
+                    if let Some(curated) = curated_opt {
+                        *shared_init.curated_entries.borrow_mut() = curated;
+                    }
+                    shared_init.curated_loaded.set(true);
                 }
-                shared_init.curated_loaded.set(true);
                 if let Some(entries) = auto_opt {
-                    *shared_init.autostart_entries.borrow_mut() = entries;
+                    shared_init.autostart.publish_scan(scan_generation, entries);
                 }
                 if let Some(topo) = cpu_opt {
                     *shared_init.cpu_topo.borrow_mut() = topo;

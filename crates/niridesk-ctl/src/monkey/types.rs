@@ -110,12 +110,19 @@ pub struct LatencySummary {
     pub p95_us: u64,
     pub p99_us: u64,
     pub max_us: u64,
+    /// Static operation name and zero-based index in the unsorted samples.
+    /// Older JSON reports have neither field. No input data is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_operation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_index: Option<usize>,
 }
 
 /// Accumulator for microsecond latency samples.
 #[derive(Debug, Default)]
 pub struct LatencyTracker {
     samples_us: Vec<u64>,
+    peak: Option<(usize, u64, Option<&'static str>)>,
 }
 
 /// Hard cap on initial sample pre-allocation (8 MiB) so huge `rounds` cannot OOM-abort.
@@ -125,6 +132,7 @@ impl LatencyTracker {
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             samples_us: Vec::with_capacity(cap.min(MAX_INITIAL_LATENCY_CAP)),
+            peak: None,
         }
     }
 
@@ -134,15 +142,30 @@ impl LatencyTracker {
     }
 
     pub fn record(&mut self, duration: Duration) {
-        let us = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
-        self.samples_us.push(us);
+        self.record_us(u64::try_from(duration.as_micros()).unwrap_or(u64::MAX));
     }
 
     pub fn record_us(&mut self, us: u64) {
+        self.note_peak(self.samples_us.len(), us, None);
         self.samples_us.push(us);
     }
 
+    pub(super) fn record_named(&mut self, name: &'static str, duration: Duration) {
+        let us = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+        self.note_peak(self.samples_us.len(), us, Some(name));
+        self.samples_us.push(us);
+    }
+
+    fn note_peak(&mut self, index: usize, us: u64, name: Option<&'static str>) {
+        if self.peak.is_none_or(|(_, high, _)| us > high) {
+            self.peak = Some((index, us, name));
+        }
+    }
+
     pub fn extend_from(&mut self, other: &Self) {
+        if let Some((index, us, name)) = other.peak {
+            self.note_peak(self.samples_us.len().saturating_add(index), us, name);
+        }
         self.samples_us.extend_from_slice(&other.samples_us);
     }
 
@@ -164,6 +187,8 @@ impl LatencyTracker {
             p95_us: percentile_nearest_rank(&sorted, 95),
             p99_us: percentile_nearest_rank(&sorted, 99),
             max_us: sorted[n - 1],
+            peak_operation: self.peak.and_then(|(_, _, name)| name.map(str::to_owned)),
+            peak_index: self.peak.map(|(i, _, _)| i),
         }
     }
 }

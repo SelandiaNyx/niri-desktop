@@ -30,7 +30,7 @@ mod tests;
 use std::path::PathBuf;
 use std::time::Instant;
 
-pub use niridesk_wallpaperd::{
+pub use niridesk_ipc::wallpaper::{
     DEFAULT_CROSSFADE_MS as WALLPAPERD_DEFAULT_CROSSFADE_MS,
     LoadRequest as WallpaperdLoadRequest, SetFitModeRequest as WallpaperdSetFitModeRequest,
     WallpaperEvent as WallpaperdEvent, WallpaperFitMode as WallpaperdFitMode,

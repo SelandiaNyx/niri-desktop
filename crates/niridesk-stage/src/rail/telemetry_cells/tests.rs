@@ -7,7 +7,7 @@
 
 use niridesk_design::telemetry_policy::{TelemKind, TempTone, temp_tone};
 use niridesk_design::{ColorMode, EyeCareMode, default_preset};
-use niridesk_ipc::stage::StageRailState;
+use niridesk_protocol::stage::StageRailState;
 
 use super::net_cell::compact_vertical_rate;
 use super::palette::{

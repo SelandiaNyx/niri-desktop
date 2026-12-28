@@ -16,7 +16,6 @@ pub(super) const MAX_PKG_DESC_CHARS: usize = 240;
 pub(super) const MAX_REPO_NAME_CHARS: usize = 64;
 pub(super) const MAX_MAINTAINER_CHARS: usize = 96;
 pub(super) const MAX_MATCH_REASON_CHARS: usize = 180;
-pub(super) const MAX_ERROR_TOAST_CHARS: usize = 200;
 
 pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_migration_display_text;
 
@@ -98,7 +97,7 @@ pub(super) fn format_replacement_reason(
     }
 }
 
-/// Format the destructive-confirmation heading and body using sanitized display package names.
+/// Describe the two independent migration steps with sanitized, display-only names.
 pub(super) fn format_migrate_confirm_copy(
     old_pkg: &str,
     new_pkg: &str,
@@ -108,22 +107,14 @@ pub(super) fn format_migrate_confirm_copy(
     let safe_old = sanitize_migration_display_text(old_pkg, MAX_PKG_NAME_CHARS);
     let safe_new = sanitize_migration_display_text(new_pkg, MAX_PKG_NAME_CHARS);
     let heading = match loc {
-        UiLocale::ZhCn => format!("在终端迁移 {safe_old} 到 {safe_new}？"),
-        UiLocale::EnUs => format!("Migrate {safe_old} to {safe_new} in terminal?"),
+        UiLocale::ZhCn => format!("从 {safe_old} 迁移到 {safe_new}"),
+        UiLocale::EnUs => format!("Migrate {safe_old} to {safe_new}"),
     };
     let body = match (new_is_aur, loc) {
-        (false, UiLocale::ZhCn) => format!(
-            "将打开外部终端先从官方仓库同步安装 {safe_new}，安装成功后再以安全模式卸载旧包 {safe_old}（绝不级联删除其他软件）。是否继续？"
-        ),
-        (true, UiLocale::ZhCn) => format!(
-            "将打开外部终端通过 AUR 助手构建安装 {safe_new}，安装成功后再以安全模式卸载旧包 {safe_old}（绝不级联删除其他软件）。是否继续？"
-        ),
-        (false, UiLocale::EnUs) => format!(
-            "Opens an interactive terminal to install {safe_new} via pacman -Syu --needed and then safely remove {safe_old} via pacman -Rn (never -Rns)."
-        ),
-        (true, UiLocale::EnUs) => format!(
-            "Opens an interactive terminal to build {safe_new} from AUR and then safely remove {safe_old} via pacman -Rn (never -Rns)."
-        ),
+        (false, UiLocale::ZhCn) => format!("安装 {safe_new} 后，可单独核对并卸载旧包 {safe_old}。"),
+        (true, UiLocale::ZhCn) => format!("审阅构建脚本并安装 {safe_new} 后，可单独核对并卸载旧包 {safe_old}。"),
+        (false, UiLocale::EnUs) => format!("Install {safe_new}, then review removal of {safe_old} separately."),
+        (true, UiLocale::EnUs) => format!("Review the build script and install {safe_new}, then review removal of {safe_old} separately."),
     };
     (heading, body)
 }
@@ -203,6 +194,9 @@ pub(super) fn format_migration_header_badge(
             tr(loc, "离线", "Offline").to_string(),
             BadgeKind::Warn,
         );
+    }
+    if rep.healthy_count.saturating_add(rep.flagged.len()) < rep.total_foreign {
+        return (tr(loc, "核验不完整", "Incomplete").to_string(), BadgeKind::Warn);
     }
     if rep.flagged.is_empty() {
         return (
@@ -284,6 +278,9 @@ pub(super) fn format_scan_toast(rep: &DeprecatedPackagesAuditReport, loc: UiLoca
             "AUR RPC unreachable; check network connectivity and retry.",
         )
         .to_string();
+    }
+    if rep.healthy_count.saturating_add(rep.flagged.len()) < rep.total_foreign {
+        return tr(loc, "部分软件包未能核验，请稍后重试。", "Some packages could not be checked. Try again later.").to_owned();
     }
     if rep.flagged.is_empty() {
         return match loc {

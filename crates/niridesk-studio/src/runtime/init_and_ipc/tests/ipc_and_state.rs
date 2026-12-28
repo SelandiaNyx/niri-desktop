@@ -3,7 +3,6 @@
 //! [`StudioRuntime::initialize_fast`] / read-only IPC socket invariants.
 
 use std::collections::HashSet;
-use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,19 +11,19 @@ use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{Mutex, oneshot};
 
 use super::super::StudioRuntime;
-use super::super::fast_init::build_studio_tokio_runtime;
-use super::{SandboxDir, assert_send_static_future, mk_output};
+use super::super::workers::build_studio_tokio_runtime;
+use super::{assert_send_static_future, mk_output};
 
 #[test]
 fn build_studio_tokio_runtime_runs_async_future() {
-    let rt = build_studio_tokio_runtime();
+    let rt = build_studio_tokio_runtime().unwrap();
     let result = rt.block_on(async { 40_u32 + 2 });
     assert_eq!(result, 42);
 }
 
 #[test]
 fn build_studio_tokio_runtime_enables_worker_name_io_and_time() {
-    let rt = build_studio_tokio_runtime();
+    let rt = build_studio_tokio_runtime().unwrap();
     let rt_clone = Arc::clone(&rt);
     drop(rt);
 
@@ -55,7 +54,7 @@ fn build_studio_tokio_runtime_enables_worker_name_io_and_time() {
 
 #[test]
 fn build_studio_tokio_runtime_handles_concurrent_oneshot_and_mutex_tasks() {
-    let rt = build_studio_tokio_runtime();
+    let rt = build_studio_tokio_runtime().unwrap();
     let total = rt.block_on(async {
         let acc = Arc::new(Mutex::new(0_u64));
         let mut rxs = Vec::with_capacity(16);
@@ -124,7 +123,7 @@ fn resolve_primary_output_handles_empty_preferred_logical_and_fallback() {
 
 #[test]
 fn initialize_fast_invariants_and_send_daemon_ipc_respects_read_only_mode() {
-    let (mut rt, init) = StudioRuntime::initialize_fast(true);
+    let (mut rt, init) = StudioRuntime::initialize_fast(true).unwrap();
     let init_clone = init.clone();
     assert!(rt.read_only_mode);
     assert!(!init_clone.daemon_online);
@@ -160,11 +159,10 @@ fn initialize_fast_invariants_and_send_daemon_ipc_respects_read_only_mode() {
     drop(fut);
 
     // Point socket_path at an isolated temp UnixListener so no host socket is touched.
-    let sandbox = SandboxDir::new("ipc-sock");
-    assert!(fs::create_dir_all(sandbox.path()).is_ok());
+    let sandbox = niridesk_sys::fs_safe::sockets::SocketWorkspace::new().unwrap();
     let sock_path = sandbox.path().join("test.sock");
     let rt_handle = Arc::clone(&rt.tokio_rt);
-    rt.socket_path = sock_path.clone();
+    std::sync::Arc::make_mut(&mut rt.services).socket_path = sock_path.clone();
 
     let (ro_connected, rw_delivered) = rt_handle.block_on(async {
         let listener = UnixListener::bind(&sock_path).expect("bind temp unix socket");
@@ -194,4 +192,22 @@ fn initialize_fast_invariants_and_send_daemon_ipc_respects_read_only_mode() {
 
     assert!(!ro_connected, "read_only_mode must never connect to IPC socket");
     assert!(rw_delivered, "writable mode must send IPC frame to temp socket");
+}
+
+#[test]
+fn replacement_window_keeps_session_write_guards_and_private_ui_state() {
+    let workers = crate::runtime::StudioWorkers::start().unwrap();
+    let (first, _) = StudioRuntime::prepare_in(true, workers.clone()).attach();
+    let guard = first.package_write_lock.clone().try_lock_owned().unwrap();
+    let theme = first.theme_state.clone();
+    drop(first);
+    let (second, _) = StudioRuntime::prepare_in(true, workers.clone()).attach();
+    assert!(!std::rc::Rc::ptr_eq(&theme, &second.theme_state));
+    assert!(Arc::ptr_eq(&workers.tokio_rt, &second.tokio_rt));
+    assert!(second.package_write_lock.try_lock().is_err());
+    drop(guard);
+    assert!(second.package_write_lock.try_lock().is_ok());
+    // An independent diagnostic runtime cannot inherit the GUI lock.
+    let _guard = second.package_write_lock.try_lock().unwrap();
+    assert!(crate::runtime::StudioWorkers::start().unwrap().package_write_lock.try_lock().is_ok());
 }

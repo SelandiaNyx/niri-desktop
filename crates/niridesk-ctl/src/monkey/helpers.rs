@@ -40,6 +40,7 @@ pub(super) async fn timed_call(
     req: DaemonRequest,
     tracker: &mut LatencyTracker,
 ) -> Result<DaemonResponse, MonkeyHarnessError> {
+    let operation = super::diagnostics::operation(&req);
     let t0 = Instant::now();
     let resp = client
         .call(req)
@@ -48,7 +49,7 @@ pub(super) async fn timed_call(
             socket: sock.to_path_buf(),
             source,
         })?;
-    tracker.record(t0.elapsed());
+    tracker.record_named(operation, t0.elapsed());
     Ok(resp)
 }
 
@@ -144,7 +145,7 @@ const INTERACTIVE_OVERLAY_NAMESPACES: [&str; 8] = [
     "niridesk-passkey",
 ];
 
-async fn fetch_tree_untimed(
+pub(super) async fn fetch_tree_untimed(
     client: &mut IpcClient,
     sock: &Path,
 ) -> Result<MonkeyProbeReport, MonkeyHarnessError> {

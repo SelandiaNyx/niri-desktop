@@ -68,3 +68,13 @@ pub(super) const SHELL_BASE_AND_RAIL_CSS: &str = match core::str::from_utf8(&CON
     Ok(s) => s,
     Err(_) => panic!("SHELL_BASE_AND_RAIL_CSS segments must remain valid UTF-8"),
 };
+
+// A fling can request GTK's double radial gradient during a map. Reuse the
+// existing interaction tint just for that transient edge. Keeping this small
+// override separate preserves the byte-level contract of the base template.
+pub(super) const SCROLL_EDGE_CSS: &str = r#"
+window.nd-layer-transparent scrolledwindow > overshoot {
+  background-image: none;
+  background-color: var(--nd-glass-hover);
+}
+"#;

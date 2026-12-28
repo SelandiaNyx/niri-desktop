@@ -6,11 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-/// Default crossfade duration in milliseconds (`300ms` cubic ease-out).
-pub const DEFAULT_CROSSFADE_MS: u64 = 300;
-
-/// Minimum non-zero crossfade duration when crossfading is enabled.
-pub const MAX_CROSSFADE_MS: u64 = 5_000;
+pub use niridesk_ipc::wallpaper::{DEFAULT_CROSSFADE_MS, MAX_CROSSFADE_MS};
 
 /// Cubic ease-out curve: `1.0 - (1.0 - t)^3`, clamped smoothly to `[0.0, 1.0]`.
 #[inline]

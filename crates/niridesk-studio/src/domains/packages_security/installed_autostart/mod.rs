@@ -14,6 +14,8 @@
 //!   with weak refs; disables mutating controls cleanly in `runtime.read_only_mode`.
 
 mod app_popover;
+mod autostart_controls;
+pub(in crate::domains::packages_security) use autostart_controls::AutostartState;
 mod autostart_and_pacman;
 mod browser_card;
 mod desktop_apps_tab;

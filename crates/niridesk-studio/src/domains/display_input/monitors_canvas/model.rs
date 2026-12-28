@@ -54,6 +54,11 @@ impl EditableMonitor {
         }
     }
 
+    /// Display-only string. Retain the full, unmodified connector ID for IPC and KDL.
+    pub(super) fn display_name(&self) -> String {
+        crate::domains::sanitize::sanitize_single_line(&self.raw.name, 32)
+    }
+
     pub(in crate::domains::display_input) fn active_mode(&self) -> Option<&NiriOutputMode> {
         self.raw.modes.get(self.selected_mode_idx)
     }
@@ -239,7 +244,7 @@ pub(in crate::domains::display_input) fn initial_monitors_and_hero_summary(
     let m = &list[0];
     let (lw, lh) = m.logical_size();
     let hz = m.active_mode().map_or(60.0, NiriOutputMode::refresh_hz);
-    let summary = format!("{} · {:.0}Hz · {:.2}x ({lw}x{lh})", m.raw.name, hz, m.scale);
+    let summary = format!("{} · {:.0}Hz · {:.2}x ({lw}x{lh})", m.display_name(), hz, m.scale);
     (list, summary)
 }
 

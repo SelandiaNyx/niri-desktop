@@ -15,7 +15,7 @@ mod server;
 mod tests;
 
 pub use client::{IpcClient, IpcEventStream};
-pub use listener::bind_unix_listener;
+pub use listener::{PrivateListener, bind_unix_listener};
 pub use server::{IpcServerHandle, spawn_ipc_server, spawn_ipc_server_with_shutdown};
 
 #[cfg(test)]

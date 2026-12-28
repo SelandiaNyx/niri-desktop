@@ -239,7 +239,7 @@ pub(super) async fn run_dbus_notification_flood(
                 address: dbus_addr.to_string(),
                 reason: format!("Notify call #{idx} failed: {e}"),
             })?;
-        latency.record(call_started.elapsed());
+        latency.record_named("D-Bus.Notify", call_started.elapsed());
         dbus_sent += 1;
 
         let assigned_id: u32 =
@@ -264,7 +264,7 @@ pub(super) async fn run_dbus_notification_flood(
                     &(close_id,),
                 )
                 .await;
-            latency.record(close_started.elapsed());
+            latency.record_named("D-Bus.CloseNotification", close_started.elapsed());
             if close_res.is_ok() {
                 dbus_closed += 1;
             }

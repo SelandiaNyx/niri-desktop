@@ -259,7 +259,7 @@ pub struct SnapperSnapshotEntry {
     pub description: String,
 }
 
-fn is_safe_snapper_config_name(name: &str) -> bool {
+pub(crate) fn is_safe_snapper_config_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && !name.starts_with('-')

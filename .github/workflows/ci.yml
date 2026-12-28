@@ -57,28 +57,9 @@ jobs:
       - name: Build release workspace & enforce linkage hygiene (zero libddcutil, zero GTK in stage)
         run: |
           cargo build --workspace --release --locked
-          for bin in niridesk-shell niridesk-studio niridesk-ctl niridesk-lock niridesk-wallpaperd niridesk-stage niridesk-greeter niridesk-capture niridesk-rgb; do
-            path="./target/release/$bin"
-            test -x "$path"
-            if readelf -d "$path" | grep -qi libddcutil; then
-              echo "FAIL: $bin links libddcutil" >&2
-              exit 1
-            fi
-            if ldd "$path" | grep -qi libddcutil; then
-              echo "FAIL: $bin dynamically resolves libddcutil" >&2
-              exit 1
-            fi
-          done
-          if ldd ./target/release/niridesk-stage | grep -Ei 'libgtk-4|libgdk-4|libadwaita|libmpv|libglycin|libgdk_pixbuf|libcairo|libpango'; then
-            echo "FAIL: niridesk-stage links forbidden UI/media library" >&2
-            exit 1
-          fi
-          for ui_free in niridesk-lock niridesk-greeter; do
-            if ldd "./target/release/$ui_free" | grep -Ei 'libgtk-4|libgdk-4|libadwaita'; then
-              echo "FAIL: $ui_free links forbidden GTK/Adwaita library" >&2
-              exit 1
-            fi
-          done
+          ./tools/lib/check-linkage-fixtures.sh ./target
+          ./tools/check-dependencies.sh
+          ./tools/check-linkage.sh ./target/release
 
       - name: Headless native component self-tests
         run: |

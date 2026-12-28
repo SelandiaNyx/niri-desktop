@@ -39,8 +39,14 @@ pub(crate) fn rasterize_svg_rgba8(
         h = (h * 3 / 4).max(8);
     }
 
-    if let Some(img) = try_rasterize_svg_in_process(svg_bytes, w, h, tint) {
-        return Some(img);
+    if svg_bytes.is_empty() || svg_bytes.contains(&0) {
+        return None;
+    }
+    // Invalid or entirely transparent documents are final rejections. Retrying
+    // them through GdkPixbuf can trigger its intrinsic-size assertion (0 × 0).
+    // The optional loader is only a substitute for an absent renderer.
+    if super::rsvg_ffi::renderer_available() {
+        return try_rasterize_svg_in_process(svg_bytes, w, h, tint);
     }
 
     let gbytes = glib::Bytes::from(svg_bytes);

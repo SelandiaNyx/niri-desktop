@@ -2,7 +2,7 @@
 # Bare lines below are required official Arch repository packages (0 required AUR packages, 0 Python/GTK3).
 #
 # Superseded legacy packages (no longer required; inspect safely with `./control.sh print-sudo-cleanup`):
-#   sudo pacman -Rn -- eww gtk-layer-shell anyrun swaync swaybg swayidle swaylock cliphist wlsunset
+#   sudo pacman -R -- eww gtk-layer-shell anyrun swaync swaybg swayidle swaylock cliphist wlsunset
 # (If no third-party apps on your machine depend on python-gobject / python-cairo / gtk3,
 #  `./control.sh print-sudo-cleanup` will also list them automatically. Never use `pacman -Rns`.)
 
@@ -26,13 +26,11 @@ libpulse
 polkit
 mpv
 
-# Wayland Utilities, Offline OCR, Networking & XDG Portals
+# Wayland Utilities, Networking & XDG Portals
 # Note: screenshot/region capture & annotation are provided natively by `niridesk-capture` (zwlr_screencopy_manager_v1).
 curl
 wl-clipboard
 libnotify
-tesseract
-tesseract-data-eng
 xdg-desktop-portal-gnome
 xdg-desktop-portal-wlr
 xdg-desktop-portal-gtk
@@ -84,6 +82,8 @@ ttf-jetbrains-mono-nerd
 # optional repo lm_sensors | hardware temperature & fan sensors
 # optional repo nvtop | unified GPU monitor (Intel Arc / AMD / NVIDIA)
 # optional repo btop | terminal resource monitor
+# optional repo tesseract | offline OCR for captured images
+# optional repo tesseract-data-eng | English offline OCR language pack
 # optional repo tesseract-data-chi_sim | Simplified Chinese offline OCR language pack
 # optional repo pacman-contrib | read-only `checkupdates` repository update checker
 # optional repo gamemode | automatic CPU/GPU game performance daemon (`gamemoded`)
@@ -124,6 +124,8 @@ ttf-jetbrains-mono-nerd
 # bootstrap standard lazygit | terminal Git UI companion
 # bootstrap standard git | Git version control
 # bootstrap standard base-devel | native Arch compiler toolchain & pkgconf
+# bootstrap standard tesseract | offline OCR for captured images
+# bootstrap standard tesseract-data-eng | English offline OCR language pack
 # bootstrap standard tesseract-data-chi_sim | Simplified Chinese offline OCR language pack
 # bootstrap standard pacman-contrib | read-only `checkupdates` repository update checker
 # bootstrap standard lm_sensors | motherboard CPU/fan thermal telemetry

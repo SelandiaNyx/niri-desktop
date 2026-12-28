@@ -1,15 +1,13 @@
-//! Interactive terminal onboarding tiles for installing `paru-bin` or `yay-bin`.
+//! Source review tiles for installing `paru-bin` or `yay-bin`.
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::AurHelperChoice;
 
-use super::helpers::{build_aur_helper_argv, format_aur_helper_tile_copy};
-use crate::domains::packages_security::shared::{
-    AppControlShared, DomainSyncHooks, confirm_suggested_action,
-    spawn_terminal_command_with_refresh,
-};
+use super::super::package_actions::wire_helper_review;
+use super::helpers::format_aur_helper_tile_copy;
+use crate::domains::packages_security::shared::{AppControlShared, DomainSyncHooks};
 use crate::domains::{DomainCoordinator, set_pointer};
 use crate::runtime::StudioRuntime;
 
@@ -19,7 +17,6 @@ pub(super) fn build_helper_install_tile(
     coord: &DomainCoordinator,
     shared: &AppControlShared,
     hooks: &DomainSyncHooks,
-    status_lbl: &gtk4::Label,
     loc: UiLocale,
 ) -> gtk4::Box {
     let tile = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
@@ -68,67 +65,7 @@ pub(super) fn build_helper_install_tile(
         btn.set_sensitive(false);
         btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
     } else {
-        let rt_c = runtime.clone();
-        let coord_c = coord.clone();
-        let shared_c = shared.clone();
-        let hooks_c = hooks.clone();
-        let st_c = status_lbl.clone();
-
-        btn.connect_clicked(move |b| {
-            if rt_c.read_only_mode {
-                return;
-            }
-            let helper_bin = choice.binary_name();
-            let heading = match loc {
-                UiLocale::ZhCn => format!("在终端安装 AUR 助手 {helper_bin}？"),
-                UiLocale::EnUs => format!("Install {} in terminal?", choice.package_name()),
-            };
-            let body = match loc {
-                UiLocale::ZhCn => format!(
-                    "将打开外部终端先执行完整系统同步并补齐基础构建工具，再从官方 AUR 仓库克隆并构建安装 {helper_bin}（绝不跳过系统同步）。是否继续？"
-                ),
-                UiLocale::EnUs => format!(
-                    "Opens an interactive terminal running sudo pacman -Syu --needed base-devel git, then clones and builds {} via makepkg -si.",
-                    choice.package_name()
-                ),
-            };
-
-            let rt_run = rt_c.clone();
-            let coord_run = coord_c.clone();
-            let shared_run = shared_c.clone();
-            let hooks_run = hooks_c.clone();
-            let st_run = st_c.clone();
-
-            confirm_suggested_action(
-                Some(b),
-                &heading,
-                &body,
-                tr(loc, "打开终端安装", "Open Terminal"),
-                move || {
-                    let argv = build_aur_helper_argv(choice);
-                    spawn_terminal_command_with_refresh(
-                        Ok(argv),
-                        tr(
-                            loc,
-                            "已启动外部终端安装 AUR 助手，完成后将自动刷新就绪状态。",
-                            "Launched terminal installer; helper readiness will refresh automatically on exit.",
-                        ),
-                        tr(loc, "启动终端安装失败", "Failed launching installer terminal"),
-                        tr(
-                            loc,
-                            "未检测到可用终端模拟器。",
-                            "No supported terminal emulator detected.",
-                        ),
-                        Some(&st_run),
-                        &rt_run,
-                        &coord_run,
-                        &shared_run,
-                        &hooks_run,
-                        loc,
-                    );
-                },
-            );
-        });
+        wire_helper_review(&btn, choice, runtime, coord, shared, hooks, loc);
     }
 
     tile.append(&btn);

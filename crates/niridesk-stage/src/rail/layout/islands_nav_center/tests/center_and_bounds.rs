@@ -1,6 +1,6 @@
 //! Unit tests for the `center` island, narrow-monitor clamping, and pill/hitbox disjointness.
 
-use niridesk_ipc::stage::{StageRailCapsule, StageRailState};
+use niridesk_protocol::stage::{StageRailCapsule, StageRailState};
 
 use super::super::super::build_rail_scene_layout;
 use super::super::super::types::{

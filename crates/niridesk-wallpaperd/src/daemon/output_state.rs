@@ -173,7 +173,7 @@ pub(super) fn apply_layer_to_output(out: &mut WaylandOutputState, layer: Wallpap
     }
     out.layer = layer;
     if Proxy::version(&out.layer_surface) >= 2 {
-        out.layer_surface.set_layer(layer.to_wlr_layer());
+        out.layer_surface.set_layer(crate::fit::to_wlr_layer(layer));
         out.wl_surface.commit();
     }
 }

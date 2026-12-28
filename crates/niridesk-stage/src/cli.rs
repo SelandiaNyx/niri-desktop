@@ -16,7 +16,7 @@
 use std::path::PathBuf;
 
 use niridesk_design::{StageUiResidencePolicy, UiGtkRendererPreference};
-use niridesk_ipc::stage::StageRole;
+use niridesk_protocol::stage::StageRole;
 
 /// Screen edge where the Stage optical rail anchors via `zwlr_layer_surface_v1`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]

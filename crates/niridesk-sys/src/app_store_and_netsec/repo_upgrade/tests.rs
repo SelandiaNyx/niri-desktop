@@ -254,18 +254,18 @@ fn protected_core_guard_dedup_and_polkit_arg_builders() {
     assert_eq!(
         build_polkit_install_packages_args(&dedup_in).expect("install args"),
         vec![
-            "pacman", "-Syu", "--needed", "--noconfirm", "--", "fd", "ripgrep", "bat"
+            "pacman", "-S", "--needed", "--noconfirm", "--", "fd", "ripgrep", "bat"
         ]
     );
     assert_eq!(
         build_polkit_uninstall_packages_args(&dedup_in).expect("remove args"),
-        vec!["pacman", "-Rn", "--noconfirm", "--", "fd", "ripgrep", "bat"]
+        vec!["pacman", "-R", "--noconfirm", "--", "fd", "ripgrep", "bat"]
     );
 
     let many_dups = vec!["ripgrep".to_string(); MAX_PACKAGES_PER_OP + 50];
     assert_eq!(
         build_polkit_install_packages_args(&many_dups).expect("dups collapse"),
-        vec!["pacman", "-Syu", "--needed", "--noconfirm", "--", "ripgrep"]
+        vec!["pacman", "-S", "--needed", "--noconfirm", "--", "ripgrep"]
     );
 
     let exact_batch: Vec<String> = (0..MAX_PACKAGES_PER_OP).map(|i| format!("pkg-{i}")).collect();

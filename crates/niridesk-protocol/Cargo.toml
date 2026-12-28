@@ -1,0 +1,18 @@
+# Shared serialization contracts only. Keep async, graphics and OS policy in consumers.
+[package]
+name = "niridesk-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Runtime-independent NiriDesk shell, stage and wallpaper message formats"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

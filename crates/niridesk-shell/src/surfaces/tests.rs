@@ -119,6 +119,10 @@ fn compute_rail_exclusive_zone_clamps_negatives_and_saturates() {
 #[test]
 fn retire_and_destroy_transient_window_is_safe_offscreen() {
     crate::run_on_gtk_test_thread(|| {
+        // Even an unrealized GtkWindow needs a default GdkDisplay.
+        if !crate::init_gtk_test_display() {
+            return;
+        }
         let win = gtk4::Window::new();
         win.set_decorated(false);
         retire_and_destroy_transient_window(win.clone());
@@ -130,25 +134,50 @@ fn retire_and_destroy_transient_window_is_safe_offscreen() {
 #[test]
 fn disarm_window_tooltip_query_clears_targeting_safely_offscreen() {
     crate::run_on_gtk_test_thread(|| {
+        // Even an unrealized GtkWindow needs a default GdkDisplay.
+        if !crate::init_gtk_test_display() {
+            return;
+        }
         let win = gtk4::Window::new();
         win.set_decorated(false);
         assert!(win.can_target());
         disarm_window_tooltip_query(&win);
         assert!(!win.can_target());
 
-        if crate::init_gtk_test_display() {
-            win.set_can_target(true);
-            WidgetExt::realize(&win);
-            disarm_window_tooltip_query(&win);
-            assert!(!win.can_target());
-            WidgetExt::unrealize(&win);
+        win.set_can_target(true);
+        WidgetExt::realize(&win);
+        disarm_window_tooltip_query(&win);
+        assert!(!win.can_target());
+        WidgetExt::unrealize(&win);
+    });
+}
+
+#[test]
+fn retrying_layer_focus_preserves_an_in_progress_query_and_caret() {
+    crate::run_on_gtk_test_thread(|| {
+        if !crate::init_gtk_test_display() {
+            return;
         }
+        let win = gtk4::Window::new();
+        let entry = gtk4::Entry::new();
+        win.set_child(Some(&entry));
+        entry.set_text("> output");
+        entry.set_position(4);
+        let pending = Rc::new(Cell::new(false));
+        trigger_reliable_focus_grab(&entry, &pending);
+        trigger_reliable_focus_grab(&entry, &pending);
+        assert_eq!(entry.selection_bounds(), None);
+        assert_eq!(entry.position(), 4);
+        win.destroy();
     });
 }
 
 #[test]
 fn focus_grab_and_revealer_callbacks_use_weak_refs_without_pinning_widgets() {
     crate::run_on_gtk_test_thread(|| {
+        if !crate::init_gtk_test_display() {
+            return;
+        }
         let entry_weak = {
             let entry = gtk4::Entry::new();
             let weak = entry.downgrade();

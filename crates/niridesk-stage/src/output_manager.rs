@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use niridesk_ipc::stage::{StageOutputInfo, StageRailOutputPolicy};
+use niridesk_protocol::stage::{StageOutputInfo, StageRailOutputPolicy};
 
 use crate::sanitize::is_bidi_or_invisible_format;
 

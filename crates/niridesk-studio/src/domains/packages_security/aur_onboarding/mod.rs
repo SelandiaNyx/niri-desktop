@@ -3,7 +3,7 @@
 //! - **Owns**:
 //!   - Thin facade exporting `build_aur_onboarding_card`:
 //!     - `helpers`: pure copy formatters, `TargetHelper`, HTTPS URL validation, toolchain chips.
-//!     - `install_tiles`: interactive terminal onboarding tiles for `paru-bin` / `yay-bin`.
+//!     - `install_tiles`: source review tiles for `paru-bin` / `yay-bin`.
 //!     - `prefs_section`: target selector, behavior switches, custom HTTPS `AurUrl`, save action.
 //!     - `card`: top-level card layout, async probe trigger, and `refresh_aur_onboarding_ui` hook.
 //!     - `tests`: single-language copy purity and HTTPS URL validation unit tests.
@@ -12,7 +12,7 @@
 //! - **Safety & fault isolation**: All probes (`probe_aur_environment`) and config writes run off
 //!   the GTK main thread via `coord.spawn_scoped` + `tokio::task::spawn_blocking`; custom AUR URLs
 //!   strictly require `https://` via `validate_aur_url`; mutating controls respect `read_only_mode`;
-//!   helper installs always confirm first and invoke `pacman -Syu --needed` (never `-Sy <pkg>`).
+//!   helper sources are downloaded on request and reviewed before any build.
 
 mod card;
 mod helpers;

@@ -197,16 +197,7 @@ pub(super) fn build_rules_refresh_fn(
 
             if snap.backend == FirewallBackendKind::None {
                 append_missing_backend_section(
-                    &rules_w,
-                    &w.refresh_btn,
-                    &rt_c,
-                    &coord_c,
-                    &shared_c,
-                    &hooks_c,
-                    &busy_slot,
-                    &gen_slot,
-                    &ref_all,
-                    loc,
+                    &rules_w, &rt_c, &coord_c, &shared_c, &hooks_c, loc,
                 );
                 return;
             }

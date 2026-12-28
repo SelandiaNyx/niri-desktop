@@ -276,8 +276,8 @@ fn scan_autostart_merge_override_sorting_locale_and_symlink_safety()
         vec![
             "alpha.desktop",
             "spaced-type.desktop",
-            "no-type.desktop",
             "override.desktop",
+            "no-type.desktop",
         ]
     );
 
@@ -285,7 +285,7 @@ fn scan_autostart_merge_override_sorting_locale_and_symlink_safety()
         .iter()
         .find(|e| e.desktop_id == "override.desktop")
         .ok_or("missing override.desktop")?;
-    assert_eq!(ov.name, "系统名");
+    assert_eq!(ov.name, "CustomName");
     assert_eq!(ov.exec, "/usr/bin/custom --x");
     assert_eq!(ov.icon, None);
     assert!(ov.is_system_provided);
@@ -320,16 +320,16 @@ fn scan_autostart_merge_override_sorting_locale_and_symlink_safety()
     assert!(ov_after.contains("Hidden=false"));
     assert!(ov_after.contains("X-GNOME-Autostart-enabled=true"));
 
-    // System entry disabled by default -> creates user override with explicit 0o644 mode.
+    // System entry disabled by default -> creates user override with private 0o600 mode.
     fs::write(
         sys_dir.join("off.desktop"),
         "[Desktop Entry]\nType=Application\nName=Off\nExec=/usr/bin/off\nHidden=true\n",
     )?;
     assert!(set_app_autostart_in("off.desktop", true, None, &sys_dir, &user_dir)?);
     let off_mode = fs::metadata(user_dir.join("off.desktop"))?.permissions().mode() & 0o777;
-    assert_eq!(off_mode, 0o644);
+    assert_eq!(off_mode, 0o600);
 
-    // Symlink target protection when masking system entry vs deleting user-only symlink.
+    // Neither override nor standalone symlinks may be replaced or unlinked.
     let victim = tmp.root.join("victim.desktop");
     fs::write(&victim, "untouched")?;
     let sys_link = user_dir.join("alpha.desktop");
@@ -339,17 +339,17 @@ fn scan_autostart_merge_override_sorting_locale_and_symlink_safety()
 
     let user_link = user_dir.join("user-only-link.desktop");
     symlink(&victim, &user_link)?;
-    assert!(!set_app_autostart_in(
+    assert!(set_app_autostart_in(
         "user-only-link.desktop",
         false,
         None,
         &sys_dir,
         &user_dir
-    )?);
-    assert!(fs::symlink_metadata(&user_link).is_err());
+    ).is_err());
+    assert!(user_link.is_symlink());
     assert_eq!(fs::read_to_string(&victim)?, "untouched");
 
-    // User-only entry with empty/Bidi Exec requires DesktopAppEntry to regenerate.
+    // Never synthesize a command over a malformed hand-written file.
     fs::write(
         user_dir.join("broken.desktop"),
         "[Desktop Entry]\nType=Application\nName=Broken\nExec=\u{202E}\x07\n",
@@ -358,14 +358,15 @@ fn scan_autostart_merge_override_sorting_locale_and_symlink_safety()
         set_app_autostart_in("broken.desktop", true, None, &sys_dir, &user_dir),
         Err(SystemOpsError::Validation(_))
     ));
-    let app = sample_app("Repaired", "/usr/bin/repaired");
+    let mut app = sample_app("Repaired", "/usr/bin/repaired");
+    app.desktop_id = "broken.desktop".into();
     assert!(set_app_autostart_in(
         "broken.desktop",
         true,
         Some(&app),
         &sys_dir,
         &user_dir
-    )?);
-    assert!(fs::read_to_string(user_dir.join("broken.desktop"))?.contains("Exec=/usr/bin/repaired"));
+    ).is_err());
+    assert!(fs::read_to_string(user_dir.join("broken.desktop"))?.contains("Name=Broken"));
     Ok(())
 }

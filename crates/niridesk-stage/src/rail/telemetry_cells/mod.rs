@@ -33,7 +33,7 @@ mod palette;
 #[cfg(test)]
 mod tests;
 
-use niridesk_ipc::stage::StageRailState;
+use niridesk_protocol::stage::StageRailState;
 
 use super::layout::{RailFillRect, RailHitBox, RailHitTarget, RailIconDraw, RailMeterBar, RailTextDraw};
 

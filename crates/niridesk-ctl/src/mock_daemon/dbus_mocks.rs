@@ -243,15 +243,7 @@ pub struct MockShellHarness {
 
 impl MockShellHarness {
     pub async fn spawn(with_private_dbus: bool, faults: FaultInjection) -> Self {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "niridesk-ctl-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock after epoch")
-                .as_nanos()
-        ));
-        fs::create_dir_all(&temp_dir).expect("create test temp_dir");
+        let temp_dir = niridesk_fs::sockets::SocketWorkspace::new().unwrap().into_path();
         let socket_path = temp_dir.join("niridesk-shell.sock");
         let listener = bind_unix_listener(&socket_path)
             .await

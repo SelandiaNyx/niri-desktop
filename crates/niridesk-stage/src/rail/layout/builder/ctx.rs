@@ -2,7 +2,7 @@
 //! used by `islands_nav_center` and `islands_telem_end`.
 
 use niridesk_design::ResolvedTheme;
-use niridesk_ipc::stage::StageRailState;
+use niridesk_protocol::stage::StageRailState;
 
 use crate::layout::IntRect;
 use crate::rail::layout::types::{

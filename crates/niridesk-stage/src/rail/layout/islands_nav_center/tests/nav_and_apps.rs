@@ -1,6 +1,6 @@
 //! Unit tests for rail text sanitization, capsule measurement, and `nav`/`apps` islands.
 
-use niridesk_ipc::stage::StageRailState;
+use niridesk_protocol::stage::StageRailState;
 
 use super::super::super::build_rail_scene_layout;
 use super::super::super::types::{RailHitTarget, RailSceneLayout, rail_edge_margin_px};

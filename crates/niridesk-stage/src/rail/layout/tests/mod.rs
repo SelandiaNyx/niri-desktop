@@ -4,7 +4,7 @@
 //! - `geometry_and_edges`: 4-edge layout, exclusive zone, telemetry gauges, and severity colors.
 //! - `capsules_and_hit_test`: cast pill, configurable modules/capsules, sanitization, and clamping.
 
-use niridesk_ipc::stage::{
+use niridesk_protocol::stage::{
     StageRailApp, StageRailState, StageRailTrayItem, StageRailUiIcon, StageRailWorkspace,
 };
 

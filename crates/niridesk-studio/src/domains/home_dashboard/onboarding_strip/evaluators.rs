@@ -99,7 +99,7 @@ pub fn evaluate_aur_helper_check(
             title,
             detail: tr(loc, "未安装 paru / yay（可选）", "Optional · no paru or yay").to_string(),
             detail_is_user_content: false,
-            action_label: tr(loc, "一键安装", "Set Up"),
+            action_label: tr(loc, "查看选项", "View Options"),
             target,
         }
     }
@@ -265,14 +265,14 @@ pub fn evaluate_deprecated_packages_check(
         let detail = if report.total_foreign > 0 {
             match loc {
                 UiLocale::ZhCn => {
-                    format!("离线未核验（本地 {} 个外部包）", report.total_foreign)
+                    format!("本机有 {} 个外部包，可选择在线核验", report.total_foreign)
                 }
                 UiLocale::EnUs => {
-                    format!("Offline ({} local foreign package(s))", report.total_foreign)
+                    format!("{} local foreign packages, online review optional", report.total_foreign)
                 }
             }
         } else {
-            tr(loc, "离线未核验", "Offline").to_string()
+            tr(loc, "未核验", "Unchecked").to_string()
         };
         return OnboardingCheckItem {
             id: OnboardingCheckId::DeprecatedPackages,
@@ -280,7 +280,7 @@ pub fn evaluate_deprecated_packages_check(
             title,
             detail,
             detail_is_user_content: false,
-            action_label: tr(loc, "迁移处理", "Migrate"),
+            action_label: tr(loc, "选择核验", "Review"),
             target,
         };
     }
@@ -322,7 +322,7 @@ pub fn evaluate_deprecated_packages_check(
     }
 }
 
-/// Placeholder item shown for Check #5 while AUR RPC is still resolving in the background.
+/// Placeholder item shown for Check #5 while reading the local package database.
 pub fn checking_deprecated_packages_item(loc: UiLocale) -> OnboardingCheckItem {
     OnboardingCheckItem {
         id: OnboardingCheckId::DeprecatedPackages,
@@ -408,8 +408,8 @@ pub fn summarize_onboarding(items: &[OnboardingCheckItem], loc: UiLocale) -> Onb
             },
             summary_text: tr(
                 loc,
-                "本地核心项已就绪，离线跳过外部软件包核验",
-                "Local checks ready; foreign package check skipped offline",
+                "本地核心项已就绪，外部软件包可按需在线核验",
+                "Local checks ready. Review foreign packages online if needed.",
             )
             .to_string(),
         };
@@ -459,7 +459,7 @@ pub(super) fn status_badge_copy(status: OnboardingCheckStatus, loc: UiLocale) ->
         OnboardingCheckStatus::Checking => (BadgeKind::Neutral, tr(loc, "检查中", "Checking")),
         OnboardingCheckStatus::Ready => (BadgeKind::Ok, tr(loc, "已就绪", "Ready")),
         OnboardingCheckStatus::NeedsSetup => (BadgeKind::Warn, tr(loc, "待配置", "Needs Setup")),
-        OnboardingCheckStatus::Offline => (BadgeKind::Neutral, tr(loc, "离线未核验", "Offline")),
+        OnboardingCheckStatus::Offline => (BadgeKind::Neutral, tr(loc, "未核验", "Unchecked")),
     }
 }
 

@@ -430,7 +430,7 @@ pub(super) fn render_helper_prefs_section(
     box_c.append(&action_bar);
 
     // Collapsible option to install the secondary helper when only one is installed.
-    if status.paru_installed != status.yay_installed {
+    if status.git_installed && status.base_devel_installed && status.paru_installed != status.yay_installed {
         let (other_choice, disc_title) = if status.paru_installed {
             (
                 AurHelperChoice::YayBin,
@@ -453,7 +453,6 @@ pub(super) fn render_helper_prefs_section(
             coord_c,
             shared_c,
             hooks_c,
-            st_lbl,
             loc,
         );
         append_tile_to_grid(&alt_grid, &alt_tile, 260);

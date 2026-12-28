@@ -205,7 +205,7 @@
                 tr(loc, "检查中", "Checking").into(),
                 tr(loc, "已就绪", "Ready").into(),
                 tr(loc, "待配置", "Needs Setup").into(),
-                tr(loc, "离线未核验", "Offline").into(),
+                tr(loc, "未核验", "Unchecked").into(),
                 tr(loc, "正在检测新手就绪项…", "Checking readiness…").into(),
             ];
 
@@ -270,7 +270,7 @@
         let toast_overlay = libadwaita::ToastOverlay::new();
         let overlay_host = gtk4::Overlay::new();
         let coord = DomainCoordinator::new(toast_overlay, overlay_host, StudioTab::Home);
-        let (runtime, _initial) = StudioRuntime::initialize_fast(true);
+        let (runtime, _initial) = StudioRuntime::initialize_fast(true).unwrap();
 
         let card = build_onboarding_strip_card(&runtime, &coord, UiLocale::ZhCn);
         assert!(card.has_css_class("nd-onboarding-strip"));
@@ -524,7 +524,7 @@
             // Offline with 0 foreign packages uses short Offline copy.
             let off_zero = evaluate_deprecated_packages_check(&sample_deprecated(false, 0, 0), loc);
             assert_eq!(off_zero.status, OnboardingCheckStatus::Offline);
-            assert_eq!(off_zero.detail, tr(loc, "离线未核验", "Offline"));
+            assert_eq!(off_zero.detail, tr(loc, "未核验", "Unchecked"));
             validate_single_language_copy(loc, &off_zero.detail).unwrap();
 
             // Offline with usize::MAX foreign packages formats without overflow.

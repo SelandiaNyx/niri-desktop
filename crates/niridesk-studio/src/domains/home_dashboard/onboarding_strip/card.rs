@@ -1,24 +1,15 @@
-//! `"home-onboarding"` GTK4 card builder, `GtkRevealer` auto-collapse logic, and bounded
-//! off-thread readiness probes (zero main-thread I/O or blocking AUR RPC).
+//! `"home-onboarding"` GTK4 card builder, `GtkRevealer` auto-collapse logic, and local
+//! readiness probes. Home never shares package names or performs an online AUR audit.
 
 use std::cell::{Cell, RefCell};
-use std::ffi::OsStr;
-use std::fs;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::polkit::{
-    DEFAULT_MAX_OUTPUT_BYTES, SANITIZED_PKEXEC_PATH, run_command_output_bounded_async,
-};
 use niridesk_sys::{
-    BootstrapProfileTier, DeprecatedPackagesAuditReport, audit_foreign_packages_and_replacements,
-    load_bootstrap_profile, parse_pacman_qm_output, probe_aur_environment, probe_fcitx5_full_state,
+    BootstrapProfileTier, DeprecatedPackagesAuditReport, load_bootstrap_profile,
+    probe_aur_environment, probe_fcitx5_full_state, probe_foreign_inventory,
     probe_pacman_mirrorlist, probe_terminal_studio_state, state_root_dir,
 };
 
@@ -34,95 +25,17 @@ use crate::domains::{
 };
 use crate::runtime::StudioRuntime;
 
-const FOREIGN_AUDIT_TIMEOUT: Duration = Duration::from_secs(5);
-const LOCAL_QM_TIMEOUT: Duration = Duration::from_secs(2);
-
-fn resolve_strict_bin_in_path(bin: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
-    if bin.is_empty()
-        || bin == "."
-        || bin == ".."
-        || bin.starts_with('-')
-        || bin.contains(['/', '\0'])
-    {
-        return None;
-    }
-    let path_var = path_var?;
-    std::env::split_paths(path_var).find_map(|dir| {
-        if dir.as_os_str().is_empty()
-            || !dir.is_absolute()
-            || dir.as_os_str().as_bytes().contains(&0)
-            || dir
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
-        {
-            return None;
-        }
-        let candidate = dir.join(bin);
-        fs::metadata(&candidate)
-            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-            .then_some(candidate)
-    })
-}
-
-async fn probe_local_foreign_packages_offline_safe() -> DeprecatedPackagesAuditReport {
-    let Some(pacman_bin) =
-        resolve_strict_bin_in_path("pacman", std::env::var_os("PATH").as_deref())
-    else {
-        return DeprecatedPackagesAuditReport {
-            total_foreign: 0,
-            flagged: Vec::new(),
-            healthy_count: 0,
-            aur_reachable: false,
-            warning: Some("pacman executable not found in absolute PATH".to_string()),
-        };
-    };
-    let mut cmd = tokio::process::Command::new(pacman_bin);
-    cmd.arg("-Qm")
-        .env_clear()
-        .env("PATH", SANITIZED_PKEXEC_PATH)
-        .env("LC_ALL", "C")
-        .env("NO_COLOR", "1");
-    let qm_res = run_command_output_bounded_async(
-        cmd,
-        LOCAL_QM_TIMEOUT,
-        DEFAULT_MAX_OUTPUT_BYTES,
-        "pacman -Qm",
-    )
-    .await;
-
-    let total_foreign = match qm_res {
-        Ok(out) if out.status.success() => {
-            parse_pacman_qm_output(&String::from_utf8_lossy(&out.stdout)).len()
-        }
-        _ => 0,
-    };
-
+/// A local count can prove that no foreign packages are installed, but cannot
+/// establish the health of installed packages. Online review lives in the migration card.
+async fn local_foreign_packages() -> DeprecatedPackagesAuditReport {
+    let inventory = probe_foreign_inventory().await;
+    let count = inventory.as_ref().ok().map(|list| list.packages().len());
     DeprecatedPackagesAuditReport {
-        total_foreign,
+        total_foreign: count.unwrap_or(0),
         flagged: Vec::new(),
         healthy_count: 0,
-        aur_reachable: total_foreign == 0,
-        warning: (total_foreign > 0).then(|| "skipped network audit in read-only mode".to_string()),
-    }
-}
-
-/// Bounded async check #5 wrapper that never blocks Home UI if AUR RPC is slow or unreachable.
-async fn probe_deprecated_packages_bounded(read_only: bool) -> DeprecatedPackagesAuditReport {
-    if read_only {
-        return probe_local_foreign_packages_offline_safe().await;
-    }
-    if let Ok(report) =
-        tokio::time::timeout(FOREIGN_AUDIT_TIMEOUT, audit_foreign_packages_and_replacements()).await
-    {
-        return report;
-    }
-    let fallback = probe_local_foreign_packages_offline_safe().await;
-    DeprecatedPackagesAuditReport {
-        total_foreign: fallback.total_foreign,
-        flagged: Vec::new(),
-        healthy_count: 0,
-        aur_reachable: false,
-        warning: Some("AUR RPC check timed out".to_string()),
+        aur_reachable: count == Some(0),
+        warning: None,
     }
 }
 
@@ -152,7 +65,15 @@ fn sync_toggle_button_label(btn: &gtk4::Button, revealed: bool, loc: UiLocale) {
 }
 
 pub(super) fn render_onboarding_strip(ctx: &OnboardingStripCtx, auto_adjust_collapse: bool) {
-    let (Some(card), Some(h_icon), Some(h_badge), Some(sum_lbl), Some(t_btn), Some(rev), Some(list)) = (
+    let (
+        Some(card),
+        Some(h_icon),
+        Some(h_badge),
+        Some(sum_lbl),
+        Some(t_btn),
+        Some(rev),
+        Some(list),
+    ) = (
         ctx.card.upgrade(),
         ctx.header_icon.upgrade(),
         ctx.header_badge.upgrade(),
@@ -160,14 +81,19 @@ pub(super) fn render_onboarding_strip(ctx: &OnboardingStripCtx, auto_adjust_coll
         ctx.toggle_btn.upgrade(),
         ctx.revealer.upgrade(),
         ctx.list_box.upgrade(),
-    ) else {
+    )
+    else {
         return;
     };
     // Clone items and drop the RefCell borrow before any GTK mutation or signal wiring.
     let items = ctx.items_state.borrow().clone();
     let summary = summarize_onboarding(&items, ctx.loc);
     let summary_text = match ctx.bootstrap_tier.get() {
-        Some(tier) => format!("{}{}", summary.summary_text, format_bootstrap_tier_suffix(tier, ctx.loc)),
+        Some(tier) => format!(
+            "{}{}",
+            summary.summary_text,
+            format_bootstrap_tier_suffix(tier, ctx.loc)
+        ),
         None => summary.summary_text,
     };
 
@@ -229,7 +155,8 @@ pub(super) fn render_onboarding_strip(ctx: &OnboardingStripCtx, auto_adjust_coll
     }
 
     if auto_adjust_collapse && !ctx.user_toggled.get() {
-        let should_expand = !summary.all_ready && (summary.needs_setup_count > 0 || summary.checking_count == 0);
+        let should_expand =
+            !summary.all_ready && (summary.needs_setup_count > 0 || summary.checking_count == 0);
         rev.set_reveal_child(should_expand);
     }
 
@@ -266,15 +193,15 @@ pub(in crate::domains::home_dashboard) fn build_onboarding_strip_card(
     header_icon.set_valign(gtk4::Align::Center);
 
     let header_badge = gtk4::Label::new(None);
-    set_badge_state(&header_badge, BadgeKind::Neutral, tr(loc, "检查中", "Checking"));
+    set_badge_state(
+        &header_badge,
+        BadgeKind::Neutral,
+        tr(loc, "检查中", "Checking"),
+    );
     header_badge.add_css_class("nd-tabular");
     header_badge.set_valign(gtk4::Align::Center);
 
-    let summary_lbl = gtk4::Label::new(Some(tr(
-        loc,
-        "正在检测新手就绪项…",
-        "Checking readiness…",
-    )));
+    let summary_lbl = gtk4::Label::new(Some(tr(loc, "正在检测新手就绪项…", "Checking readiness…")));
     summary_lbl.add_css_class("nd-caption");
     summary_lbl.set_halign(gtk4::Align::Fill);
     summary_lbl.set_xalign(0.0);
@@ -383,7 +310,6 @@ pub(in crate::domains::home_dashboard) fn build_onboarding_strip_card(
         let dep_r1 = Rc::clone(&deprecated_item_state);
         let local_r2 = Rc::clone(&local_items_state);
         let dep_r2 = Rc::clone(&deprecated_item_state);
-        let read_only = runtime.read_only_mode;
         let merge_and_render = Rc::new(
             move |ctx_target: &OnboardingStripCtx,
                   local_slot: &RefCell<Option<Vec<OnboardingCheckItem>>>,
@@ -434,10 +360,10 @@ pub(in crate::domains::home_dashboard) fn build_onboarding_strip_card(
                 },
             );
 
-            // Check #5 runs in its own bounded task so AUR RPC latency never delays #1-#4.
+            // Check #5 runs in its own bounded task so a slow local database never delays #1-#4.
             coord_c.spawn_scoped(
                 &rt_c,
-                async move { probe_deprecated_packages_bounded(read_only).await },
+                async move { local_foreign_packages().await },
                 move |report| {
                     *dep_r2.borrow_mut() =
                         Some(evaluate_deprecated_packages_check(&report, ctx_pkg.loc));

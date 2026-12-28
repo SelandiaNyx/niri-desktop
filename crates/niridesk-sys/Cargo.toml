@@ -12,10 +12,11 @@ build = "build.rs"
 workspace = true
 
 [dependencies]
+niridesk-fs = { workspace = true }
 libc = { workspace = true }
+rustix = { workspace = true, features = ["event"] }
 rusqlite = { workspace = true }
 niridesk-ipc = { workspace = true }
-niridesk-wallpaperd = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 argon2 = { workspace = true }
@@ -31,3 +32,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 zbus = { workspace = true }
 zeroize = { workspace = true }
+
+# Only end-to-end tests start a headless daemon. Runtime clients use the IPC contract.
+[dev-dependencies]
+niridesk-wallpaperd = { workspace = true }

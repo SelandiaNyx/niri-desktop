@@ -5,7 +5,7 @@ use std::ffi::{CStr, CString, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+pub use niridesk_ipc::wallpaper::MediaKind;
 use thiserror::Error;
 
 use crate::ffi::pixbuf;
@@ -22,13 +22,6 @@ pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "webm", "mkv", "mov", "m4v", "avi
 const MAX_DECODED_PIXELS: usize = 64 * 1024 * 1024;
 /// Maximum compressed wallpaper image file size accepted before invoking `gdk-pixbuf` (64 MiB).
 const MAX_COMPRESSED_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MediaKind {
-    Video,
-    Image,
-}
 
 #[derive(Debug, Error)]
 pub enum ImageDecodeError {

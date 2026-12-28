@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 
-use niridesk_ipc::stage::{MAX_STAGE_IPC_LINE_BYTES, StageRequest, StageResponse};
+use niridesk_protocol::stage::{MAX_STAGE_IPC_LINE_BYTES, StageRequest, StageResponse};
 
 /// Hard cap on queued outbound bytes per client before disconnecting a stalled reader.
 pub(super) const MAX_WRITE_BUF_BYTES: usize = 256 * 1024;

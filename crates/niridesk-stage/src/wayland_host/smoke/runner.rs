@@ -9,7 +9,7 @@
 use std::time::{Duration, Instant};
 
 use niridesk_design::{ColorMode, EyeCareMode, ResolvedTheme, default_preset};
-use niridesk_ipc::stage::StageRole;
+use niridesk_protocol::stage::StageRole;
 use wayland_client::Proxy;
 
 use crate::cli::SmokeNestedOptions;

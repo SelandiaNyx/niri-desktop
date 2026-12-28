@@ -13,7 +13,7 @@
 
 use std::time::{Duration, Instant};
 
-use niridesk_ipc::stage::{StageEvent, StageRailAction, StageRole};
+use niridesk_protocol::stage::{StageEvent, StageRailAction, StageRole};
 
 use crate::rail::{RailHitTarget, rail_cross_thickness_px, rail_edge_margin_px};
 

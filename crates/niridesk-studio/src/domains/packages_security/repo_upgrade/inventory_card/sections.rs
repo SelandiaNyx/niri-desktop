@@ -6,25 +6,22 @@
 //! - **Does NOT own**: card shell assembly (`mod.rs`), orphan/cache/update action handlers
 //!   (`actions.rs`), or `niridesk-sys` package probing.
 //! - **Fault isolation & security**: displayed package names and `checkupdates` lines pass through
-//!   `helpers::sanitize_*`, while raw `tool.package_name` is preserved for icon lookup and terminal
-//!   install command building (offloaded to `spawn_blocking` via `DomainCoordinator::spawn_scoped`).
-//!   Tool install buttons hold `glib::WeakRef<gtk4::Label>` to avoid strong sibling cycles.
+//!   `helpers::sanitize_*`, while raw `tool.package_name` is preserved for icon lookup and the shared package action.
+//!   Only an explicitly community-sourced tool can use an interactive build.
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{ArchPackageReport, SystemOpsError, build_terminal_install_command};
+use niridesk_sys::ArchPackageReport;
 
+use super::super::super::package_actions::{Source, install_button};
+use super::super::super::shared::{AppControlShared, DomainSyncHooks};
 use super::helpers::{
     MAX_PENDING_UPDATE_ITEMS, MAX_PENDING_UPDATE_LINE_CHARS, MAX_TOOL_PKG_DISPLAY_CHARS,
     format_pending_updates_text, sanitize_display_text,
 };
-use super::super::super::shared::{
-    AppControlShared, DomainSyncHooks, spawn_terminal_command_with_refresh,
-};
 use crate::domains::{
     DesktopAppIndex, DomainCoordinator, app_icon_widget, build_list, clear_box_children,
-    set_pointer,
 };
 use crate::i18n_helpers::format_bytes_compact;
 use crate::runtime::StudioRuntime;
@@ -79,7 +76,11 @@ pub(super) fn populate_pkg_summary_grid(
         ),
         (
             tr(locale, "可用更新", "Pending Updates"),
-            rep.pending_repo_updates.len().to_string(),
+            super::helpers::update_metric(
+                rep.update_status,
+                rep.pending_repo_updates.len(),
+                locale,
+            ),
             tr(
                 locale,
                 "只读 checkupdates 检测到的待同步仓库更新",
@@ -145,21 +146,19 @@ pub(super) fn populate_pending_updates_expander(
     exp.set_visible(true);
 }
 
-// 3 internal call sites (`inventory_card::mod`, `inventory_card::actions`); passes 9 distinct report/runtime/hook handles directly.
+// 3 internal call sites (`inventory_card::mod`, `inventory_card::actions`); passes 8 distinct report/runtime/hook handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn populate_optional_tools(
     container: &gtk4::Box,
     rep: &ArchPackageReport,
     app_index: &DesktopAppIndex,
     rt: &StudioRuntime,
-    cmd_lbl: &gtk4::Label,
     coord: &DomainCoordinator,
     shared: &AppControlShared,
     hooks: &DomainSyncHooks,
     locale: UiLocale,
 ) {
     clear_box_children(container);
-    let has_aur_helper = shared.aur_helper.borrow().is_some();
 
     let tools_list = build_list();
     for tool in &rep.optional_tools {
@@ -202,93 +201,20 @@ pub(super) fn populate_optional_tools(
         row.append(&state_badge);
 
         if !tool.installed {
-            let needs_helper = tool.is_aur && !has_aur_helper;
-            let install_btn = gtk4::Button::with_label(if needs_helper {
-                tr(locale, "需 AUR 助手", "Needs AUR Helper")
+            let source = if tool.is_aur {
+                Source::Aur
             } else {
-                tr(locale, "终端安装", "Install in Terminal")
-            });
-            install_btn.add_css_class(if needs_helper {
-                "nd-pill-btn"
-            } else {
-                "nd-action-primary"
-            });
-            if rt.read_only_mode {
-                install_btn.set_sensitive(false);
-                install_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
-            } else if needs_helper {
-                install_btn.set_sensitive(false);
-                install_btn.set_tooltip_text(Some(tr(
-                    locale,
-                    "未检测到 paru 或 yay，请先安装 AUR 助手后再安装此组件。",
-                    "No paru or yay helper detected; install an AUR helper first.",
-                )));
-            } else {
-                install_btn.set_tooltip_text(Some(tr(
-                    locale,
-                    "在外部终端中交互式确认并安装此组件",
-                    "Launch external terminal to confirm and install this package",
-                )));
-            }
-            set_pointer(&install_btn);
-
-            if !needs_helper {
-                // Keep raw `tool.package_name` for `build_terminal_install_command` (never pass
-                // display-sanitized strings to pacman/AUR helpers).
-                let pkg_owned = tool.package_name.clone();
-                let is_aur = tool.is_aur;
-                let rt_c = rt.clone();
-                let cmd_w = cmd_lbl.downgrade();
-                let coord_c = coord.clone();
-                let shared_c = shared.clone();
-                let hooks_c = hooks.clone();
-
-                install_btn.connect_clicked(move |_| {
-                    if rt_c.read_only_mode {
-                        return;
-                    }
-                    let pkg_for_build = pkg_owned.clone();
-                    let rt_done = rt_c.clone();
-                    let cmd_done_w = cmd_w.clone();
-                    let coord_done = coord_c.clone();
-                    let shared_done = shared_c.clone();
-                    let hooks_done = hooks_c.clone();
-                    coord_c.spawn_scoped(
-                        &rt_c,
-                        async move {
-                            tokio::task::spawn_blocking(move || {
-                                build_terminal_install_command(&[pkg_for_build.as_str()], is_aur)
-                            })
-                            .await
-                            .unwrap_or_else(|e| Err(SystemOpsError::CommandFailed(e.to_string())))
-                        },
-                        move |argv_res| {
-                            let cmd_opt = cmd_done_w.upgrade();
-                            spawn_terminal_command_with_refresh(
-                                argv_res,
-                                tr(
-                                    locale,
-                                    "已启动终端安装会话，请在终端中确认安装。",
-                                    "Launched interactive terminal installation session.",
-                                ),
-                                tr(locale, "启动终端安装失败", "Failed launching terminal installer"),
-                                tr(
-                                    locale,
-                                    "未检测到可用终端模拟器来执行安装命令。",
-                                    "No supported terminal emulator found to launch installer.",
-                                ),
-                                cmd_opt.as_ref(),
-                                &rt_done,
-                                &coord_done,
-                                &shared_done,
-                                &hooks_done,
-                                locale,
-                            );
-                        },
-                    );
-                });
-            }
-            row.append(&install_btn);
+                Source::Default
+            };
+            row.append(&install_button(
+                &tool.package_name,
+                source,
+                rt,
+                coord,
+                shared,
+                hooks,
+                locale,
+            ));
         }
 
         tools_list.append(&row);

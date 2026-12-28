@@ -1,29 +1,18 @@
-//! One-click safe full system upgrade strip (with optional Snapper pre-upgrade snapshot)
-//! inside card `"pkg-repo-search"`.
-//!
-//! - **Owns**: building and wiring the upgrade strip (`upgrade_btn`, `snapper_sw`, and
-//!   collapsible outcome/log area) plus dispatching `run_safe_system_upgrade_via_polkit`.
-//! - **Does NOT own**: live repository search (`search_section`), Polkit implementation
-//!   (`niridesk-sys`), or package sync hook registration (`shared`).
-//! - **Lifecycle invariant**: signal closures and async callbacks hold only `glib::WeakRef`
-//!   handles to sibling widgets (`snapper_sw`, `upgrade_outcome_box`, `upgrade_btn`) to
-//!   avoid strong GTK reference cycles; untrusted snapshot IDs and log tails are sanitized
-//!   for display only.
+//! Full system upgrade controls. Preview the requested protection and available
+//! updates on workers before confirmation. Keep the application alive only during
+//! an authorized write, and never restore focus to stale or detached controls.
 
-use gtk4::prelude::*;
-use niridesk_design::tr;
-use niridesk_ipc::UiLocale;
-use niridesk_sys::run_safe_system_upgrade_via_polkit;
-
+use super::super::super::shared::{AppControlShared, DomainSyncHooks, sync_after_package_mutation};
 use super::helpers::{
     format_upgrade_result_banner, sanitize_snapshot_id_display, sanitize_upgrade_log_tail,
 };
-use super::super::super::shared::{
-    AppControlShared, DomainSyncHooks, sync_after_package_mutation, toast_polkit_package_error,
-};
-use crate::domains::packages_security::shared::confirm_suggested_action;
-use crate::domains::{DomainCoordinator, clear_box_children, confirm_destructive, safe_icon, set_pointer};
+use crate::domains::packages_security::package_actions::{acquire, message};
+use crate::domains::{DomainCoordinator, clear_box_children, safe_icon, set_pointer};
 use crate::runtime::StudioRuntime;
+use gtk4::prelude::*;
+use niridesk_design::tr;
+use niridesk_ipc::UiLocale;
+use niridesk_sys::{SystemUpgradePlan, preview_system_upgrade};
 
 pub(super) fn build_upgrade_strip(
     runtime: &StudioRuntime,
@@ -46,18 +35,14 @@ pub(super) fn build_upgrade_strip(
 
     let upg_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     upg_col.set_hexpand(true);
-    let upg_title = gtk4::Label::new(Some(tr(
-        loc,
-        "一键安全全系统更新",
-        "One-Click Safe System Upgrade",
-    )));
+    let upg_title = gtk4::Label::new(Some(tr(loc, "系统更新", "Full system upgrade")));
     upg_title.add_css_class("nd-row-title");
     upg_title.set_halign(gtk4::Align::Start);
 
     let upg_desc = gtk4::Label::new(Some(tr(
         loc,
-        "通过 Polkit 执行完整系统同步更新；若已配置 Snapper 根卷，将优先自动留存回滚快照。",
-        "Performs a full pacman system upgrade via Polkit; automatically snapshots root via Snapper first when configured.",
+        "先联网核对更新清单，确认后再授权。开启快照保护时，必须先成功创建根快照。",
+        "Check repositories online before authorizing. When protection is on, a verified root snapshot is required.",
     )));
     upg_desc.add_css_class("nd-caption");
     upg_desc.set_halign(gtk4::Align::Start);
@@ -67,7 +52,7 @@ pub(super) fn build_upgrade_strip(
     upg_col.append(&upg_desc);
     upg_top.append(&upg_col);
 
-    let upgrade_btn = gtk4::Button::with_label(tr(loc, "安全全系统更新", "Safe System Upgrade"));
+    let upgrade_btn = gtk4::Button::with_label(review_label(loc));
     upgrade_btn.add_css_class("nd-action-primary");
     upgrade_btn.set_valign(gtk4::Align::Center);
     set_pointer(&upgrade_btn);
@@ -93,7 +78,7 @@ pub(super) fn build_upgrade_strip(
         .valign(gtk4::Align::Center)
         .build();
     snapper_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        snap_lbl.upcast_ref(),
+        snap_lbl.upcast_ref()
     ])]);
     set_pointer(&snapper_sw);
     if runtime.read_only_mode {
@@ -107,176 +92,163 @@ pub(super) fn build_upgrade_strip(
     upgrade_outcome_box.set_visible(false);
     upgrade_strip.append(&upgrade_outcome_box);
 
-    wire_upgrade_button(
-        &upgrade_btn,
-        &snapper_sw,
-        &upgrade_outcome_box,
-        runtime,
-        coord,
-        shared,
-        hooks,
+    let ui = UpgradeUi {
+        button: upgrade_btn.downgrade(),
+        protection: snapper_sw.downgrade(),
+        output: upgrade_outcome_box.downgrade(),
+        runtime: runtime.clone(),
+        coord: coord.clone(),
+        shared: shared.clone(),
+        hooks: hooks.clone(),
         loc,
-    );
-
+    };
+    upgrade_btn.connect_clicked(move |_| ui.preview());
     upgrade_strip
 }
 
-// Single internal call site (`upgrade_strip.rs`); wires 8 distinct widget/runtime/hook handles into the upgrade click handler.
-#[allow(clippy::too_many_arguments)]
-fn wire_upgrade_button(
-    upgrade_btn: &gtk4::Button,
-    snapper_sw: &gtk4::Switch,
-    upgrade_outcome_box: &gtk4::Box,
-    runtime: &StudioRuntime,
-    coord: &DomainCoordinator,
-    shared: &AppControlShared,
-    hooks: &DomainSyncHooks,
+fn review_label(loc: UiLocale) -> &'static str {
+    tr(loc, "核对系统更新", "Review upgrade")
+}
+
+#[derive(Clone)]
+struct UpgradeUi {
+    button: glib::WeakRef<gtk4::Button>,
+    protection: glib::WeakRef<gtk4::Switch>,
+    output: glib::WeakRef<gtk4::Box>,
+    runtime: StudioRuntime,
+    coord: DomainCoordinator,
+    shared: AppControlShared,
+    hooks: DomainSyncHooks,
     loc: UiLocale,
-) {
-    let rt_c = runtime.clone();
-    let coord_c = coord.clone();
-    let shared_c = shared.clone();
-    let hooks_c = hooks.clone();
-    let sw_w = snapper_sw.downgrade();
-    let out_w = upgrade_outcome_box.downgrade();
+}
 
-    upgrade_btn.connect_clicked(move |btn| {
-        if rt_c.read_only_mode {
+impl UpgradeUi {
+    fn busy(&self, progress: Option<&str>) {
+        let enabled = !self.runtime.read_only_mode && progress.is_none();
+        if let Some(button) = self.button.upgrade() {
+            button.set_sensitive(enabled);
+            button.set_label(progress.unwrap_or_else(|| review_label(self.loc)));
+        }
+        if let Some(switch) = self.protection.upgrade() {
+            switch.set_sensitive(enabled);
+        }
+    }
+
+    fn host(&self) -> Option<gtk4::Window> {
+        self.button
+            .upgrade()
+            .filter(|b| b.is_mapped())?
+            .root()?
+            .downcast::<gtk4::Window>()
+            .ok()
+    }
+
+    fn report(&self, msg: &str) {
+        if let Some(output) = self.output.upgrade() {
+            clear_box_children(&output);
+            let label = gtk4::Label::new(Some(msg));
+            label.add_css_class("nd-caption");
+            label.set_wrap(true);
+            label.set_xalign(0.0);
+            output.append(&label);
+            output.set_visible(true);
+        }
+    }
+
+    fn preview(&self) {
+        let Some(switch) = self.protection.upgrade() else {
             return;
-        }
-        if shared_c.pkg_op_busy.get() {
-            coord_c.toast(tr(
-                loc,
-                "当前已有软件包维护任务正在执行，请稍候完成。",
-                "Another package operation is already running; please wait.",
-            ));
+        };
+        let Some(guard) = acquire(&self.runtime, &self.coord, self.loc) else {
             return;
-        }
-        let want_snap = sw_w.upgrade().is_some_and(|sw| sw.is_active());
-        let heading = tr(loc, "执行安全全系统更新？", "Run Safe System Upgrade?");
-        let body = if want_snap {
-            tr(
-                loc,
-                "将先尝试通过 Polkit 创建 Snapper 根卷快照，再同步更新整个 Arch 系统软件包。",
-                "Requests Polkit authorization to create a pre-upgrade Snapper root snapshot (if configured) and run a full pacman system upgrade.",
-            )
-        } else {
-            tr(
-                loc,
-                "已关闭更新前快照，将直接通过 Polkit 同步更新整个 Arch 系统软件包。",
-                "Snapshot before upgrade is toggled off; requests Polkit authorization to run a full pacman system upgrade.",
-            )
         };
-
-        let btn_run = btn.downgrade();
-        let sw_run = sw_w.clone();
-        let out_run = out_w.clone();
-        let rt_run = rt_c.clone();
-        let coord_run = coord_c.clone();
-        let shared_run = shared_c.clone();
-        let hooks_run = hooks_c.clone();
-
-        let go = move || {
-            if shared_run.pkg_op_busy.replace(true) {
-                coord_run.toast(tr(
-                    loc,
-                    "当前已有软件包维护任务正在执行，请稍候完成。",
-                    "Another package operation is already running; please wait.",
-                ));
-                return;
-            }
-            if let Some(b) = btn_run.upgrade() {
-                b.set_sensitive(false);
-                b.set_label(tr(loc, "更新中…", "Upgrading…"));
-            }
-            if let Some(sw) = sw_run.upgrade() {
-                sw.set_sensitive(false);
-            }
-            if let Some(out) = out_run.upgrade() {
-                clear_box_children(&out);
-                let prog_lbl = gtk4::Label::new(Some(tr(
-                    loc,
-                    "正在执行系统快照与 pacman 全量同步更新，请稍候…",
-                    "Running pre-upgrade snapshot and full pacman system upgrade...",
-                )));
-                prog_lbl.add_css_class("nd-caption");
-                prog_lbl.set_halign(gtk4::Align::Start);
-                out.append(&prog_lbl);
-                out.set_visible(true);
-            }
-
-            let btn_done = btn_run.clone();
-            let sw_done = sw_run.clone();
-            let out_done = out_run.clone();
-            let rt_done = rt_run.clone();
-            let coord_done = coord_run.clone();
-            let shared_done = shared_run.clone();
-            let hooks_done = hooks_run.clone();
-
-            coord_run.spawn_scoped(
-                &rt_run,
-                async move { run_safe_system_upgrade_via_polkit(want_snap).await },
-                move |res| {
-                    shared_done.pkg_op_busy.set(false);
-                    if let Some(b) = btn_done.upgrade() {
-                        b.set_sensitive(!rt_done.read_only_mode);
-                        b.set_label(tr(loc, "安全全系统更新", "Safe System Upgrade"));
+        let protect = switch.is_active();
+        let ui = self.clone();
+        self.busy(Some(tr(self.loc, "核对中…", "Checking…")));
+        self.report(tr(
+            self.loc,
+            "正在核对快照选项与可用更新…",
+            "Checking snapshot settings and available updates…",
+        ));
+        self.coord.spawn_scoped(
+            &self.runtime,
+            preview_system_upgrade(protect),
+            move |result| {
+                drop(guard);
+                ui.busy(None);
+                if let Some(output) = ui.output.upgrade() {
+                    output.set_visible(false);
+                }
+                let Some(window) = ui.host() else { return };
+                match result {
+                    Ok(plan) => {
+                        let generation = ui.coord.generation();
+                        super::upgrade_review::choose(&window, plan, ui.loc, move |plan| {
+                            if ui.coord.generation() == generation
+                                && ui
+                                    .protection
+                                    .upgrade()
+                                    .is_some_and(|sw| sw.is_active() == protect)
+                            {
+                                ui.apply(plan);
+                            }
+                        });
                     }
-                    if let Some(sw) = sw_done.upgrade() {
-                        sw.set_sensitive(!rt_done.read_only_mode);
-                    }
-                    let Some(out_done) = out_done.upgrade() else {
-                        return;
-                    };
-                    clear_box_children(&out_done);
+                    Err(err) => ui.report(&message(ui.loc, &err)),
+                }
+            },
+        );
+    }
 
-                    match res {
-                        Ok(outcome) => {
-                            render_upgrade_outcome(&out_done, &outcome, loc);
-                            let banner = format_upgrade_result_banner(&outcome, loc);
-                            coord_done.toast(&banner);
-                            sync_after_package_mutation(
-                                &rt_done,
-                                &coord_done,
-                                &shared_done,
-                                &hooks_done,
-                                loc,
-                                outcome.success,
-                            );
-                        }
-                        Err(err) => {
-                            out_done.set_visible(false);
-                            toast_polkit_package_error(
-                                &coord_done,
-                                &err,
-                                "系统更新",
-                                "upgrade system",
-                                loc,
-                            );
-                        }
-                    }
-                },
-            );
+    fn apply(&self, plan: SystemUpgradePlan) {
+        let Some(window) = self.host() else { return };
+        let Some(guard) = acquire(&self.runtime, &self.coord, self.loc) else {
+            return;
         };
-
-        if want_snap {
-            confirm_suggested_action(
-                Some(btn),
-                heading,
-                body,
-                tr(loc, "授权更新", "Upgrade System"),
-                go,
-            );
-        } else {
-            confirm_destructive(
-                Some(btn),
-                heading,
-                body,
-                tr(loc, "授权更新", "Upgrade System"),
-                go,
-            );
-        }
-    });
+        let hold = window.application().map(|app| app.hold());
+        self.busy(Some(tr(self.loc, "更新中…", "Upgrading…")));
+        self.report(tr(
+            self.loc,
+            "正在处理系统更新，请稍候…",
+            "Processing the system upgrade…",
+        ));
+        let ui = self.clone();
+        self.coord
+            .spawn_scoped(&self.runtime, plan.apply_via_polkit(), move |result| {
+                let _hold = hold;
+                drop(guard);
+                ui.busy(None);
+                let succeeded = result.as_ref().is_ok_and(|outcome| outcome.success);
+                match result {
+                    Ok(outcome) => {
+                        if let Some(output) = ui.output.upgrade() {
+                            clear_box_children(&output);
+                            render_upgrade_outcome(&output, &outcome, ui.loc);
+                        }
+                        ui.coord
+                            .toast(&format_upgrade_result_banner(&outcome, ui.loc));
+                    }
+                    Err(err) => {
+                        let mut text = message(ui.loc, &err.reason);
+                        if let Some(id) = err.snapshot_created {
+                            let saved = tr(ui.loc, "已保留根快照", "Root snapshot retained");
+                            text = format!("{saved} #{id}  ·  {text}");
+                        }
+                        ui.report(&text);
+                        ui.coord.toast(&text);
+                    }
+                }
+                // A failed transaction may have changed part of the local state.
+                sync_after_package_mutation(
+                    &ui.runtime,
+                    &ui.coord,
+                    &ui.shared,
+                    &ui.hooks,
+                    ui.loc,
+                    succeeded,
+                );
+            });
+    }
 }
 
 fn render_upgrade_outcome(
@@ -315,6 +287,8 @@ fn render_upgrade_outcome(
         tail_lbl.set_halign(gtk4::Align::Start);
         tail_lbl.set_xalign(0.0);
         tail_lbl.set_selectable(true);
+        tail_lbl.set_wrap(true);
+        tail_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         let sc = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)

@@ -8,7 +8,7 @@
 //! - Does NOT decode images, mutate themes, or touch rail icons/overlays.
 //! - Zero-GTK / Zero-`tokio`; preserves strict Idle 0 FPS and `main_device` verification reporting.
 
-use niridesk_ipc::stage::{StageRailOutputPolicy, StageResponse, StageRole};
+use niridesk_protocol::stage::{StageRailOutputPolicy, StageResponse, StageRole};
 
 use crate::rail::{rail_cross_thickness_px, rail_edge_margin_px};
 

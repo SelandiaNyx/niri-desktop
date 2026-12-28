@@ -50,13 +50,16 @@ pub mod desktop_modes;
 pub mod device_tree;
 pub mod fcitx5_manager;
 pub mod flatpak_containers;
-pub mod fs_safe;
+// Keep the established public API. Lower-level binaries share this implementation
+// directly without bringing in PAM, the package manager or a Tokio runtime.
+pub use niridesk_fs as fs_safe;
 pub mod hardware;
 pub mod hardware_control;
 pub(crate) mod http_client;
 pub mod input_devices;
 pub mod kernel_tunables;
 pub mod lunar_calendar;
+mod managed_file;
 pub mod net_advanced;
 pub mod net_control;
 pub mod niri;

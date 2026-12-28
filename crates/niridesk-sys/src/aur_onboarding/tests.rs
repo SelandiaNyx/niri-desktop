@@ -1,7 +1,6 @@
 //! Unit tests for `niridesk_sys::aur_onboarding`.
 
 use super::deprecated_rank::*;
-use super::deprecated_rpc::*;
 use super::deprecated_scoring::*;
 use super::helper_conf::*;
 use super::helper_detect::*;
@@ -96,20 +95,11 @@ use std::path::PathBuf;
     }
 
     #[test]
-    fn aur_helper_install_command_uses_syu_needed_and_positional_args() {
-        let (_prog, paru_args) = build_aur_helper_install_command(AurHelperChoice::ParuBin);
-        let script = &paru_args[3];
-        assert!(script.contains("sudo pacman -Syu --needed base-devel git"));
-        assert!(!script.contains("pacman -Sy "));
-        assert!(script.contains("mktemp -d"));
-        assert!(script.contains("makepkg -si"));
-        assert!(script.contains("rm -rf -- \"$tmpdir\""));
-        assert_eq!(paru_args[5], "https://aur.archlinux.org/paru-bin.git");
-        assert_eq!(paru_args[6], "paru-bin");
-
-        let (_prog2, yay_args) = build_aur_helper_install_command(AurHelperChoice::YayBin);
-        assert_eq!(yay_args[5], "https://aur.archlinux.org/yay-bin.git");
-        assert_eq!(yay_args[6], "yay-bin");
+    fn helper_endpoints_are_fixed_and_do_not_accept_a_url_from_the_ui() {
+        for (choice,name) in [(AurHelperChoice::ParuBin,"paru-bin"), (AurHelperChoice::YayBin,"yay-bin")] {
+            assert_eq!(choice.package_name(),name);
+            assert_eq!(choice.aur_git_url(), format!("https://aur.archlinux.org/{name}.git"));
+        }
     }
 
     #[test]
@@ -391,26 +381,7 @@ use std::path::PathBuf;
     }
 
     #[test]
-    fn migration_command_blocks_core_and_injection_and_uses_safe_flags() {
-        let off = build_terminal_migrate_package_command("foo-latest-bin", "foo", false).unwrap();
-        let off_script = &off[4];
-        assert!(off_script.contains("sudo pacman -Syu --needed -- \"$new_pkg\""));
-        assert!(off_script.contains("sudo pacman -Rn -- \"$old_pkg\""));
-        assert!(!off_script.contains("-Sy "));
-        assert!(!off_script.contains("-Rns"));
-        assert_eq!(off[6], "foo-latest-bin");
-        assert_eq!(off[7], "foo");
-
-        let aur = build_terminal_migrate_package_command("foo-latest-bin", "foo-bin", true).unwrap();
-        let aur_script = &aur[4];
-        assert!(aur_script.contains("-S -- \"$new_pkg\""));
-        assert!(aur_script.contains("sudo pacman -Rn -- \"$old_pkg\""));
-        assert!(!aur_script.contains("-Rns"));
-
-        assert!(build_terminal_migrate_package_command("systemd", "foo", false).is_err());
-        assert!(build_terminal_migrate_package_command("foo", "foo", false).is_err());
-        assert!(build_terminal_migrate_package_command("foo;id", "bar", false).is_err());
-        assert!(build_terminal_migrate_package_command("foo", "--noconfirm", false).is_err());
+    fn aur_package_link_is_derived_only_from_a_valid_package_name() {
         assert_eq!(
             aur_package_web_url("paru-bin").unwrap(),
             "https://aur.archlinux.org/packages/paru-bin"

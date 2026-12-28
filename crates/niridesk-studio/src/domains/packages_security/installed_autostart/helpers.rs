@@ -94,12 +94,21 @@ pub(in crate::domains::packages_security) fn autostart_status_caption(
     entry: Option<&AutostartEntry>,
     locale: UiLocale,
 ) -> &'static str {
+    if let Some(reason) = entry.and_then(|e| e.restriction) {
+        return super::autostart_controls::restriction_caption(reason, locale);
+    }
     match entry {
+        Some(e) if e.enabled && e.user_override_path.is_some() => {
+            tr(locale, "已启用个人设置", "Enabled by user override")
+        }
         Some(e) if e.enabled && e.is_system_provided => {
             tr(locale, "已启用（系统默认自启）", "Enabled (System Autostart)")
         }
         Some(e) if e.enabled => {
             tr(locale, "已启用（用户自启配置）", "Enabled (User Autostart)")
+        }
+        Some(e) if e.is_system_provided && e.user_override_path.is_none() => {
+            tr(locale, "系统默认停用", "Disabled by default")
         }
         Some(e) if e.is_system_provided => {
             tr(locale, "已通过用户覆盖屏蔽系统自启", "System Autostart Masked by User")
@@ -136,35 +145,18 @@ pub(super) fn resolve_autostart_icon(
     }
 }
 
-pub(super) fn synthesize_fallback_desktop_entry(entry: &AutostartEntry) -> DesktopAppEntry {
-    DesktopAppEntry {
-        desktop_id: entry.desktop_id.clone(),
-        desktop_path: entry.source_path.clone(),
-        name_en: entry.name.clone(),
-        name_zh: None,
-        generic_name: None,
-        comment_en: (!entry.comment.is_empty()).then(|| entry.comment.clone()),
-        comment_zh: None,
-        icon: entry.icon.clone(),
-        exec_raw: entry.exec.clone(),
-        exec_argv: Vec::new(),
-        working_dir: None,
-        terminal: false,
-        categories: Vec::new(),
-        keywords: Vec::new(),
-        startup_wm_class: None,
-        prefers_dgpu: false,
-    }
+fn shown_range(page: std::ops::Range<usize>) -> String {
+    if page.is_empty() { "0".to_owned() } else { format!("{}–{}", page.start + 1, page.end) }
 }
 
-
 pub(in crate::domains::packages_security) fn format_browser_summary(
-    shown: usize,
+    page: std::ops::Range<usize>,
     matched: usize,
     total_pool: usize,
     is_desktop_apps: bool,
     locale: UiLocale,
 ) -> String {
+    let shown = shown_range(page);
     match (is_desktop_apps, locale) {
         (true, UiLocale::ZhCn) => {
             format!("当前显示 {shown} / {matched} 款桌面应用（系统共扫描到 {total_pool} 款）")
@@ -182,12 +174,13 @@ pub(in crate::domains::packages_security) fn format_browser_summary(
 }
 
 pub(in crate::domains::packages_security) fn format_autostart_summary(
-    shown: usize,
+    page: std::ops::Range<usize>,
     matched: usize,
     enabled_total: usize,
     total_pool: usize,
     locale: UiLocale,
 ) -> String {
+    let shown = shown_range(page);
     match locale {
         UiLocale::ZhCn => format!(
             "当前显示 {shown} / {matched} 项开机自启（已启用 {enabled_total} / 共 {total_pool} 项）"

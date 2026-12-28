@@ -84,7 +84,7 @@ pub(super) async fn run_sni_tray_churn(
                         "SNI Tray Chaos: RegisterStatusNotifierItem #{idx} ({title}) failed: {err}"
                     ));
                 } else {
-                    latency.record(reg_started.elapsed());
+                    latency.record_named("D-Bus.RegisterStatusNotifierItem", reg_started.elapsed());
                     sni_tested += 1;
                 }
             }

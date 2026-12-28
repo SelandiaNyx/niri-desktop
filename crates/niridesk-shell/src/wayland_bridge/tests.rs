@@ -280,9 +280,13 @@ fn cairo_region_from_blur_rect_handles_bounds_and_degenerate_extents() {
     assert!(zero_raw.is_empty());
     assert_eq!(zero_raw.num_rectangles(), 0);
 
-    let neg_raw = cairo::Region::create_rectangle(&cairo::RectangleInt::new(10, 10, -5, -5));
-    assert!(neg_raw.is_empty());
-    assert_eq!(neg_raw.num_rectangles(), 0);
+    // Exercise our boundary, never pass a negative extent straight to
+    // Pixman (which treats that as a caller bug).
+    let negative = compute_blur_region_rect(i32::MIN, i32::MIN, -5, -5);
+    let safe = cairo::Region::create_rectangle(&cairo::RectangleInt::new(
+        negative.x, negative.y, negative.width, negative.height,
+    ));
+    assert_eq!(safe.rectangle(0), cairo::RectangleInt::new(0, 0, 1, 1));
 }
 
 #[test]

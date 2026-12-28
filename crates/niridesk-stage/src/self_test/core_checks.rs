@@ -9,7 +9,6 @@ use niridesk_wayland::dmabuf_device::{
     decode_dmabuf_dev_t, encode_dev_t_le, parse_open_drm_render_fds, resolve_render_node_in_dir,
 };
 
-use super::SelfTestTempDir;
 use crate::cli::StageEdge;
 use crate::layout::{IntRect, PointerHitResult, compute_rail_layout};
 use crate::physics::{AdaptiveRefractionController, AnalyticalSpring, SpringParams};
@@ -17,6 +16,7 @@ use crate::shaders::{
     DUAL_KAWASE_DOWN_FS, DUAL_KAWASE_UP_FS, FULLSCREEN_QUAD_VS, RAIL_OPTICAL_STAGE_FS, UI_QUAD_VS,
     UI_ROUNDED_FILL_FS, UI_SPRITE_FS, WALLPAPER_COVER_FS, cpu_smin, cpu_squircle_sdf_grad,
 };
+use niridesk_fs::sockets::SocketWorkspace;
 
 pub(super) fn check_theme_ubo_256b_and_adaptive_fade() -> Result<String, String> {
     if std::mem::size_of::<ThemeUniformBlock>() != 256 {
@@ -118,7 +118,9 @@ pub(super) fn check_layout_blur_and_passthrough() -> Result<String, String> {
         let input = geom.build_input_rects();
         total_blur_rects += blur.len();
         if blur.len() <= geom.pills.len() {
-            return Err(format!("edge {edge:?}: squircle blur did not emit corner scanlines"));
+            return Err(format!(
+                "edge {edge:?}: squircle blur did not emit corner scanlines"
+            ));
         }
         if input.len() != geom.pills.len() {
             return Err(format!("edge {edge:?}: input region must match pills"));
@@ -138,7 +140,9 @@ pub(super) fn check_layout_blur_and_passthrough() -> Result<String, String> {
             IntRect::new(p0.right(), p0.y, p1.x - p0.right(), p0.height)
         };
         if blur.iter().any(|r| r.intersects(gap)) || input.iter().any(|r| r.intersects(gap)) {
-            return Err(format!("edge {edge:?}: blur/input leaked into transparent gap"));
+            return Err(format!(
+                "edge {edge:?}: blur/input leaked into transparent gap"
+            ));
         }
     }
     Ok(format!(
@@ -168,7 +172,13 @@ pub(super) fn check_glsl_shaders_and_sdf() -> Result<String, String> {
         return Err("RAIL_OPTICAL_STAGE_FS missing u_fft[32]".to_string());
     }
 
-    for (px, py) in [(0.0, 0.0), (26.0, 0.0), (8.0, 72.0), (14.5, 81.2), (40.0, 120.0)] {
+    for (px, py) in [
+        (0.0, 0.0),
+        (26.0, 0.0),
+        (8.0, 72.0),
+        (14.5, 81.2),
+        (40.0, 120.0),
+    ] {
         let (d, [gx, gy]) = cpu_squircle_sdf_grad(px, py, 26.0, 90.0, 18.0, 4.0);
         if !d.is_finite() || !gx.is_finite() || !gy.is_finite() {
             return Err(format!("non-finite SDF at ({px}, {py})"));
@@ -178,7 +188,10 @@ pub(super) fn check_glsl_shaders_and_sdf() -> Result<String, String> {
     if !blended.is_finite() || blended >= 2.0 {
         return Err("cpu_smin invariant failed".to_string());
     }
-    Ok("5 GLSL 320 es shaders clean (0 dFdx/dFdy), binding 0 UBO, u_fft[32], zero-NaN SDF".to_string())
+    Ok(
+        "5 GLSL 320 es shaders clean (0 dFdx/dFdy), binding 0 UBO, u_fft[32], zero-NaN SDF"
+            .to_string(),
+    )
 }
 
 pub(super) fn check_dmabuf_sysfs_and_d3cold_guard() -> Result<String, String> {
@@ -187,7 +200,7 @@ pub(super) fn check_dmabuf_sysfs_and_d3cold_guard() -> Result<String, String> {
         return Err("decode_dmabuf_dev_t round-trip failed".to_string());
     }
 
-    let root_guard = SelfTestTempDir::new("selftest-dmabuf")?;
+    let root_guard = SocketWorkspace::new().map_err(|err| err.to_string())?;
     let root = root_guard.path();
     let dri_dir = root.join("dev-dri");
     let sys_drm = root.join("sys-class-drm");
@@ -217,5 +230,8 @@ pub(super) fn check_dmabuf_sysfs_and_d3cold_guard() -> Result<String, String> {
     }
 
     let _fds = parse_open_drm_render_fds(&PathBuf::from("/proc/self/fd"));
-    Ok("decode_dmabuf_dev_t, mock D3cold sysfs resolve, and /proc/self/fd parser verified".to_string())
+    Ok(
+        "decode_dmabuf_dev_t, mock D3cold sysfs resolve, and /proc/self/fd parser verified"
+            .to_string(),
+    )
 }

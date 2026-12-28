@@ -11,9 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use niridesk_wallpaperd::{
-    HeadlessDaemonHarness, MAX_CROSSFADE_MS as WALLPAPERD_MAX_CROSSFADE_MS,
-};
+use niridesk_ipc::wallpaper::MAX_CROSSFADE_MS as WALLPAPERD_MAX_CROSSFADE_MS;
+use niridesk_wallpaperd::HeadlessDaemonHarness;
 
 use super::sanitize::{
     MAX_MEDIA_PATH_BYTES, MAX_SOCKET_PATH_BYTES, clamp_crossfade_ms, clamp_unit_align,

@@ -170,7 +170,7 @@ fn write_json_atomic_rejects_symlinks_bare_paths_and_existing_dirs() {
 
 #[test]
 fn initialize_fast_populates_defaults_and_resolves_focused_primary_output() {
-    let (rt, init) = StudioRuntime::initialize_fast(true);
+    let (rt, init) = StudioRuntime::initialize_fast(true).unwrap();
     assert!(rt.read_only_mode);
     assert!(!rt.theme_state.borrow().preset_id.is_empty());
     assert!((0.5..=4.0).contains(&rt.theme_state.borrow().output_scale));

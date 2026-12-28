@@ -129,6 +129,12 @@ pub(crate) fn resolve_abs_bin_in_path(bin: &str) -> Option<PathBuf> {
     resolve_abs_bin_in_path_var(bin, env::var_os("PATH").as_deref(), SAFE_SYSTEM_PATH)
 }
 
+/// A dry run that gates a privileged command must use the same system executable as Polkit.
+/// PATH from the graphical session may include user tools with the same basename.
+pub(crate) fn resolve_polkit_target(bin: &str) -> Option<PathBuf> {
+    resolve_abs_bin_in_path_var(bin, None, crate::polkit::SANITIZED_PKEXEC_PATH)
+}
+
 /// Resolve a trusted, absolute, control-character-free `HOME` via `crate::fs_safe`.
 /// If `$HOME` fails the control-character check, fall back directly to `getpwuid_r`'s `pw_dir`.
 fn resolve_trusted_home_dir() -> Option<OsString> {
