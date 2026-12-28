@@ -20,7 +20,7 @@ fn page_window(page: usize, total: usize) -> Range<usize> {
     start..start.saturating_add(PAGE_SIZE).min(total)
 }
 
-pub(super) struct BrowserPager {
+pub(crate) struct BrowserPager {
     page: Cell<usize>,
     prev: glib::WeakRef<gtk4::Button>,
     next: glib::WeakRef<gtk4::Button>,
@@ -28,7 +28,7 @@ pub(super) struct BrowserPager {
 }
 
 impl BrowserPager {
-    pub(super) fn new(bar: &gtk4::Box, scroller: &gtk4::ScrolledWindow, loc: UiLocale) -> Rc<Self> {
+    pub(crate) fn new(bar: &gtk4::Box, scroller: &gtk4::ScrolledWindow, loc: UiLocale) -> Rc<Self> {
         let prev = make_pill_button(tr(loc, "上一页", "Previous"), false);
         let next = make_pill_button(tr(loc, "下一页", "Next"), false);
         bar.append(&prev);
@@ -41,7 +41,7 @@ impl BrowserPager {
         })
     }
 
-    pub(super) fn connect(self: &Rc<Self>, render: &Rc<dyn Fn()>) {
+    pub(crate) fn connect(self: &Rc<Self>, render: &Rc<dyn Fn()>) {
         for (button, forward) in [(&self.prev, false), (&self.next, true)] {
             let Some(button) = button.upgrade() else {
                 continue;
@@ -60,7 +60,7 @@ impl BrowserPager {
         }
     }
 
-    pub(super) fn jump(&self, page: usize) {
+    pub(crate) fn jump(&self, page: usize) {
         self.page.set(page);
         if let Some(scroller) = self.scroller.upgrade() {
             let adjust = scroller.vadjustment();
@@ -68,7 +68,7 @@ impl BrowserPager {
         }
     }
 
-    pub(super) fn window(&self, total: usize) -> Range<usize> {
+    pub(crate) fn window(&self, total: usize) -> Range<usize> {
         let page = page_window(self.page.get(), total);
         if page.start / PAGE_SIZE != self.page.get() {
             self.jump(page.start / PAGE_SIZE);

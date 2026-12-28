@@ -10,7 +10,7 @@ use niridesk_sys::{ForeignInventory, ForeignSelection, probe_foreign_inventory};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::super::pagination::BrowserPager;
+use crate::domains::app_controls::pagination::BrowserPager;
 use crate::domains::{DomainCoordinator, clear_box_children, make_pill_button};
 use crate::runtime::StudioRuntime;
 

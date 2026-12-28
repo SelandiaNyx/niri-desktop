@@ -86,9 +86,9 @@ pub(super) fn wire_check_updates(
                 let aur_disp = sanitize_aur_helper_display(rep.aur_helper.as_deref());
                 aur_done.set_text(&format_aur_badge_text(aur_disp.as_deref(), loc));
             }
-            hooks_done
-                .hero_badge
-                .set_text(&format_hero_pkg_badge(rep.installed_count, loc));
+            if let Some(badge) = hooks_done.hero_badge.upgrade() {
+                badge.set_text(&format_hero_pkg_badge(rep.installed_count, loc));
+            }
             if let Some(grid_done) = widgets_done.sum_grid.upgrade() {
                 populate_pkg_summary_grid(&grid_done, &rep, loc);
             }

@@ -20,9 +20,6 @@ use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
-use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 
 use crate::cmd_env::{SessionEnvScope, sanitized_std_command, sanitized_tokio_command};
@@ -317,11 +314,7 @@ pub(super) fn executable_in_search_path(bin: &str, search_path: Option<&OsStr>) 
     })
 }
 
-pub(super) fn user_systemd_is_active() -> bool {
-    env::var_os("XDG_RUNTIME_DIR")
-        .filter(|s| !s.is_empty())
-        .is_some_and(|dir| Path::new(&dir).join("systemd/private").exists())
-}
+pub(super) use crate::desktop_launch::user_systemd_is_active;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetachedLaunchSpec {
@@ -341,16 +334,7 @@ pub(super) fn build_scoped_launch_spec(
     if use_systemd_scope {
         // Isolate spawned apps into `app.slice` so restarting `niridesk-studio` or `niridesk-shell`
         // never tears down user applications or mixes their cgroup memory accounting.
-        let mut args = vec![
-            "--user".to_string(),
-            "--scope".to_string(),
-            "--slice=app.slice".to_string(),
-            "--quiet".to_string(),
-            "--collect".to_string(),
-            "--".to_string(),
-            target_prog.to_string(),
-        ];
-        args.extend(target_args);
+        let args = crate::desktop_launch::scope_args(target_prog.to_owned(), target_args);
         DetachedLaunchSpec {
             program: "systemd-run".to_string(),
             args,
@@ -367,27 +351,6 @@ pub(super) fn build_scoped_launch_spec(
 
 pub(super) fn spawn_detached_with_reaper(spec: &DetachedLaunchSpec) -> Result<u32, SystemOpsError> {
     let mut cmd = sanitized_std_command(&spec.program, SessionEnvScope::WaylandSession)?;
-    cmd.args(&spec.args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    // SAFETY: `setsid()` is async-signal-safe with zero heap allocation in post-fork `pre_exec`.
-    unsafe {
-        cmd.pre_exec(|| {
-            let _ = libc::setsid();
-            Ok(())
-        });
-    }
-
-    // Spawn via `std::process::Command` so main-loop / blocking callers never trigger
-    // `tokio::process` `pidfd_reaper` drop panics outside a reactor.
-    let mut child = cmd.spawn()?;
-    let pid = child.id();
-    let _ = std::thread::Builder::new()
-        .name(format!("reap-fc-{pid}"))
-        .stack_size(128 * 1024)
-        .spawn(move || {
-            let _ = child.wait();
-        });
-    Ok(pid)
+    cmd.args(&spec.args);
+    Ok(crate::desktop_launch::spawn(cmd, None)?.pid)
 }

@@ -6,7 +6,7 @@
 //! - `notify_theme_changed` snapshots `Rc` listeners and drops the `RefCell` borrow before
 //!   invocation so listeners can safely register, prune, or clear coordinator state.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -83,7 +83,80 @@ impl Drop for PendingNotice {
     }
 }
 
+/// Weak feedback routes for callbacks that can outlive a row or a dialog.
+/// Keep the most recent result inside the active sheet, clear of its buttons.
+#[derive(Clone)]
+pub(crate) struct Feedback {
+    overlay: glib::WeakRef<libadwaita::ToastOverlay>,
+    local: Vec<glib::WeakRef<gtk4::Label>>,
+    active: Rc<RefCell<Vec<glib::WeakRef<libadwaita::Toast>>>>,
+    generation: Rc<Cell<u64>>,
+    started: u64,
+    locale: UiLocale,
+}
+
+impl Feedback {
+    /// Prefer the uppermost in-window dialog while mapped. A completed save
+    /// can still report to the main overlay if the user dismissed the dialog.
+    pub(crate) fn in_dialog(&self, status: &gtk4::Label) -> Self {
+        let mut next = self.clone();
+        next.local.push(status.downgrade());
+        next
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        self.started == self.generation.get() && self.overlay.upgrade().is_some()
+    }
+
+    pub(crate) fn toast(&self, message: &str) {
+        if self.current() {
+            for weak in self.local.iter().rev() {
+                if let Some(status) = weak.upgrade()
+                    && status.parent().is_some_and(|parent| parent.is_mapped())
+                {
+                    status.set_text(&sanitize_toast_text(message));
+                    status.set_visible(true);
+                    return;
+                }
+            }
+            self.present(
+                libadwaita::Toast::builder()
+                    .title(sanitize_toast_text(message))
+                    .use_markup(false)
+                    .timeout(3)
+                    .build(),
+            );
+        }
+    }
+
+    fn present(&self, toast: libadwaita::Toast) {
+        let Some(overlay) = self.overlay.upgrade() else {
+            return;
+        };
+        let mut active = self.active.borrow_mut();
+        active.retain(|w| w.upgrade().is_some());
+        active.push(toast.downgrade());
+        drop(active);
+        overlay.add_toast(toast);
+        crate::i18n_helpers::localize_gtk_stock_chrome(
+            overlay.upcast_ref::<gtk4::Widget>(),
+            self.locale,
+        );
+    }
+}
+
 impl DomainCoordinator {
+    pub(crate) fn feedback(&self) -> Feedback {
+        Feedback {
+            overlay: self.toast_overlay.clone(),
+            local: Vec::new(),
+            active: self.active_toasts.clone(),
+            generation: self.generation.clone(),
+            started: self.generation(),
+            locale: self.locale.get(),
+        }
+    }
+
     /// Avoid flashing a progress message for fast local probes. Holding the
     /// guard across an operation keeps its lifetime independent of other toasts.
     #[must_use]
@@ -99,7 +172,9 @@ impl DomainCoordinator {
         let clean = sanitize_toast_text(msg);
         let timer = glib::timeout_add_local_once(Duration::from_millis(200), move || {
             source.take();
-            if coord.generation() != generation || !coord.toast_overlay.is_mapped() {
+            if coord.generation() != generation
+                || !coord.toast_overlay.upgrade().is_some_and(|w| w.is_mapped())
+            {
                 return;
             }
             let toast = libadwaita::Toast::builder()
@@ -126,27 +201,11 @@ impl DomainCoordinator {
     }
 
     pub fn present_toast(&self, toast: libadwaita::Toast) {
-        let mut active = self.active_toasts.borrow_mut();
-        active.retain(|w| w.upgrade().is_some());
-        active.push(toast.downgrade());
-        drop(active);
-        self.toast_overlay.add_toast(toast);
-        crate::i18n_helpers::localize_gtk_stock_chrome(
-            self.toast_overlay.upcast_ref::<gtk4::Widget>(),
-            self.locale.get(),
-        );
+        self.feedback().present(toast);
     }
 
     pub fn toast(&self, msg: &str) {
-        let clean = sanitize_toast_text(msg);
-        // Disable Pango markup (AdwToast:use-markup defaults to true since Libadwaita 1.4)
-        // so dynamic names/paths/errors containing `&`, `<`, or `>` never break or inject tags.
-        let toast = libadwaita::Toast::builder()
-            .title(&clean)
-            .use_markup(false)
-            .timeout(3)
-            .build();
-        self.present_toast(toast);
+        self.feedback().toast(msg);
     }
 
     /// Dismiss all active toasts using Libadwaita 1.0+ `Toast::dismiss()` (compatible with

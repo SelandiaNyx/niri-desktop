@@ -176,8 +176,19 @@ pub(super) fn install_window_key_controller(
     let close_w = Rc::clone(close_jump);
     let scrim_w = scrim.downgrade();
     let stack_w = stack.downgrade();
+    let window_w = window.downgrade();
 
     win_keys.connect_key_pressed(move |_, keyval, _, state| {
+        // Navigation belongs to the topmost sheet. Removing the active
+        // window row on refresh can temporarily leave it without a focus
+        // widget, so route Escape here even during that gap.
+        if let Some(dialog) = window_w.upgrade().and_then(|w| w.visible_dialog()) {
+            if keyval == gdk4::Key::Escape && dialog.has_css_class("nd-app-editor") {
+                let _ = dialog.close();
+                return glib::Propagation::Stop;
+            }
+            return glib::Propagation::Proceed;
+        }
         let ctrl = state.contains(gdk4::ModifierType::CONTROL_MASK);
         let alt = state.contains(gdk4::ModifierType::ALT_MASK);
         let super_mod = state.contains(gdk4::ModifierType::SUPER_MASK);

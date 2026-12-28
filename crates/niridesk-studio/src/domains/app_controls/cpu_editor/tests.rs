@@ -1,4 +1,4 @@
-//! Unit tests for `performance_gaming::gaming_affinity::cpu_affinity_popover`.
+//! Unit tests for `app_controls::cpu_editor`.
 //!
 //! - **Owns**: Deterministic pure-Rust headless tests (zero GTK display, zero `env::set_var`,
 //!   zero hardcoded host paths or core layouts).
@@ -44,7 +44,7 @@ const GRID_CASES: [GridCase; 10] = [
 ];
 
 const _: () = {
-    // Display caps must remain positive and compact for the 410px popover header.
+    // Display caps must remain positive and compact for the 410px editor header.
     assert!(CPU_APP_TITLE_MAX_CHARS >= 32 && CPU_APP_TITLE_MAX_CHARS <= 256);
     assert!(CPU_MODEL_MAX_CHARS >= 32 && CPU_MODEL_MAX_CHARS <= 256);
     assert!(CPU_SET_DISPLAY_MAX_CHARS >= 16 && CPU_SET_DISPLAY_MAX_CHARS <= 128);
@@ -202,7 +202,10 @@ fn sanitize_cpu_display_text_strips_all_17_bidi_controls_and_unicode_whitespace(
     assert_eq!(sanitize_cpu_display_text("hello", 1), "…");
     assert_eq!(sanitize_cpu_display_text("a", 1), "a");
     assert_eq!(sanitize_cpu_display_text("hello", 0), "");
-    assert_eq!(sanitize_cpu_display_text("性能核心调度测试", 5), "性能核心…");
+    assert_eq!(
+        sanitize_cpu_display_text("性能核心调度测试", 5),
+        "性能核心…"
+    );
     assert_eq!(sanitize_cpu_display_text("🔥⚡🚀🧠", 3), "🔥⚡…");
     assert_eq!(
         sanitize_cpu_display_text("App Title 浏览器", CPU_APP_TITLE_MAX_CHARS),
@@ -213,14 +216,20 @@ fn sanitize_cpu_display_text_strips_all_17_bidi_controls_and_unicode_whitespace(
 #[test]
 fn sorted_unique_online_selection_and_overflow_safe_grid_bounds() {
     assert_eq!(sorted_unique_ids(&[]), Vec::<u32>::new());
-    assert_eq!(sorted_unique_ids(&[u32::MAX, 4, 0, 4, 2, 0]), vec![0, 2, 4, u32::MAX]);
+    assert_eq!(
+        sorted_unique_ids(&[u32::MAX, 4, 0, 4, 2, 0]),
+        vec![0, 2, 4, u32::MAX]
+    );
 
     let online_ids = vec![12, 8, 5, 4, 1, 0];
     let online: HashSet<u32> = online_ids.iter().copied().collect();
 
     // None / empty saved preference falls back to all online CPUs.
     assert_eq!(initial_online_selection(None, &online, &online_ids), online);
-    assert_eq!(initial_online_selection(Some(&[]), &online, &online_ids), online);
+    assert_eq!(
+        initial_online_selection(Some(&[]), &online, &online_ids),
+        online
+    );
 
     // Mixed online + stale offline IDs (with duplicates) drop offline IDs cleanly.
     assert_eq!(
@@ -275,17 +284,50 @@ fn topology_badges_and_binding_labels_cover_hybrid_and_homogeneous_architectures
     };
 
     // Exact topology badge wording across all 4 architecture flags + empty + single core.
-    assert_eq!(format_cpu_topology_badge(&hybrid_smt, UiLocale::ZhCn), "2 P 核 · 2 E 核 · 2 超线程");
-    assert_eq!(format_cpu_topology_badge(&hybrid_smt, UiLocale::EnUs), "2 P · 2 E · 2 HT");
-    assert_eq!(format_cpu_topology_badge(&hybrid_no_smt, UiLocale::ZhCn), "2 P 核 · 2 E 核");
-    assert_eq!(format_cpu_topology_badge(&hybrid_no_smt, UiLocale::EnUs), "2 P-Cores · 2 E-Cores");
-    assert_eq!(format_cpu_topology_badge(&homo_smt, UiLocale::ZhCn), "4 物理核 · 4 超线程");
-    assert_eq!(format_cpu_topology_badge(&homo_smt, UiLocale::EnUs), "4 Physical · 4 HT");
-    assert_eq!(format_cpu_topology_badge(&homo_no_smt, UiLocale::ZhCn), "4 物理核");
-    assert_eq!(format_cpu_topology_badge(&homo_no_smt, UiLocale::EnUs), "4 Cores");
-    assert_eq!(format_cpu_topology_badge(&empty_topo, UiLocale::ZhCn), "0 物理核");
-    assert_eq!(format_cpu_topology_badge(&empty_topo, UiLocale::EnUs), "0 Cores");
-    assert_eq!(format_cpu_topology_badge(&single_core, UiLocale::EnUs), "1 Core");
+    assert_eq!(
+        format_cpu_topology_badge(&hybrid_smt, UiLocale::ZhCn),
+        "2 P 核 · 2 E 核 · 2 超线程"
+    );
+    assert_eq!(
+        format_cpu_topology_badge(&hybrid_smt, UiLocale::EnUs),
+        "2 P · 2 E · 2 HT"
+    );
+    assert_eq!(
+        format_cpu_topology_badge(&hybrid_no_smt, UiLocale::ZhCn),
+        "2 P 核 · 2 E 核"
+    );
+    assert_eq!(
+        format_cpu_topology_badge(&hybrid_no_smt, UiLocale::EnUs),
+        "2 P-Cores · 2 E-Cores"
+    );
+    assert_eq!(
+        format_cpu_topology_badge(&homo_smt, UiLocale::ZhCn),
+        "4 物理核 · 4 超线程"
+    );
+    assert_eq!(
+        format_cpu_topology_badge(&homo_smt, UiLocale::EnUs),
+        "4 Physical · 4 HT"
+    );
+    assert_eq!(
+        format_cpu_topology_badge(&homo_no_smt, UiLocale::ZhCn),
+        "4 物理核"
+    );
+    assert_eq!(
+        format_cpu_topology_badge(&homo_no_smt, UiLocale::EnUs),
+        "4 Cores"
+    );
+    assert_eq!(
+        format_cpu_topology_badge(&empty_topo, UiLocale::ZhCn),
+        "0 物理核"
+    );
+    assert_eq!(
+        format_cpu_topology_badge(&empty_topo, UiLocale::EnUs),
+        "0 Cores"
+    );
+    assert_eq!(
+        format_cpu_topology_badge(&single_core, UiLocale::EnUs),
+        "1 Core"
+    );
 
     // Rule 1 check: homogeneous+SMT MUST label `p_core_ids` as Physical, NEVER P-Cores!
     assert_eq!(
@@ -350,8 +392,14 @@ fn topology_badges_and_binding_labels_cover_hybrid_and_homogeneous_architectures
     );
 
     // Empty / None / full online -> Auto; stale offline IDs or empty topo must not falsely match Auto.
-    assert_eq!(format_cpu_binding_button_label(None, &empty_topo, UiLocale::ZhCn), "CPU：自动");
-    assert_eq!(format_cpu_binding_button_label(Some(&[]), &hybrid_smt, UiLocale::EnUs), "CPU: Auto");
+    assert_eq!(
+        format_cpu_binding_button_label(None, &empty_topo, UiLocale::ZhCn),
+        "CPU：自动"
+    );
+    assert_eq!(
+        format_cpu_binding_button_label(Some(&[]), &hybrid_smt, UiLocale::EnUs),
+        "CPU: Auto"
+    );
     assert_eq!(
         format_cpu_binding_button_label(Some(&[0, 1, 99]), &single_core, UiLocale::EnUs),
         "CPU: 0-1,99"
@@ -387,7 +435,14 @@ fn topology_badges_and_binding_labels_cover_hybrid_and_homogeneous_architectures
     );
 
     // Strict single-language purity across all topology and binding outputs.
-    for topo in [&hybrid_smt, &hybrid_no_smt, &homo_smt, &homo_no_smt, &empty_topo, &single_core] {
+    for topo in [
+        &hybrid_smt,
+        &hybrid_no_smt,
+        &homo_smt,
+        &homo_no_smt,
+        &empty_topo,
+        &single_core,
+    ] {
         for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
             assert_pure(loc, &format_cpu_topology_badge(topo, loc));
             for bound in [
@@ -439,8 +494,14 @@ fn freq_chips_tooltips_badges_and_waydroid_notes_are_locale_pure_and_well_formed
         for cpu in [&p_cpu, &e_cpu, &ht_p, &ht_e] {
             for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
                 let tip = format_core_chip_tooltip(cpu, is_hybrid, loc);
-                assert!(!tip.ends_with(' '), "trailing whitespace in tooltip: {tip:?}");
-                assert!(!tip.starts_with(' '), "leading whitespace in tooltip: {tip:?}");
+                assert!(
+                    !tip.ends_with(' '),
+                    "trailing whitespace in tooltip: {tip:?}"
+                );
+                assert!(
+                    !tip.starts_with(' '),
+                    "leading whitespace in tooltip: {tip:?}"
+                );
                 assert_pure(loc, &tip);
             }
         }

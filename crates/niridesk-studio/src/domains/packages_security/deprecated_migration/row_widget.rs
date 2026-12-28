@@ -268,7 +268,7 @@ pub(super) fn build_migration_row(
                 return;
             };
             let coord_launch = coord_u.clone();
-            let toast_w = coord_u.toast_overlay.downgrade();
+            let toast_w = coord_u.toast_overlay.clone();
             let expected_gen = coord_u.generation();
             gtk4::gio::AppInfo::launch_default_for_uri_async(
                 &url,

@@ -327,6 +327,7 @@ pub(super) async fn hydrate_all_domains_async(
             wp_lib.backends = backends;
         }
         let desktop_apps = scan_desktop_apps();
+        let desktop_index = crate::domains::DesktopAppIndex::from_apps(&desktop_apps);
         let caches = inspect_user_caches();
         let snaps = snap_mgr_c.list_snapshots().unwrap_or_default();
         let swatches = load_swatches_json(&default_color_swatches_json_path());
@@ -338,7 +339,7 @@ pub(super) async fn hydrate_all_domains_async(
         let cpu_topology = detect_cpu_topology();
         (
             wp_lib,
-            desktop_apps,
+            (desktop_apps, desktop_index),
             caches,
             snaps,
             swatches,
@@ -424,7 +425,7 @@ pub(super) async fn hydrate_all_domains_async(
 
     if let Ok((
         wp_lib,
-        apps,
+        (apps, index),
         caches,
         snaps,
         swatches,
@@ -438,6 +439,7 @@ pub(super) async fn hydrate_all_domains_async(
     {
         data.wallpaper_library = wp_lib;
         data.desktop_apps = apps;
+        data.desktop_index = index;
         data.cache_inspection = caches;
         data.snapshots = snaps;
         data.color_swatches = swatches;

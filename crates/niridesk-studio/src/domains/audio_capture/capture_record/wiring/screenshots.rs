@@ -68,7 +68,7 @@ fn wire_open_folder(
             move |target| {
                 let uri = gtk4::gio::File::for_path(&target).uri();
                 let coord_launch = coord_done.clone();
-                let toast_w = coord_done.toast_overlay.downgrade();
+                let toast_w = coord_done.toast_overlay.clone();
                 let expected_gen = coord_done.generation();
                 gtk4::gio::AppInfo::launch_default_for_uri_async(
                     &uri,

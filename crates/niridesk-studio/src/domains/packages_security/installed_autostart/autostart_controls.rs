@@ -14,12 +14,14 @@ use niridesk_sys::{
 };
 
 use super::autostart_and_pacman::autostart_toggle_toast;
-use crate::domains::{DomainCoordinator, make_pill_button, set_pointer};
+use crate::domains::{coordinator::Feedback, make_pill_button, set_pointer};
 use crate::runtime::StudioRuntime;
 
 #[derive(Default)]
 pub(in crate::domains::packages_security) struct AutostartState {
     pub(super) entries: RefCell<Vec<AutostartEntry>>,
+    pub(super) changed: crate::runtime::applications::Changes,
+    pub(super) ready: Cell<bool>,
     generation: Cell<u64>,
     writing: Cell<bool>,
     refresh: RefCell<Option<Weak<dyn Fn()>>>,
@@ -49,7 +51,9 @@ impl AutostartState {
         rows: Vec<AutostartEntry>,
     ) {
         if !self.writing.get() && generation == self.generation.get() {
+            self.ready.set(true);
             *self.entries.borrow_mut() = rows;
+            self.changed.emit();
         }
     }
 
@@ -62,8 +66,10 @@ impl AutostartState {
         self.start_scan();
         self.writing.set(false);
         if let Some(rows) = rows {
+            self.ready.set(true);
             *self.entries.borrow_mut() = rows;
         }
+        self.changed.emit();
     }
 }
 
@@ -111,15 +117,14 @@ fn failure_message(error: &SystemOpsError, action: Action, loc: UiLocale) -> &'s
     }
 }
 
-/// The optional callback refreshes the popover and its row in place. The list needs a
-/// full render instead, because Undo can remove the last definition of an entry.
+/// The dialog observes individual state changes. The full login list also
+/// needs a render when Undo removes the last definition of an entry.
 pub(super) struct LoginControl<'a> {
     pub id: &'a str,
     pub title: &'a str,
     pub entry: Option<&'a AutostartEntry>,
     pub app: Option<&'a DesktopAppEntry>,
     pub state: &'a Rc<AutostartState>,
-    pub refresh_popover: Option<Rc<dyn Fn()>>,
 }
 
 impl LoginControl<'_> {
@@ -128,7 +133,7 @@ impl LoginControl<'_> {
         row: &gtk4::Box,
         label: &gtk4::Label,
         rt: &StudioRuntime,
-        coord: &DomainCoordinator,
+        feedback: Feedback,
         loc: UiLocale,
     ) {
         let sw = gtk4::Switch::builder()
@@ -139,18 +144,18 @@ impl LoginControl<'_> {
             &[label.upcast_ref()],
         )]);
         set_pointer(&sw);
-        sw.set_tooltip_text(Some(tr(
+        sw.update_property(&[gtk4::accessible::Property::Description(tr(
             loc,
             "设置下次登录时是否启动",
             "Start at the next login",
-        )));
+        ))]);
         let undo = make_pill_button(tr(loc, "撤销", "Undo"), false);
         undo.set_visible(self.entry.is_some_and(|e| e.can_undo));
-        undo.set_tooltip_text(Some(tr(
+        undo.update_property(&[gtk4::accessible::Property::Description(tr(
             loc,
             "恢复此应用上次更改前的自启配置",
             "Restore this app’s previous login file",
-        )));
+        ))]);
         row.append(&undo);
         row.append(&sw);
         let linked = self
@@ -162,7 +167,7 @@ impl LoginControl<'_> {
             } else {
                 tr(loc, "只读预览模式", "Read-only preview")
             };
-            sw.set_tooltip_text(Some(reason));
+            sw.update_property(&[gtk4::accessible::Property::Description(reason)]);
             sw.set_sensitive(false);
             undo.set_sensitive(false);
             return;
@@ -175,20 +180,22 @@ impl LoginControl<'_> {
             let suppress = Rc::clone(&suppress);
             let state = Rc::clone(self.state);
             let rt = rt.clone();
-            let coord = coord.clone();
             let id = self.id.to_owned();
             let title = self.title.to_owned();
             let app = self.app.cloned();
-            let refresh = self.refresh_popover;
+            let from_list = app.is_none();
             Rc::new(move |action: Action| {
                 let (Some(switch), Some(button)) = (sw.upgrade(), undo.upgrade()) else {
                     return;
                 };
+                if !feedback.current() {
+                    return;
+                }
                 if !state.begin_write() {
                     suppress.set(true);
                     switch.set_active(switch.state());
                     suppress.set(false);
-                    coord.toast(tr(
+                    feedback.toast(tr(
                         loc,
                         "正在保存自启设置，请稍后重试。",
                         "Saving login settings. Try again shortly.",
@@ -198,13 +205,11 @@ impl LoginControl<'_> {
                 switch.set_sensitive(false);
                 button.set_sensitive(false);
                 let (id_bg, app) = (id.clone(), app.clone());
-                let (id, title) = (id.clone(), title.clone());
-                let (sw, undo) = (sw.clone(), undo.clone());
-                let (state, suppress) = (Rc::clone(&state), Rc::clone(&suppress));
-                let done = coord.clone();
-                let refresh = refresh.clone();
-                coord.spawn_scoped(
-                    &rt,
+                let title = title.clone();
+                let state = state.clone();
+                let done = feedback.clone();
+                let hold = gtk4::gio::Application::default().map(|app| app.hold());
+                rt.spawn_on_main(
                     async move {
                         tokio::task::spawn_blocking(move || {
                             let result = match action {
@@ -218,6 +223,7 @@ impl LoginControl<'_> {
                         .await
                     },
                     move |response| {
+                        let _hold = hold;
                         let message = match response {
                             Ok((result, rows)) => {
                                 state.finish_write(Some(rows));
@@ -246,27 +252,7 @@ impl LoginControl<'_> {
                                 .to_owned()
                             }
                         };
-                        if let (Some(sw), Some(undo), Some(sync)) =
-                            (sw.upgrade(), undo.upgrade(), refresh)
-                        {
-                            let entry = state
-                                .entries
-                                .borrow()
-                                .iter()
-                                .find(|e| e.desktop_id == id)
-                                .cloned();
-                            let active = entry.as_ref().is_some_and(|e| e.enabled);
-                            suppress.set(true);
-                            sw.set_active(active);
-                            sw.set_state(active);
-                            suppress.set(false);
-                            sw.set_sensitive(!entry.as_ref().is_some_and(|e| {
-                                e.restriction == Some(AutostartRestriction::LinkedFile)
-                            }));
-                            undo.set_visible(entry.is_some_and(|e| e.can_undo));
-                            undo.set_sensitive(true);
-                            sync();
-                        } else {
+                        if from_list && done.current() {
                             state.render();
                         }
                         done.toast(&message);
@@ -294,9 +280,16 @@ mod tests {
     fn sample() -> AutostartEntry {
         AutostartEntry {
             desktop_id: "demo.desktop".into(),
-            name: "Sample".into(), comment: String::new(), icon: None, exec: "demo".into(),
-            enabled: true, restriction: None, can_undo: true, is_system_provided: false,
-            user_override_path: None, source_path: "demo.desktop".into(),
+            name: "Sample".into(),
+            comment: String::new(),
+            icon: None,
+            exec: "demo".into(),
+            enabled: true,
+            restriction: None,
+            can_undo: true,
+            is_system_provided: false,
+            user_override_path: None,
+            source_path: "demo.desktop".into(),
         }
     }
 
@@ -323,12 +316,22 @@ mod tests {
     fn autostart_restrictions_and_failures_stay_localized() {
         use AutostartRestriction::*;
         for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
-            for reason in [OtherDesktop, MissingExecutable, SkippedByGenerator, MissingType, LinkedFile] {
+            for reason in [
+                OtherDesktop,
+                MissingExecutable,
+                SkippedByGenerator,
+                MissingType,
+                LinkedFile,
+            ] {
                 validate_single_language_copy(loc, restriction_caption(reason, loc)).unwrap();
             }
-            for error in [SystemOpsError::Validation("external".into()), SystemOpsError::PermissionDenied("external".into())] {
+            for error in [
+                SystemOpsError::Validation("external".into()),
+                SystemOpsError::PermissionDenied("external".into()),
+            ] {
                 for action in [Action::Undo, Action::Set(false)] {
-                    validate_single_language_copy(loc, failure_message(&error, action, loc)).unwrap();
+                    validate_single_language_copy(loc, failure_message(&error, action, loc))
+                        .unwrap();
                 }
             }
         }

@@ -88,7 +88,6 @@ pub(super) fn build(
                         let text = package_caption(owner.name(), &state.installed_pkgs.borrow());
                         caption.add_css_class("nd-user-content");
                         caption.set_label(&text);
-                        caption.set_tooltip_text(Some(&text));
                         card.append(&remove_button(
                             Request::Desktop(owner),
                             &runtime,

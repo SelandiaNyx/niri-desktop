@@ -14,8 +14,8 @@ use niridesk_sys::{
     MangoHudPosition, MangoHudPreset, MangoHudStatus, NiriClient, NiriSnapshotManager,
     PerfOrchestrator, PerfPolicyConfig, RemoteSecurityReport, ScreenRecorderController,
     StorageOverview, UserCacheInspection, WallpaperBackendController, WallpaperStateFile,
-    default_mangohud_config_path, load_cpu_affinity_prefs, load_gpu_app_routing_prefs,
-    load_user_desktop_state, parse_niri_keybinds, read_system_timezone, state_root_dir,
+    default_mangohud_config_path, load_user_desktop_state, parse_niri_keybinds,
+    read_system_timezone, state_root_dir,
 };
 
 use crate::runtime::hydrate::{build_fast_seed_wallpaper_library, resolve_best_niri_config_path};
@@ -119,8 +119,7 @@ impl StudioRuntime {
         let snapshots = Vec::new();
         let color_swatches = Vec::new();
         let notification_rules = Vec::new();
-        let gpu_app_prefs = load_gpu_app_routing_prefs(&state_dir);
-        let cpu_affinity_prefs = load_cpu_affinity_prefs(&state_dir);
+        let applications = crate::runtime::applications::Seed::load(&state_dir);
         let optional_tools = Vec::new();
 
         let system_timezone = read_system_timezone();
@@ -176,6 +175,7 @@ impl StudioRuntime {
             input_kdl,
             hidraw_devices: None,
             desktop_apps: Vec::new(),
+            desktop_index: Default::default(),
             default_apps: HashMap::new(),
             audio_snapshot: AudioSnapshot::default(),
             color_swatches,
@@ -203,9 +203,7 @@ impl StudioRuntime {
             },
             telemetry: None,
             top_cpu_procs: Vec::new(),
-            gpu_app_prefs,
             cpu_topology: CpuTopologyInfo::default(),
-            cpu_affinity_prefs,
             storage_overview: StorageOverview {
                 mounts: Vec::new(),
                 nvme_thermals: Vec::new(),
@@ -262,6 +260,7 @@ impl StudioRuntime {
         };
 
         PreparedStudio {
+            applications,
             read_only_mode,
             services,
             theme: theme_cfg,

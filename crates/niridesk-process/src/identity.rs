@@ -205,6 +205,13 @@ impl ProcessTarget {
         Ok(fd)
     }
 
+    /// Compare the executable sampled from procfs with metadata obtained from
+    /// an independent launch path. This is a matching hint only. Every operation
+    /// still revalidates the complete process identity against a fresh pidfd.
+    pub fn executable_matches(self, file: &fs::Metadata) -> bool {
+        file.is_file() && self.exe_device == file.dev() && self.exe_inode == file.ino()
+    }
+
     pub fn verify(self) -> Result<(), TargetError> {
         self.checked_handle(active_uid()?).map(drop)
     }

@@ -30,6 +30,7 @@
 //! `exports_system`, `exports_desktop`) and re-exported verbatim so the public API is unchanged.
 
 pub mod ai;
+pub mod app_preferences;
 pub mod app_store_and_netsec;
 pub mod apps_and_store;
 pub mod arch_maintenance;
@@ -46,6 +47,7 @@ pub mod db;
 pub mod dbus_services;
 pub mod deep_kernel;
 pub mod desktop_appearance;
+mod desktop_launch;
 pub mod desktop_modes;
 pub mod device_tree;
 pub mod fcitx5_manager;

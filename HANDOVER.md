@@ -24,6 +24,7 @@
 | 工作区规模 | Rust 2024，17 个 Crate。`niridesk-process` 同时提供库和调度助手。完整职责见 [模块地图](docs/FILE_MAP.md)。 |
 | ABI 与链接边界 | `Niri >= 26.04`、`gtk4 >= 4.12`、`gtk4-layer-shell >= 1.0`、`libadwaita >= 1.5`（仅 `niridesk-studio`）；全部 10 个二进制 `0` `libddcutil`；`niridesk-stage` `0` GTK/GDK/Pixbuf/Cairo/Pango/MPV/tokio 链接；`niridesk-{lock,greeter,scheduler}` `0` `libgtk-4`/`libgdk-4`/`libadwaita` 链接 |
 | 进程控制 | 界面持有采样身份。`niridesk-scheduler` 须由系统安装。未安装时提高优先级会明确提示。尚未在正式桌面执行真实授权或系统写入。 |
+| 应用控制 | 软件和性能页共用应用记录与控制面板。设置保存、当前窗口动作和软件包事务分别核验。运行窗口仅开放已确认归属的操作。[架构第 10 节](docs/ARCHITECTURE.md#10-单应用控制) |
 | 常驻双进程分工 | `niridesk-shell`（默认 `VulkanFirst` + `StageUiResidencePolicy::BalancedResident`）+ `niridesk-stage --role full`（`1.7 MiB` 单 `EGL 1.5 / GLES 3.2` 光学舞台，统一接管 4K 静态壁纸与单边 `niridesk-stage-rail` 5 岛/`UnifiedSpine`、活跃投屏胶囊、`dlopen` 文字图集、48 槽 Hash 增量 HiDPI 图标缓存与严格 **Idle 0 FPS**；接管后 `niridesk-shell` 自动 `unrealize` GTK4 5 岛，`dmabuf_fds = 0`） |
 | 实机内存与 CPU | 参考主机的历史测量见 [验证记录](VALIDATION.md)。正式桌面与嵌套会话的指标分开记录。 |
 | Studio 与 Omni-Ray | 11 页使用相同视觉体系，19 套主题支持深浅两种模式。卡片用稳定标识注册，须同时检查 Studio 搜索与 Omni-Ray 的 `>` 跳转。 |
@@ -51,6 +52,7 @@
   - `niridesk-stage` 现已内置 `output_manager.rs`（`wl_output` v4 元数据 + `Primary|Focused|All` 策略 + 次级表面对账，单屏 0 额外表面）与 `wayland_host/multi_output.rs`，并通过全量单测、`--self-test` 10/10 与无头嵌套 Niri `SetOutputPolicy` 往返。因参考校准机仅接单台物理显示器，**物理异构双屏/不同刷新率与热插拔实机验收仍处于待硬件核验（Unverified on physical multi-monitor）状态**。
 - **软件管理**。原生软件的安装、卸载、孤儿清理与缓存清理先核对候选再鉴权。系统升级单独审阅。在线检查外部软件来源需用户选择名称并同意。社区软件配方由当前用户在交互式终端执行，仍须信任第三方代码。
 - **回退与故障范围**。自启撤销只还原一份桌面条目，目标被外部修改时拒绝覆盖。软件包预览不等于事务回滚。真实系统升级、快照还原和第三方构建留给可丢弃的安装环境验证。
+- **安卓应用**。保存启动器偏好不会修改容器或现有安卓进程。不可根据模糊名称或一组未复查的进程号请求管理员权限。仍需单独验证真实容器及授权路径。
 - **交互延迟**。冷启动可能出现单次延迟超限。查看 `report.json` 中的 `peak_operation` 和 `peak_index` 定位，保留失败样本并记录环境，完整阈值见 [压测规范](VALIDATION.md)。
 - 历史重构与压测按版本归档在 [CHANGELOG.md](CHANGELOG.md)，只在这里维护尚需行动的事项。
 
@@ -58,4 +60,4 @@
 
 ## 5. 下一阶段演进入口
 
-沿 [路线图](docs/ROADMAP.md) 优先打通可验证的配置与运行态控制。每项操作应能在 Studio 内预览、确认、看到真实结果并处理失败。优先覆盖应用归属、服务管理与配置恢复，再做多屏、多显卡和可丢弃系统的发布验收。
+沿 [路线图](docs/ROADMAP.md) 优先打通可验证的配置与运行态控制。每项操作应能在 Studio 内预览、确认、看到真实结果并处理失败。优先覆盖桌面后台存储、容器调度、服务管理与配置恢复，再做多屏、多显卡和可丢弃系统的发布验收。

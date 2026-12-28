@@ -12,23 +12,16 @@
 //!   without creating, truncating, or deleting host files. Notification migration is gated by
 //!   `LEGACY_NOTIF_MIGRATION_KEY` in SQLite metadata so repeated invocations remain idempotent.
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use serde::Deserialize;
 
 use crate::db::{NewNotification, StateStore, state_root_dir};
 
-use super::super::{AppsStoreError, GpuLaunchMode};
+use super::super::AppsStoreError;
 use super::UserDesktopState;
 
 pub(super) const LEGACY_NOTIF_MIGRATION_KEY: &str = "migrated_legacy_notification_history_v1";
-
-#[derive(Deserialize)]
-struct LegacyGpuPrefItem {
-    #[serde(default)]
-    mode: String,
-}
 
 #[derive(Deserialize)]
 struct LegacyNotificationItem {
@@ -72,12 +65,7 @@ pub fn load_user_desktop_state_from(state_dir: &Path) -> UserDesktopState {
     let power = read_json_or_default(&state_dir.join("power.json"));
     let night_light = read_json_or_default(&state_dir.join("night-light.json"));
 
-    let raw_gpu: HashMap<String, LegacyGpuPrefItem> =
-        read_json_or_default(&state_dir.join("gpu_app_prefs.json"));
-    let gpu_app_prefs = raw_gpu
-        .into_iter()
-        .map(|(k, v)| (k, GpuLaunchMode::from_legacy_str(&v.mode)))
-        .collect();
+    let gpu_app_prefs = crate::app_preferences::diagnostic_gpu_records(state_dir);
 
     UserDesktopState {
         language,

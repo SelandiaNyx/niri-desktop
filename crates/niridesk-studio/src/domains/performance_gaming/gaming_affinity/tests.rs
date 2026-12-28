@@ -3,7 +3,7 @@
 //! - **Owns**: Pure single-language and edge-case tests for `format_cpu_topology_badge`,
 //!   `format_cpu_binding_button_label`, `format_custom_env_button_label`,
 //!   `mangohud_preset_copy`, and `mangohud_position_label`.
-//! - **Does NOT own**: `cpu_affinity_popover::sanitize` tests (`cpu_affinity_popover/tests.rs`).
+//! - **Does NOT own**: `cpu_editor::sanitize` tests (`cpu_editor/tests.rs`).
 
 use std::collections::HashSet;
 
@@ -11,9 +11,9 @@ use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{CpuCoreClass, CpuTopologyInfo, LogicalCpuInfo, MangoHudPosition, MangoHudPreset};
 
-use super::cpu_affinity_commit::normalize_cpu_binding;
-use super::cpu_affinity_popover::{format_cpu_binding_button_label, format_cpu_topology_badge};
-use super::custom_env::format_custom_env_button_label;
+use crate::domains::app_controls::normalize_cpu_binding;
+use crate::domains::app_controls::cpu_editor::{format_cpu_binding_button_label, format_cpu_topology_badge};
+use crate::domains::app_controls::custom_env::format_custom_env_button_label;
 use super::mangohud_card::{mangohud_position_label, mangohud_preset_copy};
 
 type LocaleExpectation<'a> = (UiLocale, &'a str, &'static str);

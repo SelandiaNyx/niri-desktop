@@ -32,6 +32,7 @@ pub const APP_LAUNCH_PROFILES_FILENAME: &str = "app_launch_profiles.json";
 pub(super) const MAX_HWDATA_IDS_BYTES: u64 = 8 * 1024 * 1024;
 pub(super) const MAX_PROFILE_JSON_BYTES: u64 = 2 * 1024 * 1024;
 pub(super) const MAX_CUSTOM_ENV_VALUE_BYTES: usize = 4096;
+pub(crate) const MAX_CUSTOM_ENV_OVERRIDES: usize = 128;
 pub(super) const MAX_CUSTOM_ENV_NAME_BYTES: usize = 128;
 
 pub use launch_profiles::{

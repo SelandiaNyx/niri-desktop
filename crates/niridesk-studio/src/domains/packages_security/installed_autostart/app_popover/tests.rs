@@ -18,9 +18,10 @@ use super::super::helpers::{
     format_compact_cpu_pin_badge, matching_cpu_preset,
 };
 use super::sanitize::{
-    MAX_APP_TITLE_CHARS, MAX_DESKTOP_ID_CHARS, MAX_ERROR_CHARS, sanitize_display_text,
-    validate_app_desktop_id,
+    MAX_APP_TITLE_CHARS, MAX_DESKTOP_ID_CHARS, sanitize_display_text,
 };
+use niridesk_sys::validate_desktop_id as validate_app_desktop_id;
+const MAX_ERROR_CHARS: usize = 200;
 
 const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
@@ -257,7 +258,7 @@ fn validate_app_desktop_id_rejects_all_bidi_controls_dots_case_and_sanitizes_err
     for invalid in bad_ids {
         let err = validate_app_desktop_id(&invalid)
             .expect_err(&format!("expected rejection for {invalid:?}"));
-        let clean = sanitize_display_text(&err, MAX_ERROR_CHARS);
+        let clean = sanitize_display_text(&err.to_string(), MAX_ERROR_CHARS);
         assert!(!clean.is_empty(), "sanitized error must remain informative");
         assert!(clean.chars().count() <= MAX_ERROR_CHARS);
         assert!(
@@ -446,7 +447,7 @@ fn cpu_presets_and_badges_handle_hybrid_uniform_single_core_and_unsorted_slices(
 }
 
 #[test]
-fn validate_app_desktop_id_enforces_length_boundary_and_unicode_whitespace() {
+fn label_truncation_is_independent_of_identity_and_unicode_whitespace_checks() {
     let suffix = ".desktop";
     let exact_len_id = format!("{}{suffix}", "a".repeat(MAX_DESKTOP_ID_CHARS - suffix.len()));
     assert_eq!(exact_len_id.chars().count(), MAX_DESKTOP_ID_CHARS);
@@ -457,10 +458,8 @@ fn validate_app_desktop_id_enforces_length_boundary_and_unicode_whitespace() {
 
     let over_len_id = format!("a{exact_len_id}");
     assert_eq!(over_len_id.chars().count(), MAX_DESKTOP_ID_CHARS + 1);
-    assert!(
-        validate_app_desktop_id(&over_len_id).is_err(),
-        "desktop_id exceeding MAX_DESKTOP_ID_CHARS must be rejected"
-    );
+    assert!(validate_app_desktop_id(&over_len_id).is_ok());
+    assert_eq!(sanitize_display_text(&over_len_id,MAX_DESKTOP_ID_CHARS).chars().count(),MAX_DESKTOP_ID_CHARS);
 
     for ws in [
         '\u{1680}', '\u{2000}', '\u{2028}', '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',

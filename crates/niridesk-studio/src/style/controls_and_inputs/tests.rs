@@ -247,6 +247,7 @@ fn submodule_concatenation_is_byte_identical_and_preserves_order() {
         ".nd-stream-row:hover",
         ".nd-archetype-card.selected",
         ".nd-wallpaper-tile.selected",
+        ".nd-app-sheet, .nd-app-sheet headerbar",
         ".nd-pill-btn.icon-only",
         ".nd-action-primary:hover",
         ".nd-action-danger:hover",

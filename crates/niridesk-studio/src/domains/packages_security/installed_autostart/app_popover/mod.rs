@@ -1,24 +1,9 @@
-//! Per-app inline manage popover (Autostart switch, GPU routing, dynamic CPU core affinity) for
-//! `packages_security::installed_autostart`.
-//!
-//! - **Owns**:
-//!   - `mod.rs`: Popover shell, header labels, weak-ref row-badge sync callback, and section assembly.
-//!   - `sanitize.rs`: Display text Bidi/control sanitization and desktop ID validation wrapper.
-//!   - `autostart_section.rs`: XDG autostart toggle section with off-thread persistence.
-//!   - `gpu_section.rs`: Optimistic GPU routing pill selector with rollback and generation guard.
-//!   - `package_section.rs`: Lazy package ownership query and shared removal review.
-//!   - `cpu_section.rs`: Dynamic CPU core affinity preset selector (native + Waydroid paths).
-//!   - `tests.rs`: Pure unit tests for sanitization and desktop ID validation.
-//! - **Does NOT own**: Desktop app row list (`desktop_apps_tab.rs`), autostart/pacman tabs
-//!   (`autostart_and_pacman.rs`), or `niridesk-sys` persistence implementations.
-//! - **Safety & lifecycle**: All widget captures inside sibling/async closures use `glib::WeakRef`
-//!   so destroyed popovers never leak or retain strong cycles; desktop IDs are validated via
-//!   `niridesk_sys::validate_desktop_id` before any backend call; blocking I/O runs strictly inside
-//!   `tokio::task::spawn_blocking`; untrusted titles, IDs, and errors are sanitized before display.
+//! Installed application dialog. Reuse the same persisted routing, history
+//! and live window controls as the performance page. Package ownership and
+//! autostart are independent of each other and of the window manager.
 
 mod autostart_section;
 mod cpu_section;
-mod gpu_section;
 mod package_section;
 mod sanitize;
 #[cfg(test)]
@@ -26,34 +11,69 @@ mod tests;
 
 use std::rc::Rc;
 
+use crate::domains::app_controls::Controls;
 use gtk4::prelude::*;
-use niridesk_ipc::UiLocale;
-use niridesk_sys::{DesktopAppEntry, GpuLaunchMode};
+use libadwaita::prelude::AdwDialogExt;
+use niridesk_design::tr;
 
 use self::autostart_section::build_autostart_section;
 use self::cpu_section::build_cpu_section;
-use self::gpu_section::build_gpu_section;
 use self::sanitize::{MAX_APP_TITLE_CHARS, MAX_DESKTOP_ID_CHARS, sanitize_display_text};
 use super::super::shared::{AppControlShared, DomainSyncHooks};
-use super::desktop_apps_tab::refresh_desktop_row_status;
 use crate::domains::{DomainCoordinator, app_icon_widget, configure_ellipsize};
-use crate::runtime::StudioRuntime;
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_app_manage_popover(
-    manage_btn: &gtk4::MenuButton,
-    status_box_weak: &glib::WeakRef<gtk4::Box>,
-    app: &DesktopAppEntry,
+/// Software and performance both call this entrypoint. The activation
+/// borrows only view models and weak window handles. Dropping the row leaves
+/// an already presented editor usable during a catalog refresh.
+pub(in crate::domains::packages_security) fn manage_button(
+    controls: &Rc<Controls>,
     shared: &AppControlShared,
     hooks: &DomainSyncHooks,
-    rt: &StudioRuntime,
     coord: &DomainCoordinator,
-    loc: UiLocale,
-) -> gtk4::Popover {
-    let popover = gtk4::Popover::builder()
-        .has_arrow(true)
-        .autohide(true)
+) -> gtk4::Button {
+    let loc = controls.loc;
+    let button = gtk4::Button::builder()
+        .label(tr(loc, "控制", "Manage"))
+        .valign(gtk4::Align::Center)
         .build();
+    button.add_css_class("nd-pill-btn");
+    crate::domains::set_pointer(&button);
+    controls.describe(
+        &button,
+        tr(
+            loc,
+            "查看窗口、自启和启动设置",
+            "Manage windows, login and launch settings",
+        ),
+    );
+    let (controls, shared, hooks, coord) = (
+        controls.clone(),
+        shared.clone(),
+        hooks.clone(),
+        coord.clone(),
+    );
+    button.connect_clicked(move |anchor| {
+        controls.present(
+            anchor,
+            tr(loc, "应用控制", "Application controls"),
+            |local, dialog| {
+                // Window and package information arrives asynchronously. Reserve
+                // room so a button cannot move under the pointer during a click.
+                dialog.set_content_height(492);
+                build_app_controls(local, &shared, &hooks, &coord)
+            },
+        );
+    });
+    button
+}
+
+fn build_app_controls(
+    controls: &Rc<Controls>,
+    shared: &AppControlShared,
+    hooks: &DomainSyncHooks,
+    coord: &DomainCoordinator,
+) -> gtk4::Box {
+    let (app, rt, loc) = (&controls.app, &controls.rt, controls.loc);
 
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     root.add_css_class("nd-cpu-popover-body");
@@ -82,88 +102,54 @@ pub(super) fn build_app_manage_popover(
 
     title_col.append(&app_lbl);
     title_col.append(&id_lbl);
+    controls.help_on(&id_lbl);
     head.append(&title_col);
+    head.append(&controls.launch_button());
     root.append(&head);
 
-    // Weak widget refs eliminate the per-popover `manage_btn -> popover -> closure -> manage_btn` cycle.
-    let sync_row_badges: Rc<dyn Fn()> = {
-        let sb_w = status_box_weak.clone();
-        let mb_w = manage_btn.downgrade();
-        let did = app.desktop_id.clone();
-        let prefers_dgpu = app.prefers_dgpu;
-        let shared_c = shared.clone();
-        Rc::new(move || {
-            let (Some(sb_w), Some(mb_w)) = (sb_w.upgrade(), mb_w.upgrade()) else {
-                return;
-            };
-            let auto_on = shared_c
-                .autostart.entries
-                .borrow()
-                .iter()
-                .any(|e| e.desktop_id == did && e.enabled);
-            let gpu_m = shared_c
-                .gpu_prefs
-                .borrow()
-                .get(&did)
-                .copied()
-                .unwrap_or(GpuLaunchMode::Auto);
-            let cpus = shared_c.cpu_prefs.borrow().get(&did).cloned();
-            let topo = shared_c.cpu_topo.borrow();
-            refresh_desktop_row_status(
-                &sb_w,
-                &mb_w,
-                prefers_dgpu,
-                auto_on,
-                gpu_m,
-                cpus.as_deref(),
-                &topo,
-                loc,
-            );
-        })
-    };
-
-    let auto_card = build_autostart_section(
-        app,
-        &app_title,
+    let pages = gtk4::Stack::builder().vhomogeneous(false).build();
+    let weak = pages.downgrade();
+    let tabs = crate::domains::build_segmented(
+        &[
+            ("overview", tr(loc, "概览", "Overview"), None),
+            ("settings", tr(loc, "启动设置", "Launch settings"), None),
+        ],
+        "overview",
+        move |name| {
+            if let Some(pages) = weak.upgrade() {
+                pages.set_visible_child_name(name);
+            }
+        },
+    );
+    root.append(&tabs.container);
+    let overview = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    overview.append(&controls.windows());
+    overview.append(&build_autostart_section(controls, &app_title, shared));
+    overview.append(&package_section::build(
+        &app.desktop_path,
         shared,
-        Rc::clone(&sync_row_badges),
+        hooks,
         rt,
         coord,
         loc,
-    );
-    root.append(&auto_card);
+    ));
+    pages.add_named(&overview, Some("overview"));
 
-    let gpu_card = build_gpu_section(
-        app,
-        &app_title,
-        shared,
-        Rc::clone(&sync_row_badges),
-        rt,
-        coord,
-        loc,
-    );
-    root.append(&gpu_card);
-
-    let cpu_card = build_cpu_section(
-        app,
-        &app_title,
-        shared,
-        sync_row_badges,
-        rt,
-        coord,
-        loc,
-    );
-    root.append(&cpu_card);
-
-    root.append(&package_section::build(&app.desktop_path, shared, hooks, rt, coord, loc));
-
-    // Keep every control reachable when affinity options or localized labels expand.
-    let scroll = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .max_content_height(420)
-        .propagate_natural_height(true)
-        .child(&root)
-        .build();
-    popover.set_child(Some(&scroll));
-    popover
+    let settings = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    let gpu = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    gpu.add_css_class("nd-inset");
+    let title = gtk4::Label::new(Some(tr(loc, "显卡运行策略", "GPU routing")));
+    title.add_css_class("nd-row-title");
+    title.set_halign(gtk4::Align::Start);
+    gpu.append(&title);
+    gpu.append(&controls.gpu_flow(true));
+    settings.append(&gpu);
+    settings.append(&build_cpu_section(controls, &shared.cpu_topo));
+    let tools = crate::domains::app_controls::build_recipe_row(controls, shared.tools, None);
+    tools.add_css_class("nd-inset");
+    settings.append(&tools);
+    pages.add_named(&settings, Some("settings"));
+    root.append(&pages);
+    root.append(&controls.history());
+    root
 }

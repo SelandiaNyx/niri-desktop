@@ -24,6 +24,7 @@
 //!   sync hooks clear themselves on `connect_destroy` so detached tabs never leak.
 
 mod app_store;
+mod application_hub;
 mod aur_onboarding;
 mod catalog_sync;
 mod containers;
@@ -31,21 +32,16 @@ mod deprecated_migration;
 mod firewall_ports;
 mod firmware_trust_ui;
 mod flatpak_sandbox;
+pub(in crate::domains) use application_hub::ApplicationHub;
 mod installed_autostart;
-mod passkey_vault;
 mod package_actions;
-mod pagination;
+mod passkey_vault;
 mod repo_upgrade;
 mod shared;
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
-
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_sys::{
-    detect_cpu_topology, probe_curated_app_store, scan_autostart_entries_for_locale,
-};
+use niridesk_sys::probe_curated_app_store;
 
 use self::app_store::build_app_store_card;
 use self::aur_onboarding::build_aur_onboarding_card;
@@ -57,10 +53,8 @@ use self::flatpak_sandbox::build_flatpak_sandbox_card;
 use self::installed_autostart::build_installed_browser_card;
 use self::passkey_vault::build_passkey_vault_card;
 use self::repo_upgrade::{build_inventory_card, build_repo_search_card};
-use self::shared::{AppControlShared, DomainSyncHooks, format_hero_pkg_badge};
-use crate::domains::{
-    DesktopAppIndex, DomainCoordinator, SubtabSpec, build_domain_frame, create_subtab_scroller,
-};
+use self::shared::format_hero_pkg_badge;
+use crate::domains::{DomainCoordinator, SubtabSpec, build_domain_frame, create_subtab_scroller};
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
 pub fn build_packages_security_domain(
@@ -117,24 +111,10 @@ pub fn build_packages_security_domain(
     let pane = frame.pane;
     let hero_badge = frame.status_badge;
 
-    let need_cpu_probe = initial.cpu_topology.all_online_ids.is_empty();
-    let shared = AppControlShared {
-        scans: Rc::default(),
-        desktop_apps: Rc::new(RefCell::new(initial.desktop_apps.clone())),
-        app_index: Rc::new(RefCell::new(DesktopAppIndex::from_apps(&initial.desktop_apps))),
-        installed_pkgs: Rc::new(RefCell::new(
-            initial.arch_packages.installed_packages.clone(),
-        )),
-        orphan_pkgs: Rc::new(RefCell::new(initial.arch_packages.orphan_packages.clone())),
-        autostart: Rc::default(),
-        gpu_prefs: Rc::new(RefCell::new(initial.gpu_app_prefs.clone())),
-        cpu_prefs: Rc::new(RefCell::new(initial.cpu_affinity_prefs.clone())),
-        cpu_topo: Rc::new(RefCell::new(initial.cpu_topology.clone())),
-        curated_entries: Rc::new(RefCell::new(Vec::new())),
-        curated_loaded: Rc::new(Cell::new(false)),
-        aur_helper: Rc::new(RefCell::new(initial.arch_packages.aur_helper.clone())),
-    };
-    let hooks = DomainSyncHooks::new(hero_badge);
+    let hub = ApplicationHub::attach(runtime, initial, coord, &outer_scroller);
+    let shared = hub.shared.clone();
+    let hooks = hub.hooks.clone();
+    hooks.hero_badge.set(Some(&hero_badge));
 
     // Sub-tab 1: "store" -> "pkg-app-store"
     let store_card = build_app_store_card(runtime, coord, &shared, &hooks, loc);
@@ -272,54 +252,27 @@ pub fn build_packages_security_domain(
     );
     containers_page.append(&live_virt_card);
 
-    // Hydrate pacman curated store, XDG autostart entries, and fallback CPU topology off the GTK
-    // main thread so switching into Domain 8 never stalls UI rendering.
-    {
-        let catalog_generation = shared.scans.current();
-        let scan_generation = shared.autostart.start_scan();
-        let shared_init = shared;
-        let hooks_init = hooks;
-        let loc_code = loc.as_code().to_string();
+    // Only the software view needs the curated catalog. Launch and login
+    // controls remain available independently of this optional probe.
+    if !shared.curated_loaded.get() {
+        let ticket = shared.scans.current();
         coord.spawn_scoped(
             runtime,
-            async move {
-                let (curated_res, auto_res, cpu_res) = tokio::join!(
-                    tokio::task::spawn_blocking(probe_curated_app_store),
-                    tokio::task::spawn_blocking(move || {
-                        scan_autostart_entries_for_locale(&loc_code)
-                    }),
-                    async move {
-                        if need_cpu_probe {
-                            tokio::task::spawn_blocking(detect_cpu_topology).await.ok()
-                        } else {
-                            None
-                        }
-                    },
-                );
-                (curated_res.ok(), auto_res.ok(), cpu_res)
-            },
-            move |(curated_opt, auto_opt, cpu_opt)| {
-                if shared_init.scans.current() == catalog_generation {
-                    if let Some(curated) = curated_opt {
-                        *shared_init.curated_entries.borrow_mut() = curated;
+            async move { tokio::task::spawn_blocking(probe_curated_app_store).await },
+            move |result| {
+                if shared.scans.current() == ticket {
+                    if let Ok(entries) = result {
+                        *shared.curated_entries.borrow_mut() = entries;
                     }
-                    shared_init.curated_loaded.set(true);
+                    shared.curated_loaded.set(true);
+                    hooks.trigger_store();
                 }
-                if let Some(entries) = auto_opt {
-                    shared_init.autostart.publish_scan(scan_generation, entries);
-                }
-                if let Some(topo) = cpu_opt {
-                    *shared_init.cpu_topo.borrow_mut() = topo;
-                }
-                hooks_init.trigger_store();
-                hooks_init.trigger_browser();
             },
         );
     }
 
     outer_scroller
 }
-
 
 #[cfg(test)]
 mod tests;

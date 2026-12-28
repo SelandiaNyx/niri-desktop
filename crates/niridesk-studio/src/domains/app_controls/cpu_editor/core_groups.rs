@@ -1,10 +1,10 @@
 //! Weak-reference selection state, quick preset buttons, and categorized P/E/HT core grid cards
-//! for the CPU affinity popover.
+//! for the CPU affinity editor.
 //!
-//! - **Owns**: [`WeakCpuPopoverState`] (stores only `gtk4::glib::WeakRef` handles to toggle
+//! - **Owns**: [`CoreSelection`] (stores only `gtk4::glib::WeakRef` handles to toggle
 //!   buttons and the selection count badge so signal closures never form strong GTK cycles),
 //!   [`build_quick_presets_flow`], and [`build_core_group`].
-//! - **Does NOT own**: popover chrome, Waydroid status notes, or commit wiring (`popover.rs`).
+//! - **Does NOT own**: editor chrome, Waydroid status notes, or commit wiring (`editor.rs`).
 //! - **Safety**: Zero strong GTK widget refs stored inside `Rc` or closures; O(1) group toggle
 //!   lookup via `HashSet`; checked `i32` grid coordinates via [`grid_position`].
 
@@ -18,9 +18,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{CpuTopologyInfo, LogicalCpuInfo};
 
-use super::formatters::{
-    format_core_chip_label, format_core_chip_tooltip, format_selection_badge,
-};
+use super::formatters::{format_core_chip_label, format_core_chip_tooltip, format_selection_badge};
 use super::sanitize::{filter_online_selection, grid_position};
 use crate::domains::{BadgeKind, make_pill_button, set_badge_state, set_pointer};
 
@@ -31,9 +29,10 @@ type WeakToggleList = Rc<RefCell<Vec<(u32, glib::WeakRef<gtk4::ToggleButton>)>>>
 /// Cycle-free reactive state shared across quick preset buttons, group toggles, and core chips.
 ///
 /// Every GTK widget reference held here is a [`glib::WeakRef`] so destroying or replacing the
-/// popover releases all toggle buttons and labels immediately without reference cycles.
+/// editor releases all toggle buttons and labels immediately without reference cycles.
 #[derive(Clone)]
-pub(super) struct WeakCpuPopoverState {
+pub(super) struct CoreSelection {
+    caption: Rc<crate::domains::app_controls::Caption>,
     selected: Rc<RefCell<HashSet<u32>>>,
     toggles: WeakToggleList,
     syncing: Rc<Cell<bool>>,
@@ -44,19 +43,21 @@ pub(super) struct WeakCpuPopoverState {
     loc: UiLocale,
 }
 
-impl WeakCpuPopoverState {
+impl CoreSelection {
     pub(super) fn new(
         initial_selected: HashSet<u32>,
         online_set: HashSet<u32>,
         total_online: usize,
         is_hybrid: bool,
         sel_badge: &gtk4::Label,
+        model: &gtk4::Label,
         loc: UiLocale,
     ) -> Self {
         Self {
             selected: Rc::new(RefCell::new(initial_selected)),
             toggles: Rc::new(RefCell::new(Vec::new())),
             syncing: Rc::new(Cell::new(false)),
+            caption: crate::domains::app_controls::Caption::new(model),
             sel_badge: sel_badge.downgrade(),
             online_set: Rc::new(online_set),
             total_online,
@@ -144,7 +145,7 @@ impl WeakCpuPopoverState {
 /// Build the quick preset `FlowBox` (`All`, `P-Cores Only`, `E-Cores Only`, `P + HT`, etc.).
 pub(super) fn build_quick_presets_flow(
     topo: &CpuTopologyInfo,
-    state: &WeakCpuPopoverState,
+    state: &CoreSelection,
     loc: UiLocale,
 ) -> gtk4::FlowBox {
     let quick_flow = gtk4::FlowBox::builder()
@@ -188,10 +189,7 @@ pub(super) fn build_quick_presets_flow(
             tr(loc, "仅物理核", "Physical Only"),
             topo.physical_core_ids(),
         );
-        add_quick_btn(
-            tr(loc, "仅超线程", "HT Only"),
-            topo.ht_thread_ids.clone(),
-        );
+        add_quick_btn(tr(loc, "仅超线程", "HT Only"), topo.ht_thread_ids.clone());
     }
     add_quick_btn(tr(loc, "清空勾选", "Clear"), Vec::new());
     quick_flow
@@ -204,7 +202,7 @@ pub(super) fn build_core_group(
     badge_kind: BadgeKind,
     group_cpus: &[&LogicalCpuInfo],
     empty_msg: &str,
-    state: &WeakCpuPopoverState,
+    state: &CoreSelection,
     loc: UiLocale,
 ) -> gtk4::Box {
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
@@ -256,7 +254,9 @@ pub(super) fn build_core_group(
         tb.add_css_class("nd-tabular");
         tb.set_active(state.contains(info.cpu_id));
         set_pointer(&tb);
-        tb.set_tooltip_text(Some(&format_core_chip_tooltip(info, state.is_hybrid, loc)));
+        state
+            .caption
+            .describe(&tb, &format_core_chip_tooltip(info, state.is_hybrid, loc));
 
         state.register_toggle(info.cpu_id, &tb);
         grid.attach(&tb, col, row, 1, 1);

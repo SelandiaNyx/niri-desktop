@@ -12,7 +12,6 @@
 //!   clears its registered hook slot on `connect_destroy` to avoid strong reference cycles.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -20,8 +19,8 @@ use gtk4::prelude::*;
 use libadwaita::prelude::{AlertDialogExt, AlertDialogExtManual};
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
-    ArchPackageReport, CpuTopologyInfo, CuratedAppEntry, DesktopAppEntry,
-    GpuLaunchMode, InstalledPackageInfo,
+    ArchPackageReport, CpuTopologyInfo, CuratedAppEntry,
+    InstalledPackageInfo,
 };
 
 use crate::domains::DesktopAppIndex;
@@ -46,14 +45,13 @@ pub(super) enum PkgSortMode {
 /// Installed Applications cards.
 #[derive(Clone)]
 pub(super) struct AppControlShared {
+    pub tools: crate::domains::app_controls::LaunchTools,
     pub scans: Rc<super::catalog_sync::CatalogScans>,
-    pub desktop_apps: Rc<RefCell<Vec<DesktopAppEntry>>>,
+    pub library: Rc<crate::runtime::applications::Library>,
     pub app_index: Rc<RefCell<DesktopAppIndex>>,
     pub installed_pkgs: Rc<RefCell<Vec<InstalledPackageInfo>>>,
     pub orphan_pkgs: Rc<RefCell<Vec<String>>>,
     pub autostart: Rc<super::installed_autostart::AutostartState>,
-    pub gpu_prefs: Rc<RefCell<HashMap<String, GpuLaunchMode>>>,
-    pub cpu_prefs: Rc<RefCell<HashMap<String, Vec<u32>>>>,
     pub cpu_topo: Rc<RefCell<CpuTopologyInfo>>,
     pub curated_entries: Rc<RefCell<Vec<CuratedAppEntry>>>,
     /// Becomes `true` once the initial async `probe_curated_app_store` scan finishes.
@@ -68,7 +66,7 @@ pub(super) type ReportHook = Rc<RefCell<Option<Rc<dyn Fn(&DomainSyncHooks, ArchP
 /// (Store, Repo Search, Summary, Installed Browser, Firewall/Ports, Live Containers) consistent without tight loops.
 #[derive(Clone)]
 pub(super) struct DomainSyncHooks {
-    pub hero_badge: gtk4::Label,
+    pub hero_badge: Rc<glib::WeakRef<gtk4::Label>>,
     pub refresh_store_ui: VoidHook,
     pub refresh_repo_ui: VoidHook,
     pub refresh_browser_ui: VoidHook,
@@ -80,9 +78,9 @@ pub(super) struct DomainSyncHooks {
 }
 
 impl DomainSyncHooks {
-    pub fn new(hero_badge: gtk4::Label) -> Self {
+    pub fn new() -> Self {
         Self {
-            hero_badge,
+            hero_badge: Rc::default(),
             refresh_store_ui: Rc::new(RefCell::new(None)),
             refresh_repo_ui: Rc::new(RefCell::new(None)),
             refresh_browser_ui: Rc::new(RefCell::new(None)),

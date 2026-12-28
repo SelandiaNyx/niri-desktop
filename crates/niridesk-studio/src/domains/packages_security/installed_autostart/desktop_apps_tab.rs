@@ -1,24 +1,20 @@
 //! Desktop applications tab builder and row status updater for
 //! `packages_security::installed_autostart`.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
-use gtk4::prelude::*;
 use super::browser_card::BrowserRenderState;
+use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{
-    CpuTopologyInfo, DesktopAppEntry, GpuLaunchMode, launch_desktop_app_with_affinity,
-};
+use niridesk_sys::{CpuTopologyInfo, GpuLaunchMode};
 
 use super::super::shared::{AppControlShared, DomainSyncHooks};
-use super::app_popover::build_app_manage_popover;
+use super::app_popover::manage_button;
 use super::helpers::{format_browser_summary, format_compact_cpu_pin_badge};
+use crate::domains::app_controls::{Controls, matching_apps};
 use crate::domains::{
     DomainCoordinator, app_icon_widget, build_list, clear_box_children, configure_ellipsize,
-    make_pill_button, score_search_match,
-    set_pointer,
 };
 use crate::runtime::StudioRuntime;
 
@@ -35,53 +31,8 @@ pub(super) fn populate_desktop_apps_tab(
     coord: &DomainCoordinator,
     locale: UiLocale,
 ) {
-    let desktop_apps = shared.desktop_apps.borrow();
-    let autostart_entries = shared.autostart.entries.borrow();
-    let gpu_prefs = shared.gpu_prefs.borrow();
-    let cpu_prefs = shared.cpu_prefs.borrow();
-
-    let autostart_map: HashMap<&str, bool> = autostart_entries
-        .iter()
-        .map(|e| (e.desktop_id.as_str(), e.enabled))
-        .collect();
-
-    let searching = !state.query.trim().is_empty();
-    let mut matched: Vec<(u32, &DesktopAppEntry)> = desktop_apps
-        .iter()
-        .filter_map(|app| {
-            let kw_joined = app.keywords.join(" ");
-            let score = score_search_match(
-                state.query,
-                &[
-                    &app.name_en,
-                    app.name_zh.as_deref().unwrap_or(""),
-                    &app.desktop_id,
-                ],
-                &[
-                    app.generic_name.as_deref().unwrap_or(""),
-                    app.comment_en.as_deref().unwrap_or(""),
-                    app.comment_zh.as_deref().unwrap_or(""),
-                    &app.exec_raw,
-                    &kw_joined,
-                ],
-            )?;
-            Some((score, app))
-        })
-        .collect();
-
-    matched.sort_by(|a, b| {
-        let rel = if searching {
-            b.0.cmp(&a.0)
-        } else {
-            std::cmp::Ordering::Equal
-        };
-        rel.then_with(|| {
-            a.1.localized_name(locale.as_code())
-                .to_lowercase()
-                .cmp(&b.1.localized_name(locale.as_code()).to_lowercase())
-        })
-    });
-
+    let desktop_apps = shared.library.apps.borrow();
+    let matched = matching_apps(&desktop_apps, state.query, locale, |_| true);
     let total = matched.len();
     let page = state.pager.window(total);
 
@@ -110,16 +61,12 @@ pub(super) fn populate_desktop_apps_tab(
     }
 
     let apps_list = build_list();
-    for (_, app) in matched.into_iter().skip(page.start).take(page.len()) {
+    for app in matched.into_iter().skip(page.start).take(page.len()) {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         row.add_css_class("nd-row");
         row.add_css_class("compact");
 
-        let icon_w = app_icon_widget(
-            app.icon.as_deref(),
-            "application-x-executable-symbolic",
-            24,
-        );
+        let icon_w = app_icon_widget(app.icon.as_deref(), "application-x-executable-symbolic", 24);
         row.append(&icon_w);
 
         let title_text = app.localized_name(locale.as_code());
@@ -145,13 +92,6 @@ pub(super) fn populate_desktop_apps_tab(
         sub_lbl.set_halign(gtk4::Align::Start);
         configure_ellipsize(&sub_lbl, 56);
 
-        let tip = match comment_opt {
-            Some(c) if !c.trim().is_empty() => {
-                format!("{title_text}\n{c}\n{} — {}", app.desktop_id, app.exec_raw)
-            }
-            _ => format!("{title_text}\n{} — {}", app.desktop_id, app.exec_raw),
-        };
-        col.set_tooltip_text(Some(&tip));
         col.append(&title_lbl);
         col.append(&sub_lbl);
         row.append(&col);
@@ -160,135 +100,57 @@ pub(super) fn populate_desktop_apps_tab(
         status_pills_box.set_valign(gtk4::Align::Center);
         row.append(&status_pills_box);
 
-        let manage_btn = gtk4::MenuButton::builder()
-            .label(tr(locale, "控制", "Manage"))
-            .valign(gtk4::Align::Center)
-            .build();
-        manage_btn.add_css_class("nd-cpu-menu");
-        set_pointer(&manage_btn);
-
-        let cur_autostart = autostart_map.get(app.desktop_id.as_str()).copied() == Some(true);
-        let cur_gpu = gpu_prefs
-            .get(&app.desktop_id)
-            .copied()
-            .unwrap_or(GpuLaunchMode::Auto);
-        let cur_cpus = cpu_prefs.get(&app.desktop_id).map(Vec::as_slice);
-        let topo_snap = shared.cpu_topo.borrow();
-        refresh_desktop_row_status(
-            &status_pills_box,
-            &manage_btn,
-            app.prefers_dgpu,
-            cur_autostart,
-            cur_gpu,
-            cur_cpus,
-            &topo_snap,
-            locale,
-        );
-        drop(topo_snap);
-
-        if rt.read_only_mode {
-            manage_btn.set_sensitive(false);
-            manage_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
-        } else {
-            manage_btn.set_tooltip_text(Some(tr(
-                locale,
-                "管理开机自启、显卡与处理器分配，查看所属软件包或卸载",
-                "Manage autostart, GPU routing, CPU affinity, and the owning package or uninstall",
-            )));
-            let app_owned = app.clone();
-            let shared_c = shared.clone();
-            let hooks_c = hooks.clone();
-            let pills_weak = status_pills_box.downgrade();
-            let rt_c = rt.clone();
-            let coord_c = coord.clone();
-            // GtkMenuButton disposes its own popup before emitting destroy. A late
-            // set_popover call would update accessibility on a freed toggle.
-            manage_btn.set_create_popup_func(move |mb| {
-                let pop = build_app_manage_popover(
-                    mb,
-                    &pills_weak,
-                    &app_owned,
-                    &shared_c,
-                    &hooks_c,
-                    &rt_c,
-                    &coord_c,
+        let controls = Controls::new(app, rt, coord, locale);
+        controls.help_on(&sub_lbl);
+        let manage_btn = manage_button(&controls, shared, hooks, coord);
+        let sync: Rc<dyn Fn()> = {
+            let status = status_pills_box.downgrade();
+            let anchor = manage_btn.downgrade();
+            let autostart = shared.autostart.clone();
+            let topology = shared.cpu_topo.clone();
+            let prefs = controls.record.clone();
+            let id = app.desktop_id.clone();
+            let prefers = app.prefers_dgpu;
+            Rc::new(move || {
+                let (Some(status), Some(anchor)) = (status.upgrade(), anchor.upgrade()) else {
+                    return;
+                };
+                let enabled = autostart
+                    .entries
+                    .borrow()
+                    .iter()
+                    .any(|entry| entry.desktop_id == id && entry.enabled);
+                refresh_desktop_row_status(
+                    &status,
+                    &anchor,
+                    prefers,
+                    enabled,
+                    prefs.gpu(),
+                    Some(&prefs.cpu()),
+                    &topology.borrow(),
                     locale,
                 );
-                mb.set_popover(Some(&pop));
-            });
-        }
+            })
+        };
+        sync();
+        controls.record.changed.observe(&sync);
 
-        let launch_btn = make_pill_button(tr(locale, "启动", "Launch"), false);
-        if rt.read_only_mode {
-            launch_btn.set_sensitive(false);
-            launch_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
-        } else {
-            launch_btn.set_tooltip_text(Some(tr(
-                locale,
-                "按已配置的显卡与 CPU 绑定策略启动此应用",
-                "Launch this app honoring saved GPU routing and CPU affinity",
-            )));
-        }
-
-        let entry_owned = app.clone();
-        let app_label = title_text.to_string();
-        let gpu_ref = Rc::clone(&shared.gpu_prefs);
-        let cpu_ref = Rc::clone(&shared.cpu_prefs);
-        let rt_c = rt.clone();
-        let coord_c = coord.clone();
-        launch_btn.connect_clicked(move |_| {
-            if rt_c.read_only_mode {
-                return;
-            }
-            let gpu_mode = gpu_ref
-                .borrow()
-                .get(&entry_owned.desktop_id)
-                .copied()
-                .unwrap_or(GpuLaunchMode::Auto);
-            let cpu_aff = cpu_ref.borrow().get(&entry_owned.desktop_id).cloned();
-            let entry_bg = entry_owned.clone();
-            let app_name_done = app_label.clone();
-            let coord_done = coord_c.clone();
-            rt_c.spawn_on_main(
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        launch_desktop_app_with_affinity(&entry_bg, gpu_mode, cpu_aff.as_deref())
-                            .map_err(|e| e.to_string())
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?
-                },
-                move |res| match res {
-                    Ok(_pid) => {
-                        let msg = match locale {
-                            UiLocale::ZhCn => format!("已启动应用：{app_name_done}"),
-                            UiLocale::EnUs => format!("Launched {app_name_done}"),
-                        };
-                        coord_done.toast(&msg);
-                    }
-                    Err(err) => {
-                        let msg = match locale {
-                            UiLocale::ZhCn => format!("启动 {app_name_done} 失败：{err}"),
-                            UiLocale::EnUs => format!("Failed launching {app_name_done}: {err}"),
-                        };
-                        coord_done.toast(&msg);
-                    }
-                },
-            );
+        shared.autostart.changed.observe(&sync);
+        let subscription = std::cell::RefCell::new(Some(sync));
+        manage_btn.connect_destroy(move |_| {
+            subscription.take();
         });
-
-        row.append(&launch_btn);
+        row.append(&controls.launch_button());
         row.append(&manage_btn);
         apps_list.append(&row);
     }
     container.append(&apps_list);
 }
 
-// 2 internal call sites (`desktop_apps_tab.rs`, `app_popover::mod`); refreshes 8 row status/badge/affinity handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn refresh_desktop_row_status(
     status_box: &gtk4::Box,
-    manage_btn: &gtk4::MenuButton,
+    manage_btn: &gtk4::Button,
     prefers_dgpu: bool,
     autostart_enabled: bool,
     gpu_mode: GpuLaunchMode,

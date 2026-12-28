@@ -25,6 +25,12 @@ NiriDesk 采用多层确定性验证门禁，所有检查均可在不干扰宿�
 
 交互回归须在私有 PID、挂载和网络命名空间内启动嵌套 Niri，并检查私有总线和显示套接字。仅选择该测试启动的子进程。命令面板中首次回车、切换终止方式、确认过期后首次按键都不得终止目标。再次确认普通结束后，验证子进程收到终止信号且 Shell 无严重错误。
 
+### 单应用控制
+
+- `cargo test -p niridesk-sys --offline --lib -- app_preferences apps_and_store::instances desktop_launch apps_and_store::tests::launch_spec flatpak_containers` 覆盖文件冲突、原始字节保留、假窗口与消息丢失、字面参数、核心裁剪和子进程回收。只对测试启动的进程执行调度操作。
+- `cargo test -p niridesk-studio --offline --lib -- app_controls applications gaming_affinity packages_security::installed_autostart` 检查异步读写时序、索引和分页、编辑器与自启状态。
+- 图形回归在隔离的 XDG、网络、挂载、PID 和总线中进行。构造多页测试入口及带匹配身份的测试窗口，从两页交叉保存和撤销，比较原始文件、窗口编号与各线程允许核心。外部修改后撤销须拒绝覆盖。分别检查 Esc、切换焦点、请求关闭、保留保存提示、冷启动和可选工具缺失。设置 `G_DEBUG=fatal-warnings`。
+
 ## 2. 5 阶段确定性 Chaos Monkey 压测套件 (`niridesk-ctl monkey`)
 
 使用 `crates/niridesk-ctl/src/monkey/` 中的确定性随机序列覆盖 Shell 的 IPC、输入、通知、剪贴板和主题切换。报告中 `peak_operation` 与 `peak_index` 指示各阶段耗时最长的操作类型和计时位置，不包含输入内容。预热独立记录，不修改测量阈值。

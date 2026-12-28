@@ -16,8 +16,8 @@ use niridesk_sys::CpuTopologyInfo;
 use std::rc::Rc;
 
 use crate::domains::{
-    DesktopAppIndex, DomainCoordinator, build_list, build_section_card, configure_ellipsize,
-    make_pill_button, set_pointer,
+    DomainCoordinator, build_list, build_section_card, configure_ellipsize, make_pill_button,
+    set_pointer,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
@@ -41,12 +41,15 @@ pub fn build_task_manager_card(
     initial: &StudioInitialData,
     coord: &DomainCoordinator,
     sub_scroller: &gtk4::ScrolledWindow,
-    app_index_rc: &Rc<DesktopAppIndex>,
     cpu_topo_rc: &Rc<CpuTopologyInfo>,
     loc: UiLocale,
 ) -> gtk4::Box {
     let (proc_card, proc_actions, proc_body) = build_section_card(
-        tr(loc, "实时进程与显卡任务管理器", "Live Process & GPU Task Manager"),
+        tr(
+            loc,
+            "实时进程与显卡任务管理器",
+            "Live Process & GPU Task Manager",
+        ),
         Some(tr(
             loc,
             "默认按应用分组树状聚合真实 CPU、按比例内存与 DRM 显卡占用，展开可见子进程树；支持整组及单进程核心绑定、优先级调节、暂停恢复与安全终止。",
@@ -164,15 +167,8 @@ pub fn build_task_manager_card(
         &proc_status_lbl,
     );
 
-    let callbacks = build_render_and_refresh(
-        runtime,
-        coord,
-        app_index_rc,
-        cpu_topo_rc,
-        &state,
-        &weak_widgets,
-        loc,
-    );
+    let callbacks =
+        build_render_and_refresh(runtime, coord, cpu_topo_rc, &state, &weak_widgets, loc);
     *state.render_procs_slot.borrow_mut() = Some(Rc::clone(&callbacks.render));
     *state.refresh_procs_slot.borrow_mut() = Some(callbacks.refresh);
 

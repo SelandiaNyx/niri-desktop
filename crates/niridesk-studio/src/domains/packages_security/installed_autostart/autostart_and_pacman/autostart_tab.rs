@@ -1,14 +1,12 @@
 //! XDG login list. Toggle and undo use the same worker as desktop app controls.
 //! A disappearing entry must never be re-created using a sanitized display command.
 
-use gtk4::prelude::*;
 use super::super::browser_card::BrowserRenderState;
+use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
-use super::super::super::shared::{
-    AppControlShared,
-};
+use super::super::super::shared::AppControlShared;
 use super::super::autostart_controls::{LoginControl, restriction_caption};
 use super::super::helpers::{format_autostart_summary, resolve_autostart_icon};
 use super::helpers::{
@@ -31,7 +29,7 @@ pub(in crate::domains::packages_security::installed_autostart) fn populate_autos
     locale: UiLocale,
 ) {
     let entries = shared.autostart.entries.borrow();
-    let desktop_apps = shared.desktop_apps.borrow();
+    let desktop_apps = shared.library.apps.borrow();
     let app_index = shared.app_index.borrow();
 
     let matched = filter_and_sort_autostart_entries(&entries, state.query);
@@ -131,9 +129,8 @@ pub(in crate::domains::packages_security::installed_autostart) fn populate_autos
             entry: Some(entry),
             app: None,
             state: &shared.autostart,
-            refresh_popover: None,
         }
-        .append(&row, &title_lbl, rt, coord, locale);
+        .append(&row, &title_lbl, rt, coord.feedback(), locale);
         auto_list.append(&row);
     }
     container.append(&auto_list);

@@ -1,29 +1,28 @@
-//! Top-level builder for the categorized CPU core affinity popover (`P-Cores`, `E-Cores`,
+//! Top-level builder for the categorized CPU core affinity dialog (`P-Cores`, `E-Cores`,
 //! `Hyper-Threading`, and `Waydroid` LXC cpuset status notes).
 //!
-//! - **Owns**: assembling the popover widget tree, sanitizing untrusted header/Waydroid strings,
+//! - **Owns**: assembling the editor widget tree, sanitizing untrusted header/Waydroid strings,
 //!   spawning the non-blocking Waydroid live cpuset probe with a weak label reference, and wiring
-//!   `Reset to Auto` / `Apply & Save` to [`build_cpu_commit_binding`].
+//!   the save buttons to the shared launch settings transaction.
 //! - **Does NOT own**: badge formatting (`formatters.rs`), selection state/core grids
 //!   (`core_groups.rs`), or sanitization primitives (`sanitize.rs`).
 //! - **Safety**: GTK main thread stays non-blocking (`spawn_scoped` + `spawn_blocking`); widget
 //!   references in async callbacks and toggle state use `glib::WeakRef`.
 
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use libadwaita::prelude::AdwDialogExt;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
-    CpuCoreClass, CpuTopologyInfo, DesktopAppEntry, LogicalCpuInfo,
+    CpuCoreClass, CpuTopologyInfo, LogicalCpuInfo, app_preferences::AppPreference,
     is_waydroid_container_desktop_id, read_waydroid_effective_cpuset,
     waydroid_subapp_android_package,
 };
 
-use super::super::cpu_affinity_commit::{CpuCommitCtx, build_cpu_commit_binding};
-use super::core_groups::{WeakCpuPopoverState, build_core_group, build_quick_presets_flow};
+use super::core_groups::{CoreSelection, build_core_group, build_quick_presets_flow};
 use super::formatters::{
     format_core_count_freq_badge, format_ht_group_badge, format_waydroid_container_note,
 };
@@ -31,29 +30,18 @@ use super::sanitize::{
     CPU_APP_TITLE_MAX_CHARS, CPU_MODEL_MAX_CHARS, CPU_SET_DISPLAY_MAX_CHARS,
     initial_online_selection, sanitize_cpu_display_text,
 };
+use crate::domains::app_controls::{Controls, normalize_cpu_binding};
 use crate::domains::{
-    BadgeKind, DesktopAppIndex, DomainCoordinator, app_icon_widget, configure_ellipsize,
-    make_pill_button, set_pointer,
+    BadgeKind, app_icon_widget, configure_ellipsize, make_pill_button, set_pointer,
 };
-use crate::runtime::StudioRuntime;
 
-// Single internal call site (`gpu_routing::app_row`); wires 9 distinct app/topology/runtime handles into the popover.
-#[allow(clippy::too_many_arguments)]
-pub(in crate::domains::performance_gaming::gaming_affinity) fn build_cpu_affinity_popover(
-    menu_btn: &gtk4::MenuButton,
-    app: &DesktopAppEntry,
+pub(in crate::domains) fn build_cpu_editor(
+    controls: &Rc<Controls>,
     topo: &Rc<CpuTopologyInfo>,
-    cpu_prefs: &Rc<RefCell<HashMap<String, Vec<u32>>>>,
-    app_index: &Rc<DesktopAppIndex>,
-    rt: &StudioRuntime,
-    card_badge: &gtk4::Label,
-    coord: &DomainCoordinator,
-    loc: UiLocale,
-) -> gtk4::Popover {
-    let popover = gtk4::Popover::builder()
-        .has_arrow(true)
-        .autohide(true)
-        .build();
+    dialog: &libadwaita::Dialog,
+) -> gtk4::Box {
+    let loc = controls.loc;
+    let app = &controls.app;
 
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     root.add_css_class("nd-cpu-popover-body");
@@ -66,10 +54,8 @@ pub(in crate::domains::performance_gaming::gaming_affinity) fn build_cpu_affinit
     let title_col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
     title_col.add_css_class("nd-user-content");
     title_col.set_hexpand(true);
-    let app_title = sanitize_cpu_display_text(
-        app.localized_name(loc.as_code()),
-        CPU_APP_TITLE_MAX_CHARS,
-    );
+    let app_title =
+        sanitize_cpu_display_text(app.localized_name(loc.as_code()), CPU_APP_TITLE_MAX_CHARS);
     let app_lbl = gtk4::Label::new(Some(&app_title));
     app_lbl.add_css_class("nd-nav-title");
     app_lbl.add_css_class("nd-user-content");
@@ -100,27 +86,24 @@ pub(in crate::domains::performance_gaming::gaming_affinity) fn build_cpu_affinit
         &root,
         is_waydroid_container,
         waydroid_subapp_pkg.is_some(),
-        rt,
-        coord,
+        controls,
         loc,
     );
 
     let online_set: HashSet<u32> = topo.all_online_ids.iter().copied().collect();
-    let initial_selected = {
-        let prefs = cpu_prefs.borrow();
-        initial_online_selection(
-            prefs.get(&app.desktop_id).map(Vec::as_slice),
-            &online_set,
-            &topo.all_online_ids,
-        )
-    };
+    let initial_selected = initial_online_selection(
+        Some(&controls.record.cpu()),
+        &online_set,
+        &topo.all_online_ids,
+    );
     let total_online = online_set.len();
-    let state = WeakCpuPopoverState::new(
+    let state = CoreSelection::new(
         initial_selected,
         online_set,
         total_online,
         topo.is_hybrid,
         &sel_badge,
+        &model_lbl,
         loc,
     );
 
@@ -164,7 +147,11 @@ pub(in crate::domains::performance_gaming::gaming_affinity) fn build_cpu_affinit
         &p_badge,
         BadgeKind::Accent,
         &p_cpus,
-        tr(loc, "未检测到在线性能核心。", "No online performance cores detected."),
+        tr(
+            loc,
+            "未检测到在线性能核心。",
+            "No online performance cores detected.",
+        ),
         &state,
         loc,
     ));
@@ -223,7 +210,7 @@ pub(in crate::domains::performance_gaming::gaming_affinity) fn build_cpu_affinit
     let reset_btn = make_pill_button(tr(loc, "恢复自动", "Reset to Auto"), false);
     let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
-    let apply_btn = gtk4::Button::with_label(tr(loc, "应用并保存", "Apply & Save"));
+    let apply_btn = gtk4::Button::with_label(tr(loc, "保存设置", "Save"));
     apply_btn.add_css_class("nd-action-primary");
     set_pointer(&apply_btn);
 
@@ -232,54 +219,48 @@ pub(in crate::domains::performance_gaming::gaming_affinity) fn build_cpu_affinit
     footer.append(&apply_btn);
     root.append(&footer);
 
-    let commit_binding = build_cpu_commit_binding(CpuCommitCtx {
-        menu_btn,
-        popover: &popover,
-        app,
-        app_title: &app_title,
-        cpu_prefs,
-        topo,
-        app_index,
-        rt,
-        card_badge,
-        coord,
-        is_waydroid_container,
-        waydroid_subapp_pkg,
-        loc,
-    });
-
-    {
-        let commit_fn = Rc::clone(&commit_binding);
-        reset_btn.connect_clicked(move |_| commit_fn(None));
-    }
-    {
-        let state_apply = state.clone();
-        let commit_fn = Rc::clone(&commit_binding);
-        let coord_c = coord.clone();
-        apply_btn.connect_clicked(move |_| {
-            let chosen = state_apply.selected_ids_sorted();
-            if chosen.is_empty() {
-                coord_c.toast(tr(
+    controls.enable_when_idle(&footer);
+    // Keep the displayed value until confirmation. If another editor wrote
+    // the same record, the saved draft must be reviewed again.
+    let expected = controls.record.cpu();
+    for (button, reset) in [(&reset_btn, true), (&apply_btn, false)] {
+        let state = state.clone();
+        let controls = controls.clone();
+        let dialog = dialog.downgrade();
+        let online = topo.all_online_ids.clone();
+        let expected = expected.clone();
+        button.connect_clicked(move |_| {
+            let selected = state.selected_ids_sorted();
+            if selected.is_empty() && !reset {
+                controls.feedback.toast(tr(
                     loc,
-                    "请至少勾选 1 个 CPU 核心，或点击「恢复自动」。",
-                    "Select at least 1 CPU core, or click Reset to Auto.",
+                    "请选择至少一个核心，或恢复自动调度。",
+                    "Select a CPU or reset to automatic scheduling.",
                 ));
                 return;
             }
-            commit_fn(Some(chosen));
+            let desired = normalize_cpu_binding((!reset).then_some(selected), &online);
+            let popup = dialog.clone();
+            controls.edit(
+                AppPreference::Cpu(expected.clone()),
+                Some(AppPreference::Cpu(desired.unwrap_or_default())),
+                move || {
+                    if let Some(pop) = popup.upgrade() {
+                        let _ = pop.close();
+                    }
+                },
+            );
         });
     }
 
-    popover.set_child(Some(&root));
-    popover
+    root
 }
 
 fn append_waydroid_note(
     root: &gtk4::Box,
     is_waydroid_container: bool,
     is_waydroid_subapp: bool,
-    rt: &StudioRuntime,
-    coord: &DomainCoordinator,
+    controls: &Controls,
     loc: UiLocale,
 ) {
     if is_waydroid_container {
@@ -294,8 +275,8 @@ fn append_waydroid_note(
         note_lbl.set_wrap(true);
         root.append(&note_lbl);
         let note_w = note_lbl.downgrade();
-        coord.spawn_scoped(
-            rt,
+        let feedback = controls.feedback.clone();
+        controls.rt.spawn_on_main(
             async move {
                 tokio::task::spawn_blocking(read_waydroid_effective_cpuset)
                     .await
@@ -303,6 +284,9 @@ fn append_waydroid_note(
                     .flatten()
             },
             move |live_eff| {
+                if !feedback.current() {
+                    return;
+                }
                 let Some(lbl) = note_w.upgrade() else {
                     return;
                 };
@@ -316,8 +300,8 @@ fn append_waydroid_note(
     } else if is_waydroid_subapp {
         let note_lbl = gtk4::Label::new(Some(tr(
             loc,
-            "Waydroid 安卓子应用：保存将通过 Polkit 实时绑定当前运行中的安卓进程；若需所有安卓应用持久运行于指定核心，请直接为 Waydroid 容器绑核。",
-            "Waydroid Android app: pins live processes via Polkit; to persist across all Android launches, pin the main Waydroid container entry.",
+            "此处保存启动器偏好。运行中的安卓应用需要单独授权。",
+            "This saves a launcher preference. Running Android apps require separate authorization.",
         )));
         note_lbl.add_css_class("nd-caption");
         note_lbl.set_halign(gtk4::Align::Start);

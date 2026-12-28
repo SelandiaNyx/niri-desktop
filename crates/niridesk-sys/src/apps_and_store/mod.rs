@@ -35,7 +35,10 @@
 
 pub mod desktop_scanner;
 pub mod frecency_rank;
+pub mod instances;
+mod launch;
 pub mod launch_spec;
+pub use launch::{LaunchAdjustment,LaunchError,LaunchReport,launch_current_desktop_app};
 pub mod omniray_colors;
 pub mod omniray_dev;
 pub mod omniray_emoji;

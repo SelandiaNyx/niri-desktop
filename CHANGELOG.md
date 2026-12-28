@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Application controls
+
+- Open the same application sheet from Software and Performance. Use Overview to manage verified windows, login and the owning native package. Launch settings include CPU selection, GPU routing, environment variables and game tools.
+- Undo or redo each setting separately. Preserve hand-edited fields, unknown settings and other applications. Reject conflicting changes.
+- Preserve literal launch arguments, check the requested CPU mask before exec and report unavailable settings. Desktop, Flatpak and Android launchers share one event-driven child watcher.
+
 ### Process controls
 
 - Keep the selected process identity through confirmation. Deliver signals through pidfds, restrict bulk actions to verified groups, and require two deliberate activations in the command palette.

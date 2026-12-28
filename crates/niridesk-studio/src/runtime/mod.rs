@@ -3,6 +3,7 @@
 //!
 //! Coordinates `theme_config`, `init_and_ipc`, `sync_persist`, and `hydrate`.
 
+pub(crate) mod applications;
 mod hydrate;
 mod init_and_ipc;
 mod sync_persist;

@@ -15,7 +15,7 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
-    FlatpakAppInfo, FlatpakScope, SystemOpsError, probe_flatpak_apps, scan_desktop_apps,
+    FlatpakAppInfo, FlatpakScope, SystemOpsError, probe_flatpak_apps,
     uninstall_flatpak_app,
 };
 
@@ -24,7 +24,8 @@ use crate::domains::packages_security::flatpak_sandbox::helpers::{
     FlatpakSandboxState, MAX_FLATPAK_ERROR_CHARS, MAX_FLATPAK_LABEL_CHARS,
     format_flatpak_scope_label, sanitize_flatpak_single_line, trigger_render_slot,
 };
-use crate::domains::{DesktopAppIndex, confirm_destructive};
+use crate::domains::confirm_destructive;
+use crate::domains::packages_security::catalog_sync::sync_after_package_mutation;
 
 /// Format `(heading, body)` copy for the destructive `Uninstall` confirmation dialog.
 pub(super) fn format_uninstall_dialog_copy(
@@ -145,17 +146,13 @@ pub(super) fn wire_uninstall_button(
                     &rt_go,
                     async move {
                         uninstall_flatpak_app(&id_bg, scope).await?;
-                        let (new_rep, apps_res) = tokio::join!(
-                            probe_flatpak_apps(),
-                            tokio::task::spawn_blocking(scan_desktop_apps),
-                        );
-                        Ok::<_, SystemOpsError>((new_rep, apps_res.unwrap_or_default()))
+                        Ok::<_, SystemOpsError>(probe_flatpak_apps().await)
                     },
                     move |res| {
                         busy_done.set(false);
                         set_button_sensitive(&ref_done, true);
                         match res {
-                            Ok((new_rep, desktop_apps)) => {
+                            Ok(new_rep) => {
                                 let can_update = can_update_all(rt_done.read_only_mode, &new_rep);
                                 *rep_done.borrow_mut() = new_rep;
                                 // Clear selection so `render_all` auto-selects the first remaining
@@ -165,10 +162,11 @@ pub(super) fn wire_uninstall_button(
 
                                 set_button_sensitive(&upd_done, can_update);
 
-                                let new_idx = DesktopAppIndex::from_apps(&desktop_apps);
-                                *shared_done.desktop_apps.borrow_mut() = desktop_apps;
-                                *shared_done.app_index.borrow_mut() = new_idx;
-                                hooks_done.trigger_browser();
+                                // Start the shared catalog scan only after the uninstall
+                                // succeeds. This supersedes in-flight pre-uninstall scans.
+                                sync_after_package_mutation(
+                                    &rt_done, &coord_done, &shared_done, &hooks_done, loc, false,
+                                );
 
                                 let msg = format_uninstall_result_toast(&name_go, None, loc);
                                 coord_done.toast(&msg);

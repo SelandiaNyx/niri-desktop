@@ -173,7 +173,7 @@ impl Actions {
             Plan::Remove(plan, total) => {
                 let launchers = removal::launcher_labels(
                     plan.launchers(),
-                    &self.shared.desktop_apps.borrow(),
+                    &self.shared.library.apps.borrow(),
                     loc,
                 );
                 removal::choose(window, plan, &launchers, total, loc, move |p| {

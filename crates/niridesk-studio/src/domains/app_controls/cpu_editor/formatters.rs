@@ -83,7 +83,10 @@ pub(crate) fn format_cpu_binding_button_label(
             UiLocale::EnUs => format!("HT ({compact})"),
         };
     }
-    if topo.is_hybrid && topo.has_smt && !p_sorted.is_empty() && sorted == topo.p_cores_with_ht_ids()
+    if topo.is_hybrid
+        && topo.has_smt
+        && !p_sorted.is_empty()
+        && sorted == topo.p_cores_with_ht_ids()
     {
         return match locale {
             UiLocale::ZhCn => format!("P 核 + 超线程 ({compact})"),
@@ -117,7 +120,11 @@ pub(super) fn format_freq_ghz(khz_opt: Option<u32>) -> Option<String> {
     Some(format!("{:.1} GHz", f64::from(khz) / 1_000_000.0))
 }
 
-pub(super) fn format_selection_badge(selected_count: usize, total_online: usize, loc: UiLocale) -> String {
+pub(super) fn format_selection_badge(
+    selected_count: usize,
+    total_online: usize,
+    loc: UiLocale,
+) -> String {
     match loc {
         UiLocale::ZhCn => format!("已选 {selected_count} / {total_online} 核"),
         UiLocale::EnUs => format!("{selected_count} / {total_online} CPUs"),
@@ -153,7 +160,10 @@ pub(super) fn format_core_chip_label(info: &LogicalCpuInfo, is_hybrid: bool) -> 
         CpuCoreClass::HyperThread => {
             if is_hybrid {
                 let parent_tag = if info.parent_is_efficiency { "E" } else { "P" };
-                format!("CPU {} ({}{})", info.cpu_id, parent_tag, info.sibling_primary_cpu)
+                format!(
+                    "CPU {} ({}{})",
+                    info.cpu_id, parent_tag, info.sibling_primary_cpu
+                )
             } else {
                 format!("CPU {} (HT{})", info.cpu_id, info.sibling_primary_cpu)
             }
@@ -208,17 +218,17 @@ pub(super) fn format_waydroid_container_note(live_eff: Option<&str>, loc: UiLoca
     let eff = live_eff.map(str::trim).filter(|s| !s.is_empty());
     match (loc, eff) {
         (UiLocale::ZhCn, Some(eff)) => format!(
-            "Waydroid 容器通过 Polkit 实时写入 cgroup cpuset（当前内核生效：{eff}）并持久化到 LXC 配置，覆盖容器内全部安卓进程。"
+            "Waydroid 容器当前可用核心为 {eff}。这里的选择只影响下次启动的桌面入口。"
         ),
         (UiLocale::ZhCn, None) => {
-            "Waydroid 容器通过 Polkit 写入 LXC cpuset 配置，启动后对容器内全部安卓进程生效。"
+            "当前无法读取 Waydroid 容器的可用核心。这里的选择只影响下次启动的桌面入口。"
                 .to_string()
         }
         (UiLocale::EnUs, Some(eff)) => format!(
-            "Waydroid container updates live cgroup cpuset (currently {eff}) and LXC config via Polkit for all Android processes."
+            "Waydroid can use CPUs {eff}. This setting only affects the next desktop launcher process."
         ),
         (UiLocale::EnUs, None) => {
-            "Waydroid container persists LXC cpuset via Polkit for all Android processes on next start."
+            "Waydroid CPU availability is unknown. This setting only affects the next desktop launcher process."
                 .to_string()
         }
     }

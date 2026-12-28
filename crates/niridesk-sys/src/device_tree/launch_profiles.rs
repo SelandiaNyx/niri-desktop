@@ -1,12 +1,8 @@
 //! Unified Per-App Launch Profiles Store (`device_tree::launch_profiles`).
 //!
-//! - **What this file owns**: Validating and atomically persisting per-application `gamemode`,
-//!   `mangohud`, `force_wayland`, and `custom_env` recipes inside
-//!   `$XDG_STATE_HOME/niridesk/app_launch_profiles.json` (`0o600`).
-//! - **Safety boundaries**: Enforces `^[A-Z_][A-Z0-9_]*$` naming, rejects `LD_*`, `PATH`,
-//!   `BASH_ENV`, `SHELLOPTS`, `BASHOPTS`, `PS4`, and other hijackable variables, forbids ASCII
-//!   control characters, caps JSON reads at `2 MiB`, rejects symlinks on both read and write,
-//!   and strips invalid hand-edited entries on load without affecting sibling apps.
+//! Owns the app launch schema and environment validation. The shared app_preferences
+//! store handles XDG reads, record-local edits and undo. Reject process and loader
+//! overrides before saving. The launcher also checks overrides at execution time.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -15,10 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::system_ops::SystemOpsError;
 
-use super::sanitize_hw::is_bidi_or_format_char;
-use super::{
-    APP_LAUNCH_PROFILES_FILENAME, MAX_CUSTOM_ENV_NAME_BYTES, MAX_CUSTOM_ENV_VALUE_BYTES,
-    MAX_PROFILE_JSON_BYTES,
+use super::{MAX_CUSTOM_ENV_NAME_BYTES, MAX_CUSTOM_ENV_VALUE_BYTES};
+use crate::app_preferences::{
+    AppPreference, PreferenceKind, load_preferences, save_app_preference,
 };
 
 /// Per-application launch recipe persisted in `$XDG_STATE_HOME/niridesk/app_launch_profiles.json`.
@@ -97,7 +92,12 @@ pub fn validate_env_var_name(name: &str) -> Result<(), SystemOpsError> {
             "environment variable '{name}' may only contain A-Z, 0-9, and '_'"
         )));
     }
-    if name.starts_with("LD_") || FORBIDDEN_CUSTOM_ENV_VARS.contains(&name) {
+    // The launcher may use systemd-run before exec. Do not let an
+    // application profile change that client's manager or bus selection.
+    if name.starts_with("LD_")
+        || name.starts_with("SYSTEMD_")
+        || FORBIDDEN_CUSTOM_ENV_VARS.contains(&name)
+    {
         return Err(SystemOpsError::PermissionDenied(format!(
             "refusing protected or dynamic-linker environment variable '{name}'"
         )));
@@ -123,6 +123,11 @@ pub fn validate_env_var_value(value: &str) -> Result<(), SystemOpsError> {
 
 /// Validate every `custom_env` entry inside an [`AppLaunchProfile`].
 pub fn validate_app_launch_profile(profile: &AppLaunchProfile) -> Result<(), SystemOpsError> {
+    if profile.custom_env.len() > super::MAX_CUSTOM_ENV_OVERRIDES {
+        return Err(SystemOpsError::Validation(
+            "too many application environment variables".into(),
+        ));
+    }
     for (k, v) in &profile.custom_env {
         validate_env_var_name(k)?;
         validate_env_var_value(v)?;
@@ -130,82 +135,35 @@ pub fn validate_app_launch_profile(profile: &AppLaunchProfile) -> Result<(), Sys
     Ok(())
 }
 
-fn sanitize_loaded_profile(mut profile: AppLaunchProfile) -> AppLaunchProfile {
-    profile
-        .custom_env
-        .retain(|k, v| validate_env_var_name(k).is_ok() && validate_env_var_value(v).is_ok());
-    profile
-}
-
-/// Load all per-application launch profiles from `<state_dir>/app_launch_profiles.json`.
-/// Rejects symlinks (matching [`set_app_launch_profile`]); invalid `custom_env` entries or
-/// unreadable files degrade gracefully without affecting launches.
+/// Invalid applications never displace valid siblings from the launch catalog.
 pub fn load_app_launch_profiles(state_dir: &Path) -> BTreeMap<String, AppLaunchProfile> {
-    let path = state_dir.join(APP_LAUNCH_PROFILES_FILENAME);
-    let Ok(bytes) =
-        crate::fs_safe::read_bytes_bounded_strict(&path, MAX_PROFILE_JSON_BYTES as usize, true)
-    else {
-        return BTreeMap::new();
-    };
-    let Ok(raw) = serde_json::from_slice::<BTreeMap<String, AppLaunchProfile>>(&bytes) else {
-        return BTreeMap::new();
-    };
-    let mut out = BTreeMap::new();
-    for (desktop_id, prof) in raw {
-        let clean = sanitize_loaded_profile(prof);
-        let id_safe = !desktop_id.trim().is_empty()
-            && !desktop_id.contains('/')
-            && !desktop_id
-                .chars()
-                .any(|c| c.is_control() || is_bidi_or_format_char(c));
-        if !clean.is_default() && id_safe {
-            out.insert(desktop_id, clean);
-        }
-    }
-    out
+    load_preferences(state_dir, PreferenceKind::Launch)
+        .into_iter()
+        .filter_map(|(id, value)| match value {
+            AppPreference::Launch(profile) => Some((id, profile)),
+            _ => None,
+        })
+        .collect()
 }
 
-/// Persist or remove (when `profile.is_default()`) a validated per-application launch profile
-/// in `<state_dir>/app_launch_profiles.json` atomically (`0o600`).
 pub fn set_app_launch_profile(
     state_dir: &Path,
     desktop_id: &str,
     profile: &AppLaunchProfile,
 ) -> Result<(), SystemOpsError> {
-    let trimmed_id = desktop_id.trim();
-    if trimmed_id.is_empty()
-        || trimmed_id.len() > 256
-        || trimmed_id.contains('/')
-        || trimmed_id
-            .chars()
-            .any(|c| c.is_control() || is_bidi_or_format_char(c))
-    {
-        return Err(SystemOpsError::Validation(
-            "invalid desktop_id for app launch profile".into(),
-        ));
-    }
     validate_app_launch_profile(profile)?;
-
-    let mut current = load_app_launch_profiles(state_dir);
-    if profile.is_default() {
-        current.remove(trimmed_id);
-    } else {
-        current.insert(trimmed_id.to_string(), profile.clone());
-    }
-
-    let mut bytes = serde_json::to_vec_pretty(&current)?;
-    bytes.push(b'\n');
-    crate::fs_safe::atomic_write_bytes_strict(
-        &state_dir.join(APP_LAUNCH_PROFILES_FILENAME),
-        &bytes,
-        0o600,
-        true,
+    save_app_preference(
+        state_dir,
+        desktop_id.trim(),
+        None,
+        &AppPreference::Launch(profile.clone()),
     )?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{APP_LAUNCH_PROFILES_FILENAME, MAX_PROFILE_JSON_BYTES};
     use std::os::unix::fs::symlink;
     use std::time::{SystemTime, UNIX_EPOCH};
 

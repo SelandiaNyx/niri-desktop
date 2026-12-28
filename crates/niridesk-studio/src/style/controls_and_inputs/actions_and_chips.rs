@@ -1,5 +1,5 @@
 //! Tactile pill buttons, primary/danger action buttons, shared active/focus/disabled states,
-//! CPU affinity menu button & popover body, and color swatch chips.
+//! application sheet, CPU affinity menu button & popover body, and color swatch chips.
 //!
 //! - **Owns**: Final slice of `controls_and_inputs` CSS emitted immediately before
 //!   `domain_widgets`.
@@ -21,6 +21,11 @@ pub(super) fn append_css(out: &mut String, v: &StyleVars<'_>) {
  * GTK CSS content-box calibration:
  * - Compact `.nd-pill-btn`: min-height 18 + pad 4*2 + border 1*2 = 28px outer
  * - Default `.nd-action-primary` / `.nd-action-danger`: min-height 22 + pad 4*2 + border 1*2 = 32px outer */
+.nd-app-sheet, .nd-app-sheet headerbar {{
+  background-color: var(--nd-surface-card);
+  color: var(--nd-ink);
+}}
+
 .nd-pill-btn {{
   background-color: var(--nd-surface-high);
   color: var(--nd-ink);

@@ -45,7 +45,9 @@ fn launch_desktop_app_succeeds_outside_tokio_runtime() {
 #[test]
 fn launch_desktop_app_with_affinity_pins_child_cpus_allowed_list() {
     let tmp = TempTestDir::new("niridesk-launch-affinity");
-    let out_file = tmp.path().join("cpus_allowed.txt");
+    let out_file = tmp.path().join("cpus '$VAR 100% & \\.txt");
+    let current = rustix::thread::sched_getaffinity(None).unwrap();
+    let selected = (0..rustix::thread::CpuSet::MAX_CPU).find(|&id|current.is_set(id)).unwrap();
 
     let entry = DesktopAppEntry {
         desktop_id: "test-affinity.desktop".into(),
@@ -56,17 +58,13 @@ fn launch_desktop_app_with_affinity_pins_child_cpus_allowed_list() {
         comment_en: None,
         comment_zh: None,
         icon: None,
-        exec_raw: format!(
-            "/bin/sh -c \"grep Cpus_allowed_list /proc/self/status > {}\"",
-            out_file.display()
-        ),
+        exec_raw: "test affinity".into(),
         exec_argv: vec![
             "/bin/sh".into(),
             "-c".into(),
-            format!(
-                "grep Cpus_allowed_list /proc/self/status > '{}'",
-                out_file.display()
-            ),
+            r#"grep Cpus_allowed_list /proc/self/status > "$1""#.into(),
+            "probe".into(),
+            out_file.display().to_string(),
         ],
         working_dir: None,
         terminal: false,
@@ -76,8 +74,8 @@ fn launch_desktop_app_with_affinity_pins_child_cpus_allowed_list() {
         prefers_dgpu: false,
     };
 
-    let pid = launch_desktop_app_with_affinity(&entry, GpuLaunchMode::Auto, Some(&[0]))
-        .expect("launch with CPU 0 affinity");
+    let pid = launch_desktop_app_with_affinity(&entry, GpuLaunchMode::Auto, Some(&[selected as u32]))
+        .expect("launch with a permitted CPU");
     assert!(pid > 0);
 
     let mut content = String::new();
@@ -96,8 +94,8 @@ fn launch_desktop_app_with_affinity_pins_child_cpus_allowed_list() {
         .map(|(_, v)| v.trim())
         .unwrap_or("");
     assert_eq!(
-        allowed, "0",
-        "expected child Cpus_allowed_list to be pinned to CPU 0, got: {content:?}"
+        allowed, selected.to_string(),
+        "expected child to inherit CPU {selected}, got: {content:?}"
     );
 }
 
@@ -165,7 +163,7 @@ fn launch_plan_uses_systemd_user_scope_when_active_and_falls_back_cleanly() {
         ]
     );
 
-    // Make `systemd-run` executable -> uses `--user --scope --slice=app.slice --quiet --collect --`
+    // Make `systemd-run` executable -> uses `--user --scope --slice=app.slice --quiet --collect ... --`
     fs::set_permissions(&systemd_run, fs::Permissions::from_mode(0o755)).unwrap();
     let scoped = build_app_launch_spec_with_gpus(
         &entry,
@@ -185,6 +183,8 @@ fn launch_plan_uses_systemd_user_scope_when_active_and_falls_back_cleanly() {
             "--slice=app.slice",
             "--quiet",
             "--collect",
+            "--expand-environment=no",
+            "--description=NiriDesk",
             "--",
             "/usr/bin/steam",
             "-silent",
@@ -284,6 +284,8 @@ fn app_launch_profile_wraps_gamemode_mangohud_wayland_custom_env_and_gpu_offload
             "--slice=app.slice",
             "--quiet",
             "--collect",
+            "--expand-environment=no",
+            "--description=NiriDesk",
             "--",
             "gamemoderun",
             "mangohud",

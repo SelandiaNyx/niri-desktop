@@ -373,6 +373,8 @@ fn flatpak_launch_spec_rejects_non_executable_and_relative_systemd_run() {
             "--slice=app.slice",
             "--quiet",
             "--collect",
+            "--expand-environment=no",
+            "--description=NiriDesk",
             "--",
             "flatpak",
             "run",

@@ -119,6 +119,7 @@ fn refresh(
     button: Option<glib::WeakRef<gtk4::Button>>,
 ) {
     let generation = shared.scans.start(origin);
+    let apps_generation = shared.library.start_scan();
     let login_generation = shared.autostart.start_scan();
     let shared = shared.clone();
     let hooks = hooks.clone();
@@ -159,15 +160,14 @@ fn refresh(
             }
             shared.curated_loaded.set(true);
             if let Some((apps, index)) = apps {
-                *shared.desktop_apps.borrow_mut() = apps;
-                *shared.app_index.borrow_mut() = index;
+                shared.library.publish(apps_generation, apps, index);
             }
             *shared.installed_pkgs.borrow_mut() = rep.installed_packages.clone();
             *shared.orphan_pkgs.borrow_mut() = rep.orphan_packages.clone();
             *shared.aur_helper.borrow_mut() = rep.aur_helper.clone();
-            hooks
-                .hero_badge
-                .set_text(&format_hero_pkg_badge(rep.installed_count, loc));
+            if let Some(badge) = hooks.hero_badge.upgrade() {
+                badge.set_text(&format_hero_pkg_badge(rep.installed_count, loc));
+            }
 
             hooks.trigger_store();
             hooks.trigger_repo();

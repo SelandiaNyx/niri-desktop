@@ -23,7 +23,7 @@ use super::sanitize::{
     should_apply_refresh_result,
 };
 use super::state::{TaskCardState, WeakCardWidgets, clear_source_id, invoke_weak_slot};
-use crate::domains::{DesktopAppIndex, DomainCoordinator};
+use crate::domains::DomainCoordinator;
 use crate::runtime::StudioRuntime;
 
 /// Named callback pair returned by [`build_render_and_refresh`] to prevent accidental swapping.
@@ -36,7 +36,6 @@ pub(super) struct CardCallbacks {
 pub(super) fn build_render_and_refresh(
     runtime: &StudioRuntime,
     coord: &DomainCoordinator,
-    app_index_rc: &Rc<DesktopAppIndex>,
     cpu_topo_rc: &Rc<CpuTopologyInfo>,
     state: &TaskCardState,
     weak_widgets: &WeakCardWidgets,
@@ -46,7 +45,6 @@ pub(super) fn build_render_and_refresh(
         let rt = runtime.clone();
         let coord_c = coord.clone();
         let procs_ref = Rc::clone(&state.all_procs);
-        let idx_ref = Rc::clone(app_index_rc);
         let topo_ref = Rc::clone(cpu_topo_rc);
         let sort_c = Rc::clone(&state.sort);
         let scope_c = Rc::clone(&state.scope);
@@ -90,7 +88,7 @@ pub(super) fn build_render_and_refresh(
                         &count_w,
                         &expand_w,
                         &procs_snap,
-                        &idx_ref,
+                        &rt.applications.index.borrow(),
                         scope_c.get(),
                         sort_c.get(),
                         &q,
@@ -111,7 +109,7 @@ pub(super) fn build_render_and_refresh(
                         &count_w,
                         &expand_w,
                         &procs_snap,
-                        &idx_ref,
+                        &rt.applications.index.borrow(),
                         &opts,
                         &ctx,
                     );

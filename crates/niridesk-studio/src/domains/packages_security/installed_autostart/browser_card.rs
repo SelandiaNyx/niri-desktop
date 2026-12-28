@@ -13,7 +13,7 @@ use super::super::shared::{
     PkgBrowserTab, PkgSortMode, connect_debounced_search,
 };
 use super::autostart_and_pacman::{populate_arch_packages_tab, populate_autostart_tab};
-use super::super::pagination::BrowserPager;
+use crate::domains::app_controls::pagination::BrowserPager;
 use super::desktop_apps_tab::populate_desktop_apps_tab;
 use crate::domains::{
     DomainCoordinator, build_section_card, clear_box_children,

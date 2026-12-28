@@ -31,6 +31,7 @@ use niridesk_ipc::{StudioTab, UiLocale};
 
 use crate::runtime::{ActiveThemeConfig, StudioRuntime};
 
+pub(crate) use hooks_and_toasts::Feedback;
 pub(super) use scroll_math::scroll_pill_horizontally_into_view;
 #[cfg(test)]
 pub(super) use scroll_math::{
@@ -43,7 +44,10 @@ pub(super) use scroll_math::{
 pub(super) type ThemeListener = Rc<dyn Fn(&ActiveThemeConfig)>;
 pub(super) type ScopedThemeListeners = Rc<RefCell<Vec<(Option<StudioTab>, ThemeListener)>>>;
 pub(super) type ScopedHydratedCallbacks = Rc<RefCell<Vec<(Option<StudioTab>, Box<dyn FnOnce()>)>>>;
-pub(super) type WeakCardEntry = (glib::WeakRef<gtk4::ScrolledWindow>, glib::WeakRef<gtk4::Widget>);
+pub(super) type WeakCardEntry = (
+    glib::WeakRef<gtk4::ScrolledWindow>,
+    glib::WeakRef<gtk4::Widget>,
+);
 pub(super) type PendingScrollSources = Rc<RefCell<HashMap<u64, glib::SourceId>>>;
 pub(super) type PendingFlashSources = Rc<RefCell<HashMap<String, (u64, glib::SourceId)>>>;
 
@@ -77,9 +81,13 @@ pub struct DomainCoordinator {
     pub navigate_card_hook: NavigateCardHook,
     pub open_oobe_hook: SimpleHook,
     pub active_tab: Rc<RefCell<StudioTab>>,
-    pub toast_overlay: libadwaita::ToastOverlay,
+    // Children (including app controls) often own a coordinator clone. Never
+    // retain their parent window via these handles or through the catalog.
+    pub(in crate::domains) applications:
+        Rc<RefCell<std::rc::Weak<super::packages_security::ApplicationHub>>>,
+    pub toast_overlay: glib::WeakRef<libadwaita::ToastOverlay>,
     pub(super) active_toasts: Rc<RefCell<Vec<glib::WeakRef<libadwaita::Toast>>>>,
-    pub overlay_host: gtk4::Overlay,
+    pub overlay_host: glib::WeakRef<gtk4::Overlay>,
     pub editor_dirty: Rc<Cell<bool>>,
     pub active_revert_dialog: Rc<Cell<bool>>,
     pub active_oobe: Rc<Cell<bool>>,
@@ -115,9 +123,10 @@ impl DomainCoordinator {
             navigate_card_hook: Rc::new(RefCell::new(None)),
             open_oobe_hook: Rc::new(RefCell::new(None)),
             active_tab: Rc::new(RefCell::new(initial_tab)),
-            toast_overlay,
+            applications: Rc::default(),
+            toast_overlay: toast_overlay.downgrade(),
             active_toasts: Rc::new(RefCell::new(Vec::new())),
-            overlay_host,
+            overlay_host: overlay_host.downgrade(),
             editor_dirty: Rc::new(Cell::new(false)),
             active_revert_dialog: Rc::new(Cell::new(false)),
             active_oobe: Rc::new(Cell::new(false)),
@@ -235,6 +244,7 @@ impl DomainCoordinator {
     }
 
     pub fn clear_for_rebuild(&self) {
+        self.applications.replace(std::rc::Weak::new());
         self.generation.set(self.generation.get().wrapping_add(1));
         self.scroll_gen.set(self.scroll_gen.get().wrapping_add(1));
         self.cancel_pending_scroll_sources();
@@ -281,7 +291,7 @@ impl DomainCoordinator {
     {
         let gen_ref = Rc::clone(&self.generation);
         let expected_gen = gen_ref.get();
-        let host_weak = self.overlay_host.downgrade();
+        let host_weak = self.overlay_host.clone();
         runtime.spawn_on_main(fut, move |val| {
             if gen_ref.get() == expected_gen && host_weak.upgrade().is_some() {
                 on_done(val);

@@ -1,9 +1,9 @@
-//! Display sanitization and dynamic CPU topology bounds helpers for the CPU affinity popover.
+//! Display sanitization and dynamic CPU topology bounds helpers for the CPU affinity editor.
 //!
 //! - **Owns**: Bidi/control character stripping for untrusted `.desktop` titles, `/proc/cpuinfo`
 //!   model strings, and live Waydroid cgroup cpuset text; sorting/deduping and online-core
 //!   filtering for dynamic topologies (zero hardcoded core counts); overflow-safe grid indices.
-//! - **Does NOT own**: GTK widget creation (`core_groups.rs`, `popover.rs`) or badge copy
+//! - **Does NOT own**: GTK widget creation (`core_groups.rs`, `editor.rs`) or badge copy
 //!   (`formatters.rs`).
 //! - **Safety**: Pure, side-effect-free, zero `unsafe`, zero panicking paths, bounded outputs.
 

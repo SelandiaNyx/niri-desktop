@@ -59,7 +59,7 @@ use niridesk_sys::CpuTopologyInfo;
 
 use crate::domains::sanitize::sanitize_single_line;
 use crate::domains::{
-    DesktopAppIndex, DomainCoordinator, SubtabSpec, build_disclosure, build_domain_frame,
+    DomainCoordinator, SubtabSpec, build_disclosure, build_domain_frame,
     create_subtab_scroller,
 };
 use crate::i18n_helpers::perf_mode_copy;
@@ -243,8 +243,6 @@ pub fn build_performance_gaming_domain(
     let hero_badge = frame.status_badge;
     hero_badge.set_tooltip_text(Some(&hero_desc));
 
-    let app_index_rc: Rc<DesktopAppIndex> =
-        Rc::new(DesktopAppIndex::from_apps(&initial.desktop_apps));
     let cpu_topo_rc: Rc<CpuTopologyInfo> = Rc::new(initial.cpu_topology.clone());
 
     // Sub-tab 1 ("sched"): "perf-modes" + "perf-scx-silicon"
@@ -341,7 +339,6 @@ pub fn build_performance_gaming_domain(
         runtime,
         initial,
         coord,
-        &app_index_rc,
         &cpu_topo_rc,
         loc,
     );
@@ -367,7 +364,6 @@ pub fn build_performance_gaming_domain(
         initial,
         coord,
         &tasks_scroller,
-        &app_index_rc,
         &cpu_topo_rc,
         loc,
     );

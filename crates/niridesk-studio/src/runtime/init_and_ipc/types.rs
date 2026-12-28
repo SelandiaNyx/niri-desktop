@@ -1,4 +1,4 @@
-//! Core runtime state types shared across all 10 Studio domains.
+//! Core runtime state types shared across all 11 Studio domains.
 //!
 //! - **Owns**: [`StudioInitialData`] (baseline & hydrated domain snapshot),
 //!   [`StudioRuntime`] (shared controllers, locks, and Tokio handle), and
@@ -19,18 +19,19 @@ use niridesk_ipc::ShellStateSnapshot;
 use niridesk_sys::{
     ArchPackageReport, AudioController, AudioSnapshot, BluetoothSnapshot, BrightnessController,
     ConfigFilesManager, ConfigSnapshotMeta, ContainerVirtReport, CpuTopologyInfo, DefaultAppRole,
-    DesktopAppEntry, DesktopSettingsKdl, GamingSchedulerStatus, GpuLaunchMode, HardwareMonitor,
-    InputSettingsKdl, JournalLogEntry, MangoHudStatus, NetworkStatus, NiriClient, NiriKeybind,
-    NiriOutput, NiriSnapshotManager, NotificationRule, PerfOrchestrator, PickedColorSwatch,
-    ProcessEntry, ProcessSampler, RemoteSecurityReport, ScreenRecorderController, StorageOverview,
+    DesktopAppEntry, DesktopSettingsKdl, GamingSchedulerStatus, HardwareMonitor, InputSettingsKdl,
+    JournalLogEntry, MangoHudStatus, NetworkStatus, NiriClient, NiriKeybind, NiriOutput,
+    NiriSnapshotManager, NotificationRule, PerfOrchestrator, PickedColorSwatch, ProcessEntry,
+    ProcessSampler, RemoteSecurityReport, ScreenRecorderController, StorageOverview,
     SystemHealthAuditReport, SystemTelemetrySnapshot, SystemdServiceInfo, UserCacheInspection,
     UserDesktopState, WallpaperBackendController, WallpaperLibrarySnapshot, WallpaperStateFile,
     WifiAccessPoint,
 };
 
+use crate::runtime::applications::{Library, Seed};
 use crate::runtime::theme_config::ActiveThemeConfig;
 
-/// Complete initial & hydrated data snapshot across all 10 Studio domains.
+/// Complete initial & hydrated data snapshot across all 11 Studio domains.
 #[derive(Clone)]
 pub struct StudioInitialData {
     pub user_state: UserDesktopState,
@@ -44,6 +45,7 @@ pub struct StudioInitialData {
     pub desktop_kdl: DesktopSettingsKdl,
     pub input_kdl: InputSettingsKdl,
     pub hidraw_devices: Option<Vec<niridesk_rgb::HidrawDeviceInfo>>,
+    pub(crate) desktop_index: crate::domains::DesktopAppIndex,
     pub desktop_apps: Vec<DesktopAppEntry>,
     pub default_apps: HashMap<DefaultAppRole, Option<String>>,
     pub audio_snapshot: AudioSnapshot,
@@ -58,9 +60,7 @@ pub struct StudioInitialData {
     pub mangohud: MangoHudStatus,
     pub telemetry: Option<SystemTelemetrySnapshot>,
     pub top_cpu_procs: Vec<ProcessEntry>,
-    pub gpu_app_prefs: HashMap<String, GpuLaunchMode>,
     pub cpu_topology: CpuTopologyInfo,
-    pub cpu_affinity_prefs: HashMap<String, Vec<u32>>,
     pub storage_overview: StorageOverview,
     pub cache_inspection: UserCacheInspection,
     pub systemd_services: Vec<SystemdServiceInfo>,
@@ -85,6 +85,7 @@ pub struct StudioInitialData {
 /// set. The Rc deliberately prevents a UI runtime crossing threads.
 #[derive(Clone)]
 pub struct StudioRuntime {
+    pub(crate) applications: Rc<Library>,
     pub read_only_mode: bool,
     pub theme_state: Rc<RefCell<ActiveThemeConfig>>,
     pub(super) services: Arc<StudioServices>,
@@ -101,6 +102,7 @@ impl std::ops::Deref for StudioRuntime {
 /// Transfer object for startup. The compiler enforces Send at the GIO boundary.
 /// It can be fully hydrated for exports before GTK attaches any state.
 pub(crate) struct PreparedStudio {
+    pub(super) applications: Seed,
     pub(super) read_only_mode: bool,
     pub(super) services: StudioServices,
     pub(super) theme: ActiveThemeConfig,
@@ -108,8 +110,15 @@ pub(crate) struct PreparedStudio {
 }
 
 impl PreparedStudio {
-    pub(crate) fn attach(self) -> (StudioRuntime, StudioInitialData) {
+    pub(crate) fn attach(mut self) -> (StudioRuntime, StudioInitialData) {
+        let applications = Rc::new(self.applications.attach());
+        applications.publish(
+            0,
+            self.initial.desktop_apps.clone(),
+            std::mem::take(&mut self.initial.desktop_index),
+        );
         let runtime = StudioRuntime {
+            applications,
             read_only_mode: self.read_only_mode,
             theme_state: Rc::new(RefCell::new(self.theme)),
             services: Arc::new(self.services),

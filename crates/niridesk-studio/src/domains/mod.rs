@@ -17,6 +17,7 @@ pub mod sanitize;
 pub mod storage_services;
 pub mod wallpapers;
 
+pub(crate) mod app_controls;
 mod app_index;
 mod coordinator;
 mod disclosure_segmented;

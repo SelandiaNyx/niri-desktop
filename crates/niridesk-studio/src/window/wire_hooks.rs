@@ -164,7 +164,10 @@ pub(super) fn wire_studio_hooks(ctx: WireHooksCtx<'_>) -> WiredHooks {
         let hydrated_h = Rc::clone(hydrated_once);
         let pending_card_h = Rc::clone(pending_post_hydrate_card);
 
-        Rc::new(move |hydrated: StudioInitialData| {
+        Rc::new(move |mut hydrated: StudioInitialData| {
+            rt_h.applications.publish(
+                0, hydrated.desktop_apps.clone(), std::mem::take(&mut hydrated.desktop_index),
+            );
             hydrated_h.set(true);
             coord_h.set_hydrated(true);
             let pending_jump = pending_card_h.borrow_mut().take();
