@@ -260,14 +260,24 @@ pub(crate) fn sanitized_tokio_command(
     bin: &str,
     scope: SessionEnvScope,
 ) -> io::Result<TokioCommand> {
-    let abs_bin = resolve_command_bin(bin)?;
+    Ok(sanitized_tokio_program(resolve_command_bin(bin)?, scope))
+}
+
+/// Execute this exact image again, even during a rolling package upgrade.
+/// The kernel's self link stays bound to the running binary. Resolving it
+/// to a pathname first could instead launch a different helper protocol.
+pub(crate) fn sanitized_tokio_reexec() -> TokioCommand {
+    sanitized_tokio_program(PathBuf::from("/proc/self/exe"), SessionEnvScope::Minimal)
+}
+
+fn sanitized_tokio_program(abs_bin: PathBuf, scope: SessionEnvScope) -> TokioCommand {
     let trusted_home = resolve_trusted_home_dir();
     let mut cmd = TokioCommand::new(abs_bin);
     cmd.stdin(Stdio::null()).kill_on_drop(true);
     apply_sanitized_env_tokio(&mut cmd, scope, trusted_home.as_deref(), |k| {
         env::var_os(k)
     });
-    Ok(cmd)
+    cmd
 }
 
 #[cfg(test)]

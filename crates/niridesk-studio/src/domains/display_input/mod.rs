@@ -99,7 +99,7 @@ pub fn build_display_input_domain(
 ) -> gtk4::ScrolledWindow {
     let loc = runtime.theme_state.borrow().locale;
 
-    let (initial_monitors, first_summary) = initial_monitors_and_hero_summary(initial);
+    let (initial_monitors, first_summary) = initial_monitors_and_hero_summary(initial, loc);
 
     let (monitors_scroller, monitors_page) = create_subtab_scroller();
     let (lighting_scroller, lighting_page) = create_subtab_scroller();

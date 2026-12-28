@@ -82,9 +82,9 @@ pub(super) const ENTRIES_WALLPAPERS_AND_DISPLAY: &[StudioSettingEntry] = &[
         icon_name: "computer-symbolic",
         title_zh: "多显示器画布、分辨率与 VRR",
         title_en: "Display Canvas, Scale, Refresh & VRR",
-        subtitle_zh: "调整多屏空间排布、分辨率、刷新率、分数缩放、VRR 与防黑屏回退",
-        subtitle_en: "Arrange multi-monitor canvas, mode, refresh rate, scale, VRR, and safety revert",
-        keywords: "display-canvas monitor resolution refresh rate scale vrr 显示器 分辨率 刷新率 缩放 可变刷新率",
+        subtitle_zh: "调整多屏位置、分辨率、缩放、旋转和刷新率，支持自动还原和撤销上次更改",
+        subtitle_en: "Arrange displays, adjust resolution, scale, rotation and refresh rate, or undo the last change",
+        keywords: "display-canvas monitor resolution refresh rate scale vrr rotate mirror revert undo restore rollback 显示器 分辨率 刷新率 缩放 可变刷新率 旋转 镜像 防黑屏 回退 撤销 还原",
     },
     StudioSettingEntry {
         tab: StudioTab::DisplayInput,

@@ -35,7 +35,8 @@ pub(super) fn escape_kdl_value(raw: &str) -> String {
 
 /// Render `conf/display-settings.kdl` from typed `DisplayOutputConfig` entries.
 pub fn render_display_settings_kdl(outputs: &[DisplayOutputConfig]) -> String {
-    let mut kdl = String::from("// Managed by NiriDesk Studio — validated via `niri validate -c`\n");
+    let mut kdl =
+        String::from("// Managed by NiriDesk Studio — validated via `niri validate -c`\n");
     for out in outputs {
         let selector = out
             .match_selector
@@ -58,8 +59,16 @@ pub fn render_display_settings_kdl(outputs: &[DisplayOutputConfig]) -> String {
         } else {
             1.0
         };
-        kdl.push_str(&format!("    scale {scale:.2}\n"));
-        let tf = escape_kdl_value(&out.transform.trim().to_ascii_lowercase());
+        // Preserve compositor fractions such as 160/120. Rounding them to
+        // two places can move the logical edge after a file-watcher reload.
+        let mut scale_text = scale.to_string();
+        if !scale_text.contains('.') {
+            scale_text.push_str(".00");
+        }
+        kdl.push_str(&format!("    scale {scale_text}\n"));
+        let tf = super::display::OutputTransform::parse(out.transform.trim())
+            .map(|transform| transform.kdl().to_owned())
+            .unwrap_or_else(|| escape_kdl_value(&out.transform.trim().to_ascii_lowercase()));
         if !tf.is_empty() {
             kdl.push_str(&format!("    transform \"{tf}\"\n"));
         }
@@ -112,6 +121,76 @@ fn copy_kdl_tree_nosymlink(src_root: &Path, dst_root: &Path) -> std::io::Result<
     crate::system_ops::copy_kdl_tree(src_root, dst_root)
 }
 
+/// Validate a proposed replacement or removal in a disposable tree without
+/// publishing it. Callers can keep a directory lock and recheck the target
+/// after validation and before the atomic rename.
+pub(super) async fn validate_kdl_change(
+    root: PathBuf,
+    target_for_stage: PathBuf,
+    content: Option<&str>,
+) -> Result<(), NiriError> {
+    let content_bytes = content.map(|s| s.as_bytes().to_vec());
+    let (stage_guard, check_target) =
+        tokio::task::spawn_blocking(move || -> Result<(TempStageDir, PathBuf), NiriError> {
+            let stage = create_unique_stage_dir("niridesk-niri-kdl-stage")?;
+            let staged_root_dir = stage.0.clone();
+
+            let (staged_target, check_target) = if root.is_file()
+                && let Some(root_dir) = root.parent()
+                && let Ok(rel_target) = target_for_stage.strip_prefix(root_dir)
+            {
+                if rel_target
+                    .components()
+                    .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+                {
+                    return Err(NiriError::Io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing unsafe staged KDL path: {}",
+                            target_for_stage.display()
+                        ),
+                    )));
+                }
+                copy_kdl_tree_nosymlink(root_dir, &staged_root_dir)?;
+                let st = staged_root_dir.join(rel_target);
+                let root_name = root
+                    .file_name()
+                    .unwrap_or_else(|| std::ffi::OsStr::new("config.kdl"));
+                (st, staged_root_dir.join(root_name))
+            } else {
+                if content_bytes.is_none() || target_for_stage != root {
+                    return Err(NiriError::ValidationFailed(
+                        "cannot validate target outside a complete Niri configuration".into(),
+                    ));
+                }
+                let fname = target_for_stage
+                    .file_name()
+                    .unwrap_or_else(|| std::ffi::OsStr::new("staged.kdl"));
+                let st = staged_root_dir.join(fname);
+                (st.clone(), st)
+            };
+
+            if let Some(bytes) = content_bytes {
+                crate::fs_safe::atomic_write_bytes_strict(&staged_target, &bytes, 0o600, true)?;
+            } else {
+                // Undo of a first-time edit restores absence, not an empty file.
+                // A mandatory include must fail validation before removing it live.
+                match fs::remove_file(&staged_target) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            Ok((stage, check_target))
+        })
+        .await
+        .map_err(|e| NiriError::Io(std::io::Error::other(e.to_string())))??;
+
+    let validation_res = validate_niri_config(&check_target).await;
+    drop(stage_guard);
+    validation_res
+}
+
 /// Stage `new_content` into a `0o700` temporary tree, validate the full `root_config` via
 /// `niri validate -c` BEFORE touching the live `target_file`, and only then commit atomically.
 pub async fn atomic_write_kdl_validated(
@@ -121,51 +200,7 @@ pub async fn atomic_write_kdl_validated(
 ) -> Result<(), NiriError> {
     let root = root_config.as_ref().to_path_buf();
     let target = target_file.as_ref().to_path_buf();
-    let target_for_stage = target.clone();
-    let content_bytes = new_content.as_bytes().to_vec();
-
-    let (stage_guard, check_target) = tokio::task::spawn_blocking(move || -> Result<(TempStageDir, PathBuf), NiriError> {
-        let stage = create_unique_stage_dir("niridesk-niri-kdl-stage")?;
-        let staged_root_dir = stage.0.clone();
-
-        let (staged_target, check_target) = if root.is_file()
-            && let Some(root_dir) = root.parent()
-            && let Ok(rel_target) = target_for_stage.strip_prefix(root_dir)
-        {
-            if rel_target
-                .components()
-                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
-            {
-                return Err(NiriError::Io(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "refusing unsafe staged KDL path: {}",
-                        target_for_stage.display()
-                    ),
-                )));
-            }
-            copy_kdl_tree_nosymlink(root_dir, &staged_root_dir)?;
-            let st = staged_root_dir.join(rel_target);
-            let root_name = root.file_name().unwrap_or_else(|| std::ffi::OsStr::new("config.kdl"));
-            (st, staged_root_dir.join(root_name))
-        } else {
-            let fname = target_for_stage
-                .file_name()
-                .unwrap_or_else(|| std::ffi::OsStr::new("staged.kdl"));
-            let st = staged_root_dir.join(fname);
-            (st.clone(), st)
-        };
-
-        crate::fs_safe::atomic_write_bytes_strict(&staged_target, &content_bytes, 0o600, true)?;
-        Ok((stage, check_target))
-    })
-    .await
-    .map_err(|e| NiriError::Io(std::io::Error::other(e.to_string())))??;
-
-    let validation_res = validate_niri_config(&check_target).await;
-    drop(stage_guard);
-    validation_res?;
-
+    validate_kdl_change(root, target.clone(), Some(new_content)).await?;
     let final_bytes = new_content.as_bytes().to_vec();
     tokio::task::spawn_blocking(move || -> Result<(), NiriError> {
         if let Some(parent) = target.parent() {
@@ -293,10 +328,7 @@ impl NiriSnapshotManager {
             let mut comps = Path::new(snapshot_id).components();
             matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
         };
-        if snapshot_id.is_empty()
-            || snapshot_id.contains(['/', '\\', '\0'])
-            || !is_single_normal
-        {
+        if snapshot_id.is_empty() || snapshot_id.contains(['/', '\\', '\0']) || !is_single_normal {
             return Err(NiriError::SnapshotNotFound(snapshot_id.to_string()));
         }
 
@@ -366,4 +398,3 @@ fn collect_kdl_files(
     }
     Ok(())
 }
-

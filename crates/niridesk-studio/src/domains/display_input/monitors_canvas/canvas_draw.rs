@@ -1,19 +1,19 @@
-//! Cairo multi-monitor topology renderer and 4px integer-grid drag snapping helper.
+//! Cairo multi-monitor topology renderer.
 //!
-//! - **Owns**: `snap_drag_coordinate` and `draw_monitors_canvas`.
+//! - **Owns**: `draw_monitors_canvas`.
 //! - **Does NOT own**: Widget lifecycle (`card_ui.rs`), signal wiring (`card_wire.rs`), or IPC.
 
 use super::model::EditableMonitor;
 
-pub(super) fn snap_drag_coordinate(start: i32, delta_px: f64, scale_f: f64) -> i32 {
-    if !delta_px.is_finite() || !scale_f.is_finite() || scale_f <= 0.0001 {
-        return start;
-    }
-    let q = (f64::from(start) + delta_px / scale_f) / 4.0;
-    let clamped = q
-        .round()
-        .clamp(f64::from(i32::MIN / 4), f64::from(i32::MAX / 4)) as i32;
-    clamped.saturating_mul(4)
+/// Do not feed raw connector strings, embedded NULs or KDL slugs into
+/// Cairo's C strings. If a screen is very narrow the full text remains in
+/// the selector and the selected display's badge above the canvas.
+fn fitting(cr: &cairo::Context, candidates: &[String], width: f64) -> Option<(String, f64)> {
+    candidates.iter().find_map(|text| {
+        let ext = cr.text_extents(text).ok()?;
+        let used = ext.width().max(ext.x_advance());
+        (used <= width && width > 0.0).then(|| (text.clone(), used))
+    })
 }
 
 pub(super) fn draw_monitors_canvas(
@@ -59,37 +59,43 @@ pub(super) fn draw_monitors_canvas(
         return (0.05, 40.0, 20.0);
     }
 
-    let mut min_x = i32::MAX;
-    let mut min_y = i32::MAX;
-    let mut max_x = i32::MIN;
-    let mut max_y = i32::MIN;
-
-    for m in monitors {
-        let (lw, lh) = m.logical_size();
-        min_x = min_x.min(m.pos_x);
-        min_y = min_y.min(m.pos_y);
-        max_x = max_x.max(m.pos_x.saturating_add(i32::try_from(lw).unwrap_or(i32::MAX)));
-        max_y = max_y.max(m.pos_y.saturating_add(i32::try_from(lh).unwrap_or(i32::MAX)));
-    }
-
-    let span_w = f64::from(max_x.saturating_sub(min_x).max(1280));
-    let span_h = f64::from(max_y.saturating_sub(min_y).max(720));
-    let scale_f = ((w - 80.0) / span_w)
-        .min((h - 30.0) / span_h)
-        .clamp(0.02, 0.16);
-    let origin_x = (w - span_w * scale_f) * 0.5 - f64::from(min_x) * scale_f;
-    let origin_y = (h - span_h * scale_f) * 0.5 - f64::from(min_y) * scale_f;
+    let (scale_f, origin_x, origin_y) = super::geometry::projection(monitors, w, h);
 
     let bezel_r = f64::from(theme.geometry.card_radius_px.max(6));
-    let rounded_monitor_path = |cr: &cairo::Context, x: f64, y: f64, width: f64, height: f64, rad: f64| {
-        let rr = rad.min(width * 0.25).min(height * 0.25).max(2.0);
-        cr.new_sub_path();
-        cr.arc(x + width - rr, y + rr, rr, -std::f64::consts::FRAC_PI_2, 0.0);
-        cr.arc(x + width - rr, y + height - rr, rr, 0.0, std::f64::consts::FRAC_PI_2);
-        cr.arc(x + rr, y + height - rr, rr, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
-        cr.arc(x + rr, y + rr, rr, std::f64::consts::PI, 3.0 * std::f64::consts::FRAC_PI_2);
-        cr.close_path();
-    };
+    let rounded_monitor_path =
+        |cr: &cairo::Context, x: f64, y: f64, width: f64, height: f64, rad: f64| {
+            let rr = rad.min(width * 0.25).min(height * 0.25).max(0.0);
+            cr.new_sub_path();
+            cr.arc(
+                x + width - rr,
+                y + rr,
+                rr,
+                -std::f64::consts::FRAC_PI_2,
+                0.0,
+            );
+            cr.arc(
+                x + width - rr,
+                y + height - rr,
+                rr,
+                0.0,
+                std::f64::consts::FRAC_PI_2,
+            );
+            cr.arc(
+                x + rr,
+                y + height - rr,
+                rr,
+                std::f64::consts::FRAC_PI_2,
+                std::f64::consts::PI,
+            );
+            cr.arc(
+                x + rr,
+                y + rr,
+                rr,
+                std::f64::consts::PI,
+                3.0 * std::f64::consts::FRAC_PI_2,
+            );
+            cr.close_path();
+        };
 
     if let Some(sel_m) = monitors.get(selected_idx) {
         let (slw, slh) = sel_m.logical_size();
@@ -209,6 +215,10 @@ pub(super) fn draw_monitors_canvas(
         let _ = cr.stroke();
 
         let _ = cr.save();
+        if rw < 28.0 || rh < 30.0 {
+            let _ = cr.restore();
+            continue;
+        }
         let inset = 4.0;
         let clip_w = (rw - inset * 2.0).max(8.0);
         let clip_h = (rh - inset * 2.0).max(8.0);
@@ -235,7 +245,10 @@ pub(super) fn draw_monitors_canvas(
             1.0,
         );
         cr.move_to(inner_x + 8.0, ry + 24.0);
-        let _ = cr.show_text(&m.raw.name);
+        let name = m.display_name();
+        if let Some((label, _)) = fitting(cr, &[name, format!("#{}", idx + 1)], inner_w - 10.0) {
+            let _ = cr.show_text(&label);
+        }
 
         if let Some(mode) = m.active_mode() {
             cr.select_font_face(
@@ -250,20 +263,35 @@ pub(super) fn draw_monitors_canvas(
                 f64::from(r.ink_secondary.b) / 255.0,
                 1.0,
             );
-            let line2 = format!("{}x{} @ {:.0}Hz", mode.width, mode.height, mode.refresh_hz());
-            cr.move_to(inner_x + 8.0, ry + 41.0);
-            let _ = cr.show_text(&line2);
+            let hz = mode.refresh_hz();
+            let resolution = format!("{}x{}", mode.width, mode.height);
+            let full = format!("{resolution} @ {hz}Hz");
+            if rh >= 46.0
+                && let Some((label, _)) = fitting(cr, &[full, resolution], inner_w - 10.0)
+            {
+                cr.move_to(inner_x + 8.0, ry + 41.0);
+                let _ = cr.show_text(&label);
+            }
 
-            let rot_tag = match m.transform.as_str() {
-                "normal" => "0°",
+            let rotation = match m.transform.as_str() {
                 "90" => "90°",
                 "180" => "180°",
                 "270" => "270°",
-                other => other,
+                "flipped" => "↔",
+                "flipped-180" => "↕",
+                "flipped-90" => "↔90°",
+                "flipped-270" => "↔270°",
+                _ => "0°",
             };
-            let badge_txt = format!("{:.2}x · {} · {lw}x{lh}", m.scale, rot_tag);
-            if let Ok(ext) = cr.text_extents(&badge_txt) {
-                let bw = (ext.width() + 14.0).min((inner_w - 12.0).max(40.0));
+            let scale = format!("{:.2}x", m.scale);
+            let candidates = [
+                format!("{scale} · {rotation} · {lw}x{lh}"),
+                format!("{scale} · {rotation}"),
+                scale,
+            ];
+            cr.set_font_size(9.5);
+            if let Some((badge_txt, width)) = fitting(cr, &candidates, inner_w - 24.0) {
+                let bw = width + 14.0;
                 let bh = 18.0;
                 let bx = inner_x + 8.0;
                 let by = (ry + rh - bh - 7.0).max(ry + 48.0);
@@ -283,7 +311,6 @@ pub(super) fn draw_monitors_canvas(
                         f64::from(r.on_accent_container.b) / 255.0,
                         1.0,
                     );
-                    cr.set_font_size(9.5);
                     cr.move_to(bx + 7.0, by + 12.5);
                     let _ = cr.show_text(&badge_txt);
                 }

@@ -244,9 +244,9 @@ pub(super) const CORE_DOMAIN_CARDS: &[StaticCardSpec] = &[
         card_id: "display-canvas",
         zh: "多显示器画布、高刷缩放与防黑屏保护",
         en: "Multi-Monitor Spatial Canvas, Scale & VRR",
-        sub_zh: "调整多屏分辨率、刷新率、缩放比例、VRR 可变刷新率与 10s 安全回退",
-        sub_en: "Configure multi-monitor resolution, refresh rate, fractional scale, VRR, and 10s safety revert",
-        kw: "display monitor resolution refresh rate scale vrr revert 显示器 分辨率 刷新率 缩放 可变刷新率",
+        sub_zh: "调整多屏位置、分辨率、缩放、旋转和刷新率，支持自动还原和撤销上次更改",
+        sub_en: "Arrange displays, adjust resolution, scale, rotation and refresh rate, or undo the last change",
+        kw: "display-canvas monitor resolution refresh rate scale vrr rotate mirror revert undo restore rollback 显示器 分辨率 刷新率 缩放 可变刷新率 旋转 镜像 防黑屏 回退 撤销 还原",
     },
     StaticCardSpec {
         tab: StudioTab::DisplayInput,

@@ -5,6 +5,11 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Display previews and undo
+
+- Check the actual layout after output commands and after configuration reload. Keep the confirmation timer in a short-lived process so an unresponsive or closed window can still revert the preview.
+- Restore the previous file or its absence on undo. Preserve manual fields and reject conflicting edits or replacement displays. Handle mirrored outputs, custom modes, fractional rates and ambiguous display identities.
+
 ### Studio software management and desktop reliability
 
 - Split wire types and private filesystem operations into two small libraries. Stage and Wayland no longer pull in Tokio. Shell, Stage and wallpaper IPC publish private sockets without replacing an active listener.

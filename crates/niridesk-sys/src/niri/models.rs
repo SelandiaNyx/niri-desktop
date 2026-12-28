@@ -288,7 +288,7 @@ pub struct DisplayOutputConfig {
     pub position: Option<(i32, i32)>,
     pub vrr_enabled: bool,
     pub vrr_on_demand: bool,
-    /// Optional resolved EDID selector (`"<make> <model> <serial>"` or `"<make> <model>"`).
+    /// Optional resolved EDID selector (`"<make> <model> <serial>"` or connector).
     /// When `None` or blank, `render_display_settings_kdl` falls back to `name`.
     #[serde(default)]
     pub match_selector: Option<String>,

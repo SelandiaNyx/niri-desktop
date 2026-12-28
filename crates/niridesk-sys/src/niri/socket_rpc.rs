@@ -273,14 +273,15 @@ impl NiriClient {
     ) -> Result<String, NiriError> {
         action.validate()?;
         let ok = self.request_raw(&action.to_wire_json(output)).await?;
-        if let Some(s) = ok.as_str() {
-            return Ok(s.to_string());
-        }
+        // Niri can queue a setting for a missing output. That is not a
+        // successful live preview. Even Applied precedes the compositor idle
+        // callback, so the preview controller still verifies actual geometry.
         let inner = Self::extract_variant(ok, "OutputConfigChanged")?;
-        Ok(inner
-            .as_str()
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| inner.to_string()))
+        match inner.as_str() {
+            Some("Applied") => Ok("Applied".into()),
+            Some("OutputWasMissing") => Err(NiriError::Compositor("OutputWasMissing".into())),
+            _ => Err(NiriError::UnexpectedResponse("invalid output acknowledgement".into())),
+        }
     }
 
     pub async fn focus_workspace_index(&self, idx: u8) -> Result<(), NiriError> {

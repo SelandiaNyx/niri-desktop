@@ -1,22 +1,26 @@
-//! Pure view-model (`EditableMonitor`), EDID selector hint formatting, KDL `on-demand` VRR
-//! parsing, and list diff helpers for the multi-monitor spatial canvas.
-//!
-//! - **Owns**: `SCALE_PRESETS`, `TRANSFORM_SLUGS`, `EditableMonitor`, `format_selector_hint`,
-//!   `is_quarter_turn_transform`, `fallback_preview_output`, `parse_display_kdl_vrr_on_demand`,
-//!   `initial_monitors_and_hero_summary`, `monitors_differ`, and `populate_mode_string_list`.
-//! - **Does NOT own**: Cairo rendering (`canvas_draw.rs`), GTK layout (`card_ui.rs`), or IPC.
+//! View model for the display canvas. Keep Niri's observed device intact
+//! for stale-device checks. Editable fields become a typed request only.
+//! Persistent selectors and VRR policy come from the system backend.
 
 use gio::prelude::ListModelExt;
+use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{
-    DisplayOutputConfig, EdidFallbackReason, NiriLogicalOutput, NiriOutput, NiriOutputMode,
-    OutputIdentityMode,
-};
+use niridesk_sys::niri::display::{DisplayEdit, DisplayTarget, OutputTransform, RefreshPolicy};
+use niridesk_sys::{EdidFallbackReason, NiriOutput, NiriOutputMode, OutputIdentityMode};
 
 use crate::runtime::StudioInitialData;
 
 pub(super) const SCALE_PRESETS: [f64; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
-pub(super) const TRANSFORM_SLUGS: [&str; 4] = ["normal", "90", "180", "270"];
+pub(super) const TRANSFORM_SLUGS: [&str; 8] = [
+    "normal",
+    "90",
+    "180",
+    "270",
+    "flipped",
+    "flipped-90",
+    "flipped-180",
+    "flipped-270",
+];
 
 #[derive(Clone)]
 pub(in crate::domains::display_input) struct EditableMonitor {
@@ -38,7 +42,13 @@ impl EditableMonitor {
             .unwrap_or(0)
             .min(out.modes.len().saturating_sub(1));
         let (scale, transform, pos_x, pos_y) = match out.logical {
-            Some(ref l) => (l.scale, l.transform.to_ascii_lowercase(), l.x, l.y),
+            Some(ref l) => (
+                l.scale,
+                OutputTransform::parse(&l.transform)
+                    .map_or_else(|| l.transform.clone(), |tf| tf.kdl().to_owned()),
+                l.x,
+                l.y,
+            ),
             None => (1.0, "normal".into(), 0, 0),
         };
         Self {
@@ -48,7 +58,7 @@ impl EditableMonitor {
             pos_x,
             pos_y,
             vrr_enabled: out.vrr_enabled,
-            vrr_on_demand: true,
+            vrr_on_demand: !out.vrr_enabled,
             identity_mode: OutputIdentityMode::AutoEdid,
             raw: out,
         }
@@ -84,37 +94,45 @@ impl EditableMonitor {
             } else {
                 (l.width, l.height)
             }
-        } else if is_quarter_turn_transform(&self.transform) {
-            (1080, 1920)
         } else {
-            (1920, 1080)
+            (0, 0)
         }
     }
 
-    pub(in crate::domains::display_input) fn to_display_config(
-        &self,
-        peers: &[&NiriOutput],
-    ) -> DisplayOutputConfig {
-        let mode = self
-            .active_mode()
-            .map(|m| format!("{}x{}@{:.3}", m.width, m.height, m.refresh_hz()));
-        let resolved = self.raw.resolve_kdl_selector(peers, self.identity_mode);
-        DisplayOutputConfig {
-            name: self.raw.name.clone(),
-            enabled: true,
-            mode,
-            scale: if self.scale.is_finite() {
-                self.scale.clamp(0.5, 4.0)
-            } else {
-                1.0
-            },
-            transform: self.transform.clone(),
-            position: Some((self.pos_x, self.pos_y)),
-            vrr_enabled: self.vrr_enabled,
-            vrr_on_demand: self.vrr_on_demand,
-            match_selector: Some(resolved.selector),
-            identity_mode: self.identity_mode,
+    pub(super) fn load_policy(&mut self, target: &DisplayTarget) {
+        self.vrr_enabled = target.refresh != RefreshPolicy::Off;
+        // Choose on-demand when first enabling VRR. An explicit always-on
+        // policy must not be converted by a later scale or position change.
+        self.vrr_on_demand = target.refresh != RefreshPolicy::Always;
+        self.identity_mode = target.identity;
+    }
+
+    pub(super) fn edit(&self) -> Option<DisplayEdit> {
+        let observed = DisplayTarget::observed(&self.raw)?;
+        self.active_mode()?;
+        if !self.scale.is_finite()
+            || (observed.scale != self.scale && !(0.5..=4.0).contains(&self.scale))
+        {
+            return None;
         }
+        let refresh = if !self.vrr_enabled {
+            RefreshPolicy::Off
+        } else if self.vrr_on_demand {
+            RefreshPolicy::OnDemand
+        } else {
+            RefreshPolicy::Always
+        };
+        Some(DisplayEdit {
+            observed: self.raw.clone(),
+            target: DisplayTarget {
+                mode_index: self.selected_mode_idx,
+                scale: self.scale,
+                transform: OutputTransform::parse(&self.transform)?,
+                position: (self.pos_x, self.pos_y),
+                refresh,
+                identity: self.identity_mode,
+            },
+        })
     }
 }
 
@@ -124,127 +142,80 @@ pub(super) fn format_selector_hint(
     peers: &[&NiriOutput],
 ) -> (String, &'static str) {
     let res = mon.raw.resolve_kdl_selector(peers, mon.identity_mode);
-    let reason = match (loc, res.fallback_reason, res.uses_edid) {
-        (UiLocale::ZhCn, None, true) => "将按 EDID 厂商/型号/序列号持久化匹配（换插口不串屏）",
-        (UiLocale::EnUs, None, true) => {
-            "Matched persistently by EDID make/model/serial across port swaps"
-        }
-        (UiLocale::ZhCn, None, false) => "已固定按物理显示接口名持久化写入配置",
-        (UiLocale::EnUs, None, false) => "Matched persistently by physical connector name",
-        (UiLocale::ZhCn, Some(EdidFallbackReason::PlaceholderSerial), _) => {
-            "固件序列号为占位值且型号唯一，已安全降级为厂商与型号匹配"
-        }
-        (UiLocale::EnUs, Some(EdidFallbackReason::PlaceholderSerial), _) => {
-            "Placeholder firmware serial with unique model; matched by make and model"
-        }
-        (UiLocale::ZhCn, Some(EdidFallbackReason::DuplicateModelWithoutSerial), _) => {
-            "同型号多屏缺少唯一序列号，已自动回退物理接口名防串屏"
-        }
-        (UiLocale::EnUs, Some(EdidFallbackReason::DuplicateModelWithoutSerial), _) => {
-            "Duplicate model without unique serial; fell back to connector name"
-        }
-        (UiLocale::ZhCn, Some(EdidFallbackReason::MissingEdid), _) => {
-            "显示器未上报有效 EDID，已自动回退物理接口名"
-        }
-        (UiLocale::EnUs, Some(EdidFallbackReason::MissingEdid), _) => {
-            "Valid EDID unavailable; fell back to connector name"
-        }
+    let reason = match (res.fallback_reason, res.uses_edid) {
+        (None, true) => tr(
+            loc,
+            "按显示器标识匹配，换接口后仍可识别",
+            "Match the display even after switching ports",
+        ),
+        (None, false) => tr(loc, "按物理接口匹配", "Match the physical port"),
+        (Some(EdidFallbackReason::PlaceholderSerial), _) => tr(
+            loc,
+            "型号唯一，按显示器报告的完整标识匹配",
+            "Use the full reported identity for this unique model",
+        ),
+        (Some(EdidFallbackReason::DuplicateModelWithoutSerial), _) => tr(
+            loc,
+            "多台显示器标识相同，已改用接口名",
+            "Multiple displays share this identity. Using the port name.",
+        ),
+        (Some(EdidFallbackReason::MissingEdid), _) => tr(
+            loc,
+            "显示器标识不可用，已改用接口名",
+            "Display identity unavailable. Using the port name.",
+        ),
     };
-    (res.selector, reason)
-}
-
-pub(super) fn is_quarter_turn_transform(transform: &str) -> bool {
-    matches!(
-        transform.trim().to_ascii_lowercase().as_str(),
-        "90" | "270" | "flipped-90" | "flipped-270"
+    (
+        crate::domains::sanitize::sanitize_single_line(&res.selector, 128),
+        reason,
     )
 }
 
-pub(super) fn fallback_preview_output() -> NiriOutput {
-    NiriOutput {
-        name: "Display-1".into(),
-        make: String::new(),
-        model: String::new(),
-        serial: None,
-        physical_size: Some([530, 300]),
-        modes: vec![NiriOutputMode {
-            width: 1920,
-            height: 1080,
-            refresh_rate: 60_000,
-            is_preferred: true,
-        }],
-        current_mode: Some(0),
-        is_custom_mode: false,
-        vrr_supported: false,
-        vrr_enabled: false,
-        logical: Some(NiriLogicalOutput {
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1080,
-            scale: 1.0,
-            transform: "normal".into(),
-        }),
-    }
+pub(super) fn is_quarter_turn_transform(transform: &str) -> bool {
+    OutputTransform::parse(transform)
+        .or_else(|| OutputTransform::parse(&transform.trim().to_ascii_lowercase()))
+        .is_some_and(OutputTransform::swaps_axes)
 }
 
-/// Parse per-output `variable-refresh-rate on-demand=...` hints from `conf/display-settings.kdl`
-/// so opening the Multi-Monitor Canvas preserves Always-On VRR instead of silently overwriting it
-/// back to On-Demand VRR.
-pub(super) fn parse_display_kdl_vrr_on_demand(kdl: &str) -> std::collections::HashMap<String, bool> {
-    let mut map = std::collections::HashMap::new();
-    let mut current_output: Option<String> = None;
-    let mut brace_depth: i32 = 0;
-
-    for raw in kdl.lines() {
-        let line = raw.split("//").next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if brace_depth == 0
-            && let Some(rest) = line.strip_prefix("output")
-            && rest.starts_with(|c: char| c.is_ascii_whitespace())
-            && rest.trim_start().starts_with('"')
-            && let Some(first_q) = rest.find('"')
-            && let Some(rel_end) = rest[first_q + 1..].find('"')
-        {
-            current_output = Some(rest[first_q + 1..first_q + 1 + rel_end].to_string());
-        }
-        if let Some(ref out_name) = current_output
-            && line.contains("variable-refresh-rate")
-        {
-            // Handle whitespace around `=` (`on-demand = true`) and inline single-line blocks.
-            let compact: String = line.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-            let on_demand = compact.contains("on-demand=true");
-            map.insert(out_name.clone(), on_demand);
-        }
-        brace_depth += line.matches('{').count() as i32;
-        brace_depth -= line.matches('}').count() as i32;
-        if brace_depth <= 0 {
-            brace_depth = 0;
-            current_output = None;
-        }
-    }
-    map
+/// Disabled outputs have a mode list but no active mode. Never let an
+/// out-of-bounds index select the first mode or create a phantom display.
+pub(super) fn active_outputs(outputs: &[NiriOutput]) -> Vec<EditableMonitor> {
+    outputs
+        .iter()
+        .filter(|output| {
+            output
+                .current_mode
+                .and_then(|idx| output.modes.get(idx))
+                .is_some_and(|m| m.width > 0 && m.height > 0 && m.refresh_rate > 0)
+                && output.logical.as_ref().is_some_and(|l| {
+                    l.has_valid_geometry() && OutputTransform::parse(&l.transform).is_some()
+                })
+        })
+        .cloned()
+        .map(EditableMonitor::from_niri)
+        .collect()
 }
 
 /// Build the initial `EditableMonitor` snapshot and format the Domain 3 hero readout badge.
 pub(in crate::domains::display_input) fn initial_monitors_and_hero_summary(
     initial: &StudioInitialData,
+    loc: UiLocale,
 ) -> (Vec<EditableMonitor>, String) {
-    let raw_outputs = if initial.niri_outputs.is_empty() {
-        vec![fallback_preview_output()]
-    } else {
-        initial.niri_outputs.clone()
+    let list = active_outputs(&initial.niri_outputs);
+    let Some(m) = list.first() else {
+        return (
+            list,
+            tr(loc, "暂无可配置的显示器", "No editable displays").into(),
+        );
     };
-    let list: Vec<EditableMonitor> = raw_outputs
-        .into_iter()
-        .map(EditableMonitor::from_niri)
-        .collect();
-    let m = &list[0];
     let (lw, lh) = m.logical_size();
-    let hz = m.active_mode().map_or(60.0, NiriOutputMode::refresh_hz);
-    let summary = format!("{} · {:.0}Hz · {:.2}x ({lw}x{lh})", m.display_name(), hz, m.scale);
+    let hz = m.active_mode().map_or(0.0, NiriOutputMode::refresh_hz);
+    let summary = format!(
+        "{} · {}Hz · {:.2}x ({lw}x{lh})",
+        m.display_name(),
+        hz,
+        m.scale
+    );
     (list, summary)
 }
 
@@ -269,7 +240,7 @@ pub(super) fn monitors_differ(a: &[EditableMonitor], b: &[EditableMonitor]) -> b
             || x.pos_x != y.pos_x
             || x.pos_y != y.pos_y
             || x.vrr_enabled != y.vrr_enabled
-            || x.vrr_on_demand != y.vrr_on_demand
+            || (x.vrr_enabled && x.vrr_on_demand != y.vrr_on_demand)
             || x.identity_mode != y.identity_mode
     })
 }
@@ -281,7 +252,7 @@ pub(super) fn populate_mode_string_list(list: &gtk4::StringList, mon: &EditableM
     for mode in &mon.raw.modes {
         let pref = if mode.is_preferred { " ★" } else { "" };
         list.append(&format!(
-            "{}x{} @ {:.0}Hz{pref}",
+            "{}x{} @ {}Hz{pref}",
             mode.width,
             mode.height,
             mode.refresh_hz()

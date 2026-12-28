@@ -30,18 +30,19 @@ pub(super) struct CanvasControls {
     pub selected_idx: Rc<Cell<usize>>,
     pub canvas: gtk4::DrawingArea,
     pub canvas_transform_state: Rc<RefCell<(f64, f64, f64)>>,
+    pub body: gtk4::Box,
+    pub refresh_btn: gtk4::Button,
+    pub undo_btn: gtk4::Button,
     pub apply_display_btn: gtk4::Button,
     pub out_dropdown: gtk4::DropDown,
     pub mode_model: gtk4::StringList,
     pub mode_dropdown: gtk4::DropDown,
     pub tf_dropdown: gtk4::DropDown,
     pub scale_seg: SegmentedControl<usize>,
-    pub scale_seg_slot: Rc<RefCell<Option<SegmentedControl<usize>>>>,
     pub scale_refresh_slot: ScaleRefreshSlot,
     pub vrr_switch: gtk4::Switch,
     pub vrr_ondemand_btn: gtk4::ToggleButton,
     pub id_seg: SegmentedControl<OutputIdentityMode>,
-    pub id_seg_slot: Rc<RefCell<Option<SegmentedControl<OutputIdentityMode>>>>,
     pub id_refresh_slot: ScaleRefreshSlot,
     pub id_subtitle_lbl: Option<gtk4::Label>,
     pub id_selector_lbl: gtk4::Label,
@@ -60,25 +61,47 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
     let selected_idx = Rc::new(Cell::new(0_usize));
 
     let (canvas_card, canvas_actions, canvas_body) = build_section_card(
-        tr(loc, "多显示器排列与显示模式", "Multi-Monitor Layout & Display Mode"),
+        tr(
+            loc,
+            "多显示器排列与显示模式",
+            "Multi-Monitor Layout & Display Mode",
+        ),
         Some(tr(
             loc,
-            "拖拽屏幕调整多屏坐标，配置分辨率、刷新率、分数缩放与 VRR，应用时具备 10 秒防黑屏自动回退保护。",
-            "Drag displays to position logical coordinates, set resolution, scale, and VRR with a 10-second safety auto-revert.",
+            "拖动屏幕调整位置。应用或撤销后，若 10 秒内没有确认，系统会自动还原。",
+            "Drag to arrange displays. Confirm changes or undo within 10 seconds to keep the preview.",
         )),
     );
 
-    let align_badge = gtk4::Label::new(Some(tr(
-        loc,
-        "4px 整数网格对齐",
-        "4px Integer Grid Aligned",
-    )));
+    let align_badge = gtk4::Label::new(Some(tr(loc, "4 像素对齐", "4 px grid")));
     align_badge.add_css_class("nd-badge");
     align_badge.add_css_class("nd-badge-ok");
     canvas_actions.append(&align_badge);
 
-    let apply_display_btn =
-        gtk4::Button::with_label(tr(loc, "应用显示设置", "Apply Display Mode"));
+    let refresh_btn = gtk4::Button::from_icon_name("view-refresh-symbolic");
+    let scan = tr(
+        loc,
+        "重新检测显示器并清除未应用的改动",
+        "Detect displays again and discard pending changes",
+    );
+    refresh_btn.add_css_class("nd-pill-btn");
+    refresh_btn.set_tooltip_text(Some(scan));
+    refresh_btn.update_property(&[gtk4::accessible::Property::Label(scan)]);
+    set_pointer(&refresh_btn);
+    canvas_actions.append(&refresh_btn);
+
+    let undo_btn = gtk4::Button::with_label(tr(loc, "撤销上次更改", "Undo last change"));
+    undo_btn.add_css_class("nd-pill-btn");
+    undo_btn.set_sensitive(false);
+    undo_btn.set_tooltip_text(Some(tr(
+        loc,
+        "预览上次保存前的布局，确认后还原",
+        "Preview the previous layout before restoring it",
+    )));
+    set_pointer(&undo_btn);
+    canvas_actions.append(&undo_btn);
+
+    let apply_display_btn = gtk4::Button::with_label(tr(loc, "应用显示设置", "Apply Display Mode"));
     apply_display_btn.add_css_class("nd-action-primary");
     apply_display_btn.set_sensitive(false);
     if runtime.read_only_mode {
@@ -101,6 +124,7 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
         .hexpand(true)
         .build();
 
+    canvas.add_css_class("nd-user-content");
     let canvas_transform_state: Rc<RefCell<(f64, f64, f64)>> =
         Rc::new(RefCell::new((0.05, 40.0, 24.0)));
 
@@ -151,7 +175,6 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
     if has_monitor {
         out_dropdown.set_selected(0);
     }
-    out_dropdown.set_sensitive(has_monitor);
     out_dropdown.set_tooltip_text(Some(tr(
         loc,
         "选择要配置的物理显示器接口",
@@ -214,7 +237,12 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
     if has_monitor {
         mode_dropdown.set_selected(init_mode_idx);
     }
-    mode_dropdown.set_sensitive(has_monitor);
+    mode_dropdown.set_sensitive(
+        monitors
+            .borrow()
+            .first()
+            .is_some_and(|m| !m.raw.is_custom_mode),
+    );
     mode_dropdown.set_hexpand(true);
     mode_dropdown.set_tooltip_text(Some(tr(
         loc,
@@ -225,13 +253,16 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
 
     let tf_labels = [
         tr(loc, "标准横向", "Normal"),
-        tr(loc, "顺时针 90°", "Rotate 90°"),
-        tr(loc, "翻转 180°", "Rotate 180°"),
-        tr(loc, "顺时针 270°", "Rotate 270°"),
+        tr(loc, "逆时针 90°", "90° left"),
+        tr(loc, "旋转 180°", "180°"),
+        tr(loc, "顺时针 90°", "90° right"),
+        tr(loc, "水平镜像", "Mirror"),
+        tr(loc, "镜像左转", "Mirror left"),
+        tr(loc, "垂直镜像", "Flip vertical"),
+        tr(loc, "镜像右转", "Mirror right"),
     ];
     let tf_dropdown = gtk4::DropDown::from_strings(&tf_labels);
     tf_dropdown.set_selected(init_tf_idx);
-    tf_dropdown.set_sensitive(has_monitor);
     tf_dropdown.set_tooltip_text(Some(tr(
         loc,
         "设置屏幕旋转方向",
@@ -239,26 +270,27 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
     )));
     set_pointer(&tf_dropdown);
 
-    row_top.append(&labeled_field(tr(loc, "显示器接口", "Output"), &out_dropdown));
+    row_top.append(&labeled_field(
+        tr(loc, "显示器接口", "Output"),
+        &out_dropdown,
+    ));
     row_top.append(&labeled_field(
         tr(loc, "分辨率与刷新率", "Resolution & Refresh"),
         &mode_dropdown,
     ));
-    row_top.append(&labeled_field(tr(loc, "屏幕旋转", "Rotation"), &tf_dropdown));
+    row_top.append(&labeled_field(
+        tr(loc, "屏幕旋转", "Rotation"),
+        &tf_dropdown,
+    ));
     canvas_body.append(&row_top);
 
     let controls_list = build_list();
 
-    let scale_row = build_list_row(
-        None,
-        tr(loc, "显示缩放比例", "Display Scale"),
-        None,
-        false,
-    );
+    let scale_row = build_list_row(None, tr(loc, "显示缩放比例", "Display Scale"), None, false);
     let init_scale_idx = SCALE_PRESETS
         .iter()
-        .position(|&sc| (sc - init_scale).abs() < 0.02)
-        .unwrap_or(0);
+        .position(|&sc| (sc - init_scale).abs() < 0.0001)
+        .unwrap_or(usize::MAX);
     let scale_labels: Vec<String> = SCALE_PRESETS.iter().map(|sc| format!("{sc:.2}x")).collect();
     let scale_tips: Vec<String> = SCALE_PRESETS
         .iter()
@@ -273,7 +305,6 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
         .enumerate()
         .map(|(idx, (lbl, tip))| (idx, lbl.as_str(), Some(tip.as_str())))
         .collect();
-    let scale_seg_slot: Rc<RefCell<Option<SegmentedControl<usize>>>> = Rc::new(RefCell::new(None));
     let scale_refresh_slot: ScaleRefreshSlot = Rc::new(RefCell::new(None));
     let scale_seg = {
         let mons = Rc::clone(&monitors);
@@ -291,8 +322,6 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
         })
     };
     scale_seg.container.add_css_class("nd-tabular");
-    scale_seg.container.set_sensitive(has_monitor);
-    *scale_seg_slot.borrow_mut() = Some(scale_seg.clone());
     scale_row.trailing.append(&scale_seg.container);
     controls_list.append(&scale_row.root);
 
@@ -312,12 +341,13 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
     let vrr_ondemand_btn = gtk4::ToggleButton::with_label(tr(loc, "按需开启", "On-Demand"));
     vrr_ondemand_btn.add_css_class("nd-pill-btn");
     vrr_ondemand_btn.set_active(init_vrr_on_demand);
-    vrr_ondemand_btn.set_sensitive(!runtime.read_only_mode && init_vrr_supported && init_vrr_enabled);
+    vrr_ondemand_btn
+        .set_sensitive(!runtime.read_only_mode && init_vrr_supported && init_vrr_enabled);
     set_pointer(&vrr_ondemand_btn);
 
-    vrr_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        vrr_row.title.upcast_ref(),
-    ])]);
+    vrr_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[vrr_row
+        .title
+        .upcast_ref()])]);
     vrr_switch.set_tooltip_text(Some(if init_vrr_supported {
         tr(
             loc,
@@ -377,8 +407,6 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
             )),
         ),
     ];
-    let id_seg_slot: Rc<RefCell<Option<SegmentedControl<OutputIdentityMode>>>> =
-        Rc::new(RefCell::new(None));
     let id_refresh_slot: ScaleRefreshSlot = Rc::new(RefCell::new(None));
     let id_seg = {
         let mons = Rc::clone(&monitors);
@@ -394,8 +422,6 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
             }
         })
     };
-    id_seg.container.set_sensitive(has_monitor);
-    *id_seg_slot.borrow_mut() = Some(id_seg.clone());
     identity_row.trailing.append(&id_seg.container);
     controls_list.append(&identity_row.root);
     let selector_row = build_list_row(
@@ -426,18 +452,19 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
         selected_idx,
         canvas,
         canvas_transform_state,
+        body: canvas_body,
+        undo_btn,
+        refresh_btn,
         apply_display_btn,
         out_dropdown,
         mode_model,
         mode_dropdown,
         tf_dropdown,
         scale_seg,
-        scale_seg_slot,
         scale_refresh_slot,
         vrr_switch,
         vrr_ondemand_btn,
         id_seg,
-        id_seg_slot,
         id_refresh_slot,
         id_subtitle_lbl,
         id_selector_lbl,

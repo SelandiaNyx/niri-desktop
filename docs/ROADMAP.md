@@ -56,4 +56,4 @@ flowchart LR
 
 ### 关键架构决策记录
 - **独立 `crates/niridesk-backdrop`**：严禁将 `cairo-rs` / `pango` / `gdk-pixbuf` 作为 optional feature 添加到 `niridesk-design`，以防 Cargo workspace feature unification 污染 `niridesk-stage`。
-- **EDID 三态防串屏选择器**：有效唯一 `serial` → `"<make> <model> <serial>"`；占位 `serial`（如全零/`Unknown`）但同机型号唯一 → `"<make> <model>"`；多台同型号且无有效序列号 → 自动回退 Connector 名。
+- **显示配置事务**。独立进程计时，完整输出标识和物理接口按实际拓扑选择。保存与撤销都复核配置加载和实时几何。异构多屏、VRR 和显卡热插拔仍需物理设备验收。

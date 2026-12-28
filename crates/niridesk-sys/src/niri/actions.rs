@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use super::models::{LayoutSwitchTarget, WorkspaceReference};
 use super::NiriError;
+use super::display::OutputTransform;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NiriAction {
@@ -205,6 +206,9 @@ impl NiriOutputAction {
                 }
                 Ok(())
             }
+            Self::Transform(value) if OutputTransform::parse(value).is_none() => {
+                Err(NiriError::ValidationFailed("unknown display transform".into()))
+            }
             Self::Scale(scale) => {
                 if !scale.is_finite() || *scale <= 0.0 {
                     return Err(NiriError::ValidationFailed(
@@ -249,7 +253,7 @@ impl NiriOutputAction {
             Self::Vrr { vrr, on_demand } => {
                 json!({ "Vrr": { "vrr": { "vrr": vrr, "on_demand": on_demand } } })
             }
-            Self::Transform(transform) => json!({ "Transform": { "transform": transform } }),
+            Self::Transform(transform) => json!({ "Transform": { "transform": OutputTransform::parse(transform) } }),
             Self::AutomaticPosition => json!({ "Position": { "position": "Automatic" } }),
             Self::Position { x, y } => {
                 json!({ "Position": { "position": { "Specific": { "x": x, "y": y } } } })

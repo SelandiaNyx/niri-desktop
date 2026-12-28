@@ -16,6 +16,7 @@ use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 
 mod actions;
+pub mod display;
 mod edid_selector;
 mod event_stream;
 mod kdl_keybinds;

@@ -45,6 +45,8 @@ niridesk-rgb = { path = "crates/niridesk-rgb" }
 # Serialization & RPC
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.156"
+# Source spans for Niri’s KDL v1. Edit typed values without reformatting user files.
+kdl = "4.7.1"
 bincode = "1.3.3"
 thiserror = "2.0.21"
 tracing = "0.1.44"

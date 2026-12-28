@@ -1,7 +1,8 @@
 //! Unit tests for `niridesk_sys::niri` (wire actions, events, EDID selector, KDL keybinds, snapshots).
 //!
-//! Uses synthetic JSON/KDL fixtures and temporary directories only; never touches live `$NIRI_SOCKET` or `~/.config/niri`.
+//! Uses synthetic JSON/KDL and private directories. An optional read-only event probe runs when a compositor is available.
 
+mod display_wire;
 mod ipc_and_casts;
 mod kdl_and_edid;
 

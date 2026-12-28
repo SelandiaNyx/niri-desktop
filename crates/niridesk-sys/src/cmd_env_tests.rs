@@ -314,3 +314,13 @@ fn sanitized_command_constructors_resolve_abs_bin_and_enforce_not_found() {
 
 #[path = "tests/cmd_env_extra.rs"]
 mod extra;
+
+#[test]
+fn helper_executes_the_current_image_with_a_minimal_environment() {
+    let cmd = super::sanitized_tokio_reexec();
+    let argv = cmd.as_std();
+    assert_eq!(argv.get_program(), std::ffi::OsStr::new("/proc/self/exe"));
+    let env: std::collections::HashMap<_, _> = argv.get_envs().collect();
+    assert_eq!(env[std::ffi::OsStr::new("LC_ALL")],Some(std::ffi::OsStr::new("C")));
+    assert!(env.keys().all(|k| matches!(k.to_str(),Some("PATH"|"HOME"|"LC_ALL"|"NO_COLOR"))));
+}

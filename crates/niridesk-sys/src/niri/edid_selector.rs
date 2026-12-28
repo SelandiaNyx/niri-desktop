@@ -1,7 +1,7 @@
 //! 3-state EDID anti-swap monitor identity selector for Niri outputs.
 //!
 //! Resolves a stable `output` match key using: (1) unique non-placeholder serial,
-//! (2) unique make+model, or (3) physical connector fallback.
+//! (2) unique model with the exact reported placeholder, or (3) connector fallback.
 //! Does NOT perform socket I/O or write `display-settings.kdl`.
 
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use super::models::NiriOutput;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputIdentityMode {
-    /// Prefer EDID `make model serial` (or `make model` when serial is placeholder and model is unique).
+    /// Prefer EDID `make model serial`.
     #[default]
     AutoEdid,
     /// Always match by DRM connector name (e.g. `DP-6`, `HDMI-A-1`).
@@ -53,90 +53,92 @@ pub fn is_placeholder_edid_serial(serial: Option<&str>) -> bool {
     }
     matches!(
         s.to_ascii_lowercase().as_str(),
-        "unknown" | "none" | "n/a" | "na" | "null" | "0x0" | "default" | "serial" | "123456789" | "1234567890"
+        "unknown"
+            | "none"
+            | "n/a"
+            | "na"
+            | "null"
+            | "0x0"
+            | "default"
+            | "serial"
+            | "123456789"
+            | "1234567890"
     )
 }
 
+/// Niri 26.04 compares the entire "make model serial" string, using
+/// "Unknown" only for a missing value. Omitting the last field or rewriting a
+/// literal placeholder produces a valid KDL file which matches no monitor.
+fn full_name(output: &NiriOutput) -> String {
+    format!(
+        "{} {} {}",
+        output.make,
+        output.model,
+        output.serial.as_deref().unwrap_or("Unknown")
+    )
+}
+
+fn usable(part: &str) -> bool {
+    !part.is_empty()
+        && part.len() <= 256
+        && part.trim() == part
+        && !part
+            .chars()
+            .any(|c| c.is_control() || super::is_bidi_or_format_char(c))
+}
+
 impl NiriOutput {
-    /// Resolve the safest persistent KDL `output "<selector>"` identifier across `peers`:
-    /// 1. Unique non-placeholder `serial` -> `"<make> <model> <serial>"`
-    /// 2. Placeholder/missing `serial` with unique `(make, model)` -> `"<make> <model>"`
-    /// 3. Duplicate `(make, model)` without unique serial (or missing EDID) -> connector `name`
     pub fn resolve_kdl_selector(
         &self,
         peers: &[&NiriOutput],
         preferred: OutputIdentityMode,
     ) -> OutputSelectorResolution {
-        if preferred == OutputIdentityMode::Connector {
-            return OutputSelectorResolution {
-                selector: self.name.clone(),
-                uses_edid: false,
-                fallback_reason: None,
-            };
-        }
-
-        let make = self.make.trim();
-        let model = self.model.trim();
-        let make_model = if !make.is_empty() && !model.is_empty() {
-            format!("{make} {model}")
-        } else if !make.is_empty() {
-            make.to_string()
-        } else if !model.is_empty() {
-            model.to_string()
-        } else {
-            return OutputSelectorResolution {
-                selector: self.name.clone(),
-                uses_edid: false,
-                fallback_reason: Some(EdidFallbackReason::MissingEdid),
-            };
+        let connector = |fallback_reason| OutputSelectorResolution {
+            selector: self.name.clone(),
+            uses_edid: false,
+            fallback_reason,
         };
-
-        let norm_mm = (make.to_ascii_lowercase(), model.to_ascii_lowercase());
-        if !is_placeholder_edid_serial(self.serial.as_deref()) {
-            let serial = self.serial.as_deref().unwrap_or_default().trim();
-            let norm_serial = serial.to_ascii_lowercase();
-            let collides = peers.iter().any(|p| {
-                p.name != self.name
-                    && (p.make.trim().to_ascii_lowercase(), p.model.trim().to_ascii_lowercase())
-                        == norm_mm
-                    && p.serial
-                        .as_deref()
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .as_deref()
-                        == Some(norm_serial.as_str())
-            });
-            if !collides {
-                return OutputSelectorResolution {
-                    selector: format!("{make_model} {serial}"),
-                    uses_edid: true,
-                    fallback_reason: None,
-                };
-            }
-            return OutputSelectorResolution {
-                selector: self.name.clone(),
-                uses_edid: false,
-                fallback_reason: Some(EdidFallbackReason::DuplicateModelWithoutSerial),
-            };
+        if preferred == OutputIdentityMode::Connector {
+            return connector(None);
         }
 
-        let has_duplicate_model = peers.iter().any(|p| {
-            p.name != self.name
-                && (p.make.trim().to_ascii_lowercase(), p.model.trim().to_ascii_lowercase())
-                    == norm_mm
-        });
-        if has_duplicate_model {
-            OutputSelectorResolution {
-                selector: self.name.clone(),
-                uses_edid: false,
-                fallback_reason: Some(EdidFallbackReason::DuplicateModelWithoutSerial),
+        let placeholder = is_placeholder_edid_serial(self.serial.as_deref());
+        let selector = full_name(self);
+        // A connector of another output can itself equal a three-part EDID.
+        // Compare the joined text as well as individual fields: a space in
+        // the make is indistinguishable from a space in the model on the wire.
+        if peers.iter().any(|other| {
+            if other.name == self.name {
+                return false;
             }
-        } else {
-            OutputSelectorResolution {
-                selector: make_model,
-                uses_edid: true,
-                fallback_reason: Some(EdidFallbackReason::PlaceholderSerial),
-            }
+            let same_model = self.make.trim().eq_ignore_ascii_case(other.make.trim())
+                && self.model.trim().eq_ignore_ascii_case(other.model.trim());
+            let same_serial = self
+                .serial
+                .as_deref()
+                .unwrap_or("Unknown")
+                .trim()
+                .eq_ignore_ascii_case(other.serial.as_deref().unwrap_or("Unknown").trim());
+            selector.eq_ignore_ascii_case(&other.name)
+                || selector.eq_ignore_ascii_case(&full_name(other))
+                || (same_model && (placeholder || same_serial))
+        }) {
+            return connector(Some(EdidFallbackReason::DuplicateModelWithoutSerial));
+        }
+        // Never trim or sanitize an identity into another output's key.
+        if !usable(&self.make)
+            || !usable(&self.model)
+            || self.serial.as_deref().is_some_and(|s| !usable(s))
+            || (placeholder
+                && self.make.eq_ignore_ascii_case("unknown")
+                && self.model.eq_ignore_ascii_case("unknown"))
+        {
+            return connector(Some(EdidFallbackReason::MissingEdid));
+        }
+        OutputSelectorResolution {
+            selector,
+            uses_edid: true,
+            fallback_reason: placeholder.then_some(EdidFallbackReason::PlaceholderSerial),
         }
     }
 }
-

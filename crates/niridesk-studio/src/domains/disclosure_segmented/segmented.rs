@@ -122,6 +122,18 @@ impl<T: Copy + PartialEq + 'static> WeakSegmentedControl<T> {
         self.suppress.set(prev);
     }
 
+    /// A device may report a value outside a row's presets. Clear the old
+    /// selection so the previous device's preset is never shown as current.
+    pub fn clear_active(&self) {
+        let prev = self.suppress.replace(true);
+        for (_, weak) in &self.buttons {
+            if let Some(btn) = weak.upgrade().filter(|btn| btn.is_active()) {
+                btn.set_active(false);
+            }
+        }
+        self.suppress.set(prev);
+    }
+
     /// Enable or disable a single option if its button is still alive.
     pub fn set_option_sensitive(&self, value: T, sensitive: bool) {
         for (opt, weak) in &self.buttons {

@@ -1,0 +1,199 @@
+//! A private Niri-like peer. Replies use the real JSON envelopes. The tests
+//! decide when to acknowledge without applying or to lose an acknowledgement.
+//! No process environment edits or compositor socket discovery are involved.
+
+use super::*;
+use crate::fs_safe::{atomic_write_bytes_strict, sockets::SocketWorkspace};
+use crate::niri::NiriClient;
+use crate::niri::display::files::{Paths, Store};
+use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::fs;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::PathBuf;
+use std::rc::Rc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
+
+pub(super) const ROOT: &str = "include optional=true \"conf/display-settings.kdl\"\n";
+
+pub(super) fn config() -> (SocketWorkspace, Paths) {
+    let dir = SocketWorkspace::new().unwrap();
+    let paths = Paths {
+        niri: dir.join("config & '$%\\ niri"),
+        state: dir.join("state"),
+    };
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&paths.niri)
+        .unwrap();
+    atomic_write_bytes_strict(&paths.niri.join("config.kdl"), ROOT.as_bytes(), 0o600, true)
+        .unwrap();
+    (dir, paths)
+}
+
+#[derive(Default)]
+pub(super) struct Peer {
+    pub outputs: Outputs,
+    pub calls: Vec<(String, f64)>,
+    pub ignore: Option<usize>,
+    pub next_reload_failure: bool,
+    pub next_reload_disconnect: bool,
+    pub lost_reply: Option<usize>,
+    pub reset_on_publish: Option<PathBuf>,
+}
+
+impl Peer {
+    fn reply(&mut self, request: Value) -> Option<Value> {
+        if request == "Outputs" {
+            if self
+                .reset_on_publish
+                .as_ref()
+                .is_some_and(|file| file.is_file())
+            {
+                self.reset_on_publish = None;
+                self.outputs
+                    .get_mut("out-a")
+                    .unwrap()
+                    .logical
+                    .as_mut()
+                    .unwrap()
+                    .scale = 2.0;
+            }
+            return Some(json!({"Ok":{"Outputs":self.outputs}}));
+        }
+        let name = request["Output"]["output"].as_str().unwrap();
+        let scale = request["Output"]["action"]["Scale"]["scale"]["Specific"]
+            .as_f64()
+            .unwrap();
+        self.calls.push((name.into(), scale));
+        let index = Some(self.calls.len());
+        if index != self.ignore {
+            self.outputs
+                .get_mut(name)
+                .unwrap()
+                .logical
+                .as_mut()
+                .unwrap()
+                .scale = scale;
+        }
+        if index == self.lost_reply {
+            return None;
+        }
+        Some(json!({"Ok":{"OutputConfigChanged":"Applied"}}))
+    }
+}
+
+pub(super) struct Rig {
+    pub paths: Paths,
+    pub target: PathBuf,
+    pub client: NiriClient,
+    pub peer: Rc<RefCell<Peer>>,
+    server: tokio::task::JoinHandle<()>,
+    _dir: SocketWorkspace,
+}
+
+impl Rig {
+    pub fn new() -> Self {
+        let (dir, paths) = config();
+        let target = paths.niri.join("conf/display-settings.kdl");
+        let path = dir.join("compositor");
+        let listener = UnixListener::bind(&path).unwrap();
+        let client = NiriClient::new(path);
+        let peer = Rc::new(RefCell::new(Peer::default()));
+        peer.borrow_mut().outputs.insert("out-a".into(), sample());
+        let state = peer.clone();
+        let watched = target.clone();
+        let server = tokio::task::spawn_local(async move {
+            while let Ok((mut io, _)) = listener.accept().await {
+                let mut line = String::new();
+                if BufReader::new(&mut io).read_line(&mut line).await.unwrap() == 0 {
+                    continue;
+                }
+                if line.trim() == "\"EventStream\"" {
+                    let initial = fs::read(&watched).ok();
+                    io.write_all(b"{\"Ok\":\"Handled\"}\n{\"WindowsChanged\":{\"windows\":[]}}\n{\"ConfigLoaded\":{\"failed\":false}}\n").await.unwrap();
+                    if std::mem::take(&mut state.borrow_mut().next_reload_disconnect) {
+                        continue;
+                    }
+                    let failed = std::mem::take(&mut state.borrow_mut().next_reload_failure);
+                    let path = watched.clone();
+                    tokio::task::spawn_local(async move {
+                        // Emit the second event only on actual commit (or
+                        // reversal). A failed backup creates no such event.
+                        for _ in 0..150 {
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            if fs::read(&path).ok() != initial {
+                                let event = json!({"ConfigLoaded":{"failed":failed}});
+                                let _ = io.write_all(format!("{event}\n").as_bytes()).await;
+                                return;
+                            }
+                        }
+                    });
+                    continue;
+                }
+                let value = state
+                    .borrow_mut()
+                    .reply(serde_json::from_str(&line).unwrap());
+                if let Some(value) = value {
+                    io.write_all(format!("{value}\n").as_bytes()).await.unwrap();
+                }
+            }
+        });
+        Self {
+            paths,
+            target,
+            client,
+            peer,
+            server,
+            _dir: dir,
+        }
+    }
+
+    pub fn request(&self, scale: f64) -> PreviewRequest {
+        let context = self.context();
+        let peer = self.peer.borrow();
+        let mut edits = peer
+            .outputs
+            .values()
+            .map(|out| {
+                let mut target = context.targets[&out.name];
+                target.scale = scale;
+                DisplayEdit {
+                    observed: out.clone(),
+                    target,
+                }
+            })
+            .collect::<Vec<_>>();
+        edits.sort_by(|a, b| a.observed.name.cmp(&b.observed.name));
+        PreviewRequest::Apply {
+            edits,
+            revision: context.revision,
+        }
+    }
+
+    pub fn context(&self) -> DisplayContext {
+        Store::open(self.paths.clone(), false)
+            .unwrap()
+            .context(&self.peer.borrow().outputs)
+            .unwrap()
+    }
+
+    pub fn scale(&self) -> f64 {
+        self.peer.borrow().outputs["out-a"]
+            .logical
+            .as_ref()
+            .unwrap()
+            .scale
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+pub(super) async fn run_case(f: impl std::future::Future<Output = ()>) {
+    tokio::task::LocalSet::new().run_until(f).await;
+}

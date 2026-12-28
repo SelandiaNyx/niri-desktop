@@ -39,7 +39,7 @@
    - `niridesk-lock` 与 `niridesk-greeter` 共用的零 GTK Cairo/Pango/GdkPixbuf 磨砂渲染逻辑存放在独立 `crates/niridesk-backdrop/` 中；**严禁作为 optional feature 并入 `niridesk-design`**，否则 Cargo workspace feature unification 会把 Cairo/Pango/Pixbuf 传染给依赖 `niridesk-design` 的 `niridesk-stage`。
 3. **Niri 26.04+ 投屏、显示器 EDID 与双轨命名工作区契约**：
    - **动态投屏（`niri-ipc 26.4.0`）**：`NiriLiveState.casts` 以 `stream_id` 为主键维护 `CastsChanged` / `CastStartedOrChanged` / `CastStopped`，而停止投屏必须传 `StopCast { session_id }`；仅 `is_dynamic_target == true` 开放目标切换，仅 `PipeWire` 开放停止（`WlrScreencopy` 只读）；未知事件统一静默映射为 `NiriEvent::Unknown(Value)`；投屏快捷浮层 `niridesk-cast-menu` 保持 `KeyboardMode::None` + `last_focused_window_id` 零抢焦点。
-   - **EDID 三态防串屏选择器**：有效唯一序列号 → `"<make> <model> <serial>"`；占位序列号但同机型号唯一 → `"<make> <model>"`；多台同型号无唯一序列号或缺 EDID → 回退接口名（Connector）。
+   - **显示设置**。输出身份匹配、看护与回退见[架构 §8](docs/ARCHITECTURE.md#8-显示预览与撤销)。真实文件和会话只能在隔离环境做写入测试。
    - **双轨命名工作区**：严格区分持久化配置（受管写入 `niri/conf/workspaces.kdl`）与当前会话临时重命名（仅发运行时 IPC，不改写 KDL）。
 
 ---
@@ -57,4 +57,4 @@
 
 ## 5. 下一阶段演进入口
 
-沿 [路线图](docs/ROADMAP.md) 优先打通可验证的配置与运行态控制。每项操作应能在 Studio 内预览、确认、看到真实结果并处理失败。优先覆盖显示预览回退、应用归属与服务管理，再做多屏、多显卡和可丢弃系统的发布验收。
+沿 [路线图](docs/ROADMAP.md) 优先打通可验证的配置与运行态控制。每项操作应能在 Studio 内预览、确认、看到真实结果并处理失败。优先覆盖应用归属、服务管理与配置恢复，再做多屏、多显卡和可丢弃系统的发布验收。

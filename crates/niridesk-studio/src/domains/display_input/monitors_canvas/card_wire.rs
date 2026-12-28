@@ -3,8 +3,8 @@
 //! - **Owns**: `wire_monitors_canvas_controls`.
 //! - **Does NOT own**: Widget tree construction (`card_ui.rs`), Cairo drawing (`canvas_draw.rs`),
 //!   or the 10-second auto-revert dialog (`apply_revert.rs`).
-//! - **Lifecycle invariant**: Breaks `SegmentedControl` self-reference slots on `connect_destroy`
-//!   and guards dropdown/switch callbacks with `suppress_monitor_ui` to prevent re-entrancy loops.
+//! - Widget handles in callbacks are weak. A shared signal suppression flag
+//!   prevents programmatic selection changes from editing the new baseline.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -14,13 +14,13 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{NiriOutput, NiriOutputMode};
 
-use super::apply_revert::{dispatch_niri_output_configs, show_10s_auto_revert_dialog};
-use super::canvas_draw::snap_drag_coordinate;
 use super::card_ui::CanvasControls;
+use super::geometry::{snap_drag_coordinate, snap_edges};
 use super::model::{
     EditableMonitor, SCALE_PRESETS, TRANSFORM_SLUGS, format_selector_hint, monitors_differ,
-    parse_display_kdl_vrr_on_demand, populate_mode_string_list,
+    populate_mode_string_list,
 };
+use super::preview::Panel;
 use crate::domains::DomainCoordinator;
 use crate::runtime::StudioRuntime;
 
@@ -36,18 +36,19 @@ pub(super) fn wire_monitors_canvas_controls(
         selected_idx,
         canvas,
         canvas_transform_state,
+        body,
+        undo_btn,
+        refresh_btn,
         apply_display_btn,
         out_dropdown,
         mode_model,
         mode_dropdown,
         tf_dropdown,
         scale_seg,
-        scale_seg_slot,
         scale_refresh_slot,
         vrr_switch,
         vrr_ondemand_btn,
         id_seg,
-        id_seg_slot,
         id_refresh_slot,
         id_subtitle_lbl,
         id_selector_lbl,
@@ -57,16 +58,22 @@ pub(super) fn wire_monitors_canvas_controls(
     let baseline_monitors: Rc<RefCell<Vec<EditableMonitor>>> =
         Rc::new(RefCell::new(monitors.borrow().clone()));
 
+    let revision = Rc::new(Cell::new(None));
+    let can_undo = Rc::new(Cell::new(false));
+    let peers = Rc::new(RefCell::new(Vec::<NiriOutput>::new()));
     let refresh_canvas_readouts: Rc<dyn Fn()> = {
-        let rt_r = runtime.clone();
+        let ready = Rc::clone(&revision);
+        let undo_available = Rc::clone(&can_undo);
+        let all_outputs = Rc::clone(&peers);
+        let undo_w = undo_btn.downgrade();
         let mons = Rc::clone(&monitors);
         let base_r = Rc::clone(&baseline_monitors);
         let sel = Rc::clone(&selected_idx);
         let canvas_w = canvas.downgrade();
         let hero_badge_w = hero_badge.downgrade();
         let status_lbl_w = display_status_lbl.downgrade();
-        let scale_seg_r = Rc::clone(&scale_seg_slot);
-        let id_seg_r = Rc::clone(&id_seg_slot);
+        let scale_seg_r = scale_seg.downgrade();
+        let id_seg_r = id_seg.downgrade();
         let id_sub_w = id_subtitle_lbl.as_ref().map(ObjectExt::downgrade);
         let id_sel_w = id_selector_lbl.downgrade();
         let apply_btn_w = apply_display_btn.downgrade();
@@ -78,12 +85,16 @@ pub(super) fn wire_monitors_canvas_controls(
                 let Some(m) = guard.get(sel.get()) else {
                     return;
                 };
-                let peers: Vec<&NiriOutput> = guard.iter().map(|mon| &mon.raw).collect();
+                let all = all_outputs.borrow();
+                let peers: Vec<&NiriOutput> = if all.is_empty() {
+                    guard.iter().map(|mon| &mon.raw).collect()
+                } else {
+                    all.iter().collect()
+                };
                 let (lw, lh) = m.logical_size();
-                let raw_hz = m.active_mode().map_or(60.0, NiriOutputMode::refresh_hz);
-                let hz = if raw_hz.is_finite() && raw_hz > 0.0 { raw_hz } else { 60.0 };
-                let sc = if m.scale.is_finite() { m.scale.clamp(0.5, 4.0) } else { 1.0 };
-                let hero_txt = format!("{} · {hz:.0}Hz · {sc:.2}x ({lw}x{lh})", m.display_name());
+                let hz = m.active_mode().map_or(0.0, NiriOutputMode::refresh_hz);
+                let sc = m.scale;
+                let hero_txt = format!("{} · {hz}Hz · {sc:.2}x ({lw}x{lh})", m.display_name());
                 let vrr_txt = if !m.vrr_enabled {
                     tr(loc, "已关闭", "Off")
                 } else if m.vrr_on_demand {
@@ -92,13 +103,31 @@ pub(super) fn wire_monitors_canvas_controls(
                     tr(loc, "始终开启", "Always On")
                 };
                 let status_txt = match loc {
-                    UiLocale::ZhCn => format!("输出 {} · 坐标 ({}, {}) · 逻辑分辨率 {lw}x{lh} · VRR：{vrr_txt}", m.display_name(), m.pos_x, m.pos_y),
-                    UiLocale::EnUs => format!("Output {} · Position ({}, {}) · Logical {lw}x{lh} · VRR: {vrr_txt}", m.display_name(), m.pos_x, m.pos_y),
+                    UiLocale::ZhCn => format!(
+                        "输出 {} · 坐标 ({}, {}) · 逻辑分辨率 {lw}x{lh} · VRR：{vrr_txt}",
+                        m.display_name(),
+                        m.pos_x,
+                        m.pos_y
+                    ),
+                    UiLocale::EnUs => format!(
+                        "Output {} · Position ({}, {}) · Logical {lw}x{lh} · VRR: {vrr_txt}",
+                        m.display_name(),
+                        m.pos_x,
+                        m.pos_y
+                    ),
                 };
                 let (raw_selector, reason) = format_selector_hint(loc, m, &peers);
-                let scale_idx = SCALE_PRESETS.iter().position(|&p| (p - sc).abs() < 0.02);
+                let scale_idx = SCALE_PRESETS.iter().position(|&p| (p - sc).abs() < 0.0001);
                 let dirty = monitors_differ(&guard, &base_r.borrow());
-                (hero_txt, status_txt, raw_selector, reason, m.identity_mode, scale_idx, dirty)
+                (
+                    hero_txt,
+                    status_txt,
+                    raw_selector,
+                    reason,
+                    m.identity_mode,
+                    scale_idx,
+                    dirty,
+                )
             };
             if let Some(hero_badge) = hero_badge_w.upgrade() {
                 hero_badge.set_text(&hero_txt);
@@ -116,16 +145,18 @@ pub(super) fn wire_monitors_canvas_controls(
                 id_sel.set_text(&raw_selector);
                 id_sel.set_tooltip_text(Some(&raw_selector));
             }
-            if let Some(seg) = id_seg_r.borrow().as_ref() {
-                seg.set_active(id_mode);
+            id_seg_r.set_active(id_mode);
+            if let Some(idx) = scale_idx {
+                scale_seg_r.set_active(idx);
+            } else {
+                scale_seg_r.clear_active();
             }
-            if let Some(idx) = scale_idx
-                && let Some(seg) = scale_seg_r.borrow().as_ref()
-            {
-                seg.set_active(idx);
-            }
+            let enabled = ready.get().is_some() && !active_rev_r.get();
             if let Some(apply_btn) = apply_btn_w.upgrade() {
-                apply_btn.set_sensitive(!rt_r.read_only_mode && !active_rev_r.get() && dirty);
+                apply_btn.set_sensitive(enabled && dirty);
+            }
+            if let Some(undo) = undo_w.upgrade() {
+                undo.set_sensitive(enabled && undo_available.get() && !dirty);
             }
             if let Some(canvas_ref) = canvas_w.upgrade() {
                 canvas_ref.queue_draw();
@@ -134,27 +165,11 @@ pub(super) fn wire_monitors_canvas_controls(
     };
     *scale_refresh_slot.borrow_mut() = Some(Rc::clone(&refresh_canvas_readouts));
     *id_refresh_slot.borrow_mut() = Some(Rc::clone(&refresh_canvas_readouts));
-    {
-        let seg_clear = Rc::clone(&scale_seg_slot);
-        let ref_clear = Rc::clone(&scale_refresh_slot);
-        scale_seg.container.connect_destroy(move |_| {
-            seg_clear.borrow_mut().take();
-            ref_clear.borrow_mut().take();
-        });
-    }
-    {
-        let seg_clear = Rc::clone(&id_seg_slot);
-        let ref_clear = Rc::clone(&id_refresh_slot);
-        id_seg.container.connect_destroy(move |_| {
-            seg_clear.borrow_mut().take();
-            ref_clear.borrow_mut().take();
-        });
-    }
 
     // Drag gesture on canvas
     {
         let drag = gtk4::GestureDrag::new();
-        let start_pos: Rc<Cell<(i32, i32)>> = Rc::new(Cell::new((0, 0)));
+        let start_pos = Rc::new(Cell::new(None));
         let mons_b = Rc::clone(&monitors);
         let sel_b = Rc::clone(&selected_idx);
         let xform_b = Rc::clone(&canvas_transform_state);
@@ -163,6 +178,7 @@ pub(super) fn wire_monitors_canvas_controls(
         let refresh_b = Rc::clone(&refresh_canvas_readouts);
 
         drag.connect_drag_begin(move |_, x, y| {
+            start_b.set(None);
             let (scale_f, ox, oy) = *xform_b.borrow();
             let guard = mons_b.borrow();
             for (i, m) in guard.iter().enumerate() {
@@ -173,7 +189,7 @@ pub(super) fn wire_monitors_canvas_controls(
                 let rh = f64::from(lh) * scale_f;
                 if x >= rx && x <= rx + rw && y >= ry && y <= ry + rh {
                     sel_b.set(i);
-                    start_b.set((m.pos_x, m.pos_y));
+                    start_b.set(Some((i, m.pos_x, m.pos_y, scale_f)));
                     drop(guard);
                     if let Some(out_dd) = out_dd_w.upgrade() {
                         out_dd.set_selected(i as u32);
@@ -182,26 +198,27 @@ pub(super) fn wire_monitors_canvas_controls(
                     return;
                 }
             }
-            if let Some(m) = guard.get(sel_b.get()) {
-                start_b.set((m.pos_x, m.pos_y));
-            }
         });
 
         let mons_u = Rc::clone(&monitors);
         let sel_u = Rc::clone(&selected_idx);
-        let xform_u = Rc::clone(&canvas_transform_state);
         let start_u = Rc::clone(&start_pos);
         let refresh_u = Rc::clone(&refresh_canvas_readouts);
 
         drag.connect_drag_update(move |_, dx, dy| {
-            let (scale_f, _, _) = *xform_u.borrow();
+            let Some((idx, sx, sy, scale_f)) = start_u.get() else {
+                return;
+            };
             if !scale_f.is_finite() || !dx.is_finite() || !dy.is_finite() || scale_f <= 0.0001 {
                 return;
             }
-            let (sx, sy) = start_u.get();
+            if idx != sel_u.get() {
+                return;
+            };
             let nx = snap_drag_coordinate(sx, dx, scale_f);
             let ny = snap_drag_coordinate(sy, dy, scale_f);
-            if let Some(m) = mons_u.borrow_mut().get_mut(sel_u.get()) {
+            let (nx, ny) = snap_edges(&mons_u.borrow(), idx, (nx, ny), scale_f);
+            if let Some(m) = mons_u.borrow_mut().get_mut(idx) {
                 m.pos_x = nx;
                 m.pos_y = ny;
             }
@@ -239,6 +256,7 @@ pub(super) fn wire_monitors_canvas_controls(
             }
             if let Some(mode_dd) = mode_dd_w.upgrade() {
                 mode_dd.set_selected(m.selected_mode_idx as u32);
+                mode_dd.set_sensitive(!m.raw.is_custom_mode);
             }
             if let Some(tf_dd) = tf_dd_w.upgrade() {
                 tf_dd.set_selected(tf_idx as u32);
@@ -362,128 +380,31 @@ pub(super) fn wire_monitors_canvas_controls(
         });
     }
 
-    {
-        // Load `variable-refresh-rate on-demand=...` hints off the GTK main thread so cold
-        // rendering never blocks on filesystem I/O.
-        let kdl_path = runtime
-            .niri_root_config
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .join("conf/display-settings.kdl");
-        let mons_kdl = Rc::clone(&monitors);
-        let base_kdl = Rc::clone(&baseline_monitors);
-        let sync_kdl = Rc::clone(&sync_controls_from_selected);
-        coord.spawn_scoped(
-            runtime,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    niridesk_sys::fs_safe::read_string_bounded_strict(&kdl_path, 512 * 1024, false)
-                        .ok()
-                        .map(|raw| parse_display_kdl_vrr_on_demand(&raw))
-                        .unwrap_or_default()
-                })
-                .await
-                .unwrap_or_default()
-            },
-            move |vrr_modes| {
-                if vrr_modes.is_empty() {
-                    return;
-                }
-                let is_dirty = monitors_differ(&base_kdl.borrow(), &mons_kdl.borrow());
-                if is_dirty {
-                    return;
-                }
-                for m in base_kdl.borrow_mut().iter_mut() {
-                    if let Some(&on_demand) = vrr_modes.get(&m.raw.name) {
-                        m.vrr_on_demand = on_demand;
-                    }
-                }
-                for m in mons_kdl.borrow_mut().iter_mut() {
-                    if let Some(&on_demand) = vrr_modes.get(&m.raw.name) {
-                        m.vrr_on_demand = on_demand;
-                    }
-                }
-                sync_kdl();
-            },
-        );
+    sync_controls_from_selected();
+    Panel {
+        runtime: runtime.clone(),
+        loc,
+        monitors,
+        selected_idx,
+        revision,
+        can_undo,
+        peers,
+        baseline: baseline_monitors,
+        suppress: suppress_monitor_ui,
+        sync: sync_controls_from_selected,
+        active: coord.active_revert_dialog.clone(),
+        host: coord.overlay_host.downgrade(),
+        toasts: coord.toast_overlay.downgrade(),
+        body: body.downgrade(),
+        status: display_status_lbl.downgrade(),
+        hero: hero_badge.downgrade(),
+        selection: out_dropdown.downgrade(),
+        apply: apply_display_btn.downgrade(),
+        undo: undo_btn.downgrade(),
+        refresh: refresh_btn.downgrade(),
+        generation: coord.generation.clone(),
+        built: coord.generation(),
+        load_id: Cell::new(0),
     }
-
-    {
-        let rt = runtime.clone();
-        let mons = Rc::clone(&monitors);
-        let baseline = Rc::clone(&baseline_monitors);
-        let overlay = coord.overlay_host.clone();
-        let coord_c = coord.clone();
-        let status_lbl = display_status_lbl;
-        let sync_ctrls = Rc::clone(&sync_controls_from_selected);
-        let active_revert = Rc::clone(&coord.active_revert_dialog);
-        let apply_btn_w = apply_display_btn.downgrade();
-
-        apply_display_btn.connect_clicked(move |btn| {
-            if rt.read_only_mode {
-                let msg = tr(loc, "只读预览模式：无法应用显示设置。", "Read-only preview mode.");
-                status_lbl.set_text(msg);
-                coord_c.toast(msg);
-                return;
-            }
-            if active_revert.replace(true) {
-                return;
-            }
-            btn.set_sensitive(false);
-            let proposed = mons.borrow().clone();
-            let previous = baseline.borrow().clone();
-            let rt_done = rt.clone();
-            let overlay_done = overlay.clone();
-            let mons_done = Rc::clone(&mons);
-            let base_done = Rc::clone(&baseline);
-            let status_done = status_lbl.clone();
-            let sync_done = Rc::clone(&sync_ctrls);
-            let active_done = Rc::clone(&active_revert);
-            let apply_done_w = apply_btn_w.clone();
-            let coord_done = coord_c.clone();
-            let prop_arg = proposed.clone();
-
-            let ro_bg = rt.read_only_mode;
-            let niri_bg = rt.niri.clone();
-            rt.spawn_on_main(
-                async move { dispatch_niri_output_configs(ro_bg, niri_bg, prop_arg).await },
-                move |res| match res {
-                    Ok(()) => {
-                        if let Some(apply_done) = apply_done_w.upgrade() {
-                            show_10s_auto_revert_dialog(
-                                &overlay_done,
-                                &rt_done,
-                                loc,
-                                proposed,
-                                previous,
-                                mons_done,
-                                base_done,
-                                status_done,
-                                sync_done,
-                                active_done,
-                                apply_done,
-                            );
-                        } else {
-                            active_done.set(false);
-                        }
-                    }
-                    Err(err) => {
-                        active_done.set(false);
-                        if let Some(apply_done) = apply_done_w.upgrade() {
-                            apply_done.set_sensitive(monitors_differ(
-                                &mons_done.borrow(),
-                                &base_done.borrow(),
-                            ));
-                        }
-                        let msg = match loc {
-                            UiLocale::ZhCn => format!("应用显示设置失败：{err}"),
-                            UiLocale::EnUs => format!("Failed to apply display settings: {err}"),
-                        };
-                        status_done.set_text(&msg);
-                        coord_done.toast(&msg);
-                    }
-                },
-            );
-        });
-    }
+    .bind();
 }

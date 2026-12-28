@@ -9,12 +9,18 @@ use std::fs;
 use std::path::Path;
 
 #[test]
-fn parses_live_user_niri_config_kdl_recursively() {
-    let cfg = default_niri_config_path();
-    if !cfg.exists() {
-        return;
+fn parses_packaged_keybindings_recursively_without_a_live_session() {
+    let stage = crate::system_ops::create_unique_stage_dir("niridesk-keybind-test").unwrap();
+    let root = &stage.0;
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../niri/conf");
+    fs::create_dir_all(root.join("conf/binds")).unwrap();
+    let cfg = root.join("config.kdl");
+    fs::write(&cfg, "include \"conf/binds.kdl\"\n").unwrap();
+    for file in ["binds.kdl", "binds/apps.kdl", "binds/windows.kdl",
+                 "binds/workspaces.kdl", "binds/media-system.kdl"] {
+        fs::copy(source.join(file), root.join("conf").join(file)).unwrap();
     }
-    let binds = parse_niri_keybinds(&cfg).expect("parse live config.kdl");
+    let binds = parse_niri_keybinds(&cfg).expect("parse packaged binds");
     assert!(binds.len() >= 30, "expected >= 30 keybinds across modular binds/*.kdl, got {}", binds.len());
     assert!(binds.iter().any(|b| b.chord == "Mod+Space"));
     assert!(binds.iter().any(|b| b.chord == "Mod+I"));
@@ -123,7 +129,7 @@ fn edid_three_state_selector_handles_unique_placeholder_duplicate_and_missing() 
 
     let b = mk_output("DP-6", "Hubei", "P275MV PLUS", Some("0000000000000"));
     let r2 = b.resolve_kdl_selector(&[&a, &b], OutputIdentityMode::AutoEdid);
-    assert_eq!(r2.selector, "Hubei P275MV PLUS");
+    assert_eq!(r2.selector, "Hubei P275MV PLUS 0000000000000");
     assert!(r2.uses_edid);
     assert_eq!(r2.fallback_reason, Some(EdidFallbackReason::PlaceholderSerial));
 
@@ -259,15 +265,15 @@ fn edid_selector_placeholder_matrix_collisions_and_partial_fields() {
     assert_eq!(
         make_only.resolve_kdl_selector(&[&make_only], OutputIdentityMode::AutoEdid),
         OutputSelectorResolution {
-            selector: "Dell".into(),
-            uses_edid: true,
-            fallback_reason: Some(EdidFallbackReason::PlaceholderSerial),
+            selector: "DP-3".into(),
+            uses_edid: false,
+            fallback_reason: Some(EdidFallbackReason::MissingEdid),
         }
     );
     let model_only = mk_output("DP-4", " ", "U2723QE", Some("SN-9"));
     assert_eq!(
         model_only.resolve_kdl_selector(&[&model_only], OutputIdentityMode::AutoEdid),
-        OutputSelectorResolution { selector: "U2723QE SN-9".into(), uses_edid: true, fallback_reason: None }
+        OutputSelectorResolution { selector: "DP-4".into(), uses_edid: false, fallback_reason: Some(EdidFallbackReason::MissingEdid) }
     );
     let blank_mm = mk_output("HDMI-A-2", "  ", "\t", Some("REAL-SN"));
     assert_eq!(
@@ -367,13 +373,13 @@ fn edid_selector_partial_make_model_boundary_combinations() {
     let make_real = mk_output("DP-1", "  Dell ", "   ", Some(" SN-M "));
     assert_eq!(
         make_real.resolve_kdl_selector(&[&make_real], OutputIdentityMode::AutoEdid),
-        OutputSelectorResolution { selector: "Dell SN-M".into(), uses_edid: true, fallback_reason: None }
+        OutputSelectorResolution { selector: "DP-1".into(), uses_edid: false, fallback_reason: Some(EdidFallbackReason::MissingEdid) }
     );
     let make_ph = mk_output("DP-2", "Dell", "", Some("0000"));
     let make_with_model = mk_output("DP-3", "Dell", "U2723QE", Some("0000"));
     assert_eq!(
         make_ph.resolve_kdl_selector(&[&make_ph, &make_with_model], OutputIdentityMode::AutoEdid),
-        OutputSelectorResolution { selector: "Dell".into(), uses_edid: true, fallback_reason: Some(EdidFallbackReason::PlaceholderSerial) }
+        OutputSelectorResolution { selector: "DP-2".into(), uses_edid: false, fallback_reason: Some(EdidFallbackReason::MissingEdid) }
     );
     let model_ph1 = mk_output("DP-4", "", "PG27UCDM", None);
     let model_ph2 = mk_output("DP-5", "  ", " pg27ucdm ", Some("FFFF"));
@@ -388,6 +394,6 @@ fn edid_selector_partial_make_model_boundary_combinations() {
     );
     assert_eq!(
         make_real.resolve_kdl_selector(&[&make_real, &make_real], OutputIdentityMode::AutoEdid),
-        OutputSelectorResolution { selector: "Dell SN-M".into(), uses_edid: true, fallback_reason: None }
+        OutputSelectorResolution { selector: "DP-1".into(), uses_edid: false, fallback_reason: Some(EdidFallbackReason::MissingEdid) }
     );
 }
