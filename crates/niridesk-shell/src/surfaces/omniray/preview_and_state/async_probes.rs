@@ -53,7 +53,7 @@ impl OmniRaySurface {
         let entry_weak = self.search_entry.downgrade();
         let mode_rc = Rc::clone(&self.mode);
         let rail_rc = Rc::clone(&self.current_rail_style);
-        let armed_rc = Rc::clone(&self.sigkill_armed_pid);
+        let armed_rc = Rc::clone(&self.pending_signal);
         let ctx_base = self.preview_ctx_base.clone();
         let tx_c = self.ui_tx.clone();
         let apps_empty: Vec<DesktopAppEntry> = Vec::new();
@@ -104,7 +104,7 @@ impl OmniRaySurface {
             }
             let mut ctx = ctx_base;
             ctx.current_rail_style = rail_rc.get();
-            ctx.sigkill_armed_pid = armed_rc.get();
+            ctx.pending_signal = armed_rc.get();
             let borrowed = items_rc.borrow();
             render_preview_pane(
                 &prev_rc,
@@ -136,7 +136,7 @@ impl OmniRaySurface {
         let entry_weak = self.search_entry.downgrade();
         let mode_rc = Rc::clone(&self.mode);
         let rail_rc = Rc::clone(&self.current_rail_style);
-        let armed_rc = Rc::clone(&self.sigkill_armed_pid);
+        let armed_rc = Rc::clone(&self.pending_signal);
         let ctx_base = self.preview_ctx_base.clone();
         let tx_c = self.ui_tx.clone();
         let apps_empty: Vec<DesktopAppEntry> = Vec::new();
@@ -187,7 +187,7 @@ impl OmniRaySurface {
             }
             let mut ctx = ctx_base;
             ctx.current_rail_style = rail_rc.get();
-            ctx.sigkill_armed_pid = armed_rc.get();
+            ctx.pending_signal = armed_rc.get();
             let borrowed = items_rc.borrow();
             render_preview_pane(
                 &prev_rc,

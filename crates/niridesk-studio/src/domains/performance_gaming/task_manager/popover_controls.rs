@@ -398,8 +398,8 @@ pub(super) fn build_process_manage_popover(
 
     let readonly_note_lbl = gtk4::Label::new(Some(tr(
         loc,
-        "当前进程非本用户所属或受会话保护，仅开放只读查看。",
-        "Process is privileged or protected; read-only inspection enabled.",
+        "受保护或无法核验的进程仅供查看。",
+        "Protected or unverified processes are read-only.",
     )));
     readonly_note_lbl.add_css_class("nd-caption");
     readonly_note_lbl.set_halign(gtk4::Align::Start);
@@ -452,6 +452,7 @@ pub(super) fn build_process_manage_popover(
         pause_btn: &pause_btn,
         resume_btn: &resume_btn,
         target_pid,
+        target: proc.target,
         loc,
     });
 
@@ -481,9 +482,8 @@ pub(super) fn build_process_manage_popover(
         reload_detail: &reload_detail,
         refresh_slot,
         dirty_flag: &dirty_flag,
-        target_pid,
+        target: proc.target,
         disp_name: &disp_name,
-        _is_self: proc.pid == std::process::id() as i32,
         loc,
     });
 

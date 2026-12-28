@@ -38,6 +38,7 @@ fn all_65_controls() -> Vec<char> {
 
 fn make_proc(pid: i32, name: &str, cpu_percent: f32, rss_kib: u64, pss_kib: Option<u64>) -> ProcessEntry {
     ProcessEntry {
+        target: None,
         pid,
         ppid: 1,
         uid: 1000,
@@ -289,6 +290,7 @@ fn sort_filtered_processes_driftsort_handles_interleaved_non_finite_cpu_without_
         .iter()
         .enumerate()
         .map(|(i, &cpu)| ProcessEntry {
+            target: None,
             pid: 2000 + i as i32,
             ppid: 1,
             uid: 1000,

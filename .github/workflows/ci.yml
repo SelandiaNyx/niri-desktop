@@ -70,3 +70,4 @@ jobs:
           ./target/release/niridesk-greeter --self-test
           ./target/release/niridesk-capture --self-test
           ./target/release/niridesk-rgb --self-test
+          ./target/release/niridesk-scheduler --self-test

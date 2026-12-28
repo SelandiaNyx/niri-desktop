@@ -253,6 +253,9 @@ pub enum DaemonResponse {
         code: ErrorCode,
         message: String,
     },
+    /// Static interactive layer namespace when GTK has received keyboard focus.
+    /// Never includes a window title or text entered into a control.
+    KeyboardFocus { namespace: Option<String> },
 }
 
 /// Asynchronous server-pushed events streamed after `DaemonRequest::SubscribeEvents`.

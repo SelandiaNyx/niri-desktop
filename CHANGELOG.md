@@ -5,6 +5,13 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Process controls
+
+- Keep the selected process identity through confirmation. Deliver signals through pidfds, restrict bulk actions to verified groups, and require two deliberate activations in the command palette.
+- Verify per-thread CPU and priority changes, including authorization expiry and partial rollback. Only a system-installed `niridesk-scheduler` can handle elevated priority requests.
+- Keep Omni-Ray results and workspace indicators legible when the desktop widget theme and NiriDesk use different color modes.
+- Request a frame for keyboard mode changes even during rapid panel switches. Check GTK focus before sending real keys in the nested Wayland test.
+
 ### Display previews and undo
 
 - Check the actual layout after output commands and after configuration reload. Keep the confirmation timer in a short-lived process so an unresponsive or closed window can still revert the preview.

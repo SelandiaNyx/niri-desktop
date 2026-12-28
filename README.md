@@ -2,9 +2,9 @@
 
 **NiriDesk** 是面向 **所有 `x86_64` Arch Linux 系发行版（Arch Linux、EndeavourOS、CachyOS、Garuda、Manjaro 等）与任意 CPU / GPU / 显示器硬件** 构建的纯原生 **Rust 2024 + GTK `>= 4.12`（参考校准机 `4.24`）+ `gtk4-layer-shell` `>= 1.0` + `libadwaita` `>= 1.5`（仅 Studio）** 空间桌面环境（全仓无 Python 运行时依赖，0 必需 AUR 包，0 `libddcutil` 硬链接依赖，无需额外第三方状态栏、通知、锁屏、截图或剪贴板后台服务）。
 
-整套桌面由 **16 个原生 Rust Crate** 与 **一键从零部署引导器 `bootstrap.sh`** 协同构成：常驻空间守护进程 `niridesk-shell`（默认 `VulkanFirst` 渲染器与 `StageUiResidencePolicy::BalancedResident`）、**All-in-One 全系统控制中枢 `niridesk-studio`**（`Home` 系统总览 + 10 大控制域 + 页内分段子标签，深入 Linux 内核与硬件底层又像现代控制台般简单直观）、零 GTK 共享磨砂背景库 `niridesk-backdrop`、`<0.5ms` CLI 控制器 `niridesk-ctl`、原生 `ext-session-lock-v1` + `libpam` 会话锁 `niridesk-lock`、GPU 交叉淡入动态壁纸守护进程 `niridesk-wallpaperd`、Phase 2 零 GTK 单 `EGL/GLES 3.2` 光学舞台进程 **`niridesk-stage`**（`--role full` 统一承载 4K 静态壁纸与单边光学 `Spatial Rail`、活跃投屏胶囊、Pango/Cairo `dlopen` 文字图集、Hash 增量 HiDPI SNI 托盘图标、强制 `adaptive_fade` Squircle Snell 折射、`eglSwapInterval(0)` + 严格 Idle 0 FPS、`main_device` 显式验卡与被动 PipeWire FFT）、原生 `greetd` 登录界面 `niridesk-greeter`、纯 Rust 截图标注与 OCR 套件 `niridesk-capture`，以及零常驻 `hidraw` 硬件灯效/外设控制器 `niridesk-rgb`。
+整套桌面由 **17 个原生 Rust Crate** 与 **一键从零部署引导器 `bootstrap.sh`** 协同构成：常驻空间守护进程 `niridesk-shell`（默认 `VulkanFirst` 渲染器与 `StageUiResidencePolicy::BalancedResident`）、**All-in-One 全系统控制中枢 `niridesk-studio`**（`Home` 系统总览 + 10 大控制域 + 页内分段子标签，深入 Linux 内核与硬件底层又像现代控制台般简单直观）、零 GTK 共享磨砂背景库 `niridesk-backdrop`、`<0.5ms` CLI 控制器 `niridesk-ctl`、原生 `ext-session-lock-v1` + `libpam` 会话锁 `niridesk-lock`、GPU 交叉淡入动态壁纸守护进程 `niridesk-wallpaperd`、Phase 2 零 GTK 单 `EGL/GLES 3.2` 光学舞台进程 **`niridesk-stage`**（`--role full` 统一承载 4K 静态壁纸与单边光学 `Spatial Rail`、活跃投屏胶囊、Pango/Cairo `dlopen` 文字图集、Hash 增量 HiDPI SNI 托盘图标、强制 `adaptive_fade` Squircle Snell 折射、`eglSwapInterval(0)` + 严格 Idle 0 FPS、`main_device` 显式验卡与被动 PipeWire FFT）、原生 `greetd` 登录界面 `niridesk-greeter`、纯 Rust 截图标注与 OCR 套件 `niridesk-capture`，以及零常驻 `hidraw` 硬件灯效/外设控制器 `niridesk-rgb`。
 
-> **工程治理与仓库地图**：任何开发者或 AI 代理在修改代码或配置前，请先阅读 [AGENTS.md](AGENTS.md)（六大最高工程准则）、[docs/FILE_MAP.md](docs/FILE_MAP.md)（全仓 16-Crate、模块化子系统、分布式 KDL 与故障隔离地图）、[docs/ROADMAP.md](docs/ROADMAP.md)（`v0.2.0 → v1.0.0` 路线图）与 [CHANGELOG.md](CHANGELOG.md)。
+> **工程治理与仓库地图**：任何开发者或 AI 代理在修改代码或配置前，请先阅读 [AGENTS.md](AGENTS.md)（六大最高工程准则）、[docs/FILE_MAP.md](docs/FILE_MAP.md)（全仓 17-Crate、模块化子系统、分布式 KDL 与故障隔离地图）、[docs/ROADMAP.md](docs/ROADMAP.md)（`v0.2.0 → v1.0.0` 路线图）与 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -39,14 +39,15 @@
 
 ---
 
-## 2. 16-Crate 工作区与分布式配置拓扑
+## 2. 17-Crate 工作区与分布式配置拓扑
 
 ```text
 NiriDesk/
 ├── AGENTS.md              # 最高工程准则（规则 1 通用适配 / 规则 2 All-in-One Studio / 规则 3 模块化与隔离文档）
 ├── CHANGELOG.md           # 版本变更记录 (v0.2.0 / v0.1.0)
-├── crates/                # 16 个 Rust 2024 Crate（7 个库与 9 个可执行组件，完整职责见 docs/FILE_MAP.md）
+├── crates/                # 17 个 Rust 2024 Crate，包含 8 个库目标与 10 个可执行目标
 │   ├── niridesk-fs/       # 可信用户与 XDG 路径、私有文件原子写入、Unix 套接字与临时工作区
+│   ├── niridesk-process/  # Linux 进程身份、信号与调度，另构建按需授权的 niridesk-scheduler
 │   ├── niridesk-protocol/ # Shell、Stage 和壁纸服务的共享消息类型，不依赖异步运行时
 │   ├── niridesk-ipc/      # Shell 的 8 字节双编码帧、事件流与壁纸服务传输，兼容原消息类型导出
 │   ├── niridesk-design/   # 3 种几何原型 × 19 套 WCAG AAA 深浅预设、OKLab 展平 GTK 4.12 CSS、APCA 辅助、Wu+WSMeans 壁纸动态色场与共享 SHA-256 缓存、256 B std140 ThemeUniformBlock & StageUiResidencePolicy、光学中性霜环、单语文案校验与 writers/ 31 文件双极性同步器
@@ -85,7 +86,7 @@ NiriDesk/
 │   │       ├── autostart/        # 4 子模块：XDG 自启管理、动态 UFW/firewalld、容器服务 Polkit 控制、安全包维护命令
 │   │       ├── kernel_tunables/  # THP madvise、sysctl VM/游戏预设、/etc/pacman.conf 无损修补与 Polkit 写回
 │   │       ├── net_control/      # 4 子模块：双栈多网卡 IP/网关/DNS 探测、5 档 NM 一键 DNS 预设、SSH/Tailscale/Portal 控制
-│   │       ├── process_ctrl/     # /proc 深度检视、nice/pkexec renice、SIGSTOP/SIGCONT 挂起恢复
+│   │       ├── process_ctrl/     # /proc 深度检视、nice/pkexec niridesk-scheduler、SIGSTOP/SIGCONT 挂起恢复
 │   │       ├── system_identity/  # OS/内核/主机名/NTP 校时 + 独立 conf/custom-binds.kdl 视觉快捷键管理
 │   │       ├── systemd_ctrl/     # User+System Polkit 单元启停/自启、systemctl cat、启动耗时分析、Snapper 概览
 │   │       ├── lib.rs            # 通过 fs_safe 重导出 niridesk-fs，供后端统一调用
@@ -135,11 +136,11 @@ NiriDesk/
 
 ```bash
 ./control.sh bootstrap            # 等价调用 ./bootstrap.sh（一键零基础安装）
-./control.sh install              # 编译 16-crate release、原子链接 ~/.local/bin 全部 9 个二进制并部署 Niri 与 systemd 用户服务
+./control.sh install              # 编译 17-crate release、原子链接 ~/.local/bin 全部 9 个二进制并部署 Niri 与 systemd 用户服务
 ./control.sh repair               # install 的等价修复别名（重建链接与用户单元并刷新渲染守护）
 ./control.sh build                # 仅编译 cargo build --workspace --release 并更新 ~/.local/bin 软链接
-./control.sh status               # 只读审计 Arch 依赖包、全部 9 个原生二进制、配置软链接、systemd 与系统级 cutover 状态
-./control.sh check                # 运行完整自检 (niri validate + 155 条键位去重 + 19 脚本 shellcheck + hostile-path systemd-analyze + clippy + tests + 8 端 self-test)
+./control.sh status               # 只读审计 Arch 依赖包、9 个用户态二进制、配置软链接、systemd 与系统级 cutover 状态
+./control.sh check                # 配置检查、工作区测试、链接审计、组件自检和已部署会话检查
 ./control.sh clean-cache          # 清理过期 Cargo 调试构建缓存（优先 cargo-sweep --time 14，未装则安全清理 target/debug 并严格保留 target/release）
 ./control.sh print-cutover        # 只读核查可选系统级文件（greetd / udev RGB / THP tmpfiles / snapper drop-in + ZRAM 50-niridesk.conf / sysctl / BT Experimental）并输出手动 sudo 指引
 ./control.sh print-sudo-cleanup   # 检查逆向依赖并输出精确的 sudo pacman -R 清理命令（绝不自动执行 sudo）
@@ -203,7 +204,7 @@ NiriDesk/
 
 ```bash
 ./check.sh --config   # 校验 niri/config.kdl（含无本地文件全新克隆）& preview.kdl & workspaces.kdl & niri-greeter.kdl、FileChooser=gtk;、5/5 悬浮岛规则对等、155 条键位去重、8 条永久回归门禁（2,327 个 src .rs max 796 LoC / 1,880 prod max 500 LoC / 1,865 生产 0 unwrap/expect / 1,868 生产 0 无界 fs::read & 0 裸 thread::spawn / 297 unsafe 0 缺失 // SAFETY: / 10 活文档 0 断链 0 陈旧 / Zero-GTK / 0 Python / 0 libddcutil）、19 脚本 shellcheck 零警告、hostile-path systemd-analyze 及无损脚本自检矩阵
-./check.sh --tests    # 检查依赖边界、Clippy 和工作区测试，重建 Release 并审计 9 个二进制和 8 项自检（Studio 需图形会话）
+./check.sh --tests    # 检查依赖边界、Clippy 和工作区测试，重建 Release 并审计 10 个二进制和 9 项自检（Studio 需图形会话）
 ./check.sh            # 全量配置 + 编译测试 + 26 项核心运行 CLI 工具与 12 个官方运行包 + 当前活跃 Niri 会话健康检查
 ```
 

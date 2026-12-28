@@ -21,8 +21,9 @@
 
 | 维度 | 当前确定性基线 |
 | :--- | :--- |
-| 工作区规模 | Rust 2024，7 个库与 9 个二进制。`niridesk-protocol` 只定义协议，`niridesk-fs` 收口身份、路径和私有文件操作。调用边界见 [模块地图](docs/FILE_MAP.md)。 |
-| ABI 与链接边界 | `Niri >= 26.04`、`gtk4 >= 4.12`、`gtk4-layer-shell >= 1.0`、`libadwaita >= 1.5`（仅 `niridesk-studio`）；全部 9 个二进制 `0` `libddcutil`；`niridesk-stage` `0` GTK/GDK/Pixbuf/Cairo/Pango/MPV/tokio 链接；`niridesk-{lock,greeter}` `0` `libgtk-4`/`libgdk-4`/`libadwaita` 链接 |
+| 工作区规模 | Rust 2024，17 个 Crate。`niridesk-process` 同时提供库和调度助手。完整职责见 [模块地图](docs/FILE_MAP.md)。 |
+| ABI 与链接边界 | `Niri >= 26.04`、`gtk4 >= 4.12`、`gtk4-layer-shell >= 1.0`、`libadwaita >= 1.5`（仅 `niridesk-studio`）；全部 10 个二进制 `0` `libddcutil`；`niridesk-stage` `0` GTK/GDK/Pixbuf/Cairo/Pango/MPV/tokio 链接；`niridesk-{lock,greeter,scheduler}` `0` `libgtk-4`/`libgdk-4`/`libadwaita` 链接 |
+| 进程控制 | 界面持有采样身份。`niridesk-scheduler` 须由系统安装。未安装时提高优先级会明确提示。尚未在正式桌面执行真实授权或系统写入。 |
 | 常驻双进程分工 | `niridesk-shell`（默认 `VulkanFirst` + `StageUiResidencePolicy::BalancedResident`）+ `niridesk-stage --role full`（`1.7 MiB` 单 `EGL 1.5 / GLES 3.2` 光学舞台，统一接管 4K 静态壁纸与单边 `niridesk-stage-rail` 5 岛/`UnifiedSpine`、活跃投屏胶囊、`dlopen` 文字图集、48 槽 Hash 增量 HiDPI 图标缓存与严格 **Idle 0 FPS**；接管后 `niridesk-shell` 自动 `unrealize` GTK4 5 岛，`dmabuf_fds = 0`） |
 | 实机内存与 CPU | 参考主机的历史测量见 [验证记录](VALIDATION.md)。正式桌面与嵌套会话的指标分开记录。 |
 | Studio 与 Omni-Ray | 11 页使用相同视觉体系，19 套主题支持深浅两种模式。卡片用稳定标识注册，须同时检查 Studio 搜索与 Omni-Ray 的 `>` 跳转。 |

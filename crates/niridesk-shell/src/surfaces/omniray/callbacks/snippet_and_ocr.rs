@@ -170,7 +170,7 @@ pub(super) fn build_image_ocr_callback(
     let tex_r = Rc::clone(w.tex_cache);
     let icon_r = Rc::clone(w.app_icon_cache);
     let rail_r = Rc::clone(w.current_rail_style);
-    let armed_r = Rc::clone(w.sigkill_armed_pid);
+    let armed_r = Rc::clone(w.pending_signal);
     let on_sc = Rc::clone(on_snippet_copy);
     let on_scmd = Rc::clone(on_snippet_cmd);
     let tx_c = w.ui_tx.clone();
@@ -204,7 +204,7 @@ pub(super) fn build_image_ocr_callback(
             {
                 let ctx = OmniPreviewCtx {
                     current_rail_style: rail_r.get(),
-                    sigkill_armed_pid: armed_r.get(),
+                    pending_signal: armed_r.get(),
                     ocr_busy_clip_id: Some(clip_id),
                     on_snippet_copy: Rc::clone(&on_sc),
                     on_snippet_cmd: Rc::clone(&on_scmd),
@@ -368,7 +368,7 @@ pub(super) fn build_image_ocr_callback(
                 {
                     let ctx = OmniPreviewCtx {
                         current_rail_style: rail_done.get(),
-                        sigkill_armed_pid: armed_done.get(),
+                        pending_signal: armed_done.get(),
                         ocr_busy_clip_id: None,
                         on_snippet_copy: Rc::clone(&on_sc_done),
                         on_snippet_cmd: Rc::clone(&on_scmd_done),

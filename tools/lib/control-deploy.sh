@@ -134,6 +134,7 @@ print_sudo_cleanup() {
 print_system_cutover() {
     printf '%s\n' "$(msg_tr '==> Optional System-Level Cutover Status (read-only; never runs sudo):' '==> 可选系统级部署状态（只读检查，绝不自动执行 sudo）：')"
     local entries=(
+        "/usr/local/bin/niridesk-scheduler|${root}/target/release/niridesk-scheduler|0755|scheduler-bin"
         "/usr/local/bin/niridesk-greeter|${root}/target/release/niridesk-greeter|0755|greeter-bin"
         "/etc/udev/rules.d/65-niridesk-rgb.rules|${root}/systemd/udev/65-niridesk-rgb.rules|0644|udev-rgb"
         "/etc/greetd/config.toml|${root}/systemd/greetd/config.toml|0644|greetd-cfg"
@@ -260,6 +261,8 @@ print_system_cutover() {
     fi
 }
 
+# User symlinks only. The priority helper is installed separately as a
+# root-owned executable and intentionally never resolved through this directory.
 BINARIES=(niridesk-shell niridesk-studio niridesk-ctl niridesk-lock niridesk-wallpaperd niridesk-stage niridesk-greeter niridesk-capture niridesk-rgb)
 
 install_shell_completions() {

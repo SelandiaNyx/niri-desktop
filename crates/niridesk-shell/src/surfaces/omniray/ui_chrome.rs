@@ -285,6 +285,7 @@ pub(super) fn build_omniray_chrome(
     list_scroller.set_vexpand(true);
 
     let listbox = gtk4::ListBox::new();
+    listbox.add_css_class("nd-omniray-results");
     listbox.set_selection_mode(gtk4::SelectionMode::Single);
     listbox.set_activate_on_single_click(false);
     list_scroller.set_child(Some(&listbox));
@@ -314,7 +315,7 @@ pub(super) fn build_omniray_chrome(
 
     revealer.set_child(Some(&card));
     outer.append(&revealer);
-    window.set_child(Some(&outer));
+    crate::surfaces::frame_clock::set_reusable_layer_child(&window, &outer);
 
     OmniRayChrome {
         window,

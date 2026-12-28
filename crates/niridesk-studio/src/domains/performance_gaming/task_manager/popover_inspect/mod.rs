@@ -53,6 +53,7 @@ pub(super) struct PopoverInspectWidgets<'a> {
     pub(super) pause_btn: &'a gtk4::Button,
     pub(super) resume_btn: &'a gtk4::Button,
     pub(super) target_pid: i32,
+    pub(super) target: Option<niridesk_sys::ProcessTarget>,
     pub(super) loc: UiLocale,
 }
 

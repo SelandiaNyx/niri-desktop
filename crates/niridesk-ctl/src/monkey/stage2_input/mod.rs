@@ -72,7 +72,7 @@ pub(super) async fn run_stage_2_input_and_focus(
             if failures.len() == gate_before_failures {
                 wayland_keyboard_gate_verified = true;
                 invariants.push(
-                    "Real Wayland zwp_virtual_keyboard_v1 Keyboard Control Gate verified: Launcher (KEY_A/KEY_L/KEY_DOWN/KEY_TAB/1st KEY_ESC clears query -> stays open/2nd KEY_ESC -> closed), Clipboard (KEY_DOWN/KEY_UP/KEY_ESC -> closed), Notifications (KEY_DOWN/KEY_D DND toggle & restore/KEY_RIGHT/KEY_ESC -> closed), and AiDrawer (KEY_ESC -> closed)".to_string(),
+                    "Real Wayland zwp_virtual_keyboard_v1 Keyboard Control Gate verified: Launcher (KEY_A/KEY_L/KEY_DOWN/KEY_TAB/1st KEY_ESC clears query -> stays open/2nd KEY_ESC -> closed), Clipboard (KEY_DOWN/KEY_UP/KEY_ESC -> closed), Notifications (KEY_DOWN/KEY_D DND toggle & restore/KEY_RIGHT/KEY_ESC -> closed), and AiDrawer (KEY_ESC -> closed, quick remap -> focus -> KEY_ESC -> closed)".to_string(),
                 );
             }
         }

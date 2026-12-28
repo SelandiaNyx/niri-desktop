@@ -6,8 +6,9 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{ProcessEntry, terminate_user_process};
+use niridesk_sys::{ProcessEntry, UserSignal};
 
+use crate::domains::process_actions::process_job;
 use super::popover_controls::build_process_manage_popover;
 use super::{
     DEFAULT_PROCESS_DISPLAY_CAP, ProcScopeFilter, ProcSortMode, ProcessRowContext, ProcessViewOptions,
@@ -336,7 +337,8 @@ pub(in crate::domains::performance_gaming) fn build_process_row_widget(
     row.append(&mem_pill);
 
     let is_user_controllable =
-        proc.owned_by_current_user && proc.pid > 1 && proc.pid != ctx.self_pid;
+        proc.owned_by_current_user && proc.pid > 1 && proc.pid != ctx.self_pid
+        && proc.target.is_some_and(|t| t.pid() == proc.pid);
     let inspect_btn = gtk4::MenuButton::builder()
         .label(if is_user_controllable {
             tr(locale, "控制", "Manage")
@@ -408,7 +410,7 @@ pub(in crate::domains::performance_gaming) fn build_process_row_widget(
     kill_btn.set_sensitive(can_kill);
     if ctx.rt.read_only_mode {
         kill_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
-    } else if can_kill {
+    } else if can_kill && let Some(target) = proc.target {
         set_pointer(&kill_btn);
         let target_pid = proc.pid;
         let disp_name = localize_process_label(&proc.name, &proc.cmdline, target_pid, locale);
@@ -427,7 +429,7 @@ pub(in crate::domains::performance_gaming) fn build_process_row_widget(
             let body = tr(
                 locale,
                 "将向该用户进程发送终止信号，未保存的数据可能会丢失。",
-                "This sends SIGTERM to terminate the user process; unsaved work may be lost.",
+                "This sends a termination signal. Unsaved work may be lost.",
             );
             let accept = tr(locale, "结束进程", "Terminate");
             let btn_confirm = btn.clone();
@@ -443,13 +445,7 @@ pub(in crate::domains::performance_gaming) fn build_process_row_widget(
                 let slot_fin = slot_done.clone();
                 coord_done.spawn_scoped(
                     &rt_bg,
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            terminate_user_process(target_pid, false).map_err(|e| e.to_string())
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?
-                    },
+                    process_job(locale, move || target.signal(UserSignal::Terminate)),
                     move |res| match res {
                         Ok(()) => {
                             let msg = match locale {

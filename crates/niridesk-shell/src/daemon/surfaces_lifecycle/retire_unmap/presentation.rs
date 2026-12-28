@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use gtk4_layer_shell::{KeyboardMode, LayerShell};
@@ -31,13 +31,15 @@ pub(super) const fn should_apply_retire_opacity(
     !preserve_opacity && is_visible && is_mapped && !burst_active && !has_incomplete_frame
 }
 
-/// Coalescing delay before applying queued `zwlr_layer_surface_v1.set_keyboard_interactivity`
-/// updates: `0ms` (`DEFAULT_IDLE`) during normal interactive use for instant `Esc` handoff,
-/// or `16ms` (one frame) during rapid multi-surface bursts (`surface_burst_active`) so
-/// intermediate `1 -> 0 -> 1 -> 0` toggles collapse in `pending_kb_modes` and never flood
-/// the Wayland socket buffer into GTK 4.24's fatal `_exit(1)` on `wl_display_flush` `EAGAIN`.
-pub(super) const fn keyboard_mode_flush_delay_ms(burst_active: bool) -> u64 {
-    if burst_active { 16 } else { 0 }
+/// Rate-limit actual Wayland mode changes, not every transition inside the
+/// longer unmap grace period. A human switching panels after a quiet frame
+/// must get the keyboard mode into the *same* commit as the reveal. Otherwise
+/// a compositor waiting for visible damage may never present the second frame.
+pub(super) const fn keyboard_mode_flush_delay_ms(since_flush: Option<Duration>) -> u64 {
+    match since_flush {
+        Some(age) if age.as_millis() < 16 => 16 - age.as_millis() as u64,
+        _ => 0,
+    }
 }
 
 impl ShellCoordinator {
@@ -97,7 +99,9 @@ impl ShellCoordinator {
     }
 
     pub(in crate::daemon::surfaces_lifecycle) fn flush_pending_keyboard_modes(&mut self) {
-        self.kb_flush_scheduled = false;
+        // A manual drain (e.g. switching to Studio) supersedes the queued
+        // callback. The scheduled path removes its own handle before entering.
+        crate::daemon::remove_source_if_live(&mut self.kb_flush_timer);
         if !gtk4_layer_shell::is_supported() {
             self.pending_kb_modes.clear();
             return;
@@ -107,16 +111,18 @@ impl ShellCoordinator {
         let ordered = partition_keyboard_mode_updates(self.pending_kb_modes.drain().map(|(_, v)| v));
         for (win, mode) in ordered {
             if win.keyboard_mode() != mode {
+                self.last_kb_flush = Some(Instant::now());
                 win.set_keyboard_mode(mode);
-                if win.is_visible() {
-                    if mode == KeyboardMode::Exclusive
-                        && !win.is_active()
-                        && !gtk4_layer_shell::is_supported()
-                    {
-                        win.present();
-                    }
-                    if !self.surface_burst_active {
-                        win.queue_draw();
+                if win.is_mapped() {
+                    // The layer request is double buffered. The old frame may
+                    // have committed the reveal/input region before our 16 ms
+                    // coalescer runs. With reduced motion there is then no next
+                    // frame to publish the keyboard handoff. Drive one GDK
+                    // frame per *changed* mode, including releases in a burst.
+                    // Never commit GTK's wl_surface directly or call present().
+                    win.queue_draw();
+                    if let Some(clock) = win.frame_clock() {
+                        clock.request_phase(gdk4::FrameClockPhase::AFTER_PAINT);
                     }
                 }
             }
@@ -124,34 +130,29 @@ impl ShellCoordinator {
     }
 
     pub(in crate::daemon) fn schedule_keyboard_mode_flush(rc_self: &Rc<RefCell<Self>>) {
-        let delay_ms = {
-            let mut guard = rc_self.borrow_mut();
-            if guard.pending_kb_modes.is_empty() || guard.kb_flush_scheduled {
-                return;
-            }
-            guard.kb_flush_scheduled = true;
-            keyboard_mode_flush_delay_ms(guard.surface_burst_active)
-        };
+        let mut guard = rc_self.borrow_mut();
+        if guard.pending_kb_modes.is_empty() || guard.kb_flush_timer.is_some() {
+            return;
+        }
+        let delay = keyboard_mode_flush_delay_ms(guard.last_kb_flush.map(|t| t.elapsed()));
         let weak = Rc::downgrade(rc_self);
-        if delay_ms == 0 {
-            glib::source::idle_add_local_full(glib::Priority::DEFAULT_IDLE, move || {
-                if let Some(strong) = weak.upgrade() {
-                    strong.borrow_mut().flush_pending_keyboard_modes();
-                }
-                glib::ControlFlow::Break
-            });
+        // HIGH_IDLE runs before GTK's redraw priority. Coalesce all updates from
+        // the current turn and cap the wire rate during synthetic toggle bursts.
+        let drain = move || {
+            if let Some(strong) = weak.upgrade() {
+                let mut guard = strong.borrow_mut();
+                guard.kb_flush_timer = None;
+                guard.flush_pending_keyboard_modes();
+            }
+            glib::ControlFlow::Break
+        };
+        guard.kb_flush_timer = Some(if delay == 0 {
+            glib::source::idle_add_local_full(glib::Priority::HIGH_IDLE, drain)
         } else {
             glib::source::timeout_add_local_full(
-                std::time::Duration::from_millis(delay_ms),
-                glib::Priority::DEFAULT_IDLE,
-                move || {
-                    if let Some(strong) = weak.upgrade() {
-                        strong.borrow_mut().flush_pending_keyboard_modes();
-                    }
-                    glib::ControlFlow::Break
-                },
-            );
-        }
+                Duration::from_millis(delay), glib::Priority::HIGH_IDLE, drain,
+            )
+        });
     }
 
     /// Release Wayland keyboard grab (`KeyboardMode::None`), pointer input targeting, and
@@ -245,8 +246,8 @@ mod tests {
 
     #[test]
     fn keyboard_mode_flush_coalesces_one_frame_only_during_bursts() {
-        assert_eq!(keyboard_mode_flush_delay_ms(false), 0);
-        assert_eq!(keyboard_mode_flush_delay_ms(true), 16);
+        assert_eq!(keyboard_mode_flush_delay_ms(None), 0);
+        assert_eq!(keyboard_mode_flush_delay_ms(Some(std::time::Duration::ZERO)), 16);
     }
 
     #[test]

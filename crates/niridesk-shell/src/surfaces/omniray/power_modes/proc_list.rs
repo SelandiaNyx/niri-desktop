@@ -30,6 +30,8 @@ const MAX_PROC_CMDLINE_BYTES: usize = 512;
 /// Snapshot of one running user-owned process from `/proc`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UserProcessEntry {
+    /// Protected and non-live records are searchable but never actionable.
+    pub target: Option<niridesk_sys::ProcessTarget>,
     pub pid: i32,
     pub name: String,
     pub cmdline: String,
@@ -234,6 +236,11 @@ pub(crate) fn list_user_processes_in(
                 continue;
             }
         }
+        // Capture the reference before reading the displayed command. The mock
+        // enumerator must never attach a live host process to a fixture with the same PID.
+        let target = if proc_root == Path::new("/proc") {
+            niridesk_sys::ProcessTarget::observe(pid).ok()
+        } else { None };
         let cmdline = read_proc_cmdline_bounded(&proc_dir.join("cmdline"));
 
         let score = if q_low.is_empty() {
@@ -259,6 +266,7 @@ pub(crate) fn list_user_processes_in(
             rss_kib,
             pid,
             entry: UserProcessEntry {
+                target,
                 pid,
                 name,
                 cmdline,

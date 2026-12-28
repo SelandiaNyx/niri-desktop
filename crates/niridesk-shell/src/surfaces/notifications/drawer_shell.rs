@@ -101,7 +101,7 @@ pub(super) fn mount_drawer_layout(
     shell.drawer.append(scroller);
     shell.drawer_revealer.set_child(Some(&shell.drawer));
     shell.outer.append(&shell.drawer_revealer);
-    shell.window.set_child(Some(&shell.outer));
+    crate::surfaces::frame_clock::set_reusable_layer_child(&shell.window, &shell.outer);
 }
 
 /// Creates a fresh [`DrawerRenderCtx`] sharing the surface's locale, DND flag, and event sender.

@@ -8,14 +8,14 @@
 #     laptop battery/backlight, Bluetooth radios, high-sample-rate (>= 96 kHz) USB audio DACs,
 #     and existing [multilib] / firewall / display-manager state without any hardware hardcoding.
 #   - Syncs official Arch packages safely via `pacman -Syu --needed` (never `pacman -Sy <pkg>`),
-#     builds & deploys all 9 Rust binaries + user configs via `./control.sh install --no-packages`,
+#     builds & deploys 9 user binaries + user configs via `./control.sh install --no-packages`,
 #     configures PipeWire/WirePlumber audio XRUN headroom & XDG dirs, and applies system templates
 #     (`/usr/local/bin/niridesk-greeter`, `greetd`, `udev`, `tmpfiles`, `zram`, `sysctl`, `snapper`)
 #     plus essential system services.
 #
 # Managed Targets:
 #   - Optional `/etc/pacman.conf` (`[multilib]` enabled with timestamped backup on `full` profile)
-#   - `/usr/local/bin/niridesk-greeter` (0755)
+#   - `/usr/local/bin/niridesk-{greeter,scheduler}` (0755, no setuid or file capabilities)
 #   - `/etc/greetd/config.toml` & `/etc/greetd/niri-greeter.kdl` (0644, unless `--no-greeter`)
 #   - `/etc/udev/rules.d/65-niridesk-rgb.rules` (0644) + `udevadm` reload
 #   - `/etc/tmpfiles.d/99-niridesk-thp-madvise.conf` (0644) + `systemd-tmpfiles --create`
@@ -290,7 +290,7 @@ run_live_bootstrap() {
         fi
     fi
 
-    # Step 2: Build 9 native Rust binaries & deploy user configs via control.sh.
+    # Step 2: Build workspace and link 9 user binaries & deploy user configs via control.sh.
     printf '%s\n' "$(msg_tr '==> Building native Rust binaries & deploying user configs via control.sh...' '==> 正在编译原生 Rust 组件并部署用户配置 (control.sh install --no-packages)...')"
     local ctl_args=(install --no-packages)
     "${offline_mode}" && ctl_args+=(--offline)
@@ -353,6 +353,10 @@ run_live_bootstrap() {
 
     local greeter_bin="${root}/target/release/niridesk-greeter"
     install_system_template "${greeter_bin}" /usr/local/bin/niridesk-greeter 0755 false || true
+
+    # Only the system installation owns the priority helper. Studio will not
+    # elevate a user path or silently fall back to renice after authentication.
+    install_system_template "${root}/target/release/niridesk-scheduler" /usr/local/bin/niridesk-scheduler 0755 false || true
 
     if ! "${no_greeter}"; then
         install_system_template "${root}/systemd/greetd/config.toml" /etc/greetd/config.toml 0644 false || true

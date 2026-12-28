@@ -12,7 +12,8 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_sys::{suspend_or_resume_process, terminate_user_process};
+use niridesk_sys::UserSignal;
+use crate::domains::process_actions::process_job;
 
 use super::super::ProcRefreshWeakSlot;
 use super::feedback::{
@@ -33,7 +34,8 @@ pub(super) fn wire_state_actions(
     resume_btn: &gtk4::Button,
     disp_name: &str,
 ) {
-    let target_pid = env.target_pid;
+    let target = env.target;
+    let target_pid = target.pid();
     let loc = env.loc;
 
     for (btn_ref, suspend) in [(pause_btn, true), (resume_btn, false)] {
@@ -52,13 +54,7 @@ pub(super) fn wire_state_actions(
             let env_fin = env_c.clone();
             env_c.coord.spawn_scoped(
                 &env_c.rt,
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        suspend_or_resume_process(target_pid, suspend).map_err(|e| e.to_string())
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?
-                },
+                process_job(loc, move || target.signal(if suspend { UserSignal::Suspend } else { UserSignal::Resume })),
                 move |res| {
                     env_fin.op_busy.set(false);
                     (env_fin.set_controls_sensitive)(true);
@@ -117,7 +113,8 @@ pub(super) fn wire_force_kill_action(
     let env_c = env.clone();
     let slot_c = refresh_slot.clone();
     let name_c = disp_name.to_string();
-    let target_pid = env.target_pid;
+    let target = env.target;
+    let target_pid = target.pid();
     let loc = env.loc;
 
     force_kill_btn.connect_clicked(move |_| {
@@ -150,13 +147,7 @@ pub(super) fn wire_force_kill_action(
             let slot_fin = slot_done;
             env_run.coord.spawn_scoped(
                 &env_run.rt,
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        terminate_user_process(target_pid, true).map_err(|e| e.to_string())
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?
-                },
+                process_job(loc, move || target.signal(UserSignal::Kill)),
                 move |res| {
                     env_fin.op_busy.set(false);
                     (env_fin.set_controls_sensitive)(true);

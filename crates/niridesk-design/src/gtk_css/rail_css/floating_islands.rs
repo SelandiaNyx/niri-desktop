@@ -83,6 +83,7 @@ pub(super) const FLOATING_ISLANDS_CSS: &str = r#"/* Independent Liquid-Glass Flo
 }}
 
 .nd-rail-workspace {{
+  background-image: none;
   background-color: transparent;
   color: var(--nd-ink-muted);
   border: {border_w}px solid transparent;

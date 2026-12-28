@@ -129,6 +129,8 @@ pub enum MonkeyAction {
     ThemeCycleStep { preset_id: String, dark: bool },
     /// Collect live RSS KiB, open FD count, frame timing, and warning counters.
     HealthMetrics,
+    /// Read keyboard ownership for the real key gate. Append-only for the v1 wire format.
+    KeyboardFocus,
 }
 
 /// Structured telemetry returned by `DaemonRequest::MonkeyProbe`.

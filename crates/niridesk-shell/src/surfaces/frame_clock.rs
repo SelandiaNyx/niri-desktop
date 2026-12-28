@@ -59,6 +59,33 @@ pub(super) fn complete_event_only_frames(window: &gtk4::Window) {
     });
 }
 
+/// A layer can be hidden (wl_surface.attach(NULL)) without dropping GTK's
+/// renderer. An immediate open/close can then consume the first invalidation
+/// while the revealer produces an empty snapshot. On the next identical open
+/// GSK diffs against the *old* tree, skips attaching a new buffer and Niri
+/// cannot give it the keyboard. A transparent, unmeasured Cairo node keeps
+/// even the empty snapshot non-null and marks one pixel dirty on remap.
+/// No timer, native surface commit or additional idle frames are involved.
+pub(super) fn set_reusable_layer_child(
+    window: &gtk4::ApplicationWindow,
+    child: &impl IsA<gtk4::Widget>,
+) {
+    let stack = gtk4::Overlay::new();
+    stack.set_child(Some(child));
+    let damage = gtk4::DrawingArea::builder()
+        .content_width(1)
+        .content_height(1)
+        .halign(gtk4::Align::Start)
+        .valign(gtk4::Align::Start)
+        .can_target(false)
+        .accessible_role(gtk4::AccessibleRole::Presentation)
+        .build();
+    damage.set_draw_func(|_, _, _, _| {});
+    damage.connect_map(|area| area.queue_draw());
+    stack.add_overlay(&damage);
+    window.set_child(Some(&stack));
+}
+
 /// Maximum number of recent `GdkFrameClock` history entries inspected per lifecycle check so
 /// wrapped, corrupted, or huge `history_start..=frame_counter` ranges can never stall the loop.
 const FRAME_HISTORY_SCAN_CAP: i64 = 16;

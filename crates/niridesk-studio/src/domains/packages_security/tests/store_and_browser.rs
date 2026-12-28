@@ -364,6 +364,7 @@ use crate::domains::{DesktopAppIndex, score_search_match};
         let idx = DesktopAppIndex::from_apps(&apps);
 
         let waydroid_py = ProcessEntry {
+            target: None,
             pid: 2082,
             ppid: 1,
             name: "python3".into(),
@@ -382,6 +383,7 @@ use crate::domains::{DesktopAppIndex, score_search_match};
         );
 
         let waydroid_hal = ProcessEntry {
+            target: None,
             pid: 2306,
             ppid: 1,
             name: "health@2.0-serv".into(),
@@ -400,6 +402,7 @@ use crate::domains::{DesktopAppIndex, score_search_match};
         );
 
         let waydroid_composer = ProcessEntry {
+            target: None,
             pid: 25375,
             ppid: 1,
             name: "composer@2.1-se".into(),
@@ -418,6 +421,7 @@ use crate::domains::{DesktopAppIndex, score_search_match};
         );
 
         let azurlane_proc = ProcessEntry {
+            target: None,
             pid: 9999,
             ppid: 1,
             name: "azurlane".into(),
@@ -439,6 +443,7 @@ use crate::domains::{DesktopAppIndex, score_search_match};
         );
 
         let rg_proc = ProcessEntry {
+            target: None,
             pid: 48176,
             ppid: 1,
             name: "rg".into(),
@@ -454,6 +459,7 @@ use crate::domains::{DesktopAppIndex, score_search_match};
         assert_eq!(idx.resolve_for_process(&rg_proc, UiLocale::ZhCn).1, None);
 
         let chrome_proc = ProcessEntry {
+            target: None,
             pid: 1234,
             ppid: 1,
             name: "chrome".into(),

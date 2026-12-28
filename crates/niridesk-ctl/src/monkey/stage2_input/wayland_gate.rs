@@ -12,7 +12,9 @@
 use std::path::Path;
 use std::time::Duration;
 
-use niridesk_ipc::{DaemonRequest, IpcClient, MonkeyAction, ShellSurface, SurfaceAction};
+use niridesk_ipc::{
+    DaemonRequest, DaemonResponse, IpcClient, MonkeyAction, ShellSurface, SurfaceAction,
+};
 
 use crate::wayland_input::{
     EVDEV_KEY_A, EVDEV_KEY_D, EVDEV_KEY_DOWN, EVDEV_KEY_ESC, EVDEV_KEY_L, EVDEV_KEY_RIGHT,
@@ -65,7 +67,25 @@ pub(super) async fn run_real_wayland_keyboard_control_gate(
     gate_launcher(config, client, wl, latency, failures).await?;
     gate_clipboard(config, client, wl, latency, failures).await?;
     gate_notifications(config, client, wl, latency, failures).await?;
+    let failures_before_ai = failures.len();
     gate_ai_drawer(config, client, wl, latency, failures).await?;
+    if failures.len() == failures_before_ai {
+        // Let the first layer unmap while GTK still retains its renderer.
+        // Close the next opening before its first paint. The following open
+        // must attach a *new* buffer even though the content is unchanged.
+        tokio::time::sleep(Duration::from_millis(330)).await;
+        for action in [SurfaceAction::Open, SurfaceAction::Close] {
+            let _ = timed_call(
+                client,
+                &config.socket_path,
+                DaemonRequest::Surface { surface: ShellSurface::AiDrawer, action },
+                latency,
+            )
+            .await?;
+        }
+        tokio::time::sleep(Duration::from_millis(65)).await;
+        gate_ai_drawer(config, client, wl, latency, failures).await?;
+    }
     Ok(())
 }
 
@@ -88,7 +108,9 @@ async fn gate_launcher(
         latency,
     )
     .await?;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    if !wait_for_focus(client, &config.socket_path, "niridesk-omniray", latency, failures).await? {
+        return Ok(());
+    }
     let open_snap = fetch_snapshot_timed(client, &config.socket_path, latency).await?;
     if !open_snap.open_surfaces.iter().any(|s| s == "niridesk-omniray") {
         failures.push(format!(
@@ -169,7 +191,9 @@ async fn gate_clipboard(
         latency,
     )
     .await?;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    if !wait_for_focus(client, &config.socket_path, "niridesk-omniray", latency, failures).await? {
+        return Ok(());
+    }
     for key in [EVDEV_KEY_DOWN, EVDEV_KEY_UP] {
         if let Err(err) = wl.inject_key_roundtrip(key, 0) {
             failures.push(format!("Wayland Keyboard Gate (Clipboard key {key}): {err}"));
@@ -224,7 +248,9 @@ async fn gate_notifications(
         latency,
     )
     .await?;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    if !wait_for_focus(client, &config.socket_path, "niridesk-notifications", latency, failures).await? {
+        return Ok(());
+    }
 
     if let Err(err) = wl.inject_key_roundtrip(EVDEV_KEY_DOWN, 0) {
         failures.push(format!("Wayland Keyboard Gate (Notifications KEY_DOWN): {err}"));
@@ -293,7 +319,9 @@ async fn gate_ai_drawer(
         latency,
     )
     .await?;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    if !wait_for_focus(client, &config.socket_path, "niridesk-ai", latency, failures).await? {
+        return Ok(());
+    }
     if let Err(err) = wl.inject_key_roundtrip(EVDEV_KEY_ESC, 0) {
         failures.push(format!("Wayland Keyboard Gate (AiDrawer KEY_ESC): {err}"));
     }
@@ -307,6 +335,39 @@ async fn gate_ai_drawer(
         close_all_interactive_surfaces(client, &config.socket_path).await?;
     }
     Ok(())
+}
+
+/// Keep the existing 50 ms focus budget. After a failed handoff, injecting a
+/// key could send it to another window. Fail the gate without retrying a key.
+async fn wait_for_focus(
+    client: &mut IpcClient,
+    sock: &Path,
+    namespace: &str,
+    latency: &mut LatencyTracker,
+    failures: &mut Vec<String>,
+) -> Result<bool, MonkeyHarnessError> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+    loop {
+        let response = timed_call(
+            client,
+            sock,
+            DaemonRequest::MonkeyProbe(MonkeyAction::KeyboardFocus),
+            latency,
+        )
+        .await?;
+        if matches!(response, DaemonResponse::KeyboardFocus { namespace: Some(ref key) } if key == namespace) {
+            return Ok(true);
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            failures.push(format!(
+                "Wayland Keyboard Gate: {namespace} did not acquire keyboard focus in 50 ms"
+            ));
+            close_all_interactive_surfaces(client, sock).await?;
+            return Ok(false);
+        }
+        tokio::time::sleep_until(deadline.min(now + Duration::from_millis(5))).await;
+    }
 }
 
 async fn wait_for_surface_closed(
@@ -341,4 +402,36 @@ async fn wait_for_dnd_state(
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock_daemon::{FaultInjection, MockShellHarness};
+
+    #[tokio::test]
+    async fn acknowledged_open_without_keyboard_focus_fails_and_closes() {
+        let harness = MockShellHarness::spawn(false, FaultInjection::default()).await;
+        let sock = &harness.socket_path;
+        let mut client = IpcClient::connect(sock).await.unwrap();
+        let mut latency = LatencyTracker::default();
+        let mut failures = Vec::new();
+        client
+            .call(DaemonRequest::Surface {
+                surface: ShellSurface::AiDrawer,
+                action: SurfaceAction::Open,
+            })
+            .await
+            .unwrap();
+        let opened = fetch_snapshot_timed(&mut client, sock, &mut latency).await.unwrap();
+        assert!(opened.open_surfaces.iter().any(|s| s == "niridesk-ai"));
+        let ready = wait_for_focus(&mut client, sock, "niridesk-ai", &mut latency, &mut failures)
+            .await
+            .unwrap();
+        assert!(!ready);
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("niridesk-ai"));
+        let closed = fetch_snapshot_timed(&mut client, sock, &mut latency).await.unwrap();
+        assert!(!closed.open_surfaces.iter().any(|s| s == "niridesk-ai"));
+    }
 }

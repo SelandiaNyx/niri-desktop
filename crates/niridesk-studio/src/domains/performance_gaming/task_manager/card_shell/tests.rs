@@ -36,6 +36,7 @@ fn sanitize_display_text_collapses_whitespace_strips_bidi_and_trims_ellipsis() {
 #[test]
 fn sanitize_process_entries_and_refresh_tickets_guard_corrupt_or_stale_updates() {
     let mk = |cpu: f32, rss: u64, pss: Option<u64>| ProcessEntry {
+        target: None,
         pid: 42,
         ppid: 1,
         uid: 1000,
@@ -91,6 +92,7 @@ const ALL_17_BIDI_CHARS: [char; 17] = [
 
 fn make_entry(pid: i32, cpu: f32, rss: u64, pss: Option<u64>) -> ProcessEntry {
     ProcessEntry {
+        target: None,
         pid,
         ppid: 1,
         uid: 1000,
@@ -188,6 +190,7 @@ fn sanitize_process_entries_preserves_identity_and_handles_empty_vec() {
     let raw_cmd = "bin --opt=\"a b\"\x07\t";
     let raw_cg = "/user.slice/app-\u{200B}scope";
     let entry = ProcessEntry {
+        target: None,
         pid: 1337,
         ppid: 42,
         uid: 1001,

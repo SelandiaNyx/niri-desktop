@@ -51,13 +51,16 @@ pub(super) struct PopoverActionsCtx<'a> {
     pub(super) reload_detail: &'a Rc<dyn Fn()>,
     pub(super) refresh_slot: &'a ProcRefreshWeakSlot,
     pub(super) dirty_flag: &'a Rc<Cell<bool>>,
-    pub(super) target_pid: i32,
+    pub(super) target: Option<niridesk_sys::ProcessTarget>,
     pub(super) disp_name: &'a str,
-    pub(super) _is_self: bool,
     pub(super) loc: UiLocale,
 }
 
 pub(super) fn wire_popover_actions(ctx: PopoverActionsCtx<'_>) {
+    ctx.popover.set_child(Some(ctx.pop_scroller));
+    let Some(target) = ctx.target.filter(|_| ctx.is_user_controllable && !ctx.rt.read_only_mode) else {
+        return;
+    };
     // Gate all mutating popover controls while any async op is in flight to prevent duplicate
     // Polkit dialogs or racing signal requests.
     let op_busy = Rc::new(Cell::new(false));
@@ -100,10 +103,10 @@ pub(super) fn wire_popover_actions(ctx: PopoverActionsCtx<'_>) {
         reload_detail: Rc::clone(ctx.reload_detail),
         op_busy,
         set_controls_sensitive,
-        target_pid: ctx.target_pid,
+        target,
         loc: ctx.loc,
     };
-    let safe_name = sanitize_action_name(ctx.disp_name, ctx.target_pid);
+    let safe_name = sanitize_action_name(ctx.disp_name, target.pid());
 
     affinity::wire_affinity_actions(
         &env,
@@ -136,6 +139,4 @@ pub(super) fn wire_popover_actions(ctx: PopoverActionsCtx<'_>) {
             }
         });
     }
-
-    ctx.popover.set_child(Some(ctx.pop_scroller));
 }

@@ -36,6 +36,7 @@ fn make_app(id: &str, name_en: &str, exec_argv: &[&str], icon: Option<&str>) -> 
 
 fn make_proc(pid: i32, name: &str, cmdline: &str) -> ProcessEntry {
     ProcessEntry {
+        target: None,
         pid,
         ppid: 1,
         uid: 1000,

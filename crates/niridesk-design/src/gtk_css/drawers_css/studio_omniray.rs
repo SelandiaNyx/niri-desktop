@@ -1,10 +1,10 @@
-//! 10-Domain Spatial Studio typography, tactile sliders, performance mode pills,
+//! Spatial Studio typography, tactile sliders, performance mode pills,
 //! and Omni-Ray launcher/switcher CSS template fragment.
 //!
 //! Uses `{{`/`}}` literal braces and `{token}` placeholders consumed by `super::DRAWERS_AND_STOCK_CSS`
 //! and expanded once by `gtk_css::base_tokens::render_css_template`.
 
-pub(super) const STUDIO_AND_OMNIRAY_CSS: &str = r#"/* 10-Domain Spatial Studio */
+pub(super) const STUDIO_AND_OMNIRAY_CSS: &str = r#"/* Spatial Studio */
 window.nd-studio-window {{
   background-color: {studio_bg};
   color: var(--nd-ink);
@@ -137,6 +137,15 @@ button.nd-perf-pill:hover {{
   border-color: var(--nd-accent);
   outline: 2px solid var(--nd-accent);
   outline-offset: -2px;
+}}
+
+/* GtkListBox inherits the desktop theme's view surface. Keep unselected
+ * rows legible even if the system widget theme and NiriDesk mode differ. */
+list.nd-omniray-results {{
+  background-image: none;
+  background-color: var(--nd-sunken);
+  color: var(--nd-ink);
+  border-radius: {ctrl_r}px;
 }}
 
 .nd-omniray-row {{

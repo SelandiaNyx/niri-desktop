@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+use niridesk_process::{ProcessTarget, UserSignal};
 
 use super::sanitize_single_line_text;
 use crate::system_ops::SystemOpsError;
@@ -22,6 +23,10 @@ const MAX_PROC_STATUS_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProcessEntry {
+    /// Only a fresh local sample can authorize a later control. JSON and IPC
+    /// snapshots stay read-only, including when older versions deserialize them.
+    #[serde(skip)]
+    pub target: Option<ProcessTarget>,
     pub pid: i32,
     #[serde(default)]
     pub ppid: i32,
@@ -195,6 +200,12 @@ impl ProcessSampler {
                     continue;
                 };
 
+                let owned = uid == current_uid;
+                let target = if owned {
+                    ProcessTarget::from_sample(pid, start_ticks, &status_buf).ok()
+                } else {
+                    None
+                };
                 next_ticks.insert(pid, (start_ticks, proc_ticks));
                 let cpu_percent = if dt_secs >= 0.02
                     && self.clk_tck.is_finite()
@@ -225,7 +236,6 @@ impl ProcessSampler {
                 scratch_path.push("cgroup");
                 let cgroup_path = read_proc_cgroup_with_buf(&scratch_path, &mut cgroup_buf);
 
-                let owned = uid == current_uid;
                 let pss_kib = if owned && rss_kib > 0 {
                     scratch_path.clear();
                     scratch_path.push(&proc_dir);
@@ -245,6 +255,7 @@ impl ProcessSampler {
                 };
 
                 entries.push(ProcessEntry {
+                    target,
                     pid,
                     ppid,
                     uid,
@@ -303,15 +314,10 @@ fn read_proc_stat_with_buf(
 
 pub(super) fn parse_proc_stat_fields(raw: &str) -> Option<(String, i32, u64, u64)> {
     let open = raw.find('(')?;
-    let (comm_and_before, after_paren) = raw.rsplit_once(") ")?;
+    let (comm_and_before, _) = raw.rsplit_once(") ")?;
     let comm = sanitize_single_line_text(comm_and_before.get(open + 1..)?, 128);
-    let mut fields = after_paren.split_whitespace();
-    // Fields after `) `: 0=state (#3), 1=ppid (#4), ..., 11=utime (#14), 12=stime (#15), ..., 19=starttime (#22)
-    let ppid: i32 = fields.nth(1)?.parse().ok()?;
-    let utime: u64 = fields.nth(9)?.parse().ok()?;
-    let stime: u64 = fields.next()?.parse().ok()?;
-    let starttime: u64 = fields.nth(6)?.parse().ok()?;
-    Some((comm, ppid, utime.saturating_add(stime), starttime))
+    let (ppid, cpu_ticks, starttime) = niridesk_process::stat_counters(raw)?;
+    Some((comm, ppid, cpu_ticks, starttime))
 }
 
 fn read_proc_cgroup_with_buf(cgroup_path: &Path, buf: &mut String) -> String {
@@ -379,11 +385,6 @@ fn read_proc_status_with_buf(status_path: &Path, buf: &mut String) -> Option<(u3
     Some((uid?, rss_kib))
 }
 
-fn read_proc_status_uid_and_rss(proc_dir: &Path) -> Option<(u32, u64)> {
-    let mut buf = String::with_capacity(1024);
-    read_proc_status_with_buf(&proc_dir.join("status"), &mut buf)
-}
-
 fn read_proc_cmdline_with_buf(cmdline_path: &Path, buf: &mut Vec<u8>) -> Option<String> {
     use std::io::Read;
 
@@ -424,36 +425,8 @@ fn check_proc_uses_drm(fd_dir: &Path) -> bool {
     false
 }
 
-/// Safely send `SIGTERM` or `SIGKILL` to `pid` ONLY if `pid > 1`, `pid != self`, and owned by the current UID.
+/// Immediate control for legacy callers. Delayed GUI actions retain ProcessEntry::target.
 pub fn terminate_user_process(pid: i32, force_sigkill: bool) -> Result<(), SystemOpsError> {
-    if pid <= 1 || (pid as u32) == std::process::id() {
-        return Err(SystemOpsError::PermissionDenied(format!(
-            "refusing to signal protected PID {pid}"
-        )));
-    }
-    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
-    let Some((target_uid, _)) = read_proc_status_uid_and_rss(&proc_dir) else {
-        return Err(SystemOpsError::Validation(format!(
-            "process {pid} no longer exists"
-        )));
-    };
-    // SAFETY: `getuid()` is thread-safe and infallible.
-    let current_uid = unsafe { libc::getuid() };
-    if target_uid != current_uid {
-        return Err(SystemOpsError::PermissionDenied(format!(
-            "process {pid} belongs to UID {target_uid}, not current UID {current_uid}"
-        )));
-    }
-
-    let sig = if force_sigkill {
-        libc::SIGKILL
-    } else {
-        libc::SIGTERM
-    };
-    // SAFETY: Verified `pid > 1`, `pid != self`, and owned by `current_uid`.
-    let rc = unsafe { libc::kill(pid, sig) };
-    if rc < 0 {
-        return Err(SystemOpsError::Io(std::io::Error::last_os_error()));
-    }
-    Ok(())
+    let action = if force_sigkill { UserSignal::Kill } else { UserSignal::Terminate };
+    Ok(ProcessTarget::observe(pid)?.signal(action)?)
 }

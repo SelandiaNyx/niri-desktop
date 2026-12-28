@@ -13,6 +13,13 @@ use tokio::sync::{Mutex, broadcast};
 
 use super::state::MockDaemonState;
 
+fn toggle(guard: &mut MockDaemonState, surface: ShellSurface) -> DaemonResponse {
+    DaemonResponse::SurfaceState {
+        surface: surface.namespace().to_owned(),
+        visible: guard.set_surface_visibility(&surface, SurfaceAction::Toggle),
+    }
+}
+
 pub(super) async fn handle_mock_request(
     state: &Arc<Mutex<MockDaemonState>>,
     events: &broadcast::Sender<DaemonEvent>,
@@ -39,36 +46,15 @@ pub(super) async fn handle_mock_request(
                 visible,
             }
         }
-        DaemonRequest::Launcher => {
-            let visible =
-                guard.set_surface_visibility(&ShellSurface::Launcher, SurfaceAction::Toggle);
-            DaemonResponse::SurfaceState {
-                surface: "niridesk-omniray".to_string(),
-                visible,
-            }
-        }
-        DaemonRequest::Clipboard => {
-            let visible =
-                guard.set_surface_visibility(&ShellSurface::Clipboard, SurfaceAction::Toggle);
-            DaemonResponse::SurfaceState {
-                surface: "niridesk-omniray".to_string(),
-                visible,
-            }
-        }
+        DaemonRequest::Launcher => toggle(&mut guard, ShellSurface::Launcher),
+        DaemonRequest::Clipboard => toggle(&mut guard, ShellSurface::Clipboard),
         DaemonRequest::ClipboardClear => {
             guard.clipboard_ring.clear();
             DaemonResponse::Ack {
                 message: "clipboard cleared".to_string(),
             }
         }
-        DaemonRequest::QuickDeck => {
-            let visible =
-                guard.set_surface_visibility(&ShellSurface::QuickDeck, SurfaceAction::Toggle);
-            DaemonResponse::SurfaceState {
-                surface: "niridesk-deck".to_string(),
-                visible,
-            }
-        }
+        DaemonRequest::QuickDeck => toggle(&mut guard, ShellSurface::QuickDeck),
         DaemonRequest::AiDrawer => {
             let visible =
                 guard.set_surface_visibility(&ShellSurface::AiDrawer, SurfaceAction::Toggle);
@@ -81,22 +67,8 @@ pub(super) async fn handle_mock_request(
                 visible,
             }
         }
-        DaemonRequest::Studio(tab) => {
-            let visible =
-                guard.set_surface_visibility(&ShellSurface::Studio(tab), SurfaceAction::Toggle);
-            DaemonResponse::SurfaceState {
-                surface: "niridesk-studio".to_string(),
-                visible,
-            }
-        }
-        DaemonRequest::Notifications => {
-            let visible =
-                guard.set_surface_visibility(&ShellSurface::Notifications, SurfaceAction::Toggle);
-            DaemonResponse::SurfaceState {
-                surface: "niridesk-notifications".to_string(),
-                visible,
-            }
-        }
+        DaemonRequest::Studio(tab) => toggle(&mut guard, ShellSurface::Studio(tab)),
+        DaemonRequest::Notifications => toggle(&mut guard, ShellSurface::Notifications),
         DaemonRequest::NotificationsClear => {
             guard.notifications.clear();
             guard.snapshot.unread_notifications = 0;
@@ -114,14 +86,7 @@ pub(super) async fn handle_mock_request(
                 message: format!("dnd={}", guard.snapshot.dnd_enabled),
             }
         }
-        DaemonRequest::PowerMenu => {
-            let visible =
-                guard.set_surface_visibility(&ShellSurface::PowerMenu, SurfaceAction::Toggle);
-            DaemonResponse::SurfaceState {
-                surface: "niridesk-power".to_string(),
-                visible,
-            }
-        }
+        DaemonRequest::PowerMenu => toggle(&mut guard, ShellSurface::PowerMenu),
         DaemonRequest::Osd(payload) => {
             let _ = guard.set_surface_visibility(
                 &ShellSurface::Osd(payload.clone()),
@@ -376,6 +341,10 @@ pub(super) async fn handle_mock_request(
         }
         DaemonRequest::MonkeyProbe(action) => {
             match action {
+                // The mock has no keyboard seat. An open panel alone cannot own real input.
+                MonkeyAction::KeyboardFocus => {
+                    return DaemonResponse::KeyboardFocus { namespace: None };
+                }
                 MonkeyAction::InspectTree | MonkeyAction::HealthMetrics => {}
                 MonkeyAction::RapidSurfaceToggle {
                     surface,

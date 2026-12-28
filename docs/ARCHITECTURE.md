@@ -32,7 +32,8 @@
      - **Domain 10 (`ConfigsAudit`，4 分段子标签：内核与模块调优 / 全系统配置编辑 / 健康体检与 Pacnew / 备份与出厂重置)**：THP `madvise` / `sysctl` / `pacman.conf` 快速调优 + 零子进程 `/proc/modules` 浏览器与隔离 `modules-load.d`/`modprobe.d` 黑名单治理 + **隔离用户会话环境变量编辑器 (`~/.config/environment.d/61-niridesk-user-env.conf`)**；全 OS 三分类配置编辑器（全面纳管 Wave 1–6 隔离 drop-in，含 Polkit 编辑 `/etc`、统一 Diff、校验、备份与撤销）；深化 Layer 6/7 的 7 层健康体检 + Arch `.pacnew`/`.pacsave` 扫描与 Polkit 事务合并/清理；KDL 快照、两步出厂恢复、本地 `.bak` 归档浏览清理与 **防 Tar-Slip 便携式 `.tar.gz` 跨机迁移配置包导出/预览/导入**。
      - 后台异步探测统一经由 `DomainCoordinator::spawn_scoped` 执行代际防陈旧与弱引用自动取消；`Ctrl+K` 全局搜索、Omni-Ray `>` 与 `niridesk-ctl studio <tab> --card <id>` 统一通过 `register_card_in_subtab` 与单实例激活自动切换目标子标签后再滚动并高亮目标卡片。
    - **瞬时交互与状态浮层 (`Omni-Ray` / `Notifications` / `Toast` / `Micro-OSD` / `Power` / `Polkit`)**：
-     - 所有快捷键唤起的交互浮层统一使用 `KeyboardMode::Exclusive` + `present()` + 初始焦点锁定，关闭时立即切回 `KeyboardMode::None`；`QuickDeck`、`AiDrawer` 与 `Notifications` 抽屉外层 `GtkRevealer` 统一采用 `Crossfade` 过渡以避免动画期 Wayland dmabuf 重分配抖动。
+     - 所有快捷键唤起的交互浮层统一使用 `KeyboardMode::Exclusive` 请求键盘并设置初始焦点。关闭时释放为 `KeyboardMode::None`。同一批切换先释放后获取，已映射面板在合并后的模式变动时请求一帧完成双缓冲提交。只有非 Layer-Shell 回退路径调用 `present()`；`QuickDeck`、`AiDrawer` 与 `Notifications` 抽屉外层 `GtkRevealer` 统一采用 `Crossfade` 过渡以避免动画期 Wayland dmabuf 重分配抖动。
+     - 可复用的 `GtkRevealer` 浮层在重映射时用一个不参与布局和输入的透明绘制节点保留非空快照。避免快速关闭吞掉首帧后，GSK 比对旧场景跳过新缓冲区，导致合成器未映射图层。该节点只随映射请求重画，没有定时器。
      - `niridesk-osd`：`Layer::Overlay` + `KeyboardMode::None` + **`0×0` 空 `cairo::Region` 输入区域**（配合启动期 `MicroOsdSurface` 样本预热及 `20×20` 取色对比环），鼠标点击 100% 穿透、键盘焦点永不丢失。
      - `niridesk-osd|toast|notifications|omniray|polkit|ai|deck|island`：在 Niri `layer-rules.kdl`（静态结构与隐私规则）中统一声明 `block-out-from "screencast"`，动态圆角/阴影/模糊令牌由 `theme.kdl` 独占管理，录屏与屏幕共享时自动隐蔽敏感浮层。
      - **Omni-Ray 2.0、剪贴板 2.0 与智能通知中心 2.0**：`Omni-Ray` 后台每 20 秒增量检测 XDG `.desktop` 目录变更并经 `BoundedIconCache` (256 上限) 管理图标；支持前缀路由（`:` 350+ 双语表情/颜文字 `omniray_emoji/`、`;` 故障隔离片段 `omniray_snippets.rs`、`.` 有界异步 `$HOME` 文件快跳 `power_modes/`、`!` UID 过滤 `/proc` 进程管理、Unix 时间戳/时区求值、离线开发/运维工具集 v6（含 `ppi`/`dpi`、`mask`/`netmask`、`freq`/`period` 与 `base`/`radix`）、模糊窗口切换 `Ctrl+W` 关闭）、剪贴板 2.0（`Ctrl+P` 固定、`All/Pinned/Text/Links/Images` 分类过滤、异步内联 `tesseract` 图片 OCR 与安全本地粘贴转换 `clipboard_ops/`），以及 **`>` 命令面板（**27 项即时 OS 动作**含 Niri 26.04 投屏/总览、5 项桌面模式直切与欢迎向导 + **109 项 Studio 设置项**）**；无抢焦点投屏快捷浮层 `niridesk-cast-menu` 严格采用 `Layer::Overlay` + `KeyboardMode::None` 与 `last_focused_window_id`；`NotificationDrawer`（`surfaces/notifications/{mod,grouping,otp_extract,dnd_schedule,tests}.rs`）支持应用折叠堆叠、双语 2FA/OTP 一键复制胶囊（限宽/限行 Toast 与 UTF-8 全角空白安全有界扫描消除 120ms 绘制阻塞）、定时 DND 贪睡与静默时段手动覆盖锁存、一键静音应用与 `Ctrl+F` 检索。
@@ -41,17 +42,18 @@
 
 ---
 
-## 2. 16-Crate 原生工作区拓扑
+## 2. 17-Crate 原生工作区拓扑
 
 | 类别 | Crate | 职责 |
 | :--- | :--- | :--- |
-| 核心库 (7) | `niridesk-fs` | 用户身份、可信路径、有限读取、私有原子写入和 Unix 套接字发布。依赖 libc 和 rustix，供工具与桌面进程共用 |
-| 核心库 (7) | `niridesk-protocol` | Shell、Stage 与壁纸消息，依赖 Serde。无文件访问、传输、GTK 或异步运行时 |
-| 核心库 (7) | `niridesk-ipc` | Shell 双编码帧、Tokio 客户端与服务器、壁纸服务 NDJSON 传输。保持协议类型重导出 |
-| 核心库 (7) | `niridesk-backdrop` | 零 GTK 共享 Cairo / Pango / GdkPixbuf 磨砂背景、3-pass 模糊、三角抖动、光晕与电池徽章渲染库（供 `niridesk-lock` / `niridesk-greeter` 复用，防止工作区 feature 统一污染 `niridesk-stage`） |
-| 核心库 (7) | `niridesk-design` | **19 预设** × 深浅（**`114` 态 × 2 矩阵** + 极端毛玻璃校验）、`css_flatten` GTK 4.12 静态展平 CSS、3 级 WCAG AAA + `apca` 护盾、`color_field/` 壁纸动态色场、`stage_uniforms/`、`.ndtheme`、`day_night_schedule/` 与 `writers/`（31 文件双极性同步器） |
-| 核心库 (7) | `niridesk-sys` | Niri 26.04 IPC（含 3 件套投屏事件与 EDID 三态防串屏选择器）、`workspaces_config.rs`、安全与提权原语（`fs_safe` 重导出与 `polkit.rs`）、拆分 `system_ops/config_manager/` 及全系统后端模块 |
-| 核心库 (7) | `niridesk-wayland` | 纯 Rust Wayland 协议层（剪贴板、虚拟键鼠、空闲抑制、Gamma 色温、背景模糊、`zwlr_screencopy_manager_v1`、`zwp_linux_dmabuf_v1`、`wp_presentation` 与无唤醒 `dmabuf_device.rs`） |
+| 核心库 | `niridesk-fs` | 用户身份、可信路径、有限读取、私有原子写入和 Unix 套接字发布。依赖 libc 和 rustix，供工具与桌面进程共用 |
+| 核心库与系统助手 | `niridesk-process` | 统一验证 Linux 进程身份。构建 `niridesk-scheduler`，仅在需要管理员权限时由 Polkit 启动 |
+| 核心库 | `niridesk-protocol` | Shell、Stage 与壁纸消息，依赖 Serde。无文件访问、传输、GTK 或异步运行时 |
+| 核心库 | `niridesk-ipc` | Shell 双编码帧、Tokio 客户端与服务器、壁纸服务 NDJSON 传输。保持协议类型重导出 |
+| 核心库 | `niridesk-backdrop` | 零 GTK 共享 Cairo / Pango / GdkPixbuf 磨砂背景、3-pass 模糊、三角抖动、光晕与电池徽章渲染库（供 `niridesk-lock` / `niridesk-greeter` 复用，防止工作区 feature 统一污染 `niridesk-stage`） |
+| 核心库 | `niridesk-design` | **19 预设** × 深浅（**`114` 态 × 2 矩阵** + 极端毛玻璃校验）、`css_flatten` GTK 4.12 静态展平 CSS、3 级 WCAG AAA + `apca` 护盾、`color_field/` 壁纸动态色场、`stage_uniforms/`、`.ndtheme`、`day_night_schedule/` 与 `writers/`（31 文件双极性同步器） |
+| 核心库 | `niridesk-sys` | Niri 26.04 IPC（含 3 件套投屏事件与 EDID 三态防串屏选择器）、`workspaces_config.rs`、安全与提权原语（`fs_safe` 重导出与 `polkit.rs`）、拆分 `system_ops/config_manager/` 及全系统后端模块 |
+| 核心库 | `niridesk-wayland` | 纯 Rust Wayland 协议层（剪贴板、虚拟键鼠、空闲抑制、Gamma 色温、背景模糊、`zwlr_screencopy_manager_v1`、`zwp_linux_dmabuf_v1`、`wp_presentation` 与无唤醒 `dmabuf_device.rs`） |
 | 原生组件 (9) | `niridesk-shell` | 常驻空间桌面守护进程（默认 `VulkanFirst` 渲染器 + `StageUiResidencePolicy`、零 `libadwaita` 依赖、惰性 `LRU(2)` CSS、`350ms` 空闲浮层 `unrealize` + 零 `unsafe` `GdkGLContext` DMA-BUF 三步回收；7 子模块 `backend/` + 模块化 `daemon/` 含 `stage_rail_bridge/` + 模块化 `surfaces/{rail[9 含 islands.rs & 独立 DBusMenu 浮层],quick_deck,dynamic_island,mpris_shared.rs,omniray,ai_drawer}/` 等） |
 | 原生组件 (9) | `niridesk-studio` | All-in-One 11 页（`Home` 系统总览 + 10 大全模块化控制域分段子标签工作区，含 Domain 1 `stage_policy.rs`）GTK4/Libadwaita 全系统控制中枢（`org.niridesk.Studio`） |
 | 原生组件 (9) | `niridesk-ctl` | `<0.5ms` Unix Socket CLI 控制器（含 `windows`/`commands`/`theme-toggle`/`night-light-toggle`/`mode`、`rail-style` 与 `studio <tab> --card <id>`）、原生 `bash`/`fish`/`zsh` 补全 (`completions/`) 与模块化压测目录 **`src/monkey/`**（含 Stage 1B、Stage 5A 与 Wave 2–5 探针） |
@@ -146,3 +148,10 @@ Stage 直接使用协议与文件库。Wayland 的剪贴板和空闲工作线程
 3. 每个动作先登记逆操作。只有收到明确的应用回执并连续两次读到预期状态才显示确认框。保存须在看护的 10 秒期限内明确同意。超时、关闭、退出或通道中断均尝试逆序还原。设备被替换后跳过该接口并报告未完成的恢复。
 4. 确认后重新验证文件与当前布局，先写私有撤销记录，再原子发布配置。若文件内容发生变化，须先消费事件流中的历史状态，再等新加载成功，最后复查真实输出和文件。加载事件不带来源路径，无法单独作为成功凭据。[Niri 事件定义](https://github.com/niri-wm/niri/blob/v26.04/niri-ipc/src/lib.rs#L1619-L1626)。
 5. 文件改写保留手动字段、其他屏幕与注释。首个匹配规则会覆盖整段兜底配置，因此首次接管会复制入口或其直接引用的 `monitor.kdl` 中对应的输出声明，再修改目标字段。手工兜底文件始终只读，修改它会使旧预览和撤销失效。保存失败时仅在版本一致的条件下还原文件以及上一份撤销记录。撤销也要走同一预览，第一次创建的文件撤销后恢复为不存在。主动拔线、合成器退出或看护本身被终止时无法承诺恢复，重新检测后以实际状态为准。
+
+## 9. 进程控制与授权
+
+- 列表在后台采样。可操作行携带线程组首进程的编号、用户、启动时刻、可执行文件设备号与索引节点号，支持 pidfs 的内核还要核对进程句柄的索引节点号。序列化不会保留操作凭据。用户切换、凭据不全、受保护进程、不可读目标仅供查看。
+- 先打开 pidfd，再复查身份。暂停、恢复、结束与强制结束只通过已核对的句柄发送信号。命令面板对同一进程的同一动作限时二次确认。整组操作还要求成员确属同一棵树或专属应用作用域，并在首个动作前预检全组。
+- 调度系统调用仍使用数字线程号。每次写入前复查所属进程、线程起始时刻与全部用户凭据，写后读回，掩码被裁剪或中途失败时尝试恢复。多线程变更无法原子提交，仍可能遇到并发退出、线程重建或恢复权限不足。内核接口见 [sched_setaffinity](https://man7.org/linux/man-pages/man2/sched_setaffinity.2.html) 与 [setpriority](https://man7.org/linux/man-pages/man2/setpriority.2.html)。
+- 提高优先级须在非特权预检后经 `niridesk_sys::polkit` 申请授权。只允许固定系统路径下由 root 持有、上级目录可信且无提权位的 `niridesk-scheduler`。助手以 [pkexec 提供的调用人](https://polkit.pages.freedesktop.org/polkit/pkexec.1.html) 重新验证目标及参数，按包含系统休眠时间的时钟拒绝过期请求。没有用户可写的助手路径、隐式放行策略或常驻特权进程。

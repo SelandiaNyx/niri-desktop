@@ -15,52 +15,30 @@ is_release_binary_stale() {
     [[ -e "${bin_path}" ]] || return 1
     local probe_paths=("${root}/Cargo.toml")
     [[ -f "${root}/Cargo.lock" ]] && probe_paths+=("${root}/Cargo.lock")
-    local c
-    case "${bin_name}" in
-        niridesk-ctl)
-            for c in niridesk-ctl niridesk-design niridesk-ipc; do
-                [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
-            done
-            ;;
-        niridesk-studio)
-            for c in niridesk-studio niridesk-design niridesk-ipc niridesk-sys niridesk-wallpaperd niridesk-wayland niridesk-rgb; do
-                [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
-            done
-            ;;
-        niridesk-lock|niridesk-shell)
-            for c in "${bin_name}" niridesk-design niridesk-ipc niridesk-sys niridesk-wayland niridesk-wallpaperd; do
-                [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
-            done
-            ;;
-        niridesk-wallpaperd)
-            for c in niridesk-wallpaperd niridesk-design niridesk-wayland; do
-                [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
-            done
-            ;;
-        niridesk-stage)
-            for c in niridesk-stage niridesk-design niridesk-ipc niridesk-wayland; do
-                [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
-            done
-            ;;
-        niridesk-greeter)
-            for c in niridesk-greeter niridesk-lock niridesk-design niridesk-ipc niridesk-sys niridesk-wayland niridesk-wallpaperd; do
-                [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
-            done
-            ;;
-        niridesk-capture)
-            for c in niridesk-capture niridesk-design niridesk-wayland; do
-                [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
-            done
-            ;;
-        niridesk-rgb)
-            for c in niridesk-rgb niridesk-design; do
-                [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
-            done
-            ;;
-        *)
-            [[ -d "${root}/crates" ]] && probe_paths+=("${root}/crates")
-            ;;
-    esac
+    # Follow the workspace's actual runtime/build edges. A hand-maintained list
+    # missed shared protocol, filesystem and process code after crate splits.
+    # No network, lock-file update, production build or dev-only dependencies.
+    local package="${bin_name}" tree="" dep suffix
+    [[ "${package}" != niridesk-scheduler ]] || package=niridesk-process
+    if [[ "${package}" =~ ^niridesk-[a-z0-9-]+$ ]] && command -v cargo >/dev/null 2>&1; then
+        tree="$(timeout --kill-after=2s 6s cargo tree --manifest-path "${root}/Cargo.toml" \
+            --locked --offline --color never --edges normal,build -p "${package}" \
+            --prefix none --format '{p}' 2>/dev/null | head -c 2097152)" || tree=""
+    fi
+    if [[ -n "${tree}" && ${#tree} -lt 2097152 ]]; then
+        local -A checked=()
+        while read -r dep suffix; do
+            [[ "${dep}" =~ ^niridesk-[a-z0-9-]+$ && "${suffix}" == v[0-9]* ]] || continue
+            if [[ -z "${checked[${dep}]:-}" && -d "${root}/crates/${dep}" ]]; then
+                checked["${dep}"]=1
+                probe_paths+=("${root}/crates/${dep}")
+            fi
+        done <<< "${tree}"
+    fi
+    # A system without Cargo can still report a possible stale checkout.
+    if (( ${#probe_paths[@]} <= 2 )) && [[ -d "${root}/crates" ]]; then
+        probe_paths+=("${root}/crates")
+    fi
     local newer_src=""
     newer_src="$(find "${probe_paths[@]}" -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'Cargo.lock' \) -newer "${bin_path}" -print -quit 2>/dev/null || true)"
     [[ -n "${newer_src}" ]]

@@ -1,7 +1,7 @@
 //! Live CPU-affinity preset wiring and lazy background topology probing for the process popover.
 //!
 //! - **Owns**: Click handlers that pin a target PID to a preset CPU set via
-//!   `apply_cpu_affinity_to_pid`, plus deferred off-main-thread `detect_cpu_topology` fallback
+//!   `ProcessTarget::set_affinity`, plus deferred off-main-thread `detect_cpu_topology` fallback
 //!   when the initial topology snapshot was empty.
 //! - **Does NOT own**: Priority (`nice`) changes, SIGSTOP/SIGCONT/SIGKILL dispatch, or preset
 //!   layout creation (`popover_inspect`).
@@ -13,7 +13,8 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_sys::{CpuTopologyInfo, apply_cpu_affinity_to_pid, detect_cpu_topology};
+use niridesk_sys::{CpuTopologyInfo, detect_cpu_topology};
+use crate::domains::process_actions::process_job;
 
 use super::super::popover_inspect::{AffinityPresetButtons, build_process_affinity_presets};
 use super::feedback::{ActionEnv, format_affinity_err_msg, format_affinity_ok_msg};
@@ -43,19 +44,13 @@ pub(super) fn wire_affinity_actions(
                 let cpus_bg = cpus.clone();
                 let lbl_fin = lbl_c.clone();
                 let env_fin = env_i.clone();
-                let target_pid = env_i.target_pid;
+                let target = env_i.target;
+                let target_pid = target.pid();
                 let loc = env_i.loc;
 
                 env_i.coord.spawn_scoped(
                     &env_i.rt,
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            apply_cpu_affinity_to_pid(target_pid, &cpus_bg)
-                                .map_err(|e| e.to_string())
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?
-                    },
+                    process_job(loc, move || target.set_affinity(&cpus_bg).map(|change| change.updated)),
                     move |res| {
                         env_fin.op_busy.set(false);
                         (env_fin.set_controls_sensitive)(true);

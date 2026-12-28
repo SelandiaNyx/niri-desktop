@@ -150,7 +150,7 @@ fn drawers_css_compile_time_concat_chunks_and_brace_grammar_matrix() {
     const {
         assert!(PARTS.len() == 4);
         assert!(DRAWERS_AND_STOCK_CSS.len() == TOTAL_LEN);
-        assert!(DRAWERS_AND_STOCK_CSS.len() == 14_021);
+        assert!(DRAWERS_AND_STOCK_CSS.len() == 14_309);
         assert!(PRESETS.len() == 19);
         assert!(FORBIDDEN_GTK416_CSS_TOKENS.len() == 4);
         assert!(BIDI_INVISIBLE_17.len() == 17);
@@ -208,6 +208,7 @@ fn drawers_css_all_presets_modes_eyecare_and_motion_flatten_cleanly() {
         ".nd-headline",
         ".nd-tactile-slider trough",
         ".nd-omniray-entry",
+        "list.nd-omniray-results",
         ".nd-osd-pill",
         ".nd-toast",
         "popover > contents",

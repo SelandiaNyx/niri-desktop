@@ -42,7 +42,7 @@ pub(super) fn wire_clipboard_category_filters(
         let tex_c = Rc::clone(w.tex_cache);
         let icons_c = Rc::clone(w.app_icon_cache);
         let rail_c = Rc::clone(w.current_rail_style);
-        let armed_c = Rc::clone(w.sigkill_armed_pid);
+        let armed_c = Rc::clone(w.pending_signal);
         let ocr_busy_c = Rc::clone(w.ocr_busy_clip_id);
         let img_bytes_c = Rc::clone(w.selected_image_bytes);
         let debounce_timer_c = Rc::clone(w.preview_debounce_timer);
@@ -103,7 +103,7 @@ pub(super) fn wire_clipboard_category_filters(
             }
             let mut ctx = ctx_c.clone();
             ctx.current_rail_style = rail_c.get();
-            ctx.sigkill_armed_pid = armed_c.get();
+            ctx.pending_signal = armed_c.get();
             ctx.ocr_busy_clip_id = ocr_busy_c.get();
             render_preview_pane(
                 &prev_c,
@@ -139,7 +139,7 @@ pub(super) fn wire_row_selection_preview(
     let icon_cache_ref = Rc::clone(w.app_icon_cache);
     let timer_slot = Rc::clone(w.preview_debounce_timer);
     let rail_ref = Rc::clone(w.current_rail_style);
-    let armed_ref = Rc::clone(w.sigkill_armed_pid);
+    let armed_ref = Rc::clone(w.pending_signal);
     let ocr_busy_ref = Rc::clone(w.ocr_busy_clip_id);
     let img_bytes_ref = Rc::clone(w.selected_image_bytes);
     let ctx_base = preview_ctx_base.clone();
@@ -152,6 +152,12 @@ pub(super) fn wire_row_selection_preview(
         let (debounce, selected_img_id) = {
             let borrowed = items_ref.borrow();
             let selected = idx.and_then(|i| borrowed.get(i));
+            if let Some(prompt) = armed_ref.get()
+                && let Some(item) = selected
+                && !matches!(item, OmniItem::Process(p) if p.target == Some(prompt.target))
+            {
+                armed_ref.set(None);
+            }
             let img_id = match selected {
                 Some(OmniItem::Clipboard(c)) if c.mime_type.starts_with("image/") => Some(c.id),
                 _ => None,
@@ -177,7 +183,7 @@ pub(super) fn wire_row_selection_preview(
             let eff_mode = effective_omni_mode(mode_ref.get(), trimmed_q);
             let mut ctx = ctx_base.clone();
             ctx.current_rail_style = rail_ref.get();
-            ctx.sigkill_armed_pid = armed_ref.get();
+            ctx.pending_signal = armed_ref.get();
             ctx.ocr_busy_clip_id = ocr_busy_ref.get();
             render_preview_pane(
                 &prev_ref,
@@ -226,7 +232,7 @@ pub(super) fn wire_row_selection_preview(
             let eff_mode = effective_omni_mode(mode_c.get(), trimmed_q);
             let mut ctx = ctx_c.clone();
             ctx.current_rail_style = rail_c.get();
-            ctx.sigkill_armed_pid = armed_c.get();
+            ctx.pending_signal = armed_c.get();
             ctx.ocr_busy_clip_id = ocr_busy_c.get();
             let cached_bytes = match selected {
                 Some(OmniItem::Clipboard(c)) => img_bytes_c

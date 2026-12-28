@@ -83,7 +83,7 @@ impl DynamicIslandSurface {
         );
 
         revealer.set_child(Some(&card));
-        window.set_child(Some(&revealer));
+        crate::surfaces::frame_clock::set_reusable_layer_child(&window, &revealer);
         install_reliable_focus_grab(&window, &transport.play_btn, &state.pending_focus);
 
         let surface = Self {

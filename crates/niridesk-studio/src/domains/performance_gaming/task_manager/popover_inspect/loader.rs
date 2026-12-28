@@ -153,9 +153,14 @@ pub(in crate::domains::performance_gaming::task_manager) fn build_reload_detail_
         sock_list_box: w.sock_list_box.clone(),
     });
     let target_pid = w.target_pid;
+    let target = w.target;
+    let generation = Rc::new(std::cell::Cell::new(0_u64));
     let loc = w.loc;
 
     Rc::new(move || {
+        let serial = generation.get().wrapping_add(1);
+        generation.set(serial);
+        let latest = Rc::clone(&generation);
         set_badge_state(
             &detail_seed.detail_badge,
             BadgeKind::Neutral,
@@ -172,20 +177,20 @@ pub(in crate::domains::performance_gaming::task_manager) fn build_reload_detail_
 
         coord_c.spawn_scoped(
             &rt_c,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    let detail = inspect_process_detail(target_pid).map_err(|e| e.to_string());
-                    let resources = inspect_process_resources(target_pid);
-                    (detail, resources)
-                })
-                .await
-                .map_err(|e| e.to_string())
-            },
+            crate::domains::process_actions::process_job(loc, move || {
+                if let Some(t) = target { t.verify()?; }
+                let detail = inspect_process_detail(target_pid).map_err(|_| {
+                    tr(loc, "无法读取进程详情。", "Cannot read process details.").to_owned()
+                });
+                let resources = inspect_process_resources(target_pid);
+                if let Some(t) = target { t.verify()?; }
+                Ok((detail, resources))
+            }),
             move |joined: Result<
                 (Result<ProcessDetailInfo, String>, ProcessResourceInspection),
                 String,
             >| {
-                if root_chk.upgrade().is_none() {
+                if latest.get() != serial || root_chk.upgrade().is_none() {
                     return;
                 }
                 let (res, resources) = match joined {

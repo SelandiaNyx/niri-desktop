@@ -1,6 +1,6 @@
 //! Process scheduling priority (`nice`) action wiring for the per-process popover.
 //!
-//! - **Owns**: Priority preset button handlers backed by `set_process_nice`, negative-nice
+//! - **Owns**: Priority preset button handlers backed by `set_target_priority`, negative-nice
 //!   Polkit confirmation guarding, and fallback list refresh when the popover has closed before
 //!   authorization completes.
 //! - **Does NOT own**: CPU affinity presets, process pause/resume/kill signals, or button creation.
@@ -13,7 +13,8 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_sys::{SystemOpsError, set_process_nice};
+use niridesk_sys::{PriorityError, set_target_priority};
+use crate::domains::process_actions::priority_issue;
 
 use super::super::ProcRefreshWeakSlot;
 use super::feedback::{
@@ -21,11 +22,6 @@ use super::feedback::{
     format_renice_ok_msg,
 };
 use crate::domains::confirm_destructive;
-
-enum ReniceErr {
-    Cancelled,
-    Failed(String),
-}
 
 /// Raising scheduling priority (negative `nice`) requires administrator Polkit authorization.
 pub(super) const fn requires_renice_confirmation(target_nice: i32) -> bool {
@@ -39,7 +35,8 @@ pub(super) fn wire_priority_actions(
     refresh_slot: &ProcRefreshWeakSlot,
     disp_name: &str,
 ) {
-    let target_pid = env.target_pid;
+    let target = env.target;
+    let target_pid = target.pid();
     let loc = env.loc;
 
     for (preset_nice, btn) in prio_btns.borrow().iter() {
@@ -67,14 +64,7 @@ pub(super) fn wire_priority_actions(
             let slot_fin = ref_slot_c.clone();
             env_c.coord.spawn_scoped(
                 &env_c.rt,
-                async move {
-                    set_process_nice(target_pid, target_nice)
-                        .await
-                        .map_err(|e| match e {
-                            SystemOpsError::PermissionDenied(_) => ReniceErr::Cancelled,
-                            other => ReniceErr::Failed(other.to_string()),
-                        })
-                },
+                set_target_priority(target, target_nice),
                 move |res| {
                     env_fin.op_busy.set(false);
                     (env_fin.set_controls_sensitive)(true);
@@ -89,12 +79,12 @@ pub(super) fn wire_priority_actions(
                                 f();
                             }
                         }
-                        Err(ReniceErr::Cancelled) => {
+                        Err(PriorityError::Cancelled) => {
                             let msg = format_renice_cancelled_msg(loc);
                             env_fin.publish_feedback(&msg, false);
                         }
-                        Err(ReniceErr::Failed(err)) => {
-                            let msg = format_renice_err_msg(loc, &err);
+                        Err(err) => {
+                            let msg = format_renice_err_msg(loc, priority_issue(loc, &err));
                             env_fin.publish_feedback(&msg, false);
                         }
                     }

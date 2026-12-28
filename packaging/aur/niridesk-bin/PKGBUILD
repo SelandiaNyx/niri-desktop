@@ -63,6 +63,8 @@ source=("${url}/releases/download/v${pkgver}/niridesk-${pkgver}-x86_64.tar.zst")
 sha256sums=('SKIP')
 
 package() {
+  # Refuse to install into the build machine if called outside makepkg.
+  [[ "${srcdir:?}" == /* && "${pkgdir:?}" == /* && "${pkgdir}" != / ]] || return 1
   local root="${srcdir}/niridesk-${pkgver}-x86_64"
   if [[ ! -d "${root}" ]]; then
     root="${srcdir}/niridesk-${pkgver//_/-}-x86_64"
@@ -78,7 +80,8 @@ package() {
     niridesk-stage \
     niridesk-greeter \
     niridesk-capture \
-    niridesk-rgb; do
+    niridesk-rgb \
+    niridesk-scheduler; do
     install -Dm0755 -- "${root}/bin/${bin}" "${pkgdir}/usr/bin/${bin}"
   done
 

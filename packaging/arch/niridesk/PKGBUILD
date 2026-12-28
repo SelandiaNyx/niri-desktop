@@ -68,13 +68,13 @@ source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz
 sha256sums=('SKIP')
 
 prepare() {
-  cd -- "${srcdir}/niri-desktop-${pkgver}"
+  cd -- "${srcdir:?}/niri-desktop-${pkgver}" || return 1
   export RUSTUP_TOOLCHAIN=stable
   cargo fetch --locked --target "${CARCH}-unknown-linux-gnu"
 }
 
 build() {
-  cd -- "${srcdir}/niri-desktop-${pkgver}"
+  cd -- "${srcdir:?}/niri-desktop-${pkgver}" || return 1
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-cpu=x86-64"
@@ -82,7 +82,9 @@ build() {
 }
 
 package() {
-  cd -- "${srcdir}/niri-desktop-${pkgver}"
+  # Refuse to install into the build machine if called outside makepkg.
+  [[ "${srcdir:?}" == /* && "${pkgdir:?}" == /* && "${pkgdir}" != / ]] || return 1
+  cd -- "${srcdir:?}/niri-desktop-${pkgver}" || return 1
 
   local bin
   for bin in \
@@ -94,7 +96,8 @@ package() {
     niridesk-stage \
     niridesk-greeter \
     niridesk-capture \
-    niridesk-rgb; do
+    niridesk-rgb \
+    niridesk-scheduler; do
     install -Dm0755 -- "target/release/${bin}" "${pkgdir}/usr/bin/${bin}"
   done
 

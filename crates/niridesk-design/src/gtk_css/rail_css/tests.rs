@@ -1,4 +1,4 @@
-//! Unit tests verifying `rail_css` byte-for-byte parity with the pre-split template,
+//! Unit tests verifying `rail_css` the reviewed template baseline,
 //! cohesive chunk assembly, per-fragment cleanliness (zero Bidi/control/Unicode-whitespace
 //! artifacts), edge/state selectors, and warning-free GTK 4.12 static flattening across all
 //! 19 presets × dark/light × eye-care × high-contrast modes.
@@ -11,8 +11,8 @@ use crate::gtk_css::generate_shell_gtk4_css;
 use crate::presets::all_presets;
 use crate::tokens::{ColorMode, EyeCareMode};
 
-const EXPECTED_TEMPLATE_LEN: usize = 11_651;
-const EXPECTED_TEMPLATE_FNV1A64: u64 = 0xa2a9_5949_c26c_8df4;
+const EXPECTED_TEMPLATE_LEN: usize = 11_677;
+const EXPECTED_TEMPLATE_FNV1A64: u64 = 0x2321_7a4c_43d0_d441;
 
 /// Canonical 17 Unicode Bidi/invisible formatting code points.
 const BIDI_CHARS: [char; 17] = [
@@ -154,7 +154,7 @@ fn assert_template_braces_balanced(fragment: &str, name: &str) {
 }
 
 #[test]
-fn rail_css_matches_presplit_bytes_and_chunk_concat() {
+fn rail_css_matches_reviewed_bytes_and_chunk_concat() {
     let mut manual = String::with_capacity(EXPECTED_TEMPLATE_LEN);
     manual.push_str(base_and_spine::BASE_AND_SPINE_CSS);
     manual.push_str(floating_islands::FLOATING_ISLANDS_CSS);
@@ -166,7 +166,7 @@ fn rail_css_matches_presplit_bytes_and_chunk_concat() {
     assert_eq!(
         fnv1a64(SHELL_BASE_AND_RAIL_CSS.as_bytes()),
         EXPECTED_TEMPLATE_FNV1A64,
-        "SHELL_BASE_AND_RAIL_CSS bytes diverged from pre-split baseline"
+        "SHELL_BASE_AND_RAIL_CSS bytes diverged from reviewed baseline"
     );
     assert_eq!(
         SHELL_BASE_AND_RAIL_CSS.matches("color-mix(").count(),
@@ -345,6 +345,15 @@ fn rail_css_sections_edges_states_and_record_pulse_present() {
                     preset.id,
                     mode
                 );
+            }
+
+            // A light GTK theme must not paint white over a dark workspace button
+            // or below unselected Omni-Ray rows. Both widgets own their background.
+            for selector in ["\n.nd-rail-workspace {", "\nlist.nd-omniray-results {"] {
+                let block = extract_balanced_block(&css, selector)
+                    .expect("cross-theme background reset");
+                assert!(block.contains("background-image: none;"), "{selector}");
+                assert!(block.contains("background-color:"), "{selector}");
             }
 
             let edge = "window.nd-layer-transparent scrolledwindow > overshoot";

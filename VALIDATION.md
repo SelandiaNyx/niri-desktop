@@ -7,7 +7,7 @@ NiriDesk 采用多层确定性验证门禁，所有检查均可在不干扰宿�
 | 验证命令 | 覆盖范围与门禁标准 |
 | :--- | :--- |
 | `./check.sh --config` | 检查 Niri 主配置、预览、登录界面和无私有硬件文件的暂存环境。检查快捷键冲突、配置隔离、图层规则、引导与软件包清单、路径和显卡路由。执行 Bash 语法与 ShellCheck 检查，审计 Rust 源码边界和活跃文档引用。 |
-| `./check.sh --tests` | 用 `tools/check-dependencies.sh` 检查运行时与构建依赖，并用合法、越界和畸形输入验证解析器，运行工作区 Clippy（`-D warnings`）和全部离线测试。工作区测试与自检中 GLib 严重错误会使进程失败。随后根据锁文件重新构建 Release，用反例夹具和 `tools/check-linkage.sh` 检查 9 个二进制，再运行 8 个 `--self-test`。Studio 自检要求图形会话。出现 `[SKIP]` 时需要在嵌套会话补跑，不能计为完整通过。 |
+| `./check.sh --tests` | 用 `tools/check-dependencies.sh` 检查运行时与构建依赖，并用合法、越界和畸形输入验证解析器，运行工作区 Clippy（`-D warnings`）和全部离线测试。工作区测试与自检中 GLib 严重错误会使进程失败。随后根据锁文件重新构建 Release，用反例夹具和 `tools/check-linkage.sh` 检查 10 个二进制，再运行 9 个 `--self-test`。Studio 自检要求图形会话。出现 `[SKIP]` 时需要在嵌套会话补跑，不能计为完整通过。 |
 | `./check.sh` (`all`) | 执行上面两组检查，再核对宿主运行工具、Arch 软件包和录屏门户。若检测到活跃 Niri 会话，额外检查服务与 Shell 通信。仅用于已部署的环境。 |
 
 ### 隔离环境与复验范围
@@ -18,6 +18,12 @@ NiriDesk 采用多层确定性验证门禁，所有检查均可在不干扰宿�
 - 显示预览的单元测试用私有套接字模拟丢回执、热插拔、旧加载事件、失败重载和配置冲突。复验真实行为时，在空白 XDG 配置中复制受版本管理的预览树，将可选的 `conf/display-settings.kdl` 加在预览入口首行，作为嵌套 Niri 的 `config.kdl`。先核对会话总线、合成器套接字、窗口进程与目标目录均属于本次测试，再通过画布变更缩放。验证取消、关闭、暂停主进程至超时、主进程退出和并发手改均未覆盖原文件。最后确认一次保存和一次撤销，并复核文件权限、原始内容或缺失状态、实际缩放及变换。
 
 ---
+
+### 进程身份与调度
+
+`cargo test -p niridesk-process --offline` 用临时子进程验证暂停、恢复、退出、同编号换程序、身份过期、掩码裁剪及提权预检。调度助手自检只覆盖拒绝路径。真实授权需独立的可丢弃系统环境。
+
+交互回归须在私有 PID、挂载和网络命名空间内启动嵌套 Niri，并检查私有总线和显示套接字。仅选择该测试启动的子进程。命令面板中首次回车、切换终止方式、确认过期后首次按键都不得终止目标。再次确认普通结束后，验证子进程收到终止信号且 Shell 无严重错误。
 
 ## 2. 5 阶段确定性 Chaos Monkey 压测套件 (`niridesk-ctl monkey`)
 
@@ -41,10 +47,11 @@ niridesk-ctl --socket "$MONKEY_SOCK" monkey \
    - **Stage 1B (`malformed_ipc.rs`)**：向真实 Socket 注入 **`24` 项畸形 IPC 帧头/负载探测**（截断帧头、错误魔数/版本/编码、超限长度、中途 EOF 与 Bincode/JSON 尾随垃圾字节，探后 `Ping < 16 ms`）以及 **`25` 项 `OpenStudioCard` ID 校验探测**（含 `v0.2.0` 新增 3 张卡片 `display-overview-gestures`、`display-named-workspaces`、`capture-dynamic-cast`；拒绝空串、路径穿越、Shell 元字符、NUL、大写、Unicode 与 `>64` 字符 ID）。
 2. **Stage 2 — 真实 Wayland `zwp_virtual_keyboard_v1` 键盘控制门禁与 OSD/Toast 零抢焦点验证 (`320+ × rounds` 次操作)**：
    - **真实 Wayland 硬件键码门禁（嵌套 Niri 会话激活时）**：
+     - 每次打开面板后在 50 ms 内通过只读 `MonkeyAction::KeyboardFocus` 核对已映射、已激活且无待切换模式的目标命名空间。未取得焦点即失败并清场，禁止对未知目标发键。模拟守护程序即使成功打开面板也不得伪造焦点。
      - 打开 `Launcher` (`Mod+Space`)，注入真实 `KEY_A`、`KEY_L`、`KEY_DOWN`、`KEY_TAB` 与渐进式双 `KEY_ESC`（首次 `Esc` 清空查询保持开启，二次 `Esc` 通过真实键盘关闭 `niridesk-omniray`）；
      - 打开 `Clipboard` (`Mod+V`)，注入真实 `KEY_DOWN`、`KEY_UP`、`KEY_ESC`，断言 `niridesk-omniray` 通过真实键盘关闭；
      - 打开 `Notifications` (`Mod+N`)，注入真实 `KEY_DOWN`、`KEY_D`（断言 `snapshot.dnd_enabled` 勿扰状态翻转）、`KEY_D`（恢复原状态）、`KEY_RIGHT`（月历日期导航）、`KEY_ESC`，断言 `niridesk-notifications` 通过真实键盘关闭；
-     - 打开 `AiDrawer` (`Mod+A`)，注入真实 `KEY_ESC`，断言 `niridesk-ai` 通过帧时钟安全路径通过真实键盘关闭（零 `GDK_FRAME_PREPARING` 警告）。
+     - 打开 `AiDrawer` (`Mod+A`)，注入真实 `KEY_ESC`，断言 `niridesk-ai` 通过帧时钟安全路径通过真实键盘关闭（零 `GDK_FRAME_PREPARING` 警告）。 再等待退场，在一次重新映射的首帧前关闭抽屉，重开相同内容并再次验证焦点与实际 Esc 关闭。
    - 叠加 `zwlr_virtual_pointer_manager_v1` 移动/点击/滚轮注入（严格按 `axis -> axis_source(Wheel) -> frame` 顺序发送，Niri 零 `AxisSource` 警告）、`InspectTree` 几何校验，以及连续 **50 次触发 `niridesk-osd` / `niridesk-toast` 断言键盘焦点零丢失**。
 3. **Stage 3 — D-Bus 通知洪峰与 4 项 SNI 系统托盘注册/断连压测**：
    - 发送 **`120 × rounds` 条真实 `zbus` `org.freedesktop.Notifications.Notify` 调用**（覆盖空字符串、`>10 KB` 中日韩/Emoji/未闭合 Pango 标记、越界紧急度与异常 `Variant` 类型、`CloseNotification` 及 `NotificationsClear` 未读归零校验）。

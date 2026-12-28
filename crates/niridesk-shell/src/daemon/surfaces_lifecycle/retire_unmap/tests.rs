@@ -80,8 +80,8 @@ const _: () = {
     assert!(should_retry_burst_unmap(true, MAX_BURST_UNMAP_RETRIES - 1));
     assert!(!should_retry_burst_unmap(true, MAX_BURST_UNMAP_RETRIES));
     assert!(!should_retry_burst_unmap(false, 0));
-    assert!(keyboard_mode_flush_delay_ms(false) == 0);
-    assert!(keyboard_mode_flush_delay_ms(true) == 16);
+    assert!(keyboard_mode_flush_delay_ms(None) == 0);
+    assert!(keyboard_mode_flush_delay_ms(Some(Duration::ZERO)) == 16);
     assert!(should_apply_retire_opacity(false, true, true, false, false));
     assert!(!should_apply_retire_opacity(true, true, true, false, false));
     assert!(!should_apply_retire_opacity(false, false, true, false, false));
@@ -496,8 +496,14 @@ fn retire_opacity_and_keyboard_flush_delay_cover_full_truth_table() {
         }
     }
 
-    assert_eq!(keyboard_mode_flush_delay_ms(false), 0);
-    assert_eq!(keyboard_mode_flush_delay_ms(true), 16);
+    for elapsed in [1_u64, 8, 14, 15, 16, 17, 50, 239, 240, u64::MAX] {
+        assert_eq!(
+            keyboard_mode_flush_delay_ms(Some(Duration::from_millis(elapsed))),
+            16_u64.saturating_sub(elapsed),
+        );
+    }
+    assert_eq!(keyboard_mode_flush_delay_ms(None), 0);
+    assert_eq!(keyboard_mode_flush_delay_ms(Some(Duration::ZERO)), 16);
 }
 
 #[test]

@@ -10,7 +10,8 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{ProcessGroup, ProcessTreeNode, terminate_user_process_group};
+use niridesk_sys::{ProcessGroup, ProcessTreeNode, UserSignal, signal_process_group};
+use crate::domains::process_actions::process_job;
 
 use super::formatters::{format_group_mem_tooltip, format_group_op_result};
 use super::group_popover::build_group_manage_popover;
@@ -106,7 +107,8 @@ pub(super) fn build_expandable_group_widget(
     header_row.append(&mem_pill);
 
     // Group-level Manage popover button (Pause / Resume / CPU Core Pin / Force Kill Group)
-    let has_controllable = !group.controllable_pids.is_empty();
+    let group_targets = group.control_targets();
+    let has_controllable = !group_targets.is_empty();
     let manage_btn = gtk4::MenuButton::builder()
         .label(tr(locale, "整组", "Group"))
         .valign(gtk4::Align::Center)
@@ -158,9 +160,11 @@ pub(super) fn build_expandable_group_widget(
     end_btn.set_sensitive(can_end_group);
     if ctx.rt.read_only_mode {
         end_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
-    } else if can_end_group {
+    } else if !has_controllable {
+        end_btn.set_tooltip_text(Some(tr(locale, "展开列表后可逐项管理。", "Expand the list to manage individual processes.")));
+    } else {
         set_pointer(&end_btn);
-        let target_pids = group.controllable_pids.clone();
+        let target_pids = group_targets;
         let group_title = group.display_name.clone();
         let rt_c = ctx.rt.clone();
         let st_c = ctx.status_lbl.clone();
@@ -178,11 +182,11 @@ pub(super) fn build_expandable_group_widget(
             let body = tr(
                 locale,
                 "将向该应用组内所有当前用户所属进程发送安全退出信号，未保存的数据可能会丢失。",
-                "This sends a graceful termination signal to every user-owned process in the group; unsaved work may be lost.",
+                "This asks all verified processes in the group to exit. Unsaved work may be lost.",
             );
             let accept = tr(locale, "结束整组", "End Group");
             let btn_confirm = btn.clone();
-            let pids_bg = target_pids.clone();
+            let targets = target_pids.clone();
             let rt_bg = rt_c.clone();
             let st_done = st_c.clone();
             let coord_done = coord_c.clone();
@@ -196,13 +200,7 @@ pub(super) fn build_expandable_group_widget(
                 let slot_fin = slot_done.clone();
                 coord_done.spawn_scoped(
                     &rt_bg,
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            terminate_user_process_group(&pids_bg, false).map_err(|e| e.to_string())
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?
-                    },
+                    process_job(locale, move || signal_process_group(&targets, UserSignal::Terminate)),
                     move |res| match res {
                         Ok(summary) => {
                             let msg = format_group_op_result(

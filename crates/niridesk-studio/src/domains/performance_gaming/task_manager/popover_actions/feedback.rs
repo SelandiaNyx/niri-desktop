@@ -38,7 +38,7 @@ pub(super) struct ActionEnv {
     pub(super) reload_detail: Rc<dyn Fn()>,
     pub(super) op_busy: Rc<Cell<bool>>,
     pub(super) set_controls_sensitive: Rc<dyn Fn(bool)>,
-    pub(super) target_pid: i32,
+    pub(super) target: niridesk_sys::ProcessTarget,
     pub(super) loc: UiLocale,
 }
 

@@ -1,174 +1,243 @@
-//! Safe batch process-group governance (`SIGTERM`/`SIGKILL`, `SIGSTOP`/`SIGCONT`, and CPU core
-//! affinity) for `niridesk_sys::process_tree`.
-//!
-//! - **What this file owns**: [`terminate_user_process_group`],
-//!   [`suspend_or_resume_process_group`], and [`apply_cpu_affinity_to_group`].
-//! - **Does NOT own**: Process grouping (`grouping.rs`) or single-PID primitives
-//!   (`process_ctrl.rs`, `system_ops`).
-//! - **Safety boundaries**: Strictly rejects `pid <= 1`, `pid == self_pid`, empty CPU affinity
-//!   lists, and non-owned PIDs on every target.
+//! Batch process controls. The GUI passes the identities shown at confirmation time,
+//! not a fresh application-name search or a list of numeric PIDs. Reject conflicting
+//! identities up front and report normal exits separately from real failures.
 
+use super::models_and_classify::{GroupOpSummary, ProcessGroup};
+use crate::system_ops::SystemOpsError;
+use niridesk_process::{ProcessTarget, TargetError, UserSignal};
 use std::collections::HashSet;
 
-use crate::process_ctrl::suspend_or_resume_process;
-use crate::system_ops::{SystemOpsError, apply_cpu_affinity_to_pid, terminate_user_process};
+use super::models_and_classify::{
+    CgroupGroupUnit, extract_cgroup_grouping_unit, is_session_barrier_process,
+};
 
-use super::models_and_classify::GroupOpSummary;
+impl ProcessGroup {
+    /// Titles may group by fuzzy aliases or comm. They are not proof that a bulk
+    /// signal would be safe. Keep the whole group read-only when evidence is mixed.
+    pub fn control_targets(&self) -> Vec<ProcessTarget> {
+        let mut targets = Vec::with_capacity(self.members.len());
+        let mut family = Vec::with_capacity(self.members.len());
+        for node in &self.members {
+            let p = &node.process;
+            let Some(target) = p.target else {
+                return Vec::new();
+            };
+            if target.pid() != p.pid
+                || !p.owned_by_current_user
+                || is_session_barrier_process(p)
+                || self.controllable_pids.binary_search(&p.pid).is_err()
+            {
+                return Vec::new();
+            }
+            targets.push(target);
+            family.push((p.pid, p.ppid, p.cgroup_path.as_str()));
+        }
+        if one_application(&family) {
+            targets
+        } else {
+            Vec::new()
+        }
+    }
+}
 
-/// Deduplicate & validate PID list, refusing protected PIDs (`<= 1` or `self_pid`).
-fn partition_safe_group_pids(pids: &[i32]) -> (Vec<i32>, usize) {
-    let self_pid = std::process::id() as i32;
-    let mut seen = HashSet::with_capacity(pids.len());
-    let mut safe = Vec::with_capacity(pids.len());
-    let mut skipped_protected = 0usize;
+fn one_application(family: &[(i32, i32, &str)]) -> bool {
+    let Some(&(_, _, scope)) = family.first() else {
+        return false;
+    };
+    let ids: HashSet<_> = family.iter().map(|&(pid, _, _)| pid).collect();
+    if ids.len() != family.len() {
+        return false;
+    }
+    // session scopes and services can host unrelated applications. Only a full
+    // (not possibly truncated) app scope is enough to link independent branches.
+    if scope.len() < 512
+        && matches!(
+            extract_cgroup_grouping_unit(scope),
+            Some(CgroupGroupUnit::AppScope { unit, root_pid, .. }) if unit.starts_with("app-") || (unit.starts_with("run-p") && root_pid.is_some())
+        )
+        && family.iter().all(|&(_, _, path)| path == scope)
+    {
+        return true;
+    }
 
+    // Otherwise require exactly one connected parent tree. Counting the roots
+    // alone misses disconnected cycles introduced by races in procfs snapshots.
+    let mut children = std::collections::HashMap::<i32, Vec<i32>>::new();
+    let mut roots = Vec::new();
+    for &(pid, parent, _) in family {
+        if ids.contains(&parent) {
+            children.entry(parent).or_default().push(pid);
+        } else {
+            roots.push(pid);
+        }
+    }
+    if roots.len() != 1 {
+        return false;
+    }
+    let mut reached = 0;
+    while let Some(pid) = roots.pop() {
+        reached += 1;
+        if let Some(kids) = children.remove(&pid) {
+            roots.extend(kids);
+        }
+    }
+    reached == ids.len()
+}
+
+fn batch(
+    targets: &[ProcessTarget],
+    apply: impl Fn(ProcessTarget) -> Result<(), TargetError>,
+) -> Result<GroupOpSummary, TargetError> {
+    if targets.is_empty() {
+        return Err(TargetError::Protected);
+    }
+    let mut seen = std::collections::HashMap::with_capacity(targets.len());
+    let mut live = Vec::with_capacity(targets.len());
+    let mut summary = GroupOpSummary::default();
+    for &target in targets {
+        if let Some(previous) = seen.insert(target.pid(), target) {
+            if previous != target {
+                return Err(TargetError::Changed);
+            }
+            continue;
+        }
+        summary.requested += 1;
+        // If any identity now points elsewhere, stop before touching *any* member.
+        // Normal exits between displaying and confirming a group are harmless.
+        match target.verify() {
+            Ok(()) => live.push(target),
+            Err(TargetError::Gone) => summary.already_exited += 1,
+            Err(error) => return Err(error),
+        }
+    }
+    for target in live {
+        match apply(target) {
+            Ok(()) => summary.succeeded += 1,
+            Err(TargetError::Gone) => summary.already_exited += 1,
+            Err(TargetError::Protected | TargetError::Denied) => summary.skipped_protected += 1,
+            Err(error) => {
+                summary.failed += 1;
+                summary.first_error.get_or_insert_with(|| error.to_string());
+            }
+        }
+    }
+    Ok(summary)
+}
+
+pub fn signal_process_group(
+    targets: &[ProcessTarget],
+    action: UserSignal,
+) -> Result<GroupOpSummary, TargetError> {
+    batch(targets, |target| target.signal(action))
+}
+
+pub fn set_group_affinity(
+    targets: &[ProcessTarget],
+    cpu_ids: &[u32],
+) -> Result<GroupOpSummary, TargetError> {
+    if cpu_ids.is_empty() {
+        return Err(TargetError::Invalid);
+    }
+    batch(targets, |target| target.set_affinity(cpu_ids).map(drop))
+}
+
+// Legacy callers may still supply a fresh set of PIDs. Resolve all identities before
+// doing anything. The application never takes this path for a delayed operation.
+fn immediate(
+    pids: &[i32],
+    act: impl FnOnce(&[ProcessTarget]) -> Result<GroupOpSummary, TargetError>,
+) -> Result<GroupOpSummary, SystemOpsError> {
+    let mut targets = Vec::with_capacity(pids.len());
+    let mut seen = HashSet::new();
+    let mut skipped = 0;
+    let mut exited = 0;
     for &pid in pids {
         if !seen.insert(pid) {
             continue;
         }
-        if pid <= 1 || pid == self_pid {
-            skipped_protected += 1;
-            continue;
+        match ProcessTarget::observe(pid) {
+            Ok(t) => targets.push(t),
+            Err(TargetError::Protected | TargetError::Denied) => skipped += 1,
+            Err(TargetError::Gone) => exited += 1,
+            Err(err) => return Err(err.into()),
         }
-        safe.push(pid);
     }
-    (safe, skipped_protected)
+    let mut summary = if targets.is_empty() && exited > 0 {
+        GroupOpSummary::default()
+    } else {
+        act(&targets)?
+    };
+    summary.skipped_protected += skipped;
+    summary.requested += exited;
+    summary.already_exited += exited;
+    Ok(summary)
 }
 
-/// Safely terminate every user-owned process in a group (`SIGTERM` or `SIGKILL`), strictly
-/// enforcing `pid > 1`, `pid != self`, and active-UID ownership on each PID.
-///
-/// Tolerates processes that already exited (`no longer exists`) after their parent terminated.
 pub fn terminate_user_process_group(
     pids: &[i32],
     force_sigkill: bool,
 ) -> Result<GroupOpSummary, SystemOpsError> {
-    let (safe_pids, skipped_protected) = partition_safe_group_pids(pids);
-    if safe_pids.is_empty() {
-        return Err(SystemOpsError::PermissionDenied(
-            "no user-controllable PIDs in target process group".into(),
-        ));
-    }
-    let mut summary = GroupOpSummary {
-        requested: safe_pids.len(),
-        skipped_protected,
-        ..GroupOpSummary::default()
+    let action = if force_sigkill {
+        UserSignal::Kill
+    } else {
+        UserSignal::Terminate
     };
-    for pid in safe_pids {
-        match terminate_user_process(pid, force_sigkill) {
-            Ok(()) => summary.succeeded += 1,
-            Err(SystemOpsError::Validation(msg)) if msg.contains("no longer exists") => {
-                summary.already_exited += 1;
-            }
-            Err(SystemOpsError::PermissionDenied(_)) => {
-                summary.skipped_protected += 1;
-            }
-            Err(err) => {
-                summary.failed += 1;
-                if summary.first_error.is_none() {
-                    summary.first_error = Some(err.to_string());
-                }
-            }
-        }
-    }
-    if summary.succeeded == 0 && summary.already_exited == 0 {
-        return Err(SystemOpsError::PermissionDenied(
-            summary
-                .first_error
-                .unwrap_or_else(|| "unable to terminate any process in group".into()),
-        ));
-    }
-    Ok(summary)
+    immediate(pids, |targets| signal_process_group(targets, action))
 }
 
-/// Safely suspend (`SIGSTOP`) or resume (`SIGCONT`) every user-owned process in a group.
 pub fn suspend_or_resume_process_group(
     pids: &[i32],
     suspend: bool,
 ) -> Result<GroupOpSummary, SystemOpsError> {
-    let (safe_pids, skipped_protected) = partition_safe_group_pids(pids);
-    if safe_pids.is_empty() {
-        return Err(SystemOpsError::PermissionDenied(
-            "no user-controllable PIDs in target process group".into(),
-        ));
-    }
-    let mut summary = GroupOpSummary {
-        requested: safe_pids.len(),
-        skipped_protected,
-        ..GroupOpSummary::default()
+    let action = if suspend {
+        UserSignal::Suspend
+    } else {
+        UserSignal::Resume
     };
-    for pid in safe_pids {
-        match suspend_or_resume_process(pid, suspend) {
-            Ok(()) => summary.succeeded += 1,
-            Err(SystemOpsError::Validation(msg)) if msg.contains("no longer exists") => {
-                summary.already_exited += 1;
-            }
-            Err(SystemOpsError::PermissionDenied(_)) => {
-                summary.skipped_protected += 1;
-            }
-            Err(err) => {
-                summary.failed += 1;
-                if summary.first_error.is_none() {
-                    summary.first_error = Some(err.to_string());
-                }
-            }
-        }
-    }
-    if summary.succeeded == 0 && summary.already_exited == 0 {
-        return Err(SystemOpsError::PermissionDenied(
-            summary
-                .first_error
-                .unwrap_or_else(|| "unable to signal any process in group".into()),
-        ));
-    }
-    Ok(summary)
+    immediate(pids, |targets| signal_process_group(targets, action))
 }
 
-/// Apply live CPU core affinity (`sched_setaffinity` across all threads) to every user-owned
-/// process in a group.
 pub fn apply_cpu_affinity_to_group(
     pids: &[i32],
     cpu_ids: &[u32],
 ) -> Result<GroupOpSummary, SystemOpsError> {
     if cpu_ids.is_empty() {
-        return Err(SystemOpsError::Validation(
-            "CPU affinity list cannot be empty".into(),
-        ));
+        return Err(TargetError::Invalid.into());
     }
-    let (safe_pids, skipped_protected) = partition_safe_group_pids(pids);
-    if safe_pids.is_empty() {
-        return Err(SystemOpsError::PermissionDenied(
-            "no user-controllable PIDs in target process group".into(),
-        ));
-    }
-    let mut summary = GroupOpSummary {
-        requested: safe_pids.len(),
-        skipped_protected,
-        ..GroupOpSummary::default()
-    };
-    for pid in safe_pids {
-        match apply_cpu_affinity_to_pid(pid, cpu_ids) {
-            Ok(_) => summary.succeeded += 1,
-            Err(SystemOpsError::Validation(msg)) if msg.contains("no longer exists") => {
-                summary.already_exited += 1;
-            }
-            Err(SystemOpsError::PermissionDenied(_)) => {
-                summary.skipped_protected += 1;
-            }
-            Err(err) => {
-                summary.failed += 1;
-                if summary.first_error.is_none() {
-                    summary.first_error = Some(err.to_string());
-                }
-            }
+    immediate(pids, |targets| set_group_affinity(targets, cpu_ids))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_names_services_and_cycles_are_not_bulk_authority() {
+        let session = "/user.slice/session-42.scope";
+        let service = "/user.slice/niri.service";
+        for cg in [
+            "",
+            "/",
+            "/generic.scope",
+            session,
+            service,
+            "/lxc.payload.waydroid",
+        ] {
+            assert!(!one_application(&[(4, 2, cg), (5, 2, cg)]));
+            assert!(one_application(&[(5, 4, cg), (4, 2, cg)]));
         }
+        assert!(!one_application(&[(4, 5, ""), (5, 4, ""), (6, 1, "")]));
+        assert!(!one_application(&[(4, 2, ""), (4, 2, "")]));
+        assert!(!one_application(&[]));
     }
-    if summary.succeeded == 0 && summary.already_exited == 0 {
-        return Err(SystemOpsError::PermissionDenied(
-            summary
-                .first_error
-                .unwrap_or_else(|| "unable to apply CPU affinity to any process in group".into()),
-        ));
+
+    #[test]
+    fn dedicated_app_scope_can_link_separate_branches() {
+        let scope = "/user.slice/app.slice/app-editor-203.scope";
+        assert!(one_application(&[(203, 2, scope), (421, 2, scope)]));
+        assert!(!one_application(&[
+            (203, 2, scope),
+            (421, 2, "/other/app-editor-203.scope")
+        ]));
     }
-    Ok(summary)
 }

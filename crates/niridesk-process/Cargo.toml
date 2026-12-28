@@ -1,0 +1,22 @@
+# Shared process identity checks and one narrow, separately installed priority helper.
+# No shell, GTK, general command runner, or dynamic Polkit policy in the privileged program.
+[package]
+name = "niridesk-process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Verified Linux process identities, pidfd signals and scheduling operations"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "niridesk-scheduler"
+path = "src/main.rs"
+
+[dependencies]
+niridesk-fs = { workspace = true }
+rustix = { workspace = true, features = ["process", "thread", "time"] }
+thiserror = { workspace = true }

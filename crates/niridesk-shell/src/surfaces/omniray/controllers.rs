@@ -36,7 +36,7 @@ pub(super) fn wire_omniray_controllers(
     items: &Rc<RefCell<Vec<OmniItem>>>,
     locale: &Rc<Cell<UiLocale>>,
     current_rail_style: &Rc<Cell<RailStyle>>,
-    sigkill_armed_pid: &Rc<Cell<Option<i32>>>,
+    pending_signal: &Rc<Cell<Option<super::SignalPrompt>>>,
     file_search_gen: &Arc<AtomicU64>,
     pending_focus: &Rc<Cell<bool>>,
     had_active_focus: &Rc<Cell<bool>>,
@@ -186,13 +186,22 @@ pub(super) fn wire_omniray_controllers(
         let mode_ref = Rc::clone(mode);
         let loc_ref = Rc::clone(locale);
         let rail_ref = Rc::clone(current_rail_style);
-        let armed_ref = Rc::clone(sigkill_armed_pid);
+        let armed_ref = Rc::clone(pending_signal);
         let file_gen_ref = Arc::clone(file_search_gen);
         let ctx_key = preview_ctx_base.clone();
         let tx = ui_tx.clone();
         let key_ctrl = gtk4::EventControllerKey::new();
         key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        key_ctrl.connect_key_pressed(move |_, keyval, _keycode, state| {
+        // GTK delivers auto-repeated presses to both the entry and preview buttons.
+        // A held key must not acknowledge its own termination prompt.
+        let held = Rc::new(Cell::new(None::<u32>));
+        let released = Rc::clone(&held);
+        key_ctrl.connect_key_released(move |_, _, code, _| {
+            if released.get() == Some(code) { released.set(None); }
+        });
+        let reset = Rc::clone(&held);
+        window.connect_unmap(move |_| reset.set(None));
+        key_ctrl.connect_key_pressed(move |_, keyval, keycode, state| {
             let (Some(win_ref), Some(listbox_ref), Some(scroller_ref), Some(entry_ref), Some(preview_ref)) = (
                 win_weak.upgrade(),
                 lb_weak.upgrade(),
@@ -202,6 +211,14 @@ pub(super) fn wire_omniray_controllers(
             ) else {
                 return glib::Propagation::Proceed;
             };
+            if matches!(keyval, gdk4::Key::Return | gdk4::Key::KP_Enter | gdk4::Key::space)
+                && listbox_ref.selected_row()
+                    .and_then(|row| usize::try_from(row.index()).ok())
+                    .is_some_and(|idx| matches!(items_ref.borrow().get(idx), Some(OmniItem::Process(_))))
+                && held.replace(Some(keycode)) == Some(keycode)
+            {
+                return glib::Propagation::Stop;
+            }
             let ctrl = state.contains(gdk4::ModifierType::CONTROL_MASK);
             let shift = state.contains(gdk4::ModifierType::SHIFT_MASK);
             let alt = state.contains(gdk4::ModifierType::ALT_MASK);

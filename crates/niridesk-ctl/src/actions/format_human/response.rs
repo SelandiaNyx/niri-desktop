@@ -161,6 +161,13 @@ pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Durat
                 rep.warnings.len()
             ),
         },
+        DaemonResponse::KeyboardFocus { namespace } => {
+            let name = namespace.as_deref().map(|s| localize_surface_name(s, locale));
+            match locale {
+                UiLocale::ZhCn => format!("键盘焦点位于{}", name.unwrap_or("面板外")),
+                UiLocale::EnUs => format!("Keyboard focus on {}", name.unwrap_or("no panel")),
+            }
+        }
         DaemonResponse::Subscribed => match locale {
             UiLocale::ZhCn => "已订阅 IPC 事件流".to_string(),
             UiLocale::EnUs => "Subscribed to IPC events".to_string(),

@@ -1318,6 +1318,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "niridesk-process"
+version = "0.2.0"
+dependencies = [
+ "niridesk-fs",
+ "rustix",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "niridesk-protocol"
 version = "0.2.0"
 dependencies = [
@@ -1414,6 +1423,7 @@ dependencies = [
  "libc",
  "niridesk-fs",
  "niridesk-ipc",
+ "niridesk-process",
  "niridesk-wallpaperd",
  "reqwest",
  "ring",

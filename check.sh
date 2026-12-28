@@ -131,7 +131,7 @@ run_rust_tests() {
         step_fail "Release ELF dependency and ABI checks"
         return 1
     fi
-    for pkg in lock wallpaperd stage greeter capture rgb; do
+    for pkg in lock wallpaperd stage greeter capture rgb scheduler; do
         run_component_self_test "$release_dir" "niridesk-$pkg" true
     done
     run_component_self_test "$release_dir" niridesk-shell

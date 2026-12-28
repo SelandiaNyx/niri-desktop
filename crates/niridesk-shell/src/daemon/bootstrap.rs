@@ -226,7 +226,8 @@ impl ShellCoordinator {
             pending_unmaps: HashMap::with_capacity(10),
             input_region_cleared: BTreeSet::new(),
             pending_kb_modes: HashMap::with_capacity(8),
-            kb_flush_scheduled: false,
+            kb_flush_timer: None,
+            last_kb_flush: None,
             notif_drawer_dirty: false,
             ai_drawer_dirty: true,
             omniray_clip_dirty: false,
@@ -295,6 +296,7 @@ impl ShellCoordinator {
 
 impl Drop for ShellCoordinator {
     fn drop(&mut self) {
+        remove_source_if_live(&mut self.kb_flush_timer);
         remove_source_if_live(&mut self.css_apply_timer);
         remove_source_if_live(&mut self.deck_telemetry_timer);
         remove_source_if_live(&mut self.island_hover_open_timer);

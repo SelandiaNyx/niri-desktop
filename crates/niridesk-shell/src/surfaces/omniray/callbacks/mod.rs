@@ -56,8 +56,8 @@ pub(super) struct OmniCallbackWiring<'a> {
     pub current_rail_style: &'a Rc<Cell<RailStyle>>,
     pub snippets_cache: &'a Rc<RefCell<Option<Vec<SnippetEntry>>>>,
     pub latest_clipboard_text: &'a Rc<RefCell<Option<String>>>,
-    pub sigkill_armed_pid: &'a Rc<Cell<Option<i32>>>,
-    pub sigkill_arm_timer: &'a Rc<RefCell<Option<glib::SourceId>>>,
+    pub pending_signal: &'a Rc<Cell<Option<super::SignalPrompt>>>,
+    pub signal_timer: &'a Rc<RefCell<Option<glib::SourceId>>>,
     pub tex_cache: &'a Rc<RefCell<TextureLruCache>>,
     pub app_icon_cache: &'a Rc<RefCell<BoundedIconCache<gdk4::Texture>>>,
     pub preview_debounce_timer: &'a Rc<RefCell<Option<glib::SourceId>>>,
@@ -74,7 +74,7 @@ pub(super) fn build_omniray_callbacks(w: OmniCallbackWiring<'_>) -> OmniRayCallb
 
     let preview_ctx_base = OmniPreviewCtx {
         current_rail_style: w.current_rail_style.get(),
-        sigkill_armed_pid: None,
+        pending_signal: None,
         ocr_busy_clip_id: None,
         on_snippet_copy,
         on_snippet_cmd,

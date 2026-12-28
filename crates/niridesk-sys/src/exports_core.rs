@@ -126,7 +126,7 @@ pub use crate::pam::{
     verify_user_password_async,
 };
 pub use crate::process_ctrl::{
-    ProcStatusFields, ProcessDetailInfo, build_pkexec_renice_args, inspect_process_detail,
+    ProcStatusFields, ProcessDetailInfo, PriorityError, ProcessTarget, TargetError, UserSignal, set_target_priority, inspect_process_detail,
     parse_proc_cgroup_path, parse_proc_stat_nice, parse_proc_status_fields, set_process_nice,
     suspend_or_resume_process, verify_user_controllable_pid,
 };
@@ -134,7 +134,7 @@ pub use crate::process_tree::{
     CgroupGroupUnit, GroupOpSummary, MAX_PROCESS_TREE_DEPTH, ProcessAppIdentity, ProcessGroup,
     ProcessGroupSort, ProcessTreeNode, SubprocessRole, apply_cpu_affinity_to_group,
     build_process_groups, classify_subprocess_role, extract_cgroup_grouping_unit,
-    suspend_or_resume_process_group, terminate_user_process_group,
+    signal_process_group, set_group_affinity, suspend_or_resume_process_group, terminate_user_process_group,
 };
 pub use crate::resource_io::{
     DiskIoRate, FdCategory, MAX_PROCESS_FD_INSPECT, NetInterfaceIoRate, NetInterfaceKind,

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Audit the nine trusted NiriDesk build outputs. This is shared by local checks and CI.
+# Audit the ten trusted NiriDesk build outputs. This is shared by local checks and CI.
 # readelf checks direct dependencies, ldd the resolved closure and nm selected ABI imports.
 # Never run ldd on downloads. An unreadable ELF, missing tool or timed-out audit fails closed.
 set -euo pipefail
@@ -10,7 +10,7 @@ if (( $# != 1 )); then
     exit 2
 fi
 release_dir="$(cd -- "$1" && pwd -P)"
-binaries=(shell studio ctl lock wallpaperd stage greeter capture rgb)
+binaries=(shell studio ctl lock wallpaperd stage greeter capture rgb scheduler)
 
 fail_linkage() {
     printf '  [FAIL] %s\n' "$*" >&2
@@ -24,9 +24,9 @@ inspect_library() {
         libddcutil*.so*) ;;
         libadwaita*.so*) [[ "$component" == studio ]] && return 0 ;;
         libgtk-4*.so*|libgdk-4*.so*)
-            case "$component" in stage|lock|greeter) ;; *) return 0 ;; esac ;;
+            case "$component" in stage|lock|greeter|scheduler) ;; *) return 0 ;; esac ;;
         libmpv*.so*|libglycin*.so*|libgdk_pixbuf*.so*|libcairo*.so*|libpango*.so*)
-            [[ "$component" != stage ]] && return 0 ;;
+            [[ "$component" != stage && "$component" != scheduler ]] && return 0 ;;
         *) return 0 ;;
     esac
     fail_linkage "niridesk-$component links forbidden library $soname"

@@ -67,7 +67,7 @@ jobs:
       - name: Build x86-64 baseline release binaries
         run: |
           cargo build --workspace --release --locked
-          stat -c '%n %s' target/release/niridesk-{shell,studio,ctl,lock,wallpaperd,stage,greeter,capture,rgb}
+          stat -c '%n %s' target/release/niridesk-{shell,studio,ctl,lock,wallpaperd,stage,greeter,capture,rgb,scheduler}
 
       - name: Verify zero libddcutil/stage-GTK linkage & headless self-tests
         run: |
@@ -80,6 +80,7 @@ jobs:
           ./target/release/niridesk-greeter --self-test
           ./target/release/niridesk-capture --self-test
           ./target/release/niridesk-rgb --self-test
+          ./target/release/niridesk-scheduler --self-test
 
       - name: Package portable x86_64 tarball (.tar.zst) & SHA256SUMS
         run: |
@@ -91,7 +92,7 @@ jobs:
                    "$stage/share/bash-completion/completions" \
                    "$stage/share/fish/vendor_completions.d" \
                    "$stage/share/zsh/site-functions"
-          for bin in niridesk-shell niridesk-studio niridesk-ctl niridesk-lock niridesk-wallpaperd niridesk-stage niridesk-greeter niridesk-capture niridesk-rgb; do
+          for bin in niridesk-shell niridesk-studio niridesk-ctl niridesk-lock niridesk-wallpaperd niridesk-stage niridesk-greeter niridesk-capture niridesk-rgb niridesk-scheduler; do
             install -Dm0755 "target/release/$bin" "$stage/bin/$bin"
           done
           ./target/release/niridesk-ctl completions bash > "$stage/share/bash-completion/completions/niridesk-ctl"

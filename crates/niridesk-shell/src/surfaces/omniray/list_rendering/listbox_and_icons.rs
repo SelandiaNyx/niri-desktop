@@ -32,11 +32,11 @@ use crate::surfaces::{clear_listbox_rows, decode_file_to_rgba_bounded};
 #[derive(Clone)]
 pub(crate) struct OmniPreviewCtx {
     pub current_rail_style: RailStyle,
-    pub sigkill_armed_pid: Option<i32>,
+    pub pending_signal: Option<super::super::SignalPrompt>,
     pub ocr_busy_clip_id: Option<i64>,
     pub on_snippet_copy: Rc<dyn Fn(String, String)>,
     pub on_snippet_cmd: Rc<dyn Fn(SnippetCommand)>,
-    pub on_process_signal: Rc<dyn Fn(i32, String, bool)>,
+    pub on_process_signal: Rc<dyn Fn(niridesk_sys::ProcessTarget, String, bool)>,
     pub on_image_ocr: Rc<dyn Fn(i64)>,
 }
 
@@ -53,7 +53,7 @@ pub(crate) fn populate_omni_listbox(
     app_icons: &BoundedIconCache<gdk4::Texture>,
     locale: UiLocale,
     now_ms: i64,
-    sigkill_armed_pid: Option<i32>,
+    pending_signal: Option<super::super::SignalPrompt>,
     tx: &UnboundedSender<UiEvent>,
 ) {
     clear_listbox_rows(listbox);
@@ -247,9 +247,16 @@ pub(crate) fn populate_omni_listbox(
             }
             OmniItem::Process(proc) => {
                 user_content_title = true;
-                let armed = sigkill_armed_pid == Some(proc.pid);
-                let tag = if armed {
-                    tr(locale, "确认强杀", "SIGKILL?").to_string()
+                let prompt = pending_signal.filter(|p| proc.target == Some(p.target));
+                let armed = prompt.is_some();
+                let tag = if let Some(p) = prompt {
+                    if p.force {
+                        tr(locale, "确认强制终止", "Force kill?").to_owned()
+                    } else {
+                        tr(locale, "确认结束", "Terminate?").to_owned()
+                    }
+                } else if proc.target.is_none() {
+                    tr(locale, "只读", "Read only").to_owned()
                 } else {
                     format_rss_human(proc.rss_kib)
                 };

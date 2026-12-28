@@ -230,7 +230,7 @@ impl QuickDeckSurface {
         outer_scroll.set_child(Some(&card));
 
         revealer.set_child(Some(&outer_scroll));
-        window.set_child(Some(&revealer));
+        crate::surfaces::frame_clock::set_reusable_layer_child(&window, &revealer);
 
         install_reliable_focus_grab(&window, &audio_brightness.vol_scale, &pending_focus);
 

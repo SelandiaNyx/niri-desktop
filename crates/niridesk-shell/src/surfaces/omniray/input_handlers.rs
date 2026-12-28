@@ -320,7 +320,9 @@ pub(super) fn activate_omni_item(
             }
         }
         OmniItem::Process(proc) => {
-            (ctx.on_process_signal)(proc.pid, proc.name.clone(), secondary_modifier);
+            if let Some(target) = proc.target {
+                (ctx.on_process_signal)(target, proc.name.clone(), secondary_modifier);
+            }
         }
     }
 }

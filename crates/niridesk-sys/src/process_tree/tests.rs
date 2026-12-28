@@ -28,6 +28,7 @@ fn mk_proc(
     gpu: bool,
 ) -> ProcessEntry {
     ProcessEntry {
+        target: None,
         pid,
         ppid,
         uid: 1000,

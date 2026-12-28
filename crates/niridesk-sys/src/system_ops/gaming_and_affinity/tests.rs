@@ -326,6 +326,7 @@ fn cpu_topology_classifies_p_e_and_hyperthreads_across_architectures() {
 #[test]
 fn proc_cpu_sort_handles_interleaved_nan_and_infinities_without_panic() {
     let make_entry = |pid: i32, cpu_percent: f32, rss_kib: u64, pss_kib: Option<u64>| ProcessEntry {
+        target: None,
         pid,
         ppid: 1,
         uid: 1000,
@@ -509,6 +510,7 @@ fn proc_parsers_handle_unicode_controls_and_numeric_boundaries() {
 
     // `effective_mem_kib` prefers `Some(0)` over non-zero `rss_kib`.
     let entry = ProcessEntry {
+        target: None,
         pid: 1,
         ppid: 0,
         uid: 0,

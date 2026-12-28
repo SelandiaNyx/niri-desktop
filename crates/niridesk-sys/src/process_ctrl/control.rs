@@ -1,213 +1,197 @@
-//! Guarded process priority (`nice` / `pkexec renice`) and `SIGSTOP`/`SIGCONT` control.
-//!
-//! Responsibilities:
-//! - Enforce protected-PID (`pid <= 1`, self-PID) and active-`geteuid()` ownership guards.
-//! - Adjust scheduling priority via unprivileged `libc::setpriority` fast-path (including sibling
-//!   threads under `/proc/<pid>/task`) with a Polkit `pkexec renice` fallback (direct argv, no
-//!   shell, 30s timeout) when elevation is required.
-//! - Send `SIGSTOP`/`SIGCONT` strictly to verified user-owned non-protected processes.
-//!
-//! Boundaries & safety:
-//! - Opens regular procfs metadata files (`/proc/<pid>/status`, `/proc/<pid>/stat`) with
-//!   `O_NOFOLLOW | O_NONBLOCK` and bounded reads via `fs_safe::read_string_bounded_strict`.
-//! - Every `unsafe` call (`geteuid`, `setpriority`, `kill`) carries an explicit `// SAFETY:` proof.
+//! Worker-side process API. Use ProcessTarget in delayed GUI actions. Legacy PID
+//! entry points immediately observe and verify a fresh target for synchronous callers.
+//! Elevated priority changes cross one audited pkexec boundary and re-check ownership
+//! inside the installed helper. Never pass a stale numeric PID directly to renice.
 
-use std::fs;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::{fs, os::unix::fs::MetadataExt, path::Path, time::Duration};
 
-use crate::system_ops::{SystemOpsError, ensure_command_available};
+use niridesk_process::{AUTH_TIMEOUT_MS, PriorityRequest, ProcessTarget, TargetError, UserSignal};
+use thiserror::Error;
 
-use super::proc_inspect::{parse_proc_stat_nice, parse_proc_status_fields};
+use crate::{polkit::PkexecError, system_ops::SystemOpsError};
 
-const PKEXEC_RENICE_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_PROC_META_BYTES: usize = 64 * 1024;
+#[derive(Debug, Error)]
+pub enum PriorityError {
+    #[error(transparent)]
+    Target(#[from] TargetError),
+    #[error("priority helper not installed or not trusted")]
+    HelperUnavailable,
+    #[error("authorization cancelled")]
+    Cancelled,
+    #[error("authorization failed")]
+    Authorization,
+    #[error("priority adjustment timed out")]
+    TimedOut,
+    #[error("priority adjustment incomplete")]
+    Incomplete,
+    #[error("priority adjustment failed")]
+    Failed,
+}
 
-/// Verify that `pid` is safe to control (`pid > 1`, `pid != self`, and owned by the active `geteuid()`).
-pub fn verify_user_controllable_pid(pid: i32) -> Result<(), SystemOpsError> {
-    if pid <= 1 || (pid as u32) == std::process::id() {
-        return Err(SystemOpsError::PermissionDenied(format!(
-            "refusing to control protected PID {pid}"
-        )));
-    }
-
-    let status_path = PathBuf::from(format!("/proc/{pid}/status"));
-    let status_txt =
-        match crate::fs_safe::read_string_bounded_strict(&status_path, MAX_PROC_META_BYTES, true) {
-        Ok(txt) => txt,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(SystemOpsError::Validation(format!(
-                "process {pid} no longer exists"
-            )));
+impl From<TargetError> for SystemOpsError {
+    fn from(err: TargetError) -> Self {
+        match err {
+            TargetError::Protected | TargetError::Denied => Self::PermissionDenied(err.to_string()),
+            TargetError::Invalid | TargetError::Gone | TargetError::Changed => {
+                Self::Validation(err.to_string())
+            }
+            TargetError::Io(e) => Self::Io(e),
+            _ => Self::CommandFailed(err.to_string()),
         }
-        Err(err) => return Err(SystemOpsError::Io(err)),
-    };
-
-    let fields = parse_proc_status_fields(&status_txt);
-    if !fields.has_uid {
-        return Err(SystemOpsError::PermissionDenied(format!(
-            "unable to verify owner UID for PID {pid}"
-        )));
     }
+}
 
-    // SAFETY: `geteuid()` is thread-safe and infallible.
-    let my_euid = unsafe { libc::geteuid() };
-    if fields.uid != my_euid || fields.euid != my_euid {
-        return Err(SystemOpsError::PermissionDenied(format!(
-            "PID {pid} belongs to UID {} (euid {}), not active user UID {my_euid}",
-            fields.uid, fields.euid
-        )));
+pub fn verify_user_controllable_pid(pid: i32) -> Result<(), SystemOpsError> {
+    ProcessTarget::observe(pid).map(drop).map_err(Into::into)
+}
+
+fn validate_request(pid: i32, nice: i32) -> Result<(), SystemOpsError> {
+    if pid <= 1 || pid as u32 == std::process::id() {
+        return Err(TargetError::Protected.into());
     }
-
+    if !(-20..=19).contains(&nice) {
+        return Err(TargetError::Invalid.into());
+    }
     Ok(())
 }
 
-/// Build validated argv passed to `pkexec` (`renice -n <nice> -p <pid>`, direct argv, no shell).
-pub fn build_pkexec_renice_args(pid: i32, nice: i32) -> Result<Vec<String>, SystemOpsError> {
-    if pid <= 1 {
-        return Err(SystemOpsError::PermissionDenied(format!(
-            "refusing to renice protected PID {pid}"
-        )));
-    }
-    if !(-20..=19).contains(&nice) {
-        return Err(SystemOpsError::Validation(format!(
-            "nice value {nice} out of range (expected -20..=19)"
-        )));
-    }
-    Ok(vec![
-        "renice".to_string(),
-        "-n".to_string(),
-        nice.to_string(),
-        "-p".to_string(),
-        pid.to_string(),
-    ])
+// Never run a user-built checkout or PATH-resolved executable as root. Requiring
+// unwritable ancestors prevents a symlink or parent swap by the requesting user.
+// No setuid, setgid or writable helper is needed. pkexec supplies the privilege.
+fn trusted_mode(uid: u32, mode: u32, file: bool) -> bool {
+    uid == 0 && mode & 0o022 == 0 && (!file || (mode & 0o6000 == 0 && mode & 0o111 != 0))
 }
 
-fn try_unprivileged_setpriority_threads(pid: i32, nice: i32) {
-    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/task")) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Ok(tid) = entry.file_name().to_string_lossy().parse::<i32>() else {
-            continue;
-        };
-        if tid <= 1 || tid == pid {
-            continue;
-        }
-        // SAFETY: `tid > 1`, `PRIO_PROCESS` targets a valid Linux thread ID.
-        let _ = unsafe { libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, nice) };
-    }
-}
-
-/// Set Linux scheduling `nice` value (`-20..=19`) for `pid`.
-///
-/// Uses unprivileged `libc::setpriority` directly when `nice >= 0`, owned by the active user,
-/// and `nice >= current_nice`. Falls back cleanly to `pkexec renice -n <nice> -p <pid>`
-/// (direct argv, no shell, 30s timeout) whenever privilege is required.
-pub async fn set_process_nice(pid: i32, nice: i32) -> Result<(), SystemOpsError> {
-    if pid <= 1 {
-        return Err(SystemOpsError::PermissionDenied(format!(
-            "refusing to renice protected PID {pid}"
-        )));
-    }
-    if !(-20..=19).contains(&nice) {
-        return Err(SystemOpsError::Validation(format!(
-            "nice value {nice} out of range (expected -20..=19)"
-        )));
-    }
-
-    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
-    let status_txt = match crate::fs_safe::read_string_bounded_strict(
-        &proc_dir.join("status"),
-        MAX_PROC_META_BYTES,
-        true,
-    ) {
-        Ok(txt) => txt,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(SystemOpsError::Validation(format!(
-                "process {pid} no longer exists"
-            )));
-        }
-        Err(err) => return Err(SystemOpsError::Io(err)),
-    };
-    let status = parse_proc_status_fields(&status_txt);
-    // SAFETY: `geteuid()` is thread-safe and infallible.
-    let my_euid = unsafe { libc::geteuid() };
-    let owned_by_me = status.has_uid && status.uid == my_euid && status.euid == my_euid;
-
-    let current_nice = crate::fs_safe::read_string_bounded_strict(
-        &proc_dir.join("stat"),
-        MAX_PROC_META_BYTES,
-        true,
-    )
-    .ok()
-    .and_then(|s| parse_proc_stat_nice(&s));
-
-    if nice >= 0 && owned_by_me && current_nice.is_some_and(|cur| nice >= cur) {
-        // SAFETY: `pid > 1` and owned by current user; `setpriority` only writes kernel priority.
-        let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, nice) };
-        if rc == 0 {
-            try_unprivileged_setpriority_threads(pid, nice);
-            return Ok(());
-        }
-        let err = std::io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(libc::ESRCH) => {
-                return Err(SystemOpsError::Validation(format!(
-                    "process {pid} no longer exists"
-                )));
-            }
-            Some(libc::EACCES | libc::EPERM) => {}
-            _ => return Err(SystemOpsError::Io(err)),
-        }
-    }
-
-    let args = build_pkexec_renice_args(pid, nice)?;
-    if !ensure_command_available("pkexec") || !ensure_command_available("renice") {
-        return Err(SystemOpsError::CommandFailed(
-            "pkexec or renice is unavailable in PATH for privileged priority adjustment".into(),
-        ));
-    }
-
-    let label = format!("pkexec renice -n {nice} -p {pid}");
-    crate::polkit::run_pkexec_strict_async(&args, PKEXEC_RENICE_TIMEOUT, &label)
-        .await
-        .map(|_| ())
-        .map_err(|err| match err {
-            crate::polkit::PkexecError::NotFound => SystemOpsError::CommandFailed(
-                "pkexec is unavailable in PATH for privileged priority adjustment".into(),
-            ),
-            crate::polkit::PkexecError::Dismissed => SystemOpsError::PermissionDenied(
-                "Polkit authentication cancelled or dismissed".into(),
-            ),
-            crate::polkit::PkexecError::AuthOrExecFailed(msg) => {
-                SystemOpsError::PermissionDenied(msg)
-            }
-            other => SystemOpsError::CommandFailed(other.to_string()),
+fn trusted_executable(path: &Path) -> bool {
+    path.is_absolute()
+        && path.ancestors().enumerate().all(|(i, component)| {
+            fs::symlink_metadata(component).is_ok_and(|m| {
+                (if i == 0 { m.is_file() } else { m.is_dir() })
+                    && trusted_mode(m.uid(), m.mode(), i == 0)
+            })
         })
 }
 
-/// Safely suspend (`SIGSTOP`) or resume (`SIGCONT`) a user-owned non-protected process.
-pub fn suspend_or_resume_process(pid: i32, suspend: bool) -> Result<(), SystemOpsError> {
-    verify_user_controllable_pid(pid)?;
-    let sig = if suspend {
-        libc::SIGSTOP
-    } else {
-        libc::SIGCONT
-    };
-    // SAFETY: Verified `pid > 1`, `pid != self`, and owned by active `geteuid()`.
-    let rc = unsafe { libc::kill(pid, sig) };
-    if rc < 0 {
-        let err = std::io::Error::last_os_error();
-        return match err.raw_os_error() {
-            Some(libc::ESRCH) => Err(SystemOpsError::Validation(format!(
-                "process {pid} no longer exists"
-            ))),
-            Some(libc::EPERM) => Err(SystemOpsError::PermissionDenied(format!(
-                "permission denied signaling PID {pid}"
-            ))),
-            _ => Err(SystemOpsError::Io(err)),
-        };
+fn helper_path() -> Result<&'static str, PriorityError> {
+    [
+        "/usr/local/bin/niridesk-scheduler",
+        "/usr/bin/niridesk-scheduler",
+    ]
+    .into_iter()
+    .find(|s| trusted_executable(Path::new(s)))
+    .ok_or(PriorityError::HelperUnavailable)
+}
+
+fn classify(err: PkexecError) -> PriorityError {
+    use PriorityError as E;
+    match err {
+        PkexecError::NotFound => E::HelperUnavailable,
+        PkexecError::Dismissed => E::Cancelled,
+        PkexecError::AuthOrExecFailed(_) => E::Authorization,
+        PkexecError::TimedOut { .. } => E::TimedOut,
+        PkexecError::CommandFailed { code: 3, .. } => E::Target(TargetError::Gone),
+        PkexecError::CommandFailed { code: 4, .. } => E::Target(TargetError::Changed),
+        PkexecError::CommandFailed { code: 5, .. } => E::Target(TargetError::Protected),
+        PkexecError::CommandFailed { code: 6, .. } => E::Incomplete,
+        _ => E::Failed,
     }
+}
+
+/// Try a non-elevating change first. Only a preflight request for elevation can
+/// show a prompt. Never retry a partial change, stale snapshot or ordinary I/O error.
+pub async fn set_target_priority(target: ProcessTarget, nice: i32) -> Result<(), PriorityError> {
+    let req = PriorityRequest::new(target, nice)?;
+    match req.try_unprivileged() {
+        Ok(_) => return Ok(()),
+        Err(TargetError::ElevationRequired) => {}
+        Err(err) => return Err(err.into()),
+    }
+    let mut args = vec![helper_path()?.to_owned()];
+    args.extend(req.helper_args()?);
+    crate::polkit::run_pkexec_strict_async(
+        &args,
+        Duration::from_millis(AUTH_TIMEOUT_MS),
+        "niridesk-scheduler",
+    )
+    .await
+    .map_err(classify)?;
+    // Do not present a stale success after an application restarts during the prompt.
+    target.verify()?;
     Ok(())
+}
+
+pub async fn set_process_nice(pid: i32, nice: i32) -> Result<(), SystemOpsError> {
+    validate_request(pid, nice)?;
+    set_target_priority(ProcessTarget::observe(pid)?, nice)
+        .await
+        .map_err(|err| match err {
+            PriorityError::Target(e) => e.into(),
+            PriorityError::Cancelled | PriorityError::Authorization => {
+                SystemOpsError::PermissionDenied(err.to_string())
+            }
+            _ => SystemOpsError::CommandFailed(err.to_string()),
+        })
+}
+
+pub fn suspend_or_resume_process(pid: i32, suspend: bool) -> Result<(), SystemOpsError> {
+    let signal = if suspend {
+        UserSignal::Suspend
+    } else {
+        UserSignal::Resume
+    };
+    Ok(ProcessTarget::observe(pid)?.signal(signal)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requires_system_owned_non_writable_executable_and_ancestors() {
+        assert!(trusted_mode(0, 0o755, true));
+        assert!(trusted_mode(0, 0o755, false));
+        for mode in [0o666, 0o644, 0o775, 0o757, 0o4755, 0o2755] {
+            assert!(!trusted_mode(0, mode, true));
+        }
+        assert!(!trusted_mode(1000, 0o755, true));
+        assert!(!trusted_mode(0, 0o777, false));
+        assert!(!trusted_executable(Path::new("niridesk-scheduler")));
+    }
+
+    #[test]
+    fn errors_distinguish_cancel_failure_protection_and_expiry() {
+        let err = |code| classify(PkexecError::from_exit(code, "untrusted output"));
+        assert!(matches!(err(126), PriorityError::Cancelled));
+        assert!(matches!(err(127), PriorityError::Authorization));
+        assert!(matches!(err(3), PriorityError::Target(TargetError::Gone)));
+        assert!(matches!(
+            err(4),
+            PriorityError::Target(TargetError::Changed)
+        ));
+        assert!(matches!(
+            err(5),
+            PriorityError::Target(TargetError::Protected)
+        ));
+        assert!(matches!(err(6), PriorityError::Incomplete));
+        assert!(matches!(err(-1), PriorityError::Failed));
+    }
+
+    #[test]
+    fn strict_range_including_extremes() {
+        for nice in [-20, 0, 19] {
+            assert!(validate_request(i32::MAX, nice).is_ok());
+        }
+        for nice in [i32::MIN, -21, 20, i32::MAX] {
+            assert!(matches!(
+                validate_request(i32::MAX, nice),
+                Err(SystemOpsError::Validation(_))
+            ));
+        }
+        for pid in [i32::MIN, -1, 0, 1, std::process::id() as i32] {
+            assert!(matches!(
+                validate_request(pid, 0),
+                Err(SystemOpsError::PermissionDenied(_))
+            ));
+        }
+    }
 }

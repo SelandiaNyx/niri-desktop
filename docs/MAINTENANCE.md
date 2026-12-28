@@ -10,7 +10,7 @@
 
 ```bash
 ./check.sh --config         # <2s 完成 config.kdl + preview.kdl + workspaces.kdl + custom-{window-rules,binds}.kdl + local.kdl + niri-greeter.kdl 校验、FileChooser=gtk;、5/5 悬浮岛规则对等、155 条键位去重、43 项 Rust 永久门禁（含空文件 / `<=650`&`<=500` 行 / `.unwrap()` / 桩代码 / Rule 1 / `fs::read*` / `FS_WRITE` / `FS_COPY` / `FILE_CREATE` / `thread::spawn` / `CMD_OUTPUT` / `BARE_CMD` / `BIDI_PARITY` / `UNSAFE_API` / `ENV_MUT` / `TEMP_DIR` / `SAFETY:` / `PROCESS_EXIT` / `UNCHECKED_MEM` / `FLOAT_PARTIAL_CMP` / `DBG_ABORT` / `UNREACHABLE_MACRO` / `STATIC_MUT` / `DEPRECATED_HOME_DIR` / `PROD_PANIC_MACRO` / `SET_CURRENT_DIR` / `ALLOW_WARNINGS` / `LIBC_SYSTEM_EXEC` / `LIBC_UNSAFE_C_API` / `BIND_ALL_INTERFACES` / `INLINE_ASM` / `BLANKET_INNER_ALLOW` / `LIBC_PROC_INTERCEPT` / `UNSAFE_TRAIT` / `EXPOSED_PROVENANCE` / `PANIC_SET_HOOK` / `SYMBOL_EXPORT_ATTR` / `EXTERN_SYSTEM_ABI` / `MANUALLY_DROP` / `WORLD_WRITABLE_PERM` / `UNSPECIFIED_BIND` / `HINT_BLACK_BOX` / `DEV_MEM_ACCESS`）/ 0 Python / 活跃文档完整性，22 脚本 shellcheck（含 tools/lib/ 12 库）、hostile-path systemd-analyze 及无损脚本自检矩阵
-./check.sh --tests          # 依赖边界、Clippy、16 个 Crate 的测试、Release 链接审计与自检，详见 VALIDATION.md
+./check.sh --tests          # 依赖边界、Clippy、17 个 Crate 的测试、Release 链接审计与自检，详见 VALIDATION.md
 ./control.sh clean-cache    # 清理过期 Cargo 调试构建缓存（优先 cargo-sweep --time 14，否则安全清理 target/debug 并保留 target/release）
 ./control.sh repair         # install 的等价修复别名（重建链接与用户单元并刷新渲染守护）
 ./control.sh status         # 检查全部 9 个 ~/.local/bin 软链接与源码过期状态、systemd 单元模板漂移、可选工具及系统级 cutover 状态
@@ -147,7 +147,7 @@ dbus-run-session -- bash -c '
 
 ## 5. 全原生组件无头 `--self-test` 独立回归
 
-全部 8 个面向界面/图形/硬件的原生二进制（全仓 9 个二进制中除 `niridesk-ctl` 外）均支持零副作用无头 `--self-test` 独立验证：
+工作区的十个可执行程序中，除 `niridesk-ctl` 外均支持 `--self-test`。Studio 需要图形会话。调度助手的自检仅验证拒绝路径，不提权或修改任何进程。
 
 ```bash
 env -u WAYLAND_DISPLAY -u DISPLAY niridesk-lock --self-test
@@ -156,6 +156,7 @@ env -u WAYLAND_DISPLAY -u DISPLAY niridesk-stage --self-test
 env -u WAYLAND_DISPLAY -u DISPLAY niridesk-greeter --self-test
 env -u WAYLAND_DISPLAY -u DISPLAY niridesk-capture --self-test
 env -u WAYLAND_DISPLAY -u DISPLAY niridesk-rgb --self-test
+./target/release/niridesk-scheduler --self-test
 niridesk-shell --self-test
 niridesk-studio --self-test
 ```

@@ -27,6 +27,29 @@ pub(super) fn execute_monkey_probe(
     started: Instant,
 ) -> DaemonResponse {
     match action {
+        MonkeyAction::KeyboardFocus => {
+            // SurfaceAction::Open is acknowledged before Wayland grants focus.
+            // Read current GTK state without flushing, presenting or synthesizing
+            // focus. An input probe must never fix the bug it is measuring.
+            let guard = rc_coord.borrow();
+            let namespace = [
+                ("niridesk-omniray", &guard.omniray.window),
+                ("niridesk-ai", &guard.ai_drawer.window),
+                ("niridesk-notifications", &guard.notif_drawer.window),
+                ("niridesk-power", &guard.power.window),
+                ("niridesk-deck", &guard.quick_deck.window),
+                ("niridesk-island", &guard.dynamic_island.window),
+            ]
+            .into_iter()
+            .find_map(|(key, window)| {
+                (guard.open_interactive.contains(key)
+                    && !guard.pending_kb_modes.contains_key(key)
+                    && window.is_mapped()
+                    && window.is_active())
+                .then(|| key.to_owned())
+            });
+            return DaemonResponse::KeyboardFocus { namespace };
+        }
         MonkeyAction::InspectTree => {
             rc_coord.borrow_mut().flush_pending_ui_refreshes();
         }

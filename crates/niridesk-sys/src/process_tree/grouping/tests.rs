@@ -23,6 +23,7 @@ fn mk_proc(
     cgroup_path: &str,
 ) -> ProcessEntry {
     ProcessEntry {
+        target: None,
         pid,
         ppid,
         uid,

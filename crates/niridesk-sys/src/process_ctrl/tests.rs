@@ -1,6 +1,6 @@
 //! Unit tests for `/proc` process inspection parsers and guarded process controls.
 //!
-//! Covers pure parsing edge cases, protected-PID/self-PID rejection, `pkexec renice` argv
+//! Covers pure parsing edge cases, protected-PID/self-PID rejection, priority range
 //! validation, and live unprivileged control over an ephemeral owned child process.
 
 use std::process::Stdio;
@@ -123,34 +123,6 @@ fn verify_user_controllable_pid_rejects_protected_and_self_pids() {
     assert!(matches!(
         suspend_or_resume_process(std::process::id() as i32, true),
         Err(SystemOpsError::PermissionDenied(_))
-    ));
-}
-
-#[test]
-fn build_pkexec_renice_args_validates_pid_and_range() {
-    assert_eq!(
-        build_pkexec_renice_args(4321, -5).expect("valid args"),
-        vec!["renice", "-n", "-5", "-p", "4321"]
-    );
-    assert_eq!(
-        build_pkexec_renice_args(4321, 19).expect("valid max nice"),
-        vec!["renice", "-n", "19", "-p", "4321"]
-    );
-    assert!(matches!(
-        build_pkexec_renice_args(1, 0),
-        Err(SystemOpsError::PermissionDenied(_))
-    ));
-    assert!(matches!(
-        build_pkexec_renice_args(0, 10),
-        Err(SystemOpsError::PermissionDenied(_))
-    ));
-    assert!(matches!(
-        build_pkexec_renice_args(4321, -21),
-        Err(SystemOpsError::Validation(_))
-    ));
-    assert!(matches!(
-        build_pkexec_renice_args(4321, 20),
-        Err(SystemOpsError::Validation(_))
     ));
 }
 
@@ -440,41 +412,4 @@ fn sanitizes_all_17_bidi_and_control_chars_individually() {
     );
     // Only controls + whitespace collapses cleanly to empty string.
     assert_eq!(sanitize_display_text("\r\n\t \x00\x07\x1b\x7f\u{202E}"), "");
-}
-
-#[test]
-fn nice_bounds_and_protected_pid_extremes_are_strictly_rejected() {
-    assert_eq!(
-        build_pkexec_renice_args(2, -20).expect("min valid pid and nice"),
-        vec!["renice", "-n", "-20", "-p", "2"]
-    );
-    assert_eq!(
-        build_pkexec_renice_args(i32::MAX, 19).expect("max valid pid and nice"),
-        vec!["renice", "-n", "19", "-p", &i32::MAX.to_string()]
-    );
-    for bad_nice in [i32::MIN, -21, 20, i32::MAX] {
-        assert!(
-            matches!(
-                build_pkexec_renice_args(4321, bad_nice),
-                Err(SystemOpsError::Validation(_))
-            ),
-            "expected Validation for nice {bad_nice}"
-        );
-    }
-    for bad_pid in [i32::MIN, -1, 0, 1] {
-        assert!(
-            matches!(
-                build_pkexec_renice_args(bad_pid, 0),
-                Err(SystemOpsError::PermissionDenied(_))
-            ),
-            "expected PermissionDenied for pid {bad_pid}"
-        );
-        assert!(
-            matches!(
-                suspend_or_resume_process(bad_pid, false),
-                Err(SystemOpsError::PermissionDenied(_))
-            ),
-            "expected PermissionDenied resuming pid {bad_pid}"
-        );
-    }
 }

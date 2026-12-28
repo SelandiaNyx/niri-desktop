@@ -20,6 +20,7 @@ pub mod wallpapers;
 mod app_index;
 mod coordinator;
 mod disclosure_segmented;
+pub(crate) mod process_actions;
 mod subtabs;
 mod widgets_kit;
 

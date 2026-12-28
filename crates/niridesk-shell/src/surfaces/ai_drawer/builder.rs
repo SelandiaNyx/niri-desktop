@@ -139,7 +139,7 @@ impl AiDrawerSurface {
 
         drawer_revealer.set_child(Some(&drawer));
         outer.append(&drawer_revealer);
-        window.set_child(Some(&outer));
+        crate::surfaces::frame_clock::set_reusable_layer_child(&window, &outer);
 
         install_reliable_focus_grab(&window, &prompt_widgets.prompt_view, &pending_focus);
         wire_prompt_submission_and_keys(PromptWireCtx {

@@ -77,6 +77,23 @@ pub(crate) fn compute_omniray_top_margin_for_edge(
     }
 }
 
+/// A second activation confirms one exact process and one action. The timestamp
+/// is checked independently of the GTK timer in case the main loop was busy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SignalPrompt {
+    target: niridesk_sys::ProcessTarget,
+    force: bool,
+    armed_at: std::time::Instant,
+}
+
+impl SignalPrompt {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(3);
+
+    fn matches(self, target: niridesk_sys::ProcessTarget, force: bool) -> bool {
+        self.target == target && self.force == force && self.armed_at.elapsed() < Self::TTL
+    }
+}
+
 type OmniRenderKey = (
     OmniMode,
     ClipboardCategory,
@@ -84,13 +101,13 @@ type OmniRenderKey = (
     u64,
     UiLocale,
     u64,
-    Option<i32>,
+    Option<SignalPrompt>,
     Option<i64>,
 );
 type UiChromeKey = (OmniMode, PowerPrefix, ClipboardCategory, UiLocale, i32);
 type ClipSummariesCache = Rc<RefCell<Option<(u64, Vec<ClipboardSummary>)>>>;
 type SelectedImageBytes = Rc<RefCell<Option<(i64, Vec<u8>)>>>;
-type ProcessSignalCallback = Rc<dyn Fn(i32, String, bool)>;
+type ProcessSignalCallback = Rc<dyn Fn(niridesk_sys::ProcessTarget, String, bool)>;
 type ImageOcrCallback = Rc<dyn Fn(i64)>;
 
 const fn clipboard_category_label(cat: ClipboardCategory, loc: UiLocale) -> &'static str {
@@ -146,8 +163,8 @@ pub struct OmniRaySurface {
     proc_refresh_gen: Arc<AtomicU64>,
     proc_results: Rc<RefCell<Vec<UserProcessEntry>>>,
     proc_snapshot_at: Rc<Cell<Option<Instant>>>,
-    sigkill_armed_pid: Rc<Cell<Option<i32>>>,
-    sigkill_arm_timer: Rc<RefCell<Option<glib::SourceId>>>,
+    pending_signal: Rc<Cell<Option<SignalPrompt>>>,
+    signal_timer: Rc<RefCell<Option<glib::SourceId>>>,
     preview_ctx_base: OmniPreviewCtx,
     _self_ocr_slot: Rc<RefCell<Option<ImageOcrCallback>>>,
     _self_proc_sig_slot: Rc<RefCell<Option<ProcessSignalCallback>>>,
@@ -191,8 +208,8 @@ impl OmniRaySurface {
         let proc_refresh_gen = Arc::new(AtomicU64::new(0));
         let proc_results: Rc<RefCell<Vec<UserProcessEntry>>> = Rc::new(RefCell::new(Vec::new()));
         let proc_snapshot_at: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
-        let sigkill_armed_pid: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
-        let sigkill_arm_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+        let pending_signal: Rc<Cell<Option<SignalPrompt>>> = Rc::new(Cell::new(None));
+        let signal_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
         let items: Rc<RefCell<Vec<OmniItem>>> = Rc::new(RefCell::new(Vec::new()));
         let tex_cache = Rc::new(RefCell::new(TextureLruCache::default()));
         let app_icon_cache: Rc<RefCell<BoundedIconCache<gdk4::Texture>>> =
@@ -222,8 +239,8 @@ impl OmniRaySurface {
             current_rail_style: &current_rail_style,
             snippets_cache: &snippets_cache,
             latest_clipboard_text: &latest_clipboard_text,
-            sigkill_armed_pid: &sigkill_armed_pid,
-            sigkill_arm_timer: &sigkill_arm_timer,
+            pending_signal: &pending_signal,
+            signal_timer: &signal_timer,
             tex_cache: &tex_cache,
             app_icon_cache: &app_icon_cache,
             preview_debounce_timer: &preview_debounce_timer,
@@ -241,7 +258,7 @@ impl OmniRaySurface {
             &items,
             &locale,
             &current_rail_style,
-            &sigkill_armed_pid,
+            &pending_signal,
             &file_search_gen,
             &pending_focus,
             &had_active_focus,
@@ -293,8 +310,8 @@ impl OmniRaySurface {
             proc_refresh_gen,
             proc_results,
             proc_snapshot_at,
-            sigkill_armed_pid,
-            sigkill_arm_timer,
+            pending_signal,
+            signal_timer,
             preview_ctx_base: cbs.preview_ctx_base,
             _self_ocr_slot: cbs.self_ocr_slot,
             _self_proc_sig_slot: cbs.self_proc_sig_slot,
@@ -378,10 +395,10 @@ impl OmniRaySurface {
     }
 
     fn disarm_sigkill(&self) {
-        if let Some(src) = self.sigkill_arm_timer.borrow_mut().take() {
+        if let Some(src) = self.signal_timer.borrow_mut().take() {
             src.remove();
         }
-        self.sigkill_armed_pid.set(None);
+        self.pending_signal.set(None);
     }
 
     fn disarm_clear_clip(&self) {
@@ -428,7 +445,7 @@ impl Drop for OmniRaySurface {
         if let Some(src) = self.clear_clip_timer.borrow_mut().take() {
             src.remove();
         }
-        if let Some(src) = self.sigkill_arm_timer.borrow_mut().take() {
+        if let Some(src) = self.signal_timer.borrow_mut().take() {
             src.remove();
         }
     }

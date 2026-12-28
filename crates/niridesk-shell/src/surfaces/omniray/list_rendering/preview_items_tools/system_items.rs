@@ -150,7 +150,6 @@ pub(super) fn render_process_preview(
     locale: UiLocale,
     ctx: &OmniPreviewCtx,
 ) {
-    let armed = ctx.sigkill_armed_pid == Some(proc.pid);
     let title = gtk4::Label::new(Some(&proc.name));
     title.add_css_class("nd-headline");
     title.add_css_class("nd-user-content");
@@ -172,26 +171,47 @@ pub(super) fn render_process_preview(
     spacer.set_vexpand(true);
     preview_box.append(&spacer);
 
-    let term_btn =
-        gtk4::Button::with_label(tr(locale, "礼貌结束 (Enter)", "Terminate (Enter)"));
-    let pid_t = proc.pid;
+    let Some(target) = proc.target else {
+        let note = gtk4::Label::new(Some(tr(locale,
+            "受保护或无法核验的进程仅供查看。",
+            "Protected or unverified processes are read-only."
+        )));
+        note.set_wrap(true);
+        note.add_css_class("nd-caption");
+        preview_box.append(&note);
+        return;
+    };
+    let prompt = ctx.pending_signal.filter(|p| p.target == target);
+    if prompt.is_some() {
+        let warning = gtk4::Label::new(Some(tr(locale,
+            "未保存的工作可能会丢失。请在三秒内再次确认。",
+            "Unsaved work may be lost. Confirm again within three seconds."
+        )));
+        warning.set_wrap(true);
+        warning.add_css_class("nd-caption");
+        preview_box.append(&warning);
+    }
+    let term_btn = gtk4::Button::with_label(if prompt.is_some_and(|p| !p.force) {
+        tr(locale, "确认结束", "Confirm Termination")
+    } else {
+        tr(locale, "结束 (Enter)", "Terminate (Enter)")
+    });
     let name_t = proc.name.clone();
     let on_term = Rc::clone(&ctx.on_process_signal);
     term_btn.connect_clicked(move |_| {
-        on_term(pid_t, name_t.clone(), false);
+        on_term(target, name_t.clone(), false);
     });
 
-    let kill_btn = gtk4::Button::with_label(if armed {
+    let kill_btn = gtk4::Button::with_label(if prompt.is_some_and(|p| p.force) {
         tr(locale, "再次确认强制终止", "Confirm Force Kill")
     } else {
         tr(locale, "强制终止 (Shift+Enter)", "Force Kill (Shift+Enter)")
     });
     kill_btn.add_css_class("destructive");
-    let pid_k = proc.pid;
     let name_k = proc.name.clone();
     let on_kill = Rc::clone(&ctx.on_process_signal);
     kill_btn.connect_clicked(move |_| {
-        on_kill(pid_k, name_k.clone(), true);
+        on_kill(target, name_k.clone(), true);
     });
     preview_box.append(&action_footer(&term_btn, Some(&kill_btn)));
 }

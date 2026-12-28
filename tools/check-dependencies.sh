@@ -29,6 +29,7 @@ audit_dependency_tree() {
             stage:tokio|stage:tiny-skia|stage:cairo|stage:cairo-*|stage:pango*|stage:gdk-pixbuf*|stage:libmpv*|stage:glycin*|stage:libglycin*|\
             stage:niridesk-ipc|stage:niridesk-sys|stage:niridesk-backdrop|\
             fs:tokio|fs:niridesk-*|fs:wayland-*|protocol:tokio|protocol:niridesk-*|protocol:wayland-*|wayland:tokio|\
+            process:tokio|process:wayland-*|process:niridesk-sys|process:niridesk-ipc|process:niridesk-design|process:zbus|process:reqwest|\
             sys:niridesk-wallpaperd|sys:wayland-*|sys:niridesk-wayland|\
             ipc:niridesk-wallpaperd|ipc:wayland-*|ipc:niridesk-wayland|\
             *:gtk4|*:gtk4-sys|*:gdk4|*:gdk4-sys|*:libadwaita|*:libadwaita-sys)
@@ -62,7 +63,7 @@ test_dependency_boundaries() {
     local fixture component dep tree
     local -a blocked=(
         workspace:bindgen workspace:cmake workspace:libddcutil-sys
-        fs:niridesk-sys protocol:tokio wayland:tokio ipc:wayland-client sys:niridesk-wallpaperd
+        fs:niridesk-sys process:tokio process:niridesk-sys process:gtk4 protocol:tokio wayland:tokio ipc:wayland-client sys:niridesk-wallpaperd
         stage:tokio stage:niridesk-ipc stage:tiny-skia stage:gdk-pixbuf-sys stage:cairo-rs
         stage:pango-sys stage:libglycin-sys stage:libmpv2-sys
         backdrop:gtk4 greeter:libadwaita lock:gdk4-sys
@@ -88,7 +89,7 @@ test_dependency_boundaries() {
 }
 
 test_dependency_boundaries
-for name in workspace fs protocol wayland ipc sys stage backdrop greeter lock; do
+for name in workspace fs process protocol wayland ipc sys stage backdrop greeter lock; do
     check_dependency_tree "$name"
 done
 printf 'Rust runtime dependency boundaries verified.\n'

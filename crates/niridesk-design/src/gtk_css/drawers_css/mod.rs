@@ -1,4 +1,4 @@
-//! 10-Domain Studio, tactile sliders, Omni-Ray launcher, Micro-OSD/lock/power popovers,
+//! Studio, tactile sliders, Omni-Ray launcher, Micro-OSD/lock/power popovers,
 //! native GTK4 stock controls, and extended spatial shell widget CSS template section.
 //!
 //! ## What This Module Owns
@@ -61,7 +61,7 @@ const fn concat_parts<const N: usize>(parts: &[&str]) -> [u8; N] {
 const TOTAL_LEN: usize = total_len(&PARTS);
 const CONCAT_BYTES: [u8; TOTAL_LEN] = concat_parts(&PARTS);
 
-/// Full flattened-template CSS section covering 10-Domain Studio, tactile sliders, Omni-Ray
+/// Full flattened-template CSS section covering Studio, tactile sliders, Omni-Ray
 /// launcher, Micro-OSD/lock/power popovers, native GTK4 stock controls, and extended spatial
 /// shell widget classes.
 pub(super) const DRAWERS_AND_STOCK_CSS: &str = match core::str::from_utf8(&CONCAT_BYTES) {

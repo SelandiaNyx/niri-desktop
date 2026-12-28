@@ -281,7 +281,7 @@ impl OmniRaySurface {
         }
 
         let file_gen = self.file_search_gen.load(Ordering::Relaxed);
-        let armed_pid = self.sigkill_armed_pid.get();
+        let pending = self.pending_signal.get();
         let ocr_busy = self.ocr_busy_clip_id.get();
         let next_key = (
             active_mode,
@@ -290,7 +290,7 @@ impl OmniRaySurface {
             model.omni_data_gen,
             loc,
             file_gen,
-            armed_pid,
+            pending,
             ocr_busy,
         );
         let prev_key = self.last_render_key.borrow().clone();
@@ -369,7 +369,7 @@ impl OmniRaySurface {
             &app_icons,
             loc,
             now_ms,
-            armed_pid,
+            pending,
             &self.ui_tx,
         );
 
@@ -377,7 +377,7 @@ impl OmniRaySurface {
 
         let mut ctx = self.preview_ctx_base.clone();
         ctx.current_rail_style = self.current_rail_style.get();
-        ctx.sigkill_armed_pid = armed_pid;
+        ctx.pending_signal = pending;
         ctx.ocr_busy_clip_id = ocr_busy;
 
         let target_idx = if let Some(cid) = prev_clip_id {
@@ -478,7 +478,7 @@ impl OmniRaySurface {
         let eff_mode = effective_omni_mode(self.mode.get(), self.search_entry.text().trim());
         let mut ctx = self.preview_ctx_base.clone();
         ctx.current_rail_style = self.current_rail_style.get();
-        ctx.sigkill_armed_pid = self.sigkill_armed_pid.get();
+        ctx.pending_signal = self.pending_signal.get();
         ctx.ocr_busy_clip_id = self.ocr_busy_clip_id.get();
         render_preview_pane(
             &self.preview_box,
