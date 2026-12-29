@@ -16,5 +16,6 @@ mod units_card;
 mod widget_tests;
 
 pub(super) use boot_profile::build_boot_profile_card;
+pub(in crate::domains) use inspector_and_badges::build_unit_inspector_button;
 pub(crate) use units_card::build_package_services;
 pub(super) use units_card::{attach_timers, build_systemd_units_card};

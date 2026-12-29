@@ -17,8 +17,8 @@ use super::types_and_encode::{
     MAX_NM_ACTIVE_CONNECTIONS, MAX_NM_ADDR_ENTRIES, MAX_NM_CONN_NAME_CHARS, MAX_NM_DEVICES,
     MAX_NM_DNS_SERVERS, MAX_NM_FIELD_CHARS, MAX_NM_SAVED_CONNECTIONS, NM_ACTIVE_IFACE, NM_BUS,
     NM_CONN_IFACE, NM_DEVICE_IFACE, NM_IFACE, NM_IP4_IFACE, NM_IP6_IFACE, NM_MUTATE_TIMEOUT,
-    NM_PATH, NM_PROBE_TIMEOUT, NM_SETTINGS_IFACE, NM_SETTINGS_PATH, NmSettingsMap,
-    apply_dns_to_settings_map, classify_nm_dbus_err, encode_ipv4_dns_u32, encode_ipv6_dns_bytes,
+    NM_PATH, NM_PROBE_TIMEOUT, NM_SETTINGS_IFACE, NM_SETTINGS_PATH,
+    classify_nm_dbus_err, encode_ipv4_dns_u32, encode_ipv6_dns_bytes,
     extract_address_data, extract_nameserver_data, is_uuid_or_path_active, is_valid_obj_path,
     nm_active_state_slug, nm_device_state_slug, nm_device_type_slug,
     validate_nm_connection_name_dbus, validate_nm_uuid,
@@ -373,49 +373,6 @@ fn nm_connection_name_validator_checks_bidi_controls_whitespace_and_utf8_byte_ca
             ch as u32
         );
     }
-}
-
-#[test]
-fn mutates_nm_settings_map_preserving_unrelated_keys_and_handling_all_dns_combos() {
-    let mut map = NmSettingsMap::new();
-    let mut ipv4 = NmVariantMap::new();
-    ipv4.insert("dns-data".to_string(), owned_str("legacy"));
-    ipv4.insert("method".to_string(), owned_str("manual"));
-    map.insert("ipv4".to_string(), ipv4);
-    let mut ipv6 = NmVariantMap::new();
-    ipv6.insert("dns-data".to_string(), owned_str("legacy-v6"));
-    ipv6.insert("method".to_string(), owned_str("auto"));
-    map.insert("ipv6".to_string(), ipv6);
-
-    // Dual-stack DNS replaces `dns-data`, preserves `method`, sets `ignore-auto-dns = true`.
-    apply_dns_to_settings_map(
-        &mut map,
-        encode_ipv4_dns_u32(&["1.1.1.1"]),
-        encode_ipv6_dns_bytes(&["2606:4700:4700::1111"]),
-    );
-    assert!(!map["ipv4"].contains_key("dns-data"));
-    assert_eq!(String::try_from(map["ipv4"]["method"].clone()).unwrap(), "manual");
-    assert!(bool::try_from(map["ipv4"]["ignore-auto-dns"].clone()).unwrap());
-    assert!(!map["ipv6"].contains_key("dns-data"));
-    assert_eq!(String::try_from(map["ipv6"]["method"].clone()).unwrap(), "auto");
-    assert!(bool::try_from(map["ipv6"]["ignore-auto-dns"].clone()).unwrap());
-
-    // IPv4-only still sets `ignore-auto-dns = true` on both families.
-    apply_dns_to_settings_map(&mut map, encode_ipv4_dns_u32(&["9.9.9.9"]), Vec::new());
-    assert!(bool::try_from(map["ipv4"]["ignore-auto-dns"].clone()).unwrap());
-    assert!(bool::try_from(map["ipv6"]["ignore-auto-dns"].clone()).unwrap());
-
-    // IPv6-only still sets `ignore-auto-dns = true` on both families.
-    apply_dns_to_settings_map(&mut map, Vec::new(), encode_ipv6_dns_bytes(&["::1"]));
-    assert!(bool::try_from(map["ipv4"]["ignore-auto-dns"].clone()).unwrap());
-    assert!(bool::try_from(map["ipv6"]["ignore-auto-dns"].clone()).unwrap());
-
-    // Clearing both resets `ignore-auto-dns = false`.
-    apply_dns_to_settings_map(&mut map, Vec::new(), Vec::new());
-    assert!(!bool::try_from(map["ipv4"]["ignore-auto-dns"].clone()).unwrap());
-    assert!(!bool::try_from(map["ipv6"]["ignore-auto-dns"].clone()).unwrap());
-    assert!(map["ipv4"].contains_key("dns"));
-    assert!(map["ipv6"].contains_key("dns"));
 }
 
 #[test]

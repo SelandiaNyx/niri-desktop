@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
+use niridesk_sys::net_control::requires_remote_review;
 use niridesk_sys::{
     ServiceError,
     SystemdUnitAction::{self, *},
@@ -113,64 +114,80 @@ fn make_row(view: &Rc<View>, row: &Row) -> gtk4::Box {
             line.append(&button);
         }
     };
-    let runtime = if svc.active_state == "active" {
-        if svc.unit.ends_with(".timer") {
-            &[Stop][..]
-        } else {
-            &[Restart, Stop][..]
-        }
+    // The service grid, package details and timers must not offer actions
+    // that cannot pass the remote session gate. Keep inspection available.
+    if requires_remote_review(&svc.unit, svc.user_scope)
+        || row
+            .schedule
+            .as_ref()
+            .is_some_and(|timer| requires_remote_review(&timer.activates, svc.user_scope))
+    {
+        let button = make_pill_button(tr(loc, "远程服务", "Remote services"), false);
+        let coord = view.coord.clone();
+        button.connect_clicked(move |_| {
+            coord.navigate_to(niridesk_ipc::StudioTab::NetworkRemote, "net-remote");
+        });
+        append(button);
     } else {
-        &[Start][..]
-    };
-    if matches!(view.source, Source::Timers) {
-        append(action_button(
-            view,
-            row,
-            Intent::RunTimer,
-            tr(loc, "立即执行", "Run now"),
-            None,
-        ));
-    }
-    for &action in runtime {
-        let blocked = if matches!(en, Some("masked" | "masked-runtime")) {
-            reason
-        } else if matches!(
-            svc.active_state.as_str(),
-            "activating" | "deactivating" | "reloading"
-        ) {
-            Some(tr(
-                loc,
-                "状态正在变化，请稍后刷新。",
-                "State is changing. Refresh shortly.",
-            ))
+        let runtime = if svc.active_state == "active" {
+            if svc.unit.ends_with(".timer") {
+                &[Stop][..]
+            } else {
+                &[Restart, Stop][..]
+            }
         } else {
-            None
+            &[Start][..]
         };
-        append(action_button(
-            view,
-            row,
-            Intent::Action(action),
-            action_label(action, loc),
-            blocked,
-        ));
-    }
-    if en.is_none() {
-        append(action_button(
-            view,
-            row,
-            Intent::Startup,
-            tr(loc, "自启设置", "Startup"),
-            None,
-        ));
-    } else {
-        let action = if enabled { Disable } else { Enable };
-        append(action_button(
-            view,
-            row,
-            Intent::Action(action),
-            action_label(action, loc),
-            reason,
-        ));
+        if matches!(view.source, Source::Timers) {
+            append(action_button(
+                view,
+                row,
+                Intent::RunTimer,
+                tr(loc, "立即执行", "Run now"),
+                None,
+            ));
+        }
+        for &action in runtime {
+            let blocked = if matches!(en, Some("masked" | "masked-runtime")) {
+                reason
+            } else if matches!(
+                svc.active_state.as_str(),
+                "activating" | "deactivating" | "reloading"
+            ) {
+                Some(tr(
+                    loc,
+                    "状态正在变化，请稍后刷新。",
+                    "State is changing. Refresh shortly.",
+                ))
+            } else {
+                None
+            };
+            append(action_button(
+                view,
+                row,
+                Intent::Action(action),
+                action_label(action, loc),
+                blocked,
+            ));
+        }
+        if en.is_none() {
+            append(action_button(
+                view,
+                row,
+                Intent::Startup,
+                tr(loc, "自启设置", "Startup"),
+                None,
+            ));
+        } else {
+            let action = if enabled { Disable } else { Enable };
+            append(action_button(
+                view,
+                row,
+                Intent::Action(action),
+                action_label(action, loc),
+                reason,
+            ));
+        }
     }
     if let Some(logs) = &view.logs {
         let button = make_pill_button(tr(loc, "日志", "Logs"), false);
@@ -242,4 +259,95 @@ fn action_button(
         });
     }
     button
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::super::{catalog::Inventory, units_card::attach};
+    use super::*;
+    use crate::{domains::DomainCoordinator, runtime::StudioRuntime};
+    use niridesk_ipc::{StudioTab, UiLocale};
+    use niridesk_sys::{
+        ServiceCatalog, ServiceEntry, SystemdServiceInfo, TimerScope, parse_timers_json,
+    };
+
+    fn labels(widget: &gtk4::Widget, out: &mut Vec<String>) {
+        if let Some(button) = widget.downcast_ref::<gtk4::Button>()
+            && let Some(label) = button.label()
+        {
+            out.push(label.to_string());
+        }
+        let mut child = widget.first_child();
+        while let Some(item) = child {
+            child = item.next_sibling();
+            labels(&item, out);
+        }
+    }
+
+    #[test]
+    fn protected_rows_link_to_review_and_keep_inspection_without_mutation_buttons() {
+        // Never map or activate a unit. Supply synthetic inventory and schedule data.
+        crate::run_on_adw_test_thread(|| {
+            let host = gtk4::Overlay::new();
+            let coord = DomainCoordinator::new(
+                libadwaita::ToastOverlay::new(),
+                host.clone(),
+                StudioTab::StorageServices,
+            );
+            let (runtime, _) = StudioRuntime::initialize_fast(true).unwrap();
+            for loc in UiLocale::ALL {
+                for (unit, user) in [
+                    ("sshd.service", false),
+                    ("tailscaled.service", false),
+                    ("xdg-desktop-portal.service", true),
+                    ("nightly.timer", false),
+                ] {
+                    let source = if unit.ends_with(".timer") {
+                        Source::Timers
+                    } else {
+                        Source::Services
+                    };
+                    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+                    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+                    let view = attach(&runtime, &coord, loc, source.clone(), None, &actions, &body);
+                    let entries = vec![ServiceEntry {
+                        service: SystemdServiceInfo {
+                            unit: unit.into(),
+                            user_scope: user,
+                            load_state: "loaded".into(),
+                            active_state: "active".into(),
+                            sub_state: "running".into(),
+                            description: String::new(),
+                        },
+                        enablement: Some("disabled".into()),
+                    }];
+                    let catalog = ServiceCatalog {
+                        entries,
+                        runtime_available: true,
+                        files_available: true,
+                        last_install_change: None,
+                    };
+                    let schedules = parse_timers_json(
+                        r#"[{"unit":"nightly.timer","activates":"sshd.service"}]"#,
+                        TimerScope::System,
+                        0,
+                    )
+                    .unwrap();
+                    let inventory = Inventory::build(catalog, &source, user, Some(schedules), loc);
+                    let row = make_row(&view, &inventory.rows[0]);
+                    let mut buttons = vec![];
+                    labels(row.upcast_ref(), &mut buttons);
+                    assert_eq!(
+                        buttons,
+                        [
+                            tr(loc, "远程服务", "Remote services"),
+                            tr(loc, "定义", "Unit")
+                        ]
+                    );
+                    assert!(row.measure(gtk4::Orientation::Horizontal, -1).0 <= 728);
+                }
+                eprintln!("REMOTE_ROUTES_GTK_COMPLETED");
+            }
+        });
+    }
 }

@@ -6,10 +6,12 @@
 //! - [`probe_and_parse`]: NetworkManager D-Bus / sysfs fallback probing, bounded `/etc/resolv.conf`
 //!   reads, and `nmcli device show` parsing (including `IP6.DNS`).
 //! - [`dns_and_remote`]: dual-stack & IPv6-only DNS preset matching (leak-aware), `nmcli` arg
-//!   validation, Polkit-gated `sshd`/`tailscaled`, and user `xdg-desktop-portal` restart.
+//!   validation and NetworkManager settings.
+//! - [`remote`]: package-bound SSH and Tailscale transactions, read-only portal state.
 
 mod dns_and_remote;
 mod probe_and_parse;
+mod remote;
 
 #[cfg(test)]
 mod tests;
@@ -17,14 +19,16 @@ mod tests;
 use serde::{Deserialize, Serialize};
 
 pub use dns_and_remote::{
-    apply_nm_connection_dns, build_nmcli_dns_modify_args, build_remote_service_polkit_args,
-    control_remote_service_via_polkit, detect_matching_dns_preset, is_remote_service_installed,
-    restart_xdg_portal_user,
+    build_nmcli_dns_modify_args, detect_matching_dns_preset,
 };
+pub use niridesk_config::services::requires_remote_review;
 pub use probe_and_parse::{
     parse_nmcli_device_show, parse_resolv_conf_nameservers, primary_active_nm_connection,
     probe_network_interfaces, select_display_interfaces,
 };
+pub(crate) use remote::RemoteGate;
+pub(crate) use remote::can_edit_dns_locally;
+pub use remote::{RemoteChange, RemoteField, RemoteIssue, RemotePanel, RemoteStatus, RemoteValue};
 
 /// Strictly allowlisted system remote-access units controllable via Polkit.
 pub const ALLOWED_REMOTE_SERVICE_UNITS: &[&str] = &["sshd.service", "tailscaled.service"];
@@ -97,6 +101,13 @@ pub enum RemoteServiceKind {
 
 impl RemoteServiceKind {
     pub const ALL: [Self; 2] = [Self::Sshd, Self::Tailscaled];
+
+    pub const fn package(self) -> &'static str {
+        match self {
+            Self::Sshd => "openssh",
+            Self::Tailscaled => "tailscale",
+        }
+    }
 
     /// Return the canonical systemd unit name for this remote service.
     pub const fn unit_name(&self) -> &'static str {

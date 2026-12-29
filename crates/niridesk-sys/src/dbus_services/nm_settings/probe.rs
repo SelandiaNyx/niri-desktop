@@ -9,8 +9,8 @@ use super::types_and_encode::{
     MAX_NM_ACTIVE_CONNECTIONS, MAX_NM_CONN_NAME_CHARS, MAX_NM_DEVICES, MAX_NM_DNS_SERVERS,
     MAX_NM_FIELD_CHARS, MAX_NM_SAVED_CONNECTIONS, NM_ACTIVE_IFACE, NM_BUS, NM_CONN_IFACE,
     NM_DEVICE_IFACE, NM_IFACE, NM_IP4_IFACE, NM_IP6_IFACE, NM_PATH, NM_PROBE_TIMEOUT,
-    NM_SETTINGS_IFACE, NM_SETTINGS_PATH, NmSettingsMap, classify_nm_dbus_err,
-    extract_address_data, extract_nameserver_data, is_valid_obj_path, nm_active_state_slug,
+    NM_SETTINGS_IFACE, NM_SETTINGS_PATH, NmSettingsMap, classify_nm_dbus_err, extract_address_data,
+    extract_nameserver_data, ipv6_nameservers, is_valid_obj_path, nm_active_state_slug,
     nm_device_state_slug, nm_device_type_slug,
 };
 use crate::net_advanced::NmSavedConnection;
@@ -55,10 +55,12 @@ pub async fn probe_nm_devices_dbus() -> Result<Vec<NetworkInterfaceSummary>, Sys
             );
             let mac = (!hw_addr.is_empty()).then_some(hw_addr);
 
-            let connection = match dev.get_property::<OwnedObjectPath>("ActiveConnection").await {
+            let connection = match dev
+                .get_property::<OwnedObjectPath>("ActiveConnection")
+                .await
+            {
                 Ok(apath) if is_valid_obj_path(&apath) => {
-                    if let Ok(ap) =
-                        Proxy::new(&conn, NM_BUS, apath.as_str(), NM_ACTIVE_IFACE).await
+                    if let Ok(ap) = Proxy::new(&conn, NM_BUS, apath.as_str(), NM_ACTIVE_IFACE).await
                     {
                         sanitize_display_text(
                             &ap.get_property::<String>("Id").await.unwrap_or_default(),
@@ -116,11 +118,8 @@ pub async fn probe_nm_devices_dbus() -> Result<Vec<NetworkInterfaceSummary>, Sys
                 {
                     ipv6_addrs = extract_address_data(addrs);
                 }
-                if let Ok(ns) = ip6
-                    .get_property::<Vec<HashMap<String, OwnedVariant>>>("NameserverData")
-                    .await
-                {
-                    for s in extract_nameserver_data(ns) {
+                if let Some(ns) = ipv6_nameservers(&ip6).await {
+                    for s in ns.into_iter().map(|ip| ip.to_string()) {
                         if dns_servers.len() >= MAX_NM_DNS_SERVERS {
                             break;
                         }
@@ -271,9 +270,11 @@ pub async fn probe_nm_saved_connections_dbus() -> Result<Vec<NmSavedConnection>,
             });
         }
         list.sort_by(|a, b| {
-            b.is_active
-                .cmp(&a.is_active)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            b.is_active.cmp(&a.is_active).then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
         });
         Ok(list)
     })

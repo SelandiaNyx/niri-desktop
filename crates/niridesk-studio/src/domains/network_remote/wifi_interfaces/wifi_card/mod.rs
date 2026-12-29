@@ -1,15 +1,6 @@
-//! Card `"net-wifi"` builder (Wi-Fi radio, SSIDs, active interfaces, and 5-tier DNS presets) for
-//! `network_remote::wifi_interfaces`.
-//!
-//! - **Submodules**:
-//!   - `mod.rs`: Card shell, telemetry strip, Wi-Fi radio row, `connect_destroy` cleanup & wiring.
-//!   - `weak_widgets.rs`: `WeakWifiWidgets`, `WeakInterfaceWidgets`, pure display/DNS helpers, and
-//!     weak-ref UI renderers (zero strong GTK reference cycles).
-//!   - `dns_section.rs`: Active interfaces list, 5-tier DNS segmented control (`WeakSegmentedControl`),
-//!     monotonic `iface_refresh_gen` guard, and confirmation dialogs.
-//!   - `tests.rs`: Focused unit tests for DNS inference, Bidi sanitization, and single-language copy.
-//! - **UI Design Freeze**: Preserves 100% identical widget tree, CSS classes, tooltips, accessible
-//!   relations/properties, and copy.
+//! Existing net-wifi card. Wi-Fi radio and interface discovery remain
+//! separate from the DNS editor. The editor never assumes that an interface
+//! with a gateway is the user's intended connection.
 
 mod dns_section;
 mod weak_widgets;
@@ -173,8 +164,7 @@ pub(in crate::domains::network_remote) fn build_wifi_and_interfaces_card(
     configure_ellipsize(&net_feedback_lbl, 92);
     net_body.append(&net_feedback_lbl);
 
-    let (iface_holder, render_iface_slot) =
-        build_interfaces_and_dns_section(&net_card, &net_body, runtime, coord, sync_hooks, loc);
+    let iface_holder = build_interfaces_and_dns_section(&net_body, runtime, coord, sync_hooks, loc);
 
     let render_net_slot: NetUiRendererSlot = Rc::new(RefCell::new(None));
     let render_net_weak: NetUiRendererWeakSlot = Rc::downgrade(&render_net_slot);
@@ -217,7 +207,6 @@ pub(in crate::domains::network_remote) fn build_wifi_and_interfaces_card(
             *slot_clear.borrow_mut() = None;
             *iface_holder.borrow_mut() = None;
             *hook_slot.borrow_mut() = None;
-            *render_iface_slot.borrow_mut() = None;
         });
     }
 

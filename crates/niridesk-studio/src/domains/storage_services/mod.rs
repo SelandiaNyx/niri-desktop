@@ -31,6 +31,7 @@ mod disks_mounts;
 mod journal_logs;
 mod snapper_coredump_ui;
 mod systemd_units;
+pub(in crate::domains) use systemd_units::build_unit_inspector_button;
 pub(crate) use systemd_units::build_package_services;
 mod timers_panel;
 mod zram_maint;

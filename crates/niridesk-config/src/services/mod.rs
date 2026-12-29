@@ -19,7 +19,7 @@ pub use install::{InstallProof, prove as prove_install};
 pub use policy::{
     PROTECTED_CRITICAL_SYSTEM_TIMERS, check, check_service_action,
     is_protected_critical_system_unit, is_restart_fatal_system_unit, is_valid_systemd_unit_name,
-    protects_session, template_name,
+    protects_session, requires_remote_review, template_name,
 };
 pub use request::{Request, VERSION};
 use serde::{Deserialize, Serialize};

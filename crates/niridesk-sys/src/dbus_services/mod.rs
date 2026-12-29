@@ -41,7 +41,7 @@ pub use network_manager::{
     NetworkManagerClient, NetworkStatus, WifiAccessPoint, WifiSecurity, classify_nm_wifi_security,
 };
 pub use nm_settings::{
-    apply_nm_connection_dns_dbus, delete_nm_saved_connection_dbus, probe_nm_devices_dbus,
+    delete_nm_saved_connection_dbus, probe_nm_devices_dbus,
     probe_nm_saved_connections_dbus, set_nm_connection_active_dbus,
     set_nm_connection_autoconnect_dbus,
 };

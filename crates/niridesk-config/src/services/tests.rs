@@ -4,6 +4,8 @@
 use super::*;
 use crate::proof;
 
+mod remote;
+
 fn record(unit: &str) -> (Target, Snapshot) {
     let target = Target {
         unit: unit.into(),

@@ -1,12 +1,13 @@
 //! Pure-Rust unit tests for `network_remote::wifi_interfaces::wifi_card` helpers:
-//! DNS preset inference, NM display/error text sanitization, and locale-pure subtitles.
+//! DNS address recognition, NM display/error text sanitization, and locale-pure subtitles.
 
 use niridesk_design::{UiLocale as DesignLocale, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{DnsPreset, NetworkInterfaceSummary};
 
+use super::super::helpers::infer_effective_dns_preset;
 use super::weak_widgets::{
-    format_wifi_hardware_subtitle, infer_effective_dns_preset, sanitize_nm_display_name,
+    format_wifi_hardware_subtitle, sanitize_nm_display_name,
     sanitize_nm_error_text,
 };
 
@@ -38,18 +39,18 @@ fn mock_iface(gateway: Option<&str>, dns: &[&str]) -> NetworkInterfaceSummary {
 }
 
 #[test]
-fn infer_effective_dns_preset_handles_known_router_dhcp_and_custom_multi_dns() {
+fn infer_effective_dns_preset_handles_known_servers_without_guessing_dhcp() {
     assert_eq!(
         infer_effective_dns_preset(&mock_iface(Some("192.168.1.1"), &["1.1.1.1", "1.0.0.1"])),
         Some(DnsPreset::Cloudflare)
     );
     assert_eq!(
         infer_effective_dns_preset(&mock_iface(Some("192.168.1.1"), &[])),
-        Some(DnsPreset::AutomaticDhcp)
+        None
     );
     assert_eq!(
         infer_effective_dns_preset(&mock_iface(Some("192.168.1.1"), &["192.168.1.1"])),
-        Some(DnsPreset::AutomaticDhcp)
+        None
     );
     // Custom multi-server DNS must not be mislabelled as AutomaticDhcp.
     assert_eq!(
@@ -59,7 +60,7 @@ fn infer_effective_dns_preset_handles_known_router_dhcp_and_custom_multi_dns() {
 }
 
 #[test]
-fn infer_effective_dns_preset_matches_all_five_presets_v4_v6_and_dual_stack() {
+fn infer_effective_dns_preset_matches_static_presets_v4_v6_and_dual_stack() {
     for preset in [
         DnsPreset::Cloudflare,
         DnsPreset::Quad9,
@@ -87,10 +88,10 @@ fn infer_effective_dns_preset_matches_all_five_presets_v4_v6_and_dual_stack() {
         );
     }
 
-    // Empty DNS list infers AutomaticDhcp even without a gateway address.
+    // An empty list alone cannot establish DHCP policy.
     assert_eq!(
         infer_effective_dns_preset(&mock_iface(None, &[])),
-        Some(DnsPreset::AutomaticDhcp)
+        None
     );
 }
 
@@ -178,18 +179,18 @@ fn infer_effective_dns_preset_handles_whitespace_entries() {
         infer_effective_dns_preset(&mock_iface(Some(""), &["192.168.1.1"])),
         None
     );
-    // Surrounding whitespace on DNS and/or gateway still matches single-gateway AutomaticDhcp.
+    // A gateway is not evidence of DHCP, even when the strings normalize identically.
     assert_eq!(
         infer_effective_dns_preset(&mock_iface(Some("192.168.1.1"), &[" 192.168.1.1 "])),
-        Some(DnsPreset::AutomaticDhcp)
+        None
     );
     assert_eq!(
         infer_effective_dns_preset(&mock_iface(Some(" 192.168.1.1\n"), &["\t192.168.1.1 "])),
-        Some(DnsPreset::AutomaticDhcp)
+        None
     );
     assert_eq!(
         infer_effective_dns_preset(&mock_iface(Some("  192.168.1.1 "), &["192.168.1.1"])),
-        Some(DnsPreset::AutomaticDhcp)
+        None
     );
 }
 

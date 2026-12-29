@@ -16,6 +16,9 @@ use super::{ServiceError, ServiceStatus, check_service_action};
 use crate::system_ops::SystemdUnitAction::{self, *};
 use niridesk_config::services::{Request, check};
 
+mod remote;
+pub(crate) use remote::{apply_remote_action, review_remote_action, review_remote_undo};
+
 /// Public, immutable review ticket. Only this module can construct one.
 #[derive(Clone, Debug)]
 pub struct ServicePlan {
@@ -128,6 +131,9 @@ pub(super) async fn prepare(
     action: Option<SystemdUnitAction>,
 ) -> Result<ServicePlan, ServiceError> {
     check_service_action(unit, user, action.unwrap_or(Enable))?;
+    if remote::managed(unit, user) {
+        return Err(ServiceError::Protected);
+    }
     if let Some(pkg) = package {
         crate::validate_arch_package_name(pkg).map_err(|_| ServiceError::Package)?;
     }
@@ -146,13 +152,22 @@ pub(super) async fn prepare(
             Enable
         }
     });
+    reviewed(target, action, before, false)
+}
+
+fn reviewed(
+    target: Target,
+    action: SystemdUnitAction,
+    before: Snapshot,
+    requires_gate: bool,
+) -> Result<ServicePlan, ServiceError> {
     check(&target, action, &before)?;
     Ok(ServicePlan {
         target,
         action,
         before,
         requires_receipt: false,
-        requires_gate: false,
+        requires_gate,
         application: None,
         timer: None,
     })
@@ -178,6 +193,9 @@ pub(super) async fn prepare_trigger(
         package: None,
     };
     let view = manager.observe(&target, false).await?;
+    if remote::involves(&target, &view) {
+        return Err(ServiceError::Protected);
+    }
     if view.pending {
         return Err(ServiceError::Busy);
     }
@@ -368,7 +386,7 @@ pub(super) async fn execute_guarded(
 }
 
 pub async fn apply_service_action(plan: ServicePlan) -> ServiceOutcome {
-    submit(plan, false, async { Ok(()) }).await
+    submit(plan, remote::Scope::General, async { Ok(()) }).await
 }
 
 /// Additional domain guards execute after authentication and immediately
@@ -378,7 +396,7 @@ pub(crate) async fn apply_service_action_guarded(
     plan: ServicePlan,
     gate: impl Future<Output = Result<(), ServiceError>> + Send,
 ) -> ServiceOutcome {
-    submit(plan, true, gate).await
+    submit(plan, remote::Scope::Guarded, gate).await
 }
 
 // The system helper re-reads its target after COMMIT. A user manager has no
@@ -409,9 +427,13 @@ async fn final_guard(
 
 async fn submit(
     plan: ServicePlan,
-    guarded: bool,
+    scope: remote::Scope,
     gate: impl Future<Output = Result<(), ServiceError>> + Send,
 ) -> ServiceOutcome {
+    if !scope.permits(&plan) {
+        return failed(ServiceError::Protected, None);
+    }
+    let guarded = !matches!(scope, remote::Scope::General);
     if plan.requires_gate && !guarded {
         return failed(ServiceError::Changed, None);
     }

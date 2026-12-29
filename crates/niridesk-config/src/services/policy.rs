@@ -65,6 +65,63 @@ pub fn is_restart_fatal_system_unit(unit: &str) -> bool {
     )
 }
 
+/// Never let ordinary service, package or timer controls mutate a listener
+/// or restart a sharing portal. Inspect actual manager aliases too. Only the
+/// dedicated card can prepare the two package-owned system services below.
+pub fn requires_remote_review(unit: &str, user: bool) -> bool {
+    let Some((stem, "service" | "socket" | "timer")) = unit.rsplit_once('.') else {
+        return false;
+    };
+    let base = stem.split_once('@').map_or(stem, |(base, _)| base);
+    if user {
+        base == "xdg-desktop-portal"
+            || base.starts_with("xdg-desktop-portal-")
+            || base == "plasma-xdg-desktop-portal-kde"
+    } else {
+        matches!(base, "ssh" | "sshd" | "tailscaled")
+    }
+}
+
+fn remote_policy(
+    target: &Target,
+    action: SystemdUnitAction,
+    view: &Snapshot,
+) -> Result<(), ServiceError> {
+    let affected = |name: &str| requires_remote_review(name, target.user);
+    if view.trigger_service.as_deref().is_some_and(affected) {
+        return Err(ServiceError::Protected);
+    }
+    if !affected(&target.unit) && !view.names.iter().any(|n| affected(n)) {
+        return Ok(());
+    }
+    let allowed = match (target.user, target.unit.as_str(), target.package.as_deref()) {
+        (false, "sshd.service", Some("openssh")) => view
+            .names
+            .iter()
+            .all(|n| matches!(n.as_str(), "sshd.service" | "ssh.service")),
+        (false, "tailscaled.service", Some("tailscale")) => {
+            view.names.len() == 1 && view.names.contains("tailscaled.service")
+        }
+        _ => false,
+    };
+    // The privileged verifier runs this policy again after authorization.
+    // An administrator's drop-in might replace ExecStart or the KillMode.
+    if !allowed
+        || !view.names.contains(&target.unit)
+        || !view.additions.is_empty()
+        || view.triggered
+        || view.oneshot
+        || action == SystemdUnitAction::Restart
+        || !matches!(
+            (view.status.active.as_str(), view.status.sub_state.as_str()),
+            ("active", "running") | ("inactive", "dead")
+        )
+    {
+        return Err(ServiceError::Protected);
+    }
+    Ok(())
+}
+
 pub fn is_protected_critical_system_unit(unit: &str) -> bool {
     let unit = unit.trim();
     is_restart_fatal_system_unit(unit)
@@ -166,6 +223,7 @@ pub fn check(
 ) -> Result<(), ServiceError> {
     use SystemdUnitAction::*;
     check_service_action(&target.unit, target.user, action)?;
+    remote_policy(target, action, view)?;
     if view.names.iter().any(|name| {
         protects_session(name, target.user, action)
             || (action.permanent() && protects_session(name, target.user, Disable))

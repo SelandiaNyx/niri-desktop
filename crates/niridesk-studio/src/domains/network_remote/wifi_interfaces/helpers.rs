@@ -81,38 +81,19 @@ pub(in crate::domains::network_remote) fn dns_preset_button_label(preset: DnsPre
 }
 
 pub(in crate::domains::network_remote) fn dns_preset_tooltip(preset: DnsPreset, locale: UiLocale) -> &'static str {
-    match (preset, locale) {
-        (DnsPreset::AutomaticDhcp, UiLocale::ZhCn) => {
-            "恢复使用路由器或 DHCP 自动分配的 DNS 服务器"
-        }
-        (DnsPreset::Cloudflare, UiLocale::ZhCn) => {
-            "将当前网络连接切换为 1.1.1.1 / 1.0.0.1 公共 DNS 解析"
-        }
-        (DnsPreset::Quad9, UiLocale::ZhCn) => {
-            "将当前网络连接切换为 9.9.9.9 / 149.112.112.112 安全防护 DNS"
-        }
-        (DnsPreset::Google, UiLocale::ZhCn) => {
-            "将当前网络连接切换为 8.8.8.8 / 8.8.4.4 公共 DNS 解析"
-        }
-        (DnsPreset::AliDns, UiLocale::ZhCn) => {
-            "将当前网络连接切换为 223.5.5.5 / 223.6.6.6 低延迟国内 DNS"
-        }
-        (DnsPreset::AutomaticDhcp, UiLocale::EnUs) => {
-            "Restore automatic DHCP-provided DNS servers"
-        }
-        (DnsPreset::Cloudflare, UiLocale::EnUs) => {
-            "Switch active connection to Cloudflare DNS (1.1.1.1 / 1.0.0.1)"
-        }
-        (DnsPreset::Quad9, UiLocale::EnUs) => {
-            "Switch active connection to Quad9 security DNS (9.9.9.9 / 149.112.112.112)"
-        }
-        (DnsPreset::Google, UiLocale::EnUs) => {
-            "Switch active connection to Google Public DNS (8.8.8.8 / 8.8.4.4)"
-        }
-        (DnsPreset::AliDns, UiLocale::EnUs) => {
-            "Switch active connection to AliDNS (223.5.5.5 / 223.6.6.6)"
-        }
+    match preset {
+        DnsPreset::AutomaticDhcp => tr(locale,"检查使用网络自动分配的 DNS","Review automatic DNS from this network"),
+        DnsPreset::Cloudflare => tr(locale,"检查 1.1.1.1 公共 DNS 预设","Review the Cloudflare DNS preset"),
+        DnsPreset::Quad9 => tr(locale,"检查 9.9.9.9 公共 DNS 预设","Review the Quad9 DNS preset"),
+        DnsPreset::Google => tr(locale,"检查谷歌公共 DNS 预设","Review the Google Public DNS preset"),
+        DnsPreset::AliDns => tr(locale,"检查阿里云公共 DNS 预设","Review the AliDNS preset"),
     }
+}
+
+/// Display-only match. A gateway, a blank list and a DHCP policy are
+/// distinct and cannot be inferred from one another.
+pub(super) fn infer_effective_dns_preset(iface:&niridesk_sys::NetworkInterfaceSummary)->Option<DnsPreset> {
+    niridesk_sys::detect_matching_dns_preset(&iface.dns_servers)
 }
 
 pub(in crate::domains::network_remote) fn interface_kind_label(kind: &str, locale: UiLocale) -> &'static str {

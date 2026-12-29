@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
-use zbus::{OwnedObjectPath, OwnedVariant, Variant};
+use zbus::{OwnedObjectPath, OwnedVariant};
 
 use super::super::{is_bidi_or_format_char, sanitize_display_text};
 use crate::system_ops::SystemOpsError;
@@ -112,9 +112,7 @@ pub(super) fn validate_nm_uuid(uuid: &str) -> Result<&str, SystemOpsError> {
     if clean.is_empty()
         || clean.len() > 64
         || clean.starts_with('-')
-        || !clean
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        || !clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     {
         return Err(SystemOpsError::Validation(format!(
             "invalid NetworkManager connection UUID: {uuid:?}"
@@ -162,7 +160,9 @@ pub(super) fn extract_address_data(list: Vec<HashMap<String, OwnedVariant>>) -> 
                 .and_then(|v| String::try_from(v.clone()).ok())
                 .map(|s| sanitize_display_text(&s, MAX_NM_FIELD_CHARS))
                 .filter(|s| !s.is_empty())?;
-            let prefix = entry.get("prefix").and_then(|v| u32::try_from(v.clone()).ok());
+            let prefix = entry
+                .get("prefix")
+                .and_then(|v| u32::try_from(v.clone()).ok());
             Some(match prefix {
                 Some(p) => format!("{addr}/{p}"),
                 None => addr,
@@ -186,28 +186,20 @@ pub(super) fn extract_nameserver_data(list: Vec<HashMap<String, OwnedVariant>>) 
         .collect()
 }
 
-pub(super) fn apply_dns_to_settings_map(
-    map: &mut NmSettingsMap,
-    v4_dns: Vec<u32>,
-    v6_dns: Vec<Vec<u8>>,
-) {
-    // Disable DHCP/RA auto DNS whenever either IPv4 or IPv6 static resolvers are supplied so
-    // IPv6-only presets never silently fall back to ISP nameservers.
-    let ignore_auto = !v4_dns.is_empty() || !v6_dns.is_empty();
-    if let Ok(v4_val) = Variant::from(v4_dns).try_to_owned()
-        && let Ok(ig_val) = Variant::from(ignore_auto).try_to_owned()
-    {
-        let sec = map.entry("ipv4".to_string()).or_default();
-        sec.remove("dns-data");
-        sec.insert("dns".to_string(), v4_val);
-        sec.insert("ignore-auto-dns".to_string(), ig_val);
+/// IP6Config exports Nameservers (aay), even when the family is disabled
+/// and the object only holds an empty list. NameserverData (aa{sv}) is
+/// specific to IP4Config. A malformed list cannot authorize a DNS edit.
+pub(super) async fn ipv6_nameservers(proxy: &zbus::Proxy<'_>) -> Option<Vec<Ipv6Addr>> {
+    let bytes: Vec<Vec<u8>> = proxy.get_property("Nameservers").await.ok()?;
+    decode_ipv6_nameservers(bytes)
+}
+
+pub(super) fn decode_ipv6_nameservers(bytes: Vec<Vec<u8>>) -> Option<Vec<Ipv6Addr>> {
+    if bytes.len() > MAX_NM_DNS_SERVERS {
+        return None;
     }
-    if let Ok(v6_val) = Variant::from(v6_dns).try_to_owned()
-        && let Ok(ig_val) = Variant::from(ignore_auto).try_to_owned()
-    {
-        let sec = map.entry("ipv6".to_string()).or_default();
-        sec.remove("dns-data");
-        sec.insert("dns".to_string(), v6_val);
-        sec.insert("ignore-auto-dns".to_string(), ig_val);
-    }
+    bytes
+        .into_iter()
+        .map(|v| <[u8; 16]>::try_from(v).ok().map(Ipv6Addr::from))
+        .collect()
 }

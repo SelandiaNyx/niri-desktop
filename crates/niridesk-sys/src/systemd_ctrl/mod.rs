@@ -26,11 +26,13 @@ pub use catalog::{
 };
 pub use snapshot::ServiceStatus;
 pub(crate) use snapshot::{ServiceRelations, observe_package_service};
-pub(crate) use transaction::apply_service_action_guarded;
 pub use transaction::{
     DesktopServiceScope, ServiceOutcome, ServicePlan, apply_service_action,
     prepare_package_service_action, prepare_service_action, prepare_service_enablement,
     prepare_service_undo, prepare_timer_run,
+};
+pub(crate) use transaction::{
+    apply_remote_action, apply_service_action_guarded, review_remote_action, review_remote_undo,
 };
 pub use transport::ServiceError;
 pub(crate) use transport::read as read_systemctl;

@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Network connections and remote access
+
+- Select an active interface before changing DNS. Apply a preset for this connection or save it for the next one. Review the observed servers and undo the last verified change while the window remains open.
+- Review the running state and startup policy of SSH and Tailscale separately. Changes require local session checks. A new remote session during authorization blocks the action.
+- Portal status stays read-only. Open sharing controls to inspect active casts.
+
 ### Power and wake settings
 
 - USB controls apply to one attached device. The shared model rules from earlier versions are left alone. ACPI wake switches are read-only.

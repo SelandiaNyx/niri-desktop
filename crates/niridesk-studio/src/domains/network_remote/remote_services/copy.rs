@@ -1,276 +1,365 @@
-//! Pure localized copy, badge/subtitle derivation, and Bidi-safe error sanitization for
-//! `network_remote::remote_services` (`"net-remote"`).
-//!
-//! - **Owns**: Tooltip, confirmation-dialog, and toast copy for `sshd.service` and
-//!   `tailscaled.service`; badge/subtitle state mapping; Unicode invisible/Bidi and control
-//!   sanitization for backend error strings surfaced in toast notifications.
-//! - **Does NOT own**: GTK widgets (`rows.rs`, `actions.rs`), async probing (`mod.rs`), or
-//!   systemd/Polkit mutations (`niridesk-sys`).
-//! - **Safety & invariants**: Pure functions only (zero GTK init, zero `unsafe`, zero panicking
-//!   paths). Whitespace runs including `\r`/`\n`/`\t` are collapsed *before* stripping control
-//!   characters so embedded newlines separate words rather than gluing tokens together.
-
-use niridesk_design::tr;
-use niridesk_ipc::UiLocale;
-use niridesk_sys::{RemoteSecurityReport, RemoteServiceKind, SystemOpsError};
+//! Localized decisions for the remote card. No manager output, address,
+//! key-agent path or remote session identifier is ever shown or logged.
 
 use crate::domains::BadgeKind;
+use niridesk_design::tr;
+use niridesk_ipc::UiLocale;
+use niridesk_sys::{
+    ServiceError,
+    net_control::{
+        RemoteChange,
+        RemoteField::{self, *},
+        RemoteIssue,
+        RemoteServiceKind::{self, *},
+        RemoteValue,
+    },
+};
 
-/// Max visible Unicode scalar values for sanitized backend error messages in toasts.
-pub(super) const REMOTE_ERROR_MAX_CHARS: usize = 240;
+pub(super) fn title(service: RemoteServiceKind, field: RemoteField, loc: UiLocale) -> &'static str {
+    match (service, field) {
+        (Sshd, Running) => tr(loc, "SSH 服务", "SSH service"),
+        (Sshd, Startup) => tr(loc, "SSH 开机自启", "SSH at startup"),
+        (Tailscaled, Running) => tr(loc, "Tailscale 服务", "Tailscale service"),
+        (Tailscaled, Startup) => tr(loc, "Tailscale 开机自启", "Tailscale at startup"),
+    }
+}
 
-pub(super) use crate::domains::sanitize::sanitize_error_text as sanitize_remote_error;
+pub(super) fn badge(
+    field: RemoteField,
+    value: RemoteValue,
+    loc: UiLocale,
+) -> (BadgeKind, &'static str) {
+    use RemoteValue::*;
+    match (field, value) {
+        (Running, On) => (BadgeKind::Ok, tr(loc, "运行中", "Running")),
+        (Running, Off) => (BadgeKind::Neutral, tr(loc, "已停止", "Stopped")),
+        (Startup, On) => (BadgeKind::Accent, tr(loc, "已启用", "Enabled")),
+        (Startup, Off) => (BadgeKind::Neutral, tr(loc, "已禁用", "Disabled")),
+        (_, Missing) => (BadgeKind::Neutral, tr(loc, "未找到", "Missing")),
+        (_, Unknown) => (BadgeKind::Warn, tr(loc, "未确认", "Unknown")),
+    }
+}
 
-/// Tooltip explaining the privileged Polkit action for a remote daemon toggle button.
+pub(super) fn description(
+    service: RemoteServiceKind,
+    field: RemoteField,
+    agent: bool,
+    loc: UiLocale,
+) -> &'static str {
+    match (service, field) {
+        (_, Startup) => tr(
+            loc,
+            "只更改开机策略，当前服务不受影响。",
+            "Only changes future startup. Current activity is unchanged.",
+        ),
+        (Sshd, Running) if agent => tr(
+            loc,
+            "会话已指定密钥代理，未验证代理是否可用。",
+            "A key agent is configured. Its availability was not tested.",
+        ),
+        (Sshd, Running) => tr(
+            loc,
+            "当前会话未指定密钥代理。",
+            "No key agent is configured for this session.",
+        ),
+        (Tailscaled, Running) => tr(
+            loc,
+            "这里只检查后台服务，未验证组网连接或登录状态。",
+            "Only the service is checked. Connectivity and sign-in are unverified.",
+        ),
+    }
+}
+
+pub(super) fn portal(loc: UiLocale) -> &'static str {
+    tr(
+        loc,
+        "门户状态无法确认是否正在共享屏幕，也无法判断远程输入权限。重启可能中断其他应用。",
+        "Portal status cannot confirm screen sharing or remote input access. Restarting it could interrupt other apps.",
+    )
+}
+
 pub(in crate::domains::network_remote) fn remote_service_tooltip(
-    service: RemoteServiceKind,
+    svc: RemoteServiceKind,
     enable: bool,
-    locale: UiLocale,
+    loc: UiLocale,
 ) -> &'static str {
-    match (service, enable, locale) {
-        (RemoteServiceKind::Sshd, true, UiLocale::ZhCn) => {
-            "通过 Polkit 授权启用并立即启动 sshd.service"
-        }
-        (RemoteServiceKind::Sshd, false, UiLocale::ZhCn) => {
-            "通过 Polkit 授权停用并关闭 sshd.service"
-        }
-        (RemoteServiceKind::Tailscaled, true, UiLocale::ZhCn) => {
-            "通过 Polkit 授权启用并立即启动 tailscaled.service"
-        }
-        (RemoteServiceKind::Tailscaled, false, UiLocale::ZhCn) => {
-            "通过 Polkit 授权停用并关闭 tailscaled.service"
-        }
-        (RemoteServiceKind::Sshd, true, UiLocale::EnUs) => {
-            "Enable and start sshd.service via Polkit"
-        }
-        (RemoteServiceKind::Sshd, false, UiLocale::EnUs) => {
-            "Disable and stop sshd.service via Polkit"
-        }
-        (RemoteServiceKind::Tailscaled, true, UiLocale::EnUs) => {
-            "Enable and start tailscaled.service via Polkit"
-        }
-        (RemoteServiceKind::Tailscaled, false, UiLocale::EnUs) => {
-            "Disable and stop tailscaled.service via Polkit"
-        }
+    match (svc, enable) {
+        (Sshd, true) => tr(
+            loc,
+            "立即启动 SSH，不更改开机策略。",
+            "Start SSH now without changing startup.",
+        ),
+        (Sshd, false) => tr(
+            loc,
+            "立即停止 SSH，不更改开机策略。",
+            "Stop SSH now without changing startup.",
+        ),
+        (Tailscaled, true) => tr(
+            loc,
+            "立即启动 Tailscale，不更改开机策略。",
+            "Start Tailscale now without changing startup.",
+        ),
+        (Tailscaled, false) => tr(
+            loc,
+            "立即停止 Tailscale，不更改开机策略。",
+            "Stop Tailscale now without changing startup.",
+        ),
     }
 }
 
-/// Confirmation dialog `(heading, body, accept_label)` before toggling a remote daemon.
+pub(super) fn startup_tip(svc: RemoteServiceKind, enable: bool, loc: UiLocale) -> &'static str {
+    match (svc, enable) {
+        (Sshd, true) => tr(loc, "开机时自动启动 SSH。", "Start SSH at boot."),
+        (Sshd, false) => tr(loc, "取消 SSH 开机自启。", "Disable SSH at startup."),
+        (Tailscaled, true) => tr(
+            loc,
+            "开机时自动启动 Tailscale。",
+            "Start Tailscale at boot.",
+        ),
+        (Tailscaled, false) => tr(
+            loc,
+            "取消 Tailscale 开机自启。",
+            "Disable Tailscale at startup.",
+        ),
+    }
+}
+
+type Dialog = (&'static str, &'static str, &'static str);
+
 pub(in crate::domains::network_remote) fn remote_service_confirm_copy(
-    service: RemoteServiceKind,
+    svc: RemoteServiceKind,
     enable: bool,
-    locale: UiLocale,
-) -> (&'static str, &'static str, &'static str) {
-    match (service, enable, locale) {
-        (RemoteServiceKind::Sshd, true, UiLocale::ZhCn) => (
-            "启用 SSH 远程登录服务？",
-            "将通过 Polkit 授权执行启用 sshd.service，允许远程通过 SSH 访问本机。是否继续？",
-            "授权启用",
+    loc: UiLocale,
+) -> Dialog {
+    let start = tr(loc, "启动", "Start");
+    let stop = tr(loc, "停止", "Stop");
+    match (svc, enable) {
+        (Sshd, true) => (
+            tr(loc, "现在启动 SSH 服务？", "Start SSH now?"),
+            tr(
+                loc,
+                "现有配置可能允许其他设备远程登录。不会更改防火墙、密钥或开机策略。",
+                "Other devices may be able to sign in under the current configuration. Firewall rules, keys and startup stay unchanged.",
+            ),
+            start,
         ),
-        (RemoteServiceKind::Sshd, false, UiLocale::ZhCn) => (
-            "停用 SSH 远程登录服务？",
-            "将通过 Polkit 授权停用 sshd.service 并关闭入站 SSH 监听。是否继续？",
-            "授权停用",
+        (Sshd, false) => (
+            tr(loc, "现在停止 SSH 服务？", "Stop SSH now?"),
+            tr(
+                loc,
+                "将停止接受新的 SSH 连接，现有连接或转发也可能中断。撤销只能重新启动服务，开机策略不变。",
+                "New SSH connections will stop. Existing sessions or forwarding may be interrupted. Undo only restarts the service. Startup stays unchanged.",
+            ),
+            stop,
         ),
-        (RemoteServiceKind::Tailscaled, true, UiLocale::ZhCn) => (
-            "启用 Tailscale 组网守护？",
-            "将通过 Polkit 授权启用并立即启动 tailscaled.service 守护进程。是否继续？",
-            "授权启用",
+        (Tailscaled, true) => (
+            tr(loc, "现在启动 Tailscale 服务？", "Start Tailscale now?"),
+            tr(
+                loc,
+                "可能重新连接已有网络并恢复原有访问权限，包括独立于系统 SSH 的远程登录。开机策略不变。",
+                "This may reconnect to an existing network and restore access, including Tailscale SSH independent of system SSH. Startup stays unchanged.",
+            ),
+            start,
         ),
-        (RemoteServiceKind::Tailscaled, false, UiLocale::ZhCn) => (
-            "停用 Tailscale 组网守护？",
-            "将通过 Polkit 授权停用 tailscaled.service 并断开虚拟组网隧道。是否继续？",
-            "授权停用",
-        ),
-        (RemoteServiceKind::Sshd, true, UiLocale::EnUs) => (
-            "Enable SSH Server?",
-            "Requests Polkit authorization to enable and start sshd.service for remote SSH login. Continue?",
-            "Authorize & Enable",
-        ),
-        (RemoteServiceKind::Sshd, false, UiLocale::EnUs) => (
-            "Disable SSH Server?",
-            "Requests Polkit authorization to disable and stop sshd.service. Continue?",
-            "Authorize & Disable",
-        ),
-        (RemoteServiceKind::Tailscaled, true, UiLocale::EnUs) => (
-            "Enable Tailscale Daemon?",
-            "Requests Polkit authorization to enable and start tailscaled.service. Continue?",
-            "Authorize & Enable",
-        ),
-        (RemoteServiceKind::Tailscaled, false, UiLocale::EnUs) => (
-            "Disable Tailscale Daemon?",
-            "Requests Polkit authorization to disable and stop tailscaled.service. Continue?",
-            "Authorize & Disable",
+        (Tailscaled, false) => (
+            tr(loc, "现在停止 Tailscale 服务？", "Stop Tailscale now?"),
+            tr(
+                loc,
+                "无法确认网络是否空闲。其他设备的连接、远程登录和路由可能中断，撤销无法恢复原连接。开机策略不变。",
+                "Network activity is unknown. Connections, remote access and routes may be interrupted. Undo cannot restore existing connections. Startup stays unchanged.",
+            ),
+            stop,
         ),
     }
 }
 
-/// Toast shown after a remote daemon toggle completes successfully.
-pub(super) fn remote_service_toggled_toast(
+pub(super) fn confirmation(
     service: RemoteServiceKind,
+    field: RemoteField,
     enable: bool,
-    locale: UiLocale,
+    loc: UiLocale,
+) -> Dialog {
+    if field == Running {
+        return remote_service_confirm_copy(service, enable, loc);
+    }
+    let on = tr(loc, "启用自启", "Enable");
+    let off = tr(loc, "禁用自启", "Disable");
+    match (service, enable) {
+        (Sshd, true) => (
+            tr(loc, "开机时启动 SSH？", "Start SSH at boot?"),
+            tr(
+                loc,
+                "以后开机时可能允许远程登录。当前服务保持原状。",
+                "Remote sign-in may become available at future boots. Current activity stays unchanged.",
+            ),
+            on,
+        ),
+        (Sshd, false) => (
+            tr(loc, "禁用 SSH 开机自启？", "Disable SSH at startup?"),
+            tr(
+                loc,
+                "重启后可能无法远程登录。当前 SSH 服务保持原状。",
+                "Remote sign-in may be unavailable after a reboot. Current SSH activity stays unchanged.",
+            ),
+            off,
+        ),
+        (Tailscaled, true) => (
+            tr(loc, "开机时启动 Tailscale？", "Start Tailscale at boot?"),
+            tr(
+                loc,
+                "以后开机时可能自动接入已有网络。当前服务保持原状。",
+                "Future boots may reconnect to an existing network. Current activity stays unchanged.",
+            ),
+            on,
+        ),
+        (Tailscaled, false) => (
+            tr(
+                loc,
+                "禁用 Tailscale 开机自启？",
+                "Disable Tailscale at startup?",
+            ),
+            tr(
+                loc,
+                "重启后可能失去组网和远程访问能力。当前服务保持原状。",
+                "Mesh connectivity and remote access may be unavailable after reboot. Current activity stays unchanged.",
+            ),
+            off,
+        ),
+    }
+}
+
+pub(super) fn detail(change: &RemoteChange, body: &str, undo: bool, loc: UiLocale) -> String {
+    let mut text = if undo {
+        tr(loc, "将撤销上次更改。", "This will undo the last change.").to_owned() + "\n"
+    } else {
+        String::new()
+    };
+    text.push_str(body);
+    text.push_str(&format!(
+        "\n\n{} · {}",
+        change.kind().unit_name(),
+        change.kind().package()
+    ));
+    if change.field() == Startup {
+        text.push_str(&format!(
+            "\n{} {}",
+            tr(loc, "涉及的开机链接数量", "Startup links affected"),
+            change.links()
+        ));
+    }
+    text
+}
+
+pub(super) fn success(
+    service: RemoteServiceKind,
+    field: RemoteField,
+    enable: bool,
+    loc: UiLocale,
 ) -> &'static str {
-    match (service, enable, locale) {
-        (RemoteServiceKind::Sshd, true, UiLocale::ZhCn) => "已启用并启动 SSH 服务。",
-        (RemoteServiceKind::Sshd, false, UiLocale::ZhCn) => "已停用 SSH 服务。",
-        (RemoteServiceKind::Tailscaled, true, UiLocale::ZhCn) => "已启用并启动 Tailscale 服务。",
-        (RemoteServiceKind::Tailscaled, false, UiLocale::ZhCn) => "已停用 Tailscale 服务。",
-        (RemoteServiceKind::Sshd, true, UiLocale::EnUs) => "SSH service enabled and started.",
-        (RemoteServiceKind::Sshd, false, UiLocale::EnUs) => "SSH service disabled.",
-        (RemoteServiceKind::Tailscaled, true, UiLocale::EnUs) => {
-            "Tailscale service enabled and started."
-        }
-        (RemoteServiceKind::Tailscaled, false, UiLocale::EnUs) => "Tailscale service disabled.",
-    }
-}
-
-/// Format a sanitized error message with a localized fallback when nothing printable remains.
-pub(super) fn sanitize_error_or_unknown(raw: &str, locale: UiLocale) -> String {
-    let safe = sanitize_remote_error(raw, REMOTE_ERROR_MAX_CHARS);
-    if safe.is_empty() {
-        tr(locale, "未知错误", "unknown error").to_string()
-    } else {
-        safe
-    }
-}
-
-/// Format a sanitized error toast for failed `sshd` / `tailscaled` Polkit toggles.
-pub(super) fn format_remote_toggle_error(err: &SystemOpsError, locale: UiLocale) -> String {
-    let msg = sanitize_error_or_unknown(&err.to_string(), locale);
-    match locale {
-        UiLocale::ZhCn => format!("切换远程服务失败：{msg}"),
-        UiLocale::EnUs => format!("Failed toggling remote service: {msg}"),
-    }
-}
-
-/// Format a sanitized error toast for failed user `xdg-desktop-portal` restarts.
-pub(super) fn format_portal_restart_error(err: &SystemOpsError, locale: UiLocale) -> String {
-    let msg = sanitize_error_or_unknown(&err.to_string(), locale);
-    match locale {
-        UiLocale::ZhCn => format!("重启桌面共享门户失败：{msg}"),
-        UiLocale::EnUs => format!("Failed restarting desktop portal: {msg}"),
-    }
-}
-
-/// Compute the status badge kind and label for the SSH row.
-pub(super) fn ssh_badge_state(
-    rep: &RemoteSecurityReport,
-    sshd_installed: Option<bool>,
-    locale: UiLocale,
-) -> (BadgeKind, &'static str) {
-    match sshd_installed {
-        None => (BadgeKind::Neutral, tr(locale, "检测中…", "Checking…")),
-        Some(false) => (BadgeKind::Warn, tr(locale, "未安装", "Not installed")),
-        Some(true) if rep.sshd_active => (BadgeKind::Ok, tr(locale, "运行中", "Active")),
-        Some(true) if rep.ssh_agent_socket_present => {
-            (BadgeKind::Neutral, tr(locale, "仅密钥代理", "Agent Only"))
-        }
-        Some(true) => (BadgeKind::Neutral, tr(locale, "待机", "Standby")),
-    }
-}
-
-/// Compute the status badge kind and label for the Tailscale row.
-pub(super) fn tailscale_badge_state(
-    rep: &RemoteSecurityReport,
-    locale: UiLocale,
-) -> (BadgeKind, &'static str) {
-    if !rep.tailscale_installed {
-        (BadgeKind::Warn, tr(locale, "未安装", "Not installed"))
-    } else if rep.tailscale_active {
-        (BadgeKind::Ok, tr(locale, "已在线", "Active"))
-    } else {
-        (BadgeKind::Neutral, tr(locale, "待机", "Standby"))
-    }
-}
-
-/// Compute the status badge kind and label for the Wayland XDG portal row.
-pub(super) fn portal_badge_state(
-    portal_ok: Option<bool>,
-    locale: UiLocale,
-) -> (BadgeKind, &'static str) {
-    match portal_ok {
-        Some(true) => (BadgeKind::Ok, tr(locale, "运行中", "Active")),
-        Some(false) => (BadgeKind::Warn, tr(locale, "未激活", "Inactive")),
-        None => (BadgeKind::Neutral, tr(locale, "检测中…", "Checking…")),
-    }
-}
-
-/// Format the descriptive subtitle for the SSH row.
-pub(super) fn ssh_subtitle(
-    rep: &RemoteSecurityReport,
-    sshd_installed: Option<bool>,
-    locale: UiLocale,
-) -> String {
-    match sshd_installed {
-        None => tr(
-            locale,
-            "正在异步探测 SSH 服务端与密钥代理状态…",
-            "Checking SSH daemon (sshd.service) and agent status...",
-        )
-        .to_string(),
-        Some(false) => tr(
-            locale,
-            "未安装 SSH 服务端 (sshd.service)，可通过软件仓库搜索安装 openssh 后在此直接启停管理。",
-            "SSH server (sshd.service) is not installed; install openssh from Repo Search to manage it here.",
-        )
-        .to_string(),
-        Some(true) => match locale {
-            UiLocale::ZhCn => format!(
-                "sshd.service：{} · 密钥代理套接字：{}",
-                if rep.sshd_active { "运行中" } else { "未启用" },
-                if rep.ssh_agent_socket_present {
-                    "已挂载"
-                } else {
-                    "未激活"
-                }
-            ),
-            UiLocale::EnUs => format!(
-                "sshd.service: {} · SSH Agent Socket: {}",
-                if rep.sshd_active {
-                    "Active"
-                } else {
-                    "Inactive"
-                },
-                if rep.ssh_agent_socket_present {
-                    "Present"
-                } else {
-                    "Inactive"
-                }
-            ),
-        },
-    }
-}
-
-/// Format the descriptive subtitle for the Tailscale row.
-pub(super) fn tailscale_subtitle(rep: &RemoteSecurityReport, locale: UiLocale) -> String {
-    let tunnel_active = rep.tailscale_installed && rep.tailscale_active;
-    match locale {
-        UiLocale::ZhCn => format!(
-            "客户端：{} · 隧道状态：{}",
-            if rep.tailscale_installed {
-                "已安装"
-            } else {
-                "未安装"
-            },
-            if tunnel_active {
-                "已在线"
-            } else {
-                "未连接"
-            }
+    match (service, field, enable) {
+        (Sshd, Running, true) => tr(loc, "SSH 服务已启动。", "SSH started."),
+        (Sshd, Running, false) => tr(loc, "SSH 服务已停止。", "SSH stopped."),
+        (Tailscaled, Running, true) => tr(
+            loc,
+            "Tailscale 服务已启动，连接状态未验证。",
+            "Tailscale started. Connectivity is unverified.",
         ),
-        UiLocale::EnUs => format!(
-            "Client: {} · Tunnel: {}",
-            if rep.tailscale_installed {
-                "Installed"
-            } else {
-                "Not Installed"
-            },
-            if tunnel_active {
-                "Online"
-            } else {
-                "Standby"
-            }
+        (Tailscaled, Running, false) => tr(loc, "Tailscale 服务已停止。", "Tailscale stopped."),
+        (Sshd, Startup, true) => tr(loc, "已启用 SSH 开机自启。", "SSH startup enabled."),
+        (Sshd, Startup, false) => tr(loc, "已禁用 SSH 开机自启。", "SSH startup disabled."),
+        (Tailscaled, Startup, true) => tr(
+            loc,
+            "已启用 Tailscale 开机自启。",
+            "Tailscale startup enabled.",
+        ),
+        (Tailscaled, Startup, false) => tr(
+            loc,
+            "已禁用 Tailscale 开机自启。",
+            "Tailscale startup disabled.",
+        ),
+    }
+}
+
+pub(super) fn reason(issue: &RemoteIssue, loc: UiLocale) -> &'static str {
+    use RemoteIssue::*;
+    use ServiceError as E;
+    match issue {
+        Missing => tr(
+            loc,
+            "未找到服务，可在软件仓库中查找对应软件包。",
+            "No unit was found. Look for its package in the repository.",
+        ),
+        Unknown => tr(
+            loc,
+            "无法确认服务状态，请刷新后重试。",
+            "Service state is unverified. Refresh to check again.",
+        ),
+        Custom => tr(
+            loc,
+            "已保留自定义配置。可查看服务定义和覆盖文件。",
+            "Custom settings are preserved. Review the unit and its overrides.",
+        ),
+        Activation => tr(
+            loc,
+            "另有触发器控制此服务，已保留原配置。",
+            "A separate trigger controls this service. Its settings are preserved.",
+        ),
+        RemoteSession => tr(
+            loc,
+            "检测到远程登录，已阻止更改。",
+            "A remote session was detected. Changes are blocked.",
+        ),
+        SessionsUnknown => tr(
+            loc,
+            "无法确认本地登录或连接状态，已阻止更改。",
+            "Cannot confirm a local session or connection state. Changes are blocked.",
+        ),
+        Connections => tr(
+            loc,
+            "检测到其他连接、任务或监听套接字，已阻止停止服务。",
+            "Other connections, tasks or listeners may be present. Stopping is blocked.",
+        ),
+        Service(E::Cancelled) => tr(loc, "已取消授权。", "Authorization was cancelled."),
+        Service(E::Denied) => tr(loc, "授权未通过。", "Authorization was denied."),
+        Service(E::Missing) => tr(
+            loc,
+            "缺少可信的系统管理工具。",
+            "A trusted system management tool is unavailable.",
+        ),
+        Service(E::Timeout) => tr(
+            loc,
+            "操作超时，请先核对实际状态。",
+            "The operation timed out. Verify the current state first.",
+        ),
+        Service(E::Unverified | E::Failed) => tr(
+            loc,
+            "无法确认操作结果。请核对实际状态后再决定。",
+            "The result is unverified. Check actual state before deciding what to do.",
+        ),
+        Service(E::Busy | E::Changed | E::Reload) => tr(
+            loc,
+            "服务、登录或配置已变化，请刷新后重新确认。",
+            "Service, session or settings changed. Refresh and review again.",
+        ),
+        Service(E::Package | E::Identity | E::Linked | E::Alias(_)) => tr(
+            loc,
+            "无法核对原始软件包和服务定义，已保留现状。",
+            "Package or unit identity is unverified. Existing settings are preserved.",
+        ),
+        Service(E::Fixed | E::Masked | E::Manual | E::Protected) => tr(
+            loc,
+            "当前服务策略不支持这项更改，可查看定义。",
+            "This action is protected by the current service policy. Review the unit.",
+        ),
+        Service(E::Snapshot) => tr(
+            loc,
+            "无法核对回退记录，请先检查服务状态。",
+            "The undo record could not be verified. Check service state first.",
+        ),
+        Service(_) => tr(
+            loc,
+            "系统服务信息不可用，请稍后刷新。",
+            "Service information is unavailable. Refresh later.",
         ),
     }
 }

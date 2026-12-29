@@ -379,7 +379,8 @@ pub fn select_display_interfaces(
     primary
 }
 
-/// Return the primary active NetworkManager connection interface suitable for DNS switching.
+/// Display ranking only. A gateway or interface kind cannot authorize a
+/// DNS update. Only a selected, manager-bound DNS target can be changed.
 pub fn primary_active_nm_connection(
     interfaces: &[NetworkInterfaceSummary],
 ) -> Option<&NetworkInterfaceSummary> {

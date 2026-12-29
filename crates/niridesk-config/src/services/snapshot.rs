@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use super::{
     InstallProof, ServiceError, SystemdUnitAction, is_valid_systemd_unit_name, protects_session,
-    template_name,
+    requires_remote_review, template_name,
 };
 use serde::Serialize;
 
@@ -173,14 +173,20 @@ pub fn parse_show(target: &Target, raw: &str) -> Result<Snapshot, ServiceError> 
     }
     let touches_session = |key: &str| {
         fields.get(key).is_some_and(|s| {
-            s.split_ascii_whitespace()
-                .any(|name| session_target(name) || protects_session(name, target.user, Stop))
+            s.split_ascii_whitespace().any(|name| {
+                session_target(name)
+                    || protects_session(name, target.user, Stop)
+                    || requires_remote_review(name, target.user)
+            })
         })
     };
     let power_on_start = ["Requires", "Wants"].iter().any(|key| {
         fields.get(key).is_some_and(|s| {
-            s.split_ascii_whitespace()
-                .any(|name| transition_target(name) || protects_session(name, target.user, Start))
+            s.split_ascii_whitespace().any(|name| {
+                transition_target(name)
+                    || protects_session(name, target.user, Start)
+                    || requires_remote_review(name, target.user)
+            })
         })
     });
     let power_on_exit = ["SuccessAction", "FailureAction"].iter().any(|key| {
@@ -194,6 +200,18 @@ pub fn parse_show(target: &Target, raw: &str) -> Result<Snapshot, ServiceError> 
         .get("Unit")
         .copied()
         .filter(|_| id.ends_with(".timer"));
+    // A differently named timer or socket may start a remote listener.
+    // Refuse the association even if a malformed or stale Unit field and
+    // Triggers disagree. The normal service list remains readable.
+    if timer_unit.is_some_and(|unit| requires_remote_review(unit, target.user))
+        || fields.get("Triggers").is_some_and(|names| {
+            names
+                .split_ascii_whitespace()
+                .any(|unit| requires_remote_review(unit, target.user))
+        })
+    {
+        return Err(ServiceError::Protected);
+    }
     let trigger_service = timer_unit
         .filter(|name| {
             name.ends_with(".service")

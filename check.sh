@@ -113,6 +113,17 @@ run_rust_tests() {
         step_fail "cargo test --workspace --offline --locked"
     fi
 
+    # Named Unix sockets keep these ignored wire tests off both desktop
+    # buses. Minimal package builders may lack a local runtime directory.
+    if (( EUID == 0 )) || ! command -v dbus-run-session >/dev/null 2>&1 ||
+        [[ ! -d ${XDG_RUNTIME_DIR:-/run/user/$EUID} ]]; then
+        printf '  [SKIP] Private D-Bus tests require a user runtime directory and dbus-run-session.\n'
+    elif "$root/tools/check-private-bus.sh"; then
+        step_ok "Private D-Bus tests (activation disabled)"
+    else
+        step_fail "Private D-Bus tests"
+    fi
+
     # Build before inspecting or executing anything. An installed binary, old debug
     # build or a stale release from another checkout cannot validate this source tree.
     local build_dir="${CARGO_TARGET_DIR:-$root/target}" release_dir pkg

@@ -33,7 +33,7 @@ use crate::domains::{DomainCoordinator, SubtabSpec, build_domain_frame, create_s
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
 pub(super) use subtabs::subtab_labels;
-pub(super) use sync_hooks::{NetSyncHooks, confirm_destructive_with_cancel};
+pub(super) use sync_hooks::NetSyncHooks;
 
 /// Construct Domain 5 (`StudioTab::NetworkRemote`) as a 4-sub-tab segmented workspace.
 pub fn build_network_remote_domain(

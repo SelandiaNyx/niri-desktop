@@ -98,10 +98,9 @@ pub use crate::net_advanced::{
 };
 pub use crate::net_control::{
     ALLOWED_REMOTE_SERVICE_UNITS, DnsPreset, NetworkInterfaceSummary, RemoteServiceKind,
-    apply_nm_connection_dns, build_nmcli_dns_modify_args, build_remote_service_polkit_args,
-    control_remote_service_via_polkit, detect_matching_dns_preset, is_remote_service_installed,
+    build_nmcli_dns_modify_args, detect_matching_dns_preset,
     parse_nmcli_device_show, parse_resolv_conf_nameservers, primary_active_nm_connection,
-    probe_network_interfaces, restart_xdg_portal_user, select_display_interfaces,
+    probe_network_interfaces, select_display_interfaces,
 };
 pub use crate::pam::{
     PAM_SERVICE_CANDIDATES, PamError, authenticate_current_user, authenticate_current_user_async,

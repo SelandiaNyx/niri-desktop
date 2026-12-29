@@ -1,4 +1,4 @@
-//! Unit tests for `niridesk-sys::net_control` parsing, dual-stack DNS leak checks, and Polkit args.
+//! Network parsing, dual-stack DNS leak checks, and isolated service targets.
 
 use std::env;
 use std::fs;
@@ -199,23 +199,18 @@ fn dns_preset_servers_and_nmcli_args_validate_connection_names() {
 }
 
 #[test]
-fn remote_service_kind_unit_allowlist_and_polkit_args_are_strict() {
-    assert_eq!(RemoteServiceKind::Sshd.unit_name(), "sshd.service");
+fn remote_service_kind_binds_both_name_and_package() {
+    let identities = RemoteServiceKind::ALL.map(|kind| (kind.unit_name(), kind.package()));
     assert_eq!(
-        RemoteServiceKind::Tailscaled.unit_name(),
-        "tailscaled.service"
-    );
-    for kind in RemoteServiceKind::ALL {
-        assert!(ALLOWED_REMOTE_SERVICE_UNITS.contains(&kind.unit_name()));
-    }
-
-    assert_eq!(
-        build_remote_service_polkit_args(RemoteServiceKind::Sshd, true),
-        vec!["systemctl", "enable", "--now", "sshd.service"]
+        identities,
+        [
+            ("sshd.service", "openssh"),
+            ("tailscaled.service", "tailscale")
+        ]
     );
     assert_eq!(
-        build_remote_service_polkit_args(RemoteServiceKind::Tailscaled, false),
-        vec!["systemctl", "disable", "--now", "tailscaled.service"]
+        ALLOWED_REMOTE_SERVICE_UNITS,
+        identities.map(|(unit, _)| unit)
     );
 }
 
@@ -446,24 +441,21 @@ fn ipv6_dns_leak_guard_rejects_mismatched_and_malformed_resolvers() {
 }
 
 #[test]
-fn remote_service_allowlist_and_polkit_argv_contain_no_extra_units_or_flags() {
-    assert_eq!(
-        ALLOWED_REMOTE_SERVICE_UNITS,
-        &["sshd.service", "tailscaled.service"]
-    );
-    assert_eq!(RemoteServiceKind::ALL.len(), ALLOWED_REMOTE_SERVICE_UNITS.len());
-
-    for (kind, unit) in [
-        (RemoteServiceKind::Sshd, "sshd.service"),
-        (RemoteServiceKind::Tailscaled, "tailscaled.service"),
+fn remote_service_actions_only_change_the_selected_field() {
+    use crate::system_ops::SystemdUnitAction::{Disable, Enable, Start, Stop};
+    for (field, on, off) in [
+        (RemoteField::Running, Start, Stop),
+        (RemoteField::Startup, Enable, Disable),
     ] {
-        assert_eq!(kind.unit_name(), unit);
-        for (enable, verb) in [(true, "enable"), (false, "disable")] {
-            let args = build_remote_service_polkit_args(kind, enable);
-            assert_eq!(args, vec!["systemctl", verb, "--now", unit]);
-            assert!(!args.iter().any(|a| a.contains(';') || a.contains(' ') || a.contains('\0')));
-        }
+        assert_eq!(field.action(true), on);
+        assert_eq!(field.action(false), off);
     }
+    assert!(requires_remote_review("xdg-desktop-portal.service", true));
+    assert!(
+        RemoteServiceKind::ALL
+            .iter()
+            .all(|k| requires_remote_review(k.unit_name(), false))
+    );
 }
 
 #[test]

@@ -1,25 +1,20 @@
-//! Unit tests for pure copy, badge/subtitle mapping, and Bidi-safe error sanitization in
-//! `network_remote::remote_services`.
-//!
-//! - **Owns**: Headless assertions covering compile-time constants, single-language copy purity,
-//!   canonical 17 Bidi/invisible + 65 C0/DEL/C1 + Unicode whitespace sanitization, UTF-8 scalar-safe
-//!   truncation, exhaustive badge/subtitle state matrices, and sanitized error toast formatters.
-//! - **Does NOT own**: GTK display-server tests or live `pkexec`/systemd invocations.
+//! Pure copy matrices plus unmapped GTK preview coverage. Retain the
+//! shared diagnostic sanitizer regression cases, but never interpolate
+//! untrusted manager text in service toasts. No session service is called.
 
 use std::collections::HashSet;
 
 use niridesk_design::{UiLocale as DesignLocale, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{RemoteSecurityReport, RemoteServiceKind, SystemOpsError};
-
-use crate::domains::BadgeKind;
-
-use super::copy::{
-    REMOTE_ERROR_MAX_CHARS, format_portal_restart_error, format_remote_toggle_error,
-    portal_badge_state, remote_service_confirm_copy, remote_service_toggled_toast,
-    remote_service_tooltip, sanitize_error_or_unknown, sanitize_remote_error, ssh_badge_state,
-    ssh_subtitle, tailscale_badge_state, tailscale_subtitle,
+use niridesk_sys::{
+    ServiceError,
+    net_control::{RemoteField, RemoteIssue, RemoteServiceKind, RemoteValue},
 };
+
+use super::copy::{self, remote_service_confirm_copy, remote_service_tooltip};
+use crate::domains::sanitize::sanitize_error_text as sanitize_remote_error;
+
+const REMOTE_ERROR_MAX_CHARS: usize = 240;
 
 type LocalePair = (UiLocale, DesignLocale);
 
@@ -48,21 +43,6 @@ fn all_65_c0_del_c1_controls() -> Vec<char> {
         .chain(0x80_u32..=0x9F)
         .filter_map(char::from_u32)
         .collect()
-}
-
-fn sample_report(
-    sshd_active: bool,
-    ssh_agent_socket_present: bool,
-    tailscale_installed: bool,
-    tailscale_active: bool,
-) -> RemoteSecurityReport {
-    RemoteSecurityReport {
-        sshd_active,
-        ssh_agent_socket_present,
-        tailscale_installed,
-        tailscale_active,
-        ..RemoteSecurityReport::default()
-    }
 }
 
 #[test]
@@ -201,139 +181,82 @@ fn sanitize_remote_error_truncates_utf8_scalars_and_handles_cap_boundaries() {
 }
 
 #[test]
-fn ssh_badge_state_covers_full_matrix_with_single_language_copy() {
-    for installed in [None, Some(false), Some(true)] {
-        for active in [false, true] {
-            for agent in [false, true] {
-                let rep = sample_report(active, agent, false, false);
-                for (ipc_loc, des_loc) in LOCALE_PAIRS {
-                    let (kind, label) = ssh_badge_state(&rep, installed, ipc_loc);
-                    let expected_kind = match installed {
-                        None => BadgeKind::Neutral,
-                        Some(false) => BadgeKind::Warn,
-                        Some(true) if active => BadgeKind::Ok,
-                        Some(true) => BadgeKind::Neutral,
+fn badges_distinguish_activity_policy_missing_and_unknown_for_every_service() {
+    for (locale, design) in LOCALE_PAIRS {
+        for field in RemoteField::ALL {
+            let mut names = HashSet::new();
+            for state in [
+                RemoteValue::On,
+                RemoteValue::Off,
+                RemoteValue::Unknown,
+                RemoteValue::Missing,
+            ] {
+                let (_, text) = copy::badge(field, state, locale);
+                assert!(names.insert(text));
+                assert_eq!(validate_single_language_copy(design, text), Ok(()));
+            }
+            for kind in RemoteServiceKind::ALL {
+                for agent in [true, false] {
+                    for text in [
+                        copy::title(kind, field, locale),
+                        copy::description(kind, field, agent, locale),
+                    ] {
+                        assert_eq!(validate_single_language_copy(design, text), Ok(()));
+                    }
+                }
+            }
+        }
+        assert_ne!(
+            copy::description(RemoteServiceKind::Sshd, RemoteField::Running, true, locale),
+            copy::description(RemoteServiceKind::Sshd, RemoteField::Running, false, locale)
+        );
+        let portal = copy::portal(locale);
+        assert_eq!(validate_single_language_copy(design, portal), Ok(()));
+        assert!(portal.contains(if locale == UiLocale::EnUs {
+            "remote input"
+        } else {
+            "远程输入"
+        }));
+    }
+}
+
+#[test]
+fn startup_runtime_headings_and_interruptions_cannot_be_interchanged() {
+    for (locale, design) in LOCALE_PAIRS {
+        let mut headings = HashSet::new();
+        let mut messages = HashSet::new();
+        for field in RemoteField::ALL {
+            for service in RemoteServiceKind::ALL {
+                for enabled in [true, false] {
+                    let (title, body, action) = copy::confirmation(service, field, enabled, locale);
+                    let result = copy::success(service, field, enabled, locale);
+                    assert!(headings.insert(title));
+                    assert!(messages.insert(result));
+                    let tip = match field {
+                        RemoteField::Running => {
+                            copy::remote_service_tooltip(service, enabled, locale)
+                        }
+                        RemoteField::Startup => copy::startup_tip(service, enabled, locale),
                     };
-                    assert_eq!(kind, expected_kind);
-                    assert_eq!(validate_single_language_copy(des_loc, label), Ok(()));
-                }
-                let en = ssh_badge_state(&rep, installed, UiLocale::EnUs).1;
-                let zh = ssh_badge_state(&rep, installed, UiLocale::ZhCn).1;
-                match installed {
-                    None => assert_eq!((en, zh), ("Checking…", "检测中…")),
-                    Some(false) => assert_eq!((en, zh), ("Not installed", "未安装")),
-                    Some(true) if active => assert_eq!((en, zh), ("Active", "运行中")),
-                    Some(true) if agent => assert_eq!((en, zh), ("Agent Only", "仅密钥代理")),
-                    Some(true) => assert_eq!((en, zh), ("Standby", "待机")),
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn tailscale_and_portal_badges_cover_full_matrix_with_single_language_copy() {
-    for installed in [false, true] {
-        for active in [false, true] {
-            let rep = sample_report(false, false, installed, active);
-            for (ipc_loc, des_loc) in LOCALE_PAIRS {
-                let (kind, label) = tailscale_badge_state(&rep, ipc_loc);
-                // Check `!tailscale_installed` before `tailscale_active` to match `ssh_badge_state`
-                // and `rows.rs` (never show `Ok/Active` alongside the `Find Package` button).
-                let expected_kind = if !installed {
-                    BadgeKind::Warn
-                } else if active {
-                    BadgeKind::Ok
-                } else {
-                    BadgeKind::Neutral
-                };
-                assert_eq!(kind, expected_kind);
-                assert_eq!(validate_single_language_copy(des_loc, label), Ok(()));
-            }
-        }
-    }
-    assert_eq!(
-        tailscale_badge_state(&sample_report(false, false, false, true), UiLocale::EnUs),
-        (BadgeKind::Warn, "Not installed")
-    );
-    assert_eq!(
-        tailscale_badge_state(&sample_report(false, false, false, true), UiLocale::ZhCn),
-        (BadgeKind::Warn, "未安装")
-    );
-    assert_eq!(
-        tailscale_badge_state(&sample_report(false, false, true, true), UiLocale::EnUs),
-        (BadgeKind::Ok, "Active")
-    );
-    assert_eq!(
-        tailscale_badge_state(&sample_report(false, false, true, true), UiLocale::ZhCn),
-        (BadgeKind::Ok, "已在线")
-    );
-    assert_eq!(
-        tailscale_badge_state(&sample_report(false, false, false, false), UiLocale::EnUs),
-        (BadgeKind::Warn, "Not installed")
-    );
-    assert_eq!(
-        tailscale_badge_state(&sample_report(false, false, true, false), UiLocale::ZhCn),
-        (BadgeKind::Neutral, "待机")
-    );
-
-    for (portal_ok, exp_kind, exp_en, exp_zh) in [
-        (None, BadgeKind::Neutral, "Checking…", "检测中…"),
-        (Some(false), BadgeKind::Warn, "Inactive", "未激活"),
-        (Some(true), BadgeKind::Ok, "Active", "运行中"),
-    ] {
-        assert_eq!(portal_badge_state(portal_ok, UiLocale::EnUs), (exp_kind, exp_en));
-        assert_eq!(portal_badge_state(portal_ok, UiLocale::ZhCn), (exp_kind, exp_zh));
-        assert_eq!(validate_single_language_copy(DesignLocale::EnUs, exp_en), Ok(()));
-        assert_eq!(validate_single_language_copy(DesignLocale::ZhCn, exp_zh), Ok(()));
-    }
-}
-
-#[test]
-fn subtitles_cover_all_state_combinations_and_pass_single_language_audit() {
-    for installed in [None, Some(false), Some(true)] {
-        for active in [false, true] {
-            for agent in [false, true] {
-                let rep = sample_report(active, agent, installed.unwrap_or(false), active);
-                for (ipc_loc, des_loc) in LOCALE_PAIRS {
-                    let s_sub = ssh_subtitle(&rep, installed, ipc_loc);
-                    assert!(!s_sub.is_empty());
-                    assert_eq!(validate_single_language_copy(des_loc, &s_sub), Ok(()));
+                    for text in [title, body, action, result, tip] {
+                        assert!(!text.is_empty());
+                        assert_eq!(
+                            validate_single_language_copy(design, text),
+                            Ok(()),
+                            "{text}"
+                        );
+                    }
+                    if field == RemoteField::Running && !enabled {
+                        assert!(body.contains(if locale == UiLocale::EnUs {
+                            "Undo"
+                        } else {
+                            "撤销"
+                        }));
+                    }
                 }
             }
         }
     }
-    for installed in [false, true] {
-        for active in [false, true] {
-            let rep = sample_report(false, false, installed, active);
-            for (ipc_loc, des_loc) in LOCALE_PAIRS {
-                let t_sub = tailscale_subtitle(&rep, ipc_loc);
-                assert!(!t_sub.is_empty());
-                assert_eq!(validate_single_language_copy(des_loc, &t_sub), Ok(()));
-            }
-        }
-    }
-
-    let rep_active = sample_report(true, true, true, true);
-    let rep_missing = sample_report(false, false, false, false);
-    assert!(ssh_subtitle(&rep_missing, Some(false), UiLocale::EnUs).contains("openssh"));
-    assert!(ssh_subtitle(&rep_missing, Some(false), UiLocale::ZhCn).contains("openssh"));
-    assert!(ssh_subtitle(&rep_active, Some(true), UiLocale::ZhCn).contains("已挂载"));
-    assert!(ssh_subtitle(&rep_active, Some(true), UiLocale::EnUs).contains("Present"));
-    assert!(tailscale_subtitle(&rep_missing, UiLocale::EnUs).contains("Not Installed"));
-    assert!(tailscale_subtitle(&rep_missing, UiLocale::ZhCn).contains("未安装"));
-    assert!(tailscale_subtitle(&rep_active, UiLocale::ZhCn).contains("已在线"));
-    assert!(tailscale_subtitle(&rep_active, UiLocale::EnUs).contains("Online"));
-
-    // Match `tailscale_badge_state`: mask `tailscale_active` behind `rep.tailscale_installed` so
-    // an inconsistent `(!installed, active)` report never claims "Online" alongside "Not Installed".
-    let rep_inconsistent = sample_report(false, false, false, true);
-    let inc_en = tailscale_subtitle(&rep_inconsistent, UiLocale::EnUs);
-    let inc_zh = tailscale_subtitle(&rep_inconsistent, UiLocale::ZhCn);
-    assert!(inc_en.contains("Not Installed") && inc_en.contains("Standby"));
-    assert!(!inc_en.contains("Online"));
-    assert!(inc_zh.contains("未安装") && inc_zh.contains("未连接"));
-    assert!(!inc_zh.contains("已在线"));
 }
 
 #[test]
@@ -360,13 +283,15 @@ fn remote_service_copy_and_toasts_are_distinct_and_pass_single_language_audit() 
             bodies.insert(b_on);
             bodies.insert(b_off);
 
-            let toast_on = remote_service_toggled_toast(svc, true, ipc_loc);
-            let toast_off = remote_service_toggled_toast(svc, false, ipc_loc);
+            let toast_on = copy::success(svc, RemoteField::Running, true, ipc_loc);
+            let toast_off = copy::success(svc, RemoteField::Running, false, ipc_loc);
             assert_ne!(toast_on, toast_off);
             toasts.insert(toast_on);
             toasts.insert(toast_off);
 
-            for s in [tip_on, tip_off, h_on, b_on, a_on, h_off, b_off, a_off, toast_on, toast_off] {
+            for s in [
+                tip_on, tip_off, h_on, b_on, a_on, h_off, b_off, a_off, toast_on, toast_off,
+            ] {
                 assert!(!s.is_empty());
                 assert_eq!(validate_single_language_copy(des_loc, s), Ok(()));
             }
@@ -380,75 +305,44 @@ fn remote_service_copy_and_toasts_are_distinct_and_pass_single_language_audit() 
 }
 
 #[test]
-fn error_formatters_sanitize_hostile_payloads_bound_length_and_localize_fallbacks() {
-    let mut invisible_only = String::new();
-    invisible_only.extend(ALL_17_BIDI_INVISIBLE);
-    invisible_only.extend(all_65_c0_del_c1_controls());
-    invisible_only.extend(NON_CONTROL_UNICODE_WS_18);
-
-    assert_eq!(sanitize_error_or_unknown("", UiLocale::ZhCn), "未知错误");
-    assert_eq!(sanitize_error_or_unknown("", UiLocale::EnUs), "unknown error");
-    assert_eq!(sanitize_error_or_unknown("   ", UiLocale::EnUs), "unknown error");
-    let fallback_zh = sanitize_error_or_unknown(&invisible_only, UiLocale::ZhCn);
-    let fallback_en = sanitize_error_or_unknown(&invisible_only, UiLocale::EnUs);
-    assert_eq!(fallback_zh, "未知错误");
-    assert_eq!(fallback_en, "unknown error");
-    assert_eq!(validate_single_language_copy(DesignLocale::ZhCn, &fallback_zh), Ok(()));
-    assert_eq!(validate_single_language_copy(DesignLocale::EnUs, &fallback_en), Ok(()));
-
-    let hostile_variants = [
-        SystemOpsError::CommandFailed("systemctl: unit\u{202E}\n\x1b[31mfailed\x1b[0m".into()),
-        SystemOpsError::PermissionDenied("polkit\u{2066}\t\r\ncancelled\u{FEFF}".into()),
-        SystemOpsError::Validation("invalid\u{061C}\u{0007}unit\u{3000}name".into()),
-        SystemOpsError::Io(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "denied\u{202E}\u{0085}\u{2007}socket",
-        )),
-    ];
-    for err in &hostile_variants {
-        for msg in [
-            format_remote_toggle_error(err, UiLocale::ZhCn),
-            format_remote_toggle_error(err, UiLocale::EnUs),
-            format_portal_restart_error(err, UiLocale::ZhCn),
-            format_portal_restart_error(err, UiLocale::EnUs),
+fn failure_reasons_never_echo_manager_text_or_conflate_cancel_with_denial() {
+    use RemoteIssue::*;
+    use ServiceError as E;
+    let hostile = "PRIVATE\u{2067}secret\n".repeat(500);
+    for (loc, design) in LOCALE_PAIRS {
+        let mut unique = HashSet::new();
+        for issue in [
+            RemoteSession,
+            SessionsUnknown,
+            Connections,
+            Missing,
+            Custom,
+            Activation,
+            Unknown,
+            Service(E::Cancelled),
+            Service(E::Denied),
+            Service(E::Timeout),
+            Service(E::Snapshot),
+            Service(E::Unverified),
+            Service(E::Changed),
+            Service(E::Alias(hostile.clone())),
+            Service(E::Missing),
+            Service(E::Fixed),
+            Service(E::Incomplete),
         ] {
-            for ch in ALL_17_BIDI_INVISIBLE {
-                assert!(!msg.contains(ch), "leaked bidi U+{:04X}", ch as u32);
-            }
-            for ch in all_65_c0_del_c1_controls() {
-                assert!(!msg.contains(ch), "leaked ctrl U+{:04X}", ch as u32);
-            }
-            for ws in NON_CONTROL_UNICODE_WS_18 {
-                assert!(!msg.contains(ws), "leaked unicode ws U+{:04X}", ws as u32);
-            }
+            let message = copy::reason(&issue, loc);
+            assert_eq!(message, message.trim());
+            assert!(!message.contains("PRIVATE"));
+            assert!(
+                !message
+                    .chars()
+                    .any(|ch| ALL_17_BIDI_INVISIBLE.contains(&ch) || ch.is_control())
+            );
+            assert!(message.chars().count() <= REMOTE_ERROR_MAX_CHARS);
+            assert!(unique.insert(message));
+            assert_eq!(validate_single_language_copy(design, message), Ok(()));
         }
     }
-
-    let empty_err = SystemOpsError::CommandFailed(String::new());
-    let empty_toggle_zh = format_remote_toggle_error(&empty_err, UiLocale::ZhCn);
-    let empty_portal_en = format_portal_restart_error(&empty_err, UiLocale::EnUs);
-    assert!(empty_toggle_zh.starts_with("切换远程服务失败：") && empty_toggle_zh.ends_with("command failed:"));
-    assert!(empty_portal_en.starts_with("Failed restarting desktop portal: "));
-    assert_eq!(validate_single_language_copy(DesignLocale::EnUs, &empty_portal_en), Ok(()));
-
-    let long_err = SystemOpsError::CommandFailed("错误".repeat(REMOTE_ERROR_MAX_CHARS + 50));
-    let toggle_zh = format_remote_toggle_error(&long_err, UiLocale::ZhCn);
-    let portal_en = format_portal_restart_error(&long_err, UiLocale::EnUs);
-    assert!(toggle_zh.starts_with("切换远程服务失败："));
-    assert!(portal_en.starts_with("Failed restarting desktop portal: "));
-    assert!(toggle_zh.ends_with('…'));
-    assert!(portal_en.ends_with('…'));
-    assert_eq!(
-        toggle_zh.trim_start_matches("切换远程服务失败：").chars().count(),
-        REMOTE_ERROR_MAX_CHARS
-    );
-    assert_eq!(
-        portal_en
-            .trim_start_matches("Failed restarting desktop portal: ")
-            .chars()
-            .count(),
-        REMOTE_ERROR_MAX_CHARS
-    );
 }
 
 #[test]
@@ -471,23 +365,6 @@ fn sanitize_remote_error_preserves_scripts_and_trims_before_ellipsis() {
         "line1 line2 line3 line4 line5"
     );
 
-    // Confirm all-Bidi/whitespace PermissionDenied and Validation errors never leak invisible chars.
-    let bidi_only = "\u{202E}\u{2066}\u{200B}\u{3000}\r\n";
-    let perm_err = SystemOpsError::PermissionDenied(bidi_only.into());
-    for (ipc_loc, des_loc) in LOCALE_PAIRS {
-        let toggle_msg = format_remote_toggle_error(&perm_err, ipc_loc);
-        let portal_msg = format_portal_restart_error(&perm_err, ipc_loc);
-        assert!(!toggle_msg.is_empty() && !portal_msg.is_empty());
-        for ch in ALL_17_BIDI_INVISIBLE {
-            assert!(!toggle_msg.contains(ch), "leaked bidi U+{:04X}", ch as u32);
-            assert!(!portal_msg.contains(ch), "leaked bidi U+{:04X}", ch as u32);
-        }
-        // Prefix + sanitized error text must remain free of trailing outer whitespace.
-        assert_eq!(toggle_msg, toggle_msg.trim());
-        assert_eq!(portal_msg, portal_msg.trim());
-        let _ = des_loc;
-    }
-
     // Distinctness of confirmation action labels across on/off states for every service & locale.
     for (ipc_loc, des_loc) in LOCALE_PAIRS {
         for svc in RemoteServiceKind::ALL {
@@ -498,4 +375,52 @@ fn sanitize_remote_error_preserves_scripts_and_trims_before_ellipsis() {
             assert_eq!(validate_single_language_copy(des_loc, act_off), Ok(()));
         }
     }
+}
+
+#[test]
+fn unmapped_preview_is_narrow_has_no_service_buttons_and_releases_rows() {
+    use crate::domains::DomainCoordinator;
+    use crate::runtime::StudioRuntime;
+    use gtk4::prelude::*;
+    use niridesk_ipc::StudioTab;
+    fn labels(widget: &gtk4::Widget, found: &mut Vec<(String, bool)>) {
+        if let Some(button) = widget.downcast_ref::<gtk4::Button>()
+            && let Some(label) = button.label()
+        {
+            found.push((label.to_string(), button.is_sensitive()));
+        }
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            labels(&widget, found);
+        }
+    }
+    crate::run_on_adw_test_thread(|| {
+        let overlay = libadwaita::ToastOverlay::new();
+        let host = gtk4::Overlay::new();
+        let coord = DomainCoordinator::new(overlay, host.clone(), StudioTab::NetworkRemote);
+        let (runtime, initial) = StudioRuntime::initialize_fast(true).unwrap();
+        for (loc, _) in LOCALE_PAIRS {
+            let card = super::build_remote_services_card(&runtime, &initial, &coord, loc);
+            assert!(card.measure(gtk4::Orientation::Horizontal, -1).0 <= 728);
+            let mut buttons = vec![];
+            labels(card.upcast_ref(), &mut buttons);
+            let refresh = niridesk_design::tr(loc, "刷新状态", "Refresh");
+            let sharing = niridesk_design::tr(loc, "屏幕共享", "Screen sharing");
+            assert!(buttons.contains(&(refresh.to_owned(), false)));
+            assert!(buttons.contains(&(sharing.to_owned(), true)));
+            for kind in RemoteServiceKind::ALL {
+                for field in RemoteField::ALL {
+                    for direction in [true, false] {
+                        let (_, _, verb) = copy::confirmation(kind, field, direction, loc);
+                        assert!(buttons.iter().all(|(text, _)| text != verb));
+                    }
+                }
+            }
+            let weak = card.downgrade();
+            drop(card);
+            assert!(weak.upgrade().is_none());
+            eprintln!("REMOTE_PREVIEW_GTK_COMPLETED");
+        }
+    });
 }

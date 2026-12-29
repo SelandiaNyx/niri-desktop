@@ -1,16 +1,6 @@
-//! Domain 5 Sub-tab 4 (`"remote"`) — SSH, Tailscale Mesh VPN & Wayland Desktop Portal
-//! Controls (`"net-remote"`).
-//!
-//! - **Owns**:
-//!   - Assembles the `"net-remote"` section card, refresh trigger, and async panel probe
-//!     (`probe_remote_panel_state`) delegating pure copy/sanitization to `copy`, GTK row
-//!     assembly to `rows`, and Polkit/portal action buttons to `actions`.
-//! - **Does NOT own**: Wi-Fi/NICs (`wifi_interfaces/`), VPN/Proxy/Hosts (`vpn_proxy_hosts/`),
-//!   Bluetooth peripherals (`bluetooth_devices/`), or CUPS printers (`cups_printers_ui.rs`).
-//! - **Fault-isolation & safety boundaries**: Never invokes `pkexec` or systemd mutations during
-//!   `read_only_mode` or unit tests; captures GTK widgets via `WeakRef` across async probes so
-//!   destroyed cards never pin widgets; gracefully displays `Not installed` badges on Arch hosts
-//!   without `openssh` or `tailscale`.
+//! The existing net-remote card controls two package-owned system services.
+//! No eager PATH, keyring, firewall or VPN checks. The portal is read-only,
+//! and navigation to sharing management does not imply remote input access.
 
 mod actions;
 mod copy;
@@ -18,125 +8,161 @@ mod rows;
 #[cfg(test)]
 mod tests;
 
-use gtk4::glib::object::ObjectExt;
-use gtk4::prelude::*;
+use gtk4::{glib::WeakRef, prelude::*};
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{
-    RemoteSecurityReport, RemoteServiceKind, is_remote_service_installed,
-    probe_remote_and_security, systemctl_is_active,
-};
+use niridesk_sys::net_control::{RemoteChange, RemotePanel, RemoteServiceKind};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
-use crate::domains::{DomainCoordinator, build_list, build_section_card, set_pointer};
+use crate::domains::{DomainCoordinator, build_list, build_section_card, make_pill_button};
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
 #[cfg(test)]
 pub(in crate::domains::network_remote) use self::copy::{
     remote_service_confirm_copy, remote_service_tooltip,
 };
-use self::rows::populate_remote_cards;
 
-/// Build the `"net-remote"` card inside Domain 5 Sub-tab 4 (`"remote"`).
+/// One card can own at most one read, prompt or write. A write that was
+/// confirmed can finish off-screen. No old dialog may start a new write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Ready,
+    Reading,
+    Review,
+    Applying,
+}
+
+struct View {
+    rt: StudioRuntime,
+    coord: DomainCoordinator,
+    loc: UiLocale,
+    rows: WeakRef<gtk4::Box>,
+    message: WeakRef<gtk4::Label>,
+    refresh: WeakRef<gtk4::Button>,
+    phase: Cell<Phase>,
+    generation: Cell<u64>,
+    // Never persist a process identity as a startup change.
+    live_undo: RefCell<[Option<RemoteChange>; 2]>,
+}
+
+impl View {
+    fn slot(kind: RemoteServiceKind) -> usize {
+        match kind {
+            RemoteServiceKind::Sshd => 0,
+            RemoteServiceKind::Tailscaled => 1,
+        }
+    }
+
+    fn mapped(&self) -> bool {
+        self.rows.upgrade().is_some_and(|rows| rows.is_mapped())
+    }
+
+    fn transition(&self, phase: Phase) -> u64 {
+        self.phase.set(phase);
+        let ticket = self.generation.get().wrapping_add(1);
+        self.generation.set(ticket);
+        if let Some(refresh) = self.refresh.upgrade() {
+            refresh.set_sensitive(phase == Phase::Ready && !self.rt.read_only_mode);
+        }
+        if let Some(rows) = self.rows.upgrade() {
+            rows.set_sensitive(phase == Phase::Ready);
+        }
+        ticket
+    }
+
+    fn current(&self, phase: Phase, ticket: u64) -> bool {
+        self.phase.get() == phase && self.generation.get() == ticket
+    }
+
+    fn say(&self, text: &str) {
+        if let Some(message) = self.message.upgrade() {
+            message.set_text(text);
+            message.set_visible(!text.is_empty());
+        }
+    }
+
+    fn read(self: &Rc<Self>, report: Option<String>) {
+        if !self.mapped() || self.rt.read_only_mode || self.phase.get() != Phase::Ready {
+            return;
+        }
+        let ticket = self.transition(Phase::Reading);
+        self.say(
+            report
+                .as_deref()
+                .unwrap_or_else(|| tr(self.loc, "正在检查服务状态…", "Checking service status…")),
+        );
+        let weak = Rc::downgrade(self);
+        self.coord.spawn_scoped(&self.rt,RemotePanel::read(),move |state| {
+            let Some(view) = weak.upgrade().filter(|v|v.current(Phase::Reading,ticket) && v.mapped()) else {return;};
+            let lost = view.render(&state);
+            view.transition(Phase::Ready);
+            let mut text = report.unwrap_or_default();
+            if lost {
+                if !text.is_empty(){text.push(' ');}
+                text.push_str(tr(view.loc,
+                    "服务或访问条件已变化，当前无法撤销上次启停。",
+                    "Service or access conditions changed. The previous start or stop cannot be undone now."));
+            }
+            view.say(&text);
+        });
+    }
+}
+
 pub(super) fn build_remote_services_card(
     runtime: &StudioRuntime,
-    initial: &StudioInitialData,
+    _initial: &StudioInitialData,
     coord: &DomainCoordinator,
     loc: UiLocale,
 ) -> gtk4::Box {
-    let (rem_card, rem_actions, rem_body) = build_section_card(
+    let (card, actions, body) = build_section_card(
         tr(loc, "远程访问与屏幕共享", "Remote Access & Screen Sharing"),
         Some(tr(
             loc,
-            "检视 SSH 服务与密钥代理、Tailscale 虚拟组网以及 Wayland 远程桌面共享门户运行状态。",
-            "Inspect SSH daemon and key agent, Tailscale mesh networking, and Wayland remote desktop portal status.",
+            "分别控制当前服务和开机自启。更改前会检查本地登录状态并请求授权。",
+            "Manage activity and startup separately. Changes require a local session check and authorization.",
         )),
     );
-
-    let refresh_rem_btn = gtk4::Button::with_label(tr(loc, "刷新状态", "Refresh"));
-    refresh_rem_btn.add_css_class("nd-pill-btn");
-    set_pointer(&refresh_rem_btn);
-    rem_actions.append(&refresh_rem_btn);
-
-    let rem_cards_box = build_list();
-    rem_body.append(&rem_cards_box);
-
-    // Avoid blocking the GTK main thread with synchronous PATH/unit-file probing on card build.
-    populate_remote_cards(
-        &rem_cards_box,
-        &initial.remote_security,
-        None,
-        None,
-        runtime,
-        coord,
+    let refresh = make_pill_button(tr(loc, "刷新状态", "Refresh"), false);
+    actions.append(&refresh);
+    let message = gtk4::Label::new(None);
+    message.add_css_class("nd-caption");
+    message.set_xalign(0.0);
+    message.set_wrap(true);
+    message.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    message.set_max_width_chars(60);
+    body.append(&message);
+    let rows = build_list();
+    body.append(&rows);
+    let view = Rc::new(View {
+        rt: runtime.clone(),
+        coord: coord.clone(),
         loc,
-    );
-    {
-        let rt_init = runtime.clone();
-        let coord_init = coord.clone();
-        let box_weak = rem_cards_box.downgrade();
-        coord.spawn_scoped(
-            runtime,
-            probe_remote_panel_state(),
-            move |(rep, sshd_inst, portal_ok)| {
-                let Some(box_init) = box_weak.upgrade() else {
-                    return;
-                };
-                populate_remote_cards(
-                    &box_init,
-                    &rep,
-                    Some(sshd_inst),
-                    Some(portal_ok),
-                    &rt_init,
-                    &coord_init,
-                    loc,
-                );
-            },
-        );
+        rows: rows.downgrade(),
+        message: message.downgrade(),
+        refresh: refresh.downgrade(),
+        phase: Cell::new(Phase::Ready),
+        generation: Cell::new(0),
+        live_undo: RefCell::new([None, None]),
+    });
+    if runtime.read_only_mode {
+        refresh.set_sensitive(false);
+        view.say(tr(
+            loc,
+            "只读预览，不查询或更改服务。",
+            "Read-only preview. No services are queried or changed.",
+        ));
+        view.render_preview();
+        return card;
     }
-
-    {
-        let rt = runtime.clone();
-        let box_weak = rem_cards_box.downgrade();
-        let coord_c = coord.clone();
-        refresh_rem_btn.connect_clicked(move |btn| {
-            btn.set_sensitive(false);
-            let btn_weak = btn.downgrade();
-            let box_weak = box_weak.clone();
-            let rt_done = rt.clone();
-            let coord_done = coord_c.clone();
-            coord_c.spawn_scoped(
-                &rt,
-                probe_remote_panel_state(),
-                move |(rep, sshd_inst, portal_ok)| {
-                    if let Some(btn_done) = btn_weak.upgrade() {
-                        btn_done.set_sensitive(true);
-                    }
-                    let Some(box_done) = box_weak.upgrade() else {
-                        return;
-                    };
-                    populate_remote_cards(
-                        &box_done,
-                        &rep,
-                        Some(sshd_inst),
-                        Some(portal_ok),
-                        &rt_done,
-                        &coord_done,
-                        loc,
-                    );
-                },
-            );
-        });
-    }
-
-    rem_card
-}
-
-/// Probe remote security report, `sshd.service` installation, and user portal liveness in parallel.
-pub(super) async fn probe_remote_panel_state() -> (RemoteSecurityReport, bool, bool) {
-    let (rep, sshd_inst, portal_ok) = tokio::join!(
-        probe_remote_and_security(),
-        tokio::task::spawn_blocking(|| is_remote_service_installed(RemoteServiceKind::Sshd)),
-        systemctl_is_active("xdg-desktop-portal.service", true)
-    );
-    (rep, sshd_inst.unwrap_or(false), portal_ok)
+    let mapped = view.clone();
+    rows.connect_map(move |_| mapped.read(None));
+    let hidden = view.clone();
+    rows.connect_unmap(move |_| {
+        if hidden.phase.get() != Phase::Applying {
+            hidden.transition(Phase::Ready);
+        }
+    });
+    refresh.connect_clicked(move |_| view.read(None));
+    card
 }

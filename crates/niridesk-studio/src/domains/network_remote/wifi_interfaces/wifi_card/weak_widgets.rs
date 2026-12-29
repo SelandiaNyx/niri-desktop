@@ -1,23 +1,20 @@
-//! Weak GTK widget handles, pure display/DNS helpers, and cycle-free renderers for
-//! `network_remote::wifi_interfaces::wifi_card`.
+//! Weak Wi-Fi controls and sanitized labels. DNS uses snapshots of an
+//! explicitly selected device and has its own generation and lifetime.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk4::glib;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{
-    DnsPreset, NetworkInterfaceSummary, NetworkStatus, WifiAccessPoint,
-    detect_matching_dns_preset, primary_active_nm_connection,
-};
+use niridesk_sys::{NetworkStatus,WifiAccessPoint};
 
 use super::super::super::NetSyncHooks;
-use super::super::helpers::{NetUiRendererWeakSlot, dns_preset_tooltip};
-use super::super::list_builders::{rebuild_interface_list, rebuild_wifi_list};
+use super::super::helpers::NetUiRendererWeakSlot;
+use super::super::list_builders::rebuild_wifi_list;
 use crate::domains::sanitize::is_bidi_or_invisible_format;
-use crate::domains::{BadgeKind, DomainCoordinator, WeakSegmentedControl, set_badge_state};
+use crate::domains::{BadgeKind, DomainCoordinator, set_badge_state};
 use crate::runtime::StudioRuntime;
 
 const MAX_NM_DISPLAY_CHARS: usize = 64;
@@ -68,24 +65,6 @@ pub(in crate::domains::network_remote::wifi_interfaces) fn sanitize_nm_error_tex
     sanitize_nm_text(raw, MAX_NM_ERROR_CHARS)
 }
 
-/// Match an active interface's DNS list against known presets; only infer DHCP automatic DNS when
-/// the list is empty or its sole trimmed non-empty entry equals the trimmed non-empty gateway
-/// address (avoids mislabelling custom multi-DNS or empty/whitespace-only pairs).
-pub(super) fn infer_effective_dns_preset(primary: &NetworkInterfaceSummary) -> Option<DnsPreset> {
-    detect_matching_dns_preset(&primary.dns_servers).or_else(|| {
-        let is_single_gateway_dns = matches!(
-            (primary.dns_servers.as_slice(), primary.gateway.as_deref()),
-            ([dns], Some(gw)) if {
-                let dns = dns.trim();
-                let gw = gw.trim();
-                !dns.is_empty() && dns == gw
-            }
-        );
-        (primary.dns_servers.is_empty() || is_single_gateway_dns)
-            .then_some(DnsPreset::AutomaticDhcp)
-    })
-}
-
 pub(super) fn format_wifi_hardware_subtitle(
     hw_enabled: bool,
     ap_count: usize,
@@ -114,12 +93,6 @@ pub(super) struct WeakWifiWidgets {
     pub(super) disconnect_btn: glib::WeakRef<gtk4::Button>,
     pub(super) conn_list: glib::WeakRef<gtk4::Box>,
     pub(super) feedback_lbl: glib::WeakRef<gtk4::Label>,
-}
-
-pub(super) struct WeakInterfaceWidgets {
-    pub(super) list_box: glib::WeakRef<gtk4::Box>,
-    pub(super) conn_lbl: glib::WeakRef<gtk4::Label>,
-    pub(super) dns_seg: WeakSegmentedControl<DnsPreset>,
 }
 
 // Single internal call site (`wifi_card::mod`); passes 9 distinct widget/status/runtime/hook handles directly.
@@ -231,58 +204,4 @@ pub(super) fn render_net_state(
         hooks,
         loc,
     );
-}
-
-// Single internal call site (`wifi_card::dns_section`); passes 8 distinct widget/state/coord handles directly.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_interfaces_state(
-    w: &WeakInterfaceWidgets,
-    ifaces: &[NetworkInterfaceSummary],
-    conn_slot: &Rc<RefCell<Option<String>>>,
-    busy_flag: &Rc<Cell<bool>>,
-    applied_slot: &Rc<Cell<DnsPreset>>,
-    coord: &DomainCoordinator,
-    read_only: bool,
-    loc: UiLocale,
-) {
-    let (Some(list_box), Some(conn_lbl)) = (w.list_box.upgrade(), w.conn_lbl.upgrade()) else {
-        return;
-    };
-    rebuild_interface_list(&list_box, ifaces, coord, loc);
-    let primary = primary_active_nm_connection(ifaces);
-    *conn_slot.borrow_mut() = primary.map(|i| i.connection.clone());
-
-    if let Some(p) = primary {
-        conn_lbl.add_css_class("nd-user-content");
-        conn_lbl.set_text(&sanitize_nm_display_name(&p.connection));
-    } else {
-        conn_lbl.remove_css_class("nd-user-content");
-        conn_lbl.set_text(tr(
-            loc,
-            "未检测到活跃网络配置（仅只读展示）",
-            "No active NetworkManager profile",
-        ));
-    }
-
-    if let Some(p) = primary.and_then(infer_effective_dns_preset) {
-        applied_slot.set(p);
-        w.dns_seg.set_active(p);
-    }
-
-    let can_modify = !read_only && primary.is_some() && !busy_flag.get();
-    w.dns_seg.set_sensitive(can_modify);
-    for preset in DnsPreset::ALL {
-        let tip = if read_only {
-            tr(loc, "只读预览模式", "Read-only preview")
-        } else if primary.is_none() {
-            tr(
-                loc,
-                "当前无活跃网络连接可修改 DNS",
-                "No active NetworkManager connection available",
-            )
-        } else {
-            dns_preset_tooltip(preset, loc)
-        };
-        w.dns_seg.set_option_tooltip(preset, Some(tip));
-    }
 }

@@ -18,7 +18,7 @@ use super::helpers::{
     extract_primary_ipv4, interface_icon_name, sanitize_wifi_display_text,
 };
 use crate::domains::network_remote::wifi_interfaces::helpers::{
-    iface_label_prefixes, interface_kind_label,
+    dns_preset_button_label, iface_label_prefixes, infer_effective_dns_preset, interface_kind_label,
 };
 use crate::domains::{
     DomainCoordinator, clear_box_children, configure_ellipsize, safe_icon, set_pointer,
@@ -136,7 +136,7 @@ pub(in crate::domains::network_remote::wifi_interfaces) fn rebuild_interface_lis
 
         if iface.dns_servers.is_empty() {
             let dns_none =
-                gtk4::Label::new(Some(tr(locale, "自动 / 未公布", "Auto / Unspecified")));
+                gtk4::Label::new(Some(tr(locale, "未公布", "Unreported")));
             dns_none.add_css_class("nd-caption");
             dns_line.append(&dns_none);
         } else {
@@ -147,6 +147,11 @@ pub(in crate::domains::network_remote::wifi_interfaces) fn rebuild_interface_lis
             dns_val.add_css_class("nd-tabular");
             dns_val.add_css_class("nd-user-content");
             configure_ellipsize(&dns_val, 44);
+            if let Some(preset) = infer_effective_dns_preset(iface) {
+                dns_val.set_tooltip_text(Some(&format!("{}\n{} {}",safe_dns,
+                    tr(locale,"地址与以下预设相符","Addresses match the preset"),
+                    dns_preset_button_label(preset,locale))));
+            }
             dns_line.append(&dns_val);
         }
 

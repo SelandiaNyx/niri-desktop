@@ -58,6 +58,14 @@ fn reviewed(
             return Err(Error::TimerTarget);
         }
         check_service_action(&clock.unit, false, Action::Start)?;
+        if super::requires_remote_review(&clock.unit, false)
+            || view
+                .names
+                .iter()
+                .any(|name| super::requires_remote_review(name, false))
+        {
+            return Err(Error::Protected);
+        }
         if view.pending
             || view.unsafe_start
             || !view.names.contains(&clock.unit)

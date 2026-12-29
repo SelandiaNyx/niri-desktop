@@ -417,9 +417,9 @@ pub(super) const CORE_DOMAIN_CARDS: &[StaticCardSpec] = &[
         card_id: "net-wifi",
         zh: "Wi-Fi、活跃网卡 IP、DNS 预设与网络接口",
         en: "Wi-Fi, Active NIC IPs & Quick DNS Presets",
-        sub_zh: "管理无线网络、查看网卡 IPv4 与网关并一键切换公共 DNS 预设",
-        sub_en: "Manage Wi-Fi, inspect active interface IPv4 and gateway, and switch DNS presets",
-        kw: "network wifi wireless ssid scan ethernet ip ipv4 ipv6 gateway dns dhcp 1.1.1.1 8.8.8.8 网络 无线 热点 扫描 网卡 网关 解析 预设",
+        sub_zh: "管理无线网络与网卡，按连接设置本次或保存的 DNS 并撤销",
+        sub_en: "Manage Wi-Fi and interfaces, review live or saved DNS per connection and undo changes",
+        kw: "network wifi wireless ssid scan ethernet ip ipv4 ipv6 gateway dns dhcp 1.1.1.1 8.8.8.8 undo 网络 无线 热点 扫描 网卡 网关 解析 预设 撤销",
     },
     StaticCardSpec {
         tab: StudioTab::NetworkRemote,
@@ -469,10 +469,10 @@ pub(super) const CORE_DOMAIN_CARDS: &[StaticCardSpec] = &[
     StaticCardSpec {
         tab: StudioTab::NetworkRemote,
         card_id: "net-remote",
-        zh: "SSH、Tailscale 组网与桌面门户控制",
-        en: "SSH, Tailscale Mesh & Desktop Portal Control",
-        sub_zh: "一键启停 SSH 与 Tailscale 系统服务，并快速重启 Wayland 屏幕共享门户",
-        sub_en: "Start or stop SSH and Tailscale system services via Polkit and restart the Wayland portal",
-        kw: "remote ssh sshd tailscale portal screencast sharing enable disable restart 远程 组网 屏幕共享 启停 重启门户",
+        zh: "SSH、Tailscale 与桌面门户",
+        en: "SSH, Tailscale & Desktop Portal",
+        sub_zh: "分别管理服务启停与开机自启，查看门户状态和屏幕共享",
+        sub_en: "Manage running services and startup separately, review portal status and screen sharing",
+        kw: "remote ssh sshd tailscale portal screencast sharing startup undo enable disable 远程 组网 屏幕共享 启停 开机 自启 撤销 门户",
     },
 ];

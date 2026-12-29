@@ -215,7 +215,7 @@ pub(in crate::domains::storage_services) fn enablement_badge_spec(
 }
 
 /// Shared unit definition inspector dialog (`systemctl [--user] cat`).
-pub(in crate::domains::storage_services) fn build_unit_inspector_button(
+pub(in crate::domains) fn build_unit_inspector_button(
     unit: &str,
     user_scope: bool,
     rt: &StudioRuntime,
