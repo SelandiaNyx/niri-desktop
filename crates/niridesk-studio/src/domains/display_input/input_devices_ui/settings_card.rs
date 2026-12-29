@@ -1,4 +1,4 @@
-//! Card `"input-devices"` builder shell, keyboard/XKB section, Fcitx5 launcher action, and
+//! Card `"input-devices"` builder shell, keyboard/XKB section, in-app Fcitx5 settings link, and
 //! validated `conf/input.kdl` save/reload commit wiring.
 
 use std::cell::RefCell;
@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_ipc::UiLocale;
-use niridesk_sys::{InputSettingsKdl, NiriAction, open_fcitx5_config};
+use niridesk_ipc::{StudioTab, UiLocale};
+use niridesk_sys::{InputSettingsKdl, NiriAction};
 
 use super::helpers::{
     REPEAT_DELAY_MAX_MS, REPEAT_DELAY_MIN_MS, REPEAT_RATE_MAX, REPEAT_RATE_MIN, build_xkb_options,
@@ -40,8 +40,7 @@ pub(in super::super) fn build_input_settings_card(
         )),
     );
 
-    let input_cfg: Rc<RefCell<InputSettingsKdl>> =
-        Rc::new(RefCell::new(initial.input_kdl.clone()));
+    let input_cfg: Rc<RefCell<InputSettingsKdl>> = Rc::new(RefCell::new(initial.input_kdl.clone()));
 
     let input_badge = gtk4::Label::new(Some("input.kdl"));
     input_badge.add_css_class("nd-badge");
@@ -52,45 +51,16 @@ pub(in super::super) fn build_input_settings_card(
     input_status_badge.set_visible(false);
     in_actions.append(&input_status_badge);
 
-    let fcitx_btn =
-        gtk4::Button::with_label(tr(loc, "Fcitx5 输入法配置", "Fcitx5 Preferences"));
+    let fcitx_btn = gtk4::Button::with_label(tr(loc, "Fcitx5 输入法配置", "Fcitx5 Preferences"));
     fcitx_btn.add_css_class("nd-pill-btn");
-    if runtime.read_only_mode {
-        fcitx_btn.set_sensitive(false);
-        fcitx_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
-    }
     set_pointer(&fcitx_btn);
-    {
-        let rt = runtime.clone();
-        let coord_c = coord.clone();
-        fcitx_btn.connect_clicked(move |_| {
-            if rt.read_only_mode {
-                return;
-            }
-            let coord_done = coord_c.clone();
-            coord_c.spawn_scoped(
-                &rt,
-                async move {
-                    tokio::task::spawn_blocking(open_fcitx5_config)
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(|r| r.map_err(|e| e.to_string()))
-                },
-                move |res| {
-                    if let Err(err) = res {
-                        coord_done.toast(&match loc {
-                            UiLocale::ZhCn => format!("无法启动 fcitx5-configtool：{err}"),
-                            UiLocale::EnUs => format!("Failed to launch fcitx5-configtool: {err}"),
-                        });
-                    }
-                },
-            );
-        });
-    }
+    // Both the review and its pending draft live on the Studio card. A
+    // second process would race that draft and cannot show its undo record.
+    let nav = coord.clone();
+    fcitx_btn.connect_clicked(move |_| nav.navigate_to(StudioTab::DisplayInput, "input-fcitx5"));
     in_actions.append(&fcitx_btn);
 
-    let save_input_btn =
-        gtk4::Button::with_label(tr(loc, "保存输入设置", "Save Input Settings"));
+    let save_input_btn = gtk4::Button::with_label(tr(loc, "保存输入设置", "Save Input Settings"));
     save_input_btn.add_css_class("nd-action-primary");
     if runtime.read_only_mode {
         save_input_btn.set_sensitive(false);
@@ -161,7 +131,7 @@ pub(in super::super) fn build_input_settings_card(
     delay_lbl.set_width_chars(12);
     delay_lbl.set_xalign(0.0);
     delay_scale.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        delay_lbl.upcast_ref(),
+        delay_lbl.upcast_ref()
     ])]);
     delay_row.append(&delay_lbl);
     delay_row.append(&delay_scale);
@@ -200,7 +170,7 @@ pub(in super::super) fn build_input_settings_card(
     rate_lbl.set_width_chars(12);
     rate_lbl.set_xalign(0.0);
     rate_scale.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        rate_lbl.upcast_ref(),
+        rate_lbl.upcast_ref()
     ])]);
     rate_row.append(&rate_lbl);
     rate_row.append(&rate_scale);
@@ -221,9 +191,9 @@ pub(in super::super) fn build_input_settings_card(
         .active(input_cfg.borrow().numlock)
         .valign(gtk4::Align::Center)
         .build();
-    numlock_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        numlock_row.title.upcast_ref(),
-    ])]);
+    numlock_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[numlock_row
+        .title
+        .upcast_ref()])]);
     numlock_sw.set_tooltip_text(Some(tr(
         loc,
         "桌面会话启动时自动开启 NumLock",
@@ -301,7 +271,11 @@ pub(in super::super) fn build_input_settings_card(
             btn.set_label(tr(loc, "保存中…", "Saving…"));
             if let Some(badge) = badge_weak.upgrade() {
                 badge.set_visible(true);
-                set_badge_state(&badge, BadgeKind::Neutral, tr(loc, "校验中…", "Validating…"));
+                set_badge_state(
+                    &badge,
+                    BadgeKind::Neutral,
+                    tr(loc, "校验中…", "Validating…"),
+                );
             }
             let root = rt.niri_root_config.clone();
             let target = root

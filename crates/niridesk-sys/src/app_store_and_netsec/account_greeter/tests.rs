@@ -4,7 +4,7 @@
 //!   - `/etc/shells` & `/etc/passwd` edge-case parsing (CRLF, overflow, duplicate UID, GECOS,
 //!     all 17 Bidi/invisible format scalars, all 65 C0+DEL+C1 controls, all 18 non-control
 //!     non-ASCII Unicode whitespace scalars) and `is_admin_wheel_member` classification.
-//!   - `probe_user_groups_libc` safety on current UID and nonexistent high UIDs.
+//!   - Group lookup safety with synthetic current, unknown and high UIDs.
 //!   - `validate_posix_username` boundaries and `build_chsh_args_with_shells` executable/allowlist
 //!     and length-boundary (`256` vs `257`) enforcement (including `require_shell_file = true`).
 //!   - `validate_greeter_wallpaper_source` format, mixed-case extension, exact magic-byte boundary,
@@ -25,11 +25,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::system_ops::SystemOpsError;
 
-use super::passwd_probe::is_admin_wheel_member;
+use super::passwd_probe::{is_admin_wheel_member, user_groups_from};
 use super::{
     GREETD_CONFIG_PATH, GREETER_BG_TARGET_PATH, build_chsh_args_with_shells,
     build_greeter_wallpaper_install_args, parse_etc_passwd_for_uid, parse_etc_shells,
-    probe_user_groups_libc, set_user_login_shell_via_polkit, sync_wallpaper_to_greeter_via_polkit,
+    set_user_login_shell_via_polkit, sync_wallpaper_to_greeter_via_polkit,
     validate_greeter_wallpaper_source, validate_posix_username,
 };
 
@@ -253,18 +253,48 @@ fn admin_wheel_classifier_and_libc_group_probe_behave_safely() {
         " wheel".into(),
     ]));
 
-    // SAFETY: `getuid()` is thread-safe and infallible.
-    let current_groups = probe_user_groups_libc(unsafe { libc::getuid() });
-    assert!(!current_groups.is_empty());
-    assert!(current_groups.iter().all(|g| !g.is_empty()));
-    let mut dedup = current_groups.clone();
-    dedup.sort();
-    dedup.dedup();
-    assert_eq!(dedup.len(), current_groups.len());
-
-    // Extremely high UIDs should safely return an empty list without crashing.
-    assert!(probe_user_groups_libc(u32::MAX - 1).is_empty());
-    assert!(probe_user_groups_libc(u32::MAX).is_empty());
+    let lookup = |uid| (uid == 2137).then(|| ("alex".to_owned(), 3071));
+    let mut calls = 0;
+    let groups = user_groups_from(
+        2137,
+        lookup,
+        |name, primary, entries| {
+            calls += 1;
+            assert_eq!(name.to_bytes(), b"alex");
+            assert_eq!(primary, 3071);
+            if entries.len() == 32 {
+                return Err(48);
+            }
+            assert_eq!(entries.len(), 48);
+            entries[..5].copy_from_slice(&[3071, 901, 901, 902, 903]);
+            Ok(5)
+        },
+        |gid| match gid {
+            3071 => Some("users".into()),
+            901 => Some("wheel".into()),
+            902 => Some(String::new()),
+            _ => None,
+        },
+    );
+    assert_eq!(calls, 2);
+    assert_eq!(groups, ["users", "wheel"]);
+    for uid in [u32::MAX - 1, u32::MAX] {
+        assert!(
+            user_groups_from(
+                uid,
+                lookup,
+                |_, _, _| panic!("unknown user"),
+                |_| panic!("unexpected lookup")
+            )
+            .is_empty()
+        );
+    }
+    for invalid in [Ok(33), Err(0), Err(16), Err(48), Err(1025), Err(usize::MAX)] {
+        assert!(
+            user_groups_from(2137, lookup, |_, _, _| invalid, |_| panic!("invalid count"))
+                .is_empty()
+        );
+    }
 }
 
 #[test]
@@ -431,138 +461,7 @@ fn build_chsh_args_enforces_allowlist_syntax_and_executable_file() {
     }
 }
 
-#[test]
-fn greeter_wallpaper_validation_covers_formats_magic_and_symlinks() {
-    let tmp = TempFixtureDir::new("acct-greeter-wp");
-
-    let png = tmp.0.join("ok.png");
-    fs::write(&png, b"\x89PNG\r\n\x1a\n").expect("write minimal 8-byte png");
-    let jpg = tmp.0.join("ok.JPG");
-    fs::write(&jpg, b"\xff\xd8\xff").expect("write minimal 3-byte jpg");
-    let jpeg = tmp.0.join("ok.JpEg");
-    fs::write(&jpeg, b"\xff\xd8\xff\xe0\x00\x10JFIF").expect("write jpeg");
-    let webp = tmp.0.join("ok.WeBp");
-    fs::write(&webp, b"RIFF\x00\x00\x00\x00WEBP").expect("write minimal 12-byte webp");
-    // Malicious-looking shell metacharacters in a regular filename must still work safely.
-    let weird = tmp.0.join("my 'wall' & $100%.pNg");
-    fs::write(&weird, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").expect("write weird-name png");
-
-    for valid in [&png, &jpg, &jpeg, &webp, &weird] {
-        let out = validate_greeter_wallpaper_source(valid).expect("valid image must pass");
-        assert_eq!(out, *valid);
-        assert_eq!(
-            build_greeter_wallpaper_install_args(&out),
-            vec![
-                "install",
-                "-Dm0644",
-                out.to_string_lossy().as_ref(),
-                GREETER_BG_TARGET_PATH,
-            ]
-        );
-    }
-
-    // Symlink (live and dangling) must be rejected as PermissionDenied.
-    let link = tmp.0.join("link.png");
-    std::os::unix::fs::symlink(&png, &link).expect("create symlink");
-    assert!(matches!(
-        validate_greeter_wallpaper_source(&link),
-        Err(SystemOpsError::PermissionDenied(_))
-    ));
-    let dangling = tmp.0.join("dangling.png");
-    std::os::unix::fs::symlink(tmp.0.join("gone.png"), &dangling).expect("create dangling link");
-    assert!(matches!(
-        validate_greeter_wallpaper_source(&dangling),
-        Err(SystemOpsError::PermissionDenied(_))
-    ));
-
-    // Exact truncated magic-byte boundaries & wrong RIFF FourCC.
-    for (name, bytes) in [
-        ("short7.png", b"\x89PNG\r\n\x1a".as_slice()),
-        ("short2.jpg", b"\xff\xd8".as_slice()),
-        ("short11.webp", b"RIFF\x00\x00\x00\x00WEB".as_slice()),
-        ("avi.webp", b"RIFF\x00\x00\x00\x00AVI ".as_slice()),
-        ("spoofed.webp", b"not-a-real-webp-file".as_slice()),
-        ("empty.jpg", b"".as_slice()),
-    ] {
-        let p = tmp.0.join(name);
-        fs::write(&p, bytes).expect("write bad magic fixture");
-        assert!(
-            matches!(validate_greeter_wallpaper_source(&p), Err(SystemOpsError::Validation(_))),
-            "expected '{name}' to fail Validation"
-        );
-    }
-
-    // Empty path, NUL byte, all 17 Bidi chars, all 65 C0/DEL/C1 control chars.
-    assert!(validate_greeter_wallpaper_source(Path::new("")).is_err());
-    let nul_path = Path::new(OsStr::from_bytes(b"bad\0name.png"));
-    assert!(validate_greeter_wallpaper_source(nul_path).is_err());
-    for ch in BIDI_AND_FORMAT_17 {
-        let p = tmp.0.join(format!("bad{ch}.png"));
-        assert!(
-            validate_greeter_wallpaper_source(&p).is_err(),
-            "expected wallpaper path with Bidi U+{:04X} to be rejected",
-            ch as u32
-        );
-    }
-    for ch in control_chars_65() {
-        let p = tmp.0.join(format!("bad{ch}.png"));
-        assert!(
-            validate_greeter_wallpaper_source(&p).is_err(),
-            "expected wallpaper path with control U+{:04X} to be rejected",
-            ch as u32
-        );
-    }
-
-    // Missing extension, unsupported extension, directory, missing file.
-    let no_ext = tmp.0.join("noext");
-    fs::write(&no_ext, b"\x89PNG\r\n\x1a\n").expect("write noext");
-    assert!(validate_greeter_wallpaper_source(&no_ext).is_err());
-    let bad_ext = tmp.0.join("bad.svg");
-    fs::write(&bad_ext, b"<svg/>").expect("write svg");
-    assert!(validate_greeter_wallpaper_source(&bad_ext).is_err());
-    assert!(validate_greeter_wallpaper_source(&tmp.0).is_err());
-    assert!(validate_greeter_wallpaper_source(&tmp.0.join("missing.png")).is_err());
-
-    // Exact 128 MiB size boundary via sparse file (`set_len` allocates zero data blocks).
-    let at_limit = tmp.0.join("at_limit.png");
-    let mut f = fs::File::create(&at_limit).expect("create at_limit");
-    std::io::Write::write_all(&mut f, b"\x89PNG\r\n\x1a\n").expect("write magic");
-    f.set_len(MAX_GREETER_WALLPAPER_BYTES).expect("set exact limit");
-    assert!(validate_greeter_wallpaper_source(&at_limit).is_ok());
-
-    let over_limit = tmp.0.join("over_limit.png");
-    let f2 = fs::File::create(&over_limit).expect("create over_limit");
-    f2.set_len(MAX_GREETER_WALLPAPER_BYTES + 1).expect("set over limit");
-    assert!(matches!(
-        validate_greeter_wallpaper_source(&over_limit),
-        Err(SystemOpsError::Validation(_))
-    ));
-
-    // Detected magic format must match the extension family (no cross-format spoofing).
-    for (name, bytes) in [
-        ("png_named.jpg", b"\x89PNG\r\n\x1a\n".as_slice()),
-        ("png_named.jpeg", b"\x89PNG\r\n\x1a\n".as_slice()),
-        ("png_named.webp", b"\x89PNG\r\n\x1a\n".as_slice()),
-        ("jpg_named.png", b"\xff\xd8\xff\xe0\x00\x10JFIF".as_slice()),
-        ("jpg_named.webp", b"\xff\xd8\xff\xe0\x00\x10JFIF".as_slice()),
-        ("webp_named.png", b"RIFF\x00\x00\x00\x00WEBP".as_slice()),
-        ("webp_named.jpg", b"RIFF\x00\x00\x00\x00WEBP".as_slice()),
-        ("webp_named.jpeg", b"RIFF\x00\x00\x00\x00WEBP".as_slice()),
-    ] {
-        let mismatch = tmp.0.join(name);
-        fs::write(&mismatch, bytes).expect("write mismatched image");
-        assert!(
-            matches!(validate_greeter_wallpaper_source(&mismatch), Err(SystemOpsError::Validation(_))),
-            "expected extension/magic mismatch '{name}' to fail Validation"
-        );
-    }
-
-    assert_eq!(GREETD_CONFIG_PATH, "/etc/greetd/config.toml");
-    assert_eq!(
-        GREETER_BG_TARGET_PATH,
-        "/usr/share/backgrounds/niridesk-greeter.jpg"
-    );
-}
+mod wallpaper;
 
 #[tokio::test]
 async fn async_polkit_entrypoints_reject_invalid_inputs_before_spawn() {
@@ -623,28 +522,4 @@ async fn async_polkit_entrypoints_reject_invalid_inputs_before_spawn() {
         sync_wallpaper_to_greeter_via_polkit(&tmp.0).await,
         Err(SystemOpsError::Validation(_))
     ));
-}
-
-#[test]
-fn validate_opened_wallpaper_file_rechecks_fd_size_bounds() {
-    use super::greeter_wallpaper::{GreeterImageFormat, read_validated_wallpaper_bytes, validate_opened_wallpaper_file};
-    use std::io::Write;
-    let tmp = TempFixtureDir::new("acct-fd-size");
-    for (name, len, expect_ok) in [
-        ("empty.png", 0_u64, false),
-        ("exact.png", MAX_GREETER_WALLPAPER_BYTES, true),
-        ("over.png", MAX_GREETER_WALLPAPER_BYTES + 1, false),
-    ] {
-        let p = tmp.0.join(name);
-        let mut f = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&p).expect("create");
-        if len > 0 { f.write_all(b"\x89PNG\r\n\x1a\n").expect("write png magic"); }
-        f.set_len(len).expect("set sparse len");
-        let mut rd = fs::File::open(&p).expect("reopen");
-        let res = validate_opened_wallpaper_file(&p, GreeterImageFormat::Png, &mut rd);
-        assert_eq!(res.is_ok(), expect_ok, "{name} len={len}: {res:?}");
-        if !expect_ok {
-            assert!(matches!(res, Err(SystemOpsError::Validation(m)) if m.contains("invalid size")));
-            assert!(matches!(read_validated_wallpaper_bytes(&p, GreeterImageFormat::Png), Err(SystemOpsError::Validation(m)) if m.contains("invalid size")));
-        }
-    }
 }

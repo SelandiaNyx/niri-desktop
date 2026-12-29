@@ -211,7 +211,7 @@ fn safe_localized_timezone_label_localizes_known_and_sanitizes_unknown() {
     );
     assert_eq!(
         safe_localized_timezone_label("\u{202E}\r\n\t", UiLocale::EnUs),
-        localized_timezone_label("UTC", UiLocale::EnUs)
+        "Unknown"
     );
 }
 
@@ -221,7 +221,7 @@ fn safe_localized_timezone_label_edge_cases_and_valid_iana_shapes() {
         for loc in LOCALES {
             assert_eq!(
                 safe_localized_timezone_label(empty, loc),
-                localized_timezone_label("UTC", loc)
+                niridesk_design::tr(loc, "未识别", "Unknown")
             );
         }
     }
@@ -279,11 +279,11 @@ fn format_bar_preview_tz_label_isolates_synced_vs_manual_inputs() {
         assert_eq!(synced_known, synced_expected);
         assert!(!has_forbidden_display_char(&synced_known));
 
-        // Empty/control-only sys_tz falls back to the localized "UTC" label from QUICK_TIMEZONES.
+        // Unknown zones must not be reported as UTC.
         let synced_empty = format_bar_preview_tz_label(true, "\u{202E}\t", &overlong, loc);
         let synced_empty_expected = match loc {
-            UiLocale::ZhCn => "跟随系统（协调世界时 (UTC)）",
-            UiLocale::EnUs => "Synced (UTC (UTC))",
+            UiLocale::ZhCn => "跟随系统（未识别）",
+            UiLocale::EnUs => "Synced (Unknown)",
         };
         assert_eq!(synced_empty, synced_empty_expected);
 
@@ -294,7 +294,7 @@ fn format_bar_preview_tz_label_isolates_synced_vs_manual_inputs() {
             safe_localized_timezone_label("Europe/London", loc)
         );
         let manual_empty = format_bar_preview_tz_label(false, &overlong, "\u{2066}\n", loc);
-        assert_eq!(manual_empty, localized_timezone_label("UTC", loc));
+        assert_eq!(manual_empty, niridesk_design::tr(loc, "未识别", "Unknown"));
         let manual_hostile = format_bar_preview_tz_label(false, "UTC", &hostile, loc);
         assert!(!has_forbidden_display_char(&manual_hostile));
         if loc == UiLocale::EnUs {
@@ -318,7 +318,7 @@ fn format_sync_mode_msg_ignores_clock_tz_when_synced_and_sanitizes_when_manual()
         assert_eq!(format_sync_mode_msg(true, &overlong, loc), base_synced);
 
         let manual_empty = format_sync_mode_msg(false, "\u{200B}\r\n", loc);
-        assert!(manual_empty.contains("UTC"));
+        assert!(manual_empty.contains(niridesk_design::tr(loc, "未识别", "Unknown")));
 
         let manual_hostile = format_sync_mode_msg(false, &hostile, loc);
         assert!(!has_forbidden_display_char(&manual_hostile));
@@ -350,7 +350,7 @@ fn tz_status_formatters_enforce_sanitization_truncation_and_single_language() {
     for (name, fmt_fn) in formatters {
         for loc in LOCALES {
             let empty_msg = fmt_fn("\u{202E}\x07\t", loc);
-            assert!(empty_msg.contains("UTC"), "{name} empty fallback");
+            assert!(empty_msg.contains(niridesk_design::tr(loc, "未识别", "Unknown")), "{name} empty fallback");
 
             let known_msg = fmt_fn("Asia/Singapore", loc);
             assert!(
@@ -422,8 +422,8 @@ fn error_and_status_formatters_strip_bidi_and_handle_empty_inputs() {
 
 #[test]
 fn format_sys_tz_error_msg_exact_and_overlong_multibyte_boundaries() {
-    let prefix_zh = "系统时区切换未完成（可能已取消鉴权）：";
-    let prefix_en = "System timezone update failed or canceled: ";
+    let prefix_zh = "系统时区变更未确认：";
+    let prefix_en = "System time zone change unconfirmed: ";
 
     let exact_err = "e".repeat(TZ_ERROR_MAX_CHARS);
     let over_err_ascii = "e".repeat(TZ_ERROR_MAX_CHARS + 1);
@@ -480,7 +480,7 @@ fn format_sys_tz_error_msg_exact_and_overlong_multibyte_boundaries() {
 }
 
 #[test]
-fn tz_label_formatter_is_idempotent_on_unknown_ids_and_notes_utc_fallback_behavior() {
+fn tz_label_formatter_is_idempotent_on_unknown_ids_and_marks_unverified_zones() {
     let fmt_fn: TzLabelFormatter = safe_localized_timezone_label;
     for raw in [
         "Europe/Zurich",
@@ -496,11 +496,43 @@ fn tz_label_formatter_is_idempotent_on_unknown_ids_and_notes_utc_fallback_behavi
         }
     }
 
-    // Empty/invisible input falls back to localized "UTC" consistently and is idempotent.
+    // Empty/invisible input is consistently unknown.
     for loc in LOCALES {
         let fallback = fmt_fn("\x00\u{FEFF}", loc);
-        let utc_label = localized_timezone_label("UTC", loc);
-        assert_eq!(fallback, utc_label);
-        assert_eq!(fmt_fn(&fallback, loc), utc_label);
+        let unknown_label = niridesk_design::tr(loc, "未识别", "Unknown");
+        assert_eq!(fallback, unknown_label);
+        assert_eq!(fmt_fn(&fallback, loc), unknown_label);
     }
+}
+
+#[test]
+fn dual_clock_controls_have_readable_unknown_state_and_fit_long_zone_names() {
+    use gtk4::prelude::*;
+    use super::{TzControlsState, preview_grid, selectors};
+    use std::rc::Rc;
+    crate::run_on_adw_test_thread(|| {
+        for loc in UiLocale::ALL {
+            let body = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            let long = "America/Argentina/ComodRivadavia";
+            let zones = Rc::new(vec![long.to_owned(), "UTC".to_owned()]);
+            let state = TzControlsState::new("", false, long, zones.clone(), loc);
+            let grid = preview_grid::build_dual_clock_preview_grid(&body, "", false, long, loc);
+            let (system, clock) = selectors::build_timezone_selectors(&body, "", false, long, &zones, loc);
+            let badge = gtk4::Label::new(None);
+            let redraw = preview_grid::build_refresh_previews_cb(&state, &grid, &badge);
+            redraw();
+            let width = body.measure(gtk4::Orientation::Horizontal, -1).0;
+            let height = body.measure(gtk4::Orientation::Vertical, width.max(460)).0;
+            eprintln!("dual clock {loc:?} min={width}px h460={height}px");
+            assert!((1..=500).contains(&width));
+            assert!(height > 0);
+            assert!(system.sys_dropdown.enables_search());
+            assert!(clock.bar_dropdown.enables_search());
+            assert!(system.undo.tooltip_text().is_some() && clock.undo.tooltip_text().is_some());
+            let weak = badge.downgrade();
+            drop(badge);
+            assert!(weak.upgrade().is_none());
+            redraw();
+        }
+    });
 }

@@ -31,6 +31,10 @@ mod wiring;
 /// Shared reactive state connecting the dual-clock previews, selectors, and async callbacks.
 pub(super) struct TzControlsState {
     pub(super) active_sys_tz: Rc<RefCell<String>>,
+    // GTimeZone construction can read /usr/share/zoneinfo. Cache worker-built
+    // zones instead of reopening tzdata on every visible clock tick.
+    system_zone: Rc<RefCell<Option<gtk4::glib::TimeZone>>>,
+    clock_zone: Rc<RefCell<Option<gtk4::glib::TimeZone>>>,
     pub(super) selected_sys_tz: Rc<RefCell<String>>,
     pub(super) clock_sync_state: Rc<Cell<bool>>,
     pub(super) active_clock_tz: Rc<RefCell<String>>,
@@ -49,6 +53,8 @@ impl TzControlsState {
         loc: UiLocale,
     ) -> Self {
         Self {
+            system_zone: Rc::default(),
+            clock_zone: Rc::default(),
             active_sys_tz: Rc::new(RefCell::new(init_sys_tz.to_string())),
             selected_sys_tz: Rc::new(RefCell::new(init_sys_tz.to_string())),
             clock_sync_state: Rc::new(Cell::new(init_sync)),
@@ -90,10 +96,12 @@ pub(super) fn attach_dual_timezone_section(
 
     let tz_status_lbl = gtk4::Label::new(Some(tr(
         loc,
-        "更改主机名、网络自动校时或系统时区将弹出系统鉴权窗口；状态栏时钟时区即时生效。",
-        "Changing hostname, network time sync, or OS timezone requests Polkit authentication; status bar clock updates apply immediately.",
+        "正在核实时区与时钟设置…",
+        "Checking time zones and clock settings…",
     )));
     tz_status_lbl.add_css_class("nd-caption");
+    tz_status_lbl.add_css_class("nd-user-content");
+    tz_status_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
     tz_status_lbl.set_halign(gtk4::Align::Start);
     tz_status_lbl.set_wrap(true);
     tz_body.append(&tz_status_lbl);
@@ -101,8 +109,6 @@ pub(super) fn attach_dual_timezone_section(
     let refresh_previews = preview_grid::build_refresh_previews_cb(&state, &previews, mode_badge);
     preview_grid::attach_live_refresh_timer(tz_card, Rc::clone(&refresh_previews));
 
-    wiring::wire_system_timezone_controls(runtime, &state, &sys_ui, &tz_status_lbl, &refresh_previews);
-    wiring::wire_bar_timezone_controls(runtime, &state, &bar_ui, &tz_status_lbl, &refresh_previews);
-
+    wiring::attach(runtime, tz_card, state, sys_ui, bar_ui, &tz_status_lbl, refresh_previews);
     tz_status_lbl
 }

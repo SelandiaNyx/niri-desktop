@@ -8,6 +8,7 @@ mod community;
 mod controller;
 mod feedback;
 mod install;
+pub(in crate::domains) use install::review_install;
 mod removal;
 
 use gtk4::prelude::*;

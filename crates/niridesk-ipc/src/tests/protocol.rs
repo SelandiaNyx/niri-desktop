@@ -159,6 +159,7 @@ fn sample_requests() -> Vec<DaemonRequest> {
         DaemonRequest::WorkspaceClearName { workspace: None },
         DaemonRequest::WorkspaceClearName { workspace: Some("2".to_string()) },
         DaemonRequest::ToggleOverview,
+        DaemonRequest::ReloadLanguage,
     ];
 
     for tab in StudioTab::ALL {
@@ -423,5 +424,24 @@ fn canonical_17_bidi_chars_rejected_in_ids_and_slugs_but_preserved_in_wire_strin
         let (ev_out, _, _): (DaemonEvent, WireCodec, usize) =
             decode_frame_from_slice(&ev_frame).unwrap();
         assert_eq!(ev_out, ev);
+    }
+}
+
+#[test]
+fn protocol_one_legacy_language_frames_are_unchanged_and_reload_is_appended() {
+    // Captured fixed-width protocol-1 discriminants. Compare actual transport
+    // bytes both ways, not just a round trip through the same current enum.
+    assert_eq!(PROTOCOL_VERSION, 1);
+    for (request, payload) in [
+        (DaemonRequest::SetLocale { locale: UiLocale::EnUs }, &[15, 0, 0, 0, 1, 0, 0, 0][..]),
+        (DaemonRequest::Ping, &[42, 0, 0, 0]),
+        (DaemonRequest::SetClockTimezone { sync_with_system: true, timezone: None }, &[46, 0, 0, 0, 1, 0]),
+        (DaemonRequest::ToggleOverview, &[60, 0, 0, 0]),
+        (DaemonRequest::ReloadLanguage, &[61, 0, 0, 0]),
+    ] {
+        let mut expected = vec![b'N', b'D', 1, 1, payload.len() as u8, 0, 0, 0];
+        expected.extend_from_slice(payload);
+        assert_eq!(encode_frame_to_vec(WireCodec::Bincode, &request).unwrap(), expected);
+        assert_eq!(decode_frame_from_slice::<DaemonRequest>(&expected).unwrap().0, request);
     }
 }

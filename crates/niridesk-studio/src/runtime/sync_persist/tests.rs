@@ -6,11 +6,9 @@
 //!   mapping across enum matrices, and `read_only_mode` guards + single-language copy audit.
 //! - **Does NOT own**: Concurrent-thread collision test (kept in `runtime/tests.rs`).
 
-use std::cell::RefCell;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,16 +16,15 @@ use niridesk_design::{
     ColorMode, CornerProfile, EyeCareMode, StageUiResidencePolicy, UiGtkRendererPreference,
     validate_single_language_copy,
 };
-use niridesk_ipc::{DaemonRequest, DockEdge, RailStyle, UiLocale};
+use niridesk_ipc::{ DockEdge, RailStyle, UiLocale};
 use niridesk_sys::{AppearanceConfigFile, LanguageConfigFile, UserDesktopState};
 
 use super::atomic_json::write_json_atomic;
-use super::locale_timezone::{build_clock_timezone_request, normalize_clock_timezone};
+use super::locale_timezone::{LanguageEdit, preview_message};
 use super::theme_sync::ThemePersistSnapshot;
 use crate::runtime::init_and_ipc::StudioRuntime;
 use crate::runtime::theme_config::ActiveThemeConfig;
 
-type AsyncTzResult = Rc<RefCell<Option<Result<String, String>>>>;
 type ErrKind = ErrorKind;
 
 const CANONICAL_17_BIDI: [char; 17] = [
@@ -430,74 +427,15 @@ fn read_only_mode_skips_timezone_change_with_localized_message_and_noops_writes(
         StageUiResidencePolicy::default(),
         UiGtkRendererPreference::default(),
     );
-    rt.persist_and_broadcast_locale(&cfg);
-    rt.persist_and_broadcast_clock_timezone(true, None);
-    rt.persist_and_broadcast_clock_timezone(false, Some("UTC".into()));
-
-    assert_eq!(normalize_clock_timezone(None), None);
-    assert_eq!(normalize_clock_timezone(Some("")), None);
-    assert_eq!(normalize_clock_timezone(Some("  \t\r\n\u{00A0}\u{3000} ")), None);
-    assert_eq!(
-        normalize_clock_timezone(Some("  Asia/Shanghai \t")),
-        Some("Asia/Shanghai".to_string())
-    );
-    assert!(matches!(
-        build_clock_timezone_request(false, Some("  UTC \n")),
-        DaemonRequest::SetClockTimezone {
-            sync_with_system: false,
-            timezone: Some(ref tz),
-        } if tz == "UTC"
-    ));
-    assert!(matches!(
-        build_clock_timezone_request(false, Some("   \u{3000} ")),
-        DaemonRequest::SetClockTimezone {
-            sync_with_system: false,
-            timezone: None,
-        }
-    ));
-    assert!(matches!(
-        build_clock_timezone_request(true, Some("  Asia/Tokyo ")),
-        DaemonRequest::SetClockTimezone {
-            sync_with_system: true,
-            timezone: None,
-        }
-    ));
-    let hostile_bidi: String = CANONICAL_17_BIDI.into_iter().collect();
-    let hostile_controls: String = all_65_control_chars().into_iter().collect();
-    let hostile_ws: String = NON_CONTROL_NON_ASCII_WS_18.into_iter().collect();
-    let hostile_tzs = [
-        "",
-        "UTC",
-        "   ",
-        "Asia/\u{202E}Shanghai\x00\x07",
-        "时区\u{3000}测试",
-        hostile_bidi.as_str(),
-        hostile_controls.as_str(),
-        hostile_ws.as_str(),
-    ];
-    for (locale, needle) in [
-        (UiLocale::ZhCn, "预览模式"),
-        (UiLocale::EnUs, "Preview mode"),
-    ] {
-        rt.theme_state.borrow_mut().locale = locale;
-        for tz in hostile_tzs {
-            let result: AsyncTzResult = Rc::new(RefCell::new(None));
-            let slot = Rc::clone(&result);
-            rt.apply_system_timezone_async(tz.into(), true, None, move |res| {
-                *slot.borrow_mut() = Some(res);
-            });
-            let err = result
-                .borrow_mut()
-                .take()
-                .expect("callback invoked synchronously")
-                .expect_err("preview mode returns Err");
-            assert!(err.contains(needle), "unexpected message: {err}");
-            assert!(!err.contains('\u{202E}') && !err.contains('\x07'));
-            assert_eq!(
-                validate_single_language_copy(locale, &err),
-                Ok(()),
-                "preview-mode timezone error violates single-language copy: {err:?}"
-            );
-        }
+    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+        let declined = std::rc::Rc::new(std::cell::Cell::new(false));
+        let done = declined.clone();
+        rt.edit_language(LanguageEdit::Locale { expected: loc, target: loc.toggle() }, move |result| {
+            done.set(matches!(result, Err(ErrorKind::PermissionDenied)));
+        });
+        let msg = preview_message(loc);
+        assert_eq!(validate_single_language_copy(loc, msg), Ok(()));
+        assert!(msg.contains(if loc.is_zh() { "预览模式" } else { "Preview mode" }));
+        assert!(declined.get());
     }
 }

@@ -279,3 +279,67 @@ fn dropped_reload_reply_returns_an_explicit_failure() {
         }
     ));
 }
+
+#[test]
+fn cli_then_read_only_reload_then_studio_undo_share_one_authority() {
+    use super::LanguageTask;
+    use niridesk_ipc::UiLocale::{ZhCn, EnUs};
+    use niridesk_sys::LanguageDocument;
+
+    let fixture = Fixture::new();
+    let path = fixture.0.join("language.json");
+    let raw = "{ \"ui_language\" : \"zh_CN\", \"extra\" : 123456789123456789123456789 }\r\n";
+    fs::write(&path, raw).unwrap();
+    let saved = LanguageTask::Locale(EnUs).execute(&fixture.0, ZhCn, None).unwrap();
+    assert_eq!(saved.ui_language, "en_US");
+    assert_eq!(fs::read_to_string(&path).unwrap(), raw.replace("zh_CN", "en_US"));
+    let version = fs::metadata(&path).unwrap().ino();
+    let receipt = LanguageDocument::open_in(&fixture.0).unwrap();
+    fs::write(fixture.0.join("appearance.json"), "broken").unwrap();
+    assert_eq!(LanguageTask::Reload.execute(&fixture.0, ZhCn, None).unwrap(), saved);
+    assert_eq!(fs::metadata(&path).unwrap().ino(), version);
+    receipt.undo().unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+    assert_eq!(LanguageTask::Reload.execute(&fixture.0, EnUs, None).unwrap().ui_language, "zh_CN");
+}
+
+#[test]
+fn malformed_language_config_and_invalid_clock_never_publish_a_success() {
+    use super::LanguageTask;
+    use niridesk_ipc::UiLocale::{ZhCn, EnUs};
+
+    let fixture = Fixture::new();
+    let path = fixture.0.join("language.json");
+    fs::write(&path, r#"{"key":true,"key":false}"#).unwrap();
+    assert!(LanguageTask::Locale(EnUs).execute(&fixture.0, ZhCn, None).is_err());
+    assert!(LanguageTask::Reload.execute(&fixture.0, ZhCn, None).is_err());
+    fs::write(&path, "{}").unwrap();
+    let task = LanguageTask::Clock { sync_with_system: false, timezone: None };
+    assert!(task.execute(&fixture.0, ZhCn, None).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
+}
+
+#[test]
+fn combined_theme_locale_patch_also_preserves_document_and_receipt() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("language.json");
+    fs::write(&path, " { \"other\" : 1.0000 }\n").unwrap();
+    let mut edits = Edits::language();
+    edits.set("ui_language", "zh_CN", "en_US");
+    persist(&fixture.0, edits).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), " { \"other\" : 1.0000,\"ui_language\":\"en_US\" }\n");
+    niridesk_sys::LanguageDocument::open_in(&fixture.0).unwrap().undo().unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), " { \"other\" : 1.0000 }\n");
+}
+
+#[test]
+fn a_later_failed_request_never_suppresses_an_earlier_verified_language_save() {
+    let mut queue = Queue::default();
+    let first = queue.clock.advance();
+    let _rejected = queue.clock.advance();
+    assert!(queue.accept_clock(first));
+    let newer = queue.clock.advance();
+    assert!(queue.accept_clock(newer));
+    assert!(!queue.accept_clock(first));
+    assert!(!queue.accept_clock(newer));
+}

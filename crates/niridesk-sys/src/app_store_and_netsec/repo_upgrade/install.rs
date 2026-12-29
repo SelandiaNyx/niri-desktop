@@ -43,6 +43,9 @@ pub struct InstallTarget {
 struct Selection {
     repository: Option<String>,
     names: Vec<String>,
+    // Bundle members are never reinstalled. Keep the complete original
+    // selection so the second simulation also notices a newly missing item.
+    bundle: Option<Vec<String>>,
 }
 
 fn valid_repository(repo: &str) -> bool {
@@ -59,6 +62,7 @@ impl Selection {
         names.sort_unstable();
         Ok(Self {
             repository: repo.map(str::to_owned),
+            bundle: None,
             names,
         })
     }
@@ -89,10 +93,37 @@ impl Selection {
         Ok(())
     }
 
-    async fn preview(self) -> Result<InstallPlan, PackageError> {
+    fn select_missing(&mut self, installed: &str) -> Result<(), PackageError> {
+        if let Some(all) = &self.bundle {
+            // -Qq yields one name per line. Never interpret a malformed or
+            // partial inventory as permission to reinstall existing software.
+            let mut present = BTreeSet::new();
+            for name in installed.lines() {
+                if name.is_empty()
+                    || name
+                        .bytes()
+                        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+                    || !present.insert(name)
+                {
+                    return Err(PackageError::Blocked);
+                }
+            }
+            self.names = all
+                .iter()
+                .filter(|n| !present.contains(n.as_str()))
+                .cloned()
+                .collect();
+            if self.names.is_empty() {
+                return Err(PackageError::AlreadyInstalled);
+            }
+        }
+        self.check_installed(installed)
+    }
+
+    async fn preview(mut self) -> Result<InstallPlan, PackageError> {
         let executable = resolve_polkit_target("pacman").ok_or(PackageError::Unavailable)?;
         let installed = probe(&executable, INSTALLED, &[]).await?;
-        self.check_installed(&installed)?;
+        self.select_missing(&installed)?;
         if !probe(&executable, UPGRADES, &[]).await?.is_empty() {
             return Err(PackageError::NeedsUpgrade);
         }
@@ -233,6 +264,15 @@ pub async fn preview_repository_install(
 }
 
 impl InstallPlan {
+    /// A preset is a desired set, not an instruction to reinstall its
+    /// entire dependency tree. Apply uses the same per-version pins as the store.
+    pub(crate) async fn preview_bundle(packages: &[&str]) -> Result<Self, PackageError> {
+        let packages: Vec<_> = packages.iter().map(|p| (*p).to_owned()).collect();
+        let mut selection = Selection::new(None, &packages)?;
+        selection.bundle = Some(selection.names.clone());
+        selection.preview().await
+    }
+
     pub fn targets(&self) -> &[InstallTarget] {
         &self.targets
     }

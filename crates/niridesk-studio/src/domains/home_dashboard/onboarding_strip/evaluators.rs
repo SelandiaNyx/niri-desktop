@@ -5,7 +5,7 @@ use niridesk_design::tr;
 use niridesk_ipc::{StudioTab, UiLocale};
 use niridesk_sys::{
     ArchMirrorlistDocument, AurEnvironmentStatus, BootstrapProfileTier,
-    DeprecatedPackagesAuditReport, Fcitx5FullState, TerminalStudioState,
+    DeprecatedPackagesAuditReport, Fcitx5Diagnostics, TerminalStudioState,
 };
 
 use crate::domains::BadgeKind;
@@ -164,17 +164,16 @@ pub fn evaluate_mirrorlist_check(
 }
 
 /// Evaluate Check #3: Fcitx5 installed + profile has `>= 1` IM + daemon running.
-pub fn evaluate_fcitx5_check(state: &Fcitx5FullState, loc: UiLocale) -> OnboardingCheckItem {
+pub fn evaluate_fcitx5_check(state: &Fcitx5Diagnostics, loc: UiLocale) -> OnboardingCheckItem {
     let title = tr(loc, "中文输入法", "Input Method");
     let target = (StudioTab::DisplayInput, "input-fcitx5");
-    let installed = state.diagnostics.binary_installed;
+    let installed = state.binary_installed;
     let has_im = state
-        .diagnostics
         .profile
         .configured_ims
         .iter()
         .any(|im| !im.trim().is_empty());
-    let running = state.diagnostics.running_pid.is_some();
+    let running = state.running_pid.is_some();
 
     if installed && has_im && running {
         OnboardingCheckItem {

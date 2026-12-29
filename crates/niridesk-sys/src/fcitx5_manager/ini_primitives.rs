@@ -1,14 +1,13 @@
-//! Internal Validation, INI Lossless Patching & Backed-Up Atomic Write Helpers
+//! Internal validation and INI patching
 //! (`fcitx5_manager::ini_primitives`).
 //!
 //! - **What this file owns**: Strict token/value validation, Fcitx5 bool/font quoting helpers,
-//!   section-preserving INI key & indexed-section patchers, and symlink-refusing backup writes.
+//!   section-preserving INI key & indexed-section patchers. Disk writes belong to `batch`.
 //! - **Explicitly does NOT touch**: Contains no Fcitx5 schema logic or domain-specific paths.
 
 use std::collections::HashSet;
-use std::path::Path;
 
-use crate::system_ops::{SystemOpsError, create_config_backup_bytes};
+use crate::system_ops::SystemOpsError;
 use crate::text_sanitize::is_bidi_or_invisible_format as is_bidi_format_char;
 
 /// Strip ASCII/C1 control characters and canonical 17 Bidi/ZWSP/BOM chars within `max_bytes`.
@@ -241,7 +240,12 @@ pub(super) fn replace_ini_indexed_section(
             }
             in_target = false;
         }
-        if !in_target {
+        // Unknown extension keys and comments in the list are not trigger keys.
+        if !in_target
+            || !trimmed
+                .split_once('=')
+                .is_some_and(|(key, _)| key.trim().parse::<u32>().is_ok())
+        {
             out_lines.push(line.to_string());
         }
     }
@@ -261,32 +265,4 @@ pub(super) fn replace_ini_indexed_section(
         out.push('\n');
     }
     out
-}
-
-pub(super) fn write_file_with_backup(
-    target: &Path,
-    backups_root: &Path,
-    spec_id: &str,
-    new_content: &str,
-) -> Result<(), SystemOpsError> {
-    match crate::fs_safe::read_bytes_bounded_strict(target, 512 * 1024, true) {
-        Ok(old_bytes) => {
-            if old_bytes != new_content.as_bytes() {
-                create_config_backup_bytes(backups_root, spec_id, &old_bytes)?;
-            } else {
-                return Ok(());
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            return Err(SystemOpsError::PermissionDenied(format!(
-                "refusing to overwrite symlinked or non-regular config file {}: {e}",
-                target.display()
-            )));
-        }
-        Err(e) => return Err(SystemOpsError::Io(e)),
-    }
-    // Enforce `reject_symlink_target = true` to match the read guard above and close NotFound TOCTOU.
-    crate::fs_safe::atomic_write_bytes_strict(target, new_content.as_bytes(), 0o600, true)?;
-    Ok(())
 }

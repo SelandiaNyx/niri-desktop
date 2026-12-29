@@ -1,9 +1,11 @@
-//! Single sealed group utility invocation. No path or argv input from
+//! Single sealed account utility invocation. No arbitrary path or argv from
 //! callers. Wait on a kernel process descriptor with a fixed deadline,
 //! not a GTK timer. A guard kills and reaps on timeout or wait failure.
 
 use super::{Refusal, fixed_arguments};
-use niridesk_config::accounts::{AUTH_TIMEOUT, GPASSWD, MembershipRequest};
+use niridesk_config::accounts::{
+    AUTH_TIMEOUT, CHSH, GPASSWD, LoginShellRequest, MembershipRequest,
+};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, PidfdFlags, getpid, pidfd_open};
 use std::process::{Child, Command, Stdio};
@@ -59,8 +61,7 @@ impl KillOnDrop {
     }
 }
 
-fn build(request: &MembershipRequest) -> Command {
-    let mut command = Command::new(GPASSWD);
+fn sealed(mut command: Command) -> Command {
     command
         .env_clear()
         .env("PATH", "/usr/bin")
@@ -68,18 +69,37 @@ fn build(request: &MembershipRequest) -> Command {
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .args(fixed_arguments(request));
+        .stderr(Stdio::null());
     command
 }
 
-pub(super) fn run(request: &MembershipRequest) -> Result<(), Refusal> {
+fn build(request: &MembershipRequest) -> Command {
+    let mut command = sealed(Command::new(GPASSWD));
+    command.args(fixed_arguments(request));
+    command
+}
+
+fn build_login(request: &LoginShellRequest) -> Command {
+    let mut command = sealed(Command::new(CHSH));
+    command.args(["-s", request.target(), "--", request.username()]);
+    command
+}
+
+fn execute(mut command: Command) -> Result<(), Refusal> {
     // Refuse unsupported kernels or sandbox policies before any write.
     // The utility owns its own database locks, auditing and distribution
     // hooks. Studio never supplies hook names, input or inherited secrets.
     let _probe = pidfd_open(getpid(), PidfdFlags::empty()).map_err(|_| Refusal::Unavailable)?;
-    let child = build(request).spawn().map_err(|_| Refusal::Unavailable)?;
+    let child = command.spawn().map_err(|_| Refusal::Unavailable)?;
     KillOnDrop(child).wait(LIMIT)
+}
+
+pub(super) fn run(request: &MembershipRequest) -> Result<(), Refusal> {
+    execute(build(request))
+}
+
+pub(super) fn run_login(request: &LoginShellRequest) -> Result<(), Refusal> {
+    execute(build_login(request))
 }
 
 #[cfg(test)]

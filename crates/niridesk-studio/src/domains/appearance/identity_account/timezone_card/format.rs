@@ -11,7 +11,6 @@
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
-use super::super::QUICK_TIMEZONES;
 use crate::domains::BadgeKind;
 use crate::domains::sanitize::{is_bidi_or_invisible_format, sanitize_single_line};
 
@@ -22,7 +21,7 @@ const HOSTNAME_DISPLAY_MAX_CHARS: usize = 63;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PolkitOutcome {
     Applied,
-    Cancelled,
+    Unauthorized,
     Failed,
 }
 
@@ -51,8 +50,8 @@ pub(super) struct ResolvedTimezones {
 
 /// Trim a timezone value and reject empty strings or any control / canonical Bidi character.
 fn normalize_timezone(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
+    let trimmed = raw.trim_matches(' ');
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.starts_with('/') || trimmed.ends_with('/') || trimmed.contains("//") || !trimmed.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/+-_".contains(&byte))
         || trimmed
             .chars()
             .any(|c| c.is_control() || is_bidi_or_invisible_format(c))
@@ -62,23 +61,16 @@ fn normalize_timezone(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-/// Resolve initial timezone settings with safe fallbacks to `"UTC"` and `QUICK_TIMEZONES`.
+/// Never turn an unknown system time zone into a claimed UTC selection.
 pub(super) fn resolve_timezone_defaults(
     raw_sys_tz: &str,
     sync_system_tz: bool,
     raw_clock_tz: &str,
     available: &[String],
 ) -> ResolvedTimezones {
-    let system_tz = normalize_timezone(raw_sys_tz).unwrap_or_else(|| "UTC".to_string());
+    let system_tz = normalize_timezone(raw_sys_tz).unwrap_or_default();
     let clock_tz = normalize_timezone(raw_clock_tz).unwrap_or_else(|| system_tz.clone());
-    let available_zones = if available.is_empty() {
-        QUICK_TIMEZONES
-            .iter()
-            .map(|(z, _, _)| (*z).to_string())
-            .collect()
-    } else {
-        available.to_vec()
-    };
+    let available_zones = available.iter().filter_map(|name| normalize_timezone(name)).collect();
     ResolvedTimezones {
         system_tz,
         sync_system_tz,
@@ -108,7 +100,7 @@ pub(super) fn ntp_badge_spec(
         },
         (None, _) => NtpBadgeSpec {
             kind: BadgeKind::Warn,
-            text: tr(loc, "不可用", "Unavailable"),
+            text: tr(loc, "未读取", "Not read"),
         },
     }
 }
@@ -136,12 +128,12 @@ pub(super) fn ntp_toggle_feedback(
                 )
             },
         },
-        PolkitOutcome::Cancelled => StatusFeedback {
+        PolkitOutcome::Unauthorized => StatusFeedback {
             is_error: false,
             message: tr(
                 loc,
-                "已取消管理员鉴权，网络校时设置保持不变。",
-                "Polkit authorization cancelled; network time sync unchanged.",
+                "未获得更改网络校时的授权。",
+                "Authorization was not granted for network time sync.",
             ),
         },
         PolkitOutcome::Failed => StatusFeedback {
@@ -179,12 +171,12 @@ pub(super) fn hostname_apply_feedback(outcome: PolkitOutcome, loc: UiLocale) -> 
                 "System hostname updated.",
             ),
         },
-        PolkitOutcome::Cancelled => StatusFeedback {
+        PolkitOutcome::Unauthorized => StatusFeedback {
             is_error: false,
             message: tr(
                 loc,
-                "已取消管理员鉴权，系统主机名保持不变。",
-                "Polkit authorization cancelled; hostname unchanged.",
+                "未获得更改系统主机名的授权。",
+                "Authorization was not granted for the hostname change.",
             ),
         },
         PolkitOutcome::Failed => StatusFeedback {

@@ -4,14 +4,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use niridesk_ipc::{DaemonEvent, DaemonResponse, ErrorCode};
-use niridesk_sys::LanguageConfigFile;
+use niridesk_ipc::{DaemonResponse, ErrorCode};
 
 use super::{validate_cast_output_name, validate_workspace_name};
 use crate::daemon::ShellCoordinator;
 use crate::daemon::ui_events::handle_ui_event;
-use crate::daemon::theme_engine::preferences::{Edits, Reply};
-use crate::state::{ClockZone, UiEvent};
+use crate::daemon::theme_engine::preferences::{LanguageTask, Reply};
+use crate::state::UiEvent;
 
 pub(super) fn queue_timezone(
     rc: &Rc<RefCell<ShellCoordinator>>,
@@ -19,71 +18,7 @@ pub(super) fn queue_timezone(
     timezone: Option<String>,
     reply: Reply,
 ) {
-    let guard = rc.borrow();
-    let token = guard.preferences.clock.advance();
-    guard.preferences.reload.advance();
-    let previous = guard.model.snapshot.clock_timezone.clone();
-    let ephemeral = guard.model.ephemeral;
-    // This disk access includes IANA zoneinfo validation, not only the JSON
-    // read. Build the complete immutable GTimeZone off the GTK thread.
-    let _ = guard.model.store.port.submit(256 * 1024, move |_| {
-        let zone = if sync_with_system {
-            Some(ClockZone::system())
-        } else {
-            timezone.as_deref().and_then(ClockZone::custom)
-        };
-        let inactive = if !ephemeral && !sync_with_system && previous.is_none() {
-            LanguageConfigFile::load_from(&LanguageConfigFile::default_path()).clock_timezone
-        } else {
-            previous.unwrap_or_default()
-        };
-        (zone, inactive)
-    }, move |coord, (zone, inactive)| {
-        let mut guard = coord.borrow_mut();
-        if !guard.preferences.clock.current(token) || ephemeral != guard.model.ephemeral {
-            reply.rejected();
-            return;
-        }
-        let Some(zone) = zone else {
-            reply.finish(DaemonResponse::Error {
-                code: ErrorCode::InvalidArgument,
-                message: "invalid IANA timezone".into(),
-            });
-            return;
-        };
-        let mut edits = Edits::language();
-        let sync = zone.selected.is_none();
-        edits.set("clock_sync_system_tz", guard.model.snapshot.clock_sync_system_tz, sync);
-        if let Some(tz) = &zone.selected {
-            edits.set("clock_timezone", &inactive, tz);
-        }
-        guard.preferences.system_clock.advance();
-        guard.model.snapshot.clock_sync_system_tz = sync;
-        guard.model.snapshot.clock_timezone = zone.selected.clone();
-        zone.install();
-        guard.persist_preferences(edits);
-        reply.finish(refresh_clock(&mut guard));
-    });
-}
-
-fn refresh_clock(guard: &mut ShellCoordinator) -> DaemonResponse {
-    guard.rail.refresh_clock();
-    guard.sync_stage_rail_if_changed();
-    if guard.is_notif_drawer_open() {
-        guard.notif_drawer.sync_from_model(&guard.model);
-    } else {
-        guard.notif_drawer_dirty = true;
-    }
-    let _ = guard
-        .event_tx
-        .send(DaemonEvent::StateUpdated(Box::new(guard.model.snapshot.clone())));
-    DaemonResponse::Ack {
-        message: format!(
-            "clock_sync_system_tz={} clock_timezone={}",
-            guard.model.snapshot.clock_sync_system_tz,
-            guard.model.snapshot.clock_timezone.as_deref().unwrap_or("system")
-        ),
-    }
+    rc.borrow_mut().queue_language(LanguageTask::Clock { sync_with_system, timezone }, reply);
 }
 
 /// In-process mode transitions have no RPC sender. The common "follow
@@ -94,7 +29,7 @@ pub(super) fn handle_set_clock_timezone(
     timezone: Option<String>,
 ) -> DaemonResponse {
     if sync_with_system && rc_coord.borrow().model.snapshot.clock_sync_system_tz {
-        return refresh_clock(&mut rc_coord.borrow_mut());
+        return rc_coord.borrow_mut().refresh_clock_zone();
     }
     queue_timezone(rc_coord, sync_with_system, timezone, Reply::default());
     DaemonResponse::Ack { message: "clock update queued".into() }

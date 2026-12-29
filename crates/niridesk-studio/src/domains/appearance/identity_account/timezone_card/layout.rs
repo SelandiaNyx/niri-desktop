@@ -6,7 +6,7 @@
 //! - **Does NOT own**: Async probing or Polkit signal handlers (`wiring.rs`), message formatting
 //!   (`format.rs`), or dual-clock preview controls (`super::super::timezone_controls`).
 //! - **Fault-isolation & safety boundaries**: Applies `nd-user-content` to probed host/OS fields
-//!   and disables mutating controls immediately when `runtime.read_only_mode` is active.
+//!   and disables mutating controls immediately when `read_only` is active.
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
@@ -15,7 +15,6 @@ use niridesk_ipc::UiLocale;
 use crate::domains::{
     build_list, build_list_row, build_section_card, configure_ellipsize, set_pointer,
 };
-use crate::runtime::StudioRuntime;
 
 /// GTK widget handles returned from `build_card_layout` for dual-tz attachment and wiring.
 pub(super) struct TimezoneCardWidgets {
@@ -30,6 +29,7 @@ pub(super) struct TimezoneCardWidgets {
     pub(super) apply_host_btn: gtk4::Button,
     pub(super) ntp_badge: gtk4::Label,
     pub(super) ntp_switch: gtk4::Switch,
+    pub(super) read_ntp: gtk4::Button,
 }
 
 fn make_identity_cell(cap_txt: &str, init_val: &str, mono: bool) -> (gtk4::Box, gtk4::Label) {
@@ -37,6 +37,9 @@ fn make_identity_cell(cap_txt: &str, init_val: &str, mono: bool) -> (gtk4::Box, 
     let cap = gtk4::Label::new(Some(cap_txt));
     cap.add_css_class("nd-caption");
     cap.set_halign(gtk4::Align::Start);
+    cap.set_wrap(true);
+    cap.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    cap.set_xalign(0.0);
     let val = gtk4::Label::new(Some(init_val));
     val.add_css_class(if mono { "nd-metric-sm" } else { "nd-row-title" });
     val.add_css_class("nd-user-content");
@@ -49,7 +52,7 @@ fn make_identity_cell(cap_txt: &str, init_val: &str, mono: bool) -> (gtk4::Box, 
 
 /// Construct card chrome, OS identity grid, and hostname / NTP rows for `"appearance-timezone"`.
 pub(super) fn build_card_layout(
-    runtime: &StudioRuntime,
+    read_only: bool,
     init_sync: bool,
     loc: UiLocale,
 ) -> TimezoneCardWidgets {
@@ -109,6 +112,7 @@ pub(super) fn build_card_layout(
     let host_lbl = gtk4::Label::new(Some(tr(loc, "系统主机名", "System Hostname")));
     host_lbl.add_css_class("nd-row-title");
     host_lbl.set_halign(gtk4::Align::Start);
+    host_lbl.set_wrap(true);
     let host_entry = gtk4::Entry::builder()
         .placeholder_text(tr(
             loc,
@@ -117,6 +121,8 @@ pub(super) fn build_card_layout(
         ))
         .hexpand(true)
         .build();
+    host_entry.set_width_chars(8);
+    host_entry.add_css_class("nd-user-content");
     host_entry.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
         host_lbl.upcast_ref(),
     ])]);
@@ -129,7 +135,7 @@ pub(super) fn build_card_layout(
     let apply_host_btn = gtk4::Button::with_label(tr(loc, "应用主机名", "Apply Hostname"));
     apply_host_btn.add_css_class("nd-action-primary");
     set_pointer(&apply_host_btn);
-    if runtime.read_only_mode {
+    if read_only {
         host_entry.set_sensitive(false);
         apply_host_btn.set_sensitive(false);
         host_entry.set_tooltip_text(Some(ro_tip));
@@ -166,7 +172,7 @@ pub(super) fn build_card_layout(
     ntp_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
         ntp_lr.title.upcast_ref(),
     ])]);
-    ntp_switch.set_tooltip_text(Some(if runtime.read_only_mode {
+    ntp_switch.set_tooltip_text(Some(if read_only {
         ro_tip
     } else {
         tr(
@@ -177,7 +183,13 @@ pub(super) fn build_card_layout(
     }));
     set_pointer(&ntp_switch);
 
+    let read_ntp = gtk4::Button::with_label(tr(loc, "读取同步状态", "Read sync status"));
+    read_ntp.set_tooltip_text(Some(tr(loc, "按需启动时间服务，只读取状态。", "Start the time service if needed and read its status.")));
+    read_ntp.set_sensitive(false);
+    read_ntp.set_visible(false);
+    set_pointer(&read_ntp);
     ntp_lr.trailing.append(&ntp_badge);
+    ntp_lr.trailing.append(&read_ntp);
     ntp_lr.trailing.append(&ntp_switch);
     identity_list.append(&ntp_lr.root);
     body.append(&identity_list);
@@ -194,5 +206,6 @@ pub(super) fn build_card_layout(
         apply_host_btn,
         ntp_badge,
         ntp_switch,
+        read_ntp,
     }
 }

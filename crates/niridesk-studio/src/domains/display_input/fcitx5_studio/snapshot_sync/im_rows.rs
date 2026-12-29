@@ -1,37 +1,31 @@
 //! Active input method list row rebuilder for `fcitx5_studio::snapshot_sync`.
 //!
 //! - **Owns**: Rebuilding `ims_rows_box` rows (order badge, friendly name, raw ID badge,
-//!   default badge, Move Up/Down, Set Default, Remove) and wiring `save_fcitx5_profile_ims`.
+//!   default badge, Move Up/Down, Set Default, Remove) and generating a review.
 //! - **Does NOT own**: Snapshot probing (`mod.rs`), Tier-2 settings (`apply.rs`), or
 //!   profile persistence internals (`niridesk-sys`).
 //! - **Safety**: Sanitizes visible labels via `sanitize_fcitx5_display_text` while keeping
 //!   raw `im_id` / `configured_ims` / `default_layout` intact for backend writes. Holds only
 //!   `WeakRefreshHook` inside button closures so row callbacks cannot retain a `refresh_hook` cycle.
 
-use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{Fcitx5FullState, reload_or_restart_fcitx5, save_fcitx5_profile_ims};
+use niridesk_sys::{Fcitx5FullState, fcitx5_manager::Fcitx5Edit};
 
 use super::super::helpers::{friendly_im_name, promote_im_to_default};
+use super::super::review::Actions;
 use super::sanitize::{
     MAX_IM_ID_CHARS, MAX_IM_LABEL_CHARS, format_im_update_error, sanitize_fcitx5_display_text,
 };
-use super::weak_widgets::WeakRefreshHook;
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_list_row, clear_box_children, make_pill_button,
-    set_badge_state, set_pointer,
+    BadgeKind, build_list_row, clear_box_children, make_pill_button, set_badge_state, set_pointer,
 };
-use crate::runtime::StudioRuntime;
 
 pub(super) struct ImRowsContext<'a> {
-    pub(super) runtime: &'a StudioRuntime,
-    pub(super) coord: &'a DomainCoordinator,
-    pub(super) busy: &'a Rc<Cell<bool>>,
-    pub(super) refresh_slot: &'a WeakRefreshHook,
+    pub(super) changes: &'a Actions,
     pub(super) ro: bool,
     pub(super) loc: UiLocale,
 }
@@ -69,8 +63,8 @@ pub(super) fn rebuild_active_im_rows(
             None,
             tr(
                 ctx.loc,
-                "尚未配置任何输入法方案，请点击上方一键配好或从下方添加。",
-                "No active input methods configured yet; quick-configure above or add one below.",
+                "尚未配置输入法，可在上方核对方案或从下方添加。",
+                "No input methods yet. Review a setup above or add one below.",
             ),
             None,
             false,
@@ -80,6 +74,26 @@ pub(super) fn rebuild_active_im_rows(
     }
 
     let total_ims = configured_ims.len();
+    if total_ims > 128 {
+        let text = format_im_update_error(
+            tr(
+                ctx.loc,
+                "条目过多，列表保持只读。",
+                "Too many entries. The list is read-only.",
+            ),
+            ctx.loc,
+        );
+        let row = build_list_row(None, &text, None, false);
+        ims_rows.append(&row.root);
+        return;
+    }
+    // One immutable list per generation. Copy only on click, never once
+    // per button for every input method.
+    let shared = Rc::new(configured_ims.clone());
+    let keyboards = configured_ims
+        .iter()
+        .filter(|s| s.starts_with("keyboard-"))
+        .count();
     let can_mutate = state.diagnostics.binary_installed && !ctx.ro;
 
     for (idx, im_id) in configured_ims.iter().enumerate() {
@@ -107,7 +121,11 @@ pub(super) fn rebuild_active_im_rows(
         let is_primary = primary_im.as_deref() == Some(im_id.as_str());
         if is_primary {
             let def_badge = gtk4::Label::new(Some(tr(ctx.loc, "默认", "Default")));
-            set_badge_state(&def_badge, BadgeKind::Accent, tr(ctx.loc, "默认", "Default"));
+            set_badge_state(
+                &def_badge,
+                BadgeKind::Accent,
+                tr(ctx.loc, "默认", "Default"),
+            );
             row.trailing.append(&def_badge);
         }
 
@@ -126,101 +144,63 @@ pub(super) fn rebuild_active_im_rows(
         set_pointer(&down_btn);
 
         let set_def_btn = make_pill_button(tr(ctx.loc, "设为默认", "Set Default"), false);
-        set_def_btn.set_sensitive(can_mutate && !is_primary);
+        set_def_btn.set_sensitive(can_mutate && !is_primary && idx > 0);
 
         let remove_btn = gtk4::Button::with_label(tr(ctx.loc, "移除", "Remove"));
         remove_btn.add_css_class("nd-action-danger");
-        remove_btn.set_sensitive(can_mutate && total_ims > 1);
+        let last_keyboard = keyboards == 1 && im_id.starts_with("keyboard-");
+        remove_btn.set_sensitive(can_mutate && total_ims > 1 && !last_keyboard);
         set_pointer(&remove_btn);
 
-        {
-            let mut moved = configured_ims.clone();
-            if idx > 0 {
-                moved.swap(idx, idx - 1);
-            }
-            let act = make_im_save_action(ctx, moved, &default_layout);
-            up_btn.connect_clicked(move |_| act());
+        for (button, operation) in [
+            (&up_btn, Move::Up),
+            (&down_btn, Move::Down),
+            (&set_def_btn, Move::Default),
+            (&remove_btn, Move::Remove),
+        ] {
+            let changes = ctx.changes.clone();
+            let generation = changes.generation();
+            let layout = default_layout.clone();
+            let source = shared.clone();
+            button.connect_clicked(move |_| {
+                if changes.generation() != generation {
+                    return;
+                }
+                let mut ims = source.as_ref().clone();
+                let mut default = None;
+                match operation {
+                    Move::Up if idx > 0 => ims.swap(idx, idx - 1),
+                    Move::Down if idx + 1 < ims.len() => ims.swap(idx, idx + 1),
+                    Move::Remove if !last_keyboard && ims.len() > 1 => {
+                        ims.remove(idx);
+                    }
+                    Move::Default if idx > 0 => {
+                        let name = ims[idx].clone();
+                        // Retain the user's keyboard prefix. Never move a
+                        // chosen IM into Fcitx's inactive first slot.
+                        if !name.starts_with("keyboard-") && ims[0].starts_with("keyboard-") {
+                            promote_im_to_default(&mut ims, &name);
+                        }
+                        default = Some(name);
+                    }
+                    _ => return,
+                }
+                changes.save(Fcitx5Edit::Profile {
+                    ims,
+                    layout: layout.clone(),
+                    default,
+                });
+            });
+            row.trailing.append(button);
         }
-        {
-            let mut moved = configured_ims.clone();
-            if idx + 1 < total_ims {
-                moved.swap(idx, idx + 1);
-            }
-            let act = make_im_save_action(ctx, moved, &default_layout);
-            down_btn.connect_clicked(move |_| act());
-        }
-        {
-            let mut promoted = configured_ims.clone();
-            promote_im_to_default(&mut promoted, im_id);
-            let act = make_im_save_action(ctx, promoted, &default_layout);
-            set_def_btn.connect_clicked(move |_| act());
-        }
-        {
-            let mut pruned = configured_ims.clone();
-            pruned.remove(idx);
-            let act = make_im_save_action(ctx, pruned, &default_layout);
-            remove_btn.connect_clicked(move |_| act());
-        }
-
-        row.trailing.append(&up_btn);
-        row.trailing.append(&down_btn);
-        row.trailing.append(&set_def_btn);
-        row.trailing.append(&remove_btn);
         ims_rows.append(&row.root);
     }
 }
 
-fn make_im_save_action(
-    ctx: &ImRowsContext<'_>,
-    next_ims: Vec<String>,
-    default_layout: &str,
-) -> Box<dyn Fn()> {
-    let rt_s = ctx.runtime.clone();
-    let coord_s = ctx.coord.clone();
-    let busy_s = Rc::clone(ctx.busy);
-    let slot_w = ctx.refresh_slot.clone();
-    let lay_s = default_layout.to_string();
-    let loc = ctx.loc;
-
-    Box::new(move || {
-        if rt_s.read_only_mode || busy_s.replace(true) {
-            return;
-        }
-        let ims_move = next_ims.clone();
-        let lay_move = lay_s.clone();
-        let busy_done = Rc::clone(&busy_s);
-        let coord_done = coord_s.clone();
-        let slot_done = slot_w.clone();
-
-        coord_s.spawn_scoped(
-            &rt_s,
-            async move {
-                tokio::task::spawn_blocking(move || save_fcitx5_profile_ims(&ims_move, &lay_move))
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r.map_err(|e| e.to_string()))?;
-                reload_or_restart_fcitx5().await.map_err(|e| e.to_string())
-            },
-            move |res| {
-                busy_done.set(false);
-                match res {
-                    Ok(_) => {
-                        coord_done.toast(tr(
-                            loc,
-                            "已更新输入法顺序并重载 Fcitx5。",
-                            "Updated input method order and reloaded Fcitx5.",
-                        ));
-                    }
-                    Err(err) => {
-                        let msg = format_im_update_error(&err, loc);
-                        coord_done.toast(&msg);
-                    }
-                }
-                let rf = slot_done.upgrade().and_then(|s| s.borrow().clone());
-                if let Some(rf) = rf {
-                    rf();
-                }
-            },
-        );
-    })
+#[derive(Clone, Copy)]
+enum Move {
+    Up,
+    Down,
+    Default,
+    Remove,
 }

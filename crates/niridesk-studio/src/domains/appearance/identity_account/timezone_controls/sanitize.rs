@@ -28,7 +28,7 @@ pub(super) fn safe_localized_timezone_label(tz_id: &str, loc: UiLocale) -> Strin
     let raw = localized_timezone_label(tz_id, loc);
     let safe = sanitize_tz_display_text(&raw, TZ_LABEL_MAX_CHARS);
     if safe.is_empty() {
-        localized_timezone_label("UTC", loc)
+        tr(loc, "未识别", "Unknown").to_owned()
     } else {
         safe
     }
@@ -57,10 +57,10 @@ pub(super) fn format_sys_tz_updated_msg(live_tz: &str, loc: UiLocale) -> String 
     let label = safe_localized_timezone_label(live_tz, loc);
     match loc {
         UiLocale::ZhCn => {
-            format!("系统时区已更新为 {label}；重启浏览器后网页即可读取新时区。")
+            format!("系统时区已更改为 {label}。部分应用需要重启才会更新。")
         }
         UiLocale::EnUs => {
-            format!("System timezone updated to {label}; restart browsers for web pages to pick it up.")
+            format!("System time zone changed to {label}. Some applications may need to restart.")
         }
     }
 }
@@ -69,10 +69,10 @@ pub(super) fn format_sys_tz_updated_msg(live_tz: &str, loc: UiLocale) -> String 
 pub(super) fn format_sys_tz_error_msg(err: &str, loc: UiLocale) -> String {
     let safe = sanitize_tz_display_text(err, TZ_ERROR_MAX_CHARS);
     match (loc, safe.is_empty()) {
-        (UiLocale::ZhCn, true) => "系统时区切换未完成（可能已取消鉴权）：未知错误".to_string(),
-        (UiLocale::ZhCn, false) => format!("系统时区切换未完成（可能已取消鉴权）：{safe}"),
-        (UiLocale::EnUs, true) => "System timezone update failed or canceled: unknown error".to_string(),
-        (UiLocale::EnUs, false) => format!("System timezone update failed or canceled: {safe}"),
+        (UiLocale::ZhCn, true) => "系统时区变更未确认：未知错误".to_string(),
+        (UiLocale::ZhCn, false) => format!("系统时区变更未确认：{safe}"),
+        (UiLocale::EnUs, true) => "System time zone change unconfirmed: unknown error".to_string(),
+        (UiLocale::EnUs, false) => format!("System time zone change unconfirmed: {safe}"),
     }
 }
 

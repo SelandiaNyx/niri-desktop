@@ -191,6 +191,10 @@ fn memory_controls_bilingual_selection_drift_and_release() {
                     partial.available.retain(|(_, f)| *f != Swappiness);
                     v.present(partial);
                     assert!(!entry.is_sensitive() && ui.controls[1].selected.is_sensitive());
+                    assert_eq!(
+                        entry.placeholder_text().as_deref(),
+                        Some(labels::unavailable(loc))
+                    );
                 } else {
                     let Input::Mode(menu) = &ui.controls[0].input else {
                         panic!("missing menu")
@@ -207,6 +211,26 @@ fn memory_controls_bilingual_selection_drift_and_release() {
                         Reading::parse(Defrag, (3, 15), "always [madvise] never", None).unwrap();
                     v.present(older);
                     assert!(!ui.presets[0].0.is_sensitive() && ui.presets[1].0.is_sensitive());
+                    let mut offline = fixture(group, None);
+                    offline.live.clear();
+                    offline.available.clear();
+                    v.present(offline);
+                    let item = menu
+                        .selected_item()
+                        .and_downcast::<gtk4::StringObject>()
+                        .unwrap();
+                    assert_eq!(item.string(), labels::unavailable(loc));
+                    validate_single_language_copy(loc, &item.string()).unwrap();
+                    assert!(!menu.is_sensitive() && !v.dirty());
+                    assert!(!ui.apply_now.is_sensitive() && !ui.save.is_sensitive());
+                    v.present(fixture(group, None));
+                    assert_ne!(
+                        menu.selected_item()
+                            .and_downcast::<gtk4::StringObject>()
+                            .unwrap()
+                            .string(),
+                        item.string()
+                    );
                 }
                 v.present(fixture(group, Some(100)));
                 ui.presets[1].0.emit_clicked();

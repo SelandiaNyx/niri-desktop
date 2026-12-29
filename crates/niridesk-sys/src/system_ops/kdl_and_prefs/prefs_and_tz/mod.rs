@@ -21,7 +21,7 @@ mod tests;
 
 pub use appearance::AppearanceConfigFile;
 pub use default_apps::{DefaultAppRole, query_default_apps, set_default_app};
-pub use language::LanguageConfigFile;
+pub use language::{LanguageConfigFile, LanguageDocument};
 pub use timezone::{
-    is_valid_iana_timezone, list_available_timezones, read_system_timezone, set_system_timezone,
+    is_valid_iana_timezone, list_available_timezones, read_system_timezone, SystemTimezone, TimezoneError,
 };

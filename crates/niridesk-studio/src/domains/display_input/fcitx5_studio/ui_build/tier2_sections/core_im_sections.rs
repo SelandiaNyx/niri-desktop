@@ -99,7 +99,13 @@ pub(super) fn build_core_im_sections(
             if ro {
                 return;
             }
-            core_c.borrow_mut().trigger_keys = vec![choice.as_fcitx_key().to_string()];
+            let mut config=core_c.borrow_mut();
+            let value=choice.as_fcitx_key();
+            // Only the first trigger is a selector. Keep custom secondary
+            // triggers and dedicated keyboard keys untouched.
+            let extras:Vec<_>=config.trigger_keys.iter().skip(1)
+                .filter(|key|key.as_str()!=value).cloned().collect();
+            config.trigger_keys=std::iter::once(value.to_owned()).chain(extras).collect();
             if let Some(b) = hk_custom_w.upgrade() {
                 b.set_visible(false);
             }
@@ -187,11 +193,11 @@ pub(super) fn build_core_im_sections(
 
     let focus_info_row = build_list_row(
         None,
-        tr(loc, "切换焦点显示输入法提示", "Show IM Info on Focus"),
+        tr(loc, "切换输入法时显示提示", "Show a notice when switching"),
         Some(tr(
             loc,
-            "切换窗口或输入法时短暂提示当前方案名称",
-            "Briefly show active input method tooltip on focus change",
+            "切换输入法时短暂显示当前方案名称",
+            "Briefly show the active input method after a switch",
         )),
         false,
     );

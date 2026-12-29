@@ -23,7 +23,7 @@ pub use desktop_kdl::DesktopSettingsKdl;
 pub use gestures_overview_kdl::{GesturesSettingsKdl, OverviewSettingsKdl};
 pub use input_kdl::InputSettingsKdl;
 pub use prefs_and_tz::{
-    AppearanceConfigFile, DefaultAppRole, LanguageConfigFile, is_valid_iana_timezone,
+    AppearanceConfigFile, DefaultAppRole, LanguageConfigFile, LanguageDocument, is_valid_iana_timezone,
     list_available_timezones, query_default_apps, read_system_timezone, set_default_app,
-    set_system_timezone,
+    SystemTimezone, TimezoneError,
 };

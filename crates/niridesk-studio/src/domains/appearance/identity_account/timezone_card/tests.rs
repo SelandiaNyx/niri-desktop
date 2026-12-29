@@ -28,7 +28,7 @@ const LOCALES: [UiLocale; 2] = [UiLocale::ZhCn, UiLocale::EnUs];
 
 const OUTCOMES: [PolkitOutcome; 3] = [
     PolkitOutcome::Applied,
-    PolkitOutcome::Cancelled,
+    PolkitOutcome::Unauthorized,
     PolkitOutcome::Failed,
 ];
 
@@ -106,24 +106,19 @@ fn resolve_timezone_defaults_handles_blanks_unicode_ws_and_empty_zone_list() {
     const { assert!(quick_timezones_are_well_formed()) };
     const { assert!(UNICODE_SPACES.len() == 10) };
 
-    let expected_fallback: Vec<String> = QUICK_TIMEZONES
-        .iter()
-        .map(|(z, _, _)| (*z).to_string())
-        .collect();
-    assert!(expected_fallback.iter().any(|z| z == "UTC"));
-
+    let expected_fallback: Vec<String> = Vec::new();
     let fallback = resolve_timezone_defaults("   ", true, "", &[]);
-    assert_eq!(fallback.system_tz, "UTC");
+    assert_eq!(fallback.system_tz, "");
     assert!(fallback.sync_system_tz);
-    assert_eq!(fallback.clock_tz, "UTC");
+    assert_eq!(fallback.clock_tz, "");
     assert_eq!(fallback.available_zones, expected_fallback);
 
     // Every individual Unicode whitespace scalar must normalize to empty -> fallback.
     for ws in UNICODE_SPACES {
         let only_ws = ws.to_string();
         let resolved = resolve_timezone_defaults(&only_ws, false, &only_ws, &[]);
-        assert_eq!(resolved.system_tz, "UTC", "failed for ws {ws:?}");
-        assert_eq!(resolved.clock_tz, "UTC", "failed for ws {ws:?}");
+        assert_eq!(resolved.system_tz, "", "failed for ws {ws:?}");
+        assert_eq!(resolved.clock_tz, "", "failed for ws {ws:?}");
         assert!(!resolved.sync_system_tz);
         assert_eq!(resolved.available_zones, expected_fallback);
     }
@@ -135,9 +130,9 @@ fn resolve_timezone_defaults_handles_blanks_unicode_ws_and_empty_zone_list() {
         "\r\n\u{0085}\u{000B}\u{000C}",
         &custom_zones,
     );
-    assert_eq!(trimmed.system_tz, "Asia/Tokyo");
+    assert!(trimmed.system_tz.is_empty());
     assert!(!trimmed.sync_system_tz);
-    assert_eq!(trimmed.clock_tz, "Asia/Tokyo");
+    assert!(trimmed.clock_tz.is_empty());
     assert_eq!(trimmed.available_zones, custom_zones);
 
     // `sync_system_tz` is preserved verbatim and does not silently overwrite an explicit clock tz.
@@ -162,18 +157,19 @@ fn resolve_timezone_defaults_preserves_caller_zone_order_and_rejects_bidi_or_con
     assert_eq!(resolved.available_zones, ordered);
 
     // Fallback zones must contain no Bidi, control chars, or path-traversal segments.
-    let fallback = resolve_timezone_defaults("", true, "", &[]);
+    let fallback = resolve_timezone_defaults("", true, "", &["Asia/Tokyo".into(), "../UTC".into(), "unsafe\0".into()]);
+    assert_eq!(fallback.available_zones, ["Asia/Tokyo"]);
     for zone in &fallback.available_zones {
         assert!(!has_forbidden_display_char(zone), "bad fallback zone {zone:?}");
         assert!(!zone.contains(".."), "traversal in fallback zone {zone:?}");
         assert!(!zone.starts_with('/') && !zone.ends_with('/'));
     }
 
-    // Bidi/invisible and control-only inputs must fall back to "UTC" rather than pass through.
+    // Bidi and control-only inputs must remain unknown.
     let bidi_only = "\u{200B}\u{202E}\u{FEFF}";
     let rejected = resolve_timezone_defaults(bidi_only, false, "\x07", &[]);
-    assert_eq!(rejected.system_tz, "UTC");
-    assert_eq!(rejected.clock_tz, "UTC");
+    assert_eq!(rejected.system_tz, "");
+    assert_eq!(rejected.clock_tz, "");
 
     // Invalid clock_tz falls back to valid system_tz; every canonical Bidi char is rejected.
     let clock_fallback = resolve_timezone_defaults("Asia/Tokyo", false, "\x07", &[]);
@@ -186,8 +182,8 @@ fn resolve_timezone_defaults_preserves_caller_zone_order_and_rejects_bidi_or_con
         let solo = ch.to_string();
         for bad in [wrapped, internal, solo] {
             let res = resolve_timezone_defaults(&bad, false, &bad, &[]);
-            assert_eq!(res.system_tz, "UTC", "system_tz leaked Bidi {ch:?} in {bad:?}");
-            assert_eq!(res.clock_tz, "UTC", "clock_tz leaked Bidi {ch:?} in {bad:?}");
+            assert_eq!(res.system_tz, "", "system_tz leaked Bidi {ch:?} in {bad:?}");
+            assert_eq!(res.clock_tz, "", "clock_tz leaked Bidi {ch:?} in {bad:?}");
         }
     }
 
@@ -199,8 +195,8 @@ fn resolve_timezone_defaults_preserves_caller_zone_order_and_rejects_bidi_or_con
         let ch = code as char;
         let internal = format!("Asia/{ch}Tokyo");
         let res = resolve_timezone_defaults(&internal, false, &internal, &[]);
-        assert_eq!(res.system_tz, "UTC", "system_tz leaked ctrl {ch:?}");
-        assert_eq!(res.clock_tz, "UTC", "clock_tz leaked ctrl {ch:?}");
+        assert_eq!(res.system_tz, "", "system_tz leaked ctrl {ch:?}");
+        assert_eq!(res.clock_tz, "", "clock_tz leaked ctrl {ch:?}");
     }
 }
 
@@ -215,9 +211,9 @@ fn ntp_badge_spec_maps_all_nine_state_pairs_and_passes_copy_audit() {
         (Some(false), Some(true), BadgeKind::Neutral, "已关闭", "Disabled"),
         (Some(false), Some(false), BadgeKind::Neutral, "已关闭", "Disabled"),
         (Some(false), None, BadgeKind::Neutral, "已关闭", "Disabled"),
-        (None, Some(true), BadgeKind::Warn, "不可用", "Unavailable"),
-        (None, Some(false), BadgeKind::Warn, "不可用", "Unavailable"),
-        (None, None, BadgeKind::Warn, "不可用", "Unavailable"),
+        (None, Some(true), BadgeKind::Warn, "未读取", "Not read"),
+        (None, Some(false), BadgeKind::Warn, "未读取", "Not read"),
+        (None, None, BadgeKind::Warn, "未读取", "Not read"),
     ];
 
     for (enabled, synced, kind, zh, en) in cases {
@@ -247,9 +243,9 @@ fn ntp_toggle_feedback_covers_full_outcome_effective_locale_matrix() {
         assert!(!off.is_error);
         assert_ne!(on.message, off.message);
 
-        // Cancelled and Failed copy must be invariant with respect to `effective`.
-        let cancel_t = ntp_toggle_feedback(PolkitOutcome::Cancelled, true, loc);
-        let cancel_f = ntp_toggle_feedback(PolkitOutcome::Cancelled, false, loc);
+        // Unauthorized and Failed copy must be invariant with respect to `effective`.
+        let cancel_t = ntp_toggle_feedback(PolkitOutcome::Unauthorized, true, loc);
+        let cancel_f = ntp_toggle_feedback(PolkitOutcome::Unauthorized, false, loc);
         assert_eq!(cancel_t, cancel_f);
         assert!(!cancel_t.is_error);
 
@@ -463,4 +459,26 @@ fn pure_structs_support_deterministic_equality_clone_and_debug() {
     let fb_b = fb_a;
     assert_eq!(fb_a, fb_b);
     assert!(!format!("{fb_a:?}").is_empty());
+}
+
+#[test]
+fn sleeping_time_service_has_an_explicit_probe_and_fits_both_languages() {
+    use gtk4::prelude::*;
+    crate::run_on_adw_test_thread(|| {
+        for locale in UiLocale::ALL {
+            let view = super::layout::build_card_layout(false, true, locale);
+            assert!(!view.ntp_switch.is_sensitive());
+            assert!(!view.read_ntp.is_visible());
+            view.read_ntp.set_visible(true);
+            view.ntp_badge.set_text(ntp_badge_spec(None, None, locale).text);
+            let width = view.card.measure(gtk4::Orientation::Horizontal, -1).0;
+            let height = view.card.measure(gtk4::Orientation::Vertical, width.max(480)).0;
+            eprintln!("passive NTP {locale:?} min={width}px h480={height}px");
+            assert!((1..=480).contains(&width));
+            let preview = super::layout::build_card_layout(true, true, locale);
+            assert!(!preview.ntp_switch.is_sensitive());
+            assert!(!preview.apply_host_btn.is_sensitive());
+            assert!(!preview.read_ntp.is_sensitive());
+        }
+    });
 }

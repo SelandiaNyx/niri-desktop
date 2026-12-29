@@ -1,9 +1,9 @@
-//! Universal `x86_64` Arch Linux Input Hardware Inspector, Fcitx5 Live Diagnostics & Safe Restart,
+//! Universal `x86_64` Arch Linux Input Hardware Inspector, Fcitx5 Live Diagnostics,
 //! and Extended XDG MIME Default Applications (`input_devices`).
 //!
 //! - **What this module owns**: Thin re-export facade joining:
 //!   1. `proc_input`: zero-subprocess `/proc/bus/input/devices` parser & classifier.
-//!   2. `fcitx5`: live `Fcitx5` diagnostics, `/proc` PID probe, safe detached restart & config launcher.
+//!   2. `fcitx5`: read-only Fcitx5 diagnostics. Actions belong to `fcitx5_manager`.
 //!   3. `mime_roles`: extended XDG MIME default application categories (`xdg-mime` query/set).
 //! - **Explicitly does NOT touch**: Never alters `system_ops::kdl_and_prefs::DefaultAppRole`,
 //!   never writes `/etc`, never executes `pkexec`, never renders GTK UI, and never runs mutating
@@ -40,7 +40,7 @@ pub use fcitx5::{
     Fcitx5Diagnostics, Fcitx5GroupInfo, Fcitx5InputMethodItem, Fcitx5ProfileSummary,
     default_fcitx5_profile_path, open_fcitx5_config, parse_fcitx5_profile,
     probe_fcitx5_diagnostics, probe_fcitx5_diagnostics_in, probe_fcitx5_pid_in,
-    resolve_fcitx5_configtool_binary, restart_fcitx5,
+    resolve_fcitx5_configtool_binary,
 };
 pub use mime_roles::{
     ExtendedMimeRole, build_xdg_mime_set_args, categories_match_extended_role,

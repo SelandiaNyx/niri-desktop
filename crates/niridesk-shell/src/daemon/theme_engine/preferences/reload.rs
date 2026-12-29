@@ -115,7 +115,7 @@ impl Desktop {
 impl ShellCoordinator {
     pub(in crate::daemon) fn queue_desktop_reload(&mut self, reply: Reply) -> Result<(), String> {
         let revision = self.preferences.barrier();
-        self.preferences.clock.advance();
+        let clock_revision = self.preferences.clock.advance();
         let wallpaper = self.model.snapshot.wallpaper_path.clone();
         let wallpaper_epoch = self.wallpaper_color_gen;
         let queued = self.model.store.port.submit(
@@ -130,9 +130,11 @@ impl ShellCoordinator {
                     return;
                 }
                 let mut partial = false;
+                let mut loaded_clock = false;
                 let applied = result
                     .map_err(|_| "invalid appearance document".to_owned())
                     .and_then(|mut desktop| {
+                        loaded_clock = desktop.language.is_some();
                         partial = desktop.language.is_none()
                             || desktop.night.is_none()
                             || desktop.wallpaper.is_none();
@@ -151,6 +153,9 @@ impl ShellCoordinator {
                         message: "appearance reload failed".into(),
                     });
                     return;
+                }
+                if loaded_clock {
+                    guard.preferences.accept_clock(clock_revision);
                 }
                 if partial {
                     guard.storage_warning(

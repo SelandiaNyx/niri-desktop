@@ -104,7 +104,7 @@ fn control(field: Field, loc: UiLocale, body: &gtk4::Box) -> Control {
         line.trailing.append(&entry);
         Input::Decimal(entry)
     } else {
-        let menu = gtk4::DropDown::from_strings(&[]);
+        let menu = gtk4::DropDown::from_strings(&[labels::unavailable(loc)]);
         menu.update_property(&[gtk4::accessible::Property::Label(name)]);
         line.trailing.append(&menu);
         Input::Mode(menu)

@@ -1,4 +1,4 @@
-//! Fcitx5 `classicui` vector theme bundle and injection-safe `classicui.conf` root-key merge.
+//! Fcitx5 `classicui` vector theme bundle only. Never reads or writes user settings.
 
 use std::collections::BTreeMap;
 
@@ -8,82 +8,7 @@ use crate::writers::atomic_io::{
     DesignWriteError, escape_quoted_string, sanitize_comment_token, sanitize_ini_unquoted,
 };
 
-/// Non-destructively update root-level `classicui.conf` keys while preserving sections & user keys.
-pub(crate) fn sync_fcitx5_classicui_conf(
-    existing: Option<&str>,
-    classicui_keys: &BTreeMap<String, String>,
-) -> String {
-    let sanitized_keys: BTreeMap<String, String> = classicui_keys
-        .iter()
-        .map(|(k, v)| (sanitize_ini_unquoted(k), sanitize_ini_unquoted(v)))
-        .filter(|(k, _)| !k.is_empty())
-        .collect();
-
-    let Some(source) = existing else {
-        let mut fresh = String::from("# Managed by niridesk-design\n");
-        for (k, v) in &sanitized_keys {
-            fresh.push_str(&format!("{k}={v}\n"));
-        }
-        return fresh;
-    };
-
-    let mut seen: BTreeMap<&str, bool> =
-        sanitized_keys.keys().map(|k| (k.as_str(), false)).collect();
-    let mut out = Vec::new();
-    let mut in_section = false;
-    let mut flushed_unseen = false;
-
-    for line in source.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if !flushed_unseen {
-                for (k, v) in &sanitized_keys {
-                    if !seen.get(k.as_str()).copied().unwrap_or(false) {
-                        out.push(format!("{k}={v}"));
-                    }
-                }
-                flushed_unseen = true;
-            }
-            in_section = true;
-            out.push(line.to_string());
-            continue;
-        }
-        let mut replaced = false;
-        if !in_section
-            && !trimmed.is_empty()
-            && !trimmed.starts_with('#')
-            && let Some((raw_k, _)) = trimmed.split_once('=')
-        {
-            let key = raw_k.trim();
-            if let Some(val) = sanitized_keys.get(key) {
-                if !seen.get(key).copied().unwrap_or(false) {
-                    out.push(format!("{key}={val}"));
-                    seen.insert(key, true);
-                }
-                replaced = true;
-            }
-        }
-        if !replaced {
-            out.push(line.to_string());
-        }
-    }
-
-    if !flushed_unseen {
-        for (k, v) in &sanitized_keys {
-            if !seen.get(k.as_str()).copied().unwrap_or(false) {
-                out.push(format!("{k}={v}"));
-            }
-        }
-    }
-
-    let mut joined = out.join("\n");
-    if !out.is_empty() && !joined.ends_with('\n') {
-        joined.push('\n');
-    }
-    joined
-}
-
-/// Complete Fcitx5 `classicui` vector theme bundle (`theme.conf` + 7 crisp SVGs + `classicui.conf` keys).
+/// Complete Fcitx5 `classicui` vector theme bundle (`theme.conf` + 7 crisp SVGs + suggested setting values).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fcitx5ThemeBundle {
     pub theme_name: String,

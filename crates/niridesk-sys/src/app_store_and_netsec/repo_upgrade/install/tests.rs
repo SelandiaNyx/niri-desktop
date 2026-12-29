@@ -171,3 +171,45 @@ fn unbounded_dependencies_are_rejected_even_when_all_rows_are_valid() {
     }
     assert_eq!(plan(&records), Err(PackageError::Blocked));
 }
+
+#[test]
+fn bundles_install_only_missing_members_and_recompute_the_full_set_on_confirmation() {
+    let mut selection = Selection::new(None, &["myapp".into(), "libdep".into()]).unwrap();
+    selection.bundle = Some(selection.names.clone());
+    selection.select_missing("libdep\n").unwrap();
+    assert_eq!(selection.arguments(), ["myapp"]);
+    let first = parse_plan(
+        selection.clone(),
+        "/usr/bin/pacman".into(),
+        "libdep\n",
+        FIRST,
+    )
+    .unwrap();
+    assert_eq!(
+        &first.confirmed_args(&first).unwrap()[5..],
+        ["extra/myapp=1:2.0-3"]
+    );
+
+    // A previously satisfied member vanished during review. Even if it
+    // reappears as an implicit dependency it must not be approved silently.
+    selection.select_missing("base\n").unwrap();
+    assert_eq!(selection.arguments(), ["libdep", "myapp"]);
+    let changed = parse_plan(
+        selection.clone(),
+        "/usr/bin/pacman".into(),
+        "base\n",
+        &format!("{FIRST}{SECOND}"),
+    )
+    .unwrap();
+    assert_eq!(first.confirmed_args(&changed), Err(PackageError::Changed));
+    assert_eq!(
+        selection.select_missing("libdep\nmyapp\n"),
+        Err(PackageError::AlreadyInstalled)
+    );
+    for malformed in ["", "a b\n", "libdep\nlibdep\n", "base\n\n"] {
+        assert_eq!(
+            selection.select_missing(malformed),
+            Err(PackageError::Blocked)
+        );
+    }
+}

@@ -13,11 +13,13 @@
 //!   outside the marked block, never removes existing keyboard fallback leaving the user locked
 //!   out of ASCII input, and never mutates live `$HOME` inside unit tests.
 
+mod batch;
 mod config_codec;
 mod discovery;
 mod ini_primitives;
 mod models;
 mod ops;
+mod profile;
 
 #[cfg(test)]
 mod tests;
@@ -45,10 +47,8 @@ pub(super) const ELECTRON_FLAGS_FILENAMES: &[&str] = &[
     "chrome-flags.conf",
 ];
 
-pub(super) const ELECTRON_WAYLAND_IME_FLAGS: &[&str] = &[
-    "--enable-wayland-ime",
-    "--wayland-text-input-version=3",
-];
+pub(super) const ELECTRON_WAYLAND_IME_FLAGS: &[&str] =
+    &["--enable-wayland-ime", "--wayland-text-input-version=3"];
 
 pub(super) const FCITX5_TRACKED_PACKAGES: &[&str] = &[
     "fcitx5",
@@ -63,27 +63,30 @@ pub(super) const FCITX5_TRACKED_PACKAGES: &[&str] = &[
     "fcitx5-hangul",
 ];
 
+pub use batch::notify_fcitx5_theme_updated;
+pub use batch::{
+    Fcitx5Activity, Fcitx5Edit, Fcitx5File, Fcitx5History, Fcitx5Operation, Fcitx5Problem,
+    Fcitx5Reload, Fcitx5Review, Fcitx5Snapshot,
+};
 pub use config_codec::{
     parse_fcitx5_core_config, parse_fcitx5_pinyin_config, parse_fcitx5_ui_config,
-    render_fcitx5_core_config, render_fcitx5_pinyin_configs, render_fcitx5_profile_ims,
-    render_fcitx5_ui_config,
+    render_fcitx5_core_config, render_fcitx5_pinyin_configs, render_fcitx5_ui_config,
 };
 pub use discovery::{
     Fcitx5AvailableIm, Fcitx5BundlePreset, Fcitx5InstalledPackages,
-    install_fcitx5_bundle_via_polkit, probe_fcitx5_installed_packages,
-    probe_fcitx5_installed_packages_in, scan_available_fcitx5_ims, scan_available_fcitx5_ims_in,
-    scan_available_fcitx5_themes, scan_available_fcitx5_themes_in,
+    probe_fcitx5_installed_packages, probe_fcitx5_installed_packages_in, scan_available_fcitx5_ims,
+    scan_available_fcitx5_ims_in, scan_available_fcitx5_themes, scan_available_fcitx5_themes_in,
 };
 pub use models::{
     ElectronWaylandImeStatus, Fcitx5CoreConfig, Fcitx5FullState, Fcitx5HotkeyPreset,
     Fcitx5PinyinConfig, Fcitx5ReadyPresetOutcome, Fcitx5ShareInputState, Fcitx5UiConfig,
 };
 pub use ops::{
-    apply_fcitx5_ready_preset, apply_fcitx5_ready_preset_in,
-    patch_electron_wayland_ime_flags_text, probe_electron_wayland_ime_flags_in,
-    probe_fcitx5_full_state, probe_fcitx5_full_state_in, reload_or_restart_fcitx5,
-    save_fcitx5_core_config, save_fcitx5_core_config_in, save_fcitx5_pinyin_config,
-    save_fcitx5_pinyin_config_in, save_fcitx5_profile_ims, save_fcitx5_profile_ims_in,
-    save_fcitx5_ui_config, save_fcitx5_ui_config_in, set_electron_wayland_ime_flags,
-    set_electron_wayland_ime_flags_in,
+    apply_fcitx5_ready_preset, apply_fcitx5_ready_preset_in, patch_electron_wayland_ime_flags_text,
+    probe_electron_wayland_ime_flags_in, probe_fcitx5_full_state, probe_fcitx5_full_state_in,
+    reload_or_restart_fcitx5, save_fcitx5_core_config, save_fcitx5_core_config_in,
+    save_fcitx5_pinyin_config, save_fcitx5_pinyin_config_in, save_fcitx5_profile_ims,
+    save_fcitx5_profile_ims_in, save_fcitx5_ui_config, save_fcitx5_ui_config_in,
+    set_electron_wayland_ime_flags, set_electron_wayland_ime_flags_in,
 };
+pub use profile::render_fcitx5_profile_ims;

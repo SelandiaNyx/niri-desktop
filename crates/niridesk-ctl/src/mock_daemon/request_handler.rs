@@ -503,6 +503,7 @@ pub(super) async fn handle_mock_request(
         DaemonRequest::WorkspaceClearName { .. } => DaemonResponse::Ack {
             message: "workspace_name_cleared".to_string(),
         },
+        DaemonRequest::ReloadLanguage => DaemonResponse::Ack { message: "language reloaded".into() },
         DaemonRequest::ToggleOverview => {
             guard.snapshot.overview_open = !guard.snapshot.overview_open;
             DaemonResponse::Ack {

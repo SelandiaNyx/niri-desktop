@@ -233,6 +233,7 @@ pub(super) async fn run_pkexec_strict(
 }
 
 pub use account_greeter::{
+    LoginShellError, LoginShellOverview, LoginShellReview, LoginShellUpdate, probe_login_shell,
     GREETD_CONFIG_PATH, GREETER_BG_TARGET_PATH, UserAccountInfo,
     build_chsh_args_with_shells, build_greeter_wallpaper_install_args, parse_etc_passwd_for_uid,
     parse_etc_shells, probe_user_account_info, set_user_login_shell_via_polkit,

@@ -402,3 +402,29 @@ fn cli_command_builders_monkey_percentiles_and_report_validation_work() {
     assert!(write_report_atomic(std::path::Path::new(""), &dummy_rep).is_err());
     assert!(write_report_atomic(std::path::Path::new("/"), &dummy_rep).is_err());
 }
+
+/// A legacy or mismatched peer cannot substitute the CLI process locale
+/// for the actual desktop locale. Verify that no mutating RPC follows.
+#[tokio::test]
+async fn locale_toggle_stops_on_an_unexpected_snapshot_response() {
+    use niridesk_ipc::{DaemonResponse, RpcRequestEnvelope, RpcResponseEnvelope, read_frame, write_frame};
+    let temp = niridesk_fs::sockets::SocketWorkspace::new().unwrap();
+    let path = temp.path().join("locale.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let client = execute_invocation(CliInvocation {
+        socket_path: Some(path), format: OutputFormat::Json, command: CliCommand::LocaleToggle,
+    });
+    let server = async {
+        let (mut wire, _) = listener.accept().await.unwrap();
+        let (read, codec) = read_frame::<_, RpcRequestEnvelope>(&mut wire).await.unwrap().unwrap();
+        assert_eq!(read.request, DaemonRequest::GetStateSnapshot);
+        write_frame(&mut wire, codec, &RpcResponseEnvelope {
+            request_id: read.request_id, response: DaemonResponse::Ack { message: "unexpected".into() },
+        }).await.unwrap();
+        assert!(read_frame::<_, RpcRequestEnvelope>(&mut wire).await.unwrap().is_none());
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(client, server)
+    }).await.unwrap();
+    assert!(outcome.is_err());
+}

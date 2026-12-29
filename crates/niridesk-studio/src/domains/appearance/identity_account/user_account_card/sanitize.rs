@@ -10,6 +10,7 @@
 //!   Unicode Bidi controls and C0/C1 control characters so adjacent tokens never fuse while
 //!   preventing visual order spoofing inside GTK labels and confirmation dialogs.
 
+use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
 use super::super::greeter_wallpaper::format_shell_display_label;
@@ -96,34 +97,31 @@ pub(super) fn format_shell_confirm_body(
         }
     };
     let safe_shell = sanitize_shell_path_display(target_shell);
-    match loc {
-        UiLocale::ZhCn => format!(
-            "将账户 {safe_user} 的默认登录终端更改为 {safe_shell}？错误配置可能影响下次登录。"
-        ),
-        UiLocale::EnUs => format!(
-            "Change the default login shell for {safe_user} to {safe_shell}? A misconfigured shell may affect your next login."
-        ),
-    }
+    let account = tr(loc, "账户", "Account");
+    let target = tr(loc, "目标登录终端", "New login shell");
+    format!("{account} {safe_user} · {target} {safe_shell}")
 }
 
 /// Format the success status/toast line after `chsh` completes via Polkit.
 pub(super) fn format_shell_changed_msg(target_shell: &str, loc: UiLocale) -> String {
     let safe_shell = sanitize_shell_path_display(target_shell);
-    match loc {
-        UiLocale::ZhCn => format!("已将登录终端更改为 {safe_shell}，下次登录生效。"),
-        UiLocale::EnUs => {
-            format!("Login shell changed to {safe_shell}; takes effect on next login.")
-        }
-    }
+    let verified = tr(loc, "已核实登录终端", "Verified login shell");
+    let when = tr(loc, "下次登录生效。", "Takes effect on your next login.");
+    format!("{verified} {safe_shell} · {when}")
 }
 
 /// Format the failure status/toast line when `chsh` fails via Polkit.
 pub(super) fn format_shell_failed_msg(err: &str, loc: UiLocale) -> String {
     let safe_err = sanitize_account_display_text(err, MAX_ERROR_CHARS);
-    match (loc, safe_err.is_empty()) {
-        (UiLocale::ZhCn, true) => "更改登录终端失败：未知错误".to_string(),
-        (UiLocale::ZhCn, false) => format!("更改登录终端失败：{safe_err}"),
-        (UiLocale::EnUs, true) => "Failed updating login shell: unknown error".to_string(),
-        (UiLocale::EnUs, false) => format!("Failed updating login shell: {safe_err}"),
-    }
+    let action = tr(
+        loc,
+        "未能确认登录终端修改",
+        "Login shell change unconfirmed",
+    );
+    let detail = if safe_err.is_empty() {
+        tr(loc, "未知错误", "unknown error")
+    } else {
+        &safe_err
+    };
+    format!("{action} · {detail}")
 }

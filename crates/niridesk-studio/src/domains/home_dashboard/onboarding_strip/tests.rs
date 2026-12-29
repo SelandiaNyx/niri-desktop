@@ -8,9 +8,8 @@
     use niridesk_ipc::{StudioTab, UiLocale};
     use niridesk_sys::{
         ArchMirrorEntry, ArchMirrorlistDocument, AurEnvironmentStatus, AurHelperPrefs,
-        BootstrapProfileTier, DeprecatedPackagesAuditReport, Fcitx5CoreConfig, Fcitx5Diagnostics,
-        Fcitx5FullState, Fcitx5InstalledPackages, Fcitx5PinyinConfig, Fcitx5ProfileSummary,
-        Fcitx5UiConfig, FlaggedPackageAuditItem, ForeignPackageHealthStatus, InstalledTerminalInfo,
+        BootstrapProfileTier, DeprecatedPackagesAuditReport, Fcitx5Diagnostics, Fcitx5ProfileSummary,
+        FlaggedPackageAuditItem, ForeignPackageHealthStatus, InstalledTerminalInfo,
         MirrorProbeStatus, TerminalKind, TerminalStudioPrefs, TerminalStudioState,
     };
 
@@ -57,34 +56,25 @@
         }
     }
 
-    fn sample_fcitx5(installed: bool, has_im: bool, running: bool) -> Fcitx5FullState {
-        Fcitx5FullState {
-            diagnostics: Fcitx5Diagnostics {
-                binary_installed: installed,
-                configtool_installed: installed,
-                running_pid: running.then_some(1234),
-                profile_path: PathBuf::from("/tmp/profile"),
-                profile_exists: has_im,
-                profile: Fcitx5ProfileSummary {
-                    default_im: has_im.then(|| "pinyin".to_string()),
-                    configured_ims: if has_im {
-                        vec!["keyboard-us".to_string(), "pinyin".to_string()]
-                    } else {
-                        Vec::new()
-                    },
-                    ..Default::default()
+    fn sample_fcitx5(installed: bool, has_im: bool, running: bool) -> Fcitx5Diagnostics {
+        Fcitx5Diagnostics {
+            binary_installed: installed,
+            configtool_installed: installed,
+            running_pid: running.then_some(1234),
+            profile_path: PathBuf::from("fixture/profile"),
+            profile_exists: has_im,
+            profile: Fcitx5ProfileSummary {
+                default_im: has_im.then(|| "pinyin".to_string()),
+                configured_ims: if has_im {
+                    vec!["keyboard-us".to_string(), "pinyin".to_string()]
+                } else {
+                    Vec::new()
                 },
-                env_xmodifiers: Some("@im=fcitx".to_string()),
-                env_gtk_im_module: None,
-                env_qt_im_module: None,
+                ..Default::default()
             },
-            installed_packages: Fcitx5InstalledPackages::default(),
-            available_ims: Vec::new(),
-            core: Fcitx5CoreConfig::default(),
-            ui: Fcitx5UiConfig::default(),
-            pinyin: Fcitx5PinyinConfig::default(),
-            electron_ime_flags_enabled: true,
-            wayland_env_ready: true,
+            env_xmodifiers: Some("@im=fcitx".to_string()),
+            env_gtk_im_module: None,
+            env_qt_im_module: None,
         }
     }
 
@@ -466,7 +456,7 @@
 
             // Blank-only configured_ims counts as unconfigured.
             let mut blank_im = sample_fcitx5(true, false, true);
-            blank_im.diagnostics.profile.configured_ims = vec!["  ".to_string()];
+            blank_im.profile.configured_ims = vec!["  ".to_string()];
             assert_eq!(
                 evaluate_fcitx5_check(&blank_im, loc).status,
                 OnboardingCheckStatus::NeedsSetup

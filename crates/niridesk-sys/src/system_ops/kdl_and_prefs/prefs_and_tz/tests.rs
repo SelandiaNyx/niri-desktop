@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
     AppearanceConfigFile, DefaultAppRole, LanguageConfigFile, is_valid_iana_timezone,
-    list_available_timezones, read_system_timezone, set_default_app, set_system_timezone,
+    set_default_app,
 };
 use crate::fs_safe::private_runtime_or_temp_dir;
 use crate::system_ops::SystemOpsError;
@@ -39,12 +39,12 @@ fn all_65_control_chars() -> Vec<char> {
         .collect()
 }
 
-struct TempDir {
+pub(super) struct TempDir {
     path: PathBuf,
 }
 
 impl TempDir {
-    fn new(prefix: &str) -> Self {
+    pub(super) fn new(prefix: &str) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let base = private_runtime_or_temp_dir("niridesk-prefs-tz-tests")
             .expect("allocate private test root");
@@ -55,7 +55,7 @@ impl TempDir {
         Self { path }
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -546,8 +546,8 @@ fn language_config_permissions_boundaries_and_locale_sanitization() {
     }
 }
 
-#[tokio::test]
-async fn iana_timezone_validation_system_queries_and_set_errors() {
+#[test]
+fn iana_timezone_validation_rejects_unicode_controls_and_unsafe_names() {
     let len_64 = "a".repeat(64);
     let len_65 = "a".repeat(65);
     for invalid in [
@@ -573,42 +573,10 @@ async fn iana_timezone_validation_system_queries_and_set_errors() {
         assert!(!is_valid_iana_timezone(&format!("Asia{ws}Shanghai")));
     }
 
-    if is_valid_iana_timezone("UTC") {
-        assert!(is_valid_iana_timezone(" UTC "));
-        for ws in ALL_18_NON_ASCII_WHITESPACE {
-            assert!(!is_valid_iana_timezone(&format!("{ws}UTC")));
-            assert!(!is_valid_iana_timezone(&format!("UTC{ws}")));
-        }
-        assert!(list_available_timezones().iter().any(|z| z == "UTC"));
+    for ws in ALL_18_NON_ASCII_WHITESPACE {
+        assert!(!is_valid_iana_timezone(&format!("{ws}UTC")));
+        assert!(!is_valid_iana_timezone(&format!("UTC{ws}")));
     }
-
-    let sys_tz = read_system_timezone();
-    assert!(!sys_tz.is_empty());
-    let zones = list_available_timezones();
-    assert!(zones.len() <= 1024 + 11);
-    let mut sorted_dedup = zones.clone();
-    sorted_dedup.sort();
-    sorted_dedup.dedup();
-    assert_eq!(zones, sorted_dedup);
-    assert!(zones.iter().all(|z| is_valid_iana_timezone(z)));
-
-    // `set_system_timezone` validates raw `tz` before trimming and sanitizes/caps echoed input.
-    for bad in [
-        "../UTC", "", len_65.as_str(), "/UTC", "UTC/", "Asia//Shanghai",
-        "UTC\n", "\tUTC", "\u{00A0}UTC", "UTC\u{3000}",
-    ] {
-        let err = set_system_timezone(bad).await.expect_err("must reject");
-        assert!(matches!(err, SystemOpsError::Validation(_)));
-    }
-    let prefix = "invalid IANA timezone: ";
-    let hostile = format!("{}\u{202E}\x07", "你".repeat(80));
-    let bidi_err = set_system_timezone(&hostile)
-        .await
-        .expect_err("must reject bidi/control/overlong tz");
-    let SystemOpsError::Validation(msg) = bidi_err else {
-        panic!("expected Validation error");
-    };
-    let echoed = msg.strip_prefix(prefix).expect("prefix");
-    assert_eq!(echoed.chars().count(), 64);
-    assert!(!msg.contains('\u{202E}') && !msg.contains('\x07'));
+    // The full discovery / request / readback protocol uses injected
+    // installations and authorization results in timezone/tests.rs.
 }

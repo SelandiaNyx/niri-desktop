@@ -89,7 +89,7 @@ pub(super) fn build_panel_pinyin_sections(
     let page_size_row = build_list_row(
         None,
         tr(loc, "每页候选词数量", "Candidates Per Page"),
-        Some(tr(loc, "支持范围 3 至 10 个候选词", "Range 3 to 10 candidates")),
+        Some(tr(loc, "全局范围为 1 至 10，拼音可有单独设置", "Global range 1–10. Pinyin can override this setting.")),
         false,
     );
     let page_size_adj = gtk4::Adjustment::new(
@@ -140,7 +140,7 @@ pub(super) fn build_panel_pinyin_sections(
 
     let per_dpi_row = build_list_row(
         None,
-        tr(loc, "每显示器独立 DPI", "Per-Screen DPI"),
+        tr(loc, "按屏幕调整密度（X11）", "Per-screen DPI on X11"),
         None,
         false,
     );
@@ -240,13 +240,13 @@ pub(super) fn build_panel_pinyin_sections(
         tr(loc, "启用云拼音候选", "Cloud Pinyin"),
         Some(tr(
             loc,
-            "在第二候选位补充云端长句联想结果",
-            "Fetch cloud-assisted phrase suggestions as second candidate",
+            "启用后可能向所选服务发送输入的拼音",
+            "May send typed Pinyin to the selected service",
         )),
         false,
     );
     let cloud_sw = gtk4::Switch::builder()
-        .active(true)
+        .active(false)
         .valign(gtk4::Align::Center)
         .build();
     set_pointer(&cloud_sw);
@@ -260,24 +260,25 @@ pub(super) fn build_panel_pinyin_sections(
     let cloud_backend_row = build_list_row(
         None,
         tr(loc, "云拼音服务商", "Cloud Backend"),
-        None,
+        Some(tr(loc,"未选中表示服务商未核实。首次启用时请选择接收方。","An empty selection means the provider is unverified. Choose one before enabling.")),
         false,
     );
-    let backend_opts: [(CloudBackendChoice, &str, Option<&str>); 2] = [
+    let backend_opts: [(CloudBackendChoice, &str, Option<&str>); 3] = [
         (
             CloudBackendChoice::Baidu,
-            tr(loc, "百度云", "Baidu"),
+            tr(loc, "百度", "Baidu"),
             None,
         ),
         (
             CloudBackendChoice::Google,
-            tr(loc, "谷歌云", "Google"),
+            tr(loc, "谷歌", "Google"),
             None,
         ),
+        (CloudBackendChoice::GoogleCn,tr(loc,"谷歌中国","GoogleCN"),None),
     ];
     let cloud_backend_seg = {
         let py_c = Rc::clone(pinyin_state);
-        build_segmented(&backend_opts, CloudBackendChoice::Baidu, move |b| {
+        build_segmented(&backend_opts, CloudBackendChoice::Custom, move |b| {
             if ro {
                 return;
             }
@@ -293,7 +294,7 @@ pub(super) fn build_panel_pinyin_sections(
 
     let fuzzy_row = build_list_row(
         None,
-        tr(loc, "启用模糊音容错", "Fuzzy Pinyin"),
+        tr(loc, "模糊音（擦、插不分）", "Fuzzy Pinyin (c and ch)"),
         None,
         false,
     );
@@ -329,7 +330,7 @@ pub(super) fn build_panel_pinyin_sections(
 
     let emoji_row = build_list_row(
         None,
-        tr(loc, "输入拼音时联想表情符号", "Emoji Suggestions"),
+        tr(loc, "显示符号候选", "Show symbol candidates"),
         None,
         false,
     );

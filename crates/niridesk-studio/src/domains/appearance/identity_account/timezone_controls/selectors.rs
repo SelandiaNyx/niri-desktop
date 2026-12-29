@@ -23,6 +23,8 @@ pub(super) type PillButtonList = Rc<Vec<(&'static str, gtk4::glib::WeakRef<gtk4:
 
 /// Widget handles for Row A (OS global system timezone).
 pub(super) struct SysSelectorWidgets {
+    pub(super) refresh: gtk4::Button,
+    pub(super) undo: gtk4::Button,
     pub(super) apply_sys_btn: gtk4::Button,
     pub(super) sys_pill_buttons: PillButtonList,
     pub(super) sys_dropdown: gtk4::DropDown,
@@ -30,6 +32,7 @@ pub(super) struct SysSelectorWidgets {
 
 /// Widget handles for Row B (status bar, calendar, and lockscreen display timezone).
 pub(super) struct BarSelectorWidgets {
+    pub(super) undo: gtk4::Button,
     pub(super) sync_switch: gtk4::Switch,
     pub(super) manual_box: gtk4::Box,
     pub(super) bar_pill_buttons: PillButtonList,
@@ -65,6 +68,8 @@ fn build_zone_dropdown(
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let lbl = gtk4::Label::new(Some(label_text));
     lbl.add_css_class("nd-caption");
+    lbl.set_wrap(true);
+    lbl.set_xalign(0.0);
 
     let model = gtk4::StringList::new(zone_strs);
     let expr = gtk4::PropertyExpression::new(
@@ -74,6 +79,7 @@ fn build_zone_dropdown(
     );
     let dropdown = gtk4::DropDown::new(Some(model), Some(expr));
     dropdown.set_enable_search(true);
+    dropdown.add_css_class("nd-user-content");
     dropdown.set_search_match_mode(gtk4::StringFilterMatchMode::Substring);
     dropdown.set_hexpand(true);
     dropdown.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[lbl.upcast_ref()])]);
@@ -112,10 +118,24 @@ pub(super) fn build_timezone_selectors(
     sys_lbl.set_halign(gtk4::Align::Start);
     sys_lbl.set_hexpand(true);
 
-    let apply_sys_btn = gtk4::Button::with_label(tr(loc, "应用系统时区", "Apply System Timezone"));
+    let action = |name: &str, title: &str| {
+        let button = gtk4::Button::from_icon_name(name);
+        button.set_tooltip_text(Some(title));
+        button.update_property(&[gtk4::accessible::Property::Label(title)]);
+        button.set_valign(gtk4::Align::Center);
+        set_pointer(&button);
+        button
+    };
+    let refresh = action("view-refresh-symbolic", tr(loc, "刷新系统与时钟时区", "Refresh system and clock time zones"));
+    let undo_sys = action("edit-undo-symbolic", tr(loc, "恢复上一个系统时区", "Restore previous system time zone"));
+    let undo_bar = action("edit-undo-symbolic", tr(loc, "撤销时钟变更", "Undo clock change"));
+    let apply_sys_btn = gtk4::Button::with_label(tr(loc, "应用", "Apply"));
     apply_sys_btn.add_css_class("nd-action-primary");
     set_pointer(&apply_sys_btn);
     sys_hdr.append(&sys_lbl);
+    sys_lbl.set_wrap(true);
+    sys_hdr.append(&refresh);
+    sys_hdr.append(&undo_sys);
     sys_hdr.append(&apply_sys_btn);
     sys_pane.append(&sys_hdr);
 
@@ -175,6 +195,8 @@ pub(super) fn build_timezone_selectors(
     )));
     set_pointer(&sync_switch);
     bar_hdr.append(&bar_hdr_col);
+    bar_lbl.set_wrap(true);
+    bar_hdr.append(&undo_bar);
     bar_hdr.append(&sync_switch);
     bar_pane.append(&bar_hdr);
 
@@ -202,11 +224,14 @@ pub(super) fn build_timezone_selectors(
 
     (
         SysSelectorWidgets {
+            refresh,
+            undo: undo_sys,
             apply_sys_btn,
             sys_pill_buttons,
             sys_dropdown,
         },
         BarSelectorWidgets {
+            undo: undo_bar,
             sync_switch,
             manual_box,
             bar_pill_buttons,

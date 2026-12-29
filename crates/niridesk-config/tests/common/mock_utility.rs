@@ -21,9 +21,14 @@ fn main() {
     let actual = env::args().skip(1).collect::<Vec<_>>().join("\n");
     assert_eq!(actual, fs::read_to_string("/fixture/args").unwrap());
     fs::write("/fixture/invoked", b"yes").unwrap();
-    // Both replacements are pre-seeded fixtures. Omitting one simulates
-    // an interrupted, partial update without using a real group utility.
-    for leaf in ["group", "gshadow"] {
+    // All replacements are pre-seeded fixtures. Omitting one simulates
+    // a no-op or partial update. Each mock has its own fixed write set.
+    let leaves: &[&str] = match env::args().next().as_deref() {
+        Some("/usr/bin/gpasswd") => &["group", "gshadow"],
+        Some("/usr/bin/chsh") => &["passwd"],
+        _ => panic!("unexpected synthetic tool"),
+    };
+    for leaf in leaves {
         let staged = Path::new("/fixture").join(leaf);
         if staged.try_exists().unwrap() {
             fs::rename(staged, Path::new("/etc").join(leaf)).unwrap();

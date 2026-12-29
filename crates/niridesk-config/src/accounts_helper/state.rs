@@ -3,7 +3,7 @@
 //! copy into an account model or pass a password field to another process.
 
 use super::Refusal;
-use niridesk_config::accounts::{LocalAccounts, MembershipRequest};
+use niridesk_config::accounts::{LocalAccounts, LoginShellCatalog, MembershipRequest};
 use rustix::fs::getxattr_query;
 use rustix::io::Errno;
 use std::collections::BTreeSet;
@@ -160,6 +160,49 @@ fn eligible(
     Ok(true)
 }
 
+/// Both account operations use the same locked, malformed and expired
+/// record policy. The iterator borrows the zeroizing input directly.
+fn eligible_row(mut fields: std::str::Split<'_, char>, today: u64) -> Result<bool, Refusal> {
+    let [
+        Some(password),
+        Some(last),
+        Some(min),
+        Some(max),
+        Some(warn),
+        Some(inactive),
+        Some(expires),
+        Some(reserved),
+    ] = std::array::from_fn(|_| fields.next())
+    else {
+        return Err(Refusal::PrivateState);
+    };
+    if fields.next().is_some()
+        || !reserved.is_empty()
+        || [min, warn, inactive].iter().any(|v| day(v).is_err())
+    {
+        return Err(Refusal::PrivateState);
+    }
+    eligible(password, last, max, expires, today)
+}
+
+fn check_login(name: &str, raw: &str, today: u64) -> Result<(), Refusal> {
+    let mut matched = None;
+    for line in raw.lines() {
+        let mut fields = line.split(':');
+        if fields.next() != Some(name) {
+            continue;
+        }
+        if matched.is_some() {
+            return Err(Refusal::PrivateState);
+        }
+        matched = Some(eligible_row(fields, today)?);
+    }
+    if matched != Some(true) {
+        return Err(Refusal::Locked);
+    }
+    Ok(())
+}
+
 pub(super) fn check_users(
     snapshot: &LocalAccounts,
     request: &MembershipRequest,
@@ -194,27 +237,8 @@ pub(super) fn check_users(
         if !found.insert(name) {
             return Err(Refusal::PrivateState);
         }
-        let [
-            Some(password),
-            Some(last),
-            Some(min),
-            Some(max),
-            Some(warn),
-            Some(inactive),
-            Some(expires),
-            Some(reserved),
-        ] = std::array::from_fn(|_| fields.next())
-        else {
-            return Err(Refusal::PrivateState);
-        };
-        if fields.next().is_some()
-            || !reserved.is_empty()
-            || [min, warn, inactive].iter().any(|v| day(v).is_err())
-        {
-            return Err(Refusal::PrivateState);
-        }
         let user = snapshot.user(name).map_err(|_| Refusal::PrivateState)?;
-        let can_login = eligible(password, last, max, expires, today)?;
+        let can_login = eligible_row(fields, today)?;
         if user.uid == actor {
             actor_ok = can_login;
         }
@@ -283,16 +307,29 @@ pub(super) fn check_group(
     Ok(())
 }
 
+fn today() -> Result<u64, Refusal> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Refusal::PrivateState)?
+        .as_secs()
+        / 86_400)
+}
+
+pub(super) fn authorize_login(snapshot: &LoginShellCatalog) -> Result<(), Refusal> {
+    let today = today()?;
+    inspect(
+        Path::new("/etc/shadow"),
+        snapshot.private_group_id(),
+        |raw| check_login(&snapshot.account().username, raw, today),
+    )
+}
+
 pub(super) fn authorize(
     snapshot: &LocalAccounts,
     request: &MembershipRequest,
     actor: u32,
 ) -> Result<(), Refusal> {
-    let today = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| Refusal::PrivateState)?
-        .as_secs()
-        / 86_400;
+    let today = today()?;
     let gid = snapshot.private_group_id();
     inspect(Path::new("/etc/gshadow"), gid, |raw| {
         check_group(snapshot, request, raw)
@@ -305,6 +342,27 @@ pub(super) fn authorize(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn login_requires_a_single_enabled_unexpired_entry() {
+        let active =
+            "reader:$y$fixture$sample$...........................................:90:0:100:7:::\n";
+        assert_eq!(check_login("reader", active, 100), Ok(()));
+        assert_eq!(check_login("writer", active, 100), Err(Refusal::Locked));
+        assert_eq!(check_login("reader", active, 190), Err(Refusal::Locked));
+        assert_eq!(
+            check_login("reader", "reader:!:90:0:100:7:::\n", 100),
+            Err(Refusal::Locked)
+        );
+        assert_eq!(
+            check_login("reader", "reader:!\n", 100),
+            Err(Refusal::PrivateState)
+        );
+        assert_eq!(
+            check_login("reader", &active.repeat(2), 100),
+            Err(Refusal::PrivateState)
+        );
+    }
+
     #[test]
     fn only_private_shadow_modes_and_expected_groups_are_eligible() {
         for mode in [0, 0o400, 0o600, 0o440, 0o640] {

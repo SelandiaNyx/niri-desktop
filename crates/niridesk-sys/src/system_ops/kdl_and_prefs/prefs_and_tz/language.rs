@@ -1,7 +1,7 @@
 //! Structured persistence for `~/.local/state/niridesk/language.json`.
 //!
 //! - **What this file owns**: [`LanguageConfigFile`], locale normalization, independent clock
-//!   timezone resolution, bounded reads, and atomic private JSON writes.
+//!   timezone resolution and bounded reads. Only LanguageDocument writes preferences.
 //! - **Managed paths & protocols**: `$XDG_STATE_HOME/niridesk/language.json` (`0o600`).
 //! - **Explicitly does NOT own**: `appearance.json` (`appearance.rs`) or OS-level timezone
 //!   inspection/switching (`timezone.rs`).
@@ -13,10 +13,14 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+mod document;
+pub use document::LanguageDocument;
+
+#[cfg(test)]
 use super::super::kdl_helpers::has_control_or_bidi;
 use super::timezone::is_valid_iana_timezone;
 use crate::db::state_root_dir;
-use crate::system_ops::{SystemOpsError, default_true_val};
+use crate::system_ops::default_true_val;
 
 /// Structured reader/writer for `~/.local/state/niridesk/language.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +50,7 @@ impl Default for LanguageConfigFile {
     }
 }
 
+#[cfg(test)]
 fn normalize_ui_language(raw: &str) -> &'static str {
     let trimmed = raw.trim_matches([' ', '\t']);
     // Reject Bidi/control chars rather than stripping them so payloads like `"en\u{202E}"`
@@ -78,7 +83,7 @@ impl LanguageConfigFile {
         if self.clock_sync_system_tz {
             return None;
         }
-        let tz = self.clock_timezone.trim();
+        let tz = self.clock_timezone.trim_matches(' ');
         if !tz.is_empty() && is_valid_iana_timezone(tz) {
             Some(tz)
         } else {
@@ -86,7 +91,10 @@ impl LanguageConfigFile {
         }
     }
 
-    pub fn save_to(&self, path: &Path) -> Result<(), SystemOpsError> {
+    /// Legacy whole-file encoder for compatibility fixtures only. It must
+    /// never be used by applications to replace a manually edited file.
+    #[cfg(test)]
+    pub(super) fn save_to(&self, path: &Path) -> Result<(), crate::SystemOpsError> {
         let normalized = normalize_ui_language(&self.ui_language);
         let clean_tz = self.clock_timezone.trim();
         let valid_tz = if !clean_tz.is_empty() && is_valid_iana_timezone(clean_tz) {

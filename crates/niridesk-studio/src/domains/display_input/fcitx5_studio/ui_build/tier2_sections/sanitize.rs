@@ -17,9 +17,9 @@ pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_toolti
 pub(super) const RO_TIP_MAX_CHARS: usize = 160;
 
 /// Valid candidate page size bounds and defaults matching `Fcitx5CoreConfig::page_size`.
-pub(super) const PAGE_SIZE_MIN: f64 = 3.0;
+pub(super) const PAGE_SIZE_MIN: f64 = 1.0;
 pub(super) const PAGE_SIZE_MAX: f64 = 10.0;
-pub(super) const PAGE_SIZE_DEFAULT: f64 = 7.0;
+pub(super) const PAGE_SIZE_DEFAULT: f64 = 5.0;
 pub(super) const PAGE_SIZE_STEP: f64 = 1.0;
 
 /// Defense-in-depth clamp for candidate page size rejecting `NaN` and infinities.

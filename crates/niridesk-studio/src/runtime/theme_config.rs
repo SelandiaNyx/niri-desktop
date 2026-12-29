@@ -340,7 +340,9 @@ impl ActiveThemeConfig {
             eye_care: Some(self.eye_care.as_str().to_string()),
             corner_profile: Some(self.resolved.corner_profile.as_str().to_string()),
             rail_edge: Some(self.rail_edge),
-            locale: Some(self.locale),
+            // A theme-only update must never reapply an old language
+            // after a CLI edit. Language changes have a dedicated reload.
+            locale: None,
             opacity_override: self.opacity_override,
             font_scale: Some(self.font_scale),
             reduced_motion: Some(self.reduced_motion),

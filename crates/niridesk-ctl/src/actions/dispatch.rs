@@ -109,7 +109,17 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
                     };
                     return handle_daemon_response(&err_resp, format, locale, started.elapsed());
                 }
-                _ => locale,
+                _ => {
+                    // UI language can differ from the CLI's process locale.
+                    // A toggle needs a verified current desktop language.
+                    let error = DaemonResponse::Error {
+                        code: niridesk_ipc::ErrorCode::SubsystemUnavailable,
+                        message: niridesk_design::tr(
+                            locale, "未能读取当前桌面语言。", "Could not read the current desktop language."
+                        ).into(),
+                    };
+                    return handle_daemon_response(&error, format, locale, started.elapsed());
+                }
             };
             let next_locale = current.toggle();
             let resp = client

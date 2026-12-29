@@ -57,11 +57,11 @@ fn read(dir: &Directory, name: &str, limit: usize) -> Result<Snapshot, AccountEr
         .ok_or(AccountError::Unreadable)
 }
 
-fn text(snapshot: &Snapshot) -> Result<&str, AccountError> {
+pub(super) fn text(snapshot: &Snapshot) -> Result<&str, AccountError> {
     std::str::from_utf8(&snapshot.data).map_err(|_| AccountError::Unreadable)
 }
 
-fn version(scope: &str, files: &[&Snapshot]) -> String {
+pub(super) fn version(scope: &str, files: &[&Snapshot]) -> String {
     // Only inode metadata contributes to this race detector. Even a
     // legacy passwd/group file might contain a secret in its second field.
     let mut stamps = String::new();
@@ -83,6 +83,44 @@ fn version(scope: &str, files: &[&Snapshot]) -> String {
     proof::content(scope, Some(&stamps))
 }
 
+/// Read each database once per decision. Both request families use the
+/// same trusted descriptors, limits and parser, never an NSS fallback.
+pub(super) struct LocalFiles {
+    pub passwd: Snapshot,
+    pub group: Snapshot,
+    pub defs: Snapshot,
+    pub shells: Snapshot,
+    pub nss: Snapshot,
+}
+
+impl LocalFiles {
+    pub fn read(dir: &Directory) -> Result<Self, AccountError> {
+        Ok(Self {
+            passwd: read(dir, "passwd", MAX_DATABASE)?,
+            group: read(dir, "group", MAX_DATABASE)?,
+            defs: read(dir, "login.defs", MAX_POLICY)?,
+            shells: read(dir, "shells", MAX_POLICY)?,
+            nss: read(dir, "nsswitch.conf", MAX_POLICY)?,
+        })
+    }
+
+    pub fn accounts(&self) -> Result<LocalAccounts, AccountError> {
+        let mut accounts = LocalAccounts::parse(
+            text(&self.passwd)?,
+            text(&self.group)?,
+            text(&self.defs)?,
+            text(&self.shells)?,
+            text(&self.nss)?,
+        )?;
+        accounts.identity_version = version(
+            "accounts-local-v1",
+            &[&self.passwd, &self.defs, &self.shells, &self.nss],
+        );
+        accounts.group_version = version("accounts-group-v1", &[&self.group]);
+        Ok(accounts)
+    }
+}
+
 impl LocalAccounts {
     /// Blocking. Call from a worker or the authorized one-shot process.
     pub fn read() -> Result<Self, AccountError> {
@@ -91,26 +129,13 @@ impl LocalAccounts {
     }
 
     fn read_from(dir: &Directory, shell_ok: impl Fn(&str) -> bool) -> Result<Self, AccountError> {
-        let passwd = read(dir, "passwd", MAX_DATABASE)?;
-        let group = read(dir, "group", MAX_DATABASE)?;
-        let defs = read(dir, "login.defs", MAX_POLICY)?;
-        let shells = read(dir, "shells", MAX_POLICY)?;
-        let nss = read(dir, "nsswitch.conf", MAX_POLICY)?;
-        let mut accounts = Self::parse(
-            text(&passwd)?,
-            text(&group)?,
-            text(&defs)?,
-            text(&shells)?,
-            text(&nss)?,
-        )?;
+        let mut accounts = LocalFiles::read(dir)?.accounts()?;
         let mut checked = BTreeMap::new();
         accounts.users.retain(|user| {
             *checked
                 .entry(user.shell.clone())
                 .or_insert_with(|| shell_ok(&user.shell))
         });
-        accounts.identity_version = version("accounts-local-v1", &[&passwd, &defs, &shells, &nss]);
-        accounts.group_version = version("accounts-group-v1", &[&group]);
         Ok(accounts)
     }
 }

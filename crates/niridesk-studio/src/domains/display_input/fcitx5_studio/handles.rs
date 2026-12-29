@@ -14,6 +14,7 @@ use crate::domains::SegmentedControl;
 #[derive(Clone)]
 pub(super) struct Fcitx5Ui {
     pub(super) card: gtk4::Box,
+    pub(super) changes: super::review::Actions,
     pub(super) status_badge: gtk4::Label,
     pub(super) refresh_btn: gtk4::Button,
     pub(super) reload_btn: gtk4::Button,

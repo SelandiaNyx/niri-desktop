@@ -4,13 +4,12 @@
 //! - **Submodules**:
 //!   - `mod.rs`: `DesignWriteError`, managed markers, strict-absolute `live_user_config_home`,
 //!     and 100%-compatible re-exports.
-//!   - `commands.rs`: `BoundedCommandOutcome`, `run_command_status_bounded`,
-//!     `spawn_single_flight_bounded`.
+//!   - `commands.rs`: `BoundedCommandOutcome`, `run_command_status_bounded`.
 //!   - `text_blocks.rs`: Escaping/sanitization (control & Unicode Bidi stripped) and managed block
 //!     merge helpers.
 //!   - `fs_atomic.rs`: Zero-TOCTOU `O_NOFOLLOW | O_NONBLOCK` reader, symlink target rejection, and
 //!     atomic `fsync` + `rename` writer.
-//!   - `tests.rs`: All 6 original tests plus 2 new hardening tests.
+//!   - `tests.rs`: Publication, helper lifetime and sanitization tests.
 //! - **Safety**: Zero `unsafe`; enforces absolute Freedesktop XDG paths.
 
 mod commands;
@@ -27,7 +26,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub(crate) use self::commands::{
-    BoundedCommandOutcome, run_command_status_bounded, spawn_single_flight_bounded,
+    BoundedCommandOutcome, run_command_status_bounded,
 };
 pub(crate) use self::fs_atomic::{
     atomic_write_text, read_existing_non_symlink, read_existing_non_symlink_bytes,

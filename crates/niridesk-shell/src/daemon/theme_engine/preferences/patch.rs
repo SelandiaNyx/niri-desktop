@@ -158,6 +158,26 @@ impl Edits {
         }
     }
 
+    /// Legacy combined ReloadTheme requests can also carry one locale
+    /// change. Send this through the exact same typed writer as the CLI.
+    pub(super) fn language_edit(
+        &self,
+    ) -> io::Result<(niridesk_ipc::UiLocale, niridesk_ipc::UiLocale)> {
+        use niridesk_ipc::UiLocale;
+        let change = self
+            .changes
+            .get("ui_language")
+            .ok_or(ErrorKind::InvalidData)?;
+        if self.invalid || self.changes.len() != 1 || self.target != File::Language {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok((
+            UiLocale::from_code(change.before.as_str().ok_or(ErrorKind::InvalidData)?),
+            UiLocale::try_from_code(change.after.as_str().ok_or(ErrorKind::InvalidData)?)
+                .ok_or(ErrorKind::InvalidData)?,
+        ))
+    }
+
     pub(super) fn render(&self, source: &[u8]) -> io::Result<Option<Vec<u8>>> {
         if self.invalid {
             return Err(ErrorKind::InvalidData.into());

@@ -6,17 +6,16 @@
 //! Never enumerate NSS, trust a caller-supplied admin count or pass through
 //! a free-form privileged command.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use niridesk_config::accounts::{
-    AUTH_TIMEOUT, LocalAccounts, MembershipRequest, authorization_tick, trusted_gpasswd,
+    AUTH_TIMEOUT, LocalAccounts, MembershipRequest, authorization_tick,
 };
 pub use niridesk_config::accounts::{
     AccountError, MANAGED_DESKTOP_GROUPS, ManagedUserAccount, Membership,
 };
 
-use crate::polkit::{PkexecError, run_pkexec_strict_async, trusted_executable};
+use crate::polkit::{PkexecError, run_pkexec_strict_async, trusted_accounts_helper};
 
 #[cfg(test)]
 mod tests;
@@ -65,13 +64,7 @@ impl AccountsOverview {
     /// Synchronous trusted reads. Studio dispatches this on a worker.
     pub fn open() -> Result<Self, GroupError> {
         let source = Arc::new(LocalAccounts::read()?);
-        let helper = [
-            "/usr/local/bin/niridesk-accounts",
-            "/usr/bin/niridesk-accounts",
-        ]
-        .into_iter()
-        .find(|path| trusted_executable(Path::new(path)))
-        .filter(|_| trusted_gpasswd());
+        let helper = trusted_accounts_helper();
         Ok(Self {
             actor: crate::fs_safe::real_uid(),
             source,

@@ -8,6 +8,8 @@ use crate::daemon::ShellCoordinator;
 use crate::state::storage::Revision;
 
 mod document;
+mod language;
+pub(in crate::daemon) use language::LanguageTask;
 mod patch;
 mod reload;
 pub(in crate::daemon) use patch::Edits;
@@ -24,10 +26,22 @@ pub(in crate::daemon) struct Queue {
     pending: Weak<Slot>,
     pub(in crate::daemon) reload: Revision,
     pub(in crate::daemon) clock: Revision,
+    applied_clock: u64,
     pub(in crate::daemon) system_clock: Revision,
 }
 
 impl Queue {
+    /// The worker is FIFO. A later invalid or rejected task must not
+    /// cancel a completed save's projection. Only a newer *successful*
+    /// projection may supersede a late callback from an earlier ticket.
+    fn accept_clock(&mut self, token: u64) -> bool {
+        if self.applied_clock >= token {
+            return false;
+        }
+        self.applied_clock = token;
+        true
+    }
+
     /// Merge only with the last queued operation. The worker releases the
     /// slot before any I/O. If it has taken the job, enqueue a FIFO successor.
     /// This keeps the final edit owned by the worker even if GTK exits before

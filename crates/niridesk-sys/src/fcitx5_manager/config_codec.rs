@@ -13,7 +13,6 @@ use crate::system_ops::SystemOpsError;
 use super::ini_primitives::{
     format_fcitx_bool, format_fcitx_font_value, parse_fcitx_bool, patch_ini_section_keys,
     replace_ini_indexed_section, strip_bidi_and_control, unquote_fcitx_value,
-    validate_fcitx5_token,
 };
 use super::models::{Fcitx5CoreConfig, Fcitx5PinyinConfig, Fcitx5ShareInputState, Fcitx5UiConfig};
 
@@ -52,7 +51,7 @@ pub fn parse_fcitx5_core_config(raw: &str) -> Fcitx5CoreConfig {
                 }
                 "DefaultPageSize" => {
                     if let Ok(n) = val.parse::<u8>() {
-                        cfg.page_size = n.clamp(3, 10);
+                        cfg.page_size = n.clamp(1, 10);
                     }
                 }
                 "PreeditEnabledByDefault" => {
@@ -228,235 +227,51 @@ pub fn render_fcitx5_ui_config(
     Ok(patched)
 }
 
-/// Parse `conf/pinyin.conf` and `conf/cloudpinyin.conf` into [`Fcitx5PinyinConfig`].
+/// The public import parser also understands older sectioned snippets.
+/// Live state and all writes use the add-ons' effective, canonical keys.
 pub fn parse_fcitx5_pinyin_config(
     pinyin_raw: Option<&str>,
     cloud_raw: Option<&str>,
     pinyin_available: bool,
 ) -> Fcitx5PinyinConfig {
-    let mut cfg = Fcitx5PinyinConfig {
-        pinyin_available,
-        ..Default::default()
-    };
-
-    if let Some(raw) = pinyin_raw {
-        let mut section = String::new();
-        for raw_line in raw.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                continue;
-            }
-            if line.starts_with('[') && line.ends_with(']') {
-                section = line[1..line.len() - 1].to_string();
-                continue;
-            }
-            let Some((k_raw, v_raw)) = line.split_once('=') else {
-                continue;
-            };
-            let key = k_raw.trim();
-            let val = v_raw.trim();
-            if section.is_empty() || section == "Pinyin" {
-                match key {
-                    "CloudPinyinEnabled" => {
-                        if let Some(b) = parse_fcitx_bool(val) {
-                            cfg.cloud_pinyin_enabled = b;
-                        }
-                    }
-                    "FuzzyPinyin" => {
-                        if let Some(b) = parse_fcitx_bool(val) {
-                            cfg.fuzzy_pinyin = b;
-                        }
-                    }
-                    "Prediction" => {
-                        if let Some(b) = parse_fcitx_bool(val) {
-                            cfg.prediction_enabled = b;
-                        }
-                    }
-                    "EmojiEnabled" => {
-                        if let Some(b) = parse_fcitx_bool(val) {
-                            cfg.emoji_enabled = b;
-                        }
-                    }
-                    "PageSize" => {
-                        if let Ok(n) = val.parse::<u8>() {
-                            cfg.page_size = n.clamp(3, 10);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+    use super::batch::{pinyin::effective, validation::get};
+    let mut cfg = effective(pinyin_raw, cloud_raw, pinyin_available);
+    let raw = pinyin_raw.unwrap_or_default();
+    let cloud = cloud_raw.unwrap_or_default();
+    if get(raw, "", "PageSize").is_none()
+        && let Some(n) = get(raw, "Pinyin", "PageSize").and_then(|s| s.parse::<u8>().ok())
+    {
+        cfg.page_size = n.clamp(3, 10);
     }
-
-    if let Some(raw) = cloud_raw {
-        for raw_line in raw.lines() {
-            let line = raw_line.trim();
-            if line.is_empty()
-                || line.starts_with('#')
-                || line.starts_with(';')
-                || line.starts_with('[')
-            {
-                continue;
-            }
-            if let Some((k_raw, v_raw)) = line.split_once('=')
-                && k_raw.trim() == "Backend"
-            {
-                let v = strip_bidi_and_control(v_raw, 64);
-                if !v.is_empty() {
-                    cfg.cloud_backend = v;
-                }
-            }
-        }
+    if get(raw, "", "SymbolsEnabled").is_none() {
+        cfg.emoji_enabled = get(raw, "", "EmojiEnabled")
+            .or_else(|| get(raw, "Pinyin", "EmojiEnabled"))
+            .and_then(parse_fcitx_bool)
+            .unwrap_or(cfg.emoji_enabled);
     }
-
+    if let Some(name) = get(cloud, "", "Backend").or_else(|| get(cloud, "CloudPinyin", "Backend")) {
+        cfg.cloud_backend = strip_bidi_and_control(name, 64);
+    }
     cfg
 }
 
-/// Render updated `conf/pinyin.conf` and `conf/cloudpinyin.conf` contents losslessly.
+/// Render only the effective changes. A disabled cloud switch leaves the
+/// entire provider configuration unchanged, even when the selector is invalid.
 pub fn render_fcitx5_pinyin_configs(
     existing_pinyin: &str,
     existing_cloud: &str,
     cfg: &Fcitx5PinyinConfig,
 ) -> Result<(String, String), SystemOpsError> {
-    let clean = cfg.sanitized()?;
-    let pinyin_updates = [
-        ("PageSize", clean.page_size.to_string()),
-        (
-            "CloudPinyinEnabled",
-            format_fcitx_bool(clean.cloud_pinyin_enabled).to_string(),
-        ),
-        (
-            "FuzzyPinyin",
-            format_fcitx_bool(clean.fuzzy_pinyin).to_string(),
-        ),
-        (
-            "Prediction",
-            format_fcitx_bool(clean.prediction_enabled).to_string(),
-        ),
-        (
-            "EmojiEnabled",
-            format_fcitx_bool(clean.emoji_enabled).to_string(),
-        ),
-    ];
-    let pinyin_target_section = if existing_pinyin.lines().any(|l| l.trim() == "[Pinyin]") {
-        "Pinyin"
-    } else {
-        ""
-    };
-    let pinyin_out = patch_ini_section_keys(existing_pinyin, pinyin_target_section, &pinyin_updates);
-    let cloud_updates = [("Backend", clean.cloud_backend)];
-    let cloud_out = patch_ini_section_keys(existing_cloud, "", &cloud_updates);
-    Ok((pinyin_out, cloud_out))
-}
-
-/// Losslessly rewrite `[Groups/0]`, `[Groups/0/Items/*]`, and `[GroupOrder]` entry `0` inside
-/// `~/.config/fcitx5/profile` while preserving any additional user groups (`[Groups/1..]` and
-/// non-0 `[GroupOrder]` entries) and always ensuring a `keyboard-*` fallback exists.
-pub fn render_fcitx5_profile_ims(
-    existing: &str,
-    ims: &[String],
-    default_layout: &str,
-) -> Result<String, SystemOpsError> {
-    let layout = if default_layout.trim().is_empty() {
-        "us"
-    } else {
-        default_layout.trim()
-    };
-    validate_fcitx5_token(layout, "keyboard layout")?;
-
-    let mut clean_ims: Vec<String> = Vec::new();
-    for raw in ims {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        validate_fcitx5_token(trimmed, "input method id")?;
-        if !clean_ims.iter().any(|existing_im| existing_im == trimmed) {
-            clean_ims.push(trimmed.to_string());
-        }
+    let mut clean = cfg.sanitized()?;
+    if super::batch::validation::get(existing_cloud, "", "Backend")
+        == Some(cfg.cloud_backend.as_str())
+    {
+        // Sanitizing another field must not canonicalize a vendor's bytes.
+        clean.cloud_backend.clone_from(&cfg.cloud_backend);
     }
-    if !clean_ims.iter().any(|im| im.starts_with("keyboard-")) {
-        clean_ims.insert(0, format!("keyboard-{layout}"));
-    }
-
-    let default_im = clean_ims
-        .iter()
-        .find(|im| !im.starts_with("keyboard-"))
-        .or_else(|| clean_ims.first())
-        .cloned()
-        .unwrap_or_else(|| format!("keyboard-{layout}"));
-
-    // Preserve any existing group name on `[Groups/0]` (e.g. "Default" or "默认").
-    let mut group_name = "Default".to_string();
-    let mut other_sections: Vec<String> = Vec::new();
-    let mut extra_group_orders: Vec<String> = Vec::new();
-    let mut section = String::new();
-    let mut in_group0 = false;
-    let mut in_group_order = false;
-
-    for line in existing.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            section = trimmed[1..trimmed.len() - 1].to_string();
-            in_group0 = section == "Groups/0" || section.starts_with("Groups/0/");
-            in_group_order = section == "GroupOrder";
-            if !in_group0 && !in_group_order {
-                other_sections.push(line.replace(['\r', '\0'], ""));
-            }
-            continue;
-        }
-        if section == "Groups/0" {
-            if let Some((k, v)) = trimmed.split_once('=')
-                && k.trim() == "Name"
-            {
-                let clean = strip_bidi_and_control(v, 160);
-                if !clean.is_empty() {
-                    group_name = clean;
-                }
-            }
-            continue;
-        }
-        if in_group0 {
-            continue;
-        }
-        if in_group_order {
-            if let Some((k, _)) = trimmed.split_once('=')
-                && k.trim() != "0"
-                && !trimmed.is_empty()
-            {
-                extra_group_orders.push(line.replace(['\r', '\0'], ""));
-            }
-            continue;
-        }
-        if !section.is_empty() {
-            other_sections.push(line.replace(['\r', '\0'], ""));
-        }
-    }
-
-    let mut out = String::new();
-    out.push_str("[Groups/0]\n");
-    out.push_str(&format!("Name={group_name}\n"));
-    out.push_str(&format!("Default Layout={layout}\n"));
-    out.push_str(&format!("DefaultIM={default_im}\n"));
-
-    for (idx, im) in clean_ims.iter().enumerate() {
-        out.push_str(&format!("\n[Groups/0/Items/{idx}]\n"));
-        out.push_str(&format!("Name={im}\n"));
-    }
-
-    if !other_sections.is_empty() {
-        out.push('\n');
-        for line in &other_sections {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-
-    out.push_str("\n[GroupOrder]\n");
-    out.push_str(&format!("0={group_name}\n"));
-    for extra in extra_group_orders {
-        out.push_str(&extra);
-        out.push('\n');
-    }
-    Ok(out)
+    Ok(super::batch::pinyin::compatibility(
+        existing_pinyin,
+        existing_cloud,
+        &clean,
+    )?)
 }

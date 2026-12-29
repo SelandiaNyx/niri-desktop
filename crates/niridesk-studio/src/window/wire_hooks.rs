@@ -9,6 +9,8 @@ use libadwaita::prelude::*;
 use niridesk_design::ColorMode;
 use niridesk_ipc::{DaemonRequest, DaemonResponse, IpcClient, StudioTab, UiLocale};
 
+mod language;
+
 use super::nav_history::{CloseJumpFn, format_ipc_status_line, format_niri_version_badge};
 use super::rebuild_ui::build_domain_page;
 use super::window_build::sanitize_niri_version_input;
@@ -67,28 +69,7 @@ pub(super) fn wire_studio_hooks(ctx: WireHooksCtx<'_>) -> WiredHooks {
     rebuild_all_fn();
     gtk4::prelude::GtkWindowExt::set_focus(window, gtk4::Widget::NONE);
 
-    // Direct synchronous `set_locale_fn` (for external callers, self-test, and screenshot runner)
-    let set_locale_fn: Rc<dyn Fn(UiLocale)> = {
-        let rt_loc = runtime.clone();
-        let rb_loc = Rc::clone(rebuild_all_fn);
-        Rc::new(move |new_locale: UiLocale| {
-            let changed = {
-                let mut cfg = rt_loc.theme_state.borrow_mut();
-                if cfg.locale == new_locale {
-                    false
-                } else {
-                    cfg.locale = new_locale;
-                    cfg.recompute();
-                    true
-                }
-            };
-            if changed {
-                let snap = rt_loc.theme_state.borrow().clone();
-                rt_loc.persist_and_broadcast_locale(&snap);
-            }
-            rb_loc();
-        })
-    };
+    let set_locale_fn = language::wire(window, runtime, coord, rebuild_all_fn);
 
     // Coalesce deferred locale switches and cancel any queued idle on window destroy so rapid
     // clicks do not stack duplicate rebuilds and destroyed windows are never rebuilt.
@@ -348,6 +329,7 @@ pub(super) fn wire_studio_hooks(ctx: WireHooksCtx<'_>) -> WiredHooks {
             }
             coord_d.clear_for_rebuild();
             *coord_d.locale_switch_hook.borrow_mut() = None;
+            *coord_d.language_undo_hook.borrow_mut() = None;
             *coord_d.navigate_card_hook.borrow_mut() = None;
             *close_d.borrow_mut() = None;
         });

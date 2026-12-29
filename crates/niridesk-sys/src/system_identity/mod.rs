@@ -15,6 +15,8 @@
 //!   legacy block stripping transaction.
 
 mod identity_probe;
+pub(crate) mod timedated;
+pub use timedated::request_ntp_status;
 mod keybinds_codec;
 mod keybinds_save;
 

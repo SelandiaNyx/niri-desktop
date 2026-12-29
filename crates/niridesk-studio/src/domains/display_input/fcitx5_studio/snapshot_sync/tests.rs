@@ -360,18 +360,30 @@ fn resolve_theme_dropdown_options_trims_consistently_without_duplicates() {
     );
 
     // Empty or whitespace-only active themes leave the discovered list untouched.
-    assert_eq!(resolve_theme_dropdown_options(base.clone(), ""), (base.clone(), 0));
-    assert_eq!(resolve_theme_dropdown_options(base.clone(), " \t\n "), (base.clone(), 0));
+    assert_eq!(
+        resolve_theme_dropdown_options(base.clone(), ""),
+        (base.clone(), 0)
+    );
+    assert_eq!(
+        resolve_theme_dropdown_options(base.clone(), " \t\n "),
+        (base.clone(), 0)
+    );
 
     // Exact match selects existing entry in place.
-    assert_eq!(resolve_theme_dropdown_options(base.clone(), "default"), (base, 0));
+    assert_eq!(
+        resolve_theme_dropdown_options(base.clone(), "default"),
+        (base, 0)
+    );
 
     // Empty discovered list behavior.
     assert_eq!(
         resolve_theme_dropdown_options(Vec::new(), "  custom  "),
         (vec!["custom".to_string()], 0)
     );
-    assert_eq!(resolve_theme_dropdown_options(Vec::new(), "   "), (Vec::new(), 0));
+    assert_eq!(
+        resolve_theme_dropdown_options(Vec::new(), "   "),
+        (Vec::new(), 0)
+    );
 }
 
 #[test]
@@ -382,7 +394,12 @@ fn weak_refresh_hook_releases_without_retaining_strong_cycles() {
     let weak_hook: WeakRefreshHook = Rc::downgrade(&hook_slot);
 
     // Empty slot upgrades to Rc with None.
-    assert!(weak_hook.upgrade().and_then(|s| s.borrow().clone()).is_none());
+    assert!(
+        weak_hook
+            .upgrade()
+            .and_then(|s| s.borrow().clone())
+            .is_none()
+    );
 
     // Install a closure that only retains WeakRefreshHook (mirrors snapshot_sync wiring).
     {
@@ -428,11 +445,23 @@ fn snapshot_apply_helpers_handle_hotkeys_cloud_backends_and_im_edge_cases() {
     assert!(!clean_hk.contains('\u{202E}'));
     assert!(!clean_hk.contains('\n'));
 
-    // CloudBackendChoice: case-insensitive trimming and safe Baidu fallback.
-    assert_eq!(CloudBackendChoice::from_raw("  google  "), CloudBackendChoice::Google);
-    assert_eq!(CloudBackendChoice::from_raw("GoogleCN"), CloudBackendChoice::Google);
-    assert_eq!(CloudBackendChoice::from_raw(" baidu "), CloudBackendChoice::Baidu);
-    assert_eq!(CloudBackendChoice::from_raw("unknown-provider"), CloudBackendChoice::Baidu);
+    // CloudBackendChoice: case-insensitive trimming without guessing the provider.
+    assert_eq!(
+        CloudBackendChoice::from_raw("  google  "),
+        CloudBackendChoice::Google
+    );
+    assert_eq!(
+        CloudBackendChoice::from_raw("GoogleCN"),
+        CloudBackendChoice::GoogleCn
+    );
+    assert_eq!(
+        CloudBackendChoice::from_raw(" baidu "),
+        CloudBackendChoice::Baidu
+    );
+    assert_eq!(
+        CloudBackendChoice::from_raw("unknown-provider"),
+        CloudBackendChoice::Custom
+    );
 
     // promote_im_to_default edge cases.
     let mut missing = vec!["keyboard-us".to_string(), "pinyin".to_string()];
@@ -483,7 +512,10 @@ fn snapshot_apply_helpers_handle_hotkeys_cloud_backends_and_im_edge_cases() {
         },
     ];
     assert_eq!(friendly_im_name("rime", &available, UiLocale::ZhCn), "Rime");
-    assert_eq!(friendly_im_name("unknown", &available, UiLocale::EnUs), "unknown");
+    assert_eq!(
+        friendly_im_name("unknown", &available, UiLocale::EnUs),
+        "unknown"
+    );
     assert_eq!(
         available_im_dropdown_label(&available[1], UiLocale::EnUs),
         "pinyin"

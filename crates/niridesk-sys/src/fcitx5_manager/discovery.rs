@@ -1,8 +1,7 @@
 //! Fcitx5 Official Arch `[extra]` Bundles, Package Probe & IM/Theme Discovery
 //! (`fcitx5_manager::discovery`).
 //!
-//! - **What this file owns**: Bundle presets, Polkit-authenticated `pacman -Syu --needed`
-//!   installation delegation, pacman local DB inspection, `/usr/share/fcitx5/inputmethod/*.conf`
+//! - **What this file owns**: Bundle presets, missing-package previews for Studio, pacman local DB inspection, `/usr/share/fcitx5/inputmethod/*.conf`
 //!   discovery (always guaranteeing `keyboard-us`), and theme directory enumeration.
 //! - **Explicitly does NOT touch**: Never executes `pacman -Sy` or `pacman -Rns`, never follows
 //!   symlinks during config reads, and degrades cleanly when Fcitx5 directories are absent.
@@ -13,18 +12,15 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::app_store_and_netsec::{
-    PackageOpOutcome, install_official_packages_via_polkit, probe_installed_package_names_in,
-};
+use crate::app_store_and_netsec::{InstallPlan, PackageError, probe_installed_package_names_in};
 use crate::fs_safe::resolve_xdg_dir_private_fallback;
-use crate::system_ops::SystemOpsError;
 
 use super::ini_primitives::{
     strip_bidi_and_control, validate_fcitx5_theme_name, validate_fcitx5_token,
 };
 use super::{
-    FCITX5_SYSTEM_IM_DIR, FCITX5_SYSTEM_THEMES_DIR, FCITX5_TRACKED_PACKAGES,
-    MAX_CONFIG_FILE_BYTES, PACMAN_LOCAL_DB_ROOT,
+    FCITX5_SYSTEM_IM_DIR, FCITX5_SYSTEM_THEMES_DIR, FCITX5_TRACKED_PACKAGES, MAX_CONFIG_FILE_BYTES,
+    PACMAN_LOCAL_DB_ROOT,
 };
 
 /// Verified official Arch Linux `[extra]` package bundles for common Fcitx5 setups.
@@ -102,16 +98,12 @@ impl Fcitx5BundlePreset {
     }
 }
 
-/// Install an official Fcitx5 package bundle via Polkit (`pacman -Syu --needed --noconfirm --`).
-pub async fn install_fcitx5_bundle_via_polkit(
-    preset: Fcitx5BundlePreset,
-) -> Result<PackageOpOutcome, SystemOpsError> {
-    let packages: Vec<String> = preset
-        .packages()
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    install_official_packages_via_polkit(&packages).await
+impl Fcitx5BundlePreset {
+    /// A preset never implies consent to an upgrade or to dependencies
+    /// that were not visible in the reviewed repository transaction.
+    pub async fn preview_install(self) -> Result<InstallPlan, PackageError> {
+        InstallPlan::preview_bundle(self.packages()).await
+    }
 }
 
 /// Installation presence of core Fcitx5 packages and language engines.
@@ -276,9 +268,7 @@ pub fn scan_available_fcitx5_ims_in(im_dir: &Path) -> Vec<Fcitx5AvailableIm> {
     list.sort_by(|a, b| {
         let a_kbd = a.id.starts_with("keyboard-");
         let b_kbd = b.id.starts_with("keyboard-");
-        b_kbd
-            .cmp(&a_kbd)
-            .then_with(|| a.id.cmp(&b.id))
+        b_kbd.cmp(&a_kbd).then_with(|| a.id.cmp(&b.id))
     });
     list
 }
@@ -289,7 +279,10 @@ pub fn scan_available_fcitx5_ims() -> Vec<Fcitx5AvailableIm> {
 }
 
 /// Discover available Fcitx5 classicui theme names across user and system theme directories.
-pub fn scan_available_fcitx5_themes_in(user_data_root: &Path, sys_themes_dir: &Path) -> Vec<String> {
+pub fn scan_available_fcitx5_themes_in(
+    user_data_root: &Path,
+    sys_themes_dir: &Path,
+) -> Vec<String> {
     let mut names = HashSet::new();
     for dir in [
         user_data_root.join("fcitx5/themes"),

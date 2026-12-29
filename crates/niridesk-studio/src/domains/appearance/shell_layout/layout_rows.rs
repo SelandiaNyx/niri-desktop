@@ -104,7 +104,10 @@ pub(super) fn build_rail_geometry_list(
     edge_lr.trailing.append(&edge_seg.container);
     layout_list.append(&edge_lr.root);
 
-    let lang_lr = build_list_row(None, tr(loc, "界面语言", "Language"), None, false);
+    let lang_lr = build_list_row(None, tr(loc, "界面语言", "Interface language"), Some(tr(loc,
+        "只更改桌面界面，保留系统语言。",
+        "Changes the desktop interface and keeps the system language.")), false);
+    if let Some(subtitle) = &lang_lr.subtitle { subtitle.set_wrap(true); }
     let lang_opts = [
         (
             UiLocale::ZhCn,
@@ -119,7 +122,14 @@ pub(super) fn build_rail_geometry_list(
             coord_c.request_locale_switch(target_loc);
         })
     };
+    let picker = lang_seg.downgrade();
+    *coord.language_selection_hook.borrow_mut() = Some(std::rc::Rc::new(move |locale| {
+        picker.set_active(locale);
+    }));
     lang_lr.trailing.append(&lang_seg.container);
+    if !runtime.read_only_mode {
+        attach_language_undo(runtime, coord, &lang_lr.trailing, loc);
+    }
     layout_list.append(&lang_lr.root);
 
     let corner_lr = build_list_row(None, tr(loc, "几何圆角风格", "Corner Profile"), None, false);
@@ -247,4 +257,56 @@ pub(super) fn build_effects_list(
         niri_anim_switch,
         frosted_switch,
     }
+}
+
+/// Recheck on each visit. An edit made by the CLI or the clock card can
+/// consume the same receipt. The worker verifies it again at commit time.
+fn attach_language_undo(
+    runtime: &StudioRuntime,
+    coord: &DomainCoordinator,
+    row: &gtk4::Box,
+    loc: UiLocale,
+) {
+    use std::{cell::RefCell, rc::Rc};
+    use niridesk_sys::LanguageDocument;
+    let undo = gtk4::Button::from_icon_name("edit-undo-symbolic");
+    let label = tr(loc, "撤销上次界面语言变更", "Undo the last interface language change");
+    undo.set_tooltip_text(Some(label));
+    undo.update_property(&[gtk4::accessible::Property::Label(label)]);
+    undo.set_sensitive(false);
+    set_pointer(&undo);
+    row.append(&undo);
+    let receipt = Rc::new(RefCell::new(None));
+    let ticket = Rc::new(std::cell::Cell::new(0u64));
+    let rt = runtime.clone();
+    let slot = receipt.clone();
+    undo.connect_map(move |button| {
+        let generation = ticket.get().saturating_add(1);
+        ticket.set(generation);
+        let guard = ticket.clone();
+        let slot = slot.clone();
+        slot.borrow_mut().take();
+        button.set_sensitive(false);
+        let weak = button.downgrade();
+        rt.spawn_on_main(async move {
+            tokio::task::spawn_blocking(LanguageDocument::open).await.ok()?.ok()
+        }, move |document| {
+            if guard.get() != generation { return; }
+            let Some(button) = weak.upgrade().filter(|w| w.is_mapped()) else { return };
+            let Some(doc) = document.filter(|doc| {
+                UiLocale::from_code(&doc.values().ui_language) == loc
+                    && doc.undo_preview().is_some_and(|old| UiLocale::from_code(&old.ui_language) != loc)
+            }) else { return };
+            *slot.borrow_mut() = Some(doc);
+            button.set_sensitive(true);
+        });
+    });
+    let hook = coord.language_undo_hook.clone();
+    undo.connect_clicked(move |button| {
+        let callback = hook.borrow().clone();
+        if let Some(callback) = callback && let Some(doc) = receipt.borrow_mut().take() {
+            button.set_sensitive(false);
+            callback(doc);
+        }
+    });
 }

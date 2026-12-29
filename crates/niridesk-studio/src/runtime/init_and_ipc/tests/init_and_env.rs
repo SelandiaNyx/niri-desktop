@@ -53,12 +53,12 @@ fn evaluate_eco_targets_write_err_overrides_existing_files_and_formats_edge_mess
     let targets =
         ThemeTargetPaths::under_roots(sandbox.path().join("cfg"), sandbox.path().join("data"));
     let specs = target_specs(&targets);
-    for (_, path) in specs {
+    for (_, path) in &specs {
         write_file_with_parents(path, "/* present */\n");
     }
 
     let report = evaluate_eco_targets(&targets, Some("permission denied"));
-    for (name, path) in specs {
+    for &(name, ref path) in &specs {
         let expected = format!("{}: permission denied", path.display());
         assert!(matches!(
             find_state(&report, name),
@@ -67,7 +67,7 @@ fn evaluate_eco_targets_write_err_overrides_existing_files_and_formats_edge_mess
     }
 
     let empty_err_report = evaluate_eco_targets(&targets, Some(""));
-    for (name, path) in specs {
+    for &(name, ref path) in &specs {
         let expected = format!("{}: ", path.display());
         assert!(matches!(
             find_state(&empty_err_report, name),
@@ -77,7 +77,7 @@ fn evaluate_eco_targets_write_err_overrides_existing_files_and_formats_edge_mess
 
     let unicode_err = "写入失败\nreason: 只读文件系统";
     let unicode_report = evaluate_eco_targets(&targets, Some(unicode_err));
-    for (name, path) in specs {
+    for &(name, ref path) in &specs {
         let expected = format!("{}: {unicode_err}", path.display());
         assert!(matches!(
             find_state(&unicode_report, name),
@@ -177,7 +177,7 @@ fn evaluate_eco_targets_optional_apps_respect_presence_and_directory_invariants(
 
     // Phase 1: all target files absent -> no target may report Synced.
     let absent = evaluate_eco_targets(&targets, None);
-    for (name, path) in specs {
+    for &(name, ref path) in &specs {
         let p_str = path.display().to_string();
         match find_state(&absent, name) {
             EcoSyncState::Synced(msg) => panic!("{name} unexpectedly Synced when absent: {msg}"),
@@ -192,11 +192,11 @@ fn evaluate_eco_targets_optional_apps_respect_presence_and_directory_invariants(
     }
 
     // Phase 2: all target files present -> no target may report Failed.
-    for (_, path) in specs {
+    for (_, path) in &specs {
         write_file_with_parents(path, "ok\n");
     }
     let present = evaluate_eco_targets(&targets, None);
-    for (name, path) in specs {
+    for &(name, ref path) in &specs {
         let p_str = path.display().to_string();
         match find_state(&present, name) {
             EcoSyncState::Failed(msg) => panic!("{name} unexpectedly Failed when present: {msg}"),
@@ -209,12 +209,12 @@ fn evaluate_eco_targets_optional_apps_respect_presence_and_directory_invariants(
     }
 
     // Phase 3: all target paths replaced with directories -> none may report Synced.
-    for (_, path) in specs {
+    for (_, path) in &specs {
         assert!(fs::remove_file(path).is_ok());
         assert!(fs::create_dir_all(path).is_ok());
     }
     let dirs = evaluate_eco_targets(&targets, None);
-    for (name, path) in specs {
+    for &(name, ref path) in &specs {
         let p_str = path.display().to_string();
         match find_state(&dirs, name) {
             EcoSyncState::Synced(msg) => panic!("{name} unexpectedly Synced for directory: {msg}"),

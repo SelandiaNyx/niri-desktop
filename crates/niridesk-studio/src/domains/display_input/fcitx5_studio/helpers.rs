@@ -55,16 +55,20 @@ impl TriggerHotkeyChoice {
 pub(super) enum CloudBackendChoice {
     Baidu,
     Google,
+    GoogleCn,
+    Custom,
 }
 
 impl CloudBackendChoice {
     pub(super) fn from_raw(raw: &str) -> Self {
-        if raw.trim().eq_ignore_ascii_case("google")
-            || raw.trim().eq_ignore_ascii_case("googlecn")
-        {
+        if raw.trim().eq_ignore_ascii_case("google") {
             Self::Google
-        } else {
+        } else if raw.trim().eq_ignore_ascii_case("googlecn") {
+            Self::GoogleCn
+        } else if raw.trim().eq_ignore_ascii_case("baidu") {
             Self::Baidu
+        } else {
+            Self::Custom
         }
     }
 
@@ -72,12 +76,14 @@ impl CloudBackendChoice {
         match self {
             Self::Baidu => "Baidu",
             Self::Google => "Google",
+            Self::GoogleCn => "GoogleCN",
+            Self::Custom => "",
         }
     }
 }
 
-#[derive(Debug, Clone)]
 pub(super) struct ProbedFcitx5Bundle {
+    pub(super) access: super::review::Readout,
     pub(super) state: Fcitx5FullState,
     pub(super) themes: Vec<String>,
 }
@@ -112,11 +118,11 @@ pub(in crate::domains::display_input) fn fcitx5_status_badge_copy(
 
 pub(super) fn bundle_cta_label(installed: bool, is_rime: bool, loc: UiLocale) -> &'static str {
     if !installed {
-        tr(loc, "安装并一键配好", "Install & Configure")
+        tr(loc, "安装组件", "Install components")
     } else if is_rime {
-        tr(loc, "一键配好中州韵", "Quick-Configure Rime")
+        tr(loc, "核对中州韵方案", "Review Rime setup")
     } else {
-        tr(loc, "一键配好拼音", "Quick-Configure Pinyin")
+        tr(loc, "核对拼音方案", "Review Pinyin setup")
     }
 }
 

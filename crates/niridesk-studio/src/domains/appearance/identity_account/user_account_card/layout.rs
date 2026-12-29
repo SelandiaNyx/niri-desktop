@@ -4,7 +4,7 @@
 //!   `/etc/shells` dropdown & apply button, `greetd` wallpaper sync controls, and status label).
 //! - **Does NOT own**: Async probing or `UserAccountInfo` projection (`apply.rs`), Polkit `chsh`
 //!   wiring (`wiring.rs`), or greeter wallpaper resolution (`greeter_wallpaper.rs`).
-//! - **Fault-isolation & safety boundaries**: Applies `runtime.read_only_mode` initial button
+//! - **Fault-isolation & safety boundaries**: Applies read-only initial button
 //!   sensitivity and tooltips, attaches `.nd-user-content` to all user-derived value widgets, and
 //!   keeps all static labels pure single-language via `niridesk_design::tr`.
 
@@ -13,7 +13,6 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
 use crate::domains::{build_list, build_section_card, configure_ellipsize, set_pointer};
-use crate::runtime::StudioRuntime;
 
 /// Handles to every interactive or dynamically updated widget in the user account card.
 pub(super) struct UserAccountWidgets {
@@ -25,6 +24,9 @@ pub(super) struct UserAccountWidgets {
     pub(super) groups_flow: gtk4::FlowBox,
     pub(super) shell_dropdown: gtk4::DropDown,
     pub(super) apply_shell_btn: gtk4::Button,
+    pub(super) undo_shell_btn: gtk4::Button,
+    pub(super) reload_shell_btn: gtk4::Button,
+    pub(super) shell_status: gtk4::Label,
     pub(super) greetd_badge: gtk4::Label,
     pub(super) greeter_bg_badge: gtk4::Label,
     pub(super) sync_wp_btn: gtk4::Button,
@@ -48,7 +50,7 @@ fn make_identity_cell(cap_txt: &str) -> (gtk4::Box, gtk4::Label) {
 }
 
 /// Build the full widget hierarchy for Card `"appearance-user-account"`.
-pub(super) fn build_card_layout(runtime: &StudioRuntime, loc: UiLocale) -> UserAccountWidgets {
+pub(super) fn build_card_layout(read_only: bool, loc: UiLocale) -> UserAccountWidgets {
     let (card, actions, body) = build_section_card(
         tr(
             loc,
@@ -80,7 +82,8 @@ pub(super) fn build_card_layout(runtime: &StudioRuntime, loc: UiLocale) -> UserA
 
     let (user_cell, user_val_lbl) = make_identity_cell(tr(loc, "当前账户", "Username"));
     let (uid_cell, uid_val_lbl) = make_identity_cell(tr(loc, "用户 UID", "User UID"));
-    let (shell_cell, shell_val_lbl) = make_identity_cell(tr(loc, "当前登录终端", "Current Login Shell"));
+    let (shell_cell, shell_val_lbl) =
+        make_identity_cell(tr(loc, "当前登录终端", "Current Login Shell"));
     id_grid.attach(&user_cell, 0, 0, 1, 1);
     id_grid.attach(&uid_cell, 1, 0, 1, 1);
     id_grid.attach(&shell_cell, 2, 0, 1, 1);
@@ -108,15 +111,16 @@ pub(super) fn build_card_layout(runtime: &StudioRuntime, loc: UiLocale) -> UserA
 
     // 2. Login Shell & greetd Greeter Wallpaper Sync in one hairline `.nd-list`
     let account_list = build_list();
-    let (shell_dropdown, apply_shell_btn) = build_shell_row(&account_list, runtime, loc, ro_tip);
+    let (shell_dropdown, apply_shell_btn, undo_shell_btn, reload_shell_btn, shell_status) =
+        build_shell_row(&account_list, read_only, loc, ro_tip);
     let (greetd_badge, greeter_bg_badge, sync_wp_btn, pick_wp_btn) =
-        build_greeter_row(&account_list, runtime, loc, ro_tip);
+        build_greeter_row(&account_list, read_only, loc, ro_tip);
     body.append(&account_list);
 
     let status_lbl = gtk4::Label::new(Some(tr(
         loc,
-        "修改登录终端或同步登录界面壁纸将弹出 Polkit 管理员鉴权窗口。",
-        "Changing your login shell or syncing greeter wallpaper requests Polkit authentication.",
+        "同步登录壁纸需要管理员授权。",
+        "Syncing the login wallpaper requires administrator authorization.",
     )));
     status_lbl.add_css_class("nd-caption");
     status_lbl.set_halign(gtk4::Align::Start);
@@ -133,6 +137,9 @@ pub(super) fn build_card_layout(runtime: &StudioRuntime, loc: UiLocale) -> UserA
         groups_flow,
         shell_dropdown,
         apply_shell_btn,
+        undo_shell_btn,
+        reload_shell_btn,
+        shell_status,
         greetd_badge,
         greeter_bg_badge,
         sync_wp_btn,
@@ -143,10 +150,16 @@ pub(super) fn build_card_layout(runtime: &StudioRuntime, loc: UiLocale) -> UserA
 
 fn build_shell_row(
     account_list: &gtk4::Box,
-    runtime: &StudioRuntime,
+    read_only: bool,
     loc: UiLocale,
     ro_tip: &str,
-) -> (gtk4::DropDown, gtk4::Button) {
+) -> (
+    gtk4::DropDown,
+    gtk4::Button,
+    gtk4::Button,
+    gtk4::Button,
+    gtk4::Label,
+) {
     let shell_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     shell_pane.add_css_class("nd-row");
 
@@ -155,8 +168,8 @@ fn build_shell_row(
     shell_title.set_halign(gtk4::Align::Start);
     let shell_sub = gtk4::Label::new(Some(tr(
         loc,
-        "从 /etc/shells 已注册的合法终端中选择 Fish、Bash 或 Zsh，修改后将在下次登录会话生效。",
-        "Choose Fish, Bash, Zsh, or any shell listed in /etc/shells; takes effect on your next login session.",
+        "仅修改当前账户。选择系统已注册并通过检查的程序，下次登录生效。",
+        "Choose a verified system shell for your account. The change takes effect on your next login.",
     )));
     shell_sub.add_css_class("nd-caption");
     shell_sub.set_halign(gtk4::Align::Start);
@@ -168,7 +181,7 @@ fn build_shell_row(
     let shell_ctrl_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     shell_ctrl_row.set_hexpand(true);
 
-    let shell_dropdown = gtk4::DropDown::from_strings(&["/bin/bash"]);
+    let shell_dropdown = gtk4::DropDown::from_strings(&["…"]);
     shell_dropdown.add_css_class("nd-user-content");
     shell_dropdown.set_hexpand(true);
     shell_dropdown.set_sensitive(false);
@@ -179,12 +192,11 @@ fn build_shell_row(
         "Select target login shell executable",
     )));
 
-    let apply_shell_btn =
-        gtk4::Button::with_label(tr(loc, "应用登录终端", "Apply Login Shell"));
+    let apply_shell_btn = gtk4::Button::with_label(tr(loc, "应用", "Apply"));
     apply_shell_btn.add_css_class("nd-action-primary");
     apply_shell_btn.set_sensitive(false);
     set_pointer(&apply_shell_btn);
-    if runtime.read_only_mode {
+    if read_only {
         apply_shell_btn.set_tooltip_text(Some(ro_tip));
     } else {
         apply_shell_btn.set_tooltip_text(Some(tr(
@@ -194,16 +206,53 @@ fn build_shell_row(
         )));
     }
 
+    let undo_shell_btn = gtk4::Button::with_label(tr(loc, "撤销", "Undo"));
+    undo_shell_btn.add_css_class("nd-pill-btn");
+    undo_shell_btn.set_tooltip_text(Some(tr(
+        loc,
+        "撤销本次会话中最近一次登录终端修改",
+        "Undo the last login shell change in this session",
+    )));
+    undo_shell_btn.set_visible(false);
+    undo_shell_btn.set_sensitive(false);
+    set_pointer(&undo_shell_btn);
+    let reload_shell_btn = gtk4::Button::from_icon_name("view-refresh-symbolic");
+    let refresh = tr(
+        loc,
+        "重新读取账户和可用登录终端",
+        "Reload account and login shells",
+    );
+    reload_shell_btn.set_tooltip_text(Some(refresh));
+    reload_shell_btn.update_property(&[gtk4::accessible::Property::Label(refresh)]);
+    reload_shell_btn.add_css_class("nd-pill-btn");
+    set_pointer(&reload_shell_btn);
     shell_ctrl_row.append(&shell_dropdown);
+    shell_ctrl_row.append(&reload_shell_btn);
+    shell_ctrl_row.append(&undo_shell_btn);
     shell_ctrl_row.append(&apply_shell_btn);
     shell_pane.append(&shell_ctrl_row);
+    let shell_status = gtk4::Label::builder()
+        .label(tr(loc, "正在核对当前账户…", "Checking your account…"))
+        .xalign(0.)
+        .wrap(true)
+        .wrap_mode(gtk4::pango::WrapMode::WordChar)
+        .build();
+    shell_status.add_css_class("nd-caption");
+    shell_status.add_css_class("nd-user-content");
+    shell_pane.append(&shell_status);
     account_list.append(&shell_pane);
-    (shell_dropdown, apply_shell_btn)
+    (
+        shell_dropdown,
+        apply_shell_btn,
+        undo_shell_btn,
+        reload_shell_btn,
+        shell_status,
+    )
 }
 
 fn build_greeter_row(
     account_list: &gtk4::Box,
-    runtime: &StudioRuntime,
+    read_only: bool,
     loc: UiLocale,
     ro_tip: &str,
 ) -> (gtk4::Label, gtk4::Label, gtk4::Button, gtk4::Button) {
@@ -256,9 +305,10 @@ fn build_greeter_row(
     pick_wp_btn.add_css_class("nd-pill-btn");
     set_pointer(&pick_wp_btn);
 
-    if runtime.read_only_mode {
-        sync_wp_btn.set_sensitive(false);
-        pick_wp_btn.set_sensitive(false);
+    // The independent greeter projection enables only confirmed controls.
+    sync_wp_btn.set_sensitive(false);
+    pick_wp_btn.set_sensitive(false);
+    if read_only {
         sync_wp_btn.set_tooltip_text(Some(ro_tip));
         pick_wp_btn.set_tooltip_text(Some(ro_tip));
     } else {

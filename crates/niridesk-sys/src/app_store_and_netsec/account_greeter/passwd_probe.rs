@@ -1,7 +1,7 @@
 //! Read-Only User Account, `/etc/shells`, `/etc/passwd`, and `libc` Group Probe (`niridesk-sys`).
 //!
 //! - **What this file owns**:
-//!   - `UserAccountInfo`, `GREETD_CONFIG_PATH`, and `ETC_SHELLS_PATH`.
+//!   - `UserAccountInfo` and `GREETD_CONFIG_PATH`.
 //!   - Pure text parsers `parse_etc_shells` and `parse_etc_passwd_for_uid`.
 //!   - Thread-safe `libc::getpwuid_r` fallback and zero-spawn `probe_user_groups_libc`
 //!     (`getpwuid_r` + `getgrouplist` + `getgrgid_r`).
@@ -12,9 +12,9 @@
 //! - **Safety & fault-isolation boundaries**:
 //!   - Never invokes `pkexec` or spawns `id`; every `unsafe` `libc` call uses caller-owned buffers
 //!     and validates return codes / non-null output pointers before reading strings.
-//!   - Falls back cleanly to `$USER`/`$SHELL` defaults if `/etc/passwd` and `getpwuid_r` fail.
+//!   - Never consults USER or SHELL. NSS is display-only. An unresolved
+//!     identity cannot supply choices or a mutation request.
 
-use std::env;
 use std::ffi::CStr;
 use std::fs;
 use std::path::Path;
@@ -25,9 +25,8 @@ use serde::{Deserialize, Serialize};
 use crate::app_store_and_netsec::{command_in_path, is_bidi_or_format_char};
 
 use super::greeter_wallpaper::{GREETER_BG_TARGET_PATH, LEGACY_GREETER_BG_TARGET_PATH};
+use super::login_review::{LoginShellError, LoginShellOverview};
 
-const ETC_PASSWD_PATH: &str = "/etc/passwd";
-pub(super) const ETC_SHELLS_PATH: &str = "/etc/shells";
 const MAX_SHELL_PATH_BYTES: usize = 256;
 
 /// Default `greetd` configuration file checked to detect whether `greetd` is configured.
@@ -112,134 +111,146 @@ pub(super) fn is_admin_wheel_member(groups: &[String]) -> bool {
 fn lookup_pwuid_libc(target_uid: u32) -> Option<(String, String, String)> {
     let account = crate::fs_safe::lookup_user_passwd(target_uid).ok()?;
     let name = account.gecos.split(',').next().unwrap_or("").trim();
-    let real_name = if name.is_empty() { account.username.clone() } else { name.to_owned() };
-    Some((account.username, real_name, account.login_shell.to_string_lossy().into_owned()))
+    let real_name = if name.is_empty() {
+        account.username.clone()
+    } else {
+        name.to_owned()
+    };
+    Some((
+        account.username,
+        real_name,
+        account.login_shell.to_string_lossy().into_owned(),
+    ))
 }
 
-/// Resolve all supplementary group names for `uid` using pure-Rust `libc::getpwuid_r`,
-/// `libc::getgrouplist`, and `libc::getgrgid_r` (zero `id` subprocesses).
+/// The compatibility group probe uses libc on a worker. The account
+/// review itself uses only the verified local snapshot.
 pub fn probe_user_groups_libc(uid: u32) -> Vec<String> {
-    let Ok(account) = crate::fs_safe::lookup_user_passwd(uid) else { return Vec::new() };
-    let Ok(username) = std::ffi::CString::new(account.username) else { return Vec::new() };
+    let mut buffer = [0_i8; 4096];
+    user_groups_from(
+        uid,
+        |uid| {
+            crate::fs_safe::lookup_user_passwd(uid)
+                .ok()
+                .map(|user| (user.username, user.primary_gid))
+        },
+        |name, primary, groups| {
+            let mut count = groups.len() as libc::c_int;
+            // SAFETY: name is NUL-terminated, the exclusive gid slice
+            // contains exactly count slots, and count is at most 1024.
+            let result = unsafe {
+                libc::getgrouplist(name.as_ptr(), primary, groups.as_mut_ptr(), &mut count)
+            };
+            let count = usize::try_from(count).unwrap_or(0);
+            if result < 0 { Err(count) } else { Ok(count) }
+        },
+        |gid| lookup_group(gid, &mut buffer),
+    )
+}
 
-    let mut ngroups: libc::c_int = 32;
-    let mut gids = vec![0 as libc::gid_t; ngroups as usize];
-    // SAFETY: `username` is a live, NUL-terminated CString, and `gids` has
-    // length `ngroups`.
-    let first = unsafe { libc::getgrouplist(username.as_ptr(), account.primary_gid, gids.as_mut_ptr(), &mut ngroups) };
-    if first < 0 {
-        let needed = (ngroups as usize).clamp(1, 1024);
-        gids.resize(needed, 0);
-        ngroups = needed as libc::c_int;
-        // SAFETY: Same preconditions as above with resized `gids`.
-        let second =
-            unsafe { libc::getgrouplist(username.as_ptr(), account.primary_gid, gids.as_mut_ptr(), &mut ngroups) };
-        if second < 0 {
-            return Vec::new();
-        }
+fn lookup_group(gid: libc::gid_t, buffer: &mut [libc::c_char]) -> Option<String> {
+    let mut grp = std::mem::MaybeUninit::<libc::group>::zeroed();
+    let mut result: *mut libc::group = ptr::null_mut();
+    // SAFETY: grp, result and the caller-owned buffer remain valid and
+    // exclusively borrowed until the returned name is copied.
+    let code = unsafe {
+        libc::getgrgid_r(
+            gid,
+            grp.as_mut_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if code != 0 || result.is_null() {
+        return None;
     }
-    gids.truncate(ngroups.max(0) as usize);
+    // SAFETY: A successful non-null result initializes grp, whose name
+    // points into buffer until the next lookup.
+    let record = unsafe { grp.assume_init() };
+    if record.gr_name.is_null() {
+        return None;
+    }
+    // SAFETY: The libc contract provides a terminated string in buffer.
+    Some(
+        unsafe { CStr::from_ptr(record.gr_name) }
+            .to_str()
+            .ok()?
+            .to_owned(),
+    )
+}
 
-    let mut names = Vec::with_capacity(gids.len());
-    let mut gr_buf = vec![0_i8; 4096];
-    for gid in gids {
-        let mut grp = std::mem::MaybeUninit::<libc::group>::zeroed();
-        let mut gr_result: *mut libc::group = ptr::null_mut();
-        // SAFETY: `gr_buf` and `grp` are valid writable buffers matching `gr_buf.len()`.
-        let grc = unsafe {
-            libc::getgrgid_r(
-                gid,
-                grp.as_mut_ptr(),
-                gr_buf.as_mut_ptr(),
-                gr_buf.len(),
-                &mut gr_result,
-            )
-        };
-        if grc == 0 && !gr_result.is_null() {
-            // SAFETY: `getgrgid_r` succeeded with non-null `gr_result`, initializing `grp`.
-            let grp = unsafe { grp.assume_init() };
-            if !grp.gr_name.is_null() {
-                // SAFETY: Non-null `gr_name` points into NUL-terminated `gr_buf`.
-                let name = unsafe { CStr::from_ptr(grp.gr_name) }
-                    .to_string_lossy()
-                    .into_owned();
-                if !name.is_empty() && !names.iter().any(|existing| existing == &name) {
-                    names.push(name);
-                }
-            }
+/// Isolate the NSS boundary so missing users, growth between lookups and
+/// duplicate names can be tested without consulting a real account.
+pub(super) fn user_groups_from(
+    uid: u32,
+    lookup: impl FnOnce(u32) -> Option<(String, libc::gid_t)>,
+    mut enumerate: impl FnMut(&CStr, libc::gid_t, &mut [libc::gid_t]) -> Result<usize, usize>,
+    mut resolve: impl FnMut(libc::gid_t) -> Option<String>,
+) -> Vec<String> {
+    let Some((username, primary)) = lookup(uid) else {
+        return Vec::new();
+    };
+    let Ok(username) = std::ffi::CString::new(username) else {
+        return Vec::new();
+    };
+    let mut groups = vec![0; 32];
+    let count = match enumerate(&username, primary, &mut groups) {
+        Ok(value) => value,
+        Err(needed) if (33..=1024).contains(&needed) => {
+            groups.resize(needed, 0);
+            let Ok(count) = enumerate(&username, primary, &mut groups) else {
+                return Vec::new();
+            };
+            count
+        }
+        Err(_) => return Vec::new(),
+    };
+    let Some(ids) = groups.get(..count) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for &gid in ids {
+        if let Some(name) = resolve(gid)
+            && !name.is_empty()
+            && !names.contains(&name)
+        {
+            names.push(name);
         }
     }
     names
 }
 
-/// Read-only probe of current user account metadata, login shell, `/etc/shells`, groups (`libc`),
-/// `greetd` presence, and greeter wallpaper sync status.
-pub async fn probe_user_account_info() -> UserAccountInfo {
-    let fs_fut = tokio::task::spawn_blocking(|| {
-        // SAFETY: `getuid()` is thread-safe and infallible.
-        let uid = unsafe { libc::getuid() };
-        let passwd_info = crate::fs_safe::read_string_bounded_strict(
-            Path::new(ETC_PASSWD_PATH),
-            512 * 1024,
-            false,
-        )
-        .ok()
-            .and_then(|raw| parse_etc_passwd_for_uid(&raw, uid))
-            .or_else(|| lookup_pwuid_libc(uid))
-            .unwrap_or_else(|| {
-                let fallback_user = env::var("USER").unwrap_or_else(|_| "user".to_string());
-                let fallback_shell = env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
-                (fallback_user.clone(), fallback_user, fallback_shell)
-            });
-
-        let groups = probe_user_groups_libc(uid);
-
-        let available_shells: Vec<String> = crate::fs_safe::read_string_bounded_strict(
-            Path::new(ETC_SHELLS_PATH),
-            512 * 1024,
-            false,
-        )
-        .map(|raw| parse_etc_shells(&raw))
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|s| Path::new(s).is_file())
-            .collect();
-
-        let greetd_installed =
-            Path::new(GREETD_CONFIG_PATH).is_file() || command_in_path("greetd");
-        let greeter_bg_synced = [GREETER_BG_TARGET_PATH, LEGACY_GREETER_BG_TARGET_PATH]
-            .iter()
-            .any(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0));
-
+/// Make the displayed identity and the selectable paths come from one
+/// snapshot. A missing local record or failed lookup leaves no authority,
+/// even when the desktop environment advertises a plausible username.
+fn project(
+    uid: u32,
+    local: Option<&LoginShellOverview>,
+    display_only: impl FnOnce(u32) -> Option<(String, String, String)>,
+    greetd_installed: bool,
+    greeter_bg_synced: bool,
+) -> UserAccountInfo {
+    let (username, real_name, login_shell, groups, available_shells) = if let Some(snapshot) = local
+    {
+        let user = snapshot.account();
+        let name = user.gecos.split(',').next().unwrap_or_default().trim();
         (
-            uid,
-            passwd_info,
-            groups,
-            available_shells,
-            greetd_installed,
-            greeter_bg_synced,
+            user.username.clone(),
+            if name.is_empty() {
+                user.username.clone()
+            } else {
+                name.to_owned()
+            },
+            user.shell.clone(),
+            user.groups.clone(),
+            snapshot.shells().map(str::to_owned).collect(),
         )
-    });
-
-    let (
-        uid,
-        (username, real_name, login_shell),
-        groups,
-        available_shells,
-        greetd_installed,
-        greeter_bg_synced,
-    ) = fs_fut.await.unwrap_or_else(|_| {
-        (
-            1000,
-            ("user".to_string(), "user".to_string(), "/bin/bash".to_string()),
-            Vec::new(),
-            Vec::new(),
-            false,
-            false,
-        )
-    });
+    } else {
+        let (username, real_name, login_shell) = display_only(uid).unwrap_or_default();
+        (username, real_name, login_shell, Vec::new(), Vec::new())
+    };
     let is_admin_wheel = is_admin_wheel_member(&groups);
-
     UserAccountInfo {
         username,
         uid,
@@ -250,5 +261,67 @@ pub async fn probe_user_account_info() -> UserAccountInfo {
         is_admin_wheel,
         greetd_installed,
         greeter_bg_synced,
+    }
+}
+
+/// The account card receives display data even if local editing is
+/// unsupported. Optional NSS data never enables the login shell controls.
+pub async fn probe_login_shell() -> (UserAccountInfo, Result<LoginShellOverview, LoginShellError>) {
+    let uid = crate::fs_safe::real_uid();
+    let work = tokio::task::spawn_blocking(move || {
+        let local = LoginShellOverview::open();
+        let greetd_installed = Path::new(GREETD_CONFIG_PATH).is_file() || command_in_path("greetd");
+        let greeter_bg_synced = [GREETER_BG_TARGET_PATH, LEGACY_GREETER_BG_TARGET_PATH]
+            .iter()
+            .any(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0));
+        let info = project(
+            uid,
+            local.as_ref().ok(),
+            lookup_pwuid_libc,
+            greetd_installed,
+            greeter_bg_synced,
+        );
+        (info, local)
+    });
+    // A remote NSS provider may be offline. The detached worker has no
+    // write path and no access to widgets or a newer UI generation.
+    match tokio::time::timeout(std::time::Duration::from_secs(5), work).await {
+        Ok(Ok(result)) => result,
+        _ => (
+            project(uid, None, |_| None, false, false),
+            Err(LoginShellError::Unreadable),
+        ),
+    }
+}
+
+/// Read-only legacy projection used by greeter wallpaper synchronization.
+pub async fn probe_user_account_info() -> UserAccountInfo {
+    probe_login_shell().await.0
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+
+    #[test]
+    fn absent_or_nss_only_identity_never_synthesizes_shell_authority() {
+        let absent = project(3201, None, |_| None, false, true);
+        assert_eq!(absent.uid, 3201);
+        assert!(absent.username.is_empty() && absent.login_shell.is_empty());
+        assert!(absent.available_shells.is_empty() && !absent.is_admin_wheel);
+        let remote = project(
+            3202,
+            None,
+            |uid| {
+                assert_eq!(uid, 3202);
+                Some(("guest".into(), "Guest".into(), "/bin/sh".into()))
+            },
+            true,
+            false,
+        );
+        assert_eq!(remote.username, "guest");
+        assert_eq!(remote.login_shell, "/bin/sh");
+        assert!(remote.available_shells.is_empty() && remote.groups.is_empty());
+        assert!(remote.greetd_installed && !remote.greeter_bg_synced);
     }
 }

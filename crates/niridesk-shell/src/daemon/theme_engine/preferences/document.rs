@@ -17,6 +17,11 @@ pub(super) const LIMIT: usize = 256 * 1024;
 const HISTORY: &str = "preference-history";
 
 pub(super) fn persist(root: &Path, edits: Edits) -> io::Result<()> {
+    if edits.target == super::patch::File::Language {
+        let (before, after) = edits.language_edit()?;
+        niridesk_sys::LanguageDocument::open_in(root)?.set_locale(before, after)?;
+        return Ok(());
+    }
     let uid = effective_uid();
     let dir = Directory::open(root, uid)?;
     let file = edits.target.name();

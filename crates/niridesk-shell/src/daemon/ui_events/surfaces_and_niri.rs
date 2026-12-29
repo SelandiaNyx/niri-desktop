@@ -242,6 +242,10 @@ pub(super) fn handle_surface_and_niri_event(
                 });
             schedule_deferred_theme_housekeeping(rc_coord);
         }
+        UiEvent::SetLocale(locale) if !rc_coord.borrow().model.ephemeral => {
+            use crate::daemon::theme_engine::preferences::{LanguageTask, Reply};
+            rc_coord.borrow_mut().queue_language(LanguageTask::Locale(locale), Reply::default());
+        }
         UiEvent::SetLocale(locale) => {
             let _ = rc_coord
                 .borrow_mut()

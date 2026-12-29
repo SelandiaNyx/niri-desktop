@@ -1,4 +1,5 @@
-//! Local-only account discovery and a single supplemental-group change.
+//! Local-only account discovery, one supplemental-group change or the
+//! caller's own login shell. The two typed requests cannot be interchanged.
 //!
 //! This contract is shared by the read-only Studio backend and a separate
 //! one-shot account helper. No NSS enumeration, group creation, password
@@ -7,6 +8,7 @@
 
 mod catalog;
 mod files;
+mod login_shell;
 mod request;
 
 #[cfg(test)]
@@ -16,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use files::{GPASSWD, trusted_gpasswd};
+pub use login_shell::{CHSH, LoginShellCatalog, LoginShellRequest, trusted_chsh};
 pub use request::{AUTH_TIMEOUT, MembershipRequest, authorization_tick};
 
 pub const MANAGED_DESKTOP_GROUPS: &[&str] = &[

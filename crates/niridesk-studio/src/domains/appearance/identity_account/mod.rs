@@ -54,9 +54,8 @@ pub(super) fn localized_timezone_label(tz_id: &str, loc: UiLocale) -> String {
     tz_id.to_string()
 }
 
-pub(super) fn format_live_clock_preview(tz_id: &str, loc: UiLocale) -> String {
-    let tz = gtk4::glib::TimeZone::new(Some(tz_id));
-    if let Ok(dt) = gtk4::glib::DateTime::now(&tz) {
+pub(super) fn format_live_clock_preview(zone: Option<&gtk4::glib::TimeZone>, loc: UiLocale) -> String {
+    if let Some(tz) = zone && let Ok(dt) = gtk4::glib::DateTime::now(tz) {
         let (_, m, d) = dt.ymd();
         let hh = dt.hour();
         let mm = dt.minute();

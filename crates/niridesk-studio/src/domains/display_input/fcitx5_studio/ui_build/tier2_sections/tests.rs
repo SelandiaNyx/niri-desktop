@@ -91,7 +91,7 @@ fn clamp_page_size_value_guards_non_finite_and_bounds() {
     assert_eq!(clamp_page_size_value(f64::NAN), PAGE_SIZE_DEFAULT);
     assert_eq!(clamp_page_size_value(f64::INFINITY), PAGE_SIZE_DEFAULT);
     assert_eq!(clamp_page_size_value(f64::NEG_INFINITY), PAGE_SIZE_DEFAULT);
-    assert_eq!(clamp_page_size_value(1.5), PAGE_SIZE_MIN);
+    assert_eq!(clamp_page_size_value(0.5), PAGE_SIZE_MIN);
     assert_eq!(clamp_page_size_value(42.0), PAGE_SIZE_MAX);
     assert_eq!(clamp_page_size_value(6.0), 6.0);
 }
@@ -172,22 +172,17 @@ fn trigger_hotkey_and_cloud_backend_choices_project_and_round_trip() {
         "CustomKey"
     );
 
-    for raw in ["google", "GOOGLE", "  Google  ", "googlecn", "GoogleCN"] {
-        assert_eq!(CloudBackendChoice::from_raw(raw), CloudBackendChoice::Google);
+    use CloudBackendChoice::{Baidu, Custom, Google, GoogleCn};
+    for backend in [Google, GoogleCn, Baidu] {
+        let value=backend.as_fcitx_value();
+        for raw in [value.to_owned(),value.to_lowercase(),value.to_uppercase(),format!("  {value}  ")] {
+            assert_eq!(CloudBackendChoice::from_raw(&raw),backend);
+        }
     }
-    for raw in ["baidu", "BAIDU", "", "   ", "unknown", "\u{202E}google"] {
-        assert_eq!(CloudBackendChoice::from_raw(raw), CloudBackendChoice::Baidu);
+    for raw in ["", "   ", "unknown", "\u{202E}google"] {
+        assert_eq!(CloudBackendChoice::from_raw(raw),Custom);
     }
-    assert_eq!(
-        CloudBackendChoice::from_raw(CloudBackendChoice::Baidu.as_fcitx_value()),
-        CloudBackendChoice::Baidu
-    );
-    assert_eq!(
-        CloudBackendChoice::from_raw(CloudBackendChoice::Google.as_fcitx_value()),
-        CloudBackendChoice::Google
-    );
 }
-
 #[test]
 fn share_input_state_and_tier2_configs_deduplicate_clamp_and_guard_injection() {
     assert_eq!(
@@ -228,7 +223,7 @@ fn share_input_state_and_tier2_configs_deduplicate_clamp_and_guard_injection() {
         clean_empty.as_ref().map(|c| c.trigger_keys.clone()),
         Some(vec!["Control+space".to_string()])
     );
-    assert_eq!(clean_empty.as_ref().map(|c| c.page_size), Some(3));
+    assert_eq!(clean_empty.as_ref().map(|c| c.page_size), Some(1));
 
     let dedup_keys = Fcitx5CoreConfig {
         trigger_keys: vec![
@@ -335,7 +330,7 @@ fn share_input_state_and_tier2_configs_deduplicate_clamp_and_guard_injection() {
         clean_fb
             .as_ref()
             .map(|p| (p.cloud_backend.as_str(), p.page_size)),
-        Some(("Baidu", 10))
+        Some(("", 10))
     );
 }
 

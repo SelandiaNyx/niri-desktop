@@ -1,5 +1,7 @@
 //! Integration and regression tests for `niridesk-design` cross-ecosystem theme writers.
 
+mod input_isolation;
+
 use std::process::Command;
 
 use super::atomic_io::{MANAGED_BEGIN, escape_quoted_string, sanitize_ini_unquoted};
@@ -235,7 +237,7 @@ fn write_cross_app_themes_is_byte_identical_idempotent_in_dark_and_light() {
         .unwrap();
 
         let first_paths = write_cross_app_themes(&theme, &targets, 1.25).expect("first write");
-        assert_eq!(first_paths.len(), 31, "expected 31 managed files");
+        assert_eq!(first_paths.len(), 30, "expected 30 managed files");
         let first_bytes: Vec<(PathBuf, Vec<u8>)> = first_paths
             .iter()
             .map(|p| (p.clone(), fs::read(p).expect("read first run")))
@@ -430,7 +432,7 @@ fn multi_archetype_25_file_roundtrip_scales_validates_and_preserves_custom_block
                 Some(font_scale),
             );
             let first = write_cross_app_themes(&theme, &targets, 1.25).expect("first write");
-            assert_eq!(first.len(), 31);
+            assert_eq!(first.len(), 30);
             let first_bytes: Vec<Vec<u8>> = first
                 .iter()
                 .map(|p| fs::read(p).expect("read first"))
@@ -517,7 +519,7 @@ fn custom_icon_theme_and_corner_profile_survive_cross_app_writes() {
 }
 
 #[test]
-fn optical_frost_ring_and_dynamic_pair_write_all_31_files_without_static_fallback() {
+fn optical_frost_ring_and_dynamic_pair_write_all_30_files_without_static_fallback() {
     let req = crate::color_field::DynamicThemeRequest {
         seed: Rgb::hex("#ff2a85"),
         variant: crate::color_field::DynamicVariant::AnimePop,
@@ -547,7 +549,7 @@ fn optical_frost_ring_and_dynamic_pair_write_all_31_files_without_static_fallbac
     let targets = ThemeTargetPaths::under_roots(sandbox.join("cfg"), sandbox.join("data"));
     let written = write_cross_app_themes_pair(&dark_theme, &light_theme, true, &targets, 1.25)
         .expect("dynamic pair write succeeds");
-    assert_eq!(written.len(), 31);
+    assert_eq!(written.len(), 30);
 
     let dark_gtk4 = fs::read_to_string(&targets.gtk4_dark_theme_css).unwrap();
     let light_gtk4 = fs::read_to_string(&targets.gtk4_light_theme_css).unwrap();

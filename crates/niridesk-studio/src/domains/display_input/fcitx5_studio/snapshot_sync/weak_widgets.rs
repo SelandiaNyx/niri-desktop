@@ -20,7 +20,8 @@ use crate::domains::WeakSegmentedControl;
 
 /// Non-owning handle to `Fcitx5Ui::refresh_hook` so snapshot/row closures never form a
 /// strong `refresh_hook -> trigger_probe -> apply_snapshot -> refresh_hook` cycle.
-pub(super) type WeakRefreshHook = Weak<RefCell<Option<Rc<dyn Fn()>>>>;
+pub(in crate::domains::display_input::fcitx5_studio) type WeakRefreshHook =
+    Weak<RefCell<Option<Rc<dyn Fn()>>>>;
 
 /// RAII guard setting a `Rc<Cell<bool>>` re-entrancy flag (`updating_ui`) to `true` on entry
 /// and restoring its previous value on scope exit (safe for nested guards and panics).
@@ -230,34 +231,42 @@ pub(super) fn set_tier2_enabled(
     installed: bool,
     has_add_candidates: bool,
     follow_theme: bool,
+    access: &super::super::review::Readout,
 ) {
+    use niridesk_sys::fcitx5_manager::Fcitx5File as File;
     let allow_edit = installed && !ro;
     ui.tier2_missing_hint.set_visible(!installed);
 
-    ui.hotkey_seg.set_sensitive(allow_edit);
-    ui.share_seg.set_sensitive(allow_edit);
-    ui.preedit_sw.set_sensitive(allow_edit);
-    ui.focus_info_sw.set_sensitive(allow_edit);
-    ui.active_default_sw.set_sensitive(allow_edit);
-    ui.save_core_btn.set_sensitive(allow_edit);
+    let core = allow_edit && access.allowed(File::Core);
+    ui.hotkey_seg.set_sensitive(core);
+    ui.share_seg.set_sensitive(core);
+    ui.preedit_sw.set_sensitive(core);
+    ui.focus_info_sw.set_sensitive(core);
+    ui.active_default_sw.set_sensitive(core);
+    ui.save_core_btn.set_sensitive(core);
 
-    ui.orient_seg.set_sensitive(allow_edit);
-    ui.page_size_spin.set_sensitive(allow_edit);
-    ui.follow_theme_sw.set_sensitive(allow_edit);
-    ui.theme_dd.set_sensitive(allow_edit && !follow_theme);
-    ui.per_dpi_sw.set_sensitive(allow_edit);
-    ui.frac_scale_sw.set_sensitive(allow_edit);
-    ui.tray_text_sw.set_sensitive(allow_edit);
-    ui.save_ui_btn.set_sensitive(allow_edit);
+    let panel = allow_edit && access.allowed(File::ClassicUi);
+    ui.orient_seg.set_sensitive(panel);
+    ui.page_size_spin.set_sensitive(panel && core);
+    ui.follow_theme_sw.set_sensitive(panel);
+    ui.theme_dd.set_sensitive(panel && !follow_theme);
+    ui.per_dpi_sw.set_sensitive(panel);
+    ui.frac_scale_sw.set_sensitive(panel);
+    ui.tray_text_sw.set_sensitive(panel);
+    ui.save_ui_btn.set_sensitive(panel);
 
-    ui.cloud_sw.set_sensitive(allow_edit);
-    ui.cloud_backend_seg.set_sensitive(allow_edit);
-    ui.fuzzy_sw.set_sensitive(allow_edit);
-    ui.predict_sw.set_sensitive(allow_edit);
-    ui.emoji_sw.set_sensitive(allow_edit);
-    ui.save_pinyin_btn.set_sensitive(allow_edit);
+    let pinyin = allow_edit && access.allowed(File::Pinyin) && access.allowed(File::CloudPinyin);
+    ui.cloud_sw.set_sensitive(pinyin);
+    ui.cloud_backend_seg
+        .set_sensitive(pinyin && ui.cloud_sw.is_active());
+    ui.fuzzy_sw.set_sensitive(pinyin);
+    ui.predict_sw.set_sensitive(pinyin);
+    ui.emoji_sw.set_sensitive(pinyin);
+    ui.save_pinyin_btn.set_sensitive(pinyin);
 
-    ui.add_im_dd.set_sensitive(allow_edit && has_add_candidates);
-    ui.add_im_btn.set_sensitive(allow_edit && has_add_candidates);
-    ui.electron_sw.set_sensitive(!ro);
+    let add = allow_edit && has_add_candidates && access.allowed(File::Profile);
+    ui.add_im_dd.set_sensitive(add);
+    ui.add_im_btn.set_sensitive(add);
+    ui.electron_sw
+        .set_sensitive(!ro && File::FLAGS.into_iter().all(|s| access.allowed(s)));
 }

@@ -53,6 +53,7 @@ pub(super) type PendingFlashSources = Rc<RefCell<HashMap<String, (u64, glib::Sou
 
 pub type StrHook = Rc<RefCell<Option<Rc<dyn Fn(&str)>>>>;
 pub type SimpleHook = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+pub(crate) type LanguageUndoHook = Rc<RefCell<Option<Rc<dyn Fn(niridesk_sys::LanguageDocument)>>>>;
 pub type LocaleHook = Rc<RefCell<Option<Rc<dyn Fn(UiLocale)>>>>;
 pub type NavigateCardHook = Rc<RefCell<Option<Rc<dyn Fn(StudioTab, &'static str)>>>>;
 /// Shared sub-tab switcher returned by [`build_subtab_bar`] / [`build_subtab_workspace`].
@@ -78,6 +79,8 @@ pub struct DomainCoordinator {
     pub apply_preset_hook: StrHook,
     pub inspect_keybind_hook: StrHook,
     pub locale_switch_hook: LocaleHook,
+    pub(crate) language_selection_hook: LocaleHook,
+    pub(crate) language_undo_hook: LanguageUndoHook,
     pub navigate_card_hook: NavigateCardHook,
     pub open_oobe_hook: SimpleHook,
     pub active_tab: Rc<RefCell<StudioTab>>,
@@ -120,6 +123,8 @@ impl DomainCoordinator {
             apply_preset_hook: Rc::new(RefCell::new(None)),
             inspect_keybind_hook: Rc::new(RefCell::new(None)),
             locale_switch_hook: Rc::new(RefCell::new(None)),
+            language_selection_hook: Rc::new(RefCell::new(None)),
+            language_undo_hook: Rc::new(RefCell::new(None)),
             navigate_card_hook: Rc::new(RefCell::new(None)),
             open_oobe_hook: Rc::new(RefCell::new(None)),
             active_tab: Rc::new(RefCell::new(initial_tab)),

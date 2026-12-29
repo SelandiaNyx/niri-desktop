@@ -41,7 +41,7 @@ fn cross_app_9_ecosystem_writers_atomic_roundtrip_and_non_destructive_preservati
     );
 
     let written = write_cross_app_themes(&theme, &targets, 1.25).expect("atomic write ok");
-    assert_eq!(written.len(), 31);
+    assert_eq!(written.len(), 30);
     for path in &written {
         assert!(path.is_file(), "expected written file {}", path.display());
     }
@@ -56,9 +56,8 @@ fn cross_app_9_ecosystem_writers_atomic_roundtrip_and_non_destructive_preservati
     assert!(gtk4_ini.contains("gtk-icon-theme-name=Papirus-Dark"));
 
     let classicui = std::fs::read_to_string(&targets.fcitx5_classicui_conf).unwrap();
-    assert!(classicui.contains("CustomUserOption=42"));
-    assert!(classicui.contains("Theme=niridesk"));
-    assert!(!classicui.contains("Theme=OldTheme"));
+    assert_eq!(classicui, "CustomUserOption=42\nTheme=OldTheme\n");
+    assert!(!written.contains(&targets.fcitx5_classicui_conf));
 
     let kdl = std::fs::read_to_string(&targets.niri_theme_kdl).unwrap();
     assert!(kdl.contains("focus-ring {"));

@@ -48,11 +48,11 @@ const _: () = {
 const STUDIO_COPY_PAIRS: &[CopyPair] = &[
     ("Fcitx5 输入法控制中心", "Fcitx5 Input Method Studio"),
     (
-        "一键安装并配好中文拼音或中州韵方案，精细调节输入法顺序、切换快捷键、候选框外观与 Wayland 输入协议。",
-        "One-click setup for Chinese Pinyin or Rime bundles, plus active IM order, trigger hotkeys, candidate panel styling, and Wayland IME.",
+        "安装拼音或中州韵，设置当前组、快捷键、候选窗和浏览器输入支持。",
+        "Install Pinyin or Rime and manage the active group, shortcuts, candidate window and browser input.",
     ),
     ("刷新", "Refresh"),
-    ("重载/重启", "Reload / Restart"),
+    ("重载", "Reload"),
     ("系统配置器", "Preferences"),
     ("探测中…", "Probing…"),
     ("检测中…", "Checking…"),
@@ -63,9 +63,9 @@ const STUDIO_COPY_PAIRS: &[CopyPair] = &[
     ("中文拼音标准方案", "Chinese Pinyin Bundle"),
     ("中州韵定制方案", "Rime Engine Bundle"),
     ("推荐", "Recommended"),
-    ("安装并一键配好", "Install & Configure"),
-    ("一键配好拼音", "Quick-Configure Pinyin"),
-    ("一键配好中州韵", "Quick-Configure Rime"),
+    ("安装组件", "Install components"),
+    ("核对拼音方案", "Review Pinyin setup"),
+    ("核对中州韵方案", "Review Rime setup"),
     (
         "完成上方一键安装后可微调以下参数。",
         "Fine-grained settings below unlock after installing Fcitx5 above.",
@@ -360,42 +360,22 @@ fn trigger_hotkey_choice_from_core_handles_presets_whitespace_bidi_and_malformed
 
 #[test]
 fn cloud_backend_choice_from_raw_handles_case_whitespace_bidi_and_fallbacks() {
-    for raw in ["google", "Google", "GOOGLE", "googlecn", "GoogleCN", "GOOGLECN"] {
-        assert_eq!(CloudBackendChoice::from_raw(raw), CloudBackendChoice::Google);
+    use CloudBackendChoice::{Baidu, Custom, Google, GoogleCn};
+    for (raw, expected) in [("google",Google),("googlecn",GoogleCn),("baidu",Baidu)] {
+        assert_eq!(CloudBackendChoice::from_raw(raw), expected);
+        assert_eq!(CloudBackendChoice::from_raw(&raw.to_uppercase()), expected);
+        assert_eq!(CloudBackendChoice::from_raw(expected.as_fcitx_value()), expected);
     }
     for ws in UNICODE_WHITESPACE {
-        let padded = format!("{ws}google{ws}");
-        assert_eq!(
-            CloudBackendChoice::from_raw(&padded),
-            CloudBackendChoice::Google,
-            "ws={ws:?}"
-        );
+        assert_eq!(CloudBackendChoice::from_raw(&format!("{ws}google{ws}")), Google);
     }
-    for fallback in ["", "   ", "baidu", "Baidu", "bing", "google_us", "谷歌", "google\u{202E}"] {
-        assert_eq!(
-            CloudBackendChoice::from_raw(fallback),
-            CloudBackendChoice::Baidu,
-            "fallback={fallback:?}"
-        );
+    for unknown in ["", "   ", "bing", "google_us", "谷歌", "google\u{202E}"] {
+        assert_eq!(CloudBackendChoice::from_raw(unknown), Custom);
     }
     for ch in ALL_17_BIDI_CHARS {
-        let tainted = format!("google{ch}");
-        assert_eq!(
-            CloudBackendChoice::from_raw(&tainted),
-            CloudBackendChoice::Baidu,
-            "bidi={ch:?}"
-        );
+        assert_eq!(CloudBackendChoice::from_raw(&format!("google{ch}")), Custom);
     }
-    assert_eq!(
-        CloudBackendChoice::from_raw(CloudBackendChoice::Google.as_fcitx_value()),
-        CloudBackendChoice::Google
-    );
-    assert_eq!(
-        CloudBackendChoice::from_raw(CloudBackendChoice::Baidu.as_fcitx_value()),
-        CloudBackendChoice::Baidu
-    );
 }
-
 #[test]
 fn friendly_im_name_and_dropdown_label_handle_locales_fallbacks_and_unsanitized_inputs() {
     let available = vec![

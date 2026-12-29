@@ -66,6 +66,10 @@ pub(super) fn value(key: Field, raw: &str, loc: UiLocale) -> String {
     .to_owned()
 }
 
+pub(super) fn unavailable(loc: UiLocale) -> &'static str {
+    tr(loc, "不可用", "Unavailable")
+}
+
 pub(super) fn missing(loc: UiLocale) -> &'static str {
     tr(loc, "未指定", "Not set")
 }

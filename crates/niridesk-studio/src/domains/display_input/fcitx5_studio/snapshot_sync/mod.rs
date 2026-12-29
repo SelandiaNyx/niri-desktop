@@ -30,15 +30,17 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{probe_fcitx5_full_state, scan_available_fcitx5_themes};
+use niridesk_sys::{fcitx5_manager::Fcitx5Snapshot, scan_available_fcitx5_themes};
 
 use super::handles::Fcitx5Ui;
 use super::helpers::ProbedFcitx5Bundle;
 use crate::domains::DomainCoordinator;
 use crate::runtime::StudioRuntime;
 
+use super::review::Readout;
 use apply::{ApplyContext, apply_fcitx5_snapshot};
 use weak_widgets::WeakFcitx5Widgets;
+pub(super) use weak_widgets::WeakRefreshHook;
 
 /// Wire snapshot application and asynchronous Fcitx5 state probing onto `ui`.
 ///
@@ -51,22 +53,18 @@ pub(super) fn wire_snapshot_and_probe(
     loc: UiLocale,
 ) -> Rc<dyn Fn()> {
     let weak_ui = WeakFcitx5Widgets::from_ui(ui);
-    let weak_hook = Rc::downgrade(&ui.refresh_hook);
     let refresh_gen = Rc::new(Cell::new(0_u64));
 
     let apply_ctx = Rc::new(ApplyContext {
-        runtime: runtime.clone(),
-        coord: coord.clone(),
+        changes: ui.changes.clone(),
         weak_ui,
         updating_ui: Rc::clone(&ui.updating_ui),
-        busy: Rc::clone(&ui.busy),
         current_state: Rc::clone(&ui.current_state),
         core_state: Rc::clone(&ui.core_state),
         ui_state: Rc::clone(&ui.ui_state),
         pinyin_state: Rc::clone(&ui.pinyin_state),
         theme_options: Rc::clone(&ui.theme_options),
         add_im_candidates: Rc::clone(&ui.add_im_candidates),
-        refresh_slot: weak_hook,
         ro: ui.ro,
         loc,
     });
@@ -77,8 +75,18 @@ pub(super) fn wire_snapshot_and_probe(
         let ctx_ref = Rc::clone(&apply_ctx);
         let r_btn_w = ui.refresh_btn.downgrade();
         let gen_ctr = Rc::clone(&refresh_gen);
+        let busy = Rc::clone(&ui.busy);
+        let card = ui.card.downgrade();
 
         Rc::new(move || {
+            if busy.get() {
+                return;
+            }
+            ctx_ref.changes.invalidate();
+            if let Some(live) = card.upgrade() {
+                live.set_sensitive(false);
+            }
+            let card_done = card.clone();
             let ticket = gen_ctr.get().wrapping_add(1);
             gen_ctr.set(ticket);
             if let Some(r_btn) = r_btn_w.upgrade() {
@@ -92,9 +100,13 @@ pub(super) fn wire_snapshot_and_probe(
             coord_c.spawn_scoped(
                 &rt,
                 async move {
-                    tokio::task::spawn_blocking(|| ProbedFcitx5Bundle {
-                        state: probe_fcitx5_full_state(),
-                        themes: scan_available_fcitx5_themes(),
+                    tokio::task::spawn_blocking(|| {
+                        let (state, snapshot) = Fcitx5Snapshot::probe();
+                        ProbedFcitx5Bundle {
+                            access: Readout::inspect(snapshot),
+                            state,
+                            themes: scan_available_fcitx5_themes(),
+                        }
                     })
                     .await
                     .ok()
@@ -103,11 +115,18 @@ pub(super) fn wire_snapshot_and_probe(
                     if gen_done.get() != ticket {
                         return;
                     }
+                    if let Some(live) = card_done.upgrade() {
+                        live.set_sensitive(true);
+                    }
                     if let Some(r_done) = r_done_w.upgrade() {
                         r_done.set_sensitive(true);
                     }
                     if let Some(bundle) = maybe_bundle {
                         apply_fcitx5_snapshot(&ctx_done, bundle);
+                    } else {
+                        ctx_done.changes.update(Readout::inspect(Err(
+                            niridesk_sys::fcitx5_manager::Fcitx5Problem::Unreadable,
+                        )));
                     }
                 },
             );
@@ -118,7 +137,9 @@ pub(super) fn wire_snapshot_and_probe(
     {
         let slot_clear = Rc::clone(&ui.refresh_hook);
         let gen_destroy = Rc::clone(&refresh_gen);
+        let changes = ui.changes.clone();
         ui.card.connect_destroy(move |_| {
+            changes.invalidate();
             gen_destroy.set(gen_destroy.get().wrapping_add(1));
             if let Ok(mut slot) = slot_clear.try_borrow_mut() {
                 slot.take();

@@ -7,10 +7,8 @@
 //! - **Does NOT own**: Cross-app filesystem staging (`writers::tests`) or symlink rejection
 //!   (`writers::atomic_io::tests`).
 
-use std::collections::BTreeMap;
-
 use super::btop_cava::{render_btop_theme, render_cava_theme, sync_btop_conf};
-use super::fcitx5::{render_fcitx5_theme, sync_fcitx5_classicui_conf};
+use super::fcitx5::render_fcitx5_theme;
 use super::mpv::{mpv_argb_quoted, render_mpv_conf, render_mpv_osc_conf};
 use crate::contrast::Rgb;
 use crate::presets::{all_presets, default_preset};
@@ -160,7 +158,7 @@ fn upper_hex_rgb(c: Rgb) -> String {
 }
 
 #[test]
-fn sync_fcitx5_classicui_conf_writes_managed_keys_and_preserves_other_sections() {
+fn fcitx5_resource_bundle_never_includes_user_settings() {
     let theme = default_preset().resolve(ColorMode::Light, EyeCareMode::Comfort, false);
     let bundle = render_fcitx5_theme(&theme, 1.25).expect("valid scale");
     assert_eq!(
@@ -168,23 +166,9 @@ fn sync_fcitx5_classicui_conf_writes_managed_keys_and_preserves_other_sections()
         Some("niridesk")
     );
 
-    let fresh = sync_fcitx5_classicui_conf(None, &bundle.classicui_keys);
-    assert!(fresh.contains("Theme=niridesk"));
-    assert!(fresh.contains("PerScreenDPI=True"));
-
-    let existing = "\
-# User classicui header
-Vertical Candidate List=False
-Theme=default
-[CustomSection]
-UserFlag=42
-";
-    let updated = sync_fcitx5_classicui_conf(Some(existing), &bundle.classicui_keys);
-    assert!(updated.contains("# User classicui header"));
-    assert!(updated.contains("Vertical Candidate List=False"));
-    assert!(updated.contains("Theme=niridesk"));
-    assert!(!updated.contains("Theme=default"));
-    assert!(updated.contains("[CustomSection]\nUserFlag=42"));
+    assert!(bundle.files.contains_key("theme.conf"));
+    assert!(!bundle.files.contains_key("classicui.conf"));
+    assert!(bundle.files.keys().all(|s| !s.contains('/')));
 }
 
 #[test]
@@ -233,17 +217,6 @@ fn mpv_argb_and_fcitx5_font_size_guard_non_finite_inputs() {
     theme.base_size_px = 999.0;
     let b_big = render_fcitx5_theme(&theme, 1.0).expect("huge base_size_px clamped");
     assert!(b_big.classicui_keys["Font"].ends_with(" 48\""));
-}
-
-#[test]
-fn sync_fcitx5_classicui_conf_sanitizes_injected_newlines_in_keys_and_values() {
-    let mut keys = BTreeMap::new();
-    keys.insert("Theme".to_string(), "niridesk\n[Injected]\nEvil=1".to_string());
-    let rendered = sync_fcitx5_classicui_conf(None, &keys);
-    assert!(
-        !rendered.lines().any(|line| line.trim() == "[Injected]"),
-        "unexpected injected section in:\n{rendered}"
-    );
 }
 
 #[test]
@@ -469,71 +442,8 @@ fn render_fcitx5_theme_font_pt_clamping_and_metadata_sanitization() {
     assert!(font.contains(r#"Noto \"CJK\"\\SC\n\t"#));
     assert!(!has_raw_control_or_bidi(font));
 
-    // When merged into classicui.conf, structural INI delimiters `,` and `=` inside quotes are stripped.
-    let synced = sync_fcitx5_classicui_conf(None, &bundle.classicui_keys);
-    let font_line = synced
-        .lines()
-        .find(|l| l.starts_with("Font="))
-        .expect("Font line");
-    assert!(!font_line.contains(','));
-    assert_eq!(font_line.matches('=').count(), 1);
+    assert!(bundle.files.values().all(|s|!s.lines().any(|line|line.trim()=="[Injected]")));
 }
-
-#[test]
-fn sync_fcitx5_classicui_conf_sections_duplicates_filtering_and_idempotency() {
-    let mut keys = BTreeMap::new();
-    keys.insert("Theme".to_string(), "niridesk".to_string());
-    keys.insert("Font".to_string(), "\"Sans 11\"".to_string());
-    // Keys that sanitize to empty must be skipped completely.
-    keys.insert(String::new(), "ignored".to_string());
-    keys.insert("\r\n=,\x07\u{202E}".to_string(), "ignored".to_string());
-    // Key with injected newline/equals/Bidi must stay on one root line.
-    keys.insert("Bad\n[Evil]=Key\u{202E}".to_string(), "v1=v2,v3".to_string());
-
-    let existing = "\
-# header
-Theme=old1
-Theme=old2
-Custom=a=b
-# Theme=commented
-[SectionOne]
-Theme=section_override
-Flag=1
-[SectionTwo]
-Flag=2";
-    let once = sync_fcitx5_classicui_conf(Some(existing), &keys);
-    assert!(once.ends_with('\n'));
-    assert!(!has_raw_control_or_bidi(&once));
-    assert!(!once.lines().any(|l| l.trim() == "[Evil]"));
-    assert!(once.contains("Custom=a=b\n"));
-    assert!(once.contains("# Theme=commented\n"));
-
-    let root_part = once.split("[SectionOne]").next().expect("root section");
-    assert_eq!(root_part.matches("Theme=niridesk\n").count(), 1);
-    assert_eq!(root_part.matches("Font=\"Sans 11\"\n").count(), 1);
-    assert!(root_part.contains("Bad[Evil]Key=v1v2v3\n"));
-    assert!(!root_part.contains("old1") && !root_part.contains("old2"));
-    assert!(!root_part.contains("ignored"));
-
-    // Managed key inside [SectionOne] must never be overwritten, and unseen keys only flush once.
-    let sec_one = once
-        .split("[SectionOne]")
-        .nth(1)
-        .and_then(|s| s.split("[SectionTwo]").next())
-        .expect("section one body");
-    assert!(sec_one.contains("Theme=section_override\n"));
-    assert!(!sec_one.contains("Font="));
-    let sec_two = once.split("[SectionTwo]").nth(1).expect("section two body");
-    assert!(!sec_two.contains("Font="));
-
-    // Empty input and idempotency.
-    let empty_keys: BTreeMap<String, String> = BTreeMap::new();
-    assert_eq!(sync_fcitx5_classicui_conf(None, &empty_keys), "# Managed by niridesk-design\n");
-    assert_eq!(sync_fcitx5_classicui_conf(Some(""), &empty_keys), "");
-    assert_eq!(sync_fcitx5_classicui_conf(Some("\n"), &empty_keys), "\n");
-    assert_eq!(sync_fcitx5_classicui_conf(Some(&once), &keys), once);
-}
-
 #[test]
 fn mpv_argb_quoted_bounds_rounding_and_channel_ordering() {
     let sample = Rgb::new(0x12, 0xAB, 0xEF);

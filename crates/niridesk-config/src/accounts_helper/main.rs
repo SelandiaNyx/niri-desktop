@@ -1,16 +1,18 @@
-//! One-shot Polkit target for a single verified local supplementary
-//! membership. No path argument, arbitrary command, shell, general user
-//! management or persistent privilege. A single fixed utility runs under
-//! a deadline and the helper rechecks both public and private membership.
+//! One-shot Polkit target for one verified membership or the calling
+//! user's registered login shell. No free-form paths, command strings,
+//! user provisioning or persistent privilege. Only a fixed utility runs
+//! under a deadline. The chosen login shell is never executed here.
 //! Self-test exercises only rejection paths and performs no host reads.
 
 mod command;
+mod login_shell;
 mod state;
 #[cfg(test)]
 mod tests;
 
 use niridesk_config::accounts::{
-    GPASSWD, LocalAccounts, MembershipRequest, authorization_tick, trusted_gpasswd,
+    GPASSWD, LocalAccounts, LoginShellRequest, MembershipRequest, authorization_tick,
+    trusted_gpasswd,
 };
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
 use rustix::process::{geteuid, getuid};
@@ -96,7 +98,7 @@ fn postcondition(
         .map_err(|_| Refusal::Unverified)
 }
 
-fn authorized(request: &MembershipRequest, issued: i64) -> Result<(), Refusal> {
+fn begin(issued: i64, self_only: Option<u32>) -> Result<(u32, std::os::fd::OwnedFd), Refusal> {
     if !getuid().is_root() || !geteuid().is_root() {
         return Err(Refusal::Caller);
     }
@@ -104,6 +106,9 @@ fn authorized(request: &MembershipRequest, issued: i64) -> Result<(), Refusal> {
         .ok()
         .and_then(|v| actor(&v))
         .ok_or(Refusal::Caller)?;
+    if self_only.is_some_and(|expected| uid != expected) {
+        return Err(Refusal::Caller);
+    }
     if !command::timely(issued, authorization_tick()) {
         return Err(Refusal::TimedOut);
     }
@@ -124,6 +129,11 @@ fn authorized(request: &MembershipRequest, issued: i64) -> Result<(), Refusal> {
     if !no_pending_edits() {
         return Err(Refusal::Changed);
     }
+    Ok((uid, slot))
+}
+
+fn authorized(request: &MembershipRequest, issued: i64) -> Result<(), Refusal> {
+    let (uid, _slot) = begin(issued, None)?;
     let snapshot = LocalAccounts::read().map_err(|_| Refusal::Changed)?;
     check(&snapshot, request, uid)?;
     state::authorize(&snapshot, request, uid)?;
@@ -146,6 +156,17 @@ fn authorized(request: &MembershipRequest, issued: i64) -> Result<(), Refusal> {
 fn reject_checks() -> bool {
     actor("0").is_none()
         && actor("001").is_none()
+        && LoginShellRequest::parse(&[]).is_none()
+        && LoginShellRequest::parse(&[
+            "login-shell-v1".into(),
+            "root".into(),
+            "0".into(),
+            "0".into(),
+            "/bin/bash".into(),
+            "/usr/bin/false".into(),
+            "0".repeat(64),
+        ])
+        .is_none()
         && MembershipRequest::parse(&[]).is_none()
         && MembershipRequest::parse(&["--help".into()]).is_none()
         && MembershipRequest::parse(&[
@@ -187,10 +208,14 @@ fn main() -> ExitCode {
     else {
         return ExitCode::from(Refusal::Request as u8);
     };
-    let Some(request) = MembershipRequest::parse(wire) else {
-        return ExitCode::from(Refusal::Request as u8);
+    let result = if let Some(request) = MembershipRequest::parse(wire) {
+        authorized(&request, issued)
+    } else if let Some(request) = LoginShellRequest::parse(wire) {
+        login_shell::authorized(&request, issued)
+    } else {
+        Err(Refusal::Request)
     };
-    match authorized(&request, issued) {
+    match result {
         Err(error) => ExitCode::from(error as u8),
         Ok(()) => ExitCode::SUCCESS,
     }

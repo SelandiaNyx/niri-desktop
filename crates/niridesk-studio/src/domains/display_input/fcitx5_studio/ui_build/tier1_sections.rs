@@ -40,7 +40,7 @@ pub(super) fn build_tier1_sections(
     refresh_btn.add_css_class("nd-pill-btn");
     set_pointer(&refresh_btn);
 
-    let reload_btn = gtk4::Button::with_label(tr(loc, "重载/重启", "Reload / Restart"));
+    let reload_btn = gtk4::Button::with_label(tr(loc, "重载", "Reload"));
     reload_btn.add_css_class("nd-pill-btn");
     reload_btn.set_sensitive(false);
     set_pointer(&reload_btn);
@@ -56,8 +56,8 @@ pub(super) fn build_tier1_sections(
     } else {
         reload_btn.set_tooltip_text(Some(tr(
             loc,
-            "热重载运行中的 Fcitx5 守护进程，或在未启动时安全拉起",
-            "Reload running Fcitx5 configuration or start daemon safely",
+            "请求运行中的输入法重读核心设置",
+            "Ask the running input service to reread its core settings",
         )));
         prefs_btn.set_tooltip_text(Some(tr(
             loc,

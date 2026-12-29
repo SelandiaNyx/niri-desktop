@@ -181,7 +181,7 @@ fn core_config_codec_preserves_comments_unknown_sections_and_numeric_trigger_ord
     };
     let clean_many = many.sanitized().unwrap();
     assert_eq!(clean_many.trigger_keys.len(), 8);
-    assert_eq!(clean_many.page_size, 3);
+    assert_eq!(clean_many.page_size, 1);
     assert_eq!(clean_many.share_input_state, Fcitx5ShareInputState::All);
 
     let empty_keys = Fcitx5CoreConfig {
@@ -198,8 +198,8 @@ fn core_config_codec_preserves_comments_unknown_sections_and_numeric_trigger_ord
     assert_eq!(Fcitx5HotkeyPreset::from_fcitx_value("Shift_L"), Fcitx5HotkeyPreset::ShiftL);
     assert_eq!(Fcitx5HotkeyPreset::from_fcitx_value("Alt+Shift_L"), Fcitx5HotkeyPreset::AltShiftL);
     assert_eq!(Fcitx5HotkeyPreset::from_fcitx_value("Meta+Z"), Fcitx5HotkeyPreset::Custom("Meta+Z".into()));
-    assert_eq!(parse_fcitx5_core_config("[Behavior]\nDefaultPageSize=1\n").page_size, 3);
-    assert_eq!(parse_fcitx5_core_config("[Behavior]\nDefaultPageSize=bad\n").page_size, 7);
+    assert_eq!(parse_fcitx5_core_config("[Behavior]\nDefaultPageSize=1\n").page_size, 1);
+    assert_eq!(parse_fcitx5_core_config("[Behavior]\nDefaultPageSize=bad\n").page_size, 5);
 }
 
 #[test]
@@ -222,7 +222,7 @@ fn classicui_codec_preserves_comments_sections_font_escaping_and_section_scope()
     assert_eq!(parsed.theme, "niridesk");
     assert_eq!(parsed.font, "OldSpaced 10");
     assert!(parsed.vertical_candidate_list);
-    assert!(parsed.per_screen_dpi);
+    assert!(!parsed.per_screen_dpi);
 
     let complex_font = "Noto Sans \"Mono\" \\ Test 11".to_string();
     let cfg = Fcitx5UiConfig {

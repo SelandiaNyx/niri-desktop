@@ -108,13 +108,13 @@ impl StudioRuntime {
         let optional_tools = Vec::new();
 
         let system_timezone = read_system_timezone();
-        let clock_sync_system_tz = lang_file.clock_sync_system_tz;
-        let clock_timezone = if !lang_file.clock_timezone.trim().is_empty() {
-            lang_file.clock_timezone.trim().to_string()
-        } else if !system_timezone.trim().is_empty() {
-            system_timezone.trim().to_string()
+        let clock_sync_system_tz = lang_file.effective_clock_timezone().is_none();
+        // Do not send unvalidated user strings to GTK, even briefly while
+        // awaiting the fully hydrated picker and clock preview.
+        let clock_timezone = if niridesk_sys::is_valid_iana_timezone(&lang_file.clock_timezone) {
+            lang_file.clock_timezone.trim_matches(' ').to_owned()
         } else {
-            "UTC".to_string()
+            system_timezone.clone()
         };
         let mut available_timezones = Vec::with_capacity(4);
         for tz in [system_timezone.as_str(), clock_timezone.as_str(), "UTC"] {

@@ -28,24 +28,21 @@ use super::sanitize::{
     MAX_HOTKEY_DISPLAY_CHARS, MAX_IM_LABEL_CHARS, MAX_THEME_LABEL_CHARS, format_hero_group_summary,
     format_session_env_summary, sanitize_fcitx5_display_text,
 };
-use super::weak_widgets::{GuardReset, WeakFcitx5Widgets, WeakRefreshHook, set_tier2_enabled};
-use crate::domains::{BadgeKind, DomainCoordinator, clear_box_children, set_badge_state};
-use crate::runtime::StudioRuntime;
+use super::weak_widgets::{GuardReset, WeakFcitx5Widgets, set_tier2_enabled};
+use crate::domains::{BadgeKind, clear_box_children, set_badge_state};
+use niridesk_sys::fcitx5_manager::{Fcitx5Activity as Activity, Fcitx5File as File};
 
 /// Non-widget state and weak handles required to apply a probed Fcitx5 snapshot.
 pub(super) struct ApplyContext {
-    pub(super) runtime: StudioRuntime,
-    pub(super) coord: DomainCoordinator,
+    pub(super) changes: super::super::review::Actions,
     pub(super) weak_ui: WeakFcitx5Widgets,
     pub(super) updating_ui: Rc<Cell<bool>>,
-    pub(super) busy: Rc<Cell<bool>>,
     pub(super) current_state: Rc<RefCell<Option<Fcitx5FullState>>>,
     pub(super) core_state: Rc<RefCell<Fcitx5CoreConfig>>,
     pub(super) ui_state: Rc<RefCell<Fcitx5UiConfig>>,
     pub(super) pinyin_state: Rc<RefCell<Fcitx5PinyinConfig>>,
     pub(super) theme_options: Rc<RefCell<Vec<String>>>,
     pub(super) add_im_candidates: Rc<RefCell<Vec<String>>>,
-    pub(super) refresh_slot: WeakRefreshHook,
     pub(super) ro: bool,
     pub(super) loc: UiLocale,
 }
@@ -75,14 +72,19 @@ pub(super) fn apply_fcitx5_snapshot(ctx: &ApplyContext, bundle: ProbedFcitx5Bund
         return;
     };
     let _guard = GuardReset::enter(&ctx.updating_ui);
-    let ProbedFcitx5Bundle { state, themes } = bundle;
+    let ProbedFcitx5Bundle {
+        state,
+        mut themes,
+        access,
+    } = bundle;
     let loc = ctx.loc;
     let ro = ctx.ro;
 
     let (sk, st) = fcitx5_status_badge_copy(&state.diagnostics, loc);
     set_badge_state(&ui.status_badge, sk, &st);
-    ui.reload_btn
-        .set_sensitive(!ro && state.diagnostics.binary_installed);
+    ui.reload_btn.set_sensitive(
+        !ro && matches!(access.activity, Activity::Running(_)) && access.allowed(File::Core),
+    );
     ui.prefs_btn
         .set_sensitive(!ro && state.diagnostics.configtool_installed);
 
@@ -98,12 +100,19 @@ pub(super) fn apply_fcitx5_snapshot(ctx: &ApplyContext, bundle: ProbedFcitx5Bund
         ("fcitx5", state.installed_packages.fcitx5),
         ("fcitx5-gtk", state.installed_packages.fcitx5_gtk),
         ("fcitx5-qt", state.installed_packages.fcitx5_qt),
-        ("fcitx5-configtool", state.installed_packages.fcitx5_configtool),
+        (
+            "fcitx5-configtool",
+            state.installed_packages.fcitx5_configtool,
+        ),
     ] {
         let chip = gtk4::Label::new(Some(pkg));
         set_badge_state(
             &chip,
-            if ok { BadgeKind::Ok } else { BadgeKind::Neutral },
+            if ok {
+                BadgeKind::Ok
+            } else {
+                BadgeKind::Neutral
+            },
             pkg,
         );
         chip.add_css_class("nd-user-content");
@@ -128,7 +137,8 @@ pub(super) fn apply_fcitx5_snapshot(ctx: &ApplyContext, bundle: ProbedFcitx5Bund
     );
     ui.pinyin_tile_btn
         .set_label(bundle_cta_label(py_installed, false, loc));
-    ui.pinyin_tile_btn.set_sensitive(!ro);
+    ui.pinyin_tile_btn
+        .set_sensitive(!ro && (!py_installed || access.allowed(File::Profile)));
 
     let rime_installed = state
         .installed_packages
@@ -148,14 +158,12 @@ pub(super) fn apply_fcitx5_snapshot(ctx: &ApplyContext, bundle: ProbedFcitx5Bund
     );
     ui.rime_tile_btn
         .set_label(bundle_cta_label(rime_installed, true, loc));
-    ui.rime_tile_btn.set_sensitive(!ro);
+    ui.rime_tile_btn
+        .set_sensitive(!ro && (!rime_installed || access.allowed(File::Profile)));
 
     let im_ctx = ImRowsContext {
-        runtime: &ctx.runtime,
-        coord: &ctx.coord,
-        busy: &ctx.busy,
-        refresh_slot: &ctx.refresh_slot,
-        ro,
+        changes: &ctx.changes,
+        ro: ro || !access.allowed(File::Profile),
         loc,
     };
     rebuild_active_im_rows(&ui.ims_rows_box, &state, &im_ctx);
@@ -175,9 +183,13 @@ pub(super) fn apply_fcitx5_snapshot(ctx: &ApplyContext, bundle: ProbedFcitx5Bund
         &ui.add_im_dd,
         &add_labels,
         0,
-        tr(loc, "所有已安装输入法均已添加", "All installed engines added"),
+        tr(
+            loc,
+            "所有已安装输入法均已添加",
+            "All installed engines added",
+        ),
     );
-    let has_add = !add_ids.is_empty();
+    let has_add = !add_ids.is_empty() && configured_ims.len() < 128;
     *ctx.add_im_candidates.borrow_mut() = add_ids;
 
     // Core Config widgets
@@ -185,6 +197,7 @@ pub(super) fn apply_fcitx5_snapshot(ctx: &ApplyContext, bundle: ProbedFcitx5Bund
     let (hk_choice, custom_hk) = TriggerHotkeyChoice::from_core(&state.core);
     ui.hotkey_seg.set_active(hk_choice);
     if let Some(custom) = custom_hk {
+        ui.hotkey_seg.clear_active();
         let clean_hk = sanitize_fcitx5_display_text(&custom, MAX_HOTKEY_DISPLAY_CHARS);
         ui.hotkey_custom_badge.set_text(&clean_hk);
         ui.hotkey_custom_badge.set_visible(true);
@@ -203,10 +216,21 @@ pub(super) fn apply_fcitx5_snapshot(ctx: &ApplyContext, bundle: ProbedFcitx5Bund
     *ctx.ui_state.borrow_mut() = state.ui.clone();
     ui.orient_seg.set_active(state.ui.vertical_candidate_list);
     ui.page_size_spin
-        .set_value(f64::from(state.core.page_size.clamp(3, 10)));
+        .set_value(f64::from(state.core.page_size.clamp(1, 10)));
     let follow_niridesk = state.ui.theme.trim() == "niridesk";
     ui.follow_theme_sw.set_active(follow_niridesk);
-    let (theme_list, sel_theme_idx) = resolve_theme_dropdown_options(themes, &state.ui.theme);
+    // The follow switch has sole authority over NiriDesk. Leaving it
+    // unchecked cannot silently select that same theme via the dropdown.
+    themes.retain(|name| name != "niridesk");
+    if !themes.iter().any(|s| s == "default") {
+        themes.insert(0, "default".into());
+    }
+    let selected = if follow_niridesk {
+        "default"
+    } else {
+        &state.ui.theme
+    };
+    let (theme_list, sel_theme_idx) = resolve_theme_dropdown_options(themes, selected);
     let theme_labels: Vec<String> = theme_list
         .iter()
         .map(|t| sanitize_fcitx5_display_text(t, MAX_THEME_LABEL_CHARS))
@@ -229,8 +253,14 @@ pub(super) fn apply_fcitx5_snapshot(ctx: &ApplyContext, bundle: ProbedFcitx5Bund
         .set_visible(!state.pinyin.pinyin_available);
     ui.pinyin_list.set_visible(state.pinyin.pinyin_available);
     ui.cloud_sw.set_active(state.pinyin.cloud_pinyin_enabled);
-    ui.cloud_backend_seg
-        .set_active(CloudBackendChoice::from_raw(&state.pinyin.cloud_backend));
+    let selected = CloudBackendChoice::from_raw(&state.pinyin.cloud_backend);
+    if selected == CloudBackendChoice::Custom
+        || selected.as_fcitx_value() != state.pinyin.cloud_backend
+    {
+        ui.cloud_backend_seg.clear_active();
+    } else {
+        ui.cloud_backend_seg.set_active(selected);
+    }
     ui.fuzzy_sw.set_active(state.pinyin.fuzzy_pinyin);
     ui.predict_sw.set_active(state.pinyin.prediction_enabled);
     ui.emoji_sw.set_active(state.pinyin.emoji_enabled);
@@ -255,10 +285,10 @@ pub(super) fn apply_fcitx5_snapshot(ctx: &ApplyContext, bundle: ProbedFcitx5Bund
         state.diagnostics.env_qt_im_module.as_deref(),
     );
     ui.env_vars_val.set_text(&env_summary);
-    ui.electron_sw
-        .set_active(state.electron_ime_flags_enabled);
+    ui.electron_sw.set_active(state.electron_ime_flags_enabled);
 
     let binary_ok = state.diagnostics.binary_installed;
     *ctx.current_state.borrow_mut() = Some(state);
-    set_tier2_enabled(&ui, ro, binary_ok, has_add, follow_niridesk);
+    set_tier2_enabled(&ui, ro, binary_ok, has_add, follow_niridesk, &access);
+    ctx.changes.update(access);
 }

@@ -9,7 +9,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
     BootstrapProfileTier, DeprecatedPackagesAuditReport, load_bootstrap_profile,
-    probe_aur_environment, probe_fcitx5_full_state, probe_foreign_inventory,
+    probe_aur_environment, probe_fcitx5_diagnostics, probe_foreign_inventory,
     probe_pacman_mirrorlist, probe_terminal_studio_state, state_root_dir,
 };
 
@@ -337,7 +337,7 @@ pub(in crate::domains::home_dashboard) fn build_onboarding_strip_card(
                         (
                             probe_aur_environment(),
                             probe_pacman_mirrorlist(),
-                            probe_fcitx5_full_state(),
+                            probe_fcitx5_diagnostics(),
                             probe_terminal_studio_state(),
                             load_bootstrap_profile(&state_root_dir()).map(|r| r.profile),
                         )

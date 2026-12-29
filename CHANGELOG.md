@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Language, time and sign-in
+
+- Keep interface language and clock preferences independent of theme writes. Read network time on request and review system time zone changes separately from the clock on the bar.
+- Let local users review and undo a change to their own registered login shell. Recheck identity and executable permissions after authorization.
+- Review missing input method packages with dependencies before installation. Preserve local edits, ask before using a cloud input provider and recover interrupted changes without restarting the daemon.
+
 ### Memory and package settings
 
 - Review, apply and undo live memory settings separately from boot files. Keep kernel defaults and local policy intact during installation.

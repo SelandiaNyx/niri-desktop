@@ -146,21 +146,33 @@ B: KEY=fffffffffffffffe
     assert_eq!(mouse.bus, InputBusType::Usb);
     assert_eq!(mouse.dev_node(), "/dev/input/event3");
 
-    let touchpad = parsed.iter().find(|d| d.event_handler == "event14").unwrap();
+    let touchpad = parsed
+        .iter()
+        .find(|d| d.event_handler == "event14")
+        .unwrap();
     assert_eq!(touchpad.category, InputDeviceCategory::Touchpad);
     assert_eq!(touchpad.bus, InputBusType::I2c);
     assert_eq!(touchpad.vid_pid(), "04f3:3128");
 
-    let gamepad = parsed.iter().find(|d| d.event_handler == "event20").unwrap();
+    let gamepad = parsed
+        .iter()
+        .find(|d| d.event_handler == "event20")
+        .unwrap();
     assert_eq!(gamepad.category, InputDeviceCategory::Gamepad);
     assert_eq!(gamepad.bus, InputBusType::Bluetooth);
     assert_eq!(gamepad.vid_pid(), "054c:0ce6");
 
-    let tablet = parsed.iter().find(|d| d.event_handler == "event22").unwrap();
+    let tablet = parsed
+        .iter()
+        .find(|d| d.event_handler == "event22")
+        .unwrap();
     assert_eq!(tablet.category, InputDeviceCategory::Tablet);
     assert_eq!(tablet.vid_pid(), "056a:0374");
 
-    let virt = parsed.iter().find(|d| d.event_handler == "event99").unwrap();
+    let virt = parsed
+        .iter()
+        .find(|d| d.event_handler == "event99")
+        .unwrap();
     assert_eq!(virt.category, InputDeviceCategory::Keyboard);
     assert_eq!(virt.bus, InputBusType::Virtual);
     assert!(virt.is_virtual);
@@ -234,7 +246,11 @@ Name=mozc
     // Non-matching process (`fcitx5-configtool`) + matching user daemon (`fcitx5`)
     fs::create_dir_all(proc_root.join("120")).unwrap();
     fs::write(proc_root.join("120/comm"), "fcitx5-configto\n").unwrap();
-    fs::write(proc_root.join("120/cmdline"), b"/usr/bin/fcitx5-configtool\0").unwrap();
+    fs::write(
+        proc_root.join("120/cmdline"),
+        b"/usr/bin/fcitx5-configtool\0",
+    )
+    .unwrap();
     fs::write(
         proc_root.join("120/status"),
         "Name:\tfcitx5-configto\nUid:\t1000\t1000\t1000\t1000\n",
@@ -332,7 +348,11 @@ fn fcitx5_profile_handles_ordering_fallbacks_malformed_and_utf8_cap() {
          [GroupOrder]\n0=Ten\n"
     );
     let parsed = parse_fcitx5_profile(&raw);
-    let names: Vec<&str> = parsed.groups.iter().map(|g| g.group_name.as_str()).collect();
+    let names: Vec<&str> = parsed
+        .groups
+        .iter()
+        .map(|g| g.group_name.as_str())
+        .collect();
     assert_eq!(names, vec!["Ten", "Two", "alpha"]);
     assert_eq!(parsed.active_group.as_deref(), Some("Ten"));
     assert_eq!(parsed.default_layout.as_deref(), Some("de"));
@@ -340,12 +360,15 @@ fn fcitx5_profile_handles_ordering_fallbacks_malformed_and_utf8_cap() {
     assert_eq!(parsed.groups[0].items.len(), 1);
     assert_eq!(parsed.groups[1].default_im.as_deref(), Some("A=B"));
     let expected_cjk = "中".repeat(53);
-    assert_eq!(parsed.configured_ims, vec!["Rime", "rime", expected_cjk.as_str()]);
+    assert_eq!(
+        parsed.configured_ims,
+        vec!["Rime", "rime", expected_cjk.as_str()]
+    );
     assert!(expected_cjk.len() <= 160);
 }
 
 #[test]
-fn fcitx5_pid_probe_handles_uid_cmdline_fallback_and_lowest_pid() {
+fn fcitx5_pid_probe_filters_uid_ignores_argv_and_rejects_ambiguity() {
     let dir = make_temp_dir("fcitx5-edge");
     assert_eq!(probe_fcitx5_pid_in(&dir.join("missing"), Some(1000)), None);
 
@@ -360,7 +383,7 @@ fn fcitx5_pid_probe_handles_uid_cmdline_fallback_and_lowest_pid() {
     fs::write(proc_root.join("90/cmdline"), b"/usr/bin/fcitx5-wrapper\0").expect("write cmd 90");
     fs::write(proc_root.join("90/status"), "Uid:\t1000\t1000\n").expect("write status 90");
 
-    // Renamed `comm` but matching `cmdline` basename (higher PID).
+    // A forged argv[0] must not be treated as evidence or read.
     fs::create_dir_all(proc_root.join("900")).expect("create pid 900");
     fs::write(proc_root.join("900/comm"), "wrapper\n").expect("write comm 900");
     fs::write(proc_root.join("900/cmdline"), b"/usr/bin/fcitx5\0-d\0").expect("write cmd 900");
@@ -370,9 +393,12 @@ fn fcitx5_pid_probe_handles_uid_cmdline_fallback_and_lowest_pid() {
     fs::create_dir_all(proc_root.join("120")).expect("create pid 120");
     fs::write(proc_root.join("120/comm"), "fcitx5\n").expect("write comm 120");
 
-    assert_eq!(probe_fcitx5_pid_in(&proc_root, Some(1000)), Some(900));
+    assert_eq!(probe_fcitx5_pid_in(&proc_root, Some(1000)), None);
     assert_eq!(probe_fcitx5_pid_in(&proc_root, Some(2000)), None);
     assert_eq!(probe_fcitx5_pid_in(&proc_root, None), Some(120));
+    fs::write(proc_root.join("900/comm"), "fcitx5\n").expect("set matching name");
+    assert_eq!(probe_fcitx5_pid_in(&proc_root, Some(1000)), Some(900));
+    assert_eq!(probe_fcitx5_pid_in(&proc_root, None), None);
 
     let _ = fs::remove_dir_all(&dir);
 }

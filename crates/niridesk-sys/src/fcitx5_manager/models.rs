@@ -93,9 +93,15 @@ pub struct Fcitx5CoreConfig {
 impl Default for Fcitx5CoreConfig {
     fn default() -> Self {
         Self {
-            trigger_keys: vec!["Control+space".to_string()],
-            share_input_state: Fcitx5ShareInputState::Program,
-            page_size: 7,
+            // Fcitx's desktop defaults include dedicated Japanese and
+            // Korean keys. Changing another field must not erase those.
+            trigger_keys: vec![
+                "Control+space".into(),
+                "Zenkaku_Hankaku".into(),
+                "Hangul".into(),
+            ],
+            share_input_state: Fcitx5ShareInputState::No,
+            page_size: 5,
             preedit_enabled_by_default: true,
             show_im_info_on_focus: true,
             active_by_default: false,
@@ -125,7 +131,7 @@ impl Fcitx5CoreConfig {
         Ok(Self {
             trigger_keys: keys,
             share_input_state: self.share_input_state,
-            page_size: self.page_size.clamp(3, 10),
+            page_size: self.page_size.clamp(1, 10),
             preedit_enabled_by_default: self.preedit_enabled_by_default,
             show_im_info_on_focus: self.show_im_info_on_focus,
             active_by_default: self.active_by_default,
@@ -149,9 +155,9 @@ impl Default for Fcitx5UiConfig {
     fn default() -> Self {
         Self {
             vertical_candidate_list: false,
-            theme: "niridesk".to_string(),
+            theme: "default".to_string(),
             font: String::new(),
-            per_screen_dpi: true,
+            per_screen_dpi: false,
             enable_fractional_scale: true,
             prefer_text_icon: false,
             use_im_lang_for_text: true,
@@ -200,8 +206,9 @@ impl Default for Fcitx5PinyinConfig {
     fn default() -> Self {
         Self {
             pinyin_available: false,
-            cloud_pinyin_enabled: true,
-            cloud_backend: "Baidu".to_string(),
+            // Editing local candidates must never opt a user into uploads.
+            cloud_pinyin_enabled: false,
+            cloud_backend: String::new(),
             fuzzy_pinyin: false,
             prediction_enabled: false,
             emoji_enabled: true,
@@ -212,12 +219,19 @@ impl Default for Fcitx5PinyinConfig {
 
 impl Fcitx5PinyinConfig {
     pub fn sanitized(&self) -> Result<Self, SystemOpsError> {
-        let backend = match self.cloud_backend.trim().to_ascii_lowercase().as_str() {
-            "google" => "Google",
-            "googlecn" => "GoogleCN",
-            _ => "Baidu",
-        }
-        .to_string();
+        // Never convert invalid input to a vendor. A disabled selector may
+        // be empty: the renderer leaves the provider file untouched.
+        let raw = &self.cloud_backend;
+        let backend = match validate_fcitx5_value(raw, "cloud provider") {
+            Err(e) if self.cloud_pinyin_enabled => return Err(e),
+            Err(_) => String::new(),
+            Ok(()) => match raw.trim().to_ascii_lowercase().as_str() {
+                "google" => "Google".to_owned(),
+                "googlecn" => "GoogleCN".to_owned(),
+                "baidu" => "Baidu".to_owned(),
+                _ => raw.clone(),
+            },
+        };
         Ok(Self {
             pinyin_available: self.pinyin_available,
             cloud_pinyin_enabled: self.cloud_pinyin_enabled,

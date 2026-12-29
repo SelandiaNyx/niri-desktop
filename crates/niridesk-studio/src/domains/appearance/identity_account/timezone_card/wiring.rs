@@ -16,7 +16,7 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
-    SystemOpsError, probe_system_identity, set_ntp_sync, set_system_hostname,
+    SystemOpsError, probe_system_identity, request_ntp_status, set_ntp_sync, set_system_hostname,
     validate_rfc1123_hostname,
 };
 
@@ -32,13 +32,21 @@ use crate::runtime::StudioRuntime;
 pub(super) struct NtpWiringState {
     updating_ui: Cell<bool>,
     available: Cell<bool>,
+    generation: Cell<u64>,
 }
 
 impl NtpWiringState {
+    fn next(&self) -> u64 {
+        let token = self.generation.get().saturating_add(1);
+        self.generation.set(token);
+        token
+    }
+
     pub(super) fn new() -> Self {
         Self {
             updating_ui: Cell::new(false),
             available: Cell::new(false),
+            generation: Cell::new(0),
         }
     }
 }
@@ -53,8 +61,8 @@ fn ntp_switch_tooltip(available: bool, loc: UiLocale) -> &'static str {
     } else {
         tr(
             loc,
-            "当前系统未启用可检测的网络时间同步服务",
-            "No supported network time sync service detected on this host",
+            "尚未读取网络校时状态",
+            "Network time sync status has not been read",
         )
     }
 }
@@ -72,7 +80,7 @@ fn apply_ntp_badge(
 fn map_polkit_outcome(res: Result<(), SystemOpsError>) -> PolkitOutcome {
     match res {
         Ok(()) => PolkitOutcome::Applied,
-        Err(SystemOpsError::PermissionDenied(_)) => PolkitOutcome::Cancelled,
+        Err(SystemOpsError::PermissionDenied(_)) => PolkitOutcome::Unauthorized,
         Err(_) => PolkitOutcome::Failed,
     }
 }
@@ -106,6 +114,8 @@ pub(super) fn spawn_identity_probe(
     let loc_w = widgets.sys_loc_val_lbl.downgrade();
     let host_w = widgets.host_entry.downgrade();
     let sw_w = widgets.ntp_switch.downgrade();
+    let read_w = widgets.read_ntp.downgrade();
+    let token = ntp_state.next();
     let badge_w = widgets.ntp_badge.downgrade();
     let state_ref = Rc::clone(ntp_state);
     let ro = runtime.read_only_mode;
@@ -142,6 +152,13 @@ pub(super) fn spawn_identity_probe(
             if host_e.text().trim().is_empty() {
                 host_e.set_text(&info.hostname);
             }
+            if token != state_ref.generation.get() {
+                return;
+            }
+            if let Some(button) = read_w.upgrade() {
+                button.set_visible(!ro && info.ntp_enabled.is_none());
+                button.set_sensitive(!ro && info.ntp_enabled.is_none());
+            }
             apply_ntp_badge(&badge, info.ntp_enabled, info.ntp_synchronized, loc);
             if let Some(enabled) = info.ntp_enabled {
                 state_ref.available.set(true);
@@ -176,6 +193,8 @@ pub(super) fn wire_ntp_switch(
     let badge_w = widgets.ntp_badge.downgrade();
     let st_w = status_lbl.downgrade();
 
+    wire_explicit_ntp_read(runtime, coord, widgets, status_lbl, ntp_state, loc);
+    let read_w = widgets.read_ntp.downgrade();
     widgets.ntp_switch.connect_state_set(move |sw, want| {
         if state_ref.updating_ui.get() {
             return glib::Propagation::Proceed;
@@ -187,6 +206,8 @@ pub(super) fn wire_ntp_switch(
             return glib::Propagation::Stop;
         };
 
+        state_ref.available.set(false);
+        let token = state_ref.next();
         sw.set_sensitive(false);
         st_lbl.remove_css_class("error");
         st_lbl.set_text(tr(
@@ -198,6 +219,7 @@ pub(super) fn wire_ntp_switch(
         let sw_done_w = sw.downgrade();
         let badge_done_w = badge_w.clone();
         let st_done_w = st_w.clone();
+        let read_done = read_w.clone();
         let state_done = Rc::clone(&state_ref);
         let coord_done = coord_c.clone();
         let rt_done = rt.clone();
@@ -206,16 +228,19 @@ pub(super) fn wire_ntp_switch(
             &rt,
             async move {
                 let outcome = map_polkit_outcome(set_ntp_sync(want).await);
-                let info = probe_system_identity().await;
-                (outcome, info)
+                (outcome, request_ntp_status().await)
             },
-            move |(outcome, info)| {
-                let effective = info.ntp_enabled.unwrap_or(match outcome {
-                    PolkitOutcome::Applied => want,
-                    PolkitOutcome::Cancelled | PolkitOutcome::Failed => !want,
-                });
-                let ntp_available = info.ntp_enabled.is_some();
+            move |(outcome, (enabled, synced))| {
+                if token != state_done.generation.get() {
+                    return;
+                }
+                let effective = enabled.unwrap_or(!want);
+                let ntp_available = enabled.is_some();
                 state_done.available.set(ntp_available);
+                if let Some(button) = read_done.upgrade() {
+                    button.set_visible(!ntp_available);
+                    button.set_sensitive(!ntp_available);
+                }
                 if let Some(sw_done) = sw_done_w.upgrade() {
                     sw_done.set_sensitive(!rt_done.read_only_mode && ntp_available);
                     if !rt_done.read_only_mode {
@@ -227,11 +252,26 @@ pub(super) fn wire_ntp_switch(
                     state_done.updating_ui.set(false);
                 }
                 if let Some(badge_done) = badge_done_w.upgrade() {
-                    apply_ntp_badge(&badge_done, info.ntp_enabled, info.ntp_synchronized, loc);
+                    apply_ntp_badge(&badge_done, enabled, synced, loc);
                 }
                 let Some(st_done) = st_done_w.upgrade() else {
                     return;
                 };
+                if enabled.is_none()
+                    || (matches!(outcome, PolkitOutcome::Applied) != (effective == want))
+                {
+                    apply_status_feedback(
+                        &coord_done,
+                        &st_done,
+                        true,
+                        tr(
+                            loc,
+                            "网络校时回执与实际状态无法核对。请重新读取。",
+                            "Could not verify the network time change. Read the status again.",
+                        ),
+                    );
+                    return;
+                }
                 let fb = ntp_toggle_feedback(outcome, effective, loc);
                 apply_status_feedback(&coord_done, &st_done, fb.is_error, fb.message);
             },
@@ -346,5 +386,73 @@ pub(super) fn wire_hostname_controls(
                 );
             },
         );
+    });
+}
+
+/// Manual, non-mutating probe. A sleeping timedated is deliberately left
+/// alone by the initial identity probe and can be started here on demand.
+fn wire_explicit_ntp_read(
+    runtime: &StudioRuntime,
+    coord: &DomainCoordinator,
+    widgets: &TimezoneCardWidgets,
+    status: &gtk4::Label,
+    state: &Rc<NtpWiringState>,
+    loc: UiLocale,
+) {
+    let rt = runtime.clone();
+    let coord = coord.clone();
+    let status = status.downgrade();
+    let sw = widgets.ntp_switch.downgrade();
+    let badge = widgets.ntp_badge.downgrade();
+    let state = state.clone();
+    widgets.read_ntp.connect_clicked(move |button| {
+        if rt.read_only_mode || !button.is_sensitive() {
+            return;
+        }
+        let token = state.next();
+        button.set_sensitive(false);
+        let status = status.clone();
+        let button = button.downgrade();
+        let sw = sw.clone();
+        let badge = badge.clone();
+        let state = state.clone();
+        coord.spawn_scoped(&rt, request_ntp_status(), move |(enabled, synced)| {
+            if token != state.generation.get() {
+                return;
+            }
+            let (Some(button), Some(sw), Some(badge), Some(label)) = (
+                button.upgrade(),
+                sw.upgrade(),
+                badge.upgrade(),
+                status.upgrade(),
+            ) else {
+                return;
+            };
+            state.available.set(enabled.is_some());
+            button.set_visible(enabled.is_none());
+            button.set_sensitive(enabled.is_none());
+            apply_ntp_badge(&badge, enabled, synced, loc);
+            if let Some(value) = enabled {
+                state.updating_ui.set(true);
+                sw.set_active(value);
+                sw.set_state(value);
+                state.updating_ui.set(false);
+                sw.set_sensitive(true);
+                sw.set_tooltip_text(Some(ntp_switch_tooltip(true, loc)));
+                label.remove_css_class("error");
+                label.set_text(tr(
+                    loc,
+                    "已读取网络校时状态。",
+                    "Network time status loaded.",
+                ));
+            } else {
+                label.add_css_class("error");
+                label.set_text(tr(
+                    loc,
+                    "无法读取时间服务，请稍后重试。",
+                    "Could not read the time service. Try again later.",
+                ));
+            }
+        });
     });
 }

@@ -184,6 +184,10 @@ pub enum DaemonRequest {
     },
     /// Toggle Niri's native Overview mode.
     ToggleOverview,
+    /// Optional protocol-1 extension. Read language.json only. Keep this
+    /// appended so older request discriminants never change. Old servers
+    /// can reject it without causing any second, mutating request.
+    ReloadLanguage,
 }
 
 impl DaemonRequest {

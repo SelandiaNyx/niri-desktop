@@ -125,17 +125,18 @@ fn subtab_labels_and_geometry_badge_and_clock_preview_pass_single_language() {
     assert_eq!(badge_zh, "侧栏 48px · 窗口 12px · 卡片 8px");
     assert_eq!(badge_en, "Rail 48px · Window 12px · Card 8px");
 
-    let clk_zh = identity_account::format_live_clock_preview("Asia/Shanghai", UiLocale::ZhCn);
-    let clk_en = identity_account::format_live_clock_preview("UTC", UiLocale::EnUs);
+    assert_eq!(identity_account::format_live_clock_preview(None, UiLocale::EnUs), "--:--:--");
+    let clk_zh = identity_account::format_live_clock_preview(Some(&glib::TimeZone::new(Some("+08:00"))), UiLocale::ZhCn);
+    let clk_en = identity_account::format_live_clock_preview(Some(&glib::TimeZone::new(Some("+00:00"))), UiLocale::EnUs);
     assert!(clk_zh.contains("UTC+8") && clk_zh.contains('月') && clk_zh.contains('日'));
     assert!(clk_en.contains("UTC+0") && clk_en.contains(" · "));
 
     // Half-hour and negative offsets exercise non-zero minute formatting and sign selection.
-    let clk_ist = identity_account::format_live_clock_preview("Asia/Kolkata", UiLocale::EnUs);
+    let clk_ist = identity_account::format_live_clock_preview(Some(&glib::TimeZone::new(Some("+05:30"))), UiLocale::EnUs);
     assert!(clk_ist.contains("UTC+5:30"), "expected UTC+5:30 in {clk_ist}");
-    let clk_npt = identity_account::format_live_clock_preview("Asia/Kathmandu", UiLocale::EnUs);
+    let clk_npt = identity_account::format_live_clock_preview(Some(&glib::TimeZone::new(Some("+05:45"))), UiLocale::EnUs);
     assert!(clk_npt.contains("UTC+5:45"), "expected UTC+5:45 in {clk_npt}");
-    let clk_ny = identity_account::format_live_clock_preview("America/New_York", UiLocale::EnUs);
+    let clk_ny = identity_account::format_live_clock_preview(Some(&glib::TimeZone::new(Some("-05:00"))), UiLocale::EnUs);
     assert!(
         clk_ny.contains("UTC-4") || clk_ny.contains("UTC-5"),
         "expected EST/EDT offset in {clk_ny}"

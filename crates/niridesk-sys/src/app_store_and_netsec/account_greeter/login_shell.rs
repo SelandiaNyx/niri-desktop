@@ -4,24 +4,23 @@
 //!   - `validate_posix_username` (also reused by `os_convergence::users_biometrics_locale`).
 //!   - `build_chsh_args_with_shells` enforcing `/etc/shells` allowlist and executable regular-file
 //!     checks before constructing `["chsh", "-s", shell_path, username]`.
-//!   - `set_user_login_shell_via_polkit` running `pkexec chsh` with bounded timeout.
+//!   - Compatibility setter delegating exclusively to the reviewed account helper.
 //! - **Explicitly does NOT touch**: `/etc/passwd` parsing (`passwd_probe`), group membership or
 //!   `wheel` lockout guards (`os_convergence::users_biometrics_locale`), or `greetd` backdrops.
 //! - **Safety & fault-isolation boundaries**:
 //!   - Rejects leading `-`, `.`/`..`, empty/overlong (>32) usernames, and non-POSIX characters so
 //!     `chsh` cannot interpret usernames as CLI options.
-//!   - Strictly refuses shells absent from `/etc/shells`, overlong (>256), non-absolute, containing
-//!     whitespace/control chars, or not backed by an executable regular file before calling `pkexec`.
+//!   - The legacy argument builder is only a syntax check. It never grants
+//!     permission to run a command. The typed account review verifies both
+//!     the original account and executable before any authorization.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
-use crate::app_store_and_netsec::{
-    POLKIT_SHORT_TIMEOUT, command_in_path, is_bidi_or_format_char, run_pkexec_strict,
-};
+use crate::app_store_and_netsec::is_bidi_or_format_char;
 use crate::system_ops::SystemOpsError;
 
-use super::passwd_probe::{ETC_SHELLS_PATH, parse_etc_shells};
+use super::login_review::{LoginShellError, open_async};
 
 /// Strictly validate a POSIX Unix account username.
 pub fn validate_posix_username(username: &str) -> Result<(), SystemOpsError> {
@@ -88,24 +87,46 @@ pub fn build_chsh_args_with_shells(
     ])
 }
 
-/// Switch `username`'s login shell via `pkexec chsh -s <shell_path> <username>`, validating both
-/// the username and that `shell_path` exists and is listed in `/etc/shells`.
+/// Compatibility entry point. The name is only an assertion about the
+/// invoking local user. It cannot select another account. New callers
+/// retain the full LoginShellReview so the exact result can be undone.
 pub async fn set_user_login_shell_via_polkit(
     username: &str,
     shell_path: &str,
 ) -> Result<(), SystemOpsError> {
-    let shells_raw = crate::fs_safe::read_string_bounded_strict(
-        std::path::Path::new(ETC_SHELLS_PATH),
-        512 * 1024,
-        false,
-    )?;
-    let allowed = parse_etc_shells(&shells_raw);
-    let args = build_chsh_args_with_shells(username, shell_path, &allowed, true)?;
-    if !command_in_path("chsh") {
-        return Err(SystemOpsError::CommandFailed(
-            "chsh is not available in PATH".into(),
+    validate_posix_username(username)?;
+    if matches!(username, "root" | "nobody" | "nfsnobody")
+        || shell_path.len() > 64
+        || !shell_path.starts_with('/')
+        || shell_path.bytes().any(|b| !b.is_ascii_graphic())
+    {
+        return Err(SystemOpsError::Validation(
+            "invalid login shell request".into(),
         ));
     }
-    run_pkexec_strict(&args, POLKIT_SHORT_TIMEOUT, "chsh login shell").await?;
-    Ok(())
+    let current = open_async().await.map_err(legacy_error)?;
+    if current.account().username != username {
+        return Err(SystemOpsError::Validation("login account mismatch".into()));
+    }
+    let review = current.review(shell_path).map_err(legacy_error)?;
+    review.apply().await.map(|_| ()).map_err(legacy_error)
+}
+
+fn legacy_error(error: LoginShellError) -> SystemOpsError {
+    use LoginShellError::*;
+    match error {
+        InvalidSelection | Unsupported => {
+            SystemOpsError::Validation("unsupported login shell".into())
+        }
+        Changed => SystemOpsError::Io(std::io::ErrorKind::AlreadyExists.into()),
+        TimedOut => SystemOpsError::Io(std::io::ErrorKind::TimedOut.into()),
+        Cancelled => SystemOpsError::PermissionDenied("config-authorization-cancelled".into()),
+        Denied => SystemOpsError::PermissionDenied("config-authentication-failed".into()),
+        MissingHelper => SystemOpsError::PermissionDenied("config-helper-unavailable".into()),
+        Locked | PrivateState => {
+            SystemOpsError::PermissionDenied("login account unavailable".into())
+        }
+        Unverified => SystemOpsError::CommandFailed("config-readback-failed".into()),
+        Unreadable | Failed => SystemOpsError::CommandFailed("login shell update failed".into()),
+    }
 }

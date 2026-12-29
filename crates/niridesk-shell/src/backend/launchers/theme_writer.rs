@@ -45,6 +45,8 @@ pub(in crate::backend) fn spawn_persistent_theme_writer_worker(
                     )
                     .is_ok()
                 {
+                    #[cfg(not(test))]
+                    niridesk_sys::fcitx5_manager::notify_fcitx5_theme_updated();
                     let _ = theme_written_tx.send(());
                 }
             }

@@ -22,7 +22,7 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::{StudioTab, UiLocale};
 use niridesk_sys::{
-    probe_aur_environment, probe_fcitx5_full_state, probe_pacman_mirrorlist,
+    probe_aur_environment, probe_fcitx5_diagnostics, probe_pacman_mirrorlist,
     probe_terminal_studio_state,
 };
 
@@ -310,7 +310,7 @@ pub(super) fn build_step_readiness(
                 ),
                 tokio::time::timeout(
                     OOBE_PROBE_TIMEOUT,
-                    tokio::task::spawn_blocking(probe_fcitx5_full_state)
+                    tokio::task::spawn_blocking(probe_fcitx5_diagnostics)
                 ),
                 tokio::time::timeout(
                     OOBE_PROBE_TIMEOUT,

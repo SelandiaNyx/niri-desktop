@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_RECORDS: usize = 32_768;
 const MAX_LOCAL_USERS: usize = 1_024;
 
-fn directives(text: &str) -> impl Iterator<Item = &str> {
+pub(super) fn directives(text: &str) -> impl Iterator<Item = &str> {
     text.lines()
         .map(|s| s.split_once('#').map_or(s, |(left, _)| left).trim())
         .filter(|s| !s.is_empty())
@@ -132,7 +132,7 @@ fn interactive_home(home: &str) -> bool {
         && !home.starts_with("/var/empty/")
 }
 
-fn rows<const N: usize>(text: &str) -> Result<Vec<[&str; N]>, AccountError> {
+pub(super) fn rows<const N: usize>(text: &str) -> Result<Vec<[&str; N]>, AccountError> {
     let mut rows = Vec::new();
     for line in text.lines() {
         if line.is_empty() || line.starts_with('#') {

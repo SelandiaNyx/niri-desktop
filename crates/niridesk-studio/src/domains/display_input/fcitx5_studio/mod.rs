@@ -5,6 +5,7 @@
 
 mod handles;
 mod helpers;
+mod review;
 mod snapshot_sync;
 mod tier1_actions;
 mod tier2_actions;

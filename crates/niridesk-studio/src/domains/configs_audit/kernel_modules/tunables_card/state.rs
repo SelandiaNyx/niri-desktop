@@ -84,18 +84,27 @@ impl Control {
             .or_else(|| live.map(|v| v.value()))
             .unwrap_or_default();
         match &self.input {
-            Input::Decimal(entry) => entry.set_text(value),
+            Input::Decimal(entry) => {
+                entry.set_placeholder_text(live.is_none().then(|| labels::unavailable(loc)));
+                entry.set_text(value);
+            }
             Input::Mode(menu) => {
                 let choices = live.map(|r| r.choices()).unwrap_or_default();
                 let values: Vec<_> = choices
                     .iter()
                     .map(|s| labels::value(self.field, s, loc))
                     .collect();
-                let refs: Vec<_> = values.iter().map(String::as_str).collect();
+                // GTK shows its own "(None)" when the list is empty, in a
+                // language that may differ from the Studio locale. A display
+                // placeholder must never enter the kernel's list of choices.
+                let refs: Vec<_> = if values.is_empty() {
+                    vec![labels::unavailable(loc)]
+                } else {
+                    values.iter().map(String::as_str).collect()
+                };
                 menu.set_model(Some(&gtk4::StringList::new(&refs)));
-                if let Some(n) = choices.iter().position(|s| s == value) {
-                    menu.set_selected(n as u32);
-                }
+                let index = choices.iter().position(|s| s == value).unwrap_or(0);
+                menu.set_selected(index as u32);
             }
         }
         self.selected.set_active(chosen.is_some());

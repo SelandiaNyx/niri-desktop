@@ -54,7 +54,7 @@ pub(super) fn build_dual_clock_preview_grid(
     )));
     sys_p_title.add_css_class("nd-caption");
     sys_p_title.set_halign(gtk4::Align::Start);
-    let sys_p_time = gtk4::Label::new(Some(&format_live_clock_preview(init_sys_tz, loc)));
+    let sys_p_time = gtk4::Label::new(Some(&format_live_clock_preview(None, loc)));
     sys_p_time.add_css_class("nd-row-title");
     sys_p_time.add_css_class("nd-tabular");
     sys_p_time.set_halign(gtk4::Align::Start);
@@ -74,8 +74,7 @@ pub(super) fn build_dual_clock_preview_grid(
     )));
     bar_p_title.add_css_class("nd-caption");
     bar_p_title.set_halign(gtk4::Align::Start);
-    let init_eff_bar_tz = if init_sync { init_sys_tz } else { init_clock_tz };
-    let bar_p_time = gtk4::Label::new(Some(&format_live_clock_preview(init_eff_bar_tz, loc)));
+    let bar_p_time = gtk4::Label::new(Some(&format_live_clock_preview(None, loc)));
     bar_p_time.add_css_class("nd-row-title");
     bar_p_time.add_css_class("nd-tabular");
     bar_p_time.set_halign(gtk4::Align::Start);
@@ -91,6 +90,12 @@ pub(super) fn build_dual_clock_preview_grid(
     bar_preview.append(&bar_p_time);
     bar_preview.append(&bar_p_tz);
 
+    for label in [&sys_p_title, &bar_p_title, &sys_p_time, &bar_p_time, &sys_p_tz, &bar_p_tz] {
+        label.set_wrap(true);
+        label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        label.set_xalign(0.0);
+    }
+    for label in [&sys_p_tz, &bar_p_tz] { label.add_css_class("nd-user-content"); }
     preview_grid.attach(&sys_preview, 0, 0, 1, 1);
     preview_grid.attach(&bar_preview, 1, 0, 1, 1);
     tz_body.append(&preview_grid);
@@ -110,6 +115,8 @@ pub(super) fn build_refresh_previews_cb(
     previews: &PreviewGridWidgets,
     mode_badge: &gtk4::Label,
 ) -> Rc<dyn Fn()> {
+    let system_zone = state.system_zone.clone();
+    let clock_zone = state.clock_zone.clone();
     let sys_tz_ref = Rc::clone(&state.active_sys_tz);
     let sync_ref = Rc::clone(&state.clock_sync_state);
     let clk_tz_ref = Rc::clone(&state.active_clock_tz);
@@ -133,10 +140,10 @@ pub(super) fn build_refresh_previews_cb(
         let sys = sys_tz_ref.borrow().clone();
         let synced = sync_ref.get();
         let clk = clk_tz_ref.borrow().clone();
-        let eff_bar = if synced { sys.as_str() } else { clk.as_str() };
-        sys_t.set_text(&format_live_clock_preview(&sys, loc));
+        let bar_zone = if synced { &system_zone } else { &clock_zone };
+        sys_t.set_text(&format_live_clock_preview(system_zone.borrow().as_ref(), loc));
         sys_l.set_text(&safe_localized_timezone_label(&sys, loc));
-        bar_t.set_text(&format_live_clock_preview(eff_bar, loc));
+        bar_t.set_text(&format_live_clock_preview(bar_zone.borrow().as_ref(), loc));
         bar_l.set_text(&format_bar_preview_tz_label(synced, &sys, &clk, loc));
         badge.set_text(if synced {
             tr(loc, "时钟已同步系统", "Clock Synced")

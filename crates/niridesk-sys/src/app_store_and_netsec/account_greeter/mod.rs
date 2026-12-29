@@ -18,13 +18,14 @@
 //!   wallpaper engine state, or package/firewall modules.
 //! - **Safety & fault-isolation boundaries**:
 //!   - Read-only probes NEVER spawn `pkexec` or `id`.
-//!   - `chsh` strictly requires the target shell to appear in `/etc/shells` and exist as an
-//!     executable regular file on disk before spawning `pkexec`.
+//!   - `login_review` binds a change to the caller and a trusted local
+//!     snapshot. Only the installed account helper may run `chsh`.
 //!   - Greeter wallpaper sync stages validated `O_NOFOLLOW` bytes into a private `0o600` file
 //!     before invoking `pkexec install -Dm0644` so the unprivileged `greeter` user never reads
 //!     `/home` and user-path swaps cannot trick root.
 
 mod greeter_wallpaper;
+mod login_review;
 mod login_shell;
 mod passwd_probe;
 #[cfg(test)]
@@ -34,10 +35,11 @@ pub use greeter_wallpaper::{
     GREETER_BG_TARGET_PATH, build_greeter_wallpaper_install_args,
     sync_wallpaper_to_greeter_via_polkit, validate_greeter_wallpaper_source,
 };
+pub use login_review::{LoginShellError, LoginShellOverview, LoginShellReview, LoginShellUpdate};
 pub use login_shell::{
     build_chsh_args_with_shells, set_user_login_shell_via_polkit, validate_posix_username,
 };
 pub use passwd_probe::{
     GREETD_CONFIG_PATH, UserAccountInfo, parse_etc_passwd_for_uid, parse_etc_shells,
-    probe_user_account_info, probe_user_groups_libc,
+    probe_login_shell, probe_user_account_info, probe_user_groups_libc,
 };

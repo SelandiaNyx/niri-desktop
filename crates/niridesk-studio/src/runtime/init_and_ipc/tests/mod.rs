@@ -27,7 +27,7 @@ mod ipc_and_state;
 
 type EcoEntry = (&'static str, EcoSyncState);
 type EcoReport = Vec<EcoEntry>;
-type TargetSpec<'a> = (&'static str, &'a Path);
+type TargetSpec = (&'static str, PathBuf);
 
 const EXPECTED_TARGETS: [&str; 9] = [
     "Niri",
@@ -70,17 +70,17 @@ impl Drop for SandboxDir {
     }
 }
 
-fn target_specs(targets: &ThemeTargetPaths) -> [TargetSpec<'_>; 9] {
+fn target_specs(targets: &ThemeTargetPaths) -> [TargetSpec; 9] {
     [
-        ("Niri", &targets.niri_theme_kdl),
-        ("GTK3/GTK4", &targets.gtk4_css),
-        ("Qt6/KDE", &targets.qt6ct_conf),
-        ("Alacritty", &targets.alacritty_toml),
-        ("Fcitx5", &targets.fcitx5_classicui_conf),
-        ("btop", &targets.btop_theme),
-        ("cava", &targets.cava_theme),
-        ("mpv", &targets.mpv_conf),
-        ("Fish", &targets.fish_theme),
+        ("Niri", targets.niri_theme_kdl.clone()),
+        ("GTK3/GTK4", targets.gtk4_css.clone()),
+        ("Qt6/KDE", targets.qt6ct_conf.clone()),
+        ("Alacritty", targets.alacritty_toml.clone()),
+        ("Fcitx5", targets.fcitx5_theme_dir.join("theme.conf")),
+        ("btop", targets.btop_theme.clone()),
+        ("cava", targets.cava_theme.clone()),
+        ("mpv", targets.mpv_conf.clone()),
+        ("Fish", targets.fish_theme.clone()),
     ]
 }
 

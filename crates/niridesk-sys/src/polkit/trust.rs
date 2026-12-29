@@ -37,6 +37,19 @@ fn installed(uid: u32, gid: u32, mode: u32) -> bool {
     uid == 0 && gid == 0 && mode & 0o7777 == 0o755
 }
 
+/// Both account operations share the installed helper and its lock on
+/// the distribution group utility. Never fall back to an executable in
+/// the desktop session's PATH, a build tree or a home directory.
+pub(crate) fn trusted_accounts_helper() -> Option<&'static str> {
+    [
+        "/usr/local/bin/niridesk-accounts",
+        "/usr/bin/niridesk-accounts",
+    ]
+    .into_iter()
+    .find(|path| trusted_executable(Path::new(path)))
+    .filter(|_| niridesk_config::accounts::trusted_gpasswd())
+}
+
 pub(super) fn check(path: &Path, polkit: bool) -> bool {
     path.is_absolute()
         && path.ancestors().enumerate().all(|(i, component)| {

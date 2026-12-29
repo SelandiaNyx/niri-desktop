@@ -1,244 +1,319 @@
-//! Signal wiring for OS system timezone and status-bar display timezone controls in
-//! `appearance::identity_account::timezone_controls`.
-//!
-//! - **Owns**: `wire_system_timezone_controls` and `wire_bar_timezone_controls` (quick-pill
-//!   clicks, searchable dropdown notifies, sync switch state changes, and async Polkit apply).
-//! - **Does NOT own**: Widget construction (`selectors.rs`, `preview_grid.rs`) or timer
-//!   management (`preview_grid.rs`).
-//! - **Fault-isolation & safety boundaries**: Async Polkit completion and widget callbacks hold
-//!   `WeakRef`s so torn-down controls are skipped cleanly without retaining widgets or forming
-//!   reference cycles. OS timezone mutations skip cleanly when `runtime.read_only_mode` is set,
-//!   and dynamic timezone/error strings pass through `sanitize` formatters before reaching labels.
+//! Controller for the existing timezone card. The parent retains one
+//! instance for its lifetime. Descendant signals and queued work only
+//! capture Weak handles. Refreshes supersede old probes; an in-flight
+//! mutation locks its controls through readback and cannot be retried.
 
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
+use niridesk_sys::{LanguageDocument, SystemTimezone, list_available_timezones};
 
-use super::super::QUICK_TIMEZONES;
 use super::TzControlsState;
-use super::sanitize::{
-    format_bar_tz_switched_msg, format_sync_mode_msg, format_sys_tz_error_msg,
-    format_sys_tz_updated_msg,
-};
 use super::selectors::{BarSelectorWidgets, PillButtonList, SysSelectorWidgets};
 use crate::domains::set_pill_active;
-use crate::runtime::StudioRuntime;
+use crate::runtime::{StudioRuntime, language_error, preview_message};
 
-fn set_active_pill(pills: &PillButtonList, active_iana: &str) {
-    for (z, weak_btn) in pills.iter() {
-        if let Some(btn) = weak_btn.upgrade() {
-            set_pill_active(&btn, *z == active_iana);
+mod clock;
+mod system;
+
+struct Reading {
+    host: SystemTimezone,
+    source: Result<LanguageDocument, std::io::ErrorKind>,
+    system_zone: Option<glib::TimeZone>,
+    clock_zone: Option<glib::TimeZone>,
+    clock: String,
+    sync: bool,
+    repaired: bool,
+    zones: Vec<String>,
+}
+
+impl Reading {
+    fn load(mut zones: Vec<String>) -> Self {
+        let host = SystemTimezone::read();
+        let source = LanguageDocument::open().map_err(|e| e.kind());
+        if zones.is_empty() {
+            zones = list_available_timezones();
+        }
+        let values = source.as_ref().ok().map(LanguageDocument::values);
+        let override_ = values.and_then(|v| v.effective_clock_timezone());
+        let sync = override_.is_none();
+        let repaired = sync && values.is_some_and(|v| !v.clock_sync_system_tz);
+        let inactive = values
+            .map(|v| v.clock_timezone.trim_matches(' '))
+            .filter(|zone| niridesk_sys::is_valid_iana_timezone(zone));
+        let clock = inactive
+            .or(host.name())
+            .filter(|name| niridesk_sys::is_valid_iana_timezone(name))
+            .or_else(|| {
+                zones
+                    .iter()
+                    .find(|name| *name == "UTC")
+                    .or_else(|| zones.first())
+                    .map(String::as_str)
+            })
+            .unwrap_or_default()
+            .to_owned();
+        for zone in [host.name(), Some(clock.as_str())].into_iter().flatten() {
+            if !zones.iter().any(|existing| existing == zone)
+                && niridesk_sys::is_valid_iana_timezone(zone)
+            {
+                zones.push(zone.into());
+            }
+        }
+        let system_zone = host.name().map(|zone| glib::TimeZone::new(Some(zone)));
+        let clock_zone = override_.map(|zone| glib::TimeZone::new(Some(zone)));
+        Self {
+            host,
+            source,
+            system_zone,
+            clock_zone,
+            clock,
+            sync,
+            repaired,
+            zones,
         }
     }
 }
 
-fn find_pill_button(pills: &PillButtonList, iana: &str) -> Option<gtk4::Button> {
-    pills
+struct Controller {
+    rt: StudioRuntime,
+    state: TzControlsState,
+    host: RefCell<Option<SystemTimezone>>,
+    source: RefCell<Option<LanguageDocument>>,
+    zones: RefCell<Vec<String>>,
+    sys: SysSelectorWidgets,
+    bar: BarSelectorWidgets,
+    status: glib::WeakRef<gtk4::Label>,
+    redraw: Rc<dyn Fn()>,
+    busy: Cell<bool>,
+    revision: Cell<u64>,
+}
+
+pub(super) fn attach(
+    runtime: &StudioRuntime,
+    card: &gtk4::Box,
+    state: TzControlsState,
+    sys: SysSelectorWidgets,
+    bar: BarSelectorWidgets,
+    status: &gtk4::Label,
+    redraw: Rc<dyn Fn()>,
+) {
+    let zones = if runtime.read_only_mode || state.all_zones.len() > 3 {
+        (*state.all_zones).clone()
+    } else {
+        Vec::new()
+    };
+    let view = Rc::new(Controller {
+        rt: runtime.clone(),
+        state,
+        host: RefCell::default(),
+        source: RefCell::default(),
+        zones: RefCell::new(zones),
+        sys,
+        bar,
+        status: status.downgrade(),
+        redraw,
+        busy: Cell::new(false),
+        revision: Cell::new(0),
+    });
+    view.wire_system();
+    view.wire_clock();
+    view.render();
+    let weak = Rc::downgrade(&view);
+    view.sys.refresh.connect_clicked(move |_| {
+        if let Some(view) = weak.upgrade().filter(|view| !view.busy.get()) {
+            view.zones.borrow_mut().clear();
+            view.load(None);
+        }
+    });
+    if card.is_mapped() {
+        view.load(None);
+    }
+    card.connect_map(move |_| {
+        if !view.busy.get() {
+            view.load(None);
+        }
+    });
+}
+
+fn select(dropdown: &gtk4::DropDown, pills: &PillButtonList, name: &str, data: &[String]) {
+    let selected = data
         .iter()
-        .find(|(z, _)| *z == iana)
-        .and_then(|(_, weak_btn)| weak_btn.upgrade())
-}
-
-/// Wire Row A: OS system timezone quick pills, dropdown, and Polkit apply button.
-pub(super) fn wire_system_timezone_controls(
-    runtime: &StudioRuntime,
-    state: &TzControlsState,
-    ui: &SysSelectorWidgets,
-    tz_status_lbl: &gtk4::Label,
-    refresh_previews: &Rc<dyn Fn()>,
-) {
-    let loc = state.loc;
-
-    for &(iana, _, _) in QUICK_TIMEZONES {
-        if let Some(btn) = find_pill_button(&ui.sys_pill_buttons, iana) {
-            let sel_sys = Rc::clone(&state.selected_sys_tz);
-            let pills = Rc::clone(&ui.sys_pill_buttons);
-            let zones = Rc::clone(&state.all_zones);
-            let dd_w = ui.sys_dropdown.downgrade();
-            let guard = Rc::clone(&state.updating_ui);
-            btn.connect_clicked(move |_| {
-                *sel_sys.borrow_mut() = iana.to_string();
-                guard.set(true);
-                set_active_pill(&pills, iana);
-                if let (Some(dd), Some(pos)) = (dd_w.upgrade(), zones.iter().position(|z| z == iana))
-                {
-                    dd.set_selected(pos as u32);
-                }
-                guard.set(false);
-            });
+        .position(|item| item == name)
+        .map_or(gtk4::INVALID_LIST_POSITION, |pos| pos as u32);
+    dropdown.set_selected(selected);
+    for (zone, weak) in pills.iter() {
+        if let Some(button) = weak.upgrade() {
+            button.set_sensitive(data.iter().any(|item| item == zone));
+            set_pill_active(&button, *zone == name);
         }
     }
+}
 
-    {
-        let sel_sys = Rc::clone(&state.selected_sys_tz);
-        let pills = Rc::clone(&ui.sys_pill_buttons);
-        let zones = Rc::clone(&state.all_zones);
-        let guard = Rc::clone(&state.updating_ui);
-        ui.sys_dropdown.connect_selected_notify(move |dd| {
-            if guard.get() {
-                return;
-            }
-            let idx = dd.selected() as usize;
-            if let Some(tz) = zones.get(idx) {
-                *sel_sys.borrow_mut() = tz.clone();
-                set_active_pill(&pills, tz.as_str());
-            }
-        });
-    }
-
-    {
-        let rt = runtime.clone();
-        let sel_sys = Rc::clone(&state.selected_sys_tz);
-        let act_sys = Rc::clone(&state.active_sys_tz);
-        let sync_ref = Rc::clone(&state.clock_sync_state);
-        let clk_ref = Rc::clone(&state.active_clock_tz);
-        let st_w = tz_status_lbl.downgrade();
-        let refresh = Rc::clone(refresh_previews);
-        let apply_btn_w = ui.apply_sys_btn.downgrade();
-        ui.apply_sys_btn.connect_clicked(move |_| {
-            let (Some(st_lbl), Some(apply_btn_ref)) = (st_w.upgrade(), apply_btn_w.upgrade()) else {
-                return;
-            };
-            if rt.read_only_mode {
-                st_lbl.set_text(tr(
-                    loc,
-                    "预览模式：已跳过系统时区变更。",
-                    "Preview mode: skipped system timezone change.",
-                ));
-                return;
-            }
-            let target = sel_sys.borrow().clone();
-            let synced = sync_ref.get();
-            let clk = if synced {
-                None
+impl Controller {
+    fn message(&self, text: &str, error: bool) {
+        if let Some(label) = self.status.upgrade() {
+            if error {
+                label.add_css_class("error");
             } else {
-                Some(clk_ref.borrow().clone())
-            };
-            apply_btn_ref.set_sensitive(false);
-            st_lbl.set_text(tr(
-                loc,
-                "正在请求鉴权并更新系统时区...",
-                "Requesting authentication to update system timezone...",
-            ));
-            let act_done = Rc::clone(&act_sys);
-            let st_done_w = st_lbl.downgrade();
-            let ref_done = Rc::clone(&refresh);
-            let btn_done_w = apply_btn_ref.downgrade();
-            rt.apply_system_timezone_async(target, synced, clk, move |res| {
-                if let Some(btn_done) = btn_done_w.upgrade() {
-                    btn_done.set_sensitive(true);
-                }
-                match res {
-                    Ok(live_tz) => {
-                        *act_done.borrow_mut() = live_tz.clone();
-                        ref_done();
-                        if let Some(st_done) = st_done_w.upgrade() {
-                            st_done.set_text(&format_sys_tz_updated_msg(&live_tz, loc));
-                        }
-                    }
-                    Err(err) => {
-                        if let Some(st_done) = st_done_w.upgrade() {
-                            st_done.set_text(&format_sys_tz_error_msg(&err, loc));
-                        }
-                    }
-                }
-            });
-        });
-    }
-}
-
-/// Wire Row B: status-bar sync switch, manual quick pills, and manual dropdown.
-pub(super) fn wire_bar_timezone_controls(
-    runtime: &StudioRuntime,
-    state: &TzControlsState,
-    ui: &BarSelectorWidgets,
-    tz_status_lbl: &gtk4::Label,
-    refresh_previews: &Rc<dyn Fn()>,
-) {
-    let loc = state.loc;
-
-    {
-        let rt = runtime.clone();
-        let sync_ref = Rc::clone(&state.clock_sync_state);
-        let clk_ref = Rc::clone(&state.active_clock_tz);
-        let m_box_w = ui.manual_box.downgrade();
-        let st_w = tz_status_lbl.downgrade();
-        let refresh = Rc::clone(refresh_previews);
-        ui.sync_switch.connect_state_set(move |_sw, synced| {
-            sync_ref.set(synced);
-            if let Some(m_box) = m_box_w.upgrade() {
-                m_box.set_sensitive(!synced);
+                label.remove_css_class("error");
             }
-            let clk = clk_ref.borrow().clone();
-            rt.persist_and_broadcast_clock_timezone(
-                synced,
-                if synced { None } else { Some(clk.clone()) },
-            );
-            refresh();
-            if let Some(st_lbl) = st_w.upgrade() {
-                st_lbl.set_text(&format_sync_mode_msg(synced, &clk, loc));
-            }
-            gtk4::glib::Propagation::Proceed
-        });
-    }
-
-    for &(iana, _, _) in QUICK_TIMEZONES {
-        if let Some(btn) = find_pill_button(&ui.bar_pill_buttons, iana) {
-            let rt = runtime.clone();
-            let sync_ref = Rc::clone(&state.clock_sync_state);
-            let clk_ref = Rc::clone(&state.active_clock_tz);
-            let pills = Rc::clone(&ui.bar_pill_buttons);
-            let zones = Rc::clone(&state.all_zones);
-            let dd_w = ui.bar_dropdown.downgrade();
-            let guard = Rc::clone(&state.updating_ui);
-            let st_w = tz_status_lbl.downgrade();
-            let refresh = Rc::clone(refresh_previews);
-            btn.connect_clicked(move |_| {
-                *clk_ref.borrow_mut() = iana.to_string();
-                guard.set(true);
-                set_active_pill(&pills, iana);
-                if let (Some(dd), Some(pos)) = (dd_w.upgrade(), zones.iter().position(|z| z == iana))
-                {
-                    dd.set_selected(pos as u32);
-                }
-                guard.set(false);
-                if !sync_ref.get() {
-                    rt.persist_and_broadcast_clock_timezone(false, Some(iana.to_string()));
-                    refresh();
-                    if let Some(st_lbl) = st_w.upgrade() {
-                        st_lbl.set_text(&format_bar_tz_switched_msg(iana, loc));
-                    }
-                }
-            });
+            label.set_text(text);
         }
     }
 
-    {
-        let rt = runtime.clone();
-        let sync_ref = Rc::clone(&state.clock_sync_state);
-        let clk_ref = Rc::clone(&state.active_clock_tz);
-        let pills = Rc::clone(&ui.bar_pill_buttons);
-        let zones = Rc::clone(&state.all_zones);
-        let guard = Rc::clone(&state.updating_ui);
-        let st_w = tz_status_lbl.downgrade();
-        let refresh = Rc::clone(refresh_previews);
-        ui.bar_dropdown.connect_selected_notify(move |dd| {
-            if guard.get() {
-                return;
-            }
-            let idx = dd.selected() as usize;
-            if let Some(tz) = zones.get(idx) {
-                *clk_ref.borrow_mut() = tz.clone();
-                set_active_pill(&pills, tz.as_str());
-                if !sync_ref.get() {
-                    rt.persist_and_broadcast_clock_timezone(false, Some(tz.clone()));
-                    refresh();
-                    if let Some(st_lbl) = st_w.upgrade() {
-                        st_lbl.set_text(&format_bar_tz_switched_msg(tz, loc));
+    fn begin(&self) -> u64 {
+        let ticket = self.revision.get().saturating_add(1);
+        self.revision.set(ticket);
+        self.busy.set(true);
+        self.render();
+        ticket
+    }
+
+    fn load(self: &Rc<Self>, feedback: Option<(String, bool)>) {
+        let loc = self.state.loc;
+        if self.rt.read_only_mode {
+            self.message(preview_message(loc), false);
+            let system = self.state.active_sys_tz.borrow().clone();
+            let clock = self.state.active_clock_tz.borrow().clone();
+            let weak = Rc::downgrade(self);
+            let ticket = self.begin();
+            self.rt.spawn_on_main(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let zone = |id: &str| {
+                            niridesk_sys::is_valid_iana_timezone(id)
+                                .then(|| glib::TimeZone::new(Some(id)))
+                        };
+                        (zone(&system), zone(&clock))
+                    })
+                    .await
+                },
+                move |result| {
+                    let Some(view) = weak.upgrade().filter(|v| v.revision.get() == ticket) else {
+                        return;
+                    };
+                    view.busy.set(false);
+                    if let Ok((system, clock)) = result {
+                        view.state.system_zone.replace(system);
+                        view.state.clock_zone.replace(clock);
+                        (view.redraw)();
                     }
+                },
+            );
+            return;
+        }
+        let ticket = self.begin();
+        let zones = self.zones.borrow().clone();
+        let weak = Rc::downgrade(self);
+        self.rt.spawn_on_main(
+            async move { tokio::task::spawn_blocking(move || Reading::load(zones)).await },
+            move |result| {
+                let Some(this) = weak.upgrade().filter(|v| v.revision.get() == ticket) else { return };
+                this.busy.set(false);
+                let Ok(reading) = result else {
+                    this.source.take();
+                    this.host.take();
+                    this.render();
+                    this.message(tr(loc, "无法核实时区，请刷新。", "Could not verify time zones. Refresh to try again."), true);
+                    return;
+                };
+                let fallback = if let Err(err) = &reading.source {
+                    (language_error(loc, *err), true)
+                } else if !reading.host.can_change() {
+                    (tr(loc, "系统时区来自自定义文件或无法识别。已保留原文件，仍可单独设置时钟。",
+                        "The system time zone uses a custom or unrecognized file. You can still set the clock separately."), true)
+                } else if reading.repaired {
+                    (tr(loc, "已保存的时钟时区不可用，暂时跟随系统。可重新选择时区。",
+                        "The saved clock zone is unavailable. The clock follows the system until you choose another zone."), true)
+                } else {
+                    (tr(loc, "系统时区影响所有用户。独立时钟仅用于状态栏、日历和锁屏。",
+                        "The system time zone affects everyone. An independent clock affects the bar, calendar and lock screen."), false)
+                };
+                this.install(reading);
+                if let Some((text, error)) = feedback { this.message(&text, error); }
+                else { this.message(fallback.0, fallback.1); }
+            },
+        );
+    }
+
+    fn install(&self, reading: Reading) {
+        self.state.updating_ui.set(true);
+        let refs = reading.zones.iter().map(String::as_str).collect::<Vec<_>>();
+        let model = gtk4::StringList::new(&refs);
+        self.bar.bar_dropdown.set_model(Some(&model));
+        self.sys.sys_dropdown.set_model(Some(&model));
+        self.zones.replace(reading.zones);
+        let name = reading.host.name().unwrap_or_default().to_owned();
+        self.state.selected_sys_tz.replace(name.clone());
+        self.state.active_sys_tz.replace(name);
+        self.state.clock_sync_state.set(reading.sync);
+        self.state.active_clock_tz.replace(reading.clock);
+        self.state.system_zone.replace(reading.system_zone);
+        self.state.clock_zone.replace(reading.clock_zone);
+        self.source.replace(reading.source.ok());
+        self.host.replace(Some(reading.host));
+        self.render();
+        (self.redraw)();
+    }
+
+    fn render(&self) {
+        let state = &self.state;
+        state.updating_ui.set(true);
+        let zones = self.zones.borrow();
+        let available = !self.busy.get() && !self.rt.read_only_mode;
+        let host = self.host.borrow();
+        let system = available && host.as_ref().is_some_and(SystemTimezone::can_change);
+        let selected = state.selected_sys_tz.borrow();
+        self.sys.refresh.set_sensitive(available);
+        self.sys.sys_dropdown.set_sensitive(system);
+        self.sys.apply_sys_btn.set_sensitive(
+            system && *selected != *state.active_sys_tz.borrow() && zones.contains(&selected),
+        );
+        self.sys.undo.set_sensitive(
+            system
+                && self
+                    .rt
+                    .timezone_undo
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(expected, _)| Some(expected) == host.as_ref()),
+        );
+        select(
+            &self.sys.sys_dropdown,
+            &self.sys.sys_pill_buttons,
+            &selected,
+            &zones,
+        );
+        if !system {
+            for (_, weak) in self.sys.sys_pill_buttons.iter() {
+                if let Some(button) = weak.upgrade() {
+                    button.set_sensitive(false);
                 }
             }
-        });
+        }
+        let source = self.source.borrow();
+        let clock = available && source.is_some() && !zones.is_empty();
+        let sync = state.clock_sync_state.get();
+        self.bar.sync_switch.set_sensitive(clock);
+        self.bar.sync_switch.set_active(sync);
+        self.bar.sync_switch.set_state(sync);
+        self.bar.manual_box.set_sensitive(clock && !sync);
+        self.bar.undo.set_sensitive(
+            available
+                && source.as_ref().is_some_and(|doc| {
+                    doc.undo_preview()
+                        .is_some_and(|old| old.ui_language == doc.values().ui_language)
+                }),
+        );
+        select(
+            &self.bar.bar_dropdown,
+            &self.bar.bar_pill_buttons,
+            &state.active_clock_tz.borrow(),
+            &zones,
+        );
+        state.updating_ui.set(false);
     }
 }

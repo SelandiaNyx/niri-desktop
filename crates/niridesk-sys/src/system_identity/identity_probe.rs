@@ -25,7 +25,7 @@ use crate::system_ops::SystemOpsError;
 
 use super::keybinds_codec::is_bidi_format_char;
 
-const IDENTITY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+use super::timedated::{self, Activation};
 const IDENTITY_MUTATE_TIMEOUT: Duration = Duration::from_secs(30);
 const IDENTITY_FILE_MAX_BYTES: usize = 64 * 1024;
 const IDENTITY_VALUE_MAX_CHARS: usize = 256;
@@ -241,41 +241,6 @@ pub(super) fn read_first_nonempty(paths: &[&str]) -> Option<String> {
     None
 }
 
-async fn probe_timedate1_ntp_dbus() -> (Option<bool>, Option<bool>) {
-    let Ok(Ok(conn)) = tokio::time::timeout(IDENTITY_PROBE_TIMEOUT, zbus::Connection::system()).await
-    else {
-        return (None, None);
-    };
-    let Ok(Ok(proxy)) = tokio::time::timeout(
-        IDENTITY_PROBE_TIMEOUT,
-        zbus::Proxy::new(
-            &conn,
-            "org.freedesktop.timedate1",
-            "/org/freedesktop/timedate1",
-            "org.freedesktop.timedate1",
-        ),
-    )
-    .await
-    else {
-        return (None, None);
-    };
-    let ntp_enabled = tokio::time::timeout(
-        IDENTITY_PROBE_TIMEOUT,
-        proxy.get_property::<bool>("NTP"),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok);
-    let ntp_synchronized = tokio::time::timeout(
-        IDENTITY_PROBE_TIMEOUT,
-        proxy.get_property::<bool>("NTPSynchronized"),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok);
-    (ntp_enabled, ntp_synchronized)
-}
-
 /// Probe universal system identity, kernel release, CPU architecture, system locale, and NTP
 /// synchronization state without blocking or failing on missing services.
 pub async fn probe_system_identity() -> SystemIdentityInfo {
@@ -318,7 +283,7 @@ pub async fn probe_system_identity() -> SystemIdentityInfo {
     });
 
     let (fs_res, (ntp_enabled, ntp_synchronized)) =
-        tokio::join!(fs_fut, probe_timedate1_ntp_dbus());
+        tokio::join!(fs_fut, timedated::status(Activation::Passive));
 
     let (hostname, os_pretty_name, kernel_release, system_locale) = fs_res.unwrap_or_else(|_| {
         (
@@ -438,21 +403,12 @@ pub async fn set_system_hostname(hostname: &str) -> Result<(), SystemOpsError> {
 /// Enable or disable NTP network time synchronization via `zbus` `org.freedesktop.timedate1.SetNTP` (30s timeout).
 pub async fn set_ntp_sync(enabled: bool) -> Result<(), SystemOpsError> {
     let fut = async {
-        let conn = zbus::Connection::system()
-            .await
-            .map_err(|e| classify_dbus_identity_error(e, "connect system bus"))?;
-        let proxy = zbus::Proxy::new(
-            &conn,
-            "org.freedesktop.timedate1",
-            "/org/freedesktop/timedate1",
-            "org.freedesktop.timedate1",
-        )
-        .await
-        .map_err(|e| classify_dbus_identity_error(e, "timedate1 proxy"))?;
-        proxy
-            .call::<_, _, ()>("SetNTP", &(enabled, true))
-            .await
-            .map_err(|e| classify_dbus_identity_error(e, "SetNTP"))
+        let client = timedated::proxy(Activation::Requested)
+            .await.map_err(|_| SystemOpsError::CommandFailed("timedated unavailable".into()))?;
+        client.call_with_flags::<_, _, ()>(
+            "SetNTP", zbus::proxy::MethodFlags::NO_AUTO_START, &(enabled, true)
+        ).await.map_err(|e| classify_dbus_identity_error(e, "SetNTP"))?
+            .ok_or_else(|| SystemOpsError::CommandFailed("missing SetNTP reply".into()))
     };
     tokio::time::timeout(IDENTITY_MUTATE_TIMEOUT, fut)
         .await

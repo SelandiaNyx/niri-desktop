@@ -126,11 +126,14 @@ impl StudioRuntime {
 
         self.tokio_rt.spawn(async move {
             let _guard = write_lock.lock().await;
-            if let Some(targets) = resolve_xdg_theme_targets()
-                && let Err(err) =
-                    write_cross_app_themes_pair(&dark_theme, &light_theme, dark, &targets, scale)
-            {
-                tracing::warn!(?err, "failed writing 9-app cross-ecosystem themes");
+            if let Some(targets) = resolve_xdg_theme_targets() {
+                match write_cross_app_themes_pair(&dark_theme, &light_theme, dark, &targets, scale) {
+                    Ok(_) => {
+                        #[cfg(not(test))]
+                        niridesk_sys::fcitx5_manager::notify_fcitx5_theme_updated();
+                    }
+                    Err(err) => tracing::warn!(?err, "failed writing 9-app cross-ecosystem themes"),
+                }
             }
 
             snapshot.save_to_default_path();
@@ -211,6 +214,10 @@ impl StudioRuntime {
 
                     snapshot.save_to_default_path();
 
+                    #[cfg(not(test))]
+                    if write_err.is_none() {
+                        niridesk_sys::fcitx5_manager::notify_fcitx5_theme_updated();
+                    }
                     evaluate_eco_targets(&targets, write_err.as_deref())
                 })
                 .await

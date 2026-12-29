@@ -85,6 +85,10 @@ pub struct StudioRuntime {
     pub(crate) applications: Rc<Library>,
     pub read_only_mode: bool,
     pub theme_state: Rc<RefCell<ActiveThemeConfig>>,
+    /// Keep a checked reverse action across card rebuilds in this window.
+    /// No host metadata or authorization token is persisted to user JSON.
+    pub(crate) timezone_changing: Rc<std::cell::Cell<bool>>,
+    pub(crate) timezone_undo: Rc<RefCell<Option<(niridesk_sys::SystemTimezone, String)>>>,
     pub(super) services: Arc<StudioServices>,
 }
 
@@ -115,6 +119,8 @@ impl PreparedStudio {
             std::mem::take(&mut self.initial.desktop_index),
         );
         let runtime = StudioRuntime {
+            timezone_changing: Rc::default(),
+            timezone_undo: Rc::default(),
             applications,
             read_only_mode: self.read_only_mode,
             theme_state: Rc::new(RefCell::new(self.theme)),

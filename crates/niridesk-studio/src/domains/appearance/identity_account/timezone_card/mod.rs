@@ -42,7 +42,7 @@ pub(in crate::domains::appearance) fn build_timezone_card(
     );
     let all_zones = Rc::new(resolved.available_zones);
 
-    let widgets = layout::build_card_layout(runtime, resolved.sync_system_tz, loc);
+    let widgets = layout::build_card_layout(runtime.read_only_mode, resolved.sync_system_tz, loc);
 
     let tz_status_lbl = attach_dual_timezone_section(
         runtime,

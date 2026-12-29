@@ -275,7 +275,7 @@ fn active_theme_config_clamps_bounds_and_builds_reload_request() {
             assert_eq!(eye_care.as_deref(), Some(EyeCareMode::NightWarm.as_str()));
             assert_eq!(corner_profile.as_deref(), Some(CornerProfile::ArchitecturalCrisp.as_str()));
             assert_eq!(rail_edge, Some(DockEdge::Right));
-            assert_eq!(locale, Some(UiLocale::EnUs));
+            assert_eq!(locale, None, "theme reload must leave the language alone");
             assert_eq!(opacity_override, Some(MIN_OPACITY_OVERRIDE));
             assert_eq!(font_scale, Some(MAX_FONT_SCALE));
             assert_eq!(reduced_motion, Some(true));

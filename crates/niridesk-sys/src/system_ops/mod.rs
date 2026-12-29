@@ -24,8 +24,8 @@ pub mod gaming_and_affinity;
 pub mod health_audit;
 pub mod kdl_and_prefs;
 pub mod keyring_audit;
-pub(crate) mod pam_audit;
 pub mod notification_rules;
+pub(crate) mod pam_audit;
 pub mod storage_and_packages;
 
 use std::env;
@@ -97,11 +97,7 @@ pub(crate) fn default_true_val() -> bool {
     true
 }
 
-pub(crate) fn atomic_write_file(
-    target: &Path,
-    bytes: &[u8],
-    mode: u32,
-) -> std::io::Result<()> {
+pub(crate) fn atomic_write_file(target: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
     // Delegate to `fs_safe::atomic_write_bytes_strict` with `reject_symlink_target = false`
     // intentionally ONLY for dotfile-symlink-compatible user configs (e.g., Stow/chezmoi).
     // NiriDesk-owned state, snapshots, staging, and drop-ins MUST call
@@ -180,7 +176,10 @@ fn copy_kdl_tree_inner(
         return Ok(());
     }
     fs::create_dir_all(dst_root)?;
-    for entry in fs::read_dir(src_root)?.take(MAX_KDL_TREE_SCAN_PER_DIR).flatten() {
+    for entry in fs::read_dir(src_root)?
+        .take(MAX_KDL_TREE_SCAN_PER_DIR)
+        .flatten()
+    {
         if *files_copied >= MAX_KDL_TREE_FILES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -200,11 +199,8 @@ fn copy_kdl_tree_inner(
         if meta.is_dir() {
             copy_kdl_tree_inner(&path, &dst, depth + 1, visited, files_copied)?;
         } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("kdl") {
-            let bytes = crate::fs_safe::read_bytes_bounded_strict(
-                &path,
-                MAX_KDL_COPY_FILE_BYTES,
-                false,
-            )?;
+            let bytes =
+                crate::fs_safe::read_bytes_bounded_strict(&path, MAX_KDL_COPY_FILE_BYTES, false)?;
             crate::fs_safe::atomic_write_bytes_strict(&dst, &bytes, 0o600, true)?;
             *files_copied += 1;
         }
@@ -234,7 +230,14 @@ pub(crate) fn resolve_installed_terminal_exec_argv() -> Result<Vec<String>, Syst
             return Ok(argv);
         }
     }
-    for bin in ["alacritty", "kitty", "foot", "ghostty", "wezterm", "konsole"] {
+    for bin in [
+        "alacritty",
+        "kitty",
+        "foot",
+        "ghostty",
+        "wezterm",
+        "konsole",
+    ] {
         if command_in_path(bin) {
             let mut argv = vec![bin.to_string()];
             argv.extend(map_flags(bin).iter().map(|s| (*s).to_string()));
@@ -261,9 +264,13 @@ pub(crate) use config_manager::{
     write_staged_polkit_file,
 };
 
+pub use bootstrap_tier::{
+    BOOTSTRAP_PROFILE_FILENAME, BootstrapProfileRecord, BootstrapProfileTier,
+    load_bootstrap_profile,
+};
 pub use config_manager::{
-    ConfigBackupMeta, ConfigCatalogEntry, ConfigCategory, ConfigDocument, ConfigFilesManager, ConfigSyntaxKind,
-    generate_unified_diff,
+    ConfigBackupMeta, ConfigCatalogEntry, ConfigCategory, ConfigDocument, ConfigFilesManager,
+    ConfigSyntaxKind, generate_unified_diff,
 };
 pub use gaming_and_affinity::{
     CpuCoreClass, CpuTopologyInfo, GamingSchedulerStatus, LogicalCpuInfo, MangoHudPosition,
@@ -277,39 +284,34 @@ pub use gaming_and_affinity::{
     set_cpu_affinity_pref, set_gpu_app_routing_pref, terminate_user_process,
     update_waydroid_lxc_cpuset_text, waydroid_cpu, waydroid_subapp_android_package,
 };
-pub use bootstrap_tier::{
-    BOOTSTRAP_PROFILE_FILENAME, BootstrapProfileRecord, BootstrapProfileTier,
-    load_bootstrap_profile,
-};
 pub use health_audit::{
     AuditSeverity, FactoryResetOutcome, HealthAuditItem, SystemHealthAuditReport,
     restore_factory_defaults_transactional, run_seven_layer_health_audit,
 };
 pub use kdl_and_prefs::{
     AppearanceConfigFile, DefaultAppRole, DesktopSettingsKdl, GesturesSettingsKdl,
-    InputSettingsKdl, LanguageConfigFile, OverviewSettingsKdl, is_valid_iana_timezone,
-    list_available_timezones, query_default_apps, read_system_timezone, set_default_app,
-    set_system_timezone,
+    InputSettingsKdl, LanguageConfigFile, LanguageDocument, OverviewSettingsKdl, SystemTimezone,
+    TimezoneError, is_valid_iana_timezone, list_available_timezones, query_default_apps,
+    read_system_timezone, set_default_app,
 };
 pub use keyring_audit::{
     KeyringAuditReport, KeyringPamStatus, KeyringUnlockState, classify_keyring_state,
     default_login_keyring_file_path, probe_keyring_audit,
 };
-pub use pam_audit::PamRuleState;
 pub use notification_rules::{
     NotificationEvalInput, NotificationRule, NotificationRuleAction, NotificationRuleDecision,
     NotificationRuleEngine, validate_notification_regex,
 };
+pub use pam_audit::PamRuleState;
 pub(crate) use storage_and_packages::check_updates;
 pub use storage_and_packages::{
-    ArchPackageReport, RepositoryUpdateStatus, ContainerVirtReport, InstalledPackageInfo, JournalLogEntry,
-    JournalLogFilter, OptionalToolInfo, RemoteSecurityReport, RemovableDriveInfo, SafeCacheTarget,
-    StorageOverview, SystemdServiceInfo, SystemdUnitAction, UserCacheInspection,
-    clean_specific_cache_dir,
-    clean_user_cache, control_systemd_user_unit, detect_optional_tools, inspect_user_caches,
-    list_systemd_services, parse_journalctl_json_lines, parse_pacman_desc_entry,
-    parse_ufw_conf_enabled, probe_arch_packages, probe_containers_and_virt,
-    probe_remote_and_security, probe_storage_overview, query_journalctl_logs,
-    sanitize_journal_message, systemctl_is_active,
+    ArchPackageReport, ContainerVirtReport, InstalledPackageInfo, JournalLogEntry,
+    JournalLogFilter, OptionalToolInfo, RemoteSecurityReport, RemovableDriveInfo,
+    RepositoryUpdateStatus, SafeCacheTarget, StorageOverview, SystemdServiceInfo,
+    SystemdUnitAction, UserCacheInspection, clean_specific_cache_dir, clean_user_cache,
+    control_systemd_user_unit, detect_optional_tools, inspect_user_caches, list_systemd_services,
+    parse_journalctl_json_lines, parse_pacman_desc_entry, parse_ufw_conf_enabled,
+    probe_arch_packages, probe_containers_and_virt, probe_remote_and_security,
+    probe_storage_overview, query_journalctl_logs, sanitize_journal_message, systemctl_is_active,
     udisks2_mount_removable, udisks2_unmount_removable, unescape_proc_mounts_field,
 };

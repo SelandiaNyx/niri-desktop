@@ -37,7 +37,7 @@ use tokio::sync::oneshot;
 use super::monkey_probe::execute_monkey_probe;
 use crate::daemon::ShellCoordinator;
 use crate::daemon::theme_engine::ThemeUpdateParams;
-use crate::daemon::theme_engine::preferences::Reply;
+use crate::daemon::theme_engine::preferences::{LanguageTask, Reply};
 use crate::daemon::ui_events::handle_ui_event;
 use crate::state::UiEvent;
 
@@ -62,6 +62,16 @@ pub(in crate::daemon) fn handle_ipc_call(
 ) -> Option<DaemonResponse> {
     if request == DaemonRequest::reload_theme_simple(None, None) && !rc.borrow().model.ephemeral {
         let _ = rc.borrow_mut().queue_desktop_reload(Reply(reply.take()));
+        return None;
+    }
+    if let DaemonRequest::SetLocale { locale } = request
+        && !rc.borrow().model.ephemeral
+    {
+        rc.borrow_mut().queue_language(LanguageTask::Locale(locale), Reply(reply.take()));
+        return None;
+    }
+    if request == DaemonRequest::ReloadLanguage {
+        rc.borrow_mut().queue_language(LanguageTask::Reload, Reply(reply.take()));
         return None;
     }
     if let DaemonRequest::SetClockTimezone { sync_with_system, timezone } = request {
@@ -440,6 +450,10 @@ pub(in crate::daemon) fn handle_ipc_request(
             }
         }
         DaemonRequest::ToggleOverview => clock_cast_workspace::handle_toggle_overview(rc_coord),
+        DaemonRequest::ReloadLanguage => {
+            rc_coord.borrow_mut().queue_language(LanguageTask::Reload, Reply::default());
+            DaemonResponse::Ack { message: "language reload queued".into() }
+        }
     };
 
     elapsed_us_and_record(rc_coord, started);

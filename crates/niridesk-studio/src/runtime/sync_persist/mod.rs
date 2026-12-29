@@ -16,7 +16,7 @@
 //!   with explicit timeouts, and contain zero `.unwrap()`/`.expect()` in production paths.
 
 mod atomic_json;
-mod locale_timezone;
+pub(crate) mod locale_timezone;
 mod shell_prefs;
 mod theme_sync;
 

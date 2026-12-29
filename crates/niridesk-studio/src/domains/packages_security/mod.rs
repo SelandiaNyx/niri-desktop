@@ -36,6 +36,7 @@ mod flatpak_sandbox;
 pub(in crate::domains) use application_hub::ApplicationHub;
 mod installed_autostart;
 mod package_actions;
+pub(in crate::domains) use package_actions::review_install;
 mod passkey_vault;
 mod repo_upgrade;
 mod shared;

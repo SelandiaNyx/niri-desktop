@@ -9,6 +9,8 @@
 
 mod tier1_sections;
 mod tier2_sections;
+#[cfg(test)]
+mod tests;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -25,19 +27,23 @@ use super::tier2_actions::wire_tier2_actions;
 use crate::domains::{DomainCoordinator, build_section_card};
 use crate::runtime::StudioRuntime;
 
+fn frame(loc:UiLocale)->(gtk4::Box,gtk4::Box,gtk4::Box){
+    build_section_card(
+        tr(loc, "Fcitx5 输入法控制中心", "Fcitx5 Input Method Studio"),
+        Some(tr(
+            loc,
+            "安装拼音或中州韵，设置当前组、快捷键、候选窗和浏览器输入支持。",
+            "Install Pinyin or Rime and manage the active group, shortcuts, candidate window and browser input.",
+        )),
+    )
+}
+
 pub(in crate::domains::display_input) fn build_fcitx5_studio_card(
     runtime: &StudioRuntime,
     coord: &DomainCoordinator,
     loc: UiLocale,
 ) -> gtk4::Box {
-    let (card, actions, body) = build_section_card(
-        tr(loc, "Fcitx5 输入法控制中心", "Fcitx5 Input Method Studio"),
-        Some(tr(
-            loc,
-            "一键安装并配好中文拼音或中州韵方案，精细调节输入法顺序、切换快捷键、候选框外观与 Wayland 输入协议。",
-            "One-click setup for Chinese Pinyin or Rime bundles, plus active IM order, trigger hotkeys, candidate panel styling, and Wayland IME.",
-        )),
-    );
+    let (card,actions,body)=frame(loc);
 
     let ro = runtime.read_only_mode;
     let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
@@ -53,6 +59,7 @@ pub(in crate::domains::display_input) fn build_fcitx5_studio_card(
     let theme_options: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     let add_im_candidates: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     let refresh_hook: RefreshHook = Rc::new(RefCell::new(None));
+    let changes = super::review::Actions::connect(&card,&body,runtime,coord,loc,busy.clone(),&refresh_hook);
 
     let t2 = tier2_sections::build_tier2_sections(
         &body,
@@ -66,6 +73,7 @@ pub(in crate::domains::display_input) fn build_fcitx5_studio_card(
 
     let ui = Fcitx5Ui {
         card,
+        changes,
         status_badge: t1.status_badge,
         refresh_btn: t1.refresh_btn,
         reload_btn: t1.reload_btn,
@@ -119,7 +127,7 @@ pub(in crate::domains::display_input) fn build_fcitx5_studio_card(
     };
     let trigger_probe = wire_snapshot_and_probe(&ui, runtime, coord, loc);
     wire_tier1_actions(&ui, &trigger_probe, runtime, coord, loc);
-    wire_tier2_actions(&ui, runtime, coord, loc);
+    wire_tier2_actions(&ui);
     trigger_probe();
     ui.card
 }

@@ -41,6 +41,9 @@ pub(in crate::runtime) fn evaluate_eco_targets(
     targets: &ThemeTargetPaths,
     write_err: Option<&str>,
 ) -> Vec<(&'static str, EcoSyncState)> {
+    // Only the resource bundle is theme-managed. The user's preference
+    // file may intentionally be absent or point to a different theme.
+    let fcitx_theme = targets.fcitx5_theme_dir.join("theme.conf");
     let items: [(&'static str, &Path, bool); 9] = [
         ("Niri", &targets.niri_theme_kdl, command_exists_in_path("niri")),
         ("GTK3/GTK4", &targets.gtk4_css, true),
@@ -58,7 +61,7 @@ pub(in crate::runtime) fn evaluate_eco_targets(
         ),
         (
             "Fcitx5",
-            &targets.fcitx5_classicui_conf,
+            &fcitx_theme,
             command_exists_in_path("fcitx5"),
         ),
         ("btop", &targets.btop_theme, command_exists_in_path("btop")),

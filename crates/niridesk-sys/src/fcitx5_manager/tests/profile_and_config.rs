@@ -200,7 +200,8 @@ fn profile_last_keyboard_guard_handles_empty_dedup_custom_layout_and_stale_items
 fn pinyin_and_cloudpinyin_codecs_preserve_comments_sections_and_normalize_backend() {
     let default_cfg = parse_fcitx5_pinyin_config(None, None, false);
     assert!(!default_cfg.pinyin_available);
-    assert_eq!(default_cfg.cloud_backend, "Baidu");
+    assert!(!default_cfg.cloud_pinyin_enabled);
+    assert!(default_cfg.cloud_backend.is_empty());
     assert_eq!(default_cfg.page_size, 7);
 
     let existing_pinyin = concat!(
@@ -253,7 +254,7 @@ fn pinyin_and_cloudpinyin_codecs_preserve_comments_sections_and_normalize_backen
     assert!(p_out.contains("[ForgetWord]\n0=Control+7\n"));
     assert!(c_out.contains("# cloud header\n"));
     assert!(c_out.contains("MinimumPinyinLength=4\n"));
-    assert!(c_out.contains("Backend=GoogleCN\n"));
+    assert_eq!(c_out,existing_cloud);
     assert!(c_out.contains("[Extra]\nProxy=http://127.0.0.1:8080\n"));
 
     let injected = Fcitx5PinyinConfig {
@@ -262,7 +263,10 @@ fn pinyin_and_cloudpinyin_codecs_preserve_comments_sections_and_normalize_backen
         ..Default::default()
     };
     let (_, c_sanitized) = render_fcitx5_pinyin_configs("", "", &injected).unwrap();
-    assert_eq!(c_sanitized, "Backend=Baidu\n");
+    assert_eq!(c_sanitized, "");
+    assert!(render_fcitx5_pinyin_configs("", "", &Fcitx5PinyinConfig{
+        cloud_pinyin_enabled:true,..injected.clone()
+    }).is_err());
     assert_eq!(injected.sanitized().unwrap().page_size, 3);
 
     let sectioned_cloud = "# Backend=Ignored\n[CloudPinyin]\nBackend=google\u{202E}\x07\n";
@@ -305,7 +309,12 @@ fn save_ops_reject_symlink_targets_and_skip_unchanged_backups() {
         set_electron_wayland_ime_flags_in(&cfg, &bak, true),
         Err(SystemOpsError::PermissionDenied(_))
     ));
-    assert!(set_electron_wayland_ime_flags_in(&cfg, &bak, false).is_ok());
+    assert!(matches!(
+        set_electron_wayland_ime_flags_in(&cfg, &bak, false),
+        Err(SystemOpsError::PermissionDenied(_))
+    ));
+    assert!(!cfg.join("chromium-flags.conf").exists());
+    assert!(!cfg.join("chrome-flags.conf").exists());
     assert_eq!(fs::read_to_string(&secret).unwrap(), "do-not-touch");
 
     let clean_cfg = stage.0.join("clean-config");

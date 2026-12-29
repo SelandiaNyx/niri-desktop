@@ -16,7 +16,7 @@ mod sync_capture;
 mod trust;
 pub(crate) use config::{apply_config, apply_live_config};
 pub use sync_capture::run_command_output_bounded_sync;
-pub(crate) use trust::trusted_executable;
+pub(crate) use trust::{trusted_accounts_helper, trusted_executable};
 
 use std::io::{self, Read};
 use std::path::Path;
