@@ -76,10 +76,15 @@ pub fn version(scope: &str, image: Option<&Snapshot>) -> String {
 }
 
 pub fn content(scope: &str, text: Option<&str>) -> String {
+    content_bytes(scope, text.map(str::as_bytes))
+}
+
+/// Bind the exact reviewed data without a lossy binary-to-text conversion.
+pub fn content_bytes(scope: &str, bytes: Option<&[u8]>) -> String {
     let mut ctx = start("content", scope);
     // Absence and an empty file must remain distinguishable, including undo.
-    if let Some(text) = text {
-        add(&mut ctx, text.as_bytes());
+    if let Some(data) = bytes {
+        add(&mut ctx, data);
     }
     hex(ctx.finish().as_ref())
 }

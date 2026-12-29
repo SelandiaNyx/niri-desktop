@@ -8,9 +8,7 @@ mod desktop_entries;
 mod tests;
 
 pub use crate::app_store_and_netsec::host_controls::{
-    ALLOWED_CONTAINER_RUNTIME_UNITS, HostFirewallBackend, build_host_firewall_toggle_command,
-    control_container_runtime_via_polkit, detect_installed_host_firewall,
-    probe_podman_socket_active, toggle_host_firewall_via_polkit,
+    ALLOWED_CONTAINER_RUNTIME_UNITS, HostFirewallBackend,
 };
 pub use desktop_entries::{
     AutostartEntry, AutostartRestriction, default_system_autostart_dir, default_user_autostart_dir,

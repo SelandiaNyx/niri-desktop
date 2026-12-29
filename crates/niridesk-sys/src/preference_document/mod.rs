@@ -1,5 +1,5 @@
-//! Worker-only storage shared by the appearance, night-light and performance
-//! editors. Only three files under the trusted NiriDesk state root are accepted.
+//! Worker-only storage shared by the appearance, day/night, night light, idle timers and performance
+//! editors. Only known files under the trusted NiriDesk state root are accepted.
 //! Each file has independent history. Raw JSON stays private to typed editors.
 //! This layer never chooses live settings, sends IPC or touches hardware.
 
@@ -8,7 +8,13 @@ pub use appearance::AppearanceDocument;
 mod fields;
 mod night;
 pub use night::NightLightDocument;
+mod schedule;
+pub use schedule::{DayNightDocument, DayNightMode, DayNightSettings};
+pub(crate) mod defaults;
+mod power;
+pub use power::{PowerTimer, PowerTimersDocument};
 mod storage;
+pub(crate) use storage::writable_root;
 #[cfg(test)]
 mod tests;
 
@@ -18,7 +24,7 @@ use std::{
 };
 
 use crate::fs_safe::transaction::Snapshot;
-use niridesk_config::history::Receipt;
+use niridesk_config::{history::Receipt, proof};
 
 const LIMIT: usize = 256 * 1024;
 const EMPTY: &str = "{}\n";
@@ -26,16 +32,20 @@ const EMPTY: &str = "{}\n";
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum File {
     Appearance,
+    DayNight,
     NightLight,
     Performance,
+    Power,
 }
 
 impl File {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
+            Self::DayNight => "day-night-schedule.json",
             Self::Appearance => "appearance.json",
             Self::NightLight => "night-light.json",
             Self::Performance => "performance.json",
+            Self::Power => "power.json",
         }
     }
 }
@@ -55,6 +65,24 @@ pub(crate) struct Document {
 }
 
 impl Document {
+    /// Bind a reload to one exact reviewed file under one state root. Owners
+    /// remain the filesystem and the existing peer credential checks. This
+    /// fingerprint is a freshness check, never a capability or an identity.
+    fn revision(&self) -> [u8; 32] {
+        let name = self.file.name();
+        let scope = proof::scope_key(name, &self.root.join(name));
+        let version = proof::version(&scope, self.snapshot.as_ref());
+        let mut state = ring::digest::Context::new(&ring::digest::SHA256);
+        state.update(version.as_bytes());
+        if let Some((dev, ino)) = self.root_id {
+            state.update(&dev.to_be_bytes());
+            state.update(&ino.to_be_bytes());
+        }
+        let mut out = [0; 32];
+        out.copy_from_slice(state.finish().as_ref());
+        out
+    }
+
     pub(crate) fn raw(&self) -> &str {
         &self.text
     }
@@ -78,12 +106,21 @@ impl Document {
     /// compares its displayed values before this call. Never implicitly rebase
     /// a stale edit or consume the previous receipt on a no-op.
     pub(crate) fn patch(&self, changes: &[(&str, String)]) -> io::Result<Self> {
+        self.patch_if_current(changes, None)
+    }
+
+    fn patch_if_current(
+        &self,
+        changes: &[(&str, String)],
+        plan: Option<[u8; 32]>,
+    ) -> io::Result<Self> {
+        self.verify_schedule(plan)?;
         let next = fields::render(self.file, self.raw(), changes)?;
         if next == self.raw() {
             self.check_current()?;
             return Ok(self.clone());
         }
-        self.publish(Some(&next), None)
+        self.publish(Some(&next), None, plan)
     }
 
     /// The absence of an original file is projected as defaults. The receipt
@@ -102,6 +139,6 @@ impl Document {
 
     pub(crate) fn undo(&self) -> io::Result<Self> {
         let receipt = self.undo.as_ref().ok_or(ErrorKind::NotFound)?;
-        self.publish(receipt.original(), Some(receipt))
+        self.publish(receipt.original(), Some(receipt), None)
     }
 }

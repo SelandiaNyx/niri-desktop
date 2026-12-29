@@ -77,7 +77,9 @@ impl ShellCoordinator {
             self.osd.set_reduced_motion(u.resolved.reduced_motion);
             self.model.snapshot.active_theme_preset = u.resolved.preset_id.clone();
             self.model.snapshot.dark_mode = u.dark;
-            if !self.model.ephemeral && !u.full_reload && u.prev_dark != u.dark {
+            // Reloading a newly hand-edited palette counts as a manual
+            // choice too. A following scheduler refresh must respect it.
+            if !self.model.ephemeral && u.prev_dark != u.dark {
                 notify_manual_polarity_change(u.dark);
             }
             // A reload already installed the exact stored projection. Resolving

@@ -1,184 +1,406 @@
-//! Read-only application theme inventory for the appearance-ecosystem card.
-//! Rechecking the targets must never publish files, including in a preview.
-//! Font and pointer controls have their own confirmation paths.
+//! Existing appearance-ecosystem card. The tile grid narrows a fixed chooser.
+//! A worker captures the selected resource, source revision and both diffs.
+//! Confirmation can consume only that exact generation. No follow-on writes
+//! after a conflict. A page rebuild invalidates all old confirmations.
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
-use gtk4::prelude::*;
-use niridesk_design::tr;
-use niridesk_ipc::UiLocale;
-
-use crate::domains::{
-    BadgeKind, DomainCoordinator, append_tile_to_grid, build_section_card, build_tile_grid,
-    configure_ellipsize, set_badge_state, set_pointer,
-};
-use crate::runtime::{EcoSyncState, StudioRuntime};
+mod copy;
+mod dialog;
+#[cfg(test)]
+mod tests;
+mod widgets;
 
 use super::super::AppearanceSyncHooks;
+use crate::{
+    domains::DomainCoordinator,
+    runtime::{AppearanceStatus, StudioRuntime, inspect_publication},
+};
+use gtk4::prelude::*;
+use libadwaita::prelude::*;
+use niridesk_design::tr;
+use niridesk_ipc::UiLocale;
+use niridesk_sys::{
+    AppearanceDocument,
+    theme_publication::{Issue, Review, Selection, Target},
+};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
+use widgets::Widgets;
 
-/// Build Card `"appearance-ecosystem"` for the 9-app cross-ecosystem theme sync matrix.
-pub(in crate::domains::appearance) fn build_ecosystem_sync_card(
-    runtime: &StudioRuntime,
-    coord: &DomainCoordinator,
-    hooks: &AppearanceSyncHooks,
-    loc: UiLocale,
-) -> gtk4::Box {
-    let (eco_card, eco_actions, eco_body) = build_section_card(
-        tr(loc, "跨生态应用主题同步", "Cross-Ecosystem Theme Sync"),
-        Some(tr(
-            loc,
-            "切换桌面外观时不会改写应用配置。检查各项当前状态。",
-            "Changing desktop appearance leaves application settings untouched. Check their current status here.",
-        )),
-    );
+#[derive(Clone, Copy)]
+enum Change {
+    Apply(bool),
+    Undo,
+    Stop,
+}
 
-    let sync_now_btn = gtk4::Button::with_label(tr(loc, "重新检查", "Check Again"));
-    sync_now_btn.add_css_class("nd-action-primary");
-    set_pointer(&sync_now_btn);
-    eco_actions.append(&sync_now_btn);
+struct Snapshot {
+    selection: Selection,
+    review: Result<Review, Issue>,
+    diff: String,
+    reverse: String,
+}
 
-    let eco_targets = [
-        "Niri",
-        "GTK3/GTK4",
-        "Qt6/KDE",
-        "Alacritty",
-        "Fcitx5",
-        "btop",
-        "cava",
-        "mpv",
-        "Fish",
-    ];
-    let eco_flow = build_tile_grid(5);
-    eco_flow.set_min_children_per_line(3);
-
-    let eco_chip_labels: Rc<RefCell<Vec<(&'static str, gtk4::Label)>>> =
-        Rc::new(RefCell::new(Vec::new()));
-    for target_name in eco_targets {
-        let chip = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        chip.add_css_class("nd-tile");
-        let name_lbl = gtk4::Label::new(Some(target_name));
-        name_lbl.add_css_class("nd-row-title");
-        name_lbl.set_halign(gtk4::Align::Start);
-        name_lbl.set_hexpand(true);
-        name_lbl.set_width_chars(1);
-        configure_ellipsize(&name_lbl, 12);
-        let status_lbl = gtk4::Label::new(Some(tr(loc, "检测中…", "Checking…")));
-        status_lbl.add_css_class("nd-badge");
-        chip.append(&name_lbl);
-        chip.append(&status_lbl);
-        append_tile_to_grid(&eco_flow, &chip, 140);
-        eco_chip_labels
-            .borrow_mut()
-            .push((target_name, status_lbl));
+impl Snapshot {
+    fn read(
+        target: Target,
+        doc: Option<Arc<AppearanceDocument>>,
+        scale: f64,
+    ) -> Result<Self, Issue> {
+        let selection = Selection::open(target)?;
+        let review = match doc {
+            Some(d) => inspect_publication(&d, &selection, scale),
+            None => selection.recovery(),
+        };
+        let mut diff = String::new();
+        let mut reverse = String::new();
+        if let Ok(view) = &review {
+            if view.changed() {
+                diff = view.preview(false)?;
+            }
+            if view.can_undo() {
+                reverse = view.preview(true)?;
+            }
+        }
+        Ok(Self {
+            selection,
+            review,
+            diff,
+            reverse,
+        })
     }
 
-    let sync_status_lbl = gtk4::Label::new(Some(tr(
-        loc,
-        "此检查只读取配置状态。",
-        "This check only reads configuration status.",
-    )));
-    sync_status_lbl.add_css_class("nd-caption");
-    sync_status_lbl.set_halign(gtk4::Align::Start);
-    configure_ellipsize(&sync_status_lbl, 96);
+    fn submit(&self, change: Change) -> Result<(), Issue> {
+        match change {
+            Change::Apply(follow) => self.review.as_ref().map_err(|e| *e)?.apply(follow),
+            Change::Undo => self.review.as_ref().map_err(|e| *e)?.undo(),
+            Change::Stop => self.selection.stop(),
+        }
+    }
+}
 
-    eco_body.append(&eco_flow);
-    eco_body.append(&sync_status_lbl);
+struct Controller {
+    rt: StudioRuntime,
+    coord: DomainCoordinator,
+    loc: UiLocale,
+    ui: Widgets,
+    files: RefCell<Vec<Target>>,
+    current: RefCell<Option<Arc<Snapshot>>>,
+    epoch: Cell<u64>,
+    probes: Cell<u64>,
+    switching: Cell<bool>,
+    writing: Cell<bool>,
+}
 
-    type EcoStatusApplier = Rc<dyn Fn(Vec<(&'static str, EcoSyncState)>, UiLocale)>;
-    let apply_eco_statuses: EcoStatusApplier = {
-        let chips_ref = Rc::clone(&eco_chip_labels);
-        Rc::new(move |statuses: Vec<(&'static str, EcoSyncState)>, cur_loc: UiLocale| {
-            let chips = chips_ref.borrow();
-            for (target_name, st) in statuses {
-                if let Some((_, lbl)) = chips.iter().find(|(n, _)| *n == target_name) {
-                    match st {
-                        EcoSyncState::Synced(path) => {
-                            set_badge_state(
-                                lbl,
-                                BadgeKind::Ok,
-                                tr(cur_loc, "已检测", "Found"),
-                            );
-                            lbl.set_tooltip_text(Some(&path));
-                        }
-                        EcoSyncState::NotInstalled(path) => {
-                            set_badge_state(
-                                lbl,
-                                BadgeKind::Warn,
-                                tr(cur_loc, "未安装", "Not installed"),
-                            );
-                            let tip = match cur_loc {
-                                UiLocale::ZhCn => {
-                                    format!("未检测到可执行文件，检查位置 {path}")
-                                }
-                                UiLocale::EnUs => {
-                                    format!("Application binary not detected. Checked {path}")
-                                }
-                            };
-                            lbl.set_tooltip_text(Some(&tip));
-                        }
-                        EcoSyncState::Failed(err) => {
-                            set_badge_state(
-                                lbl,
-                                BadgeKind::Err,
-                                tr(cur_loc, "失败", "Failed"),
-                            );
-                            lbl.set_tooltip_text(Some(&err));
-                        }
-                    }
-                }
-            }
-        })
-    };
+impl Controller {
+    fn selected(&self) -> Option<Target> {
+        self.files
+            .borrow()
+            .get(self.ui.files.selected() as usize)
+            .copied()
+    }
 
-    {
-        let apply_fn = Rc::clone(&apply_eco_statuses);
-        coord.spawn_scoped(
-            runtime,
+    fn select(self: &Rc<Self>, name: &str) {
+        if self.writing.get() {
+            return;
+        }
+        self.switching.set(true);
+        self.files.replace(self.ui.select(name, self.loc));
+        self.switching.set(false);
+        self.ui.show_receipt("");
+        self.refresh();
+    }
+
+    fn probe(self: &Rc<Self>) {
+        let ticket = self.probes.get().saturating_add(1);
+        self.probes.set(ticket);
+        let weak = Rc::downgrade(self);
+        self.coord.spawn_scoped(
+            &self.rt,
             StudioRuntime::probe_eco_targets_async(),
-            move |statuses| {
-                apply_fn(statuses, loc);
+            move |items| {
+                if let Some(c) = weak.upgrade()
+                    && ticket == c.probes.get()
+                {
+                    c.ui.show_probes(items, c.loc);
+                }
             },
         );
     }
 
-    {
-        let st_lbl = sync_status_lbl.clone();
-        hooks.register_theme_updater(move |cfg| {
-            let cur_loc = cfg.locale;
-            st_lbl.set_text(&match cur_loc {
-                UiLocale::ZhCn => format!(
-                    "当前生效：{}（{}，{}）· 侧栏位置：{}",
-                    cfg.resolved.label(cur_loc),
-                    cfg.mode.label(cur_loc),
-                    cfg.eye_care.label(cur_loc),
-                    cfg.rail_edge.label(cur_loc),
-                ),
-                UiLocale::EnUs => format!(
-                    "Active: {} ({}, {}) · Dock: {}",
-                    cfg.resolved.label(cur_loc),
-                    cfg.mode.label(cur_loc),
-                    cfg.eye_care.label(cur_loc),
-                    cfg.rail_edge.label(cur_loc),
-                ),
-            });
+    fn clear(&self) -> u64 {
+        let ticket = self.epoch.get().saturating_add(1);
+        self.epoch.set(ticket);
+        self.current.take();
+        for btn in [&self.ui.apply, &self.ui.stop, &self.ui.undo] {
+            btn.set_sensitive(false);
+        }
+        ticket
+    }
+
+    fn refresh(self: &Rc<Self>) {
+        if self.writing.get() || self.switching.get() {
+            return;
+        }
+        let ticket = self.clear();
+        let Some(target) = self.selected() else {
+            return;
+        };
+        self.ui.path.set_text(&copy::path(target));
+        self.ui.help.set_text(copy::warning(target, self.loc));
+        self.ui
+            .status
+            .set_text(tr(self.loc, "正在核对文件…", "Checking this file…"));
+        if !self.ui.files.is_mapped() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let scale = self.rt.theme_state.borrow().output_scale;
+        let doc = self.rt.appearance.reviewed();
+        self.coord.spawn_scoped(
+            &self.rt,
+            async move {
+                tokio::task::spawn_blocking(move || Snapshot::read(target, doc, scale))
+                    .await
+                    .unwrap_or(Err(Issue::Unverified))
+            },
+            move |result| {
+                if let Some(c) = weak.upgrade()
+                    && c.epoch.get() == ticket
+                    && c.selected() == Some(target)
+                {
+                    c.present(result);
+                }
+            },
+        );
+    }
+
+    fn present(&self, result: Result<Snapshot, Issue>) {
+        let snapshot = match result {
+            Ok(view) => view,
+            Err(e) => {
+                self.ui.status.set_text(copy::issue(self.loc, e));
+                return;
+            }
+        };
+        let editable = !self.rt.read_only_mode;
+        self.ui
+            .stop
+            .set_sensitive(editable && snapshot.selection.follows());
+        let status = match &snapshot.review {
+            Ok(view) => {
+                self.ui.apply.set_sensitive(
+                    editable
+                        && view.blocked().is_none()
+                        && (view.changed() || !view.follows() || view.paused()),
+                );
+                self.ui.undo.set_sensitive(editable && view.can_undo());
+                copy::status(view, self.loc)
+            }
+            Err(e) => copy::issue(self.loc, *e),
+        };
+        self.ui.status.set_text(if editable {
+            status
+        } else {
+            tr(self.loc, "预览模式，只读。", "Preview mode. Read-only.")
+        });
+        self.current.replace(Some(Arc::new(snapshot)));
+    }
+
+    fn confirm(self: &Rc<Self>, change: Change) {
+        if self.writing.get() || self.rt.read_only_mode {
+            return;
+        }
+        let Some(snapshot) = self.current.borrow().clone() else {
+            return;
+        };
+        let Some(window) = self
+            .ui
+            .files
+            .root()
+            .and_then(|w| w.downcast::<gtk4::Window>().ok())
+        else {
+            return;
+        };
+        let Some((dialog, follow)) = dialog::build(&snapshot, change, self.loc) else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        let generation = self.coord.generation();
+        let ticket = self.epoch.get();
+        dialog.choose(Some(&window), gtk4::gio::Cancellable::NONE, move |resp| {
+            if resp != "commit" {
+                return;
+            }
+            let Some(c) = weak.upgrade() else { return };
+            if ticket != c.epoch.get()
+                || c.coord.generation() != generation
+                || !c.ui.files.is_mapped()
+                || c.selected() != Some(snapshot.selection.target())
+            {
+                c.coord.toast(copy::issue(c.loc, Issue::Changed));
+                return;
+            }
+            let change = if matches!(change, Change::Apply(_)) {
+                Change::Apply(follow.is_active())
+            } else {
+                change
+            };
+            c.submit(snapshot, change);
         });
     }
 
-    {
-        let rt = runtime.clone();
-        let coord_c = coord.clone();
-        sync_now_btn.connect_clicked(move |btn| {
-            btn.set_sensitive(false);
-            let weak=btn.downgrade();
-            let done=Rc::clone(&apply_eco_statuses);
-            coord_c.spawn_scoped(&rt,StudioRuntime::probe_eco_targets_async(),move |statuses| {
-                if let Some(btn)=weak.upgrade() {
-                    btn.set_sensitive(true);
-                    done(statuses,loc);
+    fn set_busy(&self, busy: bool) {
+        self.writing.set(busy);
+        self.ui.grid.set_sensitive(!busy);
+        self.ui.files.set_sensitive(!busy);
+        self.ui.refresh.set_sensitive(!busy);
+    }
+
+    fn submit(self: &Rc<Self>, snapshot: Arc<Snapshot>, change: Change) {
+        self.clear();
+        self.set_busy(true);
+        self.ui
+            .status
+            .set_text(tr(self.loc, "正在保存并核对…", "Saving and checking…"));
+        self.ui.show_receipt("");
+        let weak = Rc::downgrade(self);
+        self.coord.spawn_scoped(
+            &self.rt,
+            async move {
+                tokio::task::spawn_blocking(move || snapshot.submit(change))
+                    .await
+                    .unwrap_or(Err(Issue::Unverified))
+            },
+            move |result| {
+                let Some(c) = weak.upgrade() else { return };
+                c.set_busy(false);
+                let text = match result {
+                    Err(e) => copy::issue(c.loc, e),
+                    Ok(()) => match change {
+                        Change::Apply(true) => tr(
+                            c.loc,
+                            "已核对文件并开启跟随。",
+                            "File verified. Following is on.",
+                        ),
+                        Change::Apply(false) => tr(
+                            c.loc,
+                            "已核对保存结果。不会自动更新。",
+                            "Save verified. Automatic updates are off.",
+                        ),
+                        Change::Undo => tr(
+                            c.loc,
+                            "已恢复原状并停止跟随。",
+                            "Previous state restored. Automatic updates are off.",
+                        ),
+                        Change::Stop => tr(
+                            c.loc,
+                            "已停止跟随，应用文件未改变。",
+                            "Following stopped. The app file is unchanged.",
+                        ),
+                    },
+                };
+                c.ui.show_receipt(text);
+                c.coord.toast(text);
+                c.refresh();
+                c.probe();
+            },
+        );
+    }
+
+    fn wire(self: &Rc<Self>) {
+        for &(name, ref button, _) in &self.ui.chips {
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(c) = weak.upgrade() {
+                    c.select(name)
                 }
             });
+        }
+        for (button, action) in [
+            (&self.ui.apply, Change::Apply(false)),
+            (&self.ui.undo, Change::Undo),
+            (&self.ui.stop, Change::Stop),
+        ] {
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(c) = weak.upgrade() {
+                    c.confirm(action)
+                }
+            });
+        }
+        let weak = Rc::downgrade(self);
+        self.ui.files.connect_selected_notify(move |_| {
+            if let Some(c) = weak.upgrade()
+                && !c.switching.get()
+            {
+                c.ui.show_receipt("");
+                c.refresh();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.ui.refresh.connect_clicked(move |_| {
+            if let Some(c) = weak.upgrade() {
+                c.ui.show_receipt("");
+                c.probe();
+                c.rt.refresh_appearance();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.ui.files.connect_map(move |_| {
+            if let Some(c) = weak.upgrade() {
+                c.probe();
+                c.refresh();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.ui.files.connect_unmap(move |_| {
+            if let Some(c) = weak.upgrade() {
+                c.clear();
+            }
         });
     }
-    eco_card
+}
+
+pub(in crate::domains::appearance) fn build_ecosystem_sync_card(
+    runtime: &StudioRuntime,
+    coord: &DomainCoordinator,
+    _hooks: &AppearanceSyncHooks,
+    loc: UiLocale,
+) -> gtk4::Box {
+    let (card, ui) = Widgets::build(loc);
+    let controller = Rc::new(Controller {
+        rt: runtime.clone(),
+        coord: coord.clone(),
+        loc,
+        ui,
+        current: RefCell::default(),
+        files: RefCell::default(),
+        epoch: Cell::default(),
+        probes: Cell::default(),
+        switching: Cell::default(),
+        writing: Cell::default(),
+    });
+    controller.wire();
+    controller.select("Niri");
+    let weak = Rc::downgrade(&controller);
+    let status: Rc<dyn Fn(AppearanceStatus, bool)> = Rc::new(move |phase, _| {
+        if let Some(c) = weak.upgrade()
+            && !c.writing.get()
+        {
+            if phase.busy() {
+                c.clear();
+                c.ui.status.set_text(phase.message(c.loc));
+            } else {
+                c.refresh();
+            }
+        }
+    });
+    runtime.appearance.on_status(&status);
+    card.connect_destroy(move |_| {
+        let _lease = (&controller, &status);
+    });
+    card
 }

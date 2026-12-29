@@ -23,7 +23,9 @@ NiriDesk 采用多层确定性验证门禁，所有检查均可在不干扰宿�
 - 音频路由可用 `cargo test --offline --locked -p niridesk-sys --lib -- audio::routing::` 检查。覆盖默认目标失效、冒用流编号、监听源、回读不符及平均值相同的声道错配。另在无网络、无实体声卡的独立虚拟机中用 PipeWire 的 Pulse 服务验证跟随默认输出、保留单独路由及仅监听源。
 - 媒体审阅使用 `cargo test --offline --locked -p niridesk-sys --lib -- niri::cast_review:: media_privacy:: audio_profiles::cards::` 和 `cargo test --offline --locked -p niridesk-config --bin niridesk-admin -- camera::`。模拟共享流首次取得节点、暂停、多路会话、共享对象改变、部分失败、声卡重用和手写摄像头规则。快捷面板需在无共享时切换语言，连隐藏控件及提示一起检查。
 - `./tools/check-private-bus.sh` 对每组创建独立、无服务激活的 Unix 总线，核对每个指定的忽略用例都实际执行。覆盖服务所有者更替、蓝牙、登录电源、性能档位和 NetworkManager 的两个版本计数器。以普通用户运行，需要私有运行目录与 `dbus-run-session`。`./check.sh --tests` 在环境可用时自动执行。常规网络回归使用 `cargo test --offline --locked -p niridesk-sys --lib -- dbus_services::nm_settings:: net_control:: systemd_ctrl::transaction::remote::`。
-- 三组桌面偏好运行 `cargo test --offline --locked -p niridesk-sys --lib -- preference_document:: power_logind::`。专用电源总线另由 `tools/check-private-bus.sh` 覆盖旧接口、竞争请求和同会话撤销。隔离显示环境中运行 `cargo test --offline --locked -p niridesk-studio --lib -- night_rows_are_bounded performance_policy_ sync_persist::night_light:: sync_persist::appearance:: --test-threads=1 --nocapture`，确认双语宽度结果实际打印。
+- 桌面偏好、空闲计时、配色文件与恢复运行 `cargo test --offline --locked -p niridesk-sys --lib -- preference_document:: power_logind:: theme_publication:: factory_reset::`。专用电源总线另由 `tools/check-private-bus.sh` 覆盖旧接口、竞争请求和同会话撤销。隔离显示环境中运行 `cargo test --offline --locked -p niridesk-studio --lib -- night_rows_are_bounded performance_policy_ sync_persist::night_light:: sync_persist::appearance:: --test-threads=1 --nocapture`，确认双语宽度结果实际打印。
+- 发布测试应覆盖首次生成、已有文件、手工改动和撤销。另用隔离的 XDG 目录、从 Git 导出的完整 Niri 目录和安装清单验证旧版默认文件。Niri、Alacritty 都须能发布、撤销并恢复原字节，单独追加一个换行后拒绝直接替换。禁止对当前桌面链接做此试验。
+- 登录背景另跑 `cargo test -p niridesk-config --offline --locked --test admin_namespace isolated_admin_protocol_greeter -- --ignored`，将 `NIRIDESK_PRIVATE_GREETER_TEST_BINARY` 指向本轮隔离构建的 Studio，再运行 `cargo test -p niridesk-sys --offline --locked --lib private_greeter_decoder_ -- --ignored`。需要无特权用户命名空间和可执行的临时目录。检查像素、越界尺寸、截断文件、归属变更、撤销和第三方文件保护。
 - 负载与电源状态运行 `cargo test --offline --locked -p niridesk-fs -p niridesk-sys -p niridesk-ctl -- runtime_power:: cpufreq:: hardware::cpu:: hardware::frequency:: hardware::gpu_ probe_topology_in`。合成在线编号空洞、共享调频域、同地址设备替换、权限不足与状态不明。`./check.sh --config` 用无写端的管道检查显卡启动分类不会读取链路与显存。Studio 的 `cockpit_card::tests::` 在私有图形会话覆盖休眠、暂停和拔除。
 - Arch、Zen 与 LTS 的独立虚拟机各启动两次，使用实际 `power-profiles-daemon 0.30`、Polkit 和守护程序提供的两档回退或三档模拟驱动。验证不支持的档位不会改文件、节能切换和撤销、三个偏好交替写入后逐字节撤销，以及临时请求失焦释放和外部覆盖优先。焦点通过合成窗口记录输入，未测实体功耗或显示器色温。
 - 另在 Arch、Zen 7.3.11 及 LTS 6.18.71 的一次性虚拟机中运行 NetworkManager 1.58.1、systemd 263、Polkit。两块虚拟网卡各接一个不通宿主的网段，配置同名且 UUID 不同。验证纯 IPv4、双栈、纯 IPv6 的当前应用和仅保存、过期请求、撤销与保留另一张网卡和自定义字段。登录会话由测试程序模拟。SSH 与 Tailscale 使用合成包、无监听端口的替身单元，验证启停、开机、撤销、额外任务以及授权期间出现远程会话。未测试实体网络、远端中断恢复或实际 VPN 流量。
@@ -67,6 +69,8 @@ NiriDesk 采用多层确定性验证门禁，所有检查均可在不干扰宿�
 - `cargo test --locked --offline -p niridesk-config -- services::` 检查助手请求、单元和链接校验、过期、重复提交和执行后的未知结果。验证跨授权期间的软件包、启动器、服务和定时任务替换，必须拒绝旧确认，不能更改原撤销记录。
 
 隔离集成使用无网络、无宿主磁盘映射的临时虚拟机。系统和普通用户各启动独立管理器与总线，使用同名测试服务和定时器。仅授权测试用户和测试动作。验证启停、开机链接与撤销、一次性任务完成后立即回收、条件未满足、恢复运行和在授权窗口更换补充文件。核对两边进程、文件时间和链接，要求旧请求失效且无额外执行。维护测试只用临时软件包数据库和无害服务，不在宿主机触发回收或整理。交互式授权取消及真实发行版的配套单元仍需单独验收。
+
+防火墙用隔离的 Arch、Zen 和 LTS 内核虚拟机及真实 systemd、Polkit、firewalld 和 UFW 验证。使用临时授权策略、登录会话和软件包归属样本。分别验证离线、在线永久端口和临时放行的撤销，覆盖授权时会话变化、规则漂移、重复请求、多区域、保留临时规则以及 UFW 双栈端口范围。额外限制读取权限时不得弹出认证提示或意外停服。容器单元另测套接字激活、负载不明、身份更换、开机链接和普通服务入口绕行。
 
 ### 桌面历史与选区
 

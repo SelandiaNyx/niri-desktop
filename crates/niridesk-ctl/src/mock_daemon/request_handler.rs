@@ -304,7 +304,7 @@ pub(super) async fn handle_mock_request(
             code: niridesk_ipc::ErrorCode::SubsystemUnavailable,
             message: "performance_unavailable".into(),
         },
-        DaemonRequest::ReloadAppearance { .. } => DaemonResponse::Error {
+        DaemonRequest::ReloadAppearance { .. } | DaemonRequest::ReloadDayNightSchedule { .. } => DaemonResponse::Error {
             code: ErrorCode::SubsystemUnavailable, message: "appearance_read_only".into(),
         },
         DaemonRequest::ReloadNightLight => DaemonResponse::Ack {

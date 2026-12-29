@@ -1221,6 +1221,7 @@ name = "niridesk-config"
 version = "0.2.0"
 dependencies = [
  "niridesk-fs",
+ "quick-xml",
  "ring",
  "rustix",
  "serde",

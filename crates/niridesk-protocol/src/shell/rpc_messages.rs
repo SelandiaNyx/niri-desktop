@@ -199,6 +199,9 @@ pub enum DaemonRequest {
     /// Re-read only the exact saved appearance revision. No file writes,
     /// language, clock, audio, wallpaper selection or power-policy reloads.
     ReloadAppearance { revision: [u8; 32] },
+    /// Review the saved day/night appearance plan. A plain reload preserves
+    /// manual appearance until the next window. Only resume projects it now.
+    ReloadDayNightSchedule { revision: [u8; 32], resume: bool },
 }
 
 impl DaemonRequest {

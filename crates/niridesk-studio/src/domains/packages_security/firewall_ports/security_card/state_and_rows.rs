@@ -25,11 +25,14 @@ use niridesk_design::tr;
 use niridesk_ipc::{DaemonRequest, DaemonResponse, IpcClient, UiLocale};
 use niridesk_sys::{HostFirewallBackend, RemoteSecurityReport};
 
-use super::polkit_actions::append_firewall_toggle_button;
+use super::polkit_actions::{append_firewall_actions, summary};
 use crate::domains::packages_security::firewall_ports::helpers::format_keyring_security_summary;
 use crate::domains::packages_security::shared::DomainSyncHooks;
 use crate::domains::{DomainCoordinator, build_list, clear_box_children, safe_icon};
 use crate::runtime::StudioRuntime;
+use niridesk_sys::app_store_and_netsec::firewall_ports::{
+    FirewallIssue, FirewallPanel, FirewallSwitch,
+};
 
 /// Weak-handle and generation-guarded state shared across `"pkg-security"` callbacks.
 pub(super) struct SecurityCardState {
@@ -38,7 +41,8 @@ pub(super) struct SecurityCardState {
     pub(super) refresh_gen: Rc<Cell<u64>>,
     pub(super) fw_busy: Rc<Cell<bool>>,
     pub(super) remote_sec: Rc<RefCell<RemoteSecurityReport>>,
-    pub(super) fw_backend: Rc<RefCell<Option<HostFirewallBackend>>>,
+    pub(super) fw_panel: RefCell<Result<Option<FirewallPanel>, FirewallIssue>>,
+    pub(super) fw_undo: RefCell<Option<FirewallSwitch>>,
     pub(super) fw_backend_loaded: Rc<Cell<bool>>,
     pub(super) polkit_ok: Rc<Cell<bool>>,
     pub(super) screencast_ok: Rc<Cell<bool>>,
@@ -49,6 +53,25 @@ pub(super) struct SecurityCardState {
 }
 
 impl SecurityCardState {
+    pub(super) fn accept_panel(&self, latest: Result<Option<FirewallPanel>, FirewallIssue>) {
+        let valid = latest.as_ref().ok().and_then(Option::as_ref);
+        let mut undo = self.fw_undo.borrow_mut();
+        if !undo
+            .as_ref()
+            .is_some_and(|action| valid.is_some_and(|p| p.accepts(action)))
+        {
+            // A completed undo can itself leave a fresh systemd receipt.
+            // Never silently retarget this card to that receipt, or to an
+            // unrelated startup change after a live-protection transaction.
+            *undo = if self.fw_backend_loaded.get() {
+                None
+            } else {
+                valid.and_then(FirewallPanel::startup_undo)
+            };
+        }
+        *self.fw_panel.borrow_mut() = latest;
+        self.fw_backend_loaded.set(true);
+    }
     pub(super) fn bump_refresh_gen(&self) -> u64 {
         let next = self.refresh_gen.get().wrapping_add(1);
         self.refresh_gen.set(next);
@@ -177,9 +200,12 @@ pub(super) fn probe_screencast_rules_present(niri_root_config: &Path, has_niri: 
     let Some(dir) = niri_root_config.parent() else {
         return false;
     };
-    [dir.join("conf/layer-rules.kdl"), dir.join("theme/theme.kdl")]
-        .iter()
-        .any(|path| file_has_screencast_block_out(path))
+    [
+        dir.join("conf/layer-rules.kdl"),
+        dir.join("theme/theme.kdl"),
+    ]
+    .iter()
+    .any(|path| file_has_screencast_block_out(path))
 }
 
 /// Probes whether the NiriDesk shell daemon (hosting the embedded Polkit agent) responds to
@@ -204,7 +230,11 @@ pub(super) fn firewall_row_desc_and_badge(
     loc: UiLocale,
 ) -> (&'static str, &'static str, bool) {
     let desc = if fw_ok {
-        tr(loc, "入站流量过滤保护已启用。", "Inbound packet filtering is active.")
+        tr(
+            loc,
+            "防火墙服务正在运行。",
+            "The firewall service is running.",
+        )
     } else if !fw_backend_loaded {
         tr(
             loc,
@@ -225,9 +255,9 @@ pub(super) fn firewall_row_desc_and_badge(
         )
     };
     let badge = if fw_ok {
-        tr(loc, "已保护", "Protected")
+        tr(loc, "运行中", "Running")
     } else {
-        tr(loc, "建议开启", "Recommended")
+        tr(loc, "待检查", "Review")
     };
     (desc, badge, fw_ok)
 }
@@ -240,20 +270,10 @@ pub(super) fn populate_security_rows(state: &Rc<SecurityCardState>) {
 
     let loc = state.loc;
     let rs = state.remote_sec.borrow().clone();
-    let fw_backend = *state.fw_backend.borrow();
-    let fw_backend_loaded = state.fw_backend_loaded.get();
     let polkit_ok = state.polkit_ok.get();
     let screencast_ok = state.screencast_ok.get();
 
-    let fw_ok =
-        (rs.ufw_service_active && rs.ufw_conf_enabled == Some(true)) || rs.firewalld_active;
-    let unknown = fw_backend == Some(HostFirewallBackend::Ufw) && rs.ufw_conf_enabled.is_none();
-    let (fw_desc, fw_badge, _) = if unknown {
-        (tr(loc,"无法读取 UFW 配置，刷新后再检查防护状态。","UFW settings are unreadable. Refresh to check protection."),
-         tr(loc,"状态未知","Unknown"),false)
-    } else {
-        firewall_row_desc_and_badge(fw_ok, fw_backend, fw_backend_loaded, loc)
-    };
+    let (fw_desc, fw_badge, fw_ok) = summary(state);
     let (keyring_desc, keyring_badge, keyring_ok) =
         format_keyring_security_summary(&rs.keyring_audit, loc);
 
@@ -333,6 +353,8 @@ pub(super) fn populate_security_rows(state: &Rc<SecurityCardState>) {
         let t = gtk4::Label::new(Some(title_txt));
         t.add_css_class("nd-row-title");
         t.set_halign(gtk4::Align::Start);
+        t.set_wrap(true);
+        t.set_xalign(0.0);
         let d = gtk4::Label::new(Some(&desc_txt));
         d.add_css_class("nd-caption");
         d.set_halign(gtk4::Align::Start);
@@ -353,8 +375,8 @@ pub(super) fn populate_security_rows(state: &Rc<SecurityCardState>) {
         row.append(&col);
         row.append(&badge);
 
-        if idx == 0 && fw_backend.is_some() && !unknown {
-            append_firewall_toggle_button(&row, state, !fw_ok);
+        if idx == 0 {
+            append_firewall_actions(&col, state);
         }
 
         sec_list.append(&row);

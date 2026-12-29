@@ -98,7 +98,7 @@ impl Session {
         self.source.replace(Some(source));
     }
 
-    fn reload(self: &Rc<Self>, initial_greeter: Option<Projection>) {
+    fn reload(self: &Rc<Self>) {
         let Some(ticket) = self.begin() else { return };
         let loc = self.loc;
         self.controls.message(
@@ -109,9 +109,6 @@ impl Session {
         self.coord.spawn_scoped(&self.runtime, probe_login_shell(), move |(info,result)| {
             let Some(state) = weak.upgrade().filter(|state|state.ready(ticket)) else { return };
             (state.identity)(&info);
-            if let Some(greeter) = initial_greeter {
-                greeter(&info);
-            }
             match result {
                 Ok(source) => {
                     let invalidated = state.undo.borrow().as_ref().is_some_and(|u| !u.valid_for(&source));
@@ -248,7 +245,6 @@ pub(super) fn connect(
     coord: &DomainCoordinator,
     widgets: &UserAccountWidgets,
     loc: UiLocale,
-    greeter: &Projection,
 ) {
     let session = Rc::new(Session {
         runtime: runtime.clone(),
@@ -275,10 +271,10 @@ pub(super) fn connect(
     let state = Rc::clone(&session);
     widgets.reload_shell_btn.connect_clicked(move |button| {
         if button.is_sensitive() && button.is_mapped() {
-            state.reload(None);
+            state.reload();
         }
     });
-    session.reload(Some(Rc::clone(greeter)));
+    session.reload();
 }
 
 #[cfg(test)]

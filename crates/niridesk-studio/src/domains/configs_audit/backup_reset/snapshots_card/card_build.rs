@@ -25,7 +25,7 @@ struct WeakSnapshotsWidgets {
     list_box: glib::WeakRef<gtk4::Box>,
     entry: glib::WeakRef<gtk4::Entry>,
     btn_create: glib::WeakRef<gtk4::Button>,
-    btn_factory: glib::WeakRef<gtk4::Button>,
+    factory: glib::WeakRef<gtk4::Box>,
     count_badge: glib::WeakRef<gtk4::Label>,
     status_lbl: glib::WeakRef<gtk4::Label>,
 }
@@ -40,11 +40,11 @@ pub(in crate::domains::configs_audit) fn build_snapshots_and_factory_card(
 ) -> gtk4::Box {
     let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
     let (snap_card, snap_hdr, snap_body) = build_section_card(
-        tr(loc, "配置时间点快照与出厂默认恢复", "Config Snapshots & Factory Defaults"),
+        tr(loc, "配置快照与恢复出厂设置", "Config Snapshots & Factory Defaults"),
         Some(tr(
             loc,
-            "创建与恢复完整 KDL 模块快照；恢复出厂默认将严格保留显示器分辨率与显卡环境防闪烁参数。",
-            "Create and restore full KDL module snapshots; factory reset preserves monitor layout and hardware display stability guards.",
+            "创建或还原桌面配置快照。也可单独预览和撤销各类偏好的重置。",
+            "Create or restore a desktop snapshot. Preview or undo a reset for selected settings.",
         )),
     );
 
@@ -106,21 +106,12 @@ pub(in crate::domains::configs_audit) fn build_snapshots_and_factory_card(
     let rebuild_snaps_slot: Rc<RefCell<Option<RebuildSnapsFn>>> = Rc::new(RefCell::new(None));
     let weak_rebuild_slot = Rc::downgrade(&rebuild_snaps_slot);
 
-    let btn_factory = make_pill_button(
-        tr(loc, "恢复出厂默认设置", "Restore Factory Defaults"),
-        false,
-    );
-    btn_factory.add_css_class("nd-action-danger");
-    if runtime.read_only_mode {
-        btn_factory.set_sensitive(false);
-        btn_factory.set_tooltip_text(Some(ro_tip));
-    }
-
+    let factory = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let weak_widgets = WeakSnapshotsWidgets {
         list_box: snaps_list_box.downgrade(),
         entry: snap_entry.downgrade(),
         btn_create: btn_create_snap.downgrade(),
-        btn_factory: btn_factory.downgrade(),
+        factory: factory.downgrade(),
         count_badge: snap_count_badge.downgrade(),
         status_lbl: snap_status_lbl.downgrade(),
     };
@@ -148,8 +139,8 @@ pub(in crate::domains::configs_audit) fn build_snapshots_and_factory_card(
             if let Some(btn_create_w) = ww.btn_create.upgrade() {
                 btn_create_w.set_sensitive(!ro && !is_busy);
             }
-            if let Some(btn_factory_w) = ww.btn_factory.upgrade() {
-                btn_factory_w.set_sensitive(!ro && !is_busy);
+            if let Some(panel) = ww.factory.upgrade() {
+                panel.set_sensitive(!is_busy);
             }
 
             let list = state_ref.borrow().clone();
@@ -365,18 +356,8 @@ pub(in crate::domains::configs_audit) fn build_snapshots_and_factory_card(
         });
     }
 
-    append_factory_reset_section(
-        runtime,
-        coord,
-        hooks,
-        &snap_body,
-        &snap_status_lbl,
-        &btn_factory,
-        &snaps_state,
-        &op_busy,
-        &rebuild_snaps_fn,
-        loc,
-    );
+    append_factory_reset_section(runtime, coord, hooks, &factory, &op_busy, &rebuild_snaps_fn, loc);
+    snap_body.append(&factory);
 
     snap_card
 }

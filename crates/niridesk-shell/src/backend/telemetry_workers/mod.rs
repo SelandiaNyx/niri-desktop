@@ -3,7 +3,8 @@
 //!
 //! # Submodules
 //! - [`niri_actions`]: Niri IPC actions, dynamic cast control, primary output dims, and adjacency.
-//! - [`wayland_and_disk`]: clipboard, idle watchers and XDG desktop file stamps.
+//! - [`wayland_and_disk`]: clipboard and XDG desktop file stamps.
+//! - [`idle`]: scoped idle subscriptions and read-only timer updates.
 //! - [`performance`]: serialized power-service requests and focus holds.
 //!
 //! # Safety & Hardware Portability
@@ -12,6 +13,7 @@
 //!   via `tokio::task::spawn_blocking`.
 
 mod niri_actions;
+mod idle;
 mod paste;
 mod performance;
 mod wayland_and_disk;
@@ -26,10 +28,10 @@ use niridesk_ipc::PerfMode;
 use niridesk_sys::{
     AudioController, AudioSnapshot, BluetoothSnapshot, HardwareMonitor, LogindManager, NiriClient,
     NiriEvent, NiriLiveState, NiriOutput, PerfTransitionOutcome, PowerProfilesClient,
-    UserDesktopState, compute_output_occlusion, load_user_desktop_state,
+    UserDesktopState, compute_output_occlusion,
     probe_wireless_battery_snapshot, scan_desktop_apps,
 };
-use niridesk_wayland::{ClipboardDaemonHandle, IdleWatcherHandle};
+use niridesk_wayland::ClipboardDaemonHandle;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -42,9 +44,7 @@ pub(super) use niri_actions::has_adjacent_window_on_active_workspace;
 #[cfg(test)]
 pub(super) use niri_actions::primary_output_dims;
 use niri_actions::{primary_output_dims as calc_primary_output_dims, primary_output_name};
-use wayland_and_disk::{
-    desktop_dir_mtimes, start_clipboard_daemon, start_idle_watcher,
-};
+use wayland_and_disk::{desktop_dir_mtimes, start_clipboard_daemon};
 
 /// Lock-free single-flight + trailing-refresh trigger for wireless peripheral battery sweeps.
 /// Prevents overlapping `hidraw` / UPower / BlueZ D-Bus sweeps while ensuring burst refreshes
@@ -123,7 +123,7 @@ pub(super) struct TelemetryState {
     last_desktop_dir_mtimes: Vec<(PathBuf, Option<SystemTime>)>,
 
     pub(super) clipboard_daemon: Option<ClipboardDaemonHandle>,
-    pub(super) idle_watcher: Option<IdleWatcherHandle>,
+    idle_watcher: Option<watch::Sender<()>>,
     pub(super) inh_tx: watch::Sender<bool>,
 
     ephemeral: bool,
@@ -208,9 +208,8 @@ impl TelemetryState {
             start_clipboard_daemon(allow_compositor_connect, clipboard_ui)
         }).await.ok().flatten();
         let (inh_tx, inh_rx) = watch::channel(false);
-        let idle_watcher = start_idle_watcher(
-            ephemeral,
-            user_state,
+        let idle_watcher = idle::start(
+            !ephemeral && allow_compositor_connect,
             niri_client.clone(),
             logind_mgr,
             locker.clone(),
@@ -362,30 +361,12 @@ impl TelemetryState {
         changes
     }
 
-    /// Rebuild `IdleWatcherHandle` live from freshly loaded `power.json` timers so Studio idle
-    /// Auto-Lock / Screen-Off / Suspend changes take effect without restarting `niridesk-shell`.
-    pub(super) fn reload_power_timers(
-        &mut self,
-        logind_mgr: Option<LogindManager>,
-        locker: &SessionLockerHandle,
-        bg_tasks: &mut Vec<JoinHandle<()>>,
-    ) {
-        if self.ephemeral {
-            return;
+    /// Coalesce repeated reloads. Slow filesystems and Wayland handshakes
+    /// never block the shared command queue or destroy the previous watcher.
+    pub(super) fn reload_power_timers(&self) {
+        if let Some(port) = &self.idle_watcher {
+            let _ = port.send(());
         }
-        // Reap finished background task handles so repeated reloads never leak `JoinHandle`s.
-        bg_tasks.retain(|h| !h.is_finished());
-        let fresh_state = load_user_desktop_state();
-        drop(self.idle_watcher.take());
-        self.idle_watcher = start_idle_watcher(
-            self.ephemeral,
-            &fresh_state,
-            self.niri_client.clone(),
-            logind_mgr,
-            locker.clone(),
-            self.inh_tx.subscribe(),
-            bg_tasks,
-        );
     }
 
     /// Force an immediate `.desktop` application rescan (triggered on `Super+Ctrl+R`).

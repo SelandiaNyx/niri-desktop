@@ -7,9 +7,7 @@ use std::fs;
 use std::path::Path;
 
 use niridesk_design::{UiLocale as DesignLocale, tr, validate_single_language_copy};
-use niridesk_ipc::{
-    DaemonResponse, UiLocale, bind_unix_listener, spawn_ipc_server_with_shutdown,
-};
+use niridesk_ipc::{DaemonResponse, UiLocale, bind_unix_listener, spawn_ipc_server_with_shutdown};
 use niridesk_sys::{HostFirewallBackend, KeyringAuditReport, KeyringPamStatus, KeyringUnlockState};
 
 use super::state_and_rows::{
@@ -63,8 +61,11 @@ fn probe_screencast_rules_present_checks_kdl_content_and_niri_presence() {
     assert!(!probe_screencast_rules_present(&root_cfg, false));
 
     // Non-matching KDL content must NOT report Protected.
-    fs::write(&layer_rules, "layer-rule {\n    place-within-backdrop true\n}\n")
-        .expect("write non-matching layer-rules");
+    fs::write(
+        &layer_rules,
+        "layer-rule {\n    place-within-backdrop true\n}\n",
+    )
+    .expect("write non-matching layer-rules");
     assert!(!probe_screencast_rules_present(&root_cfg, true));
 
     // Line-commented-only `// block-out-from` must NOT report Protected.
@@ -98,8 +99,11 @@ fn probe_screencast_rules_present_checks_kdl_content_and_niri_presence() {
 
     // Commented layer-rules.kdl + valid theme/theme.kdl -> true only when Niri is present.
     fs::write(&layer_rules, "// block-out-from \"screencast\"\n").expect("comment layer-rules");
-    fs::write(&theme_kdl, "layer-rule { block-out-from/*c*/\"screencast\" }\n")
-        .expect("write valid theme");
+    fs::write(
+        &theme_kdl,
+        "layer-rule { block-out-from/*c*/\"screencast\" }\n",
+    )
+    .expect("write valid theme");
     assert!(probe_screencast_rules_present(&root_cfg, true));
     assert!(!probe_screencast_rules_present(&root_cfg, false));
 
@@ -128,8 +132,11 @@ fn probe_screencast_rules_present_rejects_dirs_oversized_invalid_utf8_and_handle
     // Valid regular file satisfies the probe even with special chars in path.
     fs::remove_dir(base.join("conf/layer-rules.kdl")).expect("rm marker dir");
     let layer_rules = base.join("conf/layer-rules.kdl");
-    fs::write(&layer_rules, "layer-rule {\n    block-out-from \"screencast\"\n}\n")
-        .expect("write valid marker file");
+    fs::write(
+        &layer_rules,
+        "layer-rule {\n    block-out-from \"screencast\"\n}\n",
+    )
+    .expect("write valid marker file");
     assert!(probe_screencast_rules_present(&root_cfg, true));
     assert!(!probe_screencast_rules_present(&root_cfg, false));
 
@@ -163,30 +170,38 @@ fn probe_screencast_rules_present_rejects_symlinks_and_unreadable_files() {
 
     // Live symlink pointing to a file with valid `block-out-from` must still be rejected (O_NOFOLLOW).
     let real_target = base.join("target.kdl");
-    fs::write(&real_target, "layer-rule {\n    block-out-from \"screencast\"\n}\n")
-        .expect("write target");
+    fs::write(
+        &real_target,
+        "layer-rule {\n    block-out-from \"screencast\"\n}\n",
+    )
+    .expect("write target");
     fs::remove_file(&layer_rules).expect("rm broken symlink");
     symlink(&real_target, &layer_rules).expect("create live symlink");
     assert!(!probe_screencast_rules_present(&root_cfg, true));
 
     // Fault isolation: a symlinked layer-rules.kdl does not prevent a valid regular theme.kdl.
-    fs::write(&theme_kdl, "layer-rule {\n    block-out-from \"screencast\"\n}\n")
-        .expect("write valid theme");
+    fs::write(
+        &theme_kdl,
+        "layer-rule {\n    block-out-from \"screencast\"\n}\n",
+    )
+    .expect("write valid theme");
     assert!(probe_screencast_rules_present(&root_cfg, true));
     fs::remove_file(&theme_kdl).expect("rm valid theme");
     fs::remove_file(&layer_rules).expect("rm live symlink");
 
     // Unreadable file must be ignored cleanly (skip assertion if running with root privileges).
-    fs::write(&layer_rules, "layer-rule {\n    block-out-from \"screencast\"\n}\n")
-        .expect("write regular layer-rules");
+    fs::write(
+        &layer_rules,
+        "layer-rule {\n    block-out-from \"screencast\"\n}\n",
+    )
+    .expect("write regular layer-rules");
     fs::set_permissions(&layer_rules, fs::Permissions::from_mode(0o000))
         .expect("chmod 000 layer-rules");
     if fs::read(&layer_rules).is_err() {
         assert!(!probe_screencast_rules_present(&root_cfg, true));
     }
     // Restore permissions so TempDirGuard cleans up cleanly.
-    fs::set_permissions(&layer_rules, fs::Permissions::from_mode(0o600))
-        .expect("restore perms");
+    fs::set_permissions(&layer_rules, fs::Permissions::from_mode(0o600)).expect("restore perms");
 }
 
 #[test]
@@ -203,10 +218,16 @@ fn probe_polkit_agent_online_tracks_daemon_ping_response() {
     // Live isolated IPC server responding with Pong -> true; after shutdown -> false.
     let pong_sock = tmp.path().join("pong.sock");
     let (ok_online, ok_after_stop) = rt.block_on(async {
-        let listener = bind_unix_listener(&pong_sock).await.expect("bind pong listener");
+        let listener = bind_unix_listener(&pong_sock)
+            .await
+            .expect("bind pong listener");
         let (tx, _rx) = tokio::sync::broadcast::channel(4);
         let handle = spawn_ipc_server_with_shutdown(listener, Some(&pong_sock), tx, |_req| async {
-            DaemonResponse::Pong { pid: 4242, protocol_version: 1, timestamp_ns: 0 }
+            DaemonResponse::Pong {
+                pid: 4242,
+                protocol_version: 1,
+                timestamp_ns: 0,
+            }
         });
         let online = probe_polkit_agent_online(&pong_sock).await;
         handle.shutdown().await;
@@ -219,10 +240,14 @@ fn probe_polkit_agent_online_tracks_daemon_ping_response() {
     // Non-Pong response must NOT report Polkit agent online.
     let ack_sock = tmp.path().join("ack.sock");
     let ack_online = rt.block_on(async {
-        let listener = bind_unix_listener(&ack_sock).await.expect("bind ack listener");
+        let listener = bind_unix_listener(&ack_sock)
+            .await
+            .expect("bind ack listener");
         let (tx, _rx) = tokio::sync::broadcast::channel(4);
         let handle = spawn_ipc_server_with_shutdown(listener, Some(&ack_sock), tx, |_req| async {
-            DaemonResponse::Ack { message: "not pong".to_string() }
+            DaemonResponse::Ack {
+                message: "not pong".to_string(),
+            }
         });
         let online = probe_polkit_agent_online(&ack_sock).await;
         handle.shutdown().await;
@@ -258,10 +283,18 @@ fn firewall_row_desc_and_badge_exhaustive_24_case_matrix() {
         let expected_missing = firewall_row_desc_and_badge(false, None, true, loc).0;
 
         // All 4 states must have pairwise distinct descriptions in both locales.
-        let distinct = [expected_active, expected_loading, expected_inactive, expected_missing];
+        let distinct = [
+            expected_active,
+            expected_loading,
+            expected_inactive,
+            expected_missing,
+        ];
         for i in 0..distinct.len() {
             for j in (i + 1)..distinct.len() {
-                assert_ne!(distinct[i], distinct[j], "duplicate desc for {loc:?}: {i} vs {j}");
+                assert_ne!(
+                    distinct[i], distinct[j],
+                    "duplicate desc for {loc:?}: {i} vs {j}"
+                );
             }
         }
 
@@ -269,12 +302,13 @@ fn firewall_row_desc_and_badge_exhaustive_24_case_matrix() {
         for fw_ok in [false, true] {
             for backend in ALL_FIREWALL_BACKENDS {
                 for loaded in [false, true] {
-                    let (desc, badge, ok) = firewall_row_desc_and_badge(fw_ok, backend, loaded, loc);
+                    let (desc, badge, ok) =
+                        firewall_row_desc_and_badge(fw_ok, backend, loaded, loc);
                     assert_eq!(ok, fw_ok);
                     let expected_badge = if fw_ok {
-                        tr(loc, "已保护", "Protected")
+                        tr(loc, "运行中", "Running")
                     } else {
-                        tr(loc, "建议开启", "Recommended")
+                        tr(loc, "待检查", "Review")
                     };
                     assert_eq!(badge, expected_badge);
 
@@ -341,8 +375,16 @@ fn security_card_static_copy_and_polkit_dialogs_pass_single_language_audit() {
                 "已刷新系统安全与隐私防护状态。",
                 "Refreshed system security and privacy checks.",
             ),
-            tr(loc, "主机网络防火墙 (UFW / firewalld)", "Host Firewall (UFW / firewalld)"),
-            tr(loc, "Polkit 图形权限认证代理", "Polkit Authentication Agent"),
+            tr(
+                loc,
+                "主机网络防火墙 (UFW / firewalld)",
+                "Host Firewall (UFW / firewalld)",
+            ),
+            tr(
+                loc,
+                "Polkit 图形权限认证代理",
+                "Polkit Authentication Agent",
+            ),
             tr(
                 loc,
                 "提权操作均通过原生会话鉴权弹窗验证当前用户身份。",
@@ -354,7 +396,11 @@ fn security_card_static_copy_and_polkit_dialogs_pass_single_language_audit() {
                 "Shell daemon is offline; embedded Polkit agent is currently inactive.",
             ),
             tr(loc, "会话加密密钥环服务", "Session Secret Keyring"),
-            tr(loc, "录屏与投屏敏感弹窗自动屏蔽", "Screencast Privacy Protection"),
+            tr(
+                loc,
+                "录屏与投屏敏感弹窗自动屏蔽",
+                "Screencast Privacy Protection",
+            ),
             tr(
                 loc,
                 "Niri 合成器自动对通知、剪贴板、AI 侧栏与鉴权弹窗开启投屏隐身保护。",
@@ -422,6 +468,33 @@ fn security_card_keyring_row_covers_all_states_independent_of_pam_rules() {
                     "keyring badge mixed language for {state:?} {loc:?}: {badge:?}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn firewall_prompts_explain_only_the_selected_field_in_both_locales() {
+    use super::polkit_actions::advice;
+    use niridesk_sys::app_store_and_netsec::firewall_ports::FirewallField::*;
+    for loc in UiLocale::ALL {
+        let design = to_design_locale(loc);
+        for manager in [HostFirewallBackend::Ufw, HostFirewallBackend::Firewalld] {
+            for on in [true, false] {
+                let boot = advice(manager, Startup, on, loc);
+                let live = advice(manager, Protection, on, loc);
+                assert_ne!(boot, live);
+                for text in [boot, live] {
+                    assert_eq!(
+                        validate_single_language_copy(design, text),
+                        Ok(()),
+                        "{text}"
+                    );
+                }
+            }
+            assert_ne!(
+                advice(manager, Protection, false, loc),
+                advice(manager, Protection, true, loc)
+            );
         }
     }
 }

@@ -31,7 +31,7 @@ fn pages(text: &str) -> Vec<&str> {
     result
 }
 
-pub(in super::super) fn review_pane(target: &str, diff: &str, loc: UiLocale) -> gtk4::Box {
+pub(crate) fn review_pane(target: &str, diff: &str, loc: UiLocale) -> gtk4::Box {
     let pane = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let path = gtk4::Label::new(Some(target));
     path.add_css_class("nd-user-content");

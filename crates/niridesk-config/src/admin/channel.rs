@@ -71,6 +71,25 @@ pub fn receive(req: &Request) -> io::Result<Option<String>> {
 }
 
 pub fn receive_parts(operation: Operation, limit: usize) -> io::Result<Option<String>> {
+    unpack(receive_frame(operation, limit)?, operation)
+}
+
+/// A binary operation gets exactly the same pipe, deadline and explicit
+/// commitment as text. Undo never accepts any bytes after the prefix.
+pub fn receive_binary(operation: Operation, limit: usize) -> io::Result<Option<Vec<u8>>> {
+    let mut bytes = receive_frame(operation, limit)?;
+    if !bytes.starts_with(COMMIT_PREFIX) {
+        return Err(bad());
+    }
+    bytes.drain(..COMMIT_PREFIX.len());
+    match operation {
+        Operation::Save if !bytes.is_empty() => Ok(Some(bytes)),
+        Operation::Undo if bytes.is_empty() => Ok(None),
+        _ => Err(bad()),
+    }
+}
+
+fn receive_frame(operation: Operation, limit: usize) -> io::Result<Vec<u8>> {
     let input = io::stdin();
     let out = io::stdout();
     configure(&input)?;
@@ -81,8 +100,7 @@ pub fn receive_parts(operation: Operation, limit: usize) -> io::Result<Option<St
     } else {
         0
     };
-    let bytes = read(&input, COMMIT_PREFIX.len() + max, Duration::from_secs(5))?;
-    unpack(bytes, operation)
+    read(&input, COMMIT_PREFIX.len() + max, Duration::from_secs(5))
 }
 
 pub fn confirm(version: &str) -> io::Result<()> {

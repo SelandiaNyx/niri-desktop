@@ -20,6 +20,7 @@ pub mod cast_review;
 pub mod display;
 mod edid_selector;
 mod event_stream;
+pub(crate) mod includes;
 mod kdl_keybinds;
 mod kdl_snapshot;
 mod models;

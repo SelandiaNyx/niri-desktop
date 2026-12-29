@@ -12,6 +12,7 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
+use super::super::greeter_wallpaper::Widgets;
 use crate::domains::{build_list, build_section_card, configure_ellipsize, set_pointer};
 
 /// Handles to every interactive or dynamically updated widget in the user account card.
@@ -27,11 +28,7 @@ pub(super) struct UserAccountWidgets {
     pub(super) undo_shell_btn: gtk4::Button,
     pub(super) reload_shell_btn: gtk4::Button,
     pub(super) shell_status: gtk4::Label,
-    pub(super) greetd_badge: gtk4::Label,
-    pub(super) greeter_bg_badge: gtk4::Label,
-    pub(super) sync_wp_btn: gtk4::Button,
-    pub(super) pick_wp_btn: gtk4::Button,
-    pub(super) status_lbl: gtk4::Label,
+    pub(super) greeter: Widgets,
 }
 
 fn make_identity_cell(cap_txt: &str) -> (gtk4::Box, gtk4::Label) {
@@ -59,8 +56,8 @@ pub(super) fn build_card_layout(read_only: bool, loc: UiLocale) -> UserAccountWi
         ),
         Some(tr(
             loc,
-            "查看当前账户身份与用户组权限，切换默认登录终端，并将桌面壁纸或本地图片一键同步至 greetd 登录界面。",
-            "Inspect current user identity and group memberships, switch your default login shell, and sync wallpaper to the greetd login screen.",
+            "查看账户和用户组，切换登录终端，或为登录界面选择公开背景。",
+            "Review your account and groups, change your login shell or choose a public sign-in background.",
         )),
     );
 
@@ -113,20 +110,8 @@ pub(super) fn build_card_layout(read_only: bool, loc: UiLocale) -> UserAccountWi
     let account_list = build_list();
     let (shell_dropdown, apply_shell_btn, undo_shell_btn, reload_shell_btn, shell_status) =
         build_shell_row(&account_list, read_only, loc, ro_tip);
-    let (greetd_badge, greeter_bg_badge, sync_wp_btn, pick_wp_btn) =
-        build_greeter_row(&account_list, read_only, loc, ro_tip);
+    let greeter = build_greeter_row(&account_list, loc);
     body.append(&account_list);
-
-    let status_lbl = gtk4::Label::new(Some(tr(
-        loc,
-        "同步登录壁纸需要管理员授权。",
-        "Syncing the login wallpaper requires administrator authorization.",
-    )));
-    status_lbl.add_css_class("nd-caption");
-    status_lbl.set_halign(gtk4::Align::Start);
-    status_lbl.set_xalign(0.0);
-    status_lbl.set_wrap(true);
-    body.append(&status_lbl);
 
     UserAccountWidgets {
         card,
@@ -140,11 +125,7 @@ pub(super) fn build_card_layout(read_only: bool, loc: UiLocale) -> UserAccountWi
         undo_shell_btn,
         reload_shell_btn,
         shell_status,
-        greetd_badge,
-        greeter_bg_badge,
-        sync_wp_btn,
-        pick_wp_btn,
-        status_lbl,
+        greeter,
     }
 }
 
@@ -250,86 +231,70 @@ fn build_shell_row(
     )
 }
 
-fn build_greeter_row(
-    account_list: &gtk4::Box,
-    read_only: bool,
-    loc: UiLocale,
-    ro_tip: &str,
-) -> (gtk4::Label, gtk4::Label, gtk4::Button, gtk4::Button) {
-    let greeter_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    greeter_pane.add_css_class("nd-row");
-
-    let greeter_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let greeter_title = gtk4::Label::new(Some(tr(
+fn build_greeter_row(list: &gtk4::Box, loc: UiLocale) -> Widgets {
+    let pane = gtk4::Box::new(gtk4::Orientation::Vertical, 7);
+    pane.add_css_class("nd-row");
+    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let title = gtk4::Label::builder()
+        .label(tr(loc, "登录界面备用背景", "Sign-in background"))
+        .hexpand(true)
+        .xalign(0.)
+        .wrap(true)
+        .build();
+    title.add_css_class("nd-row-title");
+    let badge = gtk4::Label::new(Some(tr(loc, "待核实", "Not checked")));
+    badge.add_css_class("nd-badge");
+    let refresh = gtk4::Button::from_icon_name("view-refresh-symbolic");
+    let caption = tr(
         loc,
-        "greetd 登录界面壁纸同步",
-        "greetd Login Screen Wallpaper Sync",
-    )));
-    greeter_title.add_css_class("nd-row-title");
-    greeter_title.set_halign(gtk4::Align::Start);
-    greeter_title.set_hexpand(true);
-
-    let greetd_badge = gtk4::Label::new(Some(tr(loc, "检测中…", "Checking...")));
-    greetd_badge.add_css_class("nd-badge");
-    let greeter_bg_badge = gtk4::Label::new(Some(tr(loc, "检测中…", "Checking...")));
-    greeter_bg_badge.add_css_class("nd-badge");
-
-    greeter_hdr.append(&greeter_title);
-    greeter_hdr.append(&greetd_badge);
-    greeter_hdr.append(&greeter_bg_badge);
-
-    let greeter_sub = gtk4::Label::new(Some(tr(
-        loc,
-        "将当前桌面静态壁纸（或工坊静态预览图）或自选 PNG / JPG / WEBP 图片复制到 /usr/share/backgrounds/niridesk-greeter.jpg，供登录器开机读取。",
-        "Copy your active desktop wallpaper (or static preview) or a chosen PNG / JPG / WEBP image to /usr/share/backgrounds/niridesk-greeter.jpg for greetd.",
-    )));
-    greeter_sub.add_css_class("nd-caption");
-    greeter_sub.set_halign(gtk4::Align::Start);
-    greeter_sub.set_xalign(0.0);
-    greeter_sub.set_wrap(true);
-
-    let greeter_btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let sync_wp_btn = gtk4::Button::with_label(tr(
-        loc,
-        "同步当前壁纸到登录界面",
-        "Sync Current Wallpaper to Login Screen",
-    ));
-    sync_wp_btn.add_css_class("nd-action-primary");
-    set_pointer(&sync_wp_btn);
-
-    let pick_wp_btn = gtk4::Button::with_label(tr(
-        loc,
-        "选择图片作为登录壁纸",
-        "Choose Image for Login Screen",
-    ));
-    pick_wp_btn.add_css_class("nd-pill-btn");
-    set_pointer(&pick_wp_btn);
-
-    // The independent greeter projection enables only confirmed controls.
-    sync_wp_btn.set_sensitive(false);
-    pick_wp_btn.set_sensitive(false);
-    if read_only {
-        sync_wp_btn.set_tooltip_text(Some(ro_tip));
-        pick_wp_btn.set_tooltip_text(Some(ro_tip));
-    } else {
-        sync_wp_btn.set_tooltip_text(Some(tr(
-            loc,
-            "自动读取当前桌面壁纸或工坊静态预览图并同步至登录界面",
-            "Resolve active wallpaper image or static preview and sync to greetd",
-        )));
-        pick_wp_btn.set_tooltip_text(Some(tr(
-            loc,
-            "从本地文件选择 PNG / JPG / WEBP 图片作为登录壁纸",
-            "Pick a PNG, JPG, or WEBP image file for the login screen",
-        )));
+        "重新核对登录器和公开背景",
+        "Check the greeter and its public background",
+    );
+    refresh.set_tooltip_text(Some(caption));
+    refresh.update_property(&[gtk4::accessible::Property::Label(caption)]);
+    refresh.add_css_class("nd-pill-btn");
+    set_pointer(&refresh);
+    header.append(&title);
+    header.append(&badge);
+    header.append(&refresh);
+    let intro = gtk4::Label::builder().xalign(0.).wrap(true)
+        .wrap_mode(gtk4::pango::WrapMode::WordChar)
+        .label(tr(loc, "登录前和本机所有账户都可能看到这张图片。发布前会先预览，已有的自定义设置优先。", "Anyone at sign-in and all local accounts can see this image. Review it first. Custom overrides still take priority.")).build();
+    intro.add_css_class("nd-caption");
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let action = |caption, class| {
+        let button = gtk4::Button::with_label(caption);
+        button.add_css_class(class);
+        button.set_sensitive(false);
+        set_pointer(&button);
+        row.append(&button);
+        button
+    };
+    let sync = action(
+        tr(loc, "预览当前壁纸", "Preview wallpaper"),
+        "nd-action-primary",
+    );
+    let pick = action(tr(loc, "选择图片", "Choose image"), "nd-pill-btn");
+    let undo = action(tr(loc, "撤销发布", "Undo"), "nd-pill-btn");
+    undo.set_visible(false);
+    let status = gtk4::Label::builder()
+        .xalign(0.)
+        .wrap(true)
+        .wrap_mode(gtk4::pango::WrapMode::WordChar)
+        .build();
+    status.add_css_class("nd-caption");
+    pane.append(&header);
+    pane.append(&intro);
+    pane.append(&row);
+    pane.append(&status);
+    list.append(&pane);
+    Widgets {
+        pane,
+        badge,
+        status,
+        sync,
+        pick,
+        undo,
+        refresh,
     }
-
-    greeter_btn_row.append(&sync_wp_btn);
-    greeter_btn_row.append(&pick_wp_btn);
-    greeter_pane.append(&greeter_hdr);
-    greeter_pane.append(&greeter_sub);
-    greeter_pane.append(&greeter_btn_row);
-    account_list.append(&greeter_pane);
-
-    (greetd_badge, greeter_bg_badge, sync_wp_btn, pick_wp_btn)
 }

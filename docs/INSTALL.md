@@ -44,6 +44,8 @@
 
 管理系统服务和维护任务、更改默认启动项与蓝牙实验接口需要相匹配的 `niridesk-admin`，其中系统服务、USB 与电池控制分别要求 `service-v1`、`usb-v1` 与 `charge-v1`。用户服务仍走原会话。设备规则示例仅含说明，更新不会撤销早前由管理员或旧安装授予的访问权。不要为了开放写入而放宽引导分区、蓝牙主配置或原始设备的权限。
 
+发布登录背景需要支持 `greeter-v1` 的助手和可选的官方仓包 `bubblewrap`。解码隔离不可用时只停用该功能。图片将用于登录前的公共界面，避免选择包含个人信息的内容。防火墙需要同版 `firewall-v1`，容器与防火墙的开机控制由同版 `service-v1` 处理。
+
 进入 Niri 会话后，按 **`Super+I`** 打开 **All-in-One Studio (`niridesk-studio`)**。软件管理、系统设置、防火墙端口和硬件诊断均可从这里进入。
 
 ---
@@ -77,7 +79,7 @@
 ### 托管配置路径清单
 | 托管目标 (`$XDG_CONFIG_HOME` 默认 `~/.config`) | 类型 | 来源 |
 | :--- | :--- | :--- |
-| `~/.config/niri` | 符号链接 | `<repo>/niri` |
+| `~/.config/niri` | 符号链接 | `<repo>/niri`。仅当安装清单、链接和路径都能核对时，Studio 才接受在此目录中发布已存在的两份配色文件 |
 | `~/.config/systemd/user/niridesk-niri.target` | 符号链接 | `<repo>/systemd/niridesk-niri.target` |
 | `~/.config/systemd/user/niridesk-shell.service` | 渲染单元 | `<repo>/systemd/niridesk-shell.service.in` |
 | `~/.config/systemd/user/niri.service.d/10-gpu-render-guard.conf` | 渲染 drop-in | `<repo>/systemd/niri.service.d/10-gpu-render-guard.conf.in`（运行 `tools/niri-render-guard.sh`） |

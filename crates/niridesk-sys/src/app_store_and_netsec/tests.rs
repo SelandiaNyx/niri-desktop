@@ -461,15 +461,7 @@ sample-user:x:1000:1000:Sample User,Room 42:/home/sample-user:/usr/bin/fish
         Err(SystemOpsError::PermissionDenied(_))
     ));
     let validated = validate_greeter_wallpaper_source(&good_webp).unwrap();
-    assert_eq!(
-        build_greeter_wallpaper_install_args(&validated),
-        vec![
-            "install",
-            "-Dm0644",
-            validated.to_string_lossy().as_ref(),
-            GREETER_BG_TARGET_PATH
-        ]
-    );
+    assert_eq!(validated, good_webp);
 }
 
 #[test]
@@ -547,7 +539,7 @@ async fn async_api_guards_reject_unsafe_inputs_without_invoking_polkit() {
         Err(SystemOpsError::Validation(_))
     ));
     assert!(matches!(
-        sync_wallpaper_to_greeter_via_polkit(Path::new("/tmp/not-an-image.txt")).await,
+        validate_greeter_wallpaper_source(Path::new("not-an-image.txt")),
         Err(SystemOpsError::Validation(_))
     ));
 

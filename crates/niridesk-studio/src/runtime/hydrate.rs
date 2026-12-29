@@ -15,7 +15,7 @@ use niridesk_sys::{
     WallpaperLibrarySnapshot, WallpaperResolution, WallpaperSource, WallpaperStateFile,
     default_color_swatches_json_path, detect_cpu_topology, detect_optional_tools,
     inspect_user_caches, list_available_timezones, load_swatches_json, probe_arch_packages,
-    probe_containers_and_virt, probe_mangohud_status, probe_remote_and_security,
+    app_store_and_netsec::container_services::installed_clients, probe_mangohud_status, probe_remote_and_security,
     probe_scx_and_gamemode, probe_storage_overview, query_default_apps,
     run_seven_layer_health_audit, scan_desktop_apps, scan_wallpaper_library,
 };
@@ -252,7 +252,7 @@ pub(super) async fn hydrate_all_domains_async(
             tokio::time::timeout(Duration::from_millis(1000), probe_remote_and_security());
         let scx_f = tokio::time::timeout(Duration::from_millis(900), probe_scx_and_gamemode());
         let pkgs_f = tokio::time::timeout(Duration::from_millis(2500), probe_arch_packages(false));
-        let virt_f = tokio::time::timeout(Duration::from_millis(1000), probe_containers_and_virt());
+        let virt_f = tokio::time::timeout(Duration::from_millis(1000), installed_clients());
         let def_apps_f = tokio::time::timeout(Duration::from_millis(1000), query_default_apps());
         // The service inventory and journal are scoped to the mapped panel.
         // Don't read session logs (or retain them in every page's snapshot)

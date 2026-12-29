@@ -21,7 +21,10 @@ pub(super) mod switch;
 mod transaction;
 pub(super) mod ufw;
 
+pub use niridesk_config::services::requires_firewall_review;
 pub use probe_and_polkit::probe_firewall_view;
+pub(crate) use switch::FirewallGate;
+pub use switch::{FirewallField, FirewallPanel, FirewallReview, FirewallSwitch};
 pub use transaction::{FirewallChange, FirewallIssue, FirewallScope, FirewallView};
 #[cfg(test)]
 mod tests;

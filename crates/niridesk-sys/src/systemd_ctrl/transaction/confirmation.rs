@@ -35,6 +35,9 @@ impl ServicePlan {
             before: after.clone(),
             requires_receipt: permanent(action),
             requires_gate: guarded,
+            // A new assessment must supply the post-change policy revision.
+            firewall_revision: None,
+            container_revision: None,
             application: self.application.clone(),
             timer: None,
         })

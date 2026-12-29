@@ -122,10 +122,10 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
     StaticCardSpec {
         tab: StudioTab::PerformanceGaming,
         card_id: "perf-power-timers",
-        zh: "空闲自动锁屏、息屏与休眠计时器",
-        en: "Idle Auto-Lock, Screen-Off & Suspend Power Timers",
-        sub_zh: "配置无操作自动锁定会话、关闭显示器背光与系统待机休眠时间",
-        sub_en: "Configure idle durations before locking session, turning off displays, and suspending",
-        kw: "power idle lock screen suspend sleep timer 电源 锁屏 息屏 休眠 待机",
+        zh: "空闲锁屏、息屏与待机",
+        en: "Idle lock, screen off and suspend",
+        sub_zh: "设置空闲计时器，核对保存值、请求重载或撤销上次更改",
+        sub_en: "Set idle timers, check saved values, request a reload or undo the last change.",
+        kw: "power idle lock timer screen off suspend sleep reload undo 电源 空闲 锁屏 息屏 待机 休眠 计时器 重载 撤销",
     },
 ];

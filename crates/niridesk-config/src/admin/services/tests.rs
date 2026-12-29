@@ -37,6 +37,7 @@ struct Fake {
     observations: VecDeque<(Target, Snapshot)>,
     sent: Vec<Request>,
     fail: Option<ErrorKind>,
+    blocked: bool,
 }
 impl Fake {
     fn push(&mut self, target: &Target, view: &Snapshot) {
@@ -50,6 +51,12 @@ impl Control for Fake {
         assert_eq!(target, &expected);
         assert_eq!(install, view.install.is_some());
         Ok(view)
+    }
+    fn guard(&mut self, _: &Request) -> io::Result<()> {
+        if self.blocked {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        Ok(())
     }
     fn dispatch(&mut self, request: &Request) -> io::Result<()> {
         self.sent.push(request.clone());
@@ -153,6 +160,7 @@ fn a_success_timeout_or_error_must_never_replay_a_transient_job() {
     for fail in [
         None,
         Some(ErrorKind::TimedOut),
+        Some(ErrorKind::Unsupported),
         Some(ErrorKind::PermissionDenied),
     ] {
         let (ws, state) = workspace();
@@ -180,4 +188,21 @@ fn a_success_timeout_or_error_must_never_replay_a_transient_job() {
         assert!(!recent.contains("demo"));
         assert_eq!(recent.lines().count(), 1);
     }
+}
+
+#[test]
+fn a_domain_guard_veto_is_distinct_from_a_failed_job() {
+    let (_ws, state) = workspace();
+    let (target, view) = record("demo.service");
+    let request = Request::new(ACTOR, &target, Action::Start, &view, None).unwrap();
+    let mut manager = Fake {
+        blocked: true,
+        ..Fake::default()
+    };
+    manager.push(&target, &view);
+    assert_eq!(
+        commit(&state, &request, &mut manager).unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    assert!(manager.sent.is_empty());
 }

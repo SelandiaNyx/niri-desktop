@@ -22,15 +22,7 @@ fn greeter_wallpaper_validation_covers_formats_magic_and_symlinks() {
     for valid in [&png, &jpg, &jpeg, &webp, &weird] {
         let out = validate_greeter_wallpaper_source(valid).expect("valid image must pass");
         assert_eq!(out, *valid);
-        assert_eq!(
-            build_greeter_wallpaper_install_args(&out),
-            vec![
-                "install",
-                "-Dm0644",
-                out.to_string_lossy().as_ref(),
-                GREETER_BG_TARGET_PATH,
-            ]
-        );
+        assert_eq!(read_source(&out).unwrap(), fs::read(valid).unwrap());
     }
 
     // Symlink (live and dangling) must be rejected as PermissionDenied.
@@ -140,15 +132,12 @@ fn greeter_wallpaper_validation_covers_formats_magic_and_symlinks() {
     assert_eq!(GREETD_CONFIG_PATH, "/etc/greetd/config.toml");
     assert_eq!(
         GREETER_BG_TARGET_PATH,
-        "/usr/share/backgrounds/niridesk-greeter.jpg"
+        "/etc/niridesk-greeter/wallpaper.bmp"
     );
 }
 
 #[test]
 fn validate_opened_wallpaper_file_rechecks_fd_size_bounds() {
-    use super::super::greeter_wallpaper::{
-        GreeterImageFormat, read_validated_wallpaper_bytes, validate_opened_wallpaper_file,
-    };
     use std::io::Write;
     let tmp = TempFixtureDir::new("acct-fd-size");
     for (name, len, expect_ok) in [
@@ -167,16 +156,29 @@ fn validate_opened_wallpaper_file_rechecks_fd_size_bounds() {
             f.write_all(b"\x89PNG\r\n\x1a\n").expect("write png magic");
         }
         f.set_len(len).expect("set sparse len");
-        let mut rd = fs::File::open(&p).expect("reopen");
-        let res = validate_opened_wallpaper_file(&p, GreeterImageFormat::Png, &mut rd);
+        let res = validate_greeter_wallpaper_source(&p);
         assert_eq!(res.is_ok(), expect_ok, "{name} len={len}: {res:?}");
         if !expect_ok {
             assert!(
                 matches!(res, Err(SystemOpsError::Validation(m)) if m.contains("invalid size"))
             );
             assert!(
-                matches!(read_validated_wallpaper_bytes(&p, GreeterImageFormat::Png), Err(SystemOpsError::Validation(m)) if m.contains("invalid size"))
+                matches!(read_source(&p), Err(SystemOpsError::Validation(m)) if m.contains("invalid size"))
             );
         }
     }
+}
+
+#[test]
+fn greeter_sources_reject_ancestor_symlinks_and_aliases() {
+    use std::os::unix::fs::symlink;
+    let dir = TempFixtureDir::new("greeter-source");
+    let image = dir.0.join("source.jpg");
+    std::fs::write(&image, b"\xff\xd8\xff").unwrap();
+    symlink(&dir.0, dir.0.join("other")).unwrap();
+    assert!(read_source(&dir.0.join("other/source.jpg")).is_err());
+    std::fs::hard_link(&image, dir.0.join("alias.jpg")).unwrap();
+    assert!(read_source(&image).is_err());
+    assert!(read_source(Path::new("relative.jpg")).is_err());
+    assert!(read_source(&dir.0.join("other/../source.jpg")).is_err());
 }

@@ -16,7 +16,7 @@
 //!
 //! ## Copy Purity & Fault Isolation
 //! - All `zh_CN` and `en_US` UI copy strictly passes `validate_single_language_copy`.
-//! - Corrupt or missing schedule files safely degrade to `DayNightSchedule::Off`.
+//! - Missing plans default to Off. Unreadable plans are never overwritten.
 //! - Filesystem preparation for `FileDialog` runs off the GTK main thread via `spawn_blocking`.
 
 mod helpers;
@@ -42,11 +42,11 @@ pub(super) fn build_theme_packs_and_schedule_card(
     loc: UiLocale,
 ) -> gtk4::Box {
     let (card, actions, body) = build_section_card(
-        tr(loc, "便携主题包与昼夜自动极性", "Theme Packs & Day/Night Schedule"),
+        tr(loc, "主题包与昼夜配色", "Theme Packs & Day/Night Schedule"),
         Some(tr(
             loc,
-            "支持安全校验的主题包导出导入，以及零联网纯本地时钟或太阳高度角深浅切换估算。",
-            "Safely export/import portable .ndtheme packs and schedule Dark/Light polarity locally with zero network calls.",
+            "导入或导出主题包，也可以按本地时间或日出日落切换深浅色。夜灯色温单独设置。",
+            "Import or export themes and switch between light and dark by time or sunlight. Night light has separate settings.",
         )),
     );
 
@@ -76,7 +76,7 @@ pub(super) fn build_theme_packs_and_schedule_card(
     pack_hint.set_wrap(true);
     body.append(&pack_hint);
 
-    let sched_list = schedule_ui::build_schedule_section(runtime, coord, hooks, loc);
+    let sched_list = schedule_ui::build_schedule_section(runtime, loc);
     body.append(&sched_list);
 
     pack_actions::wire_pack_export_import_buttons(

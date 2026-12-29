@@ -1,80 +1,35 @@
 //! Home Health Strip rendering, Hero Health Badge pill wrapper, async 7-layer audit re-runs,
-//! and confirmed Polkit/PipeWire one-click remediation execution.
+//! and links to the appropriate audio or firewall review.
 //!
 //! - **Owns**: `HealthTileSyncFn`, `WirelessChipSyncFn`, `wrap_hero_health_badge`, `HealthCtx`,
 //!   `render_health`, `rerun_health_audit`, and `run_fix`.
 //! - **Does NOT own**: Pure audit classifiers/links (`classify_and_links.rs`) or `.pacnew`/wireless
 //!   banner wiring (`autofix_strips.rs`).
 //! - **Fault-isolation & safety boundaries**: Never invokes synchronous `systemctl` checks on the
-//!   GTK main thread; every mutation runs through `confirm_action` and respects `read_only_mode`.
+//!   GTK main thread. The dedicated cards own all writes.
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::time::Duration;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::{StudioTab, UiLocale};
 use niridesk_sys::{
-    AuditSeverity, HealthAuditItem, SystemHealthAuditReport, SystemOpsError,
-    WirelessBatterySnapshot,
-    detect_installed_host_firewall, run_seven_layer_health_audit, toggle_host_firewall_via_polkit,
+    AuditSeverity, HealthAuditItem, SystemHealthAuditReport, WirelessBatterySnapshot,
+    run_seven_layer_health_audit,
 };
 
 use super::classify_and_links::{
-    HomeFix, classify_audit_fix, deep_link_destination_label, deep_link_for_audit_item, fix_copy,
+    HomeFix, classify_audit_fix, deep_link_destination_label, deep_link_for_audit_item,
     resolve_health_jump_targets, sanitize_copy,
 };
 use crate::domains::{
-    BadgeKind, DomainCoordinator, clear_box_children, configure_ellipsize, confirm_action,
-    make_pill_button, safe_icon, set_badge_state, set_pointer,
+    BadgeKind, DomainCoordinator, clear_box_children, configure_ellipsize, make_pill_button,
+    safe_icon, set_badge_state, set_pointer,
 };
 use crate::runtime::StudioRuntime;
-
-/// Per-context firewall probe dedup/generation guard keyed by `HealthCtx::firewall_backend_present`
-/// (GTK main thread only; dead `Weak` entries are pruned on every access).
-type FwProbeEntry = (Weak<Cell<Option<bool>>>, bool, u64);
-thread_local! {
-    static FW_PROBE_GUARDS: RefCell<Vec<FwProbeEntry>> = const { RefCell::new(Vec::new()) };
-}
-
-fn fw_probe_claim(key: &Rc<Cell<Option<bool>>>, force: bool) -> u64 {
-    FW_PROBE_GUARDS.with(|cell| {
-        let mut list = cell.borrow_mut();
-        list.retain(|(w, _, _)| w.strong_count() > 0);
-        if let Some((_, busy, g)) = list
-            .iter_mut()
-            .find(|(w, _, _)| std::ptr::eq(w.as_ptr(), Rc::as_ptr(key)))
-        {
-            if *busy && !force { return 0; }
-            *busy = true;
-            *g = g.wrapping_add(1).max(1);
-            return *g;
-        }
-        list.push((Rc::downgrade(key), true, 1));
-        1
-    })
-}
-
-fn fw_probe_finish(key: &Rc<Cell<Option<bool>>>, expected_gen: u64) -> bool {
-    FW_PROBE_GUARDS.with(|cell| {
-        let mut list = cell.borrow_mut();
-        list.retain(|(w, _, _)| w.strong_count() > 0);
-        match list.iter_mut().find(|(w, _, _)| std::ptr::eq(w.as_ptr(), Rc::as_ptr(key))) {
-            Some((_, busy, g)) if *busy && *g == expected_gen => { *busy = false; true }
-            _ => false,
-        }
-    })
-}
-
-struct FwProbeLease(Rc<Cell<Option<bool>>>, u64);
-impl FwProbeLease {
-    fn finish(&self) -> bool { fw_probe_finish(&self.0, self.1) }
-}
-impl Drop for FwProbeLease {
-    fn drop(&mut self) { let _ = fw_probe_finish(&self.0, self.1); }
-}
 
 /// Callback updating Card 2's `QuickTile::HealthBackup` status and smart destination target
 /// without coupling widget structs.
@@ -154,7 +109,6 @@ pub(super) struct HealthCtx {
     pub top_target: Rc<Cell<(StudioTab, &'static str)>>,
     pub sync_health_tile: HealthTileSyncFn,
     pub refresh_pacnew: Rc<dyn Fn()>,
-    pub firewall_backend_present: Rc<Cell<Option<bool>>>,
     pub last_report: Rc<RefCell<Option<SystemHealthAuditReport>>>,
     pub busy: Rc<Cell<bool>>,
 }
@@ -207,7 +161,11 @@ pub(super) fn render_health(ctx: &HealthCtx, report: Option<&SystemHealthAuditRe
         let audit_root = (StudioTab::ConfigsAudit, "system-audit");
         banner.add_css_class("pending");
         if let Some(icon) = ctx.summary_icon.upgrade() {
-            set_icon_safe(&icon, "content-loading-symbolic", "emblem-synchronizing-symbolic");
+            set_icon_safe(
+                &icon,
+                "content-loading-symbolic",
+                "emblem-synchronizing-symbolic",
+            );
         }
         if let Some(lbl) = ctx.summary_lbl.upgrade() {
             lbl.set_text(tr(
@@ -217,10 +175,19 @@ pub(super) fn render_health(ctx: &HealthCtx, report: Option<&SystemHealthAuditRe
             ));
         }
         if let Some(badge) = ctx.hero_badge.upgrade() {
-            set_badge_state(&badge, BadgeKind::Neutral, tr(loc, "等待体检", "Check Pending"));
+            set_badge_state(
+                &badge,
+                BadgeKind::Neutral,
+                tr(loc, "等待体检", "Check Pending"),
+            );
         }
         update_health_jump_affordances(ctx, audit_root, false);
-        (ctx.sync_health_tile)(false, BadgeKind::Neutral, tr(loc, "待体检", "Pending"), audit_root);
+        (ctx.sync_health_tile)(
+            false,
+            BadgeKind::Neutral,
+            tr(loc, "待体检", "Pending"),
+            audit_root,
+        );
         issues_box.set_visible(false);
         return;
     };
@@ -253,61 +220,42 @@ pub(super) fn render_health(ctx: &HealthCtx, report: Option<&SystemHealthAuditRe
             set_badge_state(&badge, BadgeKind::Ok, &hero_txt);
         }
         update_health_jump_affordances(ctx, audit_root, false);
-        (ctx.sync_health_tile)(false, BadgeKind::Ok, tr(loc, "状态良好", "Healthy"), audit_root);
+        (ctx.sync_health_tile)(
+            false,
+            BadgeKind::Ok,
+            tr(loc, "状态良好", "Healthy"),
+            audit_root,
+        );
         issues_box.set_visible(false);
         return;
     }
 
     let (top_target, tile_target) = resolve_health_jump_targets(&issues);
-    let has_fw_issue = issues
-        .iter()
-        .any(|i| classify_audit_fix(i) == Some(HomeFix::HostFirewall));
-    // Never invoke synchronous `detect_installed_host_firewall()` (`systemctl is-active`) on the
-    // GTK main thread; reuse cached async probe state or schedule a single off-thread lookup.
-    let firewall_backend_present = match ctx.firewall_backend_present.get() {
-        Some(present) => present,
-        None => {
-            if has_fw_issue {
-                let fw_gen = fw_probe_claim(&ctx.firewall_backend_present, false);
-                if fw_gen != 0 {
-                    let lease = FwProbeLease(Rc::clone(&ctx.firewall_backend_present), fw_gen);
-                    let ctx_fw = ctx.clone();
-                    ctx.coord.spawn_scoped(
-                        &ctx.runtime,
-                        async move {
-                            tokio::task::spawn_blocking(|| detect_installed_host_firewall().is_some())
-                                .await
-                                .unwrap_or(false)
-                        },
-                        move |present| {
-                            if !lease.finish() { return; }
-                            ctx_fw.firewall_backend_present.set(Some(present));
-                            let rep = ctx_fw.last_report.borrow().clone();
-                            render_health(&ctx_fw, rep.as_ref());
-                        },
-                    );
-                }
-            }
-            false
-        }
-    };
+    // Firewall policy belongs to its dedicated review card. Navigation
+    // never schedules a manager probe or an authorization on the dashboard.
     let fixable = issues
         .iter()
-        .filter(|i| match classify_audit_fix(i) {
-            Some(HomeFix::HostFirewall) => firewall_backend_present,
-            Some(_) => true,
-            None => false,
-        })
+        .filter(|i| matches!(classify_audit_fix(i), Some(HomeFix::AudioXrunGuard)))
         .count();
     banner.add_css_class("warn");
     if let Some(icon) = ctx.summary_icon.upgrade() {
-        set_icon_safe(&icon, "dialog-warning-symbolic", "emblem-important-symbolic");
+        set_icon_safe(
+            &icon,
+            "dialog-warning-symbolic",
+            "emblem-important-symbolic",
+        );
     }
     let msg = match (loc, fixable) {
         (UiLocale::ZhCn, 0) => format!("发现 {} 项可优化，点击立即查看或前往处理", issues.len()),
         (UiLocale::ZhCn, f) => format!("发现 {} 项可优化，其中 {f} 项支持一键修复", issues.len()),
-        (UiLocale::EnUs, 0) => format!("{} items could be improved. Click Review Now to inspect or fix.", issues.len()),
-        (UiLocale::EnUs, f) => format!("{} items could be improved; {f} can be fixed in one click.", issues.len()),
+        (UiLocale::EnUs, 0) => format!(
+            "{} items could be improved. Click Review Now to inspect or fix.",
+            issues.len()
+        ),
+        (UiLocale::EnUs, f) => format!(
+            "{} items could be improved; {f} can be fixed in one click.",
+            issues.len()
+        ),
     };
     if let Some(lbl) = ctx.summary_lbl.upgrade() {
         lbl.set_text(&msg);
@@ -337,13 +285,27 @@ pub(super) fn render_health(ctx: &HealthCtx, report: Option<&SystemHealthAuditRe
 
         let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         col.set_hexpand(true);
-        let title = gtk4::Label::new(Some(&sanitize_copy(item.title(loc.is_zh()), "系统组件健康检查", "Component Health Check", loc)));
+        let title = gtk4::Label::new(Some(&sanitize_copy(
+            item.title(loc.is_zh()),
+            "系统组件健康检查",
+            "Component Health Check",
+            loc,
+        )));
         title.add_css_class("nd-nav-title");
         title.set_halign(gtk4::Align::Start);
         configure_ellipsize(&title, 48);
         let raw_hint = item.hint(loc.is_zh());
-        let body_src = if raw_hint.trim().is_empty() { item.detail(loc.is_zh()) } else { raw_hint };
-        let body = gtk4::Label::new(Some(&sanitize_copy(body_src, "可前往详情页查看完整诊断信息", "Open details for the full diagnostic report", loc)));
+        let body_src = if raw_hint.trim().is_empty() {
+            item.detail(loc.is_zh())
+        } else {
+            raw_hint
+        };
+        let body = gtk4::Label::new(Some(&sanitize_copy(
+            body_src,
+            "可前往详情页查看完整诊断信息",
+            "Open details for the full diagnostic report",
+            loc,
+        )));
         body.add_css_class("nd-caption");
         body.set_halign(gtk4::Align::Start);
         body.set_xalign(0.0);
@@ -357,8 +319,7 @@ pub(super) fn render_health(ctx: &HealthCtx, report: Option<&SystemHealthAuditRe
         let (tab, card) = deep_link_for_audit_item(item);
         let dest_tip = deep_link_destination_label(tab, card, loc);
 
-        let fix = classify_audit_fix(item)
-            .filter(|f| *f != HomeFix::HostFirewall || firewall_backend_present);
+        let fix = classify_audit_fix(item).filter(|f| *f == HomeFix::AudioXrunGuard);
         if let Some(fix) = fix {
             let actions_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
             actions_box.set_valign(gtk4::Align::Center);
@@ -421,27 +382,29 @@ pub(super) fn rerun_health_audit(ctx: &HealthCtx, toast_on_done: bool) {
     }
     (ctx.refresh_pacnew)();
     let dir = niri_dir_of(&ctx.runtime);
-    let fw_lease = FwProbeLease(
-        Rc::clone(&ctx.firewall_backend_present),
-        fw_probe_claim(&ctx.firewall_backend_present, true),
-    );
     let ctx_done = ctx.clone();
     ctx.coord.spawn_scoped(
         &ctx.runtime,
         async move {
-            let audit_f = tokio::time::timeout(Duration::from_secs(8), run_seven_layer_health_audit(&dir));
-            let fw_f = tokio::task::spawn_blocking(|| detect_installed_host_firewall().is_some());
-            let (audit_res, fw_res) = tokio::join!(audit_f, fw_f);
-            (audit_res.ok(), fw_res.unwrap_or(false))
+            tokio::time::timeout(Duration::from_secs(8), run_seven_layer_health_audit(&dir))
+                .await
+                .ok()
         },
-        move |(report, fw_present)| {
+        move |report| {
             ctx_done.busy.set(false);
-            if ctx_done.banner.upgrade().is_none() { return; }
-            if let Some(btn) = ctx_done.rerun_btn.upgrade() { btn.set_sensitive(true); }
-            if fw_lease.finish() { ctx_done.firewall_backend_present.set(Some(fw_present)); }
+            if ctx_done.banner.upgrade().is_none() {
+                return;
+            }
+            if let Some(btn) = ctx_done.rerun_btn.upgrade() {
+                btn.set_sensitive(true);
+            }
             *ctx_done.last_report.borrow_mut() = report.clone();
             render_health(&ctx_done, report.as_ref());
-            if toast_on_done { ctx_done.coord.toast(tr(loc, "整机体检已完成。", "Health check completed.")); }
+            if toast_on_done {
+                ctx_done
+                    .coord
+                    .toast(tr(loc, "整机体检已完成。", "Health check completed."));
+            }
         },
     );
 }
@@ -452,49 +415,18 @@ fn run_fix(ctx: &HealthCtx, fix: HomeFix, btn: &gtk4::Button) {
     match fix {
         HomeFix::AudioXrunGuard => {
             let done = ctx.clone();
-            crate::domains::audio_capture::review_home_usb(&ctx.runtime, &ctx.coord, btn, loc, move || {
-                rerun_health_audit(&done, false);
-            });
-            return;
+            crate::domains::audio_capture::review_home_usb(
+                &ctx.runtime,
+                &ctx.coord,
+                btn,
+                loc,
+                move || {
+                    rerun_health_audit(&done, false);
+                },
+            );
         }
-        HomeFix::HostFirewall => {}
+        HomeFix::HostFirewall => ctx
+            .coord
+            .navigate_to(StudioTab::PackagesSecurity, "pkg-security"),
     }
-    let (heading, body, accept, success) = fix_copy(fix, loc);
-    let ctx_c = ctx.clone();
-    let btn_w = btn.downgrade();
-    confirm_action(Some(btn), heading, body, accept, move || {
-        if let Some(btn_now) = btn_w.upgrade() {
-            btn_now.set_sensitive(false);
-        }
-        let ctx_done = ctx_c.clone();
-        let btn_done_w = btn_w.clone();
-        ctx_c.coord.spawn_scoped(
-            &ctx_c.runtime,
-            async move {
-                tokio::task::spawn_blocking(|| toggle_host_firewall_via_polkit(true))
-                    .await
-                    .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))
-                    .and_then(|r| r.map(|_| ()))
-            },
-            move |res| {
-                if let Some(btn_done) = btn_done_w.upgrade() {
-                    btn_done.set_sensitive(true);
-                }
-                match res {
-                    Ok(()) => {
-                        ctx_done.coord.toast(success);
-                        rerun_health_audit(&ctx_done, false);
-                    }
-                    Err(SystemOpsError::PermissionDenied(_)) => ctx_done.coord.toast(tr(loc, "已取消系统授权，设置保持不变。", "Authorization cancelled; nothing was changed.")),
-                    Err(err) => {
-                        let msg = match loc {
-                            UiLocale::ZhCn => format!("修复未能完成：{err}"),
-                            UiLocale::EnUs => format!("The fix did not complete: {err}"),
-                        };
-                        ctx_done.coord.toast(&msg);
-                    }
-                }
-            },
-        );
-    });
 }

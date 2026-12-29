@@ -53,14 +53,20 @@ impl IdleWatcherHandle {
                     }
                 };
 
+                let mut installed = configs;
                 let mut drain_buf = [0_u8; 64];
                 let mut prepare_spin_streak = 0_u32;
                 loop {
                     loop {
                         match cmd_rx.try_recv() {
                             Ok(IdleCommand::UpdateSchedule(next_cfgs)) => {
-                                if let Err(err) = watcher.set_timeouts(&next_cfgs) {
-                                    tracing::warn!(error = %err, "failed to update Wayland idle timeouts");
+                                // A generic refresh may send unchanged timers.
+                                // Re-registering them would restart an idle countdown.
+                                if next_cfgs != installed {
+                                    match watcher.set_timeouts(&next_cfgs) {
+                                        Ok(()) => installed = next_cfgs,
+                                        Err(err) => tracing::warn!(error = %err, "failed to update Wayland idle timeouts"),
+                                    }
                                 }
                             }
                             Ok(IdleCommand::Shutdown) | Err(TryRecvError::Disconnected) => return,

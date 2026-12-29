@@ -1,136 +1,98 @@
-//! In-memory host switch checks. No systemd, firewall or Polkit invocations.
+//! Isolated review and readback tests. Fake manager records only.
+//! No probe, root command, socket, session, service or network access.
+
 use super::*;
+use FirewallField::*;
+use niridesk_config::firewall::Unit;
 
-fn state(running: bool, enabled: bool, active: bool) -> State {
+fn state(backend: Backend, running: bool, enabled: bool) -> State {
     State {
-        unit: Unit {
-            loaded: true,
-            running,
-            enabled,
-        },
-        active,
-    }
-}
-
-#[test]
-fn refuses_remote_stale_or_mismatched_host() {
-    let before = state(false, false, false);
-    for issue in [
-        FirewallIssue::RemoteAccess,
-        FirewallIssue::Conflict,
-        FirewallIssue::Unreadable,
-    ] {
-        let blocked = switch(
-            HostFirewallBackend::Ufw,
-            true,
-            || Ok(before),
-            |_| panic!("guard failure must precede Polkit"),
-            || Err(issue),
-        );
-        assert_eq!(blocked, Err(issue));
-    }
-    let stale = switch(
-        HostFirewallBackend::Firewalld,
-        false,
-        || Ok(before),
-        |_| panic!("already disabled"),
-        || Ok(()),
-    );
-    assert_eq!(stale, Err(FirewallIssue::Stale));
-}
-
-#[test]
-fn cancelling_second_ufw_prompt_restores_previous_service_flags() {
-    for (running, enabled, expected) in [
-        (
-            false,
-            false,
-            vec!["systemctl", "disable", "--now", "ufw.service"],
-        ),
-        (false, true, vec!["systemctl", "stop", "ufw.service"]),
-        (true, false, vec!["systemctl", "disable", "ufw.service"]),
-    ] {
-        let before = state(running, enabled, false);
-        let ready = state(true, true, false);
-        let mut snapshots = [before, before, ready, ready, ready, ready, before].into_iter();
-        let mut writes = vec![];
-        let result = switch(
-            HostFirewallBackend::Ufw,
-            true,
-            || Ok(snapshots.next().unwrap()),
-            |args| {
-                writes.push(args.to_vec());
-                if args[0] == "ufw" {
-                    Err(FirewallIssue::Cancelled)
-                } else {
-                    Ok(())
-                }
+        backend,
+        status: Managers {
+            backend: Some(backend),
+            unit: Unit {
+                loaded: true,
+                running,
+                enabled,
             },
-            || Ok(()),
-        );
-        assert_eq!(result, Err(FirewallIssue::Cancelled));
-        assert_eq!(writes[1], ["ufw", "enable"]);
-        assert_eq!(writes[2], expected);
+            conflict: false,
+            revision: "manager-1".into(),
+        },
+        protection: running,
+        version: "revision-1".into(),
+        policy_version: "policy-1".into(),
+        saved_version: "saved-1".into(),
+        zone: None,
+        count: 1,
+        issue: None,
     }
 }
 
 #[test]
-fn partially_enabled_service_rolls_back_only_its_startup_link() {
-    let before = state(false, false, false);
-    let partial = state(false, true, false);
-    let mut snapshots = [before, before, partial, partial, before].into_iter();
-    let mut writes = vec![];
-    let result = switch(
-        HostFirewallBackend::Ufw,
-        true,
-        || Ok(snapshots.next().unwrap()),
-        |argv| {
-            writes.push(argv.to_vec());
-            if writes.len() == 1 {
-                Err(FirewallIssue::Failed)
-            } else {
-                Ok(())
-            }
-        },
-        || Ok(()),
-    );
-    assert_eq!(result, Err(FirewallIssue::Failed));
-    assert_eq!(writes[1], ["systemctl", "disable", "ufw.service"]);
+fn separates_the_two_service_axes_and_never_restarts() {
+    use SystemdUnitAction::*;
+    assert_eq!(Protection.action(true), Start);
+    assert_eq!(Protection.action(false), Stop);
+    assert_eq!(Startup.action(true), Enable);
+    assert_eq!(Startup.action(false), Disable);
+    for backend in [Backend::Ufw, Backend::Firewalld] {
+        let observed = state(backend, true, false);
+        assert!(observed.value(Protection) && !observed.value(Startup));
+        assert!(observed.service(Startup));
+        assert_eq!(observed.service(Protection), backend == Backend::Firewalld);
+    }
 }
 
-#[test]
-fn changed_service_state_between_guard_and_command_blocks_authorization() {
-    let mut snapshots = [state(true, true, true), state(false, true, false)].into_iter();
-    let result = switch(
-        HostFirewallBackend::Firewalld,
-        false,
-        || Ok(snapshots.next().unwrap()),
-        |_| panic!("stale service state"),
-        || Ok(()),
-    );
-    assert_eq!(result, Err(FirewallIssue::Stale));
+#[tokio::test]
+async fn no_second_manager_unknown_state_or_remote_session_is_eligible() {
+    for issue in [
+        Issue::RemoteAccess,
+        Issue::Unreadable,
+        Issue::Denied,
+        Issue::Protected,
+        Issue::Conflict,
+    ] {
+        let mut observed = state(Backend::Ufw, true, true);
+        observed.issue = Some(issue);
+        for field in FirewallField::ALL {
+            assert!(matches!(observed.propose(field).await,Err(e) if e==issue));
+        }
+    }
+    let mut status = state(Backend::Firewalld, true, true);
+    status.status.conflict = true;
+    assert_eq!(status.allows(Startup), Err(Issue::Conflict));
+    status.status.conflict = false;
+    status.protection = false;
+    assert_eq!(status.allows(Protection), Err(Issue::Stale));
 }
 
-#[test]
-fn unverified_host_operation_cannot_report_success_or_overwrite_external_state() {
-    let before = state(true, true, true);
-    let result = switch(
-        HostFirewallBackend::Firewalld,
-        false,
-        || Ok(before),
-        |_| Ok(()),
-        || Ok(()),
-    );
-    assert_eq!(result, Err(FirewallIssue::Unverified));
-    assert_eq!(
-        compare_saved(
-            "public (active)\n  ports: 80/tcp",
-            "public\n  ports: 80/tcp"
-        ),
-        Ok(())
-    );
-    assert_eq!(
-        compare_saved("public\n  ports: 80/tcp", "public\n  ports:"),
-        Err(FirewallIssue::Protected)
-    );
+#[tokio::test]
+async fn configuration_drift_blocks_undo_even_when_displayed_state_is_unchanged() {
+    let before = state(Backend::Ufw, false, true);
+    let change = before.propose(Protection).await.unwrap();
+    assert!(change.enabled());
+    for i in 0..6 {
+        let mut changed = change.clone();
+        match i {
+            0 => changed.state.version.push('x'),
+            1 => changed.state.status.revision.push('y'),
+            2 => changed.state.count += 1,
+            3 => changed.enabled = false,
+            4 => changed.state.backend = Backend::Firewalld,
+            _ => changed.state.status.unit.enabled = false,
+        }
+        assert!(!change.same(&changed));
+    }
+    assert!(change.same(&change));
+    let mut after = before.clone();
+    after.protection = true;
+    assert!(change.readback(&after));
+    after.saved_version.push('x');
+    assert!(!change.readback(&after));
+    after.saved_version = before.saved_version.clone();
+    after.status.unit.enabled = false;
+    assert!(!change.readback(&after));
+    after.status.unit.enabled = true;
+    after.count += 1;
+    assert!(!change.readback(&after));
 }

@@ -15,6 +15,8 @@ mod changes;
 mod helpers;
 mod ports_card;
 mod ports_rules_refresh;
+#[cfg(test)]
+mod preview_tests;
 mod security_card;
 
 #[cfg(test)]

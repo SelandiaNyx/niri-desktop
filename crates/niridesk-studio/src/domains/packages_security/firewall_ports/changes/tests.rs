@@ -65,6 +65,23 @@ fn confirmation_distinguishes_lifetimes_family_risk_and_undo() {
         );
         assert!(prompt.details.contains("http") && prompt.details.contains("work"));
         assert!(!prompt.details.contains("service:"));
+        for scope in [
+            FirewallScope::Runtime("work".into()),
+            FirewallScope::Permanent("work".into()),
+        ] {
+            let service = confirmation(&scope, "service:http", true, true, true, loc);
+            validate_single_language_copy(loc, &service.body).unwrap();
+            assert!(
+                service
+                    .body
+                    .contains(tr(loc, "全部端口和协议", "all ports and protocols"))
+            );
+            assert!(
+                service
+                    .body
+                    .contains(tr(loc, "服务定义", "service definition"))
+            );
+        }
     }
 }
 
@@ -88,6 +105,31 @@ fn distinct_localized_messages_never_echo_untrusted_subprocess_output() {
             assert!(messages.insert(text));
             assert!(text.chars().count() <= 200);
             validate_single_language_copy(loc, text).unwrap();
+        }
+    }
+}
+
+#[test]
+fn private_transient_rules_only_offer_add_and_receipt_undo() {
+    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+        for (kind, scope, count) in [
+            (FirewallBackendKind::Ufw, FirewallScope::Ipv4, 2),
+            (
+                FirewallBackendKind::Firewalld,
+                FirewallScope::Permanent("office".into()),
+                2,
+            ),
+            (
+                FirewallBackendKind::Firewalld,
+                FirewallScope::Runtime("office".into()),
+                1,
+            ),
+        ] {
+            let labels = action_labels(kind, Some(&scope), loc);
+            assert_eq!(labels.len(), count);
+            for label in labels {
+                validate_single_language_copy(loc, label).unwrap();
+            }
         }
     }
 }

@@ -80,9 +80,14 @@ fn has_any_state_file(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
     }
-    ["appearance.json", "language.json", "wallpaper.json", "greeter.json"]
-        .iter()
-        .any(|name| File::open(dir.join(name)).is_ok())
+    [
+        "appearance.json",
+        "language.json",
+        "wallpaper.json",
+        "greeter.json",
+    ]
+    .iter()
+    .any(|name| File::open(dir.join(name)).is_ok())
 }
 
 fn user_state_dir() -> Option<PathBuf> {
@@ -228,9 +233,7 @@ pub fn load_greeter_config(opts: &GreeterConfigOptions) -> GreeterVisualConfig {
         theme,
         wallpaper_path,
         locale,
-        default_user: greeter_json
-            .default_user
-            .filter(|s| !s.trim().is_empty()),
+        default_user: greeter_json.default_user.filter(|s| !s.trim().is_empty()),
         default_session: greeter_json
             .default_session
             .filter(|s| !s.trim().is_empty()),
@@ -309,5 +312,44 @@ mod tests {
         assert_eq!(cfg.default_session.as_deref(), Some("niri-session"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn studio_background_is_a_real_fallback_but_explicit_images_win() {
+        use niridesk_sys::greeter_wallpaper::{Bitmap, GREETER_BG_TARGET_PATH, Size};
+
+        assert_eq!(
+            format!("{}.bmp", SYSTEM_WALLPAPER_BASES[0]),
+            GREETER_BG_TARGET_PATH
+        );
+        assert_eq!(SUPPORTED_IMAGE_EXTS.last(), Some(&"bmp"));
+        let dir = env::temp_dir().join(format!(
+            "greeter-fallback-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let managed = dir.join(Path::new(GREETER_BG_TARGET_PATH).file_name().unwrap());
+        let image = Bitmap::from_pixels(Size::new(1, 1).unwrap(), &[1, 2, 3], 3, 3).unwrap();
+        fs::write(&managed, image.bytes()).unwrap();
+        let mut options = GreeterConfigOptions {
+            config_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        assert_eq!(load_greeter_config(&options).wallpaper_path, Some(managed));
+        let ordinary = dir.join("wallpaper.png");
+        fs::write(&ordinary, b"readable").unwrap();
+        assert_eq!(
+            load_greeter_config(&options).wallpaper_path.as_ref(),
+            Some(&ordinary)
+        );
+        let explicit = dir.join("explicit.jpg");
+        fs::write(&explicit, b"readable").unwrap();
+        options.wallpaper_override = Some(explicit.clone());
+        assert_eq!(load_greeter_config(&options).wallpaper_path, Some(explicit));
+        fs::remove_dir_all(dir).unwrap();
     }
 }

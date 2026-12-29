@@ -7,6 +7,8 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
+use niridesk_sys::app_store_and_netsec::container_services::requires_container_review;
+use niridesk_sys::app_store_and_netsec::firewall_ports::requires_firewall_review;
 use niridesk_sys::net_control::requires_remote_review;
 use niridesk_sys::{
     ServiceError,
@@ -115,8 +117,32 @@ fn make_row(view: &Rc<View>, row: &Row) -> gtk4::Box {
         }
     };
     // The service grid, package details and timers must not offer actions
-    // that cannot pass the remote session gate. Keep inspection available.
-    if requires_remote_review(&svc.unit, svc.user_scope)
+    // that cannot pass the relevant domain gate. Keep inspection available.
+    if requires_container_review(&svc.unit, svc.user_scope)
+        || row
+            .schedule
+            .as_ref()
+            .is_some_and(|timer| requires_container_review(&timer.activates, svc.user_scope))
+    {
+        let button = make_pill_button(tr(loc, "容器与虚拟化", "Containers"), false);
+        let coord = view.coord.clone();
+        button.connect_clicked(move |_| {
+            coord.navigate_to(niridesk_ipc::StudioTab::PackagesSecurity, "pkg-containers");
+        });
+        append(button);
+    } else if requires_firewall_review(&svc.unit, svc.user_scope)
+        || row
+            .schedule
+            .as_ref()
+            .is_some_and(|timer| requires_firewall_review(&timer.activates, svc.user_scope))
+    {
+        let button = make_pill_button(tr(loc, "防火墙", "Firewall"), false);
+        let coord = view.coord.clone();
+        button.connect_clicked(move |_| {
+            coord.navigate_to(niridesk_ipc::StudioTab::PackagesSecurity, "pkg-security");
+        });
+        append(button);
+    } else if requires_remote_review(&svc.unit, svc.user_scope)
         || row
             .schedule
             .as_ref()
@@ -301,9 +327,26 @@ mod remote_tests {
                     ("tailscaled.service", false),
                     ("xdg-desktop-portal.service", true),
                     ("nightly.timer", false),
+                    ("firewalld.service", false),
+                    ("dbus-org.fedoraproject.FirewallD1.service", false),
+                    ("ufw.service", false),
+                    ("policy.timer", false),
+                    ("docker.service", false),
+                    ("docker.service", true),
+                    ("podman.socket", false),
+                    ("podman.socket", true),
+                    ("waydroid-container.service", false),
+                    ("libvirtd.service", false),
+                    ("virtqemud.socket", false),
+                    ("engine.timer", false),
                 ] {
                     let source = if unit.ends_with(".timer") {
                         Source::Timers
+                    } else if unit.ends_with(".socket") {
+                        Source::Preview {
+                            name: "fixture".into(),
+                            units: vec![(unit.into(), user)],
+                        }
                     } else {
                         Source::Services
                     };
@@ -328,19 +371,40 @@ mod remote_tests {
                         last_install_change: None,
                     };
                     let schedules = parse_timers_json(
-                        r#"[{"unit":"nightly.timer","activates":"sshd.service"}]"#,
+                        r#"[{"unit":"nightly.timer","activates":"sshd.service"},{"unit":"policy.timer","activates":"nftables.service"},{"unit":"engine.timer","activates":"docker.service"}]"#,
                         TimerScope::System,
                         0,
                     )
                     .unwrap();
                     let inventory = Inventory::build(catalog, &source, user, Some(schedules), loc);
+                    assert_eq!(inventory.rows.len(), 1, "{unit}");
                     let row = make_row(&view, &inventory.rows[0]);
                     let mut buttons = vec![];
                     labels(row.upcast_ref(), &mut buttons);
                     assert_eq!(
                         buttons,
                         [
-                            tr(loc, "远程服务", "Remote services"),
+                            if matches!(
+                                unit,
+                                "policy.timer"
+                                    | "firewalld.service"
+                                    | "ufw.service"
+                                    | "dbus-org.fedoraproject.FirewallD1.service"
+                            ) {
+                                tr(loc, "防火墙", "Firewall")
+                            } else if matches!(
+                                unit,
+                                "docker.service"
+                                    | "podman.socket"
+                                    | "waydroid-container.service"
+                                    | "libvirtd.service"
+                                    | "virtqemud.socket"
+                                    | "engine.timer"
+                            ) {
+                                tr(loc, "容器与虚拟化", "Containers")
+                            } else {
+                                tr(loc, "远程服务", "Remote services")
+                            },
                             tr(loc, "定义", "Unit")
                         ]
                     );

@@ -7,6 +7,7 @@ mod boot;
 mod channel;
 mod charge;
 mod coredump;
+mod greeter;
 mod hardware;
 mod install;
 mod live;
@@ -46,6 +47,21 @@ fn run(args: &[String]) -> io::Result<()> {
         .is_some_and(|v| v == niridesk_config::services::VERSION)
     {
         return services::apply(args, actor);
+    }
+    if args
+        .first()
+        .is_some_and(|v| v == niridesk_config::greeter::VERSION)
+    {
+        let request =
+            niridesk_config::greeter::Request::parse(args).ok_or(io::ErrorKind::InvalidInput)?;
+        let payload = channel::receive_binary(request.operation, niridesk_config::greeter::LIMIT)?;
+        return channel::confirm(&greeter::execute(&request, actor, payload)?);
+    }
+    if args
+        .first()
+        .is_some_and(|v| v == niridesk_config::firewall::VERSION)
+    {
+        return services::firewall::apply(args, actor);
     }
     if args.first().is_some_and(|v| v == "coredump-v1") {
         return coredump::remove(args, actor);
@@ -95,7 +111,9 @@ fn main() -> ExitCode {
             && niridesk_config::usb::Request::parse(&[]).is_none()
             && niridesk_config::charge::Request::parse(&[]).is_none()
             && coredump::token(&[]).is_none()
+            && niridesk_config::greeter::Request::parse(&[]).is_none()
             && niridesk_config::services::Request::parse(&[]).is_none()
+            && niridesk_config::firewall::Request::parse(&[]).is_none()
             && niridesk_config::bluez::inspect("[General]\nExperimental=1").is_err()
             && niridesk_config::boot::Request::parse(&[]).is_none()
             && caller("0").is_none()
@@ -114,6 +132,15 @@ fn main() -> ExitCode {
             io::ErrorKind::AlreadyExists | io::ErrorKind::WouldBlock => 4,
             io::ErrorKind::PermissionDenied => 5,
             io::ErrorKind::TimedOut => 6,
+            // Service guards can reject a protected operation before the
+            // first job. Dispatch errors are mapped to an uncertain result.
+            io::ErrorKind::Unsupported
+                if args
+                    .first()
+                    .is_some_and(|v| v == niridesk_config::services::VERSION) =>
+            {
+                7
+            }
             _ => 1,
         },
     })

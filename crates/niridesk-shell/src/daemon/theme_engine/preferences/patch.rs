@@ -21,6 +21,7 @@ struct Change {
 
 pub(in crate::daemon) struct Edits {
     pub(super) target: File,
+    pub(super) schedule: Option<[u8; 32]>,
     changes: BTreeMap<&'static str, Change>,
     invalid: bool,
 }
@@ -36,6 +37,7 @@ impl Edits {
     fn new(target: File) -> Self {
         Self {
             target,
+            schedule: None,
             changes: BTreeMap::new(),
             invalid: false,
         }
@@ -76,6 +78,7 @@ impl Edits {
 
     pub(super) fn can_merge(&self, later: &Self) -> bool {
         self.target == later.target
+            && self.schedule == later.schedule
             && !self.invalid
             && !later.invalid
             && later.changes.iter().all(|(key, next)| {

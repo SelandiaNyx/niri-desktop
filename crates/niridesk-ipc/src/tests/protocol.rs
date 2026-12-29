@@ -166,6 +166,7 @@ fn sample_requests() -> Vec<DaemonRequest> {
         DaemonRequest::Performance(PerformanceAction::SetAuto { revision: [24; 32], enabled: false }),
         DaemonRequest::Performance(PerformanceAction::Undo { revision: [42; 32] }),
         DaemonRequest::ReloadAppearance { revision: [51; 32] },
+        DaemonRequest::ReloadDayNightSchedule { revision: [52; 32], resume: false },
         DaemonRequest::BrightnessTarget { key: [17; 32], select: true },
     ];
 
@@ -439,6 +440,7 @@ fn protocol_one_legacy_language_frames_are_unchanged_and_reload_is_appended() {
     // Captured fixed-width protocol-1 discriminants. Compare actual transport
     // bytes both ways, not just a round trip through the same current enum.
     assert_eq!(PROTOCOL_VERSION, 1);
+    let schedule = [&[66, 0, 0, 0][..], &[52; 32], &[1]].concat();
     let appearance = [&[65, 0, 0, 0][..], &[51; 32]].concat();
     let target_bytes = [&[62, 0, 0, 0][..], &[17; 32], &[1]].concat();
     for (request, payload) in [
@@ -451,6 +453,7 @@ fn protocol_one_legacy_language_frames_are_unchanged_and_reload_is_appended() {
         (DaemonRequest::Performance(PerformanceAction::Inspect), &[64, 0, 0, 0, 0, 0, 0, 0]),
         (DaemonRequest::BrightnessTarget { key: [17; 32], select: true }, &target_bytes),
         (DaemonRequest::ReloadAppearance { revision: [51; 32] }, &appearance),
+        (DaemonRequest::ReloadDayNightSchedule { revision: [52; 32], resume: true }, &schedule),
     ] {
         let mut expected = vec![b'N', b'D', 1, 1, payload.len() as u8, 0, 0, 0];
         expected.extend_from_slice(payload);

@@ -18,7 +18,7 @@ use niridesk_sys::{AuditSeverity, HealthAuditItem, PacFileKind, PacScanReport};
 pub enum HomeFix {
     /// High-rate USB audio sink with too little ALSA headroom -> universal XRUN guard.
     AudioXrunGuard,
-    /// No active host firewall -> enable the installed `ufw` / `firewalld` via Polkit.
+    /// Open the dedicated review. The dashboard must never select a manager.
     HostFirewall,
 }
 
@@ -316,16 +316,16 @@ pub const fn fix_copy(
             "USB audio rules saved.",
         ),
         (HomeFix::HostFirewall, UiLocale::ZhCn) => (
-            "启用主机防火墙",
-            "将通过系统授权启用已安装的防火墙并设为开机自启，默认拦截外部主动连接，正常上网不受影响。",
-            "授权并启用",
-            "主机防火墙已启用。",
+            "检查主机防火墙",
+            "核对当前防护状态、规则和开机策略。",
+            "前往检查",
+            "已打开防火墙设置。",
         ),
         (HomeFix::HostFirewall, UiLocale::EnUs) => (
-            "Enable Host Firewall",
-            "Enables the installed firewall via Polkit and starts it at boot. Unsolicited inbound connections are blocked; normal browsing is unaffected.",
-            "Authorize & Enable",
-            "Host firewall enabled.",
+            "Review host firewall",
+            "Check current protection, rules and startup policy.",
+            "Review",
+            "Firewall settings opened.",
         ),
     }
 }

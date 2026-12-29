@@ -6,6 +6,7 @@ use gio::prelude::*;
 use gtk4::prelude::*;
 use niridesk_ipc::{DaemonEvent, RailStyle};
 use niridesk_sys::{BrightnessController, StateStore, UserDesktopState};
+use std::fs;
 use tokio::sync::{broadcast, mpsc};
 
 use crate::backend::BackendHandle;
@@ -23,16 +24,17 @@ fn atomic_editor_replacing_schedule_with_equal_mtime_is_observed() {
         day_start_min: 420,
         night_start_min: 1140,
     };
-    niridesk_design::save_day_night_schedule(&file, &morning).unwrap();
+    fs::write(&file, serde_json::to_vec(&morning).unwrap()).unwrap();
     let stamp = fs::metadata(&file).unwrap().modified().unwrap();
-    assert!(state.sync_from_disk(&file));
+    assert!(state.sync_from_disk(&path));
     let later = DayNightSchedule::FixedClock {
         day_start_min: 490,
         night_start_min: 1140,
     };
-    niridesk_design::save_day_night_schedule(&file, &later).unwrap();
+    fs::write(path.join("replaced"), serde_json::to_vec(&later).unwrap()).unwrap();
+    fs::rename(path.join("replaced"), &file).unwrap();
     fs::File::open(&file).unwrap().set_modified(stamp).unwrap();
-    assert!(state.sync_from_disk(&file));
+    assert!(state.sync_from_disk(&path));
     assert_eq!(state.schedule(), later);
     fs::remove_dir_all(&path).unwrap();
 }

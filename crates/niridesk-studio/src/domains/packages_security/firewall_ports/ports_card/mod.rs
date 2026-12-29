@@ -78,6 +78,15 @@ pub(in crate::domains::packages_security) fn build_ports_rules_card(
     let ports_list_box = build_listening_ports_section(&ports_body, loc);
     let rb = build_rule_builder_section(&ports_body, runtime.read_only_mode, loc);
 
+    // Preview must not inspect the real machine's sockets or service state.
+    if runtime.read_only_mode {
+        refresh_btn.set_sensitive(false);
+        rb.fw_state_badge
+            .set_text(tr(loc, "只读预览", "Read-only preview"));
+        rb.builder.set_sensitive(false);
+        return ports_card;
+    }
+
     let actions = Rc::new(RuleActions {
         view: RefCell::new(None),
         generation: Cell::new(0),
@@ -130,8 +139,9 @@ pub(in crate::domains::packages_security) fn build_ports_rules_card(
 
     wire_add_rule_actions(&rb, &actions, Rc::clone(&refresh_all_fn));
 
-    // Initial read-only hydration without blocking UI startup.
-    refresh_all_fn(false);
+    // The package page contains several independent sub-tabs. Only the
+    // visible one may request a socket inventory.
+    ports_card.connect_map(move |_| refresh_all_fn(false));
 
     ports_card
 }

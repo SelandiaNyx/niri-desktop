@@ -1,262 +1,316 @@
-//! Two-step transactional Factory Defaults section appended inside `"kdl-snapshots"`.
+//! Reviewed reset and recovery in the registered kdl-snapshots card.
+//! The same busy gate also protects the snapshot controls. No state lookup,
+//! validation, file I/O, program invocation or IPC runs on the GTK thread.
 
-use std::cell::{Cell, RefCell};
-use std::path::Path;
-use std::rc::Rc;
-
-use gtk4::prelude::*;
-use niridesk_design::tr;
-use niridesk_ipc::UiLocale;
-use niridesk_sys::{
-    AppearanceConfigFile, ConfigSnapshotMeta, LanguageConfigFile, NiriAction,
-    load_user_desktop_state, restore_factory_defaults_transactional, state_root_dir,
-};
+mod copy;
+mod dialog;
+#[cfg(test)]
+mod tests;
 
 use super::super::ConfigsAuditHooks;
-use super::snapshots_card::{
-    MAX_SNAPSHOT_ERROR_CHARS, format_reload_warning_suffix, sanitize_snapshot_display,
+use crate::{
+    domains::{DomainCoordinator, make_pill_button},
+    runtime::StudioRuntime,
 };
-use crate::domains::{DomainCoordinator, confirm_destructive};
-use crate::runtime::{ActiveThemeConfig, StudioRuntime};
+use gtk4::prelude::*;
+use libadwaita::prelude::*;
+use niridesk_design::tr;
+use niridesk_ipc::UiLocale;
+use niridesk_sys::{FactoryAction, FactoryReview, FactoryScope};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
-// Single internal call site (`snapshots_card::card_build`); wires 10 distinct runtime/widget/state handles without a throwaway context struct.
-#[allow(clippy::too_many_arguments)]
+#[derive(Default)]
+struct Gate {
+    revision: Cell<u64>,
+    cancellation: RefCell<Option<Arc<AtomicBool>>>,
+}
+
+impl Gate {
+    fn invalidate(&self) {
+        self.revision.set(self.revision.get().saturating_add(1));
+        if let Some(previous) = self.cancellation.borrow_mut().take() {
+            previous.store(true, Ordering::Release);
+        }
+    }
+
+    fn begin(&self) -> (u64, Arc<AtomicBool>) {
+        self.invalidate();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.cancellation.replace(Some(cancelled.clone()));
+        (self.revision.get(), cancelled)
+    }
+
+    fn current(&self, ticket: u64) -> bool {
+        self.revision.get() == ticket && self.cancellation.borrow().is_some()
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.invalidate();
+    }
+}
+
+type Checks = Vec<(FactoryScope, glib::WeakRef<gtk4::CheckButton>)>;
+
+struct View {
+    loc: UiLocale,
+    rt: StudioRuntime,
+    coord: DomainCoordinator,
+    hooks: ConfigsAuditHooks,
+    status: glib::WeakRef<gtk4::Label>,
+    checks: Checks,
+    busy: Rc<Cell<bool>>,
+    rebuild: Rc<dyn Fn()>,
+    gate: Rc<Gate>,
+}
+
+impl View {
+    fn message(&self, text: &str, error: bool) {
+        if let Some(label) = self.status.upgrade() {
+            if error {
+                label.add_css_class("error");
+            } else {
+                label.remove_css_class("error");
+            }
+            label.set_text(text);
+        }
+    }
+
+    fn finish(&self) {
+        self.busy.set(false);
+        (self.rebuild)();
+    }
+
+    fn prepare(self: &Rc<Self>, action: FactoryAction) {
+        if self.busy.get() {
+            return;
+        }
+        let scopes = selected(&self.checks);
+        let loc = self.loc;
+        if scopes.is_empty() {
+            self.message(
+                tr(
+                    loc,
+                    "请先选择一项或多项设置。",
+                    "Choose at least one group first.",
+                ),
+                false,
+            );
+            return;
+        }
+        let (ticket, cancelled) = self.gate.begin();
+        self.busy.set(true);
+        (self.rebuild)();
+        self.message(
+            tr(loc, "正在核对所选设置…", "Checking selected settings…"),
+            false,
+        );
+        let view = Rc::clone(self);
+        self.coord.spawn_scoped(
+            &self.rt,
+            FactoryReview::inspect(self.rt.niri_root_config.clone(), action, scopes),
+            move |result| {
+                if !view.gate.current(ticket) {
+                    view.finish();
+                    return;
+                }
+                match result {
+                    Ok(review) => view.show(ticket, cancelled, review),
+                    Err(issue) => {
+                        view.finish();
+                        view.message(copy::error(issue, loc), true);
+                    }
+                }
+            },
+        );
+    }
+
+    fn show(self: &Rc<Self>, ticket: u64, cancelled: Arc<AtomicBool>, review: FactoryReview) {
+        let Some(window) = self
+            .status
+            .upgrade()
+            .filter(|l| l.is_mapped())
+            .and_then(|label| label.root())
+            .and_then(|root| root.downcast::<gtk4::Window>().ok())
+        else {
+            self.finish();
+            return;
+        };
+        let loc = self.loc;
+        let commit = !self.rt.read_only_mode && review.count() > 0;
+        let dialog = dialog::build(&review, self.rt.read_only_mode, loc);
+        let view = Rc::clone(self);
+        dialog.choose(
+            Some(&window),
+            gtk4::gio::Cancellable::NONE,
+            move |response| {
+                if !view.gate.current(ticket) {
+                    view.finish();
+                    return;
+                }
+                if response != "apply"
+                    || !commit
+                    || selected(&view.checks)
+                        != review.items().iter().map(|i| i.scope).collect::<Vec<_>>()
+                {
+                    view.finish();
+                    view.message(
+                        tr(
+                            loc,
+                            "已关闭预览，未更改设置。",
+                            "Preview closed. No settings changed.",
+                        ),
+                        false,
+                    );
+                    return;
+                }
+                view.message(
+                    tr(
+                        loc,
+                        "正在保存并核对结果…",
+                        "Saving and checking the result…",
+                    ),
+                    false,
+                );
+                let done = Rc::clone(&view);
+                let action = review.action();
+                view.coord
+                    .spawn_scoped(&view.rt, review.apply(cancelled), move |result| {
+                        done.finish();
+                        if !done.gate.current(ticket) {
+                            return;
+                        }
+                        match result {
+                            Ok(scopes) => {
+                                // Refresh only our controls. No performance holds,
+                                // notification reload or live power transition is
+                                // implied by resetting a saved user preference.
+                                if scopes.contains(&FactoryScope::Appearance) {
+                                    done.rt.refresh_appearance();
+                                }
+                                if !done.coord.editor_dirty.get() {
+                                    done.hooks.trigger_reload_active_editor();
+                                }
+                                done.message(&copy::success(action, scopes.len(), loc), false);
+                            }
+                            Err(issue) => done.message(copy::error(issue, loc), true),
+                        }
+                    });
+            },
+        );
+    }
+}
+
+fn selected(checks: &Checks) -> Vec<FactoryScope> {
+    checks
+        .iter()
+        .filter_map(|(scope, weak)| weak.upgrade().filter(|w| w.is_active()).map(|_| *scope))
+        .collect()
+}
+
+fn label(text: &str) -> gtk4::Label {
+    let label = gtk4::Label::new(Some(text));
+    label.set_xalign(0.0);
+    label.set_wrap(true);
+    label.set_natural_wrap_mode(gtk4::NaturalWrapMode::None);
+    label.add_css_class("nd-caption");
+    label
+}
+
+fn controls(panel: &gtk4::Box, loc: UiLocale) -> (Checks, gtk4::Button, gtk4::Button, gtk4::Label) {
+    panel.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+    panel.append(&label(tr(loc,
+        "按范围恢复默认值。仅重置已存在的受管设置，保留显示器、设备、启动命令及自定义项目。每组可撤销最近一次重置。",
+        "Reset existing managed settings only. Displays, hardware, startup commands and custom entries stay intact. Each group has its own last reset to undo.",
+    )));
+    let choices = gtk4::FlowBox::builder()
+        .min_children_per_line(1)
+        .max_children_per_line(5)
+        .row_spacing(4)
+        .column_spacing(8)
+        .selection_mode(gtk4::SelectionMode::None)
+        .build();
+    let mut checks = Vec::new();
+    for scope in FactoryScope::ALL {
+        let button = gtk4::CheckButton::with_label(copy::name(scope, loc));
+        choices.insert(&button, -1);
+        checks.push((scope, button.downgrade()));
+    }
+    panel.append(&choices);
+    let row = gtk4::FlowBox::builder()
+        .min_children_per_line(1)
+        .max_children_per_line(3)
+        .column_spacing(8)
+        .row_spacing(4)
+        .selection_mode(gtk4::SelectionMode::None)
+        .build();
+    let select = make_pill_button(tr(loc, "全选", "Select all"), false);
+    let all = checks.clone();
+    select.connect_clicked(move |_| {
+        for (_, check) in &all {
+            if let Some(check) = check.upgrade() {
+                check.set_active(true);
+            }
+        }
+    });
+    let reset = make_pill_button(tr(loc, "预览重置", "Preview reset"), false);
+    let undo = make_pill_button(tr(loc, "预览撤销", "Preview undo"), false);
+    for button in [&select, &reset, &undo] {
+        row.insert(button, -1);
+    }
+    panel.append(&row);
+    let status = label(tr(
+        loc,
+        "预览后再确认要保存的更改。",
+        "Review the changes before saving.",
+    ));
+    panel.append(&status);
+    (checks, reset, undo, status)
+}
+
 pub(super) fn append_factory_reset_section(
     runtime: &StudioRuntime,
     coord: &DomainCoordinator,
     hooks: &ConfigsAuditHooks,
-    snap_body: &gtk4::Box,
-    snap_status_lbl: &gtk4::Label,
-    btn_factory: &gtk4::Button,
-    snaps_state: &Rc<RefCell<Vec<ConfigSnapshotMeta>>>,
-    op_busy: &Rc<Cell<bool>>,
-    rebuild_snaps_fn: &Rc<dyn Fn()>,
+    panel: &gtk4::Box,
+    busy: &Rc<Cell<bool>>,
+    rebuild: &Rc<dyn Fn()>,
     loc: UiLocale,
 ) {
-    // Two-step confirmed Transactional Factory Defaults row
-    let factory_sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
-    snap_body.append(&factory_sep);
-
-    let factory_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    factory_row.set_hexpand(true);
-
-    let factory_desc = gtk4::Label::new(Some(tr(
+    let (checks, reset, undo, status) = controls(panel, loc);
+    let gate = Rc::new(Gate::default());
+    let view = Rc::new(View {
         loc,
-        "恢复出厂默认会自动创建回滚快照，重置外观、平铺与电源参数，同时保留显示器与硬件环境配置。",
-        "Transactional factory reset creates a pre-reset snapshot, resets managed theme/layout/power files, and preserves monitor and hardware guards.",
-    )));
-    factory_desc.add_css_class("nd-caption");
-    factory_desc.set_halign(gtk4::Align::Start);
-    factory_desc.set_hexpand(true);
-    factory_desc.set_wrap(true);
-    factory_desc.set_xalign(0.0);
-
-    {
-        let rt = runtime.clone();
-        let status_w = snap_status_lbl.downgrade();
-        let state_ref = Rc::clone(snaps_state);
-        let rebuild_c = Rc::clone(rebuild_snaps_fn);
-        let busy_f = Rc::clone(op_busy);
-        let hooks_f = hooks.clone();
-        let coord_c = coord.clone();
-
-        btn_factory.connect_clicked(move |btn_clicked| {
-            if rt.read_only_mode || busy_f.get() {
-                return;
-            }
-            let btn_w = btn_clicked.downgrade();
-            let rt_c = rt.clone();
-            let st_done = status_w.clone();
-            let list_done = Rc::clone(&state_ref);
-            let rb_done = Rc::clone(&rebuild_c);
-            let busy_run = Rc::clone(&busy_f);
-            let hooks_done = hooks_f.clone();
-            let coord_done = coord_c.clone();
-
-            confirm_destructive(
-                Some(btn_clicked),
-                tr(loc, "恢复出厂默认设置", "Restore Factory Defaults"),
-                tr(
-                    loc,
-                    "将自动备份当前配置并重置外观、平铺与电源参数，同时保留显示器与硬件防护文件。是否继续？",
-                    "A pre-reset snapshot will be created before resetting managed theme, layout, and power files while preserving monitor and hardware guards. Continue?",
-                ),
-                tr(loc, "确认恢复出厂默认", "Confirm Factory Reset"),
-                move || {
-                    if busy_run.get() {
-                        return;
-                    }
-                    busy_run.set(true);
-                    rb_done();
-                    if let Some(btn_action) = btn_w.upgrade() {
-                        btn_action.set_label(tr(loc, "重置中…", "Resetting…"));
-                    }
-                    if let Some(st) = st_done.upgrade() {
-                        st.remove_css_class("error");
-                    }
-                    let niri_dir = rt_c
-                        .niri_root_config
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .to_path_buf();
-                    let state_dir = state_root_dir();
-                    let mgr = rt_c.snapshot_mgr.clone();
-                    let niri_c = rt_c.niri.clone();
-                    let rt_done = rt_c.clone();
-                    let btn_done_w = btn_w.clone();
-                    let st_cb = st_done.clone();
-                    let busy_cb = Rc::clone(&busy_run);
-                    let coord_cb = coord_done.clone();
-                    let hooks_cb = hooks_done.clone();
-
-                    coord_done.spawn_scoped(
-                        &rt_c,
-                        async move {
-                            let res = restore_factory_defaults_transactional(&niri_dir, &state_dir)
-                                .await
-                                .map_err(|e| e.to_string());
-                            let reload_err = if res.is_ok()
-                                && let Some(client) = niri_c
-                            {
-                                client
-                                    .action(NiriAction::LoadConfigFile { path: None })
-                                    .await
-                                    .err()
-                                    .map(|e| e.to_string())
-                            } else {
-                                None
-                            };
-                            let (snaps_opt, disk_state, app_file, lang_file) =
-                                tokio::task::spawn_blocking(move || {
-                                    let snaps = mgr.list_snapshots().ok();
-                                    let disk_state = load_user_desktop_state();
-                                    let app_file = AppearanceConfigFile::load_from(
-                                        &AppearanceConfigFile::default_path(),
-                                    );
-                                    let lang_file = LanguageConfigFile::load_from(
-                                        &LanguageConfigFile::default_path(),
-                                    );
-                                    (snaps, disk_state, app_file, lang_file)
-                                })
-                                .await
-                                .map_err(|_| ())
-                                .unwrap_or_else(|()| {
-                                    (
-                                        None,
-                                        load_user_desktop_state(),
-                                        AppearanceConfigFile::load_from(
-                                            &AppearanceConfigFile::default_path(),
-                                        ),
-                                        LanguageConfigFile::load_from(
-                                            &LanguageConfigFile::default_path(),
-                                        ),
-                                    )
-                                });
-                            (res, reload_err, snaps_opt, disk_state, app_file, lang_file)
-                        },
-                        move |(res, reload_err, snaps_opt, disk_state, app_file, lang_file)| {
-                            busy_cb.set(false);
-                            if let Some(btn_done) = btn_done_w.upgrade() {
-                                btn_done.set_label(tr(
-                                    loc,
-                                    "恢复出厂默认设置",
-                                    "Restore Factory Defaults",
-                                ));
-                            }
-                            match res {
-                                Ok(outcome) => {
-                                    if let Some(snaps) = snaps_opt {
-                                        *list_done.borrow_mut() = snaps;
-                                    }
-                                    rb_done();
-                                    hooks_cb.trigger_reload_active_editor();
-                                    hooks_cb.trigger_refresh_backup_archive();
-
-                                    let scale = rt_done.theme_state.borrow().output_scale;
-                                    let prev_locale = rt_done.theme_state.borrow().locale;
-                                    let new_cfg = ActiveThemeConfig::from_files(
-                                        &disk_state,
-                                        &app_file,
-                                        &lang_file,
-                                        scale,
-                                    );
-                                    *rt_done.theme_state.borrow_mut() = new_cfg.clone();
-                                    coord_cb.notify_theme_changed(&new_cfg);
-                                    rt_done.reload_saved_appearance();
-                                    rt_done.send_daemon_ipc(
-                                        niridesk_ipc::DaemonRequest::ReloadPowerTimers,
-                                    );
-                                    rt_done.send_daemon_ipc(
-                                        niridesk_ipc::DaemonRequest::ReloadPerformancePolicy,
-                                    );
-                                    rt_done.send_daemon_ipc(
-                                        niridesk_ipc::DaemonRequest::ReloadNotificationRules,
-                                    );
-                                    rt_done.send_daemon_ipc(
-                                        niridesk_ipc::DaemonRequest::ReloadNightLight,
-                                    );
-                                    if new_cfg.locale != prev_locale {
-                                        coord_cb.request_locale_switch(new_cfg.locale);
-                                    }
-
-                                    let suffix =
-                                        format_reload_warning_suffix(reload_err.as_deref(), loc);
-                                    let msg = if loc.is_zh() {
-                                        format!(
-                                            "已事务级恢复 {} 份默认配置，并完好保留 {} 份显示器与硬件防护文件{suffix}。",
-                                            outcome.reset_files.len(),
-                                            outcome.preserved_guards.len()
-                                        )
-                                    } else {
-                                        format!(
-                                            "Reset {} managed files to factory defaults while preserving {} hardware guard files{suffix}.",
-                                            outcome.reset_files.len(),
-                                            outcome.preserved_guards.len()
-                                        )
-                                    };
-                                    if let Some(st) = st_cb.upgrade() {
-                                        if reload_err.is_some() {
-                                            st.add_css_class("error");
-                                        } else {
-                                            st.remove_css_class("error");
-                                        }
-                                        st.set_text(&msg);
-                                    }
-                                    coord_cb.toast(&msg);
-                                }
-                                Err(err) => {
-                                    rb_done();
-                                    let safe_err =
-                                        sanitize_snapshot_display(&err, MAX_SNAPSHOT_ERROR_CHARS);
-                                    let msg = match (safe_err.is_empty(), loc) {
-                                        (true, UiLocale::ZhCn) => {
-                                            "恢复出厂默认失败（已尝试原子回滚）。".to_string()
-                                        }
-                                        (true, UiLocale::EnUs) => {
-                                            "Factory reset failed (rolled back).".to_string()
-                                        }
-                                        (false, UiLocale::ZhCn) => {
-                                            format!("恢复出厂默认失败（已尝试原子回滚）：{safe_err}")
-                                        }
-                                        (false, UiLocale::EnUs) => {
-                                            format!("Factory reset failed (rolled back): {safe_err}")
-                                        }
-                                    };
-                                    if let Some(st) = st_cb.upgrade() {
-                                        st.add_css_class("error");
-                                        st.set_text(&msg);
-                                    }
-                                    coord_cb.toast(&msg);
-                                }
-                            }
-                        },
-                    );
-                },
-            );
-        });
+        rt: runtime.clone(),
+        coord: coord.clone(),
+        hooks: hooks.clone(),
+        status: status.downgrade(),
+        checks,
+        busy: busy.clone(),
+        rebuild: rebuild.clone(),
+        gate: gate.clone(),
+    });
+    for (button, action) in [(reset, FactoryAction::Reset), (undo, FactoryAction::Undo)] {
+        let view = view.clone();
+        button.connect_clicked(move |_| view.prepare(action));
     }
-
-    factory_row.append(&factory_desc);
-    factory_row.append(btn_factory);
-    snap_body.append(&factory_row);
+    let status = status.downgrade();
+    panel.connect_unmap(move |_| {
+        gate.invalidate();
+        if let Some(status) = status.upgrade() {
+            status.set_text(tr(
+                loc,
+                "再次预览以核对最新设置。",
+                "Preview again to check the latest settings.",
+            ));
+        }
+    });
 }

@@ -43,7 +43,10 @@ pub(super) fn sanitize_proc_name(raw: &str) -> String {
 }
 
 pub(super) fn is_public_bind_addr(raw_addr: &str) -> bool {
-    let trimmed = raw_addr.trim().trim_start_matches('[').trim_end_matches(']');
+    let trimmed = raw_addr
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
     let host = trimmed.split('%').next().unwrap_or(trimmed);
     if host.is_empty() || host == "*" || host == "0.0.0.0" || host == "::" {
         return true;
@@ -202,7 +205,9 @@ fn scan_socket_owners_in(proc_root: &Path) -> HashMap<u64, (u32, String)> {
                     .map(|s| sanitize_proc_name(s.trim()))
                     .unwrap_or_default()
                 });
-                owners.entry(ino).or_insert_with(|| (pid, proc_name.clone()));
+                owners
+                    .entry(ino)
+                    .or_insert_with(|| (pid, proc_name.clone()));
             }
         }
     }

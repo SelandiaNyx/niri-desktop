@@ -1,11 +1,10 @@
 //! Pure-Rust LCS unified diff generator and strict syntax validators for `config_manager`.
 //!
 //! - **What this facade owns**: Thin re-exports uniting `diff` (unified diff), `structured`
-//!   (JSONC, PipeWire SPA-JSON, strict TOML & INI), and `env_and_kernel` (staged Polkit guard,
+//!   (JSONC, PipeWire SPA-JSON, strict TOML & INI), and `env_and_kernel` (
 //!   `environment.d` drop-ins).
-//! - **Explicitly does NOT touch**: Disk writes, Polkit staging (`backups.rs`), or catalog entries (`catalog.rs`).
-//! - **Safety invariants**: Rejects NUL bytes, oversized payloads, owner/mode mismatches on staged
-//!   Polkit files, unescaped interior quotes, and protected kernel modules.
+//! - **Explicitly does NOT touch**: Disk writes, backup pruning (`backups.rs`), or catalog entries (`catalog.rs`).
+//! - **Safety invariants**: Rejects NUL bytes, oversized payloads, unescaped interior quotes, and protected kernel modules.
 
 mod diff;
 mod env_and_kernel;
@@ -16,7 +15,7 @@ mod tests;
 
 pub use diff::generate_unified_diff;
 pub(crate) use env_and_kernel::{
-    validate_proxy_env_dropin_text, validate_staged_polkit_file, validate_user_env_dropin_text,
+    validate_proxy_env_dropin_text, validate_user_env_dropin_text,
 };
 #[cfg(test)]
 pub(crate) use structured::validate_ini_or_conf_text;

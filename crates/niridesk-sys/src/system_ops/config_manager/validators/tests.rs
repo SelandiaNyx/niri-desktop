@@ -51,12 +51,6 @@ fn unified_diff_reports_trailing_newline_only_change() {
     assert!(reverse.contains("\\ No newline at end of file"));
 }
 
-use std::env;
-use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::text_sanitize::{is_bidi_or_invisible_format, sanitize_single_line, strip_bidi_and_controls};
 use crate::window_rules::{escape_kdl_string, validate_window_rule_regex};
@@ -81,33 +75,6 @@ fn all_65_controls() -> Vec<char> {
         .chain(std::iter::once('\u{007F}'))
         .chain('\u{0080}'..='\u{009F}')
         .collect()
-}
-
-struct LocalTempDir(PathBuf);
-
-impl LocalTempDir {
-    fn new(prefix: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = env::temp_dir().join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for LocalTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 #[test]
@@ -409,32 +376,6 @@ fn unified_diff_handles_equal_empty_multiline_newline_and_large_fallback() {
     assert!(trunc.contains("+... (5 more added lines truncated)\n"));
 }
 
-#[test]
-fn staged_polkit_file_validator_enforces_regular_non_symlink_0600() {
-    let tmp = LocalTempDir::new("niridesk-polkit-stage-test");
-    let ok_file = tmp.path().join("ok.conf");
-    fs::write(&ok_file, "ok = 1\n").expect("write ok file");
-    fs::set_permissions(&ok_file, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
-    assert!(validate_staged_polkit_file(&ok_file).is_ok());
-
-    for bad_mode in [0o644, 0o400, 0o666] {
-        let f = tmp.path().join(format!("mode-{bad_mode:o}.conf"));
-        fs::write(&f, "x\n").expect("write mode file");
-        fs::set_permissions(&f, fs::Permissions::from_mode(bad_mode)).expect("chmod");
-        assert!(validate_staged_polkit_file(&f).is_err(), "mode {bad_mode:o} should fail");
-    }
-
-    let sym = tmp.path().join("sym.conf");
-    symlink(&ok_file, &sym).expect("create symlink");
-    assert!(validate_staged_polkit_file(&sym).is_err());
-
-    let dir = tmp.path().join("sub");
-    fs::create_dir_all(&dir).expect("create subdir");
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o600)).expect("chmod dir");
-    assert!(validate_staged_polkit_file(&dir).is_err());
-
-    assert!(validate_staged_polkit_file(&tmp.path().join("nonexistent.conf")).is_err());
-}
 
 #[test]
 fn env_dropin_validators_exhaust_17_bidi_65_controls_and_18_unicode_ws() {

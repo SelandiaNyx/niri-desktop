@@ -41,7 +41,6 @@ pub use theme_catalog::{
     is_supported_raster_image, next_archetype_preset_id, resolve_brand_svg_path,
     resolve_dynamic_theme_pair_with_tuning, resolve_initial_theme,
 };
-#[cfg(test)]
 pub use theme_catalog::resolve_theme_pair_from_appearance;
 pub use time_calendar::{
     CalendarCell, active_display_timezone, build_month_calendar_grid,

@@ -1,5 +1,5 @@
 //! 7-Layer read-only OS Health Audit (`run_seven_layer_health_audit`) and transactional
-//! Factory Defaults restorer (`restore_factory_defaults_transactional`).
+//! Factory Defaults restorer (`FactoryReview`).
 //!
 //! Submodules:
 //! - [`types_and_guards`]: report types, THP parser, KDL structural/marker validators,
@@ -21,7 +21,7 @@ mod types_and_guards;
 #[cfg(test)]
 mod tests;
 
-pub use factory_reset::{FactoryResetOutcome, restore_factory_defaults_transactional};
+pub use factory_reset::{FactoryAction, FactoryIssue, FactoryItem, FactoryReview, FactoryScope, FactoryStatus};
 #[cfg(test)]
 pub(crate) use runner::run_seven_layer_health_audit_with_roots;
 pub use runner::run_seven_layer_health_audit;

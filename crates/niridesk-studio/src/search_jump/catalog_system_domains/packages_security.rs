@@ -108,9 +108,9 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
         card_id: "pkg-containers",
         zh: "容器与虚拟化环境控制",
         en: "Containers & Virtualization Engines",
-        sub_zh: "查看并一键启停 Docker、Podman、Waydroid 与 Libvirt/KVM 服务运行状态",
-        sub_en: "Monitor and start or stop Docker, Podman, Waydroid, and Libvirt/KVM services via Polkit",
-        kw: "docker podman waydroid libvirt kvm containers virtualization start stop 容器 虚拟机 启停",
+        sub_zh: "分别审阅系统服务的启停与开机启动，查看用户服务和接口",
+        sub_en: "Review runtime and startup separately and check user services and sockets",
+        kw: "docker podman waydroid libvirt kvm containers virtualization start stop startup rootless socket 容器 虚拟机 启停 开机 用户服务",
     },
     StaticCardSpec {
         tab: StudioTab::PackagesSecurity,

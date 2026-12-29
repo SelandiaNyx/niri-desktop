@@ -139,11 +139,11 @@ pub(super) const ENTRIES_PERF_AND_STORAGE: &[StudioSettingEntry] = &[
         tab: StudioTab::PerformanceGaming,
         card_id: "perf-power-timers",
         icon_name: "preferences-system-power-symbolic",
-        title_zh: "空闲自动锁屏、息屏与休眠计时器",
-        title_en: "Idle Auto-Lock, Screen-Off & Suspend Timers",
-        subtitle_zh: "配置无操作自动锁屏、关闭背光及系统待机休眠超时时间",
-        subtitle_en: "Configure idle durations for session lock, DPMS off, and suspend",
-        keywords: "idle power timer lock screen off suspend 空闲 锁屏 息屏 休眠",
+        title_zh: "空闲锁屏、息屏与待机",
+        title_en: "Idle lock, screen off and suspend",
+        subtitle_zh: "设置空闲计时器，核对保存值、请求重载或撤销上次更改",
+        subtitle_en: "Set idle timers, check saved values, request a reload or undo the last change.",
+        keywords: "power idle lock timer screen off suspend sleep reload undo 电源 空闲 锁屏 息屏 待机 休眠 计时器 重载 撤销",
     },
     // Domain 7: Storage & Services (10 cards)
     StudioSettingEntry {

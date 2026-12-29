@@ -1,36 +1,10 @@
-//! Legacy staging guards for other subsystems and private environment
-//! validators. Module policy now lives in niridesk-config and is run on
-//! both sides of the authorization boundary.
-
-use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::Path;
+//! Environment drop-in validation. Module policy is shared by both sides
+//! of the authorization boundary via niridesk-config.
 
 use crate::arch_mirrors_bundle::{validate_env_value, validate_posix_env_key};
-use crate::fs_safe::effective_uid;
 use crate::net_advanced::{validate_no_proxy_list, validate_proxy_url};
 
 use super::super::SystemOpsError;
-
-pub(crate) fn validate_staged_polkit_file(staged_path: &Path) -> Result<(), SystemOpsError> {
-    let meta = fs::symlink_metadata(staged_path).map_err(SystemOpsError::Io)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(SystemOpsError::PermissionDenied(
-            "Polkit staged payload must be a regular non-symlink file".into(),
-        ));
-    }
-    if meta.uid() != effective_uid() {
-        return Err(SystemOpsError::PermissionDenied(
-            "Polkit staged payload must be owned by the current effective user".into(),
-        ));
-    }
-    if (meta.permissions().mode() & 0o777) != 0o600 {
-        return Err(SystemOpsError::PermissionDenied(
-            "Polkit staged payload must have strict 0600 permissions".into(),
-        ));
-    }
-    Ok(())
-}
 
 fn unquote_environment_d_value(raw: &str) -> Result<String, SystemOpsError> {
     let t = raw.trim();

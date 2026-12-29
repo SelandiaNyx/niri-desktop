@@ -20,7 +20,7 @@ pub use crate::app_store_and_netsec::{
     RemovalPlan, RemovalScope, RemovalTarget, RepoSearchResult, SystemUpgradePlan, UpgradeFailure,
     UserAccountInfo, apply_firewall_port_rule_via_polkit, build_apply_firewall_port_rule_args,
     build_chsh_args_with_shells, build_delete_firewalld_port_rule_args, build_delete_ufw_rule_args,
-    build_greeter_wallpaper_install_args, build_polkit_install_packages_args,
+    greeter_wallpaper, build_polkit_install_packages_args,
     build_polkit_snapper_pre_upgrade_args, build_polkit_system_upgrade_args,
     build_polkit_uninstall_packages_args, curated_app_store_catalog,
     delete_firewalld_port_rule_via_polkit, delete_ufw_rule_via_polkit,
@@ -32,7 +32,7 @@ pub use crate::app_store_and_netsec::{
     probe_curated_app_store_in, probe_desktop_package, probe_firewall_rules,
     probe_installed_package_names_in, probe_listening_ports, probe_login_shell,
     probe_user_account_info, run_safe_system_upgrade_via_polkit, search_arch_packages,
-    set_user_login_shell_via_polkit, sync_wallpaper_to_greeter_via_polkit,
+    set_user_login_shell_via_polkit,
     uninstall_packages_via_polkit, validate_arch_package_name, validate_arch_search_query,
     validate_greeter_wallpaper_source, validate_posix_username,
 };
@@ -77,12 +77,10 @@ pub use crate::aur_onboarding::{
 };
 pub use crate::autostart::{
     ALLOWED_CONTAINER_RUNTIME_UNITS, AutostartEntry, AutostartRestriction, HostFirewallBackend,
-    build_host_firewall_toggle_command, control_container_runtime_via_polkit,
-    default_system_autostart_dir, default_user_autostart_dir, detect_installed_host_firewall,
-    probe_podman_socket_active, scan_autostart_entries, scan_autostart_entries_for_locale,
+    default_system_autostart_dir, default_user_autostart_dir,
+    scan_autostart_entries, scan_autostart_entries_for_locale,
     scan_autostart_entries_for_locale_in, scan_autostart_entries_in, set_app_autostart,
-    set_app_autostart_in, toggle_host_firewall_via_polkit, undo_app_autostart,
-    undo_app_autostart_in, validate_desktop_id,
+    set_app_autostart_in, undo_app_autostart, undo_app_autostart_in, validate_desktop_id,
 };
 pub use crate::fcitx5_manager::{
     ELECTRON_IME_BEGIN_MARKER, ELECTRON_IME_END_MARKER, ElectronWaylandImeStatus,
@@ -127,20 +125,19 @@ pub use crate::input_devices::{
     resolve_fcitx5_configtool_binary, set_extended_default_app, validate_desktop_entry_id,
 };
 pub use crate::system_identity::{
-    TimeSyncChange, TimeSyncField, TimeSyncIssue, TimeSyncOutcome, TimeSyncStatus, read_time_sync_status,
-    HostnameChange, HostnameIssue, HostnameState, read_hostname_state,
-    CUSTOM_BINDS_BEGIN_MARKER, CUSTOM_BINDS_END_MARKER, CustomKeybindEntry, SystemIdentityInfo,
-    build_set_hostname_invocation, build_set_ntp_invocation, load_custom_keybinds,
-    parse_custom_keybinds_from_local_kdl, parse_locale_conf, parse_os_release_pretty_name,
-    parse_timedatectl_show_ntp, probe_system_identity,
-    save_custom_keybinds_validated, split_command_args,
+    CUSTOM_BINDS_BEGIN_MARKER, CUSTOM_BINDS_END_MARKER, CustomKeybindEntry, HostnameChange,
+    HostnameIssue, HostnameState, SystemIdentityInfo, TimeSyncChange, TimeSyncField, TimeSyncIssue,
+    TimeSyncOutcome, TimeSyncStatus, build_set_hostname_invocation, build_set_ntp_invocation,
+    load_custom_keybinds, parse_custom_keybinds_from_local_kdl, parse_locale_conf,
+    parse_os_release_pretty_name, parse_timedatectl_show_ntp, probe_system_identity,
+    read_hostname_state, read_time_sync_status, save_custom_keybinds_validated, split_command_args,
     upsert_custom_keybinds_in_local_kdl, validate_custom_keybind_chord, validate_rfc1123_hostname,
 };
 pub use crate::system_ops::{
     AppearanceConfigFile, ArchPackageReport, AuditSeverity, BOOTSTRAP_PROFILE_FILENAME,
     BootstrapProfileRecord, BootstrapProfileTier, ConfigBackupMeta, ConfigCatalogEntry,
     ConfigCategory, ConfigDocument, ConfigFilesManager, ConfigSyntaxKind, ContainerVirtReport,
-    CpuCoreClass, CpuTopologyInfo, DefaultAppRole, DesktopSettingsKdl, FactoryResetOutcome,
+    CpuCoreClass, CpuTopologyInfo, DefaultAppRole, DesktopSettingsKdl, FactoryAction, FactoryIssue, FactoryItem, FactoryReview, FactoryScope, FactoryStatus,
     GamingSchedulerStatus, GesturesSettingsKdl, HealthAuditItem, InputSettingsKdl,
     InstalledPackageInfo, JournalLogEntry, JournalLogFilter, KeyringAuditReport, KeyringPamStatus,
     KeyringUnlockState, LanguageConfigFile, LanguageDocument, LogicalCpuInfo, MangoHudPosition,
@@ -162,7 +159,7 @@ pub use crate::system_ops::{
     probe_containers_and_virt, probe_keyring_audit, probe_mangohud_status,
     probe_mangohud_status_at, probe_remote_and_security, probe_scx_and_gamemode,
     probe_storage_overview, query_default_apps, query_journalctl_logs, read_system_timezone,
-    read_waydroid_effective_cpuset, render_mangohud_config, restore_factory_defaults_transactional,
+    read_waydroid_effective_cpuset, render_mangohud_config,
     run_seven_layer_health_audit, sanitize_journal_message, set_cpu_affinity_pref, set_default_app,
     set_gpu_app_routing_pref, systemctl_is_active, terminate_user_process, udisks2_mount_removable,
     udisks2_unmount_removable, update_waydroid_lxc_cpuset_text, validate_notification_regex,

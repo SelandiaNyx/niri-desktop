@@ -9,8 +9,8 @@
 
 use niridesk_design::{
     ColorMode, DayNightSchedule, MAX_CHROMA_SCALE, MAX_HUE_NUDGE_DEG, MIN_CHROMA_SCALE,
-    MIN_HUE_NUDGE_DEG, PolarState, THEME_PACK_SCHEMA_VERSION, ThemePack,
-    current_local_minute_and_doy, evaluate_schedule, format_hhmm, tr,
+    MIN_HUE_NUDGE_DEG, PolarState, THEME_PACK_SCHEMA_VERSION, ThemePack, evaluate_schedule,
+    format_hhmm, tr,
 };
 use niridesk_ipc::UiLocale;
 
@@ -57,7 +57,7 @@ pub(super) fn compute_fixed_clock_minutes(
 }
 
 /// Returns `Ok((day_min, night_min))` when day and night switch minutes differ, or
-/// `Err((prev_day, prev_night))` on collision so spin buttons revert to the stored schedule.
+/// `Err((prev_day, prev_night))` while a draft still has equal times.
 pub(super) fn resolve_fixed_clock_update(
     prev_day: u16,
     prev_night: u16,
@@ -133,22 +133,33 @@ pub(super) fn apply_imported_pack_to_theme_state(st: &mut ActiveThemeConfig, pac
     st.font_scale = clamp_finite(f64::from(pack.font_scale), 0.85, 1.35, 1.0) as f32;
 }
 
+#[cfg(test)]
 pub(super) fn format_schedule_preview(schedule: &DayNightSchedule, loc: UiLocale) -> String {
-    let (now_min, doy) = current_local_minute_and_doy();
+    format_schedule_preview_at(schedule, loc, 720, 110)
+}
+
+pub(super) fn format_schedule_preview_at(
+    schedule: &DayNightSchedule,
+    loc: UiLocale,
+    now_min: u16,
+    doy: u16,
+) -> String {
     let ev = evaluate_schedule(schedule, now_min, doy);
     match schedule {
-        DayNightSchedule::Off => tr(loc, "当前未启用自动切换", "Automatic switching is off").to_string(),
+        DayNightSchedule::Off => {
+            tr(loc, "当前未启用自动切换", "Automatic switching is off").to_string()
+        }
         _ => match ev.polar_state {
             PolarState::PolarDay => tr(
                 loc,
                 "极昼区间：建议保持浅色模式",
-                "Polar day: Light polarity active",
+                "Polar day · Light suggested",
             )
             .to_string(),
             PolarState::PolarNight => tr(
                 loc,
                 "极夜区间：建议保持深色模式",
-                "Polar night: Dark polarity active",
+                "Polar night · Dark suggested",
             )
             .to_string(),
             PolarState::Normal => {
@@ -171,10 +182,14 @@ pub(super) fn format_schedule_preview(schedule: &DayNightSchedule, loc: UiLocale
                     let mins = delta % 60;
                     match loc {
                         UiLocale::ZhCn => {
-                            format!("当前建议：{target_txt} · 下次 {hhmm} 切换为{next_txt}（{hrs} 小时 {mins} 分钟后）")
+                            format!(
+                                "当前建议：{target_txt} · 下次 {hhmm} 切换为{next_txt}（{hrs} 小时 {mins} 分钟后）"
+                            )
                         }
                         UiLocale::EnUs => {
-                            format!("Now: {target_txt} · Next {next_txt} at {hhmm} (in {hrs}h {mins}m)")
+                            format!(
+                                "Now: {target_txt} · Next {next_txt} at {hhmm} (in {hrs}h {mins}m)"
+                            )
                         }
                     }
                 } else {

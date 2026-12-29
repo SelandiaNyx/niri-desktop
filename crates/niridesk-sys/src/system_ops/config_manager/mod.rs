@@ -102,14 +102,14 @@ mod tests;
 use validators::validate_toml_or_ini;
 
 pub(crate) use backups::{
-    create_config_backup_bytes, is_sensitive_etc_path, write_staged_polkit_file,
+    create_config_backup_bytes, is_sensitive_etc_path,
 };
 pub use validators::generate_unified_diff;
 #[cfg(test)]
 pub(crate) use validators::validate_ini_or_conf_text;
 pub(crate) use validators::{
     validate_jsonc_text, validate_proxy_env_dropin_text,
-    validate_staged_polkit_file, validate_user_env_dropin_text,
+    validate_user_env_dropin_text,
 };
 
 pub(crate) const SPEC_ID_MODULES_LOAD: &str = "etc.modules_load_niridesk";

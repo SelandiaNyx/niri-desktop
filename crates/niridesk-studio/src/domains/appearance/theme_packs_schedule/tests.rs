@@ -62,11 +62,11 @@ fn theme_packs_and_schedule_ui_copy_passes_strict_single_language_audit() {
     for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
         let d_loc = to_design_locale(loc);
         for s in [
-            tr(loc, "便携主题包与昼夜自动极性", "Theme Packs & Day/Night Schedule"),
+            tr(loc, "主题包与昼夜配色", "Theme Packs & Day/Night Schedule"),
             tr(
                 loc,
-                "支持安全校验的主题包导出导入，以及零联网纯本地时钟或太阳高度角深浅切换估算。",
-                "Safely export/import portable .ndtheme packs and schedule Dark/Light polarity locally with zero network calls.",
+                "导入或导出主题包，也可以按本地时间或日出日落切换深浅色。夜灯色温单独设置。",
+                "Import or export themes and switch between light and dark by time or sunlight. Night light has separate settings.",
             ),
             tr(loc, "快速保存主题包", "Quick Save"),
             tr(loc, "导出主题包", "Export .ndtheme"),
@@ -84,39 +84,14 @@ fn theme_packs_and_schedule_ui_copy_passes_strict_single_language_audit() {
                 "导入前自动保存当前外观快照，并严格拒绝符号链接、超大文件与非法色值。",
                 "Imports save a rollback snapshot first and strictly reject symlinks, oversized files, and invalid colors.",
             ),
-            tr(loc, "本地昼夜自动极性计划", "Local Day/Night Polarity Schedule"),
-            tr(loc, "立即按计划应用", "Apply Now"),
+            tr(loc, "昼夜配色", "Day and night"),
+            tr(loc, "立即应用", "Apply Now"),
             tr(loc, "关闭", "Off"),
-            tr(loc, "关闭自动极性切换", "Disable automatic polarity switching"),
-            tr(loc, "定时切换", "Fixed Clock"),
-            tr(loc, "按固定时间切换深浅模式", "Switch dark/light polarity at fixed hours"),
-            tr(loc, "太阳高度角", "Solar"),
-            tr(
-                loc,
-                "按本地纬度与天文太阳高度角估算日出日落",
-                "Estimate local sunrise and sunset from latitude (NOAA)",
-            ),
-            tr(loc, "浅色开始", "Day Start"),
-            tr(loc, "深色开始", "Night Start"),
-            tr(loc, "本地纬度（度）", "Latitude (deg)"),
-            tr(
-                loc,
-                "纯本地天文公式估算日出日落，无网络请求。",
-                "Pure local sunrise/sunset math with zero network or GPS calls.",
-            ),
-            tr(loc, "保存昼夜计划失败", "Failed to save schedule"),
-            tr(
-                loc,
-                "浅色与深色开始时间不能相同，已恢复原设置",
-                "Day and night start times must differ; reverted to previous time",
-            ),
-            tr(
-                loc,
-                "请先选择定时或太阳高度角模式",
-                "Select Fixed Clock or Solar mode first",
-            ),
-            tr(loc, "极昼区间：建议保持浅色模式", "Polar day: Light polarity active"),
-            tr(loc, "极夜区间：建议保持深色模式", "Polar night: Dark polarity active"),
+            tr(loc, "定时", "Clock"),
+            tr(loc, "日出日落", "Solar"),
+            tr(loc, "浅色开始", "Light starts"),
+            tr(loc, "深色开始", "Dark starts"),
+            tr(loc, "本地纬度（度）", "Latitude in degrees"),
             tr(loc, "未命名主题包", "Untitled Pack"),
         ] {
             assert_eq!(

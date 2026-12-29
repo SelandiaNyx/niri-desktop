@@ -1,208 +1,109 @@
-//! Preflight for both host switches and individual firewall rule changes.
-//! Query systemd and logind without elevation or socket inspection. A missing
-//! unit, a failed probe and a safely inactive service are distinct states. Only
-//! fixed service names reach systemctl. Session IDs are validated before use.
+//! Desktop-side firewall observer. Fixed trusted tools, no tty, locale
+//! independent output and a total deadline. Root repeats the same checks
+//! under a cross-process lock. A rejection never carries command output.
 
-use std::collections::BTreeMap;
+use super::FirewallIssue;
+use crate::polkit::{self, PkexecError};
+use niridesk_config::firewall::{self, File, Issue, Monitor, Request, Tool};
+use std::time::{Duration, Instant};
 
-use super::FirewallBackendKind;
-use super::transaction::FirewallIssue;
-use crate::app_store_and_netsec::SHORT_PROBE_TIMEOUT;
-use crate::cmd_env::{SessionEnvScope, resolve_polkit_target, sanitized_std_command};
-use crate::polkit::run_command_output_bounded_sync;
-
-const MANAGERS: &[&str] = &[
-    "ufw.service",
-    "firewalld.service",
-    "nftables.service",
-    "iptables.service",
-    "ip6tables.service",
-    "ferm.service",
-    "shorewall.service",
-];
-const REMOTE: &[&str] = &[
-    "sshd.service",
-    "sshd.socket",
-    "dropbear.service",
-    "dropbear.socket",
-];
-
-pub(super) fn read_command(bin: &str, args: &[&str]) -> Result<String, FirewallIssue> {
-    const LIMIT: usize = 256 * 1024;
-    let mut cmd = sanitized_std_command(bin, SessionEnvScope::Minimal)
-        .map_err(|_| FirewallIssue::Unreadable)?;
-    cmd.args(args);
-    let output = run_command_output_bounded_sync(cmd, SHORT_PROBE_TIMEOUT, LIMIT + 1, bin)
-        .map_err(|_| FirewallIssue::Unreadable)?;
-    if !output.status.success() || output.stdout.len() > LIMIT {
-        return Err(FirewallIssue::Unreadable);
-    }
-    String::from_utf8(output.stdout).map_err(|_| FirewallIssue::Unreadable)
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Unit {
-    pub loaded: bool,
-    pub running: bool,
-    pub enabled: bool,
-}
-
-fn parse_units(raw: &str, wanted: &[&str]) -> Result<Vec<Unit>, FirewallIssue> {
-    let mut found = BTreeMap::new();
-    for block in raw.trim_end_matches('\n').split("\n\n") {
-        let mut props = BTreeMap::new();
-        for line in block.lines() {
-            let (key, value) = line.split_once('=').ok_or(FirewallIssue::Unreadable)?;
-            if props.insert(key, value).is_some() {
-                return Err(FirewallIssue::Unreadable);
-            }
-        }
-        let prop = |k| props.get(k).copied().ok_or(FirewallIssue::Unreadable);
-        let id = prop("Id")?;
-        let unit = match (
-            prop("LoadState")?,
-            prop("ActiveState")?,
-            prop("UnitFileState")?,
-        ) {
-            ("not-found", "inactive", "" | "not-found")
-            | ("masked", "inactive", "masked" | "masked-runtime") => Unit::default(),
-            ("loaded", active @ ("active" | "inactive"), file) => Unit {
-                loaded: true,
-                running: active == "active",
-                enabled: match file {
-                    "enabled" | "enabled-runtime" | "linked" | "linked-runtime" => true,
-                    "disabled" | "static" | "indirect" => false,
-                    _ => return Err(FirewallIssue::Unreadable),
-                },
-            },
-            // Activation is asynchronous. Never decide against a transition.
-            _ => return Err(FirewallIssue::Unreadable),
-        };
-        if found.insert(id, unit).is_some() {
-            return Err(FirewallIssue::Unreadable);
+impl From<Issue> for FirewallIssue {
+    fn from(issue: Issue) -> Self {
+        match issue {
+            Issue::Unreadable => Self::Unreadable,
+            Issue::RemoteAccess => Self::RemoteAccess,
+            Issue::Conflict => Self::Conflict,
+            Issue::Stale => Self::Stale,
+            Issue::Protected => Self::Protected,
+            Issue::Invalid => Self::Invalid,
+            Issue::Failed => Self::Failed,
+            Issue::Unverified => Self::Unverified,
         }
     }
-    if found.len() != wanted.len() {
-        return Err(FirewallIssue::Unreadable);
+}
+
+pub(super) struct Local(Instant);
+
+impl Local {
+    pub(super) fn new() -> Self {
+        Self(Instant::now() + Duration::from_secs(5))
     }
-    wanted
-        .iter()
-        .map(|k| found.get(k).copied().ok_or(FirewallIssue::Unreadable))
-        .collect()
-}
-
-fn units(wanted: &[&str]) -> Result<Vec<Unit>, FirewallIssue> {
-    let mut args = vec![
-        "show",
-        "--all",
-        "--property=Id,LoadState,ActiveState,UnitFileState",
-        "--",
-    ];
-    args.extend_from_slice(wanted);
-    parse_units(&read_command("systemctl", &args)?, wanted)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Managers {
-    pub backend: FirewallBackendKind,
-    pub unit: Unit,
-    pub conflict: bool,
-}
-
-fn select(ufw: bool, firewalld: bool, units: &[Unit]) -> Result<Managers, FirewallIssue> {
-    let [ufw_unit, daemon_unit, others @ ..] = units else {
-        return Err(FirewallIssue::Unreadable);
-    };
-    let (backend, unit, other) = if daemon_unit.running || (firewalld && !ufw) {
-        (FirewallBackendKind::Firewalld, *daemon_unit, *ufw_unit)
-    } else if ufw || ufw_unit.running {
-        (FirewallBackendKind::Ufw, *ufw_unit, *daemon_unit)
-    } else {
-        return Ok(Managers {
-            backend: FirewallBackendKind::None,
-            unit: Unit::default(),
-            conflict: false,
-        });
-    };
-    let conflict = !unit.loaded
-        || other.running
-        || other.enabled
-        || others.iter().any(|u| u.running || u.enabled);
-    Ok(Managers {
-        backend,
-        unit,
-        conflict,
-    })
-}
-
-pub(crate) fn managers() -> Result<Managers, FirewallIssue> {
-    let ufw = resolve_polkit_target("ufw").is_some();
-    let daemon = resolve_polkit_target("firewall-cmd").is_some()
-        || resolve_polkit_target("firewall-offline-cmd").is_some();
-    if !ufw && !daemon {
-        return Ok(Managers {
-            backend: FirewallBackendKind::None,
-            unit: Unit::default(),
-            conflict: false,
-        });
+    pub(super) fn remote(&mut self) -> Result<(), FirewallIssue> {
+        let remote = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some());
+        firewall::guard_remote(self, remote).map_err(Into::into)
     }
-    select(ufw, daemon, &units(MANAGERS)?)
 }
 
-fn session_ids(raw: &str) -> Result<Vec<&str>, FirewallIssue> {
-    let mut ids = Vec::new();
-    for line in raw.lines() {
-        let id = line
-            .split_ascii_whitespace()
-            .next()
-            .ok_or(FirewallIssue::Unreadable)?;
-        if id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) || ids.len() >= 128 {
-            return Err(FirewallIssue::Unreadable);
+impl Monitor for Local {
+    fn actor(&self) -> u32 {
+        crate::fs_safe::effective_uid()
+    }
+    fn installed(&self, tool: Tool) -> bool {
+        tool.trusted()
+    }
+    fn policy(&self, active: Option<&str>) -> firewall::Result<firewall::SavedPolicy> {
+        firewall::SavedPolicy::system(active)
+    }
+    fn read(&mut self, file: File) -> firewall::Result<String> {
+        file.load()
+    }
+    fn query(&mut self, tool: Tool, args: &[&str]) -> firewall::Result<String> {
+        const LIMIT: usize = 256 * 1024;
+        // The user-side API must not invoke UFW's interactive root checks.
+        if matches!(tool, Tool::Daemon | Tool::Offline | Tool::Ufw) || !tool.trusted() {
+            return Err(Issue::Unreadable);
         }
-        ids.push(id);
+        if tool == Tool::Busctl && args.get(7) != Some(&"org.freedesktop.DBus") {
+            let budget = self
+                .0
+                .checked_duration_since(Instant::now())
+                .ok_or(Issue::Unreadable)?;
+            return polkit::firewall::read_public(args, budget);
+        }
+        let mut cmd = std::process::Command::new(tool.path());
+        cmd.env_clear()
+            .current_dir("/")
+            .env("PATH", "/usr/bin")
+            .env("LC_ALL", "C")
+            .env("NO_COLOR", "1")
+            .env("PYTHONNOUSERSITE", "1")
+            .args(args);
+        let left = self
+            .0
+            .checked_duration_since(Instant::now())
+            .ok_or(Issue::Unreadable)?;
+        let out = polkit::run_command_output_bounded_sync(
+            cmd,
+            left.min(crate::app_store_and_netsec::SHORT_PROBE_TIMEOUT),
+            LIMIT + 1,
+            "firewall observation",
+        )
+        .map_err(|_| Issue::Unreadable)?;
+        if !out.status.success() || out.stdout.len() > LIMIT || !out.stderr.is_empty() {
+            return Err(Issue::Unreadable);
+        }
+        String::from_utf8(out.stdout).map_err(|_| Issue::Unreadable)
     }
-    if ids.is_empty() {
-        return Err(FirewallIssue::Unreadable);
-    }
-    Ok(ids)
 }
 
-fn local_sessions(raw: &str, count: usize) -> Result<(), FirewallIssue> {
-    let mut total = 0;
-    for line in raw.lines().filter(|l| !l.is_empty()) {
-        match line {
-            "no" => total += 1,
-            "yes" => return Err(FirewallIssue::RemoteAccess),
-            _ => return Err(FirewallIssue::Unreadable),
-        }
-    }
-    if total != count {
-        return Err(FirewallIssue::Unreadable);
+pub(super) async fn submit(
+    request: &Request,
+    gate: impl Future<Output = Result<(), FirewallIssue>> + Send,
+) -> Result<(), FirewallIssue> {
+    let confirmed = polkit::submit_firewall(request, gate)
+        .await
+        .map_err(|e| match e {
+            PkexecError::Dismissed => FirewallIssue::Cancelled,
+            PkexecError::AuthOrExecFailed(_) | PkexecError::NotFound => FirewallIssue::Denied,
+            PkexecError::CommandFailed { code: 4, .. } => FirewallIssue::Stale,
+            _ => FirewallIssue::Unverified,
+        })??;
+    if confirmed != request.receipt() {
+        return Err(FirewallIssue::Unverified);
     }
     Ok(())
-}
-
-fn allow_changes(remote_env: bool, remote_units: &[Unit]) -> Result<(), FirewallIssue> {
-    if remote_env || remote_units.iter().any(|u| u.running || u.enabled) {
-        Err(FirewallIssue::RemoteAccess)
-    } else {
-        Ok(())
-    }
-}
-
-/// No address or identity is retained. Also protect other users' remote
-/// sessions and socket activation when the graphical process lacks SSH_*.
-pub(crate) fn guard_remote() -> Result<(), FirewallIssue> {
-    let env = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
-        .iter()
-        .any(|k| std::env::var_os(k).is_some());
-    allow_changes(env, &[])?;
-    allow_changes(false, &units(REMOTE)?)?;
-    let list = read_command("loginctl", &["list-sessions", "--no-legend", "--no-pager"])?;
-    let ids = session_ids(&list)?;
-    let mut args = vec!["show-session", "--property=Remote", "--value", "--"];
-    args.extend_from_slice(&ids);
-    local_sessions(&read_command("loginctl", &args)?, ids.len())
 }
 
 /// Studio has separate host and rule cards. Prevent their two prompts from
@@ -229,6 +130,3 @@ impl Drop for MutationGuard {
         MUTATING.store(false, std::sync::atomic::Ordering::Release);
     }
 }
-
-#[cfg(test)]
-mod tests;

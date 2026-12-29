@@ -4,9 +4,8 @@
 //! - Submodule split:
 //!   - `mod.rs`: Public schedule types, [`validate_schedule`], [`format_hhmm`], and thin re-exports.
 //!   - `solar.rs`: Pure NOAA sunrise/sunset math, window evaluation, and local clock conversion.
-//!   - `persistence.rs`: Strict-absolute XDG path resolution, zero-TOCTOU `O_NOFOLLOW | O_NONBLOCK`
-//!     bounded loading, hardened JSON decoding, and symlink-safe atomic persistence.
-//!   - `tests.rs`: Unit tests for clock math, polar extremes, XDG validation, and I/O hardening.
+//!   - `tests.rs`: Unit tests for clock math and polar extremes.
+//! - The file authority is niridesk_sys::DayNightDocument, shared by Shell and Studio.
 //!
 //! ## What This Module Does NOT Own
 //! - Background timers, systemd units, network geolocation, or GTK UI widgets
@@ -17,22 +16,16 @@
 //!   `NaN` at extreme latitudes (`±66.6°..±90°`).
 //! - Uses zero external crates beyond `libc + serde + thiserror` already in `niridesk-design`.
 
-mod persistence;
 mod solar;
 
 #[cfg(test)]
 mod tests;
-
-use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::tokens::ColorMode;
 
-pub use self::persistence::{
-    default_schedule_path, load_day_night_schedule, save_day_night_schedule,
-};
 pub use self::solar::{
     compute_solar_window, current_local_minute_and_doy, evaluate_schedule,
     utc_minute_and_doy_from_unix,
@@ -41,17 +34,11 @@ pub use self::solar::{
 /// Maximum minutes in a standard 24-hour day (`0..1440`).
 pub(super) const MINUTES_PER_DAY: u16 = 1440;
 
-/// Errors emitted when validating or saving a [`DayNightSchedule`].
+/// Errors emitted when validating a [`DayNightSchedule`].
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DayNightScheduleError {
     #[error("invalid schedule: {0}")]
     Invalid(String),
-
-    #[error("symlink path rejected for safety: {0}")]
-    SymlinkRejected(PathBuf),
-
-    #[error("schedule I/O error: {0}")]
-    Io(String),
 }
 
 /// Day/night automatic polarity scheduling mode (100% local, zero network).

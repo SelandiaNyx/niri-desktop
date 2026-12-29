@@ -18,6 +18,7 @@ pub struct Request {
     timer: Option<Target>,
     action: Action,
     seal: String,
+    policy_revision: Option<String>,
     issued: i64,
     nonce: String,
 }
@@ -59,6 +60,16 @@ fn reviewed(
         }
         check_service_action(&clock.unit, false, Action::Start)?;
         if super::requires_remote_review(&clock.unit, false)
+            || super::requires_firewall_review(&clock.unit, false)
+            || super::container::managed(&clock.unit, false)
+            || view
+                .names
+                .iter()
+                .any(|name| super::container::managed(name, false))
+            || view
+                .names
+                .iter()
+                .any(|name| super::requires_firewall_review(name, false))
             || view
                 .names
                 .iter()
@@ -89,6 +100,57 @@ impl Request {
         before: &Snapshot,
         timer: Option<(&Target, &Snapshot)>,
     ) -> Result<Self, Error> {
+        if super::requires_firewall_review(&target.unit, target.user)
+            || super::container::managed(&target.unit, target.user)
+        {
+            return Err(Error::Protected);
+        }
+        Self::issue(actor, target, action, before, timer)
+    }
+    /// A distinct method is bound into the wire request. A package plan
+    /// and a timer never have authority to enable a firewall service.
+    pub fn new_firewall(
+        actor: u32,
+        target: &Target,
+        action: Action,
+        before: &Snapshot,
+        revision: &str,
+    ) -> Result<Self, Error> {
+        if !super::firewall_target(target, action) || !is_token(revision) {
+            return Err(Error::Protected);
+        }
+        let mut request = Self::issue(actor, target, action, before, None)?;
+        // Starting a service also loads its policy. Seal the rule snapshot
+        // next to the unit snapshot without extending the generic grammar.
+        request.seal = proof::content(&request.seal, Some(revision));
+        request.policy_revision = Some(revision.to_owned());
+        Ok(request)
+    }
+    pub fn new_container(
+        actor: u32,
+        target: &Target,
+        action: Action,
+        before: &Snapshot,
+        revision: &str,
+    ) -> Result<Self, Error> {
+        use super::container::Kind;
+        if !Kind::from_target(target).is_some_and(|kind| kind.permitted(action))
+            || !is_token(revision)
+        {
+            return Err(Error::Protected);
+        }
+        let mut request = Self::issue(actor, target, action, before, None)?;
+        request.seal = proof::content(&request.seal, Some(revision));
+        request.policy_revision = Some(revision.to_owned());
+        Ok(request)
+    }
+    fn issue(
+        actor: u32,
+        target: &Target,
+        action: Action,
+        before: &Snapshot,
+        timer: Option<(&Target, &Snapshot)>,
+    ) -> Result<Self, Error> {
         if actor == 0 || actor == u32::MAX {
             return Err(Error::Denied);
         }
@@ -99,12 +161,26 @@ impl Request {
             timer: timer.map(|(source, _)| source.clone()),
             action,
             seal,
+            policy_revision: None,
             issued: Self::tick(),
             nonce: proof::new_nonce().map_err(|_| Error::Unavailable)?,
         })
     }
     pub fn actor(&self) -> u32 {
         self.actor
+    }
+    pub fn firewall_revision(&self) -> Option<&str> {
+        if !super::firewall_target(&self.target, self.action) {
+            return None;
+        }
+        self.policy_revision()
+    }
+    pub fn container_revision(&self) -> Option<&str> {
+        super::container::Kind::from_target(&self.target)?;
+        self.policy_revision()
+    }
+    fn policy_revision(&self) -> Option<&str> {
+        self.policy_revision.as_deref()
     }
     pub fn target(&self) -> &Target {
         &self.target
@@ -136,6 +212,10 @@ impl Request {
             snapshot,
             self.timer.as_ref().zip(timer),
         )?;
+        let actual = match self.policy_revision() {
+            Some(version) => proof::content(&actual, Some(version)),
+            None => actual,
+        };
         if actual == self.seal {
             Ok(())
         } else {
@@ -152,7 +232,16 @@ impl Request {
         let (scope, other) = if let Some(timer) = self.timer() {
             ("timer", timer.unit.as_str())
         } else if let Some(name) = self.target.package.as_deref() {
-            ("package", name)
+            (
+                if super::firewall_target(&self.target, self.action) {
+                    "firewall"
+                } else if super::container::Kind::from_target(&self.target).is_some() {
+                    "container"
+                } else {
+                    "package"
+                },
+                name,
+            )
         } else {
             ("single", "none")
         };
@@ -160,7 +249,10 @@ impl Request {
             VERSION.to_owned(),
             format!("{scope}.{}", self.action.as_cli_verb()),
             self.target.unit.clone(),
-            other.to_owned(),
+            match self.policy_revision() {
+                Some(revision) => format!("{other}:{revision}"),
+                None => other.to_owned(),
+            },
             self.seal.clone(),
             format!("{}.{}.{}", self.issued, self.actor, self.nonce),
         ]
@@ -200,8 +292,18 @@ impl Request {
             user: false,
             package: None,
         };
+        let mut policy_revision = None;
         let timer = match scope {
             "single" if source == "none" => None,
+            "firewall" | "container" => {
+                let (name, version) = source.split_once(':')?;
+                if !package(name) || !is_token(version) {
+                    return None;
+                }
+                target.package = Some(name.to_owned());
+                policy_revision = Some(version.to_owned());
+                None
+            }
             "package" if package(source) => {
                 target.package = Some(source.clone());
                 None
@@ -220,12 +322,26 @@ impl Request {
             }
             _ => return None,
         };
+        if (scope == "container") != super::container::managed(unit, false)
+            || (scope == "container"
+                && !super::container::Kind::from_target(&target)
+                    .is_some_and(|kind| kind.permitted(action)))
+            || (scope == "firewall") != super::requires_firewall_review(unit, false)
+            || (scope == "firewall" && !super::firewall_target(&target, action))
+            || timer.as_ref().is_some_and(|s| {
+                super::requires_firewall_review(&s.unit, false)
+                    || super::container::managed(&s.unit, false)
+            })
+        {
+            return None;
+        }
         Some(Self {
             actor,
             target,
             timer,
             action,
             seal: seal.clone(),
+            policy_revision,
             issued,
             nonce: nonce.to_owned(),
         })

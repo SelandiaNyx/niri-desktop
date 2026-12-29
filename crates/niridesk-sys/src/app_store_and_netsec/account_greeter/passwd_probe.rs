@@ -6,9 +6,9 @@
 //!   - Thread-safe `libc::getpwuid_r` fallback and zero-spawn `probe_user_groups_libc`
 //!     (`getpwuid_r` + `getgrouplist` + `getgrgid_r`).
 //!   - Async read-only `probe_user_account_info` reporting `wheel`/`sudo` admin membership,
-//!     available executable shells, `greetd` presence, and greeter wallpaper sync state.
+//!     and the local executable shells. No greeter configuration is probed.
 //! - **Explicitly does NOT touch**: Privileged `pkexec` mutations, `/etc/shadow`, `/etc/sudoers`,
-//!   or `chsh` / wallpaper staging logic (`login_shell`, `greeter_wallpaper`).
+//!   or `chsh` / wallpaper publication (`login_shell`, `greeter_wallpaper`).
 //! - **Safety & fault-isolation boundaries**:
 //!   - Never invokes `pkexec` or spawns `id`; every `unsafe` `libc` call uses caller-owned buffers
 //!     and validates return codes / non-null output pointers before reading strings.
@@ -16,15 +16,12 @@
 //!     identity cannot supply choices or a mutation request.
 
 use std::ffi::CStr;
-use std::fs;
-use std::path::Path;
 use std::ptr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::app_store_and_netsec::{command_in_path, is_bidi_or_format_char};
+use crate::app_store_and_netsec::is_bidi_or_format_char;
 
-use super::greeter_wallpaper::{GREETER_BG_TARGET_PATH, LEGACY_GREETER_BG_TARGET_PATH};
 use super::login_review::{LoginShellError, LoginShellOverview};
 
 const MAX_SHELL_PATH_BYTES: usize = 256;
@@ -32,7 +29,7 @@ const MAX_SHELL_PATH_BYTES: usize = 256;
 /// Default `greetd` configuration file checked to detect whether `greetd` is configured.
 pub const GREETD_CONFIG_PATH: &str = "/etc/greetd/config.toml";
 
-/// Active desktop user account, shell, group membership, and login greeter sync summary.
+/// Active desktop user account, shell, and group membership.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserAccountInfo {
     pub username: String,
@@ -42,8 +39,6 @@ pub struct UserAccountInfo {
     pub available_shells: Vec<String>,
     pub groups: Vec<String>,
     pub is_admin_wheel: bool,
-    pub greetd_installed: bool,
-    pub greeter_bg_synced: bool,
 }
 
 /// Parse `/etc/shells` into deduplicated absolute shell executable paths (`<= 256` bytes),
@@ -228,8 +223,6 @@ fn project(
     uid: u32,
     local: Option<&LoginShellOverview>,
     display_only: impl FnOnce(u32) -> Option<(String, String, String)>,
-    greetd_installed: bool,
-    greeter_bg_synced: bool,
 ) -> UserAccountInfo {
     let (username, real_name, login_shell, groups, available_shells) = if let Some(snapshot) = local
     {
@@ -259,8 +252,6 @@ fn project(
         available_shells,
         groups,
         is_admin_wheel,
-        greetd_installed,
-        greeter_bg_synced,
     }
 }
 
@@ -270,31 +261,20 @@ pub async fn probe_login_shell() -> (UserAccountInfo, Result<LoginShellOverview,
     let uid = crate::fs_safe::real_uid();
     let work = tokio::task::spawn_blocking(move || {
         let local = LoginShellOverview::open();
-        let greetd_installed = Path::new(GREETD_CONFIG_PATH).is_file() || command_in_path("greetd");
-        let greeter_bg_synced = [GREETER_BG_TARGET_PATH, LEGACY_GREETER_BG_TARGET_PATH]
-            .iter()
-            .any(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0));
-        let info = project(
-            uid,
-            local.as_ref().ok(),
-            lookup_pwuid_libc,
-            greetd_installed,
-            greeter_bg_synced,
-        );
-        (info, local)
+        (project(uid,local.as_ref().ok(), lookup_pwuid_libc), local)
     });
     // A remote NSS provider may be offline. The detached worker has no
     // write path and no access to widgets or a newer UI generation.
     match tokio::time::timeout(std::time::Duration::from_secs(5), work).await {
         Ok(Ok(result)) => result,
         _ => (
-            project(uid, None, |_| None, false, false),
+            project(uid, None, |_| None),
             Err(LoginShellError::Unreadable),
         ),
     }
 }
 
-/// Read-only legacy projection used by greeter wallpaper synchronization.
+/// Read-only user projection. Greeter publication is an independent operation.
 pub async fn probe_user_account_info() -> UserAccountInfo {
     probe_login_shell().await.0
 }
@@ -305,7 +285,7 @@ mod fallback_tests {
 
     #[test]
     fn absent_or_nss_only_identity_never_synthesizes_shell_authority() {
-        let absent = project(3201, None, |_| None, false, true);
+        let absent = project(3201, None, |_| None);
         assert_eq!(absent.uid, 3201);
         assert!(absent.username.is_empty() && absent.login_shell.is_empty());
         assert!(absent.available_shells.is_empty() && !absent.is_admin_wheel);
@@ -316,12 +296,9 @@ mod fallback_tests {
                 assert_eq!(uid, 3202);
                 Some(("guest".into(), "Guest".into(), "/bin/sh".into()))
             },
-            true,
-            false,
         );
         assert_eq!(remote.username, "guest");
         assert_eq!(remote.login_shell, "/bin/sh");
         assert!(remote.available_shells.is_empty() && remote.groups.is_empty());
-        assert!(remote.greetd_installed && !remote.greeter_bg_synced);
     }
 }

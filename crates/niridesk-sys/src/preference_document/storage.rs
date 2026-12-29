@@ -1,4 +1,4 @@
-//! Secure worker I/O for three JSON documents. All readers use pinned owned
+//! Secure worker I/O for scoped JSON documents. All readers use pinned owned
 //! directories. Missing state on first launch remains a read-only default.
 //! Lock order matches Shell and LanguageDocument (file history, then state root).
 //! Snapshot replacement and durable rollback use existing filesystem primitives.
@@ -20,7 +20,7 @@ const HISTORY: &str = "preference-history";
 /// The state directory can be absent before the first launch. A read
 /// must not create it. For a write descend only from a pinned, owned
 /// ancestor, preserving the mode of any pre-existing XDG directory.
-fn writable_root(path: &Path, uid: u32) -> io::Result<Directory> {
+pub(crate) fn writable_root(path: &Path, uid: u32) -> io::Result<Directory> {
     let mut missing = Vec::new();
     let mut candidate = path;
     let mut dir = loop {
@@ -94,7 +94,25 @@ impl Document {
         })
     }
 
-    pub(super) fn publish(&self, next: Option<&str>, undo: Option<&Receipt>) -> io::Result<Self> {
+    pub(super) fn verify_schedule(&self, plan: Option<[u8; 32]>) -> io::Result<()> {
+        if let Some(expected) = plan {
+            let active = super::DayNightDocument::open_in(&self.root)?;
+            if self.file != File::Appearance
+                || expected != active.revision()
+                || active.values().mode == super::DayNightMode::Off
+            {
+                return Err(ErrorKind::AlreadyExists.into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn publish(
+        &self,
+        next: Option<&str>,
+        undo: Option<&Receipt>,
+        plan: Option<[u8; 32]>,
+    ) -> io::Result<Self> {
         let uid = effective_uid();
         let name = OsStr::new(self.file.name());
         let dir = if self.root_id.is_none() && undo.is_none() {
@@ -119,6 +137,10 @@ impl Document {
         if dir.read(name, LIMIT)? != self.snapshot {
             return Err(ErrorKind::AlreadyExists.into());
         }
+        // An automatic transition may have waited behind a manual save or
+        // disabling the schedule. Both documents share the state root lock.
+        // The plan is read without taking a second journal lock.
+        self.verify_schedule(plan)?;
         let (op, nonce) = if let Some(receipt) = undo {
             if history.undo(receipt.nonce())? != receipt {
                 return Err(ErrorKind::AlreadyExists.into());

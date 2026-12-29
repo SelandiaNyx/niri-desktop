@@ -8,10 +8,9 @@
 //!   - `validate_posix_username` boundaries and `build_chsh_args_with_shells` executable/allowlist
 //!     and length-boundary (`256` vs `257`) enforcement (including `require_shell_file = true`).
 //!   - `validate_greeter_wallpaper_source` format, mixed-case extension, exact magic-byte boundary,
-//!     128 MiB size boundary, special-character path, control/Bidi/NUL, and symlink guards plus
-//!     `build_greeter_wallpaper_install_args`.
+//!     32 MiB size boundary, special-character path, control/Bidi/NUL and symlink guards.
 //!   - Async pre-flight Polkit rejections (`set_user_login_shell_via_polkit`,
-//!     `sync_wallpaper_to_greeter_via_polkit`) never spawning `pkexec` on invalid input.
+//!     source reader) never spawning `pkexec` on invalid input.
 //! - **Explicitly does NOT touch**: Host `/etc`, `/usr/share/backgrounds`, or Polkit dialogs.
 //! - **Safety & fault-isolation boundaries**: All filesystem fixtures live inside a unique
 //!   self-cleaning RAII temp directory keyed by PID + atomic counter under `std::env::temp_dir()`.
@@ -28,8 +27,8 @@ use crate::system_ops::SystemOpsError;
 use super::passwd_probe::{is_admin_wheel_member, user_groups_from};
 use super::{
     GREETD_CONFIG_PATH, GREETER_BG_TARGET_PATH, build_chsh_args_with_shells,
-    build_greeter_wallpaper_install_args, parse_etc_passwd_for_uid, parse_etc_shells,
-    set_user_login_shell_via_polkit, sync_wallpaper_to_greeter_via_polkit,
+    parse_etc_passwd_for_uid, parse_etc_shells,
+    set_user_login_shell_via_polkit, greeter_wallpaper::read_source,
     validate_greeter_wallpaper_source, validate_posix_username,
 };
 
@@ -61,7 +60,7 @@ fn control_chars_65() -> Vec<char> {
     out
 }
 
-const MAX_GREETER_WALLPAPER_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_GREETER_WALLPAPER_BYTES: u64 = 32 * 1024 * 1024;
 
 struct TempFixtureDir(PathBuf);
 
@@ -495,31 +494,31 @@ async fn async_polkit_entrypoints_reject_invalid_inputs_before_spawn() {
         Err(SystemOpsError::Validation(_))
     ));
     assert!(matches!(
-        sync_wallpaper_to_greeter_via_polkit(&link).await,
+        read_source(&link),
         Err(SystemOpsError::PermissionDenied(_))
     ));
     assert!(matches!(
-        sync_wallpaper_to_greeter_via_polkit(&dangling).await,
+        read_source(&dangling),
         Err(SystemOpsError::PermissionDenied(_))
     ));
     assert!(matches!(
-        sync_wallpaper_to_greeter_via_polkit(&bmp).await,
+        read_source(&bmp),
         Err(SystemOpsError::Validation(_))
     ));
     assert!(matches!(
-        sync_wallpaper_to_greeter_via_polkit(&spoofed).await,
+        read_source(&spoofed),
         Err(SystemOpsError::Validation(_))
     ));
     assert!(matches!(
-        sync_wallpaper_to_greeter_via_polkit(&mismatched).await,
+        read_source(&mismatched),
         Err(SystemOpsError::Validation(_))
     ));
     assert!(matches!(
-        sync_wallpaper_to_greeter_via_polkit(Path::new("")).await,
+        read_source(Path::new("")),
         Err(SystemOpsError::Validation(_))
     ));
     assert!(matches!(
-        sync_wallpaper_to_greeter_via_polkit(&tmp.0).await,
+        read_source(&tmp.0),
         Err(SystemOpsError::Validation(_))
     ));
 }

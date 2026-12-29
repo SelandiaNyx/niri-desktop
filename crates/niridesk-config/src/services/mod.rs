@@ -3,8 +3,10 @@
 //! System and session managers share the same name and safety checks,
 //! while only system requests are eligible for the separate administrator.
 
+pub mod container;
 mod definition;
 mod drop_ins;
+mod firewall;
 mod install;
 mod policy;
 mod request;
@@ -12,9 +14,11 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use definition::fixed_identity;
 pub use definition::{
     bind_definition, owner_matches, program_identity, source_identity, verify_source,
 };
+pub use firewall::{FIREWALL_MANAGERS, firewall_target, requires_firewall_review};
 pub use install::{InstallProof, prove as prove_install};
 pub use policy::{
     PROTECTED_CRITICAL_SYSTEM_TIMERS, check, check_service_action,

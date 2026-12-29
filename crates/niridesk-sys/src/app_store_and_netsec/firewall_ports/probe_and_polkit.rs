@@ -1,37 +1,17 @@
-//! Complete, unprivileged firewall reads and compatibility entry points.
-//! Failed, truncated and invalid reads cannot authorize writes. Runtime and
-//! permanent firewalld zones remain distinct. The transaction module is the
-//! sole path to Polkit. Its direct argv never triggers a global daemon reload.
+//! Read-only inventory and compatibility paths. The administrator obtains
+//! the same content version independently. Queries to an active manager
+//! are pinned to its owner and cannot start a stopped firewall service.
 
-use std::path::Path;
-use std::sync::Arc;
-
-use crate::app_store_and_netsec::SHORT_PROBE_TIMEOUT;
-use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
-use crate::polkit::run_command_output_bounded_async;
-use crate::system_ops::SystemOpsError;
-
-use super::environment::{self, Managers};
+use super::environment::Local;
 use super::rules_parse::{
     FirewallBackendKind, FirewallPortRule, FirewallRulesSnapshot, MAX_FIREWALL_RULES,
     is_valid_firewalld_port_spec, is_valid_firewalld_service_name,
 };
 use super::transaction::{FirewallIssue, FirewallScope, FirewallView, ScopeData};
 use super::ufw;
-
-async fn query(bin: &str, args: &[&str]) -> Result<String, FirewallIssue> {
-    const LIMIT: usize = 256 * 1024;
-    let mut cmd = sanitized_tokio_command(bin, SessionEnvScope::Minimal)
-        .map_err(|_| FirewallIssue::Unreadable)?;
-    cmd.args(args);
-    let out = run_command_output_bounded_async(cmd, SHORT_PROBE_TIMEOUT, LIMIT + 1, bin)
-        .await
-        .map_err(|_| FirewallIssue::Unreadable)?;
-    if !out.status.success() || out.stdout.len() > LIMIT {
-        return Err(FirewallIssue::Unreadable);
-    }
-    String::from_utf8(out.stdout).map_err(|_| FirewallIssue::Unreadable)
-}
+use crate::system_ops::SystemOpsError;
+use niridesk_config::firewall::{self, Backend, Inspection, Rules};
+use std::sync::Arc;
 
 pub(super) fn zone_from_keys(
     scope: FirewallScope,
@@ -67,6 +47,7 @@ pub(super) fn zone_from_keys(
     Ok(ScopeData { scope, keys, rows })
 }
 
+#[cfg(test)]
 fn parse_zone(
     scope: FirewallScope,
     ports: &str,
@@ -89,28 +70,6 @@ fn parse_zone(
     zone_from_keys(scope, keys)
 }
 
-async fn read_zone(
-    bin: &str,
-    zone: &str,
-    saved: bool,
-    active: bool,
-) -> Result<ScopeData, FirewallIssue> {
-    let flag = format!("--zone={zone}");
-    let mut ports = vec![flag.as_str(), "--list-ports"];
-    let mut services = vec![flag.as_str(), "--list-services"];
-    if active && saved {
-        ports.push("--permanent");
-        services.push("--permanent");
-    }
-    let (ports, services) = tokio::join!(query(bin, &ports), query(bin, &services));
-    let scope = if saved {
-        FirewallScope::Permanent(zone.into())
-    } else {
-        FirewallScope::Runtime(zone.into())
-    };
-    parse_zone(scope, &ports?, &services?)
-}
-
 fn zone_view(
     active: bool,
     results: impl IntoIterator<Item = Result<ScopeData, FirewallIssue>>,
@@ -118,6 +77,7 @@ fn zone_view(
     let mut view = FirewallView {
         backend: FirewallBackendKind::Firewalld,
         active,
+        revision: String::new(),
         issue: None,
         scopes: Vec::new(),
     };
@@ -130,85 +90,82 @@ fn zone_view(
     view
 }
 
-async fn read_firewalld(active: bool) -> Result<FirewallView, FirewallIssue> {
-    let bin = if active {
-        "firewall-cmd"
-    } else {
-        "firewall-offline-cmd"
-    };
-    let raw = query(bin, &["--get-default-zone"]).await?;
-    let zone = raw.trim();
-    if !is_valid_firewalld_service_name(zone) {
-        return Err(FirewallIssue::Unreadable);
-    }
-    if active {
-        let (runtime, saved) = tokio::join!(
-            read_zone(bin, zone, false, true),
-            read_zone(bin, zone, true, true)
-        );
-        Ok(zone_view(true, [runtime, saved]))
-    } else {
-        Ok(zone_view(false, [read_zone(bin, zone, true, false).await]))
-    }
-}
-
-fn failed(backend: FirewallBackendKind, active: bool, issue: FirewallIssue) -> FirewallView {
+fn empty(backend: FirewallBackendKind, issue: Option<FirewallIssue>) -> FirewallView {
     FirewallView {
         backend,
-        active,
-        scopes: vec![],
-        issue: Some(issue),
+        active: false,
+        issue,
+        scopes: Vec::new(),
+        revision: String::new(),
     }
 }
 
-async fn read_view(managers: Managers) -> Result<FirewallView, FirewallIssue> {
-    let active = managers.unit.running;
-    let mut view = match managers.backend {
-        FirewallBackendKind::Ufw => tokio::task::spawn_blocking(move || {
-            ufw::read_view(Path::new("/etc/ufw"), Path::new("/etc/default/ufw"), active)
-        })
-        .await
-        .map_err(|_| FirewallIssue::Unreadable)??,
-        FirewallBackendKind::Firewalld => read_firewalld(active).await?,
-        backend => FirewallView {
-            backend,
-            active,
-            issue: None,
-            scopes: vec![],
-        },
+fn project(read: Inspection) -> Result<FirewallView, FirewallIssue> {
+    let mut view = match read.rules {
+        Rules::Ufw(data) => ufw::project(data)?,
+        Rules::Firewalld(zone) => {
+            let live = zone.running();
+            let mut groups = Vec::new();
+            // An empty runtime scope is an add-only action, not evidence
+            // that no temporary rules exist. Only root can inspect them.
+            if live {
+                let keys = Vec::new();
+                groups.push(zone_from_keys(
+                    FirewallScope::Runtime(zone.name.clone()),
+                    keys,
+                ));
+            }
+            groups.push(zone_from_keys(
+                FirewallScope::Permanent(zone.name),
+                zone.saved,
+            ));
+            zone_view(live, groups)
+        }
     };
-    if managers.conflict {
-        view.issue = Some(FirewallIssue::Conflict);
+    view.revision = read.revision;
+    if !read.supported && view.issue.is_none() {
+        view.issue = Some(FirewallIssue::Protected);
     }
     Ok(view)
 }
 
-/// A probe may report a read-only reason alongside the rules it could safely
-/// display. An empty rule list is authoritative only without an issue.
-pub async fn probe_firewall_view() -> FirewallView {
-    let Ok(Ok(managers)) = tokio::task::spawn_blocking(environment::managers).await else {
-        return failed(FirewallBackendKind::None, false, FirewallIssue::Unreadable);
+fn observe() -> Result<FirewallView, FirewallIssue> {
+    let mut io = Local::new();
+    let managers = firewall::managers(&mut io)?;
+    let backend = match managers.backend {
+        Some(Backend::Ufw) => FirewallBackendKind::Ufw,
+        Some(Backend::Firewalld) => FirewallBackendKind::Firewalld,
+        None => FirewallBackendKind::None,
     };
-    if managers.backend == FirewallBackendKind::None {
-        return FirewallView {
-            backend: managers.backend,
-            active: false,
-            scopes: vec![],
-            issue: None,
-        };
+    if managers.conflict {
+        return Ok(empty(backend, Some(FirewallIssue::Conflict)));
     }
-    // Display remote-session restrictions before opening a dialog and repeat
-    // the check on the mutation path, since sessions may start at any time.
-    let (read, remote) = tokio::join!(
-        read_view(managers),
-        tokio::task::spawn_blocking(environment::guard_remote)
-    );
-    let mut view =
-        read.unwrap_or_else(|issue| failed(managers.backend, managers.unit.running, issue));
-    if let Err(issue) = remote.unwrap_or(Err(FirewallIssue::Unreadable)) {
+    if backend == FirewallBackendKind::None {
+        return Ok(empty(backend, None));
+    }
+    let inventory = match Inspection::read(&mut io, managers.clone()) {
+        Ok(read) => read,
+        Err(error) => return Ok(empty(backend, Some(error.into()))),
+    };
+    let mut view = project(inventory)?;
+    if let Err(issue) = firewall::verify_daemon(&mut io, &managers, false)
+        .map_err(FirewallIssue::from)
+        .and_then(|()| io.remote())
+    {
         view.issue.get_or_insert(issue);
     }
-    view
+    if !crate::polkit::config_helper_available() {
+        view.issue.get_or_insert(FirewallIssue::Denied);
+    }
+    Ok(view)
+}
+
+/// All process and file work runs off the GUI thread, without elevation.
+pub async fn probe_firewall_view() -> FirewallView {
+    tokio::task::spawn_blocking(observe)
+        .await
+        .unwrap_or(Err(FirewallIssue::Unreadable))
+        .unwrap_or_else(|issue| empty(FirewallBackendKind::None, Some(issue)))
 }
 
 /// Compatibility display snapshot for callers that do not edit rules.

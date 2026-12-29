@@ -104,6 +104,17 @@ pub(crate) async fn remove_dump(version: &str) -> Result<String, PkexecError> {
 /// A user decision may take most of the transfer timeout.
 /// A service may therefore require an additional domain-specific guard
 /// after readiness, before releasing even the empty COMMIT frame.
+pub(crate) async fn submit_firewall<E>(
+    request: &niridesk_config::firewall::Request,
+    gate: impl Future<Output = Result<(), E>>,
+) -> Result<Result<String, E>, PkexecError> {
+    let args = request.arguments();
+    if niridesk_config::firewall::Request::parse(&args).as_ref() != Some(request) {
+        return Err(invalid().into());
+    }
+    run_guarded(prepare_command(args)?, &[], Duration::from_secs(90), gate).await
+}
+
 pub(crate) async fn submit_service<E>(
     request: &niridesk_config::services::Request,
     gate: impl Future<Output = Result<(), E>>,

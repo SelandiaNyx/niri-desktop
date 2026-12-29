@@ -6,6 +6,8 @@
 mod assets;
 pub(crate) use assets::AppearanceAsset;
 mod lane;
+mod publication;
+pub(crate) use publication::inspect_publication;
 mod worker;
 
 use lane::Lane;
@@ -49,6 +51,7 @@ pub(crate) enum AppearanceStatus {
     Saving,
     Reading,
     Applied { session: bool, undo: bool },
+    Paused { session: bool },
     Failed(ErrorKind),
 }
 use AppearanceStatus as Status;
@@ -102,6 +105,16 @@ impl AppearanceStatus {
                 loc,
                 "外观已恢复。当前桌面尚未确认，下次启动时会重新读取。",
                 "Appearance restored. The desktop has not confirmed it and will read it on next launch.",
+            ),
+            Self::Paused { session: true } => tr(
+                loc,
+                "外观已保存，桌面已接收。部分应用未同步，请在应用主题中核对。",
+                "Appearance saved and received. Check Theme Sync for apps that could not update.",
+            ),
+            Self::Paused { session: false } => tr(
+                loc,
+                "外观已保存，桌面尚未确认。部分应用未同步，请在应用主题中核对。",
+                "Appearance saved. The desktop has not confirmed it. Check Theme Sync for skipped apps.",
             ),
             Self::Failed(ErrorKind::AlreadyExists) => tr(
                 loc,
@@ -334,6 +347,7 @@ impl StudioRuntime {
                     && matches!(
                         status,
                         Status::Failed(_)
+                            | Status::Paused { .. }
                             | Status::Applied { session: false, .. }
                             | Status::Applied { undo: true, .. }
                     )

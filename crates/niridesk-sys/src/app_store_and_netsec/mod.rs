@@ -10,22 +10,20 @@
 //!   name and 38-package core-OS uninstallation guard, Polkit install/uninstall (`-Syu --needed`
 //!   and `-R`, never `-Sy` or `-Rns`), and optional Snapper pre-upgrade snapshot + full upgrade.
 //! - `firewall_ports`: Live `ss -H -tulpn` TCP/UDP listening socket & process probe plus unified
-//!   `ufw` / `firewalld` rule parser (unprivileged `/etc/ufw/user{,6}.rules` + `firewall-cmd`)
-//!   and Polkit rule mutations.
+//!   firewall review. The fixed administrative requests recheck UFW files or
+//!   the active firewalld bus owner and zone before a single change.
 //! - `account_greeter`: User account metadata (`/etc/passwd`, `getpwuid_r`, `id -Gn`), `/etc/shells`
-//!   parser & Polkit `chsh` builder, and `greetd` backdrop validation & Polkit `install -Dm0644`.
+//!   parser & Polkit `chsh` builder, and `greetd` fallback preview and verified installation.
 //! - `tests`: Isolated unit test suite covering catalog probing, search parsing, Polkit guardrails,
 //!   socket/firewall parsing, shell/greeter validation, and async input validation.
 //!
 //! - **Explicitly does NOT touch**: GTK4/Libadwaita Studio UI files (`crates/niridesk-studio/`),
 //!   `crates/niridesk-sys/src/system_ops/`, Niri KDL files, `/etc/sudoers`, or `/etc/shadow`.
-//! - **Safety & facade parity**: This `mod.rs` owns ONLY shared bounded subprocess/Polkit
-//!   primitives (`command_in_path`, `strip_ansi_escapes`, `run_pkexec_captured`,
-//!   `run_pkexec_strict`) and 100% unchanged `pub use` re-exports so `niridesk-sys/src/lib.rs`,
-//!   `niridesk-studio`, and all callers require zero import or signature changes.
+//! - Only typed, operation-specific authorization is exposed. No generic install path.
 
 pub mod account_greeter;
 pub mod catalog_store;
+pub mod container_services;
 pub mod firewall_ports;
 pub mod host_controls;
 pub mod repo_upgrade;
@@ -38,10 +36,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
-use crate::system_ops::SystemOpsError;
-
 pub(super) const SHORT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-pub(super) const POLKIT_SHORT_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(super) fn command_in_path(bin: &str) -> bool {
     if bin.is_empty() || bin == "." || bin == ".." || bin.contains('/') || bin.contains('\0') {
@@ -146,98 +141,12 @@ pub(super) fn sanitize_single_line_bounded(raw: &str, max_chars: usize) -> Strin
     out
 }
 
-fn is_polkit_auth_denial(code: i32, stderr: &str) -> bool {
-    // Only exit code 126 means the user dismissed/cancelled the Polkit dialog; 127 indicates
-    // helper/agent/exec failure (mapped distinctly inside `crate::polkit::PkexecError`).
-    if code == 126 {
-        return true;
-    }
-    let lower = stderr.to_ascii_lowercase();
-    lower.contains("authentication cancelled")
-        || lower.contains("authentication canceled")
-        || lower.contains("dismissed")
-}
-
-pub(super) struct CapturedCommandOutput {
-    pub(super) success: bool,
-    pub(super) code: i32,
-    pub(super) stdout: Vec<u8>,
-    pub(super) stderr: Vec<u8>,
-}
-
-pub(super) async fn run_pkexec_captured(
-    args: &[String],
-    timeout: Duration,
-    op_label: &str,
-) -> Result<CapturedCommandOutput, SystemOpsError> {
-    let out = match crate::polkit::run_pkexec_async(args, timeout, op_label).await {
-        Ok(o) => o,
-        Err(crate::polkit::PkexecError::NotFound) => {
-            return Err(SystemOpsError::CommandFailed(
-                "pkexec is not available for privileged system operations".into(),
-            ));
-        }
-        Err(crate::polkit::PkexecError::Dismissed) => {
-            return Err(SystemOpsError::PermissionDenied(
-                "Polkit authentication cancelled or dismissed".into(),
-            ));
-        }
-        Err(crate::polkit::PkexecError::AuthOrExecFailed(msg)) => {
-            return Err(SystemOpsError::CommandFailed(msg));
-        }
-        Err(other) => return Err(SystemOpsError::CommandFailed(other.to_string())),
-    };
-
-    let code = out.status.code().unwrap_or(-1);
-    let stderr_str = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() {
-        if code == 127 {
-            return Err(SystemOpsError::CommandFailed(
-                crate::polkit::PkexecError::from_exit(127, stderr_str.trim()).to_string(),
-            ));
-        }
-        if is_polkit_auth_denial(code, &stderr_str) {
-            return Err(SystemOpsError::PermissionDenied(
-                "Polkit authentication cancelled or dismissed".into(),
-            ));
-        }
-    }
-
-    Ok(CapturedCommandOutput {
-        success: out.status.success(),
-        code,
-        stdout: out.stdout,
-        stderr: out.stderr,
-    })
-}
-
-pub(super) async fn run_pkexec_strict(
-    args: &[String],
-    timeout: Duration,
-    op_label: &str,
-) -> Result<String, SystemOpsError> {
-    let cap = run_pkexec_captured(args, timeout, op_label).await?;
-    if !cap.success {
-        let stderr = sanitize_single_line_bounded(&String::from_utf8_lossy(&cap.stderr), 512);
-        let stdout = sanitize_single_line_bounded(&String::from_utf8_lossy(&cap.stdout), 512);
-        let detail = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            format!("{op_label} exited with status {}", cap.code)
-        };
-        return Err(SystemOpsError::CommandFailed(detail));
-    }
-    Ok(String::from_utf8_lossy(&cap.stdout).trim().to_string())
-}
-
 pub use account_greeter::{
     LoginShellError, LoginShellOverview, LoginShellReview, LoginShellUpdate, probe_login_shell,
     GREETD_CONFIG_PATH, GREETER_BG_TARGET_PATH, UserAccountInfo,
-    build_chsh_args_with_shells, build_greeter_wallpaper_install_args, parse_etc_passwd_for_uid,
+    build_chsh_args_with_shells, greeter_wallpaper, parse_etc_passwd_for_uid,
     parse_etc_shells, probe_user_account_info, set_user_login_shell_via_polkit,
-    sync_wallpaper_to_greeter_via_polkit, validate_greeter_wallpaper_source,
+    validate_greeter_wallpaper_source,
     validate_posix_username,
 };
 pub use catalog_store::{

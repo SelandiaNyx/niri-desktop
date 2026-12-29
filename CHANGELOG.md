@@ -5,6 +5,13 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Reviewable desktop and service changes
+
+- Preview application colors per file, choose when to follow desktop changes, and undo a publication. Validate deployed Niri includes before replacing an existing palette.
+- Keep day and night schedules and idle timers in separate versioned documents. Review selected defaults and recover verified files after an interrupted reset.
+- Decode a login background in an isolated process and publish only reviewed pixels. Preserve unrelated or externally changed backgrounds.
+- Separate firewall startup, protection and port rules. Guard temporary firewalld grants with single-use receipts. Check container service dependencies and workload state again after authorization.
+
 ### Hardware readings
 
 - CPU usage follows logical IDs across hotplug. Frequency averages account for shared policies and the list of common settings covers all online groups.

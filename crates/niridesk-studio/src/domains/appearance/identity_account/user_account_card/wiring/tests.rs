@@ -60,8 +60,6 @@ fn sample() -> UserAccountInfo {
         available_shells: vec!["/bin/sh".into(), "/usr/bin/fish".into()],
         groups: vec!["users".into(), "wheel".into()],
         is_admin_wheel: true,
-        greetd_installed: true,
-        greeter_bg_synced: false,
     }
 }
 
@@ -72,11 +70,17 @@ fn shell_controls_are_safe_bounded_and_independent_of_greeter_refresh() {
             let mut sample = sample();
             let widgets = layout::build_card_layout(false, loc);
             let identity = apply::identity(loc, &widgets);
-            let greeter = apply::greeter(false, loc, &widgets);
+            let greeter = widgets.greeter.projection(false, loc);
+            let available = niridesk_sys::greeter_wallpaper::Status {
+                greeter: true,
+                helper: true,
+                decoder: true,
+                file: Ok(false),
+            };
             let controls = Controls::new(&widgets);
             assert!(!widgets.apply_shell_btn.is_sensitive());
             assert!(!widgets.undo_shell_btn.is_visible());
-            assert!(!widgets.sync_wp_btn.is_sensitive());
+            assert!(!widgets.greeter.sync.is_sensitive());
             identity(&sample);
             assert_eq!(widgets.uid_val_lbl.text().as_str(), "2102");
             assert_eq!(widgets.shell_val_lbl.text().as_str(), "/bin/sh");
@@ -97,11 +101,11 @@ fn shell_controls_are_safe_bounded_and_independent_of_greeter_refresh() {
             assert!(!widgets.reload_shell_btn.is_sensitive());
             assert!(!widgets.undo_shell_btn.is_sensitive());
             assert!(!widgets.apply_shell_btn.is_sensitive());
-            // A late wallpaper refresh may carry a stale shell and user.
+            // A late wallpaper refresh cannot carry a stale shell or identity.
             sample.login_shell = "/usr/bin/zsh".into();
             sample.uid = 3103;
-            greeter(&sample);
-            assert!(widgets.sync_wp_btn.is_sensitive());
+            greeter(available);
+            assert!(widgets.greeter.sync.is_sensitive());
             assert_eq!(widgets.uid_val_lbl.text().as_str(), "2102");
             assert_eq!(widgets.shell_val_lbl.text().as_str(), "/bin/sh");
             assert_eq!(controls.selected(), Some(0));
@@ -121,14 +125,14 @@ fn shell_controls_are_safe_bounded_and_independent_of_greeter_refresh() {
             assert!(widgets.groups_flow.child_at_index(32).is_some());
             assert!(widgets.groups_flow.child_at_index(33).is_none());
             let read_only = layout::build_card_layout(true, loc);
-            apply::greeter(true, loc, &read_only)(&sample);
+            read_only.greeter.projection(true, loc)(available);
             let locked = Controls::new(&read_only);
             locked.display("/bin/sh", &paths);
             locked.sync(false, false, true, true);
             assert!(!read_only.shell_dropdown.is_sensitive());
             assert!(!read_only.apply_shell_btn.is_sensitive());
             assert!(!read_only.undo_shell_btn.is_visible());
-            assert!(!read_only.sync_wp_btn.is_sensitive());
+            assert!(!read_only.greeter.sync.is_sensitive());
             assert!(read_only.reload_shell_btn.is_sensitive());
             for undo in [false, true] {
                 let dialog = confirmation(loc, "alex", 2102, "/bin/sh", "/usr/bin/fish", undo);
@@ -152,7 +156,7 @@ fn shell_controls_are_safe_bounded_and_independent_of_greeter_refresh() {
             drop(widgets);
             assert!(weak.upgrade().is_none());
             identity(&sample);
-            greeter(&sample);
+            greeter(available);
             controls.display("/bin/sh", &paths);
             eprintln!("LOGIN_SHELL_GTK_COMPLETED {loc:?} min={min}");
         }

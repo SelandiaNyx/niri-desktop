@@ -123,6 +123,7 @@ fn service_error(error: PkexecError) -> ServiceError {
         PkexecError::CommandFailed { code: 4, .. } => ServiceError::Changed,
         PkexecError::CommandFailed { code: 5, .. } => ServiceError::Denied,
         PkexecError::CommandFailed { code: 6, .. } => ServiceError::Timeout,
+        PkexecError::CommandFailed { code: 7, .. } => ServiceError::Protected,
         PkexecError::CommandFailed { .. } | PkexecError::Io(_) => ServiceError::Unverified,
         other => other.into(),
     }

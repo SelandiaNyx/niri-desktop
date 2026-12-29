@@ -5,6 +5,8 @@
 //! `SurfaceIdleInhibitor`, and `IdleWatcher`. Does NOT own the background Tokio bridge thread
 //! ([`super::idle_handle`]), gamma LUT control ([`super::gamma`]), or blur regions ([`super::blur`]).
 
+mod publish;
+
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::time::Duration;
@@ -19,8 +21,7 @@ use crate::official::ext_idle_notify_v1::{
     ext_idle_notifier_v1::ExtIdleNotifierV1,
 };
 use crate::official::zwp_idle_inhibit_v1::{
-    zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1,
-    zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
+    zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
 };
 
 use super::EffectsError;
@@ -157,12 +158,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for IdleWaylandState {
         {
             match interface.as_str() {
                 "wl_seat" if state.seat.is_none() => {
-                    state.seat = Some(registry.bind::<wl_seat::WlSeat, _, _>(
-                        name,
-                        version.min(8),
-                        qh,
-                        (),
-                    ));
+                    state.seat =
+                        Some(registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(8), qh, ()));
                 }
                 "wl_compositor" if state.compositor.is_none() => {
                     state.compositor = Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
@@ -173,12 +170,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for IdleWaylandState {
                     ));
                 }
                 "wl_shm" if state.shm.is_none() => {
-                    state.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(
-                        name,
-                        version.min(1),
-                        qh,
-                        (),
-                    ));
+                    state.shm =
+                        Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ()));
                 }
                 "ext_idle_notifier_v1" if state.idle_notifier.is_none() => {
                     state.idle_notifier = Some(registry.bind::<ExtIdleNotifierV1, _, _>(
@@ -215,12 +208,21 @@ delegate_noop!(IdleWaylandState: ZwpIdleInhibitorV1);
 impl Dispatch<ExtIdleNotificationV1, IdleStage> for IdleWaylandState {
     fn event(
         state: &mut Self,
-        _proxy: &ExtIdleNotificationV1,
+        proxy: &ExtIdleNotificationV1,
         event: ext_idle_notification_v1::Event,
         stage: &IdleStage,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        // An old registration may already have queued an event when the
+        // schedule changed. Its stage name alone is not a current identity.
+        if !state
+            .active_notifications
+            .iter()
+            .any(|item| item.id() == proxy.id())
+        {
+            return;
+        }
         match event {
             ext_idle_notification_v1::Event::Idled => state.events.push(IdleEvent::Idled(*stage)),
             ext_idle_notification_v1::Event::Resumed => {
@@ -327,12 +329,9 @@ impl IdleWatcher {
         self.conn.as_fd()
     }
 
-    /// Atomically replace all registered idle notifications with `configs`.
+    /// Publish a replacement only after queuing all the new subscriptions.
     pub fn set_timeouts(&mut self, configs: &[IdleTimeoutConfig]) -> Result<(), EffectsError> {
-        for old in self.state.active_notifications.drain(..) {
-            old.destroy();
-        }
-
+        let mut next = Vec::with_capacity(configs.len());
         let seat = self
             .state
             .seat
@@ -353,11 +352,14 @@ impl IdleWatcher {
             } else {
                 notifier.get_idle_notification(ms, seat, &self.qh, cfg.stage)
             };
-            self.state.active_notifications.push(notif);
+            next.push(notif);
         }
-
-        self.conn.flush()?;
-        Ok(())
+        publish::replace(
+            &mut self.state.active_notifications,
+            next,
+            || self.conn.flush().map_err(EffectsError::from),
+            |old| old.destroy(),
+        )
     }
 
     /// Create an inhibitor handle bound to a caller-owned `wl_surface` (e.g. Spatial Rail surface).

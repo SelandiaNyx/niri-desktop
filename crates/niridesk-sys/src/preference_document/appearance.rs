@@ -5,7 +5,6 @@
 
 use super::{Document, File, fields};
 use crate::AppearanceConfigFile;
-use niridesk_config::proof;
 use serde_json::Value;
 use std::{
     io::{self, ErrorKind},
@@ -15,7 +14,7 @@ use std::{
 // Audio amplification shares the historic file but has independent consequences.
 // The visual editor owns appearance, placement, fonts and icon preferences,
 // not changes to sound amplification or unrecognized extension keys.
-const EDITABLE: &[&str] = &[
+pub(super) const EDITABLE: &[&str] = &[
     "preset",
     "color_mode",
     "eye_care",
@@ -94,6 +93,26 @@ impl AppearanceDocument {
         &self.values
     }
 
+    pub(crate) fn belongs_to(&self, root: &Path) -> bool {
+        self.document.root == root
+    }
+
+    /// Creating the first private publication journal can itself create
+    /// the state root. Tolerate only that transition while the appearance
+    /// file remains absent. An actual document always requires an exact CAS.
+    pub(crate) fn check_publication_source(&self) -> io::Result<()> {
+        if self.document.root_id.is_none()
+            && self.document.snapshot.is_none()
+            && Self::open_in(&self.document.root)?
+                .document
+                .snapshot
+                .is_none()
+        {
+            return Ok(());
+        }
+        self.check_current()
+    }
+
     pub fn check_current(&self) -> io::Result<()> {
         self.document.check_current()
     }
@@ -102,18 +121,7 @@ impl AppearanceDocument {
     /// remain the filesystem and the existing peer credential checks. This
     /// fingerprint is a freshness check, never a capability or an identity.
     pub fn revision(&self) -> [u8; 32] {
-        let name = File::Appearance.name();
-        let scope = proof::scope_key(name, &self.document.root.join(name));
-        let version = proof::version(&scope, self.document.snapshot.as_ref());
-        let mut state = ring::digest::Context::new(&ring::digest::SHA256);
-        state.update(version.as_bytes());
-        if let Some((dev, ino)) = self.document.root_id {
-            state.update(&dev.to_be_bytes());
-            state.update(&ino.to_be_bytes());
-        }
-        let mut out = [0; 32];
-        out.copy_from_slice(state.finish().as_ref());
-        out
+        self.document.revision()
     }
 
     /// Studio computes a delta between two control projections. Unchanged
@@ -140,6 +148,28 @@ impl AppearanceDocument {
     /// GTK thread. It opens this document later on its serialized worker, so
     /// the expected fields must still match even before the file-level CAS.
     pub fn compare_fields(&self, changes: &[(&str, &Value, &Value)]) -> io::Result<Self> {
+        self.apply_fields(changes, None)
+    }
+
+    /// Only a polarity change may originate from the day/night scheduler.
+    /// Recheck the plan again while holding the shared state root lock.
+    pub fn compare_scheduled_color(
+        &self,
+        revision: [u8; 32],
+        before: &Value,
+        after: &Value,
+    ) -> io::Result<Self> {
+        if !matches!(after.as_str(), Some("dark" | "light")) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.apply_fields(&[("color_mode", before, after)], Some(revision))
+    }
+
+    fn apply_fields(
+        &self,
+        changes: &[(&str, &Value, &Value)],
+        plan: Option<[u8; 32]>,
+    ) -> io::Result<Self> {
         let effective = serde_json::to_value(self.values())?;
         let mut serialized = Vec::new();
         for (index, &(key, old, next)) in changes.iter().enumerate() {
@@ -184,7 +214,7 @@ impl AppearanceDocument {
                 return Err(ErrorKind::InvalidInput.into());
             }
         }
-        Self::from_document(self.document.patch(&serialized)?)
+        Self::from_document(self.document.patch_if_current(&serialized, plan)?)
     }
 
     pub fn undo_preview(&self) -> Option<&AppearanceConfigFile> {

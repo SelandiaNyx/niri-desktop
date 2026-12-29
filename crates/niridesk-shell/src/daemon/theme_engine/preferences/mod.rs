@@ -72,10 +72,13 @@ impl Queue {
 }
 
 impl ShellCoordinator {
-    pub(in crate::daemon) fn persist_preferences(&mut self, edits: Edits) {
+    pub(in crate::daemon) fn persist_preferences(&mut self, mut edits: Edits) {
         if self.model.ephemeral || edits.is_empty() {
             return;
         }
+        // Never coalesce an automatic transition with a later manual
+        // choice. Only the former depends on a live schedule revision.
+        edits.schedule = super::solar_scheduler::applying_revision();
         self.preferences.reload.advance();
         let Some(slot) = self.preferences.offer(edits) else {
             return;
@@ -88,7 +91,12 @@ impl ShellCoordinator {
                 document::persist(&niridesk_sys::state_root_dir(), edits)
             },
             |coord, result| {
-                if let Err(error) = result {
+                if matches!(result,Ok(false)) {
+                    coord.borrow().storage_warning(
+                        "外观已保存，部分应用未同步。请在应用主题中核对。",
+                        "Appearance saved. Some apps could not update. Check Theme Sync.",
+                    );
+                } else if let Err(error) = result {
                     tracing::warn!(kind = ?error.kind(), "shell preference update failed");
                     coord.borrow().storage_warning(
                         "设置仅在本次会话生效。请重新载入配置后再试。",

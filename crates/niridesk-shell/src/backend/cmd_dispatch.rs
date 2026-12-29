@@ -119,11 +119,7 @@ pub(super) async fn dispatch_backend_command(
         }
         BackendCommand::ReloadPowerTimers => {
             if !rt.ephemeral {
-                rt.telemetry.reload_power_timers(
-                    rt.dbus.logind_cloned(),
-                    &rt.locker,
-                    &mut rt.bg_tasks,
-                );
+                rt.telemetry.reload_power_timers();
             }
         }
         BackendCommand::ReloadPerformancePolicy => rt.telemetry.reload_performance_policy(),

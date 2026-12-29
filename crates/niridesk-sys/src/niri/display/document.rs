@@ -14,33 +14,7 @@ pub(super) const DISPLAY_FILE: &str = "conf/display-settings.kdl";
 const LEGACY_HEADER: &str = "// Managed by NiriDesk Studio — validated via `niri validate -c`";
 
 pub(super) fn parse(text: &str) -> Checked<KdlDocument> {
-    // kdl v1's nom parser recurses into child nodes, slash-dashes, and
-    // *each* slash or star inside a block comment. Bound all three before
-    // calling it, even if that conservatively counts tokens in a string.
-    if text.len() > MAX_BYTES || text.contains('\0') {
-        return Err(Error::Configuration);
-    }
-    let blocks = text.matches('{').count();
-    let omitted = text.matches("/-").count();
-    let comment = text.contains("/*");
-    if blocks > 128 || omitted > 32 || comment && text.matches(['/', '*']).count() > 256 {
-        return Err(Error::Configuration);
-    }
-    let parse = || text.parse().map_err(|_| Error::Configuration);
-    if blocks + omitted <= 4 && !comment {
-        return parse();
-    }
-    // Worker stacks are small and nom expands considerably in debug builds.
-    // Reserve a temporary larger stack for complex files only. A failed
-    // thread spawn disables this editor instead of aborting the desktop.
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .stack_size(32 * 1024 * 1024)
-            .spawn_scoped(scope, parse)
-            .map_err(|_| Error::Configuration)?
-            .join()
-            .map_err(|_| Error::Configuration)?
-    })
+    crate::niri::includes::parse(text).map_err(|_| Error::Configuration)
 }
 
 pub(super) fn check_root(text: &str) -> Checked<KdlDocument> {

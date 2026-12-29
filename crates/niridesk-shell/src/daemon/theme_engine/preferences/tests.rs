@@ -369,3 +369,31 @@ fn a_later_failed_request_never_suppresses_an_earlier_verified_language_save() {
     assert!(!queue.accept_clock(first));
     assert!(!queue.accept_clock(newer));
 }
+
+#[test]
+fn queued_transition_keeps_a_separate_manual_successor_when_plan_is_disabled() {
+    use niridesk_sys::{DayNightDocument, DayNightMode, DayNightSettings};
+    let dir = Fixture::new();
+    let active = DayNightDocument::open_in(&dir.0)
+        .unwrap()
+        .save(DayNightSettings {
+            mode: DayNightMode::FixedClock,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut automatic = Edits::appearance();
+    automatic.schedule = Some(active.revision());
+    automatic.set("color_mode", "dark", "light");
+    let mut manual = Edits::appearance();
+    manual.set("color_mode", "light", "dark");
+    manual.set("font_size", 11u32, 12u32);
+    let mut queue = Queue::default();
+    let first = queue.offer(automatic).unwrap();
+    let next = queue.offer(manual).unwrap();
+    active.save(DayNightSettings::default()).unwrap();
+    assert!(persist(&dir.0, first.lock().unwrap().take().unwrap()).is_err());
+    assert!(!dir.0.join("appearance.json").exists());
+    let later = next.lock().unwrap().take().unwrap();
+    assert!(later.schedule.is_none());
+    assert_eq!(later.appearance_fields().unwrap().len(), 2);
+}

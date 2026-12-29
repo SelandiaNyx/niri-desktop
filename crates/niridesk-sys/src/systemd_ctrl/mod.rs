@@ -32,7 +32,10 @@ pub use transaction::{
     prepare_service_undo, prepare_timer_run,
 };
 pub(crate) use transaction::{
-    apply_remote_action, apply_service_action_guarded, review_remote_action, review_remote_undo,
+    apply_container_service, apply_firewall_service, apply_remote_action,
+    apply_service_action_guarded, container_receipt, review_container_action,
+    review_container_undo, review_firewall_action, review_firewall_undo, review_remote_action,
+    review_remote_undo,
 };
 pub use transport::ServiceError;
 pub(crate) use transport::read as read_systemctl;

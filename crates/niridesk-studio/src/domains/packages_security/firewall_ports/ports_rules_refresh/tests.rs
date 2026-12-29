@@ -79,18 +79,19 @@ fn firewall_four_state_badges_empty_messages_and_errors_are_distinct_and_pure() 
         let d_loc = to_design_locale(loc);
 
         // 1. Unavailable (`None` stays unavailable with no CSS tone even if `active` is true).
-        let (unavail_off, cls_off) = firewall_state_badge_spec(FirewallBackendKind::None, false, loc);
+        let (unavail_off, cls_off) =
+            firewall_state_badge_spec(FirewallBackendKind::None, false, loc);
         let (unavail_on, cls_on) = firewall_state_badge_spec(FirewallBackendKind::None, true, loc);
         assert_eq!(unavail_off, unavail_on);
         assert_eq!(cls_off, None);
         assert_eq!(cls_on, None);
 
-        // 2. Active (`Ufw` and `Firewalld` both render OK badge).
+        // UFW file state cannot prove that live rules are loaded.
         let (ufw_on, ufw_on_cls) = firewall_state_badge_spec(FirewallBackendKind::Ufw, true, loc);
         let (fwd_on, fwd_on_cls) =
             firewall_state_badge_spec(FirewallBackendKind::Firewalld, true, loc);
-        assert_eq!(ufw_on, fwd_on);
-        assert_eq!(ufw_on_cls, Some("nd-badge-ok"));
+        assert_ne!(ufw_on, fwd_on);
+        assert_eq!(ufw_on_cls, None);
         assert_eq!(fwd_on_cls, Some("nd-badge-ok"));
 
         // 3 & 4. Inactive (`Ufw` and `Firewalld` render warn badge and backend-specific guidance).
@@ -98,8 +99,8 @@ fn firewall_four_state_badges_empty_messages_and_errors_are_distinct_and_pure() 
             firewall_state_badge_spec(FirewallBackendKind::Ufw, false, loc);
         let (fwd_off, fwd_off_cls) =
             firewall_state_badge_spec(FirewallBackendKind::Firewalld, false, loc);
-        assert_eq!(ufw_off, fwd_off);
-        assert_eq!(ufw_off_cls, Some("nd-badge-warn"));
+        assert_ne!(ufw_off, fwd_off);
+        assert_eq!(ufw_off_cls, None);
         assert_eq!(fwd_off_cls, Some("nd-badge-warn"));
 
         assert_ne!(unavail_off, ufw_on);
@@ -118,7 +119,7 @@ fn firewall_four_state_badges_empty_messages_and_errors_are_distinct_and_pure() 
         assert_ne!(msg_ufw_off, msg_fwd_off);
         assert_ne!(msg_ufw_off, msg_ufw_on);
         assert_ne!(msg_fwd_off, msg_fwd_on);
-        assert_eq!(msg_ufw_on, msg_fwd_on);
+        assert_ne!(msg_ufw_on, msg_fwd_on);
         assert_eq!(msg_ufw_on, msg_none_off);
         assert_eq!(msg_none_off, msg_none_on);
 
@@ -153,7 +154,11 @@ fn firewall_four_state_badges_empty_messages_and_errors_are_distinct_and_pure() 
 fn sanitize_rule_display_text_strips_all_17_bidi_c0_c1_and_respects_scalar_cap() {
     for ch in ALL_17_BIDI_CHARS {
         let wrapped = format!("a{ch}b");
-        assert_eq!(sanitize_rule_display_text(&wrapped, 16), "ab", "char {ch:?}");
+        assert_eq!(
+            sanitize_rule_display_text(&wrapped, 16),
+            "ab",
+            "char {ch:?}"
+        );
         assert_eq!(sanitize_rule_display_text(&ch.to_string(), 16), "");
     }
 
@@ -167,7 +172,10 @@ fn sanitize_rule_display_text_strips_all_17_bidi_c0_c1_and_respects_scalar_cap()
         sanitize_rule_display_text("a\x00\x07\x0B\x0C\x1B\x7F\u{0085}\u{009B}b", 64),
         "a b"
     );
-    assert_eq!(sanitize_rule_display_text(" \r\n\t\u{00A0}\u{202E}\x07 ", 32), "");
+    assert_eq!(
+        sanitize_rule_display_text(" \r\n\t\u{00A0}\u{202E}\x07 ", 32),
+        ""
+    );
     assert_eq!(sanitize_rule_display_text("443/tcp", 0), "");
 
     // Truncation appends `'…'` and trims any trailing space immediately before it.
@@ -190,7 +198,10 @@ fn parse_firewall_port_input_handles_boundaries_and_malformed_strings() {
     assert_eq!(parse_firewall_port_input("0080"), Ok(80));
 
     for empty in ["", "   ", "\t\r\n"] {
-        assert_eq!(parse_firewall_port_input(empty), Err(FirewallPortInputError::Empty));
+        assert_eq!(
+            parse_firewall_port_input(empty),
+            Err(FirewallPortInputError::Empty)
+        );
     }
     for range_like in ["80:90", "80-90", ":80", "80-", "-1", "8000-8000"] {
         assert_eq!(
@@ -250,7 +261,13 @@ fn classify_delete_and_polkit_arg_builders_reject_malformed_targets() {
     assert!(build_delete_ufw_rule_args(5).is_err());
 
     // Valid firewalld targets pass both classification and Polkit arg construction.
-    for valid in ["443/tcp", "53/udp", "8000-8010/tcp", "service:ssh", "service:mdns"] {
+    for valid in [
+        "443/tcp",
+        "53/udp",
+        "8000-8010/tcp",
+        "service:ssh",
+        "service:mdns",
+    ] {
         assert_eq!(
             classify_firewall_rule_delete(FirewallBackendKind::Firewalld, &mk_rule(None, valid)),
             FirewallRuleDeleteKind::Firewalld(valid.to_string()),
@@ -284,14 +301,23 @@ fn classify_delete_and_polkit_arg_builders_reject_malformed_targets() {
             FirewallRuleDeleteKind::FirewalldUnsupported,
             "bad={bad:?}"
         );
-        assert!(build_delete_firewalld_port_rule_args(bad).is_err(), "bad={bad:?}");
+        assert!(
+            build_delete_firewalld_port_rule_args(bad).is_err(),
+            "bad={bad:?}"
+        );
     }
 
     // Apply-rule arg builder validates backend, port bounds, and lowercase tcp/udp proto.
-    assert!(build_apply_firewall_port_rule_args(FirewallBackendKind::None, 80, "tcp", true).is_err());
+    assert!(
+        build_apply_firewall_port_rule_args(FirewallBackendKind::None, 80, "tcp", true).is_err()
+    );
     assert!(build_apply_firewall_port_rule_args(FirewallBackendKind::Ufw, 0, "tcp", true).is_err());
-    assert!(build_apply_firewall_port_rule_args(FirewallBackendKind::Ufw, 80, "TCP", true).is_err());
-    assert!(build_apply_firewall_port_rule_args(FirewallBackendKind::Ufw, 80, "sctp", true).is_err());
+    assert!(
+        build_apply_firewall_port_rule_args(FirewallBackendKind::Ufw, 80, "TCP", true).is_err()
+    );
+    assert!(
+        build_apply_firewall_port_rule_args(FirewallBackendKind::Ufw, 80, "sctp", true).is_err()
+    );
     assert!(
         build_apply_firewall_port_rule_args(FirewallBackendKind::Firewalld, 443, "udp", false)
             .is_ok()
@@ -359,8 +385,15 @@ To                         Action      From
         "22/tcp 53/udp 8000-8010/tcp 443/sctp 0/tcp 65536/tcp 9000-8000/tcp 1-2-3/tcp 80/icmp 80/TCP bad -1/tcp 22/tcp\u{202E}",
     );
     let targets: Vec<&str> = fwd_rules.iter().map(|r| r.target.as_str()).collect();
-    assert_eq!(targets, vec!["22/tcp", "53/udp", "8000-8010/tcp", "443/sctp"]);
-    assert!(fwd_rules.iter().all(|r| r.rule_num.is_none() && r.action == "ALLOW"));
+    assert_eq!(
+        targets,
+        vec!["22/tcp", "53/udp", "8000-8010/tcp", "443/sctp"]
+    );
+    assert!(
+        fwd_rules
+            .iter()
+            .all(|r| r.rule_num.is_none() && r.action == "ALLOW")
+    );
 }
 
 #[test]
@@ -373,7 +406,10 @@ fn sanitize_rule_display_text_exhaustively_covers_65_controls_18_ws_and_saturati
         ctrl_count += 1;
         // Matches canonical `niridesk_sys::text_sanitize::sanitize_single_line`:
         // `is_whitespace()` is checked before `is_control()`, collapsing VT/FF/NEL too.
-        let expected = if matches!(ch, '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}') {
+        let expected = if matches!(
+            ch,
+            '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}'
+        ) {
             "a b"
         } else {
             "ab"
@@ -388,13 +424,24 @@ fn sanitize_rule_display_text_exhaustively_covers_65_controls_18_ws_and_saturati
 
     for ws in ALL_18_NON_CONTROL_UNICODE_WS {
         assert!(ws.is_whitespace() && !ws.is_control(), "ws {ws:?}");
-        assert_eq!(sanitize_rule_display_text(&format!("a{ws}b"), 16), "a b", "ws {ws:?}");
-        assert_eq!(sanitize_rule_display_text(&format!("{ws}a{ws}"), 16), "a", "ws trim {ws:?}");
+        assert_eq!(
+            sanitize_rule_display_text(&format!("a{ws}b"), 16),
+            "a b",
+            "ws {ws:?}"
+        );
+        assert_eq!(
+            sanitize_rule_display_text(&format!("{ws}a{ws}"), 16),
+            "a",
+            "ws trim {ws:?}"
+        );
     }
 
     assert_eq!(sanitize_rule_display_text("🦀🔥", 1), "…");
     assert_eq!(sanitize_rule_display_text("ok\u{202E}!", usize::MAX), "ok!");
-    assert_eq!(sanitize_rule_display_text("a\u{200B}\u{202E}b\x07", 2), "ab");
+    assert_eq!(
+        sanitize_rule_display_text("a\u{200B}\u{202E}b\x07", 2),
+        "ab"
+    );
     assert_eq!(sanitize_rule_display_text("a b", 2), "a…");
 }
 
@@ -420,7 +467,12 @@ fn parse_firewall_port_input_handles_unicode_ws_overflow_and_leading_zeros() {
 
 #[test]
 fn listening_port_helpers_handle_ipv6_owner_fallbacks_sorting_and_locale_purity() {
-    let mk_port = |local_addr: &str, port: u16, proto: &str, is_public_bind: bool, name: &str, pid: Option<u32>| {
+    let mk_port = |local_addr: &str,
+                   port: u16,
+                   proto: &str,
+                   is_public_bind: bool,
+                   name: &str,
+                   pid: Option<u32>| {
         ListeningPortInfo {
             proto: proto.into(),
             local_addr: local_addr.into(),
@@ -431,10 +483,22 @@ fn listening_port_helpers_handle_ipv6_owner_fallbacks_sorting_and_locale_purity(
         }
     };
 
-    assert_eq!(format_listening_endpoint(&mk_port("0.0.0.0", 0, "tcp", true, "", None)), "0.0.0.0:0");
-    assert_eq!(format_listening_endpoint(&mk_port("::", 65535, "tcp", true, "", None)), "[::]:65535");
-    assert_eq!(format_listening_endpoint(&mk_port("[::1]", 443, "udp", false, "", None)), "[::1]:443");
-    assert_eq!(format_listening_endpoint(&mk_port("fe80::1", 53, "udp", false, "", None)), "[fe80::1]:53");
+    assert_eq!(
+        format_listening_endpoint(&mk_port("0.0.0.0", 0, "tcp", true, "", None)),
+        "0.0.0.0:0"
+    );
+    assert_eq!(
+        format_listening_endpoint(&mk_port("::", 65535, "tcp", true, "", None)),
+        "[::]:65535"
+    );
+    assert_eq!(
+        format_listening_endpoint(&mk_port("[::1]", 443, "udp", false, "", None)),
+        "[::1]:443"
+    );
+    assert_eq!(
+        format_listening_endpoint(&mk_port("fe80::1", 53, "udp", false, "", None)),
+        "[fe80::1]:53"
+    );
 
     let mut ports = vec![
         mk_port("127.0.0.1", 80, "tcp", false, "nginx", Some(10)),
@@ -457,13 +521,32 @@ fn listening_port_helpers_handle_ipv6_owner_fallbacks_sorting_and_locale_purity(
         ]
     );
 
-    assert_eq!(format_process_owner(&mk_port("0.0.0.0", 22, "tcp", true, "   ", Some(42)), UiLocale::EnUs), ("PID 42".into(), true));
-    assert_eq!(format_process_owner(&mk_port("0.0.0.0", 22, "tcp", true, "sshd", None), UiLocale::ZhCn), ("sshd".into(), true));
-    assert_eq!(format_process_owner(&mk_port("0.0.0.0", 22, "tcp", true, "sshd", Some(7)), UiLocale::EnUs), ("sshd · PID 7".into(), true));
+    assert_eq!(
+        format_process_owner(
+            &mk_port("0.0.0.0", 22, "tcp", true, "   ", Some(42)),
+            UiLocale::EnUs
+        ),
+        ("PID 42".into(), true)
+    );
+    assert_eq!(
+        format_process_owner(
+            &mk_port("0.0.0.0", 22, "tcp", true, "sshd", None),
+            UiLocale::ZhCn
+        ),
+        ("sshd".into(), true)
+    );
+    assert_eq!(
+        format_process_owner(
+            &mk_port("0.0.0.0", 22, "tcp", true, "sshd", Some(7)),
+            UiLocale::EnUs
+        ),
+        ("sshd · PID 7".into(), true)
+    );
 
     for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
         let d_loc = to_design_locale(loc);
-        let (owner, known) = format_process_owner(&mk_port("0.0.0.0", 22, "tcp", true, "", None), loc);
+        let (owner, known) =
+            format_process_owner(&mk_port("0.0.0.0", 22, "tcp", true, "", None), loc);
         assert!(!known);
         assert_eq!(validate_single_language_copy(d_loc, &owner), Ok(()));
         let (pub_badge, loop_badge) = format_ports_exposure_badges(usize::MAX, 0, loc);
@@ -477,8 +560,13 @@ fn firewall_arg_builders_and_parsers_handle_max_boundaries_and_empty_inputs() {
     assert!(build_delete_ufw_rule_args(1).is_err());
     assert!(build_delete_ufw_rule_args(u32::MAX).is_err());
     assert!(build_apply_firewall_port_rule_args(FirewallBackendKind::Ufw, 1, "tcp", true).is_ok());
-    assert!(build_apply_firewall_port_rule_args(FirewallBackendKind::Ufw, 65535, "udp", false).is_ok());
-    assert!(build_apply_firewall_port_rule_args(FirewallBackendKind::Firewalld, 65535, "tcp", true).is_ok());
+    assert!(
+        build_apply_firewall_port_rule_args(FirewallBackendKind::Ufw, 65535, "udp", false).is_ok()
+    );
+    assert!(
+        build_apply_firewall_port_rule_args(FirewallBackendKind::Firewalld, 65535, "tcp", true)
+            .is_ok()
+    );
 
     for raw in ["", "   \r\n\t  "] {
         let ufw = parse_ufw_status_numbered(raw);
@@ -500,5 +588,14 @@ fn firewall_arg_builders_and_parsers_handle_max_boundaries_and_empty_inputs() {
 
     let fwd_edge = parse_firewalld_list_ports("1/tcp 65535/udp 80/dccp 80/dccp 65535-65535/tcp");
     let fwd_targets: Vec<&str> = fwd_edge.iter().map(|r| r.target.as_str()).collect();
-    assert_eq!(fwd_targets, vec!["1/tcp", "65535/udp", "80/dccp", "80/dccp", "65535-65535/tcp"]);
+    assert_eq!(
+        fwd_targets,
+        vec![
+            "1/tcp",
+            "65535/udp",
+            "80/dccp",
+            "80/dccp",
+            "65535-65535/tcp"
+        ]
+    );
 }

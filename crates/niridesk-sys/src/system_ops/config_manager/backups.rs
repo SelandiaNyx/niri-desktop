@@ -1,77 +1,17 @@
-//! Backup creation/pruning, Polkit staging files, and `/etc` path safety guards for `config_manager`.
+//! Backup creation/pruning and `/etc` path safety guards for `config_manager`.
 //!
-//! - **Managed paths**: `$XDG_STATE_HOME/niridesk/config-backups/<spec_id>/` and `0o700` staged Polkit temp files.
+//! - **Managed paths**: `$XDG_STATE_HOME/niridesk/config-backups/<spec_id>/`.
 //! - **Explicitly does NOT touch**: Config catalog definitions (`catalog/`) or syntax parsers (`validators/`).
 //! - **Safety invariants**: Rejects symlinked private dirs, symlinked targets, and sensitive auth paths.
 
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{ConfigBackupMeta, MAX_CONFIG_BACKUPS_PER_SPEC, SystemOpsError};
 use crate::system_ops::current_unix_ms;
 
 pub(super) const MAX_BACKUP_DIR_SCAN_ITEMS: usize = 1024;
 const MAX_BACKUP_SPEC_DIR_CHARS: usize = 128;
-
-pub struct StagedPolkitFile {
-    stage_dir: PathBuf,
-    pub(crate) file_path: PathBuf,
-}
-
-impl Drop for StagedPolkitFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.stage_dir);
-    }
-}
-
-pub fn write_staged_polkit_file(content: &[u8]) -> Result<StagedPolkitFile, SystemOpsError> {
-    static POLKIT_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
-    let base = crate::fs_safe::private_runtime_or_temp_dir("polkit-stage")?;
-    let pid = std::process::id();
-    let ts_ms = current_unix_ms();
-
-    for _ in 0..32 {
-        let seq = POLKIT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let stage_dir = base.join(format!("niridesk-polkit-stage-{pid}-{ts_ms}-{seq}"));
-        match fs::DirBuilder::new().mode(0o700).create(&stage_dir) {
-            Ok(()) => {
-                let file_path = stage_dir.join("payload.conf");
-                let mut f = match fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(&file_path)
-                {
-                    Ok(file) => file,
-                    Err(e) => {
-                        let _ = fs::remove_dir_all(&stage_dir);
-                        return Err(SystemOpsError::Io(e));
-                    }
-                };
-                if let Err(e) = f.write_all(content).and_then(|()| f.sync_all()) {
-                    let _ = fs::remove_dir_all(&stage_dir);
-                    return Err(SystemOpsError::Io(e));
-                }
-                let staged = StagedPolkitFile {
-                    stage_dir,
-                    file_path,
-                };
-                super::validate_staged_polkit_file(&staged.file_path)?;
-                return Ok(staged);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(SystemOpsError::Io(e)),
-        }
-    }
-    Err(SystemOpsError::Io(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "exhausted unique Polkit staging dir attempts",
-    )))
-}
 
 pub fn create_config_backup_bytes(
     backups_root: &Path,

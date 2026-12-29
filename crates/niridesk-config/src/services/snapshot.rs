@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use super::{
     InstallProof, ServiceError, SystemdUnitAction, is_valid_systemd_unit_name, protects_session,
-    requires_remote_review, template_name,
+    requires_firewall_review, requires_remote_review, template_name,
 };
 use serde::Serialize;
 
@@ -171,12 +171,22 @@ pub fn parse_show(target: &Target, raw: &str) -> Result<Snapshot, ServiceError> 
             return Err(ServiceError::Package);
         }
     }
+    let guarded = |name: &str| {
+        requires_remote_review(name, target.user) || requires_firewall_review(name, target.user)
+    };
     let touches_session = |key: &str| {
         fields.get(key).is_some_and(|s| {
             s.split_ascii_whitespace().any(|name| {
                 session_target(name)
                     || protects_session(name, target.user, Stop)
                     || requires_remote_review(name, target.user)
+                    || super::container::indirect(target,name,false)
+                    // The packaged firewalld unit always conflicts with
+                    // iptables/ipset/ebtables, even when absent. Only its
+                    // dedicated gate proves all competitors inactive.
+                    || (requires_firewall_review(name,target.user)&&
+                        !(key=="Conflicts"&&target.unit=="firewalld.service"
+                          &&target.package.as_deref()==Some("firewalld")))
             })
         })
     };
@@ -185,7 +195,8 @@ pub fn parse_show(target: &Target, raw: &str) -> Result<Snapshot, ServiceError> 
             s.split_ascii_whitespace().any(|name| {
                 transition_target(name)
                     || protects_session(name, target.user, Start)
-                    || requires_remote_review(name, target.user)
+                    || guarded(name)
+                    || super::container::indirect(target, name, false)
             })
         })
     });
@@ -200,15 +211,15 @@ pub fn parse_show(target: &Target, raw: &str) -> Result<Snapshot, ServiceError> 
         .get("Unit")
         .copied()
         .filter(|_| id.ends_with(".timer"));
-    // A differently named timer or socket may start a remote listener.
+    // A differently named timer or socket may activate a protected unit.
     // Refuse the association even if a malformed or stale Unit field and
     // Triggers disagree. The normal service list remains readable.
-    if timer_unit.is_some_and(|unit| requires_remote_review(unit, target.user))
-        || fields.get("Triggers").is_some_and(|names| {
-            names
-                .split_ascii_whitespace()
-                .any(|unit| requires_remote_review(unit, target.user))
-        })
+    let trigger_guard =
+        |name: &str| guarded(name) || super::container::indirect(target, name, true);
+    if timer_unit.is_some_and(trigger_guard)
+        || fields
+            .get("Triggers")
+            .is_some_and(|names| names.split_ascii_whitespace().any(trigger_guard))
     {
         return Err(ServiceError::Protected);
     }

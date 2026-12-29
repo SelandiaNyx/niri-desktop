@@ -33,6 +33,9 @@ use gtk4::prelude::*;
 use crate::domains::{DomainCoordinator, SubtabSpec, build_domain_frame, create_subtab_scroller};
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
+// Reuse only the bounded, literal preview pane. Each feature owns its
+// target policy, validation and commit callback.
+pub(crate) use config_editor::review_pane;
 pub(super) use subtabs::subtab_specs;
 pub(super) use sync_hooks::{
     BoolTriggerSlot, ConfigsAuditHooks, VoidSyncHook,

@@ -76,11 +76,11 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
     StaticCardSpec {
         tab: StudioTab::ConfigsAudit,
         card_id: "kdl-snapshots",
-        zh: "配置快照管理与恢复出厂默认设置",
-        en: "Config Snapshots & Transactional Factory Defaults",
-        sub_zh: "创建与恢复时间点配置快照，或在保留显示器与硬件参数前提下恢复出厂默认",
-        sub_en: "Create or restore config snapshots and run transactional factory reset preserving monitor guards",
-        kw: "snapshot backup restore rollback factory reset default 快照 备份 恢复 回滚 出厂设置",
+        zh: "配置快照与恢复出厂设置",
+        en: "Config Snapshots & Factory Defaults",
+        sub_zh: "创建或还原配置快照，分组预览、重置和撤销外观、性能、夜灯、空闲计时及平铺偏好",
+        sub_en: "Take or restore snapshots. Preview, reset or undo appearance, performance, night light, idle timers and tiling.",
+        kw: "kdl snapshot snapshots backup restore rollback factory reset defaults preview undo 配置快照 备份 恢复 回滚 出厂设置 预览 撤销",
     },
     StaticCardSpec {
         tab: StudioTab::ConfigsAudit,

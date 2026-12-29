@@ -24,6 +24,7 @@
 pub mod atomic_io;
 pub mod im_media_monitors;
 pub mod niri_gtk_qt;
+pub mod publication;
 pub mod terminals_editors;
 
 use std::fs;

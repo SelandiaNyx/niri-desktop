@@ -258,7 +258,7 @@ pub(crate) fn is_safe_systemd_unit_name(unit: &str) -> bool {
 pub(crate) use config_manager::validate_ini_or_conf_text;
 pub(crate) use config_manager::{
     SPEC_ID_MODPROBE_BLACKLIST, SPEC_ID_MODULES_LOAD, create_config_backup_bytes,
-    validate_jsonc_text, write_staged_polkit_file,
+    validate_jsonc_text,
 };
 
 pub use bootstrap_tier::{
@@ -282,8 +282,8 @@ pub use gaming_and_affinity::{
     update_waydroid_lxc_cpuset_text, waydroid_cpu, waydroid_subapp_android_package,
 };
 pub use health_audit::{
-    AuditSeverity, FactoryResetOutcome, HealthAuditItem, SystemHealthAuditReport,
-    restore_factory_defaults_transactional, run_seven_layer_health_audit,
+    AuditSeverity, FactoryAction, FactoryIssue, FactoryItem, FactoryReview, FactoryScope, FactoryStatus, HealthAuditItem, SystemHealthAuditReport,
+    run_seven_layer_health_audit,
 };
 pub use kdl_and_prefs::{
     AppearanceConfigFile, DefaultAppRole, DesktopSettingsKdl, GesturesSettingsKdl,

@@ -256,12 +256,18 @@ pub(super) fn handle_reload_power_timers(
     rc_coord: &Rc<RefCell<ShellCoordinator>>,
 ) -> DaemonResponse {
     let guard = rc_coord.borrow();
-    if !guard.model.ephemeral {
-        guard.backend.send(BackendCommand::ReloadPowerTimers);
+    // A queued request has no compositor acknowledgement. Preserve the
+    // existing wire variant while making preview and backend failure explicit.
+    if guard.model.ephemeral {
+        return DaemonResponse::Ack { message: "power_timers_preview".into() };
     }
-    DaemonResponse::Ack {
-        message: "power timers reloaded".to_string(),
+    if guard.backend.cmd_tx.send(BackendCommand::ReloadPowerTimers).is_err() {
+        return DaemonResponse::Error {
+            code: ErrorCode::SubsystemUnavailable,
+            message: "power_timers_unavailable".into(),
+        };
     }
+    DaemonResponse::Ack { message: "power_timers_queued".into() }
 }
 
 pub(super) fn handle_reload_performance_policy(

@@ -23,7 +23,8 @@ path = "src/accounts_helper/main.rs"
 
 [dependencies]
 niridesk-fs = { workspace = true }
-rustix = { workspace = true, features = ["event", "process", "time"] }
+rustix = { workspace = true, features = ["event", "net", "process", "time"] }
+quick-xml = { workspace = true }
 ring = { workspace = true }
 zeroize = { workspace = true }
 serde = { workspace = true }

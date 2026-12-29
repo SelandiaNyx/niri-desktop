@@ -88,13 +88,11 @@ pub(in crate::daemon) fn handle_ipc_call(
         media_perf_theme::review_brightness(rc, key, select, tx);
         return None;
     }
-    let night = match request {
-        DaemonRequest::ReloadNightLight => Some(NightTask::Reload),
-        DaemonRequest::SetNightLight { enabled, kelvin } => Some(NightTask::Set { enabled, kelvin }),
-        DaemonRequest::NightLightToggle => Some(NightTask::Toggle),
-        _ => None,
-    };
-    if let Some(task) = night {
+    if let DaemonRequest::ReloadDayNightSchedule { revision, resume } = request {
+        crate::daemon::theme_engine::review_schedule(rc, revision, resume, Reply(reply.take()));
+        return None;
+    }
+    if let Some(task) = NightTask::from_request(&request) {
         rc.borrow_mut().queue_night(task, Reply(reply.take()));
         return None;
     }
@@ -474,7 +472,8 @@ pub(in crate::daemon) fn handle_ipc_request(
         }
         DaemonRequest::ToggleOverview => clock_cast_workspace::handle_toggle_overview(rc_coord),
         // Reload is supported only on the asynchronous, correlated route.
-        DaemonRequest::ReloadAppearance { .. } | DaemonRequest::ReloadNightLight => DaemonResponse::Error {
+        DaemonRequest::ReloadAppearance { .. } | DaemonRequest::ReloadDayNightSchedule { .. }
+        | DaemonRequest::ReloadNightLight => DaemonResponse::Error {
             code: niridesk_ipc::ErrorCode::SubsystemUnavailable,
             message: "reload_requires_reply".into(),
         },

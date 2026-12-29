@@ -166,27 +166,51 @@ pub(in crate::domains::packages_security) fn format_keyring_security_summary(
     use KeyringUnlockState::*;
     let (message, badge) = match audit.state {
         Unlocked => (
-            tr(loc, "登录密钥环当前已解锁。下次登录时的状态取决于登录方式。", "The login keyring is unlocked now. Its next state depends on how you sign in."),
+            tr(
+                loc,
+                "登录密钥环当前已解锁。下次登录时的状态取决于登录方式。",
+                "The login keyring is unlocked now. Its next state depends on how you sign in.",
+            ),
             tr(loc, "已解锁", "Unlocked"),
         ),
         Locked => (
-            tr(loc, "登录密钥环已锁定。下次可用账户密码登录，指纹无法提供密钥环所需的密码。", "The login keyring is locked. Try signing in with your password next time. A fingerprint cannot supply a keyring password."),
+            tr(
+                loc,
+                "登录密钥环已锁定。下次可用账户密码登录，指纹无法提供密钥环所需的密码。",
+                "The login keyring is locked. Try signing in with your password next time. A fingerprint cannot supply a keyring password.",
+            ),
             tr(loc, "已锁定", "Locked"),
         ),
         LoginCollectionMissing => (
-            tr(loc, "服务正在运行，未找到标准登录密钥环。其他密钥环可能仍可用。", "The service is running but no standard login keyring was found. Other keyrings may still be available."),
+            tr(
+                loc,
+                "服务正在运行，未找到标准登录密钥环。其他密钥环可能仍可用。",
+                "The service is running but no standard login keyring was found. Other keyrings may still be available.",
+            ),
             tr(loc, "未找到", "Not found"),
         ),
         ServiceInactive => (
-            tr(loc, "密钥环服务未运行。检查不会启动服务。", "The keyring service is inactive. This check does not start it."),
+            tr(
+                loc,
+                "密钥环服务未运行。检查不会启动服务。",
+                "The keyring service is inactive. This check does not start it.",
+            ),
             tr(loc, "未运行", "Inactive"),
         ),
         NotInstalled => (
-            tr(loc, "未检测到本机密钥环组件或正在运行的服务。", "No local keyring components or running service were detected."),
+            tr(
+                loc,
+                "未检测到本机密钥环组件或正在运行的服务。",
+                "No local keyring components or running service were detected.",
+            ),
             tr(loc, "未检测到", "Not detected"),
         ),
         Indeterminate => (
-            tr(loc, "无法核实登录密钥环的锁定状态，可稍后刷新。", "The login keyring state could not be verified. Try refreshing later."),
+            tr(
+                loc,
+                "无法核实登录密钥环的锁定状态，可稍后刷新。",
+                "The login keyring state could not be verified. Try refreshing later.",
+            ),
             tr(loc, "无法判定", "Unknown"),
         ),
     };

@@ -10,9 +10,8 @@ use super::rules_parse::{
     FirewallBackendKind, FirewallPortRule, FirewallRulesSnapshot, MAX_FIREWALL_RULES,
 };
 use super::{environment, probe_and_polkit, ufw};
-use crate::app_store_and_netsec::POLKIT_SHORT_TIMEOUT;
-use crate::polkit::{PkexecError, run_pkexec_strict_async};
 use crate::system_ops::SystemOpsError;
+use niridesk_config::firewall::{Action, Port as RulePort, Request};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum FirewallIssue {
@@ -70,6 +69,7 @@ pub(super) struct ScopeData {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FirewallView {
+    pub(super) revision: String,
     pub(super) backend: FirewallBackendKind,
     pub(super) active: bool,
     pub(super) issue: Option<FirewallIssue>,
@@ -168,7 +168,7 @@ impl FirewallView {
                 ensure_distinct(&keys, port, None)?;
                 keys.push(key.clone());
                 keys.sort_unstable();
-                (self.zone_edit(&scope.scope, &key, true)?, key)
+                (self.zone_edit(&scope.scope, true)?, key)
             }
         };
         if keys.len() > MAX_FIREWALL_RULES {
@@ -198,7 +198,7 @@ impl FirewallView {
                     let port = Port::parse(&key).ok_or(FirewallIssue::Protected)?;
                     ensure_distinct(&scope.keys, port, Some(row))?;
                 }
-                self.zone_edit(&scope.scope, &key, false)?
+                self.zone_edit(&scope.scope, false)?
             }
         };
         let mut keys = scope.keys.clone();
@@ -225,44 +225,17 @@ impl FirewallView {
             index,
             key,
             edit,
+            live_receipt: None,
         })
     }
 
-    fn zone_edit(
-        &self,
-        scope: &FirewallScope,
-        key: &str,
-        adding: bool,
-    ) -> Result<Edit, FirewallIssue> {
-        let (zone, saved) = match scope {
-            FirewallScope::Runtime(zone) if self.active => (zone, false),
-            FirewallScope::Permanent(zone) => (zone, true),
-            _ => return Err(FirewallIssue::Stale),
-        };
-        let (kind, target) = key
-            .strip_prefix("service:")
-            .map_or(("port", key), |s| ("service", s));
-        let command = |add| {
-            let mut argv = vec![
-                if self.active {
-                    "firewall-cmd"
-                } else {
-                    "firewall-offline-cmd"
-                }
-                .into(),
-            ];
-            if saved && self.active {
-                argv.push("--permanent".into());
-            }
-            argv.push(format!("--zone={zone}"));
-            let verb = if add { "add" } else { "remove" };
-            argv.push(format!("--{verb}-{kind}={target}"));
-            argv
-        };
+    fn zone_edit(&self, scope: &FirewallScope, adding: bool) -> Result<Edit, FirewallIssue> {
+        if matches!(scope, FirewallScope::Runtime(_)) && !self.active {
+            return Err(FirewallIssue::Stale);
+        }
         Ok(Edit {
             adding,
-            argv: command(adding),
-            inverse: command(!adding),
+            position: None,
         })
     }
 }
@@ -325,8 +298,9 @@ fn ensure_distinct(
 #[derive(Debug, Clone)]
 pub(super) struct Edit {
     pub adding: bool,
-    pub argv: Vec<String>,
-    pub inverse: Vec<String>,
+    // Present only when restoring an exact user rule into its original
+    // place. Deletion always uses the full tuple, never a row number.
+    pub position: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -336,6 +310,9 @@ pub struct FirewallChange {
     index: usize,
     key: String,
     edit: Edit,
+    // A temporary rule is only removable through the exact, single-use
+    // receipt returned for its addition. No port index is authoritative.
+    live_receipt: Option<String>,
 }
 
 impl FirewallChange {
@@ -356,32 +333,73 @@ impl FirewallChange {
         !self.key.starts_with("deny ")
     }
 
-    /// No additional write is attempted after partial failure. An unverified
-    /// read must never authorize an automatic rollback over a later user edit.
+    fn action(&self) -> Result<Action, FirewallIssue> {
+        let add = self.adding();
+        Ok(match self.scope() {
+            family @ (FirewallScope::Ipv4 | FirewallScope::Ipv6) => {
+                let port = RulePort::parse(&self.target()).ok_or(FirewallIssue::Invalid)?;
+                let insert = if add { self.edit.position } else { None };
+                Action::Ufw {
+                    v6: *family == FirewallScope::Ipv6,
+                    allow: self.allows(),
+                    add,
+                    port,
+                    insert,
+                }
+            }
+            FirewallScope::Runtime(zone) | FirewallScope::Permanent(zone) => Action::Zone {
+                zone: zone.clone(),
+                permanent: matches!(self.scope(), FirewallScope::Permanent(_)),
+                add,
+                key: self.key.clone(),
+            },
+        })
+    }
+
+    /// Pass only typed fields to the helper. On READY, recheck the target,
+    /// revision and sessions before authorizing the single mutation.
     pub async fn apply(self) -> Result<Self, FirewallIssue> {
         let _guard = environment::MutationGuard::acquire()?;
-        self.execute(probe_and_polkit::probe_firewall_view, |argv| async move {
-            tokio::task::spawn_blocking(environment::guard_remote)
-                .await
-                .map_err(|_| FirewallIssue::Unreadable)??;
-            run_pkexec_strict_async(&argv, POLKIT_SHORT_TIMEOUT, "firewall rule")
-                .await
-                .map(|_| ())
-                .map_err(|e| match e {
-                    PkexecError::Dismissed => FirewallIssue::Cancelled,
-                    PkexecError::AuthOrExecFailed(_) | PkexecError::NotFound => {
-                        FirewallIssue::Denied
+        let approved = self.before.clone();
+        let transient = matches!(self.scope(), FirewallScope::Runtime(_));
+        let version = if transient && !self.adding() {
+            self.live_receipt
+                .as_deref()
+                .ok_or(FirewallIssue::Protected)?
+        } else {
+            &approved.revision
+        };
+        let request = Request::new(crate::fs_safe::effective_uid(), self.action()?, version)?;
+        let receipt = (transient && self.adding()).then(|| request.receipt());
+        let mut plan = self;
+        if transient {
+            // The public snapshot should stay byte-identical; the helper
+            // checks both live sets under its lock and stores a private
+            // one-step proof. Never insert a guessed row in the table.
+            plan.after = approved.clone();
+        }
+        let mut inverse = plan
+            .execute(probe_and_polkit::probe_firewall_view, move |_| async move {
+                environment::submit(&request, async {
+                    let current = probe_and_polkit::probe_firewall_view().await;
+                    if let Some(issue) = current.issue {
+                        return Err(issue);
                     }
-                    _ => FirewallIssue::Failed,
+                    (current == *approved)
+                        .then_some(())
+                        .ok_or(FirewallIssue::Stale)
                 })
-        })
-        .await
+                .await
+            })
+            .await?;
+        inverse.live_receipt = receipt;
+        Ok(inverse)
     }
 
     async fn execute<R, W>(
         mut self,
         mut read: impl FnMut() -> R,
-        write: impl FnOnce(Vec<String>) -> W,
+        write: impl FnOnce(Action) -> W,
     ) -> Result<Self, FirewallIssue>
     where
         R: Future<Output = FirewallView>,
@@ -394,19 +412,28 @@ impl FirewallChange {
         if !self.matches(&current) {
             return Err(FirewallIssue::Stale);
         }
-        let result = write(self.edit.argv.clone()).await;
-        if matches!(result, Err(FirewallIssue::Failed) | Ok(())) {
+        let result = write(self.action()?).await;
+        if matches!(
+            result,
+            Err(FirewallIssue::Failed | FirewallIssue::Unverified) | Ok(())
+        ) {
             let observed = read().await;
-            if observed != *self.after || result.is_err() {
-                if observed == current && result.is_err() {
+            // Receipt and both rule scopes must agree. The actual content
+            // version replaces the prediction and binds the inverse.
+            let mut expected = self.after.as_ref().clone();
+            if self.before != self.after {
+                expected.revision = observed.revision.clone();
+            }
+            if observed != expected || result.is_err() {
+                if observed == current && result == Err(FirewallIssue::Failed) {
                     return Err(FirewallIssue::Failed);
                 }
                 return Err(FirewallIssue::Unverified);
             }
+            self.after = Arc::new(observed);
         }
         result?;
         std::mem::swap(&mut self.before, &mut self.after);
-        std::mem::swap(&mut self.edit.argv, &mut self.edit.inverse);
         self.edit.adding = !self.edit.adding;
         Ok(self)
     }

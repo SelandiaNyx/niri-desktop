@@ -13,13 +13,15 @@
 
 pub(crate) mod charge;
 mod config;
+pub(crate) mod firewall;
+pub(crate) mod greeter;
 mod hostname;
 mod sync_capture;
 mod trust;
 pub(crate) mod usb;
 pub(crate) use config::{
     apply_boot, apply_config, apply_config_checked, apply_live_config, config_helper_available,
-    remove_dump, submit_service,
+    remove_dump, submit_firewall, submit_service,
 };
 pub(crate) use hostname::authorize_hostname;
 pub use sync_capture::run_command_output_bounded_sync;

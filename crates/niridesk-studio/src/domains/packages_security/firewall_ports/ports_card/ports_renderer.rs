@@ -144,10 +144,8 @@ pub(super) fn build_ports_renderer(
             configure_ellipsize(&ep_lbl, 28);
             row.append(&ep_lbl);
 
-            let exp_badge = gtk4::Label::new(Some(format_exposure_badge_text(
-                info.is_public_bind,
-                loc,
-            )));
+            let exp_badge =
+                gtk4::Label::new(Some(format_exposure_badge_text(info.is_public_bind, loc)));
             exp_badge.add_css_class("nd-badge");
             exp_badge.add_css_class(if info.is_public_bind {
                 "nd-badge-warn"

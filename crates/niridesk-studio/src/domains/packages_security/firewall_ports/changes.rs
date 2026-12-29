@@ -12,6 +12,7 @@ use gtk4::prelude::*;
 use libadwaita::prelude::{AlertDialogExt, AlertDialogExtManual};
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
+use niridesk_sys::FirewallBackendKind;
 use niridesk_sys::app_store_and_netsec::firewall_ports::{
     FirewallChange, FirewallIssue, FirewallScope, FirewallView,
 };
@@ -43,8 +44,8 @@ pub(super) fn issue_text(issue: FirewallIssue, loc: UiLocale) -> &'static str {
         ),
         FirewallIssue::Protected => tr(
             loc,
-            "存在自定义、重叠或无法精确还原的规则。已保留原设置。",
-            "A custom, overlapping or non-reversible rule is protected. Existing settings were preserved.",
+            "有多个活动区域、临时绑定、自定义设置或无法精确还原的规则。已保留原设置。",
+            "Multiple active zones, temporary bindings, custom settings or rules that cannot be restored safely are protected. Existing settings were preserved.",
         ),
         FirewallIssue::Invalid => tr(
             loc,
@@ -68,6 +69,39 @@ pub(super) fn issue_text(issue: FirewallIssue, loc: UiLocale) -> &'static str {
             "The change could not be verified. Refresh and check the result before retrying.",
         ),
     }
+}
+
+/// The daemon hides its runtime inventory under a separate administrative
+/// policy. A temporary grant needs a receipt to undo, not an arbitrary
+/// remove button. Keep the selector in step even on a model replacement.
+pub(super) fn action_labels(
+    kind: FirewallBackendKind,
+    scope: Option<&FirewallScope>,
+    loc: UiLocale,
+) -> Vec<&'static str> {
+    let allow = tr(loc, "允许", "Allow");
+    match (kind, scope) {
+        (FirewallBackendKind::Firewalld, Some(FirewallScope::Permanent(_))) => {
+            vec![allow, tr(loc, "移除放行", "Remove Allow")]
+        }
+        (FirewallBackendKind::Firewalld, _) => vec![tr(loc, "临时放行", "Allow Temporarily")],
+        _ => vec![allow, tr(loc, "拒绝", "Deny")],
+    }
+}
+
+pub(super) fn set_actions(
+    action: &gtk4::DropDown,
+    scope: &gtk4::DropDown,
+    view: &FirewallView,
+    loc: UiLocale,
+) {
+    let labels = action_labels(
+        view.backend(),
+        view.scopes().nth(scope.selected() as usize),
+        loc,
+    );
+    action.set_model(Some(&gtk4::StringList::new(&labels)));
+    action.set_selected(0);
 }
 
 pub(super) fn scope_text(scope: &FirewallScope, loc: UiLocale) -> String {
@@ -106,15 +140,25 @@ fn confirmation(
         (false, false) => tr(loc, "删除入站拒绝规则", "Remove inbound deny rule"),
     };
     let lifetime = match scope {
+        FirewallScope::Runtime(_) if target.starts_with("service:") => tr(
+            loc,
+            "立即更改该区域内这项服务的全部端口和协议，地址族由服务定义。重新加载或重启防火墙后失效。",
+            "Changes all ports and protocols for this service in this zone until reload or restart. Address families follow the service definition.",
+        ),
+        FirewallScope::Permanent(_) if target.starts_with("service:") => tr(
+            loc,
+            "保存该区域内这项服务的全部端口和协议，地址族由服务定义。下次加载防火墙时生效。",
+            "Saves all ports and protocols for this service in this zone for the next firewall load. Address families follow the service definition.",
+        ),
         FirewallScope::Runtime(_) => tr(
             loc,
-            "仅立即生效。重新加载或重启防火墙后失效。",
-            "Applies immediately until the firewall is reloaded or restarted.",
+            "立即更改该区域，不限定地址族。重新加载或重启防火墙后失效。",
+            "Applies now to this zone without restricting the address family, until a firewall reload or restart.",
         ),
         FirewallScope::Permanent(_) => tr(
             loc,
-            "仅保存到该区域。下次加载防火墙时生效。",
-            "Saves to this zone only. Takes effect the next time the firewall loads.",
+            "仅保存到该区域，不限定地址族。下次加载防火墙时生效。",
+            "Saves to this zone without restricting the address family. Takes effect the next time the firewall loads.",
         ),
         FirewallScope::Ipv4 | FirewallScope::Ipv6 => tr(
             loc,
@@ -217,7 +261,10 @@ impl RuleActions {
         dialog.set_close_response("cancel");
         let weak = button.downgrade();
         dialog.choose(Some(button), gtk4::gio::Cancellable::NONE, move |answer| {
-            if answer != "confirm" || weak.upgrade().is_none() || state.busy.get() {
+            if answer != "confirm"
+                || !weak.upgrade().is_some_and(|b| b.is_mapped())
+                || state.busy.get()
+            {
                 return;
             }
             if generation != state.generation.get()

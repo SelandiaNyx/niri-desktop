@@ -14,9 +14,7 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::{StudioTab, UiLocale};
 
-use super::super::health_render::{
-    HealthCtx, HealthTileSyncFn, render_health, rerun_health_audit,
-};
+use super::super::health_render::{HealthCtx, HealthTileSyncFn, render_health, rerun_health_audit};
 use crate::domains::{DomainCoordinator, make_pill_button, safe_icon, set_pointer};
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
@@ -107,7 +105,11 @@ pub(super) fn wire_health_banner(
 ) {
     let top_target: Rc<Cell<(StudioTab, &'static str)>> =
         Rc::new(Cell::new((StudioTab::ConfigsAudit, "system-audit")));
-    for trigger in [hero_badge_btn, &widgets.review_btn, &widgets.summary_trigger] {
+    for trigger in [
+        hero_badge_btn,
+        &widgets.review_btn,
+        &widgets.summary_trigger,
+    ] {
         let target_c = Rc::clone(&top_target);
         let coord_c = coord.clone();
         trigger.connect_clicked(move |_| {
@@ -134,7 +136,6 @@ pub(super) fn wire_health_banner(
         top_target,
         sync_health_tile,
         refresh_pacnew,
-        firewall_backend_present: Rc::new(Cell::new(None)),
         last_report: Rc::new(RefCell::new(initial.health_audit.clone())),
         busy: Rc::new(Cell::new(false)),
     };

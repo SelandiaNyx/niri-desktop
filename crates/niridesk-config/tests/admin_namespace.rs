@@ -21,6 +21,8 @@ const ACTOR: &str = "1234";
 mod common;
 #[path = "admin_namespace/coredump.rs"]
 mod coredump;
+#[path = "admin_namespace/greeter.rs"]
+mod greeter;
 #[path = "admin_namespace/memory.rs"]
 mod memory;
 #[path = "admin_namespace/scx.rs"]

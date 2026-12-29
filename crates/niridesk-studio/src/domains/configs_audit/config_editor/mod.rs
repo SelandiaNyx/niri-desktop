@@ -9,6 +9,8 @@ mod helpers;
 mod save_undo;
 mod session;
 
+pub(crate) use save_undo::review::review_pane;
+
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

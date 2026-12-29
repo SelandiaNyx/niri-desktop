@@ -76,7 +76,7 @@ impl Lane {
             return self.offer(Action::External);
         }
         if was_save
-            && matches!(self.status, Status::Applied { .. })
+            && matches!(self.status, Status::Applied { .. } | Status::Paused { .. })
             && pending == Some(Action::Save)
             && self.desired != self.committed
         {

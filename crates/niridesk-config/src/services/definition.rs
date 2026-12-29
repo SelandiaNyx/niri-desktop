@@ -143,6 +143,12 @@ pub fn program_identity(program: &str) -> Result<String, ServiceError> {
     if !matches!(program, super::SYSTEMCTL | super::PACMAN) {
         return Err(ServiceError::Invalid);
     }
+    fixed_identity(program)
+}
+
+/// Each domain supplies its own closed list of absolute program paths.
+/// Keep parent ownership, mode and capability checks identical.
+pub(crate) fn fixed_identity(program: &str) -> Result<String, ServiceError> {
     let path = Path::new(program);
     let parent = directory(path.parent().ok_or(ServiceError::Identity)?)?;
     let meta = path.symlink_metadata().map_err(|_| ServiceError::Missing)?;

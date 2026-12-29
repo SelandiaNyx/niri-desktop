@@ -39,18 +39,57 @@ pub(super) enum Scope {
     General,
     Guarded,
     Remote,
+    Firewall,
+    Container,
 }
 
 impl Scope {
     pub(super) fn permits(self, plan: &ServicePlan) -> bool {
+        if (!matches!(self, Self::Container) && plan.container_revision.is_some())
+            || (!matches!(self, Self::Firewall) && plan.firewall_revision.is_some())
+        {
+            return false;
+        }
         let protected = involves(&plan.target, &plan.before)
             || plan.timer.as_deref().is_some_and(|(t, s)| involves(t, s));
+        let firewall = super::firewall::involves(&plan.target, &plan.before)
+            || plan
+                .timer
+                .as_deref()
+                .is_some_and(|(t, s)| super::firewall::involves(t, s));
+        let container = super::container::involves(&plan.target, &plan.before)
+            || plan
+                .timer
+                .as_deref()
+                .is_some_and(|(t, s)| super::container::involves(t, s));
+        if container && !matches!(self, Self::Container) {
+            return false;
+        }
         match self {
-            Self::General | Self::Guarded => !protected,
+            Self::General | Self::Guarded => !protected && !firewall,
+            Self::Container => {
+                container
+                    && !protected
+                    && !firewall
+                    && plan.requires_gate
+                    && plan.timer.is_none()
+                    && plan.application.is_none()
+                    && niridesk_config::services::container::Kind::from_target(&plan.target)
+                        .is_some_and(|kind| kind.permitted(plan.action))
+            }
+            Self::Firewall => {
+                firewall
+                    && !protected
+                    && plan.requires_gate
+                    && plan.timer.is_none()
+                    && plan.application.is_none()
+                    && niridesk_config::services::firewall_target(&plan.target, plan.action)
+            }
             Self::Remote => {
                 protected
-                    && plan.requires_gate
+                    && !firewall
                     && plan.application.is_none()
+                    && plan.requires_gate
                     && plan.timer.is_none()
                     && !plan.user_scope()
                     && RemoteServiceKind::ALL.iter().any(|kind| {

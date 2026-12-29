@@ -147,6 +147,16 @@ impl Control for Manager {
         Ok(view)
     }
 
+    fn guard(&mut self, request: &Request) -> io::Result<()> {
+        if services::container::managed(&request.target().unit, false) {
+            super::container::check_service(request)?;
+        }
+        if services::requires_firewall_review(&request.target().unit, false) {
+            super::firewall::check_service(request)?;
+        }
+        Ok(())
+    }
+
     fn dispatch(&mut self, request: &Request) -> io::Result<()> {
         Query::Apply(request).run().map(|_| ())
     }

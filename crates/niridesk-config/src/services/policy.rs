@@ -224,6 +224,8 @@ pub fn check(
     use SystemdUnitAction::*;
     check_service_action(&target.unit, target.user, action)?;
     remote_policy(target, action, view)?;
+    super::firewall::check(target, action, view)?;
+    super::container::check(target, action, view)?;
     if view.names.iter().any(|name| {
         protects_session(name, target.user, action)
             || (action.permanent() && protects_session(name, target.user, Disable))
@@ -235,7 +237,10 @@ pub fn check(
     }
     let start = matches!(action, Start | Restart);
     let stop = matches!(action, Stop | Restart);
-    if (start && view.unsafe_start) || (stop && view.unsafe_stop) {
+    // An autostart link can perform the same indirect activation on the
+    // next boot. Keep manual-start capability separate and still allow
+    // removing a link without stopping or starting anything right now.
+    if ((start || action == Enable) && view.unsafe_start) || (stop && view.unsafe_stop) {
         return Err(ServiceError::Protected);
     }
     if (start && !view.can_start) || (stop && !view.can_stop) {

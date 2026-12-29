@@ -461,11 +461,12 @@ fn day_night_scheduler_handles_midnight_wrap_and_solar_polar_extremes() {
 #[test]
 fn day_night_scheduler_sync_from_disk_handles_missing_corrupt_dir_symlink_and_oversized() {
     let dir = TempDir::new("solar-sched");
-    let path = dir.path().join("day-night-schedule.json");
+    let root = dir.path();
+    let path = root.join("day-night-schedule.json");
     let mut sched = DayNightSchedulerState::default();
 
     // Missing file when already Off -> no change.
-    assert!(!sched.sync_from_disk(&path));
+    assert!(!sched.sync_from_disk(root));
     assert!(!sched.is_active());
 
     // Valid file loads cleanly and unchanged mtime skips reload.
@@ -473,15 +474,14 @@ fn day_night_scheduler_sync_from_disk_handles_missing_corrupt_dir_symlink_and_ov
         day_start_min: 7 * 60,
         night_start_min: 19 * 60,
     };
-    niridesk_design::save_day_night_schedule(&path, &fixed).expect("save valid schedule");
-    assert!(sched.sync_from_disk(&path));
+    fs::write(&path, serde_json::to_vec(&fixed).unwrap()).unwrap();
+    assert!(sched.sync_from_disk(root));
     assert_eq!(sched.schedule(), fixed);
-    assert!(!sched.sync_from_disk(&path));
+    assert!(!sched.sync_from_disk(root));
 
     // Corrupt JSON degrades safely to Off.
     fs::write(&path, "{broken").expect("write corrupt");
-    sched.file_seen = false;
-    assert!(sched.sync_from_disk(&path));
+    assert!(sched.sync_from_disk(root));
     assert!(!sched.is_active());
 
     // Oversized file (> 4 KiB) degrades safely to Off even if it starts with valid JSON.
@@ -490,50 +490,34 @@ fn day_night_scheduler_sync_from_disk_handles_missing_corrupt_dir_symlink_and_ov
     oversized.push_str("\"}");
     fs::write(&path, oversized).expect("write oversized");
     sched.set_schedule(fixed);
-    sched.file_seen = false;
-    assert!(sched.sync_from_disk(&path));
+    assert!(sched.sync_from_disk(root));
     assert!(!sched.is_active());
 
     // Invalid UTF-8 degrades safely to Off.
     fs::write(&path, [0xFF_u8, 0xFE, 0xFD]).expect("write invalid utf8");
     sched.set_schedule(fixed);
-    sched.file_seen = false;
-    assert!(sched.sync_from_disk(&path));
+    assert!(sched.sync_from_disk(root));
     assert!(!sched.is_active());
 
-    // Symlink rejected -> degrades safely to Off.
-    let link = dir.path().join("link.json");
-    std::os::unix::fs::symlink(&path, &link).expect("create symlink");
+    // A symlink to a valid file and non-regular replacements both fail
+    // closed. The reader must never follow a caller-selected filename.
+    let other = root.join("other");
+    fs::write(&other, serde_json::to_vec(&fixed).unwrap()).unwrap();
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&other, &path).unwrap();
     sched.set_schedule(fixed);
-    assert!(sched.sync_from_disk(&link));
+    assert!(sched.sync_from_disk(root));
     assert!(!sched.is_active());
-
-    // Directory at schedule path -> non-regular file degrades safely to Off.
-    let subdir = dir.path().join("as-dir.json");
-    fs::create_dir(&subdir).expect("mkdir");
-    sched.set_schedule(fixed);
-    assert!(sched.sync_from_disk(&subdir));
+    fs::remove_file(&path).unwrap();
+    fs::rename(&other, &path).unwrap();
+    assert!(sched.sync_from_disk(root));
+    assert!(sched.is_active());
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(sched.sync_from_disk(root));
     assert!(!sched.is_active());
-
-    // The non-regular-file branch resets both `file_seen = false` and `last_file_mtime = None`,
-    // so removing the directory afterwards does not emit a spurious change event.
-    assert!(!sched.file_seen);
-    let _ = fs::remove_dir(&subdir);
-    assert!(!sched.sync_from_disk(&subdir));
-    assert!(!sched.is_active());
-
-    // Replacing a previously seen regular file with a directory clears `file_seen` as well.
-    let swap_path = dir.path().join("swap.json");
-    niridesk_design::save_day_night_schedule(&swap_path, &fixed).expect("save swap schedule");
-    assert!(sched.sync_from_disk(&swap_path));
-    assert!(sched.file_seen);
-    fs::remove_file(&swap_path).expect("remove swap file");
-    fs::create_dir(&swap_path).expect("replace with dir");
-    assert!(sched.sync_from_disk(&swap_path));
-    assert!(!sched.file_seen);
-    assert!(!sched.is_active());
-    fs::remove_dir(&swap_path).expect("remove swap dir");
-    assert!(!sched.sync_from_disk(&swap_path));
+    fs::remove_dir(&path).unwrap();
+    assert!(!sched.sync_from_disk(root));
 }
 
 #[test]

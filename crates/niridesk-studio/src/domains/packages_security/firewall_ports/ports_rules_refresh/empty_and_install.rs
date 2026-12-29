@@ -23,6 +23,12 @@ pub(super) fn firewall_state_badge_spec(
 ) -> (&'static str, Option<&'static str>) {
     if backend == FirewallBackendKind::None {
         (tr(loc, "不可用", "Unavailable"), None)
+    } else if backend == FirewallBackendKind::Ufw {
+        if active {
+            (tr(loc, "配置开启", "Configured on"), None)
+        } else {
+            (tr(loc, "配置关闭", "Configured off"), None)
+        }
     } else if active {
         (tr(loc, "已启用", "Active"), Some("nd-badge-ok"))
     } else {
@@ -41,11 +47,17 @@ pub(super) fn empty_rules_message(
             "firewalld 当前未运行，未发现已保存的规则。",
             "firewalld is inactive. No saved rules found.",
         )
+    } else if backend == FirewallBackendKind::Firewalld {
+        tr(
+            loc,
+            "此区域未保存端口或服务放行规则。",
+            "This zone has no saved ports or services.",
+        )
     } else if backend == FirewallBackendKind::Ufw && !active {
         tr(
             loc,
-            "UFW 尚未启用，未发现已保存的端口规则。",
-            "UFW is inactive. No saved port rules found.",
+            "UFW 配置为关闭，未发现已保存的端口规则。",
+            "UFW is configured off. No saved port rules found.",
         )
     } else {
         tr(

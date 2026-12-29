@@ -35,8 +35,8 @@ pub use color_field::{
 };
 pub use day_night_schedule::{
     DayNightSchedule, DayNightScheduleError, PolarState, ScheduleEvaluation, SolarWindow,
-    compute_solar_window, current_local_minute_and_doy, default_schedule_path, evaluate_schedule,
-    format_hhmm, load_day_night_schedule, save_day_night_schedule, utc_minute_and_doy_from_unix,
+    compute_solar_window, current_local_minute_and_doy, evaluate_schedule,
+    format_hhmm, utc_minute_and_doy_from_unix,
     validate_schedule,
 };
 pub use theme_pack::{

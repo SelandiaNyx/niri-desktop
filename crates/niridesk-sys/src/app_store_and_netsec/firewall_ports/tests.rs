@@ -8,6 +8,8 @@
 //! - **Safety & fault-isolation boundaries**: Verifies all untrusted input caps, Bidi/control/ANSI
 //!   sanitization, and exact native command arguments so malformed inputs never execute or panic.
 
+mod wire;
+
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
@@ -15,12 +17,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::listening::{is_public_bind_addr, parse_ss_tulpn_output, probe_listening_ports_in};
-use super::probe_and_polkit::{build_apply_firewall_port_rule_args,build_delete_firewalld_port_rule_args,build_delete_ufw_rule_args};
-use super::ufw::MAX_UFW_RULES_BYTES;
+use super::probe_and_polkit::{
+    build_apply_firewall_port_rule_args, build_delete_firewalld_port_rule_args,
+    build_delete_ufw_rule_args,
+};
 use super::rules_parse::{
     FirewallBackendKind, MAX_FIREWALL_RULES, parse_firewalld_list_ports, parse_ufw_status_numbered,
     parse_ufw_user_rules,
 };
+use super::ufw::MAX_UFW_RULES_BYTES;
 use crate::text_sanitize::is_bidi_or_invisible_format;
 
 type BindCase = (&'static str, bool);
@@ -219,7 +224,8 @@ fn listening_port_parser_handles_formats_sanitization_and_caps() {
 
     // Long process name is bounded to 128 scalar chars.
     let long_name = "w".repeat(220);
-    let long_row = format!("tcp LISTEN 0 128 127.0.0.1:9000 0.0.0.0:* users:((\"{long_name}\",pid=9))\n");
+    let long_row =
+        format!("tcp LISTEN 0 128 127.0.0.1:9000 0.0.0.0:* users:((\"{long_name}\",pid=9))\n");
     let long_parsed = parse_ss_tulpn_output(&long_row);
     assert_eq!(long_parsed.len(), 1);
     assert_eq!(long_parsed[0].process_name.chars().count(), 128);
@@ -266,7 +272,10 @@ fn probe_listening_ports_in_reads_mock_proc_with_raii_tempdir() {
     fs::create_dir_all(&p100_fd).unwrap();
     fs::create_dir_all(tmp.0.join("not-a-pid/fd")).unwrap();
 
-    tmp.write_bytes("42/comm", "my\u{202E}\x1b[31m\t\r\n\u{000B}\u{000C}\u{0085}web\n".as_bytes());
+    tmp.write_bytes(
+        "42/comm",
+        "my\u{202E}\x1b[31m\t\r\n\u{000B}\u{000C}\u{0085}web\n".as_bytes(),
+    );
     tmp.write_bytes("100/comm", b"unbound\n");
     symlink("socket:[1001]", p42_fd.join("3")).unwrap();
     symlink("socket:[1002]", p42_fd.join("4")).unwrap();
@@ -307,8 +316,24 @@ fn read_ufw_rules_files_bounded_covers_conf_limits_and_invalid_utf8() {
     let v6 = tmp.0.join("user6.rules");
 
     let defaults = tmp.0.join("defaults");
-    let read = |service| super::ufw::read_view(&tmp.0, &defaults, service);
-    assert!(read(true).is_err());
+    use niridesk_config::firewall::{File, Issue, ufw::Ufw};
+    let read = || {
+        let (data, _, safe) = Ufw::read_with(|file| {
+            let path = match file {
+                File::Config => &conf,
+                File::Defaults => &defaults,
+                File::Ipv4 => &v4,
+                File::Ipv6 => &v6,
+            };
+            crate::fs_safe::read_string_bounded_strict(path, file.limit(), true)
+                .map_err(|_| Issue::Unreadable)
+        })
+        .map_err(super::FirewallIssue::from)?;
+        let view = super::ufw::project(data)?;
+        assert_eq!(view.issue().is_none(), safe);
+        Ok::<_, super::FirewallIssue>(view)
+    };
+    assert!(read().is_err());
     fs::write(&defaults, "IPV6=yes\n").unwrap();
     // Exact MAX_UFW_RULES_BYTES passes. Larger reads disable all mutations.
     let v4_header = "*filter\n### RULES ###\n### tuple ### allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in\n-A ufw-user-input -p tcp --dport 22 -j ACCEPT\n";
@@ -325,25 +350,28 @@ fn read_ufw_rules_files_bounded_covers_conf_limits_and_invalid_utf8() {
     fs::write(&v4, exact).unwrap();
     fs::write(&v6, too_big).unwrap();
 
-    let partial = read(true).unwrap();
+    let partial = read().unwrap();
     assert_eq!(partial.issue(), Some(super::FirewallIssue::Unreadable));
     assert_eq!(partial.rows(0)[0].target, "22/tcp");
     assert!(partial.active());
     let canonical = "*filter\n### RULES ###\n### tuple ### allow udp 53 ::/0 any ::/0 in\n-A ufw6-user-input -p udp --dport 53 -j ACCEPT\n### END RULES ###\nCOMMIT\n";
     fs::write(&v6, canonical).unwrap();
-    assert_eq!(read(true).unwrap().issue(), None);
-    assert_eq!(read(false).unwrap().issue(), Some(super::FirewallIssue::Conflict));
+    assert_eq!(read().unwrap().issue(), None);
+    assert!(read().unwrap().active());
     fs::write(&conf, "ENABLED=no\n").unwrap();
-    assert!(!read(true).unwrap().active());
+    assert!(!read().unwrap().active());
     fs::write(&v4, [0xff]).unwrap();
-    let invalid = read(true).unwrap();
+    let invalid = read().unwrap();
     assert_eq!(invalid.issue(), Some(super::FirewallIssue::Unreadable));
     assert_eq!(invalid.rows(1)[0].target, "53/udp (v6)");
     fs::write(&v4, "*filter\n### RULES ###\n### END RULES ###\nCOMMIT\n").unwrap();
     fs::write(&v6, canonical.replace("-j ACCEPT", "-j DROP")).unwrap();
-    assert_eq!(read(true).unwrap().issue(), Some(super::FirewallIssue::Protected));
+    assert_eq!(
+        read().unwrap().issue(),
+        Some(super::FirewallIssue::Protected)
+    );
     fs::write(&defaults, "IPV6=no\n").unwrap();
-    assert_eq!(read(true).unwrap().scopes().count(), 1);
+    assert_eq!(read().unwrap().scopes().count(), 1);
 }
 
 #[test]
@@ -441,7 +469,8 @@ fn parse_ufw_user_rules_handles_tuples_ifaces_routes_comments_and_cap() {
     assert_eq!(snap.rules[4].from, "Anywhere (v6)");
 
     // Combined v4 + v6 cap at MAX_FIREWALL_RULES.
-    let v4_many = "### tuple ### allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 in\n".repeat(MAX_FIREWALL_RULES);
+    let v4_many =
+        "### tuple ### allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 in\n".repeat(MAX_FIREWALL_RULES);
     let v6_extra = "### tuple ### allow tcp 443 ::/0 any ::/0 in\n".repeat(10);
     let capped = parse_ufw_user_rules(&v4_many, &v6_extra, true);
     assert_eq!(capped.rules.len(), MAX_FIREWALL_RULES);
@@ -470,7 +499,11 @@ fn parse_firewalld_list_ports_enforces_bounds_protocols_and_cap() {
             "4000-4001/dccp",
         ]
     );
-    assert!(parsed.iter().all(|r| r.rule_num.is_none() && r.action == "ALLOW"));
+    assert!(
+        parsed
+            .iter()
+            .all(|r| r.rule_num.is_none() && r.action == "ALLOW")
+    );
 
     let flood = (1..=(MAX_FIREWALL_RULES + 25))
         .map(|p| format!("{p}/tcp"))
@@ -513,13 +546,21 @@ fn polkit_arg_builders_enforce_port_protocol_service_and_injection_boundaries() 
     let fwd_add =
         build_apply_firewall_port_rule_args(FirewallBackendKind::Firewalld, 8080, "tcp", true)
             .unwrap();
-    assert_eq!(fwd_add, ["firewall-cmd","--permanent","--add-port=8080/tcp"]);
+    assert_eq!(
+        fwd_add,
+        ["firewall-cmd", "--permanent", "--add-port=8080/tcp"]
+    );
 
     let fwd_rm =
         build_apply_firewall_port_rule_args(FirewallBackendKind::Firewalld, 8080, "udp", false)
             .unwrap();
-    assert_eq!(fwd_rm, ["firewall-cmd","--permanent","--remove-port=8080/udp"]);
-    for number in [0,1,u32::MAX] { assert!(build_delete_ufw_rule_args(number).is_err()); }
+    assert_eq!(
+        fwd_rm,
+        ["firewall-cmd", "--permanent", "--remove-port=8080/udp"]
+    );
+    for number in [0, 1, u32::MAX] {
+        assert!(build_delete_ufw_rule_args(number).is_err());
+    }
     let max_svc_ok = format!("service:{}", "a".repeat(64));
     let max_svc_bad = format!("service:{}", "a".repeat(65));
     let max_svc_arg = "a".repeat(64);

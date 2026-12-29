@@ -14,9 +14,16 @@ use super::oneshot::Completion;
 use super::snapshot::{self, Snapshot, Target};
 use super::{ServiceError, ServiceStatus, check_service_action};
 use crate::system_ops::SystemdUnitAction::{self, *};
-use niridesk_config::services::{Request, check};
+use niridesk_config::services::check;
 
+mod authorization;
+mod container;
+mod firewall;
 mod remote;
+pub(crate) use container::{
+    apply_container_service, container_receipt, review_container_action, review_container_undo,
+};
+pub(crate) use firewall::{apply_firewall_service, review_firewall_action, review_firewall_undo};
 pub(crate) use remote::{apply_remote_action, review_remote_action, review_remote_undo};
 
 /// Public, immutable review ticket. Only this module can construct one.
@@ -29,6 +36,8 @@ pub struct ServicePlan {
     // It must still target the current receipt when the writer holds the lock.
     requires_receipt: bool,
     requires_gate: bool,
+    firewall_revision: Option<String>,
+    container_revision: Option<String>,
     application: Option<journal::ApplicationProof>,
     timer: Option<Box<(Target, Snapshot)>>,
 }
@@ -49,15 +58,6 @@ impl ServicePlan {
     /// a related unit. This does not permit replacement of the plan.
     pub(crate) fn matches_observation(&self, snapshot: &Snapshot) -> bool {
         self.before == *snapshot
-    }
-    pub(super) fn authorize(&self) -> Result<Request, ServiceError> {
-        Request::new(
-            crate::fs_safe::effective_uid(),
-            &self.target,
-            self.action,
-            &self.before,
-            self.timer.as_deref().map(|pair| (&pair.0, &pair.1)),
-        )
     }
     pub fn unit(&self) -> &str {
         &self.target.unit
@@ -131,7 +131,10 @@ pub(super) async fn prepare(
     action: Option<SystemdUnitAction>,
 ) -> Result<ServicePlan, ServiceError> {
     check_service_action(unit, user, action.unwrap_or(Enable))?;
-    if remote::managed(unit, user) {
+    if remote::managed(unit, user)
+        || firewall::managed(unit, user)
+        || container::managed(unit, user)
+    {
         return Err(ServiceError::Protected);
     }
     if let Some(pkg) = package {
@@ -168,6 +171,8 @@ fn reviewed(
         before,
         requires_receipt: false,
         requires_gate,
+        firewall_revision: None,
+        container_revision: None,
         application: None,
         timer: None,
     })
@@ -193,7 +198,10 @@ pub(super) async fn prepare_trigger(
         package: None,
     };
     let view = manager.observe(&target, false).await?;
-    if remote::involves(&target, &view) {
+    if remote::involves(&target, &view)
+        || firewall::involves(&target, &view)
+        || container::involves(&target, &view)
+    {
         return Err(ServiceError::Protected);
     }
     if view.pending {

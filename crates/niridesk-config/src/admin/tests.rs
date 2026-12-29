@@ -10,6 +10,7 @@ fn only_a_canonical_unprivileged_actor() {
 }
 
 mod bluez;
+mod greeter;
 mod login_power;
 mod camera;
 mod pacman_options;

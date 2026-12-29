@@ -386,8 +386,7 @@ fn resolve_active_greeter_wallpaper_rejects_traversal_absolute_symlink_and_overs
         Some(fallback_png)
     );
 
-    // NOTE: `greeter_wallpaper.rs:106` calls `read_string_bounded_strict(&project_json, 512 * 1024, false)`
-    // where the 3rd arg is `reject_symlink` (so symlinked `project.json` IS currently followed).
+    // A linked manifest must not choose a different source for publication.
     #[cfg(unix)]
     {
         let ws_sym = tmp.path().join("sym");
@@ -407,7 +406,7 @@ fn resolve_active_greeter_wallpaper_rejects_traversal_absolute_symlink_and_overs
         };
         assert_eq!(
             identity_account::resolve_active_greeter_wallpaper_image(&st_sym, &[]),
-            Some(target_img)
+            None
         );
     }
 }

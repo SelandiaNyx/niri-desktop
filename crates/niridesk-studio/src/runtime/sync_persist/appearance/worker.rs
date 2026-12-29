@@ -67,6 +67,10 @@ pub(super) async fn run(
     root: impl FnOnce() -> PathBuf + Send + 'static,
 ) -> Outcome {
     let action = work.action;
+    // Imports and resets authorize only their own reviewed files.
+    let before = matches!(action, Action::Save | Action::Undo)
+        .then(|| work.document.clone())
+        .flatten();
     let outcome = tokio::task::spawn_blocking(move || {
         let root = root();
         match apply(&work, &root) {
@@ -102,11 +106,21 @@ pub(super) async fn run(
         if let Err(error) = doc.check_current() {
             failed(error.kind(), AppearanceDocument::open_in(&root).ok())
         } else {
+            let updated = before
+                .as_ref()
+                .is_none_or(|previous| super::publication::sync_followers(previous, &doc));
+            if let Err(error) = doc.check_current() {
+                return failed(error.kind(), AppearanceDocument::open_in(&root).ok());
+            }
             Outcome {
                 document: Some(Arc::new(doc)),
-                status: Status::Applied {
-                    session,
-                    undo: action == Action::Undo,
+                status: if updated {
+                    Status::Applied {
+                        session,
+                        undo: action == Action::Undo,
+                    }
+                } else {
+                    Status::Paused { session }
                 },
             }
         }

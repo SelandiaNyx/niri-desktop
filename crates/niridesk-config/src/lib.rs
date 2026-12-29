@@ -9,6 +9,8 @@ pub mod boot;
 pub mod camera;
 pub mod charge;
 pub mod coredump;
+pub mod firewall;
+pub mod greeter;
 pub mod history;
 pub mod hosts;
 pub mod kernel_modules;

@@ -8,18 +8,21 @@
 //! - **Idle invariant**: Arms zero timers when `ephemeral` is `true` or when the schedule is `Off`.
 
 use std::cell::{Cell, RefCell};
-use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use niridesk_design::{
-    ColorMode, DayNightSchedule, default_schedule_path, evaluate_schedule, load_day_night_schedule,
-    utc_minute_and_doy_from_unix,
+    ColorMode, DayNightSchedule, evaluate_schedule, utc_minute_and_doy_from_unix,
 };
 
+use niridesk_sys::{DayNightDocument, DayNightMode};
+
 use super::super::{ShellCoordinator, remove_source_if_live};
+
+mod review;
+pub(super) use review::reload_schedule;
+pub(in crate::daemon) use review::review_schedule;
 
 #[cfg(test)]
 #[path = "solar_tests.rs"]
@@ -36,35 +39,33 @@ pub(crate) struct DayNightSchedulerState {
     /// window whose target was `window_mode`. Auto-clears as soon as `evaluate_schedule` reports
     /// a different target mode (crossing the next sunrise/sunset or fixed-clock boundary).
     override_latched_window: Option<ColorMode>,
-    last_file_version: Option<ScheduleVersion>,
-    pub(super) file_seen: bool,
-}
-
-/// Atomic editors may retain mtime while replacing the file. Do not treat a
-/// different file as unchanged just because it shares a coarse timestamp.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ScheduleVersion {
-    device: u64,
-    inode: u64,
-    changed: (i64, i64),
-    modified: (i64, i64),
-}
-
-impl From<&fs::Metadata> for ScheduleVersion {
-    fn from(meta: &fs::Metadata) -> Self {
-        Self {
-            device: meta.dev(),
-            inode: meta.ino(),
-            changed: (meta.ctime(), meta.ctime_nsec()),
-            modified: (meta.mtime(), meta.mtime_nsec()),
-        }
-    }
+    revision: Option<[u8; 32]>,
 }
 
 impl DayNightSchedulerState {
+    fn read(root: &Path) -> std::io::Result<Self> {
+        let source = DayNightDocument::open_in(root)?;
+        let values = source.values();
+        let schedule = match values.mode {
+            DayNightMode::Off => DayNightSchedule::Off,
+            DayNightMode::FixedClock => DayNightSchedule::FixedClock {
+                day_start_min: values.day_start_min,
+                night_start_min: values.night_start_min,
+            },
+            DayNightMode::SolarLatitude => DayNightSchedule::SolarLatitude {
+                latitude_deg: values.latitude_deg,
+            },
+        };
+        source.check_current()?;
+        Ok(Self {
+            schedule,
+            revision: Some(source.revision()),
+            ..Default::default()
+        })
+    }
+
     fn install_file_facts(&mut self, disk: Self) {
-        self.file_seen = disk.file_seen;
-        self.last_file_version = disk.last_file_version;
+        self.revision = disk.revision;
         self.set_schedule(disk.schedule);
     }
 
@@ -93,43 +94,11 @@ impl DayNightSchedulerState {
         }
     }
 
-    /// Check `path` metadata and reload only when the file version changes (or when the file
-    /// appears/disappears). Missing, symlinked, oversized, or corrupt files safely degrade to `Off`.
-    pub(crate) fn sync_from_disk(&mut self, path: &Path) -> bool {
-        let meta = fs::symlink_metadata(path).ok();
-        let Some(m) = meta else {
-            let changed = self.file_seen || self.is_active();
-            self.file_seen = false;
-            self.last_file_version = None;
-            self.set_schedule(DayNightSchedule::Off);
-            return changed;
-        };
-        if !m.file_type().is_file() {
-            let changed = self.is_active();
-            self.file_seen = false;
-            self.last_file_version = None;
-            self.set_schedule(DayNightSchedule::Off);
-            return changed;
-        }
-        let version = Some(ScheduleVersion::from(&m));
-        if self.file_seen && version == self.last_file_version {
-            return false;
-        }
-        let next = load_day_night_schedule(path);
-        if fs::symlink_metadata(path)
-            .as_ref()
-            .ok()
-            .map(ScheduleVersion::from)
-            != version
-        {
-            // A second edit won during parsing. Retain the current schedule
-            // until the next explicit refresh or active timer tick.
-            return false;
-        }
-        self.file_seen = true;
-        self.last_file_version = version;
-        let changed = next != self.schedule;
-        self.set_schedule(next);
+    #[cfg(test)]
+    pub(super) fn sync_from_disk(&mut self, root: &Path) -> bool {
+        let next = Self::read(root).unwrap_or_default();
+        let changed = next.schedule != self.schedule;
+        self.install_file_facts(next);
         changed
     }
 
@@ -216,6 +185,7 @@ struct SolarSchedulerSlot {
     ephemeral: bool,
     generation: u64,
     loading: bool,
+    initialized: bool,
     manual_while_loading: Option<bool>,
     system_zone: Option<glib::TimeZone>,
 }
@@ -260,13 +230,26 @@ impl Drop for ApplyingSolarTickGuard {
     }
 }
 
-fn apply_solar_target_dark(weak_coord: &Weak<RefCell<ShellCoordinator>>, target_dark: bool) {
+// A queued transition must carry its authorization input even after this
+// stack guard has gone out of scope. An absent plan never grants a write.
+pub(super) fn applying_revision() -> Option<[u8; 32]> {
+    APPLYING_SOLAR_TICK.with(Cell::get).then(|| {
+        SOLAR_SCHEDULER
+            .with(|cell| cell.borrow().as_ref().and_then(|slot| slot.state.revision))
+            .unwrap_or_default()
+    })
+}
+
+fn apply_solar_target_dark(
+    weak_coord: &Weak<RefCell<ShellCoordinator>>,
+    target_dark: bool,
+) -> bool {
     let Some(strong) = weak_coord.upgrade() else {
-        return;
+        return false;
     };
     let Ok(mut guard) = strong.try_borrow_mut() else {
-        tracing::warn!("ShellCoordinator busy during solar polarity transition; skipping tick");
-        return;
+        tracing::warn!("ShellCoordinator busy during solar polarity transition, skipping tick");
+        return false;
     };
     let _applying = ApplyingSolarTickGuard::enter();
     let applied = guard.apply_theme_live(None, Some(target_dark)).is_ok();
@@ -276,6 +259,7 @@ fn apply_solar_target_dark(weak_coord: &Weak<RefCell<ShellCoordinator>>, target_
         // manual toggles. Release the coordinator borrow before scheduling.
         super::schedule_deferred_theme_housekeeping(&strong);
     }
+    applied
 }
 
 fn run_day_night_scheduler_tick() -> glib::ControlFlow {
@@ -295,75 +279,6 @@ fn run_day_night_scheduler_tick() -> glib::ControlFlow {
     glib::ControlFlow::Continue
 }
 
-/// The 60-second tick and explicit reload share a serialized background read.
-/// Install only the new file facts. A manual override can arrive during a read
-/// and must survive a late completion when the schedule itself did not change.
-pub(super) fn reload_schedule(coord: &Rc<RefCell<ShellCoordinator>>) {
-    let Some((token, mut pending)) = SOLAR_SCHEDULER.with(|cell| {
-        let mut opt = cell.borrow_mut();
-        let slot = opt.as_mut()?;
-        if slot.ephemeral || !slot.coord.ptr_eq(&Rc::downgrade(coord)) {
-            return None;
-        }
-        slot.generation = slot.generation.saturating_add(1);
-        Some((slot.generation, slot.state.clone()))
-    }) else {
-        return;
-    };
-    let queued = coord.borrow().model.store.port.submit(
-        2048,
-        move |_| {
-            if let Some(path) = default_schedule_path() {
-                pending.sync_from_disk(&path);
-            } else {
-                pending = DayNightSchedulerState::default();
-            }
-            let zone = pending.is_active().then(glib::TimeZone::local);
-            (pending, zone)
-        },
-        move |coord, (disk, zone)| {
-            let current_dark = coord.borrow().model.snapshot.dark_mode;
-            let Some((mut canceled, target)) = SOLAR_SCHEDULER.with(|cell| {
-                let mut opt = cell.borrow_mut();
-                let slot = opt.as_mut()?;
-                if slot.generation != token || !slot.coord.ptr_eq(&Rc::downgrade(coord)) {
-                    return None;
-                }
-                slot.state.install_file_facts(disk);
-                slot.system_zone = zone;
-                let canceled = arm_or_cancel_solar_timer_locked(slot);
-                let (minute, doy) = time_in_zone(slot.system_zone.as_ref());
-                if let Some(manual) = slot.manual_while_loading.take() {
-                    slot.state
-                        .record_manual_polarity_change(minute, doy, manual);
-                }
-                slot.loading = false;
-                let target = slot.state.evaluate(minute, doy, current_dark);
-                Some((canceled, target))
-            }) else {
-                return;
-            };
-            let _ = remove_source_if_live(&mut canceled);
-            if let Some(dark) = target {
-                apply_solar_target_dark(&Rc::downgrade(coord), dark);
-            }
-        },
-    );
-    SOLAR_SCHEDULER.with(|cell| {
-        if let Some(slot) = cell.borrow_mut().as_mut()
-            && slot.generation == token
-        {
-            slot.loading = queued;
-            if !queued {
-                slot.manual_while_loading = None;
-            }
-        }
-    });
-    if !queued {
-        coord.borrow().storage_busy();
-    }
-}
-
 /// No timer is armed until the worker confirms an active schedule. The
 /// ephemeral renderer creates neither a scheduler nor a preference job.
 pub(crate) fn install_day_night_scheduler(rc_coord: &Rc<RefCell<ShellCoordinator>>) {
@@ -379,6 +294,7 @@ pub(crate) fn install_day_night_scheduler(rc_coord: &Rc<RefCell<ShellCoordinator
             ephemeral: false,
             generation: 0,
             loading: false,
+            initialized: false,
             manual_while_loading: None,
             system_zone: None,
         });
@@ -406,6 +322,9 @@ pub(super) fn notify_manual_polarity_change(new_dark: bool) {
         {
             if slot.loading {
                 slot.manual_while_loading = Some(new_dark);
+            } else {
+                // A manual choice also supersedes a pending write readback.
+                slot.generation = slot.generation.saturating_add(1);
             }
             if !slot.state.is_active() {
                 return;

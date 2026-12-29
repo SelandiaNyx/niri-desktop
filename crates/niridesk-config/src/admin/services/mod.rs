@@ -3,6 +3,8 @@
 //! as root. A stale or replayed review never reaches the writer. No caller
 //! can supply a filesystem path, environment, bus, command or free options.
 
+mod container;
+pub(super) mod firewall;
 mod manager;
 mod process;
 #[cfg(test)]
@@ -20,6 +22,9 @@ use std::{
 
 trait Control {
     fn inspect(&mut self, target: &Target, install: bool) -> io::Result<Snapshot>;
+    // Domain-specific checks may be expensive. They run under the replay
+    // lock before the last manager inspection and never dispatch a job.
+    fn guard(&mut self, request: &Request) -> io::Result<()>;
     fn dispatch(&mut self, request: &Request) -> io::Result<()>;
 }
 
@@ -43,12 +48,18 @@ pub(super) fn apply(args: &[String], actor: u32) -> io::Result<()> {
     if super::channel::receive_parts(Operation::Undo, 0)?.is_some() {
         return Err(ErrorKind::InvalidData.into());
     }
-    let state = Directory::open(Path::new("/"), 0)?
-        .child("run".as_ref(), false, false)?
-        .child("niridesk-config".as_ref(), true, true)?
-        .child("services".as_ref(), true, true)?;
+    let state = state_directory()?;
     let result = commit(&state, &request, &mut manager::Manager)?;
     super::channel::confirm(&result).map_err(|_| io::Error::other("service receipt lost"))
+}
+
+/// Firewall commands and manager jobs share a lock and replay window.
+/// A CLI rule cannot race a Studio service change in another process.
+fn state_directory() -> io::Result<Directory> {
+    Directory::open(Path::new("/"), 0)?
+        .child("run".as_ref(), false, false)?
+        .child("niridesk-config".as_ref(), true, true)?
+        .child("services".as_ref(), true, true)
 }
 
 /// A small, root-private set of recent request digests prevents repeats
@@ -113,6 +124,7 @@ fn commit(state: &Directory, request: &Request, control: &mut impl Control) -> i
     verify(request, control)?;
     let token = request.receipt();
     reserve(state, &lock, &token)?;
+    control.guard(request)?;
     // Do the final observations after staging. Timers must still activate
     // this exact service and all install links must still be reversible.
     verify(request, control)?;

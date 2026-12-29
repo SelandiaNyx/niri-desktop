@@ -9,7 +9,7 @@ use std::{
 };
 
 use niridesk_design::tr;
-use niridesk_ipc::{DaemonResponse, ErrorCode, OsdPayload};
+use niridesk_ipc::{DaemonRequest, DaemonResponse, ErrorCode, OsdPayload};
 use niridesk_sys::{NightLightDocument, apps_and_store::MigratedNightLightState as State};
 
 use super::{Queue, Reply, document::LIMIT};
@@ -23,6 +23,15 @@ pub(in crate::daemon) enum NightTask {
 }
 
 impl NightTask {
+    pub(in crate::daemon) fn from_request(request: &DaemonRequest) -> Option<Self> {
+        match *request {
+            DaemonRequest::ReloadNightLight => Some(Self::Reload),
+            DaemonRequest::SetNightLight { enabled, kelvin } => Some(Self::Set { enabled, kelvin }),
+            DaemonRequest::NightLightToggle => Some(Self::Toggle),
+            _ => None,
+        }
+    }
+
     fn resolve(self, mut before: State) -> State {
         match self {
             Self::Reload => (),

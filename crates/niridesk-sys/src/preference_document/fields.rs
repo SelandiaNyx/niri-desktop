@@ -48,7 +48,9 @@ impl File {
             | "custom_opacity"
             | "stage_ui_residence"
             | "ui_gtk_renderer" => Self::Appearance,
+            "kind" | "day_start_min" | "night_start_min" | "latitude_deg" => Self::DayNight,
             "enabled" | "kelvin" | "schedule" | "start_hour" | "end_hour" => Self::NightLight,
+            "lock_minutes" | "screen_minutes" | "suspend_minutes" => Self::Power,
             "mode"
             | "work_mode"
             | "auto_dynamic"
@@ -113,11 +115,21 @@ pub(super) fn known(file: File, text: &str) -> io::Result<String> {
 }
 
 pub(super) fn validate(file: File, text: &str) -> io::Result<()> {
+    // EMPTY stands for absence when reproducing the initial create. The
+    // typed reader requires an explicit kind for every actual file.
+    if file == File::DayNight {
+        if text != super::EMPTY {
+            super::schedule::decode(text)?;
+        }
+        return Ok(());
+    }
     let known = known(file, text)?;
     let valid = if file == File::NightLight {
         serde_json::from_str::<MigratedNightLightState>(&known).is_ok_and(|value| {
             (2500..=6500).contains(&value.kelvin) && value.start_hour < 24 && value.end_hour < 24
         })
+    } else if file == File::Power {
+        super::power::decode(&known).is_ok()
     } else if file == File::Appearance {
         serde_json::from_str::<AppearanceConfigFile>(&known).is_ok()
     } else {

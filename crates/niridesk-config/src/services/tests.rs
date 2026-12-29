@@ -4,6 +4,8 @@
 use super::*;
 use crate::proof;
 
+mod container_guard;
+mod firewall;
 mod remote;
 
 fn record(unit: &str) -> (Target, Snapshot) {

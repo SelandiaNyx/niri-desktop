@@ -120,7 +120,7 @@ pub(super) fn populate_themes_subtab(
     let packs_sched_card =
         theme_packs_schedule::build_theme_packs_and_schedule_card(runtime, coord, hooks, loc);
     let packs_sched_disclosure = build_disclosure(
-        tr(loc, "便携主题包与昼夜自动极性", "Theme Packs & Day/Night Schedule"),
+        tr(loc, "主题包与昼夜配色", "Theme Packs & Day/Night Schedule"),
         None,
         false,
         &packs_sched_card,

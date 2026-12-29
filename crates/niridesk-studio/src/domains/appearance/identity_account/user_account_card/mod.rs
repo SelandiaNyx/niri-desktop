@@ -38,19 +38,7 @@ pub(in crate::domains::appearance) fn build_user_account_card(
     loc: UiLocale,
 ) -> gtk4::Box {
     let widgets = layout::build_card_layout(runtime.read_only_mode, loc);
-    let greeter = apply::greeter(runtime.read_only_mode, loc, &widgets);
-    wiring::connect(runtime, coord, &widgets, loc, &greeter);
-
-    wire_greeter_wallpaper_sync(
-        runtime,
-        initial,
-        coord,
-        &widgets.sync_wp_btn,
-        &widgets.pick_wp_btn,
-        &widgets.status_lbl,
-        &greeter,
-        loc,
-    );
-
+    wiring::connect(runtime, coord, &widgets, loc);
+    wire_greeter_wallpaper_sync(runtime, initial, coord, &widgets.greeter, loc);
     widgets.card
 }

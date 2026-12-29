@@ -64,23 +64,16 @@ async fn seven_layer_health_audit_and_factory_defaults_preserve_guards() {
         }
     }
 
-    // Transactional Factory Defaults resets desktop-settings.kdl while preserving monitor, display, env, render-guard, custom-binds, custom-window-rules & local guards!
-    let outcome = restore_factory_defaults_transactional(&niri_dir, &state_dir)
-        .await
-        .expect("restore factory defaults");
-    assert!(outcome.snapshot_dir.join("manifest.json").is_file());
-    for rel in [
-        "conf/render-guard.kdl",
-        "conf/custom-binds.kdl",
-        "conf/custom-window-rules.kdl",
-        "conf/local.kdl",
-        "monitor.kdl",
-    ] {
-        assert!(
-            outcome.preserved_guards.contains(&niri_dir.join(rel)),
-            "missing preserved guard {rel}"
-        );
-    }
+    // An unmarked hand-written layout is protected, not normalized. A valid
+    // selected preference can still be reset independently.
+    fs::write(state_dir.join("power.json"), r#"{"lock_minutes":33}"#).unwrap();
+    let review = FactoryReview::inspect_in(
+        niri_dir.join("config.kdl"), state_dir.clone(), FactoryAction::Reset, FactoryScope::ALL.to_vec(),
+    ).await.unwrap();
+    assert!(review.items().iter().any(|i| i.scope == FactoryScope::Layout && i.status == FactoryStatus::Protected));
+    assert_eq!(review.apply(Default::default()).await.unwrap(), [FactoryScope::Power]);
+    assert_eq!(fs::read_to_string(niri_dir.join("conf/desktop-settings.kdl")).unwrap(), "layout {\n    gaps 28\n}\n");
+    assert_eq!(fs::read_to_string(state_dir.join("power.json")).unwrap(), r#"{"lock_minutes":10}"#);
     assert_eq!(
         fs::read_to_string(niri_dir.join("conf/display-settings.kdl")).unwrap(),
         display_guard,

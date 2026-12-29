@@ -59,11 +59,14 @@ pub mod hardware;
 pub mod hardware_control;
 pub(crate) mod http_client;
 pub mod input_devices;
+mod json_document;
 pub mod kernel_tunables;
 pub mod lunar_calendar;
-mod json_document;
 mod preference_document;
-pub use preference_document::{AppearanceDocument, NightLightDocument};
+pub use preference_document::{
+    AppearanceDocument, DayNightDocument, DayNightMode, DayNightSettings, NightLightDocument,
+    PowerTimer, PowerTimersDocument,
+};
 mod managed_file;
 pub mod net_advanced;
 pub mod net_control;
@@ -82,6 +85,7 @@ pub mod systemd_ctrl;
 pub mod telemetry;
 pub mod terminal_config;
 pub mod text_sanitize;
+pub mod theme_publication;
 pub mod timers_smart;
 pub mod wallpaper_engine;
 pub mod window_rules;

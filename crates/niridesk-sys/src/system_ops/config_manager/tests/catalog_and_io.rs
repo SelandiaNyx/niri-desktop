@@ -250,32 +250,6 @@ async fn full_os_config_discovery_security_guards_validation_and_polkit_args() {
     )));
 
     // 8. Legacy staging for other dedicated subsystems remains private.
-    let staged = write_staged_polkit_file(b"vm.swappiness = 60\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let stage_parent = staged.file_path.parent().unwrap();
-        assert_eq!(
-            fs::symlink_metadata(stage_parent)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o077,
-            0
-        );
-        assert_eq!(
-            fs::symlink_metadata(&staged.file_path)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-        assert_eq!(
-            fs::read(&staged.file_path).unwrap(),
-            b"vm.swappiness = 60\n"
-        );
-    }
-    let staged_path_copy = staged.file_path.clone();
     let sysctl_entry = mgr.find_entry("etc.sysctl.50-custom-net.conf").unwrap();
     assert!(sysctl_entry.read_only && !sysctl_entry.requires_polkit);
     let mut forged = mgr.find_entry("etc.sysctl_studio").unwrap();
@@ -289,8 +263,6 @@ async fn full_os_config_discovery_security_guards_validation_and_polkit_args() {
         mgr.verify_safe_entry_path(&forged),
         Err(SystemOpsError::PermissionDenied(_))
     ));
-    drop(staged);
-    assert!(!staged_path_copy.exists());
 
     // 9. Backup creation & pruning works identically for /etc spec IDs
     let meta = create_config_backup_bytes(&bak_dir, "etc.pacman", b"[options]\nColor\n").unwrap();

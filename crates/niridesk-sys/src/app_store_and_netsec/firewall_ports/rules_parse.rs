@@ -26,9 +26,7 @@ pub(super) fn is_valid_firewalld_service_name(svc: &str) -> bool {
 }
 
 fn is_strict_valid_port_num(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes().all(|b| b.is_ascii_digit())
-        && s.parse::<u16>().is_ok_and(|p| p > 0)
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u16>().is_ok_and(|p| p > 0)
 }
 
 pub(super) fn is_valid_firewalld_port_spec(tok: &str) -> bool {
@@ -114,8 +112,8 @@ fn split_ufw_rule_columns(rest: &str) -> Option<(String, String, String)> {
             let idx = search_from + rel_idx;
             let after_idx = idx + act.len();
             let left_ok = idx > 0 && clean[..idx].ends_with(char::is_whitespace);
-            let right_ok = after_idx == clean.len()
-                || clean[after_idx..].starts_with(char::is_whitespace);
+            let right_ok =
+                after_idx == clean.len() || clean[after_idx..].starts_with(char::is_whitespace);
             if left_ok && right_ok {
                 let target = clean[..idx].trim().to_string();
                 let from = clean[after_idx..].trim().to_string();
@@ -312,11 +310,7 @@ fn parse_ufw_tuple_lines(
 
 /// Parse unprivileged world-readable `/etc/ufw/user.rules` and `/etc/ufw/user6.rules`
 /// `### tuple ###` headers in exact `ufw status numbered` ordering (IPv4 first, then IPv6).
-pub fn parse_ufw_user_rules(
-    v4_raw: &str,
-    v6_raw: &str,
-    active: bool,
-) -> FirewallRulesSnapshot {
+pub fn parse_ufw_user_rules(v4_raw: &str, v6_raw: &str, active: bool) -> FirewallRulesSnapshot {
     let mut rules = Vec::new();
     let mut next_num = 1_u32;
     parse_ufw_tuple_lines(v4_raw, false, &mut next_num, &mut rules);

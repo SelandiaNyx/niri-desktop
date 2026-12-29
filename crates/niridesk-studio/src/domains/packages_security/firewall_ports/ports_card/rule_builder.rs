@@ -170,6 +170,15 @@ pub(super) fn wire_add_rule_actions(
     actions: &Rc<RuleActions>,
     refresh: Rc<dyn Fn(bool)>,
 ) {
+    let select_action = widgets.action_dd.downgrade();
+    let select_state = Rc::downgrade(actions);
+    widgets.scope_dd.connect_selected_notify(move |scope| {
+        if let (Some(action), Some(state)) = (select_action.upgrade(), select_state.upgrade())
+            && let Some(view) = state.view.borrow().as_ref()
+        {
+            super::super::changes::set_actions(&action, scope, view, state.loc);
+        }
+    });
     let scope = widgets.scope_dd.downgrade();
     let protocol = widgets.proto_dd.downgrade();
     let action = widgets.action_dd.downgrade();

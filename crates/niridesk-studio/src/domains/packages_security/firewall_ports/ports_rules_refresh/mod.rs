@@ -45,7 +45,10 @@ pub(super) fn build_rules_refresh_fn(ui: PortsRulesUi<'_>) -> (RulesRenderSlot, 
         let ports = Rc::clone(ui.render_ports);
         let render_weak = Rc::downgrade(&render);
         Rc::new(move |show_toast| {
-            if state.busy.get() {
+            if state.busy.get()
+                || state.runtime.read_only_mode
+                || !state.refresh_btn.upgrade().is_some_and(|b| b.is_mapped())
+            {
                 return;
             }
             let generation = state.next_generation();
@@ -159,17 +162,11 @@ pub(super) fn build_rules_refresh_fn(ui: PortsRulesUi<'_>) -> (RulesRenderSlot, 
                 scope.set_selected(0);
             }
         }
-        if old.as_ref().is_none_or(|prev| prev.backend() != backend) {
-            let secondary = if backend == FirewallBackendKind::Firewalld {
-                tr(loc, "移除放行", "Remove Allow")
-            } else {
-                tr(loc, "拒绝", "Deny")
-            };
-            action.set_model(Some(&gtk4::StringList::new(&[
-                tr(loc, "允许", "Allow"),
-                secondary,
-            ])));
-            action.set_selected(0);
+        if old
+            .as_ref()
+            .is_none_or(|prev| prev.backend() != backend || !prev.scopes().eq(view.scopes()))
+        {
+            super::changes::set_actions(&action, &scope, &view, loc);
         }
 
         // A transient permission failure disables undo. Only an authoritative
@@ -206,6 +203,17 @@ pub(super) fn build_rules_refresh_fn(ui: PortsRulesUi<'_>) -> (RulesRenderSlot, 
             return;
         }
 
+        if backend == FirewallBackendKind::Firewalld && view.active() && issue.is_none() {
+            let notice = gtk4::Label::new(Some(tr(
+                loc,
+                "这里只列出已保存的规则。临时放行会在授权后核对，可撤销最近一次更改。重新加载或重启防火墙后，临时规则失效。",
+                "Only saved rules are listed. Temporary access is checked after authorization. You can undo the last change. Reloading or restarting the firewall clears temporary rules.",
+            )));
+            notice.set_xalign(0.0);
+            notice.set_wrap(true);
+            notice.add_css_class("nd-caption");
+            rules.append(&notice);
+        }
         let mut any = false;
         for (index, scope) in view.scopes().enumerate() {
             if view.rows(index).is_empty() {

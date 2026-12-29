@@ -2,6 +2,25 @@
 //! here executes a real firewall, opens a socket, or queries systemd.
 use super::*;
 
+fn zone(permanent: bool, add: bool, key: &str) -> Action {
+    Action::Zone {
+        zone: "home".into(),
+        permanent,
+        add,
+        key: key.into(),
+    }
+}
+
+fn ufw_action(v6: bool, allow: bool, add: bool, port: &str, insert: Option<usize>) -> Action {
+    Action::Ufw {
+        v6,
+        allow,
+        add,
+        port: RulePort::parse(port).unwrap(),
+        insert,
+    }
+}
+
 fn daemon(active: bool) -> Arc<FirewallView> {
     let mut scopes = vec![];
     if active {
@@ -22,6 +41,7 @@ fn daemon(active: bool) -> Arc<FirewallView> {
     );
     Arc::new(FirewallView {
         backend: FirewallBackendKind::Firewalld,
+        revision: "synthetic".into(),
         active,
         issue: None,
         scopes,
@@ -47,6 +67,7 @@ fn dual() -> Arc<FirewallView> {
     .unwrap();
     Arc::new(FirewallView {
         backend: FirewallBackendKind::Ufw,
+        revision: "synthetic".into(),
         active: true,
         issue: None,
         scopes: vec![v4, v6],
@@ -57,41 +78,20 @@ fn dual() -> Arc<FirewallView> {
 fn zone_lifetime_port_boundaries_and_service_are_pinned() {
     let view = daemon(true);
     let plan = view.plan_port(0, 3000, 3010, "tcp", true).unwrap();
-    assert_eq!(
-        plan.edit.argv,
-        ["firewall-cmd", "--zone=home", "--add-port=3000-3010/tcp"]
-    );
+    assert_eq!(plan.action().unwrap(), zone(false, true, "3000-3010/tcp"));
     assert_eq!(plan.before.scopes[1], plan.after.scopes[1]);
     let saved = view.plan_remove(1, 0).unwrap();
-    assert_eq!(
-        saved.edit.argv,
-        [
-            "firewall-cmd",
-            "--permanent",
-            "--zone=home",
-            "--remove-port=2000-2010/tcp"
-        ]
-    );
+    assert_eq!(saved.action().unwrap(), zone(true, false, "2000-2010/tcp"));
     assert_eq!(saved.before.scopes[0], saved.after.scopes[0]);
     let offline = daemon(false)
         .plan_port(0, 65535, 65535, "udp", true)
         .unwrap();
-    assert_eq!(
-        offline.edit.argv,
-        [
-            "firewall-offline-cmd",
-            "--zone=home",
-            "--add-port=65535/udp"
-        ]
-    );
+    assert_eq!(offline.action().unwrap(), zone(true, true, "65535/udp"));
+    assert!(!offline.before.active);
     let service = view.plan_remove(0, 1).unwrap();
     assert_eq!(
-        service.edit.argv,
-        ["firewall-cmd", "--zone=home", "--remove-service=http"]
-    );
-    assert_eq!(
-        service.edit.inverse,
-        ["firewall-cmd", "--zone=home", "--add-service=http"]
+        service.action().unwrap(),
+        zone(false, false, "service:http")
     );
     assert!(view.plan_port(0, 4000, 4010, "udp", false).is_err());
     for (first, last, proto) in [
@@ -138,38 +138,43 @@ fn ufw_preserves_comments_order_and_opposite_family() {
     let plan = view.plan_remove(1, 0).unwrap();
     assert_eq!(plan.before.scopes[0], plan.after.scopes[0]);
     assert_eq!(
-        plan.edit.argv,
-        [
-            "ufw", "delete", "allow", "in", "proto", "tcp", "from", "::/0", "to", "any", "port",
-            "80"
-        ]
+        plan.action().unwrap(),
+        ufw_action(true, true, false, "80/tcp", None)
     );
-    assert_eq!(
-        plan.edit.inverse,
-        [
-            "ufw", "insert", "3", "allow", "in", "proto", "tcp", "from", "::/0", "to", "any",
-            "port", "80"
-        ]
-    );
+    assert_eq!(plan.edit.position, Some(3));
     let plan = view.plan_port(0, 1, 20, "udp", false).unwrap();
     assert_eq!(
-        plan.edit.argv,
-        [
-            "ufw",
-            "deny",
-            "in",
-            "proto",
-            "udp",
-            "from",
-            "0.0.0.0/0",
-            "to",
-            "any",
-            "port",
-            "1:20"
-        ]
+        plan.action().unwrap(),
+        ufw_action(false, false, true, "1-20/udp", None)
     );
     assert_eq!(plan.before.scopes[1], plan.after.scopes[1]);
     assert_eq!(plan.after.scopes[0].keys[0], plan.before.scopes[0].keys[0]);
+}
+
+#[tokio::test]
+async fn ipv6_restore_uses_the_original_slot_and_never_passes_a_deletion_index() {
+    let before = dual();
+    let plan = before.plan_remove(1, 0).unwrap();
+    let mut after = plan.after.as_ref().clone();
+    after.revision = "new-version".to_owned();
+    let mut snapshots = [before.as_ref().clone(), after.clone()].into_iter();
+    let inverse = plan
+        .execute(
+            || std::future::ready(snapshots.next().unwrap()),
+            |command| async move {
+                assert_eq!(command, ufw_action(true, true, false, "80/tcp", None));
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        inverse.action().unwrap(),
+        ufw_action(true, true, true, "80/tcp", Some(3))
+    );
+    assert!(inverse.matches(&after));
+    after.revision = "changed-again".into();
+    assert!(!inverse.matches(&after));
 }
 
 #[tokio::test]
@@ -181,8 +186,8 @@ async fn readback_unlocks_exact_inverse_and_rechecks_external_changes() {
     let undo = plan
         .execute(
             || std::future::ready((*snapshots.next().unwrap()).clone()),
-            |argv| async move {
-                assert_eq!(argv.last().unwrap(), "--remove-service=http");
+            |action| async move {
+                assert_eq!(action, zone(false, false, "service:http"));
                 Ok(())
             },
         )
@@ -205,8 +210,8 @@ async fn readback_unlocks_exact_inverse_and_rechecks_external_changes() {
     let restored = undo
         .execute(
             || std::future::ready((*snapshots.next().unwrap()).clone()),
-            |argv| async move {
-                assert_eq!(argv.last().unwrap(), "--add-service=http");
+            |action| async move {
+                assert_eq!(action, zone(false, true, "service:http"));
                 Ok(())
             },
         )
