@@ -18,7 +18,7 @@ use niridesk_sys::{
     read_system_timezone, state_root_dir,
 };
 
-use crate::runtime::hydrate::{build_fast_seed_wallpaper_library, resolve_best_niri_config_path};
+use crate::runtime::hydrate::build_fast_seed_wallpaper_library;
 use crate::runtime::theme_config::ActiveThemeConfig;
 
 use super::types::{PreparedStudio, StudioServices};
@@ -57,28 +57,13 @@ impl StudioRuntime {
             }
         };
 
-        let niri_root_config = resolve_best_niri_config_path();
-        let niri_dir = niri_root_config
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
-        let snapshot_mgr =
-            NiriSnapshotManager::new(&niri_dir, state_dir.join("recovery-snapshots"));
-
-        // Strictly validates XDG_CONFIG_HOME is absolute and falls back to trusted HOME
-        // (pure env fast-path when HOME is absolute; `getpwuid_r` only when missing/relative).
-        let xdg_cfg = niridesk_sys::fs_safe::resolve_xdg_dir_strict("XDG_CONFIG_HOME", ".config")
-            .unwrap_or_else(|_| {
-                niri_dir
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .to_path_buf()
-            });
-        let config_mgr = Arc::new(ConfigFilesManager::new(
-            &niri_dir,
-            xdg_cfg,
-            state_dir.join("config-backups"),
-        ));
+        // The launch directory may contain an unrelated project or an
+        // untrusted checkout. Even the first launch without a config must
+        // use the same XDG root for the editor, snapshots and preferences.
+        let config_mgr = Arc::new(ConfigFilesManager::from_default_paths());
+        let niri_dir = config_mgr.niri_dir();
+        let niri_root_config = niri_dir.join("config.kdl");
+        let snapshot_mgr = NiriSnapshotManager::new(niri_dir, state_dir.join("recovery-snapshots"));
 
         let hw_monitor = Arc::new(Mutex::new(None));
         let process_sampler = Arc::new(Mutex::new(None));

@@ -1,0 +1,24 @@
+# Fixed configuration targets and their one-shot privileged writer.
+# The helper has no process runner, network, D-Bus or GUI dependency.
+[package]
+name = "niridesk-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Narrow, checked configuration transactions for NiriDesk"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "niridesk-admin"
+path = "src/admin/main.rs"
+
+[dependencies]
+niridesk-fs = { workspace = true }
+rustix = { workspace = true, features = ["event", "process", "time"] }
+ring = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

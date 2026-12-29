@@ -19,7 +19,10 @@ is_release_binary_stale() {
     # missed shared protocol, filesystem and process code after crate splits.
     # No network, lock-file update, production build or dev-only dependencies.
     local package="${bin_name}" tree="" dep suffix
-    [[ "${package}" != niridesk-scheduler ]] || package=niridesk-process
+    case "${package}" in
+        niridesk-scheduler) package=niridesk-process ;;
+        niridesk-admin) package=niridesk-config ;;
+    esac
     if [[ "${package}" =~ ^niridesk-[a-z0-9-]+$ ]] && command -v cargo >/dev/null 2>&1; then
         tree="$(timeout --kill-after=2s 6s cargo tree --manifest-path "${root}/Cargo.toml" \
             --locked --offline --color never --edges normal,build -p "${package}" \
@@ -42,6 +45,49 @@ is_release_binary_stale() {
     local newer_src=""
     newer_src="$(find "${probe_paths[@]}" -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'Cargo.lock' \) -newer "${bin_path}" -print -quit 2>/dev/null || true)"
     [[ -n "${newer_src}" ]]
+}
+
+# Never execute an installed helper to identify it. Validate root ownership,
+# mode, capabilities and parents before looking at any bytes. A file in
+# /usr/bin may belong to a package built with different flags than our checkout.
+system_helper_file_is_trusted() {
+    local path="$1" dir meta caps
+    [[ "$path" == /* && -f "$path" && -s "$path" && -x "$path" && ! -L "$path" ]] || return 1
+    [[ "$(run_with_timeout 3 stat -c '%u:%g:%a' -- "$path")" == 0:0:755 ]] || return 1
+    dir="${path%/*}"
+    while [[ -n "$dir" ]]; do
+        [[ -d "$dir" && ! -L "$dir" ]] || return 1
+        meta="$(run_with_timeout 3 stat -c '%u:%a' -- "$dir")" || return 1
+        [[ "$meta" =~ ^0:[0-7]{3,4}$ ]] && (( (8#${meta#*:} & 0022) == 0 )) || return 1
+        dir="${dir%/*}"
+    done
+    caps="$(run_with_timeout 3 getcap "$path" 2>/dev/null)" || return 1
+    [[ -z "$caps" ]]
+}
+
+system_helper_status() {
+    local name="$1" local_bin="$2" packaged="$3" path src="${root}/target/release/$1"
+    local trusted=true
+    for path in "$local_bin" "$packaged"; do
+        [[ -e "$path" || -L "$path" ]] || continue
+        if ! system_helper_file_is_trusted "$path"; then
+            printf '  [%s] %s\n' "$(msg_tr 'Cannot verify helper permissions' '无法核实助手权限')" "$path"
+            trusted=false
+            continue
+        fi
+        if [[ "$path" == "$local_bin" && -f "$src" && ! -L "$src" ]]; then
+            if ! run_with_timeout 5 cmp -s -- "$src" "$path" || is_release_binary_stale "$name" "$src"; then
+                printf '  [%s] %s\n' "$(msg_tr 'Checkout or build differs' '源码或构建版本有变化')" "$path"
+                return 1
+            fi
+        fi
+        printf '  [%s] %s (root:root 0755)\n' "$(msg_tr 'Installed' '已安装')" "$path"
+        if "$trusted"; then return 0; else return 1; fi
+    done
+    if "$trusted"; then
+        printf '  [%s] %s\n' "$(msg_tr 'System helper not installed' '未安装系统助手')" "$name"
+    fi
+    return 1
 }
 
 check_rendered_unit_status() {

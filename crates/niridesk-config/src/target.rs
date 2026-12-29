@@ -1,0 +1,136 @@
+//! Exact target registry for privileged file edits. Paths are constants and
+//! callers may supply only their IDs. Dynamic /etc discovery never confers
+//! authority. Both sides of an edit must be safe to restore later.
+
+use crate::{hosts, kernel_modules, memory, zram};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SystemTarget {
+    Hosts,
+    ZramDropin,
+    ModulesLoad,
+    Blacklist,
+    VirtualMemory,
+    HugePages,
+}
+
+use SystemTarget::*;
+
+pub const SYSTEM_TARGETS: &[SystemTarget] = &[
+    Hosts,
+    ZramDropin,
+    ModulesLoad,
+    Blacklist,
+    VirtualMemory,
+    HugePages,
+];
+
+impl SystemTarget {
+    pub fn from_id(id: &str) -> Option<Self> {
+        SYSTEM_TARGETS.iter().copied().find(|t| t.id() == id)
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Hosts => "etc.hosts",
+            // etc.zram has historically mixed snapshots of the fragment
+            // and the main file. No writer or replay path may accept it.
+            ZramDropin => "etc.zram_niridesk",
+            ModulesLoad => "etc.modules_load_niridesk",
+            Blacklist => "etc.modprobe_blacklist_niridesk",
+            VirtualMemory => "etc.sysctl_studio",
+            HugePages => "etc.thp_madvise",
+        }
+    }
+
+    pub fn path(self) -> &'static str {
+        match self {
+            Hosts => "/etc/hosts",
+            ZramDropin => zram::DROPIN_PATH,
+            ModulesLoad => kernel_modules::MODULES_LOAD_STUDIO_PATH,
+            Blacklist => kernel_modules::MODPROBE_BLACKLIST_STUDIO_PATH,
+            VirtualMemory => "/etc/sysctl.d/99-niridesk-studio.conf",
+            HugePages => "/etc/tmpfiles.d/99-niridesk-thp-madvise.conf",
+        }
+    }
+
+    pub fn limit(self) -> usize {
+        match self {
+            Hosts => hosts::MAX_BYTES,
+            ZramDropin => zram::MAX_DROPIN_BYTES,
+            ModulesLoad | Blacklist => kernel_modules::MAX_DROPIN_BYTES,
+            VirtualMemory | HugePages => 64 * 1024,
+        }
+    }
+
+    /// Deletion is only for undo of a proven first creation. Authorization
+    /// and the previous file's receipt are checked by the transaction layer.
+    pub fn validate(self, before: Option<&str>, after: Option<&str>) -> Result<(), String> {
+        if (before.is_none() && after.is_none())
+            || [before, after]
+                .into_iter()
+                .flatten()
+                .any(|s| s.len() > self.limit() || s.contains('\0'))
+        {
+            return Err("invalid configuration size or encoding".into());
+        }
+        match self {
+            Hosts => hosts::validate_change(before, after),
+            ModulesLoad => kernel_modules::validate_load(before, after),
+            Blacklist => kernel_modules::validate_blacklist(before, after),
+            ZramDropin | VirtualMemory | HugePages => {
+                for text in [before, after].into_iter().flatten() {
+                    match self {
+                        ZramDropin => zram::validate_dropin(text)?,
+                        VirtualMemory => memory::validate_vm(text)?,
+                        _ => memory::validate_thp(text)?,
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unique_scope_and_no_authority_from_legacy_names() {
+        for t in SYSTEM_TARGETS {
+            assert_eq!(SystemTarget::from_id(t.id()), Some(*t));
+            assert!(t.path().starts_with("/etc/") && !t.path().contains(".."));
+            assert_eq!(
+                SYSTEM_TARGETS
+                    .iter()
+                    .filter(|v| v.path() == t.path())
+                    .count(),
+                1
+            );
+        }
+        for id in [
+            "etc.zram",
+            "etc.hosts/",
+            "../hosts",
+            "/etc/hosts",
+            "etc.pam",
+            "etc.fstab",
+            "etc.udev.99-demo.rules",
+            "etc.makepkg",
+            "etc.modprobe.99-niridesk-blacklist.conf",
+        ] {
+            assert!(SystemTarget::from_id(id).is_none());
+        }
+        assert!(
+            ZramDropin
+                .validate(Some("set!a = shell"), Some("[zram0]\nzram-size=500"))
+                .is_err()
+        );
+        assert!(
+            ZramDropin
+                .validate(None, Some(&" ".repeat(65_537)))
+                .is_err()
+        );
+    }
+}

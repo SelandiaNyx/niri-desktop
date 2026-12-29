@@ -1,113 +1,223 @@
-//! Category/search filtering, async file loader, dirty guard, and `LoaderHandles` for
-//! `configs_audit::config_editor`.
-//!
-//! - **Submodules**:
-//!   - `mod.rs`: `LoaderHandles`, `wire_file_loader`, buffer dirty tracking (`WeakRef`), and
-//!     `connect_destroy` hook cleanup.
-//!   - `weak_and_load.rs`: `WeakLoaderWidgets`, `format_display_config_path`,
-//!     `resolve_editor_access_tier_copy`, and cycle-free async file loader.
-//!   - `catalog_nav.rs`: `WeakNavWidgets`, category/search filtering, hooks wiring, and dirty
-//!     discard confirmations.
-//!   - `tests.rs`: Focused unit tests for path Bidi sanitization and single-language tier copy.
-//! - **UI Design Freeze**: Preserves 100% identical widget tree, CSS classes, badges, tooltips,
-//!   and `zh_CN`/`en_US` single-language copy.
+//! Load the managed catalog and a selected document on background workers.
+//! File identity is always its catalog id. Dropdown indexes can change after
+//! filtering. Failed loads never replace the draft or discard its revision.
 
 mod catalog_nav;
-mod weak_and_load;
-
 #[cfg(test)]
 mod tests;
+mod weak_and_load;
 
-use std::rc::Rc;
-
+use super::helpers::confirm_discard_unsaved;
+use super::session::{Editor, Phase};
+use crate::domains::{BadgeKind, set_badge_state};
 use gtk4::prelude::*;
-use niridesk_ipc::UiLocale;
+use niridesk_design::tr;
+use niridesk_sys::{ConfigBackupMeta, ConfigDocument, SystemOpsError};
+use std::rc::Rc;
+use std::sync::Arc;
 
-use self::catalog_nav::{WeakNavWidgets, build_set_nav_controls_sensitive, wire_catalog_nav};
-use self::weak_and_load::{WeakLoaderWidgets, build_load_selected_entry};
-use super::super::ConfigsAuditHooks;
-use super::editor_ui::EditorUi;
-use crate::domains::DomainCoordinator;
-use crate::runtime::StudioRuntime;
+impl Editor {
+    pub(super) fn refresh_catalog(self: &Rc<Self>) {
+        if !self.gate.idle() {
+            self.refresh_pending.set(true);
+            return;
+        }
+        self.open_notice(tr(self.loc, "正在读取…", "Opening…"), false);
+        let ticket = self.start(Phase::Opening);
+        let mgr = self.runtime.config_mgr.clone();
+        let weak = Rc::downgrade(self);
+        self.coord.spawn_scoped(
+            &self.runtime,
+            async move { tokio::task::spawn_blocking(move || mgr.catalog()).await },
+            move |result| {
+                let Some(editor) = weak.upgrade().filter(|e| e.gate.current(ticket)) else {
+                    return;
+                };
+                // Health results take priority, including when a new report
+                // arrives while this background directory scan is running.
+                if let Some(hooks) = editor.hooks.upgrade()
+                    && hooks.hero_badge.text() == super::super::catalog_pending(editor.loc)
+                {
+                    let caption = match &result {
+                        Ok(entries) => {
+                            format!("{} {}", entries.len(), tr(editor.loc, "份配置", "files"))
+                        }
+                        Err(_) => {
+                            tr(editor.loc, "无法读取配置列表", "File list unavailable").to_owned()
+                        }
+                    };
+                    hooks.hero_badge.set_text(&caption);
+                }
+                if let Ok(entries) = result {
+                    *editor.catalog.borrow_mut() = entries;
+                    editor.start(Phase::Ready);
+                    editor.filter(true);
+                } else {
+                    editor.status(
+                        tr(
+                            editor.loc,
+                            "无法读取配置列表，请重新载入。",
+                            "Could not read the configuration list. Reload to retry.",
+                        ),
+                        true,
+                    );
+                    editor.finish();
+                }
+            },
+        );
+    }
 
-#[derive(Clone)]
-pub(super) struct LoaderHandles {
-    pub(super) load_selected_entry: Rc<dyn Fn(usize)>,
-    pub(super) set_nav_controls_sensitive: Rc<dyn Fn(bool)>,
-}
+    pub(super) fn reload(self: &Rc<Self>) {
+        if !self.gate.idle() {
+            return;
+        }
+        let id = self
+            .document()
+            .map(|d| d.entry().id.clone())
+            .or_else(|| self.retry.borrow().clone());
+        if let Some(id) = id {
+            self.request_open(id);
+        } else {
+            self.refresh_catalog();
+        }
+    }
 
-pub(super) fn wire_file_loader(
-    ui: &EditorUi,
-    runtime: &StudioRuntime,
-    coord: &DomainCoordinator,
-    hooks: &ConfigsAuditHooks,
-    loc: UiLocale,
-) -> LoaderHandles {
-    let nav = WeakNavWidgets {
-        file_dd: ui.file_dd.downgrade(),
-        config_search: ui.config_search.downgrade(),
-        file_str_list: ui.file_str_list.downgrade(),
-        match_count_badge: ui.match_count_badge.downgrade(),
-        cat_btns: Rc::new(
-            ui.cat_btns_rc
-                .iter()
-                .map(|(cat, btn)| (*cat, btn.downgrade()))
-                .collect(),
-        ),
-    };
-    let loader_widgets = WeakLoaderWidgets {
-        editor_buffer: ui.editor_buffer.downgrade(),
-        editor_view: ui.editor_view.downgrade(),
-        file_desc_lbl: ui.file_desc_lbl.downgrade(),
-        file_path_lbl: ui.file_path_lbl.downgrade(),
-        btn_copy_path: ui.btn_copy_path.downgrade(),
-        ro_badge: ui.ro_badge.downgrade(),
-        backup_count_badge: ui.backup_count_badge.downgrade(),
-        btn_diff: ui.btn_diff.downgrade(),
-        btn_save: ui.btn_save.downgrade(),
-        btn_validate: ui.btn_validate.downgrade(),
-        btn_undo: ui.btn_undo.downgrade(),
-        diff_buffer: ui.diff_buffer.downgrade(),
-        diff_scroll: ui.diff_scroll.downgrade(),
-        editor_status_lbl: ui.editor_status_lbl.downgrade(),
-    };
+    fn request_open(self: &Rc<Self>, id: String) {
+        if !self.gate.idle() {
+            return;
+        }
+        self.restore_selection();
+        if !self.dirty() {
+            self.open(id);
+            return;
+        }
+        let Some(card) = self.ui.card.upgrade() else {
+            return;
+        };
+        let revision = self.start(Phase::Confirming);
+        let accept = Rc::downgrade(self);
+        let cancel = accept.clone();
+        confirm_discard_unsaved(
+            card.upcast_ref(),
+            self.loc,
+            move || {
+                if let Some(editor) = accept.upgrade().filter(|e| e.gate.current(revision)) {
+                    // Keep the old draft until the replacement has actually loaded.
+                    editor.open(id);
+                }
+            },
+            move || {
+                if let Some(editor) = cancel.upgrade().filter(|e| e.gate.current(revision)) {
+                    editor.restore_selection();
+                    editor.finish();
+                }
+            },
+        );
+    }
 
-    let set_nav_controls_sensitive = build_set_nav_controls_sensitive(&nav);
-
-    {
-        let buf_weak = ui.editor_buffer.downgrade();
-        let loaded_c = Rc::clone(&ui.loaded_text);
-        let sup_d = Rc::clone(&ui.suppress_dirty);
-        let dirty_flag = Rc::clone(&coord.editor_dirty);
-        let failed_c = Rc::clone(&ui.load_failed);
-        ui.editor_buffer.connect_changed(move |_| {
-            if sup_d.get() || failed_c.get() {
-                return;
-            }
-            let Some(buf_c) = buf_weak.upgrade() else {
+    fn open(self: &Rc<Self>, id: String) {
+        let ticket = self.start(Phase::Opening);
+        let mgr = self.runtime.config_mgr.clone();
+        let weak = Rc::downgrade(self);
+        let target = id.clone();
+        self.status(
+            tr(self.loc, "正在读取配置…", "Reading configuration…"),
+            false,
+        );
+        let load = async move {
+            tokio::task::spawn_blocking(move || -> Result<_, SystemOpsError> {
+                let doc = mgr.open_document(&target)?;
+                if doc.entry().id != target
+                    || doc.text().contains('\0')
+                    || !doc.entry().path.is_absolute()
+                {
+                    return Err(SystemOpsError::Validation(
+                        "invalid configuration document".into(),
+                    ));
+                }
+                let backups = mgr.list_backups(&target);
+                Ok((doc, backups))
+            })
+            .await
+        };
+        self.coord.spawn_scoped(&self.runtime, load, move |result| {
+            let Some(editor) = weak.upgrade().filter(|e| e.gate.current(ticket)) else {
                 return;
             };
-            let cur = buf_c
-                .text(&buf_c.start_iter(), &buf_c.end_iter(), false)
-                .to_string();
-            dirty_flag.set(cur != *loaded_c.borrow());
+            match result {
+                Ok(Ok((doc, backups))) => editor.install(doc, backups),
+                _ => editor.load_error(id),
+            }
+            editor.finish();
         });
     }
 
-    let load_selected_entry = build_load_selected_entry(&loader_widgets, ui, runtime, coord, loc);
-    wire_catalog_nav(ui, &nav, &load_selected_entry, runtime, coord, hooks, loc);
-
-    {
-        let reload_hook = Rc::clone(&hooks.reload_active_editor);
-        let catalog_hook = Rc::clone(&hooks.refresh_editor_catalog);
-        ui.card.connect_destroy(move |_| {
-            *reload_hook.borrow_mut() = None;
-            *catalog_hook.borrow_mut() = None;
-        });
+    fn load_error(&self, id: String) {
+        if let Some(doc) = self.document() {
+            if doc.entry().id == id {
+                // A failed reload invalidates the original write capability.
+                // Keep the previous text visible and editable as a draft.
+                self.conflict.set(true);
+            }
+        } else {
+            *self.retry.borrow_mut() = Some(id);
+            if let Some(badge) = self.ui.access.upgrade() {
+                set_badge_state(
+                    &badge,
+                    BadgeKind::Warn,
+                    tr(self.loc, "读取失败", "Unavailable"),
+                );
+            }
+        }
+        self.restore_selection();
+        let reason = if self.dirty() {
+            tr(
+                self.loc,
+                "未能读取所选配置，原草稿已保留。",
+                "Could not open the selected file. Your draft was kept.",
+            )
+        } else if self.document().is_some() {
+            tr(
+                self.loc,
+                "读取失败。下方仍显示之前打开的文件。",
+                "Could not open the file. The previous file is still displayed.",
+            )
+        } else {
+            tr(
+                self.loc,
+                "无法读取所选配置。请核对权限和格式后重试。",
+                "Could not open the selected file. Check permissions and format, then retry.",
+            )
+        };
+        self.open_notice(reason, true);
+        self.status(reason, true);
     }
 
-    LoaderHandles {
-        load_selected_entry,
-        set_nav_controls_sensitive,
+    /// Only a verified open, save or undo may cross this boundary. Clear GTK's
+    /// local text-undo history to prevent Ctrl+Z from bringing back another file.
+    pub(super) fn install(&self, doc: ConfigDocument, mut backups: Vec<ConfigBackupMeta>) {
+        let Some(view) = self.ui.view.upgrade() else {
+            return;
+        };
+        self.suppress.set(true);
+        install_text(&view.buffer(), doc.text());
+        self.suppress.set(false);
+        backups.retain(|b| b.spec_id == doc.entry().id);
+        *self.backups.borrow_mut() = backups;
+        self.retry.borrow_mut().take();
+        self.coord.editor_dirty.set(false);
+        self.conflict.set(false);
+        self.output(None);
+        self.metadata(&doc);
+        *self.doc.borrow_mut() = Some(Arc::new(doc));
+        self.after_install();
     }
+}
+
+pub(super) fn install_text(buf: &gtk4::TextBuffer, text: &str) {
+    buf.begin_irreversible_action();
+    buf.set_text(text);
+    buf.place_cursor(&buf.start_iter());
+    buf.end_irreversible_action();
+    buf.set_modified(false);
 }

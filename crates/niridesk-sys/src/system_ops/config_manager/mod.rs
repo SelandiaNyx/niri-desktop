@@ -1,23 +1,8 @@
-//! Categorized user & system configuration file manager (`ConfigFilesManager`) facade uniting
-//! dynamic catalog discovery, path/Polkit safety guards, syntax validation, unified diff preview,
-//! timestamped backup/prune/undo, and atomic/Polkit-staged writes.
-//!
-//! - **Submodule layout**:
-//!   - `catalog/`: Three-category dynamic discovery (`NiriModules`, `DesktopApps`, `ReadOnlySystemEtc`).
-//!   - `validators/`: Pure-Rust LCS unified diff and strict syntax/drop-in validators.
-//!   - `backups`: Timestamped backups, pruning, Polkit staging files, and sensitive `/etc` guards.
-//!   - `path_guard`: Entry path containment, isolated drop-in symlink guards, and `pkexec install` argv builder.
-//!   - `operations`: Read, diff preview, validation, backup-guarded save, backup listing, and one-click undo.
-//! - **Managed paths & APIs**: Niri modular KDL tree (`config.kdl`, `conf/*.kdl`, isolated custom
-//!   drop-ins), desktop user dotfiles (`$XDG_CONFIG_HOME/*`, `~/.bashrc`, isolated `environment.d`
-//!   and PipeWire drop-ins), approved `/etc` files & drop-ins, `/etc/fstab` (read-only guard), and
-//!   backups in `$XDG_STATE_HOME/niridesk/config-backups/<spec_id>/`.
-//! - **Explicitly does NOT touch**: Sensitive credential/identity targets (`shadow`, `passwd`,
-//!   `sudoers.d`, `polkit-1`, SSH host/private keys, `wpa_supplicant`) or unapproved arbitrary paths.
-//! - **Fault-isolation & safety boundaries**: Rejects symlinks escaping `/etc`, symlinked isolated
-//!   drop-ins/parent dirs, NUL bytes, and oversized payloads (`> 512 KiB`); preserves `0600` mode for
-//!   proxy/session-env drop-ins; exposes `pub(crate)` Polkit & drop-in validation primitives for
-//!   sibling modules.
+//! Studio configuration catalog and immutable review documents.
+//! Read access never authorizes a write. Validation, atomically stored
+//! receipts and confirmed undo are shared by raw and structured editors.
+//! Only fixed system targets can reach the installed administrator helper.
+//! Legacy .bak files remain preview-only, including ambiguous ZRAM backups.
 
 use std::path::{Path, PathBuf};
 
@@ -92,9 +77,14 @@ pub struct ConfigBackupMeta {
     pub byte_len: u64,
 }
 
+mod archive;
 mod backups;
 mod catalog;
+mod commit;
+mod document;
 mod operations;
+mod validate;
+pub use document::ConfigDocument;
 mod path_guard;
 mod validators;
 
@@ -117,10 +107,10 @@ pub(crate) use validators::{
     validate_staged_polkit_file, validate_user_env_dropin_text,
 };
 
-pub(crate) const SPEC_ID_ZRAM: &str = "etc.zram";
 pub(crate) const SPEC_ID_MODULES_LOAD: &str = "etc.modules_load_niridesk";
 pub(crate) const SPEC_ID_MODPROBE_BLACKLIST: &str = "etc.modprobe_blacklist_niridesk";
 
+#[derive(Clone)]
 pub struct ConfigFilesManager {
     niri_dir: PathBuf,
     xdg_config_dir: PathBuf,
@@ -180,11 +170,17 @@ impl ConfigFilesManager {
         self
     }
 
+    /// Use the same absolute base for snapshots and the text editor. A
+    /// repository in the caller's working directory is never a fallback.
+    pub fn niri_dir(&self) -> &Path {
+        &self.niri_dir
+    }
+
     pub fn from_default_paths() -> Self {
         let root_cfg = default_niri_config_path();
         let niri_dir = root_cfg
             .parent()
-            .unwrap_or_else(|| Path::new("."))
+            .unwrap_or_else(|| Path::new("/etc/niri"))
             .to_path_buf();
         let xdg_cfg = resolve_default_xdg_config_from(crate::fs_safe::resolve_xdg_dir_strict(
             "XDG_CONFIG_HOME",

@@ -1,33 +1,27 @@
-//! Polkit-authenticated apply-ZRAM and maintenance-guard toggle handlers with confirmation dialogs.
+//! Polkit-authenticated maintenance-guard toggle handlers with confirmation dialogs.
 //!
 //! - **What this file owns**: Confirmation prompts, background Polkit execution, and reactive
-//!   status/toast updates for Apply ZRAM and `systemd-oomd`/`fstrim.timer` switches.
+//!   status/toast updates for `systemd-oomd`/`fstrim.timer` switches.
 //! - **Safety & cycle boundaries**: Captures only `glib::WeakRef` handles to GTK widgets inside
-//!   clicked/state-set/confirm/async closures, keeps raw config expressions for backend Polkit
-//!   writes, and strips whitespace/control/17-char Bidi-BOM-ZWSP noise before displaying dynamic
+//!   switch/confirm/async closures and strips whitespace/control/17-char Bidi-BOM-ZWSP noise before displaying dynamic
 //!   strings or backend error messages.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{
-    SystemOpsError, apply_zram_config_via_polkit, probe_power_hardware_status,
-    toggle_system_maintenance_unit_via_polkit,
-};
+use niridesk_sys::{SystemOpsError, toggle_system_maintenance_unit_via_polkit};
 
 use crate::domains::DomainCoordinator;
-use niridesk_sys::text_sanitize::sanitize_single_line as sanitize_display_text;
 use crate::runtime::StudioRuntime;
+use niridesk_sys::text_sanitize::sanitize_single_line as sanitize_display_text;
 
 use super::super::{confirm_destructive_with_cancel, confirm_suggested};
 use super::card::ZramStatusApplier;
-use super::helpers::{is_zram_generator_installed, probe_active_zram_devices};
+use super::helpers::probe_runtime;
 
-/// Upper bound on displayed ZRAM expressions/algorithms inside confirmation prompts.
-const MAX_ZRAM_FIELD_CHARS: usize = 64;
 /// Upper bound on displayed backend error messages in status labels and toasts.
 const MAX_ERROR_DISPLAY_CHARS: usize = 160;
 
@@ -61,154 +55,6 @@ fn report_action_outcome(
     if control_alive.is_some() || st_alive.is_some() {
         coord.toast(msg);
     }
-}
-
-/// Wire the Apply ZRAM Config button with a confirmation dialog and background Polkit call.
-// Single internal call site (`zram_maint::card`); wires 8 distinct button/state/runtime/applier handles directly.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn wire_apply_zram_button(
-    apply_zram_btn: &gtk4::Button,
-    runtime: &StudioRuntime,
-    coord: &DomainCoordinator,
-    selected_size: &Rc<RefCell<String>>,
-    selected_algo: &Rc<RefCell<String>>,
-    status_lbl: &gtk4::Label,
-    apply_status: &ZramStatusApplier,
-    loc: UiLocale,
-) {
-    let rt = runtime.clone();
-    let coord_c = coord.clone();
-    let sel_sz = Rc::clone(selected_size);
-    let sel_al = Rc::clone(selected_algo);
-    let st_w = status_lbl.downgrade();
-    let applier = Rc::clone(apply_status);
-
-    apply_zram_btn.connect_clicked(move |btn| {
-        if rt.read_only_mode {
-            return;
-        }
-        let expr = sel_sz.borrow().clone();
-        let algo = sel_al.borrow().clone();
-        let expr_disp = sanitize_display_text(&expr, MAX_ZRAM_FIELD_CHARS);
-        let algo_disp = sanitize_display_text(&algo, MAX_ZRAM_FIELD_CHARS);
-        let heading = tr(loc, "应用 ZRAM 内存压缩配置？", "Apply ZRAM Configuration?");
-        let body = match loc {
-            UiLocale::ZhCn => format!(
-                "将通过 Polkit 授权写入 /etc/systemd/zram-generator.conf（容量：{expr_disp}，算法：{algo_disp}），并自动备份原配置。是否继续？"
-            ),
-            UiLocale::EnUs => format!(
-                "Requests Polkit authorization to update /etc/systemd/zram-generator.conf (size: {expr_disp}, algorithm: {algo_disp}) with automatic backup. Continue?"
-            ),
-        };
-        let btn_w = btn.downgrade();
-        let rt_run = rt.clone();
-        let coord_run = coord_c.clone();
-        let st_run = st_w.clone();
-        let applier_run = Rc::clone(&applier);
-
-        confirm_suggested(
-            Some(btn),
-            heading,
-            &body,
-            tr(loc, "授权应用", "Authorize & Apply"),
-            loc,
-            move || {
-                if let Some(b) = btn_w.upgrade() {
-                    b.set_sensitive(false);
-                }
-                if let Some(st) = st_run.upgrade() {
-                    st.remove_css_class("error");
-                    st.set_text(tr(
-                        loc,
-                        "正在请求系统鉴权并写入 ZRAM 配置…",
-                        "Requesting Polkit authentication to apply ZRAM configuration...",
-                    ));
-                }
-
-                let btn_done = btn_w.clone();
-                let rt_done = rt_run.clone();
-                let coord_done = coord_run.clone();
-                let st_done = st_run.clone();
-                let applier_done = Rc::clone(&applier_run);
-                let expr_bg = expr.clone();
-                let algo_bg = algo.clone();
-
-                coord_run.spawn_scoped(
-                    &rt_run,
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            let res = apply_zram_config_via_polkit(&expr_bg, &algo_bg).map_err(|e| {
-                                (matches!(e, SystemOpsError::PermissionDenied(_)), e.to_string())
-                            });
-                            let probed = probe_power_hardware_status();
-                            let gen_ok = is_zram_generator_installed();
-                            let devs = probe_active_zram_devices();
-                            (res, probed, gen_ok, devs)
-                        })
-                        .await
-                        .map_err(|e| e.to_string())
-                    },
-                    move |join_res| {
-                        let btn_alive = btn_done.upgrade().map(|b| {
-                            b.set_sensitive(!rt_done.read_only_mode);
-                        });
-                        let (res, probed, gen_ok, devs) = match join_res {
-                            Ok(tuple) => tuple,
-                            Err(err) => {
-                                let msg = format_action_error(
-                                    loc,
-                                    "ZRAM 后台任务异常",
-                                    "ZRAM task error",
-                                    &err,
-                                );
-                                report_action_outcome(btn_alive, &st_done, &coord_done, true, &msg);
-                                return;
-                            }
-                        };
-                        applier_done(&probed, gen_ok, &devs);
-                        let (is_err, msg) = match res {
-                            Ok(()) => {
-                                let text = if gen_ok {
-                                    tr(
-                                        loc,
-                                        "已写入 /etc/systemd/zram-generator.conf 并触发重载。",
-                                        "Applied /etc/systemd/zram-generator.conf and reloaded ZRAM.",
-                                    )
-                                } else {
-                                    tr(
-                                        loc,
-                                        "已保存 /etc/systemd/zram-generator.conf，安装对应 ZRAM 生成器软件包后即可激活。",
-                                        "Saved /etc/systemd/zram-generator.conf; install zram-generator to activate.",
-                                    )
-                                };
-                                (false, text.to_string())
-                            }
-                            Err((true, _)) => (
-                                false,
-                                tr(
-                                    loc,
-                                    "已取消管理员鉴权，ZRAM 配置保持不变。",
-                                    "Polkit authorization cancelled; ZRAM config unchanged.",
-                                )
-                                .to_string(),
-                            ),
-                            Err((false, err)) => (
-                                true,
-                                format_action_error(
-                                    loc,
-                                    "应用 ZRAM 配置失败",
-                                    "Failed applying ZRAM config",
-                                    &err,
-                                ),
-                            ),
-                        };
-                        report_action_outcome(btn_alive, &st_done, &coord_done, is_err, &msg);
-                    },
-                );
-            },
-            || {},
-        );
-    });
 }
 
 /// Wire Maintenance Guard switches (`systemd-oomd.service`, `fstrim.timer`) with confirmation.
@@ -259,8 +105,12 @@ pub(super) fn wire_maintenance_switches(
                 (false, UiLocale::EnUs) => format!("Disable {unit_label}?"),
             };
             let body = match loc {
-                UiLocale::ZhCn => format!("将通过 Polkit 管理员鉴权切换系统单元 {unit} 的运行与开机自启状态。是否继续？"),
-                UiLocale::EnUs => format!("Requests Polkit authorization to toggle system unit {unit}. Continue?"),
+                UiLocale::ZhCn => format!(
+                    "将通过 Polkit 管理员鉴权切换系统单元 {unit} 的运行与开机自启状态。是否继续？"
+                ),
+                UiLocale::EnUs => {
+                    format!("Requests Polkit authorization to toggle system unit {unit}. Continue?")
+                }
             };
             let accept = if want {
                 tr(loc, "授权启用", "Authorize & Enable")
@@ -297,13 +147,14 @@ pub(super) fn wire_maintenance_switches(
                     &rt_run,
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            let res = toggle_system_maintenance_unit_via_polkit(unit, want).map_err(|e| {
-                                (matches!(e, SystemOpsError::PermissionDenied(_)), e.to_string())
-                            });
-                            let probed = probe_power_hardware_status();
-                            let gen_ok = is_zram_generator_installed();
-                            let devs = probe_active_zram_devices();
-                            (res, probed, gen_ok, devs)
+                            let res = toggle_system_maintenance_unit_via_polkit(unit, want)
+                                .map_err(|e| {
+                                    (
+                                        matches!(e, SystemOpsError::PermissionDenied(_)),
+                                        e.to_string(),
+                                    )
+                                });
+                            (res, probe_runtime())
                         })
                         .await
                         .map_err(|e| e.to_string())
@@ -312,7 +163,7 @@ pub(super) fn wire_maintenance_switches(
                         let sw_alive = sw_done.upgrade().map(|sw| {
                             sw.set_sensitive(!rt_done.read_only_mode);
                         });
-                        let (res, probed, gen_ok, devs) = match join_res {
+                        let (res, probed) = match join_res {
                             Ok(tuple) => tuple,
                             Err(err) => {
                                 let msg = format_action_error(
@@ -325,7 +176,7 @@ pub(super) fn wire_maintenance_switches(
                                 return;
                             }
                         };
-                        applier_done(&probed, gen_ok, &devs);
+                        applier_done(&probed);
                         let (is_err, msg) = match res {
                             Ok(()) => (
                                 false,
@@ -368,7 +219,15 @@ pub(super) fn wire_maintenance_switches(
                 }
             };
             if want {
-                confirm_suggested(Some(sw_w), &heading, &body, accept, loc, do_toggle, on_cancel);
+                confirm_suggested(
+                    Some(sw_w),
+                    &heading,
+                    &body,
+                    accept,
+                    loc,
+                    do_toggle,
+                    on_cancel,
+                );
             } else {
                 confirm_destructive_with_cancel(
                     Some(sw_w),
@@ -397,7 +256,10 @@ mod tests {
         let all_17 = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\
                       \u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\
                       \u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
-        assert_eq!(sanitize_display_text(&format!("{all_17}\r\n\t\x00\x07\x1b\x7f"), 64), "");
+        assert_eq!(
+            sanitize_display_text(&format!("{all_17}\r\n\t\x00\x07\x1b\x7f"), 64),
+            ""
+        );
         assert_eq!(
             sanitize_display_text("  zstd\t\n\u{202E}\u{2060}\x1b\x00fast\r\n\u{FEFF}  ", 64),
             "zstd fast"

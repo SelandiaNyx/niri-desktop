@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/niridesk-fs",
+    "crates/niridesk-config",
     "crates/niridesk-process",
     "crates/niridesk-protocol",
     "crates/niridesk-ipc",
@@ -34,6 +35,7 @@ unused_must_use = "deny"
 [workspace.dependencies]
 # Internal workspace crates
 niridesk-fs = { path = "crates/niridesk-fs" }
+niridesk-config = { path = "crates/niridesk-config" }
 niridesk-process = { path = "crates/niridesk-process" }
 niridesk-protocol = { path = "crates/niridesk-protocol" }
 niridesk-ipc = { path = "crates/niridesk-ipc" }

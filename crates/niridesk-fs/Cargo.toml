@@ -13,4 +13,4 @@ workspace = true
 
 [dependencies]
 libc = { workspace = true }
-rustix = { workspace = true, features = ["net"] }
+rustix = { workspace = true, features = ["net", "rand"] }

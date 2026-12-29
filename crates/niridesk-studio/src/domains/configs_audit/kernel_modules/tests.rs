@@ -1,7 +1,7 @@
 //! Unit tests for `configs_audit::kernel_modules`.
 //!
 //! What this file owns: pure headless tests for shared `helpers.rs` badge/readout/confirm-body
-//! formatters, module-list normalization/toggle invariants, and strict single-language copy audits.
+//! formatters, exact policy identity, and strict single-language copy audits.
 //! What this file does NOT own: GTK widget tests, `tunables_card::clamp_parallel_downloads`,
 //! `actions_wire::messages`, `modules_card::view_build`, or `user_env_card` internal helpers.
 
@@ -10,9 +10,9 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::{KernelModuleState, KernelTunablesSnapshot, THP_TMPFILES_PATH};
 
 use super::helpers::{
-    MAX_RENDERED_MODULES, contains_module_norm, format_loaded_modules_badge,
+    MAX_RENDERED_MODULES, format_loaded_modules_badge,
     format_module_state_badge, format_thp_confirm_body, format_vm_readout, thp_badge_copy,
-    thp_mode_label, toggle_module_in_list,
+    thp_mode_label,
 };
 use super::user_env_card::format_user_env_count_badge;
 use crate::domains::BadgeKind;
@@ -338,71 +338,6 @@ fn format_module_state_badge_covers_all_variants_and_hides_unknown_payload() {
 }
 
 #[test]
-fn contains_module_norm_normalizes_case_separators_and_whitespace() {
-    assert!(!contains_module_norm(&[], "ntsync"));
-    assert!(!contains_module_norm(&[], ""));
-
-    let list = vec![
-        "SND-HDA-INTEL".to_string(),
-        "  nt_sync\t\n".to_string(),
-        "nvidia_drm".to_string(),
-    ];
-    assert!(contains_module_norm(&list, "snd_hda_intel"));
-    assert!(contains_module_norm(&list, "  Nt-Sync "));
-    assert!(contains_module_norm(&list, "NVIDIA-DRM"));
-    assert!(!contains_module_norm(&list, "snd"));
-    assert!(!contains_module_norm(&list, "ntsync2"));
-    assert!(!contains_module_norm(&list, "drm"));
-    assert!(!contains_module_norm(&list, ""));
-    assert!(!contains_module_norm(&list, "   \t"));
-
-    // Bidi and non-WS control chars are stripped by `contains_module_norm`, and blanks never match.
-    assert!(contains_module_norm(&list, "nt_sync\u{202E}"));
-    assert!(contains_module_norm(&list, "\u{200B}nt_sync"));
-    assert!(contains_module_norm(&list, "nt_sync\x07"));
-    let bidi_list = vec!["ntsync\u{202E}".to_string(), "   ".to_string()];
-    assert!(contains_module_norm(&bidi_list, "ntsync"));
-    assert!(!contains_module_norm(&bidi_list, ""));
-}
-
-#[test]
-fn toggle_module_in_list_deduplicates_and_preserves_unrelated_order() {
-    assert_eq!(
-        toggle_module_in_list(&[], "  nt-sync \t", true),
-        vec!["nt-sync".to_string()]
-    );
-    assert!(toggle_module_in_list(&[], "ntsync", false).is_empty());
-
-    let list = vec![
-        "ext4".to_string(),
-        "nt_sync".to_string(),
-        "btrfs".to_string(),
-        "  NT-SYNC ".to_string(),
-    ];
-
-    let added = toggle_module_in_list(&list, "  nt-sync\t", true);
-    assert_eq!(added, vec!["ext4", "btrfs", "nt-sync"]);
-    // Repeated add is idempotent.
-    assert_eq!(toggle_module_in_list(&added, "nt-sync", true), added);
-
-    let removed = toggle_module_in_list(&list, "NtSync", false);
-    assert_eq!(removed, list);
-    let removed_norm = toggle_module_in_list(&list, "NT-SYNC", false);
-    assert_eq!(removed_norm, vec!["ext4", "btrfs"]);
-
-    // Bidi-contaminated removal target strips Bidi and removes the clean entry.
-    assert_eq!(
-        toggle_module_in_list(&added, "nt-sync\u{202E}", false),
-        vec!["ext4", "btrfs"]
-    );
-
-    // Removing then re-adding restores membership without duplicates.
-    let readded = toggle_module_in_list(&removed_norm, "nt_sync", true);
-    assert_eq!(readded, vec!["ext4", "btrfs", "nt_sync"]);
-    assert!(contains_module_norm(&readded, "nt-sync"));
-}
-
-#[test]
 fn thp_helpers_reject_all_65_controls_17_bidi_and_18_unicode_ws() {
     let safe_zh = format_thp_confirm_body("unknown", UiLocale::ZhCn);
     let safe_en = format_thp_confirm_body("unknown", UiLocale::EnUs);
@@ -484,59 +419,17 @@ fn module_state_and_loaded_badge_boundaries_hide_hostile_payloads() {
 }
 
 #[test]
-fn module_list_helpers_cover_bidi_controls_unicode_ws_and_empty_name_bugs() {
-    let clean_list = vec!["nt_sync".to_string(), "snd-hda-intel".to_string()];
-
-    // All 17 Bidi chars are stripped by `contains_module_norm` and `toggle_module_in_list`.
-    for ch in ALL_17_BIDI {
-        let spoofed = format!("nt_sync{ch}");
-        assert!(contains_module_norm(&clean_list, &spoofed), "bidi {ch:?}");
-        assert_eq!(
-            toggle_module_in_list(&clean_list, &spoofed, false),
-            vec!["snd-hda-intel".to_string()]
-        );
+fn module_actions_reject_unknown_identity_instead_of_sanitizing_to_a_real_target() {
+    use niridesk_sys::ModulePolicy;
+    let policy = ModulePolicy::Load;
+    let original = "nt_sync\n# 手写\nSND-HDA-INTEL\n";
+    for ch in all_65_controls().chain(ALL_17_BIDI).chain(ALL_18_UNICODE_WS) {
+        let spoof = format!("nt{ch}_sync");
+        assert!(policy.patch(original, &spoof, false).is_err(), "{ch:?}");
+        assert!(policy.patch(original, &spoof, true).is_err(), "{ch:?}");
     }
-
-    // All 65 C0/DEL/C1 controls: WS controls are trimmed by `str::trim()`, non-WS are stripped.
-    let mut ctrl_count = 0usize;
-    for ch in all_65_controls() {
-        ctrl_count += 1;
-        let wrapped = format!("{ch}nt_sync{ch}");
-        assert!(contains_module_norm(&clean_list, &wrapped), "ctrl {ch:?}");
-        assert_eq!(
-            toggle_module_in_list(&clean_list, &wrapped, false),
-            vec!["snd-hda-intel".to_string()]
-        );
-    }
-    assert_eq!(ctrl_count, 65);
-
-    // All 18 non-control non-ASCII Unicode whitespace chars are trimmed at edges.
-    for ch in ALL_18_UNICODE_WS {
-        assert!(contains_module_norm(&clean_list, &format!("{ch}NT-SYNC{ch}")), "ws {ch:?}");
-        let toggled = toggle_module_in_list(&clean_list, &format!("{ch}NT-SYNC{ch}"), false);
-        assert_eq!(toggled, vec!["snd-hda-intel".to_string()]);
-    }
-
-    // Empty, whitespace-only, or Bidi/control-only `module_name` values are rejected cleanly.
-    for blank in ["", "\u{00A0}  \t", "\u{202E}\u{200B}\x07"] {
-        assert_eq!(toggle_module_in_list(&clean_list, blank, true), clean_list);
-        assert_eq!(toggle_module_in_list(&clean_list, blank, false), clean_list);
-    }
-    let list_with_blank = vec!["ext4".to_string(), "\u{3000}".to_string()];
-    assert!(!contains_module_norm(&list_with_blank, ""));
-    assert_eq!(
-        toggle_module_in_list(&list_with_blank, "   ", false),
-        list_with_blank
-    );
-
-    // Bidi and non-WS controls are stripped so `"nt_sync\u{202E}"` deduplicates onto clean `"nt_sync"`.
-    let with_bidi_dup = toggle_module_in_list(&clean_list, "nt_sync\u{202E}", true);
-    assert_eq!(with_bidi_dup, vec!["snd-hda-intel", "nt_sync"]);
-
-    // Mixed `-`/`_` separators normalize equivalently and preserve caller's trimmed casing.
-    let mixed = vec!["a-b_c".to_string(), "A_B-C".to_string(), "ext4".to_string()];
-    assert_eq!(
-        toggle_module_in_list(&mixed, "  A-b_C  ", true),
-        vec!["ext4".to_string(), "A-b_C".to_string()]
-    );
+    assert!(policy.patch(original, "NT-SYNC", false).is_err());
+    assert_eq!(policy.patch(original, "nt-sync", false).unwrap(), "# 手写\nSND-HDA-INTEL\n");
+    assert!(policy.patch(original, "", false).is_err());
+    assert!(policy.patch(original, "", true).is_err());
 }

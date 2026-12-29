@@ -114,8 +114,14 @@ print_sudo_cleanup() {
 
 print_system_cutover() {
     printf '%s\n' "$(msg_tr '==> Optional System-Level Cutover Status (read-only; never runs sudo):' '==> 可选系统级部署状态（只读检查，绝不自动执行 sudo）：')"
+    # Helpers are installed by the transactional system installer or an
+    # Arch package. Never suggest copying a user-supplied executable as root.
+    local helper helpers_current=true
+    for helper in "${SYSTEM_HELPERS[@]}"; do
+        system_helper_status "${helper}" "/usr/local/bin/${helper}" "/usr/bin/${helper}" ||
+            helpers_current=false
+    done
     local entries=(
-        "/usr/local/bin/niridesk-scheduler|${root}/target/release/niridesk-scheduler|0755|scheduler-bin"
         "/usr/local/bin/niridesk-greeter|${root}/target/release/niridesk-greeter|0755|greeter-bin"
         "/etc/udev/rules.d/65-niridesk-rgb.rules|${root}/systemd/udev/65-niridesk-rgb.rules|0644|udev-rgb"
         "/etc/greetd/config.toml|${root}/systemd/greetd/config.toml|0644|greetd-cfg"
@@ -191,7 +197,7 @@ print_system_cutover() {
         if "${needs_greetd_enable}"; then
             printf '    # Optional (switch display manager to greetd + niridesk-greeter): sudo systemctl enable greetd.service\n'
         fi
-    else
+    elif "${helpers_current}"; then
         printf '  %s\n' "$(msg_tr 'All optional system-level cutover files are deployed and up to date.' '所有可选系统级文件均已部署且与仓库一致。')"
     fi
 
@@ -242,8 +248,9 @@ print_system_cutover() {
     fi
 }
 
-# User symlinks only. The priority helper is installed separately as a
-# root-owned executable and intentionally never resolved through this directory.
+# System helpers are verified after the workspace build, never linked to
+# a user's PATH or included in the user deployment manifest.
+SYSTEM_HELPERS=(niridesk-scheduler niridesk-admin)
 BINARIES=(niridesk-shell niridesk-studio niridesk-ctl niridesk-lock niridesk-wallpaperd niridesk-stage niridesk-greeter niridesk-capture niridesk-rgb)
 
 reload_user_systemd() {
@@ -297,7 +304,7 @@ deploy_user_files() {
 }
 
 build_and_link_binaries() {
-    # Keep cargo, status, symlink targets and the two root-owned bootstrap
+    # Keep cargo, status, symlink targets and the root-owned bootstrap
     # helpers on the same output tree, even with a global Cargo target-dir.
     local cargo_args=(build --workspace --release --locked --target-dir "${root}/target")
     local b src_bin
@@ -321,9 +328,9 @@ build_and_link_binaries() {
     fi
     (cd -- "${root}" && run_with_timeout 7200 cargo "${cargo_args[@]}")
 
-    for b in "${BINARIES[@]}" niridesk-scheduler; do
+    for b in "${BINARIES[@]}" "${SYSTEM_HELPERS[@]}"; do
         src_bin="${root}/target/release/${b}"
-        [[ -f "${src_bin}" && -x "${src_bin}" && ! -L "${src_bin}" ]] || fail "Missing or unsafe release binary: ${src_bin}"
+        [[ -f "${src_bin}" && -s "${src_bin}" && -x "${src_bin}" && ! -L "${src_bin}" ]] || fail "Missing or unsafe release binary: ${src_bin}"
     done
     for b in "${BINARIES[@]}"; do
         deployment_stage_link "@bin/${b}"

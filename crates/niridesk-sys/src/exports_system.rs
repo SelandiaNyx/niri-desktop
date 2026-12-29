@@ -36,19 +36,15 @@ pub use crate::app_store_and_netsec::{
 };
 pub use crate::arch_maintenance::{
     CRITICAL_PROTECTED_MODULES, ETC_ROOT_PATH, KernelModuleState, KernelModulesSnapshot,
-    LoadedKernelModule, MODPROBE_BLACKLIST_STUDIO_PATH, MODULES_LOAD_STUDIO_PATH,
-    PACNEW_SCAN_MAX_DEPTH, PACNEW_SCAN_MAX_ENTRIES, PROC_MODULES_PATH, PacFileEntry, PacFileKind,
-    PacScanReport, StoredConfigBackupItem, apply_modprobe_blacklist_via_polkit,
-    apply_modules_load_via_polkit, apply_pacnew_via_polkit, build_apply_pacnew_polkit_args,
-    build_modprobe_blacklist_polkit_args, build_modules_load_polkit_args,
-    build_remove_pac_polkit_args, delete_stored_config_backup, delete_stored_config_backup_in,
-    is_critical_protected_module, list_all_config_backups, list_all_config_backups_in,
-    parse_modprobe_blacklist_conf, parse_modules_load_conf, parse_proc_modules,
-    prepare_pac_remove_in, prepare_pacnew_apply_in, probe_kernel_modules, probe_kernel_modules_in,
-    read_stored_config_backup, read_stored_config_backup_in, remove_pac_file_via_polkit,
-    render_modprobe_blacklist_conf, render_modules_load_conf, scan_pac_files, scan_pac_files_in,
-    scan_pac_files_in_with_limits, validate_blacklist_module_name, validate_etc_pac_path,
-    validate_kernel_module_name,
+    LoadedKernelModule, MODPROBE_BLACKLIST_STUDIO_PATH, MODULES_LOAD_STUDIO_PATH, ModuleError,
+    ModulePolicy, ModuleReview, PACNEW_SCAN_MAX_DEPTH, PACNEW_SCAN_MAX_ENTRIES, PROC_MODULES_PATH,
+    PacFileEntry, PacFileKind, PacScanReport, StoredConfigBackupItem, apply_pacnew_via_polkit,
+    build_apply_pacnew_polkit_args, build_remove_pac_polkit_args, delete_stored_config_backup,
+    delete_stored_config_backup_in, is_critical_protected_module, list_all_config_backups,
+    list_all_config_backups_in, parse_proc_modules, prepare_pac_remove_in, prepare_pacnew_apply_in,
+    probe_kernel_modules, read_stored_config_backup, read_stored_config_backup_in,
+    remove_pac_file_via_polkit, scan_pac_files, scan_pac_files_in, scan_pac_files_in_with_limits,
+    validate_blacklist_module_name, validate_etc_pac_path, validate_kernel_module_name,
 };
 pub use crate::arch_mirrors_bundle::{
     ArchMirrorEntry, ArchMirrorlistDocument, BUNDLE_FORMAT_VERSION, BUNDLE_MANIFEST_FILENAME,
@@ -146,7 +142,7 @@ pub use crate::system_identity::{
 pub use crate::system_ops::{
     AppearanceConfigFile, ArchPackageReport, RepositoryUpdateStatus, AuditSeverity, BOOTSTRAP_PROFILE_FILENAME,
     BootstrapProfileRecord, BootstrapProfileTier, ConfigBackupMeta, ConfigCatalogEntry,
-    ConfigCategory, ConfigFilesManager, ConfigSyntaxKind, ContainerVirtReport, CpuCoreClass,
+    ConfigCategory, ConfigDocument, ConfigFilesManager, ConfigSyntaxKind, ContainerVirtReport, CpuCoreClass,
     CpuTopologyInfo, DefaultAppRole, DesktopSettingsKdl, FactoryResetOutcome,
     GamingSchedulerStatus, GREETD_GREETER_PAM_TEMPLATE, GesturesSettingsKdl, HealthAuditItem,
     InputSettingsKdl,

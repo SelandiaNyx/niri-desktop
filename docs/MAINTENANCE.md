@@ -10,7 +10,7 @@
 
 ```bash
 ./check.sh --config         # 校验 Niri、配置隔离、脚本和发布安装流程，详见 VALIDATION.md
-./check.sh --tests          # 依赖边界、Clippy、17 个 Crate 的测试、Release 链接审计与自检，详见 VALIDATION.md
+./check.sh --tests          # 依赖边界、Clippy、工作区测试、Release 链接审计与自检，详见 VALIDATION.md
 ./control.sh clean-cache    # 清理过期 Cargo 调试构建缓存（优先 cargo-sweep --time 14，否则安全清理 target/debug 并保留 target/release）
 ./control.sh repair         # 重建缺失的链接和用户单元，保留用户后来修改的文件
 ./control.sh status         # 检查全部 9 个 ~/.local/bin 软链接与源码过期状态、systemd 单元模板漂移、可选工具及系统级 cutover 状态
@@ -99,9 +99,9 @@
 `niridesk-studio` 已将常见日常排障与系统级调优统一收束在 11 页（`Home` 总览 + 10 大模块化分段子标签控制域）内（后端模块化拆分与完整隔离矩阵见 [FILE_MAP.md](FILE_MAP.md)）：
 
 - **全系统配置文件、`/etc` 事务编辑、`.pacnew`、会话环境变量与便携迁移包（Domain 10 `ConfigsAudit`）**：
-  - `ConfigFilesManager`（位于 `crates/niridesk-sys/src/system_ops/config_manager/`）统一管理 **Niri 模块**（含独立隔离的 `conf/render-guard.kdl`、`conf/custom-binds.kdl` 与 `conf/custom-window-rules.kdl`）、**桌面应用配置**（含 `MangoHud.conf`、WirePlumber/PipeWire 护盾 drop-in、`52-niridesk-echo-cancel.conf`、`60-niridesk-proxy.conf` 与 `61-niridesk-user-env.conf`）与 **系统 `/etc` 配置**（`pacman.conf`、`makepkg.conf`、`mkinitcpio.conf`、`zram-generator.conf`（注：新配置优先写入隔离 drop-in `/etc/systemd/zram-generator.conf.d/50-niridesk.conf`）、`99-niridesk-thp-madvise.conf`、`99-niridesk-studio.conf`、`99-niridesk-blacklist.conf`、`greetd`、`hosts`、`environment` 及动态发现的 `sysctl.d`/`tmpfiles.d`/`modprobe.d`/`udev/rules.d`，`/etc/fstab` 始终只读保护）。
-  - 保存前必经统一 Diff 预览与语法校验（KDL 调用 `niri validate -c`，并校验 SPA-JSON / `modules-load` / `modprobe` / 环境变量 syntax）；系统文件经标准 `pkexec` Polkit 鉴权写回；每次写入自动备份至 `${XDG_STATE_HOME:-~/.local/state}/niridesk/config-backups/` 支持在 Sub-tab 4 (`backup_reset/`) 浏览预览、清理与一键撤销。
-  - **Arch `.pacnew`/`.pacsave` 治理与模块黑名单 (`arch_maintenance/`)**：Home 注意力横幅与 Domain 10 Sub-tab 3 (`pacnew-resolver`) 提供深度受限 `/etc` 扫描与统一 Diff，经二次确认 + Polkit 备份后合并或移除（自动屏蔽 `shadow`/`passwd`/`sudoers`/`polkit-1`/`crypttab` 等关键认证文件）；Sub-tab 1 (`kernel_modules/`) 可只读浏览 `/proc/modules`、隔离管理 `/etc/modules-load.d/99-niridesk-studio.conf` 与 `/etc/modprobe.d/99-niridesk-blacklist.conf`（禁止拉黑核心引导/存储/输入模块），并独立以 `0600` 原子管理 `~/.config/environment.d/61-niridesk-user-env.conf`。
+  - 在配置编辑器选择文件。保存或撤销前核对变更预览。只读标记表示缺少安全写入条件，或文件超出[受管范围](ARCHITECTURE.md#16-配置编辑和撤销)。需要安装的系统助手见[安装说明](INSTALL.md)。压缩内存只写独立片段，主文件单独查看。
+  - 文件被其他程序修改时，先保留草稿，重新加载后核对差异。若提示读回失败，先重新查看当前文件再决定是否继续。编辑器与对应设置卡共享最近一次可用撤销。旧 `.bak` 文件可浏览和清理，不能直接覆盖当前配置。
+  - 内核与模块页可查看当前模块、编辑下次开机的加载和屏蔽规则，以及独立的用户会话变量。操作不会主动加载或卸载模块。遇到软件包配置冲突，先核对双方来源，避免删除或覆盖认证文件。
   - **深化 7 层健康体检 (`health_audit/`) 与便携 `.tar.gz` 迁移包 (`arch_mirrors_bundle/`)**：Layer 6 纳入 `/etc/*.pacnew`/`.pacsave` 残余审计，Layer 7 纳入 `conf/{custom-window-rules,custom-binds,render-guard}.kdl` 结构校验及 `60`/`61` 会话环境 drop-in 校验；**恢复出厂默认 (`restore_factory_defaults_transactional`)** 保留全部硬件与自定义守卫文件；Sub-tab 4 的 `configs-portable-bundle` 支持按显式白名单导出可移植 `.tar.gz`（排除机器专属显示器/渲染守卫、`shell.db`/密钥与 `/etc`），导入前执行双阶段 `tar -tzf`/`-tzvf` 防 Tar-Slip/符号链接审查、`0700` 暂存、全树 `niri validate -c` 与 `config-backups/` 自动快照。
 - **高采样率 USB、游戏音频防爆音护盾与 PipeWire 回声消除（Domain 4 `AudioCapture`）**：
   - `crates/niridesk-sys/src/audio_guard/` 动态探测 `>= 96 kHz` USB ALSA 播放节点，生成独立用户 drop-in `~/.config/wireplumber/wireplumber.conf.d/51-niridesk-usb-audio-guard.conf` 等比放大 `api.alsa.headroom` / `period-size`（保持 `~10.67 ms` 余量而不触碰 `48 kHz` 设备），并在 `~/.config/pipewire/pipewire-pulse.conf.d/51-niridesk-wine-audio.conf` 为 Wine/游戏设置 `512/48000` 安全缓冲地板。
@@ -173,6 +173,7 @@ env -u WAYLAND_DISPLAY -u DISPLAY niridesk-greeter --self-test
 env -u WAYLAND_DISPLAY -u DISPLAY niridesk-capture --self-test
 env -u WAYLAND_DISPLAY -u DISPLAY niridesk-rgb --self-test
 ./target/release/niridesk-scheduler --self-test
+./target/release/niridesk-admin --self-test
 niridesk-shell --self-test
 niridesk-studio --self-test
 ```

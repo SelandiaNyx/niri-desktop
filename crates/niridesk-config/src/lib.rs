@@ -1,0 +1,13 @@
+//! Configuration contracts shared by the Studio backend and the one-shot
+//! administrator program. The target ID determines the exact file, allowed
+//! syntax and reversible edits. No user-supplied paths, commands or policy.
+//! The privileged entry point and its private state are separate from this library.
+
+pub mod history;
+pub mod hosts;
+pub mod kernel_modules;
+pub mod memory;
+pub mod proof;
+mod target;
+pub mod zram;
+pub use target::{SYSTEM_TARGETS, SystemTarget};

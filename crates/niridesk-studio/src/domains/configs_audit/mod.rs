@@ -39,6 +39,10 @@ pub(super) use sync_hooks::{
     format_hero_audit_badge, set_flow_children_unfocusable,
 };
 
+fn catalog_pending(loc: niridesk_ipc::UiLocale) -> &'static str {
+    niridesk_design::tr(loc, "读取配置列表…", "Loading files…")
+}
+
 /// Construct Domain 10 (`StudioTab::ConfigsAudit`) as a modular 4-sub-tab segmented workspace.
 pub fn build_configs_audit_domain(
     runtime: &StudioRuntime,
@@ -47,13 +51,12 @@ pub fn build_configs_audit_domain(
 ) -> gtk4::ScrolledWindow {
     let loc = runtime.theme_state.borrow().locale;
 
-    let catalog_all = runtime.config_mgr.catalog();
     let hero_badge_init = if let Some(ref rep) = initial.health_audit {
         format_hero_audit_badge(rep.ok_count, rep.items.len(), loc)
-    } else if loc.is_zh() {
-        format!("{} 份受管配置", catalog_all.len())
     } else {
-        format!("{} Managed Files", catalog_all.len())
+        // Catalog scanning can traverse many /etc and dotfile directories.
+        // Reuse the editor's generation-checked result after the first frame.
+        catalog_pending(loc).to_owned()
     };
 
     let (kernel_scroller, kernel_page) = create_subtab_scroller();

@@ -69,7 +69,7 @@ jobs:
         run: |
           ./tools/check-dependencies.sh
           ./tools/check-linkage.sh ./target/release
-          for binary in lock shell wallpaperd stage greeter capture rgb scheduler; do
+          for binary in lock shell wallpaperd stage greeter capture rgb scheduler admin; do
             timeout --kill-after=5s 60s "./target/release/niridesk-$binary" --self-test
           done
 

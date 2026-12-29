@@ -21,9 +21,10 @@
 
 | 维度 | 当前确定性基线 |
 | :--- | :--- |
-| 工作区规模 | Rust 2024，17 个 Crate。`niridesk-process` 同时提供库和调度助手。完整职责见 [模块地图](docs/FILE_MAP.md)。 |
-| ABI 与链接边界 | `Niri >= 26.04`、`gtk4 >= 4.12`、`gtk4-layer-shell >= 1.0`、`libadwaita >= 1.5`（仅 `niridesk-studio`）；全部 10 个二进制 `0` `libddcutil`；`niridesk-stage` `0` GTK/GDK/Pixbuf/Cairo/Pango/MPV/tokio 链接；`niridesk-{lock,greeter,scheduler}` `0` `libgtk-4`/`libgdk-4`/`libadwaita` 链接 |
+| 工作区规模 | Rust 2024，18 个 Crate，9 个桌面程序和 2 个系统助手。完整职责见[模块地图](docs/FILE_MAP.md)。 |
+| ABI 与链接边界 | `Niri >= 26.04`、`gtk4 >= 4.12`、`gtk4-layer-shell >= 1.0`、`libadwaita >= 1.5`（仅 `niridesk-studio`）；全部 11 个二进制 `0` `libddcutil`；`niridesk-stage` `0` GTK/GDK/Pixbuf/Cairo/Pango/MPV/tokio 链接；`niridesk-{lock,greeter,scheduler,admin}` `0` `libgtk-4`/`libgdk-4`/`libadwaita` 链接 |
 | 进程控制 | 界面持有采样身份。`niridesk-scheduler` 须由系统安装。未安装时提高优先级会明确提示。尚未在正式桌面执行真实授权或系统写入。 |
+| 配置编辑 | 编辑器、主机名映射、压缩内存和内核模块按同一份文件版本核对。`niridesk-admin` 只接受[指定目标](docs/ARCHITECTURE.md#16-配置编辑和撤销)。旧备份只能预览。隔离测试覆盖模拟根目录，未实机鉴权或重启。 |
 | 应用控制 | 软件和性能页共用应用记录与控制面板。设置保存、当前窗口动作和软件包事务分别核验。运行窗口仅开放已确认归属的操作。[架构第 10 节](docs/ARCHITECTURE.md#10-单应用控制) |
 | 服务与定时任务 | 应用页按软件包核对服务。系统与用户范围分开，自启和运行分开。真实授权、跨发行版的联动与回退仍需可丢弃系统复验。[架构第 13 节](docs/ARCHITECTURE.md#13-服务和定时任务) |
 | 安装与卸载 | `control.sh` 按目标和内容核验归属。系统引导保留原登录器和防火墙，显式选择后才修改。尚未在新装机执行特权安装、重启或远端发布。见[部署说明](docs/INSTALL.md)。 |

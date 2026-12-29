@@ -23,7 +23,7 @@ pub const LOGIND_POWER_DROPIN_PATH: &str = "/etc/systemd/logind.conf.d/50-niride
 pub const BATTERY_THRESHOLD_TMPFILES_PATH: &str =
     "/etc/tmpfiles.d/98-niridesk-battery-threshold.conf";
 /// Isolated `zram-generator` drop-in path (preferred over mutating monolithic `/etc/systemd/zram-generator.conf`).
-pub const ZRAM_GENERATOR_DROPIN_PATH: &str = "/etc/systemd/zram-generator.conf.d/50-niridesk.conf";
+pub const ZRAM_GENERATOR_DROPIN_PATH: &str = niridesk_config::zram::DROPIN_PATH;
 /// Legacy monolithic `zram-generator` path retained for read-only fallback detection.
 pub const ZRAM_GENERATOR_CONF_PATH: &str = "/etc/systemd/zram-generator.conf";
 
@@ -254,6 +254,20 @@ fn parse_bracketed_zram_algo(raw: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Current capacity in bytes and selected compression of the one managed
+/// device. Never treat a configured value as a measurement. Run on a worker.
+pub fn probe_zram0_runtime() -> (Option<u64>, Option<String>) {
+    probe_zram0_runtime_in(Path::new(ZRAM0_SYSFS_DIR))
+}
+
+pub(super) fn probe_zram0_runtime_in(dir: &Path) -> (Option<u64>, Option<String>) {
+    let bytes = read_u64_file(&dir.join("disksize")).filter(|n| *n > 0);
+    let algorithm = bytes
+        .and_then(|_| read_trimmed_file(&dir.join("comp_algorithm")))
+        .and_then(|raw| parse_bracketed_zram_algo(&raw));
+    (bytes, algorithm)
 }
 
 fn probe_zram_in(

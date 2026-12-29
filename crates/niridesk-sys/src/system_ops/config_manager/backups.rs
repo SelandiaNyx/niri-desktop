@@ -11,12 +11,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::system_ops::current_unix_ms;
 use super::{ConfigBackupMeta, MAX_CONFIG_BACKUPS_PER_SPEC, SystemOpsError};
+use crate::system_ops::current_unix_ms;
 
 pub(super) const MAX_BACKUP_DIR_SCAN_ITEMS: usize = 1024;
 const MAX_BACKUP_SPEC_DIR_CHARS: usize = 128;
-
 
 pub struct StagedPolkitFile {
     stage_dir: PathBuf,
@@ -81,14 +80,26 @@ pub fn create_config_backup_bytes(
     crate::fs_safe::ensure_owned_private_dir(backups_root)?;
     let spec_dir = backups_root.join(sanitize_backup_dir_name(spec_id));
     crate::fs_safe::ensure_owned_private_dir(&spec_dir)?;
-    let mut backup_ts = current_unix_ms();
-    // Use `symlink_metadata` so dangling symlinks cannot cause a filename collision.
-    while fs::symlink_metadata(spec_dir.join(format!("{backup_ts}.bak"))).is_ok() {
-        backup_ts = backup_ts.saturating_add(1);
-    }
+    let dir =
+        crate::fs_safe::transaction::Directory::open(&spec_dir, crate::fs_safe::effective_uid())?;
+    dir.require_private()?;
+    let lock = dir.lock()?;
+    let start = current_unix_ms();
+    // A bounded search plus RENAME_NOREPLACE prevents two callers from
+    // publishing different snapshots with the same timestamp.
+    let backup_ts=(0..MAX_BACKUP_DIR_SCAN_ITEMS as u64)
+        .map(|offset|start.saturating_add(offset))
+        .find(|ts|matches!(fs::symlink_metadata(spec_dir.join(format!("{ts}.bak"))),Err(e) if e.kind()==std::io::ErrorKind::NotFound))
+        .ok_or_else(||std::io::Error::from(std::io::ErrorKind::AlreadyExists))?;
     let backup_id = format!("{backup_ts}.bak");
     let backup_path = spec_dir.join(&backup_id);
-    crate::fs_safe::atomic_write_bytes_strict(&backup_path, old_bytes, 0o600, true)?;
+    lock.replace(
+        backup_id.as_ref(),
+        old_bytes.len(),
+        None,
+        Some((old_bytes, 0o600)),
+        |_| Ok(()),
+    )?;
     prune_old_backups(&spec_dir, MAX_CONFIG_BACKUPS_PER_SPEC);
     Ok(ConfigBackupMeta {
         backup_id,
@@ -114,9 +125,7 @@ pub(crate) async fn run_pkexec_args(args: &[String]) -> Result<(), SystemOpsErro
         crate::polkit::PkexecError::Dismissed => {
             SystemOpsError::PermissionDenied("Polkit authentication cancelled".into())
         }
-        crate::polkit::PkexecError::AuthOrExecFailed(msg) => {
-            SystemOpsError::PermissionDenied(msg)
-        }
+        crate::polkit::PkexecError::AuthOrExecFailed(msg) => SystemOpsError::PermissionDenied(msg),
         other => SystemOpsError::CommandFailed(other.to_string()),
     })
 }
@@ -166,11 +175,7 @@ pub fn is_sensitive_etc_path(path: &Path) -> bool {
             return true;
         }
         // Block `/etc/systemd/system` units/drop-ins from generic automated `.pacnew` overwrites.
-        if s == "systemd"
-            && components
-                .get(idx + 1)
-                .is_some_and(|next| next == "system")
-        {
+        if s == "systemd" && components.get(idx + 1).is_some_and(|next| next == "system") {
             return true;
         }
     }
@@ -212,8 +217,6 @@ pub(crate) fn has_parent_dir_traversal(path: &Path) -> bool {
         .any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
-
-
 pub(super) fn sanitize_backup_dir_name(spec_id: &str) -> String {
     let cleaned: String = spec_id
         .chars()
@@ -249,16 +252,11 @@ pub(super) fn prune_old_backups(spec_dir: &Path, keep: usize) {
         .map(|e| e.path())
         .filter(|p| {
             p.extension().and_then(|e| e.to_str()) == Some("bak")
-                && fs::symlink_metadata(p)
-                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                && fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
         })
-        .map(|p| {
-            let ts = p
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            (ts, p)
+        .filter_map(|p| {
+            let ts = p.file_stem()?.to_str()?.parse::<u64>().ok()?;
+            (p.file_name()?.to_str()? == format!("{ts}.bak")).then_some((ts, p))
         })
         .collect();
     files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));

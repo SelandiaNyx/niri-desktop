@@ -1,24 +1,20 @@
-//! Visual ZRAM preset configurator pane, `WeakRef`-wired pills, and maintenance guard rows.
+//! Visual ZRAM preset configurator pane, custom size, and maintenance guard rows.
 //!
 //! - **What this file owns**: Building the capacity/algorithm preset pill grids, the
-//!   Apply ZRAM Config button (respecting `read_only_mode`), `WeakRef`-based pill selection
-//!   wiring, and the `systemd-oomd.service` / `fstrim.timer` maintenance guard list rows.
+//!   review, undo and reset buttons, and the `systemd-oomd.service` / `fstrim.timer` maintenance guard list rows.
 //! - **Explicitly does NOT own**: Polkit confirmation dialogs or execution
-//!   (`super::super::zram_actions`), live status probing (`status`), or preset tables
+//!   (`super::editor`), live status probing (`status`), or preset tables
 //!   (`super::super::helpers`).
 //! - **Safety & degradation boundaries**: Pill click closures capture only `glib::WeakRef`
 //!   handles to sibling buttons to avoid GTK/`Rc` reference cycles; switches start disabled
 //!   until the first probe completes and always bind accessible `LabelledBy` relations;
 //!   `read_only_mode` disables apply mutations and switches tooltips accordingly.
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
-use crate::domains::{build_list, set_pill_active, set_pointer};
+use crate::domains::{build_list, set_pointer};
 use crate::runtime::StudioRuntime;
 
 use super::super::helpers::{ZRAM_ALGO_PRESETS, ZRAM_SIZE_PRESETS, make_two_line_pill};
@@ -26,8 +22,11 @@ use super::super::helpers::{ZRAM_ALGO_PRESETS, ZRAM_SIZE_PRESETS, make_two_line_
 /// Widgets and selection state backing the visual ZRAM configurator pane.
 pub(super) struct ConfiguratorWidgets {
     pub(super) pane: gtk4::Box,
-    pub(super) selected_size: Rc<RefCell<String>>,
-    pub(super) selected_algo: Rc<RefCell<String>>,
+    pub(super) saved: gtk4::Label,
+    pub(super) message: gtk4::Label,
+    pub(super) size: gtk4::Entry,
+    pub(super) reset: gtk4::Button,
+    pub(super) undo: gtk4::Button,
     pub(super) size_buttons: Vec<(&'static str, gtk4::Button)>,
     pub(super) algo_buttons: Vec<(&'static str, gtk4::Button)>,
     pub(super) apply_zram_btn: gtk4::Button,
@@ -51,14 +50,11 @@ pub(super) fn build_configurator_pane(
     let pane = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     pane.add_css_class("nd-inset");
 
-    let selected_size = Rc::new(RefCell::new("min(ram / 2, 4096)".to_string()));
-    let selected_algo = Rc::new(RefCell::new("zstd".to_string()));
+    let saved = caption("");
+    saved.add_css_class("nd-user-content");
+    pane.append(&saved);
 
-    let size_hdr = gtk4::Label::new(Some(tr(
-        loc,
-        "ZRAM 容量上限预设",
-        "ZRAM Capacity Preset",
-    )));
+    let size_hdr = gtk4::Label::new(Some(tr(loc, "ZRAM 容量上限预设", "ZRAM Capacity Preset")));
     size_hdr.add_css_class("nd-caption");
     size_hdr.set_halign(gtk4::Align::Start);
     pane.append(&size_hdr);
@@ -74,13 +70,7 @@ pub(super) fn build_configurator_pane(
         .build();
     let mut size_buttons = Vec::with_capacity(ZRAM_SIZE_PRESETS.len());
     for &(expr, zh_lbl, en_lbl) in ZRAM_SIZE_PRESETS {
-        let btn = make_two_line_pill(
-            tr(loc, zh_lbl, en_lbl),
-            expr,
-            false,
-            true,
-            expr == "min(ram / 2, 4096)",
-        );
+        let btn = make_two_line_pill(tr(loc, zh_lbl, en_lbl), expr, false, true, false);
         size_flow.insert(&btn, -1);
         size_buttons.push((expr, btn));
     }
@@ -91,16 +81,27 @@ pub(super) fn build_configurator_pane(
     }
     pane.append(&size_flow);
 
-    let algo_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    algo_row.set_hexpand(true);
+    let size = gtk4::Entry::builder()
+        .hexpand(true)
+        .placeholder_text("min(ram / 2, 16384)")
+        .build();
+    size.add_css_class("nd-user-content");
+    let custom_title = tr(loc, "自定义容量", "Custom capacity");
+    size.update_property(&[gtk4::accessible::Property::Label(custom_title)]);
+    let custom = gtk4::Expander::new(Some(custom_title));
+    let advanced = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    advanced.append(&caption(tr(
+        loc,
+        "可填写 256 到 262144 之间的整数（单位为二进制兆字节），也可按示例填写公式。",
+        "Enter 256 to 262144 MiB or use ram, min and max in a formula.",
+    )));
+    advanced.append(&size);
+    custom.set_child(Some(&advanced));
+    pane.append(&custom);
 
     let algo_col = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     algo_col.set_hexpand(true);
-    let algo_hdr = gtk4::Label::new(Some(tr(
-        loc,
-        "压缩算法选择",
-        "Compression Algorithm",
-    )));
+    let algo_hdr = gtk4::Label::new(Some(tr(loc, "压缩算法选择", "Compression Algorithm")));
     algo_hdr.add_css_class("nd-caption");
     algo_hdr.set_halign(gtk4::Align::Start);
     algo_col.append(&algo_hdr);
@@ -116,13 +117,7 @@ pub(super) fn build_configurator_pane(
         .build();
     let mut algo_buttons = Vec::with_capacity(ZRAM_ALGO_PRESETS.len());
     for &(algo, zh_desc, en_desc) in ZRAM_ALGO_PRESETS {
-        let btn = make_two_line_pill(
-            algo,
-            tr(loc, zh_desc, en_desc),
-            algo == "lzo-rle",
-            false,
-            algo == "zstd",
-        );
+        let btn = make_two_line_pill(algo, tr(loc, zh_desc, en_desc), true, false, false);
         algo_box.insert(&btn, -1);
         if let Some(child) = algo_box.last_child() {
             child.set_focusable(false);
@@ -131,59 +126,50 @@ pub(super) fn build_configurator_pane(
     }
     algo_col.append(&algo_box);
 
-    let apply_zram_btn =
-        gtk4::Button::with_label(tr(loc, "应用 ZRAM 配置", "Apply ZRAM Config"));
-    apply_zram_btn.add_css_class("nd-action-primary");
-    apply_zram_btn.set_valign(gtk4::Align::End);
-    set_pointer(&apply_zram_btn);
-    if runtime.read_only_mode {
-        apply_zram_btn.set_sensitive(false);
-        apply_zram_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
-    } else {
-        apply_zram_btn.set_tooltip_text(Some(tr(
-            loc,
-            "通过 Polkit 将配置写入 /etc/systemd/zram-generator.conf 并尝试立即重载",
-            "Write /etc/systemd/zram-generator.conf via Polkit and reload systemd ZRAM setup",
-        )));
-    }
+    pane.append(&algo_col);
+    let message = caption(tr(loc, "正在读取启动配置…", "Reading boot settings…"));
+    message.set_accessible_role(gtk4::AccessibleRole::Status);
+    pane.append(&message);
 
-    algo_row.append(&algo_col);
-    algo_row.append(&apply_zram_btn);
-    pane.append(&algo_row);
+    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let reset = gtk4::Button::with_label(tr(loc, "清除修改", "Reset edits"));
+    let undo = gtk4::Button::with_label(tr(loc, "撤销保存", "Undo save"));
+    let apply_zram_btn = gtk4::Button::with_label(tr(loc, "预览修改", "Review changes"));
+    for btn in [&reset, &undo, &apply_zram_btn] {
+        btn.set_sensitive(false);
+        set_pointer(btn);
+        actions.append(btn);
+    }
+    reset.add_css_class("nd-pill-btn");
+    undo.add_css_class("nd-pill-btn");
+    apply_zram_btn.add_css_class("nd-action-primary");
+    pane.append(&actions);
+    if runtime.read_only_mode {
+        message.set_text(tr(loc, "只读预览模式", "Read-only preview"));
+    }
 
     ConfiguratorWidgets {
         pane,
-        selected_size,
-        selected_algo,
+        saved,
+        message,
+        size,
+        reset,
+        undo,
         size_buttons,
         algo_buttons,
         apply_zram_btn,
     }
 }
 
-/// Wire preset pill click handlers using `glib::WeakRef` to prevent button reference cycles.
-pub(super) fn wire_preset_pills(
-    buttons: &[(&'static str, gtk4::Button)],
-    selected: &Rc<RefCell<String>>,
-) {
-    let weak_buttons: Rc<Vec<(&'static str, glib::WeakRef<gtk4::Button>)>> = Rc::new(
-        buttons
-            .iter()
-            .map(|(key, btn)| (*key, btn.downgrade()))
-            .collect(),
-    );
-    for &(key, ref btn) in buttons {
-        let sel = Rc::clone(selected);
-        let btns = Rc::clone(&weak_buttons);
-        btn.connect_clicked(move |_| {
-            *sel.borrow_mut() = key.to_string();
-            for (k, weak_btn) in btns.iter() {
-                if let Some(b) = weak_btn.upgrade() {
-                    set_pill_active(&b, *k == key);
-                }
-            }
-        });
-    }
+fn caption(text: &str) -> gtk4::Label {
+    let label = gtk4::Label::builder()
+        .label(text)
+        .xalign(0.)
+        .wrap(true)
+        .wrap_mode(gtk4::pango::WrapMode::WordChar)
+        .build();
+    label.add_css_class("nd-caption");
+    label
 }
 
 fn make_maint_row(
@@ -217,7 +203,9 @@ fn make_maint_row(
         .sensitive(false)
         .valign(gtk4::Align::Center)
         .build();
-    sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[t_lbl.upcast_ref()])]);
+    sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(
+        &[t_lbl.upcast_ref()],
+    )]);
     sw.set_tooltip_text(Some(if read_only_mode {
         tr(loc, "只读预览模式", "Read-only preview")
     } else {

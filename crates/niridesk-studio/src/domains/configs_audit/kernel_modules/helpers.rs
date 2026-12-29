@@ -1,7 +1,6 @@
-//! Shared badge formatters, sorting enum, and module-list normalization helpers for
+//! Shared badge formatters, sorting enum, and kernel tunables readouts for
 //! `configs_audit::kernel_modules`.
 
-use std::rc::Rc;
 
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
@@ -11,9 +10,6 @@ use crate::domains::BadgeKind;
 
 
 pub(super) const MAX_RENDERED_MODULES: usize = 120;
-
-pub(super) type ApplyModuleListFn =
-    Rc<dyn Fn(&gtk4::Widget, Vec<String>, String, Option<glib::WeakRef<gtk4::Entry>>)>;
 
 pub(super) fn thp_mode_label(mode: &str, loc: UiLocale) -> &'static str {
     match mode {
@@ -96,44 +92,4 @@ pub(in crate::domains::configs_audit) fn format_module_state_badge(
         KernelModuleState::Unloading => (tr(loc, "卸载中", "Unloading"), BadgeKind::Warn),
         KernelModuleState::Unknown(_) => (tr(loc, "未知", "Unknown"), BadgeKind::Neutral),
     }
-}
-
-fn clean_module_name(raw: &str) -> String {
-    raw.chars()
-        .filter(|&ch| {
-            !crate::domains::sanitize::is_bidi_or_invisible_format(ch)
-                && (!ch.is_control() || ch.is_whitespace())
-        })
-        .collect::<String>()
-        .trim()
-        .to_string()
-}
-
-fn normalize_module_key(raw: &str) -> String {
-    clean_module_name(raw).to_ascii_lowercase().replace('-', "_")
-}
-
-pub(super) fn contains_module_norm(list: &[String], candidate: &str) -> bool {
-    let key = normalize_module_key(candidate);
-    if key.is_empty() {
-        return false;
-    }
-    list.iter().any(|m| normalize_module_key(m) == key)
-}
-
-pub(super) fn toggle_module_in_list(list: &[String], module_name: &str, add: bool) -> Vec<String> {
-    let cleaned = clean_module_name(module_name);
-    let key = cleaned.to_ascii_lowercase().replace('-', "_");
-    if key.is_empty() {
-        return list.to_vec();
-    }
-    let mut out: Vec<String> = list
-        .iter()
-        .filter(|m| normalize_module_key(m) != key)
-        .cloned()
-        .collect();
-    if add {
-        out.push(cleaned);
-    }
-    out
 }

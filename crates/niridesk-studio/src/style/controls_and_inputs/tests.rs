@@ -443,7 +443,7 @@ fn calibrated_control_heights_motion_and_archetype_geometry_match_contract() {
 
 #[test]
 fn flattened_controls_contrast_meets_wcag_aa_across_all_presets() {
-    let pairs: [ContrastSpec; 14] = [
+    let pairs: [ContrastSpec; 18] = [
         (".nd-proc-count-badge", "color", ".nd-proc-count-badge", "background-color", 4.5),
         (".nd-tile", "color", ".nd-tile", "background-color", 4.5),
         (".nd-tile.selected", "color", ".nd-tile.selected", "background-color", 4.5),
@@ -455,7 +455,11 @@ fn flattened_controls_contrast_meets_wcag_aa_across_all_presets() {
         (".nd-archetype-card", "color", ".nd-archetype-card", "background-color", 4.5),
         (".nd-archetype-card.selected", "color", ".nd-archetype-card.selected", "background-color", 4.5),
         (".nd-pill-btn", "color", ".nd-pill-btn", "background-color", 4.5),
-        (".nd-action-primary", "color", ".nd-action-primary", "background-color", 4.5),
+        (".nd-pill-btn.active .nd-row-title", "color", ".nd-pill-btn.active", "background-color", 7.0),
+        (".nd-pill-btn:checked .nd-caption", "color", ".nd-pill-btn:checked", "background-color", 7.0),
+        (".nd-action-primary", "color", ".nd-action-primary", "background-color", 7.0),
+        (".nd-action-primary", "color", ".nd-action-primary:hover", "background-color", 7.0),
+        (".nd-pill-btn.active .nd-caption", "color", ".nd-pill-btn.active:active", "background-color", 7.0),
         (".nd-action-danger", "color", ".nd-action-danger", "background-color", 4.5),
         (".nd-action-danger:hover", "color", ".nd-action-danger:hover", "background-color", 4.5),
     ];

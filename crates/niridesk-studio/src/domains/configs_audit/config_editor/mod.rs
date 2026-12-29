@@ -1,16 +1,18 @@
-//! Domain 10 Sub-Tab 2 (`"editor"`) — Full-OS 3-Category Configuration Editor
-//! (`"configs-editor"`).
-//!
-//! Coordinates `helpers`, `editor_ui`, `file_loader/`, `diff_validate`, and `save_undo`.
+//! The existing configs-editor card coordinates one checked ConfigDocument.
+//! UI callbacks hold weak handles, navigation and loading guard drafts, and
+//! every save or undo is reviewed against a fixed document before commit.
 
 mod diff_validate;
 mod editor_ui;
 mod file_loader;
 mod helpers;
 mod save_undo;
+mod session;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod widget_tests;
 
 pub(in crate::domains::configs_audit) use editor_ui::build_config_editor_card;
 #[cfg(test)]

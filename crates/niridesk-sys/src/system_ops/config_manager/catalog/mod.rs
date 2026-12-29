@@ -31,7 +31,6 @@ pub(super) fn mk_entry(
     desc_zh: &str,
     desc_en: &str,
 ) -> ConfigCatalogEntry {
-    let exists = path.is_file();
     ConfigCatalogEntry {
         id: id.to_string(),
         category,
@@ -39,7 +38,7 @@ pub(super) fn mk_entry(
         path,
         read_only,
         requires_polkit,
-        exists,
+        exists: false,
         title_zh: title_zh.to_string(),
         title_en: title_en.to_string(),
         description_zh: desc_zh.to_string(),
@@ -52,7 +51,61 @@ impl ConfigFilesManager {
     /// dynamically discovering user dotfiles and universal `/etc` drop-in configurations.
     pub fn catalog(&self) -> Vec<ConfigCatalogEntry> {
         let mut entries = niri_and_apps::collect_niri_and_app_entries(self);
-        system_etc::append_system_etc_entries(self, &mut entries);
+        system_etc::append_system_targets(self, &mut entries);
+        system_etc::discover_system_entries(self, &mut entries);
+        for entry in &mut entries {
+            self.metadata_for(entry);
+        }
         entries
+    }
+
+    /// Lookup of a known file must never enumerate other configuration
+    /// directories. Only a dynamic /etc identifier requires discovery.
+    /// Presence here is a hint. The actual read uses a pinned descriptor.
+    pub(super) fn entry_for(&self, id: &str) -> Option<ConfigCatalogEntry> {
+        let mut entries = if id.starts_with("etc.") {
+            let mut system = Vec::new();
+            system_etc::append_system_targets(self, &mut system);
+            if !system.iter().any(|e| e.id == id) {
+                system_etc::discover_system_entries(self, &mut system);
+            }
+            system
+        } else {
+            niri_and_apps::collect_niri_and_app_entries(self)
+        };
+        let pos = entries.iter().position(|e| e.id == id)?;
+        let mut entry = entries.swap_remove(pos);
+        self.metadata_for(&mut entry);
+        Some(entry)
+    }
+
+    fn metadata_for(&self, entry: &mut ConfigCatalogEntry) {
+        entry.exists = entry.path.is_file();
+        if entry.category == ConfigCategory::ReadOnlySystemEtc {
+            // Discovering a readable file must never grant arbitrary root
+            // write authority. Only typed, reversible targets are editable.
+            let editable = niridesk_config::SystemTarget::from_id(&entry.id).is_some_and(|t| {
+                t.path()
+                    .strip_prefix("/etc/")
+                    .is_some_and(|relative| entry.path == self.etc_dir.join(relative))
+            });
+            entry.read_only = !editable;
+            entry.requires_polkit = editable;
+            if !editable {
+                let (zh, en) = if entry.id == "etc.zram" {
+                    (
+                        "压缩内存主文件只供查看。请使用独立片段修改设置。旧备份可能来自不同文件，仅供预览。",
+                        "View the main file here. Edit the separate compressed swap fragment. Older backups may refer to either file.",
+                    )
+                } else {
+                    (
+                        "只读预览。当前无法对这个文件的所有指令执行安全校验和撤销。",
+                        "Preview only. Safe validation and rollback are unavailable for all directives in this file.",
+                    )
+                };
+                entry.description_zh = zh.into();
+                entry.description_en = en.into();
+            }
+        }
     }
 }

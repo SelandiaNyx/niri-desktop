@@ -6,7 +6,7 @@
 //! - Applying `read_only_mode` sensitivity guards + tooltips and sanitizing displayed drop-in paths.
 //!
 //! What this file does NOT own: signal wiring (`wiring.rs`), async probing (`probe.rs`),
-//! Polkit execution (`polkit_exec.rs`), or row rendering (`modules_rows.rs`).
+//! Polkit execution (`review.rs`), or row rendering (`rows.rs`).
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
@@ -19,17 +19,10 @@ use super::copy::{
 use crate::domains::{build_disclosure, build_section_card, configure_ellipsize, make_pill_button};
 
 pub(super) struct ModulesCardWidgets {
-    pub(super) card: gtk4::Box,
     pub(super) loaded_badge: gtk4::Label,
     pub(super) refresh_btn: gtk4::Button,
-    pub(super) autoload_flow: gtk4::FlowBox,
-    pub(super) autoload_count_badge: gtk4::Label,
-    pub(super) autoload_entry: gtk4::Entry,
-    pub(super) btn_add_autoload: gtk4::Button,
-    pub(super) blacklist_flow: gtk4::FlowBox,
-    pub(super) blacklist_count_badge: gtk4::Label,
-    pub(super) blacklist_entry: gtk4::Entry,
-    pub(super) btn_add_blacklist: gtk4::Button,
+    pub(super) autoload: DropinInsetWidgets,
+    pub(super) blacklist: DropinInsetWidgets,
     pub(super) kmod_status_lbl: gtk4::Label,
     pub(super) mod_search: gtk4::SearchEntry,
     pub(super) btn_sort_name: gtk4::Button,
@@ -48,12 +41,22 @@ struct DropinInsetSpec<'a> {
     danger_button: bool,
 }
 
-struct DropinInsetWidgets {
+pub(super) struct DropinInsetWidgets {
     container: gtk4::Box,
-    count_badge: gtk4::Label,
-    flow: gtk4::FlowBox,
-    entry: gtk4::Entry,
-    add_btn: gtk4::Button,
+    pub(super) count_badge: gtk4::Label,
+    pub(super) flow: gtk4::FlowBox,
+    pub(super) entry: gtk4::Entry,
+    pub(super) add_btn: gtk4::Button,
+    pub(super) undo_btn: gtk4::Button,
+}
+
+impl ModulesCardWidgets {
+    pub(super) fn panel(&self, policy: niridesk_sys::ModulePolicy) -> &DropinInsetWidgets {
+        match policy {
+            niridesk_sys::ModulePolicy::Load => &self.autoload,
+            niridesk_sys::ModulePolicy::Blacklist => &self.blacklist,
+        }
+    }
 }
 
 fn build_dropin_inset(
@@ -70,11 +73,20 @@ fn build_dropin_inset(
     title_lbl.add_css_class("nd-row-title");
     title_lbl.set_halign(gtk4::Align::Start);
     title_lbl.set_hexpand(true);
+    configure_ellipsize(&title_lbl, 32);
     let count_badge = gtk4::Label::new(Some(initial_count_badge(loc)));
     count_badge.add_css_class("nd-badge");
     count_badge.add_css_class("nd-tabular");
     hdr.append(&title_lbl);
     hdr.append(&count_badge);
+    let undo_btn = make_pill_button(tr(loc, "撤销", "Undo"), false);
+    undo_btn.set_sensitive(false);
+    undo_btn.update_property(&[gtk4::accessible::Property::Label(&format!(
+        "{} · {}",
+        tr(loc, "撤销", "Undo"),
+        spec.title
+    ))]);
+    hdr.append(&undo_btn);
     container.append(&hdr);
 
     let safe_path = sanitize_display_text(spec.path, MODULE_PATH_MAX_CHARS);
@@ -99,8 +111,11 @@ fn build_dropin_inset(
         .placeholder_text(spec.placeholder)
         .hexpand(true)
         .build();
+    entry.add_css_class("nd-user-content");
+    entry.set_sensitive(false);
     entry.update_property(&[gtk4::accessible::Property::Label(spec.a11y_label)]);
     let add_btn = make_pill_button(spec.button_label, spec.primary_button);
+    add_btn.set_sensitive(false);
     if spec.danger_button {
         add_btn.add_css_class("nd-action-danger");
     }
@@ -120,21 +135,21 @@ fn build_dropin_inset(
         flow,
         entry,
         add_btn,
+        undo_btn,
     }
 }
 
-pub(super) fn build_card_widgets(read_only_mode: bool, loc: UiLocale) -> ModulesCardWidgets {
+pub(super) fn build_card_widgets(
+    read_only_mode: bool,
+    loc: UiLocale,
+) -> (gtk4::Box, ModulesCardWidgets) {
     let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
     let (card, actions, body) = build_section_card(
-        tr(
-            loc,
-            "内核模块检查与开机加载/黑名单策略",
-            "Kernel Modules Inspector & Drop-In Policy",
-        ),
+        tr(loc, "内核模块与开机加载", "Kernel Modules & Boot Settings"),
         Some(tr(
             loc,
-            "实时读取 /proc/modules 加载状态，并通过独立规则文件 /etc/modules-load.d/99-niridesk-studio.conf 与 /etc/modprobe.d/99-niridesk-blacklist.conf 安全管控模块自启与黑名单。",
-            "Inspect live /proc/modules state and manage isolated /etc/modules-load.d/99-niridesk-studio.conf and /etc/modprobe.d/99-niridesk-blacklist.conf drop-ins.",
+            "查看已加载的模块，配置开机加载或限制自动加载。保存不会卸载正在运行的驱动。早期启动镜像中可能仍有旧规则。",
+            "Inspect loaded modules and change boot settings. Saving leaves running drivers alone. Early boot images may still contain older rules.",
         )),
     );
 
@@ -149,11 +164,7 @@ pub(super) fn build_card_widgets(read_only_mode: bool, loc: UiLocale) -> Modules
     let policy_stack = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     policy_stack.set_hexpand(true);
     let policy_disc = build_disclosure(
-        tr(
-            loc,
-            "开机自动加载与模块黑名单策略",
-            "Boot Auto-Load & Blacklist Drop-In Policies",
-        ),
+        tr(loc, "开机加载与黑名单", "Boot loading and blacklist"),
         None,
         false,
         &policy_stack,
@@ -184,13 +195,9 @@ pub(super) fn build_card_widgets(read_only_mode: bool, loc: UiLocale) -> Modules
 
     let blacklist = build_dropin_inset(
         DropinInsetSpec {
-            title: tr(loc, "安全受控模块黑名单", "Protected Module Blacklist"),
+            title: tr(loc, "限制自动加载", "Limit automatic loading"),
             path: niridesk_sys::MODPROBE_BLACKLIST_STUDIO_PATH,
-            placeholder: tr(
-                loc,
-                "输入要加入黑名单的模块名",
-                "Module name (e.g. pcspkr)",
-            ),
+            placeholder: tr(loc, "输入要加入黑名单的模块名", "Module name (e.g. pcspkr)"),
             a11y_label: tr(
                 loc,
                 "输入加入黑名单的内核模块名称",
@@ -213,6 +220,8 @@ pub(super) fn build_card_widgets(read_only_mode: bool, loc: UiLocale) -> Modules
     kmod_status_lbl.add_css_class("nd-caption");
     kmod_status_lbl.set_halign(gtk4::Align::Start);
     kmod_status_lbl.set_wrap(true);
+    kmod_status_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    kmod_status_lbl.set_max_width_chars(64);
     kmod_status_lbl.set_xalign(0.0);
     body.append(&kmod_status_lbl);
 
@@ -267,23 +276,19 @@ pub(super) fn build_card_widgets(read_only_mode: bool, loc: UiLocale) -> Modules
         .build();
     body.append(&list_scroller);
 
-    ModulesCardWidgets {
+    (
         card,
-        loaded_badge,
-        refresh_btn,
-        autoload_flow: autoload.flow,
-        autoload_count_badge: autoload.count_badge,
-        autoload_entry: autoload.entry,
-        btn_add_autoload: autoload.add_btn,
-        blacklist_flow: blacklist.flow,
-        blacklist_count_badge: blacklist.count_badge,
-        blacklist_entry: blacklist.entry,
-        btn_add_blacklist: blacklist.add_btn,
-        kmod_status_lbl,
-        mod_search,
-        btn_sort_name,
-        btn_sort_mem,
-        visible_badge,
-        list_box,
-    }
+        ModulesCardWidgets {
+            loaded_badge,
+            refresh_btn,
+            autoload,
+            blacklist,
+            kmod_status_lbl,
+            mod_search,
+            btn_sort_name,
+            btn_sort_mem,
+            visible_badge,
+            list_box,
+        },
+    )
 }

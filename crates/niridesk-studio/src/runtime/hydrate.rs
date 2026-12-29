@@ -1,9 +1,9 @@
 //! Asynchronous full-domain system hydration (`hydrate_all_domains_async`), fast wallpaper
-//! library seeder, Niri config path resolution, and primary output selector.
+//! library seeder and primary output selector. No configuration discovery via cwd.
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,26 +13,14 @@ use niridesk_sys::{
     HardwareMonitor, NetworkManagerClient, NiriClient, NiriOutput, NiriSnapshotManager,
     NotificationRuleEngine, PowerProfilesClient, ProcessSampler, UserDesktopState, WallpaperItem,
     WallpaperKind, WallpaperLibrarySnapshot, WallpaperResolution, WallpaperSource,
-    WallpaperStateFile, default_color_swatches_json_path, default_niri_config_path,
-    detect_cpu_topology, detect_optional_tools, inspect_user_caches, list_available_timezones,
-    load_swatches_json, probe_arch_packages, probe_containers_and_virt, probe_mangohud_status,
+    WallpaperStateFile, default_color_swatches_json_path, detect_cpu_topology,
+    detect_optional_tools, inspect_user_caches, list_available_timezones, load_swatches_json,
+    probe_arch_packages, probe_containers_and_virt, probe_mangohud_status,
     probe_remote_and_security, probe_scx_and_gamemode, probe_storage_overview, query_default_apps,
     run_seven_layer_health_audit, scan_desktop_apps, scan_wallpaper_library,
 };
 
 use super::init_and_ipc::StudioInitialData;
-
-pub(super) fn resolve_best_niri_config_path() -> PathBuf {
-    let default_cfg = default_niri_config_path();
-    if default_cfg.is_file() {
-        return default_cfg;
-    }
-    let repo_cfg = PathBuf::from("niri/config.kdl");
-    if repo_cfg.is_file() {
-        return repo_cfg;
-    }
-    default_cfg
-}
 
 pub(super) fn build_fast_seed_wallpaper_library(
     wp_state: &WallpaperStateFile,

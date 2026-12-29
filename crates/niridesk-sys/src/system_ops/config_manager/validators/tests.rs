@@ -2,6 +2,14 @@
 
 use super::*;
 
+fn validate_modules_load_text(text:&str)->Result<(),String> {
+    niridesk_config::kernel_modules::validate_load(None,Some(text))
+}
+
+fn validate_modprobe_blacklist_text(text:&str)->Result<(),String> {
+    niridesk_config::kernel_modules::validate_blacklist(None,Some(text))
+}
+
 #[test]
 fn validators_reject_nul_bytes_and_interior_quotes() {
     assert!(validate_jsonc_text("{\"a\":1}\0").is_err());
@@ -291,7 +299,7 @@ fn kernel_module_validators_protect_critical_modules_and_check_directives() {
         assert!(validate_modules_load_text(bad).is_err(), "expected modules-load err for {bad:?}");
     }
 
-    let ok_mp = "\
+    let unsafe_mp = "\
 # modprobe rules
 blacklist pcspkr # mute beep
 install snd /bin/true
@@ -301,7 +309,8 @@ alias a b
 softdep a pre: b
 weakdep a post: b
 ";
-    assert!(validate_modprobe_blacklist_text(ok_mp).is_ok());
+    assert!(validate_modprobe_blacklist_text(unsafe_mp).is_err());
+    assert!(validate_modprobe_blacklist_text("blacklist pcspkr # mute beep\n").is_ok());
 
     for bad in [
         "blacklist\n",
@@ -502,7 +511,8 @@ fn structured_validators_edge_cases_and_documented_quirks() {
 #[test]
 fn kernel_module_and_kdl_validators_exhaust_unicode_classes_and_boundaries() {
     let mod_64 = "m".repeat(64);
-    assert!(validate_modules_load_text(&format!("{mod_64}\n")).is_ok());
+    assert!(validate_modules_load_text(&format!("{mod_64}\n")).is_err());
+    assert!(validate_modules_load_text(&"m".repeat(55)).is_ok());
 
     let controls = all_65_controls();
     for ch in CANONICAL_17_BIDI {
@@ -528,8 +538,8 @@ fn kernel_module_and_kdl_validators_exhaust_unicode_classes_and_boundaries() {
         assert_eq!(sanitize_single_line(&format!("x{ch}y"), 8), expected_single, "single ctrl {ch:?}");
     }
     for ch in CANONICAL_18_NON_ASCII_WS {
-        // Pure Unicode whitespace lines are trimmed to empty and skipped by `modules-load.d`.
-        assert!(validate_modules_load_text(&format!("{ch}\n")).is_ok(), "mod ws-blank {ch:?}");
+        // System parsers do not share Unicode trimming rules. Fail closed.
+        assert!(validate_modules_load_text(&format!("{ch}\n")).is_err(), "mod ws-blank {ch:?}");
         assert!(validate_modules_load_text(&format!("nt{ch}sync\n")).is_err(), "mod ws-mid {ch:?}");
         assert_eq!(sanitize_single_line(&format!("x{ch}y"), 8), "x y", "single ws {ch:?}");
     }

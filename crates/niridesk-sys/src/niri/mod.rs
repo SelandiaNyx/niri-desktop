@@ -34,6 +34,7 @@ pub use edid_selector::{
 };
 pub use event_stream::{NiriEvent, NiriLiveState, WorkspaceColumnPips, parse_niri_event};
 pub use kdl_keybinds::{parse_niri_keybinds, search_keybinds};
+pub(crate) use kdl_snapshot::validate_kdl_document;
 pub use kdl_snapshot::{
     NiriSnapshotManager, atomic_write_kdl_validated, render_display_settings_kdl,
     validate_niri_config,

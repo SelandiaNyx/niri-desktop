@@ -28,10 +28,10 @@ pub const PROXY_DROPIN_REL_PATH: &str = "environment.d/60-niridesk-proxy.conf";
 pub const ETC_HOSTS_PATH: &str = "/etc/hosts";
 
 /// Opening delimiter for Studio-managed custom `/etc/hosts` mappings.
-pub const HOSTS_BEGIN_MARKER: &str = "# BEGIN NIRIDESK HOSTS";
+pub const HOSTS_BEGIN_MARKER: &str = niridesk_config::hosts::BEGIN;
 
 /// Closing delimiter for Studio-managed custom `/etc/hosts` mappings.
-pub const HOSTS_END_MARKER: &str = "# END NIRIDESK HOSTS";
+pub const HOSTS_END_MARKER: &str = niridesk_config::hosts::END;
 
 pub(super) const WG_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const PROXY_ALLOWED_SCHEMES: &[&str] =
@@ -51,8 +51,8 @@ pub(super) fn is_valid_wg_iface(name: &str) -> bool {
 }
 
 pub use hosts::{
-    CustomHostEntry, HostsEntriesSnapshot, apply_etc_hosts_entries_via_polkit,
-    build_hosts_polkit_args, count_external_hosts_entries, parse_hostnames_input,
+    CustomHostEntry, HostsEntriesSnapshot, HostsConfig, HostsReview, HostsError,
+    count_external_hosts_entries, parse_hostnames_input,
     parse_niridesk_hosts_block, patch_etc_hosts_block, probe_etc_hosts_entries,
     probe_etc_hosts_entries_at, validate_custom_host_entry, validate_hosts_hostname,
     validate_hosts_ip,

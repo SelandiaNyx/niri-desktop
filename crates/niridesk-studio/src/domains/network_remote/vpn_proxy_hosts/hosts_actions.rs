@@ -1,448 +1,454 @@
-//! Event handlers for Card `"net-hosts"` (Add Entry, Discard Changes, Restore Backup, Apply via
-//! Polkit) in `network_remote::vpn_proxy_hosts`.
+//! Draft editor for the existing net-hosts card. Keep the validated file
+//! snapshot distinct from the staged rows and from the three input fields.
+//! Weak widget handles, generations and busy guards fence stale callbacks.
+//! Privileged writes and undo are only reachable from the review dialog.
 
-use std::cell::RefCell;
+mod review;
+mod rows;
+#[cfg(test)]
+mod tests;
+
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{
-    CustomHostEntry, StoredConfigBackupItem, SystemOpsError, apply_etc_hosts_entries_via_polkit,
-    parse_hostnames_input, parse_niridesk_hosts_block, read_stored_config_backup,
-    validate_custom_host_entry, validate_hosts_ip,
-};
+use niridesk_sys::{CustomHostEntry, HostsConfig, HostsError};
 
-use super::super::confirm_suggested;
-use crate::domains::{DomainCoordinator, confirm_destructive};
+use crate::domains::{DomainCoordinator, set_disclosure_expanded};
 use crate::runtime::StudioRuntime;
 
-pub(super) const HOSTS_DISPLAY_MAX_CHARS: usize = 128;
-pub(super) const HOSTS_ERROR_MAX_CHARS: usize = 200;
-
-pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_hosts_text;
-
-pub(super) struct HostsActionsUi<'a> {
-    pub(super) ip_entry: &'a gtk4::Entry,
-    pub(super) hosts_entry: &'a gtk4::Entry,
-    pub(super) comment_entry: &'a gtk4::Entry,
-    pub(super) add_entry_btn: &'a gtk4::Button,
-    pub(super) feedback_lbl: &'a gtk4::Label,
-    pub(super) restore_backup_btn: &'a gtk4::Button,
-    pub(super) discard_btn: &'a gtk4::Button,
-    pub(super) apply_btn: &'a gtk4::Button,
-    pub(super) saved_entries: &'a Rc<RefCell<Vec<CustomHostEntry>>>,
-    pub(super) draft_entries: &'a Rc<RefCell<Vec<CustomHostEntry>>>,
-    pub(super) latest_backup: &'a Rc<RefCell<Option<StoredConfigBackupItem>>>,
-    pub(super) render_hosts: &'a Rc<dyn Fn()>,
-    pub(super) refresh_hosts: &'a Rc<dyn Fn(bool)>,
+pub(super) struct Controls {
+    pub list: glib::WeakRef<gtk4::Box>,
+    pub custom: glib::WeakRef<gtk4::Label>,
+    pub preserved: glib::WeakRef<gtk4::Label>,
+    pub dirty: glib::WeakRef<gtk4::Label>,
+    pub refresh: glib::WeakRef<gtk4::Button>,
+    pub builder: glib::WeakRef<gtk4::Box>,
+    pub address: glib::WeakRef<gtk4::Entry>,
+    pub names: glib::WeakRef<gtk4::Entry>,
+    pub comment: glib::WeakRef<gtk4::Entry>,
+    pub add: glib::WeakRef<gtk4::Button>,
+    pub cancel: glib::WeakRef<gtk4::Button>,
+    pub feedback: glib::WeakRef<gtk4::Label>,
+    pub legacy: glib::WeakRef<gtk4::Button>,
+    pub undo: glib::WeakRef<gtk4::Button>,
+    pub discard: glib::WeakRef<gtk4::Button>,
+    pub apply: glib::WeakRef<gtk4::Button>,
 }
 
-pub(super) fn wire_hosts_actions(
-    ui: HostsActionsUi<'_>,
-    runtime: &StudioRuntime,
-    coord: &DomainCoordinator,
+pub(super) struct Editor {
+    ui: Controls,
+    runtime: StudioRuntime,
+    coord: DomainCoordinator,
     loc: UiLocale,
-) {
-    let ip_entry = ui.ip_entry;
-    let hosts_entry = ui.hosts_entry;
-    let comment_entry = ui.comment_entry;
-    let add_entry_btn = ui.add_entry_btn;
-    let feedback_lbl = ui.feedback_lbl;
-    let restore_backup_btn = ui.restore_backup_btn;
-    let discard_btn = ui.discard_btn;
-    let apply_btn = ui.apply_btn;
-    let saved_entries = ui.saved_entries;
-    let draft_entries = ui.draft_entries;
-    let latest_backup = ui.latest_backup;
-    let render_hosts = ui.render_hosts;
-    let refresh_hosts = ui.refresh_hosts;
+    source: RefCell<Option<HostsConfig>>,
+    draft: RefCell<Vec<CustomHostEntry>>,
+    editing: Cell<Option<usize>>,
+    page: Cell<usize>,
+    epoch: Cell<u64>,
+    rows_epoch: Cell<u64>,
+    busy: Cell<bool>,
+    stale: Cell<bool>,
+    pushing: Cell<bool>,
+}
 
-    // Add Entry handler
-    {
-        let rt_a = runtime.clone();
-        let coord_a = coord.clone();
-        let ip_ww = ip_entry.downgrade();
-        let hosts_ww = hosts_entry.downgrade();
-        let comment_ww = comment_entry.downgrade();
-        let draft_a = Rc::clone(draft_entries);
-        let render_a = Rc::clone(render_hosts);
-        let fb_aw = feedback_lbl.downgrade();
+// Preserve dual-stack and multi-address mappings. Only another row with
+// exactly the same IP and ordered list of names is redundant.
+fn duplicate(a: &CustomHostEntry, b: &CustomHostEntry) -> bool {
+    a.ip == b.ip
+        && a.hostnames.len() == b.hostnames.len()
+        && a.hostnames.iter().zip(&b.hostnames).all(|(a, b)| {
+            a.trim_end_matches('.')
+                .eq_ignore_ascii_case(b.trim_end_matches('.'))
+        })
+}
 
-        add_entry_btn.connect_clicked(move |_| {
-            if rt_a.read_only_mode {
-                return;
+impl Editor {
+    pub(super) fn bind(
+        ui: Controls,
+        runtime: &StudioRuntime,
+        coord: &DomainCoordinator,
+        loc: UiLocale,
+    ) {
+        let state = Rc::new(Self {
+            ui,
+            runtime: runtime.clone(),
+            coord: coord.clone(),
+            loc,
+            source: RefCell::default(),
+            draft: RefCell::default(),
+            editing: Cell::new(None),
+            page: Cell::new(0),
+            epoch: Cell::new(0),
+            rows_epoch: Cell::new(0),
+            busy: Cell::new(false),
+            stale: Cell::new(false),
+            pushing: Cell::new(false),
+        });
+        let ui = &state.ui;
+        for (button, action) in [
+            (&ui.refresh, Self::refresh as fn(&Rc<Self>)),
+            (&ui.add, Self::stage),
+            (&ui.cancel, Self::cancel_input),
+            (&ui.discard, Self::discard),
+            (&ui.legacy, Self::legacy),
+            (&ui.undo, Self::undo),
+            (&ui.apply, Self::save),
+        ] {
+            if let Some(button) = button.upgrade() {
+                let state = Rc::clone(&state);
+                button.connect_clicked(move |btn| {
+                    if btn.is_sensitive() {
+                        action(&state);
+                    }
+                });
             }
-            let (Some(ip_w), Some(hosts_w), Some(comment_w), Some(fb_a)) = (
-                ip_ww.upgrade(),
-                hosts_ww.upgrade(),
-                comment_ww.upgrade(),
-                fb_aw.upgrade(),
-            ) else {
-                return;
-            };
-            ip_w.remove_css_class("error");
-            hosts_w.remove_css_class("error");
-            comment_w.remove_css_class("error");
-            fb_a.remove_css_class("error");
+        }
+        for field in [&ui.address, &ui.names, &ui.comment] {
+            if let Some(field) = field.upgrade() {
+                let state = Rc::clone(&state);
+                field.connect_changed(move |_| {
+                    if !state.pushing.get() {
+                        state.sync_actions();
+                    }
+                });
+            }
+        }
+        if runtime.read_only_mode {
+            state.render();
+            state.message(tr(loc, "只读预览模式", "Read-only preview"), false);
+        } else {
+            state.refresh();
+        }
+    }
 
-            let ip = match validate_hosts_ip(&ip_w.text()) {
-                Ok(v) => v,
-                Err(err) => {
-                    ip_w.add_css_class("error");
-                    ip_w.grab_focus();
-                    fb_a.add_css_class("error");
-                    let safe_err = sanitize_hosts_text(&err.to_string(), HOSTS_ERROR_MAX_CHARS);
-                    let msg = match loc {
-                        UiLocale::ZhCn => format!("IP 地址格式无效：{safe_err}"),
-                        UiLocale::EnUs => format!("Invalid IP address: {safe_err}"),
-                    };
-                    fb_a.set_text(&msg);
-                    coord_a.toast(&msg);
-                    return;
-                }
-            };
-            let hostnames = match parse_hostnames_input(&hosts_w.text()) {
-                Ok(v) => v,
-                Err(err) => {
-                    hosts_w.add_css_class("error");
-                    hosts_w.grab_focus();
-                    fb_a.add_css_class("error");
-                    let safe_err = sanitize_hosts_text(&err.to_string(), HOSTS_ERROR_MAX_CHARS);
-                    let msg = match loc {
-                        UiLocale::ZhCn => format!("主机名格式无效：{safe_err}"),
-                        UiLocale::EnUs => format!("Invalid hostnames: {safe_err}"),
-                    };
-                    fb_a.set_text(&msg);
-                    coord_a.toast(&msg);
-                    return;
-                }
-            };
-            let raw_comment = comment_w.text().trim().to_string();
-            let comment = if raw_comment.is_empty() {
-                None
+    fn ready(&self) -> bool {
+        !self.busy.get()
+            && !self.stale.get()
+            && !self.runtime.read_only_mode
+            && self
+                .source
+                .borrow()
+                .as_ref()
+                .is_some_and(|doc| !doc.read_only())
+    }
+
+    fn has_input(&self) -> bool {
+        self.editing.get().is_some()
+            || [&self.ui.address, &self.ui.names, &self.ui.comment]
+                .iter()
+                .any(|weak| weak.upgrade().is_some_and(|e| !e.text().is_empty()))
+    }
+
+    fn dirty(&self) -> bool {
+        self.source
+            .borrow()
+            .as_ref()
+            .is_some_and(|cfg| cfg.entries() != self.draft.borrow().as_slice())
+    }
+
+    fn message(&self, text: &str, error: bool) {
+        if let Some(label) = self.ui.feedback.upgrade() {
+            if error {
+                label.add_css_class("error");
             } else {
-                Some(raw_comment)
-            };
-            let entry = match validate_custom_host_entry(&CustomHostEntry {
-                ip,
-                hostnames,
-                comment,
-            }) {
-                Ok(v) => v,
-                Err(err) => {
-                    let msg_raw = err.to_string().to_ascii_lowercase();
-                    if msg_raw.contains("comment") {
-                        comment_w.add_css_class("error");
-                        comment_w.grab_focus();
-                    } else if msg_raw.contains("ip") {
-                        ip_w.add_css_class("error");
-                        ip_w.grab_focus();
-                    } else if msg_raw.contains("host") {
-                        hosts_w.add_css_class("error");
-                        hosts_w.grab_focus();
-                    } else {
-                        comment_w.add_css_class("error");
-                    }
-                    fb_a.add_css_class("error");
-                    let safe_err = sanitize_hosts_text(&err.to_string(), HOSTS_ERROR_MAX_CHARS);
-                    let msg = match loc {
-                        UiLocale::ZhCn => format!("Hosts 条目无效：{safe_err}"),
-                        UiLocale::EnUs => format!("Invalid hosts entry: {safe_err}"),
-                    };
-                    fb_a.set_text(&msg);
-                    coord_a.toast(&msg);
-                    return;
-                }
-            };
+                label.remove_css_class("error");
+            }
+            label.set_text(text);
+        }
+    }
 
-            draft_a.borrow_mut().push(entry);
-            ip_w.set_text("");
-            hosts_w.set_text("");
-            comment_w.set_text("");
-            render_a();
-            fb_a.set_text(tr(
+    fn explain(&self) {
+        let loc = self.loc;
+        let text = if self
+            .source
+            .borrow()
+            .as_ref()
+            .is_some_and(HostsConfig::read_only)
+        {
+            review::error_text(loc, HostsError::ReadOnly)
+        } else if self.dirty() {
+            tr(
                 loc,
-                "已加入待写入列表，请点击“写入 /etc/hosts”完成应用。",
-                "Added to draft list; click Apply to /etc/hosts to save.",
-            ));
-        });
+                "修改尚未保存。可继续编辑，或预览全部修改。",
+                "Edits are pending. Continue editing or review all changes.",
+            )
+        } else if self.source.borrow().as_ref().is_some_and(|c| c.can_undo()) {
+            tr(
+                loc,
+                "可撤销最近一次已核对的保存。旧备份仅供查看。",
+                "You can undo the last verified save. Old backups are read-only.",
+            )
+        } else {
+            tr(
+                loc,
+                "仅修改专用区块。没有可撤销的保存记录。",
+                "Only the dedicated block can change. No verified save is available to undo.",
+            )
+        };
+        self.message(text, false);
     }
 
-    // Discard Changes handler
-    {
-        let saved_d = Rc::clone(saved_entries);
-        let draft_d = Rc::clone(draft_entries);
-        let render_d = Rc::clone(render_hosts);
-        let fb_dw = feedback_lbl.downgrade();
-        discard_btn.connect_clicked(move |_| {
-            *draft_d.borrow_mut() = saved_d.borrow().clone();
-            render_d();
-            if let Some(fb_d) = fb_dw.upgrade() {
-                fb_d.remove_css_class("error");
-                fb_d.set_text(tr(
-                    loc,
-                    "已撤销未保存的 Hosts 改动。",
-                    "Discarded unsaved Hosts edits.",
-                ));
+    fn sync_actions(&self) {
+        let ready = self.ready();
+        let idle = !self.busy.get() && !self.runtime.read_only_mode;
+        let dirty = self.dirty();
+        let pending = self.has_input();
+        let undoable = self
+            .source
+            .borrow()
+            .as_ref()
+            .is_some_and(HostsConfig::can_undo);
+        for field in [&self.ui.address, &self.ui.names, &self.ui.comment] {
+            if let Some(widget) = field.upgrade() {
+                widget.set_sensitive(ready);
             }
-        });
-    }
-
-    // Restore Backup handler (reads latest `etc.hosts` backup and restores only the managed block)
-    {
-        let rt_rb = runtime.clone();
-        let coord_rb = coord.clone();
-        let bak_rb = Rc::clone(latest_backup);
-        let ref_rb = Rc::clone(refresh_hosts);
-        let fb_rbw = feedback_lbl.downgrade();
-        restore_backup_btn.connect_clicked(move |btn| {
-            if rt_rb.read_only_mode {
-                return;
+        }
+        for (button, enabled) in [
+            (&self.ui.refresh, idle && !dirty && !pending),
+            (&self.ui.legacy, idle),
+            (&self.ui.add, ready && pending),
+            (&self.ui.cancel, ready && pending),
+            (&self.ui.discard, idle && dirty && !pending),
+            (&self.ui.apply, ready && dirty && !pending),
+            (&self.ui.undo, ready && undoable && !dirty && !pending),
+        ] {
+            if let Some(button) = button.upgrade() {
+                button.set_sensitive(enabled);
             }
-            let Some(bak) = bak_rb.borrow().clone() else {
-                return;
-            };
-            let bak_path = bak.backup_path.clone();
-            let safe_bak_id = sanitize_hosts_text(&bak.backup_id, HOSTS_DISPLAY_MAX_CHARS);
-            let btn_ww = btn.downgrade();
-            let rt_bg = rt_rb.clone();
-            let coord_bg = coord_rb.clone();
-            let ref_bg = Rc::clone(&ref_rb);
-            let fb_bgw = fb_rbw.clone();
-            btn.set_sensitive(false);
-            coord_rb.spawn_scoped(
-                &rt_rb,
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        let raw = read_stored_config_backup(&bak_path)?;
-                        parse_niridesk_hosts_block(&raw)
-                    })
-                    .await
-                    .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))?
-                },
-                move |res| {
-                    let btn_opt = btn_ww.upgrade();
-                    if let Some(ref btn_w) = btn_opt {
-                        btn_w.set_sensitive(!rt_bg.read_only_mode);
-                    }
-                    let entries = match res {
-                        Ok(v) => v,
-                        Err(err) => {
-                            let safe_err =
-                                sanitize_hosts_text(&err.to_string(), HOSTS_ERROR_MAX_CHARS);
-                            let msg = match loc {
-                                UiLocale::ZhCn => format!("读取 /etc/hosts 备份失败：{safe_err}"),
-                                UiLocale::EnUs => {
-                                    format!("Failed reading /etc/hosts backup: {safe_err}")
-                                }
-                            };
-                            if let Some(fb_bg) = fb_bgw.upgrade() {
-                                fb_bg.add_css_class("error");
-                                fb_bg.set_text(&msg);
-                            }
-                            coord_bg.toast(&msg);
-                            return;
-                        }
-                    };
-                    let heading = tr(
-                        loc,
-                        "从历史备份恢复托管 Hosts 区块？",
-                        "Restore Managed /etc/hosts Block?",
-                    );
-                    let body = match loc {
-                        UiLocale::ZhCn => format!(
-                            "将从备份“{safe_bak_id}”读取并恢复 {} 条托管自定义映射（系统与手动条目仍保持不变），并请求 Polkit 授权写入。是否继续？",
-                            entries.len()
-                        ),
-                        UiLocale::EnUs => format!(
-                            "Restores {} managed entry(ies) from backup \"{safe_bak_id}\" inside the isolated NiriDesk block via Polkit. System and manual lines remain untouched. Continue?",
-                            entries.len()
-                        ),
-                    };
-                    let btn_run_w = btn_ww.clone();
-                    let rt_apply = rt_bg.clone();
-                    let coord_apply = coord_bg.clone();
-                    let ref_apply = Rc::clone(&ref_bg);
-                    let fb_apply_w = fb_bgw.clone();
-                    confirm_suggested(
-                        btn_opt.as_ref(),
-                        heading,
-                        &body,
-                        tr(loc, "授权恢复", "Restore Backup"),
-                        loc,
-                        move || {
-                            if let Some(btn_run) = btn_run_w.upgrade() {
-                                btn_run.set_sensitive(false);
-                            }
-                            let btn_done_w = btn_run_w.clone();
-                            let coord_done = coord_apply.clone();
-                            let ref_done = Rc::clone(&ref_apply);
-                            let fb_done_w = fb_apply_w.clone();
-                            coord_apply.spawn_scoped(
-                                &rt_apply,
-                                async move { apply_etc_hosts_entries_via_polkit(&entries).await },
-                                move |apply_res| {
-                                    if let Some(btn_done) = btn_done_w.upgrade() {
-                                        btn_done.set_sensitive(true);
-                                    }
-                                    match apply_res {
-                                        Ok(()) => {
-                                            let msg = tr(
-                                                loc,
-                                                "已从历史备份恢复 /etc/hosts 托管区块。",
-                                                "Restored managed /etc/hosts block from backup.",
-                                            );
-                                            if let Some(fb_done) = fb_done_w.upgrade() {
-                                                fb_done.remove_css_class("error");
-                                                fb_done.set_text(msg);
-                                            }
-                                            coord_done.toast(msg);
-                                            ref_done(false);
-                                        }
-                                        Err(SystemOpsError::PermissionDenied(_)) => {
-                                            let msg = tr(
-                                                loc,
-                                                "已取消 Polkit 授权，未恢复备份。",
-                                                "Polkit authorization cancelled; backup not restored.",
-                                            );
-                                            if let Some(fb_done) = fb_done_w.upgrade() {
-                                                fb_done.set_text(msg);
-                                            }
-                                            coord_done.toast(msg);
-                                        }
-                                        Err(err) => {
-                                            let safe_err = sanitize_hosts_text(
-                                                &err.to_string(),
-                                                HOSTS_ERROR_MAX_CHARS,
-                                            );
-                                            let msg = match loc {
-                                                UiLocale::ZhCn => {
-                                                    format!("恢复 /etc/hosts 备份失败：{safe_err}")
-                                                }
-                                                UiLocale::EnUs => {
-                                                    format!(
-                                                        "Failed restoring /etc/hosts backup: {safe_err}"
-                                                    )
-                                                }
-                                            };
-                                            if let Some(fb_done) = fb_done_w.upgrade() {
-                                                fb_done.add_css_class("error");
-                                                fb_done.set_text(&msg);
-                                            }
-                                            coord_done.toast(&msg);
-                                        }
-                                    }
-                                },
-                            );
-                        },
-                        || {},
-                    );
-                },
-            );
-        });
-    }
-
-    // Apply to /etc/hosts via Polkit
-    {
-        let rt_p = runtime.clone();
-        let coord_p = coord.clone();
-        let draft_p = Rc::clone(draft_entries);
-        let ref_p = Rc::clone(refresh_hosts);
-        let fb_pw = feedback_lbl.downgrade();
-
-        apply_btn.connect_clicked(move |btn| {
-            if rt_p.read_only_mode {
-                return;
-            }
-            let payload = draft_p.borrow().clone();
-            let heading = tr(loc, "保存自定义映射至 /etc/hosts？", "Write Custom Entries to /etc/hosts?");
-            let body = match loc {
-                UiLocale::ZhCn => format!(
-                    "将备份当前 /etc/hosts 并通过 Polkit 授权更新其中的 {} 条自定义映射；所有系统默认与手动条目将原样保留。是否继续？",
-                    payload.len()
-                ),
-                UiLocale::EnUs => format!(
-                    "Backs up /etc/hosts and requests Polkit authorization to apply {} custom entry(ies) inside the isolated NiriDesk block without modifying system entries. Continue?",
-                    payload.len()
-                ),
-            };
-            let accept = tr(loc, "授权写入", "Authorize & Write");
-
-            let btn_run_w = btn.downgrade();
-            let rt_bg = rt_p.clone();
-            let coord_bg = coord_p.clone();
-            let ref_bg = Rc::clone(&ref_p);
-            let fb_bgw = fb_pw.clone();
-
-            confirm_destructive(Some(btn), heading, &body, accept, move || {
-                if let Some(btn_run) = btn_run_w.upgrade() {
-                    btn_run.set_sensitive(false);
-                }
-                if let Some(fb_bg) = fb_bgw.upgrade() {
-                    fb_bg.remove_css_class("error");
-                    fb_bg.set_text(tr(
-                        loc,
-                        "正在备份 /etc/hosts 并请求 Polkit 授权写入…",
-                        "Backing up /etc/hosts and requesting Polkit authorization...",
-                    ));
-                }
-
-                let btn_done_w = btn_run_w.clone();
-                let coord_done = coord_bg.clone();
-                let ref_done = Rc::clone(&ref_bg);
-                let fb_done_w = fb_bgw.clone();
-
-                coord_bg.spawn_scoped(
-                    &rt_bg,
-                    async move { apply_etc_hosts_entries_via_polkit(&payload).await },
-                    move |res| {
-                        if let Some(btn_done) = btn_done_w.upgrade() {
-                            btn_done.set_sensitive(true);
-                        }
-                        match res {
-                            Ok(()) => {
-                                let msg = tr(
-                                    loc,
-                                    "已成功更新 /etc/hosts 并保留原文件备份。",
-                                    "Updated /etc/hosts successfully with pre-write backup.",
-                                );
-                                if let Some(fb_done) = fb_done_w.upgrade() {
-                                    fb_done.set_text(msg);
-                                }
-                                coord_done.toast(msg);
-                                ref_done(false);
-                            }
-                            Err(SystemOpsError::PermissionDenied(_)) => {
-                                let msg = tr(
-                                    loc,
-                                    "已取消 Polkit 授权，/etc/hosts 未变更。",
-                                    "Polkit authorization cancelled; /etc/hosts unchanged.",
-                                );
-                                if let Some(fb_done) = fb_done_w.upgrade() {
-                                    fb_done.set_text(msg);
-                                }
-                                coord_done.toast(msg);
-                            }
-                            Err(err) => {
-                                let safe_err =
-                                    sanitize_hosts_text(&err.to_string(), HOSTS_ERROR_MAX_CHARS);
-                                let msg = match loc {
-                                    UiLocale::ZhCn => format!("写入 /etc/hosts 失败：{safe_err}"),
-                                    UiLocale::EnUs => {
-                                        format!("Failed updating /etc/hosts: {safe_err}")
-                                    }
-                                };
-                                if let Some(fb_done) = fb_done_w.upgrade() {
-                                    fb_done.add_css_class("error");
-                                    fb_done.set_text(&msg);
-                                }
-                                coord_done.toast(&msg);
-                            }
-                        }
-                    },
-                );
+        }
+        if let Some(label) = self.ui.dirty.upgrade() {
+            label.set_visible(dirty || pending);
+        }
+        if let Some(button) = self.ui.add.upgrade() {
+            button.set_label(if self.editing.get().is_some() {
+                tr(self.loc, "更新映射", "Update entry")
+            } else {
+                tr(self.loc, "添加映射", "Add entry")
             });
-        });
+        }
+    }
+
+    fn begin(&self) -> u64 {
+        let epoch = self.epoch.get().wrapping_add(1);
+        self.epoch.set(epoch);
+        self.busy.set(true);
+        self.sync_actions();
+        if let Some(list) = self.ui.list.upgrade() {
+            list.set_sensitive(false);
+        }
+        epoch
+    }
+
+    fn finish(&self) {
+        self.busy.set(false);
+        if let Some(list) = self.ui.list.upgrade() {
+            list.set_sensitive(true);
+        }
+        self.sync_actions();
+    }
+
+    fn refresh(self: &Rc<Self>) {
+        if self.runtime.read_only_mode || self.busy.get() || self.dirty() || self.has_input() {
+            return;
+        }
+        let epoch = self.begin();
+        self.message(
+            tr(
+                self.loc,
+                "正在读取映射和撤销记录…",
+                "Reading entries and undo history…",
+            ),
+            false,
+        );
+        let weak = Rc::downgrade(self);
+        self.coord.spawn_scoped(
+            &self.runtime,
+            async {
+                tokio::task::spawn_blocking(HostsConfig::open)
+                    .await
+                    .unwrap_or(Err(HostsError::ReadFailed))
+            },
+            move |result| {
+                if let Some(state) = weak.upgrade().filter(|s| s.epoch.get() == epoch) {
+                    state.loaded(result);
+                }
+            },
+        );
+    }
+
+    fn loaded(self: &Rc<Self>, result: Result<HostsConfig, HostsError>) {
+        self.stale.set(false);
+        let error = result.as_ref().err().copied();
+        self.source.replace(result.ok());
+        self.draft.replace(
+            self.source
+                .borrow()
+                .as_ref()
+                .map(|c| c.entries().to_vec())
+                .unwrap_or_default(),
+        );
+        self.page.set(0);
+        self.finish();
+        self.render();
+        if let Some(err) = error {
+            self.message(review::error_text(self.loc, err), true);
+        } else {
+            self.explain();
+        }
+    }
+
+    fn fill(&self, entry: Option<&CustomHostEntry>) {
+        self.pushing.set(true);
+        if let Some(input) = self.ui.address.upgrade() {
+            input.set_text(entry.map_or("", |e| &e.ip));
+        }
+        if let Some(input) = self.ui.names.upgrade() {
+            input.set_text(&entry.map(|e| e.hostnames.join(" ")).unwrap_or_default());
+        }
+        if let Some(input) = self.ui.comment.upgrade() {
+            input.set_text(entry.and_then(|e| e.comment.as_deref()).unwrap_or_default());
+        }
+        self.pushing.set(false);
+        self.sync_actions();
+    }
+
+    fn stage(self: &Rc<Self>) {
+        if !self.ready() {
+            return;
+        }
+        let (Some(ip), Some(names), Some(comment)) = (
+            self.ui.address.upgrade(),
+            self.ui.names.upgrade(),
+            self.ui.comment.upgrade(),
+        ) else {
+            return;
+        };
+        let result = self
+            .source
+            .borrow()
+            .as_ref()
+            .ok_or(HostsError::ReadFailed)
+            .and_then(|config| config.entry(&ip.text(), &names.text(), &comment.text()));
+        let entry = match result {
+            Ok(row) => row,
+            Err(err) => {
+                self.message(review::error_text(self.loc, err), true);
+                return;
+            }
+        };
+        let mut rows = self.draft.borrow_mut();
+        let index = self.editing.get();
+        if rows
+            .iter()
+            .enumerate()
+            .any(|(i, row)| Some(i) != index && duplicate(row, &entry))
+        {
+            self.message(review::error_text(self.loc, HostsError::Duplicate), true);
+            return;
+        }
+        if let Some(index) = index {
+            let Some(row) = rows.get_mut(index) else {
+                return;
+            };
+            if self
+                .source
+                .borrow()
+                .as_ref()
+                .is_none_or(|cfg| cfg.protected(row))
+            {
+                return;
+            }
+            *row = entry;
+        } else {
+            if rows.len() >= HostsConfig::MAX_ENTRIES {
+                self.message(review::error_text(self.loc, HostsError::TooMany), true);
+                return;
+            }
+            self.page.set(rows.len() / rows::PAGE_SIZE);
+            rows.push(entry);
+        }
+        drop(rows);
+        self.editing.set(None);
+        self.fill(None);
+        self.render();
+        self.explain();
+    }
+
+    fn cancel_input(self: &Rc<Self>) {
+        if !self.ready() {
+            return;
+        }
+        self.editing.set(None);
+        self.fill(None);
+        self.explain();
+    }
+
+    fn discard(self: &Rc<Self>) {
+        if self.busy.get() || self.runtime.read_only_mode || self.has_input() {
+            return;
+        }
+        if let Some(config) = self.source.borrow().as_ref() {
+            self.draft.replace(config.entries().to_vec());
+        }
+        self.page.set(0);
+        if self.stale.get() {
+            self.refresh();
+            return;
+        }
+        self.render();
+        self.explain();
+    }
+
+    fn edit_row(self: &Rc<Self>, index: usize, remove: bool) {
+        if !self.ready() {
+            return;
+        }
+        if self.has_input() {
+            self.message(
+                tr(
+                    self.loc,
+                    "请先添加、更新或清空当前输入。",
+                    "Add, update or clear the current input first.",
+                ),
+                false,
+            );
+            return;
+        }
+        let Some(entry) = self.draft.borrow().get(index).cloned() else {
+            return;
+        };
+        if self
+            .source
+            .borrow()
+            .as_ref()
+            .is_none_or(|c| c.protected(&entry))
+        {
+            return;
+        }
+        if remove {
+            self.draft.borrow_mut().remove(index);
+            self.render();
+            self.explain();
+        } else {
+            self.editing.set(Some(index));
+            self.fill(Some(&entry));
+            if let Some(builder) = self.ui.builder.upgrade() {
+                set_disclosure_expanded(&builder, true);
+            }
+            if let Some(ip) = self.ui.address.upgrade() {
+                ip.grab_focus();
+            }
+            self.message(
+                tr(
+                    self.loc,
+                    "更新映射可加入草稿，清空输入可取消本次编辑。",
+                    "Update the draft or clear the input to cancel this edit.",
+                ),
+                false,
+            );
+        }
     }
 }

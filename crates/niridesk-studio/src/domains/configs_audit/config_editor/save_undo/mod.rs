@@ -1,58 +1,20 @@
-//! Atomic backup save (with Polkit `/etc` elevation) and one-click undo handlers
-//! for `"configs-editor"`.
-//!
-//! - **What this facade owns**: `WeakEditorWidgets` (all 11 GTK handles downgraded to break
-//!   `btn_save`/`btn_undo` self-cycles), `ConfigMutationTargets`, and `wire_save_and_undo`.
+//! One reviewed save/undo path. The capability is the selected ConfigDocument,
+//! not a filename, a dropdown index, or an untrusted legacy backup record.
+//! Only a confirmed change reaches commit and its scoped reload hooks.
 
-mod save_action;
-mod undo_action;
-
+mod commit;
+pub(super) mod review;
 #[cfg(test)]
 mod tests;
 
 use gtk4::prelude::*;
-use niridesk_ipc::UiLocale;
-use niridesk_sys::{ConfigCatalogEntry, ConfigCategory};
+use niridesk_design::tr;
+use niridesk_sys::{ConfigCatalogEntry, ConfigCategory, ConfigDocument, SystemOpsError};
+use std::rc::Rc;
+use std::sync::Arc;
 
-use super::super::ConfigsAuditHooks;
-use super::editor_ui::EditorUi;
-use super::file_loader::LoaderHandles;
-use crate::domains::DomainCoordinator;
-use crate::runtime::StudioRuntime;
-
-#[derive(Clone)]
-pub(super) struct WeakEditorWidgets {
-    pub(super) file_dd: glib::WeakRef<gtk4::DropDown>,
-    pub(super) backup_count_badge: glib::WeakRef<gtk4::Label>,
-    pub(super) editor_buffer: glib::WeakRef<gtk4::TextBuffer>,
-    pub(super) editor_view: glib::WeakRef<gtk4::TextView>,
-    pub(super) diff_buffer: glib::WeakRef<gtk4::TextBuffer>,
-    pub(super) diff_scroll: glib::WeakRef<gtk4::ScrolledWindow>,
-    pub(super) editor_status_lbl: glib::WeakRef<gtk4::Label>,
-    pub(super) btn_diff: glib::WeakRef<gtk4::Button>,
-    pub(super) btn_validate: glib::WeakRef<gtk4::Button>,
-    pub(super) btn_save: glib::WeakRef<gtk4::Button>,
-    pub(super) btn_undo: glib::WeakRef<gtk4::Button>,
-}
-
-impl WeakEditorWidgets {
-    fn from_ui(ui: &EditorUi) -> Self {
-        Self {
-            file_dd: ui.file_dd.downgrade(),
-            backup_count_badge: ui.backup_count_badge.downgrade(),
-            editor_buffer: ui.editor_buffer.downgrade(),
-            editor_view: ui.editor_view.downgrade(),
-            diff_buffer: ui.diff_buffer.downgrade(),
-            diff_scroll: ui.diff_scroll.downgrade(),
-            editor_status_lbl: ui.editor_status_lbl.downgrade(),
-            btn_diff: ui.btn_diff.downgrade(),
-            btn_validate: ui.btn_validate.downgrade(),
-            btn_save: ui.btn_save.downgrade(),
-            btn_undo: ui.btn_undo.downgrade(),
-        }
-    }
-}
-
+use super::diff_validate::{comparison, is_conflict, worker_error};
+use super::session::{Editor, Phase};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ConfigMutationTargets {
     pub(super) is_niri: bool,
@@ -81,15 +43,142 @@ impl ConfigMutationTargets {
     }
 }
 
-pub(super) fn wire_save_and_undo(
-    ui: &EditorUi,
-    loader: &LoaderHandles,
-    runtime: &StudioRuntime,
-    coord: &DomainCoordinator,
-    hooks: &ConfigsAuditHooks,
-    loc: UiLocale,
-) {
-    let weak = WeakEditorWidgets::from_ui(ui);
-    save_action::wire_save_button(ui, &weak, loader, runtime, coord, hooks, loc);
-    undo_action::wire_undo_button(ui, &weak, loader, runtime, coord, hooks, loc);
+enum Change {
+    Save(String),
+    Undo,
+}
+
+impl Change {
+    fn target<'a>(&'a self, doc: &'a ConfigDocument) -> Option<Option<&'a str>> {
+        match self {
+            Self::Save(text) => Some(Some(text.as_str())),
+            Self::Undo => doc.undo_text(),
+        }
+    }
+}
+
+struct Review {
+    document: Arc<ConfigDocument>,
+    change: Change,
+    diff: String,
+}
+
+impl Editor {
+    pub(super) fn wire_changes(self: &Rc<Self>) {
+        if let Some(button) = self.ui.save.upgrade() {
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(ed) = weak.upgrade()
+                    && let Some(draft) = ed.draft()
+                {
+                    ed.review(Change::Save(draft));
+                }
+            });
+        }
+        if let Some(button) = self.ui.undo.upgrade() {
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(ed) = weak.upgrade() {
+                    ed.review(Change::Undo);
+                }
+            });
+        }
+    }
+
+    fn allows(&self, doc: &ConfigDocument, change: &Change) -> bool {
+        !self.runtime.read_only_mode
+            && !doc.entry().read_only
+            && !self.conflict.get()
+            && match change {
+                Change::Save(_) => true,
+                Change::Undo => !self.dirty() && doc.can_undo() && doc.undo_text().is_some(),
+            }
+    }
+
+    fn review(self: &Rc<Self>, change: Change) {
+        let Some(doc) = self
+            .document()
+            .filter(|d| self.gate.idle() && self.allows(d, &change))
+        else {
+            return;
+        };
+        let loc = self.loc;
+        let ticket = self.start(Phase::Inspecting);
+        self.status(
+            tr(loc, "正在准备变更预览…", "Preparing changes for review…"),
+            false,
+        );
+        let document = doc.clone();
+        let mgr = self.runtime.config_mgr.clone();
+        let weak = Rc::downgrade(self);
+        // Validation may involve a syntax-specific checker. No authorization,
+        // write or live reload is performed until the user confirms the diff.
+        self.coord.spawn_scoped(
+            &self.runtime,
+            async move {
+                // Keep identity, permissions and undo checks in the manager.
+                // A text comparison misses a byte-identical replacement.
+                match &change {
+                    Change::Save(proposed) => {
+                        mgr.validate_document(&document, proposed).await?;
+                        if document.exists() && document.text() == proposed {
+                            return Ok::<_, SystemOpsError>(None);
+                        }
+                    }
+                    Change::Undo => mgr.validate_undo_document(&document).await?,
+                }
+                tokio::task::spawn_blocking(move || {
+                    let after = change
+                        .target(&document)
+                        .ok_or_else(|| SystemOpsError::Validation("no saved backup".into()))?;
+                    let before = document.exists().then(|| document.text());
+                    let diff = if matches!(change, Change::Undo) && before == after {
+                        tr(
+                            loc,
+                            "文件内容相同。撤销还会恢复之前的文件权限。",
+                            "Contents match. Undo also restores the previous permissions.",
+                        )
+                        .to_owned()
+                    } else {
+                        comparison(before, after, &document.entry().id, loc)
+                    };
+                    Ok(Some(Review {
+                        document,
+                        change,
+                        diff,
+                    }))
+                })
+                .await
+                .map_err(|_| worker_error())?
+            },
+            move |result| {
+                let Some(ed) = weak.upgrade().filter(|ed| ed.accepts(ticket, &doc)) else {
+                    return;
+                };
+                match result {
+                    Ok(Some(preview)) => ed.confirm_review(preview),
+                    Ok(None) => {
+                        ed.coord.editor_dirty.set(false);
+                        ed.output(None);
+                        ed.status(
+                            tr(
+                                loc,
+                                "内容没有变化，文件未写入。",
+                                "No changes. The file was left untouched.",
+                            ),
+                            false,
+                        );
+                        ed.finish();
+                    }
+                    Err(err) => {
+                        ed.show_error(&err);
+                        ed.finish();
+                        if is_conflict(&err) {
+                            ed.compare_disk();
+                        }
+                    }
+                }
+            },
+        );
+    }
 }

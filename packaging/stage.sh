@@ -6,7 +6,7 @@
 set -euo pipefail
 
 stage_binaries=(niridesk-shell niridesk-studio niridesk-ctl niridesk-lock niridesk-wallpaperd
-    niridesk-stage niridesk-greeter niridesk-capture niridesk-rgb niridesk-scheduler)
+    niridesk-stage niridesk-greeter niridesk-capture niridesk-rgb niridesk-scheduler niridesk-admin)
 
 stage_payload() {
     local src="$1" bins="$2" dest="$3" b file mode rel name output
@@ -16,7 +16,7 @@ stage_payload() {
     src="$(realpath -e -- "${src}")"
     bins="$(realpath -e -- "${bins}")"
     for b in "${stage_binaries[@]}"; do
-        [[ -f "${bins}/${b}" && -x "${bins}/${b}" && ! -L "${bins}/${b}" ]] ||
+        [[ -f "${bins}/${b}" && -s "${bins}/${b}" && -x "${bins}/${b}" && ! -L "${bins}/${b}" ]] ||
             { printf 'Missing release binary: %s\n' "${b}" >&2; return 1; }
     done
     umask 022

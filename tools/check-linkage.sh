@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Audit the ten trusted NiriDesk build outputs. This is shared by local checks and CI.
+# Audit the trusted NiriDesk build outputs. This is shared by local checks and CI.
 # readelf checks direct dependencies, ldd the resolved closure and nm selected ABI imports.
 # Never run ldd on downloads. An unreadable ELF, missing tool or timed-out audit fails closed.
 set -euo pipefail
@@ -10,7 +10,7 @@ if (( $# != 1 )); then
     exit 2
 fi
 release_dir="$(cd -- "$1" && pwd -P)"
-binaries=(shell studio ctl lock wallpaperd stage greeter capture rgb scheduler)
+binaries=(shell studio ctl lock wallpaperd stage greeter capture rgb scheduler admin)
 
 fail_linkage() {
     printf '  [FAIL] %s\n' "$*" >&2
@@ -20,13 +20,23 @@ fail_linkage() {
 # Match sonames, not the parent directory. A checkout name can legally contain "libgtk-4".
 inspect_library() {
     local component="$1" soname="${2##*/}"
+    # These helpers are short-lived, non-graphical processes. libgio
+    # implements GDBus, libsystemd implements sd-bus. Check both direct
+    # imports and dependencies pulled in via other shared libraries.
+    if [[ "$component" == scheduler || "$component" == admin ]]; then
+        case "${soname,,}" in
+            libgtk*.so*|libgdk*.so*|libgio*.so*|libdbus*.so*|libsystemd*.so*|libelogind*.so*|libqt*dbus*.so*|\
+            libmpv*.so*|libglycin*.so*|libcairo*.so*|libpango*.so*)
+                fail_linkage "niridesk-$component links forbidden library $soname" ;;
+        esac
+    fi
     case "${soname,,}" in
         libddcutil*.so*) ;;
         libadwaita*.so*) [[ "$component" == studio ]] && return 0 ;;
         libgtk-4*.so*|libgdk-4*.so*)
-            case "$component" in stage|lock|greeter|scheduler) ;; *) return 0 ;; esac ;;
+            case "$component" in stage|lock|greeter) ;; *) return 0 ;; esac ;;
         libmpv*.so*|libglycin*.so*|libgdk_pixbuf*.so*|libcairo*.so*|libpango*.so*)
-            [[ "$component" != stage && "$component" != scheduler ]] && return 0 ;;
+            [[ "$component" != stage ]] && return 0 ;;
         *) return 0 ;;
     esac
     fail_linkage "niridesk-$component links forbidden library $soname"
@@ -36,6 +46,10 @@ audit_binary() {
     local component="$1" path="$release_dir/niridesk-$1" dynamic resolved symbols line name
     local needed_re='\(NEEDED\)[^[]*\[([^]]+)\]' first_re='^[[:space:]]*([^[:space:]]+)'
     [[ -f "$path" && -x "$path" && ! -L "$path" ]] || fail_linkage "Missing regular executable $path"
+
+    if [[ "$component" == scheduler || "$component" == admin ]]; then
+        [[ ! -u "$path" && ! -g "$path" ]] || fail_linkage "Unexpected privilege bits on $path"
+    fi
 
     # Capture status independently. A negative grep in a pipeline can otherwise turn
     # a failed inspection into a pass, or lose a match if grep exits before the writer.

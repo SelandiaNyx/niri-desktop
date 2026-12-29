@@ -5,6 +5,11 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Reviewed configuration changes
+
+- Share a revision and a single undo record between the editor and the hosts, kernel module and compressed swap controls. Preserve unrelated settings and refuse stale changes.
+- Install `niridesk-admin` for six explicit system targets. Other discovered files open as previews. Legacy backups, including ambiguous compressed swap snapshots, cannot overwrite live files.
+
 ### Firmware and security devices
 
 - Check devices on request, separate local firmware results from online metadata refresh, and keep fingerprint counts and keyring status unknown when unavailable.

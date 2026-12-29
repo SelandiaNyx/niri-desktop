@@ -1,19 +1,11 @@
-//! Polkit staging checks, `environment.d` drop-in validators, and kernel module validators.
-//!
-//! - **What this file owns**: `validate_staged_polkit_file`, `validate_proxy_env_dropin_text`,
-//!   `validate_user_env_dropin_text`, `validate_modules_load_text`, and
-//!   `validate_modprobe_blacklist_text`.
-//! - **Explicitly does NOT touch**: Disk writes, unified diffing (`diff.rs`), or TOML/JSONC/SPA
-//!   parsing (`structured.rs`).
-//! - **Safety invariants**: Enforces regular non-symlink `0600` owner-matched Polkit staged files,
-//!   rejects NUL bytes across all drop-in/module files, and rejects unescaped interior quotes in
-//!   quoted `environment.d` values.
+//! Legacy staging guards for other subsystems and private environment
+//! validators. Module policy now lives in niridesk-config and is run on
+//! both sides of the authorization boundary.
 
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
-use crate::arch_maintenance::{validate_blacklist_module_name, validate_kernel_module_name};
 use crate::arch_mirrors_bundle::{validate_env_value, validate_posix_env_key};
 use crate::fs_safe::effective_uid;
 use crate::net_advanced::{validate_no_proxy_list, validate_proxy_url};
@@ -118,9 +110,7 @@ pub(crate) fn validate_proxy_env_dropin_text(raw: &str) -> Result<(), SystemOpsE
         if key.is_empty()
             || key.len() > 64
             || !(key.as_bytes()[0].is_ascii_alphabetic() || key.as_bytes()[0] == b'_')
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
             return Err(SystemOpsError::Validation(format!(
                 "invalid proxy environment variable '{key}' on line {line_no}"
@@ -181,95 +171,6 @@ pub(crate) fn validate_user_env_dropin_text(raw: &str) -> Result<(), SystemOpsEr
         validate_posix_env_key(k_raw)?;
         let unquoted = unquote_environment_d_value(v_raw)?;
         validate_env_value(&unquoted)?;
-    }
-    Ok(())
-}
-
-pub(in crate::system_ops::config_manager) fn validate_modules_load_text(raw: &str) -> Result<(), SystemOpsError> {
-    if raw.contains('\0') {
-        return Err(SystemOpsError::Validation(
-            "modules-load configuration must not contain NUL bytes".into(),
-        ));
-    }
-    for raw_line in raw.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-            continue;
-        }
-        validate_kernel_module_name(trimmed)?;
-    }
-    Ok(())
-}
-
-pub(in crate::system_ops::config_manager) fn validate_modprobe_blacklist_text(raw: &str) -> Result<(), SystemOpsError> {
-    if raw.contains('\0') {
-        return Err(SystemOpsError::Validation(
-            "modprobe.d configuration must not contain NUL bytes".into(),
-        ));
-    }
-    for (idx, raw_line) in raw.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let Some(directive) = parts.next() else {
-            continue;
-        };
-        match directive {
-            "blacklist" => {
-                let Some(mod_name) = parts.next() else {
-                    return Err(SystemOpsError::Validation(format!(
-                        "missing module name after 'blacklist' on line {line_no}"
-                    )));
-                };
-                if parts.next().is_some() {
-                    return Err(SystemOpsError::Validation(format!(
-                        "unexpected extra token after 'blacklist {mod_name}' on line {line_no}"
-                    )));
-                }
-                validate_blacklist_module_name(mod_name)?;
-            }
-            "install" | "remove" => {
-                let Some(mod_name) = parts.next() else {
-                    return Err(SystemOpsError::Validation(format!(
-                        "missing module name after '{directive}' on line {line_no}"
-                    )));
-                };
-                if parts.next().is_none() {
-                    return Err(SystemOpsError::Validation(format!(
-                        "missing command after '{directive} {mod_name}' on line {line_no}"
-                    )));
-                }
-                validate_blacklist_module_name(mod_name)?;
-            }
-            "options" => {
-                let Some(mod_name) = parts.next() else {
-                    return Err(SystemOpsError::Validation(format!(
-                        "missing module name after 'options' on line {line_no}"
-                    )));
-                };
-                if parts.next().is_none() {
-                    return Err(SystemOpsError::Validation(format!(
-                        "missing module option after 'options {mod_name}' on line {line_no}"
-                    )));
-                }
-                validate_kernel_module_name(mod_name)?;
-            }
-            "alias" | "softdep" | "weakdep" => {
-                if parts.next().is_none() || parts.next().is_none() {
-                    return Err(SystemOpsError::Validation(format!(
-                        "incomplete '{directive}' directive on line {line_no}"
-                    )));
-                }
-            }
-            _ => {
-                return Err(SystemOpsError::Validation(format!(
-                    "unsupported modprobe.d directive '{directive}' on line {line_no}"
-                )));
-            }
-        }
     }
     Ok(())
 }

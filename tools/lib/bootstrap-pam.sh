@@ -264,7 +264,17 @@ enable_multilib_repo() {
 
 install_session_templates() {
     GREETER_READY=false
-    install_system_template "${root}/target/release/niridesk-scheduler" /usr/local/bin/niridesk-scheduler 0755
+    # Check both artifacts before the first privileged write, including
+    # --no-greeter installs. They never belong in a per-user bin directory.
+    local helper file
+    for helper in niridesk-scheduler niridesk-admin; do
+        file="${root}/target/release/${helper}"
+        [[ -f "${file}" && -s "${file}" && -x "${file}" && ! -L "${file}" ]] ||
+            fail "Missing or unsafe release helper: ${file}"
+    done
+    for helper in niridesk-scheduler niridesk-admin; do
+        install_system_template "${root}/target/release/${helper}" "/usr/local/bin/${helper}" 0755
+    done
     "${no_greeter}" && return 0
     local cfg="${root}/systemd/greetd" dm=/etc/systemd/system/display-manager.service
     bootstrap_system test -f /usr/lib/systemd/system/greetd.service || fail "Missing greetd.service"
@@ -353,4 +363,3 @@ enable_unit_safely() {
         fi
     fi
 }
-

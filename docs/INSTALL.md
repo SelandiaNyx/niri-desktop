@@ -39,7 +39,7 @@
 - 传入 `--enable-greeter` 才安装系统级登录程序和 greetd 模板。脚本先校验登录会话 KDL，再备份 `display-manager.service` 的已有别名。启用失败会尝试恢复该别名，全程不停止现有图形会话。已有的普通文件型显示管理器单元会阻止切换。`--no-greeter` 可显式保留现状。
 - 传入 `--enable-firewall` 才尝试按现有策略启用 UFW。SSH 远程会话、已启动或启用的 SSH 服务、其他防火墙、既有过滤规则、外部 TCP 监听和无法确认的状态都会阻止启用。脚本不会猜测端口、添加放行规则或重置默认策略。
 
-系统安装还会将 `niridesk-scheduler` 以 `0755` 安装到 `/usr/local/bin`。Arch 软件包使用 `/usr/bin`。普通用户构建只链接九个桌面程序，调度助手不进入用户可执行目录。请勿给它设置 setuid 或额外能力。缺少助手时依然可查看进程、发信号和降低优先级。
+系统引导把 `niridesk-scheduler` 与 `niridesk-admin` 安装至 `/usr/local/bin`。Arch 软件包使用 `/usr/bin`。两个助手须由 `root:root` 持有，权限为 `0755`，禁止 setuid 和文件能力。普通用户部署只链接九个桌面程序。缺少助手时仍可查看系统配置、编辑用户文件、检查进程和降低优先级。需要授权的操作会给出提示，不会从用户构建目录提权。
 
 进入 Niri 会话后，按 **`Super+I`** 打开 **All-in-One Studio (`niridesk-studio`)**。软件管理、系统设置、防火墙端口和硬件诊断均可从这里进入。
 
@@ -58,7 +58,7 @@
 ### `control.sh` 完整动作流程
 1. **只读依赖核查 (`packages.txt`)**：使用 `pacman -Q` 检查官方仓库依赖。若存在未安装的包，脚本仅打印精确的 `sudo pacman -Syu --needed -- ...` 命令并安全退出（严格遵循 Arch 防部分升级铁律，绝不使用 `pacman -Sy`，也绝不擅自自动运行 `sudo`）。
 2. **Niri KDL 预校验**：执行 `niri validate -c niri/config.kdl` 与 `niri validate -c niri/preview.kdl`。
-3. **编译并链接二进制**。`./control.sh build` 执行 `cargo build --workspace --release --locked`，固定使用仓库的 `target/`，避免链接旧构建结果。确认全部 10 个程序齐备后，脚本会暂存 Bash、Fish、Zsh 的补全和下列 9 个指向 `target/release/` 的链接。链接目录为 `${XDG_BIN_HOME:-~/.local/bin}/`。
+3. **编译并链接二进制**。`./control.sh build` 执行 `cargo build --workspace --release --locked`，固定使用仓库的 `target/`，避免链接旧构建结果。确认全部 11 个程序齐备后，脚本会暂存 Bash、Fish、Zsh 的补全和下列 9 个指向 `target/release/` 的链接。链接目录为 `${XDG_BIN_HOME:-~/.local/bin}/`。
    - `niridesk-shell`（常驻空间桌面守护进程，运行于 `Slice=session.slice`；用户应用经 `systemd-run --user --scope --slice=app.slice` 隔离）
    - `niridesk-studio`（All-in-One **11 页：`Home` 系统总览 + 10 大控制域**系统设置工作台）
    - `niridesk-ctl`（`<0.5ms` CLI 控制器与 Chaos Monkey 压测器）
@@ -131,6 +131,7 @@ sudo pacman -Syu --needed -- greetd nautilus yazi zed neovim fd fzf lazygit rust
 涵盖的可选系统级映射：
 - `/usr/local/bin/niridesk-greeter` $\leftarrow$ `target/release/niridesk-greeter`
 - `/usr/local/bin/niridesk-scheduler` $\leftarrow$ `target/release/niridesk-scheduler`
+- `/usr/local/bin/niridesk-admin` $\leftarrow$ `target/release/niridesk-admin`
 - `/etc/udev/rules.d/65-niridesk-rgb.rules` $\leftarrow$ `systemd/udev/65-niridesk-rgb.rules`（Razer `uaccess` 仅限定鼠标 HID 接口 `03/01/02`）
 - `/etc/greetd/{config.toml,niri-greeter.kdl}` $\leftarrow$ `systemd/greetd/{config.toml,niri-greeter.kdl}`（默认 `Adwaita` 光标 + `2s` 缺失/崩溃退避保护）
 - `/etc/pam.d/greetd-greeter` $\leftarrow$ `systemd/greetd/pam-greetd-greeter`

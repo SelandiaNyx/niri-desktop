@@ -24,16 +24,19 @@ printf 'mock lock\n' > "${committed}/Cargo.lock"
     # shellcheck source=tools/lib/control-deploy.sh
     source "${repo}/tools/lib/control-deploy.sh"
     printf '%s\n' "${stage_binaries[@]}" | sort > "${fixture}/staged"
-    printf '%s\n' "${BINARIES[@]}" niridesk-scheduler | sort > "${fixture}/linked"
+    printf '%s\n' "${BINARIES[@]}" "${SYSTEM_HELPERS[@]}" | sort > "${fixture}/linked"
+    [[ "${#BINARIES[@]}" == 9 && "${SYSTEM_HELPERS[*]}" == 'niridesk-scheduler niridesk-admin' ]]
     for manifest in "${repo}"/crates/*/Cargo.toml; do
-        [[ -f "${manifest%/*}/src/main.rs" ]] || continue
-        awk -F'"' '
+        # An explicit target can live in a crate without src/main.rs.
+        implicit=0
+        [[ ! -f "${manifest%/*}/src/main.rs" ]] || implicit=1
+        awk -v implicit="${implicit}" -F'"' '
             /^\[\[bin\]\]$/ { bin = 1; next }
             /^name[[:space:]]*=/ {
                 if (!pkg) pkg = $2
                 if (bin) { print $2; explicit = 1; bin = 0 }
             }
-            END { if (!explicit) print pkg }
+            END { if (implicit && !explicit) print pkg }
         ' "${manifest}"
     done | sort > "${fixture}/targets"
     cmp -- "${fixture}/staged" "${fixture}/linked"
@@ -128,7 +131,9 @@ work="${fixture}/recipes"
 mkdir -- "${work}"
 SOURCE_DATE_EPOCH=1700000000 "${release}" archives "${version}" "${out}" >/dev/null
 "${release}" recipes "${version}" "${out}" "${work}"
-tar --zstd -xf "${out}/niridesk-${version}-x86_64.tar.zst" -C "${work}/niridesk-bin" --
+# This archive contains only the generated fixture files. Preserve their
+# published mode even under the caller's private umask.
+tar --zstd --same-permissions -xf "${out}/niridesk-${version}-x86_64.tar.zst" -C "${work}/niridesk-bin" --
 tar -xzf "${out}/niridesk-${version}-source.tar.gz" -C "${work}/niridesk" --
 src="${work}/niridesk/niridesk-${version}"
 bin="${work}/niridesk-bin/niridesk-${version}-x86_64"
@@ -156,7 +161,6 @@ package_fixture() (
         [[ " ${options[*]} " == *' !lto '* ]] || exit 1
     fi
     package || exit 1
-    [[ -x "${pkgdir}/usr/bin/niridesk-scheduler" && "$(stat -c %a -- "${pkgdir}/usr/bin/niridesk-scheduler")" == 755 ]]
     [[ -f "${pkgdir}/usr/share/licenses/${flavor}/LICENSE" && ! -e "${pkgdir}/etc" ]]
     [[ ! -e "${pkgdir}/usr/share/niridesk/niri/monitor.kdl" && ! -e "${pkgdir}/usr/share/niridesk/tools/private.key" ]]
 )
@@ -164,18 +168,49 @@ package_fixture() (
 package_fixture niridesk source-package
 package_fixture niridesk-bin binary-package
 diff -r --exclude=licenses -- "${fixture}/source-package" "${fixture}/binary-package"
-rm -- "${bin}/bin/niridesk-scheduler"
-if package_fixture niridesk-bin missing-helper 2>/dev/null; then exit 1; fi
-ln -s -- "${bin}/bin/niridesk-ctl" "${bin}/bin/niridesk-scheduler"
-if package_fixture niridesk-bin linked-helper 2>/dev/null; then exit 1; fi
-rm -- "${src}/target/release/niridesk-scheduler"
-if package_fixture niridesk missing-source-helper 2>/dev/null; then exit 1; fi
+for helper in niridesk-scheduler niridesk-admin; do
+    tar --zstd --numeric-owner -tvf "${out}/niridesk-${version}-x86_64.tar.zst" -- \
+        "niridesk-${version}-x86_64/bin/${helper}" | grep -E '^-rwxr-xr-x 0/0 ' >/dev/null
+    for payload in "${fixture}/source-package/usr" "${fixture}/binary-package/usr" "${bin}"; do
+        installed="${payload}/bin/${helper}"
+        [[ -f "${installed}" && -x "${installed}" && ! -L "${installed}" &&
+            "$(stat -c %a -- "${installed}")" == 755 ]]
+    done
+    # Exercise each failure independently. Restore the valid helper before
+    # testing the next one, or a missing scheduler would mask admin defects.
+    for flavor in niridesk-bin niridesk; do
+        item="${bin}/bin/${helper}"
+        [[ "${flavor}" != niridesk ]] || item="${src}/target/release/${helper}"
+        mv -T -- "${item}" "${fixture}/original"
+        if package_fixture "${flavor}" "missing-${flavor}-${helper}" 2>/dev/null; then exit 1; fi
+        ln -s -- "${item%/*}/niridesk-ctl" "${item}"
+        if package_fixture "${flavor}" "linked-${flavor}-${helper}" 2>/dev/null; then exit 1; fi
+        rm -- "${item}"
+        : > "${item}"
+        chmod 0755 -- "${item}"
+        if package_fixture "${flavor}" "empty-${flavor}-${helper}" 2>/dev/null; then exit 1; fi
+        mv -fT -- "${fixture}/original" "${item}"
+        chmod 0644 -- "${item}"
+        if package_fixture "${flavor}" "nonexec-${flavor}-${helper}" 2>/dev/null; then exit 1; fi
+        chmod 0755 -- "${item}"
+    done
+done
 printf 'tamper\n' >> "${work}/niridesk-bin/niridesk-${version}-x86_64.tar.zst"
 if package_fixture niridesk-bin damaged-archive 2>/dev/null; then exit 1; fi
 
 # Expressions may populate env/with fields, never shell source. Extract each
 # literal run block for syntax checking without evaluating or dispatching it.
+for job in ci abi-canary; do
+    workflow="${repo}/.github/workflows/${job}.yml"
+    for helper in niridesk-scheduler niridesk-admin; do
+        grep -Fq -- "./target/release/${helper} --self-test" "${workflow}"
+    done
+    grep -Fq -- './tools/check-dependencies.sh' "${workflow}"
+    grep -Fq -- './tools/check-linkage.sh ./target/release' "${workflow}"
+done
 workflow="${repo}/.github/workflows/release.yml"
+grep -Fq -- 'scheduler admin; do' "${workflow}"
+grep -Fq -- 'scheduler admin; do' "${repo}/check.sh"
 awk '
     /^        run: \|$/ { block = 1; next }
     /^        run: / { print substr($0, 14); next }

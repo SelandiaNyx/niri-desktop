@@ -1,0 +1,196 @@
+//! Immutable, sendable editor baselines. Bind an entry to its real parent,
+//! owner, complete bytes and committed inverse. Loading a document never
+//! creates directories, opens an authorization prompt or rewrites backups.
+//! The raw environment editor shares its transaction with the two settings cards.
+
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::fs_safe::{
+    self,
+    transaction::{Directory, Snapshot},
+};
+use crate::net_advanced::environment_file::{Kind, Snapshot as Environment};
+use niridesk_config::{
+    history::{self, Receipt},
+    proof,
+};
+
+use super::{
+    ConfigCatalogEntry, ConfigFilesManager, MAX_CONFIG_FILE_BYTES, SystemOpsError,
+    path_guard::{Location, changed, denied, folder},
+};
+
+/// No public constructor, path setter, Debug or serde. UI callbacks may
+/// clone this handle without copying configuration text or exposing secrets.
+#[derive(Clone)]
+pub struct ConfigDocument(pub(super) Arc<Baseline>);
+
+pub(super) struct Baseline {
+    pub entry: ConfigCatalogEntry,
+    pub location: Location,
+    pub backups_root: PathBuf,
+    pub image: Option<Snapshot>,
+    pub environment: Option<Environment>,
+    pub undo: Option<Receipt>,
+    pub scope: String,
+    pub version: String,
+    pub key: String,
+    text: String,
+}
+
+impl ConfigDocument {
+    pub fn entry(&self) -> &ConfigCatalogEntry {
+        &self.0.entry
+    }
+    pub fn text(&self) -> &str {
+        &self.0.text
+    }
+    pub fn exists(&self) -> bool {
+        self.0.image.is_some()
+    }
+    pub fn can_undo(&self) -> bool {
+        self.undo_text().is_some()
+    }
+    /// Outer None: no verified inverse. Inner None: restore absence.
+    pub fn undo_text(&self) -> Option<Option<&str>> {
+        if self.entry().read_only {
+            return None;
+        }
+        if let Some(env) = &self.0.environment {
+            return env.undo_text();
+        }
+        self.0.undo.as_ref().map(Receipt::original)
+    }
+    pub(super) fn content(&self) -> Option<&str> {
+        self.exists().then(|| self.text())
+    }
+
+    /// Byte-equivalent replacement, changed ownership and a different undo
+    /// record all require a fresh review. Do not duplicate partial checks in
+    /// widgets that cannot see the backing inode or state directory.
+    pub fn same_revision(&self, other: &Self) -> bool {
+        self.check(other).is_ok()
+    }
+
+    pub(super) fn check(&self, other: &Self) -> Result<(), SystemOpsError> {
+        let old = &self.0;
+        let now = &other.0;
+        if old.entry != now.entry
+            || old.location != now.location
+            || old.backups_root != now.backups_root
+            || old.version != now.version
+            || old.scope != now.scope
+            || old.image != now.image
+            || old.undo != now.undo
+            || old.environment != now.environment
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
+fn env_for(entry: &ConfigCatalogEntry, base: &Path) -> Result<Option<Environment>, SystemOpsError> {
+    let kind = match entry.id.as_str() {
+        "app.niridesk_proxy" => Kind::Proxy,
+        "app.niridesk_user_env" => Kind::Variables,
+        _ => return Ok(None),
+    };
+    let env =
+        if fs_safe::resolve_xdg_dir_strict("XDG_CONFIG_HOME", ".config").is_ok_and(|p| p == base) {
+            Environment::load(kind)?
+        } else {
+            Environment::at(kind, &entry.path)?
+        };
+    if env.path() != entry.path {
+        return Err(denied());
+    }
+    Ok(Some(env))
+}
+
+impl ConfigFilesManager {
+    pub(super) fn journal(&self, key: &str, create: bool) -> io::Result<Option<Directory>> {
+        if !proof::is_token(key) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let Some(root) = folder(&self.backups_root, fs_safe::effective_uid(), create)? else {
+            return Ok(None);
+        };
+        let open = || {
+            root.child("documents".as_ref(), create, true)?
+                .child(key.as_ref(), create, true)
+        };
+        match open() {
+            Ok(dir) => Ok(Some(dir)),
+            Err(e) if e.kind() == ErrorKind::NotFound && !create => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn open_document(&self, spec_id: &str) -> Result<ConfigDocument, SystemOpsError> {
+        let mut entry = self.find_entry(spec_id)?;
+        let location = self.verify_safe_entry_path(&entry)?;
+        let limit = location.target.map_or(MAX_CONFIG_FILE_BYTES, |t| t.limit());
+        let image = location.read(limit)?;
+        entry.exists = image.is_some();
+        let text = image
+            .as_ref()
+            .map(|file| std::str::from_utf8(&file.data))
+            .transpose()
+            .map_err(|_| SystemOpsError::Validation("expected a UTF-8 file".into()))?
+            .unwrap_or_default()
+            .to_owned();
+        if text.contains('\0') {
+            return Err(SystemOpsError::Validation("binary configuration".into()));
+        }
+        let key = proof::scope_key(&entry.id, &location.path);
+        let scope = location
+            .target
+            .map_or_else(|| key.clone(), |target| target.id().to_owned());
+        let version = proof::version(&scope, image.as_ref());
+
+        // The privileged writer never operates on secrets, changes mode
+        // or sends private content back to the calling user. An atypical
+        // but readable system file is still useful for inspection.
+        if location.target.is_some()
+            && self.etc_dir == Path::new("/etc")
+            && image
+                .as_ref()
+                .is_some_and(|s| s.stamp.mode != 0o644 || s.stamp.gid != 0)
+        {
+            entry.read_only = true;
+            entry.requires_polkit = false;
+        }
+        let environment = env_for(&entry, &self.xdg_config_dir)?;
+        if let Some(env) = &environment
+            && (env.exists() != entry.exists || env.text() != text)
+        {
+            return Err(changed());
+        }
+        let undo = if environment.is_some() || entry.read_only {
+            None
+        } else {
+            // A missing or corrupt journal cannot block read-only access to
+            // the file. Save checks it again strictly under the private lock.
+            self.journal(&key, false).ok().flatten().and_then(|dir| {
+                history::latest(&dir, &scope, fs_safe::effective_uid(), &version)
+                    .ok()
+                    .flatten()
+            })
+        };
+        Ok(ConfigDocument(Arc::new(Baseline {
+            entry,
+            location,
+            backups_root: self.backups_root.clone(),
+            image,
+            environment,
+            undo,
+            scope,
+            version,
+            key,
+            text,
+        })))
+    }
+}

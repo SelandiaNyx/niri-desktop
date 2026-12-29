@@ -79,8 +79,8 @@ package() {
   unsafe="$(find "${root}" \( ! -type f ! -type d -o -perm /6022 \) -print -quit)" || return 1
   [[ -z "${unsafe}" ]] || return 1
   for bin in niridesk-shell niridesk-studio niridesk-ctl niridesk-lock niridesk-wallpaperd \
-    niridesk-stage niridesk-greeter niridesk-capture niridesk-rgb niridesk-scheduler; do
-    [[ -x "${root}/bin/${bin}" && -f "${root}/bin/${bin}" ]] || return 1
+    niridesk-stage niridesk-greeter niridesk-capture niridesk-rgb niridesk-scheduler niridesk-admin; do
+    [[ -x "${root}/bin/${bin}" && -f "${root}/bin/${bin}" && -s "${root}/bin/${bin}" ]] || return 1
     install -Dm0755 -- "${root}/bin/${bin}" "${pkgdir}/usr/bin/${bin}" || return 1
   done
   for rel in \

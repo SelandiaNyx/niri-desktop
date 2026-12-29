@@ -45,10 +45,19 @@ pub(super) fn append_css(out: &mut String, v: &StyleVars<'_>) {
 
 .nd-pill-btn.active,
 .nd-pill-btn:checked {{
-  background-color: var(--nd-accent);
+  background-color: {control_fill};
   color: var(--nd-on-accent);
   border-color: var(--nd-accent);
   font-weight: 600;
+}}
+
+/* Explicit row and caption colors otherwise override the parent's ink.
+ * Both lines of a selected preset must keep the on-accent contrast. */
+.nd-pill-btn.active .nd-row-title,
+.nd-pill-btn.active .nd-caption,
+.nd-pill-btn:checked .nd-row-title,
+.nd-pill-btn:checked .nd-caption {{
+  color: var(--nd-on-accent);
 }}
 
 .nd-pill-btn.active:disabled,
@@ -63,7 +72,7 @@ pub(super) fn append_css(out: &mut String, v: &StyleVars<'_>) {
 }}
 
 .nd-action-primary {{
-  background-color: var(--nd-accent);
+  background-color: {control_fill};
   color: var(--nd-on-accent);
   border: 1px solid var(--nd-accent);
   border-radius: {ctrl_r}px;
@@ -74,7 +83,7 @@ pub(super) fn append_css(out: &mut String, v: &StyleVars<'_>) {
 }}
 
 .nd-action-primary:hover {{
-  background-color: var(--nd-accent-hover);
+  background-color: {control_hover};
 }}
 
 .nd-action-danger {{
@@ -106,7 +115,7 @@ pub(super) fn append_css(out: &mut String, v: &StyleVars<'_>) {
 .nd-action-primary:active,
 .nd-pill-btn.active:active,
 .nd-pill-btn:checked:active {{
-  background-color: color-mix(in oklab, var(--nd-accent) 82%, black);
+  background-color: {control_pressed};
   color: var(--nd-on-accent);
   {press_scale}
 }}
@@ -160,7 +169,7 @@ menubutton.nd-cpu-menu > button:active {{
 }}
 
 menubutton.nd-cpu-menu.active > button {{
-  background-color: var(--nd-accent);
+  background-color: {control_fill};
   color: var(--nd-on-accent);
   border-color: var(--nd-accent);
   font-weight: 700;
@@ -189,5 +198,8 @@ menubutton.nd-cpu-menu.active > button {{
         ctrl_r = v.ctrl_r,
         pill_r = v.pill_r,
         motion = v.motion,
+        control_fill = v.control_fill,
+        control_hover = v.control_hover,
+        control_pressed = v.control_pressed,
     );
 }

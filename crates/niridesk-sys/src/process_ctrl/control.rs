@@ -3,7 +3,8 @@
 //! Elevated priority changes cross one audited pkexec boundary and re-check ownership
 //! inside the installed helper. Never pass a stale numeric PID directly to renice.
 
-use std::{fs, os::unix::fs::MetadataExt, path::Path, time::Duration};
+use crate::polkit::trusted_executable;
+use std::{path::Path, time::Duration};
 
 use niridesk_process::{AUTH_TIMEOUT_MS, PriorityRequest, ProcessTarget, TargetError, UserSignal};
 use thiserror::Error;
@@ -53,23 +54,6 @@ fn validate_request(pid: i32, nice: i32) -> Result<(), SystemOpsError> {
         return Err(TargetError::Invalid.into());
     }
     Ok(())
-}
-
-// Never run a user-built checkout or PATH-resolved executable as root. Requiring
-// unwritable ancestors prevents a symlink or parent swap by the requesting user.
-// No setuid, setgid or writable helper is needed. pkexec supplies the privilege.
-fn trusted_mode(uid: u32, mode: u32, file: bool) -> bool {
-    uid == 0 && mode & 0o022 == 0 && (!file || (mode & 0o6000 == 0 && mode & 0o111 != 0))
-}
-
-fn trusted_executable(path: &Path) -> bool {
-    path.is_absolute()
-        && path.ancestors().enumerate().all(|(i, component)| {
-            fs::symlink_metadata(component).is_ok_and(|m| {
-                (if i == 0 { m.is_file() } else { m.is_dir() })
-                    && trusted_mode(m.uid(), m.mode(), i == 0)
-            })
-        })
 }
 
 pub(crate) fn helper_path() -> Result<&'static str, PriorityError> {
@@ -145,18 +129,6 @@ pub fn suspend_or_resume_process(pid: i32, suspend: bool) -> Result<(), SystemOp
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn requires_system_owned_non_writable_executable_and_ancestors() {
-        assert!(trusted_mode(0, 0o755, true));
-        assert!(trusted_mode(0, 0o755, false));
-        for mode in [0o666, 0o644, 0o775, 0o757, 0o4755, 0o2755] {
-            assert!(!trusted_mode(0, mode, true));
-        }
-        assert!(!trusted_mode(1000, 0o755, true));
-        assert!(!trusted_mode(0, 0o777, false));
-        assert!(!trusted_executable(Path::new("niridesk-scheduler")));
-    }
 
     #[test]
     fn errors_distinguish_cancel_failure_protection_and_expiry() {

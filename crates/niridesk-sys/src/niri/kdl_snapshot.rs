@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::models::{ConfigSnapshotMeta, DisplayOutputConfig};
 use super::{NiriError, default_niri_config_path, is_bidi_or_format_char};
 use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
-use crate::system_ops::{TempStageDir, create_unique_stage_dir};
+use crate::system_ops::create_unique_stage_dir;
 
 /// Escape a value for safe placement inside a double-quoted KDL literal `"..."`.
 /// Escapes `\`, `"`, `\n`, `\r`, `\t`, and strips all ASCII/Unicode control characters plus
@@ -124,14 +124,34 @@ fn copy_kdl_tree_nosymlink(src_root: &Path, dst_root: &Path) -> std::io::Result<
 /// Validate a proposed replacement or removal in a disposable tree without
 /// publishing it. Callers can keep a directory lock and recheck the target
 /// after validation and before the atomic rename.
-pub(super) async fn validate_kdl_change(
+pub(crate) async fn validate_kdl_change(
     root: PathBuf,
     target_for_stage: PathBuf,
     content: Option<&str>,
 ) -> Result<(), NiriError> {
+    validate_staged_change(root, target_for_stage, content, false).await
+}
+
+/// Catalog entries are complete top-level KDL documents. A customized
+/// config.kdl may omit the selected fragment entirely, so validating only
+/// the include tree could silently accept a malformed dormant fragment.
+pub(crate) async fn validate_kdl_document(
+    root: PathBuf,
+    target: PathBuf,
+    content: Option<&str>,
+) -> Result<(), NiriError> {
+    validate_staged_change(root, target, content, true).await
+}
+
+async fn validate_staged_change(
+    root: PathBuf,
+    target_for_stage: PathBuf,
+    content: Option<&str>,
+    whole_document: bool,
+) -> Result<(), NiriError> {
     let content_bytes = content.map(|s| s.as_bytes().to_vec());
-    let (stage_guard, check_target) =
-        tokio::task::spawn_blocking(move || -> Result<(TempStageDir, PathBuf), NiriError> {
+    let (stage_guard, check_target, fragment) =
+        tokio::task::spawn_blocking(move || -> Result<_, NiriError> {
             let stage = create_unique_stage_dir("niridesk-niri-kdl-stage")?;
             let staged_root_dir = stage.0.clone();
 
@@ -181,11 +201,14 @@ pub(super) async fn validate_kdl_change(
                     Err(err) => return Err(err.into()),
                 }
             }
-            Ok((stage, check_target))
+            Ok((stage, check_target, staged_target))
         })
         .await
         .map_err(|e| NiriError::Io(std::io::Error::other(e.to_string())))??;
 
+    if whole_document && content.is_some() && fragment != check_target {
+        validate_niri_config(&fragment).await?;
+    }
     let validation_res = validate_niri_config(&check_target).await;
     drop(stage_guard);
     validation_res

@@ -1,0 +1,177 @@
+//! Commit one reviewed file under /etc. All path components are fixed by the
+//! registry and walked relative to trusted descriptors. The rollback authority
+//! lives under /var/lib/niridesk-config, never under the caller's HOME.
+//! No requests change live kernel state, restart services or reload swap.
+
+use std::ffi::OsStr;
+use std::io::{self, ErrorKind};
+use std::path::Path;
+
+use niridesk_config::{
+    SystemTarget,
+    history::History,
+    kernel_modules::{self, ModulePolicy},
+    proof::{self, Operation, Request},
+};
+use niridesk_fs::transaction::{Directory, Snapshot};
+
+fn invalid() -> io::Error {
+    ErrorKind::InvalidData.into()
+}
+fn changed() -> io::Error {
+    ErrorKind::AlreadyExists.into()
+}
+
+/// The only production construction path. In particular, no env variables
+/// or command-line switches may select an alternate root or fake /proc.
+pub(super) fn execute(req: &Request, actor: u32, body: Option<String>) -> io::Result<String> {
+    let root = Directory::open(Path::new("/"), 0)?;
+    let etc = root.child(OsStr::new("etc"), false, false)?;
+    let state = root
+        .child(OsStr::new("var"), false, false)?
+        .child(OsStr::new("lib"), false, false)?
+        .child(OsStr::new("niridesk-config"), true, true)?;
+    Install {
+        etc,
+        state,
+        modules: &|| {
+            niridesk_fs::read_string_bounded_strict(
+                Path::new("/proc/modules"),
+                kernel_modules::MAX_PROC_MODULES_BYTES,
+                true,
+            )
+        },
+    }
+    .submit(req, actor, body)
+}
+
+pub(super) struct Install<'a> {
+    pub etc: Directory,
+    pub state: Directory,
+    pub modules: &'a dyn Fn() -> io::Result<String>,
+}
+
+fn text(image: Option<&Snapshot>) -> io::Result<Option<&str>> {
+    image
+        .map(|file| {
+            // Only public, root-readable data files belong in this protocol.
+            // Never broaden another file's permissions or change group ownership.
+            if file.stamp.mode != 0o644 || file.stamp.gid != rustix::process::getegid().as_raw() {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            std::str::from_utf8(&file.data).map_err(|_| invalid())
+        })
+        .transpose()
+}
+
+fn leaf(target: SystemTarget) -> io::Result<&'static OsStr> {
+    Path::new(target.path()).file_name().ok_or_else(invalid)
+}
+
+impl Install<'_> {
+    fn parent(&self, target: SystemTarget, create: bool) -> io::Result<Directory> {
+        let mut dir = None;
+        let path = Path::new(target.path())
+            .strip_prefix("/etc")
+            .map_err(|_| invalid())?;
+        for part in path.parent().ok_or_else(invalid)?.iter() {
+            dir = Some(
+                dir.as_ref()
+                    .unwrap_or(&self.etc)
+                    .child(part, create, false)?,
+            );
+        }
+        match dir {
+            Some(dir) => Ok(dir),
+            None => self.etc.reopen(),
+        }
+    }
+
+    pub(super) fn current(&self, target: SystemTarget) -> io::Result<Option<Snapshot>> {
+        match self.parent(target, false) {
+            Ok(dir) => dir.read(leaf(target)?, target.limit()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn module_guard(
+        &self,
+        target: SystemTarget,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) -> io::Result<()> {
+        let (policy, other) = match target {
+            SystemTarget::ModulesLoad => (ModulePolicy::Load, SystemTarget::Blacklist),
+            SystemTarget::Blacklist => (ModulePolicy::Blacklist, SystemTarget::ModulesLoad),
+            _ => return Ok(()),
+        };
+        if policy
+            .additions(old, new)
+            .map_err(|_| invalid())?
+            .is_empty()
+        {
+            return Ok(());
+        }
+        let peer = self.current(other)?;
+        kernel_modules::validate_peer(policy, old, new, text(peer.as_ref())?)
+            .map_err(|_| invalid())?;
+        if policy == ModulePolicy::Blacklist {
+            let live = (self.modules)()?;
+            kernel_modules::validate_live(old, new, Some(&live)).map_err(|_| invalid())?;
+        }
+        Ok(())
+    }
+
+    pub fn submit(&self, req: &Request, actor: u32, body: Option<String>) -> io::Result<String> {
+        let target = req.target;
+        let scope = target.id();
+        let limit = target.limit();
+        let name = leaf(target)?;
+        self.etc.verify()?;
+        self.state.require_private()?;
+        // Only the two module policies share a lock. Without it two simultaneous
+        // additions could both observe an empty peer. No other domain waits.
+        let module_group = matches!(target, SystemTarget::Blacklist | SystemTarget::ModulesLoad)
+            .then(|| self.state.child(OsStr::new("kernel"), true, true))
+            .transpose()?;
+        let _pair = module_group.as_ref().map(Directory::lock).transpose()?;
+        let state = self.state.child(OsStr::new(scope), true, true)?;
+        let history = History::begin(&state, scope, actor, &req.base)?;
+
+        // Read after authorization, compare the exact original inode, mode,
+        // timestamps and bytes, then revalidate both sides independently.
+        let current = self.current(target)?;
+        if proof::version(scope, current.as_ref()) != req.base {
+            return Err(changed());
+        }
+        let original = text(current.as_ref())?;
+        let desired = match (req.operation, body.as_deref()) {
+            (Operation::Save, Some(proposed)) => Some(proposed),
+            (Operation::Undo, None) => history.undo(&req.nonce).map_err(|_| changed())?.original(),
+            _ => return Err(invalid()),
+        };
+        if original == desired || proof::content(scope, desired) != req.desired {
+            return Err(changed());
+        }
+        target.validate(original, desired).map_err(|_| invalid())?;
+        let desired = desired.map(str::to_owned);
+        let journal = history.prepare(req.operation, &req.nonce, original)?;
+        let parent = self.parent(target, desired.is_some())?;
+        let guard = parent.lock()?;
+        self.module_guard(target, original, desired.as_deref())?;
+        let after = guard.replace(
+            name,
+            limit,
+            current.as_ref(),
+            desired.as_ref().map(|s| (s.as_bytes(), 0o644)),
+            |value| {
+                if text(value)? != desired.as_deref() {
+                    return Err(changed());
+                }
+                journal.complete(&proof::version(scope, value))
+            },
+        )?;
+        Ok(proof::version(scope, after.as_ref()))
+    }
+}

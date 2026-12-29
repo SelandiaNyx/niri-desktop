@@ -22,20 +22,24 @@ type ConfirmPathSpec = (&'static str, ConfirmBodyFn, &'static str);
 type SanitizeCase = (&'static str, usize, &'static str);
 
 const ALL_17_BIDI: [char; 17] = [
-    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
-    '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
-    '\u{2068}', '\u{2069}', '\u{FEFF}',
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
 ];
 
 /// All 18 non-ASCII, non-control Unicode whitespace characters (`char::is_whitespace`).
 const ALL_18_NON_CONTROL_UNICODE_WS: [char; 18] = [
-    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
-    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
-    '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
 ];
 
 const CONFIRM_SPECS: [ConfirmPathSpec; 2] = [
-    ("autoload", format_autoload_confirm_body, MODULES_LOAD_STUDIO_PATH),
+    (
+        "autoload",
+        format_autoload_confirm_body,
+        MODULES_LOAD_STUDIO_PATH,
+    ),
     (
         "blacklist",
         format_blacklist_confirm_body,
@@ -67,12 +71,18 @@ fn all_65_c0_c1_controls() -> Vec<char> {
 }
 
 fn assert_clean_single_line(text: &str) {
-    assert!(!text.chars().any(char::is_control), "control char in {text:?}");
+    assert!(
+        !text.chars().any(char::is_control),
+        "control char in {text:?}"
+    );
     for ch in ALL_17_BIDI {
         assert!(!text.contains(ch), "bidi char {ch:?} in {text:?}");
     }
     for ws in ALL_18_NON_CONTROL_UNICODE_WS {
-        assert!(!text.contains(ws), "non-ASCII whitespace {ws:?} in {text:?}");
+        assert!(
+            !text.contains(ws),
+            "non-ASCII whitespace {ws:?} in {text:?}"
+        );
     }
 }
 
@@ -123,7 +133,12 @@ fn sanitize_display_text_strips_all_17_bidi_c0_c1_and_unicode_whitespace() {
     }
 
     // Empty, whitespace-only, and invisible-only inputs collapse cleanly to empty string.
-    for blank in ["", "   \t\r\n", "\x00\x07\x1b\x7f", "\u{0085}\u{00A0}\u{3000}"] {
+    for blank in [
+        "",
+        "   \t\r\n",
+        "\x00\x07\x1b\x7f",
+        "\u{0085}\u{00A0}\u{3000}",
+    ] {
         assert_eq!(sanitize_display_text(blank, 32), "");
     }
 }
@@ -156,7 +171,10 @@ fn sanitize_display_text_exhausts_all_65_c0_c1_controls() {
     }
 
     assert_eq!(ws_count, 6, "expected 6 whitespace C0/C1 controls");
-    assert_eq!(non_ws_count, 59, "expected 59 non-whitespace C0/C1 controls");
+    assert_eq!(
+        non_ws_count, 59,
+        "expected 59 non-whitespace C0/C1 controls"
+    );
 }
 
 #[test]
@@ -215,7 +233,10 @@ fn sanitize_display_text_handles_multibyte_scalars_huge_caps_and_idempotence() {
     assert_eq!(sanitize_display_text("alpha \x07", 5), "alpha");
 
     // `usize::MAX` cap must not overflow, panic, or truncate short text.
-    assert_eq!(sanitize_display_text("ntsync\u{202E} ok", usize::MAX), "ntsync ok");
+    assert_eq!(
+        sanitize_display_text("ntsync\u{202E} ok", usize::MAX),
+        "ntsync ok"
+    );
     assert_eq!(sanitize_display_text("", usize::MAX), "");
 
     // Idempotence: running sanitize twice with the same cap yields the exact same output.
@@ -292,11 +313,16 @@ fn probe_error_msg_handles_empty_exact_cap_trailing_space_and_all_hostile_chars(
         assert!(!over_payload.contains('Z'));
 
         let exact_cjk_msg = format_probe_error_msg(&exact_cjk, loc);
-        assert_eq!(exact_cjk_msg.strip_prefix(&prefix), Some(exact_cjk.as_str()));
+        assert_eq!(
+            exact_cjk_msg.strip_prefix(&prefix),
+            Some(exact_cjk.as_str())
+        );
         assert!(!exact_cjk_msg.ends_with('…'));
 
         let over_cjk_msg = format_probe_error_msg(&over_cjk, loc);
-        let over_cjk_payload = over_cjk_msg.strip_prefix(&prefix).expect("prefix preserved");
+        let over_cjk_payload = over_cjk_msg
+            .strip_prefix(&prefix)
+            .expect("prefix preserved");
         assert!(over_cjk_payload.ends_with('…'));
         assert_eq!(over_cjk_payload.chars().count(), MODULE_ERROR_MAX_CHARS);
 
@@ -323,7 +349,10 @@ fn confirm_bodies_include_sanitized_module_name_and_target_paths() {
         } else {
             let al_lower = al.to_ascii_lowercase();
             assert!(al_lower.contains("back up"), "missing back up: {al}");
-            assert!(al_lower.contains("existing file"), "missing existing file: {al}");
+            assert!(
+                al_lower.contains("existing file"),
+                "missing existing file: {al}"
+            );
             assert!(al_lower.contains("polkit"), "missing polkit: {al}");
         }
 
@@ -332,7 +361,7 @@ fn confirm_bodies_include_sanitized_module_name_and_target_paths() {
         assert!(!bl.contains('\u{2066}'));
         assert!(bl.contains(MODPROBE_BLACKLIST_STUDIO_PATH));
         if loc.is_zh() {
-            assert!(bl.contains("禁止开机加载"));
+            assert!(bl.contains("限制开机自动加载"));
             assert!(bl.contains("备份"));
         } else {
             let bl_lower = bl.to_ascii_lowercase();
@@ -378,11 +407,17 @@ fn confirm_bodies_enforce_64_char_cap_strip_hostile_input_and_use_distinct_paths
             // Hostile mixed payload is collapsed and stripped of all Bidi/control chars.
             let clean_body = fmt_fn(hostile, loc);
             assert_clean_single_line(&clean_body);
-            assert!(clean_body.contains("ntsync [31m ok"), "{label}: {clean_body}");
+            assert!(
+                clean_body.contains("ntsync [31m ok"),
+                "{label}: {clean_body}"
+            );
 
             // Exact 64-char name fits untruncated; 65+ chars truncate with trailing ellipsis.
             let exact_body = fmt_fn(&exact_name, loc);
-            assert!(exact_body.contains(&exact_name), "{label} exact name missing");
+            assert!(
+                exact_body.contains(&exact_name),
+                "{label} exact name missing"
+            );
             assert!(!exact_body.contains(&truncated_exact));
 
             let over_body = fmt_fn(&over_name, loc);
@@ -395,7 +430,10 @@ fn confirm_bodies_enforce_64_char_cap_strip_hostile_input_and_use_distinct_paths
 
             // Trailing space before ellipsis is trimmed inside confirmation copy too.
             let spaced_body = fmt_fn(&spaced_edge, loc);
-            assert!(spaced_body.contains(&truncated_spaced), "{label}: {spaced_body}");
+            assert!(
+                spaced_body.contains(&truncated_spaced),
+                "{label}: {spaced_body}"
+            );
             assert!(!spaced_body.contains(" …"), "{label}: {spaced_body}");
         }
     }
@@ -432,7 +470,7 @@ fn static_copy_helpers_are_clean_non_empty_and_distinct_per_locale() {
     for loc in UiLocale::ALL {
         assert!(initial_count_badge(loc).starts_with('0'));
         assert!(initial_visible_badge(loc).starts_with('0'));
-        assert!(invalid_module_name_msg(loc).contains("64"));
+        assert!(invalid_module_name_msg(loc).contains("55"));
         assert_ne!(
             protected_module_hint_msg(loc),
             protected_module_blocked_msg(loc)

@@ -42,12 +42,13 @@
 
 ---
 
-## 2. 17-Crate 原生工作区拓扑
+## 2. 18-Crate 原生工作区拓扑
 
 | 类别 | Crate | 职责 |
 | :--- | :--- | :--- |
 | 核心库 | `niridesk-fs` | 用户身份、可信路径、有限读取、私有原子写入和 Unix 套接字发布。依赖 libc 和 rustix，供工具与桌面进程共用 |
 | 核心库与系统助手 | `niridesk-process` | 统一验证 Linux 进程身份。构建 `niridesk-scheduler`，仅在需要管理员权限时由 Polkit 启动 |
+| 核心库与系统助手 | `niridesk-config` | 配置范围、校验、版本和撤销。`niridesk-admin` 仅接收固定目标与受限管道输入 |
 | 核心库 | `niridesk-protocol` | Shell、Stage 与壁纸消息，依赖 Serde。无文件访问、传输、GTK 或异步运行时 |
 | 核心库 | `niridesk-ipc` | Shell 双编码帧、Tokio 客户端与服务器、壁纸服务 NDJSON 传输。保持协议类型重导出 |
 | 核心库 | `niridesk-backdrop` | 零 GTK 共享 Cairo / Pango / GdkPixbuf 磨砂背景、3-pass 模糊、三角抖动、光晕与电池徽章渲染库（供 `niridesk-lock` / `niridesk-greeter` 复用，防止工作区 feature 统一污染 `niridesk-stage`） |
@@ -200,3 +201,21 @@ Stage 直接使用协议与文件库。Wayland 的剪贴板和空闲工作线程
 - 页面默认只查询总线登记信息与本地公开状态。确认后才允许启动固件或指纹服务。请求绑定到已验证身份的唯一总线名，完成后再核对所有者。服务重启、超时、截断或部分设备不可读时不推断总数。
 - [fwupd](https://github.com/fwupd/fwupd/blob/main/src/org.freedesktop.fwupd.xml) 按完整设备标识查询本地升级。联网刷新元数据单独鉴权，完成后只读回仍在运行的服务。刷新不安装固件。
 - [指纹设备接口](https://fprint.freedesktop.org/fprintd-dev/Device.html) 使用调用者身份获取登记摘要。两个入口共用同一后端。检查[密钥环](https://specifications.freedesktop.org/secret-service/latest/org.freedesktop.Secret.Collection.html)只读取已运行服务的默认集合锁状态。此路径不会打开传输会话、读取凭据或解锁。硬件可见性不代表目前保存密钥的方式。
+
+## 16. 配置编辑和撤销
+
+- 文件编辑器和设置卡持有不可变的 `ConfigDocument`。显示差异后，保存和撤销都要核对目标、目录、文件身份、时间、权限和原始内容。重新加载前不会用磁盘的新值替换审阅时的基线。首次创建的文件与空文件分别记录。代理和会话变量沿用各自的专用记录。
+- `niridesk-admin` 只接受下表中的标识。普通用户进程在授权前验证两个版本，授权后助手从根目录逐级打开固定路径并重复验证。用户传入的路径和备份均不能决定系统写入内容。其他可读系统文件仅供预览。缺少安全的语法检查器会阻止对应文件的写入。
+- [Polkit](https://polkit.pages.freedesktop.org/polkit/pkexec.1.html) 提供调用人身份。请求参数固定动作、目标、原版本、新内容摘要及随机编号。助手就绪后才经管道接收正文。撤销只提交请求，不提交旧正文。只有助手的独立记录、调用人和当前文件都匹配，才允许恢复。摘要用于识别变更，授权由 Polkit 完成。
+- 每次发布前同步原文到私有日志。临时文件在同目录独占创建，使用 [Linux 原子交换或无覆盖重命名](https://man7.org/linux/man-pages/man2/rename.2.html)，回读通过才确认可撤销版本。打开的目录会被再次核对。并发变更、符号链接、额外硬链接及不能安全保留的扩展属性会阻止操作。每个目标只保留最近一次有效撤销，普通 `.bak` 归档仅供查看。授权完成后通信中断时应先读回当前文件，不能自动重试。
+
+| 标识 | 固定文件 | 允许的内容 |
+| --- | --- | --- |
+| `etc.hosts` | `/etc/hosts` | 只改受管区块，保留其他行、别名和注释 |
+| `etc.zram_niridesk` | `/etc/systemd/zram-generator.conf.d/50-niridesk.conf` | [压缩内存片段](https://github.com/systemd/zram-generator/blob/v1.2.1/man/zram-generator.conf.md)的受限语法。主文件和旧 `etc.zram` 记录均不能写回 |
+| `etc.modules_load_niridesk` | `/etc/modules-load.d/99-niridesk-studio.conf` | 每行一个开机加载模块 |
+| `etc.modprobe_blacklist_niridesk` | `/etc/modprobe.d/99-niridesk-blacklist.conf` | 仅允许 [blacklist](https://github.com/kmod-project/kmod/blob/master/man/modprobe.d.5.scd)。与加载策略共用互斥检查，新增项核对保护名单和 [内核运行信息](https://github.com/torvalds/linux/blob/master/kernel/module/procfs.c) |
+| `etc.sysctl_studio` | `/etc/sysctl.d/99-niridesk-studio.conf` | 限定 `vm.swappiness`、`vm.max_map_count`、`vm.vfs_cache_pressure` 的数字范围 |
+| `etc.thp_madvise` | `/etc/tmpfiles.d/99-niridesk-thp-madvise.conf` | 限定透明大页的 `enabled` 和 `defrag` 两个节点及合法模式 |
+
+助手只写文件，不执行脚本、重启交换空间、重载内核模块或触发全局参数刷新。其他独立工具的适用范围按[模块地图](FILE_MAP.md)分别说明。

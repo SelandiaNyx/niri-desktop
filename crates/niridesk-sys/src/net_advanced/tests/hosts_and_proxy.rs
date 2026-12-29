@@ -2,8 +2,6 @@
 
 use std::fs;
 
-use crate::system_ops::write_staged_polkit_file;
-
 use super::super::*;
 use super::unique_tmp_dir;
 
@@ -103,7 +101,7 @@ fn validates_writes_reads_and_isolates_proxy_environment_d_dropin() {
 }
 
 #[test]
-fn lossless_hosts_marker_patch_and_polkit_args_work_cleanly() {
+fn lossless_hosts_marker_patch_and_read_only_probes() {
     assert_eq!(validate_hosts_ip("127.0.0.1").unwrap(), "127.0.0.1");
     assert_eq!(validate_hosts_ip("2001:db8:0:0::1").unwrap(), "2001:db8::1");
     assert!(validate_hosts_ip("999.0.0.1").is_err());
@@ -173,7 +171,7 @@ fn lossless_hosts_marker_patch_and_polkit_args_work_cleanly() {
     let broken = format!("{base_hosts}\n{HOSTS_BEGIN_MARKER}\n127.0.0.1 broken.local\n");
     assert!(patch_etc_hosts_block(&broken, &entries).is_err());
 
-    // Probe file in temp dir + Polkit arg check
+    // Probe the isolated fixture and reject a symlink to it
     let tmp = unique_tmp_dir("hosts");
     let hosts_tmp = tmp.join("hosts");
     fs::write(&hosts_tmp, &patched).unwrap();
@@ -186,11 +184,12 @@ fn lossless_hosts_marker_patch_and_polkit_args_work_cleanly() {
     assert!(!missing_snap.hosts_file_exists);
     assert!(missing_snap.custom_entries.is_empty());
 
-    let staged = write_staged_polkit_file(patched.as_bytes()).unwrap();
-    let polkit_args = build_hosts_polkit_args(&staged.file_path).unwrap();
-    assert_eq!(polkit_args[0], "install");
-    assert_eq!(polkit_args[1], "-Dm0644");
-    assert_eq!(polkit_args[3], ETC_HOSTS_PATH);
+    let link=tmp.join("hosts-link");
+    std::os::unix::fs::symlink(&hosts_tmp,&link).unwrap();
+    assert!(probe_etc_hosts_entries_at(&link).is_err());
+    assert!(niridesk_config::hosts::validate_change(Some(base_hosts),Some(&patched)).is_ok());
+    assert!(niridesk_config::hosts::validate_change(Some(&patched),Some(base_hosts)).is_ok());
+    assert!(niridesk_config::hosts::validate_change(Some(&patched),None).is_err());
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -319,11 +318,12 @@ fn hosts_validation_crlf_marker_errors_and_malformed_lines() {
 
     let lbl63 = "a".repeat(63);
     assert_eq!(validate_hosts_hostname("localhost").unwrap(), "localhost");
+    assert_eq!(validate_hosts_hostname("a.local.").unwrap(), "a.local.");
     assert!(validate_hosts_hostname(&lbl63).is_ok());
     assert!(validate_hosts_hostname(&"a".repeat(64)).is_err());
     assert!(validate_hosts_hostname(&format!("{lbl63}.{lbl63}.{lbl63}.{}", "b".repeat(61))).is_ok());
     assert!(validate_hosts_hostname(&format!("{lbl63}.{lbl63}.{lbl63}.{}", "b".repeat(62))).is_err());
-    for bad in [".a.local", "a.local.", "a-.local", "api_dev.local", "本地.test"] {
+    for bad in [".a.local", "a.local..", "a-.local", "api_dev.local", "本地.test"] {
         assert!(validate_hosts_hostname(bad).is_err(), "expected err for {bad:?}");
     }
 
@@ -344,7 +344,7 @@ fn hosts_validation_crlf_marker_errors_and_malformed_lines() {
     let sample = CustomHostEntry { ip: "10.0.0.5".into(), hostnames: vec!["dev.local".into()], comment: None };
     assert!(patch_etc_hosts_block("", &[]).unwrap().is_empty());
     assert!(patch_etc_hosts_block("", std::slice::from_ref(&sample)).unwrap().starts_with(HOSTS_BEGIN_MARKER));
-    assert!(patch_etc_hosts_block("127.0.0.1 localhost", std::slice::from_ref(&sample)).unwrap().contains("localhost\n\n# BEGIN NIRIDESK HOSTS\n"));
+    assert!(patch_etc_hosts_block("127.0.0.1 localhost", std::slice::from_ref(&sample)).unwrap().ends_with("# END NIRIDESK HOSTS\n127.0.0.1 localhost"));
     assert!(!patch_etc_hosts_block("127.0.0.1 localhost\n\n", std::slice::from_ref(&sample)).unwrap().contains("\n\n\n"));
 
     let crlf_base = "127.0.0.1\tlocalhost\r\n::1\tlocalhost\r\n";
@@ -371,6 +371,6 @@ fn hosts_validation_crlf_marker_errors_and_malformed_lines() {
     assert_eq!(count_external_hosts_entries(&unclosed), 2);
 
     let messy = format!("{HOSTS_BEGIN_MARKER}\n\n# comment\nnot-an-ip a.local\n127.0.0.1\n127.0.0.1 bad_host good.local #\n{HOSTS_END_MARKER}\n");
-    assert_eq!(parse_niridesk_hosts_block(&messy).unwrap(), vec![mk(vec!["good.local".into()], None)]);
-    assert!(build_hosts_polkit_args(std::path::Path::new(ETC_HOSTS_PATH)).is_err());
+    assert!(parse_niridesk_hosts_block(&messy).is_err());
+    assert!(patch_etc_hosts_block(&messy,&[]).is_err());
 }

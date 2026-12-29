@@ -17,6 +17,7 @@ mod io;
 mod magic;
 mod private_dirs;
 pub mod sockets;
+pub mod transaction;
 
 pub use identity::{
     TrustedPasswdInfo, current_username_trusted, effective_uid, lookup_effective_user_passwd,

@@ -76,6 +76,7 @@ fn session_critical(exe: &Path) -> bool {
             | "niridesk-stage"
             | "niridesk-wallpaperd"
             | "niridesk-scheduler"
+            | "niridesk-admin"
     )
 }
 

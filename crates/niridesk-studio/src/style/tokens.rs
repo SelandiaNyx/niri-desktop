@@ -6,7 +6,7 @@
 //!   `domain_widgets`) or OKLab flattening (`niridesk-design`).
 //! - **Fault-isolation & safety boundaries**: Pure computation with zero I/O or GTK calls.
 
-use niridesk_design::{CornerProfile, ResolvedTheme};
+use niridesk_design::{CornerProfile, ResolvedTheme, Rgb, contrast::WCAG_AAA_NORMAL};
 
 /// Precomputed formatting variables shared across all Studio stylesheet sections.
 pub(super) struct StyleVars<'a> {
@@ -58,6 +58,9 @@ pub(super) struct StyleVars<'a> {
     pub sunken: &'a niridesk_design::Rgb,
     pub ink: &'a niridesk_design::Rgb,
     pub accent: &'a niridesk_design::Rgb,
+    pub control_fill: Rgb,
+    pub control_hover: Rgb,
+    pub control_pressed: Rgb,
 }
 
 impl<'a> StyleVars<'a> {
@@ -210,7 +213,23 @@ impl<'a> StyleVars<'a> {
         let metric_sm_px = ((theme.base_size_px * 0.88).max(11.0) * 10.0).round() / 10.0;
         let code_px = ((theme.base_size_px * 0.88).max(11.0) * 10.0).round() / 10.0;
 
+        // An accent suitable for borders can fall between the brightest
+        // and darkest fills that allow 7:1 text (even pure white on #ad1457
+        // is only 6.97:1). Correct only the filled controls, leaving the
+        // user's wallpaper, icons and accent elsewhere untouched.
+        let pole = if r.on_accent.relative_luminance() > r.accent.relative_luminance() {
+            Rgb::BLACK
+        } else {
+            Rgb::WHITE
+        };
+        let fill = |color: Rgb| color.enforce_contrast(pole, r.on_accent, WCAG_AAA_NORMAL);
+        let control_fill = fill(r.accent);
         Self {
+            control_fill,
+            control_hover: fill(r.accent_hover),
+            // Pushing a dark-label fill toward black on press used to erase
+            // its contrast. Keep the feedback on the same side of the ink.
+            control_pressed: fill(control_fill.mix(pole, 0.18)),
             nav_badge_r,
             nav_sky_bg,
             nav_sky_fg,

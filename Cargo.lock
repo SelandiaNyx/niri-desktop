@@ -1217,6 +1217,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "niridesk-config"
+version = "0.2.0"
+dependencies = [
+ "niridesk-fs",
+ "ring",
+ "rustix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "niridesk-ctl"
 version = "0.2.0"
 dependencies = [
@@ -1422,6 +1433,7 @@ dependencies = [
  "futures-util",
  "kdl",
  "libc",
+ "niridesk-config",
  "niridesk-fs",
  "niridesk-ipc",
  "niridesk-process",
@@ -1436,6 +1448,7 @@ dependencies = [
  "tar",
  "thiserror 2.0.21",
  "tokio",
+ "toml 0.8.23",
  "tracing",
  "zbus",
  "zeroize",

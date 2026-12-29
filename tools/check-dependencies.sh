@@ -25,11 +25,21 @@ audit_dependency_tree() {
             continue
         fi
         if [[ "$crate" == "niridesk-$component" ]]; then seen=1; fi
+        # The one-shot executables are built from process and config. Either
+        # may share the filesystem primitives, but must remain independent of
+        # Studio, the main backend, message buses and event loops.
+        if [[ "$component" == config || "$component" == process ]]; then
+            case "$crate" in
+                "niridesk-$component"|niridesk-fs) ;;
+                niridesk-*|tokio|wayland-*|zbus*|dbus*|libdbus*|gio|gio-*|gtk*|gdk*|cairo*|pango*|reqwest)
+                    printf 'Forbidden Rust dependency from niridesk-%s to %s\n' "$component" "$crate" >&2
+                    return 1 ;;
+            esac
+        fi
         case "$component:$crate" in
             stage:tokio|stage:tiny-skia|stage:cairo|stage:cairo-*|stage:pango*|stage:gdk-pixbuf*|stage:libmpv*|stage:glycin*|stage:libglycin*|\
             stage:niridesk-ipc|stage:niridesk-sys|stage:niridesk-backdrop|\
             fs:tokio|fs:niridesk-*|fs:wayland-*|protocol:tokio|protocol:niridesk-*|protocol:wayland-*|wayland:tokio|\
-            process:tokio|process:wayland-*|process:niridesk-sys|process:niridesk-ipc|process:niridesk-design|process:zbus|process:reqwest|\
             sys:niridesk-wallpaperd|sys:wayland-*|sys:niridesk-wayland|\
             ipc:niridesk-wallpaperd|ipc:wayland-*|ipc:niridesk-wayland|\
             *:gtk4|*:gtk4-sys|*:gdk4|*:gdk4-sys|*:libadwaita|*:libadwaita-sys)
@@ -63,6 +73,8 @@ test_dependency_boundaries() {
     local fixture component dep tree
     local -a blocked=(
         workspace:bindgen workspace:cmake workspace:libddcutil-sys
+        config:tokio config:zbus config:dbus config:libdbus-sys config:gio config:gtk4 config:gdk4-sys
+        config:libadwaita config:niridesk-sys config:niridesk-ipc process:zbus process:dbus
         fs:niridesk-sys process:tokio process:niridesk-sys process:gtk4 protocol:tokio wayland:tokio ipc:wayland-client sys:niridesk-wallpaperd
         stage:tokio stage:niridesk-ipc stage:tiny-skia stage:gdk-pixbuf-sys stage:cairo-rs
         stage:pango-sys stage:libglycin-sys stage:libmpv2-sys
@@ -70,6 +82,7 @@ test_dependency_boundaries() {
     )
     audit_dependency_tree stage $'niridesk-stage v0.1.2 (/checkout/gtk4 & tokio v1)\nserde v1.2.3 (*)'
     audit_dependency_tree workspace $'niridesk-studio v0.1.2\nlibadwaita v0.7.1'
+    audit_dependency_tree config $'niridesk-config v0.1.2 (/checkout/zbus gtk4)\nniridesk-fs v0.1.2'
     for fixture in "${blocked[@]}"; do
         component="${fixture%%:*}"
         dep="${fixture#*:}"
@@ -85,11 +98,11 @@ test_dependency_boundaries() {
             return 1
         fi
     done
-    printf 'Rust dependency fixtures verified (2 clean, %d blocked, 3 malformed).\n' "${#blocked[@]}"
+    printf 'Rust dependency fixtures verified (3 clean, %d blocked, 3 malformed).\n' "${#blocked[@]}"
 }
 
 test_dependency_boundaries
-for name in workspace fs process protocol wayland ipc sys stage backdrop greeter lock; do
+for name in workspace fs process config protocol wayland ipc sys stage backdrop greeter lock; do
     check_dependency_tree "$name"
 done
 printf 'Rust runtime dependency boundaries verified.\n'

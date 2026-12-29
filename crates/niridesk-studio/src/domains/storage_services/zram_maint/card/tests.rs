@@ -96,7 +96,11 @@ fn sanitize_display_text_strips_all_17_bidi_and_all_65_controls() {
 #[test]
 fn sanitize_display_text_collapses_all_18_non_ascii_whitespace_and_handles_caps() {
     for ws in ALL_18_NON_ASCII_WHITESPACE {
-        assert!(ws.is_whitespace(), "expected whitespace for U+{:04X}", ws as u32);
+        assert!(
+            ws.is_whitespace(),
+            "expected whitespace for U+{:04X}",
+            ws as u32
+        );
         let input = format!("{ws}zstd{ws}{ws}lz4{ws}");
         assert_eq!(sanitize_display_text(&input, 64), "zstd lz4");
         assert_eq!(sanitize_display_text(&ws.to_string(), 64), "");
@@ -279,11 +283,17 @@ fn sanitize_display_text_handles_extreme_caps_and_trailing_space_before_ellipsis
     assert_eq!(sanitize_display_text("alpha beta", 6), "alpha…");
     assert_eq!(sanitize_display_text("a b", 2), "a…");
     assert_eq!(sanitize_display_text("ab c", 3), "ab…");
-    assert_eq!(sanitize_display_text("   spaced   out   ", 10), "spaced out");
+    assert_eq!(
+        sanitize_display_text("   spaced   out   ", 10),
+        "spaced out"
+    );
     assert_eq!(sanitize_display_text("   spaced   out   ", 9), "spaced o…");
     assert_eq!(sanitize_display_text("ok", usize::MAX - 1), "ok");
     assert_eq!(sanitize_display_text("ok", u16::MAX as usize), "ok");
-    assert_eq!(sanitize_display_text(" \t\r\n\u{000B}\u{000C}\u{0085} ", 1), "");
+    assert_eq!(
+        sanitize_display_text(" \t\r\n\u{000B}\u{000C}\u{0085} ", 1),
+        ""
+    );
 }
 
 #[test]
@@ -462,15 +472,19 @@ fn card_ui_copy_passes_single_language_audit() {
             tr(loc, "检测中…", "Probing..."),
             tr(loc, "刷新状态", "Refresh"),
             tr(loc, "当前 ZRAM 状态", "ZRAM Device Status"),
-            tr(loc, "当前容量规则", "Current Size Rule"),
-            tr(loc, "当前压缩算法", "Compression Algorithm"),
+            tr(loc, "ZRAM 0 当前容量", "zram0 capacity"),
+            tr(loc, "ZRAM 0 当前算法", "zram0 algorithm"),
             tr(loc, "未安装组件", "Not Installed"),
             tr(loc, "前往安装", "Find Package"),
             tr(loc, "ZRAM 容量上限预设", "ZRAM Capacity Preset"),
             tr(loc, "压缩算法选择", "Compression Algorithm"),
-            tr(loc, "应用 ZRAM 配置", "Apply ZRAM Config"),
+            tr(loc, "预览修改", "Review changes"),
             tr(loc, "只读预览模式", "Read-only preview"),
-            tr(loc, "系统后台维护与防卡死保护", "Background Maintenance Guards"),
+            tr(
+                loc,
+                "系统后台维护与防卡死保护",
+                "Background Maintenance Guards",
+            ),
             tr(loc, "内存溢出防卡死保护", "OOM Freeze Protection"),
             tr(loc, "固态硬盘每周自动 TRIM", "Weekly SSD TRIM"),
             tr(loc, "检测中", "Probing"),
@@ -482,8 +496,8 @@ fn card_ui_copy_passes_single_language_audit() {
             ),
             tr(
                 loc,
-                "通过 Polkit 将配置写入 /etc/systemd/zram-generator.conf 并尝试立即重载",
-                "Write /etc/systemd/zram-generator.conf via Polkit and reload systemd ZRAM setup",
+                "修改尚未保存。预览后可授权保存，当前交换区保持运行。",
+                "Review these edits before saving. Active swap stays in use.",
             ),
             tr(
                 loc,

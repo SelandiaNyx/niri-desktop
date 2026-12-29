@@ -15,7 +15,7 @@
 #
 # Managed Targets:
 #   - Optional `/etc/pacman.conf` (`[multilib]` enabled with timestamped backup on `full` profile)
-#   - `/usr/local/bin/niridesk-{greeter,scheduler}` (0755, no setuid or file capabilities)
+#   - `/usr/local/bin/niridesk-{greeter,scheduler,admin}` (0755, no setuid or file capabilities)
 #   - `/etc/greetd/config.toml` & `/etc/greetd/niri-greeter.kdl` (0644, only with `--enable-greeter`)
 #   - `/etc/udev/rules.d/65-niridesk-rgb.rules` (0644) + `udevadm` reload
 #   - `/etc/tmpfiles.d/99-niridesk-thp-madvise.conf` (0644) + `systemd-tmpfiles --create`

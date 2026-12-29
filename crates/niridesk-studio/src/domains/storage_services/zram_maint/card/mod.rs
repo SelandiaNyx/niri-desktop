@@ -9,6 +9,7 @@
 //!   (`super::helpers`). Captured callback widgets use `glib::WeakRef` to prevent cycles.
 
 mod controls;
+mod editor;
 mod format;
 mod readout;
 mod status;
@@ -18,20 +19,20 @@ mod tests;
 use std::cell::Cell;
 use std::rc::Rc;
 
+use super::helpers::RuntimeStatus;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::PowerHardwareStatus;
 
 use crate::domains::{DomainCoordinator, build_section_card, set_pointer};
 use crate::runtime::StudioRuntime;
 
-use super::zram_actions::{wire_apply_zram_button, wire_maintenance_switches};
-use self::controls::{build_configurator_pane, build_maintenance_section, wire_preset_pills};
+use self::controls::{build_configurator_pane, build_maintenance_section};
 use self::readout::{build_missing_banner, build_readout_grid};
 use self::status::{ZramCardWeakWidgets, make_apply_status, make_refresh_status};
+use super::zram_actions::wire_maintenance_switches;
 
-pub(super) type ZramStatusApplier = Rc<dyn Fn(&PowerHardwareStatus, bool, &[String])>;
+pub(super) type ZramStatusApplier = Rc<dyn Fn(&RuntimeStatus)>;
 
 /// Build the `"storage-zram-maint"` section card for ZRAM compression and maintenance guards.
 pub(in super::super) fn build_zram_maint_card(
@@ -81,8 +82,7 @@ pub(in super::super) fn build_zram_maint_card(
     status_lbl.set_wrap(true);
     body.append(&status_lbl);
 
-    wire_preset_pills(&cfg.size_buttons, &cfg.selected_size);
-    wire_preset_pills(&cfg.algo_buttons, &cfg.selected_algo);
+    let editor = editor::Editor::bind(&cfg, runtime, coord, loc);
 
     let updating_switches = Rc::new(Cell::new(false));
     let weak_widgets = ZramCardWeakWidgets::from_widgets(
@@ -91,8 +91,6 @@ pub(in super::super) fn build_zram_maint_card(
         &readout.expr_val_lbl,
         &readout.algo_val_lbl,
         &missing_banner,
-        &cfg.size_buttons,
-        &cfg.algo_buttons,
         &maint.oomd_badge,
         &maint.oomd_switch,
         &maint.fstrim_badge,
@@ -101,8 +99,6 @@ pub(in super::super) fn build_zram_maint_card(
 
     let apply_status = make_apply_status(
         weak_widgets,
-        Rc::clone(&cfg.selected_size),
-        Rc::clone(&cfg.selected_algo),
         Rc::clone(&updating_switches),
         runtime.read_only_mode,
         loc,
@@ -117,19 +113,12 @@ pub(in super::super) fn build_zram_maint_card(
         loc,
     );
     refresh_status();
-    let ref_fn = Rc::clone(&refresh_status);
-    refresh_btn.connect_clicked(move |_| ref_fn());
+    editor.refresh();
+    refresh_btn.connect_clicked(move |_| {
+        refresh_status();
+        editor.refresh();
+    });
 
-    wire_apply_zram_button(
-        &cfg.apply_zram_btn,
-        runtime,
-        coord,
-        &cfg.selected_size,
-        &cfg.selected_algo,
-        &status_lbl,
-        &apply_status,
-        loc,
-    );
     wire_maintenance_switches(
         maint.oomd_switch,
         maint.fstrim_switch,

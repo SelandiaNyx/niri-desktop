@@ -18,7 +18,10 @@ const FCITX_RELOAD_TIMEOUT: Duration = Duration::from_secs(3);
 const FCITX_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const SANITIZED_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-pub(in crate::domains::configs_audit) fn category_label(cat: ConfigCategory, loc: UiLocale) -> &'static str {
+pub(in crate::domains::configs_audit) fn category_label(
+    cat: ConfigCategory,
+    loc: UiLocale,
+) -> &'static str {
     match (cat, loc) {
         (ConfigCategory::NiriModules, UiLocale::ZhCn) => "Niri 模块配置",
         (ConfigCategory::DesktopApps, UiLocale::ZhCn) => "桌面应用配置",
@@ -87,9 +90,9 @@ pub(super) fn can_undo_editor_buffer(
     global_read_only: bool,
     load_failed: bool,
     mutation_busy: bool,
-    backup_count: usize,
+    undo_records: usize,
 ) -> bool {
-    !entry_read_only && !global_read_only && !load_failed && !mutation_busy && backup_count > 0
+    !entry_read_only && !global_read_only && !load_failed && !mutation_busy && undo_records > 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +104,7 @@ pub(super) enum UndoErrorKind {
 
 pub(super) fn classify_undo_error(err: &SystemOpsError) -> UndoErrorKind {
     match err {
-        SystemOpsError::PermissionDenied(_) => UndoErrorKind::CancelledOrDenied,
+        err if crate::domains::config_write_cancelled(err) => UndoErrorKind::CancelledOrDenied,
         SystemOpsError::Validation(msg) if msg.contains("no saved backup") => {
             UndoErrorKind::NoBackup
         }
@@ -140,8 +143,9 @@ fn find_command_in_path(bin: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    // Only inspect the fixed system search path passed to the child. A
+    // user-supplied project PATH must not select a different reload command.
+    for dir in std::env::split_paths(SANITIZED_PATH) {
         if !is_safe_abs_path(dir.as_os_str()) {
             continue;
         }
@@ -177,7 +181,9 @@ pub(super) async fn try_live_reload(
     }
 
     if is_fcitx {
-        let Some(bin) = find_command_in_path("fcitx5-remote") else {
+        let Ok(Some(bin)) =
+            tokio::task::spawn_blocking(|| find_command_in_path("fcitx5-remote")).await
+        else {
             return LiveReloadOutcome::MissingTool("fcitx5-remote");
         };
         let mut cmd = tokio::process::Command::new(bin);
@@ -273,7 +279,9 @@ pub(super) fn format_save_success_message(
                             format!("已通过管理员鉴权写入系统配置，但实时重载失败：{safe}")
                         }
                         UiLocale::EnUs => {
-                            format!("Committed system config via Polkit, but live reload failed: {safe}")
+                            format!(
+                                "Committed system config via Polkit, but live reload failed: {safe}"
+                            )
                         }
                     },
                 )
@@ -309,7 +317,9 @@ pub(super) fn format_save_success_message(
                         format!("已创建备份并保存配置；未检测到 {safe}，请手动重载或重启输入法。")
                     }
                     UiLocale::EnUs => {
-                        format!("Saved configuration with backup; {safe} not found, reload manually.")
+                        format!(
+                            "Saved configuration with backup; {safe} not found, reload manually."
+                        )
                     }
                 },
             )
@@ -338,7 +348,10 @@ pub(super) fn format_save_success_message(
     }
 }
 
-pub(super) fn format_undo_success_message(reload: &LiveReloadOutcome, loc: UiLocale) -> (bool, String) {
+pub(super) fn format_undo_success_message(
+    reload: &LiveReloadOutcome,
+    loc: UiLocale,
+) -> (bool, String) {
     match reload {
         LiveReloadOutcome::Succeeded => (
             false,
@@ -397,8 +410,8 @@ pub(super) fn confirm_discard_unsaved(
         .heading(tr(loc, "放弃未保存的修改？", "Discard Unsaved Changes?"))
         .body(tr(
             loc,
-            "当前配置文件有尚未保存的编辑内容，切换文件或分类将丢失这些修改。",
-            "The current configuration file has unsaved edits. Switching will discard your changes.",
+            "重新载入或切换文件后，未保存的内容将被替换。如果读取失败，会保留草稿。",
+            "Reloading or switching files replaces your unsaved edits. If the file cannot be opened, your draft will be kept.",
         ))
         .build();
     dialog.add_response("cancel", tr(loc, "取消", "Cancel"));
@@ -409,7 +422,9 @@ pub(super) fn confirm_discard_unsaved(
 
     let discard_cb = RefCell::new(Some(on_discard));
     let cancel_cb = RefCell::new(Some(on_cancel));
-    let parent = anchor.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
+    let parent = anchor
+        .root()
+        .and_then(|r| r.downcast::<gtk4::Window>().ok());
     dialog.choose(parent.as_ref(), gio::Cancellable::NONE, move |resp| {
         if resp == "discard" {
             if let Some(cb) = discard_cb.borrow_mut().take() {

@@ -77,7 +77,7 @@ struct Record {
     after: Option<Fingerprint>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Snapshot {
     kind: Kind,
     folder: PathBuf,
@@ -262,7 +262,7 @@ impl Snapshot {
             before.validate(LIMIT)?;
         }
         let prior = record.before.as_ref().map_or("", |i| i.text.as_str());
-        validate_edit(self.kind, self.text(), prior).map_err(|_| refused())?;
+        self.validate_proposed(Some(prior)).map_err(|_| refused())?;
         Ok(record)
     }
 
@@ -292,16 +292,24 @@ impl Snapshot {
         Ok(next)
     }
 
+    /// Pure preflight for the raw editor. Compare against the captured text,
+    /// not a later disk read. Save and undo recheck the revision under lock.
+    pub fn validate_proposed(&self, content: Option<&str>) -> Result<(), SystemOpsError> {
+        let raw = content.unwrap_or_default();
+        if raw.len() > LIMIT {
+            return Err(SystemOpsError::Validation(
+                "environment.d file too large".into(),
+            ));
+        }
+        validate_edit(self.kind, self.text(), raw)
+    }
+
     pub fn save(&self, content: Option<String>) -> Result<Self, SystemOpsError> {
+        self.validate_proposed(content.as_deref())?;
         let desired = content.map(|text| Image { text, mode: 0o600 });
         if let Some(image) = &desired {
             image.validate(LIMIT)?;
         }
-        validate_edit(
-            self.kind,
-            self.text(),
-            desired.as_ref().map_or("", |i| i.text.as_str()),
-        )?;
         if (!self.exists() && desired.is_none()) || desired == self.image {
             return self.refresh();
         }

@@ -1,215 +1,169 @@
-//! Path containment and Polkit `install` argv validation guards for `ConfigFilesManager`.
-//!
-//! - **Managed scope**: Validates catalog entry paths before reads/writes/diffing and constructs
-//!   strictly checked `pkexec install -Dm0644 <staged> <target>` argument vectors for `/etc`.
-//! - **Explicitly does NOT touch**: File contents, syntax validation (`validators/`), backup files
-//!   (`backups.rs`), or executing `pkexec` directly (`operations.rs`).
-//! - **Fault-isolation & safety boundaries**: Rejects `..` traversal, sensitive auth/key targets,
-//!   unapproved or read-only Polkit targets, dangling/escaping `/etc` symlinks, and symlinked
-//!   isolated user drop-ins (`app.niridesk_proxy`, `app.niridesk_user_env`,
-//!   `app.pipewire_echo_cancel`).
+//! Resolve catalog entries against their declared base. The installed
+//! Niri directory may be a user-owned checkout link. Resolve just that
+//! link and bind the document to its destination. Reject every other
+//! symlink, including descendants and leaves. No privileged path arguments.
 
+use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 use super::backups::{has_parent_dir_traversal, is_sensitive_etc_path};
-use super::validators::validate_staged_polkit_file;
-use super::{ConfigCatalogEntry, ConfigFilesManager, SystemOpsError};
+use super::{ConfigCatalogEntry, ConfigCategory, ConfigFilesManager, SystemOpsError};
+use crate::fs_safe::{
+    effective_uid,
+    transaction::{Directory, Snapshot},
+};
+use niridesk_config::SystemTarget;
 
-pub(super) fn is_isolated_user_dropin_spec(spec_id: &str) -> bool {
-    matches!(
-        spec_id,
-        "app.niridesk_proxy" | "app.niridesk_user_env" | "app.pipewire_echo_cancel"
-    )
+pub(super) fn denied() -> SystemOpsError {
+    SystemOpsError::PermissionDenied("untrusted configuration path or permissions".into())
+}
+
+pub(super) fn changed() -> SystemOpsError {
+    SystemOpsError::Io(io::Error::new(
+        ErrorKind::AlreadyExists,
+        "configuration changed since review",
+    ))
+}
+
+fn access(error: io::Error) -> SystemOpsError {
+    if error.kind() == ErrorKind::PermissionDenied
+        || matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+    {
+        denied()
+    } else {
+        error.into()
+    }
+}
+
+/// Missing parents are created only at commit and only below a verified
+/// owner directory. Never chmod an existing parent supplied by the user.
+pub(super) fn folder(path: &Path, owner: u32, create: bool) -> io::Result<Option<Directory>> {
+    match Directory::open(path, owner) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(e) if e.kind() == ErrorKind::NotFound && create => {
+            let mut missing = Vec::new();
+            let mut here = path;
+            let mut dir = loop {
+                if missing.len() >= 64 {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                missing.push(here.file_name().ok_or(ErrorKind::InvalidInput)?);
+                here = here.parent().ok_or(ErrorKind::InvalidInput)?;
+                match Directory::open(here, owner) {
+                    Ok(result) => break result,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                }
+            };
+            for part in missing.into_iter().rev() {
+                dir = dir.child(part, true, true)?;
+            }
+            Ok(Some(dir))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Location {
+    pub path: PathBuf,
+    pub target: Option<SystemTarget>,
+    owner: u32,
+    parent: Option<(u64, u64)>,
+}
+
+impl Location {
+    pub fn leaf(&self) -> Result<&OsStr, SystemOpsError> {
+        self.path.file_name().ok_or_else(denied)
+    }
+    pub fn directory(&self, create: bool) -> Result<Option<Directory>, SystemOpsError> {
+        // A client never makes a system directory, even if launched by root.
+        if self.target.is_some() && create {
+            return Err(denied());
+        }
+        let parent = self.path.parent().ok_or_else(denied)?;
+        let dir = folder(parent, self.owner, create).map_err(access)?;
+        let identity = dir.as_ref().map(Directory::identity).transpose()?;
+        if self.parent != identity && (!create || self.parent.is_some()) {
+            return Err(changed());
+        }
+        Ok(dir)
+    }
+
+    pub fn read(&self, limit: usize) -> Result<Option<Snapshot>, SystemOpsError> {
+        let Some(dir) = self.directory(false)? else {
+            return Ok(None);
+        };
+        dir.read(self.leaf()?, limit).map_err(access)
+    }
 }
 
 impl ConfigFilesManager {
-    /// Build and strictly validate `pkexec` argv (`install -Dm0644 <staged> <target>`, no shell).
-    pub fn build_polkit_install_args(
-        &self,
-        staged_path: &Path,
-        entry: &ConfigCatalogEntry,
-    ) -> Result<Vec<String>, SystemOpsError> {
-        if entry.read_only || !entry.requires_polkit {
-            return Err(SystemOpsError::PermissionDenied(format!(
-                "{} is not configured as a Polkit-editable target",
-                entry.path.display()
-            )));
-        }
-        if !entry.path.is_absolute()
-            || has_parent_dir_traversal(&entry.path)
-            || !entry.path.starts_with(&self.etc_dir)
-            || is_sensitive_etc_path(&entry.path)
-        {
-            return Err(SystemOpsError::PermissionDenied(format!(
-                "refusing privileged write outside safe /etc targets: {}",
-                entry.path.display()
-            )));
-        }
-
-        // Verify the target matches an approved catalog entry (never arbitrary /etc paths).
-        let approved = self
-            .catalog()
-            .into_iter()
-            .any(|c| c.id == entry.id && c.path == entry.path && c.requires_polkit && !c.read_only);
-        if !approved {
-            return Err(SystemOpsError::PermissionDenied(format!(
-                "unapproved privileged config target: {}",
-                entry.path.display()
-            )));
-        }
-
-        if let Ok(rel) = entry.path.strip_prefix(&self.etc_dir) {
-            let Ok(etc_canon) = fs::canonicalize(&self.etc_dir) else {
-                return Err(SystemOpsError::PermissionDenied(
-                    "unable to canonicalize /etc root".into(),
-                ));
-            };
-            let mut cur = self.etc_dir.clone();
-            for comp in rel.components() {
-                cur.push(comp);
-                if let Ok(meta) = fs::symlink_metadata(&cur)
-                    && meta.file_type().is_symlink()
-                {
-                    let Ok(target_canon) = fs::canonicalize(&cur) else {
-                        return Err(SystemOpsError::PermissionDenied(
-                            "refusing write to dangling or unreadable /etc symlink".into(),
-                        ));
-                    };
-                    if !target_canon.starts_with(&etc_canon) || is_sensitive_etc_path(&target_canon)
-                    {
-                        return Err(SystemOpsError::PermissionDenied(format!(
-                            "refusing privileged write through escaping symlink: {}",
-                            cur.display()
-                        )));
-                    }
-                }
-            }
-        }
-
-        validate_staged_polkit_file(staged_path)?;
-
-        Ok(vec![
-            "install".to_string(),
-            "-Dm0644".to_string(),
-            staged_path.to_string_lossy().into_owned(),
-            entry.path.to_string_lossy().into_owned(),
-        ])
-    }
-
-    /// Enforce path-traversal, sensitive-target, and symlink containment guards before reading or
-    /// modifying `entry`.
     pub(super) fn verify_safe_entry_path(
         &self,
         entry: &ConfigCatalogEntry,
-    ) -> Result<(), SystemOpsError> {
-        if has_parent_dir_traversal(&entry.path) || is_sensitive_etc_path(&entry.path) {
-            return Err(SystemOpsError::PermissionDenied(format!(
-                "refusing access to unsafe config path: {}",
-                entry.path.display()
-            )));
-        }
-
-        if entry.requires_polkit {
-            if !entry.path.is_absolute() || !entry.path.starts_with(&self.etc_dir) {
-                return Err(SystemOpsError::PermissionDenied(format!(
-                    "refusing access outside /etc root: {}",
-                    entry.path.display()
-                )));
-            }
-            if let Ok(rel) = entry.path.strip_prefix(&self.etc_dir) {
-                let etc_canon = fs::canonicalize(&self.etc_dir).ok();
-                let mut cur = self.etc_dir.clone();
-                for comp in rel.components() {
-                    cur.push(comp);
-                    if let Ok(meta) = fs::symlink_metadata(&cur)
-                        && meta.file_type().is_symlink()
-                    {
-                        let (Some(etc_c), Ok(target_c)) =
-                            (etc_canon.as_ref(), fs::canonicalize(&cur))
-                        else {
-                            return Err(SystemOpsError::PermissionDenied(format!(
-                                "refusing access through dangling /etc symlink: {}",
-                                cur.display()
-                            )));
-                        };
-                        if !target_c.starts_with(etc_c) || is_sensitive_etc_path(&target_c) {
-                            return Err(SystemOpsError::PermissionDenied(format!(
-                                "refusing access through escaping /etc symlink: {}",
-                                cur.display()
-                            )));
-                        }
-                    }
-                }
-            }
-            return Ok(());
-        }
-
-        if is_isolated_user_dropin_spec(&entry.id) {
-            if !entry.path.is_absolute() {
-                return Err(SystemOpsError::PermissionDenied(format!(
-                    "refusing non-absolute isolated drop-in path: {}",
-                    entry.path.display()
-                )));
-            }
-            let Ok(rel) = entry.path.strip_prefix(&self.xdg_config_dir) else {
-                return Err(SystemOpsError::PermissionDenied(format!(
-                    "refusing isolated drop-in outside XDG config dir: {}",
-                    entry.path.display()
-                )));
-            };
-            let mut cur = self.xdg_config_dir.clone();
-            for comp in rel.components() {
-                cur.push(comp);
-                if let Ok(meta) = fs::symlink_metadata(&cur)
-                    && meta.file_type().is_symlink()
-                {
-                    return Err(SystemOpsError::PermissionDenied(format!(
-                        "refusing access through symlinked isolated drop-in path: {}",
-                        cur.display()
-                    )));
-                }
-            }
-            return Ok(());
-        }
-
-        if let Ok(meta) = fs::symlink_metadata(&entry.path)
-            && meta.file_type().is_symlink()
+    ) -> Result<Location, SystemOpsError> {
+        let root = match entry.category {
+            ConfigCategory::ReadOnlySystemEtc => &self.etc_dir,
+            ConfigCategory::NiriModules => &self.niri_dir,
+            ConfigCategory::DesktopApps if entry.id == "app.bashrc" => &self.home_dir,
+            ConfigCategory::DesktopApps => &self.xdg_config_dir,
+        };
+        if !root.is_absolute()
+            || has_parent_dir_traversal(&entry.path)
+            || is_sensitive_etc_path(&entry.path)
         {
-            let Ok(target_c) = fs::canonicalize(&entry.path) else {
-                return Err(SystemOpsError::PermissionDenied(format!(
-                    "refusing access to dangling config symlink: {}",
-                    entry.path.display()
-                )));
-            };
-            if is_sensitive_etc_path(&target_c) {
-                return Err(SystemOpsError::PermissionDenied(format!(
-                    "refusing access to symlink targeting sensitive file: {}",
-                    entry.path.display()
-                )));
-            }
-            return Ok(());
+            return Err(denied());
         }
-
-        // Guard parent-directory symlinks pointing into sensitive `/etc` paths even when the
-        // leaf config file itself is a regular file or does not exist yet.
-        let mut probe: &Path = &entry.path;
-        while !probe.as_os_str().is_empty() {
-            if let Ok(canon) = fs::canonicalize(probe) {
-                if is_sensitive_etc_path(&canon) {
-                    return Err(SystemOpsError::PermissionDenied(format!(
-                        "refusing access through path resolving to sensitive location: {}",
-                        entry.path.display()
-                    )));
-                }
-                break;
-            }
-            let Some(parent) = probe.parent() else {
-                break;
-            };
-            probe = parent;
+        let relative = entry.path.strip_prefix(root).map_err(|_| denied())?;
+        if relative.file_name().is_none() {
+            return Err(denied());
         }
-        Ok(())
+        let mut path = entry.path.clone();
+        let mut target = None;
+        let mut owner = effective_uid();
+        if entry.category == ConfigCategory::ReadOnlySystemEtc {
+            if self.etc_dir == Path::new("/etc") {
+                owner = 0;
+            }
+            target = SystemTarget::from_id(&entry.id);
+            if entry.requires_polkit != target.is_some()
+                || entry.read_only == entry.requires_polkit
+                || target.is_some_and(|t| Path::new("/etc").join(relative) != Path::new(t.path()))
+            {
+                return Err(denied());
+            }
+        } else if entry.requires_polkit {
+            return Err(denied());
+        } else if entry.category == ConfigCategory::NiriModules && root.is_symlink() {
+            if fs::symlink_metadata(root)?.uid() != owner {
+                return Err(denied());
+            }
+            let resolved = fs::canonicalize(root)?;
+            Directory::open(&resolved, owner).map_err(access)?;
+            path = resolved.join(relative);
+            if is_sensitive_etc_path(&path) {
+                return Err(denied());
+            }
+        }
+        let parent = folder(path.parent().ok_or_else(denied)?, owner, false)
+            .map_err(access)?
+            .as_ref()
+            .map(Directory::identity)
+            .transpose()?;
+        if path.is_symlink() {
+            return Err(denied());
+        }
+        Ok(Location {
+            path,
+            owner,
+            target,
+            parent,
+        })
     }
 }
 
@@ -244,49 +198,6 @@ mod tests {
     }
 
     #[test]
-    fn build_polkit_install_args_rejects_disallowed_and_unapproved_targets() {
-        let stage = create_unique_stage_dir("nd-pg-test").unwrap();
-        let etc_dir = stage.0.join("etc");
-        fs::create_dir_all(&etc_dir).unwrap();
-        let mgr = ConfigFilesManager::new(
-            stage.0.join("niri"),
-            stage.0.join("xdg"),
-            stage.0.join("bak"),
-        )
-        .with_etc_root(&etc_dir);
-        let staged = stage.0.join("payload.conf");
-        fs::write(&staged, b"k = 1\n").unwrap();
-
-        let ro = make_entry("etc.fstab", etc_dir.join("fstab"), true, false);
-        assert!(matches!(
-            mgr.build_polkit_install_args(&staged, &ro),
-            Err(SystemOpsError::PermissionDenied(_))
-        ));
-
-        let unapproved = make_entry(
-            "etc.arbitrary",
-            etc_dir.join("arbitrary.conf"),
-            false,
-            true,
-        );
-        assert!(matches!(
-            mgr.build_polkit_install_args(&staged, &unapproved),
-            Err(SystemOpsError::PermissionDenied(_))
-        ));
-
-        let traversal = make_entry(
-            "etc.modules_load_niridesk",
-            etc_dir.join("modules-load.d/../shadow"),
-            false,
-            true,
-        );
-        assert!(matches!(
-            mgr.build_polkit_install_args(&staged, &traversal),
-            Err(SystemOpsError::PermissionDenied(_))
-        ));
-    }
-
-    #[test]
     fn verify_safe_entry_path_rejects_escaping_and_isolated_symlinks() {
         let stage = create_unique_stage_dir("nd-pg-sym").unwrap();
         let etc_dir = stage.0.join("etc");
@@ -298,12 +209,8 @@ mod tests {
 
         let escaping = etc_dir.join("sysctl.d/99-escape.conf");
         symlink(&outside, &escaping).unwrap();
-        let mgr = ConfigFilesManager::new(
-            stage.0.join("niri"),
-            &xdg_dir,
-            stage.0.join("bak"),
-        )
-        .with_etc_root(&etc_dir);
+        let mgr = ConfigFilesManager::new(stage.0.join("niri"), &xdg_dir, stage.0.join("bak"))
+            .with_etc_root(&etc_dir);
 
         let etc_entry = make_entry("etc.sysctl_escape", escaping, false, true);
         assert!(matches!(
@@ -342,12 +249,8 @@ mod tests {
         fs::write(&sens_file, b"rule\n").unwrap();
         let parent_link = xdg_dir.join("alacritty");
         symlink(&sens_dir, &parent_link).unwrap();
-        let mut parent_entry = make_entry(
-            "app.alacritty",
-            parent_link.join("99-rule"),
-            false,
-            false,
-        );
+        let mut parent_entry =
+            make_entry("app.alacritty", parent_link.join("99-rule"), false, false);
         parent_entry.category = ConfigCategory::DesktopApps;
         assert!(matches!(
             mgr.verify_safe_entry_path(&parent_entry),

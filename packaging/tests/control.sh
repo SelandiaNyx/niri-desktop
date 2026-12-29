@@ -17,6 +17,17 @@ printf 'old-guard\n' > "${tree}/niri/conf/render-guard.kdl"
 
 cat > "${mock}/cargo" <<'SH'
 #!/usr/bin/env bash
+if [[ "$1" == tree ]]; then
+    while (( $# > 1 )); do
+        if [[ "$1" == -p ]]; then
+            printf '%s\n' "$2" >> "${fixture}/dependencies"
+            printf '%s v1.2.3\n' "$2"
+            exit 0
+        fi
+        shift
+    done
+    exit 55
+fi
 [[ "$*" == "build --workspace --release --locked --target-dir ${PWD}/target --offline" ]] || exit 55
 printf 'build\n' >> "${fixture}/log"
 SH
@@ -59,7 +70,7 @@ printf 'new-guard\n' > "$2"
 SH
 chmod +x -- "${tree}/tools/niri-render-guard.sh"
 
-for b in shell studio ctl lock wallpaperd stage greeter capture rgb scheduler; do
+for b in shell studio ctl lock wallpaperd stage greeter capture rgb scheduler admin; do
     path="${tree}/target/release/niridesk-${b}"
     cat > "${path}" <<'SH'
 #!/usr/bin/env bash
@@ -107,12 +118,19 @@ printf 'my unit\n' > "${unit}"
 printf 'my completion\n' > "${comp}"
 ln -s -- '../old & missing portal' "${portal}"
 printf 'custom legacy unit\n' > "${cfg}/systemd/user/niridesk@.service"
+assert_no_user_helpers() {
+    local name
+    for name in niridesk-scheduler niridesk-admin; do
+        [[ ! -e "${XDG_BIN_HOME}/${name}" && ! -L "${XDG_BIN_HOME}/${name}" ]]
+    done
+}
+
 assert_original() {
     [[ ! -L "${cfg}/niri" && "$(<"${cfg}/niri/config.kdl")" == 'my desktop' ]]
     [[ ! -L "${shell_link}" && "$(<"${shell_link}")" == 'my binary' ]]
     [[ "$(<"${unit}")" == 'my unit' && "$(<"${comp}")" == 'my completion' ]]
     [[ "$(readlink -- "${portal}")" == '../old & missing portal' ]]
-    [[ ! -e "${XDG_BIN_HOME}/niridesk-scheduler" && ! -L "${XDG_BIN_HOME}/niridesk-scheduler" ]]
+    assert_no_user_helpers
 }
 
 simulate_control uninstall
@@ -124,10 +142,59 @@ XDG_BIN_HOME="${tree}/target/release" expect_failure 1 install
 XDG_DATA_HOME=relative expect_failure 1 install
 expect_failure 57 install preflight
 [[ ! -e "${fixture}/log" ]]
-mv -T -- "${tree}/target/release/niridesk-scheduler" "${fixture}/helper"
-expect_failure 1 install
-mv -T -- "${fixture}/helper" "${tree}/target/release/niridesk-scheduler"
-assert_original
+for name in niridesk-scheduler niridesk-admin; do
+    helper="${tree}/target/release/${name}"
+    mv -T -- "${helper}" "${fixture}/helper"
+    expect_failure 1 install
+    ln -sT -- "${fixture}/helper" "${helper}"
+    expect_failure 1 install
+    rm -- "${helper}"
+    : > "${helper}"
+    chmod 0755 -- "${helper}"
+    expect_failure 1 install
+    mv -fT -- "${fixture}/helper" "${helper}"
+    assert_original
+done
+# Check both supported locations, invalid metadata and per-crate freshness.
+# The stub only models metadata. No privileged code or helper ever runs.
+(
+    # shellcheck source=control.sh
+    source "${tree}/control.sh"
+    run_with_timeout() {
+        shift
+        case "$1" in
+            stat)
+                if [[ "$3" == '%u:%a' ]]; then printf '%s\n' "${directory_mode:-0:755}"
+                else printf '%s\n' "${file_mode:-0:0:755}"; fi ;;
+            getcap) printf '%s' "${caps:-}" ;;
+            cmp) shift; cmp "$@" ;;
+            *) exit 71 ;;
+        esac
+    }
+    for helper in niridesk-scheduler niridesk-admin; do
+        local_bin="${fixture}/local/${helper}"
+        packaged="${fixture}/package/${helper}"
+        status() { system_helper_status "${helper}" "${local_bin}" "${packaged}" > "${fixture}/report"; }
+        if status; then exit 1; fi
+        install -Dm0755 -- "${tree}/target/release/${helper}" "${packaged}"
+        status
+        grep -Fq -- "${packaged}" "${fixture}/report"
+        rm -- "${packaged}"
+        ln -sT -- "${tree}/target/release/${helper}" "${packaged}"
+        if status; then exit 1; fi
+        rm -- "${packaged}"
+        install -Dm0755 -- "${tree}/target/release/${helper}" "${local_bin}"
+        status
+        for bad in 1000:0:755 0:1000:755 0:0:4755 0:0:2755 0:0:777; do
+            if file_mode="${bad}" status; then exit 1; fi
+        done
+        if directory_mode=0:777 status || caps=privileged status; then exit 1; fi
+        printf 'different\n' >> "${local_bin}"
+        if status; then exit 1; fi
+    done
+    grep -Fxq -- niridesk-process "${fixture}/dependencies"
+    grep -Fxq -- niridesk-config "${fixture}/dependencies"
+)
 # Simulate a user edit between verification and rename, with both existing
 # entries and missing destinations. Neither an exchange nor EXIT may erase it.
 for phase in late identical edit dir; do
@@ -160,7 +227,7 @@ simulate_control install
 [[ "$(wc -l < "${manifest}")" == 18 && "$(stat -c %a -- "${manifest}")" == 600 ]]
 [[ "$(<"${comp}")" == 'completion bash' && "$(<"${tree}/niri/conf/render-guard.kdl")" == new-guard ]]
 [[ "$(<"${cfg}/systemd/user/niridesk@.service")" == 'custom legacy unit' ]]
-[[ ! -L "${XDG_BIN_HOME}/niridesk-scheduler" ]]
+assert_no_user_helpers
 cp -- "${manifest}" "${fixture}/first"
 simulate_control update
 cmp -- "${manifest}" "${fixture}/first"

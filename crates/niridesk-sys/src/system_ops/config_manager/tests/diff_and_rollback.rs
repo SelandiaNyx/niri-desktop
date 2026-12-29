@@ -51,14 +51,14 @@ async fn config_manager_diff_backup_and_undo_reject_read_only_targets() {
 
     // Read-only `/etc` entries (such as `/etc/fstab`) must strictly reject saves!
     assert!(matches!(
-        mgr.save_config_with_backup("etc.fstab", "UUID=deadbeef / btrfs defaults 0 0\n")
+        mgr.fixture_save("etc.fstab", "UUID=deadbeef / btrfs defaults 0 0\n")
             .await,
         Err(SystemOpsError::PermissionDenied(_))
     ));
 
     // Save with backup + one-click undo
     let bak = mgr
-        .save_config_with_backup("niri.desktop_settings", "layout {\n    gaps 12\n}\n")
+        .fixture_save("niri.desktop_settings", "layout {\n    gaps 12\n}\n")
         .await
         .unwrap();
     assert!(bak.is_some());
@@ -68,7 +68,7 @@ async fn config_manager_diff_backup_and_undo_reject_read_only_targets() {
             .contains("gaps 12")
     );
 
-    mgr.undo_last_change("niri.desktop_settings")
+    mgr.fixture_undo("niri.desktop_settings")
         .await
         .expect("one-click undo");
     assert!(
@@ -97,12 +97,12 @@ async fn same_ms_config_backups_never_collide_and_large_diff_bounds_output() {
 
     // Two consecutive saves inside the same millisecond must keep distinct backup IDs
     let b1 = mgr
-        .save_config_with_backup("app.alacritty", "[window]\nopacity = 0.9\n")
+        .fixture_save("app.alacritty", "[window]\nopacity = 0.9\n")
         .await
         .unwrap()
         .unwrap();
     let b2 = mgr
-        .save_config_with_backup("app.alacritty", "[window]\nopacity = 1.0\n")
+        .fixture_save("app.alacritty", "[window]\nopacity = 1.0\n")
         .await
         .unwrap()
         .unwrap();
@@ -110,7 +110,7 @@ async fn same_ms_config_backups_never_collide_and_large_diff_bounds_output() {
     assert!(b2.created_at_ms > b1.created_at_ms);
     assert_eq!(mgr.list_backups("app.alacritty").len(), 2);
 
-    mgr.undo_last_change("app.alacritty").await.unwrap();
+    mgr.fixture_undo("app.alacritty").await.unwrap();
     assert_eq!(
         fs::read_to_string(&pac).unwrap(),
         "[window]\nopacity = 0.9\n"
@@ -201,7 +201,11 @@ async fn isolated_wave_dropins_discovery_parent_creation_backup_symlinks_and_val
         assert!(!entry.exists);
         assert_eq!(entry.path, rel);
         assert_eq!(mgr.read_config_text(id).unwrap(), "");
-        assert!(mgr.preview_diff(id, "# test\n").unwrap().contains("+# test"));
+        assert!(
+            mgr.preview_diff(id, "# test\n")
+                .unwrap()
+                .contains("+# test")
+        );
     }
 
     // 2. First write creates missing parent dirs (`environment.d/`, `pipewire/pipewire.conf.d/`)
@@ -209,7 +213,7 @@ async fn isolated_wave_dropins_discovery_parent_creation_backup_symlinks_and_val
     let proxy_v1 = "HTTP_PROXY=http://127.0.0.1:7890\nNO_PROXY=localhost,127.0.0.1,::1\n";
     let proxy_v2 = "HTTP_PROXY=http://127.0.0.1:7891\nNO_PROXY=localhost,127.0.0.1,::1\n";
     assert!(
-        mgr.save_config_with_backup("app.niridesk_proxy", proxy_v1)
+        mgr.fixture_save("app.niridesk_proxy", proxy_v1)
             .await
             .unwrap()
             .is_none()
@@ -220,11 +224,11 @@ async fn isolated_wave_dropins_discovery_parent_creation_backup_symlinks_and_val
         0o600
     );
     let proxy_bak = mgr
-        .save_config_with_backup("app.niridesk_proxy", proxy_v2)
+        .fixture_save("app.niridesk_proxy", proxy_v2)
         .await
         .unwrap();
     assert!(proxy_bak.is_some());
-    mgr.undo_last_change("app.niridesk_proxy").await.unwrap();
+    mgr.fixture_undo("app.niridesk_proxy").await.unwrap();
     assert_eq!(fs::read_to_string(&proxy_path).unwrap(), proxy_v1);
     assert_eq!(
         fs::metadata(&proxy_path).unwrap().permissions().mode() & 0o777,
@@ -233,7 +237,7 @@ async fn isolated_wave_dropins_discovery_parent_creation_backup_symlinks_and_val
 
     let user_env_v1 = "# User env\nEDITOR=nvim\nQT_QPA_PLATFORM=\"wayland;xcb\"\n";
     assert!(
-        mgr.save_config_with_backup("app.niridesk_user_env", user_env_v1)
+        mgr.fixture_save("app.niridesk_user_env", user_env_v1)
             .await
             .unwrap()
             .is_none()
@@ -248,7 +252,7 @@ async fn isolated_wave_dropins_discovery_parent_creation_backup_symlinks_and_val
         &crate::audio_profiles::EchoCancelOptions::default(),
     );
     assert!(
-        mgr.save_config_with_backup("app.pipewire_echo_cancel", &echo_conf)
+        mgr.fixture_save("app.pipewire_echo_cancel", &echo_conf)
             .await
             .unwrap()
             .is_none()
@@ -313,31 +317,17 @@ async fn isolated_wave_dropins_discovery_parent_creation_backup_symlinks_and_val
         Err(SystemOpsError::PermissionDenied(_))
     ));
 
-    // 4. Polkit argv validation for `/etc` drop-ins & no duplication with modprobe.d scan
-    let staged = write_staged_polkit_file(b"blacklist pcspkr\n").unwrap();
+    // Fixed IDs never accept a path from the caller.
     let ml_entry = mgr.find_entry("etc.modules_load_niridesk").unwrap();
     let bl_entry = mgr.find_entry("etc.modprobe_blacklist_niridesk").unwrap();
-    let ml_args = mgr
-        .build_polkit_install_args(&staged.file_path, &ml_entry)
-        .unwrap();
-    assert_eq!(ml_args[0], "install");
-    assert_eq!(ml_args[1], "-Dm0644");
     assert_eq!(
-        ml_args[3],
-        etc_dir
-            .join("modules-load.d/99-niridesk-studio.conf")
-            .to_string_lossy()
+        mgr.verify_safe_entry_path(&ml_entry).unwrap().target,
+        Some(niridesk_config::SystemTarget::ModulesLoad)
     );
-    let bl_args = mgr
-        .build_polkit_install_args(&staged.file_path, &bl_entry)
-        .unwrap();
     assert_eq!(
-        bl_args[3],
-        etc_dir
-            .join("modprobe.d/99-niridesk-blacklist.conf")
-            .to_string_lossy()
+        mgr.verify_safe_entry_path(&bl_entry).unwrap().target,
+        Some(niridesk_config::SystemTarget::Blacklist)
     );
-
     fs::create_dir_all(etc_dir.join("modprobe.d")).unwrap();
     fs::write(
         etc_dir.join("modprobe.d/99-niridesk-blacklist.conf"),
@@ -363,7 +353,7 @@ async fn isolated_wave_dropins_discovery_parent_creation_backup_symlinks_and_val
         Err(SystemOpsError::PermissionDenied(_))
     ));
     assert!(matches!(
-        mgr.save_config_with_backup("app.pipewire_echo_cancel", &echo_conf)
+        mgr.fixture_save("app.pipewire_echo_cancel", &echo_conf)
             .await,
         Err(SystemOpsError::PermissionDenied(_))
     ));
@@ -375,7 +365,7 @@ async fn isolated_wave_dropins_discovery_parent_creation_backup_symlinks_and_val
     )
     .unwrap();
     assert!(matches!(
-        mgr.build_polkit_install_args(&staged.file_path, &bl_entry),
+        mgr.verify_safe_entry_path(&bl_entry),
         Err(SystemOpsError::PermissionDenied(_))
     ));
     assert!(matches!(
@@ -383,7 +373,6 @@ async fn isolated_wave_dropins_discovery_parent_creation_backup_symlinks_and_val
         Err(SystemOpsError::PermissionDenied(_))
     ));
 
-    drop(staged);
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -415,11 +404,12 @@ async fn config_manager_rejects_oversized_reads_and_symlinked_backups() {
     let victim = tmp.join("victim.toml");
     fs::write(&victim, "[window]\nopacity = 0.5\n").unwrap();
     std::os::unix::fs::symlink(&victim, spec_bak_dir.join("9999999999999.bak")).unwrap();
-    let undo_res = mgr.undo_last_change("app.alacritty").await;
-    assert!(
-        matches!(undo_res, Err(SystemOpsError::PermissionDenied(_))),
-        "undo_last_change must reject symlinked backup files via O_NOFOLLOW, got {undo_res:?}"
+    assert!(mgr.list_backups("app.alacritty").is_empty());
+    fs::write(&huge_path, "[window]\nopacity = 1.0\n").unwrap();
+    assert!(mgr.fixture_undo("app.alacritty").await.is_err());
+    assert_eq!(
+        fs::read_to_string(&huge_path).unwrap(),
+        "[window]\nopacity = 1.0\n"
     );
-
     let _ = fs::remove_dir_all(&tmp);
 }

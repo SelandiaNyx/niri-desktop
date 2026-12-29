@@ -89,11 +89,7 @@ async fn full_os_config_discovery_security_guards_validation_and_polkit_args() {
     .unwrap();
     fs::write(etc_dir.join("shadow"), "root:*:19000:0:99999:7:::\n").unwrap();
     fs::write(&outside_file, "secret=1\n").unwrap();
-    std::os::unix::fs::symlink(
-        &outside_file,
-        etc_dir.join("sysctl.d/99-escape.conf"),
-    )
-    .unwrap();
+    std::os::unix::fs::symlink(&outside_file, etc_dir.join("sysctl.d/99-escape.conf")).unwrap();
     std::os::unix::fs::symlink(
         etc_dir.join("shadow"),
         etc_dir.join("modprobe.d/shadow.conf"),
@@ -152,11 +148,13 @@ async fn full_os_config_discovery_security_guards_validation_and_polkit_args() {
     );
 
     // 4. Dynamic /etc discovery finds safe files, skips escaping/sensitive symlinks
+    assert!(
+        cat.iter().any(|e| {
+            e.id == "etc.sysctl.50-custom-net.conf" && !e.requires_polkit && e.read_only
+        })
+    );
     assert!(cat.iter().any(|e| {
-        e.id == "etc.sysctl.50-custom-net.conf" && e.requires_polkit && !e.read_only
-    }));
-    assert!(cat.iter().any(|e| {
-        e.id == "etc.udev.65-niridesk-rgb.rules" && e.requires_polkit && !e.read_only
+        e.id == "etc.udev.65-niridesk-rgb.rules" && !e.requires_polkit && e.read_only
     }));
     assert!(!cat.iter().any(|e| e.id.contains("escape")));
     assert!(!cat.iter().any(|e| e.id.contains("shadow")));
@@ -177,17 +175,32 @@ async fn full_os_config_discovery_security_guards_validation_and_polkit_args() {
     );
 
     // 6. PlainText / Shell / Lua / JSON / Size validation
-    mgr.validate_proposed_content("app.fish", "if test -n \"$HOME\"; echo hi; end\n")
-        .await
-        .unwrap();
-    mgr.validate_proposed_content("app.nvim", "local x = { a = 1 }; return x\n")
-        .await
-        .unwrap();
+    // Fish and the Lua compiler are optional. Their absence must disable
+    // only that format, never bypass validation or fail other formats.
+    for (id, tool, text) in [
+        ("app.fish", "fish", "if test -n \"$HOME\"; echo hi; end\n"),
+        ("app.nvim", "luac", "local x = { a = 1 }; return x\n"),
+    ] {
+        let result = mgr.validate_proposed_content(id, text).await;
+        if crate::cmd_env::resolve_polkit_target(tool).is_some() {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(SystemOpsError::Validation(e)) if e == "syntax validator unavailable"));
+        }
+    }
     mgr.validate_proposed_content("app.bashrc", "if [[ -f ~/.bashrc ]]; then echo ok; fi\n")
         .await
         .unwrap();
-    assert!(mgr.validate_proposed_content("app.zed", "{bad json").await.is_err());
-    assert!(mgr.validate_proposed_content("app.bashrc", "bad\0nul").await.is_err());
+    assert!(
+        mgr.validate_proposed_content("app.zed", "{bad json")
+            .await
+            .is_err()
+    );
+    assert!(
+        mgr.validate_proposed_content("app.bashrc", "bad\0nul")
+            .await
+            .is_err()
+    );
     let oversized = "a".repeat(MAX_CONFIG_FILE_BYTES + 1);
     assert!(
         mgr.validate_proposed_content("app.bashrc", &oversized)
@@ -201,7 +214,7 @@ async fn full_os_config_discovery_security_guards_validation_and_polkit_args() {
         Err(SystemOpsError::PermissionDenied(_))
     ));
     assert!(matches!(
-        mgr.undo_last_change("etc.fstab").await,
+        mgr.fixture_undo("etc.fstab").await,
         Err(SystemOpsError::PermissionDenied(_))
     ));
 
@@ -236,49 +249,51 @@ async fn full_os_config_discovery_security_guards_validation_and_polkit_args() {
         "/etc/sysctl.d/99-niridesk-studio.conf"
     )));
 
-    // 8. Polkit staged payload + argv builder (strictly direct `install -Dm0644`, no shell, blocks sensitive paths)
+    // 8. Legacy staging for other dedicated subsystems remains private.
     let staged = write_staged_polkit_file(b"vm.swappiness = 60\n").unwrap();
     {
         use std::os::unix::fs::PermissionsExt;
         let stage_parent = staged.file_path.parent().unwrap();
         assert_eq!(
-            fs::symlink_metadata(stage_parent).unwrap().permissions().mode() & 0o077,
+            fs::symlink_metadata(stage_parent)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o077,
             0
         );
         assert_eq!(
-            fs::symlink_metadata(&staged.file_path).unwrap().permissions().mode() & 0o777,
+            fs::symlink_metadata(&staged.file_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o600
         );
-        assert_eq!(fs::read(&staged.file_path).unwrap(), b"vm.swappiness = 60\n");
+        assert_eq!(
+            fs::read(&staged.file_path).unwrap(),
+            b"vm.swappiness = 60\n"
+        );
     }
     let staged_path_copy = staged.file_path.clone();
     let sysctl_entry = mgr.find_entry("etc.sysctl.50-custom-net.conf").unwrap();
-    let argv = mgr
-        .build_polkit_install_args(&staged.file_path, &sysctl_entry)
-        .unwrap();
-    assert_eq!(
-        argv,
-        vec![
-            "install".to_string(),
-            "-Dm0644".to_string(),
-            staged.file_path.to_string_lossy().into_owned(),
-            sysctl_entry.path.to_string_lossy().into_owned(),
-        ]
-    );
-
-    // Forged entry targeting shadow must be rejected!
-    let mut forged = sysctl_entry.clone();
+    assert!(sysctl_entry.read_only && !sysctl_entry.requires_polkit);
+    let mut forged = mgr.find_entry("etc.sysctl_studio").unwrap();
     forged.path = etc_dir.join("shadow");
     assert!(matches!(
-        mgr.build_polkit_install_args(&staged.file_path, &forged),
+        mgr.verify_safe_entry_path(&forged),
+        Err(SystemOpsError::PermissionDenied(_))
+    ));
+    forged.path = etc_dir.join("sysctl.d/50-custom-net.conf");
+    assert!(matches!(
+        mgr.verify_safe_entry_path(&forged),
         Err(SystemOpsError::PermissionDenied(_))
     ));
     drop(staged);
     assert!(!staged_path_copy.exists());
 
     // 9. Backup creation & pruning works identically for /etc spec IDs
-    let meta =
-        create_config_backup_bytes(&bak_dir, "etc.pacman", b"[options]\nColor\n").unwrap();
+    let meta = create_config_backup_bytes(&bak_dir, "etc.pacman", b"[options]\nColor\n").unwrap();
     assert!(meta.backup_path.is_file());
     assert_eq!(mgr.list_backups("etc.pacman").len(), 1);
 
@@ -286,7 +301,7 @@ async fn full_os_config_discovery_security_guards_validation_and_polkit_args() {
 }
 
 #[tokio::test]
-async fn zed_jsonc_and_live_host_catalog_validate_cleanly() {
+async fn zed_jsonc_and_isolated_catalog_validate_cleanly() {
     let tmp = env::temp_dir().join(format!(
         "niridesk-zed-jsonc-{}-{}",
         std::process::id(),
@@ -314,18 +329,18 @@ async fn zed_jsonc_and_live_host_catalog_validate_cleanly() {
         .await
         .expect("valid Zed JSONC must pass validation");
     let saved_bak = mgr
-        .save_config_with_backup("app.zed", zed_jsonc)
+        .fixture_save("app.zed", zed_jsonc)
         .await
         .expect("saving Zed JSONC must succeed");
     assert!(saved_bak.is_none(), "initial creation has no prior backup");
     let updated = "// updated\n{\n  \"ui_font_size\": 15,\n}\n";
     let bak2 = mgr
-        .save_config_with_backup("app.zed", updated)
+        .fixture_save("app.zed", updated)
         .await
         .expect("updating Zed JSONC must succeed");
     assert!(bak2.is_some());
     assert_eq!(mgr.read_config_text("app.zed").unwrap(), updated);
-    mgr.undo_last_change("app.zed").await.unwrap();
+    mgr.fixture_undo("app.zed").await.unwrap();
     assert_eq!(mgr.read_config_text("app.zed").unwrap(), zed_jsonc);
 
     // Broken JSONC (unclosed block comment or invalid syntax) must still fail!
@@ -340,25 +355,18 @@ async fn zed_jsonc_and_live_host_catalog_validate_cleanly() {
             .is_err()
     );
 
-    let _ = fs::remove_dir_all(&tmp);
-
-    // Non-destructive read-only validation of EVERY existing readable non-read-only config on this host!
-    let live_mgr = ConfigFilesManager::from_default_paths();
-    for entry in live_mgr.catalog() {
-        if entry.read_only || !entry.exists {
-            continue;
-        }
-        if let Ok(text) = live_mgr.read_config_text(&entry.id) {
-            live_mgr
-                .validate_proposed_content(&entry.id, &text)
-                .await
-                .unwrap_or_else(|err| {
-                    panic!(
-                        "live host config {} ({}) failed self-validation: {err}",
-                        entry.id,
-                        entry.path.display()
-                    )
-                });
-        }
+    // Validate deterministic fixtures, never the developer's own dotfiles.
+    let isolated = mgr.with_etc_root(tmp.join("etc")).with_home_dir(&tmp);
+    for entry in isolated
+        .catalog()
+        .into_iter()
+        .filter(|e| e.exists && !e.read_only)
+    {
+        let doc = isolated.open_document(&entry.id).unwrap();
+        isolated
+            .validate_proposed_content(&entry.id, doc.text())
+            .await
+            .unwrap();
     }
+    let _ = fs::remove_dir_all(&tmp);
 }

@@ -101,7 +101,7 @@ impl BoundedDropinTopK {
     }
 }
 
-pub(super) fn append_system_etc_entries(
+pub(super) fn append_system_targets(
     mgr: &ConfigFilesManager,
     entries: &mut Vec<ConfigCatalogEntry>,
 ) {
@@ -142,6 +142,18 @@ pub(super) fn append_system_etc_entries(
             "Mkinitcpio Initramfs Config",
             "Arch 内核启动模块、钩子顺序与固件打包规则（需管理员鉴权）",
             "Initial ramdisk kernel modules, hooks, and embedded firmware (Polkit auth)",
+        ),
+        mk_entry(
+            "etc.zram_niridesk",
+            ConfigCategory::ReadOnlySystemEtc,
+            ConfigSyntaxKind::IniOrConf,
+            mgr.etc_dir.join("systemd/zram-generator.conf.d/50-niridesk.conf"),
+            false,
+            true,
+            "压缩内存设置片段",
+            "Compressed swap settings",
+            "仅修改本应用的独立片段。下次启动时生效，不重启当前交换设备。",
+            "Change this app’s fragment for the next boot. Live swap stays untouched.",
         ),
         mk_entry(
             "etc.zram",
@@ -252,7 +264,12 @@ pub(super) fn append_system_etc_entries(
             "Partition UUIDs and filesystem mount options (read-only guard)",
         ),
     ]);
+}
 
+pub(super) fn discover_system_entries(
+    mgr: &ConfigFilesManager,
+    entries: &mut Vec<ConfigCatalogEntry>,
+) {
     let etc_canon = fs::canonicalize(&mgr.etc_dir).ok();
 
     // Conditional Intel Xe modprobe guard: only shown if safely present inside `etc_dir`.

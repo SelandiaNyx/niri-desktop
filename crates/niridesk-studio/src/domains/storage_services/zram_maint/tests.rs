@@ -74,7 +74,11 @@ impl Drop for TempDir {
 fn unicode_test_tables_have_exact_canonical_cardinalities() {
     assert_eq!(ALL_17_BIDI_CHARS.len(), 17);
     assert_eq!(ALL_18_NON_ASCII_WHITESPACE.len(), 18);
-    assert!(ALL_18_NON_ASCII_WHITESPACE.iter().all(|c| c.is_whitespace()));
+    assert!(
+        ALL_18_NON_ASCII_WHITESPACE
+            .iter()
+            .all(|c| c.is_whitespace())
+    );
     let controls = all_65_control_chars();
     assert_eq!(controls.len(), 65);
     assert!(controls.iter().all(|c| c.is_control()));
@@ -91,7 +95,7 @@ fn zram_maint_copy_and_preset_tables_pass_invariants() {
 
     for loc in UiLocale::ALL {
         for &(expr, zh_lbl, en_lbl) in ZRAM_SIZE_PRESETS {
-            assert_eq!(normalize_zram_size_preset(expr), expr);
+            assert_eq!(normalize_zram_size_preset(expr), Some(expr));
             let s = tr(loc, zh_lbl, en_lbl);
             assert_eq!(
                 validate_single_language_copy(loc, s),
@@ -100,7 +104,7 @@ fn zram_maint_copy_and_preset_tables_pass_invariants() {
             );
         }
         for &(algo, zh_desc, en_desc) in ZRAM_ALGO_PRESETS {
-            assert_eq!(normalize_zram_algo(algo), algo);
+            assert_eq!(normalize_zram_algo(algo), Some(algo));
             let d = tr(loc, zh_desc, en_desc);
             assert_eq!(
                 validate_single_language_copy(loc, d),
@@ -122,8 +126,8 @@ fn zram_maint_copy_and_preset_tables_pass_invariants() {
             ),
             tr(
                 loc,
-                "未检测到 ZRAM 生成器组件。您仍可预先保存配置至 /etc/systemd/zram-generator.conf，安装对应软件包后重启即可生效。",
-                "zram-generator is not currently installed. You can save /etc/systemd/zram-generator.conf now or open Repo Search to install zram-generator.",
+                "可先保存配置。安装压缩交换生成器后，系统会在下次启动时加载。",
+                "You can save settings now. Install zram-generator to load them at the next boot.",
             ),
             tr(
                 loc,
@@ -132,10 +136,10 @@ fn zram_maint_copy_and_preset_tables_pass_invariants() {
             ),
             tr(
                 loc,
-                "已保存 /etc/systemd/zram-generator.conf，安装对应 ZRAM 生成器软件包后即可激活。",
-                "Saved /etc/systemd/zram-generator.conf; install zram-generator to activate.",
+                "已保存并核对文件。下次启动时加载，当前交换区未变。",
+                "Saved and verified for the next boot. Active swap is unchanged.",
             ),
-            tr(loc, "应用 ZRAM 配置", "Apply ZRAM Config"),
+            tr(loc, "预览修改", "Review changes"),
             tr(loc, "内存溢出防卡死保护", "OOM Freeze Protection"),
             tr(
                 loc,
@@ -150,8 +154,8 @@ fn zram_maint_copy_and_preset_tables_pass_invariants() {
             ),
             tr(
                 loc,
-                "已保存 /etc/systemd/zram-generator.conf，安装对应 ZRAM 生成器软件包后即可激活。",
-                "Saved /etc/systemd/zram-generator.conf; install zram-generator via pacman to activate.",
+                "已保存并核对文件。下次启动时加载，当前交换区未变。",
+                "Saved and verified for the next boot. Active swap is unchanged.",
             ),
         ] {
             assert_eq!(
@@ -190,18 +194,19 @@ zram0                                   partition\t4194300\t0\t100\n\
     );
 
     assert!(detect_active_zram_devices_from_swaps("Filename Type Size Used Priority\n").is_empty());
-    assert!(detect_active_zram_devices_from_swaps("/dev/zram0\tpartition\t1024\t0\t100").is_empty());
+    assert!(
+        detect_active_zram_devices_from_swaps("/dev/zram0\tpartition\t1024\t0\t100").is_empty()
+    );
     assert!(detect_active_zram_devices_from_swaps("").is_empty());
 
-    // NOTE: Prod observations in `helpers.rs:56-71`:
-    // 1. Does not verify column count or `Type == "partition"`, so a bare `/dev/zram0` line or
-    //    `file` entry is accepted.
-    // 2. Does not deduplicate repeated `/dev/zram0` lines in malformed input.
-    // 3. Skips line 0 unconditionally without checking the `"Filename"` header.
-    let sparse_and_dup = "Header\n/dev/zram0\n/dev/zram0\tfile\t0\t0\t0\n";
+    let bad_header = "Header\n/dev/zram0 partition 4096 0 100\n";
+    assert!(detect_active_zram_devices_from_swaps(bad_header).is_empty());
+    let malformed = "Filename Type Size Used Priority\n/dev/zram0\n/dev/zram0 file 4 0 100\n/dev/zram1 partition 4 8 0\n/dev/zram2 partition 0 0 2\n/dev/zram3 partition 10 2 junk\n/dev/zram4 partition 10 1 100 junk\n";
+    assert!(detect_active_zram_devices_from_swaps(malformed).is_empty());
+    let duplicate = "Filename Type Size Used Priority\n/dev/zram0 partition 1024 0 -1\n/dev/zram0 partition 1024 0 -1\n";
     assert_eq!(
-        detect_active_zram_devices_from_swaps(sparse_and_dup),
-        vec!["/dev/zram0".to_string(), "/dev/zram0".to_string()]
+        detect_active_zram_devices_from_swaps(duplicate),
+        vec!["/dev/zram0"]
     );
 }
 
@@ -259,7 +264,8 @@ fn detect_active_zram_devices_handles_crlf_bare_cr_and_caps_line_count() {
     );
 
     // Standalone CR does not split lines in `str::lines()`, so it is rejected as a non-tab control.
-    let bare_cr = "Filename\tType\tSize\tUsed\tPriority\n/dev/zram4\r/dev/zram5\tpartition\t1024\t0\t100\n";
+    let bare_cr =
+        "Filename\tType\tSize\tUsed\tPriority\n/dev/zram4\r/dev/zram5\tpartition\t1024\t0\t100\n";
     assert!(detect_active_zram_devices_from_swaps(bare_cr).is_empty());
 
     // Exact 4095 / 4096 / 4097 boundaries plus interleaved invalid lines before valid entries.
@@ -287,83 +293,54 @@ fn detect_active_zram_devices_handles_crlf_bare_cr_and_caps_line_count() {
     for i in 0..4096 {
         with_noise.push_str(&format!("/dev/zram{i}\tpartition\t1024\t0\t100\n"));
     }
-    assert_eq!(detect_active_zram_devices_from_swaps(&with_noise).len(), 4096);
+    assert_eq!(
+        detect_active_zram_devices_from_swaps(&with_noise).len(),
+        4096
+    );
 }
 
 #[test]
 fn normalize_zram_size_and_algo_handle_boundaries_bidi_controls_and_unicode_ws() {
-    for (raw, expected) in [
-        ("min(ram / 2, 4096)", "min(ram / 2, 4096)"),
-        ("  MIN(\tRAM\r/\n2,\x0c4096)  ", "min(ram / 2, 4096)"),
-        ("min(ram/2,8192)", "min(ram / 2, 8192)"),
-        ("MIN ( RAM / 2 , 8192 )", "min(ram / 2, 8192)"),
-        ("ram/2", "ram / 2"),
-        ("Ram\t/\n2", "ram / 2"),
-        ("RAM", "ram"),
-        ("r\x0ca\tm", "ram"),
-        // VT (\x0B) is NOT ASCII whitespace, so it fails exact match and falls back.
-        ("r\x0bam", "min(ram / 2, 4096)"),
-        ("", "min(ram / 2, 4096)"),
-        ("ram * 4", "min(ram / 2, 4096)"),
-        ("min(ram, 4096)", "min(ram / 2, 4096)"),
-        ("ram/2;reboot", "min(ram / 2, 4096)"),
+    assert_eq!(
+        normalize_zram_size_preset("min(ram/2,8192)"),
+        Some("min(ram / 2, 8192)")
+    );
+    assert_eq!(normalize_zram_size_preset(" ram\t/ 2 "), Some("ram / 2"));
+    assert_eq!(normalize_zram_algo(" lz4\t"), Some("lz4"));
+    for raw in [
+        "min(ram / 2, 16384)",
+        "4096",
+        "ram * 4",
+        "",
+        "ram/2;reboot",
+        "ram\n",
+        "RAM",
     ] {
-        assert_eq!(
-            normalize_zram_size_preset(raw),
-            expected,
-            "size preset {raw:?}"
-        );
+        assert_eq!(normalize_zram_size_preset(raw), None, "{raw:?}");
     }
-
-    for (raw, expected) in [
-        ("zstd", "zstd"),
-        ("lz4", "lz4"),
-        ("  LZ4\t\r\n", "lz4"),
-        ("lzo-rle", "lzo-rle"),
-        ("  LZO-RLE ", "lzo-rle"),
-        ("lzo", "zstd"),
-        ("zstd-fast", "zstd"),
-        ("lz4;id", "zstd"),
-        ("", "zstd"),
-    ] {
-        assert_eq!(normalize_zram_algo(raw), expected, "algo {raw:?}");
+    for raw in ["lzo", "zstd-fast", "lz4;id", "", "lz4\n", "LZ4"] {
+        assert_eq!(normalize_zram_algo(raw), None, "{raw:?}");
     }
-
-    // All 17 Bidi chars fall back cleanly for both normalizers.
-    for ch in ALL_17_BIDI_CHARS {
-        assert_eq!(
-            normalize_zram_size_preset(&format!("ram{ch}")),
-            "min(ram / 2, 4096)"
-        );
-        assert_eq!(normalize_zram_algo(&format!("lz4{ch}")), "zstd");
-    }
-
-    // Non-ASCII-whitespace controls fall back cleanly for both normalizers.
-    for ch in all_65_control_chars() {
-        if !ch.is_ascii_whitespace() {
-            assert_eq!(
-                normalize_zram_size_preset(&format!("r{ch}am")),
-                "min(ram / 2, 4096)"
-            );
-            assert_eq!(normalize_zram_algo(&format!("l{ch}z4")), "zstd");
+    for ch in ALL_17_BIDI_CHARS
+        .into_iter()
+        .chain(ALL_18_NON_ASCII_WHITESPACE)
+        .chain(all_65_control_chars())
+    {
+        if ch != '\t' {
+            assert_eq!(normalize_zram_size_preset(&format!("ram{ch}")), None);
+            assert_eq!(normalize_zram_size_preset(&format!("r{ch}am")), None);
+            assert_eq!(normalize_zram_algo(&format!("lz4{ch}")), None);
+            assert_eq!(normalize_zram_algo(&format!("lz{ch}4")), None);
         }
     }
+}
 
-    // NOTE: Asymmetric whitespace handling — `normalize_zram_size_preset` strips only ASCII
-    // whitespace (so surrounding `\u{00A0}` falls back), whereas `normalize_zram_algo` uses
-    // `str::trim()` (so surrounding Unicode whitespace matches `"lz4"` while interior falls back).
-    for ws in ALL_18_NON_ASCII_WHITESPACE {
-        assert_eq!(
-            normalize_zram_size_preset(&format!("{ws}ram{ws}")),
-            "min(ram / 2, 4096)"
-        );
-        assert_eq!(
-            normalize_zram_size_preset(&format!("ram{ws}/2")),
-            "min(ram / 2, 4096)"
-        );
-        assert_eq!(normalize_zram_algo(&format!("{ws}lz4{ws}")), "lz4");
-        assert_eq!(normalize_zram_algo(&format!("lz{ws}4")), "zstd");
+#[test]
+fn inherited_and_custom_values_do_not_select_a_default() {
+    for size in ["", "min(ram / 2, 16384)", "8192", "max(512,ram / 4)"] {
+        assert!(normalize_zram_size_preset(size).is_none());
     }
+    assert!(normalize_zram_algo("").is_none());
 }
 
 #[test]

@@ -26,13 +26,9 @@ pub use config_backups::{
 };
 pub use kernel_modules::{
     CRITICAL_PROTECTED_MODULES, KernelModuleState, KernelModulesSnapshot, LoadedKernelModule,
-    MODPROBE_BLACKLIST_STUDIO_PATH, MODULES_LOAD_STUDIO_PATH, PROC_MODULES_PATH,
-    apply_modprobe_blacklist_via_polkit, apply_modules_load_via_polkit,
-    build_modprobe_blacklist_polkit_args, build_modules_load_polkit_args,
-    is_critical_protected_module, parse_modprobe_blacklist_conf, parse_modules_load_conf,
-    parse_proc_modules, probe_kernel_modules, probe_kernel_modules_in,
-    render_modprobe_blacklist_conf, render_modules_load_conf, validate_blacklist_module_name,
-    validate_kernel_module_name,
+    MODPROBE_BLACKLIST_STUDIO_PATH, MODULES_LOAD_STUDIO_PATH, ModuleError, ModulePolicy,
+    ModuleReview, PROC_MODULES_PATH, is_critical_protected_module, parse_proc_modules,
+    probe_kernel_modules, validate_blacklist_module_name, validate_kernel_module_name,
 };
 pub use pac_files::{
     ETC_ROOT_PATH, PACNEW_SCAN_MAX_DEPTH, PACNEW_SCAN_MAX_ENTRIES, PacFileEntry, PacFileKind,

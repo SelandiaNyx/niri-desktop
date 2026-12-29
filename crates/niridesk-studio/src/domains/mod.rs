@@ -19,6 +19,7 @@ pub mod wallpapers;
 
 pub(crate) mod app_controls;
 mod app_index;
+mod config_write_error;
 mod coordinator;
 mod disclosure_segmented;
 pub(crate) mod process_actions;
@@ -29,6 +30,7 @@ mod widgets_kit;
 mod tests;
 
 pub use app_index::{DesktopAppIndex, score_search_match};
+pub(crate) use config_write_error::{config_write_cancelled, config_write_error_text};
 pub use coordinator::{
     DomainCoordinator, LocaleHook, NavigateCardHook, SimpleHook, StrHook, SubtabSwitchFn,
 };

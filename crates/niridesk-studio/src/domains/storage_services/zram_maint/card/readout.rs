@@ -54,14 +54,10 @@ pub(super) fn build_readout_grid(loc: UiLocale) -> ReadoutWidgets {
         tr(loc, "当前 ZRAM 状态", "ZRAM Device Status"),
         tr(loc, "检测中…", "Probing..."),
     );
-    let (expr_cell, expr_val_lbl) = make_stat_cell(
-        tr(loc, "当前容量规则", "Current Size Rule"),
-        "—",
-    );
-    let (algo_cell, algo_val_lbl) = make_stat_cell(
-        tr(loc, "当前压缩算法", "Compression Algorithm"),
-        "—",
-    );
+    let (expr_cell, expr_val_lbl) =
+        make_stat_cell(tr(loc, "ZRAM 0 当前容量", "zram0 capacity"), "—");
+    let (algo_cell, algo_val_lbl) =
+        make_stat_cell(tr(loc, "ZRAM 0 当前算法", "zram0 algorithm"), "—");
     grid.attach(&dev_cell, 0, 0, 1, 1);
     grid.attach(&expr_cell, 1, 0, 1, 1);
     grid.attach(&algo_cell, 2, 0, 1, 1);
@@ -89,8 +85,8 @@ pub(super) fn build_missing_banner(coord: &DomainCoordinator, loc: UiLocale) -> 
 
     let lbl = gtk4::Label::new(Some(tr(
         loc,
-        "未检测到 ZRAM 生成器组件。您仍可预先保存配置至 /etc/systemd/zram-generator.conf，安装对应软件包后重启即可生效。",
-        "zram-generator is not currently installed. You can save /etc/systemd/zram-generator.conf now or open Repo Search to install zram-generator.",
+        "可先保存配置。安装压缩交换生成器后，系统会在下次启动时加载。",
+        "You can save settings now. Install zram-generator to load them at the next boot.",
     )));
     lbl.add_css_class("nd-caption");
     lbl.set_halign(gtk4::Align::Start);

@@ -11,8 +11,12 @@
 //! - **Safety invariants**: Always sets `kill_on_drop(true)` on async subprocesses and kills/reaps
 //!   timed-out sync children; never invokes a shell implicitly.
 
+mod config;
 mod sync_capture;
+mod trust;
+pub(crate) use config::apply_config;
 pub use sync_capture::run_command_output_bounded_sync;
+pub(crate) use trust::trusted_executable;
 
 use std::io::{self, Read};
 use std::path::Path;
@@ -76,7 +80,10 @@ impl PkexecError {
 /// Locate the authorization helper on the same fixed system search path as the
 /// privileged target. A graphical session's PATH may contain user executables.
 fn pkexec_path() -> Result<std::path::PathBuf, PkexecError> {
-    crate::cmd_env::resolve_polkit_target("pkexec").ok_or(PkexecError::NotFound)
+    std::env::split_paths(SANITIZED_PKEXEC_PATH)
+        .map(|dir| dir.join("pkexec"))
+        .find(|p| trust::check(p, true))
+        .ok_or(PkexecError::NotFound)
 }
 
 /// Read up to `max_bytes` from `reader` into a `Vec<u8>`, draining any surplus bytes in a fixed

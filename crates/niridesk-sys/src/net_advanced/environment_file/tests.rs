@@ -234,9 +234,22 @@ fn raw_edits_validate_syntax_reserved_keys_and_unrelated_lines() {
         Some("MANUAL=1\nHTTP_PROXY=http://localhost:81\nBAD LINE\n"),
         Some("MANUAL=1\nHTTP_PROXY=http://localhost:81\u{202e}\n"),
     ] {
+        assert!(snapshot.validate_proposed(denied).is_err());
         assert!(snapshot.save(denied.map(str::to_owned)).is_err());
         assert_eq!(fs::read_to_string(&p).unwrap(), original);
     }
+    assert!(
+        snapshot
+            .validate_proposed(Some(&original.replace(":80", ":81")))
+            .is_ok()
+    );
+    assert!(
+        snapshot
+            .validate_proposed(Some(&"#".repeat(LIMIT + 1)))
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(&p).unwrap(), original);
+    assert!(!snapshot.history.exists());
     let ok = snapshot.save(Some(original.replace(":80", ":81"))).unwrap();
     assert_eq!(ok.undo_text(), Some(Some(original)));
     assert_eq!(

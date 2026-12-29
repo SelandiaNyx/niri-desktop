@@ -2,11 +2,10 @@
 //! Inspector / Drop-In Policy Governance (`"kernel-modules"`), and Isolated User Session
 //! Environment Variables (`"configs-user-env"`).
 //!
-//! Coordinates `helpers`, `tunables_card`, `modules_card`, `modules_rows`, and `user_env_card`.
+//! Coordinates `helpers`, `tunables_card`, `modules_card`, and `user_env_card`.
 
 mod helpers;
 mod modules_card;
-mod modules_rows;
 mod tunables_card;
 mod user_env_card;
 

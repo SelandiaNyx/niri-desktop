@@ -1,0 +1,67 @@
+//! /usr/{local/,}bin/niridesk-admin, invoked once through Polkit. Strict
+//! target IDs and digests in argv, proposed content on a bounded pipe.
+//! No daemon, shell, user-supplied paths or policy bypass. Machine-only
+//! exit codes are translated in Studio. Self-test never accesses /etc.
+
+mod channel;
+mod install;
+#[cfg(test)]
+mod tests;
+
+use std::io;
+use std::process::ExitCode;
+
+use niridesk_config::proof::Request;
+use rustix::process::{geteuid, getuid};
+
+fn caller(value: &str) -> Option<u32> {
+    let uid = value.parse::<u32>().ok()?;
+    (uid != 0 && uid != u32::MAX && uid.to_string() == value).then_some(uid)
+}
+
+fn run(args: &[String]) -> io::Result<()> {
+    if !getuid().is_root() || !geteuid().is_root() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let actor = std::env::var("PKEXEC_UID")
+        .ok()
+        .and_then(|v| caller(&v))
+        .ok_or(io::ErrorKind::PermissionDenied)?;
+    let request = Request::parse(args).ok_or(io::ErrorKind::InvalidInput)?;
+    let body = channel::receive(&request)?;
+    let installed = install::execute(&request, actor, body)?;
+    channel::confirm(&installed)
+}
+
+fn main() -> ExitCode {
+    // One extra argument detects trailing data without unbounded collection.
+    let args = std::env::args_os()
+        .skip(1)
+        .take(7)
+        .map(|s| s.into_string().ok().filter(|v| v.len() <= 128))
+        .collect::<Option<Vec<_>>>();
+    let Some(args) = args else {
+        return ExitCode::from(2);
+    };
+    if args.as_slice() == ["--self-test"] {
+        return if Request::parse(&[]).is_none()
+            && caller("0").is_none()
+            && niridesk_config::SystemTarget::from_id("etc.zram").is_none()
+            && niridesk_config::zram::validate_dropin("set!unsafe = command").is_err()
+        {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    ExitCode::from(match run(&args) {
+        Ok(()) => 0,
+        Err(error) => match error.kind() {
+            io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => 2,
+            io::ErrorKind::AlreadyExists | io::ErrorKind::WouldBlock => 4,
+            io::ErrorKind::PermissionDenied => 5,
+            io::ErrorKind::TimedOut => 6,
+            _ => 1,
+        },
+    })
+}

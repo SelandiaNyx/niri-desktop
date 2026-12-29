@@ -2,9 +2,9 @@
 
 **NiriDesk** 是面向 **所有 `x86_64` Arch Linux 系发行版（Arch Linux、EndeavourOS、CachyOS、Garuda、Manjaro 等）与任意 CPU / GPU / 显示器硬件** 构建的纯原生 **Rust 2024 + GTK `>= 4.12`（参考校准机 `4.24`）+ `gtk4-layer-shell` `>= 1.0` + `libadwaita` `>= 1.5`（仅 Studio）** 空间桌面环境（全仓无 Python 运行时依赖，0 必需 AUR 包，0 `libddcutil` 硬链接依赖，无需额外第三方状态栏、通知、锁屏、截图或剪贴板后台服务）。
 
-整套桌面由 **17 个原生 Rust Crate** 与 **一键从零部署引导器 `bootstrap.sh`** 协同构成：常驻空间守护进程 `niridesk-shell`（默认 `VulkanFirst` 渲染器与 `StageUiResidencePolicy::BalancedResident`）、**All-in-One 全系统控制中枢 `niridesk-studio`**（`Home` 系统总览 + 10 大控制域 + 页内分段子标签，深入 Linux 内核与硬件底层又像现代控制台般简单直观）、零 GTK 共享磨砂背景库 `niridesk-backdrop`、`<0.5ms` CLI 控制器 `niridesk-ctl`、原生 `ext-session-lock-v1` + `libpam` 会话锁 `niridesk-lock`、GPU 交叉淡入动态壁纸守护进程 `niridesk-wallpaperd`、Phase 2 零 GTK 单 `EGL/GLES 3.2` 光学舞台进程 **`niridesk-stage`**（`--role full` 统一承载 4K 静态壁纸与单边光学 `Spatial Rail`、活跃投屏胶囊、Pango/Cairo `dlopen` 文字图集、Hash 增量 HiDPI SNI 托盘图标、强制 `adaptive_fade` Squircle Snell 折射、`eglSwapInterval(0)` + 严格 Idle 0 FPS、`main_device` 显式验卡与被动 PipeWire FFT）、原生 `greetd` 登录界面 `niridesk-greeter`、纯 Rust 截图标注与 OCR 套件 `niridesk-capture`，以及零常驻 `hidraw` 硬件灯效/外设控制器 `niridesk-rgb`。
+整套桌面由 **18 个原生 Rust Crate** 与 **一键从零部署引导器 `bootstrap.sh`** 协同构成：常驻空间守护进程 `niridesk-shell`（默认 `VulkanFirst` 渲染器与 `StageUiResidencePolicy::BalancedResident`）、**All-in-One 全系统控制中枢 `niridesk-studio`**（`Home` 系统总览 + 10 大控制域 + 页内分段子标签，深入 Linux 内核与硬件底层又像现代控制台般简单直观）、零 GTK 共享磨砂背景库 `niridesk-backdrop`、`<0.5ms` CLI 控制器 `niridesk-ctl`、原生 `ext-session-lock-v1` + `libpam` 会话锁 `niridesk-lock`、GPU 交叉淡入动态壁纸守护进程 `niridesk-wallpaperd`、Phase 2 零 GTK 单 `EGL/GLES 3.2` 光学舞台进程 **`niridesk-stage`**（`--role full` 统一承载 4K 静态壁纸与单边光学 `Spatial Rail`、活跃投屏胶囊、Pango/Cairo `dlopen` 文字图集、Hash 增量 HiDPI SNI 托盘图标、强制 `adaptive_fade` Squircle Snell 折射、`eglSwapInterval(0)` + 严格 Idle 0 FPS、`main_device` 显式验卡与被动 PipeWire FFT）、原生 `greetd` 登录界面 `niridesk-greeter`、纯 Rust 截图标注与 OCR 套件 `niridesk-capture`，以及零常驻 `hidraw` 硬件灯效/外设控制器 `niridesk-rgb`。
 
-> **工程治理与仓库地图**：任何开发者或 AI 代理在修改代码或配置前，请先阅读 [AGENTS.md](AGENTS.md)（六大最高工程准则）、[docs/FILE_MAP.md](docs/FILE_MAP.md)（全仓 17-Crate、模块化子系统、分布式 KDL 与故障隔离地图）、[docs/ROADMAP.md](docs/ROADMAP.md)（`v0.2.0 → v1.0.0` 路线图）与 [CHANGELOG.md](CHANGELOG.md)。
+> **工程治理与仓库地图**：任何开发者或 AI 代理在修改代码或配置前，请先阅读 [AGENTS.md](AGENTS.md)（六大最高工程准则）、[docs/FILE_MAP.md](docs/FILE_MAP.md)（全仓 18-Crate、模块化子系统、分布式 KDL 与故障隔离地图）、[docs/ROADMAP.md](docs/ROADMAP.md)（`v0.2.0 → v1.0.0` 路线图）与 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -39,15 +39,16 @@
 
 ---
 
-## 2. 17-Crate 工作区与分布式配置拓扑
+## 2. 18-Crate 工作区与分布式配置拓扑
 
 ```text
 NiriDesk/
 ├── AGENTS.md              # 最高工程准则（规则 1 通用适配 / 规则 2 All-in-One Studio / 规则 3 模块化与隔离文档）
 ├── CHANGELOG.md           # 版本变更记录 (v0.2.0 / v0.1.0)
-├── crates/                # 17 个 Rust 2024 Crate，包含 8 个库目标与 10 个可执行目标
+├── crates/                # 18 个 Rust 2024 Crate，9 个桌面程序和 2 个按需授权的助手
 │   ├── niridesk-fs/       # 可信用户与 XDG 路径、私有文件原子写入、Unix 套接字与临时工作区
 │   ├── niridesk-process/  # Linux 进程身份、信号与调度，另构建按需授权的 niridesk-scheduler
+│   ├── niridesk-config/   # 配置目标、语法与撤销记录，另构建 niridesk-admin
 │   ├── niridesk-protocol/ # Shell、Stage 和壁纸服务的共享消息类型，不依赖异步运行时
 │   ├── niridesk-ipc/      # Shell 的 8 字节双编码帧、事件流与壁纸服务传输，兼容原消息类型导出
 │   ├── niridesk-design/   # 3 种几何原型 × 19 套 WCAG AAA 深浅预设、OKLab 展平 GTK 4.12 CSS、APCA 辅助、Wu+WSMeans 壁纸动态色场与共享 SHA-256 缓存、256 B std140 ThemeUniformBlock & StageUiResidencePolicy、光学中性霜环、单语文案校验与 writers/ 31 文件双极性同步器
@@ -56,7 +57,7 @@ NiriDesk/
 │   ├── niridesk-stage/    # Phase 2/3 零 GTK / 零 libmpv / 零 tiny-skia 单 EGL/GLES 3.2 光学舞台（1.7 MiB：4K 静态壁纸 + 单边光学 Spatial Rail + Micro-OSD/Tooltip 光学微浮层 + 多屏 OutputManager [待物理双屏实测] + Pango/Cairo dlopen 文字图集 + Hash 增量 HiDPI SNI 托盘槽 + 1/4 Dual-Kawase + 64×36 异步 PBO + 解析弹簧 + 强制 adaptive_fade Squircle Snell + 严格 Idle 0 FPS + main_device 显式验卡 + 被动 PipeWire FFT；--self-test 10/10）
 │   ├── niridesk-sys/      # 全系统后端中枢：
 │   │   └── src/
-│   │       ├── system_ops/       # 模块化 7 子模块：kdl_and_prefs / notification_rules / gaming_and_affinity / storage_and_packages / config_manager (含 5 项隔离 drop-in) / health_audit (深化 Layer 6/7) / keyring_audit (6 态密钥环解锁诊断与独立 PAM 自动解锁修复)
+│   │       ├── system_ops/       # 配置编辑、通知规则、健康检查、调度和存储等独立模块
 │   │       ├── wallpaper_engine/ # 模块化 9 核心单元 + tests/*：mod / state/ / scanner/ / scene_props / policies / shuffle_bag / stage_client/ / wallpaperd_client / controller
 │   │       ├── apps_and_store/   # 模块化（68 非测试 / 114 总 `.rs`）：desktop_scanner / frecency_rank / instances / launch / launch_spec / omniray_colors / omniray_dev/ (v41: ppi/mask/freq/base/mime/ascii/semver/mac/jwt/html/ip/bits/hex/sha512/crc32/case/slug/glob/ieee/wc/rot13/dur/b32/json/roman/gcd/prime/entropy/lev/morse/url/contrast/subnet/puny/uuid5/b58/comb/ip6/b85/ham/cidr6/ulid/fnv/uuid7/crc16/endian/b64u/varint/ipint/adler/ieee64/mask6/fletcher/ieee16/q16/crc8/gray/xxh32/siphash/bcd/luhn/damm/isbn/ean/verhoeff/iban/vin/crc32c/b62/z85/crc64/vlq/b36/cobs/geohash/b91/crc24/b45/b32c/bech32/b58c/nato/braille/soundex/polybius/atbash/vigenere/bacon/playfair/railfence/tapcode/rot47/affine/beaufort/scytale/bifid/autokey/gronsfeld/porta/trifid/adfgvx/nihilist/columnar/caesar/four_square/straddling/qp/netstr/a1z26) / omniray_eval / omniray_emoji / omniray_snippets / state_store / tests/*
 │   │       ├── app_preferences/   # 按应用编辑、撤销与重做核心、显卡和启动配方
@@ -140,7 +141,7 @@ NiriDesk/
 
 ```bash
 ./control.sh bootstrap            # 等价调用 ./bootstrap.sh（一键零基础安装）
-./control.sh install              # 编译 17-crate release、原子链接 ~/.local/bin 全部 9 个二进制并部署 Niri 与 systemd 用户服务
+./control.sh install              # 编译 18-crate release、原子链接 ~/.local/bin 全部 9 个二进制并部署 Niri 与 systemd 用户服务
 ./control.sh repair               # install 的等价修复别名（重建链接与用户单元并刷新渲染守护）
 ./control.sh build                # 仅编译 cargo build --workspace --release 并更新 ~/.local/bin 软链接
 ./control.sh status               # 只读审计 Arch 依赖包、9 个用户态二进制、配置软链接、systemd 与系统级 cutover 状态
@@ -200,7 +201,7 @@ NiriDesk/
 7. **存储、服务与日志 (`StorageServices`，4 分段子标签：磁盘与内存优化 / 内核引导与快照 / 系统服务与定时任务 / 实时系统日志)**：磁盘挂载与 NVMe 温度、UDisks2 移动存储挂载/弹出、**物理块设备 SMART/NVMe 健康与只读 `/etc/fstab` 检验**、**可视化 ZRAM 隔离 drop-in (`/etc/systemd/zram-generator.conf.d/50-niridesk.conf`) 与 `systemd-oomd`/`fstrim.timer` 维护开关**、缓存与回收站清理、GRUB/`systemd-boot` 默认内核切换与 Snapper 快照创建、用户与系统服务的搜索、启停、自启撤销及定时任务触发、`systemd-analyze` 启动耗时分析及 按需加载的日志检视器。也可从单个应用的“服务”页[核对关联服务](docs/ARCHITECTURE.md#13-服务和定时任务)并查看定义。
 8. **软件、容器与安全**。查看来源、依赖、运行状态和所属服务，调整应用的显卡、处理器和登录自启。按安装位置管理 Flatpak，按影响范围确认防火墙规则。容器清单在确认后加载。安卓桌面启动器无需唤醒会话即可搜索。
 9. **通知与快捷键 (`NotificationsKeybinds`，3 分段子标签：通知规则与历史 / 快捷键管理与矩阵 / 应用窗口规则)**：单应用通知正则/紧急度过滤规则增删改查、快捷勿扰/清空控制、**SQLite 通知历史 (`shell.db`) 与实时测试通知发送**、可视化自定义 Niri 快捷键管理器（冲突检测后隔离写入 `niri/conf/custom-binds.kdl`）、可搜索全局快捷键矩阵，以及 **可视化 Niri 应用窗口规则构建器（校验后隔离写入 `niri/conf/custom-window-rules.kdl`）**。
-10. **配置管理与体检 (`ConfigsAudit`，4 分段子标签：内核与模块调优 / 全系统配置编辑 / 健康体检与 Pacnew / 备份与出厂重置)**：快速内核与包管理器调优面板（THP `madvise`、`sysctl` VM/游戏预设、`pacman.conf` 并行下载与彩色输出）、**零子进程 `/proc/modules` 内核模块浏览器与隔离 `modules-load.d`/`modprobe.d` drop-in 治理**、**隔离用户会话环境变量编辑器 (`~/.config/environment.d/61-niridesk-user-env.conf`)**、全 OS 三分类配置编辑器（全面纳管 Wave 1–6 隔离 drop-in，含 Polkit 编辑 `/etc`、统一 Diff、语法校验、备份与撤销）、深化 Layer 6/7 的 7 层健康体检 + **Arch `.pacnew`/`.pacsave` 扫描与 Polkit 事务合并/清理**、KDL 快照、两步恢复出厂默认（保留 `render-guard.kdl`、`custom-binds.kdl`、`custom-window-rules.kdl` 与 `local.kdl`）、本地 `.bak` 归档浏览清理，以及 **防 Tar-Slip 便携式 `.tar.gz` 跨机迁移配置包导出、预览与校验导入**。
+10. **配置管理与体检**。可查看配置差异、修改内核模块开机策略和用户会话环境、检查系统健康、预览备份及迁移配置。编辑器保存和撤销前都会显示变更。系统文件按[受管范围](docs/ARCHITECTURE.md#16-配置编辑和撤销)分别授权。动态发现的文件默认只读。
 
 ---
 
@@ -208,7 +209,7 @@ NiriDesk/
 
 ```bash
 ./check.sh --config   # 校验 niri/config.kdl（含无本地文件全新克隆）& preview.kdl & workspaces.kdl & niri-greeter.kdl、FileChooser=gtk;、5/5 悬浮岛规则对等、155 条键位去重、8 条永久回归门禁（2,327 个 src .rs max 796 LoC / 1,880 prod max 500 LoC / 1,865 生产 0 unwrap/expect / 1,868 生产 0 无界 fs::read & 0 裸 thread::spawn / 297 unsafe 0 缺失 // SAFETY: / 10 活文档 0 断链 0 陈旧 / Zero-GTK / 0 Python / 0 libddcutil）、19 脚本 shellcheck 零警告、hostile-path systemd-analyze 及无损脚本自检矩阵
-./check.sh --tests    # 检查依赖边界、Clippy 和工作区测试，重建 Release 并审计 10 个二进制和 9 项自检（Studio 需图形会话）
+./check.sh --tests    # 检查依赖边界、Clippy 和工作区测试，重建 Release 并审计 11 个二进制和 10 项自检（Studio 需图形会话）
 ./check.sh            # 全量配置 + 编译测试 + 26 项核心运行 CLI 工具与 12 个官方运行包 + 当前活跃 Niri 会话健康检查
 ```
 
