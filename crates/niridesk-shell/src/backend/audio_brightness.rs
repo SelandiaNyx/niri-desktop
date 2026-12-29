@@ -9,7 +9,7 @@ use niridesk_ipc::MediaCommand;
 use niridesk_sys::audio::{AudioChange, AudioIssue};
 use niridesk_sys::dbus_services::select_mpris_track;
 use niridesk_sys::{
-    AudioController, AudioSnapshot, BrightnessBackend, BrightnessController, MprisController,
+    AudioController, AudioSnapshot, BrightnessController, MprisController,
     UserDesktopState,
 };
 use niridesk_wayland::NightLightController;
@@ -36,14 +36,14 @@ pub(super) struct AudioBrightnessState {
     ui_tx: mpsc::UnboundedSender<UiEvent>,
 }
 
-/// Initialize the cached `<1µs` read `BrightnessController` onto the active Tokio runtime.
+/// Bind the hardware worker to the shell runtime, except in preview mode.
 pub(super) fn init_brightness_controller(
     rt_handle: &tokio::runtime::Handle,
     ephemeral: bool,
 ) -> BrightnessController {
     let _enter = rt_handle.enter();
     if ephemeral {
-        BrightnessController::spawn_with_backend(BrightnessBackend::Unavailable, Duration::ZERO)
+        BrightnessController::unavailable()
     } else {
         BrightnessController::spawn_auto()
     }
@@ -91,20 +91,20 @@ impl AudioBrightnessState {
                 }
             }));
 
-            // Relay real hardware brightness probe & updates into `ShellModel.snapshot.brightness_percent`
-            // so QuickDeck & `niridesk-ctl status` never stay pinned to a stale `100%` boot default.
-            if !matches!(brightness.backend(), BrightnessBackend::Unavailable) {
-                let mut bright_rx = brightness.subscribe_percent();
-                let ui_tx_bright = ui_tx.clone();
-                let initial_pct = *bright_rx.borrow();
-                let _ = ui_tx_bright.send(UiEvent::BrightnessUpdated(initial_pct));
-                bg_tasks.push(tokio::spawn(async move {
-                    while bright_rx.changed().await.is_ok() {
-                        let pct = *bright_rx.borrow_and_update();
-                        let _ = ui_tx_bright.send(UiEvent::BrightnessUpdated(pct));
+            // Subscribe before reading, so a probe finishing during startup
+            // can never leave the shell stuck with an unknown level.
+            let mut updates = brightness.subscribe();
+            let tx = ui_tx.clone();
+            bg_tasks.push(tokio::spawn(async move {
+                loop {
+                    let state = updates.borrow_and_update().clone();
+                    if tx.send(UiEvent::BrightnessUpdated(state)).is_err()
+                        || updates.changed().await.is_err()
+                    {
+                        break;
                     }
-                }));
-            }
+                }
+            }));
         }
 
         let night_light_tx = spawn_persistent_night_light_worker();

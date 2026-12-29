@@ -15,6 +15,8 @@
 //! - **Backward compatibility**: Re-exports every previously public symbol from `crate::state::*`.
 //! - **Explicitly does NOT touch**: Never performs GTK widget construction or blocking D-Bus I/O.
 
+mod brightness;
+pub(crate) use brightness::brightness_issue;
 mod clipboard_queue;
 pub(crate) use clipboard_queue::ClipboardBudget;
 pub use clipboard_queue::{ClipboardIntent, ClipboardPacket};

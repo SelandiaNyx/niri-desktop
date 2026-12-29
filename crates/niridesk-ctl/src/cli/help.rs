@@ -46,7 +46,7 @@ CAPTURE, HARDWARE, MEDIA & THEMES:
   overview-toggle                       Toggle Niri native Overview mode
   color-pick [--format hex|rgb|hsl]     Pick screen pixel via Niri, copy color & show swatch OSD
   volume <up|down|set|mute|mic> [step]  Step/set PipeWire sink volume or toggle mute/mic
-  brightness <up|down|set> [step]       Step/set backlight or DDC/CI monitor brightness
+  brightness <up|down|set> [step]       Selected display, set 1–100%
   media <play-pause|next|previous|stop> Dispatch MPRIS playback command
   perf-cycle                            Cycle Eco -> Balanced -> Performance -> Gaming (Mod+Ctrl+P)
   perf-set <eco|balanced|performance|gaming> [manual|auto]
@@ -111,7 +111,7 @@ NiriDesk 原生桌面命令行控制器
   overview-toggle     切换 Niri 原生总览视图
   color-pick          Niri 原生屏幕像素取色 (Mod+Shift+C)
   volume              调节 PipeWire 音量或静音开关
-  brightness          调节屏幕背光或 DDC/CI 硬件亮度
+  brightness          调节所选屏幕亮度，设定范围 1% 至 100%
   media               发送 MPRIS 媒体播放控制指令
   perf-cycle          循环切换四档性能模式 (Mod+Ctrl+P)
   perf-set            指定性能档位及手动或自动切换模式

@@ -23,6 +23,7 @@
 //! compile untouched.
 
 mod audio_brightness;
+mod brightness_controls;
 mod audio_targets;
 mod cast_strip;
 mod connectivity;

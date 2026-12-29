@@ -82,6 +82,10 @@ pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Durat
         },
         DaemonResponse::StateSnapshot(snap) => {
             let out_loc = snap.locale;
+            let brightness = match snap.brightness_percent {
+                v @ 0..=100 => format!("{v}%"),
+                _ => niridesk_design::tr(out_loc, "未知", "unknown").to_owned(),
+            };
             match out_loc {
                 UiLocale::ZhCn => {
                     let open_labels: Vec<&str> = snap
@@ -95,7 +99,7 @@ pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Durat
                         open_labels.join("、")
                     };
                     format!(
-                        "NiriDesk 守护进程 PID={} 运行={}ms 侧栏={}（{}） 主题={}（{}） 性能={} 音量={}%{} 亮度={}% 勿扰={} 未读={} 录屏={} 托盘={} 窗口={} 活跃浮层={}",
+                        "NiriDesk 守护进程 PID={} 运行={}ms 侧栏={}（{}） 主题={}（{}） 性能={} 音量={}%{} 亮度={} 勿扰={} 未读={} 录屏={} 托盘={} 窗口={} 活跃浮层={}",
                         snap.daemon_pid,
                         snap.uptime_ms,
                         snap.rail_edge.label(UiLocale::ZhCn),
@@ -105,7 +109,7 @@ pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Durat
                         snap.perf_mode.label(UiLocale::ZhCn),
                         snap.audio_volume_percent,
                         if snap.audio_muted { "（静音）" } else { "" },
-                        snap.brightness_percent,
+                        brightness,
                         if snap.dnd_enabled { "开启" } else { "关闭" },
                         snap.unread_notifications,
                         if snap.recording_active { "进行中" } else { "未开启" },
@@ -115,7 +119,7 @@ pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Durat
                     )
                 }
                 UiLocale::EnUs => format!(
-                    "NiriDesk Shell PID={} uptime={}ms rail={}({}) locale={} theme={}({}) perf={}(auto={}) vol={}%{} bright={}% dnd={} unread={} recording={} tray={} windows={} surfaces={:?}",
+                    "NiriDesk Shell PID={} uptime={}ms rail={}({}) locale={} theme={}({}) perf={}(auto={}) vol={}%{} bright={} dnd={} unread={} recording={} tray={} windows={} surfaces={:?}",
                     snap.daemon_pid,
                     snap.uptime_ms,
                     snap.rail_edge.label(UiLocale::EnUs),
@@ -127,7 +131,7 @@ pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Durat
                     snap.perf_auto,
                     snap.audio_volume_percent,
                     if snap.audio_muted { " [muted]" } else { "" },
-                    snap.brightness_percent,
+                    brightness,
                     snap.dnd_enabled,
                     snap.unread_notifications,
                     snap.recording_active,
@@ -178,7 +182,7 @@ pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Durat
             ),
             UiLocale::EnUs => format!(
                 "Daemon error [{code:?}]: {}",
-                super::labels::audio_result(message, locale)
+                super::labels::device_result(message, locale)
                     .map_or_else(|| sanitize_terminal_text(message), str::to_owned)
             ),
         },

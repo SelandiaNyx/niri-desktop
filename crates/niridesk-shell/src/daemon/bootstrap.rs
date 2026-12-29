@@ -27,7 +27,6 @@ use niridesk_design::{
     generate_shell_gtk4_css,
 };
 use niridesk_ipc::DaemonEvent;
-use niridesk_sys::BrightnessBackend;
 use tokio::sync::{broadcast, mpsc};
 
 use super::startup_wiring::{remove_source_if_live, wire_startup_signals_and_timers};
@@ -150,16 +149,11 @@ impl ShellCoordinator {
     /// Construct all spatial surfaces, pre-warm theme CSS providers, and wire GTK4 timers/signals.
     pub fn build(
         app: &gtk4::Application,
-        mut model: ShellModel,
+        model: ShellModel,
         backend: BackendHandle,
         ui_tx: mpsc::UnboundedSender<UiEvent>,
         event_tx: broadcast::Sender<DaemonEvent>,
     ) -> Rc<RefCell<Self>> {
-        model.brightness_available =
-            !matches!(backend.brightness.backend(), BrightnessBackend::Unavailable);
-        if model.brightness_available {
-            model.snapshot.brightness_percent = backend.brightness.get_percent();
-        }
         let css_errors: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let InitialCssProviders {
             css_provider,

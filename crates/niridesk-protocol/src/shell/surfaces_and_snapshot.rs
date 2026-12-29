@@ -165,6 +165,7 @@ pub struct ShellStateSnapshot {
     pub audio_volume_percent: u16,
     pub audio_muted: bool,
     pub mic_muted: bool,
+    /// Last confirmed control level. Values above 100 mean unknown.
     pub brightness_percent: u8,
     pub active_theme_preset: String,
     pub dark_mode: bool,
@@ -218,7 +219,7 @@ impl Default for ShellStateSnapshot {
             audio_volume_percent: 65,
             audio_muted: false,
             mic_muted: false,
-            brightness_percent: 100,
+            brightness_percent: u8::MAX,
             active_theme_preset: "niridesk_architectural".to_string(),
             dark_mode: true,
             wallpaper_path: None,

@@ -12,6 +12,7 @@
 //!   `sync_deck_telemetry_timer`, `schedule_coalesced_ui_flush`, or `schedule_deferred_theme_housekeeping`.
 
 pub(super) mod audio;
+pub(super) mod brightness;
 mod backend_updates;
 mod media_audio_display;
 mod surfaces_and_niri;
@@ -159,8 +160,9 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         | UiEvent::DynamicIslandRailHover(_)
         | UiEvent::DynamicIslandSurfaceHover(_)
         | UiEvent::DynamicIslandPromotePin
-        | UiEvent::SetBrightnessPercent(_)
-        | UiEvent::StepBrightness(_)
+        | UiEvent::SetBrightnessPercent(..)
+        | UiEvent::StepBrightness(..)
+        | UiEvent::RefreshBrightness
         | UiEvent::BrightnessUpdated(_)
         | UiEvent::ToggleNightLight
         | UiEvent::SetNightLight { .. }
@@ -309,12 +311,11 @@ pub(super) fn sync_niri_cast_snapshot(model: &mut crate::state::ShellModel) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
 
     use gio::prelude::*;
     use gtk4::prelude::WidgetExt;
     use niridesk_ipc::DaemonEvent;
-    use niridesk_sys::{BrightnessBackend, BrightnessController, StateStore, UserDesktopState};
+    use niridesk_sys::{BrightnessController, StateStore, UserDesktopState};
     use tokio::sync::{broadcast, mpsc};
 
     use super::*;
@@ -353,10 +354,7 @@ mod tests {
                 launch_runtime: None,
                 cmd_tx,
                 notif_sig_tx,
-                brightness: BrightnessController::spawn_with_backend(
-                    BrightnessBackend::Unavailable,
-                    Duration::ZERO,
-                ),
+                brightness: BrightnessController::unavailable(),
             };
             let (ui_tx, _ui_rx) = mpsc::unbounded_channel::<UiEvent>();
             let (event_tx, _) = broadcast::channel::<DaemonEvent>(16);

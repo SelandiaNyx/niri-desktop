@@ -245,7 +245,7 @@ fn rail_micro_status_pills_workspace_counts_and_brightness_scroll_work_cleanly()
         )
         .expect("deck_btn must attach EventControllerScroll(VERTICAL | DISCRETE)");
         assert!(bright_scroll.emit_by_name::<bool>("scroll", &[&0.0_f64, &1.0_f64]));
-        assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::StepBrightness(-5))));
+        assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::StepBrightness(None, -5))));
         assert_eq!(rail.controls.brightness_state.get(), (5, true));
         // Further scroll down at 5% consumes without blacking out.
         assert!(bright_scroll.emit_by_name::<bool>("scroll", &[&0.0_f64, &1.0_f64]));

@@ -25,6 +25,8 @@ const ALL_BIDI_17: [char; 17] = [
 #[test]
 fn audio_queue_is_not_a_mute_confirmation_and_failures_are_localized() {
     for locale in [UiLocale::ZhCn, UiLocale::EnUs] {
+        let brightness = localize_ack_message("brightness_change_queued", locale);
+        assert!(brightness.contains("待确认") || brightness.contains("pending"));
         let queued = localize_ack_message("audio_change_queued", locale);
         assert!(queued.contains("待确认") || queued.contains("pending"));
         assert!(!queued.contains("已静音") && !queued.contains("muted"));
@@ -34,6 +36,10 @@ fn audio_queue_is_not_a_mute_confirmation_and_failures_are_localized() {
             "audio_read_only",
             "audio_target_changed",
             "audio_unavailable",
+            "brightness_choose_target",
+            "brightness_target_changed",
+            "brightness_busy",
+            "brightness_unavailable",
         ] {
             let text = format_response_human(
                 &DaemonResponse::Error {

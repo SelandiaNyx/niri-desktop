@@ -38,7 +38,7 @@ use super::monkey_probe::execute_monkey_probe;
 use crate::daemon::ShellCoordinator;
 use crate::daemon::theme_engine::ThemeUpdateParams;
 use crate::daemon::theme_engine::preferences::{LanguageTask, Reply};
-use crate::daemon::ui_events::handle_ui_event;
+use crate::daemon::ui_events::{brightness::Action as BrightnessAction, handle_ui_event};
 use crate::state::UiEvent;
 
 /// Maximum Unicode scalar count for IPC labels (workspace names, cast output names, error echoes).
@@ -52,7 +52,7 @@ pub(in crate::daemon) struct MainLoopIpcCall {
     pub reply_tx: oneshot::Sender<DaemonResponse>,
 }
 
-/// Only disk-backed requests defer their reply. Taking the correlation
+/// Disk or hardware operations can defer their reply. Taking the correlation
 /// sender lets other RPCs continue immediately, with no nested main loop.
 /// In particular, all rail placements retain synchronous snapshot semantics.
 pub(in crate::daemon) fn handle_ipc_call(
@@ -68,6 +68,12 @@ pub(in crate::daemon) fn handle_ipc_call(
         && !rc.borrow().model.ephemeral
     {
         rc.borrow_mut().queue_language(LanguageTask::Locale(locale), Reply(reply.take()));
+        return None;
+    }
+    if let DaemonRequest::BrightnessTarget { key, select } = request
+        && let Some(tx) = reply.take()
+    {
+        media_perf_theme::review_brightness(rc, key, select, tx);
         return None;
     }
     if request == DaemonRequest::ReloadLanguage {
@@ -369,11 +375,12 @@ pub(in crate::daemon) fn handle_ipc_request(
         DaemonRequest::SetAudioOveramp { enabled } => {
             media_perf_theme::handle_audio_overamp(rc_coord, enabled)
         }
+        DaemonRequest::BrightnessTarget { .. } => media_perf_theme::brightness_unavailable(),
         DaemonRequest::BrightnessStep { delta } => {
-            media_perf_theme::handle_brightness_step(rc_coord, delta)
+            media_perf_theme::handle_brightness(rc_coord, BrightnessAction::Step(delta))
         }
         DaemonRequest::BrightnessSet { percent } => {
-            media_perf_theme::handle_brightness_set(rc_coord, percent)
+            media_perf_theme::handle_brightness(rc_coord, BrightnessAction::Set(percent))
         }
         DaemonRequest::SetNightLight { enabled, kelvin } => {
             media_perf_theme::handle_set_night_light(rc_coord, enabled, kelvin)

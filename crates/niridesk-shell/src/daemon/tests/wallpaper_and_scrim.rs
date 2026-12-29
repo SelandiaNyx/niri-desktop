@@ -267,10 +267,7 @@ fn wallpaper_color_field_ready_updates_scrim_without_mutating_user_opacity_overr
             launch_runtime: None,
             cmd_tx,
             notif_sig_tx,
-            brightness: BrightnessController::spawn_with_backend(
-                BrightnessBackend::Unavailable,
-                Duration::ZERO,
-            ),
+            brightness: BrightnessController::unavailable(),
         };
         let (ui_tx, _ui_rx) = mpsc::unbounded_channel::<UiEvent>();
         let (event_tx, _) = broadcast::channel::<DaemonEvent>(16);

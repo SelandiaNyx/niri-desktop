@@ -188,6 +188,9 @@ pub enum DaemonRequest {
     /// appended so older request discriminants never change. Old servers
     /// can reject it without causing any second, mutating request.
     ReloadLanguage,
+    /// Optional protocol-1 extension. The opaque key belongs to a live
+    /// display, never a path or bus number. Refresh cannot change selection.
+    BrightnessTarget { key: [u8; 32], select: bool },
 }
 
 impl DaemonRequest {

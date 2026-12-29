@@ -84,6 +84,9 @@ pub fn sync_window_monitor(window: &impl IsA<gtk4::Window>, target: Option<&gdk4
         return;
     };
     let win = window.as_ref();
+    if !win.is_layer_window() {
+        return;
+    }
     let current = win.monitor();
     if current.as_ref() != Some(mon) {
         win.set_monitor(Some(mon));

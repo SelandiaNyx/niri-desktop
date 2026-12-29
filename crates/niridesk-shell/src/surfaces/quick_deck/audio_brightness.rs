@@ -91,8 +91,7 @@ pub(super) struct AudioBrightnessSection {
     pub sink_revealer: gtk4::Revealer,
     pub per_app_mixer: PerAppMixerSection,
     sink_list_box: gtk4::Box,
-    pub bright_scale: gtk4::Scale,
-    pub bright_value_label: gtk4::Label,
+    pub brightness: super::brightness_controls::Controls,
     pub night_light_btn: gtk4::Button,
     pub display_studio_btn: gtk4::Button,
     suppress_slider_signals: Rc<Cell<bool>>,
@@ -206,31 +205,7 @@ impl AudioBrightnessSection {
 
         // Row 2: Brightness Icon + Slider + Value + Night Light Chip + Studio Display Jump
         let bright_row = gtk4::Box::new(gtk4::Orientation::Horizontal, sub_gap);
-        let bright_icon = gtk4::Image::from_icon_name("display-brightness-symbolic");
-        bright_icon.set_pixel_size(16);
-        bright_icon.set_margin_start(6);
-        bright_icon.set_margin_end(6);
-
-        let bright_scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 1.0, 100.0, 1.0);
-        bright_scale.add_css_class("nd-tactile-slider");
-        bright_scale.set_draw_value(false);
-        bright_scale.set_hexpand(true);
-        bright_scale.set_cursor_from_name(Some("pointer"));
-        {
-            let tx = ui_tx.clone();
-            let sup = Rc::clone(&suppress_slider_signals);
-            bright_scale.connect_value_changed(move |scale| {
-                if sup.get() {
-                    return;
-                }
-                let pct = clamp_deck_brightness_pct(scale.value());
-                let _ = tx.send(UiEvent::SetBrightnessPercent(pct));
-            });
-        }
-
-        let bright_value_label = gtk4::Label::new(Some("100%"));
-        bright_value_label.add_css_class("nd-telemetry-value");
-        bright_value_label.set_width_chars(4);
+        let brightness = super::brightness_controls::Controls::build(&ui_tx, &suppress_slider_signals);
 
         let night_light_btn = gtk4::Button::with_label(tr(loc, "4200K 夜览", "4200K Warm"));
         night_light_btn.add_css_class("nd-chip");
@@ -249,9 +224,9 @@ impl AudioBrightnessSection {
             &ui_tx,
         );
 
-        bright_row.append(&bright_icon);
-        bright_row.append(&bright_scale);
-        bright_row.append(&bright_value_label);
+        bright_row.append(&brightness.read);
+        bright_row.append(&brightness.scale);
+        bright_row.append(&brightness.label);
         bright_row.append(&night_light_btn);
         bright_row.append(&display_studio_btn);
         card.append(&bright_row);
@@ -268,8 +243,7 @@ impl AudioBrightnessSection {
             sink_revealer,
             per_app_mixer,
             sink_list_box,
-            bright_scale,
-            bright_value_label,
+            brightness,
             night_light_btn,
             display_studio_btn,
             suppress_slider_signals,
@@ -301,7 +275,6 @@ impl AudioBrightnessSection {
         let loc = model.locale();
         self.suppress_slider_signals.set(true);
         let vol_pct = clamp_deck_volume_pct(f64::from(model.snapshot.audio_volume_percent));
-        let bright_pct = clamp_deck_brightness_pct(f64::from(model.snapshot.brightness_percent));
         let max_vol = if model.audio.overamp_enabled || (model.ephemeral && vol_pct > 100) {
             f64::from(DECK_VOL_MAX_PCT)
         } else {
@@ -321,7 +294,7 @@ impl AudioBrightnessSection {
         {
             self.vol_scale.set_value(f64::from(vol_pct));
         }
-        self.bright_scale.set_value(f64::from(bright_pct));
+        self.brightness.sync(model);
         set_active_class(&self.overamp_btn, model.audio.overamp_enabled);
         self.suppress_slider_signals.set(false);
 
@@ -370,21 +343,6 @@ impl AudioBrightnessSection {
         );
         set_accessible_tooltip(&self.vol_scale, tr(loc, "系统音量", "System Volume"));
         self.per_app_mixer.sync_values_only(model);
-
-        self.bright_scale.set_sensitive(model.brightness_available);
-        if model.brightness_available {
-            self.bright_value_label.set_text(&format!("{bright_pct}%"));
-            set_accessible_tooltip(
-                &self.bright_scale,
-                tr(loc, "调节屏幕亮度", "Display Brightness"),
-            );
-        } else {
-            self.bright_value_label.set_text("--%");
-            set_accessible_tooltip(
-                &self.bright_scale,
-                tr(loc, "无可调背光设备", "No adjustable backlight"),
-            );
-        }
     }
 
     pub(super) fn sync_from_model(&self, model: &ShellModel) {

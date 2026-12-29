@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use niridesk_ipc::{DaemonRequest, DaemonResponse, IpcClient};
 use niridesk_sys::{
-    AspectCategory, AudioController, BluetoothSnapshot, BluezClient, BrightnessController,
+    AspectCategory, AudioController, BluetoothSnapshot, BluezClient,
     HardwareMonitor, NetworkManagerClient, NiriClient, NiriOutput, NiriSnapshotManager,
     PowerProfilesClient, ProcessSampler, UserDesktopState, WallpaperItem, WallpaperKind,
     WallpaperLibrarySnapshot, WallpaperResolution, WallpaperSource, WallpaperStateFile,
@@ -91,7 +91,6 @@ pub(super) async fn hydrate_all_domains_async(
     socket_path: &Path,
     niri: Option<&NiriClient>,
     audio: &AudioController,
-    brightness: &BrightnessController,
     hw_monitor: &Arc<Mutex<Option<HardwareMonitor>>>,
     proc_sampler: &Arc<Mutex<Option<ProcessSampler>>>,
     niri_root_config: &Path,
@@ -350,7 +349,6 @@ pub(super) async fn hydrate_all_domains_async(
     data.niri_version = niri_version;
     data.niri_outputs = niri_outputs;
     data.primary_output_name = primary_output_name;
-    data.brightness_percent = brightness.get_percent();
     data.audio_snapshot = audio_snapshot;
     data.network_status = network_status;
     data.wifi_aps = wifi_aps;

@@ -286,34 +286,16 @@ pub(super) fn handle_media_audio_display_event(
                 ShellCoordinator::schedule_keyboard_mode_flush(rc_coord);
             }
         }
-        UiEvent::SetBrightnessPercent(pct) => {
-            let mut guard = rc_coord.borrow_mut();
-            let clamped = guard.backend.brightness.set_percent(pct);
-            guard.model.snapshot.brightness_percent = clamped;
-            guard.sync_stage_rail_if_changed();
-            guard.quick_deck.sync_sliders_only(&guard.model);
+        UiEvent::SetBrightnessPercent(key, pct) => {
+            super::brightness::gesture(rc_coord, key, super::brightness::Action::Set(pct));
         }
-        UiEvent::StepBrightness(delta) => {
-            let mut guard = rc_coord.borrow_mut();
-            let next = guard.backend.brightness.step(delta);
-            guard.model.snapshot.brightness_percent = next;
-            guard.sync_stage_rail_if_changed();
-            let out_name = guard.backend.brightness.output_name().map(str::to_string);
-            guard.quick_deck.sync_sliders_only(&guard.model);
-            guard.present_osd(&OsdPayload::Brightness {
-                percent: next,
-                output_name: out_name,
-            });
+        UiEvent::StepBrightness(key, delta) => {
+            super::brightness::gesture(rc_coord, key, super::brightness::Action::Step(delta));
         }
-        UiEvent::BrightnessUpdated(pct) => {
-            let mut guard = rc_coord.borrow_mut();
-            let clamped = pct.min(100);
-            guard.model.snapshot.brightness_percent = clamped;
-            guard.sync_stage_rail_if_changed();
-            if guard.is_quick_deck_open() {
-                guard.quick_deck.sync_sliders_only(&guard.model);
-            }
+        UiEvent::RefreshBrightness => {
+            super::brightness::gesture(rc_coord, None, super::brightness::Action::Refresh);
         }
+        UiEvent::BrightnessUpdated(state) => super::brightness::receive(rc_coord, state),
         UiEvent::ToggleNightLight => {
             let mut guard = rc_coord.borrow_mut();
             guard.model.night_light_enabled = !guard.model.night_light_enabled;

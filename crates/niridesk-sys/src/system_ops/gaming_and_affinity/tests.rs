@@ -51,17 +51,20 @@ fn all_65_controls() -> Vec<char> {
 
 #[test]
 fn proc_sampler_and_terminate_user_process_enforce_guards() {
-    let mut sampler = ProcessSampler::new();
-    let (top_cpu, top_rss) = sampler.sample_top_processes(10);
-    assert!(!top_cpu.is_empty());
-    assert!(!top_rss.is_empty());
-
     // Refuses PID 1 and self PID
     assert!(terminate_user_process(1, false).is_err());
     assert!(terminate_user_process(std::process::id() as i32, false).is_err());
 
-    let all_procs = sampler.sample_all_processes();
-    assert!(all_procs.len() >= top_cpu.len());
+    let all_procs = ProcessSampler::new().sample_all_processes();
+    let (cpu, memory) = ProcessSampler::rank_sample(all_procs.clone(), 10);
+    assert_eq!(cpu.len(), all_procs.len().min(10));
+    assert_eq!(cpu, all_procs[..cpu.len()]);
+    assert_eq!(memory.len(), cpu.len());
+    assert!(
+        memory
+            .windows(2)
+            .all(|pair| pair[0].effective_mem_kib() >= pair[1].effective_mem_kib())
+    );
     let self_pid = std::process::id() as i32;
     let me = all_procs
         .iter()
@@ -373,6 +376,22 @@ fn proc_cpu_sort_handles_interleaved_nan_and_infinities_without_panic() {
         (128, f32::NEG_INFINITY, 8192, Some(4096)),
     ];
     assert!(samples.len() >= 24);
+    let fixture = || {
+        samples
+            .iter()
+            .map(|&(pid, cpu, rss, pss)| make_entry(pid, cpu, rss, pss))
+            .collect()
+    };
+    let (cpu, memory) = ProcessSampler::rank_sample(fixture(), 3);
+    assert_eq!(
+        cpu.iter().map(|e| e.pid).collect::<Vec<_>>(),
+        [124, 108, 119]
+    );
+    assert_eq!(
+        memory.iter().map(|e| e.pid).collect::<Vec<_>>(),
+        [122, 105, 110]
+    );
+    assert_eq!(ProcessSampler::rank_sample(fixture(), 0), (vec![], vec![]));
 
     let mut direct: Vec<ProcessEntry> = samples
         .iter()

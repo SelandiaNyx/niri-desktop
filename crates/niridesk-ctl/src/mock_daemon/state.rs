@@ -72,6 +72,8 @@ pub struct MockDaemonState {
 impl MockDaemonState {
     pub(super) fn new(faults: FaultInjection) -> Self {
         let snapshot = ShellStateSnapshot {
+            // This mock has an explicit synthetic display. Real shells start unknown.
+            brightness_percent: 100,
             focused_app_id: Some("Alacritty".to_string()),
             focused_title: Some("user@arch:~".to_string()),
             ..ShellStateSnapshot::default()

@@ -328,25 +328,22 @@ impl RailIslandHost {
         }
     }
 
-    /// Measure the active monitor's primary span along the rail axis (falls back to `1080` headless).
-    pub fn active_monitor_span_px(&self, horizontal: bool) -> i32 {
-        let mon = self
-            .nav_window
-            .monitor()
+    /// Only a window initialized as a layer surface has a layer monitor.
+    /// Offscreen displays and a disappearing compositor still have GDK
+    /// geometry, or use the minimum app budget while no output is known.
+    fn active_monitor_span_px(&self, horizontal: bool) -> i32 {
+        let bound = crate::wayland_bridge::layer_shell_supported()
+            && self.nav_window.is_layer_window();
+        bound
+            .then(|| self.nav_window.monitor())
+            .flatten()
             .filter(|m| m.is_valid())
-            .or_else(|| gdk4::Display::default().and_then(|d| resolve_primary_gdk_monitor(&d)));
-        if let Some(m) = mon {
-            let geom = m.geometry();
-            if horizontal {
-                geom.width().max(640)
-            } else {
-                geom.height().max(600)
-            }
-        } else if horizontal {
-            1920
-        } else {
-            1080
-        }
+            .or_else(|| gdk4::Display::default().and_then(|d| resolve_primary_gdk_monitor(&d)))
+            .map(|m| {
+                let geom = m.geometry();
+                if horizontal { geom.width() } else { geom.height() }
+            })
+            .unwrap_or_default()
     }
 
     /// Compute the maximum visible running-app icon groups for the current display & island layout.

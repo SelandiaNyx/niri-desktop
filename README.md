@@ -94,7 +94,7 @@ NiriDesk/
 │   │       ├── systemd_ctrl/     # User+System Polkit 单元启停/自启、systemctl cat、启动耗时分析
 │   │       ├── lib.rs            # 通过 fs_safe 重导出 niridesk-fs，供后端统一调用
 │   │       ├── polkit.rs         # 加固 Polkit (pkexec) 与有界子进程 I/O（env_clear 清空危险环境变量、超时杀除与 stdout/stderr 字节上限）
-│   │       └── hardware.rs / niri/ / audio.rs / brightness.rs / dbus_services.rs / sni_tray.rs / ai/ / capture/ / db/ / pam/ / telemetry.rs / wireless_battery/
+│   │       └── hardware.rs / niri/ / audio.rs / brightness/ / dbus_services.rs / sni_tray.rs / ai/ / capture/ / db/ / pam/ / telemetry.rs / wireless_battery/
 │   ├── niridesk-shell/    # 常驻空间守护进程（默认 VulkanFirst 渲染器 + StageUiResidencePolicy；src/backend/ 7 子模块 + src/daemon/ 11 子模块 + src/surfaces/ 含 rail/、quick_deck/、dynamic_island/、omniray/、notifications/、ai_drawer/ 等）
 │   ├── niridesk-studio/   # All-in-One 系统控制中枢（src/domains/ 11 个全模块化域目录 + 分段子标签工作区 + --tab/--card 深跳转 + --welcome/--oobe 向导）
 │   ├── niridesk-ctl/      # <0.5ms CLI 控制器（含 rail-reload、island、doctor --bundle）与模块化 src/monkey/（10 子模块）5 阶段 Chaos Monkey 压测套件
@@ -182,7 +182,7 @@ NiriDesk/
 | **`Super+Ctrl+I`** | 开关 Wayland 空闲唤醒锁 | `niridesk-ctl idle-toggle` |
 | **`Super+Ctrl+T`** | 切换壁纸播放列表 | `niridesk-ctl wallpaper` |
 | **`Super+Ctrl+R`** | 热重载桌面主题与跨应用配色 | `niridesk-ctl reload` |
-| **`XF86Audio*` / `XF86MonBrightness*`** | 锁屏可用的 PipeWire 音量/静音与 DDC/CI / 内建背光硬件亮度调节 | `niridesk-ctl volume ...` / `brightness ...` |
+| **`XF86Audio*` / `XF86MonBrightness*`** | 锁屏可用的 PipeWire 音量/静音与 所选屏幕亮度调节。多屏可在[亮度与护眼](docs/MAINTENANCE.md#逐屏亮度与快捷键)选择目标 | `niridesk-ctl volume ...` / `brightness ...` |
 | **`Super+\``** / **`Super+Ctrl+Shift+PgUp/PgDn`** | 切换至上一工作区 / 将整列移至上/下一工作区 | Niri `focus-workspace-previous` / `move-column-to-workspace-*` |
 | **`Super+,`** / **`Super+.`** / **`Super+Alt+C`** | 收入右侧窗口 / 移出底部窗口 / 居中所有可见列 | Niri `consume-window-into-column` / `expel-window-from-column` / `center-visible-columns` |
 

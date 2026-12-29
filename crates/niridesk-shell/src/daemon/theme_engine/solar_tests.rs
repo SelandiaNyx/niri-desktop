@@ -5,7 +5,7 @@ use super::*;
 use gio::prelude::*;
 use gtk4::prelude::*;
 use niridesk_ipc::{DaemonEvent, RailStyle};
-use niridesk_sys::{BrightnessBackend, BrightnessController, StateStore, UserDesktopState};
+use niridesk_sys::{BrightnessController, StateStore, UserDesktopState};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::backend::BackendHandle;
@@ -97,10 +97,7 @@ fn solar_transition_applies_css_and_retains_geometry_contract() {
             launch_runtime: None,
             cmd_tx,
             notif_sig_tx,
-            brightness: BrightnessController::spawn_with_backend(
-                BrightnessBackend::Unavailable,
-                Duration::ZERO,
-            ),
+            brightness: BrightnessController::unavailable(),
         };
         let (ui_tx, _ui_rx) = mpsc::unbounded_channel::<UiEvent>();
         let (event_tx, _) = broadcast::channel::<DaemonEvent>(64);

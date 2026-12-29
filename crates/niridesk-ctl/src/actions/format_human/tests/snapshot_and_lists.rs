@@ -236,6 +236,7 @@ fn state_snapshot_honors_embedded_locale_over_caller_locale() {
     assert!(zh_out.starts_with("NiriDesk 守护进程 PID=4294967295 运行=18446744073709551615ms "));
     assert!(zh_out.contains("主题=建筑蓝图（浅色）"));
     assert!(zh_out.contains("音量=65535%（静音）"));
+    assert!(zh_out.contains("亮度=未知 "));
     assert!(zh_out.contains("活跃浮层=Studio、AI 侧栏"));
     assert!(validate_single_language_copy(UiLocale::ZhCn, &zh_out).is_ok());
 
@@ -253,6 +254,7 @@ fn state_snapshot_honors_embedded_locale_over_caller_locale() {
     );
     assert!(en_out.contains("locale=en_US theme=NiriDesk Architectural(Dark)"));
     assert!(en_out.contains("surfaces=[]"));
+    assert!(en_out.contains("bright=unknown "));
     assert!(validate_single_language_copy(UiLocale::EnUs, &en_out).is_ok());
 }
 

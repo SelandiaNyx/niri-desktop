@@ -19,7 +19,6 @@ mod wallpaper_and_scrim;
 
 pub(super) use std::collections::HashMap;
 pub(super) use std::path::PathBuf;
-pub(super) use std::time::Duration;
 
 pub(super) use gio::prelude::*;
 pub(super) use gtk4::prelude::*;
@@ -29,7 +28,7 @@ pub(super) use niridesk_ipc::{
     RailStyle, ShellSurface, StudioTab, SurfaceAction, UiLocale,
 };
 pub(super) use niridesk_sys::{
-    AiSessionManager, BluetoothAdapterInfo, BluetoothDeviceInfo, BrightnessBackend,
+    AiSessionManager, BluetoothAdapterInfo, BluetoothDeviceInfo,
     BrightnessController, CpuTelemetry, DesktopAppEntry, GpuDeviceInfo, GpuEngineUtilization,
     GpuTelemetry, MemoryTelemetry, MprisPlaybackStatus, MprisTrackInfo, NetworkStatus,
     NewNotification, NiriWindow, NiriWindowLayout, NiriWorkspace, NotificationRule,

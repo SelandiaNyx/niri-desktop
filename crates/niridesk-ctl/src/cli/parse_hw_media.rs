@@ -92,7 +92,7 @@ pub(super) fn parse_brightness_command(
             let Some(raw) = rest.get(1) else {
                 return Err(CliParseError::InvalidArgument {
                     command: cmd.to_string(),
-                    reason: "missing target percent for 'brightness set <0..100>'".to_string(),
+                    reason: "missing target percent for 'brightness set <1..100>'".to_string(),
                 });
             };
             let trimmed = raw.trim();
@@ -104,10 +104,10 @@ pub(super) fn parse_brightness_command(
                     command: cmd.to_string(),
                     reason: format!("invalid brightness percent '{raw}'"),
                 })?;
-            if pct > 100 {
+            if !(1..=100).contains(&pct) {
                 return Err(CliParseError::InvalidArgument {
                     command: cmd.to_string(),
-                    reason: format!("brightness percent {pct} exceeds 100%"),
+                    reason: format!("brightness percent {pct} outside 1..=100%"),
                 });
             }
             Ok(CliCommand::BrightnessSet { percent: pct })

@@ -37,7 +37,8 @@ pub(super) fn install_deck_keyboard_controller(
     let win_weak = window.downgrade();
     let card_weak = targets.card.downgrade();
     let vs_weak = targets.audio_brightness.vol_scale.downgrade();
-    let bs_weak = targets.audio_brightness.bright_scale.downgrade();
+    let bs_weak = targets.audio_brightness.brightness.scale.downgrade();
+    let bs_key = targets.audio_brightness.brightness.key.clone();
     let sink_rev_weak = targets.audio_brightness.sink_revealer.downgrade();
     let sink_btn_weak = targets.audio_brightness.sink_expand_btn.downgrade();
     let apps_rev_weak = targets.audio_brightness.per_app_mixer.revealer.downgrade();
@@ -137,7 +138,7 @@ pub(super) fn install_deck_keyboard_controller(
                     && (focused == bs || focused.is_ancestor(&bs) || bs.is_ancestor(&focused))
                 {
                     if bs.is_sensitive() {
-                        let _ = ui_tx.send(UiEvent::StepBrightness(delta));
+                        let _ = ui_tx.send(UiEvent::StepBrightness(bs_key.get(), delta));
                     }
                     return glib::Propagation::Stop;
                 }

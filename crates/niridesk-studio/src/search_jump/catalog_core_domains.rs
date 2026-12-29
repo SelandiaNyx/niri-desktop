@@ -251,11 +251,11 @@ pub(super) const CORE_DOMAIN_CARDS: &[StaticCardSpec] = &[
     StaticCardSpec {
         tab: StudioTab::DisplayInput,
         card_id: "display-luminance",
-        zh: "硬件背光亮度与色温夜灯",
-        en: "Hardware Brightness & Kelvin Night Light",
-        sub_zh: "DDC/CI 硬件调光与 2500K 至 6500K 暖色护眼夜灯",
-        sub_en: "DDC/CI hardware luminance and 2500K-6500K warm night light",
-        kw: "brightness luminance ddc backlight night light kelvin 亮度 背光 夜灯 色温",
+        zh: "屏幕亮度与护眼夜灯",
+        en: "Screen Brightness & Night Light",
+        sub_zh: "逐屏调节、撤销、选择快捷键目标及夜灯色温",
+        sub_en: "Adjust each display, undo changes, choose a shortcut target and set night light",
+        kw: "display-luminance brightness luminance backlight ddc ddcutil night light kelvin hotkey shortcuts undo 亮度 背光 调光 快捷键 外接屏 多屏 撤销 夜灯 色温",
     },
     StaticCardSpec {
         tab: StudioTab::DisplayInput,

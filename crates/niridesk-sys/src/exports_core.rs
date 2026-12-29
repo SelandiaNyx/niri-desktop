@@ -36,7 +36,7 @@ pub use crate::audio_profiles::{
 };
 pub use crate::brightness::{
     BrightnessBackend, BrightnessController, BrightnessError, ddcutil_cli_available,
-    detect_brightness_backend,
+    BrightnessInventory, BrightnessReading, BrightnessDevice, BrightnessKey, BrightnessFeedback,
 };
 pub use crate::db::{
     AiConversationRow, AiMessageRow, AppFrecency, CalendarReminderRow, ClipboardRow,

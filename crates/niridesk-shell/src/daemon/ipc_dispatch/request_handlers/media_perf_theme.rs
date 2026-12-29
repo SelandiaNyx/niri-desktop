@@ -151,26 +151,78 @@ pub(super) fn handle_audio_overamp(
     }
 }
 
-pub(super) fn handle_brightness_step(
-    rc_coord: &Rc<RefCell<ShellCoordinator>>,
-    delta: i16,
-) -> DaemonResponse {
-    handle_ui_event(rc_coord, UiEvent::StepBrightness(delta));
-    let pct = rc_coord.borrow().model.snapshot.brightness_percent;
-    DaemonResponse::Ack {
-        message: format!("brightness={pct}%"),
+pub(super) fn brightness_unavailable() -> DaemonResponse {
+    DaemonResponse::Error {
+        code: ErrorCode::SubsystemUnavailable,
+        message: "brightness_unavailable".into(),
     }
 }
 
-pub(super) fn handle_brightness_set(
-    rc_coord: &Rc<RefCell<ShellCoordinator>>,
-    percent: u8,
+/// Resolve the Studio selection on the worker. The default client deadline
+/// is five seconds. A timeout drops the pending selection before replying.
+pub(super) fn review_brightness(
+    main: &Rc<RefCell<ShellCoordinator>>,
+    key: niridesk_sys::BrightnessKey,
+    select: bool,
+    mut reply: tokio::sync::oneshot::Sender<DaemonResponse>,
+) {
+    let guard = main.borrow();
+    let Some(rt) = guard
+        .backend
+        .launch_runtime
+        .as_ref()
+        .filter(|_| !guard.model.ephemeral)
+    else {
+        let _ = reply.send(brightness_unavailable());
+        return;
+    };
+    let worker = guard.backend.brightness.clone();
+    rt.spawn(async move {
+        let result = tokio::select! {
+            _ = reply.closed() => return,
+            result = tokio::time::timeout(std::time::Duration::from_secs(4), worker.review(key, select)) => result,
+        };
+        let response = if matches!(result, Ok(Ok(()))) {
+            let message = if select { "brightness_target_selected" } else { "brightness_refreshed" };
+            DaemonResponse::Ack { message: message.into() }
+        } else {
+            brightness_unavailable()
+        };
+        let _ = reply.send(response);
+    });
+}
+
+pub(super) fn handle_brightness(
+    main: &Rc<RefCell<ShellCoordinator>>,
+    action: crate::daemon::ui_events::brightness::Action,
 ) -> DaemonResponse {
-    handle_ui_event(rc_coord, UiEvent::SetBrightnessPercent(percent));
-    let pct = rc_coord.borrow().model.snapshot.brightness_percent;
-    DaemonResponse::Ack {
-        message: format!("brightness={pct}%"),
+    use crate::daemon::ui_events::brightness;
+    if matches!(action, brightness::Action::Set(0 | 101..)) {
+        return DaemonResponse::Error {
+            code: ErrorCode::InvalidArgument,
+            message: "brightness_range".into(),
+        };
     }
+    let target = main.borrow().model.brightness_live.target;
+    if let Err(issue) = brightness::request(main, target, action) {
+        let message = match issue {
+            niridesk_sys::BrightnessError::Ambiguous => "brightness_choose_target",
+            niridesk_sys::BrightnessError::Changed => "brightness_target_changed",
+            niridesk_sys::BrightnessError::Busy => "brightness_busy",
+            _ => "brightness_unavailable",
+        };
+        return DaemonResponse::Error {
+            code: ErrorCode::SubsystemUnavailable,
+            message: message.into(),
+        };
+    }
+    let g = main.borrow();
+    let message = if g.model.ephemeral {
+        format!("brightness={}%", g.model.snapshot.brightness_percent)
+    } else {
+        "brightness_change_queued".into()
+    };
+    DaemonResponse::Ack { message }
 }
 
 pub(super) fn handle_set_night_light(

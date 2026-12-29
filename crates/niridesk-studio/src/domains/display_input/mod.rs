@@ -161,7 +161,7 @@ pub fn build_display_input_domain(
     monitors_page.append(&canvas_card);
 
     // Sub-tab 2 ("lighting"): "display-luminance"
-    let lum_card = build_lighting_color_card(runtime, initial, loc);
+    let lum_card = build_lighting_color_card(runtime, initial, coord, loc);
     coord.register_card_in_subtab(
         "display-luminance",
         &pane.switch_to,

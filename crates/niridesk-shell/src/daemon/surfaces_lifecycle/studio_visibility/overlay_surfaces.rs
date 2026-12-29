@@ -78,12 +78,9 @@ impl ShellCoordinator {
                 self.quick_deck.update_anchor(&self.model);
                 self.quick_deck_anchor_dirty = false;
             }
-            if self.model.brightness_available {
-                let next_b = self.backend.brightness.get_percent();
-                if next_b != self.model.snapshot.brightness_percent {
-                    self.model.snapshot.brightness_percent = next_b;
-                    self.quick_deck_dirty = true;
-                }
+            // Opening the deck may refresh a local panel. DDC remains opt-in.
+            if self.model.brightness_live.result.as_ref().is_ok_and(|v| !v.device().is_external()) {
+                let _ = self.backend.brightness.refresh();
             }
             self.quick_deck.collapse_expanders();
             if self.quick_deck_dirty {

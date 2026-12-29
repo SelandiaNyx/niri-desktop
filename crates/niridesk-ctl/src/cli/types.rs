@@ -189,7 +189,7 @@ pub enum CliCommand {
     Rpc(DaemonRequest),
     /// Set absolute audio sink volume (`0..=150`) computed against current snapshot.
     VolumeSet { percent: u16 },
-    /// Set absolute display brightness (`0..=100`) computed against current snapshot.
+    /// Request an absolute level (`1..=100`) on the selected display.
     BrightnessSet { percent: u8 },
     /// Query and display current 4-stage performance profile & auto-game state.
     PerfStatus,

@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use niridesk_ipc::ShellStateSnapshot;
 use niridesk_sys::{
-    ArchPackageReport, AudioController, AudioSnapshot, BluetoothSnapshot, BrightnessController,
+    ArchPackageReport, AudioController, AudioSnapshot, BluetoothSnapshot,
     ConfigFilesManager, ConfigSnapshotMeta, ContainerVirtReport, CpuTopologyInfo, DefaultAppRole,
     DesktopAppEntry, DesktopSettingsKdl, GamingSchedulerStatus, HardwareMonitor, InputSettingsKdl,
     MangoHudStatus, NetworkStatus, NiriClient, NiriKeybind, NiriOutput, NiriSnapshotManager,
@@ -42,7 +42,6 @@ pub struct StudioInitialData {
     pub niri_version: Option<String>,
     pub niri_outputs: Vec<NiriOutput>,
     pub primary_output_name: Option<String>,
-    pub brightness_percent: u8,
     pub desktop_kdl: DesktopSettingsKdl,
     pub input_kdl: InputSettingsKdl,
     pub hidraw_devices: Option<Vec<niridesk_rgb::HidrawDeviceInfo>>,
@@ -150,7 +149,6 @@ pub struct StudioServices {
     pub(crate) workers: Arc<super::workers::StudioWorkers>,
     pub socket_path: PathBuf,
     pub audio: AudioController,
-    pub brightness: BrightnessController,
     pub niri: Option<NiriClient>,
     pub snapshot_mgr: NiriSnapshotManager,
     pub config_mgr: Arc<ConfigFilesManager>,

@@ -164,9 +164,6 @@ pub(super) fn handle_get_state_snapshot(
     rc_coord: &Rc<RefCell<ShellCoordinator>>,
 ) -> DaemonResponse {
     let mut guard = rc_coord.borrow_mut();
-    if guard.model.brightness_available {
-        guard.model.snapshot.brightness_percent = guard.backend.brightness.get_percent();
-    }
     guard.sync_snapshot_surfaces();
     DaemonResponse::StateSnapshot(Box::new(guard.model.snapshot.clone()))
 }

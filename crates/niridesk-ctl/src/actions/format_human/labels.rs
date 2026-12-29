@@ -64,11 +64,17 @@ pub(super) fn localize_preset_name(preset_id: &str, locale: UiLocale) -> String 
     }
 }
 
-/// The daemon accepts audio work before the native server can confirm it.
+/// The daemon accepts hardware work before a device can confirm it.
 /// Human output must not imply that a microphone has already been muted.
-pub(super) fn audio_result(raw: &str, locale: UiLocale) -> Option<&'static str> {
+pub(super) fn device_result(raw: &str, locale: UiLocale) -> Option<&'static str> {
     use niridesk_design::tr;
     Some(match raw {
+        "brightness_change_queued" => tr(locale, "亮度请求已入队，实际结果待确认", "Brightness request queued. Result pending."),
+        "brightness_choose_target" => tr(locale, "请在控制中心选择屏幕", "Choose a display in Studio"),
+        "brightness_target_changed" => tr(locale, "屏幕已更改，请重新选择", "Display changed. Select it again."),
+        "brightness_range" => tr(locale, "亮度范围为 1% 至 100%", "Choose a level from 1% to 100%"),
+        "brightness_busy" => tr(locale, "亮度调节忙，请稍后重试", "Display busy. Try again shortly."),
+        "brightness_unavailable" => tr(locale, "亮度调节不可用", "Brightness control unavailable"),
         "audio_change_queued" => tr(
             locale,
             "音频请求已入队，实际结果待确认",
@@ -86,7 +92,7 @@ pub(super) fn audio_result(raw: &str, locale: UiLocale) -> Option<&'static str> 
 pub(super) fn localize_ack_message(raw: &str, locale: UiLocale) -> String {
     let sanitized = sanitize_terminal_text(raw.trim());
     let trimmed = sanitized.as_str();
-    if let Some(message) = audio_result(trimmed, locale) {
+    if let Some(message) = device_result(trimmed, locale) {
         return message.to_owned();
     }
     match locale {

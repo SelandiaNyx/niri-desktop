@@ -5,7 +5,7 @@
 //! - **What this file owns**: Pure Rust assertions runnable without GTK initialization, display
 //!   servers, D-Bus, or `/dev/i2c-*` access.
 //! - **Explicitly does NOT touch**: Never spawns GTK widgets, never writes `night-light.json`,
-//!   never calls `BrightnessController::set_percent` on real hardware, never calls `env::set_var`,
+//!   never calls `BrightnessReading::set` on real hardware, never calls `env::set_var`,
 //!   and contains zero hardcoded host paths.
 
 use std::cell::RefCell;
@@ -30,7 +30,7 @@ type ClampCase = (f64, u8);
 type KelvinCase = (f64, u16);
 type PresetCase = (u16, u16);
 
-/// Mirrors private `MAX_BACKEND_LABEL_CHARS` in `lighting_color/mod.rs`.
+/// Mirrors private `MAX_BACKEND_LABEL_CHARS` in `lighting_color/brightness/row.rs`.
 const EXPECTED_MAX_BACKEND_LABEL_CHARS: usize = 96;
 
 /// Canonical 17 Unicode Bidi and invisible format scalar values (strictly ascending).

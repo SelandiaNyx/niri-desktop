@@ -33,10 +33,7 @@ fn four_way_dock_edge_reflow_studio_mod_i_and_notification_rules_are_exact() {
             launch_runtime: None,
             cmd_tx,
             notif_sig_tx,
-            brightness: BrightnessController::spawn_with_backend(
-                BrightnessBackend::Unavailable,
-                Duration::ZERO,
-            ),
+            brightness: BrightnessController::unavailable(),
         };
         let (ui_tx, _ui_rx) = mpsc::unbounded_channel::<UiEvent>();
         let (event_tx, _) = broadcast::channel::<DaemonEvent>(64);

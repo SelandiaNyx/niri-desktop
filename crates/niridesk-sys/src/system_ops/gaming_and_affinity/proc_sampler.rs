@@ -130,8 +130,15 @@ impl ProcessSampler {
 
     /// Sample live processes directly from `/proc`, returning `(top_by_cpu, top_by_mem)`.
     pub fn sample_top_processes(&mut self, limit: usize) -> (Vec<ProcessEntry>, Vec<ProcessEntry>) {
-        let mut entries = self.collect_all_processes();
+        Self::rank_sample(self.collect_all_processes(), limit)
+    }
 
+    // Both rankings must cover the same instant. A second /proc walk can
+    // lose short-lived processes or see a recycled PID.
+    pub(super) fn rank_sample(
+        mut entries: Vec<ProcessEntry>,
+        limit: usize,
+    ) -> (Vec<ProcessEntry>, Vec<ProcessEntry>) {
         let mut cpu_order: Vec<usize> = (0..entries.len()).collect();
         cpu_order.sort_unstable_by(|&a, &b| cmp_process_by_cpu_desc(&entries[a], &entries[b]));
         let by_cpu: Vec<ProcessEntry> = cpu_order

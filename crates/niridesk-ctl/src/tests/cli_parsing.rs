@@ -565,3 +565,13 @@ fn subcommand_parsers_reject_empty_workspace_flag_trailing_media_args_and_invali
         other => panic!("expected Doctor command, got {other:?}"),
     }
 }
+
+#[test]
+fn absolute_brightness_requires_a_visible_level() {
+    for level in ["0","0%","101","255%"] {
+        assert!(parse_cli_request(["brightness", "set", level]).is_err());
+    }
+    for level in ["1%","100"] {
+        assert!(parse_cli_request(["brightness", "set", level]).is_ok());
+    }
+}

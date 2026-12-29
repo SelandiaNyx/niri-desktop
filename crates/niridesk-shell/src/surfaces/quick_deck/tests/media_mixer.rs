@@ -440,8 +440,8 @@ fn quick_deck_overamp_weak_ref_and_slider_clamping() {
         deck.sync_from_model(&model);
         assert_eq!(deck.audio_brightness.vol_scale.value(), 150.0);
         assert_eq!(deck.audio_brightness.vol_value_label.text().as_str(), "150%");
-        assert_eq!(deck.audio_brightness.bright_scale.value(), 1.0);
-        assert_eq!(deck.audio_brightness.bright_value_label.text().as_str(), "1%");
+        assert_eq!(deck.audio_brightness.brightness.scale.value(), 1.0);
+        assert_eq!(deck.audio_brightness.brightness.label.text().as_str(), "0%");
 
         deck.audio_brightness.overamp_btn.emit_clicked();
         assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::SetOveramp(true))));
@@ -536,3 +536,45 @@ fn quick_deck_untrusted_sink_preserves_raw_id_and_copy_purity() {
     });
 }
 
+
+#[test]
+fn deck_reads_only_on_demand_and_pins_the_display_of_slider_events() {
+    crate::run_on_gtk_test_thread(move || {
+        if !crate::init_gtk_test_display() {
+            return;
+        }
+        let store = StateStore::open_in_memory().unwrap();
+        let mut m = ShellModel::new(true, store, UserDesktopState::default());
+        m.ephemeral = false;
+        m.brightness_available = false;
+        m.snapshot.brightness_percent = u8::MAX;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sup = std::rc::Rc::new(std::cell::Cell::new(true));
+        let controls = super::super::brightness_controls::Controls::build(&tx, &sup);
+        controls.sync(&m);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(controls.label.text(), "—");
+        assert!(!controls.scale.is_sensitive());
+        controls.read.emit_clicked();
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::RefreshBrightness)));
+        m.brightness_live.result = Err(niridesk_sys::BrightnessError::Ambiguous);
+        controls.sync(&m);
+        controls.read.emit_clicked();
+        assert!(
+            matches!(rx.try_recv(), Ok(UiEvent::OpenStudioCard { card_id, .. }) if card_id == "display-luminance")
+        );
+        m.brightness_available = true;
+        m.brightness_live.target = Some([12; 32]);
+        m.snapshot.brightness_percent = 32;
+        controls.sync(&m);
+        assert!(rx.try_recv().is_err());
+        assert!(controls.scale.is_sensitive());
+        sup.set(false);
+        controls.scale.set_value(50.0);
+        assert!(
+            matches!(rx.try_recv(), Ok(UiEvent::SetBrightnessPercent(Some(key), 50)) if key == [12;32])
+        );
+        // A change of slider position cannot substitute for a hardware receipt.
+        assert_eq!(controls.label.text(), "32%");
+    });
+}

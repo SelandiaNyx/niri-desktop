@@ -118,6 +118,7 @@ impl ControlsAndActionsSection {
     /// Synchronize Volume, Network, Bluetooth, Wireless Battery, Perf Mode, Notifications,
     /// and AI / Deck action buttons from `model`.
     pub fn sync_from_model(&self, model: &ShellModel, loc: UiLocale) {
+        self.brightness_key.set(model.brightness_live.target);
         self.brightness_state.set((
             model.snapshot.brightness_percent,
             model.brightness_available,

@@ -286,20 +286,19 @@ pub(super) async fn handle_mock_request(
         DaemonRequest::SetAudioOveramp { enabled } => DaemonResponse::Ack {
             message: format!("audio_overamp={enabled}"),
         },
+        DaemonRequest::BrightnessTarget { .. } => DaemonResponse::Error {
+            code: ErrorCode::SubsystemUnavailable, message: "brightness_unavailable".into(),
+        },
         DaemonRequest::BrightnessStep { delta } => {
             let next = (i32::from(guard.snapshot.brightness_percent) + i32::from(delta))
                 .clamp(1, 100) as u8;
             guard.snapshot.brightness_percent = next;
-            DaemonResponse::Ack {
-                message: format!("brightness={next}%"),
-            }
+            DaemonResponse::Ack { message: format!("brightness={next}%") }
         }
         DaemonRequest::BrightnessSet { percent } => {
             let next = percent.min(100);
             guard.snapshot.brightness_percent = next;
-            DaemonResponse::Ack {
-                message: format!("brightness={next}%"),
-            }
+            DaemonResponse::Ack { message: format!("brightness={next}%") }
         }
         DaemonRequest::SetNightLight { enabled, kelvin } => {
             guard.night_light_enabled = enabled;

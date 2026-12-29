@@ -68,7 +68,6 @@ impl StudioServices {
         let socket_path = self.socket_path.clone();
         let niri = self.niri.clone();
         let audio = self.audio.clone();
-        let brightness = self.brightness.clone();
         let hw_monitor = Arc::clone(&self.hw_monitor);
         let proc_sampler = Arc::clone(&self.process_sampler);
         let niri_root = self.niri_root_config.clone();
@@ -80,7 +79,6 @@ impl StudioServices {
                 &socket_path,
                 niri.as_ref(),
                 &audio,
-                &brightness,
                 &hw_monitor,
                 &proc_sampler,
                 &niri_root,

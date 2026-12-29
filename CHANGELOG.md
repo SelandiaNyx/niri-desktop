@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Display brightness
+
+- Studio now lists individual displays, reads external levels on request, restores exact prior levels when safe and lets users choose a session shortcut target. Missing optional tools use the package review flow.
+- The shell reports confirmed levels, keeps unknown values distinct from 100% and discards stale gestures. External controls use only the verified adapter. Absolute requests accept 1–100%.
+- Fixed a layer monitor query on non-layer GTK windows. Ranking tests now compare CPU and memory results from the same process sample.
+
 ### Boot entries and Bluetooth settings
 
 - Read generated GRUB menus without rewriting them. Review a verified systemd-boot entry, change the default through the system helper and undo it before leaving the session.

@@ -44,10 +44,7 @@ fn desktop_mode_reports_subrequest_errors_retains_snapshot_on_partial_undo_and_p
             launch_runtime: None,
             cmd_tx,
             notif_sig_tx,
-            brightness: BrightnessController::spawn_with_backend(
-                BrightnessBackend::Unavailable,
-                Duration::ZERO,
-            ),
+            brightness: BrightnessController::unavailable(),
         };
         let (ui_tx, _ui_rx) = mpsc::unbounded_channel::<UiEvent>();
         let (event_tx, _) = broadcast::channel::<DaemonEvent>(16);
@@ -210,10 +207,7 @@ fn hidden_drawers_defer_sync_rail_reports_strip_rebuild_and_desktop_mode_suppres
             launch_runtime: None,
             cmd_tx,
             notif_sig_tx,
-            brightness: BrightnessController::spawn_with_backend(
-                BrightnessBackend::Unavailable,
-                Duration::ZERO,
-            ),
+            brightness: BrightnessController::unavailable(),
         };
         let (ui_tx, _ui_rx) = mpsc::unbounded_channel::<UiEvent>();
         let (event_tx, _) = broadcast::channel::<DaemonEvent>(16);
@@ -311,10 +305,7 @@ fn dynamic_island_daemon_lifecycle_click_promote_sibling_exclusion_and_stage_pro
             launch_runtime: None,
             cmd_tx,
             notif_sig_tx,
-            brightness: BrightnessController::spawn_with_backend(
-                BrightnessBackend::Unavailable,
-                Duration::ZERO,
-            ),
+            brightness: BrightnessController::unavailable(),
         };
         let (ui_tx, _ui_rx) = mpsc::unbounded_channel::<UiEvent>();
         let (event_tx, _) = broadcast::channel::<DaemonEvent>(16);
@@ -420,10 +411,7 @@ fn desktop_mode_delegates_osd_to_stage_without_waking_gtk_osd() {
             launch_runtime: None,
             cmd_tx,
             notif_sig_tx,
-            brightness: BrightnessController::spawn_with_backend(
-                BrightnessBackend::Unavailable,
-                Duration::ZERO,
-            ),
+            brightness: BrightnessController::unavailable(),
         };
         let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
         let (event_tx, _event_rx) = broadcast::channel(32);

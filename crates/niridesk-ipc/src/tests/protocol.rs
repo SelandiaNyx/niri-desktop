@@ -160,6 +160,7 @@ fn sample_requests() -> Vec<DaemonRequest> {
         DaemonRequest::WorkspaceClearName { workspace: Some("2".to_string()) },
         DaemonRequest::ToggleOverview,
         DaemonRequest::ReloadLanguage,
+        DaemonRequest::BrightnessTarget { key: [17; 32], select: true },
     ];
 
     for tab in StudioTab::ALL {
@@ -432,12 +433,14 @@ fn protocol_one_legacy_language_frames_are_unchanged_and_reload_is_appended() {
     // Captured fixed-width protocol-1 discriminants. Compare actual transport
     // bytes both ways, not just a round trip through the same current enum.
     assert_eq!(PROTOCOL_VERSION, 1);
+    let target_bytes = [&[62, 0, 0, 0][..], &[17; 32], &[1]].concat();
     for (request, payload) in [
         (DaemonRequest::SetLocale { locale: UiLocale::EnUs }, &[15, 0, 0, 0, 1, 0, 0, 0][..]),
         (DaemonRequest::Ping, &[42, 0, 0, 0]),
         (DaemonRequest::SetClockTimezone { sync_with_system: true, timezone: None }, &[46, 0, 0, 0, 1, 0]),
         (DaemonRequest::ToggleOverview, &[60, 0, 0, 0]),
         (DaemonRequest::ReloadLanguage, &[61, 0, 0, 0]),
+        (DaemonRequest::BrightnessTarget { key: [17; 32], select: true }, &target_bytes),
     ] {
         let mut expected = vec![b'N', b'D', 1, 1, payload.len() as u8, 0, 0, 0];
         expected.extend_from_slice(payload);

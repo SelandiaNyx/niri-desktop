@@ -99,9 +99,9 @@ pub(super) fn handle_surface_and_niri_event(
                         guard.quick_deck.update_anchor(&guard.model);
                         guard.quick_deck_anchor_dirty = false;
                     }
-                    if guard.model.brightness_available {
-                        guard.model.snapshot.brightness_percent =
-                            guard.backend.brightness.get_percent();
+                    // Opening the deck may refresh a local panel. DDC remains opt-in.
+                    if guard.model.brightness_live.result.as_ref().is_ok_and(|v| !v.device().is_external()) {
+                        let _ = guard.backend.brightness.refresh();
                     }
                     guard.quick_deck.collapse_expanders();
                     match section {

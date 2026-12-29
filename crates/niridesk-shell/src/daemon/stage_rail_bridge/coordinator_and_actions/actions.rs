@@ -212,7 +212,8 @@ pub(crate) fn handle_stage_rail_action(
             handle_ui_event(rc_coord, UiEvent::StepVolume(i16::from(delta_pct)));
         }
         StageRailAction::StepBrightness { delta_pct } => {
-            handle_ui_event(rc_coord, UiEvent::StepBrightness(i16::from(delta_pct)));
+            let key = rc_coord.borrow().model.brightness_live.target;
+            handle_ui_event(rc_coord, UiEvent::StepBrightness(key, i16::from(delta_pct)));
         }
         StageRailAction::ToggleMute => {
             handle_ui_event(rc_coord, UiEvent::ToggleMute);

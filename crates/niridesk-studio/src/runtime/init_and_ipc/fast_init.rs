@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use niridesk_ipc::{ShellStateSnapshot, default_socket_path};
 use niridesk_sys::{
     AppearanceConfigFile, ArchPackageReport, AudioController, AudioSnapshot, BluetoothSnapshot,
-    BrightnessController, ConfigFilesManager, ContainerVirtReport, CpuTopologyInfo,
+    ConfigFilesManager, ContainerVirtReport, CpuTopologyInfo,
     DesktopSettingsKdl, GamingSchedulerStatus, InputSettingsKdl, LanguageConfigFile,
     MangoHudPosition, MangoHudPreset, MangoHudStatus, NiriClient, NiriSnapshotManager,
     PerfOrchestrator, PerfPolicyConfig, RemoteSecurityReport, ScreenRecorderController,
@@ -36,8 +36,6 @@ impl StudioRuntime {
     }
 
     pub(crate) fn prepare_in(read_only_mode: bool, workers: Arc<StudioWorkers>) -> PreparedStudio {
-        let tokio_rt = &workers.tokio_rt;
-
         let state_dir = state_root_dir();
         let user_state = load_user_desktop_state();
         let app_file = AppearanceConfigFile::load_from(&AppearanceConfigFile::default_path());
@@ -47,15 +45,6 @@ impl StudioRuntime {
         let socket_path = default_socket_path();
         let niri = NiriClient::from_env().ok();
         let audio = AudioController::new(app_file.audio_overamp);
-
-        let brightness = {
-            let _guard = tokio_rt.enter();
-            if read_only_mode {
-                BrightnessController::unavailable()
-            } else {
-                BrightnessController::spawn_auto()
-            }
-        };
 
         // The launch directory may contain an unrelated project or an
         // untrusted checkout. Even the first launch without a config must
@@ -153,7 +142,6 @@ impl StudioRuntime {
             niri_version: None,
             niri_outputs: Vec::new(),
             primary_output_name: None,
-            brightness_percent: brightness.get_percent(),
             desktop_kdl,
             input_kdl,
             hidraw_devices: None,
@@ -228,7 +216,6 @@ impl StudioRuntime {
             workers,
             socket_path,
             audio,
-            brightness,
             niri,
             snapshot_mgr,
             config_mgr,

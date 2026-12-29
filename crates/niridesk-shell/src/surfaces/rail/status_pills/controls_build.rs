@@ -28,6 +28,7 @@ pub(in crate::surfaces::rail) struct ControlsAndActionsSection {
     pub vol_btn: gtk4::Button,
     pub vol_icon: gtk4::Image,
     pub volume_state: Rc<Cell<(u16, bool)>>,
+    pub brightness_key: Rc<Cell<Option<niridesk_sys::BrightnessKey>>>,
     pub brightness_state: Rc<Cell<(u8, bool)>>,
     pub net_btn: gtk4::Button,
     pub net_icon: gtk4::Image,
@@ -65,6 +66,7 @@ pub(in crate::surfaces::rail) fn build_controls_and_actions(
         model.snapshot.audio_volume_percent,
         model.audio.overamp_enabled,
     )));
+    let brightness_key = Rc::new(Cell::new(model.brightness_live.target));
     let brightness_state = Rc::new(Cell::new((
         model.snapshot.brightness_percent,
         model.brightness_available,
@@ -306,6 +308,7 @@ pub(in crate::surfaces::rail) fn build_controls_and_actions(
     {
         let tx = ui_tx.clone();
         let bright_state = Rc::clone(&brightness_state);
+        let key = brightness_key.clone();
         let scroll = gtk4::EventControllerScroll::new(
             gtk4::EventControllerScrollFlags::VERTICAL
                 | gtk4::EventControllerScrollFlags::DISCRETE,
@@ -314,7 +317,7 @@ pub(in crate::surfaces::rail) fn build_controls_and_actions(
             let (cur_b, available) = bright_state.get();
             if let Some((next_b, delta)) = resolve_brightness_scroll_step(dy, cur_b, available) {
                 bright_state.set((next_b, available));
-                let _ = tx.send(UiEvent::StepBrightness(delta));
+                let _ = tx.send(UiEvent::StepBrightness(key.get(), delta));
                 return glib::Propagation::Stop;
             }
             if available && dy.abs() >= 0.05 {
@@ -333,6 +336,7 @@ pub(in crate::surfaces::rail) fn build_controls_and_actions(
         vol_btn,
         vol_icon,
         volume_state,
+        brightness_key,
         brightness_state,
         net_btn,
         net_icon,
