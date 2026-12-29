@@ -67,6 +67,7 @@ const COLUMN_MIGRATIONS: [ColumnMigration; 6] = [
 
 impl StateStore {
     pub(super) fn begin_immediate(&self) -> Result<ImmediateTxGuard<'_>, StoreError> {
+        self.verify_database()?;
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         Ok(ImmediateTxGuard {
             conn: &self.conn,
@@ -78,15 +79,18 @@ impl StateStore {
     /// DB/WAL/SHM permissions, and symlink rejection.
     pub fn open_wal(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
-        prepare_wal_db_path(path)?;
+        let db_identity = Some(prepare_wal_db_path(path)?);
         let conn = open_sqlite_wal_connection(path)?;
         let store = Self {
             conn,
             max_clipboard_entries: MAX_CLIPBOARD_ENTRIES,
             db_path: Some(path.to_path_buf()),
+            db_identity,
             blob_dir: Some(clipboard_blob_dir_for_db(path)),
         };
+        store.verify_database()?;
         store.configure_and_migrate()?;
+        store.verify_database()?;
         tighten_wal_file_modes(path)?;
         Ok(store)
     }
@@ -98,6 +102,7 @@ impl StateStore {
             conn,
             max_clipboard_entries: MAX_CLIPBOARD_ENTRIES,
             db_path: None,
+            db_identity: None,
             blob_dir: None,
         };
         store.configure_and_migrate()?;
@@ -231,6 +236,17 @@ impl StateStore {
              CREATE INDEX IF NOT EXISTS idx_notification_rules_pos
                  ON notification_rules(position ASC);
 
+             CREATE TABLE IF NOT EXISTS notification_rule_revision (
+                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                 generation INTEGER NOT NULL CHECK (generation > 0),
+                 undo_tag TEXT
+             );
+             CREATE TABLE IF NOT EXISTS notification_rule_undo (
+                 id TEXT PRIMARY KEY,
+                 position INTEGER NOT NULL UNIQUE,
+                 rule_json TEXT NOT NULL
+             );
+
              CREATE TABLE IF NOT EXISTS calendar_reminders (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  date_ymd TEXT NOT NULL,
@@ -249,7 +265,12 @@ impl StateStore {
             self.ensure_static_column(mig)?;
         }
 
-        self.migrate_inline_clipboard_blobs()?;
+        // Externalization is an optional storage optimization. A failed
+        // backup rolls back the batch. It must never disable unrelated
+        // notification rules, history or inline clipboard reads.
+        if self.migrate_inline_clipboard_blobs().is_err() {
+            tracing::warn!("clipboard migration deferred, retaining existing rows");
+        }
         self.gc_orphan_blobs();
 
         Ok(())

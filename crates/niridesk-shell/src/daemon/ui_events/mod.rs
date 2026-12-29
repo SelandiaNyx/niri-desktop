@@ -94,14 +94,6 @@ pub(super) fn apply_perf_state_change(
         .send(BackendCommand::ApplyPerfMode { mode, auto_enabled });
 }
 
-pub(super) fn persist_night_light_json<T: serde::Serialize>(nl: &T) {
-    let path = niridesk_sys::state_root_dir().join("night-light.json");
-    if let Ok(mut json) = serde_json::to_string_pretty(nl) {
-        json.push('\n');
-        let _ = niridesk_sys::fs_safe::atomic_write_bytes_strict(&path, json.as_bytes(), 0o600, true);
-    }
-}
-
 pub(super) fn retire_polkit_locked(guard: &mut ShellCoordinator) -> (u64, gtk4::ApplicationWindow) {
     let _ = guard.polkit.clear_prompt_state();
     guard.open_interactive.remove("niridesk-polkit");

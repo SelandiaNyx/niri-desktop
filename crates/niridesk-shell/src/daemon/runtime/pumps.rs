@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use super::prewarm::prewarm_overlay_surfaces_async;
 use super::sanitize::extract_panic_message;
 use crate::daemon::ShellCoordinator;
-use crate::daemon::ipc_dispatch::{MainLoopIpcCall, handle_ipc_request};
+use crate::daemon::ipc_dispatch::{MainLoopIpcCall, handle_ipc_call};
 use crate::daemon::ui_events::handle_ui_event;
 use crate::state::UiEvent;
 
@@ -108,20 +108,22 @@ pub(super) fn spawn_ipc_call_pump(
         }
         let mut batch = 0u8;
         while let Some(call) = rx_ipc.recv().await {
+            let mut reply = Some(call.reply_tx);
             let resp = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                handle_ipc_request(&coord_ipc, call.request)
+                handle_ipc_call(&coord_ipc, call.request, &mut reply)
             })) {
                 Ok(r) => r,
                 Err(payload) => {
                     let msg = extract_panic_message(payload.as_ref(), "internal handler panic");
                     tracing::error!(panic = %msg, "recovered from panic inside IPC handler");
-                    DaemonResponse::Error {
+                    Some(DaemonResponse::Error {
                         code: ErrorCode::InternalError,
                         message: msg,
-                    }
+                    })
                 }
             };
-            if call.reply_tx.send(resp).is_err() {
+            if let (Some(tx), Some(resp)) = (reply, resp)
+                && tx.send(resp).is_err() {
                 tracing::trace!("IPC client dropped before receiving main-loop RPC reply");
             }
             batch = batch.saturating_add(1);

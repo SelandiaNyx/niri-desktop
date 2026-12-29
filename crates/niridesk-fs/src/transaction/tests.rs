@@ -231,3 +231,62 @@ fn directory_replacement_is_detected_before_publication() {
     assert_eq!(fs::read(root.0.join("moved/edit")).unwrap(), b"old");
     assert!(!root.0.join("first/edit").exists());
 }
+
+#[test]
+fn private_creation_never_opens_or_overwrites_a_racing_destination() {
+    let root = Scratch::new();
+    let directory = root.open();
+    let name = OsStr::new("state");
+    let path = root.0.join(name);
+    directory.create_private(name, b"first").unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(
+        directory
+            .create_private(name, b"second")
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"first");
+    symlink(&path, root.0.join("alias")).unwrap();
+    assert!(
+        directory
+            .create_private(OsStr::new("alias"), b"third")
+            .is_err()
+    );
+    assert!(
+        directory
+            .create_private(OsStr::new("../state"), b"fourth")
+            .is_err()
+    );
+    assert_eq!(fs::read_dir(&root.0).unwrap().count(), 2);
+    fs::set_permissions(&root.0, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(directory.create_private(OsStr::new("new"), b"").is_err());
+}
+
+#[test]
+fn finished_sibling_is_published_only_once_with_its_recorded_identity() {
+    let root = Scratch::new();
+    let directory = root.open();
+    let from = OsStr::new("stage");
+    let to = OsStr::new("backup");
+    directory.create_private(from, b"ok").unwrap();
+    let stamp = directory.read(from, 2).unwrap().unwrap().stamp;
+    let id = (stamp.dev, stamp.ino);
+    assert!(directory.publish_private_sibling(from, to, (0, 0)).is_err());
+    assert!(
+        directory
+            .publish_private_sibling(from, OsStr::new("../backup"), id)
+            .is_err()
+    );
+    directory.publish_private_sibling(from, to, id).unwrap();
+    directory.create_private(from, b"bad").unwrap();
+    let second = directory.read(from, 3).unwrap().unwrap().stamp;
+    assert!(
+        directory
+            .publish_private_sibling(from, to, (second.dev, second.ino))
+            .is_err()
+    );
+    assert_eq!(fs::read(root.0.join(to)).unwrap(), b"ok");
+    assert_eq!(fs::read(root.0.join(from)).unwrap(), b"bad");
+}

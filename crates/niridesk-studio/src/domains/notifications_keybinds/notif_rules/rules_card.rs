@@ -1,14 +1,14 @@
 //! Card `"notif-rules"` shell, DND/Clear-History IPC header actions, and new-rule creation form
 //! for `notifications_keybinds::notif_rules`.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::{DaemonRequest, DaemonResponse, IpcClient, UiLocale};
-use niridesk_sys::{NotificationRule, clear_notification_history_from, default_state_db_path};
+use niridesk_sys::{clear_notification_history_from, default_state_db_path};
 
 use super::super::{RefreshHistoryHook, set_flow_children_unfocusable};
 use super::helpers::{action_choices, format_dnd_button_label, validate_notification_regex};
@@ -278,8 +278,6 @@ pub(in crate::domains::notifications_keybinds) fn build_notification_rules_card(
     rules_hdr.append(&btn_dnd);
     rules_hdr.append(&btn_clear);
 
-    let rules_state: Rc<RefCell<Vec<NotificationRule>>> =
-        Rc::new(RefCell::new(initial.notification_rules.clone()));
     let rules_busy = Rc::new(Cell::new(false));
 
     // Compact inset form for creating new rules.
@@ -375,7 +373,7 @@ pub(in crate::domains::notifications_keybinds) fn build_notification_rules_card(
     let default_rules_hint = tr(
         loc,
         "规则按顺序自上而下匹配，首条命中的启用规则立即生效。",
-        "Rules evaluate top-to-bottom; the first matching enabled rule takes effect.",
+        "Rules run from top to bottom. The first enabled match takes effect.",
     );
     let rules_status_lbl = gtk4::Label::new(Some(default_rules_hint));
     rules_status_lbl.add_css_class("nd-caption");
@@ -427,7 +425,7 @@ pub(in crate::domains::notifications_keybinds) fn build_notification_rules_card(
                 let base = tr(
                     loc,
                     "正则表达式语法无效，请检查括号、转义符或不支持的扩展语法。",
-                    "Invalid regular expression syntax; check brackets, escapes, or unsupported extensions.",
+                    "Invalid regular expression. Check brackets, escapes and unsupported extensions.",
                 );
                 let safe = sanitize_rule_display_text(&err, RULE_ERROR_MAX_CHARS);
                 if safe.is_empty() {
@@ -453,7 +451,9 @@ pub(in crate::domains::notifications_keybinds) fn build_notification_rules_card(
         NotifRulesUi {
             rules_card: &rules_card,
             ro_tip,
-            rules_state: &rules_state,
+            preview: &initial.notification_rules,
+            form: &form_box,
+            body: &rules_body,
             rules_busy: &rules_busy,
             name_entry: &name_entry,
             app_entry: &app_entry,

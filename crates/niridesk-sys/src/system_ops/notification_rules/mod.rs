@@ -1,13 +1,14 @@
 //! SwayNC-compatible per-application notification rule engine (`NotificationRuleEngine`)
 //! backed by a pure-Rust bounded-backtracking regex evaluator, quiet-hours DND schedule, and
-//! SQLite/JSON persistence.
+//! versioned SQLite persistence.
 //!
 //! - **Submodule layout**:
-//!   - `regex_vm.rs` — Bounded-backtracking AST regex parser/evaluator & validator.
-//!   - `engine.rs` — Rule types, SwayNC JSON import, SQLite/JSON persistence, evaluation & silence helpers.
+//!   - `regex_vm/` — Bounded-backtracking AST regex parser/evaluator & validator.
+//!   - `engine.rs` — Rule types, SwayNC JSON import, evaluation and silence helpers.
+//!   - `snapshot.rs` — Legacy JSON import, field preservation and conditional save/undo.
 //!   - `dnd_schedule.rs` — Fault-isolated quiet-hours schedule configuration (`dnd_schedule.json`).
 //!   - `tests.rs` — Unit & fuzz tests for regex bounds, rule matching, persistence & DND wrap-around.
-//! - **Managed paths & APIs**: `StateStore` (`notification_rules` SQLite table), fallback
+//! - **Managed paths & APIs**: `StateStore` (`notification_rules` SQLite table), first-use import of
 //!   `$XDG_STATE_HOME/niridesk/notification_rules.json`, `$XDG_STATE_HOME/niridesk/dnd_schedule.json`,
 //!   and SwayNC `notification-visibility` JSON import (`from_swaync_json`).
 //! - **Explicitly does NOT touch**: D-Bus notification daemon socket ownership, notification
@@ -21,6 +22,8 @@ mod dnd_schedule;
 mod engine;
 mod regex_vm;
 mod sanitize;
+mod snapshot;
+pub use snapshot::NotificationRulesSnapshot;
 
 pub use dnd_schedule::{
     DndScheduleConfig, default_dnd_schedule_path, load_dnd_schedule_from, save_dnd_schedule_to,

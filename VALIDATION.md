@@ -50,6 +50,8 @@ NiriDesk 采用多层确定性验证门禁，所有检查均可在不干扰宿�
 - 在临时状态目录检查队列满载、关闭时顺序写入、通知连续替换和写入中止。分别验证到期、主动关闭与撤销动作。对话测试只连接回环模拟服务，覆盖接收地址切换、旧历史、分页、重定向、提前取消、过长回复与保存失败。
 - 在独立总线、临时运行目录和嵌套 Niri 下运行 Shell 界面测试。无图形环境时部分控件测试会跳过。以两扇隔离窗口检查原窗口粘贴、切换后不注入按键、带隐私标记的选区不进入片段、普通片段取当前选区。所有文本使用合成数据。
 - 初次打开启动器时验证首个字符确实进入搜索框。检查图标解码后不改变选择，切换语言后无旧语言的隐藏提示。冷会话性能另按第 2 节记录。
+- 在全新私有目录运行 `cargo test --offline -p niridesk-sys --lib db::`。用独立进程争抢写锁，在旧读者持有事务时验证在线备份包括最新已提交记录。检查错误长度、错误文件摘要、无效文本和索引计划。运行 `cargo test --offline -p niridesk-sys --lib notification_rules` 覆盖旧 JSON、删除最后一条、撤销和过期编辑。
+- 在隔离图形会话运行 `cargo test --offline -p niridesk-studio notif_rules -- --nocapture` 和 `cargo test --offline -p niridesk-shell --lib solar_transition_applies_css_and_retains_geometry_contract -- --nocapture --test-threads=1`。分别核对 `RULES_GTK_COMPLETED` 与 `SHELL_SOLAR_GTK_COMPLETED`，缺少标记时不能计入界面实测。
 
 ## 2. 5 阶段确定性 Chaos Monkey 压测套件 (`niridesk-ctl monkey`)
 

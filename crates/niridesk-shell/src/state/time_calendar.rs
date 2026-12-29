@@ -33,40 +33,87 @@ pub fn format_bytes_human(bytes: usize) -> String {
     }
 }
 
-static CLOCK_TZ_OVERRIDE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+/// Prepared before GTK startup or by the storage worker. A single rail
+/// reflow may read the clock for GTK and Stage several times. Never resolve
+/// /etc/localtime or stat zoneinfo files in those projection functions.
+#[derive(Clone)]
+pub(crate) struct ClockZone {
+    pub selected: Option<String>,
+    zone: glib::TimeZone,
+}
 
-fn clock_tz_slot() -> &'static RwLock<Option<String>> {
+impl ClockZone {
+    pub(crate) fn system() -> Self {
+        let system = read_system_timezone();
+        let zone = if is_valid_iana_timezone(&system) {
+            glib::TimeZone::new(Some(&system))
+        } else {
+            glib::TimeZone::local()
+        };
+        Self {
+            selected: None,
+            zone,
+        }
+    }
+
+    pub(crate) fn custom(name: &str) -> Option<Self> {
+        // The validator rejects control characters and invisible whitespace
+        // before allowing plain ASCII spaces around an IANA identifier.
+        if !is_valid_iana_timezone(name) {
+            return None;
+        }
+        let name = name.trim_matches(' ');
+        Some(Self {
+            selected: Some(name.to_owned()),
+            zone: glib::TimeZone::new(Some(name)),
+        })
+    }
+
+    pub(crate) fn install(self) -> bool {
+        let Ok(mut guard) = clock_tz_slot().write() else {
+            return false;
+        };
+        let changed = guard.as_ref().is_none_or(|previous| {
+            previous.selected != self.selected
+                || previous.zone.identifier() != self.zone.identifier()
+        });
+        *guard = Some(self);
+        changed
+    }
+}
+
+static CLOCK_TZ_OVERRIDE: OnceLock<RwLock<Option<ClockZone>>> = OnceLock::new();
+
+fn clock_tz_slot() -> &'static RwLock<Option<ClockZone>> {
     CLOCK_TZ_OVERRIDE.get_or_init(|| RwLock::new(None))
 }
 
 /// Update the in-process clock display timezone override (`None` = follow live OS timezone).
 /// Does NOT touch the process `TZ` environment variable so spawned child apps always inherit OS time.
 pub fn set_clock_timezone_override(tz: Option<String>) {
-    let clean = tz
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && is_valid_iana_timezone(s));
-    if let Ok(mut guard) = clock_tz_slot().write() {
-        *guard = clean;
-    }
+    tz.as_deref()
+        .and_then(ClockZone::custom)
+        .unwrap_or_else(ClockZone::system)
+        .install();
 }
 
 /// Return the active independent clock timezone override, or `None` when synced with OS timezone.
 pub fn current_clock_timezone_override() -> Option<String> {
-    clock_tz_slot().read().ok().and_then(|g| g.clone())
+    clock_tz_slot()
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref()?.selected.clone())
 }
 
 /// Resolve the active `glib::TimeZone` for status-bar clock, calendar drawer, and notification timestamps.
-/// When synced with system timezone, reads `/etc/localtime` fresh so runtime OS timezone switches
-/// take effect immediately without restarting `niridesk-shell`.
+/// The existing calendar tick refreshes system timezones on the storage
+/// worker. Until the first clock projection exists, UTC needs no zone file.
 pub fn active_display_timezone() -> glib::TimeZone {
-    if let Some(tz_id) = current_clock_timezone_override() {
-        return glib::TimeZone::new(Some(&tz_id));
-    }
-    let sys_tz = read_system_timezone();
-    if is_valid_iana_timezone(&sys_tz) {
-        return glib::TimeZone::new(Some(&sys_tz));
-    }
-    glib::TimeZone::local()
+    clock_tz_slot()
+        .read()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|clock| clock.zone.clone()))
+        .unwrap_or_else(glib::TimeZone::utc)
 }
 
 /// Format a Unix timestamp in seconds as `HH:MM` in the active desktop clock display timezone.

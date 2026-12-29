@@ -12,19 +12,52 @@
 
 use std::time::Instant;
 
-use niridesk_design::tr;
+use niridesk_design::{StageUiResidencePolicy, tr};
 use niridesk_ipc::OsdPayload;
 use niridesk_ipc::stage::StageRequest;
-use niridesk_sys::{AppearanceConfigFile, LanguageConfigFile, WallpaperStateFile};
 
 use super::super::super::ShellCoordinator;
+use super::super::preferences::{Desktop, Edits};
 use super::super::solar_scheduler::notify_manual_polarity_change;
 use super::ResolvedThemeUpdate;
 use crate::state::BackendCommand;
 
 impl ShellCoordinator {
+    /// Commit only after the complete theme has been validated. Missing or
+    /// invalid optional sources never overwrite their current projection.
+    pub(super) fn apply_desktop_preferences(&mut self, desktop: Desktop) {
+        if let Some((language, zone)) = desktop.language {
+            self.preferences.system_clock.advance();
+            self.model.snapshot.clock_sync_system_tz = zone.selected.is_none();
+            self.model.snapshot.clock_timezone = zone.selected.clone();
+            self.model.user_state.language.session_locale = language.session_locale;
+            zone.install();
+        }
+        if let Some(night) = desktop.night {
+            self.model.night_light_enabled = night.enabled;
+            self.model.night_light_kelvin = u32::from(night.kelvin.clamp(2500, 6500));
+            self.model.user_state.night_light = night;
+            self.backend.send(BackendCommand::SetNightLight {
+                enabled: night.enabled,
+                kelvin: self.model.night_light_kelvin,
+            });
+        }
+        if let Some(display) = desktop.wallpaper {
+            self.model.wallpaper_display = display.clone();
+            self.wallpaper.apply_display_prefs(display);
+        }
+        self.model.audio.overamp_enabled = desktop.app.audio_overamp;
+        self.backend
+            .send(BackendCommand::SetOveramp(desktop.app.audio_overamp));
+        self.residence_policy =
+            StageUiResidencePolicy::from_slug(&desktop.app.stage_ui_residence).unwrap_or_default();
+        self.model.user_state.appearance = desktop.projection;
+    }
+
     /// Compile/fetch CSS provider and commit validated theme, geometry, and locale state to `model`.
     pub(super) fn commit_theme_update_to_model(&mut self, u: &ResolvedThemeUpdate) {
+        let mut edits = Edits::appearance();
+        let mut locale = Edits::language();
         if u.theme_changed || u.explicit_empty_reload {
             self.compile_or_fetch_css_provider(
                 &u.resolved,
@@ -42,44 +75,140 @@ impl ShellCoordinator {
                 notify_manual_polarity_change(u.dark);
             }
             let appearance = &mut self.model.user_state.appearance;
-            appearance.preset = u.preset_id.to_string();
-            appearance.dynamic_palette_active = u.target_dynamic;
-            appearance.wallpaper_colors = u.target_dynamic;
-            appearance.wallpaper_seed = Some(u.target_seed.to_hex());
-            appearance.dynamic_variant = Some(u.target_variant.as_str().to_string());
-            appearance.optical_frost_ring = u.stored_optical_frost;
-            appearance.hue_nudge_deg = u.stored_hue_nudge;
-            appearance.chroma_scale = u.stored_chroma_scale;
-            appearance.color_mode = u.mode.as_str().to_string();
-            appearance.eye_care = u.target_eye_care.as_str().to_string();
-            appearance.reduced_motion = u.resolved.reduced_motion;
-            appearance.font_scale = u.resolved.font_scale;
-            appearance.corner_profile = (u.resolved.corner_profile != u.preset_corner_profile)
-                .then(|| u.resolved.corner_profile.as_str().to_string());
+            let request = &u.requested;
+            if request.preset.is_some() && !u.target_dynamic {
+                edits.update("preset", &mut appearance.preset, u.preset_id.to_string());
+            }
+            if appearance.dynamic_palette_active != u.target_dynamic {
+                edits.update(
+                    "wallpaper_colors",
+                    &mut appearance.wallpaper_colors,
+                    u.target_dynamic,
+                );
+            }
+            edits.update(
+                "dynamic_palette_active",
+                &mut appearance.dynamic_palette_active,
+                u.target_dynamic,
+            );
+            if u.store_seed {
+                edits.update(
+                    "wallpaper_seed",
+                    &mut appearance.wallpaper_seed,
+                    Some(u.target_seed.to_hex()),
+                );
+            }
+            if u.store_variant {
+                edits.update(
+                    "dynamic_variant",
+                    &mut appearance.dynamic_variant,
+                    Some(u.target_variant.as_str().to_string()),
+                );
+            }
+            if request.optical_frost_ring.is_some() {
+                edits.update(
+                    "optical_frost_ring",
+                    &mut appearance.optical_frost_ring,
+                    u.stored_optical_frost,
+                );
+            }
+            if request.hue_nudge_deg.is_some() {
+                edits.update(
+                    "hue_nudge_deg",
+                    &mut appearance.hue_nudge_deg,
+                    u.stored_hue_nudge,
+                );
+            }
+            if request.chroma_scale.is_some() {
+                edits.update(
+                    "chroma_scale",
+                    &mut appearance.chroma_scale,
+                    u.stored_chroma_scale,
+                );
+            }
+            if request.dark.is_some() {
+                edits.update(
+                    "color_mode",
+                    &mut appearance.color_mode,
+                    u.mode.as_str().to_string(),
+                );
+            }
+            if request.eye_care.is_some() {
+                edits.update(
+                    "eye_care",
+                    &mut appearance.eye_care,
+                    u.target_eye_care.as_str().to_string(),
+                );
+            }
+            if request.reduced_motion.is_some() {
+                edits.update(
+                    "reduced_motion",
+                    &mut appearance.reduced_motion,
+                    u.resolved.reduced_motion,
+                );
+            }
+            if request.font_scale.is_some() {
+                edits.update(
+                    "font_scale",
+                    &mut appearance.font_scale,
+                    u.resolved.font_scale,
+                );
+            }
+            if request.corner_profile.is_some() || u.preset_switching {
+                let corner = (u.resolved.corner_profile != u.preset_corner_profile)
+                    .then(|| u.resolved.corner_profile.as_str().to_string());
+                edits.update("corner_profile", &mut appearance.corner_profile, corner);
+            }
             appearance.icon_theme = u.resolved.icon_theme_override.clone();
-            if let Some(op) = u.target_opacity {
-                appearance.opacity = f64::from(op);
-                appearance.custom_opacity = Some(true);
+            if let Some(op) = u.target_opacity
+                && request.opacity_override.is_some()
+            {
+                edits.update("opacity", &mut appearance.opacity, f64::from(op));
+                edits.update("custom_opacity", &mut appearance.custom_opacity, Some(true));
             } else if u.clear_opacity_override || u.preset_switching {
-                appearance.opacity = 0.95;
-                appearance.custom_opacity = Some(false);
+                edits.update("opacity", &mut appearance.opacity, 0.95);
+                edits.update(
+                    "custom_opacity",
+                    &mut appearance.custom_opacity,
+                    Some(false),
+                );
             }
         }
 
         if u.edge_changed {
             self.model.snapshot.rail_edge = u.target_edge;
-            self.model.user_state.appearance.rail_edge = u.target_edge;
+            edits.update(
+                "rail_edge",
+                &mut self.model.user_state.appearance.rail_edge,
+                u.target_edge,
+            );
         }
         if u.rail_style_changed {
             self.model.snapshot.rail_style = u.target_rail_style;
             self.model.snapshot.rail_show_telemetry = u.target_rail_telemetry;
-            self.model.user_state.appearance.rail_style = u.target_rail_style;
-            self.model.user_state.appearance.rail_show_telemetry = u.target_rail_telemetry;
+            edits.update(
+                "rail_style",
+                &mut self.model.user_state.appearance.rail_style,
+                u.target_rail_style,
+            );
+            edits.update(
+                "rail_show_telemetry",
+                &mut self.model.user_state.appearance.rail_show_telemetry,
+                u.target_rail_telemetry,
+            );
         }
         if u.locale_changed {
             self.model.snapshot.locale = u.target_locale;
-            self.model.user_state.language.ui_language = u.target_locale.as_code().to_string();
+            locale.update(
+                "ui_language",
+                &mut self.model.user_state.language.ui_language,
+                u.target_locale.as_code().to_string(),
+            );
             self.model.omni_data_gen = self.model.omni_data_gen.wrapping_add(1);
+        }
+        if !u.explicit_empty_reload {
+            self.persist_preferences(edits);
+            self.persist_preferences(locale);
         }
     }
 
@@ -129,7 +258,6 @@ impl ShellCoordinator {
         }
 
         if !self.model.ephemeral {
-            self.persist_theme_and_locale_configs(u);
             self.broadcast_theme_side_effects(u);
         }
     }
@@ -140,31 +268,7 @@ impl ShellCoordinator {
             &self.model,
             !(u.explicit_empty_reload || u.edge_changed || u.rail_style_changed),
         );
-        self.sync_overlay_rail_clearance();
-        if self.is_quick_deck_open() {
-            self.quick_deck.update_anchor(&self.model);
-            self.quick_deck_anchor_dirty = false;
-        } else if u.edge_changed {
-            self.quick_deck_anchor_dirty = true;
-        }
-        if self.is_dynamic_island_open() {
-            self.dynamic_island.update_anchor(&self.model);
-            self.dynamic_island_anchor_dirty = false;
-        } else if u.edge_changed {
-            self.dynamic_island_anchor_dirty = true;
-        }
-        if self.is_notif_drawer_open() {
-            self.notif_drawer.update_anchor(&self.model);
-            self.notif_anchor_dirty = false;
-        } else if u.edge_changed {
-            self.notif_anchor_dirty = true;
-        }
-        if self.is_ai_drawer_open() {
-            self.ai_drawer.update_anchor(&self.model);
-            self.ai_anchor_dirty = false;
-        } else if u.edge_changed {
-            self.ai_anchor_dirty = true;
-        }
+        self.sync_drawer_anchors(u.edge_changed || u.rail_style_changed);
 
         if u.explicit_empty_reload {
             self.refresh_all_surfaces();
@@ -184,47 +288,31 @@ impl ShellCoordinator {
         }
     }
 
-    fn persist_theme_and_locale_configs(&self, u: &ResolvedThemeUpdate) {
-        if !u.explicit_empty_reload && (u.theme_changed || u.edge_changed || u.rail_style_changed) {
-            let app_path = AppearanceConfigFile::default_path();
-            let mut app_cfg = AppearanceConfigFile::load_from(&app_path);
-            app_cfg.preset = u.preset_id.to_string();
-            app_cfg.dynamic_palette_active = u.target_dynamic;
-            app_cfg.wallpaper_colors = u.target_dynamic;
-            app_cfg.wallpaper_seed = Some(u.target_seed.to_hex());
-            app_cfg.dynamic_variant = Some(u.target_variant.as_str().to_string());
-            app_cfg.optical_frost_ring = u.stored_optical_frost;
-            app_cfg.hue_nudge_deg = u.stored_hue_nudge;
-            app_cfg.chroma_scale = u.stored_chroma_scale;
-            app_cfg.color_mode = self.model.theme.mode.as_str().to_string();
-            app_cfg.eye_care = self.model.theme.eye_care.as_str().to_string();
-            // Only pin `corner_profile` when it diverges from the active preset's native default
-            // so factory defaults and preset switches never stick as manual overrides.
-            app_cfg.corner_profile = (u.resolved.corner_profile != u.preset_corner_profile)
-                .then(|| u.resolved.corner_profile.as_str().to_string());
-            app_cfg.reduced_motion = self.model.theme.reduced_motion;
-            if let Some(op) = u.target_opacity {
-                app_cfg.opacity = f64::from(op);
-                app_cfg.custom_opacity = Some(true);
-            } else if u.clear_opacity_override || u.preset_switching {
-                app_cfg.opacity = 0.95;
-                app_cfg.custom_opacity = Some(false);
-            }
-            app_cfg.font_scale = self.model.theme.font_scale;
-            app_cfg.rail_edge = self.model.snapshot.rail_edge;
-            app_cfg.rail_style = self.model.snapshot.rail_style;
-            app_cfg.rail_show_telemetry = self.model.snapshot.rail_show_telemetry;
-            if let Err(err) = app_cfg.save_to(&app_path) {
-                tracing::warn!(path = %app_path.display(), error = %err, "failed to persist appearance.json");
-            }
+    pub(super) fn sync_drawer_anchors(&mut self, placement_changed: bool) {
+        self.sync_overlay_rail_clearance();
+        if self.is_quick_deck_open() {
+            self.quick_deck.update_anchor(&self.model);
+            self.quick_deck_anchor_dirty = false;
+        } else if placement_changed {
+            self.quick_deck_anchor_dirty = true;
         }
-        if !u.explicit_empty_reload && u.locale_changed {
-            let lang_path = LanguageConfigFile::default_path();
-            let mut lang_cfg = LanguageConfigFile::load_from(&lang_path);
-            lang_cfg.ui_language = u.target_locale.as_code().to_string();
-            if let Err(err) = lang_cfg.save_to(&lang_path) {
-                tracing::warn!(path = %lang_path.display(), error = %err, "failed to persist language.json");
-            }
+        if self.is_dynamic_island_open() {
+            self.dynamic_island.update_anchor(&self.model);
+            self.dynamic_island_anchor_dirty = false;
+        } else if placement_changed {
+            self.dynamic_island_anchor_dirty = true;
+        }
+        if self.is_notif_drawer_open() {
+            self.notif_drawer.update_anchor(&self.model);
+            self.notif_anchor_dirty = false;
+        } else if placement_changed {
+            self.notif_anchor_dirty = true;
+        }
+        if self.is_ai_drawer_open() {
+            self.ai_drawer.update_anchor(&self.model);
+            self.ai_anchor_dirty = false;
+        } else if placement_changed {
+            self.ai_anchor_dirty = true;
         }
     }
 
@@ -264,15 +352,6 @@ impl ShellCoordinator {
         if u.explicit_empty_reload {
             // Full `Super+Ctrl+R` desktop hot-reload: refresh wallpaper display prefs, Niri
             // KDL config, performance policy, idle power timers, and installed `.desktop` apps.
-            let st = WallpaperStateFile::load_default();
-            let key = st
-                .selection
-                .as_ref()
-                .map(|s| s.path.as_str())
-                .or(self.model.snapshot.wallpaper_path.as_deref());
-            let eff_wp = st.effective_display_for(key);
-            self.model.wallpaper_display = eff_wp.clone();
-            self.wallpaper.apply_display_prefs(eff_wp);
             self.backend.send(BackendCommand::WallpaperReloadDisplay);
             self.backend.send(BackendCommand::ReloadPerformancePolicy);
             self.backend.send(BackendCommand::ReloadPowerTimers);

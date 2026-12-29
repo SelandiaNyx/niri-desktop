@@ -21,8 +21,8 @@ use crate::db::{
     MAX_CLIPBOARD_PAYLOAD_BYTES, StateStore, StoreError, has_control_or_bidi, invalid_input,
 };
 
-const MAX_MIME_TYPE_BYTES: usize = 128;
-const MAX_CONTENT_HASH_BYTES: usize = 128;
+pub(super) const MAX_MIME_TYPE_BYTES: usize = 128;
+pub(super) const MAX_CONTENT_HASH_BYTES: usize = 128;
 
 impl StateStore {
     /// Compute SHA-256 hash, sniff PNG/WebP/JPEG dimensions, upsert into `clipboard_entries`,
@@ -69,18 +69,18 @@ impl StateStore {
         let payload_len = i64::try_from(payload.len())
             .map_err(|_| invalid_input("clipboard payload length overflow"))?;
 
-        // Stage the 0o600 external blob before starting the SQLite transaction so a write
-        // failure aborts cleanly without ever leaving a dangling DB reference.
+        // Match orphan cleanup's writer reservation. Publishing before
+        // acquiring it lets a second process delete our uncommitted image.
+        let tx = self.begin_immediate()?;
         let (inline_payload, blob_file): (&[u8], Option<String>) =
             if self.blob_dir.is_some() && should_externalize_clipboard(mime_type, payload) {
-                let file_name = blob_filename_for_payload(content_hash, payload);
+                let file_name = blob_filename_for_payload(payload);
                 self.write_external_blob(&file_name, payload)?;
                 (&[][..], Some(file_name))
             } else {
                 (payload, None)
             };
 
-        let tx = self.begin_immediate()?;
         let prev_blob: Option<String> = self
             .conn
             .query_row(

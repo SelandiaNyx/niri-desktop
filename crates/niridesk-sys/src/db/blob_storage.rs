@@ -1,5 +1,5 @@
-//! Content-addressed external clipboard BLOB storage (`clipboard_blobs/`), orphan GC, and
-//! legacy inline-blob migration backup/vacuum for file-backed `StateStore` WAL databases.
+//! External clipboard payloads, checked lazy reads and transaction-aware
+//! orphan cleanup. Database snapshots and migration live in blob_migration.
 //!
 //! Safety invariants:
 //! - Enforces `0o700` owned non-symlink blob directory and `0o600` regular blob files.
@@ -7,36 +7,31 @@
 //! - Caps individual blob payloads at `MAX_CLIPBOARD_PAYLOAD_BYTES` (`32 MiB`) on both write and read.
 
 use std::collections::HashSet;
+use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{OptionalExtension, params};
-
 use super::hash_and_media::sha256_hex;
-use super::wal_security::{
-    append_path_suffix, ensure_blob_dir_private_if_exists, is_owned_private_blob,
-    tighten_wal_file_modes,
-};
+use super::wal_security::{append_path_suffix, ensure_blob_dir_private_if_exists};
 use super::{
     EXTERNAL_CLIPBOARD_BLOB_THRESHOLD_BYTES, MAX_CLIPBOARD_PAYLOAD_BYTES, StateStore, StoreError,
     invalid_input,
 };
 
-const MAX_BACKUP_DB_BYTES: usize = 64 * 1024 * 1024;
+const MAX_GC_ROWS: usize = 16_384;
 
 pub(super) fn clipboard_blob_dir_for_db(db_path: &Path) -> PathBuf {
     let parent = db_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let file_name = db_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("shell.db");
-    if file_name == "shell.db" {
+    // Lossy conversion can assign two databases the same blob directory,
+    // allowing one store's cleanup to erase another store's clipboard.
+    if db_path.file_name() == Some(std::ffi::OsStr::new("shell.db")) {
         parent.join("clipboard_blobs")
     } else {
-        parent.join(format!("{file_name}.blobs"))
+        append_path_suffix(db_path, ".blobs")
     }
 }
 
@@ -47,16 +42,10 @@ fn is_valid_blob_filename(name: &str) -> bool {
     hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-pub(super) fn blob_filename_for_payload(content_hash: &str, payload: &[u8]) -> String {
-    if content_hash.len() == 64
-        && content_hash
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        format!("{content_hash}.blob")
-    } else {
-        format!("{}.blob", sha256_hex(payload))
-    }
+pub(super) fn blob_filename_for_payload(payload: &[u8]) -> String {
+    // The public upsert API permits an arbitrary logical key. The blob
+    // name must identify its bytes even if that key resembles a digest.
+    format!("{}.blob", sha256_hex(payload))
 }
 
 pub(super) fn should_externalize_clipboard(mime_type: &str, payload: &[u8]) -> bool {
@@ -81,15 +70,28 @@ impl StateStore {
             return Err(invalid_input("invalid clipboard blob filename"));
         }
         crate::fs_safe::ensure_owned_private_dir(dir)?;
-        let target = dir.join(file_name);
-        if is_owned_private_blob(&target, payload.len() as u64) {
-            return Ok(());
+        // The caller has the database writer lock until its row commits.
+        // Never reuse content based only on its length. A failed insert
+        // leaves at most a recoverable orphan, never a changed older file.
+        let directory =
+            crate::fs_safe::transaction::Directory::open(dir, crate::fs_safe::effective_uid())?;
+        match directory.create_private(std::ffi::OsStr::new(file_name), payload) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if self.read_external_blob(file_name)?.as_deref() == Some(payload) {
+                    Ok(())
+                } else {
+                    Err(invalid_input("conflicting external clipboard payload"))
+                }
+            }
+            Err(e) => Err(e.into()),
         }
-        crate::fs_safe::atomic_write_bytes_strict(&target, payload, 0o600, true)?;
-        Ok(())
     }
 
-    pub(super) fn read_external_blob(&self, file_name: &str) -> Result<Option<Vec<u8>>, StoreError> {
+    pub(super) fn read_external_blob(
+        &self,
+        file_name: &str,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
         let Some(dir) = self.blob_dir.as_deref() else {
             return Ok(None);
         };
@@ -100,172 +102,98 @@ impl StateStore {
             return Ok(None);
         }
         let target = dir.join(file_name);
-        match crate::fs_safe::read_bytes_bounded_strict(&target, MAX_CLIPBOARD_PAYLOAD_BYTES, true)
+        // Refuse aliases before opening a data descriptor, including a
+        // hard link to an unrelated database holding process-wide locks.
+        let meta = match fs::symlink_metadata(&target) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if !meta.is_file()
+            || meta.uid() != crate::fs_safe::effective_uid()
+            || meta.nlink() != 1
+            || meta.mode() & 0o077 != 0
         {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidInput) => {
-                Ok(None)
-            }
-            Err(e) => Err(StoreError::Io(e)),
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
         }
+        let (opened, bytes) = crate::fs_safe::read_bytes_with_metadata_bounded_strict(
+            &target,
+            MAX_CLIPBOARD_PAYLOAD_BYTES,
+            true,
+        )?;
+        if (meta.dev(), meta.ino()) != (opened.dev(), opened.ino())
+            || opened.nlink() != 1
+            || blob_filename_for_payload(&bytes) != file_name
+        {
+            return Err(invalid_input("clipboard payload mismatch"));
+        }
+        Ok(Some(bytes))
     }
 
     pub(super) fn remove_unreferenced_blobs(&self, candidates: &[String]) {
-        let Some(dir) = self.blob_dir.as_deref() else {
-            return;
-        };
-        if !matches!(ensure_blob_dir_private_if_exists(dir), Ok(true)) {
+        if candidates.is_empty() {
             return;
         }
-        for file_name in candidates {
-            if !is_valid_blob_filename(file_name) {
-                continue;
-            }
-            let still_used: bool = self
-                .conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM clipboard_entries WHERE blob_file = ?1)",
-                    params![file_name],
-                    |r| r.get::<_, i64>(0),
-                )
-                .map(|v| v != 0)
-                .unwrap_or(true);
-            if still_used {
-                continue;
-            }
-            let target = dir.join(file_name);
-            if let Ok(meta) = std::fs::symlink_metadata(&target)
-                && !meta.file_type().is_symlink()
-                && meta.is_file()
-            {
-                let _ = std::fs::remove_file(&target);
-            }
-        }
+        self.cleanup(Some(candidates));
     }
 
     pub(super) fn gc_orphan_blobs(&self) {
+        self.cleanup(None);
+    }
+
+    fn cleanup(&self, candidates: Option<&[String]>) {
         let Some(dir) = self.blob_dir.as_deref() else {
             return;
         };
         if !matches!(ensure_blob_dir_private_if_exists(dir), Ok(true)) {
             return;
         }
-        let Ok(entries) = std::fs::read_dir(dir) else {
+        // Reserve the writer before checking references. Inserts and
+        // migrations take the same lock before exposing any filename.
+        // Never delete anything on a partial query, busy store or bad row.
+        let Ok(tx) = self.begin_immediate() else {
             return;
         };
-        let mut live: HashSet<String> = HashSet::new();
-        if let Ok(mut stmt) = self
-            .conn
-            .prepare("SELECT blob_file FROM clipboard_entries WHERE blob_file IS NOT NULL")
-            && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
-        {
-            for name in rows.flatten() {
-                live.insert(name);
-            }
-        } else {
-            return;
-        }
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
+        let Ok(live) = self.live_blobs() else { return };
+        let remove = |name: &str| {
             if !is_valid_blob_filename(name) || live.contains(name) {
-                continue;
+                return;
             }
-            if let Ok(meta) = std::fs::symlink_metadata(&path)
-                && !meta.file_type().is_symlink()
-                && meta.is_file()
-            {
-                let _ = std::fs::remove_file(&path);
+            let path = dir.join(name);
+            if fs::symlink_metadata(&path).is_ok_and(|m| {
+                m.is_file() && m.uid() == crate::fs_safe::effective_uid() && m.nlink() == 1
+            }) {
+                let _ = fs::remove_file(path);
+            }
+        };
+        if let Some(files) = candidates {
+            for name in files {
+                remove(name)
+            }
+        } else if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.take(MAX_GC_ROWS).flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    remove(name)
+                }
             }
         }
+        let _ = tx.commit();
     }
 
-    fn backup_db_before_blob_migration(&self) -> Result<(), StoreError> {
-        let Some(db_path) = self.db_path.as_deref() else {
-            return Ok(());
-        };
-        let bak_path = append_path_suffix(db_path, ".pre-phase0.bak");
-        if std::fs::symlink_metadata(&bak_path).is_ok() {
-            return Ok(());
-        }
-        // Flush any pending WAL frames into the main DB file before snapshotting.
-        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        match crate::fs_safe::read_bytes_bounded_strict(db_path, MAX_BACKUP_DB_BYTES, true) {
-            Ok(bytes) => {
-                crate::fs_safe::atomic_write_bytes_strict(&bak_path, &bytes, 0o600, true)?;
+    fn live_blobs(&self) -> Result<HashSet<String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT CASE WHEN length(CAST(blob_file AS BLOB))=69 THEN blob_file ELSE NULL END
+             FROM clipboard_entries WHERE blob_file IS NOT NULL LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([(MAX_GC_ROWS + 1) as i64], |r| r.get::<_, String>(0))?;
+        let mut live = HashSet::new();
+        for (i, name) in rows.enumerate() {
+            let name = name?;
+            if i == MAX_GC_ROWS || !is_valid_blob_filename(&name) {
+                return Err(invalid_input("ambiguous clipboard references"));
             }
-            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData) => {}
-            Err(e) => return Err(StoreError::Io(e)),
+            live.insert(name);
         }
-        Ok(())
-    }
-
-    pub(super) fn migrate_inline_clipboard_blobs(&self) -> Result<(), StoreError> {
-        if self.blob_dir.is_none() {
-            return Ok(());
-        }
-        let threshold = EXTERNAL_CLIPBOARD_BLOB_THRESHOLD_BYTES as i64;
-        let max_bytes = MAX_CLIPBOARD_PAYLOAD_BYTES as i64;
-        let pending_ids: Vec<i64> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT id FROM clipboard_entries
-                 WHERE blob_file IS NULL
-                   AND LENGTH(payload) > 0
-                   AND LENGTH(payload) <= ?2
-                   AND LENGTH(content_hash) <= 128
-                   AND (LENGTH(payload) > ?1 OR mime_type LIKE 'image/%')",
-            )?;
-            let rows = stmt.query_map(params![threshold, max_bytes], |r| r.get::<_, i64>(0))?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-        if pending_ids.is_empty() {
-            return Ok(());
-        }
-
-        self.backup_db_before_blob_migration()?;
-
-        let mut migrated = 0usize;
-        for id in pending_ids {
-            let row_data: Option<(String, Vec<u8>)> = self
-                .conn
-                .query_row(
-                    "SELECT content_hash, payload FROM clipboard_entries
-                     WHERE id = ?1 AND blob_file IS NULL",
-                    params![id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let Some((content_hash, payload)) = row_data else {
-                continue;
-            };
-            if payload.is_empty() || payload.len() > MAX_CLIPBOARD_PAYLOAD_BYTES {
-                continue;
-            }
-            let file_name = blob_filename_for_payload(&content_hash, &payload);
-            self.write_external_blob(&file_name, &payload)?;
-            let tx = self.begin_immediate()?;
-            // Preserve `payload BLOB NOT NULL` by storing an empty BLOB `X''` alongside `payload_len`
-            // and `blob_file` rather than `NULL`.
-            self.conn.execute(
-                "UPDATE clipboard_entries
-                 SET payload = X'', payload_len = ?1, blob_file = ?2
-                 WHERE id = ?3 AND blob_file IS NULL",
-                params![i64::try_from(payload.len()).unwrap_or(i64::MAX), &file_name, id],
-            )?;
-            tx.commit()?;
-            migrated = migrated.saturating_add(1);
-        }
-
-        if migrated > 0 {
-            let _ = self
-                .conn
-                .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
-            if let Some(db_path) = self.db_path.as_deref() {
-                tighten_wal_file_modes(db_path)?;
-            }
-        }
-        Ok(())
+        Ok(live)
     }
 }

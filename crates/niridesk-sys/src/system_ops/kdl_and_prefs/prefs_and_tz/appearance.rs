@@ -223,12 +223,21 @@ impl AppearanceConfigFile {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let mut cfg: Self = crate::fs_safe::read_bytes_bounded_strict(path, 256 * 1024, true)
+        crate::fs_safe::read_bytes_bounded_strict(path, 256 * 1024, true)
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+            .and_then(|b| Self::from_json_checked(&b).ok())
+            .unwrap_or_default()
+    }
+
+    /// Parse a bounded preference snapshot without turning corrupt input
+    /// into a successful reload of the factory defaults.
+    pub fn from_json_checked(bytes: &[u8]) -> Result<Self, SystemOpsError> {
+        if bytes.len() > 256 * 1024 || bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+            return Err(SystemOpsError::Validation("invalid appearance document".into()));
+        }
+        let mut cfg: Self = serde_json::from_slice(bytes)?;
         cfg.sanitize_in_place();
-        cfg
+        Ok(cfg)
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), SystemOpsError> {

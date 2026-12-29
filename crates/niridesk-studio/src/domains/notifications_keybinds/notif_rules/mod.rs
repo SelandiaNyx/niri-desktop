@@ -2,9 +2,9 @@
 //! (`"notif-rules"`) & SQLite Notification History + Live Test Dispatcher (`"notif-history"`).
 //!
 //! - **Owns**:
-//!   - `helpers.rs`: Action/urgency choices, rule localizer, regex validator & write helper.
+//!   - `helpers.rs`: Action/urgency choices, rule localizer and regex validator.
 //!   - `rules_card.rs`: Card `"notif-rules"` shell & creation form.
-//!   - `rules_list.rs`: Rule list renderer, reorder/toggle/delete handlers & add-rule handler.
+//!   - `rules_list/`: Ordered editing, reviewed SQLite transactions and one-step undo.
 //!   - `history_card.rs`: Card `"notif-history"` SQLite viewer & live test notification tester.
 //!   - `tests.rs`: Unit tests for copy, regex validation, and timestamp/action helpers.
 //! - **Explicitly does NOT touch**: Niri KDL keybinds or window rules (`keybinds_matrix.rs`,

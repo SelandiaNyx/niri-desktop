@@ -194,25 +194,29 @@ pub(super) fn trigger_silence_app(
     }
     let btn_weak = btn.downgrade();
     glib::MainContext::default().spawn_local(async move {
-        let res = gio::spawn_blocking(move || {
-            silence_app_default(&app_name).map_err(|e| e.to_string())
-        })
-        .await;
+        let res = gio::spawn_blocking(move || silence_app_default(&app_name)).await;
         let ok = matches!(res, Ok(Ok(_)));
-        if ok {
-            let _ = ui_tx.send(UiEvent::ReloadNotificationRules);
-        }
+        // Reload after the commit even if the originating row was removed.
+        let queued = ok && ui_tx.send(UiEvent::ReloadNotificationRules).is_ok();
         let Some(b) = btn_weak.upgrade() else {
             return;
         };
         if ok {
             b.add_css_class("active");
-            let tip = tr(loc, "已静默此应用弹窗", "Silenced popups for this app");
+            let tip = if queued {
+                tr(loc, "已保存应用静音规则", "Saved the app silence rule")
+            } else {
+                tr(loc, "已保存，请重新载入通知规则。", "Saved. Reload notification rules to apply.")
+            };
             b.set_tooltip_text(Some(tip));
             b.update_property(&[gtk4::accessible::Property::Label(tip)]);
         } else {
             b.set_sensitive(true);
-            let tip = tr(loc, "静默规则保存失败", "Failed to save silence rule");
+            let tip = if matches!(res, Ok(Err(niridesk_sys::SystemOpsError::Io(ref e))) if e.kind() == std::io::ErrorKind::AlreadyExists) {
+                tr(loc, "规则已变化，请重新确认后再试。", "Rules changed. Review them before trying again.")
+            } else {
+                tr(loc, "静默规则保存失败", "Failed to save silence rule")
+            };
             b.set_tooltip_text(Some(tip));
             b.update_property(&[gtk4::accessible::Property::Label(tip)]);
         }

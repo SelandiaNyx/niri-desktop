@@ -89,6 +89,7 @@ pub struct ShellCoordinator {
     pub css_errors: Rc<RefCell<Vec<String>>>,
     pub last_theme_css_swap: Option<Instant>,
     pub css_apply_timer: Option<glib::SourceId>,
+    pub(in crate::daemon) preferences: theme_engine::preferences::Queue,
     pub blur_mgr: Option<WaylandBlurManager>,
     pub backend: BackendHandle,
     pub ui_tx: mpsc::UnboundedSender<UiEvent>,

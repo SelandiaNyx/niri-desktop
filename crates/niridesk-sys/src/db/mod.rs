@@ -1,4 +1,4 @@
-//! SQLite WAL persistence (`StateStore`), pure-Rust FIPS 180-4 `Sha256Hasher`, and image header sniffer.
+//! SQLite WAL persistence (`StateStore`), ring-backed `Sha256Hasher`, and image header sniffer.
 //!
 //! Stores bounded ring buffers and history under `$XDG_STATE_HOME/niridesk/shell.db`:
 //! `clipboard_entries` (500), `notifications` (500), `app_frecency`, `ai_conversations` / `ai_messages`,
@@ -7,7 +7,7 @@
 //! Does NOT own XDG `.desktop` scanning (`apps_and_store.rs`) or AI HTTP streaming (`ai.rs`).
 //! Safety invariants: bounds `text_preview` to 512 chars, enforces `0o700` parent / `0o600`
 //! DB/WAL/SHM/blob modes with `O_NOFOLLOW`, caps clipboard payloads at 32 MiB, and streams
-//! SHA-256 over fixed stack buffers.
+//! SHA-256 over bounded chunks.
 
 use std::path::PathBuf;
 
@@ -18,10 +18,12 @@ mod ai_chat_repo;
 pub(crate) use ai_chat_repo::MAX_AI_MESSAGE_BYTES;
 mod ai_history;
 pub use ai_history::Transcript;
+mod blob_migration;
 mod blob_storage;
 mod clipboard_repo;
 mod hash_and_media;
 mod notifications_repo;
+pub(crate) mod rule_history;
 mod reminders_repo;
 mod schema_migrations;
 mod wal_security;
@@ -131,13 +133,22 @@ pub fn state_root_dir() -> PathBuf {
 pub struct StateStore {
     conn: Connection,
     db_path: Option<PathBuf>,
+    db_identity: Option<(u64, u64)>,
     blob_dir: Option<PathBuf>,
     max_clipboard_entries: usize,
 }
 
+impl StateStore {
+    fn verify_database(&self) -> Result<(), StoreError> {
+        wal_security::verify_connection(&self.conn, self.db_path.as_deref(), self.db_identity)
+    }
+}
+
 impl Drop for StateStore {
     fn drop(&mut self) {
-        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        if self.verify_database().is_ok() {
+            let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
     }
 }
 

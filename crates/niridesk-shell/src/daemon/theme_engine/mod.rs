@@ -8,6 +8,7 @@
 //! - [`housekeeping`]: LRU CSS provider compilation, display swap, and two-phase `Priority::LOW`
 //!   deferred housekeeping + coalesced allocator trim integration.
 //! - [`apply_live`]: `ShellCoordinator::{apply_theme_live, apply_theme_and_settings_live}`.
+//! - [`preferences`]: serialized background preference edits and reload barriers.
 //!
 //! Does NOT own: Surface unmap state machines (`surfaces_lifecycle`) or RPC decoding (`ipc_dispatch`).
 //! Concurrency & safety invariant: Cache eviction never drops either the active or incoming key;
@@ -15,6 +16,7 @@
 
 mod apply_live;
 mod housekeeping;
+pub(in crate::daemon) mod preferences;
 mod solar_scheduler;
 mod types;
 

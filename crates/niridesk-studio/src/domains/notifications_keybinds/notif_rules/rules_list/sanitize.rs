@@ -12,10 +12,9 @@ use std::rc::{Rc, Weak};
 
 use gtk4::prelude::*;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::NotificationRule;
 
 use super::NotifRulesUi;
-use super::super::helpers::persist_notification_rules_with_feedback;
+use super::session::Session;
 use crate::domains::DomainCoordinator;
 pub(in crate::domains::notifications_keybinds::notif_rules) use crate::domains::sanitize::sanitize_single_line as sanitize_rule_display_text;
 use crate::runtime::StudioRuntime;
@@ -93,12 +92,11 @@ impl WeakNotifAddWidgets {
 /// Shared state/weak-handle context for rule row actions and add-rule submission.
 #[derive(Clone)]
 pub(super) struct RuleListCtx {
-    pub(super) state: Rc<RefCell<Vec<NotificationRule>>>,
+    pub(super) session: Rc<Session>,
     pub(super) busy: Rc<Cell<bool>>,
     pub(super) runtime: StudioRuntime,
     pub(super) rebuild_slot: Weak<RefCell<Option<RebuildRulesFn>>>,
     pub(super) coord: DomainCoordinator,
-    pub(super) status_lbl: glib::WeakRef<gtk4::Label>,
     pub(super) validate_inputs: Weak<dyn Fn()>,
     pub(super) loc: UiLocale,
 }
@@ -118,33 +116,4 @@ impl RuleListCtx {
         }
     }
 
-    /// Persist `candidate` asynchronously, committing it to `self.state` only on success and
-    /// always clearing `busy`, re-validating inputs, and rebuilding the list afterwards.
-    pub(super) fn persist_candidate(
-        &self,
-        candidate: Vec<NotificationRule>,
-        status_lbl: &gtk4::Label,
-        success_msg: Option<&'static str>,
-        on_committed: impl FnOnce() + 'static,
-    ) {
-        let candidate_done = candidate.clone();
-        let ctx_done = self.clone();
-        persist_notification_rules_with_feedback(
-            &self.runtime,
-            candidate,
-            &self.coord,
-            status_lbl,
-            success_msg,
-            self.loc,
-            move |persisted| {
-                ctx_done.busy.set(false);
-                if persisted {
-                    *ctx_done.state.borrow_mut() = candidate_done;
-                    on_committed();
-                }
-                ctx_done.validate_if_alive();
-                ctx_done.rebuild_if_alive();
-            },
-        );
-    }
 }

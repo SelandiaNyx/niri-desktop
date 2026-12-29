@@ -33,6 +33,7 @@ pub use events::{
     BackendCommand, OmniMode, PowerActionKind, QuickDeckSection, SecretBytes, UiEvent,
 };
 pub use model::ShellModel;
+pub(crate) use time_calendar::ClockZone;
 pub use theme_catalog::{
     clamp_chroma_scale, clamp_hue_nudge_deg, discover_wallpaper_catalog,
     is_supported_raster_image, next_archetype_preset_id, resolve_brand_svg_path,

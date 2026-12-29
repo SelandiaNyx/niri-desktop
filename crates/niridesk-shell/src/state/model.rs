@@ -231,15 +231,43 @@ impl ShellModel {
     }
 
     pub fn reload_notification_rules(&self) {
+        let _ = self.request_rules(true);
+    }
+
+    pub(crate) fn request_rules(&self, explicit: bool) -> bool {
+        let Some(token) = self.store.rules.start(explicit) else {
+            return true;
+        };
         let ephemeral = self.ephemeral;
-        let token = self.store.rules_revision.advance();
-        self.store.port.submit(0, move |worker| ShellStore::load_rules(&worker.db, ephemeral),
+        // SQLite accepts up to 512 serialized rules of 64 KiB each. Reserve
+        // one maximum batch until GTK receives this single pending result.
+        let accepted = self.store.port.submit(512 * 64 * 1024, move |worker| {
+                let legacy = (!ephemeral).then(NotificationRuleEngine::default_json_path);
+                NotificationRuleEngine::try_load(Some(&worker.db), legacy.as_deref())
+            },
             move |coord, rules| {
                 let mut guard = coord.borrow_mut();
-                if guard.model.store.rules_revision.current(token) {
-                    guard.model.notif_rules = rules;
+                if guard.model.store.rules.finish(token) && guard.model.ephemeral == ephemeral {
+                    if let Ok(rules) = rules {
+                        guard.model.notif_rules = rules;
+                        guard.model.store.rules.reply(true);
+                    } else if guard.model.store.rules.reply(false) {
+                        // Periodic refreshes never flood the desktop with
+                        // warnings. An explicit user edit needs visible status.
+                        guard.storage_warning(
+                            "通知规则读取失败，已保留当前规则。",
+                            "Could not reload notification rules. Previous rules remain active.",
+                        );
+                    }
+                } else if !guard.model.request_rules(true) {
+                    guard.storage_busy();
                 }
             });
+        if !accepted {
+            self.store.rules.finish(token);
+            self.store.rules.reply(false);
+        }
+        accepted
     }
 
     pub fn format_osds_for_perf(&self) -> OsdPayload {

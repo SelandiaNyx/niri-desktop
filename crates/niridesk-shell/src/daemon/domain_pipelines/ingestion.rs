@@ -140,7 +140,7 @@ impl ShellCoordinator {
     ) {
         // Refresh rules periodically or when non-burst so Studio rule edits apply live
         if !self.model.ephemeral && (assigned_ext_id == 1 || assigned_ext_id.is_multiple_of(16)) {
-            self.model.reload_notification_rules();
+            let _ = self.model.request_rules(false);
         }
 
         let decision = self.model.notif_rules.evaluate(&NotificationEvalInput {

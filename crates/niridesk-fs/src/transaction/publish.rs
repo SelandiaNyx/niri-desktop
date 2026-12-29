@@ -58,6 +58,58 @@ impl Directory {
         renameat_with(&self.file, from, &self.file, to, flags).map_err(Into::into)
     }
 
+    /// Publish a new private file without ever opening the live name for
+    /// data access. Closing an ordinary descriptor on a live SQLite file
+    /// can release process-wide POSIX locks held by another connection.
+    /// Prepare, sync and close the sibling *before* exposing it. A racing
+    /// creator wins without being read, truncated or silently replaced.
+    pub fn create_private(&self, name: &OsStr, data: &[u8]) -> io::Result<()> {
+        basename(name)?;
+        self.require_private()?;
+        let temp = scratch_name()?;
+        let scratch = OsStr::new(&temp);
+        self.stage(scratch, data, 0o600)?;
+        let publish = self
+            .verify()
+            .and_then(|()| self.rename(scratch, name, RenameFlags::NOREPLACE));
+        if let Err(error) = publish {
+            let _ = unlinkat(&self.file, scratch, AtFlags::empty());
+            return Err(error);
+        }
+        self.file.sync_all()?;
+        self.verify()
+    }
+
+    /// Publish a completed private sibling prepared by a streaming writer
+    /// (for example SQLite online backup). The external writer must already
+    /// be closed. Check the exact inode before the no-replace rename and
+    /// never discard a pre-existing destination, even on publication error.
+    pub fn publish_private_sibling(
+        &self,
+        staged: &OsStr,
+        name: &OsStr,
+        identity: (u64, u64),
+    ) -> io::Result<()> {
+        basename(name)?;
+        basename(staged)?;
+        self.require_private()?;
+        let check = |path: &OsStr| -> io::Result<()> {
+            let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let file = File::from(openat(&self.file, path, flags, Mode::empty())?);
+            let meta = super::Stamp::of(&file.metadata()?, self.uid)?;
+            if (meta.dev, meta.ino) != identity || meta.mode != 0o600 {
+                return Err(changed());
+            }
+            Ok(())
+        };
+        self.verify()?;
+        check(staged)?;
+        self.rename(staged, name, RenameFlags::NOREPLACE)?;
+        self.file.sync_all()?;
+        self.verify()?;
+        check(name)
+    }
+
     fn matches_moved(
         &self,
         name: &OsStr,

@@ -12,11 +12,12 @@
 //! - **Safety & lifecycle boundaries**: Every GTK callback captures weak widget refs (`glib::WeakRef`)
 //!   for sibling controls so `entry <-> btn_add_rule` cannot form a strong reference cycle; `rebuild_slot`
 //!   is explicitly cleared on `rules_card` destroy; blocking SQLite I/O stays off the GTK main thread via
-//!   `persist_notification_rules_with_feedback`.
+//!   `session`. A snapshot stays bound to the controls which displayed it.
 
 mod add_form;
 mod row_actions;
 mod sanitize;
+mod session;
 #[cfg(test)]
 mod tests;
 
@@ -38,7 +39,9 @@ use crate::runtime::StudioRuntime;
 pub(super) struct NotifRulesUi<'a> {
     pub(super) rules_card: &'a gtk4::Box,
     pub(super) ro_tip: &'static str,
-    pub(super) rules_state: &'a Rc<RefCell<Vec<NotificationRule>>>,
+    pub(super) preview: &'a [NotificationRule],
+    pub(super) form: &'a gtk4::Box,
+    pub(super) body: &'a gtk4::Box,
     pub(super) rules_busy: &'a Rc<Cell<bool>>,
     pub(super) name_entry: &'a gtk4::Entry,
     pub(super) app_entry: &'a gtk4::Entry,
@@ -58,17 +61,17 @@ pub(super) fn wire_rules_list_and_add(
 ) {
     let rebuild_slot: Rc<RefCell<Option<RebuildRulesFn>>> = Rc::new(RefCell::new(None));
     let ctx = RuleListCtx {
-        state: Rc::clone(ui.rules_state),
+        session: Rc::new(session::Session::new(&ui, loc)),
         busy: Rc::clone(ui.rules_busy),
         runtime: runtime.clone(),
         rebuild_slot: Rc::downgrade(&rebuild_slot),
         coord: coord.clone(),
-        status_lbl: ui.rules_status_lbl.downgrade(),
         validate_inputs: Rc::downgrade(ui.validate_inputs),
         loc,
     };
 
     let rebuild_rules_fn: RebuildRulesFn = {
+        let ui_preview = ui.preview.to_vec();
         let list_weak = ui.rules_list_box.downgrade();
         let ctx_rebuild = ctx.clone();
         let ro_tip = ui.ro_tip;
@@ -78,7 +81,11 @@ pub(super) fn wire_rules_list_and_add(
                 return;
             };
             clear_box_children(&list_container);
-            let snapshot = ctx_rebuild.state.borrow().clone();
+            let source = ctx_rebuild.session.source.borrow().clone();
+            let snapshot = source.as_ref().map_or(ui_preview.as_slice(), |s| s.rules());
+            if source.is_none() && !ctx_rebuild.runtime.read_only_mode {
+                return;
+            }
             if snapshot.is_empty() {
                 let empty_lbl = gtk4::Label::new(Some(tr(
                     ctx_rebuild.loc,
@@ -94,11 +101,13 @@ pub(super) fn wire_rules_list_and_add(
 
             let total = snapshot.len();
             let rules_list = build_list();
-            for (idx, rule) in snapshot.iter().enumerate() {
+            let page = ctx_rebuild.session.page_range(total);
+            for (idx, rule) in snapshot.iter().enumerate().take(page.end).skip(page.start) {
                 let row = build_rule_row(idx, total, rule, &ctx_rebuild, ro_tip);
                 rules_list.append(&row);
             }
             list_container.append(&rules_list);
+            ctx_rebuild.append_navigation(&list_container, total);
         })
     };
 
@@ -124,5 +133,6 @@ pub(super) fn wire_rules_list_and_add(
         ui.summary_entry.connect_changed(move |_| v());
     }
 
+    ctx.wire_session();
     wire_add_rule_form(&ui, ctx);
 }

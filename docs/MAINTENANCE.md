@@ -123,6 +123,12 @@
 
 ---
 
+### 通知规则与历史
+
+- 修改或清空通知规则后，工作台会报告保存和桌面同步两项结果。另一窗口已保存更改时，先重新读取并核对规则。撤销针对界面显示的最近一次变更。首次保存后旧的 `notification_rules.json` 不再参与加载。
+- 剪贴板历史可能包含敏感内容。迁移时保留的 `shell.db.pre-phase0.bak` 同样包含历史数据。请勿把数据库或外置文件目录放入公开诊断包。既有备份、空间不足或校验失败都会推迟迁移，原始内联内容仍可读取。
+- 遇到桌面设置仅在本次会话生效的提示，先重新载入并核对当前值。不要手动用临时记录覆盖配置。历史目录中的准备记录可能对应中断的操作。
+
 ## 3. 隔离嵌套预览与 5 阶段 Chaos Monkey 测试
 
 开发调试或执行压测时，**严禁直接对正式宿主会话注入虚拟键鼠或高频洪水通知**。请始终使用 `niri/preview.kdl`（该配置刻意不加载 `conf/01-startup.kdl` 与本机边缘硬件覆盖，并禁用 `recent-windows` 防止 `Mod=Alt` 时 `Alt+Tab` 冲突，不会污染宿主 `systemd --user` 或正式 D-Bus 环境）。模块化压测器（`crates/niridesk-ctl/src/monkey/`）除原有 5 阶段外，已扩展 **Stage 1B**（`malformed_ipc.rs`：`24` 项畸形 IPC 帧头/尾随字节探测、`33` 项 `OpenStudioCard` ID 校验探测（`16` 合法 + `17` 非法）与 `DesktopMode` 校验探测）与 **Stage 5A**（`stage5_themes_edges/`：`FloatingIslands <-> UnifiedSpine` × 4 `DockEdge` × `show_telemetry` 矩阵），并在 `warmup_ops` 覆盖全浮层族且在基线/Stage 5/终态通过 `wait_for_reclaim_settled` 等待延迟 unmap 与 `350ms` `unrealize`/`malloc_trim(0)` 稳态回收；Stage 2 涵盖 Omni-Ray 逐级 `Esc` 校验及 `AxisSource::Wheel` 规范滚轮帧序，且 `niridesk-shell` 通过 `pending_unmaps` 帧时钟守卫防止快速翻转表面时触发 EGL mid-frame unmap 死锁：

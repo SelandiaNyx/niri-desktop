@@ -16,6 +16,7 @@
 
 mod apply_surfaces_and_persist;
 mod hydrate_and_resolve;
+mod placement;
 
 #[cfg(test)]
 mod tests;
@@ -24,7 +25,7 @@ use niridesk_design::{ColorMode, CornerProfile, DynamicVariant, EyeCareMode, Res
 use niridesk_ipc::{DaemonEvent, DockEdge, RailStyle, UiLocale};
 
 use super::super::ShellCoordinator;
-use super::solar_scheduler::sync_day_night_scheduler_from_disk_deferred;
+use super::preferences::{Desktop, Reply};
 use super::types::ThemeUpdateParams;
 
 /// Disk font and icon-theme overrides hydrated during explicit full reloads.
@@ -37,6 +38,9 @@ pub(super) struct DiskFontOverrides {
 
 /// Validated and fully resolved theme, geometry, locale, and change-detection payload.
 pub(super) struct ResolvedThemeUpdate {
+    /// Carry the original intent independently from resolved defaults. A
+    /// polarity toggle must not normalize another field back into the file.
+    pub(super) requested: ThemeUpdateParams,
     pub(super) explicit_empty_reload: bool,
     pub(super) preset_id: &'static str,
     pub(super) preset_corner_profile: CornerProfile,
@@ -46,6 +50,8 @@ pub(super) struct ResolvedThemeUpdate {
     pub(super) target_dynamic: bool,
     pub(super) target_seed: Rgb,
     pub(super) target_variant: DynamicVariant,
+    pub(super) store_seed: bool,
+    pub(super) store_variant: bool,
     pub(super) stored_optical_frost: Option<bool>,
     pub(super) stored_hue_nudge: Option<f32>,
     pub(super) stored_chroma_scale: Option<f32>,
@@ -94,17 +100,38 @@ impl ShellCoordinator {
         &mut self,
         params: ThemeUpdateParams,
     ) -> Result<(), String> {
+        if params.is_rail_only() {
+            self.apply_rail_request(params);
+            return Ok(());
+        }
+        if params.is_explicit_empty_reload() && !self.model.ephemeral {
+            return self.queue_desktop_reload(Reply::default());
+        }
+        self.apply_prepared_theme(params, None)
+    }
+
+    pub(super) fn apply_prepared_theme(
+        &mut self,
+        params: ThemeUpdateParams,
+        disk: Option<Desktop>,
+    ) -> Result<(), String> {
         let explicit_empty_reload = params.is_explicit_empty_reload();
         let (effective_params, disk_fonts) =
-            self.hydrate_theme_params(params, explicit_empty_reload);
-        let update = self.resolve_theme_update(effective_params, disk_fonts, explicit_empty_reload)?;
+            self.hydrate_theme_params(params, disk.as_ref());
+        let appearance = disk.as_ref().map_or(&self.model.user_state.appearance, |d| &d.projection);
+        let update = self.resolve_theme_update(
+            effective_params, disk_fonts, explicit_empty_reload, appearance,
+        )?;
 
-        // Also reload notification rules whenever Studio or hot-reload triggers a settings reload.
-        if !self.model.ephemeral {
+        // Studio owns an explicit rules-refresh RPC. Palette and placement
+        // changes must never queue SQLite reads ahead of actual notifications.
+        if let Some(desktop) = disk {
+            self.apply_desktop_preferences(desktop);
             self.model.reload_notification_rules();
-            if update.explicit_empty_reload {
-                sync_day_night_scheduler_from_disk_deferred(update.dark);
-            }
+        } else if !self.model.ephemeral {
+            // Even an idempotent explicit choice takes priority over an
+            // outstanding disk read that may contain a different setting.
+            self.preferences.reload.advance();
         }
 
         if !update.explicit_empty_reload

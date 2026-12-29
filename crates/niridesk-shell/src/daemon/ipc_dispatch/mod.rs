@@ -28,4 +28,4 @@ mod request_handlers;
 #[cfg(test)]
 pub(super) use self::desktop_modes::handle_desktop_mode_with_dispatch;
 pub(super) use self::desktop_modes::is_sub_osd_suppressed;
-pub(super) use self::request_handlers::{MainLoopIpcCall, handle_ipc_request};
+pub(super) use self::request_handlers::{MainLoopIpcCall, handle_ipc_call, handle_ipc_request};

@@ -369,7 +369,7 @@ fn notification_rule_engine_roundtrip_malformed_and_disabled_rules() {
     urgency.action = NotificationRuleAction::OverrideUrgency(2);
 
     let engine = NotificationRuleEngine::new(vec![disabled, active, urgency]);
-    engine.save(None, Some(&rules_path)).expect("save rule json");
+    std::fs::write(&rules_path, engine.export_json().unwrap()).expect("seed legacy rule export");
     let reloaded = NotificationRuleEngine::load(None, Some(&rules_path));
     assert_eq!(reloaded.rules().len(), 3);
 

@@ -15,6 +15,7 @@ use niridesk_ipc::OsdPayload;
 
 use super::super::{ShellCoordinator, remove_source_if_live};
 use super::super::theme_engine::{ThemeUpdateParams, schedule_deferred_theme_housekeeping};
+use super::super::theme_engine::preferences::Edits;
 use super::wallpaper_color::{
     MAX_DAMPER_DT_SECS, bump_wallpaper_seq, is_stale_wallpaper_color_result,
     permille_to_unit_f32, should_apply_damped_seed, should_persist_dynamic_seeds,
@@ -282,15 +283,13 @@ pub(in crate::daemon) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCo
                     &guard.model.user_state.appearance.dynamic_seeds,
                     &seeds_hex,
                 ) {
-                    guard.model.user_state.appearance.dynamic_seeds = seeds_hex.clone();
-                    if !guard.model.ephemeral {
-                        let app_path = niridesk_sys::AppearanceConfigFile::default_path();
-                        let mut app_cfg = niridesk_sys::AppearanceConfigFile::load_from(&app_path);
-                        if should_persist_dynamic_seeds(&app_cfg.dynamic_seeds, &seeds_hex) {
-                            app_cfg.dynamic_seeds = seeds_hex.clone();
-                            let _ = app_cfg.save_to(&app_path);
-                        }
-                    }
+                    let mut edits = Edits::appearance();
+                    edits.update(
+                        "dynamic_seeds",
+                        &mut guard.model.user_state.appearance.dynamic_seeds,
+                        seeds_hex,
+                    );
+                    guard.persist_preferences(edits);
                 }
 
                 sync_adaptive_scrim_provider(&mut guard);

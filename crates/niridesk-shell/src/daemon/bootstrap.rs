@@ -210,6 +210,7 @@ impl ShellCoordinator {
             css_errors,
             last_theme_css_swap: None,
             css_apply_timer: None,
+            preferences: Default::default(),
             blur_mgr,
             backend,
             ui_tx: ui_tx.clone(),

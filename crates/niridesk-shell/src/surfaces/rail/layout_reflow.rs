@@ -16,7 +16,6 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gtk4::prelude::*;
-use niridesk_design::CornerProfile;
 use niridesk_ipc::{DockEdge, RailStyle, UiLocale};
 
 use super::islands::RailIslandHost;
@@ -24,36 +23,10 @@ use super::status_pills::render_recording_pill;
 use super::telemetry::MonitorCell;
 use crate::state::ShellModel;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct RailGeometry {
-    edge: DockEdge,
-    style: RailStyle,
-    show_telemetry: bool,
-    rail_w: i32,
-    inset: i32,
-    island_gap: i32,
-    gap: i32,
-}
-
-/// Exact rail widget dimensions derived from `rail_width_px` so vertical orientation never
-/// overflows `44`/`48`/`52`px and horizontal rail height stays locked to `rail_w`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RailCellDims {
-    pub cell_dim: i32,
-    pub pod_btn_dim: i32,
-    pub compact_record_dim: i32,
-}
-
-impl RailCellDims {
-    pub(crate) fn for_rail(rail_w: i32) -> Self {
-        let clamped_w = rail_w.clamp(36, 72);
-        Self {
-            cell_dim: (clamped_w - 10).clamp(30, 42),
-            pod_btn_dim: (clamped_w - 14).clamp(26, 38),
-            compact_record_dim: (clamped_w - 12).clamp(28, 40),
-        }
-    }
-}
+mod geometry;
+pub(super) use geometry::IslandUpdate;
+pub(crate) use geometry::RailCellDims;
+use geometry::RailGeometry;
 
 /// Cloned GTK widget handles mutated together whenever `DockEdge`, `RailStyle`, `rail_width_px`,
 /// or `gap` updates.
@@ -122,30 +95,31 @@ impl LayoutReflowController {
         }
     }
 
-    pub fn apply(&mut self, model: &ShellModel, debounce: bool) -> ReflowOutcome {
-        let edge = model.snapshot.rail_edge;
-        let style = model.snapshot.rail_style;
-        let show_telemetry = model.snapshot.rail_show_telemetry;
-        let rail_w = i32::from(model.theme.geometry.rail_width_px);
-        let gap = i32::from(model.theme.geometry.layout_gap_px);
-        let is_soft_island = model.theme.corner_profile == CornerProfile::SoftTactile;
-        let inset = match style {
-            RailStyle::FloatingIslands => i32::from(model.theme.geometry.island_margin_px),
-            RailStyle::UnifiedSpine => {
-                if is_soft_island {
-                    8
-                } else {
-                    0
-                }
-            }
-        };
-        let island_gap = i32::from(model.theme.geometry.island_gap_px);
-
-        if let Some(prev) = self.geometry_timer.borrow_mut().take() {
-            prev.remove();
+    pub fn update_islands(&mut self, model: &ShellModel) -> Option<IslandUpdate> {
+        if self.geometry_timer.borrow().is_some() {
+            return None;
         }
+        let next = RailGeometry::from_model(model);
+        let change = next.island_update(self.applied_geometry.get()?)?;
+        self.applied_geometry.set(Some(next));
+        self.targets.telemetry_pod.set_visible(next.show_telemetry);
+        if change == IslandUpdate::Reparent {
+            self.targets.mount(next.style);
+            self.targets.host.apply_anchors_and_orientation(
+                next.style,
+                next.edge,
+                next.rail_w,
+                next.inset,
+                next.island_gap,
+                true,
+            );
+        }
+        Some(change)
+    }
 
-        let target_geom = RailGeometry {
+    pub fn apply(&mut self, model: &ShellModel, debounce: bool) -> ReflowOutcome {
+        let target_geom = RailGeometry::from_model(model);
+        let RailGeometry {
             edge,
             style,
             show_telemetry,
@@ -153,7 +127,12 @@ impl LayoutReflowController {
             inset,
             island_gap,
             gap,
-        };
+        } = target_geom;
+
+        if let Some(prev) = self.geometry_timer.borrow_mut().take() {
+            prev.remove();
+        }
+
         let prev_applied = self.applied_geometry.get();
         if prev_applied == Some(target_geom) {
             return ReflowOutcome {
@@ -238,6 +217,24 @@ impl Drop for LayoutReflowController {
 }
 
 impl RailReflowTargets {
+    fn mount(&self, style: RailStyle) {
+        self.host.mount_sections(
+            style,
+            &self.brand_btn,
+            &self.start_divider,
+            &self.workspaces_box,
+            &self.running_apps_box,
+            &self.clock_btn,
+            &self.record_pill_btn,
+            &self.cast_pill_btn,
+            &self.activity_capsule,
+            &self.telemetry_pod,
+            &self.tray_box,
+            &self.controls_pod,
+            &self.actions_pod,
+        );
+    }
+
     // Flat rail layout metrics and style flags (9 args + &self) committed atomically.
     #[allow(clippy::too_many_arguments)]
     fn commit(
@@ -253,21 +250,7 @@ impl RailReflowTargets {
         remap_for_layout_change: bool,
     ) {
         if reparent_for_style {
-            self.host.mount_sections(
-                style,
-                &self.brand_btn,
-                &self.start_divider,
-                &self.workspaces_box,
-                &self.running_apps_box,
-                &self.clock_btn,
-                &self.record_pill_btn,
-                &self.cast_pill_btn,
-                &self.activity_capsule,
-                &self.telemetry_pod,
-                &self.tray_box,
-                &self.controls_pod,
-                &self.actions_pod,
-            );
+            self.mount(style);
         }
 
         self.telemetry_pod.set_visible(show_telemetry);

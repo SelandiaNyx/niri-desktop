@@ -17,6 +17,7 @@ use niridesk_design::tr;
 use niridesk_sys::NotificationRule;
 
 use super::NotifRulesUi;
+use super::session::Edit;
 use super::super::helpers::{index_to_rule_action, validate_notification_regex};
 use super::sanitize::{
     RULE_ERROR_MAX_CHARS, RuleListCtx, WeakNotifAddWidgets, fallback_rule_title,
@@ -52,7 +53,7 @@ pub(super) fn wire_add_rule_form(ui: &NotifRulesUi<'_>, ctx: RuleListCtx) {
     let add_widgets = WeakNotifAddWidgets::from_ui(ui);
     let loc = ctx.loc;
     ui.btn_add_rule.connect_clicked(move |_| {
-        if ctx.runtime.read_only_mode || ctx.busy.get() {
+        if !ctx.can_edit() {
             return;
         }
         let (Some(ne), Some(ae), Some(se), Some(dd), Some(status_c)) = (
@@ -95,7 +96,7 @@ pub(super) fn wire_add_rule_form(ui: &NotifRulesUi<'_>, ctx: RuleListCtx) {
         }
 
         let raw_title = ne.text().trim().to_string();
-        let next_idx = ctx.state.borrow().len();
+        let next_idx = ctx.session.source.borrow().as_ref().map_or(0, |d| d.rules().len());
         let rule_name = if !raw_title.is_empty() {
             raw_title
         } else {
@@ -115,22 +116,14 @@ pub(super) fn wire_add_rule_form(ui: &NotifRulesUi<'_>, ctx: RuleListCtx) {
             action: index_to_rule_action(dd.selected()),
         };
 
-        let mut candidate = ctx.state.borrow().clone();
-        candidate.push(new_rule);
-
-        ctx.busy.set(true);
-        ctx.validate_if_alive();
-        ctx.rebuild_if_alive();
-
         let widgets_done = add_widgets.clone();
-        ctx.persist_candidate(
-            candidate,
-            &status_c,
-            Some(tr(
+        ctx.edit(
+            Edit::Add(Box::new(new_rule)),
+            tr(
                 loc,
                 "已保存新通知过滤规则并写入本地数据库。",
                 "Saved notification rule to persistent store.",
-            )),
+            ),
             move || {
                 widgets_done.clear_entries();
             },

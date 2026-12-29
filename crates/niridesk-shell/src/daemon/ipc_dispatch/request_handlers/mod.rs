@@ -37,6 +37,7 @@ use tokio::sync::oneshot;
 use super::monkey_probe::execute_monkey_probe;
 use crate::daemon::ShellCoordinator;
 use crate::daemon::theme_engine::ThemeUpdateParams;
+use crate::daemon::theme_engine::preferences::Reply;
 use crate::daemon::ui_events::handle_ui_event;
 use crate::state::UiEvent;
 
@@ -49,6 +50,34 @@ pub(super) const MAX_WALLPAPER_PATH_BYTES: usize = 4096;
 pub(in crate::daemon) struct MainLoopIpcCall {
     pub request: DaemonRequest,
     pub reply_tx: oneshot::Sender<DaemonResponse>,
+}
+
+/// Only disk-backed requests defer their reply. Taking the correlation
+/// sender lets other RPCs continue immediately, with no nested main loop.
+/// In particular, all rail placements retain synchronous snapshot semantics.
+pub(in crate::daemon) fn handle_ipc_call(
+    rc: &Rc<RefCell<ShellCoordinator>>,
+    request: DaemonRequest,
+    reply: &mut Option<oneshot::Sender<DaemonResponse>>,
+) -> Option<DaemonResponse> {
+    if request == DaemonRequest::reload_theme_simple(None, None) && !rc.borrow().model.ephemeral {
+        let _ = rc.borrow_mut().queue_desktop_reload(Reply(reply.take()));
+        return None;
+    }
+    if let DaemonRequest::SetClockTimezone { sync_with_system, timezone } = request {
+        clock_cast_workspace::queue_timezone(rc, sync_with_system, timezone, Reply(reply.take()));
+        return None;
+    }
+    if matches!(request, DaemonRequest::ReloadNotificationRules)
+        && let Some(tx) = reply.take()
+    {
+        let guard = rc.borrow();
+        if guard.model.store.rules.wait_for_refresh(tx) {
+            let _ = guard.model.request_rules(true);
+        }
+        return None;
+    }
+    Some(handle_ipc_request(rc, request))
 }
 
 pub(super) fn validate_workspace_name(raw: &str) -> Result<String, &'static str> {
@@ -340,9 +369,15 @@ pub(in crate::daemon) fn handle_ipc_request(
             media_perf_theme::handle_set_night_light(rc_coord, enabled, kelvin)
         }
         DaemonRequest::ReloadNotificationRules => {
-            rc_coord.borrow_mut().model.reload_notification_rules();
-            DaemonResponse::Ack {
-                message: "notification rules reloaded".to_string(),
+            if rc_coord.borrow().model.request_rules(true) {
+                DaemonResponse::Ack {
+                    message: "notification rules reloaded".to_string(),
+                }
+            } else {
+                DaemonResponse::Error {
+                    code: niridesk_ipc::ErrorCode::SubsystemUnavailable,
+                    message: "notification rules worker unavailable".to_string(),
+                }
             }
         }
         DaemonRequest::ReloadPowerTimers => media_perf_theme::handle_reload_power_timers(rc_coord),

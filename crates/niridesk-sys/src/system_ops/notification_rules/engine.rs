@@ -205,68 +205,32 @@ impl NotificationRuleEngine {
         state_root_dir().join("notification_rules.json")
     }
 
-    /// Load rules from `StateStore` (`notification_rules` SQLite table), falling back to
-    /// `notification_rules.json` ONLY when SQLite has no persisted rules yet (never resurrecting
-    /// deleted rules after `save()` persisted an explicit empty list).
+    /// Convenience at startup. Runtime reloads call `try_load` so a damaged
+    /// source never clears the previous working engine.
     pub fn load(store: Option<&StateStore>, json_fallback: Option<&Path>) -> Self {
-        let path = json_fallback
-            .map(Path::to_path_buf)
-            .unwrap_or_else(Self::default_json_path);
-        let json_rules: Option<Vec<NotificationRule>> =
-            crate::fs_safe::read_bytes_bounded_strict(&path, 512 * 1024, true)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Vec<NotificationRule>>(&bytes).ok());
-
-        if let Some(st) = store
-            && let Ok(rows) = st.load_notification_rule_rows()
-        {
-            if !rows.is_empty() {
-                let parsed: Vec<NotificationRule> = rows
-                    .into_iter()
-                    .filter_map(|j| serde_json::from_str(&j).ok())
-                    .take(MAX_NOTIFICATION_RULES)
-                    .collect();
-                return Self::new(parsed);
-            }
-            // SQLite table is explicitly empty: only import from JSON if JSON has legacy rules
-            // AND `save()` hasn't already marked SQLite authoritative (i.e. JSON is non-empty and
-            // SQLite has never been written via `save()`). If JSON is also empty or absent, honor empty.
-            if json_rules.as_ref().is_none_or(Vec::is_empty) {
-                return Self::default();
-            }
-        }
-        if let Some(parsed) = json_rules {
-            return Self::new(parsed);
-        }
-        Self::default()
+        let fallback = json_fallback.map(Path::to_owned).unwrap_or_else(Self::default_json_path);
+        super::snapshot::load_active(store, Some(&fallback), true).unwrap_or_default()
     }
 
-    /// Persist rules to both `notification_rules.json` (first, atomically) and `StateStore`
-    /// (`notification_rules` SQLite table) so clearing the last rule cannot resurrect stale JSON.
-    pub fn save(
-        &self,
-        store: Option<&mut StateStore>,
-        json_path: Option<&Path>,
-    ) -> Result<(), SystemOpsError> {
-        let list = self.rules();
-        if list.len() > MAX_NOTIFICATION_RULES {
-            return Err(SystemOpsError::Validation(format!(
-                "notification rule count exceeds limit ({MAX_NOTIFICATION_RULES})"
-            )));
+    /// Pass no fallback for isolated previews. Nonempty database rows and
+    /// committed empty lists never trigger a legacy file read.
+    pub fn try_load(
+        store: Option<&StateStore>,
+        json_fallback: Option<&Path>,
+    ) -> Result<Self, SystemOpsError> {
+        super::snapshot::load_active(store, json_fallback, false)
+    }
+
+    /// Produce an explicit legacy-format export. This compiled view is
+    /// deliberately unable to overwrite a database or source JSON file.
+    /// Persist edits through the snapshot that supplied their starting image.
+    pub fn export_json(&self) -> Result<Vec<u8>, SystemOpsError> {
+        let mut bytes = serde_json::to_vec_pretty(&self.rules())?;
+        bytes.push(b'\n');
+        if bytes.len() > super::snapshot::LEGACY_LIMIT {
+            return Err(SystemOpsError::Validation("notification export too large".into()));
         }
-        if let Some(p) = json_path {
-            let mut bytes = serde_json::to_vec_pretty(&list)?;
-            bytes.push(b'\n');
-            crate::fs_safe::atomic_write_bytes_strict(p, &bytes, 0o600, true)?;
-        }
-        if let Some(st) = store {
-            let mut rows = Vec::with_capacity(list.len());
-            for r in &list {
-                rows.push((r.id.clone(), serde_json::to_string(r)?));
-            }
-            st.save_notification_rule_rows(&rows)?;
-        }
-        Ok(())
+        Ok(bytes)
     }
 
     /// Evaluate incoming notification fields against ordered rules (first matching enabled rule wins).
@@ -415,27 +379,28 @@ pub fn build_silence_app_rule(app_name: &str) -> Result<NotificationRule, System
 
 /// Idempotently upsert a 1-click "Silence app" (`MuteToDrawer`) rule into `rules`.
 ///
-/// If a rule with the same deterministic ID or exact normalized `app_name_regex` already exists,
-/// it is updated in place (`enabled = true`, `action = MuteToDrawer`) instead of creating duplicates.
+/// A generated ID alone is insufficient. A user may have written a
+/// differently scoped rule with the same ID and additional matchers.
 pub fn upsert_silence_app_rule(
     rules: &mut Vec<NotificationRule>,
     app_name: &str,
 ) -> Result<NotificationRule, SystemOpsError> {
     let candidate = build_silence_app_rule(app_name)?;
-    if let Some(existing) = rules.iter_mut().find(|r| {
-        r.id == candidate.id
-            || (r.summary_regex.is_none()
-                && r.body_regex.is_none()
-                && r.category_regex.is_none()
-                && r.desktop_entry_regex.is_none()
-                && r.urgency_regex.is_none()
-                && r.app_name_regex
-                    .as_deref()
-                    .is_some_and(|p| p == candidate.app_name_regex.as_deref().unwrap_or("")))
-    }) {
+    let app_only = |r: &NotificationRule| {
+        r.summary_regex.is_none()
+            && r.body_regex.is_none()
+            && r.category_regex.is_none()
+            && r.desktop_entry_regex.is_none()
+            && r.urgency_regex.is_none()
+            && r.app_name_regex.as_ref().zip(candidate.app_name_regex.as_ref())
+                .is_some_and(|(old,new)| old.to_lowercase() == new.to_lowercase())
+    };
+    if rules.iter().any(|r| r.id == candidate.id && !app_only(r)) {
+        return Err(SystemOpsError::Io(std::io::ErrorKind::AlreadyExists.into()));
+    }
+    if let Some(existing) = rules.iter_mut().find(|rule| app_only(rule)) {
         existing.enabled = true;
         existing.action = NotificationRuleAction::MuteToDrawer;
-        existing.app_name_regex.clone_from(&candidate.app_name_regex);
         if existing.name.trim().is_empty() {
             existing.name.clone_from(&candidate.name);
         }
@@ -450,24 +415,26 @@ pub fn upsert_silence_app_rule(
     Ok(candidate)
 }
 
-/// Load notification rules from `store`/`json_path`, upsert a `MuteToDrawer` rule for `app_name`,
-/// and persist atomically to both targets provided.
+/// A silence edit is based on a reviewed ordered database image. The old
+/// file may seed a never-written database but can never take over on error.
 pub fn silence_app_in_store(
     app_name: &str,
     store: Option<&mut StateStore>,
     json_path: Option<&Path>,
 ) -> Result<NotificationRule, SystemOpsError> {
-    let engine = NotificationRuleEngine::load(store.as_deref(), json_path);
-    let mut list = engine.rules();
+    let Some(store) = store else {
+        return Err(SystemOpsError::Validation("notification database required".into()));
+    };
+    let source = super::NotificationRulesSnapshot::open(store, json_path)?;
+    let mut list = source.rules().to_vec();
     let rule = upsert_silence_app_rule(&mut list, app_name)?;
-    NotificationRuleEngine::new(list).save(store, json_path)?;
+    source.save(store, &list)?;
     Ok(rule)
 }
 
-/// Convenience helper for background tasks: upsert a `MuteToDrawer` rule for `app_name` in the
-/// default `StateStore` SQLite DB and `$XDG_STATE_HOME/niridesk/notification_rules.json`.
+/// Background-only helper. A database-open failure is visible to the caller.
 pub fn silence_app_default(app_name: &str) -> Result<NotificationRule, SystemOpsError> {
-    let mut store = StateStore::open_wal(crate::db::default_state_db_path()).ok();
+    let mut store = StateStore::open_wal(crate::db::default_state_db_path())?;
     let json_path = NotificationRuleEngine::default_json_path();
-    silence_app_in_store(app_name, store.as_mut(), Some(&json_path))
+    silence_app_in_store(app_name, Some(&mut store), Some(&json_path))
 }

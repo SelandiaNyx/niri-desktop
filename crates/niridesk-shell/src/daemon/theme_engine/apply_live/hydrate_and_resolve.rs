@@ -12,19 +12,19 @@
 use niridesk_design::{
     ColorMode, CornerProfile, DynamicThemeRequest, DynamicVariant, EyeCareMode, MAX_CHROMA_SCALE,
     MAX_FONT_SCALE, MAX_HUE_NUDGE_DEG, MIN_CHROMA_SCALE, MIN_FONT_SCALE, MIN_HUE_NUDGE_DEG, Rgb,
-    StageUiResidencePolicy, default_preset, find_preset, parse_dynamic_preset_id,
+    default_preset, find_preset, parse_dynamic_preset_id,
     resolve_opacity_override,
 };
 use niridesk_ipc::UiLocale;
 use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
-use niridesk_sys::{AppearanceConfigFile, LanguageConfigFile, load_user_desktop_state};
+use niridesk_sys::apps_and_store::state_store::MigratedAppearanceState;
 
 use super::super::super::ShellCoordinator;
 use super::super::types::{
-    ThemeUpdateParams, resolve_font_overrides_from_appearance, sync_appearance_fonts_from_disk,
+    ThemeUpdateParams, resolve_font_overrides_from_appearance,
 };
 use super::{DiskFontOverrides, ResolvedThemeUpdate};
-use crate::state::{BackendCommand, set_clock_timezone_override};
+use super::super::preferences::Desktop;
 
 const MAX_THEME_ERR_TOKEN_CHARS: usize = 64;
 
@@ -170,11 +170,13 @@ pub(super) fn sanitize_mono_size(raw: f64) -> Option<f32> {
 }
 
 impl ShellCoordinator {
-    /// Re-hydrate disk settings on explicit `Super+Ctrl+R` / `niridesk-ctl reload` (`!ephemeral`).
+    /// Convert a prepared snapshot into an explicit request. This stage is
+    /// pure; an invalid seed or variant must not already have changed the
+    /// live clock, audio state, scheduler, or night light.
     pub(super) fn hydrate_theme_params(
-        &mut self,
+        &self,
         params: ThemeUpdateParams,
-        explicit_empty_reload: bool,
+        disk: Option<&Desktop>,
     ) -> (ThemeUpdateParams, DiskFontOverrides) {
         let mut fonts = DiskFontOverrides {
             icon_theme: self.model.theme.icon_theme_override.clone(),
@@ -182,51 +184,15 @@ impl ShellCoordinator {
             mono_font: None,
             mono_size: None,
         };
-        if !(explicit_empty_reload && !self.model.ephemeral) {
+        let Some(disk) = disk else {
             return (params, fonts);
-        }
-
-        let app_cfg = AppearanceConfigFile::load_from(&AppearanceConfigFile::default_path());
-        let lang_cfg = LanguageConfigFile::load_from(&LanguageConfigFile::default_path());
-        let disk_state = load_user_desktop_state();
-
-        let eff_tz = lang_cfg.effective_clock_timezone().map(str::to_string);
-        self.model.snapshot.clock_sync_system_tz = eff_tz.is_none();
-        self.model.snapshot.clock_timezone = eff_tz.clone();
-        set_clock_timezone_override(eff_tz);
-
-        self.model.night_light_enabled = disk_state.night_light.enabled;
-        self.model.night_light_kelvin = u32::from(disk_state.night_light.kelvin.clamp(2500, 6500));
-        self.model.user_state.night_light = disk_state.night_light;
-        self.backend.send(BackendCommand::SetNightLight {
-            enabled: self.model.night_light_enabled,
-            kelvin: self.model.night_light_kelvin,
-        });
-
-        self.model.audio.overamp_enabled = app_cfg.audio_overamp;
-        self.model.user_state.appearance.audio_overamp = app_cfg.audio_overamp;
-        self.backend.send(BackendCommand::SetOveramp(app_cfg.audio_overamp));
-
-        sync_appearance_fonts_from_disk(&mut self.model.user_state.appearance, &app_cfg);
+        };
+        let app_cfg = &disk.app;
         fonts.icon_theme = app_cfg.icon_theme.clone();
-        fonts.ui_font = (!app_cfg.font.trim().is_empty() && app_cfg.font != "Noto Sans CJK SC")
-            .then(|| app_cfg.font.clone());
-        fonts.mono_font = (!app_cfg.mono_font.trim().is_empty()
-            && app_cfg.mono_font != "JetBrainsMono Nerd Font")
-            .then(|| app_cfg.mono_font.clone());
+        (fonts.ui_font, fonts.mono_font, _) =
+            resolve_font_overrides_from_appearance(&disk.projection);
         fonts.mono_size = sanitize_mono_size(app_cfg.mono_size);
-
         let op_override = resolve_opacity_override(app_cfg.opacity as f32, app_cfg.custom_opacity);
-        let appearance = &mut self.model.user_state.appearance;
-        appearance.dynamic_seeds = app_cfg.dynamic_seeds.clone();
-        appearance.optical_frost_ring = app_cfg.optical_frost_ring;
-        appearance.hue_nudge_deg = app_cfg.hue_nudge_deg;
-        appearance.chroma_scale = app_cfg.chroma_scale;
-        appearance.stage_ui_residence = app_cfg.stage_ui_residence.clone();
-        appearance.ui_gtk_renderer = app_cfg.ui_gtk_renderer.clone();
-        self.residence_policy =
-            StageUiResidencePolicy::from_slug(&app_cfg.stage_ui_residence).unwrap_or_default();
-
         let effective = ThemeUpdateParams {
             preset: find_preset(&app_cfg.preset).map(|p| p.id.to_string()),
             dark: Some(!app_cfg.color_mode.eq_ignore_ascii_case("light")),
@@ -239,7 +205,7 @@ impl ShellCoordinator {
             rail_edge: Some(app_cfg.rail_edge),
             rail_style: Some(app_cfg.rail_style),
             rail_show_telemetry: Some(app_cfg.rail_show_telemetry),
-            locale: UiLocale::try_from_code(&lang_cfg.ui_language),
+            locale: disk.language.as_ref().and_then(|(language, _)| UiLocale::try_from_code(&language.ui_language)),
             opacity_override: op_override,
             font_scale: (app_cfg.font_scale.is_finite()
                 && (MIN_FONT_SCALE..=MAX_FONT_SCALE).contains(&app_cfg.font_scale))
@@ -262,9 +228,13 @@ impl ShellCoordinator {
         params: ThemeUpdateParams,
         disk_fonts: DiskFontOverrides,
         explicit_empty_reload: bool,
+        appearance: &MigratedAppearanceState,
     ) -> Result<ResolvedThemeUpdate, String> {
-        let appearance = &self.model.user_state.appearance;
         let parsed_dynamic = params.preset.as_deref().and_then(parse_dynamic_preset_id);
+        // Effective defaults are not user intent. A polarity toggle must not
+        // turn a fallback seed/variant into a new persistent override.
+        let store_seed = parsed_dynamic.is_some() || params.wallpaper_seed.is_some();
+        let store_variant = parsed_dynamic.is_some() || params.dynamic_variant.is_some();
         let target_dynamic = parsed_dynamic.is_some()
             || params
                 .dynamic_palette
@@ -380,11 +350,12 @@ impl ShellCoordinator {
 
         Ok(ResolvedThemeUpdate {
             explicit_empty_reload, preset_id: preset.id, preset_corner_profile: preset.corner_profile,
-            dark_theme, light_theme, resolved, target_dynamic, target_seed, target_variant,
+            dark_theme, light_theme, resolved, target_dynamic, target_seed, target_variant, store_seed, store_variant,
             stored_optical_frost, stored_hue_nudge, stored_chroma_scale, prev_dark, dark, mode,
             target_eye_care, preset_switching, clear_opacity_override: params.clear_opacity_override,
             target_opacity, target_edge, target_rail_style, target_rail_telemetry, target_locale,
             theme_changed, edge_changed, rail_style_changed, locale_changed,
+            requested: params,
         })
     }
 }

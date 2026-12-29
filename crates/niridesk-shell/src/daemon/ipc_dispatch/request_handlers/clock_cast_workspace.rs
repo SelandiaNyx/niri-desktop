@@ -7,48 +7,66 @@ use std::rc::Rc;
 use niridesk_ipc::{DaemonEvent, DaemonResponse, ErrorCode};
 use niridesk_sys::LanguageConfigFile;
 
-use super::{
-    MAX_IPC_LABEL_CHARS, sanitize_error_snippet, validate_cast_output_name,
-    validate_workspace_name,
-};
+use super::{validate_cast_output_name, validate_workspace_name};
 use crate::daemon::ShellCoordinator;
 use crate::daemon::ui_events::handle_ui_event;
-use crate::state::UiEvent;
+use crate::daemon::theme_engine::preferences::{Edits, Reply};
+use crate::state::{ClockZone, UiEvent};
 
-pub(super) fn handle_set_clock_timezone(
-    rc_coord: &Rc<RefCell<ShellCoordinator>>,
+pub(super) fn queue_timezone(
+    rc: &Rc<RefCell<ShellCoordinator>>,
     sync_with_system: bool,
     timezone: Option<String>,
-) -> DaemonResponse {
-    let mut guard = rc_coord.borrow_mut();
-    let clean_tz = if sync_with_system {
-        None
-    } else {
-        let raw = timezone.as_deref().unwrap_or("").trim();
-        if raw.is_empty() || !niridesk_sys::is_valid_iana_timezone(raw) {
-            let safe_tz = sanitize_error_snippet(raw, MAX_IPC_LABEL_CHARS);
-            return DaemonResponse::Error {
+    reply: Reply,
+) {
+    let guard = rc.borrow();
+    let token = guard.preferences.clock.advance();
+    guard.preferences.reload.advance();
+    let previous = guard.model.snapshot.clock_timezone.clone();
+    let ephemeral = guard.model.ephemeral;
+    // This disk access includes IANA zoneinfo validation, not only the JSON
+    // read. Build the complete immutable GTimeZone off the GTK thread.
+    let _ = guard.model.store.port.submit(256 * 1024, move |_| {
+        let zone = if sync_with_system {
+            Some(ClockZone::system())
+        } else {
+            timezone.as_deref().and_then(ClockZone::custom)
+        };
+        let inactive = if !ephemeral && !sync_with_system && previous.is_none() {
+            LanguageConfigFile::load_from(&LanguageConfigFile::default_path()).clock_timezone
+        } else {
+            previous.unwrap_or_default()
+        };
+        (zone, inactive)
+    }, move |coord, (zone, inactive)| {
+        let mut guard = coord.borrow_mut();
+        if !guard.preferences.clock.current(token) || ephemeral != guard.model.ephemeral {
+            reply.rejected();
+            return;
+        }
+        let Some(zone) = zone else {
+            reply.finish(DaemonResponse::Error {
                 code: ErrorCode::InvalidArgument,
-                message: format!("invalid IANA timezone: {safe_tz}"),
-            };
+                message: "invalid IANA timezone".into(),
+            });
+            return;
+        };
+        let mut edits = Edits::language();
+        let sync = zone.selected.is_none();
+        edits.set("clock_sync_system_tz", guard.model.snapshot.clock_sync_system_tz, sync);
+        if let Some(tz) = &zone.selected {
+            edits.set("clock_timezone", &inactive, tz);
         }
-        Some(raw.to_string())
-    };
+        guard.preferences.system_clock.advance();
+        guard.model.snapshot.clock_sync_system_tz = sync;
+        guard.model.snapshot.clock_timezone = zone.selected.clone();
+        zone.install();
+        guard.persist_preferences(edits);
+        reply.finish(refresh_clock(&mut guard));
+    });
+}
 
-    crate::state::set_clock_timezone_override(clean_tz.clone());
-    guard.model.snapshot.clock_sync_system_tz = sync_with_system;
-    guard.model.snapshot.clock_timezone = clean_tz.clone();
-
-    if !guard.model.ephemeral {
-        let lang_path = LanguageConfigFile::default_path();
-        let mut lang_cfg = LanguageConfigFile::load_from(&lang_path);
-        lang_cfg.clock_sync_system_tz = sync_with_system;
-        if let Some(ref tz) = clean_tz {
-            lang_cfg.clock_timezone = tz.clone();
-        }
-        let _ = lang_cfg.save_to(&lang_path);
-    }
-
+fn refresh_clock(guard: &mut ShellCoordinator) -> DaemonResponse {
     guard.rail.refresh_clock();
     guard.sync_stage_rail_if_changed();
     if guard.is_notif_drawer_open() {
@@ -59,14 +77,27 @@ pub(super) fn handle_set_clock_timezone(
     let _ = guard
         .event_tx
         .send(DaemonEvent::StateUpdated(Box::new(guard.model.snapshot.clone())));
-
     DaemonResponse::Ack {
         message: format!(
             "clock_sync_system_tz={} clock_timezone={}",
-            sync_with_system,
-            clean_tz.as_deref().unwrap_or("system")
+            guard.model.snapshot.clock_sync_system_tz,
+            guard.model.snapshot.clock_timezone.as_deref().unwrap_or("system")
         ),
     }
+}
+
+/// In-process mode transitions have no RPC sender. The common "follow
+/// system" refresh is a pure synchronous redraw when already selected.
+pub(super) fn handle_set_clock_timezone(
+    rc_coord: &Rc<RefCell<ShellCoordinator>>,
+    sync_with_system: bool,
+    timezone: Option<String>,
+) -> DaemonResponse {
+    if sync_with_system && rc_coord.borrow().model.snapshot.clock_sync_system_tz {
+        return refresh_clock(&mut rc_coord.borrow_mut());
+    }
+    queue_timezone(rc_coord, sync_with_system, timezone, Reply::default());
+    DaemonResponse::Ack { message: "clock update queued".into() }
 }
 
 pub(super) fn handle_cast_set_window(

@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Desktop history and preferences
+
+- Edit, reorder and undo notification rules with version checks. Clearing the last rule also retires the old JSON import.
+- Preserve SQLite writer locks during permission checks and include committed WAL rows in clipboard migration backups. Skip damaged entries and cap full clipboard queries.
+- Queue shell preference updates and schedule reads off the GTK thread. Keep manual overrides across delayed clock updates and bypass full theme reloads for dock placement changes.
+
 ### Local account permissions
 
 - Review one supplemental group change at a time. Check local identities, protect the last administrator, and require a different administrator to remove access. Verify both membership records before offering a session-only undo.

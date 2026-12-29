@@ -8,7 +8,7 @@ use gtk4_layer_shell::KeyboardMode;
 use niridesk_ipc::{OsdPayload, ShellSurface, SurfaceAction, UiLocale};
 
 use super::super::{ShellCoordinator, remove_source_if_live};
-use super::persist_night_light_json;
+use super::super::theme_engine::preferences::Edits;
 use crate::state::{BackendCommand, UiEvent};
 use crate::surfaces::dynamic_island::{
     IslandOpenTrigger, IslandPillClickOutcome, resolve_rail_pill_click,
@@ -80,16 +80,12 @@ pub(super) fn handle_media_audio_display_event(
         UiEvent::SetOveramp(enabled) => {
             let mut guard = rc_coord.borrow_mut();
             guard.model.audio.overamp_enabled = enabled;
-            guard.model.user_state.appearance.audio_overamp = enabled;
+            let mut edits = Edits::appearance();
+            edits.update("audio_overamp", &mut guard.model.user_state.appearance.audio_overamp, enabled);
             if !enabled && guard.model.snapshot.audio_volume_percent > 100 {
                 guard.model.snapshot.audio_volume_percent = 100;
             }
-            if !guard.model.ephemeral {
-                let app_path = niridesk_sys::AppearanceConfigFile::default_path();
-                let mut app_cfg = niridesk_sys::AppearanceConfigFile::load_from(&app_path);
-                app_cfg.audio_overamp = enabled;
-                let _ = app_cfg.save_to(&app_path);
-            }
+            guard.persist_preferences(edits);
             guard.quick_deck.sync_sliders_only(&guard.model);
             guard.backend.send(BackendCommand::SetOveramp(enabled));
         }
@@ -432,11 +428,10 @@ pub(super) fn handle_media_audio_display_event(
             let en = guard.model.night_light_enabled;
             let kelvin = guard.model.night_light_kelvin;
             let loc = guard.model.locale();
-            guard.model.user_state.night_light.enabled = en;
-            guard.model.user_state.night_light.kelvin = kelvin.clamp(2500, 6500) as u16;
-            if !guard.model.ephemeral {
-                persist_night_light_json(&guard.model.user_state.night_light);
-            }
+            let mut edits = Edits::night_light();
+            edits.update("enabled", &mut guard.model.user_state.night_light.enabled, en);
+            edits.update("kelvin", &mut guard.model.user_state.night_light.kelvin, kelvin.clamp(2500, 6500) as u16);
+            guard.persist_preferences(edits);
             if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_from_model(&guard.model);
             } else {
@@ -464,11 +459,10 @@ pub(super) fn handle_media_audio_display_event(
                 guard.model.night_light_kelvin = k.clamp(2500, 6500);
             }
             let eff_kelvin = guard.model.night_light_kelvin;
-            guard.model.user_state.night_light.enabled = enabled;
-            guard.model.user_state.night_light.kelvin = eff_kelvin as u16;
-            if !guard.model.ephemeral {
-                persist_night_light_json(&guard.model.user_state.night_light);
-            }
+            let mut edits = Edits::night_light();
+            edits.update("enabled", &mut guard.model.user_state.night_light.enabled, enabled);
+            edits.update("kelvin", &mut guard.model.user_state.night_light.kelvin, eff_kelvin as u16);
+            guard.persist_preferences(edits);
             if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_from_model(&guard.model);
             } else {

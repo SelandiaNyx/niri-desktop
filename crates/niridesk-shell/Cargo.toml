@@ -20,12 +20,13 @@ gtk4 = { workspace = true }
 gtk4-layer-shell = { workspace = true }
 libc = { workspace = true }
 pango = { workspace = true }
+niridesk-config = { workspace = true }
 niridesk-design = { workspace = true }
 niridesk-ipc = { workspace = true }
 niridesk-sys = { workspace = true }
 niridesk-wayland = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

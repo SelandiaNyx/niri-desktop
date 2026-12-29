@@ -1,20 +1,13 @@
-//! Shared rule action/urgency label helpers, regex validator, and serialized persistence helper
+//! Shared rule action/urgency label helpers, regex validator, and bounded feedback
 //! for `notifications_keybinds::notif_rules`.
 
-use std::sync::Arc;
-use std::time::Duration;
-
-use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_ipc::{DaemonRequest, DaemonResponse, IpcClient, UiLocale};
+use niridesk_ipc::UiLocale;
 use niridesk_sys::{
-    NotificationRule, NotificationRuleAction, NotificationRuleEngine, StateStore,
-    default_state_db_path, validate_notification_regex as sys_validate_notification_regex,
+    NotificationRule, NotificationRuleAction, validate_notification_regex as sys_validate_notification_regex,
 };
 
 use super::rules_list::{RULE_ERROR_MAX_CHARS, sanitize_rule_display_text};
-use crate::domains::DomainCoordinator;
-use crate::runtime::StudioRuntime;
 
 pub(super) const HISTORY_FETCH_LIMIT: usize = 50;
 
@@ -191,102 +184,6 @@ pub(super) fn format_persist_feedback_message(base: &str, detail: &str) -> Strin
     } else {
         format!("{base} ({safe_detail})")
     }
-}
-
-/// Persist `rules` off the async worker via `spawn_blocking`, reload the shell daemon, and invoke
-/// `on_done(persisted)` FIRST (`true` = saved to SQLite+JSON so commit candidate; `false` = failed
-/// so roll back), then write the final status label and toast so input-clearing / validation hooks
-/// invoked by `on_done` can never overwrite save or error feedback.
-pub(super) fn persist_notification_rules_with_feedback(
-    runtime: &StudioRuntime,
-    rules: Vec<NotificationRule>,
-    coord: &DomainCoordinator,
-    status_lbl: &gtk4::Label,
-    success_msg: Option<&'static str>,
-    loc: UiLocale,
-    on_done: impl FnOnce(bool) + 'static,
-) {
-    if runtime.read_only_mode {
-        on_done(false);
-        return;
-    }
-    let lock = Arc::clone(&runtime.notif_write_lock);
-    let sock = runtime.socket_path.clone();
-    let coord_c = coord.clone();
-    let status_weak = status_lbl.downgrade();
-    coord.spawn_scoped(
-        runtime,
-        async move {
-            let _guard = lock.lock().await;
-            tokio::task::spawn_blocking(move || -> Result<(), String> {
-                let mut store = StateStore::open_wal(default_state_db_path())
-                    .map_err(|e| format!("sqlite open failed: {e}"))?;
-                let json_path = NotificationRuleEngine::default_json_path();
-                let engine = NotificationRuleEngine::new(rules);
-                engine
-                    .save(Some(&mut store), Some(&json_path))
-                    .map_err(|e| e.to_string())
-            })
-            .await
-            .map_err(|e| format!("save task panicked: {e}"))??;
-
-            let reload_warn = match IpcClient::send_oneshot_with_timeout(
-                &sock,
-                DaemonRequest::ReloadNotificationRules,
-                Duration::from_millis(500),
-            )
-            .await
-            {
-                Ok(DaemonResponse::Ack { .. }) => None,
-                Ok(DaemonResponse::Error { message, .. }) => Some(message),
-                Ok(other) => Some(format!("unexpected response: {other:?}")),
-                Err(err) => Some(err.to_string()),
-            };
-            Ok::<Option<String>, String>(reload_warn)
-        },
-        move |res| {
-            on_done(res.is_ok());
-            match &res {
-                Ok(None) => {
-                    if let Some(status_c) = status_weak.upgrade() {
-                        status_c.remove_css_class("error");
-                        if let Some(msg) = success_msg {
-                            status_c.set_text(msg);
-                        }
-                    }
-                    if let Some(msg) = success_msg {
-                        coord_c.toast(msg);
-                    }
-                }
-                Ok(Some(warn)) => {
-                    let base = tr(
-                        loc,
-                        "规则已保存，但通知服务热重载失败",
-                        "Rules saved, but notification daemon reload failed",
-                    );
-                    let msg = format_persist_feedback_message(base, warn);
-                    if let Some(status_c) = status_weak.upgrade() {
-                        status_c.add_css_class("error");
-                        status_c.set_text(&msg);
-                    }
-                    coord_c.toast(&msg);
-                }
-                Err(err) => {
-                    let base = tr(
-                        loc,
-                        "保存通知规则失败，已回滚未保存的更改",
-                        "Failed saving notification rules; unsaved change reverted",
-                    );
-                    let msg = format_persist_feedback_message(base, err);
-                    if let Some(status_c) = status_weak.upgrade() {
-                        status_c.add_css_class("error");
-                        status_c.set_text(&msg);
-                    }
-                    coord_c.toast(&msg);
-                }
-            }
-        },
-    );
 }
 
 pub(super) fn format_history_count_badge(count: usize, loc: UiLocale) -> String {

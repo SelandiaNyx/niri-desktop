@@ -174,9 +174,27 @@ pub(super) fn wire_startup_signals_and_timers(
                 let (y, m, d, _, hh, mm) = crate::state::local_clock_parts();
                 let (today_ymd, now_hhmm) = format_calendar_tick_keys(y, m, d, hh, mm);
                 let date = today_ymd.clone();
+                let follow_system = guard.model.snapshot.clock_sync_system_tz;
+                let timezone = guard.preferences.system_clock.advance();
                 guard.model.store.port.submit(256 * 1024, move |worker| {
-                    worker.db.claim_due_calendar_reminders(&date, &now_hhmm)
-                }, move |coord, result| {
+                    let zone = follow_system.then(crate::state::ClockZone::system);
+                    (worker.db.claim_due_calendar_reminders(&date, &now_hhmm), zone)
+                }, move |coord, (result, zone)| {
+                    if let Some(zone) = zone {
+                        let mut guard = coord.borrow_mut();
+                        if guard.model.snapshot.clock_sync_system_tz
+                            && guard.preferences.system_clock.current(timezone)
+                            && zone.install()
+                        {
+                            guard.rail.refresh_clock();
+                            guard.sync_stage_rail_if_changed();
+                            if guard.is_notif_drawer_open() {
+                                guard.notif_drawer.sync_from_model(&guard.model);
+                            } else {
+                                guard.notif_drawer_dirty = true;
+                            }
+                        }
+                    }
                     let Ok(due_list) = result else {
                         tracing::warn!("failed to query due reminders");
                         return;

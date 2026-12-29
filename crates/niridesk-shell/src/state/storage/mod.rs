@@ -5,6 +5,8 @@
 mod chat;
 pub(crate) use chat::ChatPage;
 mod notifications;
+mod rules;
+pub(crate) use rules::RuleLoads;
 mod worker;
 pub(crate) use worker::{Port, Service};
 
@@ -50,7 +52,7 @@ pub(crate) struct ShellStore {
     pub chat_pending: bool,
     pub workspace_pending: bool,
     pub calendar_revision: Revision,
-    pub rules_revision: Revision,
+    pub rules: RuleLoads,
 }
 
 impl ShellStore {
@@ -78,7 +80,7 @@ impl ShellStore {
             chat_pending: false,
             workspace_pending: false,
             calendar_revision: Revision::default(),
-            rules_revision: Revision::default(),
+            rules: RuleLoads::default(),
         }
     }
 

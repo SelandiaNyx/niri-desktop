@@ -368,7 +368,7 @@ fn shell_model_loads_notification_rules_skipping_corrupt_json_rows() {
         ("rule-valid".to_string(), valid_json),
         ("rule-corrupt".to_string(), "{not-json".to_string()),
     ];
-    assert!(store.save_notification_rule_rows(&rows).is_ok());
+    assert!(store.seed_preview_notification_rules(&rows).is_ok());
 
     let model = ShellModel::new(true, store, UserDesktopState::default());
     let loaded = model.notif_rules.rules();

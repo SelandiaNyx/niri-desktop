@@ -4,7 +4,7 @@
 //! - **Owns**: Exact `.nd-row` GTK widget tree, CSS classes (incl. `.nd-user-content`), tooltips,
 //!   accessible labels, confirmation dialog copy, and state-mutation helpers keyed by raw `rule.id`.
 //! - **Does NOT own**: Empty-state container rendering (`mod.rs`), add-rule form (`add_form.rs`), or
-//!   SQLite/JSON persistence implementation (`helpers.rs`).
+//!   SQLite persistence implementation (`session.rs`).
 //! - **Safety**: All rule lookups use raw unmodified `rule.id`; display/a11y/dialog titles pass
 //!   through `sanitize_rule_title_for_display`; row closures capture weak widget/slot handles only.
 
@@ -13,6 +13,7 @@ use niridesk_design::tr;
 use niridesk_sys::NotificationRule;
 
 use super::super::helpers::{localize_rule_title_and_pattern, rule_action_label};
+use super::session::Edit;
 use super::sanitize::{
     RULE_PATTERN_MAX_CHARS, RuleListCtx, sanitize_rule_display_text,
     sanitize_rule_title_for_display,
@@ -216,22 +217,14 @@ pub(super) fn build_rule_row(
 
 fn wire_toggle_switch(sw: &gtk4::Switch, rule_id: String, ctx: RuleListCtx) {
     sw.connect_state_set(move |sw_ref, enabled| {
-        if ctx.runtime.read_only_mode || ctx.busy.get() {
-            return glib::Propagation::Stop;
-        }
-        let Some(status_lbl) = ctx.status_lbl.upgrade() else {
-            return glib::Propagation::Stop;
-        };
-        let mut candidate = ctx.state.borrow().clone();
-        if !toggle_rule_by_id(&mut candidate, &rule_id, enabled) {
+        if !ctx.can_edit() {
             return glib::Propagation::Stop;
         }
         // Disable switch in-place without destroying it inside its own `state-set` handler.
-        ctx.busy.set(true);
         sw_ref.set_sensitive(false);
-        ctx.validate_if_alive();
-        ctx.persist_candidate(candidate, &status_lbl, None, || {});
-        glib::Propagation::Proceed
+        ctx.edit(Edit::Toggle(rule_id.clone(), enabled),
+                 tr(ctx.loc, "已更新通知规则。", "Notification rule updated."), || {});
+        glib::Propagation::Stop
     });
 }
 
@@ -243,60 +236,37 @@ fn wire_move_button(
     success_msg: &'static str,
 ) {
     btn.connect_clicked(move |_| {
-        if ctx.runtime.read_only_mode || ctx.busy.get() {
-            return;
-        }
-        let Some(status_lbl) = ctx.status_lbl.upgrade() else {
-            return;
-        };
-        let mut candidate = ctx.state.borrow().clone();
-        if !mutate(&mut candidate, &rule_id) {
-            return;
-        }
-        ctx.busy.set(true);
-        ctx.validate_if_alive();
-        ctx.rebuild_if_alive();
-        ctx.persist_candidate(candidate, &status_lbl, Some(success_msg), || {});
+        ctx.edit(Edit::Move(rule_id.clone(), mutate), success_msg, || {});
     });
 }
 
 fn wire_delete_button(btn: &gtk4::Button, rule_id: String, disp_title: String, ctx: RuleListCtx) {
     let loc = ctx.loc;
     btn.connect_clicked(move |btn_ref| {
-        if ctx.runtime.read_only_mode || ctx.busy.get() {
+        if !ctx.can_edit() {
             return;
         }
+        let token = ctx.session.generation.get();
         let heading = tr(loc, "确认删除该通知规则？", "Delete notification rule?");
         let body = if loc.is_zh() {
-            format!("即将永久删除规则“{disp_title}”，删除后将立即刷新通知守护进程。")
+            format!("将删除规则“{disp_title}”。可以在下一次修改前撤销。")
         } else {
-            format!("Permanently delete rule \"{disp_title}\" and reload the notification daemon?")
+            format!("Delete rule \"{disp_title}\"? You can undo this until the next change.")
         };
         let accept = tr(loc, "删除规则", "Delete Rule");
         let rule_id_ok = rule_id.clone();
         let ctx_ok = ctx.clone();
         confirm_destructive(Some(btn_ref), heading, &body, accept, move || {
-            if ctx_ok.runtime.read_only_mode || ctx_ok.busy.get() {
+            if ctx_ok.session.generation.get() != token {
                 return;
             }
-            let Some(status_lbl) = ctx_ok.status_lbl.upgrade() else {
-                return;
-            };
-            let mut candidate = ctx_ok.state.borrow().clone();
-            if !delete_rule_by_id(&mut candidate, &rule_id_ok) {
-                return;
-            }
-            ctx_ok.busy.set(true);
-            ctx_ok.validate_if_alive();
-            ctx_ok.rebuild_if_alive();
-            ctx_ok.persist_candidate(
-                candidate,
-                &status_lbl,
-                Some(tr(
+            ctx_ok.edit(
+                Edit::Delete(rule_id_ok),
+                tr(
                     loc,
                     "已删除通知过滤规则。",
                     "Deleted notification rule.",
-                )),
+                ),
                 || {},
             );
         });

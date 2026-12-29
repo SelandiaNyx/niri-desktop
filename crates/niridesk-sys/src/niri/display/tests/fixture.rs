@@ -40,7 +40,7 @@ pub(super) struct Peer {
     pub next_reload_failure: bool,
     pub next_reload_disconnect: bool,
     pub lost_reply: Option<usize>,
-    pub reset_on_publish: Option<PathBuf>,
+    pub reset_on_publish: Option<(PathBuf, Option<&'static str>)>,
 }
 
 impl Peer {
@@ -49,7 +49,10 @@ impl Peer {
             if self
                 .reset_on_publish
                 .as_ref()
-                .is_some_and(|file| file.is_file())
+                .is_some_and(|(file, expected)| {
+                    file.is_file()
+                        && expected.is_none_or(|text| fs::read_to_string(file).unwrap() == text)
+                })
             {
                 self.reset_on_publish = None;
                 self.outputs
@@ -93,6 +96,25 @@ pub(super) struct Rig {
     _dir: SocketWorkspace,
 }
 
+// The preview races a reload stream against an output query and may drop
+// its losing socket. A cancelled reply must not kill the peer that handles
+// subsequent recovery requests. All other fixture I/O errors remain fatal.
+fn accepted<T>(result: std::io::Result<T>) -> Option<T> {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+    match result {
+        Ok(value) => Some(value),
+        Err(error)
+            if matches!(
+                error.kind(),
+                BrokenPipe | ConnectionReset | ConnectionAborted
+            ) =>
+        {
+            None
+        }
+        Err(error) => panic!("unexpected test transport failure: {error}"),
+    }
+}
+
 impl Rig {
     pub fn new() -> Self {
         let (dir, paths) = config();
@@ -107,12 +129,15 @@ impl Rig {
         let server = tokio::task::spawn_local(async move {
             while let Ok((mut io, _)) = listener.accept().await {
                 let mut line = String::new();
-                if BufReader::new(&mut io).read_line(&mut line).await.unwrap() == 0 {
+                if !matches!(
+                    accepted(BufReader::new(&mut io).read_line(&mut line).await),
+                    Some(1..)
+                ) {
                     continue;
                 }
                 if line.trim() == "\"EventStream\"" {
                     let initial = fs::read(&watched).ok();
-                    io.write_all(b"{\"Ok\":\"Handled\"}\n{\"WindowsChanged\":{\"windows\":[]}}\n{\"ConfigLoaded\":{\"failed\":false}}\n").await.unwrap();
+                    if accepted(io.write_all(b"{\"Ok\":\"Handled\"}\n{\"WindowsChanged\":{\"windows\":[]}}\n{\"ConfigLoaded\":{\"failed\":false}}\n").await).is_none() {continue;}
                     if std::mem::take(&mut state.borrow_mut().next_reload_disconnect) {
                         continue;
                     }
@@ -136,7 +161,7 @@ impl Rig {
                     .borrow_mut()
                     .reply(serde_json::from_str(&line).unwrap());
                 if let Some(value) = value {
-                    io.write_all(format!("{value}\n").as_bytes()).await.unwrap();
+                    let _ = accepted(io.write_all(format!("{value}\n").as_bytes()).await);
                 }
             }
         });

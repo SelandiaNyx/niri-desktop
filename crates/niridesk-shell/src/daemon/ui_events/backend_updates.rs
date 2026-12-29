@@ -11,6 +11,7 @@ use super::super::ipc_dispatch;
 use super::super::passkey_events;
 use super::super::stage_rail_bridge::{handle_stage_rail_action, schedule_or_cancel_eco_idle_trim};
 use super::super::surfaces_lifecycle::schedule_coalesced_ui_flush;
+use super::super::theme_engine::preferences::Edits;
 use super::super::{STUDIO_APP_ID, ShellCoordinator};
 use super::{retire_polkit_locked, sync_niri_cast_snapshot};
 use crate::state::{BackendCommand, OmniMode, UiEvent};
@@ -390,19 +391,24 @@ pub(super) fn handle_backend_update_event(
             {
                 let mut guard = rc_coord.borrow_mut();
                 guard.residence_policy = policy;
-                guard.model.user_state.appearance.stage_ui_residence =
-                    policy.as_str().to_string();
-                if !guard.model.ephemeral {
-                    let app_path = niridesk_sys::AppearanceConfigFile::default_path();
-                    let mut app_cfg = niridesk_sys::AppearanceConfigFile::load_from(&app_path);
-                    app_cfg.stage_ui_residence = policy.as_str().to_string();
-                    let _ = app_cfg.save_to(&app_path);
-                }
+                let mut edits = Edits::appearance();
+                edits.update(
+                    "stage_ui_residence",
+                    &mut guard.model.user_state.appearance.stage_ui_residence,
+                    policy.as_str().to_string(),
+                );
+                guard.persist_preferences(edits);
             }
             schedule_or_cancel_eco_idle_trim(rc_coord);
         }
         UiEvent::ReloadNotificationRules => {
-            rc_coord.borrow_mut().model.reload_notification_rules();
+            let guard = rc_coord.borrow();
+            if !guard.model.request_rules(true) {
+                guard.storage_warning(
+                    "规则已保存，暂未刷新。请在设置中重新载入通知规则。",
+                    "Rules were saved. Reload them in settings to apply the change.",
+                );
+            }
         }
         UiEvent::ReloadRailLayout => {
             let mut guard = rc_coord.borrow_mut();

@@ -209,7 +209,8 @@ fn swaync_notification_rule_engine_regex_persistence_and_notempty_work() {
     ];
 
     let engine = NotificationRuleEngine::new(rules);
-    engine.save(Some(&mut store), None).unwrap();
+    super::NotificationRulesSnapshot::open(&store,None).unwrap()
+        .save(&mut store,&engine.rules()).unwrap();
     let reloaded = NotificationRuleEngine::load(Some(&store), None);
 
     // 1. Case-insensitive Discord -> MuteToDrawer
@@ -611,7 +612,8 @@ fn swaync_json_import_multiline_body_fault_isolation_and_store_clearing() {
     let mut store = StateStore::open_in_memory().unwrap();
     silence_app_in_store("ClearMe", Some(&mut store), Some(&json_path)).unwrap();
     assert_eq!(NotificationRuleEngine::load(Some(&store), Some(&json_path)).rules().len(), 1);
-    NotificationRuleEngine::default().save(Some(&mut store), Some(&json_path)).unwrap();
+    super::NotificationRulesSnapshot::open(&store,Some(&json_path)).unwrap()
+        .save(&mut store,&[]).unwrap();
     assert!(NotificationRuleEngine::load(Some(&store), Some(&json_path)).rules().is_empty());
     let _ = fs::remove_dir_all(&dir);
 }

@@ -7,7 +7,7 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    MAX_NOTIFICATION_ENTRIES, StateStore, StoreError, has_control_or_bidi, invalid_input,
+    MAX_NOTIFICATION_ENTRIES, StateStore, StoreError, invalid_input,
     sanitize_multiline_text, sanitize_single_line_text,
 };
 
@@ -21,9 +21,6 @@ const MAX_NOTIF_ACTION_KEY_CHARS: usize = 128;
 const MAX_NOTIF_ACTION_LABEL_CHARS: usize = 128;
 const MAX_NOTIF_ACTIONS_JSON_BYTES: usize = 16 * 1024;
 const MAX_NOTIF_LIST_LIMIT: usize = 10_000;
-const MAX_NOTIFICATION_RULES: usize = 512;
-const MAX_NOTIFICATION_RULE_ID_BYTES: usize = 256;
-const MAX_NOTIFICATION_RULE_JSON_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewNotification {
@@ -289,50 +286,19 @@ impl StateStore {
         Ok(removed_ext_ids)
     }
 
-    // ========================================================================
-    // Calendar Reminders & Scheduled Tasks (SQLite WAL)
-    // ========================================================================
-
-
-    /// Atomically replace the ordered list of `(rule_id, rule_json)` entries using `BEGIN IMMEDIATE`.
-    pub fn save_notification_rule_rows(
+    /// Seed an in-memory preview. Raw rows are useful for damaged-data
+    /// fixtures, but must never bypass version checks on a live database.
+    pub fn seed_preview_notification_rules(
         &mut self,
         rows: &[(String, String)],
     ) -> Result<(), StoreError> {
-        if rows.len() > MAX_NOTIFICATION_RULES {
-            return Err(invalid_input("too many notification rules"));
-        }
-        for (id, json_str) in rows {
-            if id.is_empty() || id.len() > MAX_NOTIFICATION_RULE_ID_BYTES || has_control_or_bidi(id)
-            {
-                return Err(invalid_input("invalid notification rule id"));
-            }
-            if json_str.len() > MAX_NOTIFICATION_RULE_JSON_BYTES {
-                return Err(invalid_input("notification rule JSON exceeds 64 KiB limit"));
-            }
-        }
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute("DELETE FROM notification_rules", [])?;
-        for (idx, (id, json_str)) in rows.iter().enumerate() {
-            let pos = i64::try_from(idx).unwrap_or(i64::MAX);
-            tx.execute(
-                "INSERT INTO notification_rules (id, position, rule_json) VALUES (?1, ?2, ?3)",
-                params![id, pos, json_str],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+        super::rule_history::import(self, rows)
     }
 
     /// Load ordered `rule_json` strings from `notification_rules`.
     pub fn load_notification_rule_rows(&self) -> Result<Vec<String>, StoreError> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT rule_json FROM notification_rules ORDER BY position ASC",
-        )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+        Ok(super::rule_history::current(self)?
+            .rows.into_iter().map(|(_, text)| text).collect())
     }
 
 }

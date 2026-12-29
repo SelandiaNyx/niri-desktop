@@ -186,6 +186,14 @@ pub(in crate::daemon) fn schedule_deferred_theme_housekeeping(
     rc_coord: &Rc<RefCell<ShellCoordinator>>,
 ) {
     super::super::stage_rail_bridge::schedule_or_cancel_eco_idle_trim(rc_coord);
+    // A hidden telemetry island may already have retired the last sample
+    // timer. Re-enable it without requiring a separate Quick Deck open.
+    let active = {
+        let guard = rc_coord.borrow();
+        !guard.model.ephemeral && (guard.is_quick_deck_open()
+            || (guard.is_rail_open() && guard.model.snapshot.rail_show_telemetry))
+    };
+    ShellCoordinator::sync_deck_telemetry_timer(rc_coord, active);
     let mut prev = rc_coord.borrow_mut().css_apply_timer.take();
     let _ = remove_source_if_live(&mut prev);
     if !rc_coord.borrow().has_pending_theme_housekeeping() {

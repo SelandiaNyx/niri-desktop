@@ -11,7 +11,7 @@ use niridesk_ipc::{DaemonRequest, DaemonResponse, IpcClient};
 use niridesk_sys::{
     AspectCategory, AudioController, BluetoothSnapshot, BluezClient, BrightnessController,
     HardwareMonitor, NetworkManagerClient, NiriClient, NiriOutput, NiriSnapshotManager,
-    NotificationRuleEngine, PowerProfilesClient, ProcessSampler, UserDesktopState, WallpaperItem,
+    PowerProfilesClient, ProcessSampler, UserDesktopState, WallpaperItem,
     WallpaperKind, WallpaperLibrarySnapshot, WallpaperResolution, WallpaperSource,
     WallpaperStateFile, default_color_swatches_json_path, detect_cpu_topology,
     detect_optional_tools, inspect_user_caches, list_available_timezones, load_swatches_json,
@@ -299,7 +299,8 @@ pub(super) async fn hydrate_all_domains_async(
         let caches = inspect_user_caches();
         let snaps = snap_mgr_c.list_snapshots().unwrap_or_default();
         let swatches = load_swatches_json(&default_color_swatches_json_path());
-        let notif_rules = NotificationRuleEngine::load(None, None).rules();
+        // The notification card opens its own reviewed database snapshot
+        // on demand. Never seed it from a potentially stale legacy JSON file.
         let opt_tools = detect_optional_tools();
         let avail_tz = list_available_timezones();
         let hidraw_devs = niridesk_rgb::probe_hidraw_devices().unwrap_or_default();
@@ -311,7 +312,6 @@ pub(super) async fn hydrate_all_domains_async(
             caches,
             snaps,
             swatches,
-            notif_rules,
             opt_tools,
             avail_tz,
             hidraw_devs,
@@ -391,7 +391,6 @@ pub(super) async fn hydrate_all_domains_async(
         caches,
         snaps,
         swatches,
-        notif_rules,
         opt_tools,
         avail_tz,
         hidraw_devs,
@@ -405,7 +404,6 @@ pub(super) async fn hydrate_all_domains_async(
         data.cache_inspection = caches;
         data.snapshots = snaps;
         data.color_swatches = swatches;
-        data.notification_rules = notif_rules;
         data.hidraw_devices = Some(hidraw_devs);
         data.mangohud = mangohud;
         data.cpu_topology = cpu_topology;

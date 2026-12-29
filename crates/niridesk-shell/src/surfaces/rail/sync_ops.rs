@@ -23,6 +23,7 @@ use gtk4::prelude::*;
 use niridesk_sys::SniItemStatus;
 
 use super::SpatialRailSurface;
+use super::layout_reflow::IslandUpdate;
 use crate::state::ShellModel;
 
 /// Compute `(show_telemetry, has_visible_tray, show_divider)` for the telemetry/tray island.
@@ -36,6 +37,26 @@ pub(super) fn telemetry_island_flags(
 }
 
 impl SpatialRailSurface {
+    /// A pure rail request has no new theme, workspace list or SNI data.
+    /// Reparented app buttons do capture an owner window, so refresh that
+    /// one strip on a style change. Edge flips retain the full geometry path.
+    pub(crate) fn apply_rail_placement(&mut self, model: &ShellModel) {
+        self.host.rail_visible.set(model.snapshot.rail_visible);
+        if let Some(update) = self.layout.update_islands(model) {
+            if update == IslandUpdate::Reparent {
+                self.rebuild_running_apps(model);
+            }
+            if model.snapshot.rail_show_telemetry {
+                self.sync_telemetry(model);
+            }
+            self.sync_telemetry_island_state(model);
+            self.host.sync_dynamic_offsets();
+            return;
+        }
+        self.apply_geometry_and_edge(model, false);
+        self.sync_non_strip_from_model(model);
+    }
+
     /// Re-apply `DockEdge` / `RailStyle` orientation, Layer-Shell anchoring, exclusive-zone setup,
     /// and unmap/remap when layout geometry changes so Niri immediately re-allocates bounds.
     ///

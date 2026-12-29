@@ -278,7 +278,7 @@ async fn hot_swap_never_sends_the_old_outputs_settings_to_a_replacement() {
 async fn watcher_mismatch_reverses_file_and_live_preview() {
     run_case(async {
         let rig = Rig::new();
-        rig.peer.borrow_mut().reset_on_publish = Some(rig.target.clone());
+        rig.peer.borrow_mut().reset_on_publish = Some((rig.target.clone(), None));
         assert_eq!(
             run(rig.paths.clone(), &rig.client, rig.request(1.5), || async {
                 true
@@ -307,18 +307,10 @@ async fn watcher_failure_during_undo_keeps_previous_undo_slot() {
             Ok(Saved)
         );
         let expected = fs::read_to_string(&rig.target).unwrap();
-        let path = rig.target.clone();
-        let peer = rig.peer.clone();
-        let watch = tokio::task::spawn_local(async move {
-            for _ in 0..200 {
-                if fs::read_to_string(&path).unwrap() == text {
-                    peer.borrow_mut().reset_on_publish = Some(path);
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            panic!("undo not published");
-        });
+        // Arm the peer before running the undo. Every output request now
+        // observes the real on-disk revision instead of depending on a
+        // polling task getting a timeslice during the short preview.
+        rig.peer.borrow_mut().reset_on_publish = Some((rig.target.clone(), Some(text)));
         let result = run(
             rig.paths.clone(),
             &rig.client,
@@ -326,7 +318,7 @@ async fn watcher_failure_during_undo_keeps_previous_undo_slot() {
             || async { true },
         )
         .await;
-        watch.await.unwrap();
+        assert!(rig.peer.borrow().reset_on_publish.is_none());
         assert_eq!(result, Err(Unverified));
         assert_eq!(fs::read_to_string(&rig.target).unwrap(), expected);
         assert_eq!(rig.scale(), 1.5);

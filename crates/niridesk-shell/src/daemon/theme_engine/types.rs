@@ -40,13 +40,26 @@ impl ThemeUpdateParams {
     /// Return `true` when every explicit override field is unset (i.e. `Super+Ctrl+R` /
     /// `niridesk-ctl reload` / Omni-Ray full desktop hot-reload).
     pub const fn is_explicit_empty_reload(&self) -> bool {
+        self.only_rail_fields()
+            && self.rail_edge.is_none()
+            && self.rail_style.is_none()
+            && self.rail_show_telemetry.is_none()
+    }
+
+    /// Keep the empty request distinct: it is a full desktop reload. Never let
+    /// geometry bypass validation of a second request field such as a palette.
+    pub(super) const fn is_rail_only(&self) -> bool {
+        self.only_rail_fields()
+            && (self.rail_edge.is_some()
+                || self.rail_style.is_some()
+                || self.rail_show_telemetry.is_some())
+    }
+
+    const fn only_rail_fields(&self) -> bool {
         self.preset.is_none()
             && self.dark.is_none()
             && self.eye_care.is_none()
             && self.corner_profile.is_none()
-            && self.rail_edge.is_none()
-            && self.rail_style.is_none()
-            && self.rail_show_telemetry.is_none()
             && self.locale.is_none()
             && self.opacity_override.is_none()
             && self.font_scale.is_none()

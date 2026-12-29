@@ -157,11 +157,25 @@ fn wal_clipboard_blob_migration_creates_backup_preserves_not_null_and_cleans_blo
     assert_eq!(inline_len, 0, "externalized row must clear inline payload bytes");
     assert_eq!(stored_len, legacy_img.len() as i64);
 
+    // Compare identical schemas, before and after moving the payload. New
+    // independent tables also consume pages in a fresh legacy upgrade. A
+    // comparison against the original two-row, one-table file misses this.
+    let before = std::fs::metadata(&bak_path).unwrap().len();
     let migrated_size = std::fs::metadata(&db_path).unwrap().len();
+    assert!(before >= legacy_size);
     assert!(
-        migrated_size < legacy_size,
-        "VACUUM must shrink migrated db ({migrated_size} < {legacy_size})"
+        migrated_size + ((legacy_img.len() / 2) as u64) < before,
+        "VACUUM must recover at least half the externalized image ({migrated_size} vs {before})"
     );
+    let snapshot = Connection::open_with_flags(
+        &bak_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW
+    ).unwrap();
+    let recovered: Vec<u8> = snapshot.query_row(
+        "SELECT payload FROM clipboard_entries WHERE content_hash=?1 AND blob_file IS NULL",
+        params![&legacy_hash], |r| r.get(0)
+    ).unwrap();
+    assert_eq!(recovered,legacy_img);
+    drop(snapshot);
 
     // API compatibility: summary payload_len and lazy payload read return original bytes.
     let summaries = store.recent_clipboard_summaries(10).unwrap();
