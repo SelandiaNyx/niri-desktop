@@ -1,66 +1,177 @@
-//! Universal x86_64 Arch Linux kernel & package-manager tunables with bounded read-only
-//! sysfs/procfs probing, pure-Rust lossless config patchers, backup-first persistence, and
-//! symlink-guarded Polkit elevation.
-//!
-//! - **Submodules**:
-//!   - `mod.rs`: Public constants, `KernelTunablesSnapshot`, and 100%-compatible re-exports.
-//!   - `probe.rs`: Bounded sysfs/procfs/pacman probes and strict THP token validation.
-//!   - `render_and_patch.rs`: Validators, tmpfiles/sysctl renderers, lossless `pacman.conf` patcher.
-//!   - `polkit_apply.rs`: Symlink-guarded `umask 077` Polkit scripts and async apply helpers.
-//!   - `tests.rs`: All 3 original tests plus 2 new hardening tests.
-//! - **Safety**: Zero `unsafe`; all Polkit targets reject symlinks and create `0600` temp backups.
+//! Review memory settings for this boot or for the next startup. Each
+//! target has its own immutable baseline and single-use inverse. Reading a
+//! page does not take locks, authorize writes or inspect package settings.
 
-mod polkit_apply;
-mod probe;
-mod render_and_patch;
-
+mod current;
+mod startup;
 #[cfg(test)]
 mod tests;
 
-use serde::{Deserialize, Serialize};
+use crate::system_ops::SystemOpsError;
+use current::Current;
+pub use niridesk_config::memory::{Edit, Field, Group, live::Reading};
+use startup::Startup;
 
-pub use self::polkit_apply::{
-    apply_pacman_options_via_polkit, apply_thp_mode_via_polkit, apply_vm_tunables_via_polkit,
-    build_pacman_polkit_args, build_sysctl_polkit_args, build_thp_polkit_args,
-};
-pub use self::probe::{
-    parse_pacman_conf_options, parse_thp_active_token, probe_kernel_tunables,
-    probe_kernel_tunables_at,
-};
-pub use self::render_and_patch::{
-    patch_pacman_conf_options, render_sysctl_studio_conf, render_thp_tmpfiles_conf,
-    validate_pacman_parallel_downloads, validate_thp_mode, validate_vm_tunables,
-};
-
-pub const THP_TMPFILES_PATH: &str = "/etc/tmpfiles.d/99-niridesk-thp-madvise.conf";
-pub const SYSCTL_STUDIO_PATH: &str = "/etc/sysctl.d/99-niridesk-studio.conf";
-pub const PACMAN_CONF_PATH: &str = "/etc/pacman.conf";
-
-pub(super) const THP_SYSFS_DIR: &str = "/sys/kernel/mm/transparent_hugepage";
-pub(super) const PROC_SYS_VM_DIR: &str = "/proc/sys/vm";
-
-/// Snapshot of live kernel memory / THP settings and `/etc/pacman.conf` options.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KernelTunablesSnapshot {
-    pub thp_enabled: String,
-    pub thp_defrag: String,
-    pub vm_swappiness: Option<u32>,
-    pub vm_max_map_count: Option<u64>,
-    pub vm_vfs_cache_pressure: Option<u32>,
-    pub pacman_parallel_downloads: Option<u32>,
-    pub pacman_color_enabled: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Live,
+    Startup,
 }
 
-impl Default for KernelTunablesSnapshot {
-    fn default() -> Self {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Issue {
+    Unavailable,
+    Unsupported,
+    ReadOnly,
+    Invalid,
+    NoChange,
+    NoUndo,
+    Changed,
+    NoHelper,
+    Cancelled,
+    Denied,
+    Unverified,
+}
+
+#[derive(Clone)]
+pub struct Workspace {
+    group: Group,
+    current: Current,
+    startup: Result<Startup, Issue>,
+}
+
+impl Workspace {
+    /// All calls that open files or check live state belong on a worker.
+    /// No inferred boot defaults. A missing line means no local override.
+    pub fn open(group: Group) -> Self {
         Self {
-            thp_enabled: "unavailable".to_string(),
-            thp_defrag: "unavailable".to_string(),
-            vm_swappiness: None,
-            vm_max_map_count: None,
-            vm_vfs_cache_pressure: None,
-            pacman_parallel_downloads: None,
-            pacman_color_enabled: false,
+            group,
+            current: Current::open(group),
+            startup: Startup::open(group),
         }
+    }
+    pub fn group(&self) -> Group {
+        self.group
+    }
+    pub fn live(&self, field: Field) -> Option<&Reading> {
+        self.current.image.get(field)
+    }
+    pub fn saved(&self, field: Field) -> Option<&str> {
+        self.startup.as_ref().ok()?.get(field)
+    }
+    pub fn issue(&self, scope: Scope) -> Option<Issue> {
+        match scope {
+            Scope::Live => self.current.issue(),
+            Scope::Startup => match &self.startup {
+                Ok(s) => s.read_only().then_some(Issue::ReadOnly),
+                Err(e) => Some(*e),
+            },
+        }
+    }
+    pub fn can_undo(&self, scope: Scope) -> bool {
+        self.issue(scope).is_none()
+            && match scope {
+                Scope::Live => self.current.inverse.is_some(),
+                Scope::Startup => self.startup.as_ref().is_ok_and(Startup::can_undo),
+            }
+    }
+    /// Pure availability check for the current draft. Repeat the checks
+    /// against the immutable baseline and the kernel before committing.
+    pub fn available(&self, scope: Scope, field: Field) -> bool {
+        self.issue(scope).is_none()
+            && self.live(field).is_some()
+            && (scope == Scope::Startup || self.current.writable.contains(&field))
+    }
+
+    pub async fn review(&self, scope: Scope, edit: &Edit) -> Result<Review, Issue> {
+        if edit.group() != self.group {
+            return Err(Issue::Invalid);
+        }
+        // The structured editor offers only locally advertised THP
+        // options. The raw boot editor remains a separate bounded path.
+        if edit
+            .changes()
+            .any(|(field, value)| !self.live(field).is_some_and(|r| r.supports(value)))
+        {
+            return Err(Issue::Unsupported);
+        }
+        self.prepare(scope, Some(edit)).await
+    }
+    pub async fn review_undo(&self, scope: Scope) -> Result<Review, Issue> {
+        self.prepare(scope, None).await
+    }
+    async fn prepare(&self, scope: Scope, edit: Option<&Edit>) -> Result<Review, Issue> {
+        if let Some(e) = self.issue(scope) {
+            return Err(e);
+        }
+        match scope {
+            Scope::Live => self.current.plan(edit),
+            Scope::Startup => self.startup.as_ref().map_err(|e| *e)?.plan(edit).await,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub field: Field,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+enum Target {
+    Live(current::Plan),
+    Startup(startup::Plan),
+}
+
+/// A single-use proposal. Only the five parsed values go to the UI. Never
+/// copy an administrator's raw comments into status labels or logs.
+pub struct Review {
+    target: Target,
+    changes: Vec<Change>,
+    undo: bool,
+}
+
+impl Review {
+    pub fn changes(&self) -> &[Change] {
+        &self.changes
+    }
+    pub fn is_undo(&self) -> bool {
+        self.undo
+    }
+    pub fn scope(&self) -> Scope {
+        match self.target {
+            Target::Live(_) => Scope::Live,
+            Target::Startup(_) => Scope::Startup,
+        }
+    }
+    pub fn removes_file(&self) -> bool {
+        matches!(&self.target,Target::Startup(plan) if plan.removes_file())
+    }
+    /// Consume the exact proposal. Both paths check again after Polkit.
+    pub async fn apply(self) -> Result<(), Issue> {
+        match self.target {
+            Target::Live(plan) => plan.apply(self.undo).await,
+            Target::Startup(plan) => plan.apply(self.undo).await,
+        }
+    }
+}
+
+fn translate(error: SystemOpsError) -> Issue {
+    match error {
+        SystemOpsError::PermissionDenied(s) if s == "config-helper-unavailable" => Issue::NoHelper,
+        SystemOpsError::PermissionDenied(s) if s == "config-authorization-cancelled" => {
+            Issue::Cancelled
+        }
+        SystemOpsError::PermissionDenied(_) => Issue::Denied,
+        SystemOpsError::Io(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::WouldBlock
+            ) =>
+        {
+            Issue::Changed
+        }
+        SystemOpsError::Validation(_) => Issue::Invalid,
+        _ => Issue::Unverified,
     }
 }

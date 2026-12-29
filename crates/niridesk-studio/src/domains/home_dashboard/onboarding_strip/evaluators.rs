@@ -105,14 +105,15 @@ pub fn evaluate_aur_helper_check(
     }
 }
 
-/// Evaluate Check #2: `/etc/pacman.d/mirrorlist` contains `>= 1` enabled HTTPS mirror.
+/// Ready means a trusted configuration directly references active HTTPS rows.
+/// No connection or package lookup occurs in this onboarding check.
 pub fn evaluate_mirrorlist_check(
     doc: &ArchMirrorlistDocument,
     loc: UiLocale,
 ) -> OnboardingCheckItem {
     let title = tr(loc, "软件源镜像", "Mirrorlist");
     let target = (StudioTab::PackagesSecurity, "pkg-mirrorlist");
-    let https_count = if doc.source_exists {
+    let https_count = if doc.issue.is_none() && !doc.repositories.is_empty() {
         doc.entries
             .iter()
             .filter(|e| {
@@ -154,7 +155,7 @@ pub fn evaluate_mirrorlist_check(
             id: OnboardingCheckId::Mirrorlist,
             status: OnboardingCheckStatus::NeedsSetup,
             title,
-            detail: tr(loc, "缺少可用镜像或未测速", "No active HTTPS mirror").to_string(),
+            detail: tr(loc, "未能确认软件仓库直接使用已启用的加密镜像。", "Could not verify a repository with an active HTTPS mirror.").to_string(),
             detail_is_user_content: false,
             action_label: tr(loc, "选择镜像", "Configure"),
             target,
@@ -474,4 +475,3 @@ pub fn format_bootstrap_tier_suffix(tier: BootstrapProfileTier, loc: UiLocale) -
         (BootstrapProfileTier::Full, UiLocale::EnUs) => " · Full Tier",
     }
 }
-

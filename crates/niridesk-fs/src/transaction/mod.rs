@@ -213,6 +213,34 @@ impl Directory {
         Ok(Lock(self))
     }
 
+    /// Inspect a public, root-relative policy input without opening it for
+    /// content. NO_XDEV also rejects same-device bind mounts. Compare the
+    /// returned stamp with a subsequent anchored read before using its bytes.
+    pub fn public_stamp(&self, relative: &Path, gid: u32, limit: usize) -> io::Result<Stamp> {
+        if relative.as_os_str().is_empty()
+            || relative
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+            || relative.components().collect::<PathBuf>().as_os_str() != relative.as_os_str()
+        {
+            return Err(denied());
+        }
+        let file: File = openat2(
+            &self.file,
+            relative,
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        )?
+        .into();
+        let meta = file.metadata()?;
+        let stamp = Stamp::of(&meta, self.uid)?;
+        if stamp.mode != 0o644 || stamp.gid != gid || meta.len() > limit as u64 {
+            return Err(denied());
+        }
+        Ok(stamp)
+    }
+
     pub fn read(&self, name: &OsStr, limit: usize) -> io::Result<Option<Snapshot>> {
         basename(name)?;
         let flags =

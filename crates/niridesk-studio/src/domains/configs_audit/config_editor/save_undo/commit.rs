@@ -11,16 +11,14 @@ use super::super::session::{Editor, Phase};
 use super::{Change, ConfigMutationTargets, Review};
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{
-    ConfigBackupMeta, ConfigDocument, KernelTunablesSnapshot, SystemOpsError, probe_kernel_tunables,
-};
+use niridesk_sys::{ConfigBackupMeta, ConfigDocument, SystemOpsError};
 use std::rc::Rc;
 
 struct Receipt {
     saved: ConfigDocument,
     backups: Vec<ConfigBackupMeta>,
     reload: LiveReloadOutcome,
-    tunables: Option<KernelTunablesSnapshot>,
+    tunables: bool,
 }
 
 fn matches_review(target: Option<Option<&str>>, actual: Option<&str>) -> bool {
@@ -136,13 +134,7 @@ impl Editor {
             let backups = tokio::task::spawn_blocking(move || manager.list_backups(&id))
                 .await
                 .unwrap_or_default();
-            let tunables = if targets.needs_tunable_sync {
-                tokio::task::spawn_blocking(probe_kernel_tunables)
-                    .await
-                    .ok()
-            } else {
-                None
-            };
+            let tunables = targets.needs_tunable_sync;
             Ok(Receipt {
                 saved,
                 reload,
@@ -179,10 +171,11 @@ impl Editor {
             },
         };
         let (warn, message) = receipt_message(published, reload, self.loc);
+        let id = saved.entry().id.clone();
         self.install(saved, backups);
         if let Some(hooks) = self.hooks.upgrade() {
-            if let Some(snapshot) = tunables {
-                hooks.trigger_sync_tunables(&snapshot);
+            if tunables {
+                hooks.trigger_sync_tunables(&id);
             }
             hooks.trigger_refresh_backup_archive();
         }

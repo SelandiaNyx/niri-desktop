@@ -213,14 +213,14 @@ fn sanitize_copy_trims_valid_text_and_falls_back_on_mixed_or_empty_copy() {
 
 #[test]
 fn health_autofix_state_transitions_and_token_precedence_guards() {
-    // Simulated remediation lifecycle: [firewall, thp] -> fix firewall -> [thp] -> fix thp -> [].
+    // A legacy THP finding retains its deep link but must never authorize a change.
     let fw_warn = mk_audit_item(7, AuditSeverity::Warn, "Polkit: active, Firewall: disabled");
     let thp_err = mk_audit_item(6, AuditSeverity::Error, "ZRAM: active, THP: always");
     let fw_ok = mk_audit_item(7, AuditSeverity::Ok, "Polkit: active, Firewall: disabled");
     let thp_ok = mk_audit_item(6, AuditSeverity::Ok, "ZRAM: active, THP: always");
 
     assert_eq!(classify_audit_fix(&fw_warn), Some(HomeFix::HostFirewall));
-    assert_eq!(classify_audit_fix(&thp_err), Some(HomeFix::ThpMadvise));
+    assert_eq!(classify_audit_fix(&thp_err), None);
     assert_eq!(classify_audit_fix(&fw_ok), None);
     assert_eq!(classify_audit_fix(&thp_ok), None);
 
@@ -252,7 +252,7 @@ fn health_autofix_state_transitions_and_token_precedence_guards() {
         AuditSeverity::Warn,
         "pending .pacnew/.pacsave: 0, ZRAM: inactive, THP: always",
     );
-    assert_eq!(classify_audit_fix(&l6_zram_and_thp), Some(HomeFix::ThpMadvise));
+    assert_eq!(classify_audit_fix(&l6_zram_and_thp), None);
     assert_eq!(
         deep_link_for_audit_item(&l6_zram_and_thp),
         (StudioTab::StorageServices, "storage-zram-maint")

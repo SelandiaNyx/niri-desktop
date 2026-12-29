@@ -2,6 +2,8 @@
 //! or authorization agent. Exercise concurrent editors, symlink replacement,
 //! reversible creation, and separation of preview-only historical backups.
 
+mod pacman;
+
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::{PermissionsExt, symlink};

@@ -290,3 +290,42 @@ fn finished_sibling_is_published_only_once_with_its_recorded_identity() {
     assert_eq!(fs::read(root.0.join(to)).unwrap(), b"ok");
     assert_eq!(fs::read(root.0.join(from)).unwrap(), b"bad");
 }
+
+#[test]
+fn public_stamp_rejects_aliases_hidden_permissions_and_noncanonical_paths() {
+    let root = Scratch::new();
+    let dir = root.open();
+    let file = root.0.join("nested/file");
+    fs::create_dir(root.0.join("nested")).unwrap();
+    fs::write(&file, "safe").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    let gid = fs::metadata(&file).unwrap().gid();
+    let check = |name: &str| dir.public_stamp(Path::new(name), gid, 4);
+    let stamp = check("nested/file").unwrap();
+    assert_eq!(stamp.ino, fs::metadata(&file).unwrap().ino());
+    assert!(dir.public_stamp(Path::new("nested/file"), gid, 3).is_err());
+    assert!(
+        dir.public_stamp(Path::new("nested/file"), gid.wrapping_add(1), 4)
+            .is_err()
+    );
+    symlink("nested", root.0.join("alias")).unwrap();
+    symlink("file", root.0.join("nested/alias")).unwrap();
+    for name in [
+        "",
+        ".",
+        "./nested/file",
+        "nested/file/",
+        "nested//file",
+        "nested/./file",
+        "nested/../nested/file",
+        "alias/file",
+        "nested/alias",
+    ] {
+        assert!(check(name).is_err(), "{name}");
+    }
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(check("nested/file").is_err());
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::hard_link(&file, root.0.join("copy")).unwrap();
+    assert!(check("nested/file").is_err());
+}

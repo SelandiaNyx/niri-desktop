@@ -11,7 +11,6 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
-    use crate::arch_mirrors_bundle::{parse_mirrorlist, render_mirrorlist};
     use crate::system_ops::current_unix_ms;
     use std::os::unix::fs::PermissionsExt;
 
@@ -103,24 +102,15 @@ use std::path::PathBuf;
     }
 
     #[test]
-    fn mirror_presets_prepend_dedup_and_render_cleanly() {
-        let presets = curated_mirror_region_presets();
-        assert_eq!(presets.len(), 5);
-
-        let raw = "## Existing\n#Server = https://mirrors.tuna.tsinghua.edu.cn/archlinux/$repo/os/$arch\nServer = https://example.org/archlinux/$repo/os/$arch\n";
-        let doc = parse_mirrorlist(raw);
-        let merged = merge_mirror_preset_into_doc(&doc, MirrorRegionPreset::ChinaMainland);
-
-        // 6 China preset mirrors + 1 non-duplicate existing mirror (TUNA deduplicated case-insensitively).
-        assert_eq!(merged.len(), 7);
-        assert!(merged[0].url.contains("mirrors.ustc.edu.cn"));
-        assert!(merged[0].enabled);
-        assert!(merged.last().unwrap().url.contains("example.org"));
-        assert_eq!(merged.iter().enumerate().filter(|(i, e)| e.id != *i).count(), 0);
-
-        let rendered = render_mirrorlist(&doc, &merged).unwrap();
-        assert!(rendered.contains("Server = https://mirrors.ustc.edu.cn/archlinux/$repo/os/$arch"));
-        assert!(rendered.contains("Server = https://example.org/archlinux/$repo/os/$arch"));
+    fn mirror_presets_are_https_templates(){
+        let presets=curated_mirror_region_presets();
+        assert_eq!(presets.len(),5);
+        for spec in presets{
+            for row in spec.mirrors{
+                assert!(row.url.starts_with("https://"));
+                assert!(row.url.contains("$repo")&&row.url.contains("$arch"));
+            }
+        }
     }
 
     #[test]

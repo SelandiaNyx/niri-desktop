@@ -19,6 +19,8 @@ const PROGRAM: &str = env!("CARGO_BIN_EXE_niridesk-admin");
 const ACTOR: &str = "1234";
 
 mod common;
+#[path = "admin_namespace/memory.rs"]
+mod memory;
 use common::Sandbox;
 
 impl Sandbox {
@@ -41,6 +43,38 @@ impl Sandbox {
             assert_eq!(s.stamp.gid, rustix::process::getegid().as_raw());
             s.stamp.uid = 0;
             s.stamp.gid = 0;
+        }
+        if t == Target::Mirrorlist {
+            // The receipt commits both public files. Reproduce the expected
+            // scope independently, including the mapped owner of pacman.conf.
+            let mut config = Directory::open(&self.0.join("etc"), effective_uid())
+                .unwrap()
+                .read("pacman.conf".as_ref(), t.limit())
+                .unwrap()
+                .unwrap();
+            assert_eq!(config.stamp.gid, rustix::process::getegid().as_raw());
+            config.stamp.uid = 0;
+            config.stamp.gid = 0;
+            let context = proof::version("pacman/mirror-consumer", Some(&config));
+            return proof::version(&format!("{}/{context}", t.id()), image.as_ref());
+        }
+        if t == Target::PacmanOptions {
+            let raw = std::str::from_utf8(&image.as_ref().unwrap().data).unwrap();
+            if raw
+                .lines()
+                .any(|s| s == "Include = /etc/pacman.d/mirrorlist")
+            {
+                let mut list = Directory::open(&self.0.join("etc/pacman.d"), effective_uid())
+                    .unwrap()
+                    .read("mirrorlist".as_ref(), t.limit())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(list.stamp.gid, rustix::process::getegid().as_raw());
+                list.stamp.uid = 0;
+                list.stamp.gid = 0;
+                let context = proof::version("pacman/settings-include", Some(&list));
+                return proof::version(&format!("{}/{context}", t.id()), image.as_ref());
+            }
         }
         proof::version(t.id(), image.as_ref())
     }
@@ -161,6 +195,9 @@ fn isolated_admin_protocol() {
         "# manual main file\n"
     );
 
+    mirror_protocol(&fx);
+    options_protocol(&fx);
+
     let target = Target::VirtualMemory;
     let body = "vm.swappiness = 80\n";
     let request = fx.propose(target, body);
@@ -189,4 +226,115 @@ fn isolated_admin_protocol() {
         2,
     );
     assert!(!fx.path(Target::Blacklist).try_exists().unwrap());
+}
+
+// Use only the chroot's synthetic files. No package command or connection.
+// round_trip checks receipts, bytes, permissions, actor/nonce and replay.
+fn mirror_protocol(fx: &Sandbox) {
+    const TARGET: Target = Target::Mirrorlist;
+    const CONFIG: &str =
+        "[options]\nArchitecture = auto\n[extra]\nInclude = /etc/pacman.d/mirrorlist\n";
+    let first = "Server = https://one.example/Arch/$repo/os/$arch";
+    let second = "Server = https://two.example/arch/$repo/os/$arch";
+    let fixed = "Server = http://old.example/arch/$repo/os/$arch";
+    let before = format!("# local\r\n{first}\n# {second}\n{fixed}");
+    let proposed = format!("# local\r\n {second}\n#{first}\n{fixed}");
+    fx.seed("etc/pacman.conf", CONFIG);
+    fx.seed("etc/pacman.d/mirrorlist", &before);
+    fx.round_trip(TARGET, &proposed);
+
+    for rejected in [
+        proposed.replace("two.example", "other.example"),
+        proposed.replace("http://", "https://"),
+        proposed.replace("\n ", "\n# "),
+        format!("{proposed}\nSigLevel = Never\n"),
+    ] {
+        fx.run(
+            &fx.propose(TARGET, &rejected),
+            ACTOR,
+            Some(&rejected),
+            true,
+            2,
+        );
+        assert_eq!(fs::read_to_string(fx.path(TARGET)).unwrap(), before);
+    }
+
+    let stale = fx.propose(TARGET, &proposed);
+    fx.seed("etc/new.conf", CONFIG);
+    fs::rename(fx.0.join("etc/new.conf"), fx.0.join("etc/pacman.conf")).unwrap();
+    fx.run(&stale, ACTOR, Some(&proposed), true, 4);
+    assert_eq!(fs::read_to_string(fx.path(TARGET)).unwrap(), before);
+
+    let save = fx.propose(TARGET, &proposed);
+    fx.run(&save, ACTOR, Some(&proposed), true, 0);
+    let undo = Request {
+        target: TARGET,
+        operation: Operation::Undo,
+        base: fx.version(TARGET),
+        desired: proof::content(TARGET.id(), Some(&before)),
+        nonce: save.nonce,
+    };
+    fx.seed("etc/pacman.conf", &CONFIG.replace("[extra]", "[core]"));
+    fx.run(&undo, ACTOR, None, true, 4);
+    assert_eq!(fs::read_to_string(fx.path(TARGET)).unwrap(), proposed);
+}
+
+// The active include participates in version checks in the opposite
+// direction too. A local-only configuration never needs a mirror list.
+fn options_protocol(fx: &Sandbox) {
+    const TARGET: Target = Target::PacmanOptions;
+    let before = "[options]\n#Color\nArchitecture = auto\n# local\n[extra]\nInclude = /etc/pacman.d/mirrorlist\n";
+    let after = before.replace("#Color", "ParallelDownloads = 8\nColor");
+    fx.seed("etc/pacman.conf", before);
+    fx.round_trip(TARGET, &after);
+    for invalid in [
+        after.replace("[extra]", "[other]"),
+        after.replace("Color", "Color\nHookDir = /tmp/test"),
+        after.replace("Color", "Color\nSigLevel = Never"),
+        after.replace("8", "0"),
+    ] {
+        fx.run(
+            &fx.propose(TARGET, &invalid),
+            ACTOR,
+            Some(&invalid),
+            true,
+            2,
+        );
+    }
+    let old = fx.propose(TARGET, &after);
+    let mirror = fx.path(Target::Mirrorlist);
+    let identical = fx.0.join("etc/same");
+    fs::copy(&mirror, &identical).unwrap();
+    fs::rename(&identical, &mirror).unwrap();
+    fx.run(&old, ACTOR, Some(&after), true, 4);
+    assert_eq!(fs::read_to_string(fx.path(TARGET)).unwrap(), before);
+    let approved = fx.propose(TARGET, &after);
+    fx.run(&approved, ACTOR, Some(&after), true, 0);
+    let undo = Request {
+        target: TARGET,
+        operation: Operation::Undo,
+        base: fx.version(TARGET),
+        desired: proof::content(TARGET.id(), Some(before)),
+        nonce: approved.nonce,
+    };
+    fx.seed(
+        "etc/pacman.d/mirrorlist",
+        "Server = https://other.example/$repo/os/$arch\n",
+    );
+    fx.run(&undo, ACTOR, None, true, 4);
+    assert_eq!(fs::read_to_string(fx.path(TARGET)).unwrap(), after);
+
+    fs::remove_file(mirror).unwrap();
+    let direct = "[options]\r\nColor\r\n[extra]\r\nServer = https://direct.example/$repo/os/$arch";
+    fx.seed("etc/pacman.conf", direct);
+    fx.round_trip(
+        TARGET,
+        &direct.replace("Color", "ParallelDownloads = 2\r\n#Color"),
+    );
+    let desired = direct.replace("Color", "#Color");
+    let pending = fx.propose(TARGET, &desired);
+    let private = direct.replace("https://", "https://user:pass@");
+    fx.seed("etc/pacman.conf", &private);
+    fx.run(&pending, ACTOR, Some(&desired), true, 5);
+    assert_eq!(fs::read_to_string(fx.path(TARGET)).unwrap(), private);
 }

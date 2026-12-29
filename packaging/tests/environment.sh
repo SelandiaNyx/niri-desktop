@@ -27,8 +27,8 @@ export DBUS_SESSION_BUS_ADDRESS="unix:path=${sandbox}/no-session" DBUS_SYSTEM_BU
 export LC_ALL=C PATH="${mock}:/usr/bin"
 unset DISPLAY WAYLAND_DISPLAY NIRI_SOCKET CARGO_TARGET_DIR SSH_CONNECTION SSH_CLIENT SSH_TTY
 (umask 077 && mkdir -p -- "${HOME}" "${XDG_RUNTIME_DIR}" "${XDG_CACHE_HOME}" "${TMPDIR}")
-for cmd in cargo git sudo pkexec pacman paru yay systemctl systemd-analyze niri gpg repo-add makepkg curl \
-    ufw ss nft iptables-save ip6tables-save; do
+for cmd in cargo git sudo pkexec pacman pacman-conf paru yay systemctl systemd-analyze niri gpg repo-add makepkg curl \
+    ufw ss nft iptables-save ip6tables-save snapper udevadm lsusb; do
     cat > "${mock}/${cmd}" <<'SH'
 #!/usr/bin/env bash
 printf 'Unexpected external command: %s\n' "${0##*/}" >> "${fixture}/unexpected"

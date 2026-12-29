@@ -69,6 +69,7 @@ use crate::state::{ShellModel, UiEvent};
             ("pkg-flatpak-sandbox", StudioTab::PackagesSecurity),
             ("pkg-live-containers", StudioTab::PackagesSecurity),
             ("pkg-mirrorlist", StudioTab::PackagesSecurity),
+            ("pacman-options", StudioTab::ConfigsAudit),
             ("perf-device-tree", StudioTab::PerformanceGaming),
             ("perf-app-profiles", StudioTab::PerformanceGaming),
             ("perf-net-disk-io", StudioTab::PerformanceGaming),
@@ -102,8 +103,8 @@ use crate::state::{ShellModel, UiEvent};
 
         assert_eq!(
             STUDIO_SETTINGS.len(),
-            109,
-            "expected full 100% parity (109 unique Studio cards) in STUDIO_SETTINGS"
+            110,
+            "expected full 100% parity (110 unique Studio cards) in STUDIO_SETTINGS"
         );
     }
 
@@ -427,7 +428,7 @@ use crate::state::{ShellModel, UiEvent};
         let checked = audit_command_catalog_copy().expect("audit_command_catalog_copy");
         let expected_fields = (OS_ACTIONS.len() + STUDIO_SETTINGS.len()) * UiLocale::ALL.len() * 3;
         assert_eq!(checked, expected_fields);
-        assert_eq!(checked, (27 + 109) * 2 * 3);
+        assert_eq!(checked, (27 + 110) * 2 * 3);
 
         for action in OS_ACTIONS {
             assert_no_forbidden_catalog_chars("action.id", action.id, true);

@@ -8,6 +8,7 @@ set -euo pipefail
 export LC_ALL=C
 unset TAR_OPTIONS
 root="$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")"
+declare -a stage_binaries
 # shellcheck source=packaging/stage.sh
 source "$root/stage.sh"
 
@@ -43,7 +44,13 @@ payload_manifest() {
         seen["$key"]=1
         bytes=$((bytes + 10#$size))
         (( bytes <= 1073741824 )) || die_payload "Oversized $flavor archive"
+        # Comparing the two archives alone cannot catch an unsafe change
+        # made by the shared staging script. Vendor rules would grant live
+        # device access on hotplug, even without an /etc installation.
         case "$path" in
+            usr/lib/udev|usr/lib/udev/*) die_payload "Active device policy: $path" ;;
+            usr/share/niridesk/udev/65-niridesk-rgb.rules)
+                [[ "$mode" == -rw-r--r-- && "$size" != 0 ]] || die_payload "Invalid device policy example" ;;
             .PKGINFO|.BUILDINFO|.MTREE|.INSTALL)
                 [[ "$mode" == -rw-r--r-- ]] || die_payload "Unsafe metadata: $path"
                 [[ "$path" == .INSTALL ]] || continue ;;
@@ -66,7 +73,8 @@ payload_manifest() {
         esac
         printf '%s %s %s\n' "$mode" "$size" "$path"
     done <<< "$listing"
-    for key in "${!expected[@]}" .PKGINFO .BUILDINFO .INSTALL .MTREE "usr/share/licenses/$flavor/LICENSE"; do
+    for key in "${!expected[@]}" .PKGINFO .BUILDINFO .INSTALL .MTREE "usr/share/licenses/$flavor/LICENSE" \
+        usr/share/niridesk/udev/65-niridesk-rgb.rules; do
         [[ -n "${seen[$key]:-}" ]] || die_payload "Missing $flavor entry: $key"
     done
 

@@ -14,6 +14,7 @@ use crate::fs_safe::{
 use crate::net_advanced::environment_file::{Kind, Snapshot as Environment};
 use niridesk_config::{
     history::{self, Receipt},
+    pacman::{self, MirrorIssue, PackageSource, SourceIssue},
     proof,
 };
 
@@ -33,6 +34,7 @@ pub(super) struct Baseline {
     pub backups_root: PathBuf,
     pub image: Option<Snapshot>,
     pub environment: Option<Environment>,
+    pub package_source: Option<Result<PackageSource, SourceIssue>>,
     pub undo: Option<Receipt>,
     pub scope: String,
     pub version: String,
@@ -41,6 +43,17 @@ pub(super) struct Baseline {
 }
 
 impl ConfigDocument {
+    pub(crate) fn mirror_source(&self) -> Result<&PackageSource, MirrorIssue> {
+        match &self.0.package_source {
+            Some(Ok(source))
+                if self.entry().id == niridesk_config::SystemTarget::Mirrorlist.id() =>
+            {
+                Ok(source)
+            }
+            Some(Err(SourceIssue::Mirror(issue))) => Err(*issue),
+            _ => Err(MirrorIssue::UnsafeFile),
+        }
+    }
     pub fn entry(&self) -> &ConfigCatalogEntry {
         &self.0.entry
     }
@@ -85,6 +98,7 @@ impl ConfigDocument {
             || old.image != now.image
             || old.undo != now.undo
             || old.environment != now.environment
+            || old.package_source != now.package_source
         {
             return Err(changed());
         }
@@ -129,11 +143,49 @@ impl ConfigFilesManager {
         }
     }
 
+    // Bind catalog metadata and document reads to the same trusted root.
+    // Real /etc is always root:root. Test roots have no write authority.
+    pub(super) fn package_root(&self) -> io::Result<(Directory, u32)> {
+        let (uid, gid) = if self.etc_dir == Path::new("/etc") {
+            (0, 0)
+        } else {
+            (
+                fs_safe::effective_uid(),
+                rustix::process::getegid().as_raw(),
+            )
+        };
+        let etc = Directory::open(&self.etc_dir, uid)?;
+        Ok((etc, gid))
+    }
+
     pub fn open_document(&self, spec_id: &str) -> Result<ConfigDocument, SystemOpsError> {
         let mut entry = self.find_entry(spec_id)?;
         let location = self.verify_safe_entry_path(&entry)?;
         let limit = location.target.map_or(MAX_CONFIG_FILE_BYTES, |t| t.limit());
-        let image = location.read(limit)?;
+        // Never create either package file. The shared openat2 guard
+        // rejects a private, redirected or mounted file before reading.
+        let package = location
+            .target
+            .filter(|t| t.is_package())
+            .map(|t| self.package_root().map(|(etc, gid)| (t, etc, gid)))
+            .transpose()?;
+        let image = if let Some((target, etc, gid)) = &package {
+            match pacman::read_public(etc, *gid, *target) {
+                Ok(file) => Some(file),
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e)
+                    if e.get_ref()
+                        .is_some_and(|inner| inner.is::<pacman::PrivateFields>()) =>
+                {
+                    return Err(SystemOpsError::PermissionDenied(
+                        "package-private-fields".into(),
+                    ));
+                }
+                Err(_) => return Err(denied()),
+            }
+        } else {
+            location.read(limit)?
+        };
         entry.exists = image.is_some();
         let text = image
             .as_ref()
@@ -149,7 +201,19 @@ impl ConfigFilesManager {
         let scope = location
             .target
             .map_or_else(|| key.clone(), |target| target.id().to_owned());
-        let version = proof::version(&scope, image.as_ref());
+        // Each edit and its inverse bind the relevant peer. A direct
+        // pacman.conf without Include has no dependency on the mirror list.
+        let package_source = package.as_ref().and_then(|(target, etc, gid)| {
+            PackageSource::inspect(*target, etc, *gid, image.as_ref())
+        });
+        let version = match (&package_source, &image) {
+            (Some(Ok(source)), Some(file)) => source.version(file),
+            _ => proof::version(&scope, image.as_ref()),
+        };
+        if matches!(package_source, Some(Err(_))) {
+            entry.read_only = true;
+            entry.requires_polkit = false;
+        }
 
         // The privileged writer never operates on secrets, changes mode
         // or sends private content back to the calling user. An atypical
@@ -178,6 +242,17 @@ impl ConfigFilesManager {
                 history::latest(&dir, &scope, fs_safe::effective_uid(), &version)
                     .ok()
                     .flatten()
+                    // Local history is preview material, not trusted source.
+                    // Reject injected secrets or an unrelated prior payload
+                    // before exposing the inverse to the raw editor.
+                    .filter(|receipt| {
+                        location
+                            .target
+                            .filter(|t| t.is_package())
+                            .is_none_or(|target| {
+                                target.validate(Some(&text), receipt.original()).is_ok()
+                            })
+                    })
             })
         };
         Ok(ConfigDocument(Arc::new(Baseline {
@@ -186,6 +261,7 @@ impl ConfigFilesManager {
             backups_root: self.backups_root.clone(),
             image,
             environment,
+            package_source,
             undo,
             scope,
             version,

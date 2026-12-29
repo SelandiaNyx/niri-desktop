@@ -48,6 +48,8 @@ fn jump_catalog_covers_wave9_and_10_controls_cleanly() {
         ("bluetooth forget", "net-bluetooth"),
         ("notification search ctrl+f", "notif-rules"),
         ("透明大页 内核调优", "kernel-tunables"),
+        ("并行下载 终端颜色", "pacman-options"),
+        ("pacman.conf ParallelDownloads", "pacman-options"),
         ("系统配置 编辑器", "configs-editor"),
         ("开机自启", "pkg-browser"),
         ("开机耗时 启动分析", "services-boot-profile"),

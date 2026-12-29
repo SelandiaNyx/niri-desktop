@@ -29,7 +29,7 @@
      - **Domain 7 (`StorageServices`，4 分段子标签：磁盘与内存优化 / 内核引导与快照 / 系统服务与定时任务 / 实时系统日志)**：磁盘/NVMe/UDisks2 + **物理盘 SMART/NVMe 健康与只读 `/etc/fstab` 检验** + 可视化 ZRAM 隔离 drop-in (`/etc/systemd/zram-generator.conf.d/50-niridesk.conf`) 与 `systemd-oomd`/`fstrim.timer` 维护开关 + 缓存清理；GRUB/`systemd-boot` 内核切换 + Snapper 一键创建快照；User+System Polkit Systemd 管理 + **User+System `.timer` 定时任务管理与立即触发** + `systemd-analyze` 启动分析；`journalctl` 实时日志。
      - **Domain 8 (`PackagesSecurity`)**。五个子页分别管理商店、软件仓库与更新、已装软件与登录自启、防火墙与端口、容器与虚拟化。桌面应用的启动、硬件偏好、自启开关和所属包操作共用一个入口，Flatpak 沙箱权限和容器生命周期由各自的后端处理。软件变更的安全边界见第 7 节，应用、网络和容器的操作范围见第 14 节。
      - **Domain 9 (`NotificationsKeybinds`，3 分段子标签：通知规则与历史 / 快捷键管理与矩阵 / 应用窗口规则)**：单应用通知正则/紧急度规则 CRUD、**SQLite 通知历史与实时测试通知发送**、可视化自定义 Niri 快捷键管理器（冲突检测后隔离写回 `conf/custom-binds.kdl`）、可搜索全局快捷键矩阵、**可视化 Niri 应用窗口规则构建器（校验后隔离写入 `conf/custom-window-rules.kdl`）**。
-     - **Domain 10 (`ConfigsAudit`，4 分段子标签：内核与模块调优 / 全系统配置编辑 / 健康体检与 Pacnew / 备份与出厂重置)**：THP `madvise` / `sysctl` / `pacman.conf` 快速调优 + 零子进程 `/proc/modules` 浏览器与隔离 `modules-load.d`/`modprobe.d` 黑名单治理 + **隔离用户会话环境变量编辑器 (`~/.config/environment.d/61-niridesk-user-env.conf`)**；全 OS 三分类配置编辑器（全面纳管 Wave 1–6 隔离 drop-in，含 Polkit 编辑 `/etc`、统一 Diff、校验、备份与撤销）；深化 Layer 6/7 的 7 层健康体检 + Arch `.pacnew`/`.pacsave` 元数据统计、按需比较和受管增补；KDL 快照、两步出厂恢复、本地 `.bak` 归档浏览清理与 **防 Tar-Slip 便携式 `.tar.gz` 跨机迁移配置包导出/预览/导入**。
+     - **Domain 10 (`ConfigsAudit`，4 分段子标签：内核与模块调优 / 全系统配置编辑 / 健康体检与 Pacnew / 备份与出厂重置)**：虚拟内存和透明大页分开管理当前值与启动策略，软件包选项和镜像分开审阅 + 零子进程 `/proc/modules` 浏览器与隔离 `modules-load.d`/`modprobe.d` 黑名单治理 + **隔离用户会话环境变量编辑器 (`~/.config/environment.d/61-niridesk-user-env.conf`)**；全 OS 三分类配置编辑器（全面纳管 Wave 1–6 隔离 drop-in，含 Polkit 编辑 `/etc`、统一 Diff、校验、备份与撤销）；深化 Layer 6/7 的 7 层健康体检 + Arch `.pacnew`/`.pacsave` 元数据统计、按需比较和受管增补；KDL 快照、两步出厂恢复、本地 `.bak` 归档浏览清理与 **防 Tar-Slip 便携式 `.tar.gz` 跨机迁移配置包导出/预览/导入**。
      - 后台异步探测统一经由 `DomainCoordinator::spawn_scoped` 执行代际防陈旧与弱引用自动取消；`Ctrl+K` 全局搜索、Omni-Ray `>` 与 `niridesk-ctl studio <tab> --card <id>` 统一通过 `register_card_in_subtab` 与单实例激活自动切换目标子标签后再滚动并高亮目标卡片。
    - **瞬时交互与状态浮层 (`Omni-Ray` / `Notifications` / `Toast` / `Micro-OSD` / `Power` / `Polkit`)**：
      - 所有快捷键唤起的交互浮层统一使用 `KeyboardMode::Exclusive` 请求键盘并设置初始焦点。关闭时释放为 `KeyboardMode::None`。同一批切换先释放后获取，已映射面板在合并后的模式变动时请求一帧完成双缓冲提交。只有非 Layer-Shell 回退路径调用 `present()`；`QuickDeck`、`AiDrawer` 与 `Notifications` 抽屉外层 `GtkRevealer` 统一采用 `Crossfade` 过渡以避免动画期 Wayland dmabuf 重分配抖动。
@@ -131,7 +131,7 @@ Stage 直接使用协议与文件库。Wayland 的剪贴板和空闲工作线程
      - `conf/custom-binds.kdl`：仅由 Studio Domain 9 (`system_identity/`) 经全树 `niri validate` 后维护；
      - `conf/custom-window-rules.kdl`：仅由 Studio Domain 9 (`window_rules/`) 经全树 `niri validate -c` 后维护；
      - `conf/local.kdl`：纯净保留给用户手动个人覆盖。
-   - 用户与系统级扩展均采用独立 drop-in、独立状态文件或受管区块隔离（`60-niridesk-proxy.conf`、`61-niridesk-user-env.conf`、`app_launch_profiles.json`、`~/.local/share/flatpak/overrides/`、`51-niridesk-usb-audio-guard.conf`、`51-niridesk-wine-audio.conf`、`52-niridesk-echo-cancel.conf`、`99-niridesk-thp-madvise.conf`、`/etc/systemd/zram-generator.conf.d/50-niridesk.conf`、`/etc/systemd/logind.conf.d/50-niridesk-power.conf`、`/etc/sysctl.d/99-niridesk-studio.conf`、`/etc/modules-load.d/99-niridesk-studio.conf`、`/etc/modprobe.d/99-niridesk-blacklist.conf` 与 `/etc/hosts` `# BEGIN NIRIDESK HOSTS` 区间），配合 `arch_maintenance/` 的 `.pacnew`/`.pacsave` 审阅与增补与 `arch_mirrors_bundle/` 的便携 `.tar.gz` 迁移包白名单/防 Tar-Slip 校验，任意边缘配置缺失或损坏均 **100% 仅影响自身极小功能域**。完整故障隔离矩阵见 [FILE_MAP.md](FILE_MAP.md#5-分布式故障隔离与爆炸半径矩阵rule-32-证明表)。
+   - 用户与系统级扩展均采用独立 drop-in、独立状态文件或受管区块隔离（`60-niridesk-proxy.conf`、`61-niridesk-user-env.conf`、`app_launch_profiles.json`、`~/.local/share/flatpak/overrides/`、`51-niridesk-usb-audio-guard.conf`、`51-niridesk-wine-audio.conf`、`52-niridesk-echo-cancel.conf`、`99-niridesk-thp-madvise.conf`、`/etc/systemd/zram-generator.conf.d/50-niridesk.conf`、`/etc/systemd/logind.conf.d/50-niridesk-power.conf`、`/etc/sysctl.d/99-niridesk-studio.conf`、`/etc/modules-load.d/99-niridesk-studio.conf`、`/etc/modprobe.d/99-niridesk-blacklist.conf` 与 `/etc/hosts` `# BEGIN NIRIDESK HOSTS` 区间），配合 `arch_maintenance/` 的 `.pacnew`/`.pacsave` 审阅、增补以及  `arch_mirrors_bundle/` 的便携 `.tar.gz` 迁移包白名单/防 Tar-Slip 校验，任意边缘配置缺失或损坏均 **100% 仅影响自身极小功能域**。完整故障隔离矩阵见 [FILE_MAP.md](FILE_MAP.md#5-分布式故障隔离与爆炸半径矩阵rule-32-证明表)。
 
 ## 7. Studio 会话与软件变更
 
@@ -205,7 +205,7 @@ Stage 直接使用协议与文件库。Wayland 的剪贴板和空闲工作线程
 ## 16. 配置编辑和撤销
 
 - 文件编辑器和设置卡持有不可变的 `ConfigDocument`。显示差异后，保存和撤销都要核对目标、目录、文件身份、时间、权限和原始内容。重新加载前不会用磁盘的新值替换审阅时的基线。首次创建的文件与空文件分别记录。代理和会话变量沿用各自的专用记录。
-- `niridesk-admin` 只接受下表中的标识。普通用户进程在授权前验证两个版本，授权后助手从根目录逐级打开固定路径并重复验证。用户传入的路径和备份均不能决定系统写入内容。其他可读系统文件仅供预览。缺少安全的语法检查器会阻止对应文件的写入。
+- `niridesk-admin` 的文件请求只接受下表中的标识。普通用户进程在授权前验证两个版本，授权后助手从根目录逐级打开固定路径并重复验证。用户传入的路径和备份均不能决定系统写入内容。其他可读系统文件仅供预览。缺少安全的语法检查器会阻止对应文件的写入。
 - [Polkit](https://polkit.pages.freedesktop.org/polkit/pkexec.1.html) 提供调用人身份。请求参数固定动作、目标、原版本、新内容摘要及随机编号。助手就绪后才经管道接收正文。撤销只提交请求，不提交旧正文。只有助手的独立记录、调用人和当前文件都匹配，才允许恢复。摘要用于识别变更，授权由 Polkit 完成。
 - 每次发布前同步原文到私有日志。临时文件在同目录独占创建，使用 [Linux 原子交换或无覆盖重命名](https://man7.org/linux/man-pages/man2/rename.2.html)，回读通过才确认可撤销版本。打开的目录会被再次核对。并发变更、符号链接、额外硬链接及不能安全保留的扩展属性会阻止操作。每个目标只保留最近一次有效撤销，普通 `.bak` 归档仅供查看。授权完成后通信中断时应先读回当前文件，不能自动重试。
 
@@ -217,8 +217,14 @@ Stage 直接使用协议与文件库。Wayland 的剪贴板和空闲工作线程
 | `etc.modprobe_blacklist_niridesk` | `/etc/modprobe.d/99-niridesk-blacklist.conf` | 仅允许 [blacklist](https://github.com/kmod-project/kmod/blob/master/man/modprobe.d.5.scd)。与加载策略共用互斥检查，新增项核对保护名单和 [内核运行信息](https://github.com/torvalds/linux/blob/master/kernel/module/procfs.c) |
 | `etc.sysctl_studio` | `/etc/sysctl.d/99-niridesk-studio.conf` | 限定 `vm.swappiness`、`vm.max_map_count`、`vm.vfs_cache_pressure` 的数字范围 |
 | `etc.thp_madvise` | `/etc/tmpfiles.d/99-niridesk-thp-madvise.conf` | 限定透明大页的 `enabled` 和 `defrag` 两个节点及合法模式 |
+| `etc.pacman` | `/etc/pacman.conf` | 仅在 `[options]` 内设置 `Color` 和 1 到 32 个并行下载，保持其余字节 |
+| `etc.live_mirrorlist` | `/etc/pacman.d/mirrorlist` | 只允许在同一连续区块启停或排序已有 HTTPS 行。保留 HTTP 行、注释、地址和分隔 |
 
-助手只写文件，不执行脚本、重启交换空间、重载内核模块或触发全局参数刷新。其他独立工具的适用范围按[模块地图](FILE_MAP.md)分别说明。
+软件包选项和镜像共用[仓库配置](https://archlinux.org/pacman/pacman.conf.5.html)解析器。主文件实际引用镜像列表时，预览、保存和撤销都绑定两份文件的版本。一次只替换选定文件。使用非标准包含关系、存在凭据或无法确认引用时禁止写入。
+
+`live-v1` 是独立的本次启动请求，只处理表中的三个[虚拟内存参数](https://docs.kernel.org/admin-guide/sysctl/vm.html)和两个[透明大页开关](https://docs.kernel.org/admin-guide/mm/transhuge.html)。助手按组核对节点身份、支持的模式和当前值，写前保存本次启动的快照。逐项写入后回读。内核没有跨节点原子事务，遇错时只反向恢复仍符合预期的已改值。并发写入或回读异常时，刷新后以实际值为准。用户回执和助手备份都匹配才能撤销。保存启动文件不会改动当前值，其他服务的启动顺序也可能影响最终状态。
+
+助手不执行脚本、重启交换空间、重载内核模块或触发全局参数刷新。其他独立工具的适用范围见[模块地图](FILE_MAP.md)。
 
 ## 17. 本地账户与附加组
 

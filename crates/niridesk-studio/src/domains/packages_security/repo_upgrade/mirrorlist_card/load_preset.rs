@@ -1,169 +1,144 @@
-//! Background `/etc/pacman.d/mirrorlist` loader, reload button, and regional mirror presets strip
-//! wiring for `packages_security::repo_upgrade::mirrorlist_card`.
-//!
-//! - **Owns**: `build_trigger_load`, `wire_reload_button`, and `wire_region_presets`.
-//! - **Does NOT own**: benchmarking, sorting, or Polkit persistence (`actions.rs`).
-//! - **Safety & lifecycle invariants**:
-//!   - All callbacks hold `WeakMirrorlistWidgets` only (no strong GTK cycles).
-//!   - Reloads guard against overlapping invocations and drop stale results when superseded by a
-//!     preset merge, sort, benchmark, or save via `MirrorlistGuardState`.
-//!   - Disk read errors are sanitized for display via `sanitize_display_text`; raw document URLs
-//!     remain untouched in memory for Polkit writes.
+//! Read-only initial load and explicit refresh. Presets can only prioritize
+//! exact active HTTPS rows within each existing group. They never append,
+//! enable, deduplicate or normalize a mirror address.
 
-use std::rc::Rc;
-
+use super::super::mirrorlist_helpers::{
+    format_mirror_preset_loaded_toast, mirror_region_preset_label,
+};
+use super::{
+    View,
+    helpers::{caption, explanation},
+};
+use crate::domains::{
+    BadgeKind, clear_box_children, confirm_destructive, make_pill_button, set_badge_state,
+};
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_ipc::UiLocale;
-use niridesk_sys::{
-    MirrorRegionPreset, merge_mirror_preset_into_doc, probe_pacman_mirrorlist,
-};
+use niridesk_sys::{MirrorWorkspace, curated_mirror_region_presets};
+use std::{rc::Rc, time::Duration};
 
-use super::helpers::{
-    MAX_ERROR_DISPLAY_CHARS, MirrorlistState, WeakMirrorlistWidgets, sanitize_display_text,
-};
-use super::super::mirrorlist_helpers::format_mirror_preset_loaded_toast;
-use crate::domains::DomainCoordinator;
-use crate::runtime::StudioRuntime;
+impl View {
+    pub(super) fn request_reload(self: &Rc<Self>, button: &gtk4::Button) {
+        if !self.gate.idle() || self.panel.is_visible() {
+            return;
+        }
+        if !self
+            .draft
+            .borrow()
+            .as_ref()
+            .is_some_and(MirrorWorkspace::dirty)
+        {
+            self.load();
+            return;
+        }
+        let approval = self.gate.prompt();
+        let weak = Rc::downgrade(self);
+        let title = tr(self.loc, "放弃草稿并重新读取", "Discard draft and reload");
+        confirm_destructive(
+            Some(button),
+            title,
+            tr(
+                self.loc,
+                "未保存的镜像调整将被丢弃。",
+                "Unsaved mirror adjustments will be discarded.",
+            ),
+            title,
+            move || {
+                if let Some(view) = weak.upgrade().filter(|v| v.gate.allowed(approval)) {
+                    view.load()
+                }
+            },
+        );
+    }
 
-pub(super) fn build_trigger_load(
-    runtime: &StudioRuntime,
-    coord: &DomainCoordinator,
-    state: &MirrorlistState,
-    widgets: &WeakMirrorlistWidgets,
-    loc: UiLocale,
-) -> Rc<dyn Fn(bool)> {
-    let rt = runtime.clone();
-    let coord_l = coord.clone();
-    let st = state.clone();
-    let w = widgets.clone();
-
-    Rc::new(move |notify_toast: bool| {
-        let Some(my_gen) = st.guard.try_begin_load() else {
+    pub(super) fn load(self: &Rc<Self>) {
+        let loc = self.loc;
+        let Some(ticket) = self.begin(tr(
+            loc,
+            "正在读取镜像列表和仓库配置…",
+            "Reading mirror and repository files…",
+        )) else {
             return;
         };
-        if notify_toast {
-            w.set_active_preset(None);
-        }
-        w.set_controls_state(
-            st.guard.is_busy(),
-            true,
-            st.probed_once.get(),
-            rt.read_only_mode,
+        self.draft.replace(None);
+        clear_box_children(&self.content);
+        set_badge_state(
+            &self.count,
+            BadgeKind::Neutral,
+            tr(loc, "读取中", "Loading"),
         );
-
-        let st_done = st.clone();
-        let w_done = w.clone();
-        let coord_done = coord_l.clone();
-        coord_l.spawn_scoped(
-            &rt,
-            async move {
-                tokio::task::spawn_blocking(probe_pacman_mirrorlist)
-                    .await
-                    .map_err(|e| e.to_string())
+        let weak = Rc::downgrade(self);
+        self.coord.spawn_scoped(
+            &self.rt,
+            async {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    tokio::task::spawn_blocking(MirrorWorkspace::open),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
             },
-            move |res| {
-                let (is_current, is_busy) = st_done.guard.finish_load(my_gen);
-                if !is_current {
-                    w_done.set_controls_state(
-                        is_busy,
-                        false,
-                        st_done.probed_once.get(),
-                        rt.read_only_mode,
-                    );
+            move |result| {
+                let Some(view) = weak.upgrade().filter(|v| v.finish(ticket)) else {
                     return;
-                }
-                let doc = match res {
-                    Ok(d) => d,
-                    Err(err) => {
-                        w_done.set_controls_state(
-                            is_busy,
-                            false,
-                            st_done.probed_once.get(),
-                            rt.read_only_mode,
-                        );
-                        let clean_err = sanitize_display_text(&err, MAX_ERROR_DISPLAY_CHARS);
-                        let msg = match loc {
-                            UiLocale::ZhCn => format!("读取 mirrorlist 失败：{clean_err}"),
-                            UiLocale::EnUs => format!("Failed reading mirrorlist: {clean_err}"),
-                        };
-                        w_done.set_status_text(&msg, Some(true));
-                        coord_done.toast(&msg);
-                        return;
+                };
+                view.page.set(0);
+                match result {
+                    Some(Ok(draft)) => {
+                        view.message.set_text("");
+                        view.draft.replace(Some(draft));
+                        view.render();
                     }
-                };
-                st_done.probed_once.set(true);
-                w_done.set_controls_state(is_busy, false, true, rt.read_only_mode);
-                let count = doc.entries.len();
-                let enabled = doc.entries.iter().filter(|e| e.enabled).count();
-                *st_done.entries.borrow_mut() = doc.entries.clone();
-                *st_done.doc.borrow_mut() = doc;
-                (st_done.render_fn)();
-                let msg = if count == 0 {
-                    tr(
-                        loc,
-                        "未检测到 /etc/pacman.d/mirrorlist 中的镜像配置。",
-                        "No mirrors found in /etc/pacman.d/mirrorlist.",
-                    )
-                    .to_string()
-                } else if loc.is_zh() {
-                    format!(
-                        "已读取 /etc/pacman.d/mirrorlist（共 {count} 条镜像，已启用 {enabled} 条）。"
-                    )
-                } else {
-                    format!(
-                        "Loaded {count} mirrors from /etc/pacman.d/mirrorlist ({enabled} enabled)."
-                    )
-                };
-                w_done.set_status_text(&msg, Some(false));
-                if notify_toast {
-                    coord_done.toast(&msg);
+                    other => {
+                        set_badge_state(&view.count, BadgeKind::Warn, tr(loc, "未知", "Unknown"));
+                        view.message.set_text(match other {
+                            Some(Err(issue)) => explanation(issue, loc),
+                            _ => tr(
+                                loc,
+                                "读取超时或失败，未修改文件。",
+                                "Reading failed or timed out. Files are unchanged.",
+                            ),
+                        })
+                    }
                 }
             },
         );
-    })
-}
+    }
 
-pub(super) fn wire_reload_button(
-    reload_btn: &gtk4::Button,
-    trigger_load: &Rc<dyn Fn(bool)>,
-) {
-    let tl = Rc::clone(trigger_load);
-    reload_btn.connect_clicked(move |_| {
-        tl(true);
-    });
-}
-
-pub(super) fn wire_region_presets(
-    preset_widgets: &[(MirrorRegionPreset, gtk4::Button)],
-    ro: bool,
-    coord: &DomainCoordinator,
-    state: &MirrorlistState,
-    widgets: &WeakMirrorlistWidgets,
-    loc: UiLocale,
-) {
-    for (preset, p_btn) in preset_widgets {
-        let preset_val = *preset;
-        let st = state.clone();
-        let w = widgets.clone();
-        let coord_p = coord.clone();
-
-        p_btn.connect_clicked(move |_| {
-            if ro || st.guard.is_busy() || !st.probed_once.get() {
-                return;
-            }
-            // Supersede any in-flight background reload so it cannot clobber the chosen preset.
-            st.guard.bump_gen();
-            let merged = {
-                let doc = st.doc.borrow();
-                merge_mirror_preset_into_doc(&doc, preset_val)
-            };
-            *st.entries.borrow_mut() = merged;
-            w.set_active_preset(Some(preset_val));
-            (st.render_fn)();
-            let msg = format_mirror_preset_loaded_toast(preset_val, loc);
-            w.set_status_text(&msg, Some(false));
-            coord_p.toast(&msg);
-        });
+    pub(super) fn presets(self: &Rc<Self>, ticket: u64) {
+        let loc = self.loc;
+        self.content.append(&caption(tr(loc,
+            "地区优先只调整连续段内已经启用的匹配项。不会添加新地址或启用已关闭的镜像。",
+            "Region preference moves active matches within each group. It never adds addresses or enables a disabled mirror.")));
+        let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        for preset in curated_mirror_region_presets().iter().map(|p| p.preset) {
+            let button = make_pill_button(mirror_region_preset_label(preset, loc), false);
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                let Some(view) = weak.upgrade().filter(|v| v.editable(ticket)) else {
+                    return;
+                };
+                if view
+                    .draft
+                    .borrow_mut()
+                    .as_mut()
+                    .is_some_and(|ws| ws.prefer(preset))
+                {
+                    view.message
+                        .set_text(&format_mirror_preset_loaded_toast(preset, loc));
+                    view.page.set(0);
+                    view.queue_redraw();
+                } else {
+                    view.message.set_text(tr(
+                        loc,
+                        "没有需要调整的已启用匹配项。",
+                        "No active matches need to be moved.",
+                    ));
+                }
+            });
+            buttons.append(&button);
+        }
+        self.content.append(&buttons);
     }
 }

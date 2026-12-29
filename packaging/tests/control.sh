@@ -6,6 +6,7 @@ set -eEuo pipefail
 # shellcheck source=packaging/tests/environment.sh
 source "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/environment.sh"
 
+: "${fixture:?missing private fixture}" "${repo:?missing source tree}" "${mock:?missing mock tools}"
 tree="${fixture}/checkout"
 mkdir -p -- "${tree}"/{tools/lib,niri/conf,target/release}
 cp -T -- "${repo}/control.sh" "${tree}/control.sh"
@@ -171,6 +172,11 @@ done
             *) exit 71 ;;
         esac
     }
+    # Inspect the entire guidance path without consulting /etc or asking
+    # the user to paste an unsafe copy, reload or device replay command.
+    if grep -Eq 'sudo (install|udevadm|systemctl)|/etc/(bluetooth|udev)|snapper-cleanup' <<< "$(declare -f print_system_cutover)"; then
+        exit 1
+    fi
     for helper in niridesk-scheduler niridesk-admin niridesk-accounts; do
         local_bin="${fixture}/local/${helper}"
         packaged="${fixture}/package/${helper}"

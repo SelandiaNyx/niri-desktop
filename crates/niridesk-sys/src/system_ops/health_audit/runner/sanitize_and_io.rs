@@ -20,14 +20,10 @@ use crate::fs_safe::{read_string_bounded_strict, resolve_xdg_dir_strict};
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 /// Maximum bytes read from `/proc/swaps` or `/proc/mounts`.
 pub(super) const MAX_PROC_READ_BYTES: usize = 128 * 1024;
-/// Maximum bytes read from `/proc/sys/vm/swappiness`.
-pub(super) const MAX_SWAPPINESS_READ_BYTES: usize = 256;
 /// Maximum relevant lines inspected from proc pseudo-files after filtering.
 pub(super) const MAX_PROC_LINES: usize = 4096;
 /// Maximum characters retained in any single audit item text field.
 pub(super) const MAX_AUDIT_TEXT_CHARS: usize = 1024;
-/// Default Linux `vm.swappiness` fallback when the sysctl cannot be read or validated.
-pub(super) const DEFAULT_SWAPPINESS: u32 = 60;
 /// Maximum valid Linux `vm.swappiness` value (kernel permits `0..=200`).
 const MAX_VALID_SWAPPINESS: u32 = 200;
 
@@ -77,12 +73,11 @@ pub(super) fn parse_zram_active(swaps_raw: &str) -> bool {
 }
 
 /// Parse `/proc/sys/vm/swappiness` within the Linux kernel range `0..=200`.
-pub(super) fn parse_swappiness(raw: &str) -> u32 {
-    raw.trim()
+pub(super) fn parse_swappiness(raw: &str) -> Option<u32> {
+    raw
         .parse::<u32>()
         .ok()
         .filter(|&v| v <= MAX_VALID_SWAPPINESS)
-        .unwrap_or(DEFAULT_SWAPPINESS)
 }
 
 /// Parse `/proc/mounts` for any `btrfs` mount carrying exact option `discard=async`, filtering

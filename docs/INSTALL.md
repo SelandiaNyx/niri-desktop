@@ -14,7 +14,7 @@
 ./bootstrap.sh                    # 交互式选择档位（标准主力 [★ 默认] / 轻量完备 / 全量旗舰）
 ./bootstrap.sh --profile lite     # 轻量完备档：完整桌面核心 + 驱动/音频/中文输入法 + Nautilus/Loupe/File-Roller
 ./bootstrap.sh --profile standard # 标准主力档（默认推荐）：含 lite + Firefox/Evince/Zed/Neovim/Yazi/CUPS/MangoHud/GameMode
-./bootstrap.sh --profile full     # 全量满血旗舰档：含 standard + Docker/Podman/KVM/Flatpak/[multilib] Steam/Snapper/fwupd/OBS/GIMP/LibreOffice
+./bootstrap.sh --profile full     # 加装开发、容器和创作软件，游戏组件取决于现有仓库
 ./bootstrap.sh --dry-run --yes --profile standard  # 零副作用预演本机硬件探测与完整安装计划
 ./bootstrap.sh --profile standard --enable-greeter  # 明确选择 greetd 作为下次启动的登录器
 # 旧别名兼容映射：minimal -> lite、desktop -> standard、gaming / creator -> full
@@ -26,13 +26,13 @@
 | :--- | :--- | :--- |
 | **`lite`** | 轻薄本 / 小硬盘 / 极简党 | 核心桌面 + 驱动/音频/输入法 + `nautilus` / `loupe` / `file-roller` |
 | **`standard`**（★ 默认推荐） | 日常主力台式机与笔记本 | `lite` + `firefox` / `evince` / `ffmpeg` / `fish` / `yazi` / `neovim` / `zed` / `btop` / `nvtop` / `cups` / `gamemode` / `mangohud` 等 |
-| **`full`** | 全栈开发 / 重度游戏 / 创作用户 | `standard` + `docker` / `podman` / `libvirt` / `qemu-desktop` / `flatpak` / `[multilib]` `steam` / `lutris` / `wine-staging` / `scx-scheds` / `snapper` / `fwupd` / `obs-studio` / `gimp` / `libreoffice-fresh` |
+| **`full`** | 全栈开发 / 重度游戏 / 创作用户 | `standard` + `docker` / `podman` / `libvirt` / `qemu-desktop` / `flatpak` / `steam`（需已有可用的 `[multilib]`） / `lutris` / `wine-staging` / `scx-scheds` / `snapper` / `fwupd` / `obs-studio` / `gimp` / `libreoffice-fresh` |
 
 `bootstrap.sh` 自动完成的全部底层工作（严格遵守 `AGENTS.md` 规则 1–3）：
 1. **全硬件动态探测（零写死）**：识别 CPU 厂商自动匹配 `intel-ucode` / `amd-ucode`，遍历 PCI 显卡自动匹配 Intel (`mesa` + `vulkan-intel` + `intel-media-driver`) / AMD (`mesa` + `vulkan-radeon`，注：原独立 `libva-mesa-driver` 已并入 `extra/mesa` 无需单独请求) / NVIDIA (`nvidia-open` 用于无 DKMS 需求的标准 `linux` 内核，其余内核或存在多内核时使用 **`nvidia-open-dkms`** + `nvidia-utils`) 驱动，自动识别笔记本电源/背光、蓝牙及 `>= 96 kHz` 高采样率 USB 声卡。
-2. **安全官方仓同步（严禁 `pacman -Sy`）**：统一使用 `pacman -Syu --needed` 安装 Niri、中文输入法（Fcitx5 + Rime）、字体、PipeWire 音频、greetd 登录器、UFW 防火墙、ZRAM、桌面门户（`niri-portals.conf` 显式固定 `FileChooser=gtk;`，无 Nautilus 的环境同样可用；默认光标为官方 **`Adwaita`**）与所选档位（`lite` / `standard` / `full`）的官方仓库软件；`standard` / `full` 自动启用按需激活的 `cups.socket`。
+2. **安全官方仓同步（严禁 `pacman -Sy`）**：统一使用 `pacman -Syu --needed` 安装 Niri、中文输入法（Fcitx5 + Rime）、字体、PipeWire 音频、greetd 登录器、UFW 防火墙、ZRAM、桌面门户（`niri-portals.conf` 显式固定 `FileChooser=gtk;`，无 Nautilus 的环境同样可用；默认光标为官方 **`Adwaita`**）与所选档位（`lite` / `standard` / `full`）的官方仓库软件。只在现有 `[multilib]` 的用法和服务器通过核对时加入所选 Steam 及 32 位依赖。脚本不会启用仓库，也不会切换网络服务或启用打印服务。
 3. **部署桌面和控制中心**。`./control.sh install --no-packages` 构建工作区并链接 9 个用户程序。引导脚本只在目标不存在时创建 PipeWire、WirePlumber 音频配置和输入法初始配置。
-4. **安装系统模板**。脚本部署 RGB 设备规则、THP 模板和网络等服务。已有的 `99-niridesk-studio.conf`、ZRAM 主配置和 `50-niridesk.conf` 均会保留。替换系统文件前，会把原件保存到 `/var/backups/niridesk/` 下本次安装专用的私有目录，检查新文件内容、属主和权限后再原子替换。
+4. **安装系统助手**。脚本从本次构建安装三个助手。显式选择登录器时还会检查和部署登录模板。替换前在 `/var/backups/niridesk/` 下的私有目录保留原件，核对内容、属主和权限后原子替换。脚本保留设备权限、蓝牙、快照清理、压缩交换区、虚拟内存和透明大页的已有策略。发行包中的设备规则、透明大页和清理重试示例位于 `/usr/share/niridesk/`，安装不会激活它们。
 
 **默认保留现有登录器、TTY 和防火墙状态**，`--yes` 也不改变这两个选择。
 
@@ -123,20 +123,18 @@ sudo pacman -Syu --needed -- greetd nautilus yazi zed neovim fd fzf lazygit rust
 ```
 
 ### 可选系统级切入检查 (`print-cutover`)
-下列命令只读检查已安装的系统助手、可选外设规则和配置模板。登录器切换由引导脚本单独处理，检查列表不提供绕过预检的安装命令。
+下面的命令只读检查系统助手和内存配置是否存在。登录器切换由引导脚本单独处理。
 
 ```bash
-./control.sh print-cutover   # 只读比对仓库模板与宿主 /etc 状态并打印精确手动 sudo 命令
+./control.sh print-cutover   # 查看系统助手和已有策略，无需提权
 ```
 
-可选系统级检查范围包括以下文件。
+系统助手也可由发行包安装在 `/usr/bin/`。从源码引导时检查以下目标。
 - `/usr/local/bin/niridesk-scheduler` $\leftarrow$ `target/release/niridesk-scheduler`
 - `/usr/local/bin/niridesk-admin` $\leftarrow$ `target/release/niridesk-admin`
 - `/usr/local/bin/niridesk-accounts` $\leftarrow$ `target/release/niridesk-accounts`
-- `/etc/udev/rules.d/65-niridesk-rgb.rules` $\leftarrow$ `systemd/udev/65-niridesk-rgb.rules`（Razer `uaccess` 仅限定鼠标 HID 接口 `03/01/02`）
-- `/etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf` $\leftarrow$ `systemd/system/snapper-cleanup-retry.conf`
-- `/etc/tmpfiles.d/99-niridesk-thp-madvise.conf` $\leftarrow$ `systemd/tmpfiles/99-niridesk-thp-madvise.conf`（亦可在 `niridesk-studio` 第 10 域通过 Polkit 一键启用）
-- 另附只读状态审计行：`/etc/systemd/zram-generator.conf.d/50-niridesk.conf`（兼容检测旧版 `/etc/systemd/zram-generator.conf`）、`/etc/sysctl.d/99-niridesk-studio.conf` 与 `/etc/bluetooth/main.conf` (`Experimental = true`)。
+
+启动内存策略请在 Studio 的「配置」中查看，压缩交换区在「存储」中查看。检查命令保留所有现有文件。
 
 ---
 

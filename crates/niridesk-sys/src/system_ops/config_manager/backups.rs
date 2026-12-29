@@ -9,7 +9,6 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use super::{ConfigBackupMeta, MAX_CONFIG_BACKUPS_PER_SPEC, SystemOpsError};
 use crate::system_ops::current_unix_ms;
@@ -107,26 +106,6 @@ pub fn create_config_backup_bytes(
         created_at_ms: backup_ts,
         backup_path,
         byte_len: old_bytes.len() as u64,
-    })
-}
-
-pub(crate) async fn run_pkexec_args(args: &[String]) -> Result<(), SystemOpsError> {
-    crate::polkit::run_pkexec_strict_async(
-        args,
-        Duration::from_secs(90),
-        "privileged system configuration update",
-    )
-    .await
-    .map(|_| ())
-    .map_err(|err| match err {
-        crate::polkit::PkexecError::NotFound => SystemOpsError::CommandFailed(
-            "pkexec is not installed for privileged system configuration update".into(),
-        ),
-        crate::polkit::PkexecError::Dismissed => {
-            SystemOpsError::PermissionDenied("Polkit authentication cancelled".into())
-        }
-        crate::polkit::PkexecError::AuthOrExecFailed(msg) => SystemOpsError::PermissionDenied(msg),
-        other => SystemOpsError::CommandFailed(other.to_string()),
     })
 }
 

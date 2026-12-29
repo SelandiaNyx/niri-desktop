@@ -23,8 +23,8 @@ use super::layers_system::{build_layer6_storage_maintenance, build_layer7_securi
 use super::probes::{SyncProbeSnapshot, run_layer1_kdl_probe, run_niri_guards_probe};
 use super::run_seven_layer_health_audit_with_roots;
 use super::sanitize_and_io::{
-    DEFAULT_SWAPPINESS, MAX_AUDIT_TEXT_CHARS, MAX_PROC_LINES, MAX_PROC_READ_BYTES,
-    MAX_SWAPPINESS_READ_BYTES, PROBE_TIMEOUT, is_strict_absolute_path, parse_btrfs_async_discard,
+    MAX_AUDIT_TEXT_CHARS, MAX_PROC_LINES, MAX_PROC_READ_BYTES,
+    PROBE_TIMEOUT, is_strict_absolute_path, parse_btrfs_async_discard,
     parse_swappiness, parse_zram_active, read_proc_or_sysfs_bounded, sanitize_audit_item,
     sanitize_audit_text,
 };
@@ -41,7 +41,7 @@ const CANONICAL_17_BIDI: [char; 17] = [
 type AuditFieldRef<'a> = (&'a str, &'a str);
 type Layer5Case = (bool, bool, AuditSeverity, &'static str, &'static str);
 type Layer6Case = (bool, u32, bool, &'static str, usize, AuditSeverity, &'static str);
-type SwappinessCase = (&'static str, u32);
+type SwappinessCase = (&'static str, Option<u32>);
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -159,8 +159,6 @@ fn sanitize_audit_text_enforces_canonical_17_bidi_c0_c1_and_unicode_whitespace()
         assert!(MAX_AUDIT_TEXT_CHARS == 1024);
         assert!(MAX_PROC_LINES == 4096);
         assert!(MAX_PROC_READ_BYTES == 128 * 1024);
-        assert!(MAX_SWAPPINESS_READ_BYTES == 256);
-        assert!(DEFAULT_SWAPPINESS == 60);
         assert!(PROBE_TIMEOUT.as_secs() == 4);
     }
 
@@ -301,22 +299,15 @@ fn bounded_proc_parsers_enforce_take_after_filter_and_exact_bounds() {
 
     // `vm.swappiness` kernel range `0..=200`.
     let cases: [SwappinessCase; 10] = [
-        ("0\n", 0),
-        ("1", 1),
-        ("60\n", 60),
-        ("100\n", 100),
-        ("200\n", 200),
-        ("  150 \t\r\n", 150),
-        ("201\n", DEFAULT_SWAPPINESS),
-        ("999\n", DEFAULT_SWAPPINESS),
-        ("-1\n", DEFAULT_SWAPPINESS),
-        ("12abc\n", DEFAULT_SWAPPINESS),
+        ("0", Some(0)), ("1", Some(1)), ("60", Some(60)), ("100", Some(100)),
+        ("200", Some(200)), ("  150 ", None), ("201", None), ("999", None),
+        ("-1", None), ("12abc", None),
     ];
     for (raw, expected) in cases {
         assert_eq!(parse_swappiness(raw), expected, "raw={raw:?}");
     }
-    assert_eq!(parse_swappiness(""), DEFAULT_SWAPPINESS);
-    assert_eq!(parse_swappiness(&u32::MAX.to_string()), DEFAULT_SWAPPINESS);
+    assert_eq!(parse_swappiness(""), None);
+    assert_eq!(parse_swappiness(&u32::MAX.to_string()), None);
 }
 
 #[test]
@@ -438,12 +429,12 @@ fn system_layer_builders_enforce_thp_firewall_keyring_and_guard_precedence() {
     let l6_cases: [Layer6Case; 5] = [
         (true, 100, true, "madvise", 0, AuditSeverity::Ok, "THP: madvise"),
         (true, 60, false, "never", 0, AuditSeverity::Ok, "THP: never"),
-        (true, 60, false, "always", 0, AuditSeverity::Warn, "THP: always"),
-        (false, 60, false, "madvise", 0, AuditSeverity::Warn, "ZRAM: inactive"),
+        (true, 60, false, "always", 0, AuditSeverity::Ok, "THP: always"),
+        (false, 60, false, "madvise", 0, AuditSeverity::Ok, "ZRAM: inactive"),
         (true, 60, false, "unavailable", 3, AuditSeverity::Warn, "pending .pacnew/.pacsave: 3"),
     ];
     for (zram, swap, discard, thp, pac_cnt, sev, token) in l6_cases {
-        let item = build_layer6_storage_maintenance(zram, swap, discard, thp, Some((pac_cnt,false)));
+        let item = build_layer6_storage_maintenance(zram, Some(swap), discard, thp, Some((pac_cnt,false)));
         assert_eq!(item.layer_index, 6);
         assert_eq!(item.severity, sev);
         assert!(item.detail_en.contains(token), "missing token `{token}` in `{}`", item.detail_en);
@@ -451,9 +442,10 @@ fn system_layer_builders_enforce_thp_firewall_keyring_and_guard_precedence() {
     }
 
     for counts in [None,Some((0,true)),Some((7,true))] {
-        let item=build_layer6_storage_maintenance(true,60,false,"madvise",counts);
+        let item=build_layer6_storage_maintenance(true,None,false,"madvise",counts);
         assert_eq!(item.severity,AuditSeverity::Warn);
         assert!(item.detail_en.contains("scan incomplete"));
+        assert!(item.detail_en.contains("vm.swappiness=unknown"));
         assert!(!item.detail_en.contains("pending .pacnew/.pacsave: 0"));
         assert_item_text_clean(&item);
     }
@@ -503,7 +495,7 @@ fn system_layer_builders_enforce_thp_firewall_keyring_and_guard_precedence() {
     // Default `SyncProbeSnapshot` holds conservative safe fallbacks.
     let snap = SyncProbeSnapshot::default();
     assert_eq!(snap.pulse_ver, "unknown");
-    assert_eq!(snap.swappiness, DEFAULT_SWAPPINESS);
+    assert_eq!(snap.swappiness, None);
     assert_eq!(snap.thp_mode, "unavailable");
 
     for item in [&l7_ufw_off, &l7_ok, &l7_err, &l7_locked] {

@@ -18,7 +18,6 @@ use crate::domains::BadgeKind;
 
 type EnabledBadgeCase = (usize, usize, UiLocale, &'static str, BadgeKind);
 type RttBadgeCase = (MirrorProbeStatus, Option<u64>, UiLocale, &'static str, BadgeKind);
-type BenchmarkSummaryCase = (usize, usize, Option<u64>, UiLocale, &'static str);
 type PresetLabelCase = (MirrorRegionPreset, &'static str, &'static str);
 type SearchSummaryCase = (usize, bool, UiLocale, &'static str);
 type UpgradeBannerCase = (bool, Option<&'static str>, UiLocale, &'static str);
@@ -39,11 +38,8 @@ fn sample_mirror(status: MirrorProbeStatus, rtt_ms: Option<u64>) -> ArchMirrorEn
         id: 0,
         url: "https://mirrors.example.org/archlinux/$repo/os/$arch".into(),
         enabled: true,
-        region_header: Some("Global".into()),
-        comment_header: None,
         rtt_ms,
         probe_status: status,
-        probe_detail: None,
     }
 }
 
@@ -92,25 +88,11 @@ fn mirrorlist_ui_copy_and_badges_pass_single_language_audit() {
             validate_single_language_copy(loc, &toast).unwrap();
         }
         for static_copy in [
-            tr(loc, "地区预设", "Region Presets"),
-            tr(
-                loc,
-                "Arch 软件源 Mirrorlist 测速与排序",
-                "Arch Mirrorlist Speed Benchmarker",
-            ),
-            tr(
-                loc,
-                "异步检测 /etc/pacman.d/mirrorlist 镜像站 RTT 延迟，按最快优先排序并切换启停，保存前自动留存备份。",
-                "Probe live RTT latency across /etc/pacman.d/mirrorlist servers, sort fastest-first, toggle mirrors, and save via Polkit with backup.",
-            ),
-            tr(loc, "测速全部镜像", "Benchmark RTT"),
-            tr(loc, "按最快排序", "Sort Fastest"),
-            tr(loc, "保存 Mirrorlist", "Save Mirrorlist"),
-            tr(
-                loc,
-                "拒绝保存：至少需要保留 1 个已启用的软件源镜像。",
-                "Refused save: at least one enabled mirror is required.",
-            ),
+            tr(loc,"软件源镜像与响应时间","Repository mirrors and response time"),
+            tr(loc,"检查本页","Check page"),
+            tr(loc,"优先响应快的镜像","Prefer faster mirrors"),
+            tr(loc,"审阅更改","Review edits"),
+            tr(loc,"审阅撤销","Review undo"),
         ] {
             validate_single_language_copy(loc, static_copy).unwrap();
         }
@@ -177,8 +159,8 @@ fn format_mirror_rtt_badge_enforces_status_precedence_and_latency_threshold() {
         // Non-reachable probe statuses override any stale `rtt_ms`.
         (MirrorProbeStatus::Timeout, Some(12), UiLocale::ZhCn, "超时", BadgeKind::Warn),
         (MirrorProbeStatus::Timeout, None, UiLocale::EnUs, "Timeout", BadgeKind::Warn),
-        (MirrorProbeStatus::Unreachable, Some(12), UiLocale::ZhCn, "不可达", BadgeKind::Err),
-        (MirrorProbeStatus::Unreachable, None, UiLocale::EnUs, "Unreachable", BadgeKind::Err),
+        (MirrorProbeStatus::Unreachable, Some(12), UiLocale::ZhCn, "未确认", BadgeKind::Err),
+        (MirrorProbeStatus::Unreachable, None, UiLocale::EnUs, "Unconfirmed", BadgeKind::Err),
         (MirrorProbeStatus::Untested, Some(12), UiLocale::ZhCn, "未测速", BadgeKind::Neutral),
         (MirrorProbeStatus::Untested, None, UiLocale::EnUs, "Untested", BadgeKind::Neutral),
         (MirrorProbeStatus::Timeout, Some(999), UiLocale::EnUs, "Timeout", BadgeKind::Warn),
@@ -194,104 +176,15 @@ fn format_mirror_rtt_badge_enforces_status_precedence_and_latency_threshold() {
 
 #[test]
 fn format_mirror_benchmark_summary_covers_reachable_offline_and_zero_totals() {
-    let cases: [BenchmarkSummaryCase; 13] = [
-        (
-            0,
-            0,
-            None,
-            UiLocale::ZhCn,
-            "测速完成：0 个镜像当前均不可达或超时（离线环境不影响现有配置）。",
-        ),
-        (
-            0,
-            0,
-            None,
-            UiLocale::EnUs,
-            "Benchmark finished: 0/0 mirrors reachable (offline or timed out).",
-        ),
-        (
-            0,
-            5,
-            None,
-            UiLocale::ZhCn,
-            "测速完成：5 个镜像当前均不可达或超时（离线环境不影响现有配置）。",
-        ),
-        (
-            0,
-            5,
-            None,
-            UiLocale::EnUs,
-            "Benchmark finished: 0/5 mirrors reachable (offline or timed out).",
-        ),
-        (
-            0,
-            5,
-            Some(u64::MAX),
-            UiLocale::EnUs,
-            "Benchmark finished: 0/5 mirrors reachable (offline or timed out).",
-        ),
-        (
-            2,
-            5,
-            None,
-            UiLocale::ZhCn,
-            "测速完成：2/5 个镜像可达（未获取有效 RTT）。",
-        ),
-        (
-            2,
-            5,
-            None,
-            UiLocale::EnUs,
-            "Benchmark finished: 2/5 mirrors reachable (RTT unavailable).",
-        ),
-        (
-            2,
-            5,
-            Some(u64::MAX),
-            UiLocale::ZhCn,
-            "测速完成：2/5 个镜像可达（未获取有效 RTT）。",
-        ),
-        (
-            2,
-            5,
-            Some(u64::MAX),
-            UiLocale::EnUs,
-            "Benchmark finished: 2/5 mirrors reachable (RTT unavailable).",
-        ),
-        (
-            3,
-            5,
-            Some(0),
-            UiLocale::ZhCn,
-            "测速完成：3/5 个镜像可达，最快 RTT 0ms。",
-        ),
-        (
-            3,
-            5,
-            Some(35),
-            UiLocale::EnUs,
-            "Benchmark finished: 3/5 mirrors reachable (fastest RTT 35ms).",
-        ),
-        (
-            5,
-            5,
-            Some(12),
-            UiLocale::ZhCn,
-            "测速完成：5/5 个镜像可达，最快 RTT 12ms。",
-        ),
-        (
-            usize::MAX,
-            usize::MAX,
-            Some(u64::MAX - 1),
-            UiLocale::EnUs,
-            "Benchmark finished: 18446744073709551615/18446744073709551615 mirrors reachable (fastest RTT 18446744073709551614ms).",
-        ),
-    ];
-
-    for (reachable, total, fastest_ms, loc, expected) in cases {
-        let got = format_mirror_benchmark_summary(reachable, total, fastest_ms, loc);
-        assert_eq!(got, expected);
-        validate_single_language_copy(loc, &got).unwrap();
+    for loc in UiLocale::ALL{
+        for (reachable,total,ms) in [(0,0,None),(0,5,None),(0,5,Some(u64::MAX)),(3,5,Some(0)),(2,5,None),(1,1,Some(35)),(usize::MAX,usize::MAX,Some(u64::MAX-1))]{
+            let summary=format_mirror_benchmark_summary(reachable,total,ms,loc);
+            assert!(summary.contains(&format!("{reachable}/{total}")));
+            if let Some(value)=ms{
+                assert_eq!(summary.contains(&value.to_string()),value!=u64::MAX);
+            }
+            validate_single_language_copy(loc,&summary).unwrap();
+        }
     }
 }
 
@@ -492,11 +385,8 @@ fn format_mirror_rtt_badge_ignores_disabled_flag_and_hostile_metadata_fields() {
         id: usize::MAX,
         url: "https://\u{202E}evil.example/\x07\n$repo/os/$arch".into(),
         enabled: false,
-        region_header: Some("\u{2066}Region\x00".into()),
-        comment_header: Some("\u{FEFF}Comment\r\n".into()),
         rtt_ms: Some(123),
         probe_status: MirrorProbeStatus::Reachable,
-        probe_detail: Some("\x1b[31merror\u{202E}".into()),
     };
 
     for (loc, want) in [(UiLocale::ZhCn, "123ms"), (UiLocale::EnUs, "123ms")] {

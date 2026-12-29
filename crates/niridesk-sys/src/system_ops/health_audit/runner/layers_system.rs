@@ -20,7 +20,7 @@ use super::sanitize_and_io::sanitize_audit_item;
 /// Layer 6: Storage, ZRAM, vm.swappiness, Btrfs async discard, THP & `.pacnew`/`.pacsave`.
 pub(super) fn build_layer6_storage_maintenance(
     zram_active: bool,
-    swappiness: u32,
+    swappiness: Option<u32>,
     btrfs_async_discard: bool,
     thp_mode: &'static str,
     pac_pending_count: Option<(usize, bool)>,
@@ -28,10 +28,13 @@ pub(super) fn build_layer6_storage_maintenance(
     let thp_zh = match thp_mode {
         "always" => "全局常开",
         "madvise" => "按需模式",
-        "never" => "已关闭",
-        _ => "未启用",
+        "never" => "不自动分配",
+        _ => "未能读取",
     };
-    let layer6_ok = zram_active && thp_mode != "always" && pac_pending_count == Some((0, false));
+    // Neither compressed swap nor a particular THP mode is mandatory.
+    // Never prescribe a policy change based only on a distribution default.
+    let layer6_ok = pac_pending_count == Some((0, false));
+    let swap = swappiness.map(|v| v.to_string());
     let (pac_zh, pac_en) = match pac_pending_count {
         None | Some((0, true)) => (
             "未知，未完成扫描".to_string(),
@@ -45,18 +48,6 @@ pub(super) fn build_layer6_storage_maintenance(
     };
     let mut layer6_hints_zh: Vec<String> = Vec::new();
     let mut layer6_hints_en: Vec<String> = Vec::new();
-    if thp_mode == "always" {
-        layer6_hints_zh.push(
-            "检测到内核透明大页处于全局常开模式，部分游戏运行时可能出现跨核页表抖动；建议按指引部署按需透明大页配置".to_string(),
-        );
-        layer6_hints_en.push(
-            "Kernel THP is set to always (common on linux-zen), which can cause Wine/Unity TLB shootdown stalls; deploy systemd/tmpfiles/99-niridesk-thp-madvise.conf".to_string(),
-        );
-    }
-    if !zram_active {
-        layer6_hints_zh.push("未检测到已激活的 ZRAM 压缩交换设备".to_string());
-        layer6_hints_en.push("No active ZRAM compressed swap device detected".to_string());
-    }
     if pac_pending_count != Some((0, false)) {
         layer6_hints_zh
             .push("可在配置与诊断页面重新扫描并按需对比公开文件，敏感内容不会读取。".into());
@@ -66,7 +57,7 @@ pub(super) fn build_layer6_storage_maintenance(
         layer_index: 6,
         layer_zh: "存储、交换与系统维护".to_string(),
         layer_en: "Storage, Swap & Maintenance".to_string(),
-        title_zh: "ZRAM、透明大页与 pacnew 巡检".to_string(),
+        title_zh: "交换区、透明大页与软件包配置".to_string(),
         title_en: "ZRAM, THP & .pacnew Maintenance".to_string(),
         severity: if layer6_ok {
             AuditSeverity::Ok
@@ -74,13 +65,13 @@ pub(super) fn build_layer6_storage_maintenance(
             AuditSeverity::Warn
         },
         detail_zh: format!(
-            "ZRAM：{}，vm.swappiness={}，Btrfs 异步 TRIM：{}，透明大页：{}，待处理 pacnew/pacsave：{}",
+            "压缩交换区：{}，交换倾向：{}，异步空间回收：{}，透明大页：{}，待处理的配置：{}",
             if zram_active {
                 "已激活"
             } else {
                 "未激活"
             },
-            swappiness,
+            swap.as_deref().unwrap_or("未能读取"),
             if btrfs_async_discard {
                 "已启用"
             } else {
@@ -92,7 +83,7 @@ pub(super) fn build_layer6_storage_maintenance(
         detail_en: format!(
             "ZRAM: {}, vm.swappiness={}, Btrfs async discard: {}, THP: {}, pending .pacnew/.pacsave: {}",
             if zram_active { "active" } else { "inactive" },
-            swappiness,
+            swap.as_deref().unwrap_or("unknown"),
             if btrfs_async_discard {
                 "enabled"
             } else {

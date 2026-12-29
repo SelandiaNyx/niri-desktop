@@ -5,12 +5,14 @@
 
 mod channel;
 mod install;
+mod live;
 #[cfg(test)]
 mod tests;
 
 use std::io;
 use std::process::ExitCode;
 
+use niridesk_config::memory::live::{self as volatile, LiveRequest};
 use niridesk_config::proof::Request;
 use rustix::process::{geteuid, getuid};
 
@@ -27,6 +29,11 @@ fn run(args: &[String]) -> io::Result<()> {
         .ok()
         .and_then(|v| caller(&v))
         .ok_or(io::ErrorKind::PermissionDenied)?;
+    if args.first().is_some_and(|v| v == volatile::VERSION) {
+        let request = LiveRequest::parse(args).ok_or(io::ErrorKind::InvalidInput)?;
+        let body = channel::receive_parts(request.operation, volatile::LIMIT)?;
+        return channel::confirm(&live::execute(&request, actor, body)?);
+    }
     let request = Request::parse(args).ok_or(io::ErrorKind::InvalidInput)?;
     let body = channel::receive(&request)?;
     let installed = install::execute(&request, actor, body)?;
@@ -45,6 +52,7 @@ fn main() -> ExitCode {
     };
     if args.as_slice() == ["--self-test"] {
         return if Request::parse(&[]).is_none()
+            && LiveRequest::parse(&[]).is_none()
             && caller("0").is_none()
             && niridesk_config::SystemTarget::from_id("etc.zram").is_none()
             && niridesk_config::zram::validate_dropin("set!unsafe = command").is_err()

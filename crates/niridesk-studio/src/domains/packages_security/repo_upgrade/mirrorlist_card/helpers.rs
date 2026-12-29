@@ -1,259 +1,95 @@
-//! Shared state handles, monotonic refresh/busy guards, display-only Bidi/control sanitization,
-//! and RTT merge/preservation helpers for `packages_security::repo_upgrade::mirrorlist_card`.
-//!
-//! - **Owns**: `WeakMirrorlistWidgets`, `MirrorlistGuardState`, `MirrorlistState`,
-//!   `sanitize_display_text`, `merge_benchmark_results`, and `preserve_rtt_across_reload`.
-//! - **Does NOT own**: GTK card construction, signal wiring, or Polkit command execution.
-//! - **Safety invariants**:
-//!   - `WeakMirrorlistWidgets` holds `glib::WeakRef` handles only to prevent strong GTK cycles.
-//!   - `sanitize_display_text` collapses `\r`/`\n`/`\t` and Unicode whitespace BEFORE
-//!     `char::is_control()`, strips Unicode Bidi format controls, and trims trailing spaces before
-//!     `'…'`. It is strictly for display (errors/toasts); raw mirror URLs in `ArchMirrorEntry` are
-//!     NEVER modified so Polkit validation and writes remain lossless and fail-closed.
-//!   - `ArchMirrorEntry::rtt_ms` is integer `Option<u64>` (no float `NaN`/`Inf` representation);
-//!     `u64::MAX` is reserved as the unreachable sort sentinel in `niridesk-sys`, so RTT helpers
-//!     reject `u64::MAX` and non-`Reachable` statuses when computing fastest RTT or preserving badges.
+//! Two independent counters protect asynchronous jobs and human approval.
+//! Leaving the page revokes prompts without throwing away an in-flight write.
+//! All fallback copy is static. Paths, file text and network errors stay out.
 
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::rc::Rc;
-
-use gtk4::glib;
 use gtk4::prelude::*;
-use niridesk_sys::{
-    ArchMirrorEntry, ArchMirrorlistDocument, MirrorProbeStatus, MirrorRegionPreset,
-};
+use niridesk_design::tr;
+use niridesk_ipc::UiLocale;
+use niridesk_sys::MirrorIssue;
+use std::cell::Cell;
 
-pub(super) const MAX_ERROR_DISPLAY_CHARS: usize = 200;
-
-pub(super) type PresetWeakButtons =
-    Rc<RefCell<Vec<(MirrorRegionPreset, glib::WeakRef<gtk4::Button>)>>>;
-
-/// Weak references to `"pkg-mirrorlist"` sibling widgets so signal closures and async callbacks
-/// never form strong GTK reference cycles (notably avoiding `bench_btn <-> save_btn` and
-/// `preset_btn -> preset_btns -> preset_btn` leaks).
-#[derive(Clone)]
-pub(super) struct WeakMirrorlistWidgets {
-    pub(super) status_lbl: glib::WeakRef<gtk4::Label>,
-    pub(super) reload_btn: glib::WeakRef<gtk4::Button>,
-    pub(super) bench_btn: glib::WeakRef<gtk4::Button>,
-    pub(super) sort_btn: glib::WeakRef<gtk4::Button>,
-    pub(super) save_btn: glib::WeakRef<gtk4::Button>,
-    pub(super) preset_btns: PresetWeakButtons,
+#[derive(Default)]
+pub(super) struct Gate {
+    epoch: Cell<u64>,
+    busy: Cell<bool>,
+    consent: Cell<u64>,
 }
 
-impl WeakMirrorlistWidgets {
-    pub(super) fn set_status_text(&self, text: &str, is_error: Option<bool>) {
-        if let Some(st) = self.status_lbl.upgrade() {
-            match is_error {
-                Some(true) => st.add_css_class("error"),
-                Some(false) => st.remove_css_class("error"),
-                None => {}
-            }
-            st.set_text(text);
-        }
+impl Gate {
+    pub(super) fn advance(&self) -> u64 {
+        let ticket = self.epoch.get().wrapping_add(1);
+        self.epoch.set(ticket);
+        self.revoke();
+        ticket
     }
-
-    pub(super) fn set_busy_controls(&self, busy: bool, ro: bool) {
-        self.set_controls_state(busy, busy, true, ro);
+    pub(super) fn revoke(&self) {
+        self.consent.set(self.consent.get().wrapping_add(1));
     }
-
-    pub(super) fn set_controls_state(&self, busy: bool, load_in_flight: bool, probed: bool, ro: bool) {
-        let can_mutate = !busy && !ro && probed;
-        if let Some(b) = self.bench_btn.upgrade() {
-            b.set_sensitive(can_mutate);
-        }
-        if let Some(r) = self.reload_btn.upgrade() {
-            r.set_sensitive(!busy && !load_in_flight);
-        }
-        if let Some(s) = self.sort_btn.upgrade() {
-            s.set_sensitive(can_mutate);
-        }
-        if let Some(sv) = self.save_btn.upgrade() {
-            sv.set_sensitive(can_mutate);
-        }
-        let preset_snap = self.preset_btns.borrow().clone();
-        for (_, weak_btn) in preset_snap {
-            if let Some(btn) = weak_btn.upgrade() {
-                btn.set_sensitive(can_mutate);
-            }
-        }
+    pub(super) fn prompt(&self) -> u64 {
+        self.revoke();
+        self.consent.get()
     }
-
-    pub(super) fn set_active_preset(&self, active: Option<MirrorRegionPreset>) {
-        // Snapshot weak list before calling GTK APIs so RefCell is never held across callbacks.
-        let preset_snap = self.preset_btns.borrow().clone();
-        for (preset, weak_btn) in preset_snap {
-            if let Some(btn) = weak_btn.upgrade() {
-                crate::domains::set_pill_active(&btn, active == Some(preset));
-            }
-        }
+    pub(super) fn allowed(&self, approval: u64) -> bool {
+        self.idle() && self.consent.get() == approval
     }
-}
-
-/// Coordinates overlapping mirrorlist reloads against user edits (presets, sorts), benchmarks,
-/// and Polkit saves.
-///
-/// - `refresh_gen` increments monotonically on every reload, preset merge, sort, benchmark, or
-///   save start so stale background reloads never overwrite newer user state.
-/// - `busy` is shared directly with `mirrorlist_helpers::build_mirrorlist_render_fn` so row
-///   controls reflect active benchmark/save operations without changing the helper signature.
-#[derive(Clone)]
-pub(super) struct MirrorlistGuardState {
-    refresh_gen: Rc<Cell<u64>>,
-    busy: Rc<Cell<bool>>,
-    load_in_flight: Rc<Cell<bool>>,
-}
-
-impl MirrorlistGuardState {
-    pub(super) fn new() -> Self {
-        Self {
-            refresh_gen: Rc::new(Cell::new(0)),
-            busy: Rc::new(Cell::new(false)),
-            load_in_flight: Rc::new(Cell::new(false)),
-        }
+    pub(super) fn idle(&self) -> bool {
+        !self.busy.get()
     }
-
-    pub(super) fn current_gen(&self) -> u64 {
-        self.refresh_gen.get()
+    pub(super) fn current(&self, ticket: u64) -> bool {
+        self.idle() && self.epoch.get() == ticket
     }
-
-    pub(super) fn busy_cell(&self) -> &Rc<Cell<bool>> {
-        &self.busy
-    }
-
-    pub(super) fn is_busy(&self) -> bool {
-        self.busy.get()
-    }
-
-    pub(super) fn bump_gen(&self) -> u64 {
-        let next = self.refresh_gen.get().wrapping_add(1);
-        self.refresh_gen.set(next);
-        next
-    }
-
-    pub(super) fn try_begin_load(&self) -> Option<u64> {
-        if self.busy.get() || self.load_in_flight.replace(true) {
-            return None;
-        }
-        Some(self.bump_gen())
-    }
-
-    /// Releases `load_in_flight` and returns `(is_current, is_busy)`.
-    pub(super) fn finish_load(&self, expected_gen: u64) -> (bool, bool) {
-        self.load_in_flight.set(false);
-        (self.refresh_gen.get() == expected_gen, self.busy.get())
-    }
-
-    pub(super) fn try_begin_busy(&self) -> Option<u64> {
+    pub(super) fn start(&self) -> Option<u64> {
         if self.busy.replace(true) {
             return None;
         }
-        Some(self.bump_gen())
+        Some(self.advance())
     }
-
-    /// Always releases `busy` and returns `true` iff `expected_gen` is still current.
-    pub(super) fn finish_busy(&self, expected_gen: u64) -> bool {
-        self.busy.set(false);
-        self.refresh_gen.get() == expected_gen
+    pub(super) fn finish(&self, ticket: u64) -> bool {
+        self.epoch.get() == ticket && self.busy.replace(false)
     }
 }
 
-/// Shared mutable card state passed to signal-wiring modules.
-#[derive(Clone)]
-pub(super) struct MirrorlistState {
-    pub(super) doc: Rc<RefCell<ArchMirrorlistDocument>>,
-    pub(super) entries: Rc<RefCell<Vec<ArchMirrorEntry>>>,
-    pub(super) probed_once: Rc<Cell<bool>>,
-    pub(super) guard: MirrorlistGuardState,
-    pub(super) render_fn: Rc<dyn Fn()>,
+pub(super) fn caption(text: &str) -> gtk4::Label {
+    let label = gtk4::Label::new(Some(text));
+    label.add_css_class("nd-caption");
+    label.set_hexpand(true);
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    label.set_xalign(0.0);
+    label
 }
 
-pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_display_text;
-
-/// Guard integer RTT values against the `u64::MAX` sentinel and non-reachable probe statuses.
-pub(super) fn normalize_rtt_ms(status: MirrorProbeStatus, rtt_ms: Option<u64>) -> Option<u64> {
-    if status != MirrorProbeStatus::Reachable {
-        return None;
-    }
-    rtt_ms.filter(|&ms| ms < u64::MAX)
-}
-
-/// Merge measured RTT/status into `current` strictly by entry `id`, preserving user order,
-/// enable flags, and raw URLs. Returns `(reachable_count, fastest_rtt_ms, total_count)`.
-pub(super) fn merge_benchmark_results(
-    current: &mut [ArchMirrorEntry],
-    benchmarked: Vec<ArchMirrorEntry>,
-) -> (usize, Option<u64>, usize) {
-    let probed_map: HashMap<usize, (Option<u64>, MirrorProbeStatus, Option<String>)> = benchmarked
-        .into_iter()
-        .map(|e| (e.id, (normalize_rtt_ms(e.probe_status, e.rtt_ms), e.probe_status, e.probe_detail)))
-        .collect();
-
-    for e in current.iter_mut() {
-        if let Some((rtt, st, det)) = probed_map.get(&e.id) {
-            e.rtt_ms = *rtt;
-            e.probe_status = *st;
-            e.probe_detail = det.clone();
-        }
-    }
-
-    let reachable = current
-        .iter()
-        .filter(|e| e.probe_status == MirrorProbeStatus::Reachable)
-        .count();
-    let fastest_ms = current
-        .iter()
-        .filter_map(|e| normalize_rtt_ms(e.probe_status, e.rtt_ms))
-        .min();
-    (reachable, fastest_ms, current.len())
-}
-
-fn probe_status_rank(status: MirrorProbeStatus) -> u8 {
-    match status {
-        MirrorProbeStatus::Untested => 0,
-        MirrorProbeStatus::Unreachable | MirrorProbeStatus::Timeout => 1,
-        MirrorProbeStatus::Reachable => 2,
-    }
-}
-
-/// Preserve measured RTT badges and probe details across a post-save reload by matching raw
-/// mirror URLs verbatim. Duplicate raw URLs in `current` keep the highest-signal status
-/// (`Reachable` > `Timeout`/`Unreachable` > `Untested`) and never let a trailing `Untested`
-/// or sentinel-RTT entry overwrite an earlier valid measurement.
-pub(super) fn preserve_rtt_across_reload(
-    current: &[ArchMirrorEntry],
-    reloaded: &mut [ArchMirrorEntry],
-) {
-    let mut rtt_map: HashMap<&str, (Option<u64>, MirrorProbeStatus, Option<&str>)> =
-        HashMap::new();
-    for e in current {
-        let candidate = (
-            normalize_rtt_ms(e.probe_status, e.rtt_ms),
-            e.probe_status,
-            e.probe_detail.as_deref(),
-        );
-        let replace = match rtt_map.get(e.url.as_str()) {
-            None => true,
-            Some(&(prev_rtt, prev_st, _)) => {
-                let prev_rank = probe_status_rank(prev_st);
-                let cand_rank = probe_status_rank(candidate.1);
-                cand_rank > prev_rank
-                    || (cand_rank == prev_rank && (candidate.0.is_some() || prev_rtt.is_none()))
-            }
-        };
-        if replace {
-            rtt_map.insert(e.url.as_str(), candidate);
-        }
-    }
-
-    for e in reloaded.iter_mut() {
-        if let Some(&(rtt, st, det)) = rtt_map.get(e.url.as_str()) {
-            e.rtt_ms = rtt;
-            e.probe_status = st;
-            if e.probe_detail.is_none() {
-                e.probe_detail = det.map(str::to_string);
-            }
-        }
+pub(super) fn explanation(issue: MirrorIssue, loc: UiLocale) -> &'static str {
+    match issue {
+        MirrorIssue::Missing => tr(
+            loc,
+            "找不到镜像列表。不会创建文件或更改软件仓库。",
+            "The mirror list is missing. No file will be created and repositories are unchanged.",
+        ),
+        MirrorIssue::UnsafeFile => tr(
+            loc,
+            "无法安全读取镜像列表或仓库配置。请重新读取以确认状态。",
+            "The mirror list or repository configuration could not be read safely. Reload to check again.",
+        ),
+        MirrorIssue::UnsupportedConfig => tr(
+            loc,
+            "仅供预览。仓库包含方式、架构或签名设置无法安全核实。不会更改或连接镜像。",
+            "Preview only. Includes, architecture or signature policy could not be verified. Mirrors will not be changed or contacted.",
+        ),
+        MirrorIssue::NotIncluded => tr(
+            loc,
+            "仅供预览。未找到直接引用此列表的软件仓库。",
+            "Preview only. No repository directly includes this list.",
+        ),
+        MirrorIssue::UnsupportedList => tr(
+            loc,
+            "仅显示能识别的镜像。列表含其他指令或不支持的格式，无法安全修改或检测。",
+            "Only recognized mirrors are shown. Unsupported directives or formatting prevent safe changes and checks.",
+        ),
+        MirrorIssue::NoActiveHttps => tr(
+            loc,
+            "仅供预览。原列表没有启用的加密镜像，无法保证撤销后仍有可用项。",
+            "Preview only. The original list has no enabled HTTPS mirror to preserve on undo.",
+        ),
     }
 }

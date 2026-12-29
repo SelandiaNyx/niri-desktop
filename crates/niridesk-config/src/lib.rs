@@ -8,6 +8,7 @@ pub mod history;
 pub mod hosts;
 pub mod kernel_modules;
 pub mod memory;
+pub mod pacman;
 pub mod privacy;
 pub mod proof;
 mod target;

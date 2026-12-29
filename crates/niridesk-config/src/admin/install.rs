@@ -11,6 +11,7 @@ use niridesk_config::{
     SystemTarget,
     history::History,
     kernel_modules::{self, ModulePolicy},
+    pacman::{PackageSource, read_public},
     proof::{self, Operation, Request},
 };
 use niridesk_fs::transaction::{Directory, Snapshot};
@@ -34,6 +35,8 @@ pub(super) fn execute(req: &Request, actor: u32, body: Option<String>) -> io::Re
     Install {
         etc,
         state,
+        #[cfg(test)]
+        after_publish: None,
         modules: &|| {
             niridesk_fs::read_string_bounded_strict(
                 Path::new("/proc/modules"),
@@ -49,6 +52,9 @@ pub(super) struct Install<'a> {
     pub etc: Directory,
     pub state: Directory,
     pub modules: &'a dyn Fn() -> io::Result<String>,
+    // The real helper has no hook, alternate root or callback protocol.
+    #[cfg(test)]
+    pub after_publish: Option<&'a dyn Fn()>,
 }
 
 fn text(image: Option<&Snapshot>) -> io::Result<Option<&str>> {
@@ -88,6 +94,9 @@ impl Install<'_> {
     }
 
     pub(super) fn current(&self, target: SystemTarget) -> io::Result<Option<Snapshot>> {
+        if target.is_package() {
+            return read_public(&self.etc, rustix::process::getegid().as_raw(), target).map(Some);
+        }
         match self.parent(target, false) {
             Ok(dir) => dir.read(leaf(target)?, target.limit()),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -130,19 +139,40 @@ impl Install<'_> {
         let name = leaf(target)?;
         self.etc.verify()?;
         self.state.require_private()?;
-        // Only the two module policies share a lock. Without it two simultaneous
-        // additions could both observe an empty peer. No other domain waits.
-        let module_group = matches!(target, SystemTarget::Blacklist | SystemTarget::ModulesLoad)
-            .then(|| self.state.child(OsStr::new("kernel"), true, true))
-            .transpose()?;
-        let _pair = module_group.as_ref().map(Directory::lock).transpose()?;
+        // Interdependent policies share a lock per domain. The two
+        // package files must not race one another during approval.
+        let group = match target {
+            SystemTarget::Blacklist | SystemTarget::ModulesLoad => Some("kernel"),
+            t if t.is_package() => Some("pacman"),
+            _ => None,
+        }
+        .map(|name| self.state.child(OsStr::new(name), true, true))
+        .transpose()?;
+        let _pair = group.as_ref().map(Directory::lock).transpose()?;
         let state = self.state.child(OsStr::new(scope), true, true)?;
         let history = History::begin(&state, scope, actor, &req.base)?;
 
         // Read after authorization, compare the exact original inode, mode,
         // timestamps and bytes, then revalidate both sides independently.
         let current = self.current(target)?;
-        if proof::version(scope, current.as_ref()) != req.base {
+        let consumer = |image: Option<&Snapshot>| -> io::Result<Option<PackageSource>> {
+            PackageSource::inspect(
+                target,
+                &self.etc,
+                rustix::process::getegid().as_raw(),
+                image,
+            )
+            .transpose()
+            .map_err(|_| invalid())
+        };
+        let source = consumer(current.as_ref())?;
+        let version = |image: Option<&Snapshot>| -> io::Result<String> {
+            match source.as_ref() {
+                Some(ctx) => Ok(ctx.version(image.ok_or_else(invalid)?)),
+                None => Ok(proof::version(scope, image)),
+            }
+        };
+        if version(current.as_ref())? != req.base {
             return Err(changed());
         }
         let original = text(current.as_ref())?;
@@ -160,18 +190,27 @@ impl Install<'_> {
         let parent = self.parent(target, desired.is_some())?;
         let guard = parent.lock()?;
         self.module_guard(target, original, desired.as_deref())?;
+        if consumer(current.as_ref())? != source {
+            return Err(changed());
+        }
         let after = guard.replace(
             name,
             limit,
             current.as_ref(),
             desired.as_ref().map(|s| (s.as_bytes(), 0o644)),
             |value| {
-                if text(value)? != desired.as_deref() {
+                // A changed peer invalidates either write, even when the
+                // target matched. An error here rolls the exchange back.
+                #[cfg(test)]
+                if let Some(observe) = self.after_publish {
+                    observe()
+                }
+                if text(value)? != desired.as_deref() || consumer(value)? != source {
                     return Err(changed());
                 }
-                journal.complete(&proof::version(scope, value))
+                journal.complete(&version(value)?)
             },
         )?;
-        Ok(proof::version(scope, after.as_ref()))
+        version(after.as_ref())
     }
 }

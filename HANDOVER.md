@@ -25,6 +25,8 @@
 | ABI 与链接边界 | `Niri >= 26.04`、`gtk4 >= 4.12`、`gtk4-layer-shell >= 1.0`、`libadwaita >= 1.5`（仅 `niridesk-studio`）；全部 12 个二进制 `0` `libddcutil`；`niridesk-stage` `0` GTK/GDK/Pixbuf/Cairo/Pango/MPV/tokio 链接；`niridesk-{lock,greeter,scheduler,admin,accounts}` `0` `libgtk-4`/`libgdk-4`/`libadwaita` 链接 |
 | 进程控制 | 界面持有采样身份。`niridesk-scheduler` 须由系统安装。未安装时提高优先级会明确提示。尚未在正式桌面执行真实授权或系统写入。 |
 | 配置编辑 | 编辑器、主机名映射、压缩内存和内核模块按同一份文件版本核对。`niridesk-admin` 只接受[指定目标](docs/ARCHITECTURE.md#16-配置编辑和撤销)。旧备份只能预览。隔离测试覆盖模拟根目录，未实机鉴权或重启。 |
+| 内存策略 | Studio 单独审阅本次启动与开机文件。未在真实内核上执行提权写入、并发补偿或重启验收。 |
+| 软件包选项和镜像 | 只修改已核实的字段与地址，并检查关联文件版本。测速需要单独点击。现有软件仓库、蓝牙、设备授权、内存和系统服务沿用本机选择。 |
 | 本地账户 | 组权限由 `niridesk-accounts` 单独校验。撤销只保留在当前会话中。隔离测试使用合成身份和模拟的组管理程序，实际授权与重新登录尚需在可丢弃系统验收。[账户操作边界](docs/ARCHITECTURE.md#17-本地账户与附加组) |
 | 通知和历史 | 通知页按版本提交、撤销。旧规则文件只作为导入来源。多进程写锁与在线备份使用合成数据库验证。[历史与偏好](docs/ARCHITECTURE.md#18-桌面历史和偏好) |
 | 应用控制 | 软件和性能页共用应用记录与控制面板。设置保存、当前窗口动作和软件包事务分别核验。运行窗口仅开放已确认归属的操作。[架构第 10 节](docs/ARCHITECTURE.md#10-单应用控制) |

@@ -2,7 +2,7 @@
 //! callers may supply only their IDs. Dynamic /etc discovery never confers
 //! authority. Both sides of an edit must be safe to restore later.
 
-use crate::{hosts, kernel_modules, memory, zram};
+use crate::{hosts, kernel_modules, memory, pacman, zram};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SystemTarget {
@@ -12,6 +12,8 @@ pub enum SystemTarget {
     Blacklist,
     VirtualMemory,
     HugePages,
+    Mirrorlist,
+    PacmanOptions,
 }
 
 use SystemTarget::*;
@@ -23,6 +25,8 @@ pub const SYSTEM_TARGETS: &[SystemTarget] = &[
     Blacklist,
     VirtualMemory,
     HugePages,
+    Mirrorlist,
+    PacmanOptions,
 ];
 
 impl SystemTarget {
@@ -33,6 +37,8 @@ impl SystemTarget {
     pub fn id(self) -> &'static str {
         match self {
             Hosts => "etc.hosts",
+            Mirrorlist => "etc.live_mirrorlist",
+            PacmanOptions => "etc.pacman",
             // etc.zram has historically mixed snapshots of the fragment
             // and the main file. No writer or replay path may accept it.
             ZramDropin => "etc.zram_niridesk",
@@ -46,6 +52,8 @@ impl SystemTarget {
     pub fn path(self) -> &'static str {
         match self {
             Hosts => "/etc/hosts",
+            Mirrorlist => pacman::MIRROR_PATH,
+            PacmanOptions => pacman::CONFIG_PATH,
             ZramDropin => zram::DROPIN_PATH,
             ModulesLoad => kernel_modules::MODULES_LOAD_STUDIO_PATH,
             Blacklist => kernel_modules::MODPROBE_BLACKLIST_STUDIO_PATH,
@@ -54,9 +62,16 @@ impl SystemTarget {
         }
     }
 
+    /// These two fixed files share the package-domain lock and must
+    /// already exist. Both are constrained by their complete delta.
+    pub fn is_package(self) -> bool {
+        matches!(self, Mirrorlist | PacmanOptions)
+    }
+
     pub fn limit(self) -> usize {
         match self {
             Hosts => hosts::MAX_BYTES,
+            Mirrorlist | PacmanOptions => pacman::MAX_BYTES,
             ZramDropin => zram::MAX_DROPIN_BYTES,
             ModulesLoad | Blacklist => kernel_modules::MAX_DROPIN_BYTES,
             VirtualMemory | HugePages => 64 * 1024,
@@ -74,8 +89,18 @@ impl SystemTarget {
         {
             return Err("invalid configuration size or encoding".into());
         }
+        if self.is_package()
+            && [before, after]
+                .into_iter()
+                .flatten()
+                .any(pacman::has_private_fields)
+        {
+            return Err("private package fields".into());
+        }
         match self {
             Hosts => hosts::validate_change(before, after),
+            Mirrorlist => pacman::validate_change(before, after),
+            PacmanOptions => pacman::options::validate_change(before, after),
             ModulesLoad => kernel_modules::validate_load(before, after),
             Blacklist => kernel_modules::validate_blacklist(before, after),
             ZramDropin | VirtualMemory | HugePages => {

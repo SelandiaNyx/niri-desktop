@@ -82,6 +82,9 @@ pub(super) fn populate_kernel_subtab(
     let tune_card = kernel_modules::build_kernel_tunables_card(runtime, coord, hooks, loc);
     attach_card(coord, target, "kernel-tunables", &tune_card);
 
+    let package = kernel_modules::build_pacman_card(runtime, coord, hooks, loc);
+    attach_card(coord, target, "pacman-options", &package);
+
     let kmod_card = kernel_modules::build_kernel_modules_card(runtime, coord, hooks, loc);
     attach_card(coord, target, "kernel-modules", &kmod_card);
 

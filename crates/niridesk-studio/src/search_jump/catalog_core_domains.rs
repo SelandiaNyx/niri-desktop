@@ -34,9 +34,9 @@ pub(super) const CORE_DOMAIN_CARDS: &[StaticCardSpec] = &[
         card_id: "home-autofix",
         zh: "一键修复与整机体检",
         en: "One-Click Fix & Health Check",
-        sub_zh: "自动发现透明大页、防爆音缓冲与防火墙等问题，并在总览页直接修复",
-        sub_en: "Spot THP, audio crackle, and firewall issues and fix them right from the overview",
-        kw: "fix autofix repair one click health check problem thp firewall crackle xrun 一键修复 修复 体检 问题 防火墙 透明大页 爆音",
+        sub_zh: "自动发现音频缓冲与防火墙等问题，并在总览页直接修复",
+        sub_en: "Spot audio crackle and firewall issues and fix them right from the overview",
+        kw: "fix autofix repair one click health check problem firewall crackle xrun 一键修复 修复 体检 问题 防火墙 爆音",
     },
     StaticCardSpec {
         tab: StudioTab::Home,

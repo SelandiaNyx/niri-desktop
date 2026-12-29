@@ -1,18 +1,8 @@
-//! Curated regional Arch Linux HTTPS mirror presets and in-memory mirrorlist merge helpers.
-//!
-//! Never writes `/etc/pacman.d/mirrorlist` silently; only mutates in-memory documents.
-
-use std::collections::HashSet;
-
+//! Known regional HTTPS mirrors. The mirror editor gives these exact URLs
+//! higher priority only where present and already active, with no insertions.
 use serde::{Deserialize, Serialize};
 
-use crate::arch_mirrors_bundle::{ArchMirrorEntry, ArchMirrorlistDocument, MirrorProbeStatus};
-
-// ============================================================================
-// 3. Curated Arch Regional Mirror Presets
-// ============================================================================
-
-/// Universal regional Arch Linux official mirror groups for one-click onboarding.
+/// Regional preference groups matched against active, existing URLs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MirrorRegionPreset {
@@ -193,45 +183,3 @@ const MIRROR_REGION_PRESETS: &[MirrorRegionPresetSpec] = &[
 pub fn curated_mirror_region_presets() -> &'static [MirrorRegionPresetSpec] {
     MIRROR_REGION_PRESETS
 }
-
-/// Prepend enabled mirrors from `preset` into `doc.entries`, deduplicating case-insensitively
-/// by URL while preserving every existing mirror entry cleanly after the preset entries.
-pub fn merge_mirror_preset_into_doc(
-    doc: &ArchMirrorlistDocument,
-    preset: MirrorRegionPreset,
-) -> Vec<ArchMirrorEntry> {
-    let Some(spec) = MIRROR_REGION_PRESETS.iter().find(|s| s.preset == preset) else {
-        return doc.entries.clone();
-    };
-
-    let mut seen_urls = HashSet::with_capacity(spec.mirrors.len() + doc.entries.len());
-    let mut merged = Vec::with_capacity(spec.mirrors.len() + doc.entries.len());
-
-    for item in spec.mirrors {
-        let key = item.url.to_ascii_lowercase();
-        if seen_urls.insert(key) {
-            merged.push(ArchMirrorEntry {
-                id: merged.len(),
-                url: item.url.to_string(),
-                enabled: true,
-                region_header: Some(spec.region_header.to_string()),
-                comment_header: Some(item.label.to_string()),
-                rtt_ms: None,
-                probe_status: MirrorProbeStatus::Untested,
-                probe_detail: None,
-            });
-        }
-    }
-
-    for existing in &doc.entries {
-        let key = existing.url.to_ascii_lowercase();
-        if seen_urls.insert(key) {
-            let mut cloned = existing.clone();
-            cloned.id = merged.len();
-            merged.push(cloned);
-        }
-    }
-
-    merged
-}
-

@@ -16,8 +16,6 @@ use niridesk_sys::{AuditSeverity, HealthAuditItem, PacFileKind, PacScanReport};
 /// One-click remediations the Home health strip can perform directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HomeFix {
-    /// `THP=always` -> `madvise` via Polkit (`/etc/tmpfiles.d/99-niridesk-thp-madvise.conf`).
-    ThpMadvise,
     /// High-rate USB audio sink with too little ALSA headroom -> universal XRUN guard.
     AudioXrunGuard,
     /// No active host firewall -> enable the installed `ufw` / `firewalld` via Polkit.
@@ -27,7 +25,7 @@ pub enum HomeFix {
 /// Classify a 7-layer audit item into a directly fixable remediation.
 ///
 /// Matching relies on the stable machine-formatted English detail tokens emitted by
-/// `run_seven_layer_health_audit` (`THP: always`, `high-rate USB headroom: low`,
+/// `run_seven_layer_health_audit` (`high-rate USB headroom: low`,
 /// `Firewall: disabled`) plus the layer index, NOT on localized prose, so a copy edit in the
 /// Chinese strings can never silently disable a fix button.
 pub fn classify_audit_fix(item: &HealthAuditItem) -> Option<HomeFix> {
@@ -36,7 +34,6 @@ pub fn classify_audit_fix(item: &HealthAuditItem) -> Option<HomeFix> {
     }
     let detail = item.detail_en.as_str();
     match item.layer_index {
-        6 if detail.contains("THP: always") => Some(HomeFix::ThpMadvise),
         3 if detail.contains("high-rate USB headroom: low") => Some(HomeFix::AudioXrunGuard),
         7 if detail.contains("Firewall: disabled") => Some(HomeFix::HostFirewall),
         _ => None,
@@ -210,8 +207,8 @@ pub fn deep_link_destination_label(
         (StudioTab::ConfigsAudit, "configs-editor", UiLocale::EnUs) => "Open Config Editor",
         (StudioTab::ConfigsAudit, "pacnew-resolver", UiLocale::ZhCn) => "前往 Pacnew 治理",
         (StudioTab::ConfigsAudit, "pacnew-resolver", UiLocale::EnUs) => "Open .pacnew Resolver",
-        (StudioTab::ConfigsAudit, "kernel-tunables", UiLocale::ZhCn) => "前往内核调优",
-        (StudioTab::ConfigsAudit, "kernel-tunables", UiLocale::EnUs) => "Open Kernel Tunables",
+        (StudioTab::ConfigsAudit, "kernel-tunables", UiLocale::ZhCn) => "查看内存与透明大页",
+        (StudioTab::ConfigsAudit, "kernel-tunables", UiLocale::EnUs) => "View memory and huge pages",
         (StudioTab::ConfigsAudit, "configs-user-env", UiLocale::ZhCn) => "前往会话环境变量",
         (StudioTab::ConfigsAudit, "configs-user-env", UiLocale::EnUs) => "Open Session Env",
         (StudioTab::ConfigsAudit, "system-audit", UiLocale::ZhCn) => "前往七层健康诊断",
@@ -304,18 +301,6 @@ pub const fn fix_copy(
     loc: UiLocale,
 ) -> (&'static str, &'static str, &'static str, &'static str) {
     match (fix, loc) {
-        (HomeFix::ThpMadvise, UiLocale::ZhCn) => (
-            "将透明大页切换为按需模式",
-            "将通过系统授权写入 /etc/tmpfiles.d/99-niridesk-thp-madvise.conf 并立即生效，原有配置会先自动备份，可在配置管理与体检页随时改回。",
-            "授权并修复",
-            "透明大页已切换为按需模式。",
-        ),
-        (HomeFix::ThpMadvise, UiLocale::EnUs) => (
-            "Switch Transparent Huge Pages to madvise",
-            "Writes /etc/tmpfiles.d/99-niridesk-thp-madvise.conf via Polkit and applies it live. The previous config is backed up first and can be reverted on the Configs & Audit page.",
-            "Authorize & Fix",
-            "Transparent Huge Pages switched to madvise.",
-        ),
         (HomeFix::AudioXrunGuard, UiLocale::ZhCn) => (
             "开启防爆音护盾",
             "将为高采样率 USB 声卡写入缓冲保护配置并重启 PipeWire 音频服务，正在播放的声音会短暂中断约一秒。",

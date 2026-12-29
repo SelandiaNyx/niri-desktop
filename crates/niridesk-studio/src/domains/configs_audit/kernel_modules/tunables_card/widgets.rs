@@ -1,350 +1,236 @@
-//! Widget tree and `WeakTunablesWidgets` handle bundle for `"kernel-tunables"`.
+//! Native memory controls in the existing list and pill styles. Quick
+//! presets only populate a draft. Custom values are opt-in per field and
+//! never inferred from an absent boot rule or an unavailable kernel node.
 
+use super::{Edit, Field, Group, Scope, UiLocale, labels};
+use crate::domains::{build_list, build_list_row, make_pill_button, set_pointer};
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_ipc::UiLocale;
-use niridesk_sys::KernelTunablesSnapshot;
 
-use crate::domains::configs_audit::kernel_modules::helpers::{format_vm_readout, thp_badge_copy};
-use crate::domains::{
-    BadgeKind, build_list, build_list_row, build_section_card, make_pill_button, set_badge_state,
-    set_pill_active, set_pointer,
-};
-use crate::runtime::StudioRuntime;
-
-pub(super) struct TunablesWidgets {
-    pub(super) thp_header_badge: gtk4::Label,
-    pub(super) tunables_status_lbl: gtk4::Label,
-    pub(super) vm_readout_lbl: gtk4::Label,
-    pub(super) btn_thp_madvise: gtk4::Button,
-    pub(super) btn_thp_always: gtk4::Button,
-    pub(super) btn_thp_never: gtk4::Button,
-    pub(super) btn_vm_balanced: gtk4::Button,
-    pub(super) btn_vm_gaming: gtk4::Button,
-    pub(super) btn_pd_5: gtk4::Button,
-    pub(super) btn_pd_8: gtk4::Button,
-    pub(super) btn_pd_10: gtk4::Button,
-    pub(super) pd_spin: gtk4::SpinButton,
-    pub(super) pac_color_switch: gtk4::Switch,
-    pub(super) btn_apply_pac: gtk4::Button,
+pub(super) enum Input {
+    Decimal(gtk4::Entry),
+    Mode(gtk4::DropDown),
 }
 
-#[derive(Clone)]
-pub(super) struct WeakTunablesWidgets {
-    pub(super) thp_header_badge: glib::WeakRef<gtk4::Label>,
-    pub(super) tunables_status_lbl: glib::WeakRef<gtk4::Label>,
-    pub(super) vm_readout_lbl: glib::WeakRef<gtk4::Label>,
-    pub(super) btn_thp_madvise: glib::WeakRef<gtk4::Button>,
-    pub(super) btn_thp_always: glib::WeakRef<gtk4::Button>,
-    pub(super) btn_thp_never: glib::WeakRef<gtk4::Button>,
-    pub(super) btn_vm_balanced: glib::WeakRef<gtk4::Button>,
-    pub(super) btn_vm_gaming: glib::WeakRef<gtk4::Button>,
-    pub(super) btn_pd_5: glib::WeakRef<gtk4::Button>,
-    pub(super) btn_pd_8: glib::WeakRef<gtk4::Button>,
-    pub(super) btn_pd_10: glib::WeakRef<gtk4::Button>,
-    pub(super) pd_spin: glib::WeakRef<gtk4::SpinButton>,
-    pub(super) pac_color_switch: glib::WeakRef<gtk4::Switch>,
-    pub(super) btn_apply_pac: glib::WeakRef<gtk4::Button>,
+pub(super) struct Control {
+    pub field: Field,
+    pub selected: gtk4::CheckButton,
+    pub input: Input,
 }
 
-impl TunablesWidgets {
-    pub(super) fn downgrade(&self) -> WeakTunablesWidgets {
-        WeakTunablesWidgets {
-            thp_header_badge: self.thp_header_badge.downgrade(),
-            tunables_status_lbl: self.tunables_status_lbl.downgrade(),
-            vm_readout_lbl: self.vm_readout_lbl.downgrade(),
-            btn_thp_madvise: self.btn_thp_madvise.downgrade(),
-            btn_thp_always: self.btn_thp_always.downgrade(),
-            btn_thp_never: self.btn_thp_never.downgrade(),
-            btn_vm_balanced: self.btn_vm_balanced.downgrade(),
-            btn_vm_gaming: self.btn_vm_gaming.downgrade(),
-            btn_pd_5: self.btn_pd_5.downgrade(),
-            btn_pd_8: self.btn_pd_8.downgrade(),
-            btn_pd_10: self.btn_pd_10.downgrade(),
-            pd_spin: self.pd_spin.downgrade(),
-            pac_color_switch: self.pac_color_switch.downgrade(),
-            btn_apply_pac: self.btn_apply_pac.downgrade(),
-        }
-    }
+pub(super) struct Widgets {
+    pub badge: gtk4::Label,
+    pub current: gtk4::Label,
+    pub saved: gtk4::Label,
+    pub presets: Vec<(gtk4::Button, Edit)>,
+    pub draft: gtk4::Label,
+    pub details: gtk4::Expander,
+    pub controls: Vec<Control>,
+    pub actions: gtk4::Box,
+    pub apply_now: gtk4::Button,
+    pub save: gtk4::Button,
+    pub discard: gtk4::Button,
+    pub previous: gtk4::Box,
+    pub undo_now: gtk4::Button,
+    pub undo_boot: gtk4::Button,
+    pub review: gtk4::Box,
+    pub planned: gtk4::Label,
+    pub back: gtk4::Button,
+    pub approve: gtk4::Button,
+    pub message: gtk4::Label,
 }
 
-impl WeakTunablesWidgets {
-    pub(super) fn apply_sensitivity(&self, enabled: bool) {
-        for btn_w in [
-            &self.btn_thp_madvise,
-            &self.btn_thp_always,
-            &self.btn_thp_never,
-            &self.btn_vm_balanced,
-            &self.btn_vm_gaming,
-            &self.btn_pd_5,
-            &self.btn_pd_8,
-            &self.btn_pd_10,
-            &self.btn_apply_pac,
-        ] {
-            if let Some(b) = btn_w.upgrade() {
-                b.set_sensitive(enabled);
+pub(super) fn caption(text: &str) -> gtk4::Label {
+    let w = gtk4::Label::new(Some(text));
+    w.add_css_class("nd-caption");
+    w.set_hexpand(true);
+    w.set_wrap(true);
+    w.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    w.set_xalign(0.);
+    w.set_width_chars(1);
+    w
+}
+
+pub(super) fn choices(group: Group, loc: UiLocale) -> Vec<(&'static str, Edit)> {
+    use Field::*;
+    let mut presets = Vec::new();
+    match group {
+        Group::HugePages => {
+            for (label, mode, defrag) in [
+                (tr(loc, "按需", "On request"), "madvise", "defer+madvise"),
+                (tr(loc, "始终", "Always"), "always", "madvise"),
+                (tr(loc, "不自动启用", "Manual only"), "never", "never"),
+            ] {
+                if let Ok(edit) = Edit::new(group, [(Enabled, mode), (Defrag, defrag)]) {
+                    presets.push((label, edit));
+                }
             }
         }
-        if let Some(sp) = self.pd_spin.upgrade() {
-            sp.set_sensitive(enabled);
-        }
-        if let Some(sw) = self.pac_color_switch.upgrade() {
-            sw.set_sensitive(enabled);
-        }
-    }
-
-    pub(super) fn apply_snapshot(&self, snap: &KernelTunablesSnapshot, loc: UiLocale) {
-        if let Some(thp_b) = self.thp_header_badge.upgrade() {
-            let (txt, kind) = thp_badge_copy(&snap.thp_enabled, loc);
-            set_badge_state(&thp_b, kind, txt);
-        }
-        if let Some(b) = self.btn_thp_madvise.upgrade() {
-            set_pill_active(&b, snap.thp_enabled == "madvise");
-        }
-        if let Some(b) = self.btn_thp_always.upgrade() {
-            set_pill_active(&b, snap.thp_enabled == "always");
-        }
-        if let Some(b) = self.btn_thp_never.upgrade() {
-            set_pill_active(&b, snap.thp_enabled == "never");
-        }
-        if let Some(vm_lbl) = self.vm_readout_lbl.upgrade() {
-            vm_lbl.set_text(&format_vm_readout(snap, loc));
-        }
-
-        let is_g = snap.vm_max_map_count.is_some_and(|v| v >= 1_048_576)
-            && snap.vm_swappiness == Some(60)
-            && snap.vm_vfs_cache_pressure.is_some_and(|v| v <= 50);
-        let is_b = snap.vm_swappiness == Some(60) && snap.vm_max_map_count == Some(262_144);
-        if let Some(b) = self.btn_vm_balanced.upgrade() {
-            set_pill_active(&b, is_b);
-        }
-        if let Some(b) = self.btn_vm_gaming.upgrade() {
-            set_pill_active(&b, is_g);
-        }
-
-        let pd = snap.pacman_parallel_downloads.unwrap_or(5).clamp(1, 32);
-        if let Some(sp) = self.pd_spin.upgrade() {
-            sp.set_value(f64::from(pd));
-        }
-        if let Some(b) = self.btn_pd_5.upgrade() {
-            set_pill_active(&b, pd == 5);
-        }
-        if let Some(b) = self.btn_pd_8.upgrade() {
-            set_pill_active(&b, pd == 8);
-        }
-        if let Some(b) = self.btn_pd_10.upgrade() {
-            set_pill_active(&b, pd == 10);
-        }
-        if let Some(sw) = self.pac_color_switch.upgrade() {
-            sw.set_active(snap.pacman_color_enabled);
-        }
-    }
-
-    pub(super) fn set_status(&self, text: &str, is_error: bool) {
-        if let Some(st) = self.tunables_status_lbl.upgrade() {
-            if is_error {
-                st.add_css_class("error");
-            } else {
-                st.remove_css_class("error");
+        Group::VirtualMemory => {
+            for (label, maps, cache) in [
+                (tr(loc, "日常", "Everyday"), "262144", "100"),
+                (tr(loc, "游戏", "Gaming"), "1048576", "50"),
+            ] {
+                if let Ok(edit) = Edit::new(
+                    group,
+                    [(Swappiness, "60"), (MapCount, maps), (CachePressure, cache)],
+                ) {
+                    presets.push((label, edit));
+                }
             }
-            st.set_text(text);
         }
     }
+    presets
+}
 
-    pub(super) fn set_header_badge(&self, kind: BadgeKind, text: &str) {
-        if let Some(hdr) = self.thp_header_badge.upgrade() {
-            set_badge_state(&hdr, kind, text);
-        }
+fn control(field: Field, loc: UiLocale, body: &gtk4::Box) -> Control {
+    let name = labels::field(field, loc);
+    let line = build_list_row(None, name, Some(labels::hint(field, loc)), false);
+    let selected = gtk4::CheckButton::new();
+    let include = format!("{} · {name}", tr(loc, "包含此项", "Include setting"));
+    selected.update_property(&[gtk4::accessible::Property::Label(&include)]);
+    selected.set_tooltip_text(Some(&include));
+    set_pointer(&selected);
+    let input = if let Some((min, max)) = field.bounds() {
+        // Don't let a spin button silently clamp or revert invalid text
+        // between editing and pressing Review. Validate the complete entry.
+        let entry = gtk4::Entry::new();
+        entry.add_css_class("nd-tabular");
+        entry.set_width_chars(11);
+        entry.set_max_width_chars(14);
+        entry.set_input_purpose(gtk4::InputPurpose::Digits);
+        entry.set_tooltip_text(Some(&format!("{min} – {max}")));
+        entry.update_property(&[gtk4::accessible::Property::Label(name)]);
+        line.trailing.append(&entry);
+        Input::Decimal(entry)
+    } else {
+        let menu = gtk4::DropDown::from_strings(&[]);
+        menu.update_property(&[gtk4::accessible::Property::Label(name)]);
+        line.trailing.append(&menu);
+        Input::Mode(menu)
+    };
+    line.trailing.append(&selected);
+    body.append(&line.root);
+    Control {
+        field,
+        selected,
+        input,
     }
 }
 
-pub(super) fn build_tunables_widgets(
-    runtime: &StudioRuntime,
-    loc: UiLocale,
-) -> (gtk4::Box, TunablesWidgets) {
-    let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
-
-    let (tune_card, tune_hdr, tune_body) = build_section_card(
-        tr(loc, "内核与系统核心调优", "Kernel & System Tunables"),
-        Some(tr(
-            loc,
-            "一键调控透明大页、虚拟内存映射上限与 Pacman 并行下载，所有底层写入自动备份并经过管理员鉴权。",
-            "One-click controls for Transparent Huge Pages, VM mapping limits, and Pacman downloads with local backups and Polkit elevation.",
-        )),
-    );
-
-    let thp_header_badge = gtk4::Label::new(Some(tr(loc, "扫描中…", "Scanning...")));
-    thp_header_badge.add_css_class("nd-badge");
-    tune_hdr.append(&thp_header_badge);
-
-    let tunables_status_lbl = gtk4::Label::new(Some(tr(
-        loc,
-        "正在后台读取当前内核参数与 Pacman 配置…",
-        "Reading live kernel parameters and /etc/pacman.conf in the background...",
-    )));
-    tunables_status_lbl.add_css_class("nd-caption");
-    tunables_status_lbl.set_halign(gtk4::Align::Start);
-    tunables_status_lbl.set_wrap(true);
-    tunables_status_lbl.set_xalign(0.0);
-
-    // Unified 3-row borderless hairline list (eliminates 3 nested `.nd-stream-row` boxes
-    // and oversized full-width stretched buttons).
-    let tunables_list = build_list();
-
-    // Row 1: Transparent Huge Pages (THP)
-    let thp_row = build_list_row(
-        None,
-        tr(loc, "透明大页模式", "Transparent Huge Pages"),
-        Some(tr(
-            loc,
-            "适合游戏与日常兼顾，避免跨核页表抖动。",
-            "Recommended madvise mode balances gaming frame pacing and memory throughput.",
-        )),
-        false,
-    );
-    let thp_seg = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
-    thp_seg.add_css_class("nd-segmented");
-    thp_seg.add_css_class("linked");
-    let btn_thp_madvise = make_pill_button(tr(loc, "按需推荐", "madvise"), false);
-    let btn_thp_always = make_pill_button(tr(loc, "全局常开", "Always"), false);
-    let btn_thp_never = make_pill_button(tr(loc, "已关闭", "Disabled"), false);
-    for b in [&btn_thp_madvise, &btn_thp_always, &btn_thp_never] {
-        b.set_sensitive(false);
-        if runtime.read_only_mode {
-            b.set_tooltip_text(Some(ro_tip));
-        }
-        thp_seg.append(b);
-    }
-    thp_row.trailing.append(&thp_seg);
-    tunables_list.append(&thp_row.root);
-
-    // Row 2: Memory & Game Mapping Presets (`vm.swappiness` & `vm.max_map_count`)
-    let vm_row = build_list_row(
-        None,
-        tr(loc, "内存与游戏映射预设", "Memory & Game Mapping Presets"),
-        Some(tr(
-            loc,
-            "正在读取当前内存映射参数…",
-            "Reading active VM mapping parameters...",
-        )),
-        false,
-    );
-    let vm_readout_lbl = vm_row.subtitle.unwrap_or_else(|| gtk4::Label::new(None));
-    vm_readout_lbl.add_css_class("nd-tabular");
-
-    let vm_seg = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
-    vm_seg.add_css_class("nd-segmented");
-    vm_seg.add_css_class("linked");
-    let btn_vm_balanced = make_pill_button(tr(loc, "均衡默认", "Balanced"), false);
-    let btn_vm_gaming = make_pill_button(tr(loc, "游戏高映射", "Gaming"), false);
-    btn_vm_balanced.set_tooltip_text(Some(tr(
-        loc,
-        "vm.swappiness=60，vm.max_map_count=262144，vm.vfs_cache_pressure=100",
-        "vm.swappiness=60, vm.max_map_count=262144, vm.vfs_cache_pressure=100",
-    )));
-    btn_vm_gaming.set_tooltip_text(Some(tr(
-        loc,
-        "vm.swappiness=60，vm.max_map_count=1048576，vm.vfs_cache_pressure=50",
-        "vm.swappiness=60, vm.max_map_count=1048576, vm.vfs_cache_pressure=50",
-    )));
-    for b in [&btn_vm_balanced, &btn_vm_gaming] {
-        b.set_sensitive(false);
-        if runtime.read_only_mode {
-            b.set_tooltip_text(Some(ro_tip));
-        }
-        vm_seg.append(b);
-    }
-    vm_row.trailing.append(&vm_seg);
-    tunables_list.append(&vm_row.root);
-
-    // Row 3: Pacman ParallelDownloads & Color
-    let pac_row = build_list_row(
-        None,
-        tr(
-            loc,
-            "Pacman 并行下载与彩色输出",
-            "Pacman Parallel Downloads & Color",
-        ),
-        Some(tr(
-            loc,
-            "完整保留全部软件源、仓库签名与注释，仅调整并行连接数与彩色输出。",
-            "Preserves all repositories and comments; updates ParallelDownloads and Color.",
-        )),
-        false,
-    );
-    let pac_seg = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
-    pac_seg.add_css_class("nd-segmented");
-    pac_seg.add_css_class("linked");
-    let btn_pd_5 = make_pill_button("5", false);
-    let btn_pd_8 = make_pill_button("8", false);
-    let btn_pd_10 = make_pill_button("10", false);
-    let pd_spin = gtk4::SpinButton::with_range(1.0, 32.0, 1.0);
-    pd_spin.set_value(5.0);
-    pd_spin.set_digits(0);
-    pd_spin.add_css_class("nd-tabular");
-    pd_spin.set_width_chars(3);
-    pd_spin.update_property(&[gtk4::accessible::Property::Label(tr(
-        loc,
-        "Pacman 并行下载线程数",
-        "Pacman parallel downloads",
+pub(super) fn build(group: Group, loc: UiLocale) -> (gtk4::Box, gtk4::Button, Widgets) {
+    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
+    let name = labels::name(group, loc);
+    let head = build_list_row(None, name, None, false);
+    let badge = gtk4::Label::new(None);
+    let reload = make_pill_button(tr(loc, "重新读取", "Reload"), false);
+    reload.update_property(&[gtk4::accessible::Property::Label(&format!(
+        "{} · {name}",
+        tr(loc, "重新读取", "Reload")
     ))]);
+    head.trailing.append(&badge);
+    head.trailing.append(&reload);
+    body.append(&head.root);
 
-    let color_wrap = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    color_wrap.set_valign(gtk4::Align::Center);
-    let pac_color_lbl = gtk4::Label::new(Some(tr(loc, "彩色", "Color")));
-    pac_color_lbl.add_css_class("nd-caption");
-    let pac_color_switch = gtk4::Switch::new();
-    pac_color_switch.set_valign(gtk4::Align::Center);
-    pac_color_switch.update_property(&[gtk4::accessible::Property::Label(tr(
+    let current = caption("");
+    let saved = caption("");
+    body.append(&current);
+    body.append(&saved);
+    let row = build_list_row(None, tr(loc, "预设", "Presets"), None, false);
+    let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+    buttons.add_css_class("nd-segmented");
+    buttons.add_css_class("linked");
+    let presets = choices(group, loc)
+        .into_iter()
+        .map(|(name, edit)| {
+            let pill = make_pill_button(name, false);
+            buttons.append(&pill);
+            (pill, edit)
+        })
+        .collect();
+    row.trailing.append(&buttons);
+    body.append(&row.root);
+
+    let details = gtk4::Expander::new(Some(tr(loc, "逐项调整", "Adjust individual values")));
+    let fields = build_list();
+    fields.append(&caption(tr(
         loc,
-        "开启 Pacman 彩色输出",
-        "Enable Pacman color output",
-    ))]);
-    set_pointer(&pac_color_switch);
-    color_wrap.append(&pac_color_lbl);
-    color_wrap.append(&pac_color_switch);
+        "勾选要调整的项目。编辑数值会自动勾选。",
+        "Check the settings to change. Editing a value checks it automatically.",
+    )));
+    let controls = group
+        .fields()
+        .iter()
+        .map(|&field| control(field, loc, &fields))
+        .collect();
+    details.set_child(Some(&fields));
+    body.append(&details);
+    let draft = caption("");
+    body.append(&draft);
 
-    let btn_apply_pac = gtk4::Button::with_label(tr(loc, "应用", "Apply"));
-    btn_apply_pac.add_css_class("nd-action-primary");
-    set_pointer(&btn_apply_pac);
-    for b in [&btn_pd_5, &btn_pd_8, &btn_pd_10, &btn_apply_pac] {
-        b.set_sensitive(false);
-        if runtime.read_only_mode {
-            b.set_tooltip_text(Some(ro_tip));
-        }
-    }
-    pd_spin.set_sensitive(false);
-    pac_color_switch.set_sensitive(false);
+    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let apply_now = make_pill_button(tr(loc, "预览即时调整", "Review live change"), true);
+    let save = make_pill_button(tr(loc, "预览开机设置", "Review startup"), false);
+    let discard = make_pill_button(tr(loc, "放弃草稿", "Discard"), false);
+    actions.append(&apply_now);
+    actions.append(&save);
+    actions.append(&discard);
+    body.append(&actions);
 
-    pac_seg.append(&btn_pd_5);
-    pac_seg.append(&btn_pd_8);
-    pac_seg.append(&btn_pd_10);
-    pac_row.trailing.append(&pac_seg);
-    pac_row.trailing.append(&pd_spin);
-    pac_row.trailing.append(&color_wrap);
-    pac_row.trailing.append(&btn_apply_pac);
-    tunables_list.append(&pac_row.root);
+    let previous = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let undo_now = make_pill_button(tr(loc, "撤销即时调整", "Undo live change"), false);
+    let undo_boot = make_pill_button(tr(loc, "撤销开机设置", "Undo startup change"), false);
+    previous.append(&undo_now);
+    previous.append(&undo_boot);
+    body.append(&previous);
 
-    tune_body.append(&tunables_list);
-    tune_body.append(&tunables_status_lbl);
-
+    let review = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let planned = caption("");
+    planned.set_selectable(true);
+    review.append(&planned);
+    let consent = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let back = make_pill_button(tr(loc, "返回", "Back"), false);
+    let approve = make_pill_button(tr(loc, "授权", "Authorize"), true);
+    consent.append(&back);
+    consent.append(&approve);
+    review.append(&consent);
+    body.append(&review);
+    let message = caption("");
+    body.append(&message);
     (
-        tune_card,
-        TunablesWidgets {
-            thp_header_badge,
-            tunables_status_lbl,
-            vm_readout_lbl,
-            btn_thp_madvise,
-            btn_thp_always,
-            btn_thp_never,
-            btn_vm_balanced,
-            btn_vm_gaming,
-            btn_pd_5,
-            btn_pd_8,
-            btn_pd_10,
-            pd_spin,
-            pac_color_switch,
-            btn_apply_pac,
+        body,
+        reload,
+        Widgets {
+            badge,
+            current,
+            saved,
+            presets,
+            draft,
+            details,
+            controls,
+            actions,
+            apply_now,
+            save,
+            discard,
+            previous,
+            undo_now,
+            undo_boot,
+            review,
+            planned,
+            back,
+            approve,
+            message,
         },
     )
+}
+
+impl Widgets {
+    pub fn targets(&self) -> [(&gtk4::Button, Scope, bool); 4] {
+        [
+            (&self.apply_now, Scope::Live, false),
+            (&self.save, Scope::Startup, false),
+            (&self.undo_now, Scope::Live, true),
+            (&self.undo_boot, Scope::Startup, true),
+        ]
+    }
 }

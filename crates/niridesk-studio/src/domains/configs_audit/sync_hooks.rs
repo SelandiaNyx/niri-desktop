@@ -1,12 +1,10 @@
-//! Cross-card synchronization hooks, Polkit error classification, and shared UI/badge helpers
+//! Cross-card synchronization hooks and shared UI/badge helpers
 //! for Studio Domain 10 (`StudioTab::ConfigsAudit`).
 //!
 //! - **What this file owns**:
 //!   - Hook slot aliases ([`TunablesSyncHook`], [`VoidSyncHook`], [`BoolTriggerSlot`]) and
 //!     [`ConfigsAuditHooks`] for weakly coupled cross-sub-tab refreshes with deterministic
 //!     [`ConfigsAuditHooks::clear_hooks`] teardown.
-//!   - [`PolkitOpError`] and [`classify_polkit_error`] so permission cancellations remain distinct
-//!     from command/I/O failures.
 //!   - Shared helpers [`set_flow_children_unfocusable`] and [`format_hero_audit_badge`].
 //! - **Does NOT own**: Sub-tab metadata or card assembly (`subtabs.rs`), individual card widgets
 //!   (`kernel_modules/`, `config_editor/`, `pacnew_audit/`, `backup_reset/`), or `niridesk-sys`.
@@ -14,34 +12,17 @@
 //!   - Hook triggers clone the callback out of `try_borrow()` before invoking it so callbacks can
 //!     safely trigger sibling hooks or clear slots without re-entrant `RefCell` panics.
 //!   - `hero_badge` remains `gtk4::Label` to match `pacnew_audit/health_card.rs` verbatim;
-//!     [`ConfigsAuditHooks::clear_hooks`] releases all 4 closure slots on `connect_destroy`.
+//!     [`ConfigsAuditHooks::clear_hooks`] releases all callback slots on `connect_destroy`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{KernelTunablesSnapshot, SystemOpsError};
 
-pub(in crate::domains) type TunablesSyncHook =
-    Rc<RefCell<Option<Rc<dyn Fn(&KernelTunablesSnapshot)>>>>;
+pub(in crate::domains) type TunablesSyncHook = Rc<RefCell<Option<Rc<dyn Fn(&str)>>>>;
 pub(in crate::domains) type VoidSyncHook = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 pub(in crate::domains) type BoolTriggerSlot = Rc<RefCell<Option<Rc<dyn Fn(bool)>>>>;
-
-/// Preserves error diagnostics for Polkit-elevated operations instead of collapsing non-permission
-/// failures into a bare boolean.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::domains) enum PolkitOpError {
-    CancelledOrDenied(String),
-    Failed(String),
-}
-
-pub(in crate::domains) fn classify_polkit_error(err: SystemOpsError) -> PolkitOpError {
-    match err {
-        SystemOpsError::PermissionDenied(msg) => PolkitOpError::CancelledOrDenied(msg),
-        other => PolkitOpError::Failed(other.to_string()),
-    }
-}
 
 /// Prevent double Tab stops on `gtk4::FlowBox` wrappers containing interactive child widgets.
 pub(in crate::domains) fn set_flow_children_unfocusable(flow: &gtk4::FlowBox) {
@@ -80,6 +61,7 @@ fn clear_hook<T>(slot: &Rc<RefCell<Option<T>>>) {
 pub(in crate::domains) struct ConfigsAuditHooks {
     pub hero_badge: gtk4::Label,
     pub sync_tunables: TunablesSyncHook,
+    pub sync_packages: VoidSyncHook,
     pub reload_active_editor: VoidSyncHook,
     pub refresh_editor_catalog: VoidSyncHook,
     pub refresh_backup_archive: VoidSyncHook,
@@ -91,6 +73,7 @@ impl ConfigsAuditHooks {
         Self {
             hero_badge,
             sync_tunables: Rc::new(RefCell::new(None)),
+            sync_packages: Rc::new(RefCell::new(None)),
             reload_active_editor: Rc::new(RefCell::new(None)),
             refresh_editor_catalog: Rc::new(RefCell::new(None)),
             refresh_backup_archive: Rc::new(RefCell::new(None)),
@@ -100,14 +83,21 @@ impl ConfigsAuditHooks {
     /// Release all cross-card hook closures cleanly when the domain viewport is destroyed.
     pub(super) fn clear_hooks(&self) {
         clear_hook(&self.sync_tunables);
+        clear_hook(&self.sync_packages);
         clear_hook(&self.reload_active_editor);
         clear_hook(&self.refresh_editor_catalog);
         clear_hook(&self.refresh_backup_archive);
     }
 
-    pub fn trigger_sync_tunables(&self, snap: &KernelTunablesSnapshot) {
-        if let Some(f) = clone_hook(&self.sync_tunables) {
-            f(snap);
+    /// Only refresh the edited policy. Loading a configuration document
+    /// must never trigger an unrelated package or kernel probe.
+    pub fn trigger_sync_tunables(&self, id: &str) {
+        if id == "etc.pacman" {
+            if let Some(f) = clone_hook(&self.sync_packages) {
+                f();
+            }
+        } else if let Some(f) = clone_hook(&self.sync_tunables) {
+            f(id);
         }
     }
 

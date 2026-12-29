@@ -52,8 +52,10 @@ stage_payload() {
                     -- "${src}/${file}" > "${output}"
                 continue ;;
             systemd/niridesk-niri.target) rel=lib/systemd/user/niridesk-niri.target ;;
-            systemd/udev/*) rel="lib/udev/rules.d/${file##*/}" ;;
-            systemd/tmpfiles/*) rel="lib/tmpfiles.d/${file##*/}" ;;
+            # Installing to /usr/lib would apply device ACLs at the next
+            # hotplug or memory policy at boot. Ship only inactive examples.
+            systemd/udev/65-niridesk-rgb.rules|systemd/tmpfiles/99-niridesk-thp-madvise.conf)
+                rel="share/niridesk/${file#systemd/}" ;;
             # The old PAM service is a migration fixture only. A broad
             # wildcard here could turn it back into a deployable template.
             systemd/greetd/config.toml|systemd/greetd/niri-greeter.kdl|systemd/system/*) rel="share/niridesk/${file#systemd/}" ;;

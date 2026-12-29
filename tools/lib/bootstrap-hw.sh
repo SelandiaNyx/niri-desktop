@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Hardware, distro, multilib, USB audio, firewall, and Snapper discovery helpers for `bootstrap.sh`.
+# Hardware, distro, optional repository and USB audio discovery helpers for `bootstrap.sh`.
 #
 # Responsibility:
 #   - Read-only probing of distro metadata, CPU topology & microcode vendor, `[multilib]` status,
 #     PCI GPU vendors/drivers (Intel/AMD/NVIDIA/VM), laptop battery/backlight/Bluetooth,
-#     high-sample-rate (>= 96 kHz) USB audio DACs, firewall backend, and Snapper availability.
+#     and high-sample-rate (>= 96 kHz) USB audio DACs. No service or firewall queries.
 # Boundaries:
 #   - Sourced library only; read-only probes never call `sudo` or modify system files.
 # shellcheck disable=SC2034,SC2154
@@ -17,6 +17,8 @@ HAS_PACMAN=false
 command -v pacman >/dev/null 2>&1 && HAS_PACMAN=true
 
 detect_distro_info() {
+    # --no-packages also skips package probes during driver discovery.
+    if "${skip_packages}"; then HAS_PACMAN=false; fi
     if [[ -r /etc/os-release ]]; then
         local pretty="" os_id=""
         pretty="$(LC_ALL=C awk -F= '/^PRETTY_NAME=/{v=$2; gsub(/^"|"$/,"",v); print v; exit}' /etc/os-release)"
@@ -60,43 +62,73 @@ detect_cpu_info() {
     esac
 }
 
-MULTILIB_CURRENTLY_ENABLED=false
+# This is eligibility for optional 32-bit targets, not a request to add
+# repositories. Ask Pacman's parser so Includes, sections and Usage are
+# resolved by the same implementation as the actual package transaction.
+# No server or parser output reaches the terminal, logs or shell variables.
+MULTILIB_STATE=unknown
 EFFECTIVE_MULTILIB=false
 
-is_multilib_enabled_in_conf() {
-    local conf_path="$1"
-    [[ -r "${conf_path}" ]] || return 1
-    LC_ALL=C awk '
-        BEGIN { in_multilib = 0; active = 0 }
-        {
-            line = $0
-            sub(/#.*/, "", line)
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
-            if (line == "") next
-            if (line ~ /^\[.*\]$/) {
-                in_multilib = (tolower(line) == "[multilib]")
+bootstrap_repo_field() {
+    local field="$1"
+    local -a query
+    case "${field}" in
+        names) query=(--repo-list) ;;
+        usage) query=(--repo multilib Usage) ;;
+        servers) query=(--repo multilib Server) ;;
+        *) return 1 ;;
+    esac
+    # The caller uses pipefail. Partial data followed by a timeout or error
+    # must not become a positive match. Refuse truncation, even on byte 262144.
+    LC_ALL=C run_with_timeout 3 pacman-conf "${query[@]}" 2>/dev/null |
+        head -c 262144 |
+        LC_ALL=C awk -v field="${field}" '
+            { bytes += length($0) + 1 }
+            field == "names" {
+                if ($0 !~ /^[[:alnum:]][[:alnum:]_.+-]*$/) bad = 1
+                if ($0 == "multilib") found++
                 next
             }
-            if (in_multilib && (line ~ /^Include[[:space:]]*=/ || line ~ /^Server[[:space:]]*=/)) {
-                active = 1
+            field == "usage" {
+                for (i = 1; i <= NF; i++) {
+                    if ($i !~ /^(All|Sync|Search|Install|Upgrade)$/ || used[$i]++) bad = 1
+                    flags++
+                }
+                next
             }
-        }
-        END { exit(active ? 0 : 1) }
-    ' "${conf_path}"
+            field == "servers" {
+                if ($0 !~ /^(https?|file):\/\/[^[:space:][:cntrl:]]+$/) bad = 1
+            }
+            END {
+                if (!NR || bad || bytes >= 262144 || found > 1) exit 1
+                if (field == "names" && !found) { print "disabled"; exit }
+                if (field == "usage" && used["All"] && flags != 1) exit 1
+                if (field == "usage" && !used["All"] && !(used["Sync"] && used["Install"] && used["Upgrade"])) exit 1
+                print "available"
+            }
+        '
 }
 
 detect_multilib_state() {
-    if is_multilib_enabled_in_conf /etc/pacman.conf; then
-        MULTILIB_CURRENTLY_ENABLED=true
-    else
-        MULTILIB_CURRENTLY_ENABLED=false
+    EFFECTIVE_MULTILIB=false
+    MULTILIB_STATE=unknown
+    if "${skip_packages}"; then
+        MULTILIB_STATE=skipped
+        return 0
     fi
-
-    if "${MULTILIB_CURRENTLY_ENABLED}" || [[ "${profile}" == "full" ]]; then
-        EFFECTIVE_MULTILIB=true
-    else
-        EFFECTIVE_MULTILIB=false
+    "${HAS_PACMAN}" && command -v pacman-conf >/dev/null 2>&1 || return 0
+    local listed usage servers
+    listed="$(bootstrap_repo_field names)" || return 0
+    if [[ "${listed}" == disabled ]]; then
+        MULTILIB_STATE=disabled
+        return 0
     fi
+    [[ "${listed}" == available ]] || return 0
+    usage="$(bootstrap_repo_field usage)" || return 0
+    servers="$(bootstrap_repo_field servers)" || return 0
+    [[ "${usage}" == available && "${servers}" == available ]] || return 0
+    MULTILIB_STATE=available
+    EFFECTIVE_MULTILIB=true
 }
 
 GPU_DISCOVERED_SUMMARY=()
@@ -279,7 +311,7 @@ detect_peripherals_and_audio() {
     fi
 
     # Detect Bluetooth radios without requiring usbutils to be preinstalled:
-    # 1) Active HCI interface in sysfs, 2) USB Wireless/RF/Bluetooth class (e0/01/01), 3) lsusb fallback.
+    # Visible HCI or USB class metadata only. Listing USB devices can wake them.
     for entry in /sys/class/bluetooth/*; do
         if [[ -e "${entry}" ]]; then
             HAS_BLUETOOTH=true
@@ -299,14 +331,6 @@ detect_peripherals_and_audio() {
             fi
         done
     fi
-    if ! "${HAS_BLUETOOTH}" && command -v lsusb >/dev/null 2>&1; then
-        local lsusb_out
-        lsusb_out="$(lsusb 2>/dev/null || true)"
-        if grep -qiE 'bluetooth' <<< "${lsusb_out}"; then
-            HAS_BLUETOOTH=true
-        fi
-    fi
-
     # Probe ALSA USB audio playback rate bounds from /proc/asound/card*/stream0.
     local stream_file parsed longname min_rate max_rate guard_pair headroom period
     for stream_file in /proc/asound/card*/stream0; do
@@ -354,43 +378,3 @@ detect_peripherals_and_audio() {
         fi
     done
 }
-
-# ------------------------------------------------------------------------------
-# Section 2 · Firewall & Snapper State Probing
-# ------------------------------------------------------------------------------
-
-FIREWALL_STATUS="none"
-
-detect_firewall_state() {
-    FIREWALL_STATUS="none"
-    local fw_active=false ufw_active=false ufw_conf_enabled=false
-    if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
-        if run_with_timeout 3 systemctl is-active --quiet firewalld.service 2>/dev/null \
-            || run_with_timeout 3 systemctl is-enabled --quiet firewalld.service 2>/dev/null; then
-            fw_active=true
-        fi
-        if run_with_timeout 3 systemctl is-active --quiet ufw.service 2>/dev/null; then
-            ufw_active=true
-        fi
-    fi
-    if [[ -r /etc/ufw/ufw.conf ]] && grep -qE '^[[:space:]]*ENABLED=yes([[:space:]]|$)' /etc/ufw/ufw.conf 2>/dev/null; then
-        ufw_conf_enabled=true
-    fi
-
-    if "${fw_active}"; then
-        FIREWALL_STATUS="firewalld"
-    elif "${ufw_active}" && "${ufw_conf_enabled}"; then
-        FIREWALL_STATUS="ufw"
-    else
-        FIREWALL_STATUS="inactive"
-    fi
-}
-
-SNAPPER_PRESENT=false
-detect_snapper_state() {
-    SNAPPER_PRESENT=false
-    if command -v snapper >/dev/null 2>&1 || { "${HAS_PACMAN}" && pacman -Q -- snapper >/dev/null 2>&1; }; then
-        SNAPPER_PRESENT=true
-    fi
-}
-

@@ -51,7 +51,8 @@ fn classifies_known_fixable_audit_warnings_only() {
         AuditSeverity::Warn,
         "ZRAM: active, vm.swappiness=60, Btrfs async discard: enabled, THP: always",
     );
-    assert_eq!(classify_audit_fix(&thp), Some(HomeFix::ThpMadvise));
+    // Existing memory preferences are never a one-click fault.
+    assert_eq!(classify_audit_fix(&thp), None);
     let audio = audit_item(
         3,
         AuditSeverity::Warn,
@@ -122,7 +123,6 @@ fn autofix_and_pacnew_copy_is_strict_single_language() {
     for loc in UiLocale::ALL {
         let mut samples: Vec<String> = Vec::new();
         for fix in [
-            HomeFix::ThpMadvise,
             HomeFix::AudioXrunGuard,
             HomeFix::HostFirewall,
         ] {
@@ -398,7 +398,6 @@ fn health_jump_targets_route_single_issue_directly_and_multi_to_audit() {
 #[test]
 fn classify_audit_fix_covers_error_severity_and_wrong_layer_guards() {
     let cases = [
-        (6, "THP: always", HomeFix::ThpMadvise),
         (3, "high-rate USB headroom: low", HomeFix::AudioXrunGuard),
         (7, "Firewall: disabled", HomeFix::HostFirewall),
     ];

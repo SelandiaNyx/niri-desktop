@@ -1,7 +1,7 @@
 //! Domain 8 (Packages & Security), Domain 9 (Notifications & Keybinds), and Domain 10 (Configs & Audit) entries.
 //!
 //! # Responsibilities
-//! - Declares the 13 `PackagesSecurity`, 5 `NotificationsKeybinds`, and 9 `ConfigsAudit`
+//! - Declares the 13 `PackagesSecurity`, 5 `NotificationsKeybinds`, and 10 `ConfigsAudit`
 //!   deep-jump descriptors concatenated into `STUDIO_SETTINGS_SYSTEM` by `super::mod`.
 //!
 //! # Boundaries
@@ -12,7 +12,7 @@ use niridesk_ipc::StudioTab;
 
 use super::super::studio_core::StudioSettingEntry;
 
-/// Domain 8 (13 cards) + Domain 9 (5 cards) + Domain 10 (9 cards) Studio setting entries.
+/// Domain 8 (13 cards) + Domain 9 (5 cards) + Domain 10 (10 cards) Studio setting entries.
 pub(super) const ENTRIES_PACKAGES_NOTIF_CONFIGS: &[StudioSettingEntry] = &[
     // Domain 8: Packages & Security (13 cards)
     StudioSettingEntry {
@@ -59,11 +59,11 @@ pub(super) const ENTRIES_PACKAGES_NOTIF_CONFIGS: &[StudioSettingEntry] = &[
         tab: StudioTab::PackagesSecurity,
         card_id: "pkg-mirrorlist",
         icon_name: "emblem-synchronizing-symbolic",
-        title_zh: "Arch 地区镜像预设与 Mirrorlist 测速",
-        title_en: "Arch Regional Mirror Presets & Speed Benchmarker",
-        subtitle_zh: "一键加载地区 HTTPS 镜像预设，异步检测 RTT 延迟并按最快优先保存",
-        subtitle_en: "Load regional HTTPS mirror presets, benchmark live RTT latency, and save fastest-first",
-        keywords: "pkg-mirrorlist arch mirrorlist pacman region preset china speed latency rtt benchmark sort server 镜像源 镜像预设 镜像测速 测速 排序 延迟",
+        title_zh: "软件源镜像与响应时间",
+        title_en: "Repository mirrors and response time",
+        subtitle_zh: "按需检查镜像，调整已有加密镜像的顺序，审阅、保存或撤销更改",
+        subtitle_en: "Check mirrors on request, reorder existing HTTPS entries, review, save or undo changes",
+        keywords: "pkg-mirrorlist arch mirrorlist pacman region preset china speed latency rtt benchmark sort server 镜像源 镜像预设 镜像测速 测速 排序 延迟 undo 撤销",
     },
     StudioSettingEntry {
         tab: StudioTab::PackagesSecurity,
@@ -196,16 +196,26 @@ pub(super) const ENTRIES_PACKAGES_NOTIF_CONFIGS: &[StudioSettingEntry] = &[
         subtitle_en: "Pick any open window to populate its app identifier into the rule editor",
         keywords: "niri-live-windows live windows picker rule app_id 运行中窗口 窗口拾取",
     },
-    // Domain 10: Configs & Audit (9 cards)
+    // Domain 10: Configs & Audit (10 cards)
     StudioSettingEntry {
         tab: StudioTab::ConfigsAudit,
         card_id: "kernel-tunables",
         icon_name: "preferences-other-symbolic",
-        title_zh: "内核参数、透明大页与 pacman 调优",
-        title_en: "Kernel Tunables, THP & Pacman Controls",
-        subtitle_zh: "切换透明大页按需模式、游戏内存映射预设与 pacman 并行下载",
-        subtitle_en: "Configure THP madvise, VM game presets, and pacman parallel downloads",
-        keywords: "sysctl thp hugepage max_map_count pacman parallel 透明大页 内核调优 并行下载",
+        title_zh: "内存与透明大页",
+        title_en: "Memory and transparent huge pages",
+        subtitle_zh: "比较当前和开机设置，按项预览、应用或撤销",
+        subtitle_en: "Review and undo live or startup changes to memory settings",
+        keywords: "thp transparent hugepage hugepages defrag madvise sysctl swappiness max_map_count vfs_cache_pressure kernel tunables kernel-tunables tuning memory 透明大页 内核调优 内核参数 虚拟内存 交换倾向 映射数 缓存回收",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::ConfigsAudit,
+        card_id: "pacman-options",
+        icon_name: "package-x-generic-symbolic",
+        title_zh: "软件包下载与输出",
+        title_en: "Package downloads and output",
+        subtitle_zh: "调整并行下载数量与终端彩色输出，审阅或撤销已保存的更改",
+        subtitle_en: "Adjust parallel downloads and terminal colors. Review and undo saved changes.",
+        keywords: "pacman-options pacman pacman.conf parallel downloads ParallelDownloads color terminal package settings 并行下载 软件包 下载数量 终端颜色 彩色输出",
     },
     StudioSettingEntry {
         tab: StudioTab::ConfigsAudit,

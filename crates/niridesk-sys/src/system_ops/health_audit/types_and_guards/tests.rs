@@ -14,8 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::MAX_AUDIT_CONFIG_BYTES;
 use super::env_and_kernel::{
-    MAX_THP_READ_BYTES, inspect_session_env_dropins, parse_transparent_hugepage_mode,
-    read_transparent_hugepage_mode_from,
+    inspect_session_env_dropins, parse_transparent_hugepage_mode,
 };
 use super::kdl_syntax::{validate_custom_window_rules_kdl_text, validate_kdl_structural_syntax};
 use super::models::{AuditSeverity, HealthAuditItem, SystemHealthAuditReport};
@@ -41,7 +40,7 @@ const UNICODE_WS_18: [char; 18] = [
 
 const _: () = {
     assert!(MAX_AUDIT_CONFIG_BYTES == 512 * 1024);
-    assert!(MAX_THP_READ_BYTES == 4 * 1024);
+    assert!(niridesk_config::memory::live::LIMIT == 4 * 1024);
     assert!(ALL_17_BIDI.len() == 17);
     assert!(UNICODE_WS_18.len() == 18);
 };
@@ -90,93 +89,20 @@ fn c0_del_c1_chars() -> Vec<char> {
 }
 
 #[test]
-fn read_transparent_hugepage_mode_bounds_symlinks_and_errors() {
-    let dir = TempDir::new("thp-guard");
-
-    let real = dir.path().join("enabled");
-    fs::write(&real, "always [madvise] never\n").expect("write enabled");
-    assert_eq!(read_transparent_hugepage_mode_from(&real), "madvise");
-
-    // Sysfs paths may traverse symlinks; `O_NOFOLLOW` must NOT be used here.
-    let link = dir.path().join("enabled-link");
-    symlink(&real, &link).expect("create symlink");
-    assert_eq!(read_transparent_hugepage_mode_from(&link), "madvise");
-
-    // Dangling symlink degrades cleanly to unavailable.
-    let dangling = dir.path().join("dangling");
-    symlink(dir.path().join("nonexistent-target"), &dangling).expect("create dangling symlink");
-    assert_eq!(read_transparent_hugepage_mode_from(&dangling), "unavailable");
-
-    // Exact boundary (MAX_THP_READ_BYTES) succeeds; MAX_THP_READ_BYTES + 1 is rejected.
-    let exact = dir.path().join("exact");
-    let prefix = "always [never] madvise ";
-    let mut exact_payload = String::from(prefix);
-    exact_payload.push_str(&"x".repeat(MAX_THP_READ_BYTES - prefix.len()));
-    assert_eq!(exact_payload.len(), MAX_THP_READ_BYTES);
-    fs::write(&exact, exact_payload).expect("write exact");
-    assert_eq!(read_transparent_hugepage_mode_from(&exact), "never");
-
-    let huge = dir.path().join("huge");
-    let mut huge_payload = String::from(prefix);
-    huge_payload.push_str(&"x".repeat(MAX_THP_READ_BYTES));
-    fs::write(&huge, huge_payload).expect("write huge");
-    assert_eq!(read_transparent_hugepage_mode_from(&huge), "unavailable");
-
-    // Invalid UTF-8, directory, and missing paths degrade to unavailable.
-    let bad_utf8 = dir.path().join("bad-utf8");
-    fs::write(&bad_utf8, [0xFF_u8, 0xFE_u8, b'[', b']']).expect("write bad utf8");
-    assert_eq!(read_transparent_hugepage_mode_from(&bad_utf8), "unavailable");
-    assert_eq!(read_transparent_hugepage_mode_from(dir.path()), "unavailable");
-    assert_eq!(
-        read_transparent_hugepage_mode_from(&dir.path().join("missing")),
-        "unavailable"
-    );
-}
-
-#[test]
-fn parse_transparent_hugepage_mode_handles_all_tokens_and_adversarial_whitespace() {
-    assert_eq!(parse_transparent_hugepage_mode("[always] madvise never"), "always");
-    assert_eq!(parse_transparent_hugepage_mode("always [madvise] never"), "madvise");
-    assert_eq!(parse_transparent_hugepage_mode("always madvise [never]"), "never");
-    assert_eq!(parse_transparent_hugepage_mode("always [defer] never"), "unknown");
-    assert_eq!(parse_transparent_hugepage_mode("[]"), "unknown");
-    assert_eq!(parse_transparent_hugepage_mode("always madvise never"), "unavailable");
-    assert_eq!(parse_transparent_hugepage_mode(""), "unavailable");
-    // First bracketed token wins.
-    assert_eq!(parse_transparent_hugepage_mode("[never] [always]"), "never");
-    assert_eq!(parse_transparent_hugepage_mode("[madvise"), "unavailable");
-    assert_eq!(parse_transparent_hugepage_mode("madvise]"), "unavailable");
-    assert_eq!(parse_transparent_hugepage_mode("[ always ]"), "unavailable");
-    assert_eq!(parse_transparent_hugepage_mode("[[always]]"), "unknown");
-
-    let controls = c0_del_c1_chars();
-    assert!(
-        UNICODE_WS_18.iter().all(|c| !c.is_control() && !c.is_ascii() && c.is_whitespace()),
-        "UNICODE_WS_18 must contain only non-control non-ASCII Unicode whitespace"
-    );
-    assert!(UNICODE_WS_18.iter().all(|c| !controls.contains(c)));
-
-    for ws in UNICODE_WS_18 {
-        let input = format!("always{ws}[madvise]{ws}never");
-        assert_eq!(parse_transparent_hugepage_mode(&input), "madvise");
+fn parse_transparent_hugepage_mode_rejects_ambiguous_and_unsafe_input() {
+    for token in ["always", "madvise", "never"] {
+        assert_eq!(parse_transparent_hugepage_mode(&format!("[{token}]\n")), token);
     }
-
-    // Bidi/invisible or non-whitespace C0/DEL/C1 adjacent to brackets prevents false match.
-    for ch in ALL_17_BIDI {
-        let tainted_inner = format!("always [{ch}madvise] never");
-        assert_eq!(parse_transparent_hugepage_mode(&tainted_inner), "unknown");
-        let tainted_outer = format!("always {ch}[always] never");
-        assert_eq!(parse_transparent_hugepage_mode(&tainted_outer), "unavailable");
+    for input in ["[always] [never]", "always madvise never", "always [defer] never",
+        "[]", "[[always]]", "always [madvise", "[ always ]", ""] {
+        assert_eq!(parse_transparent_hugepage_mode(input), "unavailable");
     }
-    for ch in controls {
-        if ch.is_whitespace() {
-            let separated = format!("always{ch}[never]{ch}madvise");
-            assert_eq!(parse_transparent_hugepage_mode(&separated), "never");
-        } else {
-            let tainted = format!("always [{ch}always] never");
-            assert_eq!(parse_transparent_hugepage_mode(&tainted), "unknown");
+    for c in ALL_17_BIDI.into_iter().chain(UNICODE_WS_18).chain(c0_del_c1_chars()) {
+        for input in [format!("always{c}[madvise] never"), format!("[al{c}ways]")] {
+            assert_eq!(parse_transparent_hugepage_mode(&input), "unavailable");
         }
     }
+    assert_eq!(parse_transparent_hugepage_mode(&"a".repeat(4097)), "unavailable");
 }
 
 #[test]

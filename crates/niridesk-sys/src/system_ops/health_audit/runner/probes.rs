@@ -21,7 +21,7 @@ use super::super::types_and_guards::{
     inspect_niri_guard_kdls, inspect_session_env_dropins, read_transparent_hugepage_mode,
 };
 use super::sanitize_and_io::{
-    DEFAULT_SWAPPINESS, MAX_PROC_READ_BYTES, MAX_SWAPPINESS_READ_BYTES, PROBE_TIMEOUT,
+    MAX_PROC_READ_BYTES, PROBE_TIMEOUT,
     parse_btrfs_async_discard, parse_swappiness, parse_zram_active, read_proc_or_sysfs_bounded,
 };
 use crate::arch_maintenance::{ETC_ROOT_PATH, scan_pac_files, scan_pac_files_in};
@@ -42,7 +42,7 @@ pub(super) struct SyncProbeSnapshot {
     pub fcitx_installed: bool,
     pub fonts_present: bool,
     pub zram_active: bool,
-    pub swappiness: u32,
+    pub swappiness: Option<u32>,
     pub btrfs_async_discard: bool,
     pub thp_mode: &'static str,
     /// Number observed and whether the scan is incomplete. None means no result.
@@ -63,7 +63,7 @@ impl Default for SyncProbeSnapshot {
             fcitx_installed: false,
             fonts_present: false,
             zram_active: false,
-            swappiness: DEFAULT_SWAPPINESS,
+            swappiness: None,
             btrfs_async_discard: false,
             thp_mode: "unavailable",
             pac_pending_count: None,
@@ -168,12 +168,8 @@ pub(super) async fn run_sync_probes(
 
         let zram_active = read_proc_or_sysfs_bounded(Path::new("/proc/swaps"), MAX_PROC_READ_BYTES)
             .is_some_and(|raw| parse_zram_active(&raw));
-        let swappiness = read_proc_or_sysfs_bounded(
-            Path::new("/proc/sys/vm/swappiness"),
-            MAX_SWAPPINESS_READ_BYTES,
-        )
-        .map(|raw| parse_swappiness(&raw))
-        .unwrap_or(DEFAULT_SWAPPINESS);
+        let swappiness = niridesk_config::memory::kernel::observe(niridesk_config::memory::Field::Swappiness)
+            .ok().and_then(|r| parse_swappiness(r.value()));
         let btrfs_async_discard =
             read_proc_or_sysfs_bounded(Path::new("/proc/mounts"), MAX_PROC_READ_BYTES)
                 .is_some_and(|raw| parse_btrfs_async_discard(&raw));

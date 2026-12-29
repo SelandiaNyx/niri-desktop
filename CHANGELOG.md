@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Memory and package settings
+
+- Review, apply and undo live memory settings separately from boot files. Keep kernel defaults and local policy intact during installation.
+- Preview and undo parallel downloads, color and mirror changes. Check both files when the repository uses the mirror list. Contact mirrors only on request.
+- Keep existing repositories, device access and system services during bootstrap. Package device rules, memory settings and cleanup retries as inactive examples.
+
 ### Package configuration and login checks
 
 - Count package configuration files without reading their contents. Compare public candidates on request, preserve local lines, and undo reviewed additions. Leave candidate files intact.

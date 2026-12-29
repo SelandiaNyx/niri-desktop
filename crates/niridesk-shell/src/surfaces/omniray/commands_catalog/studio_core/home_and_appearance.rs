@@ -41,9 +41,9 @@ pub(super) const ENTRIES_HOME_AND_APPEARANCE: &[StudioSettingEntry] = &[
         icon_name: "emblem-ok-symbolic",
         title_zh: "一键修复与整机体检",
         title_en: "One-Click Fix & Health Check",
-        subtitle_zh: "自动发现透明大页、防爆音缓冲与防火墙问题并直接修复",
-        subtitle_en: "Detect THP, audio crackle, and firewall issues and fix in one click",
-        keywords: "autofix fix repair health thp firewall 一键修复 修复 体检",
+        subtitle_zh: "自动发现音频缓冲与防火墙问题并直接修复",
+        subtitle_en: "Detect audio crackle and firewall issues and fix in one click",
+        keywords: "autofix fix repair health firewall 一键修复 修复 体检",
     },
     StudioSettingEntry {
         tab: StudioTab::Home,

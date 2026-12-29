@@ -83,6 +83,7 @@ mod catalog;
 mod commit;
 mod document;
 mod operations;
+pub mod pacman_options;
 mod validate;
 pub use document::ConfigDocument;
 mod path_guard;
@@ -98,7 +99,7 @@ mod tests;
 use validators::validate_toml_or_ini;
 
 pub(crate) use backups::{
-    create_config_backup_bytes, is_sensitive_etc_path, run_pkexec_args,
+    create_config_backup_bytes, is_sensitive_etc_path,
     write_staged_polkit_file,
 };
 pub use validators::generate_unified_diff;

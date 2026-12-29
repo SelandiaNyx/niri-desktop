@@ -46,7 +46,7 @@ NiriDesk · 原生 Rust 空间桌面控制脚本（零 Python）
   bootstrap           调用 ./bootstrap.sh 执行从零到完整桌面的三档引导安装（lite | standard 默认 | full，0 AUR）
   uninstall           停止用户服务、移除托管链接并安全恢复安装前备份（保留软件包与用户数据）
   print-sudo-cleanup  检查已被原生 Rust 替代的旧包逆向依赖，输出精确的 sudo pacman -R 清理命令
-  print-cutover       只读检查系统助手、登录器和设备规则的部署状态，显示安装指引
+  print-cutover       只读检查系统助手，说明保留的登录与设备策略
 
 选项:
   --dry-run           仅预览计划操作，不写入文件或重载服务
@@ -71,7 +71,7 @@ COMMANDS:
   bootstrap           Delegate to ./bootstrap.sh for 3-tier zero-to-desktop Arch setup (lite | standard [default] | full; 0 AUR)
   uninstall           Stop user units, remove managed links, and restore pre-install backups (retains packages & user state)
   print-sudo-cleanup  Inspect reverse dependencies of obsolete packages and print exact sudo pacman -R command
-  print-cutover       Review system helpers, login manager and device rules without making changes
+  print-cutover       Check system helpers and review which login and device policies are preserved
 
 OPTIONS:
   --dry-run           Preview operations without modifying files or services

@@ -1,7 +1,7 @@
 //! Unit tests for `niridesk_sys::arch_mirrors_bundle`.
 //!
 //! - **Submodule layout**:
-//!   - `mirrors_and_probe`: Mirrorlist parser/validator/render, local mock HTTP latency probe,
+//!   - `mirrors_and_probe`: Mirror URL safety,
 //!     user session env drop-in isolation (`0o600`), bidi/SSRF/port guards, and symlink archive rejection.
 //!   - `bundle_and_tar`: Portable `.tar.gz` export/preview/import round-trips, anti-Tar-Slip matrix,
 //!     duplicate manifest entry rejection, gzip-bomb limit, FIFO/length/env guards, and symlink dir skip.

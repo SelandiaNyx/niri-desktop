@@ -141,7 +141,7 @@ ttf-jetbrains-mono-nerd
 # bootstrap full dnsmasq | lightweight DHCP/DNS bridge for libvirt virtual networks
 # bootstrap full virt-manager | GTK desktop manager for libvirt/KVM VMs
 # bootstrap full flatpak | sandboxed desktop app runtime (managed by Studio Flatpak Sandbox)
-# bootstrap full steam | Steam client (auto-enables [multilib] with backup)
+# bootstrap full steam | Steam client (only with an already usable [multilib] repository)
 # bootstrap full lutris | open gaming platform & Wine runner manager
 # bootstrap full wine-staging | Wine Staging Windows compatibility layer
 # bootstrap full lib32-gamemode | 32-bit GameMode preload library (multilib)

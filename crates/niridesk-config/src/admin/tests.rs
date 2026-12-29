@@ -9,6 +9,7 @@ fn only_a_canonical_unprivileged_actor() {
     assert_eq!(super::caller("1001"), Some(1001));
 }
 
+mod pacman_options;
 use super::install::Install;
 use niridesk_config::{
     SystemTarget as Target,
@@ -24,21 +25,21 @@ fn available() -> io::Result<String> {
     Ok("pcspkr 16384 0 - Live 0x0\n".into())
 }
 
-struct Test {
-    path: PathBuf,
-    install: Install<'static>,
+pub(super) struct Test {
+    pub(super) path: PathBuf,
+    pub(super) install: Install<'static>,
 }
 impl Drop for Test {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
 }
-const ACTOR: u32 = 1010;
+pub(super) const ACTOR: u32 = 1010;
 const SWAP: &str = "[zram0]\nzram-size=ram / 2\n";
 const VM: &str = "vm.swappiness = 100\n";
 
 impl Test {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let path = std::env::temp_dir().join(proof::new_nonce().unwrap());
         let uid = niridesk_fs::effective_uid();
         fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
@@ -51,6 +52,7 @@ impl Test {
                 etc,
                 state,
                 modules: &available,
+                after_publish: None,
             },
         }
     }
@@ -71,7 +73,19 @@ impl Test {
         Request {
             target: t,
             operation: Operation::Save,
-            base: proof::version(t.id(), image.as_ref()),
+            base: if t.is_package() {
+                let source = niridesk_config::pacman::PackageSource::inspect(
+                    t,
+                    &self.install.etc,
+                    rustix::process::getegid().as_raw(),
+                    image.as_ref(),
+                )
+                .unwrap()
+                .unwrap();
+                source.version(image.as_ref().unwrap())
+            } else {
+                proof::version(t.id(), image.as_ref())
+            },
             desired: proof::content(t.id(), Some(body)),
             nonce: proof::new_nonce().unwrap(),
         }
@@ -218,6 +232,7 @@ fn runtime_and_peer_guards_are_enforced_even_for_raw_text() {
             etc: fx.install.etc.reopen().unwrap(),
             state: fx.install.state.reopen().unwrap(),
             modules: &|| Ok(proc_text.into()),
+            after_publish: None,
         };
         assert!(install.submit(&req, ACTOR, Some(data.into())).is_err());
     }
@@ -283,4 +298,82 @@ fn reject_a_redirected_parent_or_leaf_and_private_mode() {
     let private = fx.proposal(t, VM);
     assert!(fx.install.submit(&private, ACTOR, Some(VM.into())).is_err());
     assert_eq!(fs::read_to_string(path).unwrap(), "vm.swappiness=10");
+}
+
+const MIRRORS: &str =
+    "Server = https://one.example/Arch/$repo/os/$arch\n# Server = https://two.example/$repo/$arch";
+const PACMAN: &str = "[options]\nArchitecture = auto\n[core]\nInclude = /etc/pacman.d/mirrorlist\n";
+
+fn mirror_fixture() -> Test {
+    let fx = Test::new();
+    fx.write(Target::Mirrorlist, MIRRORS);
+    let file = fx.path.join("etc/pacman.conf");
+    fs::write(&file, PACMAN).unwrap();
+    fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+    fx
+}
+
+#[test]
+fn mirrors_and_undo_share_exact_consumer() {
+    let t = Target::Mirrorlist;
+    let fx = mirror_fixture();
+    let next = MIRRORS.replace("# ", " ");
+    let undo = fx.save(t, &next);
+    fx.install.submit(&undo, ACTOR, None).unwrap();
+    assert_eq!(fs::read_to_string(fx.path(t)).unwrap(), MIRRORS);
+    let first = fx.proposal(t, &next);
+    let config = fx.path.join("etc/pacman.conf");
+    let copy = config.with_extension("copy");
+    fs::copy(&config, &copy).unwrap();
+    fs::rename(&copy, &config).unwrap();
+    assert!(
+        fx.install
+            .submit(&first, ACTOR, Some(next.clone()))
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(fx.path(t)).unwrap(), MIRRORS);
+    let undo = fx.save(t, &next);
+    fs::write(&config, PACMAN.replace("core", "extra")).unwrap();
+    assert!(fx.install.submit(&undo, ACTOR, None).is_err());
+    assert_eq!(fs::read_to_string(fx.path(t)).unwrap(), next);
+}
+
+#[test]
+fn mirrors_reject_changed_or_aliased_inputs_and_arbitrary_rewrites() {
+    let t = Target::Mirrorlist;
+    for bad in [
+        MIRRORS.replace("Arch", "arch"),
+        MIRRORS.replace("one.", "alias."),
+        format!("#{MIRRORS}"),
+        format!("{MIRRORS}\nInclude = /etc/private"),
+    ] {
+        let fx = mirror_fixture();
+        let save = fx.proposal(t, &bad);
+        assert!(fx.install.submit(&save, ACTOR, Some(bad)).is_err());
+        assert_eq!(fs::read_to_string(fx.path(t)).unwrap(), MIRRORS);
+    }
+    for attack in 0..7 {
+        let fx = mirror_fixture();
+        let next = MIRRORS.replace("# ", " ");
+        let save = fx.proposal(t, &next);
+        let config = fx.path.join("etc/pacman.conf");
+        let alias = fx.path.join("name");
+        match attack {
+            0 => fs::hard_link(&config, &alias).unwrap(),
+            1 => fs::hard_link(fx.path(t), &alias).unwrap(),
+            2 => fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap(),
+            3 => fs::set_permissions(fx.path(t), fs::Permissions::from_mode(0o604)).unwrap(),
+            4 => fs::write(&config, PACMAN.replace("Include", "#Include")).unwrap(),
+            5 => {
+                fs::rename(&config, &alias).unwrap();
+                symlink(&alias, &config).unwrap();
+            }
+            _ => {
+                fs::rename(fx.path(t), &alias).unwrap();
+                symlink(&alias, fx.path(t)).unwrap();
+            }
+        }
+        assert!(fx.install.submit(&save, ACTOR, Some(next)).is_err());
+        assert_eq!(fs::read_to_string(fx.path(t)).unwrap(), MIRRORS);
+    }
 }

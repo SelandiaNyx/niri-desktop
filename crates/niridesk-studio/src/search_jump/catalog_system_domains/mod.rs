@@ -85,6 +85,7 @@ const SYSTEM_DOMAIN_ARRAY: [StaticCardSpec; TOTAL_CARDS] = [
     card_at(42), card_at(43), card_at(44), card_at(45), card_at(46), card_at(47),
     card_at(48), card_at(49), card_at(50), card_at(51), card_at(52), card_at(53),
     card_at(54), card_at(55), card_at(56), card_at(57), card_at(58), card_at(59),
+    card_at(60),
 ];
 
 /// Flattened jump-bar card catalog for Domains 6–10 and Wave E convergence cards.

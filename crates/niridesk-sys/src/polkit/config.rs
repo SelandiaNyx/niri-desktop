@@ -8,7 +8,10 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use niridesk_config::proof::{self, Operation, Request};
+use niridesk_config::{
+    memory::live::{Image, LiveRequest},
+    proof::{self, Operation, Request},
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 
@@ -20,12 +23,6 @@ pub(crate) async fn apply_config(
     request: &Request,
     body: Option<&str>,
 ) -> Result<String, PkexecError> {
-    let helper = ["/usr/local/bin/niridesk-admin", "/usr/bin/niridesk-admin"]
-        .into_iter()
-        .find(|path| trusted_executable(Path::new(path)))
-        .ok_or(PkexecError::NotFound)?;
-    let mut args = vec!["--disable-internal-agent".to_owned(), helper.to_owned()];
-    args.extend(request.arguments());
     let valid = match (request.operation, body) {
         (Operation::Undo, None) => true,
         (Operation::Save, Some(text)) => {
@@ -37,13 +34,39 @@ pub(crate) async fn apply_config(
     if !valid {
         return Err(io::Error::from(ErrorKind::InvalidData).into());
     }
+    submit(request.arguments(), body.unwrap_or_default().as_bytes()).await
+}
+
+pub(crate) async fn apply_live_config(
+    request: &LiveRequest,
+    body: Option<&str>,
+) -> Result<String, PkexecError> {
+    if LiveRequest::parse(&request.arguments()).as_ref() != Some(request) {
+        return Err(invalid().into());
+    }
+    match (request.operation, body) {
+        (Operation::Undo, None) => {}
+        (Operation::Save, Some(raw))
+            if Image::decode(request.group, raw)?.version()? == request.desired => {}
+        _ => return Err(invalid().into()),
+    }
+    submit(request.arguments(), body.unwrap_or_default().as_bytes()).await
+}
+
+// Keep the generic argument transport internal. Only typed requests can be
+// constructed by callers outside Polkit. Both use the same bounded pipe.
+pub(super) async fn submit<const N: usize>(
+    arguments: [String; N],
+    body: &[u8],
+) -> Result<String, PkexecError> {
+    let helper = ["/usr/local/bin/niridesk-admin", "/usr/bin/niridesk-admin"]
+        .into_iter()
+        .find(|path| trusted_executable(Path::new(path)))
+        .ok_or(PkexecError::NotFound)?;
+    let mut args = vec!["--disable-internal-agent".to_owned(), helper.to_owned()];
+    args.extend(arguments);
     let command = build_pkexec_tokio_command(&pkexec_path()?, &args);
-    run(
-        command,
-        body.unwrap_or_default().as_bytes(),
-        Duration::from_secs(90),
-    )
-    .await
+    run(command, body, Duration::from_secs(90)).await
 }
 
 fn invalid() -> io::Error {

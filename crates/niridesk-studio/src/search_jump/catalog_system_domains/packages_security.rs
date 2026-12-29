@@ -52,11 +52,11 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
     StaticCardSpec {
         tab: StudioTab::PackagesSecurity,
         card_id: "pkg-mirrorlist",
-        zh: "Arch 地区镜像预设与 Mirrorlist 测速排序",
-        en: "Arch Regional Mirror Presets & Speed Benchmarker",
-        sub_zh: "按中国大陆、全球、亚太、欧洲、北美一键加载优质 HTTPS 镜像预设，异步检测 RTT 延迟并经 Polkit 备份保存",
-        sub_en: "Load curated regional HTTPS mirror presets (China, Global, APAC, Europe, North America), benchmark RTT latency, and save via Polkit",
-        kw: "pkg-mirrorlist arch mirrorlist pacman region preset china tuna ustc bfsu speed latency rtt benchmark sort server 镜像源 镜像预设 中国大陆 镜像测速 测速 排序 延迟",
+        zh: "软件源镜像与响应时间",
+        en: "Repository mirrors and response time",
+        sub_zh: "按需检查镜像，调整已有加密镜像的顺序，审阅、保存或撤销更改",
+        sub_en: "Check mirrors on request, reorder existing HTTPS entries, review, save or undo changes",
+        kw: "pkg-mirrorlist arch mirrorlist pacman region preset china tuna ustc bfsu speed latency rtt benchmark sort server 镜像源 镜像预设 中国大陆 镜像测速 测速 排序 延迟 undo 撤销",
     },
     StaticCardSpec {
         tab: StudioTab::PackagesSecurity,

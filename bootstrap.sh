@@ -6,22 +6,16 @@
 #     minimal x86_64 Arch Linux (or Arch-based distro: EndeavourOS, CachyOS, Garuda, Manjaro) TTY.
 #   - Dynamically probes CPU microcode vendor, PCI display controllers (Intel/AMD/NVIDIA/VM),
 #     laptop battery/backlight, Bluetooth radios, high-sample-rate (>= 96 kHz) USB audio DACs,
-#     and existing [multilib] / firewall / display-manager state without any hardware hardcoding.
+#     and optional repository availability. Firewall and login checks are opt-in.
 #   - Syncs official Arch packages safely via `pacman -Syu --needed` (never `pacman -Sy <pkg>`),
 #     builds & deploys 9 user binaries + user configs via `./control.sh install --no-packages`,
-#     configures PipeWire/WirePlumber audio XRUN headroom & XDG dirs, and applies system templates
-#     (`/usr/local/bin/niridesk-greeter`, `greetd`, `udev`, `tmpfiles`, `zram`, `sysctl`, `snapper`)
-#     plus essential system services.
+#     stages user-level audio defaults for the next session and installs fixed system helpers.
+#   - Never changes repositories, device permissions, snapshot policies or Bluetooth
+#     options. Keep the current network manager, service policy and live audio session.
 #
 # Managed Targets:
-#   - Optional `/etc/pacman.conf` (`[multilib]` enabled with timestamped backup on `full` profile)
 #   - `/usr/local/bin/niridesk-{greeter,scheduler,admin,accounts}` (0755, no setuid or file capabilities)
 #   - `/etc/greetd/config.toml` & `/etc/greetd/niri-greeter.kdl` (0644, only with `--enable-greeter`)
-#   - `/etc/udev/rules.d/65-niridesk-rgb.rules` (0644) + `udevadm` reload
-#   - `/etc/tmpfiles.d/99-niridesk-thp-madvise.conf` (0644) + `systemd-tmpfiles --create`
-#   - `/etc/systemd/zram-generator.conf.d/50-niridesk.conf` (0644, created ONLY if absent and no legacy `/etc/systemd/zram-generator.conf` exists)
-#   - `/etc/sysctl.d/99-niridesk-studio.conf` (0644, created ONLY if absent)
-#   - `/etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf` (0644, ONLY if `snapper` installed)
 #   - `${XDG_CONFIG_HOME:-~/.config}/pipewire/pipewire-pulse.conf.d/51-niridesk-wine-audio.conf`
 #   - `${XDG_CONFIG_HOME:-~/.config}/wireplumber/wireplumber.conf.d/51-niridesk-usb-audio-guard.conf` (if >=96kHz USB sink detected and absent)
 #
@@ -29,7 +23,7 @@
 #   - Never runs as raw root (`EUID == 0`) in live mode so Cargo artifacts & XDG dotfiles stay user-owned.
 #   - Never executes `sudo` or mutates files/services when `--dry-run` is passed.
 #   - Never performs Arch partial upgrades (`pacman -Sy <pkg>`).
-#   - Never overwrites user-customized `/etc/systemd/zram-generator.conf(.d/50-niridesk.conf)` or `/etc/sysctl.d/99-niridesk-studio.conf`.
+#   - Leaves virtual memory, huge pages and compressed swap to explicit Studio actions.
 #   - Never creates, replaces, or deletes PAM files, even with --enable-greeter.
 #   - Never stops an active graphical display manager mid-session (`greetd` uses `enable` without `--now`).
 set -euo pipefail
@@ -40,8 +34,8 @@ state_home="${XDG_STATE_HOME:-$HOME/.local/state}"
 bin_home="${XDG_BIN_HOME:-$HOME/.local/bin}"
 state_dir="${state_home}/niridesk"
 
-# Command substitutions run in subshells. Allocate one private directory in
-# the parent so EXIT also cleans files created by $(make_temp_file ...).
+# Existing profile receipts are staged privately for the duration of this
+# single invocation. No package, device or service configuration is copied.
 BOOTSTRAP_WORK=""
 bootstrap_begin_rendering() {
     BOOTSTRAP_WORK="$(mktemp -d -- "${state_dir}/.bootstrap.XXXXXXXX")"
@@ -49,10 +43,6 @@ bootstrap_begin_rendering() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
-}
-
-make_temp_file() {
-    mktemp -- "${BOOTSTRAP_WORK:?}/$1.XXXXXXXX"
 }
 
 
@@ -86,7 +76,8 @@ NiriDesk · x86_64 Arch Linux 零基础一键桌面引导安装器 (Zero-to-Desk
   --profile <suite>   选择安装档位: lite | standard (默认推荐) | full（严格超集 lite ⊂ standard ⊂ full）
                         - lite:     轻量完备档（完整 NiriDesk 核心 + 驱动/音频/输入法 + Nautilus/Loupe/File-Roller）
                         - standard: 标准主力档 [默认]（含 lite + Firefox/Evince/Zed/Neovim/Yazi/CUPS/MangoHud/GameMode 等）
-                        - full:     全量满血旗舰档（含 standard + Docker/Podman/KVM/Flatpak/[multilib] Steam/Snapper/fwupd/OBS/GIMP/LibreOffice）
+                        - full:     全量满血旗舰档（含 standard + Docker/Podman/KVM/Flatpak/Snapper/fwupd/OBS/GIMP/LibreOffice）
+                                  只有已配置并核实 [multilib] 时才包含 Steam 与 32 位软件包
                         旧别名兼容映射: minimal->lite, desktop->standard, gaming/creator->full
   --yes               非交互模式，自动确认所有提示（pacman 自动使用 --noconfirm）
   --dry-run           仅打印完整硬件探测结果、软件清单、配置与服务变更计划，不执行任何写入或 sudo
@@ -110,7 +101,8 @@ Options:
   --profile <suite>   Select tier: lite | standard (default) | full (strict superset: lite ⊂ standard ⊂ full)
                         - lite:     Complete lightweight desktop (NiriDesk core + drivers/IME + Nautilus/Loupe/File-Roller)
                         - standard: Everyday primary desktop [default] (lite + Firefox/Evince/Zed/Neovim/Yazi/CUPS/MangoHud/GameMode)
-                        - full:     Full all-in-one suite (standard + Docker/Podman/KVM/Flatpak/[multilib] Steam/Snapper/fwupd/OBS/GIMP/LibreOffice)
+                        - full:     Full all-in-one suite (standard + Docker/Podman/KVM/Flatpak/Snapper/fwupd/OBS/GIMP/LibreOffice)
+                                  Includes Steam and 32-bit packages only with an existing, verified [multilib] repository
                         Legacy alias mapping: minimal->lite, desktop->standard, gaming/creator->full
   --yes               Non-interactive mode; skip confirmation prompts (passes --noconfirm to pacman)
   --dry-run           Print planned hardware detections, packages, configs & services without modifying anything or running sudo
@@ -241,7 +233,8 @@ choose_profile_interactive() {
     printf '  2. 轻量完备档 · Lite Complete Desktop\n'
     printf '     极简完整闭环：Niri + Studio + 驱动/音频/中文输入法 + Nautilus/Loupe/File-Roller\n\n'
     printf '  3. 全量满血旗舰档 · Full All-in-One Suite\n'
-    printf '     全栈满血：包含标准主力档 + Docker/Podman/KVM/Flatpak/[multilib] Steam/Snapper/fwupd/OBS/GIMP/LibreOffice\n\n'
+    printf '     Docker/Podman/KVM/Flatpak/Snapper/fwupd/OBS/GIMP/LibreOffice\n'
+    printf '     %s\n\n' "$(msg_tr 'Steam and 32-bit packages need an existing [multilib] repository. No repository will be enabled.' '安装 Steam 和 32 位软件包需要已有的 [multilib] 仓库。不会自动启用软件源。')"
     printf '  0. 退出安装 / Exit\n\n'
 
     while true; do
@@ -264,6 +257,16 @@ choose_profile_interactive() {
 # ------------------------------------------------------------------------------
 # Section 1 · Live Bootstrap Execution (Regular User, flock Lock & sudo)
 # ------------------------------------------------------------------------------
+
+# The suite and detected hardware are not consent to switch networking,
+# take over services, replay USB events or patch package settings. Only
+# the two separately requested transitions have a preflight.
+bootstrap_apply_system_plan() {
+    install_session_templates
+    print_bootstrap_policy
+    bootstrap_configure_firewall
+    activate_session_templates
+}
 
 run_live_bootstrap() {
     [[ "${EUID}" -ne 0 ]] || fail "$(msg_tr 'Run as your regular desktop user, never as root/sudo.' '请以普通桌面用户身份运行，切勿直接使用 root 或 sudo ./bootstrap.sh。')"
@@ -290,12 +293,12 @@ run_live_bootstrap() {
     printf '%s\n' "$(msg_tr '==> Requesting sudo verification...' '==> 正在校验 sudo 管理员权限...')"
     sudo -v || fail "sudo authentication failed."
 
-    # Step 1: Enable [multilib] (full tier) & install official Arch packages via full sync.
+    # Step 1: Consume the existing repositories. Never edit the package
+    # configuration, including on full installs or a failed upgrade.
     if ! "${skip_packages}"; then
-        if [[ "${profile}" == "full" ]] && ! "${MULTILIB_CURRENTLY_ENABLED}"; then
-            enable_multilib_repo
-        fi
         if (( ${#PACKAGES_TO_INSTALL[@]} > 0 )); then
+            bootstrap_recheck_optional_targets ||
+                fail "$(msg_tr 'Repository availability changed. Review the installation plan again.' '软件源状态已变化，请重新核对安装计划。')"
             printf '%s\n' "$(msg_tr '==> Syncing & installing official Arch packages (pacman -Syu --needed)...' '==> 正在同步并安装 Arch 官方仓库软件包 (pacman -Syu --needed)...')"
             local pacman_args=(-Syu --needed)
             "${confirmed}" && pacman_args+=(--noconfirm)
@@ -338,10 +341,8 @@ run_live_bootstrap() {
         fi
     fi
 
-    if "${audio_changed}" && command -v systemctl >/dev/null 2>&1; then
-        if run_with_timeout 5 systemctl --user is-active --quiet wireplumber.service 2>/dev/null; then
-            run_with_timeout 8 systemctl --user try-restart wireplumber.service pipewire-pulse.service >/dev/null 2>&1 || true
-        fi
+    if "${audio_changed}"; then
+        printf '  %s\n' "$(msg_tr 'New audio defaults apply at the next login. The current audio session remains active.' '新音频设置将在下次登录时生效，当前音频会话保持运行。')"
     fi
 
     if command -v fcitx5 >/dev/null 2>&1; then
@@ -363,117 +364,10 @@ run_live_bootstrap() {
     fi
 
     # Step 4: Refresh sudo credentials after Rust LTO build and apply system templates.
-    printf '%s\n' "$(msg_tr '==> Installing system templates (/usr/local/bin, /etc)...' '==> 正在部署系统级模板文件（/usr/local/bin 与 /etc）...')"
+    printf '%s\n' "$(msg_tr '==> Installing system helpers and applying selected options…' '==> 正在安装系统助手，并应用单独选择的设置…')"
     sudo -v || fail "sudo authentication expired or failed."
 
-    install_session_templates
-
-    install_system_template "${root}/systemd/udev/65-niridesk-rgb.rules" /etc/udev/rules.d/65-niridesk-rgb.rules 0644 false
-    if "${SYSTEM_TEMPLATE_CHANGED}"; then
-        if command -v udevadm >/dev/null 2>&1; then
-            sudo udevadm control --reload-rules || true
-            sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb || true
-        fi
-    fi
-
-    install_system_template "${root}/systemd/tmpfiles/99-niridesk-thp-madvise.conf" /etc/tmpfiles.d/99-niridesk-thp-madvise.conf 0644 false
-    if command -v systemd-tmpfiles >/dev/null 2>&1; then
-        sudo systemd-tmpfiles --create /etc/tmpfiles.d/99-niridesk-thp-madvise.conf || true
-    fi
-
-    local zram_tmp zram_created=false
-    if [[ -e /etc/systemd/zram-generator.conf || -L /etc/systemd/zram-generator.conf ]] || sudo test -e /etc/systemd/zram-generator.conf || sudo test -L /etc/systemd/zram-generator.conf; then
-        printf '  [keep] legacy /etc/systemd/zram-generator.conf already exists; leaving untouched.\n'
-    else
-        zram_tmp="$(make_temp_file "niridesk-zram")"
-        render_zram_conf > "${zram_tmp}"
-        install_system_template "${zram_tmp}" /etc/systemd/zram-generator.conf.d/50-niridesk.conf 0644 true
-        zram_created="${SYSTEM_TEMPLATE_CHANGED}"
-    fi
-
-    local sysctl_tmp
-    sysctl_tmp="$(make_temp_file "niridesk-sysctl")"
-    render_sysctl_studio_conf > "${sysctl_tmp}"
-    install_system_template "${sysctl_tmp}" /etc/sysctl.d/99-niridesk-studio.conf 0644 true
-    if "${SYSTEM_TEMPLATE_CHANGED}"; then
-        if command -v sysctl >/dev/null 2>&1; then
-            sudo sysctl --load=/etc/sysctl.d/99-niridesk-studio.conf || true
-        fi
-    fi
-
-    local systemd_reload_needed=false
-    detect_snapper_state
-    if "${SNAPPER_PRESENT}"; then
-        install_system_template \
-            "${root}/systemd/system/snapper-cleanup-retry.conf" \
-            /etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf \
-            0644 \
-            false
-        systemd_reload_needed="${SYSTEM_TEMPLATE_CHANGED}"
-    fi
-
-    local is_booted=false
-    [[ -d /run/systemd/system ]] && is_booted=true
-
-    if "${is_booted}" && { "${zram_created}" || "${systemd_reload_needed}"; }; then
-        sudo systemctl daemon-reload || true
-    fi
-    if "${is_booted}" && "${zram_created}"; then
-        sudo systemctl start dev-zram0.swap || true
-    fi
-
-    # Step 5: Safely enable essential system services.
-    printf '%s\n' "$(msg_tr '==> Enabling essential system services...' '==> 正在按需安全启用系统级服务...')"
-    local nm_now=true
-    if "${is_booted}" && systemctl is-active --quiet systemd-networkd.service 2>/dev/null; then
-        # Avoid interrupting an active systemd-networkd link during SSH/TTY installation.
-        nm_now=false
-    fi
-    enable_unit_safely NetworkManager.service "${nm_now}" "${is_booted}"
-
-    if "${is_booted}" && { systemctl is-active --quiet tuned-ppd.service 2>/dev/null || systemctl is-active --quiet tlp-pd.service 2>/dev/null; }; then
-        printf '  [keep] existing power profile daemon (tuned-ppd/tlp-pd) is active; skipping power-profiles-daemon.service\n'
-    else
-        enable_unit_safely power-profiles-daemon.service true "${is_booted}"
-    fi
-
-    enable_unit_safely fstrim.timer true "${is_booted}"
-    enable_unit_safely systemd-oomd.service true "${is_booted}"
-
-    bootstrap_configure_firewall
-
-    if "${HAS_BLUETOOTH}"; then
-        if [[ -L /etc/bluetooth/main.conf ]]; then
-            printf '  [keep] /etc/bluetooth/main.conf is a symlink; skipping Experimental patch to avoid replacing dotfile link.\n' >&2
-        elif [[ -f /etc/bluetooth/main.conf ]]; then
-            local bt_src bt_tmp
-            bt_src="$(make_temp_file "niridesk-bt-src")"
-            bt_tmp="$(make_temp_file "niridesk-bt-main")"
-            # Redirect targets user-owned temp file `${bt_src}`; only `cat` needs sudo.
-            # shellcheck disable=SC2024
-            if sudo cat /etc/bluetooth/main.conf > "${bt_src}" 2>/dev/null; then
-                if ! grep -Eq '^[[:space:]]*Experimental[[:space:]]*=[[:space:]]*true' "${bt_src}"; then
-                    if grep -Eq '^[[:space:]]*Experimental[[:space:]]*=[[:space:]]*false' "${bt_src}"; then
-                        sed -E '0,/^[[:space:]]*Experimental[[:space:]]*=[[:space:]]*false.*/s//Experimental = true/' "${bt_src}" > "${bt_tmp}"
-                    elif grep -Eq '^[[:space:]]*#[[:space:]]*Experimental[[:space:]]*=' "${bt_src}"; then
-                        sed -E '0,/^[[:space:]]*#[[:space:]]*Experimental[[:space:]]*=.*/s//Experimental = true/' "${bt_src}" > "${bt_tmp}"
-                    elif grep -Eq '^\[General\]' "${bt_src}"; then
-                        awk '/^\[General\]/{print; print "Experimental = true"; next} {print}' "${bt_src}" > "${bt_tmp}"
-                    else
-                        { cat "${bt_src}"; printf '\n[General]\nExperimental = true\n'; } > "${bt_tmp}"
-                    fi
-                    install_system_template "${bt_tmp}" /etc/bluetooth/main.conf 0644 false "${bt_src}"
-                fi
-            fi
-        fi
-        enable_unit_safely bluetooth.service true "${is_booted}"
-    fi
-
-    if [[ "${profile}" == "standard" || "${profile}" == "full" ]] && unit_exists cups.socket; then
-        enable_unit_safely cups.socket true "${is_booted}"
-    fi
-
-    activate_session_templates
+    bootstrap_apply_system_plan
 
     # Record deployed 3-tier profile for Studio Health Audit & Onboarding Strip (live mode only).
     local recorded_ts
@@ -481,7 +375,7 @@ run_live_bootstrap() {
     atomic_write_user_file "${state_dir}/bootstrap-profile.json" \
         "{\"profile\":\"${profile}\",\"recorded_at\":\"${recorded_ts}\"}"$'\n'
 
-    # Step 6: Summary & optional reboot offer.
+    # Step 5: Summary & optional reboot offer.
     local greeter_note="greetd + /usr/local/bin/niridesk-greeter"
     "${GREETER_READY}" || greeter_note="unchanged"
     printf '\n'
@@ -496,7 +390,7 @@ run_live_bootstrap() {
     fi
     printf '  - Quick Tip:  Run niridesk-studio inside Niri for All-in-One OS control & 1-click checks.\n'
 
-    if ! "${no_reboot}" && ! "${confirmed}" && [[ -t 0 && -t 1 ]] && "${is_booted}"; then
+    if ! "${no_reboot}" && ! "${confirmed}" && [[ -t 0 && -t 1 && -d /run/systemd/system ]]; then
         local rb=""
         printf '\n'
         read -r -p "$(msg_tr 'Reboot now? [y/N] ' '是否立即重启？ [y/N] ')" rb || return 0
@@ -505,7 +399,7 @@ run_live_bootstrap() {
                 sudo systemctl reboot
                 ;;
             *)
-                printf '%s\n' "$(msg_tr 'Reboot whenever ready via "sudo systemctl reboot".' '准备就绪后可执行 "sudo systemctl reboot" 重启进入桌面。')"
+                printf '%s\n' "$(msg_tr 'The current session will stay open.' '保留当前会话。')"
                 ;;
         esac
     fi
@@ -527,8 +421,6 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     detect_multilib_state
     detect_gpu_info
     detect_peripherals_and_audio
-    detect_firewall_state
-    detect_snapper_state
     build_package_plan
 
     print_bootstrap_plan

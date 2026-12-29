@@ -24,6 +24,11 @@ impl ConfigFilesManager {
             ));
         }
         let file = self.open_document(spec_id)?;
+        if file.0.location.target.is_some_and(|t| t.is_package())
+            && niridesk_config::pacman::has_private_fields(proposed)
+        {
+            return Err(super::path_guard::denied());
+        }
         let label = file
             .entry()
             .path

@@ -4,7 +4,7 @@
 #
 # Responsibility:
 #   - Parses `packages.txt` `# bootstrap <suite> <pkg>` annotations with built-in official-repo
-#     fallbacks, builds the deduplicated install plan, renders ZRAM/sysctl/PipeWire/WirePlumber/
+#     fallbacks, builds the deduplicated install plan, renders PipeWire/WirePlumber/
 #     Fcitx5 configs safely, and prints the bilingual bootstrap execution summary.
 # Boundaries:
 #   - Sourced library only; contains zero privileged (`sudo`) mutations.
@@ -17,6 +17,7 @@ SUITE_FULL_PACKAGES=()
 ALL_PLANNED_PACKAGES=()
 PACKAGES_TO_INSTALL=()
 PACKAGES_SKIPPED_NOTES=()
+DEFERRED_32BIT=()
 
 load_packages_manifest() {
     local manifest="${root}/packages.txt"
@@ -63,11 +64,55 @@ load_packages_manifest() {
     )
 }
 
+bootstrap_needs_multilib() {
+    case "$1" in
+        steam|lib32-*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# The confirmation prompt may have been left open during a repository
+# change. Recheck only selected 32-bit targets and never expand the user's
+# approved package list if a repository became available in the meantime.
+bootstrap_recheck_optional_targets() {
+    local pkg
+    for pkg in "${PACKAGES_TO_INSTALL[@]}"; do
+        bootstrap_needs_multilib "${pkg}" || continue
+        detect_multilib_state
+        "${EFFECTIVE_MULTILIB}" || return 1
+        return 0
+    done
+    return 0
+}
+
+print_multilib_plan() {
+    case "${MULTILIB_STATE}" in
+        skipped)
+            printf '  %s\n' "$(msg_tr 'Package installation skipped. Repositories were not queried.' '已跳过软件包安装，未查询软件仓库。')"
+            return ;;
+        available)
+            printf '  %s\n' "$(msg_tr 'Existing [multilib] configuration found. Package sources are preserved.' '已识别现有的 [multilib] 配置，保留软件源。')" ;;
+        disabled)
+            printf '  %s\n' "$(msg_tr '[multilib] is not configured. Skipping 32-bit targets and keeping the current repositories.' '未配置 [multilib]，跳过依赖此仓库的项目，保留原有软件源。')" ;;
+        *)
+            printf '  %s\n' "$(msg_tr 'Could not verify [multilib]. Skipping 32-bit targets and keeping the current repositories.' '无法核实 [multilib]，跳过依赖此仓库的项目，保留原有软件源。')" ;;
+    esac
+    if (( ${#DEFERRED_32BIT[@]} )); then
+        printf '  %s  %s\n' "$(msg_tr 'Skipped packages' '已跳过的软件包')" "${DEFERRED_32BIT[*]}"
+    fi
+}
+
+print_bootstrap_policy() {
+    printf '  %s\n' "$(msg_tr 'The installer keeps device permissions, Bluetooth settings, memory policy and snapshot cleanup unchanged.' '引导程序保留设备权限、蓝牙设置、内存策略与快照清理规则。')"
+    printf '  %s\n' "$(msg_tr 'The default keeps network and service settings intact and avoids audio restarts. Package updates can run their own hooks.' '默认不切换网络管理器，不接管后台服务，也不重启音频。软件包更新可能执行自身的安装操作。')"
+}
+
 build_package_plan() {
     load_packages_manifest
     ALL_PLANNED_PACKAGES=()
     PACKAGES_TO_INSTALL=()
     PACKAGES_SKIPPED_NOTES=()
+    DEFERRED_32BIT=()
 
     append_unique_to_array ALL_PLANNED_PACKAGES "${CORE_BASE_PACKAGES[@]}"
     append_unique_to_array ALL_PLANNED_PACKAGES "${SUITE_LITE_PACKAGES[@]}"
@@ -89,9 +134,21 @@ build_package_plan() {
             ;;
     esac
 
+    # Keep the suite ordering. Filter before the first package query so a
+    # library cannot sneak back through a manifest, a GPU or a legacy alias.
+    local -a selected=()
     local pkg
     for pkg in "${ALL_PLANNED_PACKAGES[@]}"; do
-        if "${HAS_PACMAN}"; then
+        if ! "${EFFECTIVE_MULTILIB}" && bootstrap_needs_multilib "${pkg}"; then
+            DEFERRED_32BIT+=("${pkg}")
+            continue
+        fi
+        selected+=("${pkg}")
+    done
+    ALL_PLANNED_PACKAGES=("${selected[@]}")
+
+    for pkg in "${ALL_PLANNED_PACKAGES[@]}"; do
+        if "${HAS_PACMAN}" && ! "${skip_packages}"; then
             # Handle alternative PPD providers (`tuned-ppd`, `tlp-pd`), `wine` vs `wine-staging`,
             # and `podman-docker` vs `docker` gracefully so Arch derivatives never abort under `--noconfirm`.
             if [[ "${pkg}" == "power-profiles-daemon" ]] && { pacman -Q -- tuned-ppd >/dev/null 2>&1 || pacman -Q -- tlp-pd >/dev/null 2>&1; }; then
@@ -120,24 +177,6 @@ build_package_plan() {
 # ------------------------------------------------------------------------------
 # Section 3 · Config Template Renderers & Atomic User File Writer
 # ------------------------------------------------------------------------------
-
-render_zram_conf() {
-    cat <<'EOF'
-# Managed by NiriDesk · Compressed ZRAM Swap
-[zram0]
-zram-size = min(ram / 2, 16384)
-compression-algorithm = zstd
-EOF
-}
-
-render_sysctl_studio_conf() {
-    cat <<'EOF'
-# Managed by NiriDesk Studio · Virtual Memory & Gaming Mapping Tunables
-vm.swappiness = 60
-vm.max_map_count = 1048576
-vm.vfs_cache_pressure = 50
-EOF
-}
 
 render_pipewire_pulse_wine_conf() {
     cat <<'EOF'
@@ -297,10 +336,7 @@ print_bootstrap_plan() {
         printf '  USB Audio:     no forced >= 96 kHz USB DAC detected\n'
     fi
 
-    printf '  [multilib]:    currently=%s, effective=%s\n' "${MULTILIB_CURRENTLY_ENABLED}" "${EFFECTIVE_MULTILIB}"
-    if [[ "${profile}" == "full" ]] && ! "${MULTILIB_CURRENTLY_ENABLED}"; then
-        printf '  Pacman Repo:   will back up /etc/pacman.conf and enable [multilib]\n'
-    fi
+    print_multilib_plan
 
     printf '\n%s==> %s\n' "${prefix}" "$(msg_tr 'Planned Official Arch Packages' '计划同步与安装的 Arch 官方仓库软件包')"
     printf '  Total suite & hardware targets (%d): %s\n' "${#ALL_PLANNED_PACKAGES[@]}" "${ALL_PLANNED_PACKAGES[*]}"
@@ -351,41 +387,11 @@ print_bootstrap_plan() {
         printf '  %s\n' "$(msg_tr '[check] Verify the greeter account and existing login policy before switching. Unknown or customized policies block takeover.' '[检查] 切换前核实欢迎界面账户和现有登录规则。存在自定义或无法核实的规则时保留原登录器。')"
     fi
     printf '  %s\n' "$(msg_tr '[keep] Login, password and keyring authentication rules remain unchanged.' '[保留] 不修改登录、密码与密钥环认证规则。')"
-    printf '  [install 0644] /etc/udev/rules.d/65-niridesk-rgb.rules <- systemd/udev/65-niridesk-rgb.rules (+ udevadm reload)\n'
-    printf '  [install 0644] /etc/tmpfiles.d/99-niridesk-thp-madvise.conf <- systemd/tmpfiles/99-niridesk-thp-madvise.conf (+ systemd-tmpfiles --create)\n'
-
-    if [[ -e /etc/systemd/zram-generator.conf.d/50-niridesk.conf || -L /etc/systemd/zram-generator.conf.d/50-niridesk.conf ]]; then
-        printf '  [keep]         /etc/systemd/zram-generator.conf.d/50-niridesk.conf already exists (will NOT overwrite)\n'
-    elif [[ -e /etc/systemd/zram-generator.conf || -L /etc/systemd/zram-generator.conf ]]; then
-        printf '  [keep]         legacy /etc/systemd/zram-generator.conf already exists (will NOT overwrite)\n'
-    else
-        printf '  [create 0644]  /etc/systemd/zram-generator.conf.d/50-niridesk.conf (zstd, min(ram / 2, 16384))\n'
-    fi
-    if [[ -e /etc/sysctl.d/99-niridesk-studio.conf || -L /etc/sysctl.d/99-niridesk-studio.conf ]]; then
-        printf '  [keep]         /etc/sysctl.d/99-niridesk-studio.conf already exists (will NOT overwrite)\n'
-    else
-        printf '  [create 0644]  /etc/sysctl.d/99-niridesk-studio.conf (vm.max_map_count=1048576, swappiness=60, vfs_cache_pressure=50) + sysctl --load\n'
-    fi
-    if "${SNAPPER_PRESENT}"; then
-        printf '  [install 0644] /etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf <- systemd/system/snapper-cleanup-retry.conf\n'
-    else
-        printf '  [skip]         snapper-cleanup retry drop-in (snapper not installed)\n'
-    fi
-
-    if [[ "${profile}" == "standard" || "${profile}" == "full" ]]; then
-        printf '  Services:      NetworkManager.service, power-profiles-daemon.service, fstrim.timer, systemd-oomd.service, cups.socket (if installed)\n'
-    else
-        printf '  Services:      NetworkManager.service, power-profiles-daemon.service, fstrim.timer, systemd-oomd.service\n'
-    fi
+    print_bootstrap_policy
     if "${enable_firewall}"; then
         printf '  %s\n' "$(msg_tr 'UFW activation requires a local session without SSH, conflicting rules or exposed TCP listeners.' '仅本机会话、未启用 SSH、无冲突规则与对外 TCP 监听时尝试启用 UFW。')"
     else
         printf '  %s\n' "$(msg_tr 'Existing firewall settings will be preserved.' '保留现有防火墙设置。')"
-    fi
-    if "${HAS_BLUETOOTH}"; then
-        printf '  Bluetooth:     will enable bluetooth.service (and set Experimental = true in /etc/bluetooth/main.conf with backup)\n'
-    else
-        printf '  Bluetooth:     no Bluetooth adapter detected (skipping bluetooth.service)\n'
     fi
     if "${no_greeter}"; then
         printf '  Display Mgr:   skipped (--no-greeter)\n'

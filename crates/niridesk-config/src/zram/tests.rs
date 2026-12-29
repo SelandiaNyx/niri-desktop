@@ -1,21 +1,12 @@
 //! In-memory regression fixtures for both sides of the ZRAM transaction.
-//! The bootstrap heredoc is read at compile time only. No script is run.
+//! Keep the previous installer output readable after switching to explicit setup.
 
 use super::*;
 
 #[test]
 fn existing_templates_and_presets_are_compatible() {
-    let source = include_str!("../../../../tools/lib/bootstrap-render.sh");
-    let template = source
-        .split_once("render_zram_conf() {")
-        .unwrap()
-        .1
-        .split_once("<<'EOF'\n")
-        .unwrap()
-        .1
-        .split_once("EOF\n")
-        .unwrap()
-        .0;
+    let template = "# Managed by NiriDesk · Compressed ZRAM Swap\n\
+        [zram0]\nzram-size = min(ram / 2, 16384)\ncompression-algorithm = zstd\n";
     let fields = read_dropin(template).unwrap();
     assert_eq!(fields.size, Some("min(ram / 2, 16384)"));
     assert_eq!(fields.algorithm, Some("zstd"));
@@ -43,6 +34,10 @@ fn existing_templates_and_presets_are_compatible() {
                 }
             );
             assert_eq!(patch_dropin(&changed, size, algorithm).unwrap(), changed);
+            assert_eq!(
+                patch_dropin(&changed, fields.size.unwrap(), fields.algorithm.unwrap()).unwrap(),
+                template
+            );
         }
     }
 }

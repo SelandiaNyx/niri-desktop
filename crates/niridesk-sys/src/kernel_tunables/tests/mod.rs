@@ -1,41 +1,116 @@
-//! Unit tests for `kernel_tunables`, split by domain (`sysctl_and_thp` and `modules_and_env`).
+//! Exact effect previews for startup fragments. Tests include raw-editor
+//! changes that must never appear as a reversible one-line structured edit.
 
-use std::env;
-use std::fs;
-use std::time::{SystemTime, UNIX_EPOCH};
+use super::{Edit, Field::*, Group, Issue, startup::preview};
 
-mod modules_and_env;
-mod sysctl_and_thp;
+#[test]
+fn file_creation_and_removal_are_symmetric() {
+    let vm = Group::VirtualMemory;
+    let edit = Edit::new(vm, [(MapCount, "262144")]).unwrap();
+    let (desired, delta) = preview(vm, None, None, Some(&edit)).unwrap();
+    assert_eq!(desired.as_deref(), Some("vm.max_map_count = 262144\n"));
+    assert_eq!(delta.len(), 1);
+    assert_eq!(delta[0].before, None);
+    assert_eq!(delta[0].after.as_deref(), Some("262144"));
+    let (absent, delta) = preview(vm, desired.as_deref(), Some(None), None).unwrap();
+    assert!(absent.is_none());
+    assert_eq!(delta[0].before.as_deref(), Some("262144"));
+    assert_eq!(delta[0].after, None);
+    let (empty, _) = preview(vm, desired.as_deref(), Some(Some("")), None).unwrap();
+    assert_eq!(empty.as_deref(), Some(""));
+}
 
-const ALL_17_BIDI: [char; 17] = [
-    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
-    '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
-    '\u{2068}', '\u{2069}', '\u{FEFF}',
-];
-
-fn assert_err_contains<T: std::fmt::Debug>(
-    res: Result<T, crate::system_ops::SystemOpsError>,
-    needle: &str,
-) {
-    assert!(
-        res.is_err(),
-        "expected Err containing {needle:?}, got {res:?}"
+#[test]
+fn mixed_custom_values_and_new_rule_remain_explainable() {
+    let group = Group::VirtualMemory;
+    let old = "# memo\r\nvm.max_map_count = 98765\r\nvm.vfs_cache_pressure=27";
+    let edit = Edit::new(group, [(Swappiness, "10"), (MapCount, "65530")]).unwrap();
+    let (text, changes) = preview(group, Some(old), None, Some(&edit)).unwrap();
+    assert_eq!(
+        text.as_deref(),
+        Some(
+            "# memo\r\nvm.max_map_count = 65530\r\nvm.vfs_cache_pressure=27\r\nvm.swappiness = 10"
+        )
     );
-    if let Err(err) = res {
-        let msg = err.to_string();
-        assert!(
-            msg.contains(needle),
-            "expected error {msg:?} to contain {needle:?}"
+    assert_eq!(changes.len(), 2);
+    assert_eq!(
+        preview(group, text.as_deref(), Some(Some(old)), None)
+            .unwrap()
+            .0
+            .as_deref(),
+        Some(old)
+    );
+    assert_eq!(
+        preview(group, text.as_deref(), None, Some(&edit)),
+        Err(Issue::NoChange)
+    );
+}
+
+#[test]
+fn raw_edits_with_unreviewed_text_are_kept_in_the_raw_editor() {
+    let vm = Group::VirtualMemory;
+    let current = Some("vm.swappiness = 10\n");
+    for old in [
+        Some("# removed\nvm.swappiness = 42\n"),
+        Some("vm.swappiness=42\n"),
+        Some("vm.swappiness = 10\n# note"),
+        Some("kernel.core_pattern=1\n"),
+    ] {
+        assert_eq!(
+            preview(vm, current, Some(old), None),
+            Err(Issue::Unsupported)
         );
+    }
+    assert_eq!(
+        preview(
+            vm,
+            Some("# unknown\nvm.swappiness = 10\n"),
+            Some(None),
+            None
+        ),
+        Err(Issue::Unsupported)
+    );
+    assert_eq!(preview(vm, current, None, None), Err(Issue::NoUndo));
+}
+
+#[test]
+fn transparent_hugepages_presets_have_two_independent_parameters() {
+    for (mode, defrag) in [
+        ("madvise", "defer+madvise"),
+        ("never", "never"),
+        ("always", "madvise"),
+    ] {
+        let group = Group::HugePages;
+        let edit = Edit::new(group, [(Enabled, mode), (Defrag, defrag)]).unwrap();
+        let (desired, changes) = preview(group, None, None, Some(&edit)).unwrap();
+        let text = desired.unwrap();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(
+            text,
+            format!(
+                "w- {} - - - - {mode}\nw- {} - - - - {defrag}\n",
+                Enabled.node(),
+                Defrag.node()
+            )
+        );
+        assert!(preview(Group::VirtualMemory, None, None, Some(&edit)).is_err());
     }
 }
 
-fn unique_tmp_dir(tag: &str) -> std::path::PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let p = env::temp_dir().join(format!("niridesk-{tag}-{}-{nanos}", std::process::id()));
-    let _ = fs::remove_dir_all(&p);
-    fs::create_dir_all(&p).unwrap();
-    p
+#[test]
+fn untrusted_or_unparseable_policies_cannot_be_replaced_by_a_preset() {
+    let vm = Group::VirtualMemory;
+    let edit = Edit::new(vm, [(Swappiness, "0")]).unwrap();
+    for body in [
+        "a=b",
+        "vm.swappiness=201",
+        "vm.swappiness=1\nvm.swappiness=2",
+        "vm.swappiness=100\u{202e}",
+        "-vm.max_map_count = 65530",
+    ] {
+        assert_eq!(
+            preview(vm, Some(body), None, Some(&edit)),
+            Err(Issue::Unsupported)
+        );
+    }
 }

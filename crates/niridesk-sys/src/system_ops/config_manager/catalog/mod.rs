@@ -80,11 +80,18 @@ impl ConfigFilesManager {
     }
 
     fn metadata_for(&self, entry: &mut ConfigCatalogEntry) {
-        entry.exists = entry.path.is_file();
+        let target = niridesk_config::SystemTarget::from_id(&entry.id);
+        entry.exists = if let Some(t) = target.filter(|t| t.is_package()) {
+            self.package_root()
+                .and_then(|(etc, gid)| niridesk_config::pacman::public_stamp(&etc, gid, t))
+                .is_ok()
+        } else {
+            entry.path.is_file()
+        };
         if entry.category == ConfigCategory::ReadOnlySystemEtc {
             // Discovering a readable file must never grant arbitrary root
             // write authority. Only typed, reversible targets are editable.
-            let editable = niridesk_config::SystemTarget::from_id(&entry.id).is_some_and(|t| {
+            let editable = target.is_some_and(|t| {
                 t.path()
                     .strip_prefix("/etc/")
                     .is_some_and(|relative| entry.path == self.etc_dir.join(relative))

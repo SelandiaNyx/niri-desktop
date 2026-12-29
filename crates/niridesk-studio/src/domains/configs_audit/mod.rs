@@ -6,8 +6,8 @@
 //!   public signature 100% compatible with `window/rebuild_ui.rs` and releasing cross-card hooks
 //!   on teardown.
 //! - **Sibling layout**:
-//!   - `sync_hooks`: [`ConfigsAuditHooks`], hook slot aliases, [`PolkitOpError`],
-//!     [`classify_polkit_error`], [`set_flow_children_unfocusable`], and
+//!   - `sync_hooks`: [`ConfigsAuditHooks`], hook slot aliases,
+//!     [`set_flow_children_unfocusable`], and
 //!     [`format_hero_audit_badge`].
 //!   - `subtabs`: [`subtab_specs`] metadata and per-sub-tab card assembly / `Ctrl+K` registration.
 //!   - `tests`: display-free unit tests for sub-tab copy, catalog entries, badges, and errors.
@@ -35,7 +35,7 @@ use crate::runtime::{StudioInitialData, StudioRuntime};
 
 pub(super) use subtabs::subtab_specs;
 pub(super) use sync_hooks::{
-    BoolTriggerSlot, ConfigsAuditHooks, PolkitOpError, VoidSyncHook, classify_polkit_error,
+    BoolTriggerSlot, ConfigsAuditHooks, VoidSyncHook,
     format_hero_audit_badge, set_flow_children_unfocusable,
 };
 

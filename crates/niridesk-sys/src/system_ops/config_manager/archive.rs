@@ -94,7 +94,15 @@ impl ConfigFilesManager {
             return Err(denied());
         }
         dir.verify()?;
-        String::from_utf8(image.data)
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData).into())
+        let text = String::from_utf8(image.data)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        // Legacy archives may predate the typed package policies. A local
+        // backup with credentials is not safe just because it is mode 0600.
+        if doc.0.location.target.is_some_and(|t| t.is_package())
+            && niridesk_config::pacman::has_private_fields(&text)
+        {
+            return Err(denied());
+        }
+        Ok(text)
     }
 }

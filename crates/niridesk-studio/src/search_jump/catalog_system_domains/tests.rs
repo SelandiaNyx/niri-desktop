@@ -67,6 +67,7 @@ const EXPECTED_ORDER: &[(&str, &str)] = &[
     ("notifications-keybinds", "niri-live-windows"),
     // Domain 10: Configs & System Audit
     ("configs-audit", "kernel-tunables"),
+    ("configs-audit", "pacman-options"),
     ("configs-audit", "kernel-modules"),
     ("configs-audit", "configs-user-env"),
     ("configs-audit", "configs-editor"),
@@ -176,7 +177,7 @@ fn per_submodule_card_counts_and_tab_ownership_match_layout() {
             .all(|s| s.tab == StudioTab::NotificationsKeybinds)
     );
 
-    assert_eq!(configs_audit::CARDS.len(), 9);
+    assert_eq!(configs_audit::CARDS.len(), 10);
     assert!(
         configs_audit::CARDS
             .iter()

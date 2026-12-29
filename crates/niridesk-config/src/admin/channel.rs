@@ -67,18 +67,22 @@ fn unpack(bytes: Vec<u8>, op: Operation) -> io::Result<Option<String>> {
 }
 
 pub fn receive(req: &Request) -> io::Result<Option<String>> {
+    receive_parts(req.operation, req.target.limit())
+}
+
+pub fn receive_parts(operation: Operation, limit: usize) -> io::Result<Option<String>> {
     let input = io::stdin();
     let out = io::stdout();
     configure(&input)?;
     configure(&out)?;
     send(&out, READY)?;
-    let max = if req.operation == Operation::Save {
-        req.target.limit()
+    let max = if operation == Operation::Save {
+        limit
     } else {
         0
     };
     let bytes = read(&input, COMMIT_PREFIX.len() + max, Duration::from_secs(5))?;
-    unpack(bytes, req.operation)
+    unpack(bytes, operation)
 }
 
 pub fn confirm(version: &str) -> io::Result<()> {

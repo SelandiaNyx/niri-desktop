@@ -1,4 +1,4 @@
-//! Arch Linux `/etc/pacman.d/mirrorlist` parser & bounded `curl` latency benchmarker,
+//! Arch Linux `/etc/pacman.d/mirrorlist` reviewed edits and opt-in HTTPS checks,
 //! isolated `environment.d/61-niridesk-user-env.conf` session environment manager, and
 //! tar-slip-proof portable `.tar.gz` migration bundle exporter/importer.
 //!
@@ -6,7 +6,6 @@
 //! excludes machine-local hardware KDL & secrets from bundles, and validates via `niri validate -c`.
 
 use std::path::Path;
-use std::time::Duration;
 
 use crate::system_ops::SystemOpsError;
 
@@ -31,13 +30,10 @@ pub use bundle_import::{
     preview_portable_bundle, preview_portable_bundle_in, validate_tar_entry_specs,
 };
 pub use mirrorlist::{
-    ArchMirrorEntry, ArchMirrorlistDocument, MirrorProbeOutcome, MirrorProbeStatus,
-    build_mirror_probe_urls, build_mirrorlist_polkit_args, parse_mirrorlist,
-    prepare_mirrorlist_save_in, probe_pacman_mirrorlist, probe_pacman_mirrorlist_at,
-    render_mirrorlist, save_mirrorlist_via_polkit, sort_mirrors_fastest_first,
-    validate_mirror_url,
+    ArchMirrorEntry, ArchMirrorlistDocument, MirrorChange, MirrorIssue, MirrorProbeStatus,
+    MirrorWorkspace, probe_pacman_mirrorlist,
 };
-pub use speedtest::{benchmark_mirrors, probe_mirror_latency};
+pub use speedtest::MIRROR_PAGE_SIZE;
 pub use user_env_dropin::{
     UserEnvEntry, UserEnvPreset, UserEnvironment, curated_user_env_presets,
     default_user_env_dropin_path, default_xdg_config_dir, load_user_env_vars,
@@ -45,14 +41,11 @@ pub use user_env_dropin::{
     save_user_env_vars_at, validate_env_value, validate_posix_env_key,
 };
 
-pub const PACMAN_MIRRORLIST_PATH: &str = "/etc/pacman.d/mirrorlist";
+pub use niridesk_config::pacman::MIRROR_PATH as PACMAN_MIRRORLIST_PATH;
 pub const USER_ENV_DROPIN_REL_PATH: &str = "environment.d/61-niridesk-user-env.conf";
 pub const BUNDLE_MANIFEST_FILENAME: &str = "niridesk-bundle.json";
 pub const BUNDLE_FORMAT_VERSION: u32 = 1;
 
-pub(super) const MIRROR_PROBE_TIMEOUT_SECS: u64 = 3;
-pub(super) const MIRROR_SUBPROCESS_GUARD_TIMEOUT: Duration = Duration::from_secs(5);
-pub(super) const MIRROR_MAX_CONCURRENCY: usize = 8;
 pub(super) const MAX_USER_ENV_VARS: usize = 128;
 pub(super) const MAX_USER_ENV_VALUE_BYTES: usize = 2048;
 

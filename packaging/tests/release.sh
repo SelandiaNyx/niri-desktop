@@ -172,12 +172,26 @@ package_fixture() (
     [[ -f "${pkgdir}/usr/share/licenses/${flavor}/LICENSE" && ! -e "${pkgdir}/etc" ]]
     [[ ! -e "${pkgdir}/usr/share/niridesk/greetd/pam-greetd-greeter" &&
         ! -e "${pkgdir}/usr/lib/pam.d" ]]
+    [[ ! -e "${pkgdir}/usr/lib/udev" && ! -L "${pkgdir}/usr/lib/udev" &&
+        ! -e "${pkgdir}/usr/lib/systemd/system" &&
+        -s "${pkgdir}/usr/share/niridesk/udev/65-niridesk-rgb.rules" &&
+        "$(stat -c %a -- "${pkgdir}/usr/share/niridesk/udev/65-niridesk-rgb.rules")" == 644 ]] || exit 1
+    [[ ! -e "${pkgdir}/usr/lib/tmpfiles.d" && ! -e "${pkgdir}/usr/lib/sysctl.d" &&
+        -s "${pkgdir}/usr/share/niridesk/tmpfiles/99-niridesk-thp-madvise.conf" ]]
     [[ ! -e "${pkgdir}/usr/share/niridesk/niri/monitor.kdl" && ! -e "${pkgdir}/usr/share/niridesk/tools/private.key" ]]
 )
 
 package_fixture niridesk source-package
 package_fixture niridesk-bin binary-package
 diff -r --exclude=licenses -- "${fixture}/source-package" "${fixture}/binary-package"
+
+# Reject a stale archive containing a live seat grant even when it also
+# includes a complete, otherwise valid set of inactive resources.
+mkdir -p -- "${bin}/lib/udev/rules.d"
+cp -- "${bin}/share/niridesk/udev/65-niridesk-rgb.rules" "${bin}/lib/udev/rules.d/"
+if package_fixture niridesk-bin stale-acl; then exit 1; fi
+rm -- "${bin}/lib/udev/rules.d/65-niridesk-rgb.rules"
+rmdir -- "${bin}/lib/udev/rules.d" "${bin}/lib/udev"
 
 # Exercise the same archive-level checks used after both real makepkg
 # builds in CI. Neither archive is executed. Keep fakeroot metadata in the
@@ -222,6 +236,28 @@ printf 'build marker\n' >> "${payload_b}/usr/bin/niridesk-shell"
 pack_synthetic_tree "${payload_b}" niridesk-bin "${arch_b}"
 "${verifier}" "${arch_a}" "${arch_b}"
 reject_payload 1234
+
+# Matching unsafe archives must fail too. A comparator that checks parity
+# alone will accept the same accidental grant in the two package variants.
+example=usr/share/niridesk/udev/65-niridesk-rgb.rules
+for tree in "${payload_a}" "${payload_b}"; do
+    install -Dm0644 -- "${tree}/${example}" "${tree}/usr/lib/udev/rules.d/65-niridesk-rgb.rules"
+done
+pack_synthetic_tree "${payload_a}" niridesk "${arch_a}"
+reject_payload
+grep -Fq 'Active device policy' "${fixture}/compare"
+for tree in "${payload_a}" "${payload_b}"; do
+    rm -- "${tree}/usr/lib/udev/rules.d/65-niridesk-rgb.rules"
+    rmdir -- "${tree}/usr/lib/udev/rules.d" "${tree}/usr/lib/udev"
+    mv -T -- "${tree}/${example}" "${tree}.inactive"
+done
+pack_synthetic_tree "${payload_a}" niridesk "${arch_a}"
+reject_payload
+grep -Fq -- "${example}" "${fixture}/compare"
+for tree in "${payload_a}" "${payload_b}"; do
+    mv -T -- "${tree}.inactive" "${tree}/${example}"
+done
+pack_synthetic_tree "${payload_a}" niridesk "${arch_a}"
 for check_helper in niridesk-scheduler niridesk-admin niridesk-accounts; do
     chmod 0700 -- "${payload_b}/usr/bin/${check_helper}"
     reject_payload
@@ -230,12 +266,13 @@ done
 # The comparator checks the complete release allowlist, even if both
 # archives happen to omit the same helper.
 for tree in "${payload_a}" "${payload_b}"; do
-    mv -T -- "${tree}/usr/bin/niridesk-accounts" "${tree}/held"
+    mv -T -- "${tree}/usr/bin/niridesk-accounts" "${tree}.held"
 done
 pack_synthetic_tree "${payload_a}" niridesk "${arch_a}"
 reject_payload
+grep -Fq -- "usr/bin/niridesk-accounts" "${fixture}/compare"
 for tree in "${payload_a}" "${payload_b}"; do
-    mv -T -- "${tree}/held" "${tree}/usr/bin/niridesk-accounts"
+    mv -T -- "${tree}.held" "${tree}/usr/bin/niridesk-accounts"
 done
 pack_synthetic_tree "${payload_a}" niridesk "${arch_a}"
 ln -s -- ../lib "${payload_b}/usr/bin/other"

@@ -1,7 +1,7 @@
 # Maintainer: SelandiaNyx <https://github.com/SelandiaNyx/niri-desktop>
 # Source-built Arch Linux x86_64 package for NiriDesk Spatial Desktop (Niri 26.04+).
 # Boundary: Installs binaries to /usr/bin, systemd user units to /usr/lib/systemd/user,
-#   udev/tmpfiles to /usr/lib, and default templates to /usr/share/niridesk.
+#   and inactive device and system policy examples to /usr/share/niridesk.
 #   Never mutates user ~/.config/niri or /etc/greetd directly.
 # shellcheck shell=bash
 # shellcheck disable=SC2034 # makepkg consumes the metadata and dependency arrays.
@@ -94,5 +94,7 @@ package() {
   [[ "${srcdir:?}" == /* && "${pkgdir:?}" == /* && -d "${pkgdir}" && ! -L "${pkgdir}" &&
     "$(realpath -e -- "${pkgdir}")" != / && ! -e "${pkgdir}/usr" && ! -L "${pkgdir}/usr" ]] || return 1
   local root="${srcdir}/niridesk-${_release}"
-  bash "${root}/packaging/stage.sh" "${root}" "${root}/target/release" "${pkgdir}/usr"
+  bash "${root}/packaging/stage.sh" "${root}" "${root}/target/release" "${pkgdir}/usr" || return 1
+  [[ ! -e "${pkgdir}/usr/lib/udev" && ! -L "${pkgdir}/usr/lib/udev" &&
+    -s "${pkgdir}/usr/share/niridesk/udev/65-niridesk-rgb.rules" ]] || return 1
 }

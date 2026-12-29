@@ -17,7 +17,7 @@ admin="${sys}/usr/local/bin/niridesk-admin"
 accounts="${sys}/usr/local/bin/niridesk-accounts"
 mkdir -p -- "${tree}"/{tools/lib,target/release} "${dm%/*}" "${greetd%/*}" "${scheduler%/*}" \
     "${sys}/etc/greetd" "${sys}/etc/pam.d" "${sys}/etc/ufw"
-cp -- "${repo}/bootstrap.sh" "${tree}/"
+cp -- "${repo}/bootstrap.sh" "${repo}/packages.txt" "${tree}/"
 cp -- "${repo}"/tools/lib/{common,bootstrap-*}.sh "${tree}/tools/lib/"
 cp -R -- "${repo}/systemd" "${tree}/"
 for b in greeter scheduler admin accounts; do
@@ -253,10 +253,9 @@ simulate_bootstrap() {
         source "${fixture}/observations.sh"
         prepare_state_lock bootstrap
         bootstrap_begin_rendering
-        t="$(make_temp_file fixture)"
-        [[ -f "$t" && "$t" == "${state_dir}/.bootstrap."*/* ]]
-        install_session_templates
-        activate_session_templates
+        [[ -d "$BOOTSTRAP_WORK" && "$BOOTSTRAP_WORK" == "${state_dir}/.bootstrap."* ]]
+        HAS_BLUETOOTH=true
+        bootstrap_apply_system_plan
     ' fixture "${tree}/bootstrap.sh" "$@" > "${fixture}/out" 2> "${fixture}/err" || {
         local rc="$?"
         cat -- "${fixture}/err" >&2
@@ -309,6 +308,7 @@ grep -hFxq -- 'old account helper' "${sys}"/var/backups/niridesk/*/usr/local/bin
 # Existing bytes are insufficient evidence of correct permissions.
 chmod 0700 -- "${admin}"
 simulate_bootstrap default --no-greeter
+simulate_bootstrap default --yes --profile full
 [[ "$(stat -c %a -- "${admin}")" == 755 ]]
 simulate_bootstrap caps --yes
 grep -Fq -- '[installed] /usr/local/bin/niridesk-admin (mode 0755)' "${fixture}/out"
@@ -382,6 +382,91 @@ simulate_firewall() {
         bootstrap_configure_firewall
     ' fixture "${tree}/bootstrap.sh" "$@" > "${fixture}/out" 2> "${fixture}/err"
 }
+# Hardware detection, tier changes and stale installer call sites must
+# never publish any of these host policies, even to a missing destination.
+for policy in /etc/tmpfiles.d/99-niridesk-thp-madvise.conf /etc/sysctl.d/99-niridesk-studio.conf \
+    /etc/systemd/zram-generator.conf.d/50-niridesk.conf /etc/pacman.conf /etc/bluetooth/main.conf \
+    /etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf \
+    /etc/udev/rules.d/65-niridesk-rgb.rules /usr/lib/udev/rules.d/65-niridesk-rgb.rules; do
+    rc=0
+    FAIL_PHASE=policy timeout --kill-after=2s 5s bash -euo pipefail -c '
+        script="$1"
+        target="$2"
+        shift 2
+        source "$script"
+        sudo() { touch "${fixture}/unexpected"; exit 99; }
+        install_system_template "${fixture}/factory/config.toml" "$target" 0644
+    ' fixture "${tree}/bootstrap.sh" "${policy}" --yes > "${fixture}/out" 2> "${fixture}/err" || rc="$?"
+    [[ "${rc}" == 1 && ! -e "${fixture}/unexpected" ]]
+    grep -Eq 'unmanaged system template|未受管理的系统模板' "${fixture}/err"
+done
+# No host package database, hardware or daemon. The resolver is the only
+# command used by the optional repository probe. A successful prefix followed
+# by an error must never be treated as approval for a 32-bit package.
+cat > "${mock}/pacman-conf" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${FIXTURE_REPO}:$*" in
+    disabled:--repo-list) printf 'core\nextra\n' ;;
+    alias:--repo-list) printf 'core\nmultilib-testing\n' ;;
+    duplicate:--repo-list) printf 'multilib\nmultilib\n' ;;
+    long:--repo-list) printf 'multilib\n%0262144d\n' 1 ;;
+    partial:--repo-list) printf 'core\nmultilib\n'; exit 124 ;;
+    noquery:*) touch "${fixture}/unexpected"; exit 73 ;;
+    *:--repo-list) printf 'core\nextra\nmultilib\n' ;;
+    "restricted:--repo multilib Usage") printf 'Sync Search\n' ;;
+    "explicit:--repo multilib Usage") printf 'Sync\nInstall\nUpgrade\n' ;;
+    "ambiguous:--repo multilib Usage") printf 'All Other\n' ;;
+    "failed:--repo multilib Usage") printf 'All\n'; exit 61 ;;
+    *":--repo multilib Usage") printf 'All\n' ;;
+    "empty:--repo multilib Server") exit 0 ;;
+    "servererror:--repo multilib Server") printf 'https://hidden.invalid\n'; exit 62 ;;
+    "garbage:--repo multilib Server") printf 'not a server\n' ;;
+    *":--repo multilib Server") printf 'https://hidden.invalid/$repo/os/$arch\n' ;;
+    *) touch "${fixture}/unexpected"; exit 73 ;;
+esac
+SH
+(
+    # shellcheck source=bootstrap.sh
+    source "${tree}/bootstrap.sh" --profile full --yes
+    # A fixture observes writes only through the real restricted template
+    # transaction and explicit login/firewall branches, never through sudo.
+    if grep -Eq 'udevadm|systemctl (enable|start|restart)|try-restart|/etc/(pacman|udev|bluetooth)|snapper-cleanup' \
+        <<< "$(declare -f run_live_bootstrap bootstrap_apply_system_plan)"; then exit 1; fi
+    export FIXTURE_REPO
+    check_plan() {
+        local expected="$2" rendered
+        FIXTURE_REPO="$1"
+        HAS_PACMAN=true detect_multilib_state
+        [[ "${MULTILIB_STATE:?}" == "${expected}" ]]
+        # Simulate a GPU target too. Do not consult a real package list.
+        HW_GPU_PACKAGES=(lib32-mesa)
+        HAS_PACMAN=false build_package_plan
+        [[ "${HW_GPU_PACKAGES[0]}" == lib32-mesa ]]
+        rendered="$(print_multilib_plan)"
+        [[ -n "${rendered}" && "${rendered}" != *hidden.invalid* ]]
+        local plan=" ${ALL_PLANNED_PACKAGES[*]} "
+        [[ "${plan}" == *' docker '* && "${plan}" == *' networkmanager '* ]]
+        if [[ "${expected}" == available ]]; then
+            [[ "${plan}" == *' steam '* && "${plan}" == *' lib32-mesa '* && "${plan}" == *' lib32-gamemode '* ]]
+        else
+            [[ "${plan}" != *' steam '* && "${plan}" != *' lib32-'* ]]
+            [[ "${rendered}" == *steam* || "${expected}" == skipped ]]
+        fi
+    }
+    for scenario in disabled alias; do check_plan "${scenario}" disabled; done
+    for scenario in partial duplicate long restricted ambiguous failed empty servererror garbage; do
+        check_plan "${scenario}" unknown
+    done
+    check_plan explicit available
+    check_plan enabled available
+    HAS_PACMAN=true bootstrap_recheck_optional_targets
+    FIXTURE_REPO=disabled
+    if HAS_PACMAN=true bootstrap_recheck_optional_targets; then exit 1; fi
+    skip_packages=true check_plan noquery skipped
+) > "${fixture}/repo-output" 2>&1
+if grep -Fq 'hidden.invalid' "${fixture}/repo-output"; then exit 1; fi
+
 simulate_firewall default --yes
 SSH_CONNECTION=remote simulate_firewall remote --enable-firewall
 for phase in sshd backend bus exposed unknown rules preflight; do

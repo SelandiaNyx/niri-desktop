@@ -1,6 +1,6 @@
 //! Sub-tab 2 (`"repo"`) — Safe System Upgrade, Live Arch Repo & AUR Package Search
-//! (`"pkg-repo-search"`), Package Inventory (`"pkg-inventory"`), and Mirrorlist Speed
-//! Benchmarker (`"pkg-mirrorlist"`).
+//! (`"pkg-repo-search"`), Package Inventory (`"pkg-inventory"`), and reviewed
+//! mirror revisions with opt-in HTTPS checks (`"pkg-mirrorlist"`).
 //!
 //! Coordinates `repo_search`, `repo_result_row`, `inventory_card`, `mirrorlist_helpers`,
 //! and `mirrorlist_card`. Zero partial upgrades (`pacman -Sy <pkg>`) or blind `-Rns`.

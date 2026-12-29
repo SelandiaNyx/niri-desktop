@@ -14,20 +14,20 @@ use niridesk_design::{UiLocale as DesignLocale, validate_single_language_copy};
 use niridesk_ipc::{StudioTab, UiLocale};
 use niridesk_sys::{
     AuditSeverity, ConfigCategory, ConfigSnapshotMeta, HealthAuditItem, KernelModuleState,
-    KernelTunablesSnapshot, PacFileEntry, PacFileKind, SystemOpsError,
+    PacFileEntry, PacFileKind,
 };
 
 use super::backup_reset::localize_snapshot_title;
 use super::config_editor::{category_label, format_count_badge};
 use super::kernel_modules::{
-    format_loaded_modules_badge, format_module_state_badge, format_vm_readout, thp_badge_copy,
+    format_loaded_modules_badge, format_module_state_badge,
 };
 use super::pacnew_audit::{
     DoctorBundleSummary, audit_row_jump_target, ensure_tar_gz_extension,
     format_doctor_bundle_success, format_pac_count_badge, format_pac_kind_badge,
     format_pac_status_badge, parse_doctor_bundle_json, sanitize_audit_text, severity_badge_copy,
 };
-use super::{PolkitOpError, classify_polkit_error, format_hero_audit_badge, subtab_specs};
+use super::{format_hero_audit_badge, subtab_specs};
 use crate::domains::BadgeKind;
 
 /// Canonical 17 Unicode Bidi and invisible format characters (Trojan Source / UI-spoofing blocklist).
@@ -204,64 +204,11 @@ fn subtab_labels_categories_and_catalog_obey_single_locale_and_uniqueness() {
 }
 
 #[test]
-fn kernel_tunables_and_module_badges_cover_all_variants_and_boundaries() {
-    let snap_full = KernelTunablesSnapshot {
-        thp_enabled: "madvise".into(),
-        thp_defrag: "defer+madvise".into(),
-        vm_swappiness: Some(60),
-        vm_max_map_count: Some(1_048_576),
-        vm_vfs_cache_pressure: Some(50),
-        pacman_parallel_downloads: Some(10),
-        pacman_color_enabled: true,
-    };
-    let snap_none = KernelTunablesSnapshot {
-        thp_enabled: String::new(),
-        thp_defrag: String::new(),
-        vm_swappiness: None,
-        vm_max_map_count: None,
-        vm_vfs_cache_pressure: None,
-        pacman_parallel_downloads: None,
-        pacman_color_enabled: false,
-    };
-    let snap_max = KernelTunablesSnapshot {
-        thp_enabled: "always".into(),
-        thp_defrag: "never".into(),
-        vm_swappiness: Some(u32::MAX),
-        vm_max_map_count: Some(u64::MAX),
-        vm_vfs_cache_pressure: Some(0),
-        pacman_parallel_downloads: Some(0),
-        pacman_color_enabled: false,
-    };
-
+fn module_badges_cover_all_variants_and_boundaries() {
     for (loc, d_loc) in [
         (UiLocale::ZhCn, DesignLocale::ZhCn),
         (UiLocale::EnUs, DesignLocale::EnUs),
     ] {
-        let (txt, kind) = thp_badge_copy("madvise", loc);
-        assert!(matches!(kind, BadgeKind::Ok));
-        assert_eq!(validate_single_language_copy(d_loc, txt), Ok(()));
-
-        let (txt, kind) = thp_badge_copy("always", loc);
-        assert!(matches!(kind, BadgeKind::Warn));
-        assert_eq!(validate_single_language_copy(d_loc, txt), Ok(()));
-
-        let (txt, kind) = thp_badge_copy("never", loc);
-        assert!(matches!(kind, BadgeKind::Neutral));
-        assert_eq!(validate_single_language_copy(d_loc, txt), Ok(()));
-
-        for unknown in ["unavailable", "", "MADVISE", "\u{202E}evil"] {
-            let (txt, kind) = thp_badge_copy(unknown, loc);
-            assert!(matches!(kind, BadgeKind::Neutral));
-            assert_eq!(validate_single_language_copy(d_loc, txt), Ok(()));
-        }
-
-        for snap in [&snap_full, &snap_none, &snap_max] {
-            assert_eq!(
-                validate_single_language_copy(d_loc, &format_vm_readout(snap, loc)),
-                Ok(())
-            );
-        }
-
         for count in [0_usize, 1, 12, 140, usize::MAX] {
             assert_eq!(
                 validate_single_language_copy(d_loc, &format_count_badge(count, loc)),
@@ -465,24 +412,6 @@ fn sanitize_audit_text_strips_bidi17_controls65_collapses_ws18_and_caps_1024() {
     let capped_zh = sanitize_audit_text(&cjk_1025, "回退", "Fallback", UiLocale::ZhCn);
     assert_eq!(capped_zh.chars().count(), 1024);
     assert!(capped_zh.ends_with('…'));
-}
-
-#[test]
-fn classify_polkit_error_preserves_permission_vs_command_diagnostics() {
-    assert_eq!(
-        classify_polkit_error(SystemOpsError::PermissionDenied("cancelled".into())),
-        PolkitOpError::CancelledOrDenied("cancelled".into())
-    );
-    assert_eq!(
-        classify_polkit_error(SystemOpsError::CommandFailed("exit 1".into())),
-        PolkitOpError::Failed("command failed: exit 1".into())
-    );
-    let val_err = classify_polkit_error(SystemOpsError::Validation("bad syntax".into()));
-    assert!(matches!(val_err, PolkitOpError::Failed(msg) if msg.contains("bad syntax")));
-    let io_err = classify_polkit_error(SystemOpsError::Io(std::io::Error::other(
-        "permission refused",
-    )));
-    assert!(matches!(io_err, PolkitOpError::Failed(msg) if msg.contains("permission refused")));
 }
 
 #[test]

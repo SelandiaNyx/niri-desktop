@@ -71,7 +71,7 @@ NiriDesk/
 │   │       ├── http_client.rs    # 共享纯 Rust reqwest + rustls 协议钉扎有界客户端
 │   │       ├── flatpak_containers/ # Flatseal 风格 Flatpak 用户权限覆写、Live Docker/Podman 容器控制与 Waydroid 应用启动器
 │   │       ├── device_tree/      # 零子进程 PCIe/IOMMU & USB 设备树、零 PII 脱敏诊断报告与统一单应用启动配方 (app_launch_profiles.json)
-│   │       ├── arch_mirrors_bundle/ # Arch mirrorlist 有界延迟测速、隔离 61-niridesk-user-env.conf 与防 Tar-Slip 便携 .tar.gz 迁移包
+│   │       ├── arch_mirrors_bundle/ # 核对实际使用的镜像，按需测速和审阅排序、隔离 61-niridesk-user-env.conf 与防 Tar-Slip 便携 .tar.gz 迁移包
 │   │       ├── aur_onboarding/   # 本地外部包清单、按勾选项联网检查、社区助手构建文件审阅与偏好设置
 │   │       ├── fcitx5_manager/   # 官方 Arch Fcitx5 套装 Polkit 一键安装、输入法排序/热键/候选框/云拼音无损配置与 Electron Wayland IME 隔离区块
 │   │       ├── terminal_config/  # 多终端动态发现 (Alacritty/Foot/Kitty/Ghostty/WezTerm/Konsole)、Mod+Return 默认终端切换与独立覆写文件治理
@@ -87,7 +87,7 @@ NiriDesk/
 │   │       ├── hardware_control/ # 全系统 hwmon 温度/风扇矩阵、USB 防休眠断连 udev、电池充电上限、logind 电源策略与 ZRAM/oomd/fstrim
 │   │       ├── audio_guard/      # 通用 >= 96 kHz USB 等比 ALSA 余量 & Wine/游戏 512/48000 防爆音底线
 │   │       ├── autostart/        # 4 子模块：XDG 自启管理、动态 UFW/firewalld、容器服务 Polkit 控制、安全包维护命令
-│   │       ├── kernel_tunables/  # THP madvise、sysctl VM/游戏预设、/etc/pacman.conf 无损修补与 Polkit 写回
+│   │       ├── kernel_tunables/  # 分开审阅、应用和撤销内存当前值与启动设置
 │   │       ├── net_control/      # 4 子模块：双栈多网卡 IP/网关/DNS 探测、5 档 NM 一键 DNS 预设、SSH/Tailscale/Portal 控制
 │   │       ├── process_ctrl/     # /proc 深度检视、nice/pkexec niridesk-scheduler、SIGSTOP/SIGCONT 挂起恢复
 │   │       ├── system_identity/  # OS/内核/主机名/NTP 校时 + 独立 conf/custom-binds.kdl 视觉快捷键管理
@@ -110,7 +110,7 @@ NiriDesk/
 │   ├── conf/              # 分布式解耦配置：环境/自启/输入(默认 Adwaita 光标)/外观/工作区/窗口/游戏/binds/*.kdl、custom-binds.kdl、custom-window-rules.kdl、local.kdl；机器本地文件 display-settings.kdl/render-guard.kdl/xe-vrr-matches.conf 已 git-ignore 并附带 *.example 模板
 │   ├── scripts/           # 零 Python 脚本：desktop (POSIX sh)、start-session、gpu-run (复用 tools/lib-gpu-topology.sh，NVIDIA offload 省略 DRI_PRIME)
 │   └── theme/             # niridesk-design 同步生成的 theme.kdl 与 alacritty.toml
-├── systemd/               # 用户单元与可选系统模板（greetd / 仅鼠标 HID 的 65-niridesk-rgb.rules / tmpfiles THP madvise / snapper 重试 / zram 50-niridesk.conf 引导）
+├── systemd/               # 用户单元、可选登录器模板和未激活的设备权限、内存与快照清理示例
 ├── portals/               # xdg-desktop-portal-gnome 优先并显式固定 FileChooser=gtk;、回退 wlr + gtk 的门户路由配置
 ├── tools/                 # lib-gpu-topology.sh (共享 PCI GPU 拓扑分类库)、niri-render-guard.sh (通用 PCI 拓扑守护) 与 system_optimize.sh (包清理审计)
 ├── packages.txt           # 官方仓库必需包与可选套装，外接屏调光、文字识别按需安装，零必需 AUR 包
@@ -190,7 +190,7 @@ NiriDesk/
 
 ## 5. All-in-One Studio 11 页控制中枢 (`niridesk-studio`)
 
-0. **系统总览首页 (`Home`，默认落地页)**：**新手 5 项就绪引导清单 (`home-onboarding`：AUR 助手 / 镜像源 / Fcitx5 输入法 / 默认终端 / 过期软件包，5/5 全通自动收起为单行绿带)**、整机硬件与系统概览、基于 7 层体检的**一键修复**（透明大页、USB 防爆音护盾、主机防火墙，均二次确认并经 Polkit 鉴权）、**有界 `.pacnew`/`.pacsave` 注意力横幅（一键跳转 Domain 10 处理）**与无线电量修复条、2×4 快捷控制磁贴 + **4 磁贴实时 Wave 1–2 子系统遥测条（`VPN`/`系统代理`/`Echo-Cancel`/`Systemd 定时器`）**，以及 2×2 快速直达工作台；左侧导航按「日常体验 / 连接与性能 / 系统与底层」分组呈现。
+0. **系统总览首页 (`Home`，默认落地页)**：**新手 5 项就绪引导清单 (`home-onboarding`：AUR 助手 / 镜像源 / Fcitx5 输入法 / 默认终端 / 过期软件包，5/5 全通自动收起为单行绿带)**、整机硬件与系统概览、按体检结果显示建议，内存参数由「配置」页单独审阅和撤销、**有界 `.pacnew`/`.pacsave` 注意力横幅（一键跳转 Domain 10 处理）**与无线电量修复条、2×4 快捷控制磁贴 + **4 磁贴实时 Wave 1–2 子系统遥测条（`VPN`/`系统代理`/`Echo-Cancel`/`Systemd 定时器`）**，以及 2×2 快速直达工作台；左侧导航按「日常体验 / 连接与性能 / 系统与底层」分组呈现。
 
 1. **外观与主题 (`Appearance`，5 分段子标签：主题与配色 / 侧栏、语言与动效 / 字体、图标与生态同步 / 系统身份、账户与登录 / 终端与外壳)**：三大几何原型、19 套 WCAG AAA 深浅预设、护眼模式、**Spatial Glass v2 侧栏形态与独立遥测岛开关**、**Phase 2 舞台驻留策略与 GTK4 渲染器偏好**、四向侧栏停靠边、界面语言、透明度与字号缩放、**Fontconfig UI/等宽/Nerd Font 字体与 XDG 图标/光标主题大小**、11 目标跨生态主题同步、系统身份 / RFC-1123 主机名 / NTP 校时 / 双时区时钟、账户 `chsh` 与一键同步 `greetd` 登录壁纸，以及 **专属「终端与外壳」工作台 (`appearance-terminal`：跨 Alacritty / Foot / Kitty / Ghostty / WezTerm 切换默认 `Mod+Return` 终端、实时微缩终端预览、排版/透明度/内边距/光标/回滚/响铃/主题同步隔离覆写与登录 Shell / Starship 状态)**。
 2. **壁纸与动态工坊 (`Wallpapers`，4 分段子标签：壁纸画廊 / 画面与交互参数 / 播放列表与定时 / 多屏分配与智能策略)**：本地 `~/Pictures/Wallpapers` (SHA-256 去重导入) + Steam Workshop `431960` 资源库扫描、96 张缩略图 LRU 缓存、多分辨率适配与动态场景 `project.json` 交互参数、队列管理与定时/**播完 EOF 切换**、**动态多显示器逐屏壁纸与填充覆盖 (`outputs.<connector>`)**、全屏遮挡自动暂停及 PipeWire/游戏智能静音。

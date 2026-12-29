@@ -41,8 +41,6 @@
 
     fn sample_mirrors(https_enabled: bool) -> ArchMirrorlistDocument {
         ArchMirrorlistDocument {
-            raw_lines: Vec::new(),
-            line_mirror_ids: Vec::new(),
             entries: vec![ArchMirrorEntry {
                 id: 0,
                 url: if https_enabled {
@@ -51,13 +49,11 @@
                     "http://mirror.example.org/archlinux/$repo/os/$arch".to_string()
                 },
                 enabled: https_enabled,
-                region_header: None,
-                comment_header: None,
                 rtt_ms: None,
                 probe_status: MirrorProbeStatus::Untested,
-                probe_detail: None,
             }],
-            source_exists: true,
+            repositories:vec!["core".into()],
+            issue:None,
         }
     }
 
@@ -398,17 +394,13 @@
             id,
             url: url.to_string(),
             enabled,
-            region_header: None,
-            comment_header: None,
             rtt_ms: None,
             probe_status: MirrorProbeStatus::Untested,
-            probe_detail: None,
         };
         let mk_doc = |entries, source_exists| ArchMirrorlistDocument {
-            raw_lines: Vec::new(),
-            line_mirror_ids: Vec::new(),
             entries,
-            source_exists,
+            repositories:if source_exists{vec!["core".into()]}else{vec![]},
+            issue:None,
         };
         for loc in UiLocale::ALL {
             for (url, enabled, exists, expected) in [
@@ -435,6 +427,9 @@
                 ],
                 true,
             );
+            let mut opaque=mixed.clone();
+            opaque.issue=Some(niridesk_sys::MirrorIssue::UnsupportedConfig);
+            assert_eq!(evaluate_mirrorlist_check(&opaque,loc).status,OnboardingCheckStatus::NeedsSetup);
             let mixed_item = evaluate_mirrorlist_check(&mixed, loc);
             assert_eq!(mixed_item.status, OnboardingCheckStatus::Ready);
             assert!(mixed_item.detail.contains('2'));
@@ -637,4 +632,3 @@
             assert!(two_items.badge_text.contains("1/2"));
         }
     }
-

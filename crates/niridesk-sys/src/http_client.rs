@@ -1,28 +1,14 @@
-//! Shared pure-Rust `reqwest` + `rustls` HTTP client builder with strict scheme pinning
-//! (`http`/`https` or `https`-only across both initial requests and redirects), SSRF metadata
-//! guards, canonical 17-char Unicode Bidi sanitization helpers, and bounded timeouts.
-//!
-//! - **What this file owns**:
-//!   - [`is_bidi_format_char`] & [`sanitize_single_line`]: canonical Bidi/control text sanitizers.
-//!   - [`validate_strict_port`] & [`is_blocked_metadata_host`]: host/port SSRF guards.
-//!   - [`validate_http_url_scheme`]: validates scheme, credentials, Bidi/control, and host safety.
-//!   - [`build_http_client`]: builds a TLS 1.2+, bounded-timeout, redirect-pinned `reqwest::Client`.
-//! - **Explicitly does NOT own**: Domain-specific retry/RFC1918 policies (`ai.rs`), mirror ranking
-//!   (`speedtest.rs`), or AUR deprecation classification (`deprecated_rpc.rs`).
-//! - **Safety & security boundaries**: Mirrors `curl -q --disable --proto =... --proto-redir =...`:
-//!   never reads `~/.curlrc`, rejects `file://`/`ftp://`/`gopher://`, blocks HTTPS->HTTP downgrades,
-//!   blocks cloud metadata / link-local / non-canonical IPv4 targets, refuses embedded credentials,
-//!   and caps redirects at 5 hops. Loopback (`127.0.0.1`, `[::1]`) stays allowed for local tests and
-//!   LAN Arch caches.
-
+//! Shared URL/SSRF guards and non-redirecting Rustls clients. AUR package
+//! lookups and explicit mirror header checks cannot follow a redirect, even
+//! to another HTTPS site. Only mirrors pin public DNS answers and opt out
+//! of proxies. This file does not configure AI endpoints or store commands.
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
-use reqwest::redirect::{Attempt, Policy};
+use reqwest::redirect::Policy;
 use reqwest::tls::Version;
 use reqwest::{Client, Url};
 
-const MAX_HTTP_REDIRECTS: usize = 5;
 const MAX_HTTP_URL_LEN: usize = 2048;
 const ALIBABA_METADATA_IPV4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
 const AWS_EC2_METADATA_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
@@ -191,38 +177,6 @@ pub(crate) fn is_blocked_metadata_host(raw_host: &str) -> bool {
     is_non_canonical_ipv4_literal(&unbracketed)
 }
 
-fn check_redirect_url(
-    attempt_url: &Url,
-    previous: &[Url],
-    https_only: bool,
-) -> Result<(), &'static str> {
-    if previous.len() >= MAX_HTTP_REDIRECTS {
-        return Err("too many HTTP redirects");
-    }
-    let scheme = attempt_url.scheme();
-    let allowed = if https_only {
-        scheme == "https"
-    } else {
-        scheme == "http" || scheme == "https"
-    };
-    if !allowed {
-        return Err("redirect to disallowed URL scheme");
-    }
-    if !https_only && scheme == "http" && previous.iter().any(|u| u.scheme() == "https") {
-        return Err("redirect HTTPS downgrade rejected");
-    }
-    if !attempt_url.username().is_empty() || attempt_url.password().is_some() {
-        return Err("redirect with embedded credentials rejected");
-    }
-    let Some(host) = attempt_url.host_str().filter(|h| !h.is_empty()) else {
-        return Err("redirect missing target host");
-    };
-    if is_blocked_metadata_host(host) {
-        return Err("redirect target host blocked by SSRF policy");
-    }
-    Ok(())
-}
-
 /// Validate that `raw_url` parses cleanly, uses an allowed HTTP(S) scheme, and avoids
 /// Bidi/control chars, backslashes, embedded credentials, non-canonical IPv4, and metadata hosts.
 pub(crate) fn validate_http_url_scheme(raw_url: &str, https_only: bool) -> Result<Url, String> {
@@ -293,45 +247,21 @@ pub(crate) fn validate_http_url_scheme(raw_url: &str, https_only: bool) -> Resul
     Ok(parsed)
 }
 
-/// Build a pure-Rust `reqwest` + `rustls` client with TLS 1.2+ floor, bounded timeouts,
-/// and strict redirect scheme/downgrade/SSRF/credential pinning.
-pub(crate) fn build_http_client(
-    https_only: bool,
-    connect_timeout: Duration,
-    request_timeout: Option<Duration>,
-) -> Result<Client, reqwest::Error> {
-    let redirect_policy = Policy::custom(move |attempt: Attempt| {
-        match check_redirect_url(attempt.url(), attempt.previous(), https_only) {
-            Ok(()) => attempt.follow(),
-            Err(msg) => attempt.error(msg),
-        }
-    });
-
-    build_client(https_only, connect_timeout, request_timeout, redirect_policy)
-}
-
-/// A disclosed destination (e.g. the AUR package lookup) cannot delegate a request
-/// containing user-selected package names to another origin. Reject every redirect.
-pub(crate) fn build_direct_https_client(timeout: Duration) -> Result<Client, reqwest::Error> {
-    build_client(true, timeout, Some(timeout), Policy::none())
-}
-
-fn build_client(
-    https_only: bool,
-    connect_timeout: Duration,
-    request_timeout: Option<Duration>,
-    redirect_policy: Policy,
-) -> Result<Client, reqwest::Error> {
-    let mut builder = Client::builder()
+/// Shared transport settings only. Callers that disclose package names
+/// and checked mirror origins must not delegate to a second destination.
+pub(crate) fn direct_https_builder(timeout: Duration) -> reqwest::ClientBuilder {
+    Client::builder()
         .user_agent("NiriDesk/0.2")
         .min_tls_version(Version::TLS_1_2)
-        .https_only(https_only)
-        .connect_timeout(connect_timeout)
-        .redirect(redirect_policy);
-    if let Some(timeout) = request_timeout {
-        builder = builder.timeout(timeout).read_timeout(timeout);
-    }
-    builder.build()
+        .https_only(true)
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .read_timeout(timeout)
+        .redirect(Policy::none())
+}
+
+pub(crate) fn build_direct_https_client(timeout: Duration) -> Result<Client, reqwest::Error> {
+    direct_https_builder(timeout).build()
 }
 
 #[cfg(test)]
@@ -355,19 +285,16 @@ mod tests {
         assert!(validate_http_url_scheme("https://[::ffff:169.254.169.254]/", true).is_err());
         assert!(validate_http_url_scheme("https://metadata.google.internal./", true).is_err());
         assert!(validate_http_url_scheme("https://example.org:+443/", true).is_err());
-        assert!(build_http_client(true, Duration::from_secs(3), Some(Duration::from_secs(5))).is_ok());
-
-        let https_prev = vec![Url::parse("https://mirror.example.org/core.db").unwrap()];
-        let http_next = Url::parse("http://mirror.example.org/core.db").unwrap();
-        assert!(check_redirect_url(&http_next, &https_prev, false).is_err());
-        let cred_next = Url::parse("https://u:p@mirror.example.org/core.db").unwrap();
-        assert!(check_redirect_url(&cred_next, &https_prev, true).is_err());
-        let meta_next = Url::parse("https://100.100.100.200/latest").unwrap();
-        assert!(check_redirect_url(&meta_next, &https_prev, true).is_err());
-        let ok_next = Url::parse("https://cdn.example.org/core.db").unwrap();
-        assert!(check_redirect_url(&ok_next, &https_prev, true).is_ok());
-        let too_many: Vec<Url> = (0..MAX_HTTP_REDIRECTS).map(|_| ok_next.clone()).collect();
-        assert!(check_redirect_url(&ok_next, &too_many, true).is_err());
+        assert!(build_direct_https_client(Duration::from_secs(3)).is_ok());
+        for bad in [
+            "http://mirror.example.org/core.db",
+            "https://u:p@mirror.example.org/core.db",
+            "https://100.100.100.200/latest",
+            "https://metadata.goog/latest",
+        ]{
+            assert!(validate_http_url_scheme(bad,true).is_err());
+        }
+        assert!(validate_http_url_scheme("https://cdn.example.org/core.db",true).is_ok());
 
         let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
         assert_eq!(sanitize_single_line(&format!("a\t{bidi_all}b\n\x1bc"), 16), "a b c");
@@ -419,9 +346,6 @@ mod tests {
         assert!(validate_http_url_scheme("https://[64:ff9b::169.254.169.254]/", true).is_err());
         assert!(validate_http_url_scheme("https://[64:ff9b::0.0.0.1]/", true).is_err());
 
-        // Redirect from HTTPS to loopback HTTP is still rejected as a downgrade.
-        let https_prev = vec![Url::parse("https://mirror.example.org/core.db").unwrap()];
-        let http_lo6 = Url::parse("http://[::1]:8080/core.db").unwrap();
-        assert!(check_redirect_url(&http_lo6, &https_prev, false).is_err());
+        assert!(validate_http_url_scheme("http://[::1]:8080/core.db",true).is_err());
     }
 }

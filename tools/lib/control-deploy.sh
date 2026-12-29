@@ -121,105 +121,28 @@ print_system_cutover() {
         system_helper_status "${helper}" "/usr/local/bin/${helper}" "/usr/bin/${helper}" ||
             helpers_current=false
     done
-    local entries=(
-        "/etc/udev/rules.d/65-niridesk-rgb.rules|${root}/systemd/udev/65-niridesk-rgb.rules|0644|udev-rgb"
-        "/etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf|${root}/systemd/system/snapper-cleanup-retry.conf|0644|snapper-dropin"
-        "/etc/tmpfiles.d/99-niridesk-thp-madvise.conf|${root}/systemd/tmpfiles/99-niridesk-thp-madvise.conf|0644|thp-tmpfiles"
-    )
+    if "${helpers_current}"; then
+        printf '  %s\n' "$(msg_tr 'System helpers are available.' '系统助手已就绪。')"
+    fi
 
-    local manual_cmds=()
-    local needs_udev_reload=false
-    local needs_systemd_reload=false
-    local needs_tmpfiles_apply=false
-    local entry dest src mode tag rest quoted_src quoted_dest
-    for entry in "${entries[@]}"; do
-        dest="${entry%%|*}"
-        rest="${entry#*|}"
-        src="${rest%%|*}"
-        rest="${rest#*|}"
-        mode="${rest%%|*}"
-        tag="${rest#*|}"
+    # These templates are examples. Copying one over a host file could
+    # discard a local policy or grant device access at the next hotplug.
+    printf '  %s\n' "$(msg_tr 'Device permissions, Bluetooth settings and snapshot cleanup stay under the existing system policy.' '设备权限、蓝牙设置与快照清理沿用现有系统策略。')"
 
-        printf -v quoted_src '%q' "${src}"
-        printf -v quoted_dest '%q' "${dest}"
-
-        if [[ ! -e "${dest}" && ! -L "${dest}" ]]; then
-            printf '  [not installed] %s (template: %s)\n' "${dest}" "${src#"${root}/"}"
-            manual_cmds+=("sudo install -Dm${mode} ${quoted_src} ${quoted_dest}")
-            case "${tag}" in
-                udev-rgb) needs_udev_reload=true ;;
-                snapper-dropin) needs_systemd_reload=true ;;
-                thp-tmpfiles) needs_tmpfiles_apply=true ;;
-            esac
-        elif [[ -r "${dest}" ]]; then
-            if [[ -r "${src}" ]]; then
-                if cmp -s -- "${src}" "${dest}"; then
-                    printf '  [ok] %s (matches repo)\n' "${dest}"
-                else
-                    printf '  [differs] %s (differs from %s)\n' "${dest}" "${src#"${root}/"}"
-                    manual_cmds+=("sudo install -Dm${mode} ${quoted_src} ${quoted_dest}")
-                    case "${tag}" in
-                        udev-rgb) needs_udev_reload=true ;;
-                        snapper-dropin) needs_systemd_reload=true ;;
-                        thp-tmpfiles) needs_tmpfiles_apply=true ;;
-                    esac
-                fi
-            else
-                printf '  [installed] %s (source not built yet: %s)\n' "${dest}" "${src#"${root}/"}"
-            fi
-        else
-            printf '  [installed] %s (present; unreadable without root)\n' "${dest}"
+    # Deployment never changes these files. Use the same UI path for
+    # absent and customized policies, including distribution overrides.
+    printf '  %s\n' "$(msg_tr 'Review memory policy under Configuration and compressed swap under Storage in Studio.' '可在设置中心的「配置」查看内存策略，在「存储」查看压缩交换区。')"
+    local policy
+    for policy in /etc/tmpfiles.d/99-niridesk-thp-madvise.conf /etc/sysctl.d/99-niridesk-studio.conf \
+        /etc/systemd/zram-generator.conf.d/50-niridesk.conf /etc/systemd/zram-generator.conf; do
+        if [[ -e "${policy}" || -L "${policy}" ]]; then
+            printf '  [%s] %s\n' "$(msg_tr 'present' '已存在')" "${policy}"
         fi
     done
-
-    if (( ${#manual_cmds[@]} > 0 )); then
-        printf '%s\n' "$(msg_tr '  [guide] Manual sudo cutover commands (review before running):' '  [指引] 可按需手动执行的系统级安装命令（不会自动执行）：')"
-        local cmd
-        for cmd in "${manual_cmds[@]}"; do
-            printf '    %s\n' "${cmd}"
-        done
-        if "${needs_udev_reload}"; then
-            printf '    sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb\n'
-        fi
-        if "${needs_systemd_reload}"; then
-            printf '    sudo systemctl daemon-reload\n'
-        fi
-        if "${needs_tmpfiles_apply}"; then
-            printf '    sudo systemd-tmpfiles --create /etc/tmpfiles.d/99-niridesk-thp-madvise.conf\n'
-        fi
-    elif "${helpers_current}"; then
-        printf '  %s\n' "$(msg_tr 'All optional system-level cutover files are deployed and up to date.' '所有可选系统级文件均已部署且与仓库一致。')"
-    fi
-
-    # Additional bootstrap/Studio-managed system tunables (read-only status; never overwritten blindly).
-    printf '%s\n' "$(msg_tr '  [info] Additional Studio/bootstrap system drop-ins (read-only):' '  [信息] Studio / bootstrap 管理的扩展系统 drop-in（只读）：')"
-    if [[ -e /etc/systemd/zram-generator.conf.d/50-niridesk.conf ]]; then
-        printf '  [ok] /etc/systemd/zram-generator.conf.d/50-niridesk.conf (Studio isolated ZRAM drop-in present)\n'
-    elif [[ -e /etc/systemd/zram-generator.conf ]]; then
-        printf '  [legacy] /etc/systemd/zram-generator.conf present (consider migrating to /etc/systemd/zram-generator.conf.d/50-niridesk.conf via Studio)\n'
-    else
-        printf '  [not configured] /etc/systemd/zram-generator.conf.d/50-niridesk.conf (configure in Studio -> Storage & Services or ./bootstrap.sh)\n'
-    fi
 
     # Direct install commands would omit the login preflight. Keep the
     # status screen read-only and point to the in-app rule diagnostics.
     printf '  %s\n' "$(msg_tr 'Login takeover requires an explicit installer choice and preflight. Authentication files are preserved. Review login keyring rules in Studio under Packages & Security.' '安装时须单独选择并检查登录器，认证文件保持原样。可在「软件包与安全」查看登录密钥环规则。')"
-
-    if [[ -e /etc/sysctl.d/99-niridesk-studio.conf ]]; then
-        printf '  [ok] /etc/sysctl.d/99-niridesk-studio.conf (Studio VM/gaming sysctl drop-in present)\n'
-    else
-        printf '  [not configured] /etc/sysctl.d/99-niridesk-studio.conf (configure in Studio -> Performance & Gaming or ./bootstrap.sh)\n'
-    fi
-
-    if [[ -r /etc/bluetooth/main.conf ]]; then
-        if grep -Eq '^[[:space:]]*Experimental[[:space:]]*=[[:space:]]*true' /etc/bluetooth/main.conf; then
-            printf '  [ok] /etc/bluetooth/main.conf (Experimental = true enabled for Bluetooth GATT battery reporting)\n'
-        else
-            printf '  [info] /etc/bluetooth/main.conf (Experimental = true not active; enable in Studio -> Network & Remote -> Bluetooth if desired)\n'
-        fi
-    else
-        printf '  [info] /etc/bluetooth/main.conf (not present or unreadable)\n'
-    fi
 }
 
 # System helpers are verified after the workspace build, never linked to

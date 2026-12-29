@@ -88,15 +88,6 @@ pub use crate::hardware_control::{
     set_battery_charge_threshold_via_polkit, set_usb_no_autosuspend_via_polkit,
     toggle_system_maintenance_unit_via_polkit, validate_battery_name, validate_usb_hex_id,
 };
-pub use crate::kernel_tunables::{
-    KernelTunablesSnapshot, PACMAN_CONF_PATH, SYSCTL_STUDIO_PATH, THP_TMPFILES_PATH,
-    apply_pacman_options_via_polkit, apply_thp_mode_via_polkit, apply_vm_tunables_via_polkit,
-    build_pacman_polkit_args, build_sysctl_polkit_args, build_thp_polkit_args,
-    parse_pacman_conf_options, parse_thp_active_token, patch_pacman_conf_options,
-    probe_kernel_tunables, probe_kernel_tunables_at, render_sysctl_studio_conf,
-    render_thp_tmpfiles_conf, validate_pacman_parallel_downloads, validate_thp_mode,
-    validate_vm_tunables,
-};
 pub use crate::net_advanced::{
     CustomHostEntry, ETC_HOSTS_PATH, HOSTS_BEGIN_MARKER, HOSTS_END_MARKER, HostsEntriesSnapshot,
     NmSavedConnection, PROXY_DROPIN_REL_PATH, SystemProxyConfig, WireGuardInterfaceInfo,

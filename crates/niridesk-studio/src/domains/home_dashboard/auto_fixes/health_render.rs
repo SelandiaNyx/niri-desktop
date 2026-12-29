@@ -18,7 +18,7 @@ use niridesk_design::tr;
 use niridesk_ipc::{StudioTab, UiLocale};
 use niridesk_sys::{
     AuditSeverity, HealthAuditItem, SystemHealthAuditReport, SystemOpsError,
-    WirelessBatterySnapshot, apply_audio_xrun_guard, apply_thp_mode_via_polkit,
+    WirelessBatterySnapshot, apply_audio_xrun_guard,
     detect_installed_host_firewall, run_seven_layer_health_audit, toggle_host_firewall_via_polkit,
 };
 
@@ -462,7 +462,6 @@ fn run_fix(ctx: &HealthCtx, fix: HomeFix, btn: &gtk4::Button) {
             &ctx_c.runtime,
             async move {
                 let res: Result<(), SystemOpsError> = match fix {
-                    HomeFix::ThpMadvise => apply_thp_mode_via_polkit("madvise").await,
                     HomeFix::AudioXrunGuard => apply_audio_xrun_guard(true).await.map(|_| ()),
                     HomeFix::HostFirewall => {
                         tokio::task::spawn_blocking(|| toggle_host_firewall_via_polkit(true))

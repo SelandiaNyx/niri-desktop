@@ -257,7 +257,7 @@ pub(crate) fn is_safe_systemd_unit_name(unit: &str) -> bool {
 
 pub(crate) use config_manager::{
     SPEC_ID_MODPROBE_BLACKLIST, SPEC_ID_MODULES_LOAD, create_config_backup_bytes,
-    run_pkexec_args, validate_ini_or_conf_text, validate_jsonc_text, validate_staged_polkit_file,
+    validate_ini_or_conf_text, validate_jsonc_text, validate_staged_polkit_file,
     write_staged_polkit_file,
 };
 

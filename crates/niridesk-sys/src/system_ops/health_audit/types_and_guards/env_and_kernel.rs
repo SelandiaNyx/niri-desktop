@@ -2,7 +2,7 @@
 //! Intel Xe PSR guard probe.
 //!
 //! - **What this file owns**: `parse_transparent_hugepage_mode`,
-//!   `read_transparent_hugepage_mode_from`, `read_transparent_hugepage_mode`,
+//!   `read_transparent_hugepage_mode`,
 //!   `SessionEnvAudit`, `inspect_session_env_dropins`, and `has_active_xe_psr_guard`.
 //! - **Safety & degradation boundary**: Strictly read-only bounded reads. THP follows kernel
 //!   `/sys/*` symlinks without `O_NOFOLLOW`; `environment.d` drop-ins reject symlinked parent
@@ -19,37 +19,29 @@ use crate::system_ops::config_manager::{
     validate_proxy_env_dropin_text, validate_user_env_dropin_text,
 };
 
-pub(super) const MAX_THP_READ_BYTES: usize = 4 * 1024;
 const MAX_PROC_CMDLINE_BYTES: usize = 64 * 1024;
 const MAX_MODPROBE_SCAN_ENTRIES: usize = 256;
 const MAX_MODPROBE_LINES_PER_FILE: usize = 4096;
 
-/// Parse `/sys/kernel/mm/transparent_hugepage/enabled` (e.g. `always [madvise] never`)
-/// into a canonical active mode token.
-pub(in crate::system_ops::health_audit) fn parse_transparent_hugepage_mode(raw: &str) -> &'static str {
-    for token in raw.split_whitespace() {
-        if let Some(active) = token.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            return match active {
-                "always" => "always",
-                "madvise" => "madvise",
-                "never" => "never",
-                _ => "unknown",
-            };
-        }
+// Use exactly the same bounded, mount-checked observation as Studio.
+fn mode(reading: std::io::Result<niridesk_config::memory::live::Reading>) -> &'static str {
+    match reading.as_ref().ok().map(|v| v.value()) {
+        Some("madvise") => "madvise",
+        Some("always") => "always",
+        Some("never") => "never",
+        _ => "unavailable",
     }
-    "unavailable"
-}
-
-/// Read THP mode from `path` using bounded (`<= 4 KiB`) `O_NONBLOCK` I/O without `O_NOFOLLOW`
-/// so kernel `/sys/*` symlinks resolve cleanly while rejecting oversized or non-regular files.
-pub(super) fn read_transparent_hugepage_mode_from(path: &Path) -> &'static str {
-    crate::fs_safe::read_string_bounded_strict(path, MAX_THP_READ_BYTES, false)
-        .map(|s| parse_transparent_hugepage_mode(&s))
-        .unwrap_or("unavailable")
 }
 
 pub(in crate::system_ops::health_audit) fn read_transparent_hugepage_mode() -> &'static str {
-    read_transparent_hugepage_mode_from(Path::new("/sys/kernel/mm/transparent_hugepage/enabled"))
+    use niridesk_config::memory::{Field, kernel};
+    mode(kernel::observe(Field::Enabled))
+}
+
+#[cfg(test)]
+pub(in crate::system_ops::health_audit) fn parse_transparent_hugepage_mode(raw: &str) -> &'static str {
+    use niridesk_config::memory::{Field, live::Reading};
+    mode(Reading::parse(Field::Enabled, (1, 2), raw, None))
 }
 
 #[derive(Debug, Default)]

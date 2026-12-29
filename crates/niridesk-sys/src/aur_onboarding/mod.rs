@@ -43,7 +43,6 @@ pub use interactive::{CommunityBuild, build_aur_package_command};
 pub use recipe::{HelperRecipe, review_aur_helper};
 pub use region_mirrors::{
     MirrorPresetUrl, MirrorRegionPreset, MirrorRegionPresetSpec, curated_mirror_region_presets,
-    merge_mirror_preset_into_doc,
 };
 
 pub(super) const PACMAN_LOCAL_DB_PATH: &str = "/var/lib/pacman/local";

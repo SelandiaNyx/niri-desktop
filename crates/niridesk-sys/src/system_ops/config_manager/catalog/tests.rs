@@ -24,14 +24,14 @@ static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const EXPECTED_NIRI_STATIC_COUNT: usize = 14;
 const EXPECTED_APP_STATIC_COUNT: usize = 18;
-const EXPECTED_ETC_STATIC_COUNT: usize = 13;
+const EXPECTED_ETC_STATIC_COUNT: usize = 14;
 const EXPECTED_TOTAL_STATIC_COUNT: usize =
     EXPECTED_NIRI_STATIC_COUNT + EXPECTED_APP_STATIC_COUNT + EXPECTED_ETC_STATIC_COUNT;
 
 const _: () = {
     assert!(MAX_DYNAMIC_ETC_ENTRIES_PER_DIR > 0);
     assert!(MAX_DYNAMIC_ETC_SCAN_ITEMS >= MAX_DYNAMIC_ETC_ENTRIES_PER_DIR);
-    assert!(EXPECTED_TOTAL_STATIC_COUNT == 45);
+    assert!(EXPECTED_TOTAL_STATIC_COUNT == 46);
 };
 
 struct TempCatalogFixture {
@@ -162,7 +162,7 @@ fn catalog_static_entries_have_exact_counts_unique_ids_and_bilingual_fields() {
     const {
         assert!(EXPECTED_NIRI_STATIC_COUNT == 14);
         assert!(EXPECTED_APP_STATIC_COUNT == 18);
-        assert!(EXPECTED_ETC_STATIC_COUNT == 13);
+        assert!(EXPECTED_ETC_STATIC_COUNT == 14);
     }
 
     let fx = TempCatalogFixture::new("static");
