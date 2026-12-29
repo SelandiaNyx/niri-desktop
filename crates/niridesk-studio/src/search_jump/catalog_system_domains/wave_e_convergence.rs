@@ -15,11 +15,11 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
     StaticCardSpec {
         tab: StudioTab::StorageServices,
         card_id: "storage-snapper-coredump",
-        zh: "快照差异恢复与崩溃记录",
-        en: "Snapshot Diff Restore & Crash Inspector",
-        sub_zh: "对比 Btrfs Snapper 快照差异并安全恢复单文件，审阅与清理 systemd-coredump 崩溃转储",
-        sub_en: "Diff Btrfs Snapper snapshots for single-file restore and inspect or vacuum systemd-coredump records",
-        kw: "snapper diff restore undochange coredump coredumpctl crash vacuum 快照差异 单文件恢复 崩溃记录 崩溃转储",
+        zh: "快照恢复与崩溃记录",
+        en: "Snapshots and crash records",
+        sub_zh: "比较快照差异，恢复或撤销受管配置，检查并逐项删除本账户的崩溃转储",
+        sub_en: "Compare snapshots, recover or undo managed settings, and review or remove a single crash dump for this account",
+        kw: "snapper btrfs diff restore undo coredump coredumpctl crash 快照差异 单文件恢复 撤销配置 崩溃记录 崩溃转储",
     },
     StaticCardSpec {
         tab: StudioTab::Appearance,

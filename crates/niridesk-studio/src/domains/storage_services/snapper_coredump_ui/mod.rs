@@ -1,121 +1,90 @@
-//! Card `"storage-snapper-coredump"` — Btrfs Snapper file-level diff & single-file restore
-//! plus `systemd-coredump` crash black-box inspector & vacuum.
-//!
-//! - **Submodule layout**:
-//!   - `layout.rs` — Static card widget tree and summary tiles.
-//!   - `sanitize.rs` — Whitespace-first Bidi/control sanitization and localized formatters.
-//!   - `snapper_list.rs` — Config selector, snapshot rows, diff loader, and Polkit restore UI.
-//!   - `coredump_list.rs` — Collapsible crash inspector and sanitized clipboard copy action.
-//!   - `actions.rs` — Top-level dropdown, refresh, cleanup, and vacuum signal wiring.
-//!   - `tests.rs` — Pure host-independent unit tests for sanitization and copy hygiene.
-//! - **Explicitly does NOT own**: Bootloader default kernel switching or snapshot creation
-//!   (`boot_kernels/`) or privileged backend helpers (`niridesk-sys::os_convergence::snapper_coredump`).
-//! - **Safety & degradation boundaries**: Protected auth/boot files are blocked in `niridesk-sys`;
-//!   destructive restores/vacuums require `confirm_destructive` and respect `read_only_mode`;
-//!   `do_refresh` captures only `WeakRef` widgets to avoid Rc/GTK cycles; card registration
-//!   (`register_card_in_subtab("storage-snapper-coredump", ...)`) lives in `storage_services/mod.rs`.
+//! The single storage-snapper-coredump card keeps snapshot and crash data
+//! independent. Both are loaded explicitly. A failure or policy restriction
+//! in one section leaves the other usable. The parent storage domain owns
+//! registration and search navigation. No privileged work runs on GTK.
 
 mod actions;
 mod coredump_list;
 mod layout;
+mod pager;
 mod sanitize;
 mod snapper_list;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod widget_tests;
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
-use gtk4::prelude::*;
-use niridesk_ipc::UiLocale;
-use niridesk_sys::os_convergence::{
-    CoredumpInventory, SnapperInventory, probe_snapper_inventory, scan_coredump_dir,
-};
+pub(super) use actions::error_text as snapshot_error;
+pub(super) use layout::caption;
+pub(super) use pager::populate;
+use std::cell::Cell;
+pub(super) fn config_choice(index: usize, name: &str) -> String {
+    format!(
+        "{} · {}",
+        index + 1,
+        sanitize::sanitize_display_text(name, 22)
+    )
+}
 
 use crate::domains::DomainCoordinator;
 use crate::runtime::StudioRuntime;
+use gtk4::prelude::*;
+use niridesk_design::tr;
+use niridesk_ipc::UiLocale;
 
-use self::actions::{CardControls, wire_card_controls};
-use self::coredump_list::render_coredump_section;
-use self::layout::build_card_layout;
-use self::snapper_list::{SnapperConfigState, SnapperViewWidgets, render_snapper_section};
-
-#[derive(Clone, Default)]
-struct SnapCoreSnapshot {
-    snapper: SnapperInventory,
-    coredumps: CoredumpInventory,
+#[derive(Default)]
+pub(super) struct Gate {
+    busy: Cell<bool>,
+    epoch: Cell<u64>,
 }
 
-/// Build Domain 7 card `"storage-snapper-coredump"`.
+impl Gate {
+    pub(super) fn start(&self) -> Option<u64> {
+        if self.busy.replace(true) {
+            return None;
+        }
+        let current = self.epoch.get().wrapping_add(1);
+        self.epoch.set(current);
+        Some(current)
+    }
+    pub(super) fn current(&self, id: u64) -> bool {
+        self.busy.get() && self.epoch.get() == id
+    }
+    pub(super) fn finish(&self, id: u64) -> bool {
+        if !self.current(id) {
+            return false;
+        }
+        self.busy.set(false);
+        true
+    }
+}
+
+fn status(label: &gtk4::glib::WeakRef<gtk4::Label>, text: &str, error: bool) {
+    if let Some(l) = label.upgrade() {
+        l.set_text(text);
+        if error {
+            l.add_css_class("error");
+        } else {
+            l.remove_css_class("error");
+        }
+    }
+}
+
 pub(in crate::domains::storage_services) fn build_snapper_coredump_card(
     runtime: &StudioRuntime,
     coord: &DomainCoordinator,
     loc: UiLocale,
 ) -> gtk4::Box {
-    let ui = build_card_layout(loc, runtime.read_only_mode);
-
-    let cfg_state = SnapperConfigState {
-        active_cfg: Rc::new(RefCell::new(String::new())),
-        config_names: Rc::new(RefCell::new(Vec::new())),
-        suppress_cfg_cb: Rc::new(RefCell::new(false)),
-    };
-    let snap_widgets = SnapperViewWidgets {
-        cfg_row: ui.cfg_row.downgrade(),
-        cfg_dropdown: ui.cfg_dropdown.downgrade(),
-        snap_val: ui.snap_val.downgrade(),
-        snap_list: ui.snap_list.downgrade(),
-        diff_header: ui.diff_header.downgrade(),
-        diff_list: ui.diff_list.downgrade(),
-    };
-    let core_val_weak = ui.core_val.downgrade();
-    let core_list_weak = ui.core_list.downgrade();
-
-    // `do_refresh` holds only WeakRef widget handles so `refresh_btn` can own it without cycles.
-    let do_refresh: Rc<dyn Fn()> = {
-        let rt = runtime.clone();
-        let cd = coord.clone();
-        let st = cfg_state.clone();
-        let sw = snap_widgets;
-        Rc::new(move || {
-            let chosen = st.active_cfg.borrow().clone();
-            let rt_d = rt.clone();
-            let cd_d = cd.clone();
-            let st_d = st.clone();
-            let sw_d = sw.clone();
-            let cv_d = core_val_weak.clone();
-            let cl_d = core_list_weak.clone();
-            cd.spawn_scoped(
-                &rt,
-                async move {
-                    tokio::task::spawn_blocking(move || SnapCoreSnapshot {
-                        snapper: probe_snapper_inventory(&chosen),
-                        coredumps: scan_coredump_dir(),
-                    })
-                    .await
-                },
-                move |res| {
-                    let Ok(snap) = res else { return };
-                    render_snapper_section(&snap.snapper, &sw_d, &st_d, &rt_d, &cd_d, loc);
-                    render_coredump_section(&snap.coredumps, &cv_d, &cl_d, &rt_d, &cd_d, loc);
-                },
-            );
-        })
-    };
-
-    wire_card_controls(
-        CardControls {
-            cfg_dropdown: &ui.cfg_dropdown,
-            refresh_btn: &ui.refresh_btn,
-            cleanup_btn: &ui.cleanup_btn,
-            vacuum_btn: &ui.vacuum_btn,
-        },
-        &cfg_state,
-        &do_refresh,
-        runtime,
-        coord,
-        loc,
-    );
-
-    do_refresh();
+    let ui = layout::build_card_layout(loc, runtime.read_only_mode);
+    snapper_list::wire(&ui, runtime, coord, loc);
+    coredump_list::wire(&ui, runtime, coord, loc);
     ui.card
+}
+
+fn idle_message(loc: UiLocale) -> &'static str {
+    tr(
+        loc,
+        "按需读取快照，可能启动快照服务。策略清理无法预先核对删除范围，已停用。",
+        "Loading snapshots may start the snapshot service. Policy cleanup is unavailable because its deletion list cannot be verified in advance.",
+    )
 }

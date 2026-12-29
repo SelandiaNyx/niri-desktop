@@ -1,4 +1,4 @@
-//! Unit tests for `os_convergence` covering Snapper/coredump parsing, users/biometrics/locale,
+//! Unit tests for `os_convergence` covering users, biometrics and locale,
 //! firmware & Thunderbolt/USB trust, CUPS IPP, OOBE eligibility, and rail layout edge cases.
 
 use std::fs;
@@ -6,35 +6,6 @@ use std::path::PathBuf;
 
 use super::super::*;
 use super::TempDirGuard;
-
-#[test]
-fn snapper_parsers_restore_guards_and_coredump_scanner() {
-    let csv = "config,subvolume,number,default,active,type,pre-number,date,user,cleanup,description\n\
-root,/,42,no,no,pre,,2026-12-20 08:00:00,root,number,pacman -Syu\n\
-root,/,43,no,no,post,42,2026-12-20 08:02:10,root,number,pacman post\n";
-    let rows = parse_snapper_csv_list(csv);
-    assert_eq!(rows.len(), 2);
-    assert_eq!((rows[0].id, rows[0].pre_id), (43, Some(42)));
-    assert_eq!(rows[1].kind, "pre");
-
-    let diff = parse_snapper_status_diff("+..... /etc/foo.conf\nc..... /etc/pacman.conf\n");
-    assert_eq!(diff.len(), 2);
-    assert_eq!(diff[1].path, "/etc/pacman.conf");
-
-    assert!(validate_restore_target_path("/etc/shadow").is_err());
-    assert!(validate_restore_target_path("/etc/../etc/passwd").is_err());
-    assert!(validate_restore_target_path("relative/file").is_err());
-    let args = build_snapper_restore_file_polkit_args("root", 42, "/etc/pacman.conf").unwrap();
-    assert_eq!(args, ["snapper", "-c", "root", "undochange", "42..0", "--", "/etc/pacman.conf"]);
-    assert!(build_snapper_cleanup_polkit_args("root", "number").is_ok());
-    assert!(build_snapper_cleanup_polkit_args("root", "evil").is_err());
-
-    let p1 = parse_coredump_filename("core.binder:93_2.1000.7efb9ab93f2443618ba6295b05dae92b.2314.1797289895000000.zst").unwrap();
-    assert_eq!(p1, ("binder:93_2".into(), 1000, 2314, 1797289895000000));
-    let p2 = parse_coredump_filename("core.niridesk_shell-.1000.d051a9286f85432a9a0eaf55f348f77d.36267.1797768944000000.zst").unwrap();
-    assert_eq!((p2.0.as_str(), p2.2), ("niridesk_shell-", 36267));
-    let _live = scan_coredump_dir();
-}
 
 #[test]
 fn users_wheel_guard_fprintd_pam_and_locale_vconsole() {

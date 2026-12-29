@@ -5,6 +5,13 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Snapshots and crash reports
+
+- Select a Snapper volume explicitly and verify new snapshot numbers, descriptions and request markers. Package updates require a unique root volume when snapshot protection is selected.
+- Review the exact difference for an eligible managed file. Check Btrfs lineage and read-only state before restoring through the configuration editor. Support both kernel return paths observed in local guest tests.
+- Inspect only verified personal crash metadata. Remove a single confirmed external dump without opening the memory image or deleting the journal.
+- Retire the duplicate `systemd_ctrl` snapshot listing and parsing APIs. Use `os_convergence::probe_snapper_inventory` for typed per-volume results.
+
 ### Language, time and sign-in
 
 - Keep interface language and clock preferences independent of theme writes. Read network time on request and review system time zone changes separately from the clock on the bar.

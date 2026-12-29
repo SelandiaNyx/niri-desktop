@@ -3,7 +3,7 @@
 //!
 //! # Responsibilities
 //! - Provides `probe_boot_and_kernels_in` for deterministic isolated probing against explicit paths.
-//! - Provides `probe_boot_and_kernels` for live Arch host probing with `snapper --jsonout` lookup.
+//! - Provides `probe_boot_and_kernels` for live Arch host probing without activating snapperd.
 //!
 //! # Safety & Invariants
 //! - Strictly read-only and non-privileged; degrades cleanly when `/boot`, `/proc/cmdline`, or
@@ -13,14 +13,14 @@ use std::path::Path;
 
 use super::config_parse::{parse_efi_loader_info, parse_grub_var};
 use super::kernel_scan::{scan_arch_vmlinuz_kernels, scan_systemd_boot_entries};
-use super::snapper_probe::{probe_live_snapper_configs, scan_snapper_configs_dir};
+use super::snapper_probe::scan_snapper_configs_dir;
 use super::{BootKernelStatus, BootProbePaths, BootloaderKind, MAX_BOOT_CONFIG_BYTES};
 use crate::deep_kernel::{
     BOOT_DIR, EFI_LOADER_INFO_PATH, ETC_DEFAULT_GRUB_PATH, MODULES_DIR, PROC_CMDLINE_PATH,
     PROC_OSRELEASE_PATH, SNAPPER_CONFIGS_DIR, read_trimmed_file, strip_bidi_and_control,
 };
 use crate::fs_safe::read_string_bounded_strict;
-use crate::system_ops::ensure_command_available;
+use crate::cmd_env::resolve_polkit_target;
 
 /// Match `read_string_bounded_strict(..., reject_symlinks = true)` so symlinks are not misclassified
 /// as valid bootloader config files.
@@ -114,12 +114,9 @@ pub fn probe_boot_and_kernels() -> BootKernelStatus {
         snapper_configs_dir: Path::new(SNAPPER_CONFIGS_DIR),
         efi_loader_info_path: Some(Path::new(EFI_LOADER_INFO_PATH)),
     };
-    let mut status = probe_boot_and_kernels_in(&paths, ensure_command_available("snapper"));
-
-    let (snapper_bin, live_configs) = probe_live_snapper_configs(Path::new(SNAPPER_CONFIGS_DIR));
-    status.snapper_available = snapper_bin;
-    if !live_configs.is_empty() {
-        status.snapper_configs = live_configs;
-    }
+    let installed = resolve_polkit_target("snapper")
+        .is_some_and(|path| crate::polkit::trusted_executable(&path));
+    let mut status = probe_boot_and_kernels_in(&paths, installed);
+    status.snapper_available = installed;
     status
 }

@@ -1,4 +1,4 @@
-//! Unit tests for systemd unit validation, enablement parsing, boot profiler, and Snapper JSON:
+//! Unit tests for systemd unit validation, enablement parsing and boot profiling.
 //!
 //! - **What this module owns**: Submodule wiring splitting parsing tests from action/guard tests.
 //! - **Explicitly does NOT touch**: Never mutates system units or requires privileges.

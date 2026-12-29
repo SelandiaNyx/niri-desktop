@@ -3,7 +3,7 @@
 //!
 //! ## Submodules
 //! - [`kernels_card`]: `"boot-kernels"` bootloader/kernel inventory and Polkit default switcher.
-//! - [`snapper_card`]: `"storage-snapper"` Btrfs Snapper timeline and 1-click Polkit creator.
+//! - [`snapper_card`]: `"storage-snapper"` explicit timeline and verified single-snapshot creation.
 //! - [`tests`]: single-language copy and snapshot description sanitization tests.
 //!
 //! ## Fault-Isolation & Safety Boundaries

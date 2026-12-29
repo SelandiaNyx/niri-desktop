@@ -15,9 +15,7 @@
 use std::path::Path;
 
 use super::grub_patch::{is_bidi_or_control, patch_grub_default_line, patch_grub_key_line};
-use super::probe::{
-    BootloaderKind, MAX_BOOT_CONFIG_BYTES, parse_grub_var, probe_boot_and_kernels,
-};
+use super::probe::{BootloaderKind, MAX_BOOT_CONFIG_BYTES, parse_grub_var, probe_boot_and_kernels};
 use crate::deep_kernel::{
     ETC_DEFAULT_GRUB_PATH, backup_etc_file_if_readable, run_pkexec_sync, sanitize_error_token,
 };
@@ -87,11 +85,7 @@ pub fn set_default_kernel_via_polkit(kernel_id: &str) -> Result<(), SystemOpsErr
                     "'{clean_id}' is a kernel filename, not a readable systemd-boot loader entry ID (run with readable /boot/loader/entries or use bootctl set-default <entry.conf>)"
                 )));
             }
-            let args = vec![
-                "bootctl".to_string(),
-                "set-default".to_string(),
-                clean_id,
-            ];
+            let args = vec!["bootctl".to_string(), "set-default".to_string(), clean_id];
             let _ = run_pkexec_sync(&args)?;
             Ok(())
         }
@@ -152,12 +146,11 @@ pub fn set_default_kernel_via_polkit(kernel_id: &str) -> Result<(), SystemOpsErr
 }
 
 pub(super) fn is_valid_snapper_config_name(config: &str) -> bool {
-    !config.is_empty()
-        && config.len() <= 64
-        && !config.starts_with('-')
-        && config
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    // Snapper treats -c as a single required argument and appends its value
+    // under CONFIGS_DIR. Share the path-component guard with list-configs:
+    // allow a separator in "arch.vol", never a leading dot, "..", slash,
+    // option prefix, non-ASCII byte or a trailing empty segment.
+    crate::os_convergence::snapper_coredump::is_safe_snapper_config_name(config)
 }
 
 /// Build validated `pkexec` argv for creating a numbered Snapper snapshot without invoking a shell.
@@ -165,11 +158,10 @@ pub fn build_snapper_create_polkit_args(
     config: &str,
     description: &str,
 ) -> Result<Vec<String>, SystemOpsError> {
-    let clean_cfg = config.trim();
-    if !is_valid_snapper_config_name(clean_cfg) {
+    if !is_valid_snapper_config_name(config) {
         return Err(SystemOpsError::Validation(format!(
-            "invalid snapper config name '{}' (expected [a-zA-Z0-9_-])",
-            sanitize_error_token(clean_cfg, 64)
+            "invalid snapper config name '{}' (expected a safe ASCII component)",
+            sanitize_error_token(config, 64)
         )));
     }
     let clean_desc = description.trim();
@@ -186,7 +178,7 @@ pub fn build_snapper_create_polkit_args(
     Ok(vec![
         "snapper".to_string(),
         "-c".to_string(),
-        clean_cfg.to_string(),
+        config.to_string(),
         "create".to_string(),
         "--print-number".to_string(),
         "--description".to_string(),
@@ -194,23 +186,6 @@ pub fn build_snapper_create_polkit_args(
     ])
 }
 
-/// Create a Btrfs Snapper snapshot via Polkit and return the newly allocated snapshot number.
-pub fn create_snapper_snapshot_via_polkit(
-    config: &str,
-    description: &str,
-) -> Result<String, SystemOpsError> {
-    if !ensure_command_available("snapper") {
-        return Err(SystemOpsError::CommandFailed(
-            "snapper is not installed on this system".into(),
-        ));
-    }
-    let args = build_snapper_create_polkit_args(config, description)?;
-    let num = run_pkexec_sync(&args)?;
-    if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) {
-        return Err(SystemOpsError::CommandFailed(format!(
-            "unexpected snapper snapshot number output: '{}'",
-            sanitize_error_token(&num, 64)
-        )));
-    }
-    Ok(num)
-}
+// Keep the existing facade. Creation is now tied to the exact selected
+// configuration, with a unique marker and post-authorization verification.
+pub use crate::os_convergence::snapper_coredump::create_snapper_snapshot_via_polkit;

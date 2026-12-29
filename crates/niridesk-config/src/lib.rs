@@ -4,6 +4,7 @@
 //! The privileged entry point and its private state are separate from this library.
 
 pub mod accounts;
+pub mod coredump;
 pub mod history;
 pub mod hosts;
 pub mod kernel_modules;

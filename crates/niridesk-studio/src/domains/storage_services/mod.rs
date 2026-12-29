@@ -11,7 +11,8 @@
 //!   - `"storage-cleaner"`: Symlink-safe `~/.cache/thumbnails` & `~/.local/share/Trash` cleaner.
 //! - `"boot-snap"` (`内核引导与快照` / `Boot & Snapshots`, `boot_kernels/`):
 //!   - `"boot-kernels"`: Bootloader (`GRUB`/`systemd-boot`), installed Arch kernels & default switcher.
-//!   - `"storage-snapper"`: Btrfs Snapper snapshot timeline + 1-click Polkit snapshot creation.
+//!   - `"storage-snapper"`: on-demand timeline, confirmed snapshot creation and verification.
+//!   - `"storage-snapper-coredump"`: managed-file recovery and per-user crash dump inspection.
 //! - `"services"` (`系统服务与定时任务` / `Services & Timers`, `systemd_units/`, `timers_panel/`):
 //!   - `"services-systemd"`: Full user + system Polkit systemd unit manager & `systemctl cat` inspector.
 //!   - `"services-timers"`: User + system systemd `.timer` scheduled tasks (next/last run, enable/disable, run-now).

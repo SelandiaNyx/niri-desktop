@@ -339,15 +339,24 @@ fn snapper_allowlist_and_polkit_args_enforce_bidi_control_and_byte_boundaries() 
     assert!(is_valid_snapper_config_name("root"));
     assert!(is_valid_snapper_config_name("home_1-a"));
     assert!(is_valid_snapper_config_name(&cfg_64));
-    for bad_cfg in ["", "-x", &cfg_65, "a.b", "a/b", "a b", "配置", "a\u{202E}b", "a\x07b"] {
+    for cfg in ["a.b", "arch.vol", "os.root_2.vol3"] {
+        assert!(is_valid_snapper_config_name(cfg));
+        let args = build_snapper_create_polkit_args(cfg, "pre-update").unwrap();
+        assert_eq!(&args[1..4], ["-c", cfg, "create"]);
+    }
+    for bad_cfg in [
+        "", "-x", &cfg_65, ".", "..", ".root", "root.", "a..b", "../root", "a/../b",
+        "-c.root", "a/b", "a\\b", "a b", "a,b", "a\tb", "a\0b", "配置", "a\u{202E}b", "a\x07b",
+    ] {
         assert!(
             !is_valid_snapper_config_name(bad_cfg),
             "should reject snapper config {bad_cfg:?}"
         );
     }
 
-    // Valid trimmed argv uses direct exec without a shell.
-    let argv = build_snapper_create_polkit_args("  root  ", "  pre-update  ")
+    // Never normalize a distinct config name into the selected target.
+    assert!(build_snapper_create_polkit_args("  root  ", "pre-update").is_err());
+    let argv = build_snapper_create_polkit_args("root", "  pre-update  ")
         .expect("valid snapper args");
     assert_eq!(
         argv,

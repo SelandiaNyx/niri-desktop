@@ -1,4 +1,4 @@
-//! Unit tests for systemd unit-file JSON parsing, `systemd-analyze` parsing, Snapper JSON,
+//! Unit tests for systemd unit-file JSON parsing, `systemd-analyze` parsing,
 //! and UTF-8 truncation boundaries:
 //!
 //! - **What this file owns**: Pure parser and boundary tests for `systemd_ctrl`.
@@ -84,31 +84,7 @@ graphical.target reached after 2.481s in userspace.";
 }
 
 #[test]
-fn parses_snapper_json_and_truncates_utf8_cleanly() {
-    let configs_raw =
-        r#"{"configs":[{"config":"home","subvolume":"/home"},{"config":"root","subvolume":"/"}]}"#;
-    assert_eq!(
-        parse_snapper_configs_json(configs_raw),
-        vec!["home".to_string(), "root".to_string()]
-    );
-
-    let snaps_raw = r#"{
-      "root": [
-        {"number": 0, "type": "single", "date": "", "description": "current"},
-        {"number": 100, "type": "single", "date": "2026-11-28 06:14:50", "description": "Baseline"},
-        {"number": 610, "type": "pre", "date": "2026-12-14 09:18:48", "description": "pacman upgrade"},
-        {"number": 611, "type": "post", "date": "2026-12-14 09:18:49", "description": "antigravity-cli"}
-      ]
-    }"#;
-    let parsed = parse_snapper_json(snaps_raw, 2);
-    assert_eq!(parsed.len(), 2);
-    assert_eq!(parsed[0].id, 611);
-    assert_eq!(parsed[0].snap_type, "post");
-    assert_eq!(parsed[0].config, "root");
-    assert_eq!(parsed[1].id, 610);
-
-    assert!(parse_snapper_json("invalid", 5).is_empty());
-
+fn truncates_utf8_cleanly() {
     let long = "中".repeat(15_000);
     let truncated = truncate_utf8_with_notice(&long, MAX_UNIT_DEFINITION_BYTES);
     assert!(truncated.len() <= MAX_UNIT_DEFINITION_BYTES);
@@ -232,7 +208,7 @@ fn handles_systemd_analyze_duration_time_and_blame_edge_cases() {
 }
 
 #[test]
-fn handles_unit_files_lookup_and_snapper_json_boundaries() {
+fn handles_unit_files_lookup_boundaries() {
     // Fallback `"unit"` key, `"unit_file"` precedence, control-only state drop, and all Bidi rejection.
     let mut entries = vec![
         serde_json::json!({"unit": "fallback.service", "state": "enabled"}),
@@ -271,43 +247,4 @@ fn handles_unit_files_lookup_and_snapper_json_boundaries() {
     assert_eq!(lookup_unit_enablement(&map, "noext@instance"), None);
     assert_eq!(map.len(), 5);
     assert!(parse_unit_files_json("{}").is_empty());
-
-    // Snapper config cap (64), invalid keys, u32 overflow, tie-break sort, and default fields.
-    let cfg_list: Vec<_> = (0..70)
-        .map(|i| serde_json::json!({"config": format!("cfg-{i:02}")}))
-        .collect();
-    let parsed_cfgs =
-        parse_snapper_configs_json(&serde_json::json!({"configs": cfg_list}).to_string());
-    assert_eq!(parsed_cfgs.len(), 64);
-    assert_eq!(parsed_cfgs.first().map(String::as_str), Some("cfg-00"));
-    assert_eq!(parsed_cfgs.last().map(String::as_str), Some("cfg-63"));
-
-    assert!(parse_snapper_json("{}", 0).is_empty());
-    assert!(parse_snapper_json("[]", 5).is_empty());
-    let snaps = parse_snapper_json(
-        &serde_json::json!({
-            "-bad": [{"number": 1}],
-            ".hidden": [{"number": 1}],
-            "a..b": [{"number": 1}],
-            "non_array": "nope",
-            "root": [
-                {"number": 0, "description": "live"},
-                {"number": u64::MAX, "description": "overflow"},
-                {"number": -5, "description": "negative"},
-                {"number": 10, "date": "2026-05-01 10:00:00"},
-                {"number": 12, "date": "2026-05-01 10:00:00", "type": "pre", "description": "tie-winner"},
-                {"number": 9, "date": "2026-06-01 00:00:00"}
-            ]
-        })
-        .to_string(),
-        10,
-    );
-    assert_eq!(snaps.len(), 3);
-    assert_eq!(snaps[0].id, 9);
-    assert_eq!(snaps[0].snap_type, "single");
-    assert_eq!(snaps[0].description, "");
-    assert_eq!(snaps[1].id, 12);
-    assert_eq!(snaps[1].snap_type, "pre");
-    assert_eq!(snaps[2].id, 10);
-    assert_eq!(snaps[2].snap_type, "single");
 }

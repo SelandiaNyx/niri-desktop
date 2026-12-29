@@ -53,16 +53,33 @@ pub(crate) async fn apply_live_config(
     submit(request.arguments(), body.unwrap_or_default().as_bytes()).await
 }
 
+pub(crate) async fn remove_dump(version: &str) -> Result<String, PkexecError> {
+    if !proof::is_token(version) {
+        return Err(invalid().into());
+    }
+    submit(["coredump-v1".into(), "remove".into(), version.into()], &[]).await
+}
+
+fn helper_path() -> Result<&'static str, PkexecError> {
+    ["/usr/local/bin/niridesk-admin", "/usr/bin/niridesk-admin"]
+        .into_iter()
+        .find(|path| trusted_executable(Path::new(path)))
+        .ok_or(PkexecError::NotFound)
+}
+
+/// Worker-side availability hint only. Do not execute anything, retain the
+/// path or treat this as authorization. Every submission resolves both again.
+pub(crate) fn config_helper_available() -> bool {
+    pkexec_path().is_ok() && helper_path().is_ok()
+}
+
 // Keep the generic argument transport internal. Only typed requests can be
-// constructed by callers outside Polkit. Both use the same bounded pipe.
+// constructed by callers outside Polkit. All requests use the same bounded pipe.
 pub(super) async fn submit<const N: usize>(
     arguments: [String; N],
     body: &[u8],
 ) -> Result<String, PkexecError> {
-    let helper = ["/usr/local/bin/niridesk-admin", "/usr/bin/niridesk-admin"]
-        .into_iter()
-        .find(|path| trusted_executable(Path::new(path)))
-        .ok_or(PkexecError::NotFound)?;
+    let helper = helper_path()?;
     let mut args = vec!["--disable-internal-agent".to_owned(), helper.to_owned()];
     args.extend(arguments);
     let command = build_pkexec_tokio_command(&pkexec_path()?, &args);

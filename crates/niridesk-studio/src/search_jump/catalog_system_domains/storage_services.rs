@@ -86,11 +86,11 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
     StaticCardSpec {
         tab: StudioTab::StorageServices,
         card_id: "storage-snapper",
-        zh: "Btrfs 系统快照只读概览",
-        en: "Btrfs Snapper Snapshot Overview",
-        sub_zh: "只读浏览 Btrfs 系统与用户卷快照记录（非 Btrfs 环境自动静默降级）",
-        sub_en: "Browse read-only Snapper snapshots across Btrfs subvolumes with graceful fallback when absent",
-        kw: "snapper btrfs snapshot backup restore 系统快照 快照 备份",
+        zh: "系统快照",
+        en: "System snapshots",
+        sub_zh: "选择子卷，浏览历史记录或创建并核实新快照",
+        sub_en: "Select a subvolume, browse its history or create and verify a new snapshot",
+        kw: "snapper btrfs snapshot backup create 系统快照 创建快照 恢复点 子卷 备份",
     },
     StaticCardSpec {
         tab: StudioTab::StorageServices,

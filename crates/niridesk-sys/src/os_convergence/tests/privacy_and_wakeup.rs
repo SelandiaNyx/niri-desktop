@@ -325,26 +325,8 @@ fn os_conv_security_bidi_utf8_nonfinite_and_traversal_guards() {
 }
 
 #[test]
-fn os_conv_rem2_snapper_rail_and_a11y_security_guards() {
-    use std::os::unix::fs::symlink;
-
-    for blocked in ["/etc//shadow", "/etc/./shadow", "/etc/shadow/", "/etc/sudoers.d//99-evil", "/etc/sudoers.d", "/etc/\u{202E}shadow", "/"] {
-        assert!(validate_restore_target_path(blocked).is_err(), "expected rejection for {blocked:?}");
-    }
-    let rows = parse_snapper_csv_list("root,/,10,no,no,single,,2026-12-20 08:00:00,\u{202E}root,number,\u{061C}desc\tline\n");
-    assert_eq!(rows.len(), 1);
-    assert_eq!((rows[0].user.as_str(), rows[0].description.as_str()), ("root", "desc line"));
-    assert_eq!(parse_coredump_filename("core.app\u{202E}bad.1000.boot.123.1797289895000000.zst").unwrap().0, "appbad");
-
+fn os_conv_rem2_rail_and_a11y_security_guards() {
     let td = TempDirGuard::new("rem2");
-    let cd = td.0.join("coredump");
-    fs::create_dir_all(&cd).unwrap();
-    let real_core = cd.join("core.real.1000.boot.12.1000.zst");
-    fs::write(&real_core, b"abc").unwrap();
-    symlink(&real_core, cd.join("core.sym.1000.boot.13.2000.zst")).unwrap();
-    let inv = scan_coredump_dir_in(&cd);
-    assert_eq!((inv.entries.len(), inv.entries[0].pid), (1, 12));
-
     let raw_cfg = RailLayoutConfig {
         capsules: vec![DeclarativeStatusCapsule {
             id: "bidi_cap".into(), label: "\u{202E}A\tB\u{061C}\u{FEFF}".into(), enabled: true,

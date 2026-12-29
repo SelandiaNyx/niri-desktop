@@ -4,6 +4,7 @@
 //! exit codes are translated in Studio. Self-test never accesses /etc.
 
 mod channel;
+mod coredump;
 mod install;
 mod live;
 #[cfg(test)]
@@ -29,6 +30,9 @@ fn run(args: &[String]) -> io::Result<()> {
         .ok()
         .and_then(|v| caller(&v))
         .ok_or(io::ErrorKind::PermissionDenied)?;
+    if args.first().is_some_and(|v| v == "coredump-v1") {
+        return coredump::remove(args, actor);
+    }
     if args.first().is_some_and(|v| v == volatile::VERSION) {
         let request = LiveRequest::parse(args).ok_or(io::ErrorKind::InvalidInput)?;
         let body = channel::receive_parts(request.operation, volatile::LIMIT)?;
@@ -53,6 +57,7 @@ fn main() -> ExitCode {
     if args.as_slice() == ["--self-test"] {
         return if Request::parse(&[]).is_none()
             && LiveRequest::parse(&[]).is_none()
+            && coredump::token(&[]).is_none()
             && caller("0").is_none()
             && niridesk_config::SystemTarget::from_id("etc.zram").is_none()
             && niridesk_config::zram::validate_dropin("set!unsafe = command").is_err()

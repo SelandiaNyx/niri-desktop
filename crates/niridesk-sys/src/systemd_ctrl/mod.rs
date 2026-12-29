@@ -1,9 +1,9 @@
 //! Bounded user and system service management for Studio. Discovery merges loaded
 //! states with installed files. Every change uses a reviewed transaction with identity,
 //! owner, install links and readback checks. No commands run on the GTK main thread.
-//! Boot performance and read-only Snapper reports stay independent of service control.
+//! Boot performance stays independent of service control.
 
-mod boot_and_snapper;
+mod boot_profile;
 mod catalog;
 mod drop_ins;
 mod install;
@@ -16,12 +16,9 @@ mod transport;
 mod units;
 
 pub use crate::timers_smart::list_timer_schedules;
-pub(crate) use boot_and_snapper::is_safe_snapper_config_name;
-pub use boot_and_snapper::{
-    BootBlameEntry, BootPerformanceReport, BootTimeSummary, SnapperSnapshotEntry,
-    parse_snapper_configs_json, parse_snapper_json, parse_systemd_analyze_blame,
+pub use boot_profile::{
+    BootBlameEntry, BootPerformanceReport, BootTimeSummary, parse_systemd_analyze_blame,
     parse_systemd_analyze_time, parse_systemd_duration_ms, probe_boot_performance,
-    probe_snapper_snapshots,
 };
 pub(crate) use catalog::inventory_name;
 pub use catalog::{

@@ -235,24 +235,6 @@ fn hardens_unit_validation_socket_guards_duration_overflow_and_bidi_sanitization
         "never normalize a forged state into an actionable one"
     );
 
-    let cfgs = parse_snapper_configs_json(
-        r#"{"configs":[{"config":"../root"},{"config":"foo..bar"},{"config":"root"}]}"#,
-    );
-    assert_eq!(cfgs, vec!["root".to_string()]);
-
-    let snaps = parse_snapper_json(
-        r#"{
-          "../evil":[{"number":1,"type":"pre","date":"2026-01-01","description":"bad"}],
-          "root":[{"number":5,"type":"po\u202Est","date":"2026-01-02\u0007","description":"up\u2066date\n\u001b[31m"}]
-        }"#,
-        10,
-    );
-    assert_eq!(snaps.len(), 1);
-    assert_eq!(snaps[0].config, "root");
-    assert_eq!(snaps[0].snap_type, "post");
-    assert_eq!(snaps[0].date, "2026-01-02");
-    assert_eq!(snaps[0].description, "update [31m");
-
     let tiny = super::super::units::truncate_utf8_with_notice("hello world", 5);
     assert!(tiny.len() <= 5);
     assert_eq!(tiny, "hello");

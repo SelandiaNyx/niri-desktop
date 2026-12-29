@@ -6,7 +6,7 @@
 //!   default pattern matching, and traversal-safe boot-relative path resolution.
 //! - `kernel_scan`: `systemd-boot` entry enumeration and `/boot` + `/usr/lib/modules` fallback
 //!   kernel inventory scanning.
-//! - `snapper_probe`: non-privileged Snapper config discovery via `snapper --jsonout` or
+//! - `snapper_probe`: passive local config discovery without activating snapperd in
 //!   `/etc/snapper/configs`.
 //! - `runner`: top-level `probe_boot_and_kernels` and testable `probe_boot_and_kernels_in`
 //!   orchestration.

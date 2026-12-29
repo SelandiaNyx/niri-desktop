@@ -4,7 +4,7 @@
 //! - **What this file owns**:
 //!   - Whitespace-first single-line sanitization for Snapper descriptions, paths, config names,
 //!     coredump `comm` names, and backend error strings.
-//!   - Multiline Bidi/control sanitization for `coredumpctl info` clipboard payloads (preserving
+//!   - Multiline Bidi/control sanitization for metadata-only crash summary clipboard payloads (preserving
 //!     `\n` line structure while removing Trojan-Source overrides, ANSI ESC, and NUL/control bytes).
 //!   - Localized formatting helpers for stat tiles, diff headers, and confirmation dialog bodies.
 //! - **Explicitly does NOT own**: GTK widgets, Polkit execution, or path security validation
@@ -21,7 +21,7 @@ pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_displa
 pub(super) const ERROR_DISPLAY_MAX_CHARS: usize = 200;
 /// Maximum characters rendered for untrusted snapshot/file display labels.
 pub(super) const LABEL_DISPLAY_MAX_CHARS: usize = 160;
-/// Maximum characters kept in a sanitized `coredumpctl info` clipboard payload.
+/// Maximum characters kept in a sanitized metadata-only crash summary clipboard payload.
 pub(super) const COREDUMP_CLIPBOARD_MAX_CHARS: usize = 32 * 1024;
 
 /// Truncate `text` to at most `max_chars` Unicode scalar values, appending `'…'` when cut.
@@ -45,7 +45,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     out
 }
 
-/// Sanitize multiline `coredumpctl info` text copied to the clipboard.
+/// Sanitize multiline metadata-only crash summary text copied to the clipboard.
 ///
 /// Normalizes `\r\n`/`\r` to `\n`, preserves horizontal tabs, strips Unicode Bidi overrides,
 /// zero-width format characters, and all other C0/C1 control bytes, then bounds length.
@@ -122,7 +122,7 @@ pub(super) fn format_coredump_tile(loc: UiLocale, count: usize, size_label: &str
 pub(super) fn format_diff_header(loc: UiLocale, snap_id: u32, count: usize) -> String {
     match loc {
         UiLocale::ZhCn => {
-            format!("快照 #{snap_id} 差异：共 {count} 项变更（最多显示前 30 项）")
+            format!("快照 #{snap_id} 差异：共 {count} 项变更（每页最多显示 30 项）")
         }
         UiLocale::EnUs => {
             let noun = if count == 1 {
@@ -130,7 +130,7 @@ pub(super) fn format_diff_header(loc: UiLocale, snap_id: u32, count: usize) -> S
             } else {
                 "changed files"
             };
-            format!("Snapshot #{snap_id} diff: {count} {noun} (showing up to 30)")
+            format!("Snapshot #{snap_id} diff: {count} {noun} (30 per page)")
         }
     }
 }

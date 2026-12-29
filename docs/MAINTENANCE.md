@@ -117,7 +117,9 @@
   - 停用代理只移除 `60-niridesk-proxy.conf` 中的代理变量。用户环境变量卡片管理 `61-niridesk-user-env.conf`。两处均保留注释与其他设置，撤销会核对当前文件和原目录。若曾另行编辑，请先刷新。重新登录后再检查新启动的用户服务，其他配置文件可能覆盖相同变量。
   - `window_rules/` 将 Studio 定制的单应用窗口规则隔离写回 `niri/conf/custom-window-rules.kdl`（全树 `niri validate -c` 门禁，不影响 `windows.kdl` 与 `window-rules-games.kdl`）。
 - **Systemd 服务、定时器、SMART/fstab、硬件拓扑与资源监控 Pro（Domain 6 & Domain 7）**：
-  - Domain 7 支持 User (`--user`) 与 System (`Polkit`) 服务及 `.timer` 定时任务启停/立即触发（内置核心服务与核心定时器防误停护盾）、`systemctl cat` 定义 Popover、`systemd-analyze` 启动耗时定位、`smartctl`/NVMe 健康与只读 `/etc/fstab` 检验、一键跳转 `journalctl` 与 Btrfs Snapper 快照管理。
+  - Domain 7 支持 User (`--user`) 与 System (`Polkit`) 服务及 `.timer` 定时任务启停/立即触发（内置核心服务与核心定时器防误停护盾）、`systemctl cat` 定义 Popover、`systemd-analyze` 启动耗时定位、`smartctl`/NVMe 健康与只读 `/etc/fstab` 检验、一键跳转 `journalctl` 。
+  - 在“存储、服务与日志”中选择快照配置并加载。创建后可按编号检查文件变化。只有可核实的受管文件会显示恢复预览，确认前可检查完整差异。创建结果不明确时，先刷新列表，避免重复创建。若无法读取快照目录、卷来源不符或文件已变化，保留现状。
+  - 检查崩溃转储时只列出能核实属于本人的记录。删除一条后无法恢复，系统日志仍可能有对应历史。受权限、存储方式和列表上限影响，这里的数量不代表系统全部崩溃次数。
   - Domain 6 内置 **零子进程网络 RX/TX 与物理盘 Read/Write + IOPS 双波形 (`resource_io/`，仅本子标签可见时激活)**、**可检索 PCIe/IOMMU/USB 硬件设备树与一键复制零 PII 脱敏 Markdown 诊断报告 (`device_tree/`)**、2 秒实时刷新任务管理器（`/proc/<pid>` 详情、线程/cgroup、非特权/`pkexec` `nice` 调优、`SIGSTOP`/`SIGCONT` 挂起恢复，以及 **零特权单进程 Disk I/O、有界 `/proc/<pid>/fd` 与 TCP/UDP 套接字检视**），以及通用多厂商 GPU/APU 分流、Waydroid LXC cgroup v2 `cpuset.cpus` 绑核与 **统一单应用启动配方 (`app_launch_profiles.json`)**。
 - **Flatpak 沙箱、实时容器与 Arch 镜像源测速（Domain 8 `PackagesSecurity`）**：
   - 查看 Flatpak 应用时，先核对安装位置、分支和版本。当前用户的权限改动会作用于同标识的所有安装，重开应用后生效。可以撤销本次覆盖，动态门户授权需另行核对。更新或移除软件本身没有权限撤销功能。

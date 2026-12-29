@@ -21,21 +21,22 @@ type MultilineCase<'a> = (&'a str, usize, &'a str);
 
 /// Canonical 17 Unicode Bidi override/isolate/mark and invisible format code points.
 const ALL_17_BIDI: [char; 17] = [
-    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
-    '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
-    '\u{2068}', '\u{2069}', '\u{FEFF}',
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
 ];
 
 /// All 18 non-ASCII, non-control Unicode `White_Space` code points.
 const NON_CONTROL_UNICODE_WS_18: [char; 18] = [
-    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
-    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
-    '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
 ];
 
 #[test]
 fn sanitize_display_text_strips_bidi_controls_and_collapses_whitespace_first() {
-    let dirty = "  pre\u{202E}\n\tupgrade\r\n\x07\x1b\u{2066}check\u{2069}\u{061C}\u{200B}\u{FEFF}  ";
+    let dirty =
+        "  pre\u{202E}\n\tupgrade\r\n\x07\x1b\u{2066}check\u{2069}\u{061C}\u{200B}\u{FEFF}  ";
     assert_eq!(sanitize_display_text(dirty, 64), "pre upgrade check");
     assert_eq!(
         sanitize_display_text("\r\n\t\u{202E}\u{2066}\x00\x07\u{200B}", 64),
@@ -52,7 +53,11 @@ fn sanitize_display_text_strips_bidi_controls_and_collapses_whitespace_first() {
         ("a\u{00A0}\u{2003}\u{3000}b", 16, "a b"),
     ];
     for (raw, cap, expected) in cases {
-        assert_eq!(sanitize_display_text(raw, cap), expected, "case {raw:?} cap={cap}");
+        assert_eq!(
+            sanitize_display_text(raw, cap),
+            expected,
+            "case {raw:?} cap={cap}"
+        );
     }
 }
 
@@ -61,7 +66,11 @@ fn sanitize_display_text_exhaustively_handles_c0_c1_controls_and_all_bidi() {
     for ch in ALL_17_BIDI {
         let wrapped = format!("x{ch}y");
         assert_eq!(sanitize_display_text(&wrapped, 16), "xy", "bidi {ch:?}");
-        assert_eq!(sanitize_display_text(&ch.to_string(), 16), "", "bidi-only {ch:?}");
+        assert_eq!(
+            sanitize_display_text(&ch.to_string(), 16),
+            "",
+            "bidi-only {ch:?}"
+        );
     }
 
     let controls = ('\u{0000}'..='\u{001F}')
@@ -71,7 +80,10 @@ fn sanitize_display_text_exhaustively_handles_c0_c1_controls_and_all_bidi() {
     for ch in controls {
         seen += 1;
         let wrapped = format!("a{ch}b");
-        let expected = if matches!(ch, '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}') {
+        let expected = if matches!(
+            ch,
+            '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}'
+        ) {
             "a b"
         } else {
             "ab"
@@ -94,7 +106,11 @@ fn sanitize_multiline_text_preserves_lines_while_stripping_bidi_and_escapes() {
 
     for ch in ALL_17_BIDI {
         let wrapped = format!("top{ch}\nbottom");
-        assert_eq!(sanitize_multiline_text(&wrapped, 64), "top\nbottom", "bidi {ch:?}");
+        assert_eq!(
+            sanitize_multiline_text(&wrapped, 64),
+            "top\nbottom",
+            "bidi {ch:?}"
+        );
     }
 
     let controls = ('\u{0000}'..='\u{001F}')
@@ -107,7 +123,11 @@ fn sanitize_multiline_text_preserves_lines_while_stripping_bidi_and_escapes() {
             '\n' | '\r' => "a\nb",
             _ => "ab",
         };
-        assert_eq!(sanitize_multiline_text(&wrapped, 16), expected, "ctrl {ch:?}");
+        assert_eq!(
+            sanitize_multiline_text(&wrapped, 16),
+            expected,
+            "ctrl {ch:?}"
+        );
     }
 }
 
@@ -122,7 +142,11 @@ fn sanitize_multiline_text_normalizes_mixed_line_endings_and_trims_tail() {
         ("a\r\n\nb", 16, "a\n\nb"),
         ("a\r\x00\nb", 16, "a\n\nb"),
         ("a\r\u{200B}\nb", 16, "a\n\nb"),
-        ("  indented\n\tline2  \t\r\n\u{00A0}\u{3000}", 64, "  indented\n\tline2"),
+        (
+            "  indented\n\tline2  \t\r\n\u{00A0}\u{3000}",
+            64,
+            "  indented\n\tline2",
+        ),
     ];
     for (raw, cap, expected) in cases {
         assert_eq!(sanitize_multiline_text(raw, cap), expected, "case {raw:?}");
@@ -166,7 +190,10 @@ fn sanitize_multiline_text_handles_empty_whitespace_and_invisible_only() {
     assert_eq!(sanitize_multiline_text("", 64), "");
     assert_eq!(sanitize_multiline_text("   \t\r\n\u{00A0}\u{3000}", 64), "");
     assert_eq!(sanitize_multiline_text(&bidi_only, 64), "");
-    assert_eq!(sanitize_multiline_text("\x00\x07\x1b\x7f\u{0085}\u{009F}", 64), "");
+    assert_eq!(
+        sanitize_multiline_text("\x00\x07\x1b\x7f\u{0085}\u{009F}", 64),
+        ""
+    );
 }
 
 #[test]
@@ -196,8 +223,14 @@ fn format_error_toast_sanitizes_bounds_and_falls_back_when_empty() {
     assert!(!zh_fallback.is_empty());
     assert!(!en_fallback.is_empty());
     assert_ne!(zh_fallback, en_fallback);
-    assert_eq!(validate_single_language_copy(UiLocale::ZhCn, &zh_fallback), Ok(()));
-    assert_eq!(validate_single_language_copy(UiLocale::EnUs, &en_fallback), Ok(()));
+    assert_eq!(
+        validate_single_language_copy(UiLocale::ZhCn, &zh_fallback),
+        Ok(())
+    );
+    assert_eq!(
+        validate_single_language_copy(UiLocale::EnUs, &en_fallback),
+        Ok(())
+    );
     assert_eq!(format_error_toast("", UiLocale::ZhCn), zh_fallback);
     assert_eq!(format_error_toast("   \r\n", UiLocale::EnUs), en_fallback);
 }
@@ -241,16 +274,31 @@ fn format_snapper_tile_sanitizes_config_caps_length_and_counts() {
     }
     assert_eq!(format_snapper_tile(UiLocale::ZhCn, "", 0), "0 个快照");
     assert_eq!(format_snapper_tile(UiLocale::EnUs, "", 0), "0 snapshots");
-    assert_eq!(format_snapper_tile(UiLocale::ZhCn, "root", 3), "root · 3 个快照");
-    assert_eq!(format_snapper_tile(UiLocale::EnUs, "root", 3), "root · 3 snapshots");
+    assert_eq!(
+        format_snapper_tile(UiLocale::ZhCn, "root", 3),
+        "root · 3 个快照"
+    );
+    assert_eq!(
+        format_snapper_tile(UiLocale::EnUs, "root", 3),
+        "root · 3 snapshots"
+    );
 }
 
 #[test]
 fn format_coredump_tile_covers_boundary_counts_sanitizes_size_and_locales() {
     assert_eq!(format_coredump_tile(UiLocale::ZhCn, 0, "0 B"), "0 个 · 0 B");
-    assert_eq!(format_coredump_tile(UiLocale::EnUs, 0, "0 B"), "0 dumps · 0 B");
-    assert_eq!(format_coredump_tile(UiLocale::ZhCn, 1, "4.2 MB"), "1 个 · 4.2 MB");
-    assert_eq!(format_coredump_tile(UiLocale::EnUs, 1, "4.2 MB"), "1 dump · 4.2 MB");
+    assert_eq!(
+        format_coredump_tile(UiLocale::EnUs, 0, "0 B"),
+        "0 dumps · 0 B"
+    );
+    assert_eq!(
+        format_coredump_tile(UiLocale::ZhCn, 1, "4.2 MB"),
+        "1 个 · 4.2 MB"
+    );
+    assert_eq!(
+        format_coredump_tile(UiLocale::EnUs, 1, "4.2 MB"),
+        "1 dump · 4.2 MB"
+    );
     let max_str = usize::MAX.to_string();
     assert!(format_coredump_tile(UiLocale::EnUs, usize::MAX, "99 GiB").contains(&max_str));
     assert!(format_coredump_tile(UiLocale::ZhCn, 42, "").contains("42"));
@@ -370,7 +418,11 @@ fn sanitize_display_text_collapses_all_18_non_control_unicode_ws_and_handles_edg
         );
         let wrapped = format!("a{ch}b");
         assert_eq!(sanitize_display_text(&wrapped, 16), "a b", "ws {ch:?}");
-        assert_eq!(sanitize_display_text(&ch.to_string(), 16), "", "ws-only {ch:?}");
+        assert_eq!(
+            sanitize_display_text(&ch.to_string(), 16),
+            "",
+            "ws-only {ch:?}"
+        );
     }
 
     let mut combined = String::from("left");
@@ -416,11 +468,18 @@ fn sanitize_multiline_text_handles_18_non_control_ws_and_prev_cr_edges() {
         ("a\r\x07\nb", 16, "a\n\nb"),
     ];
     for (raw, cap, expected) in cr_cases {
-        assert_eq!(sanitize_multiline_text(raw, cap), expected, "cr case {raw:?}");
+        assert_eq!(
+            sanitize_multiline_text(raw, cap),
+            expected,
+            "cr case {raw:?}"
+        );
     }
 
     // Large cap near usize::MAX/4 must not overflow `saturating_mul(4)`.
-    assert_eq!(sanitize_multiline_text("ok\nline2", usize::MAX / 4 + 1), "ok\nline2");
+    assert_eq!(
+        sanitize_multiline_text("ok\nline2", usize::MAX / 4 + 1),
+        "ok\nline2"
+    );
 }
 
 #[test]
@@ -441,7 +500,10 @@ fn format_error_toast_handles_combined_hostile_invisible_payloads_and_exact_boun
     }
 
     let exact_minus_one = "e".repeat(ERROR_DISPLAY_MAX_CHARS - 1);
-    assert_eq!(format_error_toast(&exact_minus_one, UiLocale::EnUs), exact_minus_one);
+    assert_eq!(
+        format_error_toast(&exact_minus_one, UiLocale::EnUs),
+        exact_minus_one
+    );
     let exact = "e".repeat(ERROR_DISPLAY_MAX_CHARS);
     assert_eq!(format_error_toast(&exact, UiLocale::EnUs), exact);
     let exact_plus_one = "e".repeat(ERROR_DISPLAY_MAX_CHARS + 1);
@@ -482,7 +544,7 @@ fn format_snapper_coredump_and_restore_cover_exact_length_and_grammar_notes() {
     assert_eq!(format_snapper_tile(UiLocale::EnUs, "", 1), "1 snapshot");
     assert_eq!(
         format_diff_header(UiLocale::EnUs, 3, 1),
-        "Snapshot #3 diff: 1 changed file (showing up to 30)"
+        "Snapshot #3 diff: 1 changed file (30 per page)"
     );
 
     // `format_coredump_tile` omits " · " when `size_label` is empty or invisible-only.

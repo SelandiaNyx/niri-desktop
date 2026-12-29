@@ -19,6 +19,8 @@ const PROGRAM: &str = env!("CARGO_BIN_EXE_niridesk-admin");
 const ACTOR: &str = "1234";
 
 mod common;
+#[path = "admin_namespace/coredump.rs"]
+mod coredump;
 #[path = "admin_namespace/memory.rs"]
 mod memory;
 use common::Sandbox;

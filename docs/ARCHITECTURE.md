@@ -26,7 +26,7 @@
      - **Domain 4 (`AudioCapture`，4 分段子标签：设备与配置文件 / 混音与防爆音护盾 / 截图与硬件录屏 / 识字与取色历史)**：PipeWire 路由与 `150%` 增益、**声卡配置文件与蓝牙编码切换（`LDAC`/`aptX`/`AAC`/`SBC-XQ`/`SBC`/`HFP`）**、**隔离 PipeWire WebRTC 回声消除/降噪 (`52-niridesk-echo-cancel.conf`) 与 `EasyEffects` 检测**、安全 `512` 游戏量子 + 高采样率 USB (`>= 96 kHz`) / Wine 防爆音护盾、混音器、原生截图/录屏、离线 OCR 与 24 色取色板。
      - **Domain 5 (`NetworkRemote`，4 分段子标签：网络与连接 / VPN、代理与 Hosts / 蓝牙与设备 / 远程与门户)**：Wi-Fi、活跃接口与 5 档 DNS 预设、**NetworkManager 已保存配置管理**、**WireGuard 隧道与 NM VPN**、**隔离代理 `~/.config/environment.d/60-niridesk-proxy.conf`**、**可视化 `/etc/hosts` 隔离区块 (`# BEGIN NIRIDESK HOSTS`)**、BlueZ 蓝牙与电量、`sshd`/`tailscaled` Polkit 启停与 `XDG Portal` 重启。
      - **Domain 6 (`PerformanceGaming`，5 分段子标签：性能与调度 / 监控与传感器 / 游戏与绑核 / 任务管理器 / 外设与电源)**：4 档性能模式 + 实时 `sched_ext`/`scx` 调度器热切换 + CPU 调速器/EPP/睿频控制；CPU+GPU 实时波形 + GPU PCIe/ReBAR/Vulkan/VA-API 硬件深度 + **零子进程网络 RX/TX 与物理盘 Read/Write + IOPS 双波形 (`io_monitor/`)** + 全系统 `hwmon` 温度与风扇 RPM 矩阵 + **可检索 PCIe/IOMMU/USB 设备树与一键复制零 PII 脱敏诊断报告 (`device_tree_ui/`)**；MangoHud 4 预设 + 多厂商核显/独显单应用路由、按拓扑选择启动核心与 **统一单应用启动配方 (`GameMode`/`MangoHud`/`Force Wayland`/`custom_env` 写入 `app_launch_profiles.json`)**；2s 实时 `/proc` 与 GPU 任务管理器（**Windows 风格混合智能应用分组树 `task_manager_tree/` + `niridesk-sys/process_tree/`：跨 cgroup scope/容器/`.desktop`/`PPid` 5 阶段并查集归并、内核 `smaps_rollup` 真实按比例内存 PSS 聚合、懒展开子进程树与角色识别、整组/单进程绑核/暂停/终止与平铺视图一键切换**，含零特权单进程 Disk I/O、有界 `/proc/<pid>/fd` 与 TCP/UDP 套接字检视）；无线外设电量中心 + USB 防休眠断连 + 笔记本电池充电上限 + `logind` 电源键/合盖策略。
-     - **Domain 7 (`StorageServices`，4 分段子标签：磁盘与内存优化 / 内核引导与快照 / 系统服务与定时任务 / 实时系统日志)**：磁盘/NVMe/UDisks2 + **物理盘 SMART/NVMe 健康与只读 `/etc/fstab` 检验** + 可视化 ZRAM 隔离 drop-in (`/etc/systemd/zram-generator.conf.d/50-niridesk.conf`) 与 `systemd-oomd`/`fstrim.timer` 维护开关 + 缓存清理；GRUB/`systemd-boot` 内核切换 + Snapper 一键创建快照；User+System Polkit Systemd 管理 + **User+System `.timer` 定时任务管理与立即触发** + `systemd-analyze` 启动分析；`journalctl` 实时日志。
+     - **Domain 7 (`StorageServices`，4 分段子标签：磁盘与内存优化 / 内核引导与快照 / 系统服务与定时任务 / 实时系统日志)**：磁盘/NVMe/UDisks2 + **物理盘 SMART/NVMe 健康与只读 `/etc/fstab` 检验** + 可视化 ZRAM 隔离 drop-in (`/etc/systemd/zram-generator.conf.d/50-niridesk.conf`) 与 `systemd-oomd`/`fstrim.timer` 维护开关 + 缓存清理；GRUB/`systemd-boot` 内核切换 + Snapper 快照创建、差异预览、受管文件恢复与个人转储检查；User+System Polkit Systemd 管理 + **User+System `.timer` 定时任务管理与立即触发** + `systemd-analyze` 启动分析；`journalctl` 实时日志。
      - **Domain 8 (`PackagesSecurity`)**。五个子页分别管理商店、软件仓库与更新、已装软件与登录自启、防火墙与端口、容器与虚拟化。桌面应用的启动、硬件偏好、自启开关和所属包操作共用一个入口，Flatpak 沙箱权限和容器生命周期由各自的后端处理。软件变更的安全边界见第 7 节，应用、网络和容器的操作范围见第 14 节。
      - **Domain 9 (`NotificationsKeybinds`，3 分段子标签：通知规则与历史 / 快捷键管理与矩阵 / 应用窗口规则)**：单应用通知正则/紧急度规则 CRUD、**SQLite 通知历史与实时测试通知发送**、可视化自定义 Niri 快捷键管理器（冲突检测后隔离写回 `conf/custom-binds.kdl`）、可搜索全局快捷键矩阵、**可视化 Niri 应用窗口规则构建器（校验后隔离写入 `conf/custom-window-rules.kdl`）**。
      - **Domain 10 (`ConfigsAudit`，4 分段子标签：内核与模块调优 / 全系统配置编辑 / 健康体检与 Pacnew / 备份与出厂重置)**：虚拟内存和透明大页分开管理当前值与启动策略，软件包选项和镜像分开审阅 + 零子进程 `/proc/modules` 浏览器与隔离 `modules-load.d`/`modprobe.d` 黑名单治理 + **隔离用户会话环境变量编辑器 (`~/.config/environment.d/61-niridesk-user-env.conf`)**；全 OS 三分类配置编辑器（全面纳管 Wave 1–6 隔离 drop-in，含 Polkit 编辑 `/etc`、统一 Diff、校验、备份与撤销）；深化 Layer 6/7 的 7 层健康体检 + Arch `.pacnew`/`.pacsave` 元数据统计、按需比较和受管增补；KDL 快照、两步出厂恢复、本地 `.bak` 归档浏览清理与 **防 Tar-Slip 便携式 `.tar.gz` 跨机迁移配置包导出/预览/导入**。
@@ -137,7 +137,7 @@ Stage 直接使用协议与文件库。Wayland 的剪贴板和空闲工作线程
 
 - 应用会话持有执行器与各领域的写锁。启动先在后台准备服务，再在 GTK 线程挂接窗口。重复激活合并待跳转目标，刷新回调检查窗口与代际。语言切换、关闭和重开窗口不能绕过同一会话中的软件写锁。
 - 商店、仓库、应用菜单和清理工具共用操作控制器。非特权探测生成版本、来源、空间与依赖清单。用户确认后，后端复核当前状态，再通过统一 Polkit 入口执行。取消、授权失败、结果不完整和清单过期各自处理。软件数据库锁由包管理器持有，预览期间不持锁，授权期间的外部变更仍可能导致事务失败。
-- 本地安装与全系统更新分开。普通安装要求数据库可用、目标尚未安装且无已知待更新项。系统更新单独审阅，检查结果仅作参考。若用户选择快照，先复核根分区对应的 Snapper 配置并取得快照编号，失败即停止。该快照与包管理事务各自授权，更新失败时保留快照编号。
+- 本地安装与全系统更新分开。普通安装要求数据库可用、目标尚未安装且无已知待更新项。系统更新单独审阅，检查结果仅作参考。若用户选择快照，先验证[根卷与创建回执](#21-快照与崩溃转储)，失败即停止。该快照与包管理事务各自授权，更新失败时保留快照编号。
 - 移除前验证软件包和依赖，检查受保护组件及已安装的内核。由桌面文件发起时还要确认文件归属和同一包提供的其他入口。孤立依赖仅移除选定且仍为孤立的包。缓存清理依赖可选的 `paccache`，显示试算结果并在提交前复查，最终由工具按保留策略计算。
 - 外部包的本地清单与远端结果分离。用户勾选并确认的包名才交给 AUR 查询。社区搜索默认关闭。安装构建助手前可审阅源文件，批准后才在独立目录重建已审阅的内容。第三方构建脚本仍以当前用户权限执行，构建与授权保留交互。审阅不能证明第三方代码可信。
 - 自启编辑遵守 XDG 搜索顺序。系统项以用户级覆盖文件屏蔽，已有自定义项仅修改必要字段。撤销前比较写入后的版本，遇到外部编辑保留现场。单项快照与软件包安装、移除、系统快照彼此独立。
@@ -254,3 +254,10 @@ Stage 直接使用协议与文件库。Wayland 的剪贴板和空闲工作线程
 - 输入法套装共用软件包页的预演、清单和写入锁。安装前后分开核对，不在安装成功后自动保存偏好。缺少云拼音字段时按[上游默认值](https://github.com/fcitx/fcitx5-chinese-addons/blob/master/im/pinyin/pinyin.h#L179)关闭。开启联网或切换服务时先列出接收方，撤销也要复核。
 - 每份配置最多 256 KiB。确认绑定到当前文件与差异，先生成备份，再按文件写入并记录进度。中断后仅回退仍可核对的已写部分。检测到外部编辑、来源不明或权限异常时保留当前内容。
 - 运行中的输入法会保存[内存中的输入法列表](https://github.com/fcitx/fcitx5/blob/master/src/lib/fcitx/inputmethodmanager.cpp)。程序运行或无法核实状态时不改列表。其它设置按变更范围向已核实的运行实例请求重载。主题同步只更新资源，保留用户选择。
+
+## 21. 快照与崩溃转储
+
+- 进入存储页只查看本地工具和配置名。手动加载快照或请求升级保护时才调用 Snapper，可能激活系统服务。解析 [Snapper 的列表与状态输出](https://man.archlinux.org/man/snapper.8.en) 时同时核对配置名、卷路径、编号和原始字段。编号零表示当前系统。状态列表保留文件名中的空格，不用显示文本构造路径。
+- 创建只对所选卷授权一次。软件更新要求配置清单中恰有一个根卷，禁止退回首项。授权后重新加载，要求输出的编号是新增的，卷、描述及本次随机标记均一致。Snapper 不提供横跨鉴权的配置锁，超时或回执不明时保留可能已创建的快照，先重新读取再决定。
+- 恢复只处理内容有变化的现存文件，限主机映射、压缩内存独立片段、虚拟内存、透明大页、模块加载和屏蔽列表。对照 [Btrfs 子卷信息](https://github.com/gregkh/linux/blob/linux-6.18.y/fs/btrfs/ioctl.c#L1922-L2023) 核对只读位和来源 UUID，两边路径都须可直接验证且文件由系统拥有、权限为 `0644`。只读字段未出现在列表里时仍检验内核状态。拒绝链接、非本卷内容、缺失文件、敏感字段和无法完整预览的差异。双向校验后，确认时重新比对来源和当前版本，复用配置编辑器的备份、发布、回读和撤销流程。不会挂载快照或调用整卷回滚。
+- 崩溃转储按 [systemd 写入的文件属性](https://github.com/systemd/systemd/blob/main/src/coredump/coredump-submit.c#L222-L236) 核对调用人、进程、时间、信号和名称。助手只接受版本标识，独立重新核对目录、文件和属性，确认后移到同目录唯一临时名称，再核对文件身份并删除。竞争时尽力原位退回，原名称被占用时不覆盖，可能保留隔离文件。只删一条外部转储，无法撤销，系统日志不变。

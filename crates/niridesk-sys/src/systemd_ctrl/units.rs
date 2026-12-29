@@ -1,7 +1,7 @@
 //! User + System systemd unit validation, critical/fatal protection guards, Polkit/user
 //! control invocations and bounded `systemctl cat` inspection.
 //!
-//! - **Does NOT own**: `systemd-analyze` boot profiling or Snapper listing (`boot_and_snapper.rs`).
+//! - **Does NOT own**: `systemd-analyze` boot profiling (`boot_profile.rs`).
 
 use super::{ServiceError, transport};
 use crate::process_ctrl::sanitize_multiline_text;

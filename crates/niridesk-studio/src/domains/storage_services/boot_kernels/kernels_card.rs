@@ -31,7 +31,7 @@ type BootRefreshWeakSlot = RefreshWeakSlot;
 /// Build the `"boot-kernels"` section card and return `(card, refresh_boot_fn)`.
 ///
 /// `on_boot_status` is invoked whenever a fresh `BootKernelStatus` probe completes so sibling
-/// `"storage-snapper"` controls can enable/disable 1-click snapshot creation without re-probing.
+/// `"storage-snapper"` can report an absent tool without automatically starting snapperd.
 pub(in super::super) fn build_boot_kernels_card(
     runtime: &StudioRuntime,
     coord: &DomainCoordinator,
