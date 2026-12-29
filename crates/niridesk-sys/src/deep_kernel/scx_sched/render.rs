@@ -1,8 +1,7 @@
 //! Lossless configuration renderers and env-key matchers for `sched_ext` services.
 //!
 //! # Responsibilities
-//! - Matches active and commented `KEY=...` environment lines (also reused by
-//!   `deep_kernel::bootloader_snapper::grub_patch`).
+//! - Matches active and commented `KEY=...` environment lines for schedulers.
 //! - Losslessly updates `/etc/default/scx` (`SCX_SCHEDULER=...`) and `/etc/scx_loader/config.toml`
 //!   (`default_sched = "..."`) while preserving user comments, flags, and unrelated keys.
 //!

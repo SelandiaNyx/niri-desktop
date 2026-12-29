@@ -57,7 +57,7 @@ impl ConfigFilesManager {
         if doc.entry().read_only {
             return Err(denied());
         }
-        doc.check(&self.open_document(id)?)?;
+        doc.check(&self.open_reviewed(id)?)?;
         self.validate(doc, desired).await?;
         if doc.content() == desired {
             return self.unchanged(doc);
@@ -78,7 +78,7 @@ impl ConfigFilesManager {
         } else {
             Some(self.write_reviewed(&current, desired, undo).await?)
         };
-        let after = self.open_document(id).map_err(|_| readback())?;
+        let after = self.open_reviewed(id).map_err(|_| readback())?;
         if after.content() != desired
             || doc.0.scope != after.0.scope
             || installed.as_ref().is_some_and(|v| *v != after.0.version)
@@ -90,7 +90,8 @@ impl ConfigFilesManager {
         // The mandatory private inverse was fsynced *before* publication.
         // Old .bak entries serve only the optional archive browser. An
         // unavailable archive must never make a committed change retryable.
-        if let Some(original) = doc.content()
+        if doc.0.bluetooth.is_none()
+            && let Some(original) = doc.content()
             && create_config_backup_bytes(&self.backups_root, id, original.as_bytes()).is_err()
         {
             tracing::warn!("configuration committed, optional archive unavailable");
@@ -99,7 +100,7 @@ impl ConfigFilesManager {
     }
 
     fn unchanged(&self, doc: &ConfigDocument) -> Result<ConfigDocument, SystemOpsError> {
-        let fresh = self.open_document(&doc.entry().id)?;
+        let fresh = self.open_reviewed(&doc.entry().id)?;
         doc.check(&fresh)?;
         Ok(fresh)
     }
@@ -146,12 +147,20 @@ impl ConfigFilesManager {
             };
             // Undo submits only a nonce and the reviewed digest. The helper
             // chooses the old bytes from its own root-owned receipt.
-            let installed =
-                crate::polkit::apply_config(&request, if undo { None } else { desired })
-                    .await
-                    .map_err(privileged)?;
+            let body = if undo { None } else { desired };
+            let installed = if base.bluetooth.is_some() {
+                crate::polkit::apply_config_checked(
+                    &request,
+                    body,
+                    super::bluez_experimental::verified(doc),
+                )
+                .await
+            } else {
+                crate::polkit::apply_config(&request, body).await
+            }
+            .map_err(privileged)?;
             let actual = self
-                .open_document(&doc.entry().id)
+                .open_reviewed(&doc.entry().id)
                 .map_err(|_| readback())?;
             if actual.0.version != installed || actual.content() != desired {
                 return Err(readback());

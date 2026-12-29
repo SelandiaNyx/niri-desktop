@@ -41,10 +41,10 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
     StaticCardSpec {
         tab: StudioTab::StorageServices,
         card_id: "boot-kernels",
-        zh: "内核引导器与默认启动内核切换",
-        en: "Bootloader & Default Boot Kernel Switcher",
-        sub_zh: "识别 GRUB 或 systemd-boot 引导器并列出全部已安装 Arch 内核，安全切换默认启动项",
-        sub_en: "Detect GRUB or systemd-boot, list all installed Arch kernels, and switch the default boot kernel",
+        zh: "内核与默认启动项",
+        en: "Kernels & Default Boot Entry",
+        sub_zh: "查看 GRUB 菜单，核实后更改或撤销 systemd-boot 默认项",
+        sub_en: "Inspect GRUB menus and change or undo a verified systemd-boot default",
         kw: "grub systemd-boot kernel vmlinuz default boot linux linux-zen linux-lts linux-cachyos 内核 引导 启动项 默认内核",
     },
     StaticCardSpec {

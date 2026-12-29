@@ -5,6 +5,7 @@
 
 use std::io::{self, ErrorKind};
 use std::path::Path;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -23,6 +24,30 @@ pub(crate) async fn apply_config(
     request: &Request,
     body: Option<&str>,
 ) -> Result<String, PkexecError> {
+    if request.target == niridesk_config::SystemTarget::BluezExperimental {
+        return Err(invalid().into());
+    }
+    file_request(request, body, None).await
+}
+
+/// A lazy, read-only predicate for a typed operation whose external state
+/// might have changed while the interactive authentication was pending.
+/// Pass an async block, never an eagerly spawned or blocking task.
+pub(crate) async fn apply_config_checked(
+    request: &Request,
+    body: Option<&str>,
+    check: impl Future<Output = bool> + Send,
+) -> Result<String, PkexecError> {
+    file_request(request, body, Some(Box::pin(check))).await
+}
+
+pub(super) type ReadyCheck<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+
+async fn file_request(
+    request: &Request,
+    body: Option<&str>,
+    check: Option<ReadyCheck<'_>>,
+) -> Result<String, PkexecError> {
     let valid = match (request.operation, body) {
         (Operation::Undo, None) => true,
         (Operation::Save, Some(text)) => {
@@ -34,7 +59,12 @@ pub(crate) async fn apply_config(
     if !valid {
         return Err(io::Error::from(ErrorKind::InvalidData).into());
     }
-    submit(request.arguments(), body.unwrap_or_default().as_bytes()).await
+    submit_checked(
+        request.arguments(),
+        body.unwrap_or_default().as_bytes(),
+        check,
+    )
+    .await
 }
 
 pub(crate) async fn apply_live_config(
@@ -51,6 +81,17 @@ pub(crate) async fn apply_live_config(
         _ => return Err(invalid().into()),
     }
     submit(request.arguments(), body.unwrap_or_default().as_bytes()).await
+}
+
+/// A fixed boot protocol. The actual entry ID is derived again by the
+/// installed helper. Nothing selected by the user crosses the pipe.
+pub(crate) async fn apply_boot(
+    request: &niridesk_config::boot::Request,
+) -> Result<String, PkexecError> {
+    if niridesk_config::boot::Request::parse(&request.arguments()).as_ref() != Some(request) {
+        return Err(invalid().into());
+    }
+    submit(request.arguments(), &[]).await
 }
 
 pub(crate) async fn remove_dump(version: &str) -> Result<String, PkexecError> {
@@ -79,11 +120,19 @@ pub(super) async fn submit<const N: usize>(
     arguments: [String; N],
     body: &[u8],
 ) -> Result<String, PkexecError> {
+    submit_checked(arguments, body, None).await
+}
+
+pub(super) async fn submit_checked<const N: usize>(
+    arguments: [String; N],
+    body: &[u8],
+    check: Option<ReadyCheck<'_>>,
+) -> Result<String, PkexecError> {
     let helper = helper_path()?;
     let mut args = vec!["--disable-internal-agent".to_owned(), helper.to_owned()];
     args.extend(arguments);
     let command = build_pkexec_tokio_command(&pkexec_path()?, &args);
-    run(command, body, Duration::from_secs(90)).await
+    run_checked(command, body, Duration::from_secs(90), check).await
 }
 
 fn invalid() -> io::Error {
@@ -94,11 +143,23 @@ async fn transfer(
     mut output: ChildStdout,
     mut input: ChildStdin,
     body: &[u8],
-) -> io::Result<String> {
+    check: Option<ReadyCheck<'_>>,
+) -> io::Result<Option<String>> {
     let mut ready = [0u8; proof::READY.len()];
     output.read_exact(&mut ready).await?;
     if ready != proof::READY {
         return Err(invalid());
+    }
+    // The helper accepts input for five seconds. Reserve time for the
+    // actual transfer. Dropping stdin on a veto sends no commit prefix
+    // and no body, even for Undo (which has an empty body).
+    if let Some(check) = check
+        && !matches!(
+            tokio::time::timeout(Duration::from_secs(3), check).await,
+            Ok(true)
+        )
+    {
+        return Ok(None);
     }
     input.write_all(proof::COMMIT_PREFIX).await?;
     input.write_all(body).await?;
@@ -115,10 +176,20 @@ async fn transfer(
     if !proof::is_token(installed) || proof::receipt(installed) != response {
         return Err(invalid());
     }
-    Ok(installed.to_owned())
+    Ok(Some(installed.to_owned()))
 }
 
-async fn run(mut cmd: Command, body: &[u8], timeout: Duration) -> Result<String, PkexecError> {
+#[cfg(test)]
+async fn run(cmd: Command, body: &[u8], timeout: Duration) -> Result<String, PkexecError> {
+    run_checked(cmd, body, timeout, None).await
+}
+
+async fn run_checked(
+    mut cmd: Command,
+    body: &[u8],
+    timeout: Duration,
+    check: Option<ReadyCheck<'_>>,
+) -> Result<String, PkexecError> {
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -130,7 +201,7 @@ async fn run(mut cmd: Command, body: &[u8], timeout: Duration) -> Result<String,
     let stderr = child.stderr.take().ok_or_else(invalid)?;
     let result = tokio::time::timeout(timeout, async {
         tokio::join!(
-            transfer(output, input, body),
+            transfer(output, input, body, check),
             try_read_async_stream(stderr, 4096),
             child.wait()
         )
@@ -156,12 +227,20 @@ async fn run(mut cmd: Command, body: &[u8], timeout: Duration) -> Result<String,
     // An expected EOF before readiness is common on dismissal. Preserve
     // the broker status instead of reporting an opaque broken pipe.
     let status = status?;
+    // A ready helper intentionally sees EOF on veto. Its invalid-input
+    // exit is expected. Report a revision conflict, not an auth failure.
+    if matches!(response, Ok(None)) {
+        return Err(PkexecError::from_exit(4, ""));
+    }
     if !status.success() {
         return Err(PkexecError::from_exit(status.code().unwrap_or(-1), ""));
     }
     errors?;
-    Ok(response?)
+    Ok(response?.ok_or_else(invalid)?)
 }
+
+#[cfg(test)]
+mod ready_tests;
 
 #[cfg(test)]
 mod tests {

@@ -125,7 +125,7 @@ fn format_card_count_badge_covers_all_states_and_single_language_purity() {
             },
             UiLocale::ZhCn,
             BadgeKind::Warn,
-            "音频控制工具缺失",
+            "无法读取声卡",
         ),
         (
             AudioCardsProbe {
@@ -136,7 +136,7 @@ fn format_card_count_badge_covers_all_states_and_single_language_purity() {
             },
             UiLocale::EnUs,
             BadgeKind::Warn,
-            "pactl Unavailable",
+            "Cards unavailable",
         ),
         (
             AudioCardsProbe {
@@ -147,7 +147,7 @@ fn format_card_count_badge_covers_all_states_and_single_language_purity() {
             },
             UiLocale::ZhCn,
             BadgeKind::Warn,
-            "PipeWire 离线",
+            "音频服务不可用",
         ),
         (
             AudioCardsProbe {
@@ -158,7 +158,7 @@ fn format_card_count_badge_covers_all_states_and_single_language_purity() {
             },
             UiLocale::EnUs,
             BadgeKind::Warn,
-            "PipeWire Offline",
+            "Audio unavailable",
         ),
         (
             AudioCardsProbe {

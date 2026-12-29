@@ -1,6 +1,6 @@
 # Fixed configuration targets and their one-shot privileged writer.
-# The file writer runs no subprocess. The isolated membership tool can
-# invoke only the fixed group utility. Neither needs a network or UI stack.
+# File writes do not spawn programs. Dedicated operations validate the
+# installed boot or group utility. Neither needs a network or UI stack.
 [package]
 name = "niridesk-config"
 version.workspace = true

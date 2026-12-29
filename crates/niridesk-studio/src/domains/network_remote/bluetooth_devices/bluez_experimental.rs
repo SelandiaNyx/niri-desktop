@@ -1,10 +1,19 @@
 //! Bluetooth battery reports are optional and device-dependent. This link
-//! navigates to already available readings. Never start or restart BlueZ,
+//! navigates to already available readings. The separate panel governs one
+//! explicitly reviewed configuration field. Never start or restart BlueZ,
 //! and never interpret a missing battery as a disabled daemon feature.
 
+mod copy;
+mod panel;
+#[cfg(test)]
+mod tests;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::{StudioTab, UiLocale};
+use niridesk_sys::system_ops::config_manager::bluez_experimental::{
+    PATH, Problem, Review, Setting, State,
+};
+pub(super) use panel::build;
 
 use crate::domains::{DomainCoordinator, build_list, build_list_row, make_pill_button};
 

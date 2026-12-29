@@ -61,6 +61,7 @@ pub(super) fn sanitize_snapper_display_field(raw: &str, max_chars: usize) -> Str
     }
 }
 
+#[cfg(test)]
 /// Sanitize untrusted single-line error text (whitespace-first collapse, controls & 17-char Bidi).
 pub(super) fn sanitize_error_text(raw: &str) -> String {
     crate::domains::sanitize::sanitize_error_text(raw, 160)

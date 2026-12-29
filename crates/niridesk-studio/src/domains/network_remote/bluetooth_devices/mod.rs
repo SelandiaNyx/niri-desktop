@@ -3,7 +3,8 @@
 //!
 //! - `mod.rs`: Card shell, shared renderer slot aliases (`BtUiRenderer*`), `render_bt_ui`, and
 //!   `connect_destroy` cleanup.
-//! - `bluez_experimental`: Passive battery navigation.
+//! - `bluez_experimental`: Passive battery navigation and separate, on-demand
+//!   configuration of global experimental interfaces. No daemon restart.
 //! - `adapter_controls`: Manual refresh, map/unmap/destroy discovery polling timer, power switch & scan.
 //! - `device_rows`: Per-device list rows with battery pills, Connect/Disconnect, Pair & Forget.
 //! - **Does NOT own**: Wi-Fi/NICs (`wifi_interfaces/`), VPN/Proxy/Hosts (`vpn_proxy_hosts/`),
@@ -129,6 +130,7 @@ pub(super) fn build_bluetooth_card(
 
     bt_body.append(&bluez_experimental::battery_link(coord, loc));
     bt_body.append(&bt_devices_box);
+    bt_body.append(&bluez_experimental::build(runtime, coord, loc));
 
     let render_bt_ui: BtUiRenderer = {
         let rt = runtime.clone();

@@ -26,7 +26,6 @@ mod tests;
 
 pub use model::{ScxRuntimeStatus, ScxSchedulerChoice};
 pub use probe::{parse_scx_active_choice, probe_scx_runtime, probe_scx_runtime_in};
-pub(super) use render::{is_active_env_key, is_commented_env_key};
 pub use render::{render_etc_default_scx, render_scx_loader_toml};
 pub use switch::{
     build_scx_switch_polkit_args, switch_scx_scheduler_via_polkit, wait_for_scx_transition_in,

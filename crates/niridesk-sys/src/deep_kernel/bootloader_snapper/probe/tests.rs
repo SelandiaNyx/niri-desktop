@@ -1,13 +1,5 @@
-//! Focused unit tests for `bootloader_snapper::probe` parsers, kernel scanners, Snapper
-//! config discovery, and top-level probe orchestration.
-//!
-//! # Responsibilities
-//! - Verifies pure parsers (`parse_grub_var`, `parse_efi_loader_info`, `parse_systemd_boot_default`,
-//!   `systemd_boot_entry_matches_default`, `resolve_boot_relative_path`).
-//! - Verifies `systemd-boot` entry scanning, kernel flavor matching, `0700` `/boot` fallback via
-//!   `/usr/lib/modules`, and sorting.
-//! - Verifies Snapper config name filtering and `"root"`-first ordering in isolated RAII temp dirs.
-//! - Covers exhaustive 17 Bidi / 65 C0+C1 controls / 18 non-control Unicode whitespace cases.
+//! Isolated menu parser, display, path and fallback inventory fixtures.
+//! No host firmware, services, configuration or boot secrets are read.
 
 use std::env;
 use std::fs;
@@ -16,15 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::config_parse::{
-    parse_efi_loader_info, parse_grub_var, parse_systemd_boot_default,
-    resolve_boot_relative_path, systemd_boot_entry_matches_default,
-};
-use super::kernel_scan::{
-    kernel_matches_running, scan_arch_vmlinuz_kernels, scan_systemd_boot_entries,
-};
+use super::config_parse::{parse_efi_loader_info, parse_grub_var, resolve_boot_relative_path};
+use super::kernel_scan::{scan_installed, scan_systemd_boot_entries};
 use super::snapper_probe::scan_snapper_configs_dir;
-use super::{BootProbePaths, BootloaderKind, MAX_EFIVAR_BYTES, probe_boot_and_kernels_in};
+use super::{MAX_BOOT_CONFIG_BYTES, MAX_EFIVAR_BYTES};
 
 const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
@@ -83,10 +70,11 @@ fn all_65_c0_c1_controls() -> Vec<char> {
 }
 
 fn write_efivar_utf16(path: &Path, text: &str) {
-    let mut raw = vec![0x07, 0x00, 0x00, 0x00];
+    let mut raw = vec![0x06, 0x00, 0x00, 0x00];
     for ch in text.encode_utf16() {
         raw.extend_from_slice(&ch.to_le_bytes());
     }
+    raw.extend_from_slice(&[0, 0]);
     fs::write(path, raw).unwrap();
 }
 
@@ -120,7 +108,10 @@ GRUB_EMPTY_S=''\r\n\
         parse_grub_var(sample, "GRUB_SINGLE_BS").as_deref(),
         Some(r"a\nb\\c")
     );
-    assert_eq!(parse_grub_var(sample, "GRUB_MIDWORD").as_deref(), Some("foo#bar"));
+    assert_eq!(
+        parse_grub_var(sample, "GRUB_MIDWORD").as_deref(),
+        Some("foo#bar")
+    );
     assert_eq!(parse_grub_var(sample, "GRUB_EMPTY").as_deref(), Some(""));
     assert_eq!(parse_grub_var(sample, "GRUB_EMPTY_D").as_deref(), Some(""));
     assert_eq!(parse_grub_var(sample, "GRUB_EMPTY_S").as_deref(), Some(""));
@@ -135,7 +126,10 @@ UNCLOSED=\"hello\n\
 TRAILING=\"hello\"world\n\
 INNER_SINGLE='a'b'\n\
 ";
-    assert_eq!(parse_grub_var(sample, "UNCLOSED").as_deref(), Some("\"hello"));
+    assert_eq!(
+        parse_grub_var(sample, "UNCLOSED").as_deref(),
+        Some("\"hello")
+    );
     assert_eq!(
         parse_grub_var(sample, "TRAILING").as_deref(),
         Some("\"hello\"world")
@@ -147,308 +141,6 @@ INNER_SINGLE='a'b'\n\
 }
 
 #[test]
-fn parse_efi_loader_info_decodes_utf16le_and_rejects_malformed() {
-    let tmp = TempDir::new("efivar");
-    let valid = tmp.path().join("loader_info");
-    let mut raw = vec![0x07, 0x00, 0x00, 0x00];
-    for ch in "systemd-boot 257".encode_utf16() {
-        raw.extend_from_slice(&ch.to_le_bytes());
-    }
-    raw.extend_from_slice(&[0x00, 0x00, 0x41, 0x00]); // trailing garbage after NUL
-    fs::write(&valid, &raw).unwrap();
-    assert_eq!(
-        parse_efi_loader_info(&valid).as_deref(),
-        Some("systemd-boot 257")
-    );
-
-    // Odd trailing byte is ignored cleanly by `as_chunks::<2>()`.
-    let odd = tmp.path().join("odd");
-    let mut odd_raw = vec![0x07, 0x00, 0x00, 0x00];
-    for ch in "GRUB".encode_utf16() {
-        odd_raw.extend_from_slice(&ch.to_le_bytes());
-    }
-    odd_raw.push(0xAA);
-    fs::write(&odd, odd_raw).unwrap();
-    assert_eq!(parse_efi_loader_info(&odd).as_deref(), Some("GRUB"));
-
-    // Unpaired UTF-16 surrogate must be rejected.
-    let surrogate = tmp.path().join("surrogate");
-    let mut sur = vec![0x07, 0x00, 0x00, 0x00];
-    sur.extend_from_slice(&0xD800u16.to_le_bytes());
-    fs::write(&surrogate, sur).unwrap();
-    assert_eq!(parse_efi_loader_info(&surrogate), None);
-
-    // Truncated headers (0..=4 bytes).
-    for len in 0..=4 {
-        let p = tmp.path().join(format!("short_{len}"));
-        fs::write(&p, vec![0x07; len]).unwrap();
-        assert_eq!(parse_efi_loader_info(&p), None);
-    }
-
-    let ws_only = tmp.path().join("whitespace_only");
-    write_efivar_utf16(&ws_only, "   ");
-    assert_eq!(parse_efi_loader_info(&ws_only), None);
-
-    // Oversized file exceeds MAX_EFIVAR_BYTES.
-    let huge = tmp.path().join("huge");
-    fs::write(&huge, vec![0x41; MAX_EFIVAR_BYTES + 1]).unwrap();
-    assert_eq!(parse_efi_loader_info(&huge), None);
-
-    assert_eq!(parse_efi_loader_info(&tmp.path().join("missing")), None);
-    assert_eq!(parse_efi_loader_info(tmp.path()), None);
-}
-
-#[test]
-fn parse_efi_loader_info_strips_17_bidi_65_controls_and_trims_18_unicode_ws() {
-    let tmp = TempDir::new("efivar-unicode");
-
-    let mut bidi_text = String::from("GRUB");
-    for ch in ALL_17_BIDI_CHARS {
-        bidi_text.push(ch);
-    }
-    bidi_text.push_str(" 2.12");
-    let bidi_path = tmp.path().join("bidi");
-    write_efivar_utf16(&bidi_path, &bidi_text);
-    assert_eq!(parse_efi_loader_info(&bidi_path).as_deref(), Some("GRUB 2.12"));
-
-    let mut ctrl_text = String::from("boot");
-    for ch in all_65_c0_c1_controls() {
-        if ch != '\0' {
-            ctrl_text.push(ch);
-        }
-    }
-    ctrl_text.push_str("ok");
-    let ctrl_path = tmp.path().join("ctrl");
-    write_efivar_utf16(&ctrl_path, &ctrl_text);
-    assert_eq!(parse_efi_loader_info(&ctrl_path).as_deref(), Some("bootok"));
-
-    // NUL terminates UTF-16 payload before trailing characters.
-    let nul_path = tmp.path().join("nul_term");
-    write_efivar_utf16(&nul_path, "ab\0cd");
-    assert_eq!(parse_efi_loader_info(&nul_path).as_deref(), Some("ab"));
-
-    let only_ws: String = ALL_18_NON_CONTROL_UNICODE_WS.into_iter().collect();
-    let ws_path = tmp.path().join("unicode_ws_only");
-    write_efivar_utf16(&ws_path, &only_ws);
-    assert_eq!(parse_efi_loader_info(&ws_path), None);
-
-    let padded = format!("{only_ws}systemd-boot{only_ws}");
-    let padded_path = tmp.path().join("unicode_ws_pad");
-    write_efivar_utf16(&padded_path, &padded);
-    assert_eq!(
-        parse_efi_loader_info(&padded_path).as_deref(),
-        Some("systemd-boot")
-    );
-}
-
-#[test]
-fn systemd_boot_default_parsing_and_glob_matching() {
-    let conf = "\
-# loader config
-# default ignored.conf
-default-mode keep
-timeout 3
-  default\tarch-linux-*.conf extra # pick latest
-";
-    assert_eq!(
-        parse_systemd_boot_default(conf).as_deref(),
-        Some("arch-linux-*.conf")
-    );
-    assert_eq!(parse_systemd_boot_default("default\n"), None);
-    assert_eq!(parse_systemd_boot_default("default   # comment\n"), None);
-    assert_eq!(parse_systemd_boot_default("timeout 3\n"), None);
-
-    assert!(systemd_boot_entry_matches_default(
-        "arch-linux-zen.conf",
-        Some("arch-linux-*")
-    ));
-    assert!(!systemd_boot_entry_matches_default(
-        "windows.conf",
-        Some("arch-linux-*")
-    ));
-    // Only trailing `*` is treated as prefix glob; mid-string `*` is literal.
-    assert!(!systemd_boot_entry_matches_default(
-        "arch-linux-zen.conf",
-        Some("arch-*-zen.conf")
-    ));
-    assert!(systemd_boot_entry_matches_default(
-        "anything.conf",
-        Some("*")
-    ));
-    assert!(systemd_boot_entry_matches_default(
-        "entry.conf",
-        Some("entry.conf")
-    ));
-    assert!(!systemd_boot_entry_matches_default("", Some("entry.conf")));
-    assert!(!systemd_boot_entry_matches_default("entry.conf", Some("")));
-    assert!(!systemd_boot_entry_matches_default("entry.conf", None));
-}
-
-#[test]
-fn resolve_boot_relative_path_guards_traversal_and_nul() {
-    let boot = Path::new("/boot");
-    assert_eq!(
-        resolve_boot_relative_path(boot, "/vmlinuz-linux-zen"),
-        PathBuf::from("/boot/vmlinuz-linux-zen")
-    );
-    assert_eq!(
-        resolve_boot_relative_path(boot, "///EFI/Linux/arch.efi"),
-        PathBuf::from("/boot/EFI/Linux/arch.efi")
-    );
-    assert_eq!(
-        resolve_boot_relative_path(boot, "./EFI/./Linux/arch.efi"),
-        PathBuf::from("/boot/EFI/Linux/arch.efi")
-    );
-    for bad in [
-        "/../../etc/passwd",
-        "EFI/../../etc/passwd",
-        "a/..",
-        "..",
-        ".",
-        "/",
-        "///",
-        "",
-        "vmlinuz\0evil",
-        "\0",
-        "ok\0",
-    ] {
-        assert_eq!(
-            resolve_boot_relative_path(boot, bad),
-            PathBuf::from("/boot/vmlinuz-linux"),
-            "failed to reject {bad:?}"
-        );
-    }
-}
-
-#[test]
-fn kernel_matches_running_handles_exact_and_flavor_suffixes() {
-    assert!(kernel_matches_running(
-        "6.12.1-zen1-1-zen",
-        "custom-pkg",
-        Some("6.12.1-zen1-1-zen")
-    ));
-    assert!(kernel_matches_running("6.12.1-zen1-1-zen", "linux-zen", Some("")));
-    assert!(kernel_matches_running("6.6.60-1-lts", "linux-lts", None));
-    assert!(kernel_matches_running("6.12.1-hardened1-1", "linux-hardened", None));
-    assert!(kernel_matches_running("6.12.1-arch1-1", "linux", None));
-    assert!(!kernel_matches_running("6.12.1-zen1-1-zen", "linux", None));
-    assert!(!kernel_matches_running("6.12.1-arch1-lts", "linux", None));
-    assert!(!kernel_matches_running("6.12.1-arch1-zen", "linux", None));
-    assert!(!kernel_matches_running("6.12.1-arch1-hardened", "linux", None));
-    assert!(!kernel_matches_running("6.12.1-arch1-1", "other", None));
-    assert!(!kernel_matches_running("", "linux", Some("6.12.1-arch1-1")));
-    assert!(!kernel_matches_running("", "linux", Some("")));
-}
-
-#[test]
-fn scan_systemd_boot_entries_parses_sanitizes_and_skips_symlinks() {
-    let tmp = TempDir::new("sdboot-entries");
-    assert!(scan_systemd_boot_entries(tmp.path(), "6.12.1-zen1-1-zen").is_empty());
-
-    let loader = tmp.path().join("loader");
-    let entries_dir = loader.join("entries");
-    fs::create_dir_all(&entries_dir).unwrap();
-    fs::write(loader.join("loader.conf"), "default arch-zen-*\n").unwrap();
-
-    fs::write(
-        entries_dir.join("arch-zen-1.conf"),
-        "# comment\ntitle\u{0020}Arch\u{202E}\x07 Zen\nversion 6.12.1-zen1-1-zen\nlinux /vmlinuz-linux-zen\n",
-    )
-    .unwrap();
-    fs::write(
-        entries_dir.join("arch-fallback.conf"),
-        "title \u{200B}\x07\nversion \u{FEFF}6.6.60-1-lts\nlinux /../../etc/passwd\n",
-    )
-    .unwrap();
-    fs::write(entries_dir.join("bare.conf"), "options rw\n").unwrap();
-    fs::write(entries_dir.join("ignored.txt"), "title Skip\n").unwrap();
-    fs::create_dir_all(entries_dir.join("dir.conf")).unwrap();
-
-    // Symlinked entry must be ignored by `read_string_bounded_strict(..., reject_symlinks = true)`.
-    let ext = tmp.path().join("external.conf");
-    fs::write(&ext, "title Sym\nlinux /vmlinuz-linux\n").unwrap();
-    let _ = symlink(&ext, entries_dir.join("symlink.conf"));
-
-    let entries = scan_systemd_boot_entries(tmp.path(), "6.12.1-zen1-1-zen");
-    assert_eq!(entries.len(), 3);
-
-    assert_eq!(entries[0].id, "arch-fallback.conf");
-    assert_eq!(entries[0].display_name, "linux (6.6.60-1-lts)");
-    assert_eq!(entries[0].vmlinuz_path, tmp.path().join("vmlinuz-linux"));
-    assert!(!entries[0].is_default);
-    assert!(!entries[0].is_running);
-
-    assert_eq!(entries[1].id, "arch-zen-1.conf");
-    assert_eq!(entries[1].display_name, "Arch Zen (6.12.1-zen1-1-zen)");
-    assert_eq!(entries[1].vmlinuz_path, tmp.path().join("vmlinuz-linux-zen"));
-    assert!(entries[1].is_default);
-    assert!(entries[1].is_running);
-
-    assert_eq!(entries[2].id, "bare.conf");
-    assert_eq!(entries[2].display_name, "bare.conf");
-    assert_eq!(entries[2].vmlinuz_path, tmp.path().join("vmlinuz-linux"));
-}
-
-#[test]
-fn scan_arch_vmlinuz_kernels_uses_modules_fallback_and_sorts_linux_first() {
-    let tmp = TempDir::new("modules");
-    let boot = tmp.path().join("boot");
-    let modules = tmp.path().join("modules");
-    fs::create_dir_all(&boot).unwrap();
-    fs::create_dir_all(modules.join("6.12.0-zen1-1-zen")).unwrap();
-    fs::create_dir_all(modules.join("6.12.0-arch1-1")).unwrap();
-    fs::create_dir_all(modules.join("6.6.50-1-lts")).unwrap();
-    fs::write(modules.join("6.12.0-zen1-1-zen/pkgbase"), "linux-zen\n").unwrap();
-    fs::write(modules.join("6.12.0-arch1-1/pkgbase"), "linux\n").unwrap();
-    fs::write(modules.join("not-a-dir"), "ignored").unwrap();
-    fs::create_dir_all(boot.join("vmlinuz-dir-ignored")).unwrap();
-    fs::write(boot.join("vmlinuz-"), "ignored").unwrap();
-
-    let entries = scan_arch_vmlinuz_kernels(&boot, &modules, "6.12.0-zen1-1-zen", Some("0"));
-    assert_eq!(entries.len(), 3);
-    assert_eq!(entries[0].id, "vmlinuz-linux");
-    assert!(entries[0].is_default);
-    assert!(!entries[0].is_running);
-    assert_eq!(entries[1].id, "vmlinuz-linux-lts");
-    assert_eq!(entries[2].id, "vmlinuz-linux-zen");
-    assert!(entries[2].is_running);
-}
-
-#[test]
-fn scan_arch_vmlinuz_kernels_rejects_invalid_pkgbase_and_handles_boot_only() {
-    let tmp = TempDir::new("pkgbase-invalid");
-    let boot = tmp.path().join("boot");
-    let modules = tmp.path().join("modules");
-    fs::create_dir_all(&boot).unwrap();
-    fs::create_dir_all(modules.join("6.12.0-zen1-1-zen")).unwrap();
-    fs::create_dir_all(modules.join("6.12.0-hardened1-1")).unwrap();
-    fs::write(modules.join("6.12.0-zen1-1-zen/pkgbase"), "../../etc/passwd\n").unwrap();
-    fs::write(
-        modules.join("6.12.0-hardened1-1/pkgbase"),
-        format!("{}\n", "a".repeat(65)),
-    )
-    .unwrap();
-    fs::write(boot.join("vmlinuz-custom"), "").unwrap();
-
-    // 64-byte valid pkgbase is accepted.
-    let valid_64 = "p".repeat(64);
-    fs::create_dir_all(modules.join("6.12.0-custom")).unwrap();
-    fs::write(modules.join("6.12.0-custom/pkgbase"), format!("{valid_64}\n")).unwrap();
-
-    let entries =
-        scan_arch_vmlinuz_kernels(&boot, &modules, "6.12.0-zen1-1-zen", Some("vmlinuz-custom"));
-    assert!(entries.iter().any(|k| k.id == "vmlinuz-linux-zen"));
-    assert!(entries.iter().any(|k| k.id == "vmlinuz-linux-hardened"));
-    assert!(entries.iter().any(|k| k.id == format!("vmlinuz-{valid_64}")));
-    assert!(
-        entries
-            .iter()
-            .any(|k| k.id == "vmlinuz-custom" && k.is_default && k.display_name == "custom")
-    );
-    assert!(!entries.iter().any(|k| k.id.contains("etc")));
-}
-
-#[test]
 fn scan_snapper_configs_dir_filters_invalid_and_puts_root_first() {
     let tmp = TempDir::new("snapper");
     assert!(scan_snapper_configs_dir(&tmp.path().join("missing")).is_empty());
@@ -456,15 +148,7 @@ fn scan_snapper_configs_dir_filters_invalid_and_puts_root_first() {
     let max_valid = "c".repeat(64);
     let too_long = "x".repeat(65);
     for name in [
-        "home",
-        "root",
-        ".hidden",
-        "bad name",
-        "-flag",
-        "data",
-        "my_cfg-1",
-        &max_valid,
-        &too_long,
+        "home", "root", ".hidden", "bad name", "-flag", "data", "my_cfg-1", &max_valid, &too_long,
     ] {
         fs::write(tmp.path().join(name), "").unwrap();
     }
@@ -481,91 +165,109 @@ fn scan_snapper_configs_dir_filters_invalid_and_puts_root_first() {
 }
 
 #[test]
-fn probe_boot_and_kernels_in_detects_grub_systemd_boot_and_unknown() {
-    let tmp = TempDir::new("runner");
-    let boot = tmp.path().join("boot");
-    let modules = tmp.path().join("modules");
-    let snapper = tmp.path().join("snapper");
-    let osrel = tmp.path().join("osrelease");
-    let cmdline = tmp.path().join("cmdline");
-    let grub = tmp.path().join("grub");
-    let efivar = tmp.path().join("efivar");
-    fs::create_dir_all(&boot).unwrap();
-    fs::create_dir_all(modules.join("6.12.0-zen1-1-zen")).unwrap();
-    fs::create_dir_all(&snapper).unwrap();
-    fs::write(modules.join("6.12.0-zen1-1-zen/pkgbase"), "linux-zen\n").unwrap();
-    fs::write(&osrel, "6.12.0-zen1-1-zen\u{202E}\x07\n").unwrap();
-    fs::write(&cmdline, "quiet rw\u{200B}\x1b\n").unwrap();
+fn loader_info_rejects_trailing_garbage_symlinks_and_disguised_controls() {
+    let tmp = TempDir::new("info");
+    let path = tmp.path().join("efi");
+    write_efivar_utf16(&path, "systemd-boot 257");
+    assert_eq!(
+        parse_efi_loader_info(&path).as_deref(),
+        Some("systemd-boot 257")
+    );
+    let wrapped = tmp.path().join("alias");
+    symlink(&path, &wrapped).unwrap();
+    assert!(parse_efi_loader_info(&wrapped).is_none());
+    for c in ALL_17_BIDI_CHARS
+        .into_iter()
+        .chain(all_65_c0_c1_controls())
+        .chain(ALL_18_NON_CONTROL_UNICODE_WS)
+    {
+        write_efivar_utf16(&path, &format!("system{c}d-boot 257"));
+        assert_eq!(parse_efi_loader_info(&path), None);
+    }
+    for raw in [
+        vec![6, 0, 0, 0],
+        vec![6, 0, 0, 0, b'a', 0],
+        vec![6, 0, 0, 0, b'a', 0, 0],
+        vec![6, 0, 0, 0, 0, 0, 1, 0],
+        vec![0; MAX_EFIVAR_BYTES + 1],
+    ] {
+        fs::write(&path, raw).unwrap();
+        assert!(parse_efi_loader_info(&path).is_none());
+    }
+}
+
+#[test]
+fn malformed_bls_paths_never_fall_back_to_an_unrelated_image() {
+    let tmp = TempDir::new("bls");
+    let dir = tmp.path().join("loader/entries");
+    fs::create_dir_all(&dir).unwrap();
+    let source = tmp.path().join("other");
+    fs::write(&source, "title Fake\nlinux /vmlinuz\n").unwrap();
+    symlink(&source, dir.join("symlink.conf")).unwrap();
     fs::write(
-        &grub,
-        "GRUB_DEFAULT=\"Advanced options for Arch Linux>Arch Linux, with Linux linux-zen\"\n",
+        dir.join("giant.conf"),
+        "A".repeat(MAX_BOOT_CONFIG_BYTES + 1),
     )
     .unwrap();
+    fs::write(dir.join("bare.conf"), "options rw\n").unwrap();
+    for (i, path) in [
+        "//evil",
+        "../outside",
+        "/a/../wrong",
+        "/./a",
+        "/empty/",
+        "/a\\b",
+        "relative",
+        "",
+        "/a\0x",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(resolve_boot_relative_path(tmp.path(), path).is_none());
+        fs::write(
+            dir.join(format!("bad-{i}.conf")),
+            format!("title Invalid\nlinux {path}\n"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        dir.join("good.conf"),
+        "title Arch\u{200b}\u{7} Zen\nversion 6.1\nlinux /vmlinuz-zen\noptions secret=hidden\n",
+    )
+    .unwrap();
+    let rows = scan_systemd_boot_entries(tmp.path());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].display_name, "Arch Zen (6.1)");
+    assert_eq!(rows[0].vmlinuz_path, tmp.path().join("vmlinuz-zen"));
+    assert!(!rows[0].is_default && !rows[0].is_running);
+    assert!(!format!("{rows:?}").contains("hidden"));
+}
 
-    let grub_status = probe_boot_and_kernels_in(
-        &BootProbePaths {
-            boot_dir: &boot,
-            etc_default_grub: &grub,
-            modules_dir: &modules,
-            osrelease_path: &osrel,
-            cmdline_path: &cmdline,
-            snapper_configs_dir: &snapper,
-            efi_loader_info_path: None,
-        },
-        false,
+#[test]
+fn installed_versions_are_distinct_and_only_exact_release_matches() {
+    let tmp = TempDir::new("modules");
+    let boot = tmp.path().join("boot");
+    let mods = tmp.path().join("modules");
+    for version in ["6.1.1-arch1", "6.1.2-arch1"] {
+        fs::create_dir_all(mods.join(version)).unwrap();
+        fs::write(mods.join(version).join("pkgbase"), "custom-kernel\n").unwrap();
+    }
+    let empty = scan_installed(&boot, &mods, "6.1.3-arch1");
+    assert_eq!(empty.len(), 2);
+    assert!(empty.iter().all(|entry| !entry.is_default
+        && !entry.is_running
+        && entry.vmlinuz_path.as_os_str().is_empty()));
+    fs::create_dir(&boot).unwrap();
+    fs::write(boot.join("vmlinuz-example"), "image").unwrap();
+    symlink(boot.join("vmlinuz-example"), boot.join("vmlinuz-link")).unwrap();
+    fs::create_dir(mods.join("malformed")).unwrap();
+    fs::write(mods.join("malformed/pkgbase"), "../../evil\n").unwrap();
+    let installed = scan_installed(&boot, &mods, "6.1.2-arch1");
+    assert_eq!(installed.len(), 3);
+    assert_eq!(
+        installed.iter().find(|v| v.is_running).unwrap().id,
+        "6.1.2-arch1"
     );
-    assert_eq!(grub_status.bootloader, BootloaderKind::Grub);
-    assert_eq!(grub_status.running_kernel, "6.12.0-zen1-1-zen");
-    assert_eq!(grub_status.cmdline, "quiet rw");
-    assert!(!grub_status.snapper_available);
-    assert!(
-        grub_status
-            .installed_kernels
-            .iter()
-            .any(|k| k.id == "vmlinuz-linux-zen" && k.is_default && k.is_running)
-    );
-
-    // `efivarfs` mentioning `systemd-boot` takes precedence over GRUB and falls back to modules.
-    write_efivar_utf16(&efivar, "systemd-boot 257");
-    fs::write(snapper.join("root"), "").unwrap();
-    let sd_status = probe_boot_and_kernels_in(
-        &BootProbePaths {
-            boot_dir: &boot,
-            etc_default_grub: &grub,
-            modules_dir: &modules,
-            osrelease_path: &osrel,
-            cmdline_path: &cmdline,
-            snapper_configs_dir: &snapper,
-            efi_loader_info_path: Some(&efivar),
-        },
-        false,
-    );
-    assert_eq!(sd_status.bootloader, BootloaderKind::SystemdBoot);
-    assert!(sd_status.snapper_available);
-    assert_eq!(sd_status.snapper_configs, vec!["root".to_string()]);
-    assert!(
-        sd_status
-            .installed_kernels
-            .iter()
-            .any(|k| k.id == "vmlinuz-linux-zen")
-    );
-
-    // Symlinked etc_default_grub must NOT classify bootloader as GRUB.
-    let sym_grub = tmp.path().join("sym_grub");
-    let _ = symlink(&grub, &sym_grub);
-    let sym_status = probe_boot_and_kernels_in(
-        &BootProbePaths {
-            boot_dir: &tmp.path().join("empty_boot"),
-            etc_default_grub: &sym_grub,
-            modules_dir: &tmp.path().join("missing_modules"),
-            osrelease_path: &tmp.path().join("missing_osrel"),
-            cmdline_path: &tmp.path().join("missing_cmdline"),
-            snapper_configs_dir: &tmp.path().join("missing_snapper"),
-            efi_loader_info_path: Some(&tmp.path().join("missing_efivar")),
-        },
-        true,
-    );
-    assert_eq!(sym_status.bootloader, BootloaderKind::Unknown);
-    assert!(sym_status.snapper_available);
-    assert!(sym_status.installed_kernels.is_empty());
+    assert!(!installed.iter().any(|v| v.is_default));
 }

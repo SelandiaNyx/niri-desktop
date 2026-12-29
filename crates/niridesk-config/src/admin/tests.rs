@@ -9,6 +9,7 @@ fn only_a_canonical_unprivileged_actor() {
     assert_eq!(super::caller("1001"), Some(1001));
 }
 
+mod bluez;
 mod pacman_options;
 use super::install::Install;
 use niridesk_config::{

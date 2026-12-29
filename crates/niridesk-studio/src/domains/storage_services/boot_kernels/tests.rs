@@ -152,56 +152,8 @@ fn boot_kernels_copy_and_helpers_pass_single_language_audit() {
             "当前未检测到可读的系统快照（非 Btrfs 分区或权限受限时将自动跳过）。",
             "No readable Snapper snapshots detected (skipped cleanly on ext4/non-Btrfs systems or restricted permissions).",
         ),
-        ("内核与开机引导项", "Bootloader & Installed Kernels"),
-        (
-            "自动探测系统引导器（GRUB 或 systemd-boot）与全部已安装内核，支持安全切换默认开机启动内核。",
-            "Detect active bootloader (GRUB or systemd-boot) and installed Arch kernels, and safely set the default boot kernel.",
-        ),
-        ("刷新内核", "Refresh"),
-        ("引导加载器", "Bootloader"),
-        ("当前运行内核", "Running Kernel"),
-        ("默认启动内核", "Default Boot Kernel"),
-        (
-            "正在后台读取系统引导器与已安装内核列表…",
-            "Probing bootloader and installed kernel entries in the background...",
-        ),
-        ("未知", "Unknown"),
-        ("未指定", "Unspecified"),
-        (
-            "未扫描到已安装内核条目（若 /boot 权限受限，请检查内核包状态后刷新）。",
-            "No installed kernel entries detected (click Refresh to retry).",
-        ),
-        ("当前运行", "Running"),
-        ("默认引导", "Default"),
-        ("设为默认启动内核", "Set as Default"),
-        ("只读预览模式", "Read-only preview"),
-        ("更改默认启动内核？", "Change Default Boot Kernel?"),
-        ("鉴权并应用", "Authorize & Apply"),
-        (
-            "未检测到受支持的 GRUB 或 systemd-boot 引导器，已禁用自动修改。",
-            "Unsupported or undetected bootloader; default kernel switching is disabled.",
-        ),
-        (
-            "该内核已是当前默认开机引导项。",
-            "This kernel is already the active default boot entry.",
-        ),
-        (
-            "将该内核设为下次开机默认启动内核（需 Polkit 管理员鉴权）",
-            "Set this kernel as the default boot entry via Polkit authentication",
-        ),
-        (
-            "正在请求 Polkit 鉴权并更新默认引导配置…",
-            "Requesting Polkit authentication to update default boot entry...",
-        ),
-        (
-            "已取消管理员鉴权，默认启动内核保持不变。",
-            "Polkit authorization cancelled; default kernel unchanged.",
-        ),
-        ("探测失败", "Probe Failed"),
-        (
-            "切换默认启动内核将更新引导器配置并请求 Polkit 管理员鉴权，下次重启生效。",
-            "Changing the default boot kernel updates bootloader config via Polkit and takes effect on next reboot.",
-        ),
+        // Boot controls and live localized status reasons are exercised
+        // by kernels_card/tests.rs with complete synthetic menus.
     ];
 
     for loc in UiLocale::ALL {

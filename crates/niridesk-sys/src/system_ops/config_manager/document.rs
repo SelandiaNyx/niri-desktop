@@ -13,6 +13,7 @@ use crate::fs_safe::{
 };
 use crate::net_advanced::environment_file::{Kind, Snapshot as Environment};
 use niridesk_config::{
+    SystemTarget, bluez,
     history::{self, Receipt},
     pacman::{self, MirrorIssue, PackageSource, SourceIssue},
     proof,
@@ -34,6 +35,7 @@ pub(super) struct Baseline {
     pub backups_root: PathBuf,
     pub image: Option<Snapshot>,
     pub environment: Option<Environment>,
+    pub bluetooth: Option<bluez::Service>,
     pub package_source: Option<Result<PackageSource, SourceIssue>>,
     pub undo: Option<Receipt>,
     pub scope: String,
@@ -98,6 +100,7 @@ impl ConfigDocument {
             || old.image != now.image
             || old.undo != now.undo
             || old.environment != now.environment
+            || old.bluetooth != now.bluetooth
             || old.package_source != now.package_source
         {
             return Err(changed());
@@ -159,7 +162,20 @@ impl ConfigFilesManager {
     }
 
     pub fn open_document(&self, spec_id: &str) -> Result<ConfigDocument, SystemOpsError> {
-        let mut entry = self.find_entry(spec_id)?;
+        self.open_entry(self.find_entry(spec_id)?)
+    }
+
+    // This dedicated target is never added to general discovery, raw
+    // editors, archive export or bulk refresh. Only its typed UI opens it.
+    pub(super) fn open_reviewed(&self, id: &str) -> Result<ConfigDocument, SystemOpsError> {
+        if id == SystemTarget::BluezExperimental.id() {
+            self.open_entry(super::bluez_experimental::entry(self))
+        } else {
+            self.open_document(id)
+        }
+    }
+
+    fn open_entry(&self, mut entry: ConfigCatalogEntry) -> Result<ConfigDocument, SystemOpsError> {
         let location = self.verify_safe_entry_path(&entry)?;
         let limit = location.target.map_or(MAX_CONFIG_FILE_BYTES, |t| t.limit());
         // Never create either package file. The shared openat2 guard
@@ -183,6 +199,9 @@ impl ConfigFilesManager {
                 }
                 Err(_) => return Err(denied()),
             }
+        } else if location.target == Some(SystemTarget::BluezExperimental) {
+            let (etc, gid) = self.package_root()?;
+            Some(bluez::read_public(&etc, gid)?)
         } else {
             location.read(limit)?
         };
@@ -206,8 +225,19 @@ impl ConfigFilesManager {
         let package_source = package.as_ref().and_then(|(target, etc, gid)| {
             PackageSource::inspect(*target, etc, *gid, image.as_ref())
         });
+        let bluetooth = if location.target == Some(SystemTarget::BluezExperimental) {
+            let service = self.bluetooth_source(image.as_ref().ok_or_else(denied)?);
+            if service.is_none() {
+                entry.read_only = true;
+                entry.requires_polkit = false;
+            }
+            service
+        } else {
+            None
+        };
         let version = match (&package_source, &image) {
             (Some(Ok(source)), Some(file)) => source.version(file),
+            (_, Some(file)) if let Some(service) = &bluetooth => service.version(file),
             _ => proof::version(&scope, image.as_ref()),
         };
         if matches!(package_source, Some(Err(_))) {
@@ -253,7 +283,7 @@ impl ConfigFilesManager {
                     .filter(|receipt| {
                         location
                             .target
-                            .filter(|t| t.is_package())
+                            .filter(|t| t.is_package() || *t == SystemTarget::BluezExperimental)
                             .is_none_or(|target| {
                                 target.validate(Some(&text), receipt.original()).is_ok()
                             })
@@ -267,6 +297,7 @@ impl ConfigFilesManager {
             image,
             environment,
             package_source,
+            bluetooth,
             undo,
             scope,
             version,

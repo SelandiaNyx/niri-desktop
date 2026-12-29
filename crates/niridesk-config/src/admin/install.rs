@@ -8,13 +8,13 @@ use std::io::{self, ErrorKind};
 use std::path::Path;
 
 use niridesk_config::{
-    SystemTarget,
+    SystemTarget, bluez,
     history::History,
     kernel_modules::{self, ModulePolicy},
     pacman::{PackageSource, read_public},
     proof::{self, Operation, Request},
 };
-use niridesk_fs::transaction::{Directory, Snapshot};
+use niridesk_fs::transaction::{Directory, Snapshot, Stamp};
 
 fn invalid() -> io::Error {
     ErrorKind::InvalidData.into()
@@ -94,6 +94,9 @@ impl Install<'_> {
     }
 
     pub(super) fn current(&self, target: SystemTarget) -> io::Result<Option<Snapshot>> {
+        if target == SystemTarget::BluezExperimental {
+            return bluez::read_public(&self.etc, rustix::process::getegid().as_raw()).map(Some);
+        }
         if target.is_package() {
             return read_public(&self.etc, rustix::process::getegid().as_raw(), target).map(Some);
         }
@@ -133,6 +136,19 @@ impl Install<'_> {
     }
 
     pub fn submit(&self, req: &Request, actor: u32, body: Option<String>) -> io::Result<String> {
+        self.submit_checked(req, actor, body, &bluez::Service::current)
+    }
+
+    // Production always enters through submit() with the real observer.
+    // A private callback allows the entire transaction to be exercised
+    // against a synthetic installation without an alternate CLI root.
+    pub(super) fn submit_checked(
+        &self,
+        req: &Request,
+        actor: u32,
+        body: Option<String>,
+        observe: &dyn Fn(&Stamp) -> io::Result<bluez::Service>,
+    ) -> io::Result<String> {
         let target = req.target;
         let scope = target.id();
         let limit = target.limit();
@@ -165,8 +181,22 @@ impl Install<'_> {
             .transpose()
             .map_err(|_| invalid())
         };
+        let service = |image: Option<&Snapshot>| -> io::Result<Option<bluez::Service>> {
+            if target != SystemTarget::BluezExperimental {
+                return Ok(None);
+            }
+            let file = image.ok_or_else(invalid)?;
+            if self.current(target)?.as_ref() != Some(file) {
+                return Err(changed());
+            }
+            observe(&file.stamp).map(Some)
+        };
+        let bluez = service(current.as_ref())?;
         let source = consumer(current.as_ref())?;
         let version = |image: Option<&Snapshot>| -> io::Result<String> {
+            if let Some(daemon) = &bluez {
+                return Ok(daemon.version(image.ok_or_else(invalid)?));
+            }
             match source.as_ref() {
                 Some(ctx) => Ok(ctx.version(image.ok_or_else(invalid)?)),
                 None => Ok(proof::version(scope, image)),
@@ -185,12 +215,20 @@ impl Install<'_> {
             return Err(changed());
         }
         target.validate(original, desired).map_err(|_| invalid())?;
+        // Re-commenting a field is only allowed via the authenticated
+        // inverse of the template->enabled operation, never a raw Save.
+        if bluez.is_some()
+            && req.operation == Operation::Save
+            && bluez::render(original.ok_or_else(invalid)?).ok().as_deref() != desired
+        {
+            return Err(invalid());
+        }
         let desired = desired.map(str::to_owned);
         let journal = history.prepare(req.operation, &req.nonce, original)?;
-        let parent = self.parent(target, desired.is_some())?;
+        let parent = self.parent(target, desired.is_some() && bluez.is_none())?;
         let guard = parent.lock()?;
         self.module_guard(target, original, desired.as_deref())?;
-        if consumer(current.as_ref())? != source {
+        if consumer(current.as_ref())? != source || service(current.as_ref())? != bluez {
             return Err(changed());
         }
         let after = guard.replace(
@@ -205,7 +243,10 @@ impl Install<'_> {
                 if let Some(observe) = self.after_publish {
                     observe()
                 }
-                if text(value)? != desired.as_deref() || consumer(value)? != source {
+                if text(value)? != desired.as_deref()
+                    || consumer(value)? != source
+                    || service(value)? != bluez
+                {
                     return Err(changed());
                 }
                 journal.complete(&version(value)?)

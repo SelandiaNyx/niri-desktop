@@ -104,19 +104,11 @@ pub(in crate::domains::audio_capture) fn build_card_profiles_card(
                 set_badge_state(&badge, kind, &b_txt);
                 clear_box_children(&list);
 
-                if !probe.pactl_available {
+                if !probe.pactl_available || !probe.pipewire_online {
                     list.append(&build_list_note_row(tr(
                         loc,
-                        "未检测到音频控制工具，无法读取声卡配置文件。",
-                        "pactl was not found in PATH; card profile controls are unavailable.",
-                    )));
-                    return;
-                }
-                if !probe.pipewire_online {
-                    list.append(&build_list_note_row(tr(
-                        loc,
-                        "PipeWire 音频服务当前离线，请启动用户音频服务后刷新。",
-                        "PipeWire daemon is currently offline; start PipeWire and refresh.",
+                        "无法读取声卡配置。音频服务恢复后请刷新。",
+                        "Could not read card profiles. Refresh after the audio service reconnects.",
                     )));
                     return;
                 }

@@ -340,7 +340,7 @@ fn card_count_badge_precedence_and_counts_pass_single_language_audit() {
             },
             UiLocale::ZhCn,
             BadgeKind::Warn,
-            "音频控制工具缺失",
+            "无法读取声卡",
         ),
         (
             AudioCardsProbe {
@@ -351,7 +351,7 @@ fn card_count_badge_precedence_and_counts_pass_single_language_audit() {
             },
             UiLocale::EnUs,
             BadgeKind::Warn,
-            "pactl Unavailable",
+            "Cards unavailable",
         ),
         // Offline PipeWire takes precedence over cached card list.
         (
@@ -363,7 +363,7 @@ fn card_count_badge_precedence_and_counts_pass_single_language_audit() {
             },
             UiLocale::ZhCn,
             BadgeKind::Warn,
-            "PipeWire 离线",
+            "音频服务不可用",
         ),
         (
             AudioCardsProbe {
@@ -374,7 +374,7 @@ fn card_count_badge_precedence_and_counts_pass_single_language_audit() {
             },
             UiLocale::EnUs,
             BadgeKind::Warn,
-            "PipeWire Offline",
+            "Audio unavailable",
         ),
         // Online states with 0, 1, and mixed Bluetooth/non-Bluetooth cards.
         (

@@ -357,7 +357,7 @@ SCX_FLAGS='-s 700 -S'
     }
 
     #[test]
-    fn grub_systemd_boot_kernel_probe_patch_and_snapper_validation() {
+    fn grub_systemd_boot_kernel_probe_and_snapper_validation() {
         let tmp = unique_tmp_dir("boot");
 
         // 1. GRUB fixture with restricted/unreadable `/boot` fallback via `/usr/lib/modules`
@@ -394,27 +394,20 @@ SCX_FLAGS='-s 700 -S'
             },
             true,
         );
-        assert_eq!(grub_status.bootloader, BootloaderKind::Grub);
+        // Generator inputs are not effective menu settings. Never collect
+        // kernel arguments, or infer the running release from a flavor.
+        assert_eq!(grub_status.bootloader, BootloaderKind::Unknown);
         assert_eq!(grub_status.running_kernel, "7.3.8-arch1-1");
-        assert_eq!(grub_status.cmdline, "quiet loglevel=3");
-        assert_eq!(grub_status.grub_default_entry.as_deref(), Some("0"));
+        assert!(grub_status.cmdline.is_empty());
+        assert_eq!(grub_status.grub_default_entry, None);
         assert_eq!(grub_status.installed_kernels.len(), 2);
-        assert_eq!(grub_status.installed_kernels[0].id, "vmlinuz-linux");
-        assert!(grub_status.installed_kernels[0].is_running);
-        assert!(grub_status.installed_kernels[0].is_default);
-        assert_eq!(grub_status.installed_kernels[1].id, "vmlinuz-linux-lts");
-        assert!(!grub_status.installed_kernels[1].is_running);
-        assert_eq!(grub_status.snapper_configs, vec!["root", "home"]);
-
-        let patched = patch_grub_default_line(
-            "# comment\nGRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT=\"quiet\"\n",
-            "Advanced options for Arch Linux>Arch Linux, with Linux linux-lts",
+        assert!(
+            grub_status
+                .installed_kernels
+                .iter()
+                .all(|entry| !entry.is_running && !entry.is_default)
         );
-        assert!(patched.contains(
-            "GRUB_DEFAULT=\"Advanced options for Arch Linux>Arch Linux, with Linux linux-lts\"\n"
-        ));
-        assert!(patched.contains("GRUB_CMDLINE_LINUX_DEFAULT=\"quiet\"\n"));
-        assert!(patched.contains("# comment\n"));
+        assert_eq!(grub_status.snapper_configs, vec!["root", "home"]);
 
         // 2. systemd-boot fixture
         let sd_boot = tmp.join("sd_boot");
@@ -443,14 +436,14 @@ SCX_FLAGS='-s 700 -S'
             },
             false,
         );
-        assert_eq!(sd_status.bootloader, BootloaderKind::SystemdBoot);
+        assert_eq!(sd_status.bootloader, BootloaderKind::Unknown);
         assert_eq!(sd_status.installed_kernels.len(), 2);
         let lts_entry = sd_status
             .installed_kernels
             .iter()
             .find(|k| k.id == "arch-lts.conf")
             .unwrap();
-        assert!(lts_entry.is_default);
+        assert!(!lts_entry.is_default);
         assert!(!lts_entry.is_running);
 
         // Snapper validation
@@ -475,7 +468,7 @@ SCX_FLAGS='-s 700 -S'
     }
 
     #[test]
-    fn probes_live_host_kernel_silicon_gpu_and_boot_readonly() {
+    fn probes_live_host_kernel_silicon_gpu_readonly() {
         let scx = probe_scx_runtime();
         assert!(!scx.state.is_empty());
         assert!(scx.installed_schedulers.contains(&ScxSchedulerChoice::DefaultEevdf));
@@ -488,6 +481,4 @@ SCX_FLAGS='-s 700 -S'
             assert!(!g.pci_bdf.is_empty());
         }
 
-        let boot = probe_boot_and_kernels();
-        assert!(!boot.running_kernel.is_empty());
     }

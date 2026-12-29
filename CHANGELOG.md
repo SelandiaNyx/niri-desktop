@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Boot entries and Bluetooth settings
+
+- Read generated GRUB menus without rewriting them. Review a verified systemd-boot entry, change the default through the system helper and undo it before leaving the session.
+- Inspect the Bluetooth experimental interface setting on demand. Check the service again after authorization and preserve unrelated settings. Ship device permission notes without active grants.
+- Distinguish unavailable audio services from a device list with no microphone.
+
 ### Audio routing and device status
 
 - Bind mixer and microphone actions to the reviewed local server, device and stream. Check channel levels independently and preserve the session manager’s routing decisions.

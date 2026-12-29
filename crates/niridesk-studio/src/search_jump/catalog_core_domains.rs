@@ -460,11 +460,11 @@ pub(super) const CORE_DOMAIN_CARDS: &[StaticCardSpec] = &[
     StaticCardSpec {
         tab: StudioTab::NetworkRemote,
         card_id: "net-bluetooth",
-        zh: "Bluetooth 蓝牙配对、设备管理与外设电量",
-        en: "Bluetooth Adapter, Pair/Forget & Peripheral Battery",
-        sub_zh: "开关蓝牙电源、发现并配对或取消配对移除周边外设，查看无线耳机与手柄实时电量",
-        sub_en: "Toggle Bluetooth power, scan, pair, connect, unpair, or forget peripherals and monitor battery levels",
-        kw: "bluetooth bluez pair unpair forget trust connect disconnect headphone controller battery 蓝牙 配对 取消配对 移除 耳机 手柄 电量",
+        zh: "蓝牙设备与电量",
+        en: "Bluetooth Devices & Battery",
+        sub_zh: "管理蓝牙电源、配对与连接，查看设备电量，按需检查全局实验接口",
+        sub_en: "Manage Bluetooth devices and battery reports, or review global experimental interfaces",
+        kw: "bluetooth bluez pair unpair forget trust connect disconnect headphone controller battery experimental interfaces main.conf 蓝牙 配对 取消配对 移除 耳机 手柄 电量 蓝牙实验接口 全局实验接口",
     },
     StaticCardSpec {
         tab: StudioTab::NetworkRemote,

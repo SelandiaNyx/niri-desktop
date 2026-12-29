@@ -4,10 +4,10 @@
 //! - `scx_sched`: live `sched_ext` (`scx`) BPF scheduler probing & Polkit hot-switching.
 //! - `cpu_power`: CPU governor, EPP, frequency, and turbo/boost probing & Polkit control.
 //! - `pcie_rebar`: PCIe link speed/width, VRAM/ReBAR, Vulkan ICD & VA-API driver inspection.
-//! - `bootloader_snapper`: `GRUB`/`systemd-boot` default kernel switching & Snapper snapshots.
+//! - `bootloader_snapper`: read-only GRUB and verified systemd-boot selection & Snapper snapshots.
 //!
-//! Safety invariant: strict allowlists on scheduler slugs, CPU tokens, kernel IDs, and Snapper
-//! configs; shell helpers pass values solely via positional `$1` arguments after backing up `/etc`.
+//! Keep device controls and Snapper independent. The default boot entry
+//! requires a separate versioned proof, validated again after authorization.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -29,9 +29,10 @@ mod scx_sched;
 mod tests;
 
 pub use bootloader_snapper::{
-    BootKernelStatus, BootProbePaths, BootloaderKind, InstalledKernelEntry,
-    build_snapper_create_polkit_args, create_snapper_snapshot_via_polkit, patch_grub_default_line,
-    probe_boot_and_kernels, probe_boot_and_kernels_in, set_default_kernel_via_polkit,
+    BootChange, BootEvidenceIssue, BootIssue, BootKernelStatus, BootMenu, BootProbePaths,
+    BootloaderKind, GrubSelection, InstalledKernelEntry, build_snapper_create_polkit_args,
+    create_snapper_snapshot_via_polkit, probe_boot_and_kernels, probe_boot_and_kernels_in,
+    read_boot_menu,
 };
 pub use cpu_power::{
     CpuSiliconStatus, build_cpu_epp_polkit_args, build_cpu_epp_polkit_args_for_status,
@@ -57,10 +58,8 @@ pub(super) const PCI_SYSFS_ROOT: &str = "/sys/bus/pci/devices";
 pub(super) const VULKAN_ICD_DIR: &str = "/usr/share/vulkan/icd.d";
 pub(super) const DRI_LIB_DIR: &str = "/usr/lib/dri";
 pub(super) const BOOT_DIR: &str = "/boot";
-pub(super) const ETC_DEFAULT_GRUB_PATH: &str = "/etc/default/grub";
 pub(super) const MODULES_DIR: &str = "/usr/lib/modules";
 pub(super) const PROC_OSRELEASE_PATH: &str = "/proc/sys/kernel/osrelease";
-pub(super) const PROC_CMDLINE_PATH: &str = "/proc/cmdline";
 pub(super) const SNAPPER_CONFIGS_DIR: &str = "/etc/snapper/configs";
 pub(super) const EFI_LOADER_INFO_PATH: &str =
     "/sys/firmware/efi/efivars/LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";

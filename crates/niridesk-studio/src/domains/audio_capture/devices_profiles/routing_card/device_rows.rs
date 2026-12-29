@@ -60,6 +60,15 @@ fn build_device_choice_row(
     row
 }
 
+// No verified server means no evidence about which devices are present.
+fn unavailable_row(locale: UiLocale) -> &'static str {
+    tr(
+        locale,
+        "音频服务不可用。连接恢复后请刷新。",
+        "Audio service unavailable. Refresh after reconnecting.",
+    )
+}
+
 /// Rebuild output sink rows below the pinned master level row (row index 0).
 pub(super) fn rebuild_sink_cards(
     container: &gtk4::Box,
@@ -71,11 +80,12 @@ pub(super) fn rebuild_sink_cards(
     clear_list_after(container, 1);
     let sinks = &snap.sinks;
     if sinks.is_empty() {
-        container.append(&build_list_note_row(tr(
-            locale,
-            "当前未检测到 PipeWire 输出设备。",
-            "No active PipeWire output devices detected.",
-        )));
+        let note = if snap.connected() {
+            tr(locale, "未检测到输出设备。", "No audio outputs detected.")
+        } else {
+            unavailable_row(locale)
+        };
+        container.append(&build_list_note_row(note));
         return;
     }
 
@@ -106,11 +116,18 @@ pub(super) fn rebuild_source_cards(
     clear_list_after(container, 1);
     let list_to_show: Vec<_> = snap.sources.iter().filter(|s| !s.is_monitor).collect();
     if list_to_show.is_empty() {
-        container.append(&build_list_note_row(tr(
-            locale,
-            "未检测到可用麦克风或音频输入设备。",
-            "No microphone or audio input devices detected.",
-        )));
+        let note = if !snap.connected() {
+            unavailable_row(locale)
+        } else if snap.sources.is_empty() {
+            tr(locale, "未检测到输入设备。", "No audio inputs detected.")
+        } else {
+            tr(
+                locale,
+                "只有回放监听源，无法控制麦克风。",
+                "Only playback monitors are available. Microphone controls are disabled.",
+            )
+        };
+        container.append(&build_list_note_row(note));
         return;
     }
 

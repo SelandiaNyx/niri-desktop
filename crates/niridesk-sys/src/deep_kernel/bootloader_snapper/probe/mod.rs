@@ -1,29 +1,13 @@
-//! Read-only Arch bootloader (`GRUB` / `systemd-boot`), kernel inventory, and Snapper config
-//! discovery using bounded `fs_safe` reads and traversal-safe `systemd-boot` entry paths.
-//!
-//! # Responsibilities
-//! - `config_parse`: GRUB variable extraction, `efivarfs` `LoaderInfo` decoding, `systemd-boot`
-//!   default pattern matching, and traversal-safe boot-relative path resolution.
-//! - `kernel_scan`: `systemd-boot` entry enumeration and `/boot` + `/usr/lib/modules` fallback
-//!   kernel inventory scanning.
-//! - `snapper_probe`: passive local config discovery without activating snapperd in
-//!   `/etc/snapper/configs`.
-//! - `runner`: top-level `probe_boot_and_kernels` and testable `probe_boot_and_kernels_in`
-//!   orchestration.
-//!
-//! # Non-Responsibilities
-//! - Does NOT mutate bootloader configs, invoke Polkit (`polkit_ops.rs`), or patch GRUB lines
-//!   (`grub_patch.rs`).
-//!
-//! # Safety & Invariants
-//! - Rejects `..`, root/prefix, and NUL components when resolving `systemd-boot` `linux` paths.
-//! - Gracefully degrades when `/boot` is `0700` root-only or optional tools are absent.
+//! Read-only boot inventory and isolated Snapper config discovery. A
+//! generated menu, a kernel package and a verified loader identity have
+//! distinct semantics. Never authorize writes using a display record.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 mod config_parse;
+mod grub;
 mod kernel_scan;
 mod runner;
 mod snapper_probe;
@@ -31,7 +15,8 @@ mod snapper_probe;
 #[cfg(test)]
 mod tests;
 
-pub(super) use config_parse::parse_grub_var;
+pub use grub::GrubSelection;
+pub(super) use runner::local_inventory;
 pub use runner::{probe_boot_and_kernels, probe_boot_and_kernels_in};
 
 pub(super) const MAX_EFIVAR_BYTES: usize = 64 * 1024;
@@ -61,6 +46,7 @@ pub struct InstalledKernelEntry {
 pub struct BootKernelStatus {
     pub bootloader: BootloaderKind,
     pub running_kernel: String,
+    /// Retained for serialization compatibility. No command line is collected.
     pub cmdline: String,
     pub installed_kernels: Vec<InstalledKernelEntry>,
     pub grub_default_entry: Option<String>,
@@ -72,9 +58,11 @@ pub struct BootKernelStatus {
 #[derive(Debug, Clone, Copy)]
 pub struct BootProbePaths<'a> {
     pub boot_dir: &'a Path,
+    /// Kept for source compatibility. A generator input is never consulted.
     pub etc_default_grub: &'a Path,
     pub modules_dir: &'a Path,
     pub osrelease_path: &'a Path,
+    /// Kept for source compatibility. This path is never opened.
     pub cmdline_path: &'a Path,
     pub snapper_configs_dir: &'a Path,
     pub efi_loader_info_path: Option<&'a Path>,

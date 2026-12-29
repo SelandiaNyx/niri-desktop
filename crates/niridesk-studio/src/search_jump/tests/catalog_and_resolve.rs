@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use niridesk_ipc::{StudioTab, UiLocale};
 
-use super::make_keybind;
 use super::super::{JumpAction, JumpItem, build_jump_catalog, search_jump_catalog};
+use super::make_keybind;
 
 #[test]
 fn jump_catalog_scores_wallpapers_display_fit_and_badge_zh() {
@@ -25,7 +25,10 @@ fn jump_catalog_scores_wallpapers_display_fit_and_badge_zh() {
     );
 
     let badge_hits = search_jump_catalog(&catalog, "主题预设", 10);
-    assert!(!badge_hits.is_empty(), "expected badge_zh match for 主题预设");
+    assert!(
+        !badge_hits.is_empty(),
+        "expected badge_zh match for 主题预设"
+    );
     assert!(
         badge_hits
             .iter()
@@ -46,6 +49,8 @@ fn jump_catalog_covers_wave9_and_10_controls_cleanly() {
         ("warp mouse focus", "input-devices"),
         ("实时排版", "appearance-presets"),
         ("bluetooth forget", "net-bluetooth"),
+        ("bluez experimental", "net-bluetooth"),
+        ("蓝牙实验接口", "net-bluetooth"),
         ("notification search ctrl+f", "notif-rules"),
         ("透明大页 内核调优", "kernel-tunables"),
         ("并行下载 终端颜色", "pacman-options"),
@@ -97,7 +102,10 @@ fn jump_catalog_covers_wave9_and_10_controls_cleanly() {
         ("侧栏 停靠 模糊 动效", "appearance-shell-layout"),
         ("rail dock language blur motion", "appearance-shell-layout"),
         ("系统字体 图标 指针", "appearance-fonts-themes"),
-        ("fontconfig nerd font icon cursor size", "appearance-fonts-themes"),
+        (
+            "fontconfig nerd font icon cursor size",
+            "appearance-fonts-themes",
+        ),
         // Domain 5 sub-tabs & new VPN/Proxy/Hosts/Profiles cards
         ("已保存的网络配置 自动连接", "net-profiles"),
         ("saved profiles autoconnect", "net-profiles"),

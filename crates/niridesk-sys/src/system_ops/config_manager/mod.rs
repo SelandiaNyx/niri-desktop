@@ -79,6 +79,7 @@ pub struct ConfigBackupMeta {
 
 mod archive;
 mod backups;
+pub mod bluez_experimental;
 mod catalog;
 mod commit;
 mod document;

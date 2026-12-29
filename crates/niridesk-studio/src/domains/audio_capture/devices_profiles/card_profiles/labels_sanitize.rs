@@ -68,12 +68,12 @@ pub(in crate::domains::audio_capture) fn format_card_count_badge(
     if !probe.pactl_available {
         (
             BadgeKind::Warn,
-            tr(loc, "音频控制工具缺失", "pactl Unavailable").to_string(),
+            tr(loc, "无法读取声卡", "Cards unavailable").to_string(),
         )
     } else if !probe.pipewire_online {
         (
             BadgeKind::Warn,
-            tr(loc, "PipeWire 离线", "PipeWire Offline").to_string(),
+            tr(loc, "音频服务不可用", "Audio unavailable").to_string(),
         )
     } else {
         let card_count = probe.cards.len();

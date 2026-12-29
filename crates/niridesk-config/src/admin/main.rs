@@ -3,6 +3,7 @@
 //! No daemon, shell, user-supplied paths or policy bypass. Machine-only
 //! exit codes are translated in Studio. Self-test never accesses /etc.
 
+mod boot;
 mod channel;
 mod coredump;
 mod install;
@@ -30,6 +31,12 @@ fn run(args: &[String]) -> io::Result<()> {
         .ok()
         .and_then(|v| caller(&v))
         .ok_or(io::ErrorKind::PermissionDenied)?;
+    if args
+        .first()
+        .is_some_and(|v| v == niridesk_config::boot::VERSION)
+    {
+        return boot::apply(args, actor);
+    }
     if args.first().is_some_and(|v| v == "coredump-v1") {
         return coredump::remove(args, actor);
     }
@@ -58,6 +65,8 @@ fn main() -> ExitCode {
         return if Request::parse(&[]).is_none()
             && LiveRequest::parse(&[]).is_none()
             && coredump::token(&[]).is_none()
+            && niridesk_config::bluez::inspect("[General]\nExperimental=1").is_err()
+            && niridesk_config::boot::Request::parse(&[]).is_none()
             && caller("0").is_none()
             && niridesk_config::SystemTarget::from_id("etc.zram").is_none()
             && niridesk_config::zram::validate_dropin("set!unsafe = command").is_err()

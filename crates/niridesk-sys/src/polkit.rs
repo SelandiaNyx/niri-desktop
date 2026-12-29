@@ -15,7 +15,10 @@ mod config;
 mod hostname;
 mod sync_capture;
 mod trust;
-pub(crate) use config::{apply_config, apply_live_config, config_helper_available, remove_dump};
+pub(crate) use config::{
+    apply_boot, apply_config, apply_config_checked, apply_live_config, config_helper_available,
+    remove_dump,
+};
 pub(crate) use hostname::authorize_hostname;
 pub use sync_capture::run_command_output_bounded_sync;
 pub(crate) use trust::{trusted_accounts_helper, trusted_executable};

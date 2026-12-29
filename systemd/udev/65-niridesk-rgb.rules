@@ -1,16 +1,13 @@
-# NiriDesk · Unprivileged active-seat access (`uaccess`) for motherboard ARGB,
-# Maxsun USB HID, and Razer wired/wireless mice & dongles (`niridesk-rgb` & `niridesk-sys`).
-# Install target: /etc/udev/rules.d/65-niridesk-rgb.rules (must sort before 73-seat-late.rules for uaccess ACL)
-
-# ENE Technology, Inc. MS-ARGB (motherboard ARGB USB HID controller)
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0cf2", ATTRS{idProduct}=="7750", MODE="0660", TAG+="uaccess"
-SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0cf2", ATTR{idProduct}=="7750", MODE="0660", TAG+="uaccess"
-
-# Winbond Electronics Corp. / Maxsun USB_HID
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0416", ATTRS{idProduct}=="5021", MODE="0660", TAG+="uaccess"
-SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0416", ATTR{idProduct}=="5021", MODE="0660", TAG+="uaccess"
-
-# Razer USA, Ltd. (1532:*) mouse HID interface only (bInterfaceClass 03 / SubClass 01 / Protocol 02)
-# Matches modalias on the single USB interface device (ATTRS across parent+grandparent never matches).
-# Avoids exposing Razer keyboard/macro HID interfaces (Protocol 01) or raw usbfs to unprivileged apps.
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", ATTRS{modalias}=="usb:v1532p*ic03isc01ip02*", MODE="0660", TAG+="uaccess"
+# NiriDesk peripheral access notes. This file contains no active rules.
+# It is packaged only in /usr/share/niridesk/udev for reference.
+#
+# Battery and mouse controls use access already granted by local policy.
+# The desktop never needs raw access to every device from a vendor.
+# Even the active seat's user can run other applications. Giving that
+# user write access to a raw interface also lets those applications send
+# arbitrary device reports. A USB product ID cannot identify one unit.
+#
+# The display panel shows the selected interface and its current access.
+# Review any policy managed by the system administrator independently.
+# Removing this example neither changes device permissions nor revokes
+# permissions granted by earlier versions or other software.
