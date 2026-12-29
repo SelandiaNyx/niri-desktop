@@ -20,12 +20,11 @@ use niridesk_sys::{
     ArchPackageReport, AudioController, AudioSnapshot, BluetoothSnapshot, BrightnessController,
     ConfigFilesManager, ConfigSnapshotMeta, ContainerVirtReport, CpuTopologyInfo, DefaultAppRole,
     DesktopAppEntry, DesktopSettingsKdl, GamingSchedulerStatus, HardwareMonitor, InputSettingsKdl,
-    JournalLogEntry, MangoHudStatus, NetworkStatus, NiriClient, NiriKeybind, NiriOutput,
-    NiriSnapshotManager, NotificationRule, PerfOrchestrator, PickedColorSwatch, ProcessEntry,
-    ProcessSampler, RemoteSecurityReport, ScreenRecorderController, StorageOverview,
-    SystemHealthAuditReport, SystemTelemetrySnapshot, SystemdServiceInfo, UserCacheInspection,
-    UserDesktopState, WallpaperBackendController, WallpaperLibrarySnapshot, WallpaperStateFile,
-    WifiAccessPoint,
+    MangoHudStatus, NetworkStatus, NiriClient, NiriKeybind, NiriOutput, NiriSnapshotManager,
+    NotificationRule, PerfOrchestrator, PickedColorSwatch, ProcessEntry, ProcessSampler,
+    RemoteSecurityReport, ScreenRecorderController, StorageOverview, SystemHealthAuditReport,
+    SystemTelemetrySnapshot, UserCacheInspection, UserDesktopState, WallpaperBackendController,
+    WallpaperLibrarySnapshot, WallpaperStateFile, WifiAccessPoint,
 };
 
 use crate::runtime::applications::{Library, Seed};
@@ -63,8 +62,6 @@ pub struct StudioInitialData {
     pub cpu_topology: CpuTopologyInfo,
     pub storage_overview: StorageOverview,
     pub cache_inspection: UserCacheInspection,
-    pub systemd_services: Vec<SystemdServiceInfo>,
-    pub journal_logs: Vec<JournalLogEntry>,
     pub arch_packages: ArchPackageReport,
     pub containers_virt: ContainerVirtReport,
     pub notification_rules: Vec<NotificationRule>,

@@ -59,30 +59,73 @@ fn protects_critical_timers_and_builds_safe_invocations() {
     let (prog, args) =
         build_toggle_timer_invocation(TimerScope::System, "paccache.timer", false).unwrap();
     assert_eq!(prog, "pkexec");
-    assert_eq!(args, vec!["systemctl", "disable", "--now", "paccache.timer"]);
+    assert_eq!(
+        args,
+        vec![
+            "systemctl",
+            "--system",
+            "--no-ask-password",
+            "--no-pager",
+            "--full",
+            "disable",
+            "--",
+            "paccache.timer"
+        ]
+    );
 
     let (prog, args) =
         build_toggle_timer_invocation(TimerScope::User, "protonplus.timer", true).unwrap();
     assert_eq!(prog, "systemctl");
     assert_eq!(
         args,
-        vec!["--user", "enable", "--now", "protonplus.timer"]
+        vec![
+            "--user",
+            "--no-ask-password",
+            "--no-pager",
+            "--full",
+            "enable",
+            "--",
+            "protonplus.timer"
+        ]
     );
 
     let (prog, args) =
         build_trigger_timer_now_invocation(TimerScope::System, "paccache.service").unwrap();
     assert_eq!(prog, "pkexec");
-    assert_eq!(args, vec!["systemctl", "start", "paccache.service"]);
+    assert_eq!(
+        args,
+        vec![
+            "systemctl",
+            "--system",
+            "--no-ask-password",
+            "--no-pager",
+            "--full",
+            "--job-mode=fail",
+            "start",
+            "--",
+            "paccache.service"
+        ]
+    );
 
     let (prog, args) =
         build_trigger_timer_now_invocation(TimerScope::User, "protonplus.service").unwrap();
     assert_eq!(prog, "systemctl");
-    assert_eq!(args, vec!["--user", "start", "protonplus.service"]);
+    assert_eq!(
+        args,
+        vec![
+            "--user",
+            "--no-ask-password",
+            "--no-pager",
+            "--full",
+            "--job-mode=fail",
+            "start",
+            "--",
+            "protonplus.service"
+        ]
+    );
 
     assert!(build_toggle_timer_invocation(TimerScope::User, "paccache.service", true).is_err());
-    assert!(
-        build_trigger_timer_now_invocation(TimerScope::System, "bad;rm -rf.service").is_err()
-    );
+    assert!(build_trigger_timer_now_invocation(TimerScope::System, "bad;rm -rf.service").is_err());
 }
 
 #[test]
@@ -116,7 +159,13 @@ fn parses_systemd_list_timers_json_and_text_fallback() {
     assert_eq!(parsed[0].passed_usec, Some(now_usec - 1797587463431819));
     assert_eq!(parsed[0].left_text.as_deref(), Some("16m 47s"));
     assert_eq!(parsed[0].passed_text.as_deref(), Some("43m 13s"));
-    assert!(parsed[0].next_text.as_deref().unwrap().starts_with("2026-12-18 "));
+    assert!(
+        parsed[0]
+            .next_text
+            .as_deref()
+            .unwrap()
+            .starts_with("2026-12-18 ")
+    );
 
     assert_eq!(parsed[1].unit, "shadow.timer");
     assert!(parsed[1].is_protected);
@@ -187,7 +236,10 @@ fn validates_unit_boundaries_protected_trim_and_command_in_path() {
         "a\\b.timer",
         "a;b.timer",
     ] {
-        assert!(!is_valid_timer_unit(bad), "expected rejected timer: {bad:?}");
+        assert!(
+            !is_valid_timer_unit(bad),
+            "expected rejected timer: {bad:?}"
+        );
     }
 
     assert!(is_protected_critical_system_timer("  shadow.timer  "));
@@ -203,13 +255,22 @@ fn validates_unit_boundaries_protected_trim_and_command_in_path() {
     let (prog, args) =
         build_toggle_timer_invocation(TimerScope::System, "fstrim.timer", false).unwrap();
     assert_eq!(prog, "pkexec");
-    assert_eq!(args, vec!["systemctl", "disable", "--now", "fstrim.timer"]);
+    assert_eq!(
+        args,
+        vec![
+            "systemctl",
+            "--system",
+            "--no-ask-password",
+            "--no-pager",
+            "--full",
+            "disable",
+            "--",
+            "fstrim.timer"
+        ]
+    );
     assert!(build_toggle_timer_invocation(TimerScope::User, "backup@daily.timer", false).is_ok());
 
-    let (prog, args) =
-        build_trigger_timer_now_invocation(TimerScope::User, "backup.timer").unwrap();
-    assert_eq!(prog, "systemctl");
-    assert_eq!(args, vec!["--user", "start", "backup.timer"]);
+    assert!(build_trigger_timer_now_invocation(TimerScope::User, "backup.timer").is_err());
     for bad in [
         "",
         "-start.service",
@@ -274,7 +335,11 @@ fn parse_timers_json_handles_skew_strings_caps_and_errors() {
     ));
     assert!(parse_timers_json("not json", TimerScope::System, 0).is_err());
     assert!(parse_timers_json("{}", TimerScope::System, 0).is_err());
-    assert!(parse_timers_json("[]", TimerScope::System, 0).unwrap().is_empty());
+    assert!(
+        parse_timers_json("[]", TimerScope::System, 0)
+            .unwrap()
+            .is_empty()
+    );
 
     let now = EPOCH_2000_USEC + 100_000_000;
     let json = serde_json::json!([
@@ -352,8 +417,12 @@ fn parse_timers_json_handles_skew_strings_caps_and_errors() {
     let many: Vec<serde_json::Value> = (0..1030)
         .map(|i| serde_json::json!({"unit": format!("t{i}.timer")}))
         .collect();
-    let capped = parse_timers_json(&serde_json::Value::Array(many).to_string(), TimerScope::User, 0)
-        .unwrap();
+    let capped = parse_timers_json(
+        &serde_json::Value::Array(many).to_string(),
+        TimerScope::User,
+        0,
+    )
+    .unwrap();
     assert_eq!(capped.len(), 1024);
 }
 
@@ -401,7 +470,8 @@ shadow.timer shadow.service
     assert_eq!(mid_parsed.len(), 1);
     assert_eq!(mid_parsed[0].unit, "utf.timer");
 
-    let no_header = "2026-12-18 01:00:00 UTC 5m 2026-12-18 00:00:00 UTC 55m plain.timer plain.service\n";
+    let no_header =
+        "2026-12-18 01:00:00 UTC 5m 2026-12-18 00:00:00 UTC 55m plain.timer plain.service\n";
     let no_hdr_parsed = parse_timers_text(no_header, TimerScope::User);
     assert_eq!(no_hdr_parsed.len(), 1);
     assert_eq!(no_hdr_parsed[0].activates, "plain.service");
@@ -415,7 +485,9 @@ shadow.timer shadow.service
 
 #[test]
 fn parse_timer_units_state_json_handles_bidi_truncation_and_fallbacks() {
-    assert!(timers_parse::parse_timer_units_state_json(&"x".repeat(2 * 1024 * 1024 + 1)).is_empty());
+    assert!(
+        timers_parse::parse_timer_units_state_json(&"x".repeat(2 * 1024 * 1024 + 1)).is_empty()
+    );
     assert!(timers_parse::parse_timer_units_state_json("{bad").is_empty());
 
     let mut bidi_desc = String::from("Clean");

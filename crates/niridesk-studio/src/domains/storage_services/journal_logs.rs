@@ -13,62 +13,83 @@
 //!   via `coord.spawn_scoped`; raw log lines render inside a `"nd-user-content"` `TextView` so
 //!   arbitrary process output never trips UI copy audits.
 
+mod presentation;
+use presentation::{format_journal_entries, journal_error_text};
+
 use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{JournalLogEntry, JournalLogFilter, SystemOpsError, query_journalctl_logs};
+use niridesk_sys::{JournalLogFilter, query_journalctl_logs};
 
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_section_card, make_pill_button, set_badge_state,
     set_pill_active, set_pointer,
 };
-use crate::runtime::{StudioInitialData, StudioRuntime};
+use crate::runtime::StudioRuntime;
 
 use super::LogJumpFn;
-use super::disks_mounts::{MAX_ERROR_DISPLAY_CHARS, sanitize_display_text};
 
 /// Build `"services-journal"` card and return `(card, jump_to_unit_logs)`.
 pub(super) fn build_journal_logs_card(
     runtime: &StudioRuntime,
-    initial: &StudioInitialData,
     coord: &DomainCoordinator,
     loc: UiLocale,
 ) -> (gtk4::Box, LogJumpFn) {
     let (log_card, log_actions, log_body) = build_section_card(
-        tr(loc, "journalctl 系统与会话日志", "Live journalctl Log Viewer"),
-        Some(tr(
+        tr(
             loc,
-            "按服务单元、严重级别与关键词实时筛选结构化系统日志（自动清洗 ANSI 终端控制符）。",
-            "Filter live structured journalctl entries by unit name, severity priority, and keyword (ANSI escape codes stripped automatically).",
-        )),
+            "journalctl 系统与会话日志",
+            "Live journalctl Log Viewer",
+        ),
+        None,
     );
+    // A deep link often leaves the pointer over Clear. Keep the hover and
+    // keyboard help inside the window so a tooltip surface cannot present
+    // with the same frame counter while the new view is being animated.
+    let description = gtk4::Label::builder()
+        .xalign(0.0)
+        .width_chars(1)
+        .ellipsize(pango::EllipsizeMode::End)
+        .label(tr(
+            loc,
+            "按服务、严重级别和关键词筛选。复制前请核对日志中的敏感信息。",
+            "Filter by unit, severity and keyword. Check for sensitive data before copying.",
+        ))
+        .build();
+    description.add_css_class("nd-caption");
+    let help = crate::domains::app_controls::Caption::new(&description);
+    log_body.append(&description);
     log_card.set_vexpand(true);
     log_body.set_vexpand(true);
 
     let log_user_scope = Rc::new(Cell::new(true));
     let log_scope_btn = make_pill_button(tr(loc, "当前：会话日志", "Scope: Session"), true);
-    log_scope_btn.set_tooltip_text(Some(tr(
-        loc,
-        "切换仅查看当前用户会话日志或全系统 journalctl 日志",
-        "Toggle between user session logs and system-wide journalctl logs",
-    )));
+    help.describe(
+        &log_scope_btn,
+        tr(
+            loc,
+            "切换当前用户日志和系统日志",
+            "Toggle between user session logs and system-wide journalctl logs",
+        ),
+    );
     log_actions.append(&log_scope_btn);
 
-    let log_count_badge = gtk4::Label::new(Some(&match loc {
-        UiLocale::ZhCn => format!("{} 条日志", initial.journal_logs.len()),
-        UiLocale::EnUs => format!("{} Entries", initial.journal_logs.len()),
-    }));
+    let log_count_badge = gtk4::Label::new(Some(tr(loc, "待查询", "Ready")));
     log_count_badge.add_css_class("nd-badge");
     log_count_badge.add_css_class("nd-tabular");
     let log_copy_btn = make_pill_button(tr(loc, "复制日志", "Copy"), false);
-    log_copy_btn.set_tooltip_text(Some(tr(
-        loc,
-        "复制当前已清洗的日志文本到剪贴板",
-        "Copy the currently displayed clean log text to clipboard",
-    )));
+    help.describe(
+        &log_copy_btn,
+        tr(
+            loc,
+            "复制当前日志。请留意日志中可能包含的敏感信息。",
+            "Copy these entries. Check for sensitive information first.",
+        ),
+    );
+    log_copy_btn.set_sensitive(false);
     log_actions.append(&log_copy_btn);
     log_actions.append(&log_count_badge);
 
@@ -83,6 +104,7 @@ pub(super) fn build_journal_logs_card(
         ))
         .hexpand(true)
         .build();
+    log_unit_entry.add_css_class("nd-user-content");
     log_unit_entry.update_property(&[gtk4::accessible::Property::Label(tr(
         loc,
         "指定服务单元名称",
@@ -102,11 +124,14 @@ pub(super) fn build_journal_logs_card(
         "日志严重级别",
         "Log Severity Filter",
     ))]);
-    log_sev_dd.set_tooltip_text(Some(tr(
-        loc,
-        "按日志严重级别筛选系统日志",
-        "Filter journal logs by severity level",
-    )));
+    help.describe(
+        &log_sev_dd,
+        tr(
+            loc,
+            "按日志严重级别筛选系统日志",
+            "Filter journal logs by severity level",
+        ),
+    );
     set_pointer(&log_sev_dd);
 
     let log_kw_entry = gtk4::SearchEntry::builder()
@@ -117,6 +142,7 @@ pub(super) fn build_journal_logs_card(
         ))
         .hexpand(true)
         .build();
+    log_kw_entry.add_css_class("nd-user-content");
     log_kw_entry.update_property(&[gtk4::accessible::Property::Label(tr(
         loc,
         "日志关键词搜索",
@@ -128,11 +154,14 @@ pub(super) fn build_journal_logs_card(
     set_pointer(&log_query_btn);
 
     let log_clear_btn = make_pill_button(tr(loc, "清空筛选", "Clear Filters"), false);
-    log_clear_btn.set_tooltip_text(Some(tr(
-        loc,
-        "清空单元与关键词筛选并重新查询日志",
-        "Clear unit and keyword filters and re-query logs",
-    )));
+    help.describe(
+        &log_clear_btn,
+        tr(
+            loc,
+            "清空单元与关键词筛选并重新查询日志",
+            "Clear unit and keyword filters and re-query logs",
+        ),
+    );
 
     log_filter_row1.append(&log_unit_entry);
     log_filter_row1.append(&log_sev_dd);
@@ -162,13 +191,37 @@ pub(super) fn build_journal_logs_card(
         .build();
     log_view.add_css_class("nd-code-editor");
     log_view.add_css_class("nd-user-content");
-    log_view
-        .buffer()
-        .set_text(&format_journal_entries(&initial.journal_logs, loc));
     log_scroll.set_child(Some(&log_view));
     log_body.append(&log_scroll);
 
     let log_query_seq = Rc::new(Cell::new(0_u64));
+    // Invalidate a pending read on *edits*, not only when a second command
+    // starts. Never display or copy a previous scope under new filter labels.
+    for input in [
+        log_unit_entry.clone().upcast::<gtk4::Editable>(),
+        log_kw_entry.clone().upcast::<gtk4::Editable>(),
+    ] {
+        let seq = log_query_seq.clone();
+        let query = log_query_btn.downgrade();
+        let copy = log_copy_btn.downgrade();
+        let buffer = log_view.buffer().downgrade();
+        let badge = log_count_badge.downgrade();
+        input.connect_changed(move |_| {
+            seq.set(seq.get().wrapping_add(1));
+            if let Some(btn) = query.upgrade() {
+                btn.set_sensitive(true);
+            }
+            if let Some(btn) = copy.upgrade() {
+                btn.set_sensitive(false);
+            }
+            if let Some(buffer) = buffer.upgrade() {
+                buffer.set_text("");
+            }
+            if let Some(badge) = badge.upgrade() {
+                set_badge_state(&badge, BadgeKind::Neutral, tr(loc, "待查询", "Ready"));
+            }
+        });
+    }
     let run_log_query: Rc<dyn Fn()> = {
         let rt = runtime.clone();
         let coord_c = coord.clone();
@@ -179,6 +232,7 @@ pub(super) fn build_journal_logs_card(
         let buf_w = log_view.buffer().downgrade();
         let badge_w = log_count_badge.downgrade();
         let query_btn_w = log_query_btn.downgrade();
+        let copy_w = log_copy_btn.downgrade();
         let seq_ref = Rc::clone(&log_query_seq);
 
         Rc::new(move || {
@@ -210,6 +264,16 @@ pub(super) fn build_journal_logs_card(
             if let Some(query_btn) = query_btn_w.upgrade() {
                 query_btn.set_sensitive(false);
             }
+            if let Some(button) = copy_w.upgrade() {
+                button.set_sensitive(false);
+            }
+            if let Some(buffer) = buf_w.upgrade() {
+                buffer.set_text("");
+            }
+            if let Some(badge) = badge_w.upgrade() {
+                set_badge_state(&badge, BadgeKind::Neutral, tr(loc, "查询中", "Loading"));
+            }
+            let copy_done = copy_w.clone();
             let btn_done_w = query_btn_w.clone();
             let buf_done_w = buf_w.clone();
             let badge_done_w = badge_w.clone();
@@ -220,7 +284,7 @@ pub(super) fn build_journal_logs_card(
                 async move {
                     query_journalctl_logs(&filter)
                         .await
-                        .map_err(|e: SystemOpsError| e.to_string())
+                        .map(|entries| (entries.len(), format_journal_entries(&entries, loc)))
                 },
                 move |res| {
                     if seq_done.get() != this_seq {
@@ -230,40 +294,34 @@ pub(super) fn build_journal_logs_card(
                         btn_done.set_sensitive(true);
                     }
                     match res {
-                        Ok(entries) => {
+                        Ok((count, text)) => {
+                            if let Some(button) = copy_done.upgrade() {
+                                button.set_sensitive(count != 0);
+                            }
                             if let Some(badge_done) = badge_done_w.upgrade() {
                                 set_badge_state(
                                     &badge_done,
                                     BadgeKind::Neutral,
-                                    &match loc {
-                                        UiLocale::ZhCn => format!("{} 条日志", entries.len()),
-                                        UiLocale::EnUs => format!("{} Entries", entries.len()),
-                                    },
+                                    &format!("{count} {}", tr(loc, "条日志", "Entries")),
                                 );
-                                badge_done.set_tooltip_text(None);
                             }
                             if let Some(buf_done) = buf_done_w.upgrade() {
-                                buf_done.set_text(&format_journal_entries(&entries, loc));
+                                buf_done.set_text(&text);
                             }
                         }
                         Err(err) => {
-                            let err_disp = sanitize_display_text(&err, MAX_ERROR_DISPLAY_CHARS);
+                            let msg = journal_error_text(&err, loc);
                             if let Some(badge_done) = badge_done_w.upgrade() {
                                 set_badge_state(
                                     &badge_done,
                                     BadgeKind::Err,
                                     tr(loc, "查询失败", "Query Failed"),
                                 );
-                                badge_done.set_tooltip_text(Some(&err_disp));
                             }
-                            let msg = match loc {
-                                UiLocale::ZhCn => format!("读取 journalctl 日志失败：{err_disp}"),
-                                UiLocale::EnUs => format!("Failed querying journalctl logs: {err_disp}"),
-                            };
                             if let Some(buf_done) = buf_done_w.upgrade() {
-                                buf_done.set_text(&msg);
+                                buf_done.set_text(msg);
                             }
-                            coord_done.toast(&msg);
+                            coord_done.toast(msg);
                         }
                     }
                 },
@@ -294,8 +352,11 @@ pub(super) fn build_journal_logs_card(
         log_clear_btn.connect_clicked(move |_| {
             unit_c.set_text("");
             kw_c.set_text("");
-            sev_c.set_selected(0);
-            q();
+            if sev_c.selected() == 0 {
+                q();
+            } else {
+                sev_c.set_selected(0);
+            }
         });
     }
     {
@@ -323,7 +384,20 @@ pub(super) fn build_journal_logs_card(
                 return;
             }
             btn.display().clipboard().set_text(txt.as_str());
-            coord_cp.toast(tr(loc, "已复制日志文本到剪贴板。", "Copied logs to clipboard."));
+            coord_cp.toast(tr(
+                loc,
+                "已复制日志文本到剪贴板。",
+                "Copied logs to clipboard.",
+            ));
+        });
+    }
+
+    {
+        let query = run_log_query.clone();
+        log_card.connect_map(move |_| {
+            if log_query_seq.get() == 0 {
+                query();
+            }
         });
     }
 
@@ -331,6 +405,8 @@ pub(super) fn build_journal_logs_card(
         let scope_ref = Rc::clone(&log_user_scope);
         let scope_btn_w = log_scope_btn.downgrade();
         let unit_e_w = log_unit_entry.downgrade();
+        let kw_w = log_kw_entry.downgrade();
+        let severity_w = log_sev_dd.downgrade();
         let rq = Rc::clone(&run_log_query);
         let coord_c = coord.clone();
         Rc::new(move |unit: &str, user_scope: bool| {
@@ -343,96 +419,22 @@ pub(super) fn build_journal_logs_card(
                     tr(loc, "当前：系统日志", "Scope: System")
                 });
             }
-            if let Some(unit_w) = unit_e_w.upgrade() {
-                unit_w.set_text(unit);
+            let (Some(entry), Some(keyword), Some(severity)) =
+                (unit_e_w.upgrade(), kw_w.upgrade(), severity_w.upgrade())
+            else {
+                return;
+            };
+            entry.set_text(unit);
+            keyword.set_text("");
+            // Changing severity already triggers a fresh query through notify.
+            if severity.selected() == 0 {
+                rq();
+            } else {
+                severity.set_selected(0);
             }
-            rq();
             coord_c.navigate_to(niridesk_ipc::StudioTab::StorageServices, "services-journal");
         })
     };
 
     (log_card, jump_to_unit_logs)
-}
-
-fn format_journal_entries(entries: &[JournalLogEntry], locale: UiLocale) -> String {
-    if entries.is_empty() {
-        return tr(
-            locale,
-            "-- 当前筛选条件下没有匹配的日志 --",
-            "-- no journal entries matched current filter --",
-        )
-        .to_string();
-    }
-    let mut out = String::new();
-    for e in entries {
-        let secs = (e.timestamp_usec / 1_000_000) as i64;
-        let ts = glib::DateTime::from_unix_local(secs)
-            .and_then(|dt| dt.format("%H:%M:%S"))
-            .map(|g| g.to_string())
-            .unwrap_or_else(|_| "00:00:00".to_string());
-        let prio_tag = match e.priority {
-            0..=3 => "ERR ",
-            4 => "WARN",
-            5 => "NOTE",
-            6 => "INFO",
-            _ => "DBG ",
-        };
-        let clean_unit = sanitize_display_text(&e.unit, MAX_ERROR_DISPLAY_CHARS);
-        let clean_msg = niridesk_sys::sanitize_journal_message(&e.message);
-        out.push_str(&format!("[{ts}] [{prio_tag}] {clean_unit}: {clean_msg}\n"));
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use niridesk_design::validate_single_language_copy;
-
-    #[test]
-    fn journal_formatting_and_copy_pass_single_language_audit() {
-        let empty_zh = format_journal_entries(&[], UiLocale::ZhCn);
-        let empty_en = format_journal_entries(&[], UiLocale::EnUs);
-        assert!(empty_zh.contains("没有匹配的日志"));
-        assert!(empty_en.contains("no journal entries matched"));
-
-        let logs = vec![
-            JournalLogEntry {
-                timestamp_usec: 1_700_000_000_000_000,
-                unit: "niridesk-shell.service".into(),
-                priority: 3,
-                pid: Some(1234),
-                message: "GPU probe recovered".into(),
-            },
-            JournalLogEntry {
-                timestamp_usec: 1_700_000_005_000_000,
-                unit: "pipewire.service".into(),
-                priority: 4,
-                pid: None,
-                message: "\x1b[33mXRUN\x1b[0m avoided".into(),
-            },
-        ];
-        let rendered = format_journal_entries(&logs, UiLocale::EnUs);
-        assert!(rendered.contains("[ERR ] niridesk-shell.service: GPU probe recovered"));
-        assert!(rendered.contains("[WARN] pipewire.service: XRUN avoided"));
-        assert!(!rendered.contains('\x1b'));
-        assert!(!rendered.contains("[0m"));
-
-        for loc in UiLocale::ALL {
-            for s in [
-                tr(loc, "journalctl 系统与会话日志", "Live journalctl Log Viewer"),
-                tr(
-                    loc,
-                    "按服务单元、严重级别与关键词实时筛选结构化系统日志（自动清洗 ANSI 终端控制符）。",
-                    "Filter live structured journalctl entries by unit name, severity priority, and keyword (ANSI escape codes stripped automatically).",
-                ),
-                tr(loc, "当前：会话日志", "Scope: Session"),
-                tr(loc, "当前：系统日志", "Scope: System"),
-                tr(loc, "复制日志", "Copy"),
-                tr(loc, "查询日志", "Query Logs"),
-            ] {
-                assert_eq!(validate_single_language_copy(loc, s), Ok(()));
-            }
-        }
-    }
 }

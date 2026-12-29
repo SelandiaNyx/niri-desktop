@@ -3,7 +3,7 @@
 //!
 //! - **What this file owns**: Pure headless assertions covering `enablement_badge_spec`,
 //!   `format_unit_count_badge`, `format_duration_compact`, `format_boot_total_badge`,
-//!   `format_unit_action_toast`, `build_systemd_confirm_copy`, `select_top_boot_blame_entries`,
+//!   `status_text`, `confirm_copy`, `select_top_boot_blame_entries`,
 //!   the display sanitization pipeline (`sanitize_single_line` / `sanitize_error_text`), and
 //!   unit protection predicates consumed by `unit_rows.rs`.
 //! - **Safety boundaries**: Strictly headless pure Rust; zero GTK initialization, zero
@@ -26,14 +26,15 @@ use crate::domains::sanitize::{
 use crate::i18n_helpers::{localize_systemd_description, localize_systemd_unit_label};
 
 use super::boot_profile::select_top_boot_blame_entries;
+use super::copy::{action_label, active_badge, confirm_copy, error_text, status_text};
 use super::inspector_and_badges::{
     enablement_badge_spec, format_boot_total_badge, format_duration_compact,
     format_unit_count_badge,
 };
-use super::unit_rows::{build_systemd_confirm_copy, format_unit_action_toast};
+use niridesk_sys::{ServiceError, ServiceStatus};
 
 type EnablementBadgeSpec = (BadgeKind, &'static str, bool, Option<&'static str>);
-type ConfirmCopy = (String, &'static str, &'static str);
+type ConfirmCopy = (String, String, &'static str);
 type DurationCase = (u64, &'static str, &'static str);
 type EnablementCase = (Option<&'static str>, bool, BadgeKind, bool, bool);
 
@@ -65,7 +66,7 @@ const ALL_ACTIONS: [SystemdUnitAction; 5] = [
 
 const ENABLEMENT_MATRIX: [EnablementCase; 15] = [
     (Some("enabled"), true, BadgeKind::Accent, true, false),
-    (Some("enabled-runtime"), true, BadgeKind::Accent, true, false),
+    (Some("enabled-runtime"), true, BadgeKind::Accent, true, true),
     (Some("disabled"), true, BadgeKind::Neutral, false, false),
     (Some("masked"), true, BadgeKind::Err, false, true),
     (Some("masked-runtime"), true, BadgeKind::Err, false, true),
@@ -179,24 +180,26 @@ fn systemd_units_and_boot_profiler_copy_pass_single_language_audit() {
             );
 
             for action in ALL_ACTIONS {
-                let toast = format_unit_action_toast(action, &unit_lbl, loc);
-                assert_eq!(
-                    validate_single_language_copy(loc, &toast),
-                    Ok(()),
-                    "toast failed for {action:?} loc={loc:?}: {toast:?}"
-                );
-
+                let label = action_label(action, loc);
+                assert_eq!(validate_single_language_copy(loc, label), Ok(()));
                 for user_scope in [true, false] {
-                    let (h, b, a): ConfirmCopy =
-                        build_systemd_confirm_copy(&unit_lbl, user_scope, action, loc);
+                    let (h, b, a): ConfirmCopy = confirm_copy(&unit_lbl, user_scope, action, loc);
                     assert_eq!(validate_single_language_copy(loc, &h), Ok(()));
-                    assert_eq!(validate_single_language_copy(loc, b), Ok(()));
+                    assert_eq!(validate_single_language_copy(loc, &b), Ok(()));
                     assert_eq!(validate_single_language_copy(loc, a), Ok(()));
                 }
             }
         }
 
-        for ms in [Some(0), Some(518), Some(999), Some(1_000), Some(25_464), Some(643_108), None] {
+        for ms in [
+            Some(0),
+            Some(518),
+            Some(999),
+            Some(1_000),
+            Some(25_464),
+            Some(643_108),
+            None,
+        ] {
             let badge = format_boot_total_badge(ms, loc);
             assert_eq!(validate_single_language_copy(loc, &badge), Ok(()));
         }
@@ -245,7 +248,7 @@ fn enablement_badge_spec_classifies_all_states_and_toggle_guards() {
     );
     assert_eq!(
         enablement_badge_spec(None, true, UiLocale::EnUs).1,
-        "Static"
+        "Unconfirmed"
     );
     assert_eq!(
         enablement_badge_spec(None, false, UiLocale::ZhCn).1,
@@ -253,11 +256,19 @@ fn enablement_badge_spec_classifies_all_states_and_toggle_guards() {
     );
     assert_eq!(
         enablement_badge_spec(None, true, UiLocale::ZhCn).1,
-        "静态"
+        "未确认"
     );
     // Leading/trailing whitespace or malformed state strings fall through safely to `Other`.
-    for malformed in ["", " ", " enabled", "disabled\n", "masked\u{202E}", "ENABLED"] {
-        let (kind, label, is_enabled, tip) = enablement_badge_spec(Some(malformed), true, UiLocale::EnUs);
+    for malformed in [
+        "",
+        " ",
+        " enabled",
+        "disabled\n",
+        "masked\u{202E}",
+        "ENABLED",
+    ] {
+        let (kind, label, is_enabled, tip) =
+            enablement_badge_spec(Some(malformed), true, UiLocale::EnUs);
         assert_eq!(kind, BadgeKind::Neutral, "malformed={malformed:?}");
         assert_eq!(label, "Other", "malformed={malformed:?}");
         assert!(!is_enabled, "malformed={malformed:?}");
@@ -299,8 +310,14 @@ fn duration_boot_total_and_count_formatters_cover_exact_boundaries() {
         "307445734561825分 51.6秒"
     );
 
-    assert_eq!(format_boot_total_badge(Some(518), UiLocale::ZhCn), "总计 518毫秒");
-    assert_eq!(format_boot_total_badge(Some(518), UiLocale::EnUs), "Total 518ms");
+    assert_eq!(
+        format_boot_total_badge(Some(518), UiLocale::ZhCn),
+        "总计 518毫秒"
+    );
+    assert_eq!(
+        format_boot_total_badge(Some(518), UiLocale::EnUs),
+        "Total 518ms"
+    );
     assert_eq!(format_boot_total_badge(None, UiLocale::ZhCn), "分析完成");
     assert_eq!(format_boot_total_badge(None, UiLocale::EnUs), "Ready");
 
@@ -311,12 +328,12 @@ fn duration_boot_total_and_count_formatters_cover_exact_boundaries() {
 }
 
 #[test]
-fn confirm_copy_and_action_toasts_cover_all_scope_action_locale_matrix() {
+fn confirm_copy_names_exact_unit_scope_and_action() {
     for loc in UiLocale::ALL {
         for user_scope in [true, false] {
             for action in ALL_ACTIONS {
                 let (heading, body, accept): ConfirmCopy =
-                    build_systemd_confirm_copy("demo.service", user_scope, action, loc);
+                    confirm_copy("demo.service", user_scope, action, loc);
                 assert!(heading.contains("demo.service"));
                 assert!(!body.is_empty());
                 assert!(!accept.is_empty());
@@ -324,43 +341,91 @@ fn confirm_copy_and_action_toasts_cover_all_scope_action_locale_matrix() {
                     let has_session_hint = body.contains("会话") || body.contains("session");
                     assert!(has_session_hint, "user scope body missing hint: {body:?}");
                 } else {
-                    assert!(body.contains("Polkit"), "system scope body missing Polkit: {body:?}");
+                    assert!(
+                        body.contains("Polkit"),
+                        "system scope body missing Polkit: {body:?}"
+                    );
                 }
             }
         }
     }
 
-    // Spot-check user-scope wildcard fallback for non-destructive actions (`Start`/`Restart`/`Enable`).
-    for action in [
-        SystemdUnitAction::Start,
-        SystemdUnitAction::Restart,
-        SystemdUnitAction::Enable,
-    ] {
-        assert_eq!(
-            build_systemd_confirm_copy("demo.service", true, action, UiLocale::ZhCn).0,
-            "修改服务 demo.service？"
+    assert_eq!(
+        confirm_copy(
+            "demo.service",
+            true,
+            SystemdUnitAction::Restart,
+            UiLocale::EnUs
+        )
+        .0,
+        "Restart demo.service?"
+    );
+    assert_eq!(
+        confirm_copy(
+            "demo.service",
+            false,
+            SystemdUnitAction::Disable,
+            UiLocale::ZhCn
+        )
+        .0,
+        "关闭自启 demo.service？"
+    );
+}
+
+#[test]
+fn recovery_copy_and_real_states_are_localized_and_distinct() {
+    use ServiceError::*;
+    let errors = [
+        Invalid,
+        Template,
+        TimerTarget,
+        Alias("real.service".into()),
+        Protected,
+        Manual,
+        Fixed,
+        Masked,
+        Identity,
+        Package,
+        Linked,
+        Changed,
+        Busy,
+        Reload,
+        Missing,
+        Cancelled,
+        Denied,
+        Timeout,
+        Incomplete,
+        Unavailable,
+        Failed,
+        Unverified,
+        Snapshot,
+    ];
+    for loc in UiLocale::ALL {
+        for error in &errors {
+            let text = error_text(error, loc);
+            assert_eq!(validate_single_language_copy(loc, &text), Ok(()), "{text}");
+        }
+        let state = ServiceStatus {
+            active: "active".into(),
+            sub_state: "running".into(),
+            enablement: "disabled".into(),
+        };
+        let text = status_text(&state, loc);
+        assert_eq!(validate_single_language_copy(loc, &text), Ok(()), "{text}");
+        assert_ne!(
+            active_badge("active", "running", loc).1,
+            active_badge("active", "exited", loc).1
         );
-        assert_eq!(
-            build_systemd_confirm_copy("demo.service", true, action, UiLocale::EnUs).0,
-            "Modify Service demo.service?"
+        assert_ne!(
+            active_badge("inactive", "dead", loc).1,
+            active_badge("unknown", "", loc).1
         );
+        assert_ne!(
+            active_badge("unloaded", "", loc).1,
+            active_badge("inactive", "dead", loc).1
+        );
+        assert_ne!(error_text(&Cancelled, loc), error_text(&Denied, loc));
     }
-    assert_eq!(
-        build_systemd_confirm_copy("demo.service", true, SystemdUnitAction::Stop, UiLocale::EnUs).0,
-        "Stop User Service demo.service?"
-    );
-    assert_eq!(
-        build_systemd_confirm_copy("demo.service", false, SystemdUnitAction::Disable, UiLocale::ZhCn).0,
-        "禁用系统服务自启 demo.service？"
-    );
-    assert_eq!(
-        format_unit_action_toast(SystemdUnitAction::Enable, "demo.service", UiLocale::EnUs),
-        "Enabled at boot: demo.service"
-    );
-    assert_eq!(
-        format_unit_action_toast(SystemdUnitAction::Disable, "demo.service", UiLocale::ZhCn),
-        "已禁用自启：demo.service"
-    );
 }
 
 #[test]
@@ -413,7 +478,10 @@ fn boot_blame_selector_handles_noise_fallback_caps_and_order() {
 #[test]
 fn unit_display_and_error_sanitization_strip_all_17_bidi_controls_and_bound_length() {
     for ch in ALL_17_BIDI_CHARS {
-        assert!(is_bidi_or_invisible_format(ch), "missing Bidi scalar {ch:?}");
+        assert!(
+            is_bidi_or_invisible_format(ch),
+            "missing Bidi scalar {ch:?}"
+        );
         let poisoned_unit = format!("safe{ch}unit.service");
         let rendered_en = render_unit_display_label(&poisoned_unit, UiLocale::EnUs);
         let rendered_zh = render_unit_display_label(&poisoned_unit, UiLocale::ZhCn);
@@ -438,7 +506,10 @@ fn unit_display_and_error_sanitization_strip_all_17_bidi_controls_and_bound_leng
     assert_eq!(collapsed, "alpha beta");
     for ch in CONTROL_AND_WHITESPACE_CHARS {
         if ch != ' ' {
-            assert!(!collapsed.contains(ch), "leaked control/ws {ch:?} in {collapsed:?}");
+            assert!(
+                !collapsed.contains(ch),
+                "leaked control/ws {ch:?} in {collapsed:?}"
+            );
         }
     }
 
@@ -449,15 +520,36 @@ fn unit_display_and_error_sanitization_strip_all_17_bidi_controls_and_bound_leng
     invisible_only.extend(CONTROL_AND_WHITESPACE_CHARS);
     assert_eq!(localize_systemd_unit_label("", UiLocale::ZhCn), "");
     assert_eq!(localize_systemd_unit_label("", UiLocale::EnUs), "");
-    assert_eq!(localize_systemd_unit_label(&invisible_only, UiLocale::ZhCn), "");
-    assert_eq!(localize_systemd_unit_label(&invisible_only, UiLocale::EnUs), "");
+    assert_eq!(
+        localize_systemd_unit_label(&invisible_only, UiLocale::ZhCn),
+        ""
+    );
+    assert_eq!(
+        localize_systemd_unit_label(&invisible_only, UiLocale::EnUs),
+        ""
+    );
     assert_eq!(render_unit_display_label("", UiLocale::ZhCn), "服务单元");
-    assert_eq!(render_unit_display_label("", UiLocale::EnUs), "Service unit");
-    assert_eq!(render_unit_display_label(&invisible_only, UiLocale::ZhCn), "服务单元");
-    assert_eq!(render_unit_display_label(&invisible_only, UiLocale::EnUs), "Service unit");
-    assert_eq!(sanitize_single_line_optional(&invisible_only, TEST_UNIT_DISPLAY_CAP), None);
+    assert_eq!(
+        render_unit_display_label("", UiLocale::EnUs),
+        "Service unit"
+    );
+    assert_eq!(
+        render_unit_display_label(&invisible_only, UiLocale::ZhCn),
+        "服务单元"
+    );
+    assert_eq!(
+        render_unit_display_label(&invisible_only, UiLocale::EnUs),
+        "Service unit"
+    );
+    assert_eq!(
+        sanitize_single_line_optional(&invisible_only, TEST_UNIT_DISPLAY_CAP),
+        None
+    );
     // Non-empty CJK unit name in `EnUs` still normalizes to `"systemd.service"` for single-language copy.
-    assert_eq!(localize_systemd_unit_label("中文服务.service", UiLocale::EnUs), "systemd.service");
+    assert_eq!(
+        localize_systemd_unit_label("中文服务.service", UiLocale::EnUs),
+        "systemd.service"
+    );
 
     // Exact cap & scalar-safe truncation for multi-byte CJK unit/error strings.
     let long_unit = format!("{}.service", "a".repeat(200));
@@ -494,7 +586,10 @@ fn unit_protection_and_enablement_lookup_enforce_safety_boundaries() {
         lookup_unit_enablement(&map, "NetworkManager.service"),
         Some("enabled")
     );
-    assert_eq!(lookup_unit_enablement(&map, "cups.service"), Some("disabled"));
-    assert_eq!(lookup_unit_enablement(&map, "getty@tty2.service"), Some("indirect"));
+    assert_eq!(
+        lookup_unit_enablement(&map, "cups.service"),
+        Some("disabled")
+    );
+    assert_eq!(lookup_unit_enablement(&map, "getty@tty2.service"), None);
     assert_eq!(lookup_unit_enablement(&map, "nonexistent.service"), None);
 }

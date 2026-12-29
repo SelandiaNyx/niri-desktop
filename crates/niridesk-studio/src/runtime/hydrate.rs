@@ -11,13 +11,12 @@ use niridesk_ipc::{DaemonRequest, DaemonResponse, IpcClient};
 use niridesk_sys::{
     AspectCategory, AudioController, BluetoothSnapshot, BluezClient, BrightnessController,
     HardwareMonitor, NetworkManagerClient, NiriClient, NiriOutput, NiriSnapshotManager,
-    NotificationRuleEngine, PowerProfilesClient, ProcessSampler, UserDesktopState,
-    WallpaperItem, WallpaperKind, WallpaperLibrarySnapshot, WallpaperResolution, WallpaperSource,
+    NotificationRuleEngine, PowerProfilesClient, ProcessSampler, UserDesktopState, WallpaperItem,
+    WallpaperKind, WallpaperLibrarySnapshot, WallpaperResolution, WallpaperSource,
     WallpaperStateFile, default_color_swatches_json_path, default_niri_config_path,
     detect_cpu_topology, detect_optional_tools, inspect_user_caches, list_available_timezones,
-    list_systemd_services, load_swatches_json, probe_arch_packages, probe_containers_and_virt,
-    probe_mangohud_status, probe_remote_and_security, probe_scx_and_gamemode,
-    probe_storage_overview, query_default_apps, query_journalctl_logs,
+    load_swatches_json, probe_arch_packages, probe_containers_and_virt, probe_mangohud_status,
+    probe_remote_and_security, probe_scx_and_gamemode, probe_storage_overview, query_default_apps,
     run_seven_layer_health_audit, scan_desktop_apps, scan_wallpaper_library,
 };
 
@@ -116,11 +115,8 @@ pub(super) async fn hydrate_all_domains_async(
         let mut pid = None;
         let mut snap = base_snap;
 
-        if let Ok(Ok(mut client)) = tokio::time::timeout(
-            Duration::from_millis(200),
-            IpcClient::connect(socket_path),
-        )
-        .await
+        if let Ok(Ok(mut client)) =
+            tokio::time::timeout(Duration::from_millis(200), IpcClient::connect(socket_path)).await
         {
             if let Ok(Ok(DaemonResponse::Pong { pid: p, .. })) =
                 tokio::time::timeout(Duration::from_millis(180), client.call(DaemonRequest::Ping))
@@ -157,12 +153,11 @@ pub(super) async fn hydrate_all_domains_async(
                 .ok()
                 .and_then(Result::ok)
                 .unwrap_or_default();
-        let workspaces =
-            tokio::time::timeout(Duration::from_millis(450), client.workspaces())
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default();
+        let workspaces = tokio::time::timeout(Duration::from_millis(450), client.workspaces())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
         let focused_name = workspaces
             .iter()
             .find(|ws| ws.is_focused)
@@ -246,12 +241,10 @@ pub(super) async fn hydrate_all_domains_async(
     let hw_proc_fut = async move {
         tokio::time::sleep(Duration::from_millis(55)).await;
         tokio::task::spawn_blocking(move || {
-            let telem = hw_clone.lock().ok().and_then(|mut guard| {
-                guard
-                    .get_or_insert_with(HardwareMonitor::new)
-                    .sample()
-                    .ok()
-            });
+            let telem = hw_clone
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.get_or_insert_with(HardwareMonitor::new).sample().ok());
             let all_procs = proc_clone
                 .lock()
                 .ok()
@@ -271,32 +264,19 @@ pub(super) async fn hydrate_all_domains_async(
         let remote_f =
             tokio::time::timeout(Duration::from_millis(1000), probe_remote_and_security());
         let scx_f = tokio::time::timeout(Duration::from_millis(900), probe_scx_and_gamemode());
-        let pkgs_f =
-            tokio::time::timeout(Duration::from_millis(2500), probe_arch_packages(false));
-        let virt_f =
-            tokio::time::timeout(Duration::from_millis(1000), probe_containers_and_virt());
-        let def_apps_f =
-            tokio::time::timeout(Duration::from_millis(1000), query_default_apps());
-        let svcs_f =
-            tokio::time::timeout(Duration::from_millis(1200), list_systemd_services(true, None));
-        let log_filter = niridesk_sys::JournalLogFilter {
-            user_scope: true,
-            unit: None,
-            max_priority: Some(6),
-            keyword: String::new(),
-            limit: 60,
-        };
-        let logs_f = tokio::time::timeout(
-            Duration::from_millis(1200),
-            query_journalctl_logs(&log_filter),
-        );
+        let pkgs_f = tokio::time::timeout(Duration::from_millis(2500), probe_arch_packages(false));
+        let virt_f = tokio::time::timeout(Duration::from_millis(1000), probe_containers_and_virt());
+        let def_apps_f = tokio::time::timeout(Duration::from_millis(1000), query_default_apps());
+        // The service inventory and journal are scoped to the mapped panel.
+        // Don't read session logs (or retain them in every page's snapshot)
+        // simply because Studio started or the user changed a theme.
         let tess_f = tokio::time::timeout(
             Duration::from_millis(900),
             niridesk_sys::list_installed_tesseract_langs(),
         );
 
         tokio::join!(
-            storage_f, remote_f, scx_f, pkgs_f, virt_f, def_apps_f, svcs_f, logs_f, tess_f
+            storage_f, remote_f, scx_f, pkgs_f, virt_f, def_apps_f, tess_f
         )
     };
 
@@ -360,7 +340,7 @@ pub(super) async fn hydrate_all_domains_async(
         bluetooth,
         ppd_profile,
         (telemetry, top_cpu_procs),
-        (storage_r, remote_r, scx_r, pkgs_r, virt_r, def_apps_r, svcs_r, logs_r, tess_r),
+        (storage_r, remote_r, scx_r, pkgs_r, virt_r, def_apps_r, tess_r),
         health_audit,
         fs_res,
     ) = tokio::join!(
@@ -409,12 +389,6 @@ pub(super) async fn hydrate_all_domains_async(
     }
     if let Ok(def_apps) = def_apps_r {
         data.default_apps = def_apps;
-    }
-    if let Ok(Ok(svcs)) = svcs_r {
-        data.systemd_services = svcs;
-    }
-    if let Ok(Ok(logs)) = logs_r {
-        data.journal_logs = logs;
     }
     if let Ok(Ok(langs)) = tess_r
         && !langs.is_empty()
@@ -473,4 +447,3 @@ pub fn primary_niri_output<'a>(
         .find(|o| o.logical.is_some())
         .or_else(|| outputs.first())
 }
-

@@ -33,6 +33,12 @@ NiriDesk 采用多层确定性验证门禁，所有检查均可在不干扰宿�
 - `cargo test -p niridesk-studio --offline --lib -- app_controls applications gaming_affinity packages_security::installed_autostart` 检查异步读写时序、索引和分页、编辑器与自启状态。
 - 图形回归在隔离的 XDG、网络、挂载、PID 和总线中进行。构造多页测试入口及带匹配身份的测试窗口，从两页交叉保存和撤销，比较原始文件、窗口编号与各线程允许核心。外部修改后撤销须拒绝覆盖。分别检查 Esc、切换焦点、请求关闭、保留保存提示、冷启动和可选工具缺失。设置 `G_DEBUG=fatal-warnings`。
 
+### 服务管理
+
+运行 `cargo test --locked --offline -p niridesk-sys -p niridesk-studio --lib -- systemd_ctrl:: timers_smart::tests::timers:: systemd_journal:: removal::desktop:: systemd_units:: timers_panel:: journal_logs::`。使用模拟管理器和私有目录覆盖范围切换、别名与运行身份变化、补充配置权限、触发目标、自启链接、取消和跨窗口撤销冲突。图形回归还要实际映射服务与日志页面，验证关闭或改筛选后旧结果不会回流。
+
+可在不发起操作的情况下核对本机已装应用的服务清单、定义、触发关系和自启预览。真实启停、授权取消、自启写入与撤销只在可丢弃系统做验收。
+
 ### 桌面历史与选区
 
 - 在临时状态目录检查队列满载、关闭时顺序写入、通知连续替换和写入中止。分别验证到期、主动关闭与撤销动作。对话测试只连接回环模拟服务，覆盖接收地址切换、旧历史、分页、重定向、提前取消、过长回复与保存失败。

@@ -217,8 +217,6 @@ impl StudioRuntime {
                 trash_bytes: 0,
                 trash_files: 0,
             },
-            systemd_services: Vec::new(),
-            journal_logs: Vec::new(),
             arch_packages: ArchPackageReport {
                 installed_count: 0,
                 orphan_packages: Vec::new(),

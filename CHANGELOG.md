@@ -5,6 +5,11 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Service management
+
+- Link installed launchers to the services and timers in their packages. Search installed and loaded units together and review merged definitions from the same panel.
+- Verify activation targets and startup links, keep an undo record per scope and reject stale confirmations. Read logs only on demand and clear stale results on filter changes.
+
 ### Live Android CPU controls
 
 - Let Studio review and undo CPU limits for a verified running Waydroid container or one app's existing threads. Require fresh authorization, verify the live result and leave persistent container settings intact.

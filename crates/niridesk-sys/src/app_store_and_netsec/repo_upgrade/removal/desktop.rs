@@ -3,6 +3,8 @@
 //! authorize changes to the package owning its target. All queries are unprivileged.
 //! The preview tracks sibling launchers so removing a suite is explicit to the user.
 
+mod services;
+
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -113,16 +115,10 @@ impl DesktopPackage {
         &self.name
     }
 
-    /// The owning package and the full list of affected launchers must still match
-    /// both when opening the confirmation and again before requesting privileges.
-    pub async fn preview_removal(&self) -> Result<RemovalPlan, PackageError> {
-        if probe_desktop_package(&self.launcher).await?.as_ref() != Some(self) {
-            return Err(PackageError::Changed);
-        }
-        let mut plan =
-            preview_package_removal(std::slice::from_ref(&self.name), RemovalScope::Selected)
-                .await?;
-        let mut cmd = probe_command(&plan.executable);
+    /// Both removal and the app-specific service view require the full manifest.
+    /// The caller separately checks the selected launcher remains in the list.
+    async fn file_list(&self, executable: &Path) -> Result<Vec<u8>, PackageError> {
+        let mut cmd = probe_command(executable);
         cmd.args(["-Qql", "--", &self.name]);
         let out = polkit::run_command_output_bounded_async(
             cmd,
@@ -134,7 +130,23 @@ impl DesktopPackage {
         if !out.status.success() {
             return Err(PackageError::Changed);
         }
-        plan.launchers = collect_launchers(&out.stdout, &self.launcher)?;
+        if out.stdout.len() >= MAX_PACKAGE_FILES || !out.stdout.ends_with(b"\n") {
+            return Err(PackageError::Blocked);
+        }
+        Ok(out.stdout)
+    }
+
+    /// The owning package and the full list of affected launchers must still match
+    /// both when opening the confirmation and again before requesting privileges.
+    pub async fn preview_removal(&self) -> Result<RemovalPlan, PackageError> {
+        if probe_desktop_package(&self.launcher).await?.as_ref() != Some(self) {
+            return Err(PackageError::Changed);
+        }
+        let mut plan =
+            preview_package_removal(std::slice::from_ref(&self.name), RemovalScope::Selected)
+                .await?;
+        let files = self.file_list(&plan.executable).await?;
+        plan.launchers = collect_launchers(&files, &self.launcher)?;
         plan.source = Some(self.clone());
         Ok(plan)
     }

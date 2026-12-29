@@ -30,6 +30,7 @@ mod disks_mounts;
 mod journal_logs;
 mod snapper_coredump_ui;
 mod systemd_units;
+pub(crate) use systemd_units::build_package_services;
 mod timers_panel;
 mod zram_maint;
 
@@ -41,9 +42,7 @@ use libadwaita::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
-use crate::domains::{
-    DomainCoordinator, SubtabSpec, build_domain_frame, create_subtab_scroller,
-};
+use crate::domains::{DomainCoordinator, SubtabSpec, build_domain_frame, create_subtab_scroller};
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
 pub(super) type RefreshWeakSlot = Weak<RefCell<Option<Rc<dyn Fn()>>>>;
@@ -142,11 +141,7 @@ pub fn build_storage_services_domain(
     let loc = runtime.theme_state.borrow().locale;
 
     let fs_cnt = disks_mounts::count_unique_filesystems(&initial.storage_overview.mounts);
-    let svc_cnt = initial.systemd_services.len();
-    let hero_badge_txt = match loc {
-        UiLocale::ZhCn => format!("{fs_cnt} 个文件系统 · {svc_cnt} 项服务"),
-        UiLocale::EnUs => format!("{fs_cnt} Disks · {svc_cnt} Units"),
-    };
+    let hero_badge_txt = format!("{fs_cnt} {}", tr(loc, "个文件系统", "Filesystems"));
 
     let subtabs: [SubtabSpec<'_>; 4] = [
         (
@@ -200,17 +195,14 @@ pub fn build_storage_services_domain(
     boot_page.append(&snap_core_card);
 
     // Sub-tab 4 ("logs") — built before Sub-tab 3 so units/timers/boot-blame share `jump_to_logs`
-    let (log_card, jump_to_unit_logs) =
-        journal_logs::build_journal_logs_card(runtime, initial, coord, loc);
+    let (log_card, jump_to_unit_logs) = journal_logs::build_journal_logs_card(runtime, coord, loc);
     logs_page.append(&log_card);
 
     // Sub-tab 3 ("services")
-    let svc_card =
-        systemd_units::build_systemd_units_card(runtime, initial, coord, &jump_to_unit_logs, loc);
+    let svc_card = systemd_units::build_systemd_units_card(runtime, coord, &jump_to_unit_logs, loc);
     let timers_card =
         timers_panel::build_timers_panel_card(runtime, coord, &jump_to_unit_logs, loc);
-    let boot_card =
-        systemd_units::build_boot_profile_card(runtime, coord, &jump_to_unit_logs, loc);
+    let boot_card = systemd_units::build_boot_profile_card(runtime, coord, &jump_to_unit_logs, loc);
     services_page.append(&svc_card);
     services_page.append(&timers_card);
     services_page.append(&boot_card);
@@ -305,7 +297,11 @@ mod tests {
     fn domain7_shell_hero_and_subtab_labels_pass_single_language_audit() {
         for loc in UiLocale::ALL {
             for s in [
-                tr(loc, "存储、引导、服务与日志", "STORAGE, BOOT, SERVICES & LOGS"),
+                tr(
+                    loc,
+                    "存储、引导、服务与日志",
+                    "STORAGE, BOOT, SERVICES & LOGS",
+                ),
                 tr(loc, "存储与服务", "Storage & Services"),
                 tr(
                     loc,

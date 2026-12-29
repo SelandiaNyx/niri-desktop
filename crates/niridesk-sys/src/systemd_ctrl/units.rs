@@ -1,46 +1,14 @@
 //! User + System systemd unit validation, critical/fatal protection guards, Polkit/user
-//! control invocations, enablement discovery, and bounded `systemctl cat` inspection.
+//! control invocations and bounded `systemctl cat` inspection.
 //!
 //! - **Does NOT own**: `systemd-analyze` boot profiling or Snapper listing (`boot_and_snapper.rs`).
 
-use std::collections::HashMap;
-use std::env;
-use std::fs;
-use std::io;
-use std::os::unix::fs::PermissionsExt;
-use std::time::Duration;
-
-use serde_json::Value;
-
-use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
-use crate::polkit::{PkexecError, run_command_output_bounded_async};
-use crate::process_ctrl::{is_bidi_format_char, sanitize_display_text, sanitize_multiline_text};
+use super::{ServiceError, transport};
+use crate::process_ctrl::sanitize_multiline_text;
 use crate::system_ops::{SystemOpsError, SystemdUnitAction};
 
-/// Hard cap (`32 KiB`) on `systemctl cat` unit file output returned to the UI.
+/// Limit text shown in the definition viewer independently of the transport byte limit.
 pub const MAX_UNIT_DEFINITION_BYTES: usize = 32 * 1024;
-/// Hard cap (`2 MiB`) on bulk `systemctl list-unit-files --output=json` output.
-const MAX_LIST_UNITS_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
-/// Hard cap on parsed unit-file records from bulk `list-unit-files --output=json`.
-const MAX_UNIT_FILES_ENTRIES: usize = 16_384;
-/// Hard cap (`1 MiB`) on single-unit `systemctl` query/control output.
-const MAX_SINGLE_UNIT_OUTPUT_BYTES: usize = 1024 * 1024;
-
-pub(super) fn command_in_path(bin: &str) -> bool {
-    if bin.is_empty() || bin == "." || bin == ".." || bin.contains('/') || bin.contains('\0') {
-        return false;
-    }
-    let Some(path_var) = env::var_os("PATH") else {
-        return false;
-    };
-    env::split_paths(&path_var).any(|dir| {
-        if dir.as_os_str().is_empty() || !dir.is_absolute() {
-            return false;
-        }
-        let p = dir.join(bin);
-        fs::metadata(&p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-    })
-}
 
 /// Strictly validate a systemd unit name (`[a-zA-Z0-9._@-]`, non-empty, `<= 128` bytes,
 /// no leading `-`/`.`/`@`, no trailing `.`, and no `..` traversal sequence).
@@ -57,286 +25,166 @@ pub fn is_valid_systemd_unit_name(unit: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
 }
 
-/// Return `true` for boot-fatal or session-critical system units (and their core `.socket`
-/// companions) whose `stop` or `disable` action must be blocked.
-pub fn is_protected_critical_system_unit(unit: &str) -> bool {
-    let trimmed = unit.trim();
-    if trimmed.is_empty() {
-        return false;
+/// Separate "foo@instance" from "foo". Guard the stem before applying any
+/// service suffix inference. The mutation API subsequently requires an exact name.
+fn service_stem(unit: &str) -> Option<&str> {
+    let stem = unit
+        .strip_suffix(".service")
+        .or_else(|| (!unit.contains('.')).then_some(unit))?;
+    Some(stem.split_once('@').map_or(stem, |(base, _)| base))
+}
+
+pub fn is_restart_fatal_system_unit(unit: &str) -> bool {
+    let unit = unit.trim();
+    if let Some(socket) = unit.strip_suffix(".socket") {
+        return matches!(socket, "dbus" | "dbus-broker");
     }
-    if trimmed == "user@.service"
-        || (trimmed.starts_with("user@") && trimmed.ends_with(".service"))
-    {
-        return true;
+    if unit.starts_with("user@") || unit.starts_with("user-runtime-dir@") {
+        return service_stem(unit).is_some();
     }
-    let service_stem = if let Some(stem) = trimmed.strip_suffix(".service") {
-        stem
-    } else if let Some(stem) = trimmed.strip_suffix(".socket") {
-        return matches!(
-            stem,
+    matches!(
+        service_stem(unit),
+        Some(
             "dbus"
                 | "dbus-broker"
-                | "systemd-journald"
-                | "systemd-journald-dev-log"
-                | "systemd-journald-audit"
-                | "systemd-udevd-control"
-                | "systemd-udevd-kernel"
-        );
-    } else if !trimmed.contains('.') {
-        trimmed
-    } else {
-        return false;
-    };
-
-    matches!(
-        service_stem,
-        "dbus"
-            | "dbus-broker"
-            | "systemd-journald"
-            | "systemd-logind"
-            | "systemd-udevd"
-            | "polkit"
-            | "NetworkManager"
-    ) || service_stem.eq_ignore_ascii_case("networkmanager")
+                | "systemd-logind"
+                | "greetd"
+                | "display-manager"
+                | "ly"
+                | "lightdm"
+                | "gdm"
+                | "sddm"
+                | "lxdm"
+        )
+    )
 }
 
-/// Return `true` for core D-Bus / login session system units where even `restart` would
-/// immediately terminate active Wayland/D-Bus desktop sessions.
-pub fn is_restart_fatal_system_unit(unit: &str) -> bool {
-    let trimmed = unit.trim();
-    if trimmed.is_empty() {
-        return false;
+pub fn is_protected_critical_system_unit(unit: &str) -> bool {
+    let unit = unit.trim();
+    is_restart_fatal_system_unit(unit)
+        || matches!(
+            unit,
+            "systemd-journald.socket"
+                | "systemd-journald-dev-log.socket"
+                | "systemd-journald-audit.socket"
+                | "systemd-udevd-control.socket"
+                | "systemd-udevd-kernel.socket"
+        )
+        || matches!(
+            service_stem(unit),
+            Some(
+                "systemd-journald"
+                    | "systemd-udevd"
+                    | "systemd-networkd"
+                    | "systemd-resolved"
+                    | "polkit"
+            )
+        )
+        || service_stem(unit).is_some_and(|name| name.eq_ignore_ascii_case("networkmanager"))
+}
+
+pub(super) fn protects_session(unit: &str, user: bool, action: SystemdUnitAction) -> bool {
+    use SystemdUnitAction::*;
+    let stem = service_stem(unit);
+    // These are command-style units, not software switches. "Start" itself would
+    // request a machine/session transition outside the reviewed service operation.
+    if matches!(
+        stem,
+        Some(
+            "systemd-halt"
+                | "systemd-poweroff"
+                | "systemd-reboot"
+                | "systemd-soft-reboot"
+                | "systemd-kexec"
+                | "systemd-exit"
+                | "systemd-suspend"
+                | "systemd-hibernate"
+                | "systemd-hybrid-sleep"
+                | "systemd-suspend-then-hibernate"
+                | "systemd-offline-update"
+                | "systemd-system-update-cleanup"
+                | "systemd-sysupdate-reboot"
+        )
+    ) {
+        return true;
     }
-    if trimmed == "user@.service"
-        || (trimmed.starts_with("user@") && trimmed.ends_with(".service"))
+    if !user
+        && crate::is_protected_critical_system_timer(unit)
+        && matches!(action, Stop | Disable | Restart)
     {
         return true;
     }
-    let service_stem = if let Some(stem) = trimmed.strip_suffix(".service") {
-        stem
-    } else if !trimmed.contains('.') {
-        trimmed
-    } else {
-        return false;
-    };
-
-    matches!(service_stem, "dbus" | "dbus-broker" | "systemd-logind")
+    if user {
+        let core = matches!(stem, Some("dbus" | "dbus-broker" | "niri" | "niri-session"))
+            || matches!(unit, "dbus.socket" | "dbus-broker.socket");
+        return match action {
+            Stop | Disable => core || stem == Some("niridesk-shell"),
+            Restart => core,
+            _ => false,
+        };
+    }
+    match action {
+        Stop | Disable => is_protected_critical_system_unit(unit),
+        Restart => is_restart_fatal_system_unit(unit),
+        _ => false,
+    }
 }
 
-/// Validate unit identifier & safety guards and return the exact `(program, args)` invocation
-/// without executing any external command.
+/// Pure precheck for the UI and for *all* names observed in a live manager response.
+/// A positive decision is never authorization: the transaction still validates identity.
+pub fn check_service_action(
+    unit: &str,
+    user: bool,
+    action: SystemdUnitAction,
+) -> Result<(), ServiceError> {
+    if !is_valid_systemd_unit_name(unit) {
+        return Err(ServiceError::Invalid);
+    }
+    if protects_session(unit, user, action) {
+        return Err(ServiceError::Protected);
+    }
+    let (stem, kind) = unit.rsplit_once('.').ok_or(ServiceError::Invalid)?;
+    if !matches!(kind, "service" | "timer" | "socket") {
+        return Err(ServiceError::Invalid);
+    }
+    if stem.ends_with('@') {
+        return Err(ServiceError::Template);
+    }
+    Ok(())
+}
+
+/// The same argv is used after both preflight and confirmation. Avoid job replacement,
+/// suffix inference, --force, --now and the service manager's own password prompt.
 pub fn build_systemd_control_invocation(
     unit: &str,
     user_scope: bool,
     action: SystemdUnitAction,
 ) -> Result<(&'static str, Vec<String>), SystemOpsError> {
-    if !is_valid_systemd_unit_name(unit) {
-        return Err(SystemOpsError::Validation(format!(
-            "invalid systemd unit identifier: {unit}"
-        )));
-    }
-
+    check_service_action(unit, user_scope, action)?;
+    let mut args = Vec::new();
     if !user_scope {
-        if matches!(action, SystemdUnitAction::Stop | SystemdUnitAction::Disable)
-            && is_protected_critical_system_unit(unit)
-        {
-            return Err(SystemOpsError::PermissionDenied(format!(
-                "refusing to {} protected critical system unit '{unit}'",
-                action.as_cli_verb()
-            )));
-        }
-        if action == SystemdUnitAction::Restart && is_restart_fatal_system_unit(unit) {
-            return Err(SystemOpsError::PermissionDenied(format!(
-                "refusing to restart fatal core session/bus unit '{unit}'"
-            )));
-        }
+        args.push("systemctl".to_string());
     }
-
-    let verb = action.as_cli_verb().to_string();
-    if user_scope {
-        Ok(("systemctl", vec!["--user".to_string(), verb, unit.to_string()]))
-    } else {
-        Ok(("pkexec", vec!["systemctl".to_string(), verb, unit.to_string()]))
+    args.extend(transport::flags(user_scope).map(String::from));
+    if !matches!(
+        action,
+        SystemdUnitAction::Enable | SystemdUnitAction::Disable
+    ) {
+        args.push("--job-mode=fail".to_string());
     }
+    args.extend([action.as_cli_verb(), "--", unit].map(String::from));
+    Ok((if user_scope { "systemctl" } else { "pkexec" }, args))
 }
 
-/// Control either a user-session (`systemctl --user`) or system-wide (`pkexec systemctl`)
-/// systemd unit (`start`, `stop`, `restart`, `enable`, `disable`) with strict unit validation,
-/// critical-unit guards, and execution timeouts.
+/// Compatibility entry point for callers which already obtained confirmation.
 pub async fn control_systemd_unit(
     unit: &str,
     user_scope: bool,
     action: SystemdUnitAction,
 ) -> Result<(), SystemOpsError> {
-    let (program, args) = build_systemd_control_invocation(unit, user_scope, action)?;
-
-    if !user_scope && !command_in_path("systemctl") {
-        return Err(SystemOpsError::CommandFailed(
-            "systemctl is not available in PATH".into(),
-        ));
-    }
-    if !user_scope && !command_in_path("pkexec") {
-        return Err(SystemOpsError::CommandFailed(
-            "pkexec is not available in PATH for privileged system unit control".into(),
-        ));
-    }
-
-    let timeout = if user_scope {
-        Duration::from_secs(15)
-    } else {
-        Duration::from_secs(60)
-    };
-
-    if !user_scope {
-        let label = format!("systemctl {} {unit}", action.as_cli_verb());
-        return match crate::polkit::run_pkexec_strict_async(&args, timeout, &label).await {
-            Ok(_) => Ok(()),
-            Err(crate::polkit::PkexecError::Dismissed) => Err(SystemOpsError::PermissionDenied(
-                "Polkit authentication cancelled or dismissed".into(),
-            )),
-            Err(crate::polkit::PkexecError::NotFound) => Err(SystemOpsError::CommandFailed(
-                "pkexec is not available in PATH for privileged system unit control".into(),
-            )),
-            Err(err) => Err(SystemOpsError::CommandFailed(err.to_string())),
-        };
-    }
-
-    let mut cmd = sanitized_tokio_command(program, SessionEnvScope::UserBus).map_err(|err| {
-        if err.kind() == io::ErrorKind::NotFound {
-            SystemOpsError::CommandFailed("systemctl is not available in PATH".into())
-        } else {
-            SystemOpsError::Io(err)
-        }
-    })?;
-    cmd.args(&args);
-
-    let label = format!("{program} {} {unit}", action.as_cli_verb());
-    let out = run_command_output_bounded_async(
-        cmd,
-        timeout,
-        MAX_SINGLE_UNIT_OUTPUT_BYTES,
-        &label,
-    )
-    .await
-    .map_err(|err| match err {
-        PkexecError::Io(io_err) => SystemOpsError::Io(io_err),
-        PkexecError::TimedOut { .. } => {
-            SystemOpsError::CommandFailed(format!("timed out running {label}"))
-        }
-        other => SystemOpsError::CommandFailed(other.to_string()),
-    })?;
-
-    if !out.status.success() {
-        let code = out.status.code().unwrap_or(-1);
-        let stderr = sanitize_display_text(&String::from_utf8_lossy(&out.stderr));
-        let stdout = sanitize_display_text(&String::from_utf8_lossy(&out.stdout));
-        let detail = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            format!("{program} exited with status {code}")
-        };
-        return Err(SystemOpsError::CommandFailed(detail));
-    }
-
-    Ok(())
-}
-
-/// Parse JSON output from `systemctl [--user] list-unit-files --type=service,timer --no-pager --output=json`
-/// into a `unit -> enablement_state` map (`"enabled"`, `"disabled"`, `"static"`, `"masked"`, etc.).
-pub fn parse_unit_files_json(raw: &str) -> HashMap<String, String> {
-    let Ok(arr) = serde_json::from_str::<Vec<Value>>(raw) else {
-        return HashMap::new();
-    };
-    let mut map = HashMap::with_capacity(arr.len().min(MAX_UNIT_FILES_ENTRIES));
-    for item in arr.into_iter().take(MAX_UNIT_FILES_ENTRIES) {
-        let Some(unit) = item
-            .get("unit_file")
-            .or_else(|| item.get("unit"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| {
-                !s.is_empty()
-                    && !s.chars().any(|c| c.is_control() || is_bidi_format_char(c))
-            })
-        else {
-            continue;
-        };
-        let Some(state) = item
-            .get("state")
-            .and_then(Value::as_str)
-            .map(sanitize_display_text)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        map.insert(unit.to_string(), state);
-    }
-    map
-}
-
-/// Look up a unit's boot enablement state, falling back to its template (`foo@.service`)
-/// when querying an instantiated unit (`foo@bar.service`).
-pub fn lookup_unit_enablement<'a>(
-    states: &'a HashMap<String, String>,
-    unit: &str,
-) -> Option<&'a str> {
-    if let Some(exact) = states.get(unit) {
-        return Some(exact.as_str());
-    }
-    if let Some((prefix, _)) = unit.split_once('@')
-        && let Some((_, suffix)) = unit.rsplit_once('.')
-    {
-        let template = format!("{prefix}@.{suffix}");
-        if let Some(tmpl_state) = states.get(&template) {
-            return Some(tmpl_state.as_str());
-        }
-    }
-    None
-}
-
-/// Query systemd boot enablement states (`enabled`, `disabled`, `static`, `masked`, etc.)
-/// for user or system `.service`/`.timer` units with a 5s timeout and graceful empty fallback.
-pub async fn list_systemd_unit_enablement(user_scope: bool) -> HashMap<String, String> {
-    let scope = if user_scope {
-        SessionEnvScope::UserBus
-    } else {
-        SessionEnvScope::Minimal
-    };
-    let Ok(mut cmd) = sanitized_tokio_command("systemctl", scope) else {
-        return HashMap::new();
-    };
-    if user_scope {
-        cmd.arg("--user");
-    }
-    cmd.args([
-        "list-unit-files",
-        "--type=service,timer",
-        "--no-pager",
-        "--output=json",
-    ]);
-
-    let label = if user_scope {
-        "systemctl --user list-unit-files"
-    } else {
-        "systemctl list-unit-files"
-    };
-    let Ok(out) = run_command_output_bounded_async(
-        cmd,
-        Duration::from_secs(5),
-        MAX_LIST_UNITS_OUTPUT_BYTES,
-        label,
-    )
-    .await
-    else {
-        return HashMap::new();
-    };
-    if !out.status.success() {
-        return HashMap::new();
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_unit_files_json(&text)
+    let plan = super::prepare_service_action(unit, user_scope, action).await?;
+    let outcome = super::apply_service_action(plan).await;
+    outcome.result.map_err(Into::into)
 }
 
 pub(super) fn truncate_utf8_with_notice(text: &str, max_bytes: usize) -> String {
@@ -362,63 +210,17 @@ pub(super) fn truncate_utf8_with_notice(text: &str, max_bytes: usize) -> String 
     out
 }
 
-/// Read-only inspection of a unit's merged definition and drop-in overrides via
-/// `systemctl [--user] cat --no-pager <unit>` (4s timeout, capped at 32 KiB).
+/// Bounded read-only inspection. Unlike mutations, explicitly named templates are safe.
 pub async fn inspect_systemd_unit_definition(
     unit: &str,
     user_scope: bool,
 ) -> Result<String, SystemOpsError> {
-    if !is_valid_systemd_unit_name(unit) {
-        return Err(SystemOpsError::Validation(format!(
-            "invalid systemd unit identifier: {unit}"
-        )));
+    if !is_valid_systemd_unit_name(unit) && !super::inventory_name(unit) {
+        return Err(ServiceError::Invalid.into());
     }
-    let scope = if user_scope {
-        SessionEnvScope::UserBus
-    } else {
-        SessionEnvScope::Minimal
-    };
-    let mut cmd = sanitized_tokio_command("systemctl", scope).map_err(|err| {
-        if err.kind() == io::ErrorKind::NotFound {
-            SystemOpsError::CommandFailed("systemctl is not available in PATH".into())
-        } else {
-            SystemOpsError::Io(err)
-        }
-    })?;
-    if user_scope {
-        cmd.arg("--user");
-    }
-    cmd.args(["cat", "--no-pager", "--", unit]);
-
-    let label = if user_scope {
-        format!("systemctl --user cat {unit}")
-    } else {
-        format!("systemctl cat {unit}")
-    };
-    let out = run_command_output_bounded_async(
-        cmd,
-        Duration::from_secs(4),
-        MAX_SINGLE_UNIT_OUTPUT_BYTES,
-        &label,
-    )
-    .await
-    .map_err(|err| match err {
-        PkexecError::Io(io_err) => SystemOpsError::Io(io_err),
-        PkexecError::TimedOut { .. } => {
-            SystemOpsError::CommandFailed(format!("timed out reading unit definition for {unit}"))
-        }
-        other => SystemOpsError::CommandFailed(other.to_string()),
-    })?;
-
-    if !out.status.success() {
-        let stderr = sanitize_display_text(&String::from_utf8_lossy(&out.stderr));
-        return Err(SystemOpsError::CommandFailed(if stderr.is_empty() {
-            format!("no unit definition files found for {unit}")
-        } else {
-            stderr
-        }));
-    }
-
-    let raw = sanitize_multiline_text(String::from_utf8_lossy(&out.stdout).trim_end());
-    Ok(truncate_utf8_with_notice(&raw, MAX_UNIT_DEFINITION_BYTES))
+    let text = transport::read(user_scope, &["cat", "--", unit], transport::READ_LIMIT).await?;
+    Ok(truncate_utf8_with_notice(
+        &sanitize_multiline_text(text.trim_end()),
+        MAX_UNIT_DEFINITION_BYTES,
+    ))
 }

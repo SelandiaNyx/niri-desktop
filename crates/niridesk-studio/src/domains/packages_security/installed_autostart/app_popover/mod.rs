@@ -5,6 +5,7 @@
 mod autostart_section;
 mod cpu_section;
 mod package_section;
+mod services;
 mod sanitize;
 #[cfg(test)]
 mod tests;
@@ -42,8 +43,8 @@ pub(in crate::domains::packages_security) fn manage_button(
         &button,
         tr(
             loc,
-            "查看窗口、自启和启动设置",
-            "Manage windows, login and launch settings",
+            "管理窗口、自启、启动设置和关联服务",
+            "Manage windows, login, launch settings and services",
         ),
     );
     let (controls, shared, hooks, coord) = (
@@ -113,6 +114,7 @@ fn build_app_controls(
         &[
             ("overview", tr(loc, "概览", "Overview"), None),
             ("settings", tr(loc, "启动设置", "Launch settings"), None),
+            ("services", tr(loc, "服务", "Services"), None),
         ],
         "overview",
         move |name| {
@@ -149,6 +151,8 @@ fn build_app_controls(
     tools.add_css_class("nd-inset");
     settings.append(&tools);
     pages.add_named(&settings, Some("settings"));
+    let services = services::build(&app.desktop_path, rt, coord, loc);
+    pages.add_named(&services, Some("services"));
     root.append(&pages);
     root.append(&controls.history());
     root

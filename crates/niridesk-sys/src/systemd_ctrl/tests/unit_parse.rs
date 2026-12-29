@@ -17,11 +17,23 @@ fn parses_unit_files_json_with_template_fallback() {
         {"unit_file":"user@.service","state":"static","preset":null}
     ]"#;
     let map = parse_unit_files_json(raw);
-    assert_eq!(lookup_unit_enablement(&map, "bluetooth.service"), Some("enabled"));
-    assert_eq!(lookup_unit_enablement(&map, "arch-audit.service"), Some("disabled"));
-    assert_eq!(lookup_unit_enablement(&map, "dconf.service"), Some("static"));
+    assert_eq!(
+        lookup_unit_enablement(&map, "bluetooth.service"),
+        Some("enabled")
+    );
+    assert_eq!(
+        lookup_unit_enablement(&map, "arch-audit.service"),
+        Some("disabled")
+    );
+    assert_eq!(
+        lookup_unit_enablement(&map, "dconf.service"),
+        Some("static")
+    );
     assert_eq!(lookup_unit_enablement(&map, "cups.service"), Some("masked"));
-    assert_eq!(lookup_unit_enablement(&map, "user@1000.service"), Some("static"));
+    assert_eq!(
+        lookup_unit_enablement(&map, "user@1000.service"),
+        Some("static")
+    );
     assert_eq!(lookup_unit_enablement(&map, "nonexistent.service"), None);
 
     assert!(parse_unit_files_json("not valid json").is_empty());
@@ -73,7 +85,8 @@ graphical.target reached after 2.481s in userspace.";
 
 #[test]
 fn parses_snapper_json_and_truncates_utf8_cleanly() {
-    let configs_raw = r#"{"configs":[{"config":"home","subvolume":"/home"},{"config":"root","subvolume":"/"}]}"#;
+    let configs_raw =
+        r#"{"configs":[{"config":"home","subvolume":"/home"},{"config":"root","subvolume":"/"}]}"#;
     assert_eq!(
         parse_snapper_configs_json(configs_raw),
         vec!["home".to_string(), "root".to_string()]
@@ -177,25 +190,22 @@ fn handles_systemd_analyze_duration_time_and_blame_edge_cases() {
     assert_eq!(empty.summary_line, "");
     assert_eq!(empty.total_ms, None);
 
-    let no_total = parse_systemd_analyze_time(
-        "Startup finished in 1.2s (kernel) + 2.3s (userspace)",
-    );
+    let no_total =
+        parse_systemd_analyze_time("Startup finished in 1.2s (kernel) + 2.3s (userspace)");
     assert!(no_total.available);
     assert_eq!(no_total.total_ms, None);
     assert_eq!(no_total.kernel_ms, Some(1_200));
     assert_eq!(no_total.userspace_ms, Some(2_300));
 
-    let unclosed = parse_systemd_analyze_time(
-        "Startup finished in 1.2s (kernel + 2.3s (userspace) = 3.5s",
-    );
+    let unclosed =
+        parse_systemd_analyze_time("Startup finished in 1.2s (kernel + 2.3s (userspace) = 3.5s");
     assert!(unclosed.available);
     assert_eq!(unclosed.kernel_ms, None);
     assert_eq!(unclosed.userspace_ms, Some(2_300));
     assert_eq!(unclosed.total_ms, Some(3_500));
 
-    let mixed_phase = parse_systemd_analyze_time(
-        "Startup finished in 1.5s (KERNEL) + 250ms (custom) = 1.75s",
-    );
+    let mixed_phase =
+        parse_systemd_analyze_time("Startup finished in 1.5s (KERNEL) + 250ms (custom) = 1.75s");
     assert!(mixed_phase.available);
     assert_eq!(mixed_phase.kernel_ms, Some(1_500));
     assert_eq!(mixed_phase.total_ms, Some(1_750));
@@ -239,13 +249,25 @@ fn handles_unit_files_lookup_and_snapper_json_boundaries() {
         }));
     }
     let map = parse_unit_files_json(&serde_json::Value::Array(entries).to_string());
-    assert_eq!(lookup_unit_enablement(&map, "fallback.service"), Some("enabled"));
-    assert_eq!(lookup_unit_enablement(&map, "primary.service"), Some("disabled"));
+    assert_eq!(
+        lookup_unit_enablement(&map, "fallback.service"),
+        Some("enabled")
+    );
+    assert_eq!(
+        lookup_unit_enablement(&map, "primary.service"),
+        Some("disabled")
+    );
     assert_eq!(lookup_unit_enablement(&map, "ignored.service"), None);
     assert_eq!(lookup_unit_enablement(&map, "empty-state.service"), None);
-    assert_eq!(lookup_unit_enablement(&map, "app@custom.service"), Some("enabled"));
-    assert_eq!(lookup_unit_enablement(&map, "app@other.service"), Some("static"));
-    assert_eq!(lookup_unit_enablement(&map, "multi@a.b.service"), Some("disabled"));
+    assert_eq!(
+        lookup_unit_enablement(&map, "app@custom.service"),
+        Some("enabled")
+    );
+    assert_eq!(
+        lookup_unit_enablement(&map, "app@other.service"),
+        Some("static")
+    );
+    assert_eq!(lookup_unit_enablement(&map, "multi@a.b.service"), None);
     assert_eq!(lookup_unit_enablement(&map, "noext@instance"), None);
     assert_eq!(map.len(), 5);
     assert!(parse_unit_files_json("{}").is_empty());

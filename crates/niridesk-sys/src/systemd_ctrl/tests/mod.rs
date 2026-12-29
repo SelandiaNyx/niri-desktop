@@ -4,4 +4,5 @@
 //! - **Explicitly does NOT touch**: Never mutates system units or requires privileges.
 
 mod actions_and_guards;
+pub(super) mod transactions;
 mod unit_parse;

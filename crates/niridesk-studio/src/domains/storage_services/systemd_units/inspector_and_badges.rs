@@ -1,11 +1,11 @@
-//! Shared formatters, enablement badge specs, and merged `systemctl cat` unit inspector popover
+//! Shared formatters, enablement badge specs, and merged `systemctl cat` unit inspector dialog
 //! for Domain 7 (`systemd_units` and sibling `timers_panel/`).
 //!
 //! - **What this file owns**: `format_unit_count_badge`, `format_duration_compact`,
 //!   `format_boot_total_badge`, `enablement_badge_spec`, and `build_unit_inspector_button`.
 //! - **Does NOT own**: Service row actions (`unit_rows.rs`), main cards (`units_card.rs`,
 //!   `boot_profile.rs`), or Polkit unit mutation commands.
-//! - **Safety boundaries**: Inspector popover runs `inspect_systemd_unit_definition`
+//! - **Safety boundaries**: Inspector dialog runs `inspect_systemd_unit_definition`
 //!   asynchronously with monotonic sequence guards to ignore stale responses, captures `TextView`
 //!   and `TextBuffer` weakly (`downgrade()`) to avoid GTK reference cycles, and applies canonical
 //!   17-char Bidi/BOM/ZWSP + control sanitization on display text while keeping raw `unit` for RPCs.
@@ -14,16 +14,16 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
+use libadwaita::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::inspect_systemd_unit_definition;
 
 use crate::domains::sanitize::{is_bidi_or_invisible_format, sanitize_single_line};
-use crate::domains::{BadgeKind, DomainCoordinator, configure_ellipsize, set_pointer};
+use crate::domains::{BadgeKind, DomainCoordinator, configure_ellipsize, make_pill_button};
 use crate::runtime::StudioRuntime;
 
 const MAX_UNIT_DISPLAY_CHARS: usize = 128;
-const MAX_ERROR_DISPLAY_CHARS: usize = 160;
 
 /// Sanitize untrusted multi-line unit file contents (`systemctl cat`) for `GtkTextView`:
 /// normalizes CRLF/CR/Unicode line separators to `\n`, preserves `\t`, and strips all other
@@ -109,15 +109,25 @@ pub(in crate::domains::storage_services) fn enablement_badge_spec(
     locale: UiLocale,
 ) -> (BadgeKind, &'static str, bool, Option<&'static str>) {
     match state {
-        Some("enabled" | "enabled-runtime") => (
+        Some("enabled") => (
             BadgeKind::Accent,
-            tr(locale, "开机自启", "Enabled"),
+            tr(locale, "已设自启", "Enabled"),
             true,
             None,
         ),
+        Some("enabled-runtime") => (
+            BadgeKind::Accent,
+            tr(locale, "临时启用", "Temporary"),
+            true,
+            Some(tr(
+                locale,
+                "仅本次启动有效。保留临时设置，避免改写永久配置。",
+                "Enabled only until restart. Persistent settings stay untouched.",
+            )),
+        ),
         Some("disabled") => (
             BadgeKind::Neutral,
-            tr(locale, "已禁用", "Disabled"),
+            tr(locale, "未设自启", "Disabled"),
             false,
             None,
         ),
@@ -131,7 +141,27 @@ pub(in crate::domains::storage_services) fn enablement_badge_spec(
                 "This unit is masked and cannot be toggled directly.",
             )),
         ),
-        Some("static" | "indirect" | "generated" | "transient" | "alias") => (
+        Some("alias") => (
+            BadgeKind::Neutral,
+            tr(locale, "别名", "Alias"),
+            false,
+            Some(tr(
+                locale,
+                "请选择原始单元，避免误改同一服务的其他名称。",
+                "Choose the original unit to avoid changing a different name.",
+            )),
+        ),
+        Some("indirect") => (
+            BadgeKind::Neutral,
+            tr(locale, "关联启用", "Indirect"),
+            false,
+            Some(tr(
+                locale,
+                "此项由其他单元或实例启用。",
+                "Another unit or instance controls activation.",
+            )),
+        ),
+        Some("static" | "generated" | "transient") => (
             BadgeKind::Neutral,
             tr(locale, "静态", "Static"),
             false,
@@ -163,12 +193,12 @@ pub(in crate::domains::storage_services) fn enablement_badge_spec(
         ),
         None if enablement_loaded => (
             BadgeKind::Neutral,
-            tr(locale, "静态", "Static"),
+            tr(locale, "未确认", "Unconfirmed"),
             false,
             Some(tr(
                 locale,
-                "动态或临时运行单元无独立启用配置。",
-                "Transient or dynamic units have no standalone enablement file.",
+                "操作前会单独核对此项的自启状态。",
+                "Its exact startup setting will be checked before review.",
             )),
         ),
         None => (
@@ -184,7 +214,7 @@ pub(in crate::domains::storage_services) fn enablement_badge_spec(
     }
 }
 
-/// Shared unit definition inspector popover (`systemctl [--user] cat`).
+/// Shared unit definition inspector dialog (`systemctl [--user] cat`).
 pub(in crate::domains::storage_services) fn build_unit_inspector_button(
     unit: &str,
     user_scope: bool,
@@ -192,27 +222,35 @@ pub(in crate::domains::storage_services) fn build_unit_inspector_button(
     coord: &DomainCoordinator,
     button_label: &str,
     locale: UiLocale,
-) -> gtk4::MenuButton {
-    let mb = gtk4::MenuButton::builder().label(button_label).build();
-    mb.add_css_class("nd-cpu-menu");
-    mb.set_tooltip_text(Some(tr(
+) -> gtk4::Button {
+    let mb = make_pill_button(button_label, false);
+    mb.update_property(&[gtk4::accessible::Property::Description(tr(
         locale,
-        "查看该单元的完整配置定义与覆写片段",
-        "Inspect merged unit file definition and drop-in overrides",
-    )));
-    set_pointer(&mb);
-
-    let popover = gtk4::Popover::builder()
-        .has_arrow(true)
-        .autohide(true)
-        .build();
-
+        "查看该单元的实际配置和补充文件",
+        "Review the effective definition and additional files",
+    ))]);
+    let unit_owned = unit.to_owned();
+    let rt_c = rt.clone();
+    let coord_c = coord.clone();
+    let pop_seq = Rc::new(Cell::new(0_u64));
+    // Construct the text view only for the selected unit. AdwDialog shares
+    // the main surface and also works from a nested application dialog.
+    mb.connect_clicked(move |anchor| {
+        if !anchor.is_mapped() {
+            return;
+        }
+        let unit = unit_owned.as_str();
+        let dialog = libadwaita::Dialog::builder()
+            .title(tr(locale,"服务定义","Unit definition"))
+            .content_width(620)
+            .content_height(450)
+            .build();
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     root.set_margin_top(10);
     root.set_margin_bottom(10);
     root.set_margin_start(10);
     root.set_margin_end(10);
-    root.set_size_request(420, -1);
+    root.set_size_request(310, -1);
 
     let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let unit_display = sanitize_single_line(unit, MAX_UNIT_DISPLAY_CHARS);
@@ -237,7 +275,7 @@ pub(in crate::domains::storage_services) fn build_unit_inspector_button(
     let code_scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Automatic)
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
-        .min_content_width(400)
+        .min_content_width(290)
         .min_content_height(240)
         .max_content_height(380)
         .build();
@@ -260,38 +298,31 @@ pub(in crate::domains::storage_services) fn build_unit_inspector_button(
     ));
     code_scroll.set_child(Some(&tv));
     root.append(&code_scroll);
-    popover.set_child(Some(&root));
-    mb.set_popover(Some(&popover));
-
-    let unit_owned = unit.to_string();
-    let rt_c = rt.clone();
-    let coord_c = coord.clone();
+    code_scroll.set_vexpand(true);
+    let toolbar = libadwaita::ToolbarView::new();
+    toolbar.add_top_bar(&libadwaita::HeaderBar::new());
+    toolbar.set_content(Some(&root));
+    dialog.set_child(Some(&toolbar));
+    let closed = pop_seq.clone();
     let tv_w = tv.downgrade();
-    let pop_seq = Rc::new(Cell::new(0_u64));
-    popover.connect_visible_notify(move |pop| {
-        if !pop.is_visible() {
-            return;
+    dialog.connect_closed(move |_| {
+        closed.set(closed.get().wrapping_add(1));
+        if let Some(tv) = tv_w.upgrade() {
+            tv.buffer().set_text("");
         }
-        let Some(tv) = tv_w.upgrade() else {
-            return;
-        };
+    });
+    dialog.present(Some(anchor));
+    crate::i18n_helpers::localize_gtk_stock_chrome(dialog.upcast_ref::<gtk4::Widget>(), locale);
         let seq = pop_seq.get().wrapping_add(1);
         pop_seq.set(seq);
         let seq_check = Rc::clone(&pop_seq);
         let buf = tv.buffer();
-        buf.set_text(tr(
-            locale,
-            "正在读取单元定义文件…",
-            "Loading unit definition...",
-        ));
         let u = unit_owned.clone();
         let buf_done_w = buf.downgrade();
         coord_c.spawn_scoped(
             &rt_c,
             async move {
-                inspect_systemd_unit_definition(&u, user_scope)
-                    .await
-                    .map_err(|e| e.to_string())
+                inspect_systemd_unit_definition(&u, user_scope).await
             },
             move |res| {
                 if seq_check.get() != seq {
@@ -302,7 +333,10 @@ pub(in crate::domains::storage_services) fn build_unit_inspector_button(
                 };
                 match res {
                     Ok(content) => {
-                        let clean = sanitize_multiline_text(&content);
+                        let mut clean = sanitize_multiline_text(&content);
+                        if let Some(prefix)=clean.strip_suffix("\n... [truncated at 32 KiB]") {
+                            clean=format!("{prefix}\n{}",tr(locale,"… 仅显示前 32 KiB 内容","… Showing the first 32 KiB"));
+                        }
                         if !clean.trim().is_empty() {
                             buf_done.set_text(&clean);
                         } else {
@@ -313,18 +347,11 @@ pub(in crate::domains::storage_services) fn build_unit_inspector_button(
                             ));
                         }
                     }
-                    Err(err) => {
-                        let clean_err = sanitize_single_line(&err, MAX_ERROR_DISPLAY_CHARS);
-                        let err_msg = if clean_err.is_empty() {
-                            tr(locale, "未知错误", "Unknown error")
-                        } else {
-                            clean_err.as_str()
-                        };
-                        buf_done.set_text(&match locale {
-                            UiLocale::ZhCn => format!("无法读取单元定义：{err_msg}"),
-                            UiLocale::EnUs => format!("Failed reading unit definition: {err_msg}"),
-                        });
-                    }
+                    Err(_) => buf_done.set_text(tr(
+                        locale,
+                        "无法读取此单元的定义。请刷新列表，确认单元仍存在且有读取权限。",
+                        "Cannot read this definition. Refresh the list and check whether the unit still exists and is readable.",
+                    )),
                 }
             },
         );

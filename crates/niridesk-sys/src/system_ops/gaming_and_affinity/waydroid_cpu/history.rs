@@ -4,11 +4,13 @@
 //! Entries contain boot/guest/task identity, never a command or config path.
 
 use super::{Change, Error, Reason, Snapshot, Target};
-use crate::{db::sha256_hex, fs_safe};
+use crate::{
+    db::sha256_hex,
+    fs_safe,
+    managed_file::{self, DirectoryLock, Image, anchored, open_dir},
+};
 use std::{
-    fs::{self, File},
     io,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -34,17 +36,29 @@ impl Slot {
 }
 
 fn read(path: &Path) -> Result<Option<String>, Error> {
-    match fs_safe::read_string_with_metadata_bounded_strict(path, LIMIT, true) {
-        Ok((meta, record))
-            if meta.uid() == fs_safe::effective_uid()
-                && meta.mode() & 0o077 == 0
-                && meta.nlink() == 1 =>
-        {
-            Ok(Some(record))
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        _ => Err(Error::History),
+    match Image::read(path, LIMIT).map_err(|_| Error::History)? {
+        Some(image) if image.mode == 0o600 => Ok(Some(image.text)),
+        Some(_) => Err(Error::History),
+        None => Ok(None),
     }
+}
+
+fn replace(
+    lock: &DirectoryLock,
+    path: &Path,
+    expected: Option<&str>,
+    next: Option<&str>,
+) -> Result<(), Error> {
+    let name = path
+        .file_name()
+        .and_then(|v| v.to_str())
+        .ok_or(Error::History)?;
+    let image = |text: &str| Image {
+        text: text.to_owned(),
+        mode: 0o600,
+    };
+    managed_file::replace(lock, name, LIMIT, &expected.map(image), &next.map(image))
+        .map_err(|_| Error::History)
 }
 
 pub(super) fn lookup(current: &Snapshot) -> Result<Option<Change>, Error> {
@@ -64,7 +78,8 @@ pub(super) fn lookup(current: &Snapshot) -> Result<Option<Change>, Error> {
 pub(super) struct Staged {
     slot: Slot,
     record: String,
-    _lock: File,
+    previous: Option<String>,
+    lock: DirectoryLock,
 }
 
 impl Staged {
@@ -84,46 +99,54 @@ impl Staged {
         record: String,
         active: impl Fn(&str) -> bool,
     ) -> Result<Self, Error> {
-        let lock = File::open(dir).map_err(|_| Error::History)?;
-        lock.try_lock().map_err(|_| Error::Control(Reason::Busy))?;
-        let slot = Slot::at(dir, target);
-        let _ = read(&slot.current)?;
-        // Promote a prior interrupted but verified write before replacing its
-        // pending record, so cancelling this prompt cannot discard that undo.
-        if let Some(previous) = read(&slot.pending)?
-            && active(&previous)
-        {
-            save(&slot.current, &previous)?;
+        let file = open_dir(dir).map_err(|_| Error::History)?;
+        let lock = DirectoryLock::acquire(file).map_err(|e| {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                Error::Control(Reason::Busy)
+            } else {
+                Error::History
+            }
+        })?;
+        let slot = Slot::at(&anchored(&lock), target);
+        let mut previous = read(&slot.current)?;
+        let pending = read(&slot.pending)?;
+        // A prior successful write can outlive its UI. Recover its receipt
+        // only if the current live identity still matches, then stage ours.
+        if let Some(old) = pending.as_deref().filter(|text| active(text)) {
+            replace(&lock, &slot.current, previous.as_deref(), Some(old))?;
+            previous = Some(old.to_owned());
         }
-        save(&slot.pending, &record)?;
+        replace(&lock, &slot.pending, pending.as_deref(), Some(&record))?;
         Ok(Self {
             slot,
             record,
-            _lock: lock,
+            previous,
+            lock,
         })
     }
 
     pub fn commit(self) -> Result<(), Error> {
-        save(&self.slot.current, &self.record)?;
+        if read(&self.slot.pending)?.as_ref() != Some(&self.record) {
+            return Err(Error::History);
+        }
+        replace(
+            &self.lock,
+            &self.slot.current,
+            self.previous.as_deref(),
+            Some(&self.record),
+        )?;
         self.discard()
     }
 
     pub fn discard(self) -> Result<(), Error> {
-        fs::remove_file(&self.slot.pending).map_err(|_| Error::History)
+        replace(&self.lock, &self.slot.pending, Some(&self.record), None)
     }
-}
-
-fn save(path: &Path, text: &str) -> Result<(), Error> {
-    if text.len() > LIMIT {
-        return Err(Error::History);
-    }
-    fs_safe::atomic_write_bytes_strict(path, text.as_bytes(), 0o600, true)
-        .map_err(|_| Error::History)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, os::unix::fs::MetadataExt};
 
     #[test]
     fn private_staging_cancellation_recovery_and_independent_targets() {
@@ -140,10 +163,13 @@ mod tests {
             stage("duplicate"),
             Err(Error::Control(Reason::Busy))
         ));
+        // Mimic a descriptor inherited while another thread spawns a child.
+        let duplicate = first.lock.try_clone().unwrap();
         first.commit().unwrap();
         assert_eq!(fs::metadata(&slot.current).unwrap().mode() & 0o777, 0o600);
         stage("cancelled").unwrap().discard().unwrap();
         assert_eq!(read(&slot.current).unwrap().as_deref(), Some("first"));
+        drop(duplicate);
         drop(stage("after-crash").unwrap());
         stage("cancelled").unwrap().discard().unwrap();
         assert_eq!(read(&slot.current).unwrap().as_deref(), Some("after-crash"));
@@ -151,6 +177,24 @@ mod tests {
             read(&Slot::at(dir, &Target::Container).current).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn a_changed_receipt_is_neither_overwritten_nor_removed() {
+        let fixture = fs_safe::sockets::SocketWorkspace::new().unwrap();
+        let dir = fixture.path();
+        let target = Target::Container;
+        let slot = Slot::at(dir, &target);
+        let stage = || Staged::stage(dir, &target, "plan".into(), |_| false).unwrap();
+        stage().commit().unwrap();
+        let current = stage();
+        fs::write(&slot.current, "external").unwrap();
+        assert_eq!(current.commit(), Err(Error::History));
+        assert_eq!(read(&slot.current).unwrap().as_deref(), Some("external"));
+        let pending = stage();
+        fs::write(&slot.pending, "other").unwrap();
+        assert_eq!(pending.discard(), Err(Error::History));
+        assert_eq!(read(&slot.pending).unwrap().as_deref(), Some("other"));
     }
 
     #[test]

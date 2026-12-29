@@ -133,18 +133,13 @@ fn initialize_fast_invariants_and_send_daemon_ipc_respects_read_only_mode() {
     assert!(init_clone.color_swatches.is_empty());
     assert!(init_clone.notification_rules.is_empty());
     assert!(init_clone.desktop_apps.is_empty());
-    assert!(init_clone.systemd_services.is_empty());
-    assert!(init_clone.journal_logs.is_empty());
     assert!(init_clone.wifi_aps.is_empty());
     assert!(init_clone.top_cpu_procs.is_empty());
 
     let scale = rt.theme_state.borrow().output_scale;
     assert!(scale.is_finite() && (0.5..=4.0).contains(&scale));
     assert!(!init_clone.clock_timezone.is_empty());
-    assert_eq!(
-        init_clone.clock_timezone,
-        init_clone.clock_timezone.trim()
-    );
+    assert_eq!(init_clone.clock_timezone, init_clone.clock_timezone.trim());
     assert!(init_clone.available_timezones.iter().any(|tz| tz == "UTC"));
     let unique_tz: HashSet<&str> = init_clone
         .available_timezones
@@ -169,14 +164,14 @@ fn initialize_fast_invariants_and_send_daemon_ipc_respects_read_only_mode() {
 
         // read_only_mode = true must skip IPC entirely.
         rt.send_daemon_ipc(DaemonRequest::Launcher);
-        let ro_accept =
-            tokio::time::timeout(Duration::from_millis(80), listener.accept()).await;
+        let ro_accept = tokio::time::timeout(Duration::from_millis(80), listener.accept()).await;
 
         // read_only_mode = false must deliver a non-empty frame to our temp listener.
         let mut writable = rt.clone();
         writable.read_only_mode = false;
         writable.send_daemon_ipc(DaemonRequest::Launcher);
-        let rw_ok = match tokio::time::timeout(Duration::from_millis(400), listener.accept()).await {
+        let rw_ok = match tokio::time::timeout(Duration::from_millis(400), listener.accept()).await
+        {
             Ok(Ok((mut stream, _))) => {
                 use tokio::io::AsyncReadExt;
                 let mut buf = [0_u8; 64];
@@ -190,8 +185,14 @@ fn initialize_fast_invariants_and_send_daemon_ipc_respects_read_only_mode() {
         (ro_accept.is_ok(), rw_ok)
     });
 
-    assert!(!ro_connected, "read_only_mode must never connect to IPC socket");
-    assert!(rw_delivered, "writable mode must send IPC frame to temp socket");
+    assert!(
+        !ro_connected,
+        "read_only_mode must never connect to IPC socket"
+    );
+    assert!(
+        rw_delivered,
+        "writable mode must send IPC frame to temp socket"
+    );
 }
 
 #[test]
@@ -209,5 +210,11 @@ fn replacement_window_keeps_session_write_guards_and_private_ui_state() {
     assert!(second.package_write_lock.try_lock().is_ok());
     // An independent diagnostic runtime cannot inherit the GUI lock.
     let _guard = second.package_write_lock.try_lock().unwrap();
-    assert!(crate::runtime::StudioWorkers::start().unwrap().package_write_lock.try_lock().is_ok());
+    assert!(
+        crate::runtime::StudioWorkers::start()
+            .unwrap()
+            .package_write_lock
+            .try_lock()
+            .is_ok()
+    );
 }

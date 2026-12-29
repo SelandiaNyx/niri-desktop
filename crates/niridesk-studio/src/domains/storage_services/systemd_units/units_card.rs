@@ -1,56 +1,33 @@
-//! `"services-systemd"` card shell, User/System scope toggle, debounced search & async hydration.
-//!
-//! - **What this file owns**: `build_systemd_units_card` assembling the search bar, scrollable
-//!   unit container, enablement map caches, monotonic search/reload sequence counter, and
-//!   `destroy` cleanup for the weak-referenced reload closure slot, and debounced search timer
-//!   cancellation on `unmap`/`destroy`.
-//! - **Does NOT own**: Per-unit row widgets or action dialogs (`unit_rows.rs`) or boot timing
-//!   profiling (`boot_profile.rs`).
-//! - **Safety boundaries**: Never blocks the GTK main thread; stale async results are dropped
-//!   via `svc_search_seq`; closure/timer widget handles use `downgrade()` to eliminate strong
-//!   reference cycles; external error text is Bidi/control-sanitized before display.
+//! Existing services/timers cards and the embedded application details list.
+//! All three views use the same controller, confirmations and readback. Scope
+//! changes invalidate pending reads immediately. Search and pagination are local.
+//! Only the map handler owns a controller. It holds weak widget references.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Duration;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{SystemdServiceInfo, list_systemd_services, list_systemd_unit_enablement};
+use niridesk_sys::ServicePlan;
 
-use crate::domains::sanitize::sanitize_error_text;
-use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, make_pill_button,
-    set_badge_state, set_pill_active, set_pointer,
-};
-use crate::runtime::{StudioInitialData, StudioRuntime};
-
-use super::super::{LogJumpFn, RefreshSlot, RefreshWeakSlot};
+use super::super::{LogJumpFn, timers_panel};
+use super::catalog::{self, Inventory, PAGE_SIZE, Source};
+use super::copy::error_text;
 use super::inspector_and_badges::format_unit_count_badge;
-use super::unit_rows::populate_systemd_rows;
+use super::unit_rows::populate;
+use crate::domains::{
+    DomainCoordinator, build_section_card, clear_box_children, make_pill_button, set_pill_active,
+};
+use crate::runtime::StudioRuntime;
 
-const MAX_ERROR_DISPLAY_CHARS: usize = 160;
-
-/// Cancel any pending debounce timer, releasing `RefMut` before calling `SourceId::remove()`.
-fn cancel_debounce_timer(seq: &Cell<u64>, timer: &RefCell<Option<glib::SourceId>>) {
-    seq.set(seq.get().wrapping_add(1));
-    let prev = timer.try_borrow_mut().ok().and_then(|mut s| s.take());
-    if let Some(src) = prev {
-        src.remove();
-    }
-}
-
-/// Build `"services-systemd"` (User + System Polkit systemd service control center).
 pub(in crate::domains::storage_services) fn build_systemd_units_card(
     runtime: &StudioRuntime,
-    initial: &StudioInitialData,
     coord: &DomainCoordinator,
-    jump_to_unit_logs: &LogJumpFn,
+    logs: &LogJumpFn,
     loc: UiLocale,
 ) -> gtk4::Box {
-    let (svc_card, svc_actions, svc_body) = build_section_card(
+    let (card, actions, body) = build_section_card(
         tr(
             loc,
             "systemd 服务与自启控制中心",
@@ -58,395 +35,435 @@ pub(in crate::domains::storage_services) fn build_systemd_units_card(
         ),
         Some(tr(
             loc,
-            "统一检索用户会话与系统级 systemd 服务：支持启停重启、开机自启切换、单元文件检视及一键跳转日志。",
-            "Control user session and system-wide systemd units with Polkit elevation, boot enablement toggles, unit file inspection, and instant log jumping.",
+            "按名称或用途查找服务。启停只影响当前运行，自启设置可单独撤销。",
+            "Find services by name or purpose. Control activity and automatic startup separately.",
         )),
     );
-
-    let user_scope_flag = Rc::new(Cell::new(true));
-    let btn_user_svcs = make_pill_button(tr(loc, "用户会话服务", "User Services"), true);
-    let btn_sys_svcs = make_pill_button(tr(loc, "系统级服务", "System Services"), false);
-    let svc_count_badge = gtk4::Label::new(Some(&format_unit_count_badge(
-        initial.systemd_services.len(),
+    attach(
+        runtime,
+        coord,
         loc,
-    )));
-    svc_count_badge.add_css_class("nd-badge");
-    svc_count_badge.add_css_class("nd-tabular");
-    let btn_svc_refresh = gtk4::Button::with_label(tr(loc, "刷新服务", "Refresh"));
-    btn_svc_refresh.add_css_class("nd-pill-btn");
-    set_pointer(&btn_svc_refresh);
+        Source::Services,
+        Some(logs.clone()),
+        &actions,
+        &body,
+    );
+    card
+}
 
-    svc_actions.append(&svc_count_badge);
-    svc_actions.append(&btn_user_svcs);
-    svc_actions.append(&btn_sys_svcs);
-    svc_actions.append(&btn_svc_refresh);
+pub(in crate::domains::storage_services) fn attach_timers(
+    runtime: &StudioRuntime,
+    coord: &DomainCoordinator,
+    loc: UiLocale,
+    logs: &LogJumpFn,
+    actions: &gtk4::Box,
+    body: &gtk4::Box,
+) {
+    attach(
+        runtime,
+        coord,
+        loc,
+        Source::Timers,
+        Some(logs.clone()),
+        actions,
+        body,
+    );
+}
 
-    let svc_search = gtk4::SearchEntry::builder()
-        .placeholder_text(tr(
+/// Exact package file matches only. The backend verifies the current fragment
+/// and owner on click, after confirmation and again when reading back the result.
+pub(crate) fn build_package_services(
+    runtime: &StudioRuntime,
+    coord: &DomainCoordinator,
+    locale: UiLocale,
+    package: &str,
+    units: &[(String, bool)],
+) -> gtk4::Box {
+    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    if units.is_empty() {
+        return body;
+    }
+    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    body.append(&actions);
+    let source = Source::Package {
+        name: package.to_owned(),
+        units: units.iter().cloned().collect(),
+    };
+    attach(runtime, coord, locale, source, None, &actions, &body);
+    body
+}
+
+pub(super) struct View {
+    pub runtime: StudioRuntime,
+    pub coord: DomainCoordinator,
+    pub loc: UiLocale,
+    pub logs: Option<LogJumpFn>,
+    pub source: Source,
+    pub host: glib::WeakRef<gtk4::Box>,
+    actions: glib::WeakRef<gtk4::Box>,
+    list: glib::WeakRef<gtk4::Box>,
+    scroll: glib::WeakRef<gtk4::ScrolledWindow>,
+    search: glib::WeakRef<gtk4::SearchEntry>,
+    user_button: glib::WeakRef<gtk4::Button>,
+    system_button: glib::WeakRef<gtk4::Button>,
+    refresh: glib::WeakRef<gtk4::Button>,
+    count: glib::WeakRef<gtk4::Label>,
+    previous: glib::WeakRef<gtk4::Button>,
+    next: glib::WeakRef<gtk4::Button>,
+    pager: glib::WeakRef<gtk4::Box>,
+    page_label: glib::WeakRef<gtk4::Label>,
+    info: glib::WeakRef<gtk4::Label>,
+    note: glib::WeakRef<gtk4::Label>,
+    undo_button: glib::WeakRef<gtk4::Button>,
+    pub undo: RefCell<Option<ServicePlan>>,
+    pub inventory: RefCell<Inventory>,
+    pub user: Cell<bool>,
+    pub busy: Cell<bool>,
+    pub epoch: Cell<u64>,
+    loading: Cell<bool>,
+    page: Cell<usize>,
+}
+
+fn caption() -> gtk4::Label {
+    let label = gtk4::Label::new(None);
+    label.add_css_class("nd-caption");
+    label.set_xalign(0.0);
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    label.set_hexpand(true);
+    label.set_visible(false);
+    label
+}
+
+pub(super) fn attach(
+    runtime: &StudioRuntime,
+    coord: &DomainCoordinator,
+    loc: UiLocale,
+    source: Source,
+    logs: Option<LogJumpFn>,
+    actions: &gtk4::Box,
+    body: &gtk4::Box,
+) -> Rc<View> {
+    let timer = matches!(source, Source::Timers);
+    let user = !timer && source.has_scope(true);
+    let count = gtk4::Label::new(None);
+    count.add_css_class("nd-badge");
+    count.add_css_class("nd-tabular");
+    let user_button = make_pill_button(tr(loc, "用户会话", "User"), user);
+    let system_button = make_pill_button(tr(loc, "系统级", "System"), !user);
+    user_button.set_visible(source.has_scope(true));
+    system_button.set_visible(source.has_scope(false));
+    let refresh = make_pill_button(tr(loc, "刷新", "Refresh"), false);
+    actions.append(&count);
+    actions.append(&user_button);
+    actions.append(&system_button);
+    actions.append(&refresh);
+
+    let hint = if timer {
+        tr(
             loc,
-            "搜索服务单元名称（例如 pipewire.service、xdg-desktop-portal.service）…",
-            "Filter systemd unit names (e.g. pipewire.service, portal)...",
-        ))
+            "搜索定时器或关联服务",
+            "Search timers or activated services",
+        )
+    } else {
+        tr(
+            loc,
+            "搜索服务名称、用途或完整实例名",
+            "Search by name, description or full instance name",
+        )
+    };
+    let search = gtk4::SearchEntry::builder()
+        .placeholder_text(hint)
         .hexpand(true)
+        .search_delay(150)
         .build();
-    svc_search.update_property(&[gtk4::accessible::Property::Label(tr(
-        loc,
-        "搜索 systemd 服务单元",
-        "Filter systemd unit names",
-    ))]);
-    svc_body.append(&svc_search);
-
-    let svc_scroll = gtk4::ScrolledWindow::builder()
+    search.update_property(&[gtk4::accessible::Property::Label(hint)]);
+    body.append(&search);
+    let info = caption();
+    body.append(&info);
+    let scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
-        .min_content_height(220)
+        .min_content_height(if source.package().is_some() { 118 } else { 220 })
         .max_content_height(320)
         .hexpand(true)
         .build();
-    svc_scroll.add_css_class("nd-code-scroll");
-    let svc_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    svc_list_box.set_margin_top(6);
-    svc_list_box.set_margin_bottom(6);
-    svc_list_box.set_margin_start(6);
-    svc_list_box.set_margin_end(6);
-    svc_scroll.set_child(Some(&svc_list_box));
-    svc_body.append(&svc_scroll);
+    scroll.add_css_class("nd-code-scroll");
+    let list = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    list.set_margin_top(6);
+    list.set_margin_bottom(6);
+    list.set_margin_start(6);
+    list.set_margin_end(6);
+    scroll.set_child(Some(&list));
+    body.append(&scroll);
 
-    let cached_services: Rc<RefCell<Vec<SystemdServiceInfo>>> =
-        Rc::new(RefCell::new(initial.systemd_services.clone()));
-    let user_enablement: Rc<RefCell<HashMap<String, String>>> =
-        Rc::new(RefCell::new(HashMap::new()));
-    let sys_enablement: Rc<RefCell<HashMap<String, String>>> =
-        Rc::new(RefCell::new(HashMap::new()));
-    let user_enablement_loaded = Rc::new(Cell::new(false));
-    let sys_enablement_loaded = Rc::new(Cell::new(false));
-    let svc_reload_slot: RefreshSlot = Rc::new(RefCell::new(None));
-    let svc_reload_weak: RefreshWeakSlot = Rc::downgrade(&svc_reload_slot);
+    let pager = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    pager.set_halign(gtk4::Align::Center);
+    let previous = make_pill_button(tr(loc, "上一页", "Previous"), false);
+    let page_label = gtk4::Label::new(None);
+    page_label.add_css_class("nd-tabular");
+    let next = make_pill_button(tr(loc, "下一页", "Next"), false);
+    pager.append(&previous);
+    pager.append(&page_label);
+    pager.append(&next);
+    pager.set_visible(false);
+    body.append(&pager);
 
-    populate_systemd_rows(
-        &svc_list_box,
-        &cached_services.borrow(),
-        &user_enablement.borrow(),
-        user_enablement_loaded.get(),
-        runtime,
-        coord,
-        &svc_reload_weak,
-        jump_to_unit_logs,
+    let feedback = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let note = caption();
+    note.add_css_class("nd-user-content");
+    let undo_button = make_pill_button(tr(loc, "撤销更改", "Undo"), false);
+    undo_button.set_visible(false);
+    feedback.append(&note);
+    feedback.append(&undo_button);
+    body.append(&feedback);
+
+    let view = Rc::new(View {
+        runtime: runtime.clone(),
+        coord: coord.clone(),
         loc,
-    );
-
-    let svc_search_seq = Rc::new(Cell::new(0_u64));
-    let reload_services: Rc<dyn Fn()> = {
-        let rt = runtime.clone();
-        let coord_c = coord.clone();
-        let scope_ref = Rc::clone(&user_scope_flag);
-        let search_w = svc_search.downgrade();
-        let list_w = svc_list_box.downgrade();
-        let count_w = svc_count_badge.downgrade();
-        let seq_ref = Rc::clone(&svc_search_seq);
-        let slot_w = svc_reload_weak.clone();
-        let btn_rf_w = btn_svc_refresh.downgrade();
-        let cached_r = Rc::clone(&cached_services);
-        let u_en_r = Rc::clone(&user_enablement);
-        let s_en_r = Rc::clone(&sys_enablement);
-        let u_loaded_r = Rc::clone(&user_enablement_loaded);
-        let s_loaded_r = Rc::clone(&sys_enablement_loaded);
-        let jump_r = Rc::clone(jump_to_unit_logs);
-
-        Rc::new(move || {
-            let Some(search_entry) = search_w.upgrade() else {
-                return;
-            };
-            let user_scope = scope_ref.get();
-            let kw = search_entry.text().to_string();
-            let seq = seq_ref.get().wrapping_add(1);
-            seq_ref.set(seq);
-            if let Some(btn_rf) = btn_rf_w.upgrade() {
-                btn_rf.set_sensitive(false);
+        logs,
+        source,
+        host: body.downgrade(),
+        actions: actions.downgrade(),
+        list: list.downgrade(),
+        search: search.downgrade(),
+        scroll: scroll.downgrade(),
+        count: count.downgrade(),
+        user_button: user_button.downgrade(),
+        system_button: system_button.downgrade(),
+        refresh: refresh.downgrade(),
+        pager: pager.downgrade(),
+        previous: previous.downgrade(),
+        next: next.downgrade(),
+        page_label: page_label.downgrade(),
+        info: info.downgrade(),
+        note: note.downgrade(),
+        undo_button: undo_button.downgrade(),
+        undo: RefCell::default(),
+        inventory: RefCell::default(),
+        user: Cell::new(user),
+        busy: Cell::new(false),
+        loading: Cell::new(false),
+        epoch: Cell::new(0),
+        page: Cell::new(0),
+    });
+    for (button, scope) in [(&user_button, true), (&system_button, false)] {
+        let weak = Rc::downgrade(&view);
+        button.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade()
+                && !view.busy.get()
+                && view.user.get() != scope
+            {
+                view.user.set(scope);
+                view.page.set(0);
+                view.undo.borrow_mut().take();
+                view.message("");
+                view.reload();
             }
-            let btn_done_w = btn_rf_w.clone();
-            let seq_check = Rc::clone(&seq_ref);
-            let list_done_w = list_w.clone();
-            let count_done_w = count_w.clone();
-            let rt_done = rt.clone();
-            let coord_done = coord_c.clone();
-            let slot_done = slot_w.clone();
-            let cached_done = Rc::clone(&cached_r);
-            let u_en_done = Rc::clone(&u_en_r);
-            let s_en_done = Rc::clone(&s_en_r);
-            let u_loaded_done = Rc::clone(&u_loaded_r);
-            let s_loaded_done = Rc::clone(&s_loaded_r);
-            let jump_done = Rc::clone(&jump_r);
+        });
+    }
+    let weak = Rc::downgrade(&view);
+    refresh.connect_clicked(move |_| {
+        if let Some(view) = weak.upgrade() {
+            view.reload();
+        }
+    });
+    let weak = Rc::downgrade(&view);
+    undo_button.connect_clicked(move |_| {
+        if let Some(view) = weak.upgrade() {
+            view.undo_last();
+        }
+    });
+    for (button, forward) in [(&previous, false), (&next, true)] {
+        let weak = Rc::downgrade(&view);
+        button.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                let page = view.page.get();
+                view.page.set(if forward {
+                    page.saturating_add(1)
+                } else {
+                    page.saturating_sub(1)
+                });
+                view.render();
+            }
+        });
+    }
+    let weak = Rc::downgrade(&view);
+    search.connect_search_changed(move |_| {
+        if let Some(view) = weak.upgrade() {
+            view.page.set(0);
+            view.render();
+        }
+    });
+    // A freshly mapped panel is the only initial load path. A newly opened app
+    // detail therefore cannot show data hydrated for another scope or application.
+    let mapped = view.clone();
+    body.connect_map(move |_| {
+        if !mapped.loading.get() {
+            mapped.reload();
+        }
+    });
+    view
+}
 
-            coord_c.spawn_scoped(
-                &rt,
-                async move {
-                    let filt = if kw.trim().is_empty() {
-                        None
-                    } else {
-                        Some(kw.as_str())
-                    };
-                    let (svcs_res, enable_map) = tokio::join!(
-                        list_systemd_services(user_scope, filt),
-                        list_systemd_unit_enablement(user_scope),
-                    );
-                    (svcs_res.map_err(|e| e.to_string()), enable_map)
-                },
-                move |(svcs_res, enable_map)| {
-                    if seq_check.get() != seq {
-                        return;
-                    }
-                    if let Some(btn_done) = btn_done_w.upgrade() {
-                        btn_done.set_sensitive(true);
-                    }
-                    let (Some(list_done), Some(count_done)) =
-                        (list_done_w.upgrade(), count_done_w.upgrade())
-                    else {
-                        return;
-                    };
-                    let units = match svcs_res {
-                        Ok(u) => u,
-                        Err(err) => {
-                            let err_disp = sanitize_error_text(&err, MAX_ERROR_DISPLAY_CHARS);
-                            set_badge_state(
-                                &count_done,
-                                BadgeKind::Err,
-                                tr(loc, "读取失败", "Load Failed"),
-                            );
-                            count_done.set_tooltip_text(Some(&err_disp));
-                            clear_box_children(&list_done);
-                            let err_lbl = gtk4::Label::new(Some(&match loc {
-                                UiLocale::ZhCn => format!("读取 systemd 服务列表失败：{err_disp}"),
-                                UiLocale::EnUs => {
-                                    format!("Failed listing systemd services: {err_disp}")
-                                }
-                            }));
-                            err_lbl.add_css_class("nd-caption");
-                            err_lbl.add_css_class("error");
-                            err_lbl.set_halign(gtk4::Align::Start);
-                            err_lbl.set_wrap(true);
-                            list_done.append(&err_lbl);
-                            coord_done.toast(&match loc {
-                                UiLocale::ZhCn => format!("读取服务列表失败：{err_disp}"),
-                                UiLocale::EnUs => format!("Failed loading services: {err_disp}"),
-                            });
-                            return;
-                        }
-                    };
-                    *cached_done.borrow_mut() = units.clone();
-                    if user_scope {
-                        *u_en_done.borrow_mut() = enable_map;
-                        u_loaded_done.set(true);
-                    } else {
-                        *s_en_done.borrow_mut() = enable_map;
-                        s_loaded_done.set(true);
-                    }
-                    set_badge_state(
-                        &count_done,
-                        BadgeKind::Neutral,
-                        &format_unit_count_badge(units.len(), loc),
-                    );
-                    count_done.set_tooltip_text(None);
-                    let map_ref = if user_scope {
-                        u_en_done.borrow()
-                    } else {
-                        s_en_done.borrow()
-                    };
-                    populate_systemd_rows(
-                        &list_done,
-                        &units,
-                        &map_ref,
-                        true,
-                        &rt_done,
-                        &coord_done,
-                        &slot_done,
-                        &jump_done,
-                        loc,
-                    );
-                },
-            );
-        })
-    };
-    *svc_reload_slot.borrow_mut() = Some(Rc::clone(&reload_services));
-    {
-        let slot_clear = Rc::clone(&svc_reload_slot);
-        svc_card.connect_destroy(move |_| {
-            *slot_clear.borrow_mut() = None;
+fn show_text(weak: &glib::WeakRef<gtk4::Label>, text: &str) {
+    if let Some(label) = weak.upgrade() {
+        label.set_text(text);
+        label.set_visible(!text.is_empty());
+    }
+}
+
+impl View {
+    pub fn message(&self, text: &str) {
+        show_text(&self.note, text);
+    }
+
+    pub fn set_busy(&self, busy: bool) {
+        self.busy.set(busy);
+        for weak in [&self.actions, &self.list, &self.pager] {
+            if let Some(widget) = weak.upgrade() {
+                widget.set_sensitive(!busy);
+            }
+        }
+        if let Some(search) = self.search.upgrade() {
+            search.set_sensitive(!busy);
+        }
+        if let Some(button) = self.undo_button.upgrade() {
+            button.set_sensitive(!busy);
+        }
+    }
+
+    fn show_undo(&self) {
+        let Some(button) = self.undo_button.upgrade() else {
+            return;
+        };
+        let undo = self.undo.borrow();
+        let inventory = self.inventory.borrow();
+        let unit = undo
+            .as_ref()
+            .map(ServicePlan::unit)
+            .or(inventory.last_change.as_deref());
+        button.set_visible(!self.runtime.read_only_mode && unit.is_some());
+        button.set_tooltip_text(unit);
+        button.set_label(if undo.is_some() {
+            tr(self.loc, "撤销更改", "Undo")
+        } else {
+            tr(self.loc, "撤销上次自启更改", "Undo startup change")
         });
     }
 
-    // Non-blocking initial load for enablement states (and units if fast-init left them empty)
-    {
-        let rt_init = runtime.clone();
-        let coord_init = coord.clone();
-        let scope_init = Rc::clone(&user_scope_flag);
-        let list_init_w = svc_list_box.downgrade();
-        let count_init_w = svc_count_badge.downgrade();
-        let cached_init = Rc::clone(&cached_services);
-        let u_en_init = Rc::clone(&user_enablement);
-        let u_loaded_init = Rc::clone(&user_enablement_loaded);
-        let slot_init = svc_reload_weak;
-        let jump_init = Rc::clone(jump_to_unit_logs);
-        let need_units = initial.systemd_services.is_empty();
-
-        coord.spawn_scoped(
-            runtime,
-            async move {
-                let svcs_res = if need_units {
-                    Some(
-                        list_systemd_services(true, None)
-                            .await
-                            .map_err(|e| e.to_string()),
-                    )
-                } else {
-                    None
+    pub fn reload(self: &Rc<Self>) {
+        if self.busy.get() {
+            return;
+        }
+        let user = self.user.get();
+        let epoch = self.epoch.get().wrapping_add(1);
+        self.epoch.set(epoch);
+        self.loading.set(true);
+        *self.inventory.borrow_mut() = Inventory::default();
+        if let Some(btn) = self.user_button.upgrade() {
+            set_pill_active(&btn, user);
+        }
+        if let Some(btn) = self.system_button.upgrade() {
+            set_pill_active(&btn, !user);
+        }
+        if let Some(btn) = self.refresh.upgrade() {
+            btn.set_sensitive(false);
+        }
+        if let Some(label) = self.count.upgrade() {
+            label.set_text("…");
+        }
+        if let Some(list) = self.list.upgrade() {
+            clear_box_children(&list);
+        }
+        if let Some(pager) = self.pager.upgrade() {
+            pager.set_visible(false);
+        }
+        if let Some(btn) = self.undo_button.upgrade() {
+            btn.set_visible(false);
+        }
+        show_text(
+            &self.info,
+            tr(self.loc, "正在读取服务状态…", "Loading service states…"),
+        );
+        let weak = Rc::downgrade(self);
+        self.coord.spawn_scoped(
+            &self.runtime,
+            catalog::load(self.source.clone(), user, self.loc),
+            move |result| {
+                let Some(view) = weak
+                    .upgrade()
+                    .filter(|v| v.epoch.get() == epoch && v.user.get() == user)
+                else {
+                    return;
                 };
-                let enable_map = list_systemd_unit_enablement(true).await;
-                (svcs_res, enable_map)
-            },
-            move |(svcs_res, enable_map)| {
-                *u_en_init.borrow_mut() = enable_map;
-                u_loaded_init.set(true);
-                if let Some(res) = svcs_res {
-                    match res {
-                        Ok(svcs) => {
-                            *cached_init.borrow_mut() = svcs;
+                view.loading.set(false);
+                if let Some(btn) = view.refresh.upgrade() {
+                    btn.set_sensitive(true);
+                }
+                match result {
+                    Ok(data) => {
+                        show_text(&view.info, data.warning.unwrap_or_default());
+                        *view.inventory.borrow_mut() = data;
+                        view.render();
+                    }
+                    Err(error) => {
+                        if let Some(count) = view.count.upgrade() {
+                            count.set_text("—");
                         }
-                        Err(err) => {
-                            if scope_init.get()
-                                && let (Some(list_init), Some(count_init)) =
-                                    (list_init_w.upgrade(), count_init_w.upgrade())
-                            {
-                                let err_disp = sanitize_error_text(&err, MAX_ERROR_DISPLAY_CHARS);
-                                set_badge_state(
-                                    &count_init,
-                                    BadgeKind::Err,
-                                    tr(loc, "读取失败", "Load Failed"),
-                                );
-                                count_init.set_tooltip_text(Some(&err_disp));
-                                clear_box_children(&list_init);
-                                let err_lbl = gtk4::Label::new(Some(&match loc {
-                                    UiLocale::ZhCn => format!("读取用户会话服务失败：{err_disp}"),
-                                    UiLocale::EnUs => {
-                                        format!("Failed loading user services: {err_disp}")
-                                    }
-                                }));
-                                err_lbl.add_css_class("nd-caption");
-                                err_lbl.add_css_class("error");
-                                err_lbl.set_halign(gtk4::Align::Start);
-                                err_lbl.set_wrap(true);
-                                list_init.append(&err_lbl);
-                            }
-                            return;
-                        }
+                        show_text(&view.info, &error_text(&error, view.loc));
                     }
                 }
-                if scope_init.get()
-                    && let (Some(list_init), Some(count_init)) =
-                        (list_init_w.upgrade(), count_init_w.upgrade())
-                {
-                    let units = cached_init.borrow();
-                    set_badge_state(
-                        &count_init,
-                        BadgeKind::Neutral,
-                        &format_unit_count_badge(units.len(), loc),
-                    );
-                    populate_systemd_rows(
-                        &list_init,
-                        &units,
-                        &u_en_init.borrow(),
-                        true,
-                        &rt_init,
-                        &coord_init,
-                        &slot_init,
-                        &jump_init,
-                        loc,
-                    );
-                }
+                view.show_undo();
             },
         );
     }
 
-    {
-        let scope_ref = Rc::clone(&user_scope_flag);
-        let b_u_w = btn_user_svcs.downgrade();
-        let b_s_w = btn_sys_svcs.downgrade();
-        let rel_w = Rc::downgrade(&reload_services);
-        btn_user_svcs.connect_clicked(move |_| {
-            scope_ref.set(true);
-            if let Some(b_u) = b_u_w.upgrade() {
-                set_pill_active(&b_u, true);
-            }
-            if let Some(b_s) = b_s_w.upgrade() {
-                set_pill_active(&b_s, false);
-            }
-            if let Some(rel) = rel_w.upgrade() {
-                rel();
-            }
-        });
-    }
-    {
-        let scope_ref = Rc::clone(&user_scope_flag);
-        let b_u_w = btn_user_svcs.downgrade();
-        let b_s_w = btn_sys_svcs.downgrade();
-        let rel_w = Rc::downgrade(&reload_services);
-        btn_sys_svcs.connect_clicked(move |_| {
-            scope_ref.set(false);
-            if let Some(b_u) = b_u_w.upgrade() {
-                set_pill_active(&b_u, false);
-            }
-            if let Some(b_s) = b_s_w.upgrade() {
-                set_pill_active(&b_s, true);
-            }
-            if let Some(rel) = rel_w.upgrade() {
-                rel();
-            }
-        });
-    }
-    {
-        let rel_w = Rc::downgrade(&reload_services);
-        btn_svc_refresh.connect_clicked(move |_| {
-            if let Some(rel) = rel_w.upgrade() {
-                rel();
-            }
-        });
-    }
-    {
-        let rel_weak = Rc::downgrade(&reload_services);
-        // Keep debounce sequence separate from `svc_search_seq` so tab unmap cannot strand
-        // an in-flight refresh with `btn_svc_refresh` permanently insensitive.
-        let debounce_seq = Rc::new(Cell::new(0_u64));
-        let debounce_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-        {
-            let seq_ref = Rc::clone(&debounce_seq);
-            let timer_ref = Rc::clone(&debounce_timer);
-            svc_search.connect_search_changed(move |entry| {
-                cancel_debounce_timer(&seq_ref, &timer_ref);
-                let seq = seq_ref.get();
-                let seq_check = Rc::clone(&seq_ref);
-                let timer_done = Rc::clone(&timer_ref);
-                let entry_w = entry.downgrade();
-                let rel_w = rel_weak.clone();
-                let src = glib::timeout_add_local_once(Duration::from_millis(180), move || {
-                    if let Ok(mut slot) = timer_done.try_borrow_mut() {
-                        slot.take();
-                    }
-                    if entry_w.upgrade().is_some()
-                        && seq_check.get() == seq
-                        && let Some(rel_c) = rel_w.upgrade()
-                    {
-                        rel_c();
-                    }
-                });
-                if let Ok(mut slot) = timer_ref.try_borrow_mut() {
-                    *slot = Some(src);
-                }
-            });
+    pub(super) fn render(self: &Rc<Self>) {
+        if self.loading.get() {
+            return;
         }
-        let (seq_unmap, timer_unmap) = (Rc::clone(&debounce_seq), Rc::clone(&debounce_timer));
-        svc_search.connect_unmap(move |_| cancel_debounce_timer(&seq_unmap, &timer_unmap));
-        svc_search.connect_destroy(move |_| cancel_debounce_timer(&debounce_seq, &debounce_timer));
+        let Some(list) = self.list.upgrade() else {
+            return;
+        };
+        let query = self
+            .search
+            .upgrade()
+            .map(|input| input.text())
+            .unwrap_or_default();
+        let inventory = self.inventory.borrow();
+        let mut rows = inventory.filter(&query);
+        let candidate = inventory.instance(&query, self.loc);
+        if let Some(row) = &candidate {
+            rows.insert(0, row);
+        }
+        let (page, pages) = catalog::page_bounds(rows.len(), self.page.get());
+        self.page.set(page);
+        if let Some(btn) = self.previous.upgrade() {
+            btn.set_sensitive(page > 0);
+        }
+        if let Some(btn) = self.next.upgrade() {
+            btn.set_sensitive(page + 1 < pages);
+        }
+        if let Some(pager) = self.pager.upgrade() {
+            pager.set_visible(pages > 1);
+        }
+        if let Some(label) = self.page_label.upgrade() {
+            label.set_text(&format!("{} / {pages}", page + 1));
+        }
+        if let Some(count) = self.count.upgrade() {
+            let text = if matches!(self.source, Source::Timers) {
+                timers_panel::format_timer_count_badge(rows.len(), self.loc)
+            } else {
+                format_unit_count_badge(rows.len(), self.loc)
+            };
+            count.set_text(&text);
+        }
+        let start = page * PAGE_SIZE;
+        populate(self, &list, &rows[start..rows.len().min(start + PAGE_SIZE)]);
+        if let Some(scroll) = self.scroll.upgrade() {
+            scroll.vadjustment().set_value(0.0);
+        }
     }
-
-    svc_card
 }

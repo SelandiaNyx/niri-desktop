@@ -4,21 +4,20 @@
 //!   `list_systemd_services`, `control_systemd_user_unit`, `JournalLogFilter`, `JournalLogEntry`,
 //!   `sanitize_journal_message`, `parse_journalctl_json_lines`, and `query_journalctl_logs`.
 //! - **Explicitly does NOT touch**: Never executes privileged system-unit mutations
-//!   (`systemd_ctrl.rs`).
+//!   (`systemd_ctrl/`).
 
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
+use crate::cmd_env::{SessionEnvScope, sanitized_system_command};
 use crate::polkit::{PkexecError, run_command_output_bounded_async};
 use crate::system_ops::{SystemOpsError, is_safe_systemd_unit_name};
 use crate::text_sanitize::is_bidi_or_invisible_format;
 
 const MAX_JOURNAL_ENTRIES: usize = 2000;
 const MAX_JOURNAL_ARRAY_BYTES: usize = 64 * 1024;
-const MAX_SYSTEMD_UNITS: usize = 4096;
 
 /// Normalize whitespace control chars to `' '`, strip other control and canonical 17-char
 /// Bidi/format characters, and cap UTF-8 byte length.
@@ -89,7 +88,7 @@ pub async fn systemctl_is_active(unit: &str, user_scope: bool) -> bool {
     } else {
         SessionEnvScope::Minimal
     };
-    let Ok(mut cmd) = sanitized_tokio_command("systemctl", scope) else {
+    let Ok(mut cmd) = sanitized_system_command("systemctl", scope) else {
         return false;
     };
     if user_scope {
@@ -106,132 +105,31 @@ pub async fn systemctl_is_active(unit: &str, user_scope: bool) -> bool {
     else {
         return false;
     };
-    String::from_utf8_lossy(&out.stdout).trim() == "active"
+    out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "active"
 }
 
-/// List `systemd --user` or system `.service`/`.timer` units using JSON output (`systemctl list-units -o json`).
+/// Compatibility view for hydration: include installed but unloaded units as well as
+/// active ones. The Studio card uses the richer catalog to surface partial discovery.
 pub async fn list_systemd_services(
     user_scope: bool,
     keyword_filter: Option<&str>,
 ) -> Result<Vec<SystemdServiceInfo>, SystemOpsError> {
-    let scope = if user_scope {
-        SessionEnvScope::UserBus
-    } else {
-        SessionEnvScope::Minimal
-    };
-    let mut cmd = match sanitized_tokio_command("systemctl", scope) {
-        Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(SystemOpsError::Io(e)),
-    };
-    if user_scope {
-        cmd.arg("--user");
-    }
-    cmd.args([
-        "list-units",
-        "--type=service,timer",
-        "--all",
-        "--no-pager",
-        "--output=json",
-    ]);
-    let out = run_command_output_bounded_async(
-        cmd,
-        Duration::from_secs(8),
-        2 * 1024 * 1024,
-        "systemctl list-units",
-    )
-    .await
-    .map_err(|err| map_bounded_err(err, || "systemctl list-units timed out".into()))?;
-
-    let Ok(arr) = serde_json::from_slice::<Vec<Value>>(&out.stdout) else {
-        return Ok(Vec::new());
-    };
-
-    let kw = keyword_filter.unwrap_or("").trim().to_lowercase();
-    let mut units = Vec::new();
-    for item in arr {
-        if units.len() >= MAX_SYSTEMD_UNITS {
-            break;
-        }
-        let unit = item
-            .get("unit")
-            .and_then(Value::as_str)
-            .map(|s| sanitize_single_line_text(s, 256))
-            .unwrap_or_default();
-        if unit.is_empty() {
-            continue;
-        }
-        let description = item
-            .get("description")
-            .and_then(Value::as_str)
-            .map(|s| sanitize_single_line_text(s, 512))
-            .unwrap_or_default();
-        if !kw.is_empty()
-            && !unit.to_lowercase().contains(&kw)
-            && !description.to_lowercase().contains(&kw)
-        {
-            continue;
-        }
-        units.push(SystemdServiceInfo {
-            unit,
-            load_state: item
-                .get("load")
-                .and_then(Value::as_str)
-                .map(|s| sanitize_single_line_text(s, 64))
-                .unwrap_or_default(),
-            active_state: item
-                .get("active")
-                .and_then(Value::as_str)
-                .map(|s| sanitize_single_line_text(s, 64))
-                .unwrap_or_default(),
-            sub_state: item
-                .get("sub")
-                .and_then(Value::as_str)
-                .map(|s| sanitize_single_line_text(s, 64))
-                .unwrap_or_default(),
-            description,
-            user_scope,
-        });
-    }
-    Ok(units)
+    let catalog = crate::systemd_ctrl::list_service_catalog(user_scope).await?;
+    Ok(catalog
+        .entries
+        .into_iter()
+        .filter(|entry| entry.matches(keyword_filter.unwrap_or_default()))
+        .map(|entry| entry.service)
+        .collect())
 }
 
-/// Control a user-session `systemd --user` unit (`start`, `stop`, `restart`, `enable`, `disable`).
+/// Keep the appearance restart path behind the very same identity and state checks
+/// as the Studio service card. Never invoke systemctl directly from a second path.
 pub async fn control_systemd_user_unit(
     unit: &str,
     action: SystemdUnitAction,
 ) -> Result<(), SystemOpsError> {
-    if !is_safe_systemd_unit_name(unit) {
-        return Err(SystemOpsError::Validation(format!(
-            "invalid systemd unit identifier: {unit}"
-        )));
-    }
-    let mut cmd = sanitized_tokio_command("systemctl", SessionEnvScope::UserBus)?;
-    cmd.args(["--user", action.as_cli_verb(), unit]);
-    let out = run_command_output_bounded_async(
-        cmd,
-        Duration::from_secs(15),
-        2 * 1024 * 1024,
-        "systemctl --user",
-    )
-    .await
-    .map_err(|err| {
-        map_bounded_err(err, || {
-            format!(
-                "systemctl --user {} {} timed out",
-                action.as_cli_verb(),
-                unit
-            )
-        })
-    })?;
-    if !out.status.success() {
-        return Err(SystemOpsError::CommandFailed(
-            sanitize_journal_message(&String::from_utf8_lossy(&out.stderr))
-                .trim()
-                .to_string(),
-        ));
-    }
-    Ok(())
+    crate::systemd_ctrl::control_systemd_unit(unit, true, action).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -412,24 +310,28 @@ pub fn parse_journalctl_json_lines(ndjson: &str, keyword_filter: &str) -> Vec<Jo
 pub async fn query_journalctl_logs(
     filter: &JournalLogFilter,
 ) -> Result<Vec<JournalLogEntry>, SystemOpsError> {
+    // Never widen a malformed unit filter to the entire journal. The unit
+    // buttons also support escaped instance names emitted by the catalog.
+    if filter.unit.as_deref().is_some_and(|u| {
+        !crate::systemd_ctrl::is_valid_systemd_unit_name(u)
+            && !crate::systemd_ctrl::inventory_name(u)
+    }) {
+        return Err(SystemOpsError::Validation(
+            "invalid journal unit filter".into(),
+        ));
+    }
     let limit = filter.limit.clamp(1, 500);
     let scope = if filter.user_scope {
         SessionEnvScope::UserBus
     } else {
         SessionEnvScope::Minimal
     };
-    let mut cmd = match sanitized_tokio_command("journalctl", scope) {
-        Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(SystemOpsError::Io(e)),
-    };
+    let mut cmd = sanitized_system_command("journalctl", scope)?;
     if filter.user_scope {
         cmd.arg("--user");
     }
     cmd.args(["-o", "json", "--no-pager", "-n", &limit.to_string()]);
-    if let Some(ref u) = filter.unit
-        && is_safe_systemd_unit_name(u)
-    {
+    if let Some(ref u) = filter.unit {
         cmd.args(["-u", u]);
     }
     if let Some(prio) = filter.max_priority {
@@ -438,11 +340,25 @@ pub async fn query_journalctl_logs(
     let out = run_command_output_bounded_async(
         cmd,
         Duration::from_secs(8),
-        2 * 1024 * 1024,
+        2 * 1024 * 1024 + 1,
         "journalctl",
     )
     .await
     .map_err(|err| map_bounded_err(err, || "journalctl timed out".into()))?;
+    if !out.status.success() {
+        let reason = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+        if reason.contains("permission denied") || reason.contains("insufficient permissions") {
+            return Err(SystemOpsError::PermissionDenied(
+                "journal access denied".into(),
+            ));
+        }
+        return Err(SystemOpsError::CommandFailed("journal query failed".into()));
+    }
+    if out.stdout.len() > 2 * 1024 * 1024 {
+        return Err(SystemOpsError::CommandFailed(
+            "journal response exceeds 2 MiB".into(),
+        ));
+    }
     let text = String::from_utf8_lossy(&out.stdout);
     Ok(parse_journalctl_json_lines(&text, &filter.keyword))
 }
@@ -450,6 +366,29 @@ pub async fn query_journalctl_logs(
 #[cfg(test)]
 mod tests {
     use super::sanitize_journal_message;
+
+    #[tokio::test]
+    async fn malformed_unit_filter_never_becomes_a_full_journal_read() {
+        for name in [
+            "",
+            " backup.service",
+            "backup.service\n",
+            "*",
+            "foo\\bar.service",
+            "--all",
+        ] {
+            let filter = super::JournalLogFilter {
+                unit: Some(name.into()),
+                ..Default::default()
+            };
+            assert!(matches!(
+                super::query_journalctl_logs(&filter).await,
+                Err(super::SystemOpsError::Validation(_))
+            ));
+        }
+        assert!(crate::systemd_ctrl::inventory_name("app@a\\x2db.service"));
+        assert!(!crate::systemd_ctrl::inventory_name("app@a\\xZZ.service"));
+    }
 
     #[test]
     fn sanitize_journal_message_strips_all_17_bidi_and_preserves_utf8_and_newlines() {

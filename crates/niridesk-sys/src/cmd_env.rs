@@ -263,6 +263,16 @@ pub(crate) fn sanitized_tokio_command(
     Ok(sanitized_tokio_program(resolve_command_bin(bin)?, scope))
 }
 
+/// Resolve read-only authorization checks exactly as the Polkit target. A session-local
+/// executable with the same name must never supply unit identities or package ownership.
+pub(crate) fn sanitized_system_command(
+    bin: &str,
+    scope: SessionEnvScope,
+) -> io::Result<TokioCommand> {
+    let path = resolve_polkit_target(bin).ok_or(io::ErrorKind::NotFound)?;
+    Ok(sanitized_tokio_program(path, scope))
+}
+
 /// Execute this exact image again, even during a rolling package upgrade.
 /// The kernel's self link stays bound to the running binary. Resolving it
 /// to a pathname first could instead launch a different helper protocol.

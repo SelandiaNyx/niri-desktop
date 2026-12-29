@@ -1,25 +1,20 @@
-//! Domain 7 Submodule — User & System systemd Service Control Center & Boot Speed Profiler
-//! (`"services"` sub-tab).
-//!
-//! - **What this module owns**: Thin re-export facade joining:
-//!   1. `inspector_and_badges`: formatting helpers, `enablement_badge_spec`, and unit inspector
-//!      popover (`build_unit_inspector_button`) shared with sibling `timers_panel/`.
-//!   2. `units_card`: `"services-systemd"` card shell, scope toggle, search debounce & hydration.
-//!   3. `unit_rows`: row rendering, runtime/enablement action buttons, toasts & confirm copy.
-//!   4. `boot_profile`: `"services-boot-profile"` phase breakdown & top-10 blame profiler.
-//! - **Does NOT own**: systemd `.timer` scheduling UI (`timers_panel/`), live `journalctl` viewer
-//!   (`journal_logs.rs`), or Polkit command execution (`niridesk_sys::systemd_ctrl`).
-//! - **Fault-isolation & safety boundaries**: Critical core system services block `stop`/`disable`
-//!   and session-fatal services block `restart`; system-level mutations require `confirm_destructive`
-//!   + Polkit authorization and honor `runtime.read_only_mode`.
+//! Services subtab and embedded package controls. Service and timer cards reuse the
+//! same controller for local search, scope changes, review, status and guarded undo.
+//! Only niridesk-sys resolves service identities and dispatches Polkit. The existing
+//! boot profiler and journal viewer stay independent of service mutation failures.
 
+mod actions;
 mod boot_profile;
+mod catalog;
+mod copy;
 mod inspector_and_badges;
+#[cfg(test)]
+mod tests;
 mod unit_rows;
 mod units_card;
 #[cfg(test)]
-mod tests;
+mod widget_tests;
 
 pub(super) use boot_profile::build_boot_profile_card;
-pub(super) use inspector_and_badges::{build_unit_inspector_button, enablement_badge_spec};
-pub(super) use units_card::build_systemd_units_card;
+pub(crate) use units_card::build_package_services;
+pub(super) use units_card::{attach_timers, build_systemd_units_card};

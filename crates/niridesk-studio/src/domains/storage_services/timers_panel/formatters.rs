@@ -15,7 +15,10 @@ const MAX_TIMER_SCHEDULE_CHARS: usize = 96;
 
 pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_timer_text;
 
-pub(super) fn format_timer_count_badge(count: usize, locale: UiLocale) -> String {
+pub(in crate::domains::storage_services) fn format_timer_count_badge(
+    count: usize,
+    locale: UiLocale,
+) -> String {
     match locale {
         UiLocale::ZhCn => format!("{count} 个定时任务"),
         UiLocale::EnUs => format!("{count} Timers"),
