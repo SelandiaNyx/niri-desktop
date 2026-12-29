@@ -2,11 +2,13 @@
 //!
 //! Uses native `libpulse.so` C FFI (`pulse_ffi`, `pulse_client`, `pulse_ops`) for all sinks,
 //! sources, per-app `sink-inputs`, cards, and event subscriptions (zero `pactl` subprocess spawns
-//! in Wave C-3), plus `pw-metadata` in `controller` for PipeWire clock quantum/rate overrides.
+//! for mixing). The independent `quantum` module handles explicit clock changes.
 //! Does NOT own persistent WirePlumber/PipeWire-Pulse anti-XRUN configs (`audio_guard.rs`) or MPRIS (`dbus_services.rs`).
 //! Degradation invariant: failed queries return `AudioError` without panicking or corrupting cached snapshots.
 
 pub(crate) mod controller;
+pub mod quantum;
+pub(crate) mod endpoint;
 pub(crate) mod pulse_client;
 pub(crate) mod pulse_ffi;
 pub(crate) mod pulse_ops;
@@ -19,10 +21,7 @@ use std::ffi::CStr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use controller::{
-    AudioController, is_relevant_pactl_event, parse_pw_metadata_settings,
-    query_pipewire_clock_settings,
-};
+pub use controller::AudioController;
 
 /// Return the linked runtime `libpulse.so` version string (e.g. `"17.0.0"`).
 pub fn pulse_library_version() -> String {
@@ -89,14 +88,6 @@ pub struct SinkInputInfo {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PipeWireClockSettings {
-    pub quantum: Option<u32>,
-    pub force_quantum: Option<u32>,
-    pub rate: Option<u32>,
-    pub force_rate: Option<u32>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioSnapshot {
     pub server_name: String,
     pub default_sink: Option<String>,
@@ -105,7 +96,6 @@ pub struct AudioSnapshot {
     pub sources: Vec<SourceInfo>,
     pub sink_inputs: Vec<SinkInputInfo>,
     pub overamp_enabled: bool,
-    pub clock: PipeWireClockSettings,
 }
 
 impl AudioSnapshot {

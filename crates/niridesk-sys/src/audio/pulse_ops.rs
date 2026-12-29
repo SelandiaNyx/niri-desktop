@@ -50,7 +50,6 @@ pub(crate) fn query_snapshot_blocking(overamp_enabled: bool) -> Result<AudioSnap
         sources,
         sink_inputs,
         overamp_enabled,
-        clock: super::PipeWireClockSettings::default(),
     })
 }
 

@@ -5,7 +5,6 @@ use super::mpris_client::*;
 use super::network_manager::*;
 use super::polkit_agent::*;
 use super::power_logind::*;
-use crate::audio::AudioController;
 use crate::niri::NiriWindow;
 use niridesk_ipc::PerfMode;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -100,7 +99,7 @@ use tokio::net::UnixStream;
             auto_dynamic: false,
             ..PerfPolicyConfig::default()
         };
-        let mut orch = PerfOrchestrator::new(None, None, AudioController::new(false), policy);
+        let mut orch = PerfOrchestrator::new(None, None, policy);
 
         let game = dummy_window("cs2", "Counter-Strike 2");
         let desktop = dummy_window("antigravity", "Rust Workspace");
@@ -204,13 +203,12 @@ use tokio::net::UnixStream;
             work_mode: PerfMode::Balanced,
             auto_dynamic: false,
             gaming_vrr: false,
-            gaming_low_latency_audio: false,
             gaming_auto_dnd: true,
             gaming_mute_wallpaper: false,
             gaming_pause_wallpaper: false,
             custom_game_app_ids: Vec::new(),
         };
-        let mut orch = PerfOrchestrator::new(None, None, AudioController::new(false), policy);
+        let mut orch = PerfOrchestrator::new(None, None, policy);
         let entered = orch.apply_mode(PerfMode::Gaming, false).await;
         assert_eq!(entered.recommended_dnd, Some(true));
 

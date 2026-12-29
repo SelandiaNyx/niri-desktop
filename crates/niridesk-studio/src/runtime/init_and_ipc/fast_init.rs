@@ -79,7 +79,6 @@ impl StudioRuntime {
             work_mode: user_state.performance.resolved_work_mode(),
             auto_dynamic: user_state.performance.auto_dynamic,
             gaming_vrr: user_state.performance.gaming_vrr,
-            gaming_low_latency_audio: user_state.performance.gaming_low_latency_audio,
             gaming_auto_dnd: user_state.performance.gaming_auto_dnd,
             gaming_mute_wallpaper: user_state.performance.gaming_mute_wallpaper,
             gaming_pause_wallpaper: user_state.performance.gaming_pause_wallpaper,
@@ -88,7 +87,6 @@ impl StudioRuntime {
         let perf_orchestrator = Arc::new(tokio::sync::Mutex::new(PerfOrchestrator::new(
             None,
             niri.clone(),
-            audio.clone(),
             policy,
         )));
 

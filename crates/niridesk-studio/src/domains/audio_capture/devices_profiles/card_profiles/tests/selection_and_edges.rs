@@ -9,7 +9,7 @@
 use std::cell::Cell;
 
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{AudioSnapshot, PipeWireClockSettings};
+use niridesk_sys::AudioSnapshot;
 
 use super::super::labels_sanitize::{
     BT_ADDR_MAX_CHARS, CARD_DESC_MAX_CHARS, PROFILE_LABEL_MAX_CHARS, TOAST_ERROR_MAX_CHARS,
@@ -178,7 +178,6 @@ fn topology_signature_excludes_monitor_sources_and_tracks_order() {
         ],
         sink_inputs: vec![],
         overamp_enabled: false,
-        clock: PipeWireClockSettings::default(),
     };
     let mut snap_b = snap_a.clone();
     snap_b.sources.push(make_source(14, "sink-3.monitor", true));

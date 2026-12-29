@@ -433,6 +433,10 @@ SH
     # transaction and explicit login/firewall branches, never through sudo.
     if grep -Eq 'udevadm|systemctl (enable|start|restart)|try-restart|/etc/(pacman|udev|bluetooth)|snapper-cleanup' \
         <<< "$(declare -f run_live_bootstrap bootstrap_apply_system_plan)"; then exit 1; fi
+    # Even on a clean installation, package selection must not wake sound
+    # hardware, apply global audio latency changes, or reset XDG mappings.
+    if grep -Eq '51-niridesk-(wine|usb)-audio|/proc/asound|xdg-user-dirs-update|pw-metadata|wireplumber\.conf\.d|pipewire-pulse\.conf\.d' \
+        "${tree}/bootstrap.sh" "${tree}"/tools/lib/bootstrap-*.sh; then exit 1; fi
     export FIXTURE_REPO
     check_plan() {
         local expected="$2" rendered

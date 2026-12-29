@@ -1,21 +1,8 @@
-//! Async Tokio [`AudioController`] facade and submodule exports for native `libpulse` audio control.
-//!
-//! - **What this module owns**:
-//!   - [`AudioController`] state container (`overamp_enabled`, snapshot cache, volume-step mutex,
-//!     and subscription epoch watch channel) plus core constructors, accessors, and `refresh_snapshot`.
-//!   - Re-exports from [`clock`] (`query_pipewire_clock_settings`, `parse_pw_metadata_settings`,
-//!     `is_relevant_pactl_event`) and `#[cfg(test)]` legacy parsers in `test_parsers`.
-//!   - Submodules: [`mixer`] (sink/source/stream mutations & PipeWire clock setters),
-//!     [`subscribe`] (zero-polling `pa_context_subscribe` worker with coalescing & teardown),
-//!     [`clock`] (`pw-metadata` helpers & event filtering).
-//! - **Explicitly does NOT own**: Raw `libpulse` C ABI (`pulse_ffi.rs`), `PulseSession`
-//!   (`pulse_client/`), blocking FFI ops (`pulse_ops.rs`), or persistent anti-XRUN drop-ins
-//!   (`audio_guard.rs`).
-//! - **Safety & degradation invariants**: Every blocking `libpulse` op runs on `spawn_blocking`;
-//!   failed `pw-metadata` queries fall back to `PipeWireClockSettings::default()`; subscription
-//!   workers always join cleanly on supersede or receiver drop.
+//! Event-driven audio controller. Mixer snapshots are backed by libpulse.
+//! Keep a per-window clock receipt across page changes, but never launch a
+//! metadata client on volume-key repeats, a device refresh or subscription.
+//! Blocking library calls execute on workers. No persistence here.
 
-mod clock;
 mod mixer;
 mod subscribe;
 
@@ -27,9 +14,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tokio::sync::{Mutex, RwLock, watch};
 
-pub use clock::{
-    is_relevant_pactl_event, parse_pw_metadata_settings, query_pipewire_clock_settings,
-};
 #[cfg(test)]
 pub(super) use test_parsers::{
     parse_average_volume_percent, parse_pactl_percent, parse_sinks_json,
@@ -41,6 +25,7 @@ use super::{AudioError, AudioSnapshot};
 /// Event-driven PipeWire / PulseAudio controller backed by native `libpulse` FFI.
 #[derive(Clone)]
 pub struct AudioController {
+    pub clock: super::quantum::ClockSession,
     overamp_enabled: Arc<AtomicBool>,
     cache: Arc<RwLock<AudioSnapshot>>,
     volume_step_lock: Arc<Mutex<()>>,
@@ -59,6 +44,7 @@ impl AudioController {
     pub fn new(overamp_enabled: bool) -> Self {
         let (sub_epoch_tx, _) = watch::channel(0_u64);
         Self {
+            clock: super::quantum::ClockSession::default(),
             overamp_enabled: Arc::new(AtomicBool::new(overamp_enabled)),
             cache: Arc::new(RwLock::new(AudioSnapshot {
                 overamp_enabled,
@@ -96,15 +82,13 @@ impl AudioController {
         snap
     }
 
-    /// Query PipeWire-Pulse directly via `libpulse` FFI and `pw-metadata`, updating the cache.
+    /// Query PipeWire-Pulse directly via `libpulse` FFI, updating the cache.
     pub async fn refresh_snapshot(&self) -> Result<AudioSnapshot, AudioError> {
         let overamp = self.is_overamp_enabled();
-        let (snap_res, clock) = tokio::join!(
-            tokio::task::spawn_blocking(move || pulse_ops::query_snapshot_blocking(overamp)),
-            query_pipewire_clock_settings(),
-        );
-        let mut snapshot = snap_res.map_err(|e| AudioError::CommandFailed(e.to_string()))??;
-        snapshot.clock = clock;
+        let snapshot =
+            tokio::task::spawn_blocking(move || pulse_ops::query_snapshot_blocking(overamp))
+                .await
+                .map_err(|e| AudioError::CommandFailed(e.to_string()))??;
         *self.cache.write().await = snapshot.clone();
         Ok(snapshot)
     }

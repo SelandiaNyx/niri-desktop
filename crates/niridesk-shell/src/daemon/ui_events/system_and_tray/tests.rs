@@ -395,10 +395,6 @@ fn perf_mode_cycle_slugs_profiles_and_labels_stay_consistent() {
     assert_eq!(PerfMode::Performance.ppd_profile(), "performance");
     assert_eq!(PerfMode::Gaming.ppd_profile(), "performance");
 
-    assert_eq!(PerfMode::Eco.pipewire_quantum(), 1024);
-    assert_eq!(PerfMode::Balanced.pipewire_quantum(), 1024);
-    assert_eq!(PerfMode::Performance.pipewire_quantum(), 512);
-    assert_eq!(PerfMode::Gaming.pipewire_quantum(), 512);
 
     assert_eq!(PerfMode::Eco.label(UiLocale::ZhCn), "节能");
     assert_eq!(PerfMode::Balanced.label(UiLocale::ZhCn), "均衡");

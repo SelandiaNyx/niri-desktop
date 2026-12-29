@@ -3,7 +3,7 @@
 //!
 //! - **Owns**: Offline pure-Rust edge-case verification for `types`, `validate`, `parse`, and
 //!   `probe::command_exists_in_path` (zero daemon calls, zero `env::set_var`, zero host paths).
-//! - **Does NOT own**: Live read-only `libpulse` daemon probes (`audio_profiles/tests.rs`) or
+//! - **Does NOT own**: Native `libpulse` daemon access (`cards/probe.rs`) or
 //!   echo-cancel drop-in management (`audio_profiles/echo_cancel.rs`).
 //! - **Safety boundaries**: Filesystem tests use an RAII `TempDir` guard with unique PID + atomic
 //!   counter cleanup so parallel tests and panics never leak directories.

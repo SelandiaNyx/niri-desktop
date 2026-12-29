@@ -5,8 +5,8 @@
 //!     `pulse_ops::run_pulse_event_loop` with `50 ms` burst coalescing and exponential backoff
 //!     (`500 ms` -> `8 s`).
 //!   - Epoch-based supersede and receiver-drop teardown helper (`stop_requested`).
-//! - **Explicitly does NOT own**: Mixer mutation methods (`mixer.rs`), `pw-metadata` helpers
-//!   (`clock.rs`), or the underlying `pa_context_subscribe` loop (`pulse_ops.rs`).
+//! - **Explicitly does NOT own**: Mixer mutation methods (`mixer.rs`), on-demand clock helpers
+//!   (`quantum/`), or the underlying `pa_context_subscribe` loop (`pulse_ops.rs`).
 //! - **Safety & teardown invariants**:
 //!   - Every new `subscribe()` bumps `next_sub_epoch` with `AcqRel` and broadcasts on
 //!     `sub_epoch_tx`, so the previous task exits immediately rather than leaking a second thread.

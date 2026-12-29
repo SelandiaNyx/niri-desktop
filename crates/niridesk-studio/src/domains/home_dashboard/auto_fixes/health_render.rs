@@ -18,7 +18,7 @@ use niridesk_design::tr;
 use niridesk_ipc::{StudioTab, UiLocale};
 use niridesk_sys::{
     AuditSeverity, HealthAuditItem, SystemHealthAuditReport, SystemOpsError,
-    WirelessBatterySnapshot, apply_audio_xrun_guard,
+    WirelessBatterySnapshot,
     detect_installed_host_firewall, run_seven_layer_health_audit, toggle_host_firewall_via_polkit,
 };
 
@@ -449,6 +449,16 @@ pub(super) fn rerun_health_audit(ctx: &HealthCtx, toast_on_done: bool) {
 /// Confirm and execute one remediation, then refresh the audit so the strip reflects reality.
 fn run_fix(ctx: &HealthCtx, fix: HomeFix, btn: &gtk4::Button) {
     let loc = ctx.loc;
+    match fix {
+        HomeFix::AudioXrunGuard => {
+            let done = ctx.clone();
+            crate::domains::audio_capture::review_home_usb(&ctx.runtime, &ctx.coord, btn, loc, move || {
+                rerun_health_audit(&done, false);
+            });
+            return;
+        }
+        HomeFix::HostFirewall => {}
+    }
     let (heading, body, accept, success) = fix_copy(fix, loc);
     let ctx_c = ctx.clone();
     let btn_w = btn.downgrade();
@@ -461,16 +471,10 @@ fn run_fix(ctx: &HealthCtx, fix: HomeFix, btn: &gtk4::Button) {
         ctx_c.coord.spawn_scoped(
             &ctx_c.runtime,
             async move {
-                let res: Result<(), SystemOpsError> = match fix {
-                    HomeFix::AudioXrunGuard => apply_audio_xrun_guard(true).await.map(|_| ()),
-                    HomeFix::HostFirewall => {
-                        tokio::task::spawn_blocking(|| toggle_host_firewall_via_polkit(true))
-                            .await
-                            .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))
-                            .and_then(|r| r.map(|_| ()))
-                    }
-                };
-                res
+                tokio::task::spawn_blocking(|| toggle_host_firewall_via_polkit(true))
+                    .await
+                    .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))
+                    .and_then(|r| r.map(|_| ()))
             },
             move |res| {
                 if let Some(btn_done) = btn_done_w.upgrade() {

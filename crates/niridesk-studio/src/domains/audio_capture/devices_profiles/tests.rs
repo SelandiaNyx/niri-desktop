@@ -250,16 +250,16 @@ fn echo_cancel_badge_exhaustive_truth_table_and_single_language_purity() {
                         let (kind, txt): StaticBadgeResult = format_echo_cancel_badge(&st, loc);
                         let (exp_kind, exp_zh, exp_en) = if !(module_ok && aec_ok) {
                             (BadgeKind::Warn, "模块缺失", "Module Missing")
-                        } else if installed && active {
-                            (BadgeKind::Ok, "已启用 · 运行中", "Active")
+                        } else if active {
+                            (BadgeKind::Ok, "检测到虚拟麦克风", "Source detected")
                         } else if installed {
                             (
                                 BadgeKind::Accent,
-                                "已配置 · 待重载",
-                                "Configured · Reload Pending",
+                                "已配置，未检测到麦克风",
+                                "Configured, source not detected",
                             )
                         } else {
-                            (BadgeKind::Neutral, "未启用", "Disabled")
+                            (BadgeKind::Neutral, "未检测到虚拟麦克风", "Source not detected")
                         };
                         let expected = match loc {
                             UiLocale::ZhCn => exp_zh,

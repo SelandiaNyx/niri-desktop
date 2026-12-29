@@ -3,7 +3,7 @@
 //!
 //! - **What this module owns**: `PerfPolicyConfig`, `PerfTransitionOutcome`,
 //!   `matches_gaming_window`, and `PerfOrchestrator` coordination across `PowerProfilesClient`,
-//!   Niri per-output VRR state (saving/restoring pre-gaming settings), and PipeWire quantum.
+//!   Niri per-output VRR state (saving/restoring pre-gaming settings). Audio is independently managed.
 //! - **Explicitly does NOT own**: PPD D-Bus wire details (`power_profiles.rs`), `systemd-logind`
 //!   session/inhibitor management (`logind.rs`), or wallpaper/DND UI application (callers act on
 //!   the returned `PerfTransitionOutcome`).
@@ -17,7 +17,6 @@ use niridesk_ipc::PerfMode;
 use serde::{Deserialize, Serialize};
 
 use super::power_profiles::PowerProfilesClient;
-use crate::audio::AudioController;
 use crate::niri::{NiriClient, NiriWindow};
 
 /// User policy preferences backing `PerfOrchestrator` (compatible with `performance.json`).
@@ -26,7 +25,6 @@ pub struct PerfPolicyConfig {
     pub work_mode: PerfMode,
     pub auto_dynamic: bool,
     pub gaming_vrr: bool,
-    pub gaming_low_latency_audio: bool,
     pub gaming_auto_dnd: bool,
     pub gaming_mute_wallpaper: bool,
     pub gaming_pause_wallpaper: bool,
@@ -39,7 +37,6 @@ impl Default for PerfPolicyConfig {
             work_mode: PerfMode::Balanced,
             auto_dynamic: true,
             gaming_vrr: true,
-            gaming_low_latency_audio: true,
             gaming_auto_dnd: true,
             gaming_mute_wallpaper: true,
             gaming_pause_wallpaper: true,
@@ -53,7 +50,6 @@ pub struct PerfTransitionOutcome {
     pub mode: PerfMode,
     pub auto_triggered: bool,
     pub ppd_profile: String,
-    pub pipewire_force_quantum: Option<u32>,
     pub vrr_touched_outputs: Vec<String>,
     pub recommended_dnd: Option<bool>,
     pub pause_wallpaper: bool,
@@ -111,11 +107,10 @@ pub fn matches_gaming_window(window: &NiriWindow, custom_app_ids: &[String]) -> 
 }
 
 /// 4-stage `PerfMode` orchestrator coordinating `power-profiles-daemon`, Niri VRR,
-/// PipeWire `clock.force-quantum`, and Auto-Gaming window focus transitions.
+/// and Auto-Gaming window focus transitions.
 pub struct PerfOrchestrator {
     ppd: Option<PowerProfilesClient>,
     niri: Option<NiriClient>,
-    audio: AudioController,
     current_mode: PerfMode,
     auto_game_active: bool,
     gaming_dnd_activated: bool,
@@ -127,14 +122,12 @@ impl PerfOrchestrator {
     pub fn new(
         ppd: Option<PowerProfilesClient>,
         niri: Option<NiriClient>,
-        audio: AudioController,
         policy: PerfPolicyConfig,
     ) -> Self {
         let initial_mode = policy.work_mode;
         Self {
             ppd,
             niri,
-            audio,
             current_mode: initial_mode,
             auto_game_active: false,
             gaming_dnd_activated: false,
@@ -178,17 +171,9 @@ impl PerfOrchestrator {
             tracing::debug!(?err, ppd_profile, "failed to set PPD profile");
         }
 
-        // 2. PipeWire quantum (`pw-metadata -n settings 0 clock.force-quantum`)
-        let force_quantum = match mode {
-            PerfMode::Gaming if self.policy.gaming_low_latency_audio => {
-                Some(mode.pipewire_quantum())
-            }
-            PerfMode::Performance => Some(mode.pipewire_quantum()),
-            PerfMode::Eco | PerfMode::Balanced | PerfMode::Gaming => None,
-        };
-        let _ = self.audio.set_pipewire_force_quantum(force_quantum).await;
-
-        // 3. Niri VRR on VRR-capable outputs (use on-demand mode so per-window
+        // Never write or clear clock.force-quantum on a profile switch.
+        // Its value belongs to the user's current audio session.
+        // 2. Niri VRR on VRR-capable outputs (use on-demand mode so per-window
         // `variable-refresh-rate false` rules are respected instead of forcing global VRR)
         let mut vrr_touched_outputs = Vec::new();
         if let Some(ref niri) = self.niri
@@ -210,10 +195,7 @@ impl PerfOrchestrator {
                 let saved = std::mem::take(&mut self.pre_gaming_vrr);
                 for (name, prev_en) in saved {
                     if outputs.get(&name).is_some_and(|o| o.vrr_supported)
-                        && niri
-                            .set_output_vrr(&name, prev_en, prev_en)
-                            .await
-                            .is_ok()
+                        && niri.set_output_vrr(&name, prev_en, prev_en).await.is_ok()
                     {
                         vrr_touched_outputs.push(name);
                     }
@@ -238,7 +220,6 @@ impl PerfOrchestrator {
             mode,
             auto_triggered,
             ppd_profile,
-            pipewire_force_quantum: force_quantum,
             vrr_touched_outputs,
             recommended_dnd,
             pause_wallpaper: in_gaming && self.policy.gaming_pause_wallpaper,

@@ -271,7 +271,6 @@ pub(super) fn wire_performance_tile(
                         requested = target.as_slug(),
                         applied = outcome.mode.as_slug(),
                         ppd_profile = %outcome.ppd_profile,
-                        force_quantum = ?outcome.pipewire_force_quantum,
                         vrr_outputs = outcome.vrr_touched_outputs.len(),
                         "PerfSet IPC unavailable; local PerfOrchestrator fallback finished"
                     );

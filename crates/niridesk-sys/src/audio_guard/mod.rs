@@ -1,18 +1,23 @@
-//! Universal PipeWire / WirePlumber High-Rate USB & Gaming Audio XRUN Guard.
+//! Separately reviewed USB headroom, Pulse client buffers and echo cancellation.
 //!
 //! Solves two universal Linux desktop audio crackle / XRUN traps without hardcoding any headset model:
 //! 1. High-sample-rate USB ALSA playback sinks (`>= 96 kHz`, e.g. `192 kHz` or `384 kHz` USB DACs/headsets)
 //!    shrink PipeWire's sample-counted default USB headroom (`512` samples = `10.67 ms` @ `48 kHz`)
 //!    down to `2.67 ms` (`192 kHz`) or `1.33 ms` (`384 kHz`).
-//! 2. Sets a universal `pipewire-pulse` minimum floor (`512/48000` = `10.67 ms`) so Wine/Proton/Wwise
-//!    game clients never request fragile `128`/`256` buffers under shader compilation load.
+//! 2. An optional `pipewire-pulse` floor (`512/48000` = `10.67 ms`) covers
+//!    all Pulse clients. The historic file name mentions Wine only.
 //!
 //! # Responsibilities
 //! - `parse_render`: `pw-dump` / `pw-top` parsers, Bidi/control sanitization, and SPA-JSON renderers.
-//! - `ops`: bounded subprocess probes, symlink-safe drop-in removal, and PipeWire reload orchestration.
+//! - `ops`: passive detection, plus bounded queries of an already running server.
+//! - `ownership` and `review`: one verified user document per action, shared
+//!   with the raw editor. No service starts, restarts or clock changes.
 
+mod observation;
 mod ops;
+mod ownership;
 mod parse_render;
+mod review;
 
 #[cfg(test)]
 mod tests;
@@ -21,11 +26,15 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub use ops::{apply_audio_xrun_guard, probe_audio_xrun_guard_status, write_audio_xrun_guard_files_in};
+pub(crate) use ops::read_owned;
+pub use ops::{probe_audio_guard_files, probe_audio_xrun_guard_status};
+pub(crate) use ownership::allowed_audio_content;
+pub use ownership::{AudioSetting, AudioTarget, UsbRule};
 pub use parse_render::{
     parse_pw_dump_high_rate_usb_sinks, parse_pw_top_xrun_errors,
     render_pipewire_pulse_wine_guard_conf, render_wireplumber_usb_guard_conf,
 };
+pub use review::{AudioDocument, AudioEdit, AudioReview};
 
 pub const WIREPLUMBER_USB_GUARD_REL: &str =
     "wireplumber/wireplumber.conf.d/51-niridesk-usb-audio-guard.conf";
@@ -42,7 +51,8 @@ pub struct UsbAudioSinkGuardInfo {
     pub current_period_size: u32,
     pub recommended_headroom: u32,
     pub recommended_period_size: u32,
-    pub xrun_errors: u64,
+    /// None means no attributable pw-top sample. Never present it as zero.
+    pub xrun_errors: Option<u64>,
 }
 
 impl UsbAudioSinkGuardInfo {
@@ -58,14 +68,15 @@ impl UsbAudioSinkGuardInfo {
 }
 
 /// Complete read-only snapshot of the universal audio XRUN protection state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioGuardStatus {
     pub wireplumber_guard_installed: bool,
     pub pulse_wine_guard_installed: bool,
     pub wireplumber_conf_path: PathBuf,
     pub pipewire_pulse_conf_path: PathBuf,
     pub high_rate_usb_sinks: Vec<UsbAudioSinkGuardInfo>,
-    pub total_usb_xruns: u64,
+    /// Available only when every listed device has a verified sample.
+    pub total_usb_xruns: Option<u64>,
 }
 
 impl AudioGuardStatus {
@@ -78,17 +89,6 @@ impl AudioGuardStatus {
             .iter()
             .any(UsbAudioSinkGuardInfo::needs_headroom_guard)
     }
-}
-
-/// Outcome returned after enabling or disabling the universal audio XRUN guard.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AudioGuardApplyOutcome {
-    pub enabled: bool,
-    pub targeted_usb_sinks: usize,
-    pub wireplumber_conf_written: bool,
-    pub pipewire_pulse_conf_written: bool,
-    pub quantum_adjusted_from_256: bool,
-    pub services_restarted: bool,
 }
 
 pub(super) fn xdg_config_home() -> PathBuf {
@@ -109,11 +109,16 @@ pub fn default_pipewire_pulse_wine_guard_path() -> PathBuf {
 pub const fn compute_usb_headroom_for_rate(rate_hz: u32) -> Option<(u32, u32)> {
     if rate_hz < 96_000 {
         None
-    } else if rate_hz <= 176_400 {
+    } else if rate_hz <= 128_000 {
         Some((1024, 512))
     } else if rate_hz <= 256_000 {
         Some((2048, 1024))
-    } else {
+    } else if rate_hz <= 512_000 {
         Some((4096, 2048))
+    } else if rate_hz <= 1_024_000 {
+        Some((8192, 4096))
+    } else {
+        // Do not emit an undersized fixed rule for unsupported rates.
+        None
     }
 }

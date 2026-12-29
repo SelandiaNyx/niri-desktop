@@ -10,11 +10,9 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-
-use crate::audio::AudioError;
 
 use super::*;
 
@@ -96,7 +94,9 @@ fn parses_cards_buses_bluetooth_codecs_and_sorts_deterministically() {
     assert!(cards[0].is_bluetooth());
     assert_eq!(cards[0].active_profile.as_deref(), Some("a2dp-sink-ldac"));
     assert_eq!(
-        cards[0].active_profile_info().and_then(|p| p.bluetooth_codec),
+        cards[0]
+            .active_profile_info()
+            .and_then(|p| p.bluetooth_codec),
         Some(BluetoothCodecKind::Ldac)
     );
     // Profiles sorted by availability + priority descending + `off` last
@@ -221,10 +221,7 @@ fn classifies_all_common_bluetooth_codecs_and_strips_bidi() {
             "headset-head-unit-msbc",
             Some(BluetoothCodecKind::HeadsetUnit),
         ),
-        (
-            "handsfree-head-unit",
-            Some(BluetoothCodecKind::HeadsetUnit),
-        ),
+        ("handsfree-head-unit", Some(BluetoothCodecKind::HeadsetUnit)),
         ("off", None),
         ("pro-audio", None),
         ("", None),
@@ -411,128 +408,7 @@ fn parse_echo_cancel_conf_handles_comments_duplicates_and_malformed_values() {
     }
 }
 
-#[test]
-fn echo_cancel_dropin_roundtrips_and_toggles_cleanly_in_temp_dir() {
-    let tmp = TempDir::new("niridesk-echo-cancel-test");
-    let custom = EchoCancelOptions {
-        noise_suppression: true,
-        gain_control: false,
-        high_pass_filter: true,
-        voice_detection: false,
-        monitor_mode: true,
-    };
-
-    assert!(write_echo_cancel_conf_in(true, tmp.path(), &custom).unwrap());
-    let conf_path = tmp.path().join(PIPEWIRE_ECHO_CANCEL_REL);
-    assert_eq!(
-        fs::metadata(&conf_path).unwrap().permissions().mode() & 0o777,
-        0o644
-    );
-
-    let txt = fs::read_to_string(&conf_path).unwrap();
-    assert_eq!(parse_echo_cancel_conf(&txt), Some(custom));
-
-    let status = probe_echo_cancel_status_in(
-        tmp.path(),
-        true,
-        true,
-        true,
-        EasyEffectsStatus::default(),
-    );
-    assert!(status.conf_installed);
-    assert!(status.is_supported());
-    assert!(status.runtime_node_active);
-    assert_eq!(status.options, custom);
-
-    // Overwriting existing drop-in persists updated options atomically.
-    let updated = EchoCancelOptions {
-        noise_suppression: false,
-        ..custom
-    };
-    assert!(write_echo_cancel_conf_in(true, tmp.path(), &updated).unwrap());
-    assert_eq!(
-        probe_echo_cancel_status_in(
-            tmp.path(),
-            false,
-            true,
-            true,
-            EasyEffectsStatus::default(),
-        )
-        .options,
-        updated
-    );
-
-    assert!(!write_echo_cancel_conf_in(false, tmp.path(), &custom).unwrap());
-    assert!(!conf_path.exists());
-    // Idempotent disable when file already absent.
-    assert!(!write_echo_cancel_conf_in(false, tmp.path(), &custom).unwrap());
-}
-
-#[test]
-fn echo_cancel_write_and_probe_handle_corrupt_oversized_and_blocked_paths() {
-    let tmp = TempDir::new("niridesk-echo-cancel-edge");
-    let conf_path = tmp.path().join(PIPEWIRE_ECHO_CANCEL_REL);
-
-    // Absent drop-in yields default options.
-    let absent = probe_echo_cancel_status_in(
-        tmp.path(),
-        false,
-        false,
-        false,
-        EasyEffectsStatus::default(),
-    );
-    assert!(!absent.conf_installed);
-    assert!(!absent.is_supported());
-    assert_eq!(absent.options, EchoCancelOptions::default());
-
-    // Corrupt / unrelated drop-in stays marked installed and falls back to defaults.
-    fs::create_dir_all(conf_path.parent().unwrap()).unwrap();
-    fs::write(&conf_path, "# corrupt content\n").unwrap();
-    let corrupt = probe_echo_cancel_status_in(
-        tmp.path(),
-        false,
-        true,
-        true,
-        EasyEffectsStatus::default(),
-    );
-    assert!(corrupt.conf_installed);
-    assert_eq!(corrupt.options, EchoCancelOptions::default());
-
-    // Oversized drop-in (> 256 KiB) triggers bounded read fallback to defaults.
-    let mut huge = String::from("libpipewire-module-echo-cancel\nmonitor.mode = false\n");
-    huge.push_str(&"#".repeat(260 * 1024));
-    fs::write(&conf_path, huge).unwrap();
-    let oversized = probe_echo_cancel_status_in(
-        tmp.path(),
-        false,
-        true,
-        true,
-        EasyEffectsStatus::default(),
-    );
-    assert!(oversized.conf_installed);
-    assert_eq!(oversized.options, EchoCancelOptions::default());
-
-    // Dangling and live symlinks at conf_path must be rejected by both write and probe.
-    fs::remove_file(&conf_path).unwrap();
-    let missing_target = tmp.path().join("does-not-exist.conf");
-    symlink(&missing_target, &conf_path).unwrap();
-    let err = write_echo_cancel_conf_in(false, tmp.path(), &EchoCancelOptions::default()).unwrap_err();
-    assert!(matches!(err, AudioError::Io(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied));
-    assert!(fs::symlink_metadata(&conf_path).is_ok());
-    assert!(!probe_echo_cancel_status_in(tmp.path(), false, true, true, EasyEffectsStatus::default()).conf_installed);
-    let real_target = tmp.path().join("real-target.conf");
-    fs::write(&real_target, "libpipewire-module-echo-cancel\nmonitor.mode = false\n").unwrap();
-    fs::remove_file(&conf_path).unwrap();
-    symlink(&real_target, &conf_path).unwrap();
-    let sym_st = probe_echo_cancel_status_in(tmp.path(), false, true, true, EasyEffectsStatus::default());
-    assert!(!sym_st.conf_installed);
-    assert_eq!(sym_st.options, EchoCancelOptions::default());
-
-    // Parent path blocked by regular file must return Err on enable.
-    let blocked = TempDir::new("niridesk-echo-cancel-blocked");
-    fs::write(blocked.path().join("pipewire"), b"not-a-dir").unwrap();
-    assert!(write_echo_cancel_conf_in(true, blocked.path(), &EchoCancelOptions::default()).is_err());
-}
+mod echo_dropins;
 
 #[test]
 fn detects_echo_cancel_modules_and_easyeffects_in_isolated_dirs() {
@@ -550,7 +426,10 @@ fn detects_echo_cancel_modules_and_easyeffects_in_isolated_dirs() {
     fs::create_dir_all(proc_dir.join("5678")).unwrap(); // missing comm file
     fs::create_dir_all(proc_dir.join("easyeffects")).unwrap(); // non-digit dir ignored
 
-    assert_eq!(detect_pipewire_echo_cancel_modules_in(&[], &[]), (false, false));
+    assert_eq!(
+        detect_pipewire_echo_cancel_modules_in(&[], &[]),
+        (false, false)
+    );
     assert_eq!(
         detect_pipewire_echo_cancel_modules_in(&[&pw_dir], &[&aec_dir]),
         (false, false)
@@ -605,7 +484,9 @@ fn detects_echo_cancel_modules_and_easyeffects_in_isolated_dirs() {
     fs::set_permissions(&fp_bin, fs::Permissions::from_mode(0o644)).unwrap();
     let empty_pv = OsString::from("");
     let no_proc = tmp.path().join("no-proc");
-    assert!(!detect_easyeffects_status_in(Some(&empty_pv), &[&flatpak_dir], &no_proc).flatpak_installed);
+    assert!(
+        !detect_easyeffects_status_in(Some(&empty_pv), &[&flatpak_dir], &no_proc).flatpak_installed
+    );
     fs::set_permissions(&fp_bin, fs::Permissions::from_mode(0o755)).unwrap();
     let ee_fp = detect_easyeffects_status_in(Some(&empty_pv), &[&flatpak_dir], &no_proc);
     assert!(ee_fp.installed);
@@ -634,16 +515,24 @@ fn malformed_cards_json_and_monitor_false_roundtrip_handle_gracefully() {
     assert_eq!(parse_echo_cancel_conf("# unrelated config\n"), None);
 }
 
-#[tokio::test]
-async fn live_readonly_card_and_echo_cancel_probes_succeed_without_mutation() {
-    let probe = probe_audio_cards_status().await;
-    if probe.pactl_available && probe.pipewire_online {
-        for card in &probe.cards {
-            assert!(!card.name.is_empty());
-            assert!(!card.description.is_empty());
-            assert!(!card.profiles.is_empty());
-        }
+#[test]
+fn offline_card_and_echo_probes_do_not_infer_runtime_from_files() {
+    let tmp = TempDir::new("niridesk-audio-offline");
+    for card in parse_pactl_cards_json(SAMPLE_CARDS_JSON).unwrap() {
+        assert!(!card.name.is_empty());
+        assert!(!card.description.is_empty());
+        assert!(!card.profiles.is_empty());
     }
-    let ec = probe_echo_cancel_status().await;
-    assert!(ec.conf_path.ends_with(PIPEWIRE_ECHO_CANCEL_REL));
+    let path = tmp.path().join(PIPEWIRE_ECHO_CANCEL_REL);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        render_echo_cancel_conf(&EchoCancelOptions::default()),
+    )
+    .unwrap();
+    let ec =
+        probe_echo_cancel_status_in(tmp.path(), false, true, true, EasyEffectsStatus::default());
+    assert_eq!(ec.conf_path, path);
+    assert!(ec.conf_installed);
+    assert!(!ec.runtime_node_active);
 }

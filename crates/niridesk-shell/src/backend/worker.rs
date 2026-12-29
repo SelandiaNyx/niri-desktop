@@ -113,7 +113,6 @@ pub(super) async fn run_backend_worker(
         &user_state,
         dbus_init.ppd_client,
         dbus.logind_cloned(),
-        audio_disp.audio(),
         &locker,
         &ui_tx,
         &mut bg_tasks,

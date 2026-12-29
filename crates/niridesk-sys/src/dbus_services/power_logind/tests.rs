@@ -9,9 +9,7 @@
 //!   `PerfOrchestrator` guards.
 //!
 //! ## What This Module Does NOT Own
-//! - Live `systemd-logind`, `power-profiles-daemon`, Niri IPC, or PipeWire mutations
-//!   (`AudioController::set_pipewire_force_quantum` shells out to `pw-metadata`, so tests never
-//!   invoke `apply_mode` or trigger an auto-gaming transition).
+//! - No live system services, Niri IPC or audio connections.
 //! - Zero hardcoded host paths, zero `env::set_var`, and zero GTK display requirements.
 
 use niridesk_ipc::PerfMode;
@@ -19,7 +17,6 @@ use niridesk_ipc::PerfMode;
 use super::logind::is_valid_logind_session_id;
 use super::power_profiles::is_valid_ppd_profile;
 use super::{PerfOrchestrator, PerfPolicyConfig, PerfTransitionOutcome, matches_gaming_window};
-use crate::audio::AudioController;
 use crate::niri::{NiriWindow, NiriWindowLayout};
 
 type GameMatchCase = (Option<&'static str>, Option<&'static str>, &'static [&'static str], bool);
@@ -83,8 +80,6 @@ fn compile_time_invariants_and_canonical_tables_hold() {
         assert!(CONTROL_WHITESPACE_6.len() == 6);
         assert!(char_table_is_strictly_sorted(&ALL_17_BIDI_CHARS));
         assert!(char_table_is_strictly_sorted(&NON_CONTROL_UNICODE_WS_18));
-        assert!(PerfMode::Gaming.pipewire_quantum() > 0);
-        assert!(PerfMode::Performance.pipewire_quantum() > 0);
     }
     assert_eq!(c0_del_c1_controls().len(), 65);
     assert!(
@@ -113,7 +108,6 @@ fn perf_policy_and_outcome_roundtrip_and_reject_malformed_json() {
     assert_eq!(default_policy.work_mode, PerfMode::Balanced);
     assert!(default_policy.auto_dynamic);
     assert!(default_policy.gaming_vrr);
-    assert!(default_policy.gaming_low_latency_audio);
     assert!(default_policy.gaming_auto_dnd);
     assert!(default_policy.gaming_mute_wallpaper);
     assert!(default_policy.gaming_pause_wallpaper);
@@ -129,7 +123,6 @@ fn perf_policy_and_outcome_roundtrip_and_reject_malformed_json() {
             work_mode: mode,
             auto_dynamic: mode != PerfMode::Eco,
             gaming_vrr: false,
-            gaming_low_latency_audio: false,
             gaming_auto_dnd: false,
             gaming_mute_wallpaper: false,
             gaming_pause_wallpaper: false,
@@ -141,16 +134,15 @@ fn perf_policy_and_outcome_roundtrip_and_reject_malformed_json() {
         assert_eq!(decoded, policy);
     }
 
-    for (dnd, quantum, outputs) in [
-        (Some(true), Some(512), vec!["DP-1".to_string()]),
-        (Some(false), Some(256), vec!["DP-1".into(), "HDMI-A-1".into()]),
-        (None, None, Vec::new()),
+    for (dnd, outputs) in [
+        (Some(true), vec!["DP-1".to_string()]),
+        (Some(false), vec!["DP-1".into(), "HDMI-A-1".into()]),
+        (None, Vec::new()),
     ] {
         let outcome = PerfTransitionOutcome {
             mode: PerfMode::Gaming,
             auto_triggered: true,
             ppd_profile: "performance".to_string(),
-            pipewire_force_quantum: quantum,
             vrr_touched_outputs: outputs,
             recommended_dnd: dnd,
             pause_wallpaper: dnd == Some(true),
@@ -196,34 +188,8 @@ fn perf_policy_and_outcome_roundtrip_and_reject_malformed_json() {
     assert_eq!(parsed_extra.work_mode, PerfMode::Eco);
     assert!(!parsed_extra.auto_dynamic);
 
-    // Numeric overflow / negative values for u32 `pipewire_force_quantum` must be rejected.
-    for bad_quantum in ["-1", "4294967296", "18446744073709551615", r#""512""#] {
-        let json = format!(
-            r#"{{"mode":"gaming","auto_triggered":true,"ppd_profile":"performance","pipewire_force_quantum":{bad_quantum},"vrr_touched_outputs":[],"recommended_dnd":null,"pause_wallpaper":false,"mute_wallpaper":false}}"#
-        );
-        assert!(
-            serde_json::from_str::<PerfTransitionOutcome>(&json).is_err(),
-            "bad pipewire_force_quantum={bad_quantum}"
-        );
-    }
-
-    // Boundary u32 values (0 and u32::MAX) round-trip cleanly.
-    for q in [Some(0_u32), Some(u32::MAX), None] {
-        let outcome = PerfTransitionOutcome {
-            mode: PerfMode::Balanced,
-            auto_triggered: false,
-            ppd_profile: String::new(),
-            pipewire_force_quantum: q,
-            vrr_touched_outputs: Vec::new(),
-            recommended_dnd: Some(false),
-            pause_wallpaper: false,
-            mute_wallpaper: false,
-        };
-        let encoded = serde_json::to_string(&outcome).expect("serialize boundary outcome");
-        let decoded: PerfTransitionOutcome =
-            serde_json::from_str(&encoded).expect("deserialize boundary outcome");
-        assert_eq!(decoded, outcome);
-    }
+    // A legacy preference must not turn audio writes back on.
+    assert!(!serde_json::to_string(&parsed_extra).unwrap().contains("gaming_low_latency_audio"));
 }
 
 #[test]
@@ -298,7 +264,7 @@ async fn perf_orchestrator_accessors_and_noop_focus_events() {
             auto_dynamic: true,
             ..PerfPolicyConfig::default()
         };
-        let mut orch = PerfOrchestrator::new(None, None, AudioController::new(false), policy);
+        let mut orch = PerfOrchestrator::new(None, None, policy);
         assert_eq!(orch.current_mode(), initial_mode);
         assert!(orch.is_auto_enabled());
 
@@ -470,7 +436,7 @@ async fn perf_orchestrator_gaming_mode_short_circuits_and_toggle_cycle() {
         auto_dynamic: true,
         ..PerfPolicyConfig::default()
     };
-    let mut orch = PerfOrchestrator::new(None, None, AudioController::new(false), policy);
+    let mut orch = PerfOrchestrator::new(None, None, policy);
     assert_eq!(orch.current_mode(), PerfMode::Gaming);
 
     // Already in `Gaming`: focusing a matching game short-circuits without calling `apply_mode`

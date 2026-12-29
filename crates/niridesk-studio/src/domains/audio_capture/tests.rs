@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{AudioSnapshot, PipeWireClockSettings, SinkInfo, SinkInputInfo, SourceInfo};
+use niridesk_sys::{AudioSnapshot, SinkInfo, SinkInputInfo, SourceInfo};
 
 use super::row_helpers::{MuteKind, mute_action_label, mute_icon_name};
 use super::shared_state::{
@@ -178,12 +178,6 @@ fn sample_snapshot_with_unicode_fields() -> AudioSnapshot {
             corked: false,
         }],
         overamp_enabled: true,
-        clock: PipeWireClockSettings {
-            quantum: Some(1024),
-            force_quantum: None,
-            rate: Some(48_000),
-            force_rate: None,
-        },
     }
 }
 

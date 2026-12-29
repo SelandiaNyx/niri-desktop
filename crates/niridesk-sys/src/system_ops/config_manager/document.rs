@@ -214,6 +214,11 @@ impl ConfigFilesManager {
             entry.read_only = true;
             entry.requires_polkit = false;
         }
+        // A familiar filename or comment cannot prove ownership of a
+        // user-edited audio fragment. It remains available for inspection.
+        if entry.exists && !crate::audio_guard::allowed_audio_content(&entry.id, Some(&text)) {
+            entry.read_only = true;
+        }
 
         // The privileged writer never operates on secrets, changes mode
         // or sends private content back to the calling user. An atypical

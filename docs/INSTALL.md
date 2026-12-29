@@ -31,7 +31,7 @@
 `bootstrap.sh` 自动完成的全部底层工作（严格遵守 `AGENTS.md` 规则 1–3）：
 1. **全硬件动态探测（零写死）**：识别 CPU 厂商自动匹配 `intel-ucode` / `amd-ucode`，遍历 PCI 显卡自动匹配 Intel (`mesa` + `vulkan-intel` + `intel-media-driver`) / AMD (`mesa` + `vulkan-radeon`，注：原独立 `libva-mesa-driver` 已并入 `extra/mesa` 无需单独请求) / NVIDIA (`nvidia-open` 用于无 DKMS 需求的标准 `linux` 内核，其余内核或存在多内核时使用 **`nvidia-open-dkms`** + `nvidia-utils`) 驱动，自动识别笔记本电源/背光、蓝牙及 `>= 96 kHz` 高采样率 USB 声卡。
 2. **安全官方仓同步（严禁 `pacman -Sy`）**：统一使用 `pacman -Syu --needed` 安装 Niri、中文输入法（Fcitx5 + Rime）、字体、PipeWire 音频、greetd 登录器、UFW 防火墙、ZRAM、桌面门户（`niri-portals.conf` 显式固定 `FileChooser=gtk;`，无 Nautilus 的环境同样可用；默认光标为官方 **`Adwaita`**）与所选档位（`lite` / `standard` / `full`）的官方仓库软件。只在现有 `[multilib]` 的用法和服务器通过核对时加入所选 Steam 及 32 位依赖。脚本不会启用仓库，也不会切换网络服务或启用打印服务。
-3. **部署桌面和控制中心**。`./control.sh install --no-packages` 构建工作区并链接 9 个用户程序。引导脚本只在目标不存在时创建 PipeWire、WirePlumber 音频配置和输入法初始配置。
+3. **部署桌面和控制中心**。`./control.sh install --no-packages` 构建工作区并链接 9 个用户程序。引导脚本仅在输入法配置不存在时创建初始配置。保留已有用户目录和所有音频设置。USB 音频、PulseAudio 缓冲与回声消除均可在 Studio 单独启用。
 4. **安装系统助手**。脚本从本次构建安装三个助手。显式选择登录器时还会检查和部署登录模板。替换前在 `/var/backups/niridesk/` 下的私有目录保留原件，核对内容、属主和权限后原子替换。脚本保留设备权限、蓝牙、快照清理、压缩交换区、虚拟内存和透明大页的已有策略。发行包中的设备规则、透明大页和清理重试示例位于 `/usr/share/niridesk/`，安装不会激活它们。
 
 **默认保留现有登录器、TTY 和防火墙状态**，`--yes` 也不改变这两个选择。

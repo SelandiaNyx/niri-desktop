@@ -1,7 +1,6 @@
 //! Unit and live read-only tests for the native `libpulse` FFI audio engine.
 //!
-//! Covers pure-Rust conversion math, volume-average guards, `pw-metadata` parsing,
-//! `pactl` event-facility filtering, `sanitize_audio_text` Unicode/Bidi/control matrices,
+//! Covers pure-Rust conversion math, volume-average guards, `sanitize_audio_text` Unicode/Bidi/control matrices,
 //! legacy JSON/percent parsers, snapshot selection, round-robin routing, and live read-only
 //! `libpulse` checks. Zero `env::set_var`, zero hardcoded host paths, zero GTK display.
 
@@ -15,8 +14,6 @@ use super::pulse_ffi::{
 };
 use super::*;
 
-type EventCase = (&'static str, bool);
-type MetadataCase = (&'static str, PipeWireClockSettings);
 type SanitizeCase = (&'static str, usize, Option<&'static str>);
 
 const ALL_17_BIDI: [char; 17] = [
@@ -96,33 +93,9 @@ fn audio_constants_satisfy_compile_time_invariants() {
 }
 
 #[test]
-fn libpulse_links_and_pactl_event_filter_blocks_client_feedback_loops() {
+fn libpulse_runtime_version_is_readable() {
     let ver = pulse_library_version();
     assert!(!ver.is_empty() && ver != "unknown", "libpulse version: {ver}");
-
-    let cases: &[EventCase] = &[
-        ("Event 'change' on sink #62", true),
-        ("Event 'new' on sink-input #8800", true),
-        ("Event 'change' on source #63", true),
-        ("Event 'change' on server #0", true),
-        ("Event 'change' on card #7", true),
-        ("Event 'new' on client #9336", false),
-        ("Event 'remove' on client #9336", false),
-        ("Event 'new' on module #3", false),
-        ("Event 'new' on sink-input-extra #9", false),
-        ("Event 'change' on sink\u{200B} #1", false),
-        ("Event 'change' on \u{202E}sink #1", false),
-        ("Event 'change' on\t\nsink #1", false),
-        ("Event 'new' on ", false),
-        ("no separator here", false),
-        ("", false),
-        // NOTE: `split_once(" on ")` inspects only the first `" on "` occurrence;
-        // an embedded `" on "` in the prefix masks a later valid facility token.
-        ("Event 'foo on bar' on sink #1", false),
-    ];
-    for &(line, expected) in cases {
-        assert_eq!(is_relevant_pactl_event(line), expected, "line: {line:?}");
-    }
 }
 
 #[test]
@@ -168,68 +141,6 @@ async fn cached_snapshot_reflects_live_overamp_flag() {
     assert!(!ctrl.cached_snapshot().await.overamp_enabled);
     ctrl.set_overamp_enabled(true);
     assert!(ctrl.cached_snapshot().await.overamp_enabled);
-}
-
-#[test]
-fn parse_pw_metadata_settings_matrix_handles_zero_forces_overflow_and_malformed_lines() {
-    let cases: &[MetadataCase] = &[
-        ("", PipeWireClockSettings::default()),
-        (
-            "update: id:0 key:'clock.rate' value:'48000' type:''\n\
-             update: id:0 key:'clock.quantum' value:'1024' type:''\n\
-             update: id:0 key:'clock.force-quantum' value:'256' type:''\n\
-             update: id:0 key:'clock.force-rate' value:'96000' type:''\n",
-            PipeWireClockSettings {
-                quantum: Some(1024),
-                force_quantum: Some(256),
-                rate: Some(48_000),
-                force_rate: Some(96_000),
-            },
-        ),
-        (
-            "update: id:0 key:'clock.force-quantum' value:'0' type:''\n\
-             update: id:0 key:'clock.force-rate' value:'0' type:''\n\
-             update: id:0 key:'clock.quantum' value:'0' type:''\n\
-             update: id:0 key:'clock.rate' value:'0' type:''\n",
-            PipeWireClockSettings {
-                quantum: Some(0),
-                force_quantum: None,
-                rate: Some(0),
-                force_rate: None,
-            },
-        ),
-        (
-            // Duplicate key: later line wins.
-            "update: id:0 key:'clock.quantum' value:'1024' type:''\n\
-             update: id:0 key:'clock.quantum' value:' 128 ' type:''\n",
-            PipeWireClockSettings {
-                quantum: Some(128),
-                ..PipeWireClockSettings::default()
-            },
-        ),
-        (
-            // Overflow (u32::MAX + 1), negative, float, Bidi, control, and unterminated tokens.
-            "update: id:0 key:'clock.rate' value:'4294967296' type:''\n\
-             update: id:0 key:'clock.quantum' value:'-1' type:''\n\
-             update: id:0 key:'clock.force-quantum' value:'256.5' type:''\n\
-             update: id:0 key:'clock.force-rate' value:'\u{202E}48000' type:''\n\
-             update: id:0 key:'clock.rate' value:'48\x0000' type:''\n\
-             update: id:0 key:'unterminated value:'128'\n\
-             update: id:0 key:'clock.quantum' value:'128\n\
-             value:'512' key:'clock.quantum'\n",
-            PipeWireClockSettings::default(),
-        ),
-        (
-            "update: id:0 key:'clock.quantum' value:'4294967295' type:''\n",
-            PipeWireClockSettings {
-                quantum: Some(u32::MAX),
-                ..PipeWireClockSettings::default()
-            },
-        ),
-    ];
-    for &(input, ref expected) in cases {
-        assert_eq!(&parse_pw_metadata_settings(input), expected, "input: {input:?}");
-    }
 }
 
 #[test]

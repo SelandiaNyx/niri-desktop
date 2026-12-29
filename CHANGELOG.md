@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Audio buffers and saved settings
+
+- Review session buffer changes against the active local server, verify by reading back and undo the last confirmed override. Mixer refreshes and power modes leave the clock alone.
+- Review and undo USB headroom, the buffer floor for all PulseAudio clients and echo cancellation separately. Preserve custom files and leave running services alone. Report missing counter samples as unknown.
+- Bootstrap leaves audio settings and existing user directories alone.
+
 ### Snapshots and crash reports
 
 - Select a Snapper volume explicitly and verify new snapshot numbers, descriptions and request markers. Package updates require a unique root volume when snapshot protection is selected.

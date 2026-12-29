@@ -4,8 +4,8 @@
 #
 # Responsibility:
 #   - Parses `packages.txt` `# bootstrap <suite> <pkg>` annotations with built-in official-repo
-#     fallbacks, builds the deduplicated install plan, renders PipeWire/WirePlumber/
-#     Fcitx5 configs safely, and prints the bilingual bootstrap execution summary.
+#     fallbacks, builds the deduplicated install plan, renders the initial Fcitx5
+#     profile, and prints the bilingual bootstrap execution summary.
 # Boundaries:
 #   - Sourced library only; contains zero privileged (`sudo`) mutations.
 # shellcheck disable=SC2034,SC2154
@@ -178,56 +178,6 @@ build_package_plan() {
 # Section 3 · Config Template Renderers & Atomic User File Writer
 # ------------------------------------------------------------------------------
 
-render_pipewire_pulse_wine_conf() {
-    cat <<'EOF'
-# Managed by NiriDesk Studio — Universal Wine/Proton/Game PipeWire-Pulse Buffer Floor
-# Prevents PulseAudio clients (e.g. Wine/Wwise) from requesting fragile 128/256 quanta
-# under heavy GPU/shader compilation load while keeping latency at ~10.67 ms.
-pulse.properties = {
-  pulse.min.req     = 512/48000
-  pulse.min.quantum = 512/48000
-}
-EOF
-}
-
-escape_spa_json_str() {
-    local s="$1"
-    s="${s//\\/\\\\}"
-    s="${s//\"/\\\"}"
-    printf '%s' "${s}"
-}
-
-render_wireplumber_usb_guard_conf() {
-    local idx escaped_name
-    printf '# Managed by NiriDesk Bootstrap — Universal High-Rate USB Audio Headroom Guard\n'
-    printf '# Scales ALSA headroom proportionally for >= 96 kHz USB sinks (~10.67 ms cushion)\n'
-    printf '# while leaving standard 48 kHz USB headsets untouched at native low latency.\n'
-    printf 'monitor.alsa.rules = [\n'
-    for idx in "${!HIGH_RATE_USB_LONGNAMES[@]}"; do
-        escaped_name="$(escape_spa_json_str "${HIGH_RATE_USB_LONGNAMES[$idx]}")"
-        printf '  {\n'
-        printf '    matches = [\n'
-        printf '      {\n'
-        printf '        media.class = "Audio/Sink"\n'
-        printf '        device.bus = "usb"\n'
-        printf '        alsa.long_card_name = "%s"\n' "${escaped_name}"
-        printf '      }\n'
-        printf '    ]\n'
-        printf '    actions = {\n'
-        printf '      update-props = {\n'
-        printf '        api.alsa.period-size = %s\n' "${HIGH_RATE_USB_PERIODS[$idx]}"
-        printf '        api.alsa.headroom = %s\n' "${HIGH_RATE_USB_HEADROOMS[$idx]}"
-        printf '      }\n'
-        printf '    }\n'
-        if (( idx + 1 < ${#HIGH_RATE_USB_LONGNAMES[@]} )); then
-            printf '  },\n'
-        else
-            printf '  }\n'
-        fi
-    done
-    printf ']\n'
-}
-
 render_fcitx5_starter_profile() {
     local im_id="$1"
     printf '[Groups/0]\n'
@@ -317,25 +267,6 @@ print_bootstrap_plan() {
     printf '  Laptop/Panel:  %s (battery=%s, backlight=%s)\n' "${IS_LAPTOP_OR_BACKLIGHT}" "${HAS_BATTERY}" "${HAS_BACKLIGHT}"
     printf '  Bluetooth:     %s\n' "${HAS_BLUETOOTH}"
 
-    if (( ${#HIGH_RATE_USB_LONGNAMES[@]} > 0 )); then
-        local idx
-        for idx in "${!HIGH_RATE_USB_LONGNAMES[@]}"; do
-            printf '  USB Audio:     %s (min=%s Hz, max=%s Hz -> headroom=%s, period=%s)\n' \
-                "${HIGH_RATE_USB_LONGNAMES[$idx]}" \
-                "${HIGH_RATE_USB_MIN_RATES[$idx]}" \
-                "${HIGH_RATE_USB_MAX_RATES[$idx]}" \
-                "${HIGH_RATE_USB_HEADROOMS[$idx]}" \
-                "${HIGH_RATE_USB_PERIODS[$idx]}"
-        done
-    elif (( ${#MULTIRATE_USB_NOTES[@]} > 0 )); then
-        local note
-        for note in "${MULTIRATE_USB_NOTES[@]}"; do
-            printf '  USB Audio:     %s (multi-rate; default 48 kHz ok)\n' "${note}"
-        done
-    else
-        printf '  USB Audio:     no forced >= 96 kHz USB DAC detected\n'
-    fi
-
     print_multilib_plan
 
     printf '\n%s==> %s\n' "${prefix}" "$(msg_tr 'Planned Official Arch Packages' '计划同步与安装的 Arch 官方仓库软件包')"
@@ -362,16 +293,12 @@ print_bootstrap_plan() {
     "${offline_mode}" && ctl_preview="${ctl_preview} --offline"
     "${dry_run}" && ctl_preview="${ctl_preview} --dry-run"
     printf '  Delegate: %s\n' "${ctl_preview}"
-    printf '  User Audio Guard: %s/pipewire/pipewire-pulse.conf.d/51-niridesk-wine-audio.conf (create if absent)\n' "${config_home}"
-    if (( ${#HIGH_RATE_USB_LONGNAMES[@]} > 0 )); then
-        printf '  User USB Guard:   %s/wireplumber/wireplumber.conf.d/51-niridesk-usb-audio-guard.conf (create if absent)\n' "${config_home}"
-    fi
+    printf '  %s\n' "$(msg_tr 'Keep audio settings and user folders unchanged.' '保留音频设置和用户文件夹位置。')"
     if [[ -e "${config_home}/fcitx5/profile" || -L "${config_home}/fcitx5/profile" ]]; then
         printf '  Fcitx5 Profile:   [keep] %s/fcitx5/profile already exists (will NOT overwrite)\n' "${config_home}"
     else
         printf '  Fcitx5 Profile:   %s/fcitx5/profile (create non-destructive starter profile if fcitx5 installed)\n' "${config_home}"
     fi
-    printf '  XDG Dirs:         xdg-user-dirs-update\n'
 
     printf '\n%s==> %s\n' "${prefix}" "$(msg_tr 'Planned System-Level Templates & Services' '计划部署系统级模板与系统服务')"
     local helper

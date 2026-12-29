@@ -118,16 +118,31 @@ fn proportional_usb_headroom_boundaries_and_guard_thresholds() {
         assert_eq!(compute_usb_headroom_for_rate(low_rate), None, "rate={low_rate}");
     }
     assert_eq!(compute_usb_headroom_for_rate(96_000), Some((1024, 512)));
-    assert_eq!(compute_usb_headroom_for_rate(176_400), Some((1024, 512)));
+    assert_eq!(compute_usb_headroom_for_rate(128_000), Some((1024, 512)));
+    assert_eq!(compute_usb_headroom_for_rate(128_001), Some((2048, 1024)));
+    assert_eq!(compute_usb_headroom_for_rate(176_400), Some((2048, 1024)));
     assert_eq!(compute_usb_headroom_for_rate(176_401), Some((2048, 1024)));
     assert_eq!(compute_usb_headroom_for_rate(192_000), Some((2048, 1024)));
     assert_eq!(compute_usb_headroom_for_rate(256_000), Some((2048, 1024)));
-    for ultra_rate in [256_001, 352_800, 384_000, 768_000, u32::MAX] {
+    for ultra_rate in [256_001, 352_800, 384_000, 512_000] {
         assert_eq!(
             compute_usb_headroom_for_rate(ultra_rate),
             Some((4096, 2048)),
             "rate={ultra_rate}"
         );
+    }
+    for rate in [512_001, 768_000, 1_024_000] {
+        assert_eq!(compute_usb_headroom_for_rate(rate), Some((8192, 4096)));
+    }
+    for rate in [1_024_001, u32::MAX] {
+        assert_eq!(compute_usb_headroom_for_rate(rate), None);
+    }
+    for rate in [
+        96_000, 128_000, 128_001, 176_400, 256_000, 256_001, 512_000, 512_001, 1_024_000,
+    ] {
+        let (head, period) = compute_usb_headroom_for_rate(rate).unwrap();
+        let sink = sample_sink("alsa_output.usb-check", rate, head, period);
+        assert!(sink.current_headroom_ms() >= 8.0);
     }
 
     // Zero sample rate avoids division by zero and never asks for a high-rate guard.
@@ -159,7 +174,7 @@ fn proportional_usb_headroom_boundaries_and_guard_thresholds() {
         wireplumber_conf_path: Path::new("/tmp/wp.conf").to_path_buf(),
         pipewire_pulse_conf_path: Path::new("/tmp/pulse.conf").to_path_buf(),
         high_rate_usb_sinks: sinks,
-        total_usb_xruns: 0,
+        total_usb_xruns: None,
     };
     assert!(!mk_status(false, false, vec![]).is_enabled());
     assert!(mk_status(true, false, vec![]).is_enabled());
@@ -312,9 +327,9 @@ fn pw_dump_filters_non_usb_non_sink_invalid_json_and_sorts_output() {
     let sinks = parse_pw_dump_high_rate_usb_sinks(&dump);
     assert_eq!(sinks.len(), 2);
     assert_eq!(sinks[0].node_name, "alsa_output.usb-a_trimmed");
-    assert_eq!((sinks[0].current_headroom, sinks[0].current_period_size, sinks[0].xrun_errors), (512, 512, 0));
+    assert_eq!((sinks[0].current_headroom, sinks[0].current_period_size, sinks[0].xrun_errors), (512, 512, None));
     assert_eq!(sinks[1].node_name, "alsa_output.usb-z_prefix_only");
-    assert_eq!((sinks[1].current_headroom, sinks[1].current_period_size, sinks[1].xrun_errors), (256, 512, 0));
+    assert_eq!((sinks[1].current_headroom, sinks[1].current_period_size, sinks[1].xrun_errors), (256, 512, None));
 }
 
 #[test]

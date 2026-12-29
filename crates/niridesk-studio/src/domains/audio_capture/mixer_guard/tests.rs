@@ -56,7 +56,7 @@ fn make_guard_status(
 ) -> AudioGuardStatus {
     let total_usb_xruns = usb_sinks
         .iter()
-        .fold(0_u64, |acc, s| acc.saturating_add(s.xrun_errors));
+        .try_fold(0_u64, |acc, s| Some(acc.saturating_add(s.xrun_errors?)));
     AudioGuardStatus {
         wireplumber_guard_installed: wp_installed,
         pulse_wine_guard_installed: pulse_installed,
@@ -85,7 +85,7 @@ fn make_usb_sink(
         current_period_size: current_headroom.min(1024),
         recommended_headroom: 2048,
         recommended_period_size: 1024,
-        xrun_errors,
+        xrun_errors: Some(xrun_errors),
     }
 }
 
@@ -127,8 +127,14 @@ fn layout_constants_and_stream_count_formatting_bounds() {
 fn quantum_short_labels_cover_presets_and_custom_boundaries() {
     assert_eq!(format_quantum_short_label(None, UiLocale::ZhCn), "自动");
     assert_eq!(format_quantum_short_label(None, UiLocale::EnUs), "Auto");
-    assert_single_lang(UiLocale::ZhCn, format_quantum_short_label(None, UiLocale::ZhCn));
-    assert_single_lang(UiLocale::EnUs, format_quantum_short_label(None, UiLocale::EnUs));
+    assert_single_lang(
+        UiLocale::ZhCn,
+        format_quantum_short_label(None, UiLocale::ZhCn),
+    );
+    assert_single_lang(
+        UiLocale::EnUs,
+        format_quantum_short_label(None, UiLocale::EnUs),
+    );
 
     for (q, expected) in [(256, "256"), (512, "512"), (1024, "1024")] {
         for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
@@ -153,27 +159,27 @@ fn quantum_short_labels_cover_presets_and_custom_boundaries() {
 fn quantum_caption_handles_standard_and_extreme_clock_pairs() {
     assert_eq!(
         format_quantum_caption(256, 48_000, UiLocale::ZhCn),
-        "当前 256 帧 · 48000 Hz · 延迟 5.3ms"
+        "256 帧 · 48000 Hz · 每周期约 5.3ms"
     );
     assert_eq!(
         format_quantum_caption(512, 48_000, UiLocale::ZhCn),
-        "当前 512 帧 · 48000 Hz · 延迟 10.7ms"
+        "512 帧 · 48000 Hz · 每周期约 10.7ms"
     );
     assert_eq!(
         format_quantum_caption(1024, 48_000, UiLocale::EnUs),
-        "Now 1024 frames · 48000 Hz · 21.3ms latency"
+        "1024 frames · 48000 Hz · 21.3ms per buffer"
     );
     assert_eq!(
         format_quantum_caption(512, 96_000, UiLocale::EnUs),
-        "Now 512 frames · 96000 Hz · 5.3ms latency"
+        "512 frames · 96000 Hz · 5.3ms per buffer"
     );
     assert_eq!(
         format_quantum_caption(1024, 192_000, UiLocale::ZhCn),
-        "当前 1024 帧 · 192000 Hz · 延迟 5.3ms"
+        "1024 帧 · 192000 Hz · 每周期约 5.3ms"
     );
     assert_eq!(
         format_quantum_caption(1024, 384_000, UiLocale::EnUs),
-        "Now 1024 frames · 384000 Hz · 2.7ms latency"
+        "1024 frames · 384000 Hz · 2.7ms per buffer"
     );
 
     // Zero/extreme boundaries must never divide by zero, panic, or emit NaN/inf.
@@ -189,15 +195,25 @@ fn quantum_caption_handles_standard_and_extreme_clock_pairs() {
     for (q, rate) in extreme_pairs {
         for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
             let cap = format_quantum_caption(q, rate, loc);
-            assert!(!cap.contains("NaN"), "NaN in caption for ({q}, {rate}): {cap}");
-            assert!(!cap.contains("inf"), "inf in caption for ({q}, {rate}): {cap}");
-            assert!(cap.contains(&q.to_string()));
-            assert!(cap.contains(&rate.to_string()));
+            assert!(
+                !cap.contains("NaN"),
+                "NaN in caption for ({q}, {rate}): {cap}"
+            );
+            assert!(
+                !cap.contains("inf"),
+                "inf in caption for ({q}, {rate}): {cap}"
+            );
+            if q == 0 || rate == 0 {
+                assert!(!cap.contains("ms"));
+            } else {
+                assert!(cap.contains(&q.to_string()));
+                assert!(cap.contains(&rate.to_string()));
+            }
             assert_single_lang(loc, &cap);
         }
     }
-    assert!(format_quantum_caption(256, 0, UiLocale::EnUs).contains("256000.0ms"));
-    assert!(format_quantum_caption(0, 0, UiLocale::ZhCn).contains("0.0ms"));
+    assert!(format_quantum_caption(256, 0, UiLocale::EnUs).contains("unavailable"));
+    assert!(format_quantum_caption(0, 0, UiLocale::ZhCn).contains("不可用"));
     assert!(format_quantum_caption(512, u32::MAX, UiLocale::EnUs).contains("0.0ms"));
 }
 
@@ -205,39 +221,50 @@ fn quantum_caption_handles_standard_and_extreme_clock_pairs() {
 fn quantum_choice_labels_cover_presets_wildcards_and_single_language_purity() {
     // Automatic ignores sample rate completely, including 0 and u32::MAX.
     for rate in [0_u32, 44_100, 48_000, u32::MAX] {
-        assert_eq!(format_quantum_choice_label(None, rate, UiLocale::ZhCn), "自动适应");
-        assert_eq!(format_quantum_choice_label(None, rate, UiLocale::EnUs), "Automatic");
-        assert_single_lang(UiLocale::ZhCn, &format_quantum_choice_label(None, rate, UiLocale::ZhCn));
-        assert_single_lang(UiLocale::EnUs, &format_quantum_choice_label(None, rate, UiLocale::EnUs));
+        assert_eq!(
+            format_quantum_choice_label(None, rate, UiLocale::ZhCn),
+            "自动适应"
+        );
+        assert_eq!(
+            format_quantum_choice_label(None, rate, UiLocale::EnUs),
+            "Automatic"
+        );
+        assert_single_lang(
+            UiLocale::ZhCn,
+            &format_quantum_choice_label(None, rate, UiLocale::ZhCn),
+        );
+        assert_single_lang(
+            UiLocale::EnUs,
+            &format_quantum_choice_label(None, rate, UiLocale::EnUs),
+        );
     }
 
     assert_eq!(
         format_quantum_choice_label(Some(256), 48_000, UiLocale::ZhCn),
-        "256 (5.3ms 超低延迟)"
+        "256 帧 · 每周期约 5.3ms"
     );
     assert_eq!(
         format_quantum_choice_label(Some(256), 48_000, UiLocale::EnUs),
-        "256 (5.3ms Ultra-Low)"
+        "256 frames · 5.3ms per buffer"
     );
     assert_eq!(
         format_quantum_choice_label(Some(512), 48_000, UiLocale::ZhCn),
-        "512 (10.7ms 均衡)"
+        "512 帧 · 每周期约 10.7ms"
     );
     assert_eq!(
         format_quantum_choice_label(Some(512), 48_000, UiLocale::EnUs),
-        "512 (10.7ms Balanced)"
+        "512 frames · 10.7ms per buffer"
     );
     assert_eq!(
         format_quantum_choice_label(Some(1024), 48_000, UiLocale::ZhCn),
-        "1024 (21.3ms 节能)"
+        "1024 帧 · 每周期约 21.3ms"
     );
     assert_eq!(
         format_quantum_choice_label(Some(1024), 48_000, UiLocale::EnUs),
-        "1024 (21.3ms Power-Save)"
+        "1024 frames · 21.3ms per buffer"
     );
 
-    // Non-preset quantum values (including < 256 like 128 and > 1024 like 2048) match
-    // `format_quantum_short_label` and report Custom / 自定义 instead of Power-Save / 节能.
+    // A custom size has the same duration calculation as a preset.
     for (q, rate, exp_ms) in [
         (64_u32, 48_000_u32, "1.3"),
         (128, 48_000, "2.7"),
@@ -247,13 +274,19 @@ fn quantum_choice_labels_cover_presets_wildcards_and_single_language_purity() {
     ] {
         let zh = format_quantum_choice_label(Some(q), rate, UiLocale::ZhCn);
         let en = format_quantum_choice_label(Some(q), rate, UiLocale::EnUs);
-        assert_eq!(zh, format!("{q} ({exp_ms}ms 自定义)"));
-        assert_eq!(en, format!("{q} ({exp_ms}ms Custom)"));
+        assert_eq!(zh, format!("{q} 帧 · 每周期约 {exp_ms}ms"));
+        assert_eq!(en, format!("{q} frames · {exp_ms}ms per buffer"));
         assert_single_lang(UiLocale::ZhCn, &zh);
         assert_single_lang(UiLocale::EnUs, &en);
     }
 
-    for (q, rate) in [(0, 48_000), (2048, 96_000), (256, 0), (u32::MAX, 0), (u32::MAX, u32::MAX)] {
+    for (q, rate) in [
+        (0, 48_000),
+        (2048, 96_000),
+        (256, 0),
+        (u32::MAX, 0),
+        (u32::MAX, u32::MAX),
+    ] {
         for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
             let lbl = format_quantum_choice_label(Some(q), rate, loc);
             assert!(!lbl.contains("NaN") && !lbl.contains("inf"));
@@ -264,12 +297,36 @@ fn quantum_choice_labels_cover_presets_wildcards_and_single_language_purity() {
 
 #[test]
 fn audio_guard_badge_covers_precedence_and_96khz_8ms_threshold_boundaries() {
-    // 1) No USB sinks: Neutral when neither guard installed; Ok when either or both installed.
+    // 1) A saved rule is not proof of the runtime state of an absent sink.
     for (wp, pulse, exp_kind, exp_zh, exp_en) in [
-        (false, false, BadgeKind::Neutral, "默认缓冲", "Default"),
-        (true, false, BadgeKind::Ok, "已保护", "Protected"),
-        (false, true, BadgeKind::Ok, "已保护", "Protected"),
-        (true, true, BadgeKind::Ok, "已保护", "Protected"),
+        (
+            false,
+            false,
+            BadgeKind::Neutral,
+            "未检测到设备",
+            "No device detected",
+        ),
+        (
+            true,
+            false,
+            BadgeKind::Neutral,
+            "未检测到设备",
+            "No device detected",
+        ),
+        (
+            false,
+            true,
+            BadgeKind::Neutral,
+            "未检测到设备",
+            "No device detected",
+        ),
+        (
+            true,
+            true,
+            BadgeKind::Neutral,
+            "未检测到设备",
+            "No device detected",
+        ),
     ] {
         let st = make_guard_status(wp, pulse, vec![]);
         for (loc, exp_txt) in [(UiLocale::ZhCn, exp_zh), (UiLocale::EnUs, exp_en)] {
@@ -303,10 +360,8 @@ fn audio_guard_badge_covers_precedence_and_96khz_8ms_threshold_boundaries() {
             let st = make_guard_status(wp, pulse, vec![make_usb_sink(label, rate, headroom, 5)]);
             let exp_kind = if expect_warn {
                 BadgeKind::Warn
-            } else if wp || pulse {
-                BadgeKind::Ok
             } else {
-                BadgeKind::Neutral
+                BadgeKind::Ok
             };
             for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
                 let (kind, txt): GuardBadge = format_audio_guard_badge(&st, loc);
@@ -338,6 +393,20 @@ fn audio_guard_hw_summary_covers_empty_multi_sink_and_extreme_values() {
         Some("DAC-A (192 kHz · headroom 2.7 ms · ERR 10)".into())
     );
 
+    let mut unknown = make_usb_sink("DAC-A", 192_000, 512, 0);
+    unknown.xrun_errors = None;
+    let missing = make_guard_status(false, false, vec![unknown]);
+    for (loc, hint) in [
+        (UiLocale::ZhCn, "断流 未知"),
+        (UiLocale::EnUs, "ERR unknown"),
+    ] {
+        assert!(
+            format_audio_guard_hw_summary(&missing, loc)
+                .unwrap()
+                .contains(hint)
+        );
+    }
+
     // Multi-sink summary joins entries with " · " and handles extreme rate/headroom/xrun counts.
     let multi = make_guard_status(
         false,
@@ -348,15 +417,15 @@ fn audio_guard_hw_summary_covers_empty_multi_sink_and_extreme_values() {
             make_usb_sink("MaxDAC", u32::MAX, u32::MAX, u64::MAX),
         ],
     );
-    assert_eq!(multi.total_usb_xruns, u64::MAX);
+    assert_eq!(multi.total_usb_xruns, Some(u64::MAX));
     for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
         let raw = format_audio_guard_hw_summary(&multi, loc).expect("expected multi-sink summary");
         let segments: Vec<&str> = raw.split(" · ").collect();
         // 3 sinks × 3 subfields per sink = 9 " · "-separated segments.
         assert_eq!(segments.len(), 9, "unexpected segment layout: {raw:?}");
         assert!(raw.contains("0 kHz"));
-        assert!(raw.contains("176 kHz"));
-        assert!(raw.contains("4294967 kHz"));
+        assert!(raw.contains("176.4 kHz"));
+        assert!(raw.contains("4294967.3 kHz"));
         assert!(raw.contains(&u64::MAX.to_string()));
         assert!(!raw.contains("NaN") && !raw.contains("inf"));
     }
@@ -367,7 +436,11 @@ fn audio_guard_hw_summary_covers_empty_multi_sink_and_extreme_values() {
         "USB\u{202E}\r\n\t\u{000B}\u{000C}\u{0085}\u{00A0}\u{3000}DAC\x00\x07\x1b\x7f\u{009B}{}",
         ALL_17_BIDI_CHARS.iter().collect::<String>()
     );
-    let hostile_st = make_guard_status(false, false, vec![make_usb_sink(&hostile_name, 192_000, 512, 3)]);
+    let hostile_st = make_guard_status(
+        false,
+        false,
+        vec![make_usb_sink(&hostile_name, 192_000, 512, 3)],
+    );
     let raw_summary = format_audio_guard_hw_summary(&hostile_st, UiLocale::EnUs)
         .expect("expected summary for hostile sink");
     assert!(raw_summary.contains('\u{202E}'));
@@ -398,7 +471,10 @@ fn sanitize_audio_display_text_strips_17_bidi_c0_c1_unicode_ws_and_truncates() {
     // Both `echo_cancel::sanitize_canonical_text` and `mixer_guard` reuse the canonical
     // `niridesk_sys::text_sanitize::sanitize_single_line`, so VT/FF/NEL collapse to spaces too.
     assert_eq!(
-        sanitize_audio_display_text("a\rb\nc\td\u{000B}e\u{000C}f\u{0085}g\u{00A0}h\u{3000}i", 64),
+        sanitize_audio_display_text(
+            "a\rb\nc\td\u{000B}e\u{000C}f\u{0085}g\u{00A0}h\u{3000}i",
+            64
+        ),
         "a b c d e f g h i"
     );
 
@@ -435,7 +511,10 @@ fn sanitize_audio_display_text_strips_17_bidi_c0_c1_unicode_ws_and_truncates() {
     assert_eq!(sanitize_audio_display_text("alpha beta", 6), "alpha…");
     assert_eq!(sanitize_audio_display_text("音频混音器测试", 4), "音频混…");
     assert_eq!(sanitize_audio_display_text("🎵🎶🎧🎤", 3), "🎵🎶…");
-    assert_eq!(sanitize_audio_display_text("word \r\n\u{0085}\u{00A0} next", 6), "word…");
+    assert_eq!(
+        sanitize_audio_display_text("word \r\n\u{0085}\u{00A0} next", 6),
+        "word…"
+    );
 
     let long_stream = "s".repeat(HW_SUMMARY_MAX_CHARS + 50);
     for limit in [AUDIO_DISPLAY_MAX_CHARS, HW_SUMMARY_MAX_CHARS] {
@@ -501,11 +580,18 @@ fn sanitize_audio_display_text_idempotence_sweep_and_zwj_rtl_edges() {
         assert!(!out.starts_with(' ') && !out.ends_with(' '));
         assert!(!out.contains("  "));
         assert!(!out.contains(['\r', '\n', '\t', '\x00', '\u{200D}', '\u{202E}', '\u{2066}']));
-        assert_eq!(sanitize_audio_display_text(&out, cap), out, "not idempotent at cap={cap}");
+        assert_eq!(
+            sanitize_audio_display_text(&out, cap),
+            out,
+            "not idempotent at cap={cap}"
+        );
     }
 
     // Combining marks and RTL Arabic/Hebrew letters survive when non-invisible.
-    assert_eq!(sanitize_audio_display_text("Cafe\u{0301} שלום", 32), "Cafe\u{0301} שלום");
+    assert_eq!(
+        sanitize_audio_display_text("Cafe\u{0301} שלום", 32),
+        "Cafe\u{0301} שלום"
+    );
     // Multi-byte CJK/emoji at cap=1 and cap=2 never split UTF-8 code points.
     assert_eq!(sanitize_audio_display_text("🎧音频", 1), "…");
     assert_eq!(sanitize_audio_display_text("🎧音频", 2), "🎧…");

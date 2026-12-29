@@ -49,17 +49,15 @@ pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Durat
         }
         DaemonResponse::PerfState { mode, auto_enabled } => match locale {
             UiLocale::ZhCn => format!(
-                "性能模式：{}，自动调度：{}，PipeWire 周期：{}",
+                "性能模式：{}，自动调度：{}",
                 mode.label(UiLocale::ZhCn),
                 if *auto_enabled { "开启" } else { "关闭" },
-                mode.pipewire_quantum()
             ),
             UiLocale::EnUs => format!(
-                "Performance: {} (auto={}, ppd={}, quantum={})",
+                "Performance: {} (auto={}, requested profile={})",
                 mode.label(UiLocale::EnUs),
                 auto_enabled,
                 mode.ppd_profile(),
-                mode.pipewire_quantum()
             ),
         },
         DaemonResponse::IdleState { inhibited } => match locale {

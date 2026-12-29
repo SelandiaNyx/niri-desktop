@@ -473,16 +473,6 @@ impl PerfMode {
         }
     }
 
-    pub const fn pipewire_quantum(self) -> u32 {
-        match self {
-            Self::Eco => 1024,
-            Self::Balanced => 1024,
-            Self::Performance => 512,
-            // 512 @ 48 kHz = 10.67 ms: perceptually indistinguishable from 256 (5.33 ms)
-            // while preventing XRUN pops on high-rate USB DACs, Bluetooth headsets, and Wine/Proton.
-            Self::Gaming => 512,
-        }
-    }
 
     pub const fn label(self, locale: UiLocale) -> &'static str {
         match (self, locale) {

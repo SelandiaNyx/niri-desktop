@@ -1,4 +1,4 @@
-//! Async mixer, stream-routing, and PipeWire clock-override methods for [`AudioController`].
+//! Async mixer and stream-routing methods for [`AudioController`].
 //!
 //! - **What this file owns**:
 //!   - Sink/source volume and mute controls (`step_default_volume`, `set_sink_volume`,
@@ -7,10 +7,8 @@
 //!   - Default device switching and per-stream routing (`set_default_sink`, `set_default_source`,
 //!     `set_sink_input_volume`, `set_sink_input_mute`, `move_sink_input_to_sink`,
 //!     `next_sink_for_input`).
-//!   - Runtime PipeWire clock override delegates (`set_pipewire_force_quantum`,
-//!     `set_pipewire_force_rate`) backed by `clock::run_pw_metadata_set`.
 //! - **Explicitly does NOT own**: Controller state definition (`mod.rs`), event subscription
-//!   worker (`subscribe.rs`), `pw-metadata` parsing/execution (`clock.rs`), or blocking FFI
+//!   worker (`subscribe.rs`), runtime buffer controls (`quantum/`), or blocking FFI
 //!   calls (`pulse_ops.rs`).
 //! - **Safety & ordering invariants**:
 //!   - `step_default_volume` serializes concurrent key-repeat steps via `volume_step_lock` so
@@ -19,7 +17,6 @@
 //!     snapshot, move existing `sink_inputs` onto the new sink, then refresh snapshot again.
 
 use super::AudioController;
-use super::clock::run_pw_metadata_set;
 use crate::audio::pulse_ops;
 use crate::audio::{AudioError, SinkInfo};
 
@@ -208,17 +205,5 @@ impl AudioController {
             .unwrap_or(0);
         let next = (pos + 1) % sinks.len();
         sinks.get(next).filter(|s| s.index != current_sink_index)
-    }
-
-    /// Override PipeWire's runtime `clock.force-quantum` (`None` resets to `0` / automatic).
-    pub async fn set_pipewire_force_quantum(&self, quantum: Option<u32>) -> Result<(), AudioError> {
-        let val = quantum.unwrap_or(0).to_string();
-        run_pw_metadata_set("clock.force-quantum", &val).await
-    }
-
-    /// Override PipeWire's runtime `clock.force-rate` (`None` resets to `0` / automatic).
-    pub async fn set_pipewire_force_rate(&self, rate_hz: Option<u32>) -> Result<(), AudioError> {
-        let val = rate_hz.unwrap_or(0).to_string();
-        run_pw_metadata_set("clock.force-rate", &val).await
     }
 }

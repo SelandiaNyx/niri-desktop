@@ -7,21 +7,18 @@
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::audio::AudioError;
-use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
+use crate::audio_guard::{AudioSetting, AudioTarget, read_owned};
 
 use super::cards::command_exists_in_path;
 use super::{
     NIRIDESK_ECHO_CANCEL_SINK_NAME, NIRIDESK_ECHO_CANCEL_SOURCE_NAME, PIPEWIRE_ECHO_CANCEL_REL,
 };
-
-const SYSTEMCTL_TIMEOUT_SECS: u64 = 8;
 
 /// Options persisted inside `~/.config/pipewire/pipewire.conf.d/52-niridesk-echo-cancel.conf`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,16 +67,6 @@ impl EchoCancelStatus {
     pub fn is_supported(&self) -> bool {
         self.module_available && self.webrtc_aec_available
     }
-}
-
-/// Outcome returned after enabling, updating, or disabling `52-niridesk-echo-cancel.conf`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EchoCancelApplyOutcome {
-    pub enabled: bool,
-    pub conf_path: PathBuf,
-    pub conf_written: bool,
-    pub service_restarted: bool,
-    pub restart_notice: Option<String>,
 }
 
 fn xdg_config_home() -> PathBuf {
@@ -159,16 +146,21 @@ pub fn detect_easyeffects_status_in(
 
     let mut running = false;
     if let Ok(entries) = fs::read_dir(proc_root) {
-        for entry in entries.flatten() {
+        for entry in entries.flatten().take(16_384) {
             let fname = entry.file_name();
             let Some(name_str) = fname.to_str() else {
                 continue;
             };
-            if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            if !name_str.bytes().all(|b| b.is_ascii_digit())
+                || !entry
+                    .metadata()
+                    .is_ok_and(|m| m.is_dir() && m.uid() == crate::fs_safe::effective_uid())
+            {
                 continue;
             }
             let comm_path = entry.path().join("comm");
-            if let Ok(comm) = crate::fs_safe::read_string_bounded_strict(&comm_path, 4 * 1024, false)
+            if let Ok(comm) =
+                crate::fs_safe::read_string_bounded_strict(&comm_path, 4 * 1024, false)
                 && comm.trim().eq_ignore_ascii_case("easyeffects")
             {
                 running = true;
@@ -276,51 +268,13 @@ pub fn parse_echo_cancel_conf(raw: &str) -> Option<EchoCancelOptions> {
     Some(EchoCancelOptions {
         noise_suppression: extract_spa_bool(raw, "webrtc.noise_suppression")
             .unwrap_or(defaults.noise_suppression),
-        gain_control: extract_spa_bool(raw, "webrtc.gain_control")
-            .unwrap_or(defaults.gain_control),
+        gain_control: extract_spa_bool(raw, "webrtc.gain_control").unwrap_or(defaults.gain_control),
         high_pass_filter: extract_spa_bool(raw, "webrtc.high_pass_filter")
             .unwrap_or(defaults.high_pass_filter),
         voice_detection: extract_spa_bool(raw, "webrtc.voice_detection")
             .unwrap_or(defaults.voice_detection),
         monitor_mode: extract_spa_bool(raw, "monitor.mode").unwrap_or(defaults.monitor_mode),
     })
-}
-
-fn atomic_write_conf(path: &Path, content: &str) -> Result<(), AudioError> {
-    crate::fs_safe::atomic_write_bytes_strict(path, content.as_bytes(), 0o644, true)?;
-    Ok(())
-}
-
-/// Pure filesystem writer/remover for `52-niridesk-echo-cancel.conf` under `xdg_config_dir`.
-pub fn write_echo_cancel_conf_in(
-    enable: bool,
-    xdg_config_dir: &Path,
-    opts: &EchoCancelOptions,
-) -> Result<bool, AudioError> {
-    let conf_path = xdg_config_dir.join(PIPEWIRE_ECHO_CANCEL_REL);
-    if !enable {
-        match fs::symlink_metadata(&conf_path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(AudioError::Io(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "refusing to remove symlinked echo-cancel drop-in",
-                )));
-            }
-            Ok(meta) if meta.is_file() => fs::remove_file(&conf_path)?,
-            Ok(_) => {
-                return Err(AudioError::Io(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "refusing to remove non-regular echo-cancel drop-in",
-                )));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
-        }
-        return Ok(false);
-    }
-    let rendered = render_echo_cancel_conf(opts);
-    atomic_write_conf(&conf_path, &rendered)?;
-    Ok(true)
 }
 
 /// Pure testable probe of [`EchoCancelStatus`] in an isolated `xdg_config_dir`.
@@ -332,16 +286,12 @@ pub fn probe_echo_cancel_status_in(
     easyeffects: EasyEffectsStatus,
 ) -> EchoCancelStatus {
     let conf_path = xdg_config_dir.join(PIPEWIRE_ECHO_CANCEL_REL);
-    let conf_installed = fs::symlink_metadata(&conf_path)
-        .map(|m| m.is_file())
-        .unwrap_or(false);
-    let options = if conf_installed {
-        crate::fs_safe::read_string_bounded_strict(&conf_path, 256 * 1024, true)
-            .ok()
-            .and_then(|txt| parse_echo_cancel_conf(&txt))
-            .unwrap_or_default()
-    } else {
-        EchoCancelOptions::default()
+    // A custom module or an unreadable file is not our enabled preset.
+    let setting = AudioTarget::Echo.classify(read_owned(&conf_path).as_deref());
+    let conf_installed = setting.enabled();
+    let options = match setting {
+        AudioSetting::Echo(options) => options,
+        _ => EchoCancelOptions::default(),
     };
 
     EchoCancelStatus {
@@ -368,6 +318,19 @@ async fn check_runtime_echo_cancel_source_active() -> bool {
     .unwrap_or(false)
 }
 
+/// A Home tile needs only a configuration summary. This view never scans
+/// processes, initializes libpulse or contacts a socket, even when active.
+pub fn probe_echo_cancel_configuration() -> EchoCancelStatus {
+    let (module, webrtc) = detect_pipewire_echo_cancel_modules();
+    probe_echo_cancel_status_in(
+        &xdg_config_home(),
+        false,
+        module,
+        webrtc,
+        EasyEffectsStatus::default(),
+    )
+}
+
 /// Read-only probe of PipeWire Echo-Cancel drop-in status, module presence, live virtual source,
 /// and optional `EasyEffects` status.
 pub async fn probe_echo_cancel_status() -> EchoCancelStatus {
@@ -390,64 +353,4 @@ pub async fn probe_echo_cancel_status() -> EchoCancelStatus {
     });
 
     probe_echo_cancel_status_in(&xdg, runtime_node_active, mod_ok, aec_ok, easyeffects)
-}
-
-/// Atomically enable, reconfigure, or disable `52-niridesk-echo-cancel.conf` and gracefully run
-/// `systemctl --user try-restart pipewire.service` (returning a clean notice if systemd user
-/// session is unavailable).
-pub async fn apply_echo_cancel_guard(
-    enable: bool,
-    opts: EchoCancelOptions,
-) -> Result<EchoCancelApplyOutcome, AudioError> {
-    let xdg = xdg_config_home();
-    let conf_path = xdg.join(PIPEWIRE_ECHO_CANCEL_REL);
-
-    let conf_written = tokio::task::spawn_blocking(move || {
-        write_echo_cancel_conf_in(enable, &xdg, &opts)
-    })
-    .await
-    .map_err(|e| AudioError::Io(std::io::Error::other(e.to_string())))??;
-
-    let (service_restarted, restart_notice) =
-        match sanitized_tokio_command("systemctl", SessionEnvScope::UserBus) {
-            Err(err) => (false, Some(err.to_string())),
-            Ok(mut cmd) => {
-                cmd.args(["--user", "try-restart", "pipewire.service"]);
-                match crate::polkit::run_command_output_bounded_async(
-                    cmd,
-                    Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
-                    1024 * 1024,
-                    "systemctl --user try-restart pipewire.service",
-                )
-                .await
-                {
-                    Ok(out) if out.status.success() => (true, None),
-                    Ok(out) => {
-                        let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                        (
-                            false,
-                            Some(if err_txt.is_empty() {
-                                format!("systemctl exited with {}", out.status)
-                            } else {
-                                err_txt
-                            }),
-                        )
-                    }
-                    Err(crate::polkit::PkexecError::TimedOut { .. }) => (
-                        false,
-                        Some("systemctl --user try-restart pipewire.service timed out".to_string()),
-                    ),
-                    Err(crate::polkit::PkexecError::Io(err)) => (false, Some(err.to_string())),
-                    Err(err) => (false, Some(err.to_string())),
-                }
-            }
-        };
-
-    Ok(EchoCancelApplyOutcome {
-        enabled: enable,
-        conf_path,
-        conf_written,
-        service_restarted,
-        restart_notice,
-    })
 }

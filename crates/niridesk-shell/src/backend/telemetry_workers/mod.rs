@@ -134,7 +134,7 @@ pub(super) struct TelemetryState {
 impl TelemetryState {
     /// Initialize Niri event streams, `PerfOrchestrator`, Wayland clipboard/idle daemons, and
     /// initial `.desktop` directory snapshot.
-    // One-shot worker startup passes explicit isolation flags, clients, and task vec (9 args).
+    // One-shot worker startup passes explicit isolation flags, clients, and task vec (8 args).
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn start(
         ephemeral: bool,
@@ -142,7 +142,6 @@ impl TelemetryState {
         user_state: &UserDesktopState,
         ppd_client: Option<PowerProfilesClient>,
         logind_mgr: Option<LogindManager>,
-        audio: &AudioController,
         locker: &SessionLockerHandle,
         ui_tx: &mpsc::UnboundedSender<UiEvent>,
         bg_tasks: &mut Vec<JoinHandle<()>>,
@@ -167,7 +166,6 @@ impl TelemetryState {
             work_mode: user_state.performance.resolved_work_mode(),
             auto_dynamic: user_state.performance.auto_dynamic,
             gaming_vrr: user_state.performance.gaming_vrr,
-            gaming_low_latency_audio: user_state.performance.gaming_low_latency_audio,
             gaming_auto_dnd: user_state.performance.gaming_auto_dnd,
             gaming_mute_wallpaper,
             gaming_pause_wallpaper,
@@ -176,7 +174,6 @@ impl TelemetryState {
         let perf_orchestrator = PerfOrchestrator::new(
             ppd_client,
             niri_client.clone(),
-            audio.clone(),
             perf_policy,
         );
 

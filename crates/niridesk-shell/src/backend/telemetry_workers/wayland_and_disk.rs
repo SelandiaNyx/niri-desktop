@@ -165,7 +165,6 @@ pub(super) async fn sync_perf_policy_from_disk_if_changed(
     orch.set_auto_enabled(perf.auto_dynamic);
     orch.policy.work_mode = perf.resolved_work_mode();
     orch.policy.gaming_vrr = perf.gaming_vrr;
-    orch.policy.gaming_low_latency_audio = perf.gaming_low_latency_audio;
     orch.policy.gaming_auto_dnd = perf.gaming_auto_dnd;
     orch.policy.gaming_mute_wallpaper = perf.gaming_mute_wallpaper;
     orch.policy.gaming_pause_wallpaper = perf.gaming_pause_wallpaper;

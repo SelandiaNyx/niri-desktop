@@ -13,7 +13,7 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
-    EchoCancelStatus, TimerScope, list_systemd_timers, probe_echo_cancel_status,
+    EchoCancelStatus, TimerScope, list_systemd_timers, audio_profiles::probe_echo_cancel_configuration,
     probe_nm_saved_connections, probe_system_proxy_config, probe_wireguard_interfaces,
 };
 
@@ -135,9 +135,10 @@ pub(super) fn attach_cockpit_telemetry_strip(
             coord_c.spawn_scoped(
                 &rt_c,
                 async move {
-                    tokio::time::timeout(Duration::from_secs(4), probe_echo_cancel_status())
+                    tokio::time::timeout(Duration::from_secs(4), tokio::task::spawn_blocking(probe_echo_cancel_configuration))
                         .await
                         .ok()
+                        .and_then(Result::ok)
                 },
                 move |status_opt| {
                     let st = status_opt.unwrap_or(EchoCancelStatus {

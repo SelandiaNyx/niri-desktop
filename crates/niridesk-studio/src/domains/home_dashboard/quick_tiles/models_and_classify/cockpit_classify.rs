@@ -174,8 +174,8 @@ pub fn classify_echo_cancel_signal(st: &EchoCancelStatus, loc: UiLocale) -> Cock
     } else if st.conf_installed {
         CockpitSignalView {
             badge_kind: BadgeKind::Accent,
-            badge_text: tr(loc, "待重载", "Pending").to_string(),
-            detail_text: tr(loc, "配置已写入", "Configured").to_string(),
+            badge_text: tr(loc, "已配置", "Configured").to_string(),
+            detail_text: tr(loc, "查看麦克风设置", "Review microphone settings").to_string(),
             detail_is_raw: false,
         }
     } else if st.easyeffects.running {
@@ -188,8 +188,8 @@ pub fn classify_echo_cancel_signal(st: &EchoCancelStatus, loc: UiLocale) -> Cock
     } else {
         CockpitSignalView {
             badge_kind: BadgeKind::Neutral,
-            badge_text: tr(loc, "未启用", "Off").to_string(),
-            detail_text: tr(loc, "点击开启麦克风降噪", "Click to enable noise guard").to_string(),
+            badge_text: tr(loc, "查看设置", "Review").to_string(),
+            detail_text: tr(loc, "麦克风降噪与回声消除", "Noise and echo cancellation").to_string(),
             detail_is_raw: false,
         }
     }

@@ -90,7 +90,7 @@ fn fallback_audio_status() -> AudioGuardStatus {
         wireplumber_conf_path: PathBuf::new(),
         pipewire_pulse_conf_path: PathBuf::new(),
         high_rate_usb_sinks: Vec::new(),
-        total_usb_xruns: 0,
+        total_usb_xruns: None,
     }
 }
 

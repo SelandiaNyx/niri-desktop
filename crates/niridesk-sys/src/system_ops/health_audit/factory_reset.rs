@@ -141,7 +141,7 @@ pub async fn restore_factory_defaults_transactional(
                 "work_mode": "balanced",
                 "auto_dynamic": true,
                 "gaming_vrr": true,
-                "gaming_low_latency_audio": true,
+                "gaming_low_latency_audio": false,
                 "gaming_auto_dnd": true,
                 "gaming_mute_wallpaper": true,
                 "gaming_pause_wallpaper": true

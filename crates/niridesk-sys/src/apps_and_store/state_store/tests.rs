@@ -79,7 +79,7 @@ fn typed_defaults_and_mode_helpers_match_expected_baselines() {
     let perf = MigratedPerformanceState::default();
     assert_eq!(perf.resolved_perf_mode(), PerfMode::Balanced);
     assert_eq!(perf.resolved_work_mode(), PerfMode::Balanced);
-    assert!(perf.auto_dynamic && perf.gaming_vrr && perf.gaming_low_latency_audio);
+    assert!(perf.auto_dynamic && perf.gaming_vrr && !perf.gaming_low_latency_audio);
 
     let custom_perf = MigratedPerformanceState {
         mode: "gaming".into(),

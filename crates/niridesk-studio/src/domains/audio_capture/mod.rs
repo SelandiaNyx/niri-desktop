@@ -27,6 +27,8 @@
 
 mod capture_record;
 mod devices_profiles;
+mod guard_review;
+pub(super) use guard_review::review_home_usb;
 mod media_privacy_ui;
 mod mixer_guard;
 mod ocr_colors;

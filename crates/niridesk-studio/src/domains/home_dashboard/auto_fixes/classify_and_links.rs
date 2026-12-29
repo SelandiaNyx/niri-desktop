@@ -302,16 +302,16 @@ pub const fn fix_copy(
 ) -> (&'static str, &'static str, &'static str, &'static str) {
     match (fix, loc) {
         (HomeFix::AudioXrunGuard, UiLocale::ZhCn) => (
-            "开启防爆音护盾",
-            "将为高采样率 USB 声卡写入缓冲保护配置并重启 PipeWire 音频服务，正在播放的声音会短暂中断约一秒。",
-            "开启护盾",
-            "防爆音护盾已开启。",
+            "查看 USB 音频缓冲规则",
+            "仅为缓冲不足的高采样率 USB 输出添加规则。音频服务下次启动时读取。",
+            "查看规则",
+            "已保存 USB 音频缓冲规则。",
         ),
         (HomeFix::AudioXrunGuard, UiLocale::EnUs) => (
-            "Enable the Anti-Crackle Guard",
-            "Writes buffer headroom rules for high-sample-rate USB audio devices and restarts PipeWire. Playing audio pauses for about one second.",
-            "Enable Guard",
-            "Anti-Crackle Guard enabled.",
+            "Review USB audio headroom",
+            "Add rules only for high-rate USB outputs with low headroom. The service reads them when it next starts.",
+            "Review",
+            "USB audio rules saved.",
         ),
         (HomeFix::HostFirewall, UiLocale::ZhCn) => (
             "启用主机防火墙",

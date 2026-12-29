@@ -4,7 +4,7 @@
 //! - **What this file owns**: `MigratedPerformanceState` (+ `resolved_perf_mode` /
 //!   `resolved_work_mode`), `MigratedPowerState`, `MigratedNightLightState`, and their typed
 //!   serde defaults.
-//! - **Explicitly does NOT own**: Filesystem I/O (`loader.rs`), runtime PPD/VRR/PipeWire
+//! - **Explicitly does NOT own**: Filesystem I/O (`loader.rs`), runtime PPD/VRR
 //!   switching (`niridesk-shell`), or night-light color temperature actuation.
 //! - **Safety & degradation invariants**: Unknown mode slugs fall back cleanly to
 //!   `PerfMode::Balanced`; missing JSON fields fall back to conservative defaults.
@@ -22,7 +22,8 @@ pub struct MigratedPerformanceState {
     pub auto_dynamic: bool,
     #[serde(default = "default_true")]
     pub gaming_vrr: bool,
-    #[serde(default = "default_true")]
+    /// Legacy round-trip field only. Performance modes never touch the global audio buffer.
+    #[serde(default)]
     pub gaming_low_latency_audio: bool,
     #[serde(default = "default_true")]
     pub gaming_auto_dnd: bool,
@@ -45,7 +46,7 @@ impl Default for MigratedPerformanceState {
             work_mode: "balanced".into(),
             auto_dynamic: true,
             gaming_vrr: true,
-            gaming_low_latency_audio: true,
+            gaming_low_latency_audio: false,
             gaming_auto_dnd: true,
             gaming_mute_wallpaper: true,
             gaming_pause_wallpaper: true,

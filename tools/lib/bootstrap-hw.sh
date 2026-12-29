@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Hardware, distro, optional repository and USB audio discovery helpers for `bootstrap.sh`.
+# Hardware, distro and optional repository discovery helpers for `bootstrap.sh`.
 #
 # Responsibility:
 #   - Read-only probing of distro metadata, CPU topology & microcode vendor, `[multilib]` status,
-#     PCI GPU vendors/drivers (Intel/AMD/NVIDIA/VM), laptop battery/backlight/Bluetooth,
-#     and high-sample-rate (>= 96 kHz) USB audio DACs. No service or firewall queries.
+#     PCI GPU vendors/drivers (Intel/AMD/NVIDIA/VM), battery/backlight and Bluetooth.
+#     No audio device, service or firewall queries.
 # Boundaries:
 #   - Sourced library only; read-only probes never call `sudo` or modify system files.
 # shellcheck disable=SC2034,SC2154
@@ -258,39 +258,12 @@ HAS_BACKLIGHT=false
 HAS_BLUETOOTH=false
 HW_PERIPHERAL_PACKAGES=()
 
-# Parallel arrays describing forced >= 96 kHz USB playback devices discovered from ALSA stream0.
-HIGH_RATE_USB_LONGNAMES=()
-HIGH_RATE_USB_MIN_RATES=()
-HIGH_RATE_USB_MAX_RATES=()
-HIGH_RATE_USB_HEADROOMS=()
-HIGH_RATE_USB_PERIODS=()
-MULTIRATE_USB_NOTES=()
-
-compute_usb_audio_guard_params() {
-    local rate="$1"
-    if (( rate < 96000 )); then
-        printf '0|0'
-    elif (( rate <= 176400 )); then
-        printf '1024|512'
-    elif (( rate <= 256000 )); then
-        printf '2048|1024'
-    else
-        printf '4096|2048'
-    fi
-}
-
-detect_peripherals_and_audio() {
+detect_peripheral_packages() {
     IS_LAPTOP_OR_BACKLIGHT=false
     HAS_BATTERY=false
     HAS_BACKLIGHT=false
     HAS_BLUETOOTH=false
     HW_PERIPHERAL_PACKAGES=()
-    HIGH_RATE_USB_LONGNAMES=()
-    HIGH_RATE_USB_MIN_RATES=()
-    HIGH_RATE_USB_MAX_RATES=()
-    HIGH_RATE_USB_HEADROOMS=()
-    HIGH_RATE_USB_PERIODS=()
-    MULTIRATE_USB_NOTES=()
 
     local entry
     for entry in /sys/class/power_supply/BAT*; do
@@ -331,50 +304,4 @@ detect_peripherals_and_audio() {
             fi
         done
     fi
-    # Probe ALSA USB audio playback rate bounds from /proc/asound/card*/stream0.
-    local stream_file parsed longname min_rate max_rate guard_pair headroom period
-    for stream_file in /proc/asound/card*/stream0; do
-        [[ -r "${stream_file}" ]] || continue
-        parsed="$(LC_ALL=C awk '
-            NR == 1 {
-                longname = $0
-                sub(/[[:space:]]*:[[:space:]]*USB Audio[[:space:]]*$/, "", longname)
-                gsub(/^[[:space:]]+|[[:space:]]+$/, "", longname)
-                next
-            }
-            /^Playback:/ { in_pb = 1; next }
-            /^Capture:/  { in_pb = 0; next }
-            in_pb && /^[[:space:]]*Rates:/ {
-                line = $0
-                sub(/^[[:space:]]*Rates:[[:space:]]*/, "", line)
-                n = split(line, tok, /[^0-9]+/)
-                for (i = 1; i <= n; i++) {
-                    if (tok[i] ~ /^[0-9]+$/ && (tok[i] + 0) >= 8000) {
-                        r = tok[i] + 0
-                        if (min_r == 0 || r < min_r) min_r = r
-                        if (r > max_r) max_r = r
-                    }
-                }
-            }
-            END {
-                if (longname != "" && min_r > 0) {
-                    printf "%s\t%d\t%d\n", longname, min_r, max_r
-                }
-            }
-        ' "${stream_file}" 2>/dev/null || true)"
-        [[ -n "${parsed}" ]] || continue
-        IFS=$'\t' read -r longname min_rate max_rate <<< "${parsed}"
-        if [[ "${min_rate}" =~ ^[0-9]+$ ]] && (( min_rate >= 96000 )); then
-            guard_pair="$(compute_usb_audio_guard_params "${min_rate}")"
-            headroom="${guard_pair%%|*}"
-            period="${guard_pair##*|}"
-            HIGH_RATE_USB_LONGNAMES+=("${longname}")
-            HIGH_RATE_USB_MIN_RATES+=("${min_rate}")
-            HIGH_RATE_USB_MAX_RATES+=("${max_rate}")
-            HIGH_RATE_USB_HEADROOMS+=("${headroom}")
-            HIGH_RATE_USB_PERIODS+=("${period}")
-        elif [[ "${max_rate}" =~ ^[0-9]+$ ]] && (( max_rate >= 96000 )); then
-            MULTIRATE_USB_NOTES+=("${longname} (${min_rate}..${max_rate} Hz)")
-        fi
-    done
 }

@@ -168,8 +168,10 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
                             serde_json::to_string_pretty(&serde_json::json!({
                                 "mode": snap.perf_mode.as_slug(),
                                 "auto_enabled": snap.perf_auto,
-                                "ppd_profile": snap.perf_mode.ppd_profile(),
-                                "pipewire_quantum": snap.perf_mode.pipewire_quantum(),
+                                "requested_ppd_profile": snap.perf_mode.ppd_profile(),
+                                // A mode selection is not evidence of daemon or audio state.
+                                "ppd_profile": null,
+                                "pipewire_quantum": null,
                             }))
                             .unwrap_or_default()
                         );

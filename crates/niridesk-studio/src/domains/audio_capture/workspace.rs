@@ -183,7 +183,7 @@ pub fn build_audio_capture_domain(
 
     // Sub-tab 2 ("mixer"): PipeWire Clock Quantum + Anti-Crackle Guard + Per-App Mixer
     let quantum_guard_card =
-        mixer_guard::build_quantum_guard_card(runtime, initial, coord, &shared, loc);
+        mixer_guard::build_quantum_guard_card(runtime, coord, loc);
     coord.register_card_in_subtab(
         "audio-input-quantum",
         &pane.switch_to,

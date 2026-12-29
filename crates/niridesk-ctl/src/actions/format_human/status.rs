@@ -13,17 +13,15 @@ use niridesk_ipc::{ShellStateSnapshot, UiLocale};
 pub fn format_perf_status_human(snap: &ShellStateSnapshot, locale: UiLocale) -> String {
     match locale {
         UiLocale::ZhCn => format!(
-            "性能模式：{}，自动游戏识别：{}，PipeWire 周期：{}",
+            "性能模式：{}，自动游戏识别：{}",
             snap.perf_mode.label(UiLocale::ZhCn),
             if snap.perf_auto { "开启" } else { "关闭" },
-            snap.perf_mode.pipewire_quantum()
         ),
         UiLocale::EnUs => format!(
-            "Performance mode: {} (auto={}, ppd={}, quantum={})",
+            "Performance mode: {} (auto={}, requested profile={})",
             snap.perf_mode.label(UiLocale::EnUs),
             snap.perf_auto,
             snap.perf_mode.ppd_profile(),
-            snap.perf_mode.pipewire_quantum()
         ),
     }
 }

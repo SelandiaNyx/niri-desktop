@@ -17,6 +17,8 @@ pub const PA_VOLUME_MAX: u32 = u32::MAX / 2;
 pub const PA_VOLUME_INVALID: u32 = u32::MAX;
 pub const PA_INVALID_INDEX: u32 = u32::MAX;
 
+// pulse/def.h, pa_context_flags_t. A missing server is not a start request.
+pub const PA_CONTEXT_NOAUTOSPAWN: c_int = 0x0001;
 pub const PA_CONTEXT_READY: c_int = 4;
 pub const PA_CONTEXT_FAILED: c_int = 5;
 pub const PA_CONTEXT_TERMINATED: c_int = 6;

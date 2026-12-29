@@ -109,10 +109,10 @@
   - 内核与模块页可查看当前模块、编辑下次开机的加载和屏蔽规则，以及独立的用户会话变量。操作不会主动加载或卸载模块。
   - 「软件包配置变更」只统计候选文件。部分扫描显示下界或未知。点击普通文件后可切换差异和两份全文。可增补时，在候选全文下确认并授权。原文件中的手写行须全部保留，候选不会删除。提交后可以预览和撤销。其他人已编辑时，重新对比后再决定。
   - **深化 7 层健康体检 (`health_audit/`) 与便携 `.tar.gz` 迁移包 (`arch_mirrors_bundle/`)**：Layer 6 纳入 `/etc/*.pacnew`/`.pacsave` 残余审计，Layer 7 纳入 `conf/{custom-window-rules,custom-binds,render-guard}.kdl` 结构校验及 `60`/`61` 会话环境 drop-in 校验；**恢复出厂默认 (`restore_factory_defaults_transactional`)** 保留全部硬件与自定义守卫文件；Sub-tab 4 的 `configs-portable-bundle` 支持按显式白名单导出可移植 `.tar.gz`（排除机器专属显示器/渲染守卫、`shell.db`/密钥与 `/etc`），导入前执行双阶段 `tar -tzf`/`-tzvf` 防 Tar-Slip/符号链接审查、`0700` 暂存、全树 `niri validate -c` 与 `config-backups/` 自动快照。
-- **高采样率 USB、游戏音频防爆音护盾与 PipeWire 回声消除（Domain 4 `AudioCapture`）**：
-  - `crates/niridesk-sys/src/audio_guard/` 动态探测 `>= 96 kHz` USB ALSA 播放节点，生成独立用户 drop-in `~/.config/wireplumber/wireplumber.conf.d/51-niridesk-usb-audio-guard.conf` 等比放大 `api.alsa.headroom` / `period-size`（保持 `~10.67 ms` 余量而不触碰 `48 kHz` 设备），并在 `~/.config/pipewire/pipewire-pulse.conf.d/51-niridesk-wine-audio.conf` 为 Wine/游戏设置 `512/48000` 安全缓冲地板。
-  - `crates/niridesk-sys/src/audio_profiles/` 负责动态声卡配置文件/蓝牙编码切换与隔离 drop-in `~/.config/pipewire/pipewire.conf.d/52-niridesk-echo-cancel.conf`（WebRTC 回声消除/降噪，内置 `flags = [ ifexists nofail ]`）。
-  - 若需临时排查，可在 Studio 一键关闭或直接移除对应独立 drop-in，完全不影响 PipeWire 主进程与其他音频配置。
+- **音频卡顿与回声**。在 Studio 的音频页打开混音与缓冲设置，分别查看当前会话和下次启动时的设置。
+  - 点击“读取缓冲”查看本次会话的配置。选择“自动”会清除现有的强制帧数。更大的值可能增加延迟，界面给出的是单个缓冲周期的估算。需要恢复时，在当前窗口内点撤销。若服务或设置已经变化，请先重新读取。
+  - 刷新高采样率 USB 输出时，仅显示能够核实的设备。断流次数未知表示没有取得可归属的计数。拔插设备、升级固件或更换同名设备后，请重新核对已保存的目标。PulseAudio 的缓冲下限会影响所有使用这个接口的应用。
+  - USB、PulseAudio 和回声消除分别保存、分别撤销。服务下次启动时才会读取这些设置，正在进行的通话不会被 Studio 主动中断。若文件包含手写内容，Studio 会保留原文并停用模板覆盖。
 - **网络代理、`/etc/hosts` 隔离区块与个性化窗口规则（Domain 5 & Domain 9）**：
   - 停用代理只移除 `60-niridesk-proxy.conf` 中的代理变量。用户环境变量卡片管理 `61-niridesk-user-env.conf`。两处均保留注释与其他设置，撤销会核对当前文件和原目录。若曾另行编辑，请先刷新。重新登录后再检查新启动的用户服务，其他配置文件可能覆盖相同变量。
   - `window_rules/` 将 Studio 定制的单应用窗口规则隔离写回 `niri/conf/custom-window-rules.kdl`（全树 `niri validate -c` 门禁，不影响 `windows.kdl` 与 `window-rules-games.kdl`）。

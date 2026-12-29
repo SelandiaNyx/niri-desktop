@@ -79,7 +79,7 @@ fn perf_and_record_status_format_all_modes_in_both_locales() {
             let en = format_perf_status_human(&snap, UiLocale::EnUs);
             assert!(zh.contains(mode.label(UiLocale::ZhCn)));
             assert!(zh.contains(if auto { "开启" } else { "关闭" }));
-            assert!(zh.contains(&mode.pipewire_quantum().to_string()));
+            assert!(!zh.contains("PipeWire") && !en.contains("quantum"));
             assert!(en.contains(mode.label(UiLocale::EnUs)));
             assert!(en.contains(&format!("auto={auto}")));
             assert!(en.contains(mode.ppd_profile()));

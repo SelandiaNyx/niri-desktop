@@ -4,11 +4,11 @@
 //! - **Submodule layout**:
 //!   - `cards/` — Bus/codec classification, identifier validation, JSON parser, and `libpulse`
 //!     card enumeration / profile switching.
-//!   - `echo_cancel.rs` — Isolated `52-niridesk-echo-cancel.conf` WebRTC drop-in renderer/parser/
-//!     writer, PipeWire plugin & EasyEffects read-only detectors, and `try-restart` applier.
+//!   - `echo_cancel.rs` — Isolated `52-niridesk-echo-cancel.conf` renderer/parser
+//!     and read-only plugin, source and EasyEffects detection.
 //!   - `tests.rs` — Unit tests for cards JSON, Bluetooth codecs, validation, and drop-in roundtrips.
 //! - **Does NOT own**: Sink/source/stream volume mixing or quantum control (`audio/`), nor
-//!   WirePlumber USB high-sample-rate & Wine buffer floor guards (`audio_guard.rs`).
+//!   writes to any of the three guarded files (`audio_guard/review.rs`).
 
 mod cards;
 mod echo_cancel;

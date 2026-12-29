@@ -99,8 +99,7 @@ mod tests;
 use validators::validate_toml_or_ini;
 
 pub(crate) use backups::{
-    create_config_backup_bytes, is_sensitive_etc_path,
-    write_staged_polkit_file,
+    create_config_backup_bytes, is_sensitive_etc_path, write_staged_polkit_file,
 };
 pub use validators::generate_unified_diff;
 pub(crate) use validators::{
@@ -144,6 +143,19 @@ fn resolve_home_dir_from(home_result: std::io::Result<PathBuf>, xdg_config_dir: 
 }
 
 impl ConfigFilesManager {
+    /// Offline audio tests must never discover a real home, XDG root or
+    /// host user account, including while constructing their manager.
+    #[cfg(test)]
+    pub(crate) fn isolated_audio_manager(root: &Path) -> Self {
+        Self {
+            niri_dir: root.join("niri"),
+            xdg_config_dir: root.to_owned(),
+            home_dir: root.join("home"),
+            etc_dir: root.join("etc"),
+            backups_root: root.join("history"),
+        }
+    }
+
     pub fn new(
         niri_dir: impl Into<PathBuf>,
         xdg_config_dir: impl Into<PathBuf>,

@@ -120,7 +120,7 @@ fn sample_usb_sink(rate_hz: u32, headroom: u32) -> UsbAudioSinkGuardInfo {
         current_period_size: 128,
         recommended_headroom: 1024,
         recommended_period_size: 512,
-        xrun_errors: 0,
+        xrun_errors: None,
     }
 }
 
@@ -366,7 +366,7 @@ fn desktop_layer_builders_preserve_severity_tokens_and_purity() {
         wireplumber_conf_path: PathBuf::new(),
         pipewire_pulse_conf_path: PathBuf::new(),
         high_rate_usb_sinks: Vec::new(),
-        total_usb_xruns: 0,
+        total_usb_xruns: None,
     };
     let l3_ok = build_layer3_audio(true, true, "17.0", &empty_audio);
     assert_eq!(l3_ok.severity, AuditSeverity::Ok);
@@ -382,6 +382,13 @@ fn desktop_layer_builders_preserve_severity_tokens_and_purity() {
     let l3_low = build_layer3_audio(true, true, "17.0", &low_usb);
     assert_eq!(l3_low.severity, AuditSeverity::Warn);
     assert!(l3_low.detail_en.contains("high-rate USB headroom: low"));
+
+    let saved = AudioGuardStatus { wireplumber_guard_installed: true, ..low_usb };
+    let pending = build_layer3_audio(true, true, "17.0", &saved);
+    assert_eq!(pending.severity, AuditSeverity::Warn);
+    assert!(pending.detail_en.contains("headroom rule saved"));
+    assert!(!pending.detail_en.contains("high-rate USB headroom: low"));
+    assert_item_text_clean(&pending);
 
     let protected_usb = AudioGuardStatus {
         high_rate_usb_sinks: vec![sample_usb_sink(96_000, 1024)],

@@ -64,8 +64,8 @@ pub(super) fn build_perf_modes_card(
         tr(loc, "四档性能模式与游戏调度", "Performance Profiles & Gaming Schedulers"),
         Some(tr(
             loc,
-            "协同调节处理器能效策略、PipeWire 音频缓冲帧与 Niri VRR 可变刷新率。",
-            "Synchronize processor energy preference, PipeWire low-latency quantum, and Niri VRR.",
+            "选择系统电源偏好。音频缓冲可在音频页单独调整。",
+            "Choose a power preference. Adjust the audio buffer separately in Audio.",
         )),
     );
 
@@ -150,28 +150,19 @@ pub(super) fn build_perf_modes_card(
         t_lbl.set_hexpand(true);
         configure_ellipsize(&t_lbl, 16);
 
-        let q_tag = gtk4::Label::new(Some(&match loc {
-            UiLocale::ZhCn => format!("{} 帧", mode.pipewire_quantum()),
-            UiLocale::EnUs => format!("{}f", mode.pipewire_quantum()),
-        }));
-        q_tag.add_css_class("nd-badge");
-        q_tag.add_css_class("nd-tabular");
-        q_tag.set_valign(gtk4::Align::Center);
+        let icon = gtk4::Image::from_icon_name(match mode {
+            PerfMode::Eco => "power-profile-power-saver-symbolic",
+            PerfMode::Balanced => "power-profile-balanced-symbolic",
+            PerfMode::Performance => "power-profile-performance-symbolic",
+            PerfMode::Gaming => "input-gaming-symbolic",
+        });
+        icon.add_css_class("nd-badge");
+        icon.set_valign(gtk4::Align::Center);
         top.append(&t_lbl);
-        top.append(&q_tag);
+        top.append(&icon);
 
         btn.set_child(Some(&top));
-
-        let full_tip = match loc {
-            UiLocale::ZhCn => format!(
-                "{title} · {} 帧缓冲\n{desc}",
-                mode.pipewire_quantum()
-            ),
-            UiLocale::EnUs => format!(
-                "{title} · {} frames quantum\n{desc}",
-                mode.pipewire_quantum()
-            ),
-        };
+        let full_tip = format!("{title}\n{desc}");
         if runtime.read_only_mode {
             btn.set_sensitive(false);
             btn.set_tooltip_text(Some(&match loc {

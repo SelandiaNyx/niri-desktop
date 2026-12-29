@@ -17,7 +17,6 @@ use std::time::Duration;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::{DaemonRequest, IpcClient, StudioTab, UiLocale};
-use niridesk_sys::{AudioGuardStatus, apply_audio_xrun_guard, probe_audio_xrun_guard_status};
 
 use super::WeakQuickTileWidgets;
 use super::display_sanitize::{WIFI_SSID_MAX_CHARS, format_dnd_toggle_error, sanitize_display_text};
@@ -126,78 +125,23 @@ pub(super) fn wire_bluetooth_tile(
     });
 }
 
-/// Tile 6: Anti-Crackle Guard (live async probe + 1-click toggle).
+/// Tile 6 opens the two independent audio controls. A shortcut cannot
+/// infer which device, clock or client policy the user intends to change.
 pub(super) fn wire_audio_guard_tile(
     tile: &QuickTileWidgets,
-    runtime: &StudioRuntime,
+    _runtime: &StudioRuntime,
     coord: &DomainCoordinator,
     loc: UiLocale,
 ) {
-    let guard_on = Rc::new(Cell::new(false));
-    let render = move |t: &QuickTileWidgets, st: &AudioGuardStatus| {
-        let (kind, txt) = if st.is_enabled() {
-            (BadgeKind::Ok, tr(loc, "已开启", "On"))
-        } else if st.has_underbuffered_high_rate_usb() {
-            (BadgeKind::Warn, tr(loc, "建议开启", "Suggested"))
-        } else {
-            (BadgeKind::Neutral, tr(loc, "已关闭", "Off"))
-        };
-        set_tile_state(t, st.is_enabled(), kind, txt, false);
-    };
-    set_tile_state(
-        tile,
-        false,
-        BadgeKind::Neutral,
-        tr(loc, "检测中", "Checking"),
-        false,
-    );
-    if runtime.read_only_mode {
-        disable_tile_read_only(tile, loc);
-        return;
-    }
-
-    let tile_w = WeakQuickTileWidgets::downgrade(tile);
-    {
-        let probe_tile_w = tile_w.clone();
-        let on_c = Rc::clone(&guard_on);
-        coord.spawn_scoped(runtime, probe_audio_xrun_guard_status(), move |st| {
-            on_c.set(st.is_enabled());
-            if let Some(t) = probe_tile_w.upgrade() {
-                render(&t, &st);
-            }
-        });
-    }
-    let rt = runtime.clone();
-    let coord_c = coord.clone();
-    tile.btn.connect_clicked(move |b| {
-        let want = !guard_on.get();
-        b.set_sensitive(false);
-        let tile_done_w = tile_w.clone();
-        let on_done = Rc::clone(&guard_on);
-        let coord_done = coord_c.clone();
-        coord_c.spawn_scoped(
-            &rt,
-            async move {
-                let res = apply_audio_xrun_guard(want).await.map(|_| ());
-                (res.is_ok(), probe_audio_xrun_guard_status().await)
-            },
-            move |(ok, st)| {
-                on_done.set(st.is_enabled());
-                if let Some(tile_done) = tile_done_w.upgrade() {
-                    tile_done.btn.set_sensitive(true);
-                    render(&tile_done, &st);
-                }
-                coord_done.toast(match (ok, st.is_enabled()) {
-                    (true, true) => tr(loc, "防爆音护盾已开启。", "Anti-Crackle Guard enabled."),
-                    (true, false) => tr(loc, "防爆音护盾已关闭。", "Anti-Crackle Guard disabled."),
-                    (false, _) => tr(
-                        loc,
-                        "防爆音护盾切换失败，可在音频页查看详情。",
-                        "Could not toggle the guard; see the Audio page for details.",
-                    ),
-                });
-            },
-        );
+    set_tile_state(tile, false, BadgeKind::Neutral, tr(loc, "查看设置", "Review"), false);
+    tile.btn.set_tooltip_text(Some(tr(
+        loc,
+        "分别查看 USB 输出和 PulseAudio 缓冲设置",
+        "Review USB output and PulseAudio buffer settings",
+    )));
+    let context = coord.clone();
+    tile.btn.connect_clicked(move |_| {
+        context.navigate_to(StudioTab::AudioCapture, "audio-input-quantum");
     });
 }
 

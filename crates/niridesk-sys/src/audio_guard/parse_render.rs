@@ -91,6 +91,67 @@ pub fn parse_pw_dump_high_rate_usb_sinks(pw_dump_json: &str) -> Vec<UsbAudioSink
         return Vec::new();
     };
 
+    inventory(&items, false)
+}
+
+/// A persistent rule is applied to a node across logins and rate changes.
+/// A negotiated format alone, or the denominator in node.max-latency, is
+/// not evidence that a headset cannot later switch back to 48 kHz.
+fn fixed_rate(info: &Value, rate: u32) -> bool {
+    let Some(items) = info.pointer("/params/EnumFormat").and_then(Value::as_array) else {
+        return false;
+    };
+    let matches = |v: &Value| v.as_u64() == Some(rate.into());
+    !items.is_empty()
+        && items.iter().all(|format| {
+            let Some(advertised) = format.get("rate") else {
+                return false;
+            };
+            if matches(advertised) {
+                return true;
+            }
+            let Some(bounds) = advertised.as_object() else {
+                return false;
+            };
+            bounds
+                .keys()
+                .all(|k| matches!(k.as_str(), "min" | "max" | "default"))
+                && bounds.get("min").is_some_and(matches)
+                && bounds.get("max").is_some_and(matches)
+                && bounds.get("default").is_none_or(matches)
+        })
+}
+
+/// Reject ambiguous names even if only one twin is a high-rate sink: a
+/// name-based WirePlumber rule would also select the other node.
+#[cfg(test)]
+pub(super) fn verified_sinks(input: &str) -> Option<Vec<UsbAudioSinkGuardInfo>> {
+    let Value::Array(items) = serde_json::from_str(input).ok()? else {
+        return None;
+    };
+    checked_nodes(&items)
+}
+
+pub(super) fn checked_nodes(items: &[Value]) -> Option<Vec<UsbAudioSinkGuardInfo>> {
+    if items.len() > 16_384 {
+        return None;
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for item in items {
+        if let Some(name) = item
+            .pointer("/info/props/node.name")
+            .and_then(Value::as_str)
+            && name.starts_with("alsa_output.")
+            && !names.insert(name)
+        {
+            return None;
+        }
+    }
+    let sinks = inventory(items, true);
+    (sinks.len() <= 64).then_some(sinks)
+}
+
+fn inventory(items: &[Value], persistent: bool) -> Vec<UsbAudioSinkGuardInfo> {
     let mut out = Vec::new();
     for item in items {
         if item.get("type").and_then(Value::as_str) != Some("PipeWire:Interface:Node") {
@@ -130,6 +191,19 @@ pub fn parse_pw_dump_high_rate_usb_sinks(pw_dump_json: &str) -> Vec<UsbAudioSink
         let Some((rec_headroom, rec_period)) = compute_usb_headroom_for_rate(hw_rate) else {
             continue;
         };
+        if persistent
+            && (!super::ownership::literal_node(node_name)
+                || props.get("node.name").and_then(Value::as_str) != Some(node_name)
+                || props
+                    .get("device.bus")
+                    .is_some_and(|v| v.as_str() != Some("usb"))
+                || !fixed_rate(info, hw_rate)
+                || json_u32(props, "api.alsa.headroom").is_none()
+                || json_u32(props, "api.alsa.period-size")
+                    .is_none_or(|period| period == 0 || period > rec_period))
+        {
+            continue;
+        }
         let raw_display = props
             .get("node.nick")
             .or_else(|| props.get("alsa.card_name"))
@@ -150,7 +224,7 @@ pub fn parse_pw_dump_high_rate_usb_sinks(pw_dump_json: &str) -> Vec<UsbAudioSink
             current_period_size,
             recommended_headroom: rec_headroom,
             recommended_period_size: rec_period,
-            xrun_errors: 0,
+            xrun_errors: None,
         });
     }
 
@@ -244,7 +318,8 @@ pub fn render_wireplumber_usb_guard_conf(sinks: &[UsbAudioSinkGuardInfo]) -> Str
 }
 
 /// Render universal `pipewire-pulse` drop-in setting a safe `512/48000` (`10.67 ms`) minimum floor
-/// for Wine/Proton/game PulseAudio clients without affecting native PipeWire/JACK apps.
+/// for all PulseAudio clients. Keep the historical template byte-for-byte
+/// so installed files remain recognizable when reviewing or undoing.
 pub fn render_pipewire_pulse_wine_guard_conf() -> String {
     "# Managed by NiriDesk Studio — Universal Wine/Proton/Game PipeWire-Pulse Buffer Floor\n\
      # Prevents PulseAudio clients (e.g. Wine/Wwise) from requesting fragile 128/256 quanta\n\

@@ -63,15 +63,22 @@ pub(super) fn build_layer3_audio(
     audio_guard: &AudioGuardStatus,
 ) -> HealthAuditItem {
     let usb_audio_underbuffered = audio_guard.has_underbuffered_high_rate_usb();
+    // An installed rule and the running graph can differ. Do not offer
+    // another write that would discard rules for disconnected devices.
+    let review_existing = usb_audio_underbuffered && audio_guard.wireplumber_guard_installed;
     let audio_ok = pw_ok && wp_ok && pulse_ver != "unknown" && !usb_audio_underbuffered;
-    let audio_usb_suffix_zh = if usb_audio_underbuffered {
+    let audio_usb_suffix_zh = if review_existing {
+        "，已配置 USB 缓冲规则，当前余量仍偏低"
+    } else if usb_audio_underbuffered {
         "，高采样率 USB 缓冲：偏低"
     } else if !audio_guard.high_rate_usb_sinks.is_empty() {
         "，高采样率 USB 缓冲：已保护"
     } else {
         ""
     };
-    let audio_usb_suffix_en = if usb_audio_underbuffered {
+    let audio_usb_suffix_en = if review_existing {
+        ", USB headroom rule saved, current headroom still low"
+    } else if usb_audio_underbuffered {
         ", high-rate USB headroom: low"
     } else if !audio_guard.high_rate_usb_sinks.is_empty() {
         ", high-rate USB headroom: protected"
@@ -103,13 +110,17 @@ pub(super) fn build_layer3_audio(
             pulse_ver,
             audio_usb_suffix_en
         ),
-        hint_zh: if usb_audio_underbuffered {
+        hint_zh: if review_existing {
+            "可在音频页面核对已有规则与设备。WirePlumber 下次启动时重新读取配置。".to_string()
+        } else if usb_audio_underbuffered {
             "检测到高采样率 USB 音频设备缓冲余量偏低，建议在音频页面开启防爆音保护".to_string()
         } else {
             String::new()
         },
-        hint_en: if usb_audio_underbuffered {
-            "High-sample-rate USB audio sink has <8ms ALSA headroom; enable the Anti-Crackle Guard in Audio & Capture".to_string()
+        hint_en: if review_existing {
+            "Review the existing USB rule and devices. WirePlumber reads the file when it next starts.".to_string()
+        } else if usb_audio_underbuffered {
+            "USB headroom is below 8 ms. Review the high-rate output settings in Audio & Capture.".to_string()
         } else {
             String::new()
         },

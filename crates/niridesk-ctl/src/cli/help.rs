@@ -51,7 +51,7 @@ CAPTURE, HARDWARE, MEDIA & THEMES:
   perf-cycle                            Cycle Eco -> Balanced -> Performance -> Gaming (Mod+Ctrl+P)
   perf-set <eco|balanced|performance|gaming> [manual|auto]
   perf-toggle-auto | perf-restore-auto  Toggle or re-enable automatic game performance mode
-  perf-status                           Print active performance mode & quantum state
+  perf-status                           Print selected performance mode and automatic switching
   idle-toggle                           Toggle Wayland idle inhibitor (Mod+Ctrl+I)
   wallpaper [cycle|set <path>|reload-display]
                                         Cycle playlist, set wallpaper, or reload display prefs (Mod+Ctrl+T)
@@ -116,7 +116,7 @@ NiriDesk 原生桌面命令行控制器
   perf-cycle          循环切换四档性能模式 (Mod+Ctrl+P)
   perf-set            指定性能档位及手动或自动切换模式
   perf-toggle-auto    切换自动游戏性能识别开关 (Mod+Ctrl+Shift+P)
-  perf-status         查询当前性能档位与音频周期
+  perf-status         查询性能档位和自动切换设置
   idle-toggle         切换 Wayland 空闲常亮唤醒锁 (Mod+Ctrl+I)
   wallpaper           切换壁纸、指定路径或重载壁纸显示参数 (Mod+Ctrl+T)
   reload              热重载桌面组件、主题配置与合成器规则 (Mod+Ctrl+R)

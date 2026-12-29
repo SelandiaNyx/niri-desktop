@@ -128,6 +128,7 @@ unsafe impl Send for PulseSession {}
 impl PulseSession {
     pub(crate) fn connect(app_name: &str) -> Result<Self, AudioError> {
         let name_c = cstring_checked(app_name, "app_name")?;
+        let address = crate::audio::endpoint::pulse_address()?;
         // SAFETY: `pa_threaded_mainloop_new()` allocates an owned mainloop.
         let ml = unsafe { pa_threaded_mainloop_new() };
         if ml.is_null() {
@@ -180,8 +181,13 @@ impl PulseSession {
         let session = Self { ml, ctx };
         // SAFETY: Mainloop thread is running and locked; `session` owns `ml` and `ctx` and its
         // `Drop` performs ordered disconnect -> unref -> stop -> free on every exit path.
+        // The verified local server string stays alive for the entire connect call.
         unsafe {
-            if pa_context_connect(session.ctx, ptr::null(), 0, ptr::null()) < 0 {
+            let Some(address) = address.verified() else {
+                pa_threaded_mainloop_unlock(session.ml);
+                return Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into());
+            };
+            if pa_context_connect(session.ctx, address.as_ptr(), PA_CONTEXT_NOAUTOSPAWN, ptr::null()) < 0 {
                 pa_threaded_mainloop_unlock(session.ml);
                 return Err(AudioError::CommandFailed(
                     "pa_context_connect failed".into(),

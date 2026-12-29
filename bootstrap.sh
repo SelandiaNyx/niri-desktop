@@ -5,19 +5,18 @@
 #   - Provides a one-command guided & automated zero-to-desktop installer starting from a
 #     minimal x86_64 Arch Linux (or Arch-based distro: EndeavourOS, CachyOS, Garuda, Manjaro) TTY.
 #   - Dynamically probes CPU microcode vendor, PCI display controllers (Intel/AMD/NVIDIA/VM),
-#     laptop battery/backlight, Bluetooth radios, high-sample-rate (>= 96 kHz) USB audio DACs,
+#     laptop battery/backlight, Bluetooth radios,
 #     and optional repository availability. Firewall and login checks are opt-in.
 #   - Syncs official Arch packages safely via `pacman -Syu --needed` (never `pacman -Sy <pkg>`),
 #     builds & deploys 9 user binaries + user configs via `./control.sh install --no-packages`,
-#     stages user-level audio defaults for the next session and installs fixed system helpers.
+#     creates a missing input method profile and installs fixed system helpers.
 #   - Never changes repositories, device permissions, snapshot policies or Bluetooth
-#     options. Keep the current network manager, service policy and live audio session.
+#     options. Keep the current network manager, service policy, XDG user directories and audio configuration.
 #
 # Managed Targets:
 #   - `/usr/local/bin/niridesk-{greeter,scheduler,admin,accounts}` (0755, no setuid or file capabilities)
 #   - `/etc/greetd/config.toml` & `/etc/greetd/niri-greeter.kdl` (0644, only with `--enable-greeter`)
-#   - `${XDG_CONFIG_HOME:-~/.config}/pipewire/pipewire-pulse.conf.d/51-niridesk-wine-audio.conf`
-#   - `${XDG_CONFIG_HOME:-~/.config}/wireplumber/wireplumber.conf.d/51-niridesk-usb-audio-guard.conf` (if >=96kHz USB sink detected and absent)
+#   - `${XDG_CONFIG_HOME:-~/.config}/fcitx5/profile` (only when absent)
 #
 # Boundaries & Safety Invariants:
 #   - Never runs as raw root (`EUID == 0`) in live mode so Cargo artifacts & XDG dotfiles stay user-owned.
@@ -314,37 +313,10 @@ run_live_bootstrap() {
     "${offline_mode}" && ctl_args+=(--offline)
     "${root}/control.sh" "${ctl_args[@]}"
 
-    # Step 3: User-level PipeWire/WirePlumber XRUN guards & XDG user directories.
-    printf '%s\n' "$(msg_tr '==> Configuring user PipeWire audio guard & XDG directories...' '==> 正在配置用户态 PipeWire 防爆音地板与 XDG 标准目录...')"
-    local audio_changed=false
-    local pulse_conf="${config_home}/pipewire/pipewire-pulse.conf.d/51-niridesk-wine-audio.conf"
-    local pulse_body
-    pulse_body="$(render_pipewire_pulse_wine_conf)"
-    if [[ ! -e "${pulse_conf}" && ! -L "${pulse_conf}" ]]; then
-        atomic_write_user_file "${pulse_conf}" "${pulse_body}"
-        printf '  [wrote] %s\n' "${pulse_conf}"
-        audio_changed=true
-    else
-        printf '  [keep] %s already exists\n' "${pulse_conf}"
-    fi
-
-    if (( ${#HIGH_RATE_USB_LONGNAMES[@]} > 0 )); then
-        local wp_conf="${config_home}/wireplumber/wireplumber.conf.d/51-niridesk-usb-audio-guard.conf"
-        if [[ ! -e "${wp_conf}" && ! -L "${wp_conf}" ]]; then
-            local wp_body
-            wp_body="$(render_wireplumber_usb_guard_conf)"
-            atomic_write_user_file "${wp_conf}" "${wp_body}"
-            printf '  [created] %s\n' "${wp_conf}"
-            audio_changed=true
-        else
-            printf '  [keep] %s already exists\n' "${wp_conf}"
-        fi
-    fi
-
-    if "${audio_changed}"; then
-        printf '  %s\n' "$(msg_tr 'New audio defaults apply at the next login. The current audio session remains active.' '新音频设置将在下次登录时生效，当前音频会话保持运行。')"
-    fi
-
+    # Step 3: Keep the current audio session and all drop-ins intact. Only
+    # Studio can review a specific change and provide the matching undo.
+    # User folder creation belongs to the desktop's XDG login service. A
+    # manual update can redirect temporarily unavailable folders to HOME.
     if command -v fcitx5 >/dev/null 2>&1; then
         local fcitx_profile="${config_home}/fcitx5/profile"
         if [[ ! -e "${fcitx_profile}" && ! -L "${fcitx_profile}" ]]; then
@@ -356,11 +328,6 @@ run_live_bootstrap() {
         else
             printf '  [keep] %s already exists\n' "${fcitx_profile}"
         fi
-    fi
-
-    if command -v xdg-user-dirs-update >/dev/null 2>&1; then
-        xdg-user-dirs-update || true
-        printf '  [ok] xdg-user-dirs-update completed\n'
     fi
 
     # Step 4: Refresh sudo credentials after Rust LTO build and apply system templates.
@@ -384,7 +351,7 @@ run_live_bootstrap() {
     printf '========================================================================\n'
     printf '  - Binaries:   %s/{niridesk-shell,niridesk-studio,niridesk-ctl,...}\n' "${bin_home}"
     printf '  - Greeter:    %s\n' "${greeter_note}"
-    printf '  - Chinese IME: fcitx5 + fcitx5-rime (Wayland text-input-v3 ready)\n'
+    printf '  - %s\n' "$(msg_tr 'Review audio and input methods in Studio.' '可在控制中心审阅音频设置与输入法。')"
     if [[ ":${PATH}:" != *":${bin_home}:"* ]]; then
         printf '  - PATH Note:  Add %s to your shell PATH if needed (e.g. fish_add_path %s)\n' "${bin_home}" "${bin_home}"
     fi
@@ -420,7 +387,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     detect_cpu_info
     detect_multilib_state
     detect_gpu_info
-    detect_peripherals_and_audio
+    detect_peripheral_packages
     build_package_plan
 
     print_bootstrap_plan

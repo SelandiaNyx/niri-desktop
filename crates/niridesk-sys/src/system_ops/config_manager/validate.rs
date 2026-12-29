@@ -61,7 +61,13 @@ impl ConfigFilesManager {
             "app.zed" => return validate_jsonc_text(text),
             "app.pipewire_echo_cancel"
             | "app.wireplumber_usb_guard"
-            | "app.pipewire_pulse_wine_guard" => return validate_spa_json_text(text),
+            | "app.pipewire_pulse_wine_guard" => {
+                validate_spa_json_text(text)?;
+                if !crate::audio_guard::allowed_audio_content(&entry.id, Some(text)) {
+                    return Err(SystemOpsError::Validation("unrecognized audio rule".into()));
+                }
+                return Ok(());
+            }
             "app.fish" => return script("fish", &["--no-config", "--no-execute"], text).await,
             "app.bashrc" => return script("bash", &["--noprofile", "--norc", "-n"], text).await,
             "app.nvim" => return script("luac", &["-p"], text).await,

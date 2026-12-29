@@ -13,6 +13,7 @@
 //!   screenshots/recording/OCR (`capture_record/`, `ocr_colors/`).
 
 mod formatters;
+mod clock_view;
 mod quantum_card;
 mod stream_mixer;
 #[cfg(test)]
