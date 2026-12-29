@@ -109,7 +109,6 @@ pub(super) fn wire_clipboard_category_filters(
                 &prev_c,
                 borrowed.first(),
                 None,
-                None,
                 OmniMode::Clipboard,
                 q_str.is_empty(),
                 l,
@@ -189,7 +188,6 @@ pub(super) fn wire_row_selection_preview(
                 &prev_ref,
                 selected,
                 None,
-                None,
                 eff_mode,
                 trimmed_q.is_empty(),
                 loc_ref.get(),
@@ -245,7 +243,6 @@ pub(super) fn wire_row_selection_preview(
             render_preview_pane(
                 &prev_r,
                 selected,
-                None,
                 cached_bytes.as_deref(),
                 eff_mode,
                 trimmed_q.is_empty(),

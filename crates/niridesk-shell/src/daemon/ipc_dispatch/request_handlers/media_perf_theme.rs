@@ -218,16 +218,11 @@ pub(super) fn handle_record_color_swatch(
     b: u8,
 ) -> DaemonResponse {
     let guard = rc_coord.borrow();
-    if !guard.model.ephemeral {
-        let json_path = niridesk_sys::default_color_swatches_json_path();
-        let _ = niridesk_sys::record_picked_color_swatch(
-            &guard.model.store,
-            Some(&json_path),
-            r,
-            g,
-            b,
-            255,
-        );
+    if !guard.record_swatch(r, g, b) {
+        return DaemonResponse::Error {
+            code: ErrorCode::SubsystemUnavailable,
+            message: "color swatch queue unavailable".into(),
+        };
     }
     DaemonResponse::Ack {
         message: format!("color_swatch=#{r:02X}{g:02X}{b:02X}"),

@@ -29,6 +29,30 @@ pub(super) enum SelectableItem {
 }
 
 
+/// Offer the privacy marker and text atomically. If GDK refuses the union,
+/// a text-only retry would let clipboard history ingest a verification code.
+fn concealed_text(code: &str) -> gdk4::ContentProvider {
+    let text = gdk4::ContentProvider::for_bytes(
+        "text/plain;charset=utf-8",
+        &glib::Bytes::from(code.as_bytes()),
+    );
+    let marker = gdk4::ContentProvider::for_bytes(
+        niridesk_wayland::clipboard::PASSWORD_MANAGER_HINT_MIME,
+        &glib::Bytes::from_static(b"secret"),
+    );
+    gdk4::ContentProvider::new_union(&[text, marker])
+}
+
+#[test]
+fn otp_provider_always_offers_a_concealed_selection() {
+    crate::run_on_gtk_test_thread(|| {
+        if !crate::init_gtk_test_display() { return; }
+        let formats = concealed_text("012345").formats();
+        assert!(formats.contain_mime_type("text/plain;charset=utf-8"));
+        assert!(formats.contain_mime_type(niridesk_wayland::clipboard::PASSWORD_MANAGER_HINT_MIME));
+    });
+}
+
 /// Build a reusable 1-click OTP / 2FA code copy pill for both floating Toasts and Drawer cards.
 ///
 /// The static action verb (`"复制"` / `"Copy"`) remains subject to single-language copy auditing
@@ -69,29 +93,22 @@ pub(crate) fn build_otp_copy_button(code: &str, loc: UiLocale, focusable: bool) 
         }
     });
     btn.connect_clicked(move |_| {
-        if let Some(display) = gdk4::Display::default() {
-            let text_provider = gdk4::ContentProvider::for_bytes(
-                "text/plain;charset=utf-8",
-                &glib::Bytes::from(secret.as_bytes()),
-            );
-            let secret_hint = gdk4::ContentProvider::for_bytes(
-                "x-kde-passwordManagerHint",
-                &glib::Bytes::from_static(b"secret"),
-            );
-            let union_provider = gdk4::ContentProvider::new_union(&[text_provider, secret_hint]);
-            if display.clipboard().set_content(Some(&union_provider)).is_err() {
-                display.clipboard().set_text(&secret);
-            }
-        }
+        let copied = gdk4::Display::default().is_some_and(|display| {
+            let clipboard = display.clipboard();
+            let provider = concealed_text(&secret);
+            clipboard.set_content(Some(&provider)).is_ok()
+                && clipboard.is_local()
+                && clipboard.content().as_ref() == Some(&provider)
+        });
         let prev = revert_timer.borrow_mut().take();
         if let Some(src) = prev {
             src.remove();
         }
         if let Some(b) = btn_weak.upgrade() {
-            b.add_css_class("active");
+            if copied { b.add_css_class("active"); } else { b.remove_css_class("active"); }
         }
         if let Some(v) = verb_weak.upgrade() {
-            v.set_text(tr(loc, "已复制", "Copied"));
+            v.set_text(if copied { tr(loc, "已复制", "Copied") } else { tr(loc, "复制失败", "Copy failed") });
         }
         let bw = btn_weak.clone();
         let vw = verb_weak.clone();

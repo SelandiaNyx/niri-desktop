@@ -69,6 +69,7 @@ impl FocusTimerRuntime {
         let _ = self.ui_tx.send(UiEvent::DbusNotificationArrived {
             notif: Box::new(notif),
             assigned_id: FOCUS_TIMER_NOTIF_EXT_ID,
+            lease: Default::default(),
         });
     }
 

@@ -1,9 +1,9 @@
-//! Single-flight lazy app icon queue, startup prewarming, bounded path cache (positive + negative),
+//! Single-flight lazy app icon queue, bounded path cache (positive + negative),
 //! atomic decode concurrency guard, and desktop app icon cache sync for `OmniRaySurface`.
 //!
 //! - **What this file owns**: [`enqueue_missing_lazy_icons`], bounded process-wide icon path
 //!   caching, atomic single-flight decode permit limiting `libglycin-2` worker thread bursts,
-//!   `prewarm_app_icons`, `schedule_lazy_icons_for_items`, and `sync_desktop_apps_icons`.
+//!   `schedule_lazy_icons_for_items`, and `sync_desktop_apps_icons`.
 //! - **Does NOT own**: Prefix scans (`async_probes.rs`), result list building (`mod.rs`), or
 //!   raw file/SVG decoding (`list_rendering/listbox_and_icons.rs`).
 
@@ -17,7 +17,7 @@ use glib::object::Cast;
 use niridesk_sys::DesktopAppEntry;
 use super::super::OmniRaySurface;
 use super::super::list_rendering::{
-    decode_icon_bitmap_from_path, rasterize_app_icon_texture, resolve_app_icon_path,
+    decode_icon_bitmap_from_path, resolve_app_icon_path,
     texture_from_decoded_bitmap,
 };
 use super::super::query_engine::{APP_ICON_CACHE_CAP, OmniItem};
@@ -177,12 +177,6 @@ fn global_icon_path_cache() -> &'static Mutex<IconPathCache<CachedIconBitmap>> {
     CACHE.get_or_init(|| Mutex::new(IconPathCache::new(APP_ICON_CACHE_CAP, MAX_FAILED_APP_ICONS)))
 }
 
-fn lookup_cached_icon_path(path: &Path) -> PathCacheLookup<CachedIconBitmap> {
-    global_icon_path_cache()
-        .lock()
-        .map_or(PathCacheLookup::Miss, |guard| guard.lookup(path))
-}
-
 fn insert_failed_name(failed: &mut HashSet<String>, icon_name: String) {
     if failed.len() < MAX_FAILED_APP_ICONS {
         failed.insert(icon_name);
@@ -193,26 +187,24 @@ fn insert_failed_name(failed: &mut HashSet<String>, icon_name: String) {
 /// `APP_ICON_CACHE_CAP`. Returns the number of newly queued icon names.
 pub(in crate::surfaces::omniray) fn enqueue_missing_lazy_icons(
     items: &[OmniItem],
-    cached_len: usize,
+    apps: &[DesktopAppEntry],
     is_cached: impl Fn(&str) -> bool,
     failed: &HashSet<String>,
     queue: &mut VecDeque<String>,
     queued: &mut HashSet<String>,
 ) -> usize {
-    if cached_len >= APP_ICON_CACHE_CAP {
-        return 0;
-    }
     let mut added = 0usize;
     for item in items {
-        if cached_len + queue.len() >= APP_ICON_CACHE_CAP {
+        if queue.len() >= APP_ICON_CACHE_CAP {
             break;
         }
-        let OmniItem::App(app) = item else {
-            continue;
+        let icon = match item {
+            OmniItem::App(app) => app.icon.as_deref(),
+            OmniItem::Window(window) => window.app_id.as_deref()
+                .and_then(|id| super::super::query_engine::resolve_window_icon(id, apps)),
+            _ => None,
         };
-        let Some(icon_name) = app.icon.as_deref() else {
-            continue;
-        };
+        let Some(icon_name) = icon else { continue };
         if icon_name.is_empty()
             || icon_name.ends_with("-symbolic")
             || icon_name.chars().any(|c| c.is_control() || is_bidi_format_char(c) || (!c.is_ascii() && c.is_whitespace()))
@@ -230,90 +222,19 @@ pub(in crate::surfaces::omniray) fn enqueue_missing_lazy_icons(
     added
 }
 impl OmniRaySurface {
-    pub(crate) fn prewarm_app_icons(&self, apps: &[DesktopAppEntry]) {
-        {
-            let mut known = self.known_app_icons.borrow_mut();
-            known.clear();
-            for app in apps {
-                if let Some(icon_name) = app.icon.as_deref()
-                    && !icon_name.is_empty()
-                    && !icon_name.ends_with("-symbolic")
-                {
-                    known.insert(icon_name.to_string());
-                }
-            }
-        }
-        let Some(display) = gdk4::Display::default() else {
-            return;
-        };
-        let theme = gtk4::IconTheme::for_display(&display);
-        let mut cache = self.app_icon_cache.borrow_mut();
-        let mut failed = self.failed_app_icons.borrow_mut();
-        let mut local_paths: HashMap<PathBuf, gdk4::Texture> = HashMap::new();
-        for app in apps {
-            if cache.len() >= APP_ICON_CACHE_CAP {
-                break;
-            }
-            let Some(icon_name) = app.icon.as_deref() else {
-                continue;
-            };
-            if icon_name.is_empty()
-                || icon_name.ends_with("-symbolic")
-                || cache.contains_key(icon_name)
-                || failed.contains(icon_name)
-            {
-                continue;
-            }
-            let Some(path) = resolve_app_icon_path(&theme, icon_name) else {
-                insert_failed_name(&mut failed, icon_name.to_string());
-                continue;
-            };
-            if let Some(tex) = local_paths.get(&path) {
-                cache.insert(icon_name.to_string(), tex.clone());
-                continue;
-            }
-            match lookup_cached_icon_path(&path) {
-                PathCacheLookup::Hit(bmp) => {
-                    let tex = bmp.into_texture();
-                    local_paths.insert(path, tex.clone());
-                    cache.insert(icon_name.to_string(), tex);
-                }
-                PathCacheLookup::Failed => {
-                    insert_failed_name(&mut failed, icon_name.to_string());
-                }
-                PathCacheLookup::Miss => {
-                    let Some(_permit) = InFlightPermit::try_acquire(
-                        &IN_FLIGHT_ICON_DECODES,
-                        MAX_CONCURRENT_ICON_DECODES,
-                    ) else {
-                        // Leave uncached so the lazy off-thread queue handles it once free.
-                        continue;
-                    };
-                    if let Some(tex) = rasterize_app_icon_texture(&theme, icon_name) {
-                        local_paths.insert(path, tex.clone());
-                        cache.insert(icon_name.to_string(), tex);
-                    } else {
-                        if let Ok(mut guard) = global_icon_path_cache().lock() {
-                            guard.insert_negative(path);
-                        }
-                        insert_failed_name(&mut failed, icon_name.to_string());
-                    }
-                }
-            }
-        }
-    }
-    /// Lazily decode queued app icons off the GTK main thread via `gio::spawn_blocking` using a
-    /// generation guard, bounded path cache, and atomic in-flight permit so rapid open/close
-    /// bursts never stack concurrent `libglycin-2` decoders or stall IPC dispatch.
-    pub(super) fn schedule_lazy_icons_for_items(&self, items: &[OmniItem]) {
+    /// Follow the current results only. The FIFO cache evicts old textures
+    /// independently, so the 65th distinct application can still load.
+    pub(super) fn schedule_lazy_icons_for_items(&self, items: &[OmniItem], apps: &[DesktopAppEntry]) {
         {
             let cache = self.app_icon_cache.borrow();
             let failed = self.failed_app_icons.borrow();
             let mut queue = self.lazy_icon_queue.borrow_mut();
             let mut queued = self.lazy_icon_queued.borrow_mut();
+            queue.clear();
+            queued.clear();
             enqueue_missing_lazy_icons(
                 items,
-                cache.len(),
+                apps,
                 |name| cache.contains_key(name),
                 &failed,
                 &mut queue,
@@ -340,30 +261,21 @@ impl OmniRaySurface {
                     queued_rc.borrow_mut().clear();
                     break;
                 };
-                let (next_icon, cache_full) = {
+                let next_icon = {
                     let cache = cache_rc.borrow();
-                    if cache.len() >= APP_ICON_CACHE_CAP {
-                        (None, true)
-                    } else {
-                        let failed = failed_rc.borrow();
-                        let mut queue = queue_rc.borrow_mut();
-                        let mut queued = queued_rc.borrow_mut();
-                        let mut picked = None;
-                        while let Some(name) = queue.pop_front() {
-                            queued.remove(&name);
-                            if !cache.contains_key(&name) && !failed.contains(&name) {
-                                picked = Some(name);
-                                break;
-                            }
+                    let failed = failed_rc.borrow();
+                    let mut queue = queue_rc.borrow_mut();
+                    let mut queued = queued_rc.borrow_mut();
+                    let mut picked = None;
+                    while let Some(name) = queue.pop_front() {
+                        queued.remove(&name);
+                        if !cache.contains_key(&name) && !failed.contains(&name) {
+                            picked = Some(name);
+                            break;
                         }
-                        (picked, false)
                     }
+                    picked
                 };
-                if cache_full {
-                    queue_rc.borrow_mut().clear();
-                    queued_rc.borrow_mut().clear();
-                    break;
-                }
                 let Some(icon_name) = next_icon else {
                     break;
                 };
@@ -373,20 +285,6 @@ impl OmniRaySurface {
                     insert_failed_name(&mut failed_rc.borrow_mut(), icon_name);
                     continue;
                 };
-                match lookup_cached_icon_path(&path) {
-                    PathCacheLookup::Hit(bmp) => {
-                        let mut cache = cache_rc.borrow_mut();
-                        if cache.len() < APP_ICON_CACHE_CAP {
-                            cache.insert(icon_name, bmp.into_texture());
-                        }
-                        continue;
-                    }
-                    PathCacheLookup::Failed => {
-                        insert_failed_name(&mut failed_rc.borrow_mut(), icon_name);
-                        continue;
-                    }
-                    PathCacheLookup::Miss => {}
-                }
                 let Some(permit) =
                     InFlightPermit::try_acquire(&IN_FLIGHT_ICON_DECODES, MAX_CONCURRENT_ICON_DECODES)
                 else {
@@ -433,16 +331,10 @@ impl OmniRaySurface {
                 }
                 match outcome {
                     Some((Some(cached), _)) => {
-                        let mut cache = cache_rc.borrow_mut();
-                        if cache.len() < APP_ICON_CACHE_CAP {
-                            cache.insert(icon_name, cached.into_texture());
-                        }
+                        cache_rc.borrow_mut().publish(icon_name, cached.into_texture());
                     }
                     Some((None, Some(bmp))) => {
-                        let mut cache = cache_rc.borrow_mut();
-                        if cache.len() < APP_ICON_CACHE_CAP {
-                            cache.insert(icon_name, texture_from_decoded_bitmap(bmp));
-                        }
+                        cache_rc.borrow_mut().publish(icon_name, texture_from_decoded_bitmap(bmp));
                     }
                     Some((None, None)) => insert_failed_name(&mut failed_rc.borrow_mut(), icon_name),
                     None => {}
@@ -450,10 +342,6 @@ impl OmniRaySurface {
             }
             if active_gen_rc.get() == cur_gen {
                 active_gen_rc.set(0);
-                if cache_rc.borrow().len() >= APP_ICON_CACHE_CAP {
-                    queue_rc.borrow_mut().clear();
-                    queued_rc.borrow_mut().clear();
-                }
             }
         });
     }
@@ -461,24 +349,7 @@ impl OmniRaySurface {
     /// (e.g. after `pacman -S` / Flatpak install/removal), pruning uninstalled icons without
     /// eagerly rasterizing icons offscreen before Omni-Ray is opened.
     pub(crate) fn sync_desktop_apps_icons(&self, apps: &[DesktopAppEntry]) {
-        let mut active_set: HashSet<&str> = HashSet::new();
-        let mut active_ordered: Vec<&str> = Vec::new();
-        for app in apps {
-            if let Some(icon_name) = app.icon.as_deref()
-                && !icon_name.is_empty()
-                && !icon_name.ends_with("-symbolic")
-                && active_set.insert(icon_name)
-            {
-                active_ordered.push(icon_name);
-            }
-        }
-        {
-            let mut known = self.known_app_icons.borrow_mut();
-            known.clear();
-            for k in &active_ordered {
-                known.insert((*k).to_string());
-            }
-        }
+        let active_set = apps.iter().filter_map(|app| app.icon.as_deref()).collect();
         let next = self.lazy_icon_gen.get().wrapping_add(1).max(1);
         self.lazy_icon_gen.set(next);
         self.lazy_icon_active_gen.set(0);

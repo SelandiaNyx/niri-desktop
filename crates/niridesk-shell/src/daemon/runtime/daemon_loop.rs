@@ -90,9 +90,7 @@ fn install_background_timers(
                 }
                 return glib::ControlFlow::Break;
             };
-            if let Err(e) = strong.borrow().model.store.checkpoint_wal_passive() {
-                tracing::warn!(error = %e, "periodic passive SQLite WAL checkpoint failed");
-            }
+            strong.borrow().model.store.port.checkpoint();
             glib::ControlFlow::Continue
         },
     );
@@ -128,10 +126,13 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
         (disk_store, migrated_state)
     };
 
-    let mut initial_model = ShellModel::new(args.ephemeral, store, user_state.clone());
+    let mut initial_model = ShellModel::prepare(args.ephemeral, &store, user_state.clone());
     initial_model.desktop_apps = scan_desktop_apps();
 
     let (ui_tx, ui_rx) = mpsc::unbounded_channel::<UiEvent>();
+    let (port, storage) = crate::state::storage::Service::start(store, ui_tx.clone())
+        .map_err(|err| format!("cannot start shell storage worker: {err}"))?;
+    initial_model.store.port = port;
     let (ipc_tx, ipc_rx) = mpsc::unbounded_channel::<MainLoopIpcCall>();
     let (event_tx, _) = broadcast::channel::<DaemonEvent>(EVENT_BROADCAST_CAP);
     let (quit_tx, quit_rx) = mpsc::unbounded_channel::<()>();
@@ -252,18 +253,6 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
                             let mut sid = slot.borrow_mut().take();
                             remove_source_if_live(&mut sid);
                         }
-                        match coord_quit.try_borrow() {
-                            Ok(guard) => {
-                                if let Err(e) = guard.model.store.checkpoint_wal_passive() {
-                                    tracing::warn!(error = %e, "shutdown passive SQLite WAL checkpoint failed");
-                                }
-                            }
-                            Err(_) => {
-                                tracing::warn!(
-                                    "ShellCoordinator busy during shutdown; skipping final passive WAL checkpoint"
-                                );
-                            }
-                        }
                         let _ = hold_release.borrow_mut().take();
                         app_quit.quit();
                     }
@@ -299,6 +288,7 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
         });
     }
     rt.shutdown_background();
+    storage.shutdown().map_err(str::to_owned)?;
     if exit_code == glib::ExitCode::SUCCESS {
         Ok(())
     } else {

@@ -9,12 +9,13 @@
 //!   inside `SecretBytes` (zeroized across full allocation capacity on drop).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use niridesk_ipc::{
     DockEdge, MediaCommand, OsdPayload, PerfMode, ShellSurface, StudioTab, SurfaceAction, UiLocale,
 };
 use niridesk_sys::{
-    AiCancelHandle, AiChatMessage, AiConnectionSettings, AiStreamEvent, AiWorkspaceConfig,
+    AiStreamEvent, AiWorkspaceConfig,
     AudioSnapshot, BluetoothSnapshot, DesktopAppEntry, GpuLaunchMode, MprisTrackInfo,
     NetworkStatus, NiriLiveState, OcrOutcome, PolkitAuthPrompt, ScreenRecordingResult,
     SniItemSnapshot, SniScrollOrientation, SystemTelemetrySnapshot, TrayMenuNode,
@@ -24,9 +25,22 @@ use niridesk_sys::{
 use super::types::{OmniMode, PowerActionKind, QuickDeckSection, SecretBytes};
 use crate::notifications_dbus::{IncomingDbusNotification, NotificationCloseReason};
 
+/// Saving, loading and undoing are distinct intents. No success is displayed
+/// before a matching worker reply replaces the active workspace.
+#[derive(Clone)]
+pub enum WorkspaceEdit {
+    Save(Box<AiWorkspaceConfig>),
+    Undo,
+    Reload,
+}
+
 /// High-level UI & internal events routed to the GTK4 main-loop coordinator.
 #[derive(Clone)]
 pub enum UiEvent {
+    /// Wake-up only. The non-cloneable callback remains in the bounded storage port.
+    StorageReady,
+    ClipboardUnavailable,
+    AutoPasteSkipped,
     // Surface visibility & navigation
     Surface { surface: ShellSurface, action: SurfaceAction },
     OpenOmni(OmniMode),
@@ -121,6 +135,8 @@ pub enum UiEvent {
         auto_paste: bool,
     },
     LoadClipboardPreview(i64),
+    ExpandSnippet { key: String, template: String },
+    EditSnippet(niridesk_sys::apps_and_store::SnippetCommand),
     TogglePinClipboard { row_id: i64, pinned: bool },
     DeleteClipboardRow(i64),
     ClearClipboardHistory,
@@ -173,16 +189,11 @@ pub enum UiEvent {
     AiDeleteConversation(String),
     AiSubmitPrompt {
         prompt: String,
-        attach_clipboard: bool,
         attach_diagnostics: bool,
     },
     AiCancelStream,
-    AiStartStream {
-        conversation_id: String,
-        settings: Box<AiConnectionSettings>,
-        messages: Vec<AiChatMessage>,
-    },
-    AiSaveWorkspaceConfig(Box<AiWorkspaceConfig>),
+    AiPage { id: String, before: Option<i64> },
+    AiSaveWorkspaceConfig(WorkspaceEdit),
 
     // Session Power & Polkit
     ExecutePowerAction(PowerActionKind),
@@ -209,8 +220,18 @@ pub enum UiEvent {
     MprisUpdated(Option<MprisTrackInfo>),
     MprisPlayersUpdated(Vec<MprisTrackInfo>),
     HardwareSampled(SystemTelemetrySnapshot),
-    WaylandClipboardCaptured { mime_type: String, bytes: Vec<u8> },
-    DbusNotificationArrived { notif: Box<IncomingDbusNotification>, assigned_id: u32 },
+    WaylandClipboardCaptured { mime_type: String, packet: Arc<crate::state::ClipboardPacket> },
+    ClipboardInvalidated(Arc<tokio::sync::OwnedSemaphorePermit>),
+    TextPublished {
+        revision: u64,
+        packet: Arc<crate::state::ClipboardPacket>,
+        notice: Option<OsdPayload>,
+    },
+    DbusNotificationArrived {
+        notif: Box<IncomingDbusNotification>,
+        assigned_id: u32,
+        lease: crate::notifications_dbus::NotificationLease,
+    },
     DbusNotificationCloseRequested(u32),
     PolkitPromptRequested(PolkitAuthPrompt),
     PolkitPromptCancelled(String),
@@ -235,15 +256,11 @@ pub enum UiEvent {
         menu_path: String,
         root: TrayMenuNode,
     },
-    AiStreamStarted {
+    AiStreamBatch {
         request_id: u64,
         conversation_id: String,
-        cancel_handle: AiCancelHandle,
-    },
-    AiStreamChunk {
-        request_id: u64,
-        conversation_id: String,
-        event: AiStreamEvent,
+        events: Vec<AiStreamEvent>,
+        credit: Arc<tokio::sync::OwnedSemaphorePermit>,
     },
     StudioProcessExited { pid: Option<u32> },
     ScreenRecordingChanged {

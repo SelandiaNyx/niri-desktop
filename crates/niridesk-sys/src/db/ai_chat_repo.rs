@@ -19,7 +19,7 @@ const MAX_AI_TITLE_CHARS: usize = 256;
 const MAX_AI_MODEL_CHARS: usize = 128;
 const MAX_AI_SYSTEM_PROMPT_CHARS: usize = 16_384;
 const MAX_AI_CONV_LIST_LIMIT: usize = 1_000;
-const MAX_AI_MESSAGE_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_AI_MESSAGE_BYTES: usize = 512 * 1024;
 const MAX_AI_MESSAGES_FETCH: i64 = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

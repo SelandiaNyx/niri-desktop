@@ -23,7 +23,7 @@ use std::borrow::Cow;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::{ShellSurface, SurfaceAction, UiLocale};
-use niridesk_sys::{ClipboardSummary, StateStore, eval_omni_expression};
+use niridesk_sys::{ClipboardSummary, eval_omni_expression};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::super::super::clipboard_ops::{
@@ -78,18 +78,11 @@ pub(super) fn sanitize_code_preview(lossy: &str) -> String {
 pub(super) fn render_clipboard_text_section(
     preview_box: &gtk4::Box,
     clip: &ClipboardSummary,
-    store: Option<&StateStore>,
     loaded_payload: Option<&[u8]>,
     locale: UiLocale,
     tx: &UnboundedSender<UiEvent>,
 ) -> Option<gtk4::Box> {
-    let fetched_owned: Option<Vec<u8>> =
-        if loaded_payload.is_some() || clip.payload_len > 32 * 1024 {
-            None
-        } else {
-            store.and_then(|s| s.get_clipboard_payload(clip.id).ok().flatten())
-        };
-    let bytes_opt = loaded_payload.or(fetched_owned.as_deref());
+    let bytes_opt = loaded_payload;
     let (lossy, truncated): (Cow<'_, str>, bool) = if let Some(raw_bytes) = bytes_opt {
         sample_clipboard_payload(raw_bytes)
     } else {

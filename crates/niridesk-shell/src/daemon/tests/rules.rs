@@ -114,8 +114,8 @@ pub(super) fn assert_notification_rules(coord: &Rc<RefCell<ShellCoordinator>>) {
         103,
         false,
     );
-    let latest = guard.model.store.list_notifications(1, false).unwrap();
-    assert_eq!(latest[0].urgency, 2);
+    let latest = guard.model.store.notifications().next().unwrap();
+    assert_eq!(latest.urgency, 2);
 }
 
 pub(super) fn assert_toast_wallpaper_wireless_ipc_and_health(
@@ -147,11 +147,11 @@ pub(super) fn assert_toast_wallpaper_wireless_ipc_and_health(
         );
     }
     let archived_db_id = *coord.borrow().model.ext_id_to_db_id.get(&701).unwrap();
-    // Toast expires (`db_id: -1`) -> emits `Expired` once
+    // Exercise the actual timer contract. Expiration ends the action lifetime only.
     handle_ui_event(
         coord,
         UiEvent::DismissNotification {
-            db_id: -1,
+            db_id: archived_db_id,
             external_id: Some(701),
             reason: crate::notifications_dbus::NotificationCloseReason::Expired,
         },
@@ -163,6 +163,7 @@ pub(super) fn assert_toast_wallpaper_wireless_ipc_and_health(
             reason: crate::notifications_dbus::NotificationCloseReason::Expired
         })
     ));
+    assert!(coord.borrow().model.store.notifications().any(|r| r.id == archived_db_id));
     // Subsequent Drawer dismissal -> deletes DB row without duplicate D-Bus signal
     handle_ui_event(
         coord,

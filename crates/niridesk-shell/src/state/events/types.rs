@@ -37,6 +37,10 @@ impl SecretBytes {
         Self(bytes)
     }
 
+    pub(crate) fn capacity(&self) -> usize { self.0.capacity() }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] { &self.0 }
+
     pub fn len(&self) -> usize {
         self.0.len()
     }

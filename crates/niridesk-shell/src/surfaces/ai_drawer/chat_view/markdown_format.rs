@@ -62,6 +62,12 @@ pub(crate) fn split_content_segments(text: &str) -> Vec<ContentSegment> {
     let mut cur_text = String::new();
     let mut cur_code = String::new();
     for line in text.lines() {
+        // A hostile 512 KiB answer can contain tens of thousands of tiny
+        // fences. Preserve every character as plain text instead of building
+        // an unbounded GTK tree with a copy button per fence.
+        if out.len() >= 32 {
+            return vec![ContentSegment::Text(text.to_owned())];
+        }
         if let Some(fence_len) = open_fence_len {
             if is_backtick_fence_closer(line, fence_len) {
                 if !cur_code.trim().is_empty() {

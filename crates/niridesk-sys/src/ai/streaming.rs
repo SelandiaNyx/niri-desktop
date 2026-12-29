@@ -2,8 +2,8 @@
 //!
 //! - **What this file owns**: `AiStreamEvent`, `AiCancelHandle`, endpoint URL resolution, and
 //!   bounded `reqwest` + `rustls` streaming task with immediate cancel/drop abort.
-//! - **Safety boundaries**: Caps single SSE line at `1 MiB`, emitted content + reasoning text at
-//!   `16 MiB`, raw stream bytes at `32 MiB`, error body at `8 KiB`, validates redirects + DNS via
+//! - **Safety boundaries**: Caps single SSE line at `1 MiB`, content and reasoning at
+//!   one 512 KiB message each, raw stream bytes at `32 MiB`, error body at `8 KiB`, refuses redirects and validates DNS via
 //!   `build_ai_http_client`, and strips Bidi/control chars + secrets from every error message.
 
 use std::sync::Arc;
@@ -14,13 +14,14 @@ use serde_json::json;
 use tokio::sync::{mpsc, watch};
 
 use super::config::{AiChatMessage, AiConnectionSettings, AiError};
-use super::sanitize::{is_bidi_format_char, sanitize_ai_error_text};
+use super::sanitize::sanitize_ai_error_text;
 use super::security::{build_ai_http_client, validate_and_classify_endpoint};
 use super::sse_parse::{ParsedStreamChunk, parse_sse_or_ndjson_events};
 
-const MAX_MODEL_NAME_CHARS: usize = 256;
 const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
-const MAX_RESPONSE_TEXT_BYTES: usize = 16 * 1024 * 1024;
+// Every completed reply must fit a single durable chat record. Reasoning
+// has a separate allowance and is never persisted in that record.
+use crate::db::MAX_AI_MESSAGE_BYTES;
 const MAX_RAW_STREAM_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 8192;
 
@@ -32,29 +33,33 @@ pub enum AiStreamEvent {
     ReasoningDelta(String),
     /// Stream completed cleanly with the concatenated assistant reply.
     Done { full_text: String },
+    /// A partial reply remains visible. Do not persist it as a completed turn.
+    LimitReached,
     /// Sanitized error message (any secret tokens and Bidi/control chars stripped).
     Error(String),
 }
 
 /// Handle capable of cancelling an in-flight AI streaming request immediately.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct AiCancelHandle {
     cancelled: Arc<AtomicBool>,
     cancel_tx: watch::Sender<bool>,
 }
 
-impl AiCancelHandle {
-    fn new() -> Self {
+impl Default for AiCancelHandle {
+    fn default() -> Self {
         let (cancel_tx, _rx) = watch::channel(false);
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
             cancel_tx,
         }
     }
+}
 
+impl AiCancelHandle {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-        let _ = self.cancel_tx.send(true);
+        self.cancel_tx.send_replace(true);
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -78,7 +83,7 @@ async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await;
 }
 
-fn resolve_chat_completions_url(
+pub(super) fn resolve_chat_completions_url(
     settings: &AiConnectionSettings,
 ) -> Result<(String, bool, bool), AiError> {
     let (base, is_loopback) = validate_and_classify_endpoint(&settings.endpoint)?;
@@ -126,41 +131,41 @@ async fn dispatch_stream_line(
     tx: &mpsc::Sender<AiStreamEvent>,
     cancel_rx: &mut watch::Receiver<bool>,
     full_text: &mut String,
-    total_emitted_bytes: &mut usize,
+    reasoning_bytes: &mut usize,
     api_key: Option<&str>,
 ) -> LineOutcome {
     let text_line = String::from_utf8_lossy(raw_line);
     for parsed in parse_sse_or_ndjson_events(&text_line) {
         match parsed {
             ParsedStreamChunk::Delta(delta) => {
-                let next = total_emitted_bytes.saturating_add(delta.len());
-                if next > MAX_RESPONSE_TEXT_BYTES {
-                    let _ = send_ev_cancellable(
-                        tx,
-                        cancel_rx,
-                        AiStreamEvent::Error("AI response exceeded 16 MiB safety limit".into()),
-                    )
-                    .await;
+                let remaining = MAX_AI_MESSAGE_BYTES.saturating_sub(full_text.len());
+                if delta.len() > remaining {
+                    let end = delta.floor_char_boundary(remaining);
+                    if end > 0
+                        && !send_ev_cancellable(
+                            tx,
+                            cancel_rx,
+                            AiStreamEvent::Delta(delta[..end].to_owned()),
+                        )
+                        .await
+                    {
+                        return LineOutcome::Stop;
+                    }
+                    let _ = send_ev_cancellable(tx, cancel_rx, AiStreamEvent::LimitReached).await;
                     return LineOutcome::Stop;
                 }
-                *total_emitted_bytes = next;
                 full_text.push_str(&delta);
                 if !send_ev_cancellable(tx, cancel_rx, AiStreamEvent::Delta(delta)).await {
                     return LineOutcome::Stop;
                 }
             }
             ParsedStreamChunk::ReasoningDelta(r_delta) => {
-                let next = total_emitted_bytes.saturating_add(r_delta.len());
-                if next > MAX_RESPONSE_TEXT_BYTES {
-                    let _ = send_ev_cancellable(
-                        tx,
-                        cancel_rx,
-                        AiStreamEvent::Error("AI response exceeded 16 MiB safety limit".into()),
-                    )
-                    .await;
+                let next = reasoning_bytes.saturating_add(r_delta.len());
+                if next > MAX_AI_MESSAGE_BYTES {
+                    let _ = send_ev_cancellable(tx, cancel_rx, AiStreamEvent::LimitReached).await;
                     return LineOutcome::Stop;
                 }
-                *total_emitted_bytes = next;
+                *reasoning_bytes = next;
                 if !send_ev_cancellable(tx, cancel_rx, AiStreamEvent::ReasoningDelta(r_delta)).await
                 {
                     return LineOutcome::Stop;
@@ -194,13 +199,24 @@ pub fn stream_chat_completion(
     settings: &AiConnectionSettings,
     messages: Vec<AiChatMessage>,
 ) -> Result<(mpsc::Receiver<AiStreamEvent>, AiCancelHandle), AiError> {
+    let cancel = AiCancelHandle::default();
+    let rx = stream_chat_with_cancel(settings, messages, cancel.clone())?;
+    Ok((rx, cancel))
+}
+
+/// Accept a cancellation handle already held by the caller. A queued send
+/// can be cancelled before the worker has even scheduled the HTTP task.
+pub fn stream_chat_with_cancel(
+    settings: &AiConnectionSettings,
+    messages: Vec<AiChatMessage>,
+    cancel_handle: AiCancelHandle,
+) -> Result<mpsc::Receiver<AiStreamEvent>, AiError> {
+    if cancel_handle.is_cancelled() {
+        let (_, rx) = mpsc::channel(1);
+        return Ok(rx);
+    }
     let model = settings.model.trim();
-    if model.is_empty()
-        || model.chars().count() > MAX_MODEL_NAME_CHARS
-        || model
-            .chars()
-            .any(|c| c.is_control() || is_bidi_format_char(c))
-    {
+    if !AiConnectionSettings::valid_model(model) {
         return Err(AiError::InvalidConfig(
             "model name is empty, too long, or contains control/Bidi characters".into(),
         ));
@@ -212,7 +228,6 @@ pub fn stream_chat_completion(
     }
 
     let (target_url, is_loopback, _is_ollama_native) = resolve_chat_completions_url(settings)?;
-    let require_https = target_url.starts_with("https://");
     let api_key = settings.resolve_api_key()?;
     let request_json = serde_json::to_string(&json!({
         "model": model,
@@ -220,7 +235,6 @@ pub fn stream_chat_completion(
         "stream": true,
     }))?;
 
-    let cancel_handle = AiCancelHandle::new();
     let task_cancel = cancel_handle.clone();
     let mut cancel_rx = cancel_handle.subscribe();
     let (tx, rx) = mpsc::channel(128);
@@ -232,7 +246,7 @@ pub fn stream_chat_completion(
             return;
         }
         let parsed_url =
-            match crate::http_client::validate_http_url_scheme(&target_url, require_https) {
+            match crate::http_client::validate_http_url_scheme(&target_url, !is_loopback) {
                 Ok(u) => u,
                 Err(err) => {
                     let clean = sanitize_ai_error_text(&err, api_key.as_deref());
@@ -240,7 +254,7 @@ pub fn stream_chat_completion(
                     return;
                 }
             };
-        let client = match build_ai_http_client(require_https, is_loopback) {
+        let client = match build_ai_http_client(is_loopback) {
             Ok(c) => c,
             Err(err) => {
                 let clean = sanitize_ai_error_text(&err.to_string(), api_key.as_deref());
@@ -284,7 +298,9 @@ pub fn stream_chat_completion(
                 item = err_stream.next() => item,
             } {
                 if let Ok(c) = chunk_res {
-                    let take = MAX_ERROR_BODY_BYTES.saturating_sub(err_buf.len()).min(c.len());
+                    let take = MAX_ERROR_BODY_BYTES
+                        .saturating_sub(err_buf.len())
+                        .min(c.len());
                     err_buf.extend_from_slice(&c[..take]);
                     if err_buf.len() >= MAX_ERROR_BODY_BYTES {
                         break;
@@ -307,7 +323,7 @@ pub fn stream_chat_completion(
         let mut byte_stream = resp.bytes_stream();
         let mut pending_buf: Vec<u8> = Vec::with_capacity(1024);
         let mut full_text = String::new();
-        let mut total_emitted_bytes = 0usize;
+        let mut reasoning_bytes = 0usize;
         let mut total_raw_bytes = 0usize;
         let mut done_emitted = false;
 
@@ -365,7 +381,7 @@ pub fn stream_chat_completion(
                     &tx,
                     &mut cancel_rx,
                     &mut full_text,
-                    &mut total_emitted_bytes,
+                    &mut reasoning_bytes,
                     api_key.as_deref(),
                 )
                 .await
@@ -397,7 +413,7 @@ pub fn stream_chat_completion(
                 &tx,
                 &mut cancel_rx,
                 &mut full_text,
-                &mut total_emitted_bytes,
+                &mut reasoning_bytes,
                 api_key.as_deref(),
             )
             .await
@@ -408,9 +424,52 @@ pub fn stream_chat_completion(
             }
         }
         if !done_emitted {
-            let _ = send_ev_cancellable(&tx, &mut cancel_rx, AiStreamEvent::Done { full_text }).await;
+            let _ =
+                send_ev_cancellable(&tx, &mut cancel_rx, AiStreamEvent::Done { full_text }).await;
         }
     });
 
-    Ok((rx, cancel_handle))
+    Ok(rx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn oversize_delta_retains_only_valid_utf8_and_never_emits_done() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let cancel = AiCancelHandle::default();
+        let mut text = "a".repeat(MAX_AI_MESSAGE_BYTES - 3);
+        let mut reasoning = 0;
+        let event = r#"data: {"choices":[{"delta":{"content":"猫猫"}}]}"#;
+        let result = dispatch_stream_line(
+            event.as_bytes(),
+            &tx,
+            &mut cancel.subscribe(),
+            &mut text,
+            &mut reasoning,
+            None,
+        )
+        .await;
+        assert!(matches!(result, LineOutcome::Stop));
+        assert_eq!(rx.try_recv().unwrap(), AiStreamEvent::Delta("猫".into()));
+        assert_eq!(rx.try_recv().unwrap(), AiStreamEvent::LimitReached);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_scheduling_skips_profile_and_transport() {
+        let cancel = AiCancelHandle::default();
+        cancel.cancel();
+        assert!(*cancel.subscribe().borrow());
+        let mut rx =
+            stream_chat_with_cancel(&AiConnectionSettings::default(), vec![], cancel).unwrap();
+        assert!(rx.recv().await.is_none());
+        let msg = AiChatMessage {
+            role: "user".into(),
+            content: "private-draft".into(),
+        };
+        assert!(!format!("{msg:?}").contains("private-draft"));
+    }
 }

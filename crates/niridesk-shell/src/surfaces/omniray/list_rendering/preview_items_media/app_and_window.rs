@@ -44,6 +44,7 @@ pub(in crate::surfaces::omniray::list_rendering) fn render_app_preview(
             .unwrap_or("application-x-executable-symbolic"),
         36,
         app_icons,
+        true,
     );
     let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     let clean_name = sanitize_single_line(app.localized_name(locale_code));

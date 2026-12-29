@@ -401,7 +401,7 @@ fn enqueue_missing_lazy_icons_filters_variants_symbolic_duplicates_and_caps() {
 
     let added = enqueue_missing_lazy_icons(
         &items,
-        0,
+        &[],
         |name| name == "already-cached",
         &failed,
         &mut queue,
@@ -410,31 +410,30 @@ fn enqueue_missing_lazy_icons_filters_variants_symbolic_duplicates_and_caps() {
     assert_eq!(added, 2);
     assert_eq!(queue, VecDeque::from(["firefox".to_string(), "alacritty".to_string()]));
 
-    // Cap enforcement: `cached_len == APP_ICON_CACHE_CAP` adds 0.
-    let mut q_full = VecDeque::new();
+    // Bound outstanding requests independently from the resident FIFO cache.
+    let mut q_full = VecDeque::from_iter((0..APP_ICON_CACHE_CAP).map(|k| format!("icon-{k}")));
     let mut set_full = HashSet::new();
     let added_full = enqueue_missing_lazy_icons(
         &items,
-        APP_ICON_CACHE_CAP,
+        &[],
         |_| false,
         &HashSet::new(),
         &mut q_full,
         &mut set_full,
     );
     assert_eq!(added_full, 0);
-    assert!(q_full.is_empty());
-
-    // Cap enforcement: `cached_len == APP_ICON_CACHE_CAP - 1` accepts exactly 1 icon.
+    assert_eq!(q_full.len(), APP_ICON_CACHE_CAP);
+    q_full.pop_front();
     let added_one = enqueue_missing_lazy_icons(
         &items,
-        APP_ICON_CACHE_CAP - 1,
+        &[],
         |_| false,
         &HashSet::new(),
         &mut q_full,
         &mut set_full,
     );
     assert_eq!(added_one, 1);
-    assert_eq!(q_full.len(), 1);
+    assert_eq!(q_full.len(), APP_ICON_CACHE_CAP);
 }
 
 #[test]
@@ -464,14 +463,14 @@ fn enqueue_missing_lazy_icons_and_cache_handle_unicode_bidi_controls_and_whitesp
     items.push(app_item("sym-bidi.desktop", Some("\u{202e}evil-symbolic")));
 
     // Control, Bidi/format, and non-ASCII whitespace icon names are rejected before queueing.
-    let added = enqueue_missing_lazy_icons(&items, 0, |_| false, &HashSet::new(), &mut queue, &mut queued);
+    let added = enqueue_missing_lazy_icons(&items, &[], |_| false, &HashSet::new(), &mut queue, &mut queued);
     assert_eq!(added, 0);
     assert!(queue.is_empty());
     assert!(!queued.contains("\u{202e}evil-symbolic"));
 
     // Valid names and custom paths containing plain ASCII spaces remain accepted.
     let ok_items = [app_item("space.desktop", Some("/opt/My App/icon.png"))];
-    assert_eq!(enqueue_missing_lazy_icons(&ok_items, 0, |_| false, &HashSet::new(), &mut queue, &mut queued), 1);
+    assert_eq!(enqueue_missing_lazy_icons(&ok_items, &[], |_| false, &HashSet::new(), &mut queue, &mut queued), 1);
 
     // Verify `IconPathCache` and `decode_icon_bitmap_from_path` handle all 100 chars without panic.
     let mut cache = IconPathCache::<u8>::new(128, 128);

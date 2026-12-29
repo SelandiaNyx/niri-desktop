@@ -364,7 +364,8 @@ fn assistant_bubble_shows_copy_code_pill_only_when_code_exists_and_telemetry_bad
         let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
         let drawer = AiDrawerSurface::new(&app, &model, ui_tx);
 
-        let mgr = AiSessionManager::new(&model.store);
+        let history = StateStore::open_in_memory().unwrap();
+        let mgr = AiSessionManager::new(&history);
         let profile = model.ai_workspace.active_profile_entry().cloned().unwrap();
 
         for locale in UiLocale::ALL {
@@ -376,6 +377,7 @@ fn assistant_bubble_shows_copy_code_pill_only_when_code_exists_and_telemetry_bad
             );
             drawer.set_active_conversation_id(Some(conv.id.clone()));
             model.snapshot.locale = locale;
+            model.store.chat = crate::state::storage::ChatPage::read(&history, Some(&profile), Some(&conv.id), None).unwrap();
             drawer.sync_from_model(&model);
             let texts: Vec<String> = collect_widget_copy_strings(&drawer.window)
                 .into_iter()
@@ -405,6 +407,7 @@ fn assistant_bubble_shows_copy_code_pill_only_when_code_exists_and_telemetry_bad
                     "Inspect config:\n```\n/etc/os-release\n```",
                 ),
             );
+            model.store.chat = crate::state::storage::ChatPage::read(&history, Some(&profile), Some(&conv.id), None).unwrap();
             drawer.sync_from_model(&model);
             let pairs = collect_widget_copy_strings(&drawer.window);
             assert!(

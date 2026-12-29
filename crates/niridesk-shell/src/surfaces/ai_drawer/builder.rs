@@ -122,7 +122,7 @@ impl AiDrawerSurface {
         let prompt_widgets = build_prompt_input_widgets(loc);
 
         // 2. Provider Status Bar & Inline Config Expander
-        let settings = AiSettingsPanel::new(model, &locale, &prompt_widgets.prompt_view, &ui_tx);
+        let settings = AiSettingsPanel::new(model, &locale, &ui_tx);
         settings.append_to(&drawer);
 
         // 3. Scrollable Message History

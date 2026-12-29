@@ -20,7 +20,46 @@
 
 use std::time::{Duration, Instant};
 
-use niridesk_sys::{AiCancelHandle, AiSessionManager};
+use niridesk_design::tr;
+use niridesk_ipc::UiLocale;
+use niridesk_sys::AiCancelHandle;
+
+/// Localized outcomes deliberately exclude remote error bodies. They can
+/// include credentials or user prompts echoed by an upstream proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplyFailure {
+    Unsent,
+    Interrupted,
+    Limit,
+    Storage,
+}
+
+impl ReplyFailure {
+    pub(super) fn message(self, loc: UiLocale) -> &'static str {
+        match self {
+            Self::Unsent => tr(
+                loc,
+                "未发送，请重新读取接口配置并核对对话。",
+                "Nothing sent. Reload the settings and check this chat.",
+            ),
+            Self::Interrupted => tr(
+                loc,
+                "请求中断，请检查连接、模型和密钥。显示的部分回复未保存。",
+                "Request interrupted. Check your connection, model and key. Any partial reply is unsaved.",
+            ),
+            Self::Limit => tr(
+                loc,
+                "回复过长，已停止接收。请先复制所需内容，再发送更简短的请求。",
+                "The reply exceeded the limit. Copy what you need before asking for a shorter answer.",
+            ),
+            Self::Storage => tr(
+                loc,
+                "回复未能写入本地记录。请在离开对话前复制所需内容。",
+                "The reply could not be saved locally. Copy what you need before leaving this chat.",
+            ),
+        }
+    }
+}
 
 use super::AiDrawerSurface;
 use super::widgets_and_wire::record_reply_duration;
@@ -32,7 +71,10 @@ pub(super) fn elapsed_millis_saturating(elapsed: Duration) -> u64 {
 }
 
 /// Return the latency to persist when a stream completed cleanly with a measured duration.
-pub(super) fn should_record_reply_duration(error: Option<&str>, elapsed_ms: Option<u64>) -> Option<u64> {
+pub(super) fn should_record_reply_duration(
+    error: Option<&str>,
+    elapsed_ms: Option<u64>,
+) -> Option<u64> {
     if error.is_none() { elapsed_ms } else { None }
 }
 
@@ -49,6 +91,7 @@ impl AiDrawerSurface {
     pub fn set_connecting(&self, connecting: bool) {
         self.connecting.set(connecting);
         if connecting {
+            self.streaming.streaming_content.borrow_mut().clear();
             *self.streaming.streaming_conv_id.borrow_mut() =
                 self.streaming.active_conversation_id.borrow().clone();
             *self.streaming.streaming_error.borrow_mut() = None;
@@ -87,13 +130,16 @@ impl AiDrawerSurface {
                 .borrow_mut()
                 .push_str(delta);
         } else {
-            self.streaming.streaming_content.borrow_mut().push_str(delta);
+            self.streaming
+                .streaming_content
+                .borrow_mut()
+                .push_str(delta);
         }
         self.chat.schedule_live_flush(&self.streaming, &self.locale);
     }
 
     /// Finalize a stream, optionally recording bounded reply latency when no error occurred.
-    pub fn finish_stream_ui(&self, error: Option<String>, model: &ShellModel) {
+    pub(crate) fn finish_stream_ui(&self, error: Option<ReplyFailure>, model: &ShellModel) {
         let stick = self.chat.is_near_bottom();
         let elapsed_ms = self
             .streaming
@@ -104,12 +150,20 @@ impl AiDrawerSurface {
         *self.active_cancel.borrow_mut() = None;
         self.chat.clear_live_widgets();
         self.streaming.streaming_reasoning.borrow_mut().clear();
-        self.streaming.streaming_content.borrow_mut().clear();
+        // Keep a bounded, copyable answer on failure. Never store a partial
+        // answer or let it become context for the next conversation.
         if error.is_none() {
-            if let Some(ms) = should_record_reply_duration(error.as_deref(), elapsed_ms)
+            self.streaming.streaming_content.borrow_mut().clear();
+            if let Some(ms) = should_record_reply_duration(None, elapsed_ms)
                 && let Some(cid) = self.streaming.streaming_conv_id.borrow().clone()
-                && let Ok(rows) = AiSessionManager::new(&model.store).load_messages(&cid)
-                && let Some(last_assistant) = rows.iter().rev().find(|r| r.role == "assistant")
+                && model.store.chat.selected.as_ref() == Some(&cid)
+                && let Some(last_assistant) = model
+                    .store
+                    .chat
+                    .transcript
+                    .messages
+                    .last()
+                    .filter(|r| r.role == "assistant")
             {
                 record_reply_duration(
                     &mut self.streaming.reply_durations_ms.borrow_mut(),

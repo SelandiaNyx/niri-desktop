@@ -15,6 +15,7 @@ mod security;
 mod session_store;
 mod sse_parse;
 mod streaming;
+mod workspace;
 
 #[cfg(test)]
 mod tests;
@@ -35,4 +36,4 @@ pub use sanitize::redact_ai_secrets;
 pub use security::validate_and_classify_endpoint;
 pub use session_store::AiSessionManager;
 pub use sse_parse::{ParsedStreamChunk, parse_sse_or_ndjson_line};
-pub use streaming::{AiCancelHandle, AiStreamEvent, stream_chat_completion};
+pub use streaming::{AiCancelHandle, AiStreamEvent, stream_chat_completion, stream_chat_with_cancel};

@@ -32,6 +32,7 @@ use crate::wlr::zwlr_data_control_v1::{
 };
 
 use super::pipe_io::{BoundedReadOutcome, read_nonblocking_pipe_bounded};
+use super::publication::Publication;
 use super::protocol_mime::{
     ClipboardContentKind, ClipboardError, ClipboardEvent, DataControlProtocol,
     MAX_CLIPBOARD_BYTES, MAX_PENDING_ECHO_TOKENS, MAX_PENDING_RECEIVES, MAX_TOTAL_PENDING_BYTES,
@@ -89,28 +90,6 @@ pub(super) fn push_pending_receive(
     });
 }
 
-/// Match an incoming offer against our pending self-echo sentinel tokens.
-///
-/// Using an exact per-publish sentinel MIME (`x-niridesk-self-<pid>-<seq>`) prevents a race where
-/// another application copies plain text (`text/plain`) right after `set_clipboard` and gets
-/// swallowed by a loose overlapping-MIME match.
-pub(super) fn consume_own_echo_token(
-    offer_mimes: &[String],
-    pending_tokens: &mut VecDeque<String>,
-) -> bool {
-    if pending_tokens.is_empty() {
-        return false;
-    }
-    if let Some(pos) = pending_tokens
-        .iter()
-        .position(|tok| offer_mimes.iter().any(|m| m == tok))
-    {
-        pending_tokens.remove(pos);
-        return true;
-    }
-    false
-}
-
 #[allow(clippy::mutable_key_type)] // Wayland `ObjectId` hashes by immutable wire ID.
 pub(super) fn register_data_offer(
     offer_mimes: &mut HashMap<ObjectId, Vec<String>>,
@@ -128,6 +107,7 @@ pub(super) fn register_data_offer(
 
 pub(super) fn handle_device_finished(state: &mut ClipboardWaylandState) {
     tracing::warn!("Wayland data-control device finished; terminating clipboard watcher");
+    state.publication = None;
     state.active_device = None;
     state.active_source = None;
     state.offer_mimes.clear();
@@ -136,28 +116,12 @@ pub(super) fn handle_device_finished(state: &mut ClipboardWaylandState) {
     state.device_finished = true;
 }
 
-pub(super) fn should_skip_selection_common(
-    state: &mut ClipboardWaylandState,
-    mimes: &[String],
-) -> bool {
-    if state.suppress_self_selection_reads
-        && consume_own_echo_token(mimes, &mut state.pending_own_echo_tokens)
-    {
-        return true;
-    }
-    // If our active source was already cancelled/replaced, drop any stale tokens so future offers
-    // cannot match outdated state.
-    if state.active_source.is_none() {
-        state.pending_own_echo_tokens.clear();
-    }
-    false
-}
-
 pub(super) struct ClipboardWaylandState {
     pub seat: Option<wl_seat::WlSeat>,
     pub ext_manager: Option<ExtDataControlManagerV1>,
     pub zwlr_manager: Option<ZwlrDataControlManagerV1>,
     pub active_device: Option<ActiveDevice>,
+    pub publication: Option<Publication>,
     pub active_source: Option<(ActiveSource, PublishedSelection)>,
     pub offer_mimes: HashMap<ObjectId, Vec<String>>,
     pub current_ext_offer: Option<ExtDataControlOfferV1>,
@@ -176,6 +140,7 @@ impl ClipboardWaylandState {
             ext_manager: None,
             zwlr_manager: None,
             active_device: None,
+            publication: None,
             active_source: None,
             offer_mimes: HashMap::new(),
             current_ext_offer: None,
@@ -256,6 +221,11 @@ impl ClipboardEngine {
     /// Publish `bytes` under `mime` (automatically advertising standard UTF-8 text MIME aliases
     /// when `mime` is textual) and keep the Wayland selection alive until replaced.
     pub fn set_clipboard(&mut self, mime: &str, bytes: Vec<u8>) -> Result<(), ClipboardError> {
+        self.publish(mime, bytes, None)
+    }
+
+    pub(super) fn publish(&mut self, mime: &str, bytes: Vec<u8>, mut owner: Option<Publication>) -> Result<(), ClipboardError> {
+        self.state.publication = None;
         if self.state.device_finished {
             return Err(ClipboardError::ChannelClosed);
         }
@@ -272,6 +242,7 @@ impl ClipboardEngine {
             )));
         }
 
+        let echo_token = next_echo_token()?;
         // Destroy any previously owned source cleanly before publishing the replacement.
         if let Some((old_src, _)) = self.state.active_source.take() {
             match old_src {
@@ -285,7 +256,6 @@ impl ClipboardEngine {
             mimes: mimes.clone(),
             bytes: std::sync::Arc::from(bytes),
         };
-        let echo_token = next_echo_token();
 
         match (&self.state.active_device, &self.state.ext_manager, &self.state.zwlr_manager) {
             (Some(ActiveDevice::Ext(dev)), Some(mgr), _) => {
@@ -311,6 +281,10 @@ impl ClipboardEngine {
         while self.state.pending_own_echo_tokens.len() >= MAX_PENDING_ECHO_TOKENS {
             self.state.pending_own_echo_tokens.pop_front();
         }
+        if let Some(request) = &mut owner {
+            request.marker.clone_from(&echo_token);
+        }
+        self.state.publication = owner;
         self.state.pending_own_echo_tokens.push_back(echo_token);
 
         self.conn.flush()?;
@@ -319,6 +293,7 @@ impl ClipboardEngine {
 
     /// Clear the active seat clipboard selection (`set_selection(None)`).
     pub fn clear_clipboard(&mut self) -> Result<(), ClipboardError> {
+        self.state.publication = None;
         self.state.pending_own_echo_tokens.clear();
         if let Some((old_src, _)) = self.state.active_source.take() {
             match old_src {

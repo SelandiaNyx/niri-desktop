@@ -6,7 +6,7 @@
 //! - **Explicitly does NOT touch**: Owned exclusively on the GTK4 main thread inside
 //!   `ShellCoordinator`; never accessed from Tokio worker threads.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -20,6 +20,7 @@ use niridesk_sys::{
     state_root_dir,
 };
 
+use super::storage::ShellStore;
 use super::theme_catalog::{discover_wallpaper_catalog, resolve_initial_theme};
 use super::time_calendar::set_clock_timezone_override;
 
@@ -28,7 +29,7 @@ pub struct ShellModel {
     pub started_at: Instant,
     pub ephemeral: bool,
     pub user_state: UserDesktopState,
-    pub store: StateStore,
+    pub(crate) store: ShellStore,
     pub theme: ResolvedTheme,
     pub snapshot: ShellStateSnapshot,
     pub night_light_enabled: bool,
@@ -39,6 +40,7 @@ pub struct ShellModel {
     pub desktop_apps: Vec<DesktopAppEntry>,
     pub desktop_apps_gen: u64,
     pub niri: NiriLiveState,
+    pub(crate) paste: super::paste::PasteSession,
     /// Most recently focused non-NiriDesk business window ID (prevents focus-loss race on Cast menu click).
     pub last_focused_window_id: Option<u64>,
     pub audio: AudioSnapshot,
@@ -60,7 +62,7 @@ pub struct ShellModel {
     pub next_notif_external_id: u32,
     pub sync_tag_to_ext_id: HashMap<String, u32>,
     pub ext_id_to_db_id: HashMap<u32, i64>,
-    pub active_dbus_ext_ids: HashSet<u32>,
+    pub active_dbus_ext_ids: HashMap<u32, crate::notifications_dbus::NotificationLease>,
     pub omni_data_gen: u64,
     pub gtk_warnings: Vec<String>,
     pub last_dispatch_latency_us: u64,
@@ -68,6 +70,10 @@ pub struct ShellModel {
 
 impl ShellModel {
     pub fn new(ephemeral: bool, store: StateStore, user_state: UserDesktopState) -> Self {
+        Self::prepare(ephemeral, &store, user_state)
+    }
+
+    pub(crate) fn prepare(ephemeral: bool, store: &StateStore, user_state: UserDesktopState) -> Self {
         let theme = resolve_initial_theme(&user_state);
         let wallpaper_catalog = discover_wallpaper_catalog(&user_state);
         let initial_wp = user_state
@@ -79,7 +85,8 @@ impl ShellModel {
             .and_then(|p| wallpaper_catalog.iter().position(|c| c == p))
             .unwrap_or(0);
 
-        let unread = store.unread_notification_count().unwrap_or(0);
+        let projections = ShellStore::hydrate(store);
+        let unread = projections.unread_notification_count();
         let dark_mode = theme.mode.is_dark();
         let preset_id = theme.preset_id.clone();
         let locale = UiLocale::from_code(&user_state.language.ui_language);
@@ -87,15 +94,19 @@ impl ShellModel {
         let (ai_workspace, notif_rules, rail_layout) = if ephemeral {
             (
                 AiWorkspaceConfig::default(),
-                NotificationRuleEngine::default(),
+                ShellStore::load_rules(store, true),
                 niridesk_sys::RailLayoutConfig::default(),
             )
         } else {
             let state_dir = state_root_dir();
-            let ai_cfg = load_and_migrate_ai_workspace(&state_dir, &store)
+            let ai_cfg = load_and_migrate_ai_workspace(&state_dir, store)
                 .map(|(cfg, _)| cfg)
-                .unwrap_or_default();
-            let rules = NotificationRuleEngine::load(Some(&store), None);
+                .unwrap_or_else(|_| AiWorkspaceConfig {
+                    profiles: Vec::new(),
+                    active_profile: String::new(),
+                    ..Default::default()
+                });
+            let rules = ShellStore::load_rules(store, false);
             let rail_cfg =
                 niridesk_sys::RailLayoutConfig::load_from(&niridesk_sys::default_rail_layout_path());
             (ai_cfg, rules, rail_cfg)
@@ -166,7 +177,7 @@ impl ShellModel {
             night_light_enabled: user_state.night_light.enabled,
             night_light_kelvin: u32::from(user_state.night_light.kelvin.clamp(2500, 6500)),
             user_state,
-            store,
+            store: projections,
             theme,
             snapshot,
             wallpaper_catalog,
@@ -175,6 +186,7 @@ impl ShellModel {
             desktop_apps: Vec::new(),
             desktop_apps_gen: 0,
             niri: NiriLiveState::default(),
+            paste: super::paste::PasteSession::default(),
             last_focused_window_id: None,
             audio: initial_audio,
             network_status: None,
@@ -195,7 +207,7 @@ impl ShellModel {
             next_notif_external_id: 1,
             sync_tag_to_ext_id: HashMap::new(),
             ext_id_to_db_id: HashMap::new(),
-            active_dbus_ext_ids: HashSet::new(),
+            active_dbus_ext_ids: HashMap::new(),
             omni_data_gen: 1,
             gtk_warnings: Vec::new(),
             last_dispatch_latency_us: 0,
@@ -218,18 +230,16 @@ impl ShellModel {
         self.snapshot.locale.is_zh()
     }
 
-    pub fn reload_notification_rules(&mut self) {
-        if self.ephemeral {
-            if let Ok(rows) = self.store.load_notification_rule_rows() {
-                let parsed = rows
-                    .into_iter()
-                    .filter_map(|j| serde_json::from_str(&j).ok())
-                    .collect();
-                self.notif_rules = NotificationRuleEngine::new(parsed);
-            }
-        } else {
-            self.notif_rules = NotificationRuleEngine::load(Some(&self.store), None);
-        }
+    pub fn reload_notification_rules(&self) {
+        let ephemeral = self.ephemeral;
+        let token = self.store.rules_revision.advance();
+        self.store.port.submit(0, move |worker| ShellStore::load_rules(&worker.db, ephemeral),
+            move |coord, rules| {
+                let mut guard = coord.borrow_mut();
+                if guard.model.store.rules_revision.current(token) {
+                    guard.model.notif_rules = rules;
+                }
+            });
     }
 
     pub fn format_osds_for_perf(&self) -> OsdPayload {

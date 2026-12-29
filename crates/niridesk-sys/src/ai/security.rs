@@ -18,7 +18,6 @@ use super::BLOCKED_METADATA_HOSTS;
 use super::config::AiError;
 use super::sanitize::is_bidi_format_char;
 
-const MAX_AI_REDIRECTS: usize = 3;
 const ALIBABA_METADATA_IPV4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
 const AWS_EC2_METADATA_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
 
@@ -313,31 +312,9 @@ impl Resolve for SsrfSafeDnsResolver {
     }
 }
 
-/// Build an SSRF-hardened `reqwest` + `rustls` client for AI streaming with DNS rebinding
-/// protection, redirect re-validation (max 3 hops, zero HTTPS downgrade, zero loopback crossing),
-/// and connect/read/total timeouts.
-pub(super) fn build_ai_http_client(
-    require_https: bool,
-    initial_is_loopback: bool,
-) -> Result<Client, reqwest::Error> {
-    let redirect_policy = Policy::custom(move |attempt| {
-        if attempt.previous().len() >= MAX_AI_REDIRECTS {
-            return attempt.error("too many HTTP redirects");
-        }
-        let next_url = attempt.url();
-        if require_https && next_url.scheme() != "https" {
-            return attempt.error("AI redirect attempted HTTPS downgrade");
-        }
-        let Ok((_, redirect_is_loopback)) = validate_and_classify_endpoint(next_url.as_str())
-        else {
-            return attempt.error("AI redirect blocked by SSRF policy");
-        };
-        if redirect_is_loopback != initial_is_loopback {
-            return attempt.error("AI redirect crossed loopback/remote SSRF boundary");
-        }
-        attempt.follow()
-    });
-
+/// Do not follow a redirect on a chat POST. Even a second HTTPS endpoint must
+/// never receive a replayed prompt, transcript, or a locally supplied credential.
+pub(super) fn build_ai_http_client(initial_is_loopback: bool) -> Result<Client, reqwest::Error> {
     Client::builder()
         .user_agent("NiriDesk/0.2")
         .connect_timeout(Duration::from_secs(15))
@@ -346,6 +323,6 @@ pub(super) fn build_ai_http_client(
         .dns_resolver(Arc::new(SsrfSafeDnsResolver {
             allow_loopback: initial_is_loopback,
         }))
-        .redirect(redirect_policy)
+        .redirect(Policy::none())
         .build()
 }

@@ -29,6 +29,11 @@ pub(super) fn snippet_cmd_copy(
     locale: UiLocale,
 ) -> (String, String, &'static str) {
     match (cmd, locale) {
+        (SnippetCommand::Undo, loc) => (
+            tr(loc, "撤销上次片段更改", "Undo last snippet edit").to_owned(),
+            tr(loc, "若文件已被另行修改，将保留当前内容。", "If another editor changed the file, your current text is kept.").to_owned(),
+            tr(loc, "撤销 (Enter)", "Undo (Enter)"),
+        ),
         (SnippetCommand::Add { key, text }, UiLocale::ZhCn) => (
             format!("新增或更新片段：{}", sanitize_single_line(key)),
             sanitize_multiline(text),
@@ -41,12 +46,12 @@ pub(super) fn snippet_cmd_copy(
         ),
         (SnippetCommand::Remove { key }, UiLocale::ZhCn) => (
             format!("删除片段：{}", sanitize_single_line(key)),
-            "将从本地配置原子移除此片段条目".to_string(),
+            "删除后可在片段列表中撤销。" .to_string(),
             "确认删除 (Enter)",
         ),
         (SnippetCommand::Remove { key }, UiLocale::EnUs) => (
             format!("Remove Snippet: {}", sanitize_single_line(key)),
-            "Atomically remove this entry from snippets.json".to_string(),
+            "You can undo the deletion in the snippet list.".to_string(),
             "Remove (Enter)",
         ),
     }
@@ -152,7 +157,10 @@ pub(super) fn render_snippet_preview(
     copy_btn.connect_clicked(move |_| {
         on_copy(key_c.clone(), text_c.clone());
     });
-    preview_box.append(&action_footer(&copy_btn, None));
+    let undo = gtk4::Button::with_label(tr(locale, "撤销上次更改", "Undo last edit"));
+    let edit = Rc::clone(&ctx.on_snippet_cmd);
+    undo.connect_clicked(move |_| edit(SnippetCommand::Undo));
+    preview_box.append(&action_footer(&copy_btn, Some(&undo)));
 }
 
 /// Render the live preview pane for a snippet add/update or delete command.

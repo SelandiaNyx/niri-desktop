@@ -28,9 +28,10 @@ use crate::wlr::zwlr_data_control_v1::{
     zwlr_data_control_source_v1::{self, ZwlrDataControlSourceV1},
 };
 
+use super::publication::should_skip_selection_common;
 use super::engine::{
     ActiveSource, ClipboardWaylandState, handle_device_finished, push_pending_receive,
-    register_data_offer, should_skip_selection_common,
+    register_data_offer,
 };
 use super::pipe_io::{create_nonblocking_pipe, spawn_async_pipe_sender};
 use super::protocol_mime::{
@@ -106,6 +107,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for ClipboardWaylandState {
                     prev.destroy();
                 }
                 let Some(offer) = id else {
+                    state.publication = None;
                     state.pending_own_echo_tokens.clear();
                     state.events.push(ClipboardEvent::Cleared);
                     return;
@@ -190,6 +192,7 @@ impl Dispatch<ExtDataControlSourceV1, ()> for ClipboardWaylandState {
                 if let Some((ActiveSource::Ext(active), _)) = &state.active_source
                     && active.id() == source.id()
                 {
+                    state.publication = None;
                     state.active_source = None;
                     state.pending_own_echo_tokens.clear();
                 }
@@ -218,6 +221,7 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for ClipboardWaylandState {
                     prev.destroy();
                 }
                 let Some(offer) = id else {
+                    state.publication = None;
                     state.pending_own_echo_tokens.clear();
                     state.events.push(ClipboardEvent::Cleared);
                     return;
@@ -302,6 +306,7 @@ impl Dispatch<ZwlrDataControlSourceV1, ()> for ClipboardWaylandState {
                 if let Some((ActiveSource::Zwlr(active), _)) = &state.active_source
                     && active.id() == source.id()
                 {
+                    state.publication = None;
                     state.active_source = None;
                     state.pending_own_echo_tokens.clear();
                 }

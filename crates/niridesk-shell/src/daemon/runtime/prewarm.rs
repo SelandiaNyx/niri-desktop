@@ -202,11 +202,8 @@ pub(super) async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCo
             win.queue_draw();
         }
         // Arm frame clocks AFTER `win.set_visible(true)` so each `GdkSurface` is realized and
-        // `win.frame_clock()` is guaranteed to be `Some`. Also pre-rasterize desktop app icons
-        // into compact 48×48 textures once `omniray`'s `GskRenderer` exists so scrolling or filtering
-        // in Stage 2 never decodes 512×512 PNGs / complex SVGs mid-frame.
+        // `win.frame_clock()` is guaranteed to be `Some`. Use the same off-thread icon queue as an ordinary open.
         if !guard.is_omniray_open() {
-            guard.omniray.prewarm_app_icons(&guard.model.desktop_apps);
             guard.omniray.invalidate_render_cache();
             guard.omniray.refresh_results(&guard.model);
         }

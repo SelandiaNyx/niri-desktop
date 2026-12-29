@@ -2,7 +2,7 @@
 //!
 //! - **What this file owns**: [`ShellCoordinator::ingest_clipboard_bytes`] and
 //!   [`ShellCoordinator::ingest_notification`].
-//! - **Explicitly does NOT own**: UI event routing (`media_capture_clip.rs`, `notif_and_ai.rs`).
+//! - **Explicitly does NOT own**: UI event routing (`media_capture_clip.rs`, `notifications.rs`).
 //! - **Safety invariants**: Enforces `MAX_CLIPBOARD_BYTES` and filters secret selections
 //!   (`x-kde-passwordManagerHint`); caps `sync_tag_to_ext_id` at 256 entries so D-Bus
 //!   `NotificationClosed` fires at most once per notification lifecycle.
@@ -13,11 +13,11 @@ use niridesk_sys::{NewNotification, NotificationEvalInput};
 use niridesk_wayland::{MAX_CLIPBOARD_BYTES, is_secret_selection};
 
 use super::super::{MAX_ARCHIVED_NOTIFICATIONS, ShellCoordinator};
-use crate::notifications_dbus::IncomingDbusNotification;
-use crate::state::{OmniMode, SecretBytes, now_epoch_ms};
+use crate::notifications_dbus::{IncomingDbusNotification, NotificationLease};
+use crate::state::{SecretBytes, now_epoch_ms};
 use crate::surfaces::toast::ToastItem;
 
-const MAX_ACTIVE_DBUS_EXT_IDS: usize = 512;
+const MAX_ACTIVE_DBUS_EXT_IDS: usize = 1024;
 
 fn sanitize_clipboard_preview(payload: &[u8]) -> String {
     let raw = String::from_utf8_lossy(&payload[..payload.len().min(256)]);
@@ -52,8 +52,37 @@ fn sanitize_clipboard_preview(payload: &[u8]) -> String {
 }
 
 impl ShellCoordinator {
+    fn prune_notification_links(&mut self) {
+        let archived: std::collections::HashSet<_> = self.model.store.notifications()
+            .filter_map(|row| row.external_id.map(|ext| (ext, row.id))).collect();
+        let model = &mut self.model;
+        model.ext_id_to_db_id.retain(|ext, key| {
+            let retained = archived.contains(&(*ext, *key));
+            if !retained {
+                model.active_dbus_ext_ids.remove(ext);
+                model.sync_tag_to_ext_id.retain(|_, v| v != ext);
+            }
+            retained
+        });
+    }
+
+    /// Restore the visible history after queued writes settle. Never re-arm D-Bus
+    /// actions for a notification whose session was already dismissed.
+    pub(crate) fn reconcile_notifications(&mut self) {
+        self.prune_notification_links();
+        self.model.snapshot.unread_notifications = self.model.store.unread_notification_count();
+        self.rail.sync_notification_badge_only(&self.model);
+        self.sync_stage_rail_if_changed();
+        self.notif_drawer_dirty = !self.is_notif_drawer_open();
+        if !self.notif_drawer_dirty {
+            self.notif_drawer.sync_from_model(&self.model);
+        }
+        self.storage_warning("通知历史保存失败，已恢复上次保存的内容。", "Could not save notifications. Restored saved history.");
+    }
+
     /// Ingest a clipboard item into SQLite WAL (ignoring `x-kde-passwordManagerHint` secrets and `>16MiB` blobs).
     pub fn ingest_clipboard_bytes(&mut self, mime_type: String, payload: Vec<u8>) {
+        self.model.paste.cancel();
         if payload.is_empty() || payload.len() > MAX_CLIPBOARD_BYTES {
             return;
         }
@@ -62,23 +91,33 @@ impl ShellCoordinator {
             return;
         }
 
+        // Store work includes hashing, blob validation and disk I/O. No raw bytes are
+        // posted back to GTK or retained by the metadata cache.
+        let store = &self.model.store;
+        store.publish_revision.advance();
         let now = now_epoch_ms();
-        if let Ok(entry_id) = self.model.store.record_clipboard(&mime_type, &payload, now) {
-            self.model.omni_data_gen = self.model.omni_data_gen.wrapping_add(1);
+        let cost = payload.capacity().saturating_add(mime_type.capacity());
+        let secret = SecretBytes::new(payload);
+        store.port.submit(cost, move |worker| {
+            let bytes = secret.as_bytes();
+            let entry_id = worker.db.record_clipboard(&mime_type, bytes, now)?;
             let preview = if mime_type.starts_with("image/") {
-                format!("[{} · {}B]", mime_type, payload.len())
+                format!("[{} · {}B]", mime_type, bytes.len())
             } else {
-                sanitize_clipboard_preview(&payload)
+                sanitize_clipboard_preview(bytes)
             };
-            let _ = self.event_tx.send(DaemonEvent::ClipboardUpdated {
-                entry_id,
-                mime_type,
-                preview,
-            });
-            if self.is_omniray_open() && self.omniray.current_mode() == OmniMode::Clipboard {
-                self.omniray_clip_dirty = true;
-            }
-        }
+            Ok::<_, niridesk_sys::db::StoreError>(DaemonEvent::ClipboardUpdated {
+                entry_id, mime_type, preview,
+            })
+        }, |coord, result| {
+            let Ok(event) = result else {
+                tracing::warn!("could not record clipboard entry");
+                return;
+            };
+            let guard = coord.borrow();
+            let _ = guard.event_tx.send(event);
+            guard.refresh_clipboard();
+        });
     }
 
     /// Evaluate SwayNC-compatible `NotificationRuleEngine`, persist non-ignored notifications,
@@ -88,6 +127,16 @@ impl ShellCoordinator {
         notif: IncomingDbusNotification,
         assigned_ext_id: u32,
         show_toast: bool,
+    ) {
+        self.ingest_with_lease(notif, assigned_ext_id, show_toast, NotificationLease::default());
+    }
+
+    pub(super) fn ingest_with_lease(
+        &mut self,
+        notif: IncomingDbusNotification,
+        assigned_ext_id: u32,
+        show_toast: bool,
+        lease: NotificationLease,
     ) {
         // Refresh rules periodically or when non-burst so Studio rule edits apply live
         if !self.model.ephemeral && (assigned_ext_id == 1 || assigned_ext_id.is_multiple_of(16)) {
@@ -103,78 +152,44 @@ impl ShellCoordinator {
             urgency: notif.urgency,
         });
 
-        if !decision.archive_to_drawer && !decision.show_popup {
-            return;
-        }
         let effective_urgency = decision.effective_urgency;
 
-        let mut replaced_prev = false;
-        let effective_ext_id = if let Some(ref tag) = notif.sync_tag {
-            if let Some(&prev_ext) = self.model.sync_tag_to_ext_id.get(tag) {
-                if let Some(prev_db) = self.model.ext_id_to_db_id.remove(&prev_ext) {
-                    let _ = self.model.store.delete_notification(prev_db);
-                    replaced_prev = true;
-                }
-                prev_ext
-            } else {
+        // The relay has already assigned an ID (including synchronous replacements).
+        // Re-deciding here can accidentally hide the row addressed by CloseNotification.
+        // ID zero is reserved for local reminders with no D-Bus sender.
+        let effective_ext_id = assigned_ext_id;
+        let previous = self.model.ext_id_to_db_id.get(&effective_ext_id).copied();
+        let popup = show_toast && decision.show_popup && !self.model.snapshot.dnd_enabled;
+        if !popup && effective_ext_id > 0 {
+            self.toast.remove_by_external_id(effective_ext_id);
+        }
+        if effective_ext_id > 0 {
+            self.model.sync_tag_to_ext_id.retain(|_, v| *v != effective_ext_id);
+            if let Some(tag) = &notif.sync_tag {
                 if self.model.sync_tag_to_ext_id.len() >= 256 {
                     self.model.sync_tag_to_ext_id.clear();
                 }
-                self.model
-                    .sync_tag_to_ext_id
-                    .insert(tag.clone(), assigned_ext_id);
-                assigned_ext_id
+                self.model.sync_tag_to_ext_id.insert(tag.clone(), effective_ext_id);
             }
-        } else {
-            if notif.replaces_id != 0 {
-                if let Some(prev_db) = self.model.ext_id_to_db_id.remove(&notif.replaces_id) {
-                    let _ = self.model.store.delete_notification(prev_db);
-                    replaced_prev = true;
-                }
-                self.model.active_dbus_ext_ids.remove(&notif.replaces_id);
-                self.model
-                    .sync_tag_to_ext_id
-                    .retain(|_, v| *v != notif.replaces_id);
-            }
-            assigned_ext_id
-        };
-        if effective_ext_id > 0 {
             if self.model.active_dbus_ext_ids.len() >= MAX_ACTIVE_DBUS_EXT_IDS
-                && !self.model.active_dbus_ext_ids.contains(&effective_ext_id)
+                && !self.model.active_dbus_ext_ids.contains_key(&effective_ext_id)
             {
                 let db_map = &self.model.ext_id_to_db_id;
                 self.model
                     .active_dbus_ext_ids
-                    .retain(|id| db_map.contains_key(id));
+                    .retain(|id, lease| db_map.contains_key(id) && lease.active());
                 if self.model.active_dbus_ext_ids.len() >= MAX_ACTIVE_DBUS_EXT_IDS {
                     self.model.active_dbus_ext_ids.clear();
                 }
             }
-            self.model.active_dbus_ext_ids.insert(effective_ext_id);
+            self.model.active_dbus_ext_ids.insert(effective_ext_id, lease);
         }
 
         let mut db_id = -1_i64;
         if decision.archive_to_drawer {
-            if (effective_ext_id.is_multiple_of(32)
-                || self.model.ext_id_to_db_id.len() >= MAX_ARCHIVED_NOTIFICATIONS)
-                && let Ok(removed_ext_ids) = self
-                    .model
-                    .store
-                    .prune_notifications_beyond(MAX_ARCHIVED_NOTIFICATIONS.saturating_sub(1))
-            {
-                for ext_id in removed_ext_ids {
-                    self.model.ext_id_to_db_id.remove(&ext_id);
-                    self.model.active_dbus_ext_ids.remove(&ext_id);
-                    self.model.sync_tag_to_ext_id.retain(|_, v| *v != ext_id);
-                }
-            }
-
             let drawer_open = self.is_notif_drawer_open();
-            db_id = self
-                .model
-                .store
-                .insert_notification(&NewNotification {
-                    external_id: Some(effective_ext_id),
+            let inserted = self.model.store.replace_notification(previous, &NewNotification {
+                    external_id: (effective_ext_id > 0).then_some(effective_ext_id),
                     app_name: notif.app_name.clone(),
                     app_icon: notif.app_icon.clone(),
                     summary: notif.summary.clone(),
@@ -184,24 +199,21 @@ impl ShellCoordinator {
                     actions: notif.actions.clone(),
                     timestamp_ms: now_epoch_ms(),
                     read: drawer_open,
-                })
-                .unwrap_or(0);
-
-            let replaced_existing = replaced_prev
-                || self
-                    .model
-                    .ext_id_to_db_id
-                    .insert(effective_ext_id, db_id)
-                    .is_some();
-            if drawer_open {
-                self.model.snapshot.unread_notifications = 0;
-            } else if replaced_existing || effective_ext_id.is_multiple_of(32) {
-                self.model.snapshot.unread_notifications =
-                    self.model.store.unread_notification_count().unwrap_or(0);
+                });
+            if let Some(key) = inserted {
+                db_id = key;
+                // Always update the new key. An earlier boolean short-circuit skipped
+                // this after a replace, orphaning every second synchronous notification.
+                if effective_ext_id != 0 {
+                    self.model.ext_id_to_db_id.insert(effective_ext_id, db_id);
+                }
             } else {
-                self.model.snapshot.unread_notifications =
-                    self.model.snapshot.unread_notifications.saturating_add(1);
+                self.storage_warning("通知未能存入历史。", "Notification history unavailable.");
             }
+            if self.model.ext_id_to_db_id.len() >= MAX_ARCHIVED_NOTIFICATIONS {
+                self.prune_notification_links();
+            }
+            self.model.snapshot.unread_notifications = self.model.store.unread_notification_count();
 
             let _ = self.event_tx.send(DaemonEvent::NotificationAdded {
                 id: effective_ext_id,
@@ -213,9 +225,19 @@ impl ShellCoordinator {
             self.rail.sync_notification_badge_only(&self.model);
             self.stage_rail_dirty = true;
             self.notif_drawer_dirty = true;
+        } else if let Some(old) = previous {
+            if self.model.store.delete_notification(old) {
+                self.model.ext_id_to_db_id.remove(&effective_ext_id);
+                self.model.snapshot.unread_notifications = self.model.store.unread_notification_count();
+                self.rail.sync_notification_badge_only(&self.model);
+                self.stage_rail_dirty = true;
+                self.notif_drawer_dirty = true;
+            } else {
+                self.storage_busy();
+            }
         }
 
-        if show_toast && decision.show_popup && !self.model.snapshot.dnd_enabled {
+        if popup {
             let timeout_ms = if notif.expire_timeout_ms > 0 {
                 i64::from(notif.expire_timeout_ms).clamp(1500, 15_000)
             } else if effective_urgency == 0 {

@@ -194,7 +194,7 @@ fn focus_timer_completion_notifications_obey_single_language_copy() {
             }
         }
     }
-    const { assert!(FOCUS_TIMER_NOTIF_EXT_ID > 1_000_000) };
+    const { assert!(FOCUS_TIMER_NOTIF_EXT_ID == 0) };
 }
 
 #[test]

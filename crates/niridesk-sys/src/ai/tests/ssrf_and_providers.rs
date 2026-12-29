@@ -42,12 +42,11 @@ fn endpoint_ssrf_guard_and_secret_redaction_work() {
 }
 
 #[test]
-fn loads_live_user_ai_workspace_json_readonly() {
-    let live_path = AiWorkspaceConfig::default_path();
-    if !live_path.is_file() {
-        return;
-    }
-    let cfg = AiWorkspaceConfig::load_from(&live_path).expect("parse live ai-workspace.json");
+fn workspace_uses_local_defaults_only_for_an_absent_document() {
+    let private = crate::fs_safe::sockets::SocketWorkspace::new().unwrap();
+    let file = private.path().join("ai-workspace.json");
+    let cfg = AiWorkspaceConfig::load_from(&file).unwrap();
+    assert!(!file.exists());
     assert!(!cfg.profiles.is_empty());
     assert!(cfg.active_profile_entry().is_some());
 }

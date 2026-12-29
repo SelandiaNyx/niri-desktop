@@ -18,7 +18,7 @@
 use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
-use niridesk_sys::StateStore;
+use crate::state::storage::ShellStore;
 
 use crate::state::{UiEvent, days_in_month};
 
@@ -85,13 +85,22 @@ impl CalendarPanel {
             return;
         };
         let date_ymd = format_ymd(i.view_year.get(), i.view_month.get(), i.selected_day.get());
-        i.add_entry.set_text("");
-        i.add_revealer.set_reveal_child(false);
-        let _ = i.ui_tx.send(UiEvent::AddCalendarReminder {
-            date_ymd,
-            time_hhmm,
-            title,
-        });
+        if !i.add_submit_btn.is_sensitive() {
+            return;
+        }
+        if i.ui_tx.send(UiEvent::AddCalendarReminder { date_ymd, time_hhmm, title }).is_ok() {
+            // Keep the draft intact until SQLite acknowledges the write.
+            i.add_submit_btn.set_sensitive(false);
+            i.add_entry.set_editable(false);
+        }
+    }
+
+    pub(in crate::surfaces::notifications) fn finish_add(&self, saved: bool) {
+        self.inner.add_submit_btn.set_sensitive(true);
+        self.inner.add_entry.set_editable(true);
+        if saved {
+            self.close_add_entry();
+        }
     }
 
     /// Force the next `sync_from_store` call to re-read SQLite reminders immediately.
@@ -100,7 +109,7 @@ impl CalendarPanel {
     }
 
     /// Refresh month reminder dot counts + selected-day reminders from SQLite and redraw only if changed.
-    pub(in crate::surfaces::notifications) fn sync_from_store(&self, store: &StateStore) {
+    pub(in crate::surfaces::notifications) fn sync_from_store(&self, store: &ShellStore) {
         let i = &self.inner;
         let y = i.view_year.get();
         let m = i.view_month.get();
@@ -117,22 +126,41 @@ impl CalendarPanel {
                 None => true,
             };
         if needs_db_read {
-            let counts = store
-                .list_calendar_reminder_counts_for_month(y, m)
-                .unwrap_or_default();
             let ymd = format_ymd(y, m, d);
-            let rows = store
-                .list_calendar_reminders_for_date(&ymd)
-                .unwrap_or_default();
-
-            *i.month_counts.borrow_mut() = counts;
-            *i.selected_reminders.borrow_mut() = rows;
-            i.last_store_sync.set(Some(CalendarStoreSyncStamp {
-                year: y,
-                month: m,
-                day: d,
-                at: now,
-            }));
+            let revision = store.calendar_revision.advance();
+            let previous = i.last_store_sync.get();
+            if previous.is_none_or(|s| (s.year, s.month) != (y, m)) {
+                i.month_counts.borrow_mut().clear();
+            }
+            if previous.is_none_or(|s| (s.year, s.month, s.day) != (y, m, d)) {
+                i.selected_reminders.borrow_mut().clear();
+            }
+            i.last_store_sync.set(Some(CalendarStoreSyncStamp { year: y, month: m, day: d, at: now }));
+            if !store.port.submit(256 * 1024, move |worker| {
+                let counts = worker.db.list_calendar_reminder_counts_for_month(y, m)?;
+                let rows = worker.db.list_calendar_reminders_for_date(&ymd)?;
+                Ok::<_, niridesk_sys::db::StoreError>((counts, rows))
+            }, move |coord, result| {
+                let guard = coord.borrow();
+                let panel = &guard.notif_drawer.calendar;
+                let inner = &panel.inner;
+                if !guard.model.store.calendar_revision.current(revision)
+                    || (inner.view_year.get(), inner.view_month.get(), inner.selected_day.get()) != (y, m, d)
+                {
+                    return;
+                }
+                let Ok((counts, rows)) = result else {
+                    inner.reminders_dirty.set(true);
+                    guard.storage_warning("无法读取日程提醒。", "Could not load reminders.");
+                    return;
+                };
+                *inner.month_counts.borrow_mut() = counts;
+                *inner.selected_reminders.borrow_mut() = rows;
+                panel.render_grid();
+                panel.render_reminders();
+            }) {
+                i.reminders_dirty.set(true);
+            }
         }
         self.sync_chrome_labels();
         self.render_grid();

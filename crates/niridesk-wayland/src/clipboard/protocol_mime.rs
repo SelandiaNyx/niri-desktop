@@ -9,7 +9,6 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use thiserror::Error;
@@ -82,15 +81,14 @@ fn canonical_secret_hint_mime(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// Monotonic nonce generator for private self-echo sentinel MIME types (`x-niridesk-self-*`).
-static ECHO_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
-
-pub(super) fn next_echo_token() -> String {
-    format!(
-        "x-niridesk-self-{}-{}",
-        std::process::id(),
-        ECHO_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed)
-    )
+/// A new marker for each selection. The list of advertised MIME types is public,
+/// so never expose the shell PID and never reuse an earlier receipt on restart.
+/// Obtain the marker before retiring the old source, on the Wayland worker only.
+pub(super) fn next_echo_token() -> io::Result<String> {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(format!("x-niridesk-self-{:032x}", u128::from_le_bytes(bytes)))
 }
 
 #[allow(clippy::mutable_key_type)] // Wayland `ObjectId` hashes by immutable wire ID; only liveness flag is atomic.

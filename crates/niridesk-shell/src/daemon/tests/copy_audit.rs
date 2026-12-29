@@ -129,7 +129,7 @@ fn every_surface_widget_tree_obeys_strict_single_language_copy_in_zh_and_en() {
                 &mut violations,
             );
 
-            let _ = model.store.insert_notification(&NewNotification {
+            let _ = model.store.replace_notification(None, &NewNotification {
                 external_id: Some(7),
                 app_name: "NiriDesk".to_string(),
                 app_icon: "dialog-information-symbolic".to_string(),
@@ -161,9 +161,7 @@ fn every_surface_widget_tree_obeys_strict_single_language_copy_in_zh_and_en() {
             );
 
             // Audit AI Drawer in BOTH empty welcome state AND multi-turn code-block conversation + expanded config
-            if let Some(prev_cid) = ai_drawer.active_conversation_id() {
-                let _ = AiSessionManager::new(&model.store).delete_conversation(&prev_cid);
-            }
+            model.store.chat = crate::state::storage::ChatPage::default();
             ai_drawer.set_active_conversation_id(None);
             ai_drawer.set_config_expanded(true);
             ai_drawer.sync_from_model(&model);
@@ -179,7 +177,8 @@ fn every_surface_widget_tree_obeys_strict_single_language_copy_in_zh_and_en() {
                 .active_profile_entry()
                 .cloned()
                 .unwrap();
-            let mgr = AiSessionManager::new(&model.store);
+            let chats = StateStore::open_in_memory().unwrap();
+            let mgr = AiSessionManager::new(&chats);
             let conv = mgr
                 .create_conversation(&profile, tr(locale, "新对话", "New Chat"))
                 .unwrap();
@@ -199,6 +198,7 @@ fn every_surface_widget_tree_obeys_strict_single_language_copy_in_zh_and_en() {
                     "Inspect Niri config.kdl here:\n```\n/etc/os-release\n```",
                 ),
             );
+            model.store.chat = crate::state::storage::ChatPage::read(&chats, Some(&profile), Some(&conv.id), None).unwrap();
             ai_drawer.set_active_conversation_id(Some(conv.id.clone()));
             ai_drawer.sync_from_model(&model);
             audited_strings += assert_surface_single_language(

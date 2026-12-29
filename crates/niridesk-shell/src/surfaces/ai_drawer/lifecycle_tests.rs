@@ -178,9 +178,43 @@ fn lifecycle_conv_switch_disarms_delete_and_escape_cancels_before_close() {
         assert!(drawer.handle_synthetic_key(0xff1b, &model));
         assert!(!drawer.handle_synthetic_key(0x0061, &model));
 
+        // Retain only copyable text for a failed write. A new conversation
+        // cannot inherit it, even if a delayed live-flush callback was queued.
+        let cancel = niridesk_sys::AiCancelHandle::default();
+        drawer.begin_stream_ui("conv-b".into(), cancel.clone(), &model);
+        drawer.append_stream_delta(true, "reasoning", &model);
+        drawer.append_stream_delta(false, "未保存的回答", &model);
+        drawer.finish_stream_ui(Some(super::ReplyFailure::Storage), &model);
+        assert!(!drawer.is_streaming());
+        assert_eq!(&*drawer.streaming.streaming_content.borrow(), "未保存的回答");
+        assert!(drawer.streaming.streaming_reasoning.borrow().is_empty());
+        drawer.reset_chat_context();
+        assert!(drawer.streaming.streaming_content.borrow().is_empty());
+        assert!(!cancel.is_cancelled());
+        drawer.begin_stream_ui("conv-c".into(), cancel.clone(), &model);
+        assert!(drawer.cancel_active_stream(&model));
+        assert!(cancel.is_cancelled());
+
         // Ensure Drop removes any live disarm timer without panicking.
         let src = glib::timeout_add_local_once(Duration::from_secs(60), || {});
         *drawer.delete_arm_timer.borrow_mut() = Some(src);
         drop(drawer);
     });
+}
+
+#[test]
+fn oversized_fence_count_keeps_text_but_bounds_widgets() {
+    let input = "```\nx\n```\n".repeat(1000);
+    let segments = super::chat_view::split_content_segments(&input);
+    assert!(matches!(segments.as_slice(), [super::chat_view::ContentSegment::Text(text)] if text == &input));
+}
+
+#[test]
+fn failed_turn_messages_remain_local_and_bilingual() {
+    use super::ReplyFailure::*;
+    for locale in [UiLocale::EnUs, UiLocale::ZhCn] {
+        for error in [Unsent, Interrupted, Limit, Storage] {
+            assert_eq!(validate_single_language_copy(locale, error.message(locale)), Ok(()));
+        }
+    }
 }

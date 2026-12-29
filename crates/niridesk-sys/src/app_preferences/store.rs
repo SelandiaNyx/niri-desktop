@@ -13,7 +13,7 @@ use crate::managed_file::{DirectoryLock, Image, anchored, open_dir, replace, sam
 
 use super::codec::{MAX_APPS, normalize, patch_record, strict_value, validate_id};
 use super::history::{self, Change, json};
-use super::object::Object;
+use crate::json_document::Object;
 use super::{
     AppPreference, PreferenceError as Error, PreferenceKind as Kind, PreferenceState, UndoStatus,
 };

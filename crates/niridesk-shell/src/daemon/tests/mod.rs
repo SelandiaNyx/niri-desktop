@@ -103,10 +103,9 @@ pub(super) fn populate_model_fixtures_for_locale(model: &mut ShellModel, locale:
         prefers_dgpu: false,
     }];
 
-    let _ = model.store.clear_unpinned_clipboard();
-    let _ = model
-        .store
-        .record_clipboard("text/plain;charset=utf-8", b"#39C5BB", 1_700_000_000_000);
+    let fixture = niridesk_sys::StateStore::open_in_memory().unwrap();
+    fixture.record_clipboard("text/plain;charset=utf-8", b"#39C5BB", 1_700_000_000_000).unwrap();
+    model.store.clipboard = std::rc::Rc::new(fixture.recent_clipboard_summaries(1).unwrap());
 
     model.niri.connected = true;
     model.niri.workspaces = vec![

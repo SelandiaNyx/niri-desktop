@@ -14,7 +14,6 @@ use crate::state::UiEvent;
 
 struct PendingHwDiagSubmit {
     prompt: String,
-    attach_clipboard: bool,
     attach_diagnostics: bool,
 }
 
@@ -93,12 +92,10 @@ impl WeakHwDiagHandle {
     pub(super) fn queue_pending_and_ensure_worker(
         &self,
         prompt: String,
-        attach_clipboard: bool,
         attach_diagnostics: bool,
     ) {
         *self.pending_submit.borrow_mut() = Some(PendingHwDiagSubmit {
             prompt,
-            attach_clipboard,
             attach_diagnostics,
         });
         if let Some(btn) = self.chip_btn.upgrade() {
@@ -161,7 +158,6 @@ impl WeakHwDiagHandle {
                 };
                 let _ = tx.send(UiEvent::AiSubmitPrompt {
                     prompt: final_prompt,
-                    attach_clipboard: pending.attach_clipboard,
                     attach_diagnostics: pending.attach_diagnostics,
                 });
                 return;

@@ -11,10 +11,8 @@
 //! - Does NOT spawn Wayland clipboard/idle daemons or write state JSON (`wayland_and_disk.rs`).
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 use niridesk_sys::{NiriAction, NiriLiveState, NiriOutput, WorkspaceReference};
-use niridesk_wayland::VirtualKeyboard;
 
 use crate::state::UiEvent;
 
@@ -158,37 +156,6 @@ impl TelemetryState {
 
     pub(in crate::backend) fn set_idle_inhibited(&self, inhibited: bool) {
         let _ = self.inh_tx.send(inhibited);
-    }
-
-    pub(in crate::backend) fn publish_clipboard(
-        &self,
-        mime_type: String,
-        bytes: Vec<u8>,
-        auto_paste_for_app: Option<Option<String>>,
-    ) {
-        if let Some(ref cb) = self.clipboard_daemon {
-            let _ = cb.set_clipboard(mime_type, bytes);
-        }
-        if let Some(focused_app) = auto_paste_for_app
-            && self.allow_compositor_connect
-        {
-            tokio::spawn(async move {
-                // Wait briefly for compositor focus to return from Omni-Ray before injecting Ctrl+V.
-                tokio::time::sleep(Duration::from_millis(35)).await;
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(mut vkbd) = VirtualKeyboard::connect() {
-                        let _ = vkbd.inject_paste_for_app(focused_app.as_deref());
-                    }
-                })
-                .await;
-            });
-        }
-    }
-
-    pub(in crate::backend) fn clear_clipboard(&self) {
-        if let Some(ref cb) = self.clipboard_daemon {
-            let _ = cb.clear_clipboard();
-        }
     }
 
     pub(in crate::backend) fn shutdown_drop(&mut self) {

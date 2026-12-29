@@ -105,8 +105,9 @@ type OmniRenderKey = (
     Option<i64>,
 );
 type UiChromeKey = (OmniMode, PowerPrefix, ClipboardCategory, UiLocale, i32);
-type ClipSummariesCache = Rc<RefCell<Option<(u64, Vec<ClipboardSummary>)>>>;
-type SelectedImageBytes = Rc<RefCell<Option<(i64, Vec<u8>)>>>;
+type ClipSummariesCache = Rc<RefCell<Option<(u64, Rc<Vec<ClipboardSummary>>)>>>;
+type ImageBytes = std::sync::Arc<[u8]>;
+type SelectedImageBytes = Rc<RefCell<Option<(i64, ImageBytes)>>>;
 type ProcessSignalCallback = Rc<dyn Fn(niridesk_sys::ProcessTarget, String, bool)>;
 type ImageOcrCallback = Rc<dyn Fn(i64)>;
 
@@ -155,8 +156,7 @@ pub struct OmniRaySurface {
     rail_visible: Cell<bool>,
     rail_exclusive_zone_px: Cell<i32>,
     current_rail_style: Rc<Cell<RailStyle>>,
-    snippets_cache: Rc<RefCell<Option<Vec<SnippetEntry>>>>,
-    latest_clipboard_text: Rc<RefCell<Option<String>>>,
+    snippets_cache: RefCell<Option<Vec<SnippetEntry>>>,
     file_search_gen: Arc<AtomicU64>,
     file_results: Rc<RefCell<Vec<FileSearchResult>>>,
     last_file_query: Rc<RefCell<Option<String>>>,
@@ -171,10 +171,10 @@ pub struct OmniRaySurface {
     tex_cache: Rc<RefCell<TextureLruCache>>,
     app_icon_cache: Rc<RefCell<BoundedIconCache<gdk4::Texture>>>,
     failed_app_icons: Rc<RefCell<HashSet<String>>>,
-    known_app_icons: Rc<RefCell<HashSet<String>>>,
     lazy_icon_queue: Rc<RefCell<VecDeque<String>>>,
     lazy_icon_queued: Rc<RefCell<HashSet<String>>>,
     lazy_icon_gen: Rc<Cell<u64>>,
+    lazy_icon_resume: Cell<bool>,
     lazy_icon_active_gen: Rc<Cell<u64>>,
     preview_debounce_timer: Rc<RefCell<Option<glib::SourceId>>>,
     last_render_key: Rc<RefCell<Option<OmniRenderKey>>>,
@@ -200,8 +200,7 @@ impl OmniRaySurface {
         let ocr_gen: Rc<Cell<u64>> = Rc::new(Cell::new(0));
         let last_render_key: Rc<RefCell<Option<OmniRenderKey>>> = Rc::new(RefCell::new(None));
         let current_rail_style = Rc::new(Cell::new(model.snapshot.rail_style));
-        let snippets_cache: Rc<RefCell<Option<Vec<SnippetEntry>>>> = Rc::new(RefCell::new(None));
-        let latest_clipboard_text: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let snippets_cache = RefCell::new(None);
         let file_search_gen = Arc::new(AtomicU64::new(0));
         let file_results: Rc<RefCell<Vec<FileSearchResult>>> = Rc::new(RefCell::new(Vec::new()));
         let last_file_query: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
@@ -214,7 +213,6 @@ impl OmniRaySurface {
         let tex_cache = Rc::new(RefCell::new(TextureLruCache::default()));
         let app_icon_cache: Rc<RefCell<BoundedIconCache<gdk4::Texture>>> =
             Rc::new(RefCell::new(BoundedIconCache::new(APP_ICON_CACHE_CAP)));
-        let known_app_icons: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
         let preview_debounce_timer: Rc<RefCell<Option<glib::SourceId>>> =
             Rc::new(RefCell::new(None));
         let suppress_entry_signal = Rc::new(Cell::new(false));
@@ -223,7 +221,6 @@ impl OmniRaySurface {
 
         let chrome = ui_chrome::build_omniray_chrome(app, model, &locale, &ui_tx);
         let cbs = callbacks::build_omniray_callbacks(callbacks::OmniCallbackWiring {
-            ephemeral_mode: model.ephemeral,
             mode: &mode,
             clip_category: &clip_category,
             clip_filter_buttons: &chrome.clip_filter_buttons,
@@ -237,8 +234,6 @@ impl OmniRaySurface {
             items: &items,
             locale: &locale,
             current_rail_style: &current_rail_style,
-            snippets_cache: &snippets_cache,
-            latest_clipboard_text: &latest_clipboard_text,
             pending_signal: &pending_signal,
             signal_timer: &signal_timer,
             tex_cache: &tex_cache,
@@ -303,7 +298,6 @@ impl OmniRaySurface {
             )),
             current_rail_style,
             snippets_cache,
-            latest_clipboard_text,
             file_search_gen,
             file_results,
             last_file_query,
@@ -318,10 +312,10 @@ impl OmniRaySurface {
             tex_cache,
             app_icon_cache,
             failed_app_icons: Rc::new(RefCell::new(HashSet::new())),
-            known_app_icons,
             lazy_icon_queue: Rc::new(RefCell::new(VecDeque::new())),
             lazy_icon_queued: Rc::new(RefCell::new(HashSet::new())),
             lazy_icon_gen: Rc::new(Cell::new(1)),
+            lazy_icon_resume: Cell::new(false),
             lazy_icon_active_gen: Rc::new(Cell::new(0)),
             preview_debounce_timer,
             last_render_key,
@@ -377,6 +371,7 @@ impl OmniRaySurface {
         if let Some(src) = self.preview_debounce_timer.borrow_mut().take() {
             src.remove();
         }
+        self.lazy_icon_resume.set(true);
         let next_icon_gen = self.lazy_icon_gen.get().wrapping_add(1).max(1);
         self.lazy_icon_gen.set(next_icon_gen);
         self.lazy_icon_active_gen.set(0);
@@ -391,6 +386,9 @@ impl OmniRaySurface {
         self.proc_refresh_gen.fetch_add(1, Ordering::Relaxed);
         self.proc_snapshot_at.set(None);
         self.proc_results.borrow_mut().clear();
+        // A subsequent session must reload manual edits. A pending reply is
+        // accepted only while the launcher is open.
+        self.snippets_cache.borrow_mut().take();
         animate_revealer_close(&self.revealer, 120, reduced_motion, &self.anim_gen);
     }
 

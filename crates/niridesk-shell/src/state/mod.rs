@@ -1,7 +1,7 @@
 //! Central shell domain types, UI action bus, calendar math, wallpaper catalog,
 //! theme resolution helpers, and live desktop state snapshot facade (`state/`).
 //!
-//! Decomposed into five cohesive leaf modules:
+//! Decomposed into cohesive leaf modules:
 //! - `events`: `SecretBytes` (zeroized on drop), `QuickDeckSection`, `OmniMode`,
 //!   `PowerActionKind`, `UiEvent`, and `BackendCommand`.
 //! - `time_calendar`: epoch/byte formatters, display-timezone override helpers, and Gregorian
@@ -9,19 +9,27 @@
 //! - `theme_catalog`: wallpaper catalog discovery, brand SVG lookup, archetype cycling, and
 //!   dynamic OKLCH theme pair resolution.
 //! - `model`: GTK4 main-thread `ShellModel` state container and initialization.
+//! - `storage`: single-owner SQLite worker and UI read models.
 //! - `tests`: pure unit tests covering calendar math, `SecretBytes`, and theme resolution.
 //!
 //! - **Backward compatibility**: Re-exports every previously public symbol from `crate::state::*`.
 //! - **Explicitly does NOT touch**: Never performs GTK widget construction or blocking D-Bus I/O.
 
+mod clipboard_queue;
+pub(crate) use clipboard_queue::ClipboardBudget;
+pub use clipboard_queue::{ClipboardIntent, ClipboardPacket};
 mod events;
 mod model;
+mod paste;
+pub use paste::PasteTarget;
+pub(crate) mod storage;
 mod theme_catalog;
 mod time_calendar;
 #[cfg(test)]
 mod tests;
 
 pub use events::{
+    WorkspaceEdit,
     BackendCommand, OmniMode, PowerActionKind, QuickDeckSection, SecretBytes, UiEvent,
 };
 pub use model::ShellModel;

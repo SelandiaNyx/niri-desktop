@@ -253,6 +253,10 @@ impl NotificationDrawerSurface {
         }
     }
 
+    pub(crate) fn finish_reminder_add(&self, saved: bool) {
+        self.calendar.finish_add(saved);
+    }
+
     /// Refresh only the Lunar calendar & selected-day reminders from SQLite (zero notification list churn).
     pub fn sync_calendar_only(&self, model: &ShellModel) {
         self.render_ctx.locale.set(model.locale());
@@ -269,10 +273,18 @@ impl NotificationDrawerSurface {
         self.sync_header_only(model);
         self.calendar.sync_from_store(&model.store);
 
-        let rows = model
-            .store
-            .list_notifications(MAX_DRAWER_CARDS, false)
-            .unwrap_or_default();
+        let rows: Vec<_> = model.store.notifications().take(MAX_DRAWER_CARDS).cloned()
+            .map(|mut row| {
+                // A stored notification may outlive its D-Bus actions, or keep an
+                // ID that a different notification has since replaced.
+                if !row.external_id.is_some_and(|id| {
+                    model.ext_id_to_db_id.get(&id) == Some(&row.id)
+                        && model.active_dbus_ext_ids.get(&id).is_some_and(|lease| lease.active())
+                }) {
+                    row.actions.clear();
+                }
+                row
+            }).collect();
         self.clear_btn.set_sensitive(!rows.is_empty());
         if rows.is_empty() {
             self.disarm_clear_confirm(loc);

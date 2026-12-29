@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, symlink};
 
 use super::history;
-use super::object::Object;
+use crate::json_document::Object;
 use super::*;
 use crate::fs_safe::sockets::SocketWorkspace;
 use crate::managed_file::{DirectoryLock, open_dir};

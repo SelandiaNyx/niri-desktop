@@ -3,8 +3,8 @@
 //! records, changing custom formatting, or rounding opaque numbers through f64.
 //! Duplicate decoded keys (including escaped aliases) make a write ambiguous.
 
-use super::PreferenceError as Error;
-use serde::{Deserialize, de::IgnoredAny};
+use super::{Error, consume, skip_space};
+use serde::de::IgnoredAny;
 use std::{collections::HashSet, ops::Range};
 
 struct Field {
@@ -13,24 +13,10 @@ struct Field {
     value: Range<usize>,
 }
 
-pub(super) struct Object<'a> {
+pub(crate) struct Object<'a> {
     raw: &'a str,
     start: usize,
     fields: Vec<Field>,
-}
-
-fn skip_space(bytes: &[u8], i: &mut usize) {
-    while matches!(bytes.get(*i), Some(b' ' | b'\r' | b'\n' | b'\t')) {
-        *i += 1;
-    }
-}
-
-fn consume<'a, T: Deserialize<'a>>(text: &'a str, pos: &mut usize) -> Result<T, Error> {
-    let tail = text.get(*pos..).ok_or(Error::Malformed)?;
-    let mut iter = serde_json::Deserializer::from_str(tail).into_iter::<T>();
-    let value = iter.next().ok_or(Error::Malformed)??;
-    *pos += iter.byte_offset();
-    Ok(value)
 }
 
 impl<'a> Object<'a> {

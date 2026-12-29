@@ -15,6 +15,7 @@ use std::env;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+use std::sync::Arc;
 
 use niridesk_sys::fs_safe::atomic_write_bytes_strict;
 use niridesk_sys::{
@@ -28,7 +29,7 @@ use niridesk_wayland::{
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::state::UiEvent;
+use crate::state::{ClipboardBudget, SecretBytes, UiEvent};
 
 use super::super::file_mtime_if_changed;
 use super::super::launchers::SessionLockerHandle;
@@ -40,13 +41,24 @@ pub(super) fn start_clipboard_daemon(
     if !allow_compositor_connect || env::var_os("WAYLAND_DISPLAY").is_none() {
         return None;
     }
-    // Forward the owned payload once. A second unbounded channel and a dedicated
-    // forwarding task previously kept large images queued twice under pressure.
-    match ClipboardDaemonHandle::spawn(move |event| match event {
-        ClipboardEvent::SelectionCaptured { mime_type, bytes, .. } => ui_tx
-            .send(UiEvent::WaylandClipboardCaptured { mime_type, bytes })
-            .is_ok(),
-        _ => !ui_tx.is_closed(),
+    let budget = ClipboardBudget::default();
+    let changed = Arc::new(tokio::sync::Semaphore::new(1));
+    match ClipboardDaemonHandle::spawn(move |event| {
+        if let ClipboardEvent::SelectionCaptured { mime_type, bytes, .. } = event
+            && let Some(packet) = budget.reserve(SecretBytes::new(bytes))
+        {
+            return ui_tx.send(UiEvent::WaylandClipboardCaptured {
+                mime_type,
+                packet: Arc::new(packet),
+            }).is_ok();
+        }
+
+        // A secret, cleared or discarded selection is still a change of intent.
+        // Coalesce invalidations without queueing the discarded bytes.
+        if let Ok(ticket) = Arc::clone(&changed).try_acquire_owned() {
+            return ui_tx.send(UiEvent::ClipboardInvalidated(Arc::new(ticket))).is_ok();
+        }
+        !ui_tx.is_closed()
     }) {
         Ok(handle) => Some(handle),
         Err(err) => {

@@ -162,7 +162,7 @@ pub(in super::super) fn wire_prompt_submission_and_keys(ctx: PromptWireCtx<'_>) 
             }
             let buf = pv.buffer();
             let raw = buf.text(&buf.start_iter(), &buf.end_iter(), false);
-            let (attach_clip, attach_sys_diag, attach_hw_diag) = chips_c.selection_flags();
+            let (attach_sys_diag, attach_hw_diag) = chips_c.selection_flags();
 
             let cur_loc = loc_ref.get();
             let effective_prompt =
@@ -174,14 +174,12 @@ pub(in super::super) fn wire_prompt_submission_and_keys(ctx: PromptWireCtx<'_>) 
             buf.set_text("");
             *last_prompt.borrow_mut() = Some((
                 effective_prompt.clone(),
-                attach_clip,
                 attach_sys_diag,
                 attach_hw_diag,
             ));
             let send_btn_cb = send_btn_weak.clone();
             chips_c.submit_with_context(
                 effective_prompt,
-                attach_clip,
                 attach_sys_diag,
                 attach_hw_diag,
                 &conn_ref,
@@ -240,11 +238,11 @@ pub(in super::super) fn wire_prompt_submission_and_keys(ctx: PromptWireCtx<'_>) 
                 let buf = pv.buffer();
                 if buf.char_count() == 0 {
                     let prev = last_prompt_ref.borrow().clone();
-                    if let Some((prev_txt, prev_clip, prev_diag, prev_hw)) = prev {
+                    if let Some((prev_txt, prev_diag, prev_hw)) = prev {
                         buf.set_text(&prev_txt);
                         let end = buf.end_iter();
                         buf.place_cursor(&end);
-                        chips_c.apply_recall_flags(prev_clip, prev_diag, prev_hw);
+                        chips_c.apply_recall_flags(prev_diag, prev_hw);
                         return glib::Propagation::Stop;
                     }
                 }

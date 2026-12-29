@@ -25,7 +25,6 @@ use std::time::{Duration, Instant};
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{AiMessageRow, AiSessionManager};
 use tokio::sync::mpsc::UnboundedSender;
 
 use cards_and_bubbles::{
@@ -49,7 +48,7 @@ pub(crate) struct StreamingStateRefs {
     pub streaming_conv_id: Rc<RefCell<Option<String>>>,
     pub streaming_reasoning: Rc<RefCell<String>>,
     pub streaming_content: Rc<RefCell<String>>,
-    pub streaming_error: Rc<RefCell<Option<String>>>,
+    pub streaming_error: Rc<RefCell<Option<super::ReplyFailure>>>,
     pub stream_started_at: Rc<Cell<Option<Instant>>>,
     /// Maps completed assistant `AiMessageRow.id` -> elapsed wall-clock milliseconds for zero-timer
     /// `tnum` telemetry badges across conversation switches within the current session.
@@ -64,7 +63,7 @@ pub(crate) struct ChatRenderParams<'a> {
     pub last_user_prompt: &'a LastUserPrompt,
     pub ui_tx: &'a UnboundedSender<UiEvent>,
     pub on_open_config: Rc<dyn Fn()>,
-    pub on_submit_prompt: Rc<dyn Fn(String, bool, bool, bool)>,
+    pub on_submit_prompt: Rc<dyn Fn(String, bool, bool)>,
 }
 
 /// Scrollable message history and live token-streaming container inside `AiDrawerSurface`.
@@ -246,12 +245,43 @@ impl AiChatView {
         *self.live_think_expander.borrow_mut() = None;
         clear_box_children(&self.messages_box);
 
-        let mgr = AiSessionManager::new(&params.model.store);
+        let chat = &params.model.store.chat;
         let active_cid = params.streaming.active_conversation_id.borrow().clone();
-        let rows: Vec<AiMessageRow> = active_cid
-            .as_deref()
-            .and_then(|cid| mgr.load_messages(cid).ok())
-            .unwrap_or_default();
+        let rows = &chat.transcript.messages;
+
+        if chat.selected != active_cid {
+            return;
+        }
+        if chat.local_only || chat.historical {
+            let label = gtk4::Label::new(Some(if chat.local_only {
+                tr(loc, "此对话仅在本地查看。请新建对话以使用当前接口。", "Local history only. Start a new chat to use the current endpoint.")
+            } else {
+                tr(loc, "正在查看较早的消息。返回最新消息后可继续对话。", "Viewing older messages. Return to the latest messages to reply.")
+            }));
+            label.set_wrap(true);
+            label.add_css_class("nd-caption");
+            self.messages_box.append(&label);
+        }
+        if chat.transcript.has_older || chat.historical {
+            let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            for (visible, before, label) in [
+                (chat.transcript.has_older, rows.first().map(|r| r.id), tr(loc, "较早消息", "Earlier messages")),
+                (chat.historical, None, tr(loc, "返回最新", "Latest messages")),
+            ] {
+                if visible && let Some(cid) = &active_cid {
+                    let button = gtk4::Button::with_label(label);
+                    button.set_sensitive(!params.is_streaming);
+                    button.add_css_class("nd-chip");
+                    let tx = params.ui_tx.clone();
+                    let id = cid.clone();
+                    button.connect_clicked(move |_| {
+                        let _ = tx.send(UiEvent::AiPage { id: id.clone(), before });
+                    });
+                    bar.append(&button);
+                }
+            }
+            self.messages_box.append(&bar);
+        }
 
         let stream_matches_active = {
             let sc = params.streaming.streaming_conv_id.borrow();
@@ -261,7 +291,7 @@ impl AiChatView {
         let err_opt = if stream_matches_active
             || params.streaming.streaming_conv_id.borrow().is_none()
         {
-            params.streaming.streaming_error.borrow().clone()
+            *params.streaming.streaming_error.borrow()
         } else {
             None
         };
@@ -324,10 +354,18 @@ impl AiChatView {
             self.messages_box.append(&bubble);
         }
 
-        if let Some(err_text) = err_opt {
+        if let Some(failure) = err_opt {
+            let partial = params.streaming.streaming_content.borrow();
+            if stream_matches_active && !partial.is_empty() {
+                let (bubble, _, _, _) = build_message_bubble(BubbleParams {
+                    is_user: false, show_role_header: true, content: &partial, reasoning: None,
+                    is_live: false, duration_ms: None, locale: loc, tx: params.ui_tx,
+                });
+                self.messages_box.append(&bubble);
+            }
             let err_card = build_error_retry_card(
                 loc,
-                &err_text,
+                failure,
                 params.last_user_prompt,
                 &params.streaming.streaming_error,
                 params.on_submit_prompt,

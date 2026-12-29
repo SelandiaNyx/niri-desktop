@@ -154,6 +154,7 @@ async fn streams_live_sse_tokens_over_curl_and_supports_mid_stream_cancellation(
                 final_text = full_text;
                 break;
             }
+            AiStreamEvent::LimitReached => panic!("unexpected response limit"),
             AiStreamEvent::Error(e) => panic!("unexpected stream error: {e}"),
         }
     }
@@ -292,6 +293,7 @@ async fn fault_injection_corrupt_ai_json_and_malformed_sse_ndjson_streams() {
                 saw_done = true;
                 break;
             }
+            AiStreamEvent::LimitReached => panic!("unexpected response limit"),
             AiStreamEvent::Error(e) => panic!("malformed SSE lines must not fail stream: {e}"),
             AiStreamEvent::ReasoningDelta(_) => {}
         }

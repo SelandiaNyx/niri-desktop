@@ -22,6 +22,7 @@ pub mod ai_drawer;
 mod anchoring_and_focus;
 pub mod dynamic_island;
 mod frame_clock;
+pub(crate) mod live_text;
 pub(crate) mod mpris_shared;
 pub mod notifications;
 pub mod omniray;

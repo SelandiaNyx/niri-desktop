@@ -15,7 +15,7 @@ use crate::managed_file::{Image, anchored, open_dir};
 use crate::system_ops::current_unix_ms;
 use crate::text_sanitize::is_bidi_or_invisible_format;
 
-use super::object::Object;
+use crate::json_document::Object;
 use super::{AppPreference as Value, PreferenceError as Error, PreferenceKind as Kind};
 
 pub(super) const MAX_APPS: usize = 2048;

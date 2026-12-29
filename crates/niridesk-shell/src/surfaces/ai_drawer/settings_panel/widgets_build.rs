@@ -33,6 +33,8 @@ pub(super) struct PanelWidgets {
     pub(super) api_env_label: gtk4::Label,
     pub(super) api_env_entry: gtk4::Entry,
     pub(super) save_cfg_btn: gtk4::Button,
+    pub(super) undo_btn: gtk4::Button,
+    pub(super) reload_btn: gtk4::Button,
     pub(super) cfg_feedback_label: gtk4::Label,
 }
 
@@ -63,6 +65,7 @@ pub(super) fn build_panel_widgets(loc: UiLocale, reduced_motion: bool) -> PanelW
     let provider_status_label =
         gtk4::Label::new(Some(tr(loc, "推理服务：Ollama", "Provider: Ollama")));
     provider_status_label.add_css_class("nd-caption");
+    provider_status_label.add_css_class("nd-user-content");
     provider_status_label.set_hexpand(true);
     provider_status_label.set_halign(gtk4::Align::Start);
     provider_status_label.set_ellipsize(pango::EllipsizeMode::End);
@@ -158,6 +161,19 @@ pub(super) fn build_panel_widgets(loc: UiLocale, reduced_motion: bool) -> PanelW
     save_cfg_btn.set_cursor_from_name(Some("pointer"));
     save_cfg_btn.set_focus_on_click(false);
 
+    for entry in [&endpoint_entry, &model_entry, &api_env_entry] {
+        entry.add_css_class("nd-user-content");
+    }
+    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let undo_btn = gtk4::Button::with_label(tr(loc, "撤销", "Undo"));
+    let reload_btn = gtk4::Button::with_label(tr(loc, "重新读取", "Reload"));
+    for button in [&reload_btn, &undo_btn] {
+        button.add_css_class("nd-action-btn");
+        button.set_cursor_from_name(Some("pointer"));
+        actions.append(button);
+    }
+    save_cfg_btn.set_hexpand(true);
+    actions.append(&save_cfg_btn);
     cfg_card.append(&endpoint_label);
     cfg_card.append(&endpoint_entry);
     cfg_card.append(&model_label);
@@ -165,7 +181,7 @@ pub(super) fn build_panel_widgets(loc: UiLocale, reduced_motion: bool) -> PanelW
     cfg_card.append(&api_env_label);
     cfg_card.append(&api_env_entry);
     cfg_card.append(&cfg_feedback_label);
-    cfg_card.append(&save_cfg_btn);
+    cfg_card.append(&actions);
     config_revealer.set_child(Some(&cfg_card));
 
     PanelWidgets {
@@ -183,6 +199,8 @@ pub(super) fn build_panel_widgets(loc: UiLocale, reduced_motion: bool) -> PanelW
         api_env_label,
         api_env_entry,
         save_cfg_btn,
+        undo_btn,
+        reload_btn,
         cfg_feedback_label,
     }
 }

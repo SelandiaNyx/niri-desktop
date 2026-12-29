@@ -9,19 +9,24 @@
 //! - `wallpaper_events`: `handle_wallpaper_ui_event` (cycling, apply, 650ms external handoff) and
 //!   `cancel_wallpaper_hide_timer`.
 //! - `media_capture_clip`: `handle_media_or_capture_event` & `handle_app_or_clipboard_event`.
-//! - `notif_and_ai`: `handle_notification_ui_event`, diagnostics formatting, & `handle_ai_ui_event`.
+//! - `notifications`, `assistant`: drawer actions and session-scoped streaming.
+//! - `clipboard`, `launcher`: storage completions and verified app launches.
 //!
 //! - **Explicitly does NOT own**: Layer-Shell window presentation/unmaps (`surfaces_lifecycle`),
 //!   CSS provider compilation (`theme_engine`), IPC framing (`ipc_dispatch`), or Tokio loops.
 
+mod clipboard;
 mod ingestion;
+mod launcher;
 mod media_capture_clip;
-mod notif_and_ai;
+mod notifications;
+mod assistant;
 mod wallpaper_color;
 mod wallpaper_events;
 
 pub(super) use media_capture_clip::{handle_app_or_clipboard_event, handle_media_or_capture_event};
-pub(super) use notif_and_ai::{handle_ai_ui_event, handle_notification_ui_event};
+pub(super) use assistant::handle_ai_ui_event;
+pub(super) use notifications::handle_notification_ui_event;
 #[cfg(test)]
 pub(crate) use wallpaper_color::{
     MAX_ADAPTIVE_SCRIM_BOOST, adaptive_scrim_opacity_boost, generate_adaptive_scrim_css,

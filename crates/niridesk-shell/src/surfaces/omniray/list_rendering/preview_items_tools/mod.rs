@@ -27,7 +27,6 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::StateStore;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::super::query_engine::{BoundedIconCache, OmniItem, TextureLruCache};
@@ -65,12 +64,11 @@ pub(super) fn empty_state_text(mode: OmniMode, query_empty: bool, locale: UiLoca
 }
 
 /// Rebuild the right-hand Omni-Ray live preview pane for the currently selected item.
-// Flat preview container, selection, cache, and dispatch params (11 args) avoid a single-use struct.
+// Flat preview container, selection, cache, and dispatch params (10 args) avoid a single-use struct.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_preview_pane(
     preview_box: &gtk4::Box,
     selected: Option<&OmniItem>,
-    store: Option<&StateStore>,
     loaded_payload: Option<&[u8]>,
     mode: OmniMode,
     query_empty: bool,
@@ -96,7 +94,6 @@ pub(crate) fn render_preview_pane(
         OmniItem::Clipboard(clip) => render_clipboard_preview(
             preview_box,
             clip,
-            store,
             loaded_payload,
             locale,
             tex_cache,

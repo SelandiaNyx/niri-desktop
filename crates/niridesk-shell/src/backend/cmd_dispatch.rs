@@ -145,13 +145,8 @@ pub(super) async fn dispatch_backend_command(
                 .await;
         }
         BackendCommand::SampleHardwareOnce => rt.telemetry.sample_hardware_once(),
-        BackendCommand::PublishClipboard {
-            mime_type,
-            bytes,
-            auto_paste_for_app,
-        } => {
-            rt.telemetry
-                .publish_clipboard(mime_type, bytes, auto_paste_for_app);
+        BackendCommand::PublishClipboard { mime_type, packet, intent } => {
+            rt.telemetry.publish_clipboard(mime_type, packet, intent);
         }
         BackendCommand::ClearWaylandClipboard => rt.telemetry.clear_clipboard(),
         BackendCommand::WriteCrossAppThemePair {
@@ -269,11 +264,12 @@ pub(super) async fn dispatch_backend_command(
         | BackendCommand::TrayFetchMenu { .. }
         | BackendCommand::TrayMenuClick { .. }) => rt.dbus.handle_tray_command(cmd),
         BackendCommand::StartAiStream {
+            cancel,
             request_id,
             conversation_id,
             settings,
             messages,
-        } => start_ai_stream(request_id, conversation_id, settings, messages, &rt.ui_tx),
+        } => start_ai_stream(cancel, request_id, conversation_id, settings, messages, &rt.ui_tx),
         BackendCommand::ExecutePower(kind) => rt.dbus.execute_power(kind, &rt.locker).await,
         BackendCommand::AuthenticatePolkit {
             username,

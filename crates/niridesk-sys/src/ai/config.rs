@@ -108,7 +108,7 @@ impl AiProviderPreset {
 }
 
 /// Legacy connection block inside `ai-workspace.json` (`{"provider","endpoint","model","api_key_env"}`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiConnectionSettings {
     #[serde(default = "default_openai_provider_str")]
     pub provider: String,
@@ -123,6 +123,13 @@ pub struct AiConnectionSettings {
     pub api_key: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub system_prompt: String,
+}
+
+impl std::fmt::Debug for AiConnectionSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Form fields can contain pasted credentials, including in invalid drafts.
+        f.debug_struct("AiConnectionSettings").finish_non_exhaustive()
+    }
 }
 
 fn default_openai_provider_str() -> String {
@@ -155,18 +162,31 @@ impl AiConnectionSettings {
     }
 
     pub fn inferred_preset(&self) -> AiProviderPreset {
-        let ep = self.endpoint.to_ascii_lowercase();
-        if self.provider == "ollama" || ep.contains(":11434") {
-            AiProviderPreset::Ollama
-        } else if ep.contains("generativelanguage.googleapis.com") {
-            AiProviderPreset::Gemini
-        } else if ep.contains("deepseek.com") {
-            AiProviderPreset::DeepSeek
-        } else if ep.contains("api.openai.com") {
-            AiProviderPreset::OpenAiCompatible
-        } else {
-            AiProviderPreset::Custom
+        let Ok((_, local)) = validate_and_classify_endpoint(&self.endpoint) else {
+            return AiProviderPreset::Custom;
+        };
+        let Ok(url) = reqwest::Url::parse(self.endpoint.trim()) else {
+            return AiProviderPreset::Custom;
+        };
+        if local && (self.provider == "ollama" || url.port() == Some(11434)) {
+            return AiProviderPreset::Ollama;
         }
+        // Substrings in a path, an unrelated DNS suffix, or an arbitrary port
+        // never authorize a branded destination label or its credential defaults.
+        if url.port().is_some() { return AiProviderPreset::Custom; }
+        match url.host_str() {
+            Some("generativelanguage.googleapis.com") => AiProviderPreset::Gemini,
+            Some("api.deepseek.com") => AiProviderPreset::DeepSeek,
+            Some("api.openai.com") => AiProviderPreset::OpenAiCompatible,
+            _ => AiProviderPreset::Custom,
+        }
+    }
+
+    /// Origin for the user-visible recipient. Never include paths or query strings.
+    pub fn recipient(&self) -> Option<String> {
+        let (base, _) = validate_and_classify_endpoint(&self.endpoint).ok()?;
+        let url = reqwest::Url::parse(&base).ok()?;
+        Some(url.origin().ascii_serialization())
     }
 
     /// Resolve the effective bearer token from `self.api_key` or `$<self.api_key_env>`.
@@ -255,10 +275,20 @@ impl AiProfile {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiChatMessage {
     pub role: String,
     pub content: String,
+}
+
+// Backend commands can appear in diagnostics. Never include a private
+// conversation or attachments when formatting a command for Debug.
+impl std::fmt::Debug for AiChatMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiChatMessage")
+            .field("bytes", &self.content.len())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,37 +369,6 @@ impl Default for AiWorkspaceConfig {
 impl AiWorkspaceConfig {
     pub fn default_path() -> PathBuf {
         state_root_dir().join("ai-workspace.json")
-    }
-
-    pub fn load_from(path: &Path) -> Result<Self, AiError> {
-        const MAX_AI_CONFIG_BYTES: usize = 2 * 1024 * 1024;
-        let raw =
-            match crate::fs_safe::read_string_bounded_strict(path, MAX_AI_CONFIG_BYTES, true) {
-                Ok(s) => s,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(Self::default());
-                }
-                Err(err) => return Err(err.into()),
-            };
-        let mut cfg: Self = serde_json::from_str(&raw)?;
-        if cfg.profiles.is_empty() {
-            cfg.profiles = built_in_ai_profiles();
-        }
-        if !cfg.profiles.iter().any(|p| p.id == cfg.active_profile)
-            && let Some(first) = cfg.profiles.first()
-        {
-            cfg.active_profile = first.id.clone();
-        }
-        Ok(cfg)
-    }
-
-    pub fn save_to(&self, path: &Path) -> Result<(), AiError> {
-        let mut bytes = serde_json::to_vec_pretty(self)?;
-        bytes.push(b'\n');
-        // Create temp file atomically with `O_CREAT|O_EXCL|O_NOFOLLOW` and `0o600` before writing
-        // bytes so inline `api_key` values are never world-readable even briefly.
-        crate::fs_safe::atomic_write_bytes_strict(path, &bytes, 0o600, true)?;
-        Ok(())
     }
 
     pub fn active_profile_entry(&self) -> Option<&AiProfile> {

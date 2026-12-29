@@ -173,29 +173,32 @@ pub(super) fn wire_startup_signals_and_timers(
             if !guard.model.ephemeral {
                 let (y, m, d, _, hh, mm) = crate::state::local_clock_parts();
                 let (today_ymd, now_hhmm) = format_calendar_tick_keys(y, m, d, hh, mm);
-                if let Ok(due_list) = guard
-                    .model
-                    .store
-                    .claim_due_calendar_reminders(&today_ymd, &now_hhmm)
-                    && !due_list.is_empty()
-                {
+                let date = today_ymd.clone();
+                guard.model.store.port.submit(256 * 1024, move |worker| {
+                    worker.db.claim_due_calendar_reminders(&date, &now_hhmm)
+                }, move |coord, result| {
+                    let Ok(due_list) = result else {
+                        tracing::warn!("failed to query due reminders");
+                        return;
+                    };
+                    if due_list.is_empty() { return; }
+                    let mut guard = coord.borrow_mut();
                     let loc = guard.model.locale();
                     for rem in due_list {
-                        let ext_id = guard.model.next_notif_external_id;
-                        guard.model.next_notif_external_id =
-                            guard.model.next_notif_external_id.wrapping_add(1).max(1);
                         let payload = build_calendar_reminder_notification(
                             loc,
                             &today_ymd,
                             rem.title,
                             rem.time_hhmm.as_deref(),
                         );
-                        guard.ingest_notification(payload, ext_id, true);
+                        guard.ingest_notification(payload, 0, true);
                     }
                     if guard.is_notif_drawer_open() {
                         guard.notif_drawer.sync_from_model(&guard.model);
                     }
-                }
+                    drop(guard);
+                    surfaces_lifecycle::schedule_coalesced_ui_flush(coord);
+                });
             }
             glib::ControlFlow::Continue
         })

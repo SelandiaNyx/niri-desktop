@@ -1,12 +1,12 @@
 //! Bounded FIFO notification ID / `sync_tag` tracker and `org.freedesktop.Notifications`
 //! relay worker.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::notifications_dbus::DbusNotificationCommand;
+use crate::notifications_dbus::{DbusNotificationCommand, NotificationLease};
 use crate::state::UiEvent;
 
 pub(super) const MAX_ACTIVE_NOTIFICATION_IDS: usize = 1024;
@@ -16,7 +16,7 @@ pub(super) const MAX_SYNC_TAG_ENTRIES: usize = 256;
 /// and cleans up `sync_tag` mappings whenever a notification is closed.
 pub(super) struct NotificationIdTracker {
     next_id: u32,
-    active_ids: HashSet<u32>,
+    active_ids: HashMap<u32, NotificationLease>,
     active_order: VecDeque<u32>,
     sync_tag_ids: HashMap<String, u32>,
     sync_tag_order: VecDeque<String>,
@@ -28,7 +28,7 @@ impl NotificationIdTracker {
     pub(super) fn new(max_active: usize, max_sync_tags: usize) -> Self {
         Self {
             next_id: 1,
-            active_ids: HashSet::new(),
+            active_ids: HashMap::new(),
             active_order: VecDeque::new(),
             sync_tag_ids: HashMap::new(),
             sync_tag_order: VecDeque::new(),
@@ -42,6 +42,7 @@ impl NotificationIdTracker {
             replaces_id
         } else if let Some(tag) = sync_tag
             && let Some(&prev) = self.sync_tag_ids.get(tag)
+            && self.active_ids.get(&prev).is_some_and(NotificationLease::active)
         {
             prev
         } else {
@@ -50,7 +51,7 @@ impl NotificationIdTracker {
             // iterations so pigeonhole guarantees finding an unused nonzero ID.
             let mut id = self.next_id;
             for _ in 0..=self.max_active {
-                if !self.active_ids.contains(&id) {
+                if !self.active_ids.contains_key(&id) {
                     break;
                 }
                 id = id.wrapping_add(1).max(1);
@@ -61,11 +62,15 @@ impl NotificationIdTracker {
             }
             id
         };
-        if self.active_ids.insert(assigned) {
+        if let Some(old) = self.active_ids.insert(assigned, NotificationLease::default()) {
+            old.retire();
+        } else {
             self.active_order.push_back(assigned);
             while self.active_order.len() > self.max_active {
                 if let Some(evicted) = self.active_order.pop_front() {
-                    self.active_ids.remove(&evicted);
+                    if let Some(lease) = self.active_ids.remove(&evicted) {
+                        lease.retire();
+                    }
                     self.remove_sync_tags_for_id(evicted);
                 }
             }
@@ -74,12 +79,12 @@ impl NotificationIdTracker {
     }
 
     pub(super) fn close(&mut self, id: u32) -> bool {
-        let existed = self.active_ids.remove(&id);
-        if existed {
+        if let Some(lease) = self.active_ids.remove(&id) {
             self.active_order.retain(|&entry| entry != id);
             self.remove_sync_tags_for_id(id);
+            return lease.retire();
         }
-        existed
+        false
     }
 
     fn record_sync_tag(&mut self, tag: &str, id: u32) {
@@ -126,10 +131,12 @@ pub(super) fn spawn_notification_relay(
                         continue;
                     }
                     let assigned = tracker.assign(payload.replaces_id, payload.sync_tag.as_deref());
+                    let Some(lease) = tracker.active_ids.get(&assigned).cloned() else { continue };
                     let _ = reply_tx.send(assigned);
                     let _ = ui_tx.send(UiEvent::DbusNotificationArrived {
                         notif: payload,
                         assigned_id: assigned,
+                        lease,
                     });
                 }
                 DbusNotificationCommand::Close { id, reply_tx } => {
@@ -147,4 +154,26 @@ pub(super) fn spawn_notification_relay(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dismissal_replacement_and_client_close_share_only_one_lifetime() {
+        let mut tracker = NotificationIdTracker::new(4, 4);
+        let id = tracker.assign(0, Some("media"));
+        let old = tracker.active_ids[&id].clone();
+        assert_eq!(tracker.assign(0, Some("media")), id);
+        assert!(!old.retire());
+        let live = tracker.active_ids[&id].clone();
+        assert!(live.retire());
+        assert!(!tracker.close(id));
+        let next = tracker.assign(0, Some("media"));
+        assert_ne!(id, next);
+        let last = tracker.active_ids[&next].clone();
+        assert!(tracker.close(next));
+        assert!(!last.retire());
+    }
 }

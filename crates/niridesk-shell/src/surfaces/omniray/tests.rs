@@ -345,6 +345,14 @@ use niridesk_design::validate_single_language_copy;
             assert!(btns_json.iter().any(|b| b == "格式化文本"));
             assert!(!btns_json.iter().any(|b| b == "打开链接"));
 
+            let second = omni.listbox.row_at_index(1).unwrap();
+            omni.listbox.select_row(Some(&second));
+            omni.refresh_results(&model);
+            assert_eq!(omni.listbox.selected_row().unwrap().index(), 1);
+            omni.set_mode_and_reset_query(OmniMode::Clipboard, true);
+            omni.refresh_results(&model);
+            assert_eq!(omni.listbox.selected_row().unwrap().index(), 0);
+
             // Click Links pill -> only id_url shown (javascript: excluded!)
             omni.clip_filter_buttons[3].emit_clicked();
             assert_eq!(omni.items.borrow().len(), 1);
@@ -369,7 +377,6 @@ use niridesk_design::validate_single_language_copy;
             render_preview_pane(
                 &omni.preview_box,
                 Some(&js_item),
-                None,
                 None,
                 OmniMode::Clipboard,
                 true,
@@ -465,7 +472,7 @@ use niridesk_design::validate_single_language_copy;
 
         let added = enqueue_missing_lazy_icons(
             &items,
-            cached.len(),
+            &[],
             |name| cached.contains(name),
             &failed,
             &mut queue,
@@ -477,7 +484,7 @@ use niridesk_design::validate_single_language_copy;
         // Repeated refresh burst over overlapping items enqueues zero duplicate work.
         let added_again = enqueue_missing_lazy_icons(
             &items,
-            cached.len(),
+            &[],
             |name| cached.contains(name),
             &failed,
             &mut queue,
@@ -491,9 +498,10 @@ use niridesk_design::validate_single_language_copy;
             make_test_app_item(Some("alacritty")),
             make_test_app_item(Some("zed")),
         ];
+        queue.extend((queue.len()..APP_ICON_CACHE_CAP).map(|k| format!("icon-{k}")));
         let capped = enqueue_missing_lazy_icons(
             &extra,
-            APP_ICON_CACHE_CAP - 1,
+            &[],
             |_| false,
             &failed,
             &mut queue,
@@ -501,18 +509,18 @@ use niridesk_design::validate_single_language_copy;
         );
         assert_eq!(capped, 0);
 
-        let mut near_full_q = VecDeque::new();
+        let mut near_full_q = VecDeque::from_iter((0..APP_ICON_CACHE_CAP - 1).map(|k| format!("icon-{k}")));
         let mut near_full_set = HashSet::new();
         let capped_one = enqueue_missing_lazy_icons(
             &extra,
-            APP_ICON_CACHE_CAP - 1,
+            &[],
             |_| false,
             &failed,
             &mut near_full_q,
             &mut near_full_set,
         );
         assert_eq!(capped_one, 1);
-        assert_eq!(near_full_q, VecDeque::from(["alacritty".to_string()]));
+        assert_eq!(near_full_q.back().map(String::as_str), Some("alacritty"));
     }
 
     #[test]

@@ -221,7 +221,7 @@ pub(super) fn validate_settings_inputs(
     if validate_and_classify_endpoint(&endpoint).is_err() {
         return Err(CfgFeedback::InvalidUrl);
     }
-    if strip_bidi_controls_and_collapse_ws(&model).is_empty() {
+    if !AiConnectionSettings::valid_model(&model) {
         return Err(CfgFeedback::EmptyModel);
     }
     if !api_key_env.is_empty() && !is_valid_posix_env_var_name(&api_key_env) {
@@ -234,21 +234,21 @@ pub(super) fn validate_settings_inputs(
     })
 }
 
-/// Return a cloned workspace config with the active profile updated to `input`, preserving
-/// any existing inline `api_key` and `system_prompt` and leaving sibling profiles untouched.
+/// Preserve a selected profile's actual ID, including hand-written entries.
+/// Hidden fields are scoped to the resolved recipient in the system backend.
 pub(super) fn build_updated_workspace(
     prev_ws: &AiWorkspaceConfig,
     preset: AiProviderPreset,
+    profile_id: &str,
     input: ValidatedSettingsInput,
 ) -> AiWorkspaceConfig {
-    let profile_id = preset_profile_id(preset);
     let mut ws = prev_ws.clone();
     let prev_settings = ws
         .profiles
         .iter()
         .find(|pr| pr.id == profile_id)
         .map(|pr| &pr.settings);
-    let new_settings = AiConnectionSettings {
+    let mut new_settings = AiConnectionSettings {
         provider: if preset == AiProviderPreset::Ollama {
             "ollama".to_string()
         } else {
@@ -257,11 +257,15 @@ pub(super) fn build_updated_workspace(
         endpoint: input.endpoint,
         model: input.model,
         api_key_env: input.api_key_env,
-        api_key: prev_settings.and_then(|s| s.api_key.clone()),
-        system_prompt: prev_settings
-            .map(|s| s.system_prompt.clone())
-            .unwrap_or_default(),
+        api_key: None,
+        system_prompt: String::new(),
     };
+    if let Some(old) = prev_settings {
+        if old.endpoint == new_settings.endpoint {
+            new_settings.provider.clone_from(&old.provider);
+        }
+        new_settings.inherit_private_fields(old);
+    }
     if let Some(existing) = ws.profiles.iter_mut().find(|pr| pr.id == profile_id) {
         existing.settings = new_settings;
     } else {
@@ -279,7 +283,12 @@ pub(super) fn apply_cfg_feedback(lbl: &gtk4::Label, state: Option<&CfgFeedback>,
     lbl.remove_css_class("error");
     lbl.remove_css_class("success");
     match state {
-        None => lbl.set_visible(false),
+        None => {
+            // Clear the accessible text too. A hidden label may survive a
+            // locale change or a programmatic profile load.
+            lbl.set_text("");
+            lbl.set_visible(false);
+        }
         Some(CfgFeedback::InvalidUrl) => {
             lbl.add_css_class("error");
             lbl.set_text(tr(
@@ -293,8 +302,8 @@ pub(super) fn apply_cfg_feedback(lbl: &gtk4::Label, state: Option<&CfgFeedback>,
             lbl.add_css_class("error");
             lbl.set_text(tr(
                 loc,
-                "模型名称不能为空",
-                "Model identifier must not be empty",
+                "模型名称需要 1 至 256 个可见字符",
+                "Use 1 to 256 visible characters for the model",
             ));
             lbl.set_visible(true);
         }
@@ -305,6 +314,37 @@ pub(super) fn apply_cfg_feedback(lbl: &gtk4::Label, state: Option<&CfgFeedback>,
                 "密钥环境变量名格式无效：须以英文字母或下划线开头，仅含字母、数字和下划线（最多 64 个字符）",
                 "Invalid API key variable name: start with an ASCII letter or underscore, using only letters, digits, or underscores (max 64 chars)",
             ));
+            lbl.set_visible(true);
+        }
+        Some(CfgFeedback::Changed) => {
+            lbl.set_text(tr(loc, "地址已更改。如需密钥，请重新填写变量名。", "Address changed. Enter a key variable again if needed."));
+            lbl.set_visible(true);
+        }
+        Some(CfgFeedback::Pending) => {
+            lbl.set_text(tr(loc, "正在更新接口配置…", "Updating endpoint settings…"));
+            lbl.set_visible(true);
+        }
+        Some(CfgFeedback::Failed) => {
+            lbl.add_css_class("error");
+            lbl.set_text(tr(loc, "未更改配置。请检查文件或重新读取。", "No changes saved. Check the file or reload."));
+            lbl.set_visible(true);
+        }
+        Some(CfgFeedback::Preview) => {
+            lbl.set_text(tr(loc, "预览会话不会读写个人接口配置。", "Personal settings are disabled in preview."));
+            lbl.set_visible(true);
+        }
+        Some(CfgFeedback::NoUndo) => {
+            lbl.set_text(tr(loc, "没有与当前文件匹配的备份。", "No matching backup for this file."));
+            lbl.set_visible(true);
+        }
+        Some(CfgFeedback::Restored) => {
+            lbl.add_css_class("success");
+            lbl.set_text(tr(loc, "已恢复上次更改前的配置", "Previous settings restored"));
+            lbl.set_visible(true);
+        }
+        Some(CfgFeedback::Reloaded) => {
+            lbl.add_css_class("success");
+            lbl.set_text(tr(loc, "已重新读取接口配置", "Settings reloaded"));
             lbl.set_visible(true);
         }
         Some(CfgFeedback::Saved) => {

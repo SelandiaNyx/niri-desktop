@@ -249,10 +249,15 @@ fn snippet_cmd_copy_sanitizes_bidi_c0_c1_unicode_ws_and_checks_purity() {
     let (zh_rt, zh_rd, zh_rb) = snippet_cmd_copy(&rm, UiLocale::ZhCn);
     let (en_rt, en_rd, en_rb) = snippet_cmd_copy(&rm, UiLocale::EnUs);
     assert_eq!(zh_rt, "删除片段：old");
-    assert_eq!(zh_rd, "将从本地配置原子移除此片段条目");
+    assert_eq!(zh_rd, "删除后可在片段列表中撤销。");
     assert_eq!(zh_rb, "确认删除 (Enter)");
     assert_eq!(en_rt, "Remove Snippet: old");
-    assert!(en_rd.contains("snippets.json"));
+    assert!(en_rd.contains("undo"));
+    let (zh, detail, button) = snippet_cmd_copy(&SnippetCommand::Undo, UiLocale::ZhCn);
+    let (en, help, action) = snippet_cmd_copy(&SnippetCommand::Undo, UiLocale::EnUs);
+    assert_pure_pair((&zh, &en), "snippet/undo_title");
+    assert_pure_pair((&detail, &help), "snippet/undo_detail");
+    assert_pure_pair((button, action), "snippet/undo_action");
     assert_eq!(en_rb, "Remove (Enter)");
     assert_pure_pair((&zh_rt.replace("old", "旧签名"), &en_rt), "snippet/rm_title");
     assert_pure_pair((zh_rd.as_str(), en_rd.as_str()), "snippet/rm_detail");

@@ -6,7 +6,7 @@ use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 
 use super::codec::{MAX_APPS, strict_value};
-use super::object::Object;
+use crate::json_document::Object;
 use super::{AppPreference, PreferenceError as Error, PreferenceKind, UndoStatus};
 use crate::managed_file::Image;
 

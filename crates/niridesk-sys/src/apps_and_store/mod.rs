@@ -71,7 +71,7 @@ pub use omniray_colors::ColorSwatchInfo;
 pub use omniray_emoji::{EMOJI_TABLE, EmojiCategory, EmojiEntry, search_emojis};
 pub use omniray_eval::{OmniEvalResult, eval_omni_expression};
 pub use omniray_snippets::{
-    SnippetCommand, SnippetEntry, default_snippets, expand_snippet_now, expand_snippet_template,
+    SnippetCommand, SnippetEntry, default_snippets, edit_snippet_in, expand_snippet_now, expand_snippet_template,
     is_valid_snippet_key, load_snippets, load_snippets_from, local_tz_offset_secs,
     parse_snippet_command, remove_snippet_in, save_snippets_to, search_snippets,
     snippets_config_path, upsert_snippet_in,

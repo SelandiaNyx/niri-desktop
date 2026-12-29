@@ -166,6 +166,7 @@ impl ShellCoordinator {
                 self.ai_drawer.update_anchor(&self.model);
                 self.ai_anchor_dirty = false;
             }
+            self.load_chat_on_open();
             if self.ai_drawer_dirty {
                 self.ai_drawer.sync_from_model(&self.model);
                 self.ai_drawer_dirty = false;
@@ -191,8 +192,7 @@ impl ShellCoordinator {
                 self.notif_anchor_dirty = false;
             }
             let had_unread = self.model.snapshot.unread_notifications > 0;
-            if had_unread {
-                let _ = self.model.store.mark_all_notifications_read();
+            if had_unread && self.model.store.mark_all_notifications_read() {
                 self.model.snapshot.unread_notifications = 0;
                 self.rail
                     .sync_notification_badge(0, self.model.snapshot.dnd_enabled);

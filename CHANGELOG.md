@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Desktop history and clipboard
+
+- Move Shell history and ranking updates to a bounded SQLite worker. Keep expired notifications readable and retire their actions.
+- Confirm clipboard ownership and recheck focus before automatic paste. Read the current selection for snippets and editable chat drafts. Support undo for snippet and connection edits.
+- Bind new chats to their destination, keep unverified history local and preserve unsaved reply text for copying. Load application icons off the first frame without rebuilding the selected row.
+
 ### Application controls
 
 - Open the same application sheet from Software and Performance. Use Overview to manage verified windows, login and the owning native package. Launch settings include CPU selection, GPU routing, environment variables and game tools.

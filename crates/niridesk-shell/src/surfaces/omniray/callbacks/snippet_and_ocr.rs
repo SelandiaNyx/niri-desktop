@@ -13,17 +13,13 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::{OsdPayload, UiLocale};
-use niridesk_sys::apps_and_store::{
-    SnippetCommand, expand_snippet_now, remove_snippet_in, snippets_config_path, upsert_snippet_in,
-};
-use niridesk_sys::{StateStore, default_state_db_path};
+use niridesk_sys::apps_and_store::SnippetCommand;
 
 use super::super::clipboard_ops::{
     INLINE_OCR_TIMEOUT, InlineOcrError, MAX_OCR_IMAGE_BYTES, run_inline_tesseract_ocr,
 };
 use super::super::list_rendering::{OmniPreviewCtx, render_preview_pane};
 use super::super::query_engine::{OmniItem, effective_omni_mode};
-use super::super::sanitize::sanitize_single_line;
 use super::super::ImageOcrCallback;
 use super::OmniCallbackWiring;
 use crate::state::UiEvent;
@@ -48,116 +44,26 @@ type SnippetCmdCb = Rc<dyn Fn(SnippetCommand)>;
 pub(super) fn build_snippet_callbacks(
     w: &OmniCallbackWiring<'_>,
 ) -> (SnippetCopyCb, SnippetCmdCb) {
-    let on_snippet_copy: Rc<dyn Fn(String, String)> = {
-        let clip_ref = Rc::clone(w.latest_clipboard_text);
-        let loc_r = Rc::clone(w.locale);
-        let tx_c = w.ui_tx.clone();
-        Rc::new(move |key: String, template: String| {
-            let expanded = expand_snippet_now(&template, clip_ref.borrow().as_deref());
-            let clean_key = sanitize_single_line(&key);
-            let label = match loc_r.get() {
-                UiLocale::ZhCn => format!("已展开并复制片段 ;{clean_key}"),
-                UiLocale::EnUs => format!("Copied snippet ;{clean_key}"),
-            };
-            let _ = tx_c.send(UiEvent::CopyTextAndClose {
-                text: expanded,
-                label,
-            });
-        })
-    };
-
-    let on_snippet_cmd: Rc<dyn Fn(SnippetCommand)> = {
-        let cache_ref = Rc::clone(w.snippets_cache);
-        let loc_r = Rc::clone(w.locale);
-        let entry_weak = w.search_entry.downgrade();
-        let tx_c = w.ui_tx.clone();
-        Rc::new(move |cmd: SnippetCommand| {
-            let path = snippets_config_path();
-            let cache_done = Rc::clone(&cache_ref);
-            let loc_done = Rc::clone(&loc_r);
-            let entry_done = entry_weak.clone();
-            let tx_done = tx_c.clone();
-            glib::spawn_future_local(async move {
-                let l = loc_done.get();
-                match cmd {
-                    SnippetCommand::Add { key, text } => {
-                        let key_bg = key.clone();
-                        let res = gio::spawn_blocking(move || upsert_snippet_in(&path, &key_bg, &text)).await;
-                        let clean_key = sanitize_single_line(&key);
-                        match res {
-                            Ok(Ok(updated)) => {
-                                *cache_done.borrow_mut() = Some(updated);
-                                if let Some(entry_r) = entry_done.upgrade()
-                                    && entry_r.text().trim().starts_with(';')
-                                {
-                                    entry_r.set_text(";");
-                                }
-                                let _ = tx_done.send(UiEvent::ShowOsd(OsdPayload::Custom {
-                                    icon: "emblem-ok-symbolic".to_string(),
-                                    label: match l {
-                                        UiLocale::ZhCn => format!("已保存片段 ;{clean_key}"),
-                                        UiLocale::EnUs => format!("Saved snippet ;{clean_key}"),
-                                    },
-                                    progress: None,
-                                }));
-                            }
-                            Ok(Err(_)) | Err(_) => {
-                                let _ = tx_done.send(UiEvent::ShowOsd(OsdPayload::Custom {
-                                    icon: "dialog-warning-symbolic".to_string(),
-                                    label: tr(l, "保存片段失败", "Failed to save snippet").to_string(),
-                                    progress: None,
-                                }));
-                            }
-                        }
-                    }
-                    SnippetCommand::Remove { key } => {
-                        let key_bg = key.clone();
-                        let res = gio::spawn_blocking(move || remove_snippet_in(&path, &key_bg)).await;
-                        let clean_key = sanitize_single_line(&key);
-                        match res {
-                            Ok(Ok((updated, removed))) => {
-                                *cache_done.borrow_mut() = Some(updated);
-                                if let Some(entry_r) = entry_done.upgrade()
-                                    && entry_r.text().trim().starts_with(';')
-                                {
-                                    entry_r.set_text(";");
-                                }
-                                let label = match (removed, l) {
-                                    (true, UiLocale::ZhCn) => format!("已删除片段 ;{clean_key}"),
-                                    (false, UiLocale::ZhCn) => format!("未找到片段 ;{clean_key}"),
-                                    (true, UiLocale::EnUs) => format!("Removed snippet ;{clean_key}"),
-                                    (false, UiLocale::EnUs) => format!("Snippet not found: ;{clean_key}"),
-                                };
-                                let _ = tx_done.send(UiEvent::ShowOsd(OsdPayload::Custom {
-                                    icon: "user-trash-symbolic".to_string(),
-                                    label,
-                                    progress: None,
-                                }));
-                            }
-                            Ok(Err(_)) | Err(_) => {
-                                let _ = tx_done.send(UiEvent::ShowOsd(OsdPayload::Custom {
-                                    icon: "dialog-warning-symbolic".to_string(),
-                                    label: tr(l, "删除片段失败", "Failed to remove snippet").to_string(),
-                                    progress: None,
-                                }));
-                            }
-                        }
-                    }
-                }
-            });
-        })
-    };
-
-    (on_snippet_copy, on_snippet_cmd)
+    let copy = w.ui_tx.clone();
+    let edit = w.ui_tx.clone();
+    (
+        Rc::new(move |key, template| {
+            let _ = copy.send(UiEvent::ExpandSnippet { key, template });
+        }),
+        Rc::new(move |cmd| {
+            let _ = edit.send(UiEvent::EditSnippet(cmd));
+        }),
+    )
 }
 
+/// OCR uses the exact selected preview. Never open a second SQLite connection or
+/// let a deleted selection fall through to a different database.
 pub(super) fn build_image_ocr_callback(
     w: &OmniCallbackWiring<'_>,
     on_snippet_copy: &Rc<dyn Fn(String, String)>,
     on_snippet_cmd: &Rc<dyn Fn(SnippetCommand)>,
 ) -> (Rc<RefCell<Option<ImageOcrCallback>>>, ImageOcrCallback) {
     let self_ocr_slot: Rc<RefCell<Option<ImageOcrCallback>>> = Rc::new(RefCell::new(None));
-    let ephemeral_mode = w.ephemeral_mode;
     let busy_ref = Rc::clone(w.ocr_busy_clip_id);
     let gen_ref = Rc::clone(w.ocr_gen);
     let img_bytes_ref = Rc::clone(w.selected_image_bytes);
@@ -186,6 +92,10 @@ pub(super) fn build_image_ocr_callback(
             .as_ref()
             .filter(|(id, _)| *id == clip_id)
             .map(|(_, b)| b.clone());
+        let Some(cached_bytes) = cached_bytes else {
+            let _ = tx_c.send(UiEvent::LoadClipboardPreview(clip_id));
+            return;
+        };
         let this_gen = gen_ref.get().wrapping_add(1);
         gen_ref.set(this_gen);
         busy_ref.set(Some(clip_id));
@@ -221,7 +131,6 @@ pub(super) fn build_image_ocr_callback(
                 render_preview_pane(
                     &prev_r,
                     Some(item),
-                    None,
                     cached_slice.as_deref(),
                     effective_omni_mode(mode_r.get(), trimmed_q),
                     trimmed_q.is_empty(),
@@ -255,14 +164,7 @@ pub(super) fn build_image_ocr_callback(
 
         glib::spawn_future_local(async move {
             let ocr_res = gio::spawn_blocking(move || {
-                let bytes = match cached_bytes {
-                    Some(b) => b,
-                    None if !ephemeral_mode => StateStore::open_wal(default_state_db_path())
-                        .ok()
-                        .and_then(|s| s.get_clipboard_payload(clip_id).ok().flatten())
-                        .unwrap_or_default(),
-                    None => Vec::new(),
-                };
+                let bytes = cached_bytes;
                 if bytes.len() > MAX_OCR_IMAGE_BYTES {
                     return Err(InlineOcrError::PayloadTooLarge);
                 }
@@ -385,7 +287,6 @@ pub(super) fn build_image_ocr_callback(
                     render_preview_pane(
                         &prev_r,
                         Some(item),
-                        None,
                         cached_slice.as_deref(),
                         effective_omni_mode(mode_done.get(), trimmed_q),
                         trimmed_q.is_empty(),

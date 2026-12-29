@@ -84,6 +84,8 @@ pub(super) fn handle_system_and_tray_event(
         ev @ (UiEvent::LaunchDesktopApp { .. }
         | UiEvent::ActivateClipboardRow { .. }
         | UiEvent::LoadClipboardPreview(_)
+        | UiEvent::ExpandSnippet { .. }
+        | UiEvent::EditSnippet(_)
         | UiEvent::TogglePinClipboard { .. }
         | UiEvent::DeleteClipboardRow(_)
         | UiEvent::ClearClipboardHistory
@@ -121,9 +123,8 @@ pub(super) fn handle_system_and_tray_event(
         | UiEvent::AiCancelStream
         | UiEvent::AiSaveWorkspaceConfig(_)
         | UiEvent::AiSubmitPrompt { .. }
-        | UiEvent::AiStreamStarted { .. }
-        | UiEvent::AiStreamChunk { .. }
-        | UiEvent::AiStartStream { .. }) => {
+        | UiEvent::AiStreamBatch { .. }
+        | UiEvent::AiPage { .. }) => {
             handle_ai_ui_event(rc_coord, ev);
         }
         ev @ (UiEvent::StudioProcessExited { .. }

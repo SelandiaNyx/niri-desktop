@@ -2,8 +2,7 @@
 //!
 //! - **What this file owns**:
 //!   - [`SnippetEntry`] and [`SnippetCommand`] (`;+ key = text` / `;- key` inline CRUD parser).
-//!   - Safe `$XDG_CONFIG_HOME/niridesk/snippets.json` loader/saver using
-//!     [`crate::fs_safe::atomic_write_bytes_strict`] (`0o600`, symlink-rejecting).
+//!   - Reviewable edits and undo for `snippets.json` through [`edits`].
 //!   - Zero-crash fallback to built-in starter snippets when the config file is absent,
 //!     corrupt, a symlink, or exceeds [`MAX_SNIPPETS_FILE_BYTES`].
 //!   - Dynamic placeholder expansion: `{{date}}`, `{{time}}`, `{{datetime}}`, `{{clipboard}}`.
@@ -18,7 +17,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::fs_safe::{atomic_write_bytes_strict, resolve_xdg_dir_private_fallback};
+use crate::fs_safe::resolve_xdg_dir_private_fallback;
+
+mod edits;
+pub use edits::{edit_snippet_in, remove_snippet_in, save_snippets_to, upsert_snippet_in};
 use crate::text_sanitize::is_bidi_or_invisible_format;
 
 /// Maximum JSON file size accepted when loading `snippets.json` (`128 KiB`).
@@ -42,6 +44,7 @@ pub struct SnippetEntry {
 pub enum SnippetCommand {
     Add { key: String, text: String },
     Remove { key: String },
+    Undo,
 }
 
 /// Return the canonical user snippet store path: `$XDG_CONFIG_HOME/niridesk/snippets.json`.
@@ -97,6 +100,7 @@ pub fn load_snippets_from(path: &Path) -> Vec<SnippetEntry> {
         return default_snippets();
     };
 
+    let intentionally_empty = parsed.is_empty();
     let mut clean = Vec::with_capacity(parsed.len().min(MAX_SNIPPETS));
     for entry in parsed {
         let key = entry.key.trim().to_string();
@@ -115,76 +119,10 @@ pub fn load_snippets_from(path: &Path) -> Vec<SnippetEntry> {
             });
         }
     }
-    if clean.is_empty() && buf.trim_ascii() != b"[]" {
+    if clean.is_empty() && !intentionally_empty {
         return default_snippets();
     }
     clean
-}
-
-/// Atomically persist `snippets` to `path` with strict `0o600` mode and symlink rejection.
-pub fn save_snippets_to(path: &Path, snippets: &[SnippetEntry]) -> std::io::Result<()> {
-    let bounded: Vec<&SnippetEntry> = snippets.iter().take(MAX_SNIPPETS).collect();
-    let mut bytes = serde_json::to_vec_pretty(&bounded)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    bytes.push(b'\n');
-    if bytes.len() > MAX_SNIPPETS_FILE_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "snippets file exceeds 128 KiB limit",
-        ));
-    }
-    atomic_write_bytes_strict(path, &bytes, 0o600, true)
-}
-
-/// Insert or replace a snippet by `key` in `path`, returning the updated snippet list.
-pub fn upsert_snippet_in(
-    path: &Path,
-    key: &str,
-    text: &str,
-) -> std::io::Result<Vec<SnippetEntry>> {
-    let clean_key = key.trim();
-    if !is_valid_snippet_key(clean_key) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "invalid snippet key",
-        ));
-    }
-    if text.trim().is_empty() || text.chars().count() > MAX_SNIPPET_TEXT_CHARS {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "invalid snippet text",
-        ));
-    }
-    let mut list = load_snippets_from(path);
-    if let Some(existing) = list.iter_mut().find(|s| s.key == clean_key) {
-        existing.text = text.to_string();
-    } else {
-        if list.len() >= MAX_SNIPPETS {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "snippet limit reached (256)",
-            ));
-        }
-        list.push(SnippetEntry {
-            key: clean_key.to_string(),
-            text: text.to_string(),
-        });
-    }
-    save_snippets_to(path, &list)?;
-    Ok(list)
-}
-
-/// Remove a snippet by `key` in `path`, returning `(updated_list, removed)`.
-pub fn remove_snippet_in(path: &Path, key: &str) -> std::io::Result<(Vec<SnippetEntry>, bool)> {
-    let clean_key = key.trim();
-    let mut list = load_snippets_from(path);
-    let before = list.len();
-    list.retain(|s| s.key != clean_key);
-    let removed = list.len() < before;
-    if removed {
-        save_snippets_to(path, &list)?;
-    }
-    Ok((list, removed))
 }
 
 /// Validate a snippet key (non-empty, `<= 64` chars, no whitespace, control, canonical 17-char

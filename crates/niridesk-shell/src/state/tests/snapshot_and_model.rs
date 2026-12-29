@@ -344,11 +344,10 @@ fn shell_model_ephemeral_init_clamps_night_light_and_formats_osd() {
 }
 
 #[test]
-fn shell_model_reload_notification_rules_skips_corrupt_json_rows() {
-    let Ok(store) = StateStore::open_in_memory() else {
+fn shell_model_loads_notification_rules_skipping_corrupt_json_rows() {
+    let Ok(mut store) = StateStore::open_in_memory() else {
         panic!("open_in_memory failed");
     };
-    let mut model = ShellModel::new(true, store, UserDesktopState::default());
 
     let valid_rule = NotificationRule {
         id: "rule-valid".to_string(),
@@ -369,9 +368,9 @@ fn shell_model_reload_notification_rules_skips_corrupt_json_rows() {
         ("rule-valid".to_string(), valid_json),
         ("rule-corrupt".to_string(), "{not-json".to_string()),
     ];
-    assert!(model.store.save_notification_rule_rows(&rows).is_ok());
+    assert!(store.save_notification_rule_rows(&rows).is_ok());
 
-    model.reload_notification_rules();
+    let model = ShellModel::new(true, store, UserDesktopState::default());
     let loaded = model.notif_rules.rules();
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].id, "rule-valid");

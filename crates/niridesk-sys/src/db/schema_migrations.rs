@@ -196,6 +196,11 @@ impl StateStore {
              CREATE INDEX IF NOT EXISTS idx_ai_conversations_updated
                  ON ai_conversations(updated_at_ms DESC);
 
+             CREATE TABLE IF NOT EXISTS ai_destinations (
+                 conversation_id TEXT PRIMARY KEY REFERENCES ai_conversations(id) ON DELETE CASCADE,
+                 destination TEXT NOT NULL
+             );
+
              CREATE TABLE IF NOT EXISTS ai_messages (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  conversation_id TEXT NOT NULL REFERENCES ai_conversations(id) ON DELETE CASCADE,

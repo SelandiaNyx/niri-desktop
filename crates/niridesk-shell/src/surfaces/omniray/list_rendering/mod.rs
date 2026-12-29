@@ -20,6 +20,6 @@ pub(crate) use color_swatches::{
 };
 pub(crate) use listbox_and_icons::{
     OmniPreviewCtx, decode_icon_bitmap_from_path, populate_omni_listbox,
-    rasterize_app_icon_texture, resolve_app_icon_path, texture_from_decoded_bitmap,
+    resolve_app_icon_path, texture_from_decoded_bitmap,
 };
 pub(crate) use preview_items_tools::render_preview_pane;

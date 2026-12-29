@@ -110,7 +110,6 @@ impl OmniRaySurface {
                 &prev_rc,
                 borrowed.first(),
                 None,
-                None,
                 cur_mode,
                 trimmed_q.is_empty(),
                 l,
@@ -192,7 +191,6 @@ impl OmniRaySurface {
             render_preview_pane(
                 &prev_rc,
                 borrowed.first(),
-                None,
                 None,
                 cur_mode,
                 trimmed_q.is_empty(),

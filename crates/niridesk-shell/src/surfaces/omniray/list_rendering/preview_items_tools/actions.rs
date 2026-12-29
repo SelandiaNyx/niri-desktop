@@ -132,7 +132,7 @@ pub(super) fn render_os_action_preview(
     ctx: &OmniPreviewCtx,
 ) {
     let hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    let icon = make_omni_icon_image(action.icon_name, 36, app_icons);
+    let icon = make_omni_icon_image(action.icon_name, 36, app_icons, false);
     let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     let title = gtk4::Label::new(Some(action.title(locale)));
     title.add_css_class("nd-headline");
@@ -196,7 +196,7 @@ pub(super) fn render_studio_setting_preview(
     tx: &UnboundedSender<UiEvent>,
 ) {
     let hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    let icon = make_omni_icon_image(setting.icon_name, 36, app_icons);
+    let icon = make_omni_icon_image(setting.icon_name, 36, app_icons, false);
     let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     let title = gtk4::Label::new(Some(setting.title(locale)));
     title.add_css_class("nd-headline");

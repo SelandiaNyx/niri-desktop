@@ -3,16 +3,15 @@
 //! - **What this file owns**: `BubbleParams`, `build_empty_welcome_card`,
 //!   `build_error_retry_card`, `build_inline_copy_pill`, and `build_message_bubble`.
 //! - **Does NOT own**: Live flush scheduling (`mod.rs`) or Markdown parsing (`markdown_format`).
-//! - **Lifecycle safety**: Downgrades `err_card` inside `retry_btn.connect_clicked` and button
-//!   handles inside copy-pill feedback timers, and cancels pending copy-pill timers on destroy.
+//! - **Lifecycle safety**: Retry holds weak widget handles. Copy buttons submit a single
+//!   publication request and the shell shows success only after its Wayland receipt.
 //! - **Display sanitization**: Strips the canonical 17 Unicode Bidi/BOM/ZWSP formatters (including
 //!   `U+200D` ZWJ) and non-layout controls from external error/chat/code labels while keeping raw
 //!   clipboard copy payloads intact.
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Duration;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
@@ -20,6 +19,7 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::super::ReplyFailure;
 use super::super::context_chips::{LastUserPrompt, split_user_hw_diagnostics_context};
 use super::markdown_format::{
     ContentSegment, extract_first_code_block, format_reply_telemetry, split_content_segments,
@@ -54,7 +54,7 @@ pub(super) struct BubbleParams<'a> {
 pub(super) fn build_empty_welcome_card(
     loc: UiLocale,
     on_open_config: Rc<dyn Fn()>,
-    on_submit_prompt: Rc<dyn Fn(String, bool, bool, bool)>,
+    on_submit_prompt: Rc<dyn Fn(String, bool, bool)>,
 ) -> gtk4::Box {
     let empty_card = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     empty_card.add_css_class("nd-preview-pane");
@@ -69,7 +69,7 @@ pub(super) fn build_empty_welcome_card(
 
     let sub = gtk4::Label::new(Some(tr(
         loc,
-        "支持本地 Ollama 与 OpenAI、Gemini、DeepSeek 流式对话；可一键附带剪贴板或脱敏硬件诊断上下文。",
+        "支持本地 Ollama 与 OpenAI、Gemini、DeepSeek 流式对话；可在草稿中插入剪贴板文字或附带脱敏硬件诊断。",
         "Supports local Ollama and OpenAI, Gemini, DeepSeek streaming with one-click clipboard and sanitized diagnostics context.",
     )));
     sub.add_css_class("nd-caption");
@@ -103,7 +103,7 @@ pub(super) fn build_empty_welcome_card(
         let p_owned = prompt_txt.to_string();
         let submit_cb = Rc::clone(&on_submit_prompt);
         chip.connect_clicked(move |_| {
-            submit_cb(p_owned.clone(), false, with_sys_diag, with_hw_diag);
+            submit_cb(p_owned.clone(), with_sys_diag, with_hw_diag);
         });
         starters_flow.insert(&chip, -1);
         if let Some(child) = chip.parent() {
@@ -129,10 +129,10 @@ pub(super) fn build_empty_welcome_card(
 
 pub(super) fn build_error_retry_card(
     loc: UiLocale,
-    err_text: &str,
+    failure: ReplyFailure,
     last_user_prompt: &LastUserPrompt,
-    streaming_error: &Rc<RefCell<Option<String>>>,
-    on_submit_prompt: Rc<dyn Fn(String, bool, bool, bool)>,
+    streaming_error: &Rc<RefCell<Option<ReplyFailure>>>,
+    on_submit_prompt: Rc<dyn Fn(String, bool, bool)>,
 ) -> gtk4::Box {
     let err_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     err_card.add_css_class("nd-notif-card");
@@ -153,19 +153,20 @@ pub(super) fn build_error_retry_card(
         retry_btn.connect_clicked(move |_| {
             *err_slot.borrow_mut() = None;
             let recalled = last_p.borrow().clone();
-            if let Some((p, ac, ad, ahw)) = recalled {
+            if let Some((p, ad, ahw)) = recalled {
                 if let Some(card_c) = card_weak.upgrade() {
                     card_c.set_visible(false);
                 }
-                on_submit_prompt(p, ac, ad, ahw);
+                on_submit_prompt(p, ad, ahw);
             }
         });
     }
     hdr_row.append(&hdr);
-    hdr_row.append(&retry_btn);
-
-    let err_clean = sanitize_multiline_display(err_text);
-    let body = gtk4::Label::new(Some(err_clean.as_ref()));
+    // A local write failure must never offer to resend private content.
+    if failure == ReplyFailure::Interrupted {
+        hdr_row.append(&retry_btn);
+    }
+    let body = gtk4::Label::new(Some(failure.message(loc)));
     body.set_use_markup(false);
     body.add_css_class("nd-caption");
     body.set_selectable(true);
@@ -184,12 +185,10 @@ fn apply_tabular_numerals(label: &gtk4::Label) {
     label.set_attributes(Some(&attrs));
 }
 
-/// Build a compact inline copy pill that copies via the GDK clipboard (plus the shell clipboard
-/// event bus for history & toast sync) and shows brief `"Copied"` / `"已复制"` feedback using a
-/// single click-triggered one-shot timer guarded by a weak button reference.
+/// One owner per selection. A separate GDK write would revoke the Wayland
+/// receipt and could duplicate the same private text in clipboard history.
 fn build_inline_copy_pill(
     label_text: &'static str,
-    copied_label: &'static str,
     toast_msg: String,
     payload: String,
     tx: &UnboundedSender<UiEvent>,
@@ -201,54 +200,13 @@ fn build_inline_copy_pill(
     btn.set_tooltip_text(Some(label_text));
     btn.update_property(&[gtk4::accessible::Property::Label(label_text)]);
 
-    let feedback_gen = Rc::new(Cell::new(0u64));
-    let feedback_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-    {
-        let timer_destroy = Rc::clone(&feedback_timer);
-        let gen_destroy = Rc::clone(&feedback_gen);
-        btn.connect_destroy(move |_| {
-            gen_destroy.set(gen_destroy.get().wrapping_add(1));
-            let pending = timer_destroy.borrow_mut().take();
-            if let Some(src) = pending {
-                src.remove();
-            }
-        });
-    }
     let tx_c = tx.clone();
-    btn.connect_clicked(move |b| {
-        if let Some(display) = gdk4::Display::default() {
-            display.clipboard().set_text(&payload);
-        }
+    btn.connect_clicked(move |_| {
         let _ = tx_c.send(UiEvent::CopyPlainText {
             text: payload.clone(),
             toast_label: Some(toast_msg.clone()),
         });
-
-        let prev = feedback_timer.borrow_mut().take();
-        if let Some(src) = prev {
-            src.remove();
-        }
-        let cur_gen = feedback_gen.get().wrapping_add(1);
-        feedback_gen.set(cur_gen);
-        b.set_label(copied_label);
-        b.add_css_class("active");
-
-        let weak_btn = b.downgrade();
-        let gen_ref = Rc::clone(&feedback_gen);
-        let timer_cb = Rc::clone(&feedback_timer);
-        let src = glib::timeout_add_local_once(Duration::from_millis(1400), move || {
-            *timer_cb.borrow_mut() = None;
-            if gen_ref.get() != cur_gen {
-                return;
-            }
-            if let Some(btn_live) = weak_btn.upgrade() {
-                btn_live.set_label(label_text);
-                btn_live.remove_css_class("active");
-            }
-        });
-        *feedback_timer.borrow_mut() = Some(src);
     });
-
     btn
 }
 
@@ -313,6 +271,7 @@ pub(super) fn build_message_bubble(
 
         let think_clean = sanitize_multiline_display(think.trim());
         let think_lbl = gtk4::Label::new(Some(think_clean.as_ref()));
+        think_lbl.add_css_class("nd-user-content");
         think_lbl.set_use_markup(false);
         think_lbl.add_css_class("nd-caption");
         think_lbl.set_wrap(true);
@@ -339,6 +298,7 @@ pub(super) fn build_message_bubble(
         if !prompt_body.is_empty() || hw_diag_opt.is_none() {
             let prompt_clean = sanitize_multiline_display(prompt_body);
             let body_lbl = gtk4::Label::new(Some(prompt_clean.as_ref()));
+            body_lbl.add_css_class("nd-user-content");
             body_lbl.set_use_markup(false);
             body_lbl.set_selectable(true);
             body_lbl.set_wrap(true);
@@ -377,6 +337,7 @@ pub(super) fn build_message_bubble(
     if p.is_live {
         let live_clean = sanitize_multiline_display(p.content);
         let body_lbl = gtk4::Label::new(Some(live_clean.as_ref()));
+        body_lbl.add_css_class("nd-user-content");
         body_lbl.set_use_markup(false);
         body_lbl.set_selectable(true);
         body_lbl.set_wrap(true);
@@ -390,6 +351,7 @@ pub(super) fn build_message_bubble(
     if segments.is_empty() {
         let body_clean = sanitize_multiline_display(p.content);
         let body_lbl = gtk4::Label::new(Some(body_clean.as_ref()));
+        body_lbl.add_css_class("nd-user-content");
         body_lbl.set_use_markup(false);
         body_lbl.set_selectable(true);
         body_lbl.set_wrap(true);
@@ -402,6 +364,7 @@ pub(super) fn build_message_bubble(
                 ContentSegment::Text(txt) => {
                     let txt_clean = sanitize_multiline_display(&txt);
                     let lbl = gtk4::Label::new(Some(txt_clean.as_ref()));
+                    lbl.add_css_class("nd-user-content");
                     lbl.set_use_markup(false);
                     lbl.set_selectable(true);
                     lbl.set_wrap(true);
@@ -417,6 +380,7 @@ pub(super) fn build_message_bubble(
                         let code_clean = sanitize_multiline_display(&code);
                         gtk4::Label::new(Some(code_clean.as_ref()))
                     };
+                    code_lbl.add_css_class("nd-user-content");
                     code_lbl.set_use_markup(false);
                     code_lbl.set_selectable(true);
                     code_lbl.set_wrap(true);
@@ -432,13 +396,9 @@ pub(super) fn build_message_bubble(
                     let tip = tr(p.locale, "复制代码", "Copy Code");
                     copy_code_btn.set_tooltip_text(Some(tip));
                     copy_code_btn.update_property(&[gtk4::accessible::Property::Label(tip)]);
-                    let toast_msg =
-                        tr(p.locale, "已复制代码片段", "Copied code block").to_string();
+                    let toast_msg = tr(p.locale, "已复制代码片段", "Copied code block").to_string();
                     let tx_c = p.tx.clone();
                     copy_code_btn.connect_clicked(move |_| {
-                        if let Some(display) = gdk4::Display::default() {
-                            display.clipboard().set_text(&code);
-                        }
                         let _ = tx_c.send(UiEvent::CopyPlainText {
                             text: code.clone(),
                             toast_label: Some(toast_msg.clone()),
@@ -459,7 +419,6 @@ pub(super) fn build_message_bubble(
 
     let copy_reply_pill = build_inline_copy_pill(
         tr(p.locale, "复制回复", "Copy Reply"),
-        tr(p.locale, "已复制", "Copied"),
         tr(p.locale, "已复制 AI 回复", "Copied AI reply").to_string(),
         p.content.to_string(),
         p.tx,
@@ -469,7 +428,6 @@ pub(super) fn build_message_bubble(
     if let Some(first_code) = extract_first_code_block(p.content) {
         let copy_code_pill = build_inline_copy_pill(
             tr(p.locale, "复制代码", "Copy Code"),
-            tr(p.locale, "已复制", "Copied"),
             tr(p.locale, "已复制代码片段", "Copied code block").to_string(),
             first_code,
             p.tx,

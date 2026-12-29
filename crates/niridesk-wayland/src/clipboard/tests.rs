@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 
 use wayland_client::backend::ObjectId;
 
+use super::publication::{consume_own_echo_token, should_skip_selection_common};
 use super::engine::{
-    ClipboardWaylandState, consume_own_echo_token, handle_device_finished, push_pending_receive,
-    register_data_offer, should_skip_selection_common,
+    ClipboardWaylandState, handle_device_finished, push_pending_receive,
+    register_data_offer,
 };
 use super::pipe_io::{
     BoundedReadOutcome, create_nonblocking_pipe, read_nonblocking_pipe_bounded,
@@ -113,7 +114,7 @@ fn write_broken_pipe_epipe_and_empty_pipe_eof_exit_cleanly() {
 #[test]
 fn self_echo_token_and_pending_receive_cap_prevent_race_and_fd_exhaustion() {
     let mut tokens = VecDeque::new();
-    let tok = next_echo_token();
+    let tok = next_echo_token().unwrap();
     tokens.push_back(tok.clone());
 
     // Concurrent third-party copy with identical plain-text MIMEs (no token) is NOT swallowed.
@@ -484,11 +485,11 @@ fn mime_normalization_priority_order_and_expansion_edge_cases() {
 
 #[test]
 fn echo_token_suppression_out_of_order_and_expired_receive_pruning() {
-    let tok1 = next_echo_token();
-    let tok2 = next_echo_token();
-    let prefix = format!("x-niridesk-self-{}-", std::process::id());
-    assert!(tok1.starts_with(&prefix));
-    assert!(tok2.starts_with(&prefix));
+    let tok1 = next_echo_token().unwrap();
+    let tok2 = next_echo_token().unwrap();
+    let prefix = "x-niridesk-self-";
+    assert!(tok1.starts_with(prefix));
+    assert!(tok2.starts_with(prefix));
     assert_ne!(tok1, tok2);
     assert!(is_safe_mime_type(&tok1));
 

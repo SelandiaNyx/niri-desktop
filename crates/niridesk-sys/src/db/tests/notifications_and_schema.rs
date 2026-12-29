@@ -433,3 +433,28 @@ fn repos_enforce_bidi_sanitization_strict_dates_roles_and_overflow_safe_bounds()
     assert!(store.append_ai_message("conv-1", "user", &"a".repeat(512 * 1024 + 1), 2).is_err());
     assert_eq!(store.list_ai_conversations(None, usize::MAX).unwrap().len(), 1);
 }
+
+#[test]
+fn failed_replacement_rolls_back_the_deletion_and_preserves_read_state() {
+    let store = StateStore::open_in_memory().unwrap();
+    let mut entry = NewNotification {
+        external_id: Some(7), app_name: "fixture".into(), app_icon: String::new(),
+        summary: "before".into(), body: "original".into(), category: String::new(),
+        urgency: 1, actions: vec![], timestamp_ms: 11, read: true,
+    };
+    let id = store.insert_notification(&entry).unwrap();
+    store.conn.execute_batch(
+        "CREATE TEMP TRIGGER refuse_insert BEFORE INSERT ON notifications
+         BEGIN SELECT RAISE(ABORT, 'fixture'); END;"
+    ).unwrap();
+    entry.summary = "after".into();
+    entry.read = false;
+    assert!(store.replace_notification(Some(id), &entry.prepare(39).unwrap()).is_err());
+    let rows = store.list_notifications(5, false).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].id, rows[0].summary.as_str(), rows[0].read), (id, "before", true));
+    store.conn.execute_batch("DROP TRIGGER refuse_insert").unwrap();
+    let next = store.replace_notification(Some(id), &entry.prepare(39).unwrap()).unwrap();
+    assert_ne!(next, id);
+    assert_eq!(store.unread_notification_count().unwrap(), 1);
+}

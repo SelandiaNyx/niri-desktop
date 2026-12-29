@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use niridesk_sys::{
     AiChatMessage, AiConnectionSettings, AiStreamEvent, NiriClient, ScreenRecorderConfig,
-    ScreenRecorderController, ScreenRecordingResult, run_screen_ocr, stream_chat_completion,
+    ScreenRecorderController, ScreenRecordingResult, run_screen_ocr,
 };
 use tokio::sync::mpsc;
 
@@ -290,41 +290,49 @@ pub(in crate::backend) fn spawn_color_pick(
 }
 
 pub(in crate::backend) fn start_ai_stream(
+    cancel: niridesk_sys::AiCancelHandle,
     request_id: u64,
     conversation_id: String,
     settings: Box<AiConnectionSettings>,
     messages: Vec<AiChatMessage>,
     ui_tx: &mpsc::UnboundedSender<UiEvent>,
 ) {
-    match stream_chat_completion(&settings, messages) {
-        Ok((mut rx, cancel_handle)) => {
-            let _ = ui_tx.send(UiEvent::AiStreamStarted {
-                request_id,
-                conversation_id: conversation_id.clone(),
-                cancel_handle,
-            });
-            let ui_ai = ui_tx.clone();
-            tokio::spawn(async move {
-                while let Some(event) = rx.recv().await {
-                    if ui_ai
-                        .send(UiEvent::AiStreamChunk {
-                            request_id,
-                            conversation_id: conversation_id.clone(),
-                            event,
-                        })
-                        .is_err()
-                    {
-                        break;
+    let ui = ui_tx.clone();
+    tokio::spawn(async move {
+        if cancel.is_cancelled() {
+            return;
+        }
+        // A fast source can emit hundreds of thousands of single-character
+        // deltas. Keep the transport's backpressure all the way to GTK.
+        let credits = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+        let mut stream = niridesk_sys::ai::stream_chat_with_cancel(&settings, messages, cancel.clone());
+        while !cancel.is_cancelled() {
+            let Ok(credit) = credits.clone().acquire_owned().await else { break };
+            let mut events = Vec::new();
+            match &mut stream {
+                Ok(rx) => {
+                    if rx.recv_many(&mut events, 128).await == 0 {
+                        if cancel.is_cancelled() { break; }
+                        events.push(AiStreamEvent::Error("stream closed".into()));
                     }
                 }
-            });
-        }
-        Err(err) => {
-            let _ = ui_tx.send(UiEvent::AiStreamChunk {
+                Err(err) => events.push(AiStreamEvent::Error(err.to_string())),
+            }
+            let terminal = events.iter().any(|event| !matches!(event,
+                AiStreamEvent::Delta(_) | AiStreamEvent::ReasoningDelta(_)
+            ));
+            if ui.send(UiEvent::AiStreamBatch {
                 request_id,
-                conversation_id,
-                event: AiStreamEvent::Error(err.to_string()),
-            });
+                conversation_id: conversation_id.clone(),
+                events,
+                credit: std::sync::Arc::new(credit),
+            }).is_err() {
+                cancel.cancel();
+                break;
+            }
+            if terminal {
+                break;
+            }
         }
-    }
+    });
 }

@@ -102,8 +102,8 @@ pub enum BackendCommand {
 
     PublishClipboard {
         mime_type: String,
-        bytes: Vec<u8>,
-        auto_paste_for_app: Option<Option<String>>,
+        packet: crate::state::ClipboardPacket,
+        intent: crate::state::ClipboardIntent,
     },
     ClearWaylandClipboard,
 
@@ -189,6 +189,7 @@ pub enum BackendCommand {
     },
 
     StartAiStream {
+        cancel: niridesk_sys::AiCancelHandle,
         request_id: u64,
         conversation_id: String,
         settings: Box<AiConnectionSettings>,

@@ -4,5 +4,7 @@
 //!   session-history and streaming tests.
 //! - **Explicitly does NOT touch**: Uses loopback TCP listeners and in-memory SQLite only.
 
+mod destinations;
 mod history_and_stream;
 mod ssrf_and_providers;
+mod workspace;

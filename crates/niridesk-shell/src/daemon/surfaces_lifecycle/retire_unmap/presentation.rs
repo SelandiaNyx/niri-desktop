@@ -56,6 +56,11 @@ impl ShellCoordinator {
         win: &gtk4::ApplicationWindow,
         kb_mode: KeyboardMode,
     ) {
+        if key == "niridesk-omniray" {
+            self.model.paste.open(&self.model.niri);
+        } else if kb_mode != KeyboardMode::None {
+            self.model.paste.cancel();
+        }
         self.record_surface_transition();
         let next_seq = next_surface_seq(self.surface_unmap_seq.get(key).copied());
         self.surface_unmap_seq.insert(key, next_seq);

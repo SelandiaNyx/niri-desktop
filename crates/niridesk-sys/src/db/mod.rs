@@ -15,6 +15,9 @@ use rusqlite::Connection;
 use thiserror::Error;
 
 mod ai_chat_repo;
+pub(crate) use ai_chat_repo::MAX_AI_MESSAGE_BYTES;
+mod ai_history;
+pub use ai_history::Transcript;
 mod blob_storage;
 mod clipboard_repo;
 mod hash_and_media;
@@ -32,7 +35,7 @@ pub use hash_and_media::{
     Sha256Hasher, extract_safe_http_url, is_safe_http_url, sha256_bytes, sha256_hex,
     sniff_image_dimensions,
 };
-pub use notifications_repo::{NewNotification, NotificationRow};
+pub use notifications_repo::{NewNotification, NotificationRow, PreparedNotification};
 pub use reminders_repo::CalendarReminderRow;
 
 /// Default maximum number of clipboard entries retained in the ring buffer

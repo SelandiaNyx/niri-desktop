@@ -23,7 +23,7 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{AiConversationRow, AiSessionManager};
+use niridesk_sys::AiConversationRow;
 
 use super::AiDrawerSurface;
 use super::chat_view::{ChatRenderParams, localize_default_conv_title};
@@ -137,6 +137,23 @@ impl AiDrawerSurface {
         );
     }
 
+    /// Clear retry state on conversation or provider changes. Keeping the editor's
+    /// visible draft is safe; hidden request data must not follow a new recipient.
+    pub(crate) fn reset_chat_context(&self) {
+        *self.last_user_prompt.borrow_mut() = None;
+        self.streaming.streaming_content.borrow_mut().clear();
+        self.streaming.streaming_reasoning.borrow_mut().clear();
+        *self.streaming.streaming_error.borrow_mut() = None;
+        *self.streaming.streaming_conv_id.borrow_mut() = None;
+    }
+
+    pub(crate) fn restore_unsent_draft(&self) {
+        if self.prompt_view.buffer().char_count() == 0
+            && let Some((text, _, _)) = &*self.last_user_prompt.borrow() {
+            self.prompt_view.buffer().set_text(text);
+        }
+    }
+
     /// Reset two-step delete confirmation if currently armed.
     pub fn disarm_delete_confirm(&self) {
         self.disarm_delete_inner(true);
@@ -182,6 +199,11 @@ impl AiDrawerSurface {
     /// Hydrate provider endpoint/model entry fields from the persisted AI workspace config.
     pub fn populate_config_entries_from_workspace(&self, model: &ShellModel) {
         self.settings.populate_from_workspace(model);
+    }
+
+    pub(crate) fn complete_workspace_change(&self, model: &ShellModel, feedback: super::CfgFeedback) {
+        self.settings.complete(model, feedback);
+        self.sync_from_model(model);
     }
 
     /// Synchronize drawer chrome, locale copy, settings panel, dropdown, and chat history.
@@ -243,18 +265,18 @@ impl AiDrawerSurface {
         });
     }
 
-    fn build_submit_prompt_callback(&self) -> Rc<dyn Fn(String, bool, bool, bool)> {
+    fn build_submit_prompt_callback(&self) -> Rc<dyn Fn(String, bool, bool)> {
         let chips_c = self.chips.clone();
         let conn_ref = Rc::clone(&self.connecting);
         // Downgrade widget handle so retry/starter callbacks never retain a strong widget cycle.
         let send_btn_weak = self.send_or_stop_btn.downgrade();
         let last_p = Rc::clone(&self.last_user_prompt);
         let loc_ref = Rc::clone(&self.locale);
-        Rc::new(move |prompt_txt, ac, ad, ahw| {
+        Rc::new(move |prompt_txt, ad, ahw| {
             let cur_loc = loc_ref.get();
-            *last_p.borrow_mut() = Some((prompt_txt.clone(), ac, ad, ahw));
+            *last_p.borrow_mut() = Some((prompt_txt.clone(), ad, ahw));
             let btn_cb = send_btn_weak.clone();
-            chips_c.submit_with_context(prompt_txt, ac, ad, ahw, &conn_ref, || {
+            chips_c.submit_with_context(prompt_txt, ad, ahw, &conn_ref, || {
                 if let Some(btn) = btn_cb.upgrade() {
                     sync_send_or_stop_button(&btn, true, cur_loc);
                 }
@@ -263,10 +285,9 @@ impl AiDrawerSurface {
     }
 
     fn sync_session_dropdown(&self, model: &ShellModel, loc: UiLocale) {
-        let mgr = AiSessionManager::new(&model.store);
-        let convs: Vec<AiConversationRow> = mgr.list_conversations(None, 500).unwrap_or_default();
+        let convs = &model.store.chat.index;
         let current_id = self.streaming.active_conversation_id.borrow().clone();
-        let plan = plan_session_dropdown(&convs, current_id.as_deref(), loc);
+        let plan = plan_session_dropdown(convs, current_id.as_deref(), loc);
 
         self.suppress_session_signal.set(true);
         if plan.is_empty {

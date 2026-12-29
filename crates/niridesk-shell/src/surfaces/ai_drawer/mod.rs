@@ -24,6 +24,7 @@ mod context_chips;
 mod lifecycle_tests;
 mod settings_panel;
 mod stream_state;
+pub(crate) use stream_state::ReplyFailure;
 mod sync;
 #[cfg(test)]
 mod tests;
@@ -48,6 +49,7 @@ use chat_view::AiChatView;
 use chat_view::StreamingStateRefs;
 use context_chips::{AiContextChips, LastUserPrompt};
 use settings_panel::AiSettingsPanel;
+pub(crate) use settings_panel::CfgFeedback;
 pub(crate) use widgets_and_wire::sync_send_or_stop_button;
 
 use crate::state::UiEvent;
@@ -85,6 +87,9 @@ pub struct AiDrawerSurface {
 
 impl Drop for AiDrawerSurface {
     fn drop(&mut self) {
+        if let Some(cancel) = self.active_cancel.borrow_mut().take() {
+            cancel.cancel();
+        }
         if let Some(src) = self.delete_arm_timer.borrow_mut().take() {
             src.remove();
         }

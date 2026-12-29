@@ -12,6 +12,7 @@
 //!   via `tokio::task::spawn_blocking`.
 
 mod niri_actions;
+mod paste;
 mod wayland_and_disk;
 
 use std::collections::HashMap;
@@ -225,8 +226,10 @@ impl TelemetryState {
             }));
         }
 
-        let clipboard_daemon =
-            start_clipboard_daemon(allow_compositor_connect, ui_tx.clone());
+        let clipboard_ui = ui_tx.clone();
+        let clipboard_daemon = tokio::task::spawn_blocking(move || {
+            start_clipboard_daemon(allow_compositor_connect, clipboard_ui)
+        }).await.ok().flatten();
         let (inh_tx, inh_rx) = watch::channel(false);
         let idle_watcher = start_idle_watcher(
             ephemeral,

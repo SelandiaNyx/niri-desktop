@@ -2,7 +2,7 @@
 //! and shared action footer helper.
 //!
 //! - **Owns**: `OmniPreviewCtx`, `MAX_CODE_PREVIEW_CHARS`, `APP_ICON_CACHE_SIZE`,
-//!   `populate_omni_listbox`, `load_pixbuf_as_memory_texture`, `rasterize_app_icon_texture`,
+//!   `populate_omni_listbox`, `decode_icon_bitmap_from_path`, `resolve_app_icon_path`,
 //!   `make_omni_icon_image`, and `action_footer`.
 //! - **Does NOT own**: Right-pane preview builders (`preview_items_media`, `preview_items_tools`)
 //!   or OKLCH color swatch rendering (`color_swatches`).
@@ -203,6 +203,13 @@ pub(crate) fn populate_omni_listbox(
             OmniItem::SnippetCmd(cmd) => {
                 user_content_title = true;
                 match cmd {
+                    SnippetCommand::Undo => (
+                        "edit-undo-symbolic",
+                        tr(locale, "撤销上次片段更改", "Undo last snippet edit").to_owned(),
+                        tr(locale, "撤销", "Undo").to_owned(),
+                        None,
+                        true,
+                    ),
                     SnippetCommand::Add { key, .. } => {
                         let clean_key = sanitize_single_line(key);
                         (
@@ -277,7 +284,8 @@ pub(crate) fn populate_omni_listbox(
             g_lbl.add_css_class("nd-user-content");
             hbox.append(&g_lbl);
         } else {
-            let img = make_omni_icon_image_with_theme(icon_name, 24, app_icons, icon_theme.as_ref());
+            let desktop = matches!(item, OmniItem::App(_) | OmniItem::Window(_));
+            let img = make_omni_icon_image_with_theme(icon_name, 24, app_icons, icon_theme.as_ref(), desktop);
             hbox.append(&img);
         }
 
@@ -433,24 +441,19 @@ pub(crate) fn texture_from_decoded_bitmap(bmp: DecodedIconBitmap) -> gdk4::Textu
         .upcast::<gdk4::Texture>()
 }
 
-pub(crate) fn rasterize_app_icon_texture(
-    theme: &gtk4::IconTheme,
-    icon_name: &str,
-) -> Option<gdk4::Texture> {
-    // Rasterize strictly on CPU -> MemoryTexture instead of `GskRenderer::render_texture`, which
-    // retains a kernel `/dmabuf:` FD per icon in Mesa/GSK.
-    let path = resolve_app_icon_path(theme, icon_name)?;
-    decode_icon_bitmap_from_path(&path).map(texture_from_decoded_bitmap)
-}
-
 fn make_omni_icon_image_with_theme(
     icon_name: &str,
     pixel_size: i32,
     app_icons: &BoundedIconCache<gdk4::Texture>,
     icon_theme: Option<&gtk4::IconTheme>,
+    desktop: bool,
 ) -> gtk4::Image {
     let img = if let Some(tex) = app_icons.get(icon_name) {
         gtk4::Image::from_paintable(Some(tex))
+    } else if desktop && !icon_name.ends_with("-symbolic") {
+        // Complex SVG gradients can block the first frame (and thus the
+        // keyboard grab) in GSK. The worker supplies a compact bitmap later.
+        app_icons.waiting_image(icon_name)
     } else if icon_theme.is_some_and(|theme| !theme.has_icon(icon_name)) {
         gtk4::Image::from_icon_name("preferences-system-symbolic")
     } else {
@@ -464,9 +467,10 @@ pub(super) fn make_omni_icon_image(
     icon_name: &str,
     pixel_size: i32,
     app_icons: &BoundedIconCache<gdk4::Texture>,
+    desktop: bool,
 ) -> gtk4::Image {
     let icon_theme = gdk4::Display::default().map(|d| gtk4::IconTheme::for_display(&d));
-    make_omni_icon_image_with_theme(icon_name, pixel_size, app_icons, icon_theme.as_ref())
+    make_omni_icon_image_with_theme(icon_name, pixel_size, app_icons, icon_theme.as_ref(), desktop)
 }
 
 pub(super) fn action_footer(primary: &gtk4::Button, secondary: Option<&gtk4::Button>) -> gtk4::Box {

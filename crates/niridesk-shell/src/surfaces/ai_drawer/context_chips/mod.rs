@@ -12,6 +12,7 @@
 
 mod hw_diag_worker;
 mod prompt_format;
+mod clipboard;
 
 #[cfg(test)]
 mod tests;
@@ -94,9 +95,9 @@ impl QuickPromptKind {
     }
 }
 
-/// Tracks the last submitted `(prompt_text, attach_clipboard, attach_sys_diag, attach_hw_diag)`
+/// Tracks the last submitted `(draft, system diagnostics, hardware diagnostics)`
 /// tuple for `Up`-arrow input recall and error Retry actions.
-pub(crate) type LastUserPrompt = Rc<RefCell<Option<(String, bool, bool, bool)>>>;
+pub(crate) type LastUserPrompt = Rc<RefCell<Option<(String, bool, bool)>>>;
 
 /// Quick context attachment chips + 1-click prompt chips for `AiDrawerSurface`.
 #[derive(Clone)]
@@ -150,22 +151,15 @@ impl AiContextChips {
         chips_flow.set_max_children_per_line(4);
         chips_flow.set_homogeneous(false);
 
-        let attach_clip_btn = gtk4::Button::with_label(tr(loc, "附带剪贴板", "Attach Clipboard"));
+        let attach_clip_btn = gtk4::Button::with_label(tr(loc, "插入剪贴板", "Insert Clipboard"));
         attach_clip_btn.add_css_class("nd-chip");
         attach_clip_btn.set_cursor_from_name(Some("pointer"));
         attach_clip_btn.set_focus_on_click(false);
         attach_clip_btn.set_tooltip_text(Some(tr(
             loc,
-            "附带最近一条文本剪贴板记录",
-            "Attach latest text clipboard entry",
+            "将当前剪贴板文字插入草稿，发送前可编辑",
+            "Insert clipboard text into the draft for review",
         )));
-        attach_clip_btn.connect_clicked(|btn| {
-            if btn.has_css_class("active") {
-                btn.remove_css_class("active");
-            } else {
-                btn.add_css_class("active");
-            }
-        });
 
         let diag_chip_btn = gtk4::Button::with_label(tr(loc, "系统状态诊断", "System Diagnostics"));
         diag_chip_btn.add_css_class("nd-chip");
@@ -217,6 +211,7 @@ impl AiContextChips {
             ui_tx: ui_tx.clone(),
         };
 
+        this.wire_clipboard(prompt_view);
         for (kind, btn) in &this.prompt_chips {
             let kind = *kind;
             let pv_weak = prompt_view.downgrade();
@@ -224,7 +219,7 @@ impl AiContextChips {
             let loc_ref = Rc::clone(&this.locale);
             let gen_ref = Rc::clone(&this.clip_read_gen);
             btn.connect_clicked(move |_| {
-                let cur_gen = gen_ref.get().wrapping_add(1);
+                let cur_gen = gen_ref.get().saturating_add(1);
                 gen_ref.set(cur_gen);
 
                 if kind.arms_system_diagnostics()
@@ -240,33 +235,10 @@ impl AiContextChips {
                     return;
                 }
 
-                let Some(display) = gdk4::Display::default() else {
-                    if let Some(pv) = pv_weak.upgrade() {
-                        let text = build_quick_prompt_text(kind, None, loc_ref.get());
-                        apply_prompt_to_view(&pv, &text);
-                    }
-                    return;
-                };
-                let clipboard = display.clipboard();
-                let pv_async = pv_weak.clone();
-                let loc_async = Rc::clone(&loc_ref);
-                let gen_async = Rc::clone(&gen_ref);
-                glib::MainContext::default().spawn_local(async move {
-                    let clip_text = clipboard
-                        .read_text_future()
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|s| s.to_string());
-                    if gen_async.get() != cur_gen {
-                        return;
-                    }
-                    let Some(pv_live) = pv_async.upgrade() else {
-                        return;
-                    };
-                    let text = build_quick_prompt_text(kind, clip_text.as_deref(), loc_async.get());
-                    apply_prompt_to_view(&pv_live, &text);
-                });
+                clipboard::read_into_draft(
+                    pv_weak.clone(), Rc::clone(&loc_ref), Rc::clone(&gen_ref), cur_gen,
+                    Some(kind), None,
+                );
             });
         }
 
@@ -288,9 +260,8 @@ impl AiContextChips {
         &self.container
     }
 
-    pub(crate) fn selection_flags(&self) -> (bool, bool, bool) {
+    pub(crate) fn selection_flags(&self) -> (bool, bool) {
         (
-            self.attach_clip_btn.has_css_class("active"),
             self.diag_chip_btn.has_css_class("active"),
             self.hw_diag_chip_btn.has_css_class("active"),
         )
@@ -298,11 +269,9 @@ impl AiContextChips {
 
     pub(crate) fn apply_recall_flags(
         &self,
-        attach_clip: bool,
         attach_sys_diag: bool,
         attach_hw_diag: bool,
     ) {
-        set_chip_active(&self.attach_clip_btn, attach_clip);
         set_chip_active(&self.diag_chip_btn, attach_sys_diag);
         if attach_hw_diag {
             if !self.hw_diag_chip_btn.has_css_class("active") {
@@ -320,11 +289,11 @@ impl AiContextChips {
             btn.update_property(&[gtk4::accessible::Property::Label(kind.label(loc))]);
         }
         self.attach_clip_btn
-            .set_label(tr(loc, "附带剪贴板", "Attach Clipboard"));
+            .set_label(tr(loc, "插入剪贴板", "Insert Clipboard"));
         self.attach_clip_btn.set_tooltip_text(Some(tr(
             loc,
-            "附带最近一条文本剪贴板记录",
-            "Attach latest text clipboard entry",
+            "将当前剪贴板文字插入草稿，发送前可编辑",
+            "Insert clipboard text into the draft for review",
         )));
         self.diag_chip_btn
             .set_label(tr(loc, "系统状态诊断", "System Diagnostics"));
@@ -348,19 +317,17 @@ impl AiContextChips {
     pub(crate) fn submit_with_context(
         &self,
         effective_prompt: String,
-        attach_clip: bool,
         attach_sys_diag: bool,
         attach_hw_diag: bool,
         connecting_flag: &Rc<Cell<bool>>,
         on_pending_async: impl FnOnce(),
     ) {
-        self.attach_clip_btn.remove_css_class("active");
+        self.clip_read_gen.set(self.clip_read_gen.get().saturating_add(1));
         self.diag_chip_btn.remove_css_class("active");
 
         if !attach_hw_diag {
             let _ = self.ui_tx.send(UiEvent::AiSubmitPrompt {
                 prompt: effective_prompt,
-                attach_clipboard: attach_clip,
                 attach_diagnostics: attach_sys_diag,
             });
             return;
@@ -371,7 +338,6 @@ impl AiContextChips {
             let enriched = compose_prompt_with_hw_diagnostics(&effective_prompt, &cached_report);
             let _ = self.ui_tx.send(UiEvent::AiSubmitPrompt {
                 prompt: enriched,
-                attach_clipboard: attach_clip,
                 attach_diagnostics: attach_sys_diag,
             });
             return;
@@ -380,7 +346,7 @@ impl AiContextChips {
         connecting_flag.set(true);
         on_pending_async();
         self.hw_handle
-            .queue_pending_and_ensure_worker(effective_prompt, attach_clip, attach_sys_diag);
+            .queue_pending_and_ensure_worker(effective_prompt, attach_sys_diag);
     }
 
     #[cfg(test)]

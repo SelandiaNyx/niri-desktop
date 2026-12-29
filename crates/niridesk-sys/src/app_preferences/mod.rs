@@ -14,7 +14,7 @@ use crate::system_ops::SystemOpsError;
 
 mod codec;
 mod history;
-mod object;
+
 mod store;
 #[cfg(test)]
 mod tests;
@@ -83,6 +83,15 @@ pub enum PreferenceError {
     NoUndo,
     #[error("cannot safely access application preferences")]
     Storage,
+}
+
+impl From<crate::json_document::Error> for PreferenceError {
+    fn from(e: crate::json_document::Error) -> Self {
+        match e {
+            crate::json_document::Error::Malformed => Self::Malformed,
+            crate::json_document::Error::TooLarge => Self::TooLarge,
+        }
+    }
 }
 
 impl From<io::Error> for PreferenceError {

@@ -18,4 +18,4 @@ mod tests;
 
 pub use backend_command::BackendCommand;
 pub use types::{OmniMode, PowerActionKind, QuickDeckSection, SecretBytes};
-pub use ui_event::UiEvent;
+pub use ui_event::{UiEvent, WorkspaceEdit};

@@ -25,7 +25,7 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{ClipboardSummary, StateStore};
+use niridesk_sys::ClipboardSummary;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::super::super::query_engine::TextureLruCache;
@@ -57,12 +57,9 @@ pub(super) fn format_clipboard_meta_text(
 }
 
 /// Render the right-pane live preview for a clipboard history entry (image or text).
-// Flat preview container, clipboard summary, cache, and dispatch params (8 args).
-#[allow(clippy::too_many_arguments)]
 pub(in crate::surfaces::omniray::list_rendering) fn render_clipboard_preview(
     preview_box: &gtk4::Box,
     clip: &ClipboardSummary,
-    store: Option<&StateStore>,
     loaded_payload: Option<&[u8]>,
     locale: UiLocale,
     tex_cache: &Rc<RefCell<TextureLruCache>>,
@@ -84,7 +81,6 @@ pub(in crate::surfaces::omniray::list_rendering) fn render_clipboard_preview(
         render_clipboard_image_section(
             preview_box,
             clip,
-            store,
             loaded_payload,
             locale,
             tex_cache,
@@ -92,7 +88,7 @@ pub(in crate::surfaces::omniray::list_rendering) fn render_clipboard_preview(
             ctx,
         )
     } else {
-        render_clipboard_text_section(preview_box, clip, store, loaded_payload, locale, tx)
+        render_clipboard_text_section(preview_box, clip, loaded_payload, locale, tx)
     };
 
     if let Some(tr_row) = transform_row {
@@ -141,7 +137,6 @@ pub(in crate::surfaces::omniray::list_rendering) fn render_clipboard_preview(
 fn render_clipboard_image_section(
     preview_box: &gtk4::Box,
     clip: &ClipboardSummary,
-    store: Option<&StateStore>,
     loaded_payload: Option<&[u8]>,
     locale: UiLocale,
     tex_cache: &Rc<RefCell<TextureLruCache>>,
@@ -151,13 +146,13 @@ fn render_clipboard_image_section(
     let cached = tex_cache.borrow_mut().get(clip.id);
     if let Some(tex) = cached {
         append_image_preview_widgets(preview_box, &tex, locale);
+        // The texture cache can outlive the selected bytes. Reload the exact row
+        // before enabling OCR so it never has to guess which database to use.
+        if loaded_payload.is_none() && ctx.ocr_busy_clip_id.is_none() {
+            let _ = tx.send(UiEvent::LoadClipboardPreview(clip.id));
+        }
     } else {
-        let fetched_owned: Option<Vec<u8>> = if loaded_payload.is_some() {
-            None
-        } else {
-            store.and_then(|s| s.get_clipboard_payload(clip.id).ok().flatten())
-        };
-        let bytes_opt = loaded_payload.or(fetched_owned.as_deref());
+        let bytes_opt = loaded_payload;
         if let Some(raw_bytes) = bytes_opt {
             let gbytes = glib::Bytes::from(raw_bytes);
             match gdk4::Texture::from_bytes(&gbytes) {
@@ -200,7 +195,7 @@ fn render_clipboard_image_section(
     ocr_btn.add_css_class("nd-action-btn");
     ocr_btn.set_hexpand(true);
     ocr_btn.set_focus_on_click(false);
-    ocr_btn.set_sensitive(!busy);
+    ocr_btn.set_sensitive(!busy && loaded_payload.is_some());
     ocr_btn.set_cursor_from_name(Some(if busy { "progress" } else { "pointer" }));
     let ocr_tip = tr(
         locale,

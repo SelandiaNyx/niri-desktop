@@ -7,9 +7,9 @@ use niridesk_ipc::UiLocale;
 use super::rail_bus::FocusTimerRailBadge;
 use crate::notifications_dbus::IncomingDbusNotification;
 
-/// Dedicated high private notification ID paired with `sync_tag` so background completion alerts
-/// coalesce cleanly and never collide with low external D-Bus notification IDs.
-pub(in crate::surfaces::quick_deck) const FOCUS_TIMER_NOTIF_EXT_ID: u32 = 0x7F00_0701;
+/// Zero is reserved for local events. D-Bus senders may reuse *any* nonzero
+/// replaces_id, including values that look like private IDs.
+pub(in crate::surfaces::quick_deck) const FOCUS_TIMER_NOTIF_EXT_ID: u32 = 0;
 const FOCUS_TIMER_SYNC_TAG: &str = "niridesk-focus-timer";
 
 /// Built-in focus & eye-care interval presets.

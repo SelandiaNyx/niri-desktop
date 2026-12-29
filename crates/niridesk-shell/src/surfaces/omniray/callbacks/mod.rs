@@ -16,7 +16,6 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use niridesk_ipc::{RailStyle, UiLocale};
-use niridesk_sys::apps_and_store::SnippetEntry;
 use niridesk_sys::db::ClipboardCategory;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -40,7 +39,6 @@ pub(super) struct OmniRayCallbacks {
 
 /// Borrowed state & widget handles wired into [`build_omniray_callbacks`].
 pub(super) struct OmniCallbackWiring<'a> {
-    pub ephemeral_mode: bool,
     pub mode: &'a Rc<Cell<OmniMode>>,
     pub clip_category: &'a Rc<Cell<ClipboardCategory>>,
     pub clip_filter_buttons: &'a [gtk4::Button; 5],
@@ -54,8 +52,6 @@ pub(super) struct OmniCallbackWiring<'a> {
     pub items: &'a Rc<RefCell<Vec<OmniItem>>>,
     pub locale: &'a Rc<Cell<UiLocale>>,
     pub current_rail_style: &'a Rc<Cell<RailStyle>>,
-    pub snippets_cache: &'a Rc<RefCell<Option<Vec<SnippetEntry>>>>,
-    pub latest_clipboard_text: &'a Rc<RefCell<Option<String>>>,
     pub pending_signal: &'a Rc<Cell<Option<super::SignalPrompt>>>,
     pub signal_timer: &'a Rc<RefCell<Option<glib::SourceId>>>,
     pub tex_cache: &'a Rc<RefCell<TextureLruCache>>,

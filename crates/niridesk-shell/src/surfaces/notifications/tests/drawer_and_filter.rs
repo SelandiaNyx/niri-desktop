@@ -202,8 +202,9 @@ fn drawer_reuses_unchanged_cards_groups_stacks_and_handles_number_shortcuts() {
         app.register(None::<&gio::Cancellable>).unwrap();
 
         let store = StateStore::open_in_memory().unwrap();
-        let id1 = store
-            .insert_notification(&NewNotification {
+        let mut model = ShellModel::new(true, store, UserDesktopState::default());
+        let id1 = model.store
+            .replace_notification(None, &NewNotification {
                 external_id: Some(1),
                 app_name: "Alpha".to_string(),
                 app_icon: "dialog-information-symbolic".to_string(),
@@ -219,7 +220,10 @@ fn drawer_reuses_unchanged_cards_groups_stacks_and_handles_number_shortcuts() {
                 read: false,
             })
             .unwrap();
-        let model = ShellModel::new(true, store, UserDesktopState::default());
+        // History alone grants no authority to invoke a D-Bus action.
+        let lease = crate::notifications_dbus::NotificationLease::default();
+        model.ext_id_to_db_id.insert(1, id1);
+        model.active_dbus_ext_ids.insert(1, lease.clone());
         let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
         let drawer = NotificationDrawerSurface::new(&app, &model, ui_tx);
 
@@ -237,7 +241,7 @@ fn drawer_reuses_unchanged_cards_groups_stacks_and_handles_number_shortcuts() {
         // Adding a notification from a different app preserves `card1` widget instance and calendar.
         let id2 = model
             .store
-            .insert_notification(&NewNotification {
+            .replace_notification(None, &NewNotification {
                 external_id: Some(2),
                 app_name: "Beta".to_string(),
                 app_icon: "dialog-information-symbolic".to_string(),
@@ -273,7 +277,7 @@ fn drawer_reuses_unchanged_cards_groups_stacks_and_handles_number_shortcuts() {
         // Adding a second Beta notification collapses both Beta entries into a stack header.
         let _id3 = model
             .store
-            .insert_notification(&NewNotification {
+            .replace_notification(None, &NewNotification {
                 external_id: Some(3),
                 app_name: "Beta".to_string(),
                 app_icon: "dialog-information-symbolic".to_string(),
@@ -316,6 +320,16 @@ fn drawer_reuses_unchanged_cards_groups_stacks_and_handles_number_shortcuts() {
             }
             _ => panic!("expected InvokeNotificationAction for synthetic key '2'"),
         }
+
+        assert!(lease.retire());
+        drawer.sync_from_model(&model);
+        drawer.render_ctx.selected_card_idx.set(alpha_idx);
+        drawer.handle_synthetic_key(0x0032);
+        assert!(ui_rx.try_recv().is_err(), "an expired action must stay inert");
+        assert!(matches!(
+            &drawer.render_ctx.selectable_items.borrow()[alpha_idx],
+            SelectableItem::Notification(n) if n.id == id1 && n.actions.is_empty()
+        ));
     });
 }
 

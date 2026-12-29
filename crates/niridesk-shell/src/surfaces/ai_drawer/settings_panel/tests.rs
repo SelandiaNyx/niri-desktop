@@ -1,4 +1,4 @@
-//! Focused pure unit tests for `ai_drawer::settings_panel`.
+//! Input validation and GTK transaction tests for `ai_drawer::settings_panel`.
 //!
 //! ## What This Module Covers
 //! - Preset labels, profile IDs, and single-language copy purity (`validate_single_language_copy`).
@@ -462,7 +462,7 @@ fn build_updated_workspace_inserts_missing_updates_existing_and_preserves_siblin
             "EXAMPLE_KEY",
         )
         .expect("valid input");
-        ws = build_updated_workspace(&ws, preset, input);
+        ws = build_updated_workspace(&ws, preset, super::format_and_validate::preset_profile_id(preset), input);
         let id = preset_profile_id(preset);
         assert_eq!(ws.active_profile, id);
         let entry = ws.profiles.iter().find(|p| p.id == id).expect("inserted profile");
@@ -480,7 +480,7 @@ fn build_updated_workspace_inserts_missing_updates_existing_and_preserves_siblin
     }
     assert_eq!(ws.profiles.len(), AiProviderPreset::ALL.len());
 
-    // Updating an existing profile preserves inline `api_key`, `system_prompt`, and siblings.
+    // A recipient change clears private settings while preserving unrelated profiles.
     let prev_ws = AiWorkspaceConfig {
         active_profile: "ollama".to_string(),
         profiles: vec![
@@ -511,7 +511,7 @@ fn build_updated_workspace_inserts_missing_updates_existing_and_preserves_siblin
         "MY_CUSTOM_OPENAI_KEY",
     )
     .expect("valid input");
-    let updated = build_updated_workspace(&prev_ws, AiProviderPreset::OpenAiCompatible, validated);
+    let updated = build_updated_workspace(&prev_ws, AiProviderPreset::OpenAiCompatible, "openai", validated);
     assert_eq!(prev_ws.active_profile, "ollama");
     assert_eq!(updated.active_profile, "openai");
     assert_eq!(updated.profiles.len(), 2);
@@ -520,12 +520,65 @@ fn build_updated_workspace_inserts_missing_updates_existing_and_preserves_siblin
     assert_eq!(openai.settings.endpoint, "https://api.openai.com/v1");
     assert_eq!(openai.settings.model, long_model);
     assert_eq!(openai.settings.api_key_env, "MY_CUSTOM_OPENAI_KEY");
-    assert_eq!(openai.settings.api_key.as_deref(), Some("inline-secret-retained"));
-    assert_eq!(openai.settings.system_prompt, "keep my system prompt");
+    assert!(openai.settings.api_key.is_none());
+    assert!(openai.settings.system_prompt.is_empty());
+    let same = validate_settings_inputs("https://old.example.com/v1", "another-model", "OLD_KEY").unwrap();
+    let safe = build_updated_workspace(&prev_ws, AiProviderPreset::OpenAiCompatible, "openai", same);
+    assert_eq!(safe.profiles[1].settings.api_key.as_deref(), Some("inline-secret-retained"));
+    assert_eq!(safe.profiles[1].settings.system_prompt, "keep my system prompt");
 
     let ollama = updated.profiles.iter().find(|p| p.id == "ollama");
     assert_eq!(
         ollama.map(|p| &p.settings),
         prev_ws.profiles.first().map(|p| &p.settings)
     );
+}
+
+#[test]
+fn address_edit_drops_credential_and_failed_write_keeps_the_draft() {
+    use std::{cell::Cell, rc::Rc};
+    use gtk4::prelude::*;
+    use niridesk_sys::{StateStore, UserDesktopState};
+
+    use crate::state::{ShellModel, UiEvent, WorkspaceEdit};
+
+    crate::run_on_gtk_test_thread(|| {
+        if !crate::init_gtk_test_display() {
+            return;
+        }
+        let mut model = ShellModel::new(true, StateStore::open_in_memory().unwrap(), UserDesktopState::default());
+        model.ai_workspace = AiWorkspaceConfig::default();
+        let loc = Rc::new(Cell::new(UiLocale::ZhCn));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let panel = super::AiSettingsPanel::new(&model, &loc, &tx);
+        panel.populate_from_workspace(&model);
+        panel.set_expanded(true);
+        panel.api_env_entry.set_text("DEMO_TOKEN");
+        panel.endpoint_entry.set_text("https://example.invalid/v1");
+        assert!(panel.api_env_entry.text().is_empty());
+        assert_eq!(*panel.cfg_feedback_state.borrow(), Some(CfgFeedback::Changed));
+        loc.set(UiLocale::EnUs);
+        panel.sync_from_model(&model, loc.get());
+        assert!(panel.cfg_feedback_label.text().starts_with("Address changed"));
+        panel.model_entry.set_text("example-model");
+        assert!(panel.cfg_feedback_label.text().is_empty());
+        panel.save_cfg_btn.emit_clicked();
+        panel.save_cfg_btn.emit_clicked();
+        assert!(!panel.config_revealer.is_sensitive());
+        assert_eq!(*panel.cfg_feedback_state.borrow(), Some(CfgFeedback::Pending));
+        let UiEvent::AiSaveWorkspaceConfig(WorkspaceEdit::Save(proposed)) = rx.try_recv().unwrap() else { panic!("wrong transaction"); };
+        assert!(rx.try_recv().is_err());
+        let profile = proposed.active_profile_entry().unwrap();
+        assert!(profile.settings.api_key.is_none());
+        assert!(profile.settings.api_key_env.is_empty());
+        panel.complete(&model, CfgFeedback::Failed);
+        assert!(panel.config_revealer.is_sensitive());
+        assert_eq!(panel.model_entry.text(), "example-model");
+        assert_eq!(panel.endpoint_entry.text(), "https://example.invalid/v1");
+        panel.reload_btn.emit_clicked();
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::AiSaveWorkspaceConfig(WorkspaceEdit::Reload))));
+        panel.complete(&model, CfgFeedback::Reloaded);
+        assert_eq!(*panel.cfg_feedback_state.borrow(), Some(CfgFeedback::Reloaded));
+        assert_ne!(panel.endpoint_entry.text(), "https://example.invalid/v1");
+    });
 }

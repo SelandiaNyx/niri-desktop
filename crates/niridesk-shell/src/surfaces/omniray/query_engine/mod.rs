@@ -102,7 +102,7 @@ use niridesk_sys::apps_and_store::{
 };
 use niridesk_sys::db::ClipboardCategory;
 use niridesk_sys::{
-    ClipboardSummary, DesktopAppEntry, MAX_CLIPBOARD_ENTRIES, NiriWindow, OmniEvalResult,
+    ClipboardSummary, DesktopAppEntry, NiriWindow, OmniEvalResult,
     eval_omni_expression, rank_desktop_apps,
 };
 
@@ -308,6 +308,10 @@ pub(crate) fn build_omni_items_with_all(
             {
                 out.push(OmniItem::Snippet(s.clone()));
             }
+            // Deleting the final entry must leave an accessible way to undo.
+            if out.is_empty() && after.trim().is_empty() {
+                out.push(OmniItem::SnippetCmd(SnippetCommand::Undo));
+            }
             return out;
         }
         PowerPrefix::File => {
@@ -339,10 +343,10 @@ pub(crate) fn build_omni_items_with_all(
 
     match active_mode {
         OmniMode::Apps => {
-            let frec = model.store.app_frecencies().unwrap_or_default();
+            let frec = &model.store.frecencies;
             let now = now_epoch_ms();
             let remaining = MAX_DISPLAY_RESULTS.saturating_sub(next_items.len());
-            let ranked_apps = rank_desktop_apps(&model.desktop_apps, q_str, &frec, now, remaining);
+            let ranked_apps = rank_desktop_apps(&model.desktop_apps, q_str, frec, now, remaining);
 
             if q_str.is_empty() {
                 for scored in ranked_apps {
@@ -384,16 +388,7 @@ pub(crate) fn build_omni_items_with_all(
             }
         }
         OmniMode::Clipboard => {
-            let owned_fallback: Vec<ClipboardSummary>;
-            let source_slice = if let Some(cached) = cached_clip_summaries {
-                cached
-            } else {
-                owned_fallback = model
-                    .store
-                    .recent_clipboard_summaries(MAX_CLIPBOARD_ENTRIES)
-                    .unwrap_or_default();
-                &owned_fallback
-            };
+            let source_slice = cached_clip_summaries.unwrap_or(&model.store.clipboard);
             for r in filter_clipboard_summaries(
                 source_slice,
                 q_str,

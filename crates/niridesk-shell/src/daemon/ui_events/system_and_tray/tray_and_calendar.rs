@@ -26,6 +26,28 @@ pub(super) fn clamp_tray_item_count(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
 
+fn calendar_write(
+    rc: &Rc<RefCell<ShellCoordinator>>, adding: bool,
+    run: impl FnOnce(&niridesk_sys::StateStore) -> bool + Send + 'static,
+) {
+    let guard = rc.borrow();
+    if !guard.model.store.port.submit(4096, move |worker| run(&worker.db), move |coord, saved| {
+        let guard = coord.borrow();
+        if adding {
+            guard.notif_drawer.finish_reminder_add(saved);
+        }
+        if !saved {
+            guard.storage_warning("无法保存日程提醒。", "Could not save the reminder.");
+        }
+        guard.notif_drawer.sync_calendar_only(&guard.model);
+    }) {
+        if adding {
+            guard.notif_drawer.finish_reminder_add(false);
+        }
+        guard.storage_busy();
+    }
+}
+
 pub(super) fn handle_tray_or_calendar_event(
     rc_coord: &Rc<RefCell<ShellCoordinator>>,
     ev: UiEvent,
@@ -37,28 +59,16 @@ pub(super) fn handle_tray_or_calendar_event(
             time_hhmm,
             title,
         } => {
-            let guard = rc_coord.borrow_mut();
             let now_ms = crate::state::now_epoch_ms();
-            if guard
-                .model
-                .store
-                .add_calendar_reminder(&date_ymd, time_hhmm.as_deref(), &title, now_ms)
-                .is_ok()
-            {
-                guard.notif_drawer.sync_calendar_only(&guard.model);
-            }
+            calendar_write(rc_coord, true, move |db| {
+                db.add_calendar_reminder(&date_ymd, time_hhmm.as_deref(), &title, now_ms).is_ok()
+            });
         }
         UiEvent::ToggleCalendarReminder(id) => {
-            let guard = rc_coord.borrow_mut();
-            if guard.model.store.toggle_calendar_reminder_done(id).is_ok() {
-                guard.notif_drawer.sync_calendar_only(&guard.model);
-            }
+            calendar_write(rc_coord, false, move |db| matches!(db.toggle_calendar_reminder_done(id), Ok(Some(_))));
         }
         UiEvent::DeleteCalendarReminder(id) => {
-            let guard = rc_coord.borrow_mut();
-            if guard.model.store.delete_calendar_reminder(id).is_ok() {
-                guard.notif_drawer.sync_calendar_only(&guard.model);
-            }
+            calendar_write(rc_coord, false, move |db| matches!(db.delete_calendar_reminder(id), Ok(true)));
         }
         UiEvent::RefreshCalendarReminders => {
             let guard = rc_coord.borrow();

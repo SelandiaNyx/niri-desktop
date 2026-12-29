@@ -7,7 +7,9 @@
 
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::mpsc::{self as std_mpsc, TryRecvError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self as std_mpsc, TryRecvError, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -16,16 +18,28 @@ use super::pipe_io::create_nonblocking_pipe;
 use super::protocol_mime::{
     ClipboardError, ClipboardEvent, DataControlProtocol, MAX_CLIPBOARD_BYTES, is_safe_mime_type,
 };
+use super::publication::{Publication, SelectionReceipt};
+
+// Even a stalled compositor cannot retain more than two pending selections.
+// Shutdown bypasses this queue and remains deliverable at capacity.
+const PENDING_COMMANDS: usize = 2;
+const CONNECT_LIMIT: Duration = Duration::from_secs(3);
+const EXIT_LIMIT: Duration = Duration::from_millis(400);
 
 enum DaemonCommand {
-    SetClipboard { mime: String, bytes: Vec<u8> },
+    SetClipboard {
+        mime: String,
+        bytes: Vec<u8>,
+        owner: Option<Publication>,
+    },
     ClearClipboard,
-    Shutdown,
 }
 
 /// Async-friendly handle to a dedicated background Wayland clipboard daemon thread.
 pub struct ClipboardDaemonHandle {
-    cmd_tx: std_mpsc::Sender<DaemonCommand>,
+    cmd_tx: std_mpsc::SyncSender<DaemonCommand>,
+    stop: Arc<AtomicBool>,
+    exited: Mutex<std_mpsc::Receiver<()>>,
     wakeup_write: OwnedFd,
     protocol: DataControlProtocol,
     join_handle: Option<JoinHandle<()>>,
@@ -38,17 +52,25 @@ impl ClipboardDaemonHandle {
         mut deliver: impl FnMut(ClipboardEvent) -> bool + Send + 'static,
     ) -> Result<Self, ClipboardError> {
         let (wakeup_read, wakeup_write) = create_nonblocking_pipe()?;
-        let (cmd_tx, cmd_rx) = std_mpsc::channel::<DaemonCommand>();
-        let (init_tx, init_rx) = std_mpsc::sync_channel::<Result<DataControlProtocol, ClipboardError>>(1);
+        let (cmd_tx, cmd_rx) = std_mpsc::sync_channel::<DaemonCommand>(PENDING_COMMANDS);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let (life, exited) = std_mpsc::sync_channel::<()>(0);
+        let (init_tx, init_rx) =
+            std_mpsc::sync_channel::<Result<DataControlProtocol, ClipboardError>>(1);
 
         let join_handle = thread::Builder::new()
             .name("niridesk-wl-clipboard".to_string())
             .spawn(move || {
+                // Declared first, dropped last, including on an early return.
+                let _life = life;
                 let mut engine = match ClipboardEngine::connect() {
                     Ok(mut eng) => {
                         let proto = eng.active_protocol();
                         let initial = std::mem::take(&mut eng.state.events);
-                        let _ = init_tx.send(Ok(proto));
+                        if init_tx.send(Ok(proto)).is_err() {
+                            return;
+                        }
                         for ev in initial {
                             if !deliver(ev) {
                                 return;
@@ -64,12 +86,16 @@ impl ClipboardDaemonHandle {
 
                 let mut drain_buf = [0_u8; 64];
                 let mut prepare_spin_streak = 0_u32;
-                loop {
-                    // Drain any queued commands before sleeping on poll.
-                    loop {
+                while !stopping.load(Ordering::Acquire) {
+                    // Give incoming selection/cancellation events a turn even
+                    // under continuous publication. Never sleep with a backlog
+                    // after draining wake bytes for more than one command.
+                    let mut drained = 0;
+                    for _ in 0..PENDING_COMMANDS {
+                        if stopping.load(Ordering::Acquire) { return; }
                         match cmd_rx.try_recv() {
-                            Ok(DaemonCommand::SetClipboard { mime, bytes }) => {
-                                if let Err(err) = engine.set_clipboard(&mime, bytes) {
+                            Ok(DaemonCommand::SetClipboard { mime, bytes, owner }) => {
+                                if let Err(err) = engine.publish(&mime, bytes, owner) {
                                     tracing::warn!(error = %err, "failed to publish clipboard selection");
                                 }
                             }
@@ -78,9 +104,10 @@ impl ClipboardDaemonHandle {
                                     tracing::warn!(error = %err, "failed to clear clipboard selection");
                                 }
                             }
-                            Ok(DaemonCommand::Shutdown) | Err(TryRecvError::Disconnected) => return,
+                            Err(TryRecvError::Disconnected) => return,
                             Err(TryRecvError::Empty) => break,
                         }
+                        drained += 1;
                     }
 
                     // Dispatch any buffered Wayland events & ready pipes before `prepare_read()`.
@@ -124,7 +151,7 @@ impl ClipboardDaemonHandle {
                         revents: 0,
                     });
                     let now = Instant::now();
-                    let mut timeout_ms: i32 = -1;
+                    let mut timeout_ms: i32 = if drained == PENDING_COMMANDS { 0 } else { -1 };
                     for pending in &engine.state.pending_receives {
                         pfds.push(libc::pollfd {
                             fd: pending.read_fd.as_raw_fd(),
@@ -201,12 +228,21 @@ impl ClipboardDaemonHandle {
                 }
             })?;
 
-        let protocol = init_rx
-            .recv()
-            .map_err(|_| ClipboardError::ChannelClosed)??;
+        let protocol = init_rx.recv_timeout(CONNECT_LIMIT).map_err(|err| {
+            stop.store(true, Ordering::Release);
+            match err {
+                std_mpsc::RecvTimeoutError::Timeout => ClipboardError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "clipboard initialization timed out",
+                )),
+                std_mpsc::RecvTimeoutError::Disconnected => ClipboardError::ChannelClosed,
+            }
+        })??;
 
         Ok(Self {
             cmd_tx,
+            stop,
+            exited: Mutex::new(exited),
             wakeup_write,
             protocol,
             join_handle: Some(join_handle),
@@ -219,42 +255,93 @@ impl ClipboardDaemonHandle {
     }
 
     /// Publish `bytes` with `mime` to the Wayland clipboard and keep the selection alive until replaced.
-    pub fn set_clipboard(&self, mime: impl Into<String>, bytes: Vec<u8>) -> Result<(), ClipboardError> {
+    pub fn set_clipboard(
+        &self,
+        mime: impl Into<String>,
+        bytes: Vec<u8>,
+    ) -> Result<(), ClipboardError> {
+        self.publish(mime.into(), bytes, None)
+    }
+
+    /// Request clipboard ownership with an explicit compositor acknowledgement.
+    pub fn set_tracked(
+        &self,
+        mime: String,
+        bytes: Vec<u8>,
+    ) -> Result<SelectionReceipt, ClipboardError> {
+        let (owner, receipt) = Publication::pair();
+        self.publish(mime, bytes, Some(owner))?;
+        Ok(receipt)
+    }
+
+    fn publish(
+        &self,
+        mime: String,
+        bytes: Vec<u8>,
+        owner: Option<Publication>,
+    ) -> Result<(), ClipboardError> {
         if bytes.len() > MAX_CLIPBOARD_BYTES {
             return Err(ClipboardError::PayloadTooLarge {
                 size: bytes.len(),
                 limit: MAX_CLIPBOARD_BYTES,
             });
         }
-        let mime = mime.into();
         if !mime.trim().is_empty() && !is_safe_mime_type(mime.trim()) {
             return Err(ClipboardError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid clipboard MIME type",
             )));
         }
-        self.cmd_tx
-            .send(DaemonCommand::SetClipboard { mime, bytes })
-            .map_err(|_| ClipboardError::ChannelClosed)?;
-        self.poke_wakeup();
-        Ok(())
+        let bytes = if bytes.capacity() > MAX_CLIPBOARD_BYTES {
+            bytes.into_boxed_slice().into_vec()
+        } else {
+            bytes
+        };
+        self.submit(DaemonCommand::SetClipboard {
+            mime: mime.trim().to_owned(),
+            bytes,
+            owner,
+        })
     }
 
     /// Clear the active Wayland clipboard selection.
     pub fn clear_clipboard(&self) -> Result<(), ClipboardError> {
-        self.cmd_tx
-            .send(DaemonCommand::ClearClipboard)
-            .map_err(|_| ClipboardError::ChannelClosed)?;
+        self.submit(DaemonCommand::ClearClipboard)
+    }
+
+    fn submit(&self, command: DaemonCommand) -> Result<(), ClipboardError> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err(ClipboardError::ChannelClosed);
+        }
+        self.cmd_tx.try_send(command).map_err(|err| match err {
+            TrySendError::Disconnected(_) => ClipboardError::ChannelClosed,
+            TrySendError::Full(_) => ClipboardError::Io(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "clipboard queue is full",
+            )),
+        })?;
         self.poke_wakeup();
         Ok(())
     }
 
-    /// Cleanly stop the background clipboard thread.
+    /// Never block daemon teardown indefinitely on a stalled Wayland peer.
     pub fn shutdown(&mut self) {
-        let _ = self.cmd_tx.send(DaemonCommand::Shutdown);
+        let Some(handle) = self.join_handle.take() else {
+            return;
+        };
+        self.stop.store(true, Ordering::Release);
         self.poke_wakeup();
-        if let Some(handle) = self.join_handle.take() {
+        let exited = self
+            .exited
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(
+            exited.recv_timeout(EXIT_LIMIT),
+            Err(std_mpsc::RecvTimeoutError::Disconnected)
+        ) {
             let _ = handle.join();
+        } else {
+            tracing::warn!("clipboard thread is still winding down");
         }
     }
 
@@ -274,5 +361,51 @@ impl ClipboardDaemonHandle {
 impl Drop for ClipboardDaemonHandle {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saturated_worker_is_nonblocking_and_stop_bypasses_the_queue() {
+        let (read, write) = create_nonblocking_pipe().unwrap();
+        let (cmd_tx, cmd_rx) = std_mpsc::sync_channel(PENDING_COMMANDS);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let (life, exited) = std_mpsc::sync_channel(0);
+        let join_handle = thread::spawn(move || {
+            let _life = life;
+            let _read = read;
+            let _pending = cmd_rx;
+            let start = Instant::now();
+            while !worker_stop.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(2) {
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let mut handle = ClipboardDaemonHandle {
+            cmd_tx,
+            stop,
+            exited: Mutex::new(exited),
+            wakeup_write: write,
+            protocol: DataControlProtocol::ExtV1,
+            join_handle: Some(join_handle),
+        };
+        let receipt = handle
+            .set_tracked("text/plain".into(), b"test".to_vec())
+            .unwrap();
+        for _ in 1..PENDING_COMMANDS {
+            handle.clear_clipboard().unwrap();
+        }
+        assert!(
+            matches!(handle.clear_clipboard(), Err(ClipboardError::Io(err)) if err.kind() == io::ErrorKind::WouldBlock)
+        );
+        handle.shutdown();
+        assert!(!receipt.wait_for_confirmation(Duration::ZERO));
+        assert!(matches!(
+            handle.clear_clipboard(),
+            Err(ClipboardError::ChannelClosed)
+        ));
     }
 }

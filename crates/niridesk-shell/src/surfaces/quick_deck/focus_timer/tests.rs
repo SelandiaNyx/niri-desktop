@@ -456,7 +456,7 @@ fn format_status_caption_exhaustive_matrix_and_locale_purity() {
 
 #[test]
 fn format_completed_sessions_and_completion_notifications_are_locale_pure() {
-    assert_eq!(FOCUS_TIMER_NOTIF_EXT_ID, 0x7F00_0701);
+    assert_eq!(FOCUS_TIMER_NOTIF_EXT_ID, 0);
 
     for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
         let d_loc = to_design_locale(loc);

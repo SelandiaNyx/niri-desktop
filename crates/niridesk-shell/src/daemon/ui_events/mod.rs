@@ -115,6 +115,13 @@ pub(super) fn retire_polkit_locked(guard: &mut ShellCoordinator) -> (u64, gtk4::
 /// Exhaustive GTK4 main-thread dispatcher for [`UiEvent`].
 pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
     match ev {
+        UiEvent::ClipboardUnavailable => rc_coord.borrow().storage_warning(
+            "无法更新系统剪贴板。", "Could not update the system clipboard."
+        ),
+        UiEvent::AutoPasteSkipped => rc_coord.borrow().storage_warning(
+            "未自动粘贴，请检查剪贴板和当前窗口。", "Auto-paste skipped. Check the clipboard and focused window."
+        ),
+        UiEvent::StorageReady => crate::state::storage::Port::dispatch(rc_coord),
         ev @ (UiEvent::Surface { .. }
         | UiEvent::OpenOmni(_)
         | UiEvent::SetOmniMode(_)
@@ -205,6 +212,8 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         | UiEvent::LaunchDesktopApp { .. }
         | UiEvent::ActivateClipboardRow { .. }
         | UiEvent::LoadClipboardPreview(_)
+        | UiEvent::ExpandSnippet { .. }
+        | UiEvent::EditSnippet(_)
         | UiEvent::TogglePinClipboard { .. }
         | UiEvent::DeleteClipboardRow(_)
         | UiEvent::ClearClipboardHistory
@@ -236,9 +245,8 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         | UiEvent::AiCancelStream
         | UiEvent::AiSaveWorkspaceConfig(_)
         | UiEvent::AiSubmitPrompt { .. }
-        | UiEvent::AiStreamStarted { .. }
-        | UiEvent::AiStreamChunk { .. }
-        | UiEvent::AiStartStream { .. }
+        | UiEvent::AiStreamBatch { .. }
+        | UiEvent::AiPage { .. }
         | UiEvent::StudioProcessExited { .. }
         | UiEvent::ExecutePowerAction(_)
         | UiEvent::SubmitPolkitAuth { .. }
@@ -254,6 +262,8 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         | UiEvent::MprisPlayersUpdated(_)
         | UiEvent::HardwareSampled(_)
         | UiEvent::WaylandClipboardCaptured { .. }
+        | UiEvent::TextPublished { .. }
+        | UiEvent::ClipboardInvalidated(_)
         | UiEvent::PolkitPromptRequested(_)
         | UiEvent::PolkitPromptCancelled(_)
         | UiEvent::PolkitAuthFinished { .. }

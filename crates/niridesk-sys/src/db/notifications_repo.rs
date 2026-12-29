@@ -56,9 +56,20 @@ pub struct NotificationRow {
     pub read: bool,
 }
 
-impl StateStore {
-    /// Persist a notification in the `notifications` archive and return its SQLite row ID.
-    pub fn insert_notification(&self, notif: &NewNotification) -> Result<i64, StoreError> {
+/// Validated once for both the drawer and the SQLite journal. The view key is
+/// local to a running shell. It must never be used as an SQLite row identifier.
+pub struct PreparedNotification {
+    row: NotificationRow,
+    actions_json: String,
+}
+
+impl PreparedNotification {
+    pub fn row(&self) -> &NotificationRow { &self.row }
+}
+
+impl NewNotification {
+    pub fn prepare(&self, view_key: i64) -> Result<PreparedNotification, StoreError> {
+        let notif = self;
         let app_name = sanitize_single_line_text(&notif.app_name, MAX_NOTIF_APP_NAME_CHARS);
         let app_icon = sanitize_single_line_text(&notif.app_icon, MAX_NOTIF_ICON_CHARS);
         let summary = sanitize_single_line_text(&notif.summary, MAX_NOTIF_SUMMARY_CHARS);
@@ -79,25 +90,55 @@ impl StateStore {
         if actions_json.len() > MAX_NOTIF_ACTIONS_JSON_BYTES {
             return Err(invalid_input("notification actions payload too large"));
         }
+        Ok(PreparedNotification {
+            row: NotificationRow {
+                id: view_key,
+                external_id: notif.external_id,
+                app_name, app_icon, summary, body, category,
+                urgency: notif.urgency,
+                actions, timestamp_ms: notif.timestamp_ms, read: notif.read,
+            },
+            actions_json,
+        })
+    }
+}
+
+impl StateStore {
+    /// Persist a notification and return the stable SQLite row ID.
+    pub fn insert_notification(&self, notif: &NewNotification) -> Result<i64, StoreError> {
+        self.replace_notification(None, &notif.prepare(0)?)
+    }
+
+    /// Delete a replaced row, insert the validated notification and enforce the
+    /// history cap in *one* transaction. An insert failure preserves the old row.
+    pub fn replace_notification(
+        &self, previous_id: Option<i64>, prepared: &PreparedNotification,
+    ) -> Result<i64, StoreError> {
+        let tx = self.begin_immediate()?;
+        if let Some(previous_id) = previous_id {
+            self.delete_notification(previous_id)?;
+        }
+        let notif = prepared.row();
         self.conn.execute(
             "INSERT INTO notifications
                  (external_id, app_name, app_icon, summary, body, category, urgency, actions_json, timestamp_ms, is_read)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 notif.external_id.map(i64::from),
-                app_name,
-                app_icon,
-                summary,
-                body,
-                category,
+                notif.app_name,
+                notif.app_icon,
+                notif.summary,
+                notif.body,
+                notif.category,
                 i64::from(notif.urgency),
-                actions_json,
+                prepared.actions_json,
                 notif.timestamp_ms,
                 i64::from(notif.read),
             ],
         )?;
         let id = self.conn.last_insert_rowid();
-        let _ = self.prune_notifications(MAX_NOTIFICATION_ENTRIES);
+        self.prune_notifications(MAX_NOTIFICATION_ENTRIES)?;
+        tx.commit()?;
         Ok(id)
     }
 

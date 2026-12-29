@@ -25,6 +25,7 @@ pub(super) fn handle_backend_update_event(
             guard.model.snapshot.active_workspace_id = niri_live.focused_workspace().map(|w| w.id);
             guard.model.snapshot.running_window_count =
                 u32::try_from(niri_live.windows.len()).unwrap_or(u32::MAX);
+            guard.model.paste.observe(&niri_live);
             if let Some(win) = niri_live.focused_window() {
                 guard.model.snapshot.focused_app_id = win.app_id.clone();
                 guard.model.snapshot.focused_title = win.title.clone();
@@ -207,11 +208,26 @@ pub(super) fn handle_backend_update_event(
             }
             schedule_coalesced_ui_flush(rc_coord);
         }
-        UiEvent::WaylandClipboardCaptured { mime_type, bytes } => {
-            rc_coord
-                .borrow_mut()
-                .ingest_clipboard_bytes(mime_type, bytes);
-            schedule_coalesced_ui_flush(rc_coord);
+        UiEvent::WaylandClipboardCaptured { mime_type, packet } => {
+            if let Some(data) = std::sync::Arc::into_inner(packet) {
+                rc_coord.borrow_mut().ingest_clipboard_bytes(mime_type, data.into_vec());
+            }
+        }
+        UiEvent::ClipboardInvalidated(_) => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.paste.cancel();
+            guard.model.store.publish_revision.advance();
+        }
+        UiEvent::TextPublished { revision, packet, notice } => {
+            let mut guard = rc_coord.borrow_mut();
+            if guard.model.store.publish_revision.current(revision)
+                && let Some(data) = std::sync::Arc::into_inner(packet)
+            {
+                guard.ingest_clipboard_bytes("text/plain;charset=utf-8".to_owned(), data.into_vec());
+                if let Some(notice) = notice {
+                    guard.present_osd(&notice);
+                }
+            }
         }
         UiEvent::PolkitPromptRequested(prompt) => {
             {

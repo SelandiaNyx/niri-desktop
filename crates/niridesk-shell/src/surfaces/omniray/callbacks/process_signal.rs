@@ -138,7 +138,6 @@ pub(super) fn build_process_signal_callback(
             &preview,
             item.as_ref(),
             None,
-            None,
             effective_omni_mode(mode_r.get(), query),
             query.is_empty(),
             loc_render.get(),

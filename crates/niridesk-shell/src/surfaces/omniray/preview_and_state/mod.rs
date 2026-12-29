@@ -10,14 +10,14 @@
 
 mod async_probes;
 mod icons;
+mod snippets;
 
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_sys::MAX_CLIPBOARD_ENTRIES;
-use niridesk_sys::apps_and_store::load_snippets;
 use niridesk_sys::db::ClipboardCategory;
 
 #[cfg(test)]
@@ -68,7 +68,6 @@ impl OmniRaySurface {
         self.proc_snapshot_at.set(None);
         self.proc_results.borrow_mut().clear();
         *self.snippets_cache.borrow_mut() = None;
-        *self.latest_clipboard_text.borrow_mut() = None;
         self.tex_cache.borrow_mut().entries.clear();
         clear_box_children(&self.preview_box);
         *self.last_render_key.borrow_mut() = None;
@@ -94,6 +93,11 @@ impl OmniRaySurface {
         self.clip_filter_bar
             .set_visible(new_mode == OmniMode::Clipboard);
         if reset_query && new_mode == OmniMode::Clipboard {
+            // Keep the selected ID during a live update, but never carry the previous
+            // session's selection across a close. With the same query and new history,
+            // Enter would otherwise paste yesterday's row even after a fresh copy.
+            self.last_render_key.borrow_mut().take();
+            self.list_scroller.vadjustment().set_value(0.0);
             self.clip_category.set(ClipboardCategory::All);
             for (i, cat) in ClipboardCategory::ALL.into_iter().enumerate() {
                 if cat == ClipboardCategory::All {
@@ -153,32 +157,7 @@ impl OmniRaySurface {
             self.disarm_sigkill();
         }
         if prefix == PowerPrefix::Snippet {
-            if self.snippets_cache.borrow().is_none() {
-                *self.snippets_cache.borrow_mut() = Some(load_snippets());
-            }
-            let clip_text = model
-                .store
-                .search_clipboard_summaries("", 1)
-                .ok()
-                .and_then(|rows| rows.into_iter().next())
-                .and_then(|row| {
-                    if row.mime_type.starts_with("text/") {
-                        if row.payload_len <= 32 * 1024 {
-                            model
-                                .store
-                                .get_clipboard_payload(row.id)
-                                .ok()
-                                .flatten()
-                                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                                .or(row.text_preview)
-                        } else {
-                            row.text_preview
-                        }
-                    } else {
-                        None
-                    }
-                });
-            *self.latest_clipboard_text.borrow_mut() = clip_text;
+            self.load_snippets_if_needed(model);
         }
         if prefix == PowerPrefix::File {
             self.spawn_file_prefix_scan(q_str);
@@ -295,6 +274,11 @@ impl OmniRaySurface {
         );
         let prev_key = self.last_render_key.borrow().clone();
         if prev_key.as_ref() == Some(&next_key) {
+            // A close cancels pending icon jobs even when the result list
+            // itself is reused. Resume them once on the next open.
+            if self.lazy_icon_resume.replace(false) {
+                self.schedule_lazy_icons_for_items(&self.items.borrow(), &model.desktop_apps);
+            }
             if self.listbox.selected_row().is_none()
                 && let Some(first_row) = self.listbox.row_at_index(0)
             {
@@ -329,10 +313,7 @@ impl OmniRaySurface {
                 .as_ref()
                 .is_none_or(|(data_gen, _)| *data_gen != model.omni_data_gen);
             if needs_reload {
-                let rows = model
-                    .store
-                    .recent_clipboard_summaries(MAX_CLIPBOARD_ENTRIES)
-                    .unwrap_or_default();
+                let rows = Rc::clone(&model.store.clipboard);
                 *self.clip_summaries_cache.borrow_mut() = Some((model.omni_data_gen, rows));
             }
         }
@@ -359,7 +340,8 @@ impl OmniRaySurface {
         drop(proc_borrow);
         drop(file_borrow);
         drop(snippets_borrow);
-        self.schedule_lazy_icons_for_items(&next_items);
+        self.lazy_icon_resume.set(false);
+        self.schedule_lazy_icons_for_items(&next_items, &model.desktop_apps);
         let now_ms = now_epoch_ms();
         let app_icons = self.app_icon_cache.borrow();
         populate_omni_listbox(
@@ -427,7 +409,6 @@ impl OmniRaySurface {
             render_preview_pane(
                 &self.preview_box,
                 items_b.get(clamped_idx),
-                None,
                 cached_img_bytes.as_deref(),
                 active_mode,
                 q_str.is_empty(),
@@ -444,7 +425,6 @@ impl OmniRaySurface {
             }
             render_preview_pane(
                 &self.preview_box,
-                None,
                 None,
                 None,
                 active_mode,
@@ -472,7 +452,7 @@ impl OmniRaySurface {
             return;
         }
         if clip.mime_type.starts_with("image/") && payload.len() <= MAX_OCR_IMAGE_BYTES {
-            *self.selected_image_bytes.borrow_mut() = Some((row_id, payload.to_vec()));
+            *self.selected_image_bytes.borrow_mut() = Some((row_id, payload.into()));
         }
         let q_empty = self.search_entry.text().trim().is_empty();
         let eff_mode = effective_omni_mode(self.mode.get(), self.search_entry.text().trim());
@@ -483,7 +463,6 @@ impl OmniRaySurface {
         render_preview_pane(
             &self.preview_box,
             Some(selected),
-            None,
             Some(payload),
             eff_mode,
             q_empty,

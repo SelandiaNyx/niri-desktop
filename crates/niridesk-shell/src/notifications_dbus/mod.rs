@@ -28,6 +28,23 @@ pub use server::{NotificationsDbusObject, spawn_notifications_dbus_server};
 
 use tokio::sync::oneshot;
 
+/// A single incarnation of a notification, shared by the relay and GTK. A
+/// replacement may reuse a numeric ID before an old toast's callback is dispatched.
+/// Exactly one participant can end the live incarnation. Signal delivery still
+/// goes through the regular D-Bus connection outside the UI thread.
+#[derive(Clone, Debug, Default)]
+pub struct NotificationLease(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl NotificationLease {
+    pub(crate) fn active(&self) -> bool {
+        !self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn retire(&self) -> bool {
+        !self.0.swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+}
+
 /// Standard Freedesktop `NotificationClosed` reason codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
