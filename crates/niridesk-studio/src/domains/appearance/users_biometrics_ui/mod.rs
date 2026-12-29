@@ -1,5 +1,5 @@
 //! Thin facade for card `"appearance-users-bio-locale"` — local multi-user & desktop group
-//! governance, `fprintd` biometric PAM integration, and lossless `/etc/locale.conf` +
+//! governance, `fprintd` biometric policy inspection, and lossless `/etc/locale.conf` +
 //! `/etc/vconsole.conf`.
 //!
 //! - **What this facade owns**: Module declarations, shared weak refresh slot type aliases,
@@ -8,7 +8,7 @@
 //!   - `card`: card shell assembly, async snapshot refresh, and destroy cleanup.
 //!   - `sanitize`: canonical 17-char Bidi/BOM/ZWSP + control-char display sanitizers.
 //!   - `users_section`: local account list (`1000..65534`), group pills, and `wheel` guards.
-//!   - `fprintd_section`: `fprintd` enrollment summary, PAM switches, and toast formatters.
+//!   - `fprintd_section`: `fprintd` enrollment summary, and passive local rule evidence.
 //!   - `locale_section`: collapsible `LANG` / `KEYMAP` / `FONT` editor with Polkit save.
 //!   - `tests`: display-free unit tests covering pure guards and bilingual copy helpers.
 //! - **Explicitly does NOT own**: Login shell `chsh` / greeter wallpaper (`identity_account/`)

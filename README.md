@@ -76,7 +76,7 @@ NiriDesk/
 │   │       ├── fcitx5_manager/   # 官方 Arch Fcitx5 套装 Polkit 一键安装、输入法排序/热键/候选框/云拼音无损配置与 Electron Wayland IME 隔离区块
 │   │       ├── terminal_config/  # 多终端动态发现 (Alacritty/Foot/Kitty/Ghostty/WezTerm/Konsole)、Mod+Return 默认终端切换与独立覆写文件治理
 │   │       ├── resource_io/      # 零子进程 /proc/net/dev & /proc/diskstats 吞吐/IOPS 采样与单进程 FD/Socket/I/O 检视器
-│   │       ├── arch_maintenance/ # 有界 .pacnew/.pacsave 扫描与 Polkit 合并、/proc/modules 浏览、modules-load.d/modprobe.d 与备份历史
+│   │       ├── arch_maintenance/ # .pacnew/.pacsave 元数据检查、对比与可撤销增补、/proc/modules 浏览、modules-load.d/modprobe.d 与备份历史
 │   │       ├── audio_profiles/   # 原生 libpulse FFI 声卡配置/蓝牙编码切换与隔离 52-niridesk-echo-cancel.conf WebRTC 降噪护盾
 │   │       ├── desktop_appearance/ # Fontconfig 字体/Nerd Font、XDG 图标/光标主题枚举与 GTK/input.kdl/gsettings 同步
 │   │       ├── input_devices/    # /proc/bus/input/devices 硬件检视、Fcitx5 诊断重启与扩展 XDG MIME 默认应用
@@ -147,7 +147,7 @@ NiriDesk/
 ./control.sh status               # 只读审计 Arch 依赖包、9 个用户态二进制、配置软链接、systemd 与系统级 cutover 状态
 ./control.sh check                # 配置检查、工作区测试、链接审计、组件自检和已部署会话检查
 ./control.sh clean-cache          # 清理过期 Cargo 调试构建缓存（优先 cargo-sweep --time 14，未装则安全清理 target/debug 并严格保留 target/release）
-./control.sh print-cutover        # 只读核查可选系统级文件（greetd / udev RGB / THP tmpfiles / snapper drop-in + ZRAM 50-niridesk.conf / sysctl / BT Experimental）并输出手动 sudo 指引
+./control.sh print-cutover        # 只读核对系统助手与可选模板。登录器由引导脚本单独预检
 ./control.sh print-sudo-cleanup   # 检查逆向依赖并输出精确的 sudo pacman -R 清理命令（绝不自动执行 sudo）
 ./control.sh uninstall --dry-run  # 只预览可证明归属的托管项和原件，保留未登记或后来修改的文件
 ```

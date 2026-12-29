@@ -23,7 +23,7 @@ pub(super) fn build_layer6_storage_maintenance(
     swappiness: u32,
     btrfs_async_discard: bool,
     thp_mode: &'static str,
-    pac_pending_count: usize,
+    pac_pending_count: Option<(usize, bool)>,
 ) -> HealthAuditItem {
     let thp_zh = match thp_mode {
         "always" => "全局常开",
@@ -31,7 +31,18 @@ pub(super) fn build_layer6_storage_maintenance(
         "never" => "已关闭",
         _ => "未启用",
     };
-    let layer6_ok = zram_active && thp_mode != "always" && pac_pending_count == 0;
+    let layer6_ok = zram_active && thp_mode != "always" && pac_pending_count == Some((0, false));
+    let (pac_zh, pac_en) = match pac_pending_count {
+        None | Some((0, true)) => (
+            "未知，未完成扫描".to_string(),
+            "unknown (scan incomplete)".to_string(),
+        ),
+        Some((n, true)) => (
+            format!("至少 {n} 项"),
+            format!("{n} or more (scan incomplete)"),
+        ),
+        Some((n, false)) => (format!("{n} 项"), n.to_string()),
+    };
     let mut layer6_hints_zh: Vec<String> = Vec::new();
     let mut layer6_hints_en: Vec<String> = Vec::new();
     if thp_mode == "always" {
@@ -46,13 +57,10 @@ pub(super) fn build_layer6_storage_maintenance(
         layer6_hints_zh.push("未检测到已激活的 ZRAM 压缩交换设备".to_string());
         layer6_hints_en.push("No active ZRAM compressed swap device detected".to_string());
     }
-    if pac_pending_count > 0 {
-        layer6_hints_zh.push(format!(
-            "检测到 {pac_pending_count} 个待处理 pacnew/pacsave 配置残留，请前往配置与诊断页面核对差异并安全合并或清理"
-        ));
-        layer6_hints_en.push(format!(
-            "Found {pac_pending_count} pending .pacnew/.pacsave file(s); open Configs & Audit -> .pacnew & .pacsave Diff Resolver to review diffs and resolve safely"
-        ));
+    if pac_pending_count != Some((0, false)) {
+        layer6_hints_zh
+            .push("可在配置与诊断页面重新扫描并按需对比公开文件，敏感内容不会读取。".into());
+        layer6_hints_en.push("Rescan package files in Configs & Audit and compare public text on request. Protected contents stay closed.".into());
     }
     sanitize_audit_item(HealthAuditItem {
         layer_index: 6,
@@ -66,20 +74,32 @@ pub(super) fn build_layer6_storage_maintenance(
             AuditSeverity::Warn
         },
         detail_zh: format!(
-            "ZRAM：{}，vm.swappiness={}，Btrfs 异步 TRIM：{}，透明大页：{}，待处理 pacnew/pacsave：{} 项",
-            if zram_active { "已激活" } else { "未激活" },
+            "ZRAM：{}，vm.swappiness={}，Btrfs 异步 TRIM：{}，透明大页：{}，待处理 pacnew/pacsave：{}",
+            if zram_active {
+                "已激活"
+            } else {
+                "未激活"
+            },
             swappiness,
-            if btrfs_async_discard { "已启用" } else { "未检测" },
+            if btrfs_async_discard {
+                "已启用"
+            } else {
+                "未检测"
+            },
             thp_zh,
-            pac_pending_count
+            pac_zh
         ),
         detail_en: format!(
             "ZRAM: {}, vm.swappiness={}, Btrfs async discard: {}, THP: {}, pending .pacnew/.pacsave: {}",
             if zram_active { "active" } else { "inactive" },
             swappiness,
-            if btrfs_async_discard { "enabled" } else { "not detected" },
+            if btrfs_async_discard {
+                "enabled"
+            } else {
+                "not detected"
+            },
             thp_mode,
-            pac_pending_count
+            pac_en
         ),
         hint_zh: layer6_hints_zh.join("；"),
         hint_en: layer6_hints_en.join("; "),
@@ -97,11 +117,8 @@ pub(super) fn build_layer7_security_integrity(
     let firewall_ok =
         (sec.ufw_service_active && sec.ufw_conf_enabled == Some(true)) || sec.firewalld_active;
     let keyring_state = sec.keyring_audit.state;
-    let keyring_needs_pam = sec.keyring_audit.pam.pam_module_installed
-        && sec.keyring_audit.pam.greetd_pam_present
-        && !sec.keyring_audit.pam.greetd_autounlock_ready();
-    let keyring_locked_or_needs_pam =
-        keyring_state == KeyringUnlockState::Locked || keyring_needs_pam;
+    // Neither direct nor inherited rules guarantee a password token for this session.
+    let keyring_locked = keyring_state == KeyringUnlockState::Locked;
     let kdl_invalid = !niri_guards.invalid.is_empty();
     let kdl_missing = !niri_guards.missing.is_empty();
     let env_invalid = !session_env.invalid.is_empty();
@@ -138,7 +155,7 @@ pub(super) fn build_layer7_security_integrity(
 
     let layer7_sev = if kdl_invalid || env_invalid {
         AuditSeverity::Error
-    } else if !polkitd_ok || !firewall_ok || keyring_locked_or_needs_pam || kdl_missing {
+    } else if !polkitd_ok || !firewall_ok || keyring_locked || kdl_missing {
         AuditSeverity::Warn
     } else {
         AuditSeverity::Ok
@@ -148,7 +165,6 @@ pub(super) fn build_layer7_security_integrity(
         polkitd_ok,
         firewall_ok,
         keyring_state,
-        keyring_needs_pam,
         niri_guards,
         session_env,
     );
@@ -174,7 +190,11 @@ pub(super) fn build_layer7_security_integrity(
         detail_zh: format!(
             "Polkit：{}，防火墙保护：{}，密钥环：{}，Niri 守护配置：{}，会话环境规则：{}，引导档位：{}",
             if polkitd_ok { "运行中" } else { "未运行" },
-            if firewall_ok { "已开启" } else { "未开启" },
+            if firewall_ok {
+                "已开启"
+            } else {
+                "未开启"
+            },
             keyring_state.short_label(true),
             niri_guards_zh,
             session_env_zh,
@@ -198,7 +218,7 @@ fn build_layer7_hints(
     polkitd_ok: bool,
     firewall_ok: bool,
     keyring_state: KeyringUnlockState,
-    keyring_needs_pam: bool,
+
     niri_guards: &NiriGuardsAudit,
     session_env: &SessionEnvAudit,
 ) -> (String, String) {
@@ -216,11 +236,10 @@ fn build_layer7_hints(
         );
     }
     if keyring_state == KeyringUnlockState::Locked {
-        zh.push("登录密钥环当前处于锁定状态，浏览器启动可能弹出密码框；可在「软件包与安全」配置 PAM 自动解锁".to_string());
-        en.push("Login keyring is currently locked so browsers may prompt for a password; configure PAM auto-unlock in Packages & Security".to_string());
-    } else if keyring_needs_pam {
-        zh.push("greetd 登录栈尚未接入 pam_gnome_keyring.so，重启登录可能弹出密钥环授权框；可在「软件包与安全」一键补全".to_string());
-        en.push("greetd PAM stack lacks pam_gnome_keyring.so so logins may prompt for keyring unlock; configure it in Packages & Security".to_string());
+        zh.push(
+            "登录密钥环已锁定。应用可能请求密码，可在「软件包与安全」查看登录规则。".to_string(),
+        );
+        en.push("The login keyring is locked. Apps may request a password. Review login rules in Packages & Security.".to_string());
     }
     if !niri_guards.invalid.is_empty() {
         zh.push(format!(

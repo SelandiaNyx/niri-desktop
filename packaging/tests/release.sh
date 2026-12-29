@@ -6,6 +6,7 @@ set -eEuo pipefail
 # shellcheck source=packaging/tests/environment.sh
 source "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/environment.sh"
 
+: "${fixture:?missing private fixture}" "${repo:?missing source tree}" "${mock:?missing mock tools}"
 tree="${fixture}/checkout"
 committed="${fixture}/committed"
 mkdir -p -- "${tree}"/{target/release,packaging} "${committed}/packaging"
@@ -19,6 +20,10 @@ printf 'mock lock\n' > "${committed}/Cargo.lock"
 # Derive defaults and explicit [[bin]] names from the workspace manifests.
 # A new crate with another layout should fail this parity check until represented.
 (
+    # Derive both manifests from their scripts, never the inherited shell.
+    stage_binaries=()
+    BINARIES=()
+    SYSTEM_HELPERS=()
     # shellcheck source=packaging/stage.sh
     source "${repo}/packaging/stage.sh"
     # shellcheck source=tools/lib/control-deploy.sh
@@ -47,6 +52,9 @@ while IFS= read -r item; do
     [[ -n "${item}" && "${item}" != \#* ]] || continue
     [[ "${item}" =~ ^[A-Za-z0-9/_.-]+$ && "${item}" != /* && "${item}" != *..* && -f "${repo}/${item}" ]]
     case "${item}" in
+        systemd/greetd/config.toml|systemd/greetd/niri-greeter.kdl) ;;
+        systemd/greetd/*|packaging/tests/*)
+            printf 'Login policy or test fixture in release manifest: %s\n' "${item}" >&2; exit 1 ;;
         niri/monitor.kdl|niri/conf/display-settings.kdl|niri/conf/render-guard.kdl|niri/conf/xe-vrr-matches.conf|*.key|*.pem)
             printf 'Private path in release manifest: %s\n' "${item}" >&2; exit 1 ;;
     esac
@@ -162,6 +170,8 @@ package_fixture() (
     fi
     package || exit 1
     [[ -f "${pkgdir}/usr/share/licenses/${flavor}/LICENSE" && ! -e "${pkgdir}/etc" ]]
+    [[ ! -e "${pkgdir}/usr/share/niridesk/greetd/pam-greetd-greeter" &&
+        ! -e "${pkgdir}/usr/lib/pam.d" ]]
     [[ ! -e "${pkgdir}/usr/share/niridesk/niri/monitor.kdl" && ! -e "${pkgdir}/usr/share/niridesk/tools/private.key" ]]
 )
 

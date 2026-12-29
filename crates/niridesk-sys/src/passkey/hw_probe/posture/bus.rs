@@ -2,7 +2,10 @@
 //! property or device read has a fixed interface, unique verified owner,
 //! disabled cache and NO_AUTO_START. Only fprintd can be started explicitly.
 
-use super::{FingerprintStatus, KeyringStatus, Provider, Query, fingerprints, keyring};
+use super::{
+    FingerprintStatus, KeyringStatus, LOGIN_COLLECTION_PATH, LoginCollection, Provider, Query,
+    fingerprints, keyring, login_collection,
+};
 use crate::fs_safe;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use zbus::{
@@ -53,7 +56,7 @@ fn local_session(uid: u32) -> Result<Address, ()> {
     Ok(address)
 }
 
-pub(super) async fn keyring_status(query: Query) -> Result<KeyringStatus, ()> {
+async fn secrets_connection() -> Result<(Connection, u32), ()> {
     let uid = current_user()?;
     let address = tokio::task::spawn_blocking(move || local_session(uid))
         .await
@@ -62,14 +65,27 @@ pub(super) async fn keyring_status(query: Query) -> Result<KeyringStatus, ()> {
         .build()
         .await
         .map_err(|_| ())?;
-    let registry = DBusProxy::new(&connection).await.map_err(|_| ())?;
-    let source = Bus {
-        connection: &connection,
+    Ok((connection, uid))
+}
+
+async fn secrets_bus(connection: &Connection, uid: u32) -> Result<Bus<'_>, ()> {
+    let registry = DBusProxy::new(connection).await.map_err(|_| ())?;
+    Ok(Bus {
+        connection,
         registry,
         service: KEYRING,
         expected_uid: uid,
-    };
-    keyring(&source, query).await
+    })
+}
+
+pub(super) async fn keyring_status(query: Query) -> Result<KeyringStatus, ()> {
+    let (connection, uid) = secrets_connection().await?;
+    keyring(&secrets_bus(&connection, uid).await?, query).await
+}
+
+pub(super) async fn login_status() -> Result<LoginCollection, ()> {
+    let (connection, uid) = secrets_connection().await?;
+    login_collection(&secrets_bus(&connection, uid).await?).await
 }
 
 pub(super) async fn fingerprint_status(query: Query) -> Result<FingerprintStatus, ()> {
@@ -96,7 +112,40 @@ pub(super) async fn fingerprint_status(query: Query) -> Result<FingerprintStatus
     fingerprints(&source, query).await
 }
 
+fn login_advertised(paths: &[OwnedObjectPath]) -> Result<bool, ()> {
+    // An ambiguous or oversized list cannot prove the absence of a
+    // login collection. Do not query any arbitrary returned path.
+    if paths.len() > 512 || paths.iter().any(|p| p.as_str().len() > 1024) {
+        return Err(());
+    }
+    match paths
+        .iter()
+        .filter(|p| p.as_str() == LOGIN_COLLECTION_PATH)
+        .count()
+    {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(()),
+    }
+}
+
 impl Bus<'_> {
+    async fn lock_bit(&self, owner: &str, path: &str) -> Result<bool, ()> {
+        let properties = self
+            .proxy(owner, path, "org.freedesktop.DBus.Properties")
+            .await?;
+        let value: OwnedVariant = properties
+            .call_with_flags(
+                "Get",
+                CALL,
+                &("org.freedesktop.Secret.Collection", "Locked"),
+            )
+            .await
+            .map_err(|_| ())?
+            .ok_or(())?;
+        bool::try_from(value).map_err(|_| ())
+    }
+
     async fn proxy<'a>(
         &'a self,
         owner: &'a str,
@@ -208,22 +257,59 @@ impl Provider for Bus<'_> {
         if path.as_str() == "/" {
             return Ok(KeyringStatus::NoDefaultCollection);
         }
+        Ok(if self.lock_bit(owner, path.as_str()).await? {
+            KeyringStatus::Locked
+        } else {
+            KeyringStatus::Unlocked
+        })
+    }
+
+    async fn login(&self, owner: &str) -> Result<LoginCollection, ()> {
         let properties = self
-            .proxy(owner, path.as_str(), "org.freedesktop.DBus.Properties")
+            .proxy(
+                owner,
+                "/org/freedesktop/secrets",
+                "org.freedesktop.DBus.Properties",
+            )
             .await?;
         let value: OwnedVariant = properties
             .call_with_flags(
                 "Get",
                 CALL,
-                &("org.freedesktop.Secret.Collection", "Locked"),
+                &("org.freedesktop.Secret.Service", "Collections"),
             )
             .await
             .map_err(|_| ())?
             .ok_or(())?;
-        Ok(if bool::try_from(value).map_err(|_| ())? {
-            KeyringStatus::Locked
-        } else {
-            KeyringStatus::Unlocked
+        let paths = Vec::<OwnedObjectPath>::try_from(value).map_err(|_| ())?;
+        if !login_advertised(&paths)? {
+            return Ok(LoginCollection::Missing);
+        }
+        Ok(LoginCollection::Present {
+            locked: self.lock_bit(owner, LOGIN_COLLECTION_PATH).await?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_never_substitutes_alias_or_other_collection() {
+        let unrelated =
+            OwnedObjectPath::try_from("/org/freedesktop/secrets/collection/other").unwrap();
+        let login = OwnedObjectPath::try_from(LOGIN_COLLECTION_PATH).unwrap();
+        assert_eq!(login_advertised(&[]), Ok(false));
+        assert_eq!(
+            login_advertised(std::slice::from_ref(&unrelated)),
+            Ok(false)
+        );
+        assert_eq!(
+            login_advertised(&[unrelated.clone(), login.clone()]),
+            Ok(true)
+        );
+        assert!(login_advertised(&[login.clone(), login]).is_err());
+        assert!(login_advertised(&vec![unrelated; 513]).is_err());
     }
 }

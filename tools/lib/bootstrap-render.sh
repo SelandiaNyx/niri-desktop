@@ -348,13 +348,9 @@ print_bootstrap_plan() {
         printf '  [install 0755] /usr/local/bin/niridesk-greeter <- target/release/niridesk-greeter\n'
         printf '  [install 0644] /etc/greetd/config.toml <- systemd/greetd/config.toml\n'
         printf '  [install 0644] /etc/greetd/niri-greeter.kdl <- systemd/greetd/niri-greeter.kdl\n'
-        if [[ -e /etc/pam.d/greetd-greeter || -L /etc/pam.d/greetd-greeter ]]; then
-            printf '  [keep]         /etc/pam.d/greetd-greeter already exists (will NOT overwrite)\n'
-        else
-            printf '  [create 0644]  /etc/pam.d/greetd-greeter <- systemd/greetd/pam-greetd-greeter (isolates greeter from keyring init)\n'
-        fi
+        printf '  %s\n' "$(msg_tr '[check] Verify the greeter account and existing login policy before switching. Unknown or customized policies block takeover.' '[检查] 切换前核实欢迎界面账户和现有登录规则。存在自定义或无法核实的规则时保留原登录器。')"
     fi
-    print_keyring_pam_plan
+    printf '  %s\n' "$(msg_tr '[keep] Login, password and keyring authentication rules remain unchanged.' '[保留] 不修改登录、密码与密钥环认证规则。')"
     printf '  [install 0644] /etc/udev/rules.d/65-niridesk-rgb.rules <- systemd/udev/65-niridesk-rgb.rules (+ udevadm reload)\n'
     printf '  [install 0644] /etc/tmpfiles.d/99-niridesk-thp-madvise.conf <- systemd/tmpfiles/99-niridesk-thp-madvise.conf (+ systemd-tmpfiles --create)\n'
 

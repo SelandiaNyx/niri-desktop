@@ -91,12 +91,7 @@ fn sample_pac_entry() -> PacFileEntry {
         live_path: PathBuf::from("/etc/pacman.conf"),
         relative_pac_path: "pacman.conf.pacnew".into(),
         relative_live_path: "pacman.conf".into(),
-        live_exists: true,
-        requires_root_read: false,
-        is_binary: false,
-        is_sensitive_auth: false,
-        identical: false,
-        diff_text: Some("--- a/pacman.conf\n+++ b/pacman.conf\n+Color\n".into()),
+        access: niridesk_sys::PacFileAccess::Compare,
     }
 }
 
@@ -313,53 +308,15 @@ fn pacnew_badges_cover_all_states_counts_and_precedence() {
             assert_eq!(validate_single_language_copy(d_loc, lbl), Ok(()));
         }
 
-        // Verify all 5 status branches AND precedence order when multiple flags are set.
+        use niridesk_sys::PacFileAccess::*;
         let cases = [
-            (
-                PacFileEntry {
-                    is_sensitive_auth: true,
-                    requires_root_read: true,
-                    identical: true,
-                    live_exists: false,
-                    ..base.clone()
-                },
-                BadgeKind::Err,
-                if loc.is_zh() { "敏感认证保护" } else { "Protected Auth" },
-            ),
-            (
-                PacFileEntry {
-                    requires_root_read: true,
-                    identical: true,
-                    live_exists: false,
-                    ..base.clone()
-                },
-                BadgeKind::Warn,
-                if loc.is_zh() { "需管理员读取" } else { "Root Read Needed" },
-            ),
-            (
-                PacFileEntry {
-                    identical: true,
-                    live_exists: false,
-                    ..base.clone()
-                },
-                BadgeKind::Ok,
-                if loc.is_zh() { "内容一致" } else { "Identical" },
-            ),
-            (
-                PacFileEntry {
-                    live_exists: false,
-                    ..base.clone()
-                },
-                BadgeKind::Warn,
-                if loc.is_zh() { "现行配置缺失" } else { "Live Missing" },
-            ),
-            (
-                base.clone(),
-                BadgeKind::Warn,
-                if loc.is_zh() { "存在差异" } else { "Differs" },
-            ),
+            (Protected, BadgeKind::Warn, if loc.is_zh() {"敏感项，仅读取名称"} else {"Protected · name only"}),
+            (Unavailable, BadgeKind::Warn, if loc.is_zh() {"不可安全读取"} else {"Unavailable"}),
+            (CandidateOnly, BadgeKind::Warn, if loc.is_zh() {"现行配置缺失"} else {"Live file missing"}),
+            (Compare, BadgeKind::Neutral, if loc.is_zh() {"尚未对比"} else {"Not compared"}),
         ];
-        for (variant, expected_kind, expected_txt) in cases {
+        for (access, expected_kind, expected_txt) in cases {
+            let variant = PacFileEntry {access,..base.clone()};
             let (txt, kind) = format_pac_status_badge(&variant, loc);
             assert_eq!(kind, expected_kind);
             assert_eq!(txt, expected_txt);

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use niridesk_design::{tr, validate_single_language_copy};
 use niridesk_ipc::{StudioTab, UiLocale};
-use niridesk_sys::{AuditSeverity, HealthAuditItem, PacFileEntry, PacFileKind};
+use niridesk_sys::{AuditSeverity, HealthAuditItem, PacFileAccess, PacFileEntry, PacFileKind};
 
 use super::doctor_export::default_doctor_bundle_path;
 use super::helpers::{PAC_ERROR_MAX_CHARS, PAC_PATH_MAX_CHARS, sanitize_pacnew_display_text};
@@ -22,7 +22,6 @@ use crate::domains::home_dashboard::deep_link_destination_label;
 use crate::domains::sanitize::is_bidi_or_invisible_format;
 
 type AuditJumpCase = (u8, AuditSeverity, &'static str, (StudioTab, &'static str));
-type StatusFlagCase = (bool, bool, bool, bool, &'static str, &'static str, BadgeKind);
 
 const CANONICAL_17_BIDI: [char; 17] = [
     '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
@@ -76,10 +75,7 @@ fn mk_audit_item(layer_index: u8, severity: AuditSeverity, detail_en: &str) -> H
 
 fn mk_pac_entry(
     kind: PacFileKind,
-    is_sensitive_auth: bool,
-    requires_root_read: bool,
-    identical: bool,
-    live_exists: bool,
+    access: PacFileAccess,
 ) -> PacFileEntry {
     PacFileEntry {
         kind,
@@ -87,12 +83,7 @@ fn mk_pac_entry(
         live_path: PathBuf::from("synthetic/sample.conf"),
         relative_pac_path: "sample.conf.pacnew".into(),
         relative_live_path: "sample.conf".into(),
-        live_exists,
-        requires_root_read,
-        is_binary: false,
-        is_sensitive_auth,
-        identical,
-        diff_text: None,
+        access,
     }
 }
 
@@ -223,18 +214,16 @@ fn severity_count_kind_and_status_badges_respect_precedence_and_purity() {
         }
     }
 
-    // Precedence: is_sensitive_auth > requires_root_read > identical > !live_exists > differs.
-    let status_cases: [StatusFlagCase; 6] = [
-        (true, true, true, false, "敏感认证保护", "Protected Auth", BadgeKind::Err),
-        (false, true, true, false, "需管理员读取", "Root Read Needed", BadgeKind::Warn),
-        (false, false, true, false, "内容一致", "Identical", BadgeKind::Ok),
-        (false, false, false, false, "现行配置缺失", "Live Missing", BadgeKind::Warn),
-        (false, false, false, true, "存在差异", "Differs", BadgeKind::Warn),
-        (true, false, false, true, "敏感认证保护", "Protected Auth", BadgeKind::Err),
+    // Equality and differences are never inferred from metadata.
+    let status_cases = [
+        (PacFileAccess::Protected,"敏感项，仅读取名称","Protected · name only",BadgeKind::Warn),
+        (PacFileAccess::Unavailable,"不可安全读取","Unavailable",BadgeKind::Warn),
+        (PacFileAccess::CandidateOnly,"现行配置缺失","Live file missing",BadgeKind::Warn),
+        (PacFileAccess::Compare,"尚未对比","Not compared",BadgeKind::Neutral),
     ];
-    for (sens, root, ident, live, zh, en, expected_kind) in status_cases {
+    for (access,zh,en,expected_kind) in status_cases {
         for kind_tag in [PacFileKind::Pacnew, PacFileKind::Pacsave] {
-            let entry = mk_pac_entry(kind_tag, sens, root, ident, live);
+            let entry = mk_pac_entry(kind_tag, access);
             assert_eq!(format_pac_status_badge(&entry, UiLocale::ZhCn), (zh, expected_kind));
             assert_eq!(format_pac_status_badge(&entry, UiLocale::EnUs), (en, expected_kind));
             for loc in UiLocale::ALL {

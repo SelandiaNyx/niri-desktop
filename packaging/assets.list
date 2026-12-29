@@ -94,7 +94,6 @@ portals/niri-portals.conf
 portals/xdg-desktop-portal-wlr.conf
 systemd/greetd/config.toml
 systemd/greetd/niri-greeter.kdl
-systemd/greetd/pam-greetd-greeter
 systemd/niri.service.d/10-gpu-render-guard.conf.in
 systemd/niridesk-niri.target
 systemd/niridesk-shell.service.in

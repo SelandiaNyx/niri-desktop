@@ -1,280 +1,216 @@
-//! Transactional backup preparation and hardened Polkit `pkexec` resolvers for `.pacnew` /
-//! `.pacsave` files under `/etc`.
-//!
-//! - **What this file owns**: Backup-spec ID sanitization, `pkexec` argv construction for apply
-//!   and remove actions, pre-mutation bounded backups (`O_NOFOLLOW | O_NONBLOCK`), and async
-//!   `pkexec` runners.
-//! - **Explicitly does NOT touch**: Directory scanning (`scanner.rs`) or display-string Bidi
-//!   sanitization (`sanitize.rs`); raw filesystem paths are passed unchanged as argv parameters.
-//! - **Safety boundaries**: Blocks automated apply against protected `/etc` auth/credential files
-//!   (including canonical parent checks), refuses symlinked targets and symlinked parent dirs,
-//!   and executes shell-free `rm -f -- <path>` for removal.
+//! On-demand review and one-step undo through the existing static config
+//! transaction. Source paths never cross Polkit. A package manager may
+//! change or remove the candidate during authorization, so submit only the
+//! exact reviewed bytes and leave both the old and new candidates alone.
 
-use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 
-use crate::db::state_root_dir;
+use niridesk_config::SystemTarget;
+
 use crate::system_ops::{
-    ConfigBackupMeta, SystemOpsError, create_config_backup_bytes, ensure_command_available,
-    run_pkexec_args,
+    ConfigDocument, ConfigFilesManager, SystemOpsError, generate_unified_diff,
 };
 
-use super::validate::{is_protected_pac_path, validate_etc_pac_path};
-use super::{APPLY_PACNEW_PKEXEC_SCRIPT, ETC_ROOT_PATH, MAX_PAC_FILE_BYTES, PacFileKind};
+use super::{ETC_ROOT_PATH, PacFileEntry, PacFileKind, pair::Pair};
 
-fn sanitize_pac_backup_spec_id(etc_root: &Path, path: &Path, role: &str) -> String {
-    let rel = path
-        .strip_prefix(etc_root)
-        .unwrap_or(path)
-        .to_string_lossy();
-    let clean: String = rel
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
+/// Stable, content-free outcomes. Never turn a failed read, dismissal or
+/// uncertain post-write status into "identical", "saved" or a retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacReviewError {
+    Unavailable,
+    UnsupportedText,
+    ProtectedContent,
+    Changed,
+    CompareOnly,
+    Cancelled,
+    HelperMissing,
+    Rejected,
+    Unconfirmed,
+}
+
+impl From<SystemOpsError> for PacReviewError {
+    fn from(error: SystemOpsError) -> Self {
+        use SystemOpsError as E;
+        match error {
+            E::PermissionDenied(s) if s == "config-authorization-cancelled" => Self::Cancelled,
+            E::PermissionDenied(s) if s == "config-helper-unavailable" => Self::HelperMissing,
+            E::PermissionDenied(_) | E::Validation(_) => Self::Rejected,
+            E::Io(e) if matches!(e.kind(), ErrorKind::AlreadyExists | ErrorKind::WouldBlock) => {
+                Self::Changed
             }
+            _ => Self::Unconfirmed,
+        }
+    }
+}
+
+/// Only a review assembled from this process's pinned /etc can carry a
+/// proposal. No Debug/serde, external setters, path-based writes or deletes.
+#[derive(Clone)]
+pub struct PacFileReview(Arc<Review>);
+struct Review {
+    entry: PacFileEntry,
+    pair: Pair,
+    diff: String,
+    approved: Option<Approved>,
+}
+
+struct Approved {
+    manager: ConfigFilesManager,
+    document: ConfigDocument,
+}
+
+/// Returned only after a successful write, readback and exact inverse check.
+/// Other edits, even byte-identical external replacements, invalidate it.
+#[derive(Clone)]
+pub struct PacUndo {
+    manager: ConfigFilesManager,
+    original: ConfigDocument,
+    document: ConfigDocument,
+}
+
+impl PacUndo {
+    pub fn original(&self) -> &str {
+        self.original.text()
+    }
+
+    pub async fn undo(&self) -> Result<(), PacReviewError> {
+        let after = self.manager.undo_document(&self.document).await?;
+        if !after.exists() || after.text() != self.original() {
+            return Err(PacReviewError::Unconfirmed);
+        }
+        Ok(())
+    }
+}
+
+impl PacFileReview {
+    /// Call on a worker only after an explicit request. Metadata hints from
+    /// the scan are checked, never trusted for opening files.
+    pub fn open(entry: &PacFileEntry) -> Result<Self, PacReviewError> {
+        let pair = Pair::read(Path::new(ETC_ROOT_PATH), entry)?;
+        let approved = eligible_target(entry, &pair).and_then(|target| {
+            let manager = ConfigFilesManager::from_default_paths();
+            let document = manager.open_document(target.id()).ok()?;
+            let item = document.entry();
+            if !item.requires_polkit
+                || item.read_only
+                || item.id != target.id()
+                || item.path.as_os_str() != entry.live_path.as_os_str()
+                || !document.exists()
+                || pair.live() != Some(document.text())
+            {
+                return None;
+            }
+            Some(Approved { manager, document })
+        });
+        Ok(Self::assemble(entry, pair, approved))
+    }
+
+    fn assemble(entry: &PacFileEntry, pair: Pair, approved: Option<Approved>) -> Self {
+        let diff = generate_unified_diff(
+            pair.live().unwrap_or_default(),
+            pair.candidate(),
+            &entry.relative_live_path,
+        );
+        Self(Arc::new(Review {
+            entry: entry.clone(),
+            pair,
+            diff,
+            approved,
+        }))
+    }
+
+    pub fn live(&self) -> Option<&str> {
+        self.0.pair.live()
+    }
+    pub fn candidate(&self) -> &str {
+        self.0.pair.candidate()
+    }
+    pub fn diff(&self) -> &str {
+        &self.0.diff
+    }
+    pub fn can_apply(&self) -> bool {
+        self.0.approved.is_some()
+    }
+
+    pub async fn apply(&self) -> Result<PacUndo, PacReviewError> {
+        self.apply_in(Path::new(ETC_ROOT_PATH)).await
+    }
+
+    async fn apply_in(&self, root: &Path) -> Result<PacUndo, PacReviewError> {
+        let approved = self
+            .0
+            .approved
+            .as_ref()
+            .ok_or(PacReviewError::CompareOnly)?;
+        self.recheck(root)?;
+        // ConfigDocument binds the live version, exact parent and backup
+        // scope. The root helper checks its own copy before atomic commit.
+        let after = approved
+            .manager
+            .save_document(&approved.document, self.candidate())
+            .await?;
+        if !after.exists()
+            || after.text() != self.candidate()
+            || after.undo_text() != Some(self.live())
+            || self.live().is_none()
+        {
+            return Err(PacReviewError::Unconfirmed);
+        }
+        Ok(PacUndo {
+            manager: approved.manager.clone(),
+            original: approved.document.clone(),
+            document: after,
         })
-        .collect();
-    format!("pac.{clean}.{role}")
-}
-
-/// Validate `.pacnew` application invariants once and return `(valid_pac, live_path, pkexec_args)`.
-fn validate_and_build_apply_args(
-    etc_root: &Path,
-    pac_path: &Path,
-) -> Result<(PathBuf, PathBuf, Vec<String>), SystemOpsError> {
-    let (valid_pac, live_path) =
-        validate_etc_pac_path(etc_root, pac_path, Some(PacFileKind::Pacnew))?;
-
-    if is_protected_pac_path(etc_root, &valid_pac) || is_protected_pac_path(etc_root, &live_path) {
-        return Err(SystemOpsError::PermissionDenied(format!(
-            "refusing automated overwrite of critical authentication/credential file: {}",
-            live_path.display()
-        )));
     }
-    if let Some(parent) = valid_pac.parent() {
-        if let Ok(parent_meta) = fs::symlink_metadata(parent)
-            && parent_meta.file_type().is_symlink()
-        {
-            return Err(SystemOpsError::PermissionDenied(format!(
-                "refusing automated apply inside symlinked directory: {}",
-                parent.display()
-            )));
+
+    fn recheck(&self, root: &Path) -> Result<(), PacReviewError> {
+        let current = Pair::read(root, &self.0.entry).map_err(|_| PacReviewError::Changed)?;
+        if current != self.0.pair {
+            return Err(PacReviewError::Changed);
         }
-        // Re-check canonicalized parent path in case an ancestor alias targets a protected dir.
-        if let Ok(canon_parent) = fs::canonicalize(parent)
-            && let Ok(canon_etc) = fs::canonicalize(etc_root)
-            && let Some(fname) = live_path.file_name()
-            && is_protected_pac_path(&canon_etc, &canon_parent.join(fname))
-        {
-            return Err(SystemOpsError::PermissionDenied(format!(
-                "refusing automated overwrite of critical authentication/credential file: {}",
-                live_path.display()
-            )));
-        }
+        Ok(())
     }
-    if let Ok(live_meta) = fs::symlink_metadata(&live_path)
-        && (live_meta.file_type().is_symlink() || !live_meta.is_file())
+}
+
+fn eligible_target(entry: &PacFileEntry, pair: &Pair) -> Option<SystemTarget> {
+    // An editor policy does not imply permission to import package output.
+    // In particular, targets with external includes or signatures require
+    // their own preview of all dependent files.
+    let target = [
+        SystemTarget::Hosts,
+        SystemTarget::ZramDropin,
+        SystemTarget::ModulesLoad,
+        SystemTarget::Blacklist,
+        SystemTarget::VirtualMemory,
+        SystemTarget::HugePages,
+    ]
+    .into_iter()
+    .find(|t| entry.live_path.as_os_str() == Path::new(t.path()).as_os_str())?;
+    if entry.kind != PacFileKind::Pacnew
+        || entry.pac_path.as_os_str() != Path::new(&format!("{}.pacnew", target.path())).as_os_str()
     {
-        return Err(SystemOpsError::PermissionDenied(format!(
-            "refusing automated overwrite of non-regular or symlink target: {}",
-            live_path.display()
-        )));
+        return None;
     }
-
-    let pac_arg = valid_pac
-        .to_str()
-        .ok_or_else(|| SystemOpsError::Validation("pacnew path must be valid UTF-8".into()))?
-        .to_string();
-    let live_arg = live_path
-        .to_str()
-        .ok_or_else(|| SystemOpsError::Validation("live config path must be valid UTF-8".into()))?
-        .to_string();
-    let args = vec![
-        "/usr/bin/sh".to_string(),
-        "-euc".to_string(),
-        APPLY_PACNEW_PKEXEC_SCRIPT.to_string(),
-        "niridesk-pacnew-apply".to_string(),
-        pac_arg,
-        live_arg,
-    ];
-    Ok((valid_pac, live_path, args))
-}
-
-/// Build validated `pkexec` argv for applying a `.pacnew` file atomically over its live config.
-pub fn build_apply_pacnew_polkit_args(
-    etc_root: &Path,
-    pac_path: &Path,
-) -> Result<Vec<String>, SystemOpsError> {
-    let (_, _, args) = validate_and_build_apply_args(etc_root, pac_path)?;
-    Ok(args)
-}
-
-/// Build validated `pkexec` argv for removing an obsolete `.pacnew`/`.pacsave` file (no shell).
-pub fn build_remove_pac_polkit_args(
-    etc_root: &Path,
-    pac_path: &Path,
-) -> Result<Vec<String>, SystemOpsError> {
-    let (valid_pac, _) = validate_etc_pac_path(etc_root, pac_path, None)?;
-    let pac_arg = valid_pac
-        .to_str()
-        .ok_or_else(|| SystemOpsError::Validation("pacnew/pacsave path must be valid UTF-8".into()))?
-        .to_string();
-    Ok(vec![
-        "rm".to_string(),
-        "-f".to_string(),
-        "--".to_string(),
-        pac_arg,
-    ])
-}
-
-/// Validate `.pacnew` application, back up both live config (if present) and `.pacnew` to
-/// `backups_root`, and return `(backup_metas, pkexec_args)`.
-pub fn prepare_pacnew_apply_in(
-    etc_root: &Path,
-    backups_root: &Path,
-    pac_path: &Path,
-) -> Result<(Vec<ConfigBackupMeta>, Vec<String>), SystemOpsError> {
-    let (valid_pac, live_path, args) = validate_and_build_apply_args(etc_root, pac_path)?;
-
-    let pac_bytes =
-        crate::fs_safe::read_bytes_bounded_strict(&valid_pac, MAX_PAC_FILE_BYTES, true).map_err(
-            |e| {
-                if e.kind() == ErrorKind::PermissionDenied {
-                    SystemOpsError::PermissionDenied(format!(
-                        "root read privileges required to back up {} before applying",
-                        valid_pac.display()
-                    ))
-                } else {
-                    SystemOpsError::Io(e)
-                }
-            },
-        )?;
-
-    let live_bytes_opt =
-        match crate::fs_safe::read_bytes_bounded_strict(&live_path, MAX_PAC_FILE_BYTES, true) {
-            Ok(bytes) => Some(bytes),
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-                return Err(SystemOpsError::PermissionDenied(format!(
-                    "root read privileges required to back up {} before overwriting",
-                    live_path.display()
-                )));
-            }
-            Err(e) => return Err(SystemOpsError::Io(e)),
-        };
-
-    let mut backups = Vec::with_capacity(2);
-    if let Some(live_bytes) = live_bytes_opt {
-        let live_spec = sanitize_pac_backup_spec_id(etc_root, &live_path, "live");
-        backups.push(create_config_backup_bytes(
-            backups_root,
-            &live_spec,
-            &live_bytes,
-        )?);
+    let old = pair.live()?;
+    let proposed = pair.candidate();
+    if old == proposed || !retains_original(old, proposed) {
+        return None;
     }
-    let pac_spec = sanitize_pac_backup_spec_id(etc_root, &valid_pac, "pacnew");
-    backups.push(create_config_backup_bytes(
-        backups_root,
-        &pac_spec,
-        &pac_bytes,
-    )?);
-
-    Ok((backups, args))
+    target.validate(Some(old), Some(proposed)).ok()?;
+    target.validate(Some(proposed), Some(old)).ok()?;
+    Some(target)
 }
 
-/// Validate `.pacnew`/`.pacsave` removal, back up its bytes to `backups_root`, and return
-/// `(backup_meta, pkexec_args)`.
-pub fn prepare_pac_remove_in(
-    etc_root: &Path,
-    backups_root: &Path,
-    pac_path: &Path,
-) -> Result<(ConfigBackupMeta, Vec<String>), SystemOpsError> {
-    let (valid_pac, live_path) = validate_etc_pac_path(etc_root, pac_path, None)?;
-    let pac_arg = valid_pac
-        .to_str()
-        .ok_or_else(|| SystemOpsError::Validation("pacnew/pacsave path must be valid UTF-8".into()))?
-        .to_string();
-    let args = vec![
-        "rm".to_string(),
-        "-f".to_string(),
-        "--".to_string(),
-        pac_arg,
-    ];
-
-    let pac_bytes =
-        crate::fs_safe::read_bytes_bounded_strict(&valid_pac, MAX_PAC_FILE_BYTES, true).map_err(
-            |e| {
-                if e.kind() == ErrorKind::PermissionDenied {
-                    SystemOpsError::PermissionDenied(format!(
-                        "root read privileges required to back up {} before removal",
-                        valid_pac.display()
-                    ))
-                } else {
-                    SystemOpsError::Io(e)
-                }
-            },
-        )?;
-
-    let role = if valid_pac
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|n| n.ends_with(".pacsave"))
-    {
-        "pacsave"
-    } else {
-        "pacnew"
-    };
-    let spec = sanitize_pac_backup_spec_id(etc_root, &live_path, role);
-    let meta = create_config_backup_bytes(backups_root, &spec, &pac_bytes)?;
-    Ok((meta, args))
+/// A valid replacement can still silently discard local comments,
+/// duplicate lines or custom rules. Only intact, ordered additions qualify.
+/// Larger changes remain available for comparison, never an implicit merge.
+fn retains_original(old: &str, proposed: &str) -> bool {
+    let mut lines = proposed.split_inclusive('\n');
+    old.split_inclusive('\n')
+        .all(|original| lines.any(|line| line == original))
 }
 
-/// Back up both the live `/etc` config and `.pacnew` to `$XDG_STATE_HOME/niridesk/config-backups/`
-/// and atomically apply `.pacnew` over the live config via Polkit `pkexec`.
-pub async fn apply_pacnew_via_polkit(
-    pac_path: &Path,
-) -> Result<Vec<ConfigBackupMeta>, SystemOpsError> {
-    if !ensure_command_available("mv")
-        || !ensure_command_available("chmod")
-        || !ensure_command_available("chown")
-        || !ensure_command_available("dirname")
-    {
-        return Err(SystemOpsError::CommandFailed(
-            "required system file tools (mv/chmod/chown/dirname) are unavailable".into(),
-        ));
-    }
-    let pac_owned = pac_path.to_path_buf();
-    let (backups, args) = tokio::task::spawn_blocking(move || {
-        let backups_root = state_root_dir().join("config-backups");
-        prepare_pacnew_apply_in(Path::new(ETC_ROOT_PATH), &backups_root, &pac_owned)
-    })
-    .await
-    .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))??;
-
-    run_pkexec_args(&args).await?;
-    Ok(backups)
-}
-
-/// Back up an obsolete `.pacnew`/`.pacsave` file under `/etc` to
-/// `$XDG_STATE_HOME/niridesk/config-backups/` and remove it via Polkit `pkexec`.
-pub async fn remove_pac_file_via_polkit(
-    pac_path: &Path,
-) -> Result<ConfigBackupMeta, SystemOpsError> {
-    if !ensure_command_available("rm") {
-        return Err(SystemOpsError::CommandFailed("rm is unavailable".into()));
-    }
-    let pac_owned = pac_path.to_path_buf();
-    let (meta, args) = tokio::task::spawn_blocking(move || {
-        let backups_root = state_root_dir().join("config-backups");
-        prepare_pac_remove_in(Path::new(ETC_ROOT_PATH), &backups_root, &pac_owned)
-    })
-    .await
-    .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))??;
-
-    run_pkexec_args(&args).await?;
-    Ok(meta)
-}
+#[cfg(test)]
+mod tests;

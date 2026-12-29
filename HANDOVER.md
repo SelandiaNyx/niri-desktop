@@ -32,6 +32,7 @@
 | 安装与卸载 | `control.sh` 按目标和内容核验归属。系统引导保留原登录器和防火墙，显式选择后才修改。尚未在新装机执行特权安装、重启或远端发布。见[部署说明](docs/INSTALL.md)。 |
 | 应用来源与权限 | 容器需按需连接，安卓启动需确认。Flatpak 按安装位置区分，个人权限按应用标识共享。防火墙只允许可复核的动作。精确范围和限制见[架构第 14 节](docs/ARCHITECTURE.md#14-应用网络和容器的操作范围)。 |
 | 硬件检查 | 固件、指纹和通行密钥卡改为显式查询，固件目录联网更新独立鉴权。真实设备、服务激活及授权尚未实机验收。 |
+| 登录与软件包配置 | 本地认证规则只读检查，安装器保留现有认证文件。冲突页只允许经核验的增补，保留候选。未在真实系统切换登录器或执行授权合并。[检查范围](docs/ARCHITECTURE.md#19-软件包配置与登录检查) |
 | 桌面历史 | SQLite 已移到独立工作线程。桌面剪贴板与自动粘贴分别核对发布和焦点。旧对话缺少接收地址记录时只允许本地查看。[架构第 11 节](docs/ARCHITECTURE.md#11-桌面历史剪贴板与对话) |
 | 常驻双进程分工 | `niridesk-shell`（默认 `VulkanFirst` + `StageUiResidencePolicy::BalancedResident`）+ `niridesk-stage --role full`（`1.7 MiB` 单 `EGL 1.5 / GLES 3.2` 光学舞台，统一接管 4K 静态壁纸与单边 `niridesk-stage-rail` 5 岛/`UnifiedSpine`、活跃投屏胶囊、`dlopen` 文字图集、48 槽 Hash 增量 HiDPI 图标缓存与严格 **Idle 0 FPS**；接管后 `niridesk-shell` 自动 `unrealize` GTK4 5 岛，`dmabuf_fds = 0`） |
 | 实机内存与 CPU | 参考主机的历史测量见 [验证记录](VALIDATION.md)。正式桌面与嵌套会话的指标分开记录。 |

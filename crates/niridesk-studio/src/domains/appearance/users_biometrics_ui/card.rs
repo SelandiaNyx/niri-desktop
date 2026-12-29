@@ -25,7 +25,7 @@ use crate::domains::{
 use crate::runtime::StudioRuntime;
 use niridesk_sys::passkey::inspect_fingerprint_enrollment;
 
-use super::fprintd_section::{PamRowCtx, format_fprintd_summary, populate_fprintd_section};
+use super::fprintd_section::{format_fprintd_summary, populate_fprintd_section};
 use super::locale_section::build_locale_section;
 use super::users_section::build_users_section;
 use super::{RefreshSlot, trigger_refresh};
@@ -61,13 +61,13 @@ pub(in crate::domains::appearance) fn build_users_biometrics_card(
     let (card, actions, body) = build_section_card(
         tr(
             loc,
-            "多用户权限、指纹 PAM 与系统语言",
-            "Accounts, Biometric PAM & System Locale",
+            "用户权限、指纹与系统语言",
+            "Accounts, Fingerprints & System Language",
         ),
         Some(tr(
             loc,
-            "管理本机普通账户桌面用户组、fprintd 指纹认证服务以及 locale.conf 与 vconsole.conf。",
-            "Manage local account desktop groups, fprintd biometric PAM services, and /etc/locale.conf & /etc/vconsole.conf.",
+            "管理本机用户组和系统语言，检查指纹录入数量及本地验证规则。",
+            "Manage local groups and system language. Check fingerprint enrollment and local authentication rules.",
         )),
     );
 
@@ -116,7 +116,6 @@ pub(in crate::domains::appearance) fn build_users_biometrics_card(
         let le_w = locale_ui.lang_entry.downgrade();
         let ke_w = locale_ui.keymap_entry.downgrade();
         let fe_w = locale_ui.font_entry.downgrade();
-        let rf_w = Rc::downgrade(&refresh_slot);
         let ro = runtime.read_only_mode;
         let state = last.clone();
         let version = latest.clone();
@@ -135,15 +134,12 @@ pub(in crate::domains::appearance) fn build_users_biometrics_card(
             if let Some(button) = manual.upgrade() {
                 button.set_sensitive(false);
             }
-            let rt_bg = rt.clone();
-            let cd_done = cd.clone();
             refresh_users();
             let fps_d = fps_w.clone();
             let fpl_d = fpl_w.clone();
             let le_d = le_w.clone();
             let ke_d = ke_w.clone();
             let fe_d = fe_w.clone();
-            let rf_d = rf_w.clone();
             cd.spawn_scoped(
                 &rt,
                 async move {
@@ -174,18 +170,7 @@ pub(in crate::domains::appearance) fn build_users_biometrics_card(
                     ) else {
                         return;
                     };
-                    populate_fprintd_section(
-                        &fps,
-                        &fpl,
-                        &snap.fprintd,
-                        ro,
-                        PamRowCtx {
-                            runtime: &rt_bg,
-                            coord: &cd_done,
-                            loc,
-                            refresh: &rf_d,
-                        },
-                    );
+                    populate_fprintd_section(&fps, &fpl, &snap.fprintd, loc);
                     le.set_text(&snap.locale_console.lang);
                     ke.set_text(&snap.locale_console.keymap);
                     fe.set_text(&snap.locale_console.console_font);
@@ -241,7 +226,7 @@ pub(in crate::domains::appearance) fn build_users_biometrics_card(
                         label.set_text(tr(loc, "正在检查指纹服务…", "Checking fingerprint service…"));
                     }
                     // Only update the posture summary. Leave account rows,
-                    // PAM switches and unsaved locale edits untouched.
+                    // local-rule details and unsaved locale edits untouched.
                     cd.spawn_scoped(&rt, inspect_fingerprint_enrollment(), move |result| {
                         if current.get() != ticket { return; }
                         if let Some(button) = anchor.upgrade() { button.set_sensitive(true); }

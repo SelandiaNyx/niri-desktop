@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Configuration, shellcheck, KDL, packaging, PAM idempotency, and hostile-path systemd-analyze
+# Configuration, shellcheck, KDL, packaging, PAM preservation, and hostile-path systemd-analyze
 # verification suite sourced by `check.sh`.
 #
 # Responsibility:
 #   - Executes `run_config_checks` across Niri KDL configs, zero-Python check, all shell scripts
 #     (including `tools/lib/*.sh`), packaging scripts, `gpu-run` offload probes, `bootstrap.sh`
-#     Keyring PAM idempotency, and `control.sh` hostile-path unit renderer checks.
+#     Keyring PAM preservation, and `control.sh` hostile-path unit renderer checks.
 # Boundaries:
 #   - Sourced library only; cleans up all temporary test directories before returning.
 # shellcheck disable=SC2154
@@ -56,7 +56,7 @@ run_config_checks() {
         "systemd/udev/65-niridesk-rgb.rules"
         "systemd/greetd/config.toml"
         "systemd/greetd/niri-greeter.kdl"
-        "systemd/greetd/pam-greetd-greeter"
+        "packaging/tests/fixtures/greetd-greeter.legacy"
         "systemd/system/snapper-cleanup-retry.conf"
         "systemd/tmpfiles/99-niridesk-thp-madvise.conf"
         "portals/niri-portals.conf"
@@ -476,45 +476,26 @@ run_config_checks() {
         step_fail "control.sh --dry-run bootstrap --yes --profile standard: ${boot_out}"
     fi
 
-    # Verify bootstrap.sh Keyring PAM patchers preserve custom user rules and remain idempotent.
-    local pam_tmp=""
-    if pam_tmp="$(mktemp -d 2>/dev/null)"; then
-        cat > "${pam_tmp}/greetd.in" <<'EOF'
-#%PAM-1.0
-auth       required     pam_securetty.so
-auth       sufficient   pam_u2f.so cue
-auth       include      system-local-login
-account    include      system-local-login
-session    include      system-local-login
-EOF
-        cat > "${pam_tmp}/passwd.in" <<'EOF'
-#%PAM-1.0
-auth        include     system-auth
-account     include     system-auth
-password    include     system-auth
-EOF
-        if (
-            set --
-            # shellcheck source=bootstrap.sh
-            source "${root}/bootstrap.sh"
-            render_greetd_pam_with_keyring "${pam_tmp}/greetd.in" > "${pam_tmp}/greetd.p1"
-            render_greetd_pam_with_keyring "${pam_tmp}/greetd.p1" > "${pam_tmp}/greetd.p2"
-            render_passwd_pam_with_keyring "${pam_tmp}/passwd.in" > "${pam_tmp}/passwd.p1"
-            render_passwd_pam_with_keyring "${pam_tmp}/passwd.p1" > "${pam_tmp}/passwd.p2"
-            cmp -s -- "${pam_tmp}/greetd.p1" "${pam_tmp}/greetd.p2"
-            cmp -s -- "${pam_tmp}/passwd.p1" "${pam_tmp}/passwd.p2"
-            grep -q -- 'pam_u2f\.so cue' "${pam_tmp}/greetd.p1"
-            pam_file_has_keyring_rule "${pam_tmp}/greetd.p1" auth false
-            pam_file_has_keyring_rule "${pam_tmp}/greetd.p1" session true
-            pam_file_has_keyring_rule "${pam_tmp}/passwd.p1" password false
-        ); then
-            step_ok "bootstrap.sh Keyring PAM patchers preserve custom rules and are strictly idempotent"
-        else
-            step_fail "bootstrap.sh Keyring PAM patcher idempotency/preservation check failed"
-        fi
-        rm -rf -- "${pam_tmp}"
+    # Authentication rules cannot be staged, even if a caller tries the
+    # generic publication path directly. Never run a privileged command or
+    # inspect any real service file in this negative test.
+    if (
+        set --
+        # shellcheck source=bootstrap.sh
+        source "${root}/bootstrap.sh"
+        bootstrap_system() { exit 78; }
+        bootstrap_login_source_is "${root}/systemd/greetd/config.toml" "${GREETER_CONFIG_HASH}" || exit 1
+        bootstrap_login_source_is "${root}/systemd/greetd/niri-greeter.kdl" "${GREETER_KDL_HASH}" || exit 1
+        bootstrap_login_source_is "${root}/packaging/tests/fixtures/greetd-greeter.legacy" "${GREETER_PREVIOUS_PAM_HASH}" || exit 1
+        for target in /etc/pam.conf /etc/pam.d/{greetd,greetd-greeter,passwd} /usr/lib/pam.d/greetd; do
+            rc=0
+            (install_system_template "${root}/systemd/greetd/config.toml" "${target}" 0644) 2>/dev/null || rc="$?"
+            [[ "${rc}" == 1 ]] || exit 1
+        done
+    ); then
+        step_ok "Known login templates and refusal of all PAM publication targets"
     else
-        step_fail "mktemp -d failed for Keyring PAM patcher check"
+        step_fail "Login template changed or PAM publication guard failed"
     fi
 
     # Test control.sh's ACTUAL unit renderers with hostile paths (space, apostrophe, &, \, %, $),
@@ -597,4 +578,3 @@ EOF
 
     check_active_docs_integrity
 }
-

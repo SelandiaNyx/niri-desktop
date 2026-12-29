@@ -16,12 +16,10 @@ use niridesk_design::{UiLocale as DesignLocale, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
 use niridesk_sys::os_convergence::FprintdPosture;
 
-use super::fprintd_section::{
-    format_fprintd_summary, format_pam_failed_toast, format_pam_updated_toast,
-};
+use super::fprintd_section::format_fprintd_summary;
 use super::locale_section::format_locale_failed_toast;
 use super::sanitize::{
-    EMPTY_FIELD_FALLBACK, MAX_ERROR_CHARS, MAX_GROUP_CHARS, MAX_SERVICE_CHARS, MAX_SHELL_CHARS,
+    EMPTY_FIELD_FALLBACK, MAX_ERROR_CHARS, MAX_GROUP_CHARS, MAX_SHELL_CHARS,
     MAX_USERNAME_CHARS, format_error_toast, sanitize_display_text, sanitize_field_or_fallback,
 };
 use super::users_section::{
@@ -197,50 +195,50 @@ fn group_confirm_body_matches_exact_bilingual_copy_and_truncates() {
 }
 
 #[test]
-fn fprintd_summary_and_pam_toasts_cover_all_states_in_both_locales() {
+fn fprintd_summary_covers_all_states_in_both_locales() {
     use niridesk_sys::passkey::FingerprintStatus as Reader;
     let cases = [
         (
             Reader::Count(2),
             true,
-            "默认设备已录入 2 枚指纹。认证模块已安装",
-            "Default reader has 2 enrolled fingers. Authentication module installed",
+            "默认设备已录入 2 枚指纹。认证模块已检测到",
+            "Default reader has 2 enrolled fingers. Authentication module detected",
         ),
         (
             Reader::Count(1),
             true,
-            "默认设备已录入 1 枚指纹。认证模块已安装",
-            "Default reader has 1 enrolled finger. Authentication module installed",
+            "默认设备已录入 1 枚指纹。认证模块已检测到",
+            "Default reader has 1 enrolled finger. Authentication module detected",
         ),
         (
             Reader::Count(0),
             false,
-            "默认设备已录入 0 枚指纹。认证模块未安装",
-            "Default reader has 0 enrolled fingers. Authentication module missing",
+            "默认设备已录入 0 枚指纹。认证模块未核实",
+            "Default reader has 0 enrolled fingers. Authentication module not verified",
         ),
         (
             Reader::NoReader,
             true,
-            "未检测到默认指纹设备。认证模块已安装",
-            "No default fingerprint reader detected. Authentication module installed",
+            "未检测到默认指纹设备。认证模块已检测到",
+            "No default fingerprint reader detected. Authentication module detected",
         ),
         (
             Reader::Stopped,
             false,
-            "指纹服务未运行，未查询录入信息。认证模块未安装",
-            "Fingerprint service stopped. Enrollment not checked. Authentication module missing",
+            "指纹服务未运行，未查询录入信息。认证模块未核实",
+            "Fingerprint service stopped. Enrollment not checked. Authentication module not verified",
         ),
         (
             Reader::Running,
             true,
-            "指纹服务运行中，未查询录入信息。认证模块已安装",
-            "Fingerprint service running. Enrollment not checked. Authentication module installed",
+            "指纹服务运行中，未查询录入信息。认证模块已检测到",
+            "Fingerprint service running. Enrollment not checked. Authentication module detected",
         ),
         (
             Reader::Unknown,
             true,
-            "无法核实指纹状态。认证模块已安装",
-            "Fingerprint status unknown. Authentication module installed",
+            "无法核实指纹状态。认证模块已检测到",
+            "Fingerprint status unknown. Authentication module detected",
         ),
     ];
     for (status, installed, expected_zh, expected_en) in &cases {
@@ -265,61 +263,6 @@ fn fprintd_summary_and_pam_toasts_cover_all_states_in_both_locales() {
         );
     }
 
-    assert_eq!(
-        format_pam_updated_toast(UiLocale::ZhCn, "niridesk-lock"),
-        "已更新 niridesk-lock 的 fprintd PAM 配置。"
-    );
-    assert_eq!(
-        format_pam_updated_toast(UiLocale::EnUs, "niridesk-lock"),
-        "Updated fprintd PAM setting for niridesk-lock."
-    );
-    assert_eq!(
-        format_pam_updated_toast(UiLocale::EnUs, "\u{202E}\x07"),
-        format!("Updated fprintd PAM setting for {EMPTY_FIELD_FALLBACK}.")
-    );
-    assert_eq!(
-        format_pam_updated_toast(UiLocale::ZhCn, "   \r\n\u{FEFF}"),
-        format!("已更新 {EMPTY_FIELD_FALLBACK} 的 fprintd PAM 配置。")
-    );
-
-    let exact_svc = "s".repeat(MAX_SERVICE_CHARS);
-    assert_eq!(
-        format_pam_updated_toast(UiLocale::EnUs, &exact_svc),
-        format!("Updated fprintd PAM setting for {exact_svc}.")
-    );
-    let long_svc = "s".repeat(MAX_SERVICE_CHARS + 5);
-    let svc_toast = format_pam_updated_toast(UiLocale::EnUs, &long_svc);
-    assert!(svc_toast.contains(&format!("{}…", "s".repeat(MAX_SERVICE_CHARS - 1))));
-    assert!(!contains_cjk(&svc_toast));
-
-    assert_eq!(
-        format_pam_failed_toast(UiLocale::ZhCn, &RawDisplay("denied")),
-        "更新 PAM 失败：denied"
-    );
-    assert_eq!(
-        format_pam_failed_toast(UiLocale::EnUs, &RawDisplay("denied")),
-        "Failed updating PAM: denied"
-    );
-    assert_eq!(
-        format_pam_failed_toast(UiLocale::EnUs, &RawDisplay("\u{202E}\x00")),
-        "Failed updating PAM: unknown error"
-    );
-    assert_eq!(
-        format_pam_failed_toast(UiLocale::EnUs, &RawDisplay("line1\r\n\tline2\x07\u{2066}!")),
-        "Failed updating PAM: line1 line2!"
-    );
-    for (ipc_loc, des_loc) in BOTH_LOCALES {
-        let fallback_msg = format_pam_failed_toast(ipc_loc, &RawDisplay(""));
-        assert_eq!(validate_single_language_copy(des_loc, &fallback_msg), Ok(()));
-        assert!(!has_control_or_bidi(&fallback_msg));
-    }
-    assert_eq!(
-        validate_single_language_copy(
-            DesignLocale::EnUs,
-            &format_pam_failed_toast(UiLocale::EnUs, &RawDisplay("polkit denied"))
-        ),
-        Ok(())
-    );
 }
 
 #[test]
@@ -442,14 +385,6 @@ fn user_row_dialogs_and_error_toasts_sanitize_hostile_inputs_and_caps() {
     assert_eq!(
         format_group_confirm_body(UiLocale::ZhCn, "\u{202E}bob\n\u{200B}", "wh\u{2060}eel", true),
         "确认将账户 bob 加入用户组 wheel？"
-    );
-    assert_eq!(
-        format_pam_updated_toast(UiLocale::EnUs, "greetd\u{202E}\x07\u{FEFF}"),
-        "Updated fprintd PAM setting for greetd."
-    );
-    assert_eq!(
-        format_pam_failed_toast(UiLocale::ZhCn, &RawDisplay("\u{202E}\x00\u{200B}")),
-        "更新 PAM 失败：未知错误"
     );
     assert_eq!(
         format_error_toast(

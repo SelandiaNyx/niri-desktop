@@ -5,7 +5,7 @@
 //!   - `mod.rs`: Thin card constructor (`build_security_card`) and initial async probe dispatch.
 //!   - `state_and_rows.rs`: `SecurityCardState`, pure helpers (`probe_screencast_rules_present`,
 //!     `probe_polkit_agent_online`, `firewall_row_desc_and_badge`), and security rows renderer.
-//!   - `polkit_actions.rs`: Firewall toggle and keyring PAM remediation Polkit action handlers.
+//!   - `polkit_actions.rs`: Firewall toggle only. Keyring rules are read-only in `pam_details.rs`.
 //!   - `tests.rs`: Focused unit tests for screencast probe and firewall row single-language copy.
 //! - **Does NOT own**: Listening ports & rule table (`ports_card.rs`, `ports_rules_refresh/`) or
 //!   shared port/keyring formatters (`helpers.rs`).
@@ -18,6 +18,7 @@
 //!   - All privileged mutations execute through `niridesk_sys` Polkit helpers after explicit user
 //!     confirmation dialogs; `read_only_mode` disables all mutation buttons.
 
+mod pam_details;
 mod polkit_actions;
 mod state_and_rows;
 

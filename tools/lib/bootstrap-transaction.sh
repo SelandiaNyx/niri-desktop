@@ -58,12 +58,30 @@ bootstrap_verified_template() {
 
 install_system_template() {
     local src="$1" dest="$2" mode="$3" only_if_absent="${4:-false}" baseline="${5:-}"
-    local parent="${dest%/*}" tmp meta existing=false expected bak
+    local parent="${dest%/*}" tmp meta existing=false expected bak prior="${7:-}"
     SYSTEM_TEMPLATE_CHANGED=false
+    # Authentication files have no installer write path. A missing file
+    # may deliberately select vendor policy, so even creation is unsafe.
+    # No path normalization or fallback. Only the installer's own system
+    # targets and file modes may enter the publication transaction.
+    case "${dest}:${mode}" in
+        /usr/local/bin/niridesk-scheduler:0755|/usr/local/bin/niridesk-admin:0755|/usr/local/bin/niridesk-accounts:0755|\
+        /etc/pacman.conf:0644|/etc/udev/rules.d/65-niridesk-rgb.rules:0644|/etc/bluetooth/main.conf:0644|\
+        /etc/tmpfiles.d/99-niridesk-thp-madvise.conf:0644|/etc/systemd/zram-generator.conf.d/50-niridesk.conf:0644|\
+        /etc/sysctl.d/99-niridesk-studio.conf:0644|/etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf:0644) ;;
+        /usr/local/bin/niridesk-greeter:0755|/etc/greetd/config.toml:0644|/etc/greetd/niri-greeter.kdl:0644)
+            [[ "${greeter_option:-}" == --enable-greeter && -n "${GREETER_IDENTITY:-}" &&
+               "${6:-}" =~ ^[a-f0-9]{64}$ && ( "${mode}" == 0755 || -n "${prior}" ) ]] ||
+                fail "$(msg_tr 'Login preflight required.' '请先完成登录条件检查。')" ;;
+        *) fail "$(msg_tr 'Refusing an unmanaged system template target.' '拒绝写入未受管理的系统模板路径。')" ;;
+    esac
     [[ -f "${src}" && -s "${src}" && ! -L "${src}" ]] || fail "Missing or unsafe system template: ${src}"
     [[ "${mode}" == 0644 || "${mode}" == 0755 ]] || fail "Unexpected mode: ${mode}"
     expected="$(run_with_timeout 15 sha256sum < "${src}")"
     expected="${expected%% *}"
+    if [[ -n "${6:-}" && "${expected}" != "$6" ]]; then
+        fail "$(msg_tr 'Login template changed after validation.' '登录模板在检查后发生了变化。')"
+    fi
     check_system_directory "${parent}"
     if bootstrap_system test -e "${dest}" || bootstrap_system test -L "${dest}"; then
         if "${only_if_absent}"; then
@@ -74,6 +92,11 @@ install_system_template() {
             fail "Refusing to replace a non-file or a symbolic link: ${dest}"
         existing=true
         meta="$(bootstrap_system stat -c '%u:%g:%a' -- "${dest}")"
+        if [[ -n "${prior}" ]]; then
+            [[ "${meta}" == 0:0:644 && "${prior}" != missing ]] &&
+                bootstrap_login_hash_is "${dest}" "${prior}" ||
+                fail "$(msg_tr 'Login file changed after preflight.' '登录文件在预检后发生变化。')"
+        fi
         # A read/modify/write patch must not make a private file world-readable
         # or silently discard site-specific permissions.
         if [[ -n "${baseline}" ]]; then
@@ -89,10 +112,13 @@ install_system_template() {
         fi
         backup_system_file_if_present "${dest}"
         bak="${SYS_BACKUP_ROOT}/${dest#/}"
+        if [[ -n "${prior}" ]] && ! bootstrap_login_hash_is "${dest}" "${prior}"; then
+            fail "$(msg_tr 'Login file changed during backup.' '登录文件在备份期间发生变化。')"
+        fi
         if [[ -n "${baseline}" ]] && ! bootstrap_system cmp -s -- - "${bak}" < "${baseline}"; then
             fail "$(msg_tr 'Configuration changed during rendering' '生成配置期间原文件发生变化') ${dest}"
         fi
-    elif [[ -n "${baseline}" ]]; then
+    elif [[ -n "${baseline}" || ( -n "${prior}" && "${prior}" != missing ) ]]; then
         fail "Original configuration no longer exists: ${dest}"
     fi
 

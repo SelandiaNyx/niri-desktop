@@ -3,7 +3,7 @@
 //!
 //! - **What this file owns**: The canonical 17-character Unicode Bidi/BOM/ZWSP format detector,
 //!   [`sanitize_display_text`], [`sanitize_field_or_fallback`], [`format_error_toast`], and display
-//!   length caps shared by `users_section`, `fprintd_section`, and `locale_section`.
+//!   length caps shared by `users_section` and `locale_section`.
 //! - **Explicitly does NOT own**: GTK widgets, backend validation, or Polkit execution.
 //! - **Safety & degradation boundaries**: Pure, side-effect-free, zero `unsafe`, zero panicking
 //!   paths. Collapses `\r`, `\n`, `\t`, and non-control Unicode whitespace *before* stripping
@@ -21,8 +21,6 @@ pub(super) const MAX_USERNAME_CHARS: usize = 128;
 /// Maximum displayed scalar count (including trailing `'…'`) for group labels.
 pub(super) const MAX_GROUP_CHARS: usize = 64;
 
-/// Maximum displayed scalar count (including trailing `'…'`) for PAM service labels.
-pub(super) const MAX_SERVICE_CHARS: usize = 64;
 
 /// Maximum displayed scalar count (including trailing `'…'`) for login shell paths.
 pub(super) const MAX_SHELL_CHARS: usize = 160;

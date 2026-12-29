@@ -36,7 +36,8 @@
 
 **默认保留现有登录器、TTY 和防火墙状态**，`--yes` 也不改变这两个选择。
 
-- 传入 `--enable-greeter` 才安装系统级登录程序和 greetd 模板。脚本先校验登录会话 KDL，再备份 `display-manager.service` 的已有别名。启用失败会尝试恢复该别名，全程不停止现有图形会话。已有的普通文件型显示管理器单元会阻止切换。`--no-greeter` 可显式保留现状。
+- 只有明确传入 `--enable-greeter` 才尝试切换。当前只支持已核实的 [greetd 0.10.3](https://github.com/kennylevinsen/greetd/blob/0.10.3/greetd/src/server.rs) 及标准 Arch 软件包布局。检查专用低权限账户、服务与包管理器登记的认证规则。遇到不支持的版本、自定义登录配置、额外服务覆盖、账户异常或权限不足时会停止切换。保留现有登录器时可正常安装其他组件。
+- 脚本在安装前后复核登录器和启动模板。切换只影响下次启动，不停止当前图形会话。启用失败时尝试恢复原有的 `display-manager.service` 别名。不会写入 PAM 文件、设置自动登录或验证用户密码。已存在的已知旧版欢迎会话认证文件保持原样。
 - 传入 `--enable-firewall` 才尝试按现有策略启用 UFW。SSH 远程会话、已启动或启用的 SSH 服务、其他防火墙、既有过滤规则、外部 TCP 监听和无法确认的状态都会阻止启用。脚本不会猜测端口、添加放行规则或重置默认策略。
 
 系统引导把 `niridesk-scheduler`、`niridesk-admin` 和 `niridesk-accounts` 安装至 `/usr/local/bin`。Arch 软件包使用 `/usr/bin`。三个助手须由 `root:root` 持有，权限为 `0755`，禁止硬链接、setuid 和文件能力。普通用户部署只链接九个桌面程序。缺少助手时仍可查看本地账户和系统配置、编辑用户文件、检查进程和降低优先级。需要授权的操作会给出提示，不会从用户构建目录提权。
@@ -103,7 +104,7 @@ NiriDesk 已原生集成状态栏、启动器、系统托盘、D-Bus 通知、�
 sudo pacman -R -- eww gtk-layer-shell anyrun swaync swaybg swayidle cliphist wlsunset
 ```
 
-> **关于 PAM 锁屏兼容性**：卸载 `swaylock` 会移除 `/etc/pam.d/swaylock`。`niridesk-lock` 与 `niridesk-sys::pam` 内置三级无特权回退探测（`/etc/pam.d/niridesk-lock` $\rightarrow$ `/etc/pam.d/swaylock` $\rightarrow$ `util-linux` 自带的 `/etc/pam.d/login`），解锁链路始终可用。
+> **关于 PAM 锁屏兼容性**：卸载 `swaylock` 会移除 `/etc/pam.d/swaylock`。`niridesk-lock` 与 `niridesk-sys::pam` 内置三级无特权回退探测（`/etc/pam.d/niridesk-lock` $\rightarrow$ `/etc/pam.d/swaylock` $\rightarrow$ `util-linux` 自带的 `/etc/pam.d/login`）。是否能解锁取决于实际认证策略。仅凭配置文件存在无法确认解锁可用。
 
 ---
 
@@ -122,20 +123,17 @@ sudo pacman -Syu --needed -- greetd nautilus yazi zed neovim fd fzf lazygit rust
 ```
 
 ### 可选系统级切入检查 (`print-cutover`)
-所有系统级文件（`/etc`、`/usr/local/bin`）均**不会**被安装脚本静默写入。如需启用 `niridesk-greeter` 登录器、非特权 ARGB/鼠标 `udev` 规则、THP `madvise` 游戏防抖动规则或 `snapper-cleanup` 重试 drop-in，请先只读检查：
+下列命令只读检查已安装的系统助手、可选外设规则和配置模板。登录器切换由引导脚本单独处理，检查列表不提供绕过预检的安装命令。
 
 ```bash
 ./control.sh print-cutover   # 只读比对仓库模板与宿主 /etc 状态并打印精确手动 sudo 命令
 ```
 
-涵盖的可选系统级映射：
-- `/usr/local/bin/niridesk-greeter` $\leftarrow$ `target/release/niridesk-greeter`
+可选系统级检查范围包括以下文件。
 - `/usr/local/bin/niridesk-scheduler` $\leftarrow$ `target/release/niridesk-scheduler`
 - `/usr/local/bin/niridesk-admin` $\leftarrow$ `target/release/niridesk-admin`
 - `/usr/local/bin/niridesk-accounts` $\leftarrow$ `target/release/niridesk-accounts`
 - `/etc/udev/rules.d/65-niridesk-rgb.rules` $\leftarrow$ `systemd/udev/65-niridesk-rgb.rules`（Razer `uaccess` 仅限定鼠标 HID 接口 `03/01/02`）
-- `/etc/greetd/{config.toml,niri-greeter.kdl}` $\leftarrow$ `systemd/greetd/{config.toml,niri-greeter.kdl}`（默认 `Adwaita` 光标 + `2s` 缺失/崩溃退避保护）
-- `/etc/pam.d/greetd-greeter` $\leftarrow$ `systemd/greetd/pam-greetd-greeter`
 - `/etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf` $\leftarrow$ `systemd/system/snapper-cleanup-retry.conf`
 - `/etc/tmpfiles.d/99-niridesk-thp-madvise.conf` $\leftarrow$ `systemd/tmpfiles/99-niridesk-thp-madvise.conf`（亦可在 `niridesk-studio` 第 10 域通过 Polkit 一键启用）
 - 另附只读状态审计行：`/etc/systemd/zram-generator.conf.d/50-niridesk.conf`（兼容检测旧版 `/etc/systemd/zram-generator.conf`）、`/etc/sysctl.d/99-niridesk-studio.conf` 与 `/etc/bluetooth/main.conf` (`Experimental = true`)。

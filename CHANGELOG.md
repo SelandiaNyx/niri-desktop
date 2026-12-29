@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Package configuration and login checks
+
+- Count package configuration files without reading their contents. Compare public candidates on request, preserve local lines, and undo reviewed additions. Leave candidate files intact.
+- Show fingerprint and login keyring evidence without changing authentication rules. Distinguish the login collection from the default collection.
+- Check the greeter account, package policy, service and installed templates before switching display managers. Keep the legacy PAM file only as a compatibility fixture.
+
 ### Desktop history and preferences
 
 - Edit, reorder and undo notification rules with version checks. Clearing the last rule also retires the old JSON import.

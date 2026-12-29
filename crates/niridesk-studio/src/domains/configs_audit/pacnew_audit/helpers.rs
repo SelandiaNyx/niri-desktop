@@ -1,11 +1,9 @@
 //! Pure formatting, badge mapping, deep-link resolution, and single-language sanitization
 //! helpers for Domain 10 Sub-Tab 3 (`"audit"`).
 
-use niridesk_design::{
-    UiLocale as DesignLocale, contains_cjk, tr, validate_single_language_copy,
-};
+use niridesk_design::{UiLocale as DesignLocale, contains_cjk, tr, validate_single_language_copy};
 use niridesk_ipc::{StudioTab, UiLocale};
-use niridesk_sys::{AuditSeverity, HealthAuditItem, PacFileEntry, PacFileKind};
+use niridesk_sys::{AuditSeverity, HealthAuditItem, PacFileAccess, PacFileEntry, PacFileKind};
 
 use crate::domains::BadgeKind;
 use crate::domains::home_dashboard::deep_link_for_audit_item;
@@ -84,13 +82,15 @@ pub(in super::super) fn sanitize_audit_text(
 pub(in super::super) fn format_pac_count_badge(count: usize, loc: UiLocale) -> (String, BadgeKind) {
     if count == 0 {
         (
-            tr(loc, "0 项待处理", "0 Pending").to_string(),
+            tr(loc, "未发现候选文件", "No files found").to_string(),
             BadgeKind::Ok,
         )
     } else if loc.is_zh() {
-        (format!("{count} 项待处理"), BadgeKind::Warn)
+        (format!("{count} 个候选文件"), BadgeKind::Warn)
+    } else if count == 1 {
+        ("1 candidate".into(), BadgeKind::Warn)
     } else {
-        (format!("{count} Pending"), BadgeKind::Warn)
+        (format!("{count} candidates"), BadgeKind::Warn)
     }
 }
 
@@ -109,21 +109,16 @@ pub(in super::super) fn format_pac_status_badge(
     entry: &PacFileEntry,
     loc: UiLocale,
 ) -> (&'static str, BadgeKind) {
-    if entry.is_sensitive_auth {
-        (
-            tr(loc, "敏感认证保护", "Protected Auth"),
-            BadgeKind::Err,
-        )
-    } else if entry.requires_root_read {
-        (
-            tr(loc, "需管理员读取", "Root Read Needed"),
+    match entry.access {
+        PacFileAccess::Protected => (
+            tr(loc, "敏感项，仅读取名称", "Protected · name only"),
             BadgeKind::Warn,
-        )
-    } else if entry.identical {
-        (tr(loc, "内容一致", "Identical"), BadgeKind::Ok)
-    } else if !entry.live_exists {
-        (tr(loc, "现行配置缺失", "Live Missing"), BadgeKind::Warn)
-    } else {
-        (tr(loc, "存在差异", "Differs"), BadgeKind::Warn)
+        ),
+        PacFileAccess::Unavailable => (tr(loc, "不可安全读取", "Unavailable"), BadgeKind::Warn),
+        PacFileAccess::Compare => (tr(loc, "尚未对比", "Not compared"), BadgeKind::Neutral),
+        PacFileAccess::CandidateOnly => (
+            tr(loc, "现行配置缺失", "Live file missing"),
+            BadgeKind::Warn,
+        ),
     }
 }

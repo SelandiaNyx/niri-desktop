@@ -41,6 +41,11 @@ impl Provider for Service {
         self.counts.set(self.counts.get() + 1);
         Ok(FingerprintStatus::Count(2))
     }
+    async fn login(&self, owner: &str) -> Result<LoginCollection, ()> {
+        assert_eq!(owner, ":1.1");
+        self.properties.set(self.properties.get() + 1);
+        Ok(LoginCollection::Present { locked: false })
+    }
     async fn collection(&self, owner: &str) -> Result<KeyringStatus, ()> {
         assert_eq!(owner, ":1.1");
         self.properties.set(self.properties.get() + 1);
@@ -153,4 +158,33 @@ fn tpm_version_and_permissions_belong_to_the_same_device() {
     assert_eq!(find_tpm2(&tmp.0, |index| index == 0), (true, false));
     assert_eq!(find_tpm2(&tmp.0, |index| index == 5), (true, true));
     assert!(!check_rw_access(&tmp.0.join("tpm5/tpm_version_major")));
+}
+
+#[tokio::test]
+async fn login_audit_keeps_default_distinct_and_rejects_replaced_owner() {
+    let mut service = Service::default();
+    assert_eq!(
+        login_collection(&service).await,
+        Ok(LoginCollection::Stopped)
+    );
+    assert_eq!(service.calls(), (0, 0, 0));
+    service.running.set(true);
+    assert_eq!(
+        login_collection(&service).await,
+        Ok(LoginCollection::Present { locked: false })
+    );
+    assert_eq!(
+        keyring(&service, Query::Confirmed).await,
+        Ok(KeyringStatus::Locked)
+    );
+    let changed = Service {
+        replaced: true,
+        ..Service::default()
+    };
+    changed.running.set(true);
+    assert!(login_collection(&changed).await.is_err());
+    assert_eq!(changed.calls(), (0, 0, 1));
+    service.denied = true;
+    assert!(login_collection(&service).await.is_err());
+    assert_eq!(service.calls(), (0, 0, 2));
 }

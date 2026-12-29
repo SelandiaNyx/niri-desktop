@@ -6,6 +6,8 @@ set -eEuo pipefail
 # shellcheck source=packaging/tests/environment.sh
 source "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/environment.sh"
 
+# A missing test environment must fail before any path is constructed.
+: "${fixture:?missing private fixture}" "${repo:?missing source tree}" "${mock:?missing mock tools}"
 tree="${fixture}/checkout"
 sys="${fixture}/system"
 dm="${sys}/etc/systemd/system/display-manager.service"
@@ -31,10 +33,107 @@ printf 'service\n' > "${greetd}"
 printf 'ENABLED=no\n' > "${sys}/etc/ufw/ufw.conf"
 ln -sT -- 'original-manager.service' "${dm}"
 
+mkdir -p -- "${sys}/usr/bin" "${fixture}/factory"
+for file in greetd niri; do
+    printf 'synthetic executable\n' > "${sys}/usr/bin/${file}"
+    chmod 0755 -- "${sys}/usr/bin/${file}"
+done
+printf '[default_session]\ncommand = "agreety"\n' > "${fixture}/factory/config.toml"
+for name in greetd system-auth system-login system-local-login; do
+    printf 'auth include system-local-login\naccount include system-local-login\nsession include system-local-login\n' > "${fixture}/factory/${name}"
+    cp -- "${fixture}/factory/${name}" "${sys}/etc/pam.d/"
+done
+printf 'site password policy\n' > "${sys}/etc/pam.d/passwd"
+
+# Only test-owned fixtures may answer the preflight. Fixed system paths
+# are translated before stat, test or hashing. NSS, package and service
+# responses are literal strings, including simulated owner changes.
+cat > "${fixture}/observations.sh" <<'SH'
+bootstrap_login_present() {
+    [[ -e "${fixture}/system$1" || -L "${fixture}/system$1" ]]
+}
+
+bootstrap_login_query() {
+    local sys="${fixture}/system" uid=971 gid=971 shell=/bin/bash path state
+    local stamp="/etc/greetd/config.toml"
+    [[ "${no_greeter}" == false ]] || { touch "${fixture}/unexpected"; return 1; }
+    case "${FAIL_PHASE}" in
+        root-account) uid=0 ;;
+        user-account) uid=1000 ;;
+        missing-account) return 1 ;;
+        locked-service) shell=/usr/bin/nologin ;;
+        changed-account) if [[ -e "${sys}/etc/greetd/niri-greeter.kdl" ]]; then uid=972; fi ;;
+    esac
+    case "$1" in
+        stat)
+            [[ "$2" == -c && "$4" == -- && "$5" == /* && "$5" != *..* ]] || return 1
+            path="${sys}$5"
+            case "$3" in
+                '%u:%a:%F') LC_ALL=C stat -c '0:%a:%F' -- "${path}" ;;
+                '%u:%g:%a:%h:%s:%F') LC_ALL=C stat -c '0:0:%a:%h:%s:%F' -- "${path}" ;;
+                *) return 1 ;;
+            esac ;;
+        test)
+            [[ "$2" == -x && ( "$3" == /usr/bin/* || "$3" == /usr/local/bin/niridesk-greeter ) && -x "${sys}$3" ]] ;;
+        sha256sum)
+            [[ "$2" == -- && "$3" == /* && "$3" != *..* ]] || return 1
+            sha256sum < "${sys}$3" ;;
+        awk)
+            [[ "$3" == /etc/login.defs ]] || return 1
+            printf '1000\n' ;;
+        getent)
+            case "$*" in
+                'getent passwd greeter'|"getent passwd ${uid}"|'getent --service=files passwd greeter')
+                    if [[ "${FAIL_PHASE}" == mismatch && "$2" == --service=files ]]; then uid=970; fi
+                    printf 'greeter:x:%s:%s:Mock service:/:%s\n' "${uid}" "${gid}" "${shell}" ;;
+                'getent group greeter'|"getent group ${gid}"|'getent --service=files group greeter')
+                    printf 'greeter:x:%s:\n' "${gid}" ;;
+                *) touch "${fixture}/unexpected"; return 1 ;;
+            esac ;;
+        id)
+            [[ "$*" == 'id --groups -- greeter' ]] || return 1
+            if [[ "${FAIL_PHASE}" == admin ]]; then printf '%s 998\n' "${gid}"
+            else printf '%s\n' "${gid}"; fi ;;
+        systemctl)
+            [[ "$*" == 'systemctl show --all --no-pager --property=LoadState,FragmentPath,DropInPaths -- greetd.service' ]] || return 1
+            printf 'LoadState=loaded\nFragmentPath=/usr/lib/systemd/system/greetd.service\n'
+            if [[ "${FAIL_PHASE}" == override ]]; then printf 'DropInPaths=custom.conf\n'
+            else printf 'DropInPaths=\n'; fi ;;
+        pacman)
+            case "$*" in
+                'pacman --color never -Qqo -- /usr/bin/greetd'|'pacman --color never -Qqo -- /usr/lib/systemd/system/greetd.service')
+                    if [[ "${FAIL_PHASE}" == foreign ]]; then printf 'other-package\n'
+                    else printf 'greetd\n'; fi ;;
+                'pacman --color never -Q -- greetd')
+                    if [[ "${FAIL_PHASE}" == version ]]; then printf 'greetd 0.9.0-1\n'
+                    else printf 'greetd 0.10.3-2\n'; fi ;;
+                'pacman --color never -Qii -- greetd')
+                    state=modified
+                    if cmp -s -- "${sys}${stamp}" "${fixture}/factory/config.toml"; then state=unmodified; fi
+                    printf 'Backup Files    : /etc/greetd/config.toml [%s]\n' "${state}"
+                    if cmp -s -- "${sys}/etc/pam.d/greetd" "${fixture}/factory/greetd"; then
+                        printf '                  /etc/pam.d/greetd [unmodified]\n'
+                    fi ;;
+                'pacman --color never -Qii -- pambase')
+                    for path in system-auth system-login system-local-login; do
+                        if cmp -s -- "${sys}/etc/pam.d/${path}" "${fixture}/factory/${path}"; then
+                            printf '    /etc/pam.d/%s [unmodified]\n' "${path}"
+                        fi
+                    done
+                    if [[ "${FAIL_PHASE}" == duplicate ]]; then printf '    /etc/pam.d/system-auth [modified]\n'; fi ;;
+                *) touch "${fixture}/unexpected"; return 1 ;;
+            esac ;;
+        *) touch "${fixture}/unexpected"; return 1 ;;
+    esac
+}
+SH
+
 cat > "${mock}/niri" <<'SH'
 #!/usr/bin/env bash
 [[ "$1" == validate && "$2" == -c && "$3" == "${fixture}/checkout/systemd/greetd/niri-greeter.kdl" ]] || exit 61
 [[ "${FAIL_PHASE}" != kdl ]] || exit 62
+if [[ "${FAIL_PHASE}" == site-race ]]; then printf 'local change\n' > "${fixture}/system/etc/greetd/config.toml"; fi
+if [[ "${FAIL_PHASE}" == template-race ]]; then printf '[initial_session]\n' >> "${fixture}/checkout/systemd/greetd/config.toml"; fi
 SH
 cat > "${mock}/systemctl" <<'SH'
 #!/usr/bin/env bash
@@ -65,6 +164,7 @@ sys="${fixture}/system"
 args=()
 for arg in "$@"; do
     case "${arg}" in
+        /etc/pam.d/*|/usr/lib/pam.d/*|/etc/pam.conf) touch "${fixture}/unexpected"; exit 91 ;;
         /var|/var/*|/etc|/etc/*|/usr|/usr/*) args+=("${sys}${arg}") ;;
         "${fixture}/"*) args+=("${arg}") ;;
         /dev/stdin) args+=("${arg}") ;;
@@ -150,6 +250,7 @@ simulate_bootstrap() {
         script="$1"
         shift
         source "$script"
+        source "${fixture}/observations.sh"
         prepare_state_lock bootstrap
         bootstrap_begin_rendering
         t="$(make_temp_file fixture)"
@@ -219,16 +320,53 @@ grep -Fq -- '[up-to-date] /usr/local/bin/niridesk-accounts' "${fixture}/out"
 [[ "$(<"${sys}/etc/greetd/config.toml")" == 'custom login' && ! -e "${sys}/usr/local/bin/niridesk-greeter" ]]
 grep -hFxq -- 'old scheduler' "${sys}"/var/backups/niridesk/*/usr/local/bin/niridesk-scheduler
 expect_failure 1 default --enable-greeter --no-greeter
+# Unknown sessions and local PAM customizations both block takeover.
+expect_failure 1 default --enable-greeter
+[[ "$(<"${sys}/etc/greetd/config.toml")" == 'custom login' ]]
+cp -- "${fixture}/factory/config.toml" "${sys}/etc/greetd/config.toml"
+chmod 0644 -- "${sys}/etc/greetd/config.toml"
+expect_failure 1 default --enable-greeter
+[[ "$(<"${sys}/etc/pam.d/greetd-greeter")" == 'custom PAM' ]]
+rm -- "${sys}/etc/pam.d/greetd-greeter"
+for phase in user-account root-account missing-account mismatch admin version override duplicate foreign; do
+    expect_failure 1 "${phase}" --enable-greeter
+    [[ ! -e "${fixture}/activation" && "$(readlink -- "${dm}")" == original-manager.service ]]
+done
+printf 'auth sufficient pam_fprintd.so\n' >> "${sys}/etc/pam.d/greetd"
+expect_failure 1 default --enable-greeter
+grep -q pam_fprintd.so "${sys}/etc/pam.d/greetd"
+cp -- "${fixture}/factory/greetd" "${sys}/etc/pam.d/greetd"
+printf 'site rule\n' >> "${sys}/etc/pam.d/system-login"
+expect_failure 1 default --enable-greeter
+cp -- "${fixture}/factory/system-login" "${sys}/etc/pam.d/system-login"
+ln -sT -- greetd "${sys}/etc/pam.d/greetd-greeter"
+expect_failure 1 default --enable-greeter
+rm -- "${sys}/etc/pam.d/greetd-greeter"
+printf '\n[initial_session]\nuser = "root"\n' >> "${tree}/systemd/greetd/config.toml"
+expect_failure 1 default --enable-greeter
+cp -- "${repo}/systemd/greetd/config.toml" "${tree}/systemd/greetd/config.toml"
+expect_failure 1 template-race --enable-greeter
+cp -- "${repo}/systemd/greetd/config.toml" "${tree}/systemd/greetd/config.toml"
+[[ ! -e "${sys}/usr/local/bin/niridesk-greeter" && ! -e "${fixture}/activation" ]]
 expect_failure 62 kdl --enable-greeter
 expect_failure 1 stage --enable-greeter
 [[ "$(readlink -- "${dm}")" == original-manager.service && ! -e "${fixture}/activation" ]]
-[[ "$(<"${sys}/etc/greetd/config.toml")" == 'custom login' && "$(<"${sys}/etc/pam.d/greetd-greeter")" == 'custom PAM' ]]
+cmp -s -- "${fixture}/factory/config.toml" "${sys}/etc/greetd/config.toml"
+expect_failure 1 site-race --enable-greeter
+[[ "$(<"${sys}/etc/greetd/config.toml")" == "local change" && ! -e "${fixture}/activation" ]]
+cp -- "${fixture}/factory/config.toml" "${sys}/etc/greetd/config.toml"
+rm -- "${sys}/etc/greetd/niri-greeter.kdl"
+expect_failure 1 changed-account --enable-greeter
+[[ ! -e "${fixture}/activation" && "$(readlink -- "${dm}")" == original-manager.service ]]
 expect_failure 1 activation --enable-greeter
 [[ "$(readlink -- "${dm}")" == original-manager.service && "$(<"${fixture}/activation")" == 'enable -- greetd.service' ]]
-grep -Fqx -- 'custom login' "${sys}"/var/backups/niridesk/*/etc/greetd/config.toml
-simulate_bootstrap success --enable-greeter
+grep -Fqx -- 'command = "agreety"' "${sys}"/var/backups/niridesk/*/etc/greetd/config.toml
+simulate_bootstrap locked-service --enable-greeter
 [[ "$(readlink -- "${dm}")" == "${greetd}" && "$(wc -l < "${fixture}/activation")" == 2 ]]
-[[ "$(<"${sys}/etc/pam.d/greetd-greeter")" == 'custom PAM' ]]
+[[ ! -e "${sys}/etc/pam.d/greetd-greeter" && "$(<"${sys}/etc/pam.d/passwd")" == "site password policy" ]]
+cp -- "${repo}/packaging/tests/fixtures/greetd-greeter.legacy" "${sys}/etc/pam.d/greetd-greeter"
+simulate_bootstrap success --enable-greeter
+cmp -s -- "${repo}/packaging/tests/fixtures/greetd-greeter.legacy" "${sys}/etc/pam.d/greetd-greeter"
 [[ -z "$(find "${sys}" "${XDG_STATE_HOME}" -name '.niridesk*' -o -name '.bootstrap.*')" ]]
 rm -- "${dm}"
 printf 'custom display unit\n' > "${dm}"

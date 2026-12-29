@@ -1,24 +1,13 @@
-//! Arch `.pacnew` / `.pacsave` bounded `/etc` scanner, containment validator, and safe
-//! Polkit-authenticated transactional resolver (`arch_maintenance::pac_files`).
-//!
-//! - **Submodule layout**:
-//!   - `sanitize.rs` — Whitespace-first Bidi/control sanitization for display paths and diff text.
-//!   - `validate.rs` — Containment checks, protected `/etc` auth/credential guards, and
-//!     `O_NOFOLLOW | O_NONBLOCK` bounded UTF-8 file reading.
-//!   - `scanner.rs` — Bounded breadth-first `/etc` scanner with symlink-cycle/escape immunity.
-//!   - `resolve.rs` — Backup-first preparation and hardened Polkit `pkexec` argv builders/runners.
-//!   - `tests.rs` — Focused unit tests for sanitization, bounds, protected paths, and script guards.
-//! - **Explicitly does NOT touch**: Kernel modules (`../kernel_modules.rs`) or backup archive
-//!   pruning (`../config_backups.rs`); never modifies `pac_path`/`live_path` raw values passed to
-//!   Polkit argv.
-//! - **Safety boundaries**: Enforces strict depth/entry/byte bounds, `O_NOFOLLOW | O_NONBLOCK`
-//!   zero-TOCTOU reads, explicit protection for `/etc/{shadow,passwd,sudoers,polkit-1,crypttab}`
-//!   and related auth files, and symlink refusal in both Rust validation and Polkit apply scripts.
+//! Residual package files under /etc. Automatic scans return names and metadata only.
+//! Content is read on request without elevation. Only an immutable, reviewed
+//! pair for an existing static SystemTarget can enter the config transaction.
+//! No package file can be deleted, renamed, backed up separately or passed to root.
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+mod pair;
 mod resolve;
 mod sanitize;
 mod scanner;
@@ -35,22 +24,9 @@ pub(super) const MAX_HARD_SCAN_ENTRIES: usize = 65_536;
 pub(super) const MAX_PAC_FILE_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_DISPLAY_PATH_CHARS: usize = 512;
 
-/// Hardened Polkit apply script enforcing non-symlink parent dirs, regular non-symlink source,
-/// non-symlink/non-directory target (and regular target when replacing), and `--` option guards.
-pub(super) const APPLY_PACNEW_PKEXEC_SCRIPT: &str = concat!(
-    "[ -n \"$1\" ] && [ -n \"$2\" ] && [ \"$1\" != \"$2\" ] && ",
-    // Append a sentinel before closing `$(...)` so trailing `\n` in a parent directory name
-    // is never silently stripped by POSIX command substitution.
-    "p1=$(dirname -- \"$1\" && printf .) && p1=${p1%??} && ",
-    "p2=$(dirname -- \"$2\" && printf .) && p2=${p2%??} && ",
-    "[ -n \"$p1\" ] && [ -n \"$p2\" ] && ",
-    "[ -d \"$p1\" ] && [ ! -L \"$p1\" ] && [ -d \"$p2\" ] && [ ! -L \"$p2\" ] && ",
-    "[ ! -L \"$1\" ] && [ -f \"$1\" ] && ",
-    "[ ! -L \"$2\" ] && [ ! -d \"$2\" ] && ",
-    "if [ -e \"$2\" ]; then [ ! -L \"$2\" ] && [ -f \"$2\" ] || exit 1; ",
-    "chmod --reference=\"$2\" -- \"$1\" && chown --reference=\"$2\" -- \"$1\"; fi && ",
-    "mv -f -- \"$1\" \"$2\""
-);
+// Keep the entire review renderable and below the diff generator's clipping limit.
+const MAX_REVIEW_BYTES: usize = 128 * 1024;
+const MAX_REVIEW_LINES: usize = 2_000;
 
 /// Package-upgrade residual config file type under `/etc`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -69,10 +45,17 @@ impl PacFileKind {
     }
 }
 
-/// Discovered `.pacnew` or `.pacsave` file paired with its live target under `/etc`.
-///
-/// `pac_path` and `live_path` remain raw filesystem paths for Polkit operations;
-/// `relative_pac_path`, `relative_live_path`, and `diff_text` are Bidi/control-sanitized for UI.
+/// A display hint, never authority. A fresh check binds both names before any read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PacFileAccess {
+    Compare,
+    CandidateOnly,
+    Protected,
+    Unavailable,
+}
+
+/// No file content or guessed equality is included in a report, even for public files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PacFileEntry {
     pub kind: PacFileKind,
@@ -80,12 +63,7 @@ pub struct PacFileEntry {
     pub live_path: PathBuf,
     pub relative_pac_path: String,
     pub relative_live_path: String,
-    pub live_exists: bool,
-    pub requires_root_read: bool,
-    pub is_binary: bool,
-    pub is_sensitive_auth: bool,
-    pub identical: bool,
-    pub diff_text: Option<String>,
+    pub access: PacFileAccess,
 }
 
 /// Summary report returned by [`scan_pac_files`] / [`scan_pac_files_in`].
@@ -97,10 +75,7 @@ pub struct PacScanReport {
     pub truncated_by_limit: bool,
 }
 
-pub use resolve::{
-    apply_pacnew_via_polkit, build_apply_pacnew_polkit_args, build_remove_pac_polkit_args,
-    prepare_pac_remove_in, prepare_pacnew_apply_in, remove_pac_file_via_polkit,
-};
+pub use resolve::{PacFileReview, PacReviewError, PacUndo};
 pub use scanner::{scan_pac_files, scan_pac_files_in, scan_pac_files_in_with_limits};
 pub use validate::validate_etc_pac_path;
 

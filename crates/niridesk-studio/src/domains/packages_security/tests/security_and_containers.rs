@@ -330,36 +330,13 @@ use super::super::installed_autostart::{
             KeyringUnlockState::Unlocked,
             KeyringUnlockState::Indeterminate,
         ];
-        let pam_variants = [
-            KeyringPamStatus::default(),
-            KeyringPamStatus {
-                pam_module_installed: true,
-                greetd_pam_present: true,
-                greetd_auth_configured: false,
-                greetd_session_configured: false,
-                greeter_pam_isolated: false,
-                passwd_pam_present: true,
-                passwd_sync_configured: false,
-            },
-            KeyringPamStatus {
-                pam_module_installed: true,
-                greetd_pam_present: true,
-                greetd_auth_configured: true,
-                greetd_session_configured: true,
-                greeter_pam_isolated: false,
-                passwd_pam_present: true,
-                passwd_sync_configured: true,
-            },
-            KeyringPamStatus {
-                pam_module_installed: true,
-                greetd_pam_present: true,
-                greetd_auth_configured: true,
-                greetd_session_configured: true,
-                greeter_pam_isolated: true,
-                passwd_pam_present: true,
-                passwd_sync_configured: true,
-            },
-        ];
+        use niridesk_sys::PamRuleState;
+        let pam_variants = [PamRuleState::Unknown, PamRuleState::Includes, PamRuleState::Direct, PamRuleState::Conditional].map(|evidence| KeyringPamStatus {
+            pam_module_installed: evidence != PamRuleState::Unknown,
+            login_auth: evidence,
+            login_session: evidence,
+            ..Default::default()
+        });
 
         for state in all_states {
             for pam in &pam_variants {
@@ -392,10 +369,7 @@ use super::super::installed_autostart::{
                         Ok(()),
                         "keyring badge violated {loc:?} copy purity: {badge:?}"
                     );
-                    let expect_ok = state == KeyringUnlockState::Unlocked
-                        && !(pam.pam_module_installed
-                            && pam.greetd_pam_present
-                            && !pam.greetd_autounlock_ready());
+                    let expect_ok = state == KeyringUnlockState::Unlocked;
                     assert_eq!(ok, expect_ok);
                 }
             }

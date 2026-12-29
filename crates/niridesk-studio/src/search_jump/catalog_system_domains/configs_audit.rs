@@ -58,11 +58,11 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
     StaticCardSpec {
         tab: StudioTab::ConfigsAudit,
         card_id: "pacnew-resolver",
-        zh: "Arch pacnew 与 pacsave 更新残留合并",
-        en: "Arch .pacnew & .pacsave Diff Resolver",
-        sub_zh: "扫描 /etc 下的 pacnew 与 pacsave 文件，对比差异并经 Polkit 备份应用或清理",
-        sub_en: "Scan /etc for .pacnew and .pacsave files, inspect unified diffs, and resolve safely via Polkit backups",
-        kw: "pacnew pacsave pacdiff merge diff etc pacman update resolve 更新残留 配置合并 差异 清理",
+        zh: "软件包配置变更",
+        en: "Package configuration changes",
+        sub_zh: "按需对比公开配置，授权增补受管文件并保留候选文件",
+        sub_en: "Compare public files on request. Approve additions to managed files. Candidates are kept.",
+        kw: "pacnew-resolver pacnew pacsave pacdiff diff etc pacman update review compare undo 更新残留 配置变更 差异 增补 撤销",
     },
     StaticCardSpec {
         tab: StudioTab::ConfigsAudit,
@@ -92,3 +92,23 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
         kw: "portable bundle migrate export import tar.gz backup migration 迁移包 导出 导入 跨机迁移 打包",
     },
 ];
+
+#[cfg(test)]
+mod package_review_tests {
+    use super::*;
+
+    #[test]
+    fn package_review_is_searchable_without_promising_deletion() {
+        let card = CARDS
+            .iter()
+            .find(|item| item.card_id == "pacnew-resolver")
+            .unwrap();
+        assert_eq!(card.zh, "软件包配置变更");
+        assert_eq!(card.en, "Package configuration changes");
+        assert!(card.sub_zh.contains("保留"));
+        assert!(card.sub_en.contains("kept"));
+        for keyword in ["pacnew", "pacsave", "pacdiff", "compare", "撤销"] {
+            assert!(card.kw.split_whitespace().any(|word| word == keyword));
+        }
+    }
+}

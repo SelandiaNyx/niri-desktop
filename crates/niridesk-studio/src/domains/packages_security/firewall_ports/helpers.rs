@@ -163,92 +163,34 @@ pub(in crate::domains::packages_security) fn format_keyring_security_summary(
     audit: &KeyringAuditReport,
     loc: UiLocale,
 ) -> (String, &'static str, bool) {
-    let badge = match audit.state {
-        KeyringUnlockState::Unlocked => tr(loc, "已解锁", "Unlocked"),
-        KeyringUnlockState::Locked => tr(loc, "已锁定", "Locked"),
-        KeyringUnlockState::LoginCollectionMissing => tr(loc, "未创建", "Missing"),
-        KeyringUnlockState::ServiceInactive => tr(loc, "未运行", "Inactive"),
-        KeyringUnlockState::NotInstalled => tr(loc, "未安装", "Not Installed"),
-        KeyringUnlockState::Indeterminate => tr(loc, "无法判定", "Indeterminate"),
-    };
-
-    let base_desc = match audit.state {
-        KeyringUnlockState::Unlocked => tr(
-            loc,
-            "登录密钥环已解锁，浏览器与桌面应用可直接读取机密存储且无须重复输入密码。",
-            "Login keyring is unlocked; browsers and desktop apps can access secrets without password prompts.",
+    use KeyringUnlockState::*;
+    let (message, badge) = match audit.state {
+        Unlocked => (
+            tr(loc, "登录密钥环当前已解锁。下次登录时的状态取决于登录方式。", "The login keyring is unlocked now. Its next state depends on how you sign in."),
+            tr(loc, "已解锁", "Unlocked"),
         ),
-        KeyringUnlockState::Locked => tr(
-            loc,
-            "登录密钥环当前处于锁定状态，启动浏览器或同步应用时将弹出密码授权框。",
-            "Login keyring is currently locked; launching browsers or sync apps will prompt for a password.",
+        Locked => (
+            tr(loc, "登录密钥环已锁定。下次可用账户密码登录，指纹无法提供密钥环所需的密码。", "The login keyring is locked. Try signing in with your password next time. A fingerprint cannot supply a keyring password."),
+            tr(loc, "已锁定", "Locked"),
         ),
-        KeyringUnlockState::LoginCollectionMissing => tr(
-            loc,
-            "机密服务在线，但尚未创建默认登录密钥环集合（首次保存机密时将自动建立）。",
-            "Secret Service is active, but no Login Collection exists yet (created on first saved secret).",
+        LoginCollectionMissing => (
+            tr(loc, "服务正在运行，未找到标准登录密钥环。其他密钥环可能仍可用。", "The service is running but no standard login keyring was found. Other keyrings may still be available."),
+            tr(loc, "未找到", "Not found"),
         ),
-        KeyringUnlockState::ServiceInactive => tr(
-            loc,
-            "已检测到密钥环组件，但当前 D-Bus 会话总线上的机密服务未运行。",
-            "Keyring binaries are installed, but org.freedesktop.secrets currently has no active D-Bus owner.",
+        ServiceInactive => (
+            tr(loc, "密钥环服务未运行。检查不会启动服务。", "The keyring service is inactive. This check does not start it."),
+            tr(loc, "未运行", "Inactive"),
         ),
-        KeyringUnlockState::NotInstalled => tr(
-            loc,
-            "未检测到密钥环守护程序与 PAM 模块（最小化系统已安全降级）。",
-            "Keyring daemon and PAM module are not installed (gracefully degraded on minimal systems).",
+        NotInstalled => (
+            tr(loc, "未检测到本机密钥环组件或正在运行的服务。", "No local keyring components or running service were detected."),
+            tr(loc, "未检测到", "Not detected"),
         ),
-        KeyringUnlockState::Indeterminate => tr(
-            loc,
-            "无法访问 D-Bus 会话总线或读取登录密钥环锁定属性，当前状态无法判定。",
-            "Unable to query session D-Bus or Login Collection lock state; status is indeterminate.",
+        Indeterminate => (
+            tr(loc, "无法核实登录密钥环的锁定状态，可稍后刷新。", "The login keyring state could not be verified. Try refreshing later."),
+            tr(loc, "无法判定", "Unknown"),
         ),
     };
-
-    let pam_note = if audit.pam.pam_module_installed && audit.pam.greetd_pam_present {
-        if audit.pam.greetd_autounlock_ready() && audit.pam.passwd_sync_configured {
-            if audit.pam.greeter_pam_isolated {
-                Some(tr(
-                    loc,
-                    "greetd 登录 PAM 自动解锁、登录器隔离与账户改密同步均已就绪。",
-                    "greetd PAM auto-unlock, greeter isolation, and password sync are all configured.",
-                ))
-            } else {
-                Some(tr(
-                    loc,
-                    "greetd 登录 PAM 自动解锁与改密同步已就绪（可补充独立登录器 PAM 隔离以消除日志提示）。",
-                    "greetd PAM auto-unlock and password sync are active (optional greeter PAM isolation available).",
-                ))
-            }
-        } else if audit.pam.greetd_autounlock_ready() {
-            Some(tr(
-                loc,
-                "greetd 登录 PAM 自动解锁已就绪；建议补充账户改密同步以防日后密码失配。",
-                "greetd PAM auto-unlock is ready; consider adding password-change sync in /etc/pam.d/passwd.",
-            ))
-        } else {
-            Some(tr(
-                loc,
-                "检测到 greetd 登录栈尚未接入 pam_gnome_keyring.so，重启登录后可能需要手动解锁。",
-                "greetd PAM stack does not hook pam_gnome_keyring.so yet; logins may require manual unlock.",
-            ))
-        }
-    } else {
-        None
-    };
-
-    let desc = match pam_note {
-        Some(note) => match loc {
-            UiLocale::ZhCn => format!("{base_desc} {note}"),
-            UiLocale::EnUs => format!("{base_desc} {note}"),
-        },
-        None => base_desc.to_string(),
-    };
-
-    let pam_missing_for_greetd = audit.pam.pam_module_installed
-        && audit.pam.greetd_pam_present
-        && !audit.pam.greetd_autounlock_ready();
-    let ok = audit.state == KeyringUnlockState::Unlocked && !pam_missing_for_greetd;
-
-    (desc, badge, ok)
+    // The provider's live lock bit cannot establish an automatic unlock
+    // policy. Conversely, a custom login stack need not be broken.
+    (message.into(), badge, audit.state == Unlocked)
 }

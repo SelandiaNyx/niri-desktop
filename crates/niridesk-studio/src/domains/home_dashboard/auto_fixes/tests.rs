@@ -89,12 +89,7 @@ fn pacnew_summary_hides_when_empty_and_counts_accurately() {
         )),
         relative_pac_path: rel.into(),
         relative_live_path: rel.into(),
-        live_exists: true,
-        requires_root_read: false,
-        is_binary: false,
-        is_sensitive_auth: false,
-        identical: false,
-        diff_text: None,
+        access: niridesk_sys::PacFileAccess::Compare,
     };
     let report = PacScanReport {
         entries: vec![
@@ -149,8 +144,8 @@ fn autofix_and_pacnew_copy_is_strict_single_language() {
         samples.extend([
             tr(
                 loc,
-                "发现待处理的 .pacnew / .pacsave 配置残留",
-                "Pending .pacnew / .pacsave Config Residuals",
+                "发现软件包配置候选文件",
+                "Package configuration files found",
             )
             .into(),
             tr(
@@ -159,11 +154,11 @@ fn autofix_and_pacnew_copy_is_strict_single_language() {
                 "Scanning /etc in the background for pending package config residuals...",
             )
             .into(),
-            tr(loc, "前往合并处理", "Resolve Diffs").into(),
+            tr(loc, "查看候选文件", "Review files").into(),
             tr(
                 loc,
-                "跳转到配置中心查看差异并安全合并或清理",
-                "Jump to Configs & Audit to inspect diffs and resolve safely",
+                "在配置中心按需对比公开配置，保留候选文件",
+                "Compare public configurations in Configs & Audit. Candidate files are kept.",
             )
             .into(),
             tr(loc, "无线外设电量就绪提示", "Wireless Peripheral Battery Readiness").into(),
@@ -478,6 +473,17 @@ fn deep_link_edge_cases_and_pacnew_zero_substring_bug_note() {
         deep_link_for_audit_item(&l6_many),
         (StudioTab::ConfigsAudit, "pacnew-resolver")
     );
+
+    // Unknown counts should never suppress a separate, actionable storage issue.
+    for (storage, expected) in [
+        ("ZRAM: active, THP: madvise", (StudioTab::ConfigsAudit, "pacnew-resolver")),
+        ("ZRAM: active, THP: always", (StudioTab::ConfigsAudit, "kernel-tunables")),
+        ("ZRAM: inactive, THP: madvise", (StudioTab::StorageServices, "storage-zram-maint")),
+    ] {
+        let detail = format!("{storage}, pending .pacnew/.pacsave: unknown (scan incomplete)");
+        let item = audit_item(6, AuditSeverity::Warn, &detail);
+        assert_eq!(deep_link_for_audit_item(&item), expected);
+    }
 
     // Multi-digit counts ending in `0` must NOT falsely match `"0 .pacnew"` / `"0 pending"`;
     // they route to `"pacnew-resolver"`, while true `0` boundaries still route to `"kernel-tunables"`.

@@ -3,8 +3,7 @@
 //!
 //! - **What this file owns**: Deterministic offline unit checks verifying
 //!   `MANAGED_DESKTOP_GROUPS` invariants, local UID and group identity,
-//!   group-membership Polkit argument guards, idempotent `pam_fprintd.so` patching,
-//!   allowlisted PAM service rejection, lossless `KEY=VALUE` rendering/validation,
+//!   group-membership Polkit argument guards, passive fingerprint evidence, lossless `KEY=VALUE` rendering/validation,
 //!   and bounded/Bidi-safe `locale.conf` + `vconsole.conf` parsing.
 //! - **Explicitly does NOT own**: Privileged Polkit execution or live `fprintd` D-Bus calls.
 //! - **Safety invariants**: Strictly read-only / isolated temp-dir checks; never mutates `/etc`,
@@ -13,11 +12,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::system_ops::SystemOpsError;
+use crate::system_ops::{PamRuleState, SystemOpsError};
 
 use super::{
     FprintdPosture, MANAGED_DESKTOP_GROUPS, ManagedUserAccount, SystemLocaleConsole,
-    configure_fprintd_pam_via_polkit, patch_pam_fprintd_text, read_system_locale_vconsole_in,
+    read_system_locale_vconsole_in,
     render_kv_conf_lossless, save_system_locale_vconsole_via_polkit,
 };
 
@@ -104,120 +103,6 @@ fn managed_desktop_groups_invariants_const() {
 
 // Local account policy, identity and rollback tests are next to the
 // implementation in users_groups/tests.rs. No host NSS calls are needed.
-
-#[test]
-fn patch_pam_fprintd_handles_ordering_idempotence_duplicates_and_crlf() {
-    let manual = "#%PAM-1.0\nauth sufficient pam_fprintd.so\naccount include system-auth\n";
-    assert_eq!(patch_pam_fprintd_text(manual, true), manual);
-    assert_eq!(patch_pam_fprintd_text(manual, false), manual);
-
-    assert_eq!(
-        patch_pam_fprintd_text("", true),
-        "auth sufficient pam_fprintd.so # niridesk-fprintd\n"
-    );
-    assert_eq!(patch_pam_fprintd_text("", false), "\n");
-
-    let standard = "#%PAM-1.0\n  auth required pam_unix.so\naccount include system-auth\n";
-    let enabled = patch_pam_fprintd_text(standard, true);
-    assert_eq!(
-        enabled,
-        "#%PAM-1.0\nauth sufficient pam_fprintd.so # niridesk-fprintd\n  auth required pam_unix.so\naccount include system-auth\n"
-    );
-    assert_eq!(patch_pam_fprintd_text(&enabled, true), enabled);
-    assert_eq!(patch_pam_fprintd_text(&enabled, false), standard);
-    assert_eq!(patch_pam_fprintd_text(standard, false), standard);
-
-    let no_auth = "#%PAM-1.0\naccount include system-auth\n";
-    let patched = patch_pam_fprintd_text(no_auth, true);
-    assert!(patched.ends_with("auth sufficient pam_fprintd.so # niridesk-fprintd\n"));
-    assert_eq!(patch_pam_fprintd_text(&patched, false), no_auth);
-
-    let dupes = "#%PAM-1.0\nauth sufficient pam_fprintd.so # niridesk-fprintd\nauth sufficient pam_fprintd.so # niridesk-fprintd\nauth required pam_unix.so\n";
-    let deduped = patch_pam_fprintd_text(dupes, true);
-    assert_eq!(deduped.matches("# niridesk-fprintd").count(), 1);
-    assert_eq!(
-        patch_pam_fprintd_text(dupes, false),
-        "#%PAM-1.0\nauth required pam_unix.so\n"
-    );
-
-    let commented = "#%PAM-1.0\n# auth sufficient pam_fprintd.so\nauth required pam_unix.so\n";
-    let commented_on = patch_pam_fprintd_text(commented, true);
-    assert_eq!(commented_on.matches("# niridesk-fprintd").count(), 1);
-
-    let crlf = "#%PAM-1.0\r\nauth required pam_unix.so\r\n";
-    let crlf_on = patch_pam_fprintd_text(crlf, true);
-    assert!(!crlf_on.contains('\r'));
-    assert!(crlf_on.ends_with('\n'));
-    assert_eq!(
-        crlf_on,
-        "#%PAM-1.0\nauth sufficient pam_fprintd.so # niridesk-fprintd\nauth required pam_unix.so\n"
-    );
-
-    // Trailing comments, module suffixes, unrelated directives, and non-exact marker prose must not false-positive.
-    let trailing_comment = "#%PAM-1.0\nauth required pam_unix.so # old pam_fprintd.so\n";
-    assert_eq!(
-        patch_pam_fprintd_text(trailing_comment, true),
-        "#%PAM-1.0\nauth sufficient pam_fprintd.so # niridesk-fprintd\nauth required pam_unix.so # old pam_fprintd.so\n"
-    );
-
-    let suffix_mod = "#%PAM-1.0\nauth sufficient pam_fprintd.so.bak\nauth required pam_unix.so\n";
-    assert_eq!(
-        patch_pam_fprintd_text(suffix_mod, true),
-        "#%PAM-1.0\nauth sufficient pam_fprintd.so # niridesk-fprintd\nauth sufficient pam_fprintd.so.bak\nauth required pam_unix.so\n"
-    );
-
-    // Full path, bracketed control with spaces, and `-auth` optional directive must be detected as existing.
-    let full_path = "#%PAM-1.0\nauth [success=1 default=ignore] /usr/lib/security/pam_fprintd.so timeout=10\n";
-    assert_eq!(patch_pam_fprintd_text(full_path, true), full_path);
-    let optional_fprintd = "#%PAM-1.0\n-auth sufficient pam_fprintd.so\naccount include system-auth\n";
-    assert_eq!(patch_pam_fprintd_text(optional_fprintd, true), optional_fprintd);
-
-    // Insert before `-auth` when it is the first auth directive, and skip `authfoo` false matches.
-    let optional_auth = "#%PAM-1.0\nauthfoo required pam_misc.so\n-auth required pam_unix.so\n";
-    assert_eq!(
-        patch_pam_fprintd_text(optional_auth, true),
-        "#%PAM-1.0\nauthfoo required pam_misc.so\nauth sufficient pam_fprintd.so # niridesk-fprintd\n-auth required pam_unix.so\n"
-    );
-
-    // Exact marker removal removes dedicated `# niridesk-fprintd` and managed fprintd lines only,
-    // preserving prose comments and unrelated directives mentioning the marker.
-    let marker_edges = concat!(
-        "#%PAM-1.0\n",
-        "# see # niridesk-fprintd docs\n",
-        "# niridesk-fprintd\n",
-        "  # niridesk-fprintd  \n",
-        "auth required pam_unix.so # niridesk-fprintd\n",
-        "-auth sufficient pam_fprintd.so # niridesk-fprintd\n",
-    );
-    assert_eq!(
-        patch_pam_fprintd_text(marker_edges, false),
-        "#%PAM-1.0\n# see # niridesk-fprintd docs\nauth required pam_unix.so # niridesk-fprintd\n"
-    );
-}
-
-#[test]
-fn configure_fprintd_pam_rejects_unlisted_services() {
-    for bad_service in [
-        "",
-        "sshd",
-        "sudo",
-        "login",
-        "../niridesk-lock",
-        " greetd ",
-        "GREETD",
-        "greetd\n",
-        "niridesk-lock;id",
-        "polkit-1\0",
-    ] {
-        assert!(
-            matches!(
-                configure_fprintd_pam_via_polkit(bad_service, true),
-                Err(SystemOpsError::PermissionDenied(_))
-            ),
-            "bad_service={bad_service:?}"
-        );
-    }
-}
 
 #[test]
 fn render_kv_conf_lossless_preserves_structure_and_updates_duplicates() {
@@ -397,9 +282,9 @@ fn serde_roundtrip_and_regular_users_invariants() {
     let posture = FprintdPosture {
         fingerprint: crate::passkey::FingerprintStatus::Count(1),
         pam_module_installed: true,
-        lock_pam_enabled: true,
-        greetd_pam_enabled: false,
-        polkit_pam_enabled: true,
+        lock: PamRuleState::Direct,
+        greetd: PamRuleState::Includes,
+        polkit: PamRuleState::EarlySuccess,
     };
     let p_json = serde_json::to_string(&posture).unwrap();
     assert_eq!(serde_json::from_str::<FprintdPosture>(&p_json).unwrap(), posture);

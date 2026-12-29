@@ -443,10 +443,18 @@ fn system_layer_builders_enforce_thp_firewall_keyring_and_guard_precedence() {
         (true, 60, false, "unavailable", 3, AuditSeverity::Warn, "pending .pacnew/.pacsave: 3"),
     ];
     for (zram, swap, discard, thp, pac_cnt, sev, token) in l6_cases {
-        let item = build_layer6_storage_maintenance(zram, swap, discard, thp, pac_cnt);
+        let item = build_layer6_storage_maintenance(zram, swap, discard, thp, Some((pac_cnt,false)));
         assert_eq!(item.layer_index, 6);
         assert_eq!(item.severity, sev);
         assert!(item.detail_en.contains(token), "missing token `{token}` in `{}`", item.detail_en);
+        assert_item_text_clean(&item);
+    }
+
+    for counts in [None,Some((0,true)),Some((7,true))] {
+        let item=build_layer6_storage_maintenance(true,60,false,"madvise",counts);
+        assert_eq!(item.severity,AuditSeverity::Warn);
+        assert!(item.detail_en.contains("scan incomplete"));
+        assert!(!item.detail_en.contains("pending .pacnew/.pacsave: 0"));
         assert_item_text_clean(&item);
     }
 
@@ -524,7 +532,7 @@ async fn strict_absolute_paths_and_audit_roots_guard_relative_and_temp_inputs() 
     assert_eq!(rel_report.items.len(), 7);
     assert_eq!(rel_report.items[0].severity, AuditSeverity::Warn);
     assert!(rel_report.items[0].detail_en.contains("not found"));
-    assert!(rel_report.items[5].detail_en.contains("pending .pacnew/.pacsave: 0"));
+    assert!(rel_report.items[5].detail_en.contains("pending .pacnew/.pacsave: unknown"));
     assert!(rel_report.items[6].detail_en.contains("Session env: not configured"));
     assert_eq!(
         rel_report.ok_count + rel_report.warn_count + rel_report.error_count,

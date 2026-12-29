@@ -25,7 +25,7 @@ use niridesk_design::tr;
 use niridesk_ipc::{DaemonRequest, DaemonResponse, IpcClient, UiLocale};
 use niridesk_sys::{HostFirewallBackend, RemoteSecurityReport};
 
-use super::polkit_actions::{append_firewall_toggle_button, append_keyring_pam_button};
+use super::polkit_actions::append_firewall_toggle_button;
 use crate::domains::packages_security::firewall_ports::helpers::format_keyring_security_summary;
 use crate::domains::packages_security::shared::DomainSyncHooks;
 use crate::domains::{DomainCoordinator, build_list, clear_box_children, safe_icon};
@@ -357,12 +357,10 @@ pub(super) fn populate_security_rows(state: &Rc<SecurityCardState>) {
             append_firewall_toggle_button(&row, state, !fw_ok);
         }
 
-        // Independent Keyring PAM auto-unlock remediation (strictly decoupled from Polkit check).
-        if idx == 2 && rs.keyring_audit.pam.can_apply_pam_remediation() {
-            append_keyring_pam_button(&row, state);
-        }
-
         sec_list.append(&row);
+        if idx == 2 {
+            sec_list.append(&super::pam_details::build(&rs.keyring_audit.pam, loc));
+        }
     }
     sec_body.append(&sec_list);
 }

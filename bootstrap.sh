@@ -30,6 +30,7 @@
 #   - Never executes `sudo` or mutates files/services when `--dry-run` is passed.
 #   - Never performs Arch partial upgrades (`pacman -Sy <pkg>`).
 #   - Never overwrites user-customized `/etc/systemd/zram-generator.conf(.d/50-niridesk.conf)` or `/etc/sysctl.d/99-niridesk-studio.conf`.
+#   - Never creates, replaces, or deletes PAM files, even with --enable-greeter.
 #   - Never stops an active graphical display manager mid-session (`greetd` uses `enable` without `--now`).
 set -euo pipefail
 
@@ -65,6 +66,8 @@ source "${root}/tools/lib/bootstrap-hw.sh"
 source "${root}/tools/lib/bootstrap-render.sh"
 # shellcheck source=tools/lib/bootstrap-transaction.sh
 source "${root}/tools/lib/bootstrap-transaction.sh"
+# shellcheck source=tools/lib/bootstrap-login.sh
+source "${root}/tools/lib/bootstrap-login.sh"
 # shellcheck source=tools/lib/bootstrap-pam.sh
 source "${root}/tools/lib/bootstrap-pam.sh"
 # shellcheck source=tools/lib/bootstrap-firewall.sh
@@ -87,7 +90,7 @@ NiriDesk · x86_64 Arch Linux 零基础一键桌面引导安装器 (Zero-to-Desk
                         旧别名兼容映射: minimal->lite, desktop->standard, gaming/creator->full
   --yes               非交互模式，自动确认所有提示（pacman 自动使用 --noconfirm）
   --dry-run           仅打印完整硬件探测结果、软件清单、配置与服务变更计划，不执行任何写入或 sudo
-  --enable-greeter    显式选择 greetd 作为下次启动的登录器（备份已有别名）
+  --enable-greeter    检查登录条件并选择下次启动的登录器，不改认证规则
   --no-greeter        保留现有登录器或 TTY，跳过 greetd 配置与切换（默认）
   --enable-firewall   本机安全检查通过时启用 UFW 现有策略，默认不改防火墙
   --no-reboot         安装完成后不询问重启
@@ -111,7 +114,7 @@ Options:
                         Legacy alias mapping: minimal->lite, desktop->standard, gaming/creator->full
   --yes               Non-interactive mode; skip confirmation prompts (passes --noconfirm to pacman)
   --dry-run           Print planned hardware detections, packages, configs & services without modifying anything or running sudo
-  --enable-greeter    Select greetd for the next boot and back up the existing alias
+  --enable-greeter    Verify and select greetd for next boot, leaving PAM unchanged
   --no-greeter        Preserve the existing display manager or TTY (default)
   --enable-firewall   Enable existing UFW policy after local safety checks (off by default)
   --no-reboot         Skip end-of-install reboot prompt
@@ -364,7 +367,6 @@ run_live_bootstrap() {
     sudo -v || fail "sudo authentication expired or failed."
 
     install_session_templates
-    configure_keyring_pam_autounlock
 
     install_system_template "${root}/systemd/udev/65-niridesk-rgb.rules" /etc/udev/rules.d/65-niridesk-rgb.rules 0644 false
     if "${SYSTEM_TEMPLATE_CHANGED}"; then
@@ -513,6 +515,9 @@ run_live_bootstrap() {
 # Main Flow
 # ------------------------------------------------------------------------------
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    # Freeze the two explicit system choices before discovery. A later
+    # profile selection or hardware probe cannot grant either permission.
+    readonly no_greeter="${no_greeter}" greeter_option="${greeter_option}" enable_firewall="${enable_firewall}"
     # Show guided bilingual suite picker when run interactively without explicit --profile or --yes.
     if ! "${profile_explicit}" && ! "${confirmed}" && [[ -t 0 && -t 1 ]]; then
         choose_profile_interactive

@@ -126,9 +126,9 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
         card_id: "pkg-security",
         zh: "防火墙开关、Polkit 鉴权、密钥环与录屏隐私",
         en: "Firewall Control, Polkit, Keyring & Screencast Privacy",
-        sub_zh: "一键启停 UFW/firewalld 主机防火墙，检查 Polkit 权限代理与录屏隐身保护",
-        sub_en: "Toggle UFW or firewalld host firewall via Polkit and verify secret keyring and screencast privacy",
-        kw: "security firewall ufw firewalld polkit keyring privacy enable disable 安全 防火墙 密钥环 隐私",
+        sub_zh: "控制主机防火墙，检查授权服务、登录密钥环和录屏隐私",
+        sub_en: "Control the firewall and check authorization, login keyring and screencast privacy",
+        kw: "security firewall ufw firewalld polkit keyring privacy enable disable greetd pam login unlock 安全 防火墙 密钥环 自动解锁 登录规则 隐私",
     },
     StaticCardSpec {
         tab: StudioTab::PackagesSecurity,

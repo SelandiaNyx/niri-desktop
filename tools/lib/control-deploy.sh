@@ -122,11 +122,7 @@ print_system_cutover() {
             helpers_current=false
     done
     local entries=(
-        "/usr/local/bin/niridesk-greeter|${root}/target/release/niridesk-greeter|0755|greeter-bin"
         "/etc/udev/rules.d/65-niridesk-rgb.rules|${root}/systemd/udev/65-niridesk-rgb.rules|0644|udev-rgb"
-        "/etc/greetd/config.toml|${root}/systemd/greetd/config.toml|0644|greetd-cfg"
-        "/etc/greetd/niri-greeter.kdl|${root}/systemd/greetd/niri-greeter.kdl|0644|greetd-kdl"
-        "/etc/pam.d/greetd-greeter|${root}/systemd/greetd/pam-greetd-greeter|0644|greetd-pam"
         "/etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf|${root}/systemd/system/snapper-cleanup-retry.conf|0644|snapper-dropin"
         "/etc/tmpfiles.d/99-niridesk-thp-madvise.conf|${root}/systemd/tmpfiles/99-niridesk-thp-madvise.conf|0644|thp-tmpfiles"
     )
@@ -134,7 +130,6 @@ print_system_cutover() {
     local manual_cmds=()
     local needs_udev_reload=false
     local needs_systemd_reload=false
-    local needs_greetd_enable=false
     local needs_tmpfiles_apply=false
     local entry dest src mode tag rest quoted_src quoted_dest
     for entry in "${entries[@]}"; do
@@ -154,7 +149,6 @@ print_system_cutover() {
             case "${tag}" in
                 udev-rgb) needs_udev_reload=true ;;
                 snapper-dropin) needs_systemd_reload=true ;;
-                greetd-cfg|greetd-kdl) needs_greetd_enable=true ;;
                 thp-tmpfiles) needs_tmpfiles_apply=true ;;
             esac
         elif [[ -r "${dest}" ]]; then
@@ -167,7 +161,6 @@ print_system_cutover() {
                     case "${tag}" in
                         udev-rgb) needs_udev_reload=true ;;
                         snapper-dropin) needs_systemd_reload=true ;;
-                        greetd-cfg|greetd-kdl) needs_greetd_enable=true ;;
                         thp-tmpfiles) needs_tmpfiles_apply=true ;;
                     esac
                 fi
@@ -194,9 +187,6 @@ print_system_cutover() {
         if "${needs_tmpfiles_apply}"; then
             printf '    sudo systemd-tmpfiles --create /etc/tmpfiles.d/99-niridesk-thp-madvise.conf\n'
         fi
-        if "${needs_greetd_enable}"; then
-            printf '    # Optional (switch display manager to greetd + niridesk-greeter): sudo systemctl enable greetd.service\n'
-        fi
     elif "${helpers_current}"; then
         printf '  %s\n' "$(msg_tr 'All optional system-level cutover files are deployed and up to date.' '所有可选系统级文件均已部署且与仓库一致。')"
     fi
@@ -211,25 +201,9 @@ print_system_cutover() {
         printf '  [not configured] /etc/systemd/zram-generator.conf.d/50-niridesk.conf (configure in Studio -> Storage & Services or ./bootstrap.sh)\n'
     fi
 
-    if [[ -f /usr/lib/security/pam_gnome_keyring.so ]]; then
-        if [[ -r /etc/pam.d/greetd ]]; then
-            if grep -Eq '^[[:space:]]*-?auth[[:space:]].*pam_gnome_keyring\.so' /etc/pam.d/greetd \
-                && grep -Eq '^[[:space:]]*-?session[[:space:]].*pam_gnome_keyring\.so.*auto_start' /etc/pam.d/greetd; then
-                printf '  [ok] /etc/pam.d/greetd (GNOME Keyring PAM login auto-unlock configured)\n'
-            else
-                printf '  [not configured] /etc/pam.d/greetd missing pam_gnome_keyring.so auth/session (configure in Studio -> Packages & Security or ./bootstrap.sh)\n'
-            fi
-        fi
-        if [[ -r /etc/pam.d/passwd ]]; then
-            if grep -Eq '^[[:space:]]*-?password[[:space:]].*pam_gnome_keyring\.so' /etc/pam.d/passwd; then
-                printf '  [ok] /etc/pam.d/passwd (GNOME Keyring password sync configured)\n'
-            else
-                printf '  [not configured] /etc/pam.d/passwd missing pam_gnome_keyring.so password sync (configure in Studio -> Packages & Security or ./bootstrap.sh)\n'
-            fi
-        fi
-    else
-        printf '  [info] /usr/lib/security/pam_gnome_keyring.so not installed (skipping Keyring PAM check)\n'
-    fi
+    # Direct install commands would omit the login preflight. Keep the
+    # status screen read-only and point to the in-app rule diagnostics.
+    printf '  %s\n' "$(msg_tr 'Login takeover requires an explicit installer choice and preflight. Authentication files are preserved. Review login keyring rules in Studio under Packages & Security.' '安装时须单独选择并检查登录器，认证文件保持原样。可在「软件包与安全」查看登录密钥环规则。')"
 
     if [[ -e /etc/sysctl.d/99-niridesk-studio.conf ]]; then
         printf '  [ok] /etc/sysctl.d/99-niridesk-studio.conf (Studio VM/gaming sysctl drop-in present)\n'

@@ -54,7 +54,9 @@ stage_payload() {
             systemd/niridesk-niri.target) rel=lib/systemd/user/niridesk-niri.target ;;
             systemd/udev/*) rel="lib/udev/rules.d/${file##*/}" ;;
             systemd/tmpfiles/*) rel="lib/tmpfiles.d/${file##*/}" ;;
-            systemd/greetd/*|systemd/system/*) rel="share/niridesk/${file#systemd/}" ;;
+            # The old PAM service is a migration fixture only. A broad
+            # wildcard here could turn it back into a deployable template.
+            systemd/greetd/config.toml|systemd/greetd/niri-greeter.kdl|systemd/system/*) rel="share/niridesk/${file#systemd/}" ;;
             niri/scripts/*|tools/*.sh) rel="share/niridesk/${file}"; mode=0755 ;;
             niri/*|portals/*|packages.txt) rel="share/niridesk/${file}" ;;
             *) printf 'Unexpected asset: %s\n' "${file}" >&2; return 1 ;;

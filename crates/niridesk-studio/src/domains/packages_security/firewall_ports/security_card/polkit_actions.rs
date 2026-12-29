@@ -1,5 +1,5 @@
 //! Polkit-authenticated mutation buttons for `packages_security::firewall_ports::security_card`
-//! (host firewall toggle and greetd/passwd keyring PAM auto-unlock remediation).
+//! (host firewall toggle only). Keyring and PAM diagnostics have no write path.
 //!
 //! - **Owns**: Confirmation dialogs, `fw_busy` mutual exclusion, `refresh_btn` busy disabling,
 //!   monotonic `refresh_gen` bump on mutation completion (prevents stale read probes from
@@ -14,13 +14,11 @@ use std::rc::Rc;
 use super::super::changes::issue_text;
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_ipc::UiLocale;
 use niridesk_sys::app_store_and_netsec::{
     firewall_ports::FirewallIssue, host_controls::toggle_confirmed_firewall,
 };
 use niridesk_sys::{
-    HostFirewallBackend, KeyringPamApplyOutcome, RemoteSecurityReport, SystemOpsError,
-    configure_greetd_keyring_pam_via_polkit, detect_installed_host_firewall,
+    HostFirewallBackend, detect_installed_host_firewall,
     probe_remote_and_security,
 };
 
@@ -174,108 +172,4 @@ pub(super) fn append_firewall_toggle_button(
         }
     });
     row.append(&fw_btn);
-}
-
-pub(super) fn append_keyring_pam_button(row: &gtk4::Box, state: &Rc<SecurityCardState>) {
-    let loc = state.loc;
-    let kr_btn = make_pill_button(tr(loc, "配置自动解锁", "Configure Auto-Unlock"), false);
-    if state.runtime.read_only_mode {
-        kr_btn.set_sensitive(false);
-        kr_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
-    } else if state.fw_busy.get() {
-        kr_btn.set_sensitive(false);
-    } else {
-        kr_btn.set_tooltip_text(Some(tr(
-            loc,
-            "通过 Polkit 备份并安全补全 /etc/pam.d/greetd、登录器隔离与账户改密同步，绝不触碰已有密钥环文件",
-            "Back up and idempotently patch /etc/pam.d/greetd, greetd-greeter, and passwd via Polkit without touching login.keyring",
-        )));
-    }
-
-    let st_click = Rc::clone(state);
-    kr_btn.connect_clicked(move |btn| {
-        if st_click.runtime.read_only_mode || st_click.fw_busy.get() {
-            return;
-        }
-        let heading = tr(
-            loc,
-            "配置登录密钥环 PAM 自动解锁？",
-            "Configure Login Keyring PAM Auto-Unlock?",
-        );
-        let body = tr(
-            loc,
-            "将通过 Polkit 先备份原文件再向 /etc/pam.d/greetd 与 /etc/pam.d/passwd 幂等补充 pam_gnome_keyring.so，并创建独立的 /etc/pam.d/greetd-greeter 隔离登录器进程。原有 PAM 规则与用户密钥环文件均保持原样，下次登录起生效。",
-            "Requests Polkit authorization to back up and idempotently add pam_gnome_keyring.so to /etc/pam.d/greetd and /etc/pam.d/passwd, plus create /etc/pam.d/greetd-greeter for greeter isolation. Existing PAM rules and login.keyring remain untouched; takes effect on next login.",
-        );
-        let accept = tr(loc, "授权配置", "Configure PAM");
-
-        let btn_run = btn.downgrade();
-        let st_run = Rc::clone(&st_click);
-        confirm_suggested_action(Some(btn), heading, body, accept, move || {
-            if st_run.fw_busy.replace(true) {
-                return;
-            }
-            st_run.set_refresh_btn_sensitive(false);
-            if let Some(b) = btn_run.upgrade() {
-                b.set_sensitive(false);
-            }
-
-            let btn_done = btn_run.clone();
-            let st_done = Rc::clone(&st_run);
-            st_run.coord.spawn_scoped(
-                &st_run.runtime,
-                async move {
-                    let outcome = configure_greetd_keyring_pam_via_polkit().await?;
-                    let new_rs = probe_remote_and_security().await;
-                    Ok::<(KeyringPamApplyOutcome, RemoteSecurityReport), SystemOpsError>((
-                        outcome, new_rs,
-                    ))
-                },
-                move |res| {
-                    st_done.fw_busy.set(false);
-                    st_done.set_refresh_btn_sensitive(true);
-                    if let Some(b) = btn_done.upgrade() {
-                        b.set_sensitive(true);
-                    }
-                    match res {
-                        Ok((outcome, new_rs)) => {
-                            st_done.bump_refresh_gen();
-                            *st_done.remote_sec.borrow_mut() = new_rs;
-                            populate_security_rows(&st_done);
-                            if outcome.already_configured {
-                                st_done.coord.toast(tr(
-                                    loc,
-                                    "登录密钥环 PAM 配置已全部就绪。",
-                                    "Keyring PAM auto-unlock is already configured.",
-                                ));
-                            } else {
-                                st_done.coord.toast(tr(
-                                    loc,
-                                    "已备份并更新 PAM 密钥环自动解锁配置，下次登录起生效。",
-                                    "Backed up and updated PAM keyring auto-unlock; takes effect on next login.",
-                                ));
-                            }
-                        }
-                        Err(SystemOpsError::PermissionDenied(_)) => {
-                            st_done.coord.toast(tr(
-                                loc,
-                                "已取消 Polkit 授权，PAM 配置未变更。",
-                                "Polkit authentication cancelled; PAM configuration unchanged.",
-                            ));
-                        }
-                        Err(err) => {
-                            let msg = match loc {
-                                UiLocale::ZhCn => format!("更新密钥环 PAM 配置失败：{err}"),
-                                UiLocale::EnUs => {
-                                    format!("Failed updating keyring PAM config: {err}")
-                                }
-                            };
-                            st_done.coord.toast(&msg);
-                        }
-                    }
-                },
-            );
-        });
-    });
-    row.append(&kr_btn);
 }

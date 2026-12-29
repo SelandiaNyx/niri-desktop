@@ -52,11 +52,10 @@ fn users_wheel_guard_fprintd_pam_and_locale_vconsole() {
     assert!(users.check("alice", "wheel", false).is_err());
     assert!(users.check("alice", "root", true).is_err());
 
-    let base = "#%PAM-1.0\nauth include system-auth\naccount include system-auth\n";
-    let on = patch_pam_fprintd_text(base, true);
-    assert_eq!(on, patch_pam_fprintd_text(&on, true));
-    assert!(on.contains("pam_fprintd.so # niridesk-fprintd"));
-    assert!(!patch_pam_fprintd_text(&on, false).contains("pam_fprintd.so"));
+    // Local rules start unknown. Old boolean snapshots never become
+    // evidence of policy on the current host.
+    let posture: FprintdPosture = serde_json::from_str(r#"{"lock_pam_enabled":true}"#).unwrap();
+    assert_eq!(posture.lock, crate::system_ops::PamRuleState::Unknown);
 
     let rendered = render_kv_conf_lossless(
         "# System locale\nLANG=en_US.UTF-8\nLC_TIME=en_GB.UTF-8\n",

@@ -2,7 +2,7 @@
 //! backup archive safety.
 //!
 //! - **What this file owns**: Depth/permission/symlink bounds for `.pacnew`/`.pacsave` scans,
-//!   backup preparation & Polkit arg containment, and stored backup archive listing/read/delete.
+//!   metadata-only review containment, and stored backup archive listing/read/delete.
 //! - **Safety boundaries**: Strictly temp-dir fixtures; zero real `/etc` mutations.
 
 use std::ffi::OsStr;
@@ -58,7 +58,7 @@ fn scans_pacnew_pacsave_respecting_depth_bounds_permissions_and_symlinks() {
     )
     .unwrap();
 
-    // Unreadable file (0000) -> flagged `requires_root_read` cleanly without failing
+    // Unreadable file is never offered to an elevated preview.
     let root_only_file = etc_dir.join("secret_app.conf.pacnew");
     fs::write(&root_only_file, "hidden\n").unwrap();
     fs::set_permissions(&root_only_file, fs::Permissions::from_mode(0o000)).unwrap();
@@ -69,13 +69,22 @@ fn scans_pacnew_pacsave_respecting_depth_bounds_permissions_and_symlinks() {
     fs::write(locked_dir.join("inner.conf.pacnew"), "x\n").unwrap();
     fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
 
+    for file in [
+        "pacman.conf",
+        "pacman.conf.pacnew",
+        "oldpkg.conf.pacsave",
+        "same.conf",
+        "same.conf.pacnew",
+    ] {
+        fs::set_permissions(etc_dir.join(file), fs::Permissions::from_mode(0o644)).unwrap();
+    }
     let report = scan_pac_files_in(&etc_dir);
 
     // Restore permissions before assertions/cleanup so cleanup never leaks temp files
     let _ = fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755));
     let _ = fs::set_permissions(&root_only_file, fs::Permissions::from_mode(0o644));
 
-    assert!(!report.truncated_by_limit);
+    assert!(report.truncated_by_limit);
     let rels: Vec<&str> = report
         .entries
         .iter()
@@ -95,16 +104,14 @@ fn scans_pacnew_pacsave_respecting_depth_bounds_permissions_and_symlinks() {
         .find(|e| e.relative_pac_path == "pacman.conf.pacnew")
         .unwrap();
     assert_eq!(pac.kind, PacFileKind::Pacnew);
-    assert!(pac.live_exists);
-    assert!(!pac.identical);
-    assert!(pac.diff_text.as_deref().unwrap().contains("+Color"));
+    assert_eq!(pac.access, PacFileAccess::Compare);
 
     let same = report
         .entries
         .iter()
         .find(|e| e.relative_pac_path == "same.conf.pacnew")
         .unwrap();
-    assert!(same.identical);
+    assert_eq!(same.access, PacFileAccess::Compare);
 
     let pacsave = report
         .entries
@@ -112,13 +119,11 @@ fn scans_pacnew_pacsave_respecting_depth_bounds_permissions_and_symlinks() {
         .find(|e| e.relative_pac_path == "oldpkg.conf.pacsave")
         .unwrap();
     assert_eq!(pacsave.kind, PacFileKind::Pacsave);
-    assert!(!pacsave.live_exists);
-    assert!(pacsave.diff_text.as_deref().unwrap().contains("+legacy = true"));
+    assert_eq!(pacsave.access, PacFileAccess::CandidateOnly);
 
     // If running as non-root, verify root-only subdir & file behavior explicitly
     // (UID 0 with CAP_DAC_OVERRIDE legitimately bypasses `0o000` permissions).
-    // SAFETY: `libc::geteuid()` has no preconditions, never fails, and only reads process euid.
-    if unsafe { libc::geteuid() } != 0 {
+    if crate::fs_safe::effective_uid() != 0 {
         assert!(!rels.iter().any(|r| r.contains("inner")));
         assert!(report.skipped_unreadable_dirs >= 1);
         let secret = report
@@ -126,8 +131,7 @@ fn scans_pacnew_pacsave_respecting_depth_bounds_permissions_and_symlinks() {
             .iter()
             .find(|e| e.relative_pac_path == "secret_app.conf.pacnew")
             .unwrap();
-        assert!(secret.requires_root_read);
-        assert!(secret.diff_text.is_none());
+        assert_eq!(secret.access, PacFileAccess::Protected);
     }
 
     // Bounded entry count limits runaway directories cleanly
@@ -139,7 +143,7 @@ fn scans_pacnew_pacsave_respecting_depth_bounds_permissions_and_symlinks() {
 }
 
 #[test]
-fn pacnew_validation_backups_and_polkit_args_enforce_containment() {
+fn pacnew_validation_and_separate_archive_enforce_containment() {
     let tmp = unique_tmp_dir("pac-resolve");
     let etc_dir = tmp.join("etc");
     let bak_dir = tmp.join("backups");
@@ -155,20 +159,17 @@ fn pacnew_validation_backups_and_polkit_args_enforce_containment() {
     fs::write(&pacnew, "HOOKS=(base systemd)\n").unwrap();
     fs::write(&pacsave, "old=1\n").unwrap();
 
-    // Prepare apply creates backups for BOTH live and .pacnew and builds valid pkexec args
-    let (apply_baks, apply_args) = prepare_pacnew_apply_in(&etc_dir, &bak_dir, &pacnew).unwrap();
-    assert_eq!(apply_baks.len(), 2);
-    assert!(apply_baks.iter().all(|b| b.backup_path.is_file()));
+    for file in [&live, &pacnew, &pacsave] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+    }
     assert_eq!(
-        apply_args.last().map(String::as_str),
-        Some(live.to_str().unwrap())
+        validate_etc_pac_path(&etc_dir, &pacnew, Some(PacFileKind::Pacnew))
+            .unwrap()
+            .1,
+        live
     );
-
-    // Prepare remove creates backup for .pacsave and builds direct `rm -f -- <path>`
-    let (rm_bak, rm_args) = prepare_pac_remove_in(&etc_dir, &bak_dir, &pacsave).unwrap();
-    assert!(rm_bak.backup_path.is_file());
-    assert_eq!(rm_args[0], "rm");
-    assert_eq!(rm_args[3], pacsave.to_string_lossy());
+    assert!(validate_etc_pac_path(&etc_dir, &pacsave, Some(PacFileKind::Pacnew)).is_err());
+    assert_eq!(fs::read_dir(&bak_dir).unwrap().count(), 0);
 
     // Reject paths outside /etc, `..` traversal, symlinks, non-pac files, and shadow/sudoers
     let outside_pac = outside.join("foo.conf.pacnew");
@@ -193,16 +194,13 @@ fn pacnew_validation_backups_and_polkit_args_enforce_containment() {
 
     let shadow_pac = etc_dir.join("shadow.pacnew");
     fs::write(&shadow_pac, "root::0:0:::::\n").unwrap();
-    assert!(matches!(
-        build_apply_pacnew_polkit_args(&etc_dir, &shadow_pac),
-        Err(SystemOpsError::PermissionDenied(_))
-    ));
-
-    // `.pacsave` cannot be invoked with `apply_pacnew`
-    assert!(matches!(
-        build_apply_pacnew_polkit_args(&etc_dir, &pacsave),
-        Err(SystemOpsError::Validation(_))
-    ));
+    assert!(validate_etc_pac_path(&etc_dir, &shadow_pac, None).is_err());
+    let fixture = bak_dir.join("fixture");
+    fs::create_dir_all(&fixture).unwrap();
+    for id in ["1.bak", "2.bak", "3.bak"] {
+        fs::write(fixture.join(id), "archive fixture").unwrap();
+    }
+    let rm_bak = fixture.join("3.bak");
 
     // Verify stored config backup reader & deleter containment
     let listed = list_all_config_backups_in(&bak_dir, 20);
@@ -210,8 +208,8 @@ fn pacnew_validation_backups_and_polkit_args_enforce_containment() {
     let content = read_stored_config_backup_in(&bak_dir, &listed[0].backup_path).unwrap();
     assert!(!content.is_empty());
     assert!(read_stored_config_backup_in(&bak_dir, &outside_pac).is_err());
-    delete_stored_config_backup_in(&bak_dir, &rm_bak.backup_path).unwrap();
-    assert!(!rm_bak.backup_path.exists());
+    delete_stored_config_backup_in(&bak_dir, &rm_bak).unwrap();
+    assert!(!rm_bak.exists());
 
     // Symlinked spec dir and depth-2 nested `.bak` inside `backups_root` must be rejected.
     let nested_dir = bak_dir.join("spec_a/nested");
@@ -249,7 +247,7 @@ fn pacnew_validation_backups_and_polkit_args_enforce_containment() {
 }
 
 #[test]
-fn config_backups_sorting_cleanup_containment_and_pac_prepare_edges() {
+fn config_backups_sorting_cleanup_containment_and_pac_exclusion() {
     let tmp = unique_tmp_dir("bak-edge");
     let bak_root = tmp.join("backups");
     let etc_dir = tmp.join("etc");
@@ -355,31 +353,11 @@ fn config_backups_sorting_cleanup_containment_and_pac_prepare_edges() {
         Err(SystemOpsError::Io(_))
     ));
 
-    // `prepare_pacnew_apply_in` without existing live file creates only 1 backup (`.pacnew`).
-    let prep_bak = tmp.join("prep_backups");
-    fs::create_dir_all(&prep_bak).unwrap();
-    let fresh_pac = etc_dir.join("brand_new.conf.pacnew");
-    fs::write(&fresh_pac, "new=1\n").unwrap();
-    let (fresh_baks, _) = prepare_pacnew_apply_in(&etc_dir, &prep_bak, &fresh_pac).unwrap();
-    assert_eq!(fresh_baks.len(), 1);
-    assert!(fresh_baks[0].spec_id.ends_with(".pacnew"));
-
-    // Removing a `.pacnew` tags backup role `.pacnew` (vs `.pacsave` for `.pacsave`).
-    let (rm_pacnew_bak, rm_pacnew_args) =
-        prepare_pac_remove_in(&etc_dir, &prep_bak, &fresh_pac).unwrap();
-    assert!(rm_pacnew_bak.spec_id.ends_with(".pacnew"));
-    assert_eq!(rm_pacnew_args[0], "rm");
-    assert_eq!(rm_pacnew_args[2], "--");
-
-    // Failed protected apply leaves `backups_root` untouched (no stray backup created).
-    let before_count = list_all_config_backups_in(&prep_bak, 50).len();
-    let shadow_pac = etc_dir.join("shadow.pacnew");
-    fs::write(&shadow_pac, "root::0:0:::::\n").unwrap();
-    assert!(matches!(
-        prepare_pacnew_apply_in(&etc_dir, &prep_bak, &shadow_pac),
-        Err(SystemOpsError::PermissionDenied(_))
-    ));
-    assert_eq!(list_all_config_backups_in(&prep_bak, 50).len(), before_count);
+    let count = list_all_config_backups_in(&bak_root, 50).len();
+    fs::write(etc_dir.join("shadow.pacnew"), "synthetic").unwrap();
+    fs::write(etc_dir.join("new.pacsave"), "plain").unwrap();
+    assert_eq!(scan_pac_files_in(&etc_dir).entries.len(), 2);
+    assert_eq!(list_all_config_backups_in(&bak_root, 50).len(), count);
 
     let _ = fs::remove_dir_all(&tmp);
 }

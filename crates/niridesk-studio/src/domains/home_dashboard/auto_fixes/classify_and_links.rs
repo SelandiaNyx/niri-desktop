@@ -78,6 +78,10 @@ fn contains_token_boundary(haystack: &str, needle: &str) -> bool {
 /// Explicitly distinguishes `pending .pacnew/.pacsave: 0` (clean) from counts `> 0`, while also
 /// supporting concise synthetic `.pacnew`/`.pacsave` findings in tests.
 fn detail_mentions_pending_pacnew(detail_en: &str) -> bool {
+    if detail_en.contains("pending .pacnew/.pacsave: unknown") {
+        // An incomplete scan must not obscure an actionable storage issue.
+        return !detail_mentions_zram_issue(detail_en) && !detail_en.contains("THP: always");
+    }
     if let Some(count) = parse_pending_pacnew_count(detail_en) {
         return count > 0;
     }
@@ -431,27 +435,28 @@ pub fn format_pacnew_attention_copy(
     loc: UiLocale,
 ) -> (String, String) {
     let badge = match loc {
-        UiLocale::ZhCn => format!("{} 项待处理", summary.total_count),
-        UiLocale::EnUs => format!("{} Pending", summary.total_count),
+        UiLocale::ZhCn => format!("{} 个候选文件", summary.total_count),
+        UiLocale::EnUs if summary.total_count==1 => "1 candidate".into(),
+        UiLocale::EnUs => format!("{} candidates", summary.total_count),
     };
     let desc = match (loc, summary.pacnew_count, summary.pacsave_count) {
         (UiLocale::ZhCn, n, 0) => format!(
-            "检测到 {n} 个 .pacnew 软件包更新残留配置（尚未自动更改），建议前往配置中心比对差异后安全合并或清理。"
+            "检测到 {n} 个 .pacnew 软件包更新残留配置（尚未自动更改），可在配置中心按需对比公开文本，候选文件会保留。"
         ),
         (UiLocale::ZhCn, 0, s) => format!(
-            "检测到 {s} 个 .pacsave 软件包卸载残留配置（尚未自动更改），建议前往配置中心检查后清理或恢复。"
+            "检测到 {s} 个 .pacsave 软件包卸载残留配置（尚未自动更改），可在配置中心按需查看公开文本，候选文件会保留。"
         ),
         (UiLocale::ZhCn, n, s) => format!(
-            "检测到 {n} 个 .pacnew 与 {s} 个 .pacsave 更新残留配置（尚未自动更改），建议前往配置中心比对差异后安全处理。"
+            "检测到 {n} 个 .pacnew 与 {s} 个 .pacsave 更新残留配置（尚未自动更改），可在配置中心按需查看公开文本，候选文件会保留。"
         ),
         (UiLocale::EnUs, n, 0) => format!(
-            "Detected {n} pending .pacnew file(s) under /etc (no automatic changes made). Review diffs and merge or clean safely in Configs & Audit."
+            "Detected {n} .pacnew file(s) under /etc (no automatic changes made). Compare public text in Configs & Audit. Candidate files are kept."
         ),
         (UiLocale::EnUs, 0, s) => format!(
-            "Detected {s} pending .pacsave file(s) under /etc (no automatic changes made). Review diffs and resolve safely in Configs & Audit."
+            "Detected {s} .pacsave file(s) under /etc (no automatic changes made). Review public text in Configs & Audit. Candidate files are kept."
         ),
         (UiLocale::EnUs, n, s) => format!(
-            "Detected {n} .pacnew and {s} .pacsave residual file(s) under /etc (no automatic changes made). Review diffs and resolve safely in Configs & Audit."
+            "Detected {n} .pacnew and {s} .pacsave residual file(s) under /etc (no automatic changes made). Review public text in Configs & Audit. Candidate files are kept."
         ),
     };
     (badge, desc)

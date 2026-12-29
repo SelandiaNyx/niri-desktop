@@ -24,10 +24,10 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
     StaticCardSpec {
         tab: StudioTab::Appearance,
         card_id: "appearance-users-bio-locale",
-        zh: "多用户权限、指纹 PAM 与系统语言",
-        en: "Accounts, Biometric PAM & System Locale",
-        sub_zh: "管理本机账户桌面用户组、fprintd 指纹认证服务以及 locale.conf 与 vconsole.conf",
-        sub_en: "Manage local desktop user groups, fprintd biometric PAM services, and /etc/locale.conf & /etc/vconsole.conf",
+        zh: "用户权限、指纹与系统语言",
+        en: "Accounts, Fingerprints & System Language",
+        sub_zh: "管理本机用户组和系统语言，检查指纹录入数量及本地验证规则",
+        sub_en: "Manage local groups and system language. Check fingerprint enrollment and local authentication rules",
         kw: "users groups wheel fprintd fingerprint pam locale vconsole keymap font 多用户 用户组 指纹 系统语言",
     },
     StaticCardSpec {

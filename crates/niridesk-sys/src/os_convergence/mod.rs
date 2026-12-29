@@ -2,7 +2,7 @@
 //!
 //! - **What this module owns**:
 //!   - `snapper_coredump`: Snapper/Btrfs file-level diff & restore + `systemd-coredump` inspector.
-//!   - `users_biometrics_locale`: Pure-`libc` multi-user/group governance, `fprintd` PAM drop-in,
+//!   - `users_biometrics_locale`: Local account governance, passive `fprintd` PAM checks,
 //!     and lossless `/etc/locale.conf` + `/etc/vconsole.conf` management.
 //!   - `firmware_usb_trust`: Pure-`zbus` `org.freedesktop.fwupd` health + sysfs TB/USB trust scanner.
 //!   - `media_privacy`: Zero-subprocess V4L2 camera & ALSA capture privacy shield + `98-niridesk-camera-block.conf`.

@@ -59,12 +59,25 @@ enum Query {
     Confirmed,
 }
 
+/// The login audit must not substitute the user's mutable "default"
+/// alias for the login collection. Keep its states separate from the
+/// passkey card's default-collection status.
+pub(crate) const LOGIN_COLLECTION_PATH: &str = "/org/freedesktop/secrets/collection/login";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoginCollection {
+    Stopped,
+    Missing,
+    Present { locked: bool },
+}
+
 trait Provider {
     /// None is absence, Err is an unauthenticated peer or connection failure.
     async fn owner(&self) -> Result<Option<String>, ()>;
     async fn start_reader(&self) -> Result<(), ()>;
     async fn enrollment(&self, owner: &str) -> Result<FingerprintStatus, ()>;
     async fn collection(&self, owner: &str) -> Result<KeyringStatus, ()>;
+    async fn login(&self, owner: &str) -> Result<LoginCollection, ()>;
 }
 
 async fn fingerprints(source: &impl Provider, query: Query) -> Result<FingerprintStatus, ()> {
@@ -96,6 +109,25 @@ async fn keyring(source: &impl Provider, query: Query) -> Result<KeyringStatus, 
         return Err(());
     }
     Ok(status)
+}
+
+async fn login_collection(source: &impl Provider) -> Result<LoginCollection, ()> {
+    let Some(owner) = source.owner().await? else {
+        return Ok(LoginCollection::Stopped);
+    };
+    let result = source.login(&owner).await?;
+    if source.owner().await?.as_ref() != Some(&owner) {
+        return Err(());
+    }
+    Ok(result)
+}
+
+/// Read only the known login collection's lock bit. Both calls address
+/// the same running local peer. No secret transfer or activation.
+pub(crate) async fn probe_login_collection() -> Result<LoginCollection, ()> {
+    timeout(Duration::from_secs(2), bus::login_status())
+        .await
+        .map_err(|_| ())?
 }
 
 fn hardware() -> SecurityDevices {

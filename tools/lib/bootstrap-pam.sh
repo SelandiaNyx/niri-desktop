@@ -1,211 +1,9 @@
 #!/usr/bin/env bash
-# Keyring PAM patchers, `[multilib]` enabler, and systemd unit helpers
-# for `bootstrap.sh`.
-#
-# Responsibility:
-#   - Idempotently inspects and renders `/etc/pam.d/{greetd,passwd}` patches for GNOME Keyring
-#     auto-unlock while preserving existing custom PAM rules, delegates publishing to bootstrap-transaction.sh,
-#     enables `[multilib]` safely, installs system templates, and enables systemd units.
-# Boundaries:
-#   - Sourced library only; safe to source in unprivileged `check.sh` PAM idempotency tests.
+# Package-repository and service installation for bootstrap.sh only.
+# An explicit greeter switch requires the read-only login preflight.
+# Historic filename retained for callers. No PAM rule generation, patching
+# or publication. Unverified authentication stays untouched.
 # shellcheck disable=SC2034,SC2154
-
-PAM_GNOME_KEYRING_SO="${PAM_GNOME_KEYRING_SO:-/usr/lib/security/pam_gnome_keyring.so}"
-
-pam_file_has_keyring_rule() {
-    local pam_file="$1"
-    local rule_type="$2"
-    local require_auto_start="${3:-false}"
-    [[ -r "${pam_file}" ]] || return 1
-    LC_ALL=C awk -v rtype="${rule_type}" -v req_auto="${require_auto_start}" '
-        {
-            line = $0
-            sub(/#.*/, "", line)
-            n = split(line, f, /[[:space:]]+/)
-            if (n < 3) next
-            t = f[1]
-            sub(/^-/, "", t)
-            if (t != rtype) next
-            has_mod = 0
-            has_auto = 0
-            for (i = 2; i <= n; i++) {
-                if (f[i] == "pam_gnome_keyring.so" || f[i] ~ /\/pam_gnome_keyring\.so$/) has_mod = 1
-                if (f[i] == "auto_start") has_auto = 1
-            }
-            if (has_mod && (req_auto != "true" || has_auto)) {
-                found = 1
-                exit 0
-            }
-        }
-        END { exit(found ? 0 : 1) }
-    ' "${pam_file}"
-}
-
-# Preserve every existing line in `/etc/pam.d/greetd`, inserting only missing
-# `pam_gnome_keyring.so` `auth` / `session ... auto_start` lines right after
-# `system-local-login` (or after the final rule of that type). Idempotent.
-render_greetd_pam_with_keyring() {
-    local src_file="$1"
-    local need_auth=1 need_session=1
-    pam_file_has_keyring_rule "${src_file}" auth false && need_auth=0
-    pam_file_has_keyring_rule "${src_file}" session true && need_session=0
-
-    if (( need_auth == 0 && need_session == 0 )); then
-        cat -- "${src_file}"
-        return 0
-    fi
-
-    LC_ALL=C awk -v need_auth="${need_auth}" -v need_session="${need_session}" '
-        {
-            lines[NR] = $0
-            clean = $0
-            sub(/#.*/, "", clean)
-            n = split(clean, f, /[[:space:]]+/)
-            if (n >= 2) {
-                t = f[1]
-                sub(/^-/, "", t)
-                if (t == "auth") {
-                    last_auth = NR
-                    if (clean ~ /system-local-login/) anchor_auth = NR
-                } else if (t == "session") {
-                    last_session = NR
-                    if (clean ~ /system-local-login/) anchor_session = NR
-                }
-            }
-        }
-        END {
-            ins_auth = (anchor_auth > 0) ? anchor_auth : last_auth
-            ins_session = (anchor_session > 0) ? anchor_session : last_session
-            for (i = 1; i <= NR; i++) {
-                print lines[i]
-                if (need_auth && ins_auth == i) {
-                    print "auth       optional     pam_gnome_keyring.so"
-                    need_auth = 0
-                }
-                if (need_session && ins_session == i) {
-                    print "session    optional     pam_gnome_keyring.so auto_start"
-                    need_session = 0
-                }
-            }
-            if (need_auth) {
-                print "auth       optional     pam_gnome_keyring.so"
-            }
-            if (need_session) {
-                print "session    optional     pam_gnome_keyring.so auto_start"
-            }
-        }
-    ' "${src_file}"
-}
-
-# Preserve every existing line in `/etc/pam.d/passwd`, inserting
-# `password optional pam_gnome_keyring.so` after `system-auth` (or last password line).
-render_passwd_pam_with_keyring() {
-    local src_file="$1"
-    if pam_file_has_keyring_rule "${src_file}" password false; then
-        cat -- "${src_file}"
-        return 0
-    fi
-
-    LC_ALL=C awk '
-        {
-            lines[NR] = $0
-            clean = $0
-            sub(/#.*/, "", clean)
-            n = split(clean, f, /[[:space:]]+/)
-            if (n >= 2) {
-                t = f[1]
-                sub(/^-/, "", t)
-                if (t == "password") {
-                    last_pw = NR
-                    if (clean ~ /system-auth/) anchor_pw = NR
-                }
-            }
-        }
-        END {
-            ins_pw = (anchor_pw > 0) ? anchor_pw : last_pw
-            done_pw = 0
-            for (i = 1; i <= NR; i++) {
-                print lines[i]
-                if (!done_pw && ins_pw == i) {
-                    print "password\toptional\tpam_gnome_keyring.so"
-                    done_pw = 1
-                }
-            }
-            if (!done_pw) {
-                print "password\toptional\tpam_gnome_keyring.so"
-            }
-        }
-    ' "${src_file}"
-}
-
-print_keyring_pam_plan() {
-    "${no_greeter}" && return 0
-    if [[ ! -f "${PAM_GNOME_KEYRING_SO}" ]]; then
-        printf '  [pending]      Keyring PAM auto-unlock (%s will be configured after gnome-keyring installs)\n' "${PAM_GNOME_KEYRING_SO}"
-        return 0
-    fi
-    if ! "${no_greeter}"; then
-        if [[ -r /etc/pam.d/greetd ]]; then
-            if pam_file_has_keyring_rule /etc/pam.d/greetd auth false && pam_file_has_keyring_rule /etc/pam.d/greetd session true; then
-                printf '  [ok]           /etc/pam.d/greetd already unlocks GNOME Keyring on login\n'
-            else
-                printf '  [patch 0644]   /etc/pam.d/greetd (backup + preserve existing rules + add pam_gnome_keyring.so auth/session)\n'
-            fi
-        else
-            printf '  [pending]      /etc/pam.d/greetd (will patch after greetd package install if pam_gnome_keyring.so is present)\n'
-        fi
-    fi
-    if [[ -r /etc/pam.d/passwd ]]; then
-        if pam_file_has_keyring_rule /etc/pam.d/passwd password false; then
-            printf '  [ok]           /etc/pam.d/passwd already syncs GNOME Keyring password\n'
-        else
-            printf '  [patch 0644]   /etc/pam.d/passwd (backup + preserve existing rules + add pam_gnome_keyring.so password)\n'
-        fi
-    fi
-}
-
-configure_keyring_pam_autounlock() {
-    "${no_greeter}" && return 0
-    if [[ ! -f "${PAM_GNOME_KEYRING_SO}" ]]; then
-        printf '  [skip] %s not found; skipping GNOME Keyring PAM auto-unlock.\n' "${PAM_GNOME_KEYRING_SO}"
-        return 0
-    fi
-
-    local tmp_pam="" baseline
-    if ! "${no_greeter}" && [[ -r /etc/pam.d/greetd ]]; then
-        if pam_file_has_keyring_rule /etc/pam.d/greetd auth false && pam_file_has_keyring_rule /etc/pam.d/greetd session true; then
-            printf '  [ok] /etc/pam.d/greetd already configures pam_gnome_keyring.so\n'
-        else
-            tmp_pam="$(make_temp_file "niridesk-pam-greetd")"
-            baseline="$(make_temp_file "niridesk-pam-original")"
-            cat -- /etc/pam.d/greetd > "${baseline}"
-            render_greetd_pam_with_keyring "${baseline}" > "${tmp_pam}"
-            if pam_file_has_keyring_rule "${tmp_pam}" auth false && pam_file_has_keyring_rule "${tmp_pam}" session true; then
-                install_system_template "${tmp_pam}" /etc/pam.d/greetd 0644 false "${baseline}"
-                printf '  [ok] patched /etc/pam.d/greetd with pam_gnome_keyring.so (preserving existing rules)\n'
-            else
-                printf '  [warn] skipped /etc/pam.d/greetd patch: generated output failed self-check\n' >&2
-            fi
-        fi
-    fi
-
-    if [[ -r /etc/pam.d/passwd ]]; then
-        if pam_file_has_keyring_rule /etc/pam.d/passwd password false; then
-            printf '  [ok] /etc/pam.d/passwd already configures pam_gnome_keyring.so\n'
-        else
-            tmp_pam="$(make_temp_file "niridesk-pam-passwd")"
-            baseline="$(make_temp_file "niridesk-pam-original")"
-            cat -- /etc/pam.d/passwd > "${baseline}"
-            render_passwd_pam_with_keyring "${baseline}" > "${tmp_pam}"
-            if pam_file_has_keyring_rule "${tmp_pam}" password false; then
-                install_system_template "${tmp_pam}" /etc/pam.d/passwd 0644 false "${baseline}"
-                printf '  [ok] patched /etc/pam.d/passwd with pam_gnome_keyring.so (preserving existing rules)\n'
-            else
-                printf '  [warn] skipped /etc/pam.d/passwd patch: generated output failed self-check\n' >&2
-            fi
-        fi
-    fi
-}
 
 # ------------------------------------------------------------------------------
 # Section 5 · Live Mutating Steps (Never Invoked Under --dry-run)
@@ -273,6 +71,9 @@ install_session_templates() {
         [[ -f "${file}" && -s "${file}" && -x "${file}" && ! -L "${file}" ]] ||
             fail "Missing or unsafe release helper: ${file}"
     done
+    if ! "${no_greeter}"; then
+        bootstrap_login_preflight before
+    fi
     for helper in "${helpers[@]}"; do
         install_system_template "${root}/target/release/${helper}" "/usr/local/bin/${helper}" 0755
     done
@@ -288,17 +89,20 @@ install_session_templates() {
     # Validate the isolated greeter KDL before touching existing login templates.
     # Publish config.toml only after every referenced prerequisite is available.
     run_with_timeout 10 niri validate -c "${cfg}/niri-greeter.kdl"
-    grep -Fxq -- 'command = "niri -c /etc/greetd/niri-greeter.kdl"' "${cfg}/config.toml" ||
-        fail "Unexpected greetd session command"
-    install_system_template "${root}/target/release/niridesk-greeter" /usr/local/bin/niridesk-greeter 0755
-    install_system_template "${cfg}/pam-greetd-greeter" /etc/pam.d/greetd-greeter 0644 true
-    install_system_template "${cfg}/niri-greeter.kdl" /etc/greetd/niri-greeter.kdl 0644
-    install_system_template "${cfg}/config.toml" /etc/greetd/config.toml 0644
+    bootstrap_login_source_is "${cfg}/config.toml" "${GREETER_CONFIG_HASH}" &&
+        bootstrap_login_source_is "${cfg}/niri-greeter.kdl" "${GREETER_KDL_HASH}" ||
+        fail "$(msg_tr 'Login templates changed during validation.' '检查期间登录模板发生变化。')"
+    install_system_template "${root}/target/release/niridesk-greeter" /usr/local/bin/niridesk-greeter 0755 false "" "${GREETER_BINARY_HASH}"
+    install_system_template "${cfg}/niri-greeter.kdl" /etc/greetd/niri-greeter.kdl 0644 false "" "${GREETER_KDL_HASH}" "${GREETER_PRIOR_KDL}"
+    install_system_template "${cfg}/config.toml" /etc/greetd/config.toml 0644 false "" "${GREETER_CONFIG_HASH}" "${GREETER_PRIOR_CONFIG}"
     GREETER_READY=true
 }
 
 activate_session_templates() {
     "${GREETER_READY}" || return 0
+    # Recheck the named service and published bytes immediately before
+    # changing an alias. Do not take over after a concurrent policy edit.
+    bootstrap_login_preflight published
     local dm=/etc/systemd/system/display-manager.service unit=/usr/lib/systemd/system/greetd.service
     local slot="" had_alias=false
     check_system_directory "${dm%/*}"

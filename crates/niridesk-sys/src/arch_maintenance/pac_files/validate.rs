@@ -1,25 +1,45 @@
-//! Containment validation, protected `/etc` auth/credential guards, and bounded
-//! `O_NOFOLLOW | O_NONBLOCK` UTF-8 reading for `arch_maintenance::pac_files`.
-//!
-//! - **What this file owns**: Parent-dir traversal detection, `.pacnew`/`.pacsave` suffix parsing,
-//!   zero-TOCTOU bounded UTF-8 file reads, strict containment checks inside `etc_root`, and
-//!   defense-in-depth guards for `/etc/{shadow,passwd,sudoers,polkit-1,crypttab}` and siblings.
-//! - **Explicitly does NOT touch**: Directory traversal (`scanner.rs`), Polkit argv generation
-//!   (`resolve.rs`), or display-string Bidi sanitization (`sanitize.rs`).
-//! - **Safety boundaries**: Rejects relative paths, `..` traversal, NUL bytes, symlinked targets,
-//!   `.pacnew` names resolving to `.`/`..`, and directory escapes beyond `canonicalize(etc_root)`.
+//! Lexical guards for residual configuration names and private categories.
+//! Valid names convey no authority. pair.rs independently pins the containing
+//! directory and both public files for a requested comparison.
+//! The legacy bounded text reader is shared with unrelated backup tools.
 
-use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use crate::system_ops::SystemOpsError;
 use crate::system_ops::config_manager::is_sensitive_etc_path;
 
-use super::{MAX_PAC_FILE_BYTES, PacFileKind};
+use super::{MAX_DISPLAY_PATH_CHARS, MAX_PAC_FILE_BYTES, PacFileKind, sanitize_display_path};
 
 /// Protected directory names under `/etc` blocked from automated `.pacnew` overwrite.
-const PROTECTED_ETC_DIRS: &[&str] = &["sudoers.d", "polkit-1", "pam.d", "security", "sshd_config.d"];
+const PROTECTED_ETC_DIRS: &[&str] = &[
+    "sudoers.d",
+    "polkit-1",
+    "pam.d",
+    "security",
+    "sshd_config.d",
+    "ssh",
+    "gnupg",
+    "wireguard",
+    "openvpn",
+    "strongswan",
+    "swanctl",
+    "ipsec.d",
+    "luks-keys",
+    "system-connections",
+    "private",
+    "iwd",
+    "wpa_supplicant",
+    "secrets",
+    "secrets.d",
+    "krb5",
+    "samba",
+    "sasl2",
+    "tpm2-tss",
+    "keyrings",
+    "openconnect",
+    "credstore",
+];
 
 /// Protected credential/authentication/boot filenames blocked from automated `.pacnew` overwrite.
 const PROTECTED_ETC_NAMES: &[&str] = &[
@@ -35,6 +55,21 @@ const PROTECTED_ETC_NAMES: &[&str] = &[
     "sudoers",
     "master.passwd",
     "crypttab",
+    "krb5.keytab",
+    "ipsec.secrets",
+    "login.defs",
+    "login.access",
+    "pam.conf",
+    "smbpasswd",
+    "sasl_passwd",
+    "netrc",
+    ".netrc",
+    "environment",
+    "wpa_supplicant.conf",
+    "gshadow~",
+    "shadow~",
+    "vconsole.key",
+    "passwd~",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,8 +81,7 @@ pub(in crate::arch_maintenance) enum PacReadIssue {
 
 /// Return `true` if `path` contains any `..` (`Component::ParentDir`) segment.
 pub(in crate::arch_maintenance) fn has_parent_dir_traversal(path: &Path) -> bool {
-    path.components()
-        .any(|c| matches!(c, Component::ParentDir))
+    path.components().any(|c| matches!(c, Component::ParentDir))
 }
 
 /// Parse a `*.pacnew` or `*.pacsave` file name into `(kind, live_file_name)`.
@@ -62,6 +96,9 @@ pub(super) fn detect_pac_kind_and_live_name(file_name: &str) -> Option<(PacFileK
             && !stem.is_empty()
             && stem != "."
             && stem != ".."
+            && !stem.ends_with(".pacnew")
+            && !stem.ends_with(".pacsave")
+            && !stem.ends_with(".pacorig")
         {
             return Some((kind, stem.to_string()));
         }
@@ -101,6 +138,26 @@ pub(super) fn is_protected_pac_path(etc_root: &Path, path: &Path) -> bool {
         if PROTECTED_ETC_DIRS.contains(&lower.as_str())
             || PROTECTED_ETC_NAMES.contains(&lower.as_str())
             || PROTECTED_ETC_NAMES.contains(&base_no_pac)
+            || PROTECTED_ETC_DIRS.contains(&base_no_pac)
+            || [
+                "shadow.",
+                "gshadow.",
+                "passwd.",
+                "group.",
+                "sudoers.",
+                "ssh_host_",
+                "id_",
+            ]
+            .iter()
+            .any(|prefix| base_no_pac.starts_with(prefix))
+            || [
+                ".pem", ".key", ".p12", ".pfx", ".gpg", ".keytab", ".kdbx", ".secrets", ".env",
+            ]
+            .iter()
+            .any(|suffix| base_no_pac.ends_with(suffix))
+            || ["password", "credential", "secret", "token", "private_key"]
+                .iter()
+                .any(|part| base_no_pac.contains(part))
         {
             return true;
         }
@@ -108,118 +165,46 @@ pub(super) fn is_protected_pac_path(etc_root: &Path, path: &Path) -> bool {
     false
 }
 
-/// Strictly validate that `pac_path` is a safe, non-symlink regular `.pacnew`/`.pacsave` file
-/// strictly inside `etc_root` (zero `..` traversal and zero symlink escapes), returning
-/// `(validated_pac_path, derived_live_path)`.
+/// Derive the only acceptable pair from exact, displayable names. Rust Path
+/// equality alone folds repeated separators and "." which would hide aliases.
+pub(super) fn names(
+    root: &Path,
+    candidate: &Path,
+    expected: Option<PacFileKind>,
+) -> Option<(PathBuf, PathBuf)> {
+    for path in [root, candidate] {
+        if !path.is_absolute()
+            || has_parent_dir_traversal(path)
+            || path.components().collect::<PathBuf>().as_os_str() != path.as_os_str()
+        {
+            return None;
+        }
+    }
+    let (kind, name) = detect_pac_kind_and_live_name(candidate.file_name()?.to_str()?)?;
+    if expected.is_some_and(|e| e != kind) {
+        return None;
+    }
+    let live = candidate.with_file_name(name);
+    for path in [candidate, &live] {
+        let rel = path.strip_prefix(root).ok()?.to_str()?;
+        if sanitize_display_path(rel, MAX_DISPLAY_PATH_CHARS) != rel
+            || is_protected_pac_path(root, path)
+        {
+            return None;
+        }
+    }
+    Some((candidate.to_owned(), live))
+}
+
+/// Metadata-only containment check. A successful result is not a capability
+/// to open or replace a file and never gets passed to a privileged program.
 pub fn validate_etc_pac_path(
     etc_root: &Path,
     pac_path: &Path,
     expected_kind: Option<PacFileKind>,
 ) -> Result<(PathBuf, PathBuf), SystemOpsError> {
-    if !etc_root.is_absolute() || !pac_path.is_absolute() {
-        return Err(SystemOpsError::PermissionDenied(
-            "pacnew/pacsave path and /etc root must be absolute".into(),
-        ));
-    }
-    if has_parent_dir_traversal(etc_root) || has_parent_dir_traversal(pac_path) {
-        return Err(SystemOpsError::PermissionDenied(
-            "refusing '..' path traversal in /etc pacnew operation".into(),
-        ));
-    }
-    if etc_root.as_os_str().as_encoded_bytes().contains(&0)
-        || pac_path.as_os_str().as_encoded_bytes().contains(&0)
-    {
-        return Err(SystemOpsError::Validation(
-            "path contains NUL byte".into(),
-        ));
-    }
-    if pac_path.as_os_str().as_encoded_bytes().ends_with(b"/") {
-        return Err(SystemOpsError::Validation(
-            "pacnew/pacsave path must not end with '/'".into(),
-        ));
-    }
-    if !pac_path.starts_with(etc_root) {
-        return Err(SystemOpsError::PermissionDenied(format!(
-            "refusing access outside {}: {}",
-            etc_root.display(),
-            pac_path.display()
-        )));
-    }
-
-    let Some(fname) = pac_path.file_name().and_then(|s| s.to_str()) else {
-        return Err(SystemOpsError::Validation(
-            "missing pacnew/pacsave file name".into(),
-        ));
-    };
-    let Some((kind, live_name)) = detect_pac_kind_and_live_name(fname) else {
-        return Err(SystemOpsError::Validation(format!(
-            "expected *.pacnew or *.pacsave filename, got {fname}"
-        )));
-    };
-    if let Some(req_kind) = expected_kind
-        && kind != req_kind
-    {
-        return Err(SystemOpsError::Validation(format!(
-            "action requires {} file, got {}",
-            req_kind.suffix(),
-            pac_path.display()
-        )));
-    }
-
-    let canon_etc = fs::canonicalize(etc_root).map_err(|_| {
-        SystemOpsError::PermissionDenied(format!(
-            "unable to canonicalize {}",
-            etc_root.display()
-        ))
-    })?;
-    let parent = pac_path.parent().ok_or_else(|| {
-        SystemOpsError::PermissionDenied("missing parent directory under /etc".into())
-    })?;
-    let canon_parent = fs::canonicalize(parent).map_err(|_| {
-        SystemOpsError::PermissionDenied(format!(
-            "unreadable or missing parent directory {}",
-            parent.display()
-        ))
-    })?;
-    let rel_parent = parent.strip_prefix(etc_root).map_err(|_| {
-        SystemOpsError::PermissionDenied(format!(
-            "parent directory escaped {}: {}",
-            etc_root.display(),
-            pac_path.display()
-        ))
-    })?;
-    if !canon_parent.starts_with(&canon_etc) || canon_parent != canon_etc.join(rel_parent) {
-        return Err(SystemOpsError::PermissionDenied(format!(
-            "refusing symlinked ancestor or escape under {}: {}",
-            etc_root.display(),
-            pac_path.display()
-        )));
-    }
-    if pac_path.to_str().is_none() {
-        return Err(SystemOpsError::Validation(
-            "pacnew/pacsave path must be valid UTF-8".into(),
-        ));
-    }
-
-    let meta = fs::symlink_metadata(pac_path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(SystemOpsError::PermissionDenied(format!(
-            "pacnew/pacsave target must be a regular non-symlink file: {}",
-            pac_path.display()
-        )));
-    }
-
-    let live_path = pac_path.with_file_name(live_name);
-    if has_parent_dir_traversal(&live_path)
-        || !live_path.starts_with(etc_root)
-        || live_path.to_str().is_none()
-    {
-        return Err(SystemOpsError::PermissionDenied(format!(
-            "derived live config path escaped {} or is non-UTF-8: {}",
-            etc_root.display(),
-            live_path.display()
-        )));
-    }
-
-    Ok((pac_path.to_path_buf(), live_path))
+    let denied = || SystemOpsError::PermissionDenied("unsafe package configuration".into());
+    let files = names(etc_root, pac_path, expected_kind).ok_or_else(denied)?;
+    super::pair::validate_metadata(etc_root, &files.0, &files.1).ok_or_else(denied)?;
+    Ok(files)
 }

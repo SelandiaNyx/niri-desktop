@@ -63,12 +63,7 @@ fn mk_pac_entry(kind: PacFileKind, rel: &str, abs: &str) -> PacFileEntry {
         live_path: PathBuf::from("/etc/placeholder.conf"),
         relative_pac_path: rel.into(),
         relative_live_path: rel.into(),
-        live_exists: true,
-        requires_root_read: false,
-        is_binary: false,
-        is_sensitive_auth: false,
-        identical: false,
-        diff_text: None,
+        access: niridesk_sys::PacFileAccess::Compare,
     }
 }
 

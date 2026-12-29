@@ -1,379 +1,428 @@
-//! Card `"pacnew-resolver"` — bounded `/etc` scanner, collapsible unified diff inspector,
-//! and refresh lifecycle wiring. Per-entry row widgets live in [`super::pacnew_rows`].
-
-use std::cell::{Cell, RefCell};
-use std::rc::{Rc, Weak};
+//! Registered package audit card. Automatic and manual scans are metadata only.
+//! One operation at a time; closing a preview, paging or rescanning revokes
+//! outstanding confirmations. The scan button owns the controller. Its rows,
+//! children and asynchronous callbacks only retain weak references back.
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{PacScanReport, scan_pac_files};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Duration;
 
-use super::super::{BoolTriggerSlot, ConfigsAuditHooks};
-use super::helpers::{PAC_ERROR_MAX_CHARS, format_pac_count_badge, sanitize_pacnew_display_text};
+use super::super::ConfigsAuditHooks;
+use super::helpers::format_pac_count_badge;
 use super::pacnew_rows::build_pacnew_entry_row;
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_empty_state, build_list, build_section_card,
-    clear_box_children, configure_ellipsize, make_pill_button, set_badge_state,
+    clear_box_children, make_pill_button, set_badge_state,
 };
 use crate::runtime::StudioRuntime;
 
-pub(super) type WeakRenderSlot = Rc<RefCell<Option<Weak<dyn Fn()>>>>;
-pub(super) type WeakScanSlot = Weak<RefCell<Option<Rc<dyn Fn(bool)>>>>;
+// A hostile tree must not request thousands of GTK widgets in one frame.
+const PAGE_SIZE: usize = 20;
 
-/// Shared handles passed into [`build_pacnew_entry_row`] for diff preview and Polkit actions.
+#[derive(Default)]
+pub(super) struct Gate {
+    epoch: Cell<u64>,
+    busy: Cell<bool>,
+}
+
+impl Gate {
+    pub(super) fn advance(&self) -> u64 {
+        let next = self.epoch.get().wrapping_add(1);
+        self.epoch.set(next);
+        next
+    }
+    pub(super) fn idle(&self) -> bool {
+        !self.busy.get()
+    }
+    pub(super) fn current(&self, ticket: u64) -> bool {
+        self.idle() && self.epoch.get() == ticket
+    }
+    fn start(&self) -> Option<u64> {
+        if self.busy.replace(true) {
+            None
+        } else {
+            Some(self.advance())
+        }
+    }
+    fn complete(&self, ticket: u64) -> bool {
+        self.epoch.get() == ticket && self.busy.replace(false)
+    }
+}
+
 pub(super) struct PacnewRowCtx {
     pub rt: StudioRuntime,
     pub coord: DomainCoordinator,
     pub hooks: ConfigsAuditHooks,
-    pub busy: Rc<Cell<bool>>,
-    pub meta_lbl: gtk4::Label,
-    pub diff_panel: gtk4::Box,
-    pub diff_target_lbl: gtk4::Label,
-    pub diff_note_lbl: gtk4::Label,
-    pub diff_buffer: gtk4::TextBuffer,
-    pub diff_scroll: gtk4::ScrolledWindow,
-    pub scan_slot_weak: WeakScanSlot,
-    pub rerender_slot: WeakRenderSlot,
     pub loc: UiLocale,
-    pub ro_tip: &'static str,
-    pub action_busy_tip: &'static str,
+    pub gate: Gate,
+    pub panel: gtk4::Box,
+    pub undo_bar: gtk4::Box,
+    pub meta: gtk4::Label,
+    count: gtk4::Label,
+    list: gtk4::Box,
+    scan: gtk4::glib::WeakRef<gtk4::Button>,
 }
 
-/// Build Card `"pacnew-resolver"` (Arch `.pacnew`/`.pacsave` Scanner & Safe Diff Resolver).
+impl PacnewRowCtx {
+    fn sensitive(&self, enabled: bool) {
+        if let Some(button) = self.scan.upgrade() {
+            button.set_sensitive(enabled)
+        }
+        self.list.set_sensitive(enabled);
+        self.undo_bar.set_sensitive(enabled);
+        self.panel.set_sensitive(enabled);
+    }
+
+    pub(super) fn begin(&self) -> Option<u64> {
+        let ticket = self.gate.start()?;
+        self.sensitive(false);
+        Some(ticket)
+    }
+
+    pub(super) fn finish(&self, ticket: u64) -> bool {
+        if !self.gate.complete(ticket) {
+            return false;
+        }
+        self.sensitive(true);
+        true
+    }
+
+    pub(super) fn clear_preview(&self) {
+        self.gate.advance();
+        self.panel.set_visible(false);
+        clear_box_children(&self.panel);
+    }
+
+    fn refresh(self: &Rc<Self>) {
+        if !self.gate.idle() {
+            return;
+        }
+        self.clear_preview();
+        let Some(ticket) = self.begin() else { return };
+        let loc = self.loc;
+        clear_box_children(&self.list);
+        set_badge_state(
+            &self.count,
+            BadgeKind::Neutral,
+            tr(loc, "扫描中…", "Scanning…"),
+        );
+        self.meta.set_text(tr(
+            loc,
+            "正在检查目录项，不读取配置内容。",
+            "Checking directory entries without opening configuration files.",
+        ));
+        let weak = Rc::downgrade(self);
+        self.coord.spawn_scoped(
+            &self.rt,
+            async move {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    tokio::task::spawn_blocking(scan_pac_files),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+            },
+            move |result| {
+                let Some(view) = weak.upgrade().filter(|view| view.finish(ticket)) else {
+                    return;
+                };
+                if let Some(report) = result {
+                    view.page(&Rc::new(report), 0);
+                } else {
+                    set_badge_state(&view.count, BadgeKind::Err, tr(loc, "结果未知", "Unknown"));
+                    view.meta.set_text(tr(
+                        loc,
+                        "扫描失败或超时，无法确认是否有候选文件。",
+                        "The scan failed or timed out. The file count is unknown.",
+                    ));
+                }
+            },
+        );
+    }
+
+    fn page(self: &Rc<Self>, report: &Rc<PacScanReport>, start: usize) {
+        if !self.gate.idle() {
+            return;
+        }
+        self.clear_preview();
+        clear_box_children(&self.list);
+        let loc = self.loc;
+        let total = report.entries.len();
+        let (badge, kind) = if report.incomplete() {
+            (
+                tr(loc, "部分结果", "Partial scan").to_owned(),
+                BadgeKind::Warn,
+            )
+        } else {
+            format_pac_count_badge(total, loc)
+        };
+        set_badge_state(&self.count, kind, &badge);
+        if total == 0 && report.incomplete() {
+            self.meta.set_text(tr(loc,
+                "部分目录不可访问或超出扫描范围，候选文件数量未知。",
+                "Some directories were inaccessible or outside the scan limits. The file count is unknown."));
+            return;
+        }
+        let scanned = report.scanned_entries;
+        let note = tr(
+            loc,
+            "已达到扫描上限或有项目不可访问，实际数量可能更多。",
+            "Some locations were inaccessible or outside the scan limits. There may be more files.",
+        );
+        let extra = if report.incomplete() { note } else { "" };
+        let summary = if loc.is_zh() {
+            format!("已检查 {scanned} 个目录项，发现 {total} 个候选文件。{extra}")
+        } else {
+            format!("Checked {scanned} entries and found {total} candidate files. {extra}")
+        };
+        self.meta.set_text(summary.trim_end());
+        if total == 0 {
+            self.list.append(&build_empty_state(
+                "emblem-ok-symbolic",
+                tr(loc, "未发现候选文件", "No candidate files found"),
+                tr(
+                    loc,
+                    "软件包升级留下的配置文件将显示在此处。",
+                    "Configuration files left by package changes will appear here.",
+                ),
+            ));
+            return;
+        }
+        let end = (start + PAGE_SIZE).min(total);
+        let rows = build_list();
+        for entry in &report.entries[start..end] {
+            rows.append(&build_pacnew_entry_row(entry, self));
+        }
+        self.list.append(&rows);
+        if total > PAGE_SIZE {
+            let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            for (title, index, enabled) in [
+                (
+                    tr(loc, "上一页", "Previous"),
+                    start.saturating_sub(PAGE_SIZE),
+                    start > 0,
+                ),
+                (tr(loc, "下一页", "Next"), end, end < total),
+            ] {
+                let button = make_pill_button(title, false);
+                button.set_sensitive(enabled);
+                let weak = Rc::downgrade(self);
+                let report = Rc::clone(report);
+                button.connect_clicked(move |button| {
+                    if enabled
+                        && button.is_mapped()
+                        && button.is_sensitive()
+                        && let Some(view) = weak.upgrade()
+                    {
+                        view.page(&report, index);
+                    }
+                });
+                bar.append(&button);
+            }
+            bar.append(&gtk4::Label::new(Some(&format!(
+                "{}–{end} / {total}",
+                start + 1
+            ))));
+            self.list.append(&bar);
+        }
+    }
+}
+
 pub(in super::super) fn build_pacnew_resolver_card(
     runtime: &StudioRuntime,
     coord: &DomainCoordinator,
     hooks: &ConfigsAuditHooks,
     loc: UiLocale,
 ) -> gtk4::Box {
-    let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
+    let (card, view) = assemble(runtime, coord, hooks, loc);
+    view.refresh();
+    card
+}
+
+/// Build the static frame separately from the initial metadata scan so
+/// widget tests can exercise real controls using only synthetic entries.
+fn assemble(
+    runtime: &StudioRuntime,
+    coord: &DomainCoordinator,
+    hooks: &ConfigsAuditHooks,
+    loc: UiLocale,
+) -> (gtk4::Box, Rc<PacnewRowCtx>) {
     let (card, actions, body) = build_section_card(
-        tr(
-            loc,
-            "Arch pacnew 与 pacsave 更新残留合并",
-            "Arch .pacnew & .pacsave Diff Resolver",
-        ),
+        tr(loc, "软件包配置变更", "Package configuration changes"),
         Some(tr(
             loc,
-            "有界扫描 /etc 下的 .pacnew 与 .pacsave 文件（深度上限 4 层），支持统一差异预览与 Polkit 备份后安全合并或清理。",
-            "Bounded scan of /etc (max depth 4) for .pacnew and .pacsave files with unified diff preview and Polkit backup-first resolution.",
+            "扫描只统计文件。普通项可按需对比，敏感项不读取。仅少数受管配置可在审阅和授权后增补，原候选文件会保留。",
+            "Scans only count files. Compare public files on request. Protected files stay closed. A few managed files allow reviewed additions with authorization. Candidates are kept.",
         )),
     );
-    card.set_vexpand(true);
-    body.set_vexpand(true);
-
-    let count_badge = gtk4::Label::new(Some(tr(loc, "扫描中…", "Scanning...")));
-    count_badge.add_css_class("nd-badge");
-    count_badge.add_css_class("nd-tabular");
-    let scan_btn = make_pill_button(tr(loc, "扫描 /etc", "Scan /etc"), false);
-    actions.append(&count_badge);
-    actions.append(&scan_btn);
-
-    let scan_meta_lbl = gtk4::Label::new(Some(tr(
-        loc,
-        "正在后台扫描 /etc 中的 .pacnew 与 .pacsave 文件…",
-        "Scanning /etc for .pacnew and .pacsave files in the background...",
-    )));
-    scan_meta_lbl.add_css_class("nd-caption");
-    scan_meta_lbl.set_halign(gtk4::Align::Start);
-    scan_meta_lbl.set_wrap(true);
-    scan_meta_lbl.set_xalign(0.0);
-    body.append(&scan_meta_lbl);
-
-    let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    list_box.set_hexpand(true);
-    list_box.set_vexpand(true);
-    body.append(&list_box);
-
-    // Collapsible Unified Diff Inspector Panel
-    let diff_panel = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    diff_panel.add_css_class("nd-inset");
-    diff_panel.set_visible(false);
-
-    let diff_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let diff_title = gtk4::Label::new(Some(tr(loc, "差异预览", "Unified Diff Preview")));
-    diff_title.add_css_class("nd-row-title");
-    let diff_target_lbl = gtk4::Label::new(None);
-    diff_target_lbl.add_css_class("nd-caption");
-    diff_target_lbl.add_css_class("nd-user-content");
-    diff_target_lbl.set_halign(gtk4::Align::Start);
-    diff_target_lbl.set_hexpand(true);
-    configure_ellipsize(&diff_target_lbl, 56);
-    let btn_close_diff = make_pill_button(tr(loc, "关闭预览", "Close Diff"), false);
-    diff_hdr.append(&diff_title);
-    diff_hdr.append(&diff_target_lbl);
-    diff_hdr.append(&btn_close_diff);
-    diff_panel.append(&diff_hdr);
-
-    let diff_note_lbl = gtk4::Label::new(None);
-    diff_note_lbl.add_css_class("nd-caption");
-    diff_note_lbl.set_halign(gtk4::Align::Start);
-    diff_note_lbl.set_wrap(true);
-    diff_note_lbl.set_xalign(0.0);
-    diff_panel.append(&diff_note_lbl);
-
-    let diff_buffer = gtk4::TextBuffer::new(None);
-    let diff_view = gtk4::TextView::with_buffer(&diff_buffer);
-    diff_view.set_monospace(true);
-    diff_view.set_editable(false);
-    diff_view.set_top_margin(6);
-    diff_view.set_bottom_margin(6);
-    diff_view.set_left_margin(10);
-    diff_view.set_right_margin(10);
-    diff_view.add_css_class("nd-code-editor");
-    diff_view.update_property(&[gtk4::accessible::Property::Label(tr(
-        loc,
-        "pacnew 与现行配置差异对比文本",
-        "Pacnew unified diff preview text",
-    ))]);
-
-    let diff_scroll = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Automatic)
-        .vscrollbar_policy(gtk4::PolicyType::Automatic)
-        .min_content_height(220)
-        .hexpand(true)
-        .vexpand(true)
-        .child(&diff_view)
-        .build();
-    diff_scroll.add_css_class("nd-code-scroll");
-    diff_panel.append(&diff_scroll);
-
-    {
-        // Weak ref breaks the `diff_panel -> diff_hdr -> btn_close_diff -> closure -> diff_panel` cycle.
-        let dp = diff_panel.downgrade();
-        btn_close_diff.connect_clicked(move |_| {
-            if let Some(dp) = dp.upgrade() {
-                dp.set_visible(false);
-            }
-        });
+    let count = gtk4::Label::new(None);
+    count.add_css_class("nd-badge");
+    count.add_css_class("nd-tabular");
+    let scan = make_pill_button(tr(loc, "重新扫描", "Rescan"), false);
+    actions.append(&count);
+    actions.append(&scan);
+    let meta = gtk4::Label::new(None);
+    meta.add_css_class("nd-caption");
+    meta.set_xalign(0.0);
+    meta.set_wrap(true);
+    let panel = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    panel.add_css_class("nd-inset");
+    let undo_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    undo_bar.set_visible(false);
+    let list = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    for widget in [&undo_bar, &panel, &list] {
+        widget.set_hexpand(true);
     }
-    body.append(&diff_panel);
+    body.append(&meta);
+    body.append(&undo_bar);
+    body.append(&panel);
+    body.append(&list);
+    let view = Rc::new(PacnewRowCtx {
+        rt: runtime.clone(),
+        coord: coord.clone(),
+        hooks: hooks.clone(),
+        loc,
+        gate: Gate::default(),
+        panel,
+        undo_bar,
+        meta,
+        count,
+        list,
+        scan: scan.downgrade(),
+    });
+    let weak = Rc::downgrade(&view);
+    card.connect_unmap(move |_| {
+        // Navigating away also revokes any outstanding confirmation. Never
+        // discard the callback of a write that has already been submitted.
+        if let Some(view) = weak.upgrade().filter(|v| v.gate.idle()) {
+            view.clear_preview();
+        }
+    });
+    let controller = Rc::clone(&view);
+    scan.connect_clicked(move |_| controller.refresh());
+    (card, view)
+}
 
-    let report_state: Rc<RefCell<PacScanReport>> = Rc::new(RefCell::new(PacScanReport::default()));
-    let scan_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-    let probed_once = Rc::new(Cell::new(false));
-    let op_busy = Rc::new(Cell::new(false));
-    let trigger_scan_slot: BoolTriggerSlot = Rc::new(RefCell::new(None));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use niridesk_sys::{PacFileAccess, PacFileEntry, PacFileKind};
 
-    // Weak handle breaks `trigger_scan_slot -> trigger_scan -> render_pacnew -> btn -> scan_c`.
-    let weak_scan_slot = Rc::downgrade(&trigger_scan_slot);
-
-    let render_pacnew: Rc<dyn Fn()> = {
-        let rep_ref = Rc::clone(&report_state);
-        let err_ref = Rc::clone(&scan_error);
-        let probed_r = Rc::clone(&probed_once);
-        let busy_r = Rc::clone(&op_busy);
-        let lb = list_box;
-        let cnt_b = count_badge;
-        let meta_w = scan_meta_lbl.clone();
-        // Weak ref breaks `scan_btn -> connect_clicked -> trigger_scan -> render_pacnew -> scan_btn`.
-        let scan_btn_w = scan_btn.downgrade();
-        let dp = diff_panel;
-        let dt_lbl = diff_target_lbl;
-        let dn_lbl = diff_note_lbl;
-        let d_buf = diff_buffer;
-        let d_sc = diff_scroll;
-        let rt = runtime.clone();
-        let coord_p = coord.clone();
-        let hooks_p = hooks.clone();
-        let scan_slot_weak = weak_scan_slot.clone();
-        let self_render_slot: WeakRenderSlot = Rc::new(RefCell::new(None));
-        let self_render_inner = Rc::clone(&self_render_slot);
-
-        let render_rc: Rc<dyn Fn()> = Rc::new(move || {
-            clear_box_children(&lb);
-            let is_busy = busy_r.get();
-            if let Some(sb) = scan_btn_w.upgrade() {
-                sb.set_sensitive(!is_busy);
-            }
-
-            if !probed_r.get() {
-                set_badge_state(&cnt_b, BadgeKind::Neutral, tr(loc, "扫描中…", "Scanning..."));
-                return;
-            }
-
-            if let Some(ref err_msg) = *err_ref.borrow() {
-                dp.set_visible(false);
-                set_badge_state(&cnt_b, BadgeKind::Err, tr(loc, "扫描失败", "Scan Failed"));
-                meta_w.add_css_class("error");
-                let safe_err = sanitize_pacnew_display_text(err_msg, PAC_ERROR_MAX_CHARS);
-                let summary = match loc {
-                    UiLocale::ZhCn => format!("扫描 /etc 失败，无法确认是否存在残留配置：{safe_err}"),
-                    UiLocale::EnUs => format!("Failed scanning /etc for .pacnew/.pacsave files: {safe_err}"),
-                };
-                meta_w.set_text(&summary);
-
-                let err_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                err_row.add_css_class("nd-inset");
-                let err_badge = gtk4::Label::new(Some(tr(loc, "错误", "Error")));
-                err_badge.add_css_class("nd-badge");
-                err_badge.add_css_class("nd-badge-err");
-                let err_lbl = gtk4::Label::new(Some(&summary));
-                err_lbl.add_css_class("nd-caption");
-                err_lbl.add_css_class("nd-user-content");
-                err_lbl.set_halign(gtk4::Align::Start);
-                err_lbl.set_wrap(true);
-                err_lbl.set_xalign(0.0);
-                err_row.append(&err_badge);
-                err_row.append(&err_lbl);
-                lb.append(&err_row);
-                return;
-            }
-
-            meta_w.remove_css_class("error");
-            let rep = rep_ref.borrow().clone();
-            let (cnt_txt, cnt_kind) = format_pac_count_badge(rep.entries.len(), loc);
-            set_badge_state(&cnt_b, cnt_kind, &cnt_txt);
-
-            let meta_txt = match (loc.is_zh(), rep.truncated_by_limit) {
-                (true, false) => format!(
-                    "已巡检 {} 项，安全跳过 {} 个仅限管理员读取的子目录（深度上限 4 层）。所有修复操作前均先备份至 XDG 本地状态目录下的配置备份目录。",
-                    rep.scanned_entries, rep.skipped_unreadable_dirs
-                ),
-                (true, true) => format!(
-                    "已巡检 {} 项（达到扫描上限，结果已截断），安全跳过 {} 个仅限管理员读取的子目录。所有修复操作前均先备份至 XDG 本地状态目录下的配置备份目录。",
-                    rep.scanned_entries, rep.skipped_unreadable_dirs
-                ),
-                (false, false) => format!(
-                    "Scanned {} entries, silently skipped {} root-only subdirs (max depth 4). Backups are saved to $XDG_STATE_HOME/niridesk/config-backups/ before any change.",
-                    rep.scanned_entries, rep.skipped_unreadable_dirs
-                ),
-                (false, true) => format!(
-                    "Scanned {} entries (limit reached; results truncated), silently skipped {} root-only subdirs. Backups are saved to $XDG_STATE_HOME/niridesk/config-backups/ before any change.",
-                    rep.scanned_entries, rep.skipped_unreadable_dirs
-                ),
+    fn mock_report() -> Rc<PacScanReport> {
+        let mut report = PacScanReport {
+            truncated_by_limit: true,
+            ..Default::default()
+        };
+        for i in 0..PAGE_SIZE + 1 {
+            let live = format!("synthetic-{}-{i}", "a".repeat(192));
+            let candidate = format!("{live}.pacnew");
+            let access = match i {
+                0 => PacFileAccess::Compare,
+                1 => PacFileAccess::CandidateOnly,
+                2 => PacFileAccess::Unavailable,
+                _ => PacFileAccess::Protected,
             };
-            meta_w.set_text(&meta_txt);
+            report.entries.push(PacFileEntry {
+                kind: PacFileKind::Pacnew,
+                pac_path: candidate.clone().into(),
+                live_path: live.clone().into(),
+                relative_pac_path: candidate,
+                relative_live_path: live,
+                access,
+            });
+        }
+        Rc::new(report)
+    }
 
-            if rep.entries.is_empty() {
-                dp.set_visible(false);
-                let clean_state = build_empty_state(
-                    "emblem-ok-symbolic",
-                    tr(
-                        loc,
-                        "系统配置目录干净，无需合并残留文件",
-                        "No Pending .pacnew or .pacsave Files",
-                    ),
-                    tr(
-                        loc,
-                        "当前 /etc 下未发现待处理的 .pacnew 或 .pacsave 配置文件。当 Arch 滚动更新修改默认系统配置时，新模板会出现在这里供你一键对比差异并安全合并。",
-                        "No pending .pacnew or .pacsave files found under /etc. Whenever Arch rolling updates ship new upstream config defaults, they appear here for diff review and backup-first merging.",
-                    ),
-                );
-                clean_state.set_vexpand(true);
-                clean_state.set_valign(gtk4::Align::Center);
-                lb.append(&clean_state);
-                return;
-            }
+    fn children(widget: &impl IsA<gtk4::Widget>) -> Vec<gtk4::Widget> {
+        let mut out = Vec::new();
+        let mut current = widget.first_child();
+        while let Some(child) = current {
+            current = child.next_sibling();
+            out.push(child);
+        }
+        out
+    }
 
-            let ctx = PacnewRowCtx {
-                rt: rt.clone(),
-                coord: coord_p.clone(),
-                hooks: hooks_p.clone(),
-                busy: Rc::clone(&busy_r),
-                meta_lbl: meta_w.clone(),
-                diff_panel: dp.clone(),
-                diff_target_lbl: dt_lbl.clone(),
-                diff_note_lbl: dn_lbl.clone(),
-                diff_buffer: d_buf.clone(),
-                diff_scroll: d_sc.clone(),
-                scan_slot_weak: scan_slot_weak.clone(),
-                rerender_slot: Rc::clone(&self_render_inner),
-                loc,
-                ro_tip,
-                action_busy_tip: tr(loc, "正在执行另一项操作，请稍候", "Another operation is in progress"),
-            };
-            let pac_list = build_list();
-            for entry in &rep.entries {
-                pac_list.append(&build_pacnew_entry_row(entry, is_busy, &ctx));
-            }
-            lb.append(&pac_list);
-        });
-        *self_render_slot.borrow_mut() = Some(Rc::downgrade(&render_rc));
-        render_rc
-    };
-
-    let trigger_scan: Rc<dyn Fn(bool)> = {
-        let rt = runtime.clone();
-        let coord_s = coord.clone();
-        let rep_r = Rc::clone(&report_state);
-        let err_r = Rc::clone(&scan_error);
-        let probed_r = Rc::clone(&probed_once);
-        let busy_r = Rc::clone(&op_busy);
-        let r_fn = Rc::clone(&render_pacnew);
-        // Weak ref breaks `scan_btn -> connect_clicked -> trigger_scan -> scan_btn`.
-        let btn_s = scan_btn.downgrade();
-
-        Rc::new(move |notify_toast: bool| {
-            if busy_r.get() {
-                return;
-            }
-            if let Some(sb) = btn_s.upgrade() {
-                sb.set_sensitive(false);
-            }
-            let rep_done = Rc::clone(&rep_r);
-            let err_done = Rc::clone(&err_r);
-            let probed_done = Rc::clone(&probed_r);
-            let busy_done = Rc::clone(&busy_r);
-            let r_done = Rc::clone(&r_fn);
-            let btn_done = btn_s.clone();
-            let coord_done = coord_s.clone();
-
-            coord_s.spawn_scoped(
-                &rt,
-                async move {
-                    tokio::task::spawn_blocking(scan_pac_files)
-                        .await
-                        .map_err(|e| e.to_string())
-                },
-                move |scan_res| {
-                    if let Some(sb) = btn_done.upgrade() {
-                        sb.set_sensitive(!busy_done.get());
-                    }
-                    probed_done.set(true);
-                    match scan_res {
-                        Ok(report) => {
-                            *err_done.borrow_mut() = None;
-                            *rep_done.borrow_mut() = report;
-                            r_done();
-                            if notify_toast {
-                                coord_done.toast(tr(
-                                    loc,
-                                    "已完成 /etc pacnew 与 pacsave 扫描。",
-                                    "Completed /etc .pacnew and .pacsave scan.",
-                                ));
-                            }
-                        }
-                        Err(join_err) => {
-                            *err_done.borrow_mut() = Some(join_err.clone());
-                            r_done();
-                            let safe_err =
-                                sanitize_pacnew_display_text(&join_err, PAC_ERROR_MAX_CHARS);
-                            let msg = match loc {
-                                UiLocale::ZhCn => format!("扫描 /etc 失败：{safe_err}"),
-                                UiLocale::EnUs => format!("Failed scanning /etc: {safe_err}"),
-                            };
-                            coord_done.toast(&msg);
-                        }
-                    }
-                },
+    #[test]
+    fn synthetic_rows_are_bounded_bilingual_and_release_the_controller() {
+        crate::run_on_adw_test_thread(|| {
+            let overlay = gtk4::Overlay::new();
+            let coord = DomainCoordinator::new(
+                libadwaita::ToastOverlay::new(),
+                overlay.clone(),
+                niridesk_ipc::StudioTab::ConfigsAudit,
             );
-        })
-    };
-    *trigger_scan_slot.borrow_mut() = Some(Rc::clone(&trigger_scan));
-    {
-        let slot_clear = Rc::clone(&trigger_scan_slot);
-        card.connect_destroy(move |_| {
-            *slot_clear.borrow_mut() = None;
+            let (runtime, _) = StudioRuntime::initialize_fast(true).unwrap();
+            let report = mock_report();
+            for loc in UiLocale::ALL {
+                let hooks = ConfigsAuditHooks::new(gtk4::Label::new(None));
+                let (card, view) = assemble(&runtime, &coord, &hooks, loc);
+                let partial = Rc::new(PacScanReport {
+                    skipped_unreadable_dirs: 1,
+                    ..Default::default()
+                });
+                view.page(&partial, 0);
+                assert!(!view.meta.text().contains('0'));
+                assert!(view.list.first_child().is_none());
+                view.page(&report, 0);
+                assert_eq!(
+                    view.count.text().as_str(),
+                    tr(loc, "部分结果", "Partial scan")
+                );
+                let rows = children(&view.list.first_child().unwrap());
+                assert_eq!(rows.len(), PAGE_SIZE);
+                for (i, row) in rows.iter().enumerate() {
+                    let buttons = children(row)
+                        .into_iter()
+                        .filter(|w| w.is::<gtk4::Button>())
+                        .count();
+                    assert_eq!(buttons, usize::from(i < 2));
+                }
+                let width = card.measure(gtk4::Orientation::Horizontal, -1).0;
+                eprintln!("Package review {loc:?} {width}px, {} rows", rows.len());
+                assert!(width <= 728);
+                assert!(!view.panel.is_visible());
+                assert!(!view.undo_bar.is_visible());
+                let ticket = view.begin().unwrap();
+                assert!(!view.list.is_sensitive());
+                assert!(view.finish(ticket));
+                assert!(view.list.is_sensitive());
+                view.page(&report, PAGE_SIZE);
+                assert_eq!(children(&view.list.first_child().unwrap()).len(), 1);
+                let weak = Rc::downgrade(&view);
+                let root = card.downgrade();
+                drop(view);
+                drop(card);
+                assert!(root.upgrade().is_none());
+                assert!(weak.upgrade().is_none());
+            }
         });
     }
 
-    {
-        let ts = Rc::clone(&trigger_scan);
-        scan_btn.connect_clicked(move |_| ts(true));
+    #[test]
+    fn stale_confirmation_and_late_completion_cannot_unlock_a_new_request() {
+        let gate = Gate::default();
+        let first = gate.start().unwrap();
+        assert!(gate.start().is_none());
+        assert!(!gate.current(first));
+        assert!(!gate.complete(first.wrapping_add(1)));
+        assert!(!gate.idle());
+        assert!(gate.complete(first));
+        assert!(!gate.complete(first));
+        let dialog = gate.advance();
+        assert!(gate.current(dialog));
+        gate.advance();
+        assert!(!gate.current(dialog));
+        let next = gate.start().unwrap();
+        assert!(!gate.complete(first));
+        assert!(!gate.idle());
+        assert!(gate.complete(next));
+        assert!(!gate.current(dialog));
     }
-    trigger_scan(false);
-
-    card
 }

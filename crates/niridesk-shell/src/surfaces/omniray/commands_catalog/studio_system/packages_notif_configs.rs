@@ -131,9 +131,9 @@ pub(super) const ENTRIES_PACKAGES_NOTIF_CONFIGS: &[StudioSettingEntry] = &[
         icon_name: "security-high-symbolic",
         title_zh: "防火墙开关、Polkit 与密钥环安全",
         title_en: "Host Firewall, Polkit & Keyring Security",
-        subtitle_zh: "开关 UFW/firewalld 主机防火墙并检查 Polkit 与密钥环保护状态",
-        subtitle_en: "Toggle host firewall via Polkit and check keyring and privacy guards",
-        keywords: "security firewall ufw polkit keyring privacy 安全 防火墙 密钥环",
+        subtitle_zh: "控制主机防火墙，检查授权服务、登录密钥环和录屏隐私",
+        subtitle_en: "Control the firewall and check authorization, login keyring and screencast privacy",
+        keywords: "security firewall ufw firewalld polkit keyring privacy enable disable greetd pam login unlock 安全 防火墙 密钥环 自动解锁 登录规则 隐私",
     },
     StudioSettingEntry {
         tab: StudioTab::PackagesSecurity,
@@ -251,11 +251,11 @@ pub(super) const ENTRIES_PACKAGES_NOTIF_CONFIGS: &[StudioSettingEntry] = &[
         tab: StudioTab::ConfigsAudit,
         card_id: "pacnew-resolver",
         icon_name: "document-revert-symbolic",
-        title_zh: "Arch pacnew 与 pacsave 更新残留合并",
-        title_en: "Arch .pacnew & .pacsave Diff Resolver",
-        subtitle_zh: "扫描 /etc 下的 pacnew 与 pacsave 文件并对比差异安全合并清理",
-        subtitle_en: "Scan /etc for .pacnew/.pacsave files, inspect diffs, and resolve safely",
-        keywords: "pacnew-resolver pacnew pacsave pacdiff merge diff 更新残留 配置合并",
+        title_zh: "软件包配置变更",
+        title_en: "Package configuration changes",
+        subtitle_zh: "按需对比公开配置，授权增补受管文件并保留候选文件",
+        subtitle_en: "Compare public files on request. Approve additions to managed files. Candidates are kept.",
+        keywords: "pacnew-resolver pacnew pacsave pacdiff diff etc pacman update review compare undo 更新残留 配置变更 差异 增补 撤销",
     },
     StudioSettingEntry {
         tab: StudioTab::ConfigsAudit,
@@ -288,3 +288,23 @@ pub(super) const ENTRIES_PACKAGES_NOTIF_CONFIGS: &[StudioSettingEntry] = &[
         keywords: "configs-portable-bundle portable bundle migrate export import tar.gz backup migration 迁移包 导出 导入 跨机迁移 打包",
     },
 ];
+
+#[cfg(test)]
+mod package_review_tests {
+    use super::*;
+
+    #[test]
+    fn package_review_is_searchable_without_promising_deletion() {
+        let card = ENTRIES_PACKAGES_NOTIF_CONFIGS
+            .iter()
+            .find(|item| item.card_id == "pacnew-resolver")
+            .unwrap();
+        assert_eq!(card.title_zh, "软件包配置变更");
+        assert_eq!(card.title_en, "Package configuration changes");
+        assert!(card.subtitle_zh.contains("保留"));
+        assert!(card.subtitle_en.contains("kept"));
+        for keyword in ["pacnew", "pacsave", "pacdiff", "compare", "撤销"] {
+            assert!(card.keywords.split_whitespace().any(|word| word == keyword));
+        }
+    }
+}

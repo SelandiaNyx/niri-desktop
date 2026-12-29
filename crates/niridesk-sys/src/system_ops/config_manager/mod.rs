@@ -98,7 +98,7 @@ mod tests;
 use validators::validate_toml_or_ini;
 
 pub(crate) use backups::{
-    StagedPolkitFile, create_config_backup_bytes, is_sensitive_etc_path, run_pkexec_args,
+    create_config_backup_bytes, is_sensitive_etc_path, run_pkexec_args,
     write_staged_polkit_file,
 };
 pub use validators::generate_unified_diff;

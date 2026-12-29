@@ -376,23 +376,8 @@ fn security_card_static_copy_and_polkit_dialogs_pass_single_language_audit() {
                 "已取消 Polkit 授权，防火墙状态未变更。",
                 "Polkit authentication cancelled; firewall unchanged.",
             ),
-            tr(loc, "配置自动解锁", "Configure Auto-Unlock"),
-            tr(
-                loc,
-                "配置登录密钥环 PAM 自动解锁？",
-                "Configure Login Keyring PAM Auto-Unlock?",
-            ),
-            tr(loc, "授权配置", "Configure PAM"),
-            tr(
-                loc,
-                "登录密钥环 PAM 配置已全部就绪。",
-                "Keyring PAM auto-unlock is already configured.",
-            ),
-            tr(
-                loc,
-                "已取消 Polkit 授权，PAM 配置未变更。",
-                "Polkit authentication cancelled; PAM configuration unchanged.",
-            ),
+            tr(loc, "登录密钥环规则", "Login keyring rules"),
+            tr(loc, "只读", "Read-only"),
         ] {
             assert_eq!(
                 validate_single_language_copy(d_loc, s),
@@ -404,31 +389,18 @@ fn security_card_static_copy_and_polkit_dialogs_pass_single_language_audit() {
 }
 
 #[test]
-fn security_card_keyring_row_contract_covers_all_states_and_pam_remediation() {
-    let pam_missing = KeyringPamStatus {
+fn security_card_keyring_row_covers_all_states_independent_of_pam_rules() {
+    use niridesk_sys::PamRuleState;
+    let direct = KeyringPamStatus {
         pam_module_installed: true,
-        greetd_pam_present: true,
-        greetd_auth_configured: false,
-        greetd_session_configured: false,
-        greeter_pam_isolated: false,
-        passwd_pam_present: true,
-        passwd_sync_configured: false,
+        login_auth: PamRuleState::Direct,
+        login_session: PamRuleState::Direct,
+        greeter_auth: PamRuleState::NoDirectRule,
+        greeter_session: PamRuleState::Includes,
+        password: PamRuleState::Conditional,
     };
-    let pam_ready = KeyringPamStatus {
-        pam_module_installed: true,
-        greetd_pam_present: true,
-        greetd_auth_configured: true,
-        greetd_session_configured: true,
-        greeter_pam_isolated: true,
-        passwd_pam_present: true,
-        passwd_sync_configured: true,
-    };
-    assert!(pam_missing.can_apply_pam_remediation());
-    assert!(!pam_ready.can_apply_pam_remediation());
-    assert!(!KeyringPamStatus::default().can_apply_pam_remediation());
-
     for state in ALL_KEYRING_STATES {
-        for (pam, expect_unlocked_ok) in [(&KeyringPamStatus::default(), true), (&pam_missing, false), (&pam_ready, true)] {
+        for pam in [&KeyringPamStatus::default(), &direct] {
             let audit = KeyringAuditReport {
                 state,
                 pam: pam.clone(),
@@ -438,7 +410,7 @@ fn security_card_keyring_row_contract_covers_all_states_and_pam_remediation() {
                 let (desc, badge, ok) = format_keyring_security_summary(&audit, loc);
                 assert!(!desc.is_empty());
                 assert!(!badge.is_empty());
-                assert_eq!(ok, state == KeyringUnlockState::Unlocked && expect_unlocked_ok);
+                assert_eq!(ok, state == KeyringUnlockState::Unlocked);
                 assert_eq!(
                     validate_single_language_copy(to_design_locale(loc), &desc),
                     Ok(()),

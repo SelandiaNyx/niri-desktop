@@ -45,7 +45,8 @@ pub(super) struct SyncProbeSnapshot {
     pub swappiness: u32,
     pub btrfs_async_discard: bool,
     pub thp_mode: &'static str,
-    pub pac_pending_count: usize,
+    /// Number observed and whether the scan is incomplete. None means no result.
+    pub pac_pending_count: Option<(usize,bool)>,
     pub session_env: SessionEnvAudit,
     pub bootstrap_record: Option<BootstrapProfileRecord>,
 }
@@ -65,7 +66,7 @@ impl Default for SyncProbeSnapshot {
             swappiness: DEFAULT_SWAPPINESS,
             btrfs_async_discard: false,
             thp_mode: "unavailable",
-            pac_pending_count: 0,
+            pac_pending_count: None,
             session_env: SessionEnvAudit::default(),
             bootstrap_record: None,
         }
@@ -178,11 +179,10 @@ pub(super) async fn run_sync_probes(
                 .is_some_and(|raw| parse_btrfs_async_discard(&raw));
         let thp_mode = read_transparent_hugepage_mode();
 
-        let pac_pending_count = match etc_root {
-            Some(ref root) if root == Path::new(ETC_ROOT_PATH) => scan_pac_files().entries.len(),
-            Some(ref root) => scan_pac_files_in(root).entries.len(),
-            None => 0,
-        };
+        let pac_pending_count = etc_root.as_deref().map(|root|{
+            let report=if root==Path::new(ETC_ROOT_PATH){scan_pac_files()}else{scan_pac_files_in(root)};
+            (report.entries.len(),report.incomplete())
+        });
         let session_env = xdg_dir
             .as_deref()
             .map(inspect_session_env_dropins)

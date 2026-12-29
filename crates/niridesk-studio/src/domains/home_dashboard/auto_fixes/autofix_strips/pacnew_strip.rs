@@ -50,8 +50,8 @@ pub(super) fn attach_pacnew_strip(
     let pacnew_title_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let pacnew_title = gtk4::Label::new(Some(tr(
         loc,
-        "发现待处理的 .pacnew / .pacsave 配置残留",
-        "Pending .pacnew / .pacsave Config Residuals",
+        "发现软件包配置候选文件",
+        "Package configuration files found",
     )));
     pacnew_title.add_css_class("nd-row-title");
     pacnew_title.set_halign(gtk4::Align::Start);
@@ -85,13 +85,13 @@ pub(super) fn attach_pacnew_strip(
     pacnew_col.append(&pacnew_desc);
     pacnew_col.append(&pacnew_samples);
 
-    let pacnew_jump_btn = gtk4::Button::with_label(tr(loc, "前往合并处理", "Resolve Diffs"));
+    let pacnew_jump_btn = gtk4::Button::with_label(tr(loc, "查看候选文件", "Review files"));
     pacnew_jump_btn.add_css_class("nd-action-primary");
     pacnew_jump_btn.set_valign(gtk4::Align::Center);
     pacnew_jump_btn.set_tooltip_text(Some(tr(
         loc,
-        "跳转到配置中心查看差异并安全合并或清理",
-        "Jump to Configs & Audit to inspect diffs and resolve safely",
+        "在配置中心按需对比公开配置，保留候选文件",
+        "Compare public configurations in Configs & Audit. Candidate files are kept.",
     )));
     set_pointer(&pacnew_jump_btn);
     {
@@ -155,7 +155,11 @@ pub(super) fn attach_pacnew_strip(
                         strip_d.set_visible(false);
                         return;
                     };
-                    let (badge_txt, desc_txt) = format_pacnew_attention_copy(&summary, loc);
+                    let (mut badge_txt, mut desc_txt) = format_pacnew_attention_copy(&summary, loc);
+                    if report_opt.as_ref().is_some_and(|report|report.incomplete()) {
+                        badge_txt=tr(loc,"部分结果","Partial scan").into();
+                        desc_txt.push_str(tr(loc,"部分目录未检查，数量可能更多。"," Some locations were not checked. There may be more files."));
+                    }
                     set_badge_state(&badge_d, BadgeKind::Warn, &badge_txt);
                     desc_d.set_text(&desc_txt);
                     if let Some(text) =

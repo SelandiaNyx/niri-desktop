@@ -2,10 +2,10 @@
 //! and Isolated Drop-In Governance (`arch_maintenance`).
 //!
 //! - **Submodule layout**:
-//!   - `pac_files.rs` — Bounded `/etc` `.pacnew`/`.pacsave` scanner, containment validator, and Polkit resolvers.
+//!   - `pac_files/` — Metadata-only scan, on-demand comparison and authenticated additions.
 //!   - `kernel_modules.rs` — `/proc/modules` parser & isolated `modules-load.d`/`modprobe.d` drop-ins.
 //!   - `config_backups.rs` — Containment-checked inspector/deleter for local `.bak` archives.
-//!   - `tests.rs` — Temp-dir unit tests for scanning, containment, blocklist & Polkit argv builders.
+//!   - `tests/` — Temporary fixtures for scanning, containment, blocklists and undo.
 //! - **Explicitly does NOT touch**: Never follows directory symlinks or writes/reads outside
 //!   `/etc` (for `/etc` maintenance) or outside `$XDG_STATE_HOME/niridesk/config-backups/`
 //!   (for backup pruning); rejects `..` traversal and symlink escapes; never overwrites critical
@@ -31,11 +31,9 @@ pub use kernel_modules::{
     probe_kernel_modules, validate_blacklist_module_name, validate_kernel_module_name,
 };
 pub use pac_files::{
-    ETC_ROOT_PATH, PACNEW_SCAN_MAX_DEPTH, PACNEW_SCAN_MAX_ENTRIES, PacFileEntry, PacFileKind,
-    PacScanReport, apply_pacnew_via_polkit, build_apply_pacnew_polkit_args,
-    build_remove_pac_polkit_args, prepare_pac_remove_in, prepare_pacnew_apply_in,
-    remove_pac_file_via_polkit, scan_pac_files, scan_pac_files_in, scan_pac_files_in_with_limits,
-    validate_etc_pac_path,
+    ETC_ROOT_PATH, PACNEW_SCAN_MAX_DEPTH, PACNEW_SCAN_MAX_ENTRIES, PacFileAccess, PacFileEntry,
+    PacFileKind, PacFileReview, PacReviewError, PacScanReport, PacUndo, scan_pac_files,
+    scan_pac_files_in, scan_pac_files_in_with_limits, validate_etc_pac_path,
 };
 
 #[cfg(test)]
