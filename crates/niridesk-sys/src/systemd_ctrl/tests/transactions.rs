@@ -5,13 +5,14 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
-use super::super::install::InstallProof;
 use super::super::journal::Journal;
+use super::super::oneshot::Completion;
 use super::super::snapshot::{Snapshot, Target};
-use super::super::transaction::{Control, execute, prepare};
-use super::super::{ServiceError, ServiceStatus};
+use super::super::transaction::{Control, execute, execute_guarded, prepare};
+use super::super::{ServiceError, ServicePlan, ServiceStatus};
 use crate::fs_safe::sockets::SocketWorkspace;
 use crate::system_ops::SystemdUnitAction::{self, *};
+use niridesk_config::services::InstallProof;
 
 pub(in crate::systemd_ctrl) fn target() -> Target {
     Target {
@@ -30,6 +31,7 @@ fn state(active: bool) -> Snapshot {
         },
         fragment: PathBuf::from("/usr/lib/systemd/user/demo.service"),
         digest: "digest".into(),
+        properties: "test".into(),
         additions: Vec::new(),
         names: ["demo.service".into()].into(),
         can_start: true,
@@ -51,6 +53,7 @@ pub(in crate::systemd_ctrl) fn installed(enabled: bool) -> Snapshot {
     let mut view = state(true);
     view.status.enablement = if enabled { "enabled" } else { "disabled" }.into();
     view.install = Some(InstallProof {
+        identity: "links".into(),
         enabled,
         links: [PathBuf::from("default.target.wants/demo.service")].into(),
     });
@@ -87,12 +90,13 @@ impl Control for Mock {
 
     async fn mutate(
         &self,
-        current: &Target,
-        action: SystemdUnitAction,
-    ) -> Result<(), ServiceError> {
-        assert_eq!(current, &target());
-        self.writes.borrow_mut().push(action);
-        self.result.clone()
+        plan: &ServicePlan,
+        gate: impl Future<Output = Result<(), ServiceError>> + Send,
+    ) -> Result<Completion, ServiceError> {
+        assert_eq!(plan.unit(), target().unit);
+        gate.await?;
+        self.writes.borrow_mut().push(plan.action());
+        self.result.clone().map(|()| Completion::Readback)
     }
 }
 
@@ -284,10 +288,10 @@ async fn timer_review_is_bound_to_the_real_service_and_rejects_changed_triggers(
         }
         async fn mutate(
             &self,
-            current: &Target,
-            action: SystemdUnitAction,
-        ) -> Result<(), ServiceError> {
-            self.service.mutate(current, action).await
+            plan: &ServicePlan,
+            gate: impl Future<Output = Result<(), ServiceError>> + Send,
+        ) -> Result<Completion, ServiceError> {
+            self.service.mutate(plan, gate).await
         }
     }
     for changed in [false, true] {
@@ -313,6 +317,7 @@ async fn timer_review_is_bound_to_the_real_service_and_rejects_changed_triggers(
         } else {
             assert!(out.result.is_ok());
             assert_eq!(*manager.service.writes.borrow(), vec![Start]);
+            assert!(out.undo.is_none());
         }
     }
 }
@@ -335,11 +340,88 @@ async fn undo_in_a_stale_dialog_cannot_consume_the_next_units_receipt() {
         unit: "other.service".into(),
         ..target()
     };
-    journal().save(&other, &installed(false)).unwrap();
+    let mut replacement = journal();
+    replacement.save(&other, &installed(false), false).unwrap();
+    replacement.complete(&installed(true)).unwrap();
+    drop(replacement);
     let outcome = execute(&manager, undo, Some(journal())).await;
     assert_eq!(outcome.result, Err(ServiceError::Changed));
     assert_eq!(*manager.writes.borrow(), vec![Enable]);
     journal()
-        .check_undo(&other, Disable, &installed(true))
+        .check_undo(&other, Disable, &installed(true), false)
         .unwrap();
+}
+
+#[tokio::test]
+async fn guarded_undo_requires_the_same_scope_and_rechecks_the_domain_after_ready() {
+    let dir = SocketWorkspace::new().unwrap();
+    let journal = || Some(Journal::open(dir.path(), true).unwrap());
+    let manager = Mock::new([
+        installed(false),
+        installed(false),
+        installed(true),
+        installed(true),
+        installed(true),
+        installed(true),
+        installed(false),
+    ]);
+    let plan = prepare(&manager, "demo.service", true, None, None)
+        .await
+        .unwrap();
+    let out = execute_guarded(&manager, plan, journal(), true, async { Ok(()) }).await;
+    let inverse = out.undo.unwrap();
+    let refused = execute(&manager, inverse.clone(), journal()).await;
+    assert_eq!(refused.result, Err(ServiceError::Changed));
+
+    let stale = execute_guarded(&manager, inverse.clone(), journal(), true, async {
+        Err(ServiceError::Changed)
+    })
+    .await;
+    assert_eq!(stale.result, Err(ServiceError::Changed));
+    assert_eq!(stale.after.unwrap().enablement, "enabled");
+    assert_eq!(*manager.writes.borrow(), [Enable]);
+
+    // Rejecting a stale domain guard must retain the previous receipt.
+    let undone = execute_guarded(&manager, inverse, journal(), true, async { Ok(()) }).await;
+    assert!(undone.result.is_ok());
+    assert_eq!(undone.after.unwrap().enablement, "disabled");
+    assert_eq!(*manager.writes.borrow(), [Enable, Disable]);
+}
+
+#[tokio::test]
+async fn startup_and_runtime_actions_cannot_silently_change_each_other() {
+    for case in 0..6 {
+        let permanent = case < 4;
+        let before = if permanent {
+            installed(false)
+        } else {
+            state(false)
+        };
+        let mut after = if permanent {
+            installed(true)
+        } else {
+            state(true)
+        };
+        match case {
+            0 => after.status.active = "inactive".into(),
+            1 => after.status.sub_state = "dead".into(),
+            2 => after.invocation = "other".into(),
+            4 => after.status.enablement = "enabled".into(),
+            _ => {
+                after.names.insert("new-alias.service".into());
+            }
+        }
+        let manager = Mock::new([before.clone(), before, after.clone()]);
+        let action = if permanent { Enable } else { Start };
+        let plan = prepare(&manager, "demo.service", true, None, Some(action))
+            .await
+            .unwrap();
+        let dir = SocketWorkspace::new().unwrap();
+        let log = permanent.then(|| Journal::open(dir.path(), true).unwrap());
+        let outcome = execute(&manager, plan, log).await;
+        assert_eq!(outcome.result, Err(ServiceError::Unverified));
+        assert_eq!(outcome.after, Some(after.status));
+        assert!(outcome.undo.is_none());
+        assert_eq!(*manager.writes.borrow(), [action]);
+    }
 }

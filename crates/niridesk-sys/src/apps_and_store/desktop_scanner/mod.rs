@@ -3,6 +3,7 @@
 //!
 //! - **Submodules**:
 //!   - `mod.rs`: `DesktopAppEntry`, scan limits, strict-absolute `xdg_application_dirs`, re-exports.
+//!   - `current.rs`: bounded priority and ambiguity checks for one selected desktop ID.
 //!   - `walker_and_dedup.rs`: Bounded symlink-cycle-safe walker (`O_NONBLOCK` + fd `metadata`),
 //!     deterministic duplicate folding, and `scan_desktop_apps{,_in}`.
 //!   - `ini_parser.rs`: Freedesktop `[Desktop Entry]` parser with Bidi/control text sanitization
@@ -14,6 +15,7 @@
 //! - **Safety**: Zero `unsafe`; caps files to `256 KiB`, depth to `4`, dirs to `512`, and files per
 //!   root to `4096`.
 
+mod current;
 mod exec_argv;
 mod ini_parser;
 mod walker_and_dedup;
@@ -26,6 +28,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) use current::current_launcher;
 pub use self::exec_argv::parse_xdg_exec_argv;
 pub(in crate::apps_and_store) use self::ini_parser::parse_desktop_entry_with_path;
 pub use self::ini_parser::parse_desktop_entry_str;

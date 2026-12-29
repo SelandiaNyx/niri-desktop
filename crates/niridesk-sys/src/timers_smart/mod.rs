@@ -42,9 +42,10 @@ pub use smart_nvme::{
     SmartHealthStatus, is_physical_block_device_name, parse_lsblk_disks_json, parse_smartctl_json,
     probe_block_devices_health, probe_block_devices_sysfs_in,
 };
+#[cfg(test)]
+use timers_ctrl::{build_toggle_timer_invocation, build_trigger_timer_now_invocation};
 pub use timers_ctrl::{
-    build_toggle_timer_invocation, build_trigger_timer_now_invocation, list_systemd_timers,
-    list_timer_schedules, toggle_timer_enabled, trigger_timer_now,
+    list_systemd_timers, list_timer_schedules, toggle_timer_enabled, trigger_timer_now,
 };
 pub use timers_parse::{
     SystemdTimerInfo, TimerScope, format_duration_usec, format_unix_usec_utc,
@@ -65,11 +66,7 @@ pub(super) const ONE_YEAR_USEC: u64 = 365 * 86_400 * 1_000_000;
 /// Core system maintenance and Arch security/keyring timers protected against accidental disable.
 /// Note: `fstrim.timer` is intentionally omitted here because Domain 7's dedicated Maintenance
 /// Guards card already exposes a Polkit toggle for `fstrim.timer`.
-pub const PROTECTED_CRITICAL_SYSTEM_TIMERS: &[&str] = &[
-    "systemd-tmpfiles-clean.timer",
-    "shadow.timer",
-    "archlinux-keyring-wkd-sync.timer",
-];
+pub use niridesk_config::services::PROTECTED_CRITICAL_SYSTEM_TIMERS;
 
 pub(super) fn command_in_path(bin: &str) -> bool {
     if bin.is_empty() || bin == "." || bin == ".." || bin.contains('/') || bin.contains('\0') {

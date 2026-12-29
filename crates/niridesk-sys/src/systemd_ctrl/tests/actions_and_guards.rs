@@ -77,11 +77,10 @@ fn validates_unit_names_and_protects_critical_system_units() {
     let (prog, args) =
         build_systemd_control_invocation("bluetooth.service", false, SystemdUnitAction::Enable)
             .unwrap();
-    assert_eq!(prog, "pkexec");
+    assert_eq!(prog, "/usr/bin/systemctl");
     assert_eq!(
         args,
         vec![
-            "systemctl",
             "--system",
             "--no-ask-password",
             "--no-pager",

@@ -107,11 +107,7 @@ pub fn parse_unit_files_json(raw: &str) -> HashMap<String, String> {
     parse_files(raw).unwrap_or_default()
 }
 
-pub(super) fn template_name(unit: &str) -> Option<String> {
-    let (base, kind) = unit.rsplit_once('.')?;
-    let (prefix, instance) = base.split_once('@')?;
-    (!prefix.is_empty() && !instance.is_empty()).then(|| format!("{prefix}@.{kind}"))
-}
+pub(super) use niridesk_config::services::template_name;
 
 /// An enabled template may mean a *different* instance is enabled. Only a
 /// structural property (no install rules) is safe to infer in the absence of an

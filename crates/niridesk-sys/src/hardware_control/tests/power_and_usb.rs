@@ -196,17 +196,6 @@ fn battery_logind_zram_and_maintenance_units_probe_render_and_validate() {
     assert!(niridesk_config::zram::patch_dropin("", "128", "zstd").is_err());
     assert!(niridesk_config::zram::patch_dropin("", "ram / 2", "gzip").is_err());
 
-    // Maintenance unit allowlist check
-    assert_eq!(
-        build_maintenance_unit_polkit_args("systemd-oomd.service", true).unwrap(),
-        vec!["systemctl", "enable", "--now", "systemd-oomd.service"]
-    );
-    assert_eq!(
-        build_maintenance_unit_polkit_args("fstrim.timer", false).unwrap(),
-        vec!["systemctl", "disable", "--now", "fstrim.timer"]
-    );
-    assert!(build_maintenance_unit_polkit_args("dbus.service", false).is_err());
-
     // Staged Polkit arg builders for logind and battery thresholds
     let staged_logind = write_staged_polkit_file(
         render_logind_power_dropin(PowerKeyAction::Poweroff, PowerKeyAction::Suspend).as_bytes(),
@@ -249,16 +238,12 @@ fn battery_logind_zram_and_maintenance_units_probe_render_and_validate() {
         .unwrap_err()
         .to_string();
     assert!(!bat_err.contains('\u{202E}') && !bat_err.contains('\x07'));
-    let unit_err = build_maintenance_unit_polkit_args("evil\u{202E}\x07.service", true)
-        .unwrap_err()
-        .to_string();
-    assert!(!unit_err.contains('\u{202E}') && !unit_err.contains('\x07'));
 
     let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
-fn zram_logind_battery_and_maintenance_edge_cases() {
+fn zram_logind_and_battery_edge_cases() {
     for action in PowerKeyAction::ALL {
         assert_eq!(
             PowerKeyAction::from_logind_value(action.as_logind_value()),
@@ -447,27 +432,5 @@ fn zram_logind_battery_and_maintenance_edge_cases() {
         .to_string();
     assert!(!algo_err.contains('\u{202E}'));
 
-    for unit in ALLOWED_MAINTENANCE_UNITS {
-        assert_eq!(
-            build_maintenance_unit_polkit_args(&format!(" {unit} "), true).unwrap(),
-            vec!["systemctl", "enable", "--now", *unit]
-        );
-        assert_eq!(
-            build_maintenance_unit_polkit_args(unit, false).unwrap(),
-            vec!["systemctl", "disable", "--now", *unit]
-        );
-    }
-    for bad_unit in [
-        "",
-        "sshd.service",
-        "systemd-logind.service",
-        "fstrim.timer\nevil",
-        "../fstrim.timer",
-    ] {
-        assert!(
-            build_maintenance_unit_polkit_args(bad_unit, true).is_err(),
-            "must reject {bad_unit:?}"
-        );
-    }
     let _ = fs::remove_dir_all(&tmp);
 }

@@ -170,11 +170,11 @@ pub(super) const ENTRIES_PERF_AND_STORAGE: &[StudioSettingEntry] = &[
         tab: StudioTab::StorageServices,
         card_id: "storage-zram-maint",
         icon_name: "media-memory-symbolic",
-        title_zh: "ZRAM 内存压缩与后台维护保护",
-        title_en: "ZRAM Swap & Maintenance Guards",
-        subtitle_zh: "配置 ZRAM 容量与 zstd/lz4 压缩算法，开关 systemd-oomd 与 fstrim",
-        subtitle_en: "Configure ZRAM swap size/algorithm plus systemd-oomd and weekly fstrim",
-        keywords: "zram zstd lz4 swap systemd-oomd fstrim trim 内存压缩 防卡死",
+        title_zh: "ZRAM 内存压缩与后台维护",
+        title_en: "ZRAM and background maintenance",
+        subtitle_zh: "配置压缩交换空间，查看内存压力保护和磁盘整理计划的运行与开机状态",
+        subtitle_en: "Set up compressed swap and review runtime and startup settings for memory pressure protection and scheduled disk trim",
+        keywords: "zram zstd lz4 lzo-rle swap compression systemd-oomd fstrim trim scheduled disk trim memory pressure 内存压缩 防卡死 交换空间 内存压力 磁盘整理",
     },
     StudioSettingEntry {
         tab: StudioTab::StorageServices,
@@ -247,3 +247,20 @@ pub(super) const ENTRIES_PERF_AND_STORAGE: &[StudioSettingEntry] = &[
         keywords: "journalctl logs journal error warning syslog 日志 报错",
     },
 ];
+
+#[test]
+fn maintenance_queries_land_on_the_same_storage_card() {
+    use crate::surfaces::omniray::query_engine::{OmniItem, query_command_palette_only};
+    for query in [
+        "内存压力",
+        "磁盘整理",
+        "memory pressure",
+        "scheduled disk trim",
+        "fstrim",
+        "systemd-oomd",
+    ] {
+        assert!(query_command_palette_only(query).iter().any(|item|matches!(
+            item, OmniItem::StudioSetting(entry) if entry.tab==StudioTab::StorageServices && entry.card_id=="storage-zram-maint"
+        )),"{query}");
+    }
+}

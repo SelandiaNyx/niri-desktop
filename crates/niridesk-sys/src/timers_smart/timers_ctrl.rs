@@ -8,13 +8,15 @@ use std::collections::{HashMap, HashSet};
 
 use super::current_unix_usec;
 use super::timers_parse::{
-    SystemdTimerInfo, TimerScope, default_activates_for_timer, is_protected_critical_system_timer,
-    is_valid_timer_unit, parse_timer_units_state_json, parse_timers_json, parse_timers_text,
+    SystemdTimerInfo, TimerScope, is_protected_critical_system_timer, is_valid_timer_unit,
+    parse_timer_units_state_json, parse_timers_json, parse_timers_text,
 };
 use crate::system_ops::{SystemOpsError, SystemdUnitAction};
+#[cfg(test)]
+use crate::systemd_ctrl::build_systemd_control_invocation;
 use crate::systemd_ctrl::{
-    ServiceError, apply_service_action, build_systemd_control_invocation, control_systemd_unit,
-    list_systemd_unit_enablement, lookup_unit_enablement, prepare_timer_run, read_systemctl,
+    ServiceError, apply_service_action, control_systemd_unit, list_systemd_unit_enablement,
+    lookup_unit_enablement, prepare_timer_run, read_systemctl,
 };
 
 const MAX_TIMER_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
@@ -86,7 +88,8 @@ pub async fn list_systemd_timers(scope: TimerScope) -> Vec<SystemdTimerInfo> {
             let is_protected = !user_scope && is_protected_critical_system_timer(unit);
             timers.push(SystemdTimerInfo {
                 unit: unit.clone(),
-                activates: default_activates_for_timer(unit),
+                // A filename alone cannot tell us whether the timer sets Unit=.
+                activates: String::new(),
                 scope,
                 next_unix_usec: None,
                 left_usec: None,
@@ -116,7 +119,8 @@ pub async fn list_systemd_timers(scope: TimerScope) -> Vec<SystemdTimerInfo> {
     timers
 }
 
-pub fn build_toggle_timer_invocation(
+#[cfg(test)]
+pub(super) fn build_toggle_timer_invocation(
     scope: TimerScope,
     unit: &str,
     enable: bool,
@@ -137,7 +141,8 @@ pub fn build_toggle_timer_invocation(
 
 /// Pure argv preview for an already resolved activation service. The execution
 /// entry point requires a timer, not an arbitrary service supplied by the caller.
-pub fn build_trigger_timer_now_invocation(
+#[cfg(test)]
+pub(super) fn build_trigger_timer_now_invocation(
     scope: TimerScope,
     activates_unit: &str,
 ) -> Result<(&'static str, Vec<String>), SystemOpsError> {

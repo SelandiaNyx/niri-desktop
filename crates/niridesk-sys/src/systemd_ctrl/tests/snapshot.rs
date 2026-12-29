@@ -112,6 +112,21 @@ fn manually_installed_user_units_still_work_outside_the_package_panel() {
     )
     .unwrap();
     assert!(verify_source(&local, &fragment, "# /wrong/demo.service").is_err());
+
+    let identity = source_identity(&local, &view).unwrap();
+    let mut observation = view.clone();
+    let merged = format!(
+        "# {}\n[Service]\nExecStart=/usr/bin/true\n",
+        fragment.display()
+    );
+    bind_definition(&local, &mut observation, &identity, &merged).unwrap();
+    let replacement = ws.path().join("replacement");
+    std::fs::copy(&fragment, &replacement).unwrap();
+    std::fs::rename(&replacement, &fragment).unwrap();
+    assert_eq!(
+        bind_definition(&local, &mut observation, &identity, &merged),
+        Err(ServiceError::Changed),
+    );
     std::fs::remove_file(&fragment).unwrap();
     std::os::unix::fs::symlink("elsewhere", &fragment).unwrap();
     assert!(verify_source(&local, &fragment, &format!("# {}\n", fragment.display())).is_err());
@@ -137,6 +152,7 @@ fn timer_needs_matching_unit_and_triggers_from_the_manager() {
     let sample = format!(
         "{}Unit=nightly.service\nTriggers=nightly.service\n",
         UNIT.replace("demo.service", "demo.timer")
+            .replace("app.service", "app.timer")
     );
     assert_eq!(
         parse_show(&timer, &sample)

@@ -46,6 +46,7 @@ fn sample_autostart(
         enabled: true,
         is_system_provided: false,
         restriction: None,
+        review: None,
         can_undo: false,
         user_override_path: override_path.map(PathBuf::from),
         source_path: PathBuf::from(format!("/xdg/sys/autostart/{desktop_id}")),
@@ -537,4 +538,16 @@ fn autostart_toggle_toast_handles_empty_and_dirty_names() {
         autostart_toggle_toast(true, "App\u{202E}\nName", UiLocale::EnUs),
         "Enabled autostart for App\u{202E}\nName"
     );
+}
+
+#[test]
+fn exact_login_id_keeps_case_and_spaces_even_when_another_name_scores_equally() {
+    let entries = [
+        sample_autostart("my app.desktop", "My App.desktop", "", "other", None),
+        sample_autostart("My App.desktop", "Demo", "", "app", None),
+    ];
+    let result = filter_and_sort_autostart_entries(&entries, "My App.desktop");
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].1.exec, "app");
+    assert_eq!(filter_and_sort_autostart_entries(&entries, "my app").len(),2);
 }

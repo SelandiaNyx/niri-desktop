@@ -36,6 +36,11 @@ pub(super) fn filter_and_sort_autostart_entries<'a>(
     entries: &'a [AutostartEntry],
     query: &str,
 ) -> Vec<(u32, &'a AutostartEntry)> {
+    // An exact desktop ID is an unambiguous deep link. A differently-cased
+    // filename, display name or command substring must not crowd it off page one.
+    if let Some(entry) = entries.iter().find(|entry| entry.desktop_id == query.trim()) {
+        return vec![(u32::MAX, entry)];
+    }
     let searching = !query.trim().is_empty();
     let mut matched: Vec<(u32, &'a AutostartEntry)> = entries
         .iter()

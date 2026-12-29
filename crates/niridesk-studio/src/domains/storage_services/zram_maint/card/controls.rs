@@ -1,20 +1,12 @@
-//! Visual ZRAM preset configurator pane, custom size, and maintenance guard rows.
-//!
-//! - **What this file owns**: Building the capacity/algorithm preset pill grids, the
-//!   review, undo and reset buttons, and the `systemd-oomd.service` / `fstrim.timer` maintenance guard list rows.
-//! - **Explicitly does NOT own**: Polkit confirmation dialogs or execution
-//!   (`super::editor`), live status probing (`status`), or preset tables
-//!   (`super::super::helpers`).
-//! - **Safety & degradation boundaries**: Pill click closures capture only `glib::WeakRef`
-//!   handles to sibling buttons to avoid GTK/`Rc` reference cycles; switches start disabled
-//!   until the first probe completes and always bind accessible `LabelledBy` relations;
-//!   `read_only_mode` disables apply mutations and switches tooltips accordingly.
+//! Visual ZRAM presets and custom size editing. Maintenance rows and
+//! authorization are independent and never reset pending ZRAM changes.
+//! Sibling pills are held via weak references to avoid cycles.
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
-use crate::domains::{build_list, set_pointer};
+use crate::domains::set_pointer;
 use crate::runtime::StudioRuntime;
 
 use super::super::helpers::{ZRAM_ALGO_PRESETS, ZRAM_SIZE_PRESETS, make_two_line_pill};
@@ -30,16 +22,6 @@ pub(super) struct ConfiguratorWidgets {
     pub(super) size_buttons: Vec<(&'static str, gtk4::Button)>,
     pub(super) algo_buttons: Vec<(&'static str, gtk4::Button)>,
     pub(super) apply_zram_btn: gtk4::Button,
-}
-
-/// Widgets backing the background maintenance guard section.
-pub(super) struct MaintenanceWidgets {
-    pub(super) header: gtk4::Label,
-    pub(super) list: gtk4::Box,
-    pub(super) oomd_badge: gtk4::Label,
-    pub(super) oomd_switch: gtk4::Switch,
-    pub(super) fstrim_badge: gtk4::Label,
-    pub(super) fstrim_switch: gtk4::Switch,
 }
 
 /// Build the visual ZRAM capacity and compression algorithm configurator pane.
@@ -170,102 +152,4 @@ fn caption(text: &str) -> gtk4::Label {
         .build();
     label.add_css_class("nd-caption");
     label
-}
-
-fn make_maint_row(
-    title_txt: &str,
-    desc_txt: &str,
-    read_only_mode: bool,
-    loc: UiLocale,
-) -> (gtk4::Box, gtk4::Label, gtk4::Switch) {
-    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    row.add_css_class("nd-row");
-
-    let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    col.set_hexpand(true);
-    let t_lbl = gtk4::Label::new(Some(title_txt));
-    t_lbl.add_css_class("nd-row-title");
-    t_lbl.set_halign(gtk4::Align::Start);
-    let d_lbl = gtk4::Label::new(Some(desc_txt));
-    d_lbl.add_css_class("nd-caption");
-    d_lbl.set_halign(gtk4::Align::Start);
-    d_lbl.set_xalign(0.0);
-    d_lbl.set_wrap(true);
-    col.append(&t_lbl);
-    col.append(&d_lbl);
-
-    let badge = gtk4::Label::new(Some(tr(loc, "检测中", "Probing")));
-    badge.add_css_class("nd-badge");
-    badge.set_valign(gtk4::Align::Center);
-
-    let sw = gtk4::Switch::builder()
-        .active(false)
-        .sensitive(false)
-        .valign(gtk4::Align::Center)
-        .build();
-    sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(
-        &[t_lbl.upcast_ref()],
-    )]);
-    sw.set_tooltip_text(Some(if read_only_mode {
-        tr(loc, "只读预览模式", "Read-only preview")
-    } else {
-        tr(
-            loc,
-            "通过 Polkit 立即启用或停用该系统守护单元并设置开机自启",
-            "Enable or disable this system maintenance unit immediately via Polkit",
-        )
-    }));
-    set_pointer(&sw);
-
-    row.append(&col);
-    row.append(&badge);
-    row.append(&sw);
-    (row, badge, sw)
-}
-
-/// Build the background maintenance guard section (`systemd-oomd.service` & `fstrim.timer`).
-pub(super) fn build_maintenance_section(
-    runtime: &StudioRuntime,
-    loc: UiLocale,
-) -> MaintenanceWidgets {
-    let header = gtk4::Label::new(Some(tr(
-        loc,
-        "系统后台维护与防卡死保护",
-        "Background Maintenance Guards",
-    )));
-    header.add_css_class("nd-overline");
-    header.set_halign(gtk4::Align::Start);
-
-    let (oomd_row, oomd_badge, oomd_switch) = make_maint_row(
-        tr(loc, "内存溢出防卡死保护", "OOM Freeze Protection"),
-        tr(
-            loc,
-            "通过 systemd-oomd.service 在内存耗尽触发整机卡死前温和释放压力",
-            "Use systemd-oomd.service to relieve memory pressure before system OOM freezes",
-        ),
-        runtime.read_only_mode,
-        loc,
-    );
-    let (fstrim_row, fstrim_badge, fstrim_switch) = make_maint_row(
-        tr(loc, "固态硬盘每周自动 TRIM", "Weekly SSD TRIM"),
-        tr(
-            loc,
-            "通过 fstrim.timer 每周自动整理空闲闪存块以维持 SSD / NVMe 写入性能",
-            "Run fstrim.timer weekly to discard unused flash blocks and sustain SSD performance",
-        ),
-        runtime.read_only_mode,
-        loc,
-    );
-    let list = build_list();
-    list.append(&oomd_row);
-    list.append(&fstrim_row);
-
-    MaintenanceWidgets {
-        header,
-        list,
-        oomd_badge,
-        oomd_switch,
-        fstrim_badge,
-        fstrim_switch,
-    }
 }

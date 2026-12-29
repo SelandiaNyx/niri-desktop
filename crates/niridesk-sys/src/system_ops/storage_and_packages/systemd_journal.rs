@@ -47,27 +47,7 @@ fn map_bounded_err(err: PkexecError, timeout_msg: impl FnOnce() -> String) -> Sy
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SystemdUnitAction {
-    Start,
-    Stop,
-    Restart,
-    Enable,
-    Disable,
-}
-
-impl SystemdUnitAction {
-    pub const fn as_cli_verb(self) -> &'static str {
-        match self {
-            Self::Start => "start",
-            Self::Stop => "stop",
-            Self::Restart => "restart",
-            Self::Enable => "enable",
-            Self::Disable => "disable",
-        }
-    }
-}
+pub use niridesk_config::services::SystemdUnitAction;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemdServiceInfo {

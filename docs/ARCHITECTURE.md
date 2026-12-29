@@ -26,7 +26,7 @@
      - **Domain 4 (`AudioCapture`，4 分段子标签：设备与配置文件 / 混音与防爆音护盾 / 截图与硬件录屏 / 识字与取色历史)**：PipeWire 路由与 `150%` 增益、**声卡配置文件与蓝牙编码切换（`LDAC`/`aptX`/`AAC`/`SBC-XQ`/`SBC`/`HFP`）**、**隔离 PipeWire WebRTC 回声消除/降噪 (`52-niridesk-echo-cancel.conf`) 与 `EasyEffects` 检测**、单独审阅时钟覆盖值、USB 余量和 Pulse 缓冲下限、混音器、原生截图/录屏、离线 OCR 与 24 色取色板。
      - **Domain 5 (`NetworkRemote`，4 分段子标签：网络与连接 / VPN、代理与 Hosts / 蓝牙与设备 / 远程与门户)**：Wi-Fi、活跃接口与 5 档 DNS 预设、**NetworkManager 已保存配置管理**、**WireGuard 隧道与 NM VPN**、**隔离代理 `~/.config/environment.d/60-niridesk-proxy.conf`**、**可视化 `/etc/hosts` 隔离区块 (`# BEGIN NIRIDESK HOSTS`)**、BlueZ 蓝牙与电量、`sshd`/`tailscaled` Polkit 启停与 `XDG Portal` 重启。
      - **Domain 6 (`PerformanceGaming`，5 分段子标签：性能与调度 / 监控与传感器 / 游戏与绑核 / 任务管理器 / 外设与电源)**：4 档性能模式 + 实时 `sched_ext`/`scx` 调度器热切换 + CPU 调速器/EPP/睿频控制；CPU+GPU 实时波形 + GPU PCIe/ReBAR/Vulkan/VA-API 硬件深度 + **零子进程网络 RX/TX 与物理盘 Read/Write + IOPS 双波形 (`io_monitor/`)** + 全系统 `hwmon` 温度与风扇 RPM 矩阵 + **可检索 PCIe/IOMMU/USB 设备树与一键复制零 PII 脱敏诊断报告 (`device_tree_ui/`)**；MangoHud 4 预设 + 多厂商核显/独显单应用路由、按拓扑选择启动核心与 **统一单应用启动配方 (`GameMode`/`MangoHud`/`Force Wayland`/`custom_env` 写入 `app_launch_profiles.json`)**；2s 实时 `/proc` 与 GPU 任务管理器（**Windows 风格混合智能应用分组树 `task_manager_tree/` + `niridesk-sys/process_tree/`：跨 cgroup scope/容器/`.desktop`/`PPid` 5 阶段并查集归并、内核 `smaps_rollup` 真实按比例内存 PSS 聚合、懒展开子进程树与角色识别、整组/单进程绑核/暂停/终止与平铺视图一键切换**，含零特权单进程 Disk I/O、有界 `/proc/<pid>/fd` 与 TCP/UDP 套接字检视）；无线外设电量中心 + USB 防休眠断连 + 笔记本电池充电上限 + `logind` 电源键/合盖策略。
-     - **Domain 7 (`StorageServices`，4 分段子标签：磁盘与内存优化 / 内核引导与快照 / 系统服务与定时任务 / 实时系统日志)**：磁盘/NVMe/UDisks2 + **物理盘 SMART/NVMe 健康与只读 `/etc/fstab` 检验** + 可视化 ZRAM 隔离 drop-in (`/etc/systemd/zram-generator.conf.d/50-niridesk.conf`) 与 `systemd-oomd`/`fstrim.timer` 维护开关 + 缓存清理；GRUB 生成菜单与可撤销的 `systemd-boot` 默认项 + Snapper 快照创建、差异预览、受管文件恢复与个人转储检查；User+System Polkit Systemd 管理 + **User+System `.timer` 定时任务管理与立即触发** + `systemd-analyze` 启动分析；`journalctl` 实时日志。
+     - **Domain 7 (`StorageServices`，4 分段子标签：磁盘与内存优化 / 内核引导与快照 / 系统服务与定时任务 / 实时系统日志)**：磁盘/NVMe/UDisks2 + **物理盘 SMART/NVMe 健康与只读 `/etc/fstab` 检验** + 可视化 ZRAM 隔离 drop-in (`/etc/systemd/zram-generator.conf.d/50-niridesk.conf`) 与 内存回收与定期整理的运行和开机状态 + 缓存清理；GRUB 生成菜单与可撤销的 `systemd-boot` 默认项 + Snapper 快照创建、差异预览、受管文件恢复与个人转储检查；User+System Polkit Systemd 管理 + **User+System `.timer` 定时任务管理与立即触发** + `systemd-analyze` 启动分析；`journalctl` 实时日志。
      - **Domain 8 (`PackagesSecurity`)**。五个子页分别管理商店、软件仓库与更新、已装软件与登录自启、防火墙与端口、容器与虚拟化。桌面应用的启动、硬件偏好、自启开关和所属包操作共用一个入口，Flatpak 沙箱权限和容器生命周期由各自的后端处理。软件变更的安全边界见第 7 节，应用、网络和容器的操作范围见第 14 节。
      - **Domain 9 (`NotificationsKeybinds`，3 分段子标签：通知规则与历史 / 快捷键管理与矩阵 / 应用窗口规则)**：单应用通知正则/紧急度规则 CRUD、**SQLite 通知历史与实时测试通知发送**、可视化自定义 Niri 快捷键管理器（冲突检测后隔离写回 `conf/custom-binds.kdl`）、可搜索全局快捷键矩阵、**可视化 Niri 应用窗口规则构建器（校验后隔离写入 `conf/custom-window-rules.kdl`）**。
      - **Domain 10 (`ConfigsAudit`，4 分段子标签：内核与模块调优 / 全系统配置编辑 / 健康体检与 Pacnew / 备份与出厂重置)**：虚拟内存和透明大页分开管理当前值与启动策略，软件包选项和镜像分开审阅 + 零子进程 `/proc/modules` 浏览器与隔离 `modules-load.d`/`modprobe.d` 黑名单治理 + **隔离用户会话环境变量编辑器 (`~/.config/environment.d/61-niridesk-user-env.conf`)**；全 OS 三分类配置编辑器（全面纳管 Wave 1–6 隔离 drop-in，含 Polkit 编辑 `/etc`、统一 Diff、校验、备份与撤销）；深化 Layer 6/7 的 7 层健康体检 + Arch `.pacnew`/`.pacsave` 元数据统计、按需比较和受管增补；KDL 快照、两步出厂恢复、本地 `.bak` 归档浏览清理与 **防 Tar-Slip 便携式 `.tar.gz` 跨机迁移配置包导出/预览/导入**。
@@ -140,7 +140,8 @@ Stage 直接使用协议与文件库。Wayland 的剪贴板和空闲工作线程
 - 本地安装与全系统更新分开。普通安装要求数据库可用、目标尚未安装且无已知待更新项。系统更新单独审阅，检查结果仅作参考。若用户选择快照，先验证[根卷与创建回执](#21-快照与崩溃转储)，失败即停止。该快照与包管理事务各自授权，更新失败时保留快照编号。
 - 移除前验证软件包和依赖，检查受保护组件及已安装的内核。由桌面文件发起时还要确认文件归属和同一包提供的其他入口。孤立依赖仅移除选定且仍为孤立的包。缓存清理依赖可选的 `paccache`，显示试算结果并在提交前复查，最终由工具按保留策略计算。
 - 外部包的本地清单与远端结果分离。用户勾选并确认的包名才交给 AUR 查询。社区搜索默认关闭。安装构建助手前可审阅源文件，批准后才在独立目录重建已审阅的内容。第三方构建脚本仍以当前用户权限执行，构建与授权保留交互。审阅不能证明第三方代码可信。
-- 自启编辑遵守 XDG 搜索顺序。系统项以用户级覆盖文件屏蔽，已有自定义项仅修改必要字段。撤销前比较写入后的版本，遇到外部编辑保留现场。单项快照与软件包安装、移除、系统快照彼此独立。
+- 登录自启按 [XDG 查找顺序](https://specifications.freedesktop.org/autostart/latest/) 找到第一个有效来源，区分大小写。应用操作还要核对启动器优先级、文件版次、原始命令、工作目录和终端设置。仅同名或依赖文件位置、图标、翻译名称的命令不自动归给应用。独立规则仍可在登录列表里检查。
+- 只修改当前用户的覆盖项，保留手写部分。临时文件同步后再比较输入与来源，发布后检查合并结果。撤销若会重新显露系统规则，还要核实那一份规则。旧记录缺少来源依据时只容许不依赖系统条目的恢复。
 
 ## 8. 显示预览与撤销
 
@@ -183,9 +184,12 @@ Stage 直接使用协议与文件库。Wayland 的剪贴板和空闲工作线程
 ## 13. 服务和定时任务
 
 - 服务、定时任务和单应用控制共用预览。按管理范围和完整单元名合并已安装文件与运行状态。按需加载，搜索覆盖分页之外的条目。点击日志后按同一范围和单元发起新查询，切换筛选立即清除旧结果。
-- 应用页从真实启动器路径查询 [pacman 归属与文件清单](https://man.archlinux.org/man/pacman.8.en)。操作前、执行前和读回时分别核对实际定义、服务别名和包归属。用户覆盖、替换原文件和无法核验的补充项不能继承软件包权限。对系统服务，允许由管理员持有、不可由普通用户改写且与[管理器报告](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html)及合并定义一致的同名单元补充文件。确认框显示数量，“定义”可核对内容。
+- 应用页从真实启动器路径查询 [pacman 归属与文件清单](https://man.archlinux.org/man/pacman.8.en)。应用范围绑定当前启动器版次、包名和单元清单。授权后和撤销前再次核对归属。能启动定时任务的操作还要证明实际服务同属该包和管理范围。用户覆盖、替换原文件和无法核验的补充项不能继承软件包权限。对系统服务，允许由管理员持有、不可由普通用户改写且与[管理器报告](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html)及合并定义一致的同名单元补充文件。确认框显示数量，“定义”可核对内容。
 - 运行与自启独立。定时任务的“立即执行”核对管理器的目标和实际触发关系。操作前阻止受保护单元、待执行任务和作用不明的自启联动。通过 [systemctl 的自启查询](https://www.freedesktop.org/software/systemd/man/latest/systemctl.html) 比较预期链接和实际移除集合，保留自定义别名与手工链接。
-- 每个范围保留最近一次自启变更的撤销信息。提交前持锁复核，取消后恢复原记录。运行态逆操作只在原界面有效，不恢复进程内存，不重放一次性任务或重启。系统动作使用标准 Polkit。授权过程中仍可能有其他管理者修改状态，结果不明时只核对，不自动重发。
+- 用户服务由原会话管理。系统服务通过 Polkit 启动 `niridesk-admin`。`service-v1` 将调用者、动作、范围、文件及运行版本绑定到限时请求。助手就绪后，客户端再核对应用或维护条件，确认后助手在锁内重查来源、记录短期请求摘要并再次比较，最多派发一次。管理器执行和外部修改之间仍有竞争窗口，丢失回执或读回不符时禁止自动重发。
+- 一次性任务可能在读回前被回收，重新加载时默认的成功字段也不能证明命令执行过。仅在提交期间向已有管理器订阅对应单元的[属性变化](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.systemd1.html)，检查本次条件、主进程、单调时间及最终状态。条件未满足单独提示。其他记录缺失、多次激活或连接变化均不报成功。无需额外申请[引用单元的管理权限](https://github.com/systemd/systemd/blob/v263/src/core/dbus-unit.c#L664-L686)。
+- 每个范围只保存最近一次自启变更的撤销信息。持锁复核，取消后恢复原记录。运行态撤销只在原界面有效，不能恢复进程内存、已丢弃的数据或重放已结束的任务。
+- 维护页独立显示内存回收和定期整理的运行与开机状态。内存回收服务和套接字联动，开机状态只读。停止服务后套接字仍可能唤起它。启动定时器可能补跑错过的整理，停止不会取消正在执行的任务。检查供应商文件、配套单元和竞争服务，无法证明来源时保持只读。
 
 ## 14. 应用、网络和容器的操作范围
 

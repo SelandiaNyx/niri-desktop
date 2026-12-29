@@ -9,7 +9,7 @@
 //!   - User overrides shadow system keys without mutating `/etc/xdg/autostart`.
 //!   - Every returned `name`, `comment`, `icon`, and `exec` is sanitized against control, NUL,
 //!     and Unicode Bidi characters; entries whose `Exec` is empty after sanitization are skipped.
-//!   - All writes go through symlink-rejecting atomic rename (`io_and_paths::atomic_write_file`).
+//!   - All writes go through symlink-rejecting atomic rename (`managed_file::replace`).
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -17,16 +17,18 @@ use std::path::{Path, PathBuf};
 
 use niridesk_ipc::UiLocale;
 
+use super::evidence::{Receipt, Review, Source, conflict};
 use super::ini_codec::{
     checked_fields, fields_enabled_state, parse_desktop_entry_fields,
     render_new_autostart_desktop_file, resolve_localized_field, upsert_desktop_autostart_flags,
 };
 use super::io_and_paths::{
     collect_autostart_desktop_ids, default_system_autostart_dir, default_user_autostart_dir,
-    read_bounded_desktop_file, sanitize_desktop_value, validate_desktop_id,
+    sanitize_desktop_value,
 };
+use super::transaction::{Expected, Target};
 use super::{AutostartEntry, AutostartRestriction, transaction};
-use crate::apps_and_store::DesktopAppEntry;
+use crate::apps_and_store::{DesktopAppEntry, xdg_application_dirs};
 use crate::system_ops::SystemOpsError;
 
 /// Scan and merge XDG autostart entries across `system_dir` and `user_dir` using the active
@@ -46,14 +48,6 @@ fn system_dirs() -> Vec<PathBuf> {
     } else {
         dirs
     }
-}
-
-/// XDG resolution is by *file*, never by key. A bad higher-priority file must not
-/// silently expose an unrelated command from the next directory.
-fn system_path(dirs: &[PathBuf], id: &str) -> Option<PathBuf> {
-    dirs.iter().map(|dir| dir.join(id)).find(|path| {
-        !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-    })
 }
 
 pub fn scan_autostart_entries() -> Vec<AutostartEntry> {
@@ -84,30 +78,25 @@ pub(super) fn scan(dirs: &[PathBuf], user_dir: &Path, locale: &str) -> Vec<Autos
 
     let mut out = Vec::new();
     for desktop_id in ids {
-        let sys_path = system_path(dirs, &desktop_id);
-        let sys_fields = sys_path
-            .as_deref()
-            .and_then(read_bounded_desktop_file)
-            .and_then(|raw| parse_desktop_entry_fields(&raw));
+        let system = Source::system(dirs, &desktop_id);
+        let provider = system.as_ref().ok().and_then(Option::as_ref);
+        let sys_fields = provider.and_then(|s| parse_desktop_entry_fields(&s.text));
         let user_path = user_dir.join(&desktop_id);
-        let mut linked = false;
-        let user_fields = if user_dir.as_os_str().is_empty() {
+        let user = if user_dir.as_os_str().is_empty() {
             None
         } else {
-            match fs::symlink_metadata(&user_path) {
-                Ok(meta) => {
-                    linked = meta.is_symlink();
-                    let Some(fields) = read_bounded_desktop_file(&user_path)
-                        .and_then(|raw| parse_desktop_entry_fields(&raw))
-                    else {
-                        continue;
-                    };
-                    Some(fields)
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            match Source::read(user_path.clone()) {
+                Ok(user) => user,
                 Err(_) => continue,
             }
         };
+        let linked = user.as_ref().is_some_and(|s| s.linked);
+        let user_fields = user
+            .as_ref()
+            .and_then(|s| parse_desktop_entry_fields(&s.text));
+        if user.is_some() && user_fields.is_none() {
+            continue;
+        }
         let Some(active) = user_fields.as_ref().or(sys_fields.as_ref()) else {
             continue;
         };
@@ -145,14 +134,30 @@ pub(super) fn scan(dirs: &[PathBuf], user_dir: &Path, locale: &str) -> Vec<Autos
         let is_system_provided = sys_fields.is_some();
         let user_override_path =
             (is_system_provided && user_fields.is_some()).then(|| user_path.clone());
-        let source_path = sys_path.filter(|_| is_system_provided).unwrap_or(user_path);
+        let source_path = provider
+            .filter(|_| is_system_provided)
+            .map_or_else(|| user_path.clone(), |s| s.path.clone());
+        let image = user.as_ref().and_then(Source::user_image);
+        // Display even untrusted or malformed rows, but never grant a command match or
+        // an undo capability based on lossy display fields.
+        let mut review = if !user_dir.is_absolute() || (user.is_some() && image.is_none()) {
+            None
+        } else {
+            Review::capture(&user_path, image.as_ref(), provider)
+                .ok()
+                .flatten()
+        };
+        if let Some(review) = &mut review {
+            review.undo = transaction::undo_key(user_dir, &desktop_id, &image, &system);
+        }
         let restriction = if linked {
             Some(AutostartRestriction::LinkedFile)
         } else {
             login_restriction(fields, &desktop)
         };
         out.push(AutostartEntry {
-            can_undo: transaction::can_undo(user_dir, &desktop_id),
+            can_undo: review.as_ref().is_some_and(|r| r.undo.is_some()),
+            review,
             restriction,
             desktop_id,
             name,
@@ -214,7 +219,7 @@ const MASK: &str =
 
 /// Only remove a minimal mask. A file containing custom keys, comments or extra sections
 /// is not disposable, even when the user did not give it an Exec key.
-fn is_mask(raw: &str) -> bool {
+pub(super) fn is_mask(raw: &str) -> bool {
     let mut fields = raw.lines().map(str::trim).filter(|s| !s.is_empty());
     fields.clone().any(|s| s == "Hidden=true")
         && fields.all(|s| {
@@ -228,9 +233,9 @@ fn is_mask(raw: &str) -> bool {
         })
 }
 
-fn plan_update(
+pub(super) fn plan_update(
     current: Option<&str>,
-    sys_path: Option<&Path>,
+    system: Option<&str>,
     enabled: bool,
     app: Option<&DesktopAppEntry>,
 ) -> Result<Option<String>, SystemOpsError> {
@@ -251,13 +256,8 @@ fn plan_update(
             return Ok(Some(raw.to_owned()));
         }
     }
-    if let Some(path) = sys_path {
-        let sys = crate::fs_safe::read_string_bounded_strict(
-            path,
-            super::MAX_AUTOSTART_FILE_BYTES,
-            false,
-        )?;
-        let fields = checked_fields(&sys)?;
+    if let Some(sys) = system {
+        let fields = checked_fields(sys)?;
         if !fields.contains_key("Exec") {
             return Err(invalid());
         }
@@ -265,7 +265,7 @@ fn plan_update(
             return Ok(None);
         }
         if enabled {
-            return Ok(Some(upsert_desktop_autostart_flags(&sys, false, true)));
+            return Ok(Some(upsert_desktop_autostart_flags(sys, false, true)));
         }
         return Ok(Some(MASK.to_owned()));
     }
@@ -284,16 +284,17 @@ fn set_in_dirs(
     app: Option<&DesktopAppEntry>,
     dirs: &[PathBuf],
     user: &Path,
+    launchers: &[PathBuf],
 ) -> Result<bool, SystemOpsError> {
-    validate_desktop_id(id)?;
-    if app.is_some_and(|app| app.desktop_id != id) || dirs.iter().any(|dir| dir == user) {
-        return Err(SystemOpsError::Validation(
-            "mismatched autostart target".into(),
-        ));
+    Target {
+        id,
+        dirs,
+        user,
+        app,
+        launchers,
+        expected: Expected::Latest,
     }
-    transaction::update(user, id, |current| {
-        plan_update(current, system_path(dirs, id).as_deref(), enabled, app)
-    })?;
+    .set(enabled)?;
     Ok(enabled)
 }
 
@@ -304,12 +305,20 @@ pub fn set_app_autostart_in(
     system_autostart_dir: &Path,
     user_autostart_dir: &Path,
 ) -> Result<bool, SystemOpsError> {
+    // Isolated caller supplies its own trees. Never consult the session's global
+    // launcher roots from the explicit-directory variant.
+    let launchers: Vec<_> = app_entry
+        .and_then(|app| app.desktop_path.parent())
+        .map(Path::to_path_buf)
+        .into_iter()
+        .collect();
     set_in_dirs(
         desktop_id,
         enabled,
         app_entry,
         &[system_autostart_dir.to_path_buf()],
         user_autostart_dir,
+        &launchers,
     )
 }
 
@@ -324,14 +333,81 @@ pub fn set_app_autostart(
         app_entry,
         &system_dirs(),
         &default_user_autostart_dir()?,
+        &xdg_application_dirs(),
     )
 }
 
 /// Restore the exact prior user file (or absence) only if the last write is still current.
-pub fn undo_app_autostart_in(desktop_id: &str, user_dir: &Path) -> Result<(), SystemOpsError> {
-    transaction::undo(user_dir, desktop_id)
+pub fn undo_app_autostart_in(
+    desktop_id: &str,
+    system_dir: &Path,
+    user_dir: &Path,
+) -> Result<(), SystemOpsError> {
+    Target {
+        id: desktop_id,
+        dirs: &[system_dir.to_path_buf()],
+        user: user_dir,
+        app: None,
+        launchers: &[],
+        expected: Expected::Latest,
+    }
+    .undo()
+    .map(|_| ())
 }
 
 pub fn undo_app_autostart(desktop_id: &str) -> Result<(), SystemOpsError> {
-    undo_app_autostart_in(desktop_id, &default_user_autostart_dir()?)
+    Target {
+        id: desktop_id,
+        dirs: &system_dirs(),
+        user: &default_user_autostart_dir()?,
+        app: None,
+        launchers: &[],
+        expected: Expected::Latest,
+    }
+    .undo()
+    .map(|_| ())
+}
+
+impl AutostartEntry {
+    /// Both views pass the row that was actually displayed. A stale scan must never
+    /// apply its switch to another command that appeared under the same filename.
+    pub fn set_reviewed(
+        &self,
+        enabled: bool,
+        app: Option<&DesktopAppEntry>,
+    ) -> Result<Receipt, SystemOpsError> {
+        Target {
+            id: &self.desktop_id,
+            dirs: &system_dirs(),
+            user: &default_user_autostart_dir()?,
+            app,
+            launchers: &xdg_application_dirs(),
+            expected: Expected::Seen(self.review.as_ref().ok_or_else(conflict)?),
+        }
+        .set(enabled)
+    }
+
+    pub fn undo_reviewed(&self, app: Option<&DesktopAppEntry>) -> Result<Receipt, SystemOpsError> {
+        Target {
+            id: &self.desktop_id,
+            dirs: &system_dirs(),
+            user: &default_user_autostart_dir()?,
+            app,
+            launchers: &xdg_application_dirs(),
+            expected: Expected::Seen(self.review.as_ref().ok_or_else(conflict)?),
+        }
+        .undo()
+    }
+
+    pub fn create_for(app: &DesktopAppEntry) -> Result<Receipt, SystemOpsError> {
+        Target {
+            id: &app.desktop_id,
+            dirs: &system_dirs(),
+            user: &default_user_autostart_dir()?,
+            app: Some(app),
+            launchers: &xdg_application_dirs(),
+            expected: Expected::Absent,
+        }
+        .set(true)
+    }
 }

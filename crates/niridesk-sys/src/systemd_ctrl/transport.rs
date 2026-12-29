@@ -4,65 +4,13 @@
 
 use std::time::Duration;
 
-use thiserror::Error;
 use tokio::process::Command;
 
 use crate::cmd_env::{SessionEnvScope, sanitized_system_command};
-use crate::polkit::{PkexecError, run_command_output_bounded_async, run_pkexec_strict_async};
-use crate::system_ops::{SystemOpsError, SystemdUnitAction};
+use crate::polkit::{PkexecError, run_command_output_bounded_async, submit_service};
+use crate::system_ops::SystemOpsError;
 
-/// Keep the wire errors distinct for localized recovery. A nonzero exit or timeout
-/// does not imply the manager failed to change state. The transaction reads back either way.
-#[derive(Clone, Debug, PartialEq, Eq, Error)]
-pub enum ServiceError {
-    #[error("invalid or unsupported systemd unit name")]
-    Invalid,
-    #[error("choose a specific instance of this template")]
-    Template,
-    #[error("timer activation target is not a verified service")]
-    TimerTarget,
-    #[error("this name resolves to {0}")]
-    Alias(String),
-    #[error("refusing to interrupt a protected service or session")]
-    Protected,
-    #[error("the service manager rejected a manual operation")]
-    Manual,
-    #[error("this service cannot be enabled or disabled independently")]
-    Fixed,
-    #[error("the service is masked")]
-    Masked,
-    #[error("the unit file or its owner cannot be verified")]
-    Identity,
-    #[error("the service belongs to a different package or has a local override")]
-    Package,
-    #[error("a related unit or custom link would also be changed")]
-    Linked,
-    #[error("state or definition changed since review")]
-    Changed,
-    #[error("another job is in progress")]
-    Busy,
-    #[error("service manager still needs to reload the definition")]
-    Reload,
-    #[error("systemctl or pkexec is unavailable")]
-    Missing,
-    #[error("authorization was cancelled")]
-    Cancelled,
-    #[error("authorization failed or the helper could not be started")]
-    Denied,
-    #[error("service manager did not reply before the timeout")]
-    Timeout,
-    #[error("service information is incomplete or unreadable")]
-    Incomplete,
-    #[error("the service manager is unavailable")]
-    Unavailable,
-    #[error("the service operation failed")]
-    Failed,
-    #[error("the manager did not confirm the requested state")]
-    Unverified,
-    #[error("could not secure the undo snapshot")]
-    Snapshot,
-}
-
+pub use niridesk_config::services::ServiceError;
 impl From<ServiceError> for SystemOpsError {
     fn from(error: ServiceError) -> Self {
         use ServiceError::*;
@@ -89,16 +37,28 @@ impl From<PkexecError> for ServiceError {
     }
 }
 
-pub(super) const READ_LIMIT: usize = 1024 * 1024;
+pub(super) use niridesk_config::services::READ_LIMIT;
+
+pub(super) fn fixed(program: &'static str) -> Result<Command, ServiceError> {
+    niridesk_config::services::program_identity(program)?;
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .current_dir("/")
+        .env("PATH", "/usr/bin")
+        .env("LC_ALL", "C")
+        .env("NO_COLOR", "1")
+        .kill_on_drop(true);
+    Ok(command)
+}
 
 pub(super) fn command(user_scope: bool) -> Result<Command, ServiceError> {
-    let env = if user_scope {
-        SessionEnvScope::UserBus
-    } else {
-        SessionEnvScope::Minimal
-    };
-    let mut cmd = sanitized_system_command("systemctl", env).map_err(|_| ServiceError::Missing)?;
-    if user_scope {
+    if !user_scope {
+        return fixed(niridesk_config::services::SYSTEMCTL);
+    }
+    let mut cmd = sanitized_system_command("systemctl", SessionEnvScope::UserBus)
+        .map_err(|_| ServiceError::Missing)?;
+    {
         // systemctl cat resolves paths client-side, unlike the user manager's unit state.
         // Forward only validated XDG roots so the two see the same custom config.
         for (key, fallback) in [
@@ -157,18 +117,51 @@ pub(super) async fn bounded_read(
     }
 }
 
+fn service_error(error: PkexecError) -> ServiceError {
+    match error {
+        PkexecError::CommandFailed { code: 2, .. } => ServiceError::Missing,
+        PkexecError::CommandFailed { code: 4, .. } => ServiceError::Changed,
+        PkexecError::CommandFailed { code: 5, .. } => ServiceError::Denied,
+        PkexecError::CommandFailed { code: 6, .. } => ServiceError::Timeout,
+        PkexecError::CommandFailed { .. } | PkexecError::Io(_) => ServiceError::Unverified,
+        other => other.into(),
+    }
+}
+
 pub(super) async fn mutate(
-    unit: &str,
-    user: bool,
-    action: SystemdUnitAction,
+    plan: &super::ServicePlan,
+    gate: impl Future<Output = Result<(), ServiceError>> + Send,
 ) -> Result<(), ServiceError> {
-    let (_, args) = super::build_systemd_control_invocation(unit, user, action)
-        .map_err(|_| ServiceError::Protected)?;
-    if !user {
-        run_pkexec_strict_async(&args, Duration::from_secs(60), "systemd unit").await?;
+    if !plan.user_scope() {
+        use niridesk_config::services::Request;
+        let request = plan.authorize()?;
+        let ready = async {
+            if !request.timely(Request::tick()) {
+                return Err(ServiceError::Changed);
+            }
+            // The common administrator channel allows five seconds from
+            // READY. Reserve a second for the commit prefix and EOF.
+            tokio::time::timeout(Duration::from_secs(4), gate)
+                .await
+                .map_err(|_| ServiceError::Timeout)??;
+            if !request.timely(Request::tick()) {
+                return Err(ServiceError::Changed);
+            }
+            Ok(())
+        };
+        let receipt = submit_service(&request, ready)
+            .await
+            .map_err(service_error)??;
+        if receipt != request.receipt() {
+            return Err(ServiceError::Unverified);
+        }
     } else {
+        // Session jobs stay in the user's own manager. They never pass
+        // through the system helper, even for a package-owned unit.
+        let args = niridesk_config::services::control_arguments(plan.unit(), true, plan.action())?;
         let mut cmd = command(true)?;
         cmd.args(args);
+        gate.await?;
         let out = run_command_output_bounded_async(
             cmd,
             Duration::from_secs(20),

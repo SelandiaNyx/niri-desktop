@@ -8,12 +8,12 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_sys::{
-    ServiceOutcome, ServicePlan, SystemdUnitAction, apply_service_action,
-    prepare_package_service_action, prepare_service_action, prepare_service_enablement,
-    prepare_service_undo, prepare_timer_run,
+    ServiceError, ServiceOutcome, ServicePlan, SystemdUnitAction, apply_service_action,
+    prepare_service_action, prepare_service_enablement, prepare_service_undo, prepare_timer_run,
 };
 
 use super::super::{confirm_destructive_with_cancel, confirm_suggested};
+use super::catalog::Source;
 use super::copy::{error_text, review, status_text};
 use super::units_card::View;
 
@@ -23,6 +23,50 @@ pub(super) enum Intent {
     Startup,
     RunTimer,
     UndoStartup,
+}
+
+impl Source {
+    async fn prepare(
+        &self,
+        unit: &str,
+        user: bool,
+        intent: Intent,
+    ) -> Result<ServicePlan, ServiceError> {
+        match self {
+            Self::Package(scope) => match intent {
+                Intent::Action(action) => scope.prepare_action(unit, user, Some(action)).await,
+                Intent::Startup => scope.prepare_action(unit, user, None).await,
+                Intent::UndoStartup => scope.prepare_undo(unit, user).await,
+                // Running a job grants control of a different unit. The global
+                // timer flow remains separate from a package-scoped review.
+                Intent::RunTimer => Err(ServiceError::TimerTarget),
+            },
+            #[cfg(test)]
+            Self::Preview { .. } => Err(ServiceError::Package),
+            Self::Services | Self::Timers => match intent {
+                Intent::Action(action) => prepare_service_action(unit, user, action).await,
+                Intent::Startup => prepare_service_enablement(unit, user, None).await,
+                Intent::RunTimer if matches!(self, Self::Timers) => {
+                    prepare_timer_run(unit, user).await
+                }
+                Intent::RunTimer => Err(ServiceError::TimerTarget),
+                Intent::UndoStartup => prepare_service_undo(unit, user).await,
+            },
+        }
+    }
+
+    async fn submit(self, plan: ServicePlan) -> ServiceOutcome {
+        match self {
+            Self::Package(scope) => scope.apply(plan).await,
+            #[cfg(test)]
+            Self::Preview { .. } => ServiceOutcome {
+                result: Err(ServiceError::Package),
+                after: None,
+                undo: None,
+            },
+            Self::Services | Self::Timers => apply_service_action(plan).await,
+        }
+    }
 }
 
 impl View {
@@ -59,24 +103,10 @@ impl View {
             "Checking identity and current state…",
         ));
         let weak = Rc::downgrade(self);
-        let package = self.source.package().map(str::to_owned);
+        let source = self.source.clone();
         self.coord.spawn_scoped(
             &self.runtime,
-            async move {
-                match intent {
-                    Intent::Action(action) => match package {
-                        Some(pkg) => {
-                            prepare_package_service_action(&pkg, &unit, user, action).await
-                        }
-                        None => prepare_service_action(&unit, user, action).await,
-                    },
-                    Intent::Startup => {
-                        prepare_service_enablement(&unit, user, package.as_deref()).await
-                    }
-                    Intent::RunTimer => prepare_timer_run(&unit, user).await,
-                    Intent::UndoStartup => prepare_service_undo(&unit, user).await,
-                }
-            },
+            async move { source.prepare(&unit, user, intent).await },
             move |result| {
                 let Some(view) = weak.upgrade() else {
                     return;
@@ -183,14 +213,32 @@ impl View {
                 plan.action(),
                 SystemdUnitAction::Start | SystemdUnitAction::Restart
             );
-        self.coord
-            .spawn_scoped(&self.runtime, apply_service_action(plan), move |outcome| {
+        let loc = self.loc;
+        let feedback = self.coord.feedback();
+        self.coord.spawn_scoped(
+            &self.runtime,
+            self.source.clone().submit(plan),
+            move |outcome| {
                 drop(notice);
                 let _hold = hold;
                 if let Some(view) = weak.upgrade() {
                     view.finish(&unit, &before, oneshot, outcome);
+                } else {
+                    // The user may close an app sheet while authorization is pending.
+                    // Keep the observed result visible in the same window generation.
+                    let result = match outcome.result {
+                        Ok(()) => tr(loc, "已核实结果。", "Result verified.").to_owned(),
+                        Err(error) => error_text(&error, loc),
+                    };
+                    let after = outcome
+                        .after
+                        .as_ref()
+                        .map(|v| status_text(v, loc))
+                        .unwrap_or_else(|| tr(loc, "无法确认", "Unconfirmed").to_owned());
+                    feedback.toast(&format!("{unit} · {before} → {after}\n{result}"));
                 }
-            });
+            },
+        );
     }
 
     fn finish(self: &Rc<Self>, unit: &str, before: &str, oneshot: bool, outcome: ServiceOutcome) {
@@ -208,7 +256,20 @@ impl View {
                     tr(loc, "已核实结果。", "Result verified.").to_owned()
                 }
             }
-            Err(error) => error_text(&error, loc),
+            Err(error) => {
+                if matches!(
+                    error,
+                    ServiceError::Changed | ServiceError::Package | ServiceError::TimerTarget
+                ) && self
+                    .undo
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|undo| undo.unit() == unit)
+                {
+                    self.undo.borrow_mut().take();
+                }
+                error_text(&error, loc)
+            }
         };
         self.set_busy(false);
         self.message(&format!("{unit} · {before} → {observed}\n{result}"));

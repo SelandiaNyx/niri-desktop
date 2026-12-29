@@ -30,7 +30,6 @@ pub(in crate::domains::packages_security::installed_autostart) fn populate_autos
 ) {
     let entries = shared.autostart.entries.borrow();
     let desktop_apps = shared.library.apps.borrow();
-    let app_index = shared.app_index.borrow();
 
     let matched = filter_and_sort_autostart_entries(&entries, state.query);
     let total = matched.len();
@@ -67,7 +66,7 @@ pub(in crate::domains::packages_security::installed_autostart) fn populate_autos
         row.add_css_class("nd-row");
         row.add_css_class("compact");
 
-        let resolved_icon = resolve_autostart_icon(entry, &desktop_apps, &app_index);
+        let resolved_icon = resolve_autostart_icon(entry, &desktop_apps);
         let icon_w = app_icon_widget(
             resolved_icon.as_deref(),
             "application-x-executable-symbolic",
@@ -100,12 +99,15 @@ pub(in crate::domains::packages_security::installed_autostart) fn populate_autos
         col.append(&sub_lbl);
         row.append(&col);
 
-        let origin_badge = if let Some(reason) = entry.restriction {
-            let b = gtk4::Label::new(Some(restriction_caption(reason, locale)));
+        let warning = entry.restriction.map(|reason| restriction_caption(reason, locale)).or_else(|| {
+            entry.review.is_none().then(|| super::super::autostart_controls::unverified_text(locale))
+        });
+        let origin_badge = if let Some(warning) = warning {
+            let b = gtk4::Label::new(Some(warning));
             b.add_css_class("nd-badge");
             b.add_css_class("nd-badge-warn");
             configure_ellipsize(&b, 18);
-            b.set_tooltip_text(Some(restriction_caption(reason, locale)));
+            b.set_tooltip_text(Some(warning));
             b
         } else if entry.user_override_path.is_some() {
             let b = gtk4::Label::new(Some(tr(locale, "个人覆盖", "Override")));

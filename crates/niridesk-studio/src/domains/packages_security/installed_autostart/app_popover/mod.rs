@@ -5,8 +5,8 @@
 mod autostart_section;
 mod cpu_section;
 mod package_section;
-mod services;
 mod sanitize;
+mod services;
 #[cfg(test)]
 mod tests;
 
@@ -61,7 +61,7 @@ pub(in crate::domains::packages_security) fn manage_button(
                 // Window and package information arrives asynchronously. Reserve
                 // room so a button cannot move under the pointer during a click.
                 dialog.set_content_height(492);
-                build_app_controls(local, &shared, &hooks, &coord)
+                build_app_controls(local, &shared, &hooks, &coord, dialog)
             },
         );
     });
@@ -73,6 +73,7 @@ fn build_app_controls(
     shared: &AppControlShared,
     hooks: &DomainSyncHooks,
     coord: &DomainCoordinator,
+    dialog: &libadwaita::Dialog,
 ) -> gtk4::Box {
     let (app, rt, loc) = (&controls.app, &controls.rt, controls.loc);
 
@@ -126,7 +127,9 @@ fn build_app_controls(
     root.append(&tabs.container);
     let overview = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     overview.append(&controls.windows());
-    overview.append(&build_autostart_section(controls, &app_title, shared));
+    overview.append(&build_autostart_section(
+        controls, &app_title, shared, coord, dialog,
+    ));
     overview.append(&package_section::build(
         &app.desktop_path,
         shared,
@@ -151,7 +154,7 @@ fn build_app_controls(
     tools.add_css_class("nd-inset");
     settings.append(&tools);
     pages.add_named(&settings, Some("settings"));
-    let services = services::build(&app.desktop_path, rt, coord, loc);
+    let services = services::build(app, rt, coord, loc);
     pages.add_named(&services, Some("services"));
     root.append(&pages);
     root.append(&controls.history());

@@ -27,13 +27,23 @@ pub(in crate::domains::storage_services) fn append_schedule(
 ) {
     if has_target_unit(&timer.activates) {
         let target = sanitize_timer_text(&timer.activates, MAX_TIMER_UNIT_CHARS);
-        let text = format!("{} {target}", tr(locale, "关联服务", "Activation target"));
+        let text = format!("{} {target}", tr(locale, "触发目标", "Activation target"));
         let label = gtk4::Label::new(Some(&text));
         label.add_css_class("nd-caption");
         label.add_css_class("nd-user-content");
         label.set_xalign(0.0);
         label.set_tooltip_text(Some(&text));
         configure_ellipsize(&label, 54);
+        row.append(&label);
+    } else {
+        let label = gtk4::Label::new(Some(tr(
+            locale,
+            "未报告唯一触发目标。",
+            "No unique activation target was reported.",
+        )));
+        label.add_css_class("nd-caption");
+        label.set_xalign(0.0);
+        label.set_wrap(true);
         row.append(&label);
     }
     let (next, last) = format_timer_schedule_lines(timer, locale);

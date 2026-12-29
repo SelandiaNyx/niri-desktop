@@ -1,161 +1,346 @@
-//! Single-file XDG login transactions. The private .niridesk-undo directory is inside
-//! the chosen autostart directory, so snapshots never cross profiles or enter a system tree.
-//! Only validated desktop IDs select a file. A snapshot cannot supply a destination path.
-//! UI, discovery and INI parsing live in separate modules.
+//! Per-rule XDG login changes under one non-blocking user directory lock.
+//! Both the login file and its single undo record use descriptor-relative compare-and-swap.
+//! A saved record may identify a fallback but cannot choose a file to read or write.
 
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
+use niridesk_config::proof;
 use serde::{Deserialize, Serialize};
 
-use super::MAX_AUTOSTART_FILE_BYTES;
+use super::MAX_AUTOSTART_FILE_BYTES as LIMIT;
+use super::evidence::{
+    Receipt, Review, Source, confirm_launcher, conflict, depends_on_system, provider_key,
+};
 use super::ini_codec::checked_fields;
-use super::io_and_paths::{atomic_write_file, validate_desktop_id};
-use crate::fs_safe::{ensure_owned_private_dir, read_string_with_metadata_bounded_strict};
-use crate::managed_file::{DirectoryLock, Image, anchored, check_owner, open_dir, same_dir};
-use crate::system_ops::SystemOpsError;
+use super::io_and_paths::validate_desktop_id;
+use super::manager::plan_update;
+use crate::apps_and_store::DesktopAppEntry;
+use crate::fs_safe::ensure_owned_private_dir;
+use crate::managed_file::{
+    DirectoryLock, Image, anchored, open_dir, replace, replace_guarded, same_dir,
+};
+use crate::system_ops::SystemOpsError as Error;
 
 const UNDO_DIR: &str = ".niridesk-undo";
-// Two complete bounded UTF-8 files plus JSON escapes. Never read an unbounded backup.
-const MAX_RECORD_BYTES: usize = 12 * MAX_AUTOSTART_FILE_BYTES + 4096;
+// Two complete bounded UTF-8 files plus JSON escapes.
+const RECORD_LIMIT: usize = 12 * LIMIT + 4096;
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Change {
     desktop_id: String,
     before: Option<Image>,
     after: Option<Image>,
+    #[serde(default)]
+    provider: Option<String>,
 }
 
-fn conflict() -> SystemOpsError {
-    SystemOpsError::Validation("autostart changed since the last operation".into())
+fn raw(image: &Option<Image>) -> Option<&str> {
+    image.as_ref().map(|i| i.text.as_str())
 }
 
-fn read_image(path: &Path) -> io::Result<Option<Image>> {
-    Image::read(path, MAX_AUTOSTART_FILE_BYTES)
-}
-
-fn record_path(dir: &File, id: &str) -> PathBuf {
+fn record_name(id: &str) -> String {
     // Never leave a launchable .desktop file in the backup tree.
-    anchored(dir).join(Path::new(id).with_extension("json"))
+    format!("{}.json", id.strip_suffix(".desktop").unwrap_or(id))
 }
 
-fn read_change(dir: &File, id: &str) -> Result<Change, SystemOpsError> {
-    let (meta, raw) =
-        read_string_with_metadata_bounded_strict(&record_path(dir, id), MAX_RECORD_BYTES, true)?;
-    check_owner(&meta)?;
-    if meta.nlink() != 1 || meta.mode() & 0o7777 != 0o600 {
+fn read_record(backups: &File, name: &str) -> Result<Option<Image>, Error> {
+    let record = Image::read(&anchored(backups).join(name), RECORD_LIMIT)?;
+    if record.as_ref().is_some_and(|i| i.mode != 0o600) {
         return Err(conflict());
     }
-    let change: Change = serde_json::from_str(&raw)?;
-    if change.desktop_id != id || change.before == change.after {
-        return Err(conflict());
-    }
-    if let Some(image) = &change.before {
-        if image.mode & !0o755 != 0 || image.mode & 0o400 == 0 {
+    Ok(record)
+}
+
+impl Change {
+    fn parse(id: &str, record: &Option<Image>, current: &Option<Image>) -> Result<Self, Error> {
+        let item: Self = serde_json::from_str(raw(record).ok_or_else(conflict)?)?;
+        if item.desktop_id != id || item.before == item.after || &item.after != current {
             return Err(conflict());
         }
-        checked_fields(&image.text)?;
+        for image in item.before.iter().chain(&item.after) {
+            image.validate(LIMIT)?;
+            checked_fields(&image.text)?;
+        }
+        Ok(item)
     }
-    Ok(change)
-}
 
-/// An external edit invalidates just this entry's undo button, including across restarts.
-pub(super) fn can_undo(user: &Path, id: &str) -> bool {
-    let Ok(root) = open_dir(user) else {
-        return false;
-    };
-    let Ok(backups) = open_dir(&anchored(&root).join(UNDO_DIR)) else {
-        return false;
-    };
-    let Ok(change) = read_change(&backups, id) else {
-        return false;
-    };
-    read_image(&anchored(&root).join(id)).is_ok_and(|image| image == change.after)
-}
-
-fn lock_user_dir(user: &Path) -> Result<DirectoryLock, SystemOpsError> {
-    if !user.is_absolute() {
-        return Err(SystemOpsError::Validation(
-            "expected absolute autostart directory".into(),
-        ));
+    fn uses_provider(&self) -> bool {
+        depends_on_system(self.before.as_ref()) || depends_on_system(self.after.as_ref())
     }
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(user)?;
-    let root = open_dir(user)?;
-    // Serialize cooperating Studio instances without ever waiting on a suspended writer.
-    Ok(DirectoryLock::acquire(root)?)
+
+    fn validate(&self, path: &Path, system: Option<&Source>) -> Result<(), Error> {
+        // Legacy records can still restore self-contained files. They provide no
+        // evidence about which system file would be exposed by removing a mask.
+        let key = self.uses_provider().then(|| provider_key(path, system));
+        if self.provider != key {
+            return Err(conflict());
+        }
+        if self.before.is_none() && system.is_none() {
+            // Undoing a new application entry removes it, never installs a command.
+            return Ok(());
+        }
+        // Undo can only restore the exact inverse of a supported change. A replaced
+        // journal must not be able to supply an unrelated command or action section.
+        let mode = self.before.as_ref().map_or(0o600, |i| i.mode);
+        let possible = [false, true].into_iter().any(|enabled| {
+            plan_update(
+                raw(&self.before),
+                system.map(|s| s.text.as_str()),
+                enabled,
+                None,
+            )
+            .is_ok_and(|text| text.map(|text| Image { text, mode }) == self.after)
+        });
+        if !possible {
+            return Err(conflict());
+        }
+        Ok(())
+    }
 }
 
-fn replace(
-    root: &File,
-    id: &str,
-    expected: &Option<Image>,
-    desired: &Option<Image>,
-) -> Result<(), SystemOpsError> {
-    crate::managed_file::replace(root, id, MAX_AUTOSTART_FILE_BYTES, expected, desired).map_err(
-        |err| {
-            if err.kind() == io::ErrorKind::AlreadyExists {
-                conflict()
-            } else {
-                err.into()
-            }
-        },
-    )
-}
-
-/// A missing image represents absence, not an empty desktop file. This lets Undo remove a
-/// newly created user file or bring back a previous mask exactly, including its permissions.
-pub(super) fn update(
+pub(super) fn undo_key(
     user: &Path,
     id: &str,
-    plan: impl FnOnce(Option<&str>) -> Result<Option<String>, SystemOpsError>,
-) -> Result<(), SystemOpsError> {
-    validate_desktop_id(id)?;
-    let root = lock_user_dir(user)?;
-    let before = read_image(&anchored(&root).join(id))?;
-    let text = plan(before.as_ref().map(|image| image.text.as_str()))?;
-    if let Some(raw) = &text {
-        checked_fields(raw)?;
-    }
-    let after = text.map(|text| Image {
-        text,
-        mode: before.as_ref().map_or(0o600, |image| image.mode),
-    });
-    if before == after {
-        return Ok(());
-    }
-
-    let backup_dir = anchored(&root).join(UNDO_DIR);
-    ensure_owned_private_dir(&backup_dir)?;
-    let backups = open_dir(&backup_dir)?;
-    let change = Change {
-        desktop_id: id.to_owned(),
-        before,
-        after,
+    current: &Option<Image>,
+    system: &io::Result<Option<Source>>,
+) -> Option<String> {
+    let root = open_dir(user).ok()?;
+    let backups = open_dir(&anchored(&root).join(UNDO_DIR)).ok()?;
+    let record = read_record(&backups, &record_name(id)).ok()?;
+    let change = Change::parse(id, &record, current).ok()?;
+    let provider = if change.uses_provider() {
+        system.as_ref().ok()?.as_ref()
+    } else {
+        None
     };
-    let record = serde_json::to_vec(&change)?;
-    atomic_write_file(&record_path(&backups, id), &record, 0o600)?;
-    if !same_dir(&root, user)? {
-        return Err(conflict());
-    }
-    replace(&root, id, &change.before, &change.after)
+    change.validate(&user.join(id), provider).ok()?;
+    Some(proof::content(id, raw(&record)))
 }
 
-pub(super) fn undo(user: &Path, id: &str) -> Result<(), SystemOpsError> {
-    validate_desktop_id(id)?;
-    let root = lock_user_dir(user)?;
-    let backups = open_dir(&anchored(&root).join(UNDO_DIR))?;
-    let change = read_change(&backups, id)?;
-    if !same_dir(&root, user)? {
-        return Err(conflict());
+pub(super) enum Expected<'a> {
+    /// Explicit, synchronous list API without a cached screen.
+    Latest,
+    Absent,
+    Seen(&'a Review),
+}
+
+pub(super) struct Target<'a> {
+    pub id: &'a str,
+    pub dirs: &'a [PathBuf],
+    pub user: &'a Path,
+    pub launchers: &'a [PathBuf],
+    pub app: Option<&'a DesktopAppEntry>,
+    pub expected: Expected<'a>,
+}
+
+impl Target<'_> {
+    fn lock(&self) -> Result<DirectoryLock, Error> {
+        validate_desktop_id(self.id)?;
+        if !self.user.is_absolute()
+            || self.app.is_some_and(|app| app.desktop_id != self.id)
+            || self.dirs.iter().any(|d| !d.is_absolute() || d == self.user)
+        {
+            return Err(conflict());
+        }
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(self.user)?;
+        let root = DirectoryLock::acquire(open_dir(self.user)?)?;
+        self.distinct(&root)?;
+        Ok(root)
     }
-    replace(&root, id, &change.after, &change.before)?;
-    // The content comparison already invalidates the record. A cleanup failure cannot turn
-    // a successful restoration into a reported failure that invites a second write.
-    let _ = fs::remove_file(record_path(&backups, id));
-    Ok(())
+
+    fn distinct(&self, root: &File) -> Result<(), Error> {
+        let m = root.metadata()?;
+        if !same_dir(root, self.user)?
+            || self.dirs.iter().any(|dir| {
+                fs::metadata(dir).is_ok_and(|s| (m.dev(), m.ino()) == (s.dev(), s.ino()))
+            })
+        {
+            return Err(conflict());
+        }
+        Ok(())
+    }
+
+    fn check_app(&self, review: Option<&Review>) -> Result<Option<String>, Error> {
+        if let Some(app) = self.app {
+            if review.is_some_and(|r| !r.matches(app)) {
+                return Err(conflict());
+            }
+            return confirm_launcher(self.id, &self.user.join(self.id), app, self.launchers)
+                .map(Some);
+        }
+        Ok(None)
+    }
+
+    fn check_provider(&self, key: Option<&str>) -> Result<(), Error> {
+        if let Some(expected) = key {
+            let provider = Source::system(self.dirs, self.id)?;
+            if expected != provider_key(&self.user.join(self.id), provider.as_ref()) {
+                return Err(conflict());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set(&self, enabled: bool) -> Result<Receipt, Error> {
+        self.apply(Some(enabled), || {})
+    }
+
+    pub fn undo(&self) -> Result<Receipt, Error> {
+        self.apply(None, || {})
+    }
+
+    // None means restore the reviewed backup. A test can simulate an outside writer
+    // after the backup is durable but before the final source and compare checks.
+    pub(super) fn apply(
+        &self,
+        enable: Option<bool>,
+        before_commit: impl FnOnce(),
+    ) -> Result<Receipt, Error> {
+        let root = self.lock()?;
+        let path = self.user.join(self.id);
+        let target = anchored(&root).join(self.id);
+        let current = Image::read(&target, LIMIT)?;
+        let backup_dir = anchored(&root).join(UNDO_DIR);
+        let name = record_name(self.id);
+        let prior = if enable.is_none() {
+            let dir = open_dir(&backup_dir)?;
+            let record = read_record(&dir, &name)?;
+            Some((dir, record))
+        } else {
+            None
+        };
+        let undo = prior
+            .as_ref()
+            .map(|(_, record)| Change::parse(self.id, record, &current))
+            .transpose()?;
+        let needs_system =
+            depends_on_system(current.as_ref()) || undo.as_ref().is_some_and(Change::uses_provider);
+        let system = if needs_system {
+            Source::system(self.dirs, self.id)?
+        } else {
+            None
+        };
+        let system = system.as_ref();
+        let seen = Review::capture(&path, current.as_ref(), system)?;
+        match self.expected {
+            Expected::Seen(row) => {
+                if seen.as_ref().is_none_or(|s| !s.same_version(row))
+                    || prior.as_ref().is_some_and(|(_, record)| {
+                        row.undo.as_ref() != Some(&proof::content(self.id, raw(record)))
+                    })
+                {
+                    return Err(conflict());
+                }
+            }
+            Expected::Absent if seen.is_some() => return Err(conflict()),
+            _ => {}
+        }
+        let launcher = self.check_app(seen.as_ref())?;
+
+        let (desired, provider, journal) = if let Some(change) = undo {
+            change.validate(&path, system)?;
+            (change.before, change.provider, None)
+        } else {
+            let text = plan_update(
+                raw(&current),
+                system.map(|s| s.text.as_str()),
+                enable.ok_or_else(conflict)?,
+                self.app,
+            )?;
+            let desired = text.map(|text| Image {
+                text,
+                mode: current.as_ref().map_or(0o600, |i| i.mode),
+            });
+            if desired == current {
+                // A no-op must not consume a previous Undo.
+                return Ok(Receipt {
+                    id: self.id.to_string(),
+                    expected: seen,
+                });
+            }
+            let provider = needs_system.then(|| provider_key(&path, system));
+            let change = Change {
+                desktop_id: self.id.to_owned(),
+                before: current.clone(),
+                after: desired.clone(),
+                provider: provider.clone(),
+            };
+            change.validate(&path, system)?;
+            let record = Image {
+                text: serde_json::to_string(&change)?,
+                mode: 0o600,
+            };
+            (desired, provider, Some(record))
+        };
+        let result = Review::capture(&path, desired.as_ref(), system)?;
+        if self.check_app(result.as_ref())? != launcher {
+            return Err(conflict());
+        }
+
+        let (backups, previous, journal) = if let Some((backups, record)) = prior {
+            (backups, None, record)
+        } else {
+            // A rejected rule or no-op does not create or alter a history directory.
+            ensure_owned_private_dir(&backup_dir)?;
+            let backups = open_dir(&backup_dir)?;
+            let previous = read_record(&backups, &name)?;
+            replace(&backups, &name, RECORD_LIMIT, &previous, &journal)?;
+            (backups, previous, journal)
+        };
+        let verify = || -> Result<(), Error> {
+            self.distinct(&root)?;
+            if !same_dir(&backups, &backup_dir)? || read_record(&backups, &name)? != journal {
+                return Err(conflict());
+            }
+            if self.check_app(result.as_ref())? != launcher {
+                return Err(conflict());
+            }
+            self.check_provider(provider.as_deref())
+        };
+        // Recheck selection *after* syncing staged content. Authorship of a new
+        // launcher or a newly-installed provider cannot be inferred from this file.
+        let mut rejected = None;
+        let commit = replace_guarded(&root, self.id, LIMIT, &current, &desired, || {
+            before_commit();
+            verify().map_err(|err| {
+                rejected = Some(err);
+                io::Error::from(io::ErrorKind::AlreadyExists)
+            })
+        });
+        if let Err(error) = commit {
+            // If publication failed before replacing the user's file, recover its
+            // previous undo record by CAS. Never erase another writer's new history.
+            if enable.is_some()
+                && Image::read(&target, LIMIT).is_ok_and(|v| v == current)
+                && replace(&backups, &name, RECORD_LIMIT, &journal, &previous).is_err()
+            {
+                return Err(Error::CommandFailed("autostart-history-changed".into()));
+            }
+            return Err(rejected.unwrap_or_else(|| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    conflict()
+                } else {
+                    error.into()
+                }
+            }));
+        }
+        if verify().is_err() || !Image::read(&target, LIMIT).is_ok_and(|v| v == desired) {
+            return Err(Error::CommandFailed("autostart-readback".into()));
+        }
+        if enable.is_none() {
+            // The record is already obsolete. Cleanup failure does not justify a retry.
+            let _ = replace(&backups, &name, RECORD_LIMIT, &journal, &None);
+        }
+        Ok(Receipt {
+            id: self.id.to_string(),
+            expected: result,
+        })
+    }
 }

@@ -58,6 +58,7 @@ use thiserror::Error;
 
 use crate::db::StoreError;
 
+pub(crate) use desktop_scanner::current_launcher;
 pub use desktop_scanner::{
     DesktopAppEntry, parse_desktop_entry_str, parse_xdg_exec_argv, scan_desktop_apps,
     scan_desktop_apps_in, xdg_application_dirs,

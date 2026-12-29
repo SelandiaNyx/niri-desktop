@@ -1,8 +1,8 @@
 //! Strict XDG/system path resolution, desktop ID validation, Bidi/control/NUL sanitization,
-//! and bounded/atomic file I/O helpers for `autostart::desktop_entries`.
+//! and bounded file reads for `autostart::desktop_entries`.
 //!
 //! - **What this file owns**: `default_{system,user}_autostart_dir`, `validate_desktop_id`,
-//!   `is_bidi_or_format_char`, `sanitize_desktop_value`, `atomic_write_file`,
+//!   `is_bidi_or_format_char`, `sanitize_desktop_value`,
 //!   `read_bounded_desktop_file`, and `collect_autostart_desktop_ids`.
 //! - **Explicitly does NOT own**: `[Desktop Entry]` INI parsing/rendering (`ini_codec.rs`) or
 //!   merge/toggle state transitions (`manager.rs`).
@@ -10,9 +10,9 @@
 //!   - User autostart dir resolves via `fs_safe::resolve_xdg_dir_strict` (absolute
 //!     `$XDG_CONFIG_HOME`, absolute `$HOME`, or `getpwuid_r` trusted `pw_dir`; never `/tmp`).
 //!   - Reads use `O_NONBLOCK` + descriptor `fstat` regular-file checks + 256 KiB ceiling via
-//!     `fs_safe::read_string_bounded_strict` (eliminating TOCTOU and FIFO hangs while allowing
+//!     `fs_safe::read_string_with_metadata_bounded_strict` (one file descriptor, including
 //!     legitimate Arch package symlinks in `/etc/xdg/autostart`).
-//!   - Writes use `fs_safe::atomic_write_bytes_strict` with `reject_symlink_target = true`.
+//!   - Publication belongs to `transaction.rs` via `managed_file::replace_guarded`.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -88,18 +88,13 @@ pub(super) fn sanitize_desktop_value(raw: &str) -> String {
         .to_string()
 }
 
-/// Atomically write `bytes` to `target` with explicit POSIX `mode`, refusing symlink targets.
-pub(super) fn atomic_write_file(target: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
-    crate::fs_safe::atomic_write_bytes_strict(target, bytes, mode, true)
-}
-
 /// Read a UTF-8 `.desktop` file bounded to `MAX_AUTOSTART_FILE_BYTES` via `O_NONBLOCK` + fd
 /// `fstat` regular-file verification (no TOCTOU window or FIFO stall).
 ///
 /// Allows symlinks (`reject_symlink = false`) so legitimate package-managed symlinks under
 /// `/etc/xdg/autostart` and dotfile symlinks under `~/.config/autostart` continue to load.
-pub(super) fn read_bounded_desktop_file(path: &Path) -> Option<String> {
-    crate::fs_safe::read_string_bounded_strict(path, MAX_AUTOSTART_FILE_BYTES, false).ok()
+pub(super) fn read_bounded_desktop_file(path: &Path) -> std::io::Result<(fs::Metadata, String)> {
+    crate::fs_safe::read_string_with_metadata_bounded_strict(path, MAX_AUTOSTART_FILE_BYTES, false)
 }
 
 /// Insert all valid regular `.desktop` filenames found directly inside `dir` into `ids`.

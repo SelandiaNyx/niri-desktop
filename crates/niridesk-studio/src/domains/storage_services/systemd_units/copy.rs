@@ -57,7 +57,7 @@ pub(super) fn error_text(error: &ServiceError, loc: UiLocale) -> String {
         Fixed => tr(loc,"此项没有可单独切换的自启规则。","This unit has no independent startup setting."),
         Masked => tr(loc,"此单元已被屏蔽。可查看定义或刷新状态。","This unit is masked. Inspect its definition or refresh the list."),
         Identity => tr(loc,"无法核实单元文件及其归属。请刷新列表并查看定义。","The unit file or ownership could not be verified. Refresh and inspect its definition."),
-        Package => tr(loc,"软件包归属或补充配置未通过核对。点此行的“定义”查看实际内容，应用页不执行这项操作。","Could not verify the package or its overrides. Use Unit on this row to review the configuration. No action was sent."),
+        Package => tr(loc,"无法核对应用、软件包归属或补充配置。请刷新应用列表后重新打开，或查看单元定义。","Could not verify the app, its package or overrides. Refresh the app list and reopen it, or inspect the unit definition."),
         Linked => tr(loc,"此操作会影响关联单元、临时或自定义链接，无法安全还原。仍可单独管理运行状态。","Related units or custom links cannot be restored safely. Runtime controls remain separate."),
         Changed => tr(loc,"状态或定义已变化。请刷新后重新核对。","State or definition changed. Refresh and review again."),
         Busy => tr(loc,"有任务正在处理。请稍后刷新。","Another job is in progress. Refresh shortly."),
@@ -68,6 +68,7 @@ pub(super) fn error_text(error: &ServiceError, loc: UiLocale) -> String {
         Timeout => tr(loc,"等待超时，任务可能仍在运行。请刷新确认，避免重复操作。","Timed out. The job may still be running. Refresh before retrying."),
         Incomplete | Unavailable => tr(loc,"无法读取服务管理器。请刷新或切换范围。","The service manager could not be read. Refresh or switch scope."),
         Failed => tr(loc,"操作未完成。请刷新状态并查看日志。","The operation failed. Refresh and inspect the logs."),
+        Skipped => tr(loc,"运行条件未满足，系统跳过了本次任务。","The system skipped this task because a condition was not met."),
         Unverified => tr(loc,"未能确认预期结果。请刷新并查看日志，避免重复操作。","The requested result was not confirmed. Refresh and check the logs before retrying."),
         Snapshot => tr(loc,"无法安全保存或读取撤销记录。请检查个人存储空间与权限。","Undo history is unavailable. Check personal storage and permissions."),
     }.to_owned()
@@ -137,9 +138,40 @@ pub(super) fn review(plan: &ServicePlan, loc: UiLocale) -> (String, String, &'st
         body += &format!("\n{} {package}", tr(loc, "所属软件包", "Package"));
     }
     if plan.package_addition_count() > 0 {
-        body += &format!("\n{} {}\n{}", tr(loc, "系统补充配置数", "System drop-ins"), plan.package_addition_count(),
-            tr(loc,"实际行为可能与软件包默认设置不同。可取消后点“定义”核对内容。",
-                "The service may behave differently from the package defaults. Cancel and select Unit to review its configuration."));
+        body += &format!(
+            "\n{} {}\n{}",
+            tr(loc, "系统补充配置数", "System drop-ins"),
+            plan.package_addition_count(),
+            tr(
+                loc,
+                "实际行为可能与软件包默认设置不同。可取消后点“定义”核对内容。",
+                "The service may behave differently from the package defaults. Cancel and select Unit to review its configuration."
+            )
+        );
+    }
+    if plan.unit().ends_with(".timer") {
+        if let Some(target) = plan.timer_target() {
+            body += &format!("\n{} {target}", tr(loc, "触发目标", "Activation target"));
+        } else {
+            body += tr(
+                loc,
+                "\n未核实唯一的关联服务。",
+                "\nNo unique service target was verified.",
+            );
+        }
+        if matches!(plan.action(), Start | Restart | Enable) {
+            body += tr(
+                loc,
+                "\n定时器启动时可能立即补跑任务。停止定时器无法撤回已执行的操作。",
+                "\nA timer can run a missed task as soon as it starts. Stopping the timer cannot undo work already done.",
+            );
+        } else if plan.action() == Stop {
+            body += tr(
+                loc,
+                "\n停止定时器不会停止已触发的任务。",
+                "\nStopping the timer does not stop a job already triggered.",
+            );
+        }
     }
     if let Some(timer) = plan.trigger_timer() {
         body += &format!(

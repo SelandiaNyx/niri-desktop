@@ -8,6 +8,7 @@ mod channel;
 mod coredump;
 mod install;
 mod live;
+mod services;
 #[cfg(test)]
 mod tests;
 
@@ -37,6 +38,12 @@ fn run(args: &[String]) -> io::Result<()> {
     {
         return boot::apply(args, actor);
     }
+    if args
+        .first()
+        .is_some_and(|v| v == niridesk_config::services::VERSION)
+    {
+        return services::apply(args, actor);
+    }
     if args.first().is_some_and(|v| v == "coredump-v1") {
         return coredump::remove(args, actor);
     }
@@ -65,6 +72,7 @@ fn main() -> ExitCode {
         return if Request::parse(&[]).is_none()
             && LiveRequest::parse(&[]).is_none()
             && coredump::token(&[]).is_none()
+            && niridesk_config::services::Request::parse(&[]).is_none()
             && niridesk_config::bluez::inspect("[General]\nExperimental=1").is_err()
             && niridesk_config::boot::Request::parse(&[]).is_none()
             && caller("0").is_none()

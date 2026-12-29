@@ -1,10 +1,10 @@
 //! Validated Polkit mutators for `systemd-logind` power/lid policies, laptop battery charge
-//! limits, RGB udev rules, and allowlisted maintenance units.
+//! limits, and their owned drop-ins. Maintenance jobs are separate.
 //!
 //! - **What this file owns**: Config renderers, strict battery validators, Polkit argv builders, and rollback-capable `pkexec` runners.
 //! - **Explicitly does NOT touch**: Read-only probing (`power_probe.rs`), `hwmon`, or USB autosuspend.
 //! - **Safety boundary**: Reload failures roll back the previous drop-in and propagate errors
-//!   truthfully; unit toggling is strictly restricted to [`ALLOWED_MAINTENANCE_UNITS`].
+//!   truthfully. This module cannot control maintenance services.
 
 use std::path::Path;
 
@@ -16,10 +16,6 @@ use crate::system_ops::{
     SystemOpsError, ensure_command_available, validate_ini_or_conf_text,
     validate_staged_polkit_file, write_staged_polkit_file,
 };
-
-/// Strictly allowlisted system maintenance units controllable via Polkit.
-pub const ALLOWED_MAINTENANCE_UNITS: &[&str] =
-    &["systemd-oomd.service", "fstrim.timer", "earlyoom.service"];
 
 // Reload failures must propagate rather than being silenced via `|| true` so Studio surfaces errors truthfully.
 pub(super) const LOGIND_APPLY_PKEXEC_SCRIPT: &str = "\
@@ -186,44 +182,6 @@ pub fn set_battery_charge_threshold_via_polkit(
     )?;
     let staged = write_staged_polkit_file(rendered.as_bytes())?;
     let args = build_battery_threshold_polkit_args(&staged.file_path)?;
-    let _ = run_pkexec_sync(&args)?;
-    Ok(())
-}
-
-/// Build validated `pkexec` argv for enabling/disabling an allowlisted maintenance systemd unit.
-pub fn build_maintenance_unit_polkit_args(
-    unit: &str,
-    enable: bool,
-) -> Result<Vec<String>, SystemOpsError> {
-    let clean = unit.trim();
-    if !ALLOWED_MAINTENANCE_UNITS.contains(&clean) {
-        return Err(SystemOpsError::Validation(format!(
-            "maintenance unit '{}' is not in the allowlist ({})",
-            sanitize_error_token(clean, 64),
-            ALLOWED_MAINTENANCE_UNITS.join(", ")
-        )));
-    }
-    let verb = if enable { "enable" } else { "disable" };
-    Ok(vec![
-        "systemctl".to_string(),
-        verb.to_string(),
-        "--now".to_string(),
-        clean.to_string(),
-    ])
-}
-
-/// Enable or disable an allowlisted system maintenance unit (`systemd-oomd.service`, `fstrim.timer`,
-/// or `earlyoom.service`) via Polkit.
-pub fn toggle_system_maintenance_unit_via_polkit(
-    unit: &str,
-    enable: bool,
-) -> Result<(), SystemOpsError> {
-    if !ensure_command_available("systemctl") {
-        return Err(SystemOpsError::CommandFailed(
-            "systemctl is unavailable".into(),
-        ));
-    }
-    let args = build_maintenance_unit_polkit_args(unit, enable)?;
     let _ = run_pkexec_sync(&args)?;
     Ok(())
 }

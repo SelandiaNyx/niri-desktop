@@ -121,11 +121,49 @@ pub(crate) fn replace(
     expected: &Option<Image>,
     desired: &Option<Image>,
 ) -> io::Result<()> {
+    replace_guarded(dir, name, limit, expected, desired, || Ok(()))
+}
+
+/// Same lock contract as replace. After the temporary sibling has been written and
+/// synced, perform the domain's final *read-only*, bounded check. Then compare the
+/// target again and publish. A deletion uses the same checks immediately before
+/// unlinking. Err cancels publication. fs_safe removes its temporary on this path
+/// (best effort on I/O failure). POSIX cannot lock out unrelated, noncooperating
+/// writers, so the caller still needs readback and must not blindly retry.
+///
+/// Guards must not wait for another writer or recursively publish. This scope is
+/// per synchronous call stack, never shared between worker threads or persisted.
+pub(crate) fn replace_guarded(
+    dir: &File,
+    name: &str,
+    limit: usize,
+    expected: &Option<Image>,
+    desired: &Option<Image>,
+    guard: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    thread_local! {
+        static PUBLISHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    struct Publishing;
+    impl Drop for Publishing {
+        fn drop(&mut self) {
+            PUBLISHING.set(false);
+        }
+    }
+    if PUBLISHING.replace(true) {
+        return Err(io::Error::new(
+            ErrorKind::WouldBlock,
+            "recursive configuration write",
+        ));
+    }
+    let _scope = Publishing;
     if Path::new(name).file_name().is_none_or(|s| s != name) {
         return Err(denied());
     }
     let target = anchored(dir).join(name);
     let check = || {
+        check_owner(&dir.metadata()?)?;
+        guard()?;
         check_owner(&dir.metadata()?)?;
         if &Image::read(&target, limit)? != expected {
             return Err(io::Error::new(
@@ -173,6 +211,58 @@ mod tests {
         assert!(acquire().is_err());
         drop(next);
         assert!(acquire().is_ok());
+    }
+
+    #[test]
+    fn guard_runs_after_sync_blocks_reentry_and_failure_removes_temporary_sibling() {
+        let ws = crate::fs_safe::sockets::SocketWorkspace::new().unwrap();
+        let folder = ws.path().join("owned");
+        fs::create_dir(&folder).unwrap();
+        let dir = DirectoryLock::acquire(open_dir(&folder).unwrap()).unwrap();
+        let original = Some(Image {
+            text: "original".into(),
+            mode: 0o600,
+        });
+        let next = Some(Image {
+            text: "changed".into(),
+            mode: 0o600,
+        });
+        replace(&dir, "item", 32, &None, &original).unwrap();
+        let item = folder.join("item");
+        for desired in [&next, &None] {
+            let mut calls = 0;
+            let error = replace_guarded(&dir, "item", 32, &original, desired, || {
+                calls += 1;
+                assert_eq!(Image::read(&item, 32)?, original);
+                let staged: Vec<_> = fs::read_dir(&folder)?
+                    .map(|e| e.unwrap().path())
+                    .filter(|p| p != &item)
+                    .collect();
+                if desired.is_some() {
+                    assert_eq!(staged.len(), 1);
+                    assert_eq!(Image::read(&staged[0], 32)?, next);
+                } else {
+                    assert!(staged.is_empty());
+                }
+                let denied = replace(&dir, "nested", 32, &None, &next).unwrap_err();
+                assert_eq!(denied.kind(), ErrorKind::WouldBlock);
+                Err(ErrorKind::PermissionDenied.into())
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+            assert_eq!(calls, 1);
+            assert_eq!(Image::read(&item, 32).unwrap(), original);
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        }
+        // Re-validate after the guard. A non-cooperating writer may have raced us.
+        let error = replace_guarded(&dir, "item", 32, &original, &next, || {
+            fs::write(&item, "external")
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&item).unwrap(), "external");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        replace(&dir, "later", 32, &None, &next).unwrap();
     }
 
     #[test]

@@ -82,3 +82,27 @@ fn aggregate_time_flags_cannot_become_service_authority() {
     assert_eq!(action(Field::Running, false), Action::Stop);
     assert_eq!(action(Field::Startup, false), Action::Disable);
 }
+
+#[test]
+fn approval_gate_and_inverse_bind_the_selected_provider_and_both_fields() {
+    let prior = inventory();
+    let other = Provider {
+        unit: "other.service",
+        package: "other",
+    };
+    for field in [Field::Running, Field::Startup] {
+        let after = prior.changed(P, field, true).unwrap();
+        let old = status(&prior);
+        let new = status(&after);
+        assert!(matches_selection(&old, P, &prior));
+        assert!(!matches_selection(&old, P, &after));
+        assert!(!matches_selection(&new, P, &prior));
+        assert!(matches_selection(&new, P, &after));
+        assert!(!matches_selection(&new, other, &after));
+        let unavailable = TimeSyncStatus {
+            selection: Err(E::Changed),
+            ..new
+        };
+        assert!(!matches_selection(&unavailable, P, &after));
+    }
+}

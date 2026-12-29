@@ -61,7 +61,8 @@ fn unreadable_or_invalid_entry_is_neither_overwritten_nor_removed() {
     let (sys, user) = (tmp.root.join("sys"), tmp.root.join("user"));
     fs::create_dir_all(&user).unwrap();
     let path = user.join(ID);
-    let app = sample_app("Sample", "app");
+    let mut app = sample_app("Sample", "app");
+    app.desktop_path = tmp.root.join(ID);
     for bytes in [
         vec![0xff],
         vec![b'x'; super::super::MAX_AUTOSTART_FILE_BYTES + 1],
@@ -117,7 +118,7 @@ fn undo_is_exact_private_isolated_and_never_clobbers_intervening_edits() {
     );
     fs::write(user.join("other.desktop"), CUSTOM).unwrap();
     set_app_autostart_in("other.desktop", false, None, &sys, &user).unwrap();
-    undo_app_autostart_in(ID, &user).unwrap();
+    undo_app_autostart_in(ID, &sys, &user).unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), CUSTOM);
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -132,9 +133,9 @@ fn undo_is_exact_private_isolated_and_never_clobbers_intervening_edits() {
     disable();
     fs::write(&path, format!("{CUSTOM}# changed\n")).unwrap();
     assert!(!can_undo());
-    assert!(undo_app_autostart_in(ID, &user).is_err());
+    assert!(undo_app_autostart_in(ID, &sys, &user).is_err());
     assert!(fs::read_to_string(&path).unwrap().ends_with("# changed\n"));
-    assert!(undo_app_autostart_in("../other.desktop", &user).is_err());
+    assert!(undo_app_autostart_in("../other.desktop", &sys, &user).is_err());
 }
 
 #[test]
@@ -142,10 +143,13 @@ fn undo_creation_and_system_mask_removal_restore_absence_and_exact_mask() {
     let tmp = TempDir::new("absent");
     let (sys, user) = (tmp.root.join("sys"), tmp.root.join("user"));
     let path = user.join(ID);
-    let app = sample_app("Test", "app");
+    let launcher = tmp.root.join(ID);
+    let text = "[Desktop Entry]\nType=Application\nName=Test\nExec=app\n";
+    fs::write(&launcher, text).unwrap();
+    let app = crate::apps_and_store::parse_desktop_entry_str(ID, &launcher, text).unwrap();
     assert!(set_app_autostart_in("mismatch.desktop", true, Some(&app), &sys, &user).is_err());
     set_app_autostart_in(ID, true, Some(&app), &sys, &user).unwrap();
-    undo_app_autostart_in(ID, &user).unwrap();
+    undo_app_autostart_in(ID, &sys, &user).unwrap();
     assert!(!path.exists());
 
     fs::create_dir_all(&sys).unwrap();
@@ -155,7 +159,7 @@ fn undo_creation_and_system_mask_removal_restore_absence_and_exact_mask() {
     set_app_autostart_in(ID, true, None, &sys, &user).unwrap();
     assert!(!path.exists());
     assert!(scan_autostart_entries_for_locale_in(&sys, &user, "en_US")[0].can_undo);
-    undo_app_autostart_in(ID, &user).unwrap();
+    undo_app_autostart_in(ID, &sys, &user).unwrap();
     assert_eq!(fs::read(&path).unwrap(), mask);
     assert_eq!(fs::read_to_string(sys.join(ID)).unwrap(), CUSTOM);
 }

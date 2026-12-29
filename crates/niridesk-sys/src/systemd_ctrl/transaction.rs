@@ -3,13 +3,18 @@
 //! snapshots are durable. Runtime undo can restore activity, never process memory.
 //! A timeout is ambiguous, so a job is never retried and readback is still attempted.
 
+mod confirmation;
+mod desktop;
+pub use desktop::DesktopServiceScope;
+
 use std::time::Duration;
 
 use super::journal::{self, Journal};
+use super::oneshot::Completion;
 use super::snapshot::{self, Snapshot, Target};
-use super::units::protects_session;
-use super::{ServiceError, ServiceStatus, check_service_action, transport};
+use super::{ServiceError, ServiceStatus, check_service_action};
 use crate::system_ops::SystemdUnitAction::{self, *};
+use niridesk_config::services::{Request, check};
 
 /// Public, immutable review ticket. Only this module can construct one.
 #[derive(Clone, Debug)]
@@ -20,6 +25,8 @@ pub struct ServicePlan {
     // Undo can remain visible in another dialog after a newer install change.
     // It must still target the current receipt when the writer holds the lock.
     requires_receipt: bool,
+    requires_gate: bool,
+    application: Option<journal::ApplicationProof>,
     timer: Option<Box<(Target, Snapshot)>>,
 }
 
@@ -34,39 +41,21 @@ fn permanent(action: SystemdUnitAction) -> bool {
     matches!(action, Enable | Disable)
 }
 
-fn check(target: &Target, action: SystemdUnitAction, view: &Snapshot) -> Result<(), ServiceError> {
-    check_service_action(&target.unit, target.user, action)?;
-    if view.names.iter().any(|name| {
-        protects_session(name, target.user, action)
-            || (permanent(action) && protects_session(name, target.user, Disable))
-    }) {
-        return Err(ServiceError::Protected);
-    }
-    if view.pending {
-        return Err(ServiceError::Busy);
-    }
-    let start = matches!(action, Start | Restart);
-    let stop = matches!(action, Stop | Restart);
-    if (start && view.unsafe_start) || (stop && view.unsafe_stop) {
-        return Err(ServiceError::Protected);
-    }
-    if (start && !view.can_start) || (stop && !view.can_stop) {
-        return Err(ServiceError::Manual);
-    }
-    if permanent(action) {
-        let proof = view.install.as_ref().ok_or(ServiceError::Fixed)?;
-        if proof.enabled == (action == Enable) {
-            return Err(ServiceError::Changed);
-        }
-    } else if (action == Start && view.status.active == "active")
-        || (action == Stop && view.status.active != "active")
-    {
-        return Err(ServiceError::Changed);
-    }
-    Ok(())
-}
-
 impl ServicePlan {
+    /// A specialized panel can require exact identity when reviewing
+    /// a related unit. This does not permit replacement of the plan.
+    pub(crate) fn matches_observation(&self, snapshot: &Snapshot) -> bool {
+        self.before == *snapshot
+    }
+    pub(super) fn authorize(&self) -> Result<Request, ServiceError> {
+        Request::new(
+            crate::fs_safe::effective_uid(),
+            &self.target,
+            self.action,
+            &self.before,
+            self.timer.as_deref().map(|pair| (&pair.0, &pair.1)),
+        )
+    }
     pub fn unit(&self) -> &str {
         &self.target.unit
     }
@@ -79,6 +68,12 @@ impl ServicePlan {
     pub fn package_addition_count(&self) -> usize {
         self.before.additions.len()
     }
+    /// Actual activation relation reported by the manager. Never derive a name
+    /// from the timer's filename or a stale list-timers display string.
+    pub fn timer_target(&self) -> Option<&str> {
+        self.before.trigger_service.as_deref()
+    }
+
     pub fn trigger_timer(&self) -> Option<&str> {
         self.timer.as_ref().map(|proof| proof.0.unit.as_str())
     }
@@ -100,63 +95,15 @@ impl ServicePlan {
             .as_ref()
             .map_or(0, |proof| proof.links.len())
     }
-
-    fn inverse(&self, after: &Snapshot) -> Option<Self> {
-        // Do not equate "start" with rolling back a failed state, replay a
-        // completed job, or offer a fictitious undo for restarting a process.
-        let action = match self.action {
-            Start if self.before.status.active == "inactive" && !self.before.oneshot => Stop,
-            Stop if !self.before.oneshot => Start,
-            Enable => Disable,
-            Disable => Enable,
-            _ => return None,
-        };
-        check(&self.target, action, after).ok()?;
-        Some(Self {
-            target: self.target.clone(),
-            action,
-            before: after.clone(),
-            requires_receipt: permanent(action),
-            timer: None,
-        })
-    }
-
-    fn confirms(&self, after: &Snapshot) -> bool {
-        let previous = &self.before;
-        if after.pending || after.fragment != previous.fragment || after.digest != previous.digest {
-            return false;
-        }
-        // A reload may change the state timestamp without replacing the invocation.
-        // Prefer the manager's invocation ID. Completed jobs can already have lost it.
-        let changed = if !previous.oneshot
-            && !after.invocation.is_empty()
-            && after.invocation.chars().any(|c| c != '0')
-        {
-            after.invocation != previous.invocation
-        } else {
-            after.changed_at > previous.changed_at
-        };
-        match self.action {
-            Start | Restart if previous.oneshot => {
-                changed && after.completed && after.status.active == "inactive"
-            }
-            Start => after.status.active == "active",
-            Restart => changed && after.status.active == "active",
-            Stop => after.status.active == "inactive",
-            Enable | Disable => previous
-                .install
-                .as_ref()
-                .zip(after.install.as_ref())
-                .is_some_and(|(before, now)| {
-                    before.links == now.links && now.enabled == (self.action == Enable)
-                }),
-        }
-    }
 }
 
 pub(super) trait Control {
     async fn observe(&self, target: &Target, permanent: bool) -> Result<Snapshot, ServiceError>;
-    async fn mutate(&self, target: &Target, action: SystemdUnitAction) -> Result<(), ServiceError>;
+    async fn mutate(
+        &self,
+        plan: &ServicePlan,
+        gate: impl Future<Output = Result<(), ServiceError>> + Send,
+    ) -> Result<Completion, ServiceError>;
 }
 
 struct Manager;
@@ -164,8 +111,12 @@ impl Control for Manager {
     async fn observe(&self, target: &Target, permanent: bool) -> Result<Snapshot, ServiceError> {
         snapshot::observe(target, permanent).await
     }
-    async fn mutate(&self, target: &Target, action: SystemdUnitAction) -> Result<(), ServiceError> {
-        transport::mutate(&target.unit, target.user, action).await
+    async fn mutate(
+        &self,
+        plan: &ServicePlan,
+        gate: impl Future<Output = Result<(), ServiceError>> + Send,
+    ) -> Result<Completion, ServiceError> {
+        super::oneshot::submit(plan, gate).await
     }
 }
 
@@ -201,6 +152,8 @@ pub(super) async fn prepare(
         action,
         before,
         requires_receipt: false,
+        requires_gate: false,
+        application: None,
         timer: None,
     })
 }
@@ -275,7 +228,7 @@ pub async fn prepare_service_undo(
 ) -> Result<ServicePlan, ServiceError> {
     let record = journal::latest(user_scope)?.ok_or(ServiceError::Changed)?;
     let target = record.target();
-    if target.unit != unit {
+    if target.unit != unit || record.guarded() {
         return Err(ServiceError::Changed);
     }
     let mut plan = prepare(
@@ -299,11 +252,25 @@ fn failed(err: ServiceError, after: Option<Snapshot>) -> ServiceOutcome {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn execute(
     manager: &impl Control,
     plan: ServicePlan,
-    mut journal: Option<Journal>,
+    journal: Option<Journal>,
 ) -> ServiceOutcome {
+    execute_guarded(manager, plan, journal, false, async { Ok(()) }).await
+}
+
+pub(super) async fn execute_guarded(
+    manager: &impl Control,
+    plan: ServicePlan,
+    mut journal: Option<Journal>,
+    guarded: bool,
+    gate: impl Future<Output = Result<(), ServiceError>> + Send,
+) -> ServiceOutcome {
+    if plan.requires_gate && !guarded {
+        return failed(ServiceError::Changed, None);
+    }
     let target = &plan.target;
     let persistent = permanent(plan.action);
     if let Some(proof) = &plan.timer {
@@ -323,21 +290,31 @@ pub(super) async fn execute(
     if let Err(error) = check(target, plan.action, &current) {
         return failed(error, Some(current));
     }
-    if persistent
-        && let Err(error) = journal
-            .as_mut()
-            .ok_or(ServiceError::Snapshot)
-            .and_then(|journal| {
-                if plan.requires_receipt {
-                    journal.check_undo(target, plan.action, &current)?;
-                }
-                journal.save(target, &current)
-            })
-    {
-        return failed(error, Some(current));
+    if persistent {
+        let Some(log) = &mut journal else {
+            return failed(ServiceError::Snapshot, Some(current));
+        };
+        log.bind_application(plan.application.as_ref());
+        if plan.requires_receipt
+            && let Err(error) = log.check_undo(target, plan.action, &current, guarded)
+        {
+            return failed(error, Some(current));
+        }
     }
 
-    let command = manager.mutate(target, plan.action).await;
+    // Only stage the rollback record when the peer is ready *and* the
+    // caller's reviewed domain (clock provider, remote service, …) agrees.
+    // A denied or abandoned authorization has no journal side effect.
+    let mut staged = false;
+    let before_commit = async {
+        gate.await?;
+        if let Some(log) = &mut journal {
+            log.save(target, &current, guarded)?;
+            staged = true;
+        }
+        Ok(())
+    };
+    let command = manager.mutate(&plan, before_commit).await;
     let mut observed = manager.observe(target, persistent).await;
     // systemctl waits for the job by default. A transient state can still follow,
     // e.g. socket activation. Bound retries strictly to observation.
@@ -351,27 +328,38 @@ pub(super) async fn execute(
 
     let rejected = matches!(
         command,
-        Err(ServiceError::Cancelled | ServiceError::Denied | ServiceError::Missing)
+        Err(ServiceError::Cancelled
+            | ServiceError::Denied
+            | ServiceError::Missing
+            | ServiceError::Changed
+            | ServiceError::Busy)
     );
     let unchanged = observed
         .as_ref()
         .is_ok_and(|view| view.install == current.install && view.digest == current.digest);
     if let Some(journal) = &journal
+        && staged
         && (rejected || unchanged)
         && let Err(error) = journal.restore_previous()
     {
         return failed(error, observed.ok());
     }
-    if let Err(error) = command {
-        return failed(error, observed.ok());
-    }
+    let completion = match command {
+        Ok(value) => value,
+        Err(error) => return failed(error, observed.ok()),
+    };
     let Ok(after) = observed else {
         return failed(ServiceError::Unverified, None);
     };
-    if !plan.confirms(&after) {
+    if !plan.confirms(&after, completion) {
         return failed(ServiceError::Unverified, Some(after));
     }
-    let undo = plan.inverse(&after);
+    if let Some(log) = &journal
+        && let Err(problem) = log.complete(&after)
+    {
+        return failed(problem, Some(after));
+    }
+    let undo = plan.inverse(&after, guarded);
     ServiceOutcome {
         result: Ok(()),
         after: Some(after.status),
@@ -380,6 +368,53 @@ pub(super) async fn execute(
 }
 
 pub async fn apply_service_action(plan: ServicePlan) -> ServiceOutcome {
+    submit(plan, false, async { Ok(()) }).await
+}
+
+/// Additional domain guards execute after authentication and immediately
+/// before the helper receives COMMIT. A failed guard cannot send a command.
+/// Guarded inverses also require this entry point and a new live comparison.
+pub(crate) async fn apply_service_action_guarded(
+    plan: ServicePlan,
+    gate: impl Future<Output = Result<(), ServiceError>> + Send,
+) -> ServiceOutcome {
+    submit(plan, true, gate).await
+}
+
+// The system helper re-reads its target after COMMIT. A user manager has no
+// helper and a domain review (including several owner lookups) can consume
+// time. Finish it first, then compare the session unit again before recording
+// any undo information. Keep the source timer and the actual unit separate.
+async fn final_guard(
+    manager: &impl Control,
+    user_plan: Option<&ServicePlan>,
+    gate: impl Future<Output = Result<(), ServiceError>> + Send,
+) -> Result<(), ServiceError> {
+    gate.await?;
+    let Some(plan) = user_plan else { return Ok(()) };
+    if let Some(timer) = &plan.timer
+        && manager.observe(&timer.0, false).await? != timer.1
+    {
+        return Err(ServiceError::Changed);
+    }
+    if manager
+        .observe(&plan.target, permanent(plan.action))
+        .await?
+        != plan.before
+    {
+        return Err(ServiceError::Changed);
+    }
+    Ok(())
+}
+
+async fn submit(
+    plan: ServicePlan,
+    guarded: bool,
+    gate: impl Future<Output = Result<(), ServiceError>> + Send,
+) -> ServiceOutcome {
+    if plan.requires_gate && !guarded {
+        return failed(ServiceError::Changed, None);
+    }
     // Both application panels and the domain card can target the same unit.
     // Reject concurrent writes rather than queueing stale confirmations. Scope
     // is limited to this domain. Readers and unrelated settings remain independent.
@@ -395,5 +430,7 @@ pub async fn apply_service_action(plan: ServicePlan) -> ServiceOutcome {
     } else {
         None
     };
-    execute(&Manager, plan, journal).await
+    let reviewed = (guarded && plan.user_scope()).then(|| plan.clone());
+    let ready = final_guard(&Manager, reviewed.as_ref(), gate);
+    execute_guarded(&Manager, plan, journal, guarded, ready).await
 }

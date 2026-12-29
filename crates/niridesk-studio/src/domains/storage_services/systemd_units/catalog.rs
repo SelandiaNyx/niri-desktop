@@ -2,13 +2,14 @@
 //! cross threads. Every row owns the original name and scope, independent of search text
 //! or human-readable translations. Pagination never limits discovery or verification.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
-    ServiceCatalog, ServiceEntry, ServiceError, SystemdServiceInfo, SystemdTimerInfo, TimerScope,
-    is_valid_systemd_unit_name, list_service_catalog, list_timer_schedules,
+    DesktopServiceScope, ServiceCatalog, ServiceEntry, ServiceError, SystemdServiceInfo,
+    SystemdTimerInfo, TimerScope, is_valid_systemd_unit_name, list_service_catalog,
+    list_timer_schedules,
 };
 
 use crate::domains::sanitize::sanitize_single_line;
@@ -20,33 +21,54 @@ pub(super) const PAGE_SIZE: usize = 16;
 pub(super) enum Source {
     Services,
     Timers,
-    Package {
+    Package(DesktopServiceScope),
+    // A layout fixture cannot obtain a live package authority.
+    #[cfg(test)]
+    Preview {
         name: String,
-        units: BTreeSet<(String, bool)>,
+        units: Vec<(String, bool)>,
     },
 }
 
 impl Source {
     pub fn package(&self) -> Option<&str> {
-        if let Self::Package { name, .. } = self {
-            Some(name)
-        } else {
-            None
+        match self {
+            Self::Package(scope) => Some(scope.package()),
+            #[cfg(test)]
+            Self::Preview { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+
+    fn files(&self) -> &[(String, bool)] {
+        match self {
+            Self::Package(scope) => scope.units(),
+            #[cfg(test)]
+            Self::Preview { units, .. } => units,
+            _ => &[],
         }
     }
 
     pub fn has_scope(&self, user: bool) -> bool {
-        match self {
-            Self::Package { units, .. } => units.iter().any(|(_, scope)| *scope == user),
-            _ => true,
-        }
+        self.package().is_none() || self.files().iter().any(|(_, scope)| *scope == user)
+    }
+
+    fn schedules(&self, user: bool) -> bool {
+        matches!(self, Self::Timers)
+            || self
+                .files()
+                .iter()
+                .any(|(name, scope)| *scope == user && name.ends_with(".timer"))
     }
 
     fn includes(&self, unit: &str, user: bool) -> bool {
         match self {
             Self::Services => unit.ends_with(".service"),
             Self::Timers => unit.ends_with(".timer"),
-            Self::Package { units, .. } => units.contains(&(unit.to_string(), user)),
+            _ => self
+                .files()
+                .binary_search_by(|(name, scope)| (name.as_str(), *scope).cmp(&(unit, user)))
+                .is_ok(),
         }
     }
 }
@@ -76,6 +98,17 @@ impl Row {
                 160,
             )
         };
+        let description =
+            if svc.unit.ends_with(".timer") && schedule.is_none() && !svc.unit.contains("@.") {
+                let note = tr(loc, "未报告日程", "No schedule reported");
+                if description.is_empty() {
+                    note.to_owned()
+                } else {
+                    format!("{description} · {note}")
+                }
+            } else {
+                description
+            };
         let activation = schedule
             .as_ref()
             .map_or("", |timer| timer.activates.as_str());
@@ -130,18 +163,25 @@ impl Inventory {
         } else {
             None
         };
-        let mut schedules: BTreeMap<_, _> = schedules
+        // Conflicting rows are not evidence. Avoid displaying a target or time
+        // chosen solely by output order, even when duplicate names straddle buses.
+        let mut unique = BTreeMap::new();
+        for schedule in schedules
             .unwrap_or_default()
             .into_iter()
             .filter(|s| s.scope.is_user() == user)
-            .map(|s| (s.unit.clone(), s))
-            .collect();
+        {
+            unique
+                .entry(schedule.unit.clone())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(schedule));
+        }
         let mut rows: Vec<_> = catalog
             .entries
             .into_iter()
             .filter(|e| e.service.user_scope == user && source.includes(&e.service.unit, user))
             .map(|entry| {
-                let schedule = schedules.remove(&entry.service.unit);
+                let schedule = unique.remove(&entry.service.unit).flatten();
                 Row::new(entry, schedule, loc)
             })
             .collect();
@@ -216,7 +256,7 @@ pub(super) async fn load(
     user: bool,
     loc: UiLocale,
 ) -> Result<Inventory, ServiceError> {
-    let (catalog, schedules) = if matches!(source, Source::Timers) {
+    let (catalog, schedules) = if source.schedules(user) {
         let scope = if user {
             TimerScope::User
         } else {
@@ -228,12 +268,38 @@ pub(super) async fn load(
     } else {
         (list_service_catalog(user).await?, Some(Vec::new()))
     };
-    Ok(Inventory::build(catalog, &source, user, schedules, loc))
+    let mut inventory = Inventory::build(catalog, &source, user, schedules, loc);
+    if let Source::Package(scope) = &source {
+        inventory.last_change = scope.last_change(user).await;
+    }
+    Ok(inventory)
 }
 
 pub(super) fn page_bounds(matches: usize, requested: usize) -> (usize, usize) {
     let pages = matches.div_ceil(PAGE_SIZE).max(1);
     (requested.min(pages - 1), pages)
+}
+
+#[cfg(test)]
+pub(super) fn sample_schedule(unit: &str, target: &str, scope: TimerScope) -> SystemdTimerInfo {
+    SystemdTimerInfo {
+        unit: unit.into(),
+        activates: target.into(),
+        description: "Discard unused blocks".into(),
+        scope,
+        active_state: "active".into(),
+        sub_state: "waiting".into(),
+        enabled_state: "enabled".into(),
+        next_unix_usec: None,
+        left_usec: None,
+        last_unix_usec: None,
+        passed_usec: None,
+        next_text: None,
+        left_text: None,
+        last_text: None,
+        passed_text: None,
+        is_protected: false,
+    }
 }
 
 #[cfg(test)]
@@ -256,7 +322,7 @@ mod tests {
 
     #[test]
     fn packages_match_exact_file_and_scope_and_search_can_reach_the_last_row() {
-        let source = Source::Package {
+        let source = Source::Preview {
             name: "app".into(),
             units: [("app.service".into(), true)].into(),
         };
@@ -293,6 +359,55 @@ mod tests {
         assert_eq!(visible.filter(" DeMo-50 ").len(), 1);
         assert_eq!(page_bounds(51, 99), (3, 4));
         assert_eq!(page_bounds(0, 9), (0, 1));
+    }
+
+    #[test]
+    fn package_timers_never_inherit_a_target_or_undo_from_another_scope() {
+        let source = Source::Preview {
+            name: "example".into(),
+            units: vec![("demo.service".into(), false), ("demo.timer".into(), true)],
+        };
+        assert!(source.schedules(true));
+        assert!(!source.schedules(false));
+        assert!(!Source::Services.schedules(true));
+        assert!(Source::Timers.schedules(false));
+        let inventory = |schedules| {
+            Inventory::build(
+                ServiceCatalog {
+                    entries: vec![
+                        entry("demo.timer", true),
+                        entry("demo.timer", false),
+                        entry("other.timer", true),
+                    ],
+                    runtime_available: true,
+                    files_available: true,
+                    last_install_change: Some("demo.timer".into()),
+                },
+                &source,
+                true,
+                schedules,
+                UiLocale::EnUs,
+            )
+        };
+        let one = || sample_schedule("demo.timer", "real.job.service", TimerScope::User);
+        let other = || sample_schedule("demo.timer", "system.backup.service", TimerScope::System);
+        let visible = inventory(Some(vec![other(), one()]));
+        assert_eq!(visible.rows.len(), 1);
+        assert_eq!(visible.filter("REAL.job").len(), 1);
+        assert!(visible.filter("system.backup").is_empty());
+        assert!(visible.last_change.is_none());
+        assert!(visible.warning.is_none());
+        for schedules in [
+            None,
+            Some(vec![other()]),
+            Some(vec![one(), one()]),
+            Some(vec![one(), other(), one(), one()]),
+        ] {
+            let missing = inventory(schedules);
+            assert!(missing.rows[0].schedule.is_none());
+            assert!(missing.rows[0].description.contains("No schedule"));
+            assert!(missing.filter("real.job").is_empty());
+        }
     }
 
     #[test]

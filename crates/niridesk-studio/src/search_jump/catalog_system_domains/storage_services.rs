@@ -32,11 +32,11 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
     StaticCardSpec {
         tab: StudioTab::StorageServices,
         card_id: "storage-zram-maint",
-        zh: "ZRAM 内存压缩与后台维护保护",
-        en: "ZRAM Memory Compression & Maintenance Guards",
-        sub_zh: "可视化配置 ZRAM 容量与 zstd / lz4 压缩算法，开关 systemd-oomd 防卡死与每周 fstrim TRIM",
-        sub_en: "Configure ZRAM swap size and zstd/lz4/lzo-rle compression plus systemd-oomd and weekly fstrim.timer TRIM",
-        kw: "zram zstd lz4 lzo-rle swap compression systemd-oomd fstrim trim 内存压缩 防卡死 交换空间",
+        zh: "ZRAM 内存压缩与后台维护",
+        en: "ZRAM and background maintenance",
+        sub_zh: "配置压缩交换空间，查看内存压力保护和磁盘整理计划的运行与开机状态",
+        sub_en: "Set up compressed swap and review runtime and startup settings for memory pressure protection and scheduled disk trim",
+        kw: "zram zstd lz4 lzo-rle swap compression systemd-oomd fstrim trim scheduled disk trim memory pressure 内存压缩 防卡死 交换空间 内存压力 磁盘整理",
     },
     StaticCardSpec {
         tab: StudioTab::StorageServices,
@@ -102,3 +102,30 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
         kw: "journalctl logs error warning syslog 日志 报错 排查",
     },
 ];
+
+#[test]
+fn maintenance_queries_land_on_the_same_storage_card() {
+    use crate::search_jump::{JumpAction, build_jump_catalog, search_jump_catalog};
+    let catalog = build_jump_catalog(&[]);
+    for query in [
+        "内存压力",
+        "磁盘整理",
+        "memory pressure",
+        "scheduled disk trim",
+        "fstrim",
+        "systemd-oomd",
+    ] {
+        assert!(
+            search_jump_catalog(&catalog, query, 8)
+                .iter()
+                .any(|hit| matches!(
+                    hit.item.action,
+                    JumpAction::NavigateCard {
+                        tab: StudioTab::StorageServices,
+                        card_id: "storage-zram-maint"
+                    }
+                )),
+            "{query}"
+        );
+    }
+}

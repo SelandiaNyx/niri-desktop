@@ -75,19 +75,21 @@ pub use crate::hardware::{
     sample_disk_statvfs, sample_memory,
 };
 pub use crate::hardware_control::{
-    ALLOWED_MAINTENANCE_UNITS, BATTERY_THRESHOLD_TMPFILES_PATH, HwmonSensorReading,
+    MaintenanceChange, MaintenanceField, MaintenanceIssue, MaintenanceKind,
+    MaintenanceOutcome, MaintenanceStatus, read_maintenance_status,
+    BATTERY_THRESHOLD_TMPFILES_PATH, HwmonSensorReading,
     LOGIND_POWER_DROPIN_PATH, PowerHardwareStatus, PowerKeyAction, PowerProbePaths,
     SensorCategory, USB_NO_AUTOSUSPEND_RULES_PATH, UsbPeripheralInfo, ZRAM_GENERATOR_CONF_PATH,
     ZRAM_GENERATOR_DROPIN_PATH, ZramConfig, ZramError, ZramReview, apply_logind_power_policy_via_polkit,
     build_battery_threshold_polkit_args, build_logind_power_polkit_args,
-    build_maintenance_unit_polkit_args, build_usb_autosuspend_polkit_args,
+    build_usb_autosuspend_polkit_args,
     classify_hwmon_chip, parse_usb_no_autosuspend_rules,
     probe_all_hwmon_sensors,
     probe_all_hwmon_sensors_in, probe_power_hardware_status, probe_power_hardware_status_in, probe_zram0_runtime,
     probe_usb_peripherals, probe_usb_peripherals_in, render_battery_threshold_tmpfiles_conf,
     render_logind_power_dropin, render_usb_no_autosuspend_rules,
     set_battery_charge_threshold_via_polkit, set_usb_no_autosuspend_via_polkit,
-    toggle_system_maintenance_unit_via_polkit, validate_battery_name, validate_usb_hex_id,
+    validate_battery_name, validate_usb_hex_id,
 };
 pub use crate::net_advanced::{
     CustomHostEntry, ETC_HOSTS_PATH, HOSTS_BEGIN_MARKER, HOSTS_END_MARKER, HostsEntriesSnapshot,
@@ -142,7 +144,7 @@ pub use crate::telemetry::{ProcessHealth, dbus_names, parse_well_known_bus_name}
 pub use crate::timers_smart::{
     BlockDeviceHealthInfo, BlockHealthReport, DriveMediaKind, FstabEntry, LsblkDiskMeta,
     PROTECTED_CRITICAL_SYSTEM_TIMERS, SmartCtlParsed, SmartHealthStatus, SystemdTimerInfo,
-    TimerScope, build_toggle_timer_invocation, build_trigger_timer_now_invocation,
+    TimerScope,
     format_duration_usec, format_unix_usec_utc, is_physical_block_device_name,
     is_protected_critical_system_timer, is_valid_timer_or_service_unit, is_valid_timer_unit,
     list_systemd_timers, parse_fstab_with_live_mounts, parse_lsblk_disks_json, parse_smartctl_json,

@@ -39,6 +39,7 @@ fn make_autostart_entry(desktop_id: &str, enabled: bool, is_system_provided: boo
         enabled,
         is_system_provided,
         restriction: None,
+        review: None,
         can_undo: false,
         user_override_path: None,
         source_path: PathBuf::from(if is_system_provided {

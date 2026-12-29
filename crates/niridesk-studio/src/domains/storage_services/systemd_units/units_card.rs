@@ -76,19 +76,23 @@ pub(crate) fn build_package_services(
     runtime: &StudioRuntime,
     coord: &DomainCoordinator,
     locale: UiLocale,
-    package: &str,
-    units: &[(String, bool)],
+    scope: niridesk_sys::DesktopServiceScope,
+) -> gtk4::Box {
+    package_panel(runtime, coord, locale, Source::Package(scope))
+}
+
+pub(super) fn package_panel(
+    runtime: &StudioRuntime,
+    coord: &DomainCoordinator,
+    locale: UiLocale,
+    source: Source,
 ) -> gtk4::Box {
     let body = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    if units.is_empty() {
+    if !source.has_scope(true) && !source.has_scope(false) {
         return body;
     }
     let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     body.append(&actions);
-    let source = Source::Package {
-        name: package.to_owned(),
-        units: units.iter().cloned().collect(),
-    };
     attach(runtime, coord, locale, source, None, &actions, &body);
     body
 }

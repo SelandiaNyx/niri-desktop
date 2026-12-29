@@ -4,13 +4,12 @@
 //! go through the common service review, confirmation and read-back flow.
 
 use std::cell::Cell;
-use std::path::Path;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::probe_desktop_package;
+use niridesk_sys::{DesktopAppEntry, DesktopServiceScope, ServiceError};
 
 use crate::domains::storage_services::build_package_services;
 use crate::domains::{DomainCoordinator, clear_box_children};
@@ -26,13 +25,13 @@ fn caption(text: &str) -> gtk4::Label {
 }
 
 pub(super) fn build(
-    path: &Path,
+    app: &DesktopAppEntry,
     runtime: &StudioRuntime,
     coord: &DomainCoordinator,
     locale: UiLocale,
 ) -> gtk4::Box {
     let page = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    let (launcher, rt, scope) = (path.to_owned(), runtime.clone(), coord.clone());
+    let (launcher, rt, scope) = (app.clone(), runtime.clone(), coord.clone());
     let generation = Rc::new(Cell::new(0_u64));
     let loaded = Rc::new(Cell::new(false));
     page.connect_map(move |page| {
@@ -53,17 +52,11 @@ pub(super) fn build(
             "Checking services in this package…",
         )));
         let weak = page.downgrade();
-        let path = launcher.clone();
+        let app = launcher.clone();
         let (rt2, scope2) = (rt.clone(), scope.clone());
         scope.spawn_scoped(
             &rt,
-            async move {
-                let Some(owner) = probe_desktop_package(&path).await.map_err(|_| ())? else {
-                    return Ok::<_, ()>(None);
-                };
-                let units = owner.service_units().await.map_err(|_| ())?;
-                Ok(Some((owner.name().to_owned(), units)))
-            },
+            async move { DesktopServiceScope::probe(&app).await },
             move |outcome| {
                 let Some(page) = weak.upgrade() else { return };
                 if generation.get() != ticket || !page.is_mapped() {
@@ -71,7 +64,12 @@ pub(super) fn build(
                 }
                 clear_box_children(&page);
                 let message = match outcome {
-                    Err(()) => tr(
+                    Err(ServiceError::Changed) => tr(
+                        locale,
+                        "应用启动器已变化。请刷新应用列表后重新打开。",
+                        "The launcher changed. Refresh the app list and reopen this app.",
+                    ),
+                    Err(_) => tr(
                         locale,
                         "暂时无法核对所属软件包。切换回来可重新查询。",
                         "Package lookup failed. Return to this tab to retry.",
@@ -81,13 +79,13 @@ pub(super) fn build(
                         "此启动项没有可确认的所属软件包。",
                         "No installed package could be verified for this launcher.",
                     ),
-                    Ok(Some((_, units))) if units.is_empty() => tr(
+                    Ok(Some(owner)) if owner.units().is_empty() => tr(
                         locale,
                         "所属软件包没有独立的服务或定时任务。",
                         "This package has no standalone services or timers.",
                     ),
-                    Ok(Some((name, units))) => {
-                        let heading = caption(&name);
+                    Ok(Some(owner)) => {
+                        let heading = caption(owner.package());
                         heading.add_css_class("nd-user-content");
                         heading.add_css_class("nd-row-title");
                         page.append(&heading);
@@ -96,10 +94,15 @@ pub(super) fn build(
                             "这些服务和定时任务可能由同一软件包中的多个应用共用。",
                             "Other apps in this package may share these services and timers.",
                         )));
+                        if owner.units().iter().any(|(name, _)| name.ends_with(".timer")) {
+                            page.append(&caption(tr(
+                                locale,
+                                "启动定时器或更改其自启设置前，需核实触发目标是同一软件包中的服务。",
+                                "Starting a timer or changing its startup setting requires a verified target service in this package.",
+                            )));
+                        }
                         loaded.set(true);
-                        page.append(&build_package_services(
-                            &rt2, &scope2, locale, &name, &units,
-                        ));
+                        page.append(&build_package_services(&rt2, &scope2, locale, owner));
                         return;
                     }
                 };

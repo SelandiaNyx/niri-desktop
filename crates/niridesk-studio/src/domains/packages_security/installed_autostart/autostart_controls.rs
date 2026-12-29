@@ -10,7 +10,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
     AutostartEntry, AutostartRestriction, DesktopAppEntry, SystemOpsError,
-    scan_autostart_entries_for_locale, set_app_autostart, undo_app_autostart,
+    scan_autostart_entries_for_locale,
 };
 
 use super::autostart_and_pacman::autostart_toggle_toast;
@@ -24,12 +24,37 @@ pub(in crate::domains::packages_security) struct AutostartState {
     pub(super) ready: Cell<bool>,
     generation: Cell<u64>,
     writing: Cell<bool>,
+    pending_rule: RefCell<Option<String>>,
+    login_tab: glib::WeakRef<gtk4::Button>,
+    search: glib::WeakRef<gtk4::SearchEntry>,
     refresh: RefCell<Option<Weak<dyn Fn()>>>,
 }
 
 impl AutostartState {
     pub(super) fn set_refresh(&self, callback: Weak<dyn Fn()>) {
         *self.refresh.borrow_mut() = Some(callback);
+    }
+
+    pub(super) fn bind_list(&self, button: &gtk4::Button, search: &gtk4::SearchEntry) {
+        self.login_tab.set(Some(button));
+        self.search.set(Some(search));
+        let pending = self.pending_rule.take();
+        if let Some(id) = pending {
+            self.show_rule(&id);
+        }
+    }
+
+    /// Follow the exact desktop ID in the same browser. Reuse its normal tab
+    /// handler so highlighting, pagination and the search query stay in sync.
+    pub(super) fn show_rule(&self, id: &str) {
+        let (Some(tab), Some(search)) = (self.login_tab.upgrade(), self.search.upgrade()) else {
+            // Application dialogs can also originate on the performance page before
+            // the software browser has been built. Deliver once to this window only.
+            self.pending_rule.replace(Some(id.to_owned()));
+            return;
+        };
+        search.set_text(id);
+        tab.emit_clicked();
     }
 
     fn render(&self) {
@@ -99,6 +124,26 @@ enum Action {
 
 fn failure_message(error: &SystemOpsError, action: Action, loc: UiLocale) -> &'static str {
     match error {
+        SystemOpsError::CommandFailed(code) if code == "autostart-history-changed" => tr(
+            loc,
+            "登录项未改动。备份发生变化，无法确认原撤销记录。",
+            "The login rule was kept, but its backup changed. Previous undo history could not be verified.",
+        ),
+        SystemOpsError::CommandFailed(_) => tr(
+            loc,
+            "无法确认写入后的登录设置，请先核对刷新后的列表。",
+            "Could not verify the saved login setting. Check the refreshed list first.",
+        ),
+        SystemOpsError::Validation(code) if code == "autostart-launcher-changed" => tr(
+            loc,
+            "无法核对原启动器。请刷新应用列表后重新打开此应用。",
+            "Could not verify the original launcher. Refresh the app list and reopen this app.",
+        ),
+        SystemOpsError::Validation(code) if code == "autostart-source-changed" => tr(
+            loc,
+            "登录项、来源或备份已变化。请核对刷新后的列表。",
+            "The login rule, its source or its backup changed. Check the refreshed list.",
+        ),
         SystemOpsError::Validation(_) if matches!(action, Action::Undo) => tr(
             loc,
             "自启文件已变化或快照无效，已保留当前文件。",
@@ -111,10 +156,51 @@ fn failure_message(error: &SystemOpsError, action: Action, loc: UiLocale) -> &'s
         ),
         _ => tr(
             loc,
-            "无法安全备份或更新自启文件。请检查文件权限后重试。",
-            "Could not safely back up or update the login file. Check its permissions and try again.",
+            "无法安全备份或更新自启文件。请先核对列表和文件权限。",
+            "Could not safely back up or update the login file. Check the list and file permissions first.",
         ),
     }
+}
+
+pub(super) fn unverified_text(loc: UiLocale) -> &'static str {
+    tr(
+        loc,
+        "无法确认登录文件，仅供查看",
+        "Unverified login file, read only",
+    )
+}
+
+fn update_and_scan(
+    id: &str,
+    seen: Option<&AutostartEntry>,
+    app: Option<&DesktopAppEntry>,
+    action: Action,
+    loc: UiLocale,
+) -> (
+    Result<Option<AutostartRestriction>, SystemOpsError>,
+    Vec<AutostartEntry>,
+) {
+    let changed = match (seen, action, app) {
+        (Some(row), Action::Set(enabled), app) => row.set_reviewed(enabled, app),
+        (Some(row), Action::Undo, app) => row.undo_reviewed(app),
+        (None, Action::Set(true), Some(app)) => AutostartEntry::create_for(app),
+        _ => Err(SystemOpsError::Validation(
+            "autostart-source-changed".into(),
+        )),
+    };
+    let rows = scan_autostart_entries_for_locale(loc.as_code());
+    let verified = changed.and_then(|receipt| {
+        let now = rows.iter().find(|row| row.desktop_id == id);
+        if !receipt.confirms(&rows)
+            || matches!(action, Action::Set(want) if now.is_none_or(|row| row.enabled != want))
+        {
+            return Err(SystemOpsError::CommandFailed("autostart-readback".into()));
+        }
+        Ok(now
+            .filter(|row| row.enabled)
+            .and_then(|row| row.restriction))
+    });
+    (verified, rows)
 }
 
 /// The dialog observes individual state changes. The full login list also
@@ -161,9 +247,12 @@ impl LoginControl<'_> {
         let linked = self
             .entry
             .is_some_and(|e| e.restriction == Some(AutostartRestriction::LinkedFile));
-        if rt.read_only_mode || linked {
+        let unverified = self.entry.is_some_and(|e| e.review.is_none());
+        if rt.read_only_mode || linked || unverified {
             let reason = if linked {
                 restriction_caption(AutostartRestriction::LinkedFile, loc)
+            } else if unverified {
+                unverified_text(loc)
             } else {
                 tr(loc, "只读预览模式", "Read-only preview")
             };
@@ -183,6 +272,7 @@ impl LoginControl<'_> {
             let id = self.id.to_owned();
             let title = self.title.to_owned();
             let app = self.app.cloned();
+            let seen = self.entry.cloned();
             let from_list = app.is_none();
             Rc::new(move |action: Action| {
                 let (Some(switch), Some(button)) = (sw.upgrade(), undo.upgrade()) else {
@@ -204,7 +294,7 @@ impl LoginControl<'_> {
                 }
                 switch.set_sensitive(false);
                 button.set_sensitive(false);
-                let (id_bg, app) = (id.clone(), app.clone());
+                let (id_bg, app, seen) = (id.clone(), app.clone(), seen.clone());
                 let title = title.clone();
                 let state = state.clone();
                 let done = feedback.clone();
@@ -212,13 +302,7 @@ impl LoginControl<'_> {
                 rt.spawn_on_main(
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            let result = match action {
-                                Action::Set(want) => {
-                                    set_app_autostart(&id_bg, want, app.as_ref()).map(|_| ())
-                                }
-                                Action::Undo => undo_app_autostart(&id_bg),
-                            };
-                            (result, scan_autostart_entries_for_locale(loc.as_code()))
+                            update_and_scan(&id_bg, seen.as_ref(), app.as_ref(), action, loc)
                         })
                         .await
                     },
@@ -229,7 +313,12 @@ impl LoginControl<'_> {
                                 state.finish_write(Some(rows));
                                 match result {
                                     Err(err) => failure_message(&err, action, loc).to_owned(),
-                                    Ok(()) => match action {
+                                    Ok(Some(reason)) => format!(
+                                        "{} · {}",
+                                        tr(loc, "已保存登录设置", "Login setting saved"),
+                                        restriction_caption(reason, loc)
+                                    ),
+                                    Ok(None) => match action {
                                         Action::Set(want) => {
                                             autostart_toggle_toast(want, &title, loc)
                                         }
@@ -286,6 +375,7 @@ mod tests {
             exec: "demo".into(),
             enabled: true,
             restriction: None,
+            review: None,
             can_undo: true,
             is_system_provided: false,
             user_override_path: None,
@@ -327,6 +417,10 @@ mod tests {
             }
             for error in [
                 SystemOpsError::Validation("external".into()),
+                SystemOpsError::Validation("autostart-source-changed".into()),
+                SystemOpsError::Validation("autostart-launcher-changed".into()),
+                SystemOpsError::CommandFailed("autostart-readback".into()),
+                SystemOpsError::CommandFailed("autostart-history-changed".into()),
                 SystemOpsError::PermissionDenied("external".into()),
             ] {
                 for action in [Action::Undo, Action::Set(false)] {

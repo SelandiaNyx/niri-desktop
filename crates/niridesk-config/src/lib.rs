@@ -14,6 +14,7 @@ pub mod memory;
 pub mod pacman;
 pub mod privacy;
 pub mod proof;
+pub mod services;
 mod target;
 pub mod zram;
 pub use target::{SYSTEM_TARGETS, SystemTarget};

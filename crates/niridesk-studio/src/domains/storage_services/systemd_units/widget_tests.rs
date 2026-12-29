@@ -8,9 +8,9 @@ use niridesk_ipc::{StudioTab, UiLocale};
 use niridesk_sys::{ServiceCatalog, ServiceEntry, SystemdServiceInfo};
 
 use super::super::timers_panel;
+use super::build_systemd_units_card;
 use super::catalog::{Inventory, Source};
 use super::units_card::attach;
-use super::{build_package_services, build_systemd_units_card};
 use crate::domains::DomainCoordinator;
 use crate::runtime::StudioRuntime;
 
@@ -38,21 +38,42 @@ fn package_panel_and_cards_use_read_only_rows_with_bounded_width() {
                 ("demo.service".to_owned(), true),
                 ("other.service".to_owned(), false),
             ];
-            let panel = build_package_services(&runtime, &coord, locale, "demo", &names);
+            let panel = super::units_card::package_panel(
+                &runtime,
+                &coord,
+                locale,
+                Source::Preview {
+                    name: "demo".into(),
+                    units: names,
+                },
+            );
             let services = build_systemd_units_card(&runtime, &coord, &logs, locale);
             let timers = timers_panel::build_timers_panel_card(&runtime, &coord, &logs, locale);
             for widget in [&panel, &services, &timers] {
                 assert!(widget.measure(gtk4::Orientation::Horizontal, -1).0 <= 728);
             }
-            for compact in [true, false] {
+            for (compact, timer) in [(true, false), (false, false), (true, true)] {
                 let body = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
                 let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
                 body.append(&actions);
-                let id = format!("{}.service", "x".repeat(119));
+                let id = format!(
+                    "{}.{}",
+                    "x".repeat(119),
+                    if timer { "timer" } else { "service" }
+                );
+                let schedules = if timer {
+                    vec![super::catalog::sample_schedule(
+                        &id,
+                        &format!("{}.service", "y".repeat(200)),
+                        niridesk_sys::TimerScope::User,
+                    )]
+                } else {
+                    vec![]
+                };
                 let source = if compact {
-                    Source::Package {
+                    Source::Preview {
                         name: "demo".into(),
-                        units: [(id.clone(), true), ("demo.service".into(), false)].into(),
+                        units: [("demo.service".into(), false), (id.clone(), true)].into(),
                     }
                 } else {
                     Source::Services
@@ -84,10 +105,14 @@ fn package_panel_and_cards_use_read_only_rows_with_bounded_width() {
                     last_install_change: None,
                 };
                 *view.inventory.borrow_mut() =
-                    Inventory::build(catalog, &source, true, Some(vec![]), locale);
+                    Inventory::build(catalog, &source, true, Some(schedules), locale);
                 view.render();
                 let mut controls = Vec::new();
                 buttons(body.upcast_ref(), &mut controls);
+                assert!(!controls.iter().any(|button| matches!(
+                    button.label().as_deref(),
+                    Some("立即执行" | "Run now")
+                )));
                 let label =
                     super::copy::action_label(niridesk_sys::SystemdUnitAction::Stop, locale);
                 let matching: Vec<_> = controls
@@ -102,7 +127,7 @@ fn package_panel_and_cards_use_read_only_rows_with_bounded_width() {
                     "service content minimum width {width}"
                 );
                 eprintln!(
-                    "service controls rendered in {locale:?}, compact {compact}, minimum width {width}"
+                    "service controls rendered in {locale:?}, compact {compact}, timer {timer}, minimum width {width}"
                 );
                 let weak = Rc::downgrade(&view);
                 drop(controls);

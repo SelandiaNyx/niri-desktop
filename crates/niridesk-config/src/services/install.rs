@@ -9,13 +9,17 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use super::{ServiceError, is_valid_systemd_unit_name, units::protects_session};
-use crate::system_ops::SystemdUnitAction;
+use super::{
+    ServiceError, SystemdUnitAction,
+    definition::{directory, stamp},
+    is_valid_systemd_unit_name, protects_session,
+};
 
 /// This proof records only relative install paths, never the unit definition or secrets.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct InstallProof {
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct InstallProof {
     pub enabled: bool,
+    pub identity: String,
     pub links: BTreeSet<PathBuf>,
 }
 
@@ -36,7 +40,9 @@ fn link_report(raw: &str) -> Result<(bool, BTreeSet<PathBuf>), ServiceError> {
         if !path.is_absolute() || raw.chars().any(char::is_control) || links.len() >= 256 {
             return Err(ServiceError::Linked);
         }
-        links.insert(path.to_owned());
+        if !links.insert(path.to_owned()) {
+            return Err(ServiceError::Linked);
+        }
     }
     Ok((enabled, links))
 }
@@ -132,12 +138,50 @@ fn expected_links(
     Ok(expected)
 }
 
-fn check_directory(path: &Path) -> Result<(), ServiceError> {
+fn check_directory(path: &Path, user: bool) -> Result<Option<(u64, u64)>, ServiceError> {
+    use std::os::unix::fs::MetadataExt;
     match fs::symlink_metadata(path) {
-        Ok(m) if m.is_dir() => Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Ok(m) if m.is_dir() && (user || m.uid() == 0 && m.mode() & 0o022 == 0) => {
+            Ok(Some((m.dev(), m.ino())))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         _ => Err(ServiceError::Linked),
     }
+}
+
+/// New systemd versions can unmask dependency links on an enable even
+/// when the unit itself is disabled. Such masks are custom state that an
+/// inverse disable cannot reproduce. Refuse just that installation change.
+fn verify_masks(root: &Path, unit: &str) -> Result<(), ServiceError> {
+    let entries = match fs::read_dir(root) {
+        Ok(items) => items,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(ServiceError::Linked),
+    };
+    for (index, item) in entries.enumerate() {
+        if index >= 4096 {
+            return Err(ServiceError::Linked);
+        }
+        let item = item.map_err(|_| ServiceError::Linked)?;
+        let name = item.file_name();
+        if ![".wants", ".requires", ".upholds"]
+            .iter()
+            .any(|s| name.as_encoded_bytes().ends_with(s.as_bytes()))
+        {
+            continue;
+        }
+        if !item.file_type().is_ok_and(|t| t.is_dir()) {
+            return Err(ServiceError::Linked);
+        }
+        let path = item.path().join(unit);
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            // Any extra matching file is incompatible with a clean,
+            // disabled starting point, including a link to /dev/null.
+            _ => return Err(ServiceError::Linked),
+        }
+    }
+    Ok(())
 }
 
 fn verify_paths(
@@ -145,15 +189,22 @@ fn verify_paths(
     expected: BTreeSet<PathBuf>,
     fragment: &Path,
     output: &str,
+    user: bool,
 ) -> Result<InstallProof, ServiceError> {
     let (enabled, reported) = link_report(output)?;
     let intended: BTreeSet<_> = expected.iter().map(|path| dir.join(path)).collect();
     if (enabled && reported != intended) || (!enabled && !reported.is_empty()) {
         return Err(ServiceError::Linked);
     }
-    check_directory(dir)?;
+    if !user {
+        directory(dir.parent().ok_or(ServiceError::Linked)?)?;
+    }
+    let mut evidence = vec![format!("{:?}", check_directory(dir, user)?)];
     for path in intended {
-        check_directory(path.parent().ok_or(ServiceError::Linked)?)?;
+        evidence.push(format!(
+            "{:?}",
+            check_directory(path.parent().ok_or(ServiceError::Linked)?, user)?
+        ));
         // A conflicting file can be overwritten by systemd's dependency link
         // creation even without --force. Check for broken symlinks as well.
         match fs::symlink_metadata(&path) {
@@ -161,28 +212,38 @@ fn verify_paths(
             Ok(m)
                 if enabled
                     && m.is_symlink()
-                    && fs::read_link(&path).is_ok_and(|target| target == fragment) => {}
+                    && (user || std::os::unix::fs::MetadataExt::uid(&m) == 0)
+                    && fs::read_link(&path)
+                        .is_ok_and(|target| target.as_os_str() == fragment.as_os_str()) =>
+            {
+                evidence.push(stamp(&m));
+            }
             _ => return Err(ServiceError::Linked),
         }
     }
     Ok(InstallProof {
+        identity: crate::proof::content("service-install-v1", Some(&evidence.join("/"))),
         enabled,
         links: expected,
     })
 }
 
-pub(super) fn prove(
+pub fn prove(
     unit: &str,
     user: bool,
     fragment: &Path,
     definition: &str,
     output: &str,
+    user_root: Option<&Path>,
 ) -> Result<InstallProof, ServiceError> {
     let dir = if user {
-        crate::fs_safe::resolve_xdg_dir_strict("XDG_CONFIG_HOME", ".config")
-            .map_err(|_| ServiceError::Identity)?
+        user_root
+            .ok_or(ServiceError::Identity)?
             .join("systemd/user")
     } else {
+        if user_root.is_some() {
+            return Err(ServiceError::Identity);
+        }
         PathBuf::from("/etc/systemd/system")
     };
     let expected = expected_links(unit, user, definition)?;
@@ -207,13 +268,17 @@ pub(super) fn prove(
             }
         }
     }
-    verify_paths(&dir, expected, fragment, output)
+    let proof = verify_paths(&dir, expected, fragment, output, user)?;
+    if !proof.enabled {
+        verify_masks(&dir, unit)?;
+    }
+    Ok(proof)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs_safe::sockets::SocketWorkspace;
+    use niridesk_fs::sockets::SocketWorkspace;
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -249,7 +314,7 @@ mod tests {
         let verify = |raw: &str| {
             let rules =
                 expected_links("demo.service", true, "[Install]\nWantedBy=default.target").unwrap();
-            verify_paths(dir, rules, &fragment, raw)
+            verify_paths(dir, rules, &fragment, raw, true)
         };
         let enabled = format!("enabled\n  {}\n", link.display());
         assert!(verify("disabled\n").is_ok());
@@ -266,5 +331,42 @@ mod tests {
         fs::remove_file(&link).unwrap();
         fs::write(&link, b"custom").unwrap();
         assert!(verify("disabled\n").is_err());
+    }
+
+    #[test]
+    fn same_path_relink_changes_proof_and_a_custom_mask_is_not_a_clean_disable() {
+        let ws = SocketWorkspace::new().unwrap();
+        let root = ws.path();
+        let folder = root.join("default.target.wants");
+        fs::create_dir(&folder).unwrap();
+        let actual = folder.join("demo.service");
+        let fragment = root.join("demo.service");
+        fs::write(&fragment, "[Install]\nWantedBy=default.target\n").unwrap();
+        symlink(&fragment, &actual).unwrap();
+        let observed = || {
+            verify_paths(
+                root,
+                ["default.target.wants/demo.service".into()].into(),
+                &fragment,
+                &format!("enabled\n  {}\n", actual.display()),
+                true,
+            )
+            .unwrap()
+        };
+        let a = observed();
+        let incoming = root.join("new");
+        symlink(&fragment, &incoming).unwrap();
+        fs::rename(incoming, &actual).unwrap();
+        let b = observed();
+        assert_eq!(a.links, b.links);
+        assert_ne!(a.identity, b.identity);
+        fs::remove_file(actual).unwrap();
+        symlink("/dev/null", folder.join("other.service")).unwrap();
+        assert!(verify_masks(root, "demo.service").is_ok());
+        symlink("/dev/null", folder.join("demo.service")).unwrap();
+        assert_eq!(
+            verify_masks(root, "demo.service"),
+            Err(ServiceError::Linked)
+        );
     }
 }

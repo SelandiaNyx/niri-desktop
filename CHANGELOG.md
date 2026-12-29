@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Services and login items
+
+- Studio rechecks launcher, package, timer and service identities across authorization and undo. System jobs use the matching `service-v1` helper. A short job that was skipped is distinct from one that ran and exited.
+- Maintenance controls show current and startup states separately. A timer can catch up on missed work. Socket activation can bring a stopped service back.
+- Login rules with a different command stay independent of an application with the same desktop ID. Undo checks the provider that would become visible again.
+
 ### Display brightness
 
 - Studio now lists individual displays, reads external levels on request, restores exact prior levels when safe and lets users choose a session shortcut target. Missing optional tools use the package review flow.

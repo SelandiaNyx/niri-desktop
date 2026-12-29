@@ -6,7 +6,7 @@ use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::apps_and_store::DesktopAppEntry;
+use crate::apps_and_store::parse_desktop_entry_str;
 use crate::system_ops::{SystemOpsError, current_unix_ms};
 
 use super::*;
@@ -41,27 +41,6 @@ impl TempAutostartDirs {
 impl Drop for TempAutostartDirs {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-fn sample_app(desktop_id: &str) -> DesktopAppEntry {
-    DesktopAppEntry {
-        desktop_id: desktop_id.into(),
-        desktop_path: PathBuf::from(format!("/usr/share/applications/{desktop_id}")),
-        name_en: "Alacritty".into(),
-        name_zh: Some("Alacritty 终端".into()),
-        generic_name: Some("Terminal".into()),
-        comment_en: Some("GPU accelerated terminal".into()),
-        comment_zh: Some("GPU 加速终端".into()),
-        icon: Some("Alacritty".into()),
-        exec_raw: "alacritty".into(),
-        exec_argv: vec!["alacritty".into()],
-        working_dir: None,
-        terminal: false,
-        categories: vec!["System".into()],
-        keywords: vec![],
-        startup_wm_class: Some("Alacritty".into()),
-        prefers_dgpu: false,
     }
 }
 
@@ -263,7 +242,22 @@ X-GNOME-Autostart-enabled=false
     assert!(custom_txt.contains("X-GNOME-Autostart-enabled=true"));
 
     // 6. Enable new DesktopAppEntry & then disable user-only entry without removing it
-    let alacritty = sample_app("Alacritty.desktop");
+    // The app action reopens the winning launcher. A fabricated descriptor
+    // pointing into /usr/share would depend on the host's installed package.
+    let launchers = dirs.root.join("applications");
+    fs::create_dir(&launchers).unwrap();
+    let launcher = launchers.join("Alacritty.desktop");
+    let desktop = "[Desktop Entry]\nType=Application\nName=Alacritty\nName[zh_CN]=Alacritty 终端\nIcon=Alacritty\nExec=alacritty\nTerminal=false\n";
+    fs::write(&launcher, desktop).unwrap();
+    let alacritty = parse_desktop_entry_str("Alacritty.desktop", &launcher, desktop).unwrap();
+    fs::remove_file(&launcher).unwrap();
+    assert!(matches!(
+        set_app_autostart_in(&alacritty.desktop_id, true, Some(&alacritty),
+            &dirs.system_dir, &dirs.user_dir),
+        Err(SystemOpsError::Validation(reason)) if reason == "autostart-launcher-changed"
+    ));
+    assert!(!dirs.user_dir.join("Alacritty.desktop").exists());
+    fs::write(&launcher, desktop).unwrap();
     assert!(
         set_app_autostart_in(
             "Alacritty.desktop",
@@ -274,8 +268,7 @@ X-GNOME-Autostart-enabled=false
         )
         .unwrap()
     );
-    let after_add =
-        scan_autostart_entries_for_locale_in(&dirs.system_dir, &dirs.user_dir, "zh_CN");
+    let after_add = scan_autostart_entries_for_locale_in(&dirs.system_dir, &dirs.user_dir, "zh_CN");
     let ala_entry = after_add
         .iter()
         .find(|e| e.desktop_id == "Alacritty.desktop")
@@ -296,8 +289,7 @@ X-GNOME-Autostart-enabled=false
         .unwrap()
     );
     assert!(dirs.user_dir.join("Alacritty.desktop").is_file());
-    let after_del =
-        scan_autostart_entries_for_locale_in(&dirs.system_dir, &dirs.user_dir, "zh_CN");
+    let after_del = scan_autostart_entries_for_locale_in(&dirs.system_dir, &dirs.user_dir, "zh_CN");
     assert!(
         after_del
             .iter()
@@ -324,7 +316,13 @@ fn autostart_reexports_roundtrip_symlink_and_only_show_in_preservation()
         &dirs.user_dir
     )?);
     assert!(matches!(
-        set_app_autostart_in("absent.desktop", true, None, &dirs.system_dir, &dirs.user_dir),
+        set_app_autostart_in(
+            "absent.desktop",
+            true,
+            None,
+            &dirs.system_dir,
+            &dirs.user_dir
+        ),
         Err(SystemOpsError::Validation(_))
     ));
     for bad in [
@@ -368,14 +366,16 @@ fn autostart_reexports_roundtrip_symlink_and_only_show_in_preservation()
     fs::write(&victim, "keep")?;
     fs::remove_file(&user_file)?;
     symlink(&victim, &user_file)?;
-    assert!(set_app_autostart_in(
-        "scoped.desktop",
-        false,
-        None,
-        &dirs.system_dir,
-        &dirs.user_dir
-    )
-    .is_err());
+    assert!(
+        set_app_autostart_in(
+            "scoped.desktop",
+            false,
+            None,
+            &dirs.system_dir,
+            &dirs.user_dir
+        )
+        .is_err()
+    );
     assert_eq!(fs::read_to_string(&victim)?, "keep");
     Ok(())
 }

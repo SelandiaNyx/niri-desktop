@@ -109,7 +109,7 @@ pub(super) fn populate_desktop_apps_tab(
             let autostart = shared.autostart.clone();
             let topology = shared.cpu_topo.clone();
             let prefs = controls.record.clone();
-            let id = app.desktop_id.clone();
+            let launcher = app.clone();
             let prefers = app.prefers_dgpu;
             Rc::new(move || {
                 let (Some(status), Some(anchor)) = (status.upgrade(), anchor.upgrade()) else {
@@ -119,7 +119,7 @@ pub(super) fn populate_desktop_apps_tab(
                     .entries
                     .borrow()
                     .iter()
-                    .any(|entry| entry.desktop_id == id && entry.enabled);
+                    .any(|entry| entry.enabled && entry.restriction.is_none() && entry.matches_launcher(&launcher));
                 refresh_desktop_row_status(
                     &status,
                     &anchor,

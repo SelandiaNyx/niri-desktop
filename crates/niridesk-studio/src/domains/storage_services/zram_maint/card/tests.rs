@@ -7,16 +7,15 @@
 //!   all 65 Unicode control code points, all 18 non-ASCII Unicode whitespace scalars, UTF-8
 //!   scalar truncation boundaries, `usize::MAX` overflow safety, empty fallbacks, and both locales.
 
+use super::super::helpers::RuntimeStatus;
 use niridesk_design::{tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{PowerHardwareStatus, PowerKeyAction};
 
 use crate::domains::BadgeKind;
 
 use super::format::{
-    MAX_ERROR_DISPLAY_CHARS, MAX_ZRAM_FIELD_CHARS, format_maint_badge, format_probe_error_msg,
-    format_zram_algo_text, format_zram_badge, format_zram_device_text, format_zram_expr_text,
-    sanitize_display_text,
+    MAX_ERROR_DISPLAY_CHARS, MAX_ZRAM_FIELD_CHARS, format_probe_error_msg, format_zram_algo_text,
+    format_zram_badge, format_zram_device_text, format_zram_expr_text, sanitize_display_text,
 };
 
 const ALL_17_BIDI_CHARS: [char; 17] = [
@@ -38,20 +37,13 @@ fn all_65_control_chars() -> Vec<char> {
         .collect()
 }
 
-fn sample_status() -> PowerHardwareStatus {
-    PowerHardwareStatus {
-        battery_name: None,
-        battery_percent: None,
-        battery_status: None,
-        charge_threshold_supported: false,
-        charge_threshold_end: None,
-        handle_power_key: PowerKeyAction::Poweroff,
-        handle_lid_switch: PowerKeyAction::Poweroff,
+fn sample_status() -> RuntimeStatus {
+    RuntimeStatus {
+        generator: false,
+        devices: None,
         zram_size_expr: String::new(),
         zram_algo: String::new(),
         zram_active: false,
-        oomd_active: false,
-        fstrim_timer_active: false,
     }
 }
 
@@ -191,7 +183,7 @@ fn format_zram_device_text_sanitizes_filters_and_truncates_devices() {
 
 #[test]
 fn format_zram_expr_and_algo_enforce_exact_field_cap_and_fallbacks() {
-    let mut st = PowerHardwareStatus {
+    let mut st = RuntimeStatus {
         zram_size_expr: " \u{202E}\t\n\u{00A0} ".to_string(),
         zram_algo: "\u{2066}\x00\u{3000}".to_string(),
         ..sample_status()
@@ -232,29 +224,16 @@ fn format_zram_expr_and_algo_enforce_exact_field_cap_and_fallbacks() {
 }
 
 #[test]
-fn format_maint_badge_and_probe_error_boundaries() {
+fn format_probe_error_boundaries() {
     let all_bidi_str: String = ALL_17_BIDI_CHARS.into_iter().collect();
     for loc in UiLocale::ALL {
-        let (ok_kind, ok_oomd) = format_maint_badge(true, "运行中", "Active", loc);
-        let (off_kind, off_oomd) = format_maint_badge(false, "运行中", "Active", loc);
-        assert_eq!(ok_kind, BadgeKind::Ok);
-        assert_eq!(off_kind, BadgeKind::Neutral);
-        assert_eq!(ok_oomd, tr(loc, "运行中", "Active"));
-        assert_eq!(off_oomd, tr(loc, "未启用", "Inactive"));
-        assert_eq!(validate_single_language_copy(loc, ok_oomd), Ok(()));
-        assert_eq!(validate_single_language_copy(loc, off_oomd), Ok(()));
-
-        let (ok_trim_kind, ok_trim) = format_maint_badge(true, "已启用", "Active", loc);
-        assert_eq!(ok_trim_kind, BadgeKind::Ok);
-        assert_eq!(validate_single_language_copy(loc, ok_trim), Ok(()));
-
         let blank_err = format_probe_error_msg(&format!(" \r\n{all_bidi_str}\x00\u{3000} "), loc);
         assert_eq!(
             blank_err,
             tr(
                 loc,
-                "探测 ZRAM 与维护服务状态失败。",
-                "Failed probing ZRAM & maintenance status.",
+                "无法读取 ZRAM 运行状态。",
+                "Could not read ZRAM status.",
             )
         );
         assert_eq!(validate_single_language_copy(loc, &blank_err), Ok(()));
@@ -428,7 +407,7 @@ fn formatters_truncate_multibyte_cjk_and_emoji_at_exact_scalar_boundaries() {
         assert!(m_exact.ends_with(&err_exact) && !m_exact.ends_with('…'));
         assert!(m_over.ends_with('…'));
         let payload = m_over
-            .strip_prefix("探测 ZRAM 与维护服务状态失败：")
+            .strip_prefix("无法读取 ZRAM 运行状态：")
             .expect("zh err prefix");
         assert_eq!(payload.chars().count(), MAX_ERROR_DISPLAY_CHARS);
     }
@@ -480,34 +459,17 @@ fn card_ui_copy_passes_single_language_audit() {
             tr(loc, "压缩算法选择", "Compression Algorithm"),
             tr(loc, "预览修改", "Review changes"),
             tr(loc, "只读预览模式", "Read-only preview"),
-            tr(
-                loc,
-                "系统后台维护与防卡死保护",
-                "Background Maintenance Guards",
-            ),
-            tr(loc, "内存溢出防卡死保护", "OOM Freeze Protection"),
-            tr(loc, "固态硬盘每周自动 TRIM", "Weekly SSD TRIM"),
             tr(loc, "检测中", "Probing"),
             tr(loc, "探测失败", "Probe Failed"),
             tr(
                 loc,
-                "ZRAM 内存压缩与后台维护保护",
-                "ZRAM Memory Compression & Maintenance Guards",
+                "ZRAM 内存压缩与后台维护",
+                "ZRAM and background maintenance",
             ),
             tr(
                 loc,
                 "修改尚未保存。预览后可授权保存，当前交换区保持运行。",
                 "Review these edits before saving. Active swap stays in use.",
-            ),
-            tr(
-                loc,
-                "通过 Polkit 立即启用或停用该系统守护单元并设置开机自启",
-                "Enable or disable this system maintenance unit immediately via Polkit",
-            ),
-            tr(
-                loc,
-                "修改 ZRAM 配置或切换后台维护服务将弹出 Polkit 管理员鉴权窗口。",
-                "Applying ZRAM config or toggling maintenance guards requests Polkit authentication.",
             ),
         ] {
             assert_eq!(

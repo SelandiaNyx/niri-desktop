@@ -27,6 +27,15 @@ fn file(user: bool) -> &'static str {
     if user { "user.json" } else { "system.json" }
 }
 
+/// Only opaque digests persist. Neither launcher paths nor activation names from
+/// a snapshot may be used as authority. The view must rediscover both independently.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ApplicationProof {
+    pub scope: String,
+    pub activation: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Record {
@@ -35,6 +44,12 @@ pub(super) struct Record {
     package: Option<String>,
     previously_enabled: bool,
     signature: String,
+    #[serde(default)]
+    guarded: bool,
+    #[serde(default)]
+    confirmed_links: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    application: Option<ApplicationProof>,
 }
 
 fn signature(view: &Snapshot) -> Result<String, ServiceError> {
@@ -45,6 +60,13 @@ fn signature(view: &Snapshot) -> Result<String, ServiceError> {
 }
 
 impl Record {
+    pub fn guarded(&self) -> bool {
+        self.guarded
+    }
+    pub fn application(&self) -> Option<&ApplicationProof> {
+        self.confirmed_links.as_ref().and(self.application.as_ref())
+    }
+
     pub fn target(&self) -> Target {
         Target {
             unit: self.unit.clone(),
@@ -63,10 +85,10 @@ impl Record {
 
     pub fn check(&self, snapshot: &Snapshot) -> Result<(), ServiceError> {
         if signature(snapshot)? != self.signature
-            || snapshot
-                .install
-                .as_ref()
-                .is_none_or(|install| install.enabled == self.previously_enabled)
+            || snapshot.install.as_ref().is_none_or(|install| {
+                install.enabled == self.previously_enabled
+                    || self.confirmed_links.as_ref() != Some(&install.identity)
+            })
         {
             return Err(ServiceError::Changed);
         }
@@ -77,6 +99,16 @@ impl Record {
         let record: Self = serde_json::from_str(raw).map_err(|_| ServiceError::Snapshot)?;
         if record.user != user
             || record.signature.len() != 64
+            || record.application.as_ref().is_some_and(|app| {
+                !record.guarded
+                    || record.package.is_none()
+                    || !niridesk_config::proof::is_token(&app.scope)
+                    || record.unit.ends_with(".timer") != app.activation.is_some()
+                    || app
+                        .activation
+                        .as_deref()
+                        .is_some_and(|id| !niridesk_config::proof::is_token(id))
+            })
             || record
                 .package
                 .as_deref()
@@ -110,6 +142,7 @@ pub(super) struct Journal {
     name: &'static str,
     previous: Option<Image>,
     pending: Option<Image>,
+    application: Option<ApplicationProof>,
 }
 
 impl Journal {
@@ -135,7 +168,12 @@ impl Journal {
             name,
             previous,
             pending: None,
+            application: None,
         })
+    }
+
+    pub fn bind_application(&mut self, proof: Option<&ApplicationProof>) {
+        self.application = proof.cloned();
     }
 
     /// A previously reviewed undo cannot replace a newer receipt belonging to
@@ -146,24 +184,37 @@ impl Journal {
         target: &Target,
         action: SystemdUnitAction,
         view: &Snapshot,
+        guarded: bool,
     ) -> Result<(), ServiceError> {
         let previous = self.previous.as_ref().ok_or(ServiceError::Changed)?;
         let record = Record::parse(&previous.text, target.user)?;
-        if record.target() != *target || record.action() != action {
+        if record.target() != *target
+            || record.action() != action
+            || record.guarded != guarded
+            || record.application != self.application
+        {
             return Err(ServiceError::Changed);
         }
         record.check(view)
     }
 
-    /// Write first. If the process dies after systemd accepted the request, recovery
-    /// remains possible. A pending entry that never took effect fails Record::check.
-    pub fn save(&mut self, target: &Target, view: &Snapshot) -> Result<(), ServiceError> {
+    /// A pending record is a backup only. No grant or helper receipt is
+    /// inferred from an unrelated administrator making the same change.
+    pub fn save(
+        &mut self,
+        target: &Target,
+        view: &Snapshot,
+        guarded: bool,
+    ) -> Result<(), ServiceError> {
         let record = Record {
             unit: target.unit.clone(),
             user: target.user,
             package: target.package.clone(),
             previously_enabled: view.install.as_ref().ok_or(ServiceError::Snapshot)?.enabled,
             signature: signature(view)?,
+            guarded,
+            confirmed_links: None,
+            application: self.application.clone(),
         };
         let text = serde_json::to_string(&record).map_err(|_| ServiceError::Snapshot)?;
         let pending = Some(Image { text, mode: 0o600 });
@@ -171,6 +222,26 @@ impl Journal {
             .map_err(|_| ServiceError::Snapshot)?;
         self.pending = pending;
         Ok(())
+    }
+
+    /// Promote only after the exact command and its external readback
+    /// both succeeded. Recreating a link at the same name changes identity.
+    pub fn complete(&self, after: &Snapshot) -> Result<(), ServiceError> {
+        let pending = self.pending.as_ref().ok_or(ServiceError::Snapshot)?;
+        let mut record = Record::parse(&pending.text, self.name == file(true))?;
+        record.confirmed_links = Some(
+            after
+                .install
+                .as_ref()
+                .ok_or(ServiceError::Snapshot)?
+                .identity
+                .clone(),
+        );
+        record.check(after)?;
+        let text = serde_json::to_string(&record).map_err(|_| ServiceError::Snapshot)?;
+        let completed = Some(Image { text, mode: 0o600 });
+        managed_file::replace(&self.dir, self.name, LIMIT, &self.pending, &completed)
+            .map_err(|_| ServiceError::Snapshot)
     }
 
     /// Cancellation or a verified no-op must not erase the last working undo.
@@ -194,7 +265,13 @@ mod tests {
         let mut original = super::super::tests::transactions::installed(false);
         let mut journal = Journal::open(dir, true).unwrap();
         assert!(matches!(Journal::open(dir, true), Err(ServiceError::Busy)));
-        journal.save(&target, &original).unwrap();
+        journal.save(&target, &original, false).unwrap();
+        let after = super::super::tests::transactions::installed(true);
+        assert_eq!(
+            load(dir, true).unwrap().unwrap().check(&after),
+            Err(ServiceError::Changed)
+        );
+        journal.complete(&after).unwrap();
         drop(journal);
         let record = load(dir, true).unwrap().unwrap();
         assert_eq!(record.target(), target);
@@ -203,12 +280,15 @@ mod tests {
         assert!(record.check(&original).is_err());
         original.install.as_mut().unwrap().enabled = true;
         record.check(&original).unwrap();
+        let mut replaced = original.clone();
+        replaced.install.as_mut().unwrap().identity = "another link inode".into();
+        assert_eq!(record.check(&replaced), Err(ServiceError::Changed));
         original.digest += "changed";
         assert!(record.check(&original).is_err());
         let metadata = std::fs::metadata(dir.join(file(true))).unwrap();
         assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
         let mut next = Journal::open(dir, true).unwrap();
-        next.save(&target, &original).unwrap();
+        next.save(&target, &original, false).unwrap();
         next.restore_previous().unwrap();
         assert_eq!(
             load(dir, true).unwrap().unwrap().signature,

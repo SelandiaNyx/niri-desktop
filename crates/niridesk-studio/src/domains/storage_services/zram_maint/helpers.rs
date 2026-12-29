@@ -5,7 +5,7 @@
 //!   `/proc/swaps` reading, strict `/dev/zram[0-9]+` token parsing (rejecting Bidi/format and
 //!   non-tab control characters), `zram-generator` presence checks, config normalizers, and the
 //!   shared two-line pill button helper.
-//! - **Explicitly does NOT touch**: Polkit writes (`zram_actions.rs`) or GTK card layout (`card/`).
+//! - **Explicitly does NOT touch**: Polkit writes or GTK card layout (`card/`).
 //! - **Safety & degradation boundaries**: Passes `reject_symlink = false` to
 //!   `read_string_bounded_strict` so `/proc/*` kernel symlinks resolve safely without `O_NOFOLLOW`
 //!   while enforcing `O_NONBLOCK`, `fstat` regular-file checks, and a 128 KiB read ceiling.
@@ -15,7 +15,7 @@ use std::path::Path;
 
 use gtk4::prelude::*;
 use niridesk_sys::fs_safe::read_string_bounded_strict;
-use niridesk_sys::{PowerHardwareStatus, probe_power_hardware_status, probe_zram0_runtime};
+use niridesk_sys::probe_zram0_runtime;
 
 use crate::domains::set_pointer;
 use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
@@ -112,7 +112,9 @@ pub(super) fn read_proc_swaps_bounded(path: &Path, max_bytes: usize) -> io::Resu
 /// Readout is live data. The editable boot fragment has its own asynchronous
 /// path so a status refresh cannot replace an unsaved size or algorithm.
 pub(super) struct RuntimeStatus {
-    pub power: PowerHardwareStatus,
+    pub zram_size_expr: String,
+    pub zram_algo: String,
+    pub zram_active: bool,
     pub generator: bool,
     pub devices: Option<Vec<String>>,
 }
@@ -123,16 +125,14 @@ pub(super) fn probe_runtime() -> RuntimeStatus {
         .filter(|raw| has_swap_header(raw))
         .map(|raw| detect_active_zram_devices_from_swaps(&raw));
     let (bytes, algorithm) = probe_zram0_runtime();
-    let mut power = probe_power_hardware_status();
-    // The general power snapshot accepts config fallbacks, even a default
-    // algorithm. Only present the selected zram0 sysfs values as measurements.
-    power.zram_active = devices.as_ref().is_some_and(|list| !list.is_empty());
-    power.zram_algo = algorithm.unwrap_or_else(|| "—".into());
-    power.zram_size_expr = bytes
-        .map(|value| format!("{} MiB", value / 1_048_576))
-        .unwrap_or_else(|| "—".into());
+    // Only show live ZRAM values here. A battery, lid policy, service
+    // probe, or a boot config fallback cannot stand in for sysfs.
     RuntimeStatus {
-        power,
+        zram_active: devices.as_ref().is_some_and(|list| !list.is_empty()),
+        zram_algo: algorithm.unwrap_or_else(|| "—".into()),
+        zram_size_expr: bytes
+            .map(|value| format!("{} MiB", value / 1_048_576))
+            .unwrap_or_else(|| "—".into()),
         generator: is_zram_generator_installed(),
         devices,
     }

@@ -183,6 +183,7 @@ use crate::domains::{DesktopAppIndex, score_search_match};
             enabled: true,
             is_system_provided: true,
             restriction: None,
+            review: None,
             can_undo: false,
             user_override_path: None,
             source_path: PathBuf::from("/etc/xdg/autostart/foo.desktop"),
@@ -489,4 +490,3 @@ use crate::domains::{DesktopAppIndex, score_search_match};
         assert!(score_search_match("waydroid health", &["Waydroid", "health@2.0-serv"], &["/vendor/bin/hw/android.hardware.health@2.0-service.waydroid"]).is_some());
         assert!(score_search_match("waydroid firefox", &["Waydroid"], &["/usr/bin/waydroid"]).is_none());
     }
-

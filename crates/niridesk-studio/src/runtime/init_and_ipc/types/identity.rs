@@ -1,10 +1,11 @@
-//! Window-local receipts for two independent identity controls. The auth
+//! Window-local receipts for identity and maintenance controls. The auth
 //! operation may finish after a language or page rebuild. A logical writer
 //! owns the completion ticket; only the latest view receives its result.
 //! Subscribers capture a weak view. No widget or credential is retained.
 
 use niridesk_sys::{
-    HostnameChange, HostnameIssue, HostnameState, TimeSyncChange, TimeSyncField, TimeSyncIssue,
+    HostnameChange, HostnameIssue, HostnameState, MaintenanceChange, MaintenanceField,
+    MaintenanceIssue, MaintenanceStatus, TimeSyncChange, TimeSyncField, TimeSyncIssue,
     TimeSyncStatus,
 };
 use std::{
@@ -21,6 +22,15 @@ pub(crate) type HostHistory = History<
 >;
 pub(crate) type ClockHistory =
     History<TimeSyncChange, (TimeSyncStatus, Result<(TimeSyncField, bool), TimeSyncIssue>)>;
+pub(crate) type MaintenanceHistory = History<
+    MaintenanceChange,
+    (
+        MaintenanceStatus,
+        MaintenanceField,
+        bool,
+        Result<bool, MaintenanceIssue>,
+    ),
+>;
 type Observer<V> = Rc<dyn Fn(V) -> bool>;
 
 pub(crate) struct History<T, V> {

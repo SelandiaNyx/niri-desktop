@@ -101,6 +101,21 @@ pub(crate) async fn remove_dump(version: &str) -> Result<String, PkexecError> {
     submit(["coredump-v1".into(), "remove".into(), version.into()], &[]).await
 }
 
+/// A user decision may take most of the transfer timeout.
+/// A service may therefore require an additional domain-specific guard
+/// after readiness, before releasing even the empty COMMIT frame.
+pub(crate) async fn submit_service<E>(
+    request: &niridesk_config::services::Request,
+    gate: impl Future<Output = Result<(), E>>,
+) -> Result<Result<String, E>, PkexecError> {
+    let args = request.arguments();
+    if niridesk_config::services::Request::parse(&args).as_ref() != Some(request) {
+        return Err(invalid().into());
+    }
+    let command = prepare_command(args)?;
+    run_guarded(command, &[], Duration::from_secs(90), gate).await
+}
+
 fn helper_path() -> Result<&'static str, PkexecError> {
     ["/usr/local/bin/niridesk-admin", "/usr/bin/niridesk-admin"]
         .into_iter()
@@ -128,38 +143,41 @@ pub(super) async fn submit_checked<const N: usize>(
     body: &[u8],
     check: Option<ReadyCheck<'_>>,
 ) -> Result<String, PkexecError> {
+    run_checked(
+        prepare_command(arguments)?,
+        body,
+        Duration::from_secs(90),
+        check,
+    )
+    .await
+}
+
+fn prepare_command<const N: usize>(arguments: [String; N]) -> Result<Command, PkexecError> {
     let helper = helper_path()?;
     let mut args = vec!["--disable-internal-agent".to_owned(), helper.to_owned()];
     args.extend(arguments);
-    let command = build_pkexec_tokio_command(&pkexec_path()?, &args);
-    run_checked(command, body, Duration::from_secs(90), check).await
+    Ok(build_pkexec_tokio_command(&pkexec_path()?, &args))
 }
 
 fn invalid() -> io::Error {
     io::Error::from(ErrorKind::InvalidData)
 }
 
-async fn transfer(
+async fn transfer<E>(
     mut output: ChildStdout,
     mut input: ChildStdin,
     body: &[u8],
-    check: Option<ReadyCheck<'_>>,
-) -> io::Result<Option<String>> {
+    gate: impl Future<Output = Result<(), E>>,
+) -> io::Result<Result<String, E>> {
     let mut ready = [0u8; proof::READY.len()];
     output.read_exact(&mut ready).await?;
     if ready != proof::READY {
         return Err(invalid());
     }
-    // The helper accepts input for five seconds. Reserve time for the
-    // actual transfer. Dropping stdin on a veto sends no commit prefix
-    // and no body, even for Undo (which has an empty body).
-    if let Some(check) = check
-        && !matches!(
-            tokio::time::timeout(Duration::from_secs(3), check).await,
-            Ok(true)
-        )
-    {
-        return Ok(None);
+    // Delivering no bytes on a refusal closes stdin. The helper needs
+    // the complete explicit prefix even for payload-free operations.
+    if let Err(reason) = gate.await {
+        return Ok(Err(reason));
     }
     input.write_all(proof::COMMIT_PREFIX).await?;
     input.write_all(body).await?;
@@ -176,7 +194,7 @@ async fn transfer(
     if !proof::is_token(installed) || proof::receipt(installed) != response {
         return Err(invalid());
     }
-    Ok(Some(installed.to_owned()))
+    Ok(Ok(installed.to_owned()))
 }
 
 #[cfg(test)]
@@ -185,11 +203,33 @@ async fn run(cmd: Command, body: &[u8], timeout: Duration) -> Result<String, Pke
 }
 
 async fn run_checked(
-    mut cmd: Command,
+    cmd: Command,
     body: &[u8],
     timeout: Duration,
     check: Option<ReadyCheck<'_>>,
 ) -> Result<String, PkexecError> {
+    // Preserve the existing three-second allowance for file transfers.
+    // A veto means a revision conflict, including an empty undo payload.
+    let gate = async {
+        if let Some(check) = check
+            && !matches!(
+                tokio::time::timeout(Duration::from_secs(3), check).await,
+                Ok(true)
+            )
+        {
+            return Err(PkexecError::from_exit(4, ""));
+        }
+        Ok(())
+    };
+    run_guarded(cmd, body, timeout, gate).await?
+}
+
+async fn run_guarded<E>(
+    mut cmd: Command,
+    body: &[u8],
+    timeout: Duration,
+    gate: impl Future<Output = Result<(), E>>,
+) -> Result<Result<String, E>, PkexecError> {
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -201,7 +241,7 @@ async fn run_checked(
     let stderr = child.stderr.take().ok_or_else(invalid)?;
     let result = tokio::time::timeout(timeout, async {
         tokio::join!(
-            transfer(output, input, body, check),
+            transfer(output, input, body, gate),
             try_read_async_stream(stderr, 4096),
             child.wait()
         )
@@ -226,17 +266,17 @@ async fn run_checked(
     };
     // An expected EOF before readiness is common on dismissal. Preserve
     // the broker status instead of reporting an opaque broken pipe.
-    let status = status?;
-    // A ready helper intentionally sees EOF on veto. Its invalid-input
-    // exit is expected. Report a revision conflict, not an auth failure.
-    if matches!(response, Ok(None)) {
-        return Err(PkexecError::from_exit(4, ""));
+    // A closed, uncommitted request is expected to fail in the helper.
+    // Keep the original reason instead of reporting its consequent EOF.
+    if let Ok(Err(reason)) = response {
+        return Ok(Err(reason));
     }
+    let status = status?;
     if !status.success() {
         return Err(PkexecError::from_exit(status.code().unwrap_or(-1), ""));
     }
     errors?;
-    Ok(response?.ok_or_else(invalid)?)
+    Ok(response?)
 }
 
 #[cfg(test)]
@@ -299,5 +339,56 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn service_preconditions_run_after_ready_and_rejection_sends_nothing() {
+        let timeout = Duration::from_secs(2);
+        for script in ["exit 126", "exit 127", "printf 'invalid ready frame\\n'"] {
+            let mut called = false;
+            let result = run_guarded(mock(script), &[], timeout, async {
+                called = true;
+                Ok::<_, ()>(())
+            })
+            .await;
+            assert!(result.is_err());
+            assert!(!called);
+        }
+        let ws = niridesk_fs::sockets::SocketWorkspace::new().unwrap();
+        let unexpected = ws.path().join("committed");
+        let script = "printf 'niridesk-config-v1 ready\\n'; if read -r first; then printf 'unexpected' > \"$1\"; fi; exit 2";
+        let mut cmd = mock(script);
+        cmd.arg("fixture").arg(&unexpected);
+        let outcome = run_guarded(cmd, &[], timeout, async { Err("stale") }).await;
+        assert_eq!(outcome.unwrap(), Err("stale"));
+        assert!(!unexpected.exists());
+
+        let mut stalled = mock(script);
+        stalled.arg("fixture").arg(&unexpected);
+        let result = run_guarded(
+            stalled,
+            &[],
+            Duration::from_millis(75),
+            std::future::pending::<Result<(), ()>>(),
+        )
+        .await;
+        assert!(matches!(result, Err(PkexecError::TimedOut { .. })));
+        assert!(!unexpected.exists());
+    }
+
+    #[tokio::test]
+    async fn service_preconditions_accept_one_empty_frame_and_a_complete_receipt() {
+        let token = "b".repeat(64);
+        let script = format!(
+            "printf 'niridesk-config-v1 ready\\n'; read -r first; test \"$first\" = 'niridesk-config-v1 submit' || exit 9; if read -r more; then exit 9; fi; printf 'niridesk-config-v1 installed {token}\\n'"
+        );
+        let mut polls = 0;
+        let outcome = run_guarded(mock(&script), &[], Duration::from_secs(2), async {
+            polls += 1;
+            Ok::<_, ()>(())
+        })
+        .await;
+        assert_eq!(outcome.unwrap(), Ok(token));
+        assert_eq!(polls, 1);
     }
 }

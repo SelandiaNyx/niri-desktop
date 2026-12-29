@@ -1,22 +1,16 @@
-//! Thin facade for the `storage-zram-maint` section card (`zram_maint::card`).
-//!
-//! - **Owns**: Composing the card header, readout grid, missing-generator banner, configurator
-//!   pane, maintenance guard rows, weak-referenced status applier/refresher, and Polkit wiring.
-//! - **Submodules**: `readout` (stat tiles + notice banner), `controls` (preset pills + guard
-//!   rows), `format` (Bidi sanitizer + localized formatters), `status` (`WeakRef` applier + async
-//!   refresh), and `tests` (unit tests).
-//! - **Boundaries**: Does not own Polkit writes (`super::zram_actions`) or `/proc/swaps` helpers
-//!   (`super::helpers`). Captured callback widgets use `glib::WeakRef` to prevent cycles.
+//! Existing storage-zram-maint card. Live swap readouts, the boot
+//! fragment editor and each background job use independent observations
+//! and receipts. Refresh never changes a service or restarts a device.
 
 mod controls;
 mod editor;
 mod format;
+mod maintenance;
 mod readout;
 mod status;
 #[cfg(test)]
 mod tests;
 
-use std::cell::Cell;
 use std::rc::Rc;
 
 use super::helpers::RuntimeStatus;
@@ -27,10 +21,9 @@ use niridesk_ipc::UiLocale;
 use crate::domains::{DomainCoordinator, build_section_card, set_pointer};
 use crate::runtime::StudioRuntime;
 
-use self::controls::{build_configurator_pane, build_maintenance_section};
+use self::controls::build_configurator_pane;
 use self::readout::{build_missing_banner, build_readout_grid};
 use self::status::{ZramCardWeakWidgets, make_apply_status, make_refresh_status};
-use super::zram_actions::wire_maintenance_switches;
 
 pub(super) type ZramStatusApplier = Rc<dyn Fn(&RuntimeStatus)>;
 
@@ -43,13 +36,13 @@ pub(in super::super) fn build_zram_maint_card(
     let (card, actions, body) = build_section_card(
         tr(
             loc,
-            "ZRAM 内存压缩与后台维护保护",
-            "ZRAM Memory Compression & Maintenance Guards",
+            "ZRAM 内存压缩与后台维护",
+            "ZRAM and background maintenance",
         ),
         Some(tr(
             loc,
-            "配置基于内存压缩的高效交换空间，并管理防止内存耗尽卡死与维持固态硬盘性能的后台守护服务。",
-            "Configure compressed ZRAM swap capacity and algorithm, and toggle OOM freeze protection and weekly SSD TRIM.",
+            "配置压缩交换空间，查看内存压力保护和磁盘整理计划。",
+            "Set up compressed swap, memory pressure protection and scheduled disk trimming.",
         )),
     );
 
@@ -64,18 +57,13 @@ pub(in super::super) fn build_zram_maint_card(
     let readout = build_readout_grid(loc);
     let missing_banner = build_missing_banner(coord, loc);
     let cfg = build_configurator_pane(runtime, loc);
-    let maint = build_maintenance_section(runtime, loc);
     body.append(&readout.grid);
     body.append(&missing_banner);
     body.append(&cfg.pane);
-    body.append(&maint.header);
-    body.append(&maint.list);
+    maintenance::append(&body, &refresh_btn, runtime, coord, loc);
 
-    let status_lbl = gtk4::Label::new(Some(tr(
-        loc,
-        "修改 ZRAM 配置或切换后台维护服务将弹出 Polkit 管理员鉴权窗口。",
-        "Applying ZRAM config or toggling maintenance guards requests Polkit authentication.",
-    )));
+    let status_lbl = gtk4::Label::new(None);
+    status_lbl.set_visible(false);
     status_lbl.add_css_class("nd-caption");
     status_lbl.set_halign(gtk4::Align::Start);
     status_lbl.set_xalign(0.0);
@@ -84,25 +72,14 @@ pub(in super::super) fn build_zram_maint_card(
 
     let editor = editor::Editor::bind(&cfg, runtime, coord, loc);
 
-    let updating_switches = Rc::new(Cell::new(false));
     let weak_widgets = ZramCardWeakWidgets::from_widgets(
         &zram_badge,
         &readout.dev_val_lbl,
         &readout.expr_val_lbl,
         &readout.algo_val_lbl,
         &missing_banner,
-        &maint.oomd_badge,
-        &maint.oomd_switch,
-        &maint.fstrim_badge,
-        &maint.fstrim_switch,
     );
-
-    let apply_status = make_apply_status(
-        weak_widgets,
-        Rc::clone(&updating_switches),
-        runtime.read_only_mode,
-        loc,
-    );
+    let apply_status = make_apply_status(weak_widgets, loc);
     let refresh_status = make_refresh_status(
         runtime,
         coord,
@@ -118,17 +95,6 @@ pub(in super::super) fn build_zram_maint_card(
         refresh_status();
         editor.refresh();
     });
-
-    wire_maintenance_switches(
-        maint.oomd_switch,
-        maint.fstrim_switch,
-        runtime,
-        coord,
-        &updating_switches,
-        &status_lbl,
-        &apply_status,
-        loc,
-    );
 
     card
 }

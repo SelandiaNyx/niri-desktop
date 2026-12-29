@@ -58,11 +58,10 @@ fn protects_critical_timers_and_builds_safe_invocations() {
 
     let (prog, args) =
         build_toggle_timer_invocation(TimerScope::System, "paccache.timer", false).unwrap();
-    assert_eq!(prog, "pkexec");
+    assert_eq!(prog, "/usr/bin/systemctl");
     assert_eq!(
         args,
         vec![
-            "systemctl",
             "--system",
             "--no-ask-password",
             "--no-pager",
@@ -91,11 +90,10 @@ fn protects_critical_timers_and_builds_safe_invocations() {
 
     let (prog, args) =
         build_trigger_timer_now_invocation(TimerScope::System, "paccache.service").unwrap();
-    assert_eq!(prog, "pkexec");
+    assert_eq!(prog, "/usr/bin/systemctl");
     assert_eq!(
         args,
         vec![
-            "systemctl",
             "--system",
             "--no-ask-password",
             "--no-pager",
@@ -254,11 +252,10 @@ fn validates_unit_boundaries_protected_trim_and_command_in_path() {
     ));
     let (prog, args) =
         build_toggle_timer_invocation(TimerScope::System, "fstrim.timer", false).unwrap();
-    assert_eq!(prog, "pkexec");
+    assert_eq!(prog, "/usr/bin/systemctl");
     assert_eq!(
         args,
         vec![
-            "systemctl",
             "--system",
             "--no-ask-password",
             "--no-pager",
@@ -387,14 +384,14 @@ fn parse_timers_json_handles_skew_strings_caps_and_errors() {
     assert_eq!(parsed.len(), 5);
 
     assert_eq!(parsed[0].unit, "rel.timer");
-    assert_eq!(parsed[0].activates, "rel.service");
+    assert!(parsed[0].activates.is_empty());
     assert_eq!(parsed[0].left_usec, Some(42_000_000));
     assert_eq!(parsed[0].left_text.as_deref(), Some("42s"));
     // Future `last` (clock skew) yields `None` instead of wrapping.
     assert_eq!(parsed[0].passed_usec, None);
 
     assert_eq!(parsed[1].unit, "past.timer");
-    assert_eq!(parsed[1].activates, "past.service");
+    assert!(parsed[1].activates.is_empty());
     assert_eq!(parsed[1].left_usec, Some(0));
     assert_eq!(parsed[1].left_text.as_deref(), Some("<1s"));
     assert_eq!(parsed[1].passed_usec, None);
@@ -453,12 +450,12 @@ shadow.timer shadow.service
     assert_eq!(parsed[0].passed_text, None);
 
     assert_eq!(parsed[1].unit, "beta.timer");
-    assert_eq!(parsed[1].activates, "beta.service");
+    assert!(parsed[1].activates.is_empty());
     assert_eq!(parsed[1].next_text, None);
     assert_eq!(parsed[1].passed_text.as_deref(), Some("1h ago"));
 
     assert_eq!(parsed[2].unit, "solo.timer");
-    assert_eq!(parsed[2].activates, "solo.service");
+    assert!(parsed[2].activates.is_empty());
 
     assert_eq!(parsed[3].unit, "shadow.timer");
     assert!(parsed[3].is_protected);
@@ -512,4 +509,29 @@ fn parse_timer_units_state_json_handles_bidi_truncation_and_fallbacks() {
     assert_eq!(map["trunc.timer"].0.len(), 64);
     assert_eq!(map["trunc.timer"].1, "waiting");
     assert_eq!(map["trunc.timer"].2, "a".repeat(255));
+}
+
+#[test]
+fn activation_targets_require_one_manager_report_and_never_use_a_guessed_suffix() {
+    let input = serde_json::json!([
+        {"unit":"daily.timer", "activates":"rotate.service"},
+        {"unit":"sync.timer", "activates":["deferred.target"]},
+        {"unit":"many.timer", "activates":["a.service","b.service"]},
+        {"unit":"empty.timer", "activates":[]},
+        {"unit":"removed.timer", "activates":null},
+        {"unit":"unsafe.timer", "activates":"trick\n.service"},
+        {"unit":"missing.timer"}
+    ]);
+    let rows = parse_timers_json(&input.to_string(), TimerScope::User, 0).unwrap();
+    assert_eq!(rows.len(), 7);
+    assert_eq!(rows[0].activates, "rotate.service");
+    assert_eq!(rows[1].activates, "deferred.target");
+    assert!(rows[2..].iter().all(|r| r.activates.is_empty()));
+    let text = parse_timers_text(
+        "- - - - daily.timer deferred.target\n- - - - unknown.timer -\n",
+        TimerScope::System,
+    );
+    assert_eq!(text.len(), 2);
+    assert_eq!(text[0].activates, "deferred.target");
+    assert!(text[1].activates.is_empty());
 }

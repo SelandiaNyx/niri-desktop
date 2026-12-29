@@ -2,10 +2,12 @@
 //!
 //! - **Submodule layout**:
 //!   - `io_and_paths`: strict XDG/system autostart directory resolution, `validate_desktop_id`,
-//!     Bidi/control/NUL sanitization, `O_NONBLOCK` bounded reads (`fs_safe`), symlink-safe atomic
-//!     writes (`fs_safe`), and regular `.desktop` filename enumeration.
+//!     Bidi/control/NUL sanitization, `O_NONBLOCK` bounded reads (`fs_safe`),
+//!     and regular `.desktop` filename enumeration.
 //!   - `ini_codec`: `[Desktop Entry]` INI parsing, locale fallback resolution, enabled-state
 //!     evaluation, new-entry rendering, and autostart flag upsertion.
+//!   - `evidence`: bind an observed login rule to its command and first effective system file.
+//!   - `transaction`: verify observed sources, persist single-entry undo and guard publication.
 //!   - `manager`: merged system/user scanning (`scan_autostart_entries*`) and transactional
 //!     enable/disable (`set_app_autostart*`).
 //!   - `tests`: focused unit tests covering XDG/ID validation, Bidi/NUL sanitization, bounded
@@ -13,6 +15,7 @@
 //! - **Explicitly does NOT own**: Host firewall, container service Polkit controls, or terminal
 //!   maintenance commands (`../system_controls.rs`).
 
+mod evidence;
 mod ini_codec;
 mod io_and_paths;
 mod manager;
@@ -55,6 +58,9 @@ pub struct AutostartEntry {
     pub is_system_provided: bool,
     pub user_override_path: Option<PathBuf>,
     pub source_path: PathBuf,
+    /// Process-local proof from the scan. Never reconstruct a writable row from JSON.
+    #[serde(skip)]
+    pub review: Option<evidence::Review>,
 }
 
 /// Known login conditions. The scanner never starts a process to test an executable.

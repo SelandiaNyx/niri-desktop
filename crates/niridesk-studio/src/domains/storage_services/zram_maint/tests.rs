@@ -116,13 +116,13 @@ fn zram_maint_copy_and_preset_tables_pass_invariants() {
         for s in [
             tr(
                 loc,
-                "ZRAM 内存压缩与后台维护保护",
-                "ZRAM Memory Compression & Maintenance Guards",
+                "ZRAM 内存压缩与后台维护",
+                "ZRAM and background maintenance",
             ),
             tr(
                 loc,
-                "配置基于内存压缩的高效交换空间，并管理防止内存耗尽卡死与维持固态硬盘性能的后台守护服务。",
-                "Configure compressed ZRAM swap capacity and algorithm, and toggle OOM freeze protection and weekly SSD TRIM.",
+                "配置压缩交换空间，查看内存压力保护和磁盘整理计划。",
+                "Set up compressed swap, memory pressure protection and scheduled disk trimming.",
             ),
             tr(
                 loc,
@@ -140,23 +140,6 @@ fn zram_maint_copy_and_preset_tables_pass_invariants() {
                 "Saved and verified for the next boot. Active swap is unchanged.",
             ),
             tr(loc, "预览修改", "Review changes"),
-            tr(loc, "内存溢出防卡死保护", "OOM Freeze Protection"),
-            tr(
-                loc,
-                "通过 systemd-oomd.service 在内存耗尽触发整机卡死前温和释放压力",
-                "Use systemd-oomd.service to relieve memory pressure before system OOM freezes",
-            ),
-            tr(loc, "固态硬盘每周自动 TRIM", "Weekly SSD TRIM"),
-            tr(
-                loc,
-                "通过 fstrim.timer 每周自动整理空闲闪存块以维持 SSD / NVMe 写入性能",
-                "Run fstrim.timer weekly to discard unused flash blocks and sustain SSD performance",
-            ),
-            tr(
-                loc,
-                "已保存并核对文件。下次启动时加载，当前交换区未变。",
-                "Saved and verified for the next boot. Active swap is unchanged.",
-            ),
         ] {
             assert_eq!(
                 validate_single_language_copy(loc, s),

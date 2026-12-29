@@ -4,7 +4,6 @@
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{AutostartEntry, CpuTopologyInfo, DesktopAppEntry};
-use crate::domains::DesktopAppIndex;
 
 pub(in crate::domains::packages_security) fn format_compact_cpu_pin_badge(
     cpus: &[u32],
@@ -114,35 +113,26 @@ pub(in crate::domains::packages_security) fn autostart_status_caption(
             tr(locale, "已通过用户覆盖屏蔽系统自启", "System Autostart Masked by User")
         }
         Some(_) => tr(locale, "用户自启已禁用", "User Autostart Disabled"),
-        None => tr(locale, "未开启开机自启", "Not configured for autostart"),
+        None => tr(locale, "未检测到登录项", "No login rule detected"),
     }
 }
 
 pub(super) fn resolve_autostart_icon(
     entry: &AutostartEntry,
     desktop_apps: &[DesktopAppEntry],
-    app_index: &DesktopAppIndex,
 ) -> Option<String> {
     if let Some(ref ic) = entry.icon
         && !ic.trim().is_empty()
     {
         return Some(ic.clone());
     }
-    if let Some(app) = desktop_apps.iter().find(|a| a.desktop_id == entry.desktop_id)
+    if let Some(app) = desktop_apps.iter().find(|a| entry.matches_launcher(a))
         && app.icon.is_some()
     {
         return app.icon.clone();
     }
-    let stem = entry
-        .desktop_id
-        .strip_suffix(".desktop")
-        .unwrap_or(&entry.desktop_id);
-    let pkg_guess = app_index.resolve_icon_for_package(stem);
-    if pkg_guess != "package-x-generic-symbolic" {
-        Some(pkg_guess)
-    } else {
-        None
-    }
+    // A package-name guess can give an unrelated login script the launcher's icon.
+    None
 }
 
 fn shown_range(page: std::ops::Range<usize>) -> String {

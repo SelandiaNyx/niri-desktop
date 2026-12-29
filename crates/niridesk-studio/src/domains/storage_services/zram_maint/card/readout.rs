@@ -4,7 +4,7 @@
 //!   (device status, size rule, compression algorithm) and the collapsible notice banner that
 //!   deep-jumps to `"pkg-repo-search"` when `zram-generator` is absent.
 //! - **Explicitly does NOT own**: Async probing (`status`), configurator controls (`controls`),
-//!   or Polkit mutations (`super::super::zram_actions`).
+//!   or Polkit mutations (`editor` and `maintenance`).
 //! - **Safety & degradation boundaries**: Untrusted backend values rendered into the returned
 //!   labels carry `.nd-user-content` and ellipsization; missing `zram-generator` degrades
 //!   cleanly to an informative banner without disabling pre-saving config.

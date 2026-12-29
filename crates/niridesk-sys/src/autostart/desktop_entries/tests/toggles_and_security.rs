@@ -8,7 +8,7 @@ use std::path::Path;
 
 use super::super::MAX_AUTOSTART_FILE_BYTES;
 use super::super::io_and_paths::{
-    atomic_write_file, collect_autostart_desktop_ids, read_bounded_desktop_file,
+    collect_autostart_desktop_ids, read_bounded_desktop_file,
     validate_desktop_id,
 };
 use super::super::manager::{scan_autostart_entries_for_locale_in, set_app_autostart_in};
@@ -50,26 +50,28 @@ fn read_bounded_desktop_file_enforces_size_utf8_and_regular_file_checks() {
 
     let valid = tmp.root.join("ok.desktop");
     fs::write(&valid, "[Desktop Entry]\nType=Application\n").unwrap();
-    assert!(read_bounded_desktop_file(&valid).is_some());
+    assert!(read_bounded_desktop_file(&valid).is_ok());
 
     let oversized = tmp.root.join("big.desktop");
     fs::write(&oversized, vec![b'a'; MAX_AUTOSTART_FILE_BYTES + 1]).unwrap();
-    assert!(read_bounded_desktop_file(&oversized).is_none());
+    assert!(read_bounded_desktop_file(&oversized).is_err());
 
     let bad_utf8 = tmp.root.join("bin.desktop");
     fs::write(&bad_utf8, [0xFF, 0xFE, 0x00]).unwrap();
-    assert!(read_bounded_desktop_file(&bad_utf8).is_none());
+    assert!(read_bounded_desktop_file(&bad_utf8).is_err());
 
     let subdir = tmp.root.join("dir.desktop");
     fs::create_dir(&subdir).unwrap();
-    assert!(read_bounded_desktop_file(&subdir).is_none());
+    assert!(read_bounded_desktop_file(&subdir).is_err());
 
     // Refuse overwriting a symlink target during atomic writes.
     let victim = tmp.root.join("victim.desktop");
     fs::write(&victim, "original").unwrap();
     let link = tmp.root.join("link.desktop");
     symlink(&victim, &link).unwrap();
-    assert!(atomic_write_file(&link, b"pwned", 0o644).is_err());
+    let dir = crate::managed_file::open_dir(&tmp.root).unwrap();
+    let data = Some(crate::managed_file::Image { text: "changed".into(), mode: 0o644 });
+    assert!(crate::managed_file::replace(&dir, "link.desktop", 64, &None, &data).is_err());
     assert_eq!(fs::read_to_string(&victim).unwrap(), "original");
 }
 
@@ -167,12 +169,12 @@ fn read_bounded_exact_limit_symlinks_and_collect_desktop_ids_edge_cases()
     let tmp = TempDir::new("exact-symlink");
     let exact = tmp.root.join("exact.desktop");
     fs::write(&exact, vec![b'x'; MAX_AUTOSTART_FILE_BYTES])?;
-    let loaded = read_bounded_desktop_file(&exact).ok_or("exact limit should succeed")?;
+    let loaded = read_bounded_desktop_file(&exact)?.1;
     assert_eq!(loaded.len(), MAX_AUTOSTART_FILE_BYTES);
 
     let over = tmp.root.join("over.desktop");
     fs::write(&over, vec![b'x'; MAX_AUTOSTART_FILE_BYTES + 1])?;
-    assert!(read_bounded_desktop_file(&over).is_none());
+    assert!(read_bounded_desktop_file(&over).is_err());
 
     let scan_dir = tmp.root.join("scan");
     let target_dir = tmp.root.join("targets");
@@ -184,12 +186,12 @@ fn read_bounded_exact_limit_symlinks_and_collect_desktop_ids_edge_cases()
     let good_link = scan_dir.join("linked.desktop");
     symlink(&real_target, &good_link)?;
     let loaded_link =
-        read_bounded_desktop_file(&good_link).ok_or("valid symlink should be readable")?;
+        read_bounded_desktop_file(&good_link)?.1;
     assert!(loaded_link.contains("Exec=ok"));
 
     let dangling_link = scan_dir.join("dangling.desktop");
     symlink(target_dir.join("missing.desktop"), &dangling_link)?;
-    assert!(read_bounded_desktop_file(&dangling_link).is_none());
+    assert!(read_bounded_desktop_file(&dangling_link).is_err());
 
     fs::create_dir(scan_dir.join("subdir.desktop"))?;
     fs::write(scan_dir.join("notes.txt"), "skip")?;
@@ -360,6 +362,7 @@ fn scan_autostart_merge_override_sorting_locale_and_symlink_safety()
     ));
     let mut app = sample_app("Repaired", "/usr/bin/repaired");
     app.desktop_id = "broken.desktop".into();
+    app.desktop_path = user_dir.join("broken.desktop");
     assert!(set_app_autostart_in(
         "broken.desktop",
         true,

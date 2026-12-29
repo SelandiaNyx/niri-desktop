@@ -75,6 +75,8 @@ impl TimerScope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemdTimerInfo {
     pub unit: String,
+    /// A single reported target only. Empty means unknown or ambiguous.
+    /// This is display metadata, never authority to start a unit.
     pub activates: String,
     pub scope: TimerScope,
     pub next_unix_usec: Option<u64>,
@@ -180,10 +182,38 @@ pub fn format_unix_usec_utc(usec: u64) -> String {
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}Z")
 }
 
-pub(super) fn default_activates_for_timer(timer_unit: &str) -> String {
-    timer_unit
-        .strip_suffix(".timer")
-        .map_or_else(String::new, |stem| format!("{stem}.service"))
+/// Unit= can override the conventional basename and may even name a target.
+fn displayed_target(raw: &str) -> Option<&str> {
+    let direct = is_valid_timer_or_service_unit(raw);
+    let other = crate::systemd_ctrl::is_valid_systemd_unit_name(raw)
+        && raw.rsplit_once('.').is_some_and(|(_, suffix)| {
+            matches!(
+                suffix,
+                "target"
+                    | "socket"
+                    | "path"
+                    | "mount"
+                    | "automount"
+                    | "device"
+                    | "scope"
+                    | "slice"
+                    | "swap"
+            )
+        });
+    (direct || other).then_some(raw)
+}
+
+/// Depending on the systemd version, the table renderer uses a string or
+/// a list for ACTIVATES. Never pick one arbitrarily from a multi-target list.
+fn reported_target(value: Option<&Value>) -> String {
+    let raw = match value {
+        Some(Value::Array(items)) if items.len() == 1 => items[0].as_str(),
+        Some(Value::String(name)) => Some(name.as_str()),
+        _ => None,
+    };
+    raw.and_then(displayed_target)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn parse_json_u64_opt(val: Option<&Value>) -> Option<u64> {
@@ -222,19 +252,10 @@ pub fn parse_timers_json(
             continue;
         };
 
-        let activates_raw = item
-            .get("activates")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        let activates = if is_valid_timer_or_service_unit(activates_raw) {
-            activates_raw.to_string()
-        } else {
-            default_activates_for_timer(unit)
-        };
+        let activates = reported_target(item.get("activates"));
 
-        let next_unix_usec =
-            parse_json_u64_opt(item.get("next")).filter(|&v| v > 0 && v <= MAX_REASONABLE_UNIX_USEC);
+        let next_unix_usec = parse_json_u64_opt(item.get("next"))
+            .filter(|&v| v > 0 && v <= MAX_REASONABLE_UNIX_USEC);
         let raw_left = parse_json_u64_opt(item.get("left"));
         let left_usec = match (next_unix_usec, raw_left) {
             (Some(next_u), _) if next_u >= EPOCH_2000_USEC && now_unix_usec >= EPOCH_2000_USEC => {
@@ -249,13 +270,11 @@ pub fn parse_timers_json(
             _ => None,
         };
 
-        let last_unix_usec =
-            parse_json_u64_opt(item.get("last")).filter(|&v| v > 0 && v <= MAX_REASONABLE_UNIX_USEC);
+        let last_unix_usec = parse_json_u64_opt(item.get("last"))
+            .filter(|&v| v > 0 && v <= MAX_REASONABLE_UNIX_USEC);
         let raw_passed = parse_json_u64_opt(item.get("passed"));
         let passed_usec = match (last_unix_usec, raw_passed) {
-            (Some(last_u), _)
-                if last_u >= EPOCH_2000_USEC && now_unix_usec >= last_u =>
-            {
+            (Some(last_u), _) if last_u >= EPOCH_2000_USEC && now_unix_usec >= last_u => {
                 Some(now_unix_usec - last_u)
             }
             (None, Some(p)) if p > 0 && p < ONE_YEAR_USEC => Some(p),
@@ -375,14 +394,10 @@ pub fn parse_timers_text(raw: &str, scope: TimerScope) -> Vec<SystemdTimerInfo> 
         };
 
         let (unit, activates, prefix_end_search) = if is_valid_timer_unit(tok_prev) {
-            let act = if is_valid_timer_or_service_unit(tok_last) {
-                tok_last.to_string()
-            } else {
-                default_activates_for_timer(tok_prev)
-            };
+            let act = displayed_target(tok_last).unwrap_or_default().to_owned();
             (tok_prev, act, tok_prev)
         } else if is_valid_timer_unit(tok_last) {
-            (tok_last, default_activates_for_timer(tok_last), tok_last)
+            (tok_last, String::new(), tok_last)
         } else {
             continue;
         };
@@ -400,7 +415,10 @@ pub fn parse_timers_text(raw: &str, scope: TimerScope) -> Vec<SystemdTimerInfo> 
         } else {
             // Heuristic fallback if header wasn't aligned: look for second `YYYY-MM-DD` date token.
             let mid = schedule_prefix.chars().count() / 2;
-            let split_at = schedule_prefix.char_indices().nth(mid).map_or(0, |(i, _)| i);
+            let split_at = schedule_prefix
+                .char_indices()
+                .nth(mid)
+                .map_or(0, |(i, _)| i);
             (&schedule_prefix[..split_at], &schedule_prefix[split_at..])
         };
 

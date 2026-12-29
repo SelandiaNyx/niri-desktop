@@ -160,7 +160,13 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
             sort_n_w.set_visible(is_pkg_tab);
             sort_s_w.set_visible(is_pkg_tab);
 
-            let q = search_w.text().trim().to_lowercase();
+            // A jump from application details carries the exact, case-sensitive XDG
+            // filename. Keep it intact. The login search itself handles case folding.
+            let q = if matches!(active_tab, PkgBrowserTab::Autostart) {
+                search_w.text().trim().to_owned()
+            } else {
+                search_w.text().trim().to_lowercase()
+            };
             let state = BrowserRenderState {
                 tab: active_tab,
                 sort: sort_c.get(),
@@ -202,7 +208,7 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
 
     let tab_buttons = [
         (PkgBrowserTab::DesktopApps, btn_tab_apps),
-        (PkgBrowserTab::Autostart, btn_tab_autostart),
+        (PkgBrowserTab::Autostart, btn_tab_autostart.clone()),
         (PkgBrowserTab::Explicit, btn_tab_explicit),
         (PkgBrowserTab::Foreign, btn_tab_foreign),
         (PkgBrowserTab::Orphans, btn_tab_orphans),
@@ -269,6 +275,7 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
         });
     }
     pager.connect(&render_browser);
+    shared.autostart.bind_list(&btn_tab_autostart, &browser_search);
 
     super::super::catalog_sync::wire_refresh(
         &browser_refresh_btn, runtime, coord, shared, hooks, loc,
@@ -330,4 +337,3 @@ fn populate_software_browser(
         ),
     }
 }
-

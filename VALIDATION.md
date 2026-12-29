@@ -50,13 +50,15 @@ NiriDesk 采用多层确定性验证门禁，所有检查均可在不干扰宿�
 
 - `cargo test -p niridesk-sys --offline --lib -- app_preferences apps_and_store::instances desktop_launch apps_and_store::tests::launch_spec flatpak_containers` 覆盖文件冲突、原始字节保留、假窗口与消息丢失、字面参数、核心裁剪和子进程回收。只对测试启动的进程执行调度操作。
 - `cargo test -p niridesk-studio --offline --lib -- app_controls applications gaming_affinity packages_security::installed_autostart` 检查异步读写时序、索引和分页、编辑器与自启状态。
+- `cargo test -p niridesk-sys --offline --lib -- autostart::desktop_entries:: desktop_scanner::current:: managed_file::tests::` 覆盖同名不同命令、子目录与链接优先级、字段码、同步后来源变化、撤销重新显露系统规则和旧记录限制。
 - 图形回归在隔离的 XDG、网络、挂载、PID 和总线中进行。构造多页测试入口及带匹配身份的测试窗口，从两页交叉保存和撤销，比较原始文件、窗口编号与各线程允许核心。外部修改后撤销须拒绝覆盖。分别检查 Esc、切换焦点、请求关闭、保留保存提示、冷启动和可选工具缺失。设置 `G_DEBUG=fatal-warnings`。
 
 ### 服务管理
 
-运行 `cargo test --locked --offline -p niridesk-sys -p niridesk-studio --lib -- systemd_ctrl:: timers_smart::tests::timers:: systemd_journal:: removal::desktop:: systemd_units:: timers_panel:: journal_logs::`。使用模拟管理器和私有目录覆盖范围切换、别名与运行身份变化、补充配置权限、触发目标、自启链接、取消和跨窗口撤销冲突。图形回归还要实际映射服务与日志页面，验证关闭或改筛选后旧结果不会回流。
+运行 `cargo test --locked --offline -p niridesk-sys -p niridesk-studio --lib -- systemd_ctrl:: hardware_control::maintenance:: zram_maint:: timers_smart::tests::timers:: systemd_journal:: removal::desktop:: systemd_units:: timers_panel:: journal_logs::`。使用模拟管理器和私有目录覆盖范围切换、别名与运行身份变化、补充配置权限、触发目标、自启链接、取消和跨窗口撤销冲突。图形回归还要实际映射服务与日志页面，验证关闭或改筛选后旧结果不会回流。
+- `cargo test --locked --offline -p niridesk-config -- services::` 检查助手请求、单元和链接校验、过期、重复提交和执行后的未知结果。验证跨授权期间的软件包、启动器、服务和定时任务替换，必须拒绝旧确认，不能更改原撤销记录。
 
-可在不发起操作的情况下核对本机已装应用的服务清单、定义、触发关系和自启预览。真实启停、授权取消、自启写入与撤销只在可丢弃系统做验收。
+隔离集成使用无网络、无宿主磁盘映射的临时虚拟机。系统和普通用户各启动独立管理器与总线，使用同名测试服务和定时器。仅授权测试用户和测试动作。验证启停、开机链接与撤销、一次性任务完成后立即回收、条件未满足、恢复运行和在授权窗口更换补充文件。核对两边进程、文件时间和链接，要求旧请求失效且无额外执行。维护测试只用临时软件包数据库和无害服务，不在宿主机触发回收或整理。交互式授权取消及真实发行版的配套单元仍需单独验收。
 
 ### 桌面历史与选区
 

@@ -9,7 +9,7 @@ use super::{
 use crate::{
     system_ops::SystemdUnitAction as Action,
     systemd_ctrl::{
-        ServiceError, ServicePlan, apply_service_action, prepare_package_service_action,
+        ServiceError, ServicePlan, apply_service_action_guarded, prepare_package_service_action,
     },
 };
 
@@ -84,6 +84,13 @@ impl TimeSyncStatus {
     }
 }
 
+fn matches_selection(status: &TimeSyncStatus, provider: Provider, inventory: &Inventory) -> bool {
+    status
+        .selection
+        .as_ref()
+        .is_ok_and(|(fresh, unit)| fresh == inventory && unit == &provider)
+}
+
 /// The systemd transaction checks exact invocation, definition, package,
 /// aliases, links and the durable install receipt. A second independent
 /// inventory guards the selected clock provider and every competing one.
@@ -98,21 +105,15 @@ where
     R: Future<Output = TimeSyncStatus>,
     W: Future<Output = Result<Option<P>, ServiceError>>,
 {
-    let matches = |status: &TimeSyncStatus, inventory: &Inventory| {
-        status
-            .selection
-            .as_ref()
-            .is_ok_and(|(fresh, unit)| fresh == inventory && unit == &provider)
-    };
     let initial = read().await;
-    if !matches(&initial, before) {
+    if !matches_selection(&initial, provider, before) {
         return (initial, Err(E::Changed));
     }
     let result = write().await;
     let fresh = read().await;
     let checked = match result {
-        Ok(inverse) if matches(&fresh, expected) => inverse.ok_or(E::NoUndo),
-        Err(issue) if matches(&fresh, before) => Err(issue.into()),
+        Ok(inverse) if matches_selection(&fresh, provider, expected) => inverse.ok_or(E::NoUndo),
+        Err(issue) if matches_selection(&fresh, provider, before) => Err(issue.into()),
         _ => Err(E::Unconfirmed),
     };
     (fresh, checked)
@@ -133,13 +134,25 @@ impl TimeSyncChange {
                 inverse: Err(E::Changed),
             };
         };
+        let expected_before = &baseline;
         let (status, inverse) = commit(
             provider,
             &baseline,
             &expected,
             || observe(Some(provider)),
             || async move {
-                let result = apply_service_action(plan).await;
+                let result = apply_service_action_guarded(plan, async {
+                    // Another provider can appear while the user chooses
+                    // whether to grant authorization. The inverse follows
+                    // exactly this path with its own updated baseline.
+                    let live = observe(Some(provider)).await;
+                    if matches_selection(&live, provider, expected_before) {
+                        Ok(())
+                    } else {
+                        Err(ServiceError::Changed)
+                    }
+                })
+                .await;
                 result.result.map(|()| result.undo)
             },
         )
