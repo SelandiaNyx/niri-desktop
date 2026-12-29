@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::backlight::detect_drm_ddc_bus;
+use super::backlight::{detect_drm_ddc_bus, detect_sysfs_backlight};
 use super::ddcci::{
     DdcBusGuardState, ddc_get_brightness_vcp10, ddc_set_brightness_vcp10, encode_vcp_get_request,
     encode_vcp_set_request, enumerate_i2c_bus_numbers_in, has_any_i2c_dev_in, parse_vcp_get_reply,
@@ -13,8 +13,7 @@ use super::ddcci::{
 };
 use super::{
     BrightnessBackend, BrightnessController, BrightnessError, DDC_CI_SLAVE_ADDR,
-    VCP_FEATURE_LUMINANCE, detect_brightness_backend, read_hardware_brightness_blocking,
-    write_hardware_brightness_blocking,
+    VCP_FEATURE_LUMINANCE, read_hardware_brightness_blocking, write_hardware_brightness_blocking,
 };
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -29,6 +28,19 @@ fn make_temp_dir(prefix: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+// Coalescing finishes in a worker. A fixed sleep may observe a truncated
+// fixture or expire before that worker was scheduled on a loaded builder.
+async fn wait_for_level(dir: &std::path::Path, expected: &str) {
+    let path = dir.join("brightness");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !fs::read_to_string(&path).is_ok_and(|value| value.trim() == expected) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("brightness update did not converge");
 }
 
 #[tokio::test]
@@ -55,21 +67,22 @@ async fn cached_slider_responds_under_1ms_with_write_coalescing() {
     );
     assert_eq!(ctrl.get_percent(), 35);
 
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    let written = fs::read_to_string(tmp.join("brightness")).unwrap();
-    assert_eq!(written.trim(), "350");
+    wait_for_level(&tmp, "350").await;
     let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
-fn live_host_detects_backlight_or_ddc_bus_and_reads_vcp10_readonly() {
-    let backend = detect_brightness_backend();
-    if matches!(backend, BrightnessBackend::Unavailable) {
-        return;
-    }
-    if let Ok(pct) = read_hardware_brightness_blocking(&backend) {
-        assert!(pct <= 100, "unexpected brightness percent {pct}");
-    }
+fn synthetic_backlight_discovery_ignores_incomplete_entries() {
+    let root = make_temp_dir("niridesk-backlight-probe");
+    fs::create_dir(root.join("incomplete")).unwrap();
+    assert!(detect_sysfs_backlight(&root).is_none());
+    let panel = root.join("panel");
+    fs::create_dir(&panel).unwrap();
+    fs::write(panel.join("max_brightness"), "500\n").unwrap();
+    fs::write(panel.join("brightness"), "125\n").unwrap();
+    let backend = detect_sysfs_backlight(&root).unwrap();
+    assert_eq!(read_hardware_brightness_blocking(&backend).unwrap(), 25);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -96,12 +109,16 @@ fn ddcci_vcp_packet_encoding_and_reply_parsing_verify_checksums() {
         [0x51, 0x84, 0x03, 0x10, 0x00, 0x4B, 0xE3]
     );
 
-    let mut reply = [0x6E, 0x88, 0x02, 0x00, 0x10, 0x00, 0x00, 0x64, 0x00, 0x4B, 0x00];
+    let mut reply = [
+        0x6E, 0x88, 0x02, 0x00, 0x10, 0x00, 0x00, 0x64, 0x00, 0x4B, 0x00,
+    ];
     reply[10] = reply[..10].iter().fold(0x50_u8, |acc, &b| acc ^ b);
     assert_eq!(parse_vcp_get_reply(&reply, 0x10).unwrap(), (75, 100));
 
     // Clamped cur > max
-    let mut clamped = [0x6E, 0x88, 0x02, 0x00, 0x10, 0x00, 0x00, 0x64, 0x00, 0x78, 0x00];
+    let mut clamped = [
+        0x6E, 0x88, 0x02, 0x00, 0x10, 0x00, 0x00, 0x64, 0x00, 0x78, 0x00,
+    ];
     clamped[10] = clamped[..10].iter().fold(0x50_u8, |acc, &b| acc ^ b);
     assert_eq!(parse_vcp_get_reply(&clamped, 0x10).unwrap(), (100, 100));
 
@@ -117,12 +134,16 @@ fn ddcci_vcp_packet_encoding_and_reply_parsing_verify_checksums() {
     assert!(parse_vcp_get_reply(&reply[..6], 0x10).is_err());
 
     // Non-zero result code rejected
-    let mut err_rc = [0x6E, 0x88, 0x02, 0x01, 0x10, 0x00, 0x00, 0x64, 0x00, 0x4B, 0x00];
+    let mut err_rc = [
+        0x6E, 0x88, 0x02, 0x01, 0x10, 0x00, 0x00, 0x64, 0x00, 0x4B, 0x00,
+    ];
     err_rc[10] = err_rc[..10].iter().fold(0x50_u8, |acc, &b| acc ^ b);
     assert!(parse_vcp_get_reply(&err_rc, 0x10).is_err());
 
     // max == 0 rejected
-    let mut zero_max = [0x6E, 0x88, 0x02, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    let mut zero_max = [
+        0x6E, 0x88, 0x02, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
     zero_max[10] = zero_max[..10].iter().fold(0x50_u8, |acc, &b| acc ^ b);
     assert!(parse_vcp_get_reply(&zero_max, 0x10).is_err());
 }
@@ -172,12 +193,8 @@ async fn brightness_step_before_initial_probe_does_not_clobber_hardware_to_95() 
     let ctrl = BrightnessController::spawn_with_backend(backend, Duration::from_millis(15));
     let _ = ctrl.step(-5);
 
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_for_level(&tmp, "350").await;
     assert_eq!(ctrl.get_percent(), 35);
-    assert_eq!(
-        fs::read_to_string(tmp.join("brightness")).unwrap().trim(),
-        "350"
-    );
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -258,7 +275,10 @@ fn sysfs_backlight_rejects_zero_max_and_avoids_u64_overflow() {
         fs::read_to_string(tmp.join("brightness")).unwrap().trim(),
         "9223372036854775808"
     );
-    assert_eq!(read_hardware_brightness_blocking(&huge_backend).unwrap(), 50);
+    assert_eq!(
+        read_hardware_brightness_blocking(&huge_backend).unwrap(),
+        50
+    );
 
     fs::write(tmp.join("brightness"), "not-a-number\n").unwrap();
     assert!(read_hardware_brightness_blocking(&huge_backend).is_err());
@@ -323,10 +343,7 @@ fn ddcci_request_framing_xor_invariant_holds_across_all_opcodes_and_extremes() {
     assert_eq!(DDC_CI_SLAVE_ADDR, 0x37);
 
     // Known reference vectors.
-    assert_eq!(
-        encode_vcp_get_request(0x12),
-        [0x51, 0x82, 0x01, 0x12, 0xAE]
-    );
+    assert_eq!(encode_vcp_get_request(0x12), [0x51, 0x82, 0x01, 0x12, 0xAE]);
     assert_eq!(
         encode_vcp_set_request(VCP_FEATURE_LUMINANCE, 0x00, 0x00),
         [0x51, 0x84, 0x03, 0x10, 0x00, 0x00, 0xA8]
@@ -455,10 +472,7 @@ fn ddcci_parse_vcp_reply_rejects_truncation_corrupt_headers_and_bitflips() {
     let mid_u16 = finalize_vcp_reply([
         0x6E, 0x88, 0x02, 0x00, 0x10, 0x00, 0xFF, 0xFF, 0x80, 0x00, 0x00,
     ]);
-    assert_eq!(
-        parse_vcp_get_reply(&mid_u16, 0x10).unwrap(),
-        (32768, 65535)
-    );
+    assert_eq!(parse_vcp_get_reply(&mid_u16, 0x10).unwrap(), (32768, 65535));
 
     let over_max = finalize_vcp_reply([
         0x6E, 0x88, 0x02, 0x00, 0x10, 0x00, 0x03, 0xE8, 0x05, 0xDC, 0x00,

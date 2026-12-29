@@ -22,7 +22,7 @@ use niridesk_sys::{AudioGuardStatus, UsbAudioSinkGuardInfo};
 use super::formatters::{
     ROUTE_DROPDOWN_MAX_CHARS, STREAM_SLIDER_WIDTH, format_audio_guard_badge,
     format_audio_guard_hw_summary, format_quantum_caption, format_quantum_choice_label,
-    format_quantum_short_label, format_stream_count,
+    format_quantum_short_label, format_stream_count, playback_count,
 };
 use super::quantum_card::{AUDIO_DISPLAY_MAX_CHARS, sanitize_audio_display_text};
 use crate::domains::BadgeKind;
@@ -99,24 +99,27 @@ fn layout_constants_and_stream_count_formatting_bounds() {
         assert!(ALL_17_BIDI_CHARS.len() == 17);
     }
 
-    // Covers zero, singular EN ("1 Active Stream"), plural counts, and `usize::MAX` without overflow.
+    // Covers zero, singular EN ("1 playback stream"), plural counts, and `usize::MAX` without overflow.
     let cases = [
-        (0_usize, "0 个活动音频流", "0 Active Streams"),
-        (1, "1 个活动音频流", "1 Active Stream"),
-        (3, "3 个活动音频流", "3 Active Streams"),
-        (1000, "1000 个活动音频流", "1000 Active Streams"),
+        (0_usize, "0 个播放流", "0 playback streams"),
+        (1, "1 个播放流", "1 playback stream"),
+        (3, "3 个播放流", "3 playback streams"),
+        (1000, "1000 个播放流", "1000 playback streams"),
     ];
+    for locale in [UiLocale::EnUs, UiLocale::ZhCn] {
+        assert_eq!(format_stream_count(&Default::default(), locale), "—");
+    }
     for (count, zh, en) in cases {
-        let out_zh = format_stream_count(count, UiLocale::ZhCn);
-        let out_en = format_stream_count(count, UiLocale::EnUs);
+        let out_zh = playback_count(count, UiLocale::ZhCn);
+        let out_en = playback_count(count, UiLocale::EnUs);
         assert_eq!(out_zh, zh);
         assert_eq!(out_en, en);
         assert_single_lang(UiLocale::ZhCn, &out_zh);
         assert_single_lang(UiLocale::EnUs, &out_en);
     }
 
-    let max_zh = format_stream_count(usize::MAX, UiLocale::ZhCn);
-    let max_en = format_stream_count(usize::MAX, UiLocale::EnUs);
+    let max_zh = playback_count(usize::MAX, UiLocale::ZhCn);
+    let max_en = playback_count(usize::MAX, UiLocale::EnUs);
     assert!(max_zh.starts_with(&usize::MAX.to_string()));
     assert!(max_en.starts_with(&usize::MAX.to_string()));
     assert_single_lang(UiLocale::ZhCn, &max_zh);

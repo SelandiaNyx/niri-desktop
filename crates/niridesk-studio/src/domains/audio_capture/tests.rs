@@ -148,6 +148,7 @@ fn sample_sink(name: &str, description: &str, volume_percent: u16, is_default: b
 
 fn sample_snapshot_with_unicode_fields() -> AudioSnapshot {
     AudioSnapshot {
+        routes: Default::default(),
         server_name: "PulseAudio (on PipeWire 1.2)\u{202E}".to_string(),
         default_sink: Some("alsa_output.usb-DAC".to_string()),
         default_source: Some("alsa_input.usb-Mic".to_string()),

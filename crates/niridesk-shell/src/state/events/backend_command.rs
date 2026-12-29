@@ -37,25 +37,9 @@ pub enum BackendCommand {
         workspace: Option<String>,
     },
 
-    SetVolumePercent(u16),
-    StepVolume(i16),
-    ToggleMute,
-    ToggleMicMute,
+    // Only a snapshot-bound device or stream can reach native commands.
+    ApplyAudio(niridesk_sys::audio::AudioChange),
     SetOveramp(bool),
-    SelectSink(String),
-    SetSinkInputVolume {
-        stream_index: u32,
-        percent: u16,
-    },
-    SetSinkInputMute {
-        stream_index: u32,
-        muted: bool,
-    },
-    MoveSinkInput {
-        stream_index: u32,
-        sink_name: String,
-    },
-
     SetNightLight {
         enabled: bool,
         kelvin: u32,

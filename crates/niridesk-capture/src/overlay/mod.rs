@@ -23,3 +23,15 @@ pub const LAYER_SHELL_NAMESPACE: &str = "niridesk-capture";
 
 pub use copy::collect_capture_ui_copy;
 pub use ui_driver::{run_edit_window, run_region_overlay};
+
+/// gtk-layer-shell can assert before its own feature probe on non-Wayland
+/// displays. Check the live GDK object, even if WAYLAND_DISPLAY is set. Use
+/// the type name to reject unknown backends without panicking or adding ABI.
+pub(crate) fn layer_shell_supported() -> bool {
+    use gdk4::prelude::{DisplayExt, ObjectExt};
+    gdk4::Display::default().is_some_and(|display| {
+        display.type_().name() == "GdkWaylandDisplay"
+            && !display.is_closed()
+            && gtk4_layer_shell::is_supported()
+    })
+}

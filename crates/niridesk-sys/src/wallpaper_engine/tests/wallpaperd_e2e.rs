@@ -167,7 +167,7 @@ fn niridesk_wallpaperd_primary_load_pause_live_updates_eof_and_teardown_work_end
             corked: false,
         };
         assert!(is_wallpaper_sink_input(&wd_stream, Some(std::process::id())));
-        assert!(is_wallpaper_sink_input(&wd_stream, None));
+        assert!(!is_wallpaper_sink_input(&wd_stream, None));
 
         assert!(ctrl.poll_playlist_due(9_999_999, &library, &filter).is_none());
         let notified = eof_notify.notified();

@@ -32,3 +32,15 @@ pub use gl_reclaim::{
 #[cfg(test)]
 pub(crate) use input_region::create_empty_input_region;
 pub use input_region::{apply_empty_input_region, install_click_through_guard};
+
+/// gtk-layer-shell can assert before its own feature probe on non-Wayland
+/// displays. Check the live GDK object, even if WAYLAND_DISPLAY is set. Use
+/// the type name to reject unknown backends without panicking or adding ABI.
+pub(crate) fn layer_shell_supported() -> bool {
+    use gdk4::prelude::{DisplayExt, ObjectExt};
+    gdk4::Display::default().is_some_and(|display| {
+        display.type_().name() == "GdkWaylandDisplay"
+            && !display.is_closed()
+            && gtk4_layer_shell::is_supported()
+    })
+}

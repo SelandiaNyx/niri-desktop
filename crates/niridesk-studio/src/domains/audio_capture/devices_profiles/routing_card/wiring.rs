@@ -1,302 +1,131 @@
-//! Signal wiring for Domain 4 Card 1 (`"audio-master"`): snapshot listener, 150% over-amp
-//! toggle, debounced master/mic level sliders, mute toggles, and refresh button.
-//!
-//! - **Owns**: Connecting GTK signals and `AudioDomainShared` listeners to `StudioRuntime`.
-//! - **Does NOT own**: Widget layout (`mod.rs`), row rendering (`device_rows.rs`), or clamping and
-//!   display sanitization rules (`sanitize.rs`).
-//! - **Lifecycle safety**: Every closure capturing sibling or self GTK widgets stores a
-//!   `glib::WeakRef`, preventing strong reference cycles and post-destroy updates.
+//! Device controls bind a displayed endpoint through the shared dispatcher.
+//! The desktop shell is the only writer of the over-amplification preference.
+//! Without a running shell a change is local to this Studio session.
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
 use gtk4::prelude::*;
-use niridesk_ipc::UiLocale;
-use niridesk_sys::AudioSnapshot;
-
-use super::super::super::AudioDomainShared;
-use super::sanitize::{
-    MASTER_BASE_MAX_PERCENT, MIC_MAX_PERCENT, clamp_level_percent, master_max_percent,
+use niridesk_design::tr;
+use niridesk_ipc::{DaemonRequest, DaemonResponse, IpcClient, UiLocale};
+use niridesk_sys::{
+    AudioSnapshot,
+    audio::{AudioAction, AudioIssue},
 };
+
+use super::super::super::{
+    AudioDomainShared,
+    routing_action::{AudioDispatch, audio_issue},
+};
+use super::sanitize::master_max_percent;
 use super::weak_handles::{WeakRoutingWidgets, sync_snapshot_widgets};
 use crate::domains::DomainCoordinator;
 use crate::runtime::StudioRuntime;
 
-/// Subscribe the routing card to `AudioDomainShared` snapshots using only weak widget handles.
 pub(super) fn wire_snapshot_listener(
     shared: &AudioDomainShared,
     weak: WeakRoutingWidgets,
-    runtime: &StudioRuntime,
+    dispatch: AudioDispatch,
     loc: UiLocale,
 ) {
-    let rt_c = runtime.clone();
     shared.on_snapshot(Rc::new(move |snap: &AudioSnapshot| {
         if let Some(widgets) = weak.upgrade() {
-            sync_snapshot_widgets(&widgets, snap, &rt_c, loc);
+            sync_snapshot_widgets(&widgets, snap, &dispatch, loc);
         }
     }));
 }
 
-/// Wire the 150% Over-Amplification switch to update the master slider ceiling, persist state,
-/// notify the Stream Mixer card, and inform the daemon via one-shot IPC.
 pub(super) fn wire_overamp_switch(
     overamp_switch: &gtk4::Switch,
     vol_adj: &gtk4::Adjustment,
     shared: &AudioDomainShared,
     runtime: &StudioRuntime,
+    coord: &DomainCoordinator,
+    loc: UiLocale,
 ) {
     let rt = runtime.clone();
-    let adj_weak = vol_adj.downgrade();
-    let shared_c = shared.clone();
-    overamp_switch.connect_state_set(move |_, enabled| {
-        if rt.read_only_mode {
+    let adj = vol_adj.downgrade();
+    let shared = shared.clone();
+    let coord = coord.clone();
+    overamp_switch.connect_state_set(move|sw,enabled|{
+        if rt.read_only_mode||shared.suppress_feedback.get(){
             return glib::Propagation::Stop;
         }
         rt.audio.set_overamp_enabled(enabled);
-        let max_pct = master_max_percent(enabled);
-        let max_v = f64::from(max_pct);
-        if let Some(adj) = adj_weak.upgrade() {
-            let cur = adj.value();
-            if !cur.is_finite() || cur < 0.0 {
-                adj.set_value(0.0);
-            } else if cur > max_v {
-                adj.set_value(max_v);
+        // Clamping GTK's range is a presentation change. It must never
+        // dispatch a new volume command for every stream in the mixer.
+        shared.without_feedback(||{
+            if let Some(adj)=adj.upgrade(){
+                adj.set_upper(f64::from(master_max_percent(enabled)));
             }
-            adj.set_upper(max_v);
-        }
-        shared_c.notify_overamp(enabled);
-        let write_lock = std::sync::Arc::clone(&rt.theme_write_lock);
-        let sock = rt.socket_path.clone();
-        rt.tokio_rt.spawn(async move {
-            let _guard = write_lock.lock().await;
-            let _ = tokio::task::spawn_blocking(move || {
-                let app_path = niridesk_sys::AppearanceConfigFile::default_path();
-                let mut app_cfg = niridesk_sys::AppearanceConfigFile::load_from(&app_path);
-                app_cfg.audio_overamp = enabled;
-                let _ = app_cfg.save_to(&app_path);
-            })
-            .await;
-            let _ = tokio::time::timeout(
-                Duration::from_millis(500),
-                niridesk_ipc::IpcClient::send_oneshot(
-                    &sock,
-                    niridesk_ipc::DaemonRequest::SetAudioOveramp { enabled },
-                ),
-            )
-            .await;
+            shared.notify_overamp(enabled);
+        });
+        let socket=rt.socket_path.clone();
+        sw.set_sensitive(false);
+        let weak=sw.downgrade();
+        let notify=coord.clone();
+        coord.spawn_scoped(&rt,async move{
+            matches!(IpcClient::send_oneshot_with_timeout(socket,
+                DaemonRequest::SetAudioOveramp{enabled},Duration::from_millis(750)).await,
+                Ok(DaemonResponse::Ack{..}))
+        }, move|accepted|{
+            if let Some(sw)=weak.upgrade(){sw.set_sensitive(true);}
+            if !accepted {
+                notify.toast(if enabled{
+                    tr(loc,"本次使用期间，控制中心允许放大至 150%。无法确认桌面已保存此选择。",
+                        "Studio allows up to 150% for this session. The desktop could not confirm this preference.")
+                }else{
+                    tr(loc,"本次使用期间，控制中心限制为 100%。无法确认桌面已保存此选择。",
+                        "Studio limits volume to 100% for this session. The desktop could not confirm this preference.")
+                });
+            }
         });
         glib::Propagation::Proceed
     });
 }
 
-/// Cancel a pending debounce timer, dropping `RefMut` before calling `SourceId::remove()`.
-fn cancel_debounce_timer(seq: &Cell<u64>, timer: &RefCell<Option<glib::SourceId>>) {
-    seq.set(seq.get().wrapping_add(1));
-    let prev = timer.try_borrow_mut().ok().and_then(|mut t| t.take());
-    if let Some(prev) = prev {
-        prev.remove();
-    }
+pub(super) fn wire_mute(mute: &gtk4::Button, dispatch: &AudioDispatch, input: bool) {
+    let dispatch = dispatch.clone();
+    mute.connect_clicked(move |_| {
+        let action = if input {
+            AudioAction::ToggleInput
+        } else {
+            AudioAction::ToggleOutput
+        };
+        dispatch.submit(dispatch.prepare(action));
+    });
 }
 
-/// Wire master output volume slider (150ms debounce) and mute toggle button.
-pub(super) fn wire_master_controls(
-    mute_btn: &gtk4::Button,
-    vol_scale: &gtk4::Scale,
-    vol_readout: &gtk4::Label,
-    overamp_switch: &gtk4::Switch,
-    coord: &DomainCoordinator,
-    shared: &AudioDomainShared,
-    runtime: &StudioRuntime,
-) {
-    // Master Volume slider (150ms debounce)
-    let vol_seq = Rc::new(Cell::new(0_u64));
-    let vol_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-    {
-        let rt = runtime.clone();
-        let fb = Rc::clone(&shared.suppress_feedback);
-        let ro_weak = vol_readout.downgrade();
-        let overamp_weak = overamp_switch.downgrade();
-        let vol_seq = Rc::clone(&vol_seq);
-        let vol_timer = Rc::clone(&vol_timer);
-        vol_scale.connect_value_changed(move |sc| {
-            let overamp_on = overamp_weak.upgrade().is_some_and(|sw| sw.is_active());
-            let pct = clamp_level_percent(sc.value(), master_max_percent(overamp_on));
-            if let Some(ro) = ro_weak.upgrade() {
-                ro.set_text(&format!("{pct}%"));
-                if pct > MASTER_BASE_MAX_PERCENT {
-                    ro.add_css_class("nd-badge-warn");
-                } else {
-                    ro.remove_css_class("nd-badge-warn");
-                }
-            }
-            if fb.get() || rt.read_only_mode {
-                return;
-            }
-            cancel_debounce_timer(&vol_seq, &vol_timer);
-            let seq = vol_seq.get();
-            let seq_check = Rc::clone(&vol_seq);
-            let timer_done = Rc::clone(&vol_timer);
-            let rt_c = rt.clone();
-            let src = glib::timeout_add_local_once(Duration::from_millis(150), move || {
-                if let Ok(mut t) = timer_done.try_borrow_mut() {
-                    *t = None;
-                }
-                if seq_check.get() == seq {
-                    let audio_c = rt_c.audio.clone();
-                    rt_c.tokio_rt.spawn(async move {
-                        let _ = audio_c.set_sink_volume(None, pct).await;
-                    });
-                }
-            });
-            if let Ok(mut t) = vol_timer.try_borrow_mut() {
-                *t = Some(src);
-            } else {
-                src.remove();
-            }
-        });
-    }
-    {
-        let timer_unmap = Rc::clone(&vol_timer);
-        let seq_unmap = Rc::clone(&vol_seq);
-        vol_scale.connect_unmap(move |_| cancel_debounce_timer(&seq_unmap, &timer_unmap));
-        vol_scale.connect_destroy(move |_| cancel_debounce_timer(&vol_seq, &vol_timer));
-    }
-
-    // Master Mute toggle
-    {
-        let rt = runtime.clone();
-        let shared_c = shared.clone();
-        let coord_c = coord.clone();
-        mute_btn.connect_clicked(move |_| {
-            if rt.read_only_mode {
-                return;
-            }
-            let audio_c = rt.audio.clone();
-            let sh = shared_c.clone();
-            coord_c.spawn_scoped(
-                &rt,
-                async move {
-                    let _ = audio_c.toggle_default_mute().await;
-                    audio_c.refresh_snapshot().await.ok()
-                },
-                move |snap_opt| {
-                    if let Some(ref s) = snap_opt {
-                        sh.apply_snapshot(s);
-                    }
-                },
-            );
-        });
-    }
-}
-
-/// Wire microphone input gain slider (150ms debounce) and mute toggle button.
-pub(super) fn wire_mic_controls(
-    mic_mute_btn: &gtk4::Button,
-    mic_scale: &gtk4::Scale,
-    mic_readout: &gtk4::Label,
-    coord: &DomainCoordinator,
-    shared: &AudioDomainShared,
-    runtime: &StudioRuntime,
-) {
-    // Mic Volume slider (150ms debounce)
-    {
-        let rt = runtime.clone();
-        let fb = Rc::clone(&shared.suppress_feedback);
-        let ro_weak = mic_readout.downgrade();
-        let mic_seq = Rc::new(Cell::new(0_u64));
-        let mic_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-        let mic_seq_cb = Rc::clone(&mic_seq);
-        let mic_timer_cb = Rc::clone(&mic_timer);
-        mic_scale.connect_value_changed(move |sc| {
-            let pct = clamp_level_percent(sc.value(), MIC_MAX_PERCENT);
-            if let Some(ro) = ro_weak.upgrade() {
-                ro.set_text(&format!("{pct}%"));
-            }
-            if fb.get() || rt.read_only_mode {
-                return;
-            }
-            cancel_debounce_timer(&mic_seq_cb, &mic_timer_cb);
-            let seq = mic_seq_cb.get();
-            let seq_check = Rc::clone(&mic_seq_cb);
-            let timer_done = Rc::clone(&mic_timer_cb);
-            let rt_c = rt.clone();
-            let src = glib::timeout_add_local_once(Duration::from_millis(150), move || {
-                if let Ok(mut t) = timer_done.try_borrow_mut() {
-                    *t = None;
-                }
-                if seq_check.get() == seq {
-                    let audio_c = rt_c.audio.clone();
-                    rt_c.tokio_rt.spawn(async move {
-                        let _ = audio_c.set_source_volume(None, pct).await;
-                    });
-                }
-            });
-            if let Ok(mut t) = mic_timer_cb.try_borrow_mut() {
-                *t = Some(src);
-            } else {
-                src.remove();
-            }
-        });
-        let timer_unmap = Rc::clone(&mic_timer);
-        let seq_unmap = Rc::clone(&mic_seq);
-        mic_scale.connect_unmap(move |_| cancel_debounce_timer(&seq_unmap, &timer_unmap));
-        mic_scale.connect_destroy(move |_| cancel_debounce_timer(&mic_seq, &mic_timer));
-    }
-
-    // Mic Mute toggle
-    {
-        let rt = runtime.clone();
-        let shared_c = shared.clone();
-        let coord_c = coord.clone();
-        mic_mute_btn.connect_clicked(move |_| {
-            if rt.read_only_mode {
-                return;
-            }
-            let audio_c = rt.audio.clone();
-            let sh = shared_c.clone();
-            coord_c.spawn_scoped(
-                &rt,
-                async move {
-                    let _ = audio_c.toggle_default_mic_mute().await;
-                    audio_c.refresh_snapshot().await.ok()
-                },
-                move |snap_opt| {
-                    if let Some(ref s) = snap_opt {
-                        sh.apply_snapshot(s);
-                    }
-                },
-            );
-        });
-    }
-}
-
-/// Wire the Refresh Devices button without holding a strong self-reference in the async callback.
 pub(super) fn wire_refresh_button(
-    refresh_btn: &gtk4::Button,
+    refresh: &gtk4::Button,
     coord: &DomainCoordinator,
     shared: &AudioDomainShared,
     runtime: &StudioRuntime,
+    loc: UiLocale,
 ) {
     let rt = runtime.clone();
-    let shared_c = shared.clone();
-    let coord_c = coord.clone();
-    refresh_btn.connect_clicked(move |btn| {
+    let shared = shared.clone();
+    let coord = coord.clone();
+    refresh.connect_clicked(move |btn| {
         btn.set_sensitive(false);
-        let btn_weak = btn.downgrade();
-        let audio_c = rt.audio.clone();
-        let sh = shared_c.clone();
-        coord_c.spawn_scoped(
+        let btn = btn.downgrade();
+        let audio = rt.audio.clone();
+        let shared = shared.clone();
+        let notify = coord.clone();
+        coord.spawn_scoped(
             &rt,
-            async move { audio_c.refresh_snapshot().await.ok() },
-            move |snap_opt| {
-                if let Some(btn_done) = btn_weak.upgrade() {
-                    btn_done.set_sensitive(true);
+            async move {
+                let ok = audio.refresh_snapshot().await.is_ok();
+                (audio.cached_snapshot().await, ok)
+            },
+            move |(snap, ok)| {
+                if let Some(btn) = btn.upgrade() {
+                    btn.set_sensitive(true);
                 }
-                if let Some(ref s) = snap_opt {
-                    sh.apply_snapshot(s);
+                shared.apply_snapshot(&snap);
+                if !ok {
+                    notify.toast(audio_issue(loc, AudioIssue::Unavailable));
                 }
-                sh.trigger_cards_refresh();
+                shared.trigger_cards_refresh();
             },
         );
     });

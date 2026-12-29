@@ -228,7 +228,7 @@ impl RailIslandHost {
                     let (st, ed, ins, gp) = (Rc::clone(&style_c), Rc::clone(&edge_c), Rc::clone(&inset_c), Rc::clone(&gap_c));
                     let (la, lt) = (Rc::clone(&last_apps_c), Rc::clone(&last_tele_c));
                     surf.connect_layout(move |_, _, _| {
-                        if !st.get().is_floating() || !gtk4_layer_shell::is_supported() {
+                        if !st.get().is_floating() || !crate::wayland_bridge::layer_shell_supported() {
                             return;
                         }
                         let (Some(nav_win), Some(apps_win), Some(tele_win), Some(end_win), Some(nav_box), Some(end_box)) =

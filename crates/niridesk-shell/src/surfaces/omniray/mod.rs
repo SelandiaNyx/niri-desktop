@@ -337,7 +337,7 @@ impl OmniRaySurface {
 
     /// Re-synchronize `Omni-Ray`'s top margin to the active monitor height and rail clearance.
     pub fn sync_monitor_placement(&self) {
-        if gtk4_layer_shell::is_supported() {
+        if crate::wayland_bridge::layer_shell_supported() {
             self.window.set_margin(
                 Edge::Top,
                 compute_omniray_top_margin_for_edge(

@@ -2,7 +2,7 @@
 
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::AudioGuardStatus;
+use niridesk_sys::{AudioGuardStatus, AudioSnapshot};
 
 use crate::domains::BadgeKind;
 
@@ -12,12 +12,21 @@ pub(super) const STREAM_SLIDER_WIDTH: i32 = 160;
 /// Closed-state character budget of the per-stream output route DropDown.
 pub(super) const ROUTE_DROPDOWN_MAX_CHARS: i32 = 18;
 
-pub(super) fn format_stream_count(count: usize, locale: UiLocale) -> String {
-    match locale {
-        UiLocale::ZhCn => format!("{count} 个活动音频流"),
-        UiLocale::EnUs if count == 1 => "1 Active Stream".to_string(),
-        UiLocale::EnUs => format!("{count} Active Streams"),
+pub(super) fn format_stream_count(snapshot: &AudioSnapshot, locale: UiLocale) -> String {
+    if !snapshot.connected() {
+        return "—".into();
     }
+    // A paused (corked) stream can still be routed. Count the visible rows.
+    playback_count(snapshot.sink_inputs.len(), locale)
+}
+
+pub(super) fn playback_count(count: usize, locale: UiLocale) -> String {
+    let suffix = if count == 1 {
+        tr(locale, "个播放流", "playback stream")
+    } else {
+        tr(locale, "个播放流", "playback streams")
+    };
+    format!("{count} {suffix}")
 }
 
 /// Short segmented label for a quantum choice (full latency description lives in the tooltip).

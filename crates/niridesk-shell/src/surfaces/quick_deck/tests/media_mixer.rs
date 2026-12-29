@@ -528,8 +528,10 @@ fn quick_deck_untrusted_sink_preserves_raw_id_and_copy_purity() {
         );
         sink_btn.emit_clicked();
         match ui_rx.try_recv() {
-            Ok(UiEvent::SelectSink(id)) => assert_eq!(id, raw_sink_id),
-            _ => panic!("expected UiEvent::SelectSink with raw sink name"),
+            Ok(UiEvent::PreviewAudio(niridesk_sys::audio::AudioAction::SelectOutput(id))) => {
+                assert_eq!(id, raw_sink_id)
+            }
+            _ => panic!("expected simulated default output selection with raw sink name"),
         }
     });
 }

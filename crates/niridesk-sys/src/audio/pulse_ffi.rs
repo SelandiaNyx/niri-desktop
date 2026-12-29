@@ -327,31 +327,13 @@ unsafe extern "C" {
         cb: PaSinkInfoCb,
         userdata: *mut c_void,
     ) -> *mut PaOperation;
-    pub fn pa_context_get_sink_info_by_name(
-        c: *mut PaContext,
-        name: *const c_char,
-        cb: PaSinkInfoCb,
-        userdata: *mut c_void,
-    ) -> *mut PaOperation;
     pub fn pa_context_get_source_info_list(
         c: *mut PaContext,
         cb: PaSourceInfoCb,
         userdata: *mut c_void,
     ) -> *mut PaOperation;
-    pub fn pa_context_get_source_info_by_name(
-        c: *mut PaContext,
-        name: *const c_char,
-        cb: PaSourceInfoCb,
-        userdata: *mut c_void,
-    ) -> *mut PaOperation;
     pub fn pa_context_get_sink_input_info_list(
         c: *mut PaContext,
-        cb: PaSinkInputInfoCb,
-        userdata: *mut c_void,
-    ) -> *mut PaOperation;
-    pub fn pa_context_get_sink_input_info(
-        c: *mut PaContext,
-        idx: u32,
         cb: PaSinkInputInfoCb,
         userdata: *mut c_void,
     ) -> *mut PaOperation;
@@ -445,6 +427,5 @@ unsafe extern "C" {
     pub fn pa_operation_cancel(o: *mut PaOperation);
 
     pub fn pa_proplist_gets(p: *const PaProplist, key: *const c_char) -> *const c_char;
-    pub fn pa_cvolume_set(a: *mut PaCVolume, channels: u32, v: u32) -> *mut PaCVolume;
     pub fn pa_cvolume_avg(a: *const PaCVolume) -> u32;
 }

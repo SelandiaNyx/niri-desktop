@@ -1,7 +1,7 @@
 //! RAII `libpulse` threaded-mainloop session, C-string helpers, and lock-ordered op waiting.
 //!
 //! What this file owns:
-//! - [`PulseSession`] connect/Drop, `server_info`, default sink/source resolution, and `run_success_op`.
+//! - [`PulseSession`] connect/Drop, `server_info` and `run_success_op`.
 //! - `wait_op_locked` failing fast (~2 ms) on `PA_CONTEXT_FAILED`/`PA_CONTEXT_TERMINATED` instead
 //!   of hanging for the full 4-second operation timeout when PipeWire/PulseAudio disconnects.
 //!
@@ -17,8 +17,6 @@ use crate::audio::pulse_ffi::*;
 
 const PULSE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const PULSE_OP_TIMEOUT: Duration = Duration::from_secs(4);
-const DEFAULT_SINK_SENTINEL: &str = "@DEFAULT_SINK@";
-const DEFAULT_SOURCE_SENTINEL: &str = "@DEFAULT_SOURCE@";
 
 /// Convert a borrowed C string pointer into an owned UTF-8 `String` (lossy).
 ///
@@ -30,7 +28,9 @@ pub(super) unsafe fn cstr_to_string(ptr: *const c_char) -> String {
         String::new()
     } else {
         // SAFETY: Caller guarantees non-null `ptr` is NUL-terminated for the callback duration.
-        unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -44,9 +44,28 @@ pub(super) unsafe fn cstr_opt(ptr: *const c_char) -> Option<String> {
         None
     } else {
         // SAFETY: Caller guarantees non-null `ptr` is NUL-terminated for the callback duration.
-        let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+        let s = unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
         (!s.is_empty()).then_some(s)
     }
+}
+
+/// Device names are exact protocol identifiers. Replacing invalid bytes or
+/// truncating a long string could redirect a write to another device.
+///
+/// # Safety
+/// A non-null pointer must remain NUL-terminated for this callback.
+pub(super) unsafe fn device_name(ptr: *const c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: Caller guarantees an immutable C string through this conversion.
+    let bytes = unsafe { CStr::from_ptr(ptr) }.to_bytes();
+    if !(1..=4096).contains(&bytes.len()) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok().map(str::to_owned)
 }
 
 /// Look up a UTF-8 string value by `key` in a `libpulse` property list.
@@ -118,6 +137,7 @@ struct ServerInfoState {
 
 /// Thread-local-use RAII session against `libpulse` (`pa_threaded_mainloop` + `pa_context`).
 pub(crate) struct PulseSession {
+    pub(in crate::audio) address: crate::audio::endpoint::PulseAddress,
     pub(in crate::audio) ml: *mut PaThreadedMainloop,
     pub(in crate::audio) ctx: *mut PaContext,
 }
@@ -178,16 +198,22 @@ impl PulseSession {
             ));
         }
 
-        let session = Self { ml, ctx };
+        let session = Self { ml, ctx, address };
         // SAFETY: Mainloop thread is running and locked; `session` owns `ml` and `ctx` and its
         // `Drop` performs ordered disconnect -> unref -> stop -> free on every exit path.
         // The verified local server string stays alive for the entire connect call.
         unsafe {
-            let Some(address) = address.verified() else {
+            let Some(address) = session.address.verified() else {
                 pa_threaded_mainloop_unlock(session.ml);
                 return Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into());
             };
-            if pa_context_connect(session.ctx, address.as_ptr(), PA_CONTEXT_NOAUTOSPAWN, ptr::null()) < 0 {
+            if pa_context_connect(
+                session.ctx,
+                address.as_ptr(),
+                PA_CONTEXT_NOAUTOSPAWN,
+                ptr::null(),
+            ) < 0
+            {
                 pa_threaded_mainloop_unlock(session.ml);
                 return Err(AudioError::CommandFailed(
                     "pa_context_connect failed".into(),
@@ -216,6 +242,9 @@ impl PulseSession {
             };
             pa_threaded_mainloop_unlock(session.ml);
             result?;
+        }
+        if session.address.verified().is_none() {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into());
         }
         Ok(session)
     }
@@ -279,7 +308,9 @@ impl PulseSession {
         res
     }
 
-    pub(crate) fn server_info(&self) -> Result<(String, Option<String>, Option<String>), AudioError> {
+    pub(crate) fn server_info(
+        &self,
+    ) -> Result<(String, Option<String>, Option<String>), AudioError> {
         extern "C" fn cb(_c: *mut PaContext, info: *const PaServerInfo, userdata: *mut c_void) {
             if userdata.is_null() {
                 return;
@@ -291,12 +322,12 @@ impl PulseSession {
                 if !info.is_null() {
                     let i = &*info;
                     let sname = cstr_to_string(i.server_name);
-                    st.server_name = sanitize_audio_text(&sname, MAX_AUDIO_DESC_CHARS)
-                        .unwrap_or_else(|| "PipeWire".to_string());
-                    st.default_sink = cstr_opt(i.default_sink_name);
-                    st.default_source = cstr_opt(i.default_source_name);
+                    st.server_name =
+                        sanitize_audio_text(&sname, MAX_AUDIO_DESC_CHARS).unwrap_or_default();
+                    st.default_sink = device_name(i.default_sink_name);
+                    st.default_source = device_name(i.default_source_name);
+                    st.done = true;
                 }
-                st.done = true;
                 pa_threaded_mainloop_signal(st.ml, 0);
             }
         }
@@ -304,7 +335,7 @@ impl PulseSession {
         let mut st = ServerInfoState {
             ml: self.ml,
             done: false,
-            server_name: "PipeWire".to_string(),
+            server_name: String::new(),
             default_sink: None,
             default_source: None,
         };
@@ -316,27 +347,12 @@ impl PulseSession {
             pa_threaded_mainloop_unlock(self.ml);
             res?;
         }
+        if !st.done {
+            return Err(AudioError::CommandFailed(
+                "missing server information".into(),
+            ));
+        }
         Ok((st.server_name, st.default_sink, st.default_source))
-    }
-
-    pub(in crate::audio) fn resolve_sink_name(&self, name: Option<&str>) -> Result<String, AudioError> {
-        match name {
-            Some(n) if !n.is_empty() && n != DEFAULT_SINK_SENTINEL => Ok(n.to_string()),
-            _ => {
-                let (_, def_sink, _) = self.server_info()?;
-                def_sink.ok_or_else(|| AudioError::CommandFailed("no default audio sink".into()))
-            }
-        }
-    }
-
-    pub(in crate::audio) fn resolve_source_name(&self, name: Option<&str>) -> Result<String, AudioError> {
-        match name {
-            Some(n) if !n.is_empty() && n != DEFAULT_SOURCE_SENTINEL => Ok(n.to_string()),
-            _ => {
-                let (_, _, def_src) = self.server_info()?;
-                def_src.ok_or_else(|| AudioError::CommandFailed("no default audio source".into()))
-            }
-        }
     }
 
     pub(in crate::audio) fn run_success_op<F>(
@@ -347,6 +363,9 @@ impl PulseSession {
     where
         F: FnOnce(*mut PaContext, PaContextSuccessCb, *mut c_void) -> *mut PaOperation,
     {
+        if self.address.verified().is_none() {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into());
+        }
         let mut st = SuccessWaitState {
             ml: self.ml,
             done: false,

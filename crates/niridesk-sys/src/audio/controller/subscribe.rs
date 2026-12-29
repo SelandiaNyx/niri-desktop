@@ -1,27 +1,25 @@
-//! Zero-polling native `libpulse` subscription task for [`AudioController`].
-//!
-//! - **What this file owns**:
-//!   - [`AudioController::subscribe`]: spawns a dedicated `niridesk-pulse-sub` OS thread running
-//!     `pulse_ops::run_pulse_event_loop` with `50 ms` burst coalescing and exponential backoff
-//!     (`500 ms` -> `8 s`).
-//!   - Epoch-based supersede and receiver-drop teardown helper (`stop_requested`).
-//! - **Explicitly does NOT own**: Mixer mutation methods (`mixer.rs`), on-demand clock helpers
-//!   (`quantum/`), or the underlying `pa_context_subscribe` loop (`pulse_ops.rs`).
-//! - **Safety & teardown invariants**:
-//!   - Every new `subscribe()` bumps `next_sub_epoch` with `AcqRel` and broadcasts on
-//!     `sub_epoch_tx`, so the previous task exits immediately rather than leaking a second thread.
-//!   - On every cancellation branch, `stop_flag` is stored with `Release` and `worker_handle.join()`
-//!     runs before returning, guaranteeing zero orphaned `libpulse` threads.
+//! Native Pulse subscriptions without a timer while connected. Coalesce
+//! topology bursts and back off on failure. A new subscriber supersedes
+//! the previous one. Receiver drop and task cancellation both wake the
+//! blocking worker without ever joining a native thread on the executor.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::Duration;
-
 use tokio::sync::{mpsc, watch};
 
 use super::AudioController;
-use crate::audio::{AudioSnapshot, pulse_ops};
+use crate::audio::{AudioError, AudioSnapshot, pulse_ops};
 
+struct StopOnDrop(SyncSender<()>);
+type Worker =
+    fn(SyncSender<()>, std::sync::mpsc::Receiver<()>, mpsc::Sender<()>) -> Result<(), AudioError>;
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        // The worker is either waiting, handling a disconnect or finishing
+        // a bounded connect/subscribe. A queued stop covers all three cases.
+        let _ = self.0.try_send(());
+    }
+}
 /// Wait until the snapshot receiver is dropped or a newer subscription epoch supersedes `my_epoch`.
 async fn stop_requested(
     tx: &watch::Sender<AudioSnapshot>,
@@ -31,9 +29,8 @@ async fn stop_requested(
     if tx.is_closed() || *epoch_rx.borrow() != my_epoch {
         return;
     }
-    let wait_epoch = async {
-        while *epoch_rx.borrow() == my_epoch && epoch_rx.changed().await.is_ok() {}
-    };
+    let wait_epoch =
+        async { while *epoch_rx.borrow() == my_epoch && epoch_rx.changed().await.is_ok() {} };
     tokio::select! {
         _ = tx.closed() => {}
         _ = wait_epoch => {}
@@ -41,88 +38,83 @@ async fn stop_requested(
 }
 
 impl AudioController {
-    /// Start a zero-polling native `libpulse` `pa_context_subscribe` task with `50 ms` coalescing.
-    /// Superseding or dropping the returned receiver stops the worker cleanly with zero orphans.
+    /// Keep at most one active subscription per controller. Epoch allocation
+    /// and publication happen in one watch write to prevent a slow older
+    /// caller from overwriting a newer registration.
     pub fn subscribe(&self) -> (watch::Receiver<AudioSnapshot>, tokio::task::JoinHandle<()>) {
+        self.subscribe_with(pulse_ops::run_pulse_event_loop)
+    }
+
+    pub(in crate::audio) fn subscribe_with(
+        &self,
+        run: Worker,
+    ) -> (watch::Receiver<AudioSnapshot>, tokio::task::JoinHandle<()>) {
         let (tx, rx) = watch::channel(AudioSnapshot::default());
         let controller = self.clone();
-        let my_epoch = self.next_sub_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         let mut epoch_rx = self.sub_epoch_tx.subscribe();
-        let _ = self.sub_epoch_tx.send(my_epoch);
-        let _ = *epoch_rx.borrow_and_update();
+        let mut my_epoch = 0;
+        self.sub_epoch_tx.send_modify(|epoch| {
+            *epoch = epoch.wrapping_add(1);
+            my_epoch = *epoch;
+        });
 
         let handle = tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = stop_requested(&tx, &mut epoch_rx, my_epoch) => return,
-                res = controller.refresh_snapshot() => {
-                    if let Ok(initial) = res {
-                        let _ = tx.send(initial);
-                    }
-                }
-            }
-
-            let mut backoff = Duration::from_millis(500);
+            let minimum = Duration::from_millis(500);
+            let mut backoff = minimum;
             while !tx.is_closed() && *epoch_rx.borrow() == my_epoch {
-                let stop_flag = Arc::new(AtomicBool::new(false));
-                let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-                let flag_worker = Arc::clone(&stop_flag);
-                let worker = std::thread::Builder::new()
+                let (wake, stopped) = sync_channel(1);
+                let stop = StopOnDrop(wake.clone());
+                let (ev_tx, mut ev_rx) = mpsc::channel(1);
+                // Dropping the handle detaches the thread. StopOnDrop remains
+                // owned by this task even across cancellation at any await.
+                let _worker = std::thread::Builder::new()
                     .name("niridesk-pulse-sub".into())
-                    .spawn(move || pulse_ops::run_pulse_event_loop(flag_worker, ev_tx));
-
-                let Ok(worker_handle) = worker else {
-                    tokio::select! {
-                        biased;
-                        _ = stop_requested(&tx, &mut epoch_rx, my_epoch) => break,
-                        _ = tokio::time::sleep(backoff) => {}
-                    }
-                    backoff = (backoff * 2).min(Duration::from_secs(8));
-                    continue;
-                };
-
+                    .spawn(move || run(wake, stopped, ev_tx));
+                // On spawn failure ev_tx is dropped too, taking the same path
+                // as a disconnected server (including bounded reconnect).
+                let mut first = true;
                 loop {
-                    let ev = tokio::select! {
-                        biased;
-                        _ = stop_requested(&tx, &mut epoch_rx, my_epoch) => {
-                            stop_flag.store(true, Ordering::Release);
-                            let _ = worker_handle.join();
-                            return;
-                        }
-                        item = ev_rx.recv() => item,
-                    };
-                    if ev.is_none() {
-                        break;
-                    }
-                    backoff = Duration::from_millis(500);
-                    // Coalesce burst events over 50ms before querying a fresh snapshot.
                     tokio::select! {
                         biased;
-                        _ = stop_requested(&tx, &mut epoch_rx, my_epoch) => {
-                            stop_flag.store(true, Ordering::Release);
-                            let _ = worker_handle.join();
-                            return;
+                        _ = stop_requested(&tx, &mut epoch_rx, my_epoch) => return,
+                        item = ev_rx.recv() => if item.is_none() { break; },
+                    };
+                    if !first {
+                        tokio::select! {
+                            biased;
+                            _ = stop_requested(&tx, &mut epoch_rx, my_epoch) => return,
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                         }
-                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                     }
-                    while ev_rx.try_recv().is_ok() {}
-
-                    let snap_res = tokio::select! {
+                    first = false;
+                    // Capacity is exactly one. Never spin draining a producer.
+                    let _ = ev_rx.try_recv();
+                    let snapshot = tokio::select! {
                         biased;
-                        _ = stop_requested(&tx, &mut epoch_rx, my_epoch) => {
-                            stop_flag.store(true, Ordering::Release);
-                            let _ = worker_handle.join();
-                            return;
-                        }
+                        _ = stop_requested(&tx, &mut epoch_rx, my_epoch) => return,
                         res = controller.refresh_snapshot() => res,
                     };
-                    if let Ok(snap) = snap_res {
-                        let _ = tx.send(snap);
+                    let Ok(snapshot) = snapshot else {
+                        break;
+                    };
+                    backoff = minimum;
+                    if tx.send(snapshot).is_err() {
+                        return;
                     }
                 }
-
-                stop_flag.store(true, Ordering::Release);
-                let _ = worker_handle.join();
+                drop(stop);
+                if tx.is_closed() || *epoch_rx.borrow() != my_epoch {
+                    return;
+                }
+                // Do not leave the last device's controls active while the
+                // native subscription is disconnected.
+                let _ = controller
+                    .publish(
+                        controller.next_revision(),
+                        Err(AudioError::CommandFailed("audio disconnected".into())),
+                    )
+                    .await;
+                let _ = tx.send(controller.cached_snapshot().await);
                 tokio::select! {
                     biased;
                     _ = stop_requested(&tx, &mut epoch_rx, my_epoch) => break,
@@ -135,10 +127,23 @@ impl AudioController {
         (rx, handle)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancellation_wakes_a_parked_worker() {
+        let (wake, stopped) = sync_channel(1);
+        let guard = StopOnDrop(wake);
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        task.abort();
+        assert!(task.await.is_err());
+        assert_eq!(stopped.try_recv(), Ok(()));
+    }
 
     #[tokio::test]
     async fn stop_requested_unblocks_on_receiver_drop_and_epoch_advance() {
@@ -159,11 +164,13 @@ mod tests {
         // Case 2: epoch advances while receiver is still alive.
         let (tx2, _rx2) = watch::channel(AudioSnapshot::default());
         let mut epoch_rx2 = epoch_tx.subscribe();
-        let wait_task =
-            tokio::spawn(async move { stop_requested(&tx2, &mut epoch_rx2, 1).await });
+        let wait_task = tokio::spawn(async move { stop_requested(&tx2, &mut epoch_rx2, 1).await });
         tokio::task::yield_now().await;
         let _ = epoch_tx.send(2);
         let res = tokio::time::timeout(Duration::from_millis(200), wait_task).await;
-        assert!(matches!(res, Ok(Ok(()))), "stop_requested did not wake on epoch bump: {res:?}");
+        assert!(
+            matches!(res, Ok(Ok(()))),
+            "stop_requested did not wake on epoch bump: {res:?}"
+        );
     }
 }

@@ -166,6 +166,7 @@ fn topology_signature_excludes_monitor_sources_and_tracks_order() {
     assert!(topology_signature(&empty).is_empty());
 
     let snap_a = AudioSnapshot {
+        routes: Default::default(),
         server_name: "PipeWire".to_string(),
         default_sink: Some("sink-1".to_string()),
         default_source: Some("mic-1".to_string()),

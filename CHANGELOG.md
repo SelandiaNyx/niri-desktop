@@ -5,6 +5,11 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Audio routing and device status
+
+- Bind mixer and microphone actions to the reviewed local server, device and stream. Check channel levels independently and preserve the session manager’s routing decisions.
+- Distinguish unavailable audio from empty playback and the bar’s time zone preference from network time synchronization. Exercise brightness discovery against synthetic devices.
+
 ### Peripherals and system identity
 
 - Keep wireless battery checks passive. Ask before querying an individual kernel device. Use the same battery selection and unit-aware aggregation on the lock and login screens.

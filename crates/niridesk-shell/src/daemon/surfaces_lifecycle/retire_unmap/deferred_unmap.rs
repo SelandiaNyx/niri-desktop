@@ -152,7 +152,7 @@ impl ShellCoordinator {
                     }
                 }
             }
-            if gtk4_layer_shell::is_supported() && win.keyboard_mode() != KeyboardMode::None {
+            if crate::wayland_bridge::layer_shell_supported() && win.keyboard_mode() != KeyboardMode::None {
                 win.set_keyboard_mode(KeyboardMode::None);
             }
             crate::surfaces::disarm_window_tooltip_query(&win);

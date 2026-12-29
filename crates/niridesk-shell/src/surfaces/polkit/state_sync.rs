@@ -152,7 +152,7 @@ impl PolkitDialogSurface {
 
     pub fn present_prompt(&self, prompt: PolkitAuthPrompt) {
         self.populate_prompt(prompt);
-        if gtk4_layer_shell::is_supported() {
+        if crate::wayland_bridge::layer_shell_supported() {
             self.window.set_keyboard_mode(KeyboardMode::Exclusive);
         }
         self.window.set_can_target(true);
@@ -161,7 +161,7 @@ impl PolkitDialogSurface {
         // calling `present()` on a layer-shell surface triggers GTK4's synchronous
         // `xdg_activation_v1` `wl_display_dispatch_queue()` roundtrip (`serial=0`), which can
         // deadlock waiting on `xdg_activation_token_v1.done` (GTK 4.24 + Niri 26.04).
-        if !gtk4_layer_shell::is_supported() {
+        if !crate::wayland_bridge::layer_shell_supported() {
             self.window.present();
         }
         self.grab_initial_focus();
@@ -202,7 +202,7 @@ impl PolkitDialogSurface {
 
     pub fn close_any(&self) {
         let _ = self.clear_prompt_state();
-        if gtk4_layer_shell::is_supported() {
+        if crate::wayland_bridge::layer_shell_supported() {
             self.window.set_keyboard_mode(KeyboardMode::None);
         }
         let active_ref = Rc::clone(&self.active_prompt);

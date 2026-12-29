@@ -119,7 +119,7 @@ pub(in crate::surfaces::rail::tooltip_pill) fn apply_tooltip_presentation(
         measured_h,
     );
 
-    if gtk4_layer_shell::is_supported() {
+    if crate::wayland_bridge::layer_shell_supported() {
         if last_edge.replace(edge) != edge || !win.is_visible() {
             win.set_anchor(Edge::Top, false);
             win.set_anchor(Edge::Bottom, false);

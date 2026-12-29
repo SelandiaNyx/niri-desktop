@@ -12,20 +12,22 @@
 //!   control-character sanitizer (whitespace-first) while raw `stream.index` and `sink.name` stay
 //!   intact for backend RPCs.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Duration;
 
+use super::super::routing_action::{AudioDispatch, audio_issue};
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{AudioSnapshot, SinkInfo, SinkInputInfo};
+use niridesk_sys::{
+    AudioSnapshot, SinkInputInfo,
+    audio::{AudioAction, AudioChange, AudioIssue},
+};
 
 use super::super::{
     AudioDomainShared, MuteKind, apply_mute_and_overamp_visuals, build_compact_dropdown,
-    build_icon_pill, build_list_note_row, build_mute_toggle, clamp_volume_percent,
-    sync_mute_button,
+    build_icon_pill, build_list_note_row, build_mute_toggle, sync_mute_button,
 };
 use super::formatters::{ROUTE_DROPDOWN_MAX_CHARS, STREAM_SLIDER_WIDTH, format_stream_count};
 use super::quantum_card::{AUDIO_DISPLAY_MAX_CHARS, sanitize_audio_display_text};
@@ -35,6 +37,11 @@ use crate::domains::{
 };
 use crate::i18n_helpers::{localize_audio_device_name, localize_audio_stream_name};
 use crate::runtime::{StudioInitialData, StudioRuntime};
+
+fn level_label(snap: &AudioSnapshot, index: u32) -> String {
+    snap.stream_level(index)
+        .map_or_else(|| "—".to_string(), |level| format!("{level}%"))
+}
 
 fn format_stream_label(stream: &SinkInputInfo, locale: UiLocale) -> String {
     let safe_app = sanitize_audio_display_text(&stream.app_name, AUDIO_DISPLAY_MAX_CHARS);
@@ -55,18 +62,10 @@ fn sync_stream_tooltip(lbl: &gtk4::Label, app_txt: &str, pid: Option<u32>) {
     }
 }
 
-fn cancel_debounce_timer(seq: &Cell<u64>, timer: &RefCell<Option<glib::SourceId>>) {
-    seq.set(seq.get().wrapping_add(1));
-    let prev = timer.try_borrow_mut().ok().and_then(|mut t| t.take());
-    if let Some(prev) = prev {
-        prev.remove();
-    }
-}
-
 #[derive(Default)]
 struct StreamMixerCache {
-    stream_indices: Vec<u32>,
-    sink_names: Vec<String>,
+    stream_indices: Vec<(u32, u32, Option<AudioChange>, bool)>,
+    sink_names: Vec<(u32, String, String)>,
     rows: HashMap<u32, StreamRowWidgets>,
 }
 
@@ -90,15 +89,13 @@ pub(in super::super) fn build_stream_mixer_card(
         tr(loc, "应用独立混音器", "Per-Application Stream Mixer"),
         Some(tr(
             loc,
-            "单独调节每个正在发声应用的音量、静音开关与目标输出设备。",
-            "Adjust individual volume, mute, and output device routing for each active application stream.",
+            "为每条播放流调节音量、切换静音或选择输出设备。",
+            "Adjust individual volume, mute, and output device routing for each playback stream.",
         )),
     );
 
-    let stream_count_badge = gtk4::Label::new(Some(&format_stream_count(
-        initial.audio_snapshot.sink_inputs.len(),
-        loc,
-    )));
+    let stream_count_badge =
+        gtk4::Label::new(Some(&format_stream_count(&initial.audio_snapshot, loc)));
     stream_count_badge.add_css_class("nd-badge");
 
     let refresh_audio_btn = build_icon_pill(
@@ -118,9 +115,8 @@ pub(in super::super) fn build_stream_mixer_card(
 
     // Register snapshot listener to keep mixer rows live without retaining widgets strongly.
     {
-        let rt_c = runtime.clone();
+        let dispatch = AudioDispatch::new(shared, runtime, coord, loc);
         let cache_r = Rc::clone(&stream_mixer_cache);
-        let fb_r = Rc::clone(&shared.suppress_feedback);
         let count_b_w = stream_count_badge.downgrade();
         let list_b_w = streams_list_box.downgrade();
 
@@ -128,16 +124,8 @@ pub(in super::super) fn build_stream_mixer_card(
             if let (Some(count_b), Some(list_b)) = (count_b_w.upgrade(), list_b_w.upgrade())
                 && let Ok(mut cache) = cache_r.try_borrow_mut()
             {
-                count_b.set_text(&format_stream_count(snap.sink_inputs.len(), loc));
-                sync_stream_mixer_in_place(
-                    &list_b,
-                    &mut cache,
-                    &snap.sink_inputs,
-                    &snap.sinks,
-                    &rt_c,
-                    &fb_r,
-                    loc,
-                );
+                count_b.set_text(&format_stream_count(snap, loc));
+                sync_stream_mixer_in_place(&list_b, &mut cache, snap, &dispatch, loc);
             }
         }));
     }
@@ -183,15 +171,20 @@ pub(in super::super) fn build_stream_mixer_card(
             let btn_weak = btn.downgrade();
             let audio_c = rt.audio.clone();
             let sh = shared_c.clone();
+            let notify = coord_c.clone();
             coord_c.spawn_scoped(
                 &rt,
-                async move { audio_c.refresh_snapshot().await.ok() },
-                move |snap_opt| {
+                async move {
+                    let ok = audio_c.refresh_snapshot().await.is_ok();
+                    (audio_c.cached_snapshot().await, ok)
+                },
+                move |(snap, ok)| {
                     if let Some(b) = btn_weak.upgrade() {
                         b.set_sensitive(true);
                     }
-                    if let Some(ref s) = snap_opt {
-                        sh.apply_snapshot(s);
+                    sh.apply_snapshot(&snap);
+                    if !ok {
+                        notify.toast(audio_issue(loc, AudioIssue::Unavailable));
                     }
                 },
             );
@@ -204,14 +197,28 @@ pub(in super::super) fn build_stream_mixer_card(
 fn sync_stream_mixer_in_place(
     container: &gtk4::Box,
     cache: &mut StreamMixerCache,
-    streams: &[SinkInputInfo],
-    sinks: &[SinkInfo],
-    rt: &StudioRuntime,
-    suppress_fb: &Rc<Cell<bool>>,
+    snap: &AudioSnapshot,
+    dispatch: &AudioDispatch,
     locale: UiLocale,
 ) {
-    let new_indices: Vec<u32> = streams.iter().map(|s| s.index).collect();
-    let new_sink_names: Vec<String> = sinks.iter().map(|s| s.name.clone()).collect();
+    let streams = &snap.sink_inputs;
+    let sinks = &snap.sinks;
+    let new_indices = streams
+        .iter()
+        .map(|s| {
+            (
+                s.index,
+                s.sink_index,
+                snap.stream_identity(s.index),
+                snap.prepare_audio(AudioAction::StreamVolume(s.index, 0))
+                    .is_ok(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let new_sink_names = sinks
+        .iter()
+        .map(|s| (s.index, s.name.clone(), s.description.clone()))
+        .collect::<Vec<_>>();
 
     if !streams.is_empty()
         && cache.stream_indices == new_indices
@@ -229,7 +236,7 @@ fn sync_stream_mixer_in_place(
                     mute_btn.set_active(stream.muted);
                     sync_mute_button(&mute_btn, MuteKind::Stream, stream.muted, locale);
                 }
-                let max_ceil = f64::from(rt.audio.max_volume_percent().max(stream.volume_percent));
+                let max_ceil = f64::from(dispatch.max_level());
                 if let Some(adj) = w.adj.upgrade() {
                     let upper = adj.upper();
                     if !upper.is_finite() || (upper - max_ceil).abs() > f64::EPSILON {
@@ -240,7 +247,7 @@ fn sync_stream_mixer_in_place(
                     {
                         adj.set_value(f64::from(stream.volume_percent));
                         if let Some(val_lbl) = w.val_lbl.upgrade() {
-                            val_lbl.set_text(&format!("{}%", stream.volume_percent));
+                            val_lbl.set_text(&level_label(snap, stream.index));
                         }
                     }
                 }
@@ -273,14 +280,24 @@ fn sync_stream_mixer_in_place(
     cache.sink_names = new_sink_names;
     clear_box_children(container);
     if streams.is_empty() {
-        container.append(&build_list_note_row(tr(
-            locale,
-            "当前没有正在播放声音的应用程序。当应用发声时，此处将显示独立音量滑杆与声卡切换菜单。",
-            "No applications are currently playing audio. Active playback streams appear here automatically.",
-        )));
+        let message = if snap.connected() {
+            tr(
+                locale,
+                "暂无音频流。应用开始播放时会在这里显示。",
+                "No playback streams. Apps appear here when they start playing audio.",
+            )
+        } else {
+            tr(
+                locale,
+                "无法读取音频服务。连接恢复后请刷新列表。",
+                "Audio service unavailable. Refresh the list after reconnecting.",
+            )
+        };
+        container.append(&build_list_note_row(message));
         return;
     }
 
+    let route_names = Rc::new(sinks.iter().map(|s| s.name.clone()).collect::<Vec<_>>());
     let sink_labels: Vec<String> = sinks
         .iter()
         .enumerate()
@@ -306,9 +323,15 @@ fn sync_stream_mixer_in_place(
 
         let s_mute = build_mute_toggle(MuteKind::Stream, stream.muted, locale);
 
-        let max_ceil = f64::from(rt.audio.max_volume_percent().max(stream.volume_percent));
-        let s_adj =
-            gtk4::Adjustment::new(f64::from(stream.volume_percent), 0.0, max_ceil, 1.0, 5.0, 0.0);
+        let max_ceil = f64::from(dispatch.max_level());
+        let s_adj = gtk4::Adjustment::new(
+            f64::from(stream.volume_percent),
+            0.0,
+            max_ceil,
+            1.0,
+            5.0,
+            0.0,
+        );
         let s_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&s_adj));
         s_scale.add_css_class("nd-tactile-slider");
         s_scale.set_draw_value(false);
@@ -316,7 +339,7 @@ fn sync_stream_mixer_in_place(
         s_scale.set_size_request(STREAM_SLIDER_WIDTH, -1);
         s_scale.set_valign(gtk4::Align::Center);
         s_scale.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-            app_lbl.upcast_ref(),
+            app_lbl.upcast_ref()
         ])]);
         s_scale.set_tooltip_text(Some(tr(
             locale,
@@ -325,7 +348,7 @@ fn sync_stream_mixer_in_place(
         )));
         set_pointer(&s_scale);
 
-        let s_val = gtk4::Label::new(Some(&format!("{}%", stream.volume_percent)));
+        let s_val = gtk4::Label::new(Some(&level_label(snap, stream.index)));
         s_val.add_css_class("nd-metric-sm");
         s_val.add_css_class("nd-tabular");
         s_val.set_width_chars(4);
@@ -340,84 +363,27 @@ fn sync_stream_mixer_in_place(
         );
 
         let stream_idx = stream.index;
-        let s_seq = Rc::new(Cell::new(0_u64));
-        let s_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-        {
-            let rt_c = rt.clone();
-            let val_lbl_w = s_val.downgrade();
-            let fb = Rc::clone(suppress_fb);
-            let seq_cb = Rc::clone(&s_seq);
-            let timer_cb = Rc::clone(&s_timer);
-            s_scale.connect_value_changed(move |sc| {
-                let pct = clamp_volume_percent(sc.value());
-                if let Some(val_lbl) = val_lbl_w.upgrade() {
-                    val_lbl.set_text(&format!("{pct}%"));
-                }
-                if fb.get() || rt_c.read_only_mode {
-                    return;
-                }
-                cancel_debounce_timer(&seq_cb, &timer_cb);
-                let seq = seq_cb.get();
-                let seq_check = Rc::clone(&seq_cb);
-                let timer_done = Rc::clone(&timer_cb);
-                let sc_weak = sc.downgrade();
-                let rt_bg = rt_c.clone();
-                let src = glib::timeout_add_local_once(Duration::from_millis(150), move || {
-                    if let Ok(mut t) = timer_done.try_borrow_mut() {
-                        *t = None;
-                    }
-                    if sc_weak.upgrade().is_some() && seq_check.get() == seq {
-                        let audio_c = rt_bg.audio.clone();
-                        rt_bg.tokio_rt.spawn(async move {
-                            let _ = audio_c.set_sink_input_volume(stream_idx, pct).await;
-                        });
-                    }
-                });
-                if let Ok(mut t) = timer_cb.try_borrow_mut() {
-                    *t = Some(src);
-                } else {
-                    src.remove();
-                }
-            });
-        }
-        {
-            let timer_unmap = Rc::clone(&s_timer);
-            let seq_unmap = Rc::clone(&s_seq);
-            s_scale.connect_unmap(move |_| cancel_debounce_timer(&seq_unmap, &timer_unmap));
-            s_scale.connect_destroy(move |_| cancel_debounce_timer(&s_seq, &s_timer));
-        }
-        {
-            let rt_c = rt.clone();
-            let fb = Rc::clone(suppress_fb);
-            let scale_w = s_scale.downgrade();
-            let val_w = s_val.downgrade();
-            let adj_w = s_adj.downgrade();
-            s_mute.connect_toggled(move |tb| {
-                let muted = tb.is_active();
-                sync_mute_button(tb, MuteKind::Stream, muted, locale);
-                if let (Some(sc), Some(vl), Some(adj)) =
-                    (scale_w.upgrade(), val_w.upgrade(), adj_w.upgrade())
-                {
-                    apply_mute_and_overamp_visuals(
-                        tb,
-                        &sc,
-                        &vl,
-                        clamp_volume_percent(adj.value()),
-                        muted,
-                        false,
-                    );
-                }
-                if fb.get() || rt_c.read_only_mode {
-                    return;
-                }
-                let audio_c = rt_c.audio.clone();
-                rt_c.tokio_rt.spawn(async move {
-                    if let Err(err) = audio_c.set_sink_input_mute(stream_idx, muted).await {
-                        tracing::warn!(%err, stream_idx, "failed setting stream mute");
-                    }
-                });
-            });
-        }
+        s_scale.set_sensitive(
+            dispatch.writable()
+                && snap
+                    .prepare_audio(AudioAction::StreamVolume(stream_idx, 0))
+                    .is_ok(),
+        );
+        dispatch.wire_level(&s_scale, &s_val, move |pct| {
+            AudioAction::StreamVolume(stream_idx, pct)
+        });
+        s_mute.set_sensitive(dispatch.writable() && snap.stream_identity(stream_idx).is_some());
+        let mute_dispatch = dispatch.clone();
+        s_mute.connect_toggled(move |btn| {
+            if mute_dispatch.blocked() {
+                return;
+            }
+            let desired = btn.is_active();
+            // Keep the last confirmed state visible while native work runs.
+            mute_dispatch.without_feedback(|| btn.set_active(!desired));
+            mute_dispatch
+                .submit(mute_dispatch.prepare(AudioAction::StreamMute(stream_idx, desired)));
+        });
 
         row.trailing.append(&s_mute);
         row.trailing.append(&s_scale);
@@ -436,26 +402,29 @@ fn sync_stream_mixer_in_place(
                 "将该音频流热切换至指定输出设备",
                 "Route this audio stream to a specific output sink",
             )));
-            if let Some(pos) = sinks.iter().position(|s| s.index == stream.sink_index)
-                && let Ok(sel) = u32::try_from(pos)
-            {
-                route_dd.set_selected(sel);
-            }
-            let sinks_owned: Vec<String> = sinks.iter().map(|s| s.name.clone()).collect();
-            let rt_c = rt.clone();
-            let fb = Rc::clone(suppress_fb);
+            let previous = sinks
+                .iter()
+                .position(|s| s.index == stream.sink_index)
+                .and_then(|p| u32::try_from(p).ok())
+                .unwrap_or(gtk4::INVALID_LIST_POSITION);
+            route_dd.set_selected(previous);
+            route_dd.set_sensitive(
+                dispatch.writable()
+                    && previous != gtk4::INVALID_LIST_POSITION
+                    && snap.stream_identity(stream_idx).is_some(),
+            );
+            let dispatch = dispatch.clone();
+            let names = Rc::clone(&route_names);
             route_dd.connect_selected_notify(move |dd| {
-                if fb.get() || rt_c.read_only_mode {
+                if dispatch.blocked() || dd.selected() == previous {
                     return;
                 }
                 let pos = dd.selected() as usize;
-                if let Some(target_sink) = sinks_owned.get(pos).cloned() {
-                    let audio_c = rt_c.audio.clone();
-                    rt_c.tokio_rt.spawn(async move {
-                        if let Err(err) = audio_c.move_sink_input_to_sink(stream_idx, &target_sink).await {
-                            tracing::warn!(%err, stream_idx, sink = %target_sink, "failed routing audio stream");
-                        }
-                    });
+                dispatch.without_feedback(|| dd.set_selected(previous));
+                if let Some(name) = names.get(pos) {
+                    dispatch.submit(
+                        dispatch.prepare(AudioAction::MoveStream(stream_idx, name.clone())),
+                    );
                 }
             });
             row.trailing.append(&route_dd);

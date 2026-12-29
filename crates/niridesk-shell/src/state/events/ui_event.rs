@@ -68,10 +68,8 @@ pub enum UiEvent {
     ToggleMute,
     ToggleMicMute,
     SetOveramp(bool),
-    SelectSink(String),
-    SetSinkInputVolume { stream_index: u32, percent: u16 },
-    SetSinkInputMute { stream_index: u32, muted: bool },
-    MoveSinkInput { stream_index: u32, sink_name: String },
+    ApplyAudio(Result<niridesk_sys::audio::AudioChange, niridesk_sys::audio::AudioIssue>),
+    PreviewAudio(niridesk_sys::audio::AudioAction),
     SetBrightnessPercent(u8),
     StepBrightness(i16),
     BrightnessUpdated(u8),
@@ -211,6 +209,10 @@ pub enum UiEvent {
     // Async Backend Updates arriving onto GTK thread
     NiriUpdated(NiriLiveState),
     AudioUpdated(AudioSnapshot),
+    AudioCompleted {
+        action: niridesk_sys::audio::AudioAction,
+        outcome: Box<niridesk_sys::audio::AudioOutcome>,
+    },
     NetworkUpdated {
         status: Option<NetworkStatus>,
         access_points: Vec<WifiAccessPoint>,

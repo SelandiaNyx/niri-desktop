@@ -178,7 +178,8 @@ pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Durat
             ),
             UiLocale::EnUs => format!(
                 "Daemon error [{code:?}]: {}",
-                sanitize_terminal_text(message)
+                super::labels::audio_result(message, locale)
+                    .map_or_else(|| sanitize_terminal_text(message), str::to_owned)
             ),
         },
     }

@@ -394,13 +394,7 @@ fn backend_command_redaction_boundary_values_and_shutdown_channel() {
         BackendCommand::FocusWorkspaceIndex(u8::MAX),
         BackendCommand::StepWorkspace(i8::MIN),
         BackendCommand::StepWorkspace(i8::MAX),
-        BackendCommand::SetVolumePercent(u16::MAX),
-        BackendCommand::StepVolume(i16::MIN),
-        BackendCommand::StepVolume(i16::MAX),
-        BackendCommand::SetSinkInputVolume {
-            stream_index: u32::MAX,
-            percent: 0,
-        },
+        BackendCommand::SetOveramp(true),
         BackendCommand::SetNightLight {
             enabled: true,
             kelvin: u32::MAX,
@@ -498,6 +492,10 @@ fn ui_event_clone_secret_isolation_and_boundary_payloads() {
         UiEvent::StepBrightness(i16::MIN),
         UiEvent::StepBrightness(i16::MAX),
         UiEvent::SetVolumePercent(u16::MAX),
+        UiEvent::StepVolume(i16::MIN),
+        UiEvent::StepVolume(i16::MAX),
+        UiEvent::PreviewAudio(niridesk_sys::audio::AudioAction::StreamVolume(u32::MAX, 0)),
+        UiEvent::ApplyAudio(Err(niridesk_sys::audio::AudioIssue::Changed)),
         UiEvent::MprisSeek {
             bus_name: None,
             position_us: i64::MAX,

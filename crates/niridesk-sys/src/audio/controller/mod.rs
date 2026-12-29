@@ -28,8 +28,8 @@ pub struct AudioController {
     pub clock: super::quantum::ClockSession,
     overamp_enabled: Arc<AtomicBool>,
     cache: Arc<RwLock<AudioSnapshot>>,
-    volume_step_lock: Arc<Mutex<()>>,
-    next_sub_epoch: Arc<AtomicU64>,
+    mixer_lock: Arc<Mutex<()>>,
+    revision: Arc<AtomicU64>,
     sub_epoch_tx: watch::Sender<u64>,
 }
 
@@ -50,8 +50,8 @@ impl AudioController {
                 overamp_enabled,
                 ..AudioSnapshot::default()
             })),
-            volume_step_lock: Arc::new(Mutex::new(())),
-            next_sub_epoch: Arc::new(AtomicU64::new(0)),
+            mixer_lock: Arc::new(Mutex::new(())),
+            revision: Arc::new(AtomicU64::new(0)),
             sub_epoch_tx,
         }
     }
@@ -82,14 +82,48 @@ impl AudioController {
         snap
     }
 
+    fn next_revision(&self) -> u64 {
+        self.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    }
+
+    /// A late inventory response may not erase a newer command readback.
+    /// Failed inventory explicitly invalidates all previous device handles.
+    pub(in crate::audio) async fn publish(
+        &self,
+        ticket: u64,
+        result: Result<AudioSnapshot, AudioError>,
+    ) -> Result<AudioSnapshot, AudioError> {
+        let mut cache = self.cache.write().await;
+        if ticket < cache.routes.revision {
+            return Ok(cache.clone());
+        }
+        let error = match result {
+            Ok(snapshot) => {
+                *cache = snapshot;
+                None
+            }
+            Err(err) => {
+                *cache = AudioSnapshot::default();
+                Some(err)
+            }
+        };
+        cache.routes.revision = ticket;
+        cache.overamp_enabled = self.is_overamp_enabled();
+        if let Some(err) = error {
+            return Err(err);
+        }
+        Ok(cache.clone())
+    }
+
     /// Query PipeWire-Pulse directly via `libpulse` FFI, updating the cache.
     pub async fn refresh_snapshot(&self) -> Result<AudioSnapshot, AudioError> {
+        let ticket = self.next_revision();
         let overamp = self.is_overamp_enabled();
-        let snapshot =
+        let result =
             tokio::task::spawn_blocking(move || pulse_ops::query_snapshot_blocking(overamp))
                 .await
-                .map_err(|e| AudioError::CommandFailed(e.to_string()))??;
-        *self.cache.write().await = snapshot.clone();
-        Ok(snapshot)
+                .map_err(|e| AudioError::CommandFailed(e.to_string()))
+                .and_then(|r| r);
+        self.publish(ticket, result).await
     }
 }

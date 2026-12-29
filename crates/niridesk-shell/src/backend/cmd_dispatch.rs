@@ -55,34 +55,8 @@ pub(super) async fn dispatch_backend_command(
         BackendCommand::WorkspaceClearName { workspace } => {
             rt.telemetry.workspace_clear_name(workspace).await;
         }
-        BackendCommand::SetVolumePercent(pct) => rt.audio_disp.set_volume_percent(pct).await,
-        BackendCommand::StepVolume(delta) => rt.audio_disp.step_volume(delta).await,
-        BackendCommand::ToggleMute => rt.audio_disp.toggle_mute().await,
-        BackendCommand::ToggleMicMute => rt.audio_disp.toggle_mic_mute().await,
+        BackendCommand::ApplyAudio(change) => rt.audio_disp.apply_audio(change),
         BackendCommand::SetOveramp(enabled) => rt.audio_disp.set_overamp(enabled).await,
-        BackendCommand::SelectSink(sink_name) => rt.audio_disp.select_sink(&sink_name).await,
-        BackendCommand::SetSinkInputVolume {
-            stream_index,
-            percent,
-        } => {
-            rt.audio_disp
-                .set_sink_input_volume(stream_index, percent)
-                .await;
-        }
-        BackendCommand::SetSinkInputMute {
-            stream_index,
-            muted,
-        } => {
-            rt.audio_disp.set_sink_input_mute(stream_index, muted).await;
-        }
-        BackendCommand::MoveSinkInput {
-            stream_index,
-            sink_name,
-        } => {
-            rt.audio_disp
-                .move_sink_input_to_sink(stream_index, &sink_name)
-                .await;
-        }
         BackendCommand::SetNightLight { enabled, kelvin } => {
             rt.audio_disp.set_night_light(enabled, kelvin);
         }

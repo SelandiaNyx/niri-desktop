@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use gtk4_layer_shell::KeyboardMode;
 use niridesk_ipc::{OsdPayload, ShellSurface, SurfaceAction, UiLocale};
+use niridesk_sys::audio::AudioAction;
 
 use super::super::{ShellCoordinator, remove_source_if_live};
 use super::super::theme_engine::preferences::Edits;
@@ -14,145 +15,36 @@ use crate::surfaces::dynamic_island::{
     IslandOpenTrigger, IslandPillClickOutcome, resolve_rail_pill_click,
 };
 
+fn gesture(main: &Rc<RefCell<ShellCoordinator>>, action: AudioAction) {
+    if let Err(issue) = super::audio::request(main, action) {
+        super::audio::failed(main, issue);
+    }
+}
+
 pub(super) fn handle_media_audio_display_event(
     rc_coord: &Rc<RefCell<ShellCoordinator>>,
     ev: UiEvent,
 ) {
     match ev {
-        UiEvent::SetVolumePercent(pct) => {
-            let mut guard = rc_coord.borrow_mut();
-            let max_v = if guard.model.audio.overamp_enabled {
-                150
-            } else {
-                100
-            };
-            let clamped = pct.min(max_v);
-            guard.model.snapshot.audio_volume_percent = clamped;
-            guard.rail.sync_from_model(&guard.model);
-            guard.sync_stage_rail_if_changed();
-            guard.quick_deck.sync_sliders_only(&guard.model);
-            guard.backend.send(BackendCommand::SetVolumePercent(clamped));
+        UiEvent::SetVolumePercent(value) => gesture(rc_coord, AudioAction::OutputVolume(value)),
+        UiEvent::StepVolume(delta) => gesture(rc_coord, AudioAction::StepOutput(delta)),
+        UiEvent::ToggleMute => gesture(rc_coord, AudioAction::ToggleOutput),
+        UiEvent::ToggleMicMute => gesture(rc_coord, AudioAction::ToggleInput),
+        UiEvent::ApplyAudio(change) => {
+            if let Err(issue) = super::audio::enqueue(rc_coord, change) {
+                super::audio::failed(rc_coord, issue);
+            }
         }
-        UiEvent::StepVolume(delta) => {
-            let mut guard = rc_coord.borrow_mut();
-            let max_v = if guard.model.audio.overamp_enabled {
-                150
-            } else {
-                100
-            };
-            let next = (i32::from(guard.model.snapshot.audio_volume_percent) + i32::from(delta))
-                .clamp(0, max_v) as u16;
-            guard.model.snapshot.audio_volume_percent = next;
-            let muted = guard.model.snapshot.audio_muted;
-            guard.rail.sync_from_model(&guard.model);
-            guard.sync_stage_rail_if_changed();
-            guard.quick_deck.sync_sliders_only(&guard.model);
-            guard.present_osd(&OsdPayload::Volume {
-                percent: next,
-                muted,
-                device_label: None,
-            });
-            guard.backend.send(BackendCommand::StepVolume(delta));
-        }
-        UiEvent::ToggleMute => {
-            let mut guard = rc_coord.borrow_mut();
-            guard.model.snapshot.audio_muted = !guard.model.snapshot.audio_muted;
-            let pct = guard.model.snapshot.audio_volume_percent;
-            let muted = guard.model.snapshot.audio_muted;
-            guard.rail.sync_from_model(&guard.model);
-            guard.sync_stage_rail_if_changed();
-            guard.quick_deck.sync_sliders_only(&guard.model);
-            guard.present_osd(&OsdPayload::Volume {
-                percent: pct,
-                muted,
-                device_label: None,
-            });
-            guard.backend.send(BackendCommand::ToggleMute);
-        }
-        UiEvent::ToggleMicMute => {
-            let mut guard = rc_coord.borrow_mut();
-            guard.model.snapshot.mic_muted = !guard.model.snapshot.mic_muted;
-            let muted = guard.model.snapshot.mic_muted;
-            guard.sync_stage_rail_if_changed();
-            guard.present_osd(&OsdPayload::MicMute { muted });
-            guard.backend.send(BackendCommand::ToggleMicMute);
-        }
+        UiEvent::PreviewAudio(action) => super::audio::preview(rc_coord, action),
         UiEvent::SetOveramp(enabled) => {
             let mut guard = rc_coord.borrow_mut();
             guard.model.audio.overamp_enabled = enabled;
             let mut edits = Edits::appearance();
             edits.update("audio_overamp", &mut guard.model.user_state.appearance.audio_overamp, enabled);
-            if !enabled && guard.model.snapshot.audio_volume_percent > 100 {
-                guard.model.snapshot.audio_volume_percent = 100;
-            }
+            // A ceiling is a preference, not a live volume command.
             guard.persist_preferences(edits);
             guard.quick_deck.sync_sliders_only(&guard.model);
             guard.backend.send(BackendCommand::SetOveramp(enabled));
-        }
-        UiEvent::SelectSink(name) => {
-            rc_coord
-                .borrow()
-                .backend
-                .send(BackendCommand::SelectSink(name));
-        }
-        UiEvent::SetSinkInputVolume {
-            stream_index,
-            percent,
-        } => {
-            let mut guard = rc_coord.borrow_mut();
-            let max_v = if guard.model.audio.overamp_enabled {
-                150
-            } else {
-                100
-            };
-            let clamped = percent.min(max_v);
-            if let Some(s) = guard
-                .model
-                .audio
-                .sink_inputs
-                .iter_mut()
-                .find(|s| s.index == stream_index)
-            {
-                s.volume_percent = clamped;
-            }
-            if guard.is_quick_deck_open() {
-                guard.quick_deck.sync_sliders_only(&guard.model);
-            }
-            guard.backend.send(BackendCommand::SetSinkInputVolume {
-                stream_index,
-                percent: clamped,
-            });
-        }
-        UiEvent::SetSinkInputMute {
-            stream_index,
-            muted,
-        } => {
-            let mut guard = rc_coord.borrow_mut();
-            if let Some(s) = guard
-                .model
-                .audio
-                .sink_inputs
-                .iter_mut()
-                .find(|s| s.index == stream_index)
-            {
-                s.muted = muted;
-            }
-            if guard.is_quick_deck_open() {
-                guard.quick_deck.sync_sliders_only(&guard.model);
-            }
-            guard.backend.send(BackendCommand::SetSinkInputMute {
-                stream_index,
-                muted,
-            });
-        }
-        UiEvent::MoveSinkInput {
-            stream_index,
-            sink_name,
-        } => {
-            rc_coord.borrow().backend.send(BackendCommand::MoveSinkInput {
-                stream_index,
-                sink_name,
-            });
         }
         UiEvent::RefreshMprisPlayers => {
             let guard = rc_coord.borrow();

@@ -125,7 +125,7 @@ pub(super) fn present_standalone_menu(
     let menu_w = nat_w.clamp(184, 340);
     let menu_h = nat_h.clamp(44, max_menu_h + 16);
 
-    if gtk4_layer_shell::is_supported() {
+    if crate::wayland_bridge::layer_shell_supported() {
         sync_window_monitor(&win, mon.as_ref());
         win.set_exclusive_zone(0);
         let placement =
@@ -174,7 +174,7 @@ pub(super) fn present_standalone_menu(
     // calling `win.present()` on a layer-shell surface triggers GTK4's synchronous
     // `xdg_activation_v1` `wl_display_dispatch_queue()` roundtrip (`serial=0`), which can
     // deadlock waiting on `xdg_activation_token_v1.done` (GTK 4.24 + Niri 26.04).
-    if !gtk4_layer_shell::is_supported() {
+    if !crate::wayland_bridge::layer_shell_supported() {
         win.present();
     }
     win.queue_draw();

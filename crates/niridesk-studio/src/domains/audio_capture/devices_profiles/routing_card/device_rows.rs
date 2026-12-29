@@ -6,17 +6,17 @@
 //!   subscriptions.
 //! - **Safety**: Display names are sanitized via [`format_device_display_name`] and tagged with
 //!   `.nd-user-content`, while raw `sink.name` / `src.name` identifiers are preserved verbatim for
-//!   PipeWire/Pulse `set_default_sink` and `set_default_source` calls.
+//!   the reviewed output or input selection.
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{SinkInfo, SourceInfo};
+use niridesk_sys::{AudioSnapshot, audio::AudioAction};
 
+use super::super::super::routing_action::AudioDispatch;
 use super::super::super::{build_list_note_row, clear_list_after};
 use super::sanitize::format_device_display_name;
 use crate::domains::{build_list_row, build_radio_dot, safe_icon};
-use crate::runtime::StudioRuntime;
 
 /// Minimum width of each Output / Input routing column before the tile grid reflows to 1 column.
 pub(super) const ROUTING_COLUMN_MIN_WIDTH: i32 = 340;
@@ -63,12 +63,13 @@ fn build_device_choice_row(
 /// Rebuild output sink rows below the pinned master level row (row index 0).
 pub(super) fn rebuild_sink_cards(
     container: &gtk4::Box,
-    sinks: &[SinkInfo],
-    rt: &StudioRuntime,
+    snap: &AudioSnapshot,
+    dispatch: &AudioDispatch,
     locale: UiLocale,
 ) {
     // Row 0 is the pinned master level row; rebuild only the device rows below it.
     clear_list_after(container, 1);
+    let sinks = &snap.sinks;
     if sinks.is_empty() {
         container.append(&build_list_note_row(tr(
             locale,
@@ -87,22 +88,10 @@ pub(super) fn rebuild_sink_cards(
         };
         btn.update_property(&[gtk4::accessible::Property::Label(&disp_name)]);
 
-        // Preserve the raw PipeWire/Pulse sink ID verbatim for routing commands.
-        let sink_name = sink.name.clone();
-        let rt_c = rt.clone();
-        btn.connect_clicked(move |_| {
-            if rt_c.read_only_mode {
-                return;
-            }
-            let audio_c = rt_c.audio.clone();
-            let target = sink_name.clone();
-            rt_c.tokio_rt.spawn(async move {
-                if let Err(err) = audio_c.set_default_sink(&target).await {
-                    tracing::warn!(%err, sink = %target, "failed setting default audio sink");
-                }
-            });
-        });
-
+        let intent = snap.prepare_audio(AudioAction::SelectOutput(sink.name.clone()));
+        btn.set_sensitive(dispatch.writable() && intent.is_ok());
+        let dispatch = dispatch.clone();
+        btn.connect_clicked(move |_| dispatch.submit(intent.clone()));
         container.append(&row.root);
     }
 }
@@ -110,17 +99,12 @@ pub(super) fn rebuild_sink_cards(
 /// Rebuild input source rows below the pinned microphone gain row (row index 0).
 pub(super) fn rebuild_source_cards(
     container: &gtk4::Box,
-    sources: &[SourceInfo],
-    rt: &StudioRuntime,
+    snap: &AudioSnapshot,
+    dispatch: &AudioDispatch,
     locale: UiLocale,
 ) {
     clear_list_after(container, 1);
-    let phys_sources: Vec<&SourceInfo> = sources.iter().filter(|s| !s.is_monitor).collect();
-    let list_to_show: Vec<&SourceInfo> = if phys_sources.is_empty() {
-        sources.iter().collect()
-    } else {
-        phys_sources
-    };
+    let list_to_show: Vec<_> = snap.sources.iter().filter(|s| !s.is_monitor).collect();
     if list_to_show.is_empty() {
         container.append(&build_list_note_row(tr(
             locale,
@@ -142,22 +126,10 @@ pub(super) fn rebuild_source_cards(
         };
         btn.update_property(&[gtk4::accessible::Property::Label(&disp_name)]);
 
-        // Preserve the raw PipeWire/Pulse source ID verbatim for routing commands.
-        let src_name = src.name.clone();
-        let rt_c = rt.clone();
-        btn.connect_clicked(move |_| {
-            if rt_c.read_only_mode {
-                return;
-            }
-            let audio_c = rt_c.audio.clone();
-            let target = src_name.clone();
-            rt_c.tokio_rt.spawn(async move {
-                if let Err(err) = audio_c.set_default_source(&target).await {
-                    tracing::warn!(%err, source = %target, "failed setting default audio source");
-                }
-            });
-        });
-
+        let intent = snap.prepare_audio(AudioAction::SelectInput(src.name.clone()));
+        btn.set_sensitive(dispatch.writable() && intent.is_ok());
+        let dispatch = dispatch.clone();
+        btn.connect_clicked(move |_| dispatch.submit(intent.clone()));
         container.append(&row.root);
     }
 }

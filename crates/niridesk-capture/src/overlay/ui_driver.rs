@@ -49,7 +49,7 @@ pub fn run_region_overlay(
     win.add_css_class("nd-capture-window");
     win.set_default_size(frame.logical_width as i32, frame.logical_height as i32);
 
-    if gtk4_layer_shell::is_supported() {
+    if crate::overlay::layer_shell_supported() {
         win.init_layer_shell();
         win.set_namespace(Some(LAYER_SHELL_NAMESPACE));
         win.set_layer(Layer::Overlay);
@@ -225,7 +225,7 @@ fn run_overlay_ui(
     // synchronous `xdg_activation_v1` `wl_display_dispatch_queue()` roundtrip (`serial=0`),
     // which can deadlock waiting on `xdg_activation_token_v1.done` (GTK 4.24.2 + Niri 26.04).
     // Note: temporary `state.borrow()` ends before `win.present()`, `canvas.grab_focus()`, and `main_loop.run()`.
-    if state.borrow().is_standalone_edit || !gtk4_layer_shell::is_supported() {
+    if state.borrow().is_standalone_edit || !crate::overlay::layer_shell_supported() {
         win.present();
     }
     win.queue_draw();

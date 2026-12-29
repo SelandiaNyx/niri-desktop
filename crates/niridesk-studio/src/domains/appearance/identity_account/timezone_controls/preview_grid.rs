@@ -47,11 +47,7 @@ pub(super) fn build_dual_clock_preview_grid(
 
     let sys_preview = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
     sys_preview.add_css_class("nd-inset");
-    let sys_p_title = gtk4::Label::new(Some(tr(
-        loc,
-        "系统全局时间（浏览器与应用）",
-        "OS System Time (Browsers & Apps)",
-    )));
+    let sys_p_title = gtk4::Label::new(Some(tr(loc, "系统时区", "System time zone")));
     sys_p_title.add_css_class("nd-caption");
     sys_p_title.set_halign(gtk4::Align::Start);
     let sys_p_time = gtk4::Label::new(Some(&format_live_clock_preview(None, loc)));
@@ -90,12 +86,21 @@ pub(super) fn build_dual_clock_preview_grid(
     bar_preview.append(&bar_p_time);
     bar_preview.append(&bar_p_tz);
 
-    for label in [&sys_p_title, &bar_p_title, &sys_p_time, &bar_p_time, &sys_p_tz, &bar_p_tz] {
+    for label in [
+        &sys_p_title,
+        &bar_p_title,
+        &sys_p_time,
+        &bar_p_time,
+        &sys_p_tz,
+        &bar_p_tz,
+    ] {
         label.set_wrap(true);
         label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         label.set_xalign(0.0);
     }
-    for label in [&sys_p_tz, &bar_p_tz] { label.add_css_class("nd-user-content"); }
+    for label in [&sys_p_tz, &bar_p_tz] {
+        label.add_css_class("nd-user-content");
+    }
     preview_grid.attach(&sys_preview, 0, 0, 1, 1);
     preview_grid.attach(&bar_preview, 1, 0, 1, 1);
     tz_body.append(&preview_grid);
@@ -141,14 +146,17 @@ pub(super) fn build_refresh_previews_cb(
         let synced = sync_ref.get();
         let clk = clk_tz_ref.borrow().clone();
         let bar_zone = if synced { &system_zone } else { &clock_zone };
-        sys_t.set_text(&format_live_clock_preview(system_zone.borrow().as_ref(), loc));
+        sys_t.set_text(&format_live_clock_preview(
+            system_zone.borrow().as_ref(),
+            loc,
+        ));
         sys_l.set_text(&safe_localized_timezone_label(&sys, loc));
         bar_t.set_text(&format_live_clock_preview(bar_zone.borrow().as_ref(), loc));
         bar_l.set_text(&format_bar_preview_tz_label(synced, &sys, &clk, loc));
         badge.set_text(if synced {
-            tr(loc, "时钟已同步系统", "Clock Synced")
+            tr(loc, "栏上时区跟随系统", "Bar uses system zone")
         } else {
-            tr(loc, "时钟独立显示", "Independent Clock")
+            tr(loc, "独立栏上时区", "Custom bar zone")
         });
         if synced {
             badge.add_css_class("nd-badge-ok");

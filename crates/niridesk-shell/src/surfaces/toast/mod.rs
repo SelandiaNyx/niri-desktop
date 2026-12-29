@@ -95,7 +95,7 @@ impl ToastOverlaySurface {
         window.set_can_focus(false);
         init_layer_window(&window, "niridesk-toast", Layer::Overlay, KeyboardMode::None);
 
-        if gtk4_layer_shell::is_supported() {
+        if crate::wayland_bridge::layer_shell_supported() {
             window.set_exclusive_zone(0);
             window.set_anchor(Edge::Top, true);
             window.set_anchor(Edge::Right, true);

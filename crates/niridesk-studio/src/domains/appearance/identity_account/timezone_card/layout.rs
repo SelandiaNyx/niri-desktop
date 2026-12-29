@@ -111,9 +111,9 @@ pub(super) fn build_card_layout(
     let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
 
     let mode_badge = gtk4::Label::new(Some(if init_sync {
-        tr(loc, "时钟已同步系统", "Clock Synced")
+        tr(loc, "栏上时区跟随系统", "Bar uses system zone")
     } else {
-        tr(loc, "时钟独立显示", "Independent Clock")
+        tr(loc, "独立栏上时区", "Custom bar zone")
     }));
     mode_badge.add_css_class("nd-badge");
     if init_sync {

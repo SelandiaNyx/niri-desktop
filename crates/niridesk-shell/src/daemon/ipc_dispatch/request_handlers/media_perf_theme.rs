@@ -91,46 +91,56 @@ pub(super) fn handle_theme_toggle(rc_coord: &Rc<RefCell<ShellCoordinator>>) -> D
     }
 }
 
+fn audio_request(
+    main: &Rc<RefCell<ShellCoordinator>>,
+    action: niridesk_sys::audio::AudioAction,
+) -> DaemonResponse {
+    use crate::daemon::ui_events::audio;
+    use niridesk_sys::audio::AudioAction;
+    let result = audio::request(main, action.clone());
+    if let Err(issue) = result {
+        return DaemonResponse::Error {
+            code: ErrorCode::SubsystemUnavailable,
+            message: audio::error_code(issue).into(),
+        };
+    }
+    let guard = main.borrow();
+    // A live backend confirms the actual result through AudioCompleted.
+    // Acknowledging the previous value here would misreport microphone privacy.
+    let message = if guard.model.ephemeral {
+        let snapshot = &guard.model.snapshot;
+        match action {
+            AudioAction::ToggleInput => format!("mic_muted={}", snapshot.mic_muted),
+            AudioAction::ToggleOutput => format!("muted={}", snapshot.audio_muted),
+            _ => format!("volume={}%", snapshot.audio_volume_percent),
+        }
+    } else {
+        "audio_change_queued".to_owned()
+    };
+    DaemonResponse::Ack { message }
+}
+
 pub(super) fn handle_volume_step(
-    rc_coord: &Rc<RefCell<ShellCoordinator>>,
+    main: &Rc<RefCell<ShellCoordinator>>,
     delta: i16,
 ) -> DaemonResponse {
-    handle_ui_event(rc_coord, UiEvent::StepVolume(delta));
-    let pct = rc_coord.borrow().model.snapshot.audio_volume_percent;
-    DaemonResponse::Ack {
-        message: format!("volume={pct}%"),
-    }
+    audio_request(main, niridesk_sys::audio::AudioAction::StepOutput(delta))
 }
-
 pub(super) fn handle_volume_set(
-    rc_coord: &Rc<RefCell<ShellCoordinator>>,
+    main: &Rc<RefCell<ShellCoordinator>>,
     percent: u16,
 ) -> DaemonResponse {
-    handle_ui_event(rc_coord, UiEvent::SetVolumePercent(percent));
-    let pct = rc_coord.borrow().model.snapshot.audio_volume_percent;
-    DaemonResponse::Ack {
-        message: format!("volume={pct}%"),
-    }
+    audio_request(
+        main,
+        niridesk_sys::audio::AudioAction::OutputVolume(percent),
+    )
 }
-
-pub(super) fn handle_volume_mute_toggle(
-    rc_coord: &Rc<RefCell<ShellCoordinator>>,
-) -> DaemonResponse {
-    handle_ui_event(rc_coord, UiEvent::ToggleMute);
-    let muted = rc_coord.borrow().model.snapshot.audio_muted;
-    DaemonResponse::Ack {
-        message: format!("muted={muted}"),
-    }
+pub(super) fn handle_volume_mute_toggle(main: &Rc<RefCell<ShellCoordinator>>) -> DaemonResponse {
+    audio_request(main, niridesk_sys::audio::AudioAction::ToggleOutput)
 }
-
-pub(super) fn handle_mic_mute_toggle(rc_coord: &Rc<RefCell<ShellCoordinator>>) -> DaemonResponse {
-    handle_ui_event(rc_coord, UiEvent::ToggleMicMute);
-    let muted = rc_coord.borrow().model.snapshot.mic_muted;
-    DaemonResponse::Ack {
-        message: format!("mic_muted={muted}"),
-    }
+pub(super) fn handle_mic_mute_toggle(main: &Rc<RefCell<ShellCoordinator>>) -> DaemonResponse {
+    audio_request(main, niridesk_sys::audio::AudioAction::ToggleInput)
 }
-
 pub(super) fn handle_audio_overamp(
     rc_coord: &Rc<RefCell<ShellCoordinator>>,
     enabled: bool,

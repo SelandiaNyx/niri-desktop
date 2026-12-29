@@ -8,14 +8,15 @@
 
 use gtk4::prelude::*;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::AudioSnapshot;
-
-use super::super::super::{
-    MuteKind, apply_mute_and_overamp_visuals, sync_mute_button,
+use niridesk_sys::{
+    AudioSnapshot,
+    audio::{AudioAction, AudioIssue},
 };
+
+use super::super::super::routing_action::{AudioDispatch, audio_issue};
+use super::super::super::{MuteKind, apply_mute_and_overamp_visuals, sync_mute_button};
 use super::device_rows::{rebuild_sink_cards, rebuild_source_cards};
 use super::sanitize::{MIC_MAX_PERCENT, clamp_level_percent, master_max_percent};
-use crate::runtime::StudioRuntime;
 
 /// Weak references to every widget mutated by incoming [`AudioSnapshot`] updates.
 #[derive(Clone)]
@@ -100,18 +101,23 @@ impl WeakRoutingWidgets {
 pub(super) fn sync_snapshot_widgets(
     w: &RoutingWidgets,
     snap: &AudioSnapshot,
-    rt: &StudioRuntime,
+    dispatch: &AudioDispatch,
     loc: UiLocale,
 ) {
     let max_master_pct = master_max_percent(w.overamp_switch.is_active());
+    let can = |action| dispatch.writable() && snap.prepare_audio(action).is_ok();
+    w.mute_btn.set_sensitive(can(AudioAction::ToggleOutput));
+    w.mic_mute_btn.set_sensitive(can(AudioAction::ToggleInput));
+    w.vol_scale.set_sensitive(can(AudioAction::OutputVolume(0)));
+    w.mic_scale.set_sensitive(can(AudioAction::InputVolume(0)));
 
     if let Some(sink) = snap.active_sink() {
         sync_mute_button(&w.mute_btn, MuteKind::Output, sink.muted, loc);
         let displayed_vol = if !w.vol_scale.state_flags().contains(gtk4::StateFlags::ACTIVE) {
             let clamped = sink.volume_percent.min(max_master_pct);
             w.vol_adj.set_value(f64::from(clamped));
-            w.vol_readout.set_text(&format!("{clamped}%"));
-            clamped
+            w.vol_readout.set_text(&format!("{}%", sink.volume_percent));
+            sink.volume_percent
         } else {
             clamp_level_percent(w.vol_adj.value(), max_master_pct)
         };
@@ -123,6 +129,13 @@ pub(super) fn sync_snapshot_widgets(
             sink.muted,
             true,
         );
+    } else {
+        unavailable(
+            &w.vol_scale,
+            &w.vol_readout,
+            &w.mute_btn,
+            audio_issue(loc, AudioIssue::NoOutput),
+        );
     }
 
     if let Some(src) = snap.active_source() {
@@ -130,8 +143,8 @@ pub(super) fn sync_snapshot_widgets(
         let displayed_mic = if !w.mic_scale.state_flags().contains(gtk4::StateFlags::ACTIVE) {
             let clamped = src.volume_percent.min(MIC_MAX_PERCENT);
             w.mic_adj.set_value(f64::from(clamped));
-            w.mic_readout.set_text(&format!("{clamped}%"));
-            clamped
+            w.mic_readout.set_text(&format!("{}%", src.volume_percent));
+            src.volume_percent
         } else {
             clamp_level_percent(w.mic_adj.value(), MIC_MAX_PERCENT)
         };
@@ -143,8 +156,24 @@ pub(super) fn sync_snapshot_widgets(
             src.muted,
             false,
         );
+    } else {
+        unavailable(
+            &w.mic_scale,
+            &w.mic_readout,
+            &w.mic_mute_btn,
+            audio_issue(loc, AudioIssue::NoInput),
+        );
     }
 
-    rebuild_sink_cards(&w.sinks_list_box, &snap.sinks, rt, loc);
-    rebuild_source_cards(&w.sources_list_box, &snap.sources, rt, loc);
+    rebuild_sink_cards(&w.sinks_list_box, snap, dispatch, loc);
+    rebuild_source_cards(&w.sources_list_box, snap, dispatch, loc);
+}
+
+fn unavailable(scale: &gtk4::Scale, label: &gtk4::Label, button: &gtk4::Button, reason: &str) {
+    scale.set_value(0.0);
+    label.set_text("—");
+    apply_mute_and_overamp_visuals(button, scale, label, 0, false, false);
+    button.set_icon_name("dialog-question-symbolic");
+    button.set_tooltip_text(Some(reason));
+    button.update_property(&[gtk4::accessible::Property::Label(reason)]);
 }

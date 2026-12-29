@@ -79,29 +79,12 @@ pub fn compute_output_occlusion(
     false
 }
 
-/// Identify whether a PipeWire `SinkInputInfo` belongs to the wallpaper renderer itself.
+/// Exclude the active renderer from its own playback-activity heuristic.
+/// Application labels are entirely client-supplied. Even a matching PID is
+/// only a hint here and must never be used to authorize a mixer command.
 pub fn is_wallpaper_sink_input(stream: &SinkInputInfo, wallpaper_pid: Option<u32>) -> bool {
-    if let Some(wp_pid) = wallpaper_pid
-        && wp_pid > 1
-        && stream.pid == Some(wp_pid)
-    {
-        return true;
-    }
-    let app = stream.app_name.to_ascii_lowercase();
-    let bin = stream
-        .binary_name
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    app.contains("mpvpaper")
-        || app.contains("wallpaperengine")
-        || app.contains("niridesk-wallpaperd")
-        || app.contains("wallpaperd")
-        || bin.contains("mpvpaper")
-        || bin.contains("linux-wallpaperengine")
-        || bin.contains("niridesk-wallpaperd")
+    wallpaper_pid.is_some_and(|pid| pid > 1 && stream.pid == Some(pid))
 }
-
 /// Pure smart-mute decision: returns `true` if wallpaper audio should be muted right now.
 pub fn should_auto_mute_wallpaper(
     user_muted: bool,

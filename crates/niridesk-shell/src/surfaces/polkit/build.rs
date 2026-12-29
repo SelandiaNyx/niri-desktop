@@ -38,7 +38,7 @@ pub(super) fn build_polkit_dialog_surface(
     window.set_title(Some(tr_pair(loc, COPY_WINDOW_TITLE)));
     init_layer_window(&window, "niridesk-polkit", Layer::Overlay, KeyboardMode::Exclusive);
 
-    if gtk4_layer_shell::is_supported() {
+    if crate::wayland_bridge::layer_shell_supported() {
         window.set_exclusive_zone(-1);
         for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
             window.set_anchor(edge, true);

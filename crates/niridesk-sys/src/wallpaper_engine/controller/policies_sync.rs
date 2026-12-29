@@ -12,7 +12,7 @@ use niridesk_ipc::PerfMode;
 use super::super::WallpaperError;
 use super::super::policies::{
     PlaylistInterval, PlaylistOrder, PlaylistTrigger, WallpaperLibraryFilter,
-    is_wallpaper_sink_input, should_auto_mute_wallpaper,
+    should_auto_mute_wallpaper,
 };
 use super::super::scanner::WallpaperItem;
 use super::{WallpaperBackendController, WallpaperPauseState};
@@ -78,7 +78,7 @@ impl WallpaperBackendController {
     /// Re-evaluate smart audio mute against active PipeWire `SinkInput`s and `PerfMode::Gaming`.
     pub async fn sync_smart_mute(
         &mut self,
-        audio: &AudioController,
+        _audio: &AudioController,
         snapshot: &AudioSnapshot,
         perf_mode: PerfMode,
         gaming_mute_wallpaper: bool,
@@ -100,11 +100,9 @@ impl WallpaperBackendController {
             .sync_audio(mute_now, self.state.audio.clamped_volume())
             .await;
 
-        for stream in &snapshot.sink_inputs {
-            if is_wallpaper_sink_input(stream, wp_pid) && stream.muted != mute_now {
-                let _ = audio.set_sink_input_mute(stream.index, mute_now).await;
-            }
-        }
+        // Only the renderer's scoped IPC above can mutate its audio. A
+        // Pulse client can choose its application label and process fields,
+        // so matching those fields must never authorize changing a stream.
 
         mute_now
     }

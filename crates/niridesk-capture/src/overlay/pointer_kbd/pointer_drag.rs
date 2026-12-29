@@ -362,7 +362,7 @@ pub(super) fn attach_pointer_and_drag_controllers(
                         }
                     }
                     if let Some(w) = win_w.upgrade() {
-                        if gtk4_layer_shell::is_supported() {
+                        if crate::overlay::layer_shell_supported() {
                             w.set_keyboard_mode(gtk4_layer_shell::KeyboardMode::None);
                         }
                         w.set_visible(false);

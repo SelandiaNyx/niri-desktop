@@ -1,8 +1,9 @@
-//! Unit and live read-only tests for the native `libpulse` FFI audio engine.
+//! Offline unit tests for the native `libpulse` FFI audio engine.
 //!
-//! Covers pure-Rust conversion math, volume-average guards, `sanitize_audio_text` Unicode/Bidi/control matrices,
-//! legacy JSON/percent parsers, snapshot selection, round-robin routing, and live read-only
-//! `libpulse` checks. Zero `env::set_var`, zero hardcoded host paths, zero GTK display.
+//! Covers pure-Rust conversion math, volume-average guards,
+//! `sanitize_audio_text` Unicode/Bidi/control matrices,
+//! legacy JSON/percent parsers, snapshot selection, round-robin routing, and
+//! cancellation using an isolated worker. No real service, account or display.
 
 use std::time::Duration;
 
@@ -43,7 +44,7 @@ fn all_65_c0_del_c1() -> Vec<char> {
     out
 }
 
-fn mk_sink(index: u32, name: &str, is_default: bool) -> SinkInfo {
+pub(super) fn mk_sink(index: u32, name: &str, is_default: bool) -> SinkInfo {
     SinkInfo {
         index,
         name: name.to_string(),
@@ -57,7 +58,7 @@ fn mk_sink(index: u32, name: &str, is_default: bool) -> SinkInfo {
     }
 }
 
-fn mk_source(index: u32, name: &str, is_default: bool, is_monitor: bool) -> SourceInfo {
+pub(super) fn mk_source(index: u32, name: &str, is_default: bool, is_monitor: bool) -> SourceInfo {
     SourceInfo {
         index,
         name: name.to_string(),
@@ -70,7 +71,7 @@ fn mk_source(index: u32, name: &str, is_default: bool, is_monitor: bool) -> Sour
     }
 }
 
-fn mk_cvolume(channels: u8, vals: &[u32]) -> PaCVolume {
+pub(super) fn mk_cvolume(channels: u8, vals: &[u32]) -> PaCVolume {
     let mut values = [0_u32; PA_CHANNELS_MAX];
     for (dst, &src) in values.iter_mut().zip(vals.iter()) {
         *dst = src;
@@ -197,27 +198,43 @@ fn sanitize_audio_text_strips_17_bidi_65_controls_and_collapses_unicode_ws() {
 }
 
 #[tokio::test]
-async fn queries_live_pipewire_pulse_sinks_and_streams_readonly() {
+async fn cache_keeps_newest_graph_and_invalidates_unreachable_devices() {
     let ctrl = AudioController::new(false);
-    let Ok(snap) = ctrl.refresh_snapshot().await else {
-        return;
+    let ready = AudioSnapshot {
+        server_name: "fixture".into(),
+        sinks: vec![mk_sink(1, "first", true)],
+        default_sink: Some("first".into()),
+        ..AudioSnapshot::default()
     };
-    assert!(!snap.server_name.is_empty());
-    assert!(!snap.sinks.is_empty(), "expected at least 1 PipeWire output sink");
-    let cached = ctrl.cached_snapshot().await;
-    assert_eq!(cached.sinks.len(), snap.sinks.len());
-
-    let probe = crate::audio_profiles::probe_audio_cards_status().await;
-    assert!(probe.pipewire_online, "expected live PipeWire card probe via libpulse");
+    let snap = ctrl.publish(2, Ok(ready)).await.unwrap();
+    assert_eq!(snap.active_sink().unwrap().index, 1);
+    assert_eq!(
+        ctrl.publish(1, Ok(AudioSnapshot::default())).await.unwrap(),
+        snap
+    );
+    assert_eq!(ctrl.cached_snapshot().await, snap);
+    assert!(
+        ctrl.publish(3, Err(super::AudioError::CommandFailed("offline".into())))
+            .await
+            .is_err()
+    );
+    let empty = ctrl.cached_snapshot().await;
+    assert!(snap.older_than(&empty));
+    assert!(empty.sinks.is_empty() && empty.active_source().is_none());
 }
 
 #[tokio::test]
 async fn subscribe_stops_cleanly_on_supersede_and_receiver_drop() {
     let ctrl = AudioController::new(false);
-    let (_rx1, handle1) = ctrl.subscribe();
+    let offline = |_, stopped: std::sync::mpsc::Receiver<()>, events| {
+        let _ = stopped.recv_timeout(Duration::from_secs(2));
+        drop(events);
+        Ok(())
+    };
+    let (_rx1, handle1) = ctrl.subscribe_with(offline);
     tokio::time::sleep(Duration::from_millis(60)).await;
 
-    let (rx2, handle2) = ctrl.subscribe();
+    let (rx2, handle2) = ctrl.subscribe_with(offline);
     tokio::time::timeout(Duration::from_millis(500), handle1)
         .await
         .expect("first native subscribe task did not stop when superseded")
@@ -319,18 +336,21 @@ fn snapshot_active_sink_and_source_selection_prefers_default_and_non_monitor() {
         sources: vec![mk_source(10, "mon", true, true), mk_source(11, "mic", false, false)],
         ..AudioSnapshot::default()
     };
-    assert_eq!(fallback_snap.active_sink().map(|s| s.index), Some(1));
-    assert_eq!(fallback_snap.active_source().map(|s| s.index), Some(11));
+    assert_eq!(fallback_snap.active_sink(), None);
+    assert_eq!(fallback_snap.active_source(), None);
 
     let monitor_only = AudioSnapshot {
         sinks: vec![mk_sink(1, "first", false), mk_sink(2, "default", true)],
-        sources: vec![mk_source(10, "mon", false, true)],
+        default_sink: Some("default".into()),
+        default_source: Some("mon".into()),
+        sources: vec![mk_source(10, "mon", true, true)],
         ..AudioSnapshot::default()
     };
     assert_eq!(monitor_only.active_sink().map(|s| s.index), Some(2));
-    assert_eq!(monitor_only.active_source().map(|s| s.index), Some(10));
+    assert_eq!(monitor_only.active_source(), None);
 
     let default_mic = AudioSnapshot {
+        default_source: Some("mic2".into()),
         sources: vec![mk_source(10, "mic1", false, false), mk_source(11, "mic2", true, false)],
         ..AudioSnapshot::default()
     };
@@ -345,7 +365,7 @@ fn next_sink_for_input_cycles_across_multiple_sinks_and_handles_duplicates() {
     let two = [mk_sink(10, "speakers", true), mk_sink(20, "headphones", false)];
     assert_eq!(AudioController::next_sink_for_input(&two, 10).map(|s| s.name.as_str()), Some("headphones"));
     assert_eq!(AudioController::next_sink_for_input(&two, 20).map(|s| s.name.as_str()), Some("speakers"));
-    assert_eq!(AudioController::next_sink_for_input(&two, 99).map(|s| s.name.as_str()), Some("headphones"));
+    assert_eq!(AudioController::next_sink_for_input(&two, 99), None);
 
     let three = [
         mk_sink(1, "a", true),

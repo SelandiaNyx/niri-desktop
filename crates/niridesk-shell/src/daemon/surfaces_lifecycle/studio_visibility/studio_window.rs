@@ -48,7 +48,7 @@ pub(super) const fn should_flush_external_focus_sync(
 /// Coalesce Wayland display flushes onto a single `idle_add_local_once` turn so back-to-back
 /// Studio focus handoffs never issue synchronous `DisplayExt::flush` calls that trigger `EAGAIN`.
 fn schedule_coalesced_display_flush() {
-    if !gtk4_layer_shell::is_supported() {
+    if !crate::wayland_bridge::layer_shell_supported() {
         return;
     }
     DISPLAY_FLUSH_QUEUED.with(|queued| {
@@ -215,7 +215,7 @@ impl ShellCoordinator {
                 touched_wayland = true;
             }
         }
-        touched_wayland && gtk4_layer_shell::is_supported()
+        touched_wayland && crate::wayland_bridge::layer_shell_supported()
     }
 
     /// Open or focus NiriDesk Studio and deep-jump directly to `(tab, card_id)`.

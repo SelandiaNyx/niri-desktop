@@ -17,10 +17,11 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
+use super::audio_targets::Targets;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::{StudioTab, UiLocale};
-use niridesk_sys::SinkInfo;
+use niridesk_sys::{SinkInfo, audio::AudioAction};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::per_app_mixer::PerAppMixerSection;
@@ -53,8 +54,10 @@ pub(super) fn clamp_deck_brightness_pct(raw: f64) -> u8 {
     if !raw.is_finite() {
         return DECK_BRIGHT_FALLBACK_PCT;
     }
-    raw.round()
-        .clamp(f64::from(DECK_BRIGHT_MIN_PCT), f64::from(DECK_BRIGHT_MAX_PCT)) as u8
+    raw.round().clamp(
+        f64::from(DECK_BRIGHT_MIN_PCT),
+        f64::from(DECK_BRIGHT_MAX_PCT),
+    ) as u8
 }
 
 /// Sanitize an untrusted PipeWire sink display label while leaving raw `sink.name` untouched for
@@ -94,7 +97,7 @@ pub(super) struct AudioBrightnessSection {
     pub display_studio_btn: gtk4::Button,
     suppress_slider_signals: Rc<Cell<bool>>,
     sink_sig: Cell<u64>,
-    ui_tx: UnboundedSender<UiEvent>,
+    targets: Targets,
 }
 
 impl AudioBrightnessSection {
@@ -106,6 +109,7 @@ impl AudioBrightnessSection {
         ui_tx: UnboundedSender<UiEvent>,
     ) -> Self {
         let loc = model.locale();
+        let targets = Targets::new(model, ui_tx.clone());
         let suppress_slider_signals = Rc::new(Cell::new(false));
         let rev_dur = if model.theme.reduced_motion { 0 } else { 150 };
 
@@ -118,10 +122,8 @@ impl AudioBrightnessSection {
         vol_mute_btn.add_css_class("nd-icon-btn");
         vol_mute_btn.set_cursor_from_name(Some("pointer"));
         {
-            let tx = ui_tx.clone();
-            vol_mute_btn.connect_clicked(move |_| {
-                let _ = tx.send(UiEvent::ToggleMute);
-            });
+            let out = targets.clone();
+            vol_mute_btn.connect_clicked(move |_| out.submit(AudioAction::ToggleOutput));
         }
 
         let vol_scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.0, 100.0, 1.0);
@@ -129,19 +131,12 @@ impl AudioBrightnessSection {
         vol_scale.set_draw_value(false);
         vol_scale.set_hexpand(true);
         vol_scale.set_cursor_from_name(Some("pointer"));
-        {
-            let tx = ui_tx.clone();
-            let sup = Rc::clone(&suppress_slider_signals);
-            vol_scale.connect_value_changed(move |scale| {
-                if sup.get() {
-                    return;
-                }
-                let pct = clamp_deck_volume_pct(scale.value());
-                let _ = tx.send(UiEvent::SetVolumePercent(pct));
-            });
-        }
-
-        let vol_value_label = gtk4::Label::new(Some("65%"));
+        targets.wire_level(
+            &vol_scale,
+            &suppress_slider_signals,
+            AudioAction::OutputVolume,
+        );
+        let vol_value_label = gtk4::Label::new(Some("—"));
         vol_value_label.add_css_class("nd-telemetry-value");
         vol_value_label.set_width_chars(4);
 
@@ -149,10 +144,8 @@ impl AudioBrightnessSection {
         mic_mute_btn.add_css_class("nd-icon-btn");
         mic_mute_btn.set_cursor_from_name(Some("pointer"));
         {
-            let tx = ui_tx.clone();
-            mic_mute_btn.connect_clicked(move |_| {
-                let _ = tx.send(UiEvent::ToggleMicMute);
-            });
+            let mic = targets.clone();
+            mic_mute_btn.connect_clicked(move |_| mic.submit(AudioAction::ToggleInput));
         }
 
         let overamp_btn = gtk4::Button::with_label("150%");
@@ -168,24 +161,22 @@ impl AudioBrightnessSection {
                 }
                 let next = !btn.has_css_class("active");
                 if let Some(scale_ref) = scale_weak.upgrade() {
+                    sup.set(true);
                     scale_ref.set_range(0.0, if next { 150.0 } else { 100.0 });
+                    sup.set(false);
                 }
                 let _ = tx.send(UiEvent::SetOveramp(next));
             });
         }
 
-        let per_app_mixer = PerAppMixerSection::build(model, ui_tx.clone());
+        let per_app_mixer = PerAppMixerSection::build(model, targets.clone());
 
         let sink_expand_btn = gtk4::Button::from_icon_name("pan-down-symbolic");
         sink_expand_btn.add_css_class("nd-icon-btn");
         sink_expand_btn.set_cursor_from_name(Some("pointer"));
 
-        let audio_studio_btn = build_studio_jump_button(
-            jump_icon,
-            StudioTab::AudioCapture,
-            "audio-master",
-            &ui_tx,
-        );
+        let audio_studio_btn =
+            build_studio_jump_button(jump_icon, StudioTab::AudioCapture, "audio-master", &ui_tx);
 
         let sink_revealer = gtk4::Revealer::new();
         sink_revealer.set_transition_type(gtk4::RevealerTransitionType::SlideDown);
@@ -283,7 +274,7 @@ impl AudioBrightnessSection {
             display_studio_btn,
             suppress_slider_signals,
             sink_sig: Cell::new(0),
-            ui_tx,
+            targets,
         }
     }
 
@@ -311,40 +302,72 @@ impl AudioBrightnessSection {
         self.suppress_slider_signals.set(true);
         let vol_pct = clamp_deck_volume_pct(f64::from(model.snapshot.audio_volume_percent));
         let bright_pct = clamp_deck_brightness_pct(f64::from(model.snapshot.brightness_percent));
-        let max_vol = if model.audio.overamp_enabled || vol_pct > 100 {
+        let max_vol = if model.audio.overamp_enabled || (model.ephemeral && vol_pct > 100) {
             f64::from(DECK_VOL_MAX_PCT)
         } else {
             100.0
         };
         self.vol_scale.set_range(0.0, max_vol);
-        self.vol_scale.set_value(f64::from(vol_pct));
+        let output = self.targets.enabled(AudioAction::ToggleOutput);
+        let mic = self.targets.enabled(AudioAction::ToggleInput);
+        self.vol_scale
+            .set_sensitive(self.targets.enabled(AudioAction::OutputVolume(0)));
+        self.vol_mute_btn.set_sensitive(output);
+        self.mic_mute_btn.set_sensitive(mic);
+        if !self
+            .vol_scale
+            .state_flags()
+            .contains(gtk4::StateFlags::ACTIVE)
+        {
+            self.vol_scale.set_value(f64::from(vol_pct));
+        }
         self.bright_scale.set_value(f64::from(bright_pct));
         set_active_class(&self.overamp_btn, model.audio.overamp_enabled);
         self.suppress_slider_signals.set(false);
 
-        self.vol_value_label.set_text(&format!("{vol_pct}%"));
-        self.vol_mute_btn
-            .set_icon_name(if model.snapshot.audio_muted {
-                "audio-volume-muted-symbolic"
+        if output {
+            let reported = if model.ephemeral {
+                vol_pct
             } else {
-                "audio-volume-high-symbolic"
-            });
-        self.mic_mute_btn
-            .set_icon_name(if model.snapshot.mic_muted {
-                "microphone-sensitivity-muted-symbolic"
-            } else {
-                "microphone-sensitivity-high-symbolic"
-            });
+                model.snapshot.audio_volume_percent
+            };
+            self.vol_value_label.set_text(&format!("{reported}%"));
+        } else {
+            self.vol_value_label.set_text("—");
+        }
+        self.vol_mute_btn.set_icon_name(if !output {
+            "dialog-question-symbolic"
+        } else if model.snapshot.audio_muted {
+            "audio-volume-muted-symbolic"
+        } else {
+            "audio-volume-high-symbolic"
+        });
+        self.mic_mute_btn.set_icon_name(if !mic {
+            "dialog-question-symbolic"
+        } else if model.snapshot.mic_muted {
+            "microphone-sensitivity-muted-symbolic"
+        } else {
+            "microphone-sensitivity-high-symbolic"
+        });
         set_active_class(&self.mic_mute_btn, model.snapshot.mic_muted);
         set_accessible_tooltip(
             &self.mic_mute_btn,
-            if model.snapshot.mic_muted {
+            if !mic {
+                tr(loc, "没有默认麦克风", "No default microphone")
+            } else if model.snapshot.mic_muted {
                 tr(loc, "取消麦克风静音", "Unmute Microphone")
             } else {
                 tr(loc, "静音麦克风", "Mute Microphone")
             },
         );
-        set_accessible_tooltip(&self.vol_mute_btn, tr(loc, "静音切换", "Toggle Mute"));
+        set_accessible_tooltip(
+            &self.vol_mute_btn,
+            if output {
+                tr(loc, "静音切换", "Toggle Mute")
+            } else {
+                tr(loc, "没有默认音频输出", "No default audio output")
+            },
+        );
         set_accessible_tooltip(&self.vol_scale, tr(loc, "系统音量", "System Volume"));
         self.per_app_mixer.sync_values_only(model);
 
@@ -365,6 +388,7 @@ impl AudioBrightnessSection {
     }
 
     pub(super) fn sync_from_model(&self, model: &ShellModel) {
+        self.targets.update(model);
         let loc = model.locale();
         self.set_reduced_motion(model.theme.reduced_motion);
 
@@ -414,6 +438,11 @@ impl AudioBrightnessSection {
             model.audio.sinks.len().hash(&mut h);
             for sink in &model.audio.sinks {
                 sink.name.hash(&mut h);
+                model
+                    .audio
+                    .prepare_audio(AudioAction::SelectOutput(sink.name.clone()))
+                    .ok()
+                    .hash(&mut h);
                 sink.description.hash(&mut h);
                 sink.is_default.hash(&mut h);
                 sink.volume_percent.hash(&mut h);
@@ -426,8 +455,8 @@ impl AudioBrightnessSection {
             if model.audio.sinks.is_empty() {
                 let empty = gtk4::Label::new(Some(tr(
                     loc,
-                    "默认音频输出通道",
-                    "Default Audio Output",
+                    "未检测到音频输出设备",
+                    "No audio output devices",
                 )));
                 empty.add_css_class("nd-caption");
                 empty.set_halign(gtk4::Align::Start);
@@ -440,11 +469,7 @@ impl AudioBrightnessSection {
                         row_btn.add_css_class("nd-user-content");
                     }
                     set_active_class(&row_btn, sink.is_default);
-                    let name = sink.name.clone();
-                    let tx = self.ui_tx.clone();
-                    row_btn.connect_clicked(move |_| {
-                        let _ = tx.send(UiEvent::SelectSink(name.clone()));
-                    });
+                    self.targets.bind_output(&row_btn, sink.name.clone());
                     self.sink_list_box.append(&row_btn);
                 }
             }

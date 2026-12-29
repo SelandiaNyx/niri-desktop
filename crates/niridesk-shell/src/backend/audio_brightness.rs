@@ -1,32 +1,19 @@
-//! PipeWire/PulseAudio, display backlight/DDC-CI brightness, and Night Light gamma worker.
-//!
-//! Owns all audio/luminance control paths in `niridesk-shell`:
-//! - `AudioController` subscription relay (forwarding `AudioSnapshot` to both the GTK UI and the
-//!   internal wallpaper smart-mute watcher) plus volume, mute, mic mute, overamp, and sink switch
-//! - `BrightnessController` initialization (auto-probing sysfs backlight / DDC-CI on host or
-//!   `Unavailable` under `--ephemeral`) and cached non-blocking percentage updates
-//! - Dedicated persistent OS thread (`niridesk-wl-gamma`) driving `NightLightController` over
-//!   Wayland `wlr-gamma-control-unstable-v1` with burst-drain coalescing across `[2500K..6500K]`
-//!
-//! Explicitly does NOT own D-Bus services (`dbus_bridge/`), Niri IPC or hardware telemetry
-//! (`telemetry_workers/`), wallpaper rendering (`wallpaper/`), or theme writing (`launchers/`).
-//!
-//! ## Shutdown Invariant
-//! - During shutdown, caller MUST abort `bg_tasks` (which drops the audio `watch::Receiver` relay)
-//!   BEFORE calling [`AudioBrightnessState::shutdown_reap`], so `niridesk_sys::audio` observes the
-//!   closed subscriber channel and kills/reaps `pactl subscribe` cleanly without orphan processes.
+//! Audio and brightness services owned by the shell worker. Forward the
+//! newest audio graph to wallpaper policy and publish verified results to
+//! GTK. Ephemeral sessions can neither subscribe nor open an audio device.
 
 use std::env;
 use std::time::Duration;
 
 use niridesk_ipc::MediaCommand;
+use niridesk_sys::audio::{AudioChange, AudioIssue};
 use niridesk_sys::dbus_services::select_mpris_track;
 use niridesk_sys::{
     AudioController, AudioSnapshot, BrightnessBackend, BrightnessController, MprisController,
     UserDesktopState,
 };
 use niridesk_wayland::NightLightController;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::state::UiEvent;
@@ -35,8 +22,9 @@ use crate::state::UiEvent;
 /// and per-app / multi-player MPRIS 2.0 Quick Deck controls.
 pub(super) struct AudioBrightnessState {
     audio: AudioController,
+    audio_commands: mpsc::Sender<AudioChange>,
     latest_audio_snap: AudioSnapshot,
-    audio_internal_rx: mpsc::UnboundedReceiver<AudioSnapshot>,
+    audio_internal_rx: watch::Receiver<AudioSnapshot>,
     audio_sub_task: Option<JoinHandle<()>>,
     _brightness: BrightnessController,
     night_light_tx: Option<std::sync::mpsc::Sender<(bool, u32)>>,
@@ -72,9 +60,26 @@ impl AudioBrightnessState {
         bg_tasks: &mut Vec<JoinHandle<()>>,
     ) -> Self {
         let audio = AudioController::new(user_state.appearance.audio_overamp);
-        let (audio_internal_tx, audio_internal_rx) = mpsc::unbounded_channel::<AudioSnapshot>();
+        let (audio_commands, mut changes) = mpsc::channel::<AudioChange>(16);
+        let (audio_internal_tx, audio_internal_rx) = watch::channel(AudioSnapshot::default());
         let mut audio_sub_task = None;
         if !ephemeral {
+            // Waiting for the Pulse server must never hold up brightness,
+            // compositor events, notifications, or other backend services.
+            let controller = audio.clone();
+            let ui = ui_tx.clone();
+            bg_tasks.push(tokio::spawn(async move {
+                while let Some(change) = changes.recv().await {
+                    let action = change.action().clone();
+                    let outcome = Box::new(controller.apply_audio(change).await);
+                    if ui
+                        .send(UiEvent::AudioCompleted { action, outcome })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
             let (mut audio_rx, audio_task) = audio.subscribe();
             audio_sub_task = Some(audio_task);
             let ui_tx_audio = ui_tx.clone();
@@ -113,13 +118,12 @@ impl AudioBrightnessState {
         let is_private_probe = env::var("NIRIDESK_PRIVATE_PROBE").ok().as_deref() == Some("1");
         let host_safe_dbus = !ephemeral
             || is_private_probe
-            || env::var("DBUS_SESSION_BUS_ADDRESS")
-                .ok()
-                .is_some_and(|a| {
-                    a.contains("/tmp/") || a.contains("niridesk-") || a.contains("private")
-                });
+            || env::var("DBUS_SESSION_BUS_ADDRESS").ok().is_some_and(|a| {
+                a.contains("/tmp/") || a.contains("niridesk-") || a.contains("private")
+            });
         Self {
             audio,
+            audio_commands,
             latest_audio_snap: AudioSnapshot::default(),
             audio_internal_rx,
             audio_sub_task,
@@ -142,38 +146,23 @@ impl AudioBrightnessState {
         &self.latest_audio_snap
     }
 
-    /// Cancel-safe receiver helper for `tokio::select!`. Updates `latest_audio_snap` atomically
-    /// only after `recv().await` yields a snapshot.
+    /// A busy wallpaper handler needs the newest graph only.
     pub(super) async fn recv_snapshot(&mut self) -> Option<AudioSnapshot> {
-        let snap = self.audio_internal_rx.recv().await?;
-        self.latest_audio_snap = snap.clone();
-        Some(snap)
-    }
-
-    pub(super) async fn set_volume_percent(&self, pct: u16) {
-        if !self.ephemeral {
-            let _ = self.audio.set_sink_volume(None, pct).await;
-            if let Ok(snap) = self.audio.refresh_snapshot().await {
-                let _ = self.ui_tx.send(UiEvent::AudioUpdated(snap));
+        loop {
+            self.audio_internal_rx.changed().await.ok()?;
+            let snap = self.audio_internal_rx.borrow_and_update().clone();
+            if !snap.older_than(&self.latest_audio_snap) {
+                self.latest_audio_snap = snap.clone();
+                return Some(snap);
             }
         }
     }
 
-    pub(super) async fn step_volume(&self, delta: i16) {
-        if !self.ephemeral && self.audio.step_default_volume(delta).await.is_ok() {
-            self.publish_cached_snapshot().await;
-        }
-    }
-
-    pub(super) async fn toggle_mute(&self) {
-        if !self.ephemeral && self.audio.toggle_default_mute().await.is_ok() {
-            self.publish_cached_snapshot().await;
-        }
-    }
-
-    pub(super) async fn toggle_mic_mute(&self) {
-        if !self.ephemeral && self.audio.toggle_default_mic_mute().await.is_ok() {
-            self.publish_cached_snapshot().await;
+    pub(super) fn apply_audio(&self, change: AudioChange) {
+        if !self.ephemeral && self.audio_commands.try_send(change).is_err() {
+            let _ = self
+                .ui_tx
+                .send(UiEvent::ApplyAudio(Err(AudioIssue::Failed)));
         }
     }
 
@@ -181,51 +170,6 @@ impl AudioBrightnessState {
         self.audio.set_overamp_enabled(enabled);
         if !self.ephemeral {
             self.publish_cached_snapshot().await;
-        }
-    }
-
-    pub(super) async fn select_sink(&self, sink_name: &str) {
-        if !self.ephemeral && self.audio.set_default_sink(sink_name).await.is_ok() {
-            self.publish_cached_snapshot().await;
-        }
-    }
-
-    pub(super) async fn set_sink_input_volume(&self, stream_index: u32, percent: u16) {
-        if !self.ephemeral
-            && self
-                .audio
-                .set_sink_input_volume(stream_index, percent)
-                .await
-                .is_ok()
-            && let Ok(snap) = self.audio.refresh_snapshot().await
-        {
-            let _ = self.ui_tx.send(UiEvent::AudioUpdated(snap));
-        }
-    }
-
-    pub(super) async fn set_sink_input_mute(&self, stream_index: u32, muted: bool) {
-        if !self.ephemeral
-            && self
-                .audio
-                .set_sink_input_mute(stream_index, muted)
-                .await
-                .is_ok()
-            && let Ok(snap) = self.audio.refresh_snapshot().await
-        {
-            let _ = self.ui_tx.send(UiEvent::AudioUpdated(snap));
-        }
-    }
-
-    pub(super) async fn move_sink_input_to_sink(&self, stream_index: u32, sink_name: &str) {
-        if !self.ephemeral
-            && self
-                .audio
-                .move_sink_input_to_sink(stream_index, sink_name)
-                .await
-                .is_ok()
-            && let Ok(snap) = self.audio.refresh_snapshot().await
-        {
-            let _ = self.ui_tx.send(UiEvent::AudioUpdated(snap));
         }
     }
 
@@ -279,16 +223,16 @@ impl AudioBrightnessState {
         }
     }
 
-    pub(super) async fn seek_mpris_position(
-        &mut self,
-        bus_name: Option<String>,
-        position_us: i64,
-    ) {
+    pub(super) async fn seek_mpris_position(&mut self, bus_name: Option<String>, position_us: i64) {
         let Some(mp) = self.ensure_mpris().await else {
             return;
         };
         let target = bus_name.or_else(|| self.selected_mpris_bus.clone());
-        if mp.set_position(target.as_deref(), position_us).await.is_err() {
+        if mp
+            .set_position(target.as_deref(), position_us)
+            .await
+            .is_err()
+        {
             self.mpris = None;
             return;
         }
@@ -300,16 +244,16 @@ impl AudioBrightnessState {
         }
     }
 
-    pub(super) async fn seek_mpris_relative(
-        &mut self,
-        bus_name: Option<String>,
-        offset_us: i64,
-    ) {
+    pub(super) async fn seek_mpris_relative(&mut self, bus_name: Option<String>, offset_us: i64) {
         let Some(mp) = self.ensure_mpris().await else {
             return;
         };
         let target = bus_name.or_else(|| self.selected_mpris_bus.clone());
-        if mp.seek_relative(target.as_deref(), offset_us).await.is_err() {
+        if mp
+            .seek_relative(target.as_deref(), offset_us)
+            .await
+            .is_err()
+        {
             self.mpris = None;
             return;
         }

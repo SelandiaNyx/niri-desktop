@@ -53,12 +53,11 @@ impl Protocol {
                     return None;
                 }
                 let path = dir.join("native");
-                // libpulse interprets whitespace as a server list. A custom
-                // remote must never be forwarded or redirected to this socket.
-                let text = path.to_str()?;
-                if text.chars().any(char::is_whitespace)
-                    || std::env::var_os("PULSE_SERVER")
-                        .is_some_and(|v| !v.is_empty() && v != format!("unix:{text}").as_str())
+                // The client receives a descriptor path, never a raw server
+                // list. A custom remote must not be silently redirected here.
+                let mut local = std::ffi::OsString::from("unix:");
+                local.push(&path);
+                if std::env::var_os("PULSE_SERVER").is_some_and(|v| !v.is_empty() && v != local)
                     || std::env::var_os("PULSE_RUNTIME_PATH").is_some_and(|v| Path::new(&v) != dir)
                 {
                     return None;
@@ -242,11 +241,34 @@ fn active(protocol: Protocol) -> io::Result<Lease> {
 }
 
 pub(super) struct PulseAddress {
+    // Linux O_PATH pins the actual socket inode, not the reusable text
+    // path. Keep it alive for the full lifetime of the native context.
+    _socket: fs::File,
     address: CString,
     lease: Lease,
 }
 
 impl PulseAddress {
+    fn from_lease(lease: Lease) -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        // Use the same no-symlink, close-on-exec descriptor policy as
+        // native PipeWire clients. The descriptor stays in this process.
+        let socket = fs::File::from(pipewire::pin(&lease.path, lease.socket)?);
+        if !lease.live(effective_uid()) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let address = CString::new(format!("unix:/proc/self/fd/{}", socket.as_raw_fd()))
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            _socket: socket,
+            address,
+            lease,
+        })
+    }
+    pub(super) fn server_key(&self) -> super::routing::ServerKey {
+        [self.lease.process, self.lease.socket, self.lease.image]
+    }
+
     /// A server may have exited during pa_threaded_mainloop_start. Require
     /// the exact same owner, process image, fd and socket before connecting.
     pub(super) fn verified(&self) -> Option<&std::ffi::CStr> {
@@ -257,10 +279,7 @@ impl PulseAddress {
 }
 
 pub(super) fn pulse_address() -> io::Result<PulseAddress> {
-    let lease = active(Protocol::Pulse)?;
-    let path = lease.path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
-    let address = CString::new(format!("unix:{path}")).map_err(|_| io::ErrorKind::InvalidInput)?;
-    Ok(PulseAddress { address, lease })
+    PulseAddress::from_lease(active(Protocol::Pulse)?)
 }
 
 mod pipewire;

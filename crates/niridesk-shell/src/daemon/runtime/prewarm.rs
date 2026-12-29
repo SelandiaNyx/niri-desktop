@@ -170,7 +170,7 @@ fn overlay_window_entries(
 /// Pre-allocate Mesa EGL `/dmabuf:` double-buffers & warm GSK shaders for all overlay windows
 /// invisibly (`opacity = 0.01`, `KeyboardMode::None` while hidden) once at daemon startup.
 pub(super) async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>) {
-    let layer_supported = gtk4_layer_shell::is_supported();
+    let layer_supported = crate::wayland_bridge::layer_shell_supported();
     let (armed_paints, prewarmed_toast, prewarmed_notif, prewarmed_osd) = {
         let mut guard = rc_coord.borrow_mut();
         if guard.ai_drawer_dirty {

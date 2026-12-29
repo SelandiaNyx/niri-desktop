@@ -234,7 +234,7 @@ impl CastMenuHost {
 
         win.set_child(Some(&card));
 
-        if gtk4_layer_shell::is_supported() {
+        if crate::wayland_bridge::layer_shell_supported() {
             let mon = gdk4::Display::default().and_then(|d| resolve_primary_gdk_monitor(&d));
             sync_window_monitor(&win, mon.as_ref());
             win.set_exclusive_zone(0);
@@ -265,7 +265,7 @@ impl CastMenuHost {
         win.set_visible(true);
         // Avoid GTK4's synchronous `xdg_activation_v1` roundtrip deadlock on layer-shell surfaces
         // (and preserve `KeyboardMode::None` non-focus-stealing behavior on compositors).
-        if !gtk4_layer_shell::is_supported() {
+        if !crate::wayland_bridge::layer_shell_supported() {
             win.present();
         }
         win.queue_draw();

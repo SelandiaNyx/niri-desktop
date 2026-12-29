@@ -11,6 +11,7 @@
 //!   `set_surface_visibility`, `schedule_keyboard_mode_flush`, `schedule_deferred_unmap`,
 //!   `sync_deck_telemetry_timer`, `schedule_coalesced_ui_flush`, or `schedule_deferred_theme_housekeeping`.
 
+pub(super) mod audio;
 mod backend_updates;
 mod media_audio_display;
 mod surfaces_and_niri;
@@ -147,10 +148,8 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         | UiEvent::ToggleMute
         | UiEvent::ToggleMicMute
         | UiEvent::SetOveramp(_)
-        | UiEvent::SelectSink(_)
-        | UiEvent::SetSinkInputVolume { .. }
-        | UiEvent::SetSinkInputMute { .. }
-        | UiEvent::MoveSinkInput { .. }
+        | UiEvent::ApplyAudio(_)
+        | UiEvent::PreviewAudio(_)
         | UiEvent::RefreshMprisPlayers
         | UiEvent::SelectMprisPlayer(_)
         | UiEvent::MprisSeek { .. }
@@ -247,6 +246,7 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         }
         ev @ (UiEvent::NiriUpdated(_)
         | UiEvent::AudioUpdated(_)
+        | UiEvent::AudioCompleted { .. }
         | UiEvent::NetworkUpdated { .. }
         | UiEvent::BluetoothUpdated(_)
         | UiEvent::WirelessBatteriesUpdated(_)

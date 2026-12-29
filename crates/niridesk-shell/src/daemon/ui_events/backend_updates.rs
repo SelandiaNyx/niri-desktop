@@ -87,26 +87,9 @@ pub(super) fn handle_backend_update_event(
             drop(guard);
             schedule_coalesced_ui_flush(rc_coord);
         }
-        UiEvent::AudioUpdated(audio_snap) => {
-            {
-                let mut guard = rc_coord.borrow_mut();
-                if let Some(sink) = audio_snap.active_sink() {
-                    guard.model.snapshot.audio_volume_percent = sink.volume_percent;
-                    guard.model.snapshot.audio_muted = sink.muted;
-                }
-                if let Some(src) = audio_snap.active_source() {
-                    guard.model.snapshot.mic_muted = src.muted;
-                }
-                guard.model.audio = audio_snap;
-                guard.rail.sync_from_model(&guard.model);
-                guard.stage_rail_dirty = true;
-                if guard.is_quick_deck_open() {
-                    guard.quick_deck.sync_from_model(&guard.model);
-                } else {
-                    guard.quick_deck_dirty = true;
-                }
-            }
-            schedule_coalesced_ui_flush(rc_coord);
+        UiEvent::AudioUpdated(snap) => super::audio::receive(rc_coord, snap, None),
+        UiEvent::AudioCompleted { action, outcome } => {
+            super::audio::receive(rc_coord, outcome.snapshot, Some((action, outcome.result)))
         }
         UiEvent::NetworkUpdated {
             status,

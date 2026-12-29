@@ -46,7 +46,7 @@ pub(super) fn build_osd_widgets(app: &gtk4::Application, locale: UiLocale) -> Os
     init_layer_window(&window, "niridesk-osd", Layer::Overlay, KeyboardMode::None);
     install_click_through_guard(&window);
 
-    if gtk4_layer_shell::is_supported() {
+    if crate::wayland_bridge::layer_shell_supported() {
         // Ignore Left/Right rail exclusive zones so the pill stays mathematically centered on the
         // full monitor; vertical clearance above a visible Bottom rail is applied via margin.
         window.set_exclusive_zone(-1);
@@ -162,7 +162,7 @@ pub(super) fn sync_monitor_margin(
     rail_visible: bool,
     rail_exclusive_zone_px: i32,
 ) {
-    if gtk4_layer_shell::is_supported() {
+    if crate::wayland_bridge::layer_shell_supported() {
         window.set_margin(
             Edge::Bottom,
             compute_osd_bottom_margin_for_edge(

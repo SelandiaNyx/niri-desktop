@@ -64,9 +64,31 @@ pub(super) fn localize_preset_name(preset_id: &str, locale: UiLocale) -> String 
     }
 }
 
+/// The daemon accepts audio work before the native server can confirm it.
+/// Human output must not imply that a microphone has already been muted.
+pub(super) fn audio_result(raw: &str, locale: UiLocale) -> Option<&'static str> {
+    use niridesk_design::tr;
+    Some(match raw {
+        "audio_change_queued" => tr(
+            locale,
+            "音频请求已入队，实际结果待确认",
+            "Audio request queued. Result pending.",
+        ),
+        "audio_no_input" => tr(locale, "没有默认麦克风", "No default microphone"),
+        "audio_no_output" => tr(locale, "没有默认音频输出", "No default audio output"),
+        "audio_target_changed" => tr(locale, "设备或播放应用已改变", "Device or app changed"),
+        "audio_read_only" => tr(locale, "此音量无法调整", "Volume control unavailable"),
+        "audio_unavailable" => tr(locale, "音频服务不可用", "Audio service unavailable"),
+        _ => return None,
+    })
+}
+
 pub(super) fn localize_ack_message(raw: &str, locale: UiLocale) -> String {
     let sanitized = sanitize_terminal_text(raw.trim());
     let trimmed = sanitized.as_str();
+    if let Some(message) = audio_result(trimmed, locale) {
+        return message.to_owned();
+    }
     match locale {
         UiLocale::EnUs => {
             if niridesk_design::contains_cjk(trimmed) {

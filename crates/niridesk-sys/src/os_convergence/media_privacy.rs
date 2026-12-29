@@ -4,7 +4,8 @@
 //!   - [`scan_v4l2_cameras_in`]: `/sys/class/video4linux/video*/name` enumeration.
 //!   - [`scan_camera_holders_in`]: bounded `/proc/<pid>/fd` scan matching `/dev/video[0-9]+`.
 //!   - [`scan_alsa_capture_in`]: zero-subprocess `/proc/asound/card*/pcm*c/sub*/status` reader.
-//!   - [`probe_media_privacy_snapshot`] combining camera, mic capture, default mute, and block state.
+//!   - [`probe_media_privacy_snapshot`] combining camera, mic capture and block state.
+//!     Default microphone state belongs to the shared live audio snapshot.
 //!   - [`render_camera_block_conf`] & [`set_camera_privacy_shield_via_polkit`] managing isolated
 //!     `/etc/modprobe.d/98-niridesk-camera-block.conf`.
 //! - **Explicitly does NOT own**: Audio mixer volume/profiles (`audio/`, `audio_profiles.rs`) or
@@ -18,7 +19,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::audio::AudioController;
 use crate::polkit::run_pkexec_sync;
 use crate::system_ops::SystemOpsError;
 
@@ -30,7 +30,6 @@ pub const CAMERA_BLOCK_MODPROBE_PATH: &str = "/etc/modprobe.d/98-niridesk-camera
 const MAX_FDS_PER_PID: usize = 512;
 const MAX_V4L2_CAMERAS: usize = 64;
 const MAX_MEDIA_HOLDERS: usize = 128;
-const AUDIO_QUERY_TIMEOUT: Duration = Duration::from_millis(800);
 
 const CAMERA_SHIELD_PKEXEC_SCRIPT: &str = "\
 if [ -n \"$1\" ]; then \
@@ -61,7 +60,6 @@ pub struct MediaPrivacySnapshot {
     pub cameras: Vec<String>,
     pub active_camera_holders: Vec<ActiveMediaHolder>,
     pub active_mic_streams: Vec<ActiveMediaHolder>,
-    pub default_mic_muted: bool,
     pub uvcvideo_loaded: bool,
     pub camera_blocked_persistent: bool,
 }
@@ -254,19 +252,10 @@ pub async fn probe_media_privacy_snapshot() -> MediaPrivacySnapshot {
     .await
     .unwrap_or_default();
 
-    let audio = AudioController::new(false);
-    let default_mic_muted = tokio::time::timeout(AUDIO_QUERY_TIMEOUT, audio.refresh_snapshot())
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .and_then(|s| s.active_source().map(|src| src.muted))
-        .unwrap_or(false);
-
     MediaPrivacySnapshot {
         cameras: sys_part.0,
         active_camera_holders: sys_part.1,
         active_mic_streams: sys_part.2,
-        default_mic_muted,
         uvcvideo_loaded: sys_part.3,
         camera_blocked_persistent: sys_part.4,
     }

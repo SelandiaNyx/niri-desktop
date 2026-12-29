@@ -18,22 +18,19 @@ mod wiring;
 #[cfg(test)]
 mod tests;
 
+use super::super::routing_action::AudioDispatch;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
+use niridesk_sys::audio::AudioAction;
 
+use self::device_rows::ROUTING_COLUMN_MIN_WIDTH;
+use self::sanitize::{MIC_MAX_PERCENT, clamp_level_percent, master_max_percent};
+use self::weak_handles::WeakRoutingWidgets;
+use self::wiring::{wire_mute, wire_overamp_switch, wire_refresh_button, wire_snapshot_listener};
 use super::super::{
     AudioDomainShared, MuteKind, apply_mute_and_overamp_visuals, build_icon_pill,
     build_mute_button, set_switch_pointer,
-};
-use self::device_rows::ROUTING_COLUMN_MIN_WIDTH;
-use self::sanitize::{
-    MASTER_BASE_MAX_PERCENT, MIC_MAX_PERCENT, clamp_level_percent, master_max_percent,
-};
-use self::weak_handles::WeakRoutingWidgets;
-use self::wiring::{
-    wire_master_controls, wire_mic_controls, wire_overamp_switch, wire_refresh_button,
-    wire_snapshot_listener,
 };
 use crate::domains::{
     DomainCoordinator, append_tile_to_grid, build_group_label, build_list, build_section_card,
@@ -55,11 +52,8 @@ pub(in crate::domains::audio_capture) fn build_devices_routing_card(
     let raw_active_vol = initial
         .audio_snapshot
         .active_sink()
-        .map_or(initial.shell_snapshot.audio_volume_percent, |s| {
-            s.volume_percent
-        });
-    let init_overamp =
-        initial.audio_snapshot.overamp_enabled || raw_active_vol > MASTER_BASE_MAX_PERCENT;
+        .map_or(0, |s| s.volume_percent);
+    let init_overamp = runtime.audio.is_overamp_enabled();
     let init_max_pct = master_max_percent(init_overamp);
     let active_vol = clamp_level_percent(f64::from(raw_active_vol), init_max_pct);
     let init_muted = initial
@@ -77,18 +71,14 @@ pub(in crate::domains::audio_capture) fn build_devices_routing_card(
     );
 
     let overamp_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let overamp_lbl = gtk4::Label::new(Some(tr(
-        loc,
-        "150% 音量增益",
-        "150% Over-Amplification",
-    )));
+    let overamp_lbl = gtk4::Label::new(Some(tr(loc, "150% 音量增益", "150% Over-Amplification")));
     overamp_lbl.add_css_class("nd-caption");
     let overamp_switch = gtk4::Switch::builder()
         .active(init_overamp)
         .valign(gtk4::Align::Center)
         .build();
     overamp_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        overamp_lbl.upcast_ref(),
+        overamp_lbl.upcast_ref()
     ])]);
     overamp_switch.set_tooltip_text(Some(tr(
         loc,
@@ -169,7 +159,7 @@ pub(in crate::domains::audio_capture) fn build_devices_routing_card(
 
     // Microphone Input level row & sources list
     let active_src = initial.audio_snapshot.active_source();
-    let raw_mic_vol = active_src.map_or(MASTER_BASE_MAX_PERCENT, |s| s.volume_percent);
+    let raw_mic_vol = active_src.map_or(0, |s| s.volume_percent);
     let init_mic_vol = clamp_level_percent(f64::from(raw_mic_vol), MIC_MAX_PERCENT);
     let init_mic_muted = active_src.is_some_and(|s| s.muted);
 
@@ -250,19 +240,14 @@ pub(in crate::domains::audio_capture) fn build_devices_routing_card(
         &sinks_list_box,
         &sources_list_box,
     );
-    wire_snapshot_listener(shared, weak, runtime, loc);
-    wire_overamp_switch(&overamp_switch, &vol_adj, shared, runtime);
-    wire_master_controls(
-        &mute_btn,
-        &vol_scale,
-        &vol_readout,
-        &overamp_switch,
-        coord,
-        shared,
-        runtime,
-    );
-    wire_mic_controls(&mic_mute_btn, &mic_scale, &mic_readout, coord, shared, runtime);
-    wire_refresh_button(&refresh_btn, coord, shared, runtime);
+    let dispatch = AudioDispatch::new(shared, runtime, coord, loc);
+    wire_overamp_switch(&overamp_switch, &vol_adj, shared, runtime, coord, loc);
+    dispatch.wire_level(&vol_scale, &vol_readout, AudioAction::OutputVolume);
+    dispatch.wire_level(&mic_scale, &mic_readout, AudioAction::InputVolume);
+    wire_mute(&mute_btn, &dispatch, false);
+    wire_mute(&mic_mute_btn, &dispatch, true);
+    wire_snapshot_listener(shared, weak, dispatch, loc);
+    wire_refresh_button(&refresh_btn, coord, shared, runtime, loc);
 
     out_card
 }

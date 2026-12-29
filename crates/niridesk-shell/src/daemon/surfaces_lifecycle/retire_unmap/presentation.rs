@@ -73,7 +73,7 @@ impl ShellCoordinator {
             surf.set_input_region(None);
         }
         let was_visible = win.is_visible();
-        if gtk4_layer_shell::is_supported() {
+        if crate::wayland_bridge::layer_shell_supported() {
             if !was_visible {
                 self.pending_kb_modes.remove(key);
                 if win.keyboard_mode() != kb_mode {
@@ -94,7 +94,7 @@ impl ShellCoordinator {
             // calling `win.present()` on a layer-shell surface triggers GTK4's synchronous
             // `xdg_activation_v1` `wl_display_dispatch_queue()` roundtrip (`serial=0`), which can
             // deadlock indefinitely waiting on `xdg_activation_token_v1.done` (GTK 4.24 + Niri 26.04).
-            if kb_mode == KeyboardMode::Exclusive && !gtk4_layer_shell::is_supported() {
+            if kb_mode == KeyboardMode::Exclusive && !crate::wayland_bridge::layer_shell_supported() {
                 win.present();
             }
             // Only queue a draw on the hidden -> visible transition; already-mapped surfaces
@@ -107,7 +107,7 @@ impl ShellCoordinator {
         // A manual drain (e.g. switching to Studio) supersedes the queued
         // callback. The scheduled path removes its own handle before entering.
         crate::daemon::remove_source_if_live(&mut self.kb_flush_timer);
-        if !gtk4_layer_shell::is_supported() {
+        if !crate::wayland_bridge::layer_shell_supported() {
             self.pending_kb_modes.clear();
             return;
         }
@@ -182,7 +182,7 @@ impl ShellCoordinator {
         self.record_surface_transition();
         let next_seq = next_surface_seq(self.surface_unmap_seq.get(key).copied());
         self.surface_unmap_seq.insert(key, next_seq);
-        if gtk4_layer_shell::is_supported() {
+        if crate::wayland_bridge::layer_shell_supported() {
             self.pending_kb_modes
                 .insert(key, (win.clone(), KeyboardMode::None));
         }

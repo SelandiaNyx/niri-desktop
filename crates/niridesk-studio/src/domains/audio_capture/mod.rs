@@ -32,6 +32,7 @@ pub(super) use guard_review::review_home_usb;
 mod media_privacy_ui;
 mod mixer_guard;
 mod ocr_colors;
+mod routing_action;
 mod row_helpers;
 mod screencast_control;
 mod shared_state;

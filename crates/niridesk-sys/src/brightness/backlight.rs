@@ -59,7 +59,7 @@ pub fn detect_brightness_backend() -> BrightnessBackend {
     BrightnessBackend::Unavailable
 }
 
-fn detect_sysfs_backlight(backlight_root: &Path) -> Option<BrightnessBackend> {
+pub(super) fn detect_sysfs_backlight(backlight_root: &Path) -> Option<BrightnessBackend> {
     let entries = fs::read_dir(backlight_root).ok()?;
     let mut best: Option<(u64, String, PathBuf)> = None;
 
@@ -69,11 +69,14 @@ fn detect_sysfs_backlight(backlight_root: &Path) -> Option<BrightnessBackend> {
         if name.is_empty() || name == "." || name == ".." || name.contains('/') {
             continue;
         }
-        let max_raw =
-            crate::fs_safe::read_string_bounded_strict(&dir.join("max_brightness"), 4 * 1024, false)
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(0);
+        let max_raw = crate::fs_safe::read_string_bounded_strict(
+            &dir.join("max_brightness"),
+            4 * 1024,
+            false,
+        )
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
         if max_raw == 0 {
             continue;
         }
@@ -276,7 +279,10 @@ pub fn write_hardware_brightness_blocking(
             match write_backlight_attr(&sysfs_dir.join("brightness"), &raw.to_string()) {
                 Ok(()) => Ok(()),
                 Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                    write_backlight_via_logind_blocking(device_name, raw.min(u32::MAX as u64) as u32)
+                    write_backlight_via_logind_blocking(
+                        device_name,
+                        raw.min(u32::MAX as u64) as u32,
+                    )
                 }
                 Err(err) => Err(err.into()),
             }

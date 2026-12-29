@@ -14,7 +14,7 @@
 //! ## Safety & GTK4 Invariants
 //! - Deferred `unparent()` via `glib::idle_add_local_once` keeps closing popovers out of
 //!   synchronous hide/crossing dispatch to avoid GTK4 `GDK_IS_SURFACE` assertions (GTK #5844).
-//! - Always verifies `gtk4_layer_shell::is_supported()` so offscreen unit tests remain safe.
+//! - Always verifies `crate::wayland_bridge::layer_shell_supported()` so offscreen unit tests remain safe.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -38,7 +38,7 @@ pub(in crate::surfaces) type ActiveRailPopoverSlot =
 /// restoring `KeyboardMode::None` on the previous owning island window.
 pub(in crate::surfaces) fn retire_existing_popover(slot: &ActiveRailPopoverSlot) {
     if let Some((old, old_win)) = slot.borrow_mut().take() {
-        if gtk4_layer_shell::is_supported() && old_win.keyboard_mode() != KeyboardMode::None {
+        if crate::wayland_bridge::layer_shell_supported() && old_win.keyboard_mode() != KeyboardMode::None {
             old_win.set_keyboard_mode(KeyboardMode::None);
         }
         old.popdown();
@@ -75,7 +75,7 @@ pub(in crate::surfaces) fn present_rail_popover(
                 .is_some_and(|(cur, _)| cur == pop);
             if matches_self {
                 let _prev = slot_cleanup.borrow_mut().take();
-                if gtk4_layer_shell::is_supported()
+                if crate::wayland_bridge::layer_shell_supported()
                     && let Some(win) = win_weak.upgrade()
                     && win.keyboard_mode() != KeyboardMode::None
                 {
@@ -94,7 +94,7 @@ pub(in crate::surfaces) fn present_rail_popover(
         });
     });
     *slot.borrow_mut() = Some((popover.clone(), rail_window.clone()));
-    if gtk4_layer_shell::is_supported() && rail_window.keyboard_mode() != KeyboardMode::OnDemand {
+    if crate::wayland_bridge::layer_shell_supported() && rail_window.keyboard_mode() != KeyboardMode::OnDemand {
         rail_window.set_keyboard_mode(KeyboardMode::OnDemand);
     }
     popover.popup();

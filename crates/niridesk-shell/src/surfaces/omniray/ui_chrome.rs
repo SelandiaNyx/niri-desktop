@@ -60,7 +60,7 @@ pub(super) fn build_omniray_chrome(
         KeyboardMode::Exclusive,
     );
 
-    if gtk4_layer_shell::is_supported() {
+    if crate::wayland_bridge::layer_shell_supported() {
         // Ignore Left/Right rail exclusive zones so Omni-Ray stays centered on the full monitor;
         // vertical clearance below a visible Top rail is applied via Edge::Top margin.
         let rail_ez = compute_rail_exclusive_zone_px(

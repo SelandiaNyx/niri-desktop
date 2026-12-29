@@ -43,7 +43,7 @@ impl RailTooltipSurface {
             KeyboardMode::None,
         );
         install_click_through_guard(&window);
-        if gtk4_layer_shell::is_supported() {
+        if crate::wayland_bridge::layer_shell_supported() {
             window.set_exclusive_zone(0);
         }
         window.set_can_target(false);

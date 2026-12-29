@@ -23,6 +23,33 @@ const ALL_BIDI_17: [char; 17] = [
 ];
 
 #[test]
+fn audio_queue_is_not_a_mute_confirmation_and_failures_are_localized() {
+    for locale in [UiLocale::ZhCn, UiLocale::EnUs] {
+        let queued = localize_ack_message("audio_change_queued", locale);
+        assert!(queued.contains("待确认") || queued.contains("pending"));
+        assert!(!queued.contains("已静音") && !queued.contains("muted"));
+        for code in [
+            "audio_no_input",
+            "audio_no_output",
+            "audio_read_only",
+            "audio_target_changed",
+            "audio_unavailable",
+        ] {
+            let text = format_response_human(
+                &DaemonResponse::Error {
+                    code: ErrorCode::SubsystemUnavailable,
+                    message: code.into(),
+                },
+                locale,
+                Duration::ZERO,
+            );
+            assert!(!text.contains(code));
+            assert!(validate_single_language_copy(locale, &text).is_ok());
+        }
+    }
+}
+
+#[test]
 fn cast_status_formats_idle_and_active_streams_single_language() {
     let cases = [
         (

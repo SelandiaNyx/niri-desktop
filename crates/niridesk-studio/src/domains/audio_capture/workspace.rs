@@ -68,24 +68,17 @@ fn attach_audio_subscription(
         }
     });
 
-    let (tx_ui, mut rx_ui) = tokio::sync::mpsc::unbounded_channel::<AudioSnapshot>();
-    runtime.tokio_rt.spawn(async move {
-        while rx.changed().await.is_ok() {
-            let snap = rx.borrow_and_update().clone();
-            if tx_ui.send(snap).is_err() {
-                break;
-            }
-        }
-    });
-
+    // Consume the watch directly. A busy GTK loop needs only the newest
+    // snapshot, never an unbounded queue of obsolete device inventories.
     let scroller_weak = outer_scroller.downgrade();
     let sub_keep = Rc::clone(&sub_slot);
     glib::MainContext::default().spawn_local(async move {
         let _keep_sub_alive = sub_keep;
-        while let Some(snap) = rx_ui.recv().await {
+        while rx.changed().await.is_ok() {
             if scroller_weak.upgrade().is_none() {
                 break;
             }
+            let snap = rx.borrow_and_update().clone();
             shared.apply_snapshot(&snap);
         }
     });
@@ -100,12 +93,12 @@ pub fn build_audio_capture_domain(
     let loc = runtime.theme_state.borrow().locale;
 
     let pa_ver = pulse_library_version();
-    let active_vol = initial
-        .audio_snapshot
-        .active_sink()
-        .map_or(initial.shell_snapshot.audio_volume_percent, |s| {
-            s.volume_percent
-        });
+    let audio_status = |snap: &AudioSnapshot| {
+        snap.active_sink().map_or_else(
+            || "—".to_string(),
+            |s| format_audio_context_badge(s.volume_percent),
+        )
+    };
 
     let (devices_scroller, devices_page) = create_subtab_scroller();
     let (mixer_scroller, mixer_page) = create_subtab_scroller();
@@ -139,7 +132,7 @@ pub fn build_audio_capture_domain(
             ocr_scroller.clone().upcast::<gtk4::Widget>(),
         ),
     ];
-    let frame = build_domain_frame(&format_audio_context_badge(active_vol), &subtabs, coord);
+    let frame = build_domain_frame(&audio_status(&initial.audio_snapshot), &subtabs, coord);
     let outer_scroller = frame.outer_scroller;
     let pane = frame.pane;
     let hero_badge = frame.status_badge;
@@ -224,7 +217,7 @@ pub fn build_audio_capture_domain(
     );
     capture_page.append(&cast_card);
 
-    let privacy_card = media_privacy_ui::build_media_privacy_card(runtime, coord, loc);
+    let privacy_card = media_privacy_ui::build_media_privacy_card(runtime, coord, &shared, loc);
     coord.register_card_in_subtab(
         "audio-privacy-shield",
         &pane.switch_to,
@@ -249,10 +242,8 @@ pub fn build_audio_capture_domain(
     {
         let hb_weak = hero_badge.downgrade();
         shared.on_snapshot(Rc::new(move |snap: &AudioSnapshot| {
-            if let Some(sink) = snap.active_sink()
-                && let Some(hb) = hb_weak.upgrade()
-            {
-                hb.set_text(&format_audio_context_badge(sink.volume_percent));
+            if let Some(hb) = hb_weak.upgrade() {
+                hb.set_text(&audio_status(snap));
             }
         }));
     }

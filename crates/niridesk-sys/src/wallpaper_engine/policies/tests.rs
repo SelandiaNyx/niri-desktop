@@ -102,6 +102,16 @@ fn smart_occlusion_and_smart_audio_mute_decisions_are_accurate() {
         muted: false,
         corked: false,
     };
+    assert!(!is_wallpaper_sink_input(&wp_stream, None));
+    assert!(!is_wallpaper_sink_input(&wp_stream, Some(778)));
+    assert!(should_auto_mute_wallpaper(
+        false,
+        true,
+        PerfMode::Balanced,
+        true,
+        std::slice::from_ref(&wp_stream),
+        Some(778),
+    ));
     assert!(!should_auto_mute_wallpaper(
         false,
         true,

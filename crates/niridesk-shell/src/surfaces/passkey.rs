@@ -85,7 +85,7 @@ impl PasskeyPromptSurface {
             KeyboardMode::Exclusive,
         );
 
-        if gtk4_layer_shell::is_supported() {
+        if crate::wayland_bridge::layer_shell_supported() {
             window.set_exclusive_zone(-1);
             for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
                 window.set_anchor(edge, true);

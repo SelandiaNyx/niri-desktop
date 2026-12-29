@@ -25,15 +25,16 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
+use super::audio_targets::Targets;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
+use niridesk_sys::audio::AudioAction;
 use niridesk_sys::{AudioController, SinkInfo, SinkInputInfo};
-use tokio::sync::mpsc::UnboundedSender;
 
 use super::audio_brightness::{DECK_VOL_MAX_PCT, clamp_deck_volume_pct};
 use super::{set_accessible_tooltip, set_active_class};
-use crate::state::{ShellModel, UiEvent};
+use crate::state::ShellModel;
 use crate::surfaces::clear_box_children;
 use crate::surfaces::mpris_shared::sanitize_mpris_text;
 
@@ -56,19 +57,18 @@ pub(super) struct PerAppMixerSection {
     rows: RefCell<HashMap<u32, StreamRowWidgets>>,
     structure_sig: Cell<u64>,
     suppress_signals: Rc<Cell<bool>>,
-    ui_tx: UnboundedSender<UiEvent>,
+    targets: Targets,
 }
 
 impl PerAppMixerSection {
-    pub(super) fn build(
-        model: &ShellModel,
-        ui_tx: UnboundedSender<UiEvent>,
-    ) -> Self {
+    pub(super) fn build(model: &ShellModel, targets: Targets) -> Self {
         let loc = model.locale();
         let rev_dur = if model.theme.reduced_motion { 0 } else { 150 };
 
-        let expand_btn =
-            gtk4::Button::with_label(&format_mixer_toggle_label(model.audio.sink_inputs.len(), loc));
+        let expand_btn = gtk4::Button::with_label(&format_mixer_toggle_label(
+            model.audio.sink_inputs.len(),
+            loc,
+        ));
         expand_btn.add_css_class("nd-chip");
         expand_btn.set_cursor_from_name(Some("pointer"));
         expand_btn.update_state(&[gtk4::accessible::State::Expanded(Some(false))]);
@@ -89,7 +89,7 @@ impl PerAppMixerSection {
             rows: RefCell::new(HashMap::new()),
             structure_sig: Cell::new(0),
             suppress_signals: Rc::new(Cell::new(false)),
-            ui_tx,
+            targets,
         }
     }
 
@@ -120,11 +120,7 @@ impl PerAppMixerSection {
             .set_label(&format_mixer_toggle_label(inputs.len(), loc));
         set_accessible_tooltip(
             &self.expand_btn,
-            tr(
-                loc,
-                "展开应用独立音量混音器",
-                "Toggle Per-App Volume Mixer",
-            ),
+            tr(loc, "展开应用独立音量混音器", "Toggle Per-App Volume Mixer"),
         );
 
         let rows = self.rows.borrow();
@@ -134,14 +130,27 @@ impl PerAppMixerSection {
                 continue;
             };
             let vol_pct = clamp_deck_volume_pct(f64::from(stream.volume_percent));
-            let ceil = if f64::from(vol_pct) > max_vol {
-                f64::from(DECK_VOL_MAX_PCT)
-            } else {
-                max_vol
-            };
-            row.scale.set_range(0.0, ceil);
-            row.scale.set_value(f64::from(vol_pct));
-            row.val_lbl.set_text(&format!("{vol_pct}%"));
+            row.scale.set_range(0.0, max_vol);
+            row.scale.set_sensitive(
+                self.targets
+                    .enabled(AudioAction::StreamVolume(stream.index, 0)),
+            );
+            row.mute_btn.set_sensitive(
+                self.targets
+                    .enabled(AudioAction::StreamMute(stream.index, false)),
+            );
+            if !row.scale.state_flags().contains(gtk4::StateFlags::ACTIVE) {
+                row.scale.set_value(f64::from(vol_pct));
+                let label = if model.ephemeral {
+                    format!("{vol_pct}%")
+                } else {
+                    model
+                        .audio
+                        .stream_level(stream.index)
+                        .map_or_else(|| "—".to_string(), |pct| format!("{pct}%"))
+                };
+                row.val_lbl.set_text(&label);
+            }
             row.mute_btn.set_icon_name(if stream.muted {
                 "audio-volume-muted-symbolic"
             } else {
@@ -151,7 +160,10 @@ impl PerAppMixerSection {
 
             let next_sink = AudioController::next_sink_for_input(sinks, stream.sink_index);
             *row.next_sink_name.borrow_mut() = next_sink.map(|s| s.name.clone());
-            row.move_btn.set_sensitive(next_sink.is_some());
+            row.move_btn.set_sensitive(next_sink.is_some_and(|sink| {
+                self.targets
+                    .enabled(AudioAction::MoveStream(stream.index, sink.name.clone()))
+            }));
         }
         self.suppress_signals.set(false);
     }
@@ -162,7 +174,13 @@ impl PerAppMixerSection {
 
         let inputs = &model.audio.sink_inputs;
         let sinks = &model.audio.sinks;
-        let sig = compute_mixer_structure_signature(inputs, sinks, model.audio.overamp_enabled, loc);
+        let mut hasher = DefaultHasher::new();
+        compute_mixer_structure_signature(inputs, sinks, model.audio.overamp_enabled, loc)
+            .hash(&mut hasher);
+        for stream in inputs.iter().take(16) {
+            model.audio.stream_identity(stream.index).hash(&mut hasher);
+        }
+        let sig = hasher.finish();
 
         if self.structure_sig.get() != sig {
             self.structure_sig.set(sig);
@@ -181,8 +199,14 @@ impl PerAppMixerSection {
             } else {
                 let mut rows_map = self.rows.borrow_mut();
                 for stream in inputs.iter().take(16) {
-                    let (row_box, widgets) =
-                        build_stream_row(stream, sinks, model.audio.overamp_enabled, loc, &self.suppress_signals, &self.ui_tx);
+                    let (row_box, widgets) = build_stream_row(
+                        stream,
+                        sinks,
+                        model.audio.overamp_enabled,
+                        loc,
+                        &self.suppress_signals,
+                        &self.targets,
+                    );
                     rows_map.insert(stream.index, widgets);
                     self.list_box.append(&row_box);
                 }
@@ -205,7 +229,7 @@ fn build_stream_row(
     overamp: bool,
     loc: UiLocale,
     suppress_signals: &Rc<Cell<bool>>,
-    ui_tx: &UnboundedSender<UiEvent>,
+    targets: &Targets,
 ) -> (gtk4::Box, StreamRowWidgets) {
     let row = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     row.add_css_class("nd-bento-card");
@@ -237,12 +261,9 @@ fn build_stream_row(
     mute_btn.add_css_class("nd-icon-btn");
     mute_btn.set_cursor_from_name(Some("pointer"));
     set_active_class(&mute_btn, stream.muted);
-    set_accessible_tooltip(
-        &mute_btn,
-        tr(loc, "切换应用静音", "Toggle App Mute"),
-    );
+    set_accessible_tooltip(&mute_btn, tr(loc, "切换应用静音", "Toggle App Mute"));
     {
-        let tx = ui_tx.clone();
+        let target = targets.clone();
         let sup = Rc::clone(suppress_signals);
         let idx = stream.index;
         mute_btn.connect_clicked(move |btn| {
@@ -250,10 +271,7 @@ fn build_stream_row(
                 return;
             }
             let next_muted = !btn.has_css_class("active");
-            let _ = tx.send(UiEvent::SetSinkInputMute {
-                stream_index: idx,
-                muted: next_muted,
-            });
+            target.submit(AudioAction::StreamMute(idx, next_muted));
         });
     }
 
@@ -263,20 +281,14 @@ fn build_stream_row(
     move_btn.add_css_class("nd-icon-btn");
     move_btn.set_cursor_from_name(Some("pointer"));
     move_btn.set_sensitive(next_sink.is_some());
-    set_accessible_tooltip(
-        &move_btn,
-        tr(loc, "切换输出设备", "Cycle Output Device"),
-    );
+    set_accessible_tooltip(&move_btn, tr(loc, "切换输出设备", "Cycle Output Device"));
     {
-        let tx = ui_tx.clone();
-        let target = Rc::clone(&next_sink_name);
+        let target = targets.clone();
+        let next = Rc::clone(&next_sink_name);
         let idx = stream.index;
         move_btn.connect_clicked(move |_| {
-            if let Some(sink_name) = target.borrow().clone() {
-                let _ = tx.send(UiEvent::MoveSinkInput {
-                    stream_index: idx,
-                    sink_name,
-                });
+            if let Some(sink_name) = next.borrow().clone() {
+                target.submit(AudioAction::MoveStream(idx, sink_name));
             }
         });
     }
@@ -288,7 +300,7 @@ fn build_stream_row(
 
     let bot = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let vol_pct = clamp_deck_volume_pct(f64::from(stream.volume_percent));
-    let max_vol = if overamp || vol_pct > 100 {
+    let max_vol = if overamp {
         f64::from(DECK_VOL_MAX_PCT)
     } else {
         100.0
@@ -300,22 +312,10 @@ fn build_stream_row(
     scale.set_cursor_from_name(Some("pointer"));
     scale.set_value(f64::from(vol_pct));
     set_accessible_tooltip(&scale, tr(loc, "应用音量", "Application Volume"));
-    {
-        let tx = ui_tx.clone();
-        let sup = Rc::clone(suppress_signals);
-        let idx = stream.index;
-        scale.connect_value_changed(move |sc| {
-            if sup.get() {
-                return;
-            }
-            let pct = clamp_deck_volume_pct(sc.value());
-            let _ = tx.send(UiEvent::SetSinkInputVolume {
-                stream_index: idx,
-                percent: pct,
-            });
-        });
-    }
-
+    let idx = stream.index;
+    targets.wire_level(&scale, suppress_signals, move |pct| {
+        AudioAction::StreamVolume(idx, pct)
+    });
     let val_lbl = gtk4::Label::new(Some(&format!("{vol_pct}%")));
     val_lbl.add_css_class("nd-telemetry-value");
     val_lbl.add_css_class("nd-caption");

@@ -12,6 +12,8 @@ pub(crate) mod endpoint;
 pub(crate) mod pulse_client;
 pub(crate) mod pulse_ffi;
 pub(crate) mod pulse_ops;
+mod routing;
+pub use routing::{AudioAction, AudioChange, AudioIssue, AudioOutcome, RouteCatalog};
 
 #[cfg(test)]
 mod tests;
@@ -89,6 +91,9 @@ pub struct SinkInputInfo {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioSnapshot {
+    /// Local transport identity is never accepted from persisted data.
+    #[serde(skip)]
+    pub routes: RouteCatalog,
     pub server_name: String,
     pub default_sink: Option<String>,
     pub default_source: Option<String>,
@@ -96,21 +101,4 @@ pub struct AudioSnapshot {
     pub sources: Vec<SourceInfo>,
     pub sink_inputs: Vec<SinkInputInfo>,
     pub overamp_enabled: bool,
-}
-
-impl AudioSnapshot {
-    pub fn active_sink(&self) -> Option<&SinkInfo> {
-        self.sinks
-            .iter()
-            .find(|s| s.is_default)
-            .or_else(|| self.sinks.first())
-    }
-
-    pub fn active_source(&self) -> Option<&SourceInfo> {
-        self.sources
-            .iter()
-            .find(|s| s.is_default && !s.is_monitor)
-            .or_else(|| self.sources.iter().find(|s| !s.is_monitor))
-            .or_else(|| self.sources.first())
-    }
 }

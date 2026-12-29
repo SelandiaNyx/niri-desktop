@@ -327,7 +327,7 @@ impl RailIslandHost {
                     win.set_default_size(def_w, def_h);
                 }
 
-                if gtk4_layer_shell::is_supported() {
+                if crate::wayland_bridge::layer_shell_supported() {
                     let (primary, opp, start_edge, end_edge) = match edge {
                         DockEdge::Left => (Edge::Left, Edge::Right, Edge::Top, Edge::Bottom),
                         DockEdge::Right => (Edge::Right, Edge::Left, Edge::Top, Edge::Bottom),
@@ -384,7 +384,7 @@ impl RailIslandHost {
                     if horizontal { 0 } else { rail_w },
                     if horizontal { rail_w } else { 0 },
                 );
-                if gtk4_layer_shell::is_supported() {
+                if crate::wayland_bridge::layer_shell_supported() {
                     let (a, b, c, off) = match edge {
                         DockEdge::Left => (Edge::Left, Edge::Top, Edge::Bottom, Edge::Right),
                         DockEdge::Right => (Edge::Right, Edge::Top, Edge::Bottom, Edge::Left),
@@ -408,7 +408,7 @@ impl RailIslandHost {
 
     /// Recompute `apps_window` and `telemetry_window` margins relative to `nav_window` and `end_window`.
     pub fn sync_dynamic_offsets(&self) {
-        if !self.active_style.get().is_floating() || !gtk4_layer_shell::is_supported() {
+        if !self.active_style.get().is_floating() || !crate::wayland_bridge::layer_shell_supported() {
             return;
         }
         let edge = self.active_edge.get();

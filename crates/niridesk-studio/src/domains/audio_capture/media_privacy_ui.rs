@@ -3,7 +3,7 @@
 //!
 //! - **What this file owns**:
 //!   - 2-column camera & microphone posture tile grid.
-//!   - One-click default microphone mute toggle button (`AudioController::set_source_mute`).
+//!   - One-click mute for the exact default microphone in the shared audio graph.
 //!   - Persistent `uvcvideo` camera block switch (`/etc/modprobe.d/98-niridesk-camera-block.conf`).
 //!   - Active camera/mic process holder list with `.nd-user-content` names.
 //! - **Explicitly does NOT own**: Mixer volumes/profiles (`devices_profiles.rs`) or screencast
@@ -24,6 +24,7 @@ use niridesk_sys::os_convergence::{
     MediaPrivacyKind, MediaPrivacySnapshot, probe_media_privacy_snapshot,
     set_camera_privacy_shield_via_polkit,
 };
+use niridesk_sys::{AudioSnapshot, audio::AudioAction};
 
 use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
@@ -100,6 +101,15 @@ fn format_privacy_error(raw: &str, loc: UiLocale) -> String {
     }
 }
 
+fn mic_status(loc: UiLocale, count: usize, snap: &AudioSnapshot) -> String {
+    let status = match snap.active_source().map(|source| source.muted) {
+        None => tr(loc, "无默认麦克风", "No default mic"),
+        Some(true) => tr(loc, "默认麦克风已静音", "Default mic muted"),
+        Some(false) => tr(loc, "默认麦克风未静音", "Default mic unmuted"),
+    };
+    format!("{count} {} · {status}", tr(loc, "条活跃", "active"))
+}
+
 fn make_stat_tile(title: &str, value: &str) -> (gtk4::Box, gtk4::Label) {
     let tile = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     tile.add_css_class("nd-tile");
@@ -120,20 +130,21 @@ fn make_stat_tile(title: &str, value: &str) -> (gtk4::Box, gtk4::Label) {
 pub(in crate::domains::audio_capture) fn build_media_privacy_card(
     runtime: &StudioRuntime,
     coord: &DomainCoordinator,
+    shared: &super::AudioDomainShared,
     loc: UiLocale,
 ) -> gtk4::Box {
     let (card, actions, body) = build_section_card(
         tr(loc, "麦克风与摄像头隐私护盾", "Mic & Camera Privacy Shield"),
         Some(tr(
             loc,
-            "实时审阅占用摄像头与麦克风的进程，提供一键静音与 uvcvideo 驱动级屏蔽。",
-            "Audit active camera and microphone holders, toggle global mic mute, and block uvcvideo via Polkit.",
+            "查看哪些进程在录音或使用摄像头。静音仅影响默认麦克风，其他输入设备仍可录音。",
+            "Review camera and recording activity. Muting applies only to the default microphone. Other inputs can still record.",
         )),
     );
 
     let refresh_btn = make_pill_button(tr(loc, "刷新", "Refresh"), false);
     let mic_mute_btn = make_pill_button(tr(loc, "静音麦克风", "Mute Mic"), false);
-    mic_mute_btn.set_sensitive(!runtime.read_only_mode);
+    mic_mute_btn.set_sensitive(false);
     actions.append(&refresh_btn);
     actions.append(&mic_mute_btn);
 
@@ -142,10 +153,7 @@ pub(in crate::domains::audio_capture) fn build_media_privacy_card(
         tr(loc, "V4L2 摄像头状态", "V4L2 Cameras"),
         tr(loc, "检测中…", "Probing…"),
     );
-    let (mic_tile, mic_val) = make_stat_tile(
-        tr(loc, "ALSA 录音通道", "Mic Capture"),
-        "—",
-    );
+    let (mic_tile, mic_val) = make_stat_tile(tr(loc, "ALSA 录音通道", "Mic Capture"), "—");
     append_tile_to_grid(&grid, &cam_tile, 150);
     append_tile_to_grid(&grid, &mic_tile, 150);
 
@@ -165,9 +173,9 @@ pub(in crate::domains::audio_capture) fn build_media_privacy_card(
         .sensitive(!runtime.read_only_mode)
         .build();
     set_pointer(&kill_sw);
-    kill_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        kill_row.title.upcast_ref()
-    ])]);
+    kill_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[kill_row
+        .title
+        .upcast_ref()])]);
     kill_row.trailing.append(&kill_sw);
     kill_list.append(&kill_row.root);
 
@@ -178,7 +186,31 @@ pub(in crate::domains::audio_capture) fn build_media_privacy_card(
     body.append(&holders_list);
 
     let suppress_sw = Rc::new(Cell::new(false));
-    let mic_muted_state = Rc::new(Cell::new(false));
+    let mic_count = Rc::new(Cell::new(0usize));
+    let dispatch = super::routing_action::AudioDispatch::new(shared, runtime, coord, loc);
+    {
+        let weak = mic_mute_btn.downgrade();
+        let value = mic_val.downgrade();
+        let count = Rc::clone(&mic_count);
+        let writable = dispatch.writable();
+        shared.on_snapshot(Rc::new(move |snap| {
+            if let Some(button) = weak.upgrade() {
+                button.set_sensitive(
+                    writable && snap.prepare_audio(AudioAction::ToggleInput).is_ok(),
+                );
+                button.set_label(match snap.active_source().map(|src| src.muted) {
+                    None => tr(loc, "无默认麦克风", "No default mic"),
+                    Some(true) => tr(loc, "取消静音", "Unmute Mic"),
+                    Some(false) => tr(loc, "静音麦克风", "Mute Mic"),
+                });
+            }
+            if let Some(value) = value.upgrade() {
+                value.set_text(&mic_status(loc, count.get(), snap));
+            }
+        }));
+    }
+    mic_mute_btn
+        .connect_clicked(move |_| dispatch.submit(dispatch.prepare(AudioAction::ToggleInput)));
 
     let do_refresh: Rc<dyn Fn()> = {
         let rt = runtime.clone();
@@ -189,165 +221,135 @@ pub(in crate::domains::audio_capture) fn build_media_privacy_card(
         let mv_w = mic_val.downgrade();
         let ksw_w = kill_sw.downgrade();
         let sup = Rc::clone(&suppress_sw);
-        let mm = Rc::clone(&mic_muted_state);
-        let mmb_w = mic_mute_btn.downgrade();
+        let current = shared.feed().current;
+        let seq = Rc::new(Cell::new(0u64));
         let hl_w = holders_list.downgrade();
         Rc::new(move || {
             let cv_d = cv_w.clone();
             let mv_d = mv_w.clone();
             let ksw_d = ksw_w.clone();
             let sup_d = Rc::clone(&sup);
-            let mm_d = Rc::clone(&mm);
-            let mmb_d = mmb_w.clone();
+            let current = Rc::clone(&current);
+            let count = Rc::clone(&mic_count);
+            let seq = Rc::clone(&seq);
+            let request = seq.get().wrapping_add(1);
+            seq.set(request);
             let hl_d = hl_w.clone();
-            cd.spawn_scoped(&rt, probe_media_privacy_snapshot(), move |snap: MediaPrivacySnapshot| {
-                let cam_txt = match loc {
-                    UiLocale::ZhCn => {
-                        if snap.camera_blocked_persistent {
-                            format!("已屏蔽 · {} 个占用", snap.active_camera_holders.len())
-                        } else {
-                            format!(
-                                "{} 台设备 · {} 个占用",
-                                snap.cameras.len(),
-                                snap.active_camera_holders.len()
-                            )
-                        }
+            cd.spawn_scoped(
+                &rt,
+                probe_media_privacy_snapshot(),
+                move |snap: MediaPrivacySnapshot| {
+                    if seq.get() != request {
+                        return;
                     }
-                    UiLocale::EnUs => {
-                        if snap.camera_blocked_persistent {
-                            format!("Blocked · {} active", snap.active_camera_holders.len())
-                        } else {
-                            format!(
-                                "{} detected · {} active",
-                                snap.cameras.len(),
-                                snap.active_camera_holders.len()
-                            )
-                        }
-                    }
-                };
-                if let Some(cv) = cv_d.upgrade() {
-                    cv.set_text(&cam_txt);
-                }
-
-                let mic_txt = match loc {
-                    UiLocale::ZhCn => format!(
-                        "{} 条活跃 · {}",
-                        snap.active_mic_streams.len(),
-                        if snap.default_mic_muted { "已静音" } else { "未静音" }
-                    ),
-                    UiLocale::EnUs => format!(
-                        "{} active · {}",
-                        snap.active_mic_streams.len(),
-                        if snap.default_mic_muted { "Muted" } else { "Live" }
-                    ),
-                };
-                if let Some(mv) = mv_d.upgrade() {
-                    mv.set_text(&mic_txt);
-                }
-
-                mm_d.set(snap.default_mic_muted);
-                if let Some(mmb) = mmb_d.upgrade() {
-                    mmb.set_label(if snap.default_mic_muted {
-                        tr(loc, "取消静音", "Unmute Mic")
-                    } else {
-                        tr(loc, "静音麦克风", "Mute Mic")
-                    });
-                }
-
-                if let Some(ksw) = ksw_d.upgrade() {
-                    sup_d.set(true);
-                    ksw.set_active(snap.camera_blocked_persistent);
-                    sup_d.set(false);
-                }
-
-                let Some(hl) = hl_d.upgrade() else {
-                    return;
-                };
-                clear_box_children(&hl);
-
-                let combined: Vec<_> = snap
-                    .active_camera_holders
-                    .iter()
-                    .chain(snap.active_mic_streams.iter())
-                    .collect();
-                if combined.is_empty() {
-                    hl.append(&build_empty_state(
-                        "security-high-symbolic",
-                        tr(loc, "当前无进程占用音视频设备", "No active camera or mic holders"),
-                        tr(loc, "麦克风与摄像头均处于空闲状态。", "All capture devices are currently idle."),
-                    ));
-                } else {
-                    for h in combined {
-                        let icon = match h.kind {
-                            MediaPrivacyKind::Camera => "camera-web-symbolic",
-                            MediaPrivacyKind::Microphone => "audio-input-microphone-symbolic",
-                        };
-                        let safe_comm = {
-                            let c = sanitize_privacy_text(&h.comm, MAX_HOLDER_LABEL_CHARS);
-                            if c.is_empty() {
-                                format!("pid-{}", h.pid)
+                    let cam_txt = match loc {
+                        UiLocale::ZhCn => {
+                            if snap.camera_blocked_persistent {
+                                format!("已屏蔽 · {} 个占用", snap.active_camera_holders.len())
                             } else {
-                                c
+                                format!(
+                                    "{} 台设备 · {} 个占用",
+                                    snap.cameras.len(),
+                                    snap.active_camera_holders.len()
+                                )
                             }
-                        };
-                        let safe_res = {
-                            let r = sanitize_privacy_text(&h.resource, MAX_HOLDER_LABEL_CHARS);
-                            if r.is_empty() { "—".to_string() } else { r }
-                        };
-                        let sub = format!("PID {} · {}", h.pid, safe_res);
-                        let row = build_list_row(Some(icon), &safe_comm, Some(&sub), false);
-                        row.title.add_css_class("nd-user-content");
-                        if let Some(sub) = &row.subtitle {
-                            sub.add_css_class("nd-user-content");
                         }
-                        let badge = gtk4::Label::new(None);
-                        badge.add_css_class("nd-badge");
-                        set_badge_state(
-                            &badge,
-                            BadgeKind::Warn,
-                            match h.kind {
-                                MediaPrivacyKind::Camera => tr(loc, "摄像头", "Camera"),
-                                MediaPrivacyKind::Microphone => tr(loc, "麦克风", "Mic"),
-                            },
-                        );
-                        row.trailing.append(&badge);
-                        hl.append(&row.root);
+                        UiLocale::EnUs => {
+                            if snap.camera_blocked_persistent {
+                                format!("Blocked · {} active", snap.active_camera_holders.len())
+                            } else {
+                                format!(
+                                    "{} detected · {} active",
+                                    snap.cameras.len(),
+                                    snap.active_camera_holders.len()
+                                )
+                            }
+                        }
+                    };
+                    if let Some(cv) = cv_d.upgrade() {
+                        cv.set_text(&cam_txt);
                     }
-                }
-            });
+
+                    count.set(snap.active_mic_streams.len());
+                    if let Some(mv) = mv_d.upgrade() {
+                        mv.set_text(&mic_status(loc, count.get(), &current.borrow()));
+                    }
+                    if let Some(ksw) = ksw_d.upgrade() {
+                        sup_d.set(true);
+                        ksw.set_active(snap.camera_blocked_persistent);
+                        sup_d.set(false);
+                    }
+
+                    let Some(hl) = hl_d.upgrade() else {
+                        return;
+                    };
+                    clear_box_children(&hl);
+
+                    let combined: Vec<_> = snap
+                        .active_camera_holders
+                        .iter()
+                        .chain(snap.active_mic_streams.iter())
+                        .collect();
+                    if combined.is_empty() {
+                        hl.append(&build_empty_state(
+                            "security-high-symbolic",
+                            tr(
+                                loc,
+                                "当前无进程占用音视频设备",
+                                "No active camera or mic holders",
+                            ),
+                            tr(
+                                loc,
+                                "麦克风与摄像头均处于空闲状态。",
+                                "All capture devices are currently idle.",
+                            ),
+                        ));
+                    } else {
+                        for h in combined {
+                            let icon = match h.kind {
+                                MediaPrivacyKind::Camera => "camera-web-symbolic",
+                                MediaPrivacyKind::Microphone => "audio-input-microphone-symbolic",
+                            };
+                            let safe_comm = {
+                                let c = sanitize_privacy_text(&h.comm, MAX_HOLDER_LABEL_CHARS);
+                                if c.is_empty() {
+                                    format!("pid-{}", h.pid)
+                                } else {
+                                    c
+                                }
+                            };
+                            let safe_res = {
+                                let r = sanitize_privacy_text(&h.resource, MAX_HOLDER_LABEL_CHARS);
+                                if r.is_empty() { "—".to_string() } else { r }
+                            };
+                            let sub = format!("PID {} · {}", h.pid, safe_res);
+                            let row = build_list_row(Some(icon), &safe_comm, Some(&sub), false);
+                            row.title.add_css_class("nd-user-content");
+                            if let Some(sub) = &row.subtitle {
+                                sub.add_css_class("nd-user-content");
+                            }
+                            let badge = gtk4::Label::new(None);
+                            badge.add_css_class("nd-badge");
+                            set_badge_state(
+                                &badge,
+                                BadgeKind::Warn,
+                                match h.kind {
+                                    MediaPrivacyKind::Camera => tr(loc, "摄像头", "Camera"),
+                                    MediaPrivacyKind::Microphone => tr(loc, "麦克风", "Mic"),
+                                },
+                            );
+                            row.trailing.append(&badge);
+                            hl.append(&row.root);
+                        }
+                    }
+                },
+            );
         })
     };
 
     {
         let rf = Rc::clone(&do_refresh);
         refresh_btn.connect_clicked(move |_| rf());
-    }
-    {
-        let rt = runtime.clone();
-        let cd = coord.clone();
-        let mm = Rc::clone(&mic_muted_state);
-        let rf = Rc::clone(&do_refresh);
-        mic_mute_btn.connect_clicked(move |_| {
-            let target = !mm.get();
-            let audio = rt.audio.clone();
-            let cd_end = cd.clone();
-            let rf_end = Rc::clone(&rf);
-            cd.spawn_scoped(
-                &rt,
-                async move { audio.set_source_mute(None, target).await },
-                move |res| match res {
-                    Ok(()) => {
-                        cd_end.toast(if target {
-                            tr(loc, "已静音默认麦克风。", "Default microphone muted.")
-                        } else {
-                            tr(loc, "已取消默认麦克风静音。", "Default microphone unmuted.")
-                        });
-                        rf_end();
-                    }
-                    Err(e) => cd_end.toast(&format_privacy_error(&e.to_string(), loc)),
-                },
-            );
-        });
     }
     {
         let rt = runtime.clone();
@@ -457,7 +459,9 @@ mod tests {
             assert!(empty.contains(fallback));
 
             let noisy = format_privacy_error("bad\u{2066}\n\x1bboom", loc);
-            assert!(!noisy.contains('\u{2066}') && !noisy.contains('\n') && !noisy.contains('\x1b'));
+            assert!(
+                !noisy.contains('\u{2066}') && !noisy.contains('\n') && !noisy.contains('\x1b')
+            );
         }
     }
 }

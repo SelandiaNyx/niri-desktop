@@ -77,7 +77,7 @@ pub fn resolve_primary_gdk_monitor(display: &gdk4::Display) -> Option<gdk4::Moni
 /// Safely rebind a Layer-Shell surface window onto `target` when `zwlr_layer_shell_v1` is active
 /// and the monitor binding actually changed, guarding against invalid monitors during hotplug.
 pub fn sync_window_monitor(window: &impl IsA<gtk4::Window>, target: Option<&gdk4::Monitor>) {
-    if !gtk4_layer_shell::is_supported() {
+    if !crate::wayland_bridge::layer_shell_supported() {
         return;
     }
     let Some(mon) = target.filter(|m| m.is_valid()) else {
@@ -112,7 +112,7 @@ pub fn init_layer_window(
     win.set_hide_on_close(true);
     win.add_css_class("nd-layer-transparent");
 
-    if gtk4_layer_shell::is_supported() {
+    if crate::wayland_bridge::layer_shell_supported() {
         win.init_layer_shell();
         super::frame_clock::complete_event_only_frames(win);
         win.set_namespace(Some(namespace));
@@ -143,7 +143,7 @@ pub fn anchor_flyout_for_kind_with_metrics(
     island_margin_px: i32,
     island_gap_px: i32,
 ) {
-    if !gtk4_layer_shell::is_supported() {
+    if !crate::wayland_bridge::layer_shell_supported() {
         return;
     }
     let win = window.as_ref();
@@ -230,7 +230,7 @@ pub fn anchor_flyout_for_kind_with_metrics(
 /// with `exclusive_zone = 0` so expanding never shifts tiled Niri windows and a `6px` bridge gap
 /// lets the pointer glide smoothly from the collapsed center pill into the expanded card.
 pub fn anchor_dynamic_island(window: &impl IsA<gtk4::Window>, rail_edge: DockEdge) {
-    if !gtk4_layer_shell::is_supported() {
+    if !crate::wayland_bridge::layer_shell_supported() {
         return;
     }
     let win = window.as_ref();
@@ -375,7 +375,7 @@ where
                 // Never call `win.present()` on a layer-shell surface: GTK4 requests an
                 // `xdg_activation_v1` token synchronously (`wl_display_dispatch_queue()`),
                 // risking an indefinite hang while `KeyboardMode::Exclusive` already grants focus.
-                if !gtk4_layer_shell::is_supported() {
+                if !crate::wayland_bridge::layer_shell_supported() {
                     win.present();
                 }
                 focus_layer_target(&t);

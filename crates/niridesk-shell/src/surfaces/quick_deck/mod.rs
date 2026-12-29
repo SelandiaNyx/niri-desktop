@@ -23,6 +23,7 @@
 //! compile untouched.
 
 mod audio_brightness;
+mod audio_targets;
 mod cast_strip;
 mod connectivity;
 pub(crate) mod focus_timer;

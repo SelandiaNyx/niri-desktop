@@ -11,7 +11,7 @@
 //!   releases every stored closure on `outer_scroller.connect_destroy` to break `Rc` cycles.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use gtk4::prelude::*;
 use niridesk_sys::AudioSnapshot;
@@ -25,9 +25,43 @@ pub(super) type RefreshHookSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 #[derive(Clone)]
 pub(in crate::domains) struct AudioDomainShared {
     pub suppress_feedback: Rc<Cell<bool>>,
+    current: Rc<RefCell<AudioSnapshot>>,
     pub snapshot_listeners: Rc<RefCell<Vec<SnapshotListener>>>,
     pub overamp_listeners: Rc<RefCell<Vec<OverampListener>>>,
     pub refresh_cards_hook: RefreshHookSlot,
+}
+
+/// Listeners can create rows with callbacks. Keep the registry weak in
+/// those callbacks to prevent a registry -> row factory -> registry cycle.
+#[derive(Clone)]
+pub(super) struct SnapshotFeed {
+    listeners: Weak<RefCell<Vec<SnapshotListener>>>,
+    pub current: Rc<RefCell<AudioSnapshot>>,
+    pub suppress: Rc<Cell<bool>>,
+}
+
+impl SnapshotFeed {
+    pub fn without_feedback(&self, update: impl FnOnce()) {
+        let _guard = SuppressFeedbackGuard::enter(&self.suppress);
+        update();
+    }
+    pub fn apply(&self, snap: &AudioSnapshot) {
+        let Some(registry) = self.listeners.upgrade() else {
+            return;
+        };
+        if snap.older_than(&self.current.borrow()) {
+            return;
+        }
+        self.current.replace(snap.clone());
+        let _guard = SuppressFeedbackGuard::enter(&self.suppress);
+        let listeners = registry.borrow().clone();
+        for cb in listeners {
+            if snap.older_than(&self.current.borrow()) {
+                break;
+            }
+            cb(snap);
+        }
+    }
 }
 
 /// RAII guard that sets `suppress_feedback` to `true` and restores its previous value on drop,
@@ -56,6 +90,7 @@ impl AudioDomainShared {
     pub(super) fn new() -> Self {
         Self {
             suppress_feedback: Rc::new(Cell::new(false)),
+            current: Rc::new(RefCell::new(AudioSnapshot::default())),
             snapshot_listeners: Rc::new(RefCell::new(Vec::new())),
             overamp_listeners: Rc::new(RefCell::new(Vec::new())),
             refresh_cards_hook: Rc::new(RefCell::new(None)),
@@ -71,14 +106,20 @@ impl AudioDomainShared {
     }
 
     pub fn apply_snapshot(&self, snap: &AudioSnapshot) {
-        // Guard against GTK signal feedback loops while programmatically syncing sliders/toggles;
-        // cloning the listener list ensures no RefCell borrow stays held during callbacks, and the
-        // RAII guard restores the prior flag even on re-entrant calls or panic unwinds.
-        let _guard = SuppressFeedbackGuard::enter(&self.suppress_feedback);
-        let listeners: Vec<SnapshotListener> = self.snapshot_listeners.borrow().clone();
-        for cb in listeners {
-            cb(snap);
+        self.feed().apply(snap);
+    }
+
+    pub(super) fn feed(&self) -> SnapshotFeed {
+        SnapshotFeed {
+            listeners: Rc::downgrade(&self.snapshot_listeners),
+            current: Rc::clone(&self.current),
+            suppress: Rc::clone(&self.suppress_feedback),
         }
+    }
+
+    pub(super) fn without_feedback(&self, update: impl FnOnce()) {
+        let _guard = SuppressFeedbackGuard::enter(&self.suppress_feedback);
+        update();
     }
 
     pub fn notify_overamp(&self, enabled: bool) {

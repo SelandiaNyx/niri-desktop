@@ -64,7 +64,7 @@ fn descriptor_name(fd: &OwnedFd) -> String {
     format!("/proc/self/fd/{}", fd.as_raw_fd())
 }
 
-fn pin(path: &Path, expected: (u64, u64)) -> io::Result<OwnedFd> {
+pub(super) fn pin(path: &Path, expected: (u64, u64)) -> io::Result<OwnedFd> {
     let file = File::from(fs::openat2(
         fs::CWD,
         path,

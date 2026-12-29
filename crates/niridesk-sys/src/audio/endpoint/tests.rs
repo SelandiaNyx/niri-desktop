@@ -55,11 +55,25 @@ fn sockets_held_only_by_the_service_manager_or_an_impostor_are_inactive() {
     assert!(discover(root, Protocol::Pulse, &path, uid.wrapping_add(1), |_| true).is_none());
     let lease = lookup().unwrap();
     assert!(lease.live(uid));
-    let pending = PulseAddress {
-        address: CString::new("unix:fixture").unwrap(),
-        lease: lease.clone(),
-    };
-    assert_eq!(pending.verified(), Some(c"unix:fixture"));
+    let pending = PulseAddress::from_lease(lease.clone()).unwrap();
+    let pinned = pending
+        .verified()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .strip_prefix("unix:")
+        .unwrap();
+    assert_eq!(id(&fs::metadata(pinned).unwrap()), lease.socket);
+    fs::rename(&path, root.join("old")).unwrap();
+    let _replacement =
+        UnixListener::bind(format!("/proc/self/fd/{}/s", handle.as_raw_fd())).unwrap();
+    assert_ne!(id(&fs::metadata(&path).unwrap()), lease.socket);
+    assert_eq!(id(&fs::metadata(pinned).unwrap()), lease.socket);
+    assert!(pending.verified().is_none());
+    assert!(PulseAddress::from_lease(lease.clone()).is_err());
+    fs::remove_file(&path).unwrap();
+    fs::rename(root.join("old"), &path).unwrap();
+    assert!(pending.verified().is_some());
     fs::remove_file(&fd).unwrap();
     symlink("socket:[8123]", &fd).unwrap();
     assert!(!lease.live(uid));

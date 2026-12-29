@@ -281,7 +281,7 @@ pub fn retire_and_destroy_transient_window(win: gtk4::Window) {
     win.set_opacity(0.0);
     // Backend support does not imply this particular window was initialized
     // as a layer surface. Ordinary GTK fallback windows have no layer role.
-    if gtk4_layer_shell::is_supported() && win.is_layer_window() {
+    if crate::wayland_bridge::layer_shell_supported() && win.is_layer_window() {
         win.set_keyboard_mode(KeyboardMode::None);
     }
     if let Some(surf) = win.surface() {
