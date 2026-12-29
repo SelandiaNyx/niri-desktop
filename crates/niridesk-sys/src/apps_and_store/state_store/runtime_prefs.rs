@@ -18,8 +18,10 @@ pub struct MigratedPerformanceState {
     pub mode: String,
     #[serde(default)]
     pub work_mode: String,
-    #[serde(default = "default_true")]
+    /// Opt-in only. An old file without this field does not authorize automatic holds.
+    #[serde(default)]
     pub auto_dynamic: bool,
+    /// Legacy field only. The compositor does not report the previous VRR policy.
     #[serde(default = "default_true")]
     pub gaming_vrr: bool,
     /// Legacy round-trip field only. Performance modes never touch the global audio buffer.
@@ -44,7 +46,7 @@ impl Default for MigratedPerformanceState {
         Self {
             mode: "balanced".into(),
             work_mode: "balanced".into(),
-            auto_dynamic: true,
+            auto_dynamic: false,
             gaming_vrr: true,
             gaming_low_latency_audio: false,
             gaming_auto_dnd: true,
@@ -57,6 +59,11 @@ impl Default for MigratedPerformanceState {
 
 impl MigratedPerformanceState {
     pub fn resolved_perf_mode(&self) -> PerfMode {
+        // Some older profiles only recorded their manual work mode.
+        // Never infer that automatic game switching was enabled.
+        if self.mode.is_empty() {
+            return self.resolved_work_mode();
+        }
         PerfMode::from_slug(&self.mode).unwrap_or(PerfMode::Balanced)
     }
 

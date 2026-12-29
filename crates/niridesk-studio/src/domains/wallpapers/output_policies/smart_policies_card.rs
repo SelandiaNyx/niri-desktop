@@ -5,7 +5,7 @@
 //! - **Explicitly does NOT own**: Multi-display assignment (`assignment_card.rs`) or row widgets.
 //! - **Fault-isolation boundary**: `read_only_mode` validates toggles without touching disk or IPC.
 
-use std::cell::RefCell;
+mod gaming;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,13 +14,11 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::{DaemonRequest, IpcClient, UiLocale};
 use niridesk_sys::WallpaperdClient;
-use niridesk_sys::apps_and_store::MigratedPerformanceState;
-use niridesk_sys::db::state_root_dir;
 
 use super::super::{WallpaperDomainShared, build_toggle_subcard};
 use super::helpers::sync_policy_status_badge;
 use crate::domains::{DomainCoordinator, build_list, build_section_card};
-use crate::runtime::{StudioInitialData, StudioRuntime, write_json_atomic};
+use crate::runtime::{StudioInitialData, StudioRuntime};
 
 pub(in crate::domains::wallpapers) fn build_smart_policies_card(
     runtime: &StudioRuntime,
@@ -161,11 +159,6 @@ pub(in crate::domains::wallpapers) fn build_smart_policies_card(
                 }
                 let _ = tokio::time::timeout(
                     Duration::from_millis(800),
-                    IpcClient::send_oneshot(&sock, DaemonRequest::ReloadPerformancePolicy),
-                )
-                .await;
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(800),
                     IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperReloadDisplay),
                 )
                 .await;
@@ -173,68 +166,7 @@ pub(in crate::domains::wallpapers) fn build_smart_policies_card(
         })
     };
 
-    // Persister for `performance.json` (`gaming_pause_wallpaper`, `gaming_mute_wallpaper`)
-    let perf_policy_state = Rc::new(RefCell::new((
-        initial.user_state.performance.gaming_pause_wallpaper,
-        initial.user_state.performance.gaming_mute_wallpaper,
-    )));
-    let fallback_perf = initial.user_state.performance.clone();
-    let persist_gaming_policies: Rc<dyn Fn()> = {
-        let rt = runtime.clone();
-        let p_ref = Rc::clone(&perf_policy_state);
-        let fb_perf = fallback_perf;
-        let coord_c = coord.clone();
-        Rc::new(move || {
-            if rt.read_only_mode {
-                coord_c.toast(tr(
-                    loc,
-                    "预览模式：已验证游戏模式壁纸策略。",
-                    "Preview mode: gaming wallpaper policy verified.",
-                ));
-                return;
-            }
-            let (g_pause, g_mute) = *p_ref.borrow();
-            let lock = Arc::clone(&rt.perf_write_lock);
-            let orch = Arc::clone(&rt.perf_orchestrator);
-            let sock = rt.socket_path.clone();
-            let fb = fb_perf.clone();
-            rt.tokio_rt.spawn(async move {
-                {
-                    let _guard = lock.lock().await;
-                    let perf_path = state_root_dir().join("performance.json");
-                    let mut cfg: MigratedPerformanceState =
-                        niridesk_sys::fs_safe::read_string_bounded_strict(
-                            &perf_path,
-                            256 * 1024,
-                            true,
-                        )
-                        .ok()
-                        .and_then(|s| serde_json::from_str(&s).ok())
-                        .unwrap_or(fb);
-                    cfg.gaming_pause_wallpaper = g_pause;
-                    cfg.gaming_mute_wallpaper = g_mute;
-                    if let Err(err) = write_json_atomic(&perf_path, &cfg) {
-                        tracing::warn!(%err, "failed saving gaming wallpaper policies");
-                    }
-                }
-                {
-                    let mut og = orch.lock().await;
-                    og.policy.gaming_pause_wallpaper = g_pause;
-                    og.policy.gaming_mute_wallpaper = g_mute;
-                }
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(800),
-                    IpcClient::send_oneshot(&sock, DaemonRequest::ReloadPerformancePolicy),
-                )
-                .await;
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(800),
-                    IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperReloadDisplay),
-                )
-                .await;
-            });
-        })
-    };
+    gaming::wire(&pol_body, &gp_sw, &gm_sw, runtime, coord, loc);
 
     {
         let st_ref = Rc::clone(&shared.wp_state);
@@ -259,24 +191,6 @@ pub(in crate::domains::wallpapers) fn build_smart_policies_card(
         let save = Rc::clone(&persist_wp_policies);
         mute_sw.connect_state_set(move |_, active| {
             st_ref.borrow_mut().engine.auto_mute = active;
-            save();
-            glib::Propagation::Proceed
-        });
-    }
-    {
-        let p_ref = Rc::clone(&perf_policy_state);
-        let save = Rc::clone(&persist_gaming_policies);
-        gp_sw.connect_state_set(move |_, active| {
-            p_ref.borrow_mut().0 = active;
-            save();
-            glib::Propagation::Proceed
-        });
-    }
-    {
-        let p_ref = Rc::clone(&perf_policy_state);
-        let save = Rc::clone(&persist_gaming_policies);
-        gm_sw.connect_state_set(move |_, active| {
-            p_ref.borrow_mut().1 = active;
             save();
             glib::Propagation::Proceed
         });

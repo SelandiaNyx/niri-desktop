@@ -23,7 +23,7 @@ use niridesk_sys::{
     ConfigFilesManager, ConfigSnapshotMeta, ContainerVirtReport, CpuTopologyInfo, DefaultAppRole,
     DesktopAppEntry, DesktopSettingsKdl, GamingSchedulerStatus, HardwareMonitor, InputSettingsKdl,
     MangoHudStatus, NetworkStatus, NiriClient, NiriKeybind, NiriOutput, NiriSnapshotManager,
-    NotificationRule, PerfOrchestrator, PickedColorSwatch, ProcessEntry, ProcessSampler,
+    NotificationRule, PickedColorSwatch, ProcessEntry, ProcessSampler,
     RemoteSecurityReport, ScreenRecorderController, StorageOverview, SystemHealthAuditReport,
     SystemTelemetrySnapshot, UserCacheInspection, UserDesktopState, WallpaperBackendController,
     WallpaperLibrarySnapshot, WallpaperStateFile, WifiAccessPoint,
@@ -86,6 +86,7 @@ pub struct StudioRuntime {
     pub(crate) applications: Rc<Library>,
     pub read_only_mode: bool,
     pub theme_state: Rc<RefCell<ActiveThemeConfig>>,
+    pub(crate) appearance: Rc<crate::runtime::AppearanceEditor>,
     /// Keep a checked reverse action across card rebuilds in this window.
     /// No host metadata or authorization token is persisted to user JSON.
     pub(crate) hostname_history: Rc<identity::HostHistory>,
@@ -111,6 +112,7 @@ pub(crate) struct PreparedStudio {
     pub(super) read_only_mode: bool,
     pub(super) services: StudioServices,
     pub(super) theme: ActiveThemeConfig,
+    pub(super) appearance: Option<niridesk_sys::AppearanceDocument>,
     pub(super) initial: StudioInitialData,
 }
 
@@ -130,6 +132,7 @@ impl PreparedStudio {
             timezone_undo: Rc::default(),
             applications,
             read_only_mode: self.read_only_mode,
+            appearance: Rc::new(crate::runtime::AppearanceEditor::new(self.appearance,&self.theme)),
             theme_state: Rc::new(RefCell::new(self.theme)),
             services: Arc::new(self.services),
         };
@@ -158,7 +161,6 @@ pub struct StudioServices {
     pub process_sampler: Arc<Mutex<Option<ProcessSampler>>>,
     pub screen_recorder: Arc<tokio::sync::Mutex<ScreenRecorderController>>,
     pub wallpaper_ctrl: Arc<tokio::sync::Mutex<WallpaperBackendController>>,
-    pub perf_orchestrator: Arc<tokio::sync::Mutex<PerfOrchestrator>>,
     pub niri_root_config: PathBuf,
 }
 

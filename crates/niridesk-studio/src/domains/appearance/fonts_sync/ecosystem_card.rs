@@ -1,8 +1,6 @@
-//! Card `"appearance-ecosystem"` — 9-app cross-ecosystem atomic theme synchronization matrix.
-//!
-//! - **What this file owns**: Rendering the 9 target status chips, initial async probing, live
-//!   theme-change summary updates, and manual "Sync All Targets" action.
-//! - **Explicitly does NOT own**: Fonts/icons/cursor controls (`fonts_card.rs`, `fonts_actions.rs`).
+//! Read-only application theme inventory for the appearance-ecosystem card.
+//! Rechecking the targets must never publish files, including in a preview.
+//! Font and pointer controls have their own confirmation paths.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -30,12 +28,12 @@ pub(in crate::domains::appearance) fn build_ecosystem_sync_card(
         tr(loc, "跨生态应用主题同步", "Cross-Ecosystem Theme Sync"),
         Some(tr(
             loc,
-            "切换主题时自动原子更新以下 9 类桌面组件与终端应用配置，保留用户既有功能选项。",
-            "Switching themes atomically updates all 9 desktop toolkits and CLI applications while preserving user options.",
+            "切换桌面外观时不会改写应用配置。检查各项当前状态。",
+            "Changing desktop appearance leaves application settings untouched. Check their current status here.",
         )),
     );
 
-    let sync_now_btn = gtk4::Button::with_label(tr(loc, "立即重新同步", "Sync All Targets"));
+    let sync_now_btn = gtk4::Button::with_label(tr(loc, "重新检查", "Check Again"));
     sync_now_btn.add_css_class("nd-action-primary");
     set_pointer(&sync_now_btn);
     eco_actions.append(&sync_now_btn);
@@ -77,8 +75,8 @@ pub(in crate::domains::appearance) fn build_ecosystem_sync_card(
 
     let sync_status_lbl = gtk4::Label::new(Some(tr(
         loc,
-        "全部 9 项跨应用主题配置均处于实时联动状态。",
-        "All 9 ecosystem targets are linked for atomic live synchronization.",
+        "此检查只读取配置状态。",
+        "This check only reads configuration status.",
     )));
     sync_status_lbl.add_css_class("nd-caption");
     sync_status_lbl.set_halign(gtk4::Align::Start);
@@ -99,7 +97,7 @@ pub(in crate::domains::appearance) fn build_ecosystem_sync_card(
                             set_badge_state(
                                 lbl,
                                 BadgeKind::Ok,
-                                tr(cur_loc, "已同步", "Synced"),
+                                tr(cur_loc, "已检测", "Found"),
                             );
                             lbl.set_tooltip_text(Some(&path));
                         }
@@ -111,10 +109,10 @@ pub(in crate::domains::appearance) fn build_ecosystem_sync_card(
                             );
                             let tip = match cur_loc {
                                 UiLocale::ZhCn => {
-                                    format!("未检测到可执行文件，配置已写入：{path}")
+                                    format!("未检测到可执行文件，检查位置 {path}")
                                 }
                                 UiLocale::EnUs => {
-                                    format!("Application binary not found; config staged at {path}")
+                                    format!("Application binary not detected. Checked {path}")
                                 }
                             };
                             lbl.set_tooltip_text(Some(&tip));
@@ -170,81 +168,17 @@ pub(in crate::domains::appearance) fn build_ecosystem_sync_card(
     {
         let rt = runtime.clone();
         let coord_c = coord.clone();
-        let apply_fn = Rc::clone(&apply_eco_statuses);
-        let st_lbl = sync_status_lbl;
         sync_now_btn.connect_clicked(move |btn| {
-            let cfg = {
-                let mut guard = rt.theme_state.borrow_mut();
-                guard.recompute();
-                guard.clone()
-            };
-            let cur_loc = cfg.locale;
-            if rt.read_only_mode {
-                let msg = tr(
-                    cur_loc,
-                    "预览模式：已跳过写入跨生态主题配置。",
-                    "Preview mode: skipped writing cross-ecosystem target files.",
-                );
-                st_lbl.set_text(msg);
-                coord_c.toast(msg);
-                return;
-            }
             btn.set_sensitive(false);
-            let busy_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            let spinner = gtk4::Spinner::new();
-            spinner.start();
-            let busy_lbl = gtk4::Label::new(Some(tr(cur_loc, "正在同步…", "Syncing…")));
-            busy_box.append(&spinner);
-            busy_box.append(&busy_lbl);
-            btn.set_child(Some(&busy_box));
-
-            let btn_done = btn.clone();
-            let apply_done = Rc::clone(&apply_fn);
-            let st_done = st_lbl.clone();
-            let coord_done = coord_c.clone();
-            rt.sync_cross_app_themes_with_status(&cfg, move |statuses| {
-                btn_done.set_label(tr(cur_loc, "立即重新同步", "Sync All Targets"));
-                btn_done.set_sensitive(true);
-                let failed_cnt = statuses
-                    .iter()
-                    .filter(|(_, s)| matches!(s, EcoSyncState::Failed(_)))
-                    .count();
-                let not_installed_cnt = statuses
-                    .iter()
-                    .filter(|(_, s)| matches!(s, EcoSyncState::NotInstalled(_)))
-                    .count();
-                apply_done(statuses, cur_loc);
-                let msg = if failed_cnt > 0 {
-                    match cur_loc {
-                        UiLocale::ZhCn => {
-                            format!("跨生态主题同步完成，其中 {failed_cnt} 项写入失败。")
-                        }
-                        UiLocale::EnUs => {
-                            format!("Theme sync finished with {failed_cnt} failed target(s).")
-                        }
-                    }
-                } else if not_installed_cnt > 0 {
-                    match cur_loc {
-                        UiLocale::ZhCn => {
-                            format!("主题配置已写入（{not_installed_cnt} 项可选组件未安装）。")
-                        }
-                        UiLocale::EnUs => {
-                            format!("Theme configs synced ({not_installed_cnt} optional app(s) not installed).")
-                        }
-                    }
-                } else {
-                    tr(
-                        cur_loc,
-                        "已完成全部 9 项跨应用主题原子同步。",
-                        "Synchronized all 9 cross-ecosystem theme targets.",
-                    )
-                    .to_string()
-                };
-                st_done.set_text(&msg);
-                coord_done.toast(&msg);
+            let weak=btn.downgrade();
+            let done=Rc::clone(&apply_eco_statuses);
+            coord_c.spawn_scoped(&rt,StudioRuntime::probe_eco_targets_async(),move |statuses| {
+                if let Some(btn)=weak.upgrade() {
+                    btn.set_sensitive(true);
+                    done(statuses,loc);
+                }
             });
         });
     }
-
     eco_card
 }

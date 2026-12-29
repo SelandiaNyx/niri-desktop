@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Desktop preferences and power profiles
+
+- Appearance, night light and performance now keep independent undo histories. Editing a setting preserves schedules, manual additions and unrelated fields. Desktop startup and theme changes no longer write a batch of application files.
+- Studio shows the saved preference, active power profile and temporary game request separately. Focus changes can release an automatic request without resetting a manual selection.
+- Older or missing power services expose only verified actions. Temporary game requests leave refresh rate, kernel scheduling and audio buffers alone.
+
 ### Network connections and remote access
 
 - Select an active interface before changing DNS. Apply a preset for this connection or save it for the next one. Review the observed servers and undo the last verified change while the window remains open.

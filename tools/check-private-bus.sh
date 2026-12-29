@@ -19,7 +19,7 @@ base="/proc/$$/fd/$slot"
 [[ $work -ef $base ]]
 cleanup() {
     local file name
-    for name in dns-fixture session; do
+    for name in dns-fixture power-fixture session; do
         for file in bus bus.conf results; do
             if [[ -e $base/$name/$file ]]; then
                 unlink -- "$base/$name/$file"
@@ -54,6 +54,8 @@ EOF_BUS
         # refuse a production, session or system bus as their endpoint.
         command=(env "DBUS_SESSION_BUS_ADDRESS=unix:path=$base/no-session"
             "NIRIDESK_DNS_FIXTURE_BUS=unix:path=$target/bus")
+    elif [[ $group == power-fixture ]]; then
+        command=(env NIRIDESK_PRIVATE_PPD_TEST=1)
     else
         command=(env NIRIDESK_PRIVATE_LOGIN_TEST=1 NIRIDESK_PRIVATE_PERIPHERAL_TEST=1)
     fi
@@ -69,3 +71,8 @@ wire_tests session \
     system_ops::config_manager::login_power::runtime::tests::private_login_power_properties_require_the_expected_owner
 wire_tests dns-fixture \
     dbus_services::nm_settings::dns::bus::tests::private_bus_preserves_versions_and_never_reads_secrets_or_reconnects
+wire_tests power-fixture \
+    dbus_services::power_logind::power_profiles::tests::private_ppd_access_requires_unique_owner_readback_and_cookie \
+    dbus_services::power_logind::power_profiles::tests::private_ppd_policy_conflict_rollback_and_exact_undo \
+    dbus_services::power_logind::power_profiles::tests::private_ppd_manual_override_and_late_foreign_hold_take_priority \
+    dbus_services::power_logind::power_profiles::tests::private_ppd_legacy_endpoint_and_last_moment_competing_hold

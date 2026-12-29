@@ -42,14 +42,11 @@ pub(super) fn apply_post_import_sync(
     let new_cfg = ActiveThemeConfig::from_files(disk_state, app_file, lang_file, scale);
     *rt.theme_state.borrow_mut() = new_cfg.clone();
     coord.notify_theme_changed(&new_cfg);
-    rt.persist_and_broadcast_theme(&new_cfg);
+    rt.reload_saved_appearance();
     rt.send_daemon_ipc(DaemonRequest::ReloadPowerTimers);
     rt.send_daemon_ipc(DaemonRequest::ReloadPerformancePolicy);
     rt.send_daemon_ipc(DaemonRequest::ReloadNotificationRules);
-    rt.send_daemon_ipc(DaemonRequest::SetNightLight {
-        enabled: disk_state.night_light.enabled,
-        kelvin: Some(u32::from(disk_state.night_light.kelvin)),
-    });
+    rt.send_daemon_ipc(DaemonRequest::ReloadNightLight);
     if new_cfg.locale != prev_locale {
         coord.request_locale_switch(new_cfg.locale);
     }

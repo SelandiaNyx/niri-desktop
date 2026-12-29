@@ -1,27 +1,20 @@
-//! Wayland clipboard/idle daemons, `fs_safe` atomic `performance.json` persistence, and
+//! Wayland clipboard/idle daemons and
 //! `.desktop` directory mtime polling.
 //!
 //! # Responsibilities
 //! - Spawns Wayland clipboard (`ext-data-control-v1` / `zwlr-data-control-v1`) and idle watchers
 //!   (`ext-idle-notify-v1`).
-//! - Persists `performance.json` strictly via `niridesk_sys::fs_safe::atomic_write_bytes_strict`
-//!   (`O_CREAT | O_EXCL | O_NOFOLLOW`, `0o600`, `0o700` parent, `sync_all`, atomic rename).
 //! - Computes XDG `.desktop` directory mtimes for live Omni-Ray refresh.
 //!
 //! # Non-Responsibilities
 //! - Does NOT call Niri IPC actions directly (`niri_actions.rs`).
 
 use std::env;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 use std::sync::Arc;
 
-use niridesk_sys::fs_safe::atomic_write_bytes_strict;
-use niridesk_sys::{
-    LogindManager, NiriClient, PerfOrchestrator, UserDesktopState, load_user_desktop_state,
-    state_root_dir,
-};
+use niridesk_sys::{LogindManager, NiriClient, UserDesktopState};
 use niridesk_wayland::{
     ClipboardDaemonHandle, ClipboardEvent, IdleEvent, IdlePowerSchedule, IdleStage,
     IdleWatcherHandle,
@@ -31,7 +24,6 @@ use tokio::task::JoinHandle;
 
 use crate::state::{ClipboardBudget, SecretBytes, UiEvent};
 
-use super::super::file_mtime_if_changed;
 use super::super::launchers::SessionLockerHandle;
 
 pub(super) fn start_clipboard_daemon(
@@ -132,47 +124,6 @@ pub(super) fn start_idle_watcher(
     }
 }
 
-pub(super) fn persist_performance_json_to<T: serde::Serialize>(
-    path: &Path,
-    perf: &T,
-) -> io::Result<()> {
-    let mut json = serde_json::to_string_pretty(perf)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    json.push('\n');
-    atomic_write_bytes_strict(path, json.as_bytes(), 0o600, true)
-}
-
-pub(super) fn persist_performance_json<T: serde::Serialize>(perf: &T) {
-    let path = state_root_dir().join("performance.json");
-    if let Err(err) = persist_performance_json_to(&path, perf) {
-        tracing::warn!(error = %err, path = %path.display(), "failed to persist performance.json");
-    }
-}
-
-pub(super) async fn sync_perf_policy_from_disk_if_changed(
-    orch: &mut PerfOrchestrator,
-    gaming_mute_wallpaper: &mut bool,
-    gaming_pause_wallpaper: &mut bool,
-    last_mtime: &mut Option<SystemTime>,
-) {
-    let perf_path = state_root_dir().join("performance.json");
-    if !file_mtime_if_changed(&perf_path, last_mtime).await {
-        return;
-    }
-    let perf = tokio::task::spawn_blocking(|| load_user_desktop_state().performance)
-        .await
-        .unwrap_or_default();
-    orch.set_auto_enabled(perf.auto_dynamic);
-    orch.policy.work_mode = perf.resolved_work_mode();
-    orch.policy.gaming_vrr = perf.gaming_vrr;
-    orch.policy.gaming_auto_dnd = perf.gaming_auto_dnd;
-    orch.policy.gaming_mute_wallpaper = perf.gaming_mute_wallpaper;
-    orch.policy.gaming_pause_wallpaper = perf.gaming_pause_wallpaper;
-    orch.policy.custom_game_app_ids = perf.custom_game_app_ids;
-    *gaming_mute_wallpaper = perf.gaming_mute_wallpaper;
-    *gaming_pause_wallpaper = perf.gaming_pause_wallpaper;
-}
-
 pub(super) fn desktop_dir_mtimes() -> Vec<(PathBuf, Option<SystemTime>)> {
     let mut dirs = Vec::new();
     if let Some(data_home) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
@@ -209,41 +160,4 @@ pub(super) fn desktop_dir_mtimes() -> Vec<(PathBuf, Option<SystemTime>)> {
             (dir, mtime)
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-    use std::os::unix::fs::{PermissionsExt, symlink};
-
-    use super::persist_performance_json_to;
-
-    #[test]
-    fn persist_performance_json_to_enforces_0600_and_rejects_symlinks() {
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-perf-json-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("performance.json");
-        let payload = serde_json::json!({ "mode": "balanced", "auto_dynamic": true });
-
-        persist_performance_json_to(&target, &payload).expect("write performance.json");
-        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
-        let parsed: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
-        assert_eq!(parsed, payload);
-
-        let real = dir.join("real.json");
-        fs::write(&real, b"keep-me").unwrap();
-        let link = dir.join("link.json");
-        symlink(&real, &link).unwrap();
-        assert!(persist_performance_json_to(&link, &payload).is_err());
-        assert_eq!(fs::read(&real).unwrap(), b"keep-me");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
 }

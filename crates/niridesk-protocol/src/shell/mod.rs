@@ -10,10 +10,12 @@
 //! Does NOT own wire byte framing (`framing.rs`), Unix socket transport (`transport.rs`), or daemon handlers.
 //! Invariant: pure serializable types and slug/locale parsers with backward-compatible serde aliases.
 
+mod performance;
 mod rpc_messages;
 mod surfaces_and_snapshot;
 mod ui_enums;
 
+pub use self::performance::{PerformanceAction, PerformanceReview, PerformanceSettings, PerformanceUndo, PowerProfile, PowerStatus};
 pub use self::rpc_messages::{
     DaemonEvent, DaemonRequest, DaemonResponse, ErrorCode, RpcRequestEnvelope,
     RpcResponseEnvelope,

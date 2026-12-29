@@ -223,18 +223,8 @@ pub(super) fn wire_startup_signals_and_timers(
     };
 
     if !rc.borrow().model.ephemeral {
-        // Sync GTK/Portal/Browser/Neovim/Yazi themes with persisted `appearance.json` on boot.
-        let (boot_dark, boot_light) = crate::state::resolve_theme_pair_from_appearance(
-            &rc.borrow().model.user_state.appearance,
-        );
-        let boot_is_dark = rc.borrow().model.theme.mode.is_dark();
-        rc.borrow()
-            .backend
-            .send(BackendCommand::WriteCrossAppThemePair {
-                dark: Box::new(boot_dark),
-                light: Box::new(boot_light),
-                active_is_dark: boot_is_dark,
-            });
+        // Login itself does not authorize writes to application settings,
+        // GSettings or the compositor. Use the in-memory theme for surfaces.
         // Extract `init_wp` in its own statement so the temporary `RefCell` borrow
         // drops before `rc.borrow_mut()` (in Rust, temporaries in `if let` scrutinees
         // live across the entire `if let` block).

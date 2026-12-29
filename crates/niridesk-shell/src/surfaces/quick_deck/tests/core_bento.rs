@@ -301,7 +301,7 @@ fn quick_deck_deep_jump_buttons_close_deck_and_emit_valid_open_studio_card() {
             (
                 &deck.power_theme.perf_studio_btn,
                 StudioTab::PerformanceGaming,
-                "perf-scx-silicon",
+                "perf-modes",
             ),
             (
                 &deck.media_telemetry.tele_studio_btn,

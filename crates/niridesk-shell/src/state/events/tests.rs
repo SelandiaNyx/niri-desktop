@@ -415,10 +415,9 @@ fn backend_command_redaction_boundary_values_and_shutdown_channel() {
         BackendCommand::CancelPolkit {
             cookie: "ck-cancel".to_string(),
         },
-        BackendCommand::ApplyPerfMode {
-            mode: PerfMode::Performance,
-            auto_enabled: false,
-        },
+        BackendCommand::Performance(super::PerformanceRequest::new(
+            super::PerformanceOp::Set(PerfMode::Performance, Some(false)), None, true,
+        )),
     ];
     for c in &boundary_cmds {
         assert!(!format!("{c:?}").is_empty());

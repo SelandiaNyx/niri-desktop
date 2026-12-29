@@ -251,7 +251,7 @@ pub(in crate::domains::appearance) fn build_presets_card(
     sliders_row.append(&op_box);
     sliders_row.append(&fs_box);
     controls_list.append(&sliders_row);
-    preset_body.append(&controls_list);
+    super::append_controls(&preset_body, &controls_list, runtime, loc);
 
     // Live Typography, Action & Surface Elevation Preview Strip (single borderless `.nd-inset`)
     let preview_outer = gtk4::Box::new(gtk4::Orientation::Vertical, 6);

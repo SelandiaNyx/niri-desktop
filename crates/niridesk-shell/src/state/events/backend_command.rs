@@ -9,8 +9,7 @@
 //! - **Safety invariants**: Heavy payloads are boxed to bound enum stack size. `Debug` is safe
 //!   to format because Polkit passwords travel exclusively inside redacted [`SecretBytes`].
 
-use niridesk_design::ResolvedTheme;
-use niridesk_ipc::{MediaCommand, PerfMode, StudioTab};
+use niridesk_ipc::{MediaCommand, StudioTab};
 use niridesk_sys::{AiChatMessage, AiConnectionSettings, SniScrollOrientation};
 
 use super::types::{PowerActionKind, SecretBytes};
@@ -56,10 +55,7 @@ pub enum BackendCommand {
     },
     RefreshWirelessBatteries,
 
-    ApplyPerfMode {
-        mode: PerfMode,
-        auto_enabled: bool,
-    },
+    Performance(super::PerformanceRequest),
     SetIdleInhibited(bool),
     MediaControl(MediaCommand),
     RefreshMpris,
@@ -86,11 +82,6 @@ pub enum BackendCommand {
     },
     ClearWaylandClipboard,
 
-    WriteCrossAppThemePair {
-        dark: Box<ResolvedTheme>,
-        light: Box<ResolvedTheme>,
-        active_is_dark: bool,
-    },
     ReloadNiriConfig,
     ReloadPowerTimers,
     ReloadPerformancePolicy,

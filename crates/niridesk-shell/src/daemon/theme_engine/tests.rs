@@ -302,7 +302,7 @@ fn disk_reload_font_sync_persists_and_handles_unicode_whitespace_and_size_bounds
     appearance.mono_font = "\u{2003}JetBrainsMono Nerd Font\u{2002}".to_string();
     assert_eq!(resolve_font_overrides_from_appearance(&appearance), (None, None, None));
 
-    // `mono_size` inclusive range [6.0, 32.0], deadzone |sz - 11.5| <= 0.05, non-finite -> None.
+    // `mono_size` inclusive range [6.0, 48.0], deadzone |sz - 11.5| <= 0.05, non-finite -> None.
     for (sz, expected) in [
         (f64::NAN, None),
         (f64::INFINITY, None),
@@ -317,7 +317,7 @@ fn disk_reload_font_sync_persists_and_handles_unicode_whitespace_and_size_bounds
         (11.54, None),
         (11.56, Some(11.56)),
         (32.0, Some(32.0)),
-        (32.01, None),
+        (48.0, Some(48.0)), (48.01, None),
     ] {
         appearance.mono_size = sz;
         let (_, _, got) = resolve_font_overrides_from_appearance(&appearance);

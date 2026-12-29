@@ -17,6 +17,11 @@ pub(super) fn dispatch_perf_ipc(
     rc_coord: &Rc<RefCell<ShellCoordinator>>,
     ev: UiEvent,
 ) -> DaemonResponse {
+    if !rc_coord.borrow().model.ephemeral {
+        // A synchronous sub-dispatch cannot certify a live power
+        // change. Acknowledge only through handle_ipc_call.
+        return crate::state::PerformanceRequest::error("performance_requires_reply");
+    }
     handle_ui_event(rc_coord, ev);
     let guard = rc_coord.borrow();
     DaemonResponse::PerfState {
@@ -262,14 +267,10 @@ pub(super) fn handle_reload_power_timers(
 pub(super) fn handle_reload_performance_policy(
     rc_coord: &Rc<RefCell<ShellCoordinator>>,
 ) -> DaemonResponse {
-    let guard = rc_coord.borrow();
-    if !guard.model.ephemeral {
-        guard
-            .backend
-            .send(BackendCommand::ReloadPerformancePolicy);
-    }
-    DaemonResponse::Ack {
-        message: "performance policy reloaded".to_string(),
+    if rc_coord.borrow().model.ephemeral {
+        DaemonResponse::Ack { message: "performance_preview".into() }
+    } else {
+        crate::state::PerformanceRequest::error("performance_requires_reply")
     }
 }
 

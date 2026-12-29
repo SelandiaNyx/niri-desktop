@@ -1,251 +1,304 @@
-//! 4-stage `PerfOrchestrator` (`Eco`, `Balanced`, `Performance`, `Gaming`) and Auto-Gaming
-//! focused-window matcher.
-//!
-//! - **What this module owns**: `PerfPolicyConfig`, `PerfTransitionOutcome`,
-//!   `matches_gaming_window`, and `PerfOrchestrator` coordination across `PowerProfilesClient`,
-//!   Niri per-output VRR state (saving/restoring pre-gaming settings). Audio is independently managed.
-//! - **Explicitly does NOT own**: PPD D-Bus wire details (`power_profiles.rs`), `systemd-logind`
-//!   session/inhibitor management (`logind.rs`), or wallpaper/DND UI application (callers act on
-//!   the returned `PerfTransitionOutcome`).
-//! - **Degradation invariant**: Missing `ppd` / `niri` handles or failed external calls degrade
-//!   gracefully without aborting mode transitions; Wallpaper Engine (`steam_app_431960`) and
-//!   native wallpaper daemons are explicitly excluded from Auto-Gaming detection.
+//! Serialized profile requests and temporary game holds for one Shell.
+//! Disk preferences are distinct from a running service's active profile.
+//! Never set global VRR, audio or scheduler policy, and never replay a
+//! preference onto hardware merely because the Shell was restarted.
 
-use std::collections::HashMap;
+mod settings;
+#[cfg(test)]
+mod tests;
+mod transaction;
 
-use niridesk_ipc::PerfMode;
+use super::power_profiles::{Observation, PowerHold, PowerProfilesClient};
+use crate::niri::NiriWindow;
+use niridesk_ipc::{PerfMode, PerformanceReview, PowerProfile};
 use serde::{Deserialize, Serialize};
+pub(crate) use settings::PerformanceDocument;
+pub use settings::PerformanceWallpaper;
+use std::io;
+#[cfg(test)]
+use std::path::PathBuf;
 
-use super::power_profiles::PowerProfilesClient;
-use crate::niri::{NiriClient, NiriWindow};
+type Result<T> = std::result::Result<T, &'static str>;
+const CHANGED: &str = "performance_changed";
+const UNAVAILABLE: &str = "performance_unavailable";
+const UNKNOWN: &str = "performance_unconfirmed";
+const STORAGE: &str = "performance_preferences";
 
-/// User policy preferences backing `PerfOrchestrator` (compatible with `performance.json`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PerfPolicyConfig {
-    pub work_mode: PerfMode,
-    pub auto_dynamic: bool,
-    pub gaming_vrr: bool,
-    pub gaming_auto_dnd: bool,
-    pub gaming_mute_wallpaper: bool,
-    pub gaming_pause_wallpaper: bool,
-    pub custom_game_app_ids: Vec<String>,
+async fn disk<T: Send + 'static>(
+    job: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(job)
+        .await
+        .map_err(|_| STORAGE)?
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                CHANGED
+            } else {
+                STORAGE
+            }
+        })
 }
 
-impl Default for PerfPolicyConfig {
-    fn default() -> Self {
-        Self {
-            work_mode: PerfMode::Balanced,
-            auto_dynamic: true,
-            gaming_vrr: true,
-            gaming_auto_dnd: true,
-            gaming_mute_wallpaper: true,
-            gaming_pause_wallpaper: true,
-            custom_game_app_ids: Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A desktop projection after receipt of a real result. This is not an
+/// assertion that a saved profile is currently selected by the power service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PerfTransitionOutcome {
     pub mode: PerfMode,
-    pub auto_triggered: bool,
-    pub ppd_profile: String,
-    pub vrr_touched_outputs: Vec<String>,
-    pub recommended_dnd: Option<bool>,
+    pub auto_enabled: bool,
+    pub temporary_game: bool,
+    pub gaming_dnd: bool,
     pub pause_wallpaper: bool,
     pub mute_wallpaper: bool,
 }
 
-/// Match whether a focused Niri window is a game eligible for Auto-Gaming mode.
-/// Explicitly excludes `steam_app_431960` (Wallpaper Engine) so desktop wallpapers never trigger Gaming mode!
-pub fn matches_gaming_window(window: &NiriWindow, custom_app_ids: &[String]) -> bool {
-    let app_id = window.app_id.as_deref().unwrap_or("").trim();
-    let title = window.title.as_deref().unwrap_or("").trim();
-    if app_id.is_empty() && title.is_empty() {
+/// A focus hint may request an opt-in, user-level power hold. It is not
+/// process identity or authorization. A title, substring, .exe suffix or
+/// launcher name is insufficient even when a game-like title is displayed.
+pub fn matches_gaming_window(window: &NiriWindow, custom: &[String]) -> bool {
+    let Some(app) = window.app_id.as_deref() else {
         return false;
-    }
-
-    let app_lower = app_id.to_lowercase();
-    // Never classify Wallpaper Engine (`steam_app_431960` / `linux-wallpaperengine`),
-    // native `niridesk-wallpaperd`, `mpvpaper`, or Steam client UI as an active game!
-    if app_lower == "steam"
-        || app_lower == "steam_app_431960"
-        || app_lower.contains("wallpaperengine")
-        || app_lower.contains("niridesk-wallpaperd")
-        || app_lower == "niridesk-wallpaper"
-        || app_lower.contains("mpvpaper")
+    };
+    if !window.is_focused
+        || app.is_empty()
+        || app.len() > 256
+        || app.trim() != app
+        || app.chars().any(char::is_control)
     {
         return false;
     }
-
-    if custom_app_ids.iter().any(|rule| {
-        let trimmed = rule.trim();
-        !trimmed.is_empty() && app_lower.contains(&trimmed.to_lowercase())
-    }) {
-        return true;
-    }
-
-    if app_lower.starts_with("steam_app_")
-        || app_lower.starts_with("steam_proton")
-        || app_lower == "gamescope"
-        || app_lower == "cs2"
-        || app_lower == "dota2"
-        || app_lower.starts_with("minecraft")
-        || app_lower.contains("prismlauncher")
-        || app_lower.contains("azurpromilia")
-        || app_lower.contains("ntegame")
-        || app_lower.contains("client-win64-shipping")
-        || app_lower.contains("starrail")
-        || app_lower.contains("genshinimpact")
-        || app_lower.contains("zenlesszonezero")
-        || app_lower.ends_with(".exe")
+    let lower = app.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "steam"
+            | "steam_app_431960"
+            | "niridesk-wallpaper"
+            | "org.prismlauncher.prismlauncher"
+            | "prismlauncher"
+    ) || ["wallpaperengine", "niridesk-wallpaperd", "mpvpaper"]
+        .iter()
+        .any(|s| lower.contains(s))
     {
-        return true;
+        return false;
     }
-
-    title.contains("蓝色星原") || title.contains("异环") || title.contains("鸣潮")
+    if let Some(id) = lower.strip_prefix("steam_app_") {
+        return app == lower
+            && !id.starts_with('0')
+            && id.bytes().all(|b| b.is_ascii_digit())
+            && id.parse::<u32>().is_ok();
+    }
+    // A nested compositor may host an editor, launcher or entire desktop.
+    // A generic gamescope window needs the user's explicit app-ID rule.
+    matches!(
+        app,
+        "cs2"
+            | "dota2"
+            | "AzurPromilia.exe"
+            | "GenshinImpact.exe"
+            | "StarRail.exe"
+            | "ZenlessZoneZero.exe"
+            | "Minecraft"
+    ) || custom.iter().any(|value| value == app)
 }
 
-/// 4-stage `PerfMode` orchestrator coordinating `power-profiles-daemon`, Niri VRR,
-/// and Auto-Gaming window focus transitions.
+struct Reviewed {
+    doc: PerformanceDocument,
+    power: Option<Observation>,
+    view: PerformanceReview,
+}
+
+struct RuntimeUndo {
+    doc: PerformanceDocument,
+    installed: Observation,
+    previous: PowerProfile,
+    /// An explicit reapplication can change hardware without changing
+    /// the file. Never consume someone else's previous file receipt then.
+    only_power: bool,
+}
+
+#[derive(Default)]
 pub struct PerfOrchestrator {
     ppd: Option<PowerProfilesClient>,
-    niri: Option<NiriClient>,
-    current_mode: PerfMode,
-    auto_game_active: bool,
-    gaming_dnd_activated: bool,
-    pre_gaming_vrr: HashMap<String, bool>,
-    pub policy: PerfPolicyConfig,
+    doc: Option<PerformanceDocument>,
+    review: Option<Reviewed>,
+    runtime_undo: Option<RuntimeUndo>,
+    hold: Option<PowerHold>,
+    game_focused: bool,
+    #[cfg(test)]
+    private_root: Option<PathBuf>,
 }
 
 impl PerfOrchestrator {
-    pub fn new(
-        ppd: Option<PowerProfilesClient>,
-        niri: Option<NiriClient>,
-        policy: PerfPolicyConfig,
-    ) -> Self {
-        let initial_mode = policy.work_mode;
+    /// Shell workers own this state. Test builds never open a system bus
+    /// or resolve a real state directory through this constructor.
+    pub fn new(ppd: Option<PowerProfilesClient>) -> Self {
         Self {
             ppd,
-            niri,
-            current_mode: initial_mode,
-            auto_game_active: false,
-            gaming_dnd_activated: false,
-            pre_gaming_vrr: HashMap::new(),
-            policy,
+            ..Self::default()
         }
     }
 
-    pub fn current_mode(&self) -> PerfMode {
-        self.current_mode
-    }
-
-    pub fn is_auto_enabled(&self) -> bool {
-        self.policy.auto_dynamic
-    }
-
-    pub fn set_auto_enabled(&mut self, enabled: bool) {
-        self.policy.auto_dynamic = enabled;
-        if !enabled {
-            self.auto_game_active = false;
+    #[cfg(test)]
+    pub(in super::super) fn fixture(root: PathBuf, ppd: Option<PowerProfilesClient>) -> Self {
+        Self {
+            ppd,
+            private_root: Some(root),
+            ..Self::default()
         }
     }
 
-    /// Explicitly apply one of the 4 stages (`Eco`, `Balanced`, `Performance`, `Gaming`).
-    pub async fn apply_mode(
-        &mut self,
-        mode: PerfMode,
-        auto_triggered: bool,
-    ) -> PerfTransitionOutcome {
-        self.current_mode = mode;
-        if !auto_triggered && mode != PerfMode::Gaming {
-            self.policy.work_mode = mode;
-        }
-        self.auto_game_active = auto_triggered && mode == PerfMode::Gaming;
+    async fn read(&self) -> Result<PerformanceDocument> {
+        #[cfg(test)]
+        let root = self.private_root.clone().ok_or(STORAGE)?;
+        disk(move || {
+            #[cfg(not(test))]
+            let root = crate::db::state_root_dir();
+            PerformanceDocument::open_in(&root)
+        })
+        .await
+    }
 
-        // 1. PPD (`power-saver` / `balanced` / `performance`)
-        let ppd_profile = mode.ppd_profile().to_string();
-        if let Some(ref ppd) = self.ppd
-            && let Err(err) = ppd.set_active_profile(&ppd_profile).await
-        {
-            tracing::debug!(?err, ppd_profile, "failed to set PPD profile");
+    async fn observe(&mut self) -> Option<Observation> {
+        #[cfg(not(test))]
+        if self.ppd.is_none() {
+            self.ppd = PowerProfilesClient::connect_system().await.ok();
         }
+        let sample = self.ppd.as_ref()?.observation().await.ok();
+        #[cfg(not(test))]
+        if sample.is_none() {
+            self.ppd = None;
+        }
+        sample
+    }
 
-        // Never write or clear clock.force-quantum on a profile switch.
-        // Its value belongs to the user's current audio session.
-        // 2. Niri VRR on VRR-capable outputs (use on-demand mode so per-window
-        // `variable-refresh-rate false` rules are respected instead of forcing global VRR)
-        let mut vrr_touched_outputs = Vec::new();
-        if let Some(ref niri) = self.niri
-            && let Ok(outputs) = niri.outputs().await
-        {
-            if mode == PerfMode::Gaming && self.policy.gaming_vrr {
-                for (name, out) in outputs {
-                    if !out.vrr_supported {
-                        continue;
-                    }
-                    self.pre_gaming_vrr
-                        .entry(name.clone())
-                        .or_insert(out.vrr_enabled);
-                    if niri.set_output_vrr(&name, true, true).await.is_ok() {
-                        vrr_touched_outputs.push(name);
-                    }
-                }
-            } else if !self.pre_gaming_vrr.is_empty() {
-                let saved = std::mem::take(&mut self.pre_gaming_vrr);
-                for (name, prev_en) in saved {
-                    if outputs.get(&name).is_some_and(|o| o.vrr_supported)
-                        && niri.set_output_vrr(&name, prev_en, prev_en).await.is_ok()
-                    {
-                        vrr_touched_outputs.push(name);
-                    }
-                }
+    async fn release(&mut self) {
+        if let Some(hold) = self.hold.take() {
+            hold.release().await;
+        }
+    }
+
+    /// Disk reloads can relinquish a temporary hold. They cannot request
+    /// one, or apply a new manual mode to a machine on startup.
+    pub async fn reload(&mut self) -> Result<()> {
+        let next = match self.read().await {
+            Err(err) => {
+                self.release().await;
+                // Keep the previous saved display on a malformed edit.
+                // It carries no write or hold authority after a failure.
+                self.review = None;
+                self.runtime_undo = None;
+                return Err(err);
             }
-        }
-
-        let in_gaming = mode == PerfMode::Gaming;
-        let recommended_dnd = if in_gaming && self.policy.gaming_auto_dnd {
-            self.gaming_dnd_activated = true;
-            Some(true)
-        } else if !in_gaming
-            && (self.gaming_dnd_activated || (auto_triggered && self.policy.gaming_auto_dnd))
-        {
-            self.gaming_dnd_activated = false;
-            Some(false)
-        } else {
-            None
+            Ok(doc) => doc,
         };
+        if self.doc.as_ref().is_none_or(|old| !old.same(&next)) {
+            self.review = None;
+            self.runtime_undo = None;
+        }
+        if self.doc.as_ref().is_some_and(|old| {
+            old.saved() != next.saved()
+                || old.data.custom_game_app_ids != next.data.custom_game_app_ids
+        }) {
+            self.release().await;
+        }
+        self.doc = Some(next);
+        Ok(())
+    }
 
+    pub fn outcome(&self) -> PerfTransitionOutcome {
+        let doc = self.doc.as_ref();
+        let temporary_game = self.hold.is_some();
+        let mode = if temporary_game {
+            PerfMode::Gaming
+        } else {
+            doc.map_or(PerfMode::Balanced, |d| d.saved().mode)
+        };
+        let gaming = doc.filter(|_| mode == PerfMode::Gaming);
         PerfTransitionOutcome {
             mode,
-            auto_triggered,
-            ppd_profile,
-            vrr_touched_outputs,
-            recommended_dnd,
-            pause_wallpaper: in_gaming && self.policy.gaming_pause_wallpaper,
-            mute_wallpaper: in_gaming && self.policy.gaming_mute_wallpaper,
+            auto_enabled: doc.is_some_and(|d| d.saved().auto_enabled),
+            temporary_game,
+            gaming_dnd: gaming.is_some_and(|d| d.data.gaming_auto_dnd),
+            pause_wallpaper: gaming.is_some_and(|d| d.data.gaming_pause_wallpaper),
+            mute_wallpaper: gaming.is_some_and(|d| d.data.gaming_mute_wallpaper),
         }
     }
 
-    /// Evaluate a newly focused Niri window; when `auto_dynamic` is active, automatically
-    /// elevates to `PerfMode::Gaming` on game focus and restores `policy.work_mode` on exit.
-    pub async fn on_focused_window_changed(
-        &mut self,
-        focused: Option<&NiriWindow>,
-    ) -> Option<PerfTransitionOutcome> {
-        if !self.policy.auto_dynamic {
-            self.auto_game_active = false;
-            return None;
+    /// A game-to-game focus change cannot reacquire a released hold.
+    /// After a user's manual change wait for a non-game focus first.
+    pub async fn focus(&mut self, window: Option<&NiriWindow>) {
+        // No disk access during ordinary focus changes. Reload notices
+        // refresh explicit settings and every candidate is revalidated
+        // before a hold. A missing initial read is retried only on a
+        // profile interaction or an explicit reload.
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        let game = window.is_some_and(|w| matches_gaming_window(w, &doc.data.custom_game_app_ids));
+        let was_game = std::mem::replace(&mut self.game_focused, game);
+        if !game {
+            self.release().await;
+            return;
         }
-        let is_game =
-            focused.is_some_and(|w| matches_gaming_window(w, &self.policy.custom_game_app_ids));
-        if is_game && self.current_mode != PerfMode::Gaming {
-            return Some(self.apply_mode(PerfMode::Gaming, true).await);
+        let saved = doc.saved();
+        if was_game || !saved.auto_enabled || saved.mode == PerfMode::Gaming {
+            return;
         }
-        if !is_game && self.auto_game_active {
-            let restore = self.policy.work_mode;
-            return Some(self.apply_mode(restore, true).await);
+        if self.reload().await.is_err() {
+            return;
         }
-        None
+        let Some(doc) = self.doc.clone() else {
+            return;
+        };
+        if doc.saved() != saved
+            || !window.is_some_and(|w| matches_gaming_window(w, &doc.data.custom_game_app_ids))
+        {
+            return;
+        }
+        let Some(before) = self.observe().await else {
+            return;
+        };
+        if before.status.active != PowerProfile::for_mode(saved.mode)
+            || before.status.held_elsewhere
+            || !before.status.performance
+        {
+            return;
+        }
+        if let Some(client) = &self.ppd
+            && let Ok(hold) = client.hold(&before).await
+        {
+            if disk(move || doc.check_current()).await.is_ok() {
+                self.hold = Some(hold);
+            } else {
+                hold.release().await;
+            }
+        }
+    }
+
+    /// This future is cancellation-safe inside a select. It only dequeues
+    /// signals; verification and disconnect run separately after selection.
+    pub async fn notice(&mut self) -> bool {
+        match &mut self.hold {
+            Some(hold) => hold.lost().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    pub async fn service_changed(&mut self, lost: bool) {
+        if !lost
+            && let Some(sample) = self.observe().await
+            && self
+                .hold
+                .as_ref()
+                .is_some_and(|hold| hold.verified(&sample))
+        {
+            return;
+        }
+        // Disconnect rather than releasing a possibly invalid cookie.
+        // A competing application keeps full control of its own hold.
+        if let Some(hold) = self.hold.take() {
+            hold.disconnect().await;
+        }
+        self.review = None;
+        self.runtime_undo = None;
     }
 }

@@ -19,19 +19,6 @@ use crate::state::UiEvent;
 use super::TelemetryState;
 
 impl TelemetryState {
-    /// Return the active primary Niri output logical scale (dynamic, zero hardware hardcoding).
-    pub(in crate::backend) fn primary_output_scale(&self) -> f64 {
-        let primary_name = primary_output_name(&self.latest_niri_state, &self.niri_outputs);
-        primary_name
-            .as_deref()
-            .and_then(|n| self.niri_outputs.get(n))
-            .or_else(|| self.niri_outputs.values().next())
-            .and_then(|out| out.logical.as_ref())
-            .map(|l| l.scale)
-            .filter(|s| s.is_finite() && (0.5..=4.0).contains(s))
-            .unwrap_or(1.0)
-    }
-
     /// Ask Niri compositor to reload its active KDL configuration file (`LoadConfigFile`).
     pub(in crate::backend) async fn reload_niri_config(&self) {
         if let Some(ref niri) = self.niri_client

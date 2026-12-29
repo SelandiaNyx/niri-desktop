@@ -423,7 +423,7 @@ pub fn is_valid_studio_card_id(card_id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
-/// 4-stage hardware performance profile orchestrated across PPD, Niri VRR, PipeWire quantum, and DND.
+/// Desktop preference. The actual power profile is reported separately.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PerfMode {
@@ -466,11 +466,7 @@ impl PerfMode {
     }
 
     pub const fn ppd_profile(self) -> &'static str {
-        match self {
-            Self::Eco => "power-saver",
-            Self::Balanced => "balanced",
-            Self::Performance | Self::Gaming => "performance",
-        }
+        super::PowerProfile::for_mode(self).name()
     }
 
 

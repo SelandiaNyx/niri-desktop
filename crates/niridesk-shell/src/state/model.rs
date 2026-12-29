@@ -32,6 +32,10 @@ pub struct ShellModel {
     pub(crate) store: ShellStore,
     pub theme: ResolvedTheme,
     pub snapshot: ShellStateSnapshot,
+    /// True only while a game request owns an actual false-to-true
+    /// transition. A user's toggle gives up that ownership immediately.
+    pub(crate) perf_dnd_owned: bool,
+    pub(crate) perf_dnd_requested: bool,
     pub night_light_enabled: bool,
     pub night_light_kelvin: u32,
     pub wallpaper_catalog: Vec<PathBuf>,
@@ -177,10 +181,14 @@ impl ShellModel {
             ephemeral,
             night_light_enabled: user_state.night_light.enabled,
             night_light_kelvin: u32::from(user_state.night_light.kelvin.clamp(2500, 6500)),
-            user_state,
             store: projections,
             theme,
             snapshot,
+            perf_dnd_owned: false,
+            // Loading a saved game preference must not silently change DND on login.
+            perf_dnd_requested: user_state.performance.resolved_perf_mode() == niridesk_ipc::PerfMode::Gaming
+                && user_state.performance.gaming_auto_dnd,
+            user_state,
             wallpaper_catalog,
             wallpaper_idx,
             wallpaper_display,

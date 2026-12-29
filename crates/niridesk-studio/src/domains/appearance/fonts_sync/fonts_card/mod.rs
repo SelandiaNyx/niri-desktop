@@ -61,8 +61,8 @@ pub(in crate::domains::appearance) fn build_fonts_themes_card(
         tr(loc, "系统字体、图标与指针主题", "System Fonts, Icons & Cursor Theme"),
         Some(tr(
             loc,
-            "动态枚举本机 Fontconfig 字体族、XDG 图标包与鼠标指针主题，同步写入 GTK3/GTK4 settings.ini、gsettings 与 Niri input.kdl。",
-            "Enumerate installed Fontconfig fonts, XDG icon packs, and cursor themes; synchronize safely to GTK3/GTK4 settings.ini, gsettings, and Niri input.kdl.",
+            "字体与图标保存为桌面偏好，可在主题预设中撤销。指针主题会单独更新桌面和应用。",
+            "Fonts and icons are desktop preferences. Undo them in Presets. Cursor settings also affect applications.",
         )),
     );
 

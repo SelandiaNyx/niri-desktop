@@ -24,10 +24,7 @@ use crate::state::{BackendCommand, UiEvent};
 use super::audio_brightness::AudioBrightnessState;
 use super::cmd_dispatch::dispatch_backend_command;
 use super::dbus_bridge::DbusBridge;
-use super::launchers::{
-    self, ScreenRecorderState, SessionLockerHandle, StudioSupervisor,
-    spawn_persistent_theme_writer_worker,
-};
+use super::launchers::{ScreenRecorderState, SessionLockerHandle, StudioSupervisor};
 use super::rail_capsule::spawn_or_stop_rail_capsule_worker;
 use super::telemetry_workers::{TelemetryState, WirelessBatteryProber};
 use super::wallpaper::WallpaperWorker;
@@ -46,7 +43,6 @@ pub(super) struct BackendRuntime {
     pub(super) wallpaper: WallpaperWorker,
     pub(super) studio: StudioSupervisor,
     pub(super) screen_recorder: ScreenRecorderState,
-    pub(super) theme_writer_tx: Option<std::sync::mpsc::Sender<launchers::ThemePairJob>>,
     pub(super) rail_capsule_task: Option<JoinHandle<()>>,
 }
 
@@ -127,9 +123,6 @@ pub(super) async fn run_backend_worker(
     }
     let studio = StudioSupervisor::new(ephemeral, ui_tx.clone());
     let screen_recorder = ScreenRecorderState::new(ephemeral, ui_tx.clone());
-    let (theme_written_tx, mut theme_written_rx) = mpsc::unbounded_channel::<()>();
-    let theme_writer_tx =
-        (!ephemeral).then(|| spawn_persistent_theme_writer_worker(theme_written_tx));
     let mut rail_capsule_task: Option<JoinHandle<()>> = None;
     if !ephemeral {
         let initial_rail_cfg =
@@ -159,7 +152,6 @@ pub(super) async fn run_backend_worker(
         wallpaper,
         studio,
         screen_recorder,
-        theme_writer_tx,
         rail_capsule_task,
     };
 
@@ -235,21 +227,23 @@ pub(super) async fn run_backend_worker(
                     rt.wallpaper.sync_on_outputs_changed(dims_changed, &env).await;
                 }
             }
+            Ok(()) = rt.telemetry.performance_rx.changed(), if !ephemeral => {
+                if rt.telemetry.refresh_performance() {
+                    let env = rt.telemetry.wallpaper_env(rt.audio_disp.audio(), rt.audio_disp.latest_snap());
+                    rt.wallpaper.sync_on_perf_applied(&env).await;
+                }
+            }
             Some((live, focus_changed)) = rt.telemetry.niri_live_rx.recv() => {
-                let (perf_transitioned, stage_adjacent) = rt.telemetry.process_niri_live(live, focus_changed).await;
+                let stage_adjacent = rt.telemetry.process_niri_live(live, focus_changed).await;
                 let env = rt.telemetry.wallpaper_env(rt.audio_disp.audio(), rt.audio_disp.latest_snap());
                 if let Some(adjacent) = stage_adjacent {
                     rt.wallpaper.sync_stage_window_adjacent(adjacent).await;
                 }
-                rt.wallpaper.sync_on_niri_live(perf_transitioned, &env).await;
+                rt.wallpaper.sync_on_niri_live(false, &env).await;
             }
             Some(_audio_snap) = rt.audio_disp.recv_snapshot() => {
                 let env = rt.telemetry.wallpaper_env(rt.audio_disp.audio(), rt.audio_disp.latest_snap());
                 rt.wallpaper.sync_on_audio_snap(&env).await;
-            }
-            Some(()) = theme_written_rx.recv(), if !ephemeral => {
-                while theme_written_rx.try_recv().is_ok() {}
-                rt.telemetry.reload_niri_config().await;
             }
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else {
@@ -294,7 +288,6 @@ pub(super) async fn shutdown_backend_resources(rt: &mut BackendRuntime) {
     rt.audio_disp.shutdown_reap().await;
     rt.telemetry.shutdown_drop();
     rt.dbus.shutdown_drop();
-    drop(rt.theme_writer_tx.take());
 }
 
 #[cfg(test)]

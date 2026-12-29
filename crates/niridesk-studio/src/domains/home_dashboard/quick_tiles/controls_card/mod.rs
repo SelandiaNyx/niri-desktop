@@ -10,8 +10,8 @@
 //! - **Fault-isolation & safety boundaries**: Captures `glib::WeakRef` handles (`WeakQuickTileWidgets`
 //!   and weak button refs) across all GTK signals, theme callbacks, and async completions to prevent
 //!   strong widget reference cycles; sanitizes untrusted display strings (SSIDs, device names, and
-//!   error payloads) before placing them in labels or toasts; serializes `performance.json`
-//!   read-modify-write via `perf_write_lock`; disables mutating tiles in `read_only_mode` or when
+//!   error payloads) before placing them in labels or toasts; uses a verified Shell
+//!   revision to change the performance profile; disables mutating tiles in `read_only_mode` or when
 //!   the shell daemon is offline.
 
 mod display_sanitize;

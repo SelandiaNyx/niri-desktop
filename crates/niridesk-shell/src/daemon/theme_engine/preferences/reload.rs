@@ -2,7 +2,7 @@
 //! worker, after preceding preference writes. No desktop-wide migration or
 //! GPU scanning. Validation must finish before changing GTK, clocks or audio.
 
-use super::{document::LIMIT, patch::File};
+use super::document::LIMIT;
 use crate::daemon::ShellCoordinator;
 use crate::daemon::theme_engine::schedule_deferred_theme_housekeeping;
 use crate::daemon::theme_engine::types::sync_appearance_fonts_from_disk;
@@ -13,7 +13,6 @@ use niridesk_sys::fs_safe::{effective_uid, transaction::Directory};
 use niridesk_sys::{
     AppearanceConfigFile, LanguageConfigFile, WallpaperDisplayPrefs, WallpaperStateFile,
 };
-use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
 use std::path::Path;
 use tokio::sync::oneshot;
@@ -50,6 +49,7 @@ impl Drop for Reply {
 }
 
 pub(in crate::daemon::theme_engine) struct Desktop {
+    pub full_reload: bool,
     pub app: AppearanceConfigFile,
     pub projection: MigratedAppearanceState,
     pub language: Option<(LanguageConfigFile, ClockZone)>,
@@ -57,29 +57,38 @@ pub(in crate::daemon::theme_engine) struct Desktop {
     pub wallpaper: Option<WallpaperDisplayPrefs>,
 }
 
-fn read(dir: &Directory, file: File) -> io::Result<Vec<u8>> {
-    let bytes = dir
-        .read(OsStr::new(file.name()), LIMIT)?
-        .map_or_else(|| b"{}".to_vec(), |entry| entry.data);
-    super::patch::check_object(&bytes)?;
-    Ok(bytes)
-}
-
 impl Desktop {
+    /// The revision comes from a checked Studio readback. Comparing the
+    /// exact document also rejects replacement with byte-identical content.
+    /// Narrow reload never opens other domains or probes the current clock.
+    pub(super) fn appearance(root: &Path, revision: Option<[u8; 32]>) -> io::Result<Self> {
+        let doc = niridesk_sys::AppearanceDocument::open_in(root)?;
+        if revision.is_some_and(|expected| expected != doc.revision()) {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        let app = doc.values().clone();
+        let mut projection: MigratedAppearanceState =
+            serde_json::from_value(serde_json::to_value(&app)?)?;
+        sync_appearance_fonts_from_disk(&mut projection, &app);
+        doc.check_current()?;
+        Ok(Self {
+            full_reload: false,
+            app,
+            projection,
+            language: None,
+            night: None,
+            wallpaper: None,
+        })
+    }
+
     pub(super) fn load(root: &Path, wallpaper_path: Option<&str>) -> io::Result<Self> {
         let dir = Directory::open(root, effective_uid())?;
-        let bytes = read(&dir, File::Appearance)?;
-        let app =
-            AppearanceConfigFile::from_json_checked(&bytes).map_err(|_| ErrorKind::InvalidData)?;
-        let mut projection = serde_json::from_slice::<MigratedAppearanceState>(&bytes)?;
-        sync_appearance_fonts_from_disk(&mut projection, &app);
-        projection.stage_ui_residence = app.stage_ui_residence.clone();
-        projection.ui_gtk_renderer = app.ui_gtk_renderer.clone();
+        let appearance = Self::appearance(root, None)?;
         // A damaged optional file must not reset that domain to defaults or
         // block a valid theme. Its current live projection remains untouched.
-        let language = read(&dir, File::Language)
+        let language = niridesk_sys::LanguageDocument::open_in(root)
             .ok()
-            .and_then(|b| serde_json::from_slice::<LanguageConfigFile>(&b).ok())
+            .map(|doc| doc.values().clone())
             .and_then(|language| {
                 let zone = if language.clock_sync_system_tz {
                     ClockZone::system()
@@ -88,9 +97,9 @@ impl Desktop {
                 };
                 Some((language, zone))
             });
-        let night = read(&dir, File::NightLight)
+        let night = niridesk_sys::NightLightDocument::open_in(root)
             .ok()
-            .and_then(|b| serde_json::from_slice::<MigratedNightLightState>(&b).ok());
+            .map(|doc| doc.values());
         let wallpaper = WallpaperStateFile::load_from(&root.join("wallpaper.json"))
             .ok()
             .map(|state| {
@@ -103,11 +112,11 @@ impl Desktop {
             });
         dir.verify()?;
         Ok(Self {
-            app,
-            projection,
+            full_reload: true,
             language,
             night,
             wallpaper,
+            ..appearance
         })
     }
 }
@@ -116,6 +125,7 @@ impl ShellCoordinator {
     pub(in crate::daemon) fn queue_desktop_reload(&mut self, reply: Reply) -> Result<(), String> {
         let revision = self.preferences.barrier();
         let clock_revision = self.preferences.clock.advance();
+        let night_revision = self.preferences.night.advance();
         let wallpaper = self.model.snapshot.wallpaper_path.clone();
         let wallpaper_epoch = self.wallpaper_color_gen;
         let queued = self.model.store.port.submit(
@@ -131,6 +141,7 @@ impl ShellCoordinator {
                 }
                 let mut partial = false;
                 let mut loaded_clock = false;
+                let mut loaded_night = false;
                 let applied = result
                     .map_err(|_| "invalid appearance document".to_owned())
                     .and_then(|mut desktop| {
@@ -138,6 +149,10 @@ impl ShellCoordinator {
                         partial = desktop.language.is_none()
                             || desktop.night.is_none()
                             || desktop.wallpaper.is_none();
+                        if !guard.preferences.night.current(night_revision) {
+                            desktop.night = None;
+                        }
+                        loaded_night = desktop.night.is_some();
                         if guard.wallpaper_color_gen != wallpaper_epoch {
                             desktop.wallpaper = None;
                         }
@@ -153,6 +168,9 @@ impl ShellCoordinator {
                         message: "appearance reload failed".into(),
                     });
                     return;
+                }
+                if loaded_night {
+                    guard.preferences.accept_night(night_revision);
                 }
                 if loaded_clock {
                     guard.preferences.accept_clock(clock_revision);

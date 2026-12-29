@@ -44,6 +44,7 @@ pub mod wireless_battery;
 
 mod cockpit_card;
 mod perf_modes_card;
+pub(super) mod performance_control;
 mod power_timers_card;
 #[cfg(test)]
 mod tests;

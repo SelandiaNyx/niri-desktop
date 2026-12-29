@@ -62,6 +62,8 @@ pub mod input_devices;
 pub mod kernel_tunables;
 pub mod lunar_calendar;
 mod json_document;
+mod preference_document;
+pub use preference_document::{AppearanceDocument, NightLightDocument};
 mod managed_file;
 pub mod net_advanced;
 pub mod net_control;

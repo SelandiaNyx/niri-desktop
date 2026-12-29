@@ -39,7 +39,7 @@ use tokio::sync::oneshot;
 use super::monkey_probe::execute_monkey_probe;
 use crate::daemon::ShellCoordinator;
 use crate::daemon::theme_engine::ThemeUpdateParams;
-use crate::daemon::theme_engine::preferences::{LanguageTask, Reply};
+use crate::daemon::theme_engine::preferences::{LanguageTask, NightTask, Reply};
 use crate::daemon::ui_events::{brightness::Action as BrightnessAction, handle_ui_event};
 use crate::state::UiEvent;
 
@@ -75,10 +75,31 @@ pub(in crate::daemon) fn handle_ipc_call(
         rc.borrow_mut().queue_language(LanguageTask::Locale(locale), Reply(reply.take()));
         return None;
     }
+    if let Some(operation) = crate::state::PerformanceOp::from_ipc(&request)
+        && !rc.borrow().model.ephemeral
+        && let Some(tx) = reply.take()
+    {
+        crate::daemon::ui_events::performance::queue(&rc.borrow(), operation, Some(tx), true);
+        return None;
+    }
     if let DaemonRequest::BrightnessTarget { key, select } = request
         && let Some(tx) = reply.take()
     {
         media_perf_theme::review_brightness(rc, key, select, tx);
+        return None;
+    }
+    let night = match request {
+        DaemonRequest::ReloadNightLight => Some(NightTask::Reload),
+        DaemonRequest::SetNightLight { enabled, kelvin } => Some(NightTask::Set { enabled, kelvin }),
+        DaemonRequest::NightLightToggle => Some(NightTask::Toggle),
+        _ => None,
+    };
+    if let Some(task) = night {
+        rc.borrow_mut().queue_night(task, Reply(reply.take()));
+        return None;
+    }
+    if let DaemonRequest::ReloadAppearance { revision } = request {
+        rc.borrow_mut().queue_appearance(revision, Reply(reply.take()));
         return None;
     }
     if request == DaemonRequest::ReloadLanguage {
@@ -316,6 +337,7 @@ pub(in crate::daemon) fn handle_ipc_request(
                 message: "wallpaper display updated".to_string(),
             }
         }
+        DaemonRequest::Performance(_) => crate::state::PerformanceRequest::error("performance_unavailable"),
         DaemonRequest::PerfCycle => {
             media_perf_theme::dispatch_perf_ipc(rc_coord, UiEvent::CyclePerfMode)
         }
@@ -451,6 +473,11 @@ pub(in crate::daemon) fn handle_ipc_request(
             }
         }
         DaemonRequest::ToggleOverview => clock_cast_workspace::handle_toggle_overview(rc_coord),
+        // Reload is supported only on the asynchronous, correlated route.
+        DaemonRequest::ReloadAppearance { .. } | DaemonRequest::ReloadNightLight => DaemonResponse::Error {
+            code: niridesk_ipc::ErrorCode::SubsystemUnavailable,
+            message: "reload_requires_reply".into(),
+        },
         DaemonRequest::ReloadLanguage => {
             rc_coord.borrow_mut().queue_language(LanguageTask::Reload, Reply::default());
             DaemonResponse::Ack { message: "language reload queued".into() }

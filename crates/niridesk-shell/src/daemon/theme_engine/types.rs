@@ -155,7 +155,7 @@ pub(super) fn resolve_font_overrides_from_appearance(
     let mono_override = sanitize_font_override(&appearance.mono_font, "JetBrainsMono Nerd Font");
     let mono_sz = appearance.mono_size;
     let mono_size_override =
-        (mono_sz.is_finite() && (6.0..=32.0).contains(&mono_sz) && (mono_sz - 11.5).abs() > 0.05)
+        (mono_sz.is_finite() && (6.0..=48.0).contains(&mono_sz) && (mono_sz - 11.5).abs() > 0.05)
             .then_some(mono_sz as f32);
     (ui_override, mono_override, mono_size_override)
 }

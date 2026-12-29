@@ -47,6 +47,21 @@ pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Durat
                 }
             }
         }
+        DaemonResponse::PerformanceReview(view) => {
+            use niridesk_design::tr;
+            use niridesk_ipc::PowerProfile;
+            let power = match view.power.map(|p| p.active) {
+                Some(PowerProfile::Saver) => tr(locale, "节能", "Power saver"),
+                Some(PowerProfile::Balanced) => tr(locale, "均衡", "Balanced"),
+                Some(PowerProfile::Performance) => tr(locale, "性能", "Performance"),
+                None => tr(locale, "未核实", "unverified"),
+            };
+            let saved = view.saved.mode.label(locale);
+            match locale {
+                UiLocale::ZhCn => format!("保存的偏好为{saved}，系统电源档位为{power}"),
+                UiLocale::EnUs => format!("Saved preference {saved}, system profile {power}"),
+            }
+        }
         DaemonResponse::PerfState { mode, auto_enabled } => match locale {
             UiLocale::ZhCn => format!(
                 "性能模式：{}，自动调度：{}",

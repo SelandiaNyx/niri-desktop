@@ -42,19 +42,14 @@ fn edge(from: DockEdge, to: DockEdge) -> Edits {
 fn a_worker_holding_the_slot_never_stalls_the_ui_or_loses_the_successor() {
     let mut queue = Queue::default();
     let first = queue.offer(edge(DockEdge::Left, DockEdge::Top)).unwrap();
-    let worker = first.lock().unwrap();
+    let dir = Fixture::new();
+    let mut worker = first.lock().unwrap();
     let next = queue.offer(edge(DockEdge::Top, DockEdge::Bottom)).unwrap();
-    let middle = worker.as_ref().unwrap().render(b"{}").unwrap().unwrap();
+    persist(&dir.0, worker.take().unwrap()).unwrap();
     drop(worker);
-    let final_text = next
-        .lock()
-        .unwrap()
-        .take()
-        .unwrap()
-        .render(&middle)
-        .unwrap()
-        .unwrap();
-    let state: serde_json::Value = serde_json::from_slice(&final_text).unwrap();
+    persist(&dir.0, next.lock().unwrap().take().unwrap()).unwrap();
+    let state: Value =
+        serde_json::from_slice(&fs::read(dir.0.join("appearance.json")).unwrap()).unwrap();
     assert_eq!(state["rail_edge"], serde_json::json!(DockEdge::Bottom));
 }
 
@@ -75,7 +70,9 @@ fn edits_coalesce_before_worker_take_but_never_across_a_reload() {
         .offer(edge(DockEdge::Bottom, DockEdge::Right))
         .unwrap();
     let patch = first.lock().unwrap().take().unwrap();
-    let rendered = patch.render(b"{}").unwrap().unwrap();
+    let dir = Fixture::new();
+    persist(&dir.0, patch).unwrap();
+    let rendered = fs::read(dir.0.join("appearance.json")).unwrap();
     let value: Value = serde_json::from_slice(&rendered).unwrap();
     assert_eq!(value["rail_edge"], serde_json::json!(DockEdge::Bottom));
     assert_eq!(
@@ -94,18 +91,21 @@ fn manual_keys_survive_and_external_edits_to_the_same_field_win() {
         br#"{"clock_timezone":"Europe/Vienna","extra":{"number":12345678901234567890123456789}}"#;
     let mut language = Edits::language();
     language.set("ui_language", "zh_CN", "en_US");
-    let out = language.render(input).unwrap().unwrap();
+    let dir = Fixture::new();
+    let path = dir.0.join("language.json");
+    fs::write(&path, input).unwrap();
+    persist(&dir.0, language).unwrap();
+    let out = fs::read(&path).unwrap();
     let displayed = String::from_utf8(out.clone()).unwrap();
     assert!(displayed.contains(r#"{"number":12345678901234567890123456789}"#));
     assert!(displayed.contains("Europe/Vienna"));
-    assert!(language.render(&out).unwrap().is_none());
-    let first = edge(DockEdge::Left, DockEdge::Right)
-        .render(b"{}")
-        .unwrap()
-        .unwrap();
+    let mut repeated = Edits::language();
+    repeated.set("ui_language", "zh_CN", "en_US");
+    persist(&dir.0, repeated).unwrap();
+    assert_eq!(fs::read(path).unwrap(), out);
+    persist(&dir.0, edge(DockEdge::Left, DockEdge::Right)).unwrap();
     assert_eq!(
-        edge(DockEdge::Left, DockEdge::Top)
-            .render(&first)
+        persist(&dir.0, edge(DockEdge::Left, DockEdge::Top))
             .unwrap_err()
             .kind(),
         std::io::ErrorKind::AlreadyExists
@@ -122,22 +122,12 @@ fn damaged_json_wrong_types_and_duplicated_keys_do_not_fall_back_to_defaults() {
         r#"{"font":false}"#,
         r#"{"a":1,"a":2}"#,
     ] {
-        assert!(
-            edge(DockEdge::Left, DockEdge::Top)
-                .render(input.as_bytes())
-                .is_err()
-        );
+        let dir = Fixture::new();
+        let path = dir.0.join("appearance.json");
+        fs::write(&path, input).unwrap();
+        assert!(persist(&dir.0, edge(DockEdge::Left, DockEdge::Top)).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), input);
     }
-    let mut edit = Edits::night_light();
-    edit.set("enabled", false, true);
-    let bytes = edit
-        .render(br#"{"schedule":true,"extra":"keep"}"#)
-        .unwrap()
-        .unwrap();
-    let value: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(value["enabled"], true);
-    assert_eq!(value["schedule"], true);
-    assert_eq!(value["extra"], "keep");
 }
 
 #[test]
@@ -283,38 +273,65 @@ fn dropped_reload_reply_returns_an_explicit_failure() {
 #[test]
 fn cli_then_read_only_reload_then_studio_undo_share_one_authority() {
     use super::LanguageTask;
-    use niridesk_ipc::UiLocale::{ZhCn, EnUs};
+    use niridesk_ipc::UiLocale::{EnUs, ZhCn};
     use niridesk_sys::LanguageDocument;
 
     let fixture = Fixture::new();
     let path = fixture.0.join("language.json");
     let raw = "{ \"ui_language\" : \"zh_CN\", \"extra\" : 123456789123456789123456789 }\r\n";
     fs::write(&path, raw).unwrap();
-    let saved = LanguageTask::Locale(EnUs).execute(&fixture.0, ZhCn, None).unwrap();
+    let saved = LanguageTask::Locale(EnUs)
+        .execute(&fixture.0, ZhCn, None)
+        .unwrap();
     assert_eq!(saved.ui_language, "en_US");
-    assert_eq!(fs::read_to_string(&path).unwrap(), raw.replace("zh_CN", "en_US"));
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        raw.replace("zh_CN", "en_US")
+    );
     let version = fs::metadata(&path).unwrap().ino();
     let receipt = LanguageDocument::open_in(&fixture.0).unwrap();
     fs::write(fixture.0.join("appearance.json"), "broken").unwrap();
-    assert_eq!(LanguageTask::Reload.execute(&fixture.0, ZhCn, None).unwrap(), saved);
+    assert_eq!(
+        LanguageTask::Reload
+            .execute(&fixture.0, ZhCn, None)
+            .unwrap(),
+        saved
+    );
     assert_eq!(fs::metadata(&path).unwrap().ino(), version);
     receipt.undo().unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), raw);
-    assert_eq!(LanguageTask::Reload.execute(&fixture.0, EnUs, None).unwrap().ui_language, "zh_CN");
+    assert_eq!(
+        LanguageTask::Reload
+            .execute(&fixture.0, EnUs, None)
+            .unwrap()
+            .ui_language,
+        "zh_CN"
+    );
 }
 
 #[test]
 fn malformed_language_config_and_invalid_clock_never_publish_a_success() {
     use super::LanguageTask;
-    use niridesk_ipc::UiLocale::{ZhCn, EnUs};
+    use niridesk_ipc::UiLocale::{EnUs, ZhCn};
 
     let fixture = Fixture::new();
     let path = fixture.0.join("language.json");
     fs::write(&path, r#"{"key":true,"key":false}"#).unwrap();
-    assert!(LanguageTask::Locale(EnUs).execute(&fixture.0, ZhCn, None).is_err());
-    assert!(LanguageTask::Reload.execute(&fixture.0, ZhCn, None).is_err());
+    assert!(
+        LanguageTask::Locale(EnUs)
+            .execute(&fixture.0, ZhCn, None)
+            .is_err()
+    );
+    assert!(
+        LanguageTask::Reload
+            .execute(&fixture.0, ZhCn, None)
+            .is_err()
+    );
     fs::write(&path, "{}").unwrap();
-    let task = LanguageTask::Clock { sync_with_system: false, timezone: None };
+    let task = LanguageTask::Clock {
+        sync_with_system: false,
+        timezone: None,
+    };
     assert!(task.execute(&fixture.0, ZhCn, None).is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
 }
@@ -327,9 +344,18 @@ fn combined_theme_locale_patch_also_preserves_document_and_receipt() {
     let mut edits = Edits::language();
     edits.set("ui_language", "zh_CN", "en_US");
     persist(&fixture.0, edits).unwrap();
-    assert_eq!(fs::read_to_string(&path).unwrap(), " { \"other\" : 1.0000,\"ui_language\":\"en_US\" }\n");
-    niridesk_sys::LanguageDocument::open_in(&fixture.0).unwrap().undo().unwrap();
-    assert_eq!(fs::read_to_string(&path).unwrap(), " { \"other\" : 1.0000 }\n");
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        " { \"other\" : 1.0000,\"ui_language\":\"en_US\" }\n"
+    );
+    niridesk_sys::LanguageDocument::open_in(&fixture.0)
+        .unwrap()
+        .undo()
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        " { \"other\" : 1.0000 }\n"
+    );
 }
 
 #[test]

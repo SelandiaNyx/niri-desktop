@@ -3,8 +3,8 @@
 //!
 //! # Submodules
 //! - [`niri_actions`]: Niri IPC actions, dynamic cast control, primary output dims, and adjacency.
-//! - [`wayland_and_disk`]: Wayland clipboard/idle watchers, `fs_safe` `0o600` atomic
-//!   `performance.json` persistence, and XDG `.desktop` directory mtime polling.
+//! - [`wayland_and_disk`]: clipboard, idle watchers and XDG desktop file stamps.
+//! - [`performance`]: serialized power-service requests and focus holds.
 //!
 //! # Safety & Hardware Portability
 //! - Zero hardcoded monitor names, GPU PCI slots, or CPU layouts.
@@ -13,6 +13,7 @@
 
 mod niri_actions;
 mod paste;
+mod performance;
 mod wayland_and_disk;
 
 use std::collections::HashMap;
@@ -24,7 +25,7 @@ use std::time::SystemTime;
 use niridesk_ipc::PerfMode;
 use niridesk_sys::{
     AudioController, AudioSnapshot, BluetoothSnapshot, HardwareMonitor, LogindManager, NiriClient,
-    NiriEvent, NiriLiveState, NiriOutput, PerfOrchestrator, PerfPolicyConfig, PowerProfilesClient,
+    NiriEvent, NiriLiveState, NiriOutput, PerfTransitionOutcome, PowerProfilesClient,
     UserDesktopState, compute_output_occlusion, load_user_desktop_state,
     probe_wireless_battery_snapshot, scan_desktop_apps,
 };
@@ -42,8 +43,7 @@ pub(super) use niri_actions::has_adjacent_window_on_active_workspace;
 pub(super) use niri_actions::primary_output_dims;
 use niri_actions::{primary_output_dims as calc_primary_output_dims, primary_output_name};
 use wayland_and_disk::{
-    desktop_dir_mtimes, persist_performance_json, start_clipboard_daemon, start_idle_watcher,
-    sync_perf_policy_from_disk_if_changed,
+    desktop_dir_mtimes, start_clipboard_daemon, start_idle_watcher,
 };
 
 /// Lock-free single-flight + trailing-refresh trigger for wireless peripheral battery sweeps.
@@ -113,11 +113,11 @@ pub(super) struct TelemetryState {
     pub(super) niri_live_rx: mpsc::UnboundedReceiver<(NiriLiveState, bool)>,
     pub(super) niri_outputs_rx: mpsc::UnboundedReceiver<()>,
 
-    perf_orchestrator: PerfOrchestrator,
+    performance: performance::Port,
+    pub(super) performance_rx: watch::Receiver<Option<PerfTransitionOutcome>>,
     current_perf_mode: PerfMode,
     gaming_mute_wallpaper: bool,
     gaming_pause_wallpaper: bool,
-    last_perf_mtime: Option<SystemTime>,
 
     hw_monitor: HardwareMonitor,
     last_desktop_dir_mtimes: Vec<(PathBuf, Option<SystemTime>)>,
@@ -162,19 +162,8 @@ impl TelemetryState {
         let gaming_mute_wallpaper = user_state.performance.gaming_mute_wallpaper;
         let gaming_pause_wallpaper = user_state.performance.gaming_pause_wallpaper;
         let current_perf_mode = user_state.performance.resolved_perf_mode();
-        let perf_policy = PerfPolicyConfig {
-            work_mode: user_state.performance.resolved_work_mode(),
-            auto_dynamic: user_state.performance.auto_dynamic,
-            gaming_vrr: user_state.performance.gaming_vrr,
-            gaming_auto_dnd: user_state.performance.gaming_auto_dnd,
-            gaming_mute_wallpaper,
-            gaming_pause_wallpaper,
-            custom_game_app_ids: user_state.performance.custom_game_app_ids.clone(),
-        };
-        let perf_orchestrator = PerfOrchestrator::new(
-            ppd_client,
-            niri_client.clone(),
-            perf_policy,
+        let (performance, performance_rx) = performance::Port::start(
+            ephemeral, ppd_client, ui_tx, bg_tasks,
         );
 
         let (niri_live_tx, niri_live_rx) = mpsc::unbounded_channel::<(NiriLiveState, bool)>();
@@ -190,10 +179,12 @@ impl TelemetryState {
                     // EventStream replicates CastsChanged on connection.
                     // A second, unversioned Casts reply could arrive after
                     // CastStopped and accidentally revive an old session.
-                    let focus_changed = live.focused_window_id != last_focused_id;
-                    if focus_changed {
-                        last_focused_id = live.focused_window_id;
-                    }
+                    // A compositor disconnection must release the hold even
+                    // if the last window ID is retained in a stale snapshot.
+                    let focus = live.focused_window().filter(|w| w.is_focused && live.connected)
+                        .map(|w| (w.id, w.app_id.as_ref().filter(|s| s.len() <= 256).cloned()));
+                    let focus_changed = focus != last_focused_id;
+                    last_focused_id = focus;
                     let _ = niri_live_tx.send((live.clone(), focus_changed));
                     let _ = ui_tx_niri.send(UiEvent::NiriUpdated(live));
                 }
@@ -249,11 +240,11 @@ impl TelemetryState {
             last_stage_window_adjacent: None,
             niri_live_rx,
             niri_outputs_rx,
-            perf_orchestrator,
+            performance,
+            performance_rx,
             current_perf_mode,
             gaming_mute_wallpaper,
             gaming_pause_wallpaper,
-            last_perf_mtime: None,
             hw_monitor: HardwareMonitor::new(),
             last_desktop_dir_mtimes,
             clipboard_daemon,
@@ -319,12 +310,12 @@ impl TelemetryState {
 
     /// Apply an incoming Niri live state snapshot, running dynamic performance classification on
     /// window focus changes and updating occlusion & stage window-adjacency tracking.
-    /// Returns `(perf_transitioned, stage_adjacent_changed)`.
+    /// Power transitions arrive independently of compositor processing.
     pub(super) async fn process_niri_live(
         &mut self,
         live: NiriLiveState,
         focus_changed: bool,
-    ) -> (bool, Option<bool>) {
+    ) -> Option<bool> {
         if self.niri_outputs.is_empty()
             && let Some(ref niri) = self.niri_client
             && let Ok(outs) = niri.outputs().await
@@ -335,29 +326,8 @@ impl TelemetryState {
                 calc_primary_output_dims(primary_out.as_deref(), &self.niri_outputs);
         }
 
-        let mut perf_transitioned = false;
-        if focus_changed {
-            if !self.ephemeral {
-                sync_perf_policy_from_disk_if_changed(
-                    &mut self.perf_orchestrator,
-                    &mut self.gaming_mute_wallpaper,
-                    &mut self.gaming_pause_wallpaper,
-                    &mut self.last_perf_mtime,
-                )
-                .await;
-            }
-            if let Some(outcome) = self
-                .perf_orchestrator
-                .on_focused_window_changed(live.focused_window())
-                .await
-            {
-                self.current_perf_mode = outcome.mode;
-                let _ = self.ui_tx.send(UiEvent::PerfOutcomeApplied {
-                    mode: outcome.mode,
-                    recommended_dnd: outcome.recommended_dnd,
-                });
-                perf_transitioned = true;
-            }
+        if focus_changed && !self.ephemeral {
+            self.performance.focus(live.focused_window().filter(|_| live.connected));
         }
 
         let adjacent = has_adjacent_window_on_active_workspace(&live);
@@ -370,43 +340,26 @@ impl TelemetryState {
 
         self.last_occluded = compute_output_occlusion(&live, &self.niri_outputs, None);
         self.latest_niri_state = live;
-        (perf_transitioned, stage_adjacent_changed)
+        stage_adjacent_changed
     }
 
-    pub(super) async fn apply_perf_mode(&mut self, mode: PerfMode, auto_enabled: bool) {
-        self.current_perf_mode = mode;
-        self.perf_orchestrator.set_auto_enabled(auto_enabled);
-        if !self.ephemeral {
-            let outcome = self.perf_orchestrator.apply_mode(mode, false).await;
-            self.current_perf_mode = outcome.mode;
-            let resolved_mode = outcome.mode;
-            let _ = tokio::task::spawn_blocking(move || {
-                let mut perf_json = load_user_desktop_state().performance;
-                perf_json.mode = resolved_mode.as_slug().to_string();
-                if resolved_mode != PerfMode::Gaming {
-                    perf_json.work_mode = resolved_mode.as_slug().to_string();
-                }
-                perf_json.auto_dynamic = auto_enabled;
-                persist_performance_json(&perf_json);
-            })
-            .await;
-            let _ = self.ui_tx.send(UiEvent::PerfOutcomeApplied {
-                mode: outcome.mode,
-                recommended_dnd: outcome.recommended_dnd,
-            });
-        }
+    pub(super) fn request_performance(&self, request: crate::state::PerformanceRequest) {
+        self.performance.submit(request, &self.ui_tx);
     }
 
-    /// Force-reload `performance.json` (including wallpaper gaming flags & custom game app IDs).
-    pub(super) async fn reload_performance_policy(&mut self) {
-        self.last_perf_mtime = None;
-        sync_perf_policy_from_disk_if_changed(
-            &mut self.perf_orchestrator,
-            &mut self.gaming_mute_wallpaper,
-            &mut self.gaming_pause_wallpaper,
-            &mut self.last_perf_mtime,
-        )
-        .await;
+    pub(super) fn reload_performance_policy(&self) {
+        if !self.ephemeral { self.performance.reload(); }
+    }
+
+    pub(super) fn refresh_performance(&mut self) -> bool {
+        let Some(next) = *self.performance_rx.borrow_and_update() else { return false; };
+        let changes = self.current_perf_mode != next.mode
+            || self.gaming_pause_wallpaper != next.pause_wallpaper
+            || self.gaming_mute_wallpaper != next.mute_wallpaper;
+        self.current_perf_mode = next.mode;
+        self.gaming_pause_wallpaper = next.pause_wallpaper;
+        self.gaming_mute_wallpaper = next.mute_wallpaper;
+        changes
     }
 
     /// Rebuild `IdleWatcherHandle` live from freshly loaded `power.json` timers so Studio idle

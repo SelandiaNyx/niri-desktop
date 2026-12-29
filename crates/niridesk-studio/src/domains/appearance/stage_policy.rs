@@ -1,48 +1,34 @@
-//! Domain 1 Sub-tab 2 (`"layout"`) — Phase 2 Stage Engine Residence Policy & GTK4 Renderer
-//! Preference Card (`"appearance-stage-policy"`).
-//!
-//! - **Owns**:
-//!   1. `StageUiResidencePolicy` 3-mode selector (`BalancedResident` default / `EcoOnDemand`
-//!      30s idle deep reclaim / `UltraLowLatency` warm overlay retention), persisting to
-//!      `appearance.json` and applying immediately via live daemon reload.
-//!   2. `UiGtkRendererPreference` 3-mode selector (`VulkanFirst` default / `GlForced` / `Auto`),
-//!      persisting to `appearance.json` and providing a safe user-level `systemctl --user restart
-//!      niridesk-shell.service` action button when changed (zero `sudo`).
-//! - **Does NOT own**: 4-way Spatial Rail edge/style controls (`shell_layout.rs`) or low-level
-//!   EGL/GLES shader management (`niridesk-stage`).
-//! - **Fault-isolation & single-language invariants**:
-//!   - All user-facing copy passes `niridesk_design::validate_single_language_copy` for both
-//!     `UiLocale::ZhCn` and `UiLocale::EnUs`.
-//!   - In `read_only_mode`, disk writes and systemd restarts are skipped safely.
-
-use std::cell::Cell;
-use std::rc::Rc;
+//! Stage residence and preferred renderer within the existing appearance card.
+//! Save through the window's checked document. Changing the renderer does
+//! not authorize a service restart. A separate review opens the user service
+//! list, which owns identity checks, action confirmation and result handling.
 
 use gtk4::prelude::*;
 use niridesk_design::{StageUiResidencePolicy, UiGtkRendererPreference, tr};
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{SystemdUnitAction, control_systemd_user_unit};
+use std::rc::Rc;
 
 use super::AppearanceSyncHooks;
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_list, build_list_row, build_section_card, build_segmented,
-    set_badge_state, set_pointer,
+    confirm_action, set_badge_state, set_pointer,
 };
-use crate::runtime::{ActiveThemeConfig, StudioRuntime};
+use crate::runtime::{ActiveThemeConfig, AppearanceStatus, StudioRuntime};
 
-/// Maximum scalar count (including trailing `'…'`) for sanitized restart error strings.
-const MAX_STATUS_ERROR_CHARS: usize = 240;
+fn policy_help(loc: UiLocale) -> &'static str {
+    tr(
+        loc,
+        "面板常驻策略可即时更新。渲染偏好在下次启动桌面时生效，实际后端取决于驱动支持。",
+        "Panel residence can update now. The renderer preference takes effect on the next desktop launch, subject to driver support.",
+    )
+}
 
-use niridesk_sys::text_sanitize::sanitize_single_line as sanitize_status_text;
-
-fn format_restart_failed_msg(err: &str, loc: UiLocale) -> String {
-    let safe_err = sanitize_status_text(err, MAX_STATUS_ERROR_CHARS);
-    match (loc, safe_err.is_empty()) {
-        (UiLocale::ZhCn, true) => "重启桌面服务失败：未知错误".to_string(),
-        (UiLocale::ZhCn, false) => format!("重启桌面服务失败：{safe_err}"),
-        (UiLocale::EnUs, true) => "Failed to restart desktop shell: unknown error".to_string(),
-        (UiLocale::EnUs, false) => format!("Failed to restart desktop shell: {safe_err}"),
-    }
+fn review_help(loc: UiLocale) -> &'static str {
+    tr(
+        loc,
+        "将打开当前用户的桌面服务检查页。重启可能中断其他本地会话，并丢失正在审阅的更改。建议等待下次启动。查看服务不会重启桌面。",
+        "Open the desktop service for this account. Restarting may interrupt other local sessions and discard changes under review. Waiting until the next launch is recommended. Viewing the service does not restart the desktop.",
+    )
 }
 
 fn format_stage_policy_summary(cfg: &ActiveThemeConfig) -> String {
@@ -68,35 +54,21 @@ pub(super) fn build_stage_policy_card(
     loc: UiLocale,
 ) -> gtk4::Box {
     let init_cfg = runtime.theme_state.borrow().clone();
-    let boot_renderer = Rc::new(Cell::new(init_cfg.ui_gtk_renderer));
 
     let (card, actions, body) = build_section_card(
-        tr(loc, "渲染引擎与常驻内存策略", "Stage Engine & UI Residence Policy"),
-        Some(tr(
+        tr(
             loc,
-            "控制桌面面板在闲置时的内存与显存回收节奏，以及渲染后端优先级；切换渲染后端后可点击下方按钮重启桌面服务使其生效。",
-            "Tune idle memory and GPU buffer reclamation for panel surfaces and choose the GTK4 renderer backend preference; restart the desktop shell after changing the renderer.",
-        )),
+            "渲染引擎与常驻内存策略",
+            "Stage Engine & UI Residence Policy",
+        ),
+        Some(policy_help(loc)),
     );
 
-    let restart_btn = gtk4::Button::with_label(tr(
-        loc,
-        "重启桌面服务以应用",
-        "Restart Shell to Apply",
-    ));
-    restart_btn.add_css_class("nd-action-primary");
-    restart_btn.set_hexpand(false);
-    restart_btn.set_visible(false);
-    restart_btn.set_tooltip_text(Some(tr(
-        loc,
-        "重启当前用户级桌面会话服务使新的渲染后端生效（无需管理员权限）",
-        "Restart the user-level desktop shell service to apply the new renderer backend (no root required)",
-    )));
-    set_pointer(&restart_btn);
-    if runtime.read_only_mode {
-        restart_btn.set_sensitive(false);
-    }
-    actions.append(&restart_btn);
+    let review = gtk4::Button::with_label(tr(loc, "查看桌面服务", "View Desktop Service"));
+    review.add_css_class("nd-action-secondary");
+    review.set_tooltip_text(Some(review_help(loc)));
+    set_pointer(&review);
+    actions.append(&review);
 
     let state_badge = gtk4::Label::new(Some(init_cfg.stage_ui_residence.label(loc)));
     state_badge.add_css_class("nd-badge");
@@ -131,7 +103,6 @@ pub(super) fn build_stage_policy_card(
         .collect();
     let res_seg = {
         let rt = runtime.clone();
-        let coord_c = coord.clone();
         let res_desc_c = res_desc.clone();
         let badge_c = state_badge.clone();
         let st_c = status_lbl.clone();
@@ -145,11 +116,6 @@ pub(super) fn build_stage_policy_card(
             set_badge_state(&badge_c, BadgeKind::Ok, target.label(loc));
             st_c.set_text(&format_stage_policy_summary(&cfg_snapshot));
             rt.persist_stage_policy_and_reload(target, renderer);
-            coord_c.toast(tr(
-                loc,
-                "已更新桌面面板常驻内存策略并实时生效。",
-                "Updated panel residence policy and applied live.",
-            ));
         })
     };
     res_lr.trailing.append(&res_seg.container);
@@ -174,11 +140,8 @@ pub(super) fn build_stage_policy_card(
         .collect();
     let ren_seg = {
         let rt = runtime.clone();
-        let coord_c = coord.clone();
         let ren_desc_c = ren_desc.clone();
-        let restart_w = restart_btn.downgrade();
         let st_c = status_lbl.clone();
-        let boot_r = Rc::clone(&boot_renderer);
         build_segmented(&ren_opts, init_cfg.ui_gtk_renderer, move |target| {
             let (cfg_snapshot, residence) = {
                 let mut g = rt.theme_state.borrow_mut();
@@ -186,16 +149,8 @@ pub(super) fn build_stage_policy_card(
                 (g.clone(), g.stage_ui_residence)
             };
             ren_desc_c.set_text(target.description(loc));
-            if let Some(restart_btn) = restart_w.upgrade() {
-                restart_btn.set_visible(target != boot_r.get());
-            }
             st_c.set_text(&format_stage_policy_summary(&cfg_snapshot));
             rt.persist_stage_policy_and_reload(residence, target);
-            coord_c.toast(tr(
-                loc,
-                "已保存渲染后端偏好，重启桌面服务后生效。",
-                "Saved renderer preference; restart the desktop shell to apply.",
-            ));
         })
     };
     ren_lr.trailing.append(&ren_seg.container);
@@ -204,59 +159,66 @@ pub(super) fn build_stage_policy_card(
     body.append(&policy_list);
     body.append(&status_lbl);
 
-    // Wire safe user-level `systemctl --user restart niridesk-shell.service` button
-    {
-        let rt = runtime.clone();
-        let coord_c = coord.clone();
-        let st_c = status_lbl.clone();
-        let boot_done = Rc::clone(&boot_renderer);
-        let rt_done = rt.clone();
-        restart_btn.connect_clicked(move |btn| {
-            if rt.read_only_mode {
-                return;
+    let receipt = gtk4::Label::builder()
+        .xalign(0.)
+        .hexpand(true)
+        .wrap(true)
+        .width_chars(1)
+        .build();
+    receipt.add_css_class("nd-caption");
+    body.append(&receipt);
+    let callback: Rc<dyn Fn(AppearanceStatus, bool)> = {
+        let message = receipt.downgrade();
+        let button = review.downgrade();
+        let preview = runtime.read_only_mode;
+        Rc::new(move |status, _| {
+            if let Some(label) = message.upgrade() {
+                label.set_visible(!preview && status != AppearanceStatus::Ready);
+                label.set_text(status.message(loc));
             }
-            btn.set_sensitive(false);
-            let btn_done = btn.downgrade();
-            let coord_done = coord_c.clone();
-            let st_done = st_c.clone();
-            let boot_inner = Rc::clone(&boot_done);
-            let theme_inner = Rc::clone(&rt_done.theme_state);
-            coord_c.spawn_scoped(
-                &rt,
-                async move {
-                    control_systemd_user_unit("niridesk-shell.service", SystemdUnitAction::Restart)
-                        .await
-                        .map_err(|e| e.to_string())
-                },
-                move |res| {
-                    let btn_opt = btn_done.upgrade();
-                    if let Some(ref btn) = btn_opt {
-                        btn.set_sensitive(true);
-                    }
-                    match res {
-                        Ok(_) => {
-                            boot_inner.set(theme_inner.borrow().ui_gtk_renderer);
-                            if let Some(ref btn) = btn_opt {
-                                btn.set_visible(false);
-                            }
-                            let msg = tr(
-                                loc,
-                                "已重启桌面会话服务并应用新的渲染后端。",
-                                "Restarted desktop shell service with the selected renderer.",
-                            );
-                            st_done.set_text(msg);
-                            coord_done.toast(msg);
-                        }
-                        Err(err) => {
-                            let msg = format_restart_failed_msg(&err, loc);
-                            st_done.set_text(&msg);
-                            coord_done.toast(&msg);
-                        }
-                    }
-                },
-            );
-        });
-    }
+            if let Some(btn) = button.upgrade() {
+                btn.set_sensitive(!preview && !status.busy());
+            }
+        })
+    };
+    runtime.appearance.on_status(&callback);
+    receipt.connect_destroy(move |_| {
+        let _lease = &callback;
+    });
+
+    let rt = runtime.clone();
+    let coord = coord.clone();
+    review.connect_clicked(move |btn| {
+        if rt.read_only_mode {
+            return;
+        }
+        if rt.appearance.reviewed().is_none() {
+            coord.toast(tr(
+                loc,
+                "请先在主题预设中刷新并核对外观设置。",
+                "Refresh the appearance settings in Presets first.",
+            ));
+            return;
+        }
+        let generation = coord.generation();
+        let next = rt.clone();
+        let done = coord.clone();
+        confirm_action(
+            Some(btn),
+            tr(
+                loc,
+                "查看当前用户的桌面服务？",
+                "View this account’s desktop service?",
+            ),
+            review_help(loc),
+            tr(loc, "查看服务", "View Service"),
+            move || {
+                if done.generation() == generation {
+                    next.appearance.request_service_review(&done);
+                }
+            },
+        );
+    });
 
     // Keep synchronized when external theme/config reloads update `ActiveThemeConfig`.
     {
@@ -271,7 +233,11 @@ pub(super) fn build_stage_policy_card(
             ren_seg_w.set_active(cfg.ui_gtk_renderer);
             res_desc_w.set_text(cfg.stage_ui_residence.description(cfg.locale));
             ren_desc_w.set_text(cfg.ui_gtk_renderer.description(cfg.locale));
-            set_badge_state(&badge_w, BadgeKind::Ok, cfg.stage_ui_residence.label(cfg.locale));
+            set_badge_state(
+                &badge_w,
+                BadgeKind::Ok,
+                cfg.stage_ui_residence.label(cfg.locale),
+            );
             st_w.set_text(&format_stage_policy_summary(cfg));
         });
     }
@@ -281,76 +247,28 @@ pub(super) fn build_stage_policy_card(
 
 #[cfg(test)]
 mod tests {
-    use niridesk_design::{UiLocale as DesignLocale, validate_single_language_copy};
-
     use super::*;
-
     #[test]
     fn stage_policy_card_copy_passes_strict_single_language_audit() {
-        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
-            let d_loc = match loc {
-                UiLocale::ZhCn => DesignLocale::ZhCn,
-                UiLocale::EnUs => DesignLocale::EnUs,
-            };
-            for copy in [
-                tr(loc, "渲染引擎与常驻内存策略", "Stage Engine & UI Residence Policy"),
-                tr(
-                    loc,
-                    "控制桌面面板在闲置时的内存与显存回收节奏，以及渲染后端优先级；切换渲染后端后可点击下方按钮重启桌面服务使其生效。",
-                    "Tune idle memory and GPU buffer reclamation for panel surfaces and choose the GTK4 renderer backend preference; restart the desktop shell after changing the renderer.",
-                ),
-                tr(loc, "面板常驻与内存策略", "Panel Residence Policy"),
-                tr(loc, "界面渲染后端优先级", "GTK4 Renderer Backend"),
-                tr(loc, "重启桌面服务以应用", "Restart Shell to Apply"),
-                tr(
-                    loc,
-                    "重启当前用户级桌面会话服务使新的渲染后端生效（无需管理员权限）",
-                    "Restart the user-level desktop shell service to apply the new renderer backend (no root required)",
-                ),
-                tr(
-                    loc,
-                    "已更新桌面面板常驻内存策略并实时生效。",
-                    "Updated panel residence policy and applied live.",
-                ),
-                tr(
-                    loc,
-                    "已保存渲染后端偏好，重启桌面服务后生效。",
-                    "Saved renderer preference; restart the desktop shell to apply.",
-                ),
-                tr(
-                    loc,
-                    "已重启桌面会话服务并应用新的渲染后端。",
-                    "Restarted desktop shell service with the selected renderer.",
-                ),
+        for loc in UiLocale::ALL {
+            for text in [
+                policy_help(loc),
+                review_help(loc),
+                tr(loc, "查看桌面服务", "View Desktop Service"),
             ] {
                 assert_eq!(
-                    validate_single_language_copy(d_loc, copy),
-                    Ok(()),
-                    "stage_policy copy violation ({loc:?}): {copy:?}"
+                    niridesk_design::validate_single_language_copy(loc, text),
+                    Ok(())
                 );
             }
         }
     }
 
     #[test]
-    fn restart_error_formatter_strips_17_bidi_controls_and_collapses_whitespace_first() {
-        let bidi_all_17 = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
-        let hostile = format!("  unit{bidi_all_17}\r\n\t\u{00A0}\u{3000}failed\x07\x1b!  ");
-        assert_eq!(sanitize_status_text(&hostile, 64), "unit failed!");
-        assert_eq!(sanitize_status_text("abcdef", 0), "");
-        assert_eq!(sanitize_status_text("abcdef", 1), "…");
-        assert_eq!(sanitize_status_text("ab cdef", 4), "ab…");
-        assert_eq!(
-            format_restart_failed_msg(&hostile, UiLocale::EnUs),
-            "Failed to restart desktop shell: unit failed!"
-        );
-        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
-            let d_loc = match loc {
-                UiLocale::ZhCn => DesignLocale::ZhCn,
-                UiLocale::EnUs => DesignLocale::EnUs,
-            };
-            let empty = format_restart_failed_msg(&format!("\r\n{bidi_all_17}\x00\x7f"), loc);
-            assert_eq!(validate_single_language_copy(d_loc, &empty), Ok(()));
-        }
+    fn review_explicitly_describes_timing_and_risk_to_other_sessions() {
+        assert!(policy_help(UiLocale::ZhCn).contains("下次启动"));
+        assert!(policy_help(UiLocale::EnUs).contains("next desktop launch"));
+        assert!(review_help(UiLocale::ZhCn).contains("其他本地会话"));
+        assert!(review_help(UiLocale::EnUs).contains("other local sessions"));
     }
 }

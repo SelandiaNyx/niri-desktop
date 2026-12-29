@@ -163,9 +163,10 @@ pub(super) fn sanitize_font_scale(opt: Option<f32>, fallback: f32) -> f32 {
         .map_or(safe_fallback, |v| v.clamp(MIN_FONT_SCALE, MAX_FONT_SCALE))
 }
 
-/// Accept finite non-default mono font sizes strictly within `6.0..=32.0`.
+/// Keep the live range aligned with Studio, design tokens and Shell startup.
+/// Switching palettes must not drop a previously selected large font.
 pub(super) fn sanitize_mono_size(raw: f64) -> Option<f32> {
-    (raw.is_finite() && (6.0..=32.0).contains(&raw) && (raw - 11.5).abs() > 0.05)
+    (raw.is_finite() && (6.0..=48.0).contains(&raw) && (raw - 11.5).abs() > 0.05)
         .then_some(raw as f32)
 }
 
@@ -341,7 +342,7 @@ impl ShellCoordinator {
         };
         dark_theme = dark_theme.with_font_overrides(ui_ov.as_deref(), mono_ov.as_deref(), sz_ov);
         light_theme = light_theme.with_font_overrides(ui_ov.as_deref(), mono_ov.as_deref(), sz_ov);
-        let resolved = if dark { dark_theme.clone() } else { light_theme.clone() };
+        let resolved = if dark { dark_theme } else { light_theme };
         let theme_changed = resolved != self.model.theme;
         let edge_changed = target_edge != self.model.snapshot.rail_edge;
         let rail_style_changed = target_rail_style != self.model.snapshot.rail_style
@@ -349,8 +350,8 @@ impl ShellCoordinator {
         let locale_changed = target_locale != self.model.snapshot.locale;
 
         Ok(ResolvedThemeUpdate {
-            explicit_empty_reload, preset_id: preset.id, preset_corner_profile: preset.corner_profile,
-            dark_theme, light_theme, resolved, target_dynamic, target_seed, target_variant, store_seed, store_variant,
+            explicit_empty_reload, full_reload: explicit_empty_reload, preset_id: preset.id, preset_corner_profile: preset.corner_profile,
+            resolved, target_dynamic, target_seed, target_variant, store_seed, store_variant,
             stored_optical_frost, stored_hue_nudge, stored_chroma_scale, prev_dark, dark, mode,
             target_eye_care, preset_switching, clear_opacity_override: params.clear_opacity_override,
             target_opacity, target_edge, target_rail_style, target_rail_telemetry, target_locale,

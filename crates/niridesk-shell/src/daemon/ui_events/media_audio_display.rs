@@ -5,11 +5,11 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gtk4_layer_shell::KeyboardMode;
-use niridesk_ipc::{OsdPayload, ShellSurface, SurfaceAction, UiLocale};
+use niridesk_ipc::{ShellSurface, SurfaceAction};
 use niridesk_sys::audio::AudioAction;
 
 use super::super::{ShellCoordinator, remove_source_if_live};
-use super::super::theme_engine::preferences::Edits;
+use super::super::theme_engine::preferences::{Edits, NightTask, Reply};
 use crate::state::{BackendCommand, UiEvent};
 use crate::surfaces::dynamic_island::{
     IslandOpenTrigger, IslandPillClickOutcome, resolve_rail_pill_click,
@@ -297,55 +297,12 @@ pub(super) fn handle_media_audio_display_event(
         }
         UiEvent::BrightnessUpdated(state) => super::brightness::receive(rc_coord, state),
         UiEvent::ToggleNightLight => {
-            let mut guard = rc_coord.borrow_mut();
-            guard.model.night_light_enabled = !guard.model.night_light_enabled;
-            let en = guard.model.night_light_enabled;
-            let kelvin = guard.model.night_light_kelvin;
-            let loc = guard.model.locale();
-            let mut edits = Edits::night_light();
-            edits.update("enabled", &mut guard.model.user_state.night_light.enabled, en);
-            edits.update("kelvin", &mut guard.model.user_state.night_light.kelvin, kelvin.clamp(2500, 6500) as u16);
-            guard.persist_preferences(edits);
-            if guard.is_quick_deck_open() {
-                guard.quick_deck.sync_from_model(&guard.model);
-            } else {
-                guard.quick_deck_dirty = true;
-            }
-            guard
-                .backend
-                .send(BackendCommand::SetNightLight { enabled: en, kelvin });
-            let label = match (en, loc) {
-                (true, UiLocale::ZhCn) => format!("{kelvin}K 护眼夜览已开启"),
-                (false, UiLocale::ZhCn) => "护眼夜览已关闭".to_string(),
-                (true, UiLocale::EnUs) => format!("{kelvin}K Night Light Enabled"),
-                (false, UiLocale::EnUs) => "Night Light Disabled".to_string(),
-            };
-            guard.present_osd(&OsdPayload::Custom {
-                icon: "weather-clear-night-symbolic".to_string(),
-                label,
-                progress: None,
-            });
+            rc_coord.borrow_mut().queue_night(NightTask::Toggle, Reply::default());
         }
         UiEvent::SetNightLight { enabled, kelvin } => {
-            let mut guard = rc_coord.borrow_mut();
-            guard.model.night_light_enabled = enabled;
-            if let Some(k) = kelvin {
-                guard.model.night_light_kelvin = k.clamp(2500, 6500);
-            }
-            let eff_kelvin = guard.model.night_light_kelvin;
-            let mut edits = Edits::night_light();
-            edits.update("enabled", &mut guard.model.user_state.night_light.enabled, enabled);
-            edits.update("kelvin", &mut guard.model.user_state.night_light.kelvin, eff_kelvin as u16);
-            guard.persist_preferences(edits);
-            if guard.is_quick_deck_open() {
-                guard.quick_deck.sync_from_model(&guard.model);
-            } else {
-                guard.quick_deck_dirty = true;
-            }
-            guard.backend.send(BackendCommand::SetNightLight {
-                enabled,
-                kelvin: eff_kelvin,
-            });
+            // The compound desktop-mode planner still reads its live projection
+            // synchronously. Ordinary RPCs take the deferred, verified route.
+            rc_coord.borrow_mut().preview_night_for_mode(enabled, kelvin);
         }
         UiEvent::ShowOsd(payload) => {
             rc_coord.borrow_mut().present_osd(&payload);

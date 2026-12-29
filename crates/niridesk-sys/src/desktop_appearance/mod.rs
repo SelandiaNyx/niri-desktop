@@ -25,8 +25,7 @@ pub(super) const GSETTINGS_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const MAX_ICON_SCAN_ENTRIES_PER_DIR: usize = 512;
 
 pub use apply::{
-    apply_cursor_theme_and_size, apply_icon_theme, apply_mono_font, apply_ui_font,
-    probe_desktop_appearance_snapshot,
+    apply_cursor_theme_and_size, probe_desktop_appearance_snapshot,
 };
 pub use discovery::{
     discover_icon_and_cursor_themes, parse_fc_list_fonts, probe_font_catalog,

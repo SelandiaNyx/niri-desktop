@@ -139,7 +139,7 @@ pub async fn restore_factory_defaults_transactional(
             let default_perf = json!({
                 "mode": "balanced",
                 "work_mode": "balanced",
-                "auto_dynamic": true,
+                "auto_dynamic": false,
                 "gaming_vrr": true,
                 "gaming_low_latency_audio": false,
                 "gaming_auto_dnd": true,

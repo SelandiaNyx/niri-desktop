@@ -14,11 +14,11 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
     StaticCardSpec {
         tab: StudioTab::PerformanceGaming,
         card_id: "perf-modes",
-        zh: "四档性能模式、自动游戏识别与内核调度",
-        en: "4-Stage Performance Profiles, Auto-Gaming & Kernel Schedulers",
-        sub_zh: "切换节能、均衡、性能与游戏四档策略，查看 sched_ext 与 GameMode 状态",
-        sub_en: "Switch Eco, Balanced, Performance, and Gaming profiles with sched_ext and GameMode status",
-        kw: "performance eco balanced gaming auto scx gamemode 性能 节能 均衡 游戏 调度",
+        zh: "性能模式与自动游戏识别",
+        en: "Performance profiles and automatic gaming mode",
+        sub_zh: "核对电源档位，切换或撤销偏好，按需启用游戏临时加速",
+        sub_en: "Review the active power profile, switch or undo preferences, and opt in to game detection",
+        kw: "perf-modes performance eco balanced gaming auto game focus power profiles daemon gamemode undo 性能 节能 均衡 游戏模式 自动游戏 电源档位 撤销",
     },
     StaticCardSpec {
         tab: StudioTab::PerformanceGaming,

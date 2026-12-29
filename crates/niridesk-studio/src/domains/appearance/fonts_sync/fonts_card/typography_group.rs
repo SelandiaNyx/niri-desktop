@@ -42,12 +42,12 @@ pub(super) fn build_typography_group(
 
     let (ui_row_box, ui_dd, ui_size_spin, ui_specimen, ui_active_badge, apply_ui_btn) =
         build_font_row(
-            tr(loc, "系统界面字体", "UI Interface Font"),
+            tr(loc, "桌面界面字体", "Desktop Font"),
             10.0,
             tr(
                 loc,
-                "设置 GTK3/GTK4 界面基准字号 (6–48pt)",
-                "Set GTK3/GTK4 UI font size (6–48 pt)",
+                "预览并保存应用字号偏好。桌面文字大小由主题缩放控制。",
+                "Preview and save the app font size. Theme scaling controls desktop text size.",
             ),
             tr(loc, "应用界面字体", "Apply UI Font"),
             "nd-action-primary",
@@ -65,7 +65,7 @@ pub(super) fn build_typography_group(
 
     let (mono_row_box, mono_dd, mono_size_spin, mono_specimen, mono_active_badge, apply_mono_btn) =
         build_font_row(
-            tr(loc, "等宽与终端字体", "Monospace & Terminal Font"),
+            tr(loc, "等宽字体", "Monospace Font"),
             12.0,
             tr(
                 loc,

@@ -6,7 +6,6 @@ use super::network_manager::*;
 use super::polkit_agent::*;
 use super::power_logind::*;
 use crate::niri::NiriWindow;
-use niridesk_ipc::PerfMode;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
@@ -93,45 +92,6 @@ use tokio::net::UnixStream;
     }
 
     #[tokio::test]
-    async fn perf_orchestrator_respects_auto_dynamic_toggle() {
-        let policy = PerfPolicyConfig {
-            work_mode: PerfMode::Performance,
-            auto_dynamic: false,
-            ..PerfPolicyConfig::default()
-        };
-        let mut orch = PerfOrchestrator::new(None, None, policy);
-
-        let game = dummy_window("cs2", "Counter-Strike 2");
-        let desktop = dummy_window("antigravity", "Rust Workspace");
-
-        // When `auto_dynamic` is OFF, focusing a game MUST NOT switch to Gaming mode.
-        assert!(orch.on_focused_window_changed(Some(&game)).await.is_none());
-        assert_eq!(orch.current_mode(), PerfMode::Performance);
-
-        // When `auto_dynamic` is ON, focusing a game elevates to Gaming mode and exiting restores `work_mode`.
-        orch.set_auto_enabled(true);
-        let entered = orch
-            .on_focused_window_changed(Some(&game))
-            .await
-            .expect("should auto-enter Gaming mode when auto_dynamic is enabled");
-        assert_eq!(entered.mode, PerfMode::Gaming);
-        assert!(entered.auto_triggered);
-        assert_eq!(orch.current_mode(), PerfMode::Gaming);
-
-        let exited = orch
-            .on_focused_window_changed(Some(&desktop))
-            .await
-            .expect("should restore work_mode when leaving game");
-        assert_eq!(exited.mode, PerfMode::Performance);
-        assert_eq!(orch.current_mode(), PerfMode::Performance);
-
-        // Turning `auto_dynamic` back OFF prevents any further automatic switch to Gaming mode.
-        orch.set_auto_enabled(false);
-        assert!(orch.on_focused_window_changed(Some(&game)).await.is_none());
-        assert_eq!(orch.current_mode(), PerfMode::Performance);
-    }
-
-    #[tokio::test]
     async fn polkit_helper_conversation_driver_handles_prompt_and_success() {
         let (client_sock, server_sock) = UnixStream::pair().unwrap();
         let server_task = tokio::spawn(async move {
@@ -195,29 +155,6 @@ use tokio::net::UnixStream;
         assert!(authenticate_polkit_cookie("alice", "cookie\0x", b"pw".to_vec()).await.is_err());
         assert!(authenticate_polkit_cookie("alice", "cookie", b"pw\r\n".to_vec()).await.is_err());
         assert!(authenticate_polkit_cookie("alice", "cookie", b"pw\0".to_vec()).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn manual_gaming_mode_exit_restores_auto_enabled_dnd() {
-        let policy = PerfPolicyConfig {
-            work_mode: PerfMode::Balanced,
-            auto_dynamic: false,
-            gaming_vrr: false,
-            gaming_auto_dnd: true,
-            gaming_mute_wallpaper: false,
-            gaming_pause_wallpaper: false,
-            custom_game_app_ids: Vec::new(),
-        };
-        let mut orch = PerfOrchestrator::new(None, None, policy);
-        let entered = orch.apply_mode(PerfMode::Gaming, false).await;
-        assert_eq!(entered.recommended_dnd, Some(true));
-
-        let exited = orch.apply_mode(PerfMode::Balanced, false).await;
-        assert_eq!(
-            exited.recommended_dnd,
-            Some(false),
-            "manually leaving Gaming must restore DND back to false when Gaming enabled it"
-        );
     }
 
     #[test]

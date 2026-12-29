@@ -1,8 +1,9 @@
 //! Desktop Appearance Snapshot Probing & Live Apply Helpers (`desktop_appearance::apply`).
 //!
 //! - **What this file owns**: Aggregating fonts, icon/cursor themes, GTK3/GTK4 `settings.ini`,
-//!   `gsettings`, and `conf/input.kdl` into [`DesktopAppearanceSnapshot`], and applying UI font,
-//!   mono font, icon theme, and cursor theme/size with `niri validate -c` gating.
+//!   `gsettings`, and `conf/input.kdl` into [`DesktopAppearanceSnapshot`], and applying cursor
+//!   theme/size with `niri validate -c` gating. Font and icon preferences
+//!   use AppearanceDocument and never imply permission to edit other apps.
 //! - **Explicitly does NOT touch**: Never panics when `gsettings` or `niri` is absent; reports
 //!   warnings cleanly and degrades gracefully.
 
@@ -23,13 +24,12 @@ use super::discovery::{
     discover_icon_and_cursor_themes, probe_font_catalog, run_bounded_stdout, visible_icon_themes,
 };
 use super::gtk_and_kdl::{
-    format_gtk_font_name, patch_input_kdl_cursor, read_gtk_settings_ini_at, split_gtk_font_name,
+    patch_input_kdl_cursor, read_gtk_settings_ini_at, split_gtk_font_name,
     write_gtk_settings_ini_at,
 };
 use super::types_and_validation::{
     DesktopAppearanceApplyOutcome, DesktopAppearanceSnapshot, default_gtk_settings_paths,
-    sanitize_appearance_text, validate_cursor_size, validate_font_family_name,
-    validate_font_size_pt, validate_theme_id,
+    sanitize_appearance_text, validate_cursor_size, validate_theme_id,
 };
 
 const REAP_GRACE_TIMEOUT: Duration = Duration::from_millis(200);
@@ -219,85 +219,6 @@ pub async fn probe_desktop_appearance_snapshot(niri_dir: &Path) -> DesktopAppear
         gsettings_available,
         gsettings_monospace_font: gs_mono,
     }
-}
-
-/// Apply UI sans-serif font family & size across GTK3/GTK4 `settings.ini`, `gsettings`, and
-/// `appearance.json` (`font` key only, preserving `font_size` baseline).
-pub async fn apply_ui_font(
-    family: &str,
-    size_pt: u32,
-) -> Result<DesktopAppearanceApplyOutcome, SystemOpsError> {
-    let font_spec = format_gtk_font_name(family, size_pt)?;
-    let clean_family = validate_font_family_name(family)?;
-    let (gtk3_path, gtk4_path) = default_gtk_settings_paths().ok_or_else(|| {
-        SystemOpsError::Validation("unable to resolve XDG_CONFIG_HOME / HOME".into())
-    })?;
-
-    let mut outcome = DesktopAppearanceApplyOutcome::default();
-    let updates = [("gtk-font-name", font_spec.as_str())];
-    write_gtk_settings_ini_at(&gtk3_path, &updates)?;
-    outcome.gtk3_updated = true;
-    write_gtk_settings_ini_at(&gtk4_path, &updates)?;
-    outcome.gtk4_updated = true;
-
-    let valid_pt = validate_font_size_pt(size_pt)?;
-    let app_path = AppearanceConfigFile::default_path();
-    let mut app_cfg = AppearanceConfigFile::load_from(&app_path);
-    app_cfg.font = clean_family;
-    app_cfg.font_size = f64::from(valid_pt);
-    let _ = app_cfg.save_to(&app_path);
-
-    outcome.gsettings_updated = set_gnome_interface_gsetting("font-name", &font_spec).await;
-    Ok(outcome)
-}
-
-/// Apply monospace font family & size via `gsettings monospace-font-name` and `appearance.json`.
-pub async fn apply_mono_font(
-    family: &str,
-    size_pt: u32,
-) -> Result<DesktopAppearanceApplyOutcome, SystemOpsError> {
-    let font_spec = format_gtk_font_name(family, size_pt)?;
-    let clean_family = validate_font_family_name(family)?;
-    let valid_pt = validate_font_size_pt(size_pt)?;
-
-    let app_path = AppearanceConfigFile::default_path();
-    let mut app_cfg = AppearanceConfigFile::load_from(&app_path);
-    app_cfg.mono_font = clean_family;
-    app_cfg.mono_size = f64::from(valid_pt);
-    app_cfg.save_to(&app_path)?;
-
-    Ok(DesktopAppearanceApplyOutcome {
-        gsettings_updated: set_gnome_interface_gsetting("monospace-font-name", &font_spec).await,
-        ..Default::default()
-    })
-}
-
-/// Apply XDG Icon Theme across GTK3/GTK4 `settings.ini` and best-effort `gsettings`.
-pub async fn apply_icon_theme(
-    theme_id: &str,
-) -> Result<DesktopAppearanceApplyOutcome, SystemOpsError> {
-    let clean_id = validate_theme_id(theme_id)?;
-    let (gtk3_path, gtk4_path) = default_gtk_settings_paths().ok_or_else(|| {
-        SystemOpsError::Validation("unable to resolve XDG_CONFIG_HOME / HOME".into())
-    })?;
-
-    let mut outcome = DesktopAppearanceApplyOutcome::default();
-    let updates = [("gtk-icon-theme-name", clean_id.as_str())];
-    write_gtk_settings_ini_at(&gtk3_path, &updates)?;
-    outcome.gtk3_updated = true;
-    write_gtk_settings_ini_at(&gtk4_path, &updates)?;
-    outcome.gtk4_updated = true;
-
-    // Persist chosen icon theme in `appearance.json` so subsequent `write_cross_app_themes`
-    // theme/polarity syncs and `niridesk-shell` boots preserve the user's icon theme instead of
-    // clobbering it back to hardcoded `Papirus-Dark`/`Papirus-Light`.
-    let app_path = AppearanceConfigFile::default_path();
-    let mut app_cfg = AppearanceConfigFile::load_from(&app_path);
-    app_cfg.icon_theme = Some(clean_id.clone());
-    let _ = app_cfg.save_to(&app_path);
-
-    outcome.gsettings_updated = set_gnome_interface_gsetting("icon-theme", &clean_id).await;
-    Ok(outcome)
 }
 
 /// Apply Cursor Theme & Size across GTK3/GTK4 `settings.ini`, best-effort `gsettings`, and

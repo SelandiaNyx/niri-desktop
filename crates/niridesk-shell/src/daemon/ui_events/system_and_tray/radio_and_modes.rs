@@ -24,7 +24,8 @@ use niridesk_sys::text_sanitize::sanitize_single_line;
 use crate::daemon::ShellCoordinator;
 use crate::daemon::ipc_dispatch;
 use crate::daemon::theme_engine::schedule_deferred_theme_housekeeping;
-use crate::daemon::ui_events::apply_perf_state_change;
+use crate::daemon::ui_events::performance;
+use crate::state::PerformanceOp;
 use crate::state::{BackendCommand, UiEvent, next_archetype_preset_id};
 
 pub(super) fn wifi_needs_auth_label(loc: UiLocale, ssid: &str) -> String {
@@ -131,28 +132,13 @@ pub(super) fn handle_radio_or_mode_event(rc_coord: &Rc<RefCell<ShellCoordinator>
                 .borrow_mut()
                 .maybe_refresh_wireless_batteries(Duration::from_millis(150));
         }
-        UiEvent::CyclePerfMode => {
-            let mut guard = rc_coord.borrow_mut();
-            let next = guard.model.snapshot.perf_mode.next();
-            apply_perf_state_change(&mut guard, Some(next), None);
-        }
-        UiEvent::SetPerfMode(mode) => {
-            let mut guard = rc_coord.borrow_mut();
-            apply_perf_state_change(&mut guard, Some(mode), None);
-        }
-        UiEvent::SetPerfModeAndAuto { mode, auto_enabled } => {
-            let mut guard = rc_coord.borrow_mut();
-            apply_perf_state_change(&mut guard, Some(mode), auto_enabled);
-        }
-        UiEvent::TogglePerfAuto => {
-            let mut guard = rc_coord.borrow_mut();
-            let next_auto = !guard.model.snapshot.perf_auto;
-            apply_perf_state_change(&mut guard, None, Some(next_auto));
-        }
-        UiEvent::SetPerfAuto(enabled) => {
-            let mut guard = rc_coord.borrow_mut();
-            apply_perf_state_change(&mut guard, None, Some(enabled));
-        }
+        UiEvent::CyclePerfMode => performance::command(&mut rc_coord.borrow_mut(), PerformanceOp::Cycle),
+        UiEvent::SetPerfMode(mode) => performance::command(&mut rc_coord.borrow_mut(), PerformanceOp::Set(mode, None)),
+        UiEvent::SetPerfModeAndAuto { mode, auto_enabled } => performance::command(
+            &mut rc_coord.borrow_mut(), PerformanceOp::Set(mode, auto_enabled),
+        ),
+        UiEvent::TogglePerfAuto => performance::command(&mut rc_coord.borrow_mut(), PerformanceOp::Auto(None)),
+        UiEvent::SetPerfAuto(enabled) => performance::command(&mut rc_coord.borrow_mut(), PerformanceOp::Auto(Some(enabled))),
         UiEvent::ApplyDesktopMode(action) => {
             // `handle_ui_event` holds no `RefCell` borrow on `rc_coord` here, so forwarding
             // directly into `handle_ipc_request` reuses the single source of truth for Desktop
@@ -164,6 +150,7 @@ pub(super) fn handle_radio_or_mode_event(rc_coord: &Rc<RefCell<ShellCoordinator>
         }
         UiEvent::ToggleDnd => {
             let mut guard = rc_coord.borrow_mut();
+            guard.model.perf_dnd_owned = false;
             guard.model.snapshot.dnd_enabled = !guard.model.snapshot.dnd_enabled;
             let dnd = guard.model.snapshot.dnd_enabled;
             if dnd {

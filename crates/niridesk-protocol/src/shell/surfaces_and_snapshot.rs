@@ -212,7 +212,7 @@ impl Default for ShellStateSnapshot {
             focused_app_id: None,
             focused_title: None,
             perf_mode: PerfMode::Balanced,
-            perf_auto: true,
+            perf_auto: false,
             idle_inhibited: false,
             dnd_enabled: false,
             unread_notifications: 0,

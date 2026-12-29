@@ -40,6 +40,7 @@
 | 内核调度 | [内核状态和文件分开审阅](docs/ARCHITECTURE.md#28-内核调度与文件预设)。三种目标在私有用户命名空间中验证。未启停实际调度器。 |
 | 媒体隐私 | [音频模式、摄像头与共享](docs/ARCHITECTURE.md#29-音频模式与媒体隐私)。隔离虚拟机中已验证固定、动态和暂停共享。预防加载驱动不会切断在用摄像头。 |
 | 网络与远程访问 | [按网卡审阅 DNS，按服务核对会话](docs/ARCHITECTURE.md#30-网络与远程服务)。三内核虚拟机验证同名连接、双栈与服务授权期间的会话变化。未在实机切换网络或开关远程服务。 |
+| 桌面偏好 | [夜灯、外观和性能](docs/ARCHITECTURE.md#31-偏好与电源档位) 共享受控字段写入，各自保存历史。开机和主题切换停止批量发布应用配置。三种内核已验证真实电源服务的两档回退和三档模拟驱动。 |
 | 通知和历史 | 通知页按版本提交、撤销。旧规则文件只作为导入来源。多进程写锁与在线备份使用合成数据库验证。[历史与偏好](docs/ARCHITECTURE.md#18-桌面历史和偏好) |
 | 应用控制 | 软件和性能页共用应用记录与控制面板。设置保存、当前窗口动作和软件包事务分别核验。运行窗口仅开放已确认归属的操作。[架构第 10 节](docs/ARCHITECTURE.md#10-单应用控制) |
 | 服务、定时任务与登录项 | 运行和开机分别确认。应用关联核对启动器和包归属，登录项保留独立手写命令。`service-v1` 配套助手与系统、用户两套管理器已在隔离虚拟机验证。图形授权代理、跨发行版的联动和真实维护效果仍需独立验收。[架构第 13 节](docs/ARCHITECTURE.md#13-服务和定时任务) |
@@ -58,7 +59,7 @@
 ## 3. 关键架构契约与开发机防踩坑备忘
 
 1. **宿主 `~/.config/niri` 实时软链接与本地配置保护**：
-   - 开发机上 `~/.config/niri` 软链接直指仓库 `niri/`。守护进程启动或切换主题时会实时刷新 `niri/theme/theme.kdl` 与 `niri/theme/alacritty.toml`——**切勿将运行时动态改写暂存进功能提交，也切勿粗暴执行 `git restore` 覆盖宿主当前活跃主题**。
+   - 开发机上 `~/.config/niri` 软链接直指仓库 `niri/`。已安装的旧版守护进程仍可能刷新 `niri/theme/theme.kdl` 与 `niri/theme/alacritty.toml`——**切勿将运行时动态改写暂存进功能提交，也切勿粗暴执行 `git restore` 覆盖宿主当前活跃主题**。
    - `niri/monitor.kdl`、`niri/conf/display-settings.kdl`、`niri/conf/render-guard.kdl`、`niri/conf/xe-vrr-matches.conf` 均为 git-ignored 本地硬件配置（仓库仅追踪 `*.example` 模板），分支切换、脚本部署或恢复出厂默认时必须完整保留。
 2. **`niridesk-backdrop` 物理隔离契约**：
    - `niridesk-lock` 与 `niridesk-greeter` 共用的零 GTK Cairo/Pango/GdkPixbuf 磨砂渲染逻辑存放在独立 `crates/niridesk-backdrop/` 中；**严禁作为 optional feature 并入 `niridesk-design`**，否则 Cargo workspace feature unification 会把 Cairo/Pango/Pixbuf 传染给依赖 `niridesk-design` 的 `niridesk-stage`。

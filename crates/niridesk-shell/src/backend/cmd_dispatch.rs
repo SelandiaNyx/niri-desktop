@@ -77,13 +77,7 @@ pub(super) async fn dispatch_backend_command(
                 rt.wireless_prober.trigger(rt.dbus.latest_bt_rx());
             }
         }
-        BackendCommand::ApplyPerfMode { mode, auto_enabled } => {
-            rt.telemetry.apply_perf_mode(mode, auto_enabled).await;
-            let env = rt
-                .telemetry
-                .wallpaper_env(rt.audio_disp.audio(), rt.audio_disp.latest_snap());
-            rt.wallpaper.sync_on_perf_applied(&env).await;
-        }
+        BackendCommand::Performance(request) => rt.telemetry.request_performance(request),
         BackendCommand::SetIdleInhibited(inhibited) => {
             rt.telemetry.set_idle_inhibited(inhibited);
             rt.dbus.set_idle_inhibit_guard(inhibited).await;
@@ -118,16 +112,6 @@ pub(super) async fn dispatch_backend_command(
             rt.telemetry.publish_clipboard(mime_type, packet, intent);
         }
         BackendCommand::ClearWaylandClipboard => rt.telemetry.clear_clipboard(),
-        BackendCommand::WriteCrossAppThemePair {
-            dark,
-            light,
-            active_is_dark,
-        } => {
-            if let Some(ref tx) = rt.theme_writer_tx {
-                let scale = rt.telemetry.primary_output_scale();
-                let _ = tx.send((*dark, *light, active_is_dark, scale));
-            }
-        }
         BackendCommand::ReloadNiriConfig => {
             if !rt.ephemeral {
                 rt.telemetry.reload_niri_config().await;
@@ -142,15 +126,7 @@ pub(super) async fn dispatch_backend_command(
                 );
             }
         }
-        BackendCommand::ReloadPerformancePolicy => {
-            if !rt.ephemeral {
-                rt.telemetry.reload_performance_policy().await;
-                let env = rt
-                    .telemetry
-                    .wallpaper_env(rt.audio_disp.audio(), rt.audio_disp.latest_snap());
-                rt.wallpaper.sync_on_perf_applied(&env).await;
-            }
-        }
+        BackendCommand::ReloadPerformancePolicy => rt.telemetry.reload_performance_policy(),
         BackendCommand::ReloadRailLayout(cfg) => {
             spawn_or_stop_rail_capsule_worker(
                 &cfg,
@@ -193,7 +169,7 @@ pub(super) async fn dispatch_backend_command(
         BackendCommand::WallpaperReloadDisplay => {
             if !rt.ephemeral {
                 rt.telemetry.refresh_outputs_non_empty().await;
-                rt.telemetry.reload_performance_policy().await;
+                rt.telemetry.reload_performance_policy();
                 let env = rt
                     .telemetry
                     .wallpaper_env(rt.audio_disp.audio(), rt.audio_disp.latest_snap());

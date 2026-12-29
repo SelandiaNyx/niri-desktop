@@ -137,18 +137,34 @@ pub(super) fn build_trigger_probe(
     let rt = runtime.clone();
     let coord_c = coord.clone();
     let ro = runtime.read_only_mode;
+    let epoch=Rc::new(Cell::new(0u64));
     Rc::new(move || {
         let niri_dir = rt
             .niri_root_config
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
+        let current=epoch.get().saturating_add(1);
+        epoch.set(current);
+        let request=epoch.clone();
+        let editor=Rc::downgrade(&rt.appearance);
         let targets_done = targets.clone();
         let caches_done = caches.clone();
         coord_c.spawn_scoped(
             &rt,
             async move { probe_desktop_appearance_snapshot(&niri_dir).await },
-            move |snap| {
+            move |mut snap| {
+                if request.get()!=current {return;}
+                // A delayed desktop probe must not overwrite the preference
+                // saved while fonts were being enumerated.
+                if let Some(document)=editor.upgrade().and_then(|e|e.reviewed()) {
+                    let values=document.values();
+                    snap.effective_ui_font_family.clone_from(&values.font);
+                    snap.effective_ui_font_size_pt=values.font_size.round() as u32;
+                    snap.effective_mono_font_family.clone_from(&values.mono_font);
+                    snap.effective_mono_font_size_pt=values.mono_size.round() as u32;
+                    if let Some(id)=&values.icon_theme {snap.effective_icon_theme.clone_from(id);}
+                }
                 apply_appearance_snapshot(&snap, &targets_done, &caches_done, loc, ro);
             },
         );

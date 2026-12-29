@@ -7,8 +7,11 @@ use std::sync::{Arc, Mutex, Weak};
 use crate::daemon::ShellCoordinator;
 use crate::state::storage::Revision;
 
+mod appearance;
 mod document;
 mod language;
+mod night;
+pub(in crate::daemon) use night::NightTask;
 pub(in crate::daemon) use language::LanguageTask;
 mod patch;
 mod reload;
@@ -27,6 +30,8 @@ pub(in crate::daemon) struct Queue {
     pub(in crate::daemon) reload: Revision,
     pub(in crate::daemon) clock: Revision,
     applied_clock: u64,
+    night: Revision,
+    applied_night: u64,
     pub(in crate::daemon) system_clock: Revision,
 }
 

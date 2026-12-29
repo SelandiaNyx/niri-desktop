@@ -6,25 +6,22 @@
 //! - **Fault-isolation & safety boundaries**: Captures [`WeakQuickTileWidgets`] inside every
 //!   `connect_clicked`, `on_theme_changed`, and `spawn_scoped` closure to eliminate strong GTK
 //!   reference cycles; runs disk read-modify-write inside `tokio::task::spawn_blocking`;
-//!   serializes `performance.json` updates via `perf_write_lock`; rolls back optimistic UI state
+//!   accepts only verified profile results and reports unsupported Shell versions
 //!   and shows a sanitized toast on error; disables mutating tiles in `read_only_mode`.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::time::Duration;
 
 use gtk4::prelude::*;
 use niridesk_design::{ColorMode, tr};
-use niridesk_ipc::{DaemonRequest, IpcClient, PerfMode, UiLocale};
-use niridesk_sys::state_root_dir;
+use niridesk_ipc::{PerfMode, UiLocale};
 
 use super::WeakQuickTileWidgets;
 use super::display_sanitize::{format_night_light_save_error, format_perf_switch_error};
 use super::super::tile_widgets::{QuickTileWidgets, disable_tile_read_only, set_tile_state};
 use crate::domains::{BadgeKind, DomainCoordinator};
 use crate::i18n_helpers::perf_mode_copy;
-use crate::runtime::{StudioInitialData, StudioRuntime, write_json_atomic};
+use crate::runtime::{NightControl, NightStatus, StudioInitialData, StudioRuntime};
 
 /// Tile 1: Dark / Light (pure local theme state + broadcast; safe even in read-only previews).
 pub(super) fn wire_color_mode_tile(
@@ -83,7 +80,6 @@ pub(super) fn wire_night_light_tile(
     coord: &DomainCoordinator,
     loc: UiLocale,
 ) {
-    let nl_state = Rc::new(RefCell::new(initial.user_state.night_light));
     let render = move |t: &QuickTileWidgets, enabled: bool, kelvin: u16| {
         let txt = if enabled {
             format!("{}K", kelvin.clamp(2500, 6500))
@@ -103,7 +99,7 @@ pub(super) fn wire_night_light_tile(
         );
     };
     {
-        let s = *nl_state.borrow();
+        let s = initial.user_state.night_light;
         render(tile, s.enabled, s.kelvin);
     }
     if runtime.read_only_mode {
@@ -111,72 +107,36 @@ pub(super) fn wire_night_light_tile(
         return;
     }
 
-    let rt = runtime.clone();
-    let tile_w = WeakQuickTileWidgets::downgrade(tile);
-    let coord_c = coord.clone();
-    let nl_c = Rc::clone(&nl_state);
-    tile.btn.connect_clicked(move |_| {
-        let prev = *nl_c.borrow();
-        let snap = {
-            let mut s = nl_c.borrow_mut();
-            s.enabled = !s.enabled;
-            *s
-        };
-        if let Some(t) = tile_w.upgrade() {
-            render(&t, snap.enabled, snap.kelvin);
+    let weak = WeakQuickTileWidgets::downgrade(tile);
+    let feedback = coord.feedback();
+    let control = NightControl::attach(&tile.btn, runtime, coord, loc, move |view| {
+        let Some(tile) = weak.upgrade() else { return };
+        tile.btn.set_sensitive(!view.status.busy());
+        if let Some(s) = view.value {
+            render(&tile, s.enabled, s.kelvin);
+        } else {
+            // After a read failure the next click retries only the read, never
+            // an inferred toggle against the startup fallback.
+            let text = if view.status.busy() { tr(loc,"读取中","Reading") } else { tr(loc,"重试","Retry") };
+            set_tile_state(&tile, false, BadgeKind::Warn, text, false);
         }
-        let sock = rt.socket_path.clone();
-        let coord_done = coord_c.clone();
-        let tile_done_w = tile_w.clone();
-        let nl_done = Rc::clone(&nl_c);
-        coord_c.spawn_scoped(
-            &rt,
-            async move {
-                let save_res = tokio::task::spawn_blocking(move || {
-                    write_json_atomic(&state_root_dir().join("night-light.json"), &snap)
-                })
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r.map_err(|e| e.to_string()));
-                save_res?;
-                if let Err(err) = tokio::time::timeout(
-                    Duration::from_millis(500),
-                    IpcClient::send_oneshot(
-                        &sock,
-                        DaemonRequest::SetNightLight {
-                            enabled: snap.enabled,
-                            kelvin: Some(u32::from(snap.kelvin.clamp(2500, 6500))),
-                        },
-                    ),
-                )
-                .await
-                .map_err(|_| "timeout".to_string())
-                .and_then(|r| r.map_err(|e| e.to_string()))
-                {
-                    tracing::debug!(%err, "SetNightLight IPC failed after save");
-                }
-                Ok::<_, String>(snap.enabled)
-            },
-            move |res| match res {
-                Ok(enabled) => coord_done.toast(if enabled {
-                    tr(loc, "护眼夜灯已开启。", "Night Light turned on.")
-                } else {
-                    tr(loc, "护眼夜灯已关闭。", "Night Light turned off.")
-                }),
-                Err(err) => {
-                    *nl_done.borrow_mut() = prev;
-                    if let Some(tile_done) = tile_done_w.upgrade() {
-                        render(&tile_done, prev.enabled, prev.kelvin);
-                    }
-                    let msg = format_night_light_save_error(&err, loc);
-                    coord_done.toast(&msg);
-                }
-            },
-        );
+        let message = view.status.message(loc);
+        tile.btn.set_tooltip_text(Some(message));
+        if !tile.btn.is_mapped() { return; }
+        match view.status {
+            NightStatus::Saved { .. } => feedback.toast(message),
+            NightStatus::Failed { attempted:true, kind: std::io::ErrorKind::WouldBlock } =>
+                feedback.toast(&format_night_light_save_error(message, loc)),
+            NightStatus::Failed {attempted:true,..} => feedback.toast(message),
+            _ => {}
+        }
     });
+    tile.btn.connect_clicked(move |_| control.toggle());
 }
 
-/// Tile 3: Gaming <-> Balanced (mirrors the Performance page persistence + IPC fallback).
+/// Tile 3 shares the same versioned operation as the performance page.
+/// A stale revision, unsupported peer or temporary game request cannot
+/// silently overwrite the saved preference.
 pub(super) fn wire_performance_tile(
     tile: &QuickTileWidgets,
     runtime: &StudioRuntime,
@@ -184,18 +144,15 @@ pub(super) fn wire_performance_tile(
     coord: &DomainCoordinator,
     loc: UiLocale,
 ) {
-    let start_mode = if initial.daemon_online {
-        initial.shell_snapshot.perf_mode
-    } else {
-        PerfMode::from_slug(&initial.user_state.performance.mode).unwrap_or(PerfMode::Balanced)
-    };
-    let mode_cell = Rc::new(Cell::new(start_mode));
-    let render = move |t: &QuickTileWidgets, m: PerfMode| {
-        let (title, _, _) = perf_mode_copy(m, loc);
+    use crate::domains::performance_gaming::performance_control as control;
+    use niridesk_ipc::{PerformanceAction, PerformanceReview, StudioTab};
+    let render = move |tile: &QuickTileWidgets, mode: PerfMode| {
+        let (title, _, _) = perf_mode_copy(mode, loc);
+        let gaming = mode == PerfMode::Gaming;
         set_tile_state(
-            t,
-            m == PerfMode::Gaming,
-            if m == PerfMode::Gaming {
+            tile,
+            gaming,
+            if gaming {
                 BadgeKind::Accent
             } else {
                 BadgeKind::Neutral
@@ -204,111 +161,97 @@ pub(super) fn wire_performance_tile(
             false,
         );
     };
-    render(tile, start_mode);
+    render(tile, initial.user_state.performance.resolved_perf_mode());
     if runtime.read_only_mode {
         disable_tile_read_only(tile, loc);
         return;
     }
-
-    let rt = runtime.clone();
-    let tile_w = WeakQuickTileWidgets::downgrade(tile);
-    let coord_c = coord.clone();
-    let mode_done_cell = Rc::clone(&mode_cell);
-    tile.btn.connect_clicked(move |_| {
-        let prev = mode_done_cell.get();
-        let target = if prev == PerfMode::Gaming {
-            PerfMode::Balanced
-        } else {
-            PerfMode::Gaming
-        };
-        mode_done_cell.set(target);
-        if let Some(t) = tile_w.upgrade() {
-            render(&t, target);
-        }
-        let lock = Arc::clone(&rt.perf_write_lock);
-        let sock = rt.socket_path.clone();
-        let orch = Arc::clone(&rt.perf_orchestrator);
-        let coord_done = coord_c.clone();
-        let tile_done_w = tile_w.clone();
-        let mode_rb = Rc::clone(&mode_done_cell);
-        coord_c.spawn_scoped(
-            &rt,
-            async move {
-                let _guard = lock.lock().await;
-                // Read-modify-write from disk so Domain 2 wallpaper gaming toggles are never clobbered.
-                let save_res = tokio::task::spawn_blocking(move || {
-                    let perf_path = state_root_dir().join("performance.json");
-                    let mut disk_cfg = niridesk_sys::load_user_desktop_state().performance;
-                    disk_cfg.mode = target.as_slug().to_string();
-                    if target != PerfMode::Gaming {
-                        disk_cfg.work_mode = target.as_slug().to_string();
-                    }
-                    write_json_atomic(&perf_path, &disk_cfg)
-                })
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r.map_err(|e| e.to_string()));
-                save_res?;
-                let ipc_ok = tokio::time::timeout(
-                    Duration::from_millis(500),
-                    IpcClient::send_oneshot(
-                        &sock,
-                        DaemonRequest::PerfSet {
-                            mode: target,
-                            auto_enabled: None,
-                        },
-                    ),
-                )
-                .await
-                .is_ok_and(|r| r.is_ok());
-                if !ipc_ok {
-                    // `PerfOrchestrator::apply_mode` returns an infallible `PerfTransitionOutcome`
-                    // (PPD/PipeWire/VRR errors degrade internally without returning `Err`), so
-                    // inspect `outcome.mode` and surface `daemon_fallback` instead of claiming a
-                    // clean daemon switch.
-                    let outcome = orch.lock().await.apply_mode(target, false).await;
-                    tracing::debug!(
-                        requested = target.as_slug(),
-                        applied = outcome.mode.as_slug(),
-                        ppd_profile = %outcome.ppd_profile,
-                        vrr_outputs = outcome.vrr_touched_outputs.len(),
-                        "PerfSet IPC unavailable; local PerfOrchestrator fallback finished"
-                    );
-                    if outcome.mode != target {
-                        return Err(format!(
-                            "fallback settled on {} instead of {}",
-                            outcome.mode.as_slug(),
-                            target.as_slug()
-                        ));
-                    }
-                }
-                Ok::<_, String>((target, !ipc_ok))
-            },
-            move |res| match res {
-                Ok((_, true)) => {
-                    coord_done.toast(tr(
-                        loc,
-                        "已保存配置，但守护进程未响应（已尝试本地回退应用）。",
-                        "Saved locally, but daemon did not respond (applied local fallback).",
-                    ));
-                }
-                Ok((applied, false)) => {
-                    let (title, _, _) = perf_mode_copy(applied, loc);
-                    let msg = match loc {
-                        UiLocale::ZhCn => format!("已切换为{title}模式。"),
-                        UiLocale::EnUs => format!("Switched to {title} mode."),
+    let view = Rc::new(Cell::new(None::<PerformanceReview>));
+    let epoch = Rc::new(Cell::new(0u64));
+    let run = {
+        let owner = WeakQuickTileWidgets::downgrade(tile);
+        let view = view.clone();
+        let epoch = epoch.clone();
+        let runtime = runtime.clone();
+        let coord = coord.clone();
+        Rc::new(move |action: PerformanceAction| {
+            let Some(tile) = owner.upgrade().filter(|t| t.btn.is_mapped()) else {
+                return;
+            };
+            tile.btn.set_sensitive(false);
+            let previous = view.take();
+            let token = epoch.get().wrapping_add(1);
+            epoch.set(token);
+            let epoch = epoch.clone();
+            let weak = owner.clone();
+            let view = view.clone();
+            let done = coord.clone();
+            let socket = runtime.socket_path.clone();
+            let check = action == PerformanceAction::Inspect;
+            coord.spawn_scoped(
+                &runtime,
+                control::execute(socket, action, previous),
+                move |(result, next)| {
+                    let Some(tile) = weak.upgrade().filter(|t| t.btn.is_mapped() && epoch.get() == token) else {
+                        return;
                     };
-                    coord_done.toast(&msg);
-                }
-                Err(err) => {
-                    mode_rb.set(prev);
-                    if let Some(tile_done) = tile_done_w.upgrade() {
-                        render(&tile_done, prev);
+                    tile.btn.set_sensitive(true);
+                    view.set(next);
+                    let detail = match next {
+                        Some(current) => {
+                            let target = control::quick_target(current);
+                            if current.temporary_game {
+                                set_tile_state(&tile, true, BadgeKind::Accent, tr(loc, "临时游戏", "Temporary game"), false);
+                            } else if current.power.is_none() {
+                                set_tile_state(&tile, false, BadgeKind::Warn, tr(loc, "未核实", "Unverified"), false);
+                            } else if target.is_none() {
+                                set_tile_state(&tile, false, BadgeKind::Neutral, tr(loc, "查看档位", "Review profile"), false);
+                            } else {
+                                render(&tile, current.saved.mode);
+                            }
+                            match target {
+                                Some(PerfMode::Gaming) => tr(loc, "切换为游戏偏好，申请性能档并按设置减少干扰", "Switch to Gaming, request Performance and apply gaming preferences"),
+                                Some(_) => tr(loc, "切换为均衡偏好", "Switch to Balanced"),
+                                None => tr(loc, "查看电源档位和游戏偏好", "Review power profiles and gaming preferences"),
+                            }
+                        }
+                        None => {
+                            set_tile_state(&tile, false, BadgeKind::Warn, tr(loc, "未核实", "Unverified"), false);
+                            tr(loc, "重新检查性能偏好", "Check performance preferences again")
+                        }
+                    };
+                    tile.btn.set_tooltip_text(Some(detail));
+                    match result {
+                        Err(control::Issue::Unconfirmed) if !check => done.toast(control::Issue::Unconfirmed.text(loc)),
+                        Err(issue) if !check => done.toast(&format_perf_switch_error(issue.text(loc), loc)),
+                        Ok(_) if !check => done.toast(tr(loc, "已核实性能偏好。", "Performance preference verified.")),
+                        _ => {}
                     }
-                    let msg = format_perf_switch_error(&err, loc);
-                    coord_done.toast(&msg);
-                }
-            },
-        );
+                },
+            );
+        })
+    };
+    let inspect = run.clone();
+    tile.btn
+        .connect_map(move |_| inspect(PerformanceAction::Inspect));
+    tile.btn
+        .connect_unmap(move |_| epoch.set(epoch.get().wrapping_add(1)));
+    let jump = coord.clone();
+    tile.btn.connect_clicked(move |button| {
+        if !button.is_sensitive() || !button.is_mapped() {
+            return;
+        }
+        let Some(current) = view.get() else {
+            run(PerformanceAction::Inspect);
+            return;
+        };
+        if let Some(mode) = control::quick_target(current) {
+            run(PerformanceAction::SetMode {
+                revision: current.revision,
+                mode,
+            });
+        } else {
+            jump.navigate_to(StudioTab::PerformanceGaming, "perf-modes");
+        }
     });
 }

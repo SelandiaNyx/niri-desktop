@@ -1,0 +1,107 @@
+//! Worker-only storage shared by the appearance, night-light and performance
+//! editors. Only three files under the trusted NiriDesk state root are accepted.
+//! Each file has independent history. Raw JSON stays private to typed editors.
+//! This layer never chooses live settings, sends IPC or touches hardware.
+
+mod appearance;
+pub use appearance::AppearanceDocument;
+mod fields;
+mod night;
+pub use night::NightLightDocument;
+mod storage;
+#[cfg(test)]
+mod tests;
+
+use std::{
+    io::{self, ErrorKind},
+    path::PathBuf,
+};
+
+use crate::fs_safe::transaction::Snapshot;
+use niridesk_config::history::Receipt;
+
+const LIMIT: usize = 256 * 1024;
+const EMPTY: &str = "{}\n";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum File {
+    Appearance,
+    NightLight,
+    Performance,
+}
+
+impl File {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Appearance => "appearance.json",
+            Self::NightLight => "night-light.json",
+            Self::Performance => "performance.json",
+        }
+    }
+}
+
+// The original text can contain user data and opaque extension records. Do not
+// derive Debug/Serialize or pass this object through a daemon command.
+#[derive(Clone)]
+pub(crate) struct Document {
+    root: PathBuf,
+    // A byte-identical empty file namespace can still be a different state
+    // root. Track a directory that existed when the editor was opened.
+    root_id: Option<(u64, u64)>,
+    file: File,
+    snapshot: Option<Snapshot>,
+    text: String,
+    undo: Option<Receipt>,
+}
+
+impl Document {
+    pub(crate) fn raw(&self) -> &str {
+        &self.text
+    }
+
+    pub(crate) fn same_revision(&self, other: &Self) -> bool {
+        self.file == other.file
+            && self.root == other.root
+            && self.root_id == other.root_id
+            && self.snapshot == other.snapshot
+    }
+
+    pub(crate) fn check_current(&self) -> io::Result<()> {
+        let latest = Self::open_in(&self.root, self.file)?;
+        if !self.same_revision(&latest) {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        Ok(())
+    }
+
+    /// Values are already serialized JSON literals. The typed editor also
+    /// compares its displayed values before this call. Never implicitly rebase
+    /// a stale edit or consume the previous receipt on a no-op.
+    pub(crate) fn patch(&self, changes: &[(&str, String)]) -> io::Result<Self> {
+        let next = fields::render(self.file, self.raw(), changes)?;
+        if next == self.raw() {
+            self.check_current()?;
+            return Ok(self.clone());
+        }
+        self.publish(Some(&next), None)
+    }
+
+    /// The absence of an original file is projected as defaults. The receipt
+    /// retains the difference and undo actually removes a first creation.
+    pub(crate) fn undo_preview(&self) -> Option<&str> {
+        self.undo.as_ref().map(|r| r.original().unwrap_or(EMPTY))
+    }
+
+    /// A panel must only advertise a reversal for the fields it owns. A newer
+    /// receipt from a different panel or an external edit ends that authority.
+    /// The undo operation checks the exact nonce and version under both locks.
+    pub(crate) fn undo_changes_only(&self, allowed: &[&str]) -> bool {
+        self.undo_preview()
+            .is_some_and(|original| fields::changes_only(original, self.raw(), allowed))
+    }
+
+    pub(crate) fn undo(&self) -> io::Result<Self> {
+        let receipt = self.undo.as_ref().ok_or(ErrorKind::NotFound)?;
+        self.publish(receipt.original(), Some(receipt))
+    }
+}

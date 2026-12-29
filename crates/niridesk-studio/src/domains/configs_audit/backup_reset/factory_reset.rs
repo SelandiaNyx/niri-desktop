@@ -182,7 +182,7 @@ pub(super) fn append_factory_reset_section(
                                     );
                                     *rt_done.theme_state.borrow_mut() = new_cfg.clone();
                                     coord_cb.notify_theme_changed(&new_cfg);
-                                    rt_done.persist_and_broadcast_theme(&new_cfg);
+                                    rt_done.reload_saved_appearance();
                                     rt_done.send_daemon_ipc(
                                         niridesk_ipc::DaemonRequest::ReloadPowerTimers,
                                     );
@@ -193,10 +193,7 @@ pub(super) fn append_factory_reset_section(
                                         niridesk_ipc::DaemonRequest::ReloadNotificationRules,
                                     );
                                     rt_done.send_daemon_ipc(
-                                        niridesk_ipc::DaemonRequest::SetNightLight {
-                                            enabled: disk_state.night_light.enabled,
-                                            kelvin: Some(u32::from(disk_state.night_light.kelvin)),
-                                        },
+                                        niridesk_ipc::DaemonRequest::ReloadNightLight,
                                     );
                                     if new_cfg.locale != prev_locale {
                                         coord_cb.request_locale_switch(new_cfg.locale);

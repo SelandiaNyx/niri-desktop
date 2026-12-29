@@ -1,25 +1,13 @@
-//! Cross-ecosystem 9-app theme persistence, `appearance.json` snapshot saving,
-//! `ReloadTheme` + `niri LoadConfigFile` dispatch, and read-only target probing.
-//!
-//! - **Owns**: [`ThemePersistSnapshot`] and `StudioRuntime` methods for writing theme pairs,
-//!   saving appearance state, broadcasting `ReloadTheme`, and evaluating ecosystem sync targets.
-//! - **Does NOT own**: Shell dock/rail/stage preferences (`shell_prefs.rs`), locale or
-//!   timezone persistence (`locale_timezone.rs`), or theme math (`theme_config.rs`).
-//! - **Safety & Concurrency**: Every write path skips mutations in `read_only_mode`, holds
-//!   `theme_write_lock` to prevent concurrent `appearance.json` dual-write races, bounds IPC
-//!   calls to `600ms`, and avoids `.unwrap()`/`.expect()` in production paths.
-
-use std::sync::Arc;
-use std::time::Duration;
-
-use niridesk_design::write_cross_app_themes_pair;
-use niridesk_ipc::{DockEdge, IpcClient, RailStyle};
-use niridesk_sys::{AppearanceConfigFile, NiriClient};
+//! Convert the live controls to comparable visual values. Only an explicit
+//! delta is persisted by the shared editor. Preview and ordinary palette
+//! switches never authorize writes to another application's configuration.
 
 use crate::runtime::init_and_ipc::{
     EcoSyncState, StudioRuntime, evaluate_eco_targets, resolve_xdg_theme_targets,
 };
 use crate::runtime::theme_config::ActiveThemeConfig;
+use niridesk_ipc::{DockEdge, RailStyle};
+use niridesk_sys::AppearanceConfigFile;
 
 /// Owned subset of [`ActiveThemeConfig`] transferred across async tasks to update
 /// `appearance.json` consistently from both fire-and-forget and status-reporting paths.
@@ -98,67 +86,13 @@ impl ThemePersistSnapshot {
         app_cfg.hue_nudge_deg = self.hue_nudge_deg;
         app_cfg.chroma_scale = self.chroma_scale;
     }
-
-    fn save_to_default_path(self) {
-        let app_path = AppearanceConfigFile::default_path();
-        let mut app_cfg = AppearanceConfigFile::load_from(&app_path);
-        self.apply_to(&mut app_cfg);
-        if let Err(err) = app_cfg.save_to(&app_path) {
-            tracing::warn!(?err, path = %app_path.display(), "failed saving appearance.json");
-        }
-    }
 }
 
 impl StudioRuntime {
-    /// Persist all 9 cross-ecosystem application themes, save `appearance.json`,
-    /// and notify `niridesk-shell` via full `DaemonRequest::ReloadTheme`.
     pub fn persist_and_broadcast_theme(&self, cfg: &ActiveThemeConfig) {
-        if self.read_only_mode {
-            return;
-        }
-        let (dark_theme, light_theme) = cfg.resolve_theme_pair();
-        let snapshot = ThemePersistSnapshot::from_config(cfg);
-        let dark = snapshot.dark;
-        let scale = cfg.output_scale;
-        let reload_req = cfg.build_reload_theme_request();
-        let sock = self.socket_path.clone();
-        let write_lock = Arc::clone(&self.theme_write_lock);
-
-        self.tokio_rt.spawn(async move {
-            let _guard = write_lock.lock().await;
-            if let Some(targets) = resolve_xdg_theme_targets() {
-                match write_cross_app_themes_pair(&dark_theme, &light_theme, dark, &targets, scale) {
-                    Ok(_) => {
-                        #[cfg(not(test))]
-                        niridesk_sys::fcitx5_manager::notify_fcitx5_theme_updated();
-                    }
-                    Err(err) => tracing::warn!(?err, "failed writing 9-app cross-ecosystem themes"),
-                }
-            }
-
-            snapshot.save_to_default_path();
-
-            match tokio::time::timeout(
-                Duration::from_millis(600),
-                IpcClient::send_oneshot(&sock, reload_req),
-            )
-            .await
-            {
-                Ok(Ok(_)) => {}
-                Ok(Err(err)) => tracing::debug!(?err, "ReloadTheme IPC failed"),
-                Err(_) => tracing::debug!("ReloadTheme IPC timed out"),
-            }
-            if let Ok(niri) = NiriClient::from_env()
-                && let Err(err) = niri
-                    .action(niridesk_sys::NiriAction::LoadConfigFile { path: None })
-                    .await
-            {
-                tracing::debug!(?err, "niri LoadConfigFile after theme sync failed");
-            }
-        });
+        self.save_theme_controls(cfg);
     }
 
-    /// Probe existing 9-ecosystem target status asynchronously without mutating files.
     pub(crate) async fn probe_eco_targets_async() -> Vec<(&'static str, EcoSyncState)> {
         tokio::task::spawn_blocking(|| {
             resolve_xdg_theme_targets()
@@ -167,76 +101,5 @@ impl StudioRuntime {
         })
         .await
         .unwrap_or_default()
-    }
-
-    /// Probe existing 9-ecosystem target status asynchronously without mutating files.
-    pub fn probe_eco_target_statuses<F>(&self, on_done: F)
-    where
-        F: FnOnce(Vec<(&'static str, EcoSyncState)>) + 'static,
-    {
-        self.spawn_on_main(Self::probe_eco_targets_async(), on_done);
-    }
-
-    /// Explicitly write all 9-ecosystem theme targets, save `appearance.json`, notify shell,
-    /// and return per-target sync status for interactive feedback.
-    pub fn sync_cross_app_themes_with_status<F>(&self, cfg: &ActiveThemeConfig, on_done: F)
-    where
-        F: FnOnce(Vec<(&'static str, EcoSyncState)>) + 'static,
-    {
-        if self.read_only_mode {
-            self.probe_eco_target_statuses(on_done);
-            return;
-        }
-        let (dark_theme, light_theme) = cfg.resolve_theme_pair();
-        let snapshot = ThemePersistSnapshot::from_config(cfg);
-        let dark = snapshot.dark;
-        let scale = cfg.output_scale;
-        let reload_req = cfg.build_reload_theme_request();
-        let sock = self.socket_path.clone();
-        let write_lock = Arc::clone(&self.theme_write_lock);
-
-        self.spawn_on_main(
-            async move {
-                let _guard = write_lock.lock().await;
-                let results = tokio::task::spawn_blocking(move || {
-                    let Some(targets) = resolve_xdg_theme_targets() else {
-                        return Vec::new();
-                    };
-                    let write_err = write_cross_app_themes_pair(
-                        &dark_theme,
-                        &light_theme,
-                        dark,
-                        &targets,
-                        scale,
-                    )
-                    .err()
-                    .map(|e| e.to_string());
-
-                    snapshot.save_to_default_path();
-
-                    #[cfg(not(test))]
-                    if write_err.is_none() {
-                        niridesk_sys::fcitx5_manager::notify_fcitx5_theme_updated();
-                    }
-                    evaluate_eco_targets(&targets, write_err.as_deref())
-                })
-                .await
-                .unwrap_or_default();
-
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(600),
-                    IpcClient::send_oneshot(&sock, reload_req),
-                )
-                .await;
-                if let Ok(niri) = NiriClient::from_env() {
-                    let _ = niri
-                        .action(niridesk_sys::NiriAction::LoadConfigFile { path: None })
-                        .await;
-                }
-
-                results
-            },
-            on_done,
-        );
     }
 }

@@ -8,11 +8,11 @@ use std::sync::{Arc, Mutex};
 
 use niridesk_ipc::{ShellStateSnapshot, default_socket_path};
 use niridesk_sys::{
-    AppearanceConfigFile, ArchPackageReport, AudioController, AudioSnapshot, BluetoothSnapshot,
+    AppearanceDocument, ArchPackageReport, AudioController, AudioSnapshot, BluetoothSnapshot,
     ConfigFilesManager, ContainerVirtReport, CpuTopologyInfo,
     DesktopSettingsKdl, GamingSchedulerStatus, InputSettingsKdl, LanguageConfigFile,
     MangoHudPosition, MangoHudPreset, MangoHudStatus, NiriClient, NiriSnapshotManager,
-    PerfOrchestrator, PerfPolicyConfig, RemoteSecurityReport, ScreenRecorderController,
+    RemoteSecurityReport, ScreenRecorderController,
     StorageOverview, UserCacheInspection, WallpaperBackendController, WallpaperStateFile,
     default_mangohud_config_path, load_user_desktop_state, parse_niri_keybinds,
     read_system_timezone, state_root_dir,
@@ -38,7 +38,10 @@ impl StudioRuntime {
     pub(crate) fn prepare_in(read_only_mode: bool, workers: Arc<StudioWorkers>) -> PreparedStudio {
         let state_dir = state_root_dir();
         let user_state = load_user_desktop_state();
-        let app_file = AppearanceConfigFile::load_from(&AppearanceConfigFile::default_path());
+        // A malformed file may fall back for display only. Retain no write
+        // authority unless the actual snapshot was checked on this worker.
+        let appearance = AppearanceDocument::open_in(&state_dir).ok();
+        let app_file = appearance.as_ref().map(|doc| doc.values().clone()).unwrap_or_default();
         let lang_file = LanguageConfigFile::load_from(&LanguageConfigFile::default_path());
         let wp_state = WallpaperStateFile::load_default();
 
@@ -63,21 +66,6 @@ impl StudioRuntime {
         )));
 
         let theme_cfg = ActiveThemeConfig::from_files(&user_state, &app_file, &lang_file, 1.25);
-
-        let policy = PerfPolicyConfig {
-            work_mode: user_state.performance.resolved_work_mode(),
-            auto_dynamic: user_state.performance.auto_dynamic,
-            gaming_vrr: user_state.performance.gaming_vrr,
-            gaming_auto_dnd: user_state.performance.gaming_auto_dnd,
-            gaming_mute_wallpaper: user_state.performance.gaming_mute_wallpaper,
-            gaming_pause_wallpaper: user_state.performance.gaming_pause_wallpaper,
-            custom_game_app_ids: Vec::new(),
-        };
-        let perf_orchestrator = Arc::new(tokio::sync::Mutex::new(PerfOrchestrator::new(
-            None,
-            niri.clone(),
-            policy,
-        )));
 
         // Read local configuration on the startup worker.
         let desktop_kdl =
@@ -216,7 +204,6 @@ impl StudioRuntime {
             process_sampler,
             screen_recorder,
             wallpaper_ctrl,
-            perf_orchestrator,
             niri_root_config,
         };
 
@@ -225,6 +212,7 @@ impl StudioRuntime {
             read_only_mode,
             services,
             theme: theme_cfg,
+            appearance,
             initial,
         }
     }

@@ -4,7 +4,7 @@
 //! - Compile-time invariants, canonical 17-character Unicode Bidi/invisible-format checks,
 //!   exhaustive 65-code-point C0/DEL/C1 control and Unicode whitespace rejection matrices for
 //!   `is_valid_logind_session_id` and `is_valid_ppd_profile`, UTF-8 byte-cap boundary checks,
-//!   `PerfPolicyConfig` / `PerfTransitionOutcome` serde round-trips and malformed-JSON rejection,
+//!   `MigratedPerformanceState` / `PerfTransitionOutcome` serde round-trips and malformed-JSON rejection,
 //!   `matches_gaming_window` precedence & pattern matrices, and strictly side-effect-free
 //!   `PerfOrchestrator` guards.
 //!
@@ -16,7 +16,8 @@ use niridesk_ipc::PerfMode;
 
 use super::logind::is_valid_logind_session_id;
 use super::power_profiles::is_valid_ppd_profile;
-use super::{PerfOrchestrator, PerfPolicyConfig, PerfTransitionOutcome, matches_gaming_window};
+use crate::apps_and_store::MigratedPerformanceState;
+use super::{ PerfTransitionOutcome, matches_gaming_window};
 use crate::niri::{NiriWindow, NiriWindowLayout};
 
 type GameMatchCase = (Option<&'static str>, Option<&'static str>, &'static [&'static str], bool);
@@ -104,195 +105,73 @@ fn compile_time_invariants_and_canonical_tables_hold() {
 
 #[test]
 fn perf_policy_and_outcome_roundtrip_and_reject_malformed_json() {
-    let default_policy = PerfPolicyConfig::default();
-    assert_eq!(default_policy.work_mode, PerfMode::Balanced);
-    assert!(default_policy.auto_dynamic);
-    assert!(default_policy.gaming_vrr);
-    assert!(default_policy.gaming_auto_dnd);
-    assert!(default_policy.gaming_mute_wallpaper);
-    assert!(default_policy.gaming_pause_wallpaper);
-    assert!(default_policy.custom_game_app_ids.is_empty());
-
-    for mode in [
-        PerfMode::Eco,
-        PerfMode::Balanced,
-        PerfMode::Performance,
-        PerfMode::Gaming,
-    ] {
-        let policy = PerfPolicyConfig {
-            work_mode: mode,
+    let default_policy = MigratedPerformanceState::default();
+    assert!(!default_policy.auto_dynamic);
+    assert_eq!(default_policy.resolved_work_mode(), PerfMode::Balanced);
+    for mode in PerfMode::ALL {
+        let settings = MigratedPerformanceState {
+            mode: mode.as_slug().into(),
             auto_dynamic: mode != PerfMode::Eco,
-            gaming_vrr: false,
-            gaming_auto_dnd: false,
-            gaming_mute_wallpaper: false,
-            gaming_pause_wallpaper: false,
             custom_game_app_ids: vec!["org.example.Game".into(), "鸣潮".into()],
+            ..Default::default()
         };
-        let encoded = serde_json::to_string(&policy).expect("serialize PerfPolicyConfig");
-        let decoded: PerfPolicyConfig =
-            serde_json::from_str(&encoded).expect("deserialize PerfPolicyConfig");
-        assert_eq!(decoded, policy);
-    }
-
-    for (dnd, outputs) in [
-        (Some(true), vec!["DP-1".to_string()]),
-        (Some(false), vec!["DP-1".into(), "HDMI-A-1".into()]),
-        (None, Vec::new()),
-    ] {
-        let outcome = PerfTransitionOutcome {
-            mode: PerfMode::Gaming,
-            auto_triggered: true,
-            ppd_profile: "performance".to_string(),
-            vrr_touched_outputs: outputs,
-            recommended_dnd: dnd,
-            pause_wallpaper: dnd == Some(true),
-            mute_wallpaper: dnd == Some(true),
+        let encoded = serde_json::to_string(&settings).unwrap();
+        let decoded: MigratedPerformanceState = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(settings, decoded);
+        let projected = PerfTransitionOutcome {
+            mode,
+            auto_enabled: decoded.auto_dynamic,
+            temporary_game: false,
+            gaming_dnd: mode == PerfMode::Gaming,
+            pause_wallpaper: false,
+            mute_wallpaper: false,
         };
-        let out_json = serde_json::to_string(&outcome).expect("serialize PerfTransitionOutcome");
-        let out_decoded: PerfTransitionOutcome =
-            serde_json::from_str(&out_json).expect("deserialize PerfTransitionOutcome");
-        assert_eq!(out_decoded, outcome);
+        let out = serde_json::to_string(&projected).unwrap();
+        assert_eq!(serde_json::from_str::<PerfTransitionOutcome>(&out).unwrap(), projected);
     }
-
-    for bad_json in [
-        "",
-        "{}",
-        r#"{"work_mode":"Turbo"}"#,
-        r#"{"work_mode":"Balanced","auto_dynamic":"yes"}"#,
-        "{truncated",
-    ] {
-        assert!(
-            serde_json::from_str::<PerfPolicyConfig>(bad_json).is_err(),
-            "bad PerfPolicyConfig json={bad_json:?}"
-        );
-        assert!(
-            serde_json::from_str::<PerfTransitionOutcome>(bad_json).is_err(),
-            "bad PerfTransitionOutcome json={bad_json:?}"
-        );
+    for malformed in ["", "{bad", r#"{"auto_dynamic":"yes"}"#] {
+        assert!(serde_json::from_str::<MigratedPerformanceState>(malformed).is_err());
+        assert!(serde_json::from_str::<PerfTransitionOutcome>(malformed).is_err());
     }
-
-    // Forward-compatibility: unknown extra field is ignored on PerfPolicyConfig.
-    let with_extra = r#"{
-        "work_mode":"eco",
-        "auto_dynamic":false,
-        "gaming_vrr":true,
-        "gaming_low_latency_audio":true,
-        "gaming_auto_dnd":true,
-        "gaming_mute_wallpaper":false,
-        "gaming_pause_wallpaper":false,
-        "custom_game_app_ids":[],
-        "future_field":123
-    }"#;
-    let parsed_extra: PerfPolicyConfig =
-        serde_json::from_str(with_extra).expect("ignore unknown field");
-    assert_eq!(parsed_extra.work_mode, PerfMode::Eco);
-    assert!(!parsed_extra.auto_dynamic);
-
-    // A legacy preference must not turn audio writes back on.
-    assert!(!serde_json::to_string(&parsed_extra).unwrap().contains("gaming_low_latency_audio"));
 }
 
 #[test]
-fn gaming_window_matcher_matrix_covers_exclusions_custom_builtins_and_cjk() {
-    let cases: &[GameMatchCase] = &[
-        // Empty / whitespace-only windows
-        (None, None, &[], false),
-        (Some("   "), Some("\t\u{3000}"), &[], false),
-        // Exclusions take precedence even over matching custom rules
-        (Some("steam"), Some("Steam"), &["steam"], false),
-        (Some("  STEAM  "), Some("Steam"), &["steam"], false),
-        (Some("steam_app_431960"), Some("Wallpaper Engine"), &["steam_app_431960"], false),
-        (Some("linux-wallpaperengine"), Some("bg"), &["wallpaper"], false),
-        (Some("com.example.WallpaperEngine"), Some("bg"), &["wallpaper"], false),
-        (Some("niridesk-wallpaperd"), Some("bg"), &["niridesk"], false),
-        (Some("niridesk-wallpaper"), Some("bg"), &["niridesk"], false),
-        (Some("mpvpaper"), Some("bg"), &["mpvpaper"], false),
-        (Some("org.example.mpvpaper"), Some("bg"), &["mpvpaper"], false),
-        // Exact exclusion for `niridesk-wallpaper` does not exclude unrelated prefixes
-        (Some("niridesk-wallpaper-custom"), None, &["custom"], true),
-        // Empty custom rules must not match arbitrary windows
-        (Some("firefox"), Some("Docs"), &[""], false),
-        // Case-insensitive custom substring match applies to `app_id` only (not `title`)
-        (Some("org.example.myindiegame"), Some("Play"), &["MyIndieGame"], true),
-        (Some("firefox"), Some("MyIndieGame Wiki"), &["MyIndieGame"], false),
-        // Built-in patterns (case-insensitive)
-        (Some("steam_app_730"), None, &[], true),
-        (Some("STEAM_APP_1245620"), None, &[], true),
-        (Some("steam_proton_experimental"), None, &[], true),
-        (Some("gamescope"), None, &[], true),
+fn gaming_window_matcher_requires_focused_exact_id() {
+    let matrix: &[GameMatchCase] = &[
+        (None, Some("鸣潮"), &[], false),
+        (Some("browser"), Some("异环"), &[], false),
+        (Some("steam"), Some("cs2"), &["steam"], false),
+        (Some("steam_app_431960"), None, &["steam_app_431960"], false),
+        (Some("linux-wallpaperengine"), None, &["linux-wallpaperengine"], false),
+        (Some("mpvpaper"), None, &["mpvpaper"], false),
+        (Some("org.prismlauncher.PrismLauncher"), None, &[], false),
+        (Some("steam_app_"), None, &[], false),
+        (Some("steam_app_0"), None, &[], false),
+        (Some("steam_app_0431960"), None, &[], false),
+        (Some("steam_app_1.exe"), None, &[], false),
+        (Some("steam_app_4294967296"), None, &[], false),
+        (Some("steam_app_13455"), None, &[], true),
+        (Some("STEAM_APP_12"), None, &[], false),
+        (Some("steam_proton_1"), None, &[], false),
+        (Some("office.exe"), None, &[], false),
+        (Some("gamescope"), Some("cs2"), &[], false),
+        (Some("gamescope"), None, &["gamescope"], true),
         (Some("cs2"), None, &[], true),
-        (Some("cs2-helper"), None, &[], false),
+        (Some("cs2 "), None, &[], false),
         (Some("dota2"), None, &[], true),
-        (Some("Minecraft Launcher"), None, &[], true),
-        (Some("PrismLauncher"), None, &[], true),
-        (Some("AzurPromiliaClient"), None, &[], true),
-        (Some("NTEGame.bin"), None, &[], true),
-        (Some("Game-Client-Win64-Shipping"), None, &[], true),
-        (Some("StarRail"), None, &[], true),
-        (Some("GenshinImpact"), None, &[], true),
-        (Some("ZenlessZoneZero"), None, &[], true),
-        (Some("launcher.exe"), None, &[], true),
-        (Some("Game.EXE"), None, &[], true),
-        (Some("exe.launcher"), None, &[], false),
-        // CJK title fallbacks (standalone and embedded)
-        (None, Some("鸣潮"), &[], true),
-        (Some("other"), Some("异环 - Beta"), &[], true),
-        (Some("other"), Some("蓝色星原：旅谣"), &[], true),
-        (Some("other"), Some("普通办公文档"), &[], false),
+        (Some("foo.myGame"), None, &["myGame"], false),
+        (Some("foo.myGame"), None, &["foo.mygame"], false),
+        (Some("foo.myGame"), None, &["foo.myGame"], true),
+        (Some("鸣潮"), None, &["鸣潮"], true),
+        (Some("StarRail.exe"), None, &[], true),
+        (Some("StarRail.exe.old"), None, &[], false),
     ];
-
-    for &(app_id, title, custom, expected) in cases {
-        let custom_vec: Vec<String> = custom.iter().map(|s| (*s).to_string()).collect();
-        assert_eq!(
-            matches_gaming_window(&mk_window(app_id, title), &custom_vec),
-            expected,
-            "app_id={app_id:?} title={title:?} custom={custom:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn perf_orchestrator_accessors_and_noop_focus_events() {
-    for initial_mode in [
-        PerfMode::Eco,
-        PerfMode::Balanced,
-        PerfMode::Performance,
-        PerfMode::Gaming,
-    ] {
-        let policy = PerfPolicyConfig {
-            work_mode: initial_mode,
-            auto_dynamic: true,
-            ..PerfPolicyConfig::default()
-        };
-        let mut orch = PerfOrchestrator::new(None, None, policy);
-        assert_eq!(orch.current_mode(), initial_mode);
-        assert!(orch.is_auto_enabled());
-
-        assert!(orch.on_focused_window_changed(None).await.is_none());
-        assert!(
-            orch.on_focused_window_changed(Some(&mk_window(Some("firefox"), Some("Browser"))))
-                .await
-                .is_none()
-        );
-        // Wallpaper Engine must remain a no-op even while `auto_dynamic` is enabled.
-        assert!(
-            orch.on_focused_window_changed(Some(&mk_window(
-                Some("steam_app_431960"),
-                Some("Wallpaper Engine")
-            )))
-            .await
-            .is_none()
-        );
-        assert_eq!(orch.current_mode(), initial_mode);
-
-        orch.set_auto_enabled(false);
-        assert!(!orch.is_auto_enabled());
-        assert!(
-            orch.on_focused_window_changed(Some(&mk_window(Some("cs2"), Some("CS2"))))
-                .await
-                .is_none()
-        );
-        assert_eq!(orch.current_mode(), initial_mode);
+    for &(id, title, custom, matches) in matrix {
+        let mut window = mk_window(id, title);
+        let custom: Vec<String> = custom.iter().map(|s| s.to_string()).collect();
+        assert_eq!(matches_gaming_window(&window, &custom), matches, "{id:?}");
+        window.is_focused = false;
+        assert!(!matches_gaming_window(&window, &custom));
     }
 }
 
@@ -312,11 +191,9 @@ fn logind_session_id_and_ppd_profile_validators_reject_bidi_controls_whitespace_
     assert!(is_valid_ppd_profile("power-saver"));
     assert!(is_valid_ppd_profile("balanced"));
     assert!(is_valid_ppd_profile("performance"));
-    assert!(is_valid_ppd_profile(&"p".repeat(64)));
+    assert!(!is_valid_ppd_profile(&"p".repeat(64)));
     assert!(!is_valid_ppd_profile(&"p".repeat(65)));
-    // NOTE: `is_valid_ppd_profile` checks `profile.len()` (UTF-8 bytes) against
-    // `MAX_PPD_PROFILE_CHARS` (64), so 22 CJK chars (66 bytes) are rejected even though chars <= 64.
-    assert!(is_valid_ppd_profile(&"档".repeat(21)));
+    assert!(!is_valid_ppd_profile(&"档".repeat(21)));
     assert!(!is_valid_ppd_profile(&"档".repeat(22)));
     assert!(!is_valid_ppd_profile(""));
 
@@ -372,104 +249,12 @@ fn logind_session_id_and_ppd_profile_multibyte_utf8_byte_boundaries() {
     assert!(is_valid_logind_session_id(&"🦀".repeat(32)));
     assert!(!is_valid_logind_session_id(&"🦀".repeat(33)));
 
-    // PPD profile uses `.len()` (UTF-8 bytes) against MAX_PPD_PROFILE_CHARS (64).
-    assert!(is_valid_ppd_profile(&"é".repeat(32)));
+    // Only the three documented ASCII names are supported.
+    assert!(!is_valid_ppd_profile(&"é".repeat(32)));
     assert!(!is_valid_ppd_profile(&"é".repeat(33)));
-    assert!(is_valid_ppd_profile(&"🦀".repeat(16)));
+    assert!(!is_valid_ppd_profile(&"🦀".repeat(16)));
     assert!(!is_valid_ppd_profile(&"🦀".repeat(17)));
 
-    // NOTE: Validators only reject empty, over-cap bytes, controls, whitespace, and 17 Bidi chars;
-    // punctuation such as `/`, `..`, `:`, and `;` is accepted because values are passed as D-Bus
-    // string parameters rather than shell/path fragments.
     assert!(is_valid_logind_session_id("../c2:0;a"));
-    assert!(is_valid_ppd_profile("custom/profile:v1"));
-}
-
-#[test]
-fn gaming_window_matcher_edge_cases_custom_whitespace_and_unicode_folding() {
-    // Exclusion still wins over matching CJK game titles and custom rules.
-    let cases: &[GameMatchCase] = &[
-        (Some("steam_app_431960"), Some("鸣潮"), &["鸣潮"], false),
-        (Some("  steam_app_431960\t\n"), Some("Wallpaper"), &[], false),
-        (Some("  niridesk-wallpaper  "), Some("异环"), &[], false),
-        // Exact exclusion for `steam_app_431960` does not catch `steam_app_4319600`.
-        (Some("steam_app_4319600"), None, &[], true),
-        // Prefix-only exclusion check for `steam` does not catch `steam-helper`.
-        (Some("steam-helper"), None, &["steam-helper"], true),
-        // Bare built-in affixes.
-        (Some("steam_app_"), None, &[], true),
-        (Some(".exe"), None, &[], true),
-        (Some("foo-client-win64-shipping-bar"), None, &[], true),
-        (Some("my-prismlauncher"), None, &[], true),
-        (Some("foo.starrail.bar"), None, &[], true),
-        // Non-ASCII Unicode case folding: `to_lowercase()` folds `Ü` -> `ü`.
-        (Some("org.example.übergame"), None, &["ÜBERGAME"], true),
-        (Some("org.example.übergame"), None, &["übergame"], true),
-        // Custom rules are trimmed; whitespace-only rules are ignored.
-        (Some("org.example.mygame"), None, &["  MyGame  "], true),
-        (Some("Google Chrome"), None, &[" "], false),
-        (Some("a\u{00A0}b"), None, &["\u{00A0}"], false),
-        (Some("firefox"), None, &[" "], false),
-    ];
-
-    for &(app_id, title, custom, expected) in cases {
-        let custom_vec: Vec<String> = custom.iter().map(|s| (*s).to_string()).collect();
-        assert_eq!(
-            matches_gaming_window(&mk_window(app_id, title), &custom_vec),
-            expected,
-            "edge app_id={app_id:?} title={title:?} custom={custom:?}"
-        );
-    }
-
-    // Window layout/focus flags do not alter `matches_gaming_window` outcome.
-    let mut win = mk_window(Some("cs2"), Some("Counter-Strike 2"));
-    win.is_focused = false;
-    win.is_floating = true;
-    win.is_urgent = true;
-    assert!(matches_gaming_window(&win, &[]));
-}
-
-#[tokio::test]
-async fn perf_orchestrator_gaming_mode_short_circuits_and_toggle_cycle() {
-    let policy = PerfPolicyConfig {
-        work_mode: PerfMode::Gaming,
-        auto_dynamic: true,
-        ..PerfPolicyConfig::default()
-    };
-    let mut orch = PerfOrchestrator::new(None, None, policy);
-    assert_eq!(orch.current_mode(), PerfMode::Gaming);
-
-    // Already in `Gaming`: focusing a matching game short-circuits without calling `apply_mode`
-    // (strictly side-effect-free, zero `pw-metadata` spawn).
-    assert!(
-        orch.on_focused_window_changed(Some(&mk_window(Some("cs2"), Some("CS2"))))
-            .await
-            .is_none()
-    );
-    // Because `auto_game_active` is false (entered via initial `work_mode`), unfocusing also no-ops.
-    assert!(orch.on_focused_window_changed(None).await.is_none());
-    assert!(
-        orch.on_focused_window_changed(Some(&mk_window(Some("firefox"), None)))
-            .await
-            .is_none()
-    );
-    assert_eq!(orch.current_mode(), PerfMode::Gaming);
-
-    // Toggle `auto_dynamic` off -> custom rule mutation -> back on still preserves state.
-    orch.set_auto_enabled(false);
-    assert!(!orch.is_auto_enabled());
-    orch.policy.custom_game_app_ids.push("org.example.custom".into());
-    assert!(
-        orch.on_focused_window_changed(Some(&mk_window(Some("org.example.custom"), None)))
-            .await
-            .is_none()
-    );
-    orch.set_auto_enabled(true);
-    assert!(orch.is_auto_enabled());
-    assert!(
-        orch.on_focused_window_changed(Some(&mk_window(Some("org.example.custom"), None)))
-            .await
-            .is_none()
-    );
-    assert_eq!(orch.current_mode(), PerfMode::Gaming);
+    assert!(!is_valid_ppd_profile("custom/profile:v1"));
 }

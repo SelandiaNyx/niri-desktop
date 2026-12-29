@@ -13,6 +13,7 @@
 
 pub(super) mod audio;
 pub(super) mod brightness;
+pub(super) mod performance;
 mod backend_updates;
 pub(super) mod casts;
 mod media_audio_display;
@@ -23,11 +24,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gtk4_layer_shell::KeyboardMode;
-use niridesk_ipc::{DaemonEvent, PerfMode, UiLocale};
+use niridesk_ipc::{DaemonEvent, UiLocale};
 
 use super::stage_rail_bridge::schedule_or_cancel_eco_idle_trim;
 use super::ShellCoordinator;
-use crate::state::{BackendCommand, OmniMode, UiEvent};
+use crate::state::{OmniMode, UiEvent};
+#[cfg(test)]
+use {crate::state::BackendCommand, niridesk_ipc::PerfMode};
 
 pub(super) fn open_or_switch_omniray(
     rc_coord: &Rc<RefCell<ShellCoordinator>>,
@@ -63,38 +66,6 @@ pub(super) fn finish_omniray_sibling_unmaps(
         ShellCoordinator::schedule_deferred_unmap(rc_coord, sib_key, sib_seq, sib_win);
     }
     schedule_or_cancel_eco_idle_trim(rc_coord);
-}
-
-pub(super) fn apply_perf_state_change(
-    guard: &mut ShellCoordinator,
-    next_mode: Option<PerfMode>,
-    next_auto: Option<bool>,
-) {
-    if let Some(m) = next_mode {
-        guard.model.snapshot.perf_mode = m;
-    }
-    if let Some(a) = next_auto {
-        guard.model.snapshot.perf_auto = a;
-    }
-    let mode = guard.model.snapshot.perf_mode;
-    let auto_enabled = guard.model.snapshot.perf_auto;
-    let osd_p = guard.model.format_osds_for_perf();
-    guard.rail.sync_from_model(&guard.model);
-    guard.sync_stage_rail_if_changed();
-    if guard.is_quick_deck_open() {
-        guard.quick_deck.sync_from_model(&guard.model);
-    } else {
-        guard.quick_deck_dirty = true;
-    }
-    if !super::ipc_dispatch::is_sub_osd_suppressed() {
-        guard.present_osd(&osd_p);
-    }
-    let _ = guard
-        .event_tx
-        .send(DaemonEvent::PerfModeChanged { mode, auto_enabled });
-    guard
-        .backend
-        .send(BackendCommand::ApplyPerfMode { mode, auto_enabled });
 }
 
 pub(super) fn retire_polkit_locked(guard: &mut ShellCoordinator) -> (u64, gtk4::ApplicationWindow) {
@@ -266,6 +237,7 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         | UiEvent::CancelPasskeyPrompt { .. }
         | UiEvent::PasskeyAuthFinished { .. }
         | UiEvent::PerfOutcomeApplied { .. }
+        | UiEvent::PerfUnavailable
         | UiEvent::DesktopAppsUpdated(_)
         | UiEvent::MonitorsChanged
         | UiEvent::StageRailStateChanged { .. }

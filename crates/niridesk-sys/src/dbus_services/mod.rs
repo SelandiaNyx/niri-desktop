@@ -49,8 +49,10 @@ pub use polkit_agent::{
     POLKIT_AGENT_OBJECT_PATH, PolkitAgentEvent, PolkitAgentRegistration, PolkitAuthPrompt,
     PolkitHelperOutcome, authenticate_polkit_cookie, extract_polkit_usernames,
 };
+pub(crate) use power_logind::PerformanceDocument;
 pub use power_logind::{
-    InhibitGuard, LogindManager, PerfOrchestrator, PerfPolicyConfig, PerfTransitionOutcome,
+    PerformanceWallpaper,
+    InhibitGuard, LogindManager, PerfOrchestrator, PerfTransitionOutcome,
     PowerProfilesClient, matches_gaming_window,
 };
 

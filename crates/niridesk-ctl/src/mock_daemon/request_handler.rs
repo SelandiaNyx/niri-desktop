@@ -300,16 +300,23 @@ pub(super) async fn handle_mock_request(
             guard.snapshot.brightness_percent = next;
             DaemonResponse::Ack { message: format!("brightness={next}%") }
         }
+        DaemonRequest::Performance(_) => DaemonResponse::Error {
+            code: niridesk_ipc::ErrorCode::SubsystemUnavailable,
+            message: "performance_unavailable".into(),
+        },
+        DaemonRequest::ReloadAppearance { .. } => DaemonResponse::Error {
+            code: ErrorCode::SubsystemUnavailable, message: "appearance_read_only".into(),
+        },
+        DaemonRequest::ReloadNightLight => DaemonResponse::Ack {
+            message: format!("night_light={} kelvin={}", guard.night_light_enabled, guard.night_light_kelvin),
+        },
         DaemonRequest::SetNightLight { enabled, kelvin } => {
             guard.night_light_enabled = enabled;
             if let Some(k) = kelvin {
                 guard.night_light_kelvin = k.clamp(2500, 6500) as u16;
             }
             DaemonResponse::Ack {
-                message: format!(
-                    "night_light={} kelvin={}",
-                    guard.night_light_enabled, guard.night_light_kelvin
-                ),
+                message: format!("night_light={} kelvin={}", guard.night_light_enabled, guard.night_light_kelvin),
             }
         }
         DaemonRequest::ReloadNotificationRules => DaemonResponse::Ack {

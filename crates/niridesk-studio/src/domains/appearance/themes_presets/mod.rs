@@ -13,6 +13,8 @@
 mod archetypes_card;
 mod cairo_draw;
 mod presets_card;
+mod history;
+use history::append_controls;
 
 #[cfg(test)]
 mod tests;

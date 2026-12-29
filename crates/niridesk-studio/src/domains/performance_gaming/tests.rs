@@ -338,20 +338,20 @@ fn perf_modes_and_power_timers_errors_sanitize_and_bound_output() {
 
     assert_eq!(
         format_perf_apply_err(&hostile, UiLocale::ZhCn),
-        "应用性能模式失败（已回滚）：write faileddisk full"
+        "性能设置未确认：write faileddisk full"
     );
     assert_eq!(
         format_perf_apply_err(&hostile, UiLocale::EnUs),
-        "Failed applying performance profile (reverted): write faileddisk full"
+        "Performance settings unconfirmed: write faileddisk full"
     );
     assert_eq!(
         format_perf_apply_err("\r\n\x07\u{202E}", UiLocale::ZhCn),
-        "应用性能模式失败（已回滚）"
+        "性能设置未确认"
     );
     assert_eq!(
         format_perf_apply_err(&"e".repeat(250), UiLocale::EnUs),
         format!(
-            "Failed applying performance profile (reverted): {}…",
+            "Performance settings unconfirmed: {}…",
             "e".repeat(199)
         )
     );
@@ -511,7 +511,7 @@ fn format_polkit_err_handles_exact_200_bound_unicode_ws_and_cjk_details() {
 fn perf_modes_and_power_timers_errors_cover_exact_200_bound_and_cjk_truncation() {
     let exact_200 = "p".repeat(200);
     let zh_exact = format_perf_apply_err(&exact_200, UiLocale::ZhCn);
-    assert_eq!(zh_exact, format!("应用性能模式失败（已回滚）：{exact_200}"));
+    assert_eq!(zh_exact, format!("性能设置未确认：{exact_200}"));
     assert!(!zh_exact.ends_with('…'));
 
     let spaced_over = format!("{} tail", "p".repeat(198));

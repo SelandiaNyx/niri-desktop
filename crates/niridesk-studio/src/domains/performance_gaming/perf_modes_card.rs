@@ -1,47 +1,31 @@
-//! Four-stage `PerfMode` profile selector and Auto-Gaming boost toggle for Domain 6.
-//!
-//! - **What this file owns**:
-//!   Builds the `"perf-modes"` card inside the `"sched"` sub-tab: `sched_ext` / `GameMode`
-//!   availability badge, Auto-Gaming `Switch`, 4-tile `PerfMode` selector grid, optimistic UI
-//!   updates synchronized with the domain hero badge, and serialized read-modify-write persistence
-//!   to `performance.json` followed by IPC (`PerfSet` / `PerfSetAuto`) with local orchestrator
-//!   fallback.
-//! - **Explicitly does NOT touch**: Does not own `sched_ext` / CPU governor controls (`silicon_scx`),
-//!   live telemetry sparklines (`cockpit_card`), or idle timers (`power_timers_card`).
-//! - **Fault-isolation & safety boundaries**: Uses `runtime.perf_write_lock` with disk
-//!   read-modify-write so Domain 2 wallpaper gaming flags in `performance.json` are never clobbered;
-//!   rolls back UI & cached state on atomic write failure and stays inert in `read_only_mode`.
+//! The existing four profile tiles and opt-in focus switch. All changes
+//! use a verified Shell review. No local service fallback, disk write or
+//! optimistic state. The page expires its revision whenever hidden.
 
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::sync::Arc;
-use std::time::Duration;
+mod copy;
+#[cfg(test)]
+mod tests;
 
-use gtk4::prelude::*;
-use niridesk_design::tr;
-use niridesk_ipc::{DaemonRequest, IpcClient, PerfMode, UiLocale};
-use niridesk_sys::state_root_dir;
-
-use crate::domains::sanitize::sanitize_error_text;
-use crate::domains::{
-    DomainCoordinator, append_tile_to_grid, build_section_card, build_tile_grid,
-    configure_ellipsize, set_pointer,
+use super::{format_perf_hero_badge, performance_control as control};
+use crate::{
+    domains::{
+        DomainCoordinator, append_tile_to_grid, build_section_card, build_tile_grid,
+        configure_ellipsize, make_pill_button, sanitize::sanitize_error_text, set_pointer,
+    },
+    i18n_helpers::perf_mode_copy,
+    runtime::{StudioInitialData, StudioRuntime},
 };
-use crate::i18n_helpers::perf_mode_copy;
-use crate::runtime::{StudioInitialData, StudioRuntime, write_json_atomic};
-
-use super::format_perf_hero_badge;
+use gtk4::{glib, prelude::*};
+use niridesk_design::tr;
+use niridesk_ipc::{PerfMode, PerformanceAction, PerformanceReview, UiLocale};
+use std::{cell::Cell, rc::Rc};
 
 const MAX_PERF_ERR_CHARS: usize = 200;
 
 /// Format a sanitized single-line error toast for performance profile persistence failures.
 pub(super) fn format_perf_apply_err(raw_err: &str, loc: UiLocale) -> String {
     let safe = sanitize_error_text(raw_err, MAX_PERF_ERR_CHARS);
-    let prefix = tr(
-        loc,
-        "应用性能模式失败（已回滚）",
-        "Failed applying performance profile (reverted)",
-    );
+    let prefix = tr(loc, "性能设置未确认", "Performance settings unconfirmed");
     if safe.is_empty() {
         prefix.to_string()
     } else {
@@ -59,60 +43,78 @@ pub(super) fn build_perf_modes_card(
     hero_badge: &gtk4::Label,
     loc: UiLocale,
 ) -> gtk4::Box {
-    let init_mode = initial.shell_snapshot.perf_mode;
+    assemble(runtime, initial, coord, hero_badge, loc).0
+}
+
+type ModeButton = (PerfMode, glib::WeakRef<gtk4::Button>);
+struct Panel {
+    runtime: StudioRuntime,
+    coord: DomainCoordinator,
+    loc: UiLocale,
+    root: glib::WeakRef<gtk4::Box>,
+    hero: glib::WeakRef<gtk4::Label>,
+    auto: glib::WeakRef<gtk4::Switch>,
+    buttons: Vec<ModeButton>,
+    refresh: glib::WeakRef<gtk4::Button>,
+    undo: glib::WeakRef<gtk4::Button>,
+    status: gtk4::Label,
+    review: Cell<Option<PerformanceReview>>,
+    generation: Cell<u64>,
+    busy: Cell<bool>,
+    updating: Cell<bool>,
+    prompt: Cell<u64>,
+}
+
+fn caption(text: &str) -> gtk4::Label {
+    let label = gtk4::Label::new(Some(text));
+    label.add_css_class("nd-caption");
+    label.set_xalign(0.0);
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    label
+}
+
+fn assemble(
+    runtime: &StudioRuntime,
+    initial: &StudioInitialData,
+    coord: &DomainCoordinator,
+    hero_badge: &gtk4::Label,
+    loc: UiLocale,
+) -> (gtk4::Box, Rc<Panel>) {
     let (perf_card, perf_actions, perf_body) = build_section_card(
-        tr(loc, "四档性能模式与游戏调度", "Performance Profiles & Gaming Schedulers"),
+        tr(
+            loc,
+            "性能模式与自动游戏识别",
+            "Performance profiles and automatic gaming mode",
+        ),
         Some(tr(
             loc,
-            "选择系统电源偏好。音频缓冲可在音频页单独调整。",
-            "Choose a power preference. Adjust the audio buffer separately in Audio.",
+            "选择系统电源偏好。自动识别仅在游戏窗口聚焦时临时申请性能档。",
+            "Choose a power preference. Automatic mode requests Performance while a recognized game is focused.",
         )),
     );
-
-    let gs = &initial.gaming_sched;
-    let sched_txt = match gs.gamemoderun_available {
-        Some(true) => tr(loc, "游戏模式启动器可用", "GameMode wrapper available"),
-        Some(false) => tr(loc, "未找到游戏模式启动器", "GameMode wrapper unavailable"),
-        None => tr(loc, "游戏模式启动器未核实", "GameMode wrapper unverified"),
-    };
-    let sched_badge = gtk4::Label::new(Some(sched_txt));
-    sched_badge.add_css_class("nd-badge");
-
-    let auto_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let auto_lbl = gtk4::Label::new(Some(tr(loc, "游戏全屏自动提频", "Auto-Gaming Boost")));
+    let auto_lbl = gtk4::Label::new(Some(tr(loc, "自动识别游戏", "Detect games")));
     auto_lbl.add_css_class("nd-caption");
     let auto_switch = gtk4::Switch::builder()
-        .active(initial.shell_snapshot.perf_auto)
+        .sensitive(false)
         .valign(gtk4::Align::Center)
         .build();
     auto_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        auto_lbl.upcast_ref(),
+        auto_lbl.upcast_ref()
     ])]);
-    auto_switch.set_tooltip_text(Some(tr(
-        loc,
-        "检测到全屏游戏或 Steam 进程时自动切换性能调度与低延迟策略",
-        "Automatically boost performance & low-latency policy when fullscreen games run",
-    )));
+    auto_switch.set_tooltip_text(Some(copy::details(loc)));
     set_pointer(&auto_switch);
-    auto_box.append(&auto_lbl);
-    auto_box.append(&auto_switch);
-
-    perf_actions.append(&sched_badge);
-    perf_actions.append(&auto_box);
+    perf_actions.append(&auto_lbl);
+    perf_actions.append(&auto_switch);
 
     let mode_grid = build_tile_grid(4);
-
-    type ModeButtonRef = (PerfMode, glib::WeakRef<gtk4::Button>);
-    let mode_buttons: Rc<RefCell<Vec<ModeButtonRef>>> = Rc::new(RefCell::new(Vec::new()));
-
+    let mut mode_buttons = Vec::new();
     for mode in PerfMode::ALL {
         let (title, desc, css_slug) = perf_mode_copy(mode, loc);
         let btn = gtk4::Button::new();
         btn.add_css_class("nd-tile");
         btn.add_css_class(css_slug);
-        if mode == init_mode {
-            btn.add_css_class("selected");
-        }
+        btn.set_sensitive(false);
         set_pointer(&btn);
 
         let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
@@ -146,213 +148,294 @@ pub(super) fn build_perf_modes_card(
             btn.set_tooltip_text(Some(&full_tip));
         }
         append_tile_to_grid(&mode_grid, &btn, 160);
-        mode_buttons.borrow_mut().push((mode, btn.downgrade()));
-    }
-    if runtime.read_only_mode {
-        auto_switch.set_sensitive(false);
-        auto_switch.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
-    }
-
-    let perf_state = Rc::new(RefCell::new(initial.user_state.performance.clone()));
-    let active_mode_state = Rc::new(std::cell::Cell::new(init_mode));
-    let active_auto_state = Rc::new(std::cell::Cell::new(initial.shell_snapshot.perf_auto));
-    // Weak widget refs break `btn -> sync_ui/persist_perf -> mode_buttons -> btn` and
-    // `auto_switch -> sync_ui/persist_perf -> auto_switch` strong GTK reference cycles.
-    let sync_mode_ui: Rc<dyn Fn(PerfMode, bool)> = {
-        let all_m = Rc::clone(&mode_buttons);
-        let h_badge = hero_badge.downgrade();
-        let auto_sw = auto_switch.downgrade();
-        let mode_st = Rc::clone(&active_mode_state);
-        let auto_st = Rc::clone(&active_auto_state);
-        Rc::new(move |mode, auto_on| {
-            mode_st.set(mode);
-            auto_st.set(auto_on);
-            for (m, b_weak) in all_m.borrow().iter() {
-                if let Some(b) = b_weak.upgrade() {
-                    if *m == mode {
-                        b.add_css_class("selected");
-                    } else {
-                        b.remove_css_class("selected");
-                    }
-                }
-            }
-            if let Some(sw) = auto_sw.upgrade()
-                && sw.is_active() != auto_on
-            {
-                sw.set_active(auto_on);
-                sw.set_state(auto_on);
-            }
-            let (m_title, _, _) = perf_mode_copy(mode, loc);
-            if let Some(hb) = h_badge.upgrade() {
-                hb.set_text(&format_perf_hero_badge(m_title, auto_on, loc));
-            }
-        })
-    };
-
-    type PersistPerfFn = Rc<dyn Fn(Option<PerfMode>, Option<bool>, PerfMode, bool)>;
-    let persist_perf: PersistPerfFn = {
-        let rt = runtime.clone();
-        let coord_c = coord.clone();
-        let perf_ref = Rc::clone(&perf_state);
-        let rollback_ui = Rc::clone(&sync_mode_ui);
-        Rc::new(move |mode_opt, auto_opt, prev_mode, prev_auto| {
-            if rt.read_only_mode {
-                return;
-            }
-            let prev_work_mode = {
-                let mut g = perf_ref.borrow_mut();
-                let saved_work_mode = g.work_mode.clone();
-                if let Some(m) = mode_opt {
-                    g.mode = m.as_slug().to_string();
-                    if m != PerfMode::Gaming {
-                        g.work_mode = m.as_slug().to_string();
-                    }
-                }
-                if let Some(a) = auto_opt {
-                    g.auto_dynamic = a;
-                }
-                saved_work_mode
-            };
-            let lock = Arc::clone(&rt.perf_write_lock);
-            let sock = rt.socket_path.clone();
-            let orch = Arc::clone(&rt.perf_orchestrator);
-            let perf_revert = Rc::clone(&perf_ref);
-            let rb_ui = Rc::clone(&rollback_ui);
-            let coord_done = coord_c.clone();
-
-            coord_c.spawn_scoped(
-                &rt,
-                async move {
-                    let _guard = lock.lock().await;
-                    let disk_err = tokio::task::spawn_blocking(move || {
-                        // Read-modify-write from disk so Domain 2 wallpaper gaming flags are never clobbered.
-                        let perf_path = state_root_dir().join("performance.json");
-                        let mut disk_cfg = niridesk_sys::load_user_desktop_state().performance;
-                        if let Some(m) = mode_opt {
-                            disk_cfg.mode = m.as_slug().to_string();
-                            if m != PerfMode::Gaming {
-                                disk_cfg.work_mode = m.as_slug().to_string();
-                            }
-                        }
-                        if let Some(a) = auto_opt {
-                            disk_cfg.auto_dynamic = a;
-                        }
-                        write_json_atomic(&perf_path, &disk_cfg)
-                            .err()
-                            .map(|e| e.to_string())
-                    })
-                    .await
-                    .unwrap_or_else(|e| Some(e.to_string()));
-
-                    let daemon_fallback = if let Some(target_mode) = mode_opt {
-                        let ipc_ok = tokio::time::timeout(
-                            Duration::from_millis(500),
-                            IpcClient::send_oneshot(
-                                &sock,
-                                DaemonRequest::PerfSet {
-                                    mode: target_mode,
-                                    auto_enabled: auto_opt,
-                                },
-                            ),
-                        )
-                        .await
-                        .is_ok_and(|r| r.is_ok());
-                        if !ipc_ok {
-                            let mut og = orch.lock().await;
-                            if let Some(enabled) = auto_opt {
-                                og.set_auto_enabled(enabled);
-                            }
-                            let _outcome = og.apply_mode(target_mode, false).await;
-                            true
-                        } else {
-                            false
-                        }
-                    } else if let Some(enabled) = auto_opt {
-                        let ipc_ok = tokio::time::timeout(
-                            Duration::from_millis(500),
-                            IpcClient::send_oneshot(&sock, DaemonRequest::PerfSetAuto { enabled }),
-                        )
-                        .await
-                        .is_ok_and(|r| r.is_ok());
-                        if !ipc_ok {
-                            orch.lock().await.set_auto_enabled(enabled);
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    (disk_err, daemon_fallback)
-                },
-                move |(disk_err, daemon_fallback)| {
-                    if let Some(err) = disk_err {
-                        {
-                            let mut g = perf_revert.borrow_mut();
-                            g.mode = prev_mode.as_slug().to_string();
-                            g.work_mode = prev_work_mode;
-                            g.auto_dynamic = prev_auto;
-                        }
-                        rb_ui(prev_mode, prev_auto);
-                        coord_done.toast(&format_perf_apply_err(&err, loc));
-                    } else if daemon_fallback {
-                        coord_done.toast(tr(
-                            loc,
-                            "已保存配置，但守护进程未响应（已尝试本地回退应用）。",
-                            "Saved locally, but daemon did not respond (applied local fallback).",
-                        ));
-                    }
-                },
-            );
-        })
-    };
-
-    for (mode, btn_weak) in mode_buttons.borrow().iter() {
-        let Some(btn) = btn_weak.upgrade() else {
-            continue;
-        };
-        let target_mode = *mode;
-        let rt = runtime.clone();
-        let sync_ui = Rc::clone(&sync_mode_ui);
-        let mode_st = Rc::clone(&active_mode_state);
-        let auto_st = Rc::clone(&active_auto_state);
-        let save_perf = Rc::clone(&persist_perf);
-
-        btn.connect_clicked(move |_| {
-            if rt.read_only_mode {
-                return;
-            }
-            let prev_mode = mode_st.get();
-            let prev_auto = auto_st.get();
-            if prev_mode == target_mode {
-                return;
-            }
-            sync_ui(target_mode, prev_auto);
-            save_perf(Some(target_mode), None, prev_mode, prev_auto);
-        });
-    }
-
-    {
-        let rt = runtime.clone();
-        let sync_ui = Rc::clone(&sync_mode_ui);
-        let mode_st = Rc::clone(&active_mode_state);
-        let auto_st = Rc::clone(&active_auto_state);
-        let save_perf = Rc::clone(&persist_perf);
-        auto_switch.connect_state_set(move |_, active| {
-            if rt.read_only_mode {
-                return glib::Propagation::Stop;
-            }
-            let prev_mode = mode_st.get();
-            let prev_auto = auto_st.get();
-            if prev_auto == active {
-                return glib::Propagation::Proceed;
-            }
-            sync_ui(prev_mode, active);
-            save_perf(None, Some(active), prev_mode, prev_auto);
-            glib::Propagation::Proceed
-        });
+        mode_buttons.push((mode, btn.downgrade()));
     }
 
     perf_body.append(&mode_grid);
-    perf_card
+    let status = caption("");
+    perf_body.append(&status);
+    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let refresh = make_pill_button(tr(loc, "刷新", "Refresh"), false);
+    let undo = make_pill_button(tr(loc, "撤销", "Undo"), false);
+    let detail = gtk4::Expander::new(Some(tr(loc, "作用与限制", "Effects and limits")));
+    let wrapper = match initial.gaming_sched.gamemoderun_available {
+        Some(true) => tr(loc, "游戏模式启动器可用", "GameMode wrapper available"),
+        Some(false) => tr(loc, "未找到游戏模式启动器", "GameMode wrapper unavailable"),
+        None => tr(loc, "游戏模式启动器未核实", "GameMode wrapper unverified"),
+    };
+    let info = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    info.append(&caption(copy::details(loc)));
+    info.append(&caption(wrapper));
+    detail.set_child(Some(&info));
+    actions.append(&refresh);
+    actions.append(&undo);
+    perf_body.append(&actions);
+    perf_body.append(&detail);
+
+    let panel = Rc::new(Panel {
+        runtime: runtime.clone(),
+        coord: coord.clone(),
+        loc,
+        root: perf_card.downgrade(),
+        hero: hero_badge.downgrade(),
+        auto: auto_switch.downgrade(),
+        buttons: mode_buttons,
+        refresh: refresh.downgrade(),
+        undo: undo.downgrade(),
+        status,
+        generation: Cell::new(0),
+        busy: Cell::new(false),
+        updating: Cell::new(false),
+        review: Cell::new(None),
+        prompt: Cell::new(0),
+    });
+    panel.protect();
+    if runtime.read_only_mode {
+        panel.mark(
+            initial.user_state.performance.resolved_perf_mode(),
+            initial.user_state.performance.auto_dynamic,
+        );
+        panel.status.set_text(tr(
+            loc,
+            "只读预览，仅显示保存的偏好。",
+            "Read-only preview of saved preferences.",
+        ));
+        refresh.set_visible(false);
+        return (perf_card, panel);
+    }
+
+    let owner = panel.clone();
+    perf_card.connect_map(move |_| owner.start(PerformanceAction::Inspect));
+    let weak = Rc::downgrade(&panel);
+    perf_card.connect_unmap(move |_| {
+        if let Some(panel) = weak.upgrade() {
+            panel.protect();
+        }
+    });
+    let weak = Rc::downgrade(&panel);
+    refresh.connect_clicked(move |_| {
+        if let Some(panel) = weak.upgrade() {
+            panel.start(PerformanceAction::Inspect);
+        }
+    });
+    let weak = Rc::downgrade(&panel);
+    undo.connect_clicked(move |button| {
+        if let Some(panel) = weak.upgrade() {
+            panel.confirm_undo(button);
+        }
+    });
+    for &(mode, ref btn) in &panel.buttons {
+        let weak = Rc::downgrade(&panel);
+        if let Some(btn) = btn.upgrade() {
+            btn.connect_clicked(move |_| {
+                if let Some(panel) = weak.upgrade()
+                    && let Some(view) = panel.review.get()
+                    && control::supported(view, mode)
+                {
+                    panel.start(PerformanceAction::SetMode {
+                        revision: view.revision,
+                        mode,
+                    });
+                }
+            });
+        }
+    }
+    let weak = Rc::downgrade(&panel);
+    auto_switch.connect_state_set(move |_, enabled| {
+        let Some(panel) = weak.upgrade() else {
+            return glib::Propagation::Stop;
+        };
+        if panel.updating.get() {
+            return glib::Propagation::Proceed;
+        }
+        if let Some(view) = panel.review.get()
+            && view.saved.auto_enabled != enabled
+            && control::auto_supported(view)
+        {
+            panel.mark(view.saved.mode, view.saved.auto_enabled);
+            panel.start(PerformanceAction::SetAuto {
+                revision: view.revision,
+                enabled,
+            });
+        }
+        glib::Propagation::Stop
+    });
+    (perf_card, panel)
+}
+
+impl Panel {
+    fn protect(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
+        self.prompt.set(self.prompt.get().wrapping_add(1));
+        self.review.set(None);
+        for (_, button) in &self.buttons {
+            if let Some(button) = button.upgrade() {
+                button.set_sensitive(false);
+            }
+        }
+        if let Some(sw) = self.auto.upgrade() {
+            sw.set_sensitive(false);
+        }
+        if let Some(undo) = self.undo.upgrade() {
+            undo.set_sensitive(false);
+            undo.set_visible(false);
+        }
+    }
+
+    fn mark(&self, mode: PerfMode, enabled: bool) {
+        for &(candidate, ref weak) in &self.buttons {
+            if let Some(button) = weak.upgrade() {
+                if candidate == mode {
+                    button.add_css_class("selected");
+                } else {
+                    button.remove_css_class("selected");
+                }
+            }
+        }
+        if let Some(sw) = self.auto.upgrade() {
+            self.updating.set(true);
+            sw.set_active(enabled);
+            sw.set_state(enabled);
+            self.updating.set(false);
+        }
+    }
+
+    fn show(&self, view: PerformanceReview) {
+        self.review.set(Some(view));
+        self.mark(view.saved.mode, view.saved.auto_enabled);
+        self.status.set_text(&copy::status(self.loc, view));
+        let allow = !self.runtime.read_only_mode;
+        for &(mode, ref button) in &self.buttons {
+            if let Some(button) = button.upgrade() {
+                button.set_sensitive(allow && control::supported(view, mode));
+            }
+        }
+        if let Some(hero) = self.hero.upgrade() {
+            let (title, _, _) = perf_mode_copy(view.effective_mode(), self.loc);
+            hero.set_text(&format_perf_hero_badge(
+                title,
+                view.saved.auto_enabled,
+                self.loc,
+            ));
+        }
+        if let Some(sw) = self.auto.upgrade() {
+            sw.set_sensitive(allow && control::auto_supported(view));
+        }
+        if let Some(undo) = self.undo.upgrade() {
+            let eligible = allow && view.undo.is_some();
+            undo.set_visible(eligible);
+            undo.set_sensitive(eligible);
+            undo.set_tooltip_text(view.undo.map(|u| copy::undo(self.loc, u)).as_deref());
+        }
+    }
+
+    fn visible(&self) -> bool {
+        self.root.upgrade().is_some_and(|root| root.is_mapped())
+    }
+
+    fn confirm_undo(self: &Rc<Self>, button: &gtk4::Button) {
+        if self.busy.get() || self.runtime.read_only_mode || !self.visible() {
+            return;
+        }
+        let Some(view) = self.review.get() else {
+            return;
+        };
+        let Some(undo) = view.undo else {
+            return;
+        };
+        let epoch = self.coord.generation();
+        let prompt = self.prompt.get().wrapping_add(1);
+        self.prompt.set(prompt);
+        let weak = Rc::downgrade(self);
+        let cancel = weak.clone();
+        super::confirm_destructive_with_cancel(
+            Some(button),
+            tr(self.loc, "撤销上次更改", "Undo last change"),
+            &copy::undo(self.loc, undo),
+            tr(self.loc, "撤销", "Undo"),
+            self.loc,
+            move || {
+                if let Some(panel) = weak.upgrade()
+                    && panel.prompt.get() == prompt
+                    && panel.coord.generation() == epoch
+                    && panel.review.get() == Some(view)
+                {
+                    panel.start(PerformanceAction::Undo {
+                        revision: view.revision,
+                    });
+                }
+            },
+            move || {
+                if let Some(panel) = cancel.upgrade()
+                    && panel.prompt.get() == prompt
+                {
+                    panel.prompt.set(prompt.wrapping_add(1));
+                }
+            },
+        );
+    }
+
+    fn start(self: &Rc<Self>, action: PerformanceAction) {
+        if self.runtime.read_only_mode || !self.visible() || self.busy.replace(true) {
+            return;
+        }
+        let previous = self.review.get();
+        self.protect();
+        if let Some(b) = self.refresh.upgrade() {
+            b.set_sensitive(false);
+        }
+        let inspecting = action == PerformanceAction::Inspect;
+        self.status.set_text(tr(
+            self.loc,
+            "正在核对偏好和电源档位…",
+            "Checking preferences and power profile…",
+        ));
+        let generation = self.generation.get();
+        let ui = self.coord.generation();
+        let socket = self.runtime.socket_path.clone();
+        let weak = Rc::downgrade(self);
+        self.runtime.spawn_on_main(
+            control::execute(socket, action, previous),
+            move |(result, latest)| {
+                let Some(panel) = weak.upgrade() else {
+                    return;
+                };
+                panel.busy.set(false);
+                if let Some(b) = panel.refresh.upgrade() {
+                    b.set_sensitive(true);
+                }
+                if ui != panel.coord.generation() || !panel.visible() {
+                    return;
+                }
+                if generation != panel.generation.get() {
+                    panel.start(PerformanceAction::Inspect);
+                    return;
+                }
+                match result {
+                    Ok(view) => {
+                        panel.show(view);
+                        if !inspecting {
+                            panel.coord.toast(tr(
+                                panel.loc,
+                                "偏好已重新核实。",
+                                "Preferences verified.",
+                            ));
+                        }
+                    }
+                    Err(issue) => {
+                        if let Some(view) = latest {
+                            panel.show(view);
+                        } else {
+                            panel.status.set_text(issue.text(panel.loc));
+                        }
+                        if !inspecting {
+                            panel
+                                .coord
+                                .toast(&format_perf_apply_err(issue.text(panel.loc), panel.loc));
+                        }
+                    }
+                }
+            },
+        );
+    }
 }

@@ -170,9 +170,9 @@ fn sanitize_mono_size_validates_range_default_deadzone_and_finiteness() {
         5.9,
         5.9999,
         6.0 - 1e-12,
-        32.0 + 1e-12,
-        32.0001,
-        32.1,
+        48.0 + 1e-12,
+        48.0001,
+        48.1,
         f64::MAX,
     ] {
         assert_eq!(sanitize_mono_size(bad), None, "expected None for {bad:?}");
@@ -189,10 +189,10 @@ fn sanitize_mono_size_validates_range_default_deadzone_and_finiteness() {
     assert_eq!(sanitize_mono_size(11.4499), Some(11.4499_f64 as f32));
     assert_eq!(sanitize_mono_size(11.5501), Some(11.5501_f64 as f32));
 
-    for valid in [6.0, 6.001, 8.0, 10.5, 11.44, 11.56, 12.0, 13.0, 14.0, 16.0, 24.0, 32.0] {
+    for valid in [6.0, 6.001, 8.0, 10.5, 11.44, 11.56, 12.0, 13.0, 14.0, 16.0, 24.0, 48.0] {
         let out = sanitize_mono_size(valid);
         assert_eq!(out, Some(valid as f32), "expected Some for {valid}");
-        assert!(out.is_some_and(|v| v.is_finite() && (6.0..=32.0).contains(&v)));
+        assert!(out.is_some_and(|v| v.is_finite() && (6.0..=48.0).contains(&v)));
     }
 }
 
@@ -414,7 +414,7 @@ fn sanitize_mono_size_ulp_and_signaling_nan_boundaries() {
         subnormal_neg,
         -f64::MIN_POSITIVE,
         f64::from_bits(6.0_f64.to_bits() - 1),
-        f64::from_bits(32.0_f64.to_bits() + 1),
+        f64::from_bits(48.0_f64.to_bits() + 1),
     ] {
         assert_eq!(sanitize_mono_size(bad), None, "expected None for {bad:?}");
     }
@@ -422,8 +422,8 @@ fn sanitize_mono_size_ulp_and_signaling_nan_boundaries() {
     for valid in [
         6.0_f64,
         f64::from_bits(6.0_f64.to_bits() + 1),
-        f64::from_bits(32.0_f64.to_bits() - 1),
-        32.0_f64,
+        f64::from_bits(48.0_f64.to_bits() - 1),
+        48.0_f64,
     ] {
         assert_eq!(sanitize_mono_size(valid), Some(valid as f32), "valid={valid:?}");
     }

@@ -3,75 +3,15 @@
 //! No filesystem access. Targets are a closed enum, never caller-supplied paths.
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::io::{self, ErrorKind};
 
-use niridesk_sys::apps_and_store::state_store::MigratedNightLightState;
-use niridesk_sys::{AppearanceConfigFile, LanguageConfigFile};
-use serde::de::{DeserializeOwned, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::Serialize;
 use serde_json::Value;
-use serde_json::value::{RawValue, to_raw_value};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum File {
     Appearance,
     Language,
-    NightLight,
-}
-
-impl File {
-    pub(super) const fn name(self) -> &'static str {
-        match self {
-            Self::Appearance => "appearance.json",
-            Self::Language => "language.json",
-            Self::NightLight => "night-light.json",
-        }
-    }
-
-    fn schema(self, source: &[u8]) -> io::Result<Value> {
-        fn decode<T: DeserializeOwned + Serialize>(source: &[u8]) -> io::Result<Value> {
-            let data = serde_json::from_slice::<T>(source)?;
-            Ok(serde_json::to_value(data)?)
-        }
-        match self {
-            Self::Appearance => decode::<AppearanceConfigFile>(source),
-            Self::Language => decode::<LanguageConfigFile>(source),
-            Self::NightLight => decode::<MigratedNightLightState>(source),
-        }
-    }
-}
-
-/// Reject ambiguous duplicate root keys instead of silently dropping one.
-/// The typed decoder separately validates each known field and supplies
-/// effective defaults when an old file omits a newly introduced setting.
-struct Fields(BTreeMap<String, Box<RawValue>>);
-
-pub(super) fn check_object(source: &[u8]) -> io::Result<()> {
-    serde_json::from_slice::<Fields>(source)?;
-    Ok(())
-}
-
-impl<'de> Deserialize<'de> for Fields {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Unique;
-        impl<'de> Visitor<'de> for Unique {
-            type Value = Fields;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("unique JSON preference fields")
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Fields, A::Error> {
-                let mut fields = BTreeMap::new();
-                while let Some((k, v)) = map.next_entry::<String, Box<RawValue>>()? {
-                    if fields.insert(k, v).is_some() {
-                        return Err(serde::de::Error::custom("ambiguous preference fields"));
-                    }
-                }
-                Ok(Fields(fields))
-            }
-        }
-        d.deserialize_map(Unique)
-    }
 }
 
 struct Change {
@@ -91,9 +31,6 @@ impl Edits {
     }
     pub(in crate::daemon) fn language() -> Self {
         Self::new(File::Language)
-    }
-    pub(in crate::daemon) fn night_light() -> Self {
-        Self::new(File::NightLight)
     }
 
     fn new(target: File) -> Self {
@@ -178,42 +115,14 @@ impl Edits {
         ))
     }
 
-    pub(super) fn render(&self, source: &[u8]) -> io::Result<Option<Vec<u8>>> {
-        if self.invalid {
+    pub(super) fn appearance_fields(&self) -> io::Result<Vec<(&str, &Value, &Value)>> {
+        if self.invalid || self.target != File::Appearance {
             return Err(ErrorKind::InvalidData.into());
         }
-        let Fields(mut fields) = serde_json::from_slice(source)?;
-        let effective = self.target.schema(source)?;
-        let mut changed = false;
-        for (name, change) in &self.changes {
-            let value = effective.get(*name).ok_or(ErrorKind::InvalidData)?;
-            // Studio may have persisted this exact setting before sending
-            // the IPC request. Leave bytes, permissions and history untouched.
-            if value == &change.after {
-                continue;
-            }
-            if value != &change.before {
-                return Err(io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    "preference changed",
-                ));
-            }
-            fields.insert((*name).to_owned(), to_raw_value(&change.after)?);
-            changed = true;
-        }
-        if !changed {
-            return Ok(None);
-        }
-        let mut bytes = serde_json::to_vec_pretty(&fields)?;
-        bytes.push(b'\n');
-        let staged = self.target.schema(&bytes)?;
-        if self
+        Ok(self
             .changes
             .iter()
-            .any(|(key, c)| staged.get(*key) != Some(&c.after))
-        {
-            return Err(ErrorKind::InvalidData.into());
-        }
-        Ok(Some(bytes))
+            .map(|(&name, change)| (name, &change.before, &change.after))
+            .collect())
     }
 }

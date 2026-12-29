@@ -65,6 +65,13 @@ pub(super) fn wire_studio_hooks(ctx: WireHooksCtx<'_>) -> WiredHooks {
     let footer_ipc_dot = ctx.footer_ipc_dot;
     let footer_ipc_val = ctx.footer_ipc_val;
 
+    // The window owns the only strong lease. Per-runtime editors must not
+    // retain the coordinator and its widget listeners across window destruction.
+    let appearance = runtime.appearance.bind(coord);
+    window.connect_destroy(move |_| {
+        appearance.take();
+    });
+
     // Populate initial 11 pages & grouped rail immediately
     rebuild_all_fn();
     gtk4::prelude::GtkWindowExt::set_focus(window, gtk4::Widget::NONE);

@@ -5,7 +5,7 @@
 //!   wallpaper cycler, general Studio settings launcher, Lock Screen, and Power Overlay triggers.
 //! - `PowerThemeSection`: Bento Row 1 (`Do Not Disturb` & `Stay Awake`), Bento Row 2 (`Performance`
 //!   summary + `Auto` game boost + Studio deep-jump to `StudioTab::PerformanceGaming` /
-//!   `"perf-scx-silicon"`, plus live structural `Archetype` & Dark/Light polarity toggles), and
+//!   `"perf-modes"`, plus live structural `Archetype` & Dark/Light polarity toggles), and
 //!   the 4-stage `PerfMode` segmented pills strip (`Eco`, `Balanced`, `Performance`, `Gaming`).
 //!
 //! ## What This Module Does NOT Own
@@ -221,8 +221,8 @@ impl PowerThemeSection {
         }
         bento_grid.attach(&awake_card, 1, 1, 1, 1);
 
-        // Tile (0,2): Performance Summary + Auto toggle + Studio deep-jump (`"perf-scx-silicon"` is
-        // the registered sched_ext & CPU Silicon card inside `StudioTab::PerformanceGaming`).
+        // Tile (0,2): Performance Summary + Auto toggle + Studio deep-jump (`"perf-modes"` is
+        // the registered power profile card inside `StudioTab::PerformanceGaming`).
         let perf_tile = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         perf_tile.add_css_class("nd-bento-card");
 
@@ -235,7 +235,7 @@ impl PowerThemeSection {
         let perf_studio_btn = build_studio_jump_button(
             jump_icon,
             StudioTab::PerformanceGaming,
-            "perf-scx-silicon",
+            "perf-modes",
             ui_tx,
         );
         perf_top.append(&perf_hdr);
@@ -366,16 +366,16 @@ impl PowerThemeSection {
             &self.perf_auto_btn,
             tr(
                 loc,
-                "焦点进入游戏窗口时自动提频与低延迟音频",
-                "Auto-boost frequency & low-latency audio for games",
+                "识别到聚焦游戏时临时申请性能档，失焦后释放",
+                "Request Performance while a recognized game is focused",
             ),
         );
         set_accessible_tooltip(
             &self.perf_studio_btn,
             tr(
                 loc,
-                "前往 Studio 性能调度与内核调速",
-                "Open Studio Performance & Scheduler",
+                "查看电源档位与游戏偏好",
+                "Review power profiles and gaming preferences",
             ),
         );
 

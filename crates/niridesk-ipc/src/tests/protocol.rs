@@ -160,6 +160,12 @@ fn sample_requests() -> Vec<DaemonRequest> {
         DaemonRequest::WorkspaceClearName { workspace: Some("2".to_string()) },
         DaemonRequest::ToggleOverview,
         DaemonRequest::ReloadLanguage,
+        DaemonRequest::ReloadNightLight,
+        DaemonRequest::Performance(PerformanceAction::Inspect),
+        DaemonRequest::Performance(PerformanceAction::SetMode { revision: [13; 32], mode: PerfMode::Gaming }),
+        DaemonRequest::Performance(PerformanceAction::SetAuto { revision: [24; 32], enabled: false }),
+        DaemonRequest::Performance(PerformanceAction::Undo { revision: [42; 32] }),
+        DaemonRequest::ReloadAppearance { revision: [51; 32] },
         DaemonRequest::BrightnessTarget { key: [17; 32], select: true },
     ];
 
@@ -433,6 +439,7 @@ fn protocol_one_legacy_language_frames_are_unchanged_and_reload_is_appended() {
     // Captured fixed-width protocol-1 discriminants. Compare actual transport
     // bytes both ways, not just a round trip through the same current enum.
     assert_eq!(PROTOCOL_VERSION, 1);
+    let appearance = [&[65, 0, 0, 0][..], &[51; 32]].concat();
     let target_bytes = [&[62, 0, 0, 0][..], &[17; 32], &[1]].concat();
     for (request, payload) in [
         (DaemonRequest::SetLocale { locale: UiLocale::EnUs }, &[15, 0, 0, 0, 1, 0, 0, 0][..]),
@@ -440,11 +447,40 @@ fn protocol_one_legacy_language_frames_are_unchanged_and_reload_is_appended() {
         (DaemonRequest::SetClockTimezone { sync_with_system: true, timezone: None }, &[46, 0, 0, 0, 1, 0]),
         (DaemonRequest::ToggleOverview, &[60, 0, 0, 0]),
         (DaemonRequest::ReloadLanguage, &[61, 0, 0, 0]),
+        (DaemonRequest::ReloadNightLight, &[63, 0, 0, 0]),
+        (DaemonRequest::Performance(PerformanceAction::Inspect), &[64, 0, 0, 0, 0, 0, 0, 0]),
         (DaemonRequest::BrightnessTarget { key: [17; 32], select: true }, &target_bytes),
+        (DaemonRequest::ReloadAppearance { revision: [51; 32] }, &appearance),
     ] {
         let mut expected = vec![b'N', b'D', 1, 1, payload.len() as u8, 0, 0, 0];
         expected.extend_from_slice(payload);
         assert_eq!(encode_frame_to_vec(WireCodec::Bincode, &request).unwrap(), expected);
         assert_eq!(decode_frame_from_slice::<DaemonRequest>(&expected).unwrap().0, request);
     }
+}
+
+#[test]
+fn performance_review_distinguishes_saved_preferences_from_a_temporary_hold() {
+    let mut view = PerformanceReview {
+        revision: [7; 32],
+        saved: PerformanceSettings { mode: PerfMode::Balanced, auto_enabled: true },
+        power: Some(PowerStatus {
+            active: PowerProfile::Performance, saver: true, balanced: true, performance: true,
+            held_elsewhere: false, degraded: Some(false),
+        }),
+        temporary_game: true,
+        undo: Some(PerformanceUndo {
+            saved: PerformanceSettings { mode: PerfMode::Eco, auto_enabled: false },
+            restore_power: None,
+        }),
+    };
+    assert_eq!(view.effective_mode(), PerfMode::Gaming);
+    for codec in [WireCodec::Bincode, WireCodec::Json] {
+        let reply = DaemonResponse::PerformanceReview(view);
+        let bytes = encode_frame_to_vec(codec, &reply).unwrap();
+        assert_eq!(decode_frame_from_slice::<DaemonResponse>(&bytes).unwrap().0, reply);
+    }
+    view.temporary_game = false;
+    assert_eq!(view.effective_mode(), PerfMode::Balanced);
+    assert_eq!(PerfMode::Gaming.ppd_profile(), PowerProfile::Performance.name());
 }

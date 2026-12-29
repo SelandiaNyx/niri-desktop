@@ -42,10 +42,9 @@ pub(super) struct ResolvedThemeUpdate {
     /// polarity toggle must not normalize another field back into the file.
     pub(super) requested: ThemeUpdateParams,
     pub(super) explicit_empty_reload: bool,
+    pub(super) full_reload: bool,
     pub(super) preset_id: &'static str,
     pub(super) preset_corner_profile: CornerProfile,
-    pub(super) dark_theme: ResolvedTheme,
-    pub(super) light_theme: ResolvedTheme,
     pub(super) resolved: ResolvedTheme,
     pub(super) target_dynamic: bool,
     pub(super) target_seed: Rgb,
@@ -119,15 +118,18 @@ impl ShellCoordinator {
         let (effective_params, disk_fonts) =
             self.hydrate_theme_params(params, disk.as_ref());
         let appearance = disk.as_ref().map_or(&self.model.user_state.appearance, |d| &d.projection);
-        let update = self.resolve_theme_update(
+        let mut update = self.resolve_theme_update(
             effective_params, disk_fonts, explicit_empty_reload, appearance,
         )?;
 
         // Studio owns an explicit rules-refresh RPC. Palette and placement
         // changes must never queue SQLite reads ahead of actual notifications.
         if let Some(desktop) = disk {
+            update.full_reload = desktop.full_reload;
             self.apply_desktop_preferences(desktop);
-            self.model.reload_notification_rules();
+            if update.full_reload {
+                self.model.reload_notification_rules();
+            }
         } else if !self.model.ephemeral {
             // Even an idempotent explicit choice takes priority over an
             // outstanding disk read that may contain a different setting.

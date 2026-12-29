@@ -191,6 +191,14 @@ pub enum DaemonRequest {
     /// Optional protocol-1 extension. The opaque key belongs to a live
     /// display, never a path or bus number. Refresh cannot change selection.
     BrightnessTarget { key: [u8; 32], select: bool },
+    /// Protocol-1 extension. Re-read night-light.json without persisting
+    /// anything. A peer unaware of this variant never receives a fallback edit.
+    ReloadNightLight,
+    /// New clients never retry a refused review using a legacy setter.
+    Performance(super::PerformanceAction),
+    /// Re-read only the exact saved appearance revision. No file writes,
+    /// language, clock, audio, wallpaper selection or power-policy reloads.
+    ReloadAppearance { revision: [u8; 32] },
 }
 
 impl DaemonRequest {
@@ -263,6 +271,7 @@ pub enum DaemonResponse {
     /// Static interactive layer namespace when GTK has received keyboard focus.
     /// Never includes a window title or text entered into a control.
     KeyboardFocus { namespace: Option<String> },
+    PerformanceReview(super::PerformanceReview),
 }
 
 /// Asynchronous server-pushed events streamed after `DaemonRequest::SubscribeEvents`.

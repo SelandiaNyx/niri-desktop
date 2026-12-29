@@ -304,7 +304,20 @@ pub(super) fn attach(
     // detail therefore cannot show data hydrated for another scope or application.
     let mapped = view.clone();
     body.connect_map(move |_| {
-        if !mapped.loading.get() {
+        // The renderer card asks only for a filtered review. It never
+        // selects an action or bypasses the usual unit identity checks.
+        let review = matches!(mapped.source, Source::Services)
+            && mapped.runtime.appearance.take_service_review(&mapped.coord);
+        if review && !mapped.busy.get() {
+            if !mapped.user.replace(true) {
+                mapped.undo.borrow_mut().take();
+            }
+            mapped.page.set(0);
+            if let Some(search) = mapped.search.upgrade() {
+                search.set_text("niridesk-shell.service");
+            }
+        }
+        if review || !mapped.loading.get() {
             mapped.reload();
         }
     });
@@ -438,6 +451,9 @@ impl View {
             .unwrap_or_default();
         let inventory = self.inventory.borrow();
         let mut rows = inventory.filter(&query);
+        if matches!(self.source, Source::Services) && query == "niridesk-shell.service" {
+            rows.retain(|row| row.item.service.unit == query.as_str());
+        }
         let candidate = inventory.instance(&query, self.loc);
         if let Some(row) = &candidate {
             rows.insert(0, row);

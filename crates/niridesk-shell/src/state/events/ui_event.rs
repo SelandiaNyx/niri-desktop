@@ -253,7 +253,12 @@ pub enum UiEvent {
         authorized: bool,
         error_message: Option<String>,
     },
-    PerfOutcomeApplied { mode: PerfMode, recommended_dnd: Option<bool> },
+    PerfOutcomeApplied {
+        outcome: niridesk_sys::PerfTransitionOutcome,
+        announce: bool,
+        applied: Option<Arc<tokio::sync::Notify>>,
+    },
+    PerfUnavailable,
     TrayItemsUpdated(Vec<SniItemSnapshot>),
     TrayMenuFetched {
         registered_id: String,

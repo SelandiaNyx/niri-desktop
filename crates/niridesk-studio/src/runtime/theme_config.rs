@@ -8,7 +8,9 @@ use niridesk_design::{
     UiGtkRendererPreference, default_preset, find_preset, parse_dynamic_preset_id,
     resolve_dynamic_theme_pair, resolve_opacity_override, solve_dynamic_theme_tuned,
 };
-use niridesk_ipc::{DaemonRequest, DockEdge, RailStyle, UiLocale};
+use niridesk_ipc::{DockEdge, RailStyle, UiLocale};
+#[cfg(test)]
+use niridesk_ipc::DaemonRequest;
 use niridesk_sys::{AppearanceConfigFile, LanguageConfigFile, UserDesktopState};
 
 /// Active visual, structural, and single-language locale state inside Studio.
@@ -333,6 +335,7 @@ impl ActiveThemeConfig {
         };
     }
 
+    #[cfg(test)]
     pub fn build_reload_theme_request(&self) -> DaemonRequest {
         DaemonRequest::ReloadTheme {
             preset: Some(self.preset_id.clone()),

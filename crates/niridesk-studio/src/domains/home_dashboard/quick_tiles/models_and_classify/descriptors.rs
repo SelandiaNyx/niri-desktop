@@ -61,7 +61,7 @@ impl QuickTile {
         match (self, loc) {
             (Self::ColorMode, UiLocale::ZhCn) => "一键切换深色或浅色外观，全桌面同步生效",
             (Self::NightLight, UiLocale::ZhCn) => "开启暖色护眼滤镜，色温可在显示页细调",
-            (Self::Performance, UiLocale::ZhCn) => "在游戏满血模式与日常均衡模式之间切换",
+            (Self::Performance, UiLocale::ZhCn) => "在游戏与均衡偏好之间切换，或核对当前电源档位",
             (Self::Wifi, UiLocale::ZhCn) => "查看并管理无线网络连接",
             (Self::Bluetooth, UiLocale::ZhCn) => "查看并管理蓝牙耳机、手柄与键鼠",
             (Self::AudioGuard, UiLocale::ZhCn) => "为高采样率 USB 声卡加大缓冲，消除爆音",
@@ -72,7 +72,7 @@ impl QuickTile {
                 "Warm eye-comfort filter; fine-tune on the Display page"
             }
             (Self::Performance, UiLocale::EnUs) => {
-                "Toggle between Gaming and everyday Balanced profiles"
+                "Switch Gaming and Balanced preferences or review the active profile"
             }
             (Self::Wifi, UiLocale::EnUs) => "View and manage wireless connections",
             (Self::Bluetooth, UiLocale::EnUs) => "Manage headphones, controllers, and keyboards",

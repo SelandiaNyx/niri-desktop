@@ -1,5 +1,5 @@
 //! Unit tests for `backend/launchers/` covering studio supervision, launch-spec quoting and
-//! validation, executable discovery, ephemeral capture/locker helpers, and strict XDG targets.
+//! validation, executable discovery and ephemeral capture/locker helpers.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -24,10 +24,8 @@ use super::studio_supervisor::{
     is_executable_file, is_safe_abs_dir, is_safe_abs_executable, resolve_binary_in_dirs,
     should_spawn_cold_studio, supervise_studio_child,
 };
-use super::theme_writer::{ThemePairJob, resolve_host_theme_targets};
 
 type LaunchArgs = Vec<String>;
-type ThemePairTuple = ThemePairJob;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -410,25 +408,6 @@ async fn ephemeral_capture_helpers_and_screen_recorder_state_lifecycle() {
     assert!(ui_rx.try_recv().is_err());
     rec.shutdown().await;
     assert!(ui_rx.try_recv().is_err());
-}
-
-#[test]
-fn resolve_host_theme_targets_returns_absolute_paths_under_xdg_or_home() {
-    let _type_check: Option<ThemePairTuple> = None;
-    let targets = resolve_host_theme_targets()
-        .expect("strict XDG resolution must succeed in a valid user environment");
-    for p in [
-        &targets.shell_gtk4_css,
-        &targets.niri_theme_kdl,
-        &targets.alacritty_toml,
-        &targets.gtk3_css,
-        &targets.gtk4_css,
-        &targets.gtk3_settings_ini,
-    ] {
-        assert!(p.is_absolute() && p.parent().is_some_and(|d| !d.as_os_str().is_empty()));
-    }
-    assert_ne!(targets.niri_theme_kdl, targets.alacritty_toml);
-    assert_ne!(targets.gtk3_css, targets.gtk4_css);
 }
 
 #[test]

@@ -313,31 +313,11 @@ pub(super) fn handle_backend_update_event(
                 error_message,
             );
         }
-        UiEvent::PerfOutcomeApplied {
-            mode,
-            recommended_dnd,
-        } => {
-            let mut guard = rc_coord.borrow_mut();
-            guard.model.snapshot.perf_mode = mode;
-            if let Some(dnd) = recommended_dnd {
-                guard.model.snapshot.dnd_enabled = dnd;
-                if dnd {
-                    guard.toast.clear_all();
-                }
-                if guard.is_surface_key_open("niridesk-notifications") {
-                    guard.notif_drawer.sync_header_only(&guard.model);
-                } else {
-                    guard.notif_drawer_dirty = true;
-                }
-            }
-            guard.rail.sync_from_model(&guard.model);
-            guard.sync_stage_rail_if_changed();
-            if guard.is_quick_deck_open() {
-                guard.quick_deck.sync_from_model(&guard.model);
-            } else {
-                guard.quick_deck_dirty = true;
-            }
+        UiEvent::PerfOutcomeApplied { outcome, announce, applied } => {
+            super::performance::apply(&mut rc_coord.borrow_mut(),outcome,announce);
+            if let Some(notify) = applied { notify.notify_one(); }
         }
+        UiEvent::PerfUnavailable => super::performance::failed(&rc_coord.borrow()),
         UiEvent::DesktopAppsUpdated(apps) => {
             let mut guard = rc_coord.borrow_mut();
             guard.model.desktop_apps = apps;

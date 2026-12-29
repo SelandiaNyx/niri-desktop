@@ -11,11 +11,13 @@
 //!   passphrases never linger in active or spare heap bytes or debug logs.
 
 mod backend_command;
+mod performance;
 mod types;
 mod ui_event;
 #[cfg(test)]
 mod tests;
 
 pub use backend_command::BackendCommand;
+pub use performance::{PerformanceOp, PerformanceRequest};
 pub use types::{OmniMode, PowerActionKind, QuickDeckSection, SecretBytes};
 pub use ui_event::{UiEvent, WorkspaceEdit};

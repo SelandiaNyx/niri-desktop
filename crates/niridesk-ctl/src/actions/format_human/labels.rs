@@ -69,6 +69,14 @@ pub(super) fn localize_preset_name(preset_id: &str, locale: UiLocale) -> String 
 pub(super) fn device_result(raw: &str, locale: UiLocale) -> Option<&'static str> {
     use niridesk_design::tr;
     Some(match raw {
+        "performance_reloaded" => tr(locale, "性能偏好已重新读取", "Performance preferences reloaded"),
+        "performance_preview" => tr(locale, "预览模式，未应用", "Preview only. No changes applied."),
+        "performance_changed" => tr(locale, "性能或电源状态已改变，请重新检查", "Performance settings or power state changed. Check again."),
+        "performance_unavailable" => tr(locale, "当前电源服务或目标档位不可用", "Power service or requested profile unavailable"),
+        "performance_unconfirmed" => tr(locale, "无法核实结果，请检查当前档位和偏好", "Result unconfirmed. Check profile and saved preferences."),
+        "performance_preferences" => tr(locale, "无法安全读写性能偏好", "Performance preferences could not be accessed safely"),
+        "performance_busy" => tr(locale, "性能请求已过期或服务正忙", "Performance request expired or service busy"),
+        "performance_requires_reply" => tr(locale, "需要等待性能请求的结果", "This operation requires a performance result"),
         "brightness_change_queued" => tr(locale, "亮度请求已入队，实际结果待确认", "Brightness request queued. Result pending."),
         "brightness_choose_target" => tr(locale, "请在控制中心选择屏幕", "Choose a display in Studio"),
         "brightness_target_changed" => tr(locale, "屏幕已更改，请重新选择", "Display changed. Select it again."),

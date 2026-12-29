@@ -32,7 +32,7 @@ mod tests;
 
 pub use events::{
     WorkspaceEdit,
-    BackendCommand, OmniMode, PowerActionKind, QuickDeckSection, SecretBytes, UiEvent,
+    BackendCommand, OmniMode, PerformanceOp, PerformanceRequest, PowerActionKind, QuickDeckSection, SecretBytes, UiEvent,
 };
 pub use model::ShellModel;
 pub(crate) use time_calendar::ClockZone;
@@ -40,8 +40,9 @@ pub use theme_catalog::{
     clamp_chroma_scale, clamp_hue_nudge_deg, discover_wallpaper_catalog,
     is_supported_raster_image, next_archetype_preset_id, resolve_brand_svg_path,
     resolve_dynamic_theme_pair_with_tuning, resolve_initial_theme,
-    resolve_theme_pair_from_appearance,
 };
+#[cfg(test)]
+pub use theme_catalog::resolve_theme_pair_from_appearance;
 pub use time_calendar::{
     CalendarCell, active_display_timezone, build_month_calendar_grid,
     current_clock_timezone_override, days_in_month, format_bytes_human, format_unix_hhmm,

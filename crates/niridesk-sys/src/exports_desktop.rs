@@ -41,14 +41,14 @@ pub use crate::dbus_services::{
     BluetoothAdapterInfo, BluetoothDeviceInfo, BluetoothSnapshot, BluezClient, DbusServiceError,
     InhibitGuard, LogindManager, MprisController, MprisPlaybackStatus, MprisTrackInfo,
     NetworkManagerClient, NetworkStatus, POLKIT_AGENT_OBJECT_PATH, PerfOrchestrator,
-    PerfPolicyConfig, PerfTransitionOutcome, PolkitAgentEvent, PolkitAgentRegistration,
+    PerfTransitionOutcome, PerformanceWallpaper, PolkitAgentEvent, PolkitAgentRegistration,
     PolkitAuthPrompt, PolkitHelperOutcome, PowerProfilesClient, WifiAccessPoint, WifiSecurity,
     authenticate_polkit_cookie, is_excluded_mpris_bus_name, matches_gaming_window,
 };
 pub use crate::desktop_appearance::{
     CursorThemeInfo, DesktopAppearanceApplyOutcome, DesktopAppearanceSnapshot, FontCatalogSnapshot,
-    GtkAppearanceSettings, IconThemeInfo, apply_cursor_theme_and_size, apply_icon_theme,
-    apply_mono_font, apply_ui_font, default_gtk_settings_paths, default_icon_search_dirs,
+    GtkAppearanceSettings, IconThemeInfo, apply_cursor_theme_and_size,
+    default_gtk_settings_paths, default_icon_search_dirs,
     discover_icon_and_cursor_themes, format_gtk_font_name, parse_fc_list_fonts,
     parse_gtk_settings_ini, patch_gtk_settings_ini, patch_input_kdl_cursor,
     probe_desktop_appearance_snapshot, probe_font_catalog, read_gtk_settings_ini_at,

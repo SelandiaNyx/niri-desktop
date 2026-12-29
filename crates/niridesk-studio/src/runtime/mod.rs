@@ -16,5 +16,7 @@ pub(crate) use init_and_ipc::StudioWorkers;
 pub use hydrate::primary_niri_output;
 pub use init_and_ipc::{EcoSyncState, StudioInitialData, StudioRuntime};
 pub(crate) use sync_persist::locale_timezone::{LanguageEdit, language_error, preview_message};
+pub(crate) use sync_persist::night_light::{NightControl, NightStatus, NightView};
+pub(crate) use sync_persist::appearance::{AppearanceAsset, AppearanceEditor, AppearanceStatus};
 pub use sync_persist::write_json_atomic;
 pub use theme_config::ActiveThemeConfig;
