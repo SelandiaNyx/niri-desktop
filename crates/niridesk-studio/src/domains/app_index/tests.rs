@@ -1,14 +1,16 @@
 //! Pure-Rust regression tests for `app_index/` search ranking, wrapper stripping, and isolation.
 
+mod evidence;
+
 use std::path::PathBuf;
 
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{DesktopAppEntry, ProcessEntry};
 
 use super::exec_parsing::{
-    extract_desktop_exec_binary, extract_process_exec_and_script, extract_waydroid_subapp_package,
-    is_cli_or_shell_utility, is_generic_app_token, is_interpreter_or_shell,
-    strip_common_bin_suffix, strip_common_pkg_suffix,
+    extract_desktop_exec_binary, extract_process_exec_and_script, is_cli_or_shell_utility,
+    is_generic_app_token, is_interpreter_or_shell, strip_common_bin_suffix,
+    strip_common_pkg_suffix,
 };
 use super::package_icons::semantic_process_icon;
 use super::{DesktopAppIndex, score_search_match};
@@ -73,6 +75,14 @@ fn search_scoring_ranks_exact_prefix_boundary_substring_and_rejects_missing_toke
     );
 }
 
+fn make_guest(pid: i32, name: &str, cmdline: &str) -> ProcessEntry {
+    let mut process = make_proc(pid, name, cmdline);
+    process.cgroup_path = "/lxc.payload.waydroid".into();
+    process.owned_by_current_user = false;
+    process.uid = 10420;
+    process
+}
+
 #[test]
 fn exec_parsing_strips_wrappers_and_cli_utilities_never_hijack_desktop_apps() {
     let argv = |parts: &[&str]| parts.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
@@ -98,7 +108,12 @@ fn exec_parsing_strips_wrappers_and_cli_utilities_never_hijack_desktop_apps() {
     );
 
     let apps = vec![
-        make_app("waydroid.desktop", "Waydroid", &["waydroid"], Some("waydroid")),
+        make_app(
+            "waydroid.desktop",
+            "Waydroid",
+            &["waydroid"],
+            Some("waydroid"),
+        ),
         make_app(
             "waydroid.com.android.chrome.desktop",
             "Android Chrome",
@@ -127,11 +142,7 @@ fn exec_parsing_strips_wrappers_and_cli_utilities_never_hijack_desktop_apps() {
         Some("google-chrome.desktop")
     );
     assert_eq!(
-        idx.resolve_desktop_id_for_process(&make_proc(
-            12,
-            "chrome",
-            "com.android.chrome --flag"
-        )),
+        idx.resolve_desktop_id_for_process(&make_guest(12, "chrome", "com.android.chrome --flag")),
         Some("waydroid.com.android.chrome.desktop")
     );
     // CLI utilities mentioning app paths in their arguments MUST NOT match desktop apps.
@@ -190,7 +201,7 @@ fn exec_parsing_gpu_run_wrapper_variants_and_nested_launchers() {
     );
     assert_eq!(
         extract_desktop_exec_binary(&argv(&["flatpak", "run", "org.gimp.GIMP", "%U"])),
-        Some(("run".to_string(), false))
+        None
     );
 
     // Trailing/incomplete wrappers without a target binary must return None.
@@ -206,7 +217,14 @@ fn exec_parsing_gpu_run_wrapper_variants_and_nested_launchers() {
     }
 
     // LibreOffice subcommand flags mark entries as subcommand variants.
-    for flag in ["--base", "--calc", "--draw", "--impress", "--math", "--writer"] {
+    for flag in [
+        "--base",
+        "--calc",
+        "--draw",
+        "--impress",
+        "--math",
+        "--writer",
+    ] {
         assert_eq!(
             extract_desktop_exec_binary(&argv(&["libreoffice", flag])),
             Some(("libreoffice".to_string(), true))
@@ -219,7 +237,13 @@ fn exec_parsing_gpu_run_wrapper_variants_and_nested_launchers() {
 
     // Live process argv extraction skips wrappers and preserves non-generic interpreter scripts.
     assert_eq!(
-        extract_process_exec_and_script(&argv(&["env", "FOO=1", "python3", "-u", "/usr/bin/waydroid"])),
+        extract_process_exec_and_script(&argv(&[
+            "env",
+            "FOO=1",
+            "python3",
+            "-u",
+            "/usr/bin/waydroid"
+        ])),
         Some(("python3".to_string(), Some("waydroid".to_string())))
     );
     assert_eq!(
@@ -231,20 +255,34 @@ fn exec_parsing_gpu_run_wrapper_variants_and_nested_launchers() {
         Some(("python3".to_string(), Some("main.py".to_string())))
     );
     assert_eq!(
-        extract_process_exec_and_script(&argv(&["gamemoderun", "setsid", "/usr/bin/steam", "-silent"])),
+        extract_process_exec_and_script(&argv(&[
+            "gamemoderun",
+            "setsid",
+            "/usr/bin/steam",
+            "-silent"
+        ])),
         Some(("steam".to_string(), None))
     );
-    assert_eq!(extract_process_exec_and_script(&argv(&["env", "A=1"])), None);
+    assert_eq!(
+        extract_process_exec_and_script(&argv(&["env", "A=1"])),
+        None
+    );
     assert_eq!(extract_process_exec_and_script(&[]), None);
 
     // Suffix stripping must never produce empty stems.
-    assert_eq!(strip_common_bin_suffix("google-chrome-stable"), Some("google-chrome"));
+    assert_eq!(
+        strip_common_bin_suffix("google-chrome-stable"),
+        Some("google-chrome")
+    );
     assert_eq!(strip_common_bin_suffix("foo-bin"), Some("foo"));
     assert_eq!(strip_common_bin_suffix("zed-editor"), Some("zed"));
     assert_eq!(strip_common_bin_suffix("-bin"), None);
     assert_eq!(strip_common_bin_suffix("firefox"), None);
 
-    assert_eq!(strip_common_pkg_suffix("antigravity-latest-bin"), "antigravity");
+    assert_eq!(
+        strip_common_pkg_suffix("antigravity-latest-bin"),
+        "antigravity"
+    );
     assert_eq!(strip_common_pkg_suffix("wechat-bin"), "wechat");
     assert_eq!(strip_common_pkg_suffix("-bin"), "-bin");
     assert_eq!(strip_common_pkg_suffix("alacritty"), "alacritty");
@@ -252,50 +290,18 @@ fn exec_parsing_gpu_run_wrapper_variants_and_nested_launchers() {
 
 #[test]
 fn waydroid_subapp_isolation_and_extract_package_edge_cases() {
-    let sub_by_stem = make_app(
-        "waydroid.com.example.game.desktop",
-        "Chrome",
-        &["waydroid", "app", "launch", "com.example.game"],
-        Some("game-icon"),
+    let host_waydroid = make_app(
+        "waydroid.desktop",
+        "Waydroid",
+        &["waydroid"],
+        Some("waydroid"),
     );
-    assert_eq!(
-        extract_waydroid_subapp_package(&sub_by_stem, "waydroid.com.example.game"),
-        Some("com.example.game".to_string())
-    );
-
-    let sub_by_exec = make_app(
-        "custom-game.desktop",
-        "Android App",
-        &["/usr/bin/waydroid", "app", "launch", "Com.Example.App"],
-        Some("android-app"),
-    );
-    assert_eq!(
-        extract_waydroid_subapp_package(&sub_by_exec, "custom-game"),
-        Some("com.example.app".to_string())
-    );
-
     let sub_without_pkg = make_app(
         "waydroid-list.desktop",
         "Waydroid List",
         &["waydroid", "app", "list"],
         None,
     );
-    assert_eq!(
-        extract_waydroid_subapp_package(&sub_without_pkg, "waydroid-list"),
-        Some(String::new())
-    );
-
-    let bare_prefix = make_app("waydroid..desktop", "Bare", &["echo"], None);
-    assert_eq!(extract_waydroid_subapp_package(&bare_prefix, "waydroid."), None);
-
-    let host_waydroid = make_app(
-        "waydroid.desktop",
-        "Waydroid",
-        &["waydroid", "session", "start"],
-        Some("waydroid"),
-    );
-    assert_eq!(extract_waydroid_subapp_package(&host_waydroid, "waydroid"), None);
-
     let mut hijacking_sub = make_app(
         "waydroid.com.android.chrome.desktop",
         "Chrome",
@@ -310,7 +316,8 @@ fn waydroid_subapp_isolation_and_extract_package_edge_cases() {
         &["/usr/bin/google-chrome-stable"],
         Some("google-chrome"),
     );
-    let idx = DesktopAppIndex::from_apps(&[hijacking_sub, host_chrome, host_waydroid, sub_without_pkg]);
+    let idx =
+        DesktopAppIndex::from_apps(&[hijacking_sub, host_chrome, host_waydroid, sub_without_pkg]);
 
     // Sub-app must never steal host waydroid or native Chrome keys.
     assert_eq!(
@@ -318,7 +325,11 @@ fn waydroid_subapp_isolation_and_extract_package_edge_cases() {
         Some("waydroid.desktop")
     );
     assert_eq!(
-        idx.resolve_desktop_id_for_process(&make_proc(2, "python3", "python3 -u /usr/bin/waydroid")),
+        idx.resolve_desktop_id_for_process(&make_proc(
+            2,
+            "python3",
+            "python3 -u /usr/bin/waydroid"
+        )),
         Some("waydroid.desktop")
     );
     assert_eq!(
@@ -327,7 +338,7 @@ fn waydroid_subapp_isolation_and_extract_package_edge_cases() {
             "composer",
             "hwcomposer --desktop_file_hint=waydroid.desktop"
         )),
-        Some("waydroid.desktop")
+        None
     );
     assert_eq!(
         idx.resolve_desktop_id_for_process(&make_proc(
@@ -335,14 +346,14 @@ fn waydroid_subapp_isolation_and_extract_package_edge_cases() {
             "task",
             "vendor.waydroid.task@1.0-service"
         )),
-        Some("waydroid.desktop")
+        None
     );
     assert_eq!(
         idx.resolve_desktop_id_for_process(&make_proc(5, "chrome", "/opt/google/chrome/chrome")),
         Some("google-chrome.desktop")
     );
     assert_eq!(
-        idx.resolve_desktop_id_for_process(&make_proc(
+        idx.resolve_desktop_id_for_process(&make_guest(
             6,
             "chrome",
             "com.android.chrome --disable-fre"
@@ -355,15 +366,11 @@ fn waydroid_subapp_isolation_and_extract_package_edge_cases() {
             "surface",
             "app --desktop_file_hint=waydroid.com.android.chrome.desktop"
         )),
-        Some("waydroid.com.android.chrome.desktop")
+        None
     );
     assert_eq!(
-        idx.resolve_desktop_id_for_process(&make_proc(
-            8,
-            "waydroid-list",
-            "waydroid-list"
-        )),
-        Some("waydroid-list.desktop")
+        idx.resolve_desktop_id_for_process(&make_proc(8, "waydroid-list", "waydroid-list")),
+        None
     );
 }
 
@@ -373,7 +380,16 @@ fn cli_utility_and_interpreter_hijack_protection_and_identity_fallback() {
         assert!(is_interpreter_or_shell(shell));
         assert!(is_cli_or_shell_utility(shell));
     }
-    for cli in ["rg", "grep", "find", "nvim", "git", "cargo", "systemctl", "btop"] {
+    for cli in [
+        "rg",
+        "grep",
+        "find",
+        "nvim",
+        "git",
+        "cargo",
+        "systemctl",
+        "btop",
+    ] {
         assert!(!is_interpreter_or_shell(cli));
         assert!(is_cli_or_shell_utility(cli));
     }
@@ -403,7 +419,12 @@ fn cli_utility_and_interpreter_hijack_protection_and_identity_fallback() {
     );
     generic_named.name_zh = Some("   ".to_string());
 
-    let waydroid = make_app("waydroid.desktop", "Waydroid", &["waydroid"], Some("waydroid"));
+    let waydroid = make_app(
+        "waydroid.desktop",
+        "Waydroid",
+        &["waydroid"],
+        Some("waydroid"),
+    );
     let steam = make_app("steam.desktop", "Steam", &["/usr/bin/steam"], Some("steam"));
     let discord = make_app("discord.desktop", "Discord", &["discord"], Some("discord"));
 
@@ -422,7 +443,11 @@ fn cli_utility_and_interpreter_hijack_protection_and_identity_fallback() {
     // CLI utilities and shells mentioning desktop apps/paths must never be mislabeled.
     for (pid, comm, cmd) in [
         (10, "rg", "rg steamapps /home/user/.local/share/Steam"),
-        (11, "grep", "/usr/local/bin/helper /opt/google/chrome/chrome"),
+        (
+            11,
+            "grep",
+            "/usr/local/bin/helper /opt/google/chrome/chrome",
+        ),
         (12, "worker", "nvim /opt/google/chrome/chrome.conf"),
         (13, "bash", "bash -c /usr/bin/waydroid"),
         (14, "fish", "fish -c discord"),
@@ -454,7 +479,10 @@ fn cli_utility_and_interpreter_hijack_protection_and_identity_fallback() {
     assert_eq!(en_id.display_name, "Google Chrome");
     assert_eq!(
         idx.resolve_for_process(&chrome_proc, UiLocale::ZhCn),
-        (Some("google-chrome".to_string()), Some("谷歌浏览器".to_string()))
+        (
+            Some("google-chrome".to_string()),
+            Some("谷歌浏览器".to_string())
+        )
     );
 
     let mgr_proc = make_proc(31, "custom-manager-bin", "/usr/bin/custom-manager-bin");
@@ -501,12 +529,21 @@ fn token_boundary_scoring_edge_cases() {
     // Non-delimiter predecessors score substring (45), unless a later match sits on a boundary.
     assert_eq!(score_search_match("bar", &["foobar"], &[]), Some(45));
     assert_eq!(score_search_match("bar", &["foo,bar"], &[]), Some(45));
-    assert_eq!(score_search_match("bar", &["foobar foo-bar"], &[]), Some(65));
+    assert_eq!(
+        score_search_match("bar", &["foobar foo-bar"], &[]),
+        Some(65)
+    );
 
     // Secondary field weights: exact 35 > boundary 25 > substring 15.
     assert_eq!(score_search_match("term", &["other"], &["term"]), Some(35));
-    assert_eq!(score_search_match("term", &["other"], &["my-term"]), Some(25));
-    assert_eq!(score_search_match("term", &["other"], &["myterm"]), Some(15));
+    assert_eq!(
+        score_search_match("term", &["other"], &["my-term"]),
+        Some(25)
+    );
+    assert_eq!(
+        score_search_match("term", &["other"], &["myterm"]),
+        Some(15)
+    );
 
     // Multi-token scoring is order-independent, sums per-token bests, and rejects any miss.
     assert_eq!(
@@ -517,8 +554,14 @@ fn token_boundary_scoring_edge_cases() {
         score_search_match("term chr", &["chrome"], &["my-term"]),
         Some(85 + 25)
     );
-    assert_eq!(score_search_match("chrome chrome", &["chrome"], &[]), Some(240));
-    assert_eq!(score_search_match("chrome nope", &["chrome"], &["term"]), None);
+    assert_eq!(
+        score_search_match("chrome chrome", &["chrome"], &[]),
+        Some(240)
+    );
+    assert_eq!(
+        score_search_match("chrome nope", &["chrome"], &["term"]),
+        None
+    );
 
     // Multi-byte UTF-8 / CJK slicing must never panic when checking boundary characters.
     assert_eq!(score_search_match("壁纸", &["壁纸"], &[]), Some(120));

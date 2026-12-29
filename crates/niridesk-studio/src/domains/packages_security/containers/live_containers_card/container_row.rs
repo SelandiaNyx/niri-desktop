@@ -1,33 +1,26 @@
 //! Single live container row builder, metadata formatting, action buttons, and logs menu wiring.
 //!
-//! - **What this file owns**: `ContainerRowCtx`, `format_container_meta`, and `build_container_row`
-//!   (runtime badge, ellipsized name/metadata, state badge, Start/Stop/Restart controls, and lazy
-//!   logs popover trigger with GTK-managed ownership).
-//! - **Explicitly does NOT touch**: Popover contents (`actions_and_logs.rs`), container list
-//!   refresh orchestration (`refresh.rs`), or Waydroid apps (`waydroid_section.rs`).
-//! - **Safety & cycle discipline**: Uses `WeakRefreshContainersSlot`, `WeakRenderContainersSlot`,
-//!   and `glib::WeakRef` for button wiring. GTK disposes its own popover.
+//! Only backend-verified targets carry action handlers. Unknown, paused and
+//! transitional states never receive a default Start action. The controller
+//! owns weak widget references and GTK owns the lazy log popover.
 
-use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_ipc::UiLocale;
-use niridesk_sys::{ContainerAction, ContainerState, LiveContainerInfo};
+use niridesk_sys::flatpak_containers::ContainerTarget;
+use niridesk_sys::{ContainerAction, LiveContainerInfo};
 
-use crate::domains::{
-    DomainCoordinator, configure_ellipsize, make_pill_button, set_badge_state, set_pointer,
+use crate::domains::{configure_ellipsize, make_pill_button, set_badge_state, set_pointer};
+
+use super::super::actions_and_logs::{
+    RowActions, build_container_logs_popover, wire_container_action_button,
 };
-use crate::runtime::StudioRuntime;
-
-use super::super::actions_and_logs::{build_container_logs_popover, wire_container_action_button};
 pub(super) use super::super::helpers::format_short_container_id;
 #[cfg(test)]
 pub(super) use super::super::helpers::sanitize_single_line as sanitize_container_display_text;
 use super::super::helpers::{
-    MAX_CONTAINER_NAME_CHARS, WeakRefreshContainersSlot, WeakRenderContainersSlot,
-    format_container_state_label, sanitize_single_line,
+    MAX_CONTAINER_NAME_CHARS, format_container_state_label, local_scope, sanitize_single_line,
 };
 
 const MAX_CONTAINER_IMAGE_CHARS: usize = 160;
@@ -37,18 +30,6 @@ const MAX_CONTAINER_PORTS_CHARS: usize = 160;
 /// Sanitize a container display name strictly for UI rendering.
 pub(super) fn format_container_name(raw_name: &str) -> String {
     sanitize_single_line(raw_name, MAX_CONTAINER_NAME_CHARS)
-}
-
-/// Shared borrowed context passed to each container row builder without inflating parameter lists.
-pub(super) struct ContainerRowCtx<'a> {
-    pub runtime: &'a StudioRuntime,
-    pub coord: &'a DomainCoordinator,
-    pub busy_flag: &'a Rc<Cell<bool>>,
-    pub refresh_slot: &'a WeakRefreshContainersSlot,
-    pub render_slot: &'a WeakRenderContainersSlot,
-    pub refresh_btn_weak: &'a glib::WeakRef<gtk4::Button>,
-    pub is_busy: bool,
-    pub loc: UiLocale,
 }
 
 /// Format the sanitized secondary metadata line (`short_id · image · status [· ports]`).
@@ -74,9 +55,12 @@ pub(super) fn format_container_meta(cont: &LiveContainerInfo) -> String {
 }
 
 /// Build one compact horizontal row representing a Docker or Podman container instance.
-pub(super) fn build_container_row(cont: &LiveContainerInfo, ctx: &ContainerRowCtx<'_>) -> gtk4::Box {
+pub(super) fn build_container_row(
+    cont: &LiveContainerInfo,
+    target: Option<&ContainerTarget>,
+    ctx: &Rc<RowActions>,
+) -> gtk4::Box {
     let loc = ctx.loc;
-    let ro = ctx.runtime.read_only_mode;
 
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     row.add_css_class("nd-row");
@@ -114,82 +98,50 @@ pub(super) fn build_container_row(cont: &LiveContainerInfo, ctx: &ContainerRowCt
     state_badge.set_valign(gtk4::Align::Center);
     row.append(&state_badge);
 
-    // Action buttons: Start or Stop + Restart
-    if cont.state == ContainerState::Running {
-        let restart_btn = make_pill_button(tr(loc, "重启", "Restart"), false);
-        let stop_btn = gtk4::Button::with_label(tr(loc, "停止", "Stop"));
-        stop_btn.add_css_class("nd-action-danger");
-        set_pointer(&stop_btn);
-
-        if ro || ctx.is_busy {
-            restart_btn.set_sensitive(false);
-            stop_btn.set_sensitive(false);
-            if ro {
-                restart_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
-                stop_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
-            }
+    let Some(target) = target else {
+        let readonly = gtk4::Label::new(Some(tr(loc, "仅查看", "View only")));
+        readonly.add_css_class("nd-caption");
+        row.append(&readonly);
+        return row;
+    };
+    let scope = local_scope(target.scope(), loc);
+    rt_badge.set_tooltip_text(Some(scope));
+    name_lbl.set_tooltip_text(Some(&format!(
+        "{scope}\n{}\n{}",
+        format_container_name(&cont.name),
+        cont.id
+    )));
+    for action in [
+        ContainerAction::Start,
+        ContainerAction::Restart,
+        ContainerAction::Stop,
+    ] {
+        if !target.permits(action) {
+            continue;
         }
-
-        wire_container_action_button(
-            &restart_btn,
-            cont,
-            ContainerAction::Restart,
-            ctx.runtime,
-            ctx.coord,
-            ctx.busy_flag,
-            ctx.refresh_slot,
-            ctx.render_slot,
-            ctx.refresh_btn_weak,
-            loc,
-        );
-        wire_container_action_button(
-            &stop_btn,
-            cont,
-            ContainerAction::Stop,
-            ctx.runtime,
-            ctx.coord,
-            ctx.busy_flag,
-            ctx.refresh_slot,
-            ctx.render_slot,
-            ctx.refresh_btn_weak,
-            loc,
-        );
-        row.append(&restart_btn);
-        row.append(&stop_btn);
-    } else {
-        let start_btn = make_pill_button(tr(loc, "启动", "Start"), false);
-        if ro || ctx.is_busy {
-            start_btn.set_sensitive(false);
-            if ro {
-                start_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+        let button = match action {
+            ContainerAction::Start => make_pill_button(tr(loc, "启动", "Start"), false),
+            ContainerAction::Restart => make_pill_button(tr(loc, "重启", "Restart"), false),
+            ContainerAction::Stop => {
+                let button = gtk4::Button::with_label(tr(loc, "停止", "Stop"));
+                button.add_css_class("nd-action-danger");
+                set_pointer(&button);
+                button
             }
-        }
-        wire_container_action_button(
-            &start_btn,
-            cont,
-            ContainerAction::Start,
-            ctx.runtime,
-            ctx.coord,
-            ctx.busy_flag,
-            ctx.refresh_slot,
-            ctx.render_slot,
-            ctx.refresh_btn_weak,
-            loc,
-        );
-        row.append(&start_btn);
+        };
+        wire_container_action_button(&button, cont, target, action, ctx);
+        row.append(&button);
     }
-
-    row.append(&build_logs_menu_button(cont, ctx.runtime, ctx.coord, loc));
+    row.append(&build_logs_menu_button(cont, target, ctx));
     row
 }
 
-/// Build the lazy logs popover trigger and clear its popover on widget destruction.
 fn build_logs_menu_button(
     cont: &LiveContainerInfo,
-    runtime: &StudioRuntime,
-    coord: &DomainCoordinator,
-    loc: UiLocale,
+    target: &ContainerTarget,
+    ctx: &Rc<RowActions>,
 ) -> gtk4::MenuButton {
+    let loc = ctx.loc;
     let logs_btn = gtk4::MenuButton::builder()
         .label(tr(loc, "日志", "Logs"))
         .valign(gtk4::Align::Center)
@@ -198,16 +150,20 @@ fn build_logs_menu_button(
     set_pointer(&logs_btn);
     logs_btn.set_tooltip_text(Some(tr(
         loc,
-        "查看该容器最近 80 行运行日志",
-        "Inspect the last 80 lines of container logs",
+        "查看最近 80 行日志，内容可能包含敏感信息。",
+        "View the last 80 log lines. Logs can contain sensitive information.",
     )));
     let cont_owned = cont.clone();
-    let rt_log = runtime.clone();
-    let coord_log = coord.clone();
+    let ctx = ctx.clone();
+    let target = target.clone();
+    logs_btn.set_sensitive(ctx.active());
     // GtkMenuButton disposes its own popup before emitting destroy. A late
     // set_popover call would update accessibility on a freed toggle.
     logs_btn.set_create_popup_func(move |mb| {
-        let pop = build_container_logs_popover(&cont_owned, &rt_log, &coord_log, loc);
+        if !ctx.active() {
+            return;
+        }
+        let pop = build_container_logs_popover(&cont_owned, &target, &ctx);
         mb.set_popover(Some(&pop));
     });
     logs_btn

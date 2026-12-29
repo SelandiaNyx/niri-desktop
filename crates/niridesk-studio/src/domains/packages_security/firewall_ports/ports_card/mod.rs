@@ -27,11 +27,11 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::FirewallBackendKind;
 
 use self::ports_renderer::{build_listening_ports_section, build_ports_renderer};
-use self::rule_builder::{RuleBuilderWidgets, build_rule_builder_section, wire_add_rule_actions};
+use self::rule_builder::{build_rule_builder_section, wire_add_rule_actions};
 use super::super::shared::{AppControlShared, DomainSyncHooks};
+use super::changes::RuleActions;
 use super::ports_rules_refresh::{PortsRulesUi, build_rules_refresh_fn};
 use crate::domains::{DomainCoordinator, build_section_card, make_pill_button};
 use crate::runtime::StudioRuntime;
@@ -44,7 +44,11 @@ pub(in crate::domains::packages_security) fn build_ports_rules_card(
     loc: UiLocale,
 ) -> gtk4::Box {
     let (ports_card, ports_actions, ports_body) = build_section_card(
-        tr(loc, "监听端口与防火墙规则", "Listening Ports & Firewall Rules"),
+        tr(
+            loc,
+            "监听端口与防火墙规则",
+            "Listening Ports & Firewall Rules",
+        ),
         Some(tr(
             loc,
             "实时检视当前开放的 TCP/UDP 监听套接字与所属进程，并可视化添加或删除主机防火墙端口规则。",
@@ -74,32 +78,33 @@ pub(in crate::domains::packages_security) fn build_ports_rules_card(
     let ports_list_box = build_listening_ports_section(&ports_body, loc);
     let rb = build_rule_builder_section(&ports_body, runtime.read_only_mode, loc);
 
-    let current_backend: Rc<RefCell<FirewallBackendKind>> =
-        Rc::new(RefCell::new(FirewallBackendKind::None));
-    let rules_busy: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let actions = Rc::new(RuleActions {
+        view: RefCell::new(None),
+        generation: Cell::new(0),
+        busy: Cell::new(false),
+        undo: RefCell::new(None),
+        undo_btn: rb.undo_btn.downgrade(),
+        refresh_btn: refresh_btn.downgrade(),
+        port_entry: rb.port_entry.downgrade(),
+        builder: rb.builder.downgrade(),
+        rules: rb.rules_list_box.downgrade(),
+        runtime: runtime.clone(),
+        coord: coord.clone(),
+        loc,
+    });
 
     let render_ports = build_ports_renderer(&ports_list_box, &pub_badge, &loop_badge, loc);
 
-    let (render_rules_slot, refresh_all_fn) = build_rules_refresh_fn(
-        PortsRulesUi {
-            shared,
-            hooks,
-            refresh_btn: &refresh_btn,
-            fw_backend_badge: &rb.fw_backend_badge,
-            fw_state_badge: &rb.fw_state_badge,
-            port_entry: &rb.port_entry,
-            proto_dd: &rb.proto_dd,
-            action_dd: &rb.action_dd,
-            add_rule_btn: &rb.add_rule_btn,
-            rules_list_box: &rb.rules_list_box,
-            current_backend: &current_backend,
-            rules_busy: &rules_busy,
-            render_ports: &render_ports,
-        },
-        runtime,
-        coord,
-        loc,
-    );
+    let (render_rules_slot, refresh_all_fn) = build_rules_refresh_fn(PortsRulesUi {
+        shared,
+        hooks,
+        fw_backend_badge: &rb.fw_backend_badge,
+        fw_state_badge: &rb.fw_state_badge,
+        scope_dd: &rb.scope_dd,
+        action_dd: &rb.action_dd,
+        actions: &actions,
+        render_ports: &render_ports,
+    });
 
     // Clear self-referencing slot & cross-card hook on destroy to avoid strong Rc cycles.
     {
@@ -123,20 +128,7 @@ pub(in crate::domains::packages_security) fn build_ports_rules_card(
         refresh_btn.connect_clicked(move |_| ref_all(true));
     }
 
-    wire_add_rule_actions(
-        RuleBuilderWidgets {
-            port_entry: &rb.port_entry,
-            proto_dd: &rb.proto_dd,
-            action_dd: &rb.action_dd,
-            add_rule_btn: &rb.add_rule_btn,
-        },
-        runtime,
-        coord,
-        current_backend,
-        rules_busy,
-        Rc::clone(&refresh_all_fn),
-        loc,
-    );
+    wire_add_rule_actions(&rb, &actions, Rc::clone(&refresh_all_fn));
 
     // Initial read-only hydration without blocking UI startup.
     refresh_all_fn(false);

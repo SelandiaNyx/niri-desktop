@@ -16,6 +16,8 @@ mod live_containers_card;
 mod virt_overview_card;
 mod waydroid_section;
 
+pub(in crate::domains) use waydroid_section::wire_waydroid_launch;
+
 #[cfg(test)]
 pub(in crate::domains::packages_security) use helpers::{
     filter_waydroid_apps, format_container_state_label, format_live_containers_badge,

@@ -1,438 +1,296 @@
-//! Async permission loader, searchable Flatpak app list, and full report renderer.
-//!
-//! - **What this file owns**: `build_load_permissions`, `build_render_list`, and
-//!   `build_render_all` (read-only/scanning/missing-Flatpak/empty/split-pane states).
-//! - **Explicitly does NOT touch**: Does not construct the permission switch grid (`inspector.rs`)
-//!   or outer card action buttons (`card_build.rs`).
-
-use std::cell::RefCell;
-use std::rc::Rc;
+//! Searchable list and permission readback. Old probes cannot populate
+//! another branch or a newly rebuilt card. A refresh never silently selects
+//! another installation when a previously selected deployment disappears.
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_ipc::UiLocale;
-use niridesk_sys::{FlatpakScope, probe_flatpak_permissions};
-
-use crate::domains::{
-    app_icon_widget, clear_box_children, configure_ellipsize, make_pill_button, safe_icon,
-    set_pointer,
+use niridesk_sys::{
+    FlatpakAppInfo as App, FlatpakAppsReport as Report, probe_flatpak_apps,
+    probe_flatpak_permissions,
 };
+use std::rc::Rc;
 
+use super::View;
 use super::helpers::{
-    FlatpakSandboxState, MAX_FLATPAK_ERROR_CHARS, MAX_FLATPAK_LABEL_CHARS, filter_flatpak_apps,
-    format_flatpak_count_badge, format_flatpak_scope_label, sanitize_flatpak_single_line,
+    MAX_FLATPAK_LABEL_CHARS, filter_flatpak_apps, format_flatpak_count_badge, note, same_target,
+    sanitize_flatpak_single_line, target_label,
+};
+use super::inspector::error_text;
+use crate::domains::{
+    app_icon_widget, clear_box_children, configure_ellipsize, make_pill_button, set_pointer,
 };
 
-pub(super) fn build_load_permissions(
-    state: &FlatpakSandboxState,
-    render_inspector: &Rc<dyn Fn()>,
-    loc: UiLocale,
-) -> Rc<dyn Fn(String)> {
-    let rt_c = state.runtime.clone();
-    let coord_c = state.coord.clone();
-    let perms_ref = Rc::clone(&state.selected_perms);
-    let sel_ref = Rc::clone(&state.selected_app);
-    let insp_render = Rc::clone(render_inspector);
-    Rc::new(move |app_id: String| {
-        *perms_ref.borrow_mut() = None;
-        insp_render();
-        if rt_c.read_only_mode {
+const BATCH: usize = 48;
+
+impl View {
+    pub(super) fn message(&self, text: &str) {
+        if let Some(label) = self.message.upgrade() {
+            label.set_text(text);
+            label.set_visible(!text.is_empty());
+        }
+    }
+
+    pub(super) fn set_busy(&self, busy: bool) {
+        self.busy.set(busy);
+        let ready = !busy && !self.runtime.read_only_mode;
+        if let Some(refresh) = self.refresh.upgrade() {
+            refresh.set_sensitive(ready)
+        }
+        if let Some(split) = self.split.upgrade() {
+            split.set_sensitive(ready)
+        }
+        if let Some(update) = self.update.upgrade() {
+            let report = self.report.borrow();
+            update.set_sensitive(ready && report.can_update());
+        }
+    }
+
+    pub(super) fn reload(self: &Rc<Self>, initial: bool) {
+        if self.runtime.read_only_mode || self.busy.get() {
             return;
         }
-        let id_bg = app_id.clone();
-        let id_done = app_id;
-        let perms_done = Rc::clone(&perms_ref);
-        let sel_done = Rc::clone(&sel_ref);
-        let coord_done = coord_c.clone();
-        let insp_done = Rc::clone(&insp_render);
-        coord_c.spawn_scoped(
-            &rt_c,
-            async move { probe_flatpak_permissions(&id_bg).await },
-            move |res| {
-                let still_selected = sel_done
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|(id, _)| id == &id_done);
-                if !still_selected {
+        self.set_busy(true);
+        let epoch = self.advance();
+        self.review.borrow_mut().take();
+        if initial {
+            self.message(tr(self.loc, "正在读取安装列表…", "Reading installed apps…"))
+        }
+        if let Some(badge) = self.badge.upgrade() {
+            badge.set_text(tr(self.loc, "扫描中…", "Scanning…"))
+        }
+        let weak = Rc::downgrade(self);
+        self.coord
+            .spawn_scoped(&self.runtime, probe_flatpak_apps(), move |report| {
+                if let Some(view) = weak.upgrade()
+                    && view.epoch.get() == epoch
+                {
+                    if initial {
+                        view.message("")
+                    }
+                    view.loaded(report);
+                }
+            });
+    }
+
+    pub(super) fn loaded(self: &Rc<Self>, report: Report) {
+        let loc = self.loc;
+        let valid = report.error.is_none() && report.flatpak_installed;
+        let populated = valid && !report.apps.is_empty();
+        if let Some(badge) = self.badge.upgrade() {
+            if report.error.is_some() {
+                badge.set_text(tr(loc, "未确认", "Unavailable"))
+            } else {
+                badge.set_text(&format_flatpak_count_badge(&report, loc))
+            }
+            if populated {
+                badge.add_css_class("nd-badge-accent")
+            } else {
+                badge.remove_css_class("nd-badge-accent")
+            }
+        }
+        if let Some(install) = self.install.upgrade() {
+            install.set_visible(!report.flatpak_installed)
+        }
+        if let Some(split) = self.split.upgrade() {
+            split.set_visible(populated)
+        }
+        if !report.flatpak_installed {
+            self.message(tr(
+                loc,
+                "未找到 Flatpak，可在软件仓库中搜索并安装。",
+                "Flatpak is unavailable. Find it in Repo Search.",
+            ));
+        } else if !valid {
+            self.message(tr(
+                loc,
+                "未能核实完整的安装列表，请刷新后重试。",
+                "Could not verify the full installation list. Refresh to retry.",
+            ));
+        } else if populated && !report.can_update() {
+            self.message(tr(loc,"部分安装来源无法核实，已暂停批量更新。仍可管理已核实的安装。","Some locations are unverified. Batch updates are paused. Verified installations remain available."));
+        } else if !populated {
+            self.message(tr(
+                loc,
+                "尚未安装 Flatpak 应用。",
+                "No Flatpak apps are installed.",
+            ));
+        }
+        self.advance();
+        self.review.borrow_mut().take();
+        *self.report.borrow_mut() = report;
+        self.set_busy(false);
+        if populated {
+            self.populate(true)
+        } else {
+            self.selected.borrow_mut().take();
+            for host in [&self.list, &self.inspector] {
+                if let Some(host) = host.upgrade() {
+                    clear_box_children(&host)
+                }
+            }
+        }
+    }
+
+    pub(super) fn populate(self: &Rc<Self>, reload: bool) {
+        let (Some(list), Some(search)) = (self.list.upgrade(), self.search.upgrade()) else {
+            return;
+        };
+        clear_box_children(&list);
+        let previous = self.selected.borrow().clone();
+        let filtered: Vec<_> =
+            filter_flatpak_apps(&self.report.borrow().apps, search.text().as_str())
+                .into_iter()
+                .cloned()
+                .collect();
+        let selected = previous
+            .as_ref()
+            .and_then(|old| filtered.iter().find(|a| same_target(old, a)))
+            .cloned()
+            .or_else(|| {
+                (previous.is_none() && reload)
+                    .then(|| filtered.first().cloned())
+                    .flatten()
+            });
+        if filtered.is_empty() {
+            list.append(&note(tr(self.loc, "没有匹配的应用。", "No matching apps.")));
+        }
+        *self.selected.borrow_mut() = selected.clone();
+        self.append_batch(Rc::new(filtered), 0);
+        if reload || previous != selected {
+            self.inspect(selected)
+        }
+    }
+
+    fn append_batch(self: &Rc<Self>, apps: Rc<Vec<App>>, offset: usize) {
+        let Some(list) = self.list.upgrade() else {
+            return;
+        };
+        for app in apps.iter().skip(offset).take(BATCH) {
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            row.append(&app_icon_widget(
+                Some(&app.app_id),
+                "application-x-executable-symbolic",
+                24,
+            ));
+            let col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+            col.set_hexpand(true);
+            let title = sanitize_flatpak_single_line(&app.name, MAX_FLATPAK_LABEL_CHARS);
+            let target = target_label(app, self.loc);
+            for (text, style) in [
+                (&title, "nd-row-title"),
+                (&app.app_id, "nd-caption"),
+                (&target, "nd-caption"),
+            ] {
+                let label = gtk4::Label::new(Some(text));
+                label.set_xalign(0.0);
+                label.add_css_class("nd-user-content");
+                label.add_css_class(style);
+                configure_ellipsize(&label, 23);
+                col.append(&label);
+            }
+            row.append(&col);
+            let button = gtk4::Button::builder().child(&row).build();
+            button.add_css_class("nd-tile");
+            button.set_tooltip_text(Some(&format!("{}\n{}\n{}", title, app.app_id, target)));
+            set_pointer(&button);
+            if self.selected.borrow().as_ref() == Some(app) {
+                button.add_css_class("selected")
+            }
+            let weak = Rc::downgrade(self);
+            let app = app.clone();
+            button.connect_clicked(move |button| {
+                let Some(view) = weak.upgrade() else { return };
+                if view.busy.get() || view.runtime.read_only_mode || !button.is_mapped() {
                     return;
                 }
-                match res {
-                    Ok(perms) => {
-                        *perms_done.borrow_mut() = Some(perms);
-                        insp_done();
+                let Some(list) = view.list.upgrade() else {
+                    return;
+                };
+                let mut child = list.first_child();
+                while let Some(item) = child {
+                    item.remove_css_class("selected");
+                    child = item.next_sibling();
+                }
+                button.add_css_class("selected");
+                view.message("");
+                *view.selected.borrow_mut() = Some(app.clone());
+                view.inspect(Some(app.clone()));
+            });
+            list.append(&button);
+        }
+        if apps.len() > offset + BATCH {
+            let more = make_pill_button(tr(self.loc, "显示更多", "Show more"), false);
+            let weak = Rc::downgrade(self);
+            more.connect_clicked(move |button| {
+                if let Some(view) = weak.upgrade()
+                    && let Some(list) = view.list.upgrade()
+                    && button.is_mapped()
+                {
+                    list.remove(button);
+                    view.append_batch(apps.clone(), offset + BATCH)
+                }
+            });
+            list.append(&more);
+        }
+    }
+
+    fn inspect(self: &Rc<Self>, app: Option<App>) {
+        let Some(host) = self.inspector.upgrade() else {
+            return;
+        };
+        clear_box_children(&host);
+        self.review.borrow_mut().take();
+        let epoch = self.advance();
+        let Some(app) = app else {
+            host.append(&note(tr(
+                self.loc,
+                "选择一项安装，查看实际权限。",
+                "Select an installation to inspect permissions.",
+            )));
+            return;
+        };
+        if self.runtime.read_only_mode {
+            return;
+        }
+        host.append(&note(tr(
+            self.loc,
+            "正在核实安装和权限…",
+            "Checking installation and permissions…",
+        )));
+        let weak = Rc::downgrade(self);
+        self.coord.spawn_scoped(
+            &self.runtime,
+            async move { probe_flatpak_permissions(&app).await },
+            move |result| {
+                let Some(view) = weak.upgrade() else { return };
+                if view.epoch.get() != epoch {
+                    return;
+                }
+                let Some(host) = view.inspector.upgrade() else {
+                    return;
+                };
+                clear_box_children(&host);
+                match result {
+                    Ok(review) if view.selected.borrow().as_ref() == Some(review.app()) => {
+                        view.render_review(Rc::new(review))
                     }
-                    Err(err) => {
-                        let err_txt = sanitize_flatpak_single_line(
-                            &err.to_string(),
-                            MAX_FLATPAK_ERROR_CHARS,
+                    Ok(_) => {}
+                    Err(error) => {
+                        host.append(&note(error_text(error, view.loc)));
+                        let retry = make_pill_button(
+                            tr(view.loc, "刷新列表并重试", "Refresh and retry"),
+                            false,
                         );
-                        let msg = match loc {
-                            UiLocale::ZhCn => format!("读取 Flatpak 权限失败：{err_txt}"),
-                            UiLocale::EnUs => {
-                                format!("Failed reading Flatpak permissions: {err_txt}")
+                        let weak = Rc::downgrade(&view);
+                        retry.connect_clicked(move |_| {
+                            if let Some(view) = weak.upgrade() {
+                                view.reload(true)
                             }
-                        };
-                        coord_done.toast(&msg);
+                        });
+                        host.append(&retry);
                     }
                 }
             },
         );
-    })
-}
-
-pub(super) fn build_render_list(
-    state: &FlatpakSandboxState,
-    load_permissions: &Rc<dyn Fn(String)>,
-    loc: UiLocale,
-) -> Rc<dyn Fn()> {
-    let rep_ref = Rc::clone(&state.report_state);
-    let sel_ref = Rc::clone(&state.selected_app);
-    let query_ref = Rc::clone(&state.filter_query);
-    let list_slot = Rc::clone(&state.list_host);
-    let load_fn = Rc::clone(load_permissions);
-    type SelBtnMap = Rc<RefCell<Vec<(String, FlatpakScope, glib::WeakRef<gtk4::Button>)>>>;
-    let sel_btn_map: SelBtnMap = Rc::new(RefCell::new(Vec::new()));
-
-    Rc::new(move || {
-        let Some(list_box) = list_slot.borrow().as_ref().and_then(glib::WeakRef::upgrade) else {
-            return;
-        };
-        clear_box_children(&list_box);
-        sel_btn_map.borrow_mut().clear();
-
-        let rep = rep_ref.borrow();
-        let q = query_ref.borrow().clone();
-        let filtered = filter_flatpak_apps(&rep.apps, &q);
-        if filtered.is_empty() {
-            let empty = gtk4::Label::new(Some(tr(
-                loc,
-                "未找到匹配的 Flatpak 应用。",
-                "No matching Flatpak applications found.",
-            )));
-            empty.add_css_class("nd-caption");
-            empty.set_halign(gtk4::Align::Start);
-            list_box.append(&empty);
-            return;
-        }
-
-        let cur_sel = sel_ref.borrow().clone();
-        for app in filtered {
-            let is_sel = cur_sel
-                .as_ref()
-                .is_some_and(|(id, sc)| id == &app.app_id && *sc == app.scope);
-
-            let row_inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-            let ic = app_icon_widget(
-                Some(app.app_id.as_str()),
-                "application-x-executable-symbolic",
-                24,
-            );
-            row_inner.append(&ic);
-
-            let col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
-            col.add_css_class("nd-user-content");
-            col.set_hexpand(true);
-            let safe_name = sanitize_flatpak_single_line(&app.name, MAX_FLATPAK_LABEL_CHARS);
-            let n_lbl = gtk4::Label::new(Some(&safe_name));
-            n_lbl.add_css_class("nd-row-title");
-            n_lbl.add_css_class("nd-user-content");
-            n_lbl.set_halign(gtk4::Align::Start);
-            configure_ellipsize(&n_lbl, 22);
-
-            let safe_id = sanitize_flatpak_single_line(&app.app_id, MAX_FLATPAK_LABEL_CHARS);
-            let id_lbl = gtk4::Label::new(Some(&safe_id));
-            id_lbl.add_css_class("nd-caption");
-            id_lbl.add_css_class("nd-user-content");
-            id_lbl.set_halign(gtk4::Align::Start);
-            configure_ellipsize(&id_lbl, 26);
-
-            col.append(&n_lbl);
-            col.append(&id_lbl);
-            row_inner.append(&col);
-
-            let sc_badge = gtk4::Label::new(Some(format_flatpak_scope_label(app.scope, loc)));
-            sc_badge.add_css_class("nd-badge");
-            sc_badge.set_valign(gtk4::Align::Center);
-            row_inner.append(&sc_badge);
-
-            let btn = gtk4::Button::builder().child(&row_inner).build();
-            btn.add_css_class("nd-tile");
-            if is_sel {
-                btn.add_css_class("selected");
-            }
-            set_pointer(&btn);
-
-            sel_btn_map
-                .borrow_mut()
-                .push((app.app_id.clone(), app.scope, btn.downgrade()));
-
-            let target_id = app.app_id.clone();
-            let target_scope = app.scope;
-            let sel_c = Rc::clone(&sel_ref);
-            let load_c = Rc::clone(&load_fn);
-            let map_c = Rc::clone(&sel_btn_map);
-            btn.connect_clicked(move |_| {
-                *sel_c.borrow_mut() = Some((target_id.clone(), target_scope));
-                for (id, sc, b_weak) in map_c.borrow().iter() {
-                    if let Some(b) = b_weak.upgrade() {
-                        if *id == target_id && *sc == target_scope {
-                            b.add_css_class("selected");
-                        } else {
-                            b.remove_css_class("selected");
-                        }
-                    }
-                }
-                load_c(target_id.clone());
-            });
-
-            list_box.append(&btn);
-        }
-    })
-}
-
-pub(super) fn build_render_all(
-    state: &FlatpakSandboxState,
-    render_list: &Rc<dyn Fn()>,
-    render_inspector: &Rc<dyn Fn()>,
-    load_permissions: &Rc<dyn Fn(String)>,
-    loc: UiLocale,
-) -> Rc<dyn Fn()> {
-    let rt_c = state.runtime.clone();
-    let coord_c = state.coord.clone();
-    let rep_ref = Rc::clone(&state.report_state);
-    let probed_ref = Rc::clone(&state.probed_once);
-    let sel_ref = Rc::clone(&state.selected_app);
-    let perms_ref = Rc::clone(&state.selected_perms);
-    let query_ref = Rc::clone(&state.filter_query);
-    let busy_ref = Rc::clone(&state.busy_flag);
-    let badge_w = state.count_badge_weak.clone();
-    let upd_w = state.update_all_weak.clone();
-    let host = state.content_host_weak.clone();
-    let insp_slot = Rc::clone(&state.inspector_host);
-    let list_slot = Rc::clone(&state.list_host);
-    let list_render = Rc::clone(render_list);
-    let insp_render = Rc::clone(render_inspector);
-    let load_fn = Rc::clone(load_permissions);
-
-    Rc::new(move || {
-        let (Some(badge_w), Some(upd_w), Some(host)) =
-            (badge_w.upgrade(), upd_w.upgrade(), host.upgrade())
-        else {
-            return;
-        };
-        let rep = rep_ref.borrow().clone();
-        let probed = probed_ref.get();
-        if !probed && rt_c.read_only_mode {
-            badge_w.set_text(tr(loc, "只读预览", "Read-only"));
-            badge_w.remove_css_class("nd-badge-accent");
-            upd_w.set_sensitive(false);
-            upd_w.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
-            clear_box_children(&host);
-            *insp_slot.borrow_mut() = None;
-            *list_slot.borrow_mut() = None;
-            let note = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-            note.add_css_class("nd-inset");
-            let lbl = gtk4::Label::new(Some(tr(
-                loc,
-                "只读预览模式：已跳过实时 Flatpak 扫描。",
-                "Read-only preview: live Flatpak scan skipped.",
-            )));
-            lbl.add_css_class("nd-caption");
-            lbl.set_halign(gtk4::Align::Start);
-            lbl.set_wrap(true);
-            note.append(&lbl);
-            host.append(&note);
-            return;
-        }
-        if !probed {
-            badge_w.set_text(tr(loc, "扫描中…", "Scanning…"));
-            badge_w.remove_css_class("nd-badge-accent");
-            upd_w.set_sensitive(false);
-            clear_box_children(&host);
-            *insp_slot.borrow_mut() = None;
-            *list_slot.borrow_mut() = None;
-            let note = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-            note.add_css_class("nd-inset");
-            let lbl = gtk4::Label::new(Some(tr(
-                loc,
-                "正在后台扫描已安装的 Flatpak 应用…",
-                "Scanning installed Flatpak applications in the background...",
-            )));
-            lbl.add_css_class("nd-caption");
-            lbl.set_halign(gtk4::Align::Start);
-            note.append(&lbl);
-            host.append(&note);
-            return;
-        }
-        badge_w.set_text(&format_flatpak_count_badge(&rep, loc));
-        if rep.flatpak_installed && !rep.apps.is_empty() {
-            badge_w.add_css_class("nd-badge-accent");
-        } else {
-            badge_w.remove_css_class("nd-badge-accent");
-        }
-
-        if rt_c.read_only_mode {
-            upd_w.set_sensitive(false);
-            upd_w.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
-        } else {
-            upd_w.set_sensitive(
-                rep.flatpak_installed && !rep.apps.is_empty() && !busy_ref.get(),
-            );
-        }
-
-        clear_box_children(&host);
-        *insp_slot.borrow_mut() = None;
-        *list_slot.borrow_mut() = None;
-
-        if !rep.flatpak_installed {
-            let guide = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-            guide.add_css_class("nd-inset");
-            let ic = safe_icon(Some("package-x-generic-symbolic"), "emblem-system-symbolic");
-            ic.set_pixel_size(24);
-            ic.set_valign(gtk4::Align::Center);
-            guide.append(&ic);
-
-            let txt_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-            txt_col.set_hexpand(true);
-            let h_lbl = gtk4::Label::new(Some(tr(
-                loc,
-                "当前系统尚未安装 Flatpak 运行时",
-                "Flatpak is not installed on this system",
-            )));
-            h_lbl.add_css_class("nd-row-title");
-            h_lbl.set_halign(gtk4::Align::Start);
-
-            let d_lbl = gtk4::Label::new(Some(tr(
-                loc,
-                "如需运行沙盒化桌面软件并在此管理权限，可前往仓库与滚更工作区搜索安装 flatpak 软件包，随后点击刷新。",
-                "To run sandboxed desktop apps and toggle permissions here, install the flatpak package from Repos & Upgrade and click Refresh.",
-            )));
-            d_lbl.add_css_class("nd-caption");
-            d_lbl.set_halign(gtk4::Align::Start);
-            d_lbl.set_wrap(true);
-            d_lbl.set_xalign(0.0);
-            txt_col.append(&h_lbl);
-            txt_col.append(&d_lbl);
-            guide.append(&txt_col);
-
-            let jump_btn = make_pill_button(tr(loc, "前往搜索安装", "Open Repo Search"), false);
-            jump_btn.set_tooltip_text(Some(tr(
-                loc,
-                "跳转到软件仓库搜索安装 flatpak 软件包",
-                "Switch to Repo Search to install flatpak package",
-            )));
-            let coord_j = coord_c.clone();
-            jump_btn.connect_clicked(move |_| {
-                coord_j.navigate_to(
-                    niridesk_ipc::StudioTab::PackagesSecurity,
-                    "pkg-repo-search",
-                );
-            });
-            guide.append(&jump_btn);
-            host.append(&guide);
-            return;
-        }
-
-        if let Some(ref err) = rep.error {
-            let err_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-            err_box.add_css_class("nd-inset");
-            let safe_err = sanitize_flatpak_single_line(err, MAX_FLATPAK_ERROR_CHARS);
-            let err_lbl = if safe_err.is_empty() {
-                gtk4::Label::new(Some(tr(
-                    loc,
-                    "读取 Flatpak 应用列表失败。",
-                    "Failed to list Flatpak applications.",
-                )))
-            } else {
-                let lbl = gtk4::Label::new(Some(&safe_err));
-                lbl.add_css_class("nd-user-content");
-                lbl
-            };
-            err_lbl.add_css_class("nd-caption");
-            err_lbl.set_halign(gtk4::Align::Start);
-            err_lbl.set_wrap(true);
-            err_box.append(&err_lbl);
-            host.append(&err_box);
-            return;
-        }
-
-        if rep.apps.is_empty() {
-            let empty_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-            empty_box.add_css_class("nd-inset");
-            let empty_lbl = gtk4::Label::new(Some(tr(
-                loc,
-                "已检测到 Flatpak 运行时，当前尚未安装任何应用。",
-                "Flatpak runtime detected, with no Flatpak applications installed yet.",
-            )));
-            empty_lbl.add_css_class("nd-caption");
-            empty_lbl.set_halign(gtk4::Align::Start);
-            empty_lbl.set_wrap(true);
-            empty_box.append(&empty_lbl);
-            host.append(&empty_box);
-            return;
-        }
-
-        // Ensure valid selection after uninstalls or external removals on Refresh
-        let sel_still_exists = sel_ref.borrow().as_ref().is_some_and(|(id, sc)| {
-            rep.apps.iter().any(|a| &a.app_id == id && a.scope == *sc)
-        });
-        if !sel_still_exists {
-            *sel_ref.borrow_mut() = None;
-            *perms_ref.borrow_mut() = None;
-        }
-        if sel_ref.borrow().is_none()
-            && let Some(first) = rep.apps.first()
-        {
-            *sel_ref.borrow_mut() = Some((first.app_id.clone(), first.scope));
-            load_fn(first.app_id.clone());
-        }
-
-        let split = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
-        split.set_hexpand(true);
-
-        let left_col = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        left_col.set_size_request(220, -1);
-
-        let search_entry = gtk4::SearchEntry::builder()
-            .placeholder_text(tr(
-                loc,
-                "筛选 Flatpak 应用名称或标识…",
-                "Filter Flatpak apps by name or ID...",
-            ))
-            .text(query_ref.borrow().as_str())
-            .build();
-        left_col.append(&search_entry);
-
-        let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
-        let list_scroll = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::Never)
-            .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .min_content_height(300)
-            .max_content_height(460)
-            .child(&list_box)
-            .build();
-        left_col.append(&list_scroll);
-
-        let right_col = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-        right_col.set_hexpand(true);
-
-        *list_slot.borrow_mut() = Some(list_box.downgrade());
-        *insp_slot.borrow_mut() = Some(right_col.downgrade());
-
-        {
-            let q_ref = Rc::clone(&query_ref);
-            let rl = Rc::clone(&list_render);
-            search_entry.connect_search_changed(move |entry| {
-                *q_ref.borrow_mut() = entry.text().to_string();
-                rl();
-            });
-        }
-
-        split.append(&left_col);
-        split.append(&right_col);
-        host.append(&split);
-
-        list_render();
-        insp_render();
-    })
+    }
 }

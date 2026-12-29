@@ -110,8 +110,8 @@ pub(in crate::domains::configs_audit) fn format_user_env_count_badge(
 pub(super) fn default_user_env_status_copy(loc: UiLocale) -> &'static str {
     tr(
         loc,
-        "修改仅作用于 61-niridesk-user-env.conf，新启动应用与下次登录会话生效。",
-        "Changes write solely to $XDG_CONFIG_HOME/environment.d/61-niridesk-user-env.conf for new launches and logins.",
+        "修改仅作用于 61-niridesk-user-env.conf，重新登录后由用户服务继承。",
+        "Changes in 61-niridesk-user-env.conf are inherited by user services at the next login.",
     )
 }
 

@@ -201,7 +201,10 @@ fn rejects_symlinked_proxy_dropin_on_read() {
     let env_dir = tmp.join("environment.d");
     fs::create_dir_all(&env_dir).unwrap();
 
-    let real_target = env_dir.join("real-proxy.conf");
+    // Each explicit editor is restricted to its own basename. Both files
+    // use the canonical name so this test exercises the symlink check itself.
+    let real_target = tmp.join("target").join("60-niridesk-proxy.conf");
+    assert!(apply_system_proxy_config_at(&env_dir.join("other.conf"), &SystemProxyConfig::default()).is_err());
     let link_path = env_dir.join("60-niridesk-proxy.conf");
     let cfg = SystemProxyConfig {
         enabled: true,

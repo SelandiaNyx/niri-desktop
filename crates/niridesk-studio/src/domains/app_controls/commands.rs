@@ -171,6 +171,12 @@ impl Controls {
     pub(crate) fn launch_button(self: &Rc<Self>) -> gtk4::Button {
         let loc = self.loc;
         let button = make_pill_button(tr(loc, "启动", "Launch"), false);
+        self.enable_when_idle(&button);
+        // Android launch may wake a frozen session. Both entry points must
+        // review the same package and state before dispatching the command.
+        if crate::domains::packages_security::wire_waydroid_launch(&button, self) {
+            return button;
+        }
         self.describe(
             &button,
             if self.rt.read_only_mode {
@@ -183,7 +189,6 @@ impl Controls {
                 )
             },
         );
-        self.enable_when_idle(&button);
         let this = self.clone();
         button.connect_clicked(move |_| {
             if !this.writable() {

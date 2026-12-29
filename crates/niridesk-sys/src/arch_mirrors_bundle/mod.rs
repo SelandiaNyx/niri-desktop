@@ -39,10 +39,10 @@ pub use mirrorlist::{
 };
 pub use speedtest::{benchmark_mirrors, probe_mirror_latency};
 pub use user_env_dropin::{
-    UserEnvEntry, UserEnvPreset, curated_user_env_presets, default_user_env_dropin_path,
-    default_xdg_config_dir, load_user_env_vars, load_user_env_vars_at, parse_user_env_conf,
-    render_user_env_conf, save_user_env_vars, save_user_env_vars_at, validate_env_value,
-    validate_posix_env_key,
+    UserEnvEntry, UserEnvPreset, UserEnvironment, curated_user_env_presets,
+    default_user_env_dropin_path, default_xdg_config_dir, load_user_env_vars,
+    load_user_env_vars_at, parse_user_env_conf, render_user_env_conf, save_user_env_vars,
+    save_user_env_vars_at, validate_env_value, validate_posix_env_key,
 };
 
 pub const PACMAN_MIRRORLIST_PATH: &str = "/etc/pacman.d/mirrorlist";

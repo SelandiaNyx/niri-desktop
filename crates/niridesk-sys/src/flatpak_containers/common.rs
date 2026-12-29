@@ -1,19 +1,6 @@
-//! Shared strict identifier validators, bounded subprocess capture, ANSI sanitization, and
-//! detached `app.slice` process-launch helpers for `flatpak_containers`.
-//!
-//! - **Owns**: Timeout constants, `validate_flatpak_app_id`, `validate_container_id_or_name`,
-//!   `validate_android_package_name`, `CapturedOutput`, `run_cmd_captured`, `is_polkit_auth_denial`,
-//!   `sanitize_terminal_text`, `DetachedLaunchSpec`, `build_scoped_launch_spec`, and
-//!   `spawn_detached_with_reaper`.
-//! - **Does NOT own**: Flatpak/Docker/Podman/Waydroid domain parsers (`flatpak.rs`,
-//!   `containers.rs`, `waydroid.rs`).
-//! - **Safety & degradation boundaries**: All subprocesses resolve via `crate::cmd_env` with
-//!   `env_clear()`, `LC_ALL=C`, `NO_COLOR=1`, `Stdio::null()`, and scoped session vars (`UserBus`
-//!   for `flatpak`/`podman`/`waydroid`, `Minimal` for `docker`/default, `WaylandSession` for
-//!   detached GUI app launches); captured commands also enforce `kill_on_drop(true)`, bounded
-//!   stdout/stderr (4 MiB per stream), and bounded timeouts via
-//!   `crate::polkit::run_command_output_bounded_async`; `pre_exec` calls only async-signal-safe
-//!   `libc::setsid()`.
+//! Shared identifier validators, output sanitization and detached launch
+//! plans for the application backends. No process is spawned here. Each
+//! runtime owns its execution, trust and readback requirements.
 
 use std::borrow::Cow;
 use std::env;
@@ -22,13 +9,10 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
-use crate::cmd_env::{SessionEnvScope, sanitized_std_command, sanitized_tokio_command};
-use crate::polkit::PkexecError;
 use crate::system_ops::SystemOpsError;
 use crate::text_sanitize::is_bidi_or_invisible_format as is_bidi_or_format_char;
 
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
-pub(super) const OVERRIDE_TIMEOUT: Duration = Duration::from_secs(8);
 pub(super) const CONTAINER_CTRL_TIMEOUT: Duration = Duration::from_secs(20);
 pub(super) const LOGS_TIMEOUT: Duration = Duration::from_secs(8);
 pub(super) const FLATPAK_MUTATE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -142,58 +126,6 @@ pub fn validate_android_package_name(package_name: &str) -> Result<&str, SystemO
 // ============================================================================
 // 2. Shared Subprocess & Sanitization Helpers
 // ============================================================================
-
-pub(super) struct CapturedOutput {
-    pub(super) success: bool,
-    pub(super) code: i32,
-    pub(super) stdout: String,
-    pub(super) stderr: String,
-}
-
-fn scope_for_program(program: &str) -> SessionEnvScope {
-    match program {
-        "flatpak" | "podman" | "waydroid" => SessionEnvScope::UserBus,
-        _ => SessionEnvScope::Minimal,
-    }
-}
-
-pub(super) async fn run_cmd_captured(
-    program: &str,
-    args: &[String],
-    timeout: Duration,
-    label: &str,
-) -> Result<CapturedOutput, SystemOpsError> {
-    let mut cmd = sanitized_tokio_command(program, scope_for_program(program))?;
-    cmd.args(args);
-
-    // Bound stdout/stderr at 4 MiB per stream while draining surplus bytes so children never stall
-    // on full pipes or exhaust memory; `run_command_output_bounded_async` also enforces
-    // `Stdio::null()`, `kill_on_drop(true)`, and bounded timeout reaping.
-    let out = crate::polkit::run_command_output_bounded_async(
-        cmd,
-        timeout,
-        4 * 1024 * 1024,
-        label,
-    )
-    .await
-    .map_err(|err| match err {
-        PkexecError::TimedOut {
-            timeout_secs,
-            label,
-        } => SystemOpsError::CommandFailed(format!(
-            "timed out after {timeout_secs}s while running {label}"
-        )),
-        PkexecError::Io(io_err) => SystemOpsError::Io(io_err),
-        other => SystemOpsError::CommandFailed(other.to_string()),
-    })?;
-
-    Ok(CapturedOutput {
-        success: out.status.success(),
-        code: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    })
-}
 
 pub(super) fn is_polkit_auth_denial(code: i32, stderr: &str) -> bool {
     if matches!(code, 126 | 127) {
@@ -314,8 +246,6 @@ pub(super) fn executable_in_search_path(bin: &str, search_path: Option<&OsStr>) 
     })
 }
 
-pub(super) use crate::desktop_launch::user_systemd_is_active;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetachedLaunchSpec {
     pub program: String,
@@ -347,10 +277,4 @@ pub(super) fn build_scoped_launch_spec(
             use_systemd_scope: false,
         }
     }
-}
-
-pub(super) fn spawn_detached_with_reaper(spec: &DetachedLaunchSpec) -> Result<u32, SystemOpsError> {
-    let mut cmd = sanitized_std_command(&spec.program, SessionEnvScope::WaylandSession)?;
-    cmd.args(&spec.args);
-    Ok(crate::desktop_launch::spawn(cmd, None)?.pid)
 }

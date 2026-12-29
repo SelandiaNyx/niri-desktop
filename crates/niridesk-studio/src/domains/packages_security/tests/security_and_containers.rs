@@ -130,6 +130,8 @@ use super::super::installed_autostart::{
                 origin: "flathub".into(),
                 scope: FlatpakScope::System,
                 size: "280 MB".into(),
+                arch: "x86_64".into(),
+                active: "abcdef012345".into(),
             },
             FlatpakAppInfo {
                 app_id: "com.obsproject.Studio".into(),
@@ -139,6 +141,8 @@ use super::super::installed_autostart::{
                 origin: "flathub".into(),
                 scope: FlatpakScope::User,
                 size: "410 MB".into(),
+                arch: "x86_64".into(),
+                active: "abc123456789".into(),
             },
         ];
         let fp_hits = filter_flatpak_apps(&flatpak_apps, "firefox");

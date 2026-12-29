@@ -106,14 +106,16 @@
   - `crates/niridesk-sys/src/audio_profiles/` 负责动态声卡配置文件/蓝牙编码切换与隔离 drop-in `~/.config/pipewire/pipewire.conf.d/52-niridesk-echo-cancel.conf`（WebRTC 回声消除/降噪，内置 `flags = [ ifexists nofail ]`）。
   - 若需临时排查，可在 Studio 一键关闭或直接移除对应独立 drop-in，完全不影响 PipeWire 主进程与其他音频配置。
 - **网络代理、`/etc/hosts` 隔离区块与个性化窗口规则（Domain 5 & Domain 9）**：
-  - `net_advanced/` 将会话代理隔离写入 `~/.config/environment.d/60-niridesk-proxy.conf`（停用即移除），并将 `/etc/hosts` 自定义域名严格限定在 `# BEGIN NIRIDESK HOSTS` .. `# END NIRIDESK HOSTS` 区间内备份后经 Polkit 原子更新。
+  - 停用代理只移除 `60-niridesk-proxy.conf` 中的代理变量。用户环境变量卡片管理 `61-niridesk-user-env.conf`。两处均保留注释与其他设置，撤销会核对当前文件和原目录。若曾另行编辑，请先刷新。重新登录后再检查新启动的用户服务，其他配置文件可能覆盖相同变量。
   - `window_rules/` 将 Studio 定制的单应用窗口规则隔离写回 `niri/conf/custom-window-rules.kdl`（全树 `niri validate -c` 门禁，不影响 `windows.kdl` 与 `window-rules-games.kdl`）。
 - **Systemd 服务、定时器、SMART/fstab、硬件拓扑与资源监控 Pro（Domain 6 & Domain 7）**：
   - Domain 7 支持 User (`--user`) 与 System (`Polkit`) 服务及 `.timer` 定时任务启停/立即触发（内置核心服务与核心定时器防误停护盾）、`systemctl cat` 定义 Popover、`systemd-analyze` 启动耗时定位、`smartctl`/NVMe 健康与只读 `/etc/fstab` 检验、一键跳转 `journalctl` 与 Btrfs Snapper 快照管理。
   - Domain 6 内置 **零子进程网络 RX/TX 与物理盘 Read/Write + IOPS 双波形 (`resource_io/`，仅本子标签可见时激活)**、**可检索 PCIe/IOMMU/USB 硬件设备树与一键复制零 PII 脱敏 Markdown 诊断报告 (`device_tree/`)**、2 秒实时刷新任务管理器（`/proc/<pid>` 详情、线程/cgroup、非特权/`pkexec` `nice` 调优、`SIGSTOP`/`SIGCONT` 挂起恢复，以及 **零特权单进程 Disk I/O、有界 `/proc/<pid>/fd` 与 TCP/UDP 套接字检视**），以及通用多厂商 GPU/APU 分流、Waydroid LXC cgroup v2 `cpuset.cpus` 绑核与 **统一单应用启动配方 (`app_launch_profiles.json`)**。
 - **Flatpak 沙箱、实时容器与 Arch 镜像源测速（Domain 8 `PackagesSecurity`）**：
-  - `flatpak_containers/` 通过非特权 `flatpak override --user` 管理单应用网络/IPC/Wayland/X11/音频/GPU/设备/文件系统权限，并支持一键重置至上游默认而不触发 `pkexec`；同时提供 Live Docker/Podman 容器 `Start`/`Stop`/`Restart` + 80 行脱敏日志及 Waydroid Android 应用启动。
-  - `arch_mirrors_bundle/` 对 `/etc/pacman.d/mirrorlist` 执行有界 `curl` 延迟测速（离线环境平滑标注不可达）并在保留注释头前提下经备份 + Polkit 安全优选排序写回；`repo_upgrade/` 内置 **38 项核心受保护包护盾** (`PROTECTED_CORE_PACKAGES`) 防止误卸载，`firewall_ports/` 同时支持 `UFW` 与 `firewalld` (`--remove-port`) 规则删除。
+  - 查看 Flatpak 应用时，先核对安装位置、分支和版本。当前用户的权限改动会作用于同标识的所有安装，重开应用后生效。可以撤销本次覆盖，动态门户授权需另行核对。更新或移除软件本身没有权限撤销功能。
+  - 进入容器页不会连接引擎。选择“查询容器”可能启动本机 Docker 服务或初始化 Podman 存储。容器重建或重启后请重新选择。日志只显示最近 80 行，自动脱敏无法识别所有秘密，分享前请检查。
+  - 安卓区只列出已导出到当前桌面的应用。点击“刷新”不会启动安卓会话。启动前会说明是否一同唤醒其他应用。会话属于其他用户或状态无法核实时无法提交。
+  - 防火墙页会区分当前生效和重启后保留的规则。撤销只处理刚才选择的单条变动。自定义规则、无法确认的状态和可能影响远程登录的操作受到保护。若提示结果未知，先刷新再决定是否重试。镜像测速和软件包清理另有独立检查。
   - 无线外设授权：Studio Domain 6 (`wireless_battery/`) 可通过 Polkit 一键安装仅限定鼠标 HID 接口 (`03/01/02`) 的 `/etc/udev/rules.d/65-niridesk-rgb.rules` 与开启 `BlueZ Experimental = true`。
 
 ---

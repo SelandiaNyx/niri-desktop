@@ -4,33 +4,51 @@
 //!   `FlatpakPermissions`.
 //! - **Does NOT own**: Keyfile/CLI parsing (`parse.rs`) or async subprocess execution (`ops.rs`).
 //! - **Safety & degradation boundaries**: Pure serializable value types with no I/O or host
-//!   assumptions; `FlatpakScope::from_installation` defaults unknown scopes to `System`.
+//!   assumptions; only recognized installations have a CLI selector.
 
 use serde::{Deserialize, Serialize};
 
 /// Installation scope owning a Flatpak application.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum FlatpakScope {
     User,
     System,
+    Named(String),
+    Unknown,
+}
+
+fn valid_component(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 255
+        && !raw.starts_with(['.', '-'])
+        && raw
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 
 impl FlatpakScope {
-    /// Return the corresponding Flatpak CLI scope flag (`--user` or `--system`).
-    pub fn as_flag(self) -> &'static str {
-        match self {
-            Self::User => "--user",
-            Self::System => "--system",
+    /// FlatpakDir emits "system (ID)" for a non-default installation. Never
+    /// silently redirect a translated, malformed or future label to the default.
+    pub fn from_installation(raw: &str) -> Self {
+        match raw {
+            "user" => Self::User,
+            "system" => Self::System,
+            other => other
+                .strip_prefix("system (")
+                .and_then(|s| s.strip_suffix(')'))
+                .filter(|id| valid_component(id) && *id != "default")
+                .map_or(Self::Unknown, |id| Self::Named(id.into())),
         }
     }
 
-    /// Map the `installation` column from `flatpak list` to a typed scope.
-    pub fn from_installation(raw: &str) -> Self {
-        let lower = raw.trim().to_ascii_lowercase();
-        if lower == "user" || lower.starts_with("user ") || lower.starts_with("per-user") {
-            Self::User
-        } else {
-            Self::System
+    pub fn as_flag(&self) -> Option<String> {
+        match self {
+            Self::User => Some("--user".into()),
+            Self::System => Some("--system".into()),
+            Self::Named(id) if valid_component(id) && id != "default" => {
+                Some(format!("--installation={id}"))
+            }
+            _ => None,
         }
     }
 }
@@ -45,6 +63,37 @@ pub struct FlatpakAppInfo {
     pub origin: String,
     pub scope: FlatpakScope,
     pub size: String,
+    #[serde(default)]
+    pub arch: String,
+    /// Flatpak list and ps expose the first twelve hex digits. Actions
+    /// independently bind the complete commit from scoped info.
+    #[serde(default)]
+    pub active: String,
+}
+
+impl FlatpakAppInfo {
+    pub fn full_ref(&self) -> String {
+        format!("app/{}/{}/{}", self.app_id, self.arch, self.branch)
+    }
+
+    pub(super) fn valid_ref(&self) -> bool {
+        super::super::common::validate_flatpak_app_id(&self.app_id).is_ok()
+            && valid_component(&self.arch)
+            && valid_component(&self.branch)
+            && is_hash(&self.active, 12)
+    }
+
+    pub(super) fn check(&self) -> Result<(), FlatpakError> {
+        let valid = self.valid_ref() && self.scope.as_flag().is_some();
+        valid.then_some(()).ok_or(FlatpakError::Unsupported)
+    }
+}
+
+pub(super) fn is_hash(value: &str, size: usize) -> bool {
+    value.len() == size
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 /// Result envelope returned when probing installed Flatpak applications.
@@ -53,6 +102,17 @@ pub struct FlatpakAppsReport {
     pub flatpak_installed: bool,
     pub apps: Vec<FlatpakAppInfo>,
     pub error: Option<String>,
+}
+
+impl FlatpakAppsReport {
+    /// A future installation label should only make its own rows read-only.
+    /// For a batch update, however, all scopes must be known before any work.
+    pub fn can_update(&self) -> bool {
+        self.flatpak_installed
+            && self.error.is_none()
+            && !self.apps.is_empty()
+            && self.apps.iter().all(|app| app.check().is_ok())
+    }
 }
 
 /// Structured Flatseal-style sandbox permissions toggleable per user via `flatpak override`.
@@ -102,4 +162,71 @@ pub struct FlatpakPermissions {
     pub fs_host: bool,
     pub has_user_overrides: bool,
     pub raw_overrides: String,
+    #[serde(default)]
+    pub raw_effective: String,
+    #[serde(default)]
+    pub home_read_only: bool,
+    #[serde(default)]
+    pub host_read_only: bool,
+}
+
+impl FlatpakPermissions {
+    /// Broader grants remain effective until the broader switch is changed.
+    pub fn inherited(&self, perm: FlatpakPermission) -> bool {
+        matches!(perm, FlatpakPermission::DriGpu) && self.all_devices
+            || matches!(perm, FlatpakPermission::FsHome) && self.fs_host
+    }
+
+    pub fn value(&self, permission: FlatpakPermission) -> bool {
+        use FlatpakPermission::*;
+        match permission {
+            Network => self.network,
+            Ipc => self.ipc,
+            Wayland => self.wayland,
+            X11 => self.x11,
+            PulseAudio => self.pulseaudio,
+            DriGpu => self.dri_gpu || self.all_devices,
+            AllDevices => self.all_devices,
+            Bluetooth => self.bluetooth,
+            FsHome => self.fs_home || self.fs_host,
+            FsHost => self.fs_host,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlatpakError {
+    Missing,
+    Unsupported,
+    Unavailable,
+    Cancelled,
+    Denied,
+    Timeout,
+    Failed,
+    Changed,
+    Busy,
+    UnsafeOverride,
+    CannotUndo,
+    Readback,
+    RolledBack,
+    Partial,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlatpakAction {
+    Set(FlatpakPermission, bool),
+    Reset,
+    Undo,
+    Launch,
+    Uninstall,
+}
+
+pub enum FlatpakOutcome {
+    Permissions(Box<super::ops::FlatpakReview>),
+    /// A detached child is only a submission. ps may observe a new matching
+    /// revision, but cannot identify which installation an existing process used.
+    Launch {
+        new_instance: bool,
+    },
+    Removed(FlatpakAppsReport),
 }

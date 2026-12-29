@@ -5,6 +5,8 @@
 #[cfg(test)]
 mod tests;
 
+pub use super::firewall_ports::switch::toggle_confirmed_firewall;
+
 use crate::cmd_env::{SessionEnvScope, sanitized_std_command};
 use std::path::Path;
 use std::time::Duration;
@@ -84,12 +86,7 @@ pub fn build_host_firewall_toggle_command(
     enable: bool,
 ) -> Vec<String> {
     match (backend, enable) {
-        (HostFirewallBackend::Ufw, true) => vec![
-            "pkexec".into(),
-            "ufw".into(),
-            "--force".into(),
-            "enable".into(),
-        ],
+        (HostFirewallBackend::Ufw, true) => vec!["pkexec".into(), "ufw".into(), "enable".into()],
         (HostFirewallBackend::Ufw, false) => {
             vec!["pkexec".into(), "ufw".into(), "disable".into()]
         }
@@ -130,49 +127,18 @@ fn run_pkexec_command(args: &[&str]) -> Result<(), SystemOpsError> {
     })
 }
 
-/// Enable or disable the host firewall via Polkit (`ufw` or `firewalld`), dynamically choosing
-/// whichever firewall backend is installed on the target Arch system.
+/// Keep the original convenience API. The Studio card pins the backend that
+/// was shown to the user via `toggle_confirmed_firewall` instead.
 pub fn toggle_host_firewall_via_polkit(enable: bool) -> Result<String, SystemOpsError> {
     let backend = detect_installed_host_firewall().ok_or_else(|| {
-        SystemOpsError::CommandFailed(
-            "neither ufw nor firewalld is installed on this system".into(),
-        )
+        SystemOpsError::CommandFailed("no supported firewall manager detected".into())
     })?;
-
-    match backend {
-        HostFirewallBackend::Ufw => {
-            if enable && !systemd_unit_active_sync("ufw.service") && command_in_path("systemctl") {
-                // Ensure both UFW rules AND `ufw.service` become active/enabled in a single Polkit prompt.
-                run_pkexec_command(&[
-                    "/usr/bin/sh",
-                    "-ec",
-                    "ufw --force enable && systemctl enable --now ufw.service",
-                ])?;
-            } else {
-                let argv = build_host_firewall_toggle_command(HostFirewallBackend::Ufw, enable);
-                let arg_refs: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
-                run_pkexec_command(&arg_refs)?;
-            }
-            Ok(format!(
-                "ufw {}",
-                if enable { "enabled" } else { "disabled" }
-            ))
-        }
-        HostFirewallBackend::Firewalld => {
-            if !command_in_path("systemctl") {
-                return Err(SystemOpsError::CommandFailed(
-                    "systemctl is unavailable to control firewalld.service".into(),
-                ));
-            }
-            let argv = build_host_firewall_toggle_command(HostFirewallBackend::Firewalld, enable);
-            let arg_refs: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
-            run_pkexec_command(&arg_refs)?;
-            Ok(format!(
-                "firewalld {}",
-                if enable { "enabled" } else { "disabled" }
-            ))
-        }
-    }
+    toggle_confirmed_firewall(backend, enable)?;
+    Ok(format!(
+        "{} {}",
+        backend.as_str(),
+        if enable { "enabled" } else { "disabled" }
+    ))
 }
 
 /// Start or stop a strictly allowlisted container/virtualization systemd unit via Polkit (`pkexec`).

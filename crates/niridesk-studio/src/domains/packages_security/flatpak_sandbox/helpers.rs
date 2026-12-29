@@ -1,80 +1,51 @@
-//! Shared state handle, display sanitizers, render-slot helper, formatters, search filter, and
-//! permission metadata for Flatpak sandbox UI.
-//!
-//! - **What this file owns**: `LoadPermsSlot`, `WeakLoadPermsSlot`, `WeakVoidHook`,
-//!   `FlatpakSandboxState`, `trigger_render_slot`, `sanitize_flatpak_single_line`,
-//!   `sanitize_flatpak_overrides_display`, `format_flatpak_count_badge`,
-//!   `format_flatpak_scope_label`, `filter_flatpak_apps`, `flatpak_permission_meta`, and
-//!   `permission_value`.
-//! - **Explicitly does NOT touch**: Never spawns Flatpak subprocesses or builds GTK containers.
-//! - **Lifecycle & safety invariants**: `FlatpakSandboxState` stores only `Weak` / `glib::WeakRef`
-//!   handles to widgets and callback slots so async completions and `render_inspector` never form
-//!   strong reference cycles. Display sanitizers strip ANSI escapes, the canonical 17-char
-//!   Bidi/BOM/ZWSP set, and control chars (collapsing whitespace before `is_control()`) strictly
-//!   for UI display; never pass sanitized strings to backend Flatpak commands.
+//! Pure display helpers for the Flatpak card. Untrusted metadata is bounded,
+//! stripped of control characters and never reused as a command argument.
+//! The deployment key includes installation, architecture and branch.
 
-use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
-use std::rc::{Rc, Weak};
-
+use crate::domains::sanitize::is_bidi_or_invisible_format;
+use crate::domains::score_search_match;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
-    FlatpakAppInfo, FlatpakAppsReport, FlatpakPermission, FlatpakPermissions, FlatpakScope,
-    sanitize_terminal_text,
+    FlatpakAppInfo, FlatpakAppsReport, FlatpakPermission, FlatpakScope, sanitize_terminal_text,
 };
+use std::borrow::Cow;
 
-use super::super::shared::{AppControlShared, DomainSyncHooks};
-use crate::domains::sanitize::is_bidi_or_invisible_format;
-use crate::domains::{DomainCoordinator, score_search_match};
-use crate::runtime::StudioRuntime;
-
-pub(super) type LoadPermsSlot = Rc<RefCell<Option<Rc<dyn Fn(String)>>>>;
-pub(super) type WeakLoadPermsSlot = Weak<RefCell<Option<Rc<dyn Fn(String)>>>>;
-pub(super) type WeakVoidHook = Weak<RefCell<Option<Rc<dyn Fn()>>>>;
-
-/// Upper bound on single-line Flatpak display metadata (app names, IDs, versions, origins, sizes).
 pub(super) const MAX_FLATPAK_LABEL_CHARS: usize = 128;
-/// Upper bound on single-line backend error/summary text rendered in toasts and status labels.
-pub(super) const MAX_FLATPAK_ERROR_CHARS: usize = 200;
-/// Upper bound on multiline raw user override text rendered inside the disclosure expander.
 pub(super) const MAX_FLATPAK_OVERRIDES_CHARS: usize = 8192;
-/// Upper byte bound scanned from untrusted display text before UTF-8-safe truncation.
 const MAX_FLATPAK_SCAN_BYTES: usize = 64 * 1024;
 
-#[derive(Clone)]
-pub(super) struct FlatpakSandboxState {
-    pub runtime: StudioRuntime,
-    pub coord: DomainCoordinator,
-    pub shared: AppControlShared,
-    pub hooks: DomainSyncHooks,
-    pub report_state: Rc<RefCell<FlatpakAppsReport>>,
-    pub probed_once: Rc<Cell<bool>>,
-    pub selected_app: Rc<RefCell<Option<(String, FlatpakScope)>>>,
-    pub selected_perms: Rc<RefCell<Option<FlatpakPermissions>>>,
-    pub busy_flag: Rc<Cell<bool>>,
-    pub filter_query: Rc<RefCell<String>>,
-    pub content_host_weak: glib::WeakRef<gtk4::Box>,
-    pub count_badge_weak: glib::WeakRef<gtk4::Label>,
-    pub inspector_host: Rc<RefCell<Option<glib::WeakRef<gtk4::Box>>>>,
-    pub list_host: Rc<RefCell<Option<glib::WeakRef<gtk4::Box>>>>,
-    pub load_permissions_fn: WeakLoadPermsSlot,
-    pub render_all_fn: WeakVoidHook,
-    pub refresh_btn_weak: glib::WeakRef<gtk4::Button>,
-    pub update_all_weak: glib::WeakRef<gtk4::Button>,
+/// Matches an updated deployment, never just another installation of the app.
+pub(super) fn same_target(a: &FlatpakAppInfo, b: &FlatpakAppInfo) -> bool {
+    a.app_id == b.app_id && a.scope == b.scope && a.arch == b.arch && a.branch == b.branch
 }
 
-/// Invoke the page render hook if its weak slot and closure are still alive.
-///
-/// Clones the `Rc` and drops the `RefCell` borrow before invoking `rf()` so re-entrant
-/// `connect_destroy` cleanup cannot trigger a `BorrowMutError`.
-pub(super) fn trigger_render_slot(render_w: &WeakVoidHook) {
-    let hook = render_w
-        .upgrade()
-        .and_then(|slot| slot.borrow().as_ref().map(Rc::clone));
-    if let Some(rf) = hook {
-        rf();
+pub(super) fn scope_detail(scope: &FlatpakScope, loc: UiLocale) -> String {
+    let label = format_flatpak_scope_label(scope.clone(), loc);
+    if let FlatpakScope::Named(id) = scope {
+        format!("{label} · {}", sanitize_flatpak_single_line(id, 255))
+    } else {
+        label.into()
     }
+}
+
+pub(super) fn target_label(app: &FlatpakAppInfo, loc: UiLocale) -> String {
+    format!(
+        "{} · {} · {}",
+        scope_detail(&app.scope, loc),
+        sanitize_flatpak_single_line(&app.arch, 64),
+        sanitize_flatpak_single_line(&app.branch, 255)
+    )
+}
+
+pub(super) fn note(text: &str) -> gtk4::Label {
+    use gtk4::prelude::*;
+    let label = gtk4::Label::new(Some(text));
+    label.add_css_class("nd-caption");
+    label.set_xalign(0.0);
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    label
 }
 
 /// Slice `raw` to at most `MAX_FLATPAK_SCAN_BYTES` on a UTF-8 char boundary.
@@ -216,7 +187,10 @@ pub(super) fn sanitize_flatpak_overrides_display(raw: &str) -> String {
     result
 }
 
-pub(in crate::domains::packages_security) fn format_flatpak_count_badge(report: &FlatpakAppsReport, loc: UiLocale) -> String {
+pub(in crate::domains::packages_security) fn format_flatpak_count_badge(
+    report: &FlatpakAppsReport,
+    loc: UiLocale,
+) -> String {
     if !report.flatpak_installed {
         return tr(loc, "未安装 Flatpak", "Flatpak Not Installed").to_string();
     }
@@ -227,10 +201,14 @@ pub(in crate::domains::packages_security) fn format_flatpak_count_badge(report: 
     }
 }
 
-pub(in crate::domains::packages_security) fn format_flatpak_scope_label(scope: FlatpakScope, loc: UiLocale) -> &'static str {
+pub(in crate::domains::packages_security) fn format_flatpak_scope_label(
+    scope: FlatpakScope,
+    loc: UiLocale,
+) -> &'static str {
     match scope {
         FlatpakScope::User => tr(loc, "用户", "User"),
-        FlatpakScope::System => tr(loc, "系统", "System"),
+        FlatpakScope::System | FlatpakScope::Named(_) => tr(loc, "系统", "System"),
+        FlatpakScope::Unknown => tr(loc, "未知来源", "Unknown"),
     }
 }
 
@@ -249,7 +227,14 @@ pub(in crate::domains::packages_security) fn filter_flatpak_apps<'a>(
             let score = score_search_match(
                 trimmed,
                 &[&app.name, &app.app_id],
-                &[&app.origin, &app.branch, &app.version],
+                &[
+                    &app.origin,
+                    &app.branch,
+                    &app.version,
+                    &app.arch,
+                    &scope_detail(&app.scope, UiLocale::ZhCn),
+                    &scope_detail(&app.scope, UiLocale::EnUs),
+                ],
             )?;
             Some((score, idx, app))
         })
@@ -266,11 +251,15 @@ pub(in crate::domains::packages_security) fn flatpak_permission_meta(
         FlatpakPermission::Network => (
             "network-workgroup-symbolic",
             tr(loc, "网络访问", "Network Access"),
-            tr(loc, "允许访问互联网与局域网接口", "Allow internet and local network access"),
+            tr(
+                loc,
+                "允许访问互联网与局域网接口",
+                "Allow internet and local network access",
+            ),
         ),
         FlatpakPermission::Ipc => (
             "applications-system-symbolic",
-            tr(loc, "IPC 共享内存", "IPC Namespace"),
+            tr(loc, "共享内存", "IPC Namespace"),
             tr(
                 loc,
                 "允许跨进程共享内存通信（部分桌面应用需要）",
@@ -300,16 +289,16 @@ pub(in crate::domains::packages_security) fn flatpak_permission_meta(
             tr(loc, "音频输出与录音", "Audio (PulseAudio)"),
             tr(
                 loc,
-                "允许连接 PipeWire 与音频输入输出设备",
-                "Allow audio playback and microphone access via PipeWire",
+                "允许播放音频和使用麦克风",
+                "Allow audio playback and microphone access",
             ),
         ),
         FlatpakPermission::DriGpu => (
             "speedometer-symbolic",
-            tr(loc, "GPU DRI 硬件加速", "GPU Acceleration (DRI)"),
+            tr(loc, "显卡加速", "Graphics acceleration"),
             tr(
                 loc,
-                "允许访问显卡 DRM/DRI 渲染节点",
+                "允许硬件加速图形渲染",
                 "Allow hardware graphics acceleration via DRI render nodes",
             ),
         ),
@@ -324,7 +313,7 @@ pub(in crate::domains::packages_security) fn flatpak_permission_meta(
         ),
         FlatpakPermission::Bluetooth => (
             "bluetooth-symbolic",
-            tr(loc, "Bluetooth 蓝牙", "Bluetooth"),
+            tr(loc, "蓝牙访问", "Bluetooth"),
             tr(
                 loc,
                 "允许访问本机蓝牙适配器与无线设备",
@@ -333,36 +322,21 @@ pub(in crate::domains::packages_security) fn flatpak_permission_meta(
         ),
         FlatpakPermission::FsHome => (
             "user-home-symbolic",
-            tr(loc, "Home 主目录读写", "Home Directory"),
+            tr(loc, "主目录访问", "Home Directory"),
             tr(
                 loc,
-                "允许读写当前用户主目录下的文件",
-                "Allow reading and writing files inside your Home folder",
+                "允许访问主目录中的文件",
+                "Access files inside your home folder",
             ),
         ),
         FlatpakPermission::FsHost => (
             "drive-multidisk-symbolic",
-            tr(loc, "宿主机全盘访问", "Host Filesystem"),
+            tr(loc, "主机文件访问", "Host Filesystem"),
             tr(
                 loc,
-                "允许访问宿主机完整目录树（高权限）",
-                "Allow access to the entire host filesystem (elevated)",
+                "允许访问大部分系统目录和个人文件",
+                "Access most system and personal files",
             ),
         ),
-    }
-}
-
-pub(super) fn permission_value(perms: &FlatpakPermissions, perm: FlatpakPermission) -> bool {
-    match perm {
-        FlatpakPermission::Network => perms.network,
-        FlatpakPermission::Ipc => perms.ipc,
-        FlatpakPermission::Wayland => perms.wayland,
-        FlatpakPermission::X11 => perms.x11,
-        FlatpakPermission::PulseAudio => perms.pulseaudio,
-        FlatpakPermission::DriGpu => perms.dri_gpu,
-        FlatpakPermission::AllDevices => perms.all_devices,
-        FlatpakPermission::Bluetooth => perms.bluetooth,
-        FlatpakPermission::FsHome => perms.fs_home,
-        FlatpakPermission::FsHost => perms.fs_host,
     }
 }

@@ -38,14 +38,14 @@ pub(super) fn empty_rules_message(
     if backend == FirewallBackendKind::Firewalld && !active {
         tr(
             loc,
-            "firewalld 服务当前未运行；启用防火墙后可在此读取并管理放行端口。",
-            "firewalld is currently inactive; enable the host firewall above to inspect and manage open ports.",
+            "firewalld 当前未运行，未发现已保存的规则。",
+            "firewalld is inactive. No saved rules found.",
         )
     } else if backend == FirewallBackendKind::Ufw && !active {
         tr(
             loc,
-            "UFW 服务当前未启用；启用防火墙后即可应用并读取自定义端口规则。",
-            "UFW is currently inactive; enable the host firewall above to enforce and inspect port rules.",
+            "UFW 尚未启用，未发现已保存的端口规则。",
+            "UFW is inactive. No saved port rules found.",
         )
     } else {
         tr(

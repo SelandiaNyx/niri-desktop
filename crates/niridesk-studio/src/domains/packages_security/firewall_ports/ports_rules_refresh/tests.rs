@@ -247,10 +247,7 @@ fn classify_delete_and_polkit_arg_builders_reject_malformed_targets() {
         FirewallRuleDeleteKind::Ufw(0)
     );
     assert!(build_delete_ufw_rule_args(0).is_err());
-    assert_eq!(
-        build_delete_ufw_rule_args(5).expect("valid ufw rule delete"),
-        vec!["ufw", "--force", "delete", "5"]
-    );
+    assert!(build_delete_ufw_rule_args(5).is_err());
 
     // Valid firewalld targets pass both classification and Polkit arg construction.
     for valid in ["443/tcp", "53/udp", "8000-8010/tcp", "service:ssh", "service:mdns"] {
@@ -477,11 +474,8 @@ fn listening_port_helpers_handle_ipv6_owner_fallbacks_sorting_and_locale_purity(
 
 #[test]
 fn firewall_arg_builders_and_parsers_handle_max_boundaries_and_empty_inputs() {
-    assert!(build_delete_ufw_rule_args(1).is_ok());
-    assert_eq!(
-        build_delete_ufw_rule_args(u32::MAX).expect("max u32 ufw rule num"),
-        vec!["ufw", "--force", "delete", &u32::MAX.to_string()]
-    );
+    assert!(build_delete_ufw_rule_args(1).is_err());
+    assert!(build_delete_ufw_rule_args(u32::MAX).is_err());
     assert!(build_apply_firewall_port_rule_args(FirewallBackendKind::Ufw, 1, "tcp", true).is_ok());
     assert!(build_apply_firewall_port_rule_args(FirewallBackendKind::Ufw, 65535, "udp", false).is_ok());
     assert!(build_apply_firewall_port_rule_args(FirewallBackendKind::Firewalld, 65535, "tcp", true).is_ok());

@@ -111,16 +111,17 @@ pub use crate::fcitx5_manager::{
 };
 pub use crate::flatpak_containers::{
     ContainerAction, ContainerRuntime, ContainerState, DetachedLaunchSpec, FlatpakAppInfo,
-    FlatpakAppsReport, FlatpakPermission, FlatpakPermissions, FlatpakScope, LiveContainerInfo,
-    LiveContainersReport, WaydroidAppInfo, WaydroidAppsReport, WaydroidSessionStatus,
+    FlatpakAction, FlatpakAppsReport, FlatpakError, FlatpakOutcome, FlatpakPermission,
+    FlatpakPermissions, FlatpakReview, FlatpakScope, LiveContainerInfo,
+    LiveContainersReport, WaydroidAppInfo, WaydroidAppsReport, WaydroidLaunch, WaydroidLaunchError,
+    WaydroidMode, WaydroidSessionStatus,
     build_flatpak_launch_spec, build_flatpak_override_args, build_waydroid_launch_spec,
-    control_container, default_waydroid_icons_dir, launch_flatpak_app, launch_waydroid_app,
+    apply_flatpak_action, control_container, default_waydroid_icons_dir, launch_waydroid_app,
     parse_docker_ps_json_lines, parse_flatpak_list_output, parse_flatpak_permissions,
     parse_podman_ps_json, parse_waydroid_app_list_output, parse_waydroid_status_output,
     probe_flatpak_apps, probe_flatpak_permissions, probe_live_containers, probe_waydroid_apps,
-    probe_waydroid_session_status, read_container_logs, reset_flatpak_overrides,
-    sanitize_container_logs, sanitize_terminal_text, set_flatpak_permission,
-    uninstall_flatpak_app, update_all_flatpaks, validate_android_package_name,
+    probe_waydroid_session_status, read_container_logs, sanitize_container_logs,
+    sanitize_terminal_text, update_all_flatpaks, validate_android_package_name,
     validate_container_id_or_name, validate_flatpak_app_id,
 };
 pub use crate::input_devices::{

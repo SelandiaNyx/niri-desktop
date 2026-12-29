@@ -396,10 +396,8 @@ use crate::domains::{DesktopAppIndex, score_search_match};
             cgroup_path: String::new(),
             uses_drm_gpu: false,
         };
-        assert_eq!(
-            idx.resolve_for_process(&waydroid_hal, UiLocale::ZhCn),
-            (Some("waydroid".into()), Some("Waydroid".into()))
-        );
+        // A vendor string is not proof of guest membership.
+        assert_eq!(idx.resolve_desktop_id_for_process(&waydroid_hal), None);
 
         let waydroid_composer = ProcessEntry {
             target: None,
@@ -415,10 +413,8 @@ use crate::domains::{DesktopAppIndex, score_search_match};
             cgroup_path: String::new(),
             uses_drm_gpu: true,
         };
-        assert_eq!(
-            idx.resolve_for_process(&waydroid_composer, UiLocale::ZhCn),
-            (Some("waydroid".into()), Some("Waydroid".into()))
-        );
+        // Command-line hints cannot choose another process's launcher.
+        assert_eq!(idx.resolve_desktop_id_for_process(&waydroid_composer), None);
 
         let azurlane_proc = ProcessEntry {
             target: None,
@@ -426,12 +422,12 @@ use crate::domains::{DesktopAppIndex, score_search_match};
             ppid: 1,
             name: "azurlane".into(),
             cmdline: "com.bilibili.azurlane".into(),
-            uid: 1000,
-            owned_by_current_user: true,
+            uid: 10120,
+            owned_by_current_user: false,
             cpu_percent: 12.0,
             rss_kib: 900_000,
             pss_kib: None,
-            cgroup_path: String::new(),
+            cgroup_path: "/lxc.payload.waydroid".into(),
             uses_drm_gpu: true,
         };
         assert_eq!(

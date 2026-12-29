@@ -8,27 +8,41 @@
 
 use super::*;
 
+const REV: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+const PIN: &str = "--commit=1111111111111111111111111111111111111111111111111111111111111111";
+fn launch_for(
+    id: &str,
+    path: Option<&std::ffi::OsStr>,
+    active: bool,
+) -> Result<super::super::DetachedLaunchSpec, FlatpakError> {
+    let app = FlatpakAppInfo {
+        app_id: id.into(),
+        name: "App".into(),
+        version: String::new(),
+        branch: "main".into(),
+        origin: "flathub".into(),
+        arch: "x86_64".into(),
+        scope: FlatpakScope::User,
+        size: String::new(),
+        active: REV[..12].into(),
+    };
+    build_flatpak_launch_spec(&app, REV, path, active)
+}
+
 #[test]
 fn flatpak_scope_and_list_edge_cases_degrade_gracefully() {
     assert_eq!(FlatpakScope::from_installation("user"), FlatpakScope::User);
-    assert_eq!(
-        FlatpakScope::from_installation("Per-User"),
-        FlatpakScope::User
-    );
-    assert_eq!(
-        FlatpakScope::from_installation("user (custom)"),
-        FlatpakScope::User
-    );
     assert_eq!(
         FlatpakScope::from_installation("system"),
         FlatpakScope::System
     );
     assert_eq!(
-        FlatpakScope::from_installation("unknown"),
-        FlatpakScope::System
+        FlatpakScope::from_installation("system (storage-1)"),
+        FlatpakScope::Named("storage-1".into())
     );
-    assert_eq!(FlatpakScope::User.as_flag(), "--user");
-    assert_eq!(FlatpakScope::System.as_flag(), "--system");
+    assert_eq!(FlatpakScope::User.as_flag().as_deref(), Some("--user"));
+    assert_eq!(FlatpakScope::System.as_flag().as_deref(), Some("--system"));
+    assert_eq!(FlatpakScope::Unknown.as_flag(), None);
 
     let list = "\
 \n\
@@ -41,10 +55,10 @@ com.example.Alpha\talpha\t1.0\tmain\tflathub\tuser\t12 MB\n\
     assert_eq!(apps[0].app_id, "com.example.Alpha");
     assert_eq!(apps[0].scope, FlatpakScope::User);
     assert_eq!(apps[0].size, "12 MB");
-    // Missing name falls back to app_id; missing installation defaults to System.
+    // Missing name falls back to app_id; missing installation must stay unknown.
     assert_eq!(apps[1].app_id, "org.example.NoName");
     assert_eq!(apps[1].name, "org.example.NoName");
-    assert_eq!(apps[1].scope, FlatpakScope::System);
+    assert_eq!(apps[1].scope, FlatpakScope::Unknown);
     assert_eq!(apps[1].size, "");
 }
 
@@ -90,33 +104,37 @@ devices=all;
         assert!(deny_args.is_ok());
         assert!(build_flatpak_override_args("--bad", perm, true).is_err());
     }
-    let sanitized_launch = build_flatpak_launch_spec("org.example.App", None, true);
+    let sanitized_launch = launch_for("org.example.App", None, true);
     let spec = match sanitized_launch {
         Ok(s) => s,
-        Err(err) => panic!("expected valid launch spec, got {err}"),
+        Err(err) => panic!("expected valid launch spec, got {err:?}"),
     };
     assert!(!spec.use_systemd_scope);
     assert_eq!(spec.program, "flatpak");
-    assert_eq!(spec.args, vec!["run", "org.example.App"]);
+    assert_eq!(
+        spec.args,
+        vec!["run", "--user", PIN, "app/org.example.App/x86_64/main"]
+    );
 }
 
 #[test]
 fn flatpak_scope_trimming_and_list_bounds_sorting() {
-    assert_eq!(FlatpakScope::from_installation("  USER  "), FlatpakScope::User);
-    assert_eq!(
-        FlatpakScope::from_installation("PER-USER:default"),
-        FlatpakScope::User
-    );
-    assert_eq!(
-        FlatpakScope::from_installation("user custom"),
-        FlatpakScope::User
-    );
-    assert_eq!(FlatpakScope::from_installation("user2"), FlatpakScope::System);
-    assert_eq!(
-        FlatpakScope::from_installation("user-local"),
-        FlatpakScope::System
-    );
-    assert_eq!(FlatpakScope::from_installation(""), FlatpakScope::System);
+    for invalid in [
+        "  USER  ",
+        "PER-USER:default",
+        "user custom",
+        "user2",
+        "user-local",
+        "",
+        "system (default)",
+        "system (--force)",
+        "system (a/b)",
+    ] {
+        assert_eq!(
+            FlatpakScope::from_installation(invalid),
+            FlatpakScope::Unknown
+        );
+    }
 
     // Oversized list output (> 4 MiB) degrades to empty Vec.
     let huge = "org.example.App\tApp\t1.0\tstable\tflathub\tuser\t1 MB\n".repeat(90_000);
@@ -197,7 +215,8 @@ filesystems=! home:rw;! host:create;
 
     // Re-enabling a permission denied in base, and `fallback-x11` alone still keeps `x11 == true`.
     let denied_base = "[Context]\nshared=ipc;\nsockets=fallback-x11;\n";
-    let reenable_ovr = "[Context]\nshared=network;!ipc;ipc;\nsockets=!x11;\nfilesystems=home:create;\n";
+    let reenable_ovr =
+        "[Context]\nshared=network;!ipc;ipc;\nsockets=!x11;\nfilesystems=home:create;\n";
     let p2 = parse_flatpak_permissions("org.example.App", denied_base, reenable_ovr);
     assert!(p2.network);
     assert!(p2.ipc);
@@ -258,7 +277,11 @@ fn flatpak_override_args_cover_all_twenty_permission_flag_mappings() {
             false,
             &["--nosocket=x11", "--nosocket=fallback-x11"],
         ),
-        (FlatpakPermission::PulseAudio, true, &["--socket=pulseaudio"]),
+        (
+            FlatpakPermission::PulseAudio,
+            true,
+            &["--socket=pulseaudio"],
+        ),
         (
             FlatpakPermission::PulseAudio,
             false,
@@ -290,8 +313,10 @@ fn flatpak_override_args_cover_all_twenty_permission_flag_mappings() {
         );
     }
 
-    assert!(build_flatpak_override_args("-org.example.App", FlatpakPermission::Network, true).is_err());
-    assert!(build_flatpak_launch_spec("-org.example.App", None, true).is_err());
+    assert!(
+        build_flatpak_override_args("-org.example.App", FlatpakPermission::Network, true).is_err()
+    );
+    assert!(launch_for("-org.example.App", None, true).is_err());
 }
 
 #[test]
@@ -304,10 +329,8 @@ fn flatpak_launch_spec_rejects_non_executable_and_relative_systemd_run() {
     impl TempDir {
         fn new(tag: &str) -> Self {
             let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "niridesk-fp-{tag}-{}-{seq}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir()
+                .join(format!("niridesk-fp-{tag}-{}-{seq}", std::process::id()));
             let _ = std::fs::remove_dir_all(&path);
             assert!(std::fs::create_dir_all(&path).is_ok());
             Self(path)
@@ -327,7 +350,7 @@ fn flatpak_launch_spec_rejects_non_executable_and_relative_systemd_run() {
         perms.set_mode(0o644);
         assert!(std::fs::set_permissions(&non_exec, perms).is_ok());
     }
-    let spec = build_flatpak_launch_spec("org.example.App", Some(tmp_non_exec.0.as_os_str()), true)
+    let spec = launch_for("org.example.App", Some(tmp_non_exec.0.as_os_str()), true)
         .expect("valid launch spec");
     assert!(!spec.use_systemd_scope);
     assert_eq!(spec.program, "flatpak");
@@ -335,14 +358,13 @@ fn flatpak_launch_spec_rejects_non_executable_and_relative_systemd_run() {
     // Directory named `systemd-run` must not count as an executable binary.
     let tmp_dir_bin = TempDir::new("dirbin");
     assert!(std::fs::create_dir_all(tmp_dir_bin.0.join("systemd-run")).is_ok());
-    let dir_spec =
-        build_flatpak_launch_spec("org.example.App", Some(tmp_dir_bin.0.as_os_str()), true)
-            .expect("valid dir launch spec");
+    let dir_spec = launch_for("org.example.App", Some(tmp_dir_bin.0.as_os_str()), true)
+        .expect("valid dir launch spec");
     assert!(!dir_spec.use_systemd_scope);
     assert_eq!(dir_spec.program, "flatpak");
 
     // Relative PATH segment must be ignored.
-    let rel_spec = build_flatpak_launch_spec(
+    let rel_spec = launch_for(
         "org.example.App",
         Some(std::ffi::OsStr::new("relative/bin")),
         true,
@@ -361,8 +383,8 @@ fn flatpak_launch_spec_rejects_non_executable_and_relative_systemd_run() {
         assert!(std::fs::set_permissions(&exec_bin, perms).is_ok());
     }
     let joined = std::env::join_paths([&tmp_non_exec.0, &tmp_exec.0]).expect("join paths");
-    let scoped = build_flatpak_launch_spec("org.example.App", Some(joined.as_os_str()), true)
-        .expect("scoped launch spec");
+    let scoped =
+        launch_for("org.example.App", Some(joined.as_os_str()), true).expect("scoped launch spec");
     assert!(scoped.use_systemd_scope);
     assert_eq!(scoped.program, "systemd-run");
     assert_eq!(
@@ -378,16 +400,21 @@ fn flatpak_launch_spec_rejects_non_executable_and_relative_systemd_run() {
             "--",
             "flatpak",
             "run",
-            "org.example.App",
+            "--user",
+            PIN,
+            "app/org.example.App/x86_64/main",
         ]
     );
 
     // Even with executable `systemd-run`, inactive user systemd falls back directly.
-    let inactive = build_flatpak_launch_spec("org.example.App", Some(joined.as_os_str()), false)
+    let inactive = launch_for("org.example.App", Some(joined.as_os_str()), false)
         .expect("inactive systemd launch spec");
     assert!(!inactive.use_systemd_scope);
     assert_eq!(inactive.program, "flatpak");
-    assert_eq!(inactive.args, vec!["run", "org.example.App"]);
+    assert_eq!(
+        inactive.args,
+        vec!["run", "--user", PIN, "app/org.example.App/x86_64/main"]
+    );
 }
 
 const BIDI_17: [char; 17] = [
@@ -416,24 +443,44 @@ fn flatpak_metadata_strips_17_bidi_65_controls_and_handles_18_unicode_ws() {
 
     // Every 17 Bidi char is stripped from `app_id`, list `name`, and `raw_overrides`.
     for ch in BIDI_17 {
-        let p = parse_flatpak_permissions(&format!("org.ex{ch}ample.App"), "", &format!("K=v{ch}w"));
-        assert!(!p.app_id.contains(ch), "bidi U+{:04X} leaked into app_id", ch as u32);
+        let p =
+            parse_flatpak_permissions(&format!("org.ex{ch}ample.App"), "", &format!("K=v{ch}w"));
+        assert!(
+            !p.app_id.contains(ch),
+            "bidi U+{:04X} leaked into app_id",
+            ch as u32
+        );
         assert_eq!(p.app_id, "org.example.App");
-        assert!(!p.raw_overrides.contains(ch), "bidi U+{:04X} leaked into raw_overrides", ch as u32);
+        assert!(
+            !p.raw_overrides.contains(ch),
+            "bidi U+{:04X} leaked into raw_overrides",
+            ch as u32
+        );
         assert_eq!(p.raw_overrides, "K=vw");
 
         let row = format!("org.example.App\tMy{ch}App\t1.0\tstable\tflathub\tuser\t1 MB\n");
         let apps = parse_flatpak_list_output(&row);
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].name, "MyApp");
-        assert!(build_flatpak_override_args(&format!("org.ex{ch}App.Id"), FlatpakPermission::Network, true).is_err());
-        assert!(build_flatpak_launch_spec(&format!("org.ex{ch}App.Id"), None, false).is_err());
+        assert!(
+            build_flatpak_override_args(
+                &format!("org.ex{ch}App.Id"),
+                FlatpakPermission::Network,
+                true
+            )
+            .is_err()
+        );
+        assert!(launch_for(&format!("org.ex{ch}App.Id"), None, false).is_err());
     }
 
     // All 65 C0+C1 control chars: never leak verbatim into `app_id` or `name`.
     for ch in controls {
         let p = parse_flatpak_permissions(&format!("A{ch}B"), "", "");
-        assert!(!p.app_id.chars().any(char::is_control), "control U+{:04X} leaked", ch as u32);
+        assert!(
+            !p.app_id.chars().any(char::is_control),
+            "control U+{:04X} leaked",
+            ch as u32
+        );
         // Every whitespace control char (HT, LF, VT, FF, CR, NEL) collapses to a single space
         // without fusing adjacent tokens; all other non-ESC controls are stripped.
         if ch.is_whitespace() {
@@ -473,7 +520,7 @@ fn flatpak_list_exact_byte_boundary_column_counts_and_field_caps() {
     let apps = parse_flatpak_list_output(&rows);
     assert_eq!(apps.len(), 3);
     assert_eq!(apps[0].app_id, "org.example.Five");
-    assert_eq!(apps[0].scope, FlatpakScope::System);
+    assert_eq!(apps[0].scope, FlatpakScope::Unknown);
     assert_eq!(apps[0].size, "");
     assert_eq!(apps[1].app_id, "org.example.Eight");
     assert_eq!(apps[1].name.chars().count(), 128);
@@ -531,7 +578,10 @@ fn flatpak_permissions_ansi_variants_exact_64kib_and_section_boundaries() {
     assert!(build_flatpak_override_args(&id_255, FlatpakPermission::Ipc, true).is_ok());
     assert!(build_flatpak_override_args(&id_256, FlatpakPermission::Ipc, true).is_err());
     for bad in ["", "single", "a.", ".b", "a..b", "a.b ", " a.b", "a.b/c"] {
-        assert!(build_flatpak_override_args(bad, FlatpakPermission::Ipc, true).is_err(), "accepted {bad:?}");
-        assert!(build_flatpak_launch_spec(bad, None, false).is_err(), "accepted {bad:?}");
+        assert!(
+            build_flatpak_override_args(bad, FlatpakPermission::Ipc, true).is_err(),
+            "accepted {bad:?}"
+        );
+        assert!(launch_for(bad, None, false).is_err(), "accepted {bad:?}");
     }
 }

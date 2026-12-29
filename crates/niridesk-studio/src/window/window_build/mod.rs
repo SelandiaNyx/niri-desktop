@@ -14,6 +14,7 @@
 //!     `sanitize` before badge formatting.
 
 mod chrome;
+mod help_overlay;
 mod history_nav;
 mod navigation;
 mod sanitize;
@@ -107,6 +108,7 @@ pub fn build_studio_window(
         *coord.open_oobe_hook.borrow_mut() = Some(Rc::new(move || open_oobe(0)));
     }
 
+    help_overlay::install(chrome.window.upcast_ref(), &chrome.overlay_host);
     install_mouse_nav(
         &chrome.window,
         &nav.go_back_fn,

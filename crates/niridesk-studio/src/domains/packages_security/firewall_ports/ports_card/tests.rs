@@ -10,12 +10,11 @@
 
 use niridesk_design::{UiLocale as DesignLocale, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{FirewallBackendKind, FirewallPortRule, ListeningPortInfo, SystemOpsError};
+use niridesk_sys::{FirewallBackendKind, FirewallPortRule, ListeningPortInfo};
 
 use super::sanitize::{
-    MAX_ENDPOINT_DISPLAY_CHARS, MAX_ERROR_DISPLAY_CHARS, MAX_OWNER_DISPLAY_CHARS,
-    format_exposure_badge_text, format_proto_badge, rule_apply_error_toast,
-    rule_apply_success_toast, rule_confirm_copy, sanitize_display_text,
+    MAX_ENDPOINT_DISPLAY_CHARS, MAX_OWNER_DISPLAY_CHARS, format_exposure_badge_text,
+    format_proto_badge, sanitize_display_text,
 };
 use crate::domains::packages_security::firewall_ports::helpers::{
     FirewallPortInputError, FirewallRuleDeleteKind, classify_firewall_rule_delete,
@@ -26,7 +25,12 @@ use crate::domains::sanitize::is_bidi_or_invisible_format;
 
 type PortParseCase<'a> = (&'a str, Result<u16, FirewallPortInputError>);
 type OwnerCase<'a> = (&'a str, Option<u32>, bool, &'a str);
-type DeleteCase<'a> = (FirewallBackendKind, Option<u32>, &'a str, FirewallRuleDeleteKind);
+type DeleteCase<'a> = (
+    FirewallBackendKind,
+    Option<u32>,
+    &'a str,
+    FirewallRuleDeleteKind,
+);
 
 /// Exact canonical 17 Unicode Bidi override/isolate/mark and invisible format scalar values.
 const CANONICAL_17_BIDI: [char; 17] = [
@@ -45,8 +49,6 @@ const UNICODE_NON_CONTROL_WS: [char; 17] = [
 const _: () = {
     assert!(MAX_ENDPOINT_DISPLAY_CHARS >= 32);
     assert!(MAX_ENDPOINT_DISPLAY_CHARS <= MAX_OWNER_DISPLAY_CHARS);
-    assert!(MAX_OWNER_DISPLAY_CHARS <= MAX_ERROR_DISPLAY_CHARS);
-    assert!(MAX_ERROR_DISPLAY_CHARS <= 512);
 
     assert!(CANONICAL_17_BIDI.len() == 17);
     let mut i = 1;
@@ -128,8 +130,13 @@ fn sanitize_display_text_strips_all_17_bidi_individually_and_combined() {
     combined.push_str("tail");
     assert_eq!(sanitize_display_text(&combined, 64), "headtail");
 
-    for safe in ['a', ' ', '\n', '\t', '…', '中', '\u{061B}', '\u{200A}', '\u{2010}'] {
-        assert!(!is_bidi_or_invisible_format(safe), "false positive {safe:?}");
+    for safe in [
+        'a', ' ', '\n', '\t', '…', '中', '\u{061B}', '\u{200A}', '\u{2010}',
+    ] {
+        assert!(
+            !is_bidi_or_invisible_format(safe),
+            "false positive {safe:?}"
+        );
     }
 }
 
@@ -170,11 +177,7 @@ fn sanitize_display_text_respects_utf8_emoji_and_cap_boundaries() {
     // `usize::MAX` must not overflow `max_chars.saturating_mul(4)` or over-allocate.
     assert_eq!(sanitize_display_text("  ok\nnow  ", usize::MAX), "ok now");
 
-    for cap in [
-        MAX_ENDPOINT_DISPLAY_CHARS,
-        MAX_OWNER_DISPLAY_CHARS,
-        MAX_ERROR_DISPLAY_CHARS,
-    ] {
+    for cap in [MAX_ENDPOINT_DISPLAY_CHARS, MAX_OWNER_DISPLAY_CHARS] {
         let payload = "端口\u{202E}\x07 ".repeat(cap);
         let clean = sanitize_display_text(&payload, cap);
         assert_clean_single_line(&clean);
@@ -209,95 +212,13 @@ fn proto_and_exposure_badges_pass_single_language_audit() {
 }
 
 #[test]
-fn rule_confirm_and_toast_copy_cover_all_backends_and_sanitize_errors() {
-    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
-        let d_loc = to_design_locale(loc);
-        for backend in [
-            FirewallBackendKind::Ufw,
-            FirewallBackendKind::Firewalld,
-            FirewallBackendKind::None,
-        ] {
-            for allow in [true, false] {
-                for port in [0_u16, 1, 80, 443, 8080, 65535] {
-                    let (heading, body, accept) =
-                        rule_confirm_copy(allow, backend, port, "TCP", loc);
-                    assert!(heading.contains(&format!("{port}/TCP")));
-                    assert!(!body.is_empty());
-                    // NOTE: `validate_single_language_copy` rejects composite `"<port>/TCP"` tokens
-                    // inside `ZhCn` copy even though `"TCP"` is a standard protocol acronym; validate
-                    // `EnUs` strictly and verify `ZhCn` fails only on the `"<port>/TCP"` token.
-                    if loc == UiLocale::EnUs {
-                        assert_eq!(validate_single_language_copy(d_loc, &heading), Ok(()));
-                    } else {
-                        assert!(validate_single_language_copy(d_loc, &heading).is_err());
-                    }
-                    assert_eq!(validate_single_language_copy(d_loc, body), Ok(()));
-                    assert_eq!(validate_single_language_copy(d_loc, accept), Ok(()));
-                }
-            }
-        }
-
-        let ok_allow = rule_apply_success_toast(true, 443, "TCP", loc);
-        let ok_deny = rule_apply_success_toast(false, 53, "UDP", loc);
-        assert!(ok_allow.contains("443/TCP"));
-        assert!(ok_deny.contains("53/UDP"));
-        if loc == UiLocale::EnUs {
-            assert_eq!(validate_single_language_copy(d_loc, &ok_allow), Ok(()));
-            assert_eq!(validate_single_language_copy(d_loc, &ok_deny), Ok(()));
-        } else {
-            assert!(validate_single_language_copy(d_loc, &ok_allow).is_err());
-            assert!(validate_single_language_copy(d_loc, &ok_deny).is_err());
-        }
-
-        let cancelled = rule_apply_error_toast(&SystemOpsError::PermissionDenied("no".into()), loc);
-        assert_eq!(validate_single_language_copy(d_loc, &cancelled), Ok(()));
-
-        let long_payload = format!(
-            "ufw\r\nfailed\u{202E}\x07\tport 8080 {}",
-            "X".repeat(MAX_ERROR_DISPLAY_CHARS + 50)
-        );
-        for err in [
-            SystemOpsError::CommandFailed(long_payload.clone()),
-            SystemOpsError::Validation("bad\n\u{2066}port\x1b".to_string()),
-            SystemOpsError::Io(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "io\r\n\u{202E}err",
-            )),
-        ] {
-            let toast = rule_apply_error_toast(&err, loc);
-            assert_clean_single_line(&toast);
-            assert!(!toast.contains('\n'));
-            if let Some((_, detail)) = toast.split_once(if loc == UiLocale::ZhCn { '：' } else { ':' })
-            {
-                assert!(
-                    detail.trim_start().chars().count() <= MAX_ERROR_DISPLAY_CHARS,
-                    "detail exceeded cap: {detail}"
-                );
-            }
-        }
-
-        let dirty_err =
-            SystemOpsError::CommandFailed("ufw\r\nfailed\u{202E}\x07\tport 8080".to_string());
-        let err_toast = rule_apply_error_toast(&dirty_err, loc);
-        assert!(err_toast.contains("ufw failed port 8080"));
-    }
-
-    let fw_deny_zh =
-        rule_confirm_copy(false, FirewallBackendKind::Firewalld, 9000, "UDP", UiLocale::ZhCn);
-    assert!(fw_deny_zh.0.contains("firewalld"));
-    let ufw_deny_zh =
-        rule_confirm_copy(false, FirewallBackendKind::Ufw, 9000, "UDP", UiLocale::ZhCn);
-    let none_deny_zh =
-        rule_confirm_copy(false, FirewallBackendKind::None, 9000, "UDP", UiLocale::ZhCn);
-    assert_ne!(fw_deny_zh.0, ufw_deny_zh.0);
-    assert_eq!(ufw_deny_zh.0, none_deny_zh.0);
-}
-
-#[test]
 fn parse_firewall_port_input_covers_bounds_malformed_and_localized_messages() {
     let cases: [PortParseCase<'_>; 18] = [
         ("", Err(FirewallPortInputError::Empty)),
-        ("   \t\r\n\u{00A0}\u{3000}  ", Err(FirewallPortInputError::Empty)),
+        (
+            "   \t\r\n\u{00A0}\u{3000}  ",
+            Err(FirewallPortInputError::Empty),
+        ),
         ("1", Ok(1)),
         ("65535", Ok(65535)),
         ("  443  ", Ok(443)),
@@ -314,7 +235,10 @@ fn parse_firewall_port_input_covers_bounds_malformed_and_localized_messages() {
         ("80\n90", Err(FirewallPortInputError::InvalidSyntax)),
         // Strict ASCII digits only: reject leading `'+'` and classify numeric overflow as `OutOfRange`.
         ("+80", Err(FirewallPortInputError::InvalidSyntax)),
-        ("99999999999999999999", Err(FirewallPortInputError::OutOfRange)),
+        (
+            "99999999999999999999",
+            Err(FirewallPortInputError::OutOfRange),
+        ),
     ];
     for (raw, expected) in cases {
         assert_eq!(parse_firewall_port_input(raw), expected, "input={raw:?}");
@@ -346,7 +270,10 @@ fn endpoint_and_owner_formatters_are_bounded_and_bidi_safe() {
         process_name: "evil\tproc\u{2066}\x07\nname".to_string(),
         pid: Some(77),
     };
-    let ep = sanitize_display_text(&format_listening_endpoint(&info), MAX_ENDPOINT_DISPLAY_CHARS);
+    let ep = sanitize_display_text(
+        &format_listening_endpoint(&info),
+        MAX_ENDPOINT_DISPLAY_CHARS,
+    );
     assert_eq!(ep, "0.0.0.0 :8443");
     assert_clean_single_line(&ep);
 
@@ -370,13 +297,20 @@ fn endpoint_and_owner_formatters_are_bounded_and_bidi_safe() {
         local_addr: "a".repeat(200),
         ..info.clone()
     };
-    let bounded_ep =
-        sanitize_display_text(&format_listening_endpoint(&long_ep), MAX_ENDPOINT_DISPLAY_CHARS);
+    let bounded_ep = sanitize_display_text(
+        &format_listening_endpoint(&long_ep),
+        MAX_ENDPOINT_DISPLAY_CHARS,
+    );
     assert_eq!(bounded_ep.chars().count(), MAX_ENDPOINT_DISPLAY_CHARS);
     assert!(bounded_ep.ends_with('…'));
 
     let owner_cases: [OwnerCase<'_>; 5] = [
-        ("evil\tproc\u{2066}\x07\nname", Some(77), true, "evil proc name · PID 77"),
+        (
+            "evil\tproc\u{2066}\x07\nname",
+            Some(77),
+            true,
+            "evil proc name · PID 77",
+        ),
         ("sshd", None, true, "sshd"),
         ("", Some(42), true, "PID 42"),
         ("   \t\r\n  ", Some(99), true, "PID 99"),
@@ -437,7 +371,14 @@ fn sort_badges_and_delete_classification_cover_all_branches() {
     sort_listening_ports(&mut ports);
     let ordered: Vec<(bool, u16, &str, &str)> = ports
         .iter()
-        .map(|p| (p.is_public_bind, p.port, p.proto.as_str(), p.local_addr.as_str()))
+        .map(|p| {
+            (
+                p.is_public_bind,
+                p.port,
+                p.proto.as_str(),
+                p.local_addr.as_str(),
+            )
+        })
         .collect();
     assert_eq!(
         ordered,
@@ -469,8 +410,18 @@ fn sort_badges_and_delete_classification_cover_all_branches() {
     }
 
     let delete_cases: [DeleteCase<'_>; 9] = [
-        (FirewallBackendKind::Ufw, Some(3), "80/tcp", FirewallRuleDeleteKind::Ufw(3)),
-        (FirewallBackendKind::Ufw, None, "80/tcp", FirewallRuleDeleteKind::None),
+        (
+            FirewallBackendKind::Ufw,
+            Some(3),
+            "80/tcp",
+            FirewallRuleDeleteKind::Ufw(3),
+        ),
+        (
+            FirewallBackendKind::Ufw,
+            None,
+            "80/tcp",
+            FirewallRuleDeleteKind::None,
+        ),
         (
             FirewallBackendKind::Firewalld,
             None,
@@ -507,7 +458,12 @@ fn sort_badges_and_delete_classification_cover_all_branches() {
             "\u{202E}80/tcp",
             FirewallRuleDeleteKind::FirewalldUnsupported,
         ),
-        (FirewallBackendKind::None, Some(1), "80/tcp", FirewallRuleDeleteKind::None),
+        (
+            FirewallBackendKind::None,
+            Some(1),
+            "80/tcp",
+            FirewallRuleDeleteKind::None,
+        ),
     ];
     for (backend, rule_num, target, expected) in delete_cases {
         let rule = FirewallPortRule {

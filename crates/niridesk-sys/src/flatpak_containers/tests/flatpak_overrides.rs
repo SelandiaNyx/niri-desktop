@@ -176,8 +176,14 @@ fn flatpak_override_args_and_launch_spec_honor_systemd_run_and_fallback() {
     perms.set_mode(0o755);
     fs::set_permissions(&systemd_run, perms).unwrap();
 
+    let mut apps = parse_flatpak_list_output(
+        "org.mozilla.firefox\tFirefox\t1.0\tstable\tflathub\tsystem (extra)\t1 MB\tx86_64\tabcdef012345",
+    );
+    let app = apps.pop().unwrap();
+    let commit = format!("abcdef012345{}", "a".repeat(52));
+    let pin = format!("--commit={commit}");
     let scoped = build_flatpak_launch_spec(
-        "org.mozilla.firefox",
+        &app, &commit,
         Some(tmp.as_os_str()),
         true,
     )
@@ -197,19 +203,21 @@ fn flatpak_override_args_and_launch_spec_honor_systemd_run_and_fallback() {
             "--",
             "flatpak",
             "run",
-            "org.mozilla.firefox"
+            "--installation=extra",
+            &pin,
+            "app/org.mozilla.firefox/x86_64/stable"
         ]
     );
 
     let fallback = build_flatpak_launch_spec(
-        "org.mozilla.firefox",
+        &app, &commit,
         Some(tmp.as_os_str()),
         false,
     )
     .unwrap();
     assert!(!fallback.use_systemd_scope);
     assert_eq!(fallback.program, "flatpak");
-    assert_eq!(fallback.args, vec!["run", "org.mozilla.firefox"]);
+    assert_eq!(fallback.args, vec!["run", "--installation=extra", &pin, "app/org.mozilla.firefox/x86_64/stable"]);
 
     let wd_scoped = build_waydroid_launch_spec(
         "com.bilibili.azurlane",

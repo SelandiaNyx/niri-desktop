@@ -121,26 +121,23 @@ fn docker_permission_denied_detection_and_empty_messages_are_pure() {
         let daemon_down = empty_containers_message(&stopped_docker, true, false, loc);
         let none_found = empty_containers_message(&empty_ready, true, false, loc);
 
-        assert_eq!(none_inst, none_inst_ro);
-        for msg in [probing, none_inst, daemon_down, none_found] {
+        assert_ne!(none_inst, none_inst_ro);
+        for msg in [
+            probing,
+            none_inst,
+            none_inst_ro,
+            perm,
+            daemon_down,
+            none_found,
+        ] {
             assert_eq!(
                 validate_single_language_copy(loc, msg),
                 Ok(()),
                 "empty message violated {loc:?}: {msg:?}"
             );
         }
-        // Note: the pre-existing ZhCn permission-denied guidance mentions `root`, which is not
-        // yet in `ALLOWED_ZH_LATIN_PROPER_NOUNS`; keep copy exact and validate EnUs strictly.
-        if loc == UiLocale::EnUs {
-            assert_eq!(
-                validate_single_language_copy(loc, perm),
-                Ok(()),
-                "empty message violated {loc:?}: {perm:?}"
-            );
-        } else {
-            assert!(perm.contains("/var/run/docker.sock"));
-            assert!(perm.contains("Podman"));
-        }
+        assert!(!perm.contains("/var/run/"));
+        assert!(!perm.contains("docker group"));
         assert_ne!(probing, none_inst);
         assert_ne!(perm, daemon_down);
         assert_ne!(daemon_down, none_found);
@@ -195,9 +192,15 @@ fn sanitize_container_display_text_truncates_scalar_safely_with_ellipsis() {
     assert_eq!(sanitize_container_display_text("abc", 0), "");
     assert_eq!(sanitize_container_display_text("abc", 1), "…");
     assert_eq!(sanitize_container_display_text("alpha", 5), "alpha");
-    assert_eq!(sanitize_container_display_text("alpha   \u{202E}\x07", 5), "alpha");
+    assert_eq!(
+        sanitize_container_display_text("alpha   \u{202E}\x07", 5),
+        "alpha"
+    );
     assert_eq!(sanitize_container_display_text("alpha beta", 7), "alpha…");
-    assert_eq!(sanitize_container_display_text("你好世界测试", 4), "你好世…");
+    assert_eq!(
+        sanitize_container_display_text("你好世界测试", 4),
+        "你好世…"
+    );
 }
 
 #[test]
@@ -325,7 +328,9 @@ fn empty_containers_message_precedence_and_permission_edge_cases() {
         docker_error: Some(String::new()),
         ..LiveContainersReport::default()
     };
-    assert!(!is_docker_permission_denied(&LiveContainersReport::default()));
+    assert!(!is_docker_permission_denied(
+        &LiveContainersReport::default()
+    ));
     assert!(!is_docker_permission_denied(&empty_err));
 
     let upper_perm = LiveContainersReport {
@@ -392,7 +397,8 @@ fn empty_containers_message_precedence_and_permission_edge_cases() {
         let perm_ro = empty_containers_message(&upper_perm, false, true, loc);
         assert_ne!(probing, perm_ro);
 
-        let none_inst = empty_containers_message(&LiveContainersReport::default(), true, false, loc);
+        let none_inst =
+            empty_containers_message(&LiveContainersReport::default(), true, false, loc);
         let daemon_down = empty_containers_message(&missing_sock, true, false, loc);
         let generic_podman_up = empty_containers_message(&docker_down_podman_up, true, false, loc);
         let perm_ignored_when_podman_up =
@@ -408,7 +414,10 @@ fn empty_containers_message_precedence_and_permission_edge_cases() {
         assert_ne!(podman_down, daemon_down);
         assert_ne!(podman_down, none_inst);
         assert_ne!(daemon_down, perm_ro);
-        assert_eq!(validate_single_language_copy(loc, generic_podman_up), Ok(()));
+        assert_eq!(
+            validate_single_language_copy(loc, generic_podman_up),
+            Ok(())
+        );
         assert_eq!(validate_single_language_copy(loc, podman_down), Ok(()));
         assert_eq!(validate_single_language_copy(loc, daemon_down), Ok(()));
         assert_eq!(validate_single_language_copy(loc, none_inst), Ok(()));
@@ -425,7 +434,11 @@ fn has_running_container_handles_all_states_and_mixed_lists() {
     assert!(!has_running_container(std::slice::from_ref(&paused)));
     assert!(!has_running_container(std::slice::from_ref(&exited)));
     assert!(!has_running_container(std::slice::from_ref(&other)));
-    assert!(!has_running_container(&[paused.clone(), exited.clone(), other.clone()]));
+    assert!(!has_running_container(&[
+        paused.clone(),
+        exited.clone(),
+        other.clone()
+    ]));
     assert!(has_running_container(&[paused, exited, other, running]));
 }
 
@@ -435,7 +448,10 @@ fn sanitize_strips_all_17_bidi_all_65_controls_and_all_18_unicode_ws() {
     let mut all_bidi_dirty = String::from("a");
     for ch in ALL_17_BIDI_CHARS {
         all_bidi_dirty.push(ch);
-        assert_eq!(sanitize_container_display_text(&format!("x{ch}y"), 16), "xy");
+        assert_eq!(
+            sanitize_container_display_text(&format!("x{ch}y"), 16),
+            "xy"
+        );
     }
     all_bidi_dirty.push('b');
     assert_eq!(sanitize_container_display_text(&all_bidi_dirty, 32), "ab");
@@ -462,17 +478,35 @@ fn sanitize_strips_all_17_bidi_all_65_controls_and_all_18_unicode_ws() {
     assert_eq!((ws_ctrl_count, non_ws_ctrl_count), (6, 59));
 
     // ANSI CSI, unterminated CSI, OSC (BEL & ST), DCS/APC/PM/SOS, and standalone ESC.
-    assert_eq!(sanitize_container_display_text("\x1b[31;1mred\x1b[0m", 32), "red");
+    assert_eq!(
+        sanitize_container_display_text("\x1b[31;1mred\x1b[0m", 32),
+        "red"
+    );
     assert_eq!(sanitize_container_display_text("pre\x1b[31", 32), "pre");
-    assert_eq!(sanitize_container_display_text("\x1b]0;title\x07ok", 32), "ok");
-    assert_eq!(sanitize_container_display_text("\x1b]0;title\x1b\\ok", 32), "ok");
-    assert_eq!(sanitize_container_display_text("\x1bPdcs\x1b\\\x1b_apc\x07ok", 32), "ok");
-    assert_eq!(sanitize_container_display_text("\x1b^pm\x07\x1bXsos\x1b\\ok", 32), "ok");
+    assert_eq!(
+        sanitize_container_display_text("\x1b]0;title\x07ok", 32),
+        "ok"
+    );
+    assert_eq!(
+        sanitize_container_display_text("\x1b]0;title\x1b\\ok", 32),
+        "ok"
+    );
+    assert_eq!(
+        sanitize_container_display_text("\x1bPdcs\x1b\\\x1b_apc\x07ok", 32),
+        "ok"
+    );
+    assert_eq!(
+        sanitize_container_display_text("\x1b^pm\x07\x1bXsos\x1b\\ok", 32),
+        "ok"
+    );
     assert_eq!(sanitize_container_display_text("a\x1b7b", 32), "a7b");
 
     // All 18 non-control Unicode whitespace chars collapse to ASCII space and trim edges.
     for ws in ALL_18_UNICODE_WS {
-        assert_eq!(sanitize_container_display_text(&format!("{ws}foo{ws}{ws}bar{ws}"), 32), "foo bar");
+        assert_eq!(
+            sanitize_container_display_text(&format!("{ws}foo{ws}{ws}bar{ws}"), 32),
+            "foo bar"
+        );
     }
     assert_eq!(
         sanitize_container_display_text("a\u{00A0}\u{202E}\u{200B}\r\n\t\u{3000}b", 32),
@@ -502,13 +536,19 @@ fn sanitize_scan_byte_bound_and_overflow_saturation() {
     assert_eq!(sanitize_container_display_text(&ansi_edge, 8), "aaaaaaa…");
 
     // Saturation check: `max_chars = usize::MAX` must not overflow or over-allocate.
-    assert_eq!(sanitize_container_display_text("hello world", usize::MAX), "hello world");
+    assert_eq!(
+        sanitize_container_display_text("hello world", usize::MAX),
+        "hello world"
+    );
 
     // Tight scalar caps with spaces at the cut point.
     assert_eq!(sanitize_container_display_text("a   b", 2), "a…");
     assert_eq!(sanitize_container_display_text("a b", 3), "a b");
     assert_eq!(sanitize_container_display_text("a b c", 4), "a b…");
-    assert_eq!(sanitize_container_display_text("alpha \u{200B}b", 6), "alpha…");
+    assert_eq!(
+        sanitize_container_display_text("alpha \u{200B}b", 6),
+        "alpha…"
+    );
     let emoji_long = "🦀🚀✨🔥🎯💎";
     let emoji_cut = sanitize_container_display_text(emoji_long, 4);
     assert_eq!(emoji_cut, "🦀🚀✨…");
@@ -519,10 +559,22 @@ fn sanitize_scan_byte_bound_and_overflow_saturation() {
 fn format_short_id_name_and_meta_cover_caps_and_all_blank_segments() {
     // ID > 64 chars sanitizes to 64 then slices to 12 without ellipsis.
     assert_eq!(format_short_container_id(&"a".repeat(80)), "aaaaaaaaaaaa");
-    assert_eq!(format_short_container_id(&"中".repeat(14)).chars().count(), 12);
-    assert_eq!(format_short_container_id("abcdef01234\x1b[31m\x075"), "abcdef012345");
-    assert_eq!(format_short_container_id("abcdef01234\u{00A0}x"), "abcdef01234");
-    assert_eq!(format_short_container_id("\u{200B}\u{2060}\x1b[31m\x00"), "");
+    assert_eq!(
+        format_short_container_id(&"中".repeat(14)).chars().count(),
+        12
+    );
+    assert_eq!(
+        format_short_container_id("abcdef01234\x1b[31m\x075"),
+        "abcdef012345"
+    );
+    assert_eq!(
+        format_short_container_id("abcdef01234\u{00A0}x"),
+        "abcdef01234"
+    );
+    assert_eq!(
+        format_short_container_id("\u{200B}\u{2060}\x1b[31m\x00"),
+        ""
+    );
 
     // Name cap: 128 exact vs 129 truncated.
     let name_128 = "n".repeat(128);

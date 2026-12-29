@@ -1,250 +1,347 @@
-//! Async runtime probes, sandbox override mutations, detached launch, update, and uninstall
-//! operations for Flatpak applications.
-//!
-//! - **Owns**: `probe_flatpak_apps`, `probe_flatpak_permissions`, `set_flatpak_permission`,
-//!   `reset_flatpak_overrides`, `launch_flatpak_app`, `update_all_flatpaks`, and
-//!   `uninstall_flatpak_app`.
-//! - **Does NOT own**: Pure data structures (`types.rs`) or keyfile/CLI parsing (`parse.rs`).
-//! - **Safety & degradation boundaries**: All subprocesses execute via `run_cmd_captured` with
-//!   explicit timeouts and `kill_on_drop(true)`; missing `flatpak` degrades cleanly; system-scope
-//!   Polkit cancellations map to `SystemOpsError::PermissionDenied`.
+//! Flatpak review and execution workflow. All work is dispatched off GTK.
+//! The confirmation binds an installation, full app ref, commit and peer
+//! inventory. Only the final user override is shared by app ID. Effects are
+//! read back through Flatpak instead of inferred from process exit status.
 
-use std::env;
+use std::collections::BTreeSet;
+use std::time::Duration;
 
-use crate::system_ops::{SystemOpsError, command_in_path};
-
-use super::super::common::{
-    CapturedOutput, FLATPAK_MUTATE_TIMEOUT, OVERRIDE_TIMEOUT, PROBE_TIMEOUT,
-    executable_in_search_path, is_polkit_auth_denial, run_cmd_captured, sanitize_terminal_text,
-    spawn_detached_with_reaper, user_systemd_is_active, validate_flatpak_app_id,
+use super::parse::{catalog, parse_flatpak_permissions};
+use super::store::{Snapshot, Store};
+use super::transport::{Cli, Transport, system_path};
+use super::types::is_hash;
+use super::{
+    FlatpakAction as Action, FlatpakAppInfo as App, FlatpakAppsReport as Report,
+    FlatpakError as Error, FlatpakOutcome as Outcome, FlatpakPermissions as Permissions,
+    FlatpakScope as Scope, build_flatpak_launch_spec, keyfile,
 };
-use super::parse::{
-    build_flatpak_launch_spec, build_flatpak_override_args, parse_flatpak_list_output,
-    parse_flatpak_permissions,
-};
-use super::types::{FlatpakAppsReport, FlatpakPermission, FlatpakPermissions, FlatpakScope};
 
-fn require_flatpak_in_path() -> Result<(), SystemOpsError> {
-    if !command_in_path("flatpak") {
-        return Err(SystemOpsError::CommandFailed(
-            "flatpak binary is not installed".into(),
-        ));
-    }
-    Ok(())
+const LIST: &str = "--columns=application,name,version,branch,origin,installation,size,arch,active";
+const PS: &str = "--columns=instance,application,arch,branch,commit";
+
+/// Immutable evidence from fresh, scoped probes. Never log the private file
+/// snapshot. The UI gets a sanitized, environment-free view of the settings.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FlatpakReview {
+    app: App,
+    peers: Vec<App>,
+    commit: String,
+    permissions: Permissions,
+    snapshot: Result<Snapshot, Error>,
+    editable: bool,
+    can_reset: bool,
+    undo: Option<bool>,
 }
 
-fn check_flatpak_error(
-    out: &CapturedOutput,
-    fallback_msg: String,
-    map_polkit: bool,
-) -> Result<(), SystemOpsError> {
-    if out.success {
-        return Ok(());
+impl FlatpakReview {
+    pub fn app(&self) -> &App {
+        &self.app
     }
-    let detail = sanitize_terminal_text(&out.stderr).trim().to_string();
-    if map_polkit && is_polkit_auth_denial(out.code, &detail) {
-        return Err(SystemOpsError::PermissionDenied(
-            "Flatpak system authorization cancelled or denied".into(),
-        ));
+    pub fn peers(&self) -> &[App] {
+        &self.peers
     }
-    Err(SystemOpsError::CommandFailed(if detail.is_empty() {
-        fallback_msg
-    } else {
-        detail
-    }))
+    pub fn permissions(&self) -> &Permissions {
+        &self.permissions
+    }
+    pub fn editable(&self) -> bool {
+        self.editable
+    }
+    pub fn can_reset(&self) -> bool {
+        self.can_reset
+    }
+    /// Some(false) means undo, Some(true) redo.
+    pub fn undo_is_redo(&self) -> Option<bool> {
+        self.undo
+    }
 }
 
-/// Probe all installed user & system Flatpak applications.
-/// Returns `flatpak_installed: false` cleanly when `flatpak` is not present.
-pub async fn probe_flatpak_apps() -> FlatpakAppsReport {
-    if !command_in_path("flatpak") {
-        return FlatpakAppsReport::default();
-    }
+async fn list(io: &impl Transport) -> Result<Report, Error> {
+    let raw = io
+        .query(vec!["list".into(), "--app".into(), LIST.into()])
+        .await?;
+    Ok(Report {
+        flatpak_installed: true,
+        apps: catalog(&raw)?,
+        error: None,
+    })
+}
 
-    let args = vec![
-        "list".to_string(),
-        "--app".to_string(),
-        "--columns=application,name,version,branch,origin,installation,size".to_string(),
-    ];
-    match run_cmd_captured("flatpak", &args, PROBE_TIMEOUT, "flatpak list").await {
-        Ok(out) if out.success => FlatpakAppsReport {
+pub async fn probe_flatpak_apps() -> Report {
+    let result = match Cli::new() {
+        Ok(io) => list(&io).await,
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(report) => report,
+        Err(Error::Missing) => Report::default(),
+        Err(e) => Report {
             flatpak_installed: true,
-            apps: parse_flatpak_list_output(&out.stdout),
-            error: None,
+            error: Some(format!("{e:?}")),
+            apps: Vec::new(),
         },
-        Ok(out) => {
-            let err = sanitize_terminal_text(&out.stderr).trim().to_string();
-            FlatpakAppsReport {
-                flatpak_installed: true,
-                apps: Vec::new(),
-                error: Some(if err.is_empty() {
-                    format!("flatpak list exited with status {}", out.code)
-                } else {
-                    err
-                }),
+    }
+}
+
+fn safe_display(raw: &str) -> String {
+    let mut visible = false;
+    raw.lines()
+        .filter(|line| {
+            let t = line.trim();
+            if t.starts_with('[') {
+                visible = matches!(
+                    t,
+                    "[Context]" | "[Session Bus Policy]" | "[System Bus Policy]" | "[USB Devices]"
+                );
+            }
+            visible && !t.starts_with('#')
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn selection(app: &App, report: Report) -> Result<Vec<App>, Error> {
+    let peers: Vec<_> = report
+        .apps
+        .into_iter()
+        .filter(|a| a.app_id == app.app_id)
+        .collect();
+    if !peers.contains(app) {
+        return Err(Error::Changed);
+    }
+    Ok(peers)
+}
+
+async fn inspect(io: &impl Transport, store: &Store, app: &App) -> Result<FlatpakReview, Error> {
+    app.check()?;
+    let peers = selection(app, list(io).await?)?;
+    let snapshot = store.snapshot(app, &peers);
+    let full = app.full_ref();
+    let args = vec![
+        "info".into(),
+        app.scope.as_flag().ok_or(Error::Unsupported)?,
+        "--show-ref".into(),
+        "--show-commit".into(),
+        "--show-permissions".into(),
+        "--".into(),
+        full.clone(),
+    ];
+    let raw = io.query(args).await?;
+    let (header, info) = raw.split_once('\n').ok_or(Error::Unsupported)?;
+    let (reference, commit) = header.split_once(' ').ok_or(Error::Unsupported)?;
+    if reference != full || !is_hash(commit, 64) || !commit.starts_with(&app.active) {
+        return Err(Error::Changed);
+    }
+    if !info.is_empty() && !info.trim_start().starts_with('[') {
+        return Err(Error::Unsupported);
+    }
+    if snapshot != store.snapshot(app, &peers) {
+        return Err(Error::Changed);
+    }
+    // --show-permissions already includes system, global and app overrides.
+    // Reapplying user text here would lose negations and host reset semantics.
+    let mut permissions = parse_flatpak_permissions(&app.app_id, info, "");
+    permissions.raw_effective = safe_display(&permissions.raw_effective);
+    let mut editable = false;
+    let mut can_reset = false;
+    let mut undo = None;
+    if let Ok(file) = &snapshot {
+        let custom = parse_flatpak_permissions(&app.app_id, "", file.text());
+        permissions.has_user_overrides = custom.has_user_overrides;
+        permissions.raw_overrides = safe_display(&custom.raw_overrides);
+        // An unknown peer participates in shared overrides even if we
+        // cannot address it. Keep that app's per-user editor read-only.
+        if peers.iter().all(|peer| peer.check().is_ok())
+            && let Ok(reset) = keyfile::patch(file.text(), None)
+        {
+            editable = true;
+            can_reset = reset != file.text();
+            undo = file.undo();
+        }
+    }
+    Ok(FlatpakReview {
+        app: app.clone(),
+        peers,
+        commit: commit.into(),
+        permissions,
+        snapshot,
+        editable,
+        can_reset,
+        undo,
+    })
+}
+
+pub async fn probe_flatpak_permissions(app: &App) -> Result<FlatpakReview, Error> {
+    let io = Cli::new()?;
+    inspect(&io, &io.store, app).await
+}
+
+async fn edit(
+    io: &impl Transport,
+    store: &Store,
+    review: &FlatpakReview,
+    action: Action,
+) -> Result<Outcome, Error> {
+    if !review.editable {
+        return Err(Error::UnsafeOverride);
+    }
+    if let Action::Set(perm, allow) = action
+        && (review.permissions.inherited(perm) || review.permissions.value(perm) == allow)
+    {
+        return Err(Error::Unsupported);
+    }
+    if action == Action::Reset && !review.can_reset {
+        return Err(Error::Unsupported);
+    }
+    let snapshot = review.snapshot.as_ref().map_err(|e| *e)?;
+    let tx = store.apply(snapshot, action)?;
+    let readback = inspect(io, store, &review.app).await;
+    if let Ok(after) = readback
+        && after.commit == review.commit
+        && after.snapshot.as_ref() == Ok(&tx.after)
+        && tx.check_dirs().is_ok()
+        && !matches!(action,Action::Set(perm,allow) if after.permissions.value(perm)!=allow)
+    {
+        return Ok(Outcome::Permissions(Box::new(after)));
+    }
+    tx.rollback().map_err(|_| Error::Readback)?;
+    Err(Error::RolledBack)
+}
+
+async fn instances(io: &impl Transport, app: &App) -> Result<BTreeSet<String>, Error> {
+    let raw = io.query(vec!["ps".into(), PS.into()]).await?;
+    let mut found = BTreeSet::new();
+    for row in raw.lines().filter(|s| !s.is_empty()) {
+        let cols: Vec<_> = row.splitn(6, '\t').collect();
+        let [instance, id, arch, branch, active] = cols.as_slice() else {
+            return Err(Error::Unsupported);
+        };
+        if *id == app.app_id && *arch == app.arch && *branch == app.branch && *active == app.active
+        {
+            if instance.is_empty() || !instance.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Error::Unsupported);
+            }
+            found.insert((*instance).to_string());
+        }
+    }
+    Ok(found)
+}
+
+async fn launch(io: &impl Transport, review: &FlatpakReview) -> Result<Outcome, Error> {
+    let app = &review.app;
+    let spec = build_flatpak_launch_spec(app, &review.commit, Some(system_path()), io.scoped())?;
+    let before = instances(io, app).await.ok();
+    io.launch(spec)?;
+    // Single-instance applications can activate an existing window and
+    // return without a new process. ps also lacks an installation column.
+    let unique = review
+        .peers
+        .iter()
+        .filter(|p| p.full_ref() == app.full_ref() && p.active == app.active)
+        .count()
+        == 1;
+    if let Some(before) = before
+        && unique
+    {
+        for ms in [150, 400, 800] {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            let Ok(after) = instances(io, app).await else {
+                break;
+            };
+            if !after.is_subset(&before) {
+                return Ok(Outcome::Launch { new_instance: true });
             }
         }
-        Err(err) => FlatpakAppsReport {
-            flatpak_installed: true,
-            apps: Vec::new(),
-            error: Some(err.to_string()),
-        },
+    }
+    Ok(Outcome::Launch {
+        new_instance: false,
+    })
+}
+
+async fn remove(io: &impl Transport, review: &FlatpakReview) -> Result<Outcome, Error> {
+    let app = &review.app;
+    let args = vec![
+        "uninstall".into(),
+        app.scope.as_flag().ok_or(Error::Unsupported)?,
+        "--app".into(),
+        "--no-related".into(),
+        "--noninteractive".into(),
+        "-y".into(),
+        "--".into(),
+        app.full_ref(),
+    ];
+    let result = io.mutate(args, app.scope != Scope::User).await;
+    let after = list(io)
+        .await
+        .map_err(|_| result.err().unwrap_or(Error::Readback))?;
+    let unchanged = after
+        .apps
+        .iter()
+        .filter(|a| a.app_id == app.app_id)
+        .eq(review.peers.iter());
+    let removed = after
+        .apps
+        .iter()
+        .filter(|a| a.app_id == app.app_id)
+        .eq(review.peers.iter().filter(|a| *a != app));
+    match result {
+        Ok(()) if removed => Ok(Outcome::Removed(after)),
+        Err(e) if unchanged => Err(e),
+        _ => Err(Error::Readback),
     }
 }
 
-/// Probe structured sandbox permissions and per-user overrides for an installed Flatpak app.
-pub async fn probe_flatpak_permissions(app_id: &str) -> Result<FlatpakPermissions, SystemOpsError> {
-    let clean_id = validate_flatpak_app_id(app_id)?.to_string();
-    require_flatpak_in_path()?;
-
-    let info_args = vec![
-        "info".to_string(),
-        "--show-permissions".to_string(),
-        clean_id.clone(),
-    ];
-    let ovr_args = vec![
-        "override".to_string(),
-        "--user".to_string(),
-        "--show".to_string(),
-        clean_id.clone(),
-    ];
-
-    let (info_res, ovr_res) = tokio::join!(
-        run_cmd_captured("flatpak", &info_args, PROBE_TIMEOUT, "flatpak info"),
-        run_cmd_captured(
-            "flatpak",
-            &ovr_args,
-            PROBE_TIMEOUT,
-            "flatpak override --show",
-        ),
-    );
-
-    let info_out = info_res?;
-    check_flatpak_error(
-        &info_out,
-        format!("flatpak info --show-permissions failed for {clean_id}"),
-        false,
-    )?;
-
-    let ovr_text = match ovr_res {
-        Ok(o) if o.success => o.stdout,
-        _ => String::new(),
-    };
-
-    Ok(parse_flatpak_permissions(
-        &clean_id,
-        &info_out.stdout,
-        &ovr_text,
-    ))
-}
-
-/// Apply a single per-user Flatpak sandbox override (`flatpak override --user ...`, no sudo).
-pub async fn set_flatpak_permission(
-    app_id: &str,
-    perm: FlatpakPermission,
-    allow: bool,
-) -> Result<(), SystemOpsError> {
-    let args = build_flatpak_override_args(app_id, perm, allow)?;
-    require_flatpak_in_path()?;
-
-    let out = run_cmd_captured("flatpak", &args, OVERRIDE_TIMEOUT, "flatpak override").await?;
-    check_flatpak_error(
-        &out,
-        format!("flatpak override exited with status {}", out.code),
-        false,
-    )
-}
-
-/// Reset all per-user sandbox overrides for `app_id` (`flatpak override --user --reset <app_id>`).
-pub async fn reset_flatpak_overrides(app_id: &str) -> Result<(), SystemOpsError> {
-    let clean_id = validate_flatpak_app_id(app_id)?;
-    require_flatpak_in_path()?;
-
-    let args = vec![
-        "override".to_string(),
-        "--user".to_string(),
-        "--reset".to_string(),
-        clean_id.to_string(),
-    ];
-    let out = run_cmd_captured(
-        "flatpak",
-        &args,
-        OVERRIDE_TIMEOUT,
-        "flatpak override --reset",
-    )
-    .await?;
-    check_flatpak_error(
-        &out,
-        format!("flatpak override --reset exited with status {}", out.code),
-        false,
-    )
-}
-
-/// Launch a Flatpak application detached inside `app.slice` (with direct `flatpak run` fallback).
-pub fn launch_flatpak_app(app_id: &str) -> Result<u32, SystemOpsError> {
-    let env_path = env::var_os("PATH");
-    if !executable_in_search_path("flatpak", env_path.as_deref()) {
-        return Err(SystemOpsError::CommandFailed(
-            "flatpak binary is not installed".into(),
-        ));
+async fn execute(
+    io: &impl Transport,
+    store: &Store,
+    review: &FlatpakReview,
+    action: Action,
+) -> Result<Outcome, Error> {
+    if inspect(io, store, &review.app).await? != *review {
+        return Err(Error::Changed);
     }
-    let spec = build_flatpak_launch_spec(app_id, env_path.as_deref(), user_systemd_is_active())?;
-    spawn_detached_with_reaper(&spec)
+    match action {
+        Action::Launch => launch(io, review).await,
+        Action::Uninstall => remove(io, review).await,
+        _ => edit(io, store, review, action).await,
+    }
 }
 
-/// Update all installed Flatpak apps and runtimes (`flatpak update -y --noninteractive`).
-pub async fn update_all_flatpaks() -> Result<String, SystemOpsError> {
-    require_flatpak_in_path()?;
-    let args = vec![
-        "update".to_string(),
-        "-y".to_string(),
-        "--noninteractive".to_string(),
-    ];
-    let out = run_cmd_captured(
-        "flatpak",
-        &args,
-        FLATPAK_MUTATE_TIMEOUT,
-        "flatpak update",
-    )
-    .await?;
-    check_flatpak_error(
-        &out,
-        format!("flatpak update exited with status {}", out.code),
-        true,
-    )?;
-    let summary = sanitize_terminal_text(&out.stdout)
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .map(|l| l.trim().to_string())
-        .unwrap_or_else(|| "Nothing to do.".to_string());
-    Ok(summary)
+/// Only call after confirmation of the exact review used to render the UI.
+pub async fn apply_flatpak_action(
+    review: &FlatpakReview,
+    action: Action,
+) -> Result<Outcome, Error> {
+    let io = Cli::new()?;
+    execute(&io, &io.store, review, action).await
 }
 
-/// Uninstall an installed Flatpak application in its owning scope (`--user` or `--system`).
-pub async fn uninstall_flatpak_app(
-    app_id: &str,
-    scope: FlatpakScope,
-) -> Result<(), SystemOpsError> {
-    let clean_id = validate_flatpak_app_id(app_id)?;
-    require_flatpak_in_path()?;
-    let args = vec![
-        "uninstall".to_string(),
-        scope.as_flag().to_string(),
-        "-y".to_string(),
-        "--noninteractive".to_string(),
-        clean_id.to_string(),
-    ];
-    let out = run_cmd_captured(
-        "flatpak",
-        &args,
-        FLATPAK_MUTATE_TIMEOUT,
-        "flatpak uninstall",
-    )
-    .await?;
-    check_flatpak_error(
-        &out,
-        format!("flatpak uninstall exited with status {}", out.code),
-        true,
-    )
+async fn update(io: &impl Transport, report: &Report) -> Result<Report, Error> {
+    if !report.can_update() {
+        return Err(Error::Unsupported);
+    }
+    if &list(io).await? != report {
+        return Err(Error::Changed);
+    }
+    let scopes: BTreeSet<_> = report.apps.iter().map(|app| &app.scope).collect();
+    for (index, scope) in scopes.into_iter().enumerate() {
+        let args = vec![
+            "update".into(),
+            scope.as_flag().ok_or(Error::Unsupported)?,
+            "--noninteractive".into(),
+            "-y".into(),
+        ];
+        if let Err(error) = io.mutate(args, *scope != Scope::User).await {
+            return Err(if index == 0 { error } else { Error::Partial });
+        }
+    }
+    list(io).await.map_err(|_| Error::Readback)
 }
+
+/// Update apps and runtimes only in installations shown at confirmation.
+pub async fn update_all_flatpaks(report: &Report) -> Result<Report, Error> {
+    update(&Cli::new()?, report).await
+}
+
+#[cfg(test)]
+#[path = "workflow_tests.rs"]
+mod tests;

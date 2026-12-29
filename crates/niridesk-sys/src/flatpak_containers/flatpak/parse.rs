@@ -17,64 +17,66 @@ use super::super::common::{
 };
 use super::types::{FlatpakAppInfo, FlatpakPermission, FlatpakPermissions, FlatpakScope};
 
-const MAX_FLATPAK_LIST_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_FLATPAK_LIST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FLATPAK_APPS: usize = 1024;
 const MAX_OVERRIDE_DISPLAY_BYTES: usize = 64 * 1024;
 
-/// Parse `flatpak list --app --columns=application,name,version,branch,origin,installation,size`.
+/// Legacy exports may omit the last four columns. They remain displayable
+/// but cannot satisfy the strict live catalog or a deployment review.
 pub fn parse_flatpak_list_output(raw: &str) -> Vec<FlatpakAppInfo> {
+    listing(raw, false).unwrap_or_default()
+}
+
+pub(super) fn catalog(raw: &str) -> Result<Vec<FlatpakAppInfo>, super::FlatpakError> {
+    listing(raw, true).ok_or(super::FlatpakError::Unsupported)
+}
+
+fn listing(raw: &str, strict: bool) -> Option<Vec<FlatpakAppInfo>> {
     if raw.len() > MAX_FLATPAK_LIST_BYTES {
-        return Vec::new();
+        return None;
     }
     let mut apps = Vec::new();
-    for line in raw.lines() {
+    let mut seen = std::collections::HashSet::new();
+    for line in raw.lines().filter(|line| !line.trim().is_empty()) {
         if apps.len() >= MAX_FLATPAK_APPS {
+            if strict {
+                return None;
+            }
             break;
         }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.trim().is_empty() {
+        // Never interpret a malformed continuation of a name as another app.
+        let cols: Vec<&str> = line.splitn(10, '\t').collect();
+        if cols.len() < 5 || validate_flatpak_app_id(cols[0]).is_err() {
+            if strict {
+                return None;
+            }
             continue;
         }
-        let cols: Vec<&str> = trimmed.split('\t').collect();
-        if cols.len() < 5 {
-            continue;
-        }
-        let app_id = cols[0].trim();
-        if validate_flatpak_app_id(app_id).is_err() {
-            continue;
-        }
-        let raw_name = cols.get(1).map_or("", |s| s.trim());
-        let clean_name = sanitize_single_line(raw_name, 128);
-        let name = if clean_name.is_empty() {
-            app_id.to_string()
-        } else {
-            clean_name
+        let col = |n: usize| cols.get(n).copied().unwrap_or_default();
+        let name = sanitize_single_line(col(1), 128);
+        let app = FlatpakAppInfo {
+            app_id: col(0).into(),
+            name: if name.is_empty() { col(0).into() } else { name },
+            version: sanitize_single_line(col(2), 64),
+            branch: sanitize_single_line(col(3), if strict { 255 } else { 64 }),
+            origin: sanitize_single_line(col(4), 64),
+            scope: FlatpakScope::from_installation(if strict { col(5) } else { col(5).trim() }),
+            size: sanitize_single_line(col(6), 64),
+            arch: sanitize_single_line(col(7), 64),
+            active: sanitize_single_line(col(8), 12),
         };
-        let version = cols
-            .get(2)
-            .map_or_else(String::new, |s| sanitize_single_line(s, 64));
-        let branch = cols
-            .get(3)
-            .map_or_else(String::new, |s| sanitize_single_line(s, 64));
-        let origin = cols
-            .get(4)
-            .map_or_else(String::new, |s| sanitize_single_line(s, 64));
-        let scope = cols
-            .get(5)
-            .map_or(FlatpakScope::System, |s| FlatpakScope::from_installation(s));
-        let size = cols
-            .get(6)
-            .map_or_else(String::new, |s| sanitize_single_line(s, 64));
-
-        apps.push(FlatpakAppInfo {
-            app_id: app_id.to_string(),
-            name,
-            version,
-            branch,
-            origin,
-            scope,
-            size,
-        });
+        if strict
+            && (cols.len() != 9
+                || app.branch != col(3)
+                || app.arch != col(7)
+                || app.active != col(8)
+                || !app.valid_ref()
+                || (app.scope != FlatpakScope::Unknown
+                    && !seen.insert((app.scope.clone(), app.full_ref()))))
+        {
+            return None;
+        }
+        apps.push(app);
     }
     apps.sort_by(|a, b| {
         a.name
@@ -82,8 +84,10 @@ pub fn parse_flatpak_list_output(raw: &str) -> Vec<FlatpakAppInfo> {
             .cmp(&b.name.to_lowercase())
             .then_with(|| a.app_id.cmp(&b.app_id))
             .then_with(|| a.scope.cmp(&b.scope))
+            .then_with(|| a.branch.cmp(&b.branch))
+            .then_with(|| a.arch.cmp(&b.arch))
     });
-    apps
+    Some(apps)
 }
 
 #[derive(Default)]
@@ -99,6 +103,8 @@ struct ContextPermAccum {
     bluetooth: bool,
     fs_home: bool,
     fs_host: bool,
+    home_read_only: bool,
+    host_read_only: bool,
 }
 
 impl ContextPermAccum {
@@ -128,7 +134,10 @@ impl ContextPermAccum {
                 continue;
             };
             let key = key.trim().to_ascii_lowercase();
-            for raw_tok in val.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            for raw_tok in super::keyfile::tokens(val)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 let (allow, token) = match raw_tok.strip_prefix('!') {
                     Some(rest) => (false, rest.trim()),
                     None => (true, raw_tok),
@@ -164,8 +173,10 @@ impl ContextPermAccum {
                         let base = token.split(':').next().unwrap_or(token).trim();
                         if base.eq_ignore_ascii_case("home") {
                             self.fs_home = allow;
+                            self.home_read_only = allow && token.ends_with(":ro");
                         } else if base.eq_ignore_ascii_case("host") {
                             self.fs_host = allow;
+                            self.host_read_only = allow && token.ends_with(":ro");
                         }
                     }
                     _ => {}
@@ -175,10 +186,8 @@ impl ContextPermAccum {
     }
 }
 
-/// Parse `flatpak info --show-permissions <app_id>` layered with `flatpak override --user --show <app_id>`.
-///
-/// Applying `override_text` on top of `info_text` is idempotent across Flatpak versions whether
-/// `--show-permissions` reflects base app metadata or already incorporates active user overrides.
+/// Offline layering helper. The live probe passes the already merged Flatpak
+/// info result alone and keeps the on-disk override separate for display.
 pub fn parse_flatpak_permissions(
     app_id: &str,
     info_text: &str,
@@ -214,6 +223,9 @@ pub fn parse_flatpak_permissions(
         fs_home: acc.fs_home,
         fs_host: acc.fs_host,
         has_user_overrides,
+        raw_effective: sanitize_terminal_text(info_text),
+        home_read_only: acc.home_read_only,
+        host_read_only: acc.host_read_only,
         raw_overrides: if has_user_overrides {
             sanitized_override
         } else {
@@ -260,17 +272,28 @@ pub fn build_flatpak_override_args(
     Ok(args)
 }
 
-/// Build the launch command spec for a Flatpak app (`systemd-run --user --scope --slice=app.slice`
-/// when user systemd is active, with direct `flatpak run <app_id>` fallback).
+/// Build literal arguments for the exact deployment. The transport resolves
+/// flatpak and systemd-run independently from the trusted system search path.
 pub fn build_flatpak_launch_spec(
-    app_id: &str,
+    app: &FlatpakAppInfo,
+    commit: &str,
     search_path: Option<&OsStr>,
     user_systemd_active: bool,
-) -> Result<DetachedLaunchSpec, SystemOpsError> {
-    let clean_id = validate_flatpak_app_id(app_id)?;
+) -> Result<DetachedLaunchSpec, super::FlatpakError> {
+    app.check()?;
+    if !super::types::is_hash(commit, 64) || !commit.starts_with(&app.active) {
+        return Err(super::FlatpakError::Changed);
+    }
     Ok(build_scoped_launch_spec(
         "flatpak",
-        vec!["run".to_string(), clean_id.to_string()],
+        vec![
+            "run".into(),
+            app.scope
+                .as_flag()
+                .ok_or(super::FlatpakError::Unsupported)?,
+            format!("--commit={commit}"),
+            app.full_ref(),
+        ],
         search_path,
         user_systemd_active,
     ))

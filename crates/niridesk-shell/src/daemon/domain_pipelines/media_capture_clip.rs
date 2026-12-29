@@ -184,12 +184,6 @@ pub(in crate::daemon) fn handle_app_or_clipboard_event(
 ) {
     match ev {
         UiEvent::LaunchDesktopApp { app, gpu_mode } => {
-            let _ = ShellCoordinator::set_surface_visibility(
-                rc_coord,
-                &ShellSurface::Launcher,
-                SurfaceAction::Close,
-                false,
-            );
             super::launcher::launch(rc_coord, *app, gpu_mode);
         }
         UiEvent::ActivateClipboardRow {

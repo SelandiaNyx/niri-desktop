@@ -13,9 +13,16 @@
 //!   accounts or greeter (`account_greeter`), NetworkManager DNS/WireGuard, or Studio UI panels.
 //! - **Safety & fault-isolation boundaries**: Read-only probes NEVER spawn `pkexec`.
 
+pub(super) mod environment;
 mod listening;
 mod probe_and_polkit;
 mod rules_parse;
+pub(super) mod switch;
+mod transaction;
+pub(super) mod ufw;
+
+pub use probe_and_polkit::probe_firewall_view;
+pub use transaction::{FirewallChange, FirewallIssue, FirewallScope, FirewallView};
 #[cfg(test)]
 mod tests;
 

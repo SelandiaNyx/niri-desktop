@@ -1,32 +1,27 @@
-//! Pure unit tests for `header_actions` copy formatting, badge mapping, and state predicates.
-//!
-//! - **Owns**: Display-server-free tests verifying exact `zh_CN` / `en_US` strings, badge tones,
-//!   sensitivity matrices, `Update All` eligibility, `(app_id, scope)` identity checks, and
-//!   canonical 17-char Bidi/BOM/ZWSP + control/ANSI display sanitization.
-//! - **Does NOT own**: Live GTK button rendering or Flatpak subprocess execution.
+//! Offline copy and policy tests. Identifiers remain untrusted plain text.
+//! The confirmation must show the same deployment that the user selected.
 
 use niridesk_design::{UiLocale as DesignLocale, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
-    FlatpakAppInfo, FlatpakAppsReport, FlatpakPermissions, FlatpakScope, SystemOpsError,
+    FlatpakAction as Action, FlatpakAppInfo, FlatpakAppsReport, FlatpakError as Error,
+    FlatpakPermission, FlatpakPermissions, FlatpakScope,
 };
 
-use super::action_helpers::{can_update_all, is_same_selected_app};
-use super::card::{compute_button_sensitivities, format_app_detail_line, resolve_override_badge};
-use super::launch_and_reset::{
-    format_launch_result_toast, format_reset_dialog_copy, format_reset_result_toast,
-};
-use super::uninstall::{format_uninstall_dialog_copy, format_uninstall_result_toast};
+use super::super::error_text;
+use super::card::{format_app_detail_line, resolve_override_badge};
+use super::{launch_and_reset, uninstall};
 use crate::domains::BadgeKind;
 use crate::domains::packages_security::flatpak_sandbox::helpers::{
-    MAX_FLATPAK_OVERRIDES_CHARS, sanitize_flatpak_overrides_display, sanitize_flatpak_single_line,
+    MAX_FLATPAK_OVERRIDES_CHARS, filter_flatpak_apps, same_target,
+    sanitize_flatpak_overrides_display, sanitize_flatpak_single_line,
 };
 use crate::domains::sanitize::is_bidi_or_invisible_format;
 
 const ALL_17_BIDI_CHARS: [char; 17] = [
-    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
-    '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
-    '\u{2068}', '\u{2069}', '\u{FEFF}',
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
 ];
 
 /// Canonical 18 non-ASCII, non-control Unicode whitespace scalar values (`char::is_whitespace`).
@@ -59,6 +54,8 @@ fn sample_app() -> FlatpakAppInfo {
         origin: "flathub".to_string(),
         scope: FlatpakScope::User,
         size: "120 MB".to_string(),
+        arch: "x86_64".into(),
+        active: "abcdef012345".into(),
     }
 }
 
@@ -93,21 +90,21 @@ fn format_app_detail_line_joins_non_empty_fields() {
 fn resolve_override_badge_maps_all_states_bilingually() {
     assert_eq!(
         resolve_override_badge(None, UiLocale::ZhCn),
-        (BadgeKind::Neutral, "读取中…")
+        (BadgeKind::Neutral, "仅查看")
     );
     assert_eq!(
         resolve_override_badge(None, UiLocale::EnUs),
-        (BadgeKind::Neutral, "Loading...")
+        (BadgeKind::Neutral, "View only")
     );
 
     let default_perms = FlatpakPermissions::default();
     assert_eq!(
         resolve_override_badge(Some(&default_perms), UiLocale::ZhCn),
-        (BadgeKind::Ok, "默认权限")
+        (BadgeKind::Ok, "未单独设置")
     );
     assert_eq!(
         resolve_override_badge(Some(&default_perms), UiLocale::EnUs),
-        (BadgeKind::Ok, "Default")
+        (BadgeKind::Ok, "Inherited")
     );
 
     let overridden = FlatpakPermissions {
@@ -121,186 +118,6 @@ fn resolve_override_badge_maps_all_states_bilingually() {
     assert_eq!(
         resolve_override_badge(Some(&overridden), UiLocale::EnUs),
         (BadgeKind::Warn, "Overridden")
-    );
-}
-
-#[test]
-fn compute_button_sensitivities_respects_ro_busy_and_overrides() {
-    let default_perms = FlatpakPermissions::default();
-    let overridden = FlatpakPermissions {
-        has_user_overrides: true,
-        ..default_perms.clone()
-    };
-
-    assert_eq!(
-        compute_button_sensitivities(true, false, Some(&overridden)),
-        (false, false, false)
-    );
-    assert_eq!(
-        compute_button_sensitivities(false, true, Some(&overridden)),
-        (false, false, false)
-    );
-    assert_eq!(
-        compute_button_sensitivities(false, false, None),
-        (true, false, true)
-    );
-    assert_eq!(
-        compute_button_sensitivities(false, false, Some(&default_perms)),
-        (true, false, true)
-    );
-    assert_eq!(
-        compute_button_sensitivities(false, false, Some(&overridden)),
-        (true, true, true)
-    );
-}
-
-#[test]
-fn can_update_all_and_selection_identity_behave_accurately() {
-    let empty_report = FlatpakAppsReport {
-        flatpak_installed: true,
-        apps: Vec::new(),
-        error: None,
-    };
-    let populated = FlatpakAppsReport {
-        flatpak_installed: true,
-        apps: vec![sample_app()],
-        error: None,
-    };
-    let missing = FlatpakAppsReport {
-        flatpak_installed: false,
-        apps: vec![sample_app()],
-        error: None,
-    };
-
-    assert!(!can_update_all(true, &populated));
-    assert!(!can_update_all(false, &empty_report));
-    assert!(!can_update_all(false, &missing));
-    assert!(can_update_all(false, &populated));
-
-    let sel = ("org.example.Demo".to_string(), FlatpakScope::User);
-    assert!(is_same_selected_app(
-        Some(&sel),
-        "org.example.Demo",
-        FlatpakScope::User
-    ));
-    assert!(!is_same_selected_app(
-        Some(&sel),
-        "org.example.Demo",
-        FlatpakScope::System
-    ));
-    assert!(!is_same_selected_app(
-        Some(&sel),
-        "org.other.App",
-        FlatpakScope::User
-    ));
-    assert!(!is_same_selected_app(
-        None,
-        "org.example.Demo",
-        FlatpakScope::User
-    ));
-}
-
-#[test]
-fn launch_reset_and_uninstall_copy_match_bilingual_contract() {
-    let cmd_err = SystemOpsError::CommandFailed("boom".to_string());
-    let denied = SystemOpsError::PermissionDenied("cancelled".to_string());
-
-    assert_eq!(
-        format_launch_result_toast("Demo App", None, UiLocale::ZhCn),
-        "已启动 Flatpak 应用：Demo App"
-    );
-    assert_eq!(
-        format_launch_result_toast("Demo App", None, UiLocale::EnUs),
-        "Launched Demo App"
-    );
-    assert_eq!(
-        format_launch_result_toast("Demo App", Some(&cmd_err), UiLocale::ZhCn),
-        format!("启动失败：{cmd_err}")
-    );
-    assert_eq!(
-        format_launch_result_toast("Demo App", Some(&cmd_err), UiLocale::EnUs),
-        format!("Launch failed: {cmd_err}")
-    );
-
-    assert_eq!(
-        format_reset_dialog_copy("Demo App", "org.example.Demo", UiLocale::ZhCn),
-        (
-            "重置 Demo App 的沙盒权限覆写？".to_string(),
-            "将清除 org.example.Demo 的全部用户级沙盒覆写并恢复应用默认权限。".to_string(),
-        )
-    );
-    assert_eq!(
-        format_reset_dialog_copy("Demo App", "org.example.Demo", UiLocale::EnUs),
-        (
-            "Reset sandbox overrides for Demo App?".to_string(),
-            "Clears all user sandbox overrides for org.example.Demo and restores defaults."
-                .to_string(),
-        )
-    );
-    assert_eq!(
-        format_reset_result_toast("Demo App", None, UiLocale::ZhCn),
-        "已重置 Demo App 的用户沙盒权限"
-    );
-    assert_eq!(
-        format_reset_result_toast("Demo App", None, UiLocale::EnUs),
-        "Reset sandbox overrides for Demo App"
-    );
-    assert_eq!(
-        format_reset_result_toast("Demo App", Some(&cmd_err), UiLocale::ZhCn),
-        format!("重置权限失败：{cmd_err}")
-    );
-    assert_eq!(
-        format_reset_result_toast("Demo App", Some(&cmd_err), UiLocale::EnUs),
-        format!("Reset failed: {cmd_err}")
-    );
-
-    assert_eq!(
-        format_uninstall_dialog_copy(
-            "Demo App",
-            "org.example.Demo",
-            FlatpakScope::System,
-            UiLocale::ZhCn
-        ),
-        (
-            "卸载 Flatpak 应用 Demo App？".to_string(),
-            "将从系统范围卸载 Demo App (org.example.Demo)。".to_string(),
-        )
-    );
-    assert_eq!(
-        format_uninstall_dialog_copy(
-            "Demo App",
-            "org.example.Demo",
-            FlatpakScope::User,
-            UiLocale::EnUs
-        ),
-        (
-            "Uninstall Flatpak app Demo App?".to_string(),
-            "Uninstalls Demo App (org.example.Demo) from User scope.".to_string(),
-        )
-    );
-    assert_eq!(
-        format_uninstall_result_toast("Demo App", None, UiLocale::ZhCn),
-        "已卸载 Flatpak 应用：Demo App"
-    );
-    assert_eq!(
-        format_uninstall_result_toast("Demo App", None, UiLocale::EnUs),
-        "Uninstalled Demo App"
-    );
-    assert_eq!(
-        format_uninstall_result_toast("Demo App", Some(&denied), UiLocale::ZhCn),
-        "已取消卸载授权，应用状态未变更。"
-    );
-    assert_eq!(
-        format_uninstall_result_toast("Demo App", Some(&denied), UiLocale::EnUs),
-        "Authorization cancelled; Flatpak app unchanged."
-    );
-    assert_eq!(
-        format_uninstall_result_toast("Demo App", Some(&cmd_err), UiLocale::ZhCn),
-        format!("卸载失败：{cmd_err}")
-    );
-    assert_eq!(
-        format_uninstall_result_toast("Demo App", Some(&cmd_err), UiLocale::EnUs),
-        format!("Uninstall failed: {cmd_err}")
     );
 }
 
@@ -354,51 +171,18 @@ fn header_formatters_sanitize_hostile_metadata_and_omit_noise_only_parts() {
         origin: "flat\x1b[31mhub\x1b[0m".to_string(),
         scope: FlatpakScope::User,
         size: "120\u{00A0}MB\u{FEFF}".to_string(),
+        ..sample_app()
     };
     assert_eq!(
         format_app_detail_line(&hostile),
         "org.example.Demo App · flathub · 120 MB"
     );
 
-    let err = SystemOpsError::CommandFailed("\u{202E}boom\r\n\x07\x1b[31mfail\x1b[0m".to_string());
-    assert_eq!(
-        format_launch_result_toast(&hostile.name, None, UiLocale::EnUs),
-        "Launched Demo App"
-    );
     assert!(
-        !format_launch_result_toast(&hostile.name, Some(&err), UiLocale::ZhCn)
-            .contains(['\u{202E}', '\r', '\n', '\x07', '\x1b'])
-    );
-    assert_eq!(
-        format_reset_dialog_copy(&hostile.name, &hostile.app_id, UiLocale::EnUs),
-        (
-            "Reset sandbox overrides for Demo App?".to_string(),
-            "Clears all user sandbox overrides for org.example.Demo App and restores defaults."
-                .to_string(),
-        )
-    );
-    assert_eq!(
-        format_reset_result_toast(&hostile.name, None, UiLocale::ZhCn),
-        "已重置 Demo App 的用户沙盒权限"
-    );
-    assert_eq!(
-        format_uninstall_dialog_copy(
-            &hostile.name,
-            &hostile.app_id,
-            FlatpakScope::System,
-            UiLocale::EnUs
-        ),
-        (
-            "Uninstall Flatpak app Demo App?".to_string(),
-            "Uninstalls Demo App (org.example.Demo App) from System scope.".to_string(),
-        )
-    );
-    assert_eq!(
-        format_uninstall_result_toast(&hostile.name, None, UiLocale::ZhCn),
-        "已卸载 Flatpak 应用：Demo App"
+        !launch_and_reset::identity(&hostile, UiLocale::EnUs)
+            .contains(['\u{202E}', '\r', '\x07', '\x1b'])
     );
 }
-
 #[test]
 fn sanitizers_strip_each_of_17_bidi_and_65_controls_individually() {
     let controls = all_65_c0_del_c1_controls();
@@ -473,111 +257,117 @@ fn sanitizers_handle_all_18_unicode_ws_and_ansi_boundary_cases() {
 }
 
 #[test]
-fn header_copy_and_badges_pass_single_language_purity_and_sensitivity_matrix() {
-    let default_perms = FlatpakPermissions::default();
-    let overridden = FlatpakPermissions {
-        has_user_overrides: true,
-        ..default_perms.clone()
+fn scope_branch_and_arch_are_distinct_and_searchable() {
+    let user = sample_app();
+    let other = FlatpakAppInfo {
+        scope: FlatpakScope::Named("second-drive".into()),
+        ..user.clone()
     };
-    let perms_cases: [Option<&FlatpakPermissions>; 3] =
-        [None, Some(&default_perms), Some(&overridden)];
-    for ro in [false, true] {
-        for busy in [false, true] {
-            for perms in perms_cases {
-                let (launch, reset, uninstall) = compute_button_sensitivities(ro, busy, perms);
-                let active = !ro && !busy;
-                assert_eq!(launch, active);
-                assert_eq!(uninstall, active);
-                assert_eq!(reset, active && perms.is_some_and(|p| p.has_user_overrides));
+    let beta = FlatpakAppInfo {
+        branch: "beta".into(),
+        ..user.clone()
+    };
+    let compat = FlatpakAppInfo {
+        arch: "i386".into(),
+        ..user.clone()
+    };
+    let apps = [user.clone(), other, beta, compat];
+    for (i, query) in ["second-drive", "beta", "i386"].into_iter().enumerate() {
+        assert!(!same_target(&apps[0], &apps[i + 1]));
+        assert_eq!(filter_flatpak_apps(&apps, query)[0], &apps[i + 1]);
+    }
+    let updated = FlatpakAppInfo {
+        active: "123456789abc".into(),
+        ..user.clone()
+    };
+    assert!(same_target(&user, &updated));
+}
+
+#[test]
+fn reviewed_actions_identify_scope_and_effects_bilingually() {
+    let user = sample_app();
+    let named = FlatpakAppInfo {
+        scope: FlatpakScope::Named("secondary".into()),
+        branch: "beta".into(),
+        ..user.clone()
+    };
+    let peers = [user, named.clone()];
+    let report = FlatpakAppsReport {
+        apps: peers.to_vec(),
+        flatpak_installed: true,
+        error: None,
+    };
+    for loc in UiLocale::ALL {
+        let removal = uninstall::uninstall(&named, loc);
+        assert!(
+            removal.destructive
+                && removal.body.contains("secondary")
+                && removal.body.contains("beta")
+        );
+        assert!(uninstall::update(&report, loc).body.contains("secondary"));
+        for action in FlatpakPermission::ALL
+            .into_iter()
+            .flat_map(|perm| [Action::Set(perm, true), Action::Set(perm, false)])
+            .chain([Action::Undo, Action::Reset, Action::Launch])
+        {
+            let dialog = launch_and_reset::confirmation(&named, &peers, action, false, loc);
+            assert!(dialog.body.contains("org.example.Demo"));
+            assert!(
+                dialog.body.contains("secondary")
+                    && dialog.body.contains("beta")
+                    && dialog.body.contains("abcdef012345")
+            );
+            if action != Action::Launch {
+                assert!(dialog.body.contains("stable"))
+            }
+            for copy in [dialog.title, dialog.accept] {
+                validate_single_language_copy(to_design_locale(loc), copy).unwrap();
             }
         }
+        for value in [true, false] {
+            validate_single_language_copy(
+                to_design_locale(loc),
+                launch_and_reset::launch_message(value, loc),
+            )
+            .unwrap();
+        }
     }
+}
 
-    let noise_only = FlatpakAppInfo {
-        app_id: "\u{202E}\x07\t".to_string(),
-        name: " \u{200B} ".to_string(),
-        version: "\u{FEFF}\r\n".to_string(),
-        branch: "stable".to_string(),
-        origin: "\x1b[31m\x1b[0m".to_string(),
-        scope: FlatpakScope::User,
-        size: "\u{00A0}\u{3000}".to_string(),
+#[test]
+fn failures_never_interpolate_raw_english_stderr() {
+    use Error::*;
+    for error in [
+        Missing,
+        Unsupported,
+        Unavailable,
+        Cancelled,
+        Denied,
+        Timeout,
+        Failed,
+        Changed,
+        Busy,
+        UnsafeOverride,
+        CannotUndo,
+        Readback,
+        RolledBack,
+        Partial,
+    ] {
+        for loc in UiLocale::ALL {
+            validate_single_language_copy(to_design_locale(loc), error_text(error, loc)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn change_summary_is_derived_from_observed_values() {
+    let before = FlatpakPermissions::default();
+    let after = FlatpakPermissions {
+        network: true,
+        ..Default::default()
     };
-    assert_eq!(format_app_detail_line(&noise_only), "");
-
-    let denied = SystemOpsError::PermissionDenied("cancelled".to_string());
-    let cmd_err = SystemOpsError::CommandFailed("失败".to_string());
-    let cmd_err_en = SystemOpsError::CommandFailed("boom".to_string());
-    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
-        let d_loc = to_design_locale(loc);
-        // Use empty/locale-native placeholders for dynamic user-content fields so
-        // `validate_single_language_copy` checks the static UI copy templates.
-        let (app_name, app_id, err_ref) = match loc {
-            UiLocale::ZhCn => ("示例应用", "", &cmd_err),
-            UiLocale::EnUs => ("Demo", "org.example.Demo", &cmd_err_en),
-        };
-        for perms in perms_cases {
-            let (_, badge_text) = resolve_override_badge(perms, loc);
-            assert_eq!(validate_single_language_copy(d_loc, badge_text), Ok(()));
-        }
-        assert_eq!(
-            validate_single_language_copy(
-                d_loc,
-                &format_launch_result_toast(app_name, None, loc)
-            ),
-            Ok(())
-        );
-        // NOTE: `SystemOpsError::Display` emits English prefixes (`"command failed: ..."`),
-        // so `ZhCn` error toasts embed English `Display` text unless formatted with a localized
-        // error label; validate the static prefix in `ZhCn` and the full string in `EnUs`.
-        let launch_err = format_launch_result_toast(app_name, Some(err_ref), loc);
-        let launch_check = if loc.is_zh() {
-            launch_err.split('：').next().unwrap_or(&launch_err)
-        } else {
-            &launch_err
-        };
-        assert_eq!(validate_single_language_copy(d_loc, launch_check), Ok(()));
-        let (rh, rb) = format_reset_dialog_copy(app_name, app_id, loc);
-        assert_eq!(validate_single_language_copy(d_loc, &rh), Ok(()));
-        assert_eq!(validate_single_language_copy(d_loc, &rb), Ok(()));
-        assert_eq!(
-            validate_single_language_copy(
-                d_loc,
-                &format_reset_result_toast(app_name, None, loc)
-            ),
-            Ok(())
-        );
-        let reset_err = format_reset_result_toast(app_name, Some(err_ref), loc);
-        let reset_check = if loc.is_zh() {
-            reset_err.split('：').next().unwrap_or(&reset_err)
-        } else {
-            &reset_err
-        };
-        assert_eq!(validate_single_language_copy(d_loc, reset_check), Ok(()));
-        for scope in [FlatpakScope::User, FlatpakScope::System] {
-            let (uh, ub) = format_uninstall_dialog_copy(app_name, app_id, scope, loc);
-            assert_eq!(validate_single_language_copy(d_loc, &uh), Ok(()));
-            assert_eq!(validate_single_language_copy(d_loc, &ub), Ok(()));
-        }
-        assert_eq!(
-            validate_single_language_copy(
-                d_loc,
-                &format_uninstall_result_toast(app_name, None, loc)
-            ),
-            Ok(())
-        );
-        assert_eq!(
-            validate_single_language_copy(
-                d_loc,
-                &format_uninstall_result_toast(app_name, Some(&denied), loc)
-            ),
-            Ok(())
-        );
-        let uninstall_err = format_uninstall_result_toast(app_name, Some(err_ref), loc);
-        let uninstall_check = if loc.is_zh() {
-            uninstall_err.split('：').next().unwrap_or(&uninstall_err)
-        } else {
-            &uninstall_err
-        };
-        assert_eq!(validate_single_language_copy(d_loc, uninstall_check), Ok(()));
-    }
+    let changed = launch_and_reset::changed_permissions(Some(&before), &after, UiLocale::EnUs);
+    assert!(changed.contains("Network Access") && changed.contains("Off → On"));
+    let inherited = launch_and_reset::changed_permissions(Some(&after), &after, UiLocale::ZhCn);
+    assert!(!inherited.contains("→"));
 }

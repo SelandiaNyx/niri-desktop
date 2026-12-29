@@ -212,12 +212,21 @@ pub(super) fn wire_omniray_controllers(
                 return glib::Propagation::Proceed;
             };
             if matches!(keyval, gdk4::Key::Return | gdk4::Key::KP_Enter | gdk4::Key::space)
-                && listbox_ref.selected_row()
+                && (held.get() == Some(keycode) || listbox_ref.selected_row()
                     .and_then(|row| usize::try_from(row.index()).ok())
-                    .is_some_and(|idx| matches!(items_ref.borrow().get(idx), Some(OmniItem::Process(_))))
+                    .is_some_and(|idx| match items_ref.borrow().get(idx) {
+                        Some(OmniItem::Process(_)) => true,
+                        Some(OmniItem::App(app)) => niridesk_sys::WaydroidLaunch::requires_review(app),
+                        _ => false,
+                    }))
                 && held.replace(Some(keycode)) == Some(keycode)
             {
                 return glib::Propagation::Stop;
+            }
+            // A review page owns the keyboard while the normal card is inert.
+            // Never send a second launch through the hidden selection.
+            if !entry_ref.is_sensitive() {
+                return glib::Propagation::Proceed;
             }
             let ctrl = state.contains(gdk4::ModifierType::CONTROL_MASK);
             let shift = state.contains(gdk4::ModifierType::SHIFT_MASK);

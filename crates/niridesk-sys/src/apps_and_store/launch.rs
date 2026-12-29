@@ -3,9 +3,12 @@
 //! and report optional fallbacks. A spawn receipt identifies a request. It
 //! does not assert that an application has mapped a window or used a GPU.
 
+mod waydroid;
+
 use super::launch_spec::{build_app_launch_spec_with_gpus_and_profile, resolve_launch_program};
 use super::{AppsStoreError, DesktopAppEntry, GpuLaunchMode, scan_desktop_apps};
 use crate::{
+    WaydroidLaunch,
     app_preferences::{AppPreference as Value, PreferenceKind as Kind, launch_value},
     db::state_root_dir,
     desktop_launch,
@@ -41,10 +44,58 @@ pub fn launch_current_desktop_app(
     app: &DesktopAppEntry,
     gpu: GpuLaunchMode,
 ) -> Result<LaunchReport, LaunchError> {
+    if WaydroidLaunch::requires_review(app) {
+        return Err(LaunchError::Unavailable);
+    }
     if crate::validate_desktop_id(&app.desktop_id).is_err() || !scan_desktop_apps().contains(app) {
         return Err(LaunchError::EntryChanged);
     }
     from_settings(app, gpu, &state_root_dir()).map_err(|_| LaunchError::Unavailable)
+}
+
+struct Settings {
+    gpu: GpuLaunchMode,
+    cpus: Vec<u32>,
+    profile: AppLaunchProfile,
+    adjustments: Vec<LaunchAdjustment>,
+}
+
+impl Settings {
+    fn read(app: &DesktopAppEntry, gpu: GpuLaunchMode, state: &Path) -> Self {
+        let mut adjustments = Vec::new();
+        let read = |kind| launch_value(state, &app.desktop_id, kind);
+        let gpu = if gpu == GpuLaunchMode::Auto {
+            match read(Kind::Gpu) {
+                Ok(Value::Gpu(mode)) => mode,
+                _ => {
+                    adjustments.push(LaunchAdjustment::Gpu);
+                    GpuLaunchMode::Auto
+                }
+            }
+        } else {
+            gpu
+        };
+        let cpus = match read(Kind::Cpu) {
+            Ok(Value::Cpu(ids)) => ids,
+            _ => {
+                adjustments.push(LaunchAdjustment::Cpu);
+                Vec::new()
+            }
+        };
+        let profile = match read(Kind::Launch) {
+            Ok(Value::Launch(profile)) => profile,
+            _ => {
+                adjustments.push(LaunchAdjustment::Recipe);
+                AppLaunchProfile::default()
+            }
+        };
+        Self {
+            gpu,
+            cpus,
+            profile,
+            adjustments,
+        }
+    }
 }
 
 fn from_settings(
@@ -52,33 +103,12 @@ fn from_settings(
     gpu: GpuLaunchMode,
     state: &Path,
 ) -> Result<LaunchReport, AppsStoreError> {
-    let mut adjustments = Vec::new();
-    let read = |kind| launch_value(state, &app.desktop_id, kind);
-    let gpu = if gpu == GpuLaunchMode::Auto {
-        match read(Kind::Gpu) {
-            Ok(Value::Gpu(mode)) => mode,
-            _ => {
-                adjustments.push(LaunchAdjustment::Gpu);
-                GpuLaunchMode::Auto
-            }
-        }
-    } else {
-        gpu
-    };
-    let cpus = match read(Kind::Cpu) {
-        Ok(Value::Cpu(ids)) => ids,
-        _ => {
-            adjustments.push(LaunchAdjustment::Cpu);
-            Vec::new()
-        }
-    };
-    let profile = match read(Kind::Launch) {
-        Ok(Value::Launch(profile)) => profile,
-        _ => {
-            adjustments.push(LaunchAdjustment::Recipe);
-            AppLaunchProfile::default()
-        }
-    };
+    let Settings {
+        gpu,
+        cpus,
+        profile,
+        adjustments,
+    } = Settings::read(app, gpu, state);
     let mut report = run(app, gpu, Some(&cpus), &profile)?;
     for adjustment in adjustments {
         if !report.adjustments.contains(&adjustment) {
@@ -127,7 +157,10 @@ fn run(
     let invalid = || AppsStoreError::InvalidExec(app.desktop_id.clone());
     // Check the application's own command too. A working scope or performance
     // wrapper would otherwise make a missing executable look successful.
-    if !super::launch_spec::validate_exec_argv(&app.exec_argv) {
+    // Compatibility launch APIs cannot be used to evade Android review.
+    if WaydroidLaunch::requires_review(app)
+        || !super::launch_spec::validate_exec_argv(&app.exec_argv)
+    {
         return Err(invalid());
     }
     let entry_program = app
@@ -181,7 +214,14 @@ fn run(
         cmd.env_remove(key);
     }
     cmd.envs(spec.env_overrides).envs(spec.custom_env_overrides);
-    let mut adjustments = spec.adjustments;
+    spawn(cmd, cpus, spec.adjustments)
+}
+
+fn spawn(
+    cmd: Command,
+    cpus: Option<&[u32]>,
+    mut adjustments: Vec<LaunchAdjustment>,
+) -> Result<LaunchReport, AppsStoreError> {
     let child = desktop_launch::spawn(cmd, cpus)?;
     if child.cpu_fallback {
         adjustments.push(LaunchAdjustment::Cpu);

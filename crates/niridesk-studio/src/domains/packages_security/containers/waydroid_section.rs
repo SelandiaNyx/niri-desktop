@@ -1,358 +1,364 @@
-//! Searchable Waydroid Android apps launcher section embedded inside `"pkg-live-containers"`.
-//!
-//! - **What this file owns**: `build_render_waydroid_ui` — renders session status badge,
-//!   app count badge, filter `SearchEntry`, 2-column app flow grid, and detached `launch_waydroid_app`.
-//! - **Explicitly does NOT touch**: Docker/Podman container rows (`live_containers_card.rs`) or
-//!   Waydroid daemon Polkit start/stop (`virt_overview_card.rs`).
+//! Android launchers on the existing containers card. Use the same visible
+//! XDG desktop entries as the software library. Never call a package listing
+//! command, wake the guest or run an app when opening, refreshing or filtering.
+//! Retain search state, bound the visible grid and discard obsolete callbacks.
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+mod grid;
+mod icon;
+mod launch;
+pub(in crate::domains) use launch::wire_waydroid_launch;
+#[cfg(test)]
+mod tests;
 
+use super::super::shared::{AppControlShared, connect_debounced_search};
+use super::helpers::{RefreshHandler, RefreshRequest, format_waydroid_count_badge};
+use crate::domains::app_controls::cpu_editor::waydroid;
+use crate::domains::{
+    BadgeKind, DesktopAppIndex, DomainCoordinator, make_pill_button, set_badge_state,
+};
+use crate::runtime::StudioRuntime;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{SystemOpsError, WaydroidAppsReport, launch_waydroid_app};
-
-use super::super::shared::{AppControlShared, set_flow_children_unfocusable};
-use crate::domains::app_controls::cpu_editor::waydroid;
-use crate::domains::{
-    BadgeKind, DomainCoordinator, app_icon_widget, clear_box_children, configure_ellipsize,
-    make_pill_button, set_badge_state,
+use niridesk_sys::{
+    WaydroidMode as Mode, WaydroidSessionStatus, probe_waydroid_session_status, scan_desktop_apps,
+    waydroid_cpu::Target,
 };
-use crate::runtime::StudioRuntime;
-use niridesk_sys::waydroid_cpu::Target;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
-use super::helpers::{filter_waydroid_apps, format_waydroid_count_badge, sanitize_single_line};
+struct Pane {
+    rt: StudioRuntime,
+    coord: DomainCoordinator,
+    loc: UiLocale,
+    host: glib::WeakRef<gtk4::Box>,
+    badge: glib::WeakRef<gtk4::Label>,
+    count: glib::WeakRef<gtk4::Label>,
+    note: glib::WeakRef<gtk4::Label>,
+    cpu: glib::WeakRef<gtk4::Button>,
+    search: glib::WeakRef<gtk4::SearchEntry>,
+    grid: glib::WeakRef<gtk4::FlowBox>,
+    scroller: glib::WeakRef<gtk4::ScrolledWindow>,
+    more: glib::WeakRef<gtk4::Button>,
+    icons: Arc<tokio::sync::Semaphore>,
+    catalog: RefCell<grid::Catalog>,
+    status: RefCell<Option<WaydroidSessionStatus>>,
+    request: Cell<u64>,
+    revision: Cell<u64>,
+    shown: Cell<usize>,
+    query: RefCell<String>,
+    launching: Cell<bool>,
+}
 
-const MAX_WAYDROID_NAME_CHARS: usize = 128;
-const MAX_WAYDROID_PKG_CHARS: usize = 160;
-const MAX_WAYDROID_ERR_CHARS: usize = 240;
-
-// Single internal call site (`live_containers_card::mod`); captures 8 distinct runtime/state/widget handles in the renderer closure.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_render_waydroid_ui(
-    runtime: &StudioRuntime,
+pub(super) fn build_waydroid_section(
+    rt: &StudioRuntime,
     coord: &DomainCoordinator,
     shared: &AppControlShared,
-    waydroid_state: &Rc<RefCell<WaydroidAppsReport>>,
-    probed_once: &Rc<Cell<bool>>,
-    waydroid_query: &Rc<RefCell<String>>,
-    waydroid_section: &gtk4::Box,
+    host: &gtk4::Box,
     loc: UiLocale,
-) -> Rc<dyn Fn()> {
-    let rt_c = runtime.clone();
-    let coord_c = coord.clone();
-    let idx_ref = Rc::clone(&shared.app_index);
-    let wd_ref = Rc::clone(waydroid_state);
-    let probed_ref = Rc::clone(probed_once);
-    let q_ref = Rc::clone(waydroid_query);
-    let host = waydroid_section.downgrade();
+) -> RefreshHandler {
+    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let title = gtk4::Label::new(Some(tr(
+        loc,
+        "Waydroid 桌面启动器",
+        "Waydroid desktop launchers",
+    )));
+    title.add_css_class("nd-section-title");
+    title.set_halign(gtk4::Align::Start);
+    title.set_hexpand(true);
+    header.append(&title);
+    let badge = gtk4::Label::new(None);
+    header.append(&badge);
+    let count = gtk4::Label::new(None);
+    count.add_css_class("nd-badge");
+    count.add_css_class("nd-tabular");
+    header.append(&count);
+    // Re-indexing desktop files must never open an engine socket or perform
+    // Podman storage discovery. It has an independent, read-only refresh.
+    let reload = make_pill_button(tr(loc, "刷新", "Refresh"), false);
+    reload.set_tooltip_text(Some(tr(
+        loc,
+        "重新读取安卓桌面启动器和会话状态，不启动安卓会话。",
+        "Refresh desktop launchers and session status without starting Android.",
+    )));
+    reload.set_sensitive(!rt.read_only_mode);
+    header.append(&reload);
+    host.append(&header);
 
-    Rc::new(move || {
-        let Some(host) = host.upgrade() else {
+    let note = gtk4::Label::new(None);
+    note.add_css_class("nd-caption");
+    note.set_wrap(true);
+    note.set_xalign(0.0);
+    host.append(&note);
+
+    let cpu = waydroid::button(rt, loc, Target::Container, false);
+    cpu.set_halign(gtk4::Align::Start);
+    host.append(&cpu);
+
+    let search = gtk4::SearchEntry::builder()
+        .placeholder_text(tr(
+            loc,
+            "搜索应用名称或安卓包名…",
+            "Search by app name or Android package…",
+        ))
+        .hexpand(true)
+        .build();
+    host.append(&search);
+    let grid = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .min_children_per_line(1)
+        .max_children_per_line(2)
+        .column_spacing(8)
+        .row_spacing(8)
+        .homogeneous(true)
+        .hexpand(true)
+        .valign(gtk4::Align::Start)
+        .build();
+    let scroller = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .min_content_height(120)
+        .max_content_height(360)
+        .propagate_natural_height(true)
+        .hexpand(true)
+        .child(&grid)
+        .build();
+    host.append(&scroller);
+    let more = make_pill_button(tr(loc, "显示更多启动器", "Show more launchers"), false);
+    more.set_halign(gtk4::Align::Center);
+    host.append(&more);
+
+    let view = Rc::new(Pane {
+        rt: rt.clone(),
+        coord: coord.clone(),
+        loc,
+        host: host.downgrade(),
+        badge: badge.downgrade(),
+        count: count.downgrade(),
+        note: note.downgrade(),
+        cpu: cpu.downgrade(),
+        search: search.downgrade(),
+        grid: grid.downgrade(),
+        scroller: scroller.downgrade(),
+        more: more.downgrade(),
+        icons: Arc::new(tokio::sync::Semaphore::new(3)),
+        catalog: RefCell::default(),
+        status: RefCell::default(),
+        request: Cell::new(0),
+        revision: Cell::new(0),
+        shown: Cell::new(0),
+        query: RefCell::default(),
+        launching: Cell::new(false),
+    });
+    let weak = Rc::downgrade(&view);
+    connect_debounced_search(&search, 120, move || {
+        if let Some(view) = weak.upgrade() {
+            view.render_grid(true);
+        }
+    });
+    let weak = Rc::downgrade(&view);
+    more.connect_clicked(move |_| {
+        if let Some(view) = weak.upgrade() {
+            view.render_grid(false);
+        }
+    });
+
+    let weak = Rc::downgrade(&view);
+    reload.connect_clicked(move |_| {
+        if let Some(view) = weak.upgrade() {
+            view.refresh(RefreshRequest::Manual);
+        }
+    });
+
+    // A package refresh can replace the shared catalog while this page is
+    // hidden. A weak subscription updates only this view, never starts another
+    // discovery and never registers a second app with an invented identity.
+    let weak = Rc::downgrade(&view);
+    let update: Rc<dyn Fn()> = Rc::new(move || {
+        if let Some(view) = weak.upgrade() {
+            *view.catalog.borrow_mut() =
+                grid::Catalog::project(&view.rt.applications.apps.borrow(), loc);
+            view.render();
+        }
+    });
+    shared.library.catalog_changed.observe(&update);
+    update();
+    let lease = RefCell::new(Some(update));
+    host.connect_destroy(move |_| {
+        lease.borrow_mut().take();
+    });
+    Rc::new(move |request| view.refresh(request))
+}
+
+impl Pane {
+    fn refresh(self: &Rc<Self>, request: RefreshRequest) {
+        if self.rt.read_only_mode || self.host.upgrade().is_none() {
+            return;
+        }
+        let Some(ticket) = self.request.get().checked_add(1) else {
             return;
         };
-        clear_box_children(&host);
-        let wd = wd_ref.borrow().clone();
-        if !wd.waydroid_installed {
-            return;
-        }
-        let probed = probed_ref.get();
-
-        let waydroid_fallback_icon = idx_ref.borrow().resolve_icon_for_package("waydroid");
-
-        let hdr_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        let title_lbl = gtk4::Label::new(Some(tr(
-            loc,
-            "Waydroid Android 应用启动器",
-            "Waydroid Android Apps Launcher",
-        )));
-        title_lbl.add_css_class("nd-section-title");
-        title_lbl.set_halign(gtk4::Align::Start);
-        title_lbl.set_hexpand(true);
-        hdr_row.append(&title_lbl);
-
-        let sess_badge = gtk4::Label::new(None);
-        if !probed {
-            set_badge_state(
-                &sess_badge,
-                BadgeKind::Neutral,
-                tr(loc, "探测中…", "Probing…"),
-            );
-        } else if wd.session_status.session_running {
-            set_badge_state(
-                &sess_badge,
-                BadgeKind::Ok,
-                tr(loc, "会话运行中", "Session Running"),
-            );
-        } else {
-            set_badge_state(
-                &sess_badge,
-                BadgeKind::Neutral,
-                tr(loc, "会话已停止", "Session Stopped"),
-            );
-        }
-        hdr_row.append(&sess_badge);
-
-        let app_count_badge =
-            gtk4::Label::new(Some(&format_waydroid_count_badge(wd.apps.len(), loc)));
-        app_count_badge.add_css_class("nd-badge");
-        app_count_badge.add_css_class("nd-tabular");
-        hdr_row.append(&app_count_badge);
-        host.append(&hdr_row);
-
-        if !probed && !rt_c.read_only_mode {
-            let note = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
-            note.add_css_class("nd-inset");
-            let lbl = gtk4::Label::new(Some(tr(
-                loc,
-                "正在后台探测 Waydroid 会话与已安装 Android 应用…",
-                "Probing Waydroid session and Android apps in the background...",
-            )));
-            lbl.add_css_class("nd-caption");
-            lbl.set_halign(gtk4::Align::Start);
-            note.append(&lbl);
-            host.append(&note);
-            return;
-        }
-
-        if !wd.session_status.session_running {
-            let note = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
-            note.add_css_class("nd-inset");
-            let lbl = gtk4::Label::new(Some(tr(
-                loc,
-                "Waydroid Android 会话当前未运行；启动会话并点击刷新即可浏览与启动已安装安卓应用。",
-                "Waydroid session is stopped; start a Waydroid session and refresh to browse and launch Android apps.",
-            )));
-            lbl.add_css_class("nd-caption");
-            lbl.set_halign(gtk4::Align::Start);
-            lbl.set_wrap(true);
-            lbl.set_xalign(0.0);
-            note.append(&lbl);
-            host.append(&note);
-            return;
-        }
-
-        // The container can be scheduled even before the first app starts.
-        // Keep its scope visibly separate from the individual application tiles.
-        let live = waydroid::button(&rt_c, loc, Target::Container, false);
-        live.set_halign(gtk4::Align::Start);
-        host.append(&live);
-
-        if wd.apps.is_empty() {
-            let note = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
-            note.add_css_class("nd-inset");
-            let lbl = gtk4::Label::new(Some(tr(
-                loc,
-                "Waydroid 会话已运行，暂未检测到已安装的 Android 应用。",
-                "Waydroid session is running with no installed Android apps found.",
-            )));
-            lbl.add_css_class("nd-caption");
-            lbl.set_halign(gtk4::Align::Start);
-            lbl.set_wrap(true);
-            note.append(&lbl);
-            host.append(&note);
-            return;
-        }
-
-        let search_entry = gtk4::SearchEntry::builder()
-            .placeholder_text(tr(
-                loc,
-                "搜索 Waydroid 应用名称或包名…",
-                "Filter Waydroid apps by name or package...",
-            ))
-            .text(q_ref.borrow().as_str())
-            .hexpand(true)
-            .build();
-        host.append(&search_entry);
-
-        let flow = gtk4::FlowBox::builder()
-            .selection_mode(gtk4::SelectionMode::None)
-            .min_children_per_line(1)
-            .max_children_per_line(2)
-            .column_spacing(8)
-            .row_spacing(8)
-            .homogeneous(true)
-            .hexpand(true)
-            .valign(gtk4::Align::Start)
-            .build();
-
-        let scroller = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::Never)
-            .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .min_content_height(200)
-            .max_content_height(360)
-            .propagate_natural_height(true)
-            .hexpand(true)
-            .child(&flow)
-            .build();
-        host.append(&scroller);
-
-        let populate_wd_flow: Rc<dyn Fn()> = {
-            let wd_inner = Rc::clone(&wd_ref);
-            let q_inner = Rc::clone(&q_ref);
-            let flow_w = flow.downgrade();
-            let rt_w = rt_c.clone();
-            let coord_w = coord_c.clone();
-            let fb_icon = waydroid_fallback_icon.clone();
-
-            Rc::new(move || {
-                let Some(flow_w) = flow_w.upgrade() else {
+        self.request.set(ticket);
+        self.status.borrow_mut().take();
+        self.render();
+        let weak = Rc::downgrade(self);
+        self.coord
+            .spawn_scoped(&self.rt, probe_waydroid_session_status(), move |status| {
+                let Some(view) = weak.upgrade().filter(|v| v.request.get() == ticket) else {
                     return;
                 };
-                while let Some(c) = flow_w.first_child() {
-                    flow_w.remove(&c);
-                }
-                let report = wd_inner.borrow();
-                let q = q_inner.borrow();
-                let matches = filter_waydroid_apps(&report.apps, &q);
-                if matches.is_empty() {
-                    let empty_box = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
-                    empty_box.add_css_class("nd-inset");
-                    let lbl = gtk4::Label::new(Some(tr(
-                        loc,
-                        "未找到匹配的 Waydroid 应用。",
-                        "No matching Waydroid apps found.",
-                    )));
-                    lbl.add_css_class("nd-caption");
-                    lbl.set_halign(gtk4::Align::Start);
-                    empty_box.append(&lbl);
-                    flow_w.insert(&empty_box, -1);
-                    set_flow_children_unfocusable(&flow_w);
-                    return;
-                }
-
-                for app in matches {
-                    let tile = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                    tile.add_css_class("nd-tile");
-
-                    let icon_path_str = app.icon_path.as_deref().and_then(|p| p.to_str());
-                    let ic = app_icon_widget(icon_path_str, &fb_icon, 24);
-                    tile.append(&ic);
-
-                    let col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
-                    col.add_css_class("nd-user-content");
-                    col.set_hexpand(true);
-
-                    let display_name = sanitize_single_line(&app.name, MAX_WAYDROID_NAME_CHARS);
-                    let display_pkg =
-                        sanitize_single_line(&app.package_name, MAX_WAYDROID_PKG_CHARS);
-                    let title_text = if display_name.is_empty() {
-                        display_pkg.as_str()
-                    } else {
-                        display_name.as_str()
-                    };
-
-                    let n_lbl = gtk4::Label::new(Some(title_text));
-                    n_lbl.add_css_class("nd-row-title");
-                    n_lbl.add_css_class("nd-user-content");
-                    n_lbl.set_halign(gtk4::Align::Start);
-                    if !title_text.is_empty() {
-                        n_lbl.set_tooltip_text(Some(title_text));
-                    }
-                    configure_ellipsize(&n_lbl, 24);
-
-                    let p_lbl = gtk4::Label::new(Some(&display_pkg));
-                    p_lbl.add_css_class("nd-caption");
-                    p_lbl.add_css_class("nd-user-content");
-                    p_lbl.set_halign(gtk4::Align::Start);
-                    if !display_pkg.is_empty() {
-                        p_lbl.set_tooltip_text(Some(&display_pkg));
-                    }
-                    configure_ellipsize(&p_lbl, 30);
-
-                    col.append(&n_lbl);
-                    col.append(&p_lbl);
-                    tile.append(&col);
-
-                    if let Ok(target) = Target::package(&app.package_name) {
-                        tile.append(&waydroid::button(&rt_w, loc, target, true));
-                    }
-                    let launch_btn = make_pill_button(tr(loc, "启动", "Launch"), false);
-                    if rt_w.read_only_mode {
-                        launch_btn.set_sensitive(false);
-                        launch_btn.set_tooltip_text(Some(tr(
-                            loc,
-                            "只读预览模式",
-                            "Read-only preview",
-                        )));
-                    } else {
-                        // Keep raw package_name strictly for CLI launch; sanitize display text for toasts.
-                        let pkg = app.package_name.clone();
-                        let name_done = title_text.to_string();
-                        let rt_l = rt_w.clone();
-                        let coord_l = coord_w.clone();
-                        launch_btn.connect_clicked(move |btn| {
-                            if rt_l.read_only_mode {
-                                return;
-                            }
-                            btn.set_sensitive(false);
-                            let btn_done = btn.downgrade();
-                            let pkg_bg = pkg.clone();
-                            let name_toast = name_done.clone();
-                            let coord_done = coord_l.clone();
-                            coord_l.spawn_scoped(
-                                &rt_l,
-                                async move {
-                                    tokio::task::spawn_blocking(move || {
-                                        launch_waydroid_app(&pkg_bg)
-                                    })
-                                    .await
-                                    .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))?
-                                },
-                                move |res| {
-                                    if let Some(b) = btn_done.upgrade() {
-                                        b.set_sensitive(true);
-                                    }
-                                    match res {
-                                        Ok(_) => {
-                                            let msg = match loc {
-                                                UiLocale::ZhCn => {
-                                                    format!("已启动 Waydroid 应用：{name_toast}")
-                                                }
-                                                UiLocale::EnUs => {
-                                                    format!("Launched {name_toast}")
-                                                }
-                                            };
-                                            coord_done.toast(&msg);
-                                        }
-                                        Err(err) => {
-                                            let err_txt = sanitize_single_line(
-                                                &err.to_string(),
-                                                MAX_WAYDROID_ERR_CHARS,
-                                            );
-                                            let msg = match loc {
-                                                UiLocale::ZhCn => {
-                                                    format!("启动失败：{err_txt}")
-                                                }
-                                                UiLocale::EnUs => {
-                                                    format!("Launch failed: {err_txt}")
-                                                }
-                                            };
-                                            coord_done.toast(&msg);
-                                        }
-                                    }
-                                },
-                            );
-                        });
-                    }
-
-                    tile.append(&launch_btn);
-                    flow_w.insert(&tile, -1);
-                }
-                set_flow_children_unfocusable(&flow_w);
-            })
-        };
-
-        populate_wd_flow();
-
-        {
-            let q_s = Rc::clone(&q_ref);
-            let pop_fn = Rc::clone(&populate_wd_flow);
-            search_entry.connect_search_changed(move |entry| {
-                *q_s.borrow_mut() = entry.text().to_string();
-                pop_fn();
+                *view.status.borrow_mut() = Some(status);
+                view.render();
             });
+        if request != RefreshRequest::Manual {
+            return;
         }
-    })
+        // An explicit refresh sees new .desktop exports and updates the
+        // existing library. Its own generation rejects superseded scans.
+        let library = self.rt.applications.clone();
+        let scan = library.start_scan();
+        let feedback = self.coord.feedback();
+        let loc = self.loc;
+        self.coord.spawn_scoped(
+            &self.rt,
+            async {
+                tokio::task::spawn_blocking(|| {
+                    let apps = scan_desktop_apps();
+                    let index = DesktopAppIndex::from_apps(&apps);
+                    (apps, index)
+                })
+                .await
+            },
+            move |result| match result {
+                Ok((apps, index)) => {
+                    library.publish(scan, apps, index);
+                }
+                Err(_) => feedback.toast(tr(
+                    loc,
+                    "未能更新桌面启动器。",
+                    "Could not refresh desktop launchers.",
+                )),
+            },
+        );
+    }
+
+    fn render(self: &Rc<Self>) {
+        let (Some(host), Some(badge), Some(count), Some(note), Some(cpu)) = (
+            self.host.upgrade(),
+            self.badge.upgrade(),
+            self.count.upgrade(),
+            self.note.upgrade(),
+            self.cpu.upgrade(),
+        ) else {
+            return;
+        };
+        let size = self.catalog.borrow().len();
+        let mode = self
+            .status
+            .borrow()
+            .as_ref()
+            .map(WaydroidSessionStatus::mode);
+        host.set_visible(size > 0 || !matches!(mode, None | Some(Mode::Missing)));
+        let (kind, title, message) = status_copy(mode, self.rt.read_only_mode, self.loc);
+        set_badge_state(&badge, kind, title);
+        count.set_text(&format_waydroid_count_badge(size, self.loc));
+        note.set_text(message);
+        cpu.set_visible(mode == Some(Mode::Running) && !self.rt.read_only_mode);
+        self.render_grid(true);
+    }
+}
+
+fn status_copy(
+    mode: Option<Mode>,
+    preview: bool,
+    loc: UiLocale,
+) -> (BadgeKind, &'static str, &'static str) {
+    if preview {
+        return (
+            BadgeKind::Neutral,
+            tr(loc, "只读预览", "Preview"),
+            tr(
+                loc,
+                "只显示桌面启动器，未查询安卓会话。",
+                "Desktop launchers only. The Android session was not queried.",
+            ),
+        );
+    }
+    match mode {
+        None => (
+            BadgeKind::Neutral,
+            tr(loc, "查询中…", "Checking…"),
+            tr(
+                loc,
+                "正在核实当前用户的安卓会话。",
+                "Checking the Android session for this account.",
+            ),
+        ),
+        Some(Mode::Missing) => (
+            BadgeKind::Neutral,
+            tr(loc, "未安装", "Not installed"),
+            tr(
+                loc,
+                "已保留桌面启动器，但未找到系统安装的 Waydroid。",
+                "Saved launchers are visible. A system installation of Waydroid was not found.",
+            ),
+        ),
+        Some(Mode::ServiceStopped) => (
+            BadgeKind::Neutral,
+            tr(loc, "服务未运行", "Service inactive"),
+            tr(
+                loc,
+                "本机服务未运行，桌面启动器仅供查看。",
+                "The local service is inactive. Launchers are view only.",
+            ),
+        ),
+        Some(Mode::Unavailable) => (
+            BadgeKind::Warn,
+            tr(loc, "无法核实", "Unverified"),
+            tr(
+                loc,
+                "无法核实本机会话或启动工具，已暂停操作。",
+                "Could not verify the local session or launcher. Actions are disabled.",
+            ),
+        ),
+        Some(Mode::OtherSession) => (
+            BadgeKind::Warn,
+            tr(loc, "其他会话", "Different session"),
+            tr(
+                loc,
+                "安卓正在其他用户或桌面会话中运行，此处仅供查看。",
+                "Android is active in another account or desktop session. View only.",
+            ),
+        ),
+        Some(Mode::Idle) => (
+            BadgeKind::Neutral,
+            tr(loc, "会话未启动", "Session inactive"),
+            tr(
+                loc,
+                "仅列出软件库中的桌面启动器，确认启动应用后才会开启安卓会话。",
+                "These launchers come from the software library. Starting an app can open an Android session after confirmation.",
+            ),
+        ),
+        Some(Mode::Frozen) => (
+            BadgeKind::Neutral,
+            tr(loc, "已冻结", "Frozen"),
+            tr(
+                loc,
+                "浏览启动器不会唤醒安卓，确认启动应用后会解冻会话。",
+                "Browsing keeps Android frozen. Confirming an app launch will wake the session.",
+            ),
+        ),
+        Some(Mode::Running) => (
+            BadgeKind::Ok,
+            tr(loc, "会话运行中", "Session running"),
+            tr(
+                loc,
+                "仅显示软件库中可见的安卓桌面启动器，应用可能已卸载。",
+                "Only Android desktop launchers visible in the library are listed. Some may outlive their apps.",
+            ),
+        ),
+    }
 }

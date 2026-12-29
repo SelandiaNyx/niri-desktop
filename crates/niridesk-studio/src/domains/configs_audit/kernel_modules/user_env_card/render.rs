@@ -19,7 +19,7 @@ use super::format_and_sanitize::{
     USER_ENV_KEY_MAX_CHARS, USER_ENV_VALUE_MAX_CHARS, format_env_value_display,
     format_user_env_count_badge, sanitize_user_env_display,
 };
-use super::state_and_persist::{PersistVarsFn, UserEnvState};
+use super::state_and_persist::{Action, PersistVarsFn, UserEnvState};
 use super::widgets::WeakUserEnvWidgets;
 use crate::domains::{
     build_list, clear_box_children, configure_ellipsize, confirm_destructive, make_pill_button,
@@ -44,24 +44,30 @@ pub(super) fn build_render_fn(
         let is_busy = st.busy.get();
         let busy_tip = tr(
             loc,
-            "正在保存会话环境变量，请稍候",
-            "Saving session environment variables",
+            "正在处理会话环境变量，请稍候",
+            "Updating session variables",
         );
         if let Some(ref_btn) = weak.refresh_btn.upgrade() {
             ref_btn.set_sensitive(!is_busy);
         }
+        if let Some(undo) = weak.undo_btn.upgrade() {
+            let available = !ro && st.can_undo();
+            undo.set_visible(available);
+            undo.set_sensitive(available && !is_busy);
+        }
+        let editable = !ro && !is_busy && st.loaded_ok.get();
         if let Some(k_in) = weak.key_entry.upgrade() {
-            k_in.set_sensitive(!ro && !is_busy);
+            k_in.set_sensitive(editable);
         }
         if let Some(v_in) = weak.val_entry.upgrade() {
-            v_in.set_sensitive(!ro && !is_busy);
+            v_in.set_sensitive(editable);
         }
         if let Some(btn_save) = weak.btn_save_var.upgrade() {
-            btn_save.set_sensitive(!ro && !is_busy && st.loaded_ok.get());
+            btn_save.set_sensitive(editable);
         }
         for p_weak in &weak.preset_btns {
             if let Some(p_btn) = p_weak.upgrade() {
-                p_btn.set_sensitive(!ro && !is_busy);
+                p_btn.set_sensitive(editable);
             }
         }
 
@@ -77,6 +83,12 @@ pub(super) fn build_render_fn(
             lb.append(&lbl);
             return;
         }
+        if !st.loaded_ok.get() {
+            if let Some(badge) = weak.count_badge.upgrade() {
+                badge.set_text(tr(loc, "状态未知", "Unknown"));
+            }
+            return;
+        }
         let list = st.vars.borrow().clone();
         if let Some(badge) = weak.count_badge.upgrade() {
             badge.set_text(&format_user_env_count_badge(list.len(), loc));
@@ -85,8 +97,8 @@ pub(super) fn build_render_fn(
         if list.is_empty() {
             let empty = gtk4::Label::new(Some(tr(
                 loc,
-                "当前尚未配置自定义会话环境变量，点击上方预设或直接输入键值即可添加。",
-                "No custom session environment variables configured yet. Click a preset above or enter a KEY=VALUE pair.",
+                "当前无可编辑变量。可选择预设或输入新的变量。",
+                "No editable variables. Choose a preset or add a new variable.",
             )));
             empty.add_css_class("nd-caption");
             empty.set_halign(gtk4::Align::Start);
@@ -96,8 +108,9 @@ pub(super) fn build_render_fn(
 
         let env_list = build_list();
         for item in &list {
-            let row =
-                build_env_row(item, &weak, &st, &persist_r, ro, is_busy, ro_tip, busy_tip, loc);
+            let row = build_env_row(
+                item, &weak, &st, &persist_r, ro, is_busy, ro_tip, busy_tip, loc,
+            );
             env_list.append(&row);
         }
         lb.append(&env_list);
@@ -190,15 +203,16 @@ fn build_env_row(
 
         let key_raw_del = item.key.clone();
         let display_key_del = display_key;
-        let vars_del = Rc::clone(&st.vars);
+        let load_gen = st.load_gen.clone();
+        let generation = load_gen.get();
         let busy_del = Rc::clone(&st.busy);
         let p_fn = Rc::clone(persist_r);
         del_btn.connect_clicked(move |btn| {
-            if ro || busy_del.get() {
+            if ro || busy_del.get() || generation != load_gen.get() {
                 return;
             }
             let key_owned = key_raw_del.clone();
-            let vars_run = Rc::clone(&vars_del);
+            let current = load_gen.clone();
             let busy_run = Rc::clone(&busy_del);
             let p_run = Rc::clone(&p_fn);
             let body = if loc.is_zh() {
@@ -216,24 +230,10 @@ fn build_env_row(
                 &body,
                 tr(loc, "确认删除", "Delete"),
                 move || {
-                    if ro || busy_run.get() {
+                    if ro || busy_run.get() || generation != current.get() {
                         return;
                     }
-                    let next: Vec<UserEnvEntry> = vars_run
-                        .borrow()
-                        .iter()
-                        .filter(|e| e.key != key_owned)
-                        .cloned()
-                        .collect();
-                    p_run(
-                        next,
-                        tr(
-                            loc,
-                            "已删除会话环境变量并更新 61-niridesk-user-env.conf。",
-                            "Removed environment variable and updated 61-niridesk-user-env.conf.",
-                        ),
-                        None,
-                    );
+                    p_run(Action::Delete(key_owned));
                 },
             );
         });

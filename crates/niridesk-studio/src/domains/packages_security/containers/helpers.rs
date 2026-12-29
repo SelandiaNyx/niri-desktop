@@ -6,8 +6,9 @@
 //!   `format_live_containers_badge`, `format_waydroid_count_badge`, and `filter_waydroid_apps`.
 //! - **Explicitly does NOT touch**: Never spawns container CLI probes or constructs GTK widgets.
 
+use niridesk_sys::flatpak_containers::{ContainerIssue, LocalRuntime};
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use niridesk_design::tr;
@@ -27,10 +28,136 @@ const MAX_CONTAINER_ID_RAW_CHARS: usize = 64;
 /// Upper byte bound scanned from untrusted single-line metadata before truncation.
 const MAX_SINGLE_LINE_SCAN_BYTES: usize = 64 * 1024;
 
-pub(super) type RefreshContainersSlot = Rc<RefCell<Option<Rc<dyn Fn(bool)>>>>;
-pub(super) type WeakRefreshContainersSlot = std::rc::Weak<RefCell<Option<Rc<dyn Fn(bool)>>>>;
-pub(super) type RenderContainersSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
-pub(super) type WeakRenderContainersSlot = std::rc::Weak<RefCell<Option<Rc<dyn Fn()>>>>;
+/// A container write must not restart an unrelated Android app discovery.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RefreshRequest {
+    Synchronize,
+    Manual,
+    AfterAction,
+}
+
+impl RefreshRequest {
+    pub(super) fn probes_containers(self) -> bool {
+        matches!(self, Self::Manual | Self::AfterAction)
+    }
+}
+
+pub(super) type RefreshHandler = Rc<dyn Fn(RefreshRequest)>;
+pub(super) type RefreshContainersSlot = Rc<RefCell<Option<RefreshHandler>>>;
+pub(super) type WeakRefreshContainersSlot = std::rc::Weak<RefCell<Option<RefreshHandler>>>;
+
+/// A worker generation spans exactly one inventory refresh or lifecycle
+/// command. Confirmations and log reads capture the displayed revision. They
+/// cannot become valid again after a refresh, even with identical row text.
+#[derive(Default)]
+pub(super) struct Revision {
+    counter: Cell<u64>,
+    busy: Cell<bool>,
+    retired: Cell<bool>,
+}
+
+impl Revision {
+    pub fn current(&self) -> u64 {
+        self.counter.get()
+    }
+    pub fn valid(&self, id: u64) -> bool {
+        !self.retired.get() && !self.busy.get() && self.current() == id
+    }
+    pub fn begin(&self, id: u64) -> Option<u64> {
+        if !self.valid(id) {
+            return None;
+        }
+        let next = id.checked_add(1)?;
+        self.counter.set(next);
+        self.busy.set(true);
+        Some(next)
+    }
+    pub fn finish(&self, id: u64) -> bool {
+        !self.retired.get() && self.current() == id && self.busy.replace(false)
+    }
+    pub fn retire(&self) {
+        self.retired.set(true);
+    }
+}
+
+pub(super) fn local_scope(scope: LocalRuntime, loc: UiLocale) -> &'static str {
+    match scope {
+        LocalRuntime::DockerSystem => tr(loc, "本机 Docker · 系统", "Local Docker · System"),
+        LocalRuntime::DockerUser => {
+            tr(loc, "本机 Docker · 当前用户", "Local Docker · Current user")
+        }
+        LocalRuntime::PodmanUser => {
+            tr(loc, "本机 Podman · 当前用户", "Local Podman · Current user")
+        }
+    }
+}
+
+pub(super) fn issue_message(reason: ContainerIssue, loc: UiLocale) -> &'static str {
+    use ContainerIssue::*;
+    match reason {
+        Missing => tr(loc, "未安装容器工具。", "Container tool not installed."),
+        Offline => tr(
+            loc,
+            "本机容器服务未连接。",
+            "The local container service is not connected.",
+        ),
+        PermissionDenied => tr(
+            loc,
+            "当前用户无权访问本机容器服务。",
+            "Your account cannot access the local container service.",
+        ),
+        Remote => tr(
+            loc,
+            "当前连接不是受支持的本机连接，已跳过。",
+            "This connection is not a supported local endpoint and was skipped.",
+        ),
+        WrongRuntime => tr(
+            loc,
+            "无法核实本机引擎，已跳过。",
+            "The local engine could not be verified and was skipped.",
+        ),
+        Failed => tr(
+            loc,
+            "本机引擎查询或操作失败。",
+            "The local engine query or action failed.",
+        ),
+        TimedOut => tr(
+            loc,
+            "本机引擎响应超时，请刷新后再试。",
+            "The local engine timed out. Refresh before trying again.",
+        ),
+        TooLarge => tr(
+            loc,
+            "返回内容过多，无法安全显示。",
+            "The response is too large to display safely.",
+        ),
+        Malformed => tr(
+            loc,
+            "无法核实引擎返回的数据。",
+            "Could not verify the engine response.",
+        ),
+        Ambiguous => tr(
+            loc,
+            "容器标识不完整或存在冲突，暂时只能查看。",
+            "A container ID is incomplete or ambiguous. View only.",
+        ),
+        Changed => tr(
+            loc,
+            "容器实例或状态已变化，请刷新后再试。",
+            "The container instance or state changed. Refresh and try again.",
+        ),
+        NotAllowed => tr(
+            loc,
+            "当前容器状态不支持此操作。",
+            "The current state does not allow this action.",
+        ),
+        Unconfirmed => tr(
+            loc,
+            "未能确认更改结果，请核对刷新后的状态。",
+            "Could not verify the change. Check the refreshed state.",
+        ),
+    }
+}
 
 /// Strip ANSI escapes, Bidi format controls, BOM, and C0/C1 controls for single-line UI display.
 ///
@@ -122,9 +249,8 @@ pub(in crate::domains::packages_security) fn format_container_state_label(
     match state {
         ContainerState::Running => (BadgeKind::Ok, tr(loc, "运行中", "Running")),
         ContainerState::Paused => (BadgeKind::Warn, tr(loc, "已暂停", "Paused")),
-        ContainerState::Exited | ContainerState::Other => {
-            (BadgeKind::Neutral, tr(loc, "已停止", "Exited"))
-        }
+        ContainerState::Exited => (BadgeKind::Neutral, tr(loc, "已停止", "Stopped")),
+        ContainerState::Other => (BadgeKind::Neutral, tr(loc, "状态待确认", "Unverified")),
     }
 }
 
@@ -163,6 +289,11 @@ pub(in crate::domains::packages_security) fn filter_waydroid_apps<'a>(
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return apps.iter().collect();
+    }
+    // A paste containing thousands of tokens must not trigger an unbounded
+    // token-by-app loop on the GTK thread. Never search a truncated package.
+    if trimmed.chars().nth(256).is_some() {
+        return Vec::new();
     }
     let mut scored: Vec<(u32, usize, &'a WaydroidAppInfo)> = apps
         .iter()

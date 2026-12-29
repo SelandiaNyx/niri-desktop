@@ -6,7 +6,7 @@
 //!   spawns `pkexec`, touches `/etc`, mutates process env (`env::set_var`), or hardcodes host paths.
 //! - **Explicitly does NOT own**: Live host `firewalld`/`ufw` integration or Polkit auth dialogs.
 //! - **Safety & fault-isolation boundaries**: Verifies all untrusted input caps, Bidi/control/ANSI
-//!   sanitization, and `$1` shell-argument isolation so malformed inputs never execute or panic.
+//!   sanitization, and exact native command arguments so malformed inputs never execute or panic.
 
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -15,11 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::listening::{is_public_bind_addr, parse_ss_tulpn_output, probe_listening_ports_in};
-use super::probe_and_polkit::{
-    MAX_UFW_RULES_BYTES, build_apply_firewall_port_rule_args,
-    build_delete_firewalld_port_rule_args, build_delete_ufw_rule_args,
-    read_ufw_rules_files_bounded,
-};
+use super::probe_and_polkit::{build_apply_firewall_port_rule_args,build_delete_firewalld_port_rule_args,build_delete_ufw_rule_args};
+use super::ufw::MAX_UFW_RULES_BYTES;
 use super::rules_parse::{
     FirewallBackendKind, MAX_FIREWALL_RULES, parse_firewalld_list_ports, parse_ufw_status_numbered,
     parse_ufw_user_rules,
@@ -309,16 +306,16 @@ fn read_ufw_rules_files_bounded_covers_conf_limits_and_invalid_utf8() {
     let v4 = tmp.0.join("user.rules");
     let v6 = tmp.0.join("user6.rules");
 
-    // Missing conf defaults to `ufw_svc`.
-    let missing_snap = read_ufw_rules_files_bounded(&conf, &v4, &v6, true);
-    assert_eq!(missing_snap.backend, FirewallBackendKind::Ufw);
-    assert!(missing_snap.active);
-    assert!(missing_snap.rules.is_empty());
-
-    // Exact MAX_UFW_RULES_BYTES passes; MAX_UFW_RULES_BYTES + 1 is skipped.
-    let v4_header = "### tuple ### allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in\n";
+    let defaults = tmp.0.join("defaults");
+    let read = |service| super::ufw::read_view(&tmp.0, &defaults, service);
+    assert!(read(true).is_err());
+    fs::write(&defaults, "IPV6=yes\n").unwrap();
+    // Exact MAX_UFW_RULES_BYTES passes. Larger reads disable all mutations.
+    let v4_header = "*filter\n### RULES ###\n### tuple ### allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in\n-A ufw-user-input -p tcp --dport 22 -j ACCEPT\n";
+    let footer = "### END RULES ###\nCOMMIT\n";
     let mut exact = String::from(v4_header);
-    exact.push_str(&"#".repeat(MAX_UFW_RULES_BYTES - v4_header.len()));
+    exact.push_str(&"\n".repeat(MAX_UFW_RULES_BYTES - v4_header.len() - footer.len()));
+    exact.push_str(footer);
     assert_eq!(exact.len(), MAX_UFW_RULES_BYTES);
     let mut too_big = String::from("### tuple ### allow tcp 443 ::/0 any ::/0 in\n");
     too_big.push_str(&"#".repeat(MAX_UFW_RULES_BYTES + 1 - too_big.len()));
@@ -328,26 +325,25 @@ fn read_ufw_rules_files_bounded_covers_conf_limits_and_invalid_utf8() {
     fs::write(&v4, exact).unwrap();
     fs::write(&v6, too_big).unwrap();
 
-    let snap = read_ufw_rules_files_bounded(&conf, &v4, &v6, true);
-    assert!(snap.active);
-    assert_eq!(snap.rules.len(), 1);
-    assert_eq!(snap.rules[0].target, "22/tcp");
-    assert_eq!(snap.rules[0].action, "ALLOW IN");
-
-    // `ENABLED=no` overrides `ufw_svc = true`, and `ufw_svc = false` overrides `ENABLED=yes`.
+    let partial = read(true).unwrap();
+    assert_eq!(partial.issue(), Some(super::FirewallIssue::Unreadable));
+    assert_eq!(partial.rows(0)[0].target, "22/tcp");
+    assert!(partial.active());
+    let canonical = "*filter\n### RULES ###\n### tuple ### allow udp 53 ::/0 any ::/0 in\n-A ufw6-user-input -p udp --dport 53 -j ACCEPT\n### END RULES ###\nCOMMIT\n";
+    fs::write(&v6, canonical).unwrap();
+    assert_eq!(read(true).unwrap().issue(), None);
+    assert_eq!(read(false).unwrap().issue(), Some(super::FirewallIssue::Conflict));
     fs::write(&conf, "ENABLED=no\n").unwrap();
-    assert!(!read_ufw_rules_files_bounded(&conf, &v4, &v6, true).active);
-    fs::write(&conf, "ENABLED=yes\n").unwrap();
-    assert!(!read_ufw_rules_files_bounded(&conf, &v4, &v6, false).active);
-
-    // Invalid UTF-8 in v4 is ignored cleanly without losing valid v6 rules.
-    fs::write(&v4, [0xFF, 0xFE, 0xFD, b'\n']).unwrap();
-    fs::write(&v6, "### tuple ### allow udp 53 ::/0 any ::/0 in\n").unwrap();
-    let utf8_snap = read_ufw_rules_files_bounded(&conf, &v4, &v6, true);
-    assert_eq!(utf8_snap.rules.len(), 1);
-    assert_eq!(utf8_snap.rules[0].rule_num, Some(1));
-    assert_eq!(utf8_snap.rules[0].target, "53/udp (v6)");
-    assert_eq!(utf8_snap.rules[0].from, "Anywhere (v6)");
+    assert!(!read(true).unwrap().active());
+    fs::write(&v4, [0xff]).unwrap();
+    let invalid = read(true).unwrap();
+    assert_eq!(invalid.issue(), Some(super::FirewallIssue::Unreadable));
+    assert_eq!(invalid.rows(1)[0].target, "53/udp (v6)");
+    fs::write(&v4, "*filter\n### RULES ###\n### END RULES ###\nCOMMIT\n").unwrap();
+    fs::write(&v6, canonical.replace("-j ACCEPT", "-j DROP")).unwrap();
+    assert_eq!(read(true).unwrap().issue(), Some(super::FirewallIssue::Protected));
+    fs::write(&defaults, "IPV6=no\n").unwrap();
+    assert_eq!(read(true).unwrap().scopes().count(), 1);
 }
 
 #[test]
@@ -517,26 +513,13 @@ fn polkit_arg_builders_enforce_port_protocol_service_and_injection_boundaries() 
     let fwd_add =
         build_apply_firewall_port_rule_args(FirewallBackendKind::Firewalld, 8080, "tcp", true)
             .unwrap();
-    assert_eq!(fwd_add[0], "/usr/bin/sh");
-    assert_eq!(fwd_add[1], "-ec");
-    assert!(fwd_add[2].contains("\"$1\"") && !fwd_add[2].contains("8080"));
-    assert_eq!(fwd_add[4], "--add-port=8080/tcp");
+    assert_eq!(fwd_add, ["firewall-cmd","--permanent","--add-port=8080/tcp"]);
 
     let fwd_rm =
         build_apply_firewall_port_rule_args(FirewallBackendKind::Firewalld, 8080, "udp", false)
             .unwrap();
-    assert_eq!(fwd_rm[4], "--remove-port=8080/udp");
-
-    assert!(build_delete_ufw_rule_args(0).is_err());
-    assert_eq!(
-        build_delete_ufw_rule_args(1).unwrap(),
-        vec!["ufw", "--force", "delete", "1"]
-    );
-    assert_eq!(
-        build_delete_ufw_rule_args(u32::MAX).unwrap(),
-        vec!["ufw", "--force", "delete", "4294967295"]
-    );
-
+    assert_eq!(fwd_rm, ["firewall-cmd","--permanent","--remove-port=8080/udp"]);
+    for number in [0,1,u32::MAX] { assert!(build_delete_ufw_rule_args(number).is_err()); }
     let max_svc_ok = format!("service:{}", "a".repeat(64));
     let max_svc_bad = format!("service:{}", "a".repeat(65));
     let max_svc_arg = "a".repeat(64);
@@ -575,12 +558,9 @@ fn polkit_arg_builders_enforce_port_protocol_service_and_injection_boundaries() 
         match expected_arg {
             Some(arg4) => {
                 let args = build_delete_firewalld_port_rule_args(input).unwrap();
-                assert_eq!(args[0], "/usr/bin/sh", "input={input:?}");
-                assert!(
-                    args[2].contains("\"$1\"") && !args[2].contains(arg4),
-                    "input={input:?} leaked into shell script"
-                );
-                assert_eq!(args[4], arg4, "input={input:?}");
+                assert_eq!(args[0], "firewall-cmd");
+                assert_eq!(args.last().map(String::as_str), Some(arg4));
+                assert!(args.iter().all(|a| a != "--reload"));
             }
             None => assert!(
                 build_delete_firewalld_port_rule_args(input).is_err(),

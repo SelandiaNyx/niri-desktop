@@ -383,10 +383,8 @@ Status: active
     assert!(fwd_rm.contains(&"--remove-port=8080/udp".to_string()));
 
     assert!(build_delete_ufw_rule_args(0).is_err());
-    assert_eq!(
-        build_delete_ufw_rule_args(3).unwrap(),
-        vec!["ufw", "--force", "delete", "3"]
-    );
+    // Mutable row numbers cannot identify a rule across a Polkit confirmation.
+    assert!(build_delete_ufw_rule_args(3).is_err());
     assert!(build_delete_firewalld_port_rule_args("0/tcp").is_err());
     assert!(build_delete_firewalld_port_rule_args("80/icmp").is_err());
     assert!(build_delete_firewalld_port_rule_args("service:bad;id").is_err());

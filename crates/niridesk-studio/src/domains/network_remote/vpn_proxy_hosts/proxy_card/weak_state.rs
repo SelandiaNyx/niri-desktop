@@ -6,15 +6,16 @@
 //! - **Does NOT own**: Async task spawning, confirmation dialogs, or widget construction.
 //! - **Lifecycle & safety invariant**: All persistent widget references are stored exclusively as
 //!   `glib::WeakRef` handles so `enable_switch`, `save_btn`, and `disable_btn` signal closures
-//!   never create strong GTK reference cycles. Raw proxy URLs are never masked inside `Entry`
-//!   fields or collected `SystemProxyConfig` values.
+//!   never create strong GTK reference cycles. Entries hide credentials visually
+//!   without changing the values used for validation and persistence.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
+use niridesk_sys::net_advanced::ProxyProfile;
 use niridesk_sys::{SystemProxyConfig, validate_no_proxy_list, validate_proxy_url};
 
 use crate::domains::{BadgeKind, DomainCoordinator, set_badge_state, set_disclosure_expanded};
@@ -32,6 +33,8 @@ pub(super) struct WeakProxyWidgets {
     pub(super) feedback_lbl: glib::WeakRef<gtk4::Label>,
     pub(super) disable_btn: glib::WeakRef<gtk4::Button>,
     pub(super) save_btn: glib::WeakRef<gtk4::Button>,
+    pub(super) refresh_btn: glib::WeakRef<gtk4::Button>,
+    pub(super) undo_btn: glib::WeakRef<gtk4::Button>,
     pub(super) disclosure: glib::WeakRef<gtk4::Box>,
 }
 
@@ -52,12 +55,9 @@ pub(super) struct ProxyCardCtx {
     pub(super) committed_enabled: Rc<Cell<bool>>,
     /// Serializes save, disable, and switch toggle mutations so writes cannot race.
     pub(super) busy: Rc<Cell<bool>>,
-    /// Becomes `true` once the initial probe or a successful save establishes known state.
-    pub(super) switch_ready: Rc<Cell<bool>>,
-    /// Mirrors whether the isolated proxy drop-in is currently enabled.
-    pub(super) can_disable: Rc<Cell<bool>>,
-    /// Prevents a late initial probe from overwriting state after the user initiates a mutation.
-    pub(super) mutation_started: Rc<Cell<bool>>,
+    /// Confirmation dialogs must never authorize a later revision.
+    pub(super) generation: Rc<Cell<u64>>,
+    pub(super) profile: Rc<RefCell<Option<ProxyProfile>>>,
 }
 
 impl ProxyCardCtx {
@@ -77,9 +77,8 @@ impl ProxyCardCtx {
             user_edited: Rc::new(Cell::new(false)),
             committed_enabled: Rc::new(Cell::new(false)),
             busy: Rc::new(Cell::new(false)),
-            switch_ready: Rc::new(Cell::new(false)),
-            can_disable: Rc::new(Cell::new(false)),
-            mutation_started: Rc::new(Cell::new(false)),
+            generation: Rc::default(),
+            profile: Rc::default(),
         }
     }
 
@@ -92,35 +91,56 @@ impl ProxyCardCtx {
         }
     }
 
-    /// Reconcile control sensitivity from `read_only_mode`, `busy`, `switch_ready`, and
-    /// `can_disable` so no sibling button stays stuck disabled or enabled after errors.
+    pub(super) fn writable(&self) -> bool {
+        !self.runtime.read_only_mode && !self.busy.get() && self.profile.borrow().is_some()
+    }
+
+    /// Unknown and disabled are different states. A failed read may never
+    /// authorize replacing the file with the form's default values.
     pub(super) fn sync_sensitivity(&self) {
-        let writable = !self.runtime.read_only_mode && !self.busy.get();
+        let writable = self.writable();
+        for e in [
+            &self.widgets.http_entry,
+            &self.widgets.https_entry,
+            &self.widgets.all_entry,
+            &self.widgets.no_proxy_entry,
+        ] {
+            if let Some(e) = e.upgrade() {
+                e.set_sensitive(writable);
+            }
+        }
+        if let Some(refresh) = self.widgets.refresh_btn.upgrade() {
+            refresh.set_sensitive(!self.busy.get());
+        }
+        if let Some(undo) = self.widgets.undo_btn.upgrade() {
+            let available = self
+                .profile
+                .borrow()
+                .as_ref()
+                .is_some_and(ProxyProfile::can_undo);
+            undo.set_visible(available && !self.runtime.read_only_mode);
+            undo.set_sensitive(writable && available);
+        }
         if let Some(sw) = self.widgets.enable_switch.upgrade() {
-            sw.set_sensitive(writable && self.switch_ready.get());
+            sw.set_sensitive(writable);
         }
         if let Some(save) = self.widgets.save_btn.upgrade() {
             save.set_sensitive(writable);
         }
         if let Some(dis) = self.widgets.disable_btn.upgrade() {
-            dis.set_sensitive(writable && self.can_disable.get());
+            dis.set_sensitive(writable && self.committed_enabled.get());
         }
     }
 
     /// Apply a confirmed [`SystemProxyConfig`] snapshot to the card UI.
-    /// When `populate_fields` is `true`, raw URLs (including any userinfo) are written verbatim
-    /// to the `Entry` controls so subsequent edits and config writes remain exact.
-    pub(super) fn apply_config(&self, cfg: &SystemProxyConfig, populate_fields: bool) {
-        let writable = !self.runtime.read_only_mode;
-        self.switch_ready.set(writable);
-        self.can_disable.set(writable && cfg.enabled);
+    pub(super) fn apply_config(&self, profile: ProxyProfile) {
+        let cfg = profile.config();
         self.committed_enabled.set(cfg.enabled);
         self.set_switch_silently(cfg.enabled);
-        self.sync_sensitivity();
 
         if let Some(badge) = self.widgets.state_badge.upgrade() {
             if cfg.enabled {
-                set_badge_state(&badge, BadgeKind::Ok, tr(self.loc, "已启用", "Active"));
+                set_badge_state(&badge, BadgeKind::Ok, tr(self.loc, "已启用", "Enabled"));
             } else {
                 set_badge_state(
                     &badge,
@@ -135,7 +155,7 @@ impl ProxyCardCtx {
             set_disclosure_expanded(&disc, true);
         }
 
-        if populate_fields {
+        {
             self.syncing_entries.set(true);
             if let Some(e) = self.widgets.http_entry.upgrade() {
                 e.set_text(&cfg.http_proxy);
@@ -151,6 +171,8 @@ impl ProxyCardCtx {
             }
             self.syncing_entries.set(false);
         }
+        self.user_edited.set(false);
+        *self.profile.borrow_mut() = Some(profile);
     }
 
     /// Collect raw proxy URLs and bypass list from the form entries without mutating credentials.
@@ -203,16 +225,8 @@ impl ProxyCardCtx {
                 }
             }
         }
-        if !marked
-            && let Some(http_w) = self.widgets.http_entry.upgrade()
-        {
+        if !marked && let Some(http_w) = self.widgets.http_entry.upgrade() {
             http_w.add_css_class("error");
-        }
-    }
-
-    pub(super) fn clear_feedback_error(&self) {
-        if let Some(fb) = self.widgets.feedback_lbl.upgrade() {
-            fb.remove_css_class("error");
         }
     }
 
@@ -243,12 +257,11 @@ impl ProxyCardCtx {
     }
 
     pub(super) fn set_probe_failed(&self, err_msg: &str) {
+        self.profile.borrow_mut().take();
+        self.set_switch_silently(self.committed_enabled.get());
+        self.expand_disclosure();
         if let Some(badge) = self.widgets.state_badge.upgrade() {
-            set_badge_state(
-                &badge,
-                BadgeKind::Warn,
-                tr(self.loc, "探测失败", "Probe Failed"),
-            );
+            set_badge_state(&badge, BadgeKind::Warn, tr(self.loc, "状态未知", "Unknown"));
         }
         self.set_error_feedback(err_msg, false);
     }

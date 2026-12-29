@@ -6,7 +6,7 @@ use super::*;
 fn firewall_container_allowlist_and_commands_enforce_safety() {
     assert_eq!(
         build_host_firewall_toggle_command(HostFirewallBackend::Ufw, true),
-        vec!["pkexec", "ufw", "--force", "enable"]
+        vec!["pkexec", "ufw", "enable"]
     );
     assert_eq!(
         build_host_firewall_toggle_command(HostFirewallBackend::Ufw, false),

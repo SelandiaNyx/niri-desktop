@@ -30,6 +30,7 @@ fn four_way_dock_edge_reflow_studio_mod_i_and_notification_rules_are_exact() {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<BackendCommand>();
         let (notif_sig_tx, mut notif_sig_rx) = mpsc::unbounded_channel();
         let backend = BackendHandle {
+            launch_runtime: None,
             cmd_tx,
             notif_sig_tx,
             brightness: BrightnessController::spawn_with_backend(

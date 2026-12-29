@@ -11,13 +11,17 @@
 
 use std::rc::Rc;
 
+use super::super::changes::issue_text;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
+use niridesk_sys::app_store_and_netsec::{
+    firewall_ports::FirewallIssue, host_controls::toggle_confirmed_firewall,
+};
 use niridesk_sys::{
     HostFirewallBackend, KeyringPamApplyOutcome, RemoteSecurityReport, SystemOpsError,
     configure_greetd_keyring_pam_via_polkit, detect_installed_host_firewall,
-    probe_remote_and_security, toggle_host_firewall_via_polkit,
+    probe_remote_and_security,
 };
 
 use super::state_and_rows::{SecurityCardState, populate_security_rows};
@@ -64,23 +68,32 @@ pub(super) fn append_firewall_toggle_button(
         if st_click.runtime.read_only_mode || st_click.fw_busy.get() {
             return;
         }
+        let Some(backend) = *st_click.fw_backend.borrow() else {
+            st_click.coord.toast(issue_text(FirewallIssue::Unreadable,loc));
+            return;
+        };
+        if st_click.remote_sec.borrow().sshd_active {
+            st_click.coord.toast(issue_text(FirewallIssue::RemoteAccess,loc));
+            return;
+        }
         let heading = if want_enable {
             tr(loc, "启用主机网络防火墙？", "Enable Host Firewall?")
         } else {
             tr(loc, "停用主机网络防火墙？", "Disable Host Firewall?")
         };
-        let body = if want_enable {
-            tr(
-                loc,
-                "将通过 Polkit 弹窗请求管理员权限，启用本机入站网络防火墙保护。",
-                "Requests Polkit authorization to enable host inbound packet filtering.",
-            )
-        } else {
-            tr(
-                loc,
-                "将通过 Polkit 弹窗请求管理员权限，停用本机网络防火墙保护。",
-                "Requests Polkit authorization to disable host firewall protection.",
-            )
+        let body = match (backend, want_enable) {
+            (HostFirewallBackend::Ufw, true) => tr(loc,
+                "启用 UFW 和开机防护。现有规则可能阻断连接。如需启动服务，系统会分步请求授权。",
+                "Enable UFW now and at startup. Existing rules may block connections. Starting the service may require a second approval."),
+            (HostFirewallBackend::Ufw, false) => tr(loc,
+                "停用 UFW 防护并保留已保存的规则。本机服务可能对外开放。",
+                "Disable UFW and keep saved rules. Local services may become accessible from the network."),
+            (HostFirewallBackend::Firewalld, true) => tr(loc,
+                "启动 firewalld 并设为开机启动。已保存的规则可能阻断现有连接。",
+                "Start firewalld now and at startup. Saved rules may block existing connections."),
+            (HostFirewallBackend::Firewalld, false) => tr(loc,
+                "停止 firewalld 并取消开机启动。本机服务可能对外开放。检测到临时规则时会暂停更改。",
+                "Stop firewalld and disable startup. Local services may become accessible. Temporary rule changes will block this action."),
         };
         let accept = if want_enable {
             tr(loc, "授权启用", "Enable Firewall")
@@ -90,10 +103,17 @@ pub(super) fn append_firewall_toggle_button(
 
         let btn_run = btn.downgrade();
         let st_run = Rc::clone(&st_click);
+        let generation = st_click.refresh_gen.get();
         let go = move || {
+            if btn_run.upgrade().is_none() || generation != st_run.refresh_gen.get()
+                || *st_run.fw_backend.borrow() != Some(backend) {
+                st_run.coord.toast(issue_text(FirewallIssue::Stale,loc));
+                return;
+            }
             if st_run.fw_busy.replace(true) {
                 return;
             }
+            st_run.bump_refresh_gen();
             st_run.set_refresh_btn_sensitive(false);
             if let Some(b) = btn_run.upgrade() {
                 b.set_sensitive(false);
@@ -105,56 +125,43 @@ pub(super) fn append_firewall_toggle_button(
                 &st_run.runtime,
                 async move {
                     let res = tokio::task::spawn_blocking(move || {
-                        toggle_host_firewall_via_polkit(want_enable)
+                        toggle_confirmed_firewall(backend,want_enable)
                     })
                     .await
-                    .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))?;
-                    res?;
+                    .unwrap_or(Err(FirewallIssue::Unverified));
                     let (new_rs, bk_res) = tokio::join!(
                         probe_remote_and_security(),
                         tokio::task::spawn_blocking(detect_installed_host_firewall),
                     );
-                    Ok::<(RemoteSecurityReport, Option<HostFirewallBackend>), SystemOpsError>((
-                        new_rs,
-                        bk_res.ok().flatten(),
-                    ))
+                    (res, new_rs, bk_res.ok().flatten())
                 },
-                move |res| {
+                move |(res,new_rs,new_bk)| {
                     st_done.fw_busy.set(false);
                     st_done.set_refresh_btn_sensitive(true);
                     if let Some(b) = btn_done.upgrade() {
                         b.set_sensitive(true);
                     }
+                    let verified = new_bk == Some(backend) && match backend {
+                        HostFirewallBackend::Ufw => new_rs.ufw_conf_enabled == Some(want_enable)
+                            && (!want_enable || new_rs.ufw_service_active),
+                        HostFirewallBackend::Firewalld => new_rs.firewalld_active == want_enable,
+                    };
+                    st_done.bump_refresh_gen();
+                    *st_done.remote_sec.borrow_mut() = new_rs;
+                    *st_done.fw_backend.borrow_mut() = new_bk;
+                    st_done.fw_backend_loaded.set(true);
+                    populate_security_rows(&st_done);
+                    st_done.hooks.trigger_ports_rules();
                     match res {
-                        Ok((new_rs, new_bk)) => {
-                            // Invalidate any in-flight older read probe so it cannot overwrite
-                            // this fresher post-mutation state.
-                            st_done.bump_refresh_gen();
-                            *st_done.remote_sec.borrow_mut() = new_rs;
-                            *st_done.fw_backend.borrow_mut() = new_bk;
-                            st_done.fw_backend_loaded.set(true);
-                            populate_security_rows(&st_done);
-                            st_done.hooks.trigger_ports_rules();
+                        Ok(()) if verified => {
                             st_done.coord.toast(if want_enable {
                                 tr(loc, "已启用主机网络防火墙。", "Host firewall enabled.")
                             } else {
                                 tr(loc, "已停用主机网络防火墙。", "Host firewall disabled.")
                             });
                         }
-                        Err(SystemOpsError::PermissionDenied(_)) => {
-                            st_done.coord.toast(tr(
-                                loc,
-                                "已取消 Polkit 授权，防火墙状态未变更。",
-                                "Polkit authentication cancelled; firewall unchanged.",
-                            ));
-                        }
-                        Err(err) => {
-                            let msg = match loc {
-                                UiLocale::ZhCn => format!("防火墙切换失败：{err}"),
-                                UiLocale::EnUs => format!("Firewall toggle failed: {err}"),
-                            };
-                            st_done.coord.toast(&msg);
-                        }
+                        Ok(()) => st_done.coord.toast(issue_text(FirewallIssue::Unverified,loc)),
+                        Err(err) => st_done.coord.toast(issue_text(err,loc)),
                     }
                 },
             );

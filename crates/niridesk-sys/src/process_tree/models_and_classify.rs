@@ -19,7 +19,7 @@ pub const MAX_PROCESS_TREE_DEPTH: u8 = 4;
 /// so `niridesk-sys` stays decoupled from GTK icon themes while grouping by real app names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessAppIdentity {
-    /// Canonical lowercase app key (e.g. `.desktop` stem like `"google-chrome"`, `"qq"`, `"waydroid"`).
+    /// Native desktop stem or exact case-sensitive sandbox identifier.
     pub app_key: String,
     /// Localized display name (e.g. `"谷歌浏览器"` / `"Google Chrome"`).
     pub display_name: String,
@@ -164,6 +164,18 @@ pub fn extract_cgroup_grouping_unit(cgroup_path: &str) -> Option<CgroupGroupUnit
             && !name.contains('\\')
             && !name.chars().any(char::is_whitespace)
         {
+            // Only the system-managed LXC roots represent Waydroid. A user
+            // can name a delegated sub-cgroup identically; it must never be
+            // joined to the real guest or inherit the Android group label.
+            if name == "waydroid" {
+                let (prefix, leaf) = cgroup_path.rsplit_once('/')?;
+                if leaf != seg || !matches!(
+                    prefix,
+                    "" | "/system.slice" | "/system.slice/waydroid-container.service"
+                ) {
+                    return None;
+                }
+            }
             return Some(CgroupGroupUnit::Container {
                 container_key: format!("lxc:{name}"),
             });

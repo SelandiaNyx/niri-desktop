@@ -51,6 +51,9 @@ use worker::run_backend_worker;
 /// and non-blocking async command submission to the Tokio worker.
 #[derive(Clone)]
 pub struct BackendHandle {
+    /// Reviewed launches share the Shell runtime. Test doubles and previews
+    /// receive no capability to start or wake an Android session.
+    pub launch_runtime: Option<tokio::runtime::Handle>,
     pub cmd_tx: mpsc::UnboundedSender<BackendCommand>,
     pub notif_sig_tx: mpsc::UnboundedSender<OutboundNotificationSignal>,
     pub brightness: BrightnessController,
@@ -88,6 +91,7 @@ pub fn spawn_backend_hub(
     });
 
     BackendHandle {
+        launch_runtime: (!ephemeral).then(|| rt_handle.clone()),
         cmd_tx,
         notif_sig_tx,
         brightness,
@@ -129,6 +133,7 @@ mod facade_tests {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         let (notif_sig_tx, _notif_sig_rx) = mpsc::unbounded_channel();
         let handle = BackendHandle {
+            launch_runtime: None,
             cmd_tx,
             notif_sig_tx,
             brightness: BrightnessController::unavailable(),

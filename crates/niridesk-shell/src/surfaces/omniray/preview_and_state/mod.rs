@@ -78,6 +78,7 @@ impl OmniRaySurface {
     }
 
     pub fn set_mode_and_reset_query(&self, new_mode: OmniMode, reset_query: bool) {
+        self.android_review.dismiss(false);
         self.mode.set(new_mode);
         self.search_entry
             .set_primary_icon_name(Some(icon_for_mode(new_mode, PowerPrefix::None)));
@@ -119,6 +120,7 @@ impl OmniRaySurface {
     }
 
     pub fn set_query(&self, query: &str, model: &ShellModel) {
+        self.android_review.dismiss(false);
         self.suppress_entry_signal.set(true);
         self.search_entry.set_text(query);
         self.suppress_entry_signal.set(false);

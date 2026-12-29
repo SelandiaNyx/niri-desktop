@@ -583,3 +583,25 @@ fn batch_group_ops_reject_empty_negative_and_duplicate_protected_pids() {
     }
     assert!(apply_cpu_affinity_to_group(&[], &[]).is_err());
 }
+
+#[test]
+fn waydroid_groups_exclude_similarly_named_delegated_or_nested_scopes() {
+    for root in ["", "/system.slice", "/system.slice/waydroid-container.service"] {
+        for role in ["payload", "monitor"] {
+            let path = format!("{root}/lxc.{role}.waydroid");
+            assert_eq!(extract_cgroup_grouping_unit(&path), Some(CgroupGroupUnit::Container {
+                container_key: "lxc:waydroid".into(),
+            }));
+        }
+    }
+    for path in [
+        "/user.slice/lxc.payload.waydroid",
+        "/user.slice/user-42.slice/lxc.monitor.waydroid",
+        "/lxc.payload.waydroid/nested",
+        "/lxc.payload.waydroid/",
+        "//lxc.payload.waydroid",
+        " /lxc.payload.waydroid",
+    ] {
+        assert_eq!(extract_cgroup_grouping_unit(path), None, "{path}");
+    }
+}

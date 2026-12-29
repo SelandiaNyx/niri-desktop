@@ -10,13 +10,10 @@
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{UserEnvPreset, curated_user_env_presets, default_user_env_dropin_path};
+use niridesk_sys::{UserEnvPreset, curated_user_env_presets};
 
 use super::super::super::set_flow_children_unfocusable;
-use super::format_and_sanitize::{
-    USER_ENV_PATH_MAX_CHARS, default_user_env_status_copy, format_user_env_count_badge,
-    sanitize_user_env_display, user_env_preset_tooltip,
-};
+use super::format_and_sanitize::{default_user_env_status_copy, user_env_preset_tooltip};
 use crate::domains::{build_section_card, configure_ellipsize, make_pill_button, set_pointer};
 use crate::runtime::StudioRuntime;
 
@@ -24,6 +21,8 @@ use crate::runtime::StudioRuntime;
 pub(super) struct UserEnvWidgets {
     pub(super) count_badge: gtk4::Label,
     pub(super) refresh_btn: gtk4::Button,
+    pub(super) undo_btn: gtk4::Button,
+    path_label: gtk4::Label,
     pub(super) key_entry: gtk4::Entry,
     pub(super) val_entry: gtk4::Entry,
     pub(super) btn_save_var: gtk4::Button,
@@ -37,10 +36,16 @@ impl UserEnvWidgets {
         WeakUserEnvWidgets {
             count_badge: self.count_badge.downgrade(),
             refresh_btn: self.refresh_btn.downgrade(),
+            undo_btn: self.undo_btn.downgrade(),
+            path_label: self.path_label.downgrade(),
             key_entry: self.key_entry.downgrade(),
             val_entry: self.val_entry.downgrade(),
             btn_save_var: self.btn_save_var.downgrade(),
-            preset_btns: self.preset_btns.iter().map(|(b, _)| b.downgrade()).collect(),
+            preset_btns: self
+                .preset_btns
+                .iter()
+                .map(|(b, _)| b.downgrade())
+                .collect(),
             status_lbl: self.status_lbl.downgrade(),
             list_box: self.list_box.downgrade(),
         }
@@ -53,6 +58,8 @@ impl UserEnvWidgets {
 pub(super) struct WeakUserEnvWidgets {
     pub(super) count_badge: glib::WeakRef<gtk4::Label>,
     pub(super) refresh_btn: glib::WeakRef<gtk4::Button>,
+    pub(super) undo_btn: glib::WeakRef<gtk4::Button>,
+    pub(super) path_label: glib::WeakRef<gtk4::Label>,
     pub(super) key_entry: glib::WeakRef<gtk4::Entry>,
     pub(super) val_entry: glib::WeakRef<gtk4::Entry>,
     pub(super) btn_save_var: glib::WeakRef<gtk4::Button>,
@@ -70,27 +77,27 @@ pub(super) fn build_user_env_widgets(
         tr(loc, "用户会话环境变量", "Session Environment Variables"),
         Some(tr(
             loc,
-            "为桌面登录后的所有程序统一设置全局运行参数（如默认编辑器、游戏或软件的 Wayland 兼容开关）；日常保持默认即可，有调优需求时可点击下方预设一键填入。",
-            "Set global login variables inherited by desktop apps (such as default editor or Wayland compatibility flags for games and apps). Leave empty for normal use, or click a preset below when needed.",
+            "设置用户服务继承的变量，例如默认编辑器。可点选预设后保存。手写配置会保留，代理变量由系统代理卡片管理。",
+            "Set variables for user services, such as your preferred editor. Choose a preset or enter your own. Other entries stay intact. Manage proxies on the proxy card.",
         )),
     );
 
-    let dropin_path = sanitize_user_env_display(
-        &default_user_env_dropin_path().display().to_string(),
-        USER_ENV_PATH_MAX_CHARS,
-    );
-    let dropin_path_lbl = gtk4::Label::new(Some(&dropin_path));
+    // Resolve XDG and the trusted home only in the background read.
+    let dropin_path_lbl = gtk4::Label::new(None);
     dropin_path_lbl.add_css_class("nd-caption");
     dropin_path_lbl.add_css_class("nd-user-content");
     dropin_path_lbl.set_halign(gtk4::Align::Start);
     configure_ellipsize(&dropin_path_lbl, 64);
     body.append(&dropin_path_lbl);
 
-    let count_badge = gtk4::Label::new(Some(&format_user_env_count_badge(0, loc)));
+    let count_badge = gtk4::Label::new(Some(tr(loc, "读取中…", "Loading…")));
     count_badge.add_css_class("nd-badge");
     count_badge.add_css_class("nd-tabular");
     let refresh_btn = make_pill_button(tr(loc, "刷新", "Refresh"), false);
+    let undo_btn = make_pill_button(tr(loc, "撤销", "Undo"), false);
+    undo_btn.set_visible(false);
     actions.append(&count_badge);
+    actions.append(&undo_btn);
     actions.append(&refresh_btn);
 
     // Quick preset hints strip
@@ -115,11 +122,7 @@ pub(super) fn build_user_env_widgets(
     // Editor input row
     let form_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let key_entry = gtk4::Entry::builder()
-        .placeholder_text(tr(
-            loc,
-            "输入大写环境变量名",
-            "Variable KEY (e.g. EDITOR)",
-        ))
+        .placeholder_text(tr(loc, "输入大写环境变量名", "Variable KEY (e.g. EDITOR)"))
         .width_chars(18)
         .build();
     key_entry.update_property(&[gtk4::accessible::Property::Label(tr(
@@ -141,6 +144,8 @@ pub(super) fn build_user_env_widgets(
         "Environment variable value",
     ))]);
     let btn_save_var = make_pill_button(tr(loc, "添加或更新", "Add / Update"), true);
+    key_entry.add_css_class("nd-user-content");
+    val_entry.add_css_class("nd-user-content");
     // Keep Save disabled until disk state finishes loading cleanly so early clicks cannot wipe
     // existing variables with an empty in-memory snapshot.
     btn_save_var.set_sensitive(false);
@@ -196,6 +201,8 @@ pub(super) fn build_user_env_widgets(
         UserEnvWidgets {
             count_badge,
             refresh_btn,
+            undo_btn,
+            path_label: dropin_path_lbl,
             key_entry,
             val_entry,
             btn_save_var,

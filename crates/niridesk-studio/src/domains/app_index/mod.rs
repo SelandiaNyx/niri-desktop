@@ -4,14 +4,18 @@
 //! Decomposed into cohesive submodules under `crates/niridesk-studio/src/domains/app_index/`:
 //! - `scoring`: multi-token boundary-ranked search scoring (`score_search_match`).
 //! - `matching`: `DesktopAppIndex` construction and running-process identity/icon resolution.
-//! - `exec_parsing`: Waydroid sub-app isolation, wrapper stripping (including `gpu-run`), and
+//! - `images`: bounded native image lookup from a worker-side directory snapshot.
+//! - `sandboxes`: separate exact ID maps for Android and Flatpak.
+//! - `exec_parsing`: wrapper stripping (including `gpu-run`), and
 //!   CLI/shell utility guards preventing false desktop-app hijacking.
 //! - `package_icons`: Arch package icon alias/theme resolution and semantic process fallbacks.
 //! - `tests`: pure-Rust regression tests covering search ranking, wrapper stripping, and isolation.
 
 mod exec_parsing;
+mod images;
 mod matching;
 mod package_icons;
+mod sandboxes;
 mod scoring;
 
 #[cfg(test)]
@@ -30,6 +34,18 @@ pub(super) struct IndexedAppMeta {
     pub(super) name_zh: Option<String>,
 }
 
+impl IndexedAppMeta {
+    fn new(app: &niridesk_sys::DesktopAppEntry, prio: u8) -> Self {
+        Self {
+            prio,
+            desktop_id: app.desktop_id.clone(),
+            icon: app.icon.clone(),
+            name_en: app.name_en.clone(),
+            name_zh: app.name_zh.clone(),
+        }
+    }
+}
+
 /// Fast O(1) priority-ranked lookup index mapping running processes and Arch packages
 /// to their installed `.desktop` application icons and localized display names.
 ///
@@ -39,4 +55,7 @@ pub(super) struct IndexedAppMeta {
 #[derive(Debug, Clone, Default)]
 pub struct DesktopAppIndex {
     pub(super) by_key: HashMap<String, IndexedAppMeta>,
+    images: images::SystemImages,
+    sandboxes: sandboxes::Sandboxes,
+    commands: HashMap<String, Option<IndexedAppMeta>>,
 }

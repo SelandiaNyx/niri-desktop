@@ -26,6 +26,7 @@ use crate::surfaces::{
 
 pub(super) struct OmniRayChrome {
     pub window: gtk4::ApplicationWindow,
+    pub android_review: std::rc::Rc<super::android_review::Review>,
     pub revealer: gtk4::Revealer,
     pub card: gtk4::Box,
     pub split_row: gtk4::Box,
@@ -313,11 +314,13 @@ pub(super) fn build_omniray_chrome(
     footer_row.append(&hint_label);
     card.append(&footer_row);
 
-    revealer.set_child(Some(&card));
+    let android_review =
+        super::android_review::Review::attach(&window, &revealer, &card, &search_entry);
     outer.append(&revealer);
     crate::surfaces::frame_clock::set_reusable_layer_child(&window, &outer);
 
     OmniRayChrome {
+        android_review,
         window,
         revealer,
         card,

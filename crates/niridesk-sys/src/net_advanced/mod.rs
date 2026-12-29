@@ -11,6 +11,7 @@
 //! - **Fault-isolation & universal Arch rules**: Never hardcodes interface names, usernames, or
 //!   paths; never runs `pkexec` or writes `/etc` during read-only probes or unit tests.
 
+pub(crate) mod environment_file;
 mod hosts;
 mod nm_and_wg;
 mod proxy;
@@ -64,7 +65,7 @@ pub use nm_and_wg::{
     set_nm_connection_autoconnect, validate_nm_profile_name, validate_nm_uuid,
 };
 pub use proxy::{
-    SystemProxyConfig, apply_system_proxy_config, apply_system_proxy_config_at,
+    ProxyProfile, SystemProxyConfig, apply_system_proxy_config, apply_system_proxy_config_at,
     default_proxy_dropin_path, parse_proxy_environment_d_conf, probe_system_proxy_config,
     probe_system_proxy_config_at, render_proxy_environment_d_conf, validate_no_proxy_list,
     validate_proxy_url, validate_system_proxy_config,

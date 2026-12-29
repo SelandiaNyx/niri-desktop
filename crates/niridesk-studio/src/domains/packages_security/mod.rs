@@ -28,6 +28,7 @@ mod application_hub;
 mod aur_onboarding;
 mod catalog_sync;
 mod containers;
+pub(in crate::domains) use containers::wire_waydroid_launch;
 mod deprecated_migration;
 mod firewall_ports;
 mod firmware_trust_ui;

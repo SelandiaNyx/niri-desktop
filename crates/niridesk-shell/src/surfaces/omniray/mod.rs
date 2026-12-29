@@ -10,6 +10,7 @@
 //! - [`controllers`]: Focus-loss dismissal, entry activate, pointer clicks, mode clicks, and capture-phase keyboard navigation
 //! - This `mod.rs`: `OmniRaySurface` struct, thin `new()` orchestrator, and focus/animation/disarm lifecycle methods.
 
+mod android_review;
 mod callbacks;
 mod clipboard_ops;
 mod commands_catalog;
@@ -128,6 +129,7 @@ const fn clipboard_category_label(cat: ClipboardCategory, loc: UiLocale) -> &'st
 
 pub struct OmniRaySurface {
     pub window: gtk4::ApplicationWindow,
+    pub(crate) android_review: Rc<android_review::Review>,
     revealer: gtk4::Revealer,
     anim_gen: Rc<Cell<u64>>,
     card: gtk4::Box,
@@ -262,6 +264,7 @@ impl OmniRaySurface {
         );
 
         Self {
+            android_review: chrome.android_review,
             window: chrome.window,
             revealer: chrome.revealer,
             anim_gen: Rc::new(Cell::new(0)),
@@ -366,6 +369,7 @@ impl OmniRaySurface {
     }
 
     pub fn animate_close(&self, reduced_motion: bool) {
+        self.android_review.dismiss(false);
         self.disarm_clear_clip();
         self.disarm_sigkill();
         if let Some(src) = self.preview_debounce_timer.borrow_mut().take() {

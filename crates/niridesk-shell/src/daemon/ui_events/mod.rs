@@ -358,6 +358,7 @@ mod tests {
             let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel::<BackendCommand>();
             let (notif_sig_tx, _notif_sig_rx) = mpsc::unbounded_channel();
             let backend = BackendHandle {
+                launch_runtime: None,
                 cmd_tx,
                 notif_sig_tx,
                 brightness: BrightnessController::spawn_with_backend(

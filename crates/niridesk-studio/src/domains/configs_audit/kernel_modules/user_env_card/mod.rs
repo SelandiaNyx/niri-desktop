@@ -13,10 +13,10 @@
 //!   and `connect_destroy` cleanup.
 //!
 //! # Safety & Invariants
-//! - Only writes `$XDG_CONFIG_HOME/environment.d/61-niridesk-user-env.conf` via `niridesk-sys`.
+//! - Writes only its own drop-in and a private undo record via `niridesk-sys`.
 //! - Read-only preview mode blocks every mutating action across form, presets, edit, and delete.
 //! - Zero `unsafe`, zero `.unwrap()`/`.expect()` on fallible production paths, and zero strong
-//!   GTK reference cycles across `refresh_btn`, `render_slot`, `trigger_load`, or row actions.
+//!   GTK reference cycles across `refresh_btn`, `render_slot` or row actions.
 
 mod format_and_sanitize;
 mod render;

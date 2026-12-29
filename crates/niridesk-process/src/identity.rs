@@ -205,6 +205,13 @@ impl ProcessTarget {
         Ok(fd)
     }
 
+    /// Device/inode pair of the sampled executable. A read-only desktop
+    /// label can look this up without opening /proc or launching an app on
+    /// the UI thread. Never use the pair alone to authorize an operation.
+    pub fn executable_key(self) -> (u64, u64) {
+        (self.exe_device, self.exe_inode)
+    }
+
     /// Compare the executable sampled from procfs with metadata obtained from
     /// an independent launch path. This is a matching hint only. Every operation
     /// still revalidates the complete process identity against a fresh pidfd.

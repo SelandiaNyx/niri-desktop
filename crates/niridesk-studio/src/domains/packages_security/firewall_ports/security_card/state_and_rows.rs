@@ -247,8 +247,13 @@ pub(super) fn populate_security_rows(state: &Rc<SecurityCardState>) {
 
     let fw_ok =
         (rs.ufw_service_active && rs.ufw_conf_enabled == Some(true)) || rs.firewalld_active;
-    let (fw_desc, fw_badge, _) =
-        firewall_row_desc_and_badge(fw_ok, fw_backend, fw_backend_loaded, loc);
+    let unknown = fw_backend == Some(HostFirewallBackend::Ufw) && rs.ufw_conf_enabled.is_none();
+    let (fw_desc, fw_badge, _) = if unknown {
+        (tr(loc,"无法读取 UFW 配置，刷新后再检查防护状态。","UFW settings are unreadable. Refresh to check protection."),
+         tr(loc,"状态未知","Unknown"),false)
+    } else {
+        firewall_row_desc_and_badge(fw_ok, fw_backend, fw_backend_loaded, loc)
+    };
     let (keyring_desc, keyring_badge, keyring_ok) =
         format_keyring_security_summary(&rs.keyring_audit, loc);
 
@@ -348,7 +353,7 @@ pub(super) fn populate_security_rows(state: &Rc<SecurityCardState>) {
         row.append(&col);
         row.append(&badge);
 
-        if idx == 0 && fw_backend.is_some() {
+        if idx == 0 && fw_backend.is_some() && !unknown {
             append_firewall_toggle_button(&row, state, !fw_ok);
         }
 

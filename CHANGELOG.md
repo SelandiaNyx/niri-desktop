@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Application identity, containers and networking
+
+- Distinguish local executable evidence, Flatpak scopes and case-sensitive Android packages in the task tree. Review Android startup or thawing before dispatch from Studio or the desktop launcher.
+- Connect to local container engines on request. Verify instance identity before control or log reads. Review Flatpak actions by installation and preserve unrelated user permissions.
+- Separate runtime and permanent firewall rules. Keep single-rule undo scoped to the reviewed state. Preserve unrelated proxy and environment settings across saves and undo.
+
 ### Installation and release
 
 - Track the original and deployed state of each user file. Preserve unrelated files, matching untracked links and later edits during upgrades and uninstall.

@@ -11,6 +11,7 @@
 //! - **Degradation**: Read-only probes never trigger `pkexec` or block the GTK main thread;
 //!   gracefully degrades when `ss`, `ufw`, or `firewalld` are absent or inactive.
 
+mod changes;
 mod helpers;
 mod ports_card;
 mod ports_rules_refresh;

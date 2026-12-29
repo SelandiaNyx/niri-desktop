@@ -4,14 +4,15 @@
 //! and writes atomically with `0o600` permissions.
 
 use std::collections::{BTreeSet, HashSet};
-use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::system_ops::SystemOpsError;
 use super::{MAX_USER_ENV_VALUE_BYTES, MAX_USER_ENV_VARS, USER_ENV_DROPIN_REL_PATH};
+use crate::system_ops::SystemOpsError;
+
+mod profile;
+pub use profile::UserEnvironment;
 
 // ============================================================================
 // 2. Isolated User Session Environment Variables (`61-niridesk-user-env.conf`)
@@ -186,6 +187,9 @@ pub fn parse_user_env_conf(raw: &str) -> Vec<UserEnvEntry> {
         let Ok(key) = validate_posix_env_key(k_raw) else {
             continue;
         };
+        if UserEnvironment::reserved(&key) {
+            continue;
+        }
         let unquoted = unquote_systemd_env_value(v_raw);
         let Ok(value) = validate_env_value(&unquoted) else {
             continue;
@@ -210,6 +214,9 @@ pub fn render_user_env_conf(entries: &[UserEnvEntry]) -> Result<String, SystemOp
     let mut seen = HashSet::new();
     for entry in entries {
         let key = validate_posix_env_key(&entry.key)?;
+        if UserEnvironment::reserved(&key) {
+            return Err(SystemOpsError::Validation("reserved proxy variable".into()));
+        }
         let value = validate_env_value(&entry.value)?;
         if !seen.insert(key.clone()) {
             return Err(SystemOpsError::Validation(format!(
@@ -219,10 +226,7 @@ pub fn render_user_env_conf(entries: &[UserEnvEntry]) -> Result<String, SystemOp
         clean.push(UserEnvEntry { key, value });
     }
 
-    let mut out = String::from(
-        "# Managed by NiriDesk Studio · Isolated User Session Environment Variables\n\
-         # Completely isolated from 60-niridesk-proxy.conf.\n",
-    );
+    let mut out = String::from(profile::HEADER);
     for entry in clean {
         out.push_str(&entry.key);
         out.push('=');
@@ -234,62 +238,20 @@ pub fn render_user_env_conf(entries: &[UserEnvEntry]) -> Result<String, SystemOp
 
 /// Read `$XDG_CONFIG_HOME/environment.d/61-niridesk-user-env.conf`.
 pub fn load_user_env_vars() -> Result<Vec<UserEnvEntry>, SystemOpsError> {
-    load_user_env_vars_at(&default_user_env_dropin_path())
+    UserEnvironment::load().map(|snapshot| snapshot.entries().to_vec())
 }
 
-/// Symlink-safe bounded reader for `61-niridesk-user-env.conf` at an explicit path.
+/// Read the named private drop-in, rejecting alias paths and ambiguous records.
 pub fn load_user_env_vars_at(path: &Path) -> Result<Vec<UserEnvEntry>, SystemOpsError> {
-    match crate::fs_safe::read_string_bounded_strict(path, 256 * 1024, true) {
-        Ok(raw) => Ok(parse_user_env_conf(&raw)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-            let msg = e.to_string();
-            if msg.contains("non-regular") {
-                Err(SystemOpsError::Validation(msg))
-            } else {
-                Err(SystemOpsError::PermissionDenied(msg))
-            }
-        }
-        Err(e) if e.kind() == ErrorKind::InvalidData => Err(SystemOpsError::Validation(e.to_string())),
-        Err(e) => Err(SystemOpsError::Io(e)),
-    }
+    UserEnvironment::at(path).map(|snapshot| snapshot.entries().to_vec())
 }
 
-/// Write `$XDG_CONFIG_HOME/environment.d/61-niridesk-user-env.conf` atomically (mode `0600`).
+/// Compatibility list API. Studio holds its original snapshot throughout an edit.
 pub fn save_user_env_vars(entries: &[UserEnvEntry]) -> Result<(), SystemOpsError> {
-    save_user_env_vars_at(&default_user_env_dropin_path(), entries)
+    UserEnvironment::load()?.save_list(entries).map(|_| ())
 }
 
-/// Symlink-safe atomic `0600` writer for `61-niridesk-user-env.conf` at an explicit path.
+/// Isolated explicit-path variant of the same guarded save.
 pub fn save_user_env_vars_at(path: &Path, entries: &[UserEnvEntry]) -> Result<(), SystemOpsError> {
-    if let Some(parent) = path.parent()
-        && let Ok(pmeta) = fs::symlink_metadata(parent)
-        && pmeta.file_type().is_symlink()
-    {
-        return Err(SystemOpsError::PermissionDenied(format!(
-            "refusing to write inside symlinked environment.d directory: {}",
-            parent.display()
-        )));
-    }
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(SystemOpsError::PermissionDenied(format!(
-            "refusing to overwrite symlinked environment drop-in: {}",
-            path.display()
-        )));
-    }
-
-    if entries.is_empty() {
-        match fs::remove_file(path) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(SystemOpsError::Io(e)),
-        }
-    }
-
-    let rendered = render_user_env_conf(entries)?;
-    crate::fs_safe::atomic_write_bytes_strict(path, rendered.as_bytes(), 0o600, true)?;
-    Ok(())
+    UserEnvironment::at(path)?.save_list(entries).map(|_| ())
 }
-

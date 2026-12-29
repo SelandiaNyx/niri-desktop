@@ -18,19 +18,15 @@ mod weak_state;
 #[cfg(test)]
 mod tests;
 
-use std::rc::Rc;
-
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::probe_system_proxy_config;
 
-use self::actions::{wire_disable_button, wire_enable_switch, wire_save_button};
-use self::sanitize::format_proxy_probe_error;
+use self::actions::{wire_disable_button, wire_enable_switch, wire_history, wire_save_button};
 use self::weak_state::{ProxyCardCtx, WeakProxyWidgets};
 use crate::domains::{
     DomainCoordinator, build_disclosure, build_form_grid, build_section_card, labeled_field,
-    set_pointer,
+    make_pill_button, set_pointer,
 };
 use crate::runtime::StudioRuntime;
 
@@ -48,8 +44,8 @@ pub(in crate::domains::network_remote) fn build_proxy_card(
         tr(loc, "系统代理配置", "Isolated System Proxy"),
         Some(tr(
             loc,
-            "通过独立配置文件 ~/.config/environment.d/60-niridesk-proxy.conf 管理代理环境变量，停用时自动清理且零影响其他配置。",
-            "Manage session HTTP/HTTPS/SOCKS5/NO_PROXY via isolated ~/.config/environment.d/60-niridesk-proxy.conf (removed cleanly when disabled).",
+            "只修改此配置中的代理变量，保留手写项。开关反映文件状态，重新登录后由用户服务继承。",
+            "Only proxy variables in this file change. The switch shows saved settings. User services inherit them on the next login.",
         )),
     );
 
@@ -57,7 +53,7 @@ pub(in crate::domains::network_remote) fn build_proxy_card(
     state_badge.add_css_class("nd-badge");
 
     let sw_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let sw_lbl = gtk4::Label::new(Some(tr(loc, "启用代理", "Proxy Active")));
+    let sw_lbl = gtk4::Label::new(Some(tr(loc, "启用代理", "Enable proxy")));
     sw_lbl.add_css_class("nd-caption");
     let enable_switch = gtk4::Switch::builder()
         .active(false)
@@ -71,8 +67,13 @@ pub(in crate::domains::network_remote) fn build_proxy_card(
     sw_box.append(&sw_lbl);
     sw_box.append(&enable_switch);
 
+    let undo_btn = make_pill_button(tr(loc, "撤销", "Undo"), false);
+    undo_btn.set_visible(false);
+    let refresh_btn = make_pill_button(tr(loc, "刷新", "Refresh"), false);
     actions.append(&state_badge);
     actions.append(&sw_box);
+    actions.append(&undo_btn);
+    actions.append(&refresh_btn);
 
     let grid = build_form_grid();
 
@@ -81,7 +82,11 @@ pub(in crate::domains::network_remote) fn build_proxy_card(
         .hexpand(true)
         .build();
     let https_entry = gtk4::Entry::builder()
-        .placeholder_text(tr(loc, "输入 HTTPS 代理地址与端口", "http://127.0.0.1:7890"))
+        .placeholder_text(tr(
+            loc,
+            "输入 HTTPS 代理地址与端口",
+            "http://127.0.0.1:7890",
+        ))
         .hexpand(true)
         .build();
     let all_entry = gtk4::Entry::builder()
@@ -103,15 +108,22 @@ pub(in crate::domains::network_remote) fn build_proxy_card(
 
     for (e, a11y_lbl) in [
         (&http_entry, tr(loc, "HTTP 代理地址", "HTTP proxy address")),
-        (&https_entry, tr(loc, "HTTPS 代理地址", "HTTPS proxy address")),
+        (
+            &https_entry,
+            tr(loc, "HTTPS 代理地址", "HTTPS proxy address"),
+        ),
         (
             &all_entry,
             tr(loc, "SOCKS5 全局代理地址", "SOCKS5 or ALL proxy address"),
         ),
-        (&no_proxy_entry, tr(loc, "免代理直连列表", "Proxy bypass list")),
+        (
+            &no_proxy_entry,
+            tr(loc, "免代理直连列表", "Proxy bypass list"),
+        ),
     ] {
         e.update_property(&[gtk4::accessible::Property::Label(a11y_lbl)]);
-        e.set_sensitive(!runtime.read_only_mode);
+        e.add_css_class("nd-user-content");
+        e.set_sensitive(false);
         if runtime.read_only_mode {
             e.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
         }
@@ -164,8 +176,8 @@ pub(in crate::domains::network_remote) fn build_proxy_card(
     let action_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let feedback_lbl = gtk4::Label::new(Some(tr(
         loc,
-        "修改仅作用于独立代理配置片段，新启动应用或重新登录会话后全面生效。",
-        "Changes apply solely to the isolated environment.d drop-in for newly launched apps and future logins.",
+        "正在读取已保存的代理设置…",
+        "Reading saved proxy settings…",
     )));
     feedback_lbl.add_css_class("nd-caption");
     feedback_lbl.set_hexpand(true);
@@ -173,14 +185,14 @@ pub(in crate::domains::network_remote) fn build_proxy_card(
     feedback_lbl.set_xalign(0.0);
     feedback_lbl.set_wrap(true);
 
-    let disable_btn = gtk4::Button::with_label(tr(loc, "停用并移除配置", "Disable & Remove"));
+    let disable_btn = gtk4::Button::with_label(tr(loc, "停用代理", "Disable"));
     disable_btn.add_css_class("nd-action-danger");
     disable_btn.set_sensitive(false);
     set_pointer(&disable_btn);
 
-    let save_btn = gtk4::Button::with_label(tr(loc, "保存并应用", "Save & Apply"));
+    let save_btn = gtk4::Button::with_label(tr(loc, "保存并启用", "Save & Enable"));
     save_btn.add_css_class("nd-action-primary");
-    save_btn.set_sensitive(!runtime.read_only_mode);
+    save_btn.set_sensitive(false);
     set_pointer(&save_btn);
 
     action_row.append(&feedback_lbl);
@@ -189,7 +201,11 @@ pub(in crate::domains::network_remote) fn build_proxy_card(
     proxy_form_box.append(&action_row);
 
     let proxy_disclosure = build_disclosure(
-        tr(loc, "手动代理服务器与免代理列表", "Manual Proxy Server & Bypass List"),
+        tr(
+            loc,
+            "手动代理服务器与免代理列表",
+            "Manual Proxy Server & Bypass List",
+        ),
         None,
         false,
         &proxy_form_box,
@@ -210,49 +226,26 @@ pub(in crate::domains::network_remote) fn build_proxy_card(
             feedback_lbl: feedback_lbl.downgrade(),
             disable_btn: disable_btn.downgrade(),
             save_btn: save_btn.downgrade(),
+            refresh_btn: refresh_btn.downgrade(),
+            undo_btn: undo_btn.downgrade(),
             disclosure: proxy_disclosure.downgrade(),
         },
     );
 
-    // Track user edits so a late initial probe never overwrites text typed before probe returns.
-    if !runtime.read_only_mode {
-        for entry in [&http_entry, &https_entry, &all_entry, &no_proxy_entry] {
-            let syncing = Rc::clone(&ctx.syncing_entries);
-            let edited = Rc::clone(&ctx.user_edited);
-            entry.connect_changed(move |_| {
-                if !syncing.get() {
-                    edited.set(true);
-                }
-            });
-        }
+    // Hide pasted credentials even in read-only previews. The GtkEntry keeps
+    // the real value, so neither validation nor persistence sees masking text.
+    for entry in [&http_entry, &https_entry, &all_entry, &no_proxy_entry] {
+        let syncing = ctx.syncing_entries.clone();
+        let edited = ctx.user_edited.clone();
+        entry.connect_changed(move |entry| {
+            entry.set_visibility(!entry.text().contains('@'));
+            if !syncing.get() {
+                edited.set(true);
+            }
+        });
     }
 
-    // Initial async probe (surface JoinError instead of masking it as "Disabled"; skip if a
-    // user mutation started before the initial read returned).
-    {
-        let ctx_probe = ctx.clone();
-        coord.spawn_scoped(
-            runtime,
-            async move {
-                tokio::task::spawn_blocking(probe_system_proxy_config)
-                    .await
-                    .map_err(|e| e.to_string())
-            },
-            move |res| {
-                if ctx_probe.mutation_started.get() || ctx_probe.busy.get() {
-                    return;
-                }
-                match res {
-                    Ok(cfg) => ctx_probe.apply_config(&cfg, !ctx_probe.user_edited.get()),
-                    Err(err) => {
-                        let msg = format_proxy_probe_error(&err, ctx_probe.loc);
-                        ctx_probe.set_probe_failed(&msg);
-                    }
-                }
-            },
-        );
-    }
-
+    wire_history(&refresh_btn, &undo_btn, ctx.clone());
     wire_save_button(&save_btn, ctx.clone());
     wire_disable_button(&disable_btn, ctx.clone());
     wire_enable_switch(&enable_switch, ctx);

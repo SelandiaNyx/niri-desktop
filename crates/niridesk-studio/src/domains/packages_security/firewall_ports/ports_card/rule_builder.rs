@@ -1,37 +1,20 @@
-//! Section B of `"pkg-ports-rules"` — visual firewall rule builder UI and Polkit add-rule
-//! action wiring for `packages_security::firewall_ports::ports_card`.
-//!
-//! - **Owns**:
-//!   - `RuleBuilderSection`: Owned widget handles returned by `build_rule_builder_section`.
-//!   - `build_rule_builder_section`: Header badges, wrapping `FlowBox` rule builder, `read_only_mode`
-//!     inhibit state/tooltips, and initial rules loading inset.
-//!   - `wire_add_rule_actions`: Click & Enter-key submit handlers with confirmation dialogs and
-//!     scoped Polkit execution.
-//! - **Does NOT own**: Live listening ports (`ports_renderer.rs`) or rule delete rows
-//!   (`ports_rules_refresh/`).
-//! - **Safety & degradation**:
-//!   - Every captured widget in signal/async closures uses `glib::WeakRef`.
-//!   - `read_only_mode` disables all mutation controls and short-circuits submission.
-//!   - Raw parsed `port: u16`, static `proto` (`"tcp"` / `"udp"`), and `allow: bool` are sent
-//!     directly to `apply_firewall_port_rule_via_polkit`; error toasts are Bidi-sanitized.
+//! Rule entry, family/zone selector, confirmation and last-change undo.
+//! Only typed plans from the most recent read can reach the shared controller.
+//! GTK signal closures hold weak widget references and perform no blocking I/O.
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
-
+use super::super::changes::{RuleActions, issue_text};
+use super::super::helpers::parse_firewall_range_input;
+use crate::domains::packages_security::shared::set_flow_children_unfocusable;
+use crate::domains::set_pointer;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{FirewallBackendKind, apply_firewall_port_rule_via_polkit};
-
-use super::sanitize::{rule_apply_error_toast, rule_apply_success_toast, rule_confirm_copy};
-use crate::domains::packages_security::firewall_ports::helpers::parse_firewall_port_input;
-use crate::domains::packages_security::shared::{
-    confirm_suggested_action, set_flow_children_unfocusable,
-};
-use crate::domains::{DomainCoordinator, confirm_destructive, set_pointer};
-use crate::runtime::StudioRuntime;
+use std::rc::Rc;
 
 pub(super) struct RuleBuilderSection {
+    pub(super) builder: gtk4::FlowBox,
+    pub(super) scope_dd: gtk4::DropDown,
+    pub(super) undo_btn: gtk4::Button,
     pub(super) fw_backend_badge: gtk4::Label,
     pub(super) fw_state_badge: gtk4::Label,
     pub(super) port_entry: gtk4::Entry,
@@ -39,13 +22,6 @@ pub(super) struct RuleBuilderSection {
     pub(super) action_dd: gtk4::DropDown,
     pub(super) add_rule_btn: gtk4::Button,
     pub(super) rules_list_box: gtk4::Box,
-}
-
-pub(super) struct RuleBuilderWidgets<'a> {
-    pub(super) port_entry: &'a gtk4::Entry,
-    pub(super) proto_dd: &'a gtk4::DropDown,
-    pub(super) action_dd: &'a gtk4::DropDown,
-    pub(super) add_rule_btn: &'a gtk4::Button,
 }
 
 pub(super) fn build_rule_builder_section(
@@ -93,14 +69,14 @@ pub(super) fn build_rule_builder_section(
     builder_row.add_css_class("nd-inset");
 
     let port_entry = gtk4::Entry::builder()
-        .placeholder_text(tr(loc, "端口（如 8080）", "Port (e.g. 8080)"))
+        .placeholder_text(tr(loc, "端口或范围（80-90）", "Port or range (80-90)"))
         .width_chars(12)
         .hexpand(true)
         .build();
     port_entry.update_property(&[gtk4::accessible::Property::Label(tr(
         loc,
-        "目标端口号",
-        "Target port number",
+        "目标端口或范围",
+        "Target port or range",
     ))]);
 
     let proto_dd = gtk4::DropDown::from_strings(&["TCP", "UDP"]);
@@ -122,7 +98,7 @@ pub(super) fn build_rule_builder_section(
     ))]);
     set_pointer(&action_dd);
 
-    let add_rule_btn = gtk4::Button::with_label(tr(loc, "添加规则", "Add Rule"));
+    let add_rule_btn = gtk4::Button::with_label(tr(loc, "应用规则", "Apply Rule"));
     add_rule_btn.add_css_class("nd-action-primary");
     set_pointer(&add_rule_btn);
 
@@ -138,10 +114,24 @@ pub(super) fn build_rule_builder_section(
         add_rule_btn.set_tooltip_text(Some(ro_tip));
     }
 
+    let scope_dd = gtk4::DropDown::from_strings(&[tr(loc, "作用范围", "Scope")]);
+    scope_dd.add_css_class("nd-user-content");
+    scope_dd.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "作用范围",
+        "Rule scope",
+    ))]);
+    set_pointer(&scope_dd);
+    let undo_btn = gtk4::Button::with_label(tr(loc, "撤销上次更改", "Undo Last Change"));
+    undo_btn.set_visible(false);
+    set_pointer(&undo_btn);
+    builder_row.set_sensitive(false);
+    builder_row.insert(&scope_dd, -1);
     builder_row.insert(&port_entry, -1);
     builder_row.insert(&proto_dd, -1);
     builder_row.insert(&action_dd, -1);
     builder_row.insert(&add_rule_btn, -1);
+    builder_row.insert(&undo_btn, -1);
     set_flow_children_unfocusable(&builder_row);
     ports_body.append(&builder_row);
 
@@ -162,6 +152,9 @@ pub(super) fn build_rule_builder_section(
     ports_body.append(&rules_list_box);
 
     RuleBuilderSection {
+        builder: builder_row,
+        scope_dd,
+        undo_btn,
         fw_backend_badge,
         fw_state_badge,
         port_entry,
@@ -173,121 +166,64 @@ pub(super) fn build_rule_builder_section(
 }
 
 pub(super) fn wire_add_rule_actions(
-    widgets: RuleBuilderWidgets<'_>,
-    runtime: &StudioRuntime,
-    coord: &DomainCoordinator,
-    current_backend: Rc<RefCell<FirewallBackendKind>>,
-    rules_busy: Rc<Cell<bool>>,
-    refresh_all_fn: Rc<dyn Fn(bool)>,
-    loc: UiLocale,
+    widgets: &RuleBuilderSection,
+    actions: &Rc<RuleActions>,
+    refresh: Rc<dyn Fn(bool)>,
 ) {
-    let submit_rule: Rc<dyn Fn(&gtk4::Button)> = {
-        let rt_c = runtime.clone();
-        let coord_c = coord.clone();
-        let p_entry = widgets.port_entry.downgrade();
-        let pr_dd = widgets.proto_dd.downgrade();
-        let ac_dd = widgets.action_dd.downgrade();
-        let bk_slot = current_backend;
-        let busy_slot = rules_busy;
-        let ref_all = refresh_all_fn;
-
-        Rc::new(move |btn: &gtk4::Button| {
-            let (Some(p_entry), Some(pr_dd), Some(ac_dd)) =
-                (p_entry.upgrade(), pr_dd.upgrade(), ac_dd.upgrade())
-            else {
-                return;
-            };
-            if rt_c.read_only_mode || busy_slot.get() {
-                return;
-            }
-            let backend = *bk_slot.borrow();
-            if backend == FirewallBackendKind::None {
-                coord_c.toast(tr(
-                    loc,
-                    "未检测到可用的 UFW 或 firewalld 防火墙后端。",
-                    "No supported UFW or firewalld backend detected.",
-                ));
+    let scope = widgets.scope_dd.downgrade();
+    let protocol = widgets.proto_dd.downgrade();
+    let action = widgets.action_dd.downgrade();
+    let state = Rc::clone(actions);
+    let refresh_rule = Rc::clone(&refresh);
+    widgets.add_rule_btn.connect_clicked(move |button| {
+        let (Some(entry), Some(scope), Some(proto), Some(action)) = (
+            state.port_entry.upgrade(),
+            scope.upgrade(),
+            protocol.upgrade(),
+            action.upgrade(),
+        ) else {
+            return;
+        };
+        if !button.is_sensitive() || state.busy.get() || state.runtime.read_only_mode {
+            return;
+        }
+        let Some(view) = state.view.borrow().clone() else {
+            return;
+        };
+        let (first, last) = match parse_firewall_range_input(&entry.text()) {
+            Ok(p) => p,
+            Err(issue) => {
+                state.coord.toast(issue.localized_message(state.loc));
                 return;
             }
-            let port = match parse_firewall_port_input(&p_entry.text()) {
-                Ok(p) => p,
-                Err(err) => {
-                    coord_c.toast(err.localized_message(loc));
-                    return;
-                }
-            };
-            let proto = if pr_dd.selected() == 0 { "tcp" } else { "udp" };
-            let allow = ac_dd.selected() == 0;
-            let proto_upper = proto.to_ascii_uppercase();
-            let (heading, body, accept) =
-                rule_confirm_copy(allow, backend, port, &proto_upper, loc);
-
-            let btn_run = btn.downgrade();
-            let entry_run = p_entry.downgrade();
-            let rt_run = rt_c.clone();
-            let coord_run = coord_c.clone();
-            let busy_run = Rc::clone(&busy_slot);
-            let ref_run = Rc::clone(&ref_all);
-
-            let go = move || {
-                if busy_run.replace(true) {
-                    return;
-                }
-                if let Some(b) = btn_run.upgrade() {
-                    b.set_sensitive(false);
-                }
-                let btn_done = btn_run.clone();
-                let entry_done = entry_run.clone();
-                let busy_done = Rc::clone(&busy_run);
-                let coord_done = coord_run.clone();
-                let ref_done = Rc::clone(&ref_run);
-
-                // Raw validated port/proto/allow are passed verbatim to Polkit.
-                coord_run.spawn_scoped(
-                    &rt_run,
-                    async move { apply_firewall_port_rule_via_polkit(port, proto, allow).await },
-                    move |res| {
-                        busy_done.set(false);
-                        if let Some(b) = btn_done.upgrade() {
-                            b.set_sensitive(true);
-                        }
-                        match res {
-                            Ok(()) => {
-                                if let Some(e) = entry_done.upgrade() {
-                                    e.set_text("");
-                                }
-                                let msg = rule_apply_success_toast(allow, port, &proto_upper, loc);
-                                coord_done.toast(&msg);
-                                ref_done(false);
-                            }
-                            Err(err) => {
-                                let msg = rule_apply_error_toast(&err, loc);
-                                coord_done.toast(&msg);
-                            }
-                        }
-                    },
-                );
-            };
-
-            if allow {
-                confirm_suggested_action(Some(btn), &heading, body, accept, go);
-            } else {
-                confirm_destructive(Some(btn), &heading, body, accept, go);
-            }
-        })
-    };
-
-    {
-        let sub = Rc::clone(&submit_rule);
-        widgets.add_rule_btn.connect_clicked(move |btn| sub(btn));
-    }
-    {
-        let sub = Rc::clone(&submit_rule);
-        let btn_weak = widgets.add_rule_btn.downgrade();
-        widgets.port_entry.connect_activate(move |_| {
-            if let Some(btn) = btn_weak.upgrade() {
-                sub(&btn);
-            }
-        });
-    }
+        };
+        let proto = match proto.selected() {
+            0 => "tcp",
+            1 => "udp",
+            _ => return,
+        };
+        let allow = match action.selected() {
+            0 => true,
+            1 => false,
+            _ => return,
+        };
+        match view.plan_port(scope.selected() as usize, first, last, proto, allow) {
+            Ok(plan) => state.confirm(button, plan, false, true, Rc::clone(&refresh_rule)),
+            Err(issue) => state.coord.toast(issue_text(issue, state.loc)),
+        }
+    });
+    let add = widgets.add_rule_btn.downgrade();
+    widgets.port_entry.connect_activate(move |_| {
+        if let Some(b) = add.upgrade()
+            && b.is_sensitive()
+        {
+            b.emit_clicked();
+        }
+    });
+    let state = Rc::clone(actions);
+    widgets.undo_btn.connect_clicked(move |button| {
+        if let Some(undo) = state.undo.borrow().clone() {
+            state.confirm(button, undo, true, false, Rc::clone(&refresh));
+        }
+    });
 }

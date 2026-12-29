@@ -6,7 +6,6 @@
 //!   rejects symlinks on read, write, or removal.
 
 use std::collections::HashSet;
-use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
@@ -16,6 +15,9 @@ use crate::system_ops::SystemOpsError;
 
 use super::hosts::validate_hosts_hostname;
 use super::{PROXY_ALLOWED_SCHEMES, PROXY_DROPIN_REL_PATH};
+
+mod profile;
+pub use profile::ProxyProfile;
 
 /// Isolated user-session system proxy configuration stored exclusively in
 /// `$XDG_CONFIG_HOME/environment.d/60-niridesk-proxy.conf`.
@@ -51,6 +53,13 @@ fn contains_forbidden_env_chars(raw: &str) -> bool {
 /// Validate a proxy URL (`http://`, `https://`, `socks4://`, `socks4a://`, `socks5://`, `socks5h://`)
 /// requiring a valid IPv4/IPv6/RFC-1123 host and explicit port `1..=65535`.
 pub fn validate_proxy_url(raw: &str) -> Result<String, SystemOpsError> {
+    // Any segment may hold user info in a malformed URI. Do not include the
+    // supplied text, even a hostname or purported scheme, in errors.
+    parse_proxy_url(raw)
+        .map_err(|_| SystemOpsError::Validation("invalid proxy URL, scheme, host or port".into()))
+}
+
+fn parse_proxy_url(raw: &str) -> Result<String, SystemOpsError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
@@ -212,6 +221,11 @@ fn validate_single_no_proxy_token(tok: &str) -> Result<(), SystemOpsError> {
 
 /// Validate and normalize a comma-separated `NO_PROXY` bypass list.
 pub fn validate_no_proxy_list(raw: &str) -> Result<String, SystemOpsError> {
+    normalize_bypass(raw)
+        .map_err(|_| SystemOpsError::Validation("invalid proxy bypass list".into()))
+}
+
+fn normalize_bypass(raw: &str) -> Result<String, SystemOpsError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
@@ -338,10 +352,7 @@ pub fn render_proxy_environment_d_conf(cfg: &SystemProxyConfig) -> Result<String
         ..cfg.clone()
     })?;
 
-    let mut out = String::from(
-        "# Managed by NiriDesk Studio · Isolated User-Session System Proxy Drop-in\n\
-         # Safe to remove independently without affecting any sibling environment.d files.\n",
-    );
+    let mut out = String::from(profile::HEADER);
     if !clean.http_proxy.is_empty() {
         out.push_str(&format!(
             "HTTP_PROXY={}\nhttp_proxy={}\n",
@@ -372,52 +383,24 @@ pub fn render_proxy_environment_d_conf(cfg: &SystemProxyConfig) -> Result<String
 /// Read the isolated proxy configuration from an explicit drop-in file path.
 /// Rejects symlinks (matching [`apply_system_proxy_config_at`]), returning the disabled default.
 pub fn probe_system_proxy_config_at(path: &Path) -> SystemProxyConfig {
-    let Ok(raw) = crate::fs_safe::read_string_bounded_strict(path, 256 * 1024, true) else {
-        return SystemProxyConfig {
-            enabled: false,
-            http_proxy: String::new(),
-            https_proxy: String::new(),
-            all_proxy: String::new(),
-            no_proxy: "localhost,127.0.0.1,::1".to_string(),
-        };
-    };
-    parse_proxy_environment_d_conf(&raw)
+    ProxyProfile::at(path).map_or_else(|_| profile::empty(), |p| p.config)
 }
 
-/// Read `~/.config/environment.d/60-niridesk-proxy.conf`.
+/// Compatibility probe for display-only callers. Studio uses the fallible
+/// ProxyProfile::load so it never treats unreadable settings as disabled.
 pub fn probe_system_proxy_config() -> SystemProxyConfig {
-    probe_system_proxy_config_at(&default_proxy_dropin_path())
+    ProxyProfile::load().map_or_else(|_| profile::empty(), |p| p.config)
 }
 
-/// Enable (atomic write) or disable (isolated file removal) a proxy drop-in at `path`.
+/// Explicit fixture/path variant of the same checked transaction.
 pub fn apply_system_proxy_config_at(
     path: &Path,
     cfg: &SystemProxyConfig,
 ) -> Result<(), SystemOpsError> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(SystemOpsError::PermissionDenied(format!(
-            "refusing to modify symlinked proxy drop-in: {}",
-            path.display()
-        )));
-    }
-
-    if !cfg.enabled {
-        match fs::remove_file(path) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(SystemOpsError::Io(e)),
-        }
-    }
-
-    let rendered = render_proxy_environment_d_conf(cfg)?;
-    // Reject symlink targets at write time to close the TOCTOU window after `symlink_metadata`.
-    crate::fs_safe::atomic_write_bytes_strict(path, rendered.as_bytes(), 0o600, true)?;
-    Ok(())
+    ProxyProfile::at(path)?.save(cfg).map(|_| ())
 }
 
-/// Apply or remove `~/.config/environment.d/60-niridesk-proxy.conf` atomically.
+/// Save only known proxy keys. Unrelated assignments remain in the file.
 pub fn apply_system_proxy_config(cfg: &SystemProxyConfig) -> Result<(), SystemOpsError> {
-    apply_system_proxy_config_at(&default_proxy_dropin_path(), cfg)
+    ProxyProfile::load()?.save(cfg).map(|_| ())
 }

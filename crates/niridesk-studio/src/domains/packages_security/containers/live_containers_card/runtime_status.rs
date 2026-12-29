@@ -9,10 +9,7 @@
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{
-    ContainerState, LiveContainerInfo, LiveContainersReport, WaydroidAppsReport,
-    WaydroidSessionStatus,
-};
+use niridesk_sys::{ContainerState, LiveContainerInfo, LiveContainersReport};
 
 use crate::domains::BadgeKind;
 use crate::runtime::StudioInitialData;
@@ -21,26 +18,13 @@ use crate::runtime::StudioInitialData;
 pub(super) fn initial_containers_report(initial: &StudioInitialData) -> LiveContainersReport {
     LiveContainersReport {
         docker_installed: initial.containers_virt.docker_installed,
-        docker_daemon_reachable: initial.containers_virt.docker_active,
+        // A running systemd unit does not prove that this user can reach its socket.
+        docker_daemon_reachable: false,
         docker_error: None,
         podman_installed: initial.containers_virt.podman_installed,
         podman_reachable: false,
         podman_error: None,
         containers: Vec::new(),
-    }
-}
-
-/// Build the seed `WaydroidAppsReport` from synchronous initial probe metadata.
-pub(super) fn initial_waydroid_report(initial: &StudioInitialData) -> WaydroidAppsReport {
-    WaydroidAppsReport {
-        waydroid_installed: initial.containers_virt.waydroid_installed,
-        session_status: WaydroidSessionStatus {
-            waydroid_installed: initial.containers_virt.waydroid_installed,
-            container_running: initial.containers_virt.waydroid_active,
-            ..WaydroidSessionStatus::default()
-        },
-        apps: Vec::new(),
-        error: None,
     }
 }
 
@@ -69,7 +53,7 @@ pub(super) fn docker_chip_state(
     } else {
         (
             BadgeKind::Warn,
-            tr(loc, "Docker：守护未启动", "Docker: Daemon Stopped"),
+            tr(loc, "Docker：未连接", "Docker: Unavailable"),
         )
     }
 }
@@ -125,11 +109,17 @@ pub(super) fn empty_containers_message(
     read_only_mode: bool,
     loc: UiLocale,
 ) -> &'static str {
-    if !probed && !read_only_mode {
+    if !probed && read_only_mode {
         tr(
             loc,
-            "正在后台探测 Docker / Podman 容器列表…",
-            "Probing Docker/Podman containers in the background...",
+            "只读预览中未查询本机容器。",
+            "Local containers were not queried in this preview.",
+        )
+    } else if !probed {
+        tr(
+            loc,
+            "点击“查询容器”连接本机引擎，可能启动服务或初始化存储。",
+            "Use “Load containers” to connect locally. This may start services or initialize storage.",
         )
     } else if !rep.docker_installed && !rep.podman_installed {
         tr(
@@ -137,35 +127,35 @@ pub(super) fn empty_containers_message(
             "当前系统未安装 Docker 或 Podman 容器运行时。",
             "Neither Docker nor Podman container runtime is installed.",
         )
-    } else if rep.podman_reachable {
+    } else if rep.podman_reachable || rep.docker_daemon_reachable {
         tr(
             loc,
-            "当前未检测到任何运行中或已停止的 Docker / Podman 容器。",
-            "No running or stopped Docker/Podman containers found.",
+            "已连接的引擎中没有容器。",
+            "No containers were found on the connected engines.",
         )
     } else if is_docker_permission_denied(rep) {
         tr(
             loc,
-            "当前用户无权访问 Docker 套接字 (/var/run/docker.sock)；可将用户加入 docker 组后重新登录，或改用免 root 的 Podman。",
-            "Permission denied accessing /var/run/docker.sock; add your user to the docker group and re-login, or use rootless Podman.",
+            "当前用户无权访问本机 Docker 服务。",
+            "Your account cannot access the local Docker service.",
         )
     } else if rep.docker_installed && !rep.docker_daemon_reachable {
         tr(
             loc,
-            "Docker 守护服务当前未运行，可在上方容器与虚拟化引擎卡片启动后刷新。",
-            "Docker daemon is currently stopped; start it in the card above and refresh.",
+            "暂时无法查询本机 Docker 容器。",
+            "Local Docker containers could not be queried.",
         )
     } else if rep.podman_installed && !rep.podman_reachable {
         tr(
             loc,
-            "Podman 当前未连接或无可用会话，请确认用户级 Podman 环境正常后刷新。",
-            "Podman is currently unavailable; verify your rootless Podman session and refresh.",
+            "暂时无法查询当前用户的 Podman 容器。",
+            "Podman containers for this account could not be queried.",
         )
     } else {
         tr(
             loc,
-            "当前未检测到任何运行中或已停止的 Docker / Podman 容器。",
-            "No running or stopped Docker/Podman containers found.",
+            "已连接的引擎中没有容器。",
+            "No containers were found on the connected engines.",
         )
     }
 }

@@ -31,7 +31,7 @@ fn is_strict_valid_port_num(s: &str) -> bool {
         && s.parse::<u16>().is_ok_and(|p| p > 0)
 }
 
-fn is_valid_firewalld_port_spec(tok: &str) -> bool {
+pub(super) fn is_valid_firewalld_port_spec(tok: &str) -> bool {
     let Some((port_part, proto)) = tok.split_once('/') else {
         return false;
     };

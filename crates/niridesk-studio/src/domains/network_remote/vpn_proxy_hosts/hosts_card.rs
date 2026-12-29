@@ -208,9 +208,12 @@ pub(in crate::domains::network_remote) fn build_hosts_card(
     )));
     set_pointer(&apply_btn);
 
+    // On a partial final row a non-homogeneous FlowBox may measure the
+    // longer Apply action against the smaller Discard column. Let GTK use
+    // the widest minimum before deciding whether the actions need to wrap.
     let footer_actions = gtk4::FlowBox::builder()
         .selection_mode(gtk4::SelectionMode::None)
-        .homogeneous(false)
+        .homogeneous(true)
         .row_spacing(6)
         .column_spacing(6)
         .max_children_per_line(3)

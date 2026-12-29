@@ -203,7 +203,7 @@ fn docker_and_podman_parsers_cover_fallbacks_ports_errors_and_limits() {
         assert_eq!(list[1].name, "web-a, web-b");
         assert_eq!(list[1].state, ContainerState::Paused);
         assert_eq!(list[2].name, "fedcba987654");
-        assert_eq!(list[2].state, ContainerState::Running);
+        assert_eq!(list[2].state, ContainerState::Paused);
         assert_eq!(list[3].state, ContainerState::Exited);
         assert_eq!(list[4].status, "running");
         assert_eq!(list[4].state, ContainerState::Running);

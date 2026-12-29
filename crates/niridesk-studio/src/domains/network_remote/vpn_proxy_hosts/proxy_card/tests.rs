@@ -219,8 +219,8 @@ fn mask_proxy_credentials_handles_complex_urls_schemes_ipv6_and_non_secrets() {
 
 #[test]
 fn mask_proxy_credentials_redacts_real_validate_proxy_url_debug_errors() {
-    // Escaped quotes, backslashes, whitespace, control escapes, and Bidi escapes emitted by
-    // `{trimmed:?}` inside `niridesk_sys::validate_proxy_url`.
+    // The backend must omit all input. Also exercise the former Debug error
+    // shape so diagnostics from older sources retain their independent mask.
     let cases: [(&str, &str, &str); 6] = [
         (
             "http://alice:Sup3rSecret@127.0.0.1:7890/leak",
@@ -255,11 +255,9 @@ fn mask_proxy_credentials_redacts_real_validate_proxy_url_debug_errors() {
     ];
 
     for (url, secret, expected_fragment) in cases {
-        let raw_err = validate_proxy_url(url)
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
-        assert!(!raw_err.is_empty(), "expected validation error for {url}");
+        let backend = validate_proxy_url(url).unwrap_err().to_string();
+        assert!(!backend.contains(secret) && !backend.contains("://"));
+        let raw_err = format!("proxy URL {url:?}");
         let ui_zh = format_proxy_validation_error(&raw_err, UiLocale::ZhCn);
         assert!(!ui_zh.contains(secret), "secret leaked in {ui_zh}");
         assert!(
@@ -276,10 +274,9 @@ fn mask_proxy_credentials_redacts_real_validate_proxy_url_debug_errors() {
 
     // Multiple credentials separated by '@' without path segment: `sanitize_proxy_error` masks
     // before sanitizing Bidi/controls so masked host stays intact.
-    let raw_multi_at = validate_proxy_url("http://u:p@ss@127.0.0.1:7890")
-        .err()
-        .map(|e| e.to_string())
-        .unwrap_or_default();
+    let url = "http://u:p@ss@127.0.0.1:7890";
+    assert!(!validate_proxy_url(url).unwrap_err().to_string().contains("u:p"));
+    let raw_multi_at = format!("proxy URL {url:?}");
     let masked_multi_at = sanitize_proxy_error(&raw_multi_at, PROXY_ERROR_MAX_CHARS);
     assert!(!masked_multi_at.contains("u:p"));
     assert!(masked_multi_at.contains("http://***@127.0.0.1:7890"));
@@ -287,8 +284,8 @@ fn mask_proxy_credentials_redacts_real_validate_proxy_url_debug_errors() {
 
 #[test]
 fn mask_proxy_credentials_redacts_delimiters_nested_schemes_and_sibling_edges() {
-    // Real `validate_proxy_url` Debug errors containing '/', '?', '#', or nested "://" inside
-    // passwords MUST redact all credentials while keeping host:port intact (zero secret leak).
+    // Backend diagnostics contain no URL. Legacy Debug text must still redact
+    // credentials containing '/', '?', '#' and nested schemes.
     for (url, leaked_parts, expected_fragment) in [
         (
             "http://alice:pa/ss@127.0.0.1:7890",
@@ -331,13 +328,12 @@ fn mask_proxy_credentials_redacts_delimiters_nested_schemes_and_sibling_edges() 
             "http://***@proxy.local",
         ),
     ] {
-        let raw_err = validate_proxy_url(url)
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
-        assert!(!raw_err.is_empty(), "expected validation error for {url}");
+        let backend = validate_proxy_url(url).unwrap_err().to_string();
+        assert!(!backend.contains("://"));
+        let raw_err = format!("proxy URL {url:?}");
         let out = mask_proxy_credentials(&raw_err);
         for leaked in leaked_parts {
+            assert!(!backend.contains(leaked));
             assert!(!out.contains(leaked), "leaked {leaked:?} in {out}");
         }
         assert!(out.contains(expected_fragment), "missing {expected_fragment:?} in {out}");

@@ -1,187 +1,220 @@
-//! Firewall backend detection, bounded read-only probes, and Polkit rule builders/appliers.
-//!
-//! - **What this file owns**: `probe_firewall_rules` (concurrent `firewalld` queries,
-//!   `env_clear()` bounded probe runner, `fs_safe` bounded unprivileged UFW rule reads),
-//!   validated `pkexec` argument builders, and async Polkit mutation helpers.
-//! - **Explicitly does NOT touch**: Listening sockets (`listening`) or rule parsers
-//!   (`rules_parse`).
-//! - **Safety & fault-isolation boundaries**:
-//!   - Read-only `probe_firewall_rules` NEVER spawns `pkexec`.
-//!   - Every probe subprocess runs with `env_clear()`, sanitized `PATH`/`LC_ALL=C`/`NO_COLOR=1`,
-//!     timeout, `kill_on_drop(true)`, and `256 KiB` pipe capture cap (`Rule 5.1`).
-//!   - Rejects port `0`, invalid protocols, invalid service names, and rule number `0` before
-//!     invoking Polkit; passes `firewalld` arguments via `$1` to prevent shell interpolation.
+//! Complete, unprivileged firewall reads and compatibility entry points.
+//! Failed, truncated and invalid reads cannot authorize writes. Runtime and
+//! permanent firewalld zones remain distinct. The transaction module is the
+//! sole path to Polkit. Its direct argv never triggers a global daemon reload.
 
 use std::path::Path;
+use std::sync::Arc;
 
-use crate::app_store_and_netsec::{
-    POLKIT_SHORT_TIMEOUT, SHORT_PROBE_TIMEOUT, command_in_path, run_pkexec_strict,
-};
+use crate::app_store_and_netsec::SHORT_PROBE_TIMEOUT;
 use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
-use crate::fs_safe::read_string_bounded_strict;
 use crate::polkit::run_command_output_bounded_async;
-use crate::system_ops::{SystemOpsError, parse_ufw_conf_enabled, systemctl_is_active};
+use crate::system_ops::SystemOpsError;
 
+use super::environment::{self, Managers};
 use super::rules_parse::{
     FirewallBackendKind, FirewallPortRule, FirewallRulesSnapshot, MAX_FIREWALL_RULES,
-    is_valid_firewalld_service_name, parse_firewalld_list_ports, parse_ufw_status_numbered,
-    parse_ufw_user_rules,
+    is_valid_firewalld_port_spec, is_valid_firewalld_service_name,
 };
+use super::transaction::{FirewallIssue, FirewallScope, FirewallView, ScopeData};
+use super::ufw;
 
-const UFW_CONF_PATH: &str = "/etc/ufw/ufw.conf";
-const UFW_USER_RULES_V4_PATH: &str = "/etc/ufw/user.rules";
-const UFW_USER_RULES_V6_PATH: &str = "/etc/ufw/user6.rules";
-const MAX_FIREWALL_PROBE_OUTPUT_BYTES: usize = 256 * 1024;
-pub(super) const MAX_UFW_RULES_BYTES: usize = 512 * 1024;
-
-async fn run_firewall_probe_cmd(bin: &str, args: &[&str], label: &str) -> Option<String> {
-    let mut cmd = sanitized_tokio_command(bin, SessionEnvScope::Minimal).ok()?;
+async fn query(bin: &str, args: &[&str]) -> Result<String, FirewallIssue> {
+    const LIMIT: usize = 256 * 1024;
+    let mut cmd = sanitized_tokio_command(bin, SessionEnvScope::Minimal)
+        .map_err(|_| FirewallIssue::Unreadable)?;
     cmd.args(args);
-    let out = run_command_output_bounded_async(
-        cmd,
-        SHORT_PROBE_TIMEOUT,
-        MAX_FIREWALL_PROBE_OUTPUT_BYTES,
-        label,
-    )
-    .await
-    .ok()?;
-    if !out.status.success() {
-        return None;
+    let out = run_command_output_bounded_async(cmd, SHORT_PROBE_TIMEOUT, LIMIT + 1, bin)
+        .await
+        .map_err(|_| FirewallIssue::Unreadable)?;
+    if !out.status.success() || out.stdout.len() > LIMIT {
+        return Err(FirewallIssue::Unreadable);
     }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    String::from_utf8(out.stdout).map_err(|_| FirewallIssue::Unreadable)
 }
 
-pub(super) fn read_ufw_rules_files_bounded(
-    conf_path: &Path,
-    v4_path: &Path,
-    v6_path: &Path,
-    ufw_svc: bool,
-) -> FirewallRulesSnapshot {
-    let conf_enabled = parse_ufw_conf_enabled(conf_path);
-    let active = ufw_svc && conf_enabled.unwrap_or(true);
-    let v4_raw = read_string_bounded_strict(v4_path, MAX_UFW_RULES_BYTES, false).unwrap_or_default();
-    let v6_raw = read_string_bounded_strict(v6_path, MAX_UFW_RULES_BYTES, false).unwrap_or_default();
-    parse_ufw_user_rules(&v4_raw, &v6_raw, active)
+pub(super) fn zone_from_keys(
+    scope: FirewallScope,
+    keys: Vec<String>,
+) -> Result<ScopeData, FirewallIssue> {
+    let zone = match &scope {
+        FirewallScope::Runtime(zone) | FirewallScope::Permanent(zone)
+            if is_valid_firewalld_service_name(zone) =>
+        {
+            zone
+        }
+        _ => return Err(FirewallIssue::Unreadable),
+    };
+    if keys.len() > MAX_FIREWALL_RULES || keys.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(FirewallIssue::Unreadable);
+    }
+    let mut rows = Vec::with_capacity(keys.len());
+    for key in &keys {
+        let valid = match key.strip_prefix("service:") {
+            Some(name) => is_valid_firewalld_service_name(name),
+            None => is_valid_firewalld_port_spec(key),
+        };
+        if !valid {
+            return Err(FirewallIssue::Unreadable);
+        }
+        rows.push(FirewallPortRule {
+            rule_num: None,
+            target: key.clone(),
+            action: "ALLOW".into(),
+            from: zone.clone(),
+        });
+    }
+    Ok(ScopeData { scope, keys, rows })
 }
 
-fn detect_firewall_backend_sync(firewalld_active: bool) -> FirewallBackendKind {
-    let has_ufw = command_in_path("ufw");
-    let has_firewalld = command_in_path("firewalld")
-        || command_in_path("firewall-cmd")
-        || Path::new("/usr/lib/systemd/system/firewalld.service").is_file();
+fn parse_zone(
+    scope: FirewallScope,
+    ports: &str,
+    services: &str,
+) -> Result<ScopeData, FirewallIssue> {
+    let mut keys = Vec::new();
+    for p in ports.split_ascii_whitespace() {
+        if !is_valid_firewalld_port_spec(p) || keys.len() >= MAX_FIREWALL_RULES {
+            return Err(FirewallIssue::Unreadable);
+        }
+        keys.push(p.to_owned());
+    }
+    for name in services.split_ascii_whitespace() {
+        if !is_valid_firewalld_service_name(name) || keys.len() >= MAX_FIREWALL_RULES {
+            return Err(FirewallIssue::Unreadable);
+        }
+        keys.push(format!("service:{name}"));
+    }
+    keys.sort_unstable();
+    zone_from_keys(scope, keys)
+}
 
-    if has_firewalld && firewalld_active {
-        FirewallBackendKind::Firewalld
-    } else if has_ufw {
-        FirewallBackendKind::Ufw
-    } else if has_firewalld && command_in_path("systemctl") {
-        FirewallBackendKind::Firewalld
+async fn read_zone(
+    bin: &str,
+    zone: &str,
+    saved: bool,
+    active: bool,
+) -> Result<ScopeData, FirewallIssue> {
+    let flag = format!("--zone={zone}");
+    let mut ports = vec![flag.as_str(), "--list-ports"];
+    let mut services = vec![flag.as_str(), "--list-services"];
+    if active && saved {
+        ports.push("--permanent");
+        services.push("--permanent");
+    }
+    let (ports, services) = tokio::join!(query(bin, &ports), query(bin, &services));
+    let scope = if saved {
+        FirewallScope::Permanent(zone.into())
     } else {
-        FirewallBackendKind::None
+        FirewallScope::Runtime(zone.into())
+    };
+    parse_zone(scope, &ports?, &services?)
+}
+
+fn zone_view(
+    active: bool,
+    results: impl IntoIterator<Item = Result<ScopeData, FirewallIssue>>,
+) -> FirewallView {
+    let mut view = FirewallView {
+        backend: FirewallBackendKind::Firewalld,
+        active,
+        issue: None,
+        scopes: Vec::new(),
+    };
+    for result in results {
+        match result {
+            Ok(scope) => view.scopes.push(scope),
+            Err(issue) => view.issue = Some(issue),
+        }
+    }
+    view
+}
+
+async fn read_firewalld(active: bool) -> Result<FirewallView, FirewallIssue> {
+    let bin = if active {
+        "firewall-cmd"
+    } else {
+        "firewall-offline-cmd"
+    };
+    let raw = query(bin, &["--get-default-zone"]).await?;
+    let zone = raw.trim();
+    if !is_valid_firewalld_service_name(zone) {
+        return Err(FirewallIssue::Unreadable);
+    }
+    if active {
+        let (runtime, saved) = tokio::join!(
+            read_zone(bin, zone, false, true),
+            read_zone(bin, zone, true, true)
+        );
+        Ok(zone_view(true, [runtime, saved]))
+    } else {
+        Ok(zone_view(false, [read_zone(bin, zone, true, false).await]))
     }
 }
 
-/// Read-only probe of the host firewall backend (`UFW`, `firewalld`, or `None`), active state,
-/// and configured port rules without ever triggering a Polkit elevation prompt.
-pub async fn probe_firewall_rules() -> FirewallRulesSnapshot {
-    let (ufw_svc, firewalld_svc) = tokio::join!(
-        systemctl_is_active("ufw.service", false),
-        systemctl_is_active("firewalld.service", false),
-    );
-    let backend = detect_firewall_backend_sync(firewalld_svc);
+fn failed(backend: FirewallBackendKind, active: bool, issue: FirewallIssue) -> FirewallView {
+    FirewallView {
+        backend,
+        active,
+        scopes: vec![],
+        issue: Some(issue),
+    }
+}
 
-    match backend {
-        FirewallBackendKind::None => FirewallRulesSnapshot {
-            backend: FirewallBackendKind::None,
-            active: false,
-            rules: Vec::new(),
+async fn read_view(managers: Managers) -> Result<FirewallView, FirewallIssue> {
+    let active = managers.unit.running;
+    let mut view = match managers.backend {
+        FirewallBackendKind::Ufw => tokio::task::spawn_blocking(move || {
+            ufw::read_view(Path::new("/etc/ufw"), Path::new("/etc/default/ufw"), active)
+        })
+        .await
+        .map_err(|_| FirewallIssue::Unreadable)??,
+        FirewallBackendKind::Firewalld => read_firewalld(active).await?,
+        backend => FirewallView {
+            backend,
+            active,
+            issue: None,
+            scopes: vec![],
         },
-        // Read active firewalld ports & services concurrently; fall back to offline query when stopped.
-        FirewallBackendKind::Firewalld => {
-            let mut rules = Vec::new();
-            if firewalld_svc && command_in_path("firewall-cmd") {
-                let (ports_out, svcs_out) = tokio::join!(
-                    run_firewall_probe_cmd(
-                        "firewall-cmd",
-                        &["--list-ports"],
-                        "firewall-cmd --list-ports",
-                    ),
-                    run_firewall_probe_cmd(
-                        "firewall-cmd",
-                        &["--list-services"],
-                        "firewall-cmd --list-services",
-                    ),
-                );
-                if let Some(stdout) = ports_out {
-                    rules.extend(parse_firewalld_list_ports(&stdout));
-                }
-                if let Some(stdout) = svcs_out {
-                    for svc in stdout.split_whitespace() {
-                        if rules.len() >= MAX_FIREWALL_RULES {
-                            break;
-                        }
-                        if !is_valid_firewalld_service_name(svc) {
-                            continue;
-                        }
-                        rules.push(FirewallPortRule {
-                            rule_num: None,
-                            target: format!("service:{svc}"),
-                            action: "ALLOW".into(),
-                            from: "default-zone".into(),
-                        });
-                    }
-                }
-            } else if !firewalld_svc
-                && command_in_path("firewall-offline-cmd")
-                && let Some(stdout) = run_firewall_probe_cmd(
-                    "firewall-offline-cmd",
-                    &["--list-ports"],
-                    "firewall-offline-cmd --list-ports",
-                )
-                .await
-            {
-                rules.extend(parse_firewalld_list_ports(&stdout));
-            }
-            FirewallRulesSnapshot {
-                backend: FirewallBackendKind::Firewalld,
-                active: firewalld_svc,
-                rules,
-            }
-        }
-        FirewallBackendKind::Ufw => {
-            // SAFETY: `geteuid()` is thread-safe and infallible.
-            let is_root = unsafe { libc::geteuid() } == 0;
-            if is_root
-                && command_in_path("ufw")
-                && let Some(stdout) = run_firewall_probe_cmd(
-                    "ufw",
-                    &["status", "numbered"],
-                    "ufw status numbered",
-                )
-                .await
-            {
-                return parse_ufw_status_numbered(&stdout);
-            }
-
-            // Unprivileged path: bounded reads of world-readable `/etc/ufw/ufw.conf` + `user{,6}.rules`.
-            tokio::task::spawn_blocking(move || {
-                read_ufw_rules_files_bounded(
-                    Path::new(UFW_CONF_PATH),
-                    Path::new(UFW_USER_RULES_V4_PATH),
-                    Path::new(UFW_USER_RULES_V6_PATH),
-                    ufw_svc,
-                )
-            })
-            .await
-            .unwrap_or(FirewallRulesSnapshot {
-                backend: FirewallBackendKind::Ufw,
-                active: ufw_svc,
-                rules: Vec::new(),
-            })
-        }
+    };
+    if managers.conflict {
+        view.issue = Some(FirewallIssue::Conflict);
     }
+    Ok(view)
 }
 
+/// A probe may report a read-only reason alongside the rules it could safely
+/// display. An empty rule list is authoritative only without an issue.
+pub async fn probe_firewall_view() -> FirewallView {
+    let Ok(Ok(managers)) = tokio::task::spawn_blocking(environment::managers).await else {
+        return failed(FirewallBackendKind::None, false, FirewallIssue::Unreadable);
+    };
+    if managers.backend == FirewallBackendKind::None {
+        return FirewallView {
+            backend: managers.backend,
+            active: false,
+            scopes: vec![],
+            issue: None,
+        };
+    }
+    // Display remote-session restrictions before opening a dialog and repeat
+    // the check on the mutation path, since sessions may start at any time.
+    let (read, remote) = tokio::join!(
+        read_view(managers),
+        tokio::task::spawn_blocking(environment::guard_remote)
+    );
+    let mut view =
+        read.unwrap_or_else(|issue| failed(managers.backend, managers.unit.running, issue));
+    if let Err(issue) = remote.unwrap_or(Err(FirewallIssue::Unreadable)) {
+        view.issue.get_or_insert(issue);
+    }
+    view
+}
+
+/// Compatibility display snapshot for callers that do not edit rules.
+pub async fn probe_firewall_rules() -> FirewallRulesSnapshot {
+    probe_firewall_view().await.legacy_snapshot()
+}
 /// Validate firewall port/protocol and build exact `pkexec` arguments for the target backend.
 pub fn build_apply_firewall_port_rule_args(
     backend: FirewallBackendKind,
@@ -213,13 +246,7 @@ pub fn build_apply_firewall_port_rule_args(
             } else {
                 format!("--remove-port={spec}")
             };
-            Ok(vec![
-                "/usr/bin/sh".to_string(),
-                "-ec".to_string(),
-                "if systemctl is-active --quiet firewalld.service; then firewall-cmd --permanent \"$1\" && firewall-cmd --reload; else firewall-offline-cmd \"$1\"; fi".to_string(),
-                "niridesk-firewalld".to_string(),
-                flag,
-            ])
+            Ok(vec!["firewall-cmd".into(), "--permanent".into(), flag])
         }
         FirewallBackendKind::None => Err(SystemOpsError::CommandFailed(
             "neither ufw nor firewalld is installed on this system".into(),
@@ -227,19 +254,11 @@ pub fn build_apply_firewall_port_rule_args(
     }
 }
 
-/// Build validated `pkexec` arguments for deleting a numbered UFW firewall rule.
-pub fn build_delete_ufw_rule_args(rule_num: u32) -> Result<Vec<String>, SystemOpsError> {
-    if rule_num == 0 {
-        return Err(SystemOpsError::Validation(
-            "UFW rule number must be >= 1".into(),
-        ));
-    }
-    Ok(vec![
-        "ufw".to_string(),
-        "--force".to_string(),
-        "delete".to_string(),
-        rule_num.to_string(),
-    ])
+/// Retain the historical signature but never authorize a mutable row number.
+pub fn build_delete_ufw_rule_args(_: u32) -> Result<Vec<String>, SystemOpsError> {
+    Err(SystemOpsError::Validation(
+        "confirm an exact UFW rule and address family".into(),
+    ))
 }
 
 /// Build validated `pkexec` arguments for removing a permanent `firewalld` port, port range, or service rule.
@@ -253,10 +272,9 @@ pub fn build_delete_firewalld_port_rule_args(target: &str) -> Result<Vec<String>
             )));
         }
         return Ok(vec![
-            "/usr/bin/sh".to_string(),
-            "-ec".to_string(),
-            "if systemctl is-active --quiet firewalld.service; then firewall-cmd --permanent --remove-service=\"$1\" && firewall-cmd --reload; else firewall-offline-cmd --remove-service=\"$1\"; fi".to_string(),
-            "niridesk-firewalld-rm-svc".to_string(),
+            "firewall-cmd".into(),
+            "--permanent".into(),
+            "--remove-service".into(),
             svc.to_string(),
         ]);
     }
@@ -310,49 +328,83 @@ pub fn build_delete_firewalld_port_rule_args(target: &str) -> Result<Vec<String>
         )));
     }
     let flag = format!("--remove-port={normalized_port}/{proto}");
-    Ok(vec![
-        "/usr/bin/sh".to_string(),
-        "-ec".to_string(),
-        "if systemctl is-active --quiet firewalld.service; then firewall-cmd --permanent \"$1\" && firewall-cmd --reload; else firewall-offline-cmd \"$1\"; fi".to_string(),
-        "niridesk-firewalld-rm".to_string(),
-        flag,
-    ])
+    Ok(vec!["firewall-cmd".into(), "--permanent".into(), flag])
 }
 
-/// Remove a permanent `firewalld` port or service rule (`pkexec firewall-cmd --permanent ... && --reload`).
+/// The legacy API explicitly requests a saved firewalld rule. Never reload the
+/// daemon or silently change the running copy of that rule.
 pub async fn delete_firewalld_port_rule_via_polkit(target: &str) -> Result<(), SystemOpsError> {
-    let args = build_delete_firewalld_port_rule_args(target)?;
-    if !command_in_path("firewall-cmd") && !command_in_path("firewall-offline-cmd") {
-        return Err(SystemOpsError::CommandFailed(
-            "firewall-cmd is not installed on this system".into(),
-        ));
-    }
-    run_pkexec_strict(&args, POLKIT_SHORT_TIMEOUT, "firewalld remove rule").await?;
+    build_delete_firewalld_port_rule_args(target)?;
+    let view = Arc::new(probe_firewall_view().await);
+    let index = view
+        .scopes()
+        .position(|scope| matches!(scope, FirewallScope::Permanent(_)))
+        .ok_or(FirewallIssue::Unreadable)?;
+    let row = view
+        .rows(index)
+        .iter()
+        .position(|r| r.target == target.trim())
+        .ok_or(FirewallIssue::Stale)?;
+    view.plan_remove(index, row)?.apply().await?;
     Ok(())
 }
 
-/// Apply or deny a host firewall port rule (`port >= 1`, `proto` in `["tcp", "udp"]`) via Polkit,
-/// supporting both `ufw` and `firewalld` dynamically.
+/// Legacy one-port API. If a dual-stack UFW host requires an address family
+/// choice, callers must present the explicit scope chooser before elevation.
 pub async fn apply_firewall_port_rule_via_polkit(
     port: u16,
     proto: &str,
     allow: bool,
 ) -> Result<(), SystemOpsError> {
-    let firewalld_svc = systemctl_is_active("firewalld.service", false).await;
-    let backend = detect_firewall_backend_sync(firewalld_svc);
-    let args = build_apply_firewall_port_rule_args(backend, port, proto, allow)?;
-    run_pkexec_strict(&args, POLKIT_SHORT_TIMEOUT, "firewall port rule update").await?;
+    super::transaction::Port::new(port, port, proto)?;
+    let view = Arc::new(probe_firewall_view().await);
+    let index = match view.backend() {
+        FirewallBackendKind::Ufw if view.scopes().count() == 1 => 0,
+        FirewallBackendKind::Firewalld => view
+            .scopes()
+            .position(|scope| matches!(scope, FirewallScope::Permanent(_)))
+            .ok_or(FirewallIssue::Unreadable)?,
+        _ => return Err(FirewallIssue::Protected.into()),
+    };
+    view.plan_port(index, port, port, proto, allow)?
+        .apply()
+        .await?;
     Ok(())
 }
 
-/// Delete a numbered UFW firewall rule (`pkexec ufw --force delete <rule_num>`).
+/// Use FirewallView::plan_remove with the confirmed snapshot instead.
 pub async fn delete_ufw_rule_via_polkit(rule_num: u32) -> Result<(), SystemOpsError> {
-    let args = build_delete_ufw_rule_args(rule_num)?;
-    if !command_in_path("ufw") {
-        return Err(SystemOpsError::CommandFailed(
-            "ufw is not installed on this system".into(),
-        ));
+    build_delete_ufw_rule_args(rule_num).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_zone_results_are_read_only_and_keep_the_other_scope_visible() {
+        let scope = FirewallScope::Runtime("work".into());
+        let live = parse_zone(scope.clone(), "80/tcp 1000-1010/udp", "http").unwrap();
+        let view = Arc::new(zone_view(true, [Ok(live), Err(FirewallIssue::Unreadable)]));
+        assert_eq!(view.rows(0).len(), 3);
+        assert_eq!(view.issue(), Some(FirewallIssue::Unreadable));
+        assert!(!view.can_remove(0, 0));
+        assert_eq!(
+            view.plan_port(0, 443, 443, "tcp", true).unwrap_err(),
+            FirewallIssue::Unreadable
+        );
+        for bad in ["-public", "home\u{202e}", "name;id", "zone with spaces", ""] {
+            assert!(parse_zone(FirewallScope::Runtime(bad.into()), "80/tcp", "").is_err());
+        }
+        for (ports, services) in [
+            ("1/tcp 1/tcp", ""),
+            ("0/tcp", ""),
+            ("service:ssh", ""),
+            ("", "--bad"),
+            ("", "http http"),
+        ] {
+            assert!(parse_zone(scope.clone(), ports, services).is_err());
+        }
+        assert!(parse_zone(scope, &"1/tcp ".repeat(MAX_FIREWALL_RULES + 1), "").is_err());
     }
-    run_pkexec_strict(&args, POLKIT_SHORT_TIMEOUT, "ufw delete rule").await?;
-    Ok(())
 }

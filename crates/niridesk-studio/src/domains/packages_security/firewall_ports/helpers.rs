@@ -22,22 +22,35 @@ impl FirewallPortInputError {
             (Self::Empty, UiLocale::ZhCn) => "请输入端口号（1-65535，例如 8080）。",
             (Self::Empty, UiLocale::EnUs) => "Enter a port number (1-65535, e.g. 8080).",
             (Self::RangeNotSupported, UiLocale::ZhCn) => {
-                "当前 Polkit 端口规则仅支持单个端口号（1-65535，例如 8080）。"
+                "请输入一个端口号，或用短横线连接范围的两个端点。"
             }
             (Self::RangeNotSupported, UiLocale::EnUs) => {
-                "Single port number required (1-65535, e.g. 8080); port ranges are not supported by this backend."
+                "Enter a single port or a range such as 8000-8010."
             }
             (Self::OutOfRange, UiLocale::ZhCn) => "端口号必须位于 1 到 65535 之间。",
             (Self::OutOfRange, UiLocale::EnUs) => "Port number must be between 1 and 65535.",
             (Self::InvalidSyntax, UiLocale::ZhCn) => "端口号格式无效，请输入 1-65535 的纯数字。",
-            (Self::InvalidSyntax, UiLocale::EnUs) => {
-                "Invalid port syntax; enter digits between 1 and 65535."
-            }
+            (Self::InvalidSyntax, UiLocale::EnUs) => "Use digits between 1 and 65535.",
         }
     }
 }
 
-pub(in crate::domains::packages_security) fn parse_firewall_port_input(raw: &str) -> Result<u16, FirewallPortInputError> {
+/// A single endpoint still uses the stricter shared parser. Accept both
+/// firewalld and UFW range separators, never mixed lists or reversed bounds.
+pub(super) fn parse_firewall_range_input(raw: &str) -> Result<(u16, u16), FirewallPortInputError> {
+    let raw = raw.trim();
+    let (lo, hi) = raw.split_once(['-', ':']).unwrap_or((raw, raw));
+    let lo = parse_firewall_port_input(lo)?;
+    let hi = parse_firewall_port_input(hi)?;
+    if lo > hi {
+        return Err(FirewallPortInputError::RangeNotSupported);
+    }
+    Ok((lo, hi))
+}
+
+pub(in crate::domains::packages_security) fn parse_firewall_port_input(
+    raw: &str,
+) -> Result<u16, FirewallPortInputError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(FirewallPortInputError::Empty);
@@ -67,7 +80,9 @@ pub(in crate::domains::packages_security) fn sort_listening_ports(ports: &mut [L
     });
 }
 
-pub(in crate::domains::packages_security) fn format_listening_endpoint(info: &ListeningPortInfo) -> String {
+pub(in crate::domains::packages_security) fn format_listening_endpoint(
+    info: &ListeningPortInfo,
+) -> String {
     let addr = info.local_addr.as_str();
     if addr.contains(':') && !(addr.starts_with('[') && addr.ends_with(']')) {
         format!("[{addr}]:{}", info.port)
@@ -76,7 +91,10 @@ pub(in crate::domains::packages_security) fn format_listening_endpoint(info: &Li
     }
 }
 
-pub(in crate::domains::packages_security) fn format_process_owner(info: &ListeningPortInfo, loc: UiLocale) -> (String, bool) {
+pub(in crate::domains::packages_security) fn format_process_owner(
+    info: &ListeningPortInfo,
+    loc: UiLocale,
+) -> (String, bool) {
     let pname = info.process_name.trim();
     match (pname.is_empty(), info.pid) {
         (true, None) => (
@@ -234,4 +252,3 @@ pub(in crate::domains::packages_security) fn format_keyring_security_summary(
 
     (desc, badge, ok)
 }
-
