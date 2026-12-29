@@ -34,6 +34,10 @@ fn validate_clean_workspace_token(cmd: &str, label: &str, raw: &str) -> Result<S
 }
 
 pub(super) fn parse_cast_command(cmd: &str, rest: &[String]) -> Result<CliCommand, CliParseError> {
+    let target_required = || CliParseError::InvalidArgument {
+        command: cmd.to_owned(),
+        reason: "cast-target-required".to_string(),
+    };
     match rest.first().map(String::as_str) {
         None | Some("status") | Some("--status") => {
             ensure_no_extra_args(cmd, rest.get(1..).unwrap_or(&[]))?;
@@ -41,22 +45,21 @@ pub(super) fn parse_cast_command(cmd: &str, rest: &[String]) -> Result<CliComman
         }
         Some("window") => {
             ensure_no_extra_args(cmd, rest.get(2..).unwrap_or(&[]))?;
-            let id = match rest.get(1) {
-                None => None,
-                Some(raw) => Some(raw.parse::<u64>().map_err(|_| CliParseError::InvalidArgument {
-                    command: cmd.to_string(),
-                    reason: format!("invalid window id '{raw}'"),
-                })?),
-            };
-            Ok(CliCommand::Rpc(DaemonRequest::CastSetWindow { id }))
+            let id = rest
+                .get(1)
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or_else(target_required)?;
+            Ok(CliCommand::Rpc(DaemonRequest::CastSetWindow {
+                id: Some(id),
+            }))
         }
         Some("monitor") | Some("output") => {
             ensure_no_extra_args(cmd, rest.get(2..).unwrap_or(&[]))?;
             let output = match rest.get(1) {
-                Some(raw) if !raw.trim().is_empty() => {
+                Some(raw) if !raw.is_empty() && raw.trim() == raw && raw.chars().count() <= 64 => {
                     Some(validate_clean_workspace_token(cmd, "monitor output", raw)?)
                 }
-                _ => None,
+                _ => return Err(target_required()),
             };
             Ok(CliCommand::Rpc(DaemonRequest::CastSetMonitor { output }))
         }

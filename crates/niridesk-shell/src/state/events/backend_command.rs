@@ -24,11 +24,6 @@ pub enum BackendCommand {
     FocusWindow(u64),
     CloseWindow(u64),
     ToggleOverview,
-    CastSetWindow(Option<u64>),
-    CastSetMonitor(Option<String>),
-    CastClearTarget,
-    CastStop(u64),
-    CastStopAll(Vec<u64>),
     WorkspaceRename {
         name: String,
         workspace: Option<String>,

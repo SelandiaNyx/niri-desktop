@@ -19,6 +19,7 @@ pub enum SystemTarget {
     ScxService,
     ScxLoader,
     ScxLoaderLegacy,
+    CameraBlock,
 }
 
 use SystemTarget::*;
@@ -37,6 +38,7 @@ pub const SYSTEM_TARGETS: &[SystemTarget] = &[
     ScxService,
     ScxLoader,
     ScxLoaderLegacy,
+    CameraBlock,
 ];
 
 impl SystemTarget {
@@ -61,6 +63,7 @@ impl SystemTarget {
             Blacklist => "etc.modprobe_blacklist_niridesk",
             VirtualMemory => "etc.sysctl_studio",
             HugePages => "etc.thp_madvise",
+            CameraBlock => "etc.camera_uvc_block",
         }
     }
 
@@ -79,6 +82,7 @@ impl SystemTarget {
             Blacklist => kernel_modules::MODPROBE_BLACKLIST_STUDIO_PATH,
             VirtualMemory => "/etc/sysctl.d/99-niridesk-studio.conf",
             HugePages => "/etc/tmpfiles.d/99-niridesk-thp-madvise.conf",
+            CameraBlock => crate::camera::PATH,
         }
     }
 
@@ -98,6 +102,7 @@ impl SystemTarget {
             ZramDropin => zram::MAX_DROPIN_BYTES,
             ModulesLoad | Blacklist => kernel_modules::MAX_DROPIN_BYTES,
             VirtualMemory | HugePages => 64 * 1024,
+            CameraBlock => crate::camera::MAX_BYTES,
         }
     }
 
@@ -129,6 +134,7 @@ impl SystemTarget {
             PacmanOptions => pacman::options::validate_change(before, after),
             ModulesLoad => kernel_modules::validate_load(before, after),
             Blacklist => kernel_modules::validate_blacklist(before, after),
+            CameraBlock => crate::camera::validate(before, after),
             ZramDropin | VirtualMemory | HugePages => {
                 for text in [before, after].into_iter().flatten() {
                     match self {

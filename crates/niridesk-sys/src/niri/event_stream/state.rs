@@ -33,6 +33,8 @@ pub struct NiriLiveState {
     pub last_config_failed: bool,
     /// Active screencast streams keyed strictly by `stream_id` (matching `CastStopped`).
     pub casts: HashMap<u64, NiriCast>,
+    /// Only the live, pinned EventStream grants a basis for action.
+    pub cast_origin: Option<crate::niri::cast_review::CastOrigin>,
 }
 
 impl NiriLiveState {
@@ -239,12 +241,25 @@ impl NiriLiveState {
                 for cast in casts {
                     self.casts.insert(cast.stream_id, cast.clone());
                 }
+                if let Some(source) = &mut self.cast_origin {
+                    source.initial(self.casts.len() == casts.len() && casts.len() <= 128);
+                }
             }
             NiriEvent::CastStartedOrChanged { cast } => {
                 self.casts.insert(cast.stream_id, cast.clone());
+                if self.casts.len() > 128 {
+                    self.invalidate_casts();
+                }
             }
             NiriEvent::CastStopped { stream_id } => {
                 self.casts.remove(stream_id);
+            }
+            NiriEvent::Unknown(value)
+                if value
+                    .as_object()
+                    .is_some_and(|fields| fields.keys().any(|name| name.starts_with("Cast"))) =>
+            {
+                self.invalidate_casts()
             }
             NiriEvent::OutputsChanged
             | NiriEvent::ScreenshotCaptured { .. }

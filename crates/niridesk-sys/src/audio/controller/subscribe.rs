@@ -11,8 +11,12 @@ use super::AudioController;
 use crate::audio::{AudioError, AudioSnapshot, pulse_ops};
 
 struct StopOnDrop(SyncSender<()>);
-type Worker =
-    fn(SyncSender<()>, std::sync::mpsc::Receiver<()>, mpsc::Sender<()>) -> Result<(), AudioError>;
+type Worker = fn(
+    SyncSender<()>,
+    std::sync::mpsc::Receiver<()>,
+    mpsc::Sender<()>,
+    std::sync::Arc<std::sync::atomic::AtomicU64>,
+) -> Result<(), AudioError>;
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
         // The worker is either waiting, handling a disconnect or finishing
@@ -65,11 +69,12 @@ impl AudioController {
                 let (wake, stopped) = sync_channel(1);
                 let stop = StopOnDrop(wake.clone());
                 let (ev_tx, mut ev_rx) = mpsc::channel(1);
+                let cards = controller.profiles.revision.clone();
                 // Dropping the handle detaches the thread. StopOnDrop remains
                 // owned by this task even across cancellation at any await.
                 let _worker = std::thread::Builder::new()
                     .name("niridesk-pulse-sub".into())
-                    .spawn(move || run(wake, stopped, ev_tx));
+                    .spawn(move || run(wake, stopped, ev_tx, cards));
                 // On spawn failure ev_tx is dropped too, taking the same path
                 // as a disconnected server (including bounded reconnect).
                 let mut first = true;

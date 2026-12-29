@@ -173,7 +173,6 @@ pub fn parse_pactl_cards_json(raw_json: &str) -> Result<Vec<AudioCardInfo>, Audi
                 let priority = json_u32(prof_val.get("priority"));
                 let available = parse_bool_or_availability(prof_val.get("available"));
                 let active = active_profile.as_deref() == Some(p_name);
-                let bluetooth_codec = BluetoothCodecKind::from_profile_name(p_name);
 
                 profiles.push(AudioCardProfileInfo {
                     name: p_name.to_string(),
@@ -183,7 +182,7 @@ pub fn parse_pactl_cards_json(raw_json: &str) -> Result<Vec<AudioCardInfo>, Audi
                     priority,
                     available,
                     active,
-                    bluetooth_codec,
+                    bluetooth_codec: None,
                 });
             }
         }
@@ -200,6 +199,11 @@ pub fn parse_pactl_cards_json(raw_json: &str) -> Result<Vec<AudioCardInfo>, Audi
         });
 
         let (bus, bus_raw) = classify_card_bus(&name, &driver, props, &profiles);
+        if bus == AudioCardBus::Bluetooth {
+            for profile in &mut profiles {
+                profile.bluetooth_codec = BluetoothCodecKind::from_profile_name(&profile.name);
+            }
+        }
 
         // Only Bluetooth cards carry a BlueZ address; ALSA cards populate `device.string`
         // with strings like `front:CARD=PCH` that also contain ':' and exceed 11 bytes.

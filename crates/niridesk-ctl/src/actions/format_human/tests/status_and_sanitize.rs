@@ -61,8 +61,8 @@ fn cast_status_formats_idle_and_active_streams_single_language() {
         (
             0,
             false,
-            "屏幕共享：当前无活跃投屏流",
-            "Screencast: no active streams",
+            "未收到活跃共享报告，无法据此确认共享已结束。",
+            "No active streams reported. This does not confirm that sharing has ended.",
         ),
         (
             2,
@@ -96,6 +96,25 @@ fn cast_status_formats_idle_and_active_streams_single_language() {
         assert_eq!(en, expected_en);
         assert!(validate_single_language_copy(UiLocale::ZhCn, &zh).is_ok());
         assert!(validate_single_language_copy(UiLocale::EnUs, &en).is_ok());
+    }
+}
+
+#[test]
+fn cast_receipts_do_not_echo_connectors_or_claim_remote_input_revocation() {
+    for loc in UiLocale::ALL {
+        for receipt in [
+            "cast_monitor=PrivateDisplay",
+            "cast_window=123",
+            "cast_target=cleared",
+            "cast_stopped_session=4",
+            "cast_stopped_all=0",
+            "cast_stopped_all=3",
+        ] {
+            let text = localize_ack_message(receipt, loc);
+            assert!(!text.contains("PrivateDisplay") && !text.contains("cast_"));
+            assert!(!text.contains("remote access") && !text.contains("远程控制"));
+            assert_eq!(niridesk_design::contains_cjk(&text), loc == UiLocale::ZhCn);
+        }
     }
 }
 

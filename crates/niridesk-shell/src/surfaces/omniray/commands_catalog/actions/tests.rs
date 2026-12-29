@@ -279,11 +279,9 @@ fn to_ui_event_maps_all_27_actions_across_all_locales_and_rail_styles() {
                         } if style == expected_next_rail
                     ),
                     OsActionKind::ToggleOverview => matches!(ev, UiEvent::ToggleOverview),
-                    OsActionKind::CastSetFocusedWindow => {
-                        matches!(ev, UiEvent::CastSetWindow(None))
-                    }
-                    OsActionKind::CastSetFocusedMonitor => {
-                        matches!(ev, UiEvent::CastSetMonitor(None))
+                    OsActionKind::CastSetFocusedWindow | OsActionKind::CastSetFocusedMonitor => {
+                        matches!(ev, UiEvent::OpenStudioCard { tab: StudioTab::AudioCapture, card_id }
+                            if card_id == "capture-dynamic-cast")
                     }
                     OsActionKind::CastClearTarget => matches!(ev, UiEvent::CastClearTarget),
                     OsActionKind::CastStopAll => matches!(ev, UiEvent::CastStopAll),

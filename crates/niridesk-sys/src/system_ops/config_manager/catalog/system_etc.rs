@@ -228,6 +228,18 @@ pub(super) fn append_system_targets(
             "Studio-managed kernel module blacklist drop-in /etc/modprobe.d/99-niridesk-blacklist.conf with critical-module protection (Polkit auth)",
         ),
         mk_entry(
+            niridesk_config::SystemTarget::CameraBlock.id(),
+            ConfigCategory::ReadOnlySystemEtc,
+            ConfigSyntaxKind::IniOrConf,
+            mgr.etc_dir.join("modprobe.d/98-niridesk-camera-block.conf"),
+            false,
+            true,
+            "USB 摄像头加载规则",
+            "USB camera loading rule",
+            "限制以后通过 modprobe 加载 uvcvideo。不会停用正在运行的设备，仅接受 Studio 的完整规则。",
+            "Restricts future uvcvideo loads through modprobe. Only complete Studio rules are accepted. Live devices are unaffected.",
+        ),
+        mk_entry(
             "etc.greetd",
             ConfigCategory::ReadOnlySystemEtc,
             ConfigSyntaxKind::Toml,

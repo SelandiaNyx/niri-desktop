@@ -6,12 +6,11 @@ use std::time::{Duration, Instant};
 
 use gtk4::prelude::WidgetExt;
 use gtk4_layer_shell::KeyboardMode;
-use niridesk_ipc::{DaemonEvent, OsdPayload, ShellSurface, SurfaceAction, UiLocale};
+use niridesk_ipc::{DaemonEvent, ShellSurface, SurfaceAction};
 
-use super::super::surfaces_lifecycle::schedule_coalesced_ui_flush;
 use super::super::theme_engine::{ThemeUpdateParams, schedule_deferred_theme_housekeeping};
 use super::super::ShellCoordinator;
-use super::{finish_omniray_sibling_unmaps, open_or_switch_omniray, sync_niri_cast_snapshot};
+use super::{finish_omniray_sibling_unmaps, open_or_switch_omniray};
 use crate::state::{BackendCommand, QuickDeckSection, UiEvent};
 
 pub(super) fn handle_surface_and_niri_event(
@@ -367,120 +366,21 @@ pub(super) fn handle_surface_and_niri_event(
             let guard = rc_coord.borrow();
             guard.rail.toggle_cast_menu(&guard.model);
         }
-        UiEvent::NiriCastsSynced(casts) => {
-            let mut guard = rc_coord.borrow_mut();
-            guard.model.niri.casts.clear();
-            for cast in casts {
-                guard.model.niri.casts.insert(cast.stream_id, cast);
-            }
-            sync_niri_cast_snapshot(&mut guard.model);
-            guard.rail.sync_from_model(&guard.model);
-            guard.rail.sync_cast_menu_if_open(&guard.model);
-            guard.stage_rail_dirty = true;
-            drop(guard);
-            schedule_coalesced_ui_flush(rc_coord);
-        }
-        UiEvent::CastSetWindow(id_opt) => {
-            let (resolved_id, loc) = {
-                let guard = rc_coord.borrow();
-                (
-                    id_opt.or(guard.model.last_focused_window_id),
-                    guard.model.locale(),
-                )
-            };
-            rc_coord
-                .borrow()
-                .backend
-                .send(BackendCommand::CastSetWindow(resolved_id));
-            let label = match (loc, resolved_id) {
-                (UiLocale::ZhCn, Some(id)) => format!("已切换投屏至窗口 #{id}"),
-                (UiLocale::ZhCn, None) => "已切换投屏至当前焦点窗口".to_string(),
-                (UiLocale::EnUs, Some(id)) => format!("Cast switched to window #{id}"),
-                (UiLocale::EnUs, None) => "Cast switched to focused window".to_string(),
-            };
-            rc_coord.borrow().present_osd(&OsdPayload::Custom {
-                icon: "video-display-symbolic".to_string(),
-                label,
-                progress: None,
-            });
-        }
-        UiEvent::CastSetMonitor(output) => {
-            let loc = rc_coord.borrow().model.locale();
-            let label = match (&output, loc) {
-                (Some(out), UiLocale::ZhCn) => format!("已切换投屏至显示器 {out}"),
-                (None, UiLocale::ZhCn) => "已切换投屏至当前显示器".to_string(),
-                (Some(out), UiLocale::EnUs) => format!("Cast switched to monitor {out}"),
-                (None, UiLocale::EnUs) => "Cast switched to focused monitor".to_string(),
-            };
-            rc_coord
-                .borrow()
-                .backend
-                .send(BackendCommand::CastSetMonitor(output));
-            rc_coord.borrow().present_osd(&OsdPayload::Custom {
-                icon: "video-display-symbolic".to_string(),
-                label,
-                progress: None,
-            });
-        }
         UiEvent::CastClearTarget => {
-            let loc = rc_coord.borrow().model.locale();
-            rc_coord
-                .borrow()
-                .backend
-                .send(BackendCommand::CastClearTarget);
-            rc_coord.borrow().present_osd(&OsdPayload::Custom {
-                icon: "video-display-symbolic".to_string(),
-                label: niridesk_design::tr(loc, "已清空动态投屏画面", "Cleared dynamic cast target")
-                    .to_string(),
-                progress: None,
-            });
+            super::casts::submit(rc_coord, super::casts::Command::Clear, None, None);
         }
-        UiEvent::CastStop(session_id) => {
-            let loc = rc_coord.borrow().model.locale();
-            rc_coord
-                .borrow()
-                .backend
-                .send(BackendCommand::CastStop(session_id));
-            rc_coord.borrow().present_osd(&OsdPayload::Custom {
-                icon: "media-playback-stop-symbolic".to_string(),
-                label: niridesk_design::tr(loc, "已停止投屏会话", "Stopped screencast session").to_string(),
-                progress: None,
-            });
+        UiEvent::CastStop { source, session_id } => {
+            super::casts::submit(
+                rc_coord,
+                super::casts::Command::Stop(session_id),
+                Some(source),
+                None,
+            );
         }
         UiEvent::CastStopAll => {
-            let (ids, loc) = {
-                let guard = rc_coord.borrow();
-                (guard.model.niri.stoppable_session_ids(), guard.model.locale())
-            };
-            let count = ids.len();
-            if !ids.is_empty() {
-                rc_coord
-                    .borrow()
-                    .backend
-                    .send(BackendCommand::CastStopAll(ids));
-            }
-            let label = match loc {
-                UiLocale::ZhCn => {
-                    if count == 0 {
-                        "当前没有可停止的投屏会话".to_string()
-                    } else {
-                        format!("已停止 {count} 个投屏会话")
-                    }
-                }
-                UiLocale::EnUs => {
-                    if count == 0 {
-                        "No stoppable cast sessions".to_string()
-                    } else {
-                        format!("Stopped {count} cast session(s)")
-                    }
-                }
-            };
-            rc_coord.borrow().present_osd(&OsdPayload::Custom {
-                icon: "media-playback-stop-symbolic".to_string(),
-                label,
-                progress: None,
-            });
+            super::casts::submit(rc_coord, super::casts::Command::StopAll, None, None);
         }
+        UiEvent::CastFinished(label) => super::casts::complete(rc_coord, label),
         UiEvent::WorkspaceRename { name, workspace } => {
             rc_coord
                 .borrow()

@@ -280,18 +280,15 @@ fn niri_2604_cast_workspace_and_overview_cli_parse_localize_and_complete() {
         parse_cli(["cast", "status"]).unwrap().command,
         CliCommand::CastStatus
     );
-    assert_eq!(
-        parse_cli_request(["cast", "window"]).unwrap(),
-        DaemonRequest::CastSetWindow { id: None }
-    );
+    assert!(parse_cli_request(["cast", "window"]).is_err());
+    assert!(parse_cli_request(["cast", "window", "focused"]).is_err());
     assert_eq!(
         parse_cli_request(["cast", "window", "42"]).unwrap(),
         DaemonRequest::CastSetWindow { id: Some(42) }
     );
-    assert_eq!(
-        parse_cli_request(["cast", "monitor"]).unwrap(),
-        DaemonRequest::CastSetMonitor { output: None }
-    );
+    assert!(parse_cli_request(["cast", "monitor"]).is_err());
+    assert!(parse_cli_request(["cast", "monitor", " "]).is_err());
+    assert!(parse_cli_request(["cast", "monitor", " Demo "]).is_err());
     assert_eq!(
         parse_cli_request(["cast", "monitor", "DP-1"]).unwrap(),
         DaemonRequest::CastSetMonitor {

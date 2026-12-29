@@ -56,8 +56,12 @@ impl OsActionEntry {
                 }
             }
             OsActionKind::ToggleOverview => UiEvent::ToggleOverview,
-            OsActionKind::CastSetFocusedWindow => UiEvent::CastSetWindow(None),
-            OsActionKind::CastSetFocusedMonitor => UiEvent::CastSetMonitor(None),
+            OsActionKind::CastSetFocusedWindow | OsActionKind::CastSetFocusedMonitor => {
+                UiEvent::OpenStudioCard {
+                    tab: StudioTab::AudioCapture,
+                    card_id: "capture-dynamic-cast".to_owned(),
+                }
+            }
             OsActionKind::CastClearTarget => UiEvent::CastClearTarget,
             OsActionKind::CastStopAll => UiEvent::CastStopAll,
         }

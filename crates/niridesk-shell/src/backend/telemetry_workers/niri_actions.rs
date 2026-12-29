@@ -108,38 +108,6 @@ impl TelemetryState {
         }
     }
 
-    pub(in crate::backend) async fn cast_set_window(&self, id: Option<u64>) {
-        if let Some(ref niri) = self.niri_client {
-            let _ = niri.set_dynamic_cast_window(id).await;
-        }
-    }
-
-    pub(in crate::backend) async fn cast_set_monitor(&self, output: Option<String>) {
-        if let Some(ref niri) = self.niri_client {
-            let _ = niri.set_dynamic_cast_monitor(output).await;
-        }
-    }
-
-    pub(in crate::backend) async fn cast_clear_target(&self) {
-        if let Some(ref niri) = self.niri_client {
-            let _ = niri.clear_dynamic_cast_target().await;
-        }
-    }
-
-    pub(in crate::backend) async fn cast_stop(&self, session_id: u64) {
-        if let Some(ref niri) = self.niri_client {
-            let _ = niri.stop_cast(session_id).await;
-        }
-    }
-
-    pub(in crate::backend) async fn cast_stop_all(&self, session_ids: Vec<u64>) {
-        if let Some(ref niri) = self.niri_client {
-            for sid in session_ids {
-                let _ = niri.stop_cast(sid).await;
-            }
-        }
-    }
-
     pub(in crate::backend) async fn workspace_rename(&self, name: String, workspace: Option<String>) {
         if let Some(ref niri) = self.niri_client {
             let reference = parse_workspace_ref_opt(workspace.as_deref());

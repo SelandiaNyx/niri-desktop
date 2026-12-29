@@ -117,12 +117,13 @@ pub enum UiEvent {
     TriggerOcrCapture,
     TriggerColorPick,
     OpenCastMenu,
-    NiriCastsSynced(Vec<niridesk_sys::NiriCast>),
-    CastSetWindow(Option<u64>),
-    CastSetMonitor(Option<String>),
     CastClearTarget,
-    CastStop(u64),
+    CastStop {
+        source: niridesk_sys::niri::cast_review::CastReview,
+        session_id: u64,
+    },
     CastStopAll,
+    CastFinished(&'static str),
     WorkspaceRename { name: String, workspace: Option<String> },
     WorkspaceClearName { workspace: Option<String> },
 

@@ -10,7 +10,8 @@
 //! - **Submodules**:
 //!   - `surfaces_and_shell.rs`: Surface toggles, Studio card jumps, rail/locale/DND/OSD/lock/snapshot.
 //!   - `media_perf_theme.rs`: Wallpaper, theme, audio/brightness/night-light, perf, desktop modes.
-//!   - `clock_cast_workspace.rs`: Timezone, cast targets/stop, workspace rename/clear, overview.
+//!   - `clock_cast_workspace.rs`: Timezone, workspace rename/clear, overview.
+//!   - `casts.rs`: Explicit target parsing and verified deferred sharing replies.
 //!   - `tests.rs`: Unit tests for IPC validators and error-snippet sanitization.
 //! - **Safety & invariants**:
 //!   - Never holds a `RefCell` borrow across `handle_ui_event`, `set_surface_visibility`, or
@@ -18,6 +19,7 @@
 //!   - Rejects empty, oversized, relative, backslash, control-character, Unicode Bidi formatting,
 //!     and parent-directory (`..`) path inputs at the IPC boundary and sanitizes echoed error snippets.
 
+mod casts;
 mod clock_cast_workspace;
 mod media_perf_theme;
 mod surfaces_and_shell;
@@ -52,7 +54,7 @@ pub(in crate::daemon) struct MainLoopIpcCall {
     pub reply_tx: oneshot::Sender<DaemonResponse>,
 }
 
-/// Disk or hardware operations can defer their reply. Taking the correlation
+/// Disk, hardware and sharing operations can defer their reply. Taking the correlation
 /// sender lets other RPCs continue immediately, with no nested main loop.
 /// In particular, all rail placements retain synchronous snapshot semantics.
 pub(in crate::daemon) fn handle_ipc_call(
@@ -60,6 +62,9 @@ pub(in crate::daemon) fn handle_ipc_call(
     request: DaemonRequest,
     reply: &mut Option<oneshot::Sender<DaemonResponse>>,
 ) -> Option<DaemonResponse> {
+    if casts::deferred(rc, &request, reply) {
+        return None;
+    }
     if request == DaemonRequest::reload_theme_simple(None, None) && !rc.borrow().model.ephemeral {
         let _ = rc.borrow_mut().queue_desktop_reload(Reply(reply.take()));
         return None;
@@ -431,22 +436,11 @@ pub(in crate::daemon) fn handle_ipc_request(
         DaemonRequest::DesktopMode { action } => {
             media_perf_theme::handle_desktop_mode(rc_coord, &action)
         }
-        DaemonRequest::CastSetWindow { id } => {
-            clock_cast_workspace::handle_cast_set_window(rc_coord, id)
-        }
-        DaemonRequest::CastSetMonitor { output } => {
-            clock_cast_workspace::handle_cast_set_monitor(rc_coord, output)
-        }
-        DaemonRequest::CastClearTarget => {
-            handle_ui_event(rc_coord, UiEvent::CastClearTarget);
-            DaemonResponse::Ack {
-                message: "cast_target=cleared".to_string(),
-            }
-        }
-        DaemonRequest::CastStop { session_id } => {
-            clock_cast_workspace::handle_cast_stop(rc_coord, session_id)
-        }
-        DaemonRequest::CastStopAll => clock_cast_workspace::handle_cast_stop_all(rc_coord),
+        cast @ (DaemonRequest::CastSetWindow { .. }
+        | DaemonRequest::CastSetMonitor { .. }
+        | DaemonRequest::CastClearTarget
+        | DaemonRequest::CastStop { .. }
+        | DaemonRequest::CastStopAll) => casts::synchronous(rc_coord, &cast),
         DaemonRequest::WorkspaceRename { name, workspace } => {
             clock_cast_workspace::handle_workspace_rename(rc_coord, name, workspace)
         }

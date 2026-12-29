@@ -183,24 +183,13 @@ impl TelemetryState {
             let (mut niri_state_rx, mut niri_ev_rx, niri_task) = niri.subscribe_events();
             bg_tasks.push(niri_task);
             let ui_tx_niri = ui_tx.clone();
-            let niri_casts_client = niri.clone();
             bg_tasks.push(tokio::spawn(async move {
                 let mut last_focused_id = None;
-                let mut was_connected = false;
                 while niri_state_rx.changed().await.is_ok() {
                     let live = niri_state_rx.borrow_and_update().clone();
-                    if live.connected && !was_connected {
-                        was_connected = true;
-                        let c = niri_casts_client.clone();
-                        let tx_c = ui_tx_niri.clone();
-                        tokio::spawn(async move {
-                            if let Ok(casts) = c.casts().await {
-                                let _ = tx_c.send(UiEvent::NiriCastsSynced(casts));
-                            }
-                        });
-                    } else if !live.connected {
-                        was_connected = false;
-                    }
+                    // EventStream replicates CastsChanged on connection.
+                    // A second, unversioned Casts reply could arrive after
+                    // CastStopped and accidentally revive an old session.
                     let focus_changed = live.focused_window_id != last_focused_id;
                     if focus_changed {
                         last_focused_id = live.focused_window_id;

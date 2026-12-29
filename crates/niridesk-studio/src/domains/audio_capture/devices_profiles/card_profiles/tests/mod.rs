@@ -18,6 +18,7 @@ use crate::domains::BadgeKind;
 
 mod codecs_and_labels;
 mod selection_and_edges;
+mod widgets;
 
 type ProfileLabelResult = (String, bool);
 type BadgeResult = (BadgeKind, String);

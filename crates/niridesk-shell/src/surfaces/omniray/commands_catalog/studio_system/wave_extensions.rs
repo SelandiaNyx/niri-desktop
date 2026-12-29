@@ -41,8 +41,8 @@ pub(super) const ENTRIES_WAVE_EXTENSIONS: &[StudioSettingEntry] = &[
         icon_name: "video-display-symbolic",
         title_zh: "动态投屏与共享管理",
         title_en: "Dynamic Cast & Screen Sharing",
-        subtitle_zh: "查看活跃投屏会话、切换动态共享目标并检查隐私屏蔽规则",
-        subtitle_en: "Inspect active casts, switch dynamic targets, and review privacy shield rules",
+        subtitle_zh: "按会话停止共享、为全部动态共享选择目标并查看隐私规则",
+        subtitle_en: "Stop sharing by session, choose a target for all dynamic casts, and review privacy rules",
         keywords: "capture-dynamic-cast cast screencast pipewire share privacy 动态投屏 投屏 屏幕共享 隐私",
     },
     StudioSettingEntry {
@@ -81,8 +81,8 @@ pub(super) const ENTRIES_WAVE_EXTENSIONS: &[StudioSettingEntry] = &[
         icon_name: "camera-disabled-symbolic",
         title_zh: "麦克风与摄像头隐私护盾",
         title_en: "Mic & Camera Privacy Shield",
-        subtitle_zh: "审阅占用摄像头与麦克风的进程，提供一键静音与 uvcvideo 驱动级屏蔽",
-        subtitle_en: "Audit active camera and microphone holders, toggle global mic mute, and block uvcvideo",
+        subtitle_zh: "查看可见的视频与录音活动、静音默认麦克风并管理 uvcvideo 加载规则",
+        subtitle_en: "Review visible video and capture activity, mute the default mic, and manage the uvcvideo loading rule",
         keywords: "audio-privacy-shield privacy camera mic uvcvideo v4l2 隐私护盾 摄像头 麦克风",
     },
     StudioSettingEntry {

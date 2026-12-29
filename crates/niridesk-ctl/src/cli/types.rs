@@ -74,6 +74,13 @@ impl fmt::Display for CliParseError {
             Self::UnknownCommand(cmd) => {
                 write!(f, "unknown subcommand '{}'", sanitize_terminal_text(cmd))
             }
+            Self::InvalidArgument { command, reason }
+                if command == "cast" && reason == "cast-target-required" =>
+            {
+                f.write_str(niridesk_design::tr(crate::resolve_active_cli_locale(),
+                    "请明确指定窗口编号或显示器。更改会影响全部动态共享。",
+                    "Specify a window ID or display. This changes all dynamic streams."))
+            }
             Self::InvalidArgument { command, reason } => write!(
                 f,
                 "invalid argument for '{}': {}",

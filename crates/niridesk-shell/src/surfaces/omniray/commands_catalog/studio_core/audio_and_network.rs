@@ -31,9 +31,9 @@ pub(super) const ENTRIES_AUDIO_AND_NETWORK: &[StudioSettingEntry] = &[
         icon_name: "audio-headphones-symbolic",
         title_zh: "声卡工作模式与蓝牙编码器",
         title_en: "Audio Card Profiles & Bluetooth Codecs",
-        subtitle_zh: "切换蓝牙 LDAC、aptX、AAC、SBC-XQ 编码器及专业多声道配置",
-        subtitle_en: "Switch Bluetooth LDAC, aptX, AAC, SBC-XQ codecs and Pro/HDMI profiles",
-        keywords: "audio-card-profiles ldac aptx aac sbc-xq a2dp bluetooth codec hdmi 声卡 蓝牙 编码器",
+        subtitle_zh: "预览、切换或撤销设备提供的蓝牙、专业音频与 HDMI/DP 多声道模式",
+        subtitle_en: "Review, switch or undo Bluetooth, Pro Audio and HDMI/DP modes offered by the card",
+        keywords: "audio-card-profiles ldac aptx aac sbc-xq a2dp hfp hsp bap lc3 msbc cvsd opus faststream bluetooth codec hdmi undo 声卡 蓝牙 编码器 撤销",
     },
     StudioSettingEntry {
         tab: StudioTab::AudioCapture,

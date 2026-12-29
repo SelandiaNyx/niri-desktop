@@ -1,76 +1,260 @@
-//! Domain 4 Submodule (Sub-tab 3 `"capture"`) — Live Niri `26.04` Dynamic Screencast Control
-//! & Privacy Shield Summary (`"capture-dynamic-cast"`).
-//!
-//! - **What this file owns**:
-//!   - Live inspection of active `NiriClient::casts()` streams (`PipeWire` & `wlr-screencopy`).
-//!   - Dynamic target controls (Switch to Window, Switch to Monitor, Clear Target) shown strictly
-//!     when `cast.is_dynamic_target == true`.
-//!   - Session termination (`StopCast { session_id }`) shown strictly for `NiriCastKind::PipeWire`.
-//!   - Read-only count of custom window rules with `block-out-from "screencast"` enabled plus a
-//!     deep-jump shortcut to Domain 9 window rules (`notif-window-rules`).
-//! - **Explicitly does NOT touch**: Never writes `conf/custom-window-rules.kdl` or starts/stops
-//!   `niridesk-capture record` (`capture_record/`).
-//! - **Fault-isolation boundaries**: Degrades gracefully when Niri IPC is offline or in
-//!   `read_only_mode`; uses Domain 4 borderless `.nd-list` row grammar to keep minimum width compact.
+//! "capture-dynamic-cast" shows one Niri session per row and one global
+//! dynamic target selector. Inventory and plans stay in memory, are scoped
+//! to the mapped page and never become rule files, logs or clipboard data.
+
+mod rows;
+mod selection;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::{StudioTab, UiLocale};
-use niridesk_sys::{
-    NiriCast, NiriCastKind, NiriCastTarget, NiriClient, NiriError, NiriWindow,
-    load_custom_window_rules,
-};
+use niridesk_sys::niri::cast_review::{CastIssue, CastPlan, CastReview, ChoiceKind};
+use niridesk_sys::{NiriCast, NiriCastKind, NiriCastTarget, load_custom_window_rules};
+use std::cell::Cell;
+use std::rc::Rc;
 
+use super::build_list_note_row;
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_list, build_list_row, build_section_card,
-    sanitize::sanitize_single_line, set_badge_state, set_pointer,
+    clear_box_children, confirm_destructive, make_pill_button, sanitize::sanitize_single_line,
+    set_badge_state,
 };
 use crate::runtime::StudioRuntime;
 
-/// Max visible Unicode scalar values for sanitized compositor output names.
-const MAX_OUTPUT_NAME_CHARS: usize = 64;
-/// Max visible Unicode scalar values for sanitized compositor error toast bodies.
-const MAX_CAST_ERROR_CHARS: usize = 200;
+enum Outcome {
+    Switch,
+    Blank,
+    Stop,
+}
 
-/// Format a compositor cast-action error as a sanitized single-language toast message.
-fn format_cast_error(err: &NiriError, loc: UiLocale) -> String {
-    let raw = match err {
-        NiriError::SocketNotFound => {
-            return tr(
+fn message(loc: UiLocale, result: Result<(), CastIssue>, outcome: Outcome) -> &'static str {
+    match result {
+        Ok(()) => match outcome {
+            Outcome::Switch => tr(
                 loc,
-                "投屏操作失败：未连接到合成器",
-                "Cast action failed: compositor IPC offline",
-            )
-            .to_string();
-        }
-        other => other.to_string(),
-    };
-    let cleaned = sanitize_single_line(&raw, MAX_CAST_ERROR_CHARS);
-    let body = if cleaned.is_empty() {
-        tr(loc, "未知错误", "unknown error").to_string()
-    } else {
-        cleaned
-    };
-    match loc {
-        UiLocale::ZhCn => format!("投屏操作失败：{body}"),
-        UiLocale::EnUs => format!("Cast action failed: {body}"),
+                "已核对全部动态共享目标。",
+                "All dynamic targets verified.",
+            ),
+            Outcome::Blank => tr(
+                loc,
+                "动态共享画面已清空，会话仍保留。",
+                "Dynamic streams are blank. Sessions remain open.",
+            ),
+            Outcome::Stop => tr(
+                loc,
+                "已核实该共享会话已停止。",
+                "Sharing session verified as stopped.",
+            ),
+        },
+        Err(CastIssue::Unsupported) => tr(
+            loc,
+            "合成器版本或共享类型不支持此操作。",
+            "Unsupported compositor version or sharing type.",
+        ),
+        Err(CastIssue::Unavailable) => tr(
+            loc,
+            "无法连接或核实当前 Niri 会话。",
+            "Cannot reach or verify the current Niri session.",
+        ),
+        Err(CastIssue::Changed) => tr(
+            loc,
+            "共享会话或目标已变化，未发送操作。请重新选择。",
+            "Session or target changed. No action was sent. Select again.",
+        ),
+        Err(CastIssue::Rejected) => tr(
+            loc,
+            "合成器拒绝了此操作。",
+            "The compositor rejected the action.",
+        ),
+        Err(CastIssue::Unverified) => tr(
+            loc,
+            "无法核实结果，内容可能仍在共享。请重新检查。",
+            "Result unverified. Content may still be shared. Check again.",
+        ),
     }
 }
 
-/// Run a cast IPC action scoped to the current coordinator generation and toast sanitized errors.
-fn spawn_cast_action<Fut>(rt: &StudioRuntime, coord: &DomainCoordinator, loc: UiLocale, fut: Fut)
-where
-    Fut: std::future::Future<Output = Result<(), NiriError>> + Send + 'static,
-{
-    let cd_end = coord.clone();
-    coord.spawn_scoped(rt, fut, move |res| {
-        if let Err(err) = res {
-            cd_end.toast(&format_cast_error(&err, loc));
-        }
-    });
+struct Session {
+    runtime: StudioRuntime,
+    coord: DomainCoordinator,
+    loc: UiLocale,
+    list: glib::WeakRef<gtk4::Box>,
+    badge: glib::WeakRef<gtk4::Label>,
+    refresh: glib::WeakRef<gtk4::Button>,
+    rules: glib::WeakRef<gtk4::Label>,
+    generation: Cell<u64>,
+    busy: Cell<bool>,
 }
 
-/// Build Card `"capture-dynamic-cast"` for Domain 4 Sub-Tab `"capture"`.
+impl Session {
+    fn active(&self) -> bool {
+        !self.runtime.read_only_mode && self.list.upgrade().is_some_and(|w| w.is_mapped())
+    }
+
+    fn ready(&self, generation: u64) -> bool {
+        self.active() && !self.busy.get() && self.generation.get() == generation
+    }
+
+    fn sensitive(&self, ready: bool) {
+        self.busy.set(!ready);
+        if let Some(list) = self.list.upgrade() {
+            list.set_sensitive(ready);
+        }
+        if let Some(refresh) = self.refresh.upgrade() {
+            refresh.set_sensitive(ready);
+        }
+    }
+
+    fn reload(self: &Rc<Self>) {
+        if self.busy.get() || !self.active() {
+            return;
+        }
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
+        self.sensitive(false);
+        if let Some(badge) = self.badge.upgrade() {
+            set_badge_state(
+                &badge,
+                BadgeKind::Neutral,
+                tr(self.loc, "检查中…", "Checking…"),
+            );
+        }
+        self.rule_count(generation);
+        let state = Rc::clone(self);
+        self.coord
+            .spawn_scoped(&self.runtime, CastReview::load(), move |result| {
+                state.sensitive(true);
+                if !state.ready(generation) {
+                    state.reload();
+                    return;
+                }
+                let (Some(list), Some(badge)) = (state.list.upgrade(), state.badge.upgrade())
+                else {
+                    return;
+                };
+                let loc = state.loc;
+                match result {
+                    Ok(review) => {
+                        let n = review.sessions().count();
+                        let title = match loc {
+                            UiLocale::ZhCn => format!("{n} 个会话"),
+                            UiLocale::EnUs => format!("{n} session(s)"),
+                        };
+                        set_badge_state(&badge, BadgeKind::Neutral, &title);
+                        rows::render(&list, &state, &review, generation, 0);
+                    }
+                    Err(issue) => {
+                        set_badge_state(&badge, BadgeKind::Warn, tr(loc, "状态未知", "Unknown"));
+                        clear_box_children(&list);
+                        list.append(&build_list_note_row(message(
+                            loc,
+                            Err(issue),
+                            Outcome::Switch,
+                        )));
+                    }
+                }
+            });
+    }
+
+    fn rule_count(self: &Rc<Self>, generation: u64) {
+        let path = self.runtime.niri_root_config.clone();
+        let state = Rc::clone(self);
+        self.coord.spawn_scoped(
+            &self.runtime,
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let dir = path.parent().filter(|dir| dir.is_absolute())?;
+                    let n = load_custom_window_rules(dir)
+                        .into_iter()
+                        .filter(|rule| rule.enabled && rule.block_out_from_screencast)
+                        .count();
+                    // The legacy parser also returns an empty list on read and
+                    // parse failures. Never infer zero effective protections.
+                    (n > 0).then_some(n)
+                })
+                .await
+                .ok()
+                .flatten()
+            },
+            move |n| {
+                if generation == state.generation.get()
+                    && let Some(label) = state.rules.upgrade()
+                {
+                    let title = match (state.loc, n) {
+                        (UiLocale::ZhCn, Some(n)) => format!("读到 {n} 条已启用的防投屏规则"),
+                        (UiLocale::EnUs, Some(n)) => format!("Read {n} enabled sharing rule(s)"),
+                        (loc, None) => tr(
+                            loc,
+                            "未读到已启用的防投屏规则",
+                            "No enabled sharing rules found",
+                        )
+                        .to_owned(),
+                    };
+                    label.set_text(&title);
+                    label.set_tooltip_text(Some(&title));
+                }
+            },
+        );
+    }
+
+    fn choose(self: &Rc<Self>, generation: u64, review: &CastReview, kind: ChoiceKind) {
+        if !self.ready(generation) {
+            return;
+        }
+        self.sensitive(false);
+        let state = Rc::clone(self);
+        let scope = review.dynamic_scope();
+        let source = review.clone();
+        self.coord.spawn_scoped(
+            &self.runtime,
+            async move { source.choices(kind).await },
+            move |result| {
+                state.sensitive(true);
+                if !state.ready(generation) {
+                    state.reload();
+                }
+                let Some(anchor) = state.list.upgrade() else {
+                    return;
+                };
+                match result {
+                    Ok(items) if items.is_empty() => state.coord.toast(tr(
+                        state.loc,
+                        "没有可核实的共享目标。",
+                        "No verifiable sharing targets.",
+                    )),
+                    Ok(items) => {
+                        selection::present(&anchor, state.loc, scope, kind, items, move |plan| {
+                            state.commit(generation, plan, Outcome::Switch);
+                        })
+                    }
+                    Err(issue) => {
+                        state
+                            .coord
+                            .toast(message(state.loc, Err(issue), Outcome::Switch));
+                        state.reload();
+                    }
+                }
+            },
+        );
+    }
+
+    fn commit(self: &Rc<Self>, generation: u64, plan: CastPlan, outcome: Outcome) {
+        if !self.ready(generation) {
+            self.coord
+                .toast(message(self.loc, Err(CastIssue::Changed), outcome));
+            return;
+        }
+        self.sensitive(false);
+        let state = Rc::clone(self);
+        self.coord
+            .spawn_scoped(&self.runtime, plan.apply(), move |result| {
+                state.sensitive(true);
+                state.coord.toast(message(state.loc, result, outcome));
+                state.reload();
+            });
+    }
+}
+
 pub(super) fn build_screencast_control_card(
     runtime: &StudioRuntime,
     coord: &DomainCoordinator,
@@ -80,324 +264,60 @@ pub(super) fn build_screencast_control_card(
         tr(loc, "动态投屏与共享管理", "Dynamic Cast & Screen Sharing"),
         Some(tr(
             loc,
-            "实时查看活跃投屏流；仅动态投屏会话开放目标切换，普通固定录屏仅提供状态与停止控制。",
-            "Inspect active screencast streams. Dynamic target switching is shown only for dynamic sessions; fixed casts show status and stop only.",
+            "Niri 按会话停止共享。更改目标会影响全部动态流。远程输入权限需单独核实。",
+            "Niri stops sharing by session. Target changes affect every dynamic stream. Remote input permissions are separate.",
         )),
     );
-
-    let count_badge = gtk4::Label::new(None);
-    set_badge_state(
-        &count_badge,
-        BadgeKind::Neutral,
-        tr(loc, "未检测", "Idle"),
-    );
-    actions.append(&count_badge);
-
-    let refresh_btn = gtk4::Button::with_label(tr(loc, "刷新", "Refresh"));
-    refresh_btn.add_css_class("nd-pill-btn");
-    refresh_btn.set_sensitive(!runtime.read_only_mode);
-    set_pointer(&refresh_btn);
-    actions.append(&refresh_btn);
-
-    let casts_list = build_list();
-    let render_empty = move |list: &gtk4::Box| {
-        while let Some(ch) = list.first_child() {
-            list.remove(&ch);
-        }
-        let row = build_list_row(
-            Some("video-display-symbolic"),
-            tr(loc, "当前没有活跃投屏会话", "No active screencast sessions"),
-            Some(tr(
-                loc,
-                "当浏览器、会议软件或录屏工具开始共享画面时会自动列出",
-                "Streams appear here automatically when a browser, meeting app, or recorder shares the screen",
-            )),
-            false,
-        );
-        list.append(&row.root);
-    };
-    render_empty(&casts_list);
-    body.append(&casts_list);
-
-    let load_casts = {
-        let rt = runtime.clone();
-        let coord_c = coord.clone();
-        let list_w = casts_list.downgrade();
-        let badge_w = count_badge.downgrade();
-        move || {
-            if rt.read_only_mode {
-                return;
-            }
-            let rt_inner = rt.clone();
-            let coord_done = coord_c.clone();
-            let list_done_w = list_w.clone();
-            let badge_done_w = badge_w.clone();
-            coord_c.spawn_scoped(
-                &rt,
-                async move {
-                    let client = NiriClient::from_env()?;
-                    let casts = client.casts().await?;
-                    // Fetch live business windows (excluding Studio itself) & outputs for explicit dynamic targeting.
-                    let windows: Vec<NiriWindow> = client
-                        .windows()
-                        .await
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|w| {
-                            !w.app_id
-                                .as_deref()
-                                .is_some_and(|id| id.eq_ignore_ascii_case("org.niridesk.Studio"))
-                        })
-                        .collect();
-                    let mut outputs: Vec<String> = client
-                        .outputs()
-                        .await
-                        .unwrap_or_default()
-                        .into_keys()
-                        .collect();
-                    outputs.sort();
-                    Ok::<(Vec<NiriCast>, Vec<NiriWindow>, Vec<String>), niridesk_sys::NiriError>((
-                        casts, windows, outputs,
-                    ))
-                },
-                move |res| {
-                    let (Some(list_done), Some(badge_done)) =
-                        (list_done_w.upgrade(), badge_done_w.upgrade())
-                    else {
-                        return;
-                    };
-                    match res {
-                    Ok((casts, windows, outputs)) => {
-                        while let Some(ch) = list_done.first_child() {
-                            list_done.remove(&ch);
-                        }
-                        if casts.is_empty() {
-                            set_badge_state(
-                                &badge_done,
-                                BadgeKind::Neutral,
-                                tr(loc, "无活跃会话", "0 active"),
-                            );
-                            render_empty(&list_done);
-                            return;
-                        }
-                        let count_txt = match loc {
-                            UiLocale::ZhCn => format!("{} 路活跃", casts.len()),
-                            UiLocale::EnUs => format!("{} active", casts.len()),
-                        };
-                        set_badge_state(&badge_done, BadgeKind::Warn, &count_txt);
-                        for cast in casts {
-                            let (target_str, target_is_user) = match cast.target {
-                                NiriCastTarget::Nothing {} => (
-                                    tr(loc, "当前无画面（已清空）", "No target (cleared)")
-                                        .to_string(),
-                                    false,
-                                ),
-                                NiriCastTarget::Output { ref name } => {
-                                    let safe_name =
-                                        sanitize_single_line(name, MAX_OUTPUT_NAME_CHARS);
-                                    let txt = match loc {
-                                        UiLocale::ZhCn => format!("显示器 {safe_name}"),
-                                        UiLocale::EnUs => format!("Monitor {safe_name}"),
-                                    };
-                                    (txt, true)
-                                }
-                                NiriCastTarget::Window { id } => (
-                                    match loc {
-                                        UiLocale::ZhCn => format!("窗口 #{id}"),
-                                        UiLocale::EnUs => format!("Window #{id}"),
-                                    },
-                                    false,
-                                ),
-                                NiriCastTarget::Other => (
-                                    tr(loc, "未知目标", "Unknown target").to_string(),
-                                    false,
-                                ),
-                            };
-                            let kind_str = match cast.kind {
-                                NiriCastKind::PipeWire => "PipeWire",
-                                NiriCastKind::WlrScreencopy => "wlr-screencopy",
-                                NiriCastKind::Other => tr(loc, "其他", "Other"),
-                            };
-                            let sub = match (loc, cast.is_dynamic_target) {
-                                (UiLocale::ZhCn, true) => {
-                                    format!("{kind_str} · 动态目标 · 会话 #{}", cast.session_id)
-                                }
-                                (UiLocale::ZhCn, false) => {
-                                    format!("{kind_str} · 固定目标 · 会话 #{}", cast.session_id)
-                                }
-                                (UiLocale::EnUs, true) => {
-                                    format!("{kind_str} · Dynamic · Session #{}", cast.session_id)
-                                }
-                                (UiLocale::EnUs, false) => {
-                                    format!("{kind_str} · Fixed · Session #{}", cast.session_id)
-                                }
-                            };
-                            let row = build_list_row(
-                                Some("video-display-symbolic"),
-                                &target_str,
-                                Some(&sub),
-                                false,
-                            );
-                            if target_is_user {
-                                row.title.add_css_class("nd-user-content");
-                            }
-
-                            if cast.is_dynamic_target {
-                                let win_target_id = windows.first().map(|w| w.id);
-                                let win_btn = gtk4::Button::with_label(tr(loc, "切至窗口", "Window"));
-                                win_btn.add_css_class("nd-pill-btn");
-                                win_btn.set_sensitive(win_target_id.is_some());
-                                set_pointer(&win_btn);
-                                if let Some(wid) = win_target_id {
-                                    let r = rt_inner.clone();
-                                    let cd = coord_done.clone();
-                                    win_btn.connect_clicked(move |_| {
-                                        spawn_cast_action(&r, &cd, loc, async move {
-                                            let c = NiriClient::from_env()?;
-                                            c.set_dynamic_cast_window(Some(wid)).await
-                                        });
-                                    });
-                                }
-                                row.trailing.append(&win_btn);
-
-                                let mon_target_name = outputs.first().cloned();
-                                let mon_btn = gtk4::Button::with_label(tr(loc, "切至屏幕", "Monitor"));
-                                mon_btn.add_css_class("nd-pill-btn");
-                                mon_btn.set_sensitive(mon_target_name.is_some());
-                                set_pointer(&mon_btn);
-                                if let Some(out_name) = mon_target_name {
-                                    let r = rt_inner.clone();
-                                    let cd = coord_done.clone();
-                                    mon_btn.connect_clicked(move |_| {
-                                        let name_c = out_name.clone();
-                                        spawn_cast_action(&r, &cd, loc, async move {
-                                            let c = NiriClient::from_env()?;
-                                            c.set_dynamic_cast_monitor(Some(name_c)).await
-                                        });
-                                    });
-                                }
-                                row.trailing.append(&mon_btn);
-
-                                let clr_btn = gtk4::Button::with_label(tr(loc, "清空", "Clear"));
-                                clr_btn.add_css_class("nd-pill-btn");
-                                set_pointer(&clr_btn);
-                                {
-                                    let r = rt_inner.clone();
-                                    let cd = coord_done.clone();
-                                    clr_btn.connect_clicked(move |_| {
-                                        spawn_cast_action(&r, &cd, loc, async move {
-                                            let c = NiriClient::from_env()?;
-                                            c.clear_dynamic_cast_target().await
-                                        });
-                                    });
-                                }
-                                row.trailing.append(&clr_btn);
-                            }
-
-                            if cast.kind == NiriCastKind::PipeWire {
-                                let stop_btn = gtk4::Button::with_label(tr(loc, "停止", "Stop"));
-                                stop_btn.add_css_class("nd-pill-btn");
-                                set_pointer(&stop_btn);
-                                let sid = cast.session_id;
-                                let r = rt_inner.clone();
-                                let cd = coord_done.clone();
-                                stop_btn.connect_clicked(move |_| {
-                                    spawn_cast_action(&r, &cd, loc, async move {
-                                        let c = NiriClient::from_env()?;
-                                        c.stop_cast(sid).await
-                                    });
-                                });
-                                row.trailing.append(&stop_btn);
-                            }
-                            list_done.append(&row.root);
-                        }
-                    }
-                    Err(_) => {
-                        set_badge_state(
-                            &badge_done,
-                            BadgeKind::Neutral,
-                            tr(loc, "离线", "Offline"),
-                        );
-                        render_empty(&list_done);
-                    }
-                    }
-                },
-            );
-        }
-    };
-
-    {
-        let f = load_casts.clone();
-        refresh_btn.connect_clicked(move |_| f());
-    }
-    load_casts();
-
-    // Privacy shield summary row linking straight to Domain 9 custom window rules.
-    let init_privacy_title = match loc {
-        UiLocale::ZhCn => "隐私防窥规则：检测中…",
-        UiLocale::EnUs => "Privacy Shield: checking…",
-    };
-    let privacy_list = build_list();
-    let privacy_row = build_list_row(
+    let badge = gtk4::Label::new(None);
+    set_badge_state(&badge, BadgeKind::Neutral, tr(loc, "未检查", "Not checked"));
+    actions.append(&badge);
+    let refresh = make_pill_button(tr(loc, "刷新", "Refresh"), false);
+    refresh.set_sensitive(!runtime.read_only_mode);
+    actions.append(&refresh);
+    let list = build_list();
+    body.append(&list);
+    let privacy = build_list_row(
         Some("security-high-symbolic"),
-        init_privacy_title,
+        tr(loc, "窗口防投屏规则", "Window sharing rules"),
         Some(tr(
             loc,
-            "在通知与规则页面为敏感应用开启防投屏屏蔽",
-            "Toggle screencast privacy blocking per app in Window Rules",
+            "规则数量不能证明当前画面已受保护。",
+            "Rule counts cannot verify protection of the current image.",
         )),
         false,
     );
-    if !runtime.read_only_mode {
-        let niri_dir = runtime
-            .niri_root_config
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .to_path_buf();
-        let title_w = privacy_row.title.downgrade();
-        coord.spawn_scoped(
-            runtime,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    load_custom_window_rules(&niri_dir)
-                        .into_iter()
-                        .filter(|r| r.enabled && r.block_out_from_screencast)
-                        .count()
-                })
-                .await
-                .unwrap_or(0)
-            },
-            move |shielded_count| {
-                if let Some(title_lbl) = title_w.upgrade() {
-                    let privacy_title = match loc {
-                        UiLocale::ZhCn => format!("隐私防窥规则：已保护 {shielded_count} 个应用"),
-                        UiLocale::EnUs => {
-                            format!("Privacy Shield: {shielded_count} protected rule(s)")
-                        }
-                    };
-                    title_lbl.set_text(&privacy_title);
-                }
-            },
-        );
-    } else {
-        let privacy_title = match loc {
-            UiLocale::ZhCn => "隐私防窥规则：已保护 0 个应用",
-            UiLocale::EnUs => "Privacy Shield: 0 protected rule(s)",
-        };
-        privacy_row.title.set_text(privacy_title);
+    let jump = make_pill_button(tr(loc, "前往规则", "Open Rules"), false);
+    let nav = coord.clone();
+    jump.connect_clicked(move |_| {
+        nav.navigate_to(StudioTab::NotificationsKeybinds, "notif-window-rules")
+    });
+    privacy.trailing.append(&jump);
+    let rules = build_list();
+    rules.append(&privacy.root);
+    body.append(&rules);
+    if runtime.read_only_mode {
+        list.append(&build_list_note_row(tr(
+            loc,
+            "仅预览，不读取共享会话。",
+            "Preview only. Sharing sessions are not read.",
+        )));
+        return card;
     }
-    let jump_btn = gtk4::Button::with_label(tr(loc, "前往规则", "Open Rules"));
-    jump_btn.add_css_class("nd-pill-btn");
-    set_pointer(&jump_btn);
-    {
-        let coord_c = coord.clone();
-        jump_btn.connect_clicked(move |_| {
-            coord_c.navigate_to(StudioTab::NotificationsKeybinds, "notif-window-rules");
-        });
-    }
-    privacy_row.trailing.append(&jump_btn);
-    privacy_list.append(&privacy_row.root);
-    body.append(&privacy_list);
-
+    let state = Rc::new(Session {
+        runtime: runtime.clone(),
+        coord: coord.clone(),
+        loc,
+        list: list.downgrade(),
+        badge: badge.downgrade(),
+        refresh: refresh.downgrade(),
+        rules: privacy.title.downgrade(),
+        generation: Cell::new(0),
+        busy: Cell::new(false),
+    });
+    let context = Rc::clone(&state);
+    refresh.connect_clicked(move |_| context.reload());
+    let context = Rc::clone(&state);
+    list.connect_map(move |_| context.reload());
+    list.connect_unmap(move |_| state.generation.set(state.generation.get().wrapping_add(1)));
     card
 }

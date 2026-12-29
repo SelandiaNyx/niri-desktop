@@ -1,22 +1,21 @@
-//! Timeout-bounded async wrappers around native `libpulse` card enumeration/profile switching
-//! (`crate::audio::pulse_ops`) and shared `PATH` executable lookup for `audio_profiles`.
-//!
-//! Does NOT contain raw `unsafe` `libpulse` FFI definitions (`crate::audio::pulse_ffi` /
-//! `crate::audio::pulse_ops`), nor `pactl` JSON parsing ([`super::parse`]).
+//! Async entry to the guarded Pulse connection, shared mixer lock and volatile
+//! per-window profile receipts. No subprocess, daemon activation or saved state.
+//! PATH lookup below is used only for separately installed optional effects.
 
+use super::review::{ProfileChange, ProfileEffect, ProfileIssue, ProfileReview};
+use super::transaction::{History, ProfileBackend};
+use super::types::{AudioCardInfo, AudioCardsProbe};
+use crate::audio::pulse_client::PulseSession;
 use std::env;
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::time::Duration;
-
-use crate::audio::AudioError;
-
-use super::types::{AudioCardInfo, AudioCardsProbe};
-use super::validate::build_set_card_profile_args;
-
-const PACTL_QUERY_TIMEOUT_SECS: u64 = 4;
-const PACTL_SET_TIMEOUT_SECS: u64 = 5;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 
 pub(in crate::audio_profiles) fn command_exists_in_path(
     bin: &str,
@@ -41,61 +40,125 @@ pub(in crate::audio_profiles) fn command_exists_in_path(
     None
 }
 
-/// Probe PipeWire/PulseAudio audio cards directly via native `libpulse` FFI (zero `pactl` spawns),
-/// degrading cleanly when the audio daemon is offline.
-pub async fn probe_audio_cards_status() -> AudioCardsProbe {
-    let res = tokio::time::timeout(
-        Duration::from_secs(PACTL_QUERY_TIMEOUT_SECS),
-        tokio::task::spawn_blocking(crate::audio::pulse_ops::list_audio_cards),
-    )
-    .await;
+/// The UI observes this serial only on a native mixer event. Card profile
+/// changes can leave every sink and source name unchanged.
+#[derive(Clone)]
+pub struct CardProfiles {
+    history: Arc<Mutex<History>>,
+    mixer: Arc<Mutex<()>>,
+    pub(crate) revision: Arc<AtomicU64>,
+}
 
-    match res {
-        Ok(Ok(Ok(cards))) => AudioCardsProbe {
+impl CardProfiles {
+    pub(crate) fn new(mixer: Arc<Mutex<()>>) -> Self {
+        Self {
+            history: Arc::default(),
+            mixer,
+            revision: Arc::default(),
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    pub async fn read(&self) -> Result<ProfileReview, ProfileIssue> {
+        self.read_with(connect).await
+    }
+
+    pub(super) async fn read_with<B: ProfileBackend>(
+        &self,
+        open: impl FnOnce() -> Result<B, ProfileIssue> + Send + 'static,
+    ) -> Result<ProfileReview, ProfileIssue> {
+        let mut guard = self.history.clone().lock_owned().await;
+        let events = self.revision.clone();
+        let revision = self.revision();
+        tokio::task::spawn_blocking(move || {
+            guard.invalidate();
+            let mut live = open()?.inspect()?;
+            if events.load(Ordering::Acquire) != revision {
+                return Err(ProfileIssue::Changed);
+            }
+            live.revision = revision;
+            Ok(guard.review(live))
+        })
+        .await
+        .map_err(|_| ProfileIssue::Incomplete)?
+    }
+
+    pub async fn apply(&self, proposal: ProfileChange) -> Result<ProfileEffect, ProfileIssue> {
+        self.apply_with(proposal, connect).await
+    }
+
+    pub(super) async fn apply_with<B: ProfileBackend>(
+        &self,
+        proposal: ProfileChange,
+        open: impl FnOnce() -> Result<B, ProfileIssue> + Send + 'static,
+    ) -> Result<ProfileEffect, ProfileIssue> {
+        let mut guard = self
+            .history
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| ProfileIssue::Busy)?;
+        if !guard.authorizes(&proposal) || self.revision() != proposal.view.revision {
+            return Err(ProfileIssue::Changed);
+        }
+        let mixer = self
+            .mixer
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| ProfileIssue::Busy)?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let revision = self.revision.clone();
+        let requested = RequestGuard(Arc::new(AtomicBool::new(true)));
+        let live = requested.0.clone();
+
+        // Native connect and operation deadlines cancel their own operations.
+        // A separate Tokio timeout cannot stop an already running blocking
+        // worker and could cause a write *after* we told the user it failed.
+        let result = tokio::task::spawn_blocking(move || {
+            let _mixer = mixer;
+            if !live.load(Ordering::Acquire) || Instant::now() >= deadline {
+                guard.invalidate();
+                return Err(ProfileIssue::Changed);
+            }
+            let session = open().inspect_err(|_| guard.invalidate())?;
+            guard.apply(&session, &proposal, || {
+                live.load(Ordering::Acquire)
+                    && Instant::now() < deadline
+                    && revision.load(Ordering::Acquire) == proposal.view.revision
+            })
+        })
+        .await;
+        drop(requested);
+        result.map_err(|_| ProfileIssue::Unverified)?
+    }
+}
+
+struct RequestGuard(Arc<AtomicBool>);
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn connect() -> Result<PulseSession, ProfileIssue> {
+    PulseSession::connect("NiriDesk-Cards").map_err(|_| ProfileIssue::Offline)
+}
+
+/// Compatibility read-only view. Serialized reports cannot authorize writes.
+pub async fn probe_audio_cards_status() -> AudioCardsProbe {
+    match tokio::task::spawn_blocking(|| connect()?.inspect()).await {
+        Ok(Ok(live)) => live.probe,
+        _ => AudioCardsProbe {
             pactl_available: true,
-            pipewire_online: true,
-            cards,
-            error: None,
-        },
-        Ok(Ok(Err(err))) => AudioCardsProbe {
-            pactl_available: true,
-            pipewire_online: false,
-            cards: Vec::new(),
-            error: Some(err.to_string()),
-        },
-        Ok(Err(err)) => AudioCardsProbe {
-            pactl_available: true,
-            pipewire_online: false,
-            cards: Vec::new(),
-            error: Some(err.to_string()),
-        },
-        Err(_) => AudioCardsProbe {
-            pactl_available: true,
-            pipewire_online: false,
-            cards: Vec::new(),
-            error: Some("libpulse card probe timed out".to_string()),
+            error: Some("audio card inventory unavailable".into()),
+            ..Default::default()
         },
     }
 }
 
-/// Convenience wrapper returning only discovered audio cards (`Vec::new()` when offline).
 pub async fn probe_audio_cards() -> Vec<AudioCardInfo> {
     probe_audio_cards_status().await.cards
-}
-
-/// Switch a PipeWire/PulseAudio card's active profile directly via native `libpulse` FFI
-/// after validating both identifiers against malformed characters.
-pub async fn set_card_profile(card_name: &str, profile_name: &str) -> Result<(), AudioError> {
-    let _ = build_set_card_profile_args(card_name, profile_name)?;
-    let card_owned = card_name.to_string();
-    let prof_owned = profile_name.to_string();
-    tokio::time::timeout(
-        Duration::from_secs(PACTL_SET_TIMEOUT_SECS),
-        tokio::task::spawn_blocking(move || {
-            crate::audio::pulse_ops::set_card_profile(&card_owned, &prof_owned)
-        }),
-    )
-    .await
-    .map_err(|_| AudioError::CommandFailed("libpulse set-card-profile timed out".to_string()))?
-    .map_err(|e| AudioError::CommandFailed(e.to_string()))?
 }

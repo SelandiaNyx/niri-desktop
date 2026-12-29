@@ -26,6 +26,7 @@ use super::{AudioError, AudioSnapshot};
 #[derive(Clone)]
 pub struct AudioController {
     pub clock: super::quantum::ClockSession,
+    pub profiles: crate::audio_profiles::CardProfiles,
     overamp_enabled: Arc<AtomicBool>,
     cache: Arc<RwLock<AudioSnapshot>>,
     mixer_lock: Arc<Mutex<()>>,
@@ -43,14 +44,16 @@ impl AudioController {
     /// Create a controller with the given initial over-amplification (150% ceiling) setting.
     pub fn new(overamp_enabled: bool) -> Self {
         let (sub_epoch_tx, _) = watch::channel(0_u64);
+        let mixer_lock = Arc::new(Mutex::new(()));
         Self {
             clock: super::quantum::ClockSession::default(),
+            profiles: crate::audio_profiles::CardProfiles::new(mixer_lock.clone()),
             overamp_enabled: Arc::new(AtomicBool::new(overamp_enabled)),
             cache: Arc::new(RwLock::new(AudioSnapshot {
                 overamp_enabled,
                 ..AudioSnapshot::default()
             })),
-            mixer_lock: Arc::new(Mutex::new(())),
+            mixer_lock,
             revision: Arc::new(AtomicU64::new(0)),
             sub_epoch_tx,
         }

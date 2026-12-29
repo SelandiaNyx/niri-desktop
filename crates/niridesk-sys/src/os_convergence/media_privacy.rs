@@ -1,313 +1,307 @@
-//! Zero-subprocess microphone & camera privacy shield and persistent `uvcvideo` block guard.
-//!
-//! - **What this file owns**:
-//!   - [`scan_v4l2_cameras_in`]: `/sys/class/video4linux/video*/name` enumeration.
-//!   - [`scan_camera_holders_in`]: bounded `/proc/<pid>/fd` scan matching `/dev/video[0-9]+`.
-//!   - [`scan_alsa_capture_in`]: zero-subprocess `/proc/asound/card*/pcm*c/sub*/status` reader.
-//!   - [`probe_media_privacy_snapshot`] combining camera, mic capture and block state.
-//!     Default microphone state belongs to the shared live audio snapshot.
-//!   - [`render_camera_block_conf`] & [`set_camera_privacy_shield_via_polkit`] managing isolated
-//!     `/etc/modprobe.d/98-niridesk-camera-block.conf`.
-//! - **Explicitly does NOT own**: Audio mixer volume/profiles (`audio/`, `audio_profiles.rs`) or
-//!   screencast layer rules (`niri/conf/layer-rules.kdl`).
-//! - **Safety & isolation invariants**: Never touches `99-niridesk-blacklist.conf`; skips `EACCES`
-//!   processes and caps FD scanning at `512` entries per PID; degrades cleanly without cameras/ALSA.
+//! Inspect Linux metadata in bounded work without opening capture devices.
+//! Visible V4L2 handles and running ALSA streams are observations, not proof
+//! of access or its absence. Names stay in memory and never become audit logs.
 
 use std::fs;
-use std::path::Path;
-use std::time::Duration;
-
-use serde::{Deserialize, Serialize};
-
-use crate::polkit::run_pkexec_sync;
-use crate::system_ops::SystemOpsError;
+use std::path::{Path, PathBuf};
 
 use super::firmware_usb_trust::sanitize_single_line;
-use super::{backup_existing_file, map_pkexec_err};
+use crate::fs_safe::read_string_bounded_strict;
 
-/// Isolated modprobe drop-in disabling USB UVC cameras on demand.
-pub const CAMERA_BLOCK_MODPROBE_PATH: &str = "/etc/modprobe.d/98-niridesk-camera-block.conf";
+mod policy;
+pub use policy::*;
+
 const MAX_FDS_PER_PID: usize = 512;
-const MAX_V4L2_CAMERAS: usize = 64;
+const MAX_TOTAL_FDS: usize = 32_768;
+const MAX_ROOT_ENTRIES: usize = 4096;
+const MAX_V4L2_NODES: usize = 64;
 const MAX_MEDIA_HOLDERS: usize = 128;
 
-const CAMERA_SHIELD_PKEXEC_SCRIPT: &str = "\
-if [ -n \"$1\" ]; then \
-  install -D -m 0644 -- \"$1\" \"$2\"; \
-  modprobe -r uvcvideo || true; \
-else \
-  rm -f -- \"$2\"; \
-  modprobe uvcvideo || true; \
-fi";
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MediaCoverage {
+    #[default]
+    Unavailable,
+    Partial,
+    /// Kernel visibility can itself be restricted (for example hidepid).
+    /// This means no local errors were seen, never a complete inventory.
+    Visible,
+}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaPrivacyKind {
     Microphone,
     Camera,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ActiveMediaHolder {
+    /// Zero means the ALSA owner was not reported.
     pub pid: u32,
     pub comm: String,
     pub resource: String,
     pub kind: MediaPrivacyKind,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct MediaPrivacySnapshot {
     pub cameras: Vec<String>,
+    pub video_coverage: MediaCoverage,
     pub active_camera_holders: Vec<ActiveMediaHolder>,
+    pub holder_coverage: MediaCoverage,
     pub active_mic_streams: Vec<ActiveMediaHolder>,
-    pub uvcvideo_loaded: bool,
-    pub camera_blocked_persistent: bool,
+    pub audio_coverage: MediaCoverage,
+    /// This is only the presence of a kernel module entry; the configuration
+    /// and the availability of actual cameras are separate observations.
+    pub uvcvideo_loaded: Option<bool>,
 }
 
-/// Enumerate V4L2 camera device names under `sys_v4l2` (e.g. `/sys/class/video4linux`).
-pub fn scan_v4l2_cameras_in(sys_v4l2: &Path) -> Vec<String> {
-    let Ok(rd) = fs::read_dir(sys_v4l2) else {
-        return Vec::new();
-    };
-    let mut names = Vec::new();
-    for entry in rd.flatten() {
-        if names.len() >= MAX_V4L2_CAMERAS {
-            break;
-        }
-        let fname = entry.file_name().to_string_lossy().into_owned();
-        let Some(rest) = fname.strip_prefix("video") else {
-            continue;
-        };
-        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let raw_name =
-            crate::fs_safe::read_string_bounded_strict(&entry.path().join("name"), 16 * 1024, false)
-                .unwrap_or_default();
-        let name = sanitize_single_line(&raw_name, 128);
-        let display = if name.is_empty() { fname } else { name };
-        if !names.contains(&display) {
-            names.push(display);
+struct Scan<T> {
+    items: Vec<T>,
+    coverage: MediaCoverage,
+    remaining: usize,
+}
+
+impl<T> Scan<T> {
+    fn new(remaining: usize) -> Self {
+        Self {
+            items: vec![],
+            coverage: MediaCoverage::Visible,
+            remaining,
         }
     }
-    names.sort();
-    names
-}
 
-fn read_comm(proc_root: &Path, pid: u32) -> String {
-    let raw = crate::fs_safe::read_string_bounded_strict(
-        &proc_root.join(pid.to_string()).join("comm"),
-        4 * 1024,
-        false,
-    )
-    .unwrap_or_default();
-    sanitize_single_line(&raw, 64)
-}
+    fn partial(&mut self) {
+        self.coverage = MediaCoverage::Partial;
+    }
 
-fn is_video_device_path(target: &str) -> bool {
-    let Some(rest) = target.strip_prefix("/dev/video") else {
-        return false;
-    };
-    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
-}
-
-/// Bounded zero-subprocess scan of `/proc/<pid>/fd` for open `/dev/videoN` camera devices.
-pub fn scan_camera_holders_in(proc_root: &Path) -> Vec<ActiveMediaHolder> {
-    let Ok(rd) = fs::read_dir(proc_root) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in rd.flatten() {
-        if out.len() >= MAX_MEDIA_HOLDERS {
-            break;
+    /// Charge every directory record, including malformed or irrelevant
+    /// names. Limiting only the collected hits would leave scans unbounded.
+    fn entries(&mut self, path: &Path, root: bool, per_dir: usize) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        if self.remaining == 0 {
+            self.partial();
+            return files;
         }
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-            continue;
+        let Ok(entries) = fs::read_dir(path) else {
+            self.coverage = if root {
+                MediaCoverage::Unavailable
+            } else {
+                MediaCoverage::Partial
+            };
+            return files;
         };
-        let fd_dir = entry.path().join("fd");
-        let Ok(fds) = fs::read_dir(fd_dir) else {
-            continue;
-        };
-        for fd_entry in fds.flatten().take(MAX_FDS_PER_PID) {
-            if out.len() >= MAX_MEDIA_HOLDERS {
+        for (position, entry) in entries.enumerate() {
+            if self.remaining == 0 || position == per_dir {
+                self.partial();
                 break;
             }
-            let Ok(target) = fs::read_link(fd_entry.path()) else {
-                continue;
-            };
-            let tstr = target.to_string_lossy().into_owned();
-            if is_video_device_path(&tstr) {
-                let comm = read_comm(proc_root, pid);
-                let holder = ActiveMediaHolder {
-                    pid,
-                    comm: if comm.is_empty() { format!("pid-{pid}") } else { comm },
-                    resource: tstr,
-                    kind: MediaPrivacyKind::Camera,
-                };
-                if !out.iter().any(|h: &ActiveMediaHolder| h.pid == holder.pid && h.resource == holder.resource) {
-                    out.push(holder);
+            self.remaining -= 1;
+            match entry {
+                Ok(record) => files.push(record.path()),
+                Err(_) => self.partial(),
+            }
+        }
+        files
+    }
+}
+
+fn numbered(path: &Path, prefix: &str, suffix: &str) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let n = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| name.to_owned())
+}
+
+fn video_nodes(root: &Path) -> Scan<String> {
+    let mut scan = Scan::new(MAX_ROOT_ENTRIES);
+    for path in scan.entries(root, true, MAX_ROOT_ENTRIES) {
+        let Some(node) = numbered(&path, "video", "") else {
+            continue;
+        };
+        if scan.items.len() >= MAX_V4L2_NODES {
+            scan.partial();
+            break;
+        }
+        let label = read_string_bounded_strict(&path.join("name"), 4096, false)
+            .ok()
+            .map(|name| sanitize_single_line(&name, 128))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| {
+                scan.partial();
+                node
+            });
+        // A camera can expose multiple nodes; different devices can have the
+        // same label. Only a count of visible video nodes is defensible.
+        scan.items.push(label);
+    }
+    scan.items.sort();
+    scan
+}
+
+impl Scan<ActiveMediaHolder> {
+    fn owner(&mut self, root: &Path, pid: u32) -> String {
+        if pid != 0 {
+            let path = root.join(pid.to_string()).join("comm");
+            if let Ok(raw) = read_string_bounded_strict(&path, 4096, false) {
+                let label = sanitize_single_line(&raw, 64);
+                if !label.is_empty() {
+                    return label;
                 }
             }
         }
+        self.partial();
+        String::new()
     }
-    out.sort_by_key(|h| (h.pid, h.resource.clone()));
-    out
+
+    fn sorted(mut self) -> Self {
+        self.items
+            .sort_by(|a, b| a.pid.cmp(&b.pid).then_with(|| a.resource.cmp(&b.resource)));
+        self
+    }
 }
 
-/// Zero-subprocess scan of `/proc/asound/card*/pcm*c/sub*/status` for active capture streams.
-pub fn scan_alsa_capture_in(proc_asound: &Path, proc_root: &Path) -> Vec<ActiveMediaHolder> {
-    let Ok(cards) = fs::read_dir(proc_asound) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for card in cards.flatten() {
-        if out.len() >= MAX_MEDIA_HOLDERS {
-            break;
-        }
-        let cname = card.file_name().to_string_lossy().into_owned();
-        if !cname
-            .strip_prefix("card")
-            .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
-        {
-            continue;
-        }
-        let Ok(pcms) = fs::read_dir(card.path()) else {
+fn camera_holders(root: &Path) -> Scan<ActiveMediaHolder> {
+    let mut scan = Scan::<ActiveMediaHolder>::new(MAX_ROOT_ENTRIES);
+    let pids = scan.entries(root, true, MAX_ROOT_ENTRIES);
+    scan.remaining = MAX_TOTAL_FDS;
+    'process: for process in pids {
+        let Some(pid) = numbered(&process, "", "").and_then(|p| p.parse::<u32>().ok()) else {
             continue;
         };
-        for pcm in pcms.flatten() {
-            if out.len() >= MAX_MEDIA_HOLDERS {
-                break;
-            }
-            let pname = pcm.file_name().to_string_lossy().into_owned();
-            if !pname
-                .strip_prefix("pcm")
-                .and_then(|s| s.strip_suffix('c'))
-                .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+        if scan.remaining == 0 || scan.items.len() == MAX_MEDIA_HOLDERS {
+            scan.partial();
+            break;
+        }
+        for link in scan.entries(&process.join("fd"), false, MAX_FDS_PER_PID) {
+            let Ok(path) = fs::read_link(link) else {
+                scan.partial();
+                continue;
+            };
+            let Some(resource) = path.to_str().filter(|p| {
+                p.strip_prefix("/dev/video")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+            }) else {
+                continue;
+            };
+            if scan
+                .items
+                .iter()
+                .any(|h| h.pid == pid && h.resource == resource)
             {
                 continue;
             }
-            let Ok(subs) = fs::read_dir(pcm.path()) else {
+            if scan.items.len() == MAX_MEDIA_HOLDERS {
+                scan.partial();
+                break 'process;
+            }
+            let comm = scan.owner(root, pid);
+            scan.items.push(ActiveMediaHolder {
+                pid,
+                comm,
+                resource: resource.to_owned(),
+                kind: MediaPrivacyKind::Camera,
+            });
+        }
+    }
+    scan.sorted()
+}
+
+fn status_value<'a>(raw: &'a str, field: &str) -> Option<&'a str> {
+    raw.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        (key.trim() == field).then(|| value.trim())
+    })
+}
+
+fn alsa_streams(asound: &Path, root: &Path) -> Scan<ActiveMediaHolder> {
+    let mut scan = Scan::new(MAX_ROOT_ENTRIES);
+    'card: for card in scan.entries(asound, true, 256) {
+        let Some(card_name) = numbered(&card, "card", "") else {
+            continue;
+        };
+        for pcm in scan.entries(&card, false, 256) {
+            let Some(pcm_name) = numbered(&pcm, "pcm", "c") else {
                 continue;
             };
-            for sub in subs.flatten() {
-                if out.len() >= MAX_MEDIA_HOLDERS {
-                    break;
-                }
-                let status_path = sub.path().join("status");
-                let Ok(raw) =
-                    crate::fs_safe::read_string_bounded_strict(&status_path, 64 * 1024, false)
-                else {
+            for sub in scan.entries(&pcm, false, 256) {
+                let Some(sub_name) = numbered(&sub, "sub", "") else {
                     continue;
                 };
-                if !raw.lines().any(|l| l.trim() == "state: RUNNING") {
+                let Ok(raw) = read_string_bounded_strict(&sub.join("status"), 4096, false) else {
+                    scan.partial();
                     continue;
-                }
-                let pid = raw
-                    .lines()
-                    .find_map(|l| {
-                        l.trim()
-                            .strip_prefix("owner_pid")
-                            .and_then(|r| r.trim().strip_prefix(':'))
-                            .and_then(|v| v.trim().parse::<u32>().ok())
-                    })
-                    .unwrap_or(0);
-                let comm = if pid > 0 {
-                    let c = read_comm(proc_root, pid);
-                    if c.is_empty() { format!("pid-{pid}") } else { c }
-                } else {
-                    "alsa-capture".to_string()
                 };
-                out.push(ActiveMediaHolder {
+                match status_value(&raw, "state") {
+                    Some("RUNNING") => {}
+                    Some(
+                        "OPEN" | "SETUP" | "PREPARED" | "XRUN" | "DRAINING" | "PAUSED"
+                        | "SUSPENDED" | "DISCONNECTED",
+                    ) => continue,
+                    _ if raw.trim() == "closed" => continue,
+                    _ => {
+                        scan.partial();
+                        continue;
+                    }
+                }
+                if scan.items.len() == MAX_MEDIA_HOLDERS {
+                    scan.partial();
+                    break 'card;
+                }
+                let pid = status_value(&raw, "owner_pid")
+                    .and_then(|p| p.parse::<u32>().ok())
+                    .unwrap_or_default();
+                let comm = scan.owner(root, pid);
+                scan.items.push(ActiveMediaHolder {
                     pid,
                     comm,
-                    resource: format!("{cname}/{pname}"),
+                    resource: format!("{card_name}/{pcm_name}/{sub_name}"),
                     kind: MediaPrivacyKind::Microphone,
                 });
             }
         }
     }
-    out.sort_by(|a, b| a.pid.cmp(&b.pid).then_with(|| a.resource.cmp(&b.resource)));
-    out
+    scan.sorted()
 }
 
-fn is_module_loaded(proc_modules_path: &Path, module: &str) -> bool {
-    crate::fs_safe::read_string_bounded_strict(proc_modules_path, 512 * 1024, false)
+pub fn scan_v4l2_cameras_in(root: &Path) -> Vec<String> {
+    video_nodes(root).items
+}
+
+pub fn scan_camera_holders_in(root: &Path) -> Vec<ActiveMediaHolder> {
+    camera_holders(root).items
+}
+
+pub fn scan_alsa_capture_in(asound: &Path, root: &Path) -> Vec<ActiveMediaHolder> {
+    alsa_streams(asound, root).items
+}
+
+pub(super) fn inspect(sys: &Path, proc_root: &Path) -> MediaPrivacySnapshot {
+    let nodes = video_nodes(&sys.join("class/video4linux"));
+    let video = camera_holders(proc_root);
+    let audio = alsa_streams(&proc_root.join("asound"), proc_root);
+    let uvcvideo_loaded = sys
+        .join("module/uvcvideo")
+        .try_exists()
         .ok()
-        .is_some_and(|raw| {
-            raw.lines()
-                .any(|l| l.split_whitespace().next() == Some(module))
-        })
-}
-
-/// Collect live microphone/camera privacy snapshot without blocking GTK threads.
-pub async fn probe_media_privacy_snapshot() -> MediaPrivacySnapshot {
-    let sys_part = tokio::task::spawn_blocking(|| {
-        let cameras = scan_v4l2_cameras_in(Path::new("/sys/class/video4linux"));
-        let active_camera_holders = scan_camera_holders_in(Path::new("/proc"));
-        let active_mic_streams = scan_alsa_capture_in(Path::new("/proc/asound"), Path::new("/proc"));
-        let uvcvideo_loaded = is_module_loaded(Path::new("/proc/modules"), "uvcvideo");
-        let camera_blocked_persistent = Path::new(CAMERA_BLOCK_MODPROBE_PATH).is_file();
-        (cameras, active_camera_holders, active_mic_streams, uvcvideo_loaded, camera_blocked_persistent)
-    })
-    .await
-    .unwrap_or_default();
-
+        .and_then(|seen| {
+            // Missing sysfs is different from an enumerated but absent module.
+            (seen || sys.join("module").is_dir()).then_some(seen)
+        });
     MediaPrivacySnapshot {
-        cameras: sys_part.0,
-        active_camera_holders: sys_part.1,
-        active_mic_streams: sys_part.2,
-        uvcvideo_loaded: sys_part.3,
-        camera_blocked_persistent: sys_part.4,
+        cameras: nodes.items,
+        video_coverage: nodes.coverage,
+        active_camera_holders: video.items,
+        holder_coverage: video.coverage,
+        active_mic_streams: audio.items,
+        audio_coverage: audio.coverage,
+        uvcvideo_loaded,
     }
 }
 
-/// Canonical content for `/etc/modprobe.d/98-niridesk-camera-block.conf`.
-pub fn render_camera_block_conf() -> &'static str {
-    "# Managed by NiriDesk Studio Domain 4 — Camera Privacy Shield\nblacklist uvcvideo\ninstall uvcvideo /bin/false\n"
+pub async fn probe_media_privacy_snapshot() -> MediaPrivacySnapshot {
+    tokio::task::spawn_blocking(|| inspect(Path::new("/sys"), Path::new("/proc")))
+        .await
+        .unwrap_or_default()
 }
 
-/// Persist and apply the global USB camera (`uvcvideo`) privacy shield via a single Polkit prompt.
-pub fn set_camera_privacy_shield_via_polkit(block: bool) -> Result<(), SystemOpsError> {
-    let path = Path::new(CAMERA_BLOCK_MODPROBE_PATH);
-    let mut staged_path: Option<std::path::PathBuf> = None;
-    let stage_arg = if block {
-        backup_existing_file("camera-block-modprobe", path);
-        let stage_dir = crate::fs_safe::private_runtime_or_temp_dir("os-conv-stage")?;
-        let sf = stage_dir.join(format!("stage-{}-camera-block.conf", std::process::id()));
-        crate::fs_safe::atomic_write_bytes_strict(
-            &sf,
-            render_camera_block_conf().as_bytes(),
-            0o600,
-            true,
-        )?;
-        let s = sf.to_string_lossy().into_owned();
-        staged_path = Some(sf);
-        s
-    } else {
-        if path.exists() {
-            backup_existing_file("camera-block-modprobe", path);
-        }
-        String::new()
-    };
-
-    let args = vec![
-        "sh".to_string(),
-        "-euc".to_string(),
-        CAMERA_SHIELD_PKEXEC_SCRIPT.to_string(),
-        "niridesk-camera-shield".to_string(),
-        stage_arg,
-        CAMERA_BLOCK_MODPROBE_PATH.to_string(),
-    ];
-    let res = run_pkexec_sync(&args, Duration::from_secs(20), "camera privacy shield");
-    if let Some(sf) = staged_path {
-        let _ = fs::remove_file(sf);
-    }
-    let out = res.map_err(map_pkexec_err)?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(SystemOpsError::CommandFailed(format!(
-            "camera privacy shield failed: {stderr}"
-        )));
-    }
-    Ok(())
-}
+#[cfg(test)]
+mod tests;

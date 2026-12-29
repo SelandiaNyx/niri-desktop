@@ -410,6 +410,10 @@ impl QuickDeckSurface {
         self.media_telemetry.sync_theme_only(model);
     }
 
+    pub(crate) fn sync_sharing(&self, model: &ShellModel) {
+        self.cast_strip.sync(model, model.locale());
+    }
+
     pub fn sync_from_model(&self, model: &ShellModel) {
         let loc = model.locale();
         let gap = i32::from(model.theme.geometry.layout_gap_px).max(4);

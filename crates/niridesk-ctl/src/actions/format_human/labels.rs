@@ -95,6 +95,9 @@ pub(super) fn localize_ack_message(raw: &str, locale: UiLocale) -> String {
     if let Some(message) = device_result(trimmed, locale) {
         return message.to_owned();
     }
+    if let Some(message) = cast_ack(trimmed, locale) {
+        return message.to_owned();
+    }
     match locale {
         UiLocale::EnUs => {
             if niridesk_design::contains_cjk(trimmed) {
@@ -203,6 +206,43 @@ pub(super) fn localize_ack_message(raw: &str, locale: UiLocale) -> String {
             }
         }
     }
+}
+
+/// A connector may contain user text. A verification receipt is sufficient
+/// for human output. Stable wire values remain available to JSON clients.
+fn cast_ack(raw: &str, loc: UiLocale) -> Option<&'static str> {
+    use niridesk_design::tr;
+    let (key, value) = raw.split_once('=')?;
+    let number = value.parse::<u64>().ok();
+    Some(match (key, value) {
+        ("cast_target", "cleared") => tr(
+            loc,
+            "已清空动态画面，会话仍保留",
+            "Dynamic streams blanked. Sessions remain open.",
+        ),
+        ("cast_window", _) if number.is_some() => tr(
+            loc,
+            "已核对所有动态流的窗口目标",
+            "Window target verified for all dynamic streams",
+        ),
+        ("cast_monitor", output) if !output.is_empty() => tr(
+            loc,
+            "已核对所有动态流的显示器目标",
+            "Display target verified for all dynamic streams",
+        ),
+        ("cast_stopped_session", _) if number.is_some() => tr(
+            loc,
+            "已核实共享会话停止",
+            "Sharing session verified as stopped",
+        ),
+        ("cast_stopped_all", "0") => tr(loc, "没有可停止的共享会话", "No sharing sessions to stop"),
+        ("cast_stopped_all", _) if number.is_some() => tr(
+            loc,
+            "已核实所有 Niri 共享会话停止",
+            "All Niri sharing sessions verified as stopped",
+        ),
+        _ => return None,
+    })
 }
 
 pub(super) const fn error_code_zh(code: ErrorCode) -> &'static str {

@@ -6,8 +6,8 @@ use std::fs;
 use super::super::*;
 use super::TempDirGuard;
 
-#[tokio::test]
-async fn media_privacy_v4l2_alsa_and_camera_block_conf() {
+#[test]
+fn media_privacy_v4l2_alsa_and_camera_block_conf() {
     let td = TempDirGuard::new("privacy");
     let v4l2 = td.0.join("v4l2/video0");
     fs::create_dir_all(&v4l2).unwrap();
@@ -24,7 +24,10 @@ async fn media_privacy_v4l2_alsa_and_camera_block_conf() {
     assert_eq!(mics.len(), 1);
     assert_eq!((mics[0].pid, mics[0].comm.as_str()), (4242, "firefox"));
     assert!(render_camera_block_conf().contains("blacklist uvcvideo"));
-    let _snap = probe_media_privacy_snapshot().await;
+    let snap = media_privacy::inspect(&td.0.join("sys"), &td.0.join("proc"));
+    assert_eq!(snap.video_coverage, MediaCoverage::Unavailable);
+    assert_eq!(snap.holder_coverage, MediaCoverage::Partial);
+    assert_eq!(snap.uvcvideo_loaded, None);
 }
 
 #[test]

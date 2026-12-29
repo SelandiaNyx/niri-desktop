@@ -39,8 +39,9 @@ SURFACES & 10 STUDIO DOMAINS:
 CAPTURE, HARDWARE, MEDIA & THEMES:
   ocr                                   Capture region screen OCR to clipboard (Mod+Shift+O)
   record [toggle|status]                Toggle hardware screen recording or query status (Mod+Shift+R)
-  cast [status|window [id]|monitor [out]|clear|stop <session-id>|stop-all]
-                                        Inspect or retarget active Niri 26.04 screencast streams
+  cast [status|window <id>|monitor <out>|clear|stop <session-id>|stop-all]
+                                        Retarget or blank all dynamic Niri streams, including paused streams
+                                        Stop a whole PipeWire session. Check remote input separately
   workspace rename <name> [--workspace <ref>] | unname [ref]
                                         Temporarily rename a runtime Niri workspace (non-persistent)
   overview-toggle                       Toggle Niri native Overview mode
@@ -106,7 +107,8 @@ NiriDesk 原生桌面命令行控制器
 录屏识字、硬件、媒体与主题：
   ocr                 选区离线屏幕识字并写入剪贴板 (Mod+Shift+O)
   record              切换 GPU 硬件录屏或查看录制状态 (Mod+Shift+R)
-  cast                查询或切换当前 Niri 投屏目标与停止会话
+  cast [status|window <编号>|monitor <显示器>|clear|stop <会话编号>|stop-all]
+                      选择或清空全部动态共享目标，含暂停的流。按会话停止，远程输入权限需单独核实
   workspace           临时重命名或清除当前会话工作区名称
   overview-toggle     切换 Niri 原生总览视图
   color-pick          Niri 原生屏幕像素取色 (Mod+Shift+C)

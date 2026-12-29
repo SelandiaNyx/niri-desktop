@@ -1,13 +1,6 @@
-//! Standalone non-focus-stealing screencast quick control overlay (`niridesk-cast-menu`).
-//!
-//! - **What this file owns**: Builds and manages a lightweight `Layer::Overlay` popup listing
-//!   active Niri `26.04` screencast streams, exposing dynamic target switching strictly for
-//!   `is_dynamic_target == true` sessions and `Stop` strictly for `NiriCastKind::PipeWire`
-//!   sessions (passing `session_id`, never `stream_id`).
-//! - **What this file does NOT own**: Optical rail pill rendering (`niridesk-stage`), GTK4 fallback
-//!   pill (`status_pills.rs`), or full screencast management card (`niridesk-studio`).
-//! - **Focus-race invariant**: Strictly uses `KeyboardMode::None` so clicking "Switch to Focused
-//!   Window" never steals keyboard focus from the user's business window.
+//! Non-focus-stealing overlay for verified Niri sharing sessions.
+//! Stop applies to every stream in the displayed session. Blanking affects
+//! all dynamic streams. Selecting exposed content requires Studio review.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -16,7 +9,7 @@ use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use niridesk_design::tr;
 use niridesk_ipc::{DockEdge, StudioTab, UiLocale};
-use niridesk_sys::{NiriCastKind, NiriCastTarget};
+use niridesk_sys::NiriCastTarget;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::state::{ShellModel, UiEvent};
@@ -51,15 +44,10 @@ impl CastMenuHost {
     /// Open (or refresh in-place) the non-focus-stealing Cast quick menu anchored near the rail edge.
     pub fn present(&self, model: &ShellModel) {
         self.dismiss();
-        let casts: Vec<_> = model
-            .niri
-            .casts_sorted()
-            .into_iter()
-            .filter(|c| c.is_active)
-            .collect();
-        if casts.is_empty() {
+        if model.niri.casts.is_empty() {
             return;
         }
+        let review = model.niri.review_casts();
         let loc = model.locale();
         let edge = model.snapshot.rail_edge;
 
@@ -80,7 +68,7 @@ impl CastMenuHost {
 
         // Header row
         let hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        let title = gtk4::Label::new(Some(tr(loc, "活跃投屏会话", "Active Screencasts")));
+        let title = gtk4::Label::new(Some(tr(loc, "共享会话", "Sharing sessions")));
         title.add_css_class("nd-subtitle");
         title.set_hexpand(true);
         title.set_halign(gtk4::Align::Start);
@@ -90,7 +78,8 @@ impl CastMenuHost {
         close_btn.add_css_class("nd-icon-btn");
         close_btn.set_cursor_from_name(Some("pointer"));
         close_btn.set_tooltip_text(Some(tr(loc, "关闭", "Close")));
-        let slot_close = Rc::clone(&self.slot);
+        // The slot owns the popup; buttons must not own the slot in turn.
+        let slot_close = Rc::downgrade(&self.slot);
         let win_weak = win.downgrade();
         let retired = Rc::new(Cell::new(false));
         let close_fn: Rc<dyn Fn()> = Rc::new(move || {
@@ -100,9 +89,11 @@ impl CastMenuHost {
             let Some(w) = win_weak.upgrade() else {
                 return;
             };
-            let matches = slot_close.borrow().as_ref().is_some_and(|cur| cur == &w);
-            if matches {
-                let _ = slot_close.borrow_mut().take();
+            if let Some(slot) = slot_close.upgrade() {
+                let matches = slot.borrow().as_ref().is_some_and(|cur| cur == &w);
+                if matches {
+                    let _ = slot.borrow_mut().take();
+                }
             }
             crate::surfaces::retire_and_destroy_transient_window(w);
         });
@@ -114,100 +105,85 @@ impl CastMenuHost {
         card.append(&hdr);
 
         let list = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        for cast in casts {
-            let row = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-            row.add_css_class("nd-tray-menu-list");
-
-            let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            let (target_text, is_user_content) = format_cast_target_label(&cast.target, loc);
-            let target_lbl = gtk4::Label::new(Some(&target_text));
-            target_lbl.add_css_class("nd-body");
-            if is_user_content {
-                target_lbl.add_css_class("nd-user-content");
+        if let Ok(source) = review {
+            // Bound popup height. The existing Studio jump below exposes
+            // every session, including paused or unsupported captures.
+            for streams in source.sessions().take(5) {
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                row.add_css_class("nd-tray-menu-list");
+                let id = streams[0].session_id;
+                let (summary, user) = if streams.len() == 1 {
+                    format_cast_target_label(&streams[0].target, loc)
+                } else {
+                    (
+                        format!("{} {}", streams.len(), tr(loc, "条流", "streams")),
+                        false,
+                    )
+                };
+                let text = format!("#{id} · {summary}");
+                let title = gtk4::Label::new(Some(&text));
+                title.add_css_class("nd-body");
+                if user {
+                    title.add_css_class("nd-user-content");
+                }
+                title.set_hexpand(true);
+                title.set_xalign(0.0);
+                title.set_max_width_chars(24);
+                title.set_ellipsize(pango::EllipsizeMode::End);
+                title.set_tooltip_text(Some(&text));
+                row.append(&title);
+                if source.prepare_stop(id).is_ok() {
+                    let button = gtk4::Button::with_label(tr(loc, "停止会话", "Stop session"));
+                    button.add_css_class("nd-record-pill");
+                    button.set_cursor_from_name(Some("pointer"));
+                    button.set_tooltip_text(Some(tr(loc,
+                        "停止此会话全部流，包含暂停的流。远程输入权限需单独核实。",
+                        "Stop all streams in this session, including paused streams. Check remote input separately.")));
+                    let selected = source.clone();
+                    let tx = self.ui_tx.clone();
+                    let close = Rc::clone(&close_fn);
+                    button.connect_clicked(move |_| {
+                        let _ = tx.send(UiEvent::CastStop {
+                            source: selected.clone(),
+                            session_id: id,
+                        });
+                        close();
+                    });
+                    row.append(&button);
+                } else {
+                    row.append(&gtk4::Label::new(Some(tr(loc, "仅查看", "View only"))));
+                }
+                list.append(&row);
             }
-            target_lbl.set_hexpand(true);
-            target_lbl.set_halign(gtk4::Align::Start);
-            target_lbl.set_ellipsize(pango::EllipsizeMode::End);
-            top.append(&target_lbl);
-
-            let kind_text = match cast.kind {
-                NiriCastKind::PipeWire => "PipeWire",
-                NiriCastKind::WlrScreencopy => "wlr-screencopy",
-                NiriCastKind::Other => tr(loc, "其他", "Other"),
-            };
-            let badge_lbl = gtk4::Label::new(Some(kind_text));
-            badge_lbl.add_css_class("nd-overline");
-            top.append(&badge_lbl);
-            row.append(&top);
-
-            let actions_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            if cast.is_dynamic_target {
-                let win_btn = gtk4::Button::with_label(tr(loc, "切至焦点窗口", "Focus Window"));
-                win_btn.add_css_class("nd-pill");
-                win_btn.set_cursor_from_name(Some("pointer"));
-                {
-                    let tx = self.ui_tx.clone();
-                    let target_id = model.last_focused_window_id;
-                    let c = Rc::clone(&close_fn);
-                    win_btn.connect_clicked(move |_| {
-                        let _ = tx.send(UiEvent::CastSetWindow(target_id));
-                        c();
-                    });
-                }
-                actions_row.append(&win_btn);
-
-                let mon_btn = gtk4::Button::with_label(tr(loc, "切至显示器", "Monitor"));
-                mon_btn.add_css_class("nd-pill");
-                mon_btn.set_cursor_from_name(Some("pointer"));
-                {
-                    let tx = self.ui_tx.clone();
-                    let c = Rc::clone(&close_fn);
-                    mon_btn.connect_clicked(move |_| {
-                        let _ = tx.send(UiEvent::CastSetMonitor(None));
-                        c();
-                    });
-                }
-                actions_row.append(&mon_btn);
-
-                let clr_btn = gtk4::Button::with_label(tr(loc, "清空目标", "Clear"));
-                clr_btn.add_css_class("nd-pill");
-                clr_btn.set_cursor_from_name(Some("pointer"));
-                {
-                    let tx = self.ui_tx.clone();
-                    let c = Rc::clone(&close_fn);
-                    clr_btn.connect_clicked(move |_| {
-                        let _ = tx.send(UiEvent::CastClearTarget);
-                        c();
-                    });
-                }
-                actions_row.append(&clr_btn);
-            } else {
-                let fixed_lbl = gtk4::Label::new(Some(tr(
+            if source.sessions().count() > 5 {
+                list.append(&gtk4::Label::new(Some(tr(
                     loc,
-                    "固定目标（不支持动态切换）",
-                    "Fixed target (not dynamic)",
-                )));
-                fixed_lbl.add_css_class("nd-caption");
-                fixed_lbl.set_hexpand(true);
-                fixed_lbl.set_halign(gtk4::Align::Start);
-                actions_row.append(&fixed_lbl);
+                    "更多会话可在 Studio 中查看",
+                    "More sessions in Studio",
+                ))));
             }
-
-            if cast.kind == NiriCastKind::PipeWire {
-                let stop_btn = gtk4::Button::with_label(tr(loc, "停止", "Stop"));
-                stop_btn.add_css_class("nd-record-pill");
-                stop_btn.set_cursor_from_name(Some("pointer"));
-                let sid = cast.session_id;
+            if source.can_switch() {
+                let blank = gtk4::Button::with_label(tr(
+                    loc,
+                    "清空全部动态共享画面",
+                    "Blank all dynamic streams",
+                ));
+                blank.add_css_class("nd-pill");
+                blank.set_cursor_from_name(Some("pointer"));
+                let close = Rc::clone(&close_fn);
                 let tx = self.ui_tx.clone();
-                let c = Rc::clone(&close_fn);
-                stop_btn.connect_clicked(move |_| {
-                    let _ = tx.send(UiEvent::CastStop(sid));
-                    c();
+                blank.connect_clicked(move |_| {
+                    let _ = tx.send(UiEvent::CastClearTarget);
+                    close();
                 });
-                actions_row.append(&stop_btn);
+                list.append(&blank);
             }
-            row.append(&actions_row);
-            list.append(&row);
+        } else {
+            list.append(&gtk4::Label::new(Some(tr(
+                loc,
+                "无法核实当前共享状态",
+                "Sharing status unavailable",
+            ))));
         }
         card.append(&list);
 

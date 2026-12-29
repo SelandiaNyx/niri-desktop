@@ -44,11 +44,6 @@ pub(super) async fn dispatch_backend_command(
         }
         BackendCommand::CloseWindow(win_id) => rt.telemetry.close_window(win_id).await,
         BackendCommand::ToggleOverview => rt.telemetry.toggle_overview().await,
-        BackendCommand::CastSetWindow(id) => rt.telemetry.cast_set_window(id).await,
-        BackendCommand::CastSetMonitor(output) => rt.telemetry.cast_set_monitor(output).await,
-        BackendCommand::CastClearTarget => rt.telemetry.cast_clear_target().await,
-        BackendCommand::CastStop(session_id) => rt.telemetry.cast_stop(session_id).await,
-        BackendCommand::CastStopAll(session_ids) => rt.telemetry.cast_stop_all(session_ids).await,
         BackendCommand::WorkspaceRename { name, workspace } => {
             rt.telemetry.workspace_rename(name, workspace).await;
         }

@@ -31,7 +31,7 @@ pub fn format_cast_status_human(snap: &ShellStateSnapshot, locale: UiLocale) -> 
     match locale {
         UiLocale::ZhCn => {
             if snap.active_cast_count == 0 {
-                "屏幕共享：当前无活跃投屏流".to_string()
+                "未收到活跃共享报告，无法据此确认共享已结束。".to_string()
             } else {
                 format!(
                     "屏幕共享：{} 路活跃（{}）",
@@ -46,7 +46,8 @@ pub fn format_cast_status_human(snap: &ShellStateSnapshot, locale: UiLocale) -> 
         }
         UiLocale::EnUs => {
             if snap.active_cast_count == 0 {
-                "Screencast: no active streams".to_string()
+                "No active streams reported. This does not confirm that sharing has ended."
+                    .to_string()
             } else {
                 format!(
                     "Screencast: {} active stream(s) (dynamic={})",

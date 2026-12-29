@@ -24,14 +24,14 @@ static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const EXPECTED_NIRI_STATIC_COUNT: usize = 14;
 const EXPECTED_APP_STATIC_COUNT: usize = 18;
-const EXPECTED_ETC_STATIC_COUNT: usize = 14;
+const EXPECTED_ETC_STATIC_COUNT: usize = 15;
 const EXPECTED_TOTAL_STATIC_COUNT: usize =
     EXPECTED_NIRI_STATIC_COUNT + EXPECTED_APP_STATIC_COUNT + EXPECTED_ETC_STATIC_COUNT;
 
 const _: () = {
     assert!(MAX_DYNAMIC_ETC_ENTRIES_PER_DIR > 0);
     assert!(MAX_DYNAMIC_ETC_SCAN_ITEMS >= MAX_DYNAMIC_ETC_ENTRIES_PER_DIR);
-    assert!(EXPECTED_TOTAL_STATIC_COUNT == 46);
+    assert!(EXPECTED_TOTAL_STATIC_COUNT == 47);
 };
 
 struct TempCatalogFixture {
@@ -162,7 +162,7 @@ fn catalog_static_entries_have_exact_counts_unique_ids_and_bilingual_fields() {
     const {
         assert!(EXPECTED_NIRI_STATIC_COUNT == 14);
         assert!(EXPECTED_APP_STATIC_COUNT == 18);
-        assert!(EXPECTED_ETC_STATIC_COUNT == 14);
+        assert!(EXPECTED_ETC_STATIC_COUNT == 15);
     }
 
     let fx = TempCatalogFixture::new("static");
@@ -243,6 +243,25 @@ fn catalog_static_entries_have_exact_counts_unique_ids_and_bilingual_fields() {
     assert_eq!(niri_count, EXPECTED_NIRI_STATIC_COUNT);
     assert_eq!(app_count, EXPECTED_APP_STATIC_COUNT);
     assert_eq!(etc_count, EXPECTED_ETC_STATIC_COUNT);
+}
+
+#[test]
+fn camera_rule_has_one_typed_target_even_when_the_directory_is_discovered() {
+    let fx = TempCatalogFixture::new("camera");
+    let path = fx.etc_dir.join("modprobe.d/98-niridesk-camera-block.conf");
+    fx.write_file(&path, niridesk_config::camera::BLOCK);
+    let catalog = fx.manager().catalog();
+    let row = find_entry(&catalog, "etc.camera_uvc_block").unwrap();
+    assert_eq!(row.path, path);
+    assert!(row.exists && row.requires_polkit && !row.read_only);
+    assert_eq!(row.syntax, ConfigSyntaxKind::IniOrConf);
+    // Dynamic modprobe discovery must not expose an alternate raw-writer path.
+    assert_eq!(catalog.iter().filter(|entry| entry.path == path).count(), 1);
+    assert!(
+        !catalog
+            .iter()
+            .any(|entry| entry.id == "etc.modprobe.98-niridesk-camera-block.conf")
+    );
 }
 
 #[test]

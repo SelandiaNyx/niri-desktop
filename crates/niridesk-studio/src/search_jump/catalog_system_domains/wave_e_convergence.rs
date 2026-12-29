@@ -44,8 +44,8 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
         card_id: "audio-privacy-shield",
         zh: "麦克风与摄像头隐私护盾",
         en: "Mic & Camera Privacy Shield",
-        sub_zh: "实时审阅占用摄像头与麦克风的进程，提供一键静音与 uvcvideo 驱动级屏蔽",
-        sub_en: "Audit active camera and microphone holders, toggle global mic mute, and block uvcvideo via Polkit",
+        sub_zh: "查看可见的视频与录音活动、静音默认麦克风并管理 uvcvideo 加载规则",
+        sub_en: "Review visible video and capture activity, mute the default mic, and manage the uvcvideo loading rule",
         kw: "privacy shield camera microphone uvcvideo v4l2 alsa mute 隐私护盾 摄像头 麦克风 静音",
     },
     StaticCardSpec {

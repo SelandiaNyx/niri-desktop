@@ -403,9 +403,9 @@ unsafe extern "C" {
         cb: PaCardInfoCb,
         userdata: *mut c_void,
     ) -> *mut PaOperation;
-    pub fn pa_context_set_card_profile_by_name(
+    pub fn pa_context_set_card_profile_by_index(
         c: *mut PaContext,
-        name: *const c_char,
+        idx: u32,
         profile: *const c_char,
         cb: PaContextSuccessCb,
         userdata: *mut c_void,

@@ -121,12 +121,6 @@ pub(in crate::audio) struct SuccessWaitState {
     pub(in crate::audio) ok: bool,
 }
 
-pub(in crate::audio) struct CollectState<T> {
-    pub(in crate::audio) ml: *mut PaThreadedMainloop,
-    pub(in crate::audio) done: bool,
-    pub(in crate::audio) items: Vec<T>,
-}
-
 struct ServerInfoState {
     ml: *mut PaThreadedMainloop,
     done: bool,
@@ -363,6 +357,19 @@ impl PulseSession {
     where
         F: FnOnce(*mut PaContext, PaContextSuccessCb, *mut c_void) -> *mut PaOperation,
     {
+        if self.run_ack_op(start)? {
+            Ok(())
+        } else {
+            Err(AudioError::CommandFailed(format!("{op_name} failed")))
+        }
+    }
+
+    /// Negative ACK and transport failure carry different implications for
+    /// a profile change. Never interpret a missing callback as a rejection.
+    pub(in crate::audio) fn run_ack_op<F>(&self, start: F) -> Result<bool, AudioError>
+    where
+        F: FnOnce(*mut PaContext, PaContextSuccessCb, *mut c_void) -> *mut PaOperation,
+    {
         if self.address.verified().is_none() {
             return Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into());
         }
@@ -379,10 +386,10 @@ impl PulseSession {
             pa_threaded_mainloop_unlock(self.ml);
             res?;
         }
-        if st.ok {
-            Ok(())
+        if st.done {
+            Ok(st.ok)
         } else {
-            Err(AudioError::CommandFailed(format!("{op_name} failed")))
+            Err(AudioError::CommandFailed("missing Pulse acknowledgment".into()))
         }
     }
 }

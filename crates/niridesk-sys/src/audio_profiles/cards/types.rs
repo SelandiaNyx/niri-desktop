@@ -44,7 +44,8 @@ impl AudioCardBus {
     }
 }
 
-/// Recognized Bluetooth audio codec / profile mode parsed from `bluez_card.*` profile names.
+/// Profile names reported by the local audio service. A generic mode
+/// identifies a transport, never the codec negotiated over the air.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BluetoothCodecKind {
     Ldac,
@@ -55,50 +56,44 @@ pub enum BluetoothCodecKind {
     Sbc,
     HeadsetUnit,
     Other,
+    AptxLl,
+    FastStream,
+    Opus,
+    Msbc,
+    Cvsd,
+    Bap,
+    Lc3,
 }
 
 impl BluetoothCodecKind {
-    /// Parse a PipeWire BlueZ card profile identifier into a [`BluetoothCodecKind`].
     pub fn from_profile_name(profile_name: &str) -> Option<Self> {
-        let mut low = String::with_capacity(profile_name.len());
-        for ch in profile_name.chars() {
-            if !crate::text_sanitize::is_bidi_or_invisible_format(ch) {
-                low.push(ch);
-            }
-        }
-        low.make_ascii_lowercase();
-        let low = low.trim();
-        if low.is_empty() || low == "off" {
-            return None;
-        }
-        if low.contains("headset-head-unit")
-            || low.contains("handsfree_head_unit")
-            || low.contains("handsfree-head-unit")
-        {
-            return Some(Self::HeadsetUnit);
-        }
-        if low.starts_with("a2dp") || low.starts_with("bap") {
-            if low.contains("ldac") {
-                Some(Self::Ldac)
-            } else if low.contains("aptx_hd") || low.contains("aptx-hd") {
-                Some(Self::AptxHd)
-            } else if low.contains("aptx") {
-                Some(Self::Aptx)
-            } else if low.contains("aac") {
-                Some(Self::Aac)
-            } else if low.contains("sbc_xq") || low.contains("sbc-xq") {
-                Some(Self::SbcXq)
-            } else if low == "a2dp-sink" || low == "a2dp_sink" || low.contains("sbc") {
-                Some(Self::Sbc)
-            } else {
-                Some(Self::Other)
-            }
-        } else {
-            None
-        }
+        // Never manufacture a known vendor identifier by stripping invisible
+        // characters or substring-matching an unrelated custom profile.
+        super::validate::validate_profile_name(profile_name).ok()?;
+        Some(
+            match profile_name.to_ascii_lowercase().replace('_', "-").as_str() {
+                "a2dp-sink" => Self::Other,
+                "a2dp-sink-ldac" => Self::Ldac,
+                "a2dp-sink-aptx-hd" => Self::AptxHd,
+                "a2dp-sink-aptx-ll" => Self::AptxLl,
+                "a2dp-sink-aptx" => Self::Aptx,
+                "a2dp-sink-aac" => Self::Aac,
+                "a2dp-sink-sbc-xq" => Self::SbcXq,
+                "a2dp-sink-sbc" => Self::Sbc,
+                "a2dp-sink-faststream" => Self::FastStream,
+                "a2dp-sink-opus" | "a2dp-sink-opus-05" => Self::Opus,
+                "headset-head-unit" | "handsfree-head-unit" => Self::HeadsetUnit,
+                "headset-head-unit-msbc" | "handsfree-head-unit-msbc" => Self::Msbc,
+                "headset-head-unit-cvsd" | "handsfree-head-unit-cvsd" => Self::Cvsd,
+                "bap-sink" => Self::Bap,
+                "bap-sink-lc3" => Self::Lc3,
+                // Unknown and duplex variants remain available by raw profile
+                // name. A codec-only shortcut could hide an input change.
+                _ => return None,
+            },
+        )
     }
 
-    /// Short uppercase codec badge label safe for both `zh_CN` and `en_US`.
     pub const fn short_label(self) -> &'static str {
         match self {
             Self::Ldac => "LDAC",
@@ -107,16 +102,25 @@ impl BluetoothCodecKind {
             Self::Aac => "AAC",
             Self::SbcXq => "SBC-XQ",
             Self::Sbc => "SBC",
-            Self::HeadsetUnit => "HFP",
+            Self::HeadsetUnit => "HFP/HSP",
             Self::Other => "A2DP",
+            Self::AptxLl => "aptX LL",
+            Self::FastStream => "FastStream",
+            Self::Opus => "Opus",
+            Self::Msbc => "mSBC",
+            Self::Cvsd => "CVSD",
+            Self::Bap => "BAP",
+            Self::Lc3 => "LC3",
         }
     }
 
     pub const fn is_a2dp_playback(self) -> bool {
-        !matches!(self, Self::HeadsetUnit)
+        !matches!(
+            self,
+            Self::HeadsetUnit | Self::Msbc | Self::Cvsd | Self::Bap | Self::Lc3
+        )
     }
 }
-
 /// One selectable profile on a PipeWire/PulseAudio audio card.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioCardProfileInfo {

@@ -31,7 +31,7 @@ pub use crate::audio_profiles::{
     detect_easyeffects_status, detect_easyeffects_status_in, detect_pipewire_echo_cancel_modules,
     detect_pipewire_echo_cancel_modules_in, parse_echo_cancel_conf, parse_pactl_cards_json,
     probe_audio_cards, probe_audio_cards_status, probe_echo_cancel_status,
-    probe_echo_cancel_status_in, render_echo_cancel_conf, set_card_profile, validate_card_name,
+    probe_echo_cancel_status_in, render_echo_cancel_conf, validate_card_name,
     validate_profile_name,
 };
 pub use crate::brightness::{

@@ -61,7 +61,7 @@
 2. **`niridesk-backdrop` 物理隔离契约**：
    - `niridesk-lock` 与 `niridesk-greeter` 共用的零 GTK Cairo/Pango/GdkPixbuf 磨砂渲染逻辑存放在独立 `crates/niridesk-backdrop/` 中；**严禁作为 optional feature 并入 `niridesk-design`**，否则 Cargo workspace feature unification 会把 Cairo/Pango/Pixbuf 传染给依赖 `niridesk-design` 的 `niridesk-stage`。
 3. **Niri 26.04+ 投屏、显示器 EDID 与双轨命名工作区契约**：
-   - **动态投屏（`niri-ipc 26.4.0`）**：`NiriLiveState.casts` 以 `stream_id` 为主键维护 `CastsChanged` / `CastStartedOrChanged` / `CastStopped`，而停止投屏必须传 `StopCast { session_id }`；仅 `is_dynamic_target == true` 开放目标切换，仅 `PipeWire` 开放停止（`WlrScreencopy` 只读）；未知事件统一静默映射为 `NiriEvent::Unknown(Value)`；投屏快捷浮层 `niridesk-cast-menu` 保持 `KeyboardMode::None` + `last_focused_window_id` 零抢焦点。
+   - **动态投屏**。按 `stream_id` 更新事件，按 `session_id` 停止。浮层打开 Studio 选择共享对象，不从焦点推导授权。详见[音频模式与媒体隐私](docs/ARCHITECTURE.md#29-音频模式与媒体隐私)。
    - **显示设置**。输出身份匹配、看护与回退见[架构 §8](docs/ARCHITECTURE.md#8-显示预览与撤销)。真实文件和会话只能在隔离环境做写入测试。
    - **双轨命名工作区**：严格区分持久化配置（受管写入 `niri/conf/workspaces.kdl`）与当前会话临时重命名（仅发运行时 IPC，不改写 KDL）。
 

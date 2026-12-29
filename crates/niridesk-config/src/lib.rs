@@ -6,6 +6,7 @@
 pub mod accounts;
 pub mod bluez;
 pub mod boot;
+pub mod camera;
 pub mod charge;
 pub mod coredump;
 pub mod history;

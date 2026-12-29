@@ -226,7 +226,7 @@ async fn cache_keeps_newest_graph_and_invalidates_unreachable_devices() {
 #[tokio::test]
 async fn subscribe_stops_cleanly_on_supersede_and_receiver_drop() {
     let ctrl = AudioController::new(false);
-    let offline = |_, stopped: std::sync::mpsc::Receiver<()>, events| {
+    let offline = |_, stopped: std::sync::mpsc::Receiver<()>, events, _| {
         let _ = stopped.recv_timeout(Duration::from_secs(2));
         drop(events);
         Ok(())

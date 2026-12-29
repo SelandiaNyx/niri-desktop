@@ -14,6 +14,7 @@
 pub(super) mod audio;
 pub(super) mod brightness;
 mod backend_updates;
+pub(super) mod casts;
 mod media_audio_display;
 mod surfaces_and_niri;
 mod system_and_tray;
@@ -134,11 +135,9 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         | UiEvent::CloseWindow(_)
         | UiEvent::ToggleOverview
         | UiEvent::OpenCastMenu
-        | UiEvent::NiriCastsSynced(_)
-        | UiEvent::CastSetWindow(_)
-        | UiEvent::CastSetMonitor(_)
+        | UiEvent::CastFinished(_)
         | UiEvent::CastClearTarget
-        | UiEvent::CastStop(_)
+        | UiEvent::CastStop { .. }
         | UiEvent::CastStopAll
         | UiEvent::WorkspaceRename { .. }
         | UiEvent::WorkspaceClearName { .. }) => {

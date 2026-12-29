@@ -21,6 +21,8 @@ use super::parse::{classify_card_bus, json_u32, parse_bool_or_availability};
 use super::validate::validate_pactl_identifier;
 use super::*;
 
+mod profiles;
+
 type BusCase = (
     &'static str,
     &'static str,
@@ -40,7 +42,7 @@ const ALL_BUSES: [AudioCardBus; 5] = [
     AudioCardBus::HdmiDisplayPort,
     AudioCardBus::Other,
 ];
-const ALL_CODECS: [BluetoothCodecKind; 8] = [
+const ALL_CODECS: [BluetoothCodecKind; 15] = [
     BluetoothCodecKind::Ldac,
     BluetoothCodecKind::AptxHd,
     BluetoothCodecKind::Aptx,
@@ -49,6 +51,13 @@ const ALL_CODECS: [BluetoothCodecKind; 8] = [
     BluetoothCodecKind::Sbc,
     BluetoothCodecKind::HeadsetUnit,
     BluetoothCodecKind::Other,
+    BluetoothCodecKind::AptxLl,
+    BluetoothCodecKind::FastStream,
+    BluetoothCodecKind::Opus,
+    BluetoothCodecKind::Msbc,
+    BluetoothCodecKind::Cvsd,
+    BluetoothCodecKind::Bap,
+    BluetoothCodecKind::Lc3,
 ];
 /// Canonical 17 Unicode Bidi override/isolate/mark and invisible format scalars.
 const ALL_17_BIDI_CHARS: [char; 17] = [
@@ -133,7 +142,7 @@ fn sample_profile(name: &str) -> AudioCardProfileInfo {
 fn compile_time_invariants_for_enums_and_labels() {
     const {
         assert!(ALL_BUSES.len() == 5);
-        assert!(ALL_CODECS.len() == 8);
+        assert!(ALL_CODECS.len() == 15);
         assert!(ALL_17_BIDI_CHARS.len() == 17);
         assert!(NON_CONTROL_UNICODE_WHITESPACE.len() == 18);
         assert!(const_str_eq(AudioCardBus::Bluetooth.label(false), "Bluetooth"));
@@ -145,7 +154,7 @@ fn compile_time_invariants_for_enums_and_labels() {
         assert!(const_str_eq(BluetoothCodecKind::Ldac.short_label(), "LDAC"));
         assert!(const_str_eq(BluetoothCodecKind::AptxHd.short_label(), "aptX HD"));
         assert!(const_str_eq(BluetoothCodecKind::SbcXq.short_label(), "SBC-XQ"));
-        assert!(const_str_eq(BluetoothCodecKind::HeadsetUnit.short_label(), "HFP"));
+        assert!(const_str_eq(BluetoothCodecKind::HeadsetUnit.short_label(), "HFP/HSP"));
         assert!(BluetoothCodecKind::Ldac.is_a2dp_playback());
         assert!(BluetoothCodecKind::AptxHd.is_a2dp_playback());
         assert!(BluetoothCodecKind::Aptx.is_a2dp_playback());
@@ -188,7 +197,7 @@ fn bus_labels_icons_and_serde_roundtrip() {
 #[test]
 fn codec_classification_matrix_handles_precedence_case_and_unicode() {
     use BluetoothCodecKind::*;
-    let cases: [CodecCase; 29] = [
+    let cases: &[CodecCase] = &[
         ("", None),
         ("   \t\n  ", None),
         ("\u{00A0}\u{3000}", None),
@@ -199,40 +208,48 @@ fn codec_classification_matrix_handles_precedence_case_and_unicode() {
         ("pro-audio", None),
         ("foo-ldac", None),
         ("headset-head-unit", Some(HeadsetUnit)),
-        ("headset-head-unit-msbc", Some(HeadsetUnit)),
+        ("headset-head-unit-msbc", Some(Msbc)),
+        ("headset-head-unit-cvsd", Some(Cvsd)),
         ("handsfree_head_unit", Some(HeadsetUnit)),
         ("handsfree-head-unit", Some(HeadsetUnit)),
         ("HEADSET-HEAD-UNIT", Some(HeadsetUnit)),
-        ("a2dp-sink-headset-head-unit", Some(HeadsetUnit)),
+        ("a2dp-sink-headset-head-unit", None),
         ("a2dp-sink-ldac", Some(Ldac)),
-        ("  A2DP-SINK-LDAC  ", Some(Ldac)),
-        ("bap-sink-ldac", Some(Ldac)),
-        ("\u{00A0}a2dp-sink-ldac\u{3000}", Some(Ldac)),
+        ("  A2DP-SINK-LDAC  ", None),
+        ("A2DP-SINK-LDAC", Some(Ldac)),
+        ("bap-sink-ldac", None),
+        ("\u{00A0}a2dp-sink-ldac\u{3000}", None),
         ("a2dp-sink-aptx-hd", Some(AptxHd)),
         ("a2dp-sink-aptx_hd", Some(AptxHd)),
         ("a2dp-sink-aptx", Some(Aptx)),
-        ("a2dp-sink-aptx-ll", Some(Aptx)),
+        ("a2dp-sink-aptx-ll", Some(AptxLl)),
+        ("a2dp-sink-aptx_ll_duplex", None),
+        ("a2dp-sink-faststream", Some(FastStream)),
+        ("a2dp-sink-opus_05", Some(Opus)),
         ("a2dp-sink-aac", Some(Aac)),
         ("a2dp-sink-sbc-xq", Some(SbcXq)),
         ("a2dp-sink-sbc_xq", Some(SbcXq)),
-        ("a2dp_sink", Some(Sbc)),
-        ("a2dp-sink", Some(Sbc)),
-        ("bap-sink-lc3", Some(Other)),
+        ("a2dp_sink", Some(Other)),
+        ("a2dp-sink", Some(Other)),
+        ("bap-sink-lc3", Some(Lc3)),
+        ("a2dp-source-aac", None),
+        ("device-ldac", None),
+        ("a2dp-sink-sbc-debug", None),
     ];
-    for (name, expected) in cases {
+    for &(name, expected) in cases {
         assert_eq!(BluetoothCodecKind::from_profile_name(name), expected, "profile {name:?}");
     }
-    assert_eq!(BluetoothCodecKind::from_profile_name("bap-sink"), Some(Other));
-    // Invisible Bidi/format scalars are stripped before trimming and codec matching.
-    assert_eq!(BluetoothCodecKind::from_profile_name("a2dp-sink-l\u{200B}dac"), Some(Ldac));
-    assert_eq!(BluetoothCodecKind::from_profile_name("a2dp-sink\u{200B}"), Some(Sbc));
+    assert_eq!(BluetoothCodecKind::from_profile_name("bap-sink"), Some(Bap));
+    // Display sanitization must not turn an unrelated raw ID into a codec.
+    assert_eq!(BluetoothCodecKind::from_profile_name("a2dp-sink-l\u{200B}dac"), None);
+    assert_eq!(BluetoothCodecKind::from_profile_name("a2dp-sink\u{200B}"), None);
     assert_eq!(BluetoothCodecKind::from_profile_name("\u{200B}  off  \u{202E}"), None);
-    assert_eq!(BluetoothCodecKind::from_profile_name("headset-\u{2066}head-unit\u{2069}"), Some(HeadsetUnit));
+    assert_eq!(BluetoothCodecKind::from_profile_name("headset-\u{2066}head-unit\u{2069}"), None);
     for ch in ALL_17_BIDI_CHARS {
         assert_eq!(BluetoothCodecKind::from_profile_name(&format!("{ch}")), None, "only U+{:04X}", ch as u32);
         assert_eq!(BluetoothCodecKind::from_profile_name(&format!(" {ch}off{ch} ")), None, "off U+{:04X}", ch as u32);
-        assert_eq!(BluetoothCodecKind::from_profile_name(&format!("{ch}a2dp-sink-l{ch}dac{ch}")), Some(Ldac), "ldac U+{:04X}", ch as u32);
-        assert_eq!(BluetoothCodecKind::from_profile_name(&format!("a2dp-sink{ch}")), Some(Sbc), "sbc U+{:04X}", ch as u32);
+        assert_eq!(BluetoothCodecKind::from_profile_name(&format!("{ch}a2dp-sink-l{ch}dac{ch}")), None, "ldac U+{:04X}", ch as u32);
+        assert_eq!(BluetoothCodecKind::from_profile_name(&format!("a2dp-sink{ch}")), None, "generic U+{:04X}", ch as u32);
     }
 
     let mut short_labels = HashSet::new();
@@ -243,7 +260,7 @@ fn codec_classification_matrix_handles_precedence_case_and_unicode() {
             assert_eq!(serde_json::from_str::<BluetoothCodecKind>(&encoded).ok(), Some(codec));
         }
     }
-    // NOTE: `is_a2dp_playback()` returns `!matches!(self, HeadsetUnit)`, so `Other` reports `true`.
+    assert!(!Bap.is_a2dp_playback() && !Lc3.is_a2dp_playback() && !Msbc.is_a2dp_playback());
     assert!(Other.is_a2dp_playback());
 }
 

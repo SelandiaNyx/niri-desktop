@@ -204,22 +204,22 @@ fn validates_identifiers_against_bidi_controls_and_unicode_whitespace() {
 }
 
 #[test]
-fn classifies_all_common_bluetooth_codecs_and_strips_bidi() {
+fn classifies_explicit_bluetooth_profiles_without_guessing_or_spoofing() {
     let cases = [
         ("a2dp-sink-ldac", Some(BluetoothCodecKind::Ldac)),
         ("a2dp-sink-aptx_hd", Some(BluetoothCodecKind::AptxHd)),
         ("a2dp-sink-aptx-hd", Some(BluetoothCodecKind::AptxHd)),
         ("a2dp-sink-aptx", Some(BluetoothCodecKind::Aptx)),
         ("a2dp-sink-aac", Some(BluetoothCodecKind::Aac)),
-        ("bap-sink-aac", Some(BluetoothCodecKind::Aac)),
+        ("bap-sink-aac", None),
         ("a2dp-sink-sbc_xq", Some(BluetoothCodecKind::SbcXq)),
         ("a2dp-sink-sbc-xq", Some(BluetoothCodecKind::SbcXq)),
         ("a2dp-sink-sbc", Some(BluetoothCodecKind::Sbc)),
-        ("a2dp-sink", Some(BluetoothCodecKind::Sbc)),
-        ("a2dp-sink-unknown", Some(BluetoothCodecKind::Other)),
+        ("a2dp-sink", Some(BluetoothCodecKind::Other)),
+        ("a2dp-sink-unknown", None),
         (
             "headset-head-unit-msbc",
-            Some(BluetoothCodecKind::HeadsetUnit),
+            Some(BluetoothCodecKind::Msbc),
         ),
         ("handsfree-head-unit", Some(BluetoothCodecKind::HeadsetUnit)),
         ("off", None),
@@ -238,7 +238,7 @@ fn classifies_all_common_bluetooth_codecs_and_strips_bidi() {
         let dirty = format!("{ch}A2DP{ch}-sink-LDAC{ch}");
         assert_eq!(
             BluetoothCodecKind::from_profile_name(&dirty),
-            Some(BluetoothCodecKind::Ldac),
+            None,
             "bidi={ch:?}"
         );
     }
@@ -247,7 +247,7 @@ fn classifies_all_common_bluetooth_codecs_and_strips_bidi() {
     assert!(BluetoothCodecKind::Ldac.is_a2dp_playback());
     assert!(BluetoothCodecKind::Other.is_a2dp_playback());
     assert_eq!(BluetoothCodecKind::AptxHd.short_label(), "aptX HD");
-    assert_eq!(BluetoothCodecKind::HeadsetUnit.short_label(), "HFP");
+    assert_eq!(BluetoothCodecKind::HeadsetUnit.short_label(), "HFP/HSP");
 }
 
 #[test]

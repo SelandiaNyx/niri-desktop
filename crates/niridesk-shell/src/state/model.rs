@@ -41,8 +41,8 @@ pub struct ShellModel {
     pub desktop_apps_gen: u64,
     pub niri: NiriLiveState,
     pub(crate) paste: super::paste::PasteSession,
-    /// Most recently focused non-NiriDesk business window ID (prevents focus-loss race on Cast menu click).
-    pub last_focused_window_id: Option<u64>,
+    /// Serialize verified compositor changes without queuing stale targets.
+    pub(crate) cast_pending: bool,
     pub audio: AudioSnapshot,
     pub network_status: Option<NetworkStatus>,
     pub wifi_aps: Vec<WifiAccessPoint>,
@@ -188,7 +188,7 @@ impl ShellModel {
             desktop_apps_gen: 0,
             niri: NiriLiveState::default(),
             paste: super::paste::PasteSession::default(),
-            last_focused_window_id: None,
+            cast_pending: false,
             audio: initial_audio,
             network_status: None,
             wifi_aps: Vec::new(),

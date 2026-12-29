@@ -45,10 +45,10 @@
   niridesk-ctl windows                # 直开 Omni-Ray 模糊窗口切换（Ctrl+W 关闭）
   niridesk-ctl commands               # 直开 Omni-Ray 命令面板（27 OS 动作 + 109 Studio 设置项）
   niridesk-ctl cast status            # 查看活跃 Niri 26.04 投屏流状态（动态/固定）
-  niridesk-ctl cast window [id]       # 动态投屏切至焦点或指定窗口
-  niridesk-ctl cast monitor [output]  # 动态投屏切至当前或指定显示器
-  niridesk-ctl cast clear             # 清空动态投屏目标画面
-  niridesk-ctl cast stop <session-id> # 按 session_id 停止单路 PipeWire 投屏
+  niridesk-ctl cast window <id>       # 把所有动态共享切到指定窗口，含暂停的流
+  niridesk-ctl cast monitor <output>  # 把所有动态共享切到指定显示器，必须提供准确名称
+  niridesk-ctl cast clear             # 清空所有动态目标，保留会话
+  niridesk-ctl cast stop <session-id> # 停止整个 PipeWire 会话，可能含多路流
   niridesk-ctl cast stop-all          # 停止全部可停止的 PipeWire 投屏会话
   niridesk-ctl workspace rename <name> [--workspace <ref>]  # 运行时临时重命名工作区（不写盘）
   niridesk-ctl workspace unname [<ref>]                     # 清除工作区临时名称

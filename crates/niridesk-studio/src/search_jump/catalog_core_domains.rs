@@ -353,9 +353,9 @@ pub(super) const CORE_DOMAIN_CARDS: &[StaticCardSpec] = &[
         card_id: "audio-card-profiles",
         zh: "声卡工作模式与蓝牙编码器 (LDAC / AAC / SBC-XQ)",
         en: "Audio Card Profiles & Bluetooth Codecs (LDAC / AAC / SBC-XQ)",
-        sub_zh: "切换蓝牙 A2DP 编码器、专业音频与 HDMI/DP 多声道配置文件",
-        sub_en: "Switch Bluetooth LDAC, aptX, AAC, SBC-XQ, and HFP codecs plus Pro Audio and HDMI/DP card profiles",
-        kw: "card profile bluetooth codec ldac aptx aptx-hd aac sbc sbc-xq a2dp hfp pro audio hdmi surround pactl 声卡 配置文件 蓝牙 编码器 专业音频 环绕声",
+        sub_zh: "预览、切换或撤销设备提供的蓝牙、专业音频与 HDMI/DP 多声道模式",
+        sub_en: "Review, switch or undo Bluetooth, Pro Audio and HDMI/DP modes offered by the card",
+        kw: "card profile bluetooth codec ldac aptx aptx-hd aac sbc sbc-xq a2dp hfp hsp bap lc3 msbc cvsd opus faststream pro audio hdmi surround pactl undo 声卡 配置文件 蓝牙 编码器 专业音频 环绕声 撤销",
     },
     StaticCardSpec {
         tab: StudioTab::AudioCapture,
@@ -398,8 +398,8 @@ pub(super) const CORE_DOMAIN_CARDS: &[StaticCardSpec] = &[
         card_id: "capture-dynamic-cast",
         zh: "动态投屏与共享管理",
         en: "Dynamic Cast & Screen Sharing",
-        sub_zh: "查看活跃投屏会话、切换动态共享目标并检查隐私屏蔽规则",
-        sub_en: "Inspect active casts, switch dynamic targets, and review privacy shield rules",
+        sub_zh: "按会话停止共享、为全部动态共享选择目标并查看隐私规则",
+        sub_en: "Stop sharing by session, choose a target for all dynamic casts, and review privacy rules",
         kw: "capture-dynamic-cast cast screencast pipewire share privacy 动态投屏 投屏 屏幕共享 隐私",
     },
     StaticCardSpec {

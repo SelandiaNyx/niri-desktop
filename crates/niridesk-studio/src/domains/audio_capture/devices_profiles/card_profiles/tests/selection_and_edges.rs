@@ -1,8 +1,8 @@
 //! Tests for `card_profiles` display sanitization edge cases, truncation boundaries,
-//! switch error toast formatting, topology signature extraction, and monotonic generation counters.
+//! localized transaction messages, topology signature extraction, and monotonic generation counters.
 //!
 //! - **Owns**: Offline regression tests covering `sanitize_display_text`,
-//!   `format_switch_error_toast`, `topology_signature`, `advance_generation`, and `is_current_generation`.
+//!   `message`, `topology_signature`, `advance_generation`, and `is_current_generation`.
 //! - **Does NOT own**: Title/subtitle formatting, count badges, or codec/profile label
 //!   localization (`codecs_and_labels.rs`).
 
@@ -12,8 +12,8 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::AudioSnapshot;
 
 use super::super::labels_sanitize::{
-    BT_ADDR_MAX_CHARS, CARD_DESC_MAX_CHARS, PROFILE_LABEL_MAX_CHARS, TOAST_ERROR_MAX_CHARS,
-    advance_generation, format_switch_error_toast, is_current_generation, sanitize_display_text,
+    BT_ADDR_MAX_CHARS, CARD_DESC_MAX_CHARS, PROFILE_LABEL_MAX_CHARS, REVIEW_ID_MAX_CHARS,
+    advance_generation, is_current_generation, sanitize_display_text,
     topology_signature,
 };
 use super::{ALL_17_BIDI_CHARS, GenCounter, assert_single_lang, make_sink, make_source};
@@ -24,7 +24,7 @@ fn display_sanitization_strips_all_17_bidi_c0_c1_and_collapses_unicode_whitespac
         assert!(CARD_DESC_MAX_CHARS > 0);
         assert!(BT_ADDR_MAX_CHARS > 0);
         assert!(PROFILE_LABEL_MAX_CHARS >= CARD_DESC_MAX_CHARS);
-        assert!(TOAST_ERROR_MAX_CHARS >= PROFILE_LABEL_MAX_CHARS);
+        assert!(REVIEW_ID_MAX_CHARS >= PROFILE_LABEL_MAX_CHARS);
         assert!(ALL_17_BIDI_CHARS.len() == 17);
     }
 
@@ -86,7 +86,7 @@ fn display_sanitization_strips_all_17_bidi_c0_c1_and_collapses_unicode_whitespac
 #[test]
 fn display_sanitization_truncation_handles_scalar_and_space_before_ellipsis_boundaries() {
     const {
-        assert!(TOAST_ERROR_MAX_CHARS == 200);
+        assert!(REVIEW_ID_MAX_CHARS == 256);
         assert!(BT_ADDR_MAX_CHARS == 64);
     }
 
@@ -115,12 +115,12 @@ fn display_sanitization_truncation_handles_scalar_and_space_before_ellipsis_boun
     assert!(!capped.ends_with(" …"));
 
     // Exact constant limits for card descriptions, BT addresses, and toast errors.
-    let long_ascii = "k".repeat(TOAST_ERROR_MAX_CHARS + 40);
+    let long_ascii = "k".repeat(REVIEW_ID_MAX_CHARS + 40);
     for limit in [
         CARD_DESC_MAX_CHARS,
         BT_ADDR_MAX_CHARS,
         PROFILE_LABEL_MAX_CHARS,
-        TOAST_ERROR_MAX_CHARS,
+        REVIEW_ID_MAX_CHARS,
     ] {
         let out = sanitize_display_text(&long_ascii, limit);
         assert_eq!(out.chars().count(), limit);
@@ -131,33 +131,15 @@ fn display_sanitization_truncation_handles_scalar_and_space_before_ellipsis_boun
 }
 
 #[test]
-fn format_switch_error_toast_sanitizes_truncates_and_handles_empty_payloads() {
-    let prefix_zh = "切换声卡配置失败：";
-    let prefix_en = "Failed switching profile: ";
-
-    let long_err = "pactl\r\nfailed\u{202E}\0\t".to_string() + &"x".repeat(TOAST_ERROR_MAX_CHARS + 32);
-    let toast_zh = format_switch_error_toast(prefix_zh, prefix_en, &long_err, UiLocale::ZhCn);
-    let body = toast_zh.strip_prefix(prefix_zh).unwrap_or_default();
-    assert!(body.starts_with("pactl failed"));
-    assert!(body.ends_with('…'));
-    assert!(!body.ends_with(" …"));
-    assert!(body.chars().count() <= TOAST_ERROR_MAX_CHARS);
-    assert!(!body.contains(['\r', '\n', '\t', '\0', '\u{202E}']));
-
-    let mut invisible_err = String::from(" \r\n\t\x00\u{0085}\u{009B}");
-    for ch in ALL_17_BIDI_CHARS {
-        invisible_err.push(ch);
+fn structured_errors_are_localized_and_never_interpolate_server_output() {
+    use niridesk_sys::audio_profiles::ProfileIssue::*;
+    use super::super::confirmation::message;
+    for issue in [Offline, Incomplete, Busy, Changed, Unavailable, Rejected, Unverified] {
+        for loc in UiLocale::ALL {
+            assert_single_lang(loc, message(issue, loc));
+            assert!(!message(issue, loc).contains("profile_name"));
+        }
     }
-    let empty_zh = format_switch_error_toast(prefix_zh, prefix_en, &invisible_err, UiLocale::ZhCn);
-    let empty_en = format_switch_error_toast(prefix_zh, prefix_en, &invisible_err, UiLocale::EnUs);
-    assert_eq!(empty_zh, "切换声卡配置失败：未知错误");
-    assert_eq!(empty_en, "Failed switching profile: unknown error");
-    assert_single_lang(UiLocale::ZhCn, &empty_zh);
-    assert_single_lang(UiLocale::EnUs, &empty_en);
-
-    let clean_en = format_switch_error_toast(prefix_zh, prefix_en, "device busy\nretry", UiLocale::EnUs);
-    assert_eq!(clean_en, "Failed switching profile: device busy retry");
-    assert_single_lang(UiLocale::EnUs, &clean_en);
 }
 
 #[test]

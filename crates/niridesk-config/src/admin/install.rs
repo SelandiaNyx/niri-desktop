@@ -122,17 +122,36 @@ impl Install<'_> {
         old: Option<&str>,
         new: Option<&str>,
     ) -> io::Result<()> {
+        use niridesk_config::camera;
+        // Check both directions under the same kernel lock, including
+        // undo. Removing a rule must still work if its peer is damaged.
+        if target == SystemTarget::CameraBlock {
+            if new == Some(camera::BLOCK) && new != old {
+                let peer = self.current(SystemTarget::ModulesLoad)?;
+                kernel_modules::validate_peer(
+                    ModulePolicy::Blacklist,
+                    None,
+                    Some("blacklist uvcvideo\n"),
+                    text(peer.as_ref())?,
+                )
+                .map_err(|_| invalid())?;
+            }
+            return Ok(());
+        }
         let (policy, other) = match target {
             SystemTarget::ModulesLoad => (ModulePolicy::Load, SystemTarget::Blacklist),
             SystemTarget::Blacklist => (ModulePolicy::Blacklist, SystemTarget::ModulesLoad),
             _ => return Ok(()),
         };
-        if policy
-            .additions(old, new)
-            .map_err(|_| invalid())?
-            .is_empty()
-        {
+        let additions = policy.additions(old, new).map_err(|_| invalid())?;
+        if additions.is_empty() {
             return Ok(());
+        }
+        if policy == ModulePolicy::Load && additions.iter().any(|name| name == "uvcvideo") {
+            let rule = self.current(SystemTarget::CameraBlock)?;
+            if !matches!(text(rule.as_ref())?, None | Some(camera::INACTIVE)) {
+                return Err(invalid());
+            }
         }
         let peer = self.current(other)?;
         kernel_modules::validate_peer(policy, old, new, text(peer.as_ref())?)
@@ -189,7 +208,9 @@ impl Install<'_> {
         // Interdependent policies share a lock per domain. The two
         // package files must not race one another during approval.
         let group = match target {
-            SystemTarget::Blacklist | SystemTarget::ModulesLoad => Some("kernel"),
+            SystemTarget::Blacklist | SystemTarget::ModulesLoad | SystemTarget::CameraBlock => {
+                Some("kernel")
+            }
             t if t.is_package() => Some("pacman"),
             t if scx::Backend::from_target(t).is_some() => Some("sched-ext"),
             _ => None,

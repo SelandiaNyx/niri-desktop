@@ -275,6 +275,15 @@ impl ConfigFilesManager {
         if entry.exists && !crate::audio_guard::allowed_audio_content(&entry.id, Some(&text)) {
             entry.read_only = true;
         }
+        // A local kmod fragment can contain additional commands. Even an
+        // empty file is a customization if it is not our published payload.
+        if location.target == Some(niridesk_config::SystemTarget::CameraBlock)
+            && entry.exists
+            && !niridesk_config::camera::owned(&text)
+        {
+            entry.read_only = true;
+            entry.requires_polkit = false;
+        }
 
         // The privileged writer never operates on secrets, changes mode
         // or sends private content back to the calling user. An atypical
@@ -314,7 +323,9 @@ impl ConfigFilesManager {
                                     || scx::Backend::from_target(*t).is_some()
                                     || matches!(
                                         t,
-                                        SystemTarget::BluezExperimental | SystemTarget::LoginPower
+                                        SystemTarget::BluezExperimental
+                                            | SystemTarget::LoginPower
+                                            | SystemTarget::CameraBlock
                                     )
                             })
                             .is_none_or(|target| {

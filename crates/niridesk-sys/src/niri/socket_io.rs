@@ -200,16 +200,23 @@ pub(super) fn spawn_event_subscription(
                 client.clone()
             };
 
+            // Carry a lease for this exact EventStream. A fallback discovery
+            // may still supply general desktop data but cannot authorize a cast.
+            let cast_connection = super::cast_review::CastConnection::pin(&active_client).await;
+            let event_client = cast_connection
+                .as_ref()
+                .map_or(active_client, |lease| lease.client());
             let open_res = tokio::select! {
                 biased;
                 _ = both_receivers_closed(&state_tx, &event_tx) => break,
-                res = active_client.open_raw_event_stream() => res,
+                res = event_client.open_raw_event_stream() => res,
             };
 
             match open_res {
                 Ok(mut reader) => {
                     let mut live = NiriLiveState {
                         connected: true,
+                        cast_origin: cast_connection.as_ref().map(|lease| lease.0.clone()),
                         ..NiriLiveState::default()
                     };
                     let _ = state_tx.send(live.clone());
@@ -256,6 +263,8 @@ pub(super) fn spawn_event_subscription(
                             }
                             Ok(BoundedLineStatus::Complete) => {
                                 let Ok(line) = std::str::from_utf8(&raw_line) else {
+                                    live.invalidate_casts();
+                                    let _ = state_tx.send(live.clone());
                                     tracing::debug!("ignoring non-UTF-8 Niri EventStream line");
                                     continue;
                                 };
@@ -273,11 +282,10 @@ pub(super) fn spawn_event_subscription(
                                         let _ = state_tx.send(live.clone());
                                         let _ = event_tx.try_send(ev);
                                     }
-                                    Err(err) => {
-                                        tracing::debug!(
-                                            ?err,
-                                            "ignoring malformed Niri EventStream line"
-                                        );
+                                    Err(_) => {
+                                        live.invalidate_casts();
+                                        let _ = state_tx.send(live.clone());
+                                        tracing::debug!("ignoring malformed Niri EventStream line");
                                     }
                                 }
                             }
@@ -288,12 +296,15 @@ pub(super) fn spawn_event_subscription(
                         }
                     }
 
+                    drop(cast_connection);
                     live.reset();
                     let _ = state_tx.send(live);
                     drop(reader);
                 }
-                Err(err) => {
-                    tracing::debug!(?err, "waiting for NIRI_SOCKET EventStream availability");
+                Err(_) => {
+                    // An invalid handshake can contain a full compositor
+                    // event. Keep any such payload out of diagnostics.
+                    tracing::debug!("waiting for NIRI_SOCKET EventStream availability");
                 }
             }
 

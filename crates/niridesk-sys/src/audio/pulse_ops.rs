@@ -16,7 +16,9 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
-use crate::audio_profiles::AudioCardInfo;
+use crate::audio_profiles::{Catalog, ProfileBackend, ProfileIssue};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::pulse_client::{PulseSession, cstring_checked};
 use super::pulse_ffi::*;
@@ -120,19 +122,28 @@ impl Backend for Mixer {
     }
 }
 
-pub(crate) fn list_audio_cards() -> Result<Vec<AudioCardInfo>, AudioError> {
-    PulseSession::connect("NiriDesk")?.list_cards()
-}
+impl ProfileBackend for PulseSession {
+    fn inspect(&self) -> Result<Catalog, ProfileIssue> {
+        self.list_cards()
+    }
 
-pub(crate) fn set_card_profile(card_name: &str, profile_name: &str) -> Result<(), AudioError> {
-    let sess = PulseSession::connect("NiriDesk")?;
-    let card_c = cstring_checked(card_name, "card_name")?;
-    let prof_c = cstring_checked(profile_name, "profile_name")?;
-    // SAFETY: `run_success_op` invokes this closure under `pa_threaded_mainloop_lock` with valid
-    // `c`, `cb`, `ud`; `card_c` and `prof_c` are live NUL-terminated C strings.
-    sess.run_success_op("set_card_profile", |c, cb, ud| unsafe {
-        pa_context_set_card_profile_by_name(c, card_c.as_ptr(), prof_c.as_ptr(), cb, ud)
-    })
+    fn write(&self, index: u32, target: &str) -> Result<(), ProfileIssue> {
+        let profile = cstring_checked(target, "profile").map_err(|_| ProfileIssue::Unavailable)?;
+        let accepted = self
+            .run_ack_op(|ctx, cb, data| {
+                // SAFETY: The verified native context is locked. The profile
+                // C string and callback state outlive the bounded operation.
+                unsafe {
+                    pa_context_set_card_profile_by_index(ctx, index, profile.as_ptr(), cb, data)
+                }
+            })
+            .map_err(|_| ProfileIssue::Unverified)?;
+        accepted.then_some(()).ok_or(ProfileIssue::Rejected)
+    }
+
+    fn settle(&self) {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
 }
 
 pub(crate) fn has_source_named(target_name: &str) -> bool {
@@ -151,10 +162,12 @@ pub(super) fn run_pulse_event_loop(
     stop: SyncSender<()>,
     stopped: Receiver<()>,
     topology: mpsc::Sender<()>,
+    card_revision: Arc<AtomicU64>,
 ) -> Result<(), AudioError> {
     struct Events {
         stop: SyncSender<()>,
         topology: mpsc::Sender<()>,
+        card_revision: Arc<AtomicU64>,
     }
     extern "C" fn context_cb(ctx: *mut PaContext, userdata: *mut c_void) {
         if !ctx.is_null() && !userdata.is_null() {
@@ -184,6 +197,11 @@ pub(super) fn run_pulse_event_loop(
         {
             // SAFETY: Immutable Events is alive until both callbacks are detached.
             let events = unsafe { &*(userdata as *const Events) };
+            // Preserve card-only events even when the pending topology
+            // notification has already coalesced a stream-volume event.
+            if t & PA_SUBSCRIPTION_EVENT_FACILITY_MASK == PA_SUBSCRIPTION_EVENT_CARD {
+                events.card_revision.fetch_add(1, Ordering::Release);
+            }
             // A pending refresh already covers all other changes in this burst.
             let _ = events.topology.try_send(());
         }
@@ -191,7 +209,11 @@ pub(super) fn run_pulse_event_loop(
 
     // The session is declared last so even unwinding drops it (and detaches
     // callbacks) before their immutable userdata.
-    let events = Box::new(Events { stop, topology });
+    let events = Box::new(Events {
+        stop,
+        topology,
+        card_revision,
+    });
     let userdata = (&*events as *const Events).cast_mut().cast::<c_void>();
     let sess = PulseSession::connect("NiriDesk-Subscribe")?;
     let mask = PA_SUBSCRIPTION_MASK_SINK
@@ -214,6 +236,7 @@ pub(super) fn run_pulse_event_loop(
     });
     if result.is_ok() {
         // Close the gap between initial UI setup and subscription registration.
+        events.card_revision.fetch_add(1, Ordering::Release);
         let _ = events.topology.try_send(());
         let _ = stopped.recv();
     }

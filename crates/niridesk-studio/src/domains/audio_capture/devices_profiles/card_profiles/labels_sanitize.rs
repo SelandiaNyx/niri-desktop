@@ -1,12 +1,8 @@
 //! Pure label formatting, display sanitization, and monotonic generation helpers for
 //! Domain 4 Card 2 (`"audio-card-profiles"`).
 //!
-//! - **Owns**: [`sanitize_display_text`], [`format_card_count_badge`],
-//!   [`localize_card_profile_label`], subtitle/dropdown/toast formatters, [`topology_signature`],
-//!   and monotonic sequence helpers ([`advance_generation`], [`is_current_generation`]).
-//! - **Does NOT own**: GTK widgets, async PipeWire/Pulse invocations, or raw backend card/profile
-//!   identifiers (raw `card_info.name` and `profile.name` are always passed unmodified to
-//!   `niridesk_sys::set_card_profile`).
+//! - **Owns**: Locale-aware mode labels, bounded captions, event signatures
+//!   and generation helpers. Never authorize a profile from displayed text.
 //! - **Safety & boundaries**: Pure, side-effect-free, zero `unsafe`, zero panicking paths.
 //!   Display sanitization delegates to `crate::domains::sanitize::sanitize_single_line`
 //!   (`niridesk_sys::text_sanitize::sanitize_single_line`), collapsing **all** Unicode whitespace
@@ -31,8 +27,9 @@ pub(super) const CARD_DESC_MAX_CHARS: usize = 128;
 pub(super) const BT_ADDR_MAX_CHARS: usize = 64;
 /// Maximum displayed chars (including trailing `'…'`) for unlocalized profile names/descriptions.
 pub(super) const PROFILE_LABEL_MAX_CHARS: usize = 128;
-/// Maximum displayed chars (including trailing `'…'`) for IPC/backend error payloads in toasts.
-pub(super) const TOAST_ERROR_MAX_CHARS: usize = 200;
+/// Equal to the backend's maximum validated ASCII protocol identifier.
+/// The final review always shows the complete value, including its suffix.
+pub(super) const REVIEW_ID_MAX_CHARS: usize = 256;
 
 /// Advance a monotonic `u64` refresh/action generation counter and return the newly issued token.
 ///
@@ -117,7 +114,7 @@ pub(in crate::domains::audio_capture) fn localize_card_profile_label(
             (BluetoothCodecKind::Ldac, UiLocale::EnUs) => "High Fidelity (A2DP · LDAC)",
             (BluetoothCodecKind::AptxHd, UiLocale::ZhCn) => "高清音频 (A2DP · aptX-HD)",
             (BluetoothCodecKind::AptxHd, UiLocale::EnUs) => "High Fidelity (A2DP · aptX-HD)",
-            (BluetoothCodecKind::Aptx, UiLocale::ZhCn) => "低延迟音频 (A2DP · aptX)",
+            (BluetoothCodecKind::Aptx, UiLocale::ZhCn) => "蓝牙播放 (A2DP · aptX)",
             (BluetoothCodecKind::Aptx, UiLocale::EnUs) => "High Fidelity (A2DP · aptX)",
             (BluetoothCodecKind::Aac, UiLocale::ZhCn) => "高品质音频 (A2DP · AAC)",
             (BluetoothCodecKind::Aac, UiLocale::EnUs) => "High Fidelity (A2DP · AAC)",
@@ -127,8 +124,19 @@ pub(in crate::domains::audio_capture) fn localize_card_profile_label(
             (BluetoothCodecKind::Sbc, UiLocale::EnUs) => "Standard Playback (A2DP · SBC)",
             (BluetoothCodecKind::HeadsetUnit, UiLocale::ZhCn) => "语音通话模式 (HFP/HSP)",
             (BluetoothCodecKind::HeadsetUnit, UiLocale::EnUs) => "Handsfree Headset (HFP/HSP)",
-            (BluetoothCodecKind::Other, UiLocale::ZhCn) => "蓝牙立体声 (A2DP)",
-            (BluetoothCodecKind::Other, UiLocale::EnUs) => "Bluetooth Stereo (A2DP)",
+            (BluetoothCodecKind::Other, UiLocale::ZhCn) => "蓝牙播放 (A2DP)",
+            (BluetoothCodecKind::Other, UiLocale::EnUs) => "Bluetooth Playback (A2DP)",
+            (BluetoothCodecKind::Bap, _) => return (tr(loc, "低功耗蓝牙播放", "Bluetooth LE Playback").into(), false),
+            (other, _) => {
+                // Optional codec badges are service-provided technical
+                // identifiers and must be styled as device content.
+                let mode = if matches!(other, BluetoothCodecKind::Cvsd | BluetoothCodecKind::Msbc) {
+                    tr(loc, "蓝牙语音", "Bluetooth Voice")
+                } else {
+                    tr(loc, "蓝牙播放", "Bluetooth Playback")
+                };
+                return (format!("{mode} ({})", other.short_label()), true);
+            }
         };
         return (label.to_string(), false);
     }
@@ -256,13 +264,13 @@ pub(super) fn format_card_subtitle(card_info: &AudioCardInfo, loc: UiLocale) -> 
 }
 
 /// Format a single profile dropdown label strictly for display while keeping raw `profile.name`
-/// separate for `set_card_profile`.
+/// separate from the immutable selection.
 pub(super) fn format_profile_dropdown_label(
     profile: &AudioCardProfileInfo,
     loc: UiLocale,
 ) -> (String, bool) {
     let (lbl_txt, is_user) = localize_card_profile_label(profile, loc);
-    let safe_txt = if is_user && loc.is_zh() {
+    let safe_txt = if is_user && loc.is_zh() && profile.bluetooth_codec.is_none() {
         let safe_name = sanitize_display_text(&profile.name, PROFILE_LABEL_MAX_CHARS);
         if safe_name.is_empty() {
             lbl_txt
@@ -273,20 +281,4 @@ pub(super) fn format_profile_dropdown_label(
         lbl_txt
     };
     (safe_txt, is_user)
-}
-
-/// Format a sanitized toast message for codec or profile switch errors.
-pub(super) fn format_switch_error_toast(
-    prefix_zh: &str,
-    prefix_en: &str,
-    err: &str,
-    loc: UiLocale,
-) -> String {
-    let safe = sanitize_display_text(err, TOAST_ERROR_MAX_CHARS);
-    match (loc, safe.is_empty()) {
-        (UiLocale::ZhCn, true) => format!("{prefix_zh}未知错误"),
-        (UiLocale::ZhCn, false) => format!("{prefix_zh}{safe}"),
-        (UiLocale::EnUs, true) => format!("{prefix_en}unknown error"),
-        (UiLocale::EnUs, false) => format!("{prefix_en}{safe}"),
-    }
 }

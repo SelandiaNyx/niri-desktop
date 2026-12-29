@@ -30,13 +30,6 @@ pub(super) fn handle_backend_update_event(
             if let Some(win) = niri_live.focused_window() {
                 guard.model.snapshot.focused_app_id = win.app_id.clone();
                 guard.model.snapshot.focused_title = win.title.clone();
-                let is_shell_overlay = win
-                    .app_id
-                    .as_deref()
-                    .is_some_and(|id| id.to_ascii_lowercase().starts_with("niridesk-"));
-                if !is_shell_overlay {
-                    guard.model.last_focused_window_id = Some(win.id);
-                }
             } else {
                 guard.model.snapshot.focused_app_id = None;
                 guard.model.snapshot.focused_title = None;
@@ -71,6 +64,18 @@ pub(super) fn handle_backend_update_event(
                 .focused_workspace()
                 .and_then(|w| w.output.clone());
             let outputs_changed = prev_focused_out != next_focused_out;
+            // A stale session must not survive a reconnect or an incomplete
+            // event. Never redraw the sharing popup on unrelated window events.
+            let previous = &guard.model.niri;
+            let casts_changed = previous.connected != niri_live.connected
+                || previous.cast_origin != niri_live.cast_origin
+                || previous.casts != niri_live.casts;
+            let lost_sharing = casts_changed
+                && !guard.model.ephemeral
+                && !previous.casts.is_empty()
+                && (previous.connected != niri_live.connected
+                    || previous.cast_origin != niri_live.cast_origin)
+                && niri_live.review_casts().is_err();
             guard.model.niri = niri_live;
             sync_niri_cast_snapshot(&mut guard.model);
             if outputs_changed {
@@ -79,12 +84,22 @@ pub(super) fn handle_backend_update_event(
             guard.model.omni_data_gen = guard.model.omni_data_gen.wrapping_add(1);
             guard.sync_snapshot_surfaces();
             guard.rail.sync_from_model(&guard.model);
-            guard.rail.sync_cast_menu_if_open(&guard.model);
+            if casts_changed {
+                guard.rail.sync_cast_menu_if_open(&guard.model);
+                if guard.is_quick_deck_open() {
+                    guard.quick_deck.sync_sharing(&guard.model);
+                } else {
+                    guard.quick_deck_dirty = true;
+                }
+            }
             guard.stage_rail_dirty = true;
             if guard.is_omniray_open() && guard.omniray.current_mode() == OmniMode::Windows {
                 guard.omniray.refresh_results(&guard.model);
             }
             drop(guard);
+            if lost_sharing {
+                super::casts::lost_connection(rc_coord);
+            }
             schedule_coalesced_ui_flush(rc_coord);
         }
         UiEvent::AudioUpdated(snap) => super::audio::receive(rc_coord, snap, None),
