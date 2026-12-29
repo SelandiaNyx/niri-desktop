@@ -48,7 +48,7 @@
 | :--- | :--- | :--- |
 | 核心库 | `niridesk-fs` | 用户身份、可信路径、有限读取、私有原子写入和 Unix 套接字发布。依赖 libc 和 rustix，供工具与桌面进程共用 |
 | 核心库与系统助手 | `niridesk-process` | 统一验证 Linux 进程身份。构建 `niridesk-scheduler`，仅在需要管理员权限时由 Polkit 启动 |
-| 核心库与系统助手 | `niridesk-config` | 配置范围、校验、版本和撤销。`niridesk-admin` 仅接收固定目标与受限管道输入 |
+| 核心库与系统助手 | `niridesk-config` | 配置范围、校验、版本和撤销。`niridesk-admin` 仅接收固定目标与受限管道输入。`niridesk-accounts` 单独处理本地账户权限 |
 | 核心库 | `niridesk-protocol` | Shell、Stage 与壁纸消息，依赖 Serde。无文件访问、传输、GTK 或异步运行时 |
 | 核心库 | `niridesk-ipc` | Shell 双编码帧、Tokio 客户端与服务器、壁纸服务 NDJSON 传输。保持协议类型重导出 |
 | 核心库 | `niridesk-backdrop` | 零 GTK 共享 Cairo / Pango / GdkPixbuf 磨砂背景、3-pass 模糊、三角抖动、光晕与电池徽章渲染库（供 `niridesk-lock` / `niridesk-greeter` 复用，防止工作区 feature 统一污染 `niridesk-stage`） |
@@ -219,3 +219,10 @@ Stage 直接使用协议与文件库。Wayland 的剪贴板和空闲工作线程
 | `etc.thp_madvise` | `/etc/tmpfiles.d/99-niridesk-thp-madvise.conf` | 限定透明大页的 `enabled` 和 `defrag` 两个节点及合法模式 |
 
 助手只写文件，不执行脚本、重启交换空间、重载内核模块或触发全局参数刷新。其他独立工具的适用范围按[模块地图](FILE_MAP.md)分别说明。
+
+## 17. 本地账户与附加组
+
+- Studio 从后台读取本机公开的 `passwd`、`group`、`login.defs`、`shells` 和 `nsswitch.conf`。仅展示符合本地普通用户范围、可用交互式 Shell 且主组可解析的账户。远程优先、重复身份、未知策略和未安装的组均不会触发修改。[系统账户编号约定](https://github.com/systemd/systemd/blob/main/docs/UIDS-GIDS.md)
+- 每次确认绑定用户名、用户编号、主组、目标组、目标编号、方向与文件版本。辅助程序从 Polkit 提供的调用者编号独立核对。禁止变更主组、移除最后一位可核实的本地管理员或由本人移除管理员资格。另一位管理员必须是发起者。锁定、到期、私有组记录不一致或无法确认的记录都会阻止操作。此检查无法证明自定义授权策略或登录栈一定允许登录。[Polkit 调用者身份](https://polkit.pages.freedesktop.org/polkit/pkexec.1.html) 和 [组管理员语义](https://man7.org/linux/man-pages/man5/gshadow.5.html)
+- 账户助手不接受路径，按固定参数调用系统 `gpasswd`，与文件写入助手隔离。分别核实公共组和私有组记录。该系统工具分别更新两份文件，外部管理工具不受 Studio 内部锁约束。遇到超时、部分写入或额外变化，界面要求重新读取，禁止自动重试或盲目反写。[上游实现](https://github.com/shadow-maint/shadow/blob/master/src/gpasswd.c)
+- 正常完成后只保留本次会话的一条逆操作。撤销需要重新审阅、授权和读回。身份、权限或版本变化会使撤销失效。既有进程的附加组不会在此被替换。

@@ -25,7 +25,7 @@ pub use identity::{
 };
 pub use io::{
     atomic_write_after_check, atomic_write_bytes_strict, read_bytes_bounded_strict,
-    read_bytes_with_metadata_bounded_strict, read_string_bounded_strict,
+    read_bytes_with_metadata_bounded_strict, read_exact_file_strict, read_string_bounded_strict,
     read_string_with_metadata_bounded_strict,
 };
 pub use magic::has_valid_image_magic;

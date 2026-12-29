@@ -1,6 +1,6 @@
 //! Display-free unit tests for `users_biometrics_ui` pure guards and bilingual copy helpers.
 //!
-//! - **What this file owns**: Verifying `CURATED_GROUPS`, last-`wheel`-admin lockout logic,
+//! - **What this file owns**: Verifying the exact group allowlist and privilege warnings,
 //!   canonical 17 Unicode Bidi / 65 C0+C1 control-char / 19 non-control Unicode whitespace
 //!   (1 ASCII + 18 non-ASCII) sanitization, overflow/saturation and truncation boundaries,
 //!   `trigger_refresh` weak-slot lifecycle, and bilingual `zh_CN`/`en_US` confirmation, summary,
@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use niridesk_design::{UiLocale as DesignLocale, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
-use niridesk_sys::os_convergence::{FprintdPosture, ManagedUserAccount};
+use niridesk_sys::os_convergence::FprintdPosture;
 
 use super::fprintd_section::{
     format_fprintd_summary, format_pam_failed_toast, format_pam_updated_toast,
@@ -25,8 +25,8 @@ use super::sanitize::{
     MAX_USERNAME_CHARS, format_error_toast, sanitize_display_text, sanitize_field_or_fallback,
 };
 use super::users_section::{
-    CURATED_GROUPS, count_wheel_admins, format_group_confirm_body, format_group_failed_toast,
-    format_shell_subtitle, format_user_row_title, is_locked_last_wheel,
+    CURATED_GROUPS, format_group_confirm_body,
+    format_shell_subtitle, format_user_row_title,
 };
 use super::{RefreshSlot, trigger_refresh};
 
@@ -55,18 +55,6 @@ struct RawDisplay<'a>(&'a str);
 impl fmt::Display for RawDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.0)
-    }
-}
-
-fn sample_user(username: &str, uid: u32, groups: &[&str]) -> ManagedUserAccount {
-    ManagedUserAccount {
-        username: username.to_string(),
-        uid,
-        gid: uid,
-        gecos: String::new(),
-        home: format!("/home/{username}"),
-        shell: "/bin/bash".to_string(),
-        groups: groups.iter().map(|g| (*g).to_string()).collect(),
     }
 }
 
@@ -123,7 +111,7 @@ fn unicode_fixture_sets_match_exact_canonical_counts() {
 }
 
 #[test]
-fn curated_groups_and_last_wheel_lockout_behave_safely() {
+fn curated_groups_share_the_backend_allowlist() {
     assert_eq!(
         CURATED_GROUPS,
         &[
@@ -136,44 +124,8 @@ fn curated_groups_and_last_wheel_lockout_behave_safely() {
         assert!(!grp.is_empty());
         assert!(grp.chars().all(|c| c.is_ascii_lowercase()));
     }
-    assert_eq!(count_wheel_admins(&[]), 0);
-
-    let empty_groups = vec![sample_user("nobody_user", 1005, &[])];
-    assert_eq!(count_wheel_admins(&empty_groups), 0);
-
-    let single_admin = vec![
-        sample_user("alice", 1000, &["wheel", "wheel", "video"]),
-        sample_user(
-            "bob",
-            1001,
-            &["WHEEL", "wheel ", " wheel", "\u{200B}wheel", "video"],
-        ),
-    ];
-    // Duplicate `wheel` on one account counts once; case/whitespace/Bidi mismatches do not match.
-    assert_eq!(count_wheel_admins(&single_admin), 1);
-    assert!(is_locked_last_wheel("wheel", true, 1));
-    assert!(is_locked_last_wheel("wheel", true, 0));
-    assert!(!is_locked_last_wheel("wheel", false, 0));
-    assert!(!is_locked_last_wheel("wheel", false, 1));
-    assert!(!is_locked_last_wheel("wheel", true, usize::MAX));
-
-    for &grp in CURATED_GROUPS {
-        if grp != "wheel" {
-            assert!(!is_locked_last_wheel(grp, true, 0));
-            assert!(!is_locked_last_wheel(grp, true, 1));
-        }
-    }
-    // Non-exact `wheel` spellings are not treated as the protected admin group.
-    for variant in ["WHEEL", "wheel ", " wheel", "\u{202E}wheel", ""] {
-        assert!(!is_locked_last_wheel(variant, true, 1));
-    }
-
-    let boundary_admins = vec![
-        sample_user("root_like", 0, &["wheel"]),
-        sample_user("max_uid", u32::MAX, &["wheel"]),
-    ];
-    assert_eq!(count_wheel_admins(&boundary_admins), 2);
-    assert!(!is_locked_last_wheel("wheel", true, 2));
+    // Eligibility and last-admin checks now use the typed backend
+    // snapshot. No UI caller supplies or trusts a wheel count.
 }
 
 #[test]
@@ -500,11 +452,21 @@ fn user_row_dialogs_and_error_toasts_sanitize_hostile_inputs_and_caps() {
         "更新 PAM 失败：未知错误"
     );
     assert_eq!(
-        format_group_failed_toast(UiLocale::EnUs, &RawDisplay("denied\r\n\u{202E}now")),
+        format_error_toast(
+            UiLocale::EnUs,
+            "更新用户组权限失败",
+            "Failed updating group membership",
+            &RawDisplay("denied\r\n\u{202E}now"),
+        ),
         "Failed updating group membership: denied now"
     );
     assert_eq!(
-        format_group_failed_toast(UiLocale::ZhCn, &RawDisplay("   \t\u{200B}")),
+        format_error_toast(
+            UiLocale::ZhCn,
+            "更新用户组权限失败",
+            "Failed updating group membership",
+            &RawDisplay("   \t\u{200B}"),
+        ),
         "更新用户组权限失败：未知错误"
     );
     assert_eq!(
@@ -541,11 +503,21 @@ fn user_row_dialogs_and_error_toasts_sanitize_hostile_inputs_and_caps() {
 
     let exact_err = "e".repeat(MAX_ERROR_CHARS);
     assert_eq!(
-        format_group_failed_toast(UiLocale::EnUs, &RawDisplay(&exact_err)),
+        format_error_toast(
+            UiLocale::EnUs,
+            "更新用户组权限失败",
+            "Failed updating group membership",
+            &RawDisplay(&exact_err),
+        ),
         format!("Failed updating group membership: {exact_err}")
     );
     let long_err = "e".repeat(MAX_ERROR_CHARS + 40);
-    let rendered = format_group_failed_toast(UiLocale::EnUs, &RawDisplay(&long_err));
+    let rendered = format_error_toast(
+            UiLocale::EnUs,
+            "更新用户组权限失败",
+            "Failed updating group membership",
+            &RawDisplay(&long_err),
+        );
     let detail = rendered
         .strip_prefix("Failed updating group membership: ")
         .unwrap_or_default();

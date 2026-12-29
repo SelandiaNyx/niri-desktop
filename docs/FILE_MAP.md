@@ -1,6 +1,6 @@
 # NiriDesk · 全仓库文件职责与分布式故障隔离地图 (`FILE_MAP.md`)
 
-> 本文是[仓库规范](../AGENTS.md)指定的模块索引。工作区有 18 个 Rust Crate，包含 9 个桌面程序和 2 个系统助手。下文按职责列出系统配置、私有状态和故障隔离范围。
+> 本文是[仓库规范](../AGENTS.md)指定的模块索引。工作区有 18 个 Rust Crate，包含 9 个桌面程序和 3 个系统助手。下文按职责列出系统配置、私有状态和故障隔离范围。
 > 关联文档：[../README.md](../README.md) · [../CHANGELOG.md](../CHANGELOG.md) · [ROADMAP.md](ROADMAP.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [GPU_MONITORING.md](GPU_MONITORING.md) · [INSTALL.md](INSTALL.md) · [MAINTENANCE.md](MAINTENANCE.md)
 
 ---
@@ -33,6 +33,8 @@
 ### 2.1 共享库和系统助手
 
 **`crates/niridesk-config/`** 的 `src/target.rs` 声明系统配置文件范围。`hosts/`、`kernel_modules/`、`zram/` 和 `memory.rs` 提供共用语法及差异校验。`proof.rs` 定义请求和文件版本，`history.rs` 管理写前快照与撤销记录。`src/admin/{main,channel,install}.rs` 实现一次性的 `niridesk-admin`，`tests/admin_namespace.rs` 在模拟根目录验证真实二进制的拒绝与成功路径。
+
+**账户和权限**。同一 Crate 的 `src/accounts/{catalog,files,request}.rs` 解析公开本地数据库并核对单个附加组的变更。`src/accounts_helper/{main,state,command}.rs` 只在授权后执行私密检查与固定工具调用。`tests/common/` 支撑两种助手的隔离根目录，`tests/accounts_namespace.rs` 使用模拟工具。`niridesk-sys/src/os_convergence/users_biometrics_locale/users_groups.rs` 负责前后状态和撤销，Studio 的 `domains/appearance/users_biometrics_ui/users_section/` 负责分页、风险说明与确认。`packaging/verify-payloads.sh` 对照源码包和二进制包的安装清单、归属、权限及资源摘要。
 
 **`crates/niridesk-process/`** — `src/identity.rs` 验证 procfs 凭据和进程标识并用 pidfd 发送信号，`threads.rs` 检查线程归属、读回掩码与优先级，`priority.rs` 处理有期限的授权请求，`main.rs` 构建 `niridesk-scheduler` 系统助手。该程序无守护进程、无图形依赖，不从用户目录提权。`tests.rs` 只操作临时子进程。
 

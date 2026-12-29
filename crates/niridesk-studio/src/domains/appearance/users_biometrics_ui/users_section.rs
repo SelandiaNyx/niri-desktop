@@ -1,48 +1,26 @@
-//! Local account list & curated desktop group toggle pills for `users_biometrics_ui`.
-//!
-//! - **What this file owns**: `CURATED_GROUPS`, last-`wheel`-admin lockout helpers, bilingual
-//!   group confirmation text, rendering `ManagedUserAccount` rows (or empty state) with
-//!   `.nd-user-content`, and confirming/executing async Polkit group membership changes.
-//! - **Explicitly does NOT own**: `fprintd` PAM switches (`fprintd_section.rs`), locale/vconsole
-//!   editing (`locale_section.rs`), or Polkit execution (`niridesk-sys`).
-//! - **Safety & degradation boundaries**: Read-only mode disables every pill button; refresh
-//!   callbacks use `WeakRefreshSlot` so row closures never form reference cycles with the card.
-//!   Displayed usernames, shells, and group labels pass through canonical Bidi/control sanitization
-//!   while raw `acct.username` is preserved verbatim for backend Polkit calls.
+//! Local account list and per-session membership undo. Public account
+//! snapshots are read on workers. Only confirmed, revision-bound reviews
+//! can enter the backend. Account refresh never resets locale drafts.
 
-use std::fmt::Display;
+mod actions;
+mod copy;
+mod rows;
+#[cfg(test)]
+mod tests;
 
+use super::sanitize::{
+    MAX_GROUP_CHARS, MAX_SHELL_CHARS, MAX_USERNAME_CHARS, sanitize_display_text,
+    sanitize_field_or_fallback,
+};
+use crate::domains::{DomainCoordinator, build_list, make_pill_button};
+use crate::runtime::StudioRuntime;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::os_convergence::{ManagedUserAccount, set_user_group_membership_via_polkit};
-
-use crate::domains::{
-    DomainCoordinator, build_empty_state, build_list_row, clear_box_children, confirm_action,
-    make_pill_button,
-};
-use crate::runtime::StudioRuntime;
-
-use super::sanitize::{
-    MAX_GROUP_CHARS, MAX_SHELL_CHARS, MAX_USERNAME_CHARS, format_error_toast,
-    sanitize_display_text, sanitize_field_or_fallback,
-};
-use super::{WeakRefreshSlot, trigger_refresh};
-
-pub(super) const CURATED_GROUPS: &[&str] = &[
-    "wheel", "video", "input", "render", "docker", "libvirt", "tss",
-];
-
-pub(super) fn count_wheel_admins(users: &[ManagedUserAccount]) -> usize {
-    users
-        .iter()
-        .filter(|u| u.groups.iter().any(|g| g == "wheel"))
-        .count()
-}
-
-pub(super) fn is_locked_last_wheel(group: &str, has_group: bool, wheel_admins: usize) -> bool {
-    group == "wheel" && has_group && wheel_admins <= 1
-}
+pub(super) use niridesk_sys::os_convergence::MANAGED_DESKTOP_GROUPS as CURATED_GROUPS;
+use niridesk_sys::os_convergence::{AccountError, AccountsOverview, GroupError, GroupReview};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 pub(super) fn format_user_row_title(username: &str, uid: u32) -> String {
     let safe_user = sanitize_field_or_fallback(username, MAX_USERNAME_CHARS);
@@ -80,152 +58,192 @@ pub(super) fn format_group_confirm_body(
     }
 }
 
-pub(super) fn format_group_failed_toast(loc: UiLocale, err: &dyn Display) -> String {
-    format_error_toast(
-        loc,
-        "更新用户组权限失败",
-        "Failed updating group membership",
-        err,
-    )
+struct Accounts {
+    runtime: StudioRuntime,
+    coord: DomainCoordinator,
+    loc: UiLocale,
+    generation: u64,
+    source: RefCell<Option<AccountsOverview>>,
+    undo: RefCell<Option<GroupReview>>,
+    page: Cell<usize>,
+    epoch: Cell<u64>,
+    busy: Cell<bool>,
+    list: glib::WeakRef<gtk4::Box>,
+    status: glib::WeakRef<gtk4::Label>,
+    undo_btn: glib::WeakRef<gtk4::Button>,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct UsersRenderCtx<'a> {
-    pub(super) runtime: &'a StudioRuntime,
-    pub(super) coord: &'a DomainCoordinator,
-    pub(super) loc: UiLocale,
-    pub(super) read_only: bool,
-    pub(super) refresh: &'a WeakRefreshSlot,
-}
-
-pub(super) fn populate_users_list(
-    list: &gtk4::Box,
-    users: &[ManagedUserAccount],
-    ctx: UsersRenderCtx<'_>,
-) {
-    clear_box_children(list);
-
-    if users.is_empty() {
-        list.append(&build_empty_state(
-            "system-users-symbolic",
-            tr(
-                ctx.loc,
-                "未检测到普通本地账户",
-                "No local regular accounts found",
-            ),
-            tr(
-                ctx.loc,
-                "仅枚举 UID 在正常范围内的本地账户。",
-                "Only standard UID local accounts are listed.",
-            ),
-        ));
-        return;
+impl Accounts {
+    fn message(&self, text: &str, error: bool) {
+        if let Some(label) = self.status.upgrade() {
+            if error {
+                label.add_css_class("error");
+            } else {
+                label.remove_css_class("error");
+            }
+            label.set_text(text);
+        }
     }
 
-    let wheel_admins = count_wheel_admins(users);
+    fn begin(&self) -> Option<u64> {
+        if self.runtime.read_only_mode
+            || self.busy.get()
+            || self.generation != self.coord.generation()
+        {
+            return None;
+        }
+        let next = self.epoch.get().checked_add(1)?;
+        self.epoch.set(next);
+        self.busy.set(true);
+        if let Some(list) = self.list.upgrade() {
+            list.set_sensitive(false);
+        }
+        if let Some(undo) = self.undo_btn.upgrade() {
+            undo.set_sensitive(false);
+        }
+        Some(next)
+    }
 
-    for acct in users {
-        let title = format_user_row_title(&acct.username, acct.uid);
-        let subtitle = format_shell_subtitle(&acct.shell);
-        let row = build_list_row(
-            Some("avatar-default-symbolic"),
-            &title,
-            subtitle.as_deref(),
+    fn ready(&self, version: u64) -> bool {
+        self.epoch.get() == version
+            && self.generation == self.coord.generation()
+            && self.list.upgrade().is_some()
+    }
+
+    fn finish(self: &Rc<Self>) {
+        self.busy.set(false);
+        if let Some(list) = self.list.upgrade() {
+            list.set_sensitive(!self.runtime.read_only_mode);
+        }
+        if let Some(undo) = self.undo_btn.upgrade() {
+            let visible = self.undo.borrow().is_some();
+            undo.set_visible(visible);
+            undo.set_sensitive(visible && !self.runtime.read_only_mode);
+        }
+        self.render();
+    }
+
+    fn reload(self: &Rc<Self>, report: Option<GroupError>) {
+        let Some(ticket) = self.begin() else { return };
+        self.message(
+            tr(
+                self.loc,
+                "正在核对本地账户和用户组…",
+                "Checking local accounts and groups…",
+            ),
             false,
         );
-        row.title.add_css_class("nd-user-content");
-        if let Some(sub) = &row.subtitle {
-            sub.add_css_class("nd-user-content");
-        }
-        // Measure one column from the widest label. Mixed-width GTK flow
-        // allocation can undercount the last line and draw its controls
-        // on top of the next account or the fingerprint status.
-        let pills = gtk4::FlowBox::builder()
-            .homogeneous(true)
-            .selection_mode(gtk4::SelectionMode::None)
-            .min_children_per_line(1)
-            .max_children_per_line(4)
-            .column_spacing(4)
-            .row_spacing(4)
-            .halign(gtk4::Align::Fill)
-            .build();
-
-        for &grp in CURATED_GROUPS {
-            let has = acct.groups.iter().any(|g| g == grp);
-            let b = make_pill_button(grp, has);
-            b.add_css_class("nd-user-content");
-            let locked_wheel = is_locked_last_wheel(grp, has, wheel_admins);
-            b.set_sensitive(!ctx.read_only && !locked_wheel);
-            if locked_wheel {
-                b.set_tooltip_text(Some(tr(
-                    ctx.loc,
-                    "禁止移除最后一个 wheel 管理员账户",
-                    "Refusing to remove the last wheel administrator",
-                )));
-            } else {
-                connect_group_pill(&b, &acct.username, grp, has, ctx);
-            }
-            pills.insert(&b, -1);
-        }
-
-        let col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        col.append(&row.root);
-        col.append(&pills);
-        list.append(&col);
+        let weak = Rc::downgrade(self);
+        self.coord.spawn_scoped(
+            &self.runtime,
+            async {
+                tokio::task::spawn_blocking(AccountsOverview::open)
+                    .await
+                    .unwrap_or(Err(GroupError::Policy(AccountError::Unreadable)))
+            },
+            move |result| {
+                let Some(state) = weak.upgrade().filter(|s| s.ready(ticket)) else {
+                    return;
+                };
+                let error = result.as_ref().err().copied().or(report);
+                let snapshot = result.ok();
+                if !snapshot.as_ref().is_some_and(|current| {
+                    state
+                        .undo
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|undo| undo.valid_for(current))
+                }) {
+                    state.undo.replace(None);
+                }
+                state.source.replace(snapshot);
+                state.finish();
+                if let Some(e) = error {
+                    state.message(copy::error_text(state.loc, e), true);
+                } else if state
+                    .source
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|s| !s.helper_available())
+                {
+                    state.message(
+                        copy::error_text(state.loc, GroupError::MissingHelper),
+                        false,
+                    );
+                } else {
+                    state.message(copy::hint(state.loc), false);
+                }
+            },
+        );
     }
 }
 
-fn connect_group_pill(
-    btn: &gtk4::Button,
-    username: &str,
-    grp: &'static str,
-    has: bool,
-    ctx: UsersRenderCtx<'_>,
-) {
-    let uname = username.to_string();
-    let rt_g = ctx.runtime.clone();
-    let cd_g = ctx.coord.clone();
-    let loc = ctx.loc;
-    let rf_g = ctx.refresh.clone();
-    btn.connect_clicked(move |clicked| {
-        let add = !has;
-        let heading = tr(loc, "修改用户组权限", "Update Group Membership");
-        let body_txt = format_group_confirm_body(loc, &uname, grp, add);
-        let u_c = uname.clone();
-        let rt_c = rt_g.clone();
-        let cd_c = cd_g.clone();
-        let rf_c = rf_g.clone();
-        confirm_action(
-            Some(clicked),
-            heading,
-            &body_txt,
-            tr(loc, "确认执行", "Apply"),
-            move || {
-                let u_bg = u_c.clone();
-                let cd_end = cd_c.clone();
-                let rf_end = rf_c.clone();
-                cd_c.spawn_scoped(
-                    &rt_c,
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            set_user_group_membership_via_polkit(&u_bg, grp, add)
-                        })
-                        .await
-                    },
-                    move |res| match res {
-                        Ok(Ok(())) => {
-                            cd_end.toast(tr(
-                                loc,
-                                "用户组权限已更新。",
-                                "Group membership updated.",
-                            ));
-                            trigger_refresh(&rf_end);
-                        }
-                        Ok(Err(e)) => cd_end.toast(&format_group_failed_toast(loc, &e)),
-                        Err(e) => cd_end.toast(&format_group_failed_toast(loc, &e)),
-                    },
-                );
-            },
-        );
+/// Pure widget construction. The account section can render before
+/// any local read and stays usable in the absence of an installed helper.
+fn account_widgets(loc: UiLocale) -> (gtk4::Box, gtk4::Label, gtk4::Button, gtk4::Box) {
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let status = gtk4::Label::builder()
+        .xalign(0.)
+        .wrap(true)
+        .wrap_mode(gtk4::pango::WrapMode::WordChar)
+        .max_width_chars(60)
+        .hexpand(true)
+        .build();
+    status.set_css_classes(&["nd-caption", "nd-user-content"]);
+    let undo = make_pill_button(
+        tr(loc, "撤销上次用户组修改", "Undo last group change"),
+        false,
+    );
+    undo.set_halign(gtk4::Align::Start);
+    undo.set_visible(false);
+    undo.set_sensitive(false);
+    let list = build_list();
+    root.append(&status);
+    root.append(&undo);
+    root.append(&list);
+    (root, status, undo, list)
+}
+
+pub(super) fn build_users_section(
+    runtime: &StudioRuntime,
+    coord: &DomainCoordinator,
+    loc: UiLocale,
+) -> (gtk4::Box, Rc<dyn Fn()>) {
+    let (root, status, undo, list) = account_widgets(loc);
+    let state = Rc::new(Accounts {
+        runtime: runtime.clone(),
+        coord: coord.clone(),
+        loc,
+        generation: coord.generation(),
+        source: RefCell::default(),
+        undo: RefCell::default(),
+        page: Cell::new(0),
+        epoch: Cell::new(0),
+        busy: Cell::new(false),
+        list: list.downgrade(),
+        status: status.downgrade(),
+        undo_btn: undo.downgrade(),
     });
+    let weak = Rc::downgrade(&state);
+    undo.connect_clicked(move |button| {
+        let Some(state) = weak.upgrade() else {
+            return;
+        };
+        let review = state.undo.borrow().clone();
+        if let Some(review) = review {
+            state.confirm(button, review, true);
+        }
+    });
+    if runtime.read_only_mode {
+        list.set_sensitive(false);
+        state.message(
+            tr(
+                loc,
+                "只读预览，未读取本地账户。",
+                "Read-only preview. Local accounts were not queried.",
+            ),
+            false,
+        );
+    }
+    (root, Rc::new(move || state.reload(None)))
 }

@@ -6,7 +6,7 @@
 set -euo pipefail
 
 stage_binaries=(niridesk-shell niridesk-studio niridesk-ctl niridesk-lock niridesk-wallpaperd
-    niridesk-stage niridesk-greeter niridesk-capture niridesk-rgb niridesk-scheduler niridesk-admin)
+    niridesk-stage niridesk-greeter niridesk-capture niridesk-rgb niridesk-scheduler niridesk-admin niridesk-accounts)
 
 stage_payload() {
     local src="$1" bins="$2" dest="$3" b file mode rel name output

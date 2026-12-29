@@ -14,7 +14,7 @@
 ./control.sh clean-cache    # 清理过期 Cargo 调试构建缓存（优先 cargo-sweep --time 14，否则安全清理 target/debug 并保留 target/release）
 ./control.sh repair         # 重建缺失的链接和用户单元，保留用户后来修改的文件
 ./control.sh status         # 检查全部 9 个 ~/.local/bin 软链接与源码过期状态、systemd 单元模板漂移、可选工具及系统级 cutover 状态
-./control.sh print-cutover  # 只读核查调度助手、登录器、设备规则和系统模板
+./control.sh print-cutover  # 只读核查三个系统助手、登录器、设备规则和系统模板
 ```
 
 ### 安装和卸载排障
@@ -95,6 +95,7 @@
 ## 2. All-in-One Studio 运维、Polkit 提权与故障隔离
 
 - **固件与安全设备**。进入页面时只查看本机公开信息和服务登记状态。需要查看具体设备时，使用相应卡片内的检查按钮。固件检查只查本机目录，联网更新目录需另行确认和鉴权。未查询、权限不足、服务更换和无法核验都可能让数量显示为未知。指纹检查仅返回当前用户的登记摘要，保险箱不会为检查而解锁密钥环。
+- **本地账户权限**。在外观与主题页选择账户，先核对账户名、编号和附加组的用途。更改管理员、容器、虚拟化或输入设备权限需要勾选风险确认。当前会话可以撤销最近一次已核实的改动。移除管理员权限请使用另一位本地管理员的账户。原有进程可能继续保留原权限，重新登录后再检查。遇到部分写入提示时先刷新，避免盲目重试。
 
 `niridesk-studio` 已将常见日常排障与系统级调优统一收束在 11 页（`Home` 总览 + 10 大模块化分段子标签控制域）内（后端模块化拆分与完整隔离矩阵见 [FILE_MAP.md](FILE_MAP.md)）：
 
@@ -163,7 +164,7 @@ dbus-run-session -- bash -c '
 
 ## 5. 全原生组件无头 `--self-test` 独立回归
 
-工作区的十个可执行程序中，除 `niridesk-ctl` 外均支持 `--self-test`。Studio 需要图形会话。调度助手的自检仅验证拒绝路径，不提权或修改任何进程。
+工作区的十二个可执行程序中，除 `niridesk-ctl` 外均支持 `--self-test`。Studio 需要图形会话。三个系统助手的自检无需提权，不修改实际进程、账户或系统文件。
 
 ```bash
 env -u WAYLAND_DISPLAY -u DISPLAY niridesk-lock --self-test
@@ -174,6 +175,7 @@ env -u WAYLAND_DISPLAY -u DISPLAY niridesk-capture --self-test
 env -u WAYLAND_DISPLAY -u DISPLAY niridesk-rgb --self-test
 ./target/release/niridesk-scheduler --self-test
 ./target/release/niridesk-admin --self-test
+./target/release/niridesk-accounts --self-test
 niridesk-shell --self-test
 niridesk-studio --self-test
 ```

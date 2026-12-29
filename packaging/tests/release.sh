@@ -25,7 +25,7 @@ printf 'mock lock\n' > "${committed}/Cargo.lock"
     source "${repo}/tools/lib/control-deploy.sh"
     printf '%s\n' "${stage_binaries[@]}" | sort > "${fixture}/staged"
     printf '%s\n' "${BINARIES[@]}" "${SYSTEM_HELPERS[@]}" | sort > "${fixture}/linked"
-    [[ "${#BINARIES[@]}" == 9 && "${SYSTEM_HELPERS[*]}" == 'niridesk-scheduler niridesk-admin' ]]
+    [[ "${#BINARIES[@]}" == 9 && "${SYSTEM_HELPERS[*]}" == 'niridesk-scheduler niridesk-admin niridesk-accounts' ]]
     for manifest in "${repo}"/crates/*/Cargo.toml; do
         # An explicit target can live in a crate without src/main.rs.
         implicit=0
@@ -168,7 +168,78 @@ package_fixture() (
 package_fixture niridesk source-package
 package_fixture niridesk-bin binary-package
 diff -r --exclude=licenses -- "${fixture}/source-package" "${fixture}/binary-package"
-for helper in niridesk-scheduler niridesk-admin; do
+
+# Exercise the same archive-level checks used after both real makepkg
+# builds in CI. Neither archive is executed. Keep fakeroot metadata in the
+# archive only and do not change ownership of anything on the host.
+arch_a="${fixture}/source.pkg.tar.zst"
+arch_b="${fixture}/binary.pkg.tar.zst"
+payload_a="${fixture}/source-package"
+payload_b="${fixture}/binary-package"
+verifier="${repo}/packaging/verify-payloads.sh"
+pack_synthetic_tree() {
+    local tree="$1" flavor="$2" archive="$3" owner="${4:-0}"
+    printf 'pkgname = %s\npkgver = 1.2.3_rc.2-1\narch = x86_64\n' "${flavor}" > "${tree}/.PKGINFO"
+    printf '%s\n' "${flavor}" > "${tree}/.BUILDINFO"
+    printf 'fixture\n' > "${tree}/.MTREE"
+    install -m0644 -- "${work}/${flavor}/niridesk.install" "${tree}/.INSTALL"
+    chmod 0644 -- "${tree}"/{.PKGINFO,.BUILDINFO,.MTREE}
+    if command -v bsdtar >/dev/null 2>&1; then
+        # Mirror makepkg's explicit NUL-separated list and avoid descending
+        # through listed directories twice.
+        (
+            cd -- "${tree}"
+            shopt -s dotglob globstar
+            printf '%s\0' **/* | bsdtar --uid "${owner}" --gid 0 --no-fflags --no-read-sparse \
+                -cnf - --null --files-from - | zstd -q -T1 -o "${archive}" -f
+        )
+    else
+        tar --sort=name --owner="${owner}" --group=0 --numeric-owner --zstd \
+            -C "${tree}" -cf "${archive}" -- .BUILDINFO .INSTALL .MTREE .PKGINFO usr
+    fi
+}
+reject_payload() {
+    pack_synthetic_tree "${payload_b}" niridesk-bin "${arch_b}" "${1:-0}"
+    if "${verifier}" "${arch_a}" "${arch_b}" > "${fixture}/compare" 2>&1; then
+        printf 'Unexpected acceptance of mismatched package payloads\n' >&2
+        exit 1
+    fi
+}
+pack_synthetic_tree "${payload_a}" niridesk "${arch_a}"
+# A separate compilation can legitimately change ELF bytes. No other
+# package difference is allowed beyond the package-specific license path.
+printf 'build marker\n' >> "${payload_b}/usr/bin/niridesk-shell"
+pack_synthetic_tree "${payload_b}" niridesk-bin "${arch_b}"
+"${verifier}" "${arch_a}" "${arch_b}"
+reject_payload 1234
+for check_helper in niridesk-scheduler niridesk-admin niridesk-accounts; do
+    chmod 0700 -- "${payload_b}/usr/bin/${check_helper}"
+    reject_payload
+    chmod 0755 -- "${payload_b}/usr/bin/${check_helper}"
+done
+# The comparator checks the complete release allowlist, even if both
+# archives happen to omit the same helper.
+for tree in "${payload_a}" "${payload_b}"; do
+    mv -T -- "${tree}/usr/bin/niridesk-accounts" "${tree}/held"
+done
+pack_synthetic_tree "${payload_a}" niridesk "${arch_a}"
+reject_payload
+for tree in "${payload_a}" "${payload_b}"; do
+    mv -T -- "${tree}/held" "${tree}/usr/bin/niridesk-accounts"
+done
+pack_synthetic_tree "${payload_a}" niridesk "${arch_a}"
+ln -s -- ../lib "${payload_b}/usr/bin/other"
+reject_payload
+rm -- "${payload_b}/usr/bin/other"
+install -m0644 -- /dev/null "${payload_b}/usr/share/licenses/niridesk-bin/extra"
+reject_payload
+rm -- "${payload_b}/usr/share/licenses/niridesk-bin/extra"
+# A content change with an identical file size and mode evades a plain
+# manifest comparison. The byte-stream comparison must catch it.
+printf 'X' | dd of="${payload_b}/usr/share/licenses/niridesk-bin/LICENSE" conv=notrunc status=none
+reject_payload
+
+for helper in niridesk-scheduler niridesk-admin niridesk-accounts; do
     tar --zstd --numeric-owner -tvf "${out}/niridesk-${version}-x86_64.tar.zst" -- \
         "niridesk-${version}-x86_64/bin/${helper}" | grep -E '^-rwxr-xr-x 0/0 ' >/dev/null
     for payload in "${fixture}/source-package/usr" "${fixture}/binary-package/usr" "${bin}"; do
@@ -202,15 +273,22 @@ if package_fixture niridesk-bin damaged-archive 2>/dev/null; then exit 1; fi
 # literal run block for syntax checking without evaluating or dispatching it.
 for job in ci abi-canary; do
     workflow="${repo}/.github/workflows/${job}.yml"
-    for helper in niridesk-scheduler niridesk-admin; do
+    for helper in niridesk-scheduler niridesk-admin niridesk-accounts; do
         grep -Fq -- "./target/release/${helper} --self-test" "${workflow}"
     done
     grep -Fq -- './tools/check-dependencies.sh' "${workflow}"
     grep -Fq -- './tools/check-linkage.sh ./target/release' "${workflow}"
 done
 workflow="${repo}/.github/workflows/release.yml"
-grep -Fq -- 'scheduler admin; do' "${workflow}"
-grep -Fq -- 'scheduler admin; do' "${repo}/check.sh"
+awk '
+    /for flavor in niridesk niridesk-bin; do/ { loop = 1 }
+    loop && /makepkg --cleanbuild/ { build = 1 }
+    /[[:space:]]done$/ { loop = 0 }
+    /packaging\/verify-payloads.sh/ { checked = build && !loop }
+    END { if (!checked) exit 1 }
+' "${workflow}"
+grep -Fq -- 'scheduler admin accounts; do' "${workflow}"
+grep -Fq -- 'scheduler admin accounts; do' "${repo}/check.sh"
 awk '
     /^        run: \|$/ { block = 1; next }
     /^        run: / { print substr($0, 14); next }

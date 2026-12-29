@@ -264,15 +264,16 @@ enable_multilib_repo() {
 
 install_session_templates() {
     GREETER_READY=false
-    # Check both artifacts before the first privileged write, including
+    # Check all helper artifacts before the first privileged write, including
     # --no-greeter installs. They never belong in a per-user bin directory.
     local helper file
-    for helper in niridesk-scheduler niridesk-admin; do
+    local helpers=(niridesk-scheduler niridesk-admin niridesk-accounts)
+    for helper in "${helpers[@]}"; do
         file="${root}/target/release/${helper}"
         [[ -f "${file}" && -s "${file}" && -x "${file}" && ! -L "${file}" ]] ||
             fail "Missing or unsafe release helper: ${file}"
     done
-    for helper in niridesk-scheduler niridesk-admin; do
+    for helper in "${helpers[@]}"; do
         install_system_template "${root}/target/release/${helper}" "/usr/local/bin/${helper}" 0755
     done
     "${no_greeter}" && return 0

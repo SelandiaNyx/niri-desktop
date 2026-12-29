@@ -250,7 +250,7 @@ print_system_cutover() {
 
 # System helpers are verified after the workspace build, never linked to
 # a user's PATH or included in the user deployment manifest.
-SYSTEM_HELPERS=(niridesk-scheduler niridesk-admin)
+SYSTEM_HELPERS=(niridesk-scheduler niridesk-admin niridesk-accounts)
 BINARIES=(niridesk-shell niridesk-studio niridesk-ctl niridesk-lock niridesk-wallpaperd niridesk-stage niridesk-greeter niridesk-capture niridesk-rgb)
 
 reload_user_systemd() {

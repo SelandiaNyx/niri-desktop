@@ -15,7 +15,7 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::os_convergence::{
-    FprintdPosture, ManagedUserAccount, SystemLocaleConsole, list_regular_users_and_groups,
+    FprintdPosture, SystemLocaleConsole,
     probe_fprintd_posture, read_system_locale_vconsole,
 };
 
@@ -27,11 +27,10 @@ use niridesk_sys::passkey::inspect_fingerprint_enrollment;
 
 use super::fprintd_section::{PamRowCtx, format_fprintd_summary, populate_fprintd_section};
 use super::locale_section::build_locale_section;
-use super::users_section::{UsersRenderCtx, populate_users_list};
+use super::users_section::build_users_section;
 use super::{RefreshSlot, trigger_refresh};
 
 struct UsersBioSnapshot {
-    users: Vec<ManagedUserAccount>,
     fprintd: FprintdPosture,
     locale_console: SystemLocaleConsole,
 }
@@ -79,7 +78,9 @@ pub(in crate::domains::appearance) fn build_users_biometrics_card(
     actions.append(&inspect);
     actions.append(&refresh_btn);
 
-    let users_list = build_list();
+    // Account changes have a dedicated refresh path. They must never
+    // overwrite an unsaved locale draft or trigger another fingerprint probe.
+    let (users_list, refresh_users) = build_users_section(runtime, coord, loc);
     let fp_summary = gtk4::Label::new(Some(tr(
         loc,
         "正在读取指纹服务状态…",
@@ -110,7 +111,6 @@ pub(in crate::domains::appearance) fn build_users_biometrics_card(
     let do_refresh: Rc<dyn Fn()> = {
         let rt = runtime.clone();
         let cd = coord.clone();
-        let ul_w = users_list.downgrade();
         let fps_w = fp_summary.downgrade();
         let fpl_w = fp_list.downgrade();
         let le_w = locale_ui.lang_entry.downgrade();
@@ -137,7 +137,7 @@ pub(in crate::domains::appearance) fn build_users_biometrics_card(
             }
             let rt_bg = rt.clone();
             let cd_done = cd.clone();
-            let ul_d = ul_w.clone();
+            refresh_users();
             let fps_d = fps_w.clone();
             let fpl_d = fpl_w.clone();
             let le_d = le_w.clone();
@@ -148,17 +148,11 @@ pub(in crate::domains::appearance) fn build_users_biometrics_card(
                 &rt,
                 async move {
                     let (base, fp) = tokio::join!(
-                        tokio::task::spawn_blocking(|| {
-                            (
-                                list_regular_users_and_groups(),
-                                read_system_locale_vconsole(),
-                            )
-                        }),
+                        tokio::task::spawn_blocking(read_system_locale_vconsole),
                         probe_fprintd_posture(),
                     );
-                    let (users, locale_console) = base.unwrap_or_default();
+                    let locale_console = base.unwrap_or_default();
                     UsersBioSnapshot {
-                        users,
                         fprintd: fp,
                         locale_console,
                     }
@@ -171,8 +165,7 @@ pub(in crate::domains::appearance) fn build_users_biometrics_card(
                     if let Some(button) = manual.upgrade() {
                         button.set_sensitive(true);
                     }
-                    let (Some(ul), Some(fps), Some(fpl), Some(le), Some(ke), Some(fe)) = (
-                        ul_d.upgrade(),
+                    let (Some(fps), Some(fpl), Some(le), Some(ke), Some(fe)) = (
                         fps_d.upgrade(),
                         fpl_d.upgrade(),
                         le_d.upgrade(),
@@ -181,17 +174,6 @@ pub(in crate::domains::appearance) fn build_users_biometrics_card(
                     ) else {
                         return;
                     };
-                    populate_users_list(
-                        &ul,
-                        &snap.users,
-                        UsersRenderCtx {
-                            runtime: &rt_bg,
-                            coord: &cd_done,
-                            loc,
-                            read_only: ro,
-                            refresh: &rf_d,
-                        },
-                    );
                     populate_fprintd_section(
                         &fps,
                         &fpl,

@@ -7,13 +7,15 @@ NiriDesk 采用多层确定性验证门禁，所有检查均可在不干扰宿�
 | 验证命令 | 覆盖范围与门禁标准 |
 | :--- | :--- |
 | `./check.sh --config` | 检查 Niri 主配置、预览、登录界面和无私有硬件文件的暂存环境。检查快捷键冲突、配置隔离、图层规则、引导与软件包清单、路径和显卡路由。执行 Bash 语法与 ShellCheck 检查，审计 Rust 源码边界和活跃文档引用。 |
-| `./check.sh --tests` | 用 `tools/check-dependencies.sh` 检查运行时与构建依赖，并用合法、越界和畸形输入验证解析器，运行工作区 Clippy（`-D warnings`）和全部离线测试。工作区测试与自检中 GLib 严重错误会使进程失败。随后根据锁文件重新构建 Release，用反例夹具和 `tools/check-linkage.sh` 检查 11 个二进制，再运行 10 个 `--self-test`。Studio 自检要求图形会话。出现 `[SKIP]` 时需要在嵌套会话补跑，不能计为完整通过。 |
+| `./check.sh --tests` | 用 `tools/check-dependencies.sh` 检查运行时与构建依赖，并用合法、越界和畸形输入验证解析器，运行工作区 Clippy（`-D warnings`）和全部离线测试。工作区测试与自检中 GLib 严重错误会使进程失败。随后根据锁文件重新构建 Release，用反例夹具和 `tools/check-linkage.sh` 检查 12 个二进制，再运行 11 个 `--self-test`。Studio 自检要求图形会话。出现 `[SKIP]` 时需要在嵌套会话补跑，不能计为完整通过。 |
 | `./check.sh` (`all`) | 执行上面两组检查，再核对宿主运行工具、Arch 软件包和录屏门户。若检测到活跃 Niri 会话，额外检查服务与 Shell 通信。仅用于已部署的环境。 |
 
 ### 隔离环境与复验范围
 
 - `--config` 在私有目录运行 `packaging/tests/{control,bootstrap,release}.sh`，用替身模拟提权、登录器和防火墙。覆盖同名文件和链接、旧清单、竞态编辑、部分回退、无依赖时的拒绝路径、发布标签和归档摘要。真实授权、激活与重启须在可丢弃系统单独验收。
 - 系统配置助手的独立集成测试需普通用户可创建用户命名空间、安装 `unshare` 与 `chroot`，并允许在 Cargo 目标目录执行程序。运行 `cargo test --offline --locked -p niridesk-config --test admin_namespace -- --ignored --nocapture`。该项需单独确认 `1 passed`，不计入默认门禁。它通过匿名管道调用真实助手，在空白模拟根目录校验六类文件的读回、撤销、旧请求、调用人变化、管道中断与内核模块占用。测试不使用真实 Polkit 或主机 `/etc`。
+- 相同隔离条件下运行 `cargo test --offline --locked -p niridesk-config --test accounts_namespace -- --ignored --nocapture`。此项还需要 Rust 编译器，用来在测试目录内生成受限模拟程序。单独核实 `1 passed`，覆盖越权、过期请求、重复操作、管理员保护、锁冲突、部分写入和正反向变更。不复制宿主账户文件，也不调用真实组管理命令。
+- `packaging/verify-payloads.sh` 依次接受本地源码构建包与预编译包，直接读取两个 Arch 安装归档。检查路径、权限、所有者、可执行清单和非程序文件内容。编译产物还需分别经链接门禁验证。
 - 在隔离总线与模拟引擎上检查安卓双总线身份、取消与失效确认、远程引擎拒绝、容器替换、Flatpak 权限读回与反向恢复、防火墙作用范围、环境文件冲突。实际点击代理停用、撤销和变量预设时，另核对原文与模式。图形测试分别覆盖嵌套 Wayland 和独立 Broadway 上的帮助提示、过期响应与窗口释放。
 - 固件、指纹与密钥环用模拟总线和设备数据区分未检查、无服务、权限不足、查询中更换所有者及无更新。隔离桌面测试屏蔽宿主系统总线，禁止使用真实密钥、指纹或执行固件升级。
 - 用空白的 HOME、私有 XDG 目录、独立会话总线与嵌套 Niri 运行图形检查。以较长的临时目录和 `umask 077` 再做一次无显示器的工作区测试，覆盖 Unix 地址字节预算、权限保留和无显示器时的降级。

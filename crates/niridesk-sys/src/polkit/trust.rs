@@ -21,7 +21,10 @@ pub(crate) fn trusted_executable(path: &Path) -> bool {
     let Ok(meta) = file.metadata() else {
         return false;
     };
-    installed(meta.uid(), meta.gid(), meta.mode())
+    // Each privileged role owns its inode. A hard link can silently turn a
+    // replaced binary into a stale, independently invokable entry point.
+    meta.nlink() == 1
+        && installed(meta.uid(), meta.gid(), meta.mode())
         && matches!(
             rustix::fs::fgetxattr_query(&file, "security.capability"),
             Err(rustix::io::Errno::NODATA | rustix::io::Errno::OPNOTSUPP)

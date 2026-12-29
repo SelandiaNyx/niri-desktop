@@ -9,7 +9,7 @@ trap 'rm -rf -- "$sandbox"' EXIT
 out="$sandbox/libgtk-4 & ' \$ % \\"
 mkdir -p -- "$out" "$sandbox/bin"
 
-for component in shell studio ctl lock wallpaperd stage greeter capture rgb scheduler admin; do
+for component in shell studio ctl lock wallpaperd stage greeter capture rgb scheduler admin accounts; do
     : > "$out/niridesk-$component"
     chmod 700 -- "$out/niridesk-$component"
 done
@@ -23,7 +23,8 @@ case "${0##*/}" in
         printf ' (NEEDED) Shared library: [libc.so.6]\n'
         if [[ "$case_id" == direct ]]; then
             printf ' (NEEDED) Shared library: [libddcutil.so.6]\n'
-        elif [[ "$case_id" == admin-direct && "${!#}" == *niridesk-admin ]]; then
+        elif [[ "$case_id" == admin-direct && "${!#}" == *niridesk-admin ]] ||
+            [[ "$case_id" == accounts-direct && "${!#}" == *niridesk-accounts ]]; then
             printf ' (NEEDED) Shared library: [libdbus-1.so.3]\n'
         fi ;;
     ldd)
@@ -33,9 +34,9 @@ case "${0##*/}" in
             missing:*) printf 'libexample.so.1 => not found\n' ;;
             indirect:*) printf 'libddcutil.so.6 => /usr/lib/libddcutil.so.6\n' ;;
             stage:*niridesk-stage) printf 'libpango-1.0.so.0 => /usr/lib/libpango-1.0.so.0\n' ;;
-            admin-bus:*niridesk-admin) printf 'libsystemd.so.0 => /usr/lib/libsystemd.so.0\n' ;;
+            admin-bus:*niridesk-admin|accounts-bus:*niridesk-accounts) printf 'libsystemd.so.0 => /usr/lib/libsystemd.so.0\n' ;;
             admin-gio:*niridesk-admin) printf 'libgio-2.0.so.0 => /usr/lib/libgio-2.0.so.0\n' ;;
-            gtk:*niridesk-greeter|helper:*niridesk-scheduler|admin-gtk:*niridesk-admin) printf 'libgtk-4.so.1 => /usr/lib/libgtk-4.so.1\n' ;;
+            gtk:*niridesk-greeter|helper:*niridesk-scheduler|admin-gtk:*niridesk-admin|accounts-gtk:*niridesk-accounts) printf 'libgtk-4.so.1 => /usr/lib/libgtk-4.so.1\n' ;;
             adw:*niridesk-shell|ok:*niridesk-studio) printf 'libadwaita-1.so.0 => /usr/lib/libadwaita-1.so.0\n' ;;
         esac ;;
     nm)
@@ -56,7 +57,7 @@ run_fixture() {
 }
 run_fixture ok || { cat "$sandbox/log" >&2; exit 1; }
 failures=(direct indirect missing stage gtk helper adw abi readelf-failed ldd-failed nm-failed
-    admin-direct admin-bus admin-gio admin-gtk)
+    admin-direct admin-bus admin-gio admin-gtk accounts-direct accounts-bus accounts-gtk)
 for failure in "${failures[@]}"; do
     if run_fixture "$failure" || ! grep -Fq '[FAIL]' "$sandbox/log"; then
         printf 'Unexpected result for linkage case %s\n' "$failure" >&2
@@ -64,9 +65,13 @@ for failure in "${failures[@]}"; do
         exit 1
     fi
 done
-rm -- "$out/niridesk-admin"
-if run_fixture ok || ! grep -Fq 'niridesk-admin' "$sandbox/log"; then
-    printf 'Missing niridesk-admin did not fail the linkage audit.\n' >&2
-    exit 1
-fi
-printf '  [OK] Release audit fixtures (1 clean, %d blocked)\n' "$(( ${#failures[@]} + 1 ))"
+helpers=(niridesk-scheduler niridesk-admin niridesk-accounts)
+for helper in "${helpers[@]}"; do
+    mv -T -- "$out/$helper" "$sandbox/missing"
+    if run_fixture ok || ! grep -Fq "$helper" "$sandbox/log"; then
+        printf 'Missing %s did not fail the linkage audit.\n' "$helper" >&2
+        exit 1
+    fi
+    mv -T -- "$sandbox/missing" "$out/$helper"
+done
+printf '  [OK] Release audit fixtures (1 clean, %d blocked)\n' "$(( ${#failures[@]} + ${#helpers[@]} ))"

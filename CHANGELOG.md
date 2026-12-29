@@ -5,6 +5,11 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Local account permissions
+
+- Review one supplemental group change at a time. Check local identities, protect the last administrator, and require a different administrator to remove access. Verify both membership records before offering a session-only undo.
+- Package the dedicated `niridesk-accounts` helper and compare installation trees for both Arch package variants.
+
 ### Reviewed configuration changes
 
 - Share a revision and a single undo record between the editor and the hosts, kernel module and compressed swap controls. Preserve unrelated settings and refuse stale changes.

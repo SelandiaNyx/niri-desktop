@@ -238,8 +238,8 @@ impl Editor {
                         Ok(Report {
                             message: tr(
                                 loc,
-                                "正在对比磁盘文件和编辑内容。",
-                                "Comparing the saved file with your draft.",
+                                "已对比磁盘文件和草稿。尚未保存更改。",
+                                "Comparison complete. No changes were saved.",
                             ),
                             details: Some(details),
                             external_change: changed,

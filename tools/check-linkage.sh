@@ -10,7 +10,7 @@ if (( $# != 1 )); then
     exit 2
 fi
 release_dir="$(cd -- "$1" && pwd -P)"
-binaries=(shell studio ctl lock wallpaperd stage greeter capture rgb scheduler admin)
+binaries=(shell studio ctl lock wallpaperd stage greeter capture rgb scheduler admin accounts)
 
 fail_linkage() {
     printf '  [FAIL] %s\n' "$*" >&2
@@ -23,7 +23,7 @@ inspect_library() {
     # These helpers are short-lived, non-graphical processes. libgio
     # implements GDBus, libsystemd implements sd-bus. Check both direct
     # imports and dependencies pulled in via other shared libraries.
-    if [[ "$component" == scheduler || "$component" == admin ]]; then
+    if [[ "$component" == scheduler || "$component" == admin || "$component" == accounts ]]; then
         case "${soname,,}" in
             libgtk*.so*|libgdk*.so*|libgio*.so*|libdbus*.so*|libsystemd*.so*|libelogind*.so*|libqt*dbus*.so*|\
             libmpv*.so*|libglycin*.so*|libcairo*.so*|libpango*.so*)
@@ -47,7 +47,7 @@ audit_binary() {
     local needed_re='\(NEEDED\)[^[]*\[([^]]+)\]' first_re='^[[:space:]]*([^[:space:]]+)'
     [[ -f "$path" && -x "$path" && ! -L "$path" ]] || fail_linkage "Missing regular executable $path"
 
-    if [[ "$component" == scheduler || "$component" == admin ]]; then
+    if [[ "$component" == scheduler || "$component" == admin || "$component" == accounts ]]; then
         [[ ! -u "$path" && ! -g "$path" ]] || fail_linkage "Unexpected privilege bits on $path"
     fi
 

@@ -47,4 +47,5 @@ jobs:
           ./target/release/niridesk-rgb --self-test
           timeout --kill-after=2s 30s ./target/release/niridesk-scheduler --self-test
           timeout --kill-after=2s 30s ./target/release/niridesk-admin --self-test
+          timeout --kill-after=2s 30s ./target/release/niridesk-accounts --self-test
           ./check.sh --config

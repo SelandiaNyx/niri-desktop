@@ -69,11 +69,11 @@ jobs:
         run: |
           ./tools/check-dependencies.sh
           ./tools/check-linkage.sh ./target/release
-          for binary in lock shell wallpaperd stage greeter capture rgb scheduler admin; do
+          for binary in lock shell wallpaperd stage greeter capture rgb scheduler admin accounts; do
             timeout --kill-after=5s 60s "./target/release/niridesk-$binary" --self-test
           done
 
-      - name: Build committed source and portable archives, Arch package and recipes
+      - name: Build and compare both Arch packages before publishing the prebuilt package
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
@@ -91,13 +91,19 @@ jobs:
               cd -- "$1/$flavor"
               makepkg --printsrcinfo > .SRCINFO
               makepkg --verifysource --nodeps --noconfirm
+              makepkg --cleanbuild --nodeps --noconfirm --nosign
             done
-            makepkg --cleanbuild --nodeps --noconfirm --nosign
           ' release "$work"
+          # Use exactly the two main packages. A separate debug package or
+          # an unmatched wildcard must never become the release candidate.
+          source_pkg=("$work"/niridesk/niridesk-[0-9]*-x86_64.pkg.tar.zst)
+          binary_pkg=("$work"/niridesk-bin/niridesk-bin-[0-9]*-x86_64.pkg.tar.zst)
+          (( ${#source_pkg[@]} == 1 && ${#binary_pkg[@]} == 1 )) || exit 1
+          ./packaging/verify-payloads.sh "${source_pkg[0]}" "${binary_pkg[0]}"
           tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
             -C "$work" -czf "$out/niridesk-$VERSION-recipes.tar.gz" -- \
             {niridesk,niridesk-bin}/{PKGBUILD,niridesk.install,.SRCINFO}
-          cp -- "$work"/niridesk-bin/*.pkg.tar.zst "$out/"
+          cp -- "${binary_pkg[0]}" "$out/"
           (cd -- "$out" && sha256sum -- *.tar.gz *.tar.zst > SHA256SUMS)
           # Manual dispatch also receives a complete, unsigned local repository.
           mkdir -p -- pacman-repo/x86_64

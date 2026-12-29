@@ -37,17 +37,20 @@ root,/,43,no,no,post,42,2026-12-20 08:02:10,root,number,pacman post\n";
 }
 
 #[test]
-fn users_libc_wheel_guard_fprintd_pam_and_locale_vconsole() {
-    let users = list_regular_users_and_groups();
-    assert!(!users.is_empty(), "expected at least 1 regular user via libc");
-
-    assert!(build_group_membership_polkit_args("alice", "wheel", false, 1).is_err());
-    assert!(build_group_membership_polkit_args("alice", "wheel", false, 2).is_ok());
-    assert!(build_group_membership_polkit_args("alice", "root", true, 2).is_err());
-    assert_eq!(
-        build_group_membership_polkit_args("alice", "video", true, 1).unwrap(),
-        ["usermod", "-aG", "video", "--", "alice"]
-    );
+fn users_wheel_guard_fprintd_pam_and_locale_vconsole() {
+    // Synthetic local identity only. A host service account must never
+    // count as a second administrator on a developer or CI machine.
+    let users = niridesk_config::accounts::LocalAccounts::parse(
+        "alice:x:1001:1001::/home/alice:/bin/sh\nservice:x:61200:1001::/var/lib/service:/bin/sh\n",
+        "alice:x:1001:\nwheel:x:998:alice,service\n",
+        "UID_MAX 65535\n",
+        "/bin/sh\n",
+        "passwd: files\ngroup: files\n",
+    )
+    .unwrap();
+    assert_eq!(users.users().len(), 1);
+    assert!(users.check("alice", "wheel", false).is_err());
+    assert!(users.check("alice", "root", true).is_err());
 
     let base = "#%PAM-1.0\nauth include system-auth\naccount include system-auth\n";
     let on = patch_pam_fprintd_text(base, true);

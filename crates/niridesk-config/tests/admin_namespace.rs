@@ -11,65 +11,17 @@ use niridesk_config::{
 use niridesk_fs::{effective_uid, transaction::Directory};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
+use std::process::Stdio;
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_niridesk-admin");
 const ACTOR: &str = "1234";
 
-struct Sandbox(PathBuf);
-
-impl Drop for Sandbox {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+mod common;
+use common::Sandbox;
 
 impl Sandbox {
-    fn new() -> Self {
-        assert_ne!(effective_uid(), 0, "run only as an ordinary user");
-        let dir = Path::new(PROGRAM)
-            .parent()
-            .unwrap()
-            .join(proof::new_nonce().unwrap());
-        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        let root = Self(dir);
-        for d in ["etc", "var/lib", "proc", "lib64", "usr/lib"] {
-            fs::create_dir_all(root.0.join(d)).unwrap();
-        }
-        // The supported x86_64 Arch ABI is deliberately small. The synthetic
-        // root contains no interpreters, package managers or mounted procfs.
-        for lib in ["libgcc_s.so.1", "libc.so.6", "ld-linux-x86-64.so.2"] {
-            fs::copy(
-                Path::new("/usr/lib").join(lib),
-                root.0.join("usr/lib").join(lib),
-            )
-            .unwrap();
-        }
-        std::os::unix::fs::symlink("usr/lib", root.0.join("lib")).unwrap();
-        fs::copy(
-            "/lib64/ld-linux-x86-64.so.2",
-            root.0.join("lib64/ld-linux-x86-64.so.2"),
-        )
-        .unwrap();
-        fs::copy(PROGRAM, root.0.join("admin")).unwrap();
-        root.seed("proc/modules", "pcspkr 16384 0 - Live 0x0\n");
-        root
-    }
-
-    fn seed(&self, relative: &str, body: &str) {
-        assert!(
-            Path::new(relative)
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)))
-        );
-        let path = self.0.join(relative);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, body).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
-    }
-
     fn path(&self, t: Target) -> PathBuf {
         self.0.join(t.path().strip_prefix('/').unwrap())
     }
@@ -104,24 +56,9 @@ impl Sandbox {
     }
 
     fn run(&self, req: &Request, actor: &str, payload: Option<&str>, submit: bool, code: i32) {
-        let mut child = Command::new("/usr/bin/timeout")
-            .env_clear()
-            .env("PKEXEC_UID", actor)
-            .args([
-                "-k",
-                "1s",
-                "10s",
-                "/usr/bin/unshare",
-                "--user",
-                "--map-root-user",
-                "--pid",
-                "--fork",
-                "--mount",
-                "--net",
-                "/usr/bin/chroot",
-            ])
-            .arg(&self.0)
-            .arg("/admin")
+        let mut child = self
+            .command(actor)
+            .arg("/helper")
             .args(req.arguments())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -195,7 +132,8 @@ impl Sandbox {
 #[test]
 #[ignore = "requires unprivileged user namespaces and an executable target directory"]
 fn isolated_admin_protocol() {
-    let fx = Sandbox::new();
+    let fx = Sandbox::new(PROGRAM);
+    fx.seed("proc/modules", "pcspkr 16384 0 - Live 0x0\n");
     fx.seed("etc/hosts", "127.0.0.1 localhost\n");
     fx.seed("etc/systemd/zram-generator.conf", "# manual main file\n");
     fx.seed(

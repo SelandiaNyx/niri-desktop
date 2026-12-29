@@ -21,7 +21,7 @@ is_release_binary_stale() {
     local package="${bin_name}" tree="" dep suffix
     case "${package}" in
         niridesk-scheduler) package=niridesk-process ;;
-        niridesk-admin) package=niridesk-config ;;
+        niridesk-admin|niridesk-accounts) package=niridesk-config ;;
     esac
     if [[ "${package}" =~ ^niridesk-[a-z0-9-]+$ ]] && command -v cargo >/dev/null 2>&1; then
         tree="$(timeout --kill-after=2s 6s cargo tree --manifest-path "${root}/Cargo.toml" \

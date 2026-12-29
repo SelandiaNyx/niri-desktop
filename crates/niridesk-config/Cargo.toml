@@ -1,5 +1,6 @@
 # Fixed configuration targets and their one-shot privileged writer.
-# The helper has no process runner, network, D-Bus or GUI dependency.
+# The file writer runs no subprocess. The isolated membership tool can
+# invoke only the fixed group utility. Neither needs a network or UI stack.
 [package]
 name = "niridesk-config"
 version.workspace = true
@@ -16,9 +17,14 @@ workspace = true
 name = "niridesk-admin"
 path = "src/admin/main.rs"
 
+[[bin]]
+name = "niridesk-accounts"
+path = "src/accounts_helper/main.rs"
+
 [dependencies]
 niridesk-fs = { workspace = true }
 rustix = { workspace = true, features = ["event", "process", "time"] }
 ring = { workspace = true }
+zeroize = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

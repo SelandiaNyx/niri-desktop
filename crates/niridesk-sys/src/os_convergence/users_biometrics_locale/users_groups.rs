@@ -1,244 +1,225 @@
-//! Pure-`libc` multi-user enumeration and allowlisted desktop group membership governance.
+//! Local account cards and verified, reversible supplemental memberships.
 //!
-//! - **What this file owns**:
-//!   - [`MANAGED_DESKTOP_GROUPS`] allowlist and [`ManagedUserAccount`] snapshot model.
-//!   - Mutex-guarded `libc::{setpwent,getpwent,endpwent}` + `getgrouplist` + `getgrgid_r`
-//!     enumeration (with `ERANGE` retry growth up to `MAX_GROUP_BUF_BYTES`).
-//!   - `wheel` last-administrator lockout guard and Polkit `usermod`/`gpasswd` mutation path.
-//! - **Explicitly does NOT own**: `fprintd` PAM governance (`fprintd_pam`), locale/vconsole files
-//!   (`locale_vconsole`), or login greeter configuration (`app_store_and_netsec`).
-//! - **Safety invariants**: Serializes `setpwent`/`getpwent`/`endpwent` with `PWENT_LOCK`, bounds
-//!   `getgrgid_r` buffer doubling, and refuses removing the final `wheel` administrator.
+//! Reads fixed public account files through niridesk-config. Every action
+//! binds UID, primary GID, target GID and starting revision. Only the
+//! installed dedicated helper can perform the final private-state checks.
+//! Never enumerate NSS, trust a caller-supplied admin count or pass through
+//! a free-form privileged command.
 
-use std::ffi::{CStr, CString};
-use std::ptr;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::path::Path;
+use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use niridesk_config::accounts::{
+    AUTH_TIMEOUT, LocalAccounts, MembershipRequest, authorization_tick, trusted_gpasswd,
+};
+pub use niridesk_config::accounts::{
+    AccountError, MANAGED_DESKTOP_GROUPS, ManagedUserAccount, Membership,
+};
 
-use crate::app_store_and_netsec::validate_posix_username;
-use crate::passkey::{has_control_or_bidi, is_bidi_or_format_char, sanitize_label_text};
-use crate::polkit::run_pkexec_sync;
-use crate::system_ops::SystemOpsError;
+use crate::polkit::{PkexecError, run_pkexec_strict_async, trusted_executable};
 
-use super::super::map_pkexec_err;
+#[cfg(test)]
+mod tests;
 
-/// Security-relevant desktop groups managed safely from Studio Domain 1.
-pub const MANAGED_DESKTOP_GROUPS: &[&str] = &[
-    "wheel", "input", "video", "audio", "render", "storage", "docker", "libvirt", "plugdev", "tss",
-];
-
-static PWENT_LOCK: Mutex<()> = Mutex::new(());
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ManagedUserAccount {
-    pub username: String,
-    pub uid: u32,
-    pub gid: u32,
-    pub gecos: String,
-    pub home: String,
-    pub shell: String,
-    pub groups: Vec<String>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupError {
+    Policy(AccountError),
+    MissingHelper,
+    Cancelled,
+    Denied,
+    Locked,
+    PrivateState,
+    TimedOut,
+    PartialChange,
+    Failed,
 }
 
-/// # Safety
-/// `p` must be either null or a valid pointer to a NUL-terminated C string that remains live for
-/// the duration of this call.
-unsafe fn cstr_lossy(p: *const libc::c_char) -> String {
-    if p.is_null() {
-        String::new()
-    } else {
-        // SAFETY: Caller guarantees non-null NUL-terminated C string from libc passwd/group buffer.
-        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+impl From<AccountError> for GroupError {
+    fn from(error: AccountError) -> Self {
+        Self::Policy(error)
     }
 }
 
-const MAX_GROUP_BUF_BYTES: usize = 1024 * 1024;
-const MAX_USER_GROUPS: libc::c_int = 4096;
-const MAX_MANAGED_USERS: usize = 1024;
-
-fn strip_control_and_bidi(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| !c.is_control() && !is_bidi_or_format_char(*c))
-        .collect()
+#[derive(Clone)]
+pub struct AccountsOverview {
+    actor: u32,
+    source: Arc<LocalAccounts>,
+    helper: Option<&'static str>,
 }
 
-pub(super) fn resolve_group_name_with_initial_cap(
-    gid: libc::gid_t,
-    initial_cap: usize,
-) -> Option<String> {
-    let mut cap = initial_cap.clamp(1, MAX_GROUP_BUF_BYTES);
-    loop {
-        let mut str_buf = vec![0 as libc::c_char; cap];
-        let mut grp = libc::group {
-            gr_name: ptr::null_mut(),
-            gr_passwd: ptr::null_mut(),
-            gr_gid: 0,
-            gr_mem: ptr::null_mut(),
-        };
-        let mut result: *mut libc::group = ptr::null_mut();
-        // SAFETY: Valid output struct, buffer, and pointer passed to reentrant `getgrgid_r`.
-        let r = unsafe {
-            libc::getgrgid_r(gid, &mut grp, str_buf.as_mut_ptr(), str_buf.len(), &mut result)
-        };
-        if r == libc::ERANGE {
-            let next = cap.checked_mul(2)?;
-            if next > MAX_GROUP_BUF_BYTES {
-                return None;
-            }
-            cap = next;
-            continue;
-        }
-        if r == 0 && !result.is_null() {
-            // SAFETY: `getgrgid_r` succeeded with non-null `result`, so `grp.gr_name` points to a
-            // valid NUL-terminated C string within `str_buf` (or NULL, which `cstr_lossy` handles).
-            let gname = unsafe { cstr_lossy(grp.gr_name) };
-            return (!gname.is_empty() && !has_control_or_bidi(&gname)).then_some(gname);
-        }
-        return None;
-    }
+#[derive(Clone)]
+pub struct GroupReview {
+    source: Arc<LocalAccounts>,
+    request: MembershipRequest,
+    helper: &'static str,
 }
 
-fn groups_for_user(name: &str, primary_gid: libc::gid_t) -> Vec<String> {
-    let Ok(cname) = CString::new(name) else {
-        return Vec::new();
-    };
-    let mut ngroups: libc::c_int = 64;
-    let mut gids = vec![0 as libc::gid_t; ngroups as usize];
-    // SAFETY: `cname` is valid NUL-terminated; `gids` holds `ngroups` elements.
-    let rc = unsafe { libc::getgrouplist(cname.as_ptr(), primary_gid, gids.as_mut_ptr(), &mut ngroups) };
-    if rc < 0 {
-        if ngroups <= 0 || ngroups > MAX_USER_GROUPS {
-            return Vec::new();
-        }
-        gids.resize(ngroups as usize, 0);
-        // SAFETY: Resized to bounded libc-reported required count.
-        let rc2 = unsafe { libc::getgrouplist(cname.as_ptr(), primary_gid, gids.as_mut_ptr(), &mut ngroups) };
-        if rc2 < 0 {
-            return Vec::new();
-        }
-    }
-    let count = ngroups.clamp(0, MAX_USER_GROUPS) as usize;
-    let mut out = Vec::new();
-    for &gid in gids.iter().take(count) {
-        if let Some(gname) = resolve_group_name_with_initial_cap(gid, 4096)
-            && !out.contains(&gname)
-        {
-            out.push(gname);
-        }
-    }
-    out.sort();
-    out
+pub struct GroupUpdate {
+    pub snapshot: AccountsOverview,
+    /// Session-only inverse. Never store membership or shadow data in a
+    /// history file. The inverse has the same guards as a normal change.
+    pub undo: Option<GroupReview>,
 }
 
-/// Enumerate all regular local users (`1000..65534`) and their supplementary groups purely via `libc`.
-pub fn list_regular_users_and_groups() -> Vec<ManagedUserAccount> {
-    let _guard = PWENT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut raw_users = Vec::new();
-    // SAFETY: Serialized by `PWENT_LOCK`; `endpwent()` always runs before returning.
-    unsafe {
-        libc::setpwent();
-        loop {
-            let pw = libc::getpwent();
-            if pw.is_null() {
-                break;
-            }
-            let entry = &*pw;
-            if (1000..65534).contains(&entry.pw_uid) && raw_users.len() < MAX_MANAGED_USERS {
-                let username = cstr_lossy(entry.pw_name);
-                if !username.is_empty() && !has_control_or_bidi(&username) {
-                    raw_users.push((
-                        username,
-                        entry.pw_uid,
-                        entry.pw_gid,
-                        sanitize_label_text(&cstr_lossy(entry.pw_gecos), 128),
-                        strip_control_and_bidi(&cstr_lossy(entry.pw_dir)),
-                        strip_control_and_bidi(&cstr_lossy(entry.pw_shell)),
-                    ));
-                }
-            }
-        }
-        libc::endpwent();
-    }
-    let mut out: Vec<ManagedUserAccount> = raw_users
+impl AccountsOverview {
+    /// Synchronous trusted reads. Studio dispatches this on a worker.
+    pub fn open() -> Result<Self, GroupError> {
+        let source = Arc::new(LocalAccounts::read()?);
+        let helper = [
+            "/usr/local/bin/niridesk-accounts",
+            "/usr/bin/niridesk-accounts",
+        ]
         .into_iter()
-        .map(|(username, uid, gid, gecos, home, shell)| {
-            let groups = groups_for_user(&username, gid);
-            ManagedUserAccount {
-                username,
-                uid,
-                gid,
-                gecos,
-                home,
-                shell,
-                groups,
-            }
+        .find(|path| trusted_executable(Path::new(path)))
+        .filter(|_| trusted_gpasswd());
+        Ok(Self {
+            actor: crate::fs_safe::real_uid(),
+            source,
+            helper,
         })
-        .collect();
-    out.sort_by_key(|u| u.uid);
-    out
-}
+    }
 
-/// Build validated Polkit arguments to add or remove a user from an allowlisted desktop group.
-/// Hard-refuses removing `wheel` if `current_wheel_admins <= 1` to prevent lockout.
-pub fn build_group_membership_polkit_args(
-    username: &str,
-    group: &str,
-    add: bool,
-    current_wheel_admins: usize,
-) -> Result<Vec<String>, SystemOpsError> {
-    let user = username.trim();
-    validate_posix_username(user)
-        .map_err(|e| SystemOpsError::Validation(e.to_string()))?;
-    let grp = group.trim();
-    if !MANAGED_DESKTOP_GROUPS.contains(&grp) {
-        return Err(SystemOpsError::PermissionDenied(format!(
-            "group '{grp}' is not in managed desktop allowlist"
-        )));
+    pub fn users(&self) -> &[ManagedUserAccount] {
+        self.source.users()
     }
-    if grp == "wheel" && !add && current_wheel_admins <= 1 {
-        return Err(SystemOpsError::PermissionDenied(
-            "cannot remove the last administrator from the wheel group".into(),
-        ));
+    pub fn helper_available(&self) -> bool {
+        self.helper.is_some()
     }
-    if add {
-        Ok(vec![
-            "usermod".to_string(),
-            "-aG".to_string(),
-            grp.to_string(),
-            "--".to_string(),
-            user.to_string(),
-        ])
-    } else {
-        Ok(vec![
-            "gpasswd".to_string(),
-            "-d".to_string(),
-            user.to_string(),
-            grp.to_string(),
-        ])
+
+    pub fn membership(&self, username: &str, group: &str) -> Result<Membership, GroupError> {
+        self.source.membership(username, group).map_err(Into::into)
+    }
+
+    pub fn check(&self, username: &str, group: &str, add: bool) -> Result<(), GroupError> {
+        self.review(username, group, add).map(|_| ())
+    }
+
+    pub fn review(
+        &self,
+        username: &str,
+        group: &str,
+        add: bool,
+    ) -> Result<GroupReview, GroupError> {
+        let request = self.source.prepare(username, group, add)?;
+        request.check_actor(&self.source, self.actor)?;
+        Ok(GroupReview {
+            source: Arc::clone(&self.source),
+            request,
+            helper: self.helper.ok_or(GroupError::MissingHelper)?,
+        })
     }
 }
 
-/// Add or remove `username` from allowlisted `group` via Polkit.
-pub fn set_user_group_membership_via_polkit(
-    username: &str,
-    group: &str,
-    add: bool,
-) -> Result<(), SystemOpsError> {
-    let users = list_regular_users_and_groups();
-    let wheel_admins = users
-        .iter()
-        .filter(|u| u.groups.iter().any(|g| g == "wheel"))
-        .count();
-    let args = build_group_membership_polkit_args(username, group, add, wheel_admins)?;
-    let out = run_pkexec_sync(&args, Duration::from_secs(20), "group membership update")
-        .map_err(map_pkexec_err)?;
-    if !out.status.success() {
-        return Err(SystemOpsError::CommandFailed(sanitize_label_text(
-            &String::from_utf8_lossy(&out.stderr),
-            256,
-        )));
+impl GroupReview {
+    pub fn username(&self) -> &str {
+        self.request.username()
     }
-    Ok(())
+    pub fn uid(&self) -> u32 {
+        self.request.uid()
+    }
+    pub fn group(&self) -> &str {
+        self.request.group()
+    }
+    pub fn gid(&self) -> u32 {
+        self.request.gid()
+    }
+    pub fn add(&self) -> bool {
+        self.request.add()
+    }
+
+    pub fn valid_for(&self, current: &AccountsOverview) -> bool {
+        current.helper == Some(self.helper)
+            && current.source == self.source
+            && self.request.validate(&current.source).is_ok()
+            && self
+                .request
+                .check_actor(&current.source, current.actor)
+                .is_ok()
+    }
+
+    fn arguments(&self, current: &AccountsOverview) -> Result<Vec<String>, GroupError> {
+        if !self.valid_for(current) {
+            return Err(AccountError::Changed.into());
+        }
+        let mut argv = vec![self.helper.to_owned()];
+        argv.extend(self.request.arguments());
+        argv.push(authorization_tick().to_string());
+        Ok(argv)
+    }
+
+    fn checked_result(self, current: AccountsOverview) -> Result<GroupUpdate, GroupError> {
+        self.request.verify(&self.source, &current.source)?;
+        let undo = current
+            .review(self.username(), self.group(), !self.add())
+            .ok();
+        Ok(GroupUpdate {
+            snapshot: current,
+            undo,
+        })
+    }
+
+    fn reconcile(
+        self,
+        command: Result<(), GroupError>,
+        after: Result<AccountsOverview, GroupError>,
+    ) -> Result<GroupUpdate, GroupError> {
+        let after = after.map_err(|_| GroupError::Policy(AccountError::Unverified))?;
+        if let Err(error) = command {
+            // Writing /etc/group and /etc/gshadow is not one atomic
+            // operation. Even an interrupted helper may have changed the
+            // public membership. Never offer an automatic rollback when
+            // private consistency has not been established.
+            if self.source != after.source {
+                if self.request.verify(&self.source, &after.source).is_ok() {
+                    return Err(GroupError::PartialChange);
+                }
+                return Err(AccountError::Unverified.into());
+            }
+            return Err(error);
+        }
+        self.checked_result(after)
+    }
+
+    /// Run after explicit confirmation. Authentication can take time.
+    /// Recheck in Studio before invoking pkexec and again inside the
+    /// helper. A process exit alone never counts as success.
+    pub async fn apply(self) -> Result<GroupUpdate, GroupError> {
+        let before = read_async().await?;
+        let argv = self.arguments(&before)?;
+        let command = run_pkexec_strict_async(&argv, AUTH_TIMEOUT, "account membership")
+            .await
+            .map(|_| ())
+            .map_err(classify);
+        self.reconcile(command, read_async().await)
+    }
+}
+
+async fn read_async() -> Result<AccountsOverview, GroupError> {
+    tokio::task::spawn_blocking(AccountsOverview::open)
+        .await
+        .unwrap_or(Err(GroupError::Policy(AccountError::Unreadable)))
+}
+
+/// The helper and Polkit report narrow exit codes. Never forward private
+/// diagnostics or a translated CLI error to the user interface.
+fn classify(error: PkexecError) -> GroupError {
+    match error {
+        PkexecError::Dismissed => GroupError::Cancelled,
+        PkexecError::NotFound => GroupError::MissingHelper,
+        PkexecError::AuthOrExecFailed(_) => GroupError::Denied,
+        PkexecError::TimedOut { .. } => GroupError::TimedOut,
+        PkexecError::CommandFailed { code, .. } => match code {
+            65 => AccountError::Changed.into(),
+            66 => GroupError::PrivateState,
+            67 => GroupError::Locked,
+            68 => AccountError::LastAdministrator.into(),
+            69 => GroupError::MissingHelper,
+            70 => GroupError::Denied,
+            71 => GroupError::TimedOut,
+            72 => AccountError::Unverified.into(),
+            74 => AccountError::OtherAdministratorRequired.into(),
+            _ => GroupError::Failed,
+        },
+        PkexecError::Io(_) => GroupError::Failed,
+    }
 }

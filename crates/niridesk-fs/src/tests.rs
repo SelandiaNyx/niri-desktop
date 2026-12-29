@@ -249,6 +249,21 @@ fn bounded_read_with_metadata_returns_fstat_and_rejects_symlinks_and_oversize() 
     assert_eq!(meta.len(), payload.len() as u64);
     assert_eq!(bytes, payload);
 
+    let mut buffer = [0; 16];
+    assert_eq!(buffer.len(), payload.len());
+    assert_eq!(
+        crate::read_exact_file_strict(&reg, &mut buffer)
+            .unwrap()
+            .len(),
+        meta.len()
+    );
+    assert_eq!(&buffer, payload);
+    for invalid in [&link, &base, &big] {
+        assert!(crate::read_exact_file_strict(invalid, &mut buffer).is_err());
+    }
+    assert!(crate::read_exact_file_strict(&reg, &mut [0; 17]).is_err());
+    assert!(crate::read_exact_file_strict(&reg, &mut [0; 15]).is_err());
+
     let (str_meta, text) = read_string_with_metadata_bounded_strict(&reg, 64, true).unwrap();
     assert_eq!(str_meta.len(), payload.len() as u64);
     assert_eq!(text, r#"{"title":"meta"}"#);

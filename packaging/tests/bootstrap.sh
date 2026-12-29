@@ -12,18 +12,19 @@ dm="${sys}/etc/systemd/system/display-manager.service"
 greetd="${sys}/usr/lib/systemd/system/greetd.service"
 scheduler="${sys}/usr/local/bin/niridesk-scheduler"
 admin="${sys}/usr/local/bin/niridesk-admin"
-admin_source="${tree}/target/release/niridesk-admin"
+accounts="${sys}/usr/local/bin/niridesk-accounts"
 mkdir -p -- "${tree}"/{tools/lib,target/release} "${dm%/*}" "${greetd%/*}" "${scheduler%/*}" \
     "${sys}/etc/greetd" "${sys}/etc/pam.d" "${sys}/etc/ufw"
 cp -- "${repo}/bootstrap.sh" "${tree}/"
 cp -- "${repo}"/tools/lib/{common,bootstrap-*}.sh "${tree}/tools/lib/"
 cp -R -- "${repo}/systemd" "${tree}/"
-for b in greeter scheduler admin; do
+for b in greeter scheduler admin accounts; do
     printf 'new %s\n' "${b}" > "${tree}/target/release/niridesk-${b}"
     chmod +x -- "${tree}/target/release/niridesk-${b}"
 done
 printf 'old scheduler\n' > "${scheduler}"
 printf 'old helper\n' > "${admin}"
+printf 'old account helper\n' > "${accounts}"
 printf 'custom login\n' > "${sys}/etc/greetd/config.toml"
 printf 'custom PAM\n' > "${sys}/etc/pam.d/greetd-greeter"
 printf 'service\n' > "${greetd}"
@@ -83,7 +84,8 @@ case "${cmd}" in
     sha256sum)
         [[ "$1" == -- && ( "${args[-1]}" == "${sys}"/*/.niridesk.* ||
             "${args[-1]}" == "${sys}/usr/local/bin/niridesk-scheduler" ||
-            "${args[-1]}" == "${sys}/usr/local/bin/niridesk-admin" ) ]] || exit 63
+            "${args[-1]}" == "${sys}/usr/local/bin/niridesk-admin" ||
+            "${args[-1]}" == "${sys}/usr/local/bin/niridesk-accounts" ) ]] || exit 63
         sha256sum < "${args[-1]}" ;;
     mv)
         if [[ "${FAIL_PHASE}" == concurrent && "${args[-1]}" == "${sys}/usr/local/bin/niridesk-scheduler" &&
@@ -168,17 +170,21 @@ expect_failure() {
     [[ "${rc}" == "${expected}" ]] || { cat -- "${fixture}/err" >&2; exit 1; }
 }
 
-# Catch partial builds before replacing either installed helper.
-mv -T -- "${admin_source}" "${fixture}/saved"
-expect_failure 1 default --yes
-ln -sT -- "${fixture}/saved" "${admin_source}"
-expect_failure 1 default --yes
-rm -- "${admin_source}"
-mv -T -- "${fixture}/saved" "${admin_source}"
-chmod 0644 -- "${admin_source}"
-expect_failure 1 default --yes
-chmod 0755 -- "${admin_source}"
-[[ "$(<"${scheduler}")" == 'old scheduler' && "$(<"${admin}")" == 'old helper' ]]
+# Catch partial builds before replacing any installed helper.
+for name in niridesk-scheduler niridesk-admin niridesk-accounts; do
+    file="${tree}/target/release/${name}"
+    mv -T -- "${file}" "${fixture}/saved"
+    expect_failure 1 default --yes
+    ln -sT -- "${fixture}/saved" "${file}"
+    expect_failure 1 default --yes
+    rm -- "${file}"
+    mv -T -- "${fixture}/saved" "${file}"
+    chmod 0644 -- "${file}"
+    expect_failure 1 default --yes
+    chmod 0755 -- "${file}"
+    [[ "$(<"${scheduler}")" == 'old scheduler' && "$(<"${admin}")" == 'old helper' &&
+        "$(<"${accounts}")" == 'old account helper' ]]
+done
 
 expect_failure 1 corrupt --yes
 [[ "$(<"${scheduler}")" == 'old scheduler' ]]
@@ -197,6 +203,8 @@ mv -T -- "${fixture}/saved-admin" "${admin}"
 simulate_bootstrap default --yes
 [[ "$(<"${admin}")" == 'new admin' && "$(stat -c %a -- "${admin}")" == 755 ]]
 grep -hFxq -- 'site edit' "${sys}"/var/backups/niridesk/*/usr/local/bin/niridesk-admin
+[[ "$(<"${accounts}")" == 'new accounts' && "$(stat -c %a -- "${accounts}")" == 755 ]]
+grep -hFxq -- 'old account helper' "${sys}"/var/backups/niridesk/*/usr/local/bin/niridesk-accounts
 # Existing bytes are insufficient evidence of correct permissions.
 chmod 0700 -- "${admin}"
 simulate_bootstrap default --no-greeter
@@ -205,6 +213,7 @@ simulate_bootstrap caps --yes
 grep -Fq -- '[installed] /usr/local/bin/niridesk-admin (mode 0755)' "${fixture}/out"
 simulate_bootstrap default --yes
 grep -Fq -- '[up-to-date] /usr/local/bin/niridesk-admin' "${fixture}/out"
+grep -Fq -- '[up-to-date] /usr/local/bin/niridesk-accounts' "${fixture}/out"
 [[ "$(<"${scheduler}")" == 'new scheduler' && "$(stat -c %a -- "${scheduler}")" == 755 ]]
 [[ "$(readlink -- "${dm}")" == original-manager.service && ! -e "${fixture}/activation" ]]
 [[ "$(<"${sys}/etc/greetd/config.toml")" == 'custom login' && ! -e "${sys}/usr/local/bin/niridesk-greeter" ]]

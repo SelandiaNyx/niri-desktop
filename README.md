@@ -45,10 +45,10 @@
 NiriDesk/
 ├── AGENTS.md              # 最高工程准则（规则 1 通用适配 / 规则 2 All-in-One Studio / 规则 3 模块化与隔离文档）
 ├── CHANGELOG.md           # 版本变更记录 (v0.2.0 / v0.1.0)
-├── crates/                # 18 个 Rust 2024 Crate，9 个桌面程序和 2 个按需授权的助手
+├── crates/                # 18 个 Rust 2024 Crate，9 个桌面程序和 3 个按需授权的助手
 │   ├── niridesk-fs/       # 可信用户与 XDG 路径、私有文件原子写入、Unix 套接字与临时工作区
 │   ├── niridesk-process/  # Linux 进程身份、信号与调度，另构建按需授权的 niridesk-scheduler
-│   ├── niridesk-config/   # 配置目标、语法与撤销记录，另构建 niridesk-admin
+│   ├── niridesk-config/   # 配置与账户校验，另构建 niridesk-admin 和 niridesk-accounts
 │   ├── niridesk-protocol/ # Shell、Stage 和壁纸服务的共享消息类型，不依赖异步运行时
 │   ├── niridesk-ipc/      # Shell 的 8 字节双编码帧、事件流与壁纸服务传输，兼容原消息类型导出
 │   ├── niridesk-design/   # 3 种几何原型 × 19 套 WCAG AAA 深浅预设、OKLab 展平 GTK 4.12 CSS、APCA 辅助、Wu+WSMeans 壁纸动态色场与共享 SHA-256 缓存、256 B std140 ThemeUniformBlock & StageUiResidencePolicy、光学中性霜环、单语文案校验与 writers/ 31 文件双极性同步器
@@ -209,7 +209,7 @@ NiriDesk/
 
 ```bash
 ./check.sh --config   # 校验 niri/config.kdl（含无本地文件全新克隆）& preview.kdl & workspaces.kdl & niri-greeter.kdl、FileChooser=gtk;、5/5 悬浮岛规则对等、155 条键位去重、8 条永久回归门禁（2,327 个 src .rs max 796 LoC / 1,880 prod max 500 LoC / 1,865 生产 0 unwrap/expect / 1,868 生产 0 无界 fs::read & 0 裸 thread::spawn / 297 unsafe 0 缺失 // SAFETY: / 10 活文档 0 断链 0 陈旧 / Zero-GTK / 0 Python / 0 libddcutil）、19 脚本 shellcheck 零警告、hostile-path systemd-analyze 及无损脚本自检矩阵
-./check.sh --tests    # 检查依赖边界、Clippy 和工作区测试，重建 Release 并审计 11 个二进制和 10 项自检（Studio 需图形会话）
+./check.sh --tests    # 检查依赖边界、Clippy 和工作区测试，重建 Release 并审计 12 个二进制和 11 项自检（Studio 需图形会话）
 ./check.sh            # 全量配置 + 编译测试 + 26 项核心运行 CLI 工具与 12 个官方运行包 + 当前活跃 Niri 会话健康检查
 ```
 

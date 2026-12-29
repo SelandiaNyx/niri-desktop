@@ -70,7 +70,7 @@ printf 'new-guard\n' > "$2"
 SH
 chmod +x -- "${tree}/tools/niri-render-guard.sh"
 
-for b in shell studio ctl lock wallpaperd stage greeter capture rgb scheduler admin; do
+for b in shell studio ctl lock wallpaperd stage greeter capture rgb scheduler admin accounts; do
     path="${tree}/target/release/niridesk-${b}"
     cat > "${path}" <<'SH'
 #!/usr/bin/env bash
@@ -120,7 +120,7 @@ ln -s -- '../old & missing portal' "${portal}"
 printf 'custom legacy unit\n' > "${cfg}/systemd/user/niridesk@.service"
 assert_no_user_helpers() {
     local name
-    for name in niridesk-scheduler niridesk-admin; do
+    for name in niridesk-scheduler niridesk-admin niridesk-accounts; do
         [[ ! -e "${XDG_BIN_HOME}/${name}" && ! -L "${XDG_BIN_HOME}/${name}" ]]
     done
 }
@@ -142,7 +142,7 @@ XDG_BIN_HOME="${tree}/target/release" expect_failure 1 install
 XDG_DATA_HOME=relative expect_failure 1 install
 expect_failure 57 install preflight
 [[ ! -e "${fixture}/log" ]]
-for name in niridesk-scheduler niridesk-admin; do
+for name in niridesk-scheduler niridesk-admin niridesk-accounts; do
     helper="${tree}/target/release/${name}"
     mv -T -- "${helper}" "${fixture}/helper"
     expect_failure 1 install
@@ -171,7 +171,7 @@ done
             *) exit 71 ;;
         esac
     }
-    for helper in niridesk-scheduler niridesk-admin; do
+    for helper in niridesk-scheduler niridesk-admin niridesk-accounts; do
         local_bin="${fixture}/local/${helper}"
         packaged="${fixture}/package/${helper}"
         status() { system_helper_status "${helper}" "${local_bin}" "${packaged}" > "${fixture}/report"; }
@@ -193,7 +193,7 @@ done
         if status; then exit 1; fi
     done
     grep -Fxq -- niridesk-process "${fixture}/dependencies"
-    grep -Fxq -- niridesk-config "${fixture}/dependencies"
+    [[ "$(grep -Fxc -- niridesk-config "${fixture}/dependencies")" == 2 ]]
 )
 # Simulate a user edit between verification and rename, with both existing
 # entries and missing destinations. Neither an exchange nor EXIT may erase it.

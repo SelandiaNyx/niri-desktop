@@ -1,11 +1,9 @@
-//! Pure-`libc` multi-user & group governance, `fprintd` biometric PAM integration, and
+//! Local multi-user & group governance, `fprintd` biometric PAM integration, and
 //! lossless `/etc/locale.conf` + `/etc/vconsole.conf` management.
 //!
 //! - **What this module owns**:
-//!   - `users_groups`: [`list_regular_users_and_groups`] via mutex-guarded
-//!     `libc::{setpwent,getpwent,endpwent}` + `getgrouplist` + `getgrgid_r` (zero `id`/`getent`
-//!     subprocess spawns), plus `wheel` last-admin lockout guard & Polkit `usermod`/`gpasswd`
-//!     membership toggling.
+//!   - `users_groups`: Local account snapshots, guarded supplemental-group
+//!     changes and verified session inverses via the dedicated helper.
 //!   - `fprintd_pam`: `fprintd` enrollment probe (`zbus`) & idempotent `pam_fprintd.so` PAM drop-in
 //!     patching.
 //!   - `locale_vconsole`: Lossless `/etc/locale.conf` & `/etc/vconsole.conf` read/render/Polkit
@@ -31,6 +29,6 @@ pub use locale_vconsole::{
     render_kv_conf_lossless, save_system_locale_vconsole_via_polkit,
 };
 pub use users_groups::{
-    MANAGED_DESKTOP_GROUPS, ManagedUserAccount, build_group_membership_polkit_args,
-    list_regular_users_and_groups, set_user_group_membership_via_polkit,
+    AccountError, AccountsOverview, GroupError, GroupReview, GroupUpdate,
+    MANAGED_DESKTOP_GROUPS, ManagedUserAccount, Membership,
 };

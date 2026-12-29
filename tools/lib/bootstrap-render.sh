@@ -338,8 +338,10 @@ print_bootstrap_plan() {
     printf '  XDG Dirs:         xdg-user-dirs-update\n'
 
     printf '\n%s==> %s\n' "${prefix}" "$(msg_tr 'Planned System-Level Templates & Services' '计划部署系统级模板与系统服务')"
-    printf '  [install 0755] /usr/local/bin/niridesk-scheduler <- target/release/niridesk-scheduler (root:root, no setuid)\n'
-    printf '  [install 0755] /usr/local/bin/niridesk-admin <- target/release/niridesk-admin (root:root, no setuid)\n'
+    local helper
+    for helper in niridesk-scheduler niridesk-admin niridesk-accounts; do
+        printf '  [install 0755] /usr/local/bin/%s <- target/release/%s (root:root, no setuid)\n' "${helper}" "${helper}"
+    done
     if "${no_greeter}"; then
         printf '  [keep]         Current login configuration (use --enable-greeter to select greetd)\n'
     else

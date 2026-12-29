@@ -136,17 +136,13 @@ pub fn atomic_write_after_check(
     ))
 }
 
-/// Read up to `max_bytes` along with the open file descriptor's `fstat` metadata from a regular
-/// file without blocking on FIFOs/devices or following symlinks (when `reject_symlink` is `true`).
-///
-/// Opens once with `O_NONBLOCK | (O_NOFOLLOW)` and inspects `file.metadata()` (`fstat`) on the
-/// open descriptor so there is zero TOCTOU window between metadata checks, returned metadata,
-/// and reading.
-pub fn read_bytes_with_metadata_bounded_strict(
+// Both readers pin the same descriptor before accepting type or length.
+// The exact-size reader adds a second fstat after filling its caller's buffer.
+fn open_bounded_regular(
     path: &Path,
     max_bytes: usize,
     reject_symlink: bool,
-) -> io::Result<(fs::Metadata, Vec<u8>)> {
+) -> io::Result<(File, fs::Metadata)> {
     let flags = libc::O_NONBLOCK | if reject_symlink { libc::O_NOFOLLOW } else { 0 };
     let file = OpenOptions::new()
         .read(true)
@@ -179,7 +175,44 @@ pub fn read_bytes_with_metadata_bounded_strict(
             ),
         ));
     }
+    Ok((file, meta))
+}
 
+/// Fill a caller-owned fixed-size buffer without allocating intermediate
+/// copies of sensitive material. Never follow a final link. The caller owns
+/// cleanup (including partially filled buffers on errors) and checks the
+/// returned descriptor identity against its previously accepted version.
+pub fn read_exact_file_strict(path: &Path, buffer: &mut [u8]) -> io::Result<fs::Metadata> {
+    let (mut file, before) = open_bounded_regular(path, buffer.len(), true)?;
+    if before.len() != buffer.len() as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected file size",
+        ));
+    }
+    file.read_exact(buffer)?;
+    let after = file.metadata()?;
+    if before.len() != after.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file size changed",
+        ));
+    }
+    Ok(after)
+}
+
+/// Read up to `max_bytes` along with the open file descriptor's `fstat` metadata from a regular
+/// file without blocking on FIFOs/devices or following symlinks (when `reject_symlink` is `true`).
+///
+/// Opens once with `O_NONBLOCK | (O_NOFOLLOW)` and inspects `file.metadata()` (`fstat`) on the
+/// open descriptor so there is zero TOCTOU window between metadata checks, returned metadata,
+/// and reading.
+pub fn read_bytes_with_metadata_bounded_strict(
+    path: &Path,
+    max_bytes: usize,
+    reject_symlink: bool,
+) -> io::Result<(fs::Metadata, Vec<u8>)> {
+    let (file, meta) = open_bounded_regular(path, max_bytes, reject_symlink)?;
     let initial_cap = usize::try_from(meta.len())
         .unwrap_or(max_bytes)
         .min(max_bytes)

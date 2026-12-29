@@ -2,7 +2,7 @@
 //! `locale_vconsole`).
 //!
 //! - **What this file owns**: Deterministic offline unit checks verifying
-//!   `MANAGED_DESKTOP_GROUPS` invariants, `getgrgid_r` `ERANGE` retry/clamping behavior,
+//!   `MANAGED_DESKTOP_GROUPS` invariants, local UID and group identity,
 //!   group-membership Polkit argument guards, idempotent `pam_fprintd.so` patching,
 //!   allowlisted PAM service rejection, lossless `KEY=VALUE` rendering/validation,
 //!   and bounded/Bidi-safe `locale.conf` + `vconsole.conf` parsing.
@@ -15,11 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::system_ops::SystemOpsError;
 
-use super::users_groups::resolve_group_name_with_initial_cap;
 use super::{
     FprintdPosture, MANAGED_DESKTOP_GROUPS, ManagedUserAccount, SystemLocaleConsole,
-    build_group_membership_polkit_args, configure_fprintd_pam_via_polkit,
-    list_regular_users_and_groups, patch_pam_fprintd_text, read_system_locale_vconsole_in,
+    configure_fprintd_pam_via_polkit, patch_pam_fprintd_text, read_system_locale_vconsole_in,
     render_kv_conf_lossless, save_system_locale_vconsole_via_polkit,
 };
 
@@ -104,142 +102,8 @@ fn managed_desktop_groups_invariants_const() {
     }
 }
 
-#[test]
-fn getgrgid_r_retries_and_clamps_across_initial_caps() {
-    // SAFETY: `libc::getgid()` is infallible and thread-safe.
-    let gid = unsafe { libc::getgid() };
-    let baseline = resolve_group_name_with_initial_cap(gid, 4096);
-    for cap in [0, 1, 2, 7, 64, usize::MAX] {
-        assert_eq!(
-            resolve_group_name_with_initial_cap(gid, cap),
-            baseline,
-            "cap={cap}"
-        );
-        assert_eq!(
-            resolve_group_name_with_initial_cap(0, cap).as_deref(),
-            Some("root"),
-            "root cap={cap}"
-        );
-    }
-
-    let high_gid = u32::MAX - 1;
-    assert_eq!(
-        resolve_group_name_with_initial_cap(high_gid, 0),
-        resolve_group_name_with_initial_cap(high_gid, 4096)
-    );
-}
-
-#[test]
-fn group_membership_args_cover_allowlist_trim_and_boundary_usernames() {
-    for &grp in MANAGED_DESKTOP_GROUPS {
-        let added = build_group_membership_polkit_args("alice", grp, true, 0);
-        assert!(matches!(
-            added,
-            Ok(ref args) if args == &["usermod", "-aG", grp, "--", "alice"]
-        ));
-
-        let removed = build_group_membership_polkit_args("alice", grp, false, 2);
-        assert!(matches!(
-            removed,
-            Ok(ref args) if args == &["gpasswd", "-d", "alice", grp]
-        ));
-
-        if grp != "wheel" {
-            let removed_zero = build_group_membership_polkit_args("alice", grp, false, 0);
-            assert!(matches!(
-                removed_zero,
-                Ok(ref args) if args == &["gpasswd", "-d", "alice", grp]
-            ));
-        }
-    }
-
-    let trimmed = build_group_membership_polkit_args("\t alice \n", "  video  ", false, 1);
-    assert!(matches!(
-        trimmed,
-        Ok(ref args) if args == &["gpasswd", "-d", "alice", "video"]
-    ));
-    assert!(matches!(
-        build_group_membership_polkit_args("alice", "audio\n", true, 1),
-        Ok(ref args) if args == &["usermod", "-aG", "audio", "--", "alice"]
-    ));
-
-    let max_user = "a".repeat(32);
-    for valid_user in ["a", max_user.as_str(), "alice_1-2.3", "_svc", "User0"] {
-        let res = build_group_membership_polkit_args(valid_user, "docker", true, 1);
-        assert!(matches!(
-            res,
-            Ok(ref args) if args == &["usermod", "-aG", "docker", "--", valid_user]
-        ));
-    }
-}
-
-#[test]
-fn group_membership_args_rejects_bad_users_groups_and_last_wheel_admin() {
-    for admins in [0, 1] {
-        assert!(matches!(
-            build_group_membership_polkit_args("alice", " wheel ", false, admins),
-            Err(SystemOpsError::PermissionDenied(_))
-        ));
-    }
-    for admins in [2, usize::MAX] {
-        assert!(matches!(
-            build_group_membership_polkit_args("alice", "wheel", false, admins),
-            Ok(ref args) if args == &["gpasswd", "-d", "alice", "wheel"]
-        ));
-    }
-    assert!(matches!(
-        build_group_membership_polkit_args("alice", "wheel", true, 0),
-        Ok(ref args) if args == &["usermod", "-aG", "wheel", "--", "alice"]
-    ));
-
-    for bad_group in [
-        "",
-        "   ",
-        "root",
-        "shadow",
-        "sudo",
-        "WHEEL",
-        "wheel,root",
-        "video;id",
-        "../wheel",
-        "docker\0",
-        "audio\nwheel",
-    ] {
-        assert!(
-            matches!(
-                build_group_membership_polkit_args("alice", bad_group, true, 2),
-                Err(SystemOpsError::PermissionDenied(_))
-            ),
-            "bad_group={bad_group:?}"
-        );
-    }
-
-    let overlong_user = "u".repeat(33);
-    for bad_user in [
-        "",
-        "   ",
-        overlong_user.as_str(),
-        "-alice",
-        ".",
-        "..",
-        "../root",
-        "alice:bob",
-        "alice\nbob",
-        "alice bob",
-        "alice\u{202E}",
-        "al/ice",
-        "alice@host",
-        "alice;id",
-    ] {
-        assert!(
-            matches!(
-                build_group_membership_polkit_args(bad_user, "video", true, 2),
-                Err(SystemOpsError::Validation(_))
-            ),
-            "bad_user={bad_user:?}"
-        );
-    }
-}
+// Local account policy, identity and rollback tests are next to the
+// implementation in users_groups/tests.rs. No host NSS calls are needed.
 
 #[test]
 fn patch_pam_fprintd_handles_ordering_idempotence_duplicates_and_crlf() {
@@ -573,12 +437,21 @@ fn serde_roundtrip_and_regular_users_invariants() {
         account
     );
 
-    let users = list_regular_users_and_groups();
+    let source = niridesk_config::accounts::LocalAccounts::parse(
+        "user_b:x:1002:1002::/home/user_b:/bin/sh\nuser_a:x:1001:1001::/home/user_a:/bin/sh\n",
+        "user_a:x:1001:\nuser_b:x:1002:\nvideo:x:984:user_a\n",
+        "",
+        "/bin/sh\n",
+        "passwd: files\ngroup: files\n",
+    )
+    .unwrap();
+    let users = source.users();
+    assert_eq!(users.len(), 2);
     for pair in users.windows(2) {
         assert!(pair[0].uid <= pair[1].uid);
     }
-    for u in &users {
-        assert!((1000..65534).contains(&u.uid));
+    for u in users {
+        assert!((1000..=60000).contains(&u.uid));
         assert!(!u.username.is_empty());
         assert!(!crate::passkey::has_control_or_bidi(&u.username));
         let mut sorted = u.groups.clone();
