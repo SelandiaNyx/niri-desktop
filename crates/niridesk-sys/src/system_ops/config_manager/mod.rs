@@ -86,6 +86,7 @@ mod document;
 pub mod login_power;
 mod operations;
 pub mod pacman_options;
+pub mod regional;
 pub mod scx_policy;
 mod validate;
 pub use document::ConfigDocument;

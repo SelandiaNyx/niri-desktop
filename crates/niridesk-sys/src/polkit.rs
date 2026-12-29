@@ -16,6 +16,7 @@ mod config;
 pub(crate) mod firewall;
 pub(crate) mod greeter;
 mod hostname;
+pub(crate) mod profile;
 mod sync_capture;
 mod trust;
 pub(crate) mod usb;

@@ -14,7 +14,7 @@ use niridesk_config::{
     login_power,
     pacman::{PackageSource, read_public},
     proof::{self, Operation, Request},
-    scx,
+    regional, scx,
 };
 use niridesk_fs::transaction::{Directory, Snapshot, Stamp};
 
@@ -99,6 +99,9 @@ impl Install<'_> {
         if let Some(backend) = scx::Backend::from_target(target) {
             return scx::read_public(&self.etc, rustix::process::getegid().as_raw(), backend)
                 .map(Some);
+        }
+        if matches!(target, SystemTarget::Locale | SystemTarget::Console) {
+            return regional::read_public(&self.etc, rustix::process::getegid().as_raw(), target);
         }
         if target == SystemTarget::LoginPower {
             return login_power::read_public(&self.etc, rustix::process::getegid().as_raw());
@@ -269,11 +272,23 @@ impl Install<'_> {
             )
             .map(Some)
         };
+        let regional_sources = || {
+            regional::Context::observe(
+                policy_root,
+                niridesk_fs::effective_uid(),
+                rustix::process::getegid().as_raw(),
+                target,
+            )
+        };
+        let regional = regional_sources();
         let scx = scheduler(current.as_ref())?;
         let login = policy(current.as_ref())?;
         let bluez = service(current.as_ref())?;
         let source = consumer(current.as_ref())?;
         let version = |image: Option<&Snapshot>| -> io::Result<String> {
+            if let Some(ctx) = &regional {
+                return Ok(ctx.version(image));
+            }
             if let Some(ctx) = &scx {
                 return Ok(ctx.version(image.ok_or_else(invalid)?));
             }
@@ -301,6 +316,10 @@ impl Install<'_> {
             return Err(changed());
         }
         target.validate(original, desired).map_err(|_| invalid())?;
+        if let Some(ctx) = &regional {
+            ctx.check(original, desired, req.operation)
+                .map_err(|_| invalid())?;
+        }
         if let Some(ctx) = &login {
             ctx.check(original, desired, req.operation)
                 .map_err(|_| invalid())?;
@@ -328,6 +347,7 @@ impl Install<'_> {
         if consumer(current.as_ref())? != source
             || service(current.as_ref())? != bluez
             || policy(current.as_ref())? != login
+            || regional_sources() != regional
             || scheduler(current.as_ref())? != scx
         {
             return Err(changed());
@@ -348,6 +368,7 @@ impl Install<'_> {
                     || consumer(value)? != source
                     || service(value)? != bluez
                     || policy(value)? != login
+                    || regional_sources() != regional
                     || scheduler(value)? != scx
                 {
                     return Err(changed());

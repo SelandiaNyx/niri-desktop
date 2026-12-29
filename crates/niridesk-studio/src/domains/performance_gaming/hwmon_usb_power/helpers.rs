@@ -1,18 +1,12 @@
-//! Shared types, thermal severity classifier, and Polkit error formatter for
-//! `performance_gaming::hwmon_usb_power` (and sibling `power_endurance_ui` / `wireless_battery`).
-//!
-//! - **What this file owns**: [`HwmonFilter`],
-//!   [`classify_temp_severity`], and
-//!   `format_polkit_err` (with canonical 17-char Bidi/control whitespace-first sanitization).
-//! - **Does NOT own**: GTK card builders (`hwmon_card.rs`, `usb_power_card.rs`, `usb_section.rs`,
-//!   `battery_section.rs`).
-//! - **Safety boundaries**: Pure formatting only.
+//! Pure hardware filter and thermal severity labels. Privileged controls
+//! translate typed outcomes in their individual cards, without forwarding
+//! helper status strings to the UI.
 
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{HwmonSensorReading, SensorCategory, SystemOpsError};
+use niridesk_sys::{HwmonSensorReading, SensorCategory};
 
-use crate::domains::{BadgeKind, sanitize::sanitize_error_text};
+use crate::domains::BadgeKind;
 
 /// UI filter category for `"perf-hwmon-matrix"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,33 +75,5 @@ pub fn classify_temp_severity(
         (BadgeKind::Warn, tr(loc, "温升注意", "Warm"), frac)
     } else {
         (BadgeKind::Ok, tr(loc, "正常", "Normal"), frac)
-    }
-}
-
-/// Maximum characters preserved from an untrusted Polkit error payload in toast/tooltip copy.
-const MAX_POLKIT_ERR_CHARS: usize = 200;
-
-pub(in crate::domains::performance_gaming) fn format_polkit_err(
-    err: &SystemOpsError,
-    cancel_zh: &'static str,
-    cancel_en: &'static str,
-    fail_zh: &'static str,
-    fail_en: &'static str,
-    loc: UiLocale,
-) -> String {
-    match err {
-        SystemOpsError::PermissionDenied(_) => tr(loc, cancel_zh, cancel_en).to_string(),
-        other => {
-            let detail = sanitize_error_text(&other.to_string(), MAX_POLKIT_ERR_CHARS);
-            let prefix = tr(loc, fail_zh, fail_en);
-            if detail.is_empty() {
-                prefix.to_string()
-            } else {
-                match loc {
-                    UiLocale::ZhCn => format!("{prefix}：{detail}"),
-                    UiLocale::EnUs => format!("{prefix}: {detail}"),
-                }
-            }
-        }
     }
 }

@@ -42,12 +42,18 @@ fn passive_power_screens_do_not_open_peripheral_readings() {
         ("BAT0", "Device"),
         ("BAT1", "unknown"),
         ("bt", "hid"),
+        ("input", "input"),
+        ("usb", "usb"),
+        ("power", "UPS"),
         ("missing", "absent"),
         ("corrupt", "bad"),
     ] {
         let p = battery(&dir.0, name);
         match condition {
-            "hid" => symlink("../../bus/hid", p.join("subsystem")).unwrap(),
+            "hid" | "input" | "usb" => {
+                symlink(format!("../../bus/{condition}"), p.join("subsystem")).unwrap()
+            }
+            "UPS" => fs::write(p.join("type"), "UPS").unwrap(),
             "absent" => fs::write(p.join("present"), "0").unwrap(),
             "bad" => fs::write(p.join("scope"), [0xff]).unwrap(),
             _ => fs::write(p.join("scope"), condition).unwrap(),
@@ -66,11 +72,12 @@ fn passive_power_screens_do_not_open_peripheral_readings() {
         }
     }
     let good = battery(&dir.0, "working");
+    fs::write(good.join("scope"), "System").unwrap();
     fs::write(good.join("capacity"), "75").unwrap();
     let mut buffer = [MaybeUninit::uninit(); 512];
     let mut events = inotify::Reader::new(watch, &mut buffer);
     assert_eq!(probe(&dir.0).unwrap().percent, 75);
-    assert_eq!(primary(&dir.0).unwrap().name, "working");
+    assert_eq!(batteries(&dir.0).0[0].name, "working");
     assert_eq!(external_online(&dir.0), None);
     assert!(matches!(events.next(), Err(rustix::io::Errno::WOULDBLOCK)));
     fs::read(dir.0.join("BAT0/status")).unwrap();
@@ -88,7 +95,8 @@ fn pinned_class_link_cannot_follow_a_swap_and_attribute_links_are_rejected() {
     fs::write(next.join("capacity"), "82").unwrap();
     let path = class.join("BAT");
     symlink(&first, &path).unwrap();
-    let pinned = primary(&class).unwrap();
+    fs::write(first.join("scope"), "System").unwrap();
+    let pinned = batteries(&class).0.pop().unwrap();
     fs::remove_file(&path).unwrap();
     symlink(&next, &path).unwrap();
     assert_eq!(fs::read(pinned.path().join("capacity")).unwrap(), b"17");

@@ -15,13 +15,25 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-struct KillOnDrop(Child);
+struct KillOnDrop(Option<Child>);
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
-        // Never wait unboundedly for a job stuck in the kernel. The
-        // single-use helper exits and the system reaper handles stragglers.
-        let _ = self.0.kill();
-        let _ = self.0.try_wait();
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        // A timeout in the long-lived desktop must neither block that
+        // worker forever nor leave an unreaped child behind. Successful
+        // replies have already reaped the process in the poll loop.
+        if child.try_wait().ok().flatten().is_none() {
+            let _ = child.kill();
+            if child.try_wait().ok().flatten().is_none() {
+                let _ = std::thread::Builder::new()
+                    .name("nd-reap".into())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+            }
+        }
     }
 }
 
@@ -53,20 +65,21 @@ fn drain(fd: &impl AsFd, data: &mut Vec<u8>, limit: usize) -> io::Result<bool> {
     }
 }
 
-/// The sole caller builds a fixed command. Probe pidfd support before
+/// Callers build only fixed commands. Probe pidfd support before
 /// launching even a read. Never use a shell or inherit broker pipes.
 pub(super) fn run(mut cmd: Command, limit: usize, budget: Duration) -> io::Result<Output> {
     let start = Instant::now();
     let _supported = pidfd_open(getpid(), PidfdFlags::empty())?;
-    let mut child = KillOnDrop(
+    let mut guard = KillOnDrop(Some(
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?,
-    );
-    let pid = pidfd_open(Pid::from_child(&child.0), PidfdFlags::empty())?;
-    let stdout = child.0.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
-    let stderr = child.0.stderr.take().ok_or(ErrorKind::BrokenPipe)?;
+    ));
+    let child = guard.0.as_mut().ok_or(ErrorKind::BrokenPipe)?;
+    let pid = pidfd_open(Pid::from_child(child), PidfdFlags::empty())?;
+    let stdout = child.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
+    let stderr = child.stderr.take().ok_or(ErrorKind::BrokenPipe)?;
     nonblock(&stdout)?;
     nonblock(&stderr)?;
     let mut out = Zeroizing::new(Vec::new());
@@ -100,10 +113,10 @@ pub(super) fn run(mut cmd: Command, limit: usize, budget: Duration) -> io::Resul
             err_done = drain(&stderr, &mut err, 4096)?;
         }
         if !exited {
-            exited = child.0.try_wait()?.is_some();
+            exited = child.try_wait()?.is_some();
         }
     }
-    let status = child.0.try_wait()?.ok_or(ErrorKind::WouldBlock)?;
+    let status = child.try_wait()?.ok_or(ErrorKind::WouldBlock)?;
     let text = std::str::from_utf8(&out).map_err(|_| ErrorKind::InvalidData)?;
     Ok(Output {
         status,

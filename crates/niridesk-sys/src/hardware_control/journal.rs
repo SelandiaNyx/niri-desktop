@@ -1,4 +1,4 @@
-//! Per-user runtime receipts for hardware settings. USB and battery
+//! Per-user runtime receipts for hardware settings. USB, battery and platform
 //! records share directory checks but use distinct roots. A user-side
 //! receipt is only a hint. The administrator separately verifies its
 //! root-owned journal, nonce and the current device before restoring.
@@ -11,26 +11,27 @@ use std::{
 };
 
 #[derive(Clone, Copy)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Usb,
     Charge,
+    Platform,
 }
 
 #[derive(Clone)]
-pub(super) struct Session {
+pub(crate) struct Session {
     root: PathBuf,
     kind: Kind,
     identity: (u64, u64),
 }
 
 impl Session {
-    pub(super) fn open(kind: Kind) -> io::Result<Self> {
+    pub(crate) fn open(kind: Kind) -> io::Result<Self> {
         let path = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", effective_uid())));
         Self::at(path, kind)
     }
-    pub(super) fn at(root: PathBuf, kind: Kind) -> io::Result<Self> {
+    pub(crate) fn at(root: PathBuf, kind: Kind) -> io::Result<Self> {
         let dir = Directory::open(&root, effective_uid())?;
         dir.require_private()?;
         Ok(Self {
@@ -39,7 +40,7 @@ impl Session {
             identity: dir.identity()?,
         })
     }
-    pub(super) fn journal(&self, scope: &str, create: bool) -> io::Result<Directory> {
+    pub(crate) fn journal(&self, scope: &str, create: bool) -> io::Result<Directory> {
         let root = Directory::open(&self.root, effective_uid())?;
         root.require_private()?;
         if root.identity()? != self.identity {
@@ -50,6 +51,7 @@ impl Session {
                 match self.kind {
                     Kind::Usb => "usb",
                     Kind::Charge => "charge",
+                    Kind::Platform => "platform",
                 }
                 .as_ref(),
                 create,
@@ -57,7 +59,7 @@ impl Session {
             )?
             .child(scope.as_ref(), create, true)
     }
-    pub(super) fn latest(&self, scope: &str, version: &str) -> io::Result<Option<Receipt>> {
+    pub(crate) fn latest(&self, scope: &str, version: &str) -> io::Result<Option<Receipt>> {
         let dir = match self.journal(scope, false) {
             Ok(dir) => dir,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),

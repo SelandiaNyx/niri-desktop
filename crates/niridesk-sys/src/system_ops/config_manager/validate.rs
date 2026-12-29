@@ -18,6 +18,7 @@ impl ConfigFilesManager {
         &self,
         doc: &ConfigDocument,
         content: Option<&str>,
+        undo: bool,
     ) -> Result<(), SystemOpsError> {
         let entry = doc.entry();
         if entry.read_only {
@@ -31,6 +32,21 @@ impl ConfigFilesManager {
         }
         if let Some(env) = &doc.0.environment {
             return env.validate_proposed(content);
+        }
+        if let Some(ctx) = &doc.0.regional {
+            if doc.content() == content {
+                return Ok(());
+            }
+            use niridesk_config::proof::Operation;
+            let op = if undo {
+                Operation::Undo
+            } else {
+                Operation::Save
+            };
+            return ctx
+                .check(doc.content(), content, op)
+                .map(|_| ())
+                .map_err(|e| SystemOpsError::Validation(e.to_string()));
         }
         if let Some(target) = doc.0.location.target {
             return target.validate(doc.content(), content).map_err(|err| {

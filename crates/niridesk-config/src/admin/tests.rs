@@ -14,6 +14,7 @@ mod greeter;
 mod login_power;
 mod camera;
 mod pacman_options;
+mod regional;
 mod scx;
 use super::install::Install;
 use niridesk_config::{

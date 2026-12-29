@@ -26,9 +26,9 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
         card_id: "appearance-users-bio-locale",
         zh: "用户权限、指纹与系统语言",
         en: "Accounts, Fingerprints & System Language",
-        sub_zh: "管理本机用户组和系统语言，检查指纹录入数量及本地验证规则",
-        sub_en: "Manage local groups and system language. Check fingerprint enrollment and local authentication rules",
-        kw: "users groups wheel fprintd fingerprint pam locale vconsole keymap font 多用户 用户组 指纹 系统语言",
+        sub_zh: "管理本机用户组，检查指纹与验证规则，设置系统语言、控制台键盘和字体",
+        sub_en: "Manage groups, check fingerprint and login rules, and review system language, console keyboard and font",
+        kw: "users groups wheel fprintd fingerprint pam locale vconsole keymap font console undo 多用户 用户组 指纹 系统语言 文本控制台 键盘布局 控制台字体 撤销",
     },
     StaticCardSpec {
         tab: StudioTab::PackagesSecurity,
@@ -87,10 +87,10 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
     StaticCardSpec {
         tab: StudioTab::PerformanceGaming,
         card_id: "perf-power-endurance",
-        zh: "功耗估算与精细续航策略",
-        en: "Power Telemetry & Endurance",
-        sub_zh: "直接读取内核 sysfs 估算整机功耗、电池健康与剩余续航，并持久化节能策略",
-        sub_en: "Read kernel sysfs directly for wattage, battery health, and runtime estimates, with persistent power tuning",
-        kw: "power battery endurance wattage aspm alpm epp platform_profile 功耗 续航 电池健康 节能策略",
+        zh: "电池续航与平台档位",
+        en: "Battery endurance & platform profiles",
+        sub_zh: "按需查看电池健康与实际功耗，按控制器切换或撤销平台档位",
+        sub_en: "Check battery health and sensor readings, change or restore a platform profile",
+        kw: "perf-power-endurance power battery endurance power tune wattage sensor firmware platform profile platform_profile ACPI ASPM SATA ALPM EPP 功耗 续航 电池健康 节能策略 平台档位 固件 控制器",
     },
 ];

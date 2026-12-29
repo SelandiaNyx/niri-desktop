@@ -2,11 +2,11 @@
 //!
 //! - **Owns**: Icon-only mute buttons/toggles (`MuteKind`, `mute_icon_name`, `mute_action_label`,
 //!   `sync_mute_button`, `build_mute_button`, `build_mute_toggle`), `build_icon_pill`,
-//!   `build_compact_dropdown`, `clear_list_after`, `build_list_note_row`, `append_row_caption`,
+//!   `clear_list_after`, `build_list_note_row`, `append_row_caption`,
 //!   and `set_switch_pointer`.
 //! - **Does NOT own**: Audio snapshot state, listener registries (see `shared_state.rs`), or
 //!   sub-tab workspace wiring (see `workspace.rs`).
-//! - **Design & width boundary**: Closed dropdown buttons and wrapping note rows explicitly bound
+//! - **Design & width boundary**: Wrapping note rows explicitly bound
 //!   natural width (`max_width_chars`) so long hardware/profile names never widen Studio past its
 //!   728px horizontal budget.
 
@@ -112,44 +112,6 @@ pub(in crate::domains) fn build_icon_pill(icon_name: &str, fallback: &str, toolt
     btn.update_property(&[gtk4::accessible::Property::Label(tooltip)]);
     set_pointer(&btn);
     btn
-}
-
-/// `DropDown` whose closed button ellipsizes long hardware/profile names at `max_chars` (so it never
-/// widens its row or the Studio window), while the popup list still shows every full label.
-pub(in crate::domains) fn build_compact_dropdown(labels: &[String], max_chars: i32) -> gtk4::DropDown {
-    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let dd = gtk4::DropDown::from_strings(&refs);
-    dd.set_valign(gtk4::Align::Center);
-
-    let make_factory = |ellipsize: bool| {
-        let factory = gtk4::SignalListItemFactory::new();
-        factory.connect_setup(move |_, obj| {
-            if let Some(item) = obj.downcast_ref::<gtk4::ListItem>() {
-                let lbl = gtk4::Label::new(None);
-                lbl.set_halign(gtk4::Align::Start);
-                lbl.set_xalign(0.0);
-                if ellipsize {
-                    lbl.set_ellipsize(pango::EllipsizeMode::End);
-                    lbl.set_width_chars(1);
-                    lbl.set_max_width_chars(max_chars.max(4));
-                }
-                item.set_child(Some(&lbl));
-            }
-        });
-        factory.connect_bind(|_, obj| {
-            if let Some(item) = obj.downcast_ref::<gtk4::ListItem>()
-                && let Some(str_obj) = item.item().and_downcast::<gtk4::StringObject>()
-                && let Some(lbl) = item.child().and_downcast::<gtk4::Label>()
-            {
-                lbl.set_text(&str_obj.string());
-            }
-        });
-        factory
-    };
-    dd.set_factory(Some(&make_factory(true)));
-    dd.set_list_factory(Some(&make_factory(false)));
-    set_pointer(&dd);
-    dd
 }
 
 /// Remove every child of a `.nd-list` after the first `keep` rows (e.g. preserve a pinned master

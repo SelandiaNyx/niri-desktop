@@ -1,5 +1,5 @@
 //! Unit tests for `os_convergence` covering media privacy, wakeup sources, accessibility,
-//! power endurance, rail layout probes, and related security/sanitization guards.
+//! rail layout probes, and related security/sanitization guards.
 
 use std::fs;
 
@@ -55,74 +55,6 @@ fn accessibility_presets_state_baseline_and_gtk_ini_patching() {
     let g4_after = fs::read_to_string(&gtk4).unwrap();
     assert!(g4_after.contains("gtk-enable-animations=0") && g4_after.contains("gtk-cursor-theme-size=48"));
     assert!(fs::read_to_string(niri_dir.join("conf/input.kdl")).unwrap().contains("xcursor-size 48"));
-}
-
-#[test]
-fn power_endurance_probes_energy_charge_desktop_d3cold_and_tmpfiles() {
-    let td = TempDirGuard::new("pwr-energy");
-    let sys = td.0.join("sys");
-    let proc = td.0.join("proc");
-    for rel in [
-        "class/power_supply/BAT0", "class/power_supply/AC", "class/hwmon/hwmon0",
-        "class/hwmon/hwmon1/device/power", "firmware/acpi", "module/pcie_aspm/parameters",
-        "class/scsi_host/host0", "devices/system/cpu/cpu0/cpufreq",
-    ] {
-        fs::create_dir_all(sys.join(rel)).unwrap();
-    }
-    fs::create_dir_all(proc.join("sys/kernel")).unwrap();
-    fs::write(sys.join("class/power_supply/AC/type"), "Mains\n").unwrap();
-    fs::write(sys.join("class/power_supply/AC/online"), "0\n").unwrap();
-    fs::write(sys.join("class/power_supply/BAT0/type"), "Battery\n").unwrap();
-    fs::write(sys.join("class/power_supply/BAT0/status"), "Discharging\n").unwrap();
-    fs::write(sys.join("class/power_supply/BAT0/capacity"), "50\n").unwrap();
-    fs::write(sys.join("class/power_supply/BAT0/energy_now"), "25000000\n").unwrap();
-    fs::write(sys.join("class/power_supply/BAT0/energy_full"), "50000000\n").unwrap();
-    fs::write(sys.join("class/power_supply/BAT0/energy_full_design"), "62500000\n").unwrap();
-    fs::write(sys.join("class/power_supply/BAT0/power_now"), "10000000\n").unwrap();
-    fs::write(sys.join("class/power_supply/BAT0/cycle_count"), "120\n").unwrap();
-    fs::write(sys.join("class/hwmon/hwmon0/name"), "coretemp\n").unwrap();
-    fs::write(sys.join("class/hwmon/hwmon0/power1_average"), "12000000\n").unwrap();
-    fs::write(sys.join("class/hwmon/hwmon1/name"), "amdgpu\n").unwrap();
-    fs::write(sys.join("class/hwmon/hwmon1/power1_input"), "99000000\n").unwrap();
-    fs::write(sys.join("class/hwmon/hwmon1/device/power/runtime_status"), "suspended\n").unwrap();
-    fs::write(sys.join("firmware/acpi/platform_profile"), "balanced\n").unwrap();
-    fs::write(sys.join("firmware/acpi/platform_profile_choices"), "low-power balanced performance\n").unwrap();
-    fs::write(sys.join("module/pcie_aspm/parameters/policy"), "[default] performance powersave\n").unwrap();
-    fs::write(sys.join("class/scsi_host/host0/link_power_management_policy"), "med_power_with_dipm\n").unwrap();
-    fs::write(sys.join("devices/system/cpu/cpu0/cpufreq/energy_performance_preference"), "balance_power\n").unwrap();
-    fs::write(proc.join("sys/kernel/nmi_watchdog"), "0\n").unwrap();
-
-    let snap = probe_power_endurance_in(&sys, &proc, &td.0.join("missing.conf"));
-    assert_eq!(snap.ac_online, Some(false));
-    let bat = snap.battery.expect("BAT0 present");
-    assert_eq!((bat.capacity_percent, bat.cycle_count, bat.estimated_minutes), (50, Some(120), Some(150)));
-    assert!((bat.power_watts.unwrap() - 10.0).abs() < 0.01);
-    assert!((bat.health_percent.unwrap() - 80.0).abs() < 0.1);
-    assert_eq!(snap.power_rails.len(), 1, "suspended dGPU hwmon must be skipped");
-    assert_eq!(snap.pcie_aspm_policy.as_deref(), Some("default"));
-    assert_eq!(snap.nmi_watchdog_enabled, Some(false));
-    assert!(validate_platform_profile("low-power", &snap.platform_profile_choices).is_ok());
-    assert!(validate_platform_profile("turbo;evil", &snap.platform_profile_choices).is_err());
-
-    let tf = render_power_tune_tmpfiles_conf(PowerSavingPreset::MaxEndurance, &sys);
-    assert!(tf.contains("powersupersave") && tf.contains("min_power") && tf.contains("energy_performance_preference"));
-
-    let td2 = TempDirGuard::new("pwr-charge");
-    let sys2 = td2.0.join("sys");
-    fs::create_dir_all(sys2.join("class/power_supply/BAT1")).unwrap();
-    fs::write(sys2.join("class/power_supply/BAT1/type"), "Battery\n").unwrap();
-    fs::write(sys2.join("class/power_supply/BAT1/status"), "Charging\n").unwrap();
-    fs::write(sys2.join("class/power_supply/BAT1/capacity"), "50\n").unwrap();
-    fs::write(sys2.join("class/power_supply/BAT1/voltage_now"), "12000000\n").unwrap();
-    fs::write(sys2.join("class/power_supply/BAT1/charge_now"), "2000000\n").unwrap();
-    fs::write(sys2.join("class/power_supply/BAT1/charge_full"), "4000000\n").unwrap();
-    fs::write(sys2.join("class/power_supply/BAT1/current_now"), "2000000\n").unwrap();
-    let b2 = probe_power_endurance_in(&sys2, &proc, &td2.0.join("missing.conf")).battery.expect("BAT1 present");
-    assert_eq!(b2.estimated_minutes, Some(60));
-    assert!((b2.power_watts.unwrap() - 24.0).abs() < 0.01);
-
-    let td3 = TempDirGuard::new("pwr-desktop");
-    assert!(probe_power_endurance_in(&td3.0.join("sys"), &proc, &td3.0.join("missing.conf")).battery.is_none());
 }
 
 #[test]
@@ -259,26 +191,6 @@ fn os_conv_security_bidi_utf8_nonfinite_and_traversal_guards() {
     let mics = scan_alsa_capture_in(&asound, &proc_dir);
     assert_eq!(mics.len(), 1);
     assert_eq!(mics[0].comm, "recapp");
-
-    let sys = td.0.join("pwr/sys");
-    let proc_pwr = td.0.join("pwr/proc");
-    fs::create_dir_all(sys.join("class/power_supply/BAT0")).unwrap();
-    fs::create_dir_all(sys.join("class/hwmon/hwmon0")).unwrap();
-    fs::write(sys.join("class/power_supply/BAT0/type"), "Battery\n").unwrap();
-    fs::write(sys.join("class/power_supply/BAT0/status"), "Discharging\n").unwrap();
-    for k in ["voltage_now", "charge_now", "charge_full", "charge_full_design", "current_now"] {
-        fs::write(sys.join(format!("class/power_supply/BAT0/{k}")), "1e305\n").unwrap();
-    }
-    fs::write(sys.join("class/hwmon/hwmon0/name"), "cpu\u{202E}pkg\t\n").unwrap();
-    fs::write(sys.join("class/hwmon/hwmon0/power1_average"), "15000000\n").unwrap();
-    let psnap = probe_power_endurance_in(&sys, &proc_pwr, &td.0.join("missing.conf"));
-    let bat = psnap.battery.expect("BAT0 present");
-    assert!(bat.energy_now_wh.is_none() && bat.energy_full_wh.is_none() && bat.energy_design_wh.is_none());
-    assert!(bat.power_watts.is_none() && bat.health_percent.is_none() && bat.estimated_minutes.is_none());
-    assert_eq!(psnap.power_rails[0].label, "cpupkg");
-
-    fs::write(sys.join("class/power_supply/BAT0/energy_now"), "-5000000\n").unwrap();
-    assert!(probe_power_endurance_in(&sys, &proc_pwr, &td.0.join("missing.conf")).battery.unwrap().energy_now_wh.is_none());
 
     let (acpi, partial) = parse_proc_acpi_wakeup("XHC\u{202E}\tS3\t*enabled\tpci:../../../../etc\nGLAN\tS4\tnot_enabled\tpci:0000:00:1f.6\n");
     assert!(partial);

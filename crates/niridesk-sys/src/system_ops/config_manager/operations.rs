@@ -44,7 +44,7 @@ impl ConfigFilesManager {
         proposed: &str,
     ) -> Result<(), SystemOpsError> {
         let file = self.open_document(spec_id)?;
-        self.validate(&file, Some(proposed)).await
+        self.validate(&file, Some(proposed), false).await
     }
 
     /// Run before a review dialog on a worker. An expensive external syntax
@@ -54,23 +54,24 @@ impl ConfigFilesManager {
         file: &ConfigDocument,
         proposed: &str,
     ) -> Result<(), SystemOpsError> {
-        self.review(file, Some(proposed)).await
+        self.review(file, Some(proposed), false).await
     }
 
     pub async fn validate_undo_document(
         &self,
         file: &ConfigDocument,
     ) -> Result<(), SystemOpsError> {
-        self.review(file, Self::inverse(file)?).await
+        self.review(file, Self::inverse(file)?, true).await
     }
 
     async fn review(
         &self,
         file: &ConfigDocument,
         desired: Option<&str>,
+        undo: bool,
     ) -> Result<(), SystemOpsError> {
         file.check(&self.open_document(&file.entry().id)?)?;
-        self.validate(file, desired).await?;
+        self.validate(file, desired, undo).await?;
         file.check(&self.open_document(&file.entry().id)?)
     }
 

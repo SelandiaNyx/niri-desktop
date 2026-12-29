@@ -1,24 +1,23 @@
 //! Pure-Rust unit tests for `performance_gaming::hwmon_usb_power`: single-language copy purity,
 //! `HwmonFilter` category/RPM matrix, `classify_temp_severity` ULP/non-finite/extreme bounds, and
-//! `format_polkit_err` canonical 17 Bidi/invisible + 65 C0/DEL/C1 + Unicode whitespace sanitization.
+//! Canonical 17 Bidi/invisible + 65 C0/DEL/C1 + Unicode whitespace sanitization.
 //!
 //! - **What this file owns**: Headless, deterministic assertions for `HwmonFilter`,
-//!   `classify_temp_severity`, `format_polkit_err`, `SensorCategory` labels,
+//!   `classify_temp_severity`, `SensorCategory` labels,
 //!   and static UI copy across `hwmon_card`, `usb_power_card`, `battery_section`, and `usb_section`.
 //! - **Does NOT own**: Live GTK widget rendering, sysfs reads, or Polkit invocations.
 //! - **Constraints**: Zero GTK display init, zero `env::set_var`, zero hardcoded host paths.
 
 use std::collections::HashSet;
-use std::io;
 
 use niridesk_design::{tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{HwmonSensorReading, SensorCategory, SystemOpsError};
+use niridesk_sys::{HwmonSensorReading, SensorCategory};
 
 use crate::domains::BadgeKind;
-use crate::domains::sanitize::is_bidi_or_invisible_format;
+use crate::domains::sanitize::{is_bidi_or_invisible_format, sanitize_error_text};
 
-use super::helpers::{HwmonFilter, classify_temp_severity, format_polkit_err};
+use super::helpers::{HwmonFilter, classify_temp_severity};
 
 type SeverityExpect = (BadgeKind, &'static str, &'static str);
 type SeverityCase = (f32, SensorCategory, BadgeKind, &'static str, &'static str, f64);
@@ -346,152 +345,38 @@ fn classify_temp_severity_guards_non_finite_and_extreme_floats() {
 }
 
 #[test]
-fn format_polkit_err_permission_denied_ignores_hostile_payloads() {
-    let mut hostile = String::new();
-    hostile.extend(ALL_17_BIDI_CHARS);
-    hostile.extend(all_65_control_chars());
-    hostile.extend(ALL_25_UNICODE_WHITESPACE);
-    hostile.push_str(&"x".repeat(500));
-
-    let cancel_zh = "已取消 Polkit 授权，策略未变更。";
-    let cancel_en = "Polkit authentication cancelled; policy unchanged.";
-    for payload in ["", "   ", hostile.as_str()] {
-        let err = SystemOpsError::PermissionDenied(payload.to_string());
-        assert_eq!(
-            format_polkit_err(&err, cancel_zh, cancel_en, "操作失败", "Failed", UiLocale::ZhCn),
-            cancel_zh
-        );
-        assert_eq!(
-            format_polkit_err(&err, cancel_zh, cancel_en, "操作失败", "Failed", UiLocale::EnUs),
-            cancel_en
-        );
-    }
-
-    // `std::io::ErrorKind::PermissionDenied` is wrapped as `SystemOpsError::Io`, NOT
-    // `SystemOpsError::PermissionDenied`, so it uses the failure prefix + sanitized detail.
-    let io_denied = SystemOpsError::Io(io::Error::new(io::ErrorKind::PermissionDenied, "denied"));
-    let msg_en = format_polkit_err(
-        &io_denied,
-        cancel_zh,
-        cancel_en,
-        "操作失败",
-        "Failed",
-        UiLocale::EnUs,
-    );
-    assert!(msg_en.starts_with("Failed: "), "got {msg_en:?}");
-    assert!(msg_en.contains("denied"), "got {msg_en:?}");
-}
-
-#[test]
-fn format_polkit_err_sanitizes_17_bidi_65_controls_and_25_unicode_whitespace() {
+fn error_sanitization_covers_all_controls_bidi_and_unicode_whitespace() {
     let mut hostile = String::from("alpha");
     hostile.extend(ALL_17_BIDI_CHARS);
     hostile.push_str("beta");
-    for ch in all_65_control_chars() {
-        hostile.push(ch);
-    }
+    hostile.extend(all_65_control_chars());
     hostile.push_str("gamma");
-    for ws in ALL_25_UNICODE_WHITESPACE {
-        hostile.push(ws);
-    }
+    hostile.extend(ALL_25_UNICODE_WHITESPACE);
     hostile.push_str("delta");
-
-    let err = SystemOpsError::CommandFailed(hostile);
-    let zh = format_polkit_err(
-        &err,
-        "已取消",
-        "Cancelled",
-        "应用电源策略失败",
-        "Failed applying power policy",
-        UiLocale::ZhCn,
-    );
-    let en = format_polkit_err(
-        &err,
-        "已取消",
-        "Cancelled",
-        "应用电源策略失败",
-        "Failed applying power policy",
-        UiLocale::EnUs,
-    );
-
-    assert!(zh.starts_with("应用电源策略失败："), "got {zh:?}");
-    assert!(en.starts_with("Failed applying power policy: "), "got {en:?}");
-    for out in [&zh, &en] {
-        assert!(
-            !out.chars()
-                .any(|ch| ch.is_control() || is_bidi_or_invisible_format(ch)),
-            "leaked control/bidi char in {out:?}"
-        );
-        assert!(out.contains("alphabeta"), "bidi/non-ws controls must strip cleanly: {out:?}");
-        assert!(out.contains("gamma delta"), "unicode whitespace must separate tokens: {out:?}");
-        assert!(!out.contains("  "), "whitespace must collapse to single space: {out:?}");
-    }
-
-    // NOTE: In `helpers.rs:128`, `if detail.is_empty()` is currently unreachable for all
-    // `SystemOpsError` variants because `thiserror` always prepends a non-empty label such as
-    // `"command failed: "` or `"validation error: "`, which sanitizes to `"command failed:"`.
-    let empty_err = SystemOpsError::CommandFailed(String::new());
-    let empty_en = format_polkit_err(&empty_err, "已取消", "Cancelled", "失败", "Failed", UiLocale::EnUs);
-    assert_eq!(empty_en, "Failed: command failed:");
-
-    let invisible_only = SystemOpsError::Validation(
-        ALL_17_BIDI_CHARS
-            .into_iter()
-            .chain(all_65_control_chars())
-            .chain(ALL_25_UNICODE_WHITESPACE)
-            .collect(),
-    );
-    let inv_zh = format_polkit_err(&invisible_only, "已取消", "Cancelled", "失败", "Failed", UiLocale::ZhCn);
-    assert_eq!(inv_zh, "失败：validation error:");
+    assert_eq!(sanitize_error_text(&hostile, 200), "alphabeta gamma delta");
 }
 
 #[test]
-fn format_polkit_err_enforces_200_char_detail_cap_and_utf8_boundaries() {
-    // `"command failed: "` is 16 chars -> 184 payload chars hits the exact 200-char ceiling.
-    let prefix_en = "Failed: ";
-    let exact_184 = "a".repeat(184);
-    let exact_out = format_polkit_err(
-        &SystemOpsError::CommandFailed(exact_184),
-        "已取消",
-        "Cancelled",
-        "失败",
-        "Failed",
-        UiLocale::EnUs,
-    );
-    let exact_detail = exact_out.strip_prefix(prefix_en).expect("prefix present");
-    assert_eq!(exact_detail.chars().count(), 200);
-    assert!(!exact_detail.ends_with('…'));
+fn controls_and_invisible_only_messages_are_empty() {
+    let raw = ALL_17_BIDI_CHARS
+        .into_iter()
+        .chain(all_65_control_chars())
+        .chain(ALL_25_UNICODE_WHITESPACE)
+        .collect::<String>();
+    for details in ["", " ", &raw] {
+        assert!(sanitize_error_text(details, 200).is_empty());
+    }
+}
 
-    // 185 payload chars triggers truncation to 200 scalars ending in `'…'`.
-    let over_185 = "b".repeat(185);
-    let over_out = format_polkit_err(
-        &SystemOpsError::CommandFailed(over_185),
-        "已取消",
-        "Cancelled",
-        "失败",
-        "Failed",
-        UiLocale::EnUs,
-    );
-    let over_detail = over_out.strip_prefix(prefix_en).expect("prefix present");
-    assert_eq!(over_detail.chars().count(), 200);
-    assert!(over_detail.ends_with('…'));
-
-    // CJK (3-byte UTF-8), emoji (4-byte UTF-8), and spaced words never split scalars or leave `" …"`.
+#[test]
+fn error_sanitization_respects_utf8_boundaries_and_exact_caps() {
+    assert_eq!(sanitize_error_text(&"v".repeat(200), 200), "v".repeat(200));
+    assert_eq!(sanitize_error_text(&"v".repeat(201), 200), format!("{}…", "v".repeat(199)));
     for unit in ["错误 ", "🧪", "e\u{0301}", "👨\u{200D}👩\u{200D}👧\u{200D}👦"] {
-        let payload = unit.repeat(220);
-        let out = format_polkit_err(
-            &SystemOpsError::Validation(payload),
-            "已取消",
-            "Cancelled",
-            "失败",
-            "Failed",
-            UiLocale::ZhCn,
-        );
-        let detail = out.strip_prefix("失败：").expect("zh prefix present");
-        assert!(detail.chars().count() <= 200, "cap exceeded for {unit:?}: {detail:?}");
-        assert!(detail.ends_with('…'), "expected ellipsis for {unit:?}: {detail:?}");
-        assert!(!detail.ends_with(" …"), "space before ellipsis for {unit:?}: {detail:?}");
-        // ZWJ (U+200D) is one of the canonical 17 invisible chars and must be stripped.
-        assert!(!detail.contains('\u{200D}'), "ZWJ leaked for {unit:?}");
+        let detail = sanitize_error_text(&unit.repeat(220), 200);
+        assert!(detail.chars().count() <= 200);
+        assert!(detail.ends_with('…'));
+        assert!(!detail.ends_with(" …"));
+        assert!(!detail.contains('\u{200D}'));
     }
 }

@@ -58,7 +58,7 @@ impl ConfigFilesManager {
             return Err(denied());
         }
         doc.check(&self.open_reviewed(id)?)?;
-        self.validate(doc, desired).await?;
+        self.validate(doc, desired, undo).await?;
         if doc.content() == desired {
             return self.unchanged(doc);
         }
@@ -92,6 +92,7 @@ impl ConfigFilesManager {
         // unavailable archive must never make a committed change retryable.
         if doc.0.bluetooth.is_none()
             && doc.0.login.is_none()
+            && doc.0.regional.is_none()
             && doc.0.scx.is_none()
             && let Some(original) = doc.content()
             && create_config_backup_bytes(&self.backups_root, id, original.as_bytes()).is_err()

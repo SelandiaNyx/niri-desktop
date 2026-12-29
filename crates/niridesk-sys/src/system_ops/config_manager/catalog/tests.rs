@@ -24,14 +24,14 @@ static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const EXPECTED_NIRI_STATIC_COUNT: usize = 14;
 const EXPECTED_APP_STATIC_COUNT: usize = 18;
-const EXPECTED_ETC_STATIC_COUNT: usize = 15;
+const EXPECTED_ETC_STATIC_COUNT: usize = 17;
 const EXPECTED_TOTAL_STATIC_COUNT: usize =
     EXPECTED_NIRI_STATIC_COUNT + EXPECTED_APP_STATIC_COUNT + EXPECTED_ETC_STATIC_COUNT;
 
 const _: () = {
     assert!(MAX_DYNAMIC_ETC_ENTRIES_PER_DIR > 0);
     assert!(MAX_DYNAMIC_ETC_SCAN_ITEMS >= MAX_DYNAMIC_ETC_ENTRIES_PER_DIR);
-    assert!(EXPECTED_TOTAL_STATIC_COUNT == 47);
+    assert!(EXPECTED_TOTAL_STATIC_COUNT == 49);
 };
 
 struct TempCatalogFixture {
@@ -162,13 +162,23 @@ fn catalog_static_entries_have_exact_counts_unique_ids_and_bilingual_fields() {
     const {
         assert!(EXPECTED_NIRI_STATIC_COUNT == 14);
         assert!(EXPECTED_APP_STATIC_COUNT == 18);
-        assert!(EXPECTED_ETC_STATIC_COUNT == 15);
+        assert!(EXPECTED_ETC_STATIC_COUNT == 17);
     }
 
     let fx = TempCatalogFixture::new("static");
     let cat = fx.manager().catalog();
 
     assert_eq!(cat.len(), EXPECTED_TOTAL_STATIC_COUNT);
+    for (id, leaf) in [
+        ("etc.locale_conf", "locale.conf"),
+        ("etc.vconsole", "vconsole.conf"),
+    ] {
+        let item = find_entry(&cat, id).unwrap();
+        assert_eq!(item.path, fx.etc_dir.join(leaf));
+        assert!(!item.read_only && item.requires_polkit);
+        let target = niridesk_config::SystemTarget::from_id(id).unwrap();
+        assert_eq!(target.path(), format!("/etc/{leaf}"));
+    }
 
     let mut seen_ids = HashSet::with_capacity(cat.len());
     let mut seen_paths = HashSet::with_capacity(cat.len());

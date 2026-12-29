@@ -6,6 +6,9 @@
 mod container;
 pub(super) mod firewall;
 mod manager;
+// Keep the process primitive private to each crate. The library exposes
+// only closed typed policies, never a generic program launcher.
+#[path = "../../bounded_command.rs"]
 mod process;
 #[cfg(test)]
 mod tests;

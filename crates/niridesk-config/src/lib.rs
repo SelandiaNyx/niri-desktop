@@ -6,6 +6,8 @@
 pub mod accounts;
 pub mod bluez;
 pub mod boot;
+// Fixed tools are selected inside each domain. Callers never control argv.
+mod bounded_command;
 pub mod camera;
 pub mod charge;
 pub mod coredump;
@@ -17,8 +19,11 @@ pub mod kernel_modules;
 pub mod login_power;
 pub mod memory;
 pub mod pacman;
+pub mod power_policy;
 pub mod privacy;
+pub mod profile;
 pub mod proof;
+pub mod regional;
 pub mod scx;
 pub mod services;
 mod sysfs;

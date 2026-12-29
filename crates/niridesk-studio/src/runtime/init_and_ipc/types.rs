@@ -165,3 +165,20 @@ pub struct StudioServices {
     pub wallpaper_ctrl: Arc<tokio::sync::Mutex<WallpaperBackendController>>,
     pub niri_root_config: PathBuf,
 }
+
+#[cfg(test)]
+impl StudioRuntime {
+    /// Exercise the normal mapped controls with a file manager rooted in
+    /// a disposable tree. Keep all other services in preview mode. An
+    /// alternate etc directory also disables elevation inside the manager.
+    pub(crate) fn with_config_fixture(mut self, root: &std::path::Path) -> Self {
+        assert!(self.read_only_mode && root.is_absolute() && root.parent().is_some());
+        Arc::make_mut(&mut self.services).config_mgr = Arc::new(
+            ConfigFilesManager::new(root.join("niri"), root.join("cfg"), root.join("history"))
+                .with_home_dir(root.join("home"))
+                .with_etc_root(root.join("etc")),
+        );
+        self.read_only_mode = false;
+        self
+    }
+}

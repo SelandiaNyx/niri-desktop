@@ -20,6 +20,8 @@ pub enum SystemTarget {
     ScxLoader,
     ScxLoaderLegacy,
     CameraBlock,
+    Locale,
+    Console,
 }
 
 use SystemTarget::*;
@@ -39,6 +41,8 @@ pub const SYSTEM_TARGETS: &[SystemTarget] = &[
     ScxLoader,
     ScxLoaderLegacy,
     CameraBlock,
+    Locale,
+    Console,
 ];
 
 impl SystemTarget {
@@ -64,6 +68,8 @@ impl SystemTarget {
             VirtualMemory => "etc.sysctl_studio",
             HugePages => "etc.thp_madvise",
             CameraBlock => "etc.camera_uvc_block",
+            Locale => "etc.locale_conf",
+            Console => "etc.vconsole",
         }
     }
 
@@ -83,6 +89,8 @@ impl SystemTarget {
             VirtualMemory => "/etc/sysctl.d/99-niridesk-studio.conf",
             HugePages => "/etc/tmpfiles.d/99-niridesk-thp-madvise.conf",
             CameraBlock => crate::camera::PATH,
+            Locale => "/etc/locale.conf",
+            Console => "/etc/vconsole.conf",
         }
     }
 
@@ -103,6 +111,7 @@ impl SystemTarget {
             ModulesLoad | Blacklist => kernel_modules::MAX_DROPIN_BYTES,
             VirtualMemory | HugePages => 64 * 1024,
             CameraBlock => crate::camera::MAX_BYTES,
+            Locale | Console => crate::regional::LIMIT,
         }
     }
 
@@ -135,6 +144,7 @@ impl SystemTarget {
             ModulesLoad => kernel_modules::validate_load(before, after),
             Blacklist => kernel_modules::validate_blacklist(before, after),
             CameraBlock => crate::camera::validate(before, after),
+            Locale | Console => crate::regional::validate_change(self, before, after),
             ZramDropin | VirtualMemory | HugePages => {
                 for text in [before, after].into_iter().flatten() {
                     match self {

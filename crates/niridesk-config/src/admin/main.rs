@@ -11,6 +11,7 @@ mod greeter;
 mod hardware;
 mod install;
 mod live;
+mod profile;
 mod services;
 #[cfg(test)]
 mod tests;
@@ -89,6 +90,15 @@ fn run(args: &[String]) -> io::Result<()> {
         let body = channel::receive_parts(request.operation, niridesk_config::charge::LIMIT)?;
         return channel::confirm(&charge::execute(&request, actor, body)?);
     }
+    if args
+        .first()
+        .is_some_and(|v| v == niridesk_config::profile::VERSION)
+    {
+        let request =
+            niridesk_config::profile::Request::parse(args).ok_or(io::ErrorKind::InvalidInput)?;
+        let body = channel::receive_parts(request.operation, niridesk_config::profile::LIMIT)?;
+        return channel::confirm(&profile::execute(&request, actor, body)?);
+    }
     let request = Request::parse(args).ok_or(io::ErrorKind::InvalidInput)?;
     let body = channel::receive(&request)?;
     let installed = install::execute(&request, actor, body)?;
@@ -110,6 +120,7 @@ fn main() -> ExitCode {
             && LiveRequest::parse(&[]).is_none()
             && niridesk_config::usb::Request::parse(&[]).is_none()
             && niridesk_config::charge::Request::parse(&[]).is_none()
+            && niridesk_config::profile::Request::parse(&[]).is_none()
             && coredump::token(&[]).is_none()
             && niridesk_config::greeter::Request::parse(&[]).is_none()
             && niridesk_config::services::Request::parse(&[]).is_none()

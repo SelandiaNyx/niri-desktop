@@ -5,7 +5,7 @@
 
 pub mod charge;
 mod hwmon_sensors;
-mod journal;
+pub(crate) mod journal;
 mod maintenance;
 mod power_probe;
 pub mod supply;

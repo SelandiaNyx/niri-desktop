@@ -3,13 +3,11 @@
 //! - **What this file owns**: Verifying the exact group allowlist and privilege warnings,
 //!   canonical 17 Unicode Bidi / 65 C0+C1 control-char / 19 non-control Unicode whitespace
 //!   (1 ASCII + 18 non-ASCII) sanitization, overflow/saturation and truncation boundaries,
-//!   `trigger_refresh` weak-slot lifecycle, and bilingual `zh_CN`/`en_US` confirmation, summary,
-//!   and toast copy hygiene.
+//!   `trigger_refresh` weak-slot lifecycle, and bilingual `zh_CN`/`en_US` confirmation and summary copy.
 //! - **Does NOT own**: Live GTK widget tests, D-Bus `fprintd` probes, or Polkit execution.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::fmt;
 use std::rc::Rc;
 
 use niridesk_design::{UiLocale as DesignLocale, validate_single_language_copy};
@@ -17,14 +15,12 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::os_convergence::FprintdPosture;
 
 use super::fprintd_section::format_fprintd_summary;
-use super::locale_section::format_locale_failed_toast;
 use super::sanitize::{
-    EMPTY_FIELD_FALLBACK, MAX_ERROR_CHARS, MAX_GROUP_CHARS, MAX_SHELL_CHARS,
-    MAX_USERNAME_CHARS, format_error_toast, sanitize_display_text, sanitize_field_or_fallback,
+    EMPTY_FIELD_FALLBACK, MAX_GROUP_CHARS, MAX_SHELL_CHARS, MAX_USERNAME_CHARS,
+    sanitize_display_text, sanitize_field_or_fallback,
 };
 use super::users_section::{
-    CURATED_GROUPS, format_group_confirm_body,
-    format_shell_subtitle, format_user_row_title,
+    CURATED_GROUPS, format_group_confirm_body, format_shell_subtitle, format_user_row_title,
 };
 use super::{RefreshSlot, trigger_refresh};
 
@@ -47,14 +43,6 @@ const BOTH_LOCALES: [(UiLocale, DesignLocale); 2] = [
     (UiLocale::ZhCn, DesignLocale::ZhCn),
     (UiLocale::EnUs, DesignLocale::EnUs),
 ];
-
-struct RawDisplay<'a>(&'a str);
-
-impl fmt::Display for RawDisplay<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
-    }
-}
 
 fn contains_cjk(s: &str) -> bool {
     s.chars().any(|c| {
@@ -144,7 +132,8 @@ fn group_confirm_body_matches_exact_bilingual_copy_and_truncates() {
 
     for (ipc_loc, des_loc) in BOTH_LOCALES {
         for add in [true, false] {
-            let msg = format_group_confirm_body(ipc_loc, EMPTY_FIELD_FALLBACK, EMPTY_FIELD_FALLBACK, add);
+            let msg =
+                format_group_confirm_body(ipc_loc, EMPTY_FIELD_FALLBACK, EMPTY_FIELD_FALLBACK, add);
             assert_eq!(validate_single_language_copy(des_loc, &msg), Ok(()));
             assert!(!has_control_or_bidi(&msg));
         }
@@ -160,7 +149,12 @@ fn group_confirm_body_matches_exact_bilingual_copy_and_truncates() {
 
     // Empty, whitespace-only, all-17-Bidi, and control-only identifiers fall back cleanly.
     let all_17: String = CANONICAL_17_BIDI.into_iter().collect();
-    for bad in ["", "   \t\r\n\u{0085}\u{00A0}\u{3000}", all_17.as_str(), "\x00\x07\x1b\x7f"] {
+    for bad in [
+        "",
+        "   \t\r\n\u{0085}\u{00A0}\u{3000}",
+        all_17.as_str(),
+        "\x00\x07\x1b\x7f",
+    ] {
         assert_eq!(
             format_group_confirm_body(UiLocale::EnUs, bad, bad, true),
             format!("Add user {EMPTY_FIELD_FALLBACK} to group {EMPTY_FIELD_FALLBACK}?")
@@ -262,7 +256,6 @@ fn fprintd_summary_covers_all_states_in_both_locales() {
             Ok(())
         );
     }
-
 }
 
 #[test]
@@ -299,7 +292,11 @@ fn sanitize_strips_all_17_bidi_65_controls_and_unicode_whitespace() {
         ctrl_count += 1;
         let s = format!("x{ch}y");
         let expected = if ch.is_whitespace() { "x y" } else { "xy" };
-        assert_eq!(sanitize_display_text(&s, 64), expected, "control U+{code:04X}");
+        assert_eq!(
+            sanitize_display_text(&s, 64),
+            expected,
+            "control U+{code:04X}"
+        );
         assert_eq!(
             sanitize_field_or_fallback(&ch.to_string(), 64),
             EMPTY_FIELD_FALLBACK,
@@ -324,7 +321,8 @@ fn sanitize_strips_all_17_bidi_65_controls_and_unicode_whitespace() {
         );
     }
 
-    let hostile = format!("  \u{202E}alice\r\n\t\u{0085}\u{00A0}\u{3000}{all_17}smith\x00\x07\x1b  ");
+    let hostile =
+        format!("  \u{202E}alice\r\n\t\u{0085}\u{00A0}\u{3000}{all_17}smith\x00\x07\x1b  ");
     assert_eq!(sanitize_display_text(&hostile, 64), "alice smith");
 
     // Zero, 1-char, exact-fit, space-before-ellipsis, CJK, emoji, and `usize::MAX` saturation.
@@ -345,7 +343,7 @@ fn sanitize_strips_all_17_bidi_65_controls_and_unicode_whitespace() {
 }
 
 #[test]
-fn user_row_dialogs_and_error_toasts_sanitize_hostile_inputs_and_caps() {
+fn user_row_dialogs_sanitize_hostile_inputs_and_caps() {
     assert_eq!(format_user_row_title("alice", 0), "alice (UID 0)");
     assert_eq!(
         format_user_row_title("alice", u32::MAX),
@@ -376,99 +374,24 @@ fn user_row_dialogs_and_error_toasts_sanitize_hostile_inputs_and_caps() {
         assert_eq!(format_shell_subtitle(invis), None);
     }
     let exact_shell = format!("/{}", "a".repeat(MAX_SHELL_CHARS - 1));
-    assert_eq!(format_shell_subtitle(&exact_shell), Some(exact_shell.clone()));
+    assert_eq!(
+        format_shell_subtitle(&exact_shell),
+        Some(exact_shell.clone())
+    );
     let long_shell = format!("{exact_shell}z");
     let truncated_shell = format_shell_subtitle(&long_shell).expect("truncated shell");
     assert_eq!(truncated_shell.chars().count(), MAX_SHELL_CHARS);
     assert!(truncated_shell.ends_with('…'));
 
     assert_eq!(
-        format_group_confirm_body(UiLocale::ZhCn, "\u{202E}bob\n\u{200B}", "wh\u{2060}eel", true),
+        format_group_confirm_body(
+            UiLocale::ZhCn,
+            "\u{202E}bob\n\u{200B}",
+            "wh\u{2060}eel",
+            true
+        ),
         "确认将账户 bob 加入用户组 wheel？"
     );
-    assert_eq!(
-        format_error_toast(
-            UiLocale::EnUs,
-            "更新用户组权限失败",
-            "Failed updating group membership",
-            &RawDisplay("denied\r\n\u{202E}now"),
-        ),
-        "Failed updating group membership: denied now"
-    );
-    assert_eq!(
-        format_error_toast(
-            UiLocale::ZhCn,
-            "更新用户组权限失败",
-            "Failed updating group membership",
-            &RawDisplay("   \t\u{200B}"),
-        ),
-        "更新用户组权限失败：未知错误"
-    );
-    assert_eq!(
-        format_locale_failed_toast(UiLocale::ZhCn, &RawDisplay("\u{2066}\x1b\u{FEFF}")),
-        "保存系统语言与 TTY 配置失败：未知错误"
-    );
-    assert_eq!(
-        format_locale_failed_toast(UiLocale::EnUs, &RawDisplay("\u{2066}\x1b\u{FEFF}")),
-        "Failed saving locale.conf and vconsole.conf: unknown error"
-    );
-    assert_eq!(
-        format_locale_failed_toast(UiLocale::EnUs, &RawDisplay("bad\u{0085}lang\x07\u{202E}!")),
-        "Failed saving locale.conf and vconsole.conf: bad lang!"
-    );
-
-    // Direct `format_error_toast` coverage including exact cap, +1, trailing-space trim, and emoji.
-    assert_eq!(
-        format_error_toast(UiLocale::ZhCn, "前缀", "Prefix", &RawDisplay("")),
-        "前缀：未知错误"
-    );
-    assert_eq!(
-        format_error_toast(UiLocale::EnUs, "前缀", "Prefix", &RawDisplay("\u{202E}\t\x00")),
-        "Prefix: unknown error"
-    );
-    let spaced_over = format!("{}    overflow", "x".repeat(MAX_ERROR_CHARS - 2));
-    let spaced_rendered =
-        format_error_toast(UiLocale::EnUs, "前缀", "Prefix", &RawDisplay(&spaced_over));
-    let spaced_detail = spaced_rendered
-        .strip_prefix("Prefix: ")
-        .unwrap_or_default();
-    assert!(spaced_detail.chars().count() <= MAX_ERROR_CHARS);
-    assert!(spaced_detail.ends_with('…'));
-    assert!(!spaced_detail.ends_with(" …"));
-
-    let exact_err = "e".repeat(MAX_ERROR_CHARS);
-    assert_eq!(
-        format_error_toast(
-            UiLocale::EnUs,
-            "更新用户组权限失败",
-            "Failed updating group membership",
-            &RawDisplay(&exact_err),
-        ),
-        format!("Failed updating group membership: {exact_err}")
-    );
-    let long_err = "e".repeat(MAX_ERROR_CHARS + 40);
-    let rendered = format_error_toast(
-            UiLocale::EnUs,
-            "更新用户组权限失败",
-            "Failed updating group membership",
-            &RawDisplay(&long_err),
-        );
-    let detail = rendered
-        .strip_prefix("Failed updating group membership: ")
-        .unwrap_or_default();
-    assert_eq!(detail.chars().count(), MAX_ERROR_CHARS);
-    assert!(detail.ends_with('…'));
-    assert!(!detail.ends_with(" …"));
-
-    let emoji_err = "💥".repeat(MAX_ERROR_CHARS + 5);
-    let emoji_rendered = format_locale_failed_toast(UiLocale::EnUs, &RawDisplay(&emoji_err));
-    assert!(!contains_cjk(&emoji_rendered));
-    assert!(!has_control_or_bidi(&emoji_rendered));
-    let emoji_detail = emoji_rendered
-        .strip_prefix("Failed saving locale.conf and vconsole.conf: ")
-        .unwrap_or_default();
-    assert_eq!(emoji_detail.chars().count(), MAX_ERROR_CHARS);
-    assert!(emoji_detail.ends_with('…'));
 }
 
 #[test]

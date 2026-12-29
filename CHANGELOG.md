@@ -5,6 +5,11 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### System language, console and platform controls
+
+- Review the installed language, console keymap or font before saving one change. Share file revisions and undo with the raw editor. Preserve unrelated regional and desktop settings.
+- Show battery estimates and sensor readings on request. Review one firmware controller at a time, check for active power managers, verify the new profile and support a checked undo. Retire the broad startup tuning writer.
+
 ### Scene review and portable settings
 
 - Route scene shortcuts to a Studio review. Track each confirmed setting and leave manual changes in place during recovery.

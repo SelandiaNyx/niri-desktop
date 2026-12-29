@@ -41,8 +41,9 @@ mod workspace;
 #[cfg(test)]
 mod tests;
 
+pub(super) use super::widgets_kit::build_compact_dropdown;
 pub(super) use row_helpers::{
-    MuteKind, append_row_caption, build_compact_dropdown, build_icon_pill, build_list_note_row,
+    MuteKind, append_row_caption, build_icon_pill, build_list_note_row,
     build_mute_button, build_mute_toggle, clear_list_after, set_switch_pointer, sync_mute_button,
 };
 pub(super) use shared_state::{

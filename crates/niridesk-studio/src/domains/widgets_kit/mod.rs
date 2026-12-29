@@ -21,6 +21,7 @@
 //! - Zero `.unwrap()` / `.expect()` calls, zero `unsafe` blocks, and zero strong GTK/`Rc` cycles.
 
 mod badges_dialogs;
+mod compact_dropdown;
 mod icons_text;
 mod layout_frames;
 mod section_cards;
@@ -29,6 +30,7 @@ mod section_cards;
 mod tests;
 
 pub use badges_dialogs::{BadgeKind, confirm_action, confirm_destructive, set_badge_state};
+pub(super) use compact_dropdown::build_compact_dropdown;
 pub use icons_text::{app_icon_widget, configure_ellipsize, safe_icon, set_pointer};
 pub use layout_frames::{
     DomainFrame, STUDIO_CLAMP_MAX_PX, STUDIO_CLAMP_TIGHTEN_PX, build_domain_frame,

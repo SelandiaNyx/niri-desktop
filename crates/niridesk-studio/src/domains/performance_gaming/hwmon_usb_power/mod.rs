@@ -2,8 +2,7 @@
 //! Connection Power Policy, Laptop Battery Charge Thresholds, and `logind` Power/Lid Policy.
 //!
 //! - **What this module owns**: Thin re-export facade joining:
-//!   1. `helpers`: `HwmonFilter`, `classify_temp_severity`, and `format_polkit_err` (reused by `power_endurance_ui` and
-//!      `wireless_battery`).
+//!   1. `helpers`: `HwmonFilter` and `classify_temp_severity`.
 //!   2. `hwmon_card`: Card `"perf-hwmon-matrix"` (sub-tab `"sensors"`).
 //!   3. `usb_section`: USB and ACPI snapshots on request, separate runtime USB policies.
 //!   4. `battery_section`: explicit charge limit review, verification and undo.
@@ -25,7 +24,6 @@ mod tests;
 mod usb_power_card;
 pub(super) mod usb_section;
 
-pub(super) use helpers::format_polkit_err;
 pub use helpers::{HwmonFilter, classify_temp_severity};
 pub use hwmon_card::build_hwmon_matrix_card;
 pub use usb_power_card::build_usb_power_card;

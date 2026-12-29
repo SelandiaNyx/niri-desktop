@@ -1,7 +1,7 @@
 //! Card assembly and async snapshot refresh for `"appearance-users-bio-locale"`.
 //!
 //! - **What this file owns**: [`build_users_biometrics_card`], composing `users_section`,
-//!   `fprintd_section`, and `locale_section`, driving the background `tokio::join!` probe, and
+//!   `fprintd_section`, and `locale_section`, keeping all three refresh paths independent, and
 //!   clearing the refresh callback on `card.connect_destroy`.
 //! - **Explicitly does NOT own**: Individual row widgets, confirmation dialogs, or pure text
 //!   formatting (`formatters.rs`).
@@ -14,10 +14,7 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::os_convergence::{
-    FprintdPosture, SystemLocaleConsole,
-    probe_fprintd_posture, read_system_locale_vconsole,
-};
+use niridesk_sys::os_convergence::{FprintdPosture, probe_fprintd_posture};
 
 use crate::domains::{
     DomainCoordinator, build_list, build_section_card, confirm_action, make_pill_button,
@@ -28,29 +25,7 @@ use niridesk_sys::passkey::inspect_fingerprint_enrollment;
 use super::fprintd_section::{format_fprintd_summary, populate_fprintd_section};
 use super::locale_section::build_locale_section;
 use super::users_section::build_users_section;
-use super::{RefreshSlot, trigger_refresh};
-
-struct UsersBioSnapshot {
-    fprintd: FprintdPosture,
-    locale_console: SystemLocaleConsole,
-}
-
-/// A confirmation belongs to the card that opened it, and to exactly one
-/// snapshot. A second confirmation cannot reuse that snapshot after a refresh.
-fn inspection_ticket(
-    read_only: bool,
-    opening_generation: u64,
-    generation: u64,
-    observed: u64,
-    latest: &Cell<u64>,
-) -> Option<u64> {
-    if read_only || opening_generation != generation || observed == 0 || observed != latest.get() {
-        return None;
-    }
-    let ticket = observed.checked_add(1)?;
-    latest.set(ticket);
-    Some(ticket)
-}
+use super::{RefreshSlot, inspection_ticket, trigger_refresh};
 
 /// Build Domain 1 card `"appearance-users-bio-locale"`.
 pub(in crate::domains::appearance) fn build_users_biometrics_card(
@@ -66,8 +41,8 @@ pub(in crate::domains::appearance) fn build_users_biometrics_card(
         ),
         Some(tr(
             loc,
-            "管理本机用户组和系统语言，检查指纹录入数量及本地验证规则。",
-            "Manage local groups and system language. Check fingerprint enrollment and local authentication rules.",
+            "管理本机用户组，检查指纹与验证规则，设置系统语言、控制台键盘和字体。",
+            "Manage groups, check fingerprint and login rules, and review system language, console keyboard and font.",
         )),
     );
 
@@ -101,21 +76,18 @@ pub(in crate::domains::appearance) fn build_users_biometrics_card(
     let last = Rc::new(RefCell::new(FprintdPosture::default()));
 
     let refresh_slot: RefreshSlot = Rc::new(RefCell::new(None));
-    let locale_ui = build_locale_section(runtime, coord, loc, Rc::downgrade(&refresh_slot));
+    let locale_ui = build_locale_section(runtime, coord, loc);
 
     body.append(&users_list);
     body.append(&fp_summary);
     body.append(&fp_list);
-    body.append(&locale_ui.disclosure);
+    body.append(&locale_ui);
 
     let do_refresh: Rc<dyn Fn()> = {
         let rt = runtime.clone();
         let cd = coord.clone();
         let fps_w = fp_summary.downgrade();
         let fpl_w = fp_list.downgrade();
-        let le_w = locale_ui.lang_entry.downgrade();
-        let ke_w = locale_ui.keymap_entry.downgrade();
-        let fe_w = locale_ui.font_entry.downgrade();
         let ro = runtime.read_only_mode;
         let state = last.clone();
         let version = latest.clone();
@@ -137,45 +109,19 @@ pub(in crate::domains::appearance) fn build_users_biometrics_card(
             refresh_users();
             let fps_d = fps_w.clone();
             let fpl_d = fpl_w.clone();
-            let le_d = le_w.clone();
-            let ke_d = ke_w.clone();
-            let fe_d = fe_w.clone();
-            cd.spawn_scoped(
-                &rt,
-                async move {
-                    let (base, fp) = tokio::join!(
-                        tokio::task::spawn_blocking(read_system_locale_vconsole),
-                        probe_fprintd_posture(),
-                    );
-                    let locale_console = base.unwrap_or_default();
-                    UsersBioSnapshot {
-                        fprintd: fp,
-                        locale_console,
-                    }
-                },
-                move |snap| {
-                    if current.get() != ticket {
-                        return;
-                    }
-                    *cached.borrow_mut() = snap.fprintd.clone();
-                    if let Some(button) = manual.upgrade() {
-                        button.set_sensitive(true);
-                    }
-                    let (Some(fps), Some(fpl), Some(le), Some(ke), Some(fe)) = (
-                        fps_d.upgrade(),
-                        fpl_d.upgrade(),
-                        le_d.upgrade(),
-                        ke_d.upgrade(),
-                        fe_d.upgrade(),
-                    ) else {
-                        return;
-                    };
-                    populate_fprintd_section(&fps, &fpl, &snap.fprintd, loc);
-                    le.set_text(&snap.locale_console.lang);
-                    ke.set_text(&snap.locale_console.keymap);
-                    fe.set_text(&snap.locale_console.console_font);
-                },
-            );
+            cd.spawn_scoped(&rt, probe_fprintd_posture(), move |snap| {
+                if current.get() != ticket {
+                    return;
+                }
+                *cached.borrow_mut() = snap.clone();
+                if let Some(button) = manual.upgrade() {
+                    button.set_sensitive(true);
+                }
+                let (Some(fps), Some(fpl)) = (fps_d.upgrade(), fpl_d.upgrade()) else {
+                    return;
+                };
+                populate_fprintd_section(&fps, &fpl, &snap, loc);
+            });
         })
     };
 

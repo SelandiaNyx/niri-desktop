@@ -222,6 +222,13 @@ Stage 直接使用协议与文件库。Wayland 的剪贴板和空闲工作线程
 | `etc.sysctl_studio` | `/etc/sysctl.d/99-niridesk-studio.conf` | 限定 `vm.swappiness`、`vm.max_map_count`、`vm.vfs_cache_pressure` 的数字范围 |
 | `etc.thp_madvise` | `/etc/tmpfiles.d/99-niridesk-thp-madvise.conf` | 限定透明大页的 `enabled` 和 `defrag` 两个节点及合法模式 |
 | `etc.pacman` | `/etc/pacman.conf` | 仅在 `[options]` 内设置 `Color` 和 1 到 32 个并行下载，保持其余字节 |
+| `etc.bluez_experimental` | `/etc/bluetooth/main.conf` | 只调整主配置中唯一的实验接口选项，见第 25 节 |
+| `etc.login_power` | `/etc/systemd/logind.conf.d/50-niridesk-power.conf` | 每次一个电源按键或合盖策略，见第 27 节 |
+| `etc.scx_service_choice` | `/etc/default/scx` | 服务调度器选择，见第 28 节 |
+| `etc.scx_loader_choice`、`etc.scx_loader_legacy_choice` | `/etc/scx_loader/config.toml`、`/etc/scx_loader.toml` | 只改生效的加载器配置中的受管选择 |
+| `etc.camera_uvc_block` | `/etc/modprobe.d/98-niridesk-camera-block.conf` | 只允许指定的摄像头加载规则，见第 29 节 |
+| `etc.locale_conf` | `/etc/locale.conf` | 只改 `LANG`，保留独立的区域格式和语言优先级 |
+| `etc.vconsole` | `/etc/vconsole.conf` | 一次选择 `KEYMAP` 或 `FONT`，桌面键盘布局和其余选项保持原样 |
 | `etc.live_mirrorlist` | `/etc/pacman.d/mirrorlist` | 只允许在同一连续区块启停或排序已有 HTTPS 行。保留 HTTP 行、注释、地址和分隔 |
 
 软件包选项和镜像共用[仓库配置](https://archlinux.org/pacman/pacman.conf.5.html)解析器。主文件实际引用镜像列表时，预览、保存和撤销都绑定两份文件的版本。一次只替换选定文件。使用非标准包含关系、存在凭据或无法确认引用时禁止写入。
@@ -375,3 +382,17 @@ USB 余量、PulseAudio 缓冲下限与回声消除各自持有版本化文件�
 - 新包排除命令与快捷键、环境变量、设备标识、私人路径、经纬度、应用清单、关闭锁屏及自动性能授权。第 1 版只接受已知条目，仍通过当前字段规则，未支持的内容仅供辨认。导出使用新文件和 `0600` 权限。清单校验名称、类别、长度和 SHA-256，不能证明来源，也不加密。
 - 在内存中限制压缩体积与成员大小，结合 [单流 gzip 解码](https://docs.rs/flate2/latest/flate2/bufread/struct.GzDecoder.html) 和 [tar 原始条目](https://docs.rs/tar/latest/tar/struct.Entries.html) 拒绝拼接、截断、重复名称与链接。数据永不按包内路径直接解压。预览绑定输入文件、目标目录和内容。目标变更须重新预览，单次确认只发布一项，保留本地未受管字段。
 - KDL 先检查 [Niri 配置包含关系](https://github.com/YaLTeR/niri/blob/main/niri-config/src/lib.rs) 并在隔离副本验证。只允许六类偏好在缺失时新建。撤销需要目标仍符合该组提交记录，新建项可恢复到缺失。导入不自动启用跨应用配色跟随，不向会话广播刷新请求。
+
+## 37 系统语言和文本控制台
+
+“系统语言”和“文本控制台”分别按需检查。系统默认语言来自 [glibc 已安装语言清单](https://github.com/bminor/glibc/blob/master/locale/programs/locale.c)，显示时兼容 [systemd 的 UTF-8 拼写](https://github.com/systemd/systemd/blob/main/src/basic/locale-util.c)。控制台选项取自系统拥有的公开键盘布局和字体文件，同名、不可读、越界和不可信资源不会成为选项。不执行加载命令，也不尝试在授权前打开终端设备。
+
+[系统语言文件](https://www.freedesktop.org/software/systemd/man/latest/locale.conf.html)和[控制台文件](https://www.freedesktop.org/software/systemd/man/latest/vconsole.conf.html)按原文字节定位。新值、旧值均须能核对，保留引号、注释和其他键。重复键、跨行、替换表达式和无法判定的语法禁止写入。原文模式使用同一条单项规则。撤销必须匹配最近一次写入的完整文件。授权前后及发布时都复查可用选项。该功能不更改当前桌面、不重建早期启动镜像，也不承诺覆盖个人会话或内核命令行的设置。
+
+## 38 电池与固件平台档位
+
+用户主动检查后才读取电池和安全可读的硬件传感器。电池按供电范围和单位分别呈现，估算依赖当时负载，功率轨可能重叠，不能求和当成整机功率。旧节电规则只检查文件是否存在。
+
+[内核平台档位接口](https://docs.kernel.org/userspace-api/sysfs-platform_profile.html)允许多控制器并存。Studio 只对独立、身份明确的控制器提供可逆预设。旧汇总节点、未知或自定义档位、隐藏选项、混淆的设备归属均只读。档位会影响散热和功耗，实际性能和跨重启保留与否由设备决定。
+
+`profile-v1` 将单个控制器、启动与休眠状态、当前档位、选项和电源管理者绑定到同一次审阅。通过不激活服务的本机总线查询已知管理器及排队任务，遇到 [TLP](https://github.com/linrunner/TLP/blob/main/func.d/10-tlp-func-cpu)、[TuneD](https://github.com/redhat-performance/tuned/blob/master/tuned/plugins/plugin_acpi.py) 等接管或查询失败时不直接改写。前后端独立复核，回读通过才产生有效回执。内核节点无法与外部写入者互斥。其他操作可能立即改值，撤销前还要重新检查。

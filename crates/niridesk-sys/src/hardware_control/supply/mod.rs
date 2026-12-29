@@ -11,7 +11,7 @@ mod tests;
 
 pub use aggregate::{Aggregate, aggregate_samples};
 pub use pin::{MAX_BATTERIES, MAX_POWER_SUPPLY_ENTRIES, MAX_SYSFS_ATTR_BYTES, probe};
-pub(crate) use pin::{external_online, primary};
+pub(crate) use pin::{Supply, batteries, external_online};
 
 /// Coarse charging state read from a sysfs battery `status` attribute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

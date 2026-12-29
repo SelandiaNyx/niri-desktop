@@ -17,7 +17,7 @@ use niridesk_config::{
     history::{self, Receipt},
     login_power,
     pacman::{self, MirrorIssue, PackageSource, SourceIssue},
-    proof, scx,
+    proof, regional, scx,
 };
 
 use super::{
@@ -38,6 +38,7 @@ pub(super) struct Baseline {
     pub environment: Option<Environment>,
     pub bluetooth: Option<bluez::Service>,
     pub login: Option<login_power::Context>,
+    pub regional: Option<regional::Context>,
     pub scx: Option<scx::Context>,
     pub package_source: Option<Result<PackageSource, SourceIssue>>,
     pub undo: Option<Receipt>,
@@ -105,6 +106,7 @@ impl ConfigDocument {
             || old.environment != now.environment
             || old.bluetooth != now.bluetooth
             || old.login != now.login
+            || old.regional != now.regional
             || old.scx != now.scx
             || old.package_source != now.package_source
         {
@@ -212,6 +214,11 @@ impl ConfigFilesManager {
         } else if let Some(backend) = location.target.and_then(scx::Backend::from_target) {
             let (etc, gid) = self.package_root()?;
             Some(scx::read_public(&etc, gid, backend)?)
+        } else if let Some(target @ (SystemTarget::Locale | SystemTarget::Console)) =
+            location.target
+        {
+            let (etc, gid) = self.package_root()?;
+            regional::read_public(&etc, gid, target)?
         } else if location.target == Some(SystemTarget::LoginPower) {
             let (etc, gid) = self.package_root()?;
             login_power::read_public(&etc, gid)?
@@ -259,7 +266,17 @@ impl ConfigFilesManager {
             .and_then(scx::Backend::from_target)
             .map(|backend| self.scx_sources(backend, image.as_ref().ok_or(ErrorKind::InvalidData)?))
             .transpose()?;
+        let regional = location.target.and_then(|t| self.regional_context(t));
+        if let Some(ctx) = &regional
+            && !ctx.writable(&text)
+        {
+            // A missing font catalog cannot disable installed keymaps.
+            // An ambiguous file can be inspected but cannot be rewritten.
+            entry.read_only = true;
+            entry.requires_polkit = false;
+        }
         let version = match (&package_source, &image) {
+            _ if let Some(context) = &regional => context.version(image.as_ref()),
             (_, Some(file)) if let Some(context) = &scx => context.version(file),
             _ if let Some(policy) = &login => policy.version(image.as_ref()),
             (Some(Ok(source)), Some(file)) => source.version(file),
@@ -316,6 +333,15 @@ impl ConfigFilesManager {
                     // Reject injected secrets or an unrelated prior payload
                     // before exposing the inverse to the raw editor.
                     .filter(|receipt| {
+                        if let Some(ctx) = &regional {
+                            return ctx
+                                .check(
+                                    image.as_ref().map(|_| text.as_str()),
+                                    receipt.original(),
+                                    proof::Operation::Undo,
+                                )
+                                .is_ok();
+                        }
                         location
                             .target
                             .filter(|t| {
@@ -348,6 +374,7 @@ impl ConfigFilesManager {
             package_source,
             bluetooth,
             login,
+            regional,
             scx,
             undo,
             scope,

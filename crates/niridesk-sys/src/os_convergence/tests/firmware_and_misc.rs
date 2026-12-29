@@ -8,7 +8,7 @@ use super::super::*;
 use super::TempDirGuard;
 
 #[test]
-fn users_wheel_guard_fprintd_pam_and_locale_vconsole() {
+fn users_wheel_guard_and_fprintd_pam() {
     // Synthetic local identity only. A host service account must never
     // count as a second administrator on a developer or CI machine.
     let users = niridesk_config::accounts::LocalAccounts::parse(
@@ -27,20 +27,6 @@ fn users_wheel_guard_fprintd_pam_and_locale_vconsole() {
     // evidence of policy on the current host.
     let posture: FprintdPosture = serde_json::from_str(r#"{"lock_pam_enabled":true}"#).unwrap();
     assert_eq!(posture.lock, crate::system_ops::PamRuleState::Unknown);
-
-    let rendered = render_kv_conf_lossless(
-        "# System locale\nLANG=en_US.UTF-8\nLC_TIME=en_GB.UTF-8\n",
-        &[("LANG", "zh_CN.UTF-8")],
-    )
-    .unwrap();
-    assert!(rendered.contains("LANG=zh_CN.UTF-8") && rendered.contains("LC_TIME=en_GB.UTF-8") && rendered.contains("# System locale"));
-    assert!(render_kv_conf_lossless("", &[("LANG", "en_US;rm -rf /")]).is_err());
-
-    let td = TempDirGuard::new("etc");
-    fs::write(td.0.join("locale.conf"), "LANG=en_US.UTF-8\n").unwrap();
-    fs::write(td.0.join("vconsole.conf"), "KEYMAP=us\nFONT=ter-v16n\n").unwrap();
-    let parsed = read_system_locale_vconsole_in(&td.0);
-    assert_eq!((parsed.lang.as_str(), parsed.keymap.as_str(), parsed.console_font.as_str()), ("en_US.UTF-8", "us", "ter-v16n"));
 }
 
 #[test]
@@ -99,18 +85,6 @@ async fn cups_ipp_encode_parse_and_missing_socket_graceful() {
 
     let missing = probe_cups_snapshot_at(&PathBuf::from("/nonexistent/cups.sock")).await;
     assert!(!missing.cups_available && missing.printers.is_empty());
-}
-
-#[test]
-fn read_system_locale_vconsole_degrades_on_oversized_files() {
-    let dir = std::env::temp_dir().join(format!("niridesk-locale-oversize-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("locale.conf"), vec![b'A'; 260 * 1024]).unwrap();
-    fs::write(dir.join("vconsole.conf"), vec![b'B'; 260 * 1024]).unwrap();
-    let got = users_biometrics_locale::read_system_locale_vconsole_in(&dir);
-    assert!(got.lang.is_empty() && got.keymap.is_empty() && got.console_font.is_empty());
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

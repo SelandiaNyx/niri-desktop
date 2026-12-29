@@ -45,6 +45,17 @@ impl Supply {
         Ok(text.trim().to_owned())
     }
 
+    // Expose only read-only sample attributes, not caller-defined
+    // relative paths or a way to open an arbitrary sysfs node.
+    pub(crate) fn reading(&self, leaf: &'static str) -> Option<String> {
+        match leaf {
+            "status" | "capacity" | "energy_now" | "energy_full" | "energy_full_design"
+            | "charge_now" | "charge_full" | "charge_full_design" | "power_now" | "voltage_now"
+            | "current_now" | "cycle_count" => self.attr(leaf).ok(),
+            _ => None,
+        }
+    }
+
     fn acceptable(&self, name: &str, test: impl FnOnce(&str) -> bool) -> bool {
         match self.attr(name) {
             // Some ACPI drivers do not export scope or present. A missing
@@ -54,7 +65,7 @@ impl Supply {
         }
     }
 
-    fn pin(entry: fs::DirEntry, live: bool, battery: bool) -> Option<Self> {
+    fn pin(entry: fs::DirEntry, live: bool, battery: bool, strict: bool) -> Option<Self> {
         let name = entry.file_name().into_string().ok()?;
         let dir = entry.path().canonicalize().ok()?;
         if live
@@ -66,13 +77,22 @@ impl Supply {
         }
         // Some HID drivers omit scope. Look at bus links, not model
         // prefixes or hard-coded USB adapter IDs.
-        if dir.ancestors().take(32).any(|p| {
-            fs::read_link(p.join("subsystem")).ok().is_some_and(|v| {
-                v.file_name()
-                    .is_some_and(|x| x == "hid" || x == "bluetooth")
-            })
-        }) {
-            return None;
+        let mut host = false;
+        for ancestor in dir.ancestors().take(32) {
+            if live && ancestor == Path::new("/sys/devices") {
+                break;
+            }
+            let bus = match fs::read_link(ancestor.join("subsystem")) {
+                Ok(name) => name,
+                Err(e) if !strict || e.kind() == ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            match bus.file_name()?.to_str()? {
+                "hid" | "bluetooth" | "input" => return None,
+                "usb" | "usb-serial" if battery => return None,
+                "acpi" | "platform" | "i2c" | "spi" | "smbus" => host = true,
+                _ => (),
+            }
         }
         let fd = OpenOptions::new()
             .read(true)
@@ -90,7 +110,10 @@ impl Supply {
             )
         };
         if !matches
-            || !supply.acceptable("scope", |v| v.eq_ignore_ascii_case("system"))
+            || !match supply.attr("scope") {
+                Ok(scope) => scope.eq_ignore_ascii_case("system"),
+                Err(e) => e.kind() == ErrorKind::NotFound && (!strict || host),
+            }
             || !supply.acceptable("present", |v| {
                 v.parse::<u64>().ok() == Some(1) || v.eq_ignore_ascii_case("true")
             })
@@ -131,7 +154,7 @@ fn enumerate(root: &Path, battery: bool) -> impl Iterator<Item = Supply> {
         .take(MAX_POWER_SUPPLY_ENTRIES)
         .flatten()
         .filter_map(move |e| {
-            let supply = Supply::pin(e, live, battery)?;
+            let supply = Supply::pin(e, live, battery, false)?;
             let m = supply.fd.metadata().ok()?;
             seen.insert((m.dev(), m.ino())).then_some(supply)
         })
@@ -145,12 +168,43 @@ pub fn probe(root: &Path) -> Option<Aggregate> {
     aggregate_samples(&samples)
 }
 
-pub(crate) fn primary(root: &Path) -> Option<Supply> {
-    // Preserve the preferred BAT* naming order for compatibility, but accept
-    // any kernel-supplied name and never infer battery status from it.
-    enumerate(root, true).min_by(|a, b| {
-        (!a.name.starts_with("BAT"), &a.name).cmp(&(!b.name.starts_with("BAT"), &b.name))
-    })
+/// Detailed endurance readings require positive system evidence when
+/// scope is absent. Never promote the first BAT* name to a primary source.
+pub(crate) fn batteries(root: &Path) -> (Vec<Supply>, bool) {
+    let live = root == Path::new(super::super::power_probe::POWER_SUPPLY_ROOT);
+    let mut result = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut partial = false;
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) => return (result, e.kind() != ErrorKind::NotFound),
+    };
+    for (index, item) in entries.enumerate() {
+        if index == MAX_POWER_SUPPLY_ENTRIES {
+            partial = true;
+            break;
+        }
+        let Ok(item) = item else {
+            partial = true;
+            continue;
+        };
+        let Some(supply) = Supply::pin(item, live, true, true) else {
+            continue;
+        };
+        let Ok(stamp) = supply.fd.metadata() else {
+            partial = true;
+            continue;
+        };
+        if seen.insert((stamp.dev(), stamp.ino())) {
+            if result.len() == MAX_BATTERIES {
+                partial = true;
+                break;
+            }
+            result.push(supply);
+        }
+    }
+    result.sort_by(|a, b| a.name.cmp(&b.name));
+    (result, partial)
 }
 
 pub(crate) fn external_online(root: &Path) -> Option<bool> {

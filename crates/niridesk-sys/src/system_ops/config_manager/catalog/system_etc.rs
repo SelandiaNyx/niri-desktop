@@ -108,6 +108,30 @@ pub(super) fn append_system_targets(
     // 3. System /etc Configurations (Polkit Admin-Authorized or Read-Only Guard)
     entries.extend([
         mk_entry(
+            niridesk_config::SystemTarget::Locale.id(),
+            ConfigCategory::ReadOnlySystemEtc,
+            ConfigSyntaxKind::IniOrConf,
+            mgr.etc_dir.join("locale.conf"),
+            false,
+            true,
+            "系统默认语言",
+            "Default system language",
+            "只可调整默认语言。保留日期、数字等单独设置，当前会话不变。可在身份与登录页选择已安装的语言。",
+            "Only the default language can change. Date and number overrides are preserved. Current sessions stay unchanged.",
+        ),
+        mk_entry(
+            niridesk_config::SystemTarget::Console.id(),
+            ConfigCategory::ReadOnlySystemEtc,
+            ConfigSyntaxKind::IniOrConf,
+            mgr.etc_dir.join("vconsole.conf"),
+            false,
+            true,
+            "文本控制台",
+            "Virtual console",
+            "每次只更改键盘布局或字体。图形桌面的键盘布局不变。更新前请确认能输入登录密码。",
+            "Change one console keymap or font at a time. The graphical keyboard layout stays unchanged. Check that you can type your password.",
+        ),
+        mk_entry(
             "etc.live_mirrorlist",
             ConfigCategory::ReadOnlySystemEtc,
             ConfigSyntaxKind::PlainText,
