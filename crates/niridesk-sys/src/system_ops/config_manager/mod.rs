@@ -83,6 +83,7 @@ pub mod bluez_experimental;
 mod catalog;
 mod commit;
 mod document;
+pub mod login_power;
 mod operations;
 pub mod pacman_options;
 mod validate;

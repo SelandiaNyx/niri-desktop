@@ -7,7 +7,7 @@
 //!   - `firmware_usb_trust`: Pure-`zbus` `org.freedesktop.fwupd` health + sysfs TB/USB trust scanner.
 //!   - `media_privacy`: Zero-subprocess V4L2 camera & ALSA capture privacy shield + `98-niridesk-camera-block.conf`.
 //!   - `cups_printers`: Pure-Rust RFC 8010/8011 IPP 2.0 client over `/run/cups/cups.sock`.
-//!   - `wakeup_sources`: `/proc/acpi/wakeup` & USB `power/wakeup` control + persistent udev/tmpfiles rules.
+//!   - `wakeup_sources`: explicit, read-only ACPI wake table and historical policy warning.
 //! - **Explicitly does NOT own**: GTK widgets (`niridesk-studio`), Polkit UI (`niridesk-shell`),
 //!   or legacy `65`/`66`/`99` drop-in files owned by sibling modules.
 //! - **Safety invariants**: Zero new crates, zero C bindings, zero hardcoded paths/usernames;

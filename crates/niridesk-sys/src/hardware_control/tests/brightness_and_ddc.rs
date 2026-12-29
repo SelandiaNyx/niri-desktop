@@ -1,11 +1,10 @@
 //! Unit tests for `hardware_control` covering `hwmon` sensor classification/probing,
-//! input sanitization & bounds checking, read-only live host sanity checks, and USB edge cases.
+//! input sanitization & bounds checking, missing and malformed fixtures, and USB edge cases.
 
 use std::fs;
 
 use super::super::*;
 use super::unique_tmp_dir;
-use crate::system_ops::{validate_ini_or_conf_text, write_staged_polkit_file};
 
 #[test]
 fn probes_hwmon_matrix_filtering_invalid_temps_zero_fans_and_suspended_devices() {
@@ -58,7 +57,7 @@ fn probes_hwmon_matrix_filtering_invalid_temps_zero_fans_and_suspended_devices()
 }
 
 #[test]
-fn hwmon_and_power_probes_sanitize_bidi_and_bound_extreme_numbers() {
+fn hwmon_probes_sanitize_bidi_and_bound_extreme_numbers() {
     let tmp = unique_tmp_dir("sanitize-bounds");
     let hwmon_root = tmp.join("hwmon");
     let h0 = hwmon_root.join("hwmon0");
@@ -78,55 +77,33 @@ fn hwmon_and_power_probes_sanitize_bidi_and_bound_extreme_numbers() {
     assert_eq!(readings[1].label, "Pump");
     assert_eq!(readings[1].fan_rpm, Some(u32::MAX));
 
-    let ps = tmp.join("ps");
-    let bat = ps.join("BAT0");
-    fs::create_dir_all(&bat).unwrap();
-    fs::write(bat.join("type"), "Battery\n").unwrap();
-    fs::write(bat.join("status"), "Char\u{202E}\x07ging\n").unwrap();
-    let zram_sys = tmp.join("zram0");
-    fs::create_dir_all(&zram_sys).unwrap();
-    fs::write(zram_sys.join("disksize"), "1048576\n").unwrap();
-    fs::write(zram_sys.join("comp_algorithm"), "[bad\u{202E}algo] zstd\n").unwrap();
-    let status = probe_power_hardware_status_in(
-        &PowerProbePaths {
-            power_supply_root: &ps,
-            logind_conf_path: &tmp.join("no_logind"),
-            logind_dropin_dir: &tmp.join("no_logind_d"),
-            zram_conf_path: &tmp.join("no_zram_conf"),
-            proc_swaps_path: &tmp.join("no_swaps"),
-            zram0_sysfs_dir: &zram_sys,
-        },
-        false,
-        false,
-    );
-    assert_eq!(status.battery_status.as_deref(), Some("Charging"));
-    assert_eq!(status.zram_algo, "zstd");
-
-    let _ = fs::remove_dir_all(&tmp);
+    fs::remove_dir_all(&tmp).unwrap();
 }
 
 #[test]
-fn probes_live_host_hwmon_usb_and_power_readonly() {
-    let sensors = probe_all_hwmon_sensors();
-    for s in &sensors {
-        assert!(!s.chip_name.is_empty());
-        if let Some(t) = s.temp_c {
-            assert!(t > -40.0 && t < 150.0);
+fn absent_or_incomplete_hwmon_trees_do_not_require_host_devices() {
+    let tmp = unique_tmp_dir("empty-hwmon");
+    let root = tmp.join("hwmon");
+    assert!(probe_all_hwmon_sensors_in(&root).is_empty());
+    let chip = root.join("hwmon3");
+    fs::create_dir_all(&chip).unwrap();
+    fs::write(chip.join("name"), "coretemp\n").unwrap();
+    fs::write(chip.join("temp1_input"), "unknown\n").unwrap();
+    assert!(probe_all_hwmon_sensors_in(&root).is_empty());
+    fs::write(chip.join("temp1_input"), "61000\n").unwrap();
+    fs::write(chip.join("fan1_input"), "1400\n").unwrap();
+    let sensors = probe_all_hwmon_sensors_in(&root);
+    assert_eq!(sensors.len(), 2);
+    for sensor in sensors {
+        assert!(!sensor.chip_name.is_empty());
+        if let Some(temp) = sensor.temp_c {
+            assert!(temp > -40.0 && temp < 150.0);
         }
-        if let Some(rpm) = s.fan_rpm {
+        if let Some(rpm) = sensor.fan_rpm {
             assert!(rpm > 0);
         }
     }
-
-    let usbs = probe_usb_peripherals();
-    for u in &usbs {
-        assert_eq!(u.vendor_id.len(), 4);
-        assert_eq!(u.product_id.len(), 4);
-    }
-
-    let power = probe_power_hardware_status();
-    assert!(!power.handle_power_key.as_logind_value().is_empty());
-    assert!(!power.handle_lid_switch.as_logind_value().is_empty());
+    fs::remove_dir_all(&tmp).unwrap();
 }
 
 #[test]
@@ -239,7 +216,7 @@ fn hwmon_classifies_chips_and_filters_exact_sentinels_and_malformed_inputs() {
 }
 
 #[test]
-fn usb_autosuspend_rules_reject_injection_roundtrip_and_probe_fallbacks() {
+fn usb_hex_inventory_rejects_injection() {
     assert_eq!(validate_usb_hex_id(" 0xAbC1 ", "vid").unwrap(), "abc1");
     assert_eq!(validate_usb_hex_id("0X00fF", "pid").unwrap(), "00ff");
     for bad in [
@@ -248,93 +225,4 @@ fn usb_autosuspend_rules_reject_injection_roundtrip_and_probe_fallbacks() {
     ] {
         assert!(validate_usb_hex_id(bad, "vid").is_err(), "must reject {bad:?}");
     }
-
-    let empty_rules = render_usb_no_autosuspend_rules(&[]);
-    assert_eq!(empty_rules.lines().filter(|l| l.starts_with("ACTION==")).count(), 0);
-    validate_ini_or_conf_text(&empty_rules).unwrap();
-
-    // Mixed valid/duplicate/out-of-order/malicious pairs: only normalized valid pairs survive, sorted.
-    let rendered = render_usb_no_autosuspend_rules(&[
-        ("20B1".into(), "3008".into()),
-        ("0x046D".into(), "C52B".into()),
-        ("046d".into(), "c52b".into()),
-        ("1234\", RUN+=\"/bin/sh\"".into(), "0001".into()),
-        ("1234".into(), "0001\nACTION==\"add\"".into()),
-        ("0x0X1234".into(), "0001".into()),
-        ("ab\u{202E}cd".into(), "0001".into()),
-    ]);
-    let action_lines: Vec<&str> = rendered.lines().filter(|l| l.starts_with("ACTION==")).collect();
-    assert_eq!(action_lines.len(), 2);
-    assert!(action_lines[0].contains("ATTR{idVendor}==\"046d\", ATTR{idProduct}==\"c52b\""));
-    assert!(action_lines[1].contains("ATTR{idVendor}==\"20b1\", ATTR{idProduct}==\"3008\""));
-    assert!(!rendered.contains("RUN+="));
-    validate_ini_or_conf_text(&rendered).unwrap();
-
-    let mut parsed = parse_usb_no_autosuspend_rules(&rendered);
-    assert_eq!(parsed.len(), 2);
-    assert!(parsed.contains(&("046d".into(), "c52b".into())));
-    assert!(parsed.contains(&("20b1".into(), "3008".into())));
-
-    let mixed_rules = "\
-# comment
-SUBSYSTEM==\"hidraw\", ATTR{idVendor}==\"1111\", ATTR{idProduct}==\"2222\", ATTR{power/control}=\"on\"
-SUBSYSTEM==\"usb\", ATTR{idVendor}==\"1111\", ATTR{idProduct}==\"2222\", ATTR{power/control}=\"auto\"
-SUBSYSTEM==\"usb\", ATTR{idVendor}==\"1111\", ATTR{power/control}=\"on\"
-SUBSYSTEM==\"usb\", ATTR{idVendor}==\"zzzz\", ATTR{idProduct}==\"2222\", ATTR{power/control}=\"on\"
-SUBSYSTEM==\"usb\", ATTR{idVendor}=\"04F2\", ATTR{idProduct}=\"B604\", ATTR{power/control}==\"on\"
-";
-    parsed = parse_usb_no_autosuspend_rules(mixed_rules);
-    assert_eq!(parsed.len(), 1);
-    assert!(parsed.contains(&("04f2".into(), "b604".into())));
-
-    // Probe edge cases: non-1d6b Linux hub, invalid IDs, missing/Bidi product, missing power/control.
-    let tmp = unique_tmp_dir("usb-edge");
-    assert!(probe_usb_peripherals_in(&tmp.join("missing"), &tmp.join("no.rules")).is_empty());
-    let usb_root = tmp.join("usb");
-    fs::create_dir_all(&usb_root).unwrap();
-
-    let linux_hub = usb_root.join("1-1");
-    fs::create_dir_all(&linux_hub).unwrap();
-    fs::write(linux_hub.join("idVendor"), "0000\n").unwrap();
-    fs::write(linux_hub.join("idProduct"), "0001\n").unwrap();
-    fs::write(linux_hub.join("manufacturer"), "Linux 6.12 xhci-hcd\n").unwrap();
-    fs::write(linux_hub.join("product"), "xHCI Root Hub\n").unwrap();
-
-    let bad_vid = usb_root.join("1-2");
-    fs::create_dir_all(&bad_vid).unwrap();
-    fs::write(bad_vid.join("idVendor"), "nothex\n").unwrap();
-    fs::write(bad_vid.join("idProduct"), "1234\n").unwrap();
-
-    let no_meta = usb_root.join("1-3");
-    fs::create_dir_all(&no_meta).unwrap();
-    fs::write(no_meta.join("idVendor"), "0BDA\n").unwrap();
-    fs::write(no_meta.join("idProduct"), "8153\n").unwrap();
-
-    let bidi_dev = usb_root.join("1-4");
-    fs::create_dir_all(bidi_dev.join("power")).unwrap();
-    for (file, val) in [
-        ("idVendor", "1234\n"), ("idProduct", "5678\n"),
-        ("manufacturer", "Ac\u{202E}\x07me\n"), ("product", "\u{202E}\x07\n"),
-        ("speed", "480\u{2066}\n"), ("power/control", "on\u{202E}\n"),
-    ] {
-        fs::write(bidi_dev.join(file), val).unwrap();
-    }
-
-    let list = probe_usb_peripherals_in(&usb_root, &tmp.join("missing.rules"));
-    assert_eq!(list.len(), 2);
-    assert_eq!(list[0].product_name, "USB 0bda:8153");
-    assert_eq!(list[0].power_control, "unknown");
-    assert!(!list[0].autosuspend_locked_on && !list[0].persisted_udev_rule);
-    assert_eq!(list[1].manufacturer, "Acme");
-    assert_eq!(list[1].product_name, "USB 1234:5678");
-    assert_eq!(list[1].speed_mbps, "480");
-    assert_eq!(list[1].power_control, "on");
-    // Raw `power/control` had trailing Bidi char so exact equality with "on" is false.
-    assert!(!list[1].autosuspend_locked_on);
-
-    assert!(build_usb_autosuspend_polkit_args(&tmp.join("missing.rules"), "1234", "5678", true).is_err());
-    let staged = write_staged_polkit_file(rendered.as_bytes()).unwrap();
-    assert!(build_usb_autosuspend_polkit_args(&staged.file_path, "12\n34", "5678", true).is_err());
-    assert!(build_usb_autosuspend_polkit_args(&staged.file_path, "1234", "zzzz", false).is_err());
-    let _ = fs::remove_dir_all(&tmp);
 }

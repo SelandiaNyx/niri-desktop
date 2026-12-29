@@ -1,296 +1,285 @@
-//! USB peripheral anti-autosuspend row builder and Polkit udev rule wiring for `"perf-usb-power"`.
-//!
-//! - **What this file owns**: `UsbSectionCtx` and `render_usb_peripherals_section`.
-//! - **Does NOT own**: Battery charge limit controls (`battery_section.rs`), `logind` policy
-//!   (`usb_power_card.rs`), or `hwmon` sensors (`hwmon_card.rs`).
-//! - **Safety boundaries**: Every toggle confirms via `confirm_suggested` /
-//!   `confirm_destructive_with_cancel`, reverts switch state on cancel or Polkit error, and
-//!   honors `runtime.read_only_mode`.
+//! Shared, on-demand USB power and wakeup review. The card's ordinary
+//! refresh never scans a bus. A connection, its setting and one proposed
+//! inverse are reviewed together. ACPI is a separate passive table.
 
-use std::cell::Cell;
-use std::rc::Rc;
+mod copy;
+mod rows;
+#[cfg(test)]
+mod tests;
 
-use gtk4::prelude::*;
+use super::super::confirm_destructive_with_cancel;
+use crate::{
+    domains::{
+        DomainCoordinator, build_disclosure, build_list, build_list_row, clear_box_children,
+        make_pill_button,
+    },
+    runtime::StudioRuntime,
+};
+use gtk4::{glib, prelude::*};
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{SystemOpsError, UsbPeripheralInfo, set_usb_no_autosuspend_via_polkit};
-
-use crate::domains::{
-    BadgeKind, DomainCoordinator, clear_box_children, configure_ellipsize, set_badge_state,
-    set_pointer,
+use niridesk_sys::{
+    hardware_control::usb_autosuspend::{self as usb, Action, Field, Issue, Report},
+    os_convergence::{AcpiWakeupReport, inspect_acpi_wakeup},
 };
-use crate::runtime::StudioRuntime;
+use std::{cell::Cell, rc::Rc};
 
-use super::helpers::{RefreshWeakSlot, format_polkit_err};
-
-pub(super) struct UsbSectionCtx {
-    pub(super) runtime: StudioRuntime,
-    pub(super) coord: DomainCoordinator,
-    pub(super) list_box: gtk4::Box,
-    pub(super) count_badge: gtk4::Label,
-    pub(super) busy_usb: Rc<Cell<bool>>,
-    pub(super) refresh_weak: RefreshWeakSlot,
-    pub(super) loc: UiLocale,
+#[derive(Clone, Copy)]
+enum Source {
+    Usb(Field),
+    Acpi,
 }
 
-pub(super) fn render_usb_peripherals_section(ctx: &UsbSectionCtx, devices: &[UsbPeripheralInfo]) {
-    let loc = ctx.loc;
-    clear_box_children(&ctx.list_box);
-    ctx.count_badge.set_text(&match loc {
-        UiLocale::ZhCn => format!("{} 台外设", devices.len()),
-        UiLocale::EnUs => format!("{} Devices", devices.len()),
-    });
+enum Data {
+    Usb(Report),
+    Acpi(AcpiWakeupReport),
+}
 
-    if devices.is_empty() {
-        let empty = gtk4::Label::new(Some(tr(
-            loc,
-            "未检测到物理 USB 外设。",
-            "No physical USB peripherals detected.",
-        )));
-        empty.add_css_class("nd-caption");
-        empty.set_halign(gtk4::Align::Start);
-        ctx.list_box.append(&empty);
-        return;
+impl Source {
+    fn inspect(self) -> Result<Data, Issue> {
+        match self {
+            Self::Usb(field) => usb::inspect(field).map(Data::Usb),
+            Self::Acpi => Ok(Data::Acpi(inspect_acpi_wakeup())),
+        }
+    }
+}
+
+pub(super) fn build(rt: &StudioRuntime, coord: &DomainCoordinator, loc: UiLocale) -> gtk4::Box {
+    let content = assemble(rt, coord, loc, Source::Usb(Field::Control)).0;
+    build_disclosure(
+        tr(loc, "USB 自动休眠", "USB autosuspend"),
+        Some(tr(loc, "当前连接", "Current connection")),
+        false,
+        &content,
+    )
+}
+
+pub(in crate::domains::performance_gaming) fn build_wakeup(
+    rt: &StudioRuntime,
+    coord: &DomainCoordinator,
+    loc: UiLocale,
+) -> gtk4::Box {
+    let content = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    content.append(&assemble(rt, coord, loc, Source::Usb(Field::Wakeup)).0);
+    let table = assemble(rt, coord, loc, Source::Acpi).0;
+    content.append(&build_disclosure(
+        tr(loc, "ACPI 唤醒源", "ACPI wake sources"),
+        Some(tr(loc, "只读", "Read only")),
+        false,
+        &table,
+    ));
+    content
+}
+
+fn assemble(
+    rt: &StudioRuntime,
+    coord: &DomainCoordinator,
+    loc: UiLocale,
+    source: Source,
+) -> (gtk4::Box, Rc<Panel>) {
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let list = build_list();
+    let (title, explanation, label) = copy::heading(loc, source);
+    let row = build_list_row(None, title, Some(explanation), false);
+    let check = make_pill_button(label, false);
+    row.trailing.append(&check);
+    list.append(&row.root);
+    root.append(&list);
+
+    let status = gtk4::Label::new(None);
+    status.add_css_class("nd-caption");
+    status.set_wrap(true);
+    status.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    status.set_xalign(0.0);
+    root.append(&status);
+    let results = build_list();
+    let scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .max_content_height(280)
+        .propagate_natural_height(true)
+        .hexpand(true)
+        .child(&results)
+        .build();
+    root.append(&scroll);
+    let panel = Rc::new(Panel {
+        rt: rt.clone(),
+        coord: coord.clone(),
+        loc,
+        source,
+        check: check.downgrade(),
+        status,
+        results,
+        scroll,
+        busy: Cell::new(false),
+        generation: Cell::new(0),
+        prompt: Cell::new(0),
+    });
+    panel.clear();
+    // Only the review button owns this controller. The reverse link,
+    // all row handlers and completions must be weak across page rebuilds.
+    let owner = panel.clone();
+    check.connect_clicked(move |_| owner.start(None));
+    let weak = Rc::downgrade(&panel);
+    root.connect_unmap(move |_| {
+        if let Some(panel) = weak.upgrade() {
+            panel.clear();
+        }
+    });
+    (root, panel)
+}
+
+struct Panel {
+    rt: StudioRuntime,
+    coord: DomainCoordinator,
+    loc: UiLocale,
+    source: Source,
+    check: glib::WeakRef<gtk4::Button>,
+    status: gtk4::Label,
+    results: gtk4::Box,
+    scroll: gtk4::ScrolledWindow,
+    busy: Cell<bool>,
+    generation: Cell<u64>,
+    prompt: Cell<u64>,
+}
+
+impl Panel {
+    fn clear(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
+        self.status.set_visible(false);
+        self.status.set_text("");
+        self.scroll.set_visible(false);
+        clear_box_children(&self.results);
     }
 
-    for dev in devices {
-        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        row.add_css_class("nd-row");
-        row.add_css_class("compact");
+    fn tell(&self, text: &str) {
+        self.status.set_text(text);
+        self.status.set_visible(!text.is_empty());
+    }
 
-        let info_col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
-        info_col.set_hexpand(true);
-
-        let title_txt = if dev.manufacturer.trim().is_empty() {
-            dev.product_name.trim().to_string()
-        } else {
-            format!("{} · {}", dev.manufacturer.trim(), dev.product_name.trim())
+    fn start(self: &Rc<Self>, approved: Option<(Action, bool)>) {
+        let Some(button) = self.check.upgrade().filter(|b| b.is_mapped()) else {
+            return;
         };
-        let title_lbl = gtk4::Label::new(Some(&title_txt));
-        title_lbl.add_css_class("nd-row-title");
-        title_lbl.add_css_class("nd-user-content");
-        title_lbl.set_halign(gtk4::Align::Start);
-        configure_ellipsize(&title_lbl, 34);
-
-        let sub_txt = if dev.speed_mbps.trim().is_empty() {
-            format!(
-                "{}:{} · {}",
-                dev.vendor_id, dev.product_id, dev.power_control
-            )
-        } else {
-            format!(
-                "{}:{} · {} Mbps · {}",
-                dev.vendor_id,
-                dev.product_id,
-                dev.speed_mbps.trim(),
-                dev.power_control
-            )
-        };
-        let sub_lbl = gtk4::Label::new(Some(&sub_txt));
-        sub_lbl.add_css_class("nd-caption");
-        sub_lbl.add_css_class("nd-tabular");
-        sub_lbl.add_css_class("nd-user-content");
-        sub_lbl.set_halign(gtk4::Align::Start);
-        configure_ellipsize(&sub_lbl, 42);
-
-        info_col.append(&title_lbl);
-        info_col.append(&sub_lbl);
-        row.append(&info_col);
-
-        let state_badge = gtk4::Label::new(None);
-        if dev.persisted_udev_rule {
-            set_badge_state(
-                &state_badge,
-                BadgeKind::Ok,
-                tr(loc, "udev 已锁定", "udev Locked"),
-            );
-        } else if dev.autosuspend_locked_on {
-            set_badge_state(
-                &state_badge,
-                BadgeKind::Accent,
-                tr(loc, "常供电", "Power On"),
-            );
-        } else {
-            set_badge_state(
-                &state_badge,
-                BadgeKind::Neutral,
-                tr(loc, "自动休眠", "Autosuspend"),
-            );
+        if self.busy.get()
+            || (approved.is_some()
+                && (self.rt.read_only_mode || matches!(self.source, Source::Acpi)))
+        {
+            return;
         }
-        row.append(&state_badge);
-
-        let sw_lbl = gtk4::Label::new(Some(tr(loc, "防休眠断连", "Prevent Autosuspend")));
-        sw_lbl.add_css_class("nd-caption");
-        let locked = dev.autosuspend_locked_on || dev.persisted_udev_rule;
-        let sw = gtk4::Switch::builder()
-            .active(locked)
-            .state(locked)
-            .valign(gtk4::Align::Center)
-            .build();
-        sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-            sw_lbl.upcast_ref()
-        ])]);
-        set_pointer(&sw);
-
-        if ctx.runtime.read_only_mode {
-            sw.set_sensitive(false);
-            sw.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+        self.busy.set(true);
+        self.clear();
+        button.set_sensitive(false);
+        let loc = self.loc;
+        self.tell(if approved.is_some() {
+            tr(
+                loc,
+                "正在核对连接并等待授权…",
+                "Checking the connection and waiting for authorization…",
+            )
         } else {
-            let vid = dev.vendor_id.clone();
-            let pid = dev.product_id.clone();
-            let prod = dev.product_name.clone();
-            let rt_run = ctx.runtime.clone();
-            let coord_run = ctx.coord.clone();
-            let b_flag = Rc::clone(&ctx.busy_usb);
-            let slot_c = ctx.refresh_weak.clone();
-            let syncing = Rc::new(Cell::new(false));
+            tr(loc, "正在读取内核记录…", "Reading kernel records…")
+        });
 
-            sw.connect_state_set(move |switch, desired| {
-                if syncing.get() {
-                    return glib::Propagation::Proceed;
-                }
-                if rt_run.read_only_mode || b_flag.get() {
-                    return glib::Propagation::Stop;
-                }
-
-                let revert_sw = switch.clone();
-                let revert_sync = Rc::clone(&syncing);
-                let cancel_fn = move || {
-                    revert_sync.set(true);
-                    revert_sw.set_active(!desired);
-                    revert_sw.set_state(!desired);
-                    revert_sync.set(false);
+        let source = self.source;
+        let generation = self.generation.get();
+        let weak = Rc::downgrade(self);
+        self.coord.spawn_scoped(
+            &self.rt,
+            async move {
+                // The helper and client both check the selected field. A fresh
+                // snapshot reports any later driver changes as a separate fact.
+                let outcome = match approved {
+                    None => None,
+                    Some((action, undo)) => Some(action.apply(undo).await.map(|()| undo)),
                 };
-
-                let sw_run = switch.clone();
-                let sync_run = Rc::clone(&syncing);
-                let vid_run = vid.clone();
-                let pid_run = pid.clone();
-                let prod_run = prod.clone();
-                let rt_exec = rt_run.clone();
-                let coord_exec = coord_run.clone();
-                let b_exec = Rc::clone(&b_flag);
-                let slot_exec = slot_c.clone();
-
-                let exec_fn = move || {
-                    if b_exec.replace(true) {
-                        return;
+                let report = tokio::task::spawn_blocking(move || source.inspect())
+                    .await
+                    .unwrap_or(Err(Issue::Unavailable));
+                (outcome, report)
+            },
+            move |(outcome, result)| {
+                let Some(panel) = weak.upgrade() else { return };
+                panel.busy.set(false);
+                if let Some(check) = panel.check.upgrade() {
+                    check.set_sensitive(true);
+                    if generation == panel.generation.get() && check.is_mapped() {
+                        panel.show(outcome, result);
                     }
-                    sw_run.set_sensitive(false);
-
-                    let vid_bg = vid_run.clone();
-                    let pid_bg = pid_run.clone();
-                    let prod_fin = prod_run.clone();
-                    let sw_fin = sw_run.clone();
-                    let sync_fin = sync_run;
-                    let b_fin = Rc::clone(&b_exec);
-                    let coord_fin = coord_exec.clone();
-                    let slot_fin = slot_exec;
-
-                    coord_exec.spawn_scoped(
-                        &rt_exec,
-                        async move {
-                            tokio::task::spawn_blocking(move || {
-                                set_usb_no_autosuspend_via_polkit(&vid_bg, &pid_bg, desired)
-                            })
-                            .await
-                            .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))?
-                        },
-                        move |res| {
-                            b_fin.set(false);
-                            sw_fin.set_sensitive(true);
-                            match res {
-                                Ok(()) => {
-                                    sync_fin.set(true);
-                                    sw_fin.set_active(desired);
-                                    sw_fin.set_state(desired);
-                                    sync_fin.set(false);
-                                    let msg = match (desired, loc) {
-                                        (true, UiLocale::ZhCn) => format!(
-                                            "已锁定 {prod_fin} 防休眠断连（已写入 udev 规则）。"
-                                        ),
-                                        (false, UiLocale::ZhCn) => {
-                                            format!("已恢复 {prod_fin} 自动休眠节能策略。")
-                                        }
-                                        (true, UiLocale::EnUs) => format!(
-                                            "Locked {prod_fin} against USB autosuspend via udev."
-                                        ),
-                                        (false, UiLocale::EnUs) => {
-                                            format!("Restored USB autosuspend for {prod_fin}.")
-                                        }
-                                    };
-                                    coord_fin.toast(&msg);
-                                }
-                                Err(ref err) => {
-                                    sync_fin.set(true);
-                                    sw_fin.set_active(!desired);
-                                    sw_fin.set_state(!desired);
-                                    sync_fin.set(false);
-                                    let msg = format_polkit_err(
-                                        err,
-                                        "已取消 Polkit 授权，USB 电源策略未变更。",
-                                        "Polkit authentication cancelled; USB power unchanged.",
-                                        "更新 USB 防休眠规则失败",
-                                        "Failed updating USB autosuspend rule",
-                                        loc,
-                                    );
-                                    coord_fin.toast(&msg);
-                                }
-                            }
-                            if let Some(rc) = slot_fin.upgrade()
-                                && let Some(ref f) = *rc.borrow()
-                            {
-                                f();
-                            }
-                        },
-                    );
-                };
-
-                if desired {
-                    let heading = match loc {
-                        UiLocale::ZhCn => format!("锁定 {prod} 防止自动休眠？"),
-                        UiLocale::EnUs => format!("Prevent USB autosuspend for {prod}?"),
-                    };
-                    let body = tr(
-                        loc,
-                        "将通过 Polkit 写入持久 udev 规则并保持该外设常供电，可随时在此处撤销。",
-                        "Writes a persistent udev rule via Polkit to keep this device powered on. Reversible at any time.",
-                    );
-                    super::super::confirm_suggested(
-                        Some(switch),
-                        &heading,
-                        body,
-                        tr(loc, "授权锁定", "Authorize & Lock"),
-                        loc,
-                        exec_fn,
-                        cancel_fn,
-                    );
-                } else {
-                    let heading = match loc {
-                        UiLocale::ZhCn => format!("恢复 {prod} 自动休眠节能策略？"),
-                        UiLocale::EnUs => format!("Restore USB autosuspend for {prod}?"),
-                    };
-                    let body = tr(
-                        loc,
-                        "将通过 Polkit 移除该外设的防休眠规则。无线接收器或音频外设可能出现短暂断连。",
-                        "Removes the udev lock via Polkit. Wireless receivers or audio interfaces may briefly disconnect when idle.",
-                    );
-                    super::super::confirm_destructive_with_cancel(
-                        Some(switch),
-                        &heading,
-                        body,
-                        tr(loc, "授权恢复", "Authorize & Restore"),
-                        loc,
-                        exec_fn,
-                        cancel_fn,
-                    );
                 }
-                glib::Propagation::Stop
+            },
+        );
+    }
+
+    fn show(self: &Rc<Self>, outcome: Option<Result<bool, Issue>>, result: Result<Data, Issue>) {
+        self.clear();
+        let mut notes = Vec::new();
+        if let Some(status) = outcome {
+            notes.push(match status {
+                Ok(true) => tr(
+                    self.loc,
+                    "已撤销并核实当时的设置。",
+                    "Undo verified immediately after the change.",
+                ),
+                Ok(false) => tr(
+                    self.loc,
+                    "已更改并核实当时的设置。",
+                    "Change verified immediately after applying it.",
+                ),
+                Err(issue) => copy::failure(self.loc, issue),
             });
         }
+        match result {
+            Err(issue) => notes.push(copy::failure(self.loc, issue)),
+            Ok(Data::Usb(report)) => self.usb_rows(report, &mut notes),
+            Ok(Data::Acpi(report)) => self.acpi_rows(report, &mut notes),
+        }
+        self.scroll
+            .set_visible(self.results.first_child().is_some());
+        self.tell(&notes.join(" "));
+    }
 
-        row.append(&sw_lbl);
-        row.append(&sw);
-        ctx.list_box.append(&row);
+    fn confirm(
+        self: &Rc<Self>,
+        button: &gtk4::Button,
+        action: Action,
+        generation: u64,
+        label: &'static str,
+        message: &str,
+    ) {
+        if self.rt.read_only_mode
+            || self.busy.get()
+            || generation != self.generation.get()
+            || !button.is_mapped()
+        {
+            return;
+        }
+        let prompt = self.prompt.get().wrapping_add(1);
+        self.prompt.set(prompt);
+        let ui = self.coord.generation();
+        let weak = Rc::downgrade(self);
+        let cancel = weak.clone();
+        confirm_destructive_with_cancel(
+            Some(button),
+            label,
+            message,
+            label,
+            self.loc,
+            move || {
+                if let Some(panel) = weak.upgrade().filter(|p| {
+                    p.generation.get() == generation
+                        && p.coord.generation() == ui
+                        && p.prompt.get() == prompt
+                }) {
+                    let undo = action.can_undo();
+                    panel.start(Some((action, undo)));
+                }
+            },
+            move || {
+                if let Some(panel) = cancel.upgrade().filter(|p| p.prompt.get() == prompt) {
+                    panel.prompt.set(prompt.wrapping_add(1));
+                }
+            },
+        );
     }
 }

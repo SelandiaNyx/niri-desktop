@@ -3,7 +3,7 @@
 //! `format_polkit_err` canonical 17 Bidi/invisible + 65 C0/DEL/C1 + Unicode whitespace sanitization.
 //!
 //! - **What this file owns**: Headless, deterministic assertions for `HwmonFilter`,
-//!   `classify_temp_severity`, `format_polkit_err`, `PowerKeyAction` / `SensorCategory` labels,
+//!   `classify_temp_severity`, `format_polkit_err`, `SensorCategory` labels,
 //!   and static UI copy across `hwmon_card`, `usb_power_card`, `battery_section`, and `usb_section`.
 //! - **Does NOT own**: Live GTK widget rendering, sysfs reads, or Polkit invocations.
 //! - **Constraints**: Zero GTK display init, zero `env::set_var`, zero hardcoded host paths.
@@ -13,7 +13,7 @@ use std::io;
 
 use niridesk_design::{tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{HwmonSensorReading, PowerKeyAction, SensorCategory, SystemOpsError};
+use niridesk_sys::{HwmonSensorReading, SensorCategory, SystemOpsError};
 
 use crate::domains::BadgeKind;
 use crate::domains::sanitize::is_bidi_or_invisible_format;
@@ -126,7 +126,6 @@ fn make_sensor(
 fn compile_time_invariants_hold() {
     const { assert!(HwmonFilter::ALL.len() == 5) };
     const { assert!(ALL_CATEGORIES.len() == 5) };
-    const { assert!(PowerKeyAction::ALL.len() == 5) };
     const { assert!(UiLocale::ALL.len() == 2) };
     const { assert!(ALL_17_BIDI_CHARS.len() == 17) };
     const { assert!(ALL_25_UNICODE_WHITESPACE.len() == 25) };
@@ -167,105 +166,14 @@ fn hwmon_usb_power_static_copy_obeys_strict_single_language_rules() {
         ("探测失败", "Probe Failed"),
         // usb_power_card.rs
         (
-            "USB 外设防断连、电池限充与电源键策略",
-            "USB Anti-Autosuspend, Battery Limit & Power Policy",
+            "USB 省电、电池限充与电源键策略",
+            "USB power, battery limits and power buttons",
         ),
         (
-            "锁定 USB 外设免受内核自动休眠影响，管理笔记本电池充电上限及 logind 电源键与合盖行为。",
-            "Lock USB peripherals against autosuspend via udev, limit laptop battery charging, and configure logind power/lid policies.",
+            "单独检查当前 USB 连接的省电策略。电池限充、电源键和合盖设置分别管理。",
+            "Review USB power for a single connection. Manage battery limits, power buttons and lid actions separately.",
         ),
-        ("刷新硬件", "Refresh"),
-        (
-            "正在枚举物理 USB 外设与电源控制状态…",
-            "Enumerating physical USB peripherals and autosuspend state...",
-        ),
-        (
-            "USB 外设防休眠断连 (udev 持久规则)",
-            "USB Peripheral Anti-Autosuspend (udev Rules)",
-        ),
-        ("笔记本电池充电上限保护", "Laptop Battery Charge Limit"),
-        (
-            "正在检测电源供给与电池充电上限接口…",
-            "Probing power supply and battery charge threshold support...",
-        ),
-        (
-            "电源键与笔记本合盖策略 (logind)",
-            "Hardware Power Button & Lid Policy (logind)",
-        ),
-        ("电源策略", "Power Policy"),
-        ("电源键按下动作", "Power Button Action"),
-        ("笔记本合盖动作", "Laptop Lid Close Action"),
-        ("应用电源策略", "Apply Power Policy"),
-        ("只读预览模式", "Read-only preview"),
-        (
-            "通过 Polkit 写入独立配置 50-niridesk-power.conf 并平滑重载 logind，不会中断当前桌面会话。",
-            "Writes isolated drop-in 50-niridesk-power.conf via Polkit and reloads logind without terminating your session.",
-        ),
-        (
-            "应用新的电源键与合盖策略？",
-            "Apply new power button & lid policy?",
-        ),
-        ("授权并应用", "Authorize & Apply"),
-        (
-            "已取消 Polkit 授权，logind 电源策略未变更。",
-            "Polkit authentication cancelled; logind power policy unchanged.",
-        ),
-        (
-            "应用 logind 电源策略失败",
-            "Failed applying logind power policy",
-        ),
-        // battery_section.rs
-        ("无内建电池", "No Battery"),
-        (
-            "当前未检测到内建电池（台式机环境已自动跳过电池充电上限配置）。",
-            "No built-in battery detected (battery charge limit skipped on desktop hardware).",
-        ),
-        (
-            "当前笔记本电池固件未提供充电上限调节接口。",
-            "Battery firmware does not expose charge stop threshold sysfs controls.",
-        ),
-        ("开机持久化已启用", "Boot Persistence Active"),
-        ("应用时自动写入开机持久化规则", "Auto-Persists on Boot"),
-        (
-            "每次应用充电上限均通过 98-niridesk-battery-threshold.conf 在开机时自动生效",
-            "Threshold updates always install 98-niridesk-battery-threshold.conf for boot persistence",
-        ),
-        ("60% 护电", "60% Preserve"),
-        ("80% 均衡", "80% Balanced"),
-        ("100% 充满", "100% Full"),
-        (
-            "将通过 Polkit 写入 sysfs 阈值及 98-niridesk-battery-threshold.conf 开机持久化规则，可随时改回 100%。",
-            "Writes the sysfs threshold and 98-niridesk-battery-threshold.conf via Polkit for boot persistence. Change back to 100% at any time.",
-        ),
-        (
-            "已取消 Polkit 授权，电池充电上限未变更。",
-            "Polkit authentication cancelled; charge limit unchanged.",
-        ),
-        ("设置电池充电上限失败", "Failed setting battery charge limit"),
-        // usb_section.rs
-        ("未检测到物理 USB 外设。", "No physical USB peripherals detected."),
-        ("udev 已锁定", "udev Locked"),
-        ("常供电", "Power On"),
-        ("自动休眠", "Autosuspend"),
-        ("防休眠断连", "Prevent Autosuspend"),
-        (
-            "将通过 Polkit 写入持久 udev 规则并保持该外设常供电，可随时在此处撤销。",
-            "Writes a persistent udev rule via Polkit to keep this device powered on. Reversible at any time.",
-        ),
-        ("授权锁定", "Authorize & Lock"),
-        (
-            "将通过 Polkit 移除该外设的防休眠规则。无线接收器或音频外设可能出现短暂断连。",
-            "Removes the udev lock via Polkit. Wireless receivers or audio interfaces may briefly disconnect when idle.",
-        ),
-        ("授权恢复", "Authorize & Restore"),
-        (
-            "已取消 Polkit 授权，USB 电源策略未变更。",
-            "Polkit authentication cancelled; USB power unchanged.",
-        ),
-        (
-            "更新 USB 防休眠规则失败",
-            "Failed updating USB autosuspend rule",
-        ),
+        // Battery, login and USB controls have independent widget fixtures.
     ];
 
     for loc in UiLocale::ALL {
@@ -282,13 +190,6 @@ fn hwmon_usb_power_static_copy_obeys_strict_single_language_rules() {
                 let (_, sev, _) = classify_temp_severity(temp, cat, loc);
                 assert_clean_single_language(loc, sev);
             }
-        }
-
-        let mut action_labels = HashSet::new();
-        for act in PowerKeyAction::ALL {
-            let lbl = act.label(loc.is_zh());
-            assert_clean_single_language(loc, lbl);
-            assert!(action_labels.insert(lbl), "duplicate action label: {lbl:?}");
         }
 
         for &(zh, en) in static_pairs {

@@ -80,6 +80,7 @@ use crate::state::{ShellModel, UiEvent};
             ("pkg-firmware-trust", StudioTab::PackagesSecurity),
             ("audio-privacy-shield", StudioTab::AudioCapture),
             ("net-cups-printers", StudioTab::NetworkRemote),
+            ("perf-usb-power", StudioTab::PerformanceGaming),
             ("perf-wakeup-sources", StudioTab::PerformanceGaming),
             ("appearance-accessibility", StudioTab::Appearance),
             ("appearance-rail-modules", StudioTab::Appearance),

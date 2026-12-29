@@ -2,7 +2,7 @@
 //! callers may supply only their IDs. Dynamic /etc discovery never confers
 //! authority. Both sides of an edit must be safe to restore later.
 
-use crate::{bluez, hosts, kernel_modules, memory, pacman, zram};
+use crate::{bluez, hosts, kernel_modules, login_power, memory, pacman, zram};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SystemTarget {
@@ -15,6 +15,7 @@ pub enum SystemTarget {
     Mirrorlist,
     PacmanOptions,
     BluezExperimental,
+    LoginPower,
 }
 
 use SystemTarget::*;
@@ -29,6 +30,7 @@ pub const SYSTEM_TARGETS: &[SystemTarget] = &[
     Mirrorlist,
     PacmanOptions,
     BluezExperimental,
+    LoginPower,
 ];
 
 impl SystemTarget {
@@ -40,6 +42,7 @@ impl SystemTarget {
         match self {
             Hosts => "etc.hosts",
             BluezExperimental => "etc.bluez_experimental",
+            LoginPower => "etc.login_power",
             Mirrorlist => "etc.live_mirrorlist",
             PacmanOptions => "etc.pacman",
             // etc.zram has historically mixed snapshots of the fragment
@@ -56,6 +59,7 @@ impl SystemTarget {
         match self {
             Hosts => "/etc/hosts",
             BluezExperimental => bluez::PATH,
+            LoginPower => login_power::PATH,
             Mirrorlist => pacman::MIRROR_PATH,
             PacmanOptions => pacman::CONFIG_PATH,
             ZramDropin => zram::DROPIN_PATH,
@@ -76,6 +80,7 @@ impl SystemTarget {
         match self {
             Hosts => hosts::MAX_BYTES,
             BluezExperimental => bluez::LIMIT,
+            LoginPower => login_power::LIMIT,
             Mirrorlist | PacmanOptions => pacman::MAX_BYTES,
             ZramDropin => zram::MAX_DROPIN_BYTES,
             ModulesLoad | Blacklist => kernel_modules::MAX_DROPIN_BYTES,
@@ -105,6 +110,7 @@ impl SystemTarget {
         match self {
             Hosts => hosts::validate_change(before, after),
             BluezExperimental => bluez::validate_change(before, after),
+            LoginPower => login_power::validate_change(before, after),
             Mirrorlist => pacman::validate_change(before, after),
             PacmanOptions => pacman::options::validate_change(before, after),
             ModulesLoad => kernel_modules::validate_load(before, after),
@@ -142,6 +148,7 @@ mod tests {
         }
         for id in [
             "etc.zram",
+            "etc.logind_power_dropin",
             "etc.hosts/",
             "../hosts",
             "/etc/hosts",

@@ -59,11 +59,11 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
     StaticCardSpec {
         tab: StudioTab::PerformanceGaming,
         card_id: "perf-usb-power",
-        zh: "USB 外设防断连、充电上限与电源键策略",
-        en: "USB Anti-Autosuspend, Battery Limit & Power/Lid Policy",
-        sub_zh: "防止 USB 鼠标键盘与声卡自动休眠断连，设置笔记本充电上限并配置 logind 电源键与合盖动作",
-        sub_en: "Prevent USB peripheral autosuspend disconnects, set laptop battery charge limit, and configure logind power/lid actions",
-        kw: "usb autosuspend udev battery charge threshold limit power button lid logind USB防断连 防休眠 电池充电上限 合盖 电源键",
+        zh: "USB 省电、电池限充与电源键策略",
+        en: "USB power, battery limits and power buttons",
+        sub_zh: "管理单个 USB 连接的自动休眠，检查和调整电池充电上限、电源键与合盖动作",
+        sub_en: "Manage USB autosuspend for one connection and review charge limits, power buttons and lid actions",
+        kw: "perf-usb-power usb autosuspend udev runtime connection battery charge threshold limit power button lid logind USB防断连 防休眠 自动休眠 省电 当前连接 电池充电上限 限充 充电起点 充电模式 撤销 合盖 电源键 battery stop charge ceiling charging mode undo power key long press docked external power lid switch inhibitors systemd-logind login1 长按 短按 接入电源 外接电源 扩展坞 抑制 登录服务",
     },
     StaticCardSpec {
         tab: StudioTab::PerformanceGaming,

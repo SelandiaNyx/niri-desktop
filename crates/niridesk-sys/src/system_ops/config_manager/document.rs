@@ -15,6 +15,7 @@ use crate::net_advanced::environment_file::{Kind, Snapshot as Environment};
 use niridesk_config::{
     SystemTarget, bluez,
     history::{self, Receipt},
+    login_power,
     pacman::{self, MirrorIssue, PackageSource, SourceIssue},
     proof,
 };
@@ -36,6 +37,7 @@ pub(super) struct Baseline {
     pub image: Option<Snapshot>,
     pub environment: Option<Environment>,
     pub bluetooth: Option<bluez::Service>,
+    pub login: Option<login_power::Context>,
     pub package_source: Option<Result<PackageSource, SourceIssue>>,
     pub undo: Option<Receipt>,
     pub scope: String,
@@ -101,6 +103,7 @@ impl ConfigDocument {
             || old.undo != now.undo
             || old.environment != now.environment
             || old.bluetooth != now.bluetooth
+            || old.login != now.login
             || old.package_source != now.package_source
         {
             return Err(changed());
@@ -165,11 +168,13 @@ impl ConfigFilesManager {
         self.open_entry(self.find_entry(spec_id)?)
     }
 
-    // This dedicated target is never added to general discovery, raw
-    // editors, archive export or bulk refresh. Only its typed UI opens it.
+    // Dedicated targets are never added to general discovery, raw
+    // editors, archive export or bulk refresh. Only typed reviews open them.
     pub(super) fn open_reviewed(&self, id: &str) -> Result<ConfigDocument, SystemOpsError> {
         if id == SystemTarget::BluezExperimental.id() {
             self.open_entry(super::bluez_experimental::entry(self))
+        } else if id == SystemTarget::LoginPower.id() {
+            self.open_entry(super::login_power::entry(self))
         } else {
             self.open_document(id)
         }
@@ -199,6 +204,9 @@ impl ConfigFilesManager {
                 }
                 Err(_) => return Err(denied()),
             }
+        } else if location.target == Some(SystemTarget::LoginPower) {
+            let (etc, gid) = self.package_root()?;
+            login_power::read_public(&etc, gid)?
         } else if location.target == Some(SystemTarget::BluezExperimental) {
             let (etc, gid) = self.package_root()?;
             Some(bluez::read_public(&etc, gid)?)
@@ -235,7 +243,11 @@ impl ConfigFilesManager {
         } else {
             None
         };
+        let login = (location.target == Some(SystemTarget::LoginPower))
+            .then(|| self.login_sources(image.as_ref()))
+            .transpose()?;
         let version = match (&package_source, &image) {
+            _ if let Some(policy) = &login => policy.version(image.as_ref()),
             (Some(Ok(source)), Some(file)) => source.version(file),
             (_, Some(file)) if let Some(service) = &bluetooth => service.version(file),
             _ => proof::version(&scope, image.as_ref()),
@@ -283,9 +295,20 @@ impl ConfigFilesManager {
                     .filter(|receipt| {
                         location
                             .target
-                            .filter(|t| t.is_package() || *t == SystemTarget::BluezExperimental)
+                            .filter(|t| {
+                                t.is_package()
+                                    || matches!(
+                                        t,
+                                        SystemTarget::BluezExperimental | SystemTarget::LoginPower
+                                    )
+                            })
                             .is_none_or(|target| {
-                                target.validate(Some(&text), receipt.original()).is_ok()
+                                target
+                                    .validate(
+                                        image.as_ref().map(|_| text.as_str()),
+                                        receipt.original(),
+                                    )
+                                    .is_ok()
                             })
                     })
             })
@@ -298,6 +321,7 @@ impl ConfigFilesManager {
             environment,
             package_source,
             bluetooth,
+            login,
             undo,
             scope,
             version,

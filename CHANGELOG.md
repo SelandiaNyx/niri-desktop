@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Power and wake settings
+
+- USB controls apply to one attached device. The shared model rules from earlier versions are left alone. ACPI wake switches are read-only.
+- Battery limits are checked against the current battery, charge mode and start threshold. Undo restores the original value. The firmware may retain a change.
+- Studio separates saved lid and power button settings from the properties of the running login service. Edits preserve other rules and do not restart the session.
+
 ### Services and login items
 
 - Studio rechecks launcher, package, timer and service identities across authorization and undo. System jobs use the matching `service-v1` helper. A short job that was skipped is distinct from one that ran and exited.

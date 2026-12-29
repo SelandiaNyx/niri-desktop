@@ -1,28 +1,18 @@
-//! Shared types, thermal severity classifier, probe snapshot, and Polkit error formatter for
+//! Shared types, thermal severity classifier, and Polkit error formatter for
 //! `performance_gaming::hwmon_usb_power` (and sibling `power_endurance_ui` / `wireless_battery`).
 //!
-//! - **What this file owns**: `RefreshSlot`, `RefreshWeakSlot`, [`HwmonFilter`],
-//!   [`classify_temp_severity`], `UsbPowerSnapshot`, `probe_usb_power_snapshot`, and
+//! - **What this file owns**: [`HwmonFilter`],
+//!   [`classify_temp_severity`], and
 //!   `format_polkit_err` (with canonical 17-char Bidi/control whitespace-first sanitization).
 //! - **Does NOT own**: GTK card builders (`hwmon_card.rs`, `usb_power_card.rs`, `usb_section.rs`,
 //!   `battery_section.rs`).
-//! - **Safety boundaries**: Pure classification and read-only sysfs snapshot collection.
-
-use std::cell::RefCell;
-use std::path::Path;
-use std::rc::{Rc, Weak};
+//! - **Safety boundaries**: Pure formatting only.
 
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{
-    BATTERY_THRESHOLD_TMPFILES_PATH, HwmonSensorReading, PowerHardwareStatus, SensorCategory,
-    SystemOpsError, UsbPeripheralInfo, probe_power_hardware_status, probe_usb_peripherals,
-};
+use niridesk_sys::{HwmonSensorReading, SensorCategory, SystemOpsError};
 
 use crate::domains::{BadgeKind, sanitize::sanitize_error_text};
-
-pub(super) type RefreshSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
-pub(super) type RefreshWeakSlot = Weak<RefCell<Option<Rc<dyn Fn()>>>>;
 
 /// UI filter category for `"perf-hwmon-matrix"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,21 +81,6 @@ pub fn classify_temp_severity(
         (BadgeKind::Warn, tr(loc, "温升注意", "Warm"), frac)
     } else {
         (BadgeKind::Ok, tr(loc, "正常", "Normal"), frac)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct UsbPowerSnapshot {
-    pub(super) usb_devices: Vec<UsbPeripheralInfo>,
-    pub(super) power_hw: PowerHardwareStatus,
-    pub(super) battery_persisted_conf: bool,
-}
-
-pub(super) fn probe_usb_power_snapshot() -> UsbPowerSnapshot {
-    UsbPowerSnapshot {
-        usb_devices: probe_usb_peripherals(),
-        power_hw: probe_power_hardware_status(),
-        battery_persisted_conf: Path::new(BATTERY_THRESHOLD_TMPFILES_PATH).is_file(),
     }
 }
 

@@ -11,10 +11,12 @@
 //! - **Safety invariants**: Always sets `kill_on_drop(true)` on async subprocesses and kills/reaps
 //!   timed-out sync children; never invokes a shell implicitly.
 
+pub(crate) mod charge;
 mod config;
 mod hostname;
 mod sync_capture;
 mod trust;
+pub(crate) mod usb;
 pub(crate) use config::{
     apply_boot, apply_config, apply_config_checked, apply_live_config, config_helper_available,
     remove_dump, submit_service,

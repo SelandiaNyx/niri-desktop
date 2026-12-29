@@ -46,6 +46,10 @@ impl Sandbox {
             s.stamp.uid = 0;
             s.stamp.gid = 0;
         }
+        if t == Target::LoginPower {
+            // This fixture has no peers until the intentional stale request.
+            return niridesk_config::login_power::Context::default().version(image.as_ref());
+        }
         if t == Target::Mirrorlist {
             // The receipt commits both public files. Reproduce the expected
             // scope independently, including the mapped owner of pacman.conf.
@@ -199,6 +203,7 @@ fn isolated_admin_protocol() {
 
     mirror_protocol(&fx);
     options_protocol(&fx);
+    login_policy_protocol(&fx);
 
     let target = Target::VirtualMemory;
     let body = "vm.swappiness = 80\n";
@@ -339,4 +344,26 @@ fn options_protocol(fx: &Sandbox) {
     fx.seed("etc/pacman.conf", &private);
     fx.run(&pending, ACTOR, Some(&desired), true, 5);
     assert_eq!(fs::read_to_string(fx.path(TARGET)).unwrap(), private);
+}
+
+// Exercise both inverse shapes through the actual helper. No login service,
+// user database or real filesystem target is available in this root.
+fn login_policy_protocol(fx: &Sandbox) {
+    use niridesk_config::login_power::{self, Action, Key};
+    let target = Target::LoginPower;
+    let first = login_power::render(None, Key::Lid, Action::Ignore).unwrap();
+    fx.round_trip(target, &first);
+    let original = "# custom\r\n[Login]\r\nHandlePowerKey = lock\r\nIdleAction=ignore\r\n";
+    fx.seed(target.path().trim_start_matches('/'), original);
+    let change = login_power::render(Some(original), Key::Power, Action::Suspend).unwrap();
+    fx.round_trip(target, &change);
+    let extra = change.replace("IdleAction=ignore", "IdleAction=poweroff");
+    fx.run(&fx.propose(target, &extra), ACTOR, Some(&extra), true, 2);
+    let stale = fx.propose(target, &change);
+    fx.seed(
+        "run/systemd/logind.conf.d/90-current.conf",
+        "[Login]\nHandlePowerKey=ignore\n",
+    );
+    fx.run(&stale, ACTOR, Some(&change), true, 4);
+    assert_eq!(fs::read_to_string(fx.path(target)).unwrap(), original);
 }

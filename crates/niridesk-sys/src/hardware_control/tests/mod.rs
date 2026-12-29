@@ -1,5 +1,5 @@
-//! Unit tests for `hardware_control` (mocked `hwmon`, USB autosuspend, battery/logind/ZRAM probes,
-//! validators, Polkit argv builders, and read-only live host sanity checks).
+//! Deterministic thermal, USB-format and ZRAM fixtures. The charge and
+//! login policy transactions have dedicated tests next to their backends.
 
 use std::env;
 use std::fs;

@@ -5,12 +5,15 @@
 
 mod boot;
 mod channel;
+mod charge;
 mod coredump;
+mod hardware;
 mod install;
 mod live;
 mod services;
 #[cfg(test)]
 mod tests;
+mod usb;
 
 use std::io;
 use std::process::ExitCode;
@@ -52,6 +55,24 @@ fn run(args: &[String]) -> io::Result<()> {
         let body = channel::receive_parts(request.operation, volatile::LIMIT)?;
         return channel::confirm(&live::execute(&request, actor, body)?);
     }
+    if args
+        .first()
+        .is_some_and(|v| v == niridesk_config::usb::VERSION)
+    {
+        let request =
+            niridesk_config::usb::Request::parse(args).ok_or(io::ErrorKind::InvalidInput)?;
+        let body = channel::receive_parts(request.operation, niridesk_config::usb::LIMIT)?;
+        return channel::confirm(&usb::execute(&request, actor, body)?);
+    }
+    if args
+        .first()
+        .is_some_and(|v| v == niridesk_config::charge::VERSION)
+    {
+        let request =
+            niridesk_config::charge::Request::parse(args).ok_or(io::ErrorKind::InvalidInput)?;
+        let body = channel::receive_parts(request.operation, niridesk_config::charge::LIMIT)?;
+        return channel::confirm(&charge::execute(&request, actor, body)?);
+    }
     let request = Request::parse(args).ok_or(io::ErrorKind::InvalidInput)?;
     let body = channel::receive(&request)?;
     let installed = install::execute(&request, actor, body)?;
@@ -71,6 +92,8 @@ fn main() -> ExitCode {
     if args.as_slice() == ["--self-test"] {
         return if Request::parse(&[]).is_none()
             && LiveRequest::parse(&[]).is_none()
+            && niridesk_config::usb::Request::parse(&[]).is_none()
+            && niridesk_config::charge::Request::parse(&[]).is_none()
             && coredump::token(&[]).is_none()
             && niridesk_config::services::Request::parse(&[]).is_none()
             && niridesk_config::bluez::inspect("[General]\nExperimental=1").is_err()

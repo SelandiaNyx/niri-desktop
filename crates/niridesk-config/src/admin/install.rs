@@ -11,6 +11,7 @@ use niridesk_config::{
     SystemTarget, bluez,
     history::History,
     kernel_modules::{self, ModulePolicy},
+    login_power,
     pacman::{PackageSource, read_public},
     proof::{self, Operation, Request},
 };
@@ -94,6 +95,9 @@ impl Install<'_> {
     }
 
     pub(super) fn current(&self, target: SystemTarget) -> io::Result<Option<Snapshot>> {
+        if target == SystemTarget::LoginPower {
+            return login_power::read_public(&self.etc, rustix::process::getegid().as_raw());
+        }
         if target == SystemTarget::BluezExperimental {
             return bluez::read_public(&self.etc, rustix::process::getegid().as_raw()).map(Some);
         }
@@ -149,6 +153,28 @@ impl Install<'_> {
         body: Option<String>,
         observe: &dyn Fn(&Stamp) -> io::Result<bluez::Service>,
     ) -> io::Result<String> {
+        self.submit_observed(
+            req,
+            actor,
+            body,
+            observe,
+            #[cfg(test)]
+            Path::new(""),
+        )
+    }
+
+    pub(super) fn submit_observed(
+        &self,
+        req: &Request,
+        actor: u32,
+        body: Option<String>,
+        observe: &dyn Fn(&Stamp) -> io::Result<bluez::Service>,
+        #[cfg(test)] login_root: &Path,
+    ) -> io::Result<String> {
+        // The production binary has no alternate configuration root. A
+        // generic test fixture must not accidentally read the host either.
+        #[cfg(not(test))]
+        let login_root = Path::new("/");
         let target = req.target;
         let scope = target.id();
         let limit = target.limit();
@@ -191,9 +217,25 @@ impl Install<'_> {
             }
             observe(&file.stamp).map(Some)
         };
+        let policy = |image: Option<&Snapshot>| -> io::Result<Option<login_power::Context>> {
+            if target != SystemTarget::LoginPower {
+                return Ok(None);
+            }
+            login_power::Context::inspect(
+                login_root,
+                niridesk_fs::effective_uid(),
+                rustix::process::getegid().as_raw(),
+                image,
+            )
+            .map(Some)
+        };
+        let login = policy(current.as_ref())?;
         let bluez = service(current.as_ref())?;
         let source = consumer(current.as_ref())?;
         let version = |image: Option<&Snapshot>| -> io::Result<String> {
+            if let Some(ctx) = &login {
+                return Ok(ctx.version(image));
+            }
             if let Some(daemon) = &bluez {
                 return Ok(daemon.version(image.ok_or_else(invalid)?));
             }
@@ -215,6 +257,10 @@ impl Install<'_> {
             return Err(changed());
         }
         target.validate(original, desired).map_err(|_| invalid())?;
+        if let Some(ctx) = &login {
+            ctx.check(original, desired, req.operation)
+                .map_err(|_| invalid())?;
+        }
         // Re-commenting a field is only allowed via the authenticated
         // inverse of the template->enabled operation, never a raw Save.
         if bluez.is_some()
@@ -228,7 +274,10 @@ impl Install<'_> {
         let parent = self.parent(target, desired.is_some() && bluez.is_none())?;
         let guard = parent.lock()?;
         self.module_guard(target, original, desired.as_deref())?;
-        if consumer(current.as_ref())? != source || service(current.as_ref())? != bluez {
+        if consumer(current.as_ref())? != source
+            || service(current.as_ref())? != bluez
+            || policy(current.as_ref())? != login
+        {
             return Err(changed());
         }
         let after = guard.replace(
@@ -246,6 +295,7 @@ impl Install<'_> {
                 if text(value)? != desired.as_deref()
                     || consumer(value)? != source
                     || service(value)? != bluez
+                    || policy(value)? != login
                 {
                     return Err(changed());
                 }

@@ -28,34 +28,6 @@ async fn media_privacy_v4l2_alsa_and_camera_block_conf() {
 }
 
 #[test]
-fn acpi_and_usb_wakeup_parsers_and_rule_renderers() {
-    let sample = "Device\tS-state\t  Status   Sysfs node\nXHC\t  S3\t*enabled   pci:0000:00:14.0\nGLAN\t  S4\t*disabled  pci:0000:00:1f.6\n";
-    let acpi = parse_proc_acpi_wakeup(sample);
-    assert_eq!(acpi.len(), 2);
-    assert_eq!(acpi[0].device, "XHC");
-    assert!(acpi[0].enabled && !acpi[1].enabled);
-
-    let td = TempDirGuard::new("wakeup");
-    let dev = td.0.join("usb/1-3");
-    fs::create_dir_all(dev.join("power")).unwrap();
-    fs::write(dev.join("power/wakeup"), "enabled\n").unwrap();
-    fs::write(dev.join("idVendor"), "1532\n").unwrap();
-    fs::write(dev.join("idProduct"), "00c5\n").unwrap();
-    fs::write(dev.join("manufacturer"), "Razer\n").unwrap();
-    fs::write(dev.join("product"), "DeathAdder V3\n").unwrap();
-    let usb = scan_usb_wakeup_sources_in(&td.0.join("usb"));
-    assert_eq!(usb.len(), 1);
-    assert_eq!(usb[0].label, "Razer DeathAdder V3");
-    assert!(usb[0].enabled);
-
-    assert!(render_usb_wakeup_udev_rules(&[("1532".into(), "00c5".into())]).unwrap().contains("ATTR{idVendor}==\"1532\""));
-    assert!(render_usb_wakeup_udev_rules(&[("bad!".into(), "00c5".into())]).is_err());
-    assert!(render_acpi_wakeup_tmpfiles(&["XHC".into()]).unwrap().contains("w- /proc/acpi/wakeup - - - - XHC"));
-    assert!(render_acpi_wakeup_tmpfiles(&["xhc;evil".into()]).is_err());
-    let _live = probe_wakeup_sources();
-}
-
-#[test]
 fn accessibility_presets_state_baseline_and_gtk_ini_patching() {
     let td = TempDirGuard::new("a11y");
     let state_path = td.0.join("accessibility.json");
@@ -305,23 +277,11 @@ fn os_conv_security_bidi_utf8_nonfinite_and_traversal_guards() {
     fs::write(sys.join("class/power_supply/BAT0/energy_now"), "-5000000\n").unwrap();
     assert!(probe_power_endurance_in(&sys, &proc_pwr, &td.0.join("missing.conf")).battery.unwrap().energy_now_wh.is_none());
 
-    let acpi = parse_proc_acpi_wakeup("XHC\u{202E}\tS3\t*enabled\tpci:../../../../etc\nGLAN\tS4\tnot_enabled\tpci:0000:00:1f.6\n");
-    assert_eq!(acpi.len(), 2);
-    assert_eq!((acpi[0].device.as_str(), acpi[0].label.as_str()), ("XHC", "XHC"));
-    assert!(acpi[0].enabled && !acpi[1].enabled);
-
-    let usb_w = td.0.join("usb-wake");
-    for name in ["1-3", "usb1", "1-3:1.0", "bad_id"] {
-        let d = usb_w.join(name);
-        fs::create_dir_all(d.join("power")).unwrap();
-        fs::write(d.join("power/wakeup"), "enabled\n").unwrap();
-        fs::write(d.join("idVendor"), "1532\n").unwrap();
-        fs::write(d.join("idProduct"), "00c5\n").unwrap();
-        fs::write(d.join("product"), "Mouse\u{202E}\tV3\n").unwrap();
-    }
-    let uw = scan_usb_wakeup_sources_in(&usb_w);
-    assert_eq!(uw.len(), 1);
-    assert_eq!((uw[0].sys_id.as_str(), uw[0].label.as_str()), ("1-3", "Mouse V3"));
+    let (acpi, partial) = parse_proc_acpi_wakeup("XHC\u{202E}\tS3\t*enabled\tpci:../../../../etc\nGLAN\tS4\tnot_enabled\tpci:0000:00:1f.6\n");
+    assert!(partial);
+    assert_eq!(acpi.len(), 1);
+    assert_eq!(acpi[0].device, "GLAN");
+    assert_eq!(acpi[0].enabled, None);
 }
 
 #[test]
