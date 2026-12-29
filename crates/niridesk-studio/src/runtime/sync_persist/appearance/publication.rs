@@ -36,6 +36,35 @@ pub(crate) fn inspect_publication(
     )
 }
 
+/// Fetch only the information needed for the grid. A missing appearance
+/// document pauses existing subscriptions without marking manual files as
+/// errors. The grid never retains raw file contents or a write capability.
+pub(crate) fn inspect_subscriptions(
+    doc: Option<&Document>,
+) -> Vec<(theme_publication::App, Result<bool, Issue>)> {
+    let palette = OnceCell::new();
+    theme_publication::TARGETS
+        .iter()
+        .map(|&target| {
+            let state = Selection::open(target).and_then(|choice| {
+                choice
+                    .review_following(
+                        doc,
+                        |name, root, scale| {
+                            let source = doc?;
+                            palette
+                                .get_or_init(|| render(source))
+                                .render(name, root, scale)
+                        },
+                        Publication::known_generated,
+                    )
+                    .map(|review| review.is_some())
+            });
+            (target.app(), state)
+        })
+        .collect()
+}
+
 pub(super) fn sync_followers(before: &Document, next: &Document) -> bool {
     let publication = OnceCell::new();
     theme_publication::update_followers(

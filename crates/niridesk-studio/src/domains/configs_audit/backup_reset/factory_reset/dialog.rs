@@ -14,10 +14,10 @@ fn details(items: &[FactoryItem], l: UiLocale) -> String {
     for item in items {
         let _ = writeln!(
             text,
-            "{} · {} · {}",
+            "{} · {}\n{}",
             copy::name(item.scope, l),
-            item.scope.file(),
-            copy::status(item.status, l)
+            copy::status(item.status, l),
+            item.scope.file()
         );
         text.push_str(&item.diff);
         text.push('\n');

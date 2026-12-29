@@ -17,7 +17,7 @@ mod tests;
 
 pub(crate) use actions::{OS_ACTIONS, OsActionEntry};
 #[cfg(test)]
-pub(crate) use actions::{OsActionKind, desktop_mode_live_badge_for_active};
+pub(crate) use actions::{OsActionKind, desktop_mode_review_badge};
 pub(crate) use studio_core::StudioSettingEntry;
 pub use studio_system::audit_command_catalog_copy;
 

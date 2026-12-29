@@ -61,7 +61,7 @@ pub fn solve_dynamic_theme_tuned(
 }
 
 /// Resolve BOTH `(dark_theme, light_theme)` from the same [`DynamicThemeRequest`] so dual-polarity
-/// cross-app writers (`write_cross_app_themes_pair`) never fall back to a static preset.
+/// named cross-application theme resources never fall back to a static preset.
 pub fn resolve_dynamic_theme_pair(req: &DynamicThemeRequest) -> (ResolvedTheme, ResolvedTheme) {
     let mut dark_req = *req;
     dark_req.mode = ColorMode::Dark;

@@ -4,7 +4,7 @@
 use crate::contrast::Rgb;
 use crate::tokens::ResolvedTheme;
 
-use super::super::atomic_io::sanitize_comment_token;
+use super::super::text::sanitize_comment_token;
 
 /// Render Niri >= 26.04 `theme.kdl` synchronizing focus-ring, tab-indicator, overview backdrop,
 /// window rules, and layer-shell corner/blur/shadow geometry (including `niridesk-ai`) with `ResolvedTheme`.

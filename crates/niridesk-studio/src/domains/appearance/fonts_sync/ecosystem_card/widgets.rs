@@ -3,17 +3,14 @@
 //! never infer an applied theme from a binary or a file's mere presence.
 
 use super::copy;
-use crate::{
-    domains::{
-        BadgeKind, append_tile_to_grid, build_section_card, build_tile_grid, configure_ellipsize,
-        set_badge_state, set_pointer,
-    },
-    runtime::EcoSyncState,
+use crate::domains::{
+    BadgeKind, append_tile_to_grid, build_section_card, build_tile_grid, configure_ellipsize,
+    set_badge_state, set_pointer,
 };
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::theme_publication::{TARGETS, Target};
+use niridesk_sys::theme_publication::{App, Issue, TARGETS, Target};
 
 type Chip = (&'static str, gtk4::Button, gtk4::Label);
 
@@ -163,20 +160,43 @@ impl Widgets {
         targets
     }
 
-    pub fn show_probes(&self, items: Vec<(&'static str, EcoSyncState)>, loc: UiLocale) {
-        for (name, status) in items {
-            let Some((_, _, badge)) = self.chips.iter().find(|(n, _, _)| *n == name) else {
-                continue;
+    /// Count the same files users see in this group's selector. A partial
+    /// failure must not hide the other choices or imply a successful write.
+    pub fn show_probes(&self, items: Vec<(App, Result<bool, Issue>)>, loc: UiLocale) {
+        for (name, _, badge) in &self.chips {
+            let mut total = 0;
+            let mut enabled = 0;
+            let mut paused = 0;
+            for (app, result) in &items {
+                if copy::group(*app) == *name {
+                    total += 1;
+                    match result {
+                        Ok(true) => enabled += 1,
+                        Ok(false) => (),
+                        Err(_) => paused += 1,
+                    }
+                }
+            }
+            let (kind, text) = if total == 0 {
+                (BadgeKind::Neutral, tr(loc, "未知", "Unknown").to_owned())
+            } else if paused > 0 {
+                (BadgeKind::Warn, tr(loc, "需核对", "Review").to_owned())
+            } else if enabled > 0 {
+                (
+                    BadgeKind::Accent,
+                    format!("{} {enabled}/{total}", tr(loc, "跟随", "Auto")),
+                )
+            } else {
+                (BadgeKind::Neutral, tr(loc, "手动", "Manual").to_owned())
             };
-            // Availability is only a hint. A removed program or a copied
-            // file cannot grant write access, clear an opt-in or erase undo.
-            let (path, text) = match &status {
-                EcoSyncState::Synced(p) => (p, tr(loc, "有文件", "File")),
-                EcoSyncState::NotInstalled(p) => (p, tr(loc, "未检测", "Not found")),
-                EcoSyncState::Failed(p) => (p, tr(loc, "可检查", "Check")),
+            badge.set_visible(true);
+            set_badge_state(badge, kind, &text);
+            let detail = if loc.is_zh() {
+                format!("共 {total} 个文件，跟随 {enabled} 个，需核对 {paused} 个。")
+            } else {
+                format!("{total} files, {enabled} following, {paused} to review.")
             };
-            badge.set_visible(!path.is_empty());
-            set_badge_state(badge, BadgeKind::Neutral, text);
+            badge.set_tooltip_text((total != 0).then_some(detail.as_str()));
         }
     }
     pub fn show_receipt(&self, text: &str) {

@@ -1,322 +1,305 @@
-//! Outer `"configs-portable-bundle"` widget tree, cycle-free [`WeakBundleWidgets`], and
-//! `FileDialog::save` export wiring.
-//!
-//! - **Owns**: building the portable bundle card, downgrading all interactive GTK handles into
-//!   `WeakBundleWidgets`, and wiring `btn_export` using weak refs only.
-//! - **Does NOT own**: preview/import handlers (`preview_and_import.rs`) or text sanitization
-//!   (`copy_and_sanitize.rs`).
-//! - **Cycle-free invariant**: Replaces the former `Rc<dyn Fn()>` strong widget closure with
-//!   `WeakBundleWidgets::sync_buttons` so destroying the card releases every widget immediately.
+//! Portable settings UI for the registered card. Weak handles own no widget.
+//! All selection, cancellation, review and publish callbacks use the same
+//! generation. Unmapping closes outstanding requests and forgets filenames.
 
-use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
-use std::rc::Rc;
-
+use super::copy_and_sanitize as copy;
+use crate::{
+    domains::{
+        DomainCoordinator, build_section_card, clear_box_children,
+        configs_audit::ConfigsAuditHooks, make_pill_button,
+    },
+    runtime::StudioRuntime,
+};
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_ipc::{DaemonRequest, UiLocale};
-use niridesk_sys::{
-    AppearanceConfigFile, LanguageConfigFile, PortableBundlePreview, UserDesktopState,
-    default_bundle_export_path, export_portable_bundle,
+use niridesk_ipc::UiLocale;
+use niridesk_sys::PortableBundleAction as Action;
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
-use super::copy_and_sanitize::{
-    BUNDLE_PATH_MAX_CHARS, format_bundle_export_error, sanitize_bundle_display_text,
-};
-use super::preview_and_import::{wire_import_button, wire_preview_button};
-use crate::domains::configs_audit::ConfigsAuditHooks;
-use crate::domains::{DomainCoordinator, build_section_card, configure_ellipsize, make_pill_button};
-use crate::i18n_helpers::format_bytes_compact;
-use crate::runtime::{ActiveThemeConfig, StudioRuntime};
-
-pub(super) type PostImportFiles = (UserDesktopState, AppearanceConfigFile, LanguageConfigFile);
-
-pub(super) fn apply_post_import_sync(
-    rt: &StudioRuntime,
-    coord: &DomainCoordinator,
-    files: &PostImportFiles,
-) {
-    let (disk_state, app_file, lang_file) = files;
-    let scale = rt.theme_state.borrow().output_scale;
-    let prev_locale = rt.theme_state.borrow().locale;
-    let new_cfg = ActiveThemeConfig::from_files(disk_state, app_file, lang_file, scale);
-    *rt.theme_state.borrow_mut() = new_cfg.clone();
-    coord.notify_theme_changed(&new_cfg);
-    rt.reload_saved_appearance();
-    rt.send_daemon_ipc(DaemonRequest::ReloadPowerTimers);
-    rt.send_daemon_ipc(DaemonRequest::ReloadPerformancePolicy);
-    rt.send_daemon_ipc(DaemonRequest::ReloadNotificationRules);
-    rt.send_daemon_ipc(DaemonRequest::ReloadNightLight);
-    if new_cfg.locale != prev_locale {
-        coord.request_locale_switch(new_cfg.locale);
+#[derive(Default)]
+pub(super) struct Gate {
+    revision: Cell<u64>,
+    token: RefCell<Option<Arc<AtomicBool>>>,
+    pub busy: Cell<bool>,
+}
+impl Gate {
+    pub fn invalidate(&self) {
+        self.revision.set(self.revision.get().saturating_add(1));
+        if let Some(old) = self.token.take() {
+            old.store(true, Ordering::Release);
+        }
+        self.busy.set(false);
+    }
+    pub fn start(&self) -> u64 {
+        self.invalidate();
+        self.token.replace(Some(Arc::new(AtomicBool::new(false))));
+        self.revision.get()
+    }
+    pub fn token(&self, ticket: u64) -> Option<Arc<AtomicBool>> {
+        if ticket != self.revision.get() {
+            return None;
+        }
+        self.token.borrow().clone()
+    }
+}
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.invalidate();
     }
 }
 
-/// Shared mutable state for export/preview/import handlers (never retains strong GTK widgets).
-#[derive(Clone)]
-pub(super) struct BundleState {
-    pub(super) busy: Rc<Cell<bool>>,
-    pub(super) preview: Rc<RefCell<Option<PortableBundlePreview>>>,
+pub(super) struct View {
+    pub rt: StudioRuntime,
+    pub coord: DomainCoordinator,
+    pub hooks: ConfigsAuditHooks,
+    pub loc: UiLocale,
+    pub gate: Gate,
+    pub rows: glib::WeakRef<gtk4::Box>,
+    pub panel: glib::WeakRef<gtk4::Box>,
+    pub status: glib::WeakRef<gtk4::Label>,
+    pub summary: glib::WeakRef<gtk4::Label>,
+    pub buttons: [glib::WeakRef<gtk4::Button>; 3],
+    pub refresh: glib::WeakRef<gtk4::Button>,
+    pub selection: RefCell<Option<(Action, PathBuf)>>,
 }
 
-/// Weak handles to every mutable widget inside `"configs-portable-bundle"`.
-/// Captured by signal, dialog, and async callbacks to eliminate strong GTK reference cycles.
-#[derive(Clone)]
-pub(super) struct WeakBundleWidgets {
-    pub(super) btn_export: glib::WeakRef<gtk4::Button>,
-    pub(super) btn_preview: glib::WeakRef<gtk4::Button>,
-    pub(super) btn_import: glib::WeakRef<gtk4::Button>,
-    pub(super) status_lbl: glib::WeakRef<gtk4::Label>,
-    pub(super) preview_panel: glib::WeakRef<gtk4::Box>,
-    pub(super) prev_path_lbl: glib::WeakRef<gtk4::Label>,
-    pub(super) prev_count_badge: glib::WeakRef<gtk4::Label>,
-    pub(super) prev_list_box: glib::WeakRef<gtk4::Box>,
+pub(super) fn label(text: &str) -> gtk4::Label {
+    let item = gtk4::Label::new(Some(text));
+    item.set_xalign(0.);
+    item.set_wrap(true);
+    item.set_natural_wrap_mode(gtk4::NaturalWrapMode::None);
+    item.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    item.set_hexpand(true);
+    item.add_css_class("nd-caption");
+    item
 }
-
-impl WeakBundleWidgets {
-    /// Synchronize action button sensitivity without retaining strong widget clones.
-    pub(super) fn sync_buttons(&self, busy: bool, has_preview: bool, read_only: bool) {
-        if let Some(btn) = self.btn_export.upgrade() {
-            btn.set_sensitive(!read_only && !busy);
-        }
-        if let Some(btn) = self.btn_preview.upgrade() {
-            btn.set_sensitive(!busy);
-        }
-        if let Some(btn) = self.btn_import.upgrade() {
-            btn.set_sensitive(!read_only && !busy && has_preview);
-        }
-    }
-
-    pub(super) fn set_status(&self, text: &str, is_error: bool) {
-        if let Some(lbl) = self.status_lbl.upgrade() {
-            if is_error {
-                lbl.add_css_class("error");
-            } else {
-                lbl.remove_css_class("error");
-            }
-            lbl.set_text(text);
-        }
-    }
-}
-
-/// Ensure an export destination path ends with `.tar.gz` or `.tgz` (ASCII case-insensitive),
-/// preserving original casing and raw OS bytes when appending `.tar.gz`.
 pub(super) fn ensure_bundle_export_extension(dest_path: PathBuf) -> PathBuf {
     let lower = dest_path.to_string_lossy().to_ascii_lowercase();
     if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        dest_path
-    } else {
-        let mut os = dest_path.into_os_string();
-        os.push(".tar.gz");
-        PathBuf::from(os)
+        return dest_path;
+    }
+    let mut raw = dest_path.into_os_string();
+    raw.push(".tar.gz");
+    PathBuf::from(raw)
+}
+
+impl View {
+    pub fn message(&self, text: &str, error: bool) {
+        if let Some(label) = self.status.upgrade() {
+            if error {
+                label.add_css_class("error");
+            } else {
+                label.remove_css_class("error");
+            }
+            label.set_text(text);
+        }
+    }
+    pub fn busy(&self, value: bool) {
+        self.gate.busy.set(value);
+        for (index, button) in self.buttons.iter().enumerate() {
+            if let Some(button) = button.upgrade() {
+                button.set_sensitive(!value && (index != 0 || !self.rt.read_only_mode));
+            }
+        }
+        if let Some(panel) = self.panel.upgrade() {
+            panel.set_sensitive(!value);
+        }
+        if let Some(refresh) = self.refresh.upgrade() {
+            refresh.set_sensitive(!value);
+            refresh.set_visible(self.selection.borrow().is_some());
+        }
+    }
+    pub fn window(&self) -> Option<gtk4::Window> {
+        self.status
+            .upgrade()
+            .filter(|l| l.is_mapped())?
+            .root()?
+            .downcast()
+            .ok()
+    }
+    pub fn clear(&self, forget: bool) {
+        if forget {
+            self.selection.take();
+        }
+        if let Some(rows) = self.rows.upgrade() {
+            clear_box_children(&rows);
+        }
+        if let Some(panel) = self.panel.upgrade() {
+            panel.set_visible(false);
+        }
+    }
+
+    fn choose(self: &Rc<Self>, action: Action) {
+        if self.gate.busy.get() || (action == Action::Export && self.rt.read_only_mode) {
+            return;
+        }
+        let Some(window) = self.window() else {
+            return;
+        };
+        let l = self.loc;
+        let ticket = self.gate.start();
+        self.clear(true);
+        self.busy(true);
+        if action == Action::Undo {
+            self.inspect(ticket, action, PathBuf::new());
+            return;
+        }
+        let exporting = action == Action::Export;
+        let title = if exporting {
+            tr(l, "选择迁移包的新文件名", "Choose a new bundle filename")
+        } else {
+            tr(l, "选择本地迁移包", "Choose a local bundle")
+        };
+        let dialog = gtk4::FileDialog::builder().title(title).modal(true).build();
+        let view = self.clone();
+        let ready = move |result: Result<gtk4::gio::File, glib::Error>| {
+            if view.gate.token(ticket).is_none() {
+                return;
+            }
+            let Ok(file) = result else {
+                view.busy(false);
+                view.message(tr(l, "已关闭文件选择。", "File selection closed."), false);
+                return;
+            };
+            let Some(path) = file.path() else {
+                view.busy(false);
+                view.message(tr(l, "请选择本地文件。", "Choose a local file."), true);
+                return;
+            };
+            let path = if exporting {
+                ensure_bundle_export_extension(path)
+            } else {
+                path
+            };
+            view.inspect(ticket, action, path);
+        };
+        if exporting {
+            // A suggested basename needs no XDG or filesystem query on GTK.
+            dialog.set_initial_name(Some("niridesk-portable.tar.gz"));
+            dialog.save(Some(&window), gtk4::gio::Cancellable::NONE, ready);
+        } else {
+            let filter = gtk4::FileFilter::new();
+            filter.set_name(Some(tr(l, "迁移包", "Portable bundles")));
+            for ext in ["tar.gz", "tgz"] {
+                filter.add_suffix(ext);
+            }
+            let list = gtk4::gio::ListStore::new::<gtk4::FileFilter>();
+            list.append(&filter);
+            dialog.set_filters(Some(&list));
+            dialog.open(Some(&window), gtk4::gio::Cancellable::NONE, ready);
+        }
     }
 }
 
-fn wire_export_button(
-    btn_export: &gtk4::Button,
-    runtime: &StudioRuntime,
-    coord: &DomainCoordinator,
-    widgets: &WeakBundleWidgets,
-    state: &BundleState,
-    loc: UiLocale,
-) {
-    let (rt, coord_e, widgets_e, st_e) =
-        (runtime.clone(), coord.clone(), widgets.clone(), state.clone());
-
-    btn_export.connect_clicked(move |btn| {
-        if rt.read_only_mode || st_e.busy.get() {
-            return;
-        }
-        let def_path = default_bundle_export_path();
-        let dialog = gtk4::FileDialog::builder()
-            .title(tr(
-                loc,
-                "导出 NiriDesk 跨机便携迁移包 (.tar.gz)",
-                "Export NiriDesk Portable Bundle (.tar.gz)",
-            ))
-            .modal(true)
-            .build();
-        if let Some(parent_dir) = def_path.parent() {
-            dialog.set_initial_folder(Some(&gtk4::gio::File::for_path(parent_dir)));
-        }
-        if let Some(fname) = def_path.file_name().and_then(|s| s.to_str()) {
-            dialog.set_initial_name(Some(fname));
-        }
-        let parent_win = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
-        let (rt_c, coord_c, widgets_c, st_c) =
-            (rt.clone(), coord_e.clone(), widgets_e.clone(), st_e.clone());
-
-        dialog.save(parent_win.as_ref(), gtk4::gio::Cancellable::NONE, move |res| {
-            if st_c.busy.get() {
-                return;
-            }
-            let Ok(file) = res else {
-                return;
-            };
-            let Some(dest_path) = file.path() else {
-                return;
-            };
-            let dest_path = ensure_bundle_export_extension(dest_path);
-
-            st_c.busy.set(true);
-            widgets_c.sync_buttons(true, st_c.preview.borrow().is_some(), rt_c.read_only_mode);
-            widgets_c.set_status(
-                tr(
-                    loc,
-                    "正在筛选可移植配置并打包 tar.gz 迁移包…",
-                    "Collecting portable configs and building .tar.gz archive...",
-                ),
-                false,
-            );
-
-            let st_done = st_c.clone();
-            let widgets_done = widgets_c.clone();
-            let coord_done = coord_c.clone();
-            let read_only = rt_c.read_only_mode;
-
-            coord_c.spawn_scoped(
-                &rt_c,
-                async move { export_portable_bundle(&dest_path).await },
-                move |exp_res| {
-                    st_done.busy.set(false);
-                    widgets_done.sync_buttons(false, st_done.preview.borrow().is_some(), read_only);
-                    match exp_res {
-                        Ok(outcome) => {
-                            let size_txt = format_bytes_compact(outcome.archive_bytes);
-                            let fcnt = outcome.manifest.files.len();
-                            let safe_path = sanitize_bundle_display_text(
-                                &outcome.archive_path.to_string_lossy(),
-                                BUNDLE_PATH_MAX_CHARS,
-                            );
-                            let msg = if loc.is_zh() {
-                                format!(
-                                    "导出成功：已打包 {fcnt} 份可移植配置（归档体积 {size_txt}），保存至 {safe_path}。"
-                                )
-                            } else {
-                                format!(
-                                    "Exported {fcnt} portable configs ({size_txt}) to {safe_path}"
-                                )
-                            };
-                            widgets_done.set_status(&msg, false);
-                            coord_done.toast(&msg);
-                        }
-                        Err(err) => {
-                            let msg = format_bundle_export_error(&err.to_string(), loc);
-                            widgets_done.set_status(&msg, true);
-                            coord_done.toast(&msg);
-                        }
-                    }
-                },
-            );
-        });
-    });
+pub(super) fn controls(body: &gtk4::Box, l: UiLocale) -> [gtk4::Button; 3] {
+    let row = gtk4::FlowBox::builder()
+        .min_children_per_line(1)
+        .max_children_per_line(3)
+        .column_spacing(8)
+        .row_spacing(4)
+        .selection_mode(gtk4::SelectionMode::None)
+        .build();
+    let buttons = [
+        make_pill_button(tr(l, "预览导出", "Review export"), true),
+        make_pill_button(tr(l, "选择迁移包", "Open bundle"), false),
+        make_pill_button(tr(l, "查看可撤销项", "Review undo"), false),
+    ];
+    for btn in &buttons {
+        row.insert(btn, -1);
+    }
+    body.append(&row);
+    buttons
 }
 
-/// Build Card `"configs-portable-bundle"` for Portable Machine Migration `.tar.gz` Export,
-/// Tar-Slip-Safe Preview, and Transactional Import.
 pub(in crate::domains::configs_audit) fn build_portable_bundle_card(
     runtime: &StudioRuntime,
     coord: &DomainCoordinator,
     hooks: &ConfigsAuditHooks,
     loc: UiLocale,
 ) -> gtk4::Box {
-    let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
     let (card, actions, body) = build_section_card(
-        tr(loc, "跨机便携迁移包与恢复", "Portable Machine Migration Bundle"),
+        tr(loc, "跨机迁移设置", "Portable settings"),
         Some(tr(
             loc,
-            "将可移植的用户级 Niri 模块、环境变量与桌面偏好打包为 tar.gz 迁移包（严格排除显示器、显卡渲染守护、隐私数据库与 /etc 主机配置），支持安全预览与校验后事务导入。",
-            "Export portable user-level Niri, env, and desktop configs into a .tar.gz bundle (strictly excluding display/render guards, secrets, and /etc), with tar-slip-safe preview and KDL-validated import.",
+            "将偏好、桌面设置和终端配色带到另一台电脑。导入和撤销时，逐项查看并确认更改。",
+            "Move preferences, desktop settings and terminal colors to another computer. Review and confirm each import or undo.",
         )),
     );
-
-    let mode_badge = gtk4::Label::new(Some(tr(loc, "跨机可移植", "Portable")));
-    mode_badge.add_css_class("nd-badge");
-    mode_badge.add_css_class("nd-badge-accent");
-    actions.append(&mode_badge);
-
-    let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let btn_export = make_pill_button(tr(loc, "导出 tar.gz 迁移包", "Export .tar.gz Bundle"), true);
-    let btn_preview = make_pill_button(tr(loc, "选择并预览迁移包", "Choose & Preview Bundle"), false);
-    let btn_import = make_pill_button(tr(loc, "确认事务性导入", "Apply Transactional Import"), false);
-    btn_import.add_css_class("nd-action-primary");
-    btn_import.set_sensitive(false);
-
-    if runtime.read_only_mode {
-        btn_export.set_sensitive(false);
-        btn_export.set_tooltip_text(Some(ro_tip));
-        btn_import.set_tooltip_text(Some(ro_tip));
-    }
-
-    btn_row.append(&btn_export);
-    btn_row.append(&btn_preview);
-    btn_row.append(&btn_import);
-    body.append(&btn_row);
-
-    let status_lbl = gtk4::Label::new(Some(tr(
-        loc,
-        "导入过程严格校验压缩包内路径，自动保留本机显示器布局、显卡渲染防护与系统级配置不被覆盖。",
-        "Imports reject any unsafe tar paths and strictly preserve host display, render-guard, secret DB, and /etc configs.",
-    )));
-    status_lbl.add_css_class("nd-caption");
-    status_lbl.set_halign(gtk4::Align::Start);
-    status_lbl.set_wrap(true);
-    status_lbl.set_xalign(0.0);
-    body.append(&status_lbl);
-
-    // Preview panel (hidden until a bundle is previewed)
-    let preview_panel = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    preview_panel.add_css_class("nd-inset");
-    preview_panel.set_visible(false);
-
-    let prev_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let prev_title = gtk4::Label::new(Some(tr(loc, "迁移包内容清单预览", "Bundle Manifest Preview")));
-    prev_title.add_css_class("nd-row-title");
-    let prev_path_lbl = gtk4::Label::new(None);
-    prev_path_lbl.add_css_class("nd-caption");
-    prev_path_lbl.add_css_class("nd-user-content");
-    prev_path_lbl.set_halign(gtk4::Align::Start);
-    prev_path_lbl.set_hexpand(true);
-    configure_ellipsize(&prev_path_lbl, 52);
-    let prev_count_badge = gtk4::Label::new(None);
-    prev_count_badge.add_css_class("nd-badge");
-    prev_count_badge.add_css_class("nd-tabular");
-    prev_hdr.append(&prev_title);
-    prev_hdr.append(&prev_path_lbl);
-    prev_hdr.append(&prev_count_badge);
-    preview_panel.append(&prev_hdr);
-
-    let prev_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-    let prev_scroll = gtk4::ScrolledWindow::builder()
+    let badge = gtk4::Label::new(Some(tr(loc, "跨机可用", "Portable")));
+    badge.add_css_class("nd-badge");
+    badge.add_css_class("nd-badge-accent");
+    actions.append(&badge);
+    let buttons = controls(&body, loc);
+    let status = label(copy::excluded(loc));
+    body.append(&status);
+    let panel = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    panel.add_css_class("nd-inset");
+    panel.set_visible(false);
+    let summary = label("");
+    panel.append(&summary);
+    let rows = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    let scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
         .min_content_height(100)
-        .max_content_height(220)
+        .max_content_height(248)
         .propagate_natural_height(true)
         .hexpand(true)
-        .child(&prev_list_box)
+        .child(&rows)
         .build();
-    preview_panel.append(&prev_scroll);
-    body.append(&preview_panel);
-
-    let widgets = WeakBundleWidgets {
-        btn_export: btn_export.downgrade(),
-        btn_preview: btn_preview.downgrade(),
-        btn_import: btn_import.downgrade(),
-        status_lbl: status_lbl.downgrade(),
-        preview_panel: preview_panel.downgrade(),
-        prev_path_lbl: prev_path_lbl.downgrade(),
-        prev_count_badge: prev_count_badge.downgrade(),
-        prev_list_box: prev_list_box.downgrade(),
-    };
-    let state = BundleState {
-        busy: Rc::new(Cell::new(false)),
-        preview: Rc::new(RefCell::new(None)),
-    };
-
-    wire_export_button(&btn_export, runtime, coord, &widgets, &state, loc);
-    wire_preview_button(&btn_preview, runtime, coord, &widgets, &state, loc);
-    wire_import_button(&btn_import, runtime, coord, hooks, &widgets, &state, loc);
-
+    panel.append(&scroll);
+    body.append(&panel);
+    let refresh = make_pill_button(tr(loc, "重新核对", "Review again"), false);
+    refresh.set_halign(gtk4::Align::Start);
+    body.append(&refresh);
+    let view = Rc::new(View {
+        rt: runtime.clone(),
+        coord: coord.clone(),
+        hooks: hooks.clone(),
+        loc,
+        gate: Gate::default(),
+        panel: panel.downgrade(),
+        summary: summary.downgrade(),
+        rows: rows.downgrade(),
+        status: status.downgrade(),
+        buttons: buttons.each_ref().map(|b| b.downgrade()),
+        refresh: refresh.downgrade(),
+        selection: RefCell::new(None),
+    });
+    view.busy(false);
+    for (btn, action) in buttons
+        .into_iter()
+        .zip([Action::Export, Action::Import, Action::Undo])
+    {
+        let view = view.clone();
+        btn.connect_clicked(move |_| view.choose(action));
+    }
+    let retry = view.clone();
+    refresh.connect_clicked(move |_| {
+        if retry.gate.busy.get() {
+            return;
+        }
+        let Some((action, path)) = retry.selection.borrow().clone() else {
+            return;
+        };
+        let ticket = retry.gate.start();
+        retry.clear(false);
+        retry.busy(true);
+        retry.inspect(ticket, action, path);
+    });
+    card.connect_unmap(move |_| {
+        view.gate.invalidate();
+        view.clear(true);
+        view.busy(false);
+        view.message(copy::excluded(loc), false);
+    });
     card
 }

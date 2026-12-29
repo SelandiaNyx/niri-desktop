@@ -2,7 +2,6 @@
 
 use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::{RailStyle, StudioTab, UiLocale, is_valid_studio_card_id};
-use niridesk_sys::desktop_modes::DesktopModeProfile;
 
 use super::*;
 use crate::state::{ShellModel, UiEvent};
@@ -116,7 +115,7 @@ use crate::state::{ShellModel, UiEvent};
             .find(|s| s.card_id == "home-modes")
             .expect("expected home-modes in Omni-Ray STUDIO_SETTINGS");
         assert_eq!(entry.tab, StudioTab::Home);
-        assert_eq!(entry.title(UiLocale::ZhCn), "一键场景模式");
+        assert_eq!(entry.title(UiLocale::ZhCn), "桌面场景");
         assert_eq!(entry.title(UiLocale::EnUs), "Quick Scene Modes");
         for loc in UiLocale::ALL {
             assert_eq!(validate_single_language_copy(loc, entry.title(loc)), Ok(()));
@@ -233,83 +232,18 @@ use crate::state::{ShellModel, UiEvent};
             }
         }
 
-        let active_states = [
-            None,
-            Some(DesktopModeProfile::Focus),
-            Some(DesktopModeProfile::Gaming),
-            Some(DesktopModeProfile::Presentation),
-            Some(DesktopModeProfile::Eco),
-        ];
-        for active in active_states {
-            for kind in mode_kinds {
-                for loc in UiLocale::ALL {
-                    if let Some(badge) = desktop_mode_live_badge_for_active(kind, active, loc) {
-                        assert_eq!(
-                            validate_single_language_copy(loc, badge),
-                            Ok(()),
-                            "live badge '{badge}' failed purity for {kind:?} active={active:?} loc={loc:?}"
-                        );
-                    }
-                }
+        for kind in mode_kinds {
+            for loc in UiLocale::ALL {
+                let text=desktop_mode_review_badge(kind,loc).unwrap();
+                assert_eq!(validate_single_language_copy(loc,text),Ok(()));
             }
         }
     }
 
     #[test]
-    fn desktop_mode_live_badge_highlights_active_mode_and_undo_label() {
-        assert_eq!(
-            desktop_mode_live_badge_for_active(OsActionKind::FocusMode, None, UiLocale::ZhCn),
-            None
-        );
-        assert_eq!(
-            desktop_mode_live_badge_for_active(
-                OsActionKind::UndoDesktopMode,
-                None,
-                UiLocale::EnUs
-            ),
-            None
-        );
-
-        assert_eq!(
-            desktop_mode_live_badge_for_active(
-                OsActionKind::GamingMode,
-                Some(DesktopModeProfile::Gaming),
-                UiLocale::ZhCn
-            ),
-            Some("当前启用")
-        );
-        assert_eq!(
-            desktop_mode_live_badge_for_active(
-                OsActionKind::GamingMode,
-                Some(DesktopModeProfile::Gaming),
-                UiLocale::EnUs
-            ),
-            Some("Active")
-        );
-        assert_eq!(
-            desktop_mode_live_badge_for_active(
-                OsActionKind::FocusMode,
-                Some(DesktopModeProfile::Gaming),
-                UiLocale::EnUs
-            ),
-            None
-        );
-        assert_eq!(
-            desktop_mode_live_badge_for_active(
-                OsActionKind::UndoDesktopMode,
-                Some(DesktopModeProfile::Presentation),
-                UiLocale::ZhCn
-            ),
-            Some("撤销演示")
-        );
-        assert_eq!(
-            desktop_mode_live_badge_for_active(
-                OsActionKind::UndoDesktopMode,
-                Some(DesktopModeProfile::Presentation),
-                UiLocale::EnUs
-            ),
-            Some("Undo Present")
-        );
+    fn desktop_mode_live_badge_does_not_claim_an_unverified_active_mode() {
+        assert_eq!(desktop_mode_review_badge(OsActionKind::FocusMode,UiLocale::ZhCn),Some("审阅"));
+        assert_eq!(desktop_mode_review_badge(OsActionKind::UndoDesktopMode,UiLocale::EnUs),Some("Review"));
     }
 
     #[test]
@@ -585,29 +519,16 @@ use crate::state::{ShellModel, UiEvent};
             OsActionKind::EcoMode,
             OsActionKind::UndoDesktopMode,
         ];
-        let profiles = [
-            None,
-            Some(DesktopModeProfile::Focus),
-            Some(DesktopModeProfile::Gaming),
-            Some(DesktopModeProfile::Presentation),
-            Some(DesktopModeProfile::Eco),
-        ];
-
         for action in OS_ACTIONS {
             let is_mode = mode_kinds.contains(&action.kind);
-            for active in profiles {
-                let zh = desktop_mode_live_badge_for_active(action.kind, active, UiLocale::ZhCn);
-                let en = desktop_mode_live_badge_for_active(action.kind, active, UiLocale::EnUs);
-                if !is_mode {
-                    assert_eq!(zh, None, "non-mode {:?} returned badge", action.kind);
-                    assert_eq!(en, None, "non-mode {:?} returned badge", action.kind);
-                } else if let (Some(z), Some(e)) = (zh, en) {
-                    assert_ne!(z, e);
-                    assert_no_forbidden_catalog_chars("live_badge.zh", z, false);
-                    assert_no_forbidden_catalog_chars("live_badge.en", e, false);
-                } else {
-                    assert_eq!(zh.is_some(), en.is_some());
-                }
+            let zh = desktop_mode_review_badge(action.kind, UiLocale::ZhCn);
+            let en = desktop_mode_review_badge(action.kind, UiLocale::EnUs);
+            assert_eq!(zh.is_some(),is_mode);
+            assert_eq!(en.is_some(),is_mode);
+            if let (Some(z),Some(e))=(zh,en){
+                assert_ne!(z,e);
+                assert_no_forbidden_catalog_chars("review_badge.zh", z, false);
+                assert_no_forbidden_catalog_chars("review_badge.en", e, false);
             }
         }
     }

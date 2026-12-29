@@ -41,7 +41,7 @@
   niridesk-ctl locale toggle          # 即时在 zh_CN（纯中文）与 en_US（纯英文）间切换
   niridesk-ctl theme-toggle           # 直切深浅配色
   niridesk-ctl night-light-toggle     # 直切夜览色温
-  niridesk-ctl mode focus             # 一键桌面场景模式（focus | gaming | presentation | eco | undo）
+  niridesk-ctl mode focus             # 打开桌面场景预览，确认后才应用或恢复（focus | gaming | presentation | eco | undo）
   niridesk-ctl windows                # 直开 Omni-Ray 模糊窗口切换（Ctrl+W 关闭）
   niridesk-ctl commands               # 直开 Omni-Ray 命令面板（27 OS 动作 + 109 Studio 设置项）
   niridesk-ctl cast status            # 查看活跃 Niri 26.04 投屏流状态（动态/固定）
@@ -59,7 +59,7 @@
 - **深跳直达 Studio 指定域与卡片（`OpenStudioCard`）**：
   ```bash
   niridesk-ctl studio performance-gaming --card perf-scx-silicon   # 唤醒 Studio 并自动切换至对应子标签、滚动定位并高亮卡片
-  niridesk-ctl studio configs-audit --card configs-portable-bundle # 直达 Domain 10 便携迁移包卡片
+  niridesk-ctl studio configs-audit --card configs-portable-bundle # 直达跨机迁移设置
   niridesk-studio --tab packages-security --card pkg-flatpak-sandbox # 也可直接携带 --tab / --card 启动或激活单实例
   ```
 - **AI 侧栏、原生截图/识字、渲染守护、硬件外设与录屏**：
@@ -108,7 +108,7 @@
   - 文件被其他程序修改时，先保留草稿，重新加载后核对差异。若提示读回失败，先重新查看当前文件再决定是否继续。编辑器与对应设置卡共享最近一次可用撤销。旧 `.bak` 文件可浏览和清理，不能直接覆盖当前配置。
   - 内核与模块页可查看当前模块、编辑下次开机的加载和屏蔽规则，以及独立的用户会话变量。操作不会主动加载或卸载模块。
   - 「软件包配置变更」只统计候选文件。部分扫描显示下界或未知。点击普通文件后可切换差异和两份全文。可增补时，在候选全文下确认并授权。原文件中的手写行须全部保留，候选不会删除。提交后可以预览和撤销。其他人已编辑时，重新对比后再决定。
-  - **健康检查与恢复**。在配置页分别检查软件包更新留下的候选、Niri 自定义片段和会话环境。恢复默认值可选择一类或全部支持的项目，先看差异，完成后可撤销。若上次恢复中断，请先审阅可恢复项。保留自己编辑的文件，避免覆盖冲突。具体范围见[外观发布与恢复](ARCHITECTURE.md#33-外观发布与恢复)。便携迁移包可能含私人配置和启动命令，旧包请保管在本人私有目录。
+  - **健康检查与恢复**。在配置页分别检查软件包更新留下的候选、Niri 自定义片段和会话环境。恢复默认值可选择一类或全部支持的项目，先看差异，完成后可撤销。若上次恢复中断，请先审阅可恢复项。保留自己编辑的文件，避免覆盖冲突。具体范围见[外观发布与恢复](ARCHITECTURE.md#33-外观发布与恢复)。[跨机迁移设置](ARCHITECTURE.md#36-跨机迁移)会先列出可用组与排除项。导出请选择新文件名，导入按组确认。旧包可能包含命令、私人路径或凭据，请留在私有目录。只从可信来源导入。
 - **声音从哪里播放**。在音频页选择默认输出后，已打开的应用可能沿用原设备。需要单独切换时，在混音器里选择对应播放流的输出。麦克风按钮只控制已核实的默认输入。默认来源为回放监听时，先选择所需输入。若音频服务不可用，恢复连接后点击刷新。
 - **音频卡顿与回声**。在 Studio 的音频页打开混音与缓冲设置，分别查看当前会话和下次启动时的设置。
   - 点击“读取缓冲”查看本次会话的配置。选择“自动”会清除现有的强制帧数。更大的值可能增加延迟，界面给出的是单个缓冲周期的估算。需要恢复时，在当前窗口内点撤销。若服务或设置已经变化，请先重新读取。
@@ -116,7 +116,7 @@
   - USB、PulseAudio 和回声消除分别保存、分别撤销。服务下次启动时才会读取这些设置，正在进行的通话不会被 Studio 主动中断。若文件包含手写内容，Studio 会保留原文并停用模板覆盖。
 - **蓝牙实验接口**。在“网络、蓝牙与远程”中打开蓝牙设备，按需检查实验接口。核对按钮旁的文件原值和拟写入值。当前会话可能仍在使用原值，待服务再次启动后才读取新值。已有连接不会被主动断开。无法核实时保留原设置。
 - **网络代理、`/etc/hosts` 隔离区块与个性化窗口规则（Domain 5 & Domain 9）**：
-  - 停用代理只移除 `60-niridesk-proxy.conf` 中的代理变量。用户环境变量卡片管理 `61-niridesk-user-env.conf`。两处均保留注释与其他设置，撤销会核对当前文件和原目录。若曾另行编辑，请先刷新。重新登录后再检查新启动的用户服务，其他配置文件可能覆盖相同变量。
+  - 代理预览仅显示变量名和风险，保存前请核对改动的变量及大小写。停用只移除 `60-niridesk-proxy.conf` 中的代理变量。用户环境变量卡片管理 `61-niridesk-user-env.conf`。两处均保留注释与其他设置，撤销会核对当前文件和原目录。若曾另行编辑，请先刷新。重新登录后再检查新启动的用户服务，其他配置文件可能覆盖相同变量。
   - `window_rules/` 将 Studio 定制的单应用窗口规则隔离写回 `niri/conf/custom-window-rules.kdl`（全树 `niri validate -c` 门禁，不影响 `windows.kdl` 与 `window-rules-games.kdl`）。
 - **Systemd 服务、定时器、SMART/fstab、硬件拓扑与资源监控 Pro（Domain 6 & Domain 7）**：
   - 在“内核引导与快照”中区分本次运行的条目和下次启动的默认项。GRUB 只展示菜单。支持更改时先确认卷、条目标识和内核路径，再授权。撤销需在退出会话或重启前完成。若系统报告结果未知，请先刷新并核对默认项。

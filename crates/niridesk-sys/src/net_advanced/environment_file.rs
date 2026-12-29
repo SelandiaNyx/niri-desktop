@@ -174,14 +174,29 @@ impl Snapshot {
         Self::read(kind, dir.into(), dir.join(".niridesk-history"))
     }
 
-    fn read(kind: Kind, folder_path: PathBuf, history: PathBuf) -> Result<Self, SystemOpsError> {
-        let dir = folder(&folder_path, false).map_err(map_error)?;
+    // Passive observers must not load undo records, which may contain old
+    // credentials, or create missing files. Reuse the editor's path checks.
+    fn observe(
+        kind: Kind,
+        folder_path: &Path,
+    ) -> Result<(Option<Identity>, Option<Image>), SystemOpsError> {
+        let dir = folder(folder_path, false).map_err(map_error)?;
         let image = if let Some(dir) = &dir {
             Image::read(&anchored(dir).join(kind.leaf()), LIMIT).map_err(map_error)?
         } else {
             None
         };
         let parent = dir.as_ref().map(identity).transpose()?;
+        Ok((parent, image))
+    }
+
+    pub(super) fn saved_proxy_text(config_root: &Path) -> Result<Option<String>, SystemOpsError> {
+        let (_, image) = Self::observe(Kind::Proxy, &config_root.join("environment.d"))?;
+        Ok(image.map(|image| image.text))
+    }
+
+    fn read(kind: Kind, folder_path: PathBuf, history: PathBuf) -> Result<Self, SystemOpsError> {
+        let (parent, image) = Self::observe(kind, &folder_path)?;
         let mut out = Self {
             kind,
             folder: folder_path,

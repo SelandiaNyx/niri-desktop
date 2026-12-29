@@ -6,15 +6,16 @@
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::net_advanced::ProxyProfile;
+use niridesk_sys::net_advanced::{ProxyProfile, ProxyReview};
 use niridesk_sys::{SystemOpsError, SystemProxyConfig, validate_system_proxy_config};
 
+use super::impact;
 use super::sanitize::{
     format_proxy_disable_error, format_proxy_enable_validation_error, format_proxy_probe_error,
     format_proxy_save_error, format_proxy_toggle_error, format_proxy_validation_error,
 };
 use super::weak_state::ProxyCardCtx;
-use crate::domains::confirm_destructive;
+use crate::domains::{confirm_action, confirm_destructive};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -41,8 +42,8 @@ impl Action {
             ),
             Self::Save | Self::Enable => tr(
                 loc,
-                "代理设置已保存，重新登录后由用户服务继承。",
-                "Proxy settings saved for user services at the next login.",
+                "代理文件已核对。重新登录后，用户服务可以继承这些变量。",
+                "Saved file verified. User services can inherit these variables after login.",
             ),
         }
     }
@@ -80,16 +81,172 @@ impl Action {
     }
 }
 
-fn run(ctx: &ProxyCardCtx, action: Action) {
-    if ctx.busy.get() || (action != Action::Refresh && !ctx.writable()) {
+#[derive(Clone, Copy)]
+struct Ticket {
+    generation: u64,
+    draft: u64,
+    visit: u64,
+}
+
+impl Ticket {
+    fn current(ctx: &ProxyCardCtx) -> Self {
+        Self {
+            generation: ctx.generation.get(),
+            draft: ctx.draft.get(),
+            visit: ctx.visit.get(),
+        }
+    }
+    fn matches(self, ctx: &ProxyCardCtx) -> bool {
+        self.generation == ctx.generation.get()
+            && self.draft == ctx.draft.get()
+            && self.visit == ctx.visit.get()
+    }
+    fn start(ctx: &ProxyCardCtx) -> Option<Self> {
+        if ctx.busy.get() || ctx.runtime.read_only_mode || !mapped(ctx) {
+            return None;
+        }
+        ctx.busy.set(true);
+        ctx.generation.set(ctx.generation.get().wrapping_add(1));
+        ctx.sync_sensitivity();
+        Some(Self::current(ctx))
+    }
+    fn finish(self, ctx: &ProxyCardCtx) -> bool {
+        if ctx.generation.get() != self.generation {
+            return false;
+        }
+        ctx.busy.set(false);
+        ctx.sync_sensitivity();
+        true
+    }
+}
+
+fn mapped(ctx: &ProxyCardCtx) -> bool {
+    ctx.widgets
+        .refresh_btn
+        .upgrade()
+        .is_some_and(|b| b.is_mapped())
+}
+
+fn worker_error(_: tokio::task::JoinError) -> SystemOpsError {
+    SystemOpsError::CommandFailed("proxy worker failed".into())
+}
+
+/// A snapshot is transferred to the worker when committing. Changes
+/// made after review cannot substitute a different draft or undo target.
+fn execute(ctx: &ProxyCardCtx, action: Action, plan: Option<ProxyReview>) {
+    let Some(ticket) = Ticket::start(ctx) else {
+        return;
+    };
+    let unchanged = plan.as_ref().is_some_and(ProxyReview::unchanged);
+    let done = ctx.clone();
+    ctx.coord.spawn_scoped(
+        &ctx.runtime,
+        async move {
+            tokio::task::spawn_blocking(move || match plan {
+                Some(review) => review.commit(),
+                None => ProxyProfile::load(),
+            })
+            .await
+            .map_err(worker_error)?
+        },
+        move |result| apply_result(&done, ticket, action, unchanged, result),
+    );
+}
+
+fn apply_result(
+    ctx: &ProxyCardCtx,
+    ticket: Ticket,
+    action: Action,
+    unchanged: bool,
+    result: Result<ProxyProfile, SystemOpsError>,
+) {
+    if !ticket.finish(ctx) {
         return;
     }
-    ctx.clear_entry_errors();
-    let current = ctx.profile.borrow().clone();
-    let mut candidate = SystemProxyConfig::default();
-    if matches!(action, Action::Save | Action::Enable) {
-        let raw = ctx.collect_from_entries(true);
-        let Ok(valid) = validate_system_proxy_config(&raw) else {
+    // Even a programmatic edit or delayed paste must survive a background
+    // refresh. A stale draft cannot authorize another save.
+    let loc = ctx.loc;
+    if ctx.draft.get() != ticket.draft {
+        ctx.set_probe_failed(tr(
+            loc,
+            "操作期间输入已变化，已保留草稿。请刷新核对保存结果。",
+            "Input changed during the operation. Your draft is intact. Refresh to check the file.",
+        ));
+        ctx.sync_sensitivity();
+        return;
+    }
+    if ticket.visit != ctx.visit.get() && (action == Action::Refresh || result.is_ok()) {
+        // An accepted write can finish while its card is hidden. Never
+        // publish a pre-navigation snapshot on a new visit. Re-read after
+        // success, but keep a failed commit's draft available for recovery.
+        if action != Action::Refresh {
+            ctx.user_edited.set(false);
+        }
+        if mapped(ctx) && !ctx.user_edited.get() {
+            execute(ctx, Action::Refresh, None);
+        }
+        return;
+    }
+    match result {
+        Ok(profile) => {
+            let detail = if unchanged {
+                tr(
+                    loc,
+                    "已核对文件，没有需要保存的变化。",
+                    "File verified. No settings changed.",
+                )
+            } else {
+                action.feedback(loc)
+            };
+            let extra = impact::warning(loc, profile.has_single_alias(), profile.bypasses_all());
+            ctx.apply_config(profile);
+            ctx.set_ok_feedback(&format!("{detail}{extra}"), action != Action::Refresh);
+        }
+        Err(err) => ctx.set_probe_failed(&action.failure(&err, loc)),
+    }
+    ctx.sync_sensitivity();
+}
+
+fn refresh(ctx: &ProxyCardCtx, button: &gtk4::Button) {
+    if ctx.runtime.read_only_mode || ctx.busy.get() || !mapped(ctx) {
+        return;
+    }
+    if !ctx.user_edited.get() {
+        execute(ctx, Action::Refresh, None);
+        return;
+    }
+    let ticket = Ticket::current(ctx);
+    let next = ctx.clone();
+    let loc = ctx.loc;
+    confirm_destructive(
+        Some(button),
+        tr(
+            loc,
+            "舍弃未保存的代理更改？",
+            "Discard unsaved proxy changes?",
+        ),
+        tr(
+            loc,
+            "刷新将用已保存的设置替换输入内容。",
+            "Refreshing replaces your draft with the saved settings.",
+        ),
+        tr(loc, "刷新", "Refresh"),
+        move || {
+            if ticket.matches(&next) {
+                execute(&next, Action::Refresh, None)
+            }
+        },
+    );
+}
+
+fn candidate(ctx: &ProxyCardCtx, action: Action) -> Option<SystemProxyConfig> {
+    if !matches!(action, Action::Save | Action::Enable) {
+        return Some(SystemProxyConfig::default());
+    }
+    let raw = ctx.collect_from_entries()?;
+    match validate_system_proxy_config(&raw) {
+        Ok(valid) => Some(valid),
+        Err(_) => {
             ctx.expand_disclosure();
             ctx.mark_invalid_fields(&raw);
             let detail = tr(
@@ -103,134 +260,157 @@ fn run(ctx: &ProxyCardCtx, action: Action) {
                 format_proxy_validation_error(detail, ctx.loc)
             };
             ctx.set_error_feedback(&msg, true);
-            return;
-        };
-        candidate = valid;
+            None
+        }
     }
-    ctx.busy.set(true);
-    let generation = ctx.generation.get().saturating_add(1);
-    ctx.generation.set(generation);
-    ctx.sync_sensitivity();
-    let done = ctx.clone();
+}
+
+fn review(ctx: &ProxyCardCtx, action: Action) {
+    if !ctx.writable() || !mapped(ctx) {
+        return;
+    }
+    ctx.clear_entry_errors();
+    let Some(input) = candidate(ctx, action) else {
+        return;
+    };
+    let Some(current) = ctx.profile.borrow().clone() else {
+        return;
+    };
+    let Some(ticket) = Ticket::start(ctx) else {
+        return;
+    };
+    let next = ctx.clone();
     ctx.coord.spawn_scoped(
         &ctx.runtime,
         async move {
             tokio::task::spawn_blocking(move || {
-                if action == Action::Refresh {
-                    return ProxyProfile::load();
-                }
-                let profile =
-                    current.ok_or_else(|| SystemOpsError::Validation("no revision".into()))?;
                 if action == Action::Undo {
-                    profile.undo()
+                    current.review_undo()
                 } else {
-                    profile.save(&candidate)
+                    current.review(&input)
                 }
             })
             .await
-            .map_err(|_| SystemOpsError::CommandFailed("proxy worker failed".into()))?
+            .map_err(worker_error)?
         },
         move |result| {
-            if generation != done.generation.get() {
+            if !ticket.finish(&next) || !ticket.matches(&next) || !mapped(&next) {
                 return;
             }
-            done.busy.set(false);
             match result {
-                Ok(profile) => {
-                    done.apply_config(profile);
-                    done.set_ok_feedback(action.feedback(done.loc), action != Action::Refresh);
-                }
-                Err(err) => done.set_probe_failed(&action.failure(&err, done.loc)),
+                Ok(plan) if plan.unchanged() => execute(&next, action, Some(plan)),
+                Ok(plan) => confirm(&next, ticket, action, plan),
+                Err(error) => next.set_error_feedback(&action.failure(&error, next.loc), true),
             }
-            done.sync_sensitivity();
         },
     );
 }
 
-fn confirm(ctx: &ProxyCardCtx, anchor: &impl IsA<gtk4::Widget>, action: Action) {
-    if ctx.busy.get() || (action != Action::Refresh && !ctx.writable()) {
+fn confirm(ctx: &ProxyCardCtx, ticket: Ticket, action: Action, plan: ProxyReview) {
+    let Some(anchor) = ctx.widgets.refresh_btn.upgrade() else {
         return;
-    }
+    };
     let loc = ctx.loc;
-    let (title, detail, accept) = match action {
-        Action::Refresh => (
+    let destructive = matches!(action, Action::Disable | Action::Undo);
+    let (title, accept) = match action {
+        Action::Save | Action::Enable => (
             tr(
                 loc,
-                "舍弃未保存的代理更改？",
-                "Discard unsaved proxy changes?",
+                "保存并启用此代理配置？",
+                "Save and enable these proxy settings?",
             ),
-            tr(
-                loc,
-                "刷新将用已保存的设置替换输入内容。",
-                "Refreshing replaces your draft with the saved settings.",
-            ),
-            tr(loc, "刷新", "Refresh"),
+            tr(loc, "保存并启用", "Save & Enable"),
         ),
         Action::Disable => (
             tr(loc, "停用此代理配置？", "Disable these proxy settings?"),
-            tr(
-                loc,
-                "仅移除代理和免代理变量。保留其他内容，舍弃未保存的输入。",
-                "Remove only proxy and bypass variables. Other entries stay intact. Unsaved input will be discarded.",
-            ),
             tr(loc, "停用代理", "Disable"),
         ),
         Action::Undo => (
             tr(loc, "撤销上次代理更改？", "Undo the last proxy change?"),
-            tr(
-                loc,
-                "恢复更改前的文件与权限，舍弃未保存的输入。文件已变化时会停止。",
-                "Restore the previous file and permissions and discard unsaved input. Changes made since then block undo.",
-            ),
             tr(loc, "撤销", "Undo"),
         ),
-        _ => return,
+        Action::Refresh => return,
     };
-    let generation = ctx.generation.get();
+    let detail = impact::detail(
+        loc,
+        &plan,
+        action == Action::Undo,
+        destructive && ctx.user_edited.get(),
+    );
     let next = ctx.clone();
-    confirm_destructive(Some(anchor), title, detail, accept, move || {
-        if generation == next.generation.get() {
-            run(&next, action);
+    let commit = move || {
+        if ticket.matches(&next) && next.writable() {
+            execute(&next, action, Some(plan))
+        } else if mapped(&next) {
+            next.set_error_feedback(
+                tr(
+                    loc,
+                    "输入或文件版本已变化，请重新确认。",
+                    "The draft or file changed. Review the change again.",
+                ),
+                true,
+            )
         }
-    });
+    };
+    if destructive {
+        confirm_destructive(Some(&anchor), title, &detail, accept, commit)
+    } else {
+        confirm_action(Some(&anchor), title, &detail, accept, commit)
+    }
 }
 
-pub(super) fn wire_history(refresh: &gtk4::Button, undo: &gtk4::Button, ctx: ProxyCardCtx) {
-    run(&ctx, Action::Refresh);
-    let refresh_ctx = ctx.clone();
-    refresh.connect_clicked(move |button| {
-        if refresh_ctx.user_edited.get() {
-            confirm(&refresh_ctx, button, Action::Refresh);
-        } else {
-            run(&refresh_ctx, Action::Refresh);
+pub(super) fn wire_history(refresh_button: &gtk4::Button, undo: &gtk4::Button, ctx: ProxyCardCtx) {
+    if ctx.runtime.read_only_mode {
+        if let Some(badge) = ctx.widgets.state_badge.upgrade() {
+            badge.set_text(tr(ctx.loc, "只读预览", "Preview"))
+        }
+        ctx.set_ok_feedback(
+            tr(
+                ctx.loc,
+                "预览不会读取真实代理配置。",
+                "Preview does not read proxy settings.",
+            ),
+            false,
+        );
+        ctx.sync_sensitivity();
+        return;
+    }
+    // Never read the drop-in just because Studio initialized another
+    // panel. Leaving invalidates dialogs, not a write already confirmed.
+    let enter = ctx.clone();
+    refresh_button.connect_map(move |_| {
+        if !enter.user_edited.get() {
+            execute(&enter, Action::Refresh, None)
         }
     });
-    undo.connect_clicked(move |button| confirm(&ctx, button, Action::Undo));
+    let draft = ctx.visit.clone();
+    refresh_button.connect_unmap(move |_| draft.set(draft.get().wrapping_add(1)));
+    let reader = ctx.clone();
+    refresh_button.connect_clicked(move |button| refresh(&reader, button));
+    undo.connect_clicked(move |_| review(&ctx, Action::Undo));
 }
-
 pub(super) fn wire_save_button(save_btn: &gtk4::Button, ctx: ProxyCardCtx) {
-    save_btn.connect_clicked(move |_| run(&ctx, Action::Save));
+    save_btn.connect_clicked(move |_| review(&ctx, Action::Save));
 }
-
 pub(super) fn wire_disable_button(disable_btn: &gtk4::Button, ctx: ProxyCardCtx) {
-    disable_btn.connect_clicked(move |btn| confirm(&ctx, btn, Action::Disable));
+    disable_btn.connect_clicked(move |_| review(&ctx, Action::Disable));
 }
-
 pub(super) fn wire_enable_switch(enable_switch: &gtk4::Switch, ctx: ProxyCardCtx) {
-    enable_switch.connect_state_set(move |sw, want| {
+    enable_switch.connect_state_set(move |_, want| {
         if ctx.syncing_sw.get() {
             return glib::Propagation::Proceed;
         }
-        // Reset immediately. A cancellation, failed validation or interrupted
-        // operation must leave both GtkSwitch properties at the last known value.
         let committed = ctx.committed_enabled.get();
         ctx.set_switch_silently(committed);
-        if ctx.writable() && want != committed {
-            if want {
-                run(&ctx, Action::Enable);
-            } else {
-                confirm(&ctx, sw, Action::Disable);
-            }
+        if want != committed {
+            review(
+                &ctx,
+                if want {
+                    Action::Enable
+                } else {
+                    Action::Disable
+                },
+            )
         }
         glib::Propagation::Stop
     });

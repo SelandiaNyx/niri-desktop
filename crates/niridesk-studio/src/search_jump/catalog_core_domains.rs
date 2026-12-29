@@ -41,11 +41,11 @@ pub(super) const CORE_DOMAIN_CARDS: &[StaticCardSpec] = &[
     StaticCardSpec {
         tab: StudioTab::Home,
         card_id: "home-modes",
-        zh: "一键场景模式",
+        zh: "桌面场景",
         en: "Quick Scene Modes",
-        sub_zh: "一键联动勿扰、护眼暖光、防休眠、性能档位与侧栏，并支持恢复先前状态",
-        sub_en: "Switch DND, Night Light, idle inhibit, power profile, and rail together in one click with instant undo",
-        kw: "home-modes desktop modes scene profile focus gaming presentation eco restore undo 场景模式 一键场景 专注 游戏 演示 省电 恢复",
+        sub_zh: "审阅专注、游戏、演示和省电设置，保留现状或恢复可核实的项目",
+        sub_en: "Review Focus, Gaming, Presentation and Eco settings. Keep changes or restore verified items",
+        kw: "home-modes desktop modes scene profile focus gaming presentation eco restore undo quick 场景模式 一键场景模式 桌面场景 专注 游戏 演示 省电 恢复 撤销",
     },
     StaticCardSpec {
         tab: StudioTab::Home,
@@ -444,9 +444,9 @@ pub(super) const CORE_DOMAIN_CARDS: &[StaticCardSpec] = &[
         card_id: "net-proxy",
         zh: "系统代理配置",
         en: "Isolated System Proxy",
-        sub_zh: "通过 ~/.config/environment.d/60-niridesk-proxy.conf 独立管理 HTTP、HTTPS、SOCKS5 与免代理规则",
-        sub_en: "Manage HTTP, HTTPS, SOCKS5, and NO_PROXY variables in isolated 60-niridesk-proxy.conf",
-        kw: "proxy http_proxy https_proxy all_proxy socks5 no_proxy environment.d 代理 系统代理 免代理 直连",
+        sub_zh: "审阅并撤销用户服务的 HTTP、HTTPS、SOCKS5 代理与免代理变量变更",
+        sub_en: "Review and undo HTTP, HTTPS, SOCKS5 and NO_PROXY changes for user services",
+        kw: "proxy http_proxy https_proxy all_proxy socks5 no_proxy environment.d 60-niridesk-proxy.conf undo 代理 系统代理 免代理 直连 用户服务 撤销",
     },
     StaticCardSpec {
         tab: StudioTab::NetworkRemote,

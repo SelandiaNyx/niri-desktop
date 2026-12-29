@@ -204,6 +204,7 @@ impl ShellCoordinator {
             css_errors,
             last_theme_css_swap: None,
             css_apply_timer: None,
+            scenes: Default::default(),
             preferences: Default::default(),
             blur_mgr,
             backend,

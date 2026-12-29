@@ -1,10 +1,9 @@
 //! Core runtime state types shared across all 11 Studio domains.
 //!
 //! - **Owns**: [`StudioInitialData`] (baseline & hydrated domain snapshot),
-//!   [`StudioRuntime`] (shared controllers, locks, and Tokio handle), and
-//!   [`EcoSyncState`] (per-app theme sync outcome).
+//!   [`StudioRuntime`] (shared controllers, locks, and Tokio handle).
 //! - **Does NOT own**: Runtime construction (`fast_init.rs`), IPC dispatch
-//!   (`bridge_ipc.rs`), or theme target probing (`eco_targets.rs`).
+//!   (`bridge_ipc.rs`).
 //! - **Invariants**: All public fields preserve exact types and `Clone` bounds
 //!   required by `runtime::mod` and domain view builders; no GTK widget strong
 //!   references are stored here.
@@ -19,14 +18,14 @@ use std::sync::{Arc, Mutex};
 
 use niridesk_ipc::ShellStateSnapshot;
 use niridesk_sys::{
-    ArchPackageReport, AudioController, AudioSnapshot, BluetoothSnapshot,
-    ConfigFilesManager, ConfigSnapshotMeta, ContainerVirtReport, CpuTopologyInfo, DefaultAppRole,
-    DesktopAppEntry, DesktopSettingsKdl, GamingSchedulerStatus, HardwareMonitor, InputSettingsKdl,
-    MangoHudStatus, NetworkStatus, NiriClient, NiriKeybind, NiriOutput, NiriSnapshotManager,
-    NotificationRule, PickedColorSwatch, ProcessEntry, ProcessSampler,
-    RemoteSecurityReport, ScreenRecorderController, StorageOverview, SystemHealthAuditReport,
-    SystemTelemetrySnapshot, UserCacheInspection, UserDesktopState, WallpaperBackendController,
-    WallpaperLibrarySnapshot, WallpaperStateFile, WifiAccessPoint,
+    ArchPackageReport, AudioController, AudioSnapshot, BluetoothSnapshot, ConfigFilesManager,
+    ConfigSnapshotMeta, ContainerVirtReport, CpuTopologyInfo, DefaultAppRole, DesktopAppEntry,
+    DesktopSettingsKdl, GamingSchedulerStatus, HardwareMonitor, InputSettingsKdl, MangoHudStatus,
+    NetworkStatus, NiriClient, NiriKeybind, NiriOutput, NiriSnapshotManager, NotificationRule,
+    PickedColorSwatch, ProcessEntry, ProcessSampler, RemoteSecurityReport,
+    ScreenRecorderController, StorageOverview, SystemHealthAuditReport, SystemTelemetrySnapshot,
+    UserCacheInspection, UserDesktopState, WallpaperBackendController, WallpaperLibrarySnapshot,
+    WallpaperStateFile, WifiAccessPoint,
 };
 
 use crate::runtime::applications::{Library, Seed};
@@ -132,7 +131,10 @@ impl PreparedStudio {
             timezone_undo: Rc::default(),
             applications,
             read_only_mode: self.read_only_mode,
-            appearance: Rc::new(crate::runtime::AppearanceEditor::new(self.appearance,&self.theme)),
+            appearance: Rc::new(crate::runtime::AppearanceEditor::new(
+                self.appearance,
+                &self.theme,
+            )),
             theme_state: Rc::new(RefCell::new(self.theme)),
             services: Arc::new(self.services),
         };
@@ -162,11 +164,4 @@ pub struct StudioServices {
     pub screen_recorder: Arc<tokio::sync::Mutex<ScreenRecorderController>>,
     pub wallpaper_ctrl: Arc<tokio::sync::Mutex<WallpaperBackendController>>,
     pub niri_root_config: PathBuf,
-}
-
-#[derive(Debug, Clone)]
-pub enum EcoSyncState {
-    Synced(String),
-    NotInstalled(String),
-    Failed(String),
 }

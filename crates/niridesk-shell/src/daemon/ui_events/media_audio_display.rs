@@ -300,9 +300,9 @@ pub(super) fn handle_media_audio_display_event(
             rc_coord.borrow_mut().queue_night(NightTask::Toggle, Reply::default());
         }
         UiEvent::SetNightLight { enabled, kelvin } => {
-            // The compound desktop-mode planner still reads its live projection
-            // synchronously. Ordinary RPCs take the deferred, verified route.
-            rc_coord.borrow_mut().preview_night_for_mode(enabled, kelvin);
+            rc_coord
+                .borrow_mut()
+                .queue_night(NightTask::Set { enabled, kelvin }, Reply::default());
         }
         UiEvent::ShowOsd(payload) => {
             rc_coord.borrow_mut().present_osd(&payload);

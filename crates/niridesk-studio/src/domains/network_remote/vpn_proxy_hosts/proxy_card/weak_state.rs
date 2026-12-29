@@ -21,15 +21,27 @@ use niridesk_sys::{SystemProxyConfig, validate_no_proxy_list, validate_proxy_url
 use crate::domains::{BadgeKind, DomainCoordinator, set_badge_state, set_disclosure_expanded};
 use crate::runtime::StudioRuntime;
 
+/// Limit an explicit reveal to one visit and one draft. Removing the
+/// peek image while text is visible can trigger a GTK notification
+/// after its image has already been released. Leave the image in place.
+pub(super) fn conceal(entry: &gtk4::PasswordEntry) {
+    if let Some(text) = entry
+        .delegate()
+        .and_then(|e| e.downcast::<gtk4::Text>().ok())
+    {
+        text.set_visibility(false);
+    }
+}
+
 /// Weak references to every interactive/status widget owned by Card `"net-proxy"`.
 #[derive(Clone)]
 pub(super) struct WeakProxyWidgets {
     pub(super) state_badge: glib::WeakRef<gtk4::Label>,
     pub(super) enable_switch: glib::WeakRef<gtk4::Switch>,
-    pub(super) http_entry: glib::WeakRef<gtk4::Entry>,
-    pub(super) https_entry: glib::WeakRef<gtk4::Entry>,
-    pub(super) all_entry: glib::WeakRef<gtk4::Entry>,
-    pub(super) no_proxy_entry: glib::WeakRef<gtk4::Entry>,
+    pub(super) http_entry: glib::WeakRef<gtk4::PasswordEntry>,
+    pub(super) https_entry: glib::WeakRef<gtk4::PasswordEntry>,
+    pub(super) all_entry: glib::WeakRef<gtk4::PasswordEntry>,
+    pub(super) no_proxy_entry: glib::WeakRef<gtk4::PasswordEntry>,
     pub(super) feedback_lbl: glib::WeakRef<gtk4::Label>,
     pub(super) disable_btn: glib::WeakRef<gtk4::Button>,
     pub(super) save_btn: glib::WeakRef<gtk4::Button>,
@@ -47,7 +59,7 @@ pub(super) struct ProxyCardCtx {
     pub(super) widgets: WeakProxyWidgets,
     /// Guards programmatic `gtk4::Switch` updates from re-entering `connect_state_set`.
     pub(super) syncing_sw: Rc<Cell<bool>>,
-    /// Guards programmatic `gtk4::Entry` population from flipping `user_edited`.
+    /// Guards programmatic `gtk4::PasswordEntry` population from flipping `user_edited`.
     pub(super) syncing_entries: Rc<Cell<bool>>,
     /// True once the user edits any proxy field so a late initial probe will not clobber input.
     pub(super) user_edited: Rc<Cell<bool>>,
@@ -57,6 +69,9 @@ pub(super) struct ProxyCardCtx {
     pub(super) busy: Rc<Cell<bool>>,
     /// Confirmation dialogs must never authorize a later revision.
     pub(super) generation: Rc<Cell<u64>>,
+    /// A change or page transition invalidates a pending confirmation.
+    pub(super) draft: Rc<Cell<u64>>,
+    pub(super) visit: Rc<Cell<u64>>,
     pub(super) profile: Rc<RefCell<Option<ProxyProfile>>>,
 }
 
@@ -78,6 +93,8 @@ impl ProxyCardCtx {
             committed_enabled: Rc::new(Cell::new(false)),
             busy: Rc::new(Cell::new(false)),
             generation: Rc::default(),
+            draft: Rc::default(),
+            visit: Rc::default(),
             profile: Rc::default(),
         }
     }
@@ -110,7 +127,7 @@ impl ProxyCardCtx {
             }
         }
         if let Some(refresh) = self.widgets.refresh_btn.upgrade() {
-            refresh.set_sensitive(!self.busy.get());
+            refresh.set_sensitive(!self.runtime.read_only_mode && !self.busy.get());
         }
         if let Some(undo) = self.widgets.undo_btn.upgrade() {
             let available = self
@@ -140,7 +157,15 @@ impl ProxyCardCtx {
 
         if let Some(badge) = self.widgets.state_badge.upgrade() {
             if cfg.enabled {
-                set_badge_state(&badge, BadgeKind::Ok, tr(self.loc, "已启用", "Enabled"));
+                if profile.bypasses_all() {
+                    set_badge_state(
+                        &badge,
+                        BadgeKind::Warn,
+                        tr(self.loc, "免代理通配符", "Bypass rule"),
+                    );
+                } else {
+                    set_badge_state(&badge, BadgeKind::Ok, tr(self.loc, "已设置", "Saved"));
+                }
             } else {
                 set_badge_state(
                     &badge,
@@ -157,17 +182,16 @@ impl ProxyCardCtx {
 
         {
             self.syncing_entries.set(true);
-            if let Some(e) = self.widgets.http_entry.upgrade() {
-                e.set_text(&cfg.http_proxy);
-            }
-            if let Some(e) = self.widgets.https_entry.upgrade() {
-                e.set_text(&cfg.https_proxy);
-            }
-            if let Some(e) = self.widgets.all_entry.upgrade() {
-                e.set_text(&cfg.all_proxy);
-            }
-            if let Some(e) = self.widgets.no_proxy_entry.upgrade() {
-                e.set_text(&cfg.no_proxy);
+            for (widget, value) in [
+                (&self.widgets.http_entry, &cfg.http_proxy),
+                (&self.widgets.https_entry, &cfg.https_proxy),
+                (&self.widgets.all_entry, &cfg.all_proxy),
+                (&self.widgets.no_proxy_entry, &cfg.no_proxy),
+            ] {
+                if let Some(entry) = widget.upgrade() {
+                    conceal(&entry);
+                    entry.set_text(value);
+                }
             }
             self.syncing_entries.set(false);
         }
@@ -176,19 +200,18 @@ impl ProxyCardCtx {
     }
 
     /// Collect raw proxy URLs and bypass list from the form entries without mutating credentials.
-    pub(super) fn collect_from_entries(&self, enabled: bool) -> SystemProxyConfig {
-        let read = |w: &glib::WeakRef<gtk4::Entry>| {
-            w.upgrade()
-                .map(|e| e.text().trim().to_string())
-                .unwrap_or_default()
+    pub(super) fn collect_from_entries(&self) -> Option<SystemProxyConfig> {
+        // A destroyed field is never an instruction to clear a value.
+        let read = |w: &glib::WeakRef<gtk4::PasswordEntry>| {
+            w.upgrade().map(|e| e.text().trim().to_string())
         };
-        SystemProxyConfig {
-            enabled,
-            http_proxy: read(&self.widgets.http_entry),
-            https_proxy: read(&self.widgets.https_entry),
-            all_proxy: read(&self.widgets.all_entry),
-            no_proxy: read(&self.widgets.no_proxy_entry),
-        }
+        Some(SystemProxyConfig {
+            enabled: true,
+            http_proxy: read(&self.widgets.http_entry)?,
+            https_proxy: read(&self.widgets.https_entry)?,
+            all_proxy: read(&self.widgets.all_entry)?,
+            no_proxy: read(&self.widgets.no_proxy_entry)?,
+        })
     }
 
     pub(super) fn clear_entry_errors(&self) {

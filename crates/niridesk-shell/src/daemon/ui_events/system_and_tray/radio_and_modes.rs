@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use niridesk_ipc::{DaemonEvent, OsdPayload, UiLocale};
+use niridesk_ipc::{OsdPayload, UiLocale};
 use niridesk_sys::text_sanitize::sanitize_single_line;
 
 use crate::daemon::ShellCoordinator;
@@ -150,6 +150,7 @@ pub(super) fn handle_radio_or_mode_event(rc_coord: &Rc<RefCell<ShellCoordinator>
         }
         UiEvent::ToggleDnd => {
             let mut guard = rc_coord.borrow_mut();
+            guard.scenes.quiet_changed();
             guard.model.perf_dnd_owned = false;
             guard.model.snapshot.dnd_enabled = !guard.model.snapshot.dnd_enabled;
             let dnd = guard.model.snapshot.dnd_enabled;
@@ -172,25 +173,7 @@ pub(super) fn handle_radio_or_mode_event(rc_coord: &Rc<RefCell<ShellCoordinator>
                 guard.present_osd(&OsdPayload::DoNotDisturb { enabled: dnd });
             }
         }
-        UiEvent::ToggleIdleInhibit => {
-            let mut guard = rc_coord.borrow_mut();
-            guard.model.snapshot.idle_inhibited = !guard.model.snapshot.idle_inhibited;
-            let inh = guard.model.snapshot.idle_inhibited;
-            guard.rail.sync_from_model(&guard.model);
-            if guard.is_quick_deck_open() {
-                guard.quick_deck.sync_from_model(&guard.model);
-            } else {
-                guard.quick_deck_dirty = true;
-            }
-            if !ipc_dispatch::is_sub_osd_suppressed() {
-                guard.present_osd(&OsdPayload::IdleInhibit { active: inh });
-            }
-            let _ = guard
-                .event_tx
-                .send(DaemonEvent::IdleInhibitChanged { inhibited: inh });
-            guard.backend.send(BackendCommand::SetIdleInhibited(inh));
-            guard.sync_stage_rail_if_changed();
-        }
+        UiEvent::ToggleIdleInhibit => ipc_dispatch::toggle_idle(rc_coord, Default::default()),
         UiEvent::CycleArchetypeTheme => {
             {
                 let mut guard = rc_coord.borrow_mut();

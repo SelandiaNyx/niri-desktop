@@ -68,7 +68,7 @@ ttf-jetbrains-mono-nerd
 # optional repo nautilus | GTK4 graphical file manager (`Mod+E` primary)
 # optional repo yazi | fast terminal file manager with live NiriDesk theme sync (`y`)
 # optional repo zed | GPU-accelerated native code editor (`zeditor`)
-# optional repo neovim | flagship terminal editor with `SIGUSR1` live NiriDesk theme sync
+# optional repo neovim | terminal editor with an optional reviewed NiriDesk palette module
 # optional repo fd | fast file finder for Neovim & Yazi workflows
 # optional repo fzf | fuzzy finder for terminal & Yazi navigation
 # optional repo lazygit | terminal Git UI companion
@@ -115,7 +115,7 @@ ttf-jetbrains-mono-nerd
 # bootstrap standard ffmpeg | multimedia & video wallpaper thumbnail engine
 # bootstrap standard fish | modern interactive shell with live NiriDesk theme sync
 # bootstrap standard yazi | fast terminal file manager with live NiriDesk theme sync
-# bootstrap standard neovim | flagship terminal editor with `SIGUSR1` live NiriDesk theme sync
+# bootstrap standard neovim | terminal editor with an optional reviewed NiriDesk palette module
 # bootstrap standard zed | GPU-accelerated native code editor (`zeditor`)
 # bootstrap standard btop | terminal resource monitor with live NiriDesk theme sync
 # bootstrap standard nvtop | unified GPU monitor (Intel Arc / AMD / NVIDIA)

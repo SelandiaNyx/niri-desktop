@@ -13,11 +13,8 @@ use std::path::Path;
 
 use super::MAX_AUDIT_CONFIG_BYTES;
 use crate::arch_mirrors_bundle::USER_ENV_DROPIN_REL_PATH;
-use crate::net_advanced::PROXY_DROPIN_REL_PATH;
-use crate::system_ops::SystemOpsError;
-use crate::system_ops::config_manager::{
-    validate_proxy_env_dropin_text, validate_user_env_dropin_text,
-};
+use crate::net_advanced::ProxyProfile;
+use crate::system_ops::config_manager::validate_user_env_dropin_text;
 
 const MAX_PROC_CMDLINE_BYTES: usize = 64 * 1024;
 const MAX_MODPROBE_SCAN_ENTRIES: usize = 256;
@@ -52,56 +49,44 @@ pub(in crate::system_ops::health_audit) struct SessionEnvAudit {
 
 pub(in crate::system_ops::health_audit) fn inspect_session_env_dropins(xdg_config_dir: &Path) -> SessionEnvAudit {
     let mut audit = SessionEnvAudit::default();
+    // Use the Home probe's anchored, size-limited read and alias checks.
+    // Never label a blocked read as absence or pass raw values to the report.
+    let proxy = "60-niridesk-proxy.conf";
+    match ProxyProfile::read_saved_at(xdg_config_dir) {
+        Ok(Some(_)) => audit.present_ok.push(proxy),
+        Ok(None) => {}
+        Err(_) => audit.invalid.push(proxy),
+    }
+
     let env_dir = xdg_config_dir.join("environment.d");
     let env_dir_is_symlink = fs::symlink_metadata(&env_dir)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false);
 
-    type EnvDropinValidator = fn(&str) -> Result<(), SystemOpsError>;
-    let checks: [(&str, &str, EnvDropinValidator); 2] = [
-        (
-            PROXY_DROPIN_REL_PATH,
-            "60-niridesk-proxy.conf",
-            validate_proxy_env_dropin_text,
-        ),
-        (
-            USER_ENV_DROPIN_REL_PATH,
-            "61-niridesk-user-env.conf",
-            validate_user_env_dropin_text,
-        ),
-    ];
-
-    for (rel, label, validator) in checks {
-        let path = xdg_config_dir.join(rel);
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => {
-                audit.invalid.push(label);
-                continue;
-            }
-        };
-        if env_dir_is_symlink
-            || meta.file_type().is_symlink()
-            || !meta.is_file()
-            || meta.len() > MAX_AUDIT_CONFIG_BYTES
-        {
+    let label = "61-niridesk-user-env.conf";
+    let path = xdg_config_dir.join(USER_ENV_DROPIN_REL_PATH);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return audit,
+        Err(_) => {
             audit.invalid.push(label);
-            continue;
+            return audit;
         }
-        let Ok(raw) = crate::fs_safe::read_string_bounded_strict(
+    };
+    if !env_dir_is_symlink
+        && !meta.file_type().is_symlink()
+        && meta.is_file()
+        && meta.len() <= MAX_AUDIT_CONFIG_BYTES
+        && let Ok(raw) = crate::fs_safe::read_string_bounded_strict(
             &path,
             MAX_AUDIT_CONFIG_BYTES as usize,
             true,
-        ) else {
-            audit.invalid.push(label);
-            continue;
-        };
-        if validator(&raw).is_ok() {
-            audit.present_ok.push(label);
-        } else {
-            audit.invalid.push(label);
-        }
+        )
+        && validate_user_env_dropin_text(&raw).is_ok()
+    {
+        audit.present_ok.push(label);
+    } else {
+        audit.invalid.push(label);
     }
 
     audit

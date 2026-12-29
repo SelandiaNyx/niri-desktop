@@ -12,6 +12,7 @@
 
 mod performance;
 mod rpc_messages;
+mod scenes;
 mod surfaces_and_snapshot;
 mod ui_enums;
 
@@ -19,6 +20,10 @@ pub use self::performance::{PerformanceAction, PerformanceReview, PerformanceSet
 pub use self::rpc_messages::{
     DaemonEvent, DaemonRequest, DaemonResponse, ErrorCode, RpcRequestEnvelope,
     RpcResponseEnvelope,
+};
+pub use self::scenes::{
+    SceneAction, SceneAwake, SceneGoal, SceneNight, ScenePart, SceneParts, ScenePower,
+    SceneProfile, SceneReview, SceneSettings, SceneStage,
 };
 pub use self::surfaces_and_snapshot::{
     MediaCommand, MonkeyAction, MonkeyProbeReport, OsdPayload, ShellStateSnapshot, ShellSurface,

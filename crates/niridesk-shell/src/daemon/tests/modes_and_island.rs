@@ -3,8 +3,7 @@
 use super::*;
 
 #[test]
-fn desktop_mode_reports_subrequest_errors_retains_snapshot_on_partial_undo_and_preserves_night_light_fields()
-{
+fn desktop_mode_legacy_request_only_navigates_and_preserves_all_fields() {
     crate::run_on_gtk_test_thread(|| {
         if !crate::init_gtk_test_display() {
             return;
@@ -38,7 +37,7 @@ fn desktop_mode_reports_subrequest_errors_retains_snapshot_on_partial_undo_and_p
         model.night_light_enabled = false;
         model.night_light_kelvin = 3650;
 
-        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel::<BackendCommand>();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<BackendCommand>();
         let (notif_sig_tx, _notif_sig_rx) = mpsc::unbounded_channel();
         let backend = BackendHandle {
             launch_runtime: None,
@@ -52,143 +51,50 @@ fn desktop_mode_reports_subrequest_errors_retains_snapshot_on_partial_undo_and_p
         let coord = ShellCoordinator::build(&app, model, backend, ui_tx, event_tx);
         coord.borrow().wallpaper.window.set_visible(false);
 
-        let temp_dir = std::env::temp_dir().join(format!(
-            "niridesk-desktop-mode-fix-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let snap_path = temp_dir.join("desktop-mode-snapshot.json");
-
-        // 1. Applying `focus` preserves custom `user_state.night_light` schedule/hours
-        //    and persists the snapshot to `snap_path`.
-        let apply_resp = super::ipc_dispatch::handle_desktop_mode_with_dispatch(
-            &coord,
-            "focus",
-            &snap_path,
-            true,
-            handle_ipc_request,
-        );
-        assert!(
-            matches!(apply_resp, DaemonResponse::Ack { ref message } if message.starts_with("mode=focus applied=")),
-            "expected Ack for focus apply, got {apply_resp:?}"
-        );
-        assert!(snap_path.exists(), "expected undo snapshot saved after focus");
-        {
-            let g = coord.borrow();
-            assert!(g.model.user_state.night_light.schedule);
-            assert_eq!(g.model.user_state.night_light.start_hour, 20);
-            assert_eq!(g.model.user_state.night_light.end_hour, 6);
+        for action in ["focus", "gaming", "presentation", "eco", "undo"] {
+            let response = handle_ipc_request(
+                &coord,
+                DaemonRequest::DesktopMode {
+                    action: action.into(),
+                },
+            );
+            assert!(
+                matches!(response,DaemonResponse::Ack{message} if message=="scene_review_requested")
+            );
         }
-
-        // 2. Partial failure during `focus` returns DaemonResponse::Error with accurate counts.
-        let mut call_idx = 0usize;
-        let partial_apply = super::ipc_dispatch::handle_desktop_mode_with_dispatch(
+        let response = handle_ipc_request(
             &coord,
-            "gaming",
-            &snap_path,
-            true,
-            |rc, req| {
-                call_idx += 1;
-                if call_idx == 1 {
-                    DaemonResponse::Error {
-                        code: ErrorCode::SubsystemUnavailable,
-                        message: "synthetic apply error".to_string(),
-                    }
-                } else {
-                    handle_ipc_request(rc, req)
-                }
+            DaemonRequest::DesktopMode {
+                action: "unknown".into(),
             },
-        );
-        match partial_apply {
-            DaemonResponse::Error { code, message } => {
-                assert_eq!(code, ErrorCode::InternalError);
-                assert!(message.contains("partial_failure"), "got: {message}");
-                assert!(message.contains("failed=1"), "got: {message}");
-                assert!(message.contains("synthetic apply error"), "got: {message}");
-            }
-            other => panic!("expected Error on partial gaming apply, got {other:?}"),
-        }
-
-        // 3. Partial failure during `undo` returns Error AND RETAINS the undo snapshot file!
-        let mut undo_call_idx = 0usize;
-        let partial_undo = super::ipc_dispatch::handle_desktop_mode_with_dispatch(
-            &coord,
-            "undo",
-            &snap_path,
-            true,
-            |rc, req| {
-                undo_call_idx += 1;
-                if undo_call_idx == 1 {
-                    DaemonResponse::Error {
-                        code: ErrorCode::SubsystemUnavailable,
-                        message: "synthetic undo error".to_string(),
-                    }
-                } else {
-                    handle_ipc_request(rc, req)
-                }
-            },
-        );
-        assert!(undo_call_idx >= 1, "expected undo to dispatch at least one sub-request");
-        match partial_undo {
-            DaemonResponse::Error { code, message } => {
-                assert_eq!(code, ErrorCode::InternalError);
-                assert!(message.contains("mode=undo partial_failure"), "got: {message}");
-                assert!(message.contains("failed=1"), "got: {message}");
-            }
-            other => panic!("expected Error on partial undo, got {other:?}"),
-        }
-        assert!(
-            snap_path.exists(),
-            "undo snapshot MUST be retained when any restore sub-request fails"
-        );
-
-        // 4. Clean `undo` succeeds, preserves night-light schedule/hours, and removes snapshot.
-        let clean_undo = super::ipc_dispatch::handle_desktop_mode_with_dispatch(
-            &coord,
-            "undo",
-            &snap_path,
-            true,
-            handle_ipc_request,
-        );
-        assert!(
-            matches!(clean_undo, DaemonResponse::Ack { ref message } if message.starts_with("mode=undo applied=")),
-            "expected Ack on clean undo, got {clean_undo:?}"
-        );
-        assert!(
-            !snap_path.exists(),
-            "undo snapshot MUST be removed after all restore sub-requests succeed"
-        );
-        {
-            let g = coord.borrow();
-            assert!(g.model.user_state.night_light.schedule);
-            assert_eq!(g.model.user_state.night_light.start_hour, 20);
-            assert_eq!(g.model.user_state.night_light.end_hour, 6);
-            assert_eq!(g.model.night_light_kelvin, 3650);
-        }
-
-        // 5. Invalid mode still returns Error(InvalidArgument).
-        let bad_resp = super::ipc_dispatch::handle_desktop_mode_with_dispatch(
-            &coord,
-            "not-a-mode",
-            &snap_path,
-            true,
-            handle_ipc_request,
         );
         assert!(matches!(
-            bad_resp,
+            response,
             DaemonResponse::Error {
-                code: ErrorCode::InvalidArgument,
+                code: niridesk_ipc::ErrorCode::InvalidArgument,
                 ..
             }
         ));
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        let g = coord.borrow();
+        assert!(!g.model.snapshot.dnd_enabled);
+        assert!(!g.model.night_light_enabled);
+        assert_eq!(g.model.night_light_kelvin, 3650);
+        assert!(g.model.user_state.night_light.schedule);
+        assert!(!g.model.snapshot.rail_visible);
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            assert!(!matches!(
+                cmd,
+                BackendCommand::SetNightLight { .. }
+                    | BackendCommand::ReviewIdle { .. }
+                    | BackendCommand::Performance(_)
+                    | BackendCommand::OpenStudioCard { .. }
+            ));
+        }
     });
 }
 
 #[test]
-fn hidden_drawers_defer_sync_rail_reports_strip_rebuild_and_desktop_mode_suppresses_sub_osd() {
+fn hidden_drawers_defer_sync_rail_reports_strip_rebuild_and_scene_does_not_leak_osd_suppression() {
     crate::run_on_gtk_test_thread(|| {
         if !crate::init_gtk_test_display() {
             return;
@@ -252,37 +158,15 @@ fn hidden_drawers_defer_sync_rail_reports_strip_rebuild_and_desktop_mode_suppres
         );
         assert!(coord.borrow().notif_drawer_dirty);
 
-        // 3. `DesktopMode` suppresses intermediate OSDs inside sub-request dispatch and restores
-        //    the flag afterward even before returning.
+        // Legacy navigation cannot suppress unrelated OSDs.
         assert!(!super::ipc_dispatch::is_sub_osd_suppressed());
-        let mut saw_suppressed = false;
-        let mut sub_calls = 0usize;
-        let snap_path = std::env::temp_dir().join(format!(
-            "niridesk-dm-suppress-{}.json",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&snap_path);
-        let resp = super::ipc_dispatch::handle_desktop_mode_with_dispatch(
+        let _ = handle_ipc_request(
             &coord,
-            "focus",
-            &snap_path,
-            false,
-            |rc, req| {
-                sub_calls += 1;
-                if super::ipc_dispatch::is_sub_osd_suppressed() {
-                    saw_suppressed = true;
-                }
-                handle_ipc_request(rc, req)
+            DaemonRequest::DesktopMode {
+                action: "focus".into(),
             },
         );
-        assert!(matches!(resp, DaemonResponse::Ack { .. }));
-        assert!(sub_calls >= 1);
-        assert!(saw_suppressed, "expected DesktopMode sub-requests to suppress intermediate OSD");
         assert!(!super::ipc_dispatch::is_sub_osd_suppressed());
-
-        // Cleanup OSD window timer from unit test so headless test exits cleanly.
-        coord.borrow().osd.hide_immediately();
-        let _ = std::fs::remove_file(&snap_path);
     });
 }
 
@@ -422,21 +306,37 @@ fn desktop_mode_delegates_osd_to_stage_without_waking_gtk_osd() {
             g.stage_osd_disabled = false;
         }
 
-        let snap_path = std::env::temp_dir().join(format!(
-            "niridesk-dm-stage-osd-{}.json",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&snap_path);
-        let resp = super::ipc_dispatch::handle_desktop_mode_with_dispatch(
+        // A legacy caller may navigate. Only a confirmed result emits
+        // the desktop-mode pill.
+        let response = handle_ipc_request(
             &coord,
-            "focus",
-            &snap_path,
-            false,
-            |_rc, _req| DaemonResponse::Ack {
-                message: "ok".to_string(),
+            DaemonRequest::DesktopMode {
+                action: "focus".into(),
             },
         );
-        assert!(matches!(resp, DaemonResponse::Ack { .. }));
+        assert!(matches!(response, DaemonResponse::Ack { .. }));
+        let mut opened = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                BackendCommand::OpenStudioCard {
+                    tab: niridesk_ipc::StudioTab::Home,
+                    card_id,
+                } => {
+                    assert_eq!(card_id, "home-modes");
+                    opened = true;
+                }
+                BackendCommand::Performance(_)
+                | BackendCommand::ReviewIdle { .. }
+                | BackendCommand::SetNightLight { .. } => {
+                    panic!("navigation must not change settings")
+                }
+                _ => {}
+            }
+        }
+        assert!(opened);
+        coord
+            .borrow()
+            .present_desktop_mode_osd("focus", coord.borrow().model.locale());
         assert!(
             !coord.borrow().osd.is_active(),
             "GTK4 OSD must remain inactive when Stage OSD delegation is enabled"
@@ -455,6 +355,5 @@ fn desktop_mode_delegates_osd_to_stage_without_waking_gtk_osd() {
             saw_stage_show_osd,
             "expected DesktopMode('focus') to delegate OSD via StageRequest::ShowOsd"
         );
-        let _ = std::fs::remove_file(&snap_path);
     });
 }

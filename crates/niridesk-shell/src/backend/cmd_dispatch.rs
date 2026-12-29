@@ -78,9 +78,19 @@ pub(super) async fn dispatch_backend_command(
             }
         }
         BackendCommand::Performance(request) => rt.telemetry.request_performance(request),
-        BackendCommand::SetIdleInhibited(inhibited) => {
-            rt.telemetry.set_idle_inhibited(inhibited);
-            rt.dbus.set_idle_inhibit_guard(inhibited).await;
+        BackendCommand::ReviewIdle { change, reply } => {
+            if !reply.is_closed() {
+                let owner = rt.telemetry.idle_owner();
+                let actual = if rt.ephemeral {
+                    None
+                } else {
+                    rt.dbus.review_idle(owner, change).await
+                };
+                // A lost logind pipe must not silently keep timers disabled.
+                rt.telemetry
+                    .publish_idle_owner(actual.unwrap_or(niridesk_ipc::SceneAwake::Available));
+                let _ = reply.send(actual);
+            }
         }
         BackendCommand::MediaControl(command) => rt.dbus.media_control(command).await,
         BackendCommand::RefreshMpris => rt.dbus.refresh_mpris().await,

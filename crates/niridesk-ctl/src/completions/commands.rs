@@ -163,7 +163,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "mode",
-        desc: "Apply desktop scene mode or undo",
+        desc: "Review a scene or undo in Studio",
         args: ArgValues::Static(DESKTOP_MODES),
         flags: &[],
     },

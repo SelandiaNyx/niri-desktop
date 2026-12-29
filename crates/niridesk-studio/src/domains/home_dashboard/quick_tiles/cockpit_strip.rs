@@ -12,18 +12,46 @@ use std::time::Duration;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
+use niridesk_sys::net_advanced::ProxyProfile;
 use niridesk_sys::{
     EchoCancelStatus, TimerScope, list_systemd_timers, audio_profiles::probe_echo_cancel_configuration,
-    probe_nm_saved_connections, probe_system_proxy_config, probe_wireguard_interfaces,
+    probe_nm_saved_connections, probe_wireguard_interfaces, SystemProxyConfig, SystemOpsError,
 };
 
 use super::models_and_classify::{
-    CockpitSignal, classify_echo_cancel_signal, classify_proxy_signal, classify_timers_signal,
+    CockpitSignal, CockpitSignalView, classify_echo_cancel_signal, classify_proxy_signal, classify_timers_signal,
     classify_vpn_signal,
 };
 use super::tile_widgets::{CockpitTileWidgets, apply_cockpit_tile_view, build_cockpit_tile};
-use crate::domains::DomainCoordinator;
+use crate::domains::{BadgeKind, DomainCoordinator};
 use crate::runtime::StudioRuntime;
+
+fn unavailable_proxy(loc: UiLocale) -> CockpitSignalView {
+    CockpitSignalView {
+        badge_kind: BadgeKind::Warn,
+        badge_text: tr(loc, "未知", "Unknown").into(),
+        detail_text: tr(loc, "无法核对设置", "Settings unavailable").into(),
+        detail_is_raw: false,
+    }
+}
+
+// Run before returning from the worker. Only fixed, localized categories
+// reach the tile. A failed read says nothing about the actual network route.
+fn saved_proxy_view(
+    saved: Result<Option<SystemProxyConfig>, SystemOpsError>,
+    loc: UiLocale,
+) -> CockpitSignalView {
+    match saved {
+        Ok(Some(config)) => classify_proxy_signal(&config, loc),
+        Ok(None) => CockpitSignalView {
+            badge_kind: BadgeKind::Neutral,
+            badge_text: tr(loc, "无文件", "No file").into(),
+            detail_text: tr(loc, "未创建代理文件", "No saved proxy file").into(),
+            detail_is_raw: false,
+        },
+        Err(_) => unavailable_proxy(loc),
+    }
+}
 
 /// Attach the 4-tile Wave 1–2 live subsystem telemetry strip to `qc_body` and schedule bounded
 /// off-thread hydration probes once initial startup completes.
@@ -107,25 +135,24 @@ pub(super) fn attach_cockpit_telemetry_strip(
             );
         }
 
-        // 2. Isolated System Proxy (`niridesk_sys::net_advanced`)
-        {
+        // 2. Saved session proxy. Preview must not open real user settings.
+        if rt_c.read_only_mode {
+            apply_cockpit_tile_view(&proxy_w, &unavailable_proxy(loc));
+        } else {
             let tile_w = proxy_w;
             coord_c.spawn_scoped(
                 &rt_c,
                 async move {
                     tokio::time::timeout(
                         Duration::from_secs(2),
-                        tokio::task::spawn_blocking(probe_system_proxy_config),
+                        tokio::task::spawn_blocking(move || saved_proxy_view(ProxyProfile::read_saved(), loc)),
                     )
                     .await
                     .ok()
                     .and_then(Result::ok)
-                    .unwrap_or_default()
+                    .unwrap_or_else(|| unavailable_proxy(loc))
                 },
-                move |cfg| {
-                    let view = classify_proxy_signal(&cfg, loc);
-                    apply_cockpit_tile_view(&tile_w, &view);
-                },
+                move |view| apply_cockpit_tile_view(&tile_w, &view),
             );
         }
 
@@ -178,4 +205,40 @@ pub(super) fn attach_cockpit_telemetry_strip(
             );
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use niridesk_design::validate_single_language_copy;
+
+    #[test]
+    fn proxy_summary_separates_missing_empty_unreadable_and_bypass_without_raw_values() {
+        for loc in UiLocale::ALL {
+            let absent = saved_proxy_view(Ok(None), loc);
+            let empty = saved_proxy_view(Ok(Some(SystemProxyConfig::default())), loc);
+            let denied = saved_proxy_view(Err(SystemOpsError::PermissionDenied("secret".into())), loc);
+            let config = SystemProxyConfig {
+                enabled: true,
+                https_proxy: "https://user:secret@private.invalid".into(),
+                no_proxy: "*.private.invalid,*".into(),
+                ..Default::default()
+            };
+            let bypass = saved_proxy_view(Ok(Some(config)), loc);
+            assert_eq!(absent.badge_kind, BadgeKind::Neutral);
+            assert_eq!(empty.badge_kind, BadgeKind::Neutral);
+            assert_eq!(denied.badge_kind, BadgeKind::Warn);
+            assert_eq!(bypass.badge_kind, BadgeKind::Warn);
+            assert_ne!(absent.badge_text, empty.badge_text);
+            assert_ne!(denied.badge_text, bypass.badge_text);
+            assert_eq!(denied.badge_text, unavailable_proxy(loc).badge_text);
+            for view in [absent, empty, denied, bypass] {
+                assert!(!view.detail_is_raw);
+                for text in [view.badge_text, view.detail_text] {
+                    assert!(!text.contains("secret") && !text.contains("private.invalid"));
+                    validate_single_language_copy(loc, &text).unwrap();
+                }
+            }
+        }
+    }
 }

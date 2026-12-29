@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::contrast::Rgb;
 use crate::tokens::ResolvedTheme;
-use crate::writers::atomic_io::{
+use crate::writers::text::{
     DesignWriteError, escape_quoted_string, sanitize_comment_token, sanitize_ini_unquoted,
 };
 

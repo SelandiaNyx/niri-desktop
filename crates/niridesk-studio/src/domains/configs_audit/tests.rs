@@ -7,6 +7,7 @@
 //! - **Safety boundaries**: Zero `env::set_var`, zero hardcoded host paths, clean RAII `TempDir`.
 
 use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -69,7 +70,11 @@ impl TempDir {
             "niridesk-configs-audit-{label}-{}-{id}",
             std::process::id()
         ));
-        fs::create_dir_all(&path).expect("create isolated temp dir");
+        // Drop may only remove a directory we created ourselves.
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .expect("create isolated temp dir");
         Self { path }
     }
 
@@ -530,5 +535,43 @@ fn doctor_bundle_helpers_enforce_extensions_strict_json_and_bidi_rejection() {
     for loc in UiLocale::ALL {
         let msg = format_doctor_bundle_success(&parsed, loc);
         assert_eq!(validate_single_language_copy(loc, &msg), Ok(()));
+    }
+}
+
+#[tokio::test]
+async fn portable_v2_carries_each_public_preset_without_freeform_fields() {
+    use niridesk_sys::arch_mirrors_bundle::{
+        PortableBundleRoots, PortableBundleStatus, PortableScope, export_portable_bundle_from,
+        preview_portable_bundle_in,
+    };
+
+    // The design catalog and the closed migration schema live on opposite
+    // sides of the GTK boundary. Compare them here, using the actual codec.
+    let tmp = TempDir::new("portable-presets");
+    let roots = PortableBundleRoots {
+        niri_dir: tmp.path().join("niri"),
+        xdg_config_dir: tmp.path().join("config"),
+        state_dir: tmp.path().join("state"),
+    };
+    for dir in [&roots.state_dir, &roots.niri_dir, &roots.xdg_config_dir] {
+        fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+    }
+    let look = roots.state_dir.join("appearance.json");
+    for (i, preset) in niridesk_design::all_presets().iter().enumerate() {
+        let dest = tmp.path().join(format!("preset-{i}.tar.gz"));
+        let appearance = |private: &str| {
+            serde_json::json!({"preset": preset.id, "annotation": private}).to_string()
+        };
+        fs::write(&look, appearance("source")).unwrap();
+        let outcome = export_portable_bundle_from(&roots, &dest).await.unwrap();
+        assert_eq!(outcome.manifest.files.len(), 1, "{}", preset.id);
+        fs::write(&look, appearance("destination")).unwrap();
+        let read = preview_portable_bundle_in(&roots, &dest).await.unwrap();
+        let row = read
+            .items()
+            .iter()
+            .find(|item| item.scope == Some(PortableScope::Appearance))
+            .unwrap();
+        assert_eq!(row.status, PortableBundleStatus::Same, "{}", preset.id);
     }
 }

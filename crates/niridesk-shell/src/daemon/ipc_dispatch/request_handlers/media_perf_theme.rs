@@ -8,7 +8,6 @@ use niridesk_ipc::{DaemonResponse, ErrorCode};
 
 use super::validate_wallpaper_ipc_path;
 use crate::daemon::ShellCoordinator;
-use crate::daemon::ipc_dispatch::desktop_modes::handle_desktop_mode_with_dispatch;
 use crate::daemon::theme_engine::{ThemeUpdateParams, schedule_deferred_theme_housekeeping};
 use crate::daemon::ui_events::handle_ui_event;
 use crate::state::{BackendCommand, UiEvent};
@@ -50,6 +49,9 @@ pub(super) fn handle_wallpaper_set(
 }
 
 pub(super) fn handle_idle_toggle(rc_coord: &Rc<RefCell<ShellCoordinator>>) -> DaemonResponse {
+    if !rc_coord.borrow().model.ephemeral {
+        return crate::state::PerformanceRequest::error("idle_requires_reply");
+    }
     handle_ui_event(rc_coord, UiEvent::ToggleIdleInhibit);
     let inhibited = rc_coord.borrow().model.snapshot.idle_inhibited;
     DaemonResponse::IdleState { inhibited }
@@ -235,6 +237,9 @@ pub(super) fn handle_set_night_light(
     enabled: bool,
     kelvin: Option<u32>,
 ) -> DaemonResponse {
+    if !rc_coord.borrow().model.ephemeral {
+        return crate::state::PerformanceRequest::error("night_requires_reply");
+    }
     handle_ui_event(rc_coord, UiEvent::SetNightLight { enabled, kelvin });
     let (en, k) = {
         let g = rc_coord.borrow();
@@ -296,19 +301,4 @@ pub(super) fn handle_record_color_swatch(
     DaemonResponse::Ack {
         message: format!("color_swatch=#{r:02X}{g:02X}{b:02X}"),
     }
-}
-
-pub(super) fn handle_desktop_mode(
-    rc_coord: &Rc<RefCell<ShellCoordinator>>,
-    action: &str,
-) -> DaemonResponse {
-    let ephemeral = rc_coord.borrow().model.ephemeral;
-    let snap_path = niridesk_sys::desktop_modes::default_desktop_mode_snapshot_path();
-    handle_desktop_mode_with_dispatch(
-        rc_coord,
-        action,
-        &snap_path,
-        !ephemeral,
-        super::handle_ipc_request,
-    )
 }

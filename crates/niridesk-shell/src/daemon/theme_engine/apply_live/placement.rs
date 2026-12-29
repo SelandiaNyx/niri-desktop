@@ -26,6 +26,23 @@ impl Placement {
 
 impl ShellCoordinator {
     pub(super) fn apply_rail_request(&mut self, request: ThemeUpdateParams) {
+        self.place_rail(request, true);
+    }
+
+    /// The scene worker already saved and checked just this one field.
+    /// Do not rebroadcast a palette, apply unknown external theme edits,
+    /// or publish a second appearance receipt that displaces scene undo.
+    pub(in crate::daemon) fn project_scene_telemetry(&mut self, target: bool) {
+        self.place_rail(
+            ThemeUpdateParams {
+                rail_show_telemetry: Some(target),
+                ..Default::default()
+            },
+            false,
+        );
+    }
+
+    fn place_rail(&mut self, request: ThemeUpdateParams, persist: bool) {
         if !self.model.ephemeral {
             self.preferences.reload.advance();
         }
@@ -60,11 +77,13 @@ impl ShellCoordinator {
             crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
         }
         if !self.model.ephemeral {
-            let mut edits = Edits::appearance();
-            edits.set("rail_edge", before.edge, after.edge);
-            edits.set("rail_style", before.style, after.style);
-            edits.set("rail_show_telemetry", before.telemetry, after.telemetry);
-            self.persist_preferences(edits);
+            if persist {
+                let mut edits = Edits::appearance();
+                edits.set("rail_edge", before.edge, after.edge);
+                edits.set("rail_style", before.style, after.style);
+                edits.set("rail_show_telemetry", before.telemetry, after.telemetry);
+                self.persist_preferences(edits);
+            }
             if before.edge != after.edge {
                 self.backend.send(BackendCommand::StageSyncTheme(Box::new(
                     StageRequest::SetRailEdge {

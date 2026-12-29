@@ -129,15 +129,10 @@ fn portable_bundle_ui_copy_passes_strict_single_language_audit() {
             assert_eq!(summary.contains("KDL"), has_kdl);
         }
         for static_copy in [
-            tr(loc, "跨机便携迁移包与恢复", "Portable Machine Migration Bundle"),
-            tr(
-                loc,
-                "将可移植的用户级 Niri 模块、环境变量与桌面偏好打包为 tar.gz 迁移包（严格排除显示器、显卡渲染守护、隐私数据库与 /etc 主机配置），支持安全预览与校验后事务导入。",
-                "Export portable user-level Niri, env, and desktop configs into a .tar.gz bundle (strictly excluding display/render guards, secrets, and /etc), with tar-slip-safe preview and KDL-validated import.",
-            ),
-            tr(loc, "导出 tar.gz 迁移包", "Export .tar.gz Bundle"),
-            tr(loc, "选择并预览迁移包", "Choose & Preview Bundle"),
-            tr(loc, "确认事务性导入", "Apply Transactional Import"),
+            tr(loc, "跨机迁移设置", "Portable settings"),
+            tr(loc, "预览导出", "Review export"),
+            tr(loc, "选择迁移包", "Open bundle"),
+            tr(loc, "查看可撤销项", "Review undo"),
         ] {
             validate_single_language_copy(loc, static_copy).unwrap();
             assert_no_control_or_bidi(static_copy);

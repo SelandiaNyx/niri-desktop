@@ -291,11 +291,11 @@ pub(super) const ENTRIES_PACKAGES_NOTIF_CONFIGS: &[StudioSettingEntry] = &[
         tab: StudioTab::ConfigsAudit,
         card_id: "configs-portable-bundle",
         icon_name: "package-x-generic-symbolic",
-        title_zh: "整机可移植配置迁移包",
-        title_en: "Portable Machine Migration Bundle",
-        subtitle_zh: "导出可移植配置的 tar.gz 迁移包，支持防穿越预览、KDL 语法校验与事务导入",
-        subtitle_en: "Export portable configs as a .tar.gz bundle with tar-slip-safe preview and KDL import",
-        keywords: "configs-portable-bundle portable bundle migrate export import tar.gz backup migration 迁移包 导出 导入 跨机迁移 打包",
+        title_zh: "跨机迁移设置",
+        title_en: "Portable settings",
+        subtitle_zh: "逐项预览并导入外观、输入、布局和终端配色，支持撤销",
+        subtitle_en: "Preview, import and undo appearance, input, layout and terminal color settings",
+        keywords: "configs-portable-bundle portable bundle migrate export import tar.gz backup migration machine undo 便携迁移包 导出 导入 跨机迁移 打包 撤销",
     },
 ];
 

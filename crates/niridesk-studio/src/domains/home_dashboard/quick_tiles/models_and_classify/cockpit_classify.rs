@@ -108,8 +108,16 @@ pub fn classify_proxy_signal(cfg: &SystemProxyConfig, loc: UiLocale) -> CockpitS
     if !cfg.enabled {
         return CockpitSignalView {
             badge_kind: BadgeKind::Neutral,
-            badge_text: tr(loc, "直连", "Direct").to_string(),
-            detail_text: tr(loc, "未启用会话代理", "No session proxy").to_string(),
+            badge_text: tr(loc, "未设置", "Not set").to_string(),
+            detail_text: tr(loc, "文件未指定代理", "No saved address").to_string(),
+            detail_is_raw: false,
+        };
+    }
+    if cfg.no_proxy.split(',').any(|item| item.trim() == "*") {
+        return CockpitSignalView {
+            badge_kind: BadgeKind::Warn,
+            badge_text: tr(loc, "免代理通配符", "Bypass rule").into(),
+            detail_text: tr(loc, "部分应用可能直连", "Apps may bypass").into(),
             detail_is_raw: false,
         };
     }
@@ -149,7 +157,7 @@ pub fn classify_proxy_signal(cfg: &SystemProxyConfig, loc: UiLocale) -> CockpitS
 
     CockpitSignalView {
         badge_kind: BadgeKind::Ok,
-        badge_text: tr(loc, "已启用", "Active").to_string(),
+        badge_text: tr(loc, "已设置", "Saved").to_string(),
         detail_text: detail_text.to_string(),
         detail_is_raw: false,
     }

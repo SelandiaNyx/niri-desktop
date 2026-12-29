@@ -2,16 +2,11 @@
 //!
 //! # Responsibilities
 //! - Resolves [`OsActionEntry::live_state_badge`] from `&ShellModel` using `niridesk_design::tr`.
-//! - Exposes [`desktop_mode_live_badge_for_active`] for disk-free badge formatting and unit tests.
-//!
-//! # Boundaries & Fallbacks
-//! - Desktop-mode badges skip host state-file I/O whenever `model.ephemeral` is `true` so
-//!   unit tests and Chaos Monkey runs stay strictly isolated from host state.
+//! - Scene badges point to Studio review. No state file I/O on any path.
 //! - Zero `unsafe`, zero `.unwrap()`/`.expect()`, pure single-language output per locale.
 
 use niridesk_design::tr;
 use niridesk_ipc::{PerfMode, RailStyle, UiLocale};
-use niridesk_sys::desktop_modes::{DesktopModeProfile, load_desktop_mode_snapshot};
 
 use crate::state::ShellModel;
 
@@ -72,48 +67,24 @@ impl OsActionEntry {
             } else {
                 tr(locale, "无投屏", "Idle")
             }),
-            OsActionKind::FocusMode
-            | OsActionKind::GamingMode
-            | OsActionKind::PresentationMode
-            | OsActionKind::EcoMode
-            | OsActionKind::UndoDesktopMode => {
-                // Keep ephemeral unit tests and Chaos Monkey runs free of host state-file I/O.
-                if model.ephemeral {
-                    return None;
-                }
-                let active = load_desktop_mode_snapshot().map(|s| s.active_mode);
-                desktop_mode_live_badge_for_active(self.kind, active, locale)
-            }
+            _ if !model.ephemeral => desktop_mode_review_badge(self.kind, locale),
             _ => None,
         }
     }
 }
 
-/// Map a Desktop Mode OS action and persisted snapshot profile to a strict single-language live
-/// state badge without touching the filesystem directly (shared by live queries and unit tests).
-pub(crate) fn desktop_mode_live_badge_for_active(
+/// A catalog query does not read a file or claim a scene is active.
+pub(crate) fn desktop_mode_review_badge(
     kind: OsActionKind,
-    active: Option<DesktopModeProfile>,
     locale: UiLocale,
 ) -> Option<&'static str> {
-    let target_profile = match kind {
-        OsActionKind::FocusMode => Some(DesktopModeProfile::Focus),
-        OsActionKind::GamingMode => Some(DesktopModeProfile::Gaming),
-        OsActionKind::PresentationMode => Some(DesktopModeProfile::Presentation),
-        OsActionKind::EcoMode => Some(DesktopModeProfile::Eco),
-        _ => None,
-    };
-    if let Some(profile) = target_profile {
-        return (active == Some(profile)).then_some(tr(locale, "当前启用", "Active"));
-    }
-    if kind == OsActionKind::UndoDesktopMode {
-        let active = active?;
-        return Some(match active {
-            DesktopModeProfile::Focus => tr(locale, "撤销专注", "Undo Focus"),
-            DesktopModeProfile::Gaming => tr(locale, "撤销游戏", "Undo Gaming"),
-            DesktopModeProfile::Presentation => tr(locale, "撤销演示", "Undo Present"),
-            DesktopModeProfile::Eco => tr(locale, "撤销省电", "Undo Eco"),
-        });
-    }
-    None
+    matches!(
+        kind,
+        OsActionKind::FocusMode
+            | OsActionKind::GamingMode
+            | OsActionKind::PresentationMode
+            | OsActionKind::EcoMode
+            | OsActionKind::UndoDesktopMode
+    )
+    .then(|| tr(locale, "审阅", "Review"))
 }

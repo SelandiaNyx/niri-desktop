@@ -87,25 +87,16 @@ pub(super) fn parse_mode_command(cmd: &str, rest: &[String]) -> Result<CliComman
             reason: format!("unexpected trailing argument '{}'", rest[1]),
         });
     }
-    let normalized = raw.trim().to_ascii_lowercase();
-    let canonical = match normalized.as_str() {
-        "focus" | "work" | "study" => "focus",
-        "gaming" | "game" => "gaming",
-        "presentation" | "present" | "meeting" => "presentation",
-        "eco" | "saver" | "battery" => "eco",
-        "undo" | "restore" => "undo",
-        _ => {
-            return Err(CliParseError::InvalidArgument {
-                command: cmd.to_string(),
-                reason: format!(
-                    "unknown mode '{raw}' (expected focus|gaming|presentation|eco|undo)"
-                ),
-            });
-        }
-    };
-    Ok(CliCommand::Rpc(DaemonRequest::DesktopMode {
-        action: canonical.to_string(),
-    }))
+    let goal =
+        niridesk_ipc::SceneGoal::from_slug(raw).ok_or_else(|| CliParseError::InvalidArgument {
+            command: cmd.to_string(),
+            reason: "unknown mode (expected focus|gaming|presentation|eco|undo)".to_string(),
+        })?;
+    // Never fall back to DesktopMode on an older server. That route used
+    // to bypass review and commit changes immediately.
+    Ok(CliCommand::Rpc(DaemonRequest::Scene(
+        niridesk_ipc::SceneAction::Open(goal),
+    )))
 }
 
 pub(super) fn parse_rail_style_command(

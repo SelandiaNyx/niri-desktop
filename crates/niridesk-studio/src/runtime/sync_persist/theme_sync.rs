@@ -2,9 +2,7 @@
 //! delta is persisted by the shared editor. Preview and ordinary palette
 //! switches never authorize writes to another application's configuration.
 
-use crate::runtime::init_and_ipc::{
-    EcoSyncState, StudioRuntime, evaluate_eco_targets, resolve_xdg_theme_targets,
-};
+use crate::runtime::init_and_ipc::StudioRuntime;
 use crate::runtime::theme_config::ActiveThemeConfig;
 use niridesk_ipc::{DockEdge, RailStyle};
 use niridesk_sys::AppearanceConfigFile;
@@ -91,15 +89,5 @@ impl ThemePersistSnapshot {
 impl StudioRuntime {
     pub fn persist_and_broadcast_theme(&self, cfg: &ActiveThemeConfig) {
         self.save_theme_controls(cfg);
-    }
-
-    pub(crate) async fn probe_eco_targets_async() -> Vec<(&'static str, EcoSyncState)> {
-        tokio::task::spawn_blocking(|| {
-            resolve_xdg_theme_targets()
-                .map(|t| evaluate_eco_targets(&t, None))
-                .unwrap_or_default()
-        })
-        .await
-        .unwrap_or_default()
     }
 }

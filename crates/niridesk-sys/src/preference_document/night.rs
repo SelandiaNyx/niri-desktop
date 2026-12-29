@@ -49,6 +49,12 @@ impl NightLightDocument {
         self.values
     }
 
+    /// Exact revision used by a scene's readback, including replacement
+    /// with identical bytes while the review sheet remained open.
+    pub fn revision(&self) -> [u8; 32] {
+        self.current.revision()
+    }
+
     pub fn check_current(&self) -> io::Result<()> {
         self.current.check_current()
     }

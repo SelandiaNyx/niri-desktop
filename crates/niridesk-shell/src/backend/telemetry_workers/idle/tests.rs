@@ -80,3 +80,19 @@ fn idle_policy_startup_failure_preserves_lock_and_failed_retry_keeps_old_handle(
     );
     assert_eq!(slot, Some(old));
 }
+
+#[test]
+fn awake_does_not_bypass_session_lock_or_suppress_resume() {
+    use super::{IdleEvent, IdleStage, inhibited};
+    use niridesk_ipc::SceneAwake::{Available, Manual, Scene};
+    for owner in [Available, Manual, Scene] {
+        assert!(!inhibited(owner, &IdleEvent::Idled(IdleStage::Lock)));
+        assert!(!inhibited(owner, &IdleEvent::Resumed(IdleStage::DpmsOff)));
+        for stage in [IdleStage::DpmsOff, IdleStage::Suspend] {
+            assert_eq!(
+                inhibited(owner, &IdleEvent::Idled(stage)),
+                owner != Available
+            );
+        }
+    }
+}

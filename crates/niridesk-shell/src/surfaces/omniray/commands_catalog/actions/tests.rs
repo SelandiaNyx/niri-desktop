@@ -11,17 +11,16 @@
 //!   styles, including toggle involutions.
 //! - Exhaustive pure single-language live state badge checks across default/off and toggled-on
 //!   `ShellModel` states, all 4 `PerfMode` values, cast presence edge cases, and the full
-//!   `27 × 5 × 2` `desktop_mode_live_badge_for_active` matrix without touching host state files.
+//!   `27 × 2` `desktop_mode_review_badge` matrix without touching host state files.
 
 use std::collections::HashSet;
 
 use niridesk_design::{ColorMode, validate_single_language_copy};
 use niridesk_ipc::{PerfMode, RailStyle, ShellSurface, StudioTab, SurfaceAction, UiLocale};
-use niridesk_sys::desktop_modes::DesktopModeProfile;
 use niridesk_sys::niri::{NiriCast, NiriCastKind, NiriCastTarget};
 use niridesk_sys::{StateStore, UserDesktopState};
 
-use super::{OS_ACTIONS, OsActionEntry, OsActionKind, desktop_mode_live_badge_for_active};
+use super::{OS_ACTIONS, OsActionEntry, OsActionKind, desktop_mode_review_badge};
 use crate::state::{PowerActionKind, ShellModel, UiEvent};
 
 const EXPECTED_IDS_IN_ORDER: [&str; 27] = [
@@ -465,67 +464,21 @@ fn live_state_badges_cover_default_toggled_perf_modes_and_cast_edge_case() {
 }
 
 #[test]
-fn desktop_mode_live_badge_matrix_covers_all_27_kinds_and_profiles() {
-    let profiles = [
-        None,
-        Some(DesktopModeProfile::Focus),
-        Some(DesktopModeProfile::Gaming),
-        Some(DesktopModeProfile::Presentation),
-        Some(DesktopModeProfile::Eco),
-    ];
-
+fn desktop_mode_live_badge_matrix_covers_all_27_kinds() {
     for entry in OS_ACTIONS {
-        for active in profiles {
-            for loc in UiLocale::ALL {
-                let got = desktop_mode_live_badge_for_active(entry.kind, active, loc);
-                if let Some(badge) = got {
-                    assert_eq!(
-                        validate_single_language_copy(loc, badge),
-                        Ok(()),
-                        "impure desktop-mode badge '{badge}' for {} ({loc:?})",
-                        entry.id
-                    );
-                }
-                let expected = match (entry.kind, active, loc) {
-                    (OsActionKind::FocusMode, Some(DesktopModeProfile::Focus), UiLocale::ZhCn)
-                    | (OsActionKind::GamingMode, Some(DesktopModeProfile::Gaming), UiLocale::ZhCn)
-                    | (
-                        OsActionKind::PresentationMode,
-                        Some(DesktopModeProfile::Presentation),
-                        UiLocale::ZhCn,
-                    )
-                    | (OsActionKind::EcoMode, Some(DesktopModeProfile::Eco), UiLocale::ZhCn) => {
-                        Some("当前启用")
-                    }
-                    (OsActionKind::FocusMode, Some(DesktopModeProfile::Focus), UiLocale::EnUs)
-                    | (OsActionKind::GamingMode, Some(DesktopModeProfile::Gaming), UiLocale::EnUs)
-                    | (
-                        OsActionKind::PresentationMode,
-                        Some(DesktopModeProfile::Presentation),
-                        UiLocale::EnUs,
-                    )
-                    | (OsActionKind::EcoMode, Some(DesktopModeProfile::Eco), UiLocale::EnUs) => {
-                        Some("Active")
-                    }
-                    (OsActionKind::UndoDesktopMode, Some(p), UiLocale::ZhCn) => Some(match p {
-                        DesktopModeProfile::Focus => "撤销专注",
-                        DesktopModeProfile::Gaming => "撤销游戏",
-                        DesktopModeProfile::Presentation => "撤销演示",
-                        DesktopModeProfile::Eco => "撤销省电",
-                    }),
-                    (OsActionKind::UndoDesktopMode, Some(p), UiLocale::EnUs) => Some(match p {
-                        DesktopModeProfile::Focus => "Undo Focus",
-                        DesktopModeProfile::Gaming => "Undo Gaming",
-                        DesktopModeProfile::Presentation => "Undo Present",
-                        DesktopModeProfile::Eco => "Undo Eco",
-                    }),
-                    _ => None,
-                };
-                assert_eq!(
-                    got, expected,
-                    "mismatch for {} with active={active:?} loc={loc:?}",
-                    entry.id
-                );
+        for loc in UiLocale::ALL {
+            let review = desktop_mode_review_badge(entry.kind, loc);
+            let mode = matches!(
+                entry.kind,
+                OsActionKind::FocusMode
+                    | OsActionKind::GamingMode
+                    | OsActionKind::PresentationMode
+                    | OsActionKind::EcoMode
+                    | OsActionKind::UndoDesktopMode
+            );
+            assert_eq!(review.is_some(), mode);
+            if let Some(text) = review {
+                assert_eq!(validate_single_language_copy(loc, text), Ok(()));
             }
         }
     }

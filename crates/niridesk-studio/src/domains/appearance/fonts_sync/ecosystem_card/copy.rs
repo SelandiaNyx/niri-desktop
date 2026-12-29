@@ -120,8 +120,8 @@ pub(super) fn status(r: &Review, l: UiLocale) -> &'static str {
     if r.paused() {
         return tr(
             l,
-            "文件曾在其他地方更改。自动同步已暂停，请重新核对。",
-            "An external edit paused automatic updates. Review the file again.",
+            "文件或关联位置需要重新确认，已暂停自动更新。",
+            "Automatic updates paused. Review the file and its location again.",
         );
     }
     if !r.exists() {
@@ -177,6 +177,13 @@ pub(super) fn warning(t: Target, l: UiLocale) -> &'static str {
             "仅保存选中的资源。输入法主题的启用与撤销仍由输入法页面管理。",
             "Only the selected resource will be saved. Use the input method page to select or restore its active theme.",
         ),
+        App::Gtk3 | App::Gtk4 if matches!(t.relative(), "gtk-3.0/gtk.css" | "gtk-4.0/gtk.css") => {
+            tr(
+                l,
+                "用户样式会覆盖应用主题。单次应用后将保留这次配色，可撤销。",
+                "User styles override app themes. Applying once keeps these colors until you change or undo them.",
+            )
+        }
         App::Gtk3 | App::Gtk4 => tr(
             l,
             "应用可能需要重新打开。桌面共享设置也可能优先于此文件。",

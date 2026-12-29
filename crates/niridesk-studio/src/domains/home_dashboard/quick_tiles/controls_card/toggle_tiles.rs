@@ -79,7 +79,7 @@ pub(super) fn wire_night_light_tile(
     initial: &StudioInitialData,
     coord: &DomainCoordinator,
     loc: UiLocale,
-) {
+) -> Rc<dyn Fn()> {
     let render = move |t: &QuickTileWidgets, enabled: bool, kelvin: u16| {
         let txt = if enabled {
             format!("{}K", kelvin.clamp(2500, 6500))
@@ -104,7 +104,7 @@ pub(super) fn wire_night_light_tile(
     }
     if runtime.read_only_mode {
         disable_tile_read_only(tile, loc);
-        return;
+        return Rc::new(|| {});
     }
 
     let weak = WeakQuickTileWidgets::downgrade(tile);
@@ -131,7 +131,13 @@ pub(super) fn wire_night_light_tile(
             _ => {}
         }
     });
+    let weak = Rc::downgrade(&control);
     tile.btn.connect_clicked(move |_| control.toggle());
+    Rc::new(move || {
+        if let Some(control) = weak.upgrade() {
+            control.refresh()
+        }
+    })
 }
 
 /// Tile 3 shares the same versioned operation as the performance page.
@@ -143,7 +149,7 @@ pub(super) fn wire_performance_tile(
     initial: &StudioInitialData,
     coord: &DomainCoordinator,
     loc: UiLocale,
-) {
+) -> Rc<dyn Fn()> {
     use crate::domains::performance_gaming::performance_control as control;
     use niridesk_ipc::{PerformanceAction, PerformanceReview, StudioTab};
     let render = move |tile: &QuickTileWidgets, mode: PerfMode| {
@@ -164,7 +170,7 @@ pub(super) fn wire_performance_tile(
     render(tile, initial.user_state.performance.resolved_perf_mode());
     if runtime.read_only_mode {
         disable_tile_read_only(tile, loc);
-        return;
+        return Rc::new(|| {});
     }
     let view = Rc::new(Cell::new(None::<PerformanceReview>));
     let epoch = Rc::new(Cell::new(0u64));
@@ -231,6 +237,7 @@ pub(super) fn wire_performance_tile(
             );
         })
     };
+    let reread = Rc::downgrade(&run);
     let inspect = run.clone();
     tile.btn
         .connect_map(move |_| inspect(PerformanceAction::Inspect));
@@ -254,4 +261,9 @@ pub(super) fn wire_performance_tile(
             jump.navigate_to(StudioTab::PerformanceGaming, "perf-modes");
         }
     });
+    Rc::new(move || {
+        if let Some(run) = reread.upgrade() {
+            run(PerformanceAction::Inspect)
+        }
+    })
 }

@@ -56,7 +56,12 @@ pub enum BackendCommand {
     RefreshWirelessBatteries,
 
     Performance(super::PerformanceRequest),
-    SetIdleInhibited(bool),
+    // Observation is side-effect free. A transition compares the current
+    // owner before acquiring, transferring or releasing a single lock.
+    ReviewIdle {
+        change: Option<(niridesk_ipc::SceneAwake, niridesk_ipc::SceneAwake)>,
+        reply: tokio::sync::oneshot::Sender<Option<niridesk_ipc::SceneAwake>>,
+    },
     MediaControl(MediaCommand),
     RefreshMpris,
     RefreshMprisPlayers,

@@ -70,7 +70,7 @@ pub(super) fn start(
     niri_idle: Option<NiriClient>,
     logind_idle: Option<LogindManager>,
     locker: SessionLockerHandle,
-    mut inh_rx: watch::Receiver<bool>,
+    mut inh_rx: watch::Receiver<niridesk_ipc::SceneAwake>,
     bg_tasks: &mut Vec<JoinHandle<()>>,
 ) -> Option<watch::Sender<()>> {
     if !allowed || env::var_os("WAYLAND_DISPLAY").is_none() {
@@ -113,7 +113,7 @@ pub(super) fn start(
                 }
                 continue;
             }
-            if *inh_rx.borrow_and_update() {
+            if inhibited(*inh_rx.borrow_and_update(), &ev) {
                 continue;
             }
             match ev {
@@ -135,6 +135,16 @@ pub(super) fn start(
         }
     }));
     Some(port)
+}
+
+// A stay-awake request is never permission to remove authentication.
+// Leave both the automatic locker and wake notifications on their old path.
+fn inhibited(owner: niridesk_ipc::SceneAwake, ev: &IdleEvent) -> bool {
+    owner != niridesk_ipc::SceneAwake::Available
+        && matches!(
+            ev,
+            IdleEvent::Idled(IdleStage::DpmsOff | IdleStage::Suspend)
+        )
 }
 
 #[cfg(test)]

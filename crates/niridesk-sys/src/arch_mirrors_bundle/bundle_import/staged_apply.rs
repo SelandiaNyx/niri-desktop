@@ -1,400 +1,347 @@
-//! Staged preview and transactional importer for portable `.tar.gz` migration bundles.
-//!
-//! - **What this file owns**: Running `tar_guard` extraction strictly on `spawn_blocking`,
-//!   verifying manifest version/duplicates/SHA-256 digests and JSON/JSONC/env syntax, gating
-//!   Niri KDL files with isolated `niri validate -c`, snapshotting existing host files, and
-//!   atomically applying changes with full rollback on any failure.
-//! - **Explicitly does NOT touch**: Tar stream decoding or symlink/gzip-bomb filtering
-//!   (`tar_guard.rs`).
+//! An immutable, shareable review. Loading a different path cannot change a
+//! pending confirmation. A per-file apply runs only after an explicit choice.
+//! No user-controlled payload, parser output or path enters Debug or the UI.
 
-use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-
-use super::super::bundle_export::{
-    PortableBundleImportOutcome, PortableBundleManifest, PortableBundlePreview,
-    PortableBundlePreviewEntry, PortableBundleRoots, ensure_no_symlink_components_under,
-    is_portable_bundle_allowlisted,
+use super::{
+    super::{
+        BUNDLE_FORMAT_VERSION, PORTABLE_BUNDLE_ALLOWLIST, PortableBundleExportOutcome,
+        PortableBundleRoots as Roots, PortableScope as Scope, bundle_export::Destination,
+    },
+    archive,
+    location::Archive,
+    prepare::{self, Export},
+    transaction::Change,
 };
-use super::super::user_env_dropin::{
-    unquote_systemd_env_value, validate_env_value, validate_posix_env_key,
-};
-use super::super::{
-    BUNDLE_FORMAT_VERSION, BUNDLE_MANIFEST_FILENAME, MAX_BUNDLE_ENTRIES,
-    MAX_BUNDLE_SINGLE_FILE_BYTES, MAX_USER_ENV_VARS,
-};
-use super::tar_guard::{extract_archive_pure_rust, verify_extracted_tree_recursive};
-use crate::db::sha256_hex;
-use crate::fs_safe::atomic_write_bytes_strict;
-use crate::niri::validate_niri_config;
-use crate::system_ops::{
-    SystemOpsError, TempStageDir, command_in_path, copy_kdl_tree, create_config_backup_bytes,
-    create_unique_stage_dir,
+use crate::system_ops::SystemOpsError as Error;
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
-async fn inspect_and_extract_bundle_staged(
-    archive_path: &Path,
-) -> Result<(TempStageDir, Vec<(String, u64)>, PortableBundleManifest), SystemOpsError> {
-    let archive_owned = archive_path.to_path_buf();
-    let (stage, regular_entries) =
-        tokio::task::spawn_blocking(move || -> Result<_, SystemOpsError> {
-            let stage = create_unique_stage_dir("niridesk-bundle-stage")?;
-            let entries = extract_archive_pure_rust(&archive_owned, &stage.0)?;
-            Ok((stage, entries))
-        })
-        .await
-        .map_err(|e| SystemOpsError::Io(std::io::Error::other(e.to_string())))??;
-
-    // Post-extraction filesystem verification inside `0o700` staging tree:
-    // verify zero symlinks on disk, manifest integrity, duplicate-free entries, SHA-256 digests,
-    // and config syntax.
-    let stage_root = stage.0.clone();
-    let entries_clone = regular_entries.clone();
-    let manifest =
-        tokio::task::spawn_blocking(move || -> Result<PortableBundleManifest, SystemOpsError> {
-            verify_extracted_tree_recursive(&stage_root, &stage_root)?;
-
-            let manifest_path = stage_root.join(BUNDLE_MANIFEST_FILENAME);
-            let manifest_bytes = crate::fs_safe::read_bytes_bounded_strict(
-                &manifest_path,
-                MAX_BUNDLE_SINGLE_FILE_BYTES as usize,
-                true,
-            )?;
-            let manifest: PortableBundleManifest = serde_json::from_slice(&manifest_bytes)?;
-            if manifest.format_version != BUNDLE_FORMAT_VERSION {
-                return Err(SystemOpsError::Validation(format!(
-                    "unsupported portable bundle version {}",
-                    manifest.format_version
-                )));
-            }
-            if manifest.files.len() > MAX_BUNDLE_ENTRIES {
-                return Err(SystemOpsError::Validation(format!(
-                    "bundle manifest exceeds {MAX_BUNDLE_ENTRIES} entry limit"
-                )));
-            }
-
-            let mut digest_map: HashMap<&str, (&str, u64)> =
-                HashMap::with_capacity(manifest.files.len());
-            for f in &manifest.files {
-                if digest_map
-                    .insert(f.archive_path.as_str(), (f.sha256.as_str(), f.byte_len))
-                    .is_some()
-                {
-                    return Err(SystemOpsError::Validation(format!(
-                        "duplicate manifest entry '{}'",
-                        f.archive_path
-                    )));
-                }
-            }
-
-            // Fail closed: EVERY non-manifest file extracted from the archive MUST appear in
-            // `manifest.files` with a matching SHA-256 digest, and no orphan manifest entry may remain.
-            let mut seen_manifest_paths = HashSet::with_capacity(entries_clone.len());
-            for (rel, _) in &entries_clone {
-                if rel.starts_with('/') || rel.contains("..") || rel.starts_with('-') {
-                    return Err(SystemOpsError::PermissionDenied(format!(
-                        "unsafe archive member path '{rel}'"
-                    )));
-                }
-                let extracted_file = stage_root.join(rel);
-                let bytes = crate::fs_safe::read_bytes_bounded_strict(
-                    &extracted_file,
-                    MAX_BUNDLE_SINGLE_FILE_BYTES as usize,
-                    true,
-                )?;
-                let Some(&(expected_sha, expected_len)) = digest_map.get(rel.as_str()) else {
-                    return Err(SystemOpsError::Validation(format!(
-                        "archive member '{rel}' is missing from manifest.files"
-                    )));
-                };
-                seen_manifest_paths.insert(rel.as_str());
-                if bytes.len() as u64 != expected_len {
-                    return Err(SystemOpsError::Validation(format!(
-                        "byte length mismatch for '{rel}' in portable bundle"
-                    )));
-                }
-                if sha256_hex(&bytes) != expected_sha {
-                    return Err(SystemOpsError::Validation(format!(
-                        "SHA-256 checksum mismatch for '{rel}' in portable bundle"
-                    )));
-                }
-
-                if rel == "config/zed/settings.json" {
-                    let text = std::str::from_utf8(&bytes).map_err(|_| {
-                        SystemOpsError::Validation(
-                            "config/zed/settings.json must be valid UTF-8".into(),
-                        )
-                    })?;
-                    crate::system_ops::validate_jsonc_text(text).map_err(|e| {
-                        SystemOpsError::Validation(format!("invalid JSONC in '{rel}': {e}"))
-                    })?;
-                } else if rel.ends_with(".json") {
-                    serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| {
-                        SystemOpsError::Validation(format!("invalid JSON in '{rel}': {e}"))
-                    })?;
-                } else if rel == "config/environment.d/61-niridesk-user-env.conf" {
-                    let text = std::str::from_utf8(&bytes).map_err(|_| {
-                        SystemOpsError::Validation(
-                            "61-niridesk-user-env.conf must be valid UTF-8".into(),
-                        )
-                    })?;
-                    let mut seen_env_keys = HashSet::new();
-                    for line in text.lines() {
-                        let t = line.trim();
-                        if t.is_empty() || t.starts_with('#') {
-                            continue;
-                        }
-                        let (k, v) = t.split_once('=').ok_or_else(|| {
-                            SystemOpsError::Validation(
-                                "invalid assignment in 61-niridesk-user-env.conf".into(),
-                            )
-                        })?;
-                        let key = validate_posix_env_key(k)?;
-                        if !seen_env_keys.insert(key) {
-                            return Err(SystemOpsError::Validation(
-                                "duplicate key in 61-niridesk-user-env.conf".into(),
-                            ));
-                        }
-                        if seen_env_keys.len() > MAX_USER_ENV_VARS {
-                            return Err(SystemOpsError::Validation(format!(
-                                "61-niridesk-user-env.conf exceeds {MAX_USER_ENV_VARS} variables"
-                            )));
-                        }
-                        validate_env_value(&unquote_systemd_env_value(v))?;
-                    }
-                }
-            }
-
-            for f in &manifest.files {
-                if !seen_manifest_paths.contains(f.archive_path.as_str()) {
-                    return Err(SystemOpsError::Validation(format!(
-                        "manifest entry '{}' missing from archive payload",
-                        f.archive_path
-                    )));
-                }
-            }
-
-            Ok(manifest)
-        })
-        .await
-        .map_err(|e| SystemOpsError::Io(std::io::Error::other(e.to_string())))??;
-
-    Ok((stage, regular_entries, manifest))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortableBundleAction {
+    Export,
+    Import,
+    Undo,
 }
 
-/// Preview a portable `.tar.gz` migration bundle using tar-slip-proof extraction
-/// and `0o700` staged manifest verification without mutating any host config files.
-pub async fn preview_portable_bundle(
-    archive_path: &Path,
-) -> Result<PortableBundlePreview, SystemOpsError> {
-    let roots = PortableBundleRoots::from_default_paths();
-    preview_portable_bundle_in(&roots, archive_path).await
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortableBundleStatus {
+    Ready,
+    Same,
+    Missing,
+    Protected,
+    InvalidProfile,
+    Location,
+    NoFields,
+    NoUndo,
+    Shape,
+    Tree,
+    LegacyOnly,
 }
 
-/// Testable tar-slip-proof bundle preview against explicit [`PortableBundleRoots`].
-pub async fn preview_portable_bundle_in(
-    roots: &PortableBundleRoots,
-    archive_path: &Path,
-) -> Result<PortableBundlePreview, SystemOpsError> {
-    let (stage, regular_entries, manifest) = inspect_and_extract_bundle_staged(archive_path).await?;
-    drop(stage);
+#[derive(Debug)]
+pub struct PortableBundleItem {
+    pub scope: Option<Scope>,
+    /// Public, compile-time registry name only. Never taken from an archive.
+    pub legacy: Option<&'static str>,
+    pub status: PortableBundleStatus,
+    pub details: String,
+    pub creating: bool,
+    pub removing: bool,
+}
 
-    let mut total_uncompressed_bytes = 0_u64;
-    let mut has_niri_kdl = false;
-    let mut archive_entries = Vec::with_capacity(regular_entries.len());
+struct Review {
+    action: PortableBundleAction,
+    version: u32,
+    payload: u64,
+    items: Vec<PortableBundleItem>,
+    changes: Vec<Change>,
+    from: Option<Archive>,
+    to: Option<Destination>,
+    sources: Vec<Export>,
+}
 
-    for (rel, byte_len) in regular_entries {
-        total_uncompressed_bytes = total_uncompressed_bytes.saturating_add(byte_len);
-        if rel.starts_with("niri/") && rel.ends_with(".kdl") {
-            has_niri_kdl = true;
+#[derive(Clone)]
+pub struct PortableBundlePreview(Arc<Review>);
+
+impl fmt::Debug for PortableBundlePreview {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PortableBundlePreview")
+            .field("action", &self.action())
+            .field("version", &self.version())
+            .field("items", &self.items().len())
+            .finish()
+    }
+}
+
+fn denied() -> Error {
+    Error::PermissionDenied("untrusted or inaccessible bundle".into())
+}
+fn changed() -> Error {
+    Error::Validation("review no longer current".into())
+}
+
+async fn worker<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|_| changed())?
+}
+
+impl Review {
+    fn new(action: PortableBundleAction) -> Self {
+        Self {
+            action,
+            version: BUNDLE_FORMAT_VERSION,
+            payload: 0,
+            items: Vec::new(),
+            changes: Vec::new(),
+            from: None,
+            to: None,
+            sources: Vec::new(),
         }
-        let category = is_portable_bundle_allowlisted(&rel);
-        let will_overwrite = roots
-            .resolve_target_path(&rel)
-            .is_some_and(|(dst, _)| fs::symlink_metadata(&dst).is_ok());
-        archive_entries.push(PortableBundlePreviewEntry {
-            archive_path: rel,
-            category,
-            byte_len,
-            is_manifest: false,
-            existing_target_will_overwrite: will_overwrite,
-        });
     }
 
-    Ok(PortableBundlePreview {
-        archive_path: archive_path.to_path_buf(),
-        manifest: Some(manifest),
-        archive_entries,
-        total_uncompressed_bytes,
-        has_niri_kdl,
-    })
-}
-
-/// Transactionally import a portable `.tar.gz` bundle into user config/state directories:
-/// 1. Validates tar entries against tar-slip, symlinks, gzip bombs, and explicit portable allowlist.
-/// 2. Extracts to `0o700` temp staging dir and verifies manifest & SHA-256 digests.
-/// 3. Validates bundled Niri KDL files in an isolated staging copy via `niri validate -c`.
-/// 4. Backs up every existing target file into `config-backups/` before applying.
-/// 5. Atomically writes each file with symlink checks and full rollback on any error.
-pub async fn import_portable_bundle_transactional(
-    archive_path: &Path,
-) -> Result<PortableBundleImportOutcome, SystemOpsError> {
-    let roots = PortableBundleRoots::from_default_paths();
-    import_portable_bundle_transactional_in(&roots, archive_path).await
-}
-
-/// Testable transactional bundle importer against explicit [`PortableBundleRoots`].
-pub async fn import_portable_bundle_transactional_in(
-    roots: &PortableBundleRoots,
-    archive_path: &Path,
-) -> Result<PortableBundleImportOutcome, SystemOpsError> {
-    let (stage_extract, regular_entries, _manifest) =
-        inspect_and_extract_bundle_staged(archive_path).await?;
-
-    let kdl_rel_paths: Vec<String> = regular_entries
-        .iter()
-        .filter(|(r, _)| r.starts_with("niri/") && r.ends_with(".kdl"))
-        .map(|(r, _)| r.clone())
-        .collect();
-
-    let mut kdl_validated = false;
-    if !kdl_rel_paths.is_empty() && command_in_path("niri") {
-        let host_niri_dir = roots.niri_dir.clone();
-        let stage_niri_src = stage_extract.0.join("niri");
-        let kdl_rels_clone = kdl_rel_paths.clone();
-
-        let (kdl_stage, validate_targets) = tokio::task::spawn_blocking(
-            move || -> Result<(TempStageDir, Vec<PathBuf>), SystemOpsError> {
-                let kdl_stage = create_unique_stage_dir("niridesk-bundle-kdl-val")?;
-                copy_kdl_tree(&host_niri_dir, &kdl_stage.0)?;
-
-                let mut targets = Vec::new();
-                for rel in &kdl_rels_clone {
-                    let sub_rel = rel.strip_prefix("niri/").unwrap_or(rel);
-                    let src = stage_niri_src.join(sub_rel);
-                    let dst = kdl_stage.0.join(sub_rel);
-                    let bytes = crate::fs_safe::read_bytes_bounded_strict(
-                        &src,
-                        MAX_BUNDLE_SINGLE_FILE_BYTES as usize,
-                        true,
-                    )?;
-                    atomic_write_bytes_strict(&dst, &bytes, 0o600, true)?;
-                    targets.push(dst);
-                }
-
-                let root_cfg = kdl_stage.0.join("config.kdl");
-                if root_cfg.is_file() {
-                    Ok((kdl_stage, vec![root_cfg]))
-                } else {
-                    Ok((kdl_stage, targets))
-                }
-            },
-        )
-        .await
-        .map_err(|e| SystemOpsError::Io(std::io::Error::other(e.to_string())))??;
-
-        for target in &validate_targets {
-            validate_niri_config(target).await?;
+    fn add(&mut self, scope: Scope, entry: Result<(Change, String), PortableBundleStatus>) {
+        let mut item = PortableBundleItem::new(scope);
+        match entry {
+            Ok((change, diff)) => {
+                item.creating = change.target.before.is_none();
+                item.removing = change.next.is_none();
+                item.details = diff;
+                self.changes.push(change);
+            }
+            Err(status) => item.status = status,
         }
-        drop(kdl_stage);
-        kdl_validated = true;
+        self.items.push(item);
     }
 
-    let roots_owned = roots.clone();
-    let stage_root = stage_extract.0.clone();
-    let entries_to_apply = regular_entries.clone();
-
-    let apply_res =
-        tokio::task::spawn_blocking(move || -> Result<PortableBundleImportOutcome, SystemOpsError> {
-            let mut prepared: Vec<(PathBuf, PathBuf, u32, Vec<u8>, String)> =
-                Vec::with_capacity(entries_to_apply.len());
-
-            for (rel, _) in &entries_to_apply {
-                let Some((dst_path, mode)) = roots_owned.resolve_target_path(rel) else {
-                    continue;
-                };
-                let base_root = if rel.starts_with("niri/") {
-                    &roots_owned.niri_dir
-                } else if rel.starts_with("config/") {
-                    &roots_owned.xdg_config_dir
-                } else {
-                    &roots_owned.state_dir
-                };
-                ensure_no_symlink_components_under(base_root, &dst_path)?;
-                let bytes = crate::fs_safe::read_bytes_bounded_strict(
-                    &stage_root.join(rel),
-                    MAX_BUNDLE_SINGLE_FILE_BYTES as usize,
-                    true,
-                )?;
-                prepared.push((dst_path, base_root.clone(), mode, bytes, rel.clone()));
-            }
-
-            // Snapshot existing files into `config-backups/` and retain in-memory rollback buffers.
-            let mut rollback: Vec<(PathBuf, u32, Option<Vec<u8>>)> =
-                Vec::with_capacity(prepared.len());
-            let mut backup_count = 0_usize;
-
-            for (dst_path, _root, target_mode, _bytes, rel) in &prepared {
-                match crate::fs_safe::read_bytes_bounded_strict(
-                    dst_path,
-                    MAX_BUNDLE_SINGLE_FILE_BYTES as usize,
-                    true,
-                ) {
-                    Ok(old_bytes) => {
-                        let orig_mode = fs::symlink_metadata(dst_path)
-                            .map(|m| m.permissions().mode() & 0o777)
-                            .unwrap_or(*target_mode);
-                        let spec_id = format!("bundle_import.{}", rel.replace('/', "_"));
-                        create_config_backup_bytes(&roots_owned.backups_root, &spec_id, &old_bytes)?;
-                        backup_count += 1;
-                        rollback.push((dst_path.clone(), orig_mode, Some(old_bytes)));
-                    }
-                    Err(e) if e.kind() == ErrorKind::NotFound => {
-                        rollback.push((dst_path.clone(), *target_mode, None));
-                    }
-                    Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-                        return Err(SystemOpsError::PermissionDenied(e.to_string()));
-                    }
-                    Err(e) => return Err(SystemOpsError::Io(e)),
-                }
-            }
-
-            // Commit all imported files atomically; roll back all prior writes if any step fails.
-            let mut imported_files = Vec::with_capacity(prepared.len());
-            for (idx, (dst_path, base_root, mode, bytes, rel)) in prepared.iter().enumerate() {
-                if let Err(err) = ensure_no_symlink_components_under(base_root, dst_path)
-                    .and_then(|()| {
-                        atomic_write_bytes_strict(dst_path, bytes, *mode, true)
-                            .map_err(SystemOpsError::Io)
-                    })
-                {
-                    for (rb_path, rb_mode, prev_opt) in rollback.iter().take(idx).rev() {
-                        match prev_opt {
-                            Some(prev_bytes) => {
-                                let _ =
-                                    atomic_write_bytes_strict(rb_path, prev_bytes, *rb_mode, true);
-                            }
-                            None => {
-                                let _ = fs::remove_file(rb_path);
-                            }
+    fn load(roots: Roots, action: PortableBundleAction, path: PathBuf) -> Result<Self, Error> {
+        let mut review = Self::new(action);
+        match action {
+            PortableBundleAction::Export => {
+                review.to = Some(Destination::new(&path).map_err(|_| denied())?);
+                for &scope in Scope::ALL {
+                    let mut item = PortableBundleItem::new(scope);
+                    match prepare::export(&roots, scope) {
+                        Ok((profile, diff)) => {
+                            item.details = diff;
+                            review.payload += profile.payload.len() as u64;
+                            review.sources.push(profile);
                         }
+                        Err(status) => item.status = status,
                     }
-                    return Err(err);
+                    review.items.push(item);
                 }
-                imported_files.push(rel.clone());
             }
+            PortableBundleAction::Undo => {
+                for &scope in Scope::ALL {
+                    review.add(scope, prepare::change(&roots, scope, None));
+                }
+            }
+            PortableBundleAction::Import => {
+                let (source, bytes) = Archive::read(&path).map_err(|_| denied())?;
+                let data = archive::decode(&bytes)?;
+                review.version = data.version;
+                review.from = Some(source);
+                for (name, raw) in data.files {
+                    review.payload += raw.len() as u64;
+                    if let Some(scope) = Scope::of(&name, data.version) {
+                        review.add(
+                            scope,
+                            prepare::change(&roots, scope, Some((data.version, &raw))),
+                        );
+                    } else {
+                        let legacy = PORTABLE_BUNDLE_ALLOWLIST
+                            .iter()
+                            .find(|(p, _)| *p == name)
+                            .map(|(p, _)| *p)
+                            .ok_or_else(denied)?;
+                        review.items.push(PortableBundleItem {
+                            scope: None,
+                            legacy: Some(legacy),
+                            status: PortableBundleStatus::LegacyOnly,
+                            details: String::new(),
+                            creating: false,
+                            removing: false,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(review)
+    }
+}
 
-            Ok(PortableBundleImportOutcome {
-                imported_files,
-                backup_count,
-                kdl_validated,
+impl PortableBundleItem {
+    fn new(scope: Scope) -> Self {
+        Self {
+            scope: Some(scope),
+            legacy: None,
+            status: PortableBundleStatus::Ready,
+            details: String::new(),
+            creating: false,
+            removing: false,
+        }
+    }
+}
+
+impl PortableBundlePreview {
+    pub fn items(&self) -> &[PortableBundleItem] {
+        &self.0.items
+    }
+    pub fn payload_bytes(&self) -> u64 {
+        self.0.payload
+    }
+    pub fn version(&self) -> u32 {
+        self.0.version
+    }
+    pub fn action(&self) -> PortableBundleAction {
+        self.0.action
+    }
+
+    /// Studio passes its actual trusted Niri profile. Resolve remaining XDG
+    /// roots only on the worker, never as a side effect of building a card.
+    pub async fn inspect(
+        config: PathBuf,
+        action: PortableBundleAction,
+        path: PathBuf,
+    ) -> Result<Self, Error> {
+        let roots = worker(move || {
+            let mut roots = Roots::from_default_paths();
+            if config.file_name() != Some("config.kdl".as_ref()) || !config.is_absolute() {
+                return Err(denied());
+            }
+            roots.niri_dir = config.parent().ok_or_else(denied)?.to_owned();
+            Ok(roots)
+        })
+        .await?;
+        Self::open(Some(roots), action, path).await
+    }
+
+    async fn open(
+        roots: Option<Roots>,
+        action: PortableBundleAction,
+        path: PathBuf,
+    ) -> Result<Self, Error> {
+        let mut review = worker(move || {
+            Review::load(
+                roots.unwrap_or_else(Roots::from_default_paths),
+                action,
+                path,
+            )
+        })
+        .await?;
+        // Validate the staged local include graph, never the archived root.
+        // Missing niri or an invalid unrelated include blocks only that entry.
+        for change in &review.changes {
+            if change.validate().await.is_err()
+                && let Some(item) = review
+                    .items
+                    .iter_mut()
+                    .find(|i| i.scope == Some(change.target.scope))
+            {
+                item.status = PortableBundleStatus::Tree;
+            }
+        }
+        review.changes.retain(|change| {
+            review.items.iter().any(|i| {
+                i.scope == Some(change.target.scope) && i.status == PortableBundleStatus::Ready
             })
+        });
+        Ok(Self(Arc::new(review)))
+    }
+
+    /// Each confirmed scope has an independent receipt. Reusing an old
+    /// handle after changing the archive or the target must fail.
+    pub async fn apply(&self, scope: Scope, cancelled: Arc<AtomicBool>) -> Result<(), Error> {
+        let plan = self.0.clone();
+        worker(move || {
+            let change = plan
+                .changes
+                .iter()
+                .find(|c| c.target.scope == scope)
+                .ok_or_else(changed)?;
+            change
+                .publish(plan.from.as_ref(), &cancelled)
+                .map_err(|_| changed())
         })
         .await
-        .map_err(|e| SystemOpsError::Io(std::io::Error::other(e.to_string())))?;
+    }
 
-    drop(stage_extract);
-    apply_res
+    pub async fn export(
+        &self,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<PortableBundleExportOutcome, Error> {
+        let plan = self.0.clone();
+        worker(move || {
+            let target = plan.to.as_ref().ok_or_else(changed)?;
+            let files = plan
+                .sources
+                .iter()
+                .map(|p| (p.target.scope, p.payload.clone()))
+                .collect::<Vec<_>>();
+            target
+                .publish(&files, || {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err(std::io::ErrorKind::Interrupted.into());
+                    }
+                    for data in &plan.sources {
+                        let source = &data.target;
+                        let dir = source.parent.open(false)?;
+                        source.verify(&dir, source.before.as_ref())?;
+                    }
+                    Ok(())
+                })
+                .map_err(|_| changed())
+        })
+        .await
+    }
+}
+
+pub async fn preview_portable_bundle(path: &Path) -> Result<PortableBundlePreview, Error> {
+    PortableBundlePreview::open(None, PortableBundleAction::Import, path.to_owned()).await
+}
+pub async fn preview_portable_bundle_in(
+    roots: &Roots,
+    path: &Path,
+) -> Result<PortableBundlePreview, Error> {
+    PortableBundlePreview::open(
+        Some(roots.clone()),
+        PortableBundleAction::Import,
+        path.to_owned(),
+    )
+    .await
+}
+pub async fn preview_portable_undo() -> Result<PortableBundlePreview, Error> {
+    PortableBundlePreview::open(None, PortableBundleAction::Undo, PathBuf::new()).await
+}
+pub async fn preview_portable_export(path: &Path) -> Result<PortableBundlePreview, Error> {
+    PortableBundlePreview::open(None, PortableBundleAction::Export, path.to_owned()).await
+}
+pub(in crate::arch_mirrors_bundle) async fn export_from(
+    roots: Option<Roots>,
+    path: &Path,
+) -> Result<PortableBundleExportOutcome, Error> {
+    PortableBundlePreview::open(roots, PortableBundleAction::Export, path.to_owned())
+        .await?
+        .export(Arc::new(AtomicBool::new(false)))
+        .await
+}
+
+#[cfg(test)]
+impl PortableBundlePreview {
+    pub(in crate::arch_mirrors_bundle) async fn local(
+        roots: &Roots,
+        action: PortableBundleAction,
+        path: &Path,
+    ) -> Result<Self, Error> {
+        Self::open(Some(roots.clone()), action, path.to_owned()).await
+    }
 }

@@ -28,6 +28,8 @@ pub use protocol::{
     DEFAULT_SOCKET_NAME, DaemonEvent, DaemonRequest, DaemonResponse, DockEdge, ErrorCode,
     MediaCommand, MonkeyAction, MonkeyProbeReport, OsdPayload, PROTOCOL_VERSION, PerfMode,
     PerformanceAction, PerformanceReview, PerformanceSettings, PerformanceUndo, PowerProfile, PowerStatus,
+    SceneAction, SceneAwake, SceneGoal, SceneNight, ScenePart, SceneParts, ScenePower, SceneProfile,
+    SceneReview, SceneSettings, SceneStage,
     RailStyle, RpcRequestEnvelope, RpcResponseEnvelope, ShellStateSnapshot, ShellSurface,
     StudioTab, SurfaceAction, UiLocale, default_socket_path, is_valid_studio_card_id,
 };

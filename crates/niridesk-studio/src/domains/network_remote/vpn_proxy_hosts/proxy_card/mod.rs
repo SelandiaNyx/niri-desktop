@@ -1,7 +1,7 @@
 //! Card `"net-proxy"` (isolated `~/.config/environment.d/60-niridesk-proxy.conf` manager) for
 //! `network_remote::vpn_proxy_hosts`.
 //!
-//! - **Owns**: Building the exact `"net-proxy"` GTK widget tree, kicking off the initial async
+//! - **Owns**: Building the `"net-proxy"` GTK widget tree, scheduling a visible-only
 //!   probe, and delegating signal wiring to `actions`, state/weak handles to `weak_state`, and
 //!   credential masking / Bidi-safe error formatting to `sanitize`.
 //! - **Does NOT own**: Sibling `environment.d` drop-ins, VPN tunnels (`vpn_card.rs`), or
@@ -12,9 +12,12 @@
 //!   plus strip Bidi/control characters.
 
 mod actions;
+mod impact;
 mod sanitize;
 mod weak_state;
 
+#[cfg(test)]
+mod preview_tests;
 #[cfg(test)]
 mod tests;
 
@@ -44,8 +47,8 @@ pub(in crate::domains::network_remote) fn build_proxy_card(
         tr(loc, "系统代理配置", "Isolated System Proxy"),
         Some(tr(
             loc,
-            "只修改此配置中的代理变量，保留手写项。开关反映文件状态，重新登录后由用户服务继承。",
-            "Only proxy variables in this file change. The switch shows saved settings. User services inherit them on the next login.",
+            "开关只表示已保存的代理变量。重新登录后新启动的用户服务可继承这些设置。当前应用不变，其他设置可能覆盖。",
+            "The switch shows saved proxy settings for user services started after login. Running apps are unchanged. Other settings may override them.",
         )),
     );
 
@@ -77,11 +80,11 @@ pub(in crate::domains::network_remote) fn build_proxy_card(
 
     let grid = build_form_grid();
 
-    let http_entry = gtk4::Entry::builder()
+    let http_entry = gtk4::PasswordEntry::builder()
         .placeholder_text(tr(loc, "输入 HTTP 代理地址与端口", "http://127.0.0.1:7890"))
         .hexpand(true)
         .build();
-    let https_entry = gtk4::Entry::builder()
+    let https_entry = gtk4::PasswordEntry::builder()
         .placeholder_text(tr(
             loc,
             "输入 HTTPS 代理地址与端口",
@@ -89,7 +92,7 @@ pub(in crate::domains::network_remote) fn build_proxy_card(
         ))
         .hexpand(true)
         .build();
-    let all_entry = gtk4::Entry::builder()
+    let all_entry = gtk4::PasswordEntry::builder()
         .placeholder_text(tr(
             loc,
             "输入 SOCKS5 或通用代理地址与端口",
@@ -97,7 +100,7 @@ pub(in crate::domains::network_remote) fn build_proxy_card(
         ))
         .hexpand(true)
         .build();
-    let no_proxy_entry = gtk4::Entry::builder()
+    let no_proxy_entry = gtk4::PasswordEntry::builder()
         .placeholder_text(tr(
             loc,
             "输入逗号分隔的免代理域名或网段",
@@ -121,6 +124,11 @@ pub(in crate::domains::network_remote) fn build_proxy_card(
             tr(loc, "免代理直连列表", "Proxy bypass list"),
         ),
     ] {
+        // Leave the native mask on if a different toolkit delegate
+        // cannot reliably reset an explicit reveal after a refresh.
+        if e.delegate().is_some_and(|widget| widget.is::<gtk4::Text>()) {
+            e.set_show_peek_icon(true);
+        }
         e.update_property(&[gtk4::accessible::Property::Label(a11y_lbl)]);
         e.add_css_class("nd-user-content");
         e.set_sensitive(false);
@@ -232,17 +240,19 @@ pub(in crate::domains::network_remote) fn build_proxy_card(
         },
     );
 
-    // Hide pasted credentials even in read-only previews. The GtkEntry keeps
-    // the real value, so neither validation nor persistence sees masking text.
+    // User info can be typed before an @ delimiter. Conceal URLs and
+    // internal bypass domains from the first character, including paste.
     for entry in [&http_entry, &https_entry, &all_entry, &no_proxy_entry] {
         let syncing = ctx.syncing_entries.clone();
         let edited = ctx.user_edited.clone();
-        entry.connect_changed(move |entry| {
-            entry.set_visibility(!entry.text().contains('@'));
+        let revision = ctx.draft.clone();
+        entry.connect_changed(move |_| {
             if !syncing.get() {
                 edited.set(true);
+                revision.set(revision.get().wrapping_add(1));
             }
         });
+        entry.connect_map(weak_state::conceal);
     }
 
     wire_history(&refresh_btn, &undo_btn, ctx.clone());

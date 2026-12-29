@@ -1,9 +1,6 @@
-//! Unit tests for Niri `theme.kdl` validation, KDE/Qt/GTK INI merging, and GNOME portal sync.
+//! Unit tests for Niri `theme.kdl` validation, KDE/Qt/GTK INI merging, and GNOME color suggestions.
 
-use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -191,104 +188,6 @@ fn has_niri_cli() -> bool {
             "slate"
         );
     }
-
-#[test]
-fn gtk_portal_gsettings_backend_allowlist_accepts_only_known_backends() {
-    for ok in ["memory", "keyfile", "dconf"] {
-        assert!(
-            gtk_portal::is_safe_gsettings_backend(OsStr::new(ok)),
-            "expected allowlisted backend to pass: {ok:?}"
-        );
-    }
-
-    for bad in [
-        "",
-        "../../evil",
-        "memory\0",
-        "\0memory",
-        "dconf ",
-        " memory",
-        "keyfile\n",
-        "dconf\t",
-        "memory\r",
-        "memory\x1b",
-        "memory\x7f",
-        "memory\u{202e}",
-        "\u{2066}dconf",
-        "MEMORY",
-        "Dconf",
-        "custom-plugin",
-        "null",
-        "/usr/lib/evil.so",
-    ] {
-        assert!(
-            !gtk_portal::is_safe_gsettings_backend(OsStr::new(bad)),
-            "expected unsafe backend to be rejected: {bad:?}"
-        );
-    }
-
-    assert!(!gtk_portal::is_safe_gsettings_backend(OsStr::from_bytes(
-        b"\xff\xfe"
-    )));
-}
-
-#[test]
-fn gtk_portal_apply_gsettings_env_filters_backend_and_clears_untrusted_vars() {
-    let collect_env = |cmd: &Command| -> BTreeMap<OsString, Option<OsString>> {
-        cmd.get_envs()
-            .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
-            .collect()
-    };
-
-    for ok in ["memory", "keyfile", "dconf"] {
-        let mut cmd = Command::new("gsettings");
-        cmd.env("UNTRUSTED_VAR", "evil").env("LD_PRELOAD", "/bad.so");
-        gtk_portal::apply_gsettings_env_with(
-            &mut cmd,
-            Some(OsStr::new("/home/tester")),
-            Some(OsStr::new("/run/user/1000")),
-            Some(OsStr::new("unix:path=/run/user/1000/bus")),
-            Some(OsStr::new(ok)),
-        );
-        let envs = collect_env(&cmd);
-        assert_eq!(envs.get(OsStr::new("GSETTINGS_BACKEND")), Some(&Some(OsString::from(ok))));
-        assert_eq!(envs.get(OsStr::new("PATH")), Some(&Some(OsString::from("/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/bin"))));
-        assert_eq!(envs.get(OsStr::new("LC_ALL")), Some(&Some(OsString::from("C"))));
-        assert_eq!(envs.get(OsStr::new("NO_COLOR")), Some(&Some(OsString::from("1"))));
-        assert_eq!(envs.get(OsStr::new("HOME")), Some(&Some(OsString::from("/home/tester"))));
-        assert_eq!(envs.get(OsStr::new("XDG_RUNTIME_DIR")), Some(&Some(OsString::from("/run/user/1000"))));
-        assert_eq!(envs.get(OsStr::new("DBUS_SESSION_BUS_ADDRESS")), Some(&Some(OsString::from("unix:path=/run/user/1000/bus"))));
-        assert!(!envs.contains_key(OsStr::new("UNTRUSTED_VAR")));
-        assert!(!envs.contains_key(OsStr::new("LD_PRELOAD")));
-    }
-
-    for bad in [
-        None,
-        Some(""),
-        Some("../../evil"),
-        Some("memory\0"),
-        Some("dconf "),
-        Some("memory\u{202e}"),
-    ] {
-        let mut cmd = Command::new("gsettings");
-        gtk_portal::apply_gsettings_env_with(
-            &mut cmd,
-            Some(OsStr::new("/home/../escape")),
-            Some(OsStr::new("relative/runtime")),
-            Some(OsStr::new("unix:path=/bad\n")),
-            bad.map(OsStr::new),
-        );
-        let envs = collect_env(&cmd);
-        assert!(
-            !envs.contains_key(OsStr::new("GSETTINGS_BACKEND")),
-            "unexpected GSETTINGS_BACKEND for {bad:?}"
-        );
-        assert!(!envs.contains_key(OsStr::new("HOME")));
-        assert!(!envs.contains_key(OsStr::new("XDG_RUNTIME_DIR")));
-        assert!(!envs.contains_key(OsStr::new("DBUS_SESSION_BUS_ADDRESS")));
-        assert_eq!(envs.len(), 3, "expected only PATH, LC_ALL, NO_COLOR");
-    }
-}
 
 #[test]
 fn niri_kdl_rail_style_frost_ring_blur_sat_and_non_finite_guards() {
@@ -502,41 +401,4 @@ fn gtk_settings_and_portal_cover_missing_sections_duplicates_reduced_motion_and_
         ("pink", Rgb::new(0xd5, 0x61, 0x99)), ("purple", Rgb::new(0x91, 0x41, 0xac)), ("slate", Rgb::new(0x6f, 0x83, 0x96)),
     ] { assert_eq!(map_accent_to_gnome_portal_name(rgb), name); }
     assert_eq!(map_accent_to_gnome_portal_name(Rgb::new(229, 200, 200)), "pink");
-}
-
-#[test]
-fn gtk_portal_canonical_unicode_guards_and_strict_path_bin_lookup() {
-    let controls = all_control_chars();
-    for ch in BIDI_CHARS.into_iter().chain(controls.iter().copied()).chain(UNICODE_WS_CHARS) {
-        for sample in [format!("{ch}dconf"), format!("dconf{ch}"), format!("dc{ch}onf")] {
-            assert!(!gtk_portal::is_safe_gsettings_backend(OsStr::new(&sample)), "accepted {sample:?}");
-        }
-    }
-
-    let collect_env = |cmd: &Command| -> BTreeMap<OsString, Option<OsString>> {
-        cmd.get_envs().map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string))).collect()
-    };
-    for bad_addr in ["", "   \t\r\n", "unix:path=/a\x00", "unix:path=/a\x1b", "unix:path=/a\x7f"] {
-        let mut cmd = Command::new("gsettings");
-        gtk_portal::apply_gsettings_env_with(&mut cmd, Some(OsStr::new("/h\x7f")), Some(OsStr::new("/r\x00")), Some(OsStr::new(bad_addr)), None);
-        assert_eq!(collect_env(&cmd).len(), 3, "unexpected env leak for {bad_addr:?}");
-    }
-    // `is_safe_dbus_addr` rejects non-ASCII Unicode WS, C1 controls (0x80..=0x9F),
-    // and all 17 Bidi/invisible chars.
-    for ws in UNICODE_WS_CHARS {
-        for s in [ws.to_string(), format!("unix:path=/run/{ws}bus")] {
-            let mut cmd = Command::new("gsettings");
-            gtk_portal::apply_gsettings_env_with(&mut cmd, None, None, Some(OsStr::new(&s)), None);
-            assert!(!collect_env(&cmd).contains_key(OsStr::new("DBUS_SESSION_BUS_ADDRESS")), "accepted {s:?}");
-        }
-    }
-    for ch in BIDI_CHARS.into_iter().chain((0x80_u32..=0x9F).filter_map(char::from_u32)) {
-        let s = format!("unix:path=/run/{ch}");
-        let mut cmd = Command::new("gsettings");
-        gtk_portal::apply_gsettings_env_with(&mut cmd, None, None, Some(OsStr::new(&s)), None);
-        assert!(!collect_env(&cmd).contains_key(OsStr::new("DBUS_SESSION_BUS_ADDRESS")), "accepted {s:?}");
-    }
-
-    // `is_live_gtk4_settings_target` must always return `false` under `cfg!(test)`.
-    assert!(!is_live_gtk4_settings_target(Path::new("/nonexistent/gtk-4.0/settings.ini")));
 }

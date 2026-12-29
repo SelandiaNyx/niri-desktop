@@ -2,7 +2,7 @@
 
 use crate::contrast::Rgb;
 use crate::tokens::ResolvedTheme;
-use crate::writers::atomic_io::{
+use crate::writers::text::{
     MANAGED_BEGIN, MANAGED_END, escape_quoted_string, sanitize_comment_token,
 };
 

@@ -1,7 +1,7 @@
 //! Tests for Studio card deep-jump validation, desktop modes, completions, and Niri 26.04 commands.
 //!
 //! - **Owns**: Tests for volume/brightness error propagation, offline socket diagnostics,
-//!   `OpenStudioCard` routing, direct mode triggers, shell completions, and `cast`/`workspace`/
+//!   `OpenStudioCard` routing, scene review navigation, shell completions, and `cast`/`workspace`/
 //!   `overview-toggle`.
 //! - **Does NOT own**: Chaos Monkey suites (`monkey_and_rpc.rs`).
 //! - **Safety boundary**: Isolated mock sockets and in-memory assertions only.
@@ -216,9 +216,9 @@ fn direct_triggers_and_desktop_mode_cli_commands_parse_and_localize() {
     ] {
         assert_eq!(
             parse_cli_request(["mode", raw]).unwrap(),
-            DaemonRequest::DesktopMode {
-                action: expected.to_string()
-            }
+            DaemonRequest::Scene(niridesk_ipc::SceneAction::Open(
+                niridesk_ipc::SceneGoal::from_slug(expected).unwrap(),
+            ))
         );
     }
     assert!(parse_cli_request(["mode"]).is_err());
@@ -228,6 +228,7 @@ fn direct_triggers_and_desktop_mode_cli_commands_parse_and_localize() {
     for (raw_ack, expected) in [
         ("dark=true", "深色"),
         ("dark=false", "浅色"),
+        ("scene_review_requested", "审阅"),
         ("mode=focus applied=2", "专注模式"),
         ("mode=gaming applied=3", "游戏模式"),
         ("mode=presentation applied=2", "演示模式"),

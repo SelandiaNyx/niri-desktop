@@ -5,6 +5,13 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Scene review and portable settings
+
+- Route scene shortcuts to a Studio review. Track each confirmed setting and leave manual changes in place during recovery.
+- Export portable fields in a versioned archive. Inspect legacy packages, confirm one group at a time and undo without reopening the archive.
+- Show the affected proxy keys without disclosing values. Preserve untouched aliases and comments, and detect a changed file before saving.
+- Remove the batch theme writer and process signaling. Show which resources actually follow the theme and which need attention. Wrap long lines in change previews without altering the source.
+
 ### Reviewable desktop and service changes
 
 - Preview application colors per file, choose when to follow desktop changes, and undo a publication. Validate deployed Niri includes before replacing an existing palette.

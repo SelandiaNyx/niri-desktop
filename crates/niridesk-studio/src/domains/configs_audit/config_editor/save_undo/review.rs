@@ -41,7 +41,10 @@ pub(crate) fn review_pane(target: &str, diff: &str, loc: UiLocale) -> gtk4::Box 
     path.set_max_width_chars(52);
     path.set_xalign(0.0);
     pane.append(&path);
+    // A modal can be narrower than one diff line. Let its display wrap
+    // without inserting line breaks into the copyable, paged source.
     let view = gtk4::TextView::builder()
+        .wrap_mode(gtk4::WrapMode::WordChar)
         .editable(false)
         .monospace(true)
         .build();
@@ -54,7 +57,7 @@ pub(crate) fn review_pane(target: &str, diff: &str, loc: UiLocale) -> gtk4::Box 
         "Changes for review",
     ))]);
     let scroll = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Automatic)
+        .hscrollbar_policy(gtk4::PolicyType::Never)
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
         .min_content_height(170)
         .min_content_width(280)
@@ -248,6 +251,31 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn narrow_modal_wraps_without_altering_the_reviewed_text() {
+        crate::run_on_adw_test_thread(|| {
+            let text = format!("+{}\n-{}", "long_value".repeat(65), "旧值".repeat(200));
+            for loc in UiLocale::ALL {
+                let pane = review_pane("a/long/name", &text, loc);
+                let scroll = pane
+                    .last_child()
+                    .unwrap()
+                    .downcast::<gtk4::ScrolledWindow>()
+                    .unwrap();
+                let view = scroll
+                    .child()
+                    .unwrap()
+                    .downcast::<gtk4::TextView>()
+                    .unwrap();
+                assert_eq!(view.wrap_mode(), gtk4::WrapMode::WordChar);
+                assert_eq!(scroll.hscrollbar_policy(), gtk4::PolicyType::Never);
+                let buf = view.buffer();
+                let (first, last) = buf.bounds();
+                assert_eq!(buf.text(&first, &last, true).as_str(), text);
+                assert!(pane.measure(gtk4::Orientation::Horizontal, -1).0 <= 320);
+            }
+        });
+    }
     #[test]
     fn long_lines_and_multibyte_page_edges_are_lossless() {
         let body = format!(

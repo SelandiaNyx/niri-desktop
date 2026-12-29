@@ -107,7 +107,20 @@ fn inspect_is_passive_apply_once_is_atomic_and_first_undo_removes_only_resource(
 fn follow_is_per_target_suspends_on_identical_replacement_and_stops_independently() {
     let (dir, roots, doc) = fixture();
     let target = file(CAVA);
+    let status = || {
+        Selection::open_in(&roots, target)
+            .unwrap()
+            .review_following(
+                Some(&doc),
+                |_, _, _| Some("second".into()),
+                |_, _, _, _| false,
+            )
+            .map(|plan| plan.is_some())
+    };
+    assert_eq!(status(), Ok(false));
     inspect(&roots, &doc, target, "first").apply(true).unwrap();
+    assert_eq!(status(), Ok(true));
+    assert_eq!(fs::read(roots.config.join(CAVA)).unwrap(), b"first");
     let refresh = || {
         follow_in(
             &roots,
@@ -142,6 +155,7 @@ fn follow_is_per_target_suspends_on_identical_replacement_and_stops_independentl
             skipped: 1
         }
     );
+    assert_eq!(status(), Err(Issue::Changed));
     let stale = inspect(&roots, &doc, target, "third");
     assert!(stale.paused() && !stale.can_undo());
     assert_eq!(stale.blocked(), Some(Issue::Custom));
@@ -423,4 +437,32 @@ fn hidden_formatting_cannot_change_the_reviewed_resource() {
         );
     }
     assert!(super::patch::safe("normal\r\nline\t22\n").is_ok());
+}
+
+#[test]
+fn two_reviewers_cannot_commit_from_one_old_version() {
+    let (_dir, roots, doc) = fixture();
+    let t = file(CAVA);
+    let first = inspect(&roots, &doc, t, "first");
+    let second = inspect(&roots, &doc, t, "second");
+    // Start both transactions with fresh user choices, before either has
+    // acquired the journal. The losing proposal must never become Undo.
+    let barrier = std::sync::Barrier::new(2);
+    let (a, b) = std::thread::scope(|scope| {
+        let apply = |plan: &Review| {
+            barrier.wait();
+            plan.apply(true)
+        };
+        let a = scope.spawn(move || apply(&first));
+        let b = apply(&second);
+        (a.join().unwrap(), b)
+    });
+    assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
+    let path = roots.config.join(CAVA);
+    let winner = if a.is_ok() { "first" } else { "second" };
+    assert_eq!(fs::read_to_string(&path).unwrap(), winner);
+    let settled = inspect(&roots, &doc, t, winner);
+    assert!(settled.follows() && settled.undo_removes_file());
+    settled.undo().unwrap();
+    assert!(!path.exists());
 }

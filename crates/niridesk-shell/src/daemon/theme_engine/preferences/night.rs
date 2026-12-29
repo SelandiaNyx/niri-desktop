@@ -18,6 +18,7 @@ use crate::{daemon::ShellCoordinator, state::BackendCommand};
 #[derive(Clone, Copy)]
 pub(in crate::daemon) enum NightTask {
     Reload,
+    Reviewed([u8; 32]),
     Toggle,
     Set { enabled: bool, kelvin: Option<u32> },
 }
@@ -34,7 +35,7 @@ impl NightTask {
 
     fn resolve(self, mut before: State) -> State {
         match self {
-            Self::Reload => (),
+            Self::Reload | Self::Reviewed(_) => (),
             Self::Toggle => before.enabled = !before.enabled,
             Self::Set { enabled, kelvin } => {
                 before.enabled = enabled;
@@ -51,6 +52,12 @@ impl NightTask {
         let now = source.values();
         let committed = match self {
             Self::Reload => source,
+            Self::Reviewed(revision) => {
+                if source.revision() != revision {
+                    return Err(ErrorKind::AlreadyExists.into());
+                }
+                source
+            }
             // The worker is FIFO. A second toggle must see the first write
             // even if its GTK completion has not run yet.
             Self::Toggle => source.set(Some(!now.enabled), None)?,
@@ -134,21 +141,10 @@ impl ShellCoordinator {
     }
 
     pub(in crate::daemon) fn queue_night(&mut self, task: NightTask, reply: Reply) {
-        self.submit_night(task, reply, false);
-    }
-
-    /// The compound mode dispatcher uses the live projection synchronously.
-    /// Keep only this explicitly requested preview path optimistic. It never
-    /// sends a success reply on behalf of a storage worker.
-    pub(in crate::daemon) fn preview_night_for_mode(&mut self, enabled: bool, kelvin: Option<u32>) {
-        self.submit_night(NightTask::Set { enabled, kelvin }, Reply::default(), true);
-    }
-
-    fn submit_night(&mut self, task: NightTask, reply: Reply, preview: bool) {
         let expected = self.night_state();
         let notify = matches!(task, NightTask::Toggle) && reply.0.is_none();
         if self.model.ephemeral {
-            if matches!(task, NightTask::Reload) {
+            if matches!(task, NightTask::Reload | NightTask::Reviewed(_)) {
                 reply.rejected();
             } else {
                 let next = task.resolve(expected);
@@ -159,10 +155,6 @@ impl ShellCoordinator {
         }
 
         let ticket = self.preferences.night.advance();
-        if preview {
-            self.preferences.accept_night(ticket);
-            self.project_night(task.resolve(expected), false);
-        }
         let queued = self.model.store.port.submit(
             LIMIT * 2,
             move |_| task.execute(&niridesk_sys::state_root_dir(), expected),
@@ -201,11 +193,7 @@ impl ShellCoordinator {
                         return;
                     }
                 };
-                if preview {
-                    if guard.preferences.night.current(ticket) && guard.night_state() != next {
-                        guard.project_night(next, false);
-                    }
-                } else if guard.preferences.accept_night(ticket) {
+                if guard.preferences.accept_night(ticket) {
                     guard.project_night(next, notify);
                 } else {
                     reply.rejected();

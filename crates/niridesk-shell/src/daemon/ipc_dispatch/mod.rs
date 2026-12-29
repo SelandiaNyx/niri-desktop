@@ -7,8 +7,7 @@
 //! - `request_handlers/`: handles every [`DaemonRequest`] variant (split into surfaces/shell,
 //!   media/perf/theme, and clock/cast/workspace submodules with shared boundary validators) and
 //!   records microsecond dispatch latency into `model.last_dispatch_latency_us`.
-//! - `desktop_modes`: compound `DesktopMode` profile switching, undo snapshot retention, and
-//!   sub-OSD suppression guard.
+//! - `desktop_modes`: per-session scene previews, confirmed command readbacks and idle ownership.
 //! - `monkey_probe`: handles every [`MonkeyAction`] stress/introspection operation against live
 //!   GTK4 windows.
 //!
@@ -25,7 +24,5 @@ mod desktop_modes;
 mod monkey_probe;
 mod request_handlers;
 
-#[cfg(test)]
-pub(super) use self::desktop_modes::handle_desktop_mode_with_dispatch;
-pub(super) use self::desktop_modes::is_sub_osd_suppressed;
+pub(super) use self::desktop_modes::{SceneHub, is_sub_osd_suppressed, toggle_idle};
 pub(super) use self::request_handlers::{MainLoopIpcCall, handle_ipc_call, handle_ipc_request};

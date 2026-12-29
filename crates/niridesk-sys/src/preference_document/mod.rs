@@ -5,7 +5,7 @@
 
 mod appearance;
 pub use appearance::AppearanceDocument;
-mod fields;
+pub(crate) mod fields;
 mod night;
 pub use night::NightLightDocument;
 mod schedule;
@@ -68,7 +68,7 @@ impl Document {
     /// Bind a reload to one exact reviewed file under one state root. Owners
     /// remain the filesystem and the existing peer credential checks. This
     /// fingerprint is a freshness check, never a capability or an identity.
-    fn revision(&self) -> [u8; 32] {
+    pub(crate) fn revision(&self) -> [u8; 32] {
         let name = self.file.name();
         let scope = proof::scope_key(name, &self.root.join(name));
         let version = proof::version(&scope, self.snapshot.as_ref());

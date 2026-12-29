@@ -6,26 +6,26 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::{
-    SystemOpsError, SystemProxyConfig, parse_proxy_environment_d_conf,
-    render_proxy_environment_d_conf, unquote_env_value, validate_system_proxy_config,
+    SystemOpsError, SystemProxyConfig, parse_proxy_environment_d_conf, unquote_env_value,
+    validate_system_proxy_config,
 };
-use crate::net_advanced::environment_file::{
-    Kind, Snapshot, assignment, check_document, patch_assignments,
-};
+use crate::net_advanced::environment_file::{Kind, Snapshot, assignment, check_document};
+
+mod review;
+pub use review::ProxyReview;
+#[cfg(test)]
+mod tests;
 
 pub(super) const HEADER: &str = "# Managed by NiriDesk Studio · Isolated User-Session System Proxy Drop-in\n\
     # Safe to remove independently without affecting any sibling environment.d files.\n";
 
-const MANAGED: &[&str] = &[
-    "HTTP_PROXY",
-    "http_proxy",
-    "HTTPS_PROXY",
-    "https_proxy",
-    "ALL_PROXY",
-    "all_proxy",
-    "NO_PROXY",
-    "no_proxy",
+const ALIASES: [[&str; 2]; 4] = [
+    ["HTTP_PROXY", "http_proxy"],
+    ["HTTPS_PROXY", "https_proxy"],
+    ["ALL_PROXY", "all_proxy"],
+    ["NO_PROXY", "no_proxy"],
 ];
+const MANAGED: &[&str] = ALIASES.as_flattened();
 
 pub(super) fn empty() -> SystemProxyConfig {
     SystemProxyConfig {
@@ -44,6 +44,11 @@ fn parse(raw: &str) -> Result<SystemProxyConfig, SystemOpsError> {
     let mut values = BTreeMap::new();
     for (key, raw_value) in raw.lines().filter_map(assignment) {
         if !MANAGED.contains(&key) {
+            // Some clients fold mixed-case aliases. Editing the same
+            // logical key while ignoring one such value is ambiguous.
+            if MANAGED.iter().any(|known| key.eq_ignore_ascii_case(known)) {
+                return Err(invalid());
+            }
             continue;
         }
         if !keys.insert(key)
@@ -72,6 +77,7 @@ fn parse(raw: &str) -> Result<SystemProxyConfig, SystemOpsError> {
 pub struct ProxyProfile {
     pub(super) config: SystemProxyConfig,
     snapshot: Snapshot,
+    partial: bool,
 }
 
 impl ProxyProfile {
@@ -87,6 +93,25 @@ impl ProxyProfile {
         Self::from_snapshot(Snapshot::load(Kind::Proxy)?)
     }
 
+    /// Inspect just the saved drop-in on a worker. No environment lookup
+    /// beyond the config path, no undo, probing of applications or network.
+    /// Absence is distinct from an empty file and from an unreadable file.
+    pub fn read_saved() -> Result<Option<SystemProxyConfig>, SystemOpsError> {
+        let root = crate::fs_safe::resolve_xdg_dir_strict("XDG_CONFIG_HOME", ".config")?;
+        Self::read_saved_at(&root)
+    }
+
+    pub(crate) fn read_saved_at(root: &Path) -> Result<Option<SystemProxyConfig>, SystemOpsError> {
+        let Some(raw) = Snapshot::saved_proxy_text(root)? else {
+            return Ok(None);
+        };
+        // Keep the existing audit's syntax checks for unrelated assignments,
+        // but never echo a malformed line or address back to a passive caller.
+        crate::system_ops::config_manager::validate_proxy_env_dropin_text(&raw)
+            .map_err(|_| invalid())?;
+        parse(&raw).map(Some)
+    }
+
     pub(super) fn at(path: &Path) -> Result<Self, SystemOpsError> {
         Self::from_snapshot(Snapshot::at(Kind::Proxy, path)?)
     }
@@ -94,6 +119,7 @@ impl ProxyProfile {
     fn from_snapshot(snapshot: Snapshot) -> Result<Self, SystemOpsError> {
         Ok(Self {
             config: parse(snapshot.text())?,
+            partial: review::partial(snapshot.text()),
             snapshot,
         })
     }
@@ -106,52 +132,10 @@ impl ProxyProfile {
     }
 
     pub fn save(&self, cfg: &SystemProxyConfig) -> Result<Self, SystemOpsError> {
-        let rendered = if cfg.enabled {
-            render_proxy_environment_d_conf(cfg)?
-        } else {
-            String::new()
-        };
-        let desired = rendered
-            .lines()
-            .filter_map(assignment)
-            .collect::<BTreeMap<_, _>>();
-        let old = self
-            .snapshot
-            .text()
-            .lines()
-            .filter_map(assignment)
-            .collect::<BTreeMap<_, _>>();
-        let mut changes = Vec::new();
-        let mut remove = BTreeSet::new();
-        for key in MANAGED.iter().copied() {
-            match desired.get(key) {
-                Some(value)
-                    if old
-                        .get(key)
-                        .is_none_or(|was| unquote_env_value(was) != *value) =>
-                {
-                    changes.push((key.to_owned(), (*value).to_owned()));
-                }
-                None if old.contains_key(key) => {
-                    remove.insert(key.to_owned());
-                }
-                _ => {}
-            }
-        }
-        if changes.is_empty() && remove.is_empty() && !cfg.enabled {
-            return Self::from_snapshot(self.snapshot.refresh()?);
-        }
-        let next = patch_assignments(self.snapshot.text(), HEADER, &changes, &remove)?;
-        let preview = parse(next.as_deref().unwrap_or(""))?;
-        if preview.enabled != cfg.enabled
-            || cfg.enabled && preview != validate_system_proxy_config(cfg)?
-        {
-            return Err(invalid());
-        }
-        Self::from_snapshot(self.snapshot.save(next)?)
+        self.review(cfg)?.commit()
     }
 
     pub fn undo(&self) -> Result<Self, SystemOpsError> {
-        Self::from_snapshot(self.snapshot.undo()?)
+        self.review_undo()?.commit()
     }
 }

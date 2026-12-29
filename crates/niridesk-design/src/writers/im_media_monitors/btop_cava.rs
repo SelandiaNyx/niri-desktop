@@ -2,7 +2,7 @@
 
 use crate::contrast::Rgb;
 use crate::tokens::ResolvedTheme;
-use crate::writers::atomic_io::sanitize_comment_token;
+use crate::writers::text::sanitize_comment_token;
 
 /// Render `btop` theme `~/.config/btop/themes/niridesk.theme` from active semantic roles.
 pub fn render_btop_theme(theme: &ResolvedTheme) -> String {

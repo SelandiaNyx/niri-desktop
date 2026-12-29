@@ -62,7 +62,7 @@ pub(in crate::daemon) fn handle_ipc_call(
     request: DaemonRequest,
     reply: &mut Option<oneshot::Sender<DaemonResponse>>,
 ) -> Option<DaemonResponse> {
-    if casts::deferred(rc, &request, reply) {
+    if super::desktop_modes::defer(rc, &request, reply) || casts::deferred(rc, &request, reply) {
         return None;
     }
     if request == DaemonRequest::reload_theme_simple(None, None) && !rc.borrow().model.ephemeral {
@@ -454,7 +454,7 @@ pub(in crate::daemon) fn handle_ipc_request(
         DaemonRequest::ThemeToggle => media_perf_theme::handle_theme_toggle(rc_coord),
         DaemonRequest::NightLightToggle => media_perf_theme::handle_night_light_toggle(rc_coord),
         DaemonRequest::DesktopMode { action } => {
-            media_perf_theme::handle_desktop_mode(rc_coord, &action)
+            super::desktop_modes::open_legacy(rc_coord, &action)
         }
         cast @ (DaemonRequest::CastSetWindow { .. }
         | DaemonRequest::CastSetMonitor { .. }
@@ -472,7 +472,9 @@ pub(in crate::daemon) fn handle_ipc_request(
         }
         DaemonRequest::ToggleOverview => clock_cast_workspace::handle_toggle_overview(rc_coord),
         // Reload is supported only on the asynchronous, correlated route.
-        DaemonRequest::ReloadAppearance { .. } | DaemonRequest::ReloadDayNightSchedule { .. }
+        DaemonRequest::Scene(_)
+        | DaemonRequest::ReloadAppearance { .. }
+        | DaemonRequest::ReloadDayNightSchedule { .. }
         | DaemonRequest::ReloadNightLight => DaemonResponse::Error {
             code: niridesk_ipc::ErrorCode::SubsystemUnavailable,
             message: "reload_requires_reply".into(),

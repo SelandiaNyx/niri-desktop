@@ -1,8 +1,6 @@
 //! Shared architectural design system, strict single-language i18n copy validator,
 //! 19 WCAG AAA (`>= 7.0:1`) contrast-verified presets, GTK 4.12 static flattened CSS generator,
-//! and atomic 11-application cross-ecosystem theme writers (`theme.kdl`, `alacritty.toml`,
-//! `gtk-3.0/4.0`, `fcitx5`, `kdeglobals`/`qt6ct`, `btop`, `cava`, `mpv`, `fish`,
-//! `nvim/lua/niridesk_palette.lua`, `yazi/theme.toml`).
+//! and per-resource theme renderers. The caller owns user consent and publication.
 
 pub mod apca;
 pub mod color_field;
@@ -35,9 +33,8 @@ pub use color_field::{
 };
 pub use day_night_schedule::{
     DayNightSchedule, DayNightScheduleError, PolarState, ScheduleEvaluation, SolarWindow,
-    compute_solar_window, current_local_minute_and_doy, evaluate_schedule,
-    format_hhmm, utc_minute_and_doy_from_unix,
-    validate_schedule,
+    compute_solar_window, current_local_minute_and_doy, evaluate_schedule, format_hhmm,
+    utc_minute_and_doy_from_unix, validate_schedule,
 };
 pub use theme_pack::{
     MAX_THEME_PACK_BYTES, THEME_PACK_SCHEMA_VERSION, ThemePack, ThemePackError,
@@ -70,12 +67,10 @@ pub use tokens::{
     ResolvedTheme, SemanticRoles, TypographyPairing, resolve_opacity_override, spacing,
 };
 pub use writers::{
-    DesignWriteError, Fcitx5ThemeBundle, GnomePortalSettings, ThemeTargetPaths,
-    map_accent_to_gnome_portal_name, render_alacritty_toml, render_btop_theme, render_cava_theme,
-    render_fcitx5_theme, render_fish_theme, render_kdeglobals, render_mpv_conf,
-    render_mpv_osc_conf, render_niri_kdl, render_niri_kdl_with_rail_style, render_nvim_palette_lua,
-    render_qt6ct_color_scheme, render_qt6ct_conf, render_yazi_theme_toml,
-    resolve_gnome_portal_settings, signal_nvim_theme_reload, sync_gnome_desktop_portal_settings,
-    sync_gtk_settings_ini, sync_kdeglobals, sync_qt6ct_conf, write_cross_app_themes,
-    write_cross_app_themes_pair,
+    DesignWriteError, Fcitx5ThemeBundle, GnomePortalSettings, map_accent_to_gnome_portal_name,
+    render_alacritty_toml, render_btop_theme, render_cava_theme, render_fcitx5_theme,
+    render_fish_theme, render_kdeglobals, render_mpv_conf, render_mpv_osc_conf, render_niri_kdl,
+    render_niri_kdl_with_rail_style, render_nvim_palette_lua, render_qt6ct_color_scheme,
+    render_qt6ct_conf, render_yazi_theme_toml, resolve_gnome_portal_settings,
+    sync_gtk_settings_ini, sync_kdeglobals, sync_qt6ct_conf,
 };

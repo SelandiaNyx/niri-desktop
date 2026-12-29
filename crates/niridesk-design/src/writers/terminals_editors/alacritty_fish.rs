@@ -5,7 +5,7 @@
 use crate::contrast::Rgb;
 use crate::tokens::ResolvedTheme;
 
-use super::super::atomic_io::{escape_quoted_string, sanitize_comment_token};
+use super::super::text::{escape_quoted_string, sanitize_comment_token};
 
 /// Render Alacritty `.toml` configuration with active surface opacity, monospace font,
 /// and WCAG AAA 16-color ANSI palette.

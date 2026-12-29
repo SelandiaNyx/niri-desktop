@@ -17,17 +17,27 @@ use super::hosts::validate_hosts_hostname;
 use super::{PROXY_ALLOWED_SCHEMES, PROXY_DROPIN_REL_PATH};
 
 mod profile;
-pub use profile::ProxyProfile;
+pub use profile::{ProxyProfile, ProxyReview};
 
 /// Isolated user-session system proxy configuration stored exclusively in
 /// `$XDG_CONFIG_HOME/environment.d/60-niridesk-proxy.conf`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemProxyConfig {
     pub enabled: bool,
     pub http_proxy: String,
     pub https_proxy: String,
     pub all_proxy: String,
     pub no_proxy: String,
+}
+
+impl std::fmt::Debug for SystemProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Bypass rules can expose internal domains too. Even an invalid
+        // value may contain user info, before the delimiter is complete.
+        f.debug_struct("SystemProxyConfig")
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
 }
 
 fn xdg_config_home() -> PathBuf {

@@ -124,7 +124,7 @@ pub(super) struct TelemetryState {
 
     pub(super) clipboard_daemon: Option<ClipboardDaemonHandle>,
     idle_watcher: Option<watch::Sender<()>>,
-    pub(super) inh_tx: watch::Sender<bool>,
+    pub(super) inh_tx: watch::Sender<niridesk_ipc::SceneAwake>,
 
     ephemeral: bool,
     pub(super) allow_compositor_connect: bool,
@@ -207,7 +207,7 @@ impl TelemetryState {
         let clipboard_daemon = tokio::task::spawn_blocking(move || {
             start_clipboard_daemon(allow_compositor_connect, clipboard_ui)
         }).await.ok().flatten();
-        let (inh_tx, inh_rx) = watch::channel(false);
+        let (inh_tx, inh_rx) = watch::channel(niridesk_ipc::SceneAwake::Available);
         let idle_watcher = idle::start(
             !ephemeral && allow_compositor_connect,
             niri_client.clone(),

@@ -479,14 +479,11 @@ pub(super) async fn handle_mock_request(
                 ),
             }
         }
-        DaemonRequest::DesktopMode { action } => match action.as_str() {
-            "focus" | "gaming" | "presentation" | "eco" | "undo" => DaemonResponse::Ack {
-                message: format!("mode={action} applied=0"),
-            },
-            _ => DaemonResponse::Error {
-                code: ErrorCode::InvalidArgument,
-                message: format!("unknown desktop mode '{action}'"),
-            },
+        DaemonRequest::DesktopMode { ref action } if niridesk_ipc::SceneGoal::from_slug(action).is_some() =>
+            DaemonResponse::Ack { message: "scene_review_requested".into() },
+        DaemonRequest::Scene(niridesk_ipc::SceneAction::Open(_)) => DaemonResponse::Ack { message: "scene_review_requested".into() },
+        DaemonRequest::DesktopMode { .. } | DaemonRequest::Scene(_) => DaemonResponse::Error {
+            code: ErrorCode::InvalidArgument, message: "scene_review_unavailable".into(),
         },
         DaemonRequest::CastSetWindow { id } => DaemonResponse::Ack {
             message: format!("cast_window={}", id.map_or("focused".into(), |v| v.to_string())),

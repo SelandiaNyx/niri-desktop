@@ -213,8 +213,20 @@ impl Review {
         self.selection.follows()
     }
     pub fn paused(&self) -> bool {
+        // The first legacy terminal update is permitted only under a
+        // verified real directory. Adopting a checkout needs fresh consent.
+        // Reuse this exact predicate in the grid and the background writer.
         self.follows()
-            && (self.blocked().is_some() || !self.tracked && self.selection.record.is_some())
+            && (self.blocked().is_some()
+                || !self.tracked
+                    && (self.selection.mode() != super::selection::Mode::Terminal
+                        || self.selection.record.is_some()
+                        || self.linked_path().is_some())
+                || self
+                    .current
+                    .image
+                    .as_ref()
+                    .is_none_or(|s| s.data.is_empty()))
     }
     pub fn blocked(&self) -> Option<Issue> {
         self.proposed.as_ref().err().copied()

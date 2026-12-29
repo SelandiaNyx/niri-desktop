@@ -1,27 +1,21 @@
-//! Unit tests for `configs_audit::backup_reset::portable_bundle`.
-//!
-//! - **Owns**: Display-free, deterministic edge-case tests covering Bidi/control/whitespace
-//!   sanitization, scalar-safe truncation caps, category badges, preview summaries (byte unit
-//!   boundaries and KDL notice flag), localized error formatters, `WeakBundleWidgets` torn-down
-//!   safety, and `BundleState` sharing semantics.
-//! - **Does NOT own**: Live GTK file-dialog tests or archive filesystem I/O (covered in
-//!   `niridesk-sys`).
-
-use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
-use std::rc::Rc;
-
+//! Bundle control generations, translated labels, safe names, narrow layouts,
+//! read-only confirmation and cancellation. No file chooser or user files.
+use super::{
+    copy_and_sanitize::{
+        self as copy, BUNDLE_PATH_MAX_CHARS, format_bundle_category_badge,
+        format_bundle_preview_summary, sanitize_bundle_display_text,
+    },
+    dialog,
+    preview_and_import::{format_bundle_count_badge, row},
+    widgets_and_export::{Gate, controls, ensure_bundle_export_extension},
+};
 use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{PortableBundlePreview, PortableFileCategory};
-
-use super::copy_and_sanitize::{
-    BUNDLE_ERROR_MAX_CHARS, BUNDLE_PATH_MAX_CHARS, format_bundle_category_badge,
-    format_bundle_export_error, format_bundle_import_error, format_bundle_preview_error,
-    format_bundle_preview_summary, sanitize_bundle_display_text,
+use niridesk_sys::{
+    PortableBundleAction as Action, PortableBundleItem as Item, PortableBundleStatus as Status,
+    PortableFileCategory, PortableScope as Scope,
 };
-use super::preview_and_import::{clear_imported_preview_state, format_bundle_count_badge};
-use super::widgets_and_export::{BundleState, WeakBundleWidgets, ensure_bundle_export_extension};
+use std::path::PathBuf;
 
 const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
@@ -87,7 +81,7 @@ fn sanitize_bundle_display_text_strips_all_17_bidi_and_c0_c1_controls() {
 }
 
 #[test]
-fn sanitize_bundle_display_text_enforces_path_and_error_caps_on_multibyte_utf8() {
+fn sanitize_bundle_display_text_enforces_name_caps_on_multibyte_utf8() {
     // Single-char edge cases: exact fit vs truncation vs trailing space stripped.
     assert_eq!(sanitize_bundle_display_text("a", 1), "a");
     assert_eq!(sanitize_bundle_display_text("a\u{200B} ", 1), "a");
@@ -95,7 +89,7 @@ fn sanitize_bundle_display_text_enforces_path_and_error_caps_on_multibyte_utf8()
     assert_eq!(sanitize_bundle_display_text("📦é中", 3), "📦é中");
     assert_eq!(sanitize_bundle_display_text("📦é中!", 3), "📦é…");
 
-    for cap in [BUNDLE_PATH_MAX_CHARS, BUNDLE_ERROR_MAX_CHARS] {
+    for cap in [BUNDLE_PATH_MAX_CHARS, 240] {
         let exact = "x".repeat(cap);
         assert_eq!(sanitize_bundle_display_text(&exact, cap), exact);
 
@@ -210,167 +204,6 @@ fn format_bundle_preview_summary_handles_rounding_boundaries_and_u64_max() {
 }
 
 #[test]
-fn bundle_error_and_category_formatters_preserve_single_language_purity() {
-    for loc in UiLocale::ALL {
-        for cat in [
-            Some(PortableFileCategory::NiriConfig),
-            Some(PortableFileCategory::DesktopConfig),
-            Some(PortableFileCategory::NiriDeskState),
-            None,
-        ] {
-            validate_single_language_copy(loc, format_bundle_category_badge(cat, loc)).unwrap();
-        }
-        let sample_err = match loc {
-            UiLocale::ZhCn => "路径校验失败\u{202E}\n请检查压缩包内容",
-            UiLocale::EnUs => "Path check failed\u{202E}\nCheck archive contents",
-        };
-        for msg in [
-            format_bundle_export_error(sample_err, loc),
-            format_bundle_preview_error(sample_err, loc),
-            format_bundle_import_error(sample_err, loc),
-        ] {
-            validate_single_language_copy(loc, &msg).unwrap();
-            assert!(!msg.contains('\u{202E}'));
-            assert!(!msg.contains('\n'));
-            match loc {
-                UiLocale::ZhCn => assert!(msg.contains("路径校验失败 请检查压缩包内容")),
-                UiLocale::EnUs => assert!(msg.contains("Path check failed Check archive contents")),
-            }
-        }
-    }
-}
-
-#[test]
-fn bundle_error_formatters_distinguish_prefixes_and_handle_empty_and_invisible_inputs() {
-    let invisible_only = " \r\n\t\x07\x1b\u{202E}\u{2066}\u{FEFF} ";
-    for loc in UiLocale::ALL {
-        let exp_empty = format_bundle_export_error("", loc);
-        let prev_empty = format_bundle_preview_error("", loc);
-        let imp_empty = format_bundle_import_error("", loc);
-
-        // Distinct prefixes for export, preview, and import.
-        assert_ne!(exp_empty, prev_empty);
-        assert_ne!(exp_empty, imp_empty);
-        assert_ne!(prev_empty, imp_empty);
-
-        for (empty, invis) in [
-            (
-                &exp_empty,
-                format_bundle_export_error(invisible_only, loc),
-            ),
-            (
-                &prev_empty,
-                format_bundle_preview_error(invisible_only, loc),
-            ),
-            (
-                &imp_empty,
-                format_bundle_import_error(invisible_only, loc),
-            ),
-        ] {
-            validate_single_language_copy(loc, empty).unwrap();
-            assert_eq!(empty, &invis);
-            assert!(!invis.chars().any(char::is_control));
-            for forbidden in ALL_17_BIDI_CHARS {
-                assert!(!invis.contains(forbidden));
-            }
-        }
-    }
-}
-
-#[test]
-fn bundle_error_formatters_bound_overlong_and_space_boundary_errors() {
-    let long_err = format!("{} trailing-detail", "e".repeat(BUNDLE_ERROR_MAX_CHARS + 50));
-    let space_boundary = format!("{} word", "w".repeat(BUNDLE_ERROR_MAX_CHARS - 2));
-    let exact_cap = "z".repeat(BUNDLE_ERROR_MAX_CHARS);
-    let over_cjk = "错".repeat(BUNDLE_ERROR_MAX_CHARS + 20);
-
-    for loc in UiLocale::ALL {
-        let prefixes = [
-            format_bundle_export_error("", loc),
-            format_bundle_preview_error("", loc),
-            format_bundle_import_error("", loc),
-        ];
-        let formatters: [fn(&str, UiLocale) -> String; 3] = [
-            format_bundle_export_error,
-            format_bundle_preview_error,
-            format_bundle_import_error,
-        ];
-
-        for (prefix, fmt) in prefixes.iter().zip(formatters.iter()) {
-            let cut = fmt(&long_err, loc);
-            let body = cut.strip_prefix(prefix.as_str()).unwrap();
-            assert_eq!(body.chars().count(), BUNDLE_ERROR_MAX_CHARS);
-            assert!(body.ends_with('…'));
-            assert!(!body.ends_with(" …"));
-
-            let spaced = fmt(&space_boundary, loc);
-            let spaced_body = spaced.strip_prefix(prefix.as_str()).unwrap();
-            assert_eq!(
-                spaced_body,
-                format!("{}…", "w".repeat(BUNDLE_ERROR_MAX_CHARS - 2))
-            );
-
-            let exact = fmt(&exact_cap, loc);
-            let exact_body = exact.strip_prefix(prefix.as_str()).unwrap();
-            assert_eq!(exact_body, exact_cap);
-            assert!(!exact_body.contains('…'));
-
-            let cjk_cut = fmt(&over_cjk, loc);
-            let cjk_body = cjk_cut.strip_prefix(prefix.as_str()).unwrap();
-            assert_eq!(cjk_body.chars().count(), BUNDLE_ERROR_MAX_CHARS);
-            assert!(cjk_body.ends_with('…'));
-            if loc.is_zh() {
-                validate_single_language_copy(loc, &cjk_cut).unwrap();
-            } else {
-                validate_single_language_copy(loc, &cut).unwrap();
-            }
-        }
-    }
-}
-
-#[test]
-fn weak_bundle_widgets_dropped_handles_are_safe_noops() {
-    let empty = WeakBundleWidgets {
-        btn_export: glib::WeakRef::new(),
-        btn_preview: glib::WeakRef::new(),
-        btn_import: glib::WeakRef::new(),
-        status_lbl: glib::WeakRef::new(),
-        preview_panel: glib::WeakRef::new(),
-        prev_path_lbl: glib::WeakRef::new(),
-        prev_count_badge: glib::WeakRef::new(),
-        prev_list_box: glib::WeakRef::new(),
-    };
-    let cloned = empty.clone();
-
-    for busy in [false, true] {
-        for has_preview in [false, true] {
-            for read_only in [false, true] {
-                cloned.sync_buttons(busy, has_preview, read_only);
-            }
-        }
-    }
-    empty.set_status("ok", false);
-    empty.set_status("error\n\u{202E}", true);
-    empty.set_status("", false);
-}
-
-#[test]
-fn bundle_state_clone_shares_busy_and_preview_cells() {
-    let state = BundleState {
-        busy: Rc::new(Cell::new(false)),
-        preview: Rc::new(RefCell::new(None)),
-    };
-    let alias = state.clone();
-    assert!(!alias.busy.get());
-    assert!(alias.preview.borrow().is_none());
-
-    state.busy.set(true);
-    assert!(alias.busy.get());
-    alias.busy.set(false);
-    assert!(!state.busy.get());
-}
-
-#[test]
 fn format_bundle_count_badge_handles_english_singular_and_plural() {
     assert_eq!(format_bundle_count_badge(0, UiLocale::EnUs), "0 Files");
     assert_eq!(format_bundle_count_badge(1, UiLocale::EnUs), "1 File");
@@ -409,54 +242,6 @@ fn ensure_bundle_export_extension_is_case_insensitive() {
 }
 
 #[test]
-fn clear_imported_preview_state_clears_cached_preview_safely() {
-    let state = BundleState {
-        busy: Rc::new(Cell::new(false)),
-        preview: Rc::new(RefCell::new(Some(PortableBundlePreview {
-            archive_path: PathBuf::from("/tmp/test.tar.gz"),
-            manifest: None,
-            archive_entries: Vec::new(),
-            total_uncompressed_bytes: 0,
-            has_niri_kdl: false,
-        }))),
-    };
-    let empty_widgets = WeakBundleWidgets {
-        btn_export: glib::WeakRef::new(),
-        btn_preview: glib::WeakRef::new(),
-        btn_import: glib::WeakRef::new(),
-        status_lbl: glib::WeakRef::new(),
-        preview_panel: glib::WeakRef::new(),
-        prev_path_lbl: glib::WeakRef::new(),
-        prev_count_badge: glib::WeakRef::new(),
-        prev_list_box: glib::WeakRef::new(),
-    };
-    clear_imported_preview_state(&state, &empty_widgets, false);
-    assert!(state.preview.borrow().is_none());
-}
-
-#[test]
-fn clear_imported_preview_state_is_idempotent_when_empty_or_busy() {
-    let state = BundleState {
-        busy: Rc::new(Cell::new(true)),
-        preview: Rc::new(RefCell::new(None)),
-    };
-    let empty_widgets = WeakBundleWidgets {
-        btn_export: glib::WeakRef::new(),
-        btn_preview: glib::WeakRef::new(),
-        btn_import: glib::WeakRef::new(),
-        status_lbl: glib::WeakRef::new(),
-        preview_panel: glib::WeakRef::new(),
-        prev_path_lbl: glib::WeakRef::new(),
-        prev_count_badge: glib::WeakRef::new(),
-        prev_list_box: glib::WeakRef::new(),
-    };
-    clear_imported_preview_state(&state, &empty_widgets, false);
-    clear_imported_preview_state(&state, &empty_widgets, true);
-    assert!(state.preview.borrow().is_none());
-    assert!(state.busy.get());
-}
-
-#[test]
 fn ensure_bundle_export_extension_handles_dots_unicode_and_suffixes() {
     assert_eq!(
         ensure_bundle_export_extension(PathBuf::from("/tmp/my.backup.v2")),
@@ -479,7 +264,10 @@ fn format_bundle_count_badge_handles_large_counts_and_purity() {
     for count in [1_000_000_usize, usize::MAX] {
         for loc in UiLocale::ALL {
             let badge = format_bundle_count_badge(count, loc);
-            assert!(badge.contains(&count.to_string()), "missing {count} in {badge:?}");
+            assert!(
+                badge.contains(&count.to_string()),
+                "missing {count} in {badge:?}"
+            );
             validate_single_language_copy(loc, &badge).unwrap();
         }
     }
@@ -500,6 +288,121 @@ fn sanitize_bundle_display_text_handles_all_c0_del_c1_and_emoji_zwj() {
             "control U+{code:04X} mismatch"
         );
     }
-    assert_eq!(sanitize_bundle_display_text("Cafe\u{0301}", 32), "Cafe\u{0301}");
+    assert_eq!(
+        sanitize_bundle_display_text("Cafe\u{0301}", 32),
+        "Cafe\u{0301}"
+    );
     assert_eq!(sanitize_bundle_display_text("👩\u{200D}💻", 32), "👩💻");
+}
+
+#[test]
+fn portable_review_unmap_and_revision_revoke_queued_confirmations() {
+    use std::sync::atomic::Ordering;
+    let gate = Gate::default();
+    let first = gate.start();
+    let token = gate.token(first).unwrap();
+    gate.busy.set(true);
+    let second = gate.start();
+    assert!(token.load(Ordering::Acquire));
+    assert!(!gate.busy.get());
+    assert!(gate.token(first).is_none());
+    let current = gate.token(second).unwrap();
+    gate.invalidate();
+    gate.invalidate();
+    assert!(current.load(Ordering::Acquire));
+    assert!(gate.token(second).is_none());
+    let final_token = gate.token(gate.start()).unwrap();
+    drop(gate);
+    assert!(final_token.load(Ordering::Acquire));
+}
+
+fn example(scope: Scope, status: Status) -> Item {
+    Item {
+        scope: Some(scope),
+        legacy: None,
+        status,
+        details: "- gaps = 12\n+ gaps = 16\n".into(),
+        creating: false,
+        removing: false,
+    }
+}
+
+#[test]
+fn portable_review_all_reasons_are_localized_without_diagnostics() {
+    for l in UiLocale::ALL {
+        for &scope in Scope::ALL {
+            validate_single_language_copy(l, copy::scope_name(scope, l)).unwrap();
+        }
+        for status in [
+            Status::Ready,
+            Status::Same,
+            Status::Missing,
+            Status::Protected,
+            Status::InvalidProfile,
+            Status::Location,
+            Status::NoFields,
+            Status::NoUndo,
+            Status::Shape,
+            Status::Tree,
+            Status::LegacyOnly,
+        ] {
+            let item = example(Scope::Desktop, status);
+            validate_single_language_copy(l, copy::reason(&item, l)).unwrap();
+        }
+        for action in [Action::Import, Action::Undo, Action::Export] {
+            for save in [true, false] {
+                let copy = copy::blocked(action, save, l);
+                assert!(!copy.contains('/') && !copy.contains('@'));
+                validate_single_language_copy(l, copy).unwrap();
+            }
+        }
+        validate_single_language_copy(l, copy::excluded(l)).unwrap();
+    }
+}
+
+#[test]
+fn portable_review_card_and_confirmations_fit_and_never_default_to_apply() {
+    crate::run_on_adw_test_thread(|| {
+        use gtk4::prelude::*;
+        use libadwaita::prelude::*;
+        for l in UiLocale::ALL {
+            let panel = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+            let actions = controls(&panel, l);
+            for btn in actions {
+                validate_single_language_copy(l, &btn.label().unwrap()).unwrap();
+            }
+            for &scope in Scope::ALL {
+                let item = example(scope, Status::Ready);
+                panel.append(&row(&item, l));
+                let dialog = dialog::build(Action::Import, &[item], Some(scope), true, l);
+                assert!(!dialog.has_response("apply"));
+                validate_single_language_copy(l, &dialog.body()).unwrap();
+            }
+            let width = panel.measure(gtk4::Orientation::Horizontal, -1).0;
+            assert!(width <= 640, "minimum content {width}");
+            for status in [
+                Status::Ready,
+                Status::Protected,
+                Status::Tree,
+                Status::Missing,
+            ] {
+                let items = [example(Scope::Desktop, status)];
+                for action in [Action::Import, Action::Undo, Action::Export] {
+                    for readonly in [true, false] {
+                        let scope = (action != Action::Export).then_some(Scope::Desktop);
+                        let dialog = dialog::build(action, &items, scope, readonly, l);
+                        assert_eq!(
+                            dialog.has_response("apply"),
+                            !readonly && status == Status::Ready
+                        );
+                        assert_eq!(dialog.default_response().as_deref(), Some("cancel"));
+                        assert_eq!(dialog.close_response().as_str(), "cancel");
+                        assert!(dialog.extra_child().is_some());
+                        validate_single_language_copy(l, &dialog.body()).unwrap();
+                    }
+                }
+            }
+            eprintln!("PORTABLE_REVIEW_GTK_COMPLETED {l:?} min={width}");
+        }
+    });
 }

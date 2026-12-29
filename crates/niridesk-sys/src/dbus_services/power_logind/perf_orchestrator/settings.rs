@@ -97,6 +97,10 @@ impl PerformanceDocument {
         self.doc.same_revision(&other.doc)
     }
 
+    pub(crate) fn revision(&self) -> [u8; 32] {
+        self.doc.revision()
+    }
+
     pub(crate) fn check_current(&self) -> io::Result<()> {
         self.doc.check_current()
     }

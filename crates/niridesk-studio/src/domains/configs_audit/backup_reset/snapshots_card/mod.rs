@@ -21,10 +21,10 @@ mod tests;
 
 pub(in crate::domains::configs_audit) use card_build::build_snapshots_and_factory_card;
 pub(super) use helpers::{
-    INITIAL_BACKUP_CAP, MAX_FETCH_BACKUPS, MAX_SNAPSHOT_ERROR_CHARS, format_reload_warning_suffix,
+    INITIAL_BACKUP_CAP, MAX_FETCH_BACKUPS, MAX_SNAPSHOT_ERROR_CHARS,
     sanitize_snapshot_display,
 };
 #[cfg(test)]
 pub(in crate::domains::configs_audit) use helpers::localize_snapshot_title;
 #[cfg(test)]
-pub(super) use helpers::validate_and_delete_snapshot_dir;
+pub(super) use helpers::{format_reload_warning_suffix, validate_and_delete_snapshot_dir};

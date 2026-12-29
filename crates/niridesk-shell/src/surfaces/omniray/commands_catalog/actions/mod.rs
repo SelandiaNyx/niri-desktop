@@ -9,7 +9,7 @@
 //!
 //! # Boundaries & Fallbacks
 //! - Thin re-export facade only; holds no mutable state and performs no direct I/O.
-//! - Desktop-mode live badges in [`badge`] skip disk reads whenever `ShellModel::ephemeral` is set.
+//! - Desktop scene badges never read files. They navigate to the explicit review.
 //! - Zero `unsafe`, zero `.unwrap()`/`.expect()` in production submodules.
 
 mod badge;
@@ -24,6 +24,6 @@ pub(crate) use catalog::OS_ACTIONS;
 pub(crate) use types::OsActionEntry;
 
 #[cfg(test)]
-pub(crate) use badge::desktop_mode_live_badge_for_active;
+pub(crate) use badge::desktop_mode_review_badge;
 #[cfg(test)]
 pub(crate) use types::OsActionKind;

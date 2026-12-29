@@ -12,7 +12,7 @@ mod widgets;
 use super::super::AppearanceSyncHooks;
 use crate::{
     domains::DomainCoordinator,
-    runtime::{AppearanceStatus, StudioRuntime, inspect_publication},
+    runtime::{AppearanceStatus, StudioRuntime, inspect_publication, inspect_subscriptions},
 };
 use gtk4::prelude::*;
 use libadwaita::prelude::*;
@@ -114,12 +114,20 @@ impl Controller {
     }
 
     fn probe(self: &Rc<Self>) {
+        if !self.ui.files.is_mapped() {
+            return;
+        }
+        let doc = self.rt.appearance.reviewed();
         let ticket = self.probes.get().saturating_add(1);
         self.probes.set(ticket);
         let weak = Rc::downgrade(self);
         self.coord.spawn_scoped(
             &self.rt,
-            StudioRuntime::probe_eco_targets_async(),
+            async move {
+                tokio::task::spawn_blocking(move || inspect_subscriptions(doc.as_deref()))
+                    .await
+                    .unwrap_or_default()
+            },
             move |items| {
                 if let Some(c) = weak.upgrade()
                     && ticket == c.probes.get()
@@ -344,7 +352,6 @@ impl Controller {
         self.ui.refresh.connect_clicked(move |_| {
             if let Some(c) = weak.upgrade() {
                 c.ui.show_receipt("");
-                c.probe();
                 c.rt.refresh_appearance();
             }
         });
@@ -358,6 +365,7 @@ impl Controller {
         let weak = Rc::downgrade(self);
         self.ui.files.connect_unmap(move |_| {
             if let Some(c) = weak.upgrade() {
+                c.probes.set(c.probes.get().saturating_add(1));
                 c.clear();
             }
         });
@@ -392,8 +400,10 @@ pub(in crate::domains::appearance) fn build_ecosystem_sync_card(
         {
             if phase.busy() {
                 c.clear();
+                c.probes.set(c.probes.get().saturating_add(1));
                 c.ui.status.set_text(phase.message(c.loc));
             } else {
+                c.probe();
                 c.refresh();
             }
         }

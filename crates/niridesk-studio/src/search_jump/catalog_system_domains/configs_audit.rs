@@ -94,11 +94,11 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
     StaticCardSpec {
         tab: StudioTab::ConfigsAudit,
         card_id: "configs-portable-bundle",
-        zh: "跨机便携迁移包与恢复",
-        en: "Portable Machine Migration Bundle",
-        sub_zh: "导出可移植配置的 tar.gz 迁移包，支持安全防穿越预览、KDL 语法校验与事务导入",
-        sub_en: "Export portable configs into a .tar.gz migration bundle with tar-slip-safe preview and KDL-validated import",
-        kw: "portable bundle migrate export import tar.gz backup migration 迁移包 导出 导入 跨机迁移 打包",
+        zh: "跨机迁移设置",
+        en: "Portable settings",
+        sub_zh: "逐项预览并导入外观、输入、布局和终端配色，支持撤销",
+        sub_en: "Preview, import and undo appearance, input, layout and terminal color settings",
+        kw: "portable bundle migrate export import tar.gz backup migration machine undo 便携迁移包 导出 导入 跨机迁移 打包 撤销",
     },
 ];
 

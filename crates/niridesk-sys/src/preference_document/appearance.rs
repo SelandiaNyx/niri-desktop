@@ -217,6 +217,15 @@ impl AppearanceDocument {
         Self::from_document(self.document.patch_if_current(&serialized, plan)?)
     }
 
+    /// A scene must not undo a palette, font or audio change, even when
+    /// this file's latest more general undo happens to mention telemetry.
+    pub(crate) fn telemetry_undo(&self) -> Option<bool> {
+        self.document
+            .undo_changes_only(&["rail_show_telemetry"])
+            .then(|| self.undo_preview().map(|s| s.rail_show_telemetry))
+            .flatten()
+    }
+
     pub fn undo_preview(&self) -> Option<&AppearanceConfigFile> {
         self.undo.as_ref()
     }

@@ -82,13 +82,15 @@ pub fn build_home_dashboard_domain(
     coord.register_card("home-overview", &scroller, &ov_card);
     page.append(&ov_card);
 
-    // Quick Scene Modes ("home-modes"): 1-click Focus / Gaming / Presentation / Eco + Undo
-    let modes_card = modes_card::build_desktop_modes_card(runtime, coord, loc);
-    coord.register_card("home-modes", &scroller, &modes_card);
+    // Prepare the existing quick controls so an accepted scene can
+    // invalidate just their stale observations without a full page reload.
+    let quick = quick_tiles::build_quick_controls_card(runtime, initial, coord, loc);
+    let (modes_card, jump) =
+        modes_card::build_desktop_modes_card(runtime, coord, loc, quick.refresh_scene.clone());
+    coord.register_card_in_subtab("home-modes", &jump, "home", &scroller, &modes_card);
     page.append(&modes_card);
 
     // Card 2: Quick Controls ("home-quick") + Wave 1-2 Deep Cockpit Status Strip
-    let quick = quick_tiles::build_quick_controls_card(runtime, initial, coord, loc);
     coord.register_card("home-quick", &scroller, &quick.card);
     page.append(&quick.card);
 

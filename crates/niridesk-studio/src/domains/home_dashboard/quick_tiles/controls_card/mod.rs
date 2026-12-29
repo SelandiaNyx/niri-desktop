@@ -63,6 +63,7 @@ impl WeakQuickTileWidgets {
 /// Output handles from Card 2 (`"home-quick"`) allowing decoupled integration with `auto_fixes`.
 pub(in crate::domains::home_dashboard) struct QuickControlsHandles {
     pub card: gtk4::Box,
+    pub refresh_scene: std::rc::Rc<dyn Fn(niridesk_ipc::SceneParts)>,
     pub sync_health_tile: HealthTileSyncFn,
     pub sync_wireless_chip: WirelessChipSyncFn,
 }
@@ -110,14 +111,14 @@ pub(in crate::domains::home_dashboard) fn build_quick_controls_card(
     };
 
     toggle_tiles::wire_color_mode_tile(&tile_of(QuickTile::ColorMode), runtime, coord, loc);
-    toggle_tiles::wire_night_light_tile(
+    let night = toggle_tiles::wire_night_light_tile(
         &tile_of(QuickTile::NightLight),
         runtime,
         initial,
         coord,
         loc,
     );
-    toggle_tiles::wire_performance_tile(
+    let power = toggle_tiles::wire_performance_tile(
         &tile_of(QuickTile::Performance),
         runtime,
         initial,
@@ -128,7 +129,13 @@ pub(in crate::domains::home_dashboard) fn build_quick_controls_card(
     status_tiles::wire_wifi_tile(&tile_of(QuickTile::Wifi), initial, coord, loc);
     status_tiles::wire_bluetooth_tile(&tile_of(QuickTile::Bluetooth), initial, coord, loc);
     status_tiles::wire_audio_guard_tile(&tile_of(QuickTile::AudioGuard), runtime, coord, loc);
-    status_tiles::wire_dnd_tile(&tile_of(QuickTile::DoNotDisturb), runtime, initial, coord, loc);
+    let quiet = status_tiles::wire_dnd_tile(
+        &tile_of(QuickTile::DoNotDisturb),
+        runtime,
+        initial,
+        coord,
+        loc,
+    );
     let sync_health_tile =
         status_tiles::wire_health_backup_tile(tile_of(QuickTile::HealthBackup), coord, loc);
 
@@ -137,6 +144,18 @@ pub(in crate::domains::home_dashboard) fn build_quick_controls_card(
 
     QuickControlsHandles {
         card: qc_card,
+        refresh_scene: std::rc::Rc::new(move |fields| {
+            use niridesk_ipc::ScenePart;
+            if fields.contains(ScenePart::Night) {
+                night()
+            }
+            if fields.contains(ScenePart::Performance) {
+                power()
+            }
+            if fields.contains(ScenePart::Quiet) {
+                quiet()
+            }
+        }),
         sync_health_tile,
         sync_wireless_chip,
     }

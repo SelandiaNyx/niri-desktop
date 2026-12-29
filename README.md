@@ -34,7 +34,7 @@
 | 空闲调度、唤醒抑制与硬件色温夜览 | `niridesk-wayland` | `ext-idle-notify-v1` v2、`zwp-idle-inhibit-v1`、`zwlr-gamma-control-v1` (`2500K–6500K`) |
 | 原生会话锁与 `greetd` 登录界面 | `niridesk-lock` & `niridesk-greeter` | `ext-session-lock-v1`、`wp-fractional-scale-v1`、三缓冲 SHM、零 GTK 共享库 `niridesk-backdrop` 三角抖动磨砂玻璃、`libpam` 与 `PR_SET_DUMPABLE=0`；**双端 0 `libgtk-4`/`libgdk-4`/`libadwaita` 链接**；锁屏内置 MPRIS 正在播放/多电池/Caps-Lock-XKB (`media_status/`)，登录器内置动态多电池徽章 (`power_badge/`) |
 | 灯效预览与鼠标控制 | `niridesk-rgb` | 按需检查设备，支持已核实的 Razer HyperSpeed 鼠标。无法确定型号或恢复方法的灯控器只提供预览。 |
-| All-in-One 全系统控制中枢 (`Super+I`) | `niridesk-studio` | `libadwaita >= 1.5`、`opt-level = "s"` 体积优化、`<60ms` 瞬时呈现、柔和粉彩圆底图标分组侧栏、`Home` 总览与 **新手 5 项就绪引导条 (`onboarding_strip/`)** + **一键桌面场景模式 (`modes_card.rs`)**、10 大控制域分段子标签（含 EDID 三态防串屏选择器、总览与手势、双轨命名工作区、Niri 26.04 动态投屏控制卡、Domain 1「桌面 + 锁屏」双联预览 +「终端与外壳」、Domain 3 置顶 **Fcitx5 输入法中心**、Domain 8 **AUR 助手引导/迁移助手**、19 套 WCAG AAA 预设含暮岚星蓝）、`Ctrl+K` 及 `niridesk-ctl studio <tab> --card <id>` 深跳转（`109` 唯一卡片 / `111` 跳转锚点，含 4 步可跳过 OOBE 欢迎向导 `--welcome`/`--oobe`） |
+| All-in-One 全系统控制中枢 (`Super+I`) | `niridesk-studio` | `libadwaita >= 1.5`、`opt-level = "s"` 体积优化、`<60ms` 瞬时呈现、柔和粉彩圆底图标分组侧栏、`Home` 总览与 **新手 5 项就绪引导条 (`onboarding_strip/`)** + [桌面场景预览和恢复](docs/ARCHITECTURE.md#35-桌面场景)、10 大控制域分段子标签（含 EDID 三态防串屏选择器、总览与手势、双轨命名工作区、Niri 26.04 动态投屏控制卡、Domain 1「桌面 + 锁屏」双联预览 +「终端与外壳」、Domain 3 置顶 **Fcitx5 输入法中心**、Domain 8 **AUR 助手引导/迁移助手**、19 套 WCAG AAA 预设含暮岚星蓝）、`Ctrl+K` 及 `niridesk-ctl studio <tab> --card <id>` 深跳转（`109` 唯一卡片 / `111` 跳转锚点，含 4 步可跳过 OOBE 欢迎向导 `--welcome`/`--oobe`） |
 | `<0.5ms` IPC 控制器、补全与 5 阶段混沌压测 | `niridesk-ctl` | 8 字节帧头 `Bincode`/`Json` Unix Socket RPC、直达子命令（`windows`/`commands`/`theme-toggle`/`night-light-toggle`/`mode`/`rail-reload`/`island`/`doctor --bundle`）、原生 **`bash`/`fish`/`zsh` 补全生成 (`completions/`，由 `control.sh` 与 Arch/AUR PKGBUILD 自动安装)**、模块化 `src/monkey/`（10 子模块，含 Wave 2–5 探针）及 Wayland 虚拟键鼠门禁 |
 
 ---
@@ -66,12 +66,12 @@ NiriDesk/
 │   │       ├── os_convergence/   # All-in-One OS 底层收敛：snapper_coredump / users_biometrics_locale / firmware_usb_trust / media_privacy / cups_printers / wakeup_sources / accessibility / power_endurance / rail_layout/ / oobe
 │   │       ├── passkey/          # 纯 Rust WebAuthn / FIDO2 CTAP 2.1 通行密钥金库与 SO_PEERCRED SSH_AUTH_SOCK 代理（零浏览器登录态触碰）
 │   │       ├── process_tree/     # 5 阶段并查集混合智能应用分组树与 smaps_rollup PSS 聚合
-│   │       ├── desktop_modes/    # Focus / Gaming / Presentation / Eco 场景模式与原子 Undo 快照
+│   │       ├── desktop_modes/    # Focus / Gaming / Presentation / Eco 逐项确认与恢复
 │   │       ├── lunar_calendar/   # 纯 Rust 1900–2100 中国农历、24 节气与干支生肖算法
 │   │       ├── http_client.rs    # 共享纯 Rust reqwest + rustls 协议钉扎有界客户端
 │   │       ├── flatpak_containers/ # Flatseal 风格 Flatpak 用户权限覆写、Live Docker/Podman 容器控制与 Waydroid 应用启动器
 │   │       ├── device_tree/      # 零子进程 PCIe/IOMMU & USB 设备树、零 PII 脱敏诊断报告与统一单应用启动配方 (app_launch_profiles.json)
-│   │       ├── arch_mirrors_bundle/ # 核对实际使用的镜像，按需测速和审阅排序、隔离 61-niridesk-user-env.conf 与防 Tar-Slip 便携 .tar.gz 迁移包
+│   │       ├── arch_mirrors_bundle/ # 核对实际使用的镜像，按需测速和审阅排序、隔离 61-niridesk-user-env.conf 与按组迁移与撤销
 │   │       ├── aur_onboarding/   # 本地外部包清单、按勾选项联网检查、社区助手构建文件审阅与偏好设置
 │   │       ├── fcitx5_manager/   # 核对缺少的组件，审阅输入法配置、联网许可和最近一次撤销
 │   │       ├── terminal_config/  # 多终端动态发现 (Alacritty/Foot/Kitty/Ghostty/WezTerm/Konsole)、Mod+Return 默认终端切换与独立覆写文件治理
@@ -190,7 +190,7 @@ NiriDesk/
 
 ## 5. All-in-One Studio 11 页控制中枢 (`niridesk-studio`)
 
-0. **系统总览首页 (`Home`，默认落地页)**：**新手 5 项就绪引导清单 (`home-onboarding`：AUR 助手 / 镜像源 / Fcitx5 输入法 / 默认终端 / 过期软件包，5/5 全通自动收起为单行绿带)**、整机硬件与系统概览、按体检结果显示建议，内存参数由「配置」页单独审阅和撤销、**有界 `.pacnew`/`.pacsave` 注意力横幅（一键跳转 Domain 10 处理）**与无线电量修复条、2×4 快捷控制磁贴 + **4 磁贴实时 Wave 1–2 子系统遥测条（`VPN`/`系统代理`/`Echo-Cancel`/`Systemd 定时器`）**，以及 2×2 快速直达工作台；左侧导航按「日常体验 / 连接与性能 / 系统与底层」分组呈现。
+0. **系统总览首页 (`Home`，默认落地页)**：**新手 5 项就绪引导清单 (`home-onboarding`：AUR 助手 / 镜像源 / Fcitx5 输入法 / 默认终端 / 过期软件包，5/5 全通自动收起为单行绿带)**、桌面场景预览、恢复与保留，整机硬件与系统概览、按体检结果显示建议，内存参数由「配置」页单独审阅和撤销、**有界 `.pacnew`/`.pacsave` 注意力横幅（一键跳转 Domain 10 处理）**与无线电量修复条、2×4 快捷控制磁贴 + **4 磁贴实时 Wave 1–2 子系统遥测条（`VPN`/`系统代理`/`Echo-Cancel`/`Systemd 定时器`）**，以及 2×2 快速直达工作台；左侧导航按「日常体验 / 连接与性能 / 系统与底层」分组呈现。
 
 1. **外观与主题 (`Appearance`，5 分段子标签：主题与配色 / 侧栏、语言与动效 / 字体、图标与生态同步 / 系统身份、账户与登录 / 终端与外壳)**：三大几何原型、19 套 WCAG AAA 深浅预设、护眼模式、**Spatial Glass v2 侧栏形态与独立遥测岛开关**、**Phase 2 舞台驻留策略与 GTK4 渲染器偏好**、四向侧栏停靠边、界面语言、透明度与字号缩放、**Fontconfig UI/等宽/Nerd Font 字体与 XDG 图标/光标主题大小**、应用主题状态与[桌面偏好撤销](docs/ARCHITECTURE.md#31-偏好与电源档位)、系统身份 / 静态主机名与撤销 / 按需核对校时服务，分别控制运行与开机启动、分开设置系统和栏上时区、审阅并撤销本人登录 Shell 与[发布或撤销登录界面公共背景](docs/ARCHITECTURE.md#33-外观发布与恢复)，以及 **专属「终端与外壳」工作台 (`appearance-terminal`：跨 Alacritty / Foot / Kitty / Ghostty / WezTerm 切换默认 `Mod+Return` 终端、实时微缩终端预览、排版/透明度/内边距/光标/回滚/响铃/主题同步隔离覆写与登录 Shell / Starship 状态)**。
 2. **壁纸与动态工坊 (`Wallpapers`，4 分段子标签：壁纸画廊 / 画面与交互参数 / 播放列表与定时 / 多屏分配与智能策略)**：本地 `~/Pictures/Wallpapers` (SHA-256 去重导入) + Steam Workshop `431960` 资源库扫描、96 张缩略图 LRU 缓存、多分辨率适配与动态场景 `project.json` 交互参数、队列管理与定时/**播完 EOF 切换**、**动态多显示器逐屏壁纸与填充覆盖 (`outputs.<connector>`)**、全屏遮挡自动暂停及 PipeWire/游戏智能静音。
@@ -201,7 +201,7 @@ NiriDesk/
 7. **存储、服务与日志 (`StorageServices`，4 分段子标签：磁盘与内存优化 / 内核引导与快照 / 系统服务与定时任务 / 实时系统日志)**：磁盘挂载与 NVMe 温度、UDisks2 移动存储挂载/弹出、**物理块设备 SMART/NVMe 健康与只读 `/etc/fstab` 检验**、**可视化 ZRAM 隔离 drop-in (`/etc/systemd/zram-generator.conf.d/50-niridesk.conf`) 与 [内存回收和定期整理的当前与开机状态](docs/ARCHITECTURE.md#13-服务和定时任务)**、缓存与回收站清理、GRUB 菜单与[可撤销的 systemd-boot 默认项](docs/ARCHITECTURE.md#25-默认启动项与蓝牙实验接口)、[快照差异与受管文件恢复](docs/ARCHITECTURE.md#21-快照与崩溃转储)、个人崩溃转储逐条清理、用户与系统服务的搜索、启停、自启撤销及定时任务触发、`systemd-analyze` 启动耗时分析及按需加载的日志检视器。也可从单个应用的“服务”页[核对关联服务](docs/ARCHITECTURE.md#13-服务和定时任务)并查看定义。
 8. **软件、容器与安全**。查看来源、依赖、运行状态、所属服务和定时任务，调整应用的显卡、处理器和登录自启。同名的独立登录规则可以单独检查。按安装位置管理 Flatpak，按影响范围确认防火墙规则。[容器服务](docs/ARCHITECTURE.md#34-防火墙与容器服务)单独控制运行与开机启动，实例清单在确认后加载。安卓桌面启动器无需唤醒会话即可搜索。
 9. **通知与快捷键 (`NotificationsKeybinds`，3 分段子标签：通知规则与历史 / 快捷键管理与矩阵 / 应用窗口规则)**：单应用通知正则/紧急度过滤规则增删改查、快捷勿扰/清空控制、**SQLite 通知历史 (`shell.db`) 与实时测试通知发送**、可视化自定义 Niri 快捷键管理器（冲突检测后隔离写入 `niri/conf/custom-binds.kdl`）、可搜索全局快捷键矩阵，以及 **可视化 Niri 应用窗口规则构建器（校验后隔离写入 `niri/conf/custom-window-rules.kdl`）**。
-10. **配置管理与体检**。可查看配置差异、修改内核模块开机策略和用户会话环境、检查系统健康、预览备份及迁移配置。编辑器保存和撤销前都会显示变更。系统文件按[受管范围](docs/ARCHITECTURE.md#16-配置编辑和撤销)分别授权。动态发现的文件默认只读。
+10. **配置管理与体检**。可查看配置差异、修改内核模块开机策略和用户会话环境、检查系统健康、预览备份及[分组迁移配置](docs/ARCHITECTURE.md#36-跨机迁移)。编辑器保存和撤销前都会显示变更。系统文件按[受管范围](docs/ARCHITECTURE.md#16-配置编辑和撤销)分别授权。动态发现的文件默认只读。
 
 ---
 

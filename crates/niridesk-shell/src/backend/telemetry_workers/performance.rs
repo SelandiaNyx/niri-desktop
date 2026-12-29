@@ -91,7 +91,7 @@ impl Port {
 impl Worker {
     async fn run(mut self) {
         if self.policy.reload().await.is_ok() {
-            self.publish(false, false).await;
+            self.publish(false, false, false).await;
         }
         loop {
             tokio::select! {
@@ -114,11 +114,11 @@ impl Worker {
                     continue;
                 }
             }
-            self.publish(false, false).await;
+            self.publish(false, false, false).await;
         }
     }
 
-    async fn publish(&mut self, announce: bool, confirm: bool) -> bool {
+    async fn publish(&mut self, announce: bool, confirm: bool, preserve_quiet: bool) -> bool {
         let outcome = self.policy.outcome();
         if !announce && !confirm && self.last == Some(outcome) {
             return true;
@@ -135,6 +135,7 @@ impl Worker {
             .send(UiEvent::PerfOutcomeApplied {
                 outcome,
                 announce,
+                preserve_quiet,
                 applied: applied.clone(),
             })
             .is_err()
@@ -162,9 +163,21 @@ impl Worker {
             return;
         }
         let result = execute(&mut self.policy, &request).await;
-        let confirmed = self
-            .publish(request.announce && result.is_ok(), request.reply.is_some())
-            .await;
+        // Inspection never publishes wallpaper or DND changes. A
+        // confirmed scene handles its own DND transition independently.
+        let scene = matches!(
+            request.operation,
+            PerformanceOp::Scene { .. } | PerformanceOp::SceneUndo { .. }
+        );
+        let confirmed = request.operation == PerformanceOp::SceneInspect
+            || scene && result.is_err()
+            || self
+                .publish(
+                    request.announce && result.is_ok(),
+                    request.reply.is_some(),
+                    scene,
+                )
+                .await;
         if let Some(tx) = request.reply {
             let response = if confirmed {
                 result.unwrap_or_else(PerformanceRequest::error)
@@ -183,12 +196,44 @@ async fn execute(
     request: &PerformanceRequest,
 ) -> Result<DaemonResponse, &'static str> {
     use PerformanceOp::*;
+    // Do not run reload or manual profile requests over a temporary game
+    // hold. An explicit scene is limited to the saved stable profile.
+    if matches!(
+        request.operation,
+        SceneInspect | Scene { .. } | SceneUndo { .. }
+    ) && policy.outcome().temporary_game
+    {
+        return Err("performance_held");
+    }
     match request.operation {
+        SceneInspect => policy
+            .inspect()
+            .await
+            .map(DaemonResponse::PerformanceReview),
+        SceneUndo { revision } => policy
+            .request(PerformanceAction::Undo { revision }, None)
+            .await
+            .map(DaemonResponse::PerformanceReview),
         Reload => {
             policy.reload().await?;
             Ok(DaemonResponse::Ack {
                 message: "performance_reloaded".into(),
             })
+        }
+        Scene {
+            revision,
+            mode,
+            auto_enabled,
+        } => {
+            // Reuse the exact review nonce, never re-snapshot and rebase
+            // to an unreviewed profile after the confirmation dialog.
+            let view = policy
+                .request(
+                    PerformanceAction::SetMode { revision, mode },
+                    Some(auto_enabled),
+                )
+                .await?;
+            Ok(DaemonResponse::PerformanceReview(view))
         }
         Review(action) => {
             let view = policy.request(action, None).await?;
@@ -283,12 +328,12 @@ mod tests {
         };
         // Publish only. The synthetic state has no service and this
         // test never calls reload(), inspect() or a filesystem method.
-        assert!(worker.publish(false, false).await);
+        assert!(worker.publish(false, false, false).await);
         assert!(matches!(
             events.try_recv(),
             Ok(UiEvent::PerfOutcomeApplied { applied: None, .. })
         ));
-        let publish = worker.publish(false, true);
+        let publish = worker.publish(false, true, false);
         tokio::pin!(publish);
         let event = tokio::select! {
             _=&mut publish=>panic!("premature confirmation"),

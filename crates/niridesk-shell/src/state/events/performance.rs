@@ -9,6 +9,15 @@ use tokio::sync::oneshot;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PerformanceOp {
     Review(PerformanceAction),
+    SceneInspect,
+    SceneUndo {
+        revision: [u8; 32],
+    },
+    Scene {
+        revision: [u8; 32],
+        mode: PerfMode,
+        auto_enabled: bool,
+    },
     Set(PerfMode, Option<bool>),
     Cycle,
     Auto(Option<bool>),
@@ -31,7 +40,7 @@ impl PerformanceOp {
     pub fn announce(self) -> bool {
         !matches!(
             self,
-            Self::Reload | Self::Review(PerformanceAction::Inspect)
+            Self::Reload | Self::SceneInspect | Self::Review(PerformanceAction::Inspect)
         )
     }
 }

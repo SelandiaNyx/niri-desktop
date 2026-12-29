@@ -1,141 +1,82 @@
-//! Home Submodule — 1-Click Desktop Scene Modes Card (`"home-modes"`).
-//!
-//! - **Owns**:
-//!   - Sleek 4-pill scene switcher (`Focus / Gaming / Presentation / Eco`) powered by
-//!     [`niridesk_sys::desktop_modes`].
-//!   - Active-mode indicator badge and 1-click **"Restore Previous / 恢复先前状态"** Undo button.
-//!   - Pure single-language (`zh_CN` / `en_US`) status/toast formatters and unit tests.
-//! - **Does NOT own**:
-//!   - Machine overview (`hero_overview/`), health/pacnew strips (`auto_fixes/`), or
-//!     quick-control tiles / launchpad (`quick_tiles.rs`).
-//!   - Privileged `/etc` writes or `sudo` operations (100% user-space IPC + atomic state files).
-//! - **Fault-isolation & safety boundaries**:
-//!   - Disabled cleanly in `runtime.read_only_mode` (including `--self-test`).
-//!   - Captures `glib::WeakRef` handles inside `render_state` so signal closures on the mode pills
-//!     and Undo button never form strong GTK widget reference cycles.
-//!   - Loads the persisted snapshot asynchronously via `tokio::task::spawn_blocking` inside
-//!     `DomainCoordinator::spawn_scoped` (zero main-thread blocking I/O), guarded by a monotonic
-//!     `state_gen` counter so stale reads cannot overwrite user-initiated transitions.
-//!   - Shared in-flight `Cell<bool>` guard prevents racing double-clicks while IPC transitions run
-//!     asynchronously; external error payloads are sanitized before display in toasts.
-//!   - Corrupt or missing snapshot files safely render as Default (no active scene).
+//! Home scene controls. Keep the four familiar pills. A click obtains a
+//! scoped review, never a blind action. Unmapping drops its authority. Only
+//! the explicit confirm button may submit that one receipt. No GTK disk I/O
+//! or raw external errors. Rebuilt pages read the persistent result.
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+mod client;
+mod copy;
+#[cfg(test)]
+mod tests;
 
-use gtk4::prelude::*;
+use gtk4::{glib, prelude::*};
 use niridesk_design::tr;
-use niridesk_ipc::UiLocale;
-use niridesk_sys::desktop_modes::{
-    DesktopModeOutcome, DesktopModeProfile, apply_desktop_mode, load_desktop_mode_snapshot,
-    restore_previous_desktop_mode,
+use niridesk_ipc::{SceneGoal, ScenePart, SceneParts, SceneProfile, SceneStage, UiLocale};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
 };
 
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, configure_ellipsize, safe_icon,
-    set_badge_state, set_pointer,
+    BadgeKind, DomainCoordinator, SubtabSwitchFn, build_section_card, configure_ellipsize,
+    make_pill_button, safe_icon, set_badge_state, set_pointer,
 };
 use crate::runtime::StudioRuntime;
+use client::{Issue, Preview};
 
-/// Format the active-mode status badge in strict single-language copy.
-pub fn format_active_mode_badge(active: Option<DesktopModeProfile>, loc: UiLocale) -> String {
-    match (active, loc) {
-        (Some(m), UiLocale::ZhCn) => format!("当前：{}", m.title(loc)),
-        (Some(m), UiLocale::EnUs) => format!("Active: {}", m.title(loc)),
-        (None, UiLocale::ZhCn) => "日常状态".to_string(),
-        (None, UiLocale::EnUs) => "Default".to_string(),
-    }
-}
+type Button = glib::WeakRef<gtk4::Button>;
+type Widget = glib::WeakRef<gtk4::Box>;
 
-/// Format the Adwaita toast emitted when applying a mode succeeds.
-pub fn format_mode_applied_toast(
-    mode: DesktopModeProfile,
-    outcome: &DesktopModeOutcome,
+struct Panel {
+    rt: StudioRuntime,
+    coord: DomainCoordinator,
     loc: UiLocale,
-) -> String {
-    let title = mode.title(loc);
-    if outcome.daemon_online {
-        match loc {
-            UiLocale::ZhCn => format!("已切换为{title}，可随时一键恢复先前状态。"),
-            UiLocale::EnUs => format!("Switched to {title}. Use Restore Previous to undo."),
-        }
-    } else {
-        match loc {
-            UiLocale::ZhCn => format!("已保存{title}（桌面守护离线，已同步本地状态）。"),
-            UiLocale::EnUs => format!("{title} saved (shell offline; local state synced)."),
-        }
-    }
+    root: Widget,
+    badge: glib::WeakRef<gtk4::Label>,
+    detail: glib::WeakRef<gtk4::Label>,
+    pills: Vec<(SceneProfile, Button)>,
+    refresh: Button,
+    undo: Button,
+    keep: Button,
+    footer: Widget,
+    confirm: Button,
+    preview: RefCell<Option<Preview>>,
+    generation: Cell<u64>,
+    busy: Cell<bool>,
+    confirming: Cell<bool>,
+    hidden: Cell<bool>,
+    sync: Rc<dyn Fn(SceneParts)>,
 }
 
-/// Format the Adwaita toast emitted when restoring the pre-mode snapshot succeeds.
-pub fn format_mode_restored_toast(outcome: &DesktopModeOutcome, loc: UiLocale) -> String {
-    if outcome.daemon_online {
-        tr(loc, "已恢复切换前的桌面状态。", "Previous desktop state restored.").to_string()
-    } else {
-        tr(
-            loc,
-            "已恢复本地设置（桌面守护离线）。",
-            "Previous local settings restored (shell offline).",
-        )
-        .to_string()
-    }
-}
-
-/// Maximum displayed Unicode scalar count (including trailing `'…'`) for error toast payloads.
-const MODE_ERROR_MAX_CHARS: usize = 200;
-
-use niridesk_sys::text_sanitize::sanitize_single_line as sanitize_mode_error_text;
-
-/// Format an error toast in strict single-language copy with sanitized external error text.
-pub fn format_mode_error_toast(err: &str, loc: UiLocale) -> String {
-    let safe = sanitize_mode_error_text(err, MODE_ERROR_MAX_CHARS);
-    match (loc, safe.is_empty()) {
-        (UiLocale::ZhCn, true) => "切换场景模式失败：未知错误".to_string(),
-        (UiLocale::ZhCn, false) => format!("切换场景模式失败：{safe}"),
-        (UiLocale::EnUs, true) => "Failed changing scene mode: unknown error".to_string(),
-        (UiLocale::EnUs, false) => format!("Failed changing scene mode: {safe}"),
-    }
-}
-
-/// Build the `"home-modes"` Quick Scene Modes card for Studio's Home dashboard.
 pub(super) fn build_desktop_modes_card(
-    runtime: &StudioRuntime,
+    rt: &StudioRuntime,
     coord: &DomainCoordinator,
     loc: UiLocale,
-) -> gtk4::Box {
+    sync: Rc<dyn Fn(SceneParts)>,
+) -> (gtk4::Box, SubtabSwitchFn) {
+    let (root, jump, _) = assemble(rt, coord, loc, sync);
+    (root, jump)
+}
+
+fn assemble(
+    rt: &StudioRuntime,
+    coord: &DomainCoordinator,
+    loc: UiLocale,
+    sync: Rc<dyn Fn(SceneParts)>,
+) -> (gtk4::Box, SubtabSwitchFn, Rc<Panel>) {
     let (card, actions, body) = build_section_card(
-        tr(loc, "一键场景模式", "Quick Scene Modes"),
+        tr(loc, "桌面场景", "Quick Scene Modes"),
         Some(tr(
             loc,
-            "按使用场景一键联动勿扰、护眼暖光、防休眠、性能档位与侧栏，并支持随时恢复先前状态。",
-            "Switch DND, Night Light, idle inhibit, power profile, and rail together in one click with instant undo.",
+            "选择场景，核对勿扰、夜灯、侧栏和性能设置后再应用。",
+            "Choose a scene and review notifications, Night Light, the rail and performance before applying.",
         )),
     );
     card.add_css_class("nd-home-modes-card");
-
-    let active_mode: Rc<RefCell<Option<DesktopModeProfile>>> = Rc::new(RefCell::new(None));
-    let busy = Rc::new(Cell::new(false));
-    let state_gen = Rc::new(Cell::new(0_u64));
-    let ro = runtime.read_only_mode;
-
-    let status_badge = gtk4::Label::new(None);
-    status_badge.set_valign(gtk4::Align::Center);
-    actions.append(&status_badge);
-
-    let undo_btn = gtk4::Button::with_label(tr(loc, "恢复先前状态", "Restore Previous"));
-    undo_btn.add_css_class("nd-pill-btn");
-    undo_btn.set_valign(gtk4::Align::Center);
-    undo_btn.set_tooltip_text(Some(if ro {
-        tr(loc, "只读预览模式", "Read-only preview")
-    } else {
-        tr(
-            loc,
-            "撤销场景模式，按快照精确恢复切换前的各项开关",
-            "Undo the active scene and restore every saved toggle from snapshot",
-        )
-    }));
-    set_pointer(&undo_btn);
-    actions.append(&undo_btn);
+    let badge = gtk4::Label::new(None);
+    badge.set_valign(gtk4::Align::Center);
+    actions.append(&badge);
+    let refresh = make_pill_button(tr(loc, "刷新", "Refresh"), false);
+    actions.append(&refresh);
 
     let grid = gtk4::Grid::builder()
         .column_spacing(8)
@@ -144,295 +85,267 @@ pub(super) fn build_desktop_modes_card(
         .hexpand(true)
         .build();
     grid.add_css_class("nd-home-modes-grid");
-
-    let mut pill_buttons: Vec<(DesktopModeProfile, gtk4::Button)> =
-        Vec::with_capacity(DesktopModeProfile::ALL.len());
-
-    for (idx, mode) in DesktopModeProfile::ALL.iter().copied().enumerate() {
+    let mut pills = Vec::new();
+    for (index, p) in SceneProfile::ALL.into_iter().enumerate() {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         row.set_halign(gtk4::Align::Center);
         row.set_valign(gtk4::Align::Center);
-
-        let icon = safe_icon(Some(mode.icon_name()), mode.icon_fallback());
+        let (primary, fallback) = copy::icons(p);
+        let icon = safe_icon(Some(primary), fallback);
         icon.set_pixel_size(16);
         icon.add_css_class("nd-quick-tile-icon");
-        icon.set_valign(gtk4::Align::Center);
-
-        let title = gtk4::Label::new(Some(mode.title(loc)));
+        let title = gtk4::Label::new(Some(copy::title(p, loc)));
         title.add_css_class("nd-row-title");
-        title.set_valign(gtk4::Align::Center);
         configure_ellipsize(&title, 16);
-
         row.append(&icon);
         row.append(&title);
-
-        let btn = gtk4::Button::builder().child(&row).build();
-        btn.add_css_class("nd-tile");
-        btn.set_hexpand(true);
-        btn.set_tooltip_text(Some(if ro {
+        let button = gtk4::Button::builder().child(&row).hexpand(true).build();
+        button.add_css_class("nd-tile");
+        button.set_tooltip_text(Some(if rt.read_only_mode {
             tr(loc, "只读预览模式", "Read-only preview")
         } else {
-            mode.description(loc)
+            copy::hint(p, loc)
         }));
-        btn.update_property(&[gtk4::accessible::Property::Label(mode.title(loc))]);
-        set_pointer(&btn);
-
-        grid.attach(&btn, idx as i32, 0, 1, 1);
-        pill_buttons.push((mode, btn));
+        button.update_property(&[gtk4::accessible::Property::Label(copy::title(p, loc))]);
+        set_pointer(&button);
+        grid.attach(&button, index as i32, 0, 1, 1);
+        pills.push((p, button));
     }
     body.append(&grid);
 
-    // Downgrade all widgets inside `render_state` so button signal closures never create
-    // strong GTK self-reference cycles (`btn -> clicked closure -> render_state -> btn`).
-    let pills_w: Vec<(DesktopModeProfile, glib::WeakRef<gtk4::Button>)> = pill_buttons
-        .iter()
-        .map(|(mode, btn)| (*mode, btn.downgrade()))
-        .collect();
-    let render_state = {
-        let badge_w = status_badge.downgrade();
-        let undo_w = undo_btn.downgrade();
-        let active = Rc::clone(&active_mode);
-        let busy_c = Rc::clone(&busy);
-        Rc::new(move || {
-            let cur = *active.borrow();
-            let is_busy = busy_c.get();
-            if let Some(badge) = badge_w.upgrade() {
-                set_badge_state(
-                    &badge,
-                    if cur.is_some() {
-                        BadgeKind::Accent
-                    } else {
-                        BadgeKind::Neutral
-                    },
-                    &format_active_mode_badge(cur, loc),
-                );
-            }
-            if let Some(undo) = undo_w.upgrade() {
-                undo.set_sensitive(!ro && !is_busy && cur.is_some());
-            }
-            for (mode, btn_w) in &pills_w {
-                if let Some(btn) = btn_w.upgrade() {
-                    if cur == Some(*mode) {
-                        btn.add_css_class("active");
-                    } else {
-                        btn.remove_css_class("active");
-                    }
-                    btn.set_sensitive(!ro && !is_busy);
-                }
-            }
-        })
-    };
+    let detail = gtk4::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .max_width_chars(48)
+        .hexpand(true)
+        .selectable(true)
+        .wrap_mode(gtk4::pango::WrapMode::WordChar)
+        .build();
+    detail.add_css_class("nd-row-subtitle");
+    body.append(&detail);
+    let restore = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let undo = make_pill_button(tr(loc, "恢复先前设置", "Restore previous"), false);
+    let keep = make_pill_button(tr(loc, "保留现状", "Keep current"), false);
+    restore.append(&undo);
+    restore.append(&keep);
+    body.append(&restore);
+    let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let cancel = make_pill_button(tr(loc, "取消", "Cancel"), false);
+    let confirm = make_pill_button(tr(loc, "应用场景", "Apply scene"), true);
+    footer.append(&cancel);
+    footer.append(&confirm);
+    body.append(&footer);
 
-    render_state();
-
-    if !ro {
-        // Hydrate the saved snapshot off the GTK main thread so card build never blocks on disk I/O.
-        let init_gen = state_gen.get();
-        let state_gen_init = Rc::clone(&state_gen);
-        let active_init = Rc::clone(&active_mode);
-        let busy_init = Rc::clone(&busy);
-        let render_init = Rc::clone(&render_state);
-        coord.spawn_scoped(
-            runtime,
-            async move {
-                tokio::task::spawn_blocking(|| {
-                    load_desktop_mode_snapshot().map(|s| s.active_mode)
-                })
-                .await
-                .ok()
-                .flatten()
-            },
-            move |loaded| {
-                if state_gen_init.get() == init_gen && !busy_init.get() && loaded.is_some() {
-                    *active_init.borrow_mut() = loaded;
-                    render_init();
-                }
-            },
-        );
-
-        // Wire the 4 mode pills asynchronously through Tokio + GLib main thread.
-        for (mode, btn) in &pill_buttons {
-            let mode = *mode;
-            let rt = runtime.clone();
-            let coord_c = coord.clone();
-            let active_c = Rc::clone(&active_mode);
-            let busy_c = Rc::clone(&busy);
-            let state_gen_c = Rc::clone(&state_gen);
-            let render_c = Rc::clone(&render_state);
-            btn.connect_clicked(move |_| {
-                if busy_c.get() {
-                    return;
-                }
-                busy_c.set(true);
-                state_gen_c.set(state_gen_c.get().wrapping_add(1));
-                render_c();
-                let sock = rt.socket_path.clone();
-                let active_done = Rc::clone(&active_c);
-                let busy_done = Rc::clone(&busy_c);
-                let render_done = Rc::clone(&render_c);
-                let coord_done = coord_c.clone();
-                coord_c.spawn_scoped(
-                    &rt,
-                    async move { apply_desktop_mode(&sock, mode).await },
-                    move |res| {
-                        busy_done.set(false);
-                        match res {
-                            Ok(outcome) => {
-                                *active_done.borrow_mut() = outcome.active_mode;
-                                render_done();
-                                coord_done.toast(&format_mode_applied_toast(mode, &outcome, loc));
-                            }
-                            Err(err) => {
-                                render_done();
-                                coord_done.toast(&format_mode_error_toast(&err, loc));
-                            }
-                        }
-                    },
-                );
-            });
+    let panel = Rc::new(Panel {
+        rt: rt.clone(),
+        coord: coord.clone(),
+        loc,
+        root: card.downgrade(),
+        badge: badge.downgrade(),
+        detail: detail.downgrade(),
+        refresh: refresh.downgrade(),
+        undo: undo.downgrade(),
+        keep: keep.downgrade(),
+        footer: footer.downgrade(),
+        confirm: confirm.downgrade(),
+        pills: pills.iter().map(|(p, b)| (*p, b.downgrade())).collect(),
+        preview: RefCell::new(None),
+        generation: Cell::new(0),
+        busy: Cell::new(false),
+        confirming: Cell::new(false),
+        hidden: Cell::new(false),
+        sync,
+    });
+    panel.render(None);
+    if !rt.read_only_mode {
+        for (p, b) in pills {
+            let h = panel.clone();
+            b.connect_clicked(move |_| h.inspect(Some(SceneGoal::Apply(p))));
         }
-
-        // Wire the 1-click Undo ("Restore Previous") button.
-        let rt = runtime.clone();
-        let coord_c = coord.clone();
-        let active_c = Rc::clone(&active_mode);
-        let busy_c = Rc::clone(&busy);
-        let state_gen_c = Rc::clone(&state_gen);
-        let render_c = Rc::clone(&render_state);
-        undo_btn.connect_clicked(move |_| {
-            if busy_c.get() {
-                return;
+        for (button, goal) in [
+            (refresh, None),
+            (cancel, None),
+            (undo, Some(SceneGoal::Undo)),
+            (keep, Some(SceneGoal::Keep)),
+        ] {
+            let h = panel.clone();
+            button.connect_clicked(move |_| h.inspect(goal));
+        }
+        let h = panel.clone();
+        confirm.connect_clicked(move |_| h.apply());
+        let h = panel.clone();
+        card.connect_map(move |_| {
+            h.hidden.set(false);
+            h.inspect(None)
+        });
+        let h = panel.clone();
+        card.connect_unmap(move |_| {
+            h.hidden.set(true);
+            h.preview.take();
+            if !h.confirming.get() {
+                h.invalidate();
+                h.busy.set(false);
             }
-            busy_c.set(true);
-            state_gen_c.set(state_gen_c.get().wrapping_add(1));
-            render_c();
-            let sock = rt.socket_path.clone();
-            let active_done = Rc::clone(&active_c);
-            let busy_done = Rc::clone(&busy_c);
-            let render_done = Rc::clone(&render_c);
-            let coord_done = coord_c.clone();
-            coord_c.spawn_scoped(
-                &rt,
-                async move { restore_previous_desktop_mode(&sock).await },
-                move |res| {
-                    busy_done.set(false);
-                    match res {
-                        Ok(outcome) => {
-                            *active_done.borrow_mut() = outcome.active_mode;
-                            render_done();
-                            coord_done.toast(&format_mode_restored_toast(&outcome, loc));
-                        }
-                        Err(err) => {
-                            render_done();
-                            coord_done.toast(&format_mode_error_toast(&err, loc));
-                        }
-                    }
-                },
-            );
+            h.render(None);
         });
     }
-
-    card
+    // Search/Omni-Ray jumps also reach an already mapped Home page.
+    // Keep only a weak reference in the coordinator's navigation table.
+    let weak = Rc::downgrade(&panel);
+    let jump: SubtabSwitchFn = Rc::new(move |_| {
+        if let Some(h) = weak.upgrade()
+            && !h.rt.read_only_mode
+        {
+            h.inspect(None)
+        }
+    });
+    (card, jump, panel)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use niridesk_design::validate_single_language_copy;
-
-    #[test]
-    fn modes_card_error_and_badge_copy_distinguish_active_and_default() {
-        let mut slugs = std::collections::HashSet::new();
-        for mode in DesktopModeProfile::ALL {
-            assert!(slugs.insert(mode.as_slug()));
-        }
-        assert_eq!(slugs.len(), 4);
-
-        for loc in UiLocale::ALL {
-            let def_badge = format_active_mode_badge(None, loc);
-            let act_badge = format_active_mode_badge(Some(DesktopModeProfile::Gaming), loc);
-            assert_ne!(def_badge, act_badge);
-            let err_msg = format_mode_error_toast(
-                tr(loc, "连接超时", "timeout"),
-                loc,
-            );
-            validate_single_language_copy(loc, &err_msg).unwrap();
-        }
+impl Panel {
+    fn invalidate(&self) -> u64 {
+        let next = self.generation.get().saturating_add(1);
+        self.generation.set(next);
+        next
     }
 
-    #[test]
-    fn modes_card_error_toast_sanitizes_bidi_controls_and_empty_payload() {
-        let hostile = "  \tio\r\n\0\x07\u{202E}err\u{2066}\u{FEFF}\u{200B}  ";
-        assert_eq!(sanitize_mode_error_text(hostile, 64), "io err");
-        assert_eq!(
-            format_mode_error_toast("\u{202E}\u{FEFF}\0\r\n ", UiLocale::ZhCn),
-            "切换场景模式失败：未知错误"
-        );
-        assert_eq!(
-            format_mode_error_toast("\u{202E}\u{FEFF}\0\r\n ", UiLocale::EnUs),
-            "Failed changing scene mode: unknown error"
-        );
-        let long_err = "x".repeat(MODE_ERROR_MAX_CHARS + 20);
-        let bounded = sanitize_mode_error_text(&long_err, MODE_ERROR_MAX_CHARS);
-        assert_eq!(bounded.chars().count(), MODE_ERROR_MAX_CHARS);
-        assert!(bounded.ends_with('…'));
-        assert_eq!(sanitize_mode_error_text("你好 世界", 4), "你好…");
+    fn inspect(self: &Rc<Self>, goal: Option<SceneGoal>) {
+        if self.rt.read_only_mode
+            || self.busy.get()
+            || self.hidden.get()
+            || self.root.upgrade().is_none_or(|r| !r.is_mapped())
+        {
+            return;
+        }
+        self.preview.take();
+        self.run(goal, None);
     }
 
-    #[test]
-    fn modes_card_copy_passes_strict_single_language_audit() {
-        let online_out = DesktopModeOutcome {
-            active_mode: Some(DesktopModeProfile::Focus),
-            snapshot: None,
-            applied_requests: 2,
-            daemon_online: true,
-            warnings: Vec::new(),
+    fn apply(self: &Rc<Self>) {
+        if self.rt.read_only_mode
+            || self.busy.get()
+            || self.hidden.get()
+            || self.root.upgrade().is_none_or(|r| !r.is_mapped())
+        {
+            return;
+        }
+        let Some(preview) = self.preview.take().filter(Preview::ready) else {
+            return;
         };
-        let offline_out = DesktopModeOutcome {
-            active_mode: None,
-            snapshot: None,
-            applied_requests: 0,
-            daemon_online: false,
-            warnings: Vec::new(),
-        };
+        self.run(None, Some(preview));
+    }
 
-        for loc in UiLocale::ALL {
-            for s in [
-                tr(loc, "一键场景模式", "Quick Scene Modes").to_string(),
-                tr(
-                    loc,
-                    "按使用场景一键联动勿扰、护眼暖光、防休眠、性能档位与侧栏，并支持随时恢复先前状态。",
-                    "Switch DND, Night Light, idle inhibit, power profile, and rail together in one click with instant undo.",
-                )
-                .to_string(),
-                tr(loc, "恢复先前状态", "Restore Previous").to_string(),
-                tr(loc, "只读预览模式", "Read-only preview").to_string(),
-                tr(
-                    loc,
-                    "撤销场景模式，按快照精确恢复切换前的各项开关",
-                    "Undo the active scene and restore every saved toggle from snapshot",
-                )
-                .to_string(),
-                format_active_mode_badge(None, loc),
-                format_mode_restored_toast(&online_out, loc),
-                format_mode_restored_toast(&offline_out, loc),
-            ] {
-                validate_single_language_copy(loc, &s)
-                    .unwrap_or_else(|e| panic!("modes copy {s:?} ({loc}) -> {e}"));
-            }
+    fn run(self: &Rc<Self>, goal: Option<SceneGoal>, commit: Option<Preview>) {
+        let requested = commit.as_ref().map(|t| t.view.changes);
+        self.busy.set(true);
+        self.confirming.set(commit.is_some());
+        let id = self.invalidate();
+        self.render(None);
+        let weak = Rc::downgrade(self);
+        let socket = self.rt.socket_path.clone();
+        self.coord.spawn_scoped(
+            &self.rt,
+            async move {
+                if let Some(preview) = commit {
+                    preview.confirm(socket).await
+                } else {
+                    client::inspect(socket, goal).await
+                }
+            },
+            move |result| {
+                let Some(h) = weak.upgrade().filter(|h| h.generation.get() == id) else {
+                    return;
+                };
+                h.busy.set(false);
+                h.confirming.set(false);
+                if let Some(parts) = requested {
+                    // Re-read only affected controls. A missing acknowledgement
+                    // may hide a real write. Never resend it to synchronize tiles.
+                    (h.sync)(parts);
+                    if parts.contains(ScenePart::Telemetry) {
+                        h.rt.refresh_appearance()
+                    }
+                }
+                if h.hidden.get() {
+                    return;
+                }
+                match result {
+                    Ok(preview) => {
+                        *h.preview.borrow_mut() = Some(preview);
+                        h.render(None);
+                    }
+                    Err(issue) => h.render(Some(issue)),
+                }
+            },
+        );
+    }
 
-            for mode in DesktopModeProfile::ALL {
-                for s in [
-                    mode.title(loc).to_string(),
-                    mode.description(loc).to_string(),
-                    format_active_mode_badge(Some(mode), loc),
-                    format_mode_applied_toast(mode, &online_out, loc),
-                    format_mode_applied_toast(mode, &offline_out, loc),
-                ] {
-                    validate_single_language_copy(loc, &s)
-                        .unwrap_or_else(|e| panic!("mode {mode:?} copy {s:?} ({loc}) -> {e}"));
+    fn render(&self, error: Option<Issue>) {
+        let loc = self.loc;
+        let busy = self.busy.get();
+        let enabled = !self.rt.read_only_mode && !busy;
+        let view = self.preview.borrow().as_ref().map(|p| p.view);
+        let ready = enabled && view.is_some_and(|v| v.stage == SceneStage::Ready);
+        let active = view.and_then(|v| v.active);
+        let picked = view.and_then(|v| match v.goal {
+            Some(SceneGoal::Apply(p)) if ready => Some(p),
+            _ => None,
+        });
+        for (p, btn) in &self.pills {
+            if let Some(b) = btn.upgrade() {
+                b.set_sensitive(enabled);
+                if picked == Some(*p) {
+                    b.add_css_class("active")
+                } else {
+                    b.remove_css_class("active")
                 }
             }
+        }
+        for btn in [&self.undo, &self.keep] {
+            if let Some(b) = btn.upgrade() {
+                b.set_visible(active.is_some() && !ready);
+                b.set_sensitive(enabled)
+            }
+        }
+        if let Some(b) = self.refresh.upgrade() {
+            b.set_visible(!self.rt.read_only_mode);
+            b.set_sensitive(enabled)
+        }
+        if let Some(footer) = self.footer.upgrade() {
+            footer.set_visible(ready)
+        }
+        if let Some(b) = self.confirm.upgrade() {
+            b.set_sensitive(ready);
+            b.set_label(copy::action(view.and_then(|v| v.goal), loc));
+        }
+        let (kind, text) = if self.rt.read_only_mode {
+            (BadgeKind::Neutral, tr(loc, "只读预览", "Read only"))
+        } else if self.confirming.get() {
+            (BadgeKind::Accent, tr(loc, "正在核实", "Verifying"))
+        } else if error.is_some() {
+            (BadgeKind::Warn, tr(loc, "待核实", "Unverified"))
+        } else if let Some(v) = view {
+            let tone = match v.stage {
+                SceneStage::Incomplete | SceneStage::Unavailable => BadgeKind::Warn,
+                SceneStage::Completed => BadgeKind::Ok,
+                SceneStage::Ready => BadgeKind::Accent,
+                _ => BadgeKind::Neutral,
+            };
+            (tone, copy::badge(v, loc))
+        } else {
+            (BadgeKind::Neutral, tr(loc, "读取中", "Reading"))
+        };
+        if let Some(b) = self.badge.upgrade() {
+            set_badge_state(&b, kind, text)
+        }
+        if let Some(d) = self.detail.upgrade() {
+            let summary = if let Some(e) = error {
+                copy::issue(e, loc).into()
+            } else {
+                view.map(|v| copy::review(v, loc)).unwrap_or_default()
+            };
+            d.set_text(&summary);
+            d.set_visible(!summary.is_empty());
         }
     }
 }

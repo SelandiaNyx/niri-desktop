@@ -333,46 +333,16 @@ mod tests {
             let coord = ShellCoordinator::build(&app, model, backend, ui_tx, event_tx);
             coord.borrow().wallpaper.window.set_visible(false);
 
-            handle_ui_event(&coord, UiEvent::ApplyDesktopMode("focus".to_string()));
-            {
+            for action in ["focus", "gaming", "presentation", "eco"] {
+                handle_ui_event(&coord, UiEvent::ApplyDesktopMode(action.into()));
                 let g = coord.borrow();
-                assert!(g.model.snapshot.dnd_enabled);
-                assert!(g.model.night_light_enabled);
-                assert_eq!(g.model.snapshot.perf_mode, PerfMode::Balanced);
-                assert!(!g.model.snapshot.rail_show_telemetry);
-            }
-
-            handle_ui_event(&coord, UiEvent::ApplyDesktopMode("gaming".to_string()));
-            {
-                let g = coord.borrow();
-                assert!(g.model.snapshot.dnd_enabled);
+                assert!(!g.model.snapshot.dnd_enabled);
                 assert!(!g.model.night_light_enabled);
-                assert!(g.model.snapshot.idle_inhibited);
-                assert_eq!(g.model.snapshot.perf_mode, PerfMode::Gaming);
-                assert!(!g.model.snapshot.rail_visible);
-            }
-
-            handle_ui_event(
-                &coord,
-                UiEvent::ApplyDesktopMode("presentation".to_string()),
-            );
-            {
-                let g = coord.borrow();
-                assert!(g.model.snapshot.dnd_enabled);
-                assert!(!g.model.night_light_enabled);
-                assert!(g.model.snapshot.idle_inhibited);
-                assert!(g.model.snapshot.rail_visible);
-                assert!(!g.model.snapshot.rail_show_telemetry);
-            }
-
-            handle_ui_event(&coord, UiEvent::ApplyDesktopMode("eco".to_string()));
-            {
-                let g = coord.borrow();
-                assert!(g.model.night_light_enabled);
                 assert!(!g.model.snapshot.idle_inhibited);
-                assert_eq!(g.model.snapshot.perf_mode, PerfMode::Eco);
+                assert_eq!(g.model.snapshot.perf_mode, PerfMode::Balanced);
+                assert!(g.model.snapshot.rail_visible);
+                assert!(g.model.snapshot.rail_show_telemetry);
             }
-
             // Ephemeral undo is a safe disk-free no-op that must never panic or double-borrow.
             handle_ui_event(&coord, UiEvent::ApplyDesktopMode("undo".to_string()));
             // Invalid action slug must degrade cleanly as IPC InvalidArgument without panicking.

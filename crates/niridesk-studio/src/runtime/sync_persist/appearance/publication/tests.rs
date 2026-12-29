@@ -43,6 +43,9 @@ fn run(dir: &Path) {
     )
     .unwrap();
     let doc = Document::open_in(&state).unwrap();
+    let states = inspect_subscriptions(Some(&doc));
+    assert_eq!(states.len(), TARGETS.len());
+    assert!(states.iter().all(|(_, s)| *s == Ok(false)));
     for &t in TARGETS {
         let planned = inspect(&doc, t);
         assert!(planned.changed());
@@ -55,7 +58,24 @@ fn run(dir: &Path) {
         assert!(!installed.changed(), "{t:?}");
         assert!(installed.undo_removes_file());
     }
-    assert!(!cfg.join("fcitx5/conf/classicui.conf").exists());
+    assert!(
+        inspect_subscriptions(Some(&doc))
+            .iter()
+            .all(|(_, s)| *s == Ok(true))
+    );
+    assert!(
+        inspect_subscriptions(None)
+            .iter()
+            .all(|(_, s)| *s == Err(Issue::InvalidTheme))
+    );
+    // The input method owns this preference. The palette has no authority
+    // over its contents or any other file it might point to.
+    let classic = cfg.join("fcitx5/conf/classicui.conf");
+    assert!(!classic.exists());
+    let separate = dir.join("keep me");
+    fs::create_dir_all(classic.parent().unwrap()).unwrap();
+    fs::write(&separate, "# preserved\nTheme=MyOwn\n").unwrap();
+    std::os::unix::fs::symlink(&separate, &classic).unwrap();
     let mut values = doc.values().clone();
     values.color_mode = "light".into();
     values.icon_theme = Some("Example".into());
@@ -77,7 +97,69 @@ fn run(dir: &Path) {
         view.undo().unwrap();
         assert!(!Selection::open(t).unwrap().follows());
     }
+    assert_eq!(fs::read_link(&classic).unwrap(), separate);
+    assert_eq!(
+        fs::read_to_string(&separate).unwrap(),
+        "# preserved\nTheme=MyOwn\n"
+    );
+    assert!(
+        inspect_subscriptions(Some(&next))
+            .iter()
+            .all(|(_, s)| *s == Ok(false))
+    );
+    preserve_local_edits(&next, &cfg);
     println!("verified {} theme resources", TARGETS.len());
+}
+
+fn preserve_local_edits(doc: &Document, cfg: &Path) {
+    let find = |name| {
+        TARGETS
+            .iter()
+            .copied()
+            .find(|t| t.relative() == name)
+            .unwrap()
+    };
+    // Compare previously hand-written bytes through the real serializers
+    // and the real transaction path, including a file using CRLF.
+    for (name, before, kept) in [
+        (
+            "gtk-3.0/settings.ini",
+            "[Settings]\ngtk-theme-name=Personal\n",
+            "gtk-theme-name=Personal\n",
+        ),
+        (
+            "kdeglobals",
+            "[Shortcuts]\nCopy=Ctrl+Shift+C\n",
+            "Copy=Ctrl+Shift+C\n",
+        ),
+        (
+            "mpv/mpv.conf",
+            "hwdec=auto\nvo=gpu-next\n",
+            "hwdec=auto\nvo=gpu-next\n",
+        ),
+        (
+            "btop/btop.conf",
+            "update_ms = 500\r\n",
+            "update_ms = 500\r\n",
+        ),
+    ] {
+        let path = cfg.join(name);
+        let t = find(name);
+        if name == "btop/btop.conf" {
+            let dep = find("btop/themes/niridesk.theme");
+            inspect(doc, dep).apply(false).unwrap();
+        }
+        fs::write(&path, before).unwrap();
+        let plan = inspect(doc, t);
+        assert!(plan.changed());
+        plan.apply(false).unwrap();
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(after.contains(kept), "{name}");
+        let second = inspect(doc, t);
+        assert!(!second.changed());
+        second.undo().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
 }
 
 #[tokio::test]

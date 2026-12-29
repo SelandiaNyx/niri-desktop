@@ -149,7 +149,7 @@ pub enum DaemonRequest {
     ThemeToggle,
     /// Toggle Night Light warm filter live without requiring a prior snapshot query.
     NightLightToggle,
-    /// Apply a 1-click desktop mode (`focus|gaming|presentation|eco`) or restore baseline (`undo`).
+    /// Legacy scene navigation. Opens Studio for review without mutating state.
     DesktopMode {
         action: String,
     },
@@ -202,6 +202,8 @@ pub enum DaemonRequest {
     /// Review the saved day/night appearance plan. A plain reload preserves
     /// manual appearance until the next window. Only resume projects it now.
     ReloadDayNightSchedule { revision: [u8; 32], resume: bool },
+    /// Request a preview or confirm its single-use ticket.
+    Scene(super::SceneAction),
 }
 
 impl DaemonRequest {
@@ -275,6 +277,7 @@ pub enum DaemonResponse {
     /// Never includes a window title or text entered into a control.
     KeyboardFocus { namespace: Option<String> },
     PerformanceReview(super::PerformanceReview),
+    SceneReview(super::SceneReview),
 }
 
 /// Asynchronous server-pushed events streamed after `DaemonRequest::SubscribeEvents`.

@@ -70,6 +70,7 @@ fn jump_catalog_covers_wave9_and_10_controls_cleanly() {
         ("系统总览", "home-overview"),
         ("一键场景模式", "home-modes"),
         ("场景模式", "home-modes"),
+        ("桌面场景", "home-modes"),
         ("desktop modes", "home-modes"),
         ("quick scene modes", "home-modes"),
         ("一键修复", "home-autofix"),
@@ -230,7 +231,7 @@ fn jump_catalog_registers_home_modes_in_home_tab() {
         })
         .expect("expected home-modes registered under StudioTab::Home");
     assert_eq!(entry.tab, StudioTab::Home);
-    assert_eq!(entry.title(UiLocale::ZhCn), "一键场景模式");
+    assert_eq!(entry.title(UiLocale::ZhCn), "桌面场景");
     assert_eq!(entry.title(UiLocale::EnUs), "Quick Scene Modes");
 }
 

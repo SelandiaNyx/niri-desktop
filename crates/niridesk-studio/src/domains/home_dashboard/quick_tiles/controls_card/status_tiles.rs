@@ -145,98 +145,94 @@ pub(super) fn wire_audio_guard_tile(
     });
 }
 
-/// Tile 7: Do Not Disturb (daemon IPC; greyed out when the shell daemon is offline).
+/// Tile 7 reads the live state after a scene or page change. A missing
+/// answer changes the next click to a read, never an unguarded inversion.
 pub(super) fn wire_dnd_tile(
     tile: &QuickTileWidgets,
     runtime: &StudioRuntime,
     initial: &StudioInitialData,
     coord: &DomainCoordinator,
     loc: UiLocale,
-) {
-    let dnd = Rc::new(Cell::new(
-        initial.daemon_online && initial.shell_snapshot.dnd_enabled,
+) -> Rc<dyn Fn()> {
+    use niridesk_ipc::{DaemonResponse, SceneAction};
+    let state = Rc::new(Cell::new(
+        initial
+            .daemon_online
+            .then_some(initial.shell_snapshot.dnd_enabled),
     ));
-    let render = move |t: &QuickTileWidgets, on: bool| {
-        set_tile_state(
-            t,
-            on,
-            if on {
-                BadgeKind::Accent
-            } else {
-                BadgeKind::Neutral
-            },
-            if on {
-                tr(loc, "已开启", "On")
-            } else {
-                tr(loc, "已关闭", "Off")
-            },
-            false,
-        );
+    let draw = move |t: &QuickTileWidgets, v: Option<bool>| {
+        let (badge, txt) = match v {
+            Some(true) => (BadgeKind::Accent, tr(loc, "已开启", "On")),
+            Some(false) => (BadgeKind::Neutral, tr(loc, "已关闭", "Off")),
+            None => (BadgeKind::Warn, tr(loc, "重试", "Retry")),
+        };
+        set_tile_state(t, v == Some(true), badge, txt, false);
+        t.btn.set_tooltip_text(Some(if v.is_some() {
+            tr(loc, "切换勿扰模式", "Toggle Do Not Disturb")
+        } else {
+            tr(loc, "重新读取勿扰状态", "Check Do Not Disturb again")
+        }));
     };
-    render(tile, dnd.get());
+    draw(tile, state.get());
     if runtime.read_only_mode {
         disable_tile_read_only(tile, loc);
-        return;
+        return Rc::new(|| {});
     }
-    if !initial.daemon_online {
-        set_tile_state(
-            tile,
-            false,
-            BadgeKind::Neutral,
-            tr(loc, "未连接", "Offline"),
-            false,
-        );
-        tile.btn.set_sensitive(false);
-        tile.btn.set_tooltip_text(Some(tr(
-            loc,
-            "桌面守护未运行，暂时无法切换勿扰模式",
-            "The desktop shell is not running, so Do Not Disturb is unavailable",
-        )));
-        return;
-    }
-
-    let rt = runtime.clone();
-    let tile_w = WeakQuickTileWidgets::downgrade(tile);
-    let coord_c = coord.clone();
-    tile.btn.connect_clicked(move |_| {
-        let prev = dnd.get();
-        let next = !prev;
-        dnd.set(next);
-        if let Some(t) = tile_w.upgrade() {
-            render(&t, next);
-        }
-        let sock = rt.socket_path.clone();
-        let coord_done = coord_c.clone();
-        let tile_done_w = tile_w.clone();
-        let dnd_done = Rc::clone(&dnd);
-        coord_c.spawn_scoped(
-            &rt,
-            async move {
-                tokio::time::timeout(
-                    Duration::from_millis(600),
-                    IpcClient::send_oneshot(&sock, DaemonRequest::DoNotDisturbToggle),
-                )
-                .await
-                .map_err(|_| tr(loc, "桌面守护响应超时", "Shell daemon timed out").to_string())?
-                .map_err(|e| e.to_string())
-            },
-            move |res| match res {
-                Ok(_) => coord_done.toast(if next {
-                    tr(loc, "勿扰模式已开启。", "Do Not Disturb turned on.")
-                } else {
-                    tr(loc, "勿扰模式已关闭。", "Do Not Disturb turned off.")
-                }),
-                Err(err) => {
-                    dnd_done.set(prev);
-                    if let Some(tile_done) = tile_done_w.upgrade() {
-                        render(&tile_done, prev);
+    let run = {
+        let weak = WeakQuickTileWidgets::downgrade(tile);
+        let epoch = Rc::new(Cell::new(0u64));
+        let prev = state.clone();
+        let coord = coord.clone();
+        let rt = runtime.clone();
+        Rc::new(move |change: Option<bool>| {
+            let Some(tile) = weak.upgrade().filter(|t| t.btn.is_mapped()) else {
+                return;
+            };
+            tile.btn.set_sensitive(false);
+            let id = epoch.get().saturating_add(1);
+            epoch.set(id);
+            let token=epoch.clone();
+            let out=weak.clone();
+            let status=prev.clone();
+            let feedback=coord.feedback();
+            let path=rt.socket_path.clone();
+            let req=if let Some(before)=change {DaemonRequest::Scene(SceneAction::Quiet{before})}
+                else {DaemonRequest::GetStateSnapshot};
+            coord.spawn_scoped(&rt,async move{
+                IpcClient::send_oneshot_with_timeout(&path,req,Duration::from_secs(2)).await
+            },move|reply|{
+                let Some(tile)=out.upgrade().filter(|_|token.get()==id) else{return};
+                let current=match reply {
+                    Ok(DaemonResponse::StateSnapshot(s)) if change!=Some(s.dnd_enabled)=>Some(s.dnd_enabled),
+                    Ok(DaemonResponse::Error{..})=>{
+                        if change.is_some(){feedback.toast(&format_dnd_toggle_error(
+                            tr(loc,"请重新读取当前状态","Refresh the current state"),loc));}
+                        None
                     }
-                    let msg = format_dnd_toggle_error(&err, loc);
-                    coord_done.toast(&msg);
-                }
-            },
-        );
+                    _=>{
+                        if change.is_some(){feedback.toast(tr(loc,"未能确认勿扰状态，请重新读取。","Do Not Disturb was not confirmed. Refresh its status."));}
+                        None
+                    }
+                };
+                status.set(current);
+                draw(&tile,current);
+                tile.btn.set_sensitive(true);
+            });
+        })
+    };
+    let read = Rc::downgrade(&run);
+    let map = run.clone();
+    tile.btn.connect_map(move |_| map(None));
+    tile.btn.connect_clicked(move |b| {
+        if b.is_sensitive() {
+            run(state.get())
+        }
     });
+    Rc::new(move || {
+        if let Some(read) = read.upgrade() {
+            read(None)
+        }
+    })
 }
 
 /// Tile 8: Health & Backup (status + exact destination mirror the live health strip).

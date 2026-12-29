@@ -3,6 +3,8 @@
 
 use crate::*;
 
+mod scenes;
+
 const CANONICAL_BIDI_CHARS: [char; 17] = [
     '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
     '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
@@ -167,6 +169,10 @@ fn sample_requests() -> Vec<DaemonRequest> {
         DaemonRequest::Performance(PerformanceAction::Undo { revision: [42; 32] }),
         DaemonRequest::ReloadAppearance { revision: [51; 32] },
         DaemonRequest::ReloadDayNightSchedule { revision: [52; 32], resume: false },
+        DaemonRequest::Scene(SceneAction::Inspect(Some(SceneGoal::Apply(SceneProfile::Gaming)))),
+        DaemonRequest::Scene(SceneAction::Confirm { revision: [5; 32] }),
+        DaemonRequest::Scene(SceneAction::Open(SceneGoal::Undo)),
+        DaemonRequest::Scene(SceneAction::Quiet { before: false }),
         DaemonRequest::BrightnessTarget { key: [17; 32], select: true },
     ];
 
@@ -454,6 +460,7 @@ fn protocol_one_legacy_language_frames_are_unchanged_and_reload_is_appended() {
         (DaemonRequest::BrightnessTarget { key: [17; 32], select: true }, &target_bytes),
         (DaemonRequest::ReloadAppearance { revision: [51; 32] }, &appearance),
         (DaemonRequest::ReloadDayNightSchedule { revision: [52; 32], resume: true }, &schedule),
+        (DaemonRequest::Scene(SceneAction::Inspect(None)), &[67, 0, 0, 0, 0, 0, 0, 0, 0]),
     ] {
         let mut expected = vec![b'N', b'D', 1, 1, payload.len() as u8, 0, 0, 0];
         expected.extend_from_slice(payload);

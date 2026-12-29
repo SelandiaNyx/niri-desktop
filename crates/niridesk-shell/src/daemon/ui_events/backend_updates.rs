@@ -313,8 +313,8 @@ pub(super) fn handle_backend_update_event(
                 error_message,
             );
         }
-        UiEvent::PerfOutcomeApplied { outcome, announce, applied } => {
-            super::performance::apply(&mut rc_coord.borrow_mut(),outcome,announce);
+        UiEvent::PerfOutcomeApplied { outcome, announce, applied, preserve_quiet } => {
+            super::performance::apply(&mut rc_coord.borrow_mut(),outcome,announce,preserve_quiet);
             if let Some(notify) = applied { notify.notify_one(); }
         }
         UiEvent::PerfUnavailable => super::performance::failed(&rc_coord.borrow()),

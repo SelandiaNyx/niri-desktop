@@ -255,6 +255,7 @@ pub enum UiEvent {
     },
     PerfOutcomeApplied {
         outcome: niridesk_sys::PerfTransitionOutcome,
+        preserve_quiet: bool,
         announce: bool,
         applied: Option<Arc<tokio::sync::Notify>>,
     },

@@ -42,6 +42,15 @@ pub struct InhibitGuard {
 }
 
 impl InhibitGuard {
+    /// A retained descriptor alone is not proof of a live inhibitor. A
+    /// logind restart closes the pipe's peer. Probe once on explicit status
+    /// or action only. Errors and hangup must never be reported as success.
+    pub fn is_held(&self) -> bool {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        let mut descriptors = [PollFd::new(&self._fd, PollFlags::empty())];
+        matches!(poll(&mut descriptors, Some(&Timespec::default())), Ok(0))
+    }
+
     pub fn what(&self) -> &str {
         &self.what
     }
@@ -249,4 +258,18 @@ impl LogindManager {
         })
         .await
     }
+}
+
+#[cfg(test)]
+#[test]
+fn inhibitor_lifetime_depends_on_the_other_end_of_the_descriptor() {
+    use std::os::{fd::OwnedFd as LocalFd, unix::net::UnixStream};
+    let (local, peer) = UnixStream::pair().unwrap();
+    let guard = InhibitGuard {
+        _fd: LocalFd::from(local).into(),
+        what: "idle:sleep".into(),
+    };
+    assert!(guard.is_held());
+    drop(peer);
+    assert!(!guard.is_held());
 }

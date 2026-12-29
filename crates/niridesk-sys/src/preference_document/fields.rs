@@ -114,7 +114,7 @@ pub(super) fn known(file: File, text: &str) -> io::Result<String> {
     Ok(known)
 }
 
-pub(super) fn validate(file: File, text: &str) -> io::Result<()> {
+pub(crate) fn validate(file: File, text: &str) -> io::Result<()> {
     // EMPTY stands for absence when reproducing the initial create. The
     // typed reader requires an explicit kind for every actual file.
     if file == File::DayNight {
@@ -141,7 +141,7 @@ pub(super) fn validate(file: File, text: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn render(file: File, current: &str, changes: &[(&str, String)]) -> io::Result<String> {
+pub(crate) fn render(file: File, current: &str, changes: &[(&str, String)]) -> io::Result<String> {
     if changes.len() > MAX_EDITS {
         return Err(ErrorKind::InvalidInput.into());
     }

@@ -109,8 +109,13 @@ impl TelemetryState {
         }
     }
 
-    pub(in crate::backend) fn set_idle_inhibited(&self, inhibited: bool) {
-        let _ = self.inh_tx.send(inhibited);
+    pub(in crate::backend) fn idle_owner(&self) -> niridesk_ipc::SceneAwake {
+        *self.inh_tx.borrow()
+    }
+
+    pub(in crate::backend) fn publish_idle_owner(&self, owner: niridesk_ipc::SceneAwake) {
+        // Report the verified logind guard even when all timers are disabled.
+        self.inh_tx.send_replace(owner);
     }
 
     pub(in crate::backend) fn shutdown_drop(&mut self) {

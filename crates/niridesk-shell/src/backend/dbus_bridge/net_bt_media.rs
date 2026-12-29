@@ -165,6 +165,51 @@ impl DbusBridge {
         }
     }
 
+    /// The watch channel describes who owns this one FD. Never adopt an
+    /// existing manual lock for a scene or duplicate the logind/Wayland lock.
+    /// Only an explicit transition to a held state may request an inhibitor.
+    pub(in crate::backend) async fn review_idle(
+        &mut self,
+        owner: niridesk_ipc::SceneAwake,
+        change: Option<(niridesk_ipc::SceneAwake, niridesk_ipc::SceneAwake)>,
+    ) -> Option<niridesk_ipc::SceneAwake> {
+        use niridesk_ipc::SceneAwake::Available;
+        if self
+            .logind_inhibit_guard
+            .as_ref()
+            .is_some_and(|fd| !fd.is_held())
+        {
+            self.logind_inhibit_guard = None;
+            return None;
+        }
+        let actual = if self.logind_inhibit_guard.is_none() {
+            self.logind_mgr.as_ref()?;
+            Available
+        } else {
+            owner
+        };
+        let Some((before, target)) = change else {
+            return Some(actual);
+        };
+        if actual != before {
+            return Some(actual);
+        }
+        self.set_idle_inhibit_guard(target != Available).await;
+        if target == Available {
+            return Some(Available);
+        }
+        if self
+            .logind_inhibit_guard
+            .as_ref()
+            .is_some_and(|fd| fd.is_held())
+        {
+            Some(target)
+        } else {
+            self.logind_inhibit_guard = None;
+            None
+        }
+    }
+
     pub(in crate::backend) async fn media_control(&self, command: niridesk_ipc::MediaCommand) {
         if let Some(ref mp) = self.mpris_client {
             let ok = tokio::time::timeout(DBUS_OP_TIMEOUT, mp.dispatch(command, None))

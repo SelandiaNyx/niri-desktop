@@ -260,7 +260,7 @@ fn proxy_classifier_covers_all_combinations_ws_and_secret_non_leakage() {
     let cases = [
         (
             SystemProxyConfig { enabled: false, http_proxy: secret_http.into(), https_proxy: secret_https.into(), all_proxy: secret_socks.into(), no_proxy: "localhost".into() },
-            BadgeKind::Neutral, "未启用会话代理", "No session proxy",
+            BadgeKind::Neutral, "文件未指定代理", "No saved address",
         ),
         (
             SystemProxyConfig { enabled: true, http_proxy: secret_http.into(), https_proxy: String::new(), all_proxy: secret_socks.into(), no_proxy: String::new() },

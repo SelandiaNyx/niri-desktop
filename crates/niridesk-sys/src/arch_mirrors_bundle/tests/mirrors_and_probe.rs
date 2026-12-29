@@ -89,7 +89,6 @@ async fn bundle_import_rejects_symlink_archive_via_nofollow() {
         niri_dir: tmp.join("dst/niri"),
         xdg_config_dir: tmp.join("dst/config"),
         state_dir: tmp.join("dst/state"),
-        backups_root: tmp.join("dst/state/config-backups"),
     };
     let real_tar = tmp.join("real.tar.gz");
     {

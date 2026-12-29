@@ -7,7 +7,7 @@ mod assets;
 pub(crate) use assets::AppearanceAsset;
 mod lane;
 mod publication;
-pub(crate) use publication::inspect_publication;
+pub(crate) use publication::{inspect_publication, inspect_subscriptions};
 mod worker;
 
 use lane::Lane;

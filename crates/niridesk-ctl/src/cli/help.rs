@@ -26,7 +26,7 @@ SURFACES & 10 STUDIO DOMAINS:
   theme-toggle                          Flip Dark/Light theme polarity live (Mod+Alt+D)
   night-light-toggle                    Toggle Night Light warm filter live (Mod+Alt+N)
   mode <focus|gaming|presentation|eco|undo>
-                                        Apply a 1-click desktop scene mode or restore baseline
+                                        Review a scene or its undo in Studio before applying
   power                                 Open Tactile Power Overlay (Ctrl+Alt+Delete)
   surface <name> [open|close|toggle]    Control any named shell surface directly
   bar-toggle                            Toggle Spatial Rail auto-hide (Mod+J)
@@ -95,7 +95,7 @@ NiriDesk 原生桌面命令行控制器
   dnd                 切换勿扰模式
   theme-toggle        即时切换深浅色主题 (Mod+Alt+D)
   night-light-toggle  即时切换护眼夜览滤镜 (Mod+Alt+N)
-  mode                一键切换桌面场景模式或恢复先前状态
+  mode                在控制中心审阅场景或撤销内容，确认后生效
   power               打开电源会话菜单 (Ctrl+Alt+Delete)
   surface             按名称直接打开、关闭或切换浮层界面
   bar-toggle          切换 空间侧栏显示或自动隐藏 (Mod+J)

@@ -45,7 +45,11 @@ pub(super) fn command(guard: &mut ShellCoordinator, operation: PerformanceOp) {
         PerformanceOp::Set(mode, auto) => (mode, auto.unwrap_or(state.perf_auto)),
         PerformanceOp::Cycle => (state.perf_mode.next(), state.perf_auto),
         PerformanceOp::Auto(value) => (state.perf_mode, value.unwrap_or(!state.perf_auto)),
-        PerformanceOp::Review(_) | PerformanceOp::Reload => return,
+        PerformanceOp::Review(_)
+        | PerformanceOp::Scene { .. }
+        | PerformanceOp::SceneInspect
+        | PerformanceOp::SceneUndo { .. }
+        | PerformanceOp::Reload => return,
     };
     apply(
         guard,
@@ -58,6 +62,7 @@ pub(super) fn command(guard: &mut ShellCoordinator, operation: PerformanceOp) {
             mute_wallpaper: false,
         },
         announce,
+        false,
     );
 }
 
@@ -82,7 +87,12 @@ fn dnd_change(requested: &mut bool, owned: &mut bool, current: bool, next: bool)
     }
 }
 
-pub(super) fn apply(guard: &mut ShellCoordinator, outcome: PerfTransitionOutcome, announce: bool) {
+pub(super) fn apply(
+    guard: &mut ShellCoordinator,
+    outcome: PerfTransitionOutcome,
+    announce: bool,
+    preserve_quiet: bool,
+) {
     let mode = outcome.mode;
     let auto_enabled = outcome.auto_enabled;
     let state = &mut guard.model;
@@ -96,6 +106,12 @@ pub(super) fn apply(guard: &mut ShellCoordinator, outcome: PerfTransitionOutcome
             state.user_state.performance.work_mode = mode.as_slug().to_owned();
         }
     }
+    if preserve_quiet {
+        // The scene reviewed notifications separately. Entering or leaving
+        // Gaming cannot infer a new preference from its power transition.
+        state.perf_dnd_owned = false;
+        state.perf_dnd_requested = outcome.gaming_dnd;
+    }
     let dnd = dnd_change(
         &mut state.perf_dnd_requested,
         &mut state.perf_dnd_owned,
@@ -103,6 +119,7 @@ pub(super) fn apply(guard: &mut ShellCoordinator, outcome: PerfTransitionOutcome
         outcome.gaming_dnd,
     );
     if let Some(active) = dnd {
+        guard.scenes.quiet_changed();
         state.snapshot.dnd_enabled = active;
         if active {
             guard.toast.clear_all();

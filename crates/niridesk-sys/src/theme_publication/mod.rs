@@ -17,7 +17,6 @@ mod tests;
 
 use crate::AppearanceDocument;
 use files::Roots;
-use selection::Mode;
 use std::{io, path::Path};
 
 pub use review::Review;
@@ -86,6 +85,31 @@ pub fn update_followers(
     follow_in(&roots, source, &render, &known)
 }
 
+impl Selection {
+    /// Review at the saved output scale. A read-only summary and a real
+    /// update should agree even after moving Studio to another display.
+    /// Manual targets return immediately without reading the selected file.
+    pub fn review_following(
+        &self,
+        source: Option<&AppearanceDocument>,
+        render: impl Fn(&str, &Path, f64) -> Option<String>,
+        known: impl Fn(&str, &Path, f64, &str) -> bool,
+    ) -> Result<Option<Review>, Issue> {
+        if !self.follows() {
+            return Ok(None);
+        }
+        let scale = self
+            .record
+            .as_ref()
+            .map_or(1.0, |r| f64::from_bits(r.scale));
+        let review = self.review(source.ok_or(Issue::InvalidTheme)?, scale, render, known)?;
+        if review.paused() {
+            return Err(review.blocked().unwrap_or(Issue::Changed));
+        }
+        Ok(Some(review))
+    }
+}
+
 fn follow_in(
     roots: &Roots,
     source: &AppearanceDocument,
@@ -94,46 +118,18 @@ fn follow_in(
 ) -> Result<Report, Issue> {
     let mut report = Report::default();
     for &target in TARGETS {
-        let selection = match Selection::open_in(roots, target) {
-            Ok(s) if s.follows() => s,
-            Ok(_) => continue,
-            Err(_) => {
-                report.skipped += 1;
-                continue;
+        // This loop stays ordered. The next selector must observe any
+        // palette installed earlier in this same sweep.
+        let outcome = Selection::open_in(roots, target).and_then(|s| {
+            let Some(review) = s.review_following(Some(source), render, known)? else {
+                return Ok(false);
+            };
+            if !review.changed() {
+                return Ok(false);
             }
-        };
-        let scale = selection
-            .record
-            .as_ref()
-            .map_or(1.0, |r| f64::from_bits(r.scale));
-        let mode = selection.mode();
-        let outcome = selection
-            .review(source, scale, render, known)
-            .and_then(|review| {
-                if let Some(error) = review.blocked() {
-                    return Err(error);
-                }
-                // A preexisting subscription pauses on *any* intervening edit.
-                // Never create a missing file automatically, including the first
-                // legacy terminal update.
-                if (!review.tracked
-                    && (mode != Mode::Terminal
-                        || selection.record.is_some()
-                        || review.linked_path().is_some()))
-                    || review
-                        .current
-                        .image
-                        .as_ref()
-                        .is_none_or(|s| s.data.is_empty())
-                {
-                    return Err(Issue::Changed);
-                }
-                if !review.changed() {
-                    return Ok(false);
-                }
-                review.commit(mode, false)?;
-                Ok(true)
-            });
+            review.commit(s.mode(), false)?;
+            Ok(true)
+        });
         match outcome {
             Ok(true) => report.updated += 1,
             Ok(false) => {}

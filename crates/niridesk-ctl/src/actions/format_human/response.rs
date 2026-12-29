@@ -35,6 +35,20 @@ pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Durat
                 rtt.as_secs_f64() * 1000.0
             ),
         },
+        DaemonResponse::Ack { message } if message == "scene_review_requested" => {
+            niridesk_design::tr(
+                locale,
+                "已请求打开场景审阅。确认后才会修改设置。",
+                "Requested a scene review in Studio. Confirm there to change settings.",
+            )
+            .to_string()
+        }
+        DaemonResponse::SceneReview(_) => niridesk_design::tr(
+            locale,
+            "请在控制中心查看场景详情。",
+            "Review the scene details in Studio.",
+        )
+        .to_string(),
         DaemonResponse::Ack { message } => localize_ack_message(message, locale),
         DaemonResponse::SurfaceState { surface, visible } => {
             let name = localize_surface_name(surface, locale);

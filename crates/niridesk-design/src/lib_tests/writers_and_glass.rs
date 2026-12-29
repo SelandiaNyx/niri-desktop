@@ -1,7 +1,6 @@
 //! Cross-application theme writer round-trip and worst-case glass contrast tests (part 2).
 
 use std::cell::RefCell;
-use std::process::Command;
 use std::rc::Rc;
 
 use crate::*;
@@ -9,99 +8,90 @@ use crate::*;
 use super::GTK_CSS_TEST_LOCK;
 
 #[test]
-fn cross_app_9_ecosystem_writers_atomic_roundtrip_and_non_destructive_preservation() {
-    let sandbox = std::env::temp_dir().join(format!(
-        "niridesk-design-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let targets = ThemeTargetPaths::under_roots(sandbox.join("config"), sandbox.join("data"));
-
-    // Pre-seed user settings in `mpv.conf` and `btop.conf` to verify non-destructive preservation!
-    std::fs::create_dir_all(targets.mpv_conf.parent().unwrap()).unwrap();
-    std::fs::write(&targets.mpv_conf, "hwdec=vaapi\nvo=gpu-next\n").unwrap();
-    std::fs::create_dir_all(targets.btop_conf.parent().unwrap()).unwrap();
-    std::fs::write(
-        &targets.btop_conf,
-        "update_ms = 500\ncolor_theme = \"Default\"\n",
-    )
-    .unwrap();
-
-    let std_cfg = targets.fcitx5_classicui_conf.clone();
-    std::fs::create_dir_all(std_cfg.parent().unwrap()).unwrap();
-    std::fs::write(&std_cfg, "CustomUserOption=42\nTheme=OldTheme\n").unwrap();
-
-    let theme = find_preset("miku_blueprint").unwrap().resolve(
-        ColorMode::Dark,
-        EyeCareMode::Comfort,
-        false,
-    );
-
-    let written = write_cross_app_themes(&theme, &targets, 1.25).expect("atomic write ok");
-    assert_eq!(written.len(), 30);
-    for path in &written {
-        assert!(path.is_file(), "expected written file {}", path.display());
+fn cross_app_publications_target_only_the_selected_resource() {
+    use crate::writers::publication::Publication;
+    let preset = find_preset("miku_blueprint").unwrap();
+    let p = Publication {
+        dark: preset.resolve(ColorMode::Dark, EyeCareMode::Comfort, false),
+        light: preset.resolve(ColorMode::Light, EyeCareMode::Comfort, false),
+        flush_rail: false,
+        is_dark: true,
+        font_points: 14.0,
+    };
+    let cfg = std::path::Path::new("/example/niri-config");
+    let render = |name| p.render(name, cfg, 1.25).unwrap();
+    for path in [
+        "fcitx5/conf/classicui.conf",
+        "niridesk/shell.css",
+        "../gtk-3.0/settings.ini",
+    ] {
+        assert!(p.render(path, cfg, 1.25).is_none());
     }
-
-    let gtk3_ini = std::fs::read_to_string(&targets.gtk3_settings_ini).unwrap();
-    assert!(!gtk3_ini.contains("gtk-application-prefer-dark-theme"));
-    assert!(gtk3_ini.contains("gtk-theme-name=NiriDesk-Dark"));
-    assert!(gtk3_ini.contains("gtk-icon-theme-name=Papirus-Dark"));
-
-    let gtk4_ini = std::fs::read_to_string(&targets.gtk4_settings_ini).unwrap();
-    assert!(!gtk4_ini.contains("gtk-application-prefer-dark-theme"));
-    assert!(gtk4_ini.contains("gtk-icon-theme-name=Papirus-Dark"));
-
-    let classicui = std::fs::read_to_string(&targets.fcitx5_classicui_conf).unwrap();
-    assert_eq!(classicui, "CustomUserOption=42\nTheme=OldTheme\n");
-    assert!(!written.contains(&targets.fcitx5_classicui_conf));
-
-    let kdl = std::fs::read_to_string(&targets.niri_theme_kdl).unwrap();
+    for name in ["gtk-3.0/settings.ini", "gtk-4.0/settings.ini"] {
+        let ini = render(name);
+        assert!(!ini.contains("gtk-application-prefer-dark-theme"));
+        assert!(!ini.contains("gtk-theme-name="));
+        assert!(ini.contains("gtk-icon-theme-name=Papirus-Dark"));
+    }
+    let kdl = render("niri/theme/theme.kdl");
     assert!(kdl.contains("focus-ring {"));
     assert!(kdl.contains("niridesk-(deck|omniray|ai|notifications"));
 
-    let alacritty = std::fs::read_to_string(&targets.alacritty_toml).unwrap();
+    let alacritty = render("niri/theme/alacritty.toml");
     assert!(alacritty.contains("[colors.normal]"));
     assert!(alacritty.contains("[colors.bright]"));
 
-    let gtk3_dark = std::fs::read_to_string(&targets.gtk3_dark_theme_css).unwrap();
+    let gtk3_dark = render("themes/NiriDesk-Dark/gtk-3.0/gtk.css");
     assert!(gtk3_dark.contains("@define-color theme_bg_color"));
     assert!(gtk3_dark.contains("gtk-contained-dark.css"));
-    let gtk3_light = std::fs::read_to_string(&targets.gtk3_light_theme_css).unwrap();
+    let gtk3_light = render("themes/NiriDesk-Light/gtk-3.0/gtk.css");
     assert!(gtk3_light.contains("@define-color theme_bg_color"));
     assert!(gtk3_light.contains("gtk-contained.css"));
-    let gtk3_user = std::fs::read_to_string(&targets.gtk3_css).unwrap();
-    assert!(!gtk3_user.contains("@define-color theme_bg_color"));
-    let gtk4_user = std::fs::read_to_string(&targets.gtk4_css).unwrap();
+    let gtk3_user = render("gtk-3.0/gtk.css");
+    // A user style is now an explicit, individually reviewed override.
+    // Old empty markers still need to be recognized with byte precision.
+    assert_eq!(gtk3_user, generate_app_gtk_css(&p.dark, GtkVersion::Gtk3));
+    let prior = generate_clean_gtk3_user_css(&p.dark);
+    assert!(!prior.contains("@define-color theme_bg_color"));
+    assert!(Publication::known_generated(
+        "gtk-3.0/gtk.css",
+        cfg,
+        1.25,
+        &prior
+    ));
+    assert!(!Publication::known_generated(
+        "gtk-3.0/gtk.css",
+        cfg,
+        1.25,
+        &(prior + "\n")
+    ));
+    let gtk4_user = render("gtk-4.0/gtk.css");
     assert!(gtk4_user.contains("@define-color accent_bg_color"));
     assert!(gtk4_user.contains("@define-color window_bg_color"));
     assert!(find_gtk416_css_tokens(&gtk4_user).is_empty());
 
-    let kde = std::fs::read_to_string(&targets.kdeglobals).unwrap();
+    let kde = render("kdeglobals");
     assert!(kde.contains("[Colors:Selection]"));
     assert!(kde.contains("AccentColor="));
     assert!(kde.contains("widgetStyle=Fusion"));
     assert!(kde.contains("Theme=Papirus-Dark"));
 
-    let qt_conf = std::fs::read_to_string(&targets.qt6ct_conf).unwrap();
+    let qt_conf = render("qt6ct/qt6ct.conf");
     assert!(qt_conf.contains("style=Fusion"));
     assert!(qt_conf.contains("icon_theme=Papirus-Dark"));
 
-    let nvim_lua = std::fs::read_to_string(&targets.nvim_palette_lua).unwrap();
+    let nvim_lua = render("nvim/lua/niridesk_palette.lua");
     assert!(nvim_lua.contains("return {"));
     assert!(nvim_lua.contains("preset_id = \"miku_blueprint\""));
     assert!(nvim_lua.contains("transparent = true"));
 
-    let yazi_toml = std::fs::read_to_string(&targets.yazi_theme_toml).unwrap();
+    let yazi_toml = render("yazi/theme.toml");
     assert!(yazi_toml.contains("[flavor]"));
     assert!(yazi_toml.contains("[indicator]"));
     assert!(yazi_toml.contains("[filetype]"));
     assert!(!yazi_toml.contains("[icon]"));
 
-    let qt_scheme = std::fs::read_to_string(&targets.qt6ct_colors_conf).unwrap();
+    let qt_scheme = render("qt6ct/colors/niridesk.conf");
     assert!(qt_scheme.contains("[ColorScheme]"));
     let active_line = qt_scheme
         .lines()
@@ -113,61 +103,22 @@ fn cross_app_9_ecosystem_writers_atomic_roundtrip_and_non_destructive_preservati
         "Qt6 QPalette expects 22 roles"
     );
 
-    let btop_theme = std::fs::read_to_string(&targets.btop_theme).unwrap();
+    let btop_theme = render("btop/themes/niridesk.theme");
     assert!(btop_theme.contains("theme[cpu_mid]="));
-    let btop_conf = std::fs::read_to_string(&targets.btop_conf).unwrap();
-    assert!(btop_conf.contains("update_ms = 500"));
+    let btop_conf = render("btop/btop.conf");
     assert!(btop_conf.contains("color_theme = \"niridesk\""));
 
-    let cava = std::fs::read_to_string(&targets.cava_theme).unwrap();
+    let cava = render("cava/themes/niridesk");
     assert!(cava.contains("gradient_color_4 ="));
 
-    let mpv = std::fs::read_to_string(&targets.mpv_conf).unwrap();
+    let mpv = render("mpv/mpv.conf");
     assert!(mpv.contains("osd-selected-color="));
-    assert!(
-        mpv.contains("hwdec=vaapi") && mpv.contains("vo=gpu-next"),
-        "mpv writer must preserve user hardware decoding lines!"
-    );
-
-    let fish = std::fs::read_to_string(&targets.fish_theme).unwrap();
+    let fish = render("fish/conf.d/niridesk_theme.fish");
     assert!(fish.contains("set --global fish_color_command"));
-    if Command::new("fish")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-    {
-        let syntax_check = Command::new("fish")
-            .arg("--no-execute")
-            .arg(&targets.fish_theme)
-            .output()
-            .unwrap();
-        assert!(
-            syntax_check.status.success(),
-            "fish --no-execute failed: {}",
-            String::from_utf8_lossy(&syntax_check.stderr)
-        );
-    }
-
-    let fcitx_conf =
-        std::fs::read_to_string(targets.fcitx5_theme_dir.join("theme.conf")).unwrap();
-    assert!(fcitx_conf.contains("[InputPanel]"));
-    assert!(fcitx_conf.contains("ScaleWithDPI=True"));
-
-    // Verify symlink protection refuses writing through a symlink target.
-    let symlink_path = sandbox.join("symlink-theme.kdl");
-    std::os::unix::fs::symlink(&targets.niri_theme_kdl, &symlink_path).unwrap();
-    let mut bad_targets = targets.clone();
-    bad_targets.niri_theme_kdl = symlink_path;
-    assert!(matches!(
-        write_cross_app_themes(&theme, &bad_targets, 1.25),
-        Err(DesignWriteError::SymlinkRejected(_))
-    ));
-
-    let _ = std::fs::remove_dir_all(&sandbox);
 }
 
 #[test]
-fn all_18_presets_worst_case_glass_contrast_and_elevation_hierarchy() {
+fn all_presets_worst_case_glass_contrast_and_elevation_hierarchy() {
     for preset in all_presets() {
         for mode in ColorMode::ALL {
             let worst_wallpaper = if mode.is_dark() {
@@ -178,10 +129,10 @@ fn all_18_presets_worst_case_glass_contrast_and_elevation_hierarchy() {
 
             // 1. Default calibrated glass: ink >= 7.0 AAA and muted >= 4.5 AA over worst wallpaper!
             let default_t = preset.resolve(mode, EyeCareMode::Standard, false);
-            let comp_def = default_t.roles.surface_card.composite_over_srgb(
-                f64::from(default_t.elevation.rail_opacity),
-                worst_wallpaper,
-            );
+            let comp_def = default_t
+                .roles
+                .surface_card
+                .composite_over_srgb(f64::from(default_t.elevation.rail_opacity), worst_wallpaper);
             assert!(
                 default_t.roles.ink.contrast_ratio(comp_def) >= WCAG_AAA_NORMAL,
                 "{} {:?} default rail_opacity={:.2}: ink CR {:.2} < 7.0 over worst wallpaper",
@@ -259,7 +210,7 @@ fn all_18_presets_worst_case_glass_contrast_and_elevation_hierarchy() {
 }
 
 #[test]
-fn all_108_preset_mode_archetype_css_zero_warnings_and_polarity_tokens() {
+fn all_preset_mode_archetype_css_zero_warnings_and_polarity_tokens() {
     let mut count = 0usize;
     for preset in all_presets() {
         for mode in ColorMode::ALL {
@@ -285,11 +236,10 @@ fn all_108_preset_mode_archetype_css_zero_warnings_and_polarity_tokens() {
                         .unwrap_or_else(|| panic!("missing selector {selector}"));
                     let block = &css[start..];
                     let needle = "background-color: #";
-                    let pos = block.find(needle).unwrap_or_else(|| {
-                        panic!("missing background-color hex in {selector}")
-                    });
-                    Rgb::from_hex(&block[pos + needle.len() - 1..pos + needle.len() + 6])
-                        .unwrap()
+                    let pos = block
+                        .find(needle)
+                        .unwrap_or_else(|| panic!("missing background-color hex in {selector}"));
+                    Rgb::from_hex(&block[pos + needle.len() - 1..pos + needle.len() + 6]).unwrap()
                 };
                 let err_hover = extract_rule_bg("button.nd-action-btn.destructive:hover {");
                 let acc_active = extract_rule_bg("button.nd-action-btn.primary:active,");
@@ -316,10 +266,7 @@ fn all_108_preset_mode_archetype_css_zero_warnings_and_polarity_tokens() {
                 if profile == CornerProfile::SoftTactile {
                     assert_eq!(theme.geometry.accent_spine_px, 0);
                     assert!(
-                        !css.contains(&format!(
-                            "border-bottom: 2px solid {};",
-                            theme.roles.accent
-                        )),
+                        !css.contains(&format!("border-bottom: 2px solid {};", theme.roles.accent)),
                         "{} {:?}: SoftTactile leaked 2px bottom accent spine",
                         preset.id,
                         mode
@@ -400,8 +347,7 @@ fn writers_preserve_user_ini_sections_and_respect_unified_spine_radius() {
     assert!(!merged_kde.contains("ColorScheme=Old"));
     assert!(merged_kde.contains(",-1,5,400,0,0,0,0,0"));
 
-    let existing_qt =
-        "[Troubleshooting]\nforce_raster_widgets=0\n[Appearance]\nstyle=Windows\n";
+    let existing_qt = "[Troubleshooting]\nforce_raster_widgets=0\n[Appearance]\nstyle=Windows\n";
     let merged_qt = sync_qt6ct_conf(
         Some(existing_qt),
         &light,
@@ -417,9 +363,8 @@ fn writers_preserve_user_ini_sections_and_respect_unified_spine_radius() {
         flush_kdl.contains("match namespace=\"^niridesk-rail$\"\n    geometry-corner-radius 0")
     );
     assert!(
-        flush_kdl.contains(
-            "match namespace=\"^niridesk-rail-[a-z]+$\"\n    geometry-corner-radius 12"
-        )
+        flush_kdl
+            .contains("match namespace=\"^niridesk-rail-[a-z]+$\"\n    geometry-corner-radius 12")
     );
     assert!(flush_kdl.contains("architectural_crisp"));
 }

@@ -153,7 +153,7 @@ async fn passive_reads_and_stale_writes_never_contact_shell() {
     let dir = SocketWorkspace::new().unwrap();
     let socket = dir.join("daemon");
     let listener = UnixListener::bind(&socket).unwrap();
-    for action in [Action::Refresh, Action::Save] {
+    for action in [Action::Refresh, Action::External, Action::Save] {
         let root = dir.path().to_owned();
         let mut work = step(AppearanceDocument::open_in(&root).unwrap());
         work.action = action;
@@ -163,7 +163,7 @@ async fn passive_reads_and_stale_writes_never_contact_shell() {
         let outcome = run(work, socket.clone(), move || root).await;
         assert_eq!(
             outcome.status,
-            if action == Action::Refresh {
+            if matches!(action, Action::Refresh | Action::External) {
                 Status::Ready
             } else {
                 Status::Failed(ErrorKind::AlreadyExists)

@@ -200,8 +200,7 @@ pub fn generate_named_gtk4_theme_css(theme: &ResolvedTheme) -> String {
 
 /// Generate `~/.config/gtk-4.0/gtk.css` in the unified GTK 4.12+ / Libadwaita 1.5+
 /// `@define-color` solid-color dialect (zero `@media` / `:root` syntax, compatible across
-/// Ubuntu 24.04 / Debian 13 / Fedora / Arch; live polarity switching is driven by `gsettings`
-/// + `write_cross_app_themes`).
+/// distributions with the same ABI). This function has no desktop side effects.
 pub fn generate_adaptive_gtk4_user_css(
     active_theme: &ResolvedTheme,
     _opposite_theme: &ResolvedTheme,

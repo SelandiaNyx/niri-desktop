@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::contrast::Rgb;
 use crate::tokens::ResolvedTheme;
 
-use super::super::atomic_io::{
+use super::super::text::{
     escape_quoted_string, sanitize_comment_token, sanitize_ini_unquoted,
 };
 

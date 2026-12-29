@@ -93,7 +93,10 @@ pub(super) async fn run(
         Ok(Err(report)) => return report,
         Err(_) => return failed(ErrorKind::Other, None),
     };
-    if action == Action::Refresh {
+    // A reviewed external import authorizes a change to appearance.json
+    // alone. Publishing follower files or changing other programs here would
+    // commit unreviewed changes beyond the selected profile.
+    if matches!(action, Action::Refresh | Action::External) {
         return Outcome {
             document: Some(Arc::new(doc)),
             status: Status::Ready,

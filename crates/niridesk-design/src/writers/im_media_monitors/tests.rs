@@ -5,7 +5,7 @@
 //!   injection sanitization, managed-block framing, idempotency, and determinism with zero disk I/O,
 //!   zero hardcoded host paths, and zero `env::set_var` calls.
 //! - **Does NOT own**: Cross-app filesystem staging (`writers::tests`) or symlink rejection
-//!   (`writers::atomic_io::tests`).
+//!   (`writers::text::tests`).
 
 use super::btop_cava::{render_btop_theme, render_cava_theme, sync_btop_conf};
 use super::fcitx5::render_fcitx5_theme;
@@ -13,7 +13,7 @@ use super::mpv::{mpv_argb_quoted, render_mpv_conf, render_mpv_osc_conf};
 use crate::contrast::Rgb;
 use crate::presets::{all_presets, default_preset};
 use crate::tokens::{ColorMode, EyeCareMode, ResolvedTheme};
-use crate::writers::atomic_io::{DesignWriteError, MANAGED_BEGIN, MANAGED_END};
+use crate::writers::text::{DesignWriteError, MANAGED_BEGIN, MANAGED_END};
 
 type ThemeRenderer = fn(&ResolvedTheme) -> String;
 type ConfigKey = &'static str;
