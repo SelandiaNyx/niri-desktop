@@ -5,14 +5,13 @@
 
 use niridesk_design::{tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{CpuSiliconStatus, GpuHardwareDepthInfo, ScxSchedulerChoice, SystemOpsError};
+use niridesk_sys::{CpuSiliconStatus, GpuHardwareDepthInfo, ScxRuntimeStatus, SystemOpsError};
 
 use super::formatters::{
     MAX_SYSFS_DISPLAY_CHARS, MAX_TOAST_ERR_CHARS, effective_epp_for_ui, format_pcie_link_summary,
-    format_polkit_outcome_err, format_rebar_badge, format_scx_ops_short, localized_epp_label,
+    format_polkit_outcome_err, format_rebar_badge, localized_epp_label,
     localized_governor_label, localized_governor_label_for, pcie_speed_to_gen,
-    sanitize_display_text_bounded, sanitize_sysfs_display_token, scx_full_tooltip, scx_pill_label,
-    scx_short_label,
+    sanitize_display_text_bounded, sanitize_sysfs_display_token, scx_status,
 };
 use crate::domains::BadgeKind;
 
@@ -72,15 +71,16 @@ fn all_65_controls() -> impl Iterator<Item = char> {
 #[test]
 fn scx_and_silicon_copy_passes_strict_single_language_audit() {
     for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
-        for choice in ScxSchedulerChoice::ALL {
-            let pill = scx_pill_label(choice, loc);
-            assert_eq!(validate_single_language_copy(loc, pill), Ok(()));
-            let desc = choice.desc(loc.is_zh());
-            assert_eq!(validate_single_language_copy(loc, desc), Ok(()));
-            let tooltip = scx_full_tooltip(choice, loc);
-            assert_eq!(tooltip, format!("{pill} — {desc}"));
-            assert_eq!(validate_single_language_copy(loc, &tooltip), Ok(()));
-            assert!(!scx_short_label(choice).is_empty());
+        for state in [
+            ScxRuntimeStatus::Unknown,
+            ScxRuntimeStatus::NoInterface,
+            ScxRuntimeStatus::Disabled,
+            ScxRuntimeStatus::Transition,
+            ScxRuntimeStatus::Attached { ops: None, sequence: None },
+        ] {
+            let (_, label) = scx_status(&state, loc);
+            assert_eq!(validate_single_language_copy(loc, label), Ok(()));
+            assert!(!label.contains("EEVDF"));
         }
         for gov in [
             "performance",
@@ -111,23 +111,7 @@ fn scx_and_silicon_copy_passes_strict_single_language_audit() {
         }
 
         let static_strings = [
-            tr(
-                loc,
-                "sched_ext 内核调度与处理器硅基调控",
-                "sched_ext Kernel Scheduler & CPU Silicon Control",
-            ),
-            tr(
-                loc,
-                "实时切换 Linux sched_ext 调度器，并统一调节处理器调速器、EPP 能效偏好与睿频开关。",
-                "Switch live Linux sched_ext BPF schedulers and tune CPU scaling governor, EPP, and Turbo Boost via Polkit.",
-            ),
-            tr(
-                loc,
-                "sched_ext 内核调度器切换",
-                "Live sched_ext (scx) Kernel Scheduler",
-            ),
-            tr(loc, "scx.service 已自启", "scx.service Enabled"),
-            tr(loc, "scx.service 未自启", "scx.service Inactive"),
+            tr(loc, "内核调度与处理器性能", "Kernel scheduler and CPU performance"),
             tr(
                 loc,
                 "处理器调速器、EPP 与睿频加速",
@@ -287,35 +271,10 @@ fn effective_epp_for_ui_resolves_performance_governor_lock_safely() {
 }
 
 #[test]
-fn format_scx_ops_short_handles_versions_prefixes_and_hostile_input() {
-    assert_eq!(
-        format_scx_ops_short("lavd_1.2.3\u{2066}\u{0007}\u{200B}_x86_64"),
-        "scx_lavd 1.2.3"
-    );
-    // `parts[0] == "scx"` requires an exact underscore/end boundary, so `"scxfoo_1.0.2"` is
-    // prefixed consistently with other unprefixed scheduler names.
-    assert_eq!(
-        format_scx_ops_short("scx_rusty_1.0.2_x86_64_unknown_linux_gnu"),
-        "scx_rusty_1.0.2_x86_64_unknown_linux_gnu"
-    );
-    assert_eq!(
-        format_scx_ops_short("scxfoo_1.0.2_x86_64"),
-        "scx_scxfoo 1.0.2"
-    );
-    assert_eq!(format_scx_ops_short("bpfland_git_abc"), "bpfland_git_abc");
-    assert_eq!(format_scx_ops_short("custom"), "custom");
-    assert_eq!(format_scx_ops_short(""), "");
-    assert_eq!(format_scx_ops_short("\u{202E}\u{200B}\x07\r\n"), "");
-    // Empty `parts[0]` (leading underscore before a digit) stays raw instead of `"scx_ 1.2.3"`.
-    assert_eq!(format_scx_ops_short("_1.2.3"), "_1.2.3");
-
-    let long_ops = format!("lavd_1.0_{}", "a".repeat(MAX_SYSFS_DISPLAY_CHARS + 10));
-    assert_eq!(format_scx_ops_short(&long_ops), "scx_lavd 1.0");
-    let long_single = "z".repeat(MAX_SYSFS_DISPLAY_CHARS + 10);
-    assert_eq!(
-        format_scx_ops_short(&long_single).chars().count(),
-        MAX_SYSFS_DISPLAY_CHARS
-    );
+fn kernel_ops_never_invent_a_program_name_or_fabricate_a_version() {
+    for name in ["lavd_1.2.3_x86_64", "scx_custom_42", "custom", "scx_eevdf"] {
+        assert_eq!(sanitize_sysfs_display_token(name), name);
+    }
 }
 
 #[test]

@@ -56,10 +56,12 @@ pub fn write_staged_polkit_file(content: &[u8]) -> Result<StagedPolkitFile, Syst
                     let _ = fs::remove_dir_all(&stage_dir);
                     return Err(SystemOpsError::Io(e));
                 }
-                return Ok(StagedPolkitFile {
+                let staged = StagedPolkitFile {
                     stage_dir,
                     file_path,
-                });
+                };
+                super::validate_staged_polkit_file(&staged.file_path)?;
+                return Ok(staged);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(SystemOpsError::Io(e)),

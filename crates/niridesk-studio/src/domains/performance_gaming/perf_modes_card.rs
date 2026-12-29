@@ -70,39 +70,12 @@ pub(super) fn build_perf_modes_card(
     );
 
     let gs = &initial.gaming_sched;
-    let sched_txt = match loc {
-        UiLocale::ZhCn => format!(
-            "sched_ext：{} · GameMode：{}",
-            if gs.scx_scheds_installed {
-                "已安装"
-            } else {
-                "标准内核调度"
-            },
-            if gs.gamemoded_active {
-                "运行中"
-            } else if gs.gamemoded_installed {
-                "就绪"
-            } else {
-                "未安装"
-            }
-        ),
-        UiLocale::EnUs => format!(
-            "sched_ext: {} · GameMode: {}",
-            if gs.scx_scheds_installed {
-                "Installed"
-            } else {
-                "CFS/EEVDF"
-            },
-            if gs.gamemoded_active {
-                "Active"
-            } else if gs.gamemoded_installed {
-                "Ready"
-            } else {
-                "Optional"
-            }
-        ),
+    let sched_txt = match gs.gamemoderun_available {
+        Some(true) => tr(loc, "游戏模式启动器可用", "GameMode wrapper available"),
+        Some(false) => tr(loc, "未找到游戏模式启动器", "GameMode wrapper unavailable"),
+        None => tr(loc, "游戏模式启动器未核实", "GameMode wrapper unverified"),
     };
-    let sched_badge = gtk4::Label::new(Some(&sched_txt));
+    let sched_badge = gtk4::Label::new(Some(sched_txt));
     sched_badge.add_css_class("nd-badge");
 
     let auto_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);

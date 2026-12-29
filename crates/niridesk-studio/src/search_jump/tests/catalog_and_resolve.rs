@@ -82,6 +82,8 @@ fn jump_catalog_covers_wave9_and_10_controls_cleanly() {
         ("greeter wallpaper", "appearance-user-account"),
         ("内核调度 睿频", "perf-scx-silicon"),
         ("sched_ext eevdf", "perf-scx-silicon"),
+        ("scx_loader scx_cosmos", "perf-scx-silicon"),
+        ("调度预设 撤销", "perf-scx-silicon"),
         ("温度 风扇 传感器", "perf-hwmon-matrix"),
         ("hwmon rpm", "perf-hwmon-matrix"),
         ("USB防断连 电池充电上限", "perf-usb-power"),

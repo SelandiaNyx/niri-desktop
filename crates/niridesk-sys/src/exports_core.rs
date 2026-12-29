@@ -47,17 +47,16 @@ pub use crate::db::{
 pub use crate::deep_kernel::{
     BootChange, BootEvidenceIssue, BootIssue, BootKernelStatus, BootMenu, BootProbePaths,
     BootloaderKind, CpuSiliconStatus, GpuHardwareDepthInfo, GrubSelection,
-    InstalledKernelEntry, ScxRuntimeStatus, ScxSchedulerChoice, build_cpu_epp_polkit_args,
+    InstalledKernelEntry, ScxRuntimeStatus, build_cpu_epp_polkit_args,
     build_cpu_epp_polkit_args_for_status, build_cpu_governor_polkit_args,
-    build_cpu_turbo_polkit_args_for, build_scx_switch_polkit_args,
+    build_cpu_turbo_polkit_args_for,
     build_snapper_create_polkit_args, create_snapper_snapshot_via_polkit, parse_pci_resource_rebar,
-    parse_scx_active_choice, probe_boot_and_kernels,
+    probe_boot_and_kernels,
     probe_boot_and_kernels_in, probe_cpu_silicon, probe_cpu_silicon_in, probe_gpu_hardware_depth,
     probe_gpu_hardware_depth_from, probe_scx_runtime, probe_scx_runtime_in, read_boot_menu,
-    render_etc_default_scx,
     scan_vaapi_drivers_in, scan_vulkan_icds_in, set_cpu_epp_via_polkit,
     set_cpu_governor_via_polkit, set_cpu_turbo_via_polkit,
-    switch_scx_scheduler_via_polkit, validate_cpu_policy_token, wait_for_scx_transition_in,
+    validate_cpu_policy_token,
 };
 pub use crate::device_tree::{
     APP_LAUNCH_PROFILES_FILENAME, AppLaunchProfile, DiagnosticGpuSummary,

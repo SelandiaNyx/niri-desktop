@@ -17,7 +17,7 @@ use niridesk_config::{
     history::{self, Receipt},
     login_power,
     pacman::{self, MirrorIssue, PackageSource, SourceIssue},
-    proof,
+    proof, scx,
 };
 
 use super::{
@@ -38,6 +38,7 @@ pub(super) struct Baseline {
     pub environment: Option<Environment>,
     pub bluetooth: Option<bluez::Service>,
     pub login: Option<login_power::Context>,
+    pub scx: Option<scx::Context>,
     pub package_source: Option<Result<PackageSource, SourceIssue>>,
     pub undo: Option<Receipt>,
     pub scope: String,
@@ -104,6 +105,7 @@ impl ConfigDocument {
             || old.environment != now.environment
             || old.bluetooth != now.bluetooth
             || old.login != now.login
+            || old.scx != now.scx
             || old.package_source != now.package_source
         {
             return Err(changed());
@@ -173,6 +175,9 @@ impl ConfigFilesManager {
     pub(super) fn open_reviewed(&self, id: &str) -> Result<ConfigDocument, SystemOpsError> {
         if id == SystemTarget::BluezExperimental.id() {
             self.open_entry(super::bluez_experimental::entry(self))
+        } else if let Some(backend) = SystemTarget::from_id(id).and_then(scx::Backend::from_target)
+        {
+            self.open_entry(super::scx_policy::entry(self, backend))
         } else if id == SystemTarget::LoginPower.id() {
             self.open_entry(super::login_power::entry(self))
         } else {
@@ -204,6 +209,9 @@ impl ConfigFilesManager {
                 }
                 Err(_) => return Err(denied()),
             }
+        } else if let Some(backend) = location.target.and_then(scx::Backend::from_target) {
+            let (etc, gid) = self.package_root()?;
+            Some(scx::read_public(&etc, gid, backend)?)
         } else if location.target == Some(SystemTarget::LoginPower) {
             let (etc, gid) = self.package_root()?;
             login_power::read_public(&etc, gid)?
@@ -246,7 +254,13 @@ impl ConfigFilesManager {
         let login = (location.target == Some(SystemTarget::LoginPower))
             .then(|| self.login_sources(image.as_ref()))
             .transpose()?;
+        let scx = location
+            .target
+            .and_then(scx::Backend::from_target)
+            .map(|backend| self.scx_sources(backend, image.as_ref().ok_or(ErrorKind::InvalidData)?))
+            .transpose()?;
         let version = match (&package_source, &image) {
+            (_, Some(file)) if let Some(context) = &scx => context.version(file),
             _ if let Some(policy) = &login => policy.version(image.as_ref()),
             (Some(Ok(source)), Some(file)) => source.version(file),
             (_, Some(file)) if let Some(service) = &bluetooth => service.version(file),
@@ -297,6 +311,7 @@ impl ConfigFilesManager {
                             .target
                             .filter(|t| {
                                 t.is_package()
+                                    || scx::Backend::from_target(*t).is_some()
                                     || matches!(
                                         t,
                                         SystemTarget::BluezExperimental | SystemTarget::LoginPower
@@ -322,6 +337,7 @@ impl ConfigFilesManager {
             package_source,
             bluetooth,
             login,
+            scx,
             undo,
             scope,
             version,

@@ -23,11 +23,11 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
     StaticCardSpec {
         tab: StudioTab::PerformanceGaming,
         card_id: "perf-scx-silicon",
-        zh: "sched_ext 内核调度器与 CPU 睿频调速",
-        en: "sched_ext Kernel Scheduler & CPU Silicon Control",
-        sub_zh: "切换 EEVDF 与 scx_lavd / scx_bpfland / scx_rusty / scx_flash 调度器，调节 CPU 调速器、EPP 与睿频",
-        sub_en: "Switch EEVDF and sched_ext (scx) BPF schedulers, CPU governor, EPP, and Turbo Boost",
-        kw: "sched_ext scx eevdf scx_lavd scx_bpfland scx_rusty scx_flash cpu governor epp turbo boost 内核调度 睿频 调速器 调度器",
+        zh: "内核调度与处理器性能",
+        en: "Kernel scheduler and CPU performance",
+        sub_zh: "核对扩展调度状态，预览、保存或撤销调度预设，调节处理器调速与睿频",
+        sub_en: "Check sched_ext, review, save or undo defaults, and adjust CPU frequency and boost",
+        kw: "sched_ext scx scx_loader scx_loader.toml scx.service eevdf scx_eevdf scx_cosmos scx_cake scx_lavd scx_bpfland scx_rusty scx_flash cpu governor epp turbo boost 内核调度 睿频 调速器 调度器 调度预设 撤销",
     },
     StaticCardSpec {
         tab: StudioTab::PerformanceGaming,

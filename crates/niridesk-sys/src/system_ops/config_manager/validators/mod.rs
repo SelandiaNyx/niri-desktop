@@ -18,5 +18,7 @@ pub use diff::generate_unified_diff;
 pub(crate) use env_and_kernel::{
     validate_proxy_env_dropin_text, validate_staged_polkit_file, validate_user_env_dropin_text,
 };
-pub(crate) use structured::{validate_ini_or_conf_text, validate_jsonc_text};
+#[cfg(test)]
+pub(crate) use structured::validate_ini_or_conf_text;
+pub(crate) use structured::validate_jsonc_text;
 pub(super) use structured::{validate_spa_json_text, validate_toml_or_ini};

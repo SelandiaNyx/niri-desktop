@@ -2,11 +2,8 @@
 //! The legacy text transformer operates on caller-provided text only. Live CPU
 //! scheduling is isolated in waydroid_cpu and never writes LXC or service files.
 
-use super::sanitize_single_line_text;
+use crate::deep_kernel::{ScxRuntimeStatus, probe_scx_runtime};
 use crate::system_ops::command_in_path;
-use crate::system_ops::storage_and_packages::systemctl_is_active;
-use serde::{Deserialize, Serialize};
-use std::path::Path;
 
 /// Return `true` if `desktop_id` is the top-level Waydroid container entry (`Waydroid.desktop`).
 pub fn is_waydroid_container_desktop_id(desktop_id: &str) -> bool {
@@ -99,47 +96,19 @@ pub fn read_waydroid_effective_cpuset() -> Option<String> {
     ))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GamingSchedulerStatus {
-    pub scx_kernel_supported: bool,
-    pub scx_state: String,
-    pub scx_active_ops: Option<String>,
-    pub scx_scheds_installed: bool,
-    pub gamemoded_installed: bool,
-    pub gamemoded_active: bool,
+    pub scx: ScxRuntimeStatus,
+    pub gamemoderun_available: Option<bool>,
 }
 
-/// Probe Linux `sched_ext` (`scx-scheds`) and Feral `gamemoded` status without privilege escalation.
+/// Match the launcher's wrapper lookup. Presence on PATH does not imply a
+/// running GameMode daemon. Never query systemd or activate a session service.
 pub async fn probe_scx_and_gamemode() -> GamingSchedulerStatus {
-    let scx_state_path = Path::new("/sys/kernel/sched_ext/state");
-    let scx_kernel_supported = scx_state_path.exists();
-    let scx_state = crate::fs_safe::read_string_bounded_strict(scx_state_path, 4 * 1024, false)
-        .map(|s| sanitize_single_line_text(s.trim(), 128))
-        .unwrap_or_else(|_| "unavailable".to_string());
-    let scx_active_ops = crate::fs_safe::read_string_bounded_strict(
-        Path::new("/sys/kernel/sched_ext/root/ops"),
-        4 * 1024,
-        false,
-    )
-    .ok()
-    .map(|s| sanitize_single_line_text(s.trim(), 128))
-    .filter(|s| !s.is_empty());
-    let scx_scheds_installed = command_in_path("scx_lavd")
-        || command_in_path("scx_bpfland")
-        || command_in_path("scx_rusty");
-    let gamemoded_installed = command_in_path("gamemoded");
-    let gamemoded_active = if gamemoded_installed && command_in_path("systemctl") {
-        systemctl_is_active("gamemoded.service", true).await
-    } else {
-        false
-    };
-
-    GamingSchedulerStatus {
-        scx_kernel_supported,
-        scx_state,
-        scx_active_ops,
-        scx_scheds_installed,
-        gamemoded_installed,
-        gamemoded_active,
-    }
+    tokio::task::spawn_blocking(|| GamingSchedulerStatus {
+        scx: probe_scx_runtime(),
+        gamemoderun_available: Some(command_in_path("gamemoderun")),
+    })
+    .await
+    .unwrap_or_default()
 }

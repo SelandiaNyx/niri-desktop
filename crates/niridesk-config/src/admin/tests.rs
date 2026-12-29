@@ -12,6 +12,7 @@ fn only_a_canonical_unprivileged_actor() {
 mod bluez;
 mod login_power;
 mod pacman_options;
+mod scx;
 use super::install::Install;
 use niridesk_config::{
     SystemTarget as Target,

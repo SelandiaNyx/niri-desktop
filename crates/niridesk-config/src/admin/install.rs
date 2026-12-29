@@ -14,6 +14,7 @@ use niridesk_config::{
     login_power,
     pacman::{PackageSource, read_public},
     proof::{self, Operation, Request},
+    scx,
 };
 use niridesk_fs::transaction::{Directory, Snapshot, Stamp};
 
@@ -95,6 +96,10 @@ impl Install<'_> {
     }
 
     pub(super) fn current(&self, target: SystemTarget) -> io::Result<Option<Snapshot>> {
+        if let Some(backend) = scx::Backend::from_target(target) {
+            return scx::read_public(&self.etc, rustix::process::getegid().as_raw(), backend)
+                .map(Some);
+        }
         if target == SystemTarget::LoginPower {
             return login_power::read_public(&self.etc, rustix::process::getegid().as_raw());
         }
@@ -169,12 +174,12 @@ impl Install<'_> {
         actor: u32,
         body: Option<String>,
         observe: &dyn Fn(&Stamp) -> io::Result<bluez::Service>,
-        #[cfg(test)] login_root: &Path,
+        #[cfg(test)] policy_root: &Path,
     ) -> io::Result<String> {
         // The production binary has no alternate configuration root. A
         // generic test fixture must not accidentally read the host either.
         #[cfg(not(test))]
-        let login_root = Path::new("/");
+        let policy_root = Path::new("/");
         let target = req.target;
         let scope = target.id();
         let limit = target.limit();
@@ -186,6 +191,7 @@ impl Install<'_> {
         let group = match target {
             SystemTarget::Blacklist | SystemTarget::ModulesLoad => Some("kernel"),
             t if t.is_package() => Some("pacman"),
+            t if scx::Backend::from_target(t).is_some() => Some("sched-ext"),
             _ => None,
         }
         .map(|name| self.state.child(OsStr::new(name), true, true))
@@ -222,17 +228,34 @@ impl Install<'_> {
                 return Ok(None);
             }
             login_power::Context::inspect(
-                login_root,
+                policy_root,
                 niridesk_fs::effective_uid(),
                 rustix::process::getegid().as_raw(),
                 image,
             )
             .map(Some)
         };
+        let scheduler = |image: Option<&Snapshot>| -> io::Result<Option<scx::Context>> {
+            let Some(backend) = scx::Backend::from_target(target) else {
+                return Ok(None);
+            };
+            scx::Context::inspect(
+                policy_root,
+                niridesk_fs::effective_uid(),
+                rustix::process::getegid().as_raw(),
+                backend,
+                image.ok_or_else(invalid)?,
+            )
+            .map(Some)
+        };
+        let scx = scheduler(current.as_ref())?;
         let login = policy(current.as_ref())?;
         let bluez = service(current.as_ref())?;
         let source = consumer(current.as_ref())?;
         let version = |image: Option<&Snapshot>| -> io::Result<String> {
+            if let Some(ctx) = &scx {
+                return Ok(ctx.version(image.ok_or_else(invalid)?));
+            }
             if let Some(ctx) = &login {
                 return Ok(ctx.version(image));
             }
@@ -261,6 +284,10 @@ impl Install<'_> {
             ctx.check(original, desired, req.operation)
                 .map_err(|_| invalid())?;
         }
+        if let Some(ctx) = &scx {
+            ctx.check(original, desired, req.operation)
+                .map_err(|_| invalid())?;
+        }
         // Re-commenting a field is only allowed via the authenticated
         // inverse of the template->enabled operation, never a raw Save.
         if bluez.is_some()
@@ -271,12 +298,16 @@ impl Install<'_> {
         }
         let desired = desired.map(str::to_owned);
         let journal = history.prepare(req.operation, &req.nonce, original)?;
-        let parent = self.parent(target, desired.is_some() && bluez.is_none())?;
+        let parent = self.parent(
+            target,
+            desired.is_some() && bluez.is_none() && scx.is_none(),
+        )?;
         let guard = parent.lock()?;
         self.module_guard(target, original, desired.as_deref())?;
         if consumer(current.as_ref())? != source
             || service(current.as_ref())? != bluez
             || policy(current.as_ref())? != login
+            || scheduler(current.as_ref())? != scx
         {
             return Err(changed());
         }
@@ -296,6 +327,7 @@ impl Install<'_> {
                     || consumer(value)? != source
                     || service(value)? != bluez
                     || policy(value)? != login
+                    || scheduler(value)? != scx
                 {
                     return Err(changed());
                 }

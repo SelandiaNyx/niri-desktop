@@ -1,6 +1,6 @@
 //! Zero-spawn `/proc` process & DRM GPU task sampler, per-app GPU/CPU routing preferences,
 //! universal `x86_64` CPU topology classification, per-thread `sched_setaffinity`, Waydroid LXC
-//! cgroup v2 `cpuset` pinning, `sched_ext`/`gamemoded` probing, and MangoHud 4-preset manager.
+//! cgroup v2 `cpuset` pinning, `sched_ext` and GameMode wrapper probing, and MangoHud 4-preset manager.
 //!
 //! - **What this file owns**: Thin facade declaring submodules and re-exporting the full public API.
 //! - **Managed paths & APIs**: `/proc/<pid>/*`, `/sys/devices/system/cpu`, `/sys/kernel/sched_ext`,

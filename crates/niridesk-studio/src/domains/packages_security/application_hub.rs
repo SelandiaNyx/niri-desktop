@@ -50,7 +50,7 @@ impl ApplicationHub {
         let shared = AppControlShared {
             scans: Rc::default(),
             tools: LaunchTools {
-                gamemode: initial.gaming_sched.gamemoded_installed,
+                gamemode: initial.gaming_sched.gamemoderun_available == Some(true),
                 mangohud: initial.mangohud.installed,
             },
             library: runtime.applications.clone(),

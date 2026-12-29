@@ -1,12 +1,10 @@
 //! Unit tests for `niridesk_sys::deep_kernel`.
 
-use super::*;
 use super::bootloader_snapper::*;
 use super::cpu_power::*;
 use super::pcie_rebar::*;
-use super::scx_sched::*;
 use crate::hardware::GpuDeviceInfo;
-use crate::system_ops::write_staged_polkit_file;
+use std::fs;
 use std::env;
 use std::path::PathBuf;
 
@@ -20,91 +18,6 @@ use std::path::PathBuf;
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
-    }
-
-    #[test]
-    fn scx_choice_parsing_rendering_and_polkit_args() {
-        assert_eq!(
-            parse_scx_active_choice("lavd_1.1.5_x86_64_unknown_linux_gnu"),
-            ScxSchedulerChoice::ScxLavd
-        );
-        assert_eq!(
-            parse_scx_active_choice("bpfland_1.0.14"),
-            ScxSchedulerChoice::ScxBpfland
-        );
-        assert_eq!(parse_scx_active_choice("rusty"), ScxSchedulerChoice::ScxRusty);
-        assert_eq!(parse_scx_active_choice("flash_0.9"), ScxSchedulerChoice::ScxFlash);
-        assert_eq!(parse_scx_active_choice(""), ScxSchedulerChoice::DefaultEevdf);
-
-        for choice in ScxSchedulerChoice::ALL {
-            assert!(!choice.slug().is_empty());
-            assert_eq!(ScxSchedulerChoice::from_slug(choice.slug()), Some(choice));
-            assert!(!choice.label(true).is_empty());
-            assert!(!choice.label(false).is_empty());
-            assert!(!choice.desc(true).is_empty());
-            assert!(!choice.desc(false).is_empty());
-        }
-
-        let sample = "\
-# Configuration for scx.service
-SCX_SCHEDULER=scx_lavd
-# Optional flags
-SCX_FLAGS='-s 700 -S'
-";
-        let switched = render_etc_default_scx(sample, ScxSchedulerChoice::ScxBpfland);
-        assert!(switched.contains("SCX_SCHEDULER=scx_bpfland\n"));
-        assert!(switched.contains("SCX_FLAGS='-s 700 -S'\n"));
-        assert!(switched.contains("# Optional flags\n"));
-
-        let commented_input = "# SCX_SCHEDULER=scx_rusty\nSCX_FLAGS='--autopilot'\n";
-        let uncommented = render_etc_default_scx(commented_input, ScxSchedulerChoice::ScxFlash);
-        assert!(uncommented.contains("SCX_SCHEDULER=scx_flash\n"));
-        assert!(uncommented.contains("SCX_FLAGS='--autopilot'\n"));
-
-        let disabled = render_etc_default_scx(&switched, ScxSchedulerChoice::DefaultEevdf);
-        assert!(disabled.contains("# SCX_SCHEDULER=scx_bpfland\n"));
-
-        let tmp = unique_tmp_dir("scx");
-        let scx_root = tmp.join("sched_ext");
-        fs::create_dir_all(scx_root.join("root")).unwrap();
-        fs::write(scx_root.join("state"), "enabled\n").unwrap();
-        fs::write(scx_root.join("root/ops"), "lavd_1.1.5_x86_64_unknown_linux_gnu\n").unwrap();
-
-        let bin_dir = tmp.join("bin");
-        fs::create_dir_all(&bin_dir).unwrap();
-        for b in ["scx_lavd", "scx_flash"] {
-            let p = bin_dir.join(b);
-            fs::write(&p, "#!/bin/sh\n").unwrap();
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let status = probe_scx_runtime_in(&scx_root, &[&bin_dir], true);
-        assert!(status.kernel_supported);
-        assert_eq!(status.state, "enabled");
-        assert_eq!(status.active_choice, ScxSchedulerChoice::ScxLavd);
-        assert!(status.scx_service_enabled);
-        assert!(status.installed_schedulers.contains(&ScxSchedulerChoice::DefaultEevdf));
-        assert!(status.installed_schedulers.contains(&ScxSchedulerChoice::ScxLavd));
-        assert!(status.installed_schedulers.contains(&ScxSchedulerChoice::ScxFlash));
-        assert!(!status.installed_schedulers.contains(&ScxSchedulerChoice::ScxRusty));
-
-        let eevdf_args =
-            build_scx_switch_polkit_args(None, ScxSchedulerChoice::DefaultEevdf, "scx.service")
-                .unwrap();
-        assert_eq!(eevdf_args, vec!["systemctl", "disable", "--now", "scx.service"]);
-
-        let staged = write_staged_polkit_file(switched.as_bytes()).unwrap();
-        let lavd_args = build_scx_switch_polkit_args(
-            Some(&staged.file_path),
-            ScxSchedulerChoice::ScxBpfland,
-            "scx.service",
-        )
-        .unwrap();
-        assert_eq!(lavd_args[0], "/usr/bin/sh");
-        assert!(lavd_args[2].contains("systemctl is-enabled --quiet \"$2\""));
-        assert!(lavd_args[2].contains("systemctl disable \"$2\""));
-        assert_eq!(lavd_args.last().map(String::as_str), Some("scx.service"));
-
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -212,21 +125,6 @@ SCX_FLAGS='-s 700 -S'
             build_cpu_epp_polkit_args_for_status("performance", &locked_status).unwrap();
         assert!(!switched_perf);
 
-        // `wait_for_scx_transition_in` verifies immediate match for both enabled and EEVDF states.
-        let scx_sim = tmp.join("scx_wait");
-        fs::create_dir_all(scx_sim.join("root")).unwrap();
-        fs::write(scx_sim.join("state"), "enabled\n").unwrap();
-        fs::write(scx_sim.join("root/ops"), "lavd_1.1.5_x86_64\n").unwrap();
-        assert!(wait_for_scx_transition_in(
-            &scx_sim,
-            ScxSchedulerChoice::ScxLavd,
-            Duration::from_millis(200),
-        ));
-        assert!(!wait_for_scx_transition_in(
-            &scx_sim,
-            ScxSchedulerChoice::ScxBpfland,
-            Duration::from_millis(50),
-        ));
         assert!(build_cpu_epp_polkit_args("bad-epp", &intel_status.available_epps).is_err());
         let bidi_gov_err =
             build_cpu_governor_polkit_args("bad\u{202E}\x07gov", &intel_status.available_governors)
@@ -468,17 +366,22 @@ SCX_FLAGS='-s 700 -S'
     }
 
     #[test]
-    fn probes_live_host_kernel_silicon_gpu_readonly() {
-        let scx = probe_scx_runtime();
-        assert!(!scx.state.is_empty());
-        assert!(scx.installed_schedulers.contains(&ScxSchedulerChoice::DefaultEevdf));
-
-        let cpu = probe_cpu_silicon();
-        assert!(!cpu.governor.is_empty());
-
-        let gpus = probe_gpu_hardware_depth();
-        for g in &gpus {
-            assert!(!g.pci_bdf.is_empty());
+    fn sparse_policy_ids_and_vanishing_devices_need_no_cpu_zero_or_drm() {
+        let tmp = unique_tmp_dir("sparse");
+        assert!(probe_gpu_hardware_depth_from(&[], &tmp, &tmp, &tmp, false).is_empty());
+        let absent = probe_cpu_silicon_in(&tmp);
+        assert!(absent.available_governors.is_empty());
+        assert!(!absent.turbo_supported);
+        for (id, mhz) in [(37, 1200), (6, 1800)] {
+            let dir = tmp.join(format!("cpufreq/policy{id}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("scaling_cur_freq"), (mhz * 1000).to_string()).unwrap();
+            fs::write(dir.join("scaling_governor"), "schedutil\n").unwrap();
         }
-
+        let status = probe_cpu_silicon_in(&tmp);
+        assert_eq!(status.governor, "schedutil");
+        assert_eq!(status.cur_avg_mhz, 1500);
+        fs::remove_dir_all(tmp.join("cpufreq/policy6")).unwrap();
+        assert_eq!(probe_cpu_silicon_in(&tmp).cur_avg_mhz, 1200);
+        fs::remove_dir_all(tmp).unwrap();
     }

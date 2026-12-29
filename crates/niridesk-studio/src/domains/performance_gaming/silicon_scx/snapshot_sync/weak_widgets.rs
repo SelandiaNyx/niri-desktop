@@ -3,22 +3,14 @@
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::ScxSchedulerChoice;
 
-use crate::domains::WeakSegmentedControl;
 use crate::domains::performance_gaming::silicon_scx::formatters::sanitize_sysfs_display_token;
 use crate::domains::performance_gaming::silicon_scx::scx_card_widgets::SiliconCardWidgets;
 
 #[derive(Clone)]
 pub(super) struct WeakSiliconWidgets {
     pub scx_badge: glib::WeakRef<gtk4::Label>,
-    pub scx_service_badge: glib::WeakRef<gtk4::Label>,
     pub scx_ops_badge: glib::WeakRef<gtk4::Label>,
-    pub scx_seg: WeakSegmentedControl<ScxSchedulerChoice>,
-    pub scx_desc_lbl: glib::WeakRef<gtk4::Label>,
-    pub scx_hint_row: glib::WeakRef<gtk4::Box>,
-    pub scx_hint_lbl: glib::WeakRef<gtk4::Label>,
-    pub scx_install_btn: glib::WeakRef<gtk4::Button>,
     pub cpu_freq_badge: glib::WeakRef<gtk4::Label>,
     pub cpu_driver_badge: glib::WeakRef<gtk4::Label>,
     pub cpu_model_val: glib::WeakRef<gtk4::Label>,
@@ -36,13 +28,7 @@ pub(super) struct WeakSiliconWidgets {
 
 pub(super) struct LiveSiliconWidgets {
     pub scx_badge: gtk4::Label,
-    pub scx_service_badge: gtk4::Label,
     pub scx_ops_badge: gtk4::Label,
-    pub scx_seg: WeakSegmentedControl<ScxSchedulerChoice>,
-    pub scx_desc_lbl: gtk4::Label,
-    pub scx_hint_row: gtk4::Box,
-    pub scx_hint_lbl: gtk4::Label,
-    pub scx_install_btn: gtk4::Button,
     pub cpu_freq_badge: gtk4::Label,
     pub cpu_driver_badge: gtk4::Label,
     pub cpu_model_val: gtk4::Label,
@@ -61,13 +47,7 @@ impl WeakSiliconWidgets {
     pub(super) fn from_widgets(w: &SiliconCardWidgets) -> Self {
         Self {
             scx_badge: w.scx_badge.downgrade(),
-            scx_service_badge: w.scx_service_badge.downgrade(),
             scx_ops_badge: w.scx_ops_badge.downgrade(),
-            scx_seg: w.scx_seg.downgrade(),
-            scx_desc_lbl: w.scx_desc_lbl.downgrade(),
-            scx_hint_row: w.scx_hint_row.downgrade(),
-            scx_hint_lbl: w.scx_hint_lbl.downgrade(),
-            scx_install_btn: w.scx_install_btn.downgrade(),
             cpu_freq_badge: w.cpu_freq_badge.downgrade(),
             cpu_driver_badge: w.cpu_driver_badge.downgrade(),
             cpu_model_val: w.cpu_model_val.downgrade(),
@@ -87,13 +67,7 @@ impl WeakSiliconWidgets {
     pub(super) fn upgrade(&self) -> Option<LiveSiliconWidgets> {
         Some(LiveSiliconWidgets {
             scx_badge: self.scx_badge.upgrade()?,
-            scx_service_badge: self.scx_service_badge.upgrade()?,
             scx_ops_badge: self.scx_ops_badge.upgrade()?,
-            scx_seg: self.scx_seg.clone(),
-            scx_desc_lbl: self.scx_desc_lbl.upgrade()?,
-            scx_hint_row: self.scx_hint_row.upgrade()?,
-            scx_hint_lbl: self.scx_hint_lbl.upgrade()?,
-            scx_install_btn: self.scx_install_btn.upgrade()?,
             cpu_freq_badge: self.cpu_freq_badge.upgrade()?,
             cpu_driver_badge: self.cpu_driver_badge.upgrade()?,
             cpu_model_val: self.cpu_model_val.upgrade()?,

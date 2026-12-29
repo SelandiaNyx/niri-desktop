@@ -16,11 +16,11 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::ScxSchedulerChoice;
+use niridesk_sys::ScxRuntimeStatus;
 
 use super::formatters::{
-    MAX_TOAST_ERR_CHARS, SiliconSnapshot, format_scx_ops_short, probe_silicon_snapshot,
-    sanitize_display_text_bounded, sanitize_sysfs_display_token, scx_full_tooltip,
+    MAX_TOAST_ERR_CHARS, SiliconSnapshot, probe_silicon_snapshot, sanitize_display_text_bounded,
+    sanitize_sysfs_display_token, scx_status,
 };
 use super::scx_card_widgets::SiliconCardWidgets;
 use crate::domains::{BadgeKind, DomainCoordinator, set_badge_state};
@@ -45,9 +45,7 @@ pub(super) fn attach_silicon_refresh(
     let card = w.card;
     let btn_refresh = w.btn_refresh;
     let turbo_switch = w.turbo_switch;
-    let busy_scx = w.busy_scx;
     let busy_cpu = w.busy_cpu;
-    let current_scx_choice = w.current_scx_choice;
     let turbo_syncing = w.turbo_syncing;
     let refresh_slot = w.refresh_slot;
     let refresh_slot_weak = w.refresh_slot_weak;
@@ -57,8 +55,6 @@ pub(super) fn attach_silicon_refresh(
         let rt_c = runtime.clone();
         let coord_c = coord.clone();
         let weak_c = weak.clone();
-        let busy_s = Rc::clone(&busy_scx);
-        let cur_scx = Rc::clone(&current_scx_choice);
         let t_sync = Rc::clone(&turbo_syncing);
         let busy_cp = Rc::clone(&busy_cpu);
         let ref_slot_w = refresh_slot_weak.clone();
@@ -68,122 +64,20 @@ pub(super) fn attach_silicon_refresh(
                 return;
             };
 
-            // 1. Update `sched_ext` section
-            let scx = &snap.scx;
-            cur_scx.set(scx.active_choice);
-            if !scx.kernel_supported {
-                set_badge_state(
-                    &ui.scx_badge,
-                    BadgeKind::Warn,
-                    tr(loc, "内核不支持 sched_ext", "sched_ext Unsupported"),
-                );
-            } else if scx.state == "enabled" && scx.active_choice != ScxSchedulerChoice::DefaultEevdf
-            {
-                set_badge_state(
-                    &ui.scx_badge,
-                    BadgeKind::Ok,
-                    tr(loc, "sched_ext 运行中", "sched_ext Active"),
-                );
-            } else {
-                set_badge_state(
-                    &ui.scx_badge,
-                    BadgeKind::Accent,
-                    tr(loc, "EEVDF 原生调度", "EEVDF Built-In"),
-                );
-            }
-
-            if scx.scx_service_enabled {
-                set_badge_state(
-                    &ui.scx_service_badge,
-                    BadgeKind::Ok,
-                    tr(loc, "scx.service 已自启", "scx.service Enabled"),
-                );
-            } else {
-                set_badge_state(
-                    &ui.scx_service_badge,
-                    BadgeKind::Neutral,
-                    tr(loc, "scx.service 未自启", "scx.service Inactive"),
-                );
-            }
-
-            if let Some(ref ops) = scx.active_ops
-                && !ops.trim().is_empty()
-            {
-                let raw = sanitize_sysfs_display_token(ops);
-                if raw.is_empty() {
-                    ui.scx_ops_badge.set_visible(false);
-                } else {
-                    let compact = format_scx_ops_short(&raw);
-                    ui.scx_ops_badge.set_text(&compact);
-                    ui.scx_ops_badge.set_tooltip_text(Some(&raw));
-                    ui.scx_ops_badge.set_visible(true);
-                }
-            } else {
-                ui.scx_ops_badge.set_visible(false);
-            }
-
-            let mut missing_any_scx = false;
-            ui.scx_seg.set_active(scx.active_choice);
-            for choice in ScxSchedulerChoice::ALL {
-                let installed = scx.installed_schedulers.contains(&choice);
-                let usable = choice == ScxSchedulerChoice::DefaultEevdf
-                    || (scx.kernel_supported && installed);
-                if choice != ScxSchedulerChoice::DefaultEevdf && !installed {
-                    missing_any_scx = true;
-                }
-                if rt_c.read_only_mode {
-                    ui.scx_seg.set_option_sensitive(choice, false);
-                    ui.scx_seg.set_option_tooltip(
-                        choice,
-                        Some(tr(loc, "只读预览模式", "Read-only preview")),
-                    );
-                } else if busy_s.get() {
-                    ui.scx_seg.set_option_sensitive(choice, false);
-                } else if !usable {
-                    ui.scx_seg.set_option_sensitive(choice, false);
-                    let tip = if !scx.kernel_supported {
-                        tr(
-                            loc,
-                            "当前内核未启用 sched_ext 接口",
-                            "Kernel does not expose sched_ext",
-                        )
-                    } else {
-                        tr(
-                            loc,
-                            "未安装该调度器（需安装 scx-scheds 软件包）",
-                            "Scheduler binary not installed (install scx-scheds)",
-                        )
-                    };
-                    ui.scx_seg.set_option_tooltip(choice, Some(tip));
-                } else {
-                    ui.scx_seg.set_option_sensitive(choice, true);
-                    let full_tip = scx_full_tooltip(choice, loc);
-                    ui.scx_seg.set_option_tooltip(choice, Some(&full_tip));
-                }
-            }
-            let desc_txt = scx.active_choice.desc(loc.is_zh());
-            ui.scx_desc_lbl.set_text(desc_txt);
-            ui.scx_desc_lbl.set_tooltip_text(Some(desc_txt));
-
-            if !scx.kernel_supported {
-                ui.scx_hint_lbl.set_text(tr(
-                    loc,
-                    "当前运行内核未启用 sched_ext，系统保持原生 EEVDF 调度。",
-                    "Active kernel lacks sched_ext; keeping built-in EEVDF scheduler.",
-                ));
-                ui.scx_install_btn.set_visible(false);
-                ui.scx_hint_row.set_visible(true);
-            } else if missing_any_scx {
-                ui.scx_hint_lbl.set_text(tr(
-                    loc,
-                    "灰色选项表示对应二进制未安装；安装 Arch 官方 scx-scheds 软件包即可解锁全部调度器。",
-                    "Disabled pills are not installed locally; install the Arch scx-scheds package to unlock all schedulers.",
-                ));
-                ui.scx_install_btn.set_visible(true);
-                ui.scx_hint_row.set_visible(true);
-            } else {
-                ui.scx_hint_row.set_visible(false);
-            }
+            // The live kernel is independent of the two editable defaults.
+            let (kind, label) = scx_status(&snap.scx, loc);
+            set_badge_state(&ui.scx_badge, kind, label);
+            ui.scx_badge.set_tooltip_text(None);
+            let name = match &snap.scx {
+                ScxRuntimeStatus::Attached {
+                    ops: Some(name), ..
+                } => sanitize_sysfs_display_token(name),
+                _ => String::new(),
+            };
+            ui.scx_ops_badge.set_text(&name);
+            ui.scx_ops_badge.set_visible(!name.is_empty());
+            ui.scx_ops_badge
+                .set_tooltip_text((!name.is_empty()).then_some(&name));
 
             // 2. Update CPU Silicon section
             let cpu = &snap.cpu;
@@ -285,6 +179,7 @@ pub(super) fn attach_silicon_refresh(
         let apply_fn = Rc::clone(&apply_snapshot);
         let btn_rf_w = btn_refresh.downgrade();
         let badge_rf_w = weak.scx_badge.clone();
+        let ops_rf_w = weak.scx_ops_badge.clone();
         let gen_ctr = Rc::clone(&refresh_gen);
         Rc::new(move || {
             let ticket = gen_ctr.get().wrapping_add(1);
@@ -294,6 +189,7 @@ pub(super) fn attach_silicon_refresh(
             }
             let btn_done_w = btn_rf_w.clone();
             let badge_done_w = badge_rf_w.clone();
+            let ops_done_w = ops_rf_w.clone();
             let apply_done = Rc::clone(&apply_fn);
             let coord_done = coord_r.clone();
             let gen_done = Rc::clone(&gen_ctr);
@@ -314,6 +210,9 @@ pub(super) fn attach_silicon_refresh(
                     match res {
                         Ok(ref snap) => apply_done(snap),
                         Err(err) => {
+                            if let Some(ops) = ops_done_w.upgrade() {
+                                ops.set_visible(false);
+                            }
                             let detail = sanitize_display_text_bounded(&err, MAX_TOAST_ERR_CHARS);
                             if let Some(badge_done) = badge_done_w.upgrade() {
                                 set_badge_state(

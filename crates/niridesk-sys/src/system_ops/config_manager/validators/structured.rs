@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use super::super::SystemOpsError;
 
+#[cfg(test)]
 pub(crate) fn validate_ini_or_conf_text(text: &str) -> Result<(), SystemOpsError> {
     validate_toml_or_ini(text, false)
 }

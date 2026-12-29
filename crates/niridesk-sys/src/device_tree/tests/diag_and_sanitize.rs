@@ -235,7 +235,7 @@ Serial:   ";
         niri_socket_active: false,
         mem_total_mib: 32768,
         zram_active: true,
-        cpu_model: "alice host 192.168.1.9".into(),
+        cpu_model: "alice host 192.168.1.9 /home/alice/capture".into(),
         cpu_online_count: 8,
         cpu_p_cores: 8,
         cpu_e_cores: 0,
@@ -274,6 +274,10 @@ Serial:   ";
         }],
     };
     let report = render_sanitized_diagnostic_report(&snap, Some("alice"), Some("/home/alice"));
+    assert!(report.contains("# NiriDesk Sanitized Diagnostic Report"));
+    assert!(report.contains("## PCIe & IOMMU Topology"));
+    assert!(report.contains("## USB Topology"));
+    assert!(!report.contains("/home/alice"));
     assert!(report.contains("- No DRM GPUs discovered."));
     assert!(report.contains("(1 devices, 1 IOMMU groups)"));
     assert!(report.contains("[root-hub]"));

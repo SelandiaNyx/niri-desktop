@@ -86,6 +86,7 @@ mod document;
 pub mod login_power;
 mod operations;
 pub mod pacman_options;
+pub mod scx_policy;
 mod validate;
 pub use document::ConfigDocument;
 mod path_guard;
@@ -104,8 +105,10 @@ pub(crate) use backups::{
     create_config_backup_bytes, is_sensitive_etc_path, write_staged_polkit_file,
 };
 pub use validators::generate_unified_diff;
+#[cfg(test)]
+pub(crate) use validators::validate_ini_or_conf_text;
 pub(crate) use validators::{
-    validate_ini_or_conf_text, validate_jsonc_text, validate_proxy_env_dropin_text,
+    validate_jsonc_text, validate_proxy_env_dropin_text,
     validate_staged_polkit_file, validate_user_env_dropin_text,
 };
 

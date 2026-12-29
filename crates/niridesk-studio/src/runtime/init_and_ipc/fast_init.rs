@@ -3,7 +3,7 @@
 //! constructs the UI state. Expensive live telemetry follows in hydrate.rs.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use niridesk_ipc::{ShellStateSnapshot, default_socket_path};
@@ -156,14 +156,7 @@ impl StudioRuntime {
             bluetooth: BluetoothSnapshot::default(),
             remote_security: RemoteSecurityReport::default(),
             ppd_profile: None,
-            gaming_sched: GamingSchedulerStatus {
-                scx_kernel_supported: Path::new("/sys/kernel/sched_ext/state").exists(),
-                scx_state: "disabled".into(),
-                scx_active_ops: None,
-                scx_scheds_installed: false,
-                gamemoded_installed: false,
-                gamemoded_active: false,
-            },
+            gaming_sched: GamingSchedulerStatus::default(),
             mangohud: MangoHudStatus {
                 installed: false,
                 config_path: default_mangohud_config_path(),

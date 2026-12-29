@@ -92,6 +92,7 @@ impl ConfigFilesManager {
         // unavailable archive must never make a committed change retryable.
         if doc.0.bluetooth.is_none()
             && doc.0.login.is_none()
+            && doc.0.scx.is_none()
             && let Some(original) = doc.content()
             && create_config_backup_bytes(&self.backups_root, id, original.as_bytes()).is_err()
         {

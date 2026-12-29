@@ -2,7 +2,7 @@
 //! callers may supply only their IDs. Dynamic /etc discovery never confers
 //! authority. Both sides of an edit must be safe to restore later.
 
-use crate::{bluez, hosts, kernel_modules, login_power, memory, pacman, zram};
+use crate::{bluez, hosts, kernel_modules, login_power, memory, pacman, scx, zram};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SystemTarget {
@@ -16,6 +16,9 @@ pub enum SystemTarget {
     PacmanOptions,
     BluezExperimental,
     LoginPower,
+    ScxService,
+    ScxLoader,
+    ScxLoaderLegacy,
 }
 
 use SystemTarget::*;
@@ -31,6 +34,9 @@ pub const SYSTEM_TARGETS: &[SystemTarget] = &[
     PacmanOptions,
     BluezExperimental,
     LoginPower,
+    ScxService,
+    ScxLoader,
+    ScxLoaderLegacy,
 ];
 
 impl SystemTarget {
@@ -43,6 +49,9 @@ impl SystemTarget {
             Hosts => "etc.hosts",
             BluezExperimental => "etc.bluez_experimental",
             LoginPower => "etc.login_power",
+            ScxService => "etc.scx_service_choice",
+            ScxLoader => "etc.scx_loader_choice",
+            ScxLoaderLegacy => "etc.scx_loader_legacy_choice",
             Mirrorlist => "etc.live_mirrorlist",
             PacmanOptions => "etc.pacman",
             // etc.zram has historically mixed snapshots of the fragment
@@ -60,6 +69,9 @@ impl SystemTarget {
             Hosts => "/etc/hosts",
             BluezExperimental => bluez::PATH,
             LoginPower => login_power::PATH,
+            ScxService => "/etc/default/scx",
+            ScxLoader => "/etc/scx_loader/config.toml",
+            ScxLoaderLegacy => "/etc/scx_loader.toml",
             Mirrorlist => pacman::MIRROR_PATH,
             PacmanOptions => pacman::CONFIG_PATH,
             ZramDropin => zram::DROPIN_PATH,
@@ -81,6 +93,7 @@ impl SystemTarget {
             Hosts => hosts::MAX_BYTES,
             BluezExperimental => bluez::LIMIT,
             LoginPower => login_power::LIMIT,
+            ScxService | ScxLoader | ScxLoaderLegacy => scx::LIMIT,
             Mirrorlist | PacmanOptions => pacman::MAX_BYTES,
             ZramDropin => zram::MAX_DROPIN_BYTES,
             ModulesLoad | Blacklist => kernel_modules::MAX_DROPIN_BYTES,
@@ -111,6 +124,7 @@ impl SystemTarget {
             Hosts => hosts::validate_change(before, after),
             BluezExperimental => bluez::validate_change(before, after),
             LoginPower => login_power::validate_change(before, after),
+            ScxService | ScxLoader | ScxLoaderLegacy => scx::validate_change(self, before, after),
             Mirrorlist => pacman::validate_change(before, after),
             PacmanOptions => pacman::options::validate_change(before, after),
             ModulesLoad => kernel_modules::validate_load(before, after),
@@ -148,6 +162,8 @@ mod tests {
         }
         for id in [
             "etc.zram",
+            "etc.scx",
+            "etc.scx_loader",
             "etc.logind_power_dropin",
             "etc.hosts/",
             "../hosts",

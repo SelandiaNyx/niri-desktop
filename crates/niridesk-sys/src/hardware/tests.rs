@@ -1,64 +1,31 @@
-//! Unit tests for `niridesk_sys::hardware`.
+//! Synthetic hardware telemetry and parser tests. Never open a live DRM
+//! device or assume a minimum disk, memory, sensor or CPU configuration.
 
 use super::cpu_mem_net::*;
 use super::gpu_discover::*;
 use super::gpu_telemetry::*;
-use super::monitor::*;
 use super::types::*;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
 use std::time::Instant;
 
-    use std::thread;
-    use std::time::Duration;
-
     #[test]
-    fn live_host_cpu_ram_nvme_and_arc_b580_xe_telemetry_work_zero_spawn() {
-        let mut monitor = HardwareMonitor::new();
-        thread::sleep(Duration::from_millis(25));
-        let snap = monitor.sample().expect("sample live hardware telemetry");
+    fn cpu_deltas_memory_and_disk_allow_small_guests_and_counter_resets() {
+        let first = CpuTicks { active: 9, total: 100 };
+        let next = CpuTicks { active: 34, total: 150 };
+        assert_eq!(compute_cpu_delta_pct(first, next), 50.0);
+        assert_eq!(compute_cpu_delta_pct(next, first), 0.0);
+        assert_eq!(compute_cpu_delta_pct(next, next), 0.0);
+        assert_eq!(compute_cpu_delta_pct(first, CpuTicks { active: 100, total: 101 }), 100.0);
 
-        // CPU checks (generic across physical hosts and cpufreq-less VMs/containers)
-        assert!(snap.cpu.usage_percent >= 0.0 && snap.cpu.usage_percent <= 100.0);
-        assert!(!snap.cpu.per_core_percent.is_empty());
-        let host_has_cpufreq = Path::new("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
-            .is_file()
-            || Path::new("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq").is_file();
-        if host_has_cpufreq {
-            assert!(snap.cpu.max_freq_mhz > 0);
-        }
-        assert!(
-            snap.cpu
-                .package_temp_c
-                .is_none_or(|t| t > 5.0 && t < 115.0)
-        );
-
-        // RAM & root disk statvfs
-        assert!(snap.memory.total_bytes > 1_000_000_000);
-        assert!(snap.memory.used_bytes > 0);
-        assert!(!snap.disks.is_empty());
-        assert!(snap.disks[0].total_bytes > 1_000_000_000);
-
-        // Generic `xe` GPU invariants (works on Xe iGPUs, Arc A380, B580, etc. — no SKU-specific floors).
-        if let Some(xe_gpu) = snap.gpus.iter().find(|g| g.info.driver == "xe")
-            && !xe_gpu.runtime_suspended
-        {
-            assert!(
-                xe_gpu.vram_total_bytes > 0,
-                "expected active xe GPU to report usable VRAM > 0 via DRM_IOCTL_XE_DEVICE_QUERY"
-            );
-            assert!(
-                xe_gpu.vram_used_bytes <= xe_gpu.vram_total_bytes,
-                "unexpected xe VRAM used bytes: {} > {}",
-                xe_gpu.vram_used_bytes,
-                xe_gpu.vram_total_bytes
-            );
-            assert!(xe_gpu.max_freq_mhz > 0);
-            assert!(xe_gpu.busy_percent >= 0.0 && xe_gpu.busy_percent <= 100.0);
-            assert!(xe_gpu.pkg_temp_c.is_none_or(|t| t > 5.0 && t < 115.0));
-            assert!(xe_gpu.power_watts.is_none_or(|w| (0.0..600.0).contains(&w)));
-        }
+        let guest = parse_meminfo_str("MemTotal: 32768 kB\nMemAvailable: 8192 kB\n");
+        assert_eq!(guest.total_bytes, 32 * 1024 * 1024);
+        assert_eq!(guest.used_bytes, 24 * 1024 * 1024);
+        let disk = sample_disk_statvfs(std::env::temp_dir()).unwrap();
+        assert!(disk.available_bytes <= disk.total_bytes);
+        assert!(disk.used_bytes <= disk.total_bytes);
+        assert!((0.0..=100.0).contains(&disk.usage_percent));
+        assert!(sample_disk_statvfs("disk\0invalid").is_err());
     }
 
     #[test]
@@ -176,9 +143,9 @@ use std::time::Instant;
     }
 
     #[test]
-    fn live_host_arc_b580_xe_hwmon_and_i915_sysfs_layout_match_parser() {
+    fn simulated_xe_hwmon_and_i915_sysfs_layout_match_parser() {
         let tmp = std::env::temp_dir().join(format!(
-            "niridesk-hw-live-xe-i915-{}",
+            "niridesk-hw-sim-xe-i915-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&tmp);

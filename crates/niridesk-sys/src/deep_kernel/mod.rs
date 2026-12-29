@@ -1,7 +1,7 @@
 //! Deep Linux Kernel, CPU/GPU Silicon, Bootloader & Snapper Control (`deep_kernel`).
 //!
 //! Coordinates four focused submodules:
-//! - `scx_sched`: live `sched_ext` (`scx`) BPF scheduler probing & Polkit hot-switching.
+//! - `scx_sched`: read-only `sched_ext` BPF scheduler state and identity.
 //! - `cpu_power`: CPU governor, EPP, frequency, and turbo/boost probing & Polkit control.
 //! - `pcie_rebar`: PCIe link speed/width, VRAM/ReBAR, Vulkan ICD & VA-API driver inspection.
 //! - `bootloader_snapper`: read-only GRUB and verified systemd-boot selection & Snapper snapshots.
@@ -9,16 +9,10 @@
 //! Keep device controls and Snapper independent. The default boot entry
 //! requires a separate versioned proof, validated again after authorization.
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Output;
 use std::time::Duration;
 
-use crate::cmd_env::{SessionEnvScope, sanitized_std_command};
-
-use crate::db::state_root_dir;
-use crate::system_ops::{SystemOpsError, create_config_backup_bytes};
+use crate::system_ops::SystemOpsError;
 
 mod bootloader_snapper;
 mod cpu_power;
@@ -44,15 +38,8 @@ pub use pcie_rebar::{
     GpuHardwareDepthInfo, parse_pci_resource_rebar, probe_gpu_hardware_depth,
     probe_gpu_hardware_depth_from, scan_vaapi_drivers_in, scan_vulkan_icds_in,
 };
-pub use scx_sched::{
-    ScxRuntimeStatus, ScxSchedulerChoice, build_scx_switch_polkit_args, parse_scx_active_choice,
-    probe_scx_runtime, probe_scx_runtime_in, render_etc_default_scx, render_scx_loader_toml,
-    switch_scx_scheduler_via_polkit, wait_for_scx_transition_in,
-};
+pub use scx_sched::{ScxRuntimeStatus, probe_scx_runtime, probe_scx_runtime_in};
 
-pub(super) const SCX_ROOT_DIR: &str = "/sys/kernel/sched_ext";
-pub(super) const ETC_DEFAULT_SCX_PATH: &str = "/etc/default/scx";
-pub(super) const ETC_SCX_LOADER_CONFIG_PATH: &str = "/etc/scx_loader/config.toml";
 pub(super) const CPU_SYSFS_ROOT: &str = "/sys/devices/system/cpu";
 pub(super) const PCI_SYSFS_ROOT: &str = "/sys/bus/pci/devices";
 pub(super) const VULKAN_ICD_DIR: &str = "/usr/share/vulkan/icd.d";
@@ -73,8 +60,8 @@ const MAX_SYSFS_TRIMMED_BYTES: usize = 16 * 1024;
 
 pub(crate) fn read_trimmed_file(path: &Path) -> Option<String> {
     // Do not set `O_NOFOLLOW`: `/sys` and `/proc` paths routinely traverse kernel symlinks.
-    let raw = crate::fs_safe::read_string_bounded_strict(path, MAX_SYSFS_TRIMMED_BYTES, false)
-        .ok()?;
+    let raw =
+        crate::fs_safe::read_string_bounded_strict(path, MAX_SYSFS_TRIMMED_BYTES, false).ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         None
@@ -85,27 +72,6 @@ pub(crate) fn read_trimmed_file(path: &Path) -> Option<String> {
 
 pub(crate) fn read_u64_file(path: &Path) -> Option<u64> {
     read_trimmed_file(path)?.parse::<u64>().ok()
-}
-
-pub(super) fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-}
-
-pub(crate) fn run_command_timeout(
-    program: &str,
-    args: &[&str],
-    timeout: Duration,
-) -> Result<Output, SystemOpsError> {
-    let mut cmd = sanitized_std_command(program, SessionEnvScope::Minimal)
-        .map_err(|err| SystemOpsError::CommandFailed(err.to_string()))?;
-    cmd.args(args);
-    crate::polkit::run_command_output_bounded_sync(
-        cmd,
-        timeout,
-        crate::polkit::DEFAULT_MAX_OUTPUT_BYTES,
-        program,
-    )
-    .map_err(|err| SystemOpsError::CommandFailed(err.to_string()))
 }
 
 pub(crate) fn run_pkexec_sync(args: &[String]) -> Result<String, SystemOpsError> {
@@ -121,9 +87,7 @@ pub(crate) fn run_pkexec_sync(args: &[String]) -> Result<String, SystemOpsError>
         crate::polkit::PkexecError::Dismissed => {
             SystemOpsError::PermissionDenied("Polkit authentication cancelled".into())
         }
-        crate::polkit::PkexecError::AuthOrExecFailed(msg) => {
-            SystemOpsError::PermissionDenied(msg)
-        }
+        crate::polkit::PkexecError::AuthOrExecFailed(msg) => SystemOpsError::PermissionDenied(msg),
         other => SystemOpsError::CommandFailed(other.to_string()),
     })?;
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -143,15 +107,4 @@ pub(crate) fn strip_bidi_and_control(raw: &str) -> String {
 /// Sanitize untrusted input before embedding it in validation or error messages.
 pub(crate) fn sanitize_error_token(raw: &str, max_chars: usize) -> String {
     crate::text_sanitize::strip_bidi_and_controls(raw, max_chars)
-}
-
-pub(crate) fn backup_etc_file_if_readable(
-    target: &Path,
-    spec_id: &str,
-) -> Result<(), SystemOpsError> {
-    if let Ok(bytes) = crate::fs_safe::read_bytes_bounded_strict(target, 256 * 1024, true) {
-        let backups_root = state_root_dir().join("config-backups");
-        let _ = create_config_backup_bytes(&backups_root, spec_id, &bytes)?;
-    }
-    Ok(())
 }

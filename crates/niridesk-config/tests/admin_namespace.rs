@@ -23,6 +23,8 @@ mod common;
 mod coredump;
 #[path = "admin_namespace/memory.rs"]
 mod memory;
+#[path = "admin_namespace/scx.rs"]
+mod scx;
 use common::Sandbox;
 
 impl Sandbox {
@@ -45,6 +47,9 @@ impl Sandbox {
             assert_eq!(s.stamp.gid, rustix::process::getegid().as_raw());
             s.stamp.uid = 0;
             s.stamp.gid = 0;
+        }
+        if let Some(backend) = niridesk_config::scx::Backend::from_target(t) {
+            return scx::version(self, backend, image.as_ref().unwrap());
         }
         if t == Target::LoginPower {
             // This fixture has no peers until the intentional stale request.

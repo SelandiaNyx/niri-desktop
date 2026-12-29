@@ -83,10 +83,6 @@ pub(crate) fn command_in_path(bin: &str) -> bool {
     })
 }
 
-pub(crate) fn ensure_command_available(bin: &str) -> bool {
-    command_in_path(bin)
-}
-
 pub(crate) fn current_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -258,10 +254,11 @@ pub(crate) fn is_safe_systemd_unit_name(unit: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
 }
 
+#[cfg(test)]
+pub(crate) use config_manager::validate_ini_or_conf_text;
 pub(crate) use config_manager::{
     SPEC_ID_MODPROBE_BLACKLIST, SPEC_ID_MODULES_LOAD, create_config_backup_bytes,
-    validate_ini_or_conf_text, validate_jsonc_text, validate_staged_polkit_file,
-    write_staged_polkit_file,
+    validate_jsonc_text, write_staged_polkit_file,
 };
 
 pub use bootstrap_tier::{

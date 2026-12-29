@@ -3,8 +3,8 @@
 //!
 //! - **Owns**: `SiliconSnapshot`, `probe_cpu_scaling_driver_in`, `probe_silicon_snapshot`,
 //!   `MAX_SYSFS_DISPLAY_CHARS`, `MAX_TOAST_ERR_CHARS`, `sanitize_display_text_bounded`,
-//!   `sanitize_sysfs_display_token`, `scx_pill_label`, `format_scx_ops_short`, `scx_short_label`,
-//!   `scx_full_tooltip`, `localized_governor_label[_for]`, `effective_epp_for_ui`,
+//!   `sanitize_sysfs_display_token`, `scx_status`,
+//!   `localized_governor_label[_for]`, `effective_epp_for_ui`,
 //!   `localized_epp_label`, `pcie_speed_to_gen`, `format_pcie_link_summary`, `format_rebar_badge`,
 //!   and `format_polkit_outcome_err`.
 //! - **Safety invariant**: All untrusted sysfs/PCI/Polkit display strings pass through
@@ -16,7 +16,7 @@ use std::path::Path;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
-    CpuSiliconStatus, GpuHardwareDepthInfo, ScxRuntimeStatus, ScxSchedulerChoice, SystemOpsError,
+    CpuSiliconStatus, GpuHardwareDepthInfo, ScxRuntimeStatus, SystemOpsError,
     probe_cpu_silicon, probe_scx_runtime,
 };
 
@@ -69,55 +69,18 @@ pub(super) fn probe_silicon_snapshot() -> SiliconSnapshot {
     }
 }
 
-/// Pure single-language label for each of the 5 `sched_ext` / EEVDF segmented pill buttons.
-pub fn scx_pill_label(choice: ScxSchedulerChoice, loc: UiLocale) -> &'static str {
-    match choice {
-        ScxSchedulerChoice::DefaultEevdf => tr(loc, "EEVDF (系统默认)", "EEVDF (Default)"),
-        ScxSchedulerChoice::ScxLavd => tr(loc, "scx_lavd (游戏低延迟)", "scx_lavd (Gaming)"),
-        ScxSchedulerChoice::ScxBpfland => tr(loc, "scx_bpfland (桌面响应)", "scx_bpfland (Desktop)"),
-        ScxSchedulerChoice::ScxRusty => tr(loc, "scx_rusty (多核均衡)", "scx_rusty (Multi-Core)"),
-        ScxSchedulerChoice::ScxFlash => tr(loc, "scx_flash (极速交互)", "scx_flash (Low Jitter)"),
+/// Report only the state exposed by the kernel. The ops string can be
+/// chosen by a third-party scheduler and cannot identify its executable.
+pub(super) fn scx_status(status: &ScxRuntimeStatus, loc: UiLocale) -> (crate::domains::BadgeKind, &'static str) {
+    use crate::domains::BadgeKind::{Neutral, Ok, Warn};
+    use ScxRuntimeStatus::*;
+    match status {
+        Attached { .. } => (Ok, tr(loc, "扩展调度运行中", "sched_ext active")),
+        Disabled => (Neutral, tr(loc, "扩展调度已停用", "sched_ext inactive")),
+        Transition => (Neutral, tr(loc, "调度切换中", "Scheduler changing")),
+        NoInterface => (Warn, tr(loc, "无扩展调度接口", "No sched_ext interface")),
+        Unknown => (Warn, tr(loc, "调度状态未知", "Scheduler unknown")),
     }
-}
-
-/// Compact human-readable badge text from a raw kernel `sched_ext` `ops` identifier such as
-/// `"lavd_1.1.5_x86_64_unknown_linux_gnu"` -> `"scx_lavd 1.1.5"` (preserving full string in tooltip).
-pub(super) fn format_scx_ops_short(raw: &str) -> String {
-    let cleaned = sanitize_sysfs_display_token(raw);
-    if cleaned.is_empty() {
-        return String::new();
-    }
-    let parts: Vec<&str> = cleaned.split('_').collect();
-    if parts.len() >= 2
-        && !parts[0].is_empty()
-        && parts[1].chars().next().is_some_and(|c| c.is_ascii_digit())
-    {
-        // Since `parts` was split on `'_'`, equality with `"scx"` enforces an underscore/end
-        // boundary so identifiers like `"scxlavd"` still receive the `"scx_"` prefix.
-        let name = if parts[0] == "scx" {
-            parts[0].to_string()
-        } else {
-            format!("scx_{}", parts[0])
-        };
-        return format!("{name} {}", parts[1]);
-    }
-    cleaned
-}
-
-/// Compact segmented-button label (`EEVDF` / `scx_lavd` / `scx_bpfland` / `scx_rusty` / `scx_flash`);
-/// full description is shown in tooltips and the caption line below.
-pub(super) fn scx_short_label(choice: ScxSchedulerChoice) -> &'static str {
-    match choice {
-        ScxSchedulerChoice::DefaultEevdf => "EEVDF",
-        ScxSchedulerChoice::ScxLavd => "scx_lavd",
-        ScxSchedulerChoice::ScxBpfland => "scx_bpfland",
-        ScxSchedulerChoice::ScxRusty => "scx_rusty",
-        ScxSchedulerChoice::ScxFlash => "scx_flash",
-    }
-}
-
-pub(super) fn scx_full_tooltip(choice: ScxSchedulerChoice, loc: UiLocale) -> String {
-    format!("{} — {}", scx_pill_label(choice, loc), choice.desc(loc.is_zh()))
 }
 
 /// Pure single-language display label for common Linux `cpufreq` governors.

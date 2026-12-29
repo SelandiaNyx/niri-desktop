@@ -7,14 +7,13 @@
 
 use niridesk_design::{UiLocale as DesignLocale, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{CpuSiliconStatus, GpuHardwareDepthInfo, ScxSchedulerChoice, SystemOpsError};
+use niridesk_sys::{CpuSiliconStatus, GpuHardwareDepthInfo, ScxRuntimeStatus, SystemOpsError};
 
 use super::super::formatters::{
     MAX_SYSFS_DISPLAY_CHARS, MAX_TOAST_ERR_CHARS, effective_epp_for_ui, format_pcie_link_summary,
-    format_polkit_outcome_err, format_rebar_badge, format_scx_ops_short, localized_epp_label,
+    format_polkit_outcome_err, format_rebar_badge, localized_epp_label,
     localized_governor_label, localized_governor_label_for, pcie_speed_to_gen,
-    sanitize_display_text_bounded, sanitize_sysfs_display_token, scx_full_tooltip, scx_pill_label,
-    scx_short_label,
+    sanitize_display_text_bounded, sanitize_sysfs_display_token, scx_status,
 };
 use super::weak_widgets::format_cpu_freq_badge;
 use crate::domains::BadgeKind;
@@ -127,31 +126,12 @@ fn cpu_freq_badge_handles_partial_unknown_min_and_extreme_clocks() {
 }
 
 #[test]
-fn scx_ops_short_and_labels_handle_edge_tokens_and_all_choices() {
-    assert_eq!(format_scx_ops_short(""), "");
-    assert_eq!(format_scx_ops_short("  \u{202E}\u{200B}\x07\t "), "");
-    assert_eq!(
-        format_scx_ops_short("lavd_1.1.5_x86_64_unknown_linux_gnu"),
-        "scx_lavd 1.1.5"
-    );
-    assert_eq!(format_scx_ops_short("scxlavd_2.0.1_x86_64"), "scx_scxlavd 2.0.1");
-    assert_eq!(
-        format_scx_ops_short("scx_bpfland_1.0.9_x86_64"),
-        "scx_bpfland_1.0.9_x86_64"
-    );
-    assert_eq!(format_scx_ops_short("custom_ops_name"), "custom_ops_name");
-    assert_eq!(format_scx_ops_short("single"), "single");
-    assert_eq!(format_scx_ops_short("_1.2.3"), "_1.2.3");
-
-    let expected_short = ["EEVDF", "scx_lavd", "scx_bpfland", "scx_rusty", "scx_flash"];
-    for (choice, short) in ScxSchedulerChoice::ALL.into_iter().zip(expected_short) {
-        assert_eq!(scx_short_label(choice), short);
-        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
-            let tip = scx_full_tooltip(choice, loc);
-            assert!(tip.starts_with(scx_pill_label(choice, loc)));
-            assert!(tip.contains(" — "));
-            assert!(tip.ends_with(choice.desc(loc.is_zh())));
-        }
+fn attached_without_an_ops_name_never_becomes_disabled_or_unknown() {
+    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+        let attached = ScxRuntimeStatus::Attached { ops: None, sequence: None };
+        let (_, label) = scx_status(&attached, loc);
+        assert_ne!(label, scx_status(&ScxRuntimeStatus::Disabled, loc).1);
+        assert_ne!(label, scx_status(&ScxRuntimeStatus::Unknown, loc).1);
     }
 }
 
@@ -415,26 +395,17 @@ fn sysfs_sanitizer_exhaustively_covers_17_bidi_65_controls_18_ws_and_saturation(
 }
 
 #[test]
-fn cpu_freq_badge_and_scx_ops_short_cover_anomalous_and_truncated_inputs() {
+fn cpu_freq_badge_and_ops_handle_anomalous_inputs() {
     // `max_mhz == 1` is treated as valid; `cur > max` or `min > max` pass through unchanged.
     assert_eq!(format_cpu_freq_badge(1, 1, 1, UiLocale::EnUs), "1 MHz (1–1 MHz)");
     assert_eq!(format_cpu_freq_badge(5500, 1200, 5000, UiLocale::EnUs), "5500 MHz (1200–5000 MHz)");
     assert_eq!(format_cpu_freq_badge(3000, 4000, 2000, UiLocale::ZhCn), "3000 MHz (4000–2000 MHz)");
 
-    // Non-ASCII digits do not trigger the compact `scx_<name> <ver>` rewrite.
-    assert_eq!(format_scx_ops_short("lavd_١.٢.٣"), "lavd_١.٢.٣");
-    // `"scx"` requires an underscore/end boundary so `"scxlavd"` gets prefixed.
-    assert_eq!(format_scx_ops_short("scxlavd_2.0.1_x86_64"), "scx_scxlavd 2.0.1");
-    // Empty `parts[0]` (`"_1.2.3_x86_64"`) returns cleanly instead of `"scx_ 1.2.3"`.
-    assert_eq!(format_scx_ops_short("_1.2.3_x86_64"), "_1.2.3_x86_64");
-    assert_eq!(format_scx_ops_short("scx_1.2.3"), "scx 1.2.3");
-
-    // Truncation happens before splitting on `_`, so an oversized `ops` token keeps `…`.
-    let oversized_ops = format!("lavd_{}", "9".repeat(MAX_SYSFS_DISPLAY_CHARS + 16));
-    let short_oversized = format_scx_ops_short(&oversized_ops);
-    assert!(short_oversized.starts_with("scx_lavd "));
-    assert!(short_oversized.ends_with('…'));
-    assert!(short_oversized.chars().count() <= MAX_SYSFS_DISPLAY_CHARS + 4);
+    let oversized = format!("lavd_{}", "9".repeat(MAX_SYSFS_DISPLAY_CHARS + 16));
+    let text = sanitize_sysfs_display_token(&oversized);
+    assert!(text.starts_with("lavd_"));
+    assert!(text.ends_with('…'));
+    assert!(text.chars().count() <= MAX_SYSFS_DISPLAY_CHARS);
 }
 
 #[test]

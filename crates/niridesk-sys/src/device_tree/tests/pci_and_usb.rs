@@ -2,7 +2,6 @@
 
 use super::super::*;
 use super::unique_temp_dir;
-use std::env;
 use std::fs;
 use std::os::unix::fs::symlink;
 
@@ -149,37 +148,23 @@ C 03  Human Interface Device
 }
 
 #[test]
-fn probes_live_host_pcie_usb_and_sanitized_report_readonly() {
-    let pcie = probe_pcie_devices();
-    let host_has_pcie = fs::read_dir("/sys/bus/pci/devices")
-        .ok()
-        .is_some_and(|mut it| it.next().is_some());
-    if host_has_pcie {
-        assert!(!pcie.is_empty(), "expected live host PCIe devices");
+fn empty_or_disconnected_buses_are_not_a_scan_failure() {
+    let tmp = unique_temp_dir("niridesk-disconnected");
+    let bus = tmp.join("devices");
+    let ids = tmp.join("missing.ids");
+    for present in [true, false] {
+        if present {
+            fs::create_dir_all(bus.join("incomplete")).unwrap();
+            // Controllers may disappear between readdir and the first attribute read.
+            symlink(bus.join("gone"), bus.join("4-2")).unwrap();
+            symlink(bus.join("gone"), bus.join("0001:ab:1f.0")).unwrap();
+        } else {
+            fs::remove_dir_all(&bus).unwrap();
+        }
+        assert!(probe_pcie_devices_in(&bus, Some(&ids)).is_empty());
+        assert!(probe_usb_tree_in(&bus, Some(&ids)).is_empty());
     }
-    let usb = probe_usb_tree();
-    // Headless VMs and CI containers frequently have no USB host controllers.
-    let host_has_usb = fs::read_dir("/sys/bus/usb/devices").ok().is_some_and(|it| {
-        it.flatten()
-            .any(|entry| entry.path().join("idVendor").is_file())
-    });
-    if host_has_usb {
-        assert!(!usb.is_empty(), "expected live host USB nodes");
-    }
-
-    let report = generate_sanitized_diagnostic_report();
-    assert!(report.contains("# NiriDesk Sanitized Diagnostic Report"));
-    assert!(report.contains("## PCIe & IOMMU Topology"));
-    assert!(report.contains("## USB Topology"));
-    if let Ok(home) = env::var("HOME")
-        && !home.trim().is_empty()
-        && home != "/"
-    {
-        assert!(
-            !report.contains(&home),
-            "sanitized report leaked HOME path: {home}"
-        );
-    }
+    fs::remove_dir_all(tmp).unwrap();
 }
 
 #[test]
