@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Keyring PAM patchers, system backup helpers, `[multilib]` enabler, and systemd unit helpers
+# Keyring PAM patchers, `[multilib]` enabler, and systemd unit helpers
 # for `bootstrap.sh`.
 #
 # Responsibility:
 #   - Idempotently inspects and renders `/etc/pam.d/{greetd,passwd}` patches for GNOME Keyring
-#     auto-unlock while preserving existing custom PAM rules, backs up system files prior to edits,
+#     auto-unlock while preserving existing custom PAM rules, delegates publishing to bootstrap-transaction.sh,
 #     enables `[multilib]` safely, installs system templates, and enables systemd units.
 # Boundaries:
 #   - Sourced library only; safe to source in unprivileged `check.sh` PAM idempotency tests.
@@ -139,6 +139,7 @@ render_passwd_pam_with_keyring() {
 }
 
 print_keyring_pam_plan() {
+    "${no_greeter}" && return 0
     if [[ ! -f "${PAM_GNOME_KEYRING_SO}" ]]; then
         printf '  [pending]      Keyring PAM auto-unlock (%s will be configured after gnome-keyring installs)\n' "${PAM_GNOME_KEYRING_SO}"
         return 0
@@ -164,21 +165,23 @@ print_keyring_pam_plan() {
 }
 
 configure_keyring_pam_autounlock() {
+    "${no_greeter}" && return 0
     if [[ ! -f "${PAM_GNOME_KEYRING_SO}" ]]; then
         printf '  [skip] %s not found; skipping GNOME Keyring PAM auto-unlock.\n' "${PAM_GNOME_KEYRING_SO}"
         return 0
     fi
 
-    local tmp_pam=""
+    local tmp_pam="" baseline
     if ! "${no_greeter}" && [[ -r /etc/pam.d/greetd ]]; then
         if pam_file_has_keyring_rule /etc/pam.d/greetd auth false && pam_file_has_keyring_rule /etc/pam.d/greetd session true; then
             printf '  [ok] /etc/pam.d/greetd already configures pam_gnome_keyring.so\n'
         else
             tmp_pam="$(make_temp_file "niridesk-pam-greetd")"
-            render_greetd_pam_with_keyring /etc/pam.d/greetd > "${tmp_pam}"
+            baseline="$(make_temp_file "niridesk-pam-original")"
+            cat -- /etc/pam.d/greetd > "${baseline}"
+            render_greetd_pam_with_keyring "${baseline}" > "${tmp_pam}"
             if pam_file_has_keyring_rule "${tmp_pam}" auth false && pam_file_has_keyring_rule "${tmp_pam}" session true; then
-                backup_system_file_if_present /etc/pam.d/greetd
-                sudo install -Dm0644 -o root -g root -- "${tmp_pam}" /etc/pam.d/greetd
+                install_system_template "${tmp_pam}" /etc/pam.d/greetd 0644 false "${baseline}"
                 printf '  [ok] patched /etc/pam.d/greetd with pam_gnome_keyring.so (preserving existing rules)\n'
             else
                 printf '  [warn] skipped /etc/pam.d/greetd patch: generated output failed self-check\n' >&2
@@ -191,10 +194,11 @@ configure_keyring_pam_autounlock() {
             printf '  [ok] /etc/pam.d/passwd already configures pam_gnome_keyring.so\n'
         else
             tmp_pam="$(make_temp_file "niridesk-pam-passwd")"
-            render_passwd_pam_with_keyring /etc/pam.d/passwd > "${tmp_pam}"
+            baseline="$(make_temp_file "niridesk-pam-original")"
+            cat -- /etc/pam.d/passwd > "${baseline}"
+            render_passwd_pam_with_keyring "${baseline}" > "${tmp_pam}"
             if pam_file_has_keyring_rule "${tmp_pam}" password false; then
-                backup_system_file_if_present /etc/pam.d/passwd
-                sudo install -Dm0644 -o root -g root -- "${tmp_pam}" /etc/pam.d/passwd
+                install_system_template "${tmp_pam}" /etc/pam.d/passwd 0644 false "${baseline}"
                 printf '  [ok] patched /etc/pam.d/passwd with pam_gnome_keyring.so (preserving existing rules)\n'
             else
                 printf '  [warn] skipped /etc/pam.d/passwd patch: generated output failed self-check\n' >&2
@@ -206,19 +210,7 @@ configure_keyring_pam_autounlock() {
 # ------------------------------------------------------------------------------
 # Section 5 · Live Mutating Steps (Never Invoked Under --dry-run)
 # ------------------------------------------------------------------------------
-BACKUP_TS="$(date -u +%Y%m%dT%H%M%SZ)"
-SYS_BACKUP_ROOT="/var/backups/niridesk/${BACKUP_TS}"
-
-backup_system_file_if_present() {
-    local dest="$1"
-    if sudo test -e "${dest}" || sudo test -L "${dest}"; then
-        local rel="${dest#/}"
-        local bak="${SYS_BACKUP_ROOT}/${rel}"
-        sudo mkdir -p -- "$(dirname -- "${bak}")"
-        sudo cp -a -- "${dest}" "${bak}"
-        printf '  [backup] %s -> %s\n' "${dest}" "${bak}"
-    fi
-}
+GREETER_READY=false
 
 enable_multilib_repo() {
     [[ -f /etc/pacman.conf ]] || fail "Missing /etc/pacman.conf"
@@ -227,9 +219,10 @@ enable_multilib_repo() {
     fi
 
     printf '%s\n' "$(msg_tr '==> Enabling [multilib] repository in /etc/pacman.conf...' '==> 正在启用 /etc/pacman.conf 中的 [multilib] 32 位软件源...')"
-    backup_system_file_if_present /etc/pacman.conf
 
-    local tmp_conf
+    local tmp_conf baseline
+    baseline="$(make_temp_file "niridesk-pacman-original")"
+    cat -- /etc/pacman.conf > "${baseline}"
     tmp_conf="$(make_temp_file "niridesk-pacman-conf")"
     LC_ALL=C awk '
         BEGIN { state = 0; enabled = 0 }
@@ -262,40 +255,72 @@ enable_multilib_repo() {
                 print "Include = /etc/pacman.d/mirrorlist"
             }
         }
-    ' /etc/pacman.conf > "${tmp_conf}"
+    ' "${baseline}" > "${tmp_conf}"
 
     is_multilib_enabled_in_conf "${tmp_conf}" || fail "Failed to generate valid [multilib] pacman.conf"
-    sudo install -Dm0644 -- "${tmp_conf}" /etc/pacman.conf
+    install_system_template "${tmp_conf}" /etc/pacman.conf 0644 false "${baseline}"
     printf '  [ok] [multilib] enabled in /etc/pacman.conf\n'
 }
 
-install_system_template() {
-    local src="$1"
-    local dest="$2"
-    local mode="$3"
-    local only_if_absent="${4:-false}"
+install_session_templates() {
+    GREETER_READY=false
+    install_system_template "${root}/target/release/niridesk-scheduler" /usr/local/bin/niridesk-scheduler 0755
+    "${no_greeter}" && return 0
+    local cfg="${root}/systemd/greetd" dm=/etc/systemd/system/display-manager.service
+    bootstrap_system test -f /usr/lib/systemd/system/greetd.service || fail "Missing greetd.service"
+    if bootstrap_system test -e "${dm}" && ! bootstrap_system test -L "${dm}"; then
+        fail "Refusing to replace a custom display-manager.service file"
+    fi
+    if bootstrap_system test -L "${dm}" && [[ "$(bootstrap_system readlink -- "${dm}")" != *.service ]]; then
+        fail "Refusing to replace a masked or unknown display-manager.service alias"
+    fi
+    # Validate the isolated greeter KDL before touching existing login templates.
+    # Publish config.toml only after every referenced prerequisite is available.
+    run_with_timeout 10 niri validate -c "${cfg}/niri-greeter.kdl"
+    grep -Fxq -- 'command = "niri -c /etc/greetd/niri-greeter.kdl"' "${cfg}/config.toml" ||
+        fail "Unexpected greetd session command"
+    install_system_template "${root}/target/release/niridesk-greeter" /usr/local/bin/niridesk-greeter 0755
+    install_system_template "${cfg}/pam-greetd-greeter" /etc/pam.d/greetd-greeter 0644 true
+    install_system_template "${cfg}/niri-greeter.kdl" /etc/greetd/niri-greeter.kdl 0644
+    install_system_template "${cfg}/config.toml" /etc/greetd/config.toml 0644
+    GREETER_READY=true
+}
 
-    [[ -f "${src}" ]] || fail "Missing system template source: ${src}"
-
-    if "${only_if_absent}"; then
-        if [[ -e "${dest}" || -L "${dest}" ]] || sudo test -e "${dest}" || sudo test -L "${dest}"; then
-            printf '  [keep] %s already exists; leaving untouched.\n' "${dest}"
-            return 1
+activate_session_templates() {
+    "${GREETER_READY}" || return 0
+    local dm=/etc/systemd/system/display-manager.service unit=/usr/lib/systemd/system/greetd.service
+    local slot="" had_alias=false
+    check_system_directory "${dm%/*}"
+    if bootstrap_system test -L "${dm}"; then
+        if [[ "$(bootstrap_system readlink -- "${dm}")" == "${unit}" ]]; then
+            return 0
         fi
-        sudo install -Dm"${mode}" -- "${src}" "${dest}"
-        printf '  [created] %s (mode %s)\n' "${dest}" "${mode}"
-        return 0
+        had_alias=true
+        backup_system_file_if_present "${dm}"
+        slot="$(bootstrap_system mktemp -d -- "${dm%/*}/.niridesk-login.XXXXXXXX")"
+        bootstrap_system ln -sT -- "${unit}" "${slot}/alias"
+        bootstrap_system mv -T --exchange -- "${slot}/alias" "${dm}"
+    else
+        bootstrap_system ln -sT -- "${unit}" "${dm}"
     fi
-
-    if sudo test -f "${dest}" && ! sudo test -L "${dest}" && sudo cmp -s -- "${src}" "${dest}"; then
-        printf '  [up-to-date] %s\n' "${dest}"
-        return 1
+    # Never disable the current display manager, stop a session, or pass
+    # --force. Preserve any other conflicting aliases and undo our only swap.
+    if ! bootstrap_system systemctl enable -- greetd.service; then
+        if [[ "$(bootstrap_system readlink -- "${dm}")" == "${unit}" ]]; then
+            if "${had_alias}"; then
+                bootstrap_system mv -Tf -- "${slot}/alias" "${dm}"
+                bootstrap_system rmdir -- "${slot}"
+            else
+                bootstrap_system rm -- "${dm}"
+            fi
+        fi
+        fail "$(msg_tr 'Could not enable greetd.' '无法启用 greetd。')"
     fi
-
-    backup_system_file_if_present "${dest}"
-    sudo install -Dm"${mode}" -- "${src}" "${dest}"
-    printf '  [installed] %s (mode %s)\n' "${dest}" "${mode}"
-    return 0
+    if "${had_alias}"; then
+        bootstrap_system rm -- "${slot}/alias"
+        bootstrap_system rmdir -- "${slot}"
+    fi
+    printf '  [enabled] greetd.service (next boot)\n'
 }
 
 unit_exists() {
@@ -315,13 +340,13 @@ enable_unit_safely() {
     fi
 
     if "${is_booted}" && [[ "${allow_now}" == "true" ]]; then
-        if sudo systemctl enable --now -- "${unit}"; then
+        if bootstrap_system systemctl enable --now -- "${unit}"; then
             printf '  [enabled+started] %s\n' "${unit}"
         else
             printf '  [warn] failed to enable/start %s (continuing safely)\n' "${unit}" >&2
         fi
     else
-        if sudo systemctl enable -- "${unit}"; then
+        if bootstrap_system systemctl enable -- "${unit}"; then
             printf '  [enabled] %s\n' "${unit}"
         else
             printf '  [warn] failed to enable %s (continuing safely)\n' "${unit}" >&2

@@ -3,14 +3,20 @@
 # Boundary: Installs binaries to /usr/bin, systemd user units to /usr/lib/systemd/user,
 #   udev/tmpfiles to /usr/lib, and default templates to /usr/share/niridesk.
 #   Never mutates user ~/.config/niri or /etc/greetd directly.
+# shellcheck shell=bash
+# shellcheck disable=SC2034 # makepkg consumes the metadata and dependency arrays.
 
 pkgname=niridesk
-pkgver=0.2.0
+pkgver=${NIRIDESK_PKGVER:-0.2.0}
+_release=${pkgver//_/-}
 pkgrel=1
 pkgdesc='Native Rust + GTK4 Spatial Desktop Environment & All-in-One Studio for Niri on x86_64 Arch Linux'
 arch=('x86_64')
 url='https://github.com/SelandiaNyx/niri-desktop'
 license=('MIT')
+# Cargo already enables ThinLTO. makepkg's separate GCC LTO pass produces
+# plugin-only C objects that Rust's default lld linker cannot consume.
+options=('!lto')
 depends=(
   'alacritty'
   'cairo'
@@ -64,17 +70,20 @@ optdepends=(
   'ffmpeg: native VA-API/NVENC screen recording and video wallpaper thumbnail extraction'
 )
 install='niridesk.install'
-source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('SKIP')
+source=("${url}/releases/download/v${_release}/niridesk-${_release}-source.tar.gz")
+# The release job replaces this line with the exact digest. A local template
+# build must provide a trusted checksum and cannot silently bypass verification.
+sha256sums=("${NIRIDESK_RELEASE_SHA256:?Use a rendered release recipe or provide a trusted archive SHA-256}")
+[[ "${sha256sums[0]}" =~ ^[a-f0-9]{64}$ && "${_release}" =~ ^[0-9][0-9A-Za-z.+-]*$ ]] || return 1
 
 prepare() {
-  cd -- "${srcdir:?}/niri-desktop-${pkgver}" || return 1
+  cd -- "${srcdir:?}/niridesk-${_release}" || return 1
   export RUSTUP_TOOLCHAIN=stable
   cargo fetch --locked --target "${CARCH}-unknown-linux-gnu"
 }
 
 build() {
-  cd -- "${srcdir:?}/niri-desktop-${pkgver}" || return 1
+  cd -- "${srcdir:?}/niridesk-${_release}" || return 1
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-cpu=x86-64"
@@ -82,64 +91,8 @@ build() {
 }
 
 package() {
-  # Refuse to install into the build machine if called outside makepkg.
-  [[ "${srcdir:?}" == /* && "${pkgdir:?}" == /* && "${pkgdir}" != / ]] || return 1
-  cd -- "${srcdir:?}/niri-desktop-${pkgver}" || return 1
-
-  local bin
-  for bin in \
-    niridesk-shell \
-    niridesk-studio \
-    niridesk-ctl \
-    niridesk-lock \
-    niridesk-wallpaperd \
-    niridesk-stage \
-    niridesk-greeter \
-    niridesk-capture \
-    niridesk-rgb \
-    niridesk-scheduler; do
-    install -Dm0755 -- "target/release/${bin}" "${pkgdir}/usr/bin/${bin}"
-  done
-
-  # Native shell completions for niridesk-ctl (bash, fish, zsh)
-  local tmp_comp shell_spec shell_name rel_dst
-  for shell_spec in \
-    "bash:share/bash-completion/completions/niridesk-ctl" \
-    "fish:share/fish/vendor_completions.d/niridesk-ctl.fish" \
-    "zsh:share/zsh/site-functions/_niridesk-ctl"; do
-    shell_name="${shell_spec%%:*}"
-    rel_dst="${shell_spec#*:}"
-    tmp_comp="$(mktemp)"
-    if "target/release/niridesk-ctl" completions "${shell_name}" > "${tmp_comp}" && [[ -s "${tmp_comp}" ]]; then
-      install -Dm0644 -- "${tmp_comp}" "${pkgdir}/usr/${rel_dst}"
-    fi
-    rm -f -- "${tmp_comp}"
-  done
-
-  # Render systemd user units pointing at /usr/bin and /usr/share/niridesk
-  install -dm0755 -- "${pkgdir}/usr/lib/systemd/user/niri.service.d"
-  sed 's|@BIN_DIR@|/usr/bin|g' -- systemd/niridesk-shell.service.in \
-    > "${pkgdir}/usr/lib/systemd/user/niridesk-shell.service"
-  chmod 0644 -- "${pkgdir}/usr/lib/systemd/user/niridesk-shell.service"
-  install -Dm0644 -- systemd/niridesk-niri.target \
-    "${pkgdir}/usr/lib/systemd/user/niridesk-niri.target"
-  sed 's|@RENDERGUARD@|/usr/share/niridesk/tools/niri-render-guard.sh|g' \
-    -- systemd/niri.service.d/10-gpu-render-guard.conf.in \
-    > "${pkgdir}/usr/lib/systemd/user/niri.service.d/10-gpu-render-guard.conf"
-  chmod 0644 -- "${pkgdir}/usr/lib/systemd/user/niri.service.d/10-gpu-render-guard.conf"
-
-  # Packaged udev & tmpfiles templates in /usr/lib (admin /etc overrides always take precedence)
-  install -Dm0644 -- systemd/udev/65-niridesk-rgb.rules \
-    "${pkgdir}/usr/lib/udev/rules.d/65-niridesk-rgb.rules"
-  install -Dm0644 -- systemd/tmpfiles/99-niridesk-thp-madvise.conf \
-    "${pkgdir}/usr/lib/tmpfiles.d/99-niridesk-thp-madvise.conf"
-
-  # Read-only reference configs, scripts, portals & greetd templates under /usr/share/niridesk
-  install -dm0755 -- "${pkgdir}/usr/share/niridesk"
-  cp -a --no-preserve=ownership -- niri portals tools packages.txt "${pkgdir}/usr/share/niridesk/"
-  cp -a --no-preserve=ownership -- systemd/greetd systemd/system "${pkgdir}/usr/share/niridesk/"
-
-  if [[ -f LICENSE ]]; then
-    install -Dm0644 -- LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
-  fi
+  [[ "${srcdir:?}" == /* && "${pkgdir:?}" == /* && -d "${pkgdir}" && ! -L "${pkgdir}" &&
+    "$(realpath -e -- "${pkgdir}")" != / && ! -e "${pkgdir}/usr" && ! -L "${pkgdir}/usr" ]] || return 1
+  local root="${srcdir}/niridesk-${_release}"
+  bash "${root}/packaging/stage.sh" "${root}" "${root}/target/release" "${pkgdir}/usr"
 }

@@ -218,20 +218,37 @@ pick_fcitx5_starter_im() {
     fi
 }
 
-atomic_write_user_file() {
+atomic_write_user_file() (
     local dest="$1"
     local content="$2"
     local parent tmp_file
     parent="$(dirname -- "${dest}")"
-    mkdir -p -- "${parent}"
-    if [[ -L "${dest}" ]]; then
-        rm -f -- "${dest}"
+    if [[ "${dest}" != "${state_dir}/bootstrap-profile.json" ]] &&
+        ! install_parent_is_safe "${config_home}" "${parent}"; then
+        printf '  %s %s\n' "$(msg_tr 'Skipping unsafe optional path' '跳过无法安全写入的可选路径')" "${dest}" >&2
+        return 0
     fi
-    tmp_file="$(mktemp "${parent}/.tmp-niridesk.XXXXXX")"
-    printf '%s\n' "${content}" > "${tmp_file}"
-    chmod 0644 -- "${tmp_file}"
-    mv -f -- "${tmp_file}" "${dest}"
-}
+    mkdir -p -- "${parent}"
+    [[ ! -L "${dest}" && ! -L "${parent}" ]] || fail "Unsafe user configuration path: ${dest}"
+    tmp_file="$(mktemp -- "${parent}/.tmp-niridesk.XXXXXXXX")"
+    trap 'rm -f -- "${tmp_file}"' EXIT
+    if ! printf '%s\n' "${content}" > "${tmp_file}"; then
+        rm -f -- "${tmp_file}"
+        fail "Cannot stage ${dest}"
+    fi
+    if [[ "${dest}" == "${state_dir}/bootstrap-profile.json" ]]; then
+        # This generated profile is the only replaceable user file.
+        if [[ -f "${dest}" ]]; then
+            cp -aT -- "${dest}" "${BOOTSTRAP_WORK}/profile.previous"
+            mv -Tf -- "${BOOTSTRAP_WORK}/profile.previous" "${state_dir}/bootstrap-profile.previous.json"
+        fi
+        mv -Tf -- "${tmp_file}" "${dest}"
+    else
+        # A dotfile may have appeared since the plan. Never replace it.
+        ln -T -- "${tmp_file}" "${dest}" || { rm -f -- "${tmp_file}"; fail "Cannot create ${dest}"; }
+        rm -f -- "${tmp_file}"
+    fi
+)
 
 # ------------------------------------------------------------------------------
 # Section 4 · Execution Plan Summary (Used for Both --dry-run and Pre-Install)
@@ -309,7 +326,7 @@ print_bootstrap_plan() {
     "${offline_mode}" && ctl_preview="${ctl_preview} --offline"
     "${dry_run}" && ctl_preview="${ctl_preview} --dry-run"
     printf '  Delegate: %s\n' "${ctl_preview}"
-    printf '  User Audio Guard: %s/pipewire/pipewire-pulse.conf.d/51-niridesk-wine-audio.conf (512/48000 floor)\n' "${config_home}"
+    printf '  User Audio Guard: %s/pipewire/pipewire-pulse.conf.d/51-niridesk-wine-audio.conf (create if absent)\n' "${config_home}"
     if (( ${#HIGH_RATE_USB_LONGNAMES[@]} > 0 )); then
         printf '  User USB Guard:   %s/wireplumber/wireplumber.conf.d/51-niridesk-usb-audio-guard.conf (create if absent)\n' "${config_home}"
     fi
@@ -322,10 +339,10 @@ print_bootstrap_plan() {
 
     printf '\n%s==> %s\n' "${prefix}" "$(msg_tr 'Planned System-Level Templates & Services' '计划部署系统级模板与系统服务')"
     printf '  [install 0755] /usr/local/bin/niridesk-scheduler <- target/release/niridesk-scheduler (no setuid)\n'
-    printf '  [install 0755] /usr/local/bin/niridesk-greeter <- target/release/niridesk-greeter\n'
     if "${no_greeter}"; then
-        printf '  [skip]         /etc/greetd/{config.toml,niri-greeter.kdl} & /etc/pam.d/greetd-greeter (--no-greeter)\n'
+        printf '  [keep]         Current login configuration (use --enable-greeter to select greetd)\n'
     else
+        printf '  [install 0755] /usr/local/bin/niridesk-greeter <- target/release/niridesk-greeter\n'
         printf '  [install 0644] /etc/greetd/config.toml <- systemd/greetd/config.toml\n'
         printf '  [install 0644] /etc/greetd/niri-greeter.kdl <- systemd/greetd/niri-greeter.kdl\n'
         if [[ -e /etc/pam.d/greetd-greeter || -L /etc/pam.d/greetd-greeter ]]; then
@@ -361,14 +378,11 @@ print_bootstrap_plan() {
     else
         printf '  Services:      NetworkManager.service, power-profiles-daemon.service, fstrim.timer, systemd-oomd.service\n'
     fi
-    case "${FIREWALL_STATUS}" in
-        inactive)
-            printf '  Firewall:      will allow SSH if active, configure ufw default deny incoming, ufw --force enable, and enable ufw.service\n'
-            ;;
-        ufw|firewalld)
-            printf '  Firewall:      %s already active (preserving existing firewall rules)\n' "${FIREWALL_STATUS}"
-            ;;
-    esac
+    if "${enable_firewall}"; then
+        printf '  %s\n' "$(msg_tr 'UFW activation requires a local session without SSH, conflicting rules or exposed TCP listeners.' '仅本机会话、未启用 SSH、无冲突规则与对外 TCP 监听时尝试启用 UFW。')"
+    else
+        printf '  %s\n' "$(msg_tr 'Existing firewall settings will be preserved.' '保留现有防火墙设置。')"
+    fi
     if "${HAS_BLUETOOTH}"; then
         printf '  Bluetooth:     will enable bluetooth.service (and set Experimental = true in /etc/bluetooth/main.conf with backup)\n'
     else
@@ -377,6 +391,6 @@ print_bootstrap_plan() {
     if "${no_greeter}"; then
         printf '  Display Mgr:   skipped (--no-greeter)\n'
     else
-        printf '  Display Mgr:   will disable conflicting sddm/gdm/lightdm if enabled, and enable greetd.service\n'
+        printf '  Display Mgr:   back up the current display-manager.service alias and select greetd for next boot\n'
     fi
 }

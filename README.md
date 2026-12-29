@@ -113,7 +113,7 @@ NiriDesk/
 ├── portals/               # xdg-desktop-portal-gnome 优先并显式固定 FileChooser=gtk;、回退 wlr + gtk 的门户路由配置
 ├── tools/                 # lib-gpu-topology.sh (共享 PCI GPU 拓扑分类库)、niri-render-guard.sh (通用 PCI 拓扑守护) 与 system_optimize.sh (包清理审计)
 ├── packages.txt           # 官方仓库必需包与可选套装，外接屏调光、文字识别按需安装，零必需 AUR 包
-├── packaging/             # Arch Linux x86-64 基准打包（packaging/arch/niridesk/PKGBUILD 与 packaging/aur/niridesk-bin/{PKGBUILD,.SRCINFO}）
+├── packaging/             # Arch 源码包与预编译包共用文件清单，生成发布归档、校验值和配方
 ├── .github/workflows/     # Arch CI、x86-64 可复现构建/可选 GPG 发布流水线与每周 Arch Rolling ABI 金丝雀探针
 ├── bootstrap.sh           # 一键从零三档引导器（lite ⊂ standard ⊂ full，0 AUR；主控 + tools/lib/*.sh）
 ├── control.sh             # 桌面生命周期管理脚本 (bootstrap/install/repair/build/update/status/doctor/check/clean-cache/uninstall/print-sudo-cleanup/print-cutover)
@@ -134,6 +134,8 @@ NiriDesk/
 ./bootstrap.sh --dry-run --yes --profile standard  # 零修改预演本机探测与安装计划
 ```
 
+引导器默认保留现有登录器和防火墙。`--yes` 只确认常规安装。需要更换登录器或启用防火墙时，分别查看[安装说明](docs/INSTALL.md)中的 `--enable-greeter` 和 `--enable-firewall`。
+
 ### 已有桌面的增量构建与日常运维（切勿 `sudo ./control.sh`）
 
 ```bash
@@ -146,7 +148,7 @@ NiriDesk/
 ./control.sh clean-cache          # 清理过期 Cargo 调试构建缓存（优先 cargo-sweep --time 14，未装则安全清理 target/debug 并严格保留 target/release）
 ./control.sh print-cutover        # 只读核查可选系统级文件（greetd / udev RGB / THP tmpfiles / snapper drop-in + ZRAM 50-niridesk.conf / sysctl / BT Experimental）并输出手动 sudo 指引
 ./control.sh print-sudo-cleanup   # 检查逆向依赖并输出精确的 sudo pacman -R 清理命令（绝不自动执行 sudo）
-./control.sh uninstall --dry-run  # 预览卸载与备份恢复计划
+./control.sh uninstall --dry-run  # 只预览可证明归属的托管项和原件，保留未登记或后来修改的文件
 ```
 
 完整安装、可选官方增强包与回退说明见 [docs/INSTALL.md](docs/INSTALL.md)。

@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Installation and release
+
+- Track the original and deployed state of each user file. Preserve unrelated files, matching untracked links and later edits during upgrades and uninstall.
+- Check system templates in a root-owned staging directory before publication. Keep login manager and firewall changes opt-in, including unattended installs.
+- Build source and binary packages from a shared asset list. Generate checksum-bound recipes from the actual archives and keep manual builds separate from publishing.
+
 ### Service management
 
 - Link installed launchers to the services and timers in their packages. Search installed and loaded units together and review merged definitions from the same panel.

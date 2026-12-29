@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Unit renderers, backup manifest helpers, package inspection, completion installer, build/link,
+# Unit renderers, package inspection, completion installer, build/link,
 # and user-config deployment helpers sourced by `control.sh`.
 #
 # Responsibility:
 #   - Renders `niridesk-shell.service` and `10-gpu-render-guard.conf` safely (immune to Bash 5.3
-#     `patsub_replacement`), records rollback backups, inspects official packages, prints read-only
+#     `patsub_replacement`), stages snapshots, inspects official packages, prints read-only
 #     `sudo` cleanup & system cutover guidance, builds/links binaries, and deploys XDG configs.
 # Boundaries:
 #   - Sourced library only; safe to source in `check.sh` hostile-path renderer tests.
@@ -32,25 +32,6 @@ render_gpu_guard_dropin() {
     printf '\n'
 }
 
-
-record_original_backup() {
-    local rel_key="$1"
-    local backup_path="$2"
-    mkdir -p -- "${state_dir}"
-    if [[ -f "${originals_manifest}" ]]; then
-        if LC_ALL=C awk -F'\t' -v k="${rel_key}" '$1 == k { found=1 } END { exit(found ? 0 : 1) }' "${originals_manifest}"; then
-            return 0
-        fi
-    fi
-    printf '%s\t%s\n' "${rel_key}" "${backup_path}" >> "${originals_manifest}"
-}
-
-lookup_original_backup() {
-    local rel_key="$1"
-    if [[ -f "${originals_manifest}" ]]; then
-        LC_ALL=C awk -F'\t' -v k="${rel_key}" '$1 == k { print $2; exit }' "${originals_manifest}"
-    fi
-}
 
 REQUIRED_PACKAGES=()
 MISSING_PACKAGES=()
@@ -265,68 +246,6 @@ print_system_cutover() {
 # root-owned executable and intentionally never resolved through this directory.
 BINARIES=(niridesk-shell niridesk-studio niridesk-ctl niridesk-lock niridesk-wallpaperd niridesk-stage niridesk-greeter niridesk-capture niridesk-rgb)
 
-install_shell_completions() {
-    local ctl_bin="$1"
-    if [[ ! -x "${ctl_bin}" ]]; then
-        printf '  [skip] shell completions (binary missing or not executable: %s)\n' "${ctl_bin}"
-        return 0
-    fi
-
-    local spec shell_name dst tmp_comp
-    for spec in \
-        "bash:${data_home}/bash-completion/completions/niridesk-ctl" \
-        "fish:${config_home}/fish/completions/niridesk-ctl.fish" \
-        "zsh:${data_home}/zsh/site-functions/_niridesk-ctl"; do
-        shell_name="${spec%%:*}"
-        dst="${spec#*:}"
-        tmp_comp="$(mktemp)"
-        if "${ctl_bin}" completions "${shell_name}" > "${tmp_comp}" && [[ -s "${tmp_comp}" ]]; then
-            install -Dm0644 -- "${tmp_comp}" "${dst}"
-            printf '  installed %s completion -> %s\n' "${shell_name}" "${dst}"
-        else
-            printf '  [skip] failed generating %s completion via %s\n' "${shell_name}" "${ctl_bin}" >&2
-        fi
-        rm -f -- "${tmp_comp}"
-    done
-}
-
-build_and_link_binaries() {
-    local cargo_args=(build --workspace --release)
-    if "${offline_mode}"; then
-        cargo_args+=(--offline)
-    fi
-
-    if "${dry_run}"; then
-        printf '[dry-run] (cd %q && cargo %s)\n' "${root}" "${cargo_args[*]}"
-        local b
-        for b in "${BINARIES[@]}"; do
-            printf '[dry-run] link %s/%s -> %s/target/release/%s\n' "${bin_home}" "${b}" "${root}" "${b}"
-        done
-        printf '[dry-run] install bash completion -> %s/bash-completion/completions/niridesk-ctl\n' "${data_home}"
-        printf '[dry-run] install fish completion -> %s/fish/completions/niridesk-ctl.fish\n' "${config_home}"
-        printf '[dry-run] install zsh completion -> %s/zsh/site-functions/_niridesk-ctl\n' "${data_home}"
-        return 0
-    fi
-
-    printf '%s\n' "$(msg_tr '==> Building native Rust release binaries...' '==> 正在编译原生 Rust release 工作区...')"
-    if ! "${offline_mode}" && ( cd -- "${root}" && cargo metadata --offline >/dev/null 2>&1 ); then
-        cargo_args+=(--offline)
-    fi
-    ( cd -- "${root}" && cargo "${cargo_args[@]}" )
-
-    mkdir -p -- "${bin_home}"
-    local b src_bin dst_bin
-    for b in "${BINARIES[@]}"; do
-        src_bin="${root}/target/release/${b}"
-        [[ -x "${src_bin}" ]] || fail "Expected release binary missing: ${src_bin}"
-        dst_bin="${bin_home}/${b}"
-        atomic_symlink "${src_bin}" "${dst_bin}"
-        printf '  linked %s -> %s\n' "${dst_bin}" "${src_bin}"
-    done
-
-    install_shell_completions "${root}/target/release/niridesk-ctl"
-}
-
 reload_user_systemd() {
     if "${dry_run}"; then
         printf '[dry-run] systemctl --user daemon-reload\n'
@@ -341,153 +260,145 @@ reload_user_systemd() {
     fi
 }
 
-deploy_configs() {
-    # Machine-local configs (`niri/monitor.kdl`, `niri/conf/display-settings.kdl`, `niri/conf/render-guard.kdl`)
-    # are git-ignored and intentionally preserved intact when present. `niri-render-guard.sh` safely
-    # initializes `conf/render-guard.kdl` if absent and only edits its own marker block.
-    if [[ -x "${root}/tools/niri-render-guard.sh" ]]; then
-        if "${dry_run}"; then
-            run_with_timeout 10 "${root}/tools/niri-render-guard.sh" --dry-run --config "${root}/niri/conf/render-guard.kdl"
-        else
-            run_with_timeout 10 "${root}/tools/niri-render-guard.sh" --config "${root}/niri/conf/render-guard.kdl"
-        fi
-    fi
-
-    if command -v niri >/dev/null 2>&1; then
-        run_with_timeout 10 niri validate -c "${root}/niri/config.kdl"
-        run_with_timeout 10 niri validate -c "${root}/niri/preview.kdl"
-    fi
-
-    local ts backup_root
-    ts="$(date -u +%Y%m%dT%H%M%SZ)"
-    backup_root="${state_dir}/backups/${ts}"
-
-    local shell_unit_text guard_dropin_text
-    shell_unit_text="$(render_shell_service)"
-    guard_dropin_text="$(render_gpu_guard_dropin)"
-
-    # Managed symlink pairs: rel_key | source_target
-    local link_keys=(
-        "niri"
-        "systemd/user/niridesk-niri.target"
-        "xdg-desktop-portal/niri-portals.conf"
-        "xdg-desktop-portal-wlr/config"
-    )
-    local link_targets=(
-        "${root}/niri"
-        "${root}/systemd/niridesk-niri.target"
-        "${root}/portals/niri-portals.conf"
-        "${root}/portals/xdg-desktop-portal-wlr.conf"
-    )
-
-    local i rel dest expected backup_dest
-    for i in "${!link_keys[@]}"; do
-        rel="${link_keys[$i]}"
-        expected="${link_targets[$i]}"
-        dest="${config_home}/${rel}"
-        if [[ -L "${dest}" ]] && [[ "$(readlink -- "${dest}")" == "${expected}" ]]; then
-            printf '  up-to-date: %s\n' "${dest}"
-            continue
-        fi
-        if "${dry_run}"; then
-            printf '[dry-run] link %s -> %s\n' "${dest}" "${expected}"
-            continue
-        fi
-        if [[ -e "${dest}" || -L "${dest}" ]]; then
-            backup_dest="${backup_root}/${rel}"
-            mkdir -p -- "$(dirname -- "${backup_dest}")"
-            mv -f -- "${dest}" "${backup_dest}"
-            record_original_backup "${rel}" "${backup_dest}"
-            printf '  backed up %s -> %s\n' "${dest}" "${backup_dest}"
-        fi
-        atomic_symlink "${expected}" "${dest}"
-        printf '  deployed %s -> %s\n' "${dest}" "${expected}"
-    done
-
-    # Managed generated unit files: rel_key | rendered_text
-    local text_keys=(
-        "systemd/user/niridesk-shell.service"
-        "systemd/user/niri.service.d/10-gpu-render-guard.conf"
-    )
-    local text_payloads=(
-        "${shell_unit_text}"
-        "${guard_dropin_text}"
-    )
-
-    for i in "${!text_keys[@]}"; do
-        rel="${text_keys[$i]}"
-        expected="${text_payloads[$i]}"
-        dest="${config_home}/${rel}"
-        if [[ -f "${dest}" && -r "${dest}" && ! -L "${dest}" ]] && [[ "$(<"${dest}")" == "${expected}" ]]; then
-            printf '  up-to-date: %s\n' "${dest}"
-            continue
-        fi
-        if "${dry_run}"; then
-            printf '[dry-run] write %s\n' "${dest}"
-            continue
-        fi
-        if [[ -e "${dest}" || -L "${dest}" ]]; then
-            if [[ -z "$(lookup_original_backup "${rel}")" ]]; then
-                backup_dest="${backup_root}/${rel}"
-                mkdir -p -- "$(dirname -- "${backup_dest}")"
-                cp -a -- "${dest}" "${backup_dest}"
-                record_original_backup "${rel}" "${backup_dest}"
-            fi
-        fi
-        atomic_write_file "${dest}" "${expected}"
-        printf '  wrote %s\n' "${dest}"
-    done
-
-    # Retire legacy pre-NiriDesk multi-daemon systemd unit files cleanly if present
-    local obsolete_units=(
-        "systemd/user/niridesk@.service"
-        "systemd/user/niridesk-lock@.service"
-        "systemd/user/swaync.service.d/10-niridesk.conf"
-        "systemd/user/niridesk@wallpaper.service.d/10-audio-order.conf"
-    )
-    for rel in "${obsolete_units[@]}"; do
-        dest="${config_home}/${rel}"
-        local unit_base="${rel##*/}"
-        if [[ -e "${dest}" || -L "${dest}" ]]; then
-            if "${dry_run}"; then
-                printf '[dry-run] retire legacy unit %s\n' "${dest}"
-            else
-                if command -v systemctl >/dev/null 2>&1; then
-                    case "${unit_base}" in
-                        *@*) ;;
-                        *.service|*.target|*.timer)
-                            run_with_timeout 10 systemctl --user disable --now "${unit_base}" >/dev/null 2>&1 || true
-                            ;;
-                    esac
-                fi
-                backup_dest="${backup_root}/retired/${rel}"
-                mkdir -p -- "$(dirname -- "${backup_dest}")"
-                mv -f -- "${dest}" "${backup_dest}"
-                rmdir --ignore-fail-on-non-empty -- "$(dirname -- "${dest}")" 2>/dev/null || true
-                printf '  retired legacy unit %s -> %s\n' "${dest}" "${backup_dest}"
-            fi
-        fi
-        local wants_link
-        local wants_globs=()
-        case "${unit_base}" in
-            *@*)
-                local unit_pfx="${unit_base%%@*}@"
-                local unit_sfx="${unit_base#*@}"
-                wants_globs=("${config_home}/systemd/user"/*.wants/"${unit_pfx}"*"${unit_sfx}")
-                ;;
-            *.service|*.target|*.timer)
-                wants_globs=("${config_home}/systemd/user"/*.wants/"${unit_base}")
-                ;;
+stage_shell_completions() {
+    local ctl="$1" name key output
+    for name in bash fish zsh; do
+        case "${name}" in
+            bash|zsh) key="@data/${name}" ;;
+            fish) key=fish/completions/niridesk-ctl.fish ;;
         esac
-        for wants_link in "${wants_globs[@]}"; do
-            [[ -L "${wants_link}" ]] || continue
-            if "${dry_run}"; then
-                printf '[dry-run] remove stale wants symlink %s\n' "${wants_link}"
-            else
-                rm -f -- "${wants_link}"
-                rmdir --ignore-fail-on-non-empty -- "$(dirname -- "${wants_link}")" 2>/dev/null || true
-            fi
-        done
+        output="${deployment_work}/completion-${name}"
+        # Optional completions must never truncate an existing shell startup file.
+        if (ulimit -f 1024 && run_with_timeout 10 "${ctl}" completions "${name}" > "${output}") &&
+            [[ -s "${output}" ]]; then
+            chmod 0644 -- "${output}"
+            deployment_plan_item "${key}" "${output}"
+        else
+            printf '  %s %s\n' "$(msg_tr 'Could not generate completion for' '无法生成以下终端的补全文件')" "${name}" >&2
+        fi
     done
 }
 
+deploy_user_files() {
+    deployment_load
+    if [[ "${action}" != build ]]; then
+        validate_deployed_configs
+    fi
+    if ! "${dry_run}"; then
+        deployment_begin
+    fi
+    build_and_link_binaries
+    if [[ "${action}" != build ]]; then
+        deploy_configs
+    fi
+    if ! "${dry_run}"; then
+        deployment_commit
+    fi
+}
+
+build_and_link_binaries() {
+    # Keep cargo, status, symlink targets and the two root-owned bootstrap
+    # helpers on the same output tree, even with a global Cargo target-dir.
+    local cargo_args=(build --workspace --release --locked --target-dir "${root}/target")
+    local b src_bin
+    if "${offline_mode}"; then
+        cargo_args+=(--offline)
+    fi
+    if "${dry_run}"; then
+        printf '[dry-run] (cd %q && cargo' "${root}"
+        printf ' %q' "${cargo_args[@]}"
+        printf ')\n'
+        for b in "${BINARIES[@]}"; do
+            printf '[dry-run] link %s/%s -> %s/target/release/%s\n' "${bin_home}" "${b}" "${root}" "${b}"
+        done
+        printf '[dry-run] install bash, fish and zsh completions\n'
+        return 0
+    fi
+
+    printf '%s\n' "$(msg_tr '==> Building native Rust release binaries...' '==> 正在编译原生 Rust 工作区...')"
+    if ! "${offline_mode}" && (cd -- "${root}" && run_with_timeout 30 cargo metadata --offline --locked --format-version 1 >/dev/null 2>&1); then
+        cargo_args+=(--offline)
+    fi
+    (cd -- "${root}" && run_with_timeout 7200 cargo "${cargo_args[@]}")
+
+    for b in "${BINARIES[@]}" niridesk-scheduler; do
+        src_bin="${root}/target/release/${b}"
+        [[ -f "${src_bin}" && -x "${src_bin}" && ! -L "${src_bin}" ]] || fail "Missing or unsafe release binary: ${src_bin}"
+    done
+    for b in "${BINARIES[@]}"; do
+        deployment_stage_link "@bin/${b}"
+    done
+    stage_shell_completions "${root}/target/release/niridesk-ctl"
+}
+
+validate_deployed_configs() {
+    if ! command -v niri >/dev/null 2>&1; then
+        "${dry_run}" && return 0
+        fail "$(msg_tr 'Niri is required for configuration validation.' '需要安装 Niri 才能校验配置。')"
+    fi
+    run_with_timeout 10 niri validate -c "${root}/niri/config.kdl"
+    run_with_timeout 10 niri validate -c "${root}/niri/preview.kdl"
+}
+
+stage_render_guard() {
+    local guard="${root}/tools/niri-render-guard.sh" conf="${root}/niri/conf"
+    local staged="${deployment_work}/guard" f
+    [[ -x "${guard}" ]] || return 0
+    if "${dry_run}"; then
+        run_with_timeout 10 "${guard}" --dry-run --config "${conf}/render-guard.kdl"
+        return 0
+    fi
+    if ! deployment_parent_is_safe @guard; then
+        printf '  %s %s\n' "$(msg_tr 'Keeping the existing render guard' '保留原渲染守护配置')" "${conf}" >&2
+        return 0
+    fi
+    # Render in a private sibling tree. A helper may also migrate the old local.kdl
+    # marker. Do not let a failed build/validation rewrite the active checkout.
+    if [[ -L "${conf}/render-guard.kdl" ]]; then
+        printf '  %s %s\n' "$(msg_tr 'Keeping symlink' '保留符号链接')" "${conf}/render-guard.kdl" >&2
+        return 0
+    fi
+    mkdir -m 0700 -- "${staged}"
+    for f in render-guard.kdl xe-vrr-matches.conf; do
+        if [[ -f "${conf}/${f}" && ! -L "${conf}/${f}" ]]; then
+            cp -aT -- "${conf}/${f}" "${staged}/${f}"
+        fi
+    done
+    if run_with_timeout 10 "${guard}" --config "${staged}/render-guard.kdl" &&
+        [[ -s "${staged}/render-guard.kdl" && ! -L "${staged}/render-guard.kdl" ]] &&
+        run_with_timeout 10 niri validate -c "${staged}/render-guard.kdl"; then
+        deployment_plan_item @guard "${staged}/render-guard.kdl"
+    else
+        printf '  %s\n' "$(msg_tr 'Keeping the existing render guard.' '保留原渲染守护配置。')" >&2
+    fi
+}
+
+deploy_configs() {
+    stage_render_guard
+    local key
+    for key in niri systemd/user/niridesk-niri.target xdg-desktop-portal/niri-portals.conf xdg-desktop-portal-wlr/config; do
+        if "${dry_run}"; then
+            printf '[dry-run] link %s -> %s\n' "${deployment_dest[${key}]}" "${deployment_link[${key}]}"
+        else
+            deployment_stage_link "${key}"
+        fi
+    done
+    if "${dry_run}"; then
+        printf '[dry-run] render systemd user service and GPU drop-in\n'
+        return 0
+    fi
+    render_shell_service > "${deployment_work}/shell.service"
+    render_gpu_guard_dropin > "${deployment_work}/guard.conf"
+    chmod 0644 -- "${deployment_work}/shell.service" "${deployment_work}/guard.conf"
+    deployment_plan_item systemd/user/niridesk-shell.service "${deployment_work}/shell.service"
+    deployment_plan_item systemd/user/niri.service.d/10-gpu-render-guard.conf "${deployment_work}/guard.conf"
+
+    # Legacy service files and *.wants symlinks have no ownership record. The
+    # session launcher already retires old runtime units. Keep administrator edits.
+    for key in niridesk@.service niridesk-lock@.service swaync.service.d/10-niridesk.conf \
+        niridesk@wallpaper.service.d/10-audio-order.conf; do
+        if [[ -e "${config_home}/systemd/user/${key}" || -L "${config_home}/systemd/user/${key}" ]]; then
+            printf '  %s %s\n' "$(msg_tr 'Keeping untracked legacy unit' '保留未登记的旧单元')" "${key}" >&2
+        fi
+    done
+}

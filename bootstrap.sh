@@ -16,7 +16,7 @@
 # Managed Targets:
 #   - Optional `/etc/pacman.conf` (`[multilib]` enabled with timestamped backup on `full` profile)
 #   - `/usr/local/bin/niridesk-{greeter,scheduler}` (0755, no setuid or file capabilities)
-#   - `/etc/greetd/config.toml` & `/etc/greetd/niri-greeter.kdl` (0644, unless `--no-greeter`)
+#   - `/etc/greetd/config.toml` & `/etc/greetd/niri-greeter.kdl` (0644, only with `--enable-greeter`)
 #   - `/etc/udev/rules.d/65-niridesk-rgb.rules` (0644) + `udevadm` reload
 #   - `/etc/tmpfiles.d/99-niridesk-thp-madvise.conf` (0644) + `systemd-tmpfiles --create`
 #   - `/etc/systemd/zram-generator.conf.d/50-niridesk.conf` (0644, created ONLY if absent and no legacy `/etc/systemd/zram-generator.conf` exists)
@@ -33,30 +33,25 @@
 #   - Never stops an active graphical display manager mid-session (`greetd` uses `enable` without `--now`).
 set -euo pipefail
 
-root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+root="$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")"
 config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
 state_home="${XDG_STATE_HOME:-$HOME/.local/state}"
 bin_home="${XDG_BIN_HOME:-$HOME/.local/bin}"
 state_dir="${state_home}/niridesk"
 
-# Temporary files created during rendering are cleaned up on exit/interrupt.
-BOOTSTRAP_TMP_FILES=()
-cleanup_bootstrap_temps() {
-    local f
-    for f in "${BOOTSTRAP_TMP_FILES[@]+"${BOOTSTRAP_TMP_FILES[@]}"}"; do
-        if [[ -n "${f}" && -e "${f}" ]]; then
-            rm -f -- "${f}" 2>/dev/null || true
-        fi
-    done
+# Command substitutions run in subshells. Allocate one private directory in
+# the parent so EXIT also cleans files created by $(make_temp_file ...).
+BOOTSTRAP_WORK=""
+bootstrap_begin_rendering() {
+    BOOTSTRAP_WORK="$(mktemp -d -- "${state_dir}/.bootstrap.XXXXXXXX")"
+    trap 'rm -rf -- "${BOOTSTRAP_WORK}"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
 }
-trap cleanup_bootstrap_temps EXIT INT TERM
 
 make_temp_file() {
-    local prefix="$1"
-    local tmp
-    tmp="$(mktemp "/tmp/${prefix}.XXXXXX")"
-    BOOTSTRAP_TMP_FILES+=("${tmp}")
-    printf '%s' "${tmp}"
+    mktemp -- "${BOOTSTRAP_WORK:?}/$1.XXXXXXXX"
 }
 
 
@@ -68,8 +63,12 @@ ui_lang="$(detect_ui_language)"
 source "${root}/tools/lib/bootstrap-hw.sh"
 # shellcheck source=tools/lib/bootstrap-render.sh
 source "${root}/tools/lib/bootstrap-render.sh"
+# shellcheck source=tools/lib/bootstrap-transaction.sh
+source "${root}/tools/lib/bootstrap-transaction.sh"
 # shellcheck source=tools/lib/bootstrap-pam.sh
 source "${root}/tools/lib/bootstrap-pam.sh"
+# shellcheck source=tools/lib/bootstrap-firewall.sh
+source "${root}/tools/lib/bootstrap-firewall.sh"
 
 usage() {
     if [[ "${ui_lang}" == "zh_CN" ]]; then
@@ -88,7 +87,9 @@ NiriDesk · x86_64 Arch Linux 零基础一键桌面引导安装器 (Zero-to-Desk
                         旧别名兼容映射: minimal->lite, desktop->standard, gaming/creator->full
   --yes               非交互模式，自动确认所有提示（pacman 自动使用 --noconfirm）
   --dry-run           仅打印完整硬件探测结果、软件清单、配置与服务变更计划，不执行任何写入或 sudo
-  --no-greeter        跳过 /etc/greetd 配置写入与 greetd.service 启用（保留现有登录器或 TTY）
+  --enable-greeter    显式选择 greetd 作为下次启动的登录器（备份已有别名）
+  --no-greeter        保留现有登录器或 TTY，跳过 greetd 配置与切换（默认）
+  --enable-firewall   本机安全检查通过时启用 UFW 现有策略，默认不改防火墙
   --no-reboot         安装完成后不询问重启
   --no-packages       跳过 pacman 软件包同步与安装（仅构建 Rust 与部署配置/服务）
   --offline           向 Cargo 构建传递 --offline 参数
@@ -110,7 +111,9 @@ Options:
                         Legacy alias mapping: minimal->lite, desktop->standard, gaming/creator->full
   --yes               Non-interactive mode; skip confirmation prompts (passes --noconfirm to pacman)
   --dry-run           Print planned hardware detections, packages, configs & services without modifying anything or running sudo
-  --no-greeter        Skip /etc/greetd templates and greetd.service activation
+  --enable-greeter    Select greetd for the next boot and back up the existing alias
+  --no-greeter        Preserve the existing display manager or TTY (default)
+  --enable-firewall   Enable existing UFW policy after local safety checks (off by default)
   --no-reboot         Skip end-of-install reboot prompt
   --no-packages       Skip pacman package installation step
   --offline           Pass --offline to cargo build via control.sh
@@ -125,7 +128,9 @@ profile_alias_from=""
 profile_explicit=false
 confirmed=false
 dry_run=false
-no_greeter=false
+no_greeter=true
+greeter_option=""
+enable_firewall=false
 no_reboot=false
 skip_packages=false
 offline_mode=false
@@ -183,8 +188,16 @@ while [[ $# -gt 0 ]]; do
             dry_run=true
             shift
             ;;
-        --no-greeter)
+        --enable-firewall)
+            enable_firewall=true
+            shift
+            ;;
+        --enable-greeter|--no-greeter)
+            [[ -z "${greeter_option}" || "${greeter_option}" == "$1" ]] ||
+                fail "$(msg_tr 'Conflicting display manager options.' '登录器选项冲突。')"
+            greeter_option="$1"
             no_greeter=true
+            [[ "$1" != --enable-greeter ]] || no_greeter=false
             shift
             ;;
         --no-reboot)
@@ -254,10 +267,8 @@ run_live_bootstrap() {
     command -v flock >/dev/null 2>&1 || fail "flock (util-linux) is required."
     command -v sudo >/dev/null 2>&1 || fail "sudo is required to install Arch packages and system templates."
 
-    [[ ! -L "${state_dir}" ]] || fail "State directory ${state_dir} must not be a symlink."
-    mkdir -p -- "${state_dir}"
-    [[ ! -L "${state_dir}/bootstrap.lock" ]] || fail "Lock file ${state_dir}/bootstrap.lock must not be a symlink."
-    (umask 077 && : >> "${state_dir}/bootstrap.lock")
+    validate_install_paths "${config_home}" "${XDG_DATA_HOME:-$HOME/.local/share}" "${state_home}" "${bin_home}" "${root}"
+    prepare_state_lock bootstrap
     exec 8>>"${state_dir}/bootstrap.lock"
     flock -n 8 || fail "Another bootstrap.sh operation is currently running."
 
@@ -272,6 +283,7 @@ run_live_bootstrap() {
         esac
     fi
 
+    bootstrap_begin_rendering
     printf '%s\n' "$(msg_tr '==> Requesting sudo verification...' '==> 正在校验 sudo 管理员权限...')"
     sudo -v || fail "sudo authentication failed."
 
@@ -302,12 +314,12 @@ run_live_bootstrap() {
     local pulse_conf="${config_home}/pipewire/pipewire-pulse.conf.d/51-niridesk-wine-audio.conf"
     local pulse_body
     pulse_body="$(render_pipewire_pulse_wine_conf)"
-    if [[ ! -f "${pulse_conf}" || -L "${pulse_conf}" ]] || [[ "$(<"${pulse_conf}")" != "${pulse_body}" ]]; then
+    if [[ ! -e "${pulse_conf}" && ! -L "${pulse_conf}" ]]; then
         atomic_write_user_file "${pulse_conf}" "${pulse_body}"
         printf '  [wrote] %s\n' "${pulse_conf}"
         audio_changed=true
     else
-        printf '  [up-to-date] %s\n' "${pulse_conf}"
+        printf '  [keep] %s already exists\n' "${pulse_conf}"
     fi
 
     if (( ${#HIGH_RATE_USB_LONGNAMES[@]} > 0 )); then
@@ -351,28 +363,18 @@ run_live_bootstrap() {
     printf '%s\n' "$(msg_tr '==> Installing system templates (/usr/local/bin, /etc)...' '==> 正在部署系统级模板文件（/usr/local/bin 与 /etc）...')"
     sudo -v || fail "sudo authentication expired or failed."
 
-    local greeter_bin="${root}/target/release/niridesk-greeter"
-    install_system_template "${greeter_bin}" /usr/local/bin/niridesk-greeter 0755 false || true
-
-    # Only the system installation owns the priority helper. Studio will not
-    # elevate a user path or silently fall back to renice after authentication.
-    install_system_template "${root}/target/release/niridesk-scheduler" /usr/local/bin/niridesk-scheduler 0755 false || true
-
-    if ! "${no_greeter}"; then
-        install_system_template "${root}/systemd/greetd/config.toml" /etc/greetd/config.toml 0644 false || true
-        install_system_template "${root}/systemd/greetd/niri-greeter.kdl" /etc/greetd/niri-greeter.kdl 0644 false || true
-        install_system_template "${root}/systemd/greetd/pam-greetd-greeter" /etc/pam.d/greetd-greeter 0644 true || true
-    fi
+    install_session_templates
     configure_keyring_pam_autounlock
 
-    if install_system_template "${root}/systemd/udev/65-niridesk-rgb.rules" /etc/udev/rules.d/65-niridesk-rgb.rules 0644 false; then
+    install_system_template "${root}/systemd/udev/65-niridesk-rgb.rules" /etc/udev/rules.d/65-niridesk-rgb.rules 0644 false
+    if "${SYSTEM_TEMPLATE_CHANGED}"; then
         if command -v udevadm >/dev/null 2>&1; then
             sudo udevadm control --reload-rules || true
             sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb || true
         fi
     fi
 
-    install_system_template "${root}/systemd/tmpfiles/99-niridesk-thp-madvise.conf" /etc/tmpfiles.d/99-niridesk-thp-madvise.conf 0644 false || true
+    install_system_template "${root}/systemd/tmpfiles/99-niridesk-thp-madvise.conf" /etc/tmpfiles.d/99-niridesk-thp-madvise.conf 0644 false
     if command -v systemd-tmpfiles >/dev/null 2>&1; then
         sudo systemd-tmpfiles --create /etc/tmpfiles.d/99-niridesk-thp-madvise.conf || true
     fi
@@ -383,15 +385,15 @@ run_live_bootstrap() {
     else
         zram_tmp="$(make_temp_file "niridesk-zram")"
         render_zram_conf > "${zram_tmp}"
-        if install_system_template "${zram_tmp}" /etc/systemd/zram-generator.conf.d/50-niridesk.conf 0644 true; then
-            zram_created=true
-        fi
+        install_system_template "${zram_tmp}" /etc/systemd/zram-generator.conf.d/50-niridesk.conf 0644 true
+        zram_created="${SYSTEM_TEMPLATE_CHANGED}"
     fi
 
     local sysctl_tmp
     sysctl_tmp="$(make_temp_file "niridesk-sysctl")"
     render_sysctl_studio_conf > "${sysctl_tmp}"
-    if install_system_template "${sysctl_tmp}" /etc/sysctl.d/99-niridesk-studio.conf 0644 true; then
+    install_system_template "${sysctl_tmp}" /etc/sysctl.d/99-niridesk-studio.conf 0644 true
+    if "${SYSTEM_TEMPLATE_CHANGED}"; then
         if command -v sysctl >/dev/null 2>&1; then
             sudo sysctl --load=/etc/sysctl.d/99-niridesk-studio.conf || true
         fi
@@ -400,13 +402,12 @@ run_live_bootstrap() {
     local systemd_reload_needed=false
     detect_snapper_state
     if "${SNAPPER_PRESENT}"; then
-        if install_system_template \
+        install_system_template \
             "${root}/systemd/system/snapper-cleanup-retry.conf" \
             /etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf \
             0644 \
-            false; then
-            systemd_reload_needed=true
-        fi
+            false
+        systemd_reload_needed="${SYSTEM_TEMPLATE_CHANGED}"
     fi
 
     local is_booted=false
@@ -437,24 +438,7 @@ run_live_bootstrap() {
     enable_unit_safely fstrim.timer true "${is_booted}"
     enable_unit_safely systemd-oomd.service true "${is_booted}"
 
-    detect_firewall_state
-    if [[ "${FIREWALL_STATUS}" == "inactive" ]]; then
-        if command -v ufw >/dev/null 2>&1; then
-            if [[ -n "${SSH_CONNECTION:-}" ]] \
-                || (command -v systemctl >/dev/null 2>&1 && (systemctl is-enabled --quiet sshd.service 2>/dev/null || systemctl is-active --quiet sshd.service 2>/dev/null)); then
-                sudo ufw allow OpenSSH || sudo ufw allow 22/tcp || true
-                printf '  [ok] allowed SSH through ufw before enabling firewall\n'
-            fi
-            sudo ufw default deny incoming
-            sudo ufw --force enable \
-                || printf '  [warn] ufw enable deferred (e.g. chroot or kernel netfilter unavailable)\n' >&2
-            enable_unit_safely ufw.service true "${is_booted}"
-        else
-            printf '  [warn] ufw command not found; skipping firewall activation\n' >&2
-        fi
-    else
-        printf '  [keep] firewall already active (%s); leaving untouched.\n' "${FIREWALL_STATUS}"
-    fi
+    bootstrap_configure_firewall
 
     if "${HAS_BLUETOOTH}"; then
         if [[ -L /etc/bluetooth/main.conf ]]; then
@@ -476,7 +460,7 @@ run_live_bootstrap() {
                     else
                         { cat "${bt_src}"; printf '\n[General]\nExperimental = true\n'; } > "${bt_tmp}"
                     fi
-                    install_system_template "${bt_tmp}" /etc/bluetooth/main.conf 0644 false || true
+                    install_system_template "${bt_tmp}" /etc/bluetooth/main.conf 0644 false "${bt_src}"
                 fi
             fi
         fi
@@ -487,22 +471,7 @@ run_live_bootstrap() {
         enable_unit_safely cups.socket true "${is_booted}"
     fi
 
-    if ! "${no_greeter}"; then
-        if unit_exists greetd.service; then
-            local dm
-            for dm in sddm.service gdm.service lightdm.service ly.service lxdm.service; do
-                if systemctl is-enabled --quiet "${dm}" 2>/dev/null; then
-                    sudo systemctl disable -- "${dm}"
-                    printf '  [disabled] conflicting display manager %s\n' "${dm}"
-                fi
-            done
-            # Never use --now when switching display managers so an active session is not terminated mid-script.
-            sudo systemctl enable --force -- greetd.service
-            printf '  [enabled] greetd.service (activates on next boot/reboot)\n'
-        else
-            printf '  [warn] greetd.service not found; skipping display manager activation\n' >&2
-        fi
-    fi
+    activate_session_templates
 
     # Record deployed 3-tier profile for Studio Health Audit & Onboarding Strip (live mode only).
     local recorded_ts
@@ -512,7 +481,7 @@ run_live_bootstrap() {
 
     # Step 6: Summary & optional reboot offer.
     local greeter_note="greetd + /usr/local/bin/niridesk-greeter"
-    "${no_greeter}" && greeter_note="skipped (--no-greeter)"
+    "${GREETER_READY}" || greeter_note="unchanged"
     printf '\n'
     printf '========================================================================\n'
     printf '%s\n' "$(msg_tr '  NiriDesk Zero-to-Desktop Bootstrap Complete!' '  NiriDesk 一键全桌面部署全部完成！')"
@@ -528,7 +497,7 @@ run_live_bootstrap() {
     if ! "${no_reboot}" && ! "${confirmed}" && [[ -t 0 && -t 1 ]] && "${is_booted}"; then
         local rb=""
         printf '\n'
-        read -r -p "$(msg_tr 'Reboot now to enter the greetd graphical login? [y/N] ' '是否立即重启以进入 greetd 图形登录界面？ [y/N] ')" rb || return 0
+        read -r -p "$(msg_tr 'Reboot now? [y/N] ' '是否立即重启？ [y/N] ')" rb || return 0
         case "${rb}" in
             y|Y|yes|YES)
                 sudo systemctl reboot

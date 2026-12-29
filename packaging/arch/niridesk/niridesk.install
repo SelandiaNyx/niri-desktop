@@ -4,8 +4,9 @@ post_install() {
 ==> NiriDesk installed to /usr/bin and /usr/share/niridesk.
 ==> User configs (~/.config/niri) and /etc/greetd are NEVER overwritten automatically.
 ==> Quick user setup:
-    1. Copy or link default Niri config:
-       mkdir -p -- "${XDG_CONFIG_HOME:-$HOME/.config}/niri" && cp -rn -- /usr/share/niridesk/niri/. "${XDG_CONFIG_HOME:-$HOME/.config}/niri/"
+    1. Copy the defaults only if there is no existing configuration or link:
+       config="${XDG_CONFIG_HOME:-$HOME/.config}"
+       mkdir -p -- "$config" && [ ! -e "$config/niri" ] && [ ! -L "$config/niri" ] && cp -RT -- /usr/share/niridesk/niri "$config/niri"
     2. Enable user session target inside Niri:
        systemctl --user daemon-reload
        systemctl --user add-wants niri.service niridesk-niri.target

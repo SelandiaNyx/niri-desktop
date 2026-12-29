@@ -16,6 +16,7 @@
 ./bootstrap.sh --profile standard # 标准主力档（默认推荐）：含 lite + Firefox/Evince/Zed/Neovim/Yazi/CUPS/MangoHud/GameMode
 ./bootstrap.sh --profile full     # 全量满血旗舰档：含 standard + Docker/Podman/KVM/Flatpak/[multilib] Steam/Snapper/fwupd/OBS/GIMP/LibreOffice
 ./bootstrap.sh --dry-run --yes --profile standard  # 零副作用预演本机硬件探测与完整安装计划
+./bootstrap.sh --profile standard --enable-greeter  # 明确选择 greetd 作为下次启动的登录器
 # 旧别名兼容映射：minimal -> lite、desktop -> standard、gaming / creator -> full
 # 或通过统一入口调用：
 ./control.sh bootstrap
@@ -30,12 +31,17 @@
 `bootstrap.sh` 自动完成的全部底层工作（严格遵守 `AGENTS.md` 规则 1–3）：
 1. **全硬件动态探测（零写死）**：识别 CPU 厂商自动匹配 `intel-ucode` / `amd-ucode`，遍历 PCI 显卡自动匹配 Intel (`mesa` + `vulkan-intel` + `intel-media-driver`) / AMD (`mesa` + `vulkan-radeon`，注：原独立 `libva-mesa-driver` 已并入 `extra/mesa` 无需单独请求) / NVIDIA (`nvidia-open` 用于无 DKMS 需求的标准 `linux` 内核，其余内核或存在多内核时使用 **`nvidia-open-dkms`** + `nvidia-utils`) 驱动，自动识别笔记本电源/背光、蓝牙及 `>= 96 kHz` 高采样率 USB 声卡。
 2. **安全官方仓同步（严禁 `pacman -Sy`）**：统一使用 `pacman -Syu --needed` 安装 Niri、中文输入法（Fcitx5 + Rime）、字体、PipeWire 音频、greetd 登录器、UFW 防火墙、ZRAM、桌面门户（`niri-portals.conf` 显式固定 `FileChooser=gtk;`，无 Nautilus 的环境同样可用；默认光标为官方 **`Adwaita`**）与所选档位（`lite` / `standard` / `full`）的官方仓库软件；`standard` / `full` 自动启用按需激活的 `cups.socket`。
-3. **编译并部署全套原生 Rust 桌面与控制中心**：自动调用 `./control.sh install --no-packages` 构建 17 个 Rust Crate、链接9 个用户态二进制、同步用户态配置与高采样率 USB/Wine 防爆音护盾。
-4. **安全系统级配置（保护宿主既有设定）**：部署 `/usr/local/bin/niridesk-greeter`、`/etc/greetd/`、`65-niridesk-rgb.rules`（Razer `uaccess` 严格收束至鼠标 HID 接口 `03/01/02`）、`99-niridesk-thp-madvise.conf`、`99-niridesk-studio.conf`、隔离 ZRAM drop-in **`/etc/systemd/zram-generator.conf.d/50-niridesk.conf`**（仅在不存在该文件且无旧版 `/etc/systemd/zram-generator.conf` 时创建，绝不覆盖既有配置）、`UFW` 默认入站拒绝（已启用防火墙不覆盖既有规则）与 `NetworkManager`/`bluetooth`/`greetd` 等服务。
+3. **部署桌面和控制中心**。`./control.sh install --no-packages` 构建工作区并链接 9 个用户程序。引导脚本只在目标不存在时创建 PipeWire、WirePlumber 音频配置和输入法初始配置。
+4. **安装系统模板**。脚本部署 RGB 设备规则、THP 模板和网络等服务。已有的 `99-niridesk-studio.conf`、ZRAM 主配置和 `50-niridesk.conf` 均会保留。替换系统文件前，会把原件保存到 `/var/backups/niridesk/` 下本次安装专用的私有目录，检查新文件内容、属主和权限后再原子替换。
+
+**默认保留现有登录器、TTY 和防火墙状态**，`--yes` 也不改变这两个选择。
+
+- 传入 `--enable-greeter` 才安装系统级登录程序和 greetd 模板。脚本先校验登录会话 KDL，再备份 `display-manager.service` 的已有别名。启用失败会尝试恢复该别名，全程不停止现有图形会话。已有的普通文件型显示管理器单元会阻止切换。`--no-greeter` 可显式保留现状。
+- 传入 `--enable-firewall` 才尝试按现有策略启用 UFW。SSH 远程会话、已启动或启用的 SSH 服务、其他防火墙、既有过滤规则、外部 TCP 监听和无法确认的状态都会阻止启用。脚本不会猜测端口、添加放行规则或重置默认策略。
 
 系统安装还会将 `niridesk-scheduler` 以 `0755` 安装到 `/usr/local/bin`。Arch 软件包使用 `/usr/bin`。普通用户构建只链接九个桌面程序，调度助手不进入用户可执行目录。请勿给它设置 setuid 或额外能力。缺少助手时依然可查看进程、发信号和降低优先级。
 
-重启进入图形登录界面后，按 **`Super+I`** 打开 **All-in-One Studio (`niridesk-studio`)**——所有后续系统设置、软件安装、内核切换、防火墙端口、硬件调优与整机体检都可直接在图形界面内完成。
+进入 Niri 会话后，按 **`Super+I`** 打开 **All-in-One Studio (`niridesk-studio`)**。软件管理、系统设置、防火墙端口和硬件诊断均可从这里进入。
 
 ---
 
@@ -52,7 +58,7 @@
 ### `control.sh` 完整动作流程
 1. **只读依赖核查 (`packages.txt`)**：使用 `pacman -Q` 检查官方仓库依赖。若存在未安装的包，脚本仅打印精确的 `sudo pacman -Syu --needed -- ...` 命令并安全退出（严格遵循 Arch 防部分升级铁律，绝不使用 `pacman -Sy`，也绝不擅自自动运行 `sudo`）。
 2. **Niri KDL 预校验**：执行 `niri validate -c niri/config.kdl` 与 `niri validate -c niri/preview.kdl`。
-3. **编译并原子链接二进制 (`./control.sh build`)**：执行 `cargo build --workspace --release`（LTO + 符号裁剪），并以 POSIX 原子 `mv -Tf` 将9 个用户态二进制软链接至 `${XDG_BIN_HOME:-~/.local/bin}/`：
+3. **编译并链接二进制**。`./control.sh build` 执行 `cargo build --workspace --release --locked`，固定使用仓库的 `target/`，避免链接旧构建结果。确认全部 10 个程序齐备后，脚本会暂存 Bash、Fish、Zsh 的补全和下列 9 个指向 `target/release/` 的链接。链接目录为 `${XDG_BIN_HOME:-~/.local/bin}/`。
    - `niridesk-shell`（常驻空间桌面守护进程，运行于 `Slice=session.slice`；用户应用经 `systemd-run --user --scope --slice=app.slice` 隔离）
    - `niridesk-studio`（All-in-One **11 页：`Home` 系统总览 + 10 大控制域**系统设置工作台）
    - `niridesk-ctl`（`<0.5ms` CLI 控制器与 Chaos Monkey 压测器）
@@ -62,8 +68,8 @@
    - `niridesk-greeter`（原生 Wayland `greetd` 登录界面）
    - `niridesk-capture`（纯 Rust `zwlr_screencopy_manager_v1` 截图、磁吸选区、矢量标注、隐私脱敏与离线 OCR 套件）
    - `niridesk-rgb`（零常驻纯 Rust Linux `hidraw` 主板 ARGB 与 Razer HyperSpeed 鼠标控制器）
-4. **渲染节点守护与备份部署**：调用 `tools/niri-render-guard.sh --config niri/conf/render-guard.kdl` 自动校准多卡/单卡渲染配置；首次接管非本项目的原有配置时，自动备份至 `${XDG_STATE_HOME:-~/.local/state}/niridesk/backups/<UTC时间戳>/` 并登记至 `deployment-originals.tsv`，随后部署 6 处托管配置。
-5. **重载用户态 systemd**：执行 `systemctl --user daemon-reload`。
+4. **备份和部署**。`install`、`repair` 和 `update` 还会在私有目录生成并校验渲染守护配置，然后一并处理下表中的 6 处用户配置。首次接管的原件存入 `${XDG_STATE_HOME:-~/.local/state}/niridesk/backups/<UTC时间戳>.<随机后缀>/`。`deployment-originals.tsv` 记录原件位置、上次部署的摘要和目标路径。更新时保留首份备份与后续手动改动。
+5. **校验和重载**。脚本在各目标的同一文件系统中暂存，已有文件通过 GNU `mv --exchange` 交换。交换失败或最终 Niri 校验不通过会逆序回退本次用户文件变更。成功后才重载用户态 systemd。此回退范围不含 Cargo 输出、系统包升级或其他系统配置。
 
 ### 托管配置路径清单
 | 托管目标 (`$XDG_CONFIG_HOME` 默认 `~/.config`) | 类型 | 来源 |
@@ -124,6 +130,7 @@ sudo pacman -Syu --needed -- greetd nautilus yazi zed neovim fd fzf lazygit rust
 
 涵盖的可选系统级映射：
 - `/usr/local/bin/niridesk-greeter` $\leftarrow$ `target/release/niridesk-greeter`
+- `/usr/local/bin/niridesk-scheduler` $\leftarrow$ `target/release/niridesk-scheduler`
 - `/etc/udev/rules.d/65-niridesk-rgb.rules` $\leftarrow$ `systemd/udev/65-niridesk-rgb.rules`（Razer `uaccess` 仅限定鼠标 HID 接口 `03/01/02`）
 - `/etc/greetd/{config.toml,niri-greeter.kdl}` $\leftarrow$ `systemd/greetd/{config.toml,niri-greeter.kdl}`（默认 `Adwaita` 光标 + `2s` 缺失/崩溃退避保护）
 - `/etc/pam.d/greetd-greeter` $\leftarrow$ `systemd/greetd/pam-greetd-greeter`
@@ -137,7 +144,13 @@ sudo pacman -Syu --needed -- greetd nautilus yazi zed neovim fd fzf lazygit rust
 
 ```bash
 ./control.sh uninstall --dry-run   # 仅预览将移除的托管链接与将恢复的原备份
-./control.sh uninstall             # 交互确认后停止 niridesk-shell、恢复原配置并重载 systemd --user
+./control.sh uninstall             # 确认后恢复可识别的托管项，成功移除托管服务时才停止它
 ```
 
-卸载操作仅移除本项目托管的符号链接/单元并还原首次备份，**完整保留**系统软件包与 `~/.local/state/niridesk/` 中的用户壁纸配置、AI 会话与剪贴板/通知 SQLite 数据库及历史备份归档。
+卸载仅处理清单中可确认归属的链接、补全和配置。脚本会保留用户后来修改的文件、未登记的同名文件、历史备份和应用数据。旧版两列清单只在目标仍与当前仓库的链接或渲染结果一致时恢复备份。项目改名前的记录仅在旧目录已消失、对应原件位于当前私有备份树内时识别。旧服务和目标单元的备份只保留，不自动移交给新单元。若检测到备份缺失、路径越界或 XDG 目录变动，脚本会先停止并提示。系统软件包和引导安装的系统级模板不在用户态卸载范围内。
+
+## 5. 使用发布包或 Arch 构建配方
+
+正式发布包含 `niridesk-<版本>-x86_64.tar.zst`、`niridesk-<版本>-source.tar.gz`、Arch 软件包、`niridesk-<版本>-recipes.tar.gz` 和 `SHA256SUMS`。解压前核对来源和摘要。若提供签名，请用已独立核实的发布公钥验证。手动触发的工作流只提供未签名的预览产物，不会发布到 GitHub Release 或 Pages。
+
+配方压缩包中的 `niridesk/` 用于源码构建，`niridesk-bin/` 用于预编译包。两者都包含写入该版本真实摘要的 `PKGBUILD` 和由 `makepkg --printsrcinfo` 生成的 `.SRCINFO`。在选定目录以普通用户执行 `makepkg`。本地已有对应的已验证归档时，放到同一目录即可复用。仓库中的配方是发版模板，直接使用模板还需提供可信的 `NIRIDESK_RELEASE_SHA256` 和匹配版本的 `NIRIDESK_PKGVER`，预发布版本中的连字符用下划线表示。

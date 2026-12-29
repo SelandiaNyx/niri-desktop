@@ -4,7 +4,7 @@
 # Responsibility:
 #   - Locale detection, bilingual message selection, fatal error helper, timeout wrapper,
 #     single-line sysfs/file reader, Bash 5.3 `patsub_replacement`-safe literal substitution,
-#     systemd double-quote escaping, and atomic symlink / file writers.
+#     systemd double-quote escaping, XDG checks, and private operation locks.
 # Boundaries:
 #   - Sourced library only; must never mutate shell options (`set -e`) or install traps.
 #   - Expects caller to define `state_dir` and `ui_lang` (after calling `detect_ui_language`).
@@ -51,11 +51,7 @@ read_first_line() {
 run_with_timeout() {
     local secs="$1"
     shift
-    if command -v timeout >/dev/null 2>&1; then
-        timeout --kill-after=2s "${secs}s" "$@"
-    else
-        "$@"
-    fi
+    timeout --kill-after=2s "${secs}s" "$@"
 }
 
 replace_literal() {
@@ -80,29 +76,39 @@ systemd_escape_dq() {
 }
 
 
-atomic_symlink() {
-    local target="$1"
-    local link_path="$2"
-    local parent tmp_link
-    parent="$(dirname -- "${link_path}")"
-    mkdir -p -- "${parent}"
-    tmp_link="${parent}/.tmp-link-$$-${RANDOM}"
-    ln -sfn -- "${target}" "${tmp_link}"
-    mv -Tf -- "${tmp_link}" "${link_path}"
+validate_install_paths() {
+    local path
+    for path in "$@"; do
+        # TSV records must round-trip exactly. Reject relative and ambiguous
+        # components before either control.sh or bootstrap.sh creates a file.
+        [[ "${path}" == /* && -n "${path//\//}" && "${path}" != *[[:cntrl:]]* &&
+            "/${path}/" != */../* && "/${path}/" != */./* ]] || fail "Invalid installation path: ${path}"
+    done
 }
 
-atomic_write_file() {
-    local dest="$1"
-    local content="$2"
-    local parent tmp_file
-    parent="$(dirname -- "${dest}")"
-    mkdir -p -- "${parent}"
-    if [[ -L "${dest}" ]]; then
-        rm -f -- "${dest}"
+install_parent_is_safe() {
+    local base="$1" dir="$2"
+    # Check the caller-selected XDG root and every nested component before
+    # reading a candidate or creating missing directories through dotfile links.
+    while true; do
+        [[ ! -L "${dir}" && ( ! -e "${dir}" || ( -d "${dir}" && -O "${dir}" ) ) ]] || return 1
+        [[ "${dir}" != "${base}" ]] || return 0
+        [[ "${dir}" == "${base}/"* ]] || return 1
+        dir="${dir%/*}"
+    done
+}
+
+prepare_state_lock() {
+    local lock="${state_dir}/$1.lock"
+    install_parent_is_safe "${state_home}" "${state_dir}" || fail "Unsafe state directory: ${state_dir}"
+    (umask 077 && mkdir -p -- "${state_dir}")
+    [[ -d "${state_dir}" && -O "${state_dir}" && ! -L "${state_dir}" ]] || fail "Unsafe state directory: ${state_dir}"
+    chmod 0700 -- "${state_dir}"
+    if [[ -e "${lock}" || -L "${lock}" ]]; then
+        [[ -f "${lock}" && ! -L "${lock}" && -O "${lock}" && "$(stat -c %h -- "${lock}")" == 1 ]] ||
+            fail "Unsafe lock file: ${lock}"
+    else
+        (umask 077 && set -C && : > "${lock}")
     fi
-    tmp_file="$(mktemp "${parent}/.tmp-unit.XXXXXX")"
-    printf '%s\n' "${content}" > "${tmp_file}"
-    chmod 0644 -- "${tmp_file}"
-    mv -f -- "${tmp_file}" "${dest}"
 }
 

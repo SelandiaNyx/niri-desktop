@@ -9,12 +9,24 @@
 `~/.config/niri` 以符号链接指向本仓库的 `niri/` 目录。Niri 26.04 会在 KDL 文件保存后自动热加载合成器配置，但为防止语法错误影响运行会话，任何手动编辑后均应运行：
 
 ```bash
-./check.sh --config         # <2s 完成 config.kdl + preview.kdl + workspaces.kdl + custom-{window-rules,binds}.kdl + local.kdl + niri-greeter.kdl 校验、FileChooser=gtk;、5/5 悬浮岛规则对等、155 条键位去重、43 项 Rust 永久门禁（含空文件 / `<=650`&`<=500` 行 / `.unwrap()` / 桩代码 / Rule 1 / `fs::read*` / `FS_WRITE` / `FS_COPY` / `FILE_CREATE` / `thread::spawn` / `CMD_OUTPUT` / `BARE_CMD` / `BIDI_PARITY` / `UNSAFE_API` / `ENV_MUT` / `TEMP_DIR` / `SAFETY:` / `PROCESS_EXIT` / `UNCHECKED_MEM` / `FLOAT_PARTIAL_CMP` / `DBG_ABORT` / `UNREACHABLE_MACRO` / `STATIC_MUT` / `DEPRECATED_HOME_DIR` / `PROD_PANIC_MACRO` / `SET_CURRENT_DIR` / `ALLOW_WARNINGS` / `LIBC_SYSTEM_EXEC` / `LIBC_UNSAFE_C_API` / `BIND_ALL_INTERFACES` / `INLINE_ASM` / `BLANKET_INNER_ALLOW` / `LIBC_PROC_INTERCEPT` / `UNSAFE_TRAIT` / `EXPOSED_PROVENANCE` / `PANIC_SET_HOOK` / `SYMBOL_EXPORT_ATTR` / `EXTERN_SYSTEM_ABI` / `MANUALLY_DROP` / `WORLD_WRITABLE_PERM` / `UNSPECIFIED_BIND` / `HINT_BLACK_BOX` / `DEV_MEM_ACCESS`）/ 0 Python / 活跃文档完整性，22 脚本 shellcheck（含 tools/lib/ 12 库）、hostile-path systemd-analyze 及无损脚本自检矩阵
+./check.sh --config         # 校验 Niri、配置隔离、脚本和发布安装流程，详见 VALIDATION.md
 ./check.sh --tests          # 依赖边界、Clippy、17 个 Crate 的测试、Release 链接审计与自检，详见 VALIDATION.md
 ./control.sh clean-cache    # 清理过期 Cargo 调试构建缓存（优先 cargo-sweep --time 14，否则安全清理 target/debug 并保留 target/release）
-./control.sh repair         # install 的等价修复别名（重建链接与用户单元并刷新渲染守护）
+./control.sh repair         # 重建缺失的链接和用户单元，保留用户后来修改的文件
 ./control.sh status         # 检查全部 9 个 ~/.local/bin 软链接与源码过期状态、systemd 单元模板漂移、可选工具及系统级 cutover 状态
-./control.sh print-cutover  # 仅只读核查可选系统级文件（greeter、udev 规则、greetd、snapper drop-in、THP tmpfiles）与扩展 drop-in（ZRAM 50-niridesk.conf、99-niridesk-studio.conf、BT Experimental）并打印手动 sudo 指引
+./control.sh print-cutover  # 只读核查调度助手、登录器、设备规则和系统模板
+```
+
+### 安装和卸载排障
+
+先执行 `./control.sh uninstall --dry-run` 查看准备恢复的原件和保留的手动修改。部署记录位于 `${XDG_STATE_HOME:-~/.local/state}/niridesk/deployment-originals.tsv`。若提示备份缺失或目标目录不一致，先核对安装时使用的 XDG 目录与 `backups/` 中的快照。别删除清单或直接覆盖当前配置。若回退期间文件又被修改，脚本会保留对应的暂存目录并打印恢复位置。
+
+系统引导安装的原件单独保存在 `/var/backups/niridesk/`。登录器、防火墙的选择与用户态卸载范围见 [安装指南](INSTALL.md)。要单独复查这些路径的行为，可运行以下离线测试。它们使用私有目录和模拟命令，不需要网络、提权或真实图形会话。
+
+```bash
+./packaging/tests/control.sh    # 安装、重复更新、用户手改、失败回退与旧版清单
+./packaging/tests/bootstrap.sh  # 登录器切换、激活失败回退与 SSH 防护
+./packaging/tests/release.sh    # 版本输入、标签、文件清单、归档摘要与两份 Arch 配方
 ```
 
 > **机器本地 Niri KDL 工作流**：`niri/monitor.kdl`、`niri/conf/display-settings.kdl`、`niri/conf/render-guard.kdl` 与 `niri/conf/xe-vrr-matches.conf` 均已 git-ignore，仓库仅追踪硬件无关的 `*.example` 模板。换机或排障时按需从对应 `.example` 复制启用；运行 `tools/system_optimize.sh --dry-run` 时，脚本已不再将 `bluez-utils` 与 `brightnessctl` 标为可清理旧包（`grim`/`slurp`/`satty` 注明为 `niridesk-capture` 缺失时的可选旧版回退）。

@@ -7,19 +7,25 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Optional release version without leading v (defaults to Cargo workspace version)'
+        description: 'Preview version without leading v (defaults to Cargo workspace version)'
+        type: string
         required: false
         default: ''
 
+# Build code and manual dispatches never receive publication permissions.
 permissions:
-  contents: write
-  pages: write
-  id-token: write
+  contents: read
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   build-release:
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
     name: Build x86-64 Baseline Binaries & Arch Package
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     container:
       image: archlinux:base-devel
     env:
@@ -29,10 +35,11 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
+      publish: ${{ steps.meta.outputs.publish }}
     steps:
       - name: Install Arch Linux build & packaging dependencies
         run: |
-          pacman -Syu --noconfirm --needed \
+          pacman -Syu --noconfirm --needed -- \
             git rust niri zstd gnupg pacman-contrib \
             gtk4 gtk4-layer-shell libadwaita pango cairo gdk-pixbuf2 librsvg libxkbcommon \
             libpng libjpeg-turbo libwebp \
@@ -42,172 +49,175 @@ jobs:
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Mark workspace as git safe.directory inside container
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
-      - name: Resolve release metadata & SOURCE_DATE_EPOCH
+      - name: Resolve and validate release metadata
         id: meta
+        env:
+          RELEASE_VERSION_INPUT: ${{ inputs.version }}
         run: |
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            ver="${GITHUB_REF_NAME#v}"
-            tag="${GITHUB_REF_NAME}"
-          elif [[ -n "${{ inputs.version }}" ]]; then
-            ver="${{ inputs.version }}"
-            tag="v${ver}"
-          else
-            ver="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
-            tag="v${ver}-dev.${GITHUB_RUN_NUMBER}"
-          fi
-          epoch="$(git log -1 --format=%ct)"
-          echo "version=${ver}" >> "$GITHUB_OUTPUT"
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "SOURCE_DATE_EPOCH=${epoch}" >> "$GITHUB_ENV"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          ./packaging/release.sh metadata
+
+      - name: Verify release contracts without network access
+        run: ./packaging/tests/release.sh
 
       - name: Build x86-64 baseline release binaries
-        run: |
-          cargo build --workspace --release --locked
-          stat -c '%n %s' target/release/niridesk-{shell,studio,ctl,lock,wallpaperd,stage,greeter,capture,rgb,scheduler}
+        run: cargo build --workspace --release --locked
 
-      - name: Verify zero libddcutil/stage-GTK linkage & headless self-tests
+      - name: Verify linkage boundaries and headless self-tests
         run: |
           ./tools/check-dependencies.sh
           ./tools/check-linkage.sh ./target/release
-          ./target/release/niridesk-lock --self-test
-          ./target/release/niridesk-shell --self-test
-          ./target/release/niridesk-wallpaperd --self-test
-          ./target/release/niridesk-stage --self-test
-          ./target/release/niridesk-greeter --self-test
-          ./target/release/niridesk-capture --self-test
-          ./target/release/niridesk-rgb --self-test
-          ./target/release/niridesk-scheduler --self-test
-
-      - name: Package portable x86_64 tarball (.tar.zst) & SHA256SUMS
-        run: |
-          ver="${{ steps.meta.outputs.version }}"
-          stage="dist/niridesk-${ver}-x86_64"
-          mkdir -p "$stage/bin" "$stage/share/niridesk" "$stage/lib/systemd/user/niri.service.d" \
-                   "$stage/lib/udev/rules.d" "$stage/lib/tmpfiles.d" \
-                   "$stage/share/licenses/niridesk" \
-                   "$stage/share/bash-completion/completions" \
-                   "$stage/share/fish/vendor_completions.d" \
-                   "$stage/share/zsh/site-functions"
-          for bin in niridesk-shell niridesk-studio niridesk-ctl niridesk-lock niridesk-wallpaperd niridesk-stage niridesk-greeter niridesk-capture niridesk-rgb niridesk-scheduler; do
-            install -Dm0755 "target/release/$bin" "$stage/bin/$bin"
+          for binary in lock shell wallpaperd stage greeter capture rgb scheduler; do
+            timeout --kill-after=5s 60s "./target/release/niridesk-$binary" --self-test
           done
-          ./target/release/niridesk-ctl completions bash > "$stage/share/bash-completion/completions/niridesk-ctl"
-          ./target/release/niridesk-ctl completions fish > "$stage/share/fish/vendor_completions.d/niridesk-ctl.fish"
-          ./target/release/niridesk-ctl completions zsh > "$stage/share/zsh/site-functions/_niridesk-ctl"
-          if [[ -f LICENSE ]]; then
-            install -Dm0644 LICENSE "$stage/share/licenses/niridesk/LICENSE"
-          fi
-          sed 's|@BIN_DIR@|/usr/bin|g' systemd/niridesk-shell.service.in \
-            > "$stage/lib/systemd/user/niridesk-shell.service"
-          install -Dm0644 systemd/niridesk-niri.target "$stage/lib/systemd/user/niridesk-niri.target"
-          sed 's|@RENDERGUARD@|/usr/share/niridesk/tools/niri-render-guard.sh|g' \
-            systemd/niri.service.d/10-gpu-render-guard.conf.in \
-            > "$stage/lib/systemd/user/niri.service.d/10-gpu-render-guard.conf"
-          install -Dm0644 systemd/udev/65-niridesk-rgb.rules "$stage/lib/udev/rules.d/65-niridesk-rgb.rules"
-          install -Dm0644 systemd/tmpfiles/99-niridesk-thp-madvise.conf "$stage/lib/tmpfiles.d/99-niridesk-thp-madvise.conf"
-          cp -a niri portals tools packages.txt "$stage/share/niridesk/"
-          cp -a systemd/greetd systemd/system "$stage/share/niridesk/"
-          mkdir -p release-artifacts
-          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
-            -C dist -cf - "niridesk-${ver}-x86_64" \
-            | zstd -19 -T0 -o "release-artifacts/niridesk-${ver}-x86_64.tar.zst"
-          (cd release-artifacts && sha256sum "niridesk-${ver}-x86_64.tar.zst" > SHA256SUMS)
 
-      - name: Build Arch .pkg.tar.zst & pacman repository database
-        run: |
-          ver="${{ steps.meta.outputs.version }}"
-          useradd -m builder || true
-          work=/tmp/niridesk-pkgbuild
-          rm -rf "$work"
-          mkdir -p "$work"
-          cp packaging/aur/niridesk-bin/PKGBUILD "$work/PKGBUILD"
-          cp packaging/aur/niridesk-bin/niridesk.install "$work/niridesk.install"
-          cp "release-artifacts/niridesk-${ver}-x86_64.tar.zst" "$work/"
-          sha="$(awk '{print $1}' release-artifacts/SHA256SUMS)"
-          sed -i "s|^pkgver=.*|pkgver=${ver//-/_}|" "$work/PKGBUILD"
-          sed -i "s|^source=.*|source=(\"niridesk-${ver}-x86_64.tar.zst\")|" "$work/PKGBUILD"
-          sed -i "s|^sha256sums=.*|sha256sums=('${sha}')|" "$work/PKGBUILD"
-          chown -R builder:builder "$work"
-          su builder -c "cd '$work' && makepkg -fd --noconfirm"
-          mkdir -p pacman-repo/x86_64
-          cp "$work"/*.pkg.tar.zst release-artifacts/
-          cp "$work"/*.pkg.tar.zst pacman-repo/x86_64/
-          (cd release-artifacts && sha256sum *.tar.zst > SHA256SUMS)
-
-      - name: Build pacman repo database & optional GPG signatures
+      - name: Build committed source and portable archives, Arch package and recipes
         env:
-          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          if [[ -n "${GPG_PRIVATE_KEY}" ]]; then
-            export GNUPGHOME=/tmp/niridesk-gnupg
-            mkdir -p "$GNUPGHOME" && chmod 700 "$GNUPGHOME"
-            printf '%s\n' "${GPG_PRIVATE_KEY}" | gpg --batch --import
-            sign_bin() {
-              if [[ -n "${GPG_PASSPHRASE}" ]]; then
-                printf '%s' "${GPG_PASSPHRASE}" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --detach-sign "$1"
-              else
-                gpg --batch --yes --detach-sign "$1"
-              fi
-            }
-            sign_armor() {
-              if [[ -n "${GPG_PASSPHRASE}" ]]; then
-                printf '%s' "${GPG_PASSPHRASE}" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --detach-sign --armor "$1"
-              else
-                gpg --batch --yes --detach-sign --armor "$1"
-              fi
-            }
-            # Sign package files in binary (.sig) format BEFORE repo-add so %PGPSIG% is embedded.
-            for f in pacman-repo/x86_64/*.pkg.tar.zst; do
-              [[ -f "$f" ]] && sign_bin "$f"
+          out="$GITHUB_WORKSPACE/release-artifacts"
+          ./packaging/release.sh archives "$VERSION" "$out"
+          useradd -m -- builder
+          work="$(mktemp -d -- /home/builder/niridesk.XXXXXXXX)"
+          trap 'rm -rf -- "$work"' EXIT
+          ./packaging/release.sh recipes "$VERSION" "$out" "$work"
+          chown -R builder:builder -- "$work"
+          # Verify the source and binary archives locally with the exact recipes
+          # we publish. No version or user-provided path is interpolated as code.
+          runuser -u builder -- bash -euo pipefail -c '
+            for flavor in niridesk niridesk-bin; do
+              cd -- "$1/$flavor"
+              makepkg --printsrcinfo > .SRCINFO
+              makepkg --verifysource --nodeps --noconfirm
             done
-            repo-add -s pacman-repo/x86_64/niridesk.db.tar.zst pacman-repo/x86_64/*.pkg.tar.zst
-            for f in release-artifacts/*.tar.zst release-artifacts/SHA256SUMS; do
-              [[ -f "$f" ]] && sign_armor "$f"
-            done
-          else
-            repo-add pacman-repo/x86_64/niridesk.db.tar.zst pacman-repo/x86_64/*.pkg.tar.zst
-            echo "[INFO] GPG_PRIVATE_KEY secret not configured; skipping detached GPG signatures."
-          fi
+            makepkg --cleanbuild --nodeps --noconfirm --nosign
+          ' release "$work"
+          tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
+            -C "$work" -czf "$out/niridesk-$VERSION-recipes.tar.gz" -- \
+            {niridesk,niridesk-bin}/{PKGBUILD,niridesk.install,.SRCINFO}
+          cp -- "$work"/niridesk-bin/*.pkg.tar.zst "$out/"
+          (cd -- "$out" && sha256sum -- *.tar.gz *.tar.zst > SHA256SUMS)
+          # Manual dispatch also receives a complete, unsigned local repository.
+          mkdir -p -- pacman-repo/x86_64
+          cp -- "$out"/*.pkg.tar.zst pacman-repo/x86_64/
+          repo-add pacman-repo/x86_64/niridesk.db.tar.zst pacman-repo/x86_64/*.pkg.tar.zst
 
       - name: Upload workflow build artifacts
         uses: actions/upload-artifact@v6
         with:
           name: niridesk-release-${{ steps.meta.outputs.version }}
+          if-no-files-found: error
           path: |
             release-artifacts/*
             pacman-repo/**
 
-      - name: Publish GitHub Release on tag push
-        if: github.ref_type == 'tag'
+  publish-release:
+    name: Sign and publish a validated tag push
+    needs: build-release
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      needs.build-release.outputs.publish == 'true' &&
+      github.ref_name == needs.build-release.outputs.tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    container:
+      image: archlinux:base-devel
+    steps:
+      - name: Install packaging tools
+        run: pacman -Syu --noconfirm --needed -- gnupg zstd
+
+      - name: Download the validated build
+        uses: actions/download-artifact@v7
+        with:
+          name: niridesk-release-${{ needs.build-release.outputs.version }}
+
+      - name: Verify build archives before signing
+        run: |
+          cd -- release-artifacts || exit 1
+          sha256sum --strict --check SHA256SUMS
+
+      - name: Rebuild repository with optional signatures in an isolated job
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          repo="signed-repository/x86_64"
+          mkdir -p -- "$repo"
+          cp -- release-artifacts/*.pkg.tar.zst "$repo/"
+          if [[ -n "$GPG_PRIVATE_KEY" ]]; then
+            GNUPGHOME="$(mktemp -d -- "$RUNNER_TEMP/niridesk-gpg.XXXXXXXX")"
+            export GNUPGHOME
+            trap 'gpgconf --kill gpg-agent || true; rm -rf -- "$GNUPGHOME"' EXIT
+            printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+            unset GPG_PRIVATE_KEY
+            sign_file() {
+              printf '%s\n' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback \
+                --passphrase-fd 0 --detach-sign "$@"
+            }
+            for file in "$repo"/*.pkg.tar.zst; do sign_file -- "$file"; done
+            for file in release-artifacts/*.tar.gz release-artifacts/*.tar.zst release-artifacts/SHA256SUMS; do
+              sign_file --armor -- "$file"
+            done
+          fi
+          # repo-add incorporates adjacent binary package signatures. Explicitly
+          # sign the DB afterwards so encrypted keys work in non-interactive jobs.
+          repo-add "$repo/niridesk.db.tar.zst" "$repo"/*.pkg.tar.zst
+          for kind in db files; do
+            db="$repo/niridesk.$kind"
+            if declare -F sign_file >/dev/null; then
+              sign_file -- "$db.tar.zst"
+              cp -- "$db.tar.zst.sig" "$db.sig"
+            fi
+            # Pages archives must carry real files even if repo-add emitted symlinks.
+            cp --remove-destination -- "$db.tar.zst" "$db"
+          done
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.build-release.outputs.tag }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: release-artifacts/*
+
+      - name: Upload pacman repository
+        uses: actions/upload-artifact@v6
+        with:
+          name: niridesk-pacman-${{ needs.build-release.outputs.version }}
+          if-no-files-found: error
+          path: signed-repository/
 
   publish-pacman-pages:
     name: Publish Arch Pacman Repo to GitHub Pages (optional)
-    needs: build-release
-    if: github.ref_type == 'tag' && vars.ENABLE_PACMAN_PAGES == 'true'
+    needs: [build-release, publish-release]
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      needs.build-release.outputs.publish == 'true' &&
+      github.ref_name == needs.build-release.outputs.tag &&
+      vars.ENABLE_PACMAN_PAGES == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Download release artifacts
+      - name: Download pacman repository
         uses: actions/download-artifact@v7
         with:
-          name: niridesk-release-${{ needs.build-release.outputs.version }}
+          name: niridesk-pacman-${{ needs.build-release.outputs.version }}
           path: pages-stage
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: pages-stage/pacman-repo
+          path: pages-stage
 
       - name: Deploy to GitHub Pages
         id: deployment

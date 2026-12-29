@@ -7,7 +7,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     set -euo pipefail
 fi
 
-root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+root="$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")"
 config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
 # shellcheck disable=SC2034 # used by sourced tools/lib/control-*.sh
 data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
@@ -24,6 +24,8 @@ ui_lang="$(detect_ui_language)"
 
 # shellcheck source=tools/lib/control-deploy.sh
 source "${root}/tools/lib/control-deploy.sh"
+# shellcheck source=tools/lib/control-transaction.sh
+source "${root}/tools/lib/control-transaction.sh"
 # shellcheck source=tools/lib/control-status.sh
 source "${root}/tools/lib/control-status.sh"
 
@@ -195,7 +197,7 @@ control_main() {
         fi
     fi
 
-    [[ "${config_home}" == /* && "${state_home}" == /* && "${bin_home}" == /* ]] || fail "XDG paths must be absolute."
+    validate_install_paths "${config_home}" "${data_home}" "${state_home}" "${bin_home}" "${root}"
 
     if [[ "${action}" == "check" ]]; then
         exec "${root}/check.sh" "${check_forward_args[@]+"${check_forward_args[@]}"}"
@@ -224,17 +226,14 @@ control_main() {
     if ! "${dry_run}"; then
         [[ "${EUID}" -ne 0 ]] || fail "Run as your desktop user, never with sudo."
         command -v flock >/dev/null 2>&1 || fail "flock (util-linux) is required."
-        [[ ! -L "${state_dir}" ]] || fail "State directory ${state_dir} must not be a symlink."
-        mkdir -p -- "${state_dir}"
-        [[ ! -L "${state_dir}/control.lock" ]] || fail "Lock file must not be a symlink."
-        (umask 077 && : >> "${state_dir}/control.lock")
+        prepare_state_lock control
         exec 9>>"${state_dir}/control.lock"
         flock -n 9 || fail "Another control.sh operation is currently running."
     fi
 
     case "${action}" in
         build)
-            build_and_link_binaries
+            deploy_user_files
             ;;
         install|update)
             if ! "${skip_packages}"; then
@@ -250,8 +249,7 @@ control_main() {
                     printf '  sudo pacman -Syu --needed -- %s\n' "${REQUIRED_PACKAGES[*]}"
                 fi
             fi
-            build_and_link_binaries
-            deploy_configs
+            deploy_user_files
             reload_user_systemd
             printf '\n'
             print_sudo_cleanup

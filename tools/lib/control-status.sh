@@ -6,7 +6,7 @@
 #   - Implements read-only health/status diagnostics (`run_status`), safe reversible uninstall
 #     (`run_uninstall`), and Cargo target cache cleanup (`run_clean_cache`, preserving release).
 # Boundaries:
-#   - Sourced library only; never invokes `sudo` or mutates `~/.local/state/niridesk/`.
+#   - Sourced library only; never invokes `sudo`; only uninstall updates deployment records.
 # shellcheck disable=SC2154
 
 is_release_binary_stale() {
@@ -51,10 +51,10 @@ check_rendered_unit_status() {
         printf '  [missing] %s (run "./control.sh install")\n' "${unit_path}"
         healthy=1
     elif [[ -L "${unit_path}" ]]; then
-        printf '  [drift] %s is a symlink (expected regular rendered unit; run "./control.sh update")\n' "${unit_path}"
+        printf '  [drift] %s %s\n' "${unit_path}" "$(msg_tr 'is a symlink. Review local changes before updating.' '是符号链接，请先核对本地改动。')"
         healthy=1
     elif [[ ! -r "${unit_path}" || "$(<"${unit_path}")" != "${rendered_text}" ]]; then
-        printf '  [drift] %s differs from rendered template (run "./control.sh update")\n' "${unit_path}"
+        printf '  [drift] %s %s\n' "${unit_path}" "$(msg_tr 'differs from the template. Updates preserve local edits.' '与模板不一致，更新时会保留本地改动。')"
         healthy=1
     else
         printf '  [ok] %s\n' "${unit_path}"
@@ -263,107 +263,9 @@ run_status() {
     return "${healthy}"
 }
 
-run_uninstall() {
-    local managed_rels=(
-        "niri"
-        "systemd/user/niridesk-niri.target"
-        "systemd/user/niridesk-shell.service"
-        "systemd/user/niri.service.d/10-gpu-render-guard.conf"
-        "xdg-desktop-portal/niri-portals.conf"
-        "xdg-desktop-portal-wlr/config"
-    )
-
-    printf '%s\n' "$(msg_tr '==> Planned uninstall actions:' '==> 计划执行的卸载与回退操作：')"
-    local rel dest orig
-    for rel in "${managed_rels[@]}"; do
-        dest="${config_home}/${rel}"
-        orig="$(lookup_original_backup "${rel}")"
-        if [[ -e "${dest}" || -L "${dest}" ]]; then
-            printf '  remove managed: %s\n' "${dest}"
-        fi
-        if [[ -n "${orig}" && ( -e "${orig}" || -L "${orig}" ) ]]; then
-            printf '  restore backup: %s <- %s\n' "${dest}" "${orig}"
-        fi
-    done
-    local b dst_bin
-    for b in "${BINARIES[@]}"; do
-        dst_bin="${bin_home}/${b}"
-        if [[ -L "${dst_bin}" ]] && [[ "$(readlink -- "${dst_bin}")" == "${root}/target/"* ]]; then
-            printf '  unlink binary:  %s\n' "${dst_bin}"
-        fi
-    done
-
-    if "${dry_run}"; then
-        printf '[dry-run] Complete; no changes made.\n'
-        return 0
-    fi
-
-    if ! "${confirmed}"; then
-        [[ -t 0 ]] || fail "Pass --yes to confirm non-interactive uninstall."
-        local answer=""
-        read -r -p "$(msg_tr 'Stop niridesk-shell and restore previous configuration? [y/N] ' '停止 niridesk-shell 并恢复原配置？ [y/N] ')" answer || exit 0
-        case "${answer}" in
-            y|Y|yes|YES) ;;
-            *) printf '%s\n' "$(msg_tr 'Cancelled.' '已取消。')"; exit 0 ;;
-        esac
-    fi
-
-    if command -v systemctl >/dev/null 2>&1; then
-        run_with_timeout 10 systemctl --user stop niridesk-niri.target niridesk-shell.service >/dev/null 2>&1 || true
-        run_with_timeout 10 systemctl --user disable niridesk-shell.service niridesk-niri.target >/dev/null 2>&1 || true
-    fi
-
-    local ts archive_dir
-    ts="$(date -u +%Y%m%dT%H%M%SZ)"
-    archive_dir="${state_dir}/removed-${ts}"
-
-    for rel in "${managed_rels[@]}"; do
-        dest="${config_home}/${rel}"
-        orig="$(lookup_original_backup "${rel}")"
-        if [[ -e "${dest}" || -L "${dest}" ]]; then
-            mkdir -p -- "$(dirname -- "${archive_dir}/${rel}")"
-            mv -f -- "${dest}" "${archive_dir}/${rel}"
-        fi
-        if [[ -n "${orig}" && ( -e "${orig}" || -L "${orig}" ) ]]; then
-            mkdir -p -- "$(dirname -- "${dest}")"
-            mv -f -- "${orig}" "${dest}"
-            printf '  restored %s\n' "${dest}"
-        elif [[ ! -e "${dest}" && ! -L "${dest}" ]]; then
-            rmdir --ignore-fail-on-non-empty -- "$(dirname -- "${dest}")" 2>/dev/null || true
-        fi
-    done
-
-    if [[ -f "${originals_manifest}" ]]; then
-        mkdir -p -- "${archive_dir}"
-        mv -f -- "${originals_manifest}" "${archive_dir}/deployment-originals.tsv"
-    fi
-
-    for b in "${BINARIES[@]}"; do
-        dst_bin="${bin_home}/${b}"
-        if [[ -L "${dst_bin}" ]] && [[ "$(readlink -- "${dst_bin}")" == "${root}/target/"* ]]; then
-            rm -f -- "${dst_bin}"
-            printf '  unlinked %s\n' "${dst_bin}"
-        fi
-    done
-
-    local comp_path
-    for comp_path in \
-        "${data_home}/bash-completion/completions/niridesk-ctl" \
-        "${config_home}/fish/completions/niridesk-ctl.fish" \
-        "${data_home}/zsh/site-functions/_niridesk-ctl"; do
-        if [[ -f "${comp_path}" || -L "${comp_path}" ]]; then
-            rm -f -- "${comp_path}"
-            printf '  removed completion %s\n' "${comp_path}"
-        fi
-    done
-
-    reload_user_systemd
-    printf '%s\n' "$(msg_tr 'Uninstall complete. Packages and user data in ~/.local/state/niridesk were preserved.' '卸载完成。已保留系统软件包及 ~/.local/state/niridesk 中的用户数据。')"
-}
-
-
 run_clean_cache() {
     local target_dir="${root}/target"
+    [[ ! -L "${target_dir}" ]] || fail "Refusing to clean a symlinked target directory."
     local debug_dir="${target_dir}/debug"
     local before_sz="0"
     if [[ -d "${target_dir}" ]]; then
@@ -376,7 +278,7 @@ run_clean_cache() {
             printf '  [dry-run] (cd "%s" && cargo sweep --time 14)\n' "${root}"
             return 0
         fi
-        ( cd -- "${root}" && cargo sweep --time 14 )
+        ( cd -- "${root}" && CARGO_TARGET_DIR="${target_dir}" run_with_timeout 600 cargo sweep --time 14 )
     else
         printf '%s\n' "$(msg_tr "==> cargo-sweep not installed; safely removing target/debug while preserving target/release (target before: ${before_sz})" "==> 未安装 cargo-sweep；将安全清理 target/debug 并严格保留 target/release（清理前 target: ${before_sz}）")"
         if [[ -L "${debug_dir}" ]]; then
@@ -402,3 +304,45 @@ run_clean_cache() {
     printf '%s\n' "$(msg_tr "Done. Cargo target size: ${before_sz} -> ${after_sz}" "清理完成。Cargo target 体积：${before_sz} -> ${after_sz}")"
 }
 
+
+run_uninstall() {
+    local key dest stop_shell=false
+    deployment_load
+    printf '%s\n' "$(msg_tr '==> Planned uninstall actions' '==> 计划执行的卸载与回退操作')"
+    for key in "${deployment_keys[@]}"; do
+        dest="${deployment_dest[${key}]}"
+        if [[ -z "${deployment_orig[${key}]:-}" ]]; then
+            if [[ -e "${dest}" || -L "${dest}" ]]; then
+                printf '  %s %s\n' "$(msg_tr 'Keeping untracked entry' '保留未登记的文件')" "${dest}"
+            fi
+            continue
+        fi
+        deployment_plan_item "${key}" "${deployment_orig[${key}]}"
+    done
+    if (( ${#deployment_plan[@]} == 0 )); then
+        printf '%s\n' "$(msg_tr 'No unchanged managed files to remove.' '没有可以安全卸载的托管文件。')"
+        return 0
+    fi
+    "${dry_run}" && return 0
+    if ! "${confirmed}"; then
+        [[ -t 0 ]] || fail "Pass --yes to confirm non-interactive uninstall."
+        local answer=""
+        read -r -p "$(msg_tr 'Remove listed entries and restore backups? [y/N] ' '移除列出的托管项并恢复备份？ [y/N] ')" answer || exit 0
+        case "${answer}" in
+            y|Y|yes|YES) ;;
+            *) printf '%s\n' "$(msg_tr 'Cancelled.' '已取消。')"; exit 0 ;;
+        esac
+    fi
+    if [[ "${deployment_before[systemd/user/niridesk-shell.service]:--}" != - ]]; then
+        stop_shell=true
+    fi
+    deployment_begin
+    deployment_commit
+    # control.sh never enables a unit. Disabling by name would remove unrelated
+    # administrator-created wants links. Stop just the successfully removed shell.
+    if "${stop_shell}" && command -v systemctl >/dev/null 2>&1; then
+        run_with_timeout 10 systemctl --user stop niridesk-shell.service >/dev/null 2>&1 || true
+    fi
+    reload_user_systemd
+    printf '%s\n' "$(msg_tr 'Uninstall complete. Packages, backups and user data were preserved.' '卸载完成。已保留系统软件包、备份与用户数据。')"
+}

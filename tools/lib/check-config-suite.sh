@@ -84,7 +84,8 @@ run_config_checks() {
     # Verify all shell scripts have valid syntax, executable bit, and 0 shellcheck warnings
     local shell_scripts=()
     local f
-    for f in "${root}"/*.sh "${root}"/tools/*.sh "${root}"/tools/lib/*.sh "${root}"/niri/scripts/*; do
+    for f in "${root}"/*.sh "${root}"/tools/*.sh "${root}"/tools/lib/*.sh "${root}"/niri/scripts/* \
+        "${root}"/packaging/*.sh "${root}"/packaging/tests/*.sh; do
         [[ -f "${f}" ]] || continue
         shell_scripts+=("${f}")
     done
@@ -283,12 +284,22 @@ run_config_checks() {
         "${root}/packaging/arch/niridesk/niridesk.install" \
         "${root}/packaging/aur/niridesk-bin/PKGBUILD" \
         "${root}/packaging/aur/niridesk-bin/niridesk.install"; do
-        if [[ -f "${pkg_sh}" ]]; then
-            if bash -n "${pkg_sh}"; then
-                step_ok "packaging syntax ok: ${pkg_sh#"${root}/"}"
-            else
-                step_fail "packaging syntax failed: ${pkg_sh#"${root}/"}"
-            fi
+        if [[ -f "${pkg_sh}" ]] && bash -n "${pkg_sh}" &&
+            { ! command -v shellcheck >/dev/null 2>&1 || timeout --kill-after=2s 10s shellcheck --severity=warning "${pkg_sh}"; }; then
+            step_ok "packaging syntax ok: ${pkg_sh#"${root}/"}"
+        else
+            step_fail "packaging syntax failed: ${pkg_sh#"${root}/"}"
+        fi
+    done
+
+    # All lifecycle tests provide a synthetic checkout, private XDG tree and
+    # command mocks. No real login/session changes, package or release commands.
+    local fixture
+    for fixture in control bootstrap release; do
+        if timeout --kill-after=2s 45s "${root}/packaging/tests/${fixture}.sh"; then
+            step_ok "offline ${fixture} fixtures"
+        else
+            step_fail "offline ${fixture} fixtures"
         fi
     done
 
