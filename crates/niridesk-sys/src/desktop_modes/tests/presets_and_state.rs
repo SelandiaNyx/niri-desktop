@@ -1,12 +1,10 @@
-//! Unit tests for `desktop_modes` presets, snapshot round-trips, diff planner, state sync, and RGB CLI discovery.
+//! Unit tests for `desktop_modes` presets, snapshot round-trips, diff planner and state sync.
 //!
-//! - **Owns**: Happy-path and contract tests for profiles, planner diffs, state file sync, and RGB arg mapping.
+//! - **Owns**: Happy-path and contract tests for profiles, planner diffs, and state file sync.
 //! - **Does NOT own**: Live `niridesk-shell` IPC or hardware HID access.
 
-use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
 
 use niridesk_ipc::{DaemonRequest, PerfMode, RailStyle, ShellStateSnapshot, UiLocale};
 
@@ -27,8 +25,14 @@ fn profile_slugs_round_trip_and_expose_valid_metadata() {
             assert!(!mode.description(loc).trim().is_empty());
         }
     }
-    assert_eq!(DesktopModeProfile::from_slug("focus"), Some(DesktopModeProfile::Focus));
-    assert_eq!(DesktopModeProfile::from_slug("BATTERY"), Some(DesktopModeProfile::Eco));
+    assert_eq!(
+        DesktopModeProfile::from_slug("focus"),
+        Some(DesktopModeProfile::Focus)
+    );
+    assert_eq!(
+        DesktopModeProfile::from_slug("BATTERY"),
+        Some(DesktopModeProfile::Eco)
+    );
     assert_eq!(DesktopModeProfile::from_slug("unknown-mode"), None);
 }
 
@@ -187,11 +191,8 @@ fn planner_for_focus_presentation_and_eco_respects_optional_fields() {
     );
 
     // Eco: leaves DND and Rail untouched, switches perf to Eco and turns on warm Night Light.
-    let eco_reqs = plan_desktop_mode_requests(
-        &base,
-        Some(false),
-        &DesktopModeProfile::Eco.target_state(),
-    );
+    let eco_reqs =
+        plan_desktop_mode_requests(&base, Some(false), &DesktopModeProfile::Eco.target_state());
     assert_eq!(
         eco_reqs,
         vec![
@@ -252,17 +253,11 @@ fn snapshot_deserialize_defaults_missing_optional_fields() {
 fn sync_state_files_updates_night_light_and_performance_atomically() {
     let dir = private_runtime_or_temp_dir("desktop-modes-sync").unwrap();
     let mut warnings = Vec::new();
-    sync_state_files_for_target(
-        &dir,
-        &DesktopModeProfile::Eco.target_state(),
-        &mut warnings,
-    );
+    sync_state_files_for_target(&dir, &DesktopModeProfile::Eco.target_state(), &mut warnings);
     assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
 
-    let nl: MigratedNightLightState =
-        read_json_default_bounded(&dir.join("night-light.json"));
-    let perf: MigratedPerformanceState =
-        read_json_default_bounded(&dir.join("performance.json"));
+    let nl: MigratedNightLightState = read_json_default_bounded(&dir.join("night-light.json"));
+    let perf: MigratedPerformanceState = read_json_default_bounded(&dir.join("performance.json"));
     assert!(nl.enabled);
     assert_eq!(nl.kelvin, DEFAULT_MODE_WARM_KELVIN);
     assert_eq!(perf.mode, "eco");
@@ -275,133 +270,9 @@ fn sync_state_files_updates_night_light_and_performance_atomically() {
         &DesktopModeProfile::Gaming.target_state(),
         &mut warnings,
     );
-    let perf2: MigratedPerformanceState =
-        read_json_default_bounded(&dir.join("performance.json"));
+    let perf2: MigratedPerformanceState = read_json_default_bounded(&dir.join("performance.json"));
     assert_eq!(perf2.mode, "gaming");
     assert_eq!(perf2.work_mode, "eco");
 
     let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn rgb_args_map_all_desktop_modes_and_undo_to_valid_cli_args() {
-    assert_eq!(
-        rgb_args_for_desktop_mode("focus"),
-        Some(["rgb", "mode", "focus"].as_slice())
-    );
-    assert_eq!(
-        rgb_args_for_desktop_mode("GAMING"),
-        Some(["rgb", "mode", "gaming"].as_slice())
-    );
-    assert_eq!(
-        rgb_args_for_desktop_mode(" presentation "),
-        Some(["rgb", "mode", "presentation"].as_slice())
-    );
-    assert_eq!(
-        rgb_args_for_desktop_mode("Eco"),
-        Some(["rgb", "mode", "eco"].as_slice())
-    );
-    assert_eq!(
-        rgb_args_for_desktop_mode("undo"),
-        Some(["rgb", "sync-theme"].as_slice())
-    );
-    assert_eq!(
-        rgb_args_for_desktop_mode("restore"),
-        Some(["rgb", "sync-theme"].as_slice())
-    );
-    assert_eq!(rgb_args_for_desktop_mode("unknown"), None);
-    assert_eq!(rgb_args_for_desktop_mode(""), None);
-}
-
-#[test]
-fn find_rgb_binary_prefers_exe_sibling_then_local_bin_then_path_and_skips_non_exec() {
-    let dir = private_runtime_or_temp_dir("desktop-modes-rgb-find").unwrap();
-    let exe_dir = dir.join("exe");
-    let home_dir = dir.join("home");
-    let local_bin = home_dir.join(".local/bin");
-    let path_dir = dir.join("bin");
-    fs::create_dir_all(&exe_dir).unwrap();
-    fs::create_dir_all(&local_bin).unwrap();
-    fs::create_dir_all(&path_dir).unwrap();
-
-    let mk_file = |p: &Path, mode: u32| {
-        fs::write(p, b"#!/bin/sh\nexit 0\n").unwrap();
-        let mut perms = fs::metadata(p).unwrap().permissions();
-        perms.set_mode(mode);
-        fs::set_permissions(p, perms).unwrap();
-    };
-
-    // Non-executable candidate in exe_dir must be ignored.
-    let exe_bin = exe_dir.join("niridesk-rgb");
-    mk_file(&exe_bin, 0o644);
-    assert_eq!(
-        find_rgb_binary_in(
-            Some(&exe_dir),
-            Some(&home_dir),
-            Some(OsStr::new("/nonexistent")),
-        ),
-        None
-    );
-
-    // PATH candidate is discovered when exe sibling and ~/.local/bin are absent/non-exec.
-    let path_bin = path_dir.join("niridesk-rgb");
-    mk_file(&path_bin, 0o755);
-    assert_eq!(
-        find_rgb_binary_in(
-            Some(&exe_dir),
-            Some(&home_dir),
-            Some(path_dir.as_os_str()),
-        ),
-        Some(path_bin.clone())
-    );
-
-    // ~/.local/bin takes precedence over PATH.
-    let local_rgb = local_bin.join("niridesk-rgb");
-    mk_file(&local_rgb, 0o755);
-    assert_eq!(
-        find_rgb_binary_in(
-            Some(&exe_dir),
-            Some(&home_dir),
-            Some(path_dir.as_os_str()),
-        ),
-        Some(local_rgb)
-    );
-
-    // Executable sibling of current exe takes highest precedence.
-    mk_file(&exe_bin, 0o755);
-    assert_eq!(
-        find_rgb_binary_in(
-            Some(&exe_dir),
-            Some(&home_dir),
-            Some(path_dir.as_os_str()),
-        ),
-        Some(exe_bin)
-    );
-
-    // Relative PATH entries are rejected for safety.
-    assert_eq!(
-        find_rgb_binary_in(None, None, Some(OsStr::new("relative/bin:/nonexistent"))),
-        None
-    );
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn rgb_args_match_zero_sudo_niridesk_rgb_cli_contract() {
-    for action in ["focus", "gaming", "presentation", "eco", "undo", "restore"] {
-        let args = rgb_args_for_desktop_mode(action).expect("mapped action");
-        assert_eq!(args[0], "rgb");
-        assert!(!args.contains(&"sudo"));
-        assert!(!args.contains(&"sh"));
-        assert!(!args.contains(&"-c"));
-        if matches!(action, "undo" | "restore") {
-            assert_eq!(args.len(), 2);
-            assert_eq!(args[1], "sync-theme");
-        } else {
-            assert_eq!(args.len(), 3);
-            assert_eq!(args[1], "mode");
-            assert_eq!(args[2], action);
-        }
-    }
 }

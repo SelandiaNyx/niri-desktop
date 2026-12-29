@@ -261,6 +261,7 @@ fn ui_specs_cover_all_branches_and_slot_hashes_are_nonzero_and_sensitive() {
         source: WirelessBatterySource::UPower,
         percent: Some(15),
         charging_state: WirelessChargingState::Discharging,
+        level: None,
         needs_udev_permission: false,
         dev_path: None,
         vid_pid: None,

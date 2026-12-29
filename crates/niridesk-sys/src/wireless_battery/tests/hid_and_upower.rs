@@ -1,60 +1,12 @@
-//! Unit tests for UPower mapping, sysfs power supply probing, BlueZ/UPower/sysfs
-//! deduplication, and Razer HID++ packet CRC-8/retry handling.
+//! Synthetic UPower mapping, sysfs supply, and BlueZ deduplication fixtures.
+//! These tests never probe the live service bus or a USB endpoint.
 
 use super::super::bluetooth_batt::*;
-use super::super::hidpp_razer::*;
-use super::super::sysfs_power::*;
-use super::super::types::{
-    RAZER_CLASS_POWER, RAZER_CMD_GET_BATTERY_LEVEL, RAZER_CMD_GET_CHARGING_STATUS,
-    RAZER_STATUS_BUSY, RAZER_STATUS_OK,
-};
+use super::super::kernel_supply::fixture_targets;
 use super::super::*;
 use super::unique_tmp_dir;
 use crate::dbus_services::{BluetoothDeviceInfo, BluetoothSnapshot};
-use std::collections::VecDeque;
 use std::fs;
-use std::io;
-use std::time::Duration;
-
-#[derive(Default)]
-struct MockRazerTransport {
-    sent: Vec<[u8; RAZER_HIDRAW_BUF_LEN]>,
-    replies: VecDeque<[u8; RAZER_HIDRAW_BUF_LEN]>,
-}
-
-impl MockRazerTransport {
-    fn push_reply(&mut self, status: u8, tx_id: u8, cmd_class: u8, cmd_id: u8, arg1: u8) {
-        let mut report = [0u8; RAZER_REPORT_LEN];
-        report[0] = status;
-        report[1] = tx_id;
-        report[5] = 0x02;
-        report[6] = cmd_class;
-        report[7] = cmd_id;
-        report[9] = arg1; // arguments[1]
-        report[88] = razer_report_crc8(&report);
-        let mut buf = [0u8; RAZER_HIDRAW_BUF_LEN];
-        buf[1..].copy_from_slice(&report);
-        self.replies.push_back(buf);
-    }
-}
-
-impl RazerFeatureTransport for MockRazerTransport {
-    fn send_feature(&mut self, buf: &[u8; RAZER_HIDRAW_BUF_LEN]) -> io::Result<()> {
-        assert_eq!(buf[1 + 6], RAZER_CLASS_POWER);
-        assert!(buf[1 + 7] == RAZER_CMD_GET_BATTERY_LEVEL || buf[1 + 7] == RAZER_CMD_GET_CHARGING_STATUS);
-        self.sent.push(*buf);
-        Ok(())
-    }
-
-    fn get_feature(&mut self, buf: &mut [u8; RAZER_HIDRAW_BUF_LEN]) -> io::Result<()> {
-        let next = self
-            .replies
-            .pop_front()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "no scripted reply"))?;
-        *buf = next;
-        Ok(())
-    }
-}
 
 #[test]
 fn maps_upower_device_kinds_states_and_filters_laptop_batteries() {
@@ -72,23 +24,65 @@ fn maps_upower_device_kinds_states_and_filters_laptop_batteries() {
     assert_eq!(map_upower_device_kind(26), WirelessDeviceKind::Wearable);
     assert_eq!(map_upower_device_kind(28), WirelessDeviceKind::Other);
 
-    assert_eq!(WirelessDeviceKind::Mouse.icon_name(), "input-mouse-symbolic");
-    assert_eq!(WirelessDeviceKind::Keyboard.icon_name(), "input-keyboard-symbolic");
-    assert_eq!(WirelessDeviceKind::Headset.icon_name(), "audio-headset-symbolic");
-    assert_eq!(WirelessDeviceKind::Gamepad.icon_name(), "input-gaming-symbolic");
+    assert_eq!(
+        WirelessDeviceKind::Mouse.icon_name(),
+        "input-mouse-symbolic"
+    );
+    assert_eq!(
+        WirelessDeviceKind::Keyboard.icon_name(),
+        "input-keyboard-symbolic"
+    );
+    assert_eq!(
+        WirelessDeviceKind::Headset.icon_name(),
+        "audio-headset-symbolic"
+    );
+    assert_eq!(
+        WirelessDeviceKind::Gamepad.icon_name(),
+        "input-gaming-symbolic"
+    );
     assert_eq!(WirelessDeviceKind::Phone.icon_name(), "phone-symbolic");
-    assert_eq!(WirelessDeviceKind::Tablet.icon_name(), "input-tablet-symbolic");
-    assert_eq!(WirelessDeviceKind::Speaker.icon_name(), "audio-speakers-symbolic");
-    assert_eq!(WirelessDeviceKind::LaptopBattery.icon_name(), "battery-good-symbolic");
-    assert_eq!(WirelessDeviceKind::Other.icon_name(), "bluetooth-active-symbolic");
+    assert_eq!(
+        WirelessDeviceKind::Tablet.icon_name(),
+        "input-tablet-symbolic"
+    );
+    assert_eq!(
+        WirelessDeviceKind::Speaker.icon_name(),
+        "audio-speakers-symbolic"
+    );
+    assert_eq!(
+        WirelessDeviceKind::LaptopBattery.icon_name(),
+        "battery-good-symbolic"
+    );
+    assert_eq!(
+        WirelessDeviceKind::Other.icon_name(),
+        "bluetooth-active-symbolic"
+    );
 
-    assert_eq!(map_upower_charging_state(1), WirelessChargingState::Charging);
-    assert_eq!(map_upower_charging_state(2), WirelessChargingState::Discharging);
-    assert_eq!(map_upower_charging_state(3), WirelessChargingState::Discharging);
+    assert_eq!(
+        map_upower_charging_state(1),
+        WirelessChargingState::Charging
+    );
+    assert_eq!(
+        map_upower_charging_state(2),
+        WirelessChargingState::Discharging
+    );
+    assert_eq!(
+        map_upower_charging_state(3),
+        WirelessChargingState::Discharging
+    );
     assert_eq!(map_upower_charging_state(4), WirelessChargingState::Full);
-    assert_eq!(map_upower_charging_state(5), WirelessChargingState::NotCharging);
-    assert_eq!(map_upower_charging_state(6), WirelessChargingState::Discharging);
-    assert_eq!(map_upower_charging_state(99), WirelessChargingState::Unknown);
+    assert_eq!(
+        map_upower_charging_state(5),
+        WirelessChargingState::NotCharging
+    );
+    assert_eq!(
+        map_upower_charging_state(6),
+        WirelessChargingState::Discharging
+    );
+    assert_eq!(
+        map_upower_charging_state(99),
+        WirelessChargingState::Unknown
+    );
 
     // DisplayDevice, LinePower (Type=1), !IsPresent, and primary laptop battery (PowerSupply && Type=2) skipped.
     assert!(
@@ -199,7 +193,7 @@ fn probes_sysfs_power_supply_with_capacity_and_capacity_level() {
     fs::write(hidpp.join("manufacturer"), "Logitech\n").unwrap();
     fs::write(hidpp.join("model_name"), "Logitech G Pro X Superlight\n").unwrap();
 
-    // DualSense controller falling back to `capacity_level = High` (75%).
+    // A coarse reading stays coarse, never a fabricated percentage.
     let ps5 = tmp.join("ps-controller-battery-11:22:33:44:55:66");
     fs::create_dir_all(&ps5).unwrap();
     fs::write(ps5.join("type"), "Battery\n").unwrap();
@@ -207,10 +201,16 @@ fn probes_sysfs_power_supply_with_capacity_and_capacity_level() {
     fs::write(ps5.join("status"), "Charging\n").unwrap();
     fs::write(ps5.join("model_name"), "DualSense Wireless Controller\n").unwrap();
 
-    let devs = probe_sysfs_peripheral_batteries_in(&tmp);
+    let devs: Vec<_> = fixture_targets(&tmp)
+        .iter()
+        .filter_map(KernelBatteryTarget::read_confirmed)
+        .collect();
     assert_eq!(devs.len(), 2);
 
-    let logi = devs.iter().find(|d| d.id == "sysfs:hidpp_battery_0").unwrap();
+    let logi = devs
+        .iter()
+        .find(|d| d.id == "sysfs:hidpp_battery_0")
+        .unwrap();
     assert_eq!(logi.name, "Logitech G Pro X Superlight");
     assert_eq!(logi.kind, WirelessDeviceKind::Mouse);
     assert_eq!(logi.percent, Some(42));
@@ -218,18 +218,34 @@ fn probes_sysfs_power_supply_with_capacity_and_capacity_level() {
 
     let ctrl = devs
         .iter()
-        .find(|d| d.id == "sysfs:ps-controller-battery-11:22:33:44:55:66")
+        .find(|r| r.id == "sysfs:ps-controller-battery-11:22:33:44:55:66")
         .unwrap();
+    assert_eq!(ctrl.level, Some(WirelessBatteryLevel::High));
     assert_eq!(ctrl.kind, WirelessDeviceKind::Gamepad);
-    assert_eq!(ctrl.percent, Some(75));
+    assert_eq!(ctrl.percent, None);
     assert_eq!(ctrl.charging_state, WirelessChargingState::Charging);
     assert_eq!(ctrl.mac_address.as_deref(), Some("11:22:33:44:55:66"));
 
-    assert_eq!(parse_sysfs_capacity_level("Full"), Some(100));
-    assert_eq!(parse_sysfs_capacity_level("High"), Some(75));
-    assert_eq!(parse_sysfs_capacity_level("Normal"), Some(50));
-    assert_eq!(parse_sysfs_capacity_level("Low"), Some(20));
-    assert_eq!(parse_sysfs_capacity_level("Critical"), Some(5));
+    assert_eq!(
+        parse_sysfs_capacity_level("Full"),
+        Some(WirelessBatteryLevel::Full)
+    );
+    assert_eq!(
+        parse_sysfs_capacity_level("High"),
+        Some(WirelessBatteryLevel::High)
+    );
+    assert_eq!(
+        parse_sysfs_capacity_level("Normal"),
+        Some(WirelessBatteryLevel::Normal)
+    );
+    assert_eq!(
+        parse_sysfs_capacity_level("Low"),
+        Some(WirelessBatteryLevel::Low)
+    );
+    assert_eq!(
+        parse_sysfs_capacity_level("Critical"),
+        Some(WirelessBatteryLevel::Critical)
+    );
     assert_eq!(parse_sysfs_capacity_level("Unknown"), None);
 
     let _ = fs::remove_dir_all(&tmp);
@@ -274,6 +290,7 @@ fn deduplicates_across_bluez_upower_and_sysfs_while_keeping_distinct_macs() {
         source: WirelessBatterySource::UPower,
         percent: Some(68),
         charging_state: WirelessChargingState::Discharging,
+        level: None,
         needs_udev_permission: false,
         dev_path: Some("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".into()),
         vid_pid: None,
@@ -286,6 +303,7 @@ fn deduplicates_across_bluez_upower_and_sysfs_while_keeping_distinct_macs() {
         source: WirelessBatterySource::SysfsPowerSupply,
         percent: Some(85),
         charging_state: WirelessChargingState::NotCharging,
+        level: None,
         needs_udev_permission: false,
         dev_path: None,
         vid_pid: None,
@@ -298,6 +316,7 @@ fn deduplicates_across_bluez_upower_and_sysfs_while_keeping_distinct_macs() {
         source: WirelessBatterySource::BluezBattery1,
         percent: Some(85),
         charging_state: WirelessChargingState::Unknown,
+        level: None,
         needs_udev_permission: false,
         dev_path: None,
         vid_pid: None,
@@ -309,109 +328,113 @@ fn deduplicates_across_bluez_upower_and_sysfs_while_keeping_distinct_macs() {
     let mut deduped = deduplicate_battery_devices(combined);
     sort_battery_devices(&mut deduped);
 
-    assert_eq!(deduped.len(), 3);
+    // Same product names without a matching address are separate devices.
+    assert_eq!(deduped.len(), 4);
     assert_eq!(deduped[0].percent, Some(25));
     assert_eq!(deduped[0].mac_address.as_deref(), Some("11:22:33:44:55:66"));
     assert_eq!(deduped[1].percent, Some(68));
     assert_eq!(deduped[1].source, WirelessBatterySource::UPower);
     assert_eq!(deduped[2].percent, Some(85));
-    assert_eq!(deduped[2].source, WirelessBatterySource::SysfsPowerSupply);
+    assert_eq!(deduped[3].percent, Some(85));
+    assert_ne!(deduped[2].source, deduped[3].source);
 }
 
 #[test]
-fn razer_packet_crc8_level_conversion_tx_fallback_and_busy_retries() {
-    let report = build_razer_readonly_report(0x1F, RAZER_CMD_GET_BATTERY_LEVEL);
-    assert_eq!(report[5], 0x02);
-    assert_eq!(report[6], 0x07);
-    assert_eq!(report[7], 0x80);
-    // XOR over bytes 2..88: data_size(0x02) ^ class(0x07) ^ cmd(0x80) = 0x85
-    assert_eq!(report[88], 0x85);
-    assert_eq!(razer_report_crc8(&report), 0x85);
-
-    assert_eq!(razer_raw_battery_to_percent(0), 0);
-    assert_eq!(razer_raw_battery_to_percent(128), 50);
-    assert_eq!(razer_raw_battery_to_percent(204), 80);
-    assert_eq!(razer_raw_battery_to_percent(255), 100);
-
-    // Simulate tx_id 0x1F unsupported (0x05), tx_id 0x3F returning Busy (0x01) twice then OK (0x02),
-    // followed by GET_CHARGING_STATUS OK (charging = 1).
-    let mut mock = MockRazerTransport::default();
-    mock.push_reply(0x05, 0x1F, 0x07, 0x80, 0x00);
-    mock.push_reply(RAZER_STATUS_BUSY, 0x3F, 0x07, 0x80, 0x00);
-    mock.push_reply(RAZER_STATUS_BUSY, 0x3F, 0x07, 0x80, 0x00);
-    mock.push_reply(RAZER_STATUS_OK, 0x3F, 0x07, 0x80, 255);
-    mock.push_reply(RAZER_STATUS_OK, 0x3F, 0x07, 0x84, 1);
-
-    let res = query_razer_battery_over_transport(&mut mock, Duration::ZERO, Duration::ZERO, 4)
-        .unwrap()
-        .unwrap();
-    assert_eq!(res, (100, WirelessChargingState::Full));
-    assert_eq!(mock.sent.len(), 3); // 0x1F battery, 0x3F battery, 0x3F charging
-    assert_eq!(mock.sent[0][1 + 1], 0x1F);
-    assert_eq!(mock.sent[1][1 + 1], 0x3F);
-    assert_eq!(mock.sent[2][1 + 1], 0x3F);
-
-    // Verify fallback all the way to 0xFF and charging_state = Discharging / Unknown + CRC reject.
-    let mut mock_ff = MockRazerTransport::default();
-    mock_ff.push_reply(0x04, 0x1F, 0x07, 0x80, 0x00); // Timeout on 0x1F
-    mock_ff.push_reply(0x03, 0x3F, 0x07, 0x80, 0x00); // Failure on 0x3F
-    mock_ff.push_reply(RAZER_STATUS_OK, 0xFF, 0x07, 0x80, 128); // 50% on 0xFF
-    mock_ff.push_reply(RAZER_STATUS_OK, 0xFF, 0x07, 0x84, 0); // Not charging -> Discharging
-    let res_ff = query_razer_battery_over_transport(&mut mock_ff, Duration::ZERO, Duration::ZERO, 4)
-        .unwrap()
-        .unwrap();
-    assert_eq!(res_ff, (50, WirelessChargingState::Discharging));
-
-    // Exhausted Busy retries (5 Busy replies = initial + 4 retries) across all 3 tx_ids returns None.
-    let mut mock_busy = MockRazerTransport::default();
-    for &tx in &RAZER_TX_ID_CANDIDATES {
-        for _ in 0..=4 {
-            mock_busy.push_reply(RAZER_STATUS_BUSY, tx, 0x07, 0x80, 0);
-        }
+fn kernel_targets_reject_ambiguous_and_replaced_supplies_without_reading_bystanders() {
+    use std::os::unix::fs::symlink;
+    let root = unique_tmp_dir("kernel-target");
+    let selected = root.join("hidpp_battery_0");
+    let other = root.join("hidpp_battery_1");
+    for dir in [&selected, &other] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("type"), "Battery").unwrap();
     }
+    // Nothing reads a capacity while listing devices. Non-HID system
+    // batteries, aliases and unsafe device names do not enter the selector.
+    fs::create_dir(root.join("BAT0")).unwrap();
+    fs::create_dir(root.join("hid-bad\nname")).unwrap();
+    symlink(&selected, root.join("hid-test")).unwrap();
+    let targets = fixture_targets(&root);
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0].label(), "hidpp_battery_0");
+    assert!(targets[0].read_confirmed().is_none());
+    fs::write(selected.join("capacity"), "250").unwrap();
+    assert!(targets[0].read_confirmed().is_none());
+    fs::write(selected.join("capacity"), "46").unwrap();
+    fs::write(selected.join("scope"), "System").unwrap();
+    assert!(targets[0].read_confirmed().is_none());
+    fs::write(selected.join("scope"), "Device").unwrap();
+    assert_eq!(targets[0].read_confirmed().unwrap().percent, Some(46));
+    symlink(selected.join("capacity"), other.join("capacity")).unwrap();
+    assert!(targets[1].read_confirmed().is_none());
+    fs::rename(&selected, root.join("old")).unwrap();
+    fs::create_dir(&selected).unwrap();
+    fs::write(selected.join("type"), "Battery").unwrap();
+    fs::write(selected.join("capacity"), "20").unwrap();
+    assert!(targets[0].read_confirmed().is_none());
     assert_eq!(
-        query_razer_battery_over_transport(&mut mock_busy, Duration::ZERO, Duration::ZERO, 4)
-            .unwrap(),
-        None
+        fixture_targets(&root)[0].read_confirmed().unwrap().percent,
+        Some(20)
     );
+    fs::remove_dir_all(root).unwrap();
+}
 
-    // Corrupted CRC-8 must be rejected.
-    let mut mock_crc = MockRazerTransport::default();
-    for &tx in &RAZER_TX_ID_CANDIDATES {
-        mock_crc.push_reply(RAZER_STATUS_OK, tx, 0x07, 0x80, 200);
-        if let Some(last) = mock_crc.replies.back_mut() {
-            last[1 + 88] ^= 0xFF;
-        }
+#[test]
+fn upower_discrete_levels_do_not_become_compatibility_percentages() {
+    use WirelessBatteryLevel::*;
+    let reading = |level, value, state| {
+        upower_properties_to_device(
+            "/org/freedesktop/UPower/devices/mouse_0",
+            5,
+            true,
+            false,
+            "Mouse",
+            "Vendor",
+            value,
+            state,
+            "",
+            "",
+            level,
+        )
+        .unwrap()
+    };
+    for (raw, expected_percent, expected_level) in [
+        (0, Some(74), None),
+        (1, Some(74), None),
+        (2, None, None),
+        (3, None, Some(Low)),
+        (4, None, Some(Critical)),
+        (5, None, None),
+        (6, None, Some(Normal)),
+        (7, None, Some(High)),
+        (8, None, Some(Full)),
+        (9, None, None),
+        (u32::MAX, None, None),
+    ] {
+        let reported = reading(raw, Some(74.2), 2);
+        assert_eq!(
+            (reported.percent, reported.level),
+            (expected_percent, expected_level),
+            "level={raw}"
+        );
+        let missing = reading(raw, None, 2);
+        assert_eq!(
+            (missing.percent, missing.level),
+            (None, expected_level),
+            "missing percentage, level={raw}"
+        );
     }
-    assert_eq!(
-        query_razer_battery_over_transport(&mut mock_crc, Duration::ZERO, Duration::ZERO, 4)
-            .unwrap(),
-        None
-    );
-
-    // Stale `0x80` battery reply echoed while polling `0x84` charging status must be retried
-    // (never misinterpreting battery byte `237` as `is_charging = true`), and bogus `0x84`
-    // payload values > 1 must degrade to `Unknown`.
-    let mut mock_stale = MockRazerTransport::default();
-    mock_stale.push_reply(RAZER_STATUS_OK, 0x1F, 0x07, 0x80, 237); // 93%
-    mock_stale.push_reply(RAZER_STATUS_OK, 0x1F, 0x07, 0x80, 237); // Stale 0x80 echoed!
-    mock_stale.push_reply(RAZER_STATUS_OK, 0x1F, 0x07, 0x84, 0); // Real 0x84 Discharging
-    let res_stale =
-        query_razer_battery_over_transport(&mut mock_stale, Duration::ZERO, Duration::ZERO, 4)
-            .unwrap()
-            .unwrap();
-    assert_eq!(res_stale, (93, WirelessChargingState::Discharging));
-
-    let mut mock_bad_chg = MockRazerTransport::default();
-    mock_bad_chg.push_reply(RAZER_STATUS_OK, 0x1F, 0x07, 0x80, 200);
-    mock_bad_chg.push_reply(RAZER_STATUS_OK, 0x1F, 0x07, 0x84, 0xFE);
-    let res_bad = query_razer_battery_over_transport(
-        &mut mock_bad_chg,
-        Duration::ZERO,
-        Duration::ZERO,
-        4,
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(res_bad, (78, WirelessChargingState::Unknown));
+    for (value, state, level, expected) in [
+        (Some(0.0), 0, 0, None),
+        (Some(0.0), 3, 0, Some(0)),
+        (Some(0.0), 0, 1, Some(0)),
+        (Some(0.0), 3, 1, Some(0)),
+        (Some(100.0), 4, 1, Some(100)),
+        (Some(105.0), 2, 1, None),
+        (Some(-1.0), 2, 1, None),
+        (Some(f64::NAN), 2, 1, None),
+        (Some(f64::INFINITY), 2, 1, None),
+    ] {
+        assert_eq!(reading(level, value, state).percent, expected);
+    }
 }

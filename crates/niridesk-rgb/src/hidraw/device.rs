@@ -39,6 +39,20 @@ pub struct HidrawDevice {
 }
 
 impl HidrawDevice {
+    /// Bind the reviewed inode to the actual open file, not another lookup of its path.
+    pub(crate) fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
+        self.file.metadata()
+    }
+
+    /// Serialize participating CLI and Studio transactions without blocking workers.
+    /// Closing the descriptor releases this advisory lock, including error returns.
+    pub(crate) fn lock_transaction(&self) -> Result<(), RgbError> {
+        self.file.try_lock().map_err(|err| RgbError::HidIo {
+            path: self.path.clone(),
+            source: err.into(),
+        })
+    }
+
     /// Open `/dev/hidraw*` strictly read-only (`O_RDONLY | O_NONBLOCK | O_NOFOLLOW`) for safe ioctl probing.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, RgbError> {
         let path = path.as_ref().to_path_buf();
@@ -167,8 +181,8 @@ impl HidTransport for HidrawDevice {
     }
 
     fn read_input_report(&mut self, buf: &mut [u8], timeout_ms: i32) -> Result<usize, RgbError> {
-        let deadline = (timeout_ms > 0)
-            .then(|| Instant::now() + Duration::from_millis(timeout_ms as u64));
+        let deadline =
+            (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(timeout_ms as u64));
         // `timeout_ms == 0` requests a single non-blocking `poll(fd, 1, 0)` probe; handling it
         // separately ensures queued readable bytes are not skipped by `now >= deadline` while
         // preventing spurious `WouldBlock` wakeups or `EINTR` from looping indefinitely.

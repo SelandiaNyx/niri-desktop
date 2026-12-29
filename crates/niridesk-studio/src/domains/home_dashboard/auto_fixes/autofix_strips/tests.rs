@@ -13,9 +13,8 @@ use super::super::classify_and_links::{
     summarize_pacnew_report,
 };
 use super::sanitize::{
-    PACNEW_PATH_MAX_CHARS, TOAST_ERROR_MAX_CHARS, WIRELESS_NAME_MAX_CHARS,
-    format_pacnew_samples_text, format_wireless_fix_error, format_wireless_perm_devices,
-    sanitize_display_text,
+    PACNEW_PATH_MAX_CHARS, WIRELESS_NAME_MAX_CHARS, format_pacnew_samples_text,
+    format_wireless_devices, sanitize_display_text,
 };
 use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
@@ -90,22 +89,20 @@ fn pacnew_samples_and_wireless_formatters_sanitize_and_keep_purity() {
         format_pacnew_samples_text(&paths, 2),
         Some("/etc/pacman.conf.pacnew, /etc/mkinitcpio.conf.pacnew (+2)".to_string())
     );
-    assert_eq!(format_pacnew_samples_text(&["\t\r\n\u{202E}".into()], 0), None);
+    assert_eq!(
+        format_pacnew_samples_text(&["\t\r\n\u{202E}".into()], 0),
+        None
+    );
 
     assert_eq!(
-        format_wireless_perm_devices(&["\u{202E}Razer\tViper\nV3", " \u{0000} ", "Keychron\u{00A0}K2"]),
+        format_wireless_devices(&[
+            "\u{202E}Razer\tViper\nV3",
+            " \u{0000} ",
+            "Keychron\u{00A0}K2"
+        ]),
         Some("Razer Viper V3, Keychron K2".to_string())
     );
-    assert_eq!(format_wireless_perm_devices(&["", "\n\u{2066}"]), None);
-
-    let err_zh = format_wireless_fix_error("", UiLocale::ZhCn);
-    let err_en = format_wireless_fix_error("", UiLocale::EnUs);
-    validate_single_language_copy(UiLocale::ZhCn, &err_zh).unwrap();
-    validate_single_language_copy(UiLocale::EnUs, &err_en).unwrap();
-    assert_eq!(
-        format_wireless_fix_error("polkit\r\n\u{202E}failed:\tdenied", UiLocale::EnUs),
-        "The fix did not complete: polkit failed: denied"
-    );
+    assert_eq!(format_wireless_devices(&["", "\n\u{2066}"]), None);
 }
 
 #[test]
@@ -128,7 +125,10 @@ fn sanitize_display_text_handles_scalar_caps_cjk_emoji_and_control_ws_drop() {
 
     // This strip intentionally drops control-whitespace other than `\r`/`\n`/`\t`.
     assert_eq!(sanitize_display_text("a\u{0085}b\x0Bc\x0Cd", 16), "abcd");
-    assert_eq!(sanitize_display_text("a\rb\nc\td\u{00A0}e\u{3000}f", 16), "a b c d e f");
+    assert_eq!(
+        sanitize_display_text("a\rb\nc\td\u{00A0}e\u{3000}f", 16),
+        "a b c d e f"
+    );
 }
 
 #[test]
@@ -148,43 +148,32 @@ fn formatters_bound_long_payloads_and_hide_empty_overflow_states() {
     assert!(!sample_txt.ends_with(" …"));
     assert!(sample_txt.chars().count() <= PACNEW_PATH_MAX_CHARS);
 
-    assert_eq!(format_wireless_perm_devices(&[]), None);
+    assert_eq!(format_wireless_devices(&[]), None);
     let long_dev = format!("Mouse {}", "Pro ".repeat(30));
-    let dev_txt = format_wireless_perm_devices(&["\u{200B}", &long_dev, "\x1B"]).expect("device");
+    let dev_txt = format_wireless_devices(&["\u{200B}", &long_dev, "\x1B"]).expect("device");
     assert!(dev_txt.ends_with('…'));
     assert!(!dev_txt.ends_with(" …"));
     assert!(dev_txt.chars().count() <= WIRELESS_NAME_MAX_CHARS);
-
-    let long_err = "错误 ".repeat(120);
-    let zh_err = format_wireless_fix_error(&long_err, UiLocale::ZhCn);
-    let zh_payload = zh_err.strip_prefix("修复未能完成：").expect("zh prefix");
-    assert!(zh_payload.ends_with('…'));
-    assert!(!zh_payload.ends_with(" …"));
-    assert!(zh_payload.chars().count() <= TOAST_ERROR_MAX_CHARS);
-
-    let en_err = format_wireless_fix_error(&"failed ".repeat(60), UiLocale::EnUs);
-    let en_payload = en_err
-        .strip_prefix("The fix did not complete: ")
-        .expect("en prefix");
-    assert!(en_payload.ends_with('…'));
-    assert!(!en_payload.ends_with(" …"));
-    assert!(en_payload.chars().count() <= TOAST_ERROR_MAX_CHARS);
-
-    let control_err = "polkit\u{0085}denied\r\n\t\u{202E}reason";
-    assert_eq!(
-        format_wireless_fix_error(control_err, UiLocale::ZhCn),
-        "修复未能完成：polkitdenied reason"
-    );
 }
 
 #[test]
 fn sanitize_copy_trims_valid_text_and_falls_back_on_mixed_or_empty_copy() {
     assert_eq!(
-        sanitize_copy("  系统状态良好  ", "回退中文", "Fallback EN", UiLocale::ZhCn),
+        sanitize_copy(
+            "  系统状态良好  ",
+            "回退中文",
+            "Fallback EN",
+            UiLocale::ZhCn
+        ),
         "系统状态良好"
     );
     assert_eq!(
-        sanitize_copy("  System healthy  ", "回退中文", "Fallback EN", UiLocale::EnUs),
+        sanitize_copy(
+            "  System healthy  ",
+            "回退中文",
+            "Fallback EN",
+            UiLocale::EnUs
+        ),
         "System healthy"
     );
     assert_eq!(
@@ -197,7 +186,12 @@ fn sanitize_copy_trims_valid_text_and_falls_back_on_mixed_or_empty_copy() {
     );
     // Cross-language leaks must be replaced with the safe single-language fallback.
     assert_eq!(
-        sanitize_copy("含中文 mixed text", "回退中文", "Fallback EN", UiLocale::EnUs),
+        sanitize_copy(
+            "含中文 mixed text",
+            "回退中文",
+            "Fallback EN",
+            UiLocale::EnUs
+        ),
         "Fallback EN"
     );
     assert_eq!(
@@ -323,10 +317,22 @@ fn health_autofix_state_transitions_and_token_precedence_guards() {
 fn pacnew_report_transitions_between_empty_blank_relpath_and_overflow() {
     let mut report = PacScanReport {
         entries: vec![
-            mk_pac_entry(PacFileKind::Pacnew, "  pacman.conf.pacnew  ", "/etc/pacman.conf.pacnew"),
+            mk_pac_entry(
+                PacFileKind::Pacnew,
+                "  pacman.conf.pacnew  ",
+                "/etc/pacman.conf.pacnew",
+            ),
             mk_pac_entry(PacFileKind::Pacsave, "   ", "/etc/ssh/sshd_config.pacsave"),
-            mk_pac_entry(PacFileKind::Pacnew, "locale.gen.pacnew", "/etc/locale.gen.pacnew"),
-            mk_pac_entry(PacFileKind::Pacnew, "makepkg.conf.pacnew", "/etc/makepkg.conf.pacnew"),
+            mk_pac_entry(
+                PacFileKind::Pacnew,
+                "locale.gen.pacnew",
+                "/etc/locale.gen.pacnew",
+            ),
+            mk_pac_entry(
+                PacFileKind::Pacnew,
+                "makepkg.conf.pacnew",
+                "/etc/makepkg.conf.pacnew",
+            ),
         ],
         skipped_unreadable_dirs: 0,
         scanned_entries: 120,
@@ -350,9 +356,8 @@ fn pacnew_report_transitions_between_empty_blank_relpath_and_overflow() {
     report.entries.pop();
     let exact_three = summarize_pacnew_report(&report).expect("3 entries");
     assert_eq!(exact_three.extra_count, 0);
-    let rendered =
-        format_pacnew_samples_text(&exact_three.sample_paths, exact_three.extra_count)
-            .expect("samples");
+    let rendered = format_pacnew_samples_text(&exact_three.sample_paths, exact_three.extra_count)
+        .expect("samples");
     assert!(!rendered.contains("(+"));
 
     report.entries.clear();
@@ -415,7 +420,11 @@ fn sanitize_display_text_canonical_65_c0_del_c1_controls_contract() {
     assert_eq!(controls.len(), 65);
     let mut dropped_all = String::new();
     for ch in controls {
-        assert!(ch.is_control(), "U+{:04X} must be a control char", ch as u32);
+        assert!(
+            ch.is_control(),
+            "U+{:04X} must be a control char",
+            ch as u32
+        );
         assert_eq!(
             sanitize_display_text(&ch.to_string(), 16),
             "",
@@ -489,10 +498,17 @@ fn sanitize_display_text_boundary_idempotence_and_huge_cap() {
         for cap in [0, 1, 2, 7, 16, 64] {
             let once = sanitize_display_text(sample, cap);
             let twice = sanitize_display_text(&once, cap);
-            assert_eq!(once, twice, "not idempotent for cap={cap} sample={sample:?}");
+            assert_eq!(
+                once, twice,
+                "not idempotent for cap={cap} sample={sample:?}"
+            );
             assert!(once.chars().count() <= cap);
             assert!(!once.ends_with(" …"));
-            assert!(!once.chars().any(|c| is_bidi_or_invisible_format(c) || c.is_control()));
+            assert!(
+                !once
+                    .chars()
+                    .any(|c| is_bidi_or_invisible_format(c) || c.is_control())
+            );
         }
     }
 }
@@ -505,13 +521,7 @@ fn formatters_strip_canonical_controls_and_maintain_locale_purity() {
     hostile.extend(ALL_18_NON_CONTROL_UNICODE_WS);
 
     assert_eq!(format_pacnew_samples_text(&[hostile.clone()], 5), None);
-    assert_eq!(format_wireless_perm_devices(&[&hostile]), None);
-    for loc in UiLocale::ALL {
-        let fallback = format_wireless_fix_error(&hostile, loc);
-        validate_single_language_copy(loc, &fallback).expect("fallback purity");
-        let empty = format_wireless_fix_error("", loc);
-        assert_eq!(fallback, empty);
-    }
+    assert_eq!(format_wireless_devices(&[&hostile]), None);
 
     // `sanitize_copy` treats Unicode whitespace as empty and falls back cleanly.
     let unicode_ws: String = ALL_18_NON_CONTROL_UNICODE_WS.iter().collect();

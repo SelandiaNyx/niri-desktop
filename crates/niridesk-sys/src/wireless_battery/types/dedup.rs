@@ -1,100 +1,62 @@
-//! Cross-source deduplication and deterministic sorting for `wireless_battery`.
-//!
-//! Merges duplicate telemetry entries emitted by UPower, sysfs `power_supply`, BlueZ `Battery1`,
-//! and Razer `hidraw` using MAC equality, cross-source `VID:PID`, embedded path MACs, sysfs tail
-//! matching, and normalized non-generic names. Prefers readable percentages and higher-fidelity
-//! sources while backfilling missing metadata.
-//! Does NOT perform filesystem, D-Bus, or `hidraw` I/O.
-//! Safety invariant: pure deterministic helpers; distinct MACs or same-source identical models
-//! are never collapsed.
+//! Merge reports only with stable identity evidence, then order readings.
+//! A product ID or model name is shared by every copy of a given device.
+//! Ambiguous, placeholder and contradictory addresses stay separate.
 
-use super::models::{WirelessBatteryDevice, WirelessChargingState, WirelessDeviceKind};
-use super::normalize::{
-    extract_embedded_mac, is_generic_device_name, normalize_device_name, normalize_mac_key,
+use super::models::{
+    WirelessBatteryDevice, WirelessBatterySource, WirelessChargingState, WirelessDeviceKind,
 };
+use super::normalize::{extract_embedded_mac, normalize_mac_key};
+use std::collections::HashMap;
 
-fn devices_represent_same_hardware(a: &WirelessBatteryDevice, b: &WirelessBatteryDevice) -> bool {
-    let mac_a = a.mac_address.as_deref().and_then(normalize_mac_key);
-    let mac_b = b.mac_address.as_deref().and_then(normalize_mac_key);
-    if let (Some(ma), Some(mb)) = (&mac_a, &mac_b) {
-        // Two different MAC addresses are always two distinct physical peripherals.
-        return ma == mb;
-    }
-
-    if let (Some(va), Some(vb)) = (&a.vid_pid, &b.vid_pid) {
-        let va_low = va.trim().to_ascii_lowercase();
-        let vb_low = vb.trim().to_ascii_lowercase();
-        if va_low != vb_low {
-            return false;
-        }
-        // Same VID:PID across different sources (e.g. RazerHidraw vs UPower/Sysfs) merges unless
-        // both come from the same source with distinct `id`s (e.g. two identical wired/wireless mice).
-        if a.source != b.source {
-            return true;
-        }
-    }
-
-    // Check if UPower `NativePath` / dev_path contains the other's MAC address.
-    if let Some(ma) = &mac_a
-        && b.dev_path
-            .as_deref()
-            .and_then(extract_embedded_mac)
-            .and_then(|m| normalize_mac_key(&m))
-            .is_some_and(|mb| &mb == ma)
-    {
-        return true;
-    }
-    if let Some(mb) = &mac_b
-        && a.dev_path
-            .as_deref()
-            .and_then(extract_embedded_mac)
-            .and_then(|m| normalize_mac_key(&m))
-            .is_some_and(|ma| &ma == mb)
-    {
-        return true;
-    }
-
-    // Check if UPower `NativePath` references the sysfs power_supply entry directory name.
-    if a.source != b.source {
-        let tail_a = a
-            .dev_path
-            .as_deref()
-            .and_then(|p| p.rsplit('/').next())
-            .unwrap_or("");
-        let tail_b = b
-            .dev_path
-            .as_deref()
-            .and_then(|p| p.rsplit('/').next())
-            .unwrap_or("");
-        if !tail_a.is_empty()
-            && tail_a == tail_b
-            && (a.id.starts_with("upower:") || b.id.starts_with("upower:"))
-        {
-            return true;
-        }
-    }
-
-    // Normalized model name match across sources (never collapse two entries of the same source
-    // with distinct IDs, e.g. two mice of the same model plugged into different USB ports).
-    if a.source != b.source {
-        let na = normalize_device_name(&a.name);
-        let nb = normalize_device_name(&b.name);
-        if !is_generic_device_name(&na) && na == nb {
-            return true;
-        }
-    }
-
-    false
+#[derive(PartialEq, Eq, Hash)]
+enum Identity {
+    Address(String),
+    Supply(String),
 }
 
-fn merge_duplicate_devices(
-    existing: &mut WirelessBatteryDevice,
-    incoming: WirelessBatteryDevice,
-) {
-    let incoming_wins = match (existing.percent.is_some(), incoming.percent.is_some()) {
-        (false, true) => true,
-        (true, false) => false,
-        _ => incoming.source.dedup_priority() < existing.source.dedup_priority(),
+fn identity(dev: &WirelessBatteryDevice) -> Option<Identity> {
+    let mac = dev.mac_address.as_deref().and_then(normalize_mac_key);
+    let embedded = dev
+        .dev_path
+        .as_deref()
+        .and_then(extract_embedded_mac)
+        .and_then(|raw| normalize_mac_key(&raw));
+    if mac.is_some() && embedded.is_some() && mac != embedded {
+        return None;
+    }
+    if let Some(key) = mac.or(embedded) {
+        if key == "000000000000" || key.eq_ignore_ascii_case("ffffffffffff") {
+            return None;
+        }
+        return Some(Identity::Address(key));
+    }
+    // UPower's NativePath may be the power_supply name itself. Only
+    // match it against the exact kernel class path, never unrelated tails.
+    let path = dev.dev_path.as_deref()?;
+    let supply = match dev.source {
+        WirelessBatterySource::SysfsPowerSupply => path.strip_prefix("/sys/class/power_supply/")?,
+        WirelessBatterySource::UPower => path
+            .strip_prefix("/sys/class/power_supply/")
+            .unwrap_or(path),
+        _ => return None,
+    };
+    (!supply.is_empty()
+        && !supply.contains('/')
+        && !supply.contains("..")
+        && super::PERIPHERAL_POWER_SUPPLY_PREFIXES
+            .iter()
+            .any(|prefix| supply.starts_with(prefix)))
+    .then(|| Identity::Supply(supply.to_owned()))
+}
+
+fn merge_duplicate_devices(existing: &mut WirelessBatteryDevice, incoming: WirelessBatteryDevice) {
+    let quality = |d: &WirelessBatteryDevice| (d.percent.is_some(), d.level.is_some());
+    let incoming_wins = match quality(&incoming).cmp(&quality(existing)) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => {
+            incoming.source.dedup_priority() < existing.source.dedup_priority()
+        }
     };
 
     if incoming_wins {
@@ -123,7 +85,8 @@ fn merge_duplicate_devices(
         {
             existing.charging_state = incoming.charging_state;
         }
-        if existing.kind == WirelessDeviceKind::Other && incoming.kind != WirelessDeviceKind::Other {
+        if existing.kind == WirelessDeviceKind::Other && incoming.kind != WirelessDeviceKind::Other
+        {
             existing.kind = incoming.kind;
         }
         if existing.vid_pid.is_none() {
@@ -144,15 +107,17 @@ pub fn deduplicate_battery_devices(
     devices: Vec<WirelessBatteryDevice>,
 ) -> Vec<WirelessBatteryDevice> {
     let mut out: Vec<WirelessBatteryDevice> = Vec::with_capacity(devices.len());
+    // Compute each key once to keep large device inventories linear.
+    let mut seen = HashMap::<Identity, usize>::new();
     for dev in devices {
-        if let Some(existing) = out
-            .iter_mut()
-            .find(|cand| devices_represent_same_hardware(cand, &dev))
-        {
-            merge_duplicate_devices(existing, dev);
-        } else {
-            out.push(dev);
+        if let Some(key) = identity(&dev) {
+            if let Some(&index) = seen.get(&key) {
+                merge_duplicate_devices(&mut out[index], dev);
+                continue;
+            }
+            seen.insert(key, out.len());
         }
+        out.push(dev);
     }
     out
 }
@@ -168,7 +133,12 @@ pub fn sort_battery_devices(devices: &mut [WirelessBatteryDevice]) {
                 (a.percent.is_none(), a.percent.unwrap_or(0))
                     .cmp(&(b.percent.is_none(), b.percent.unwrap_or(0)))
             })
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| (a.level.is_none(), a.level).cmp(&(b.level.is_none(), b.level)))
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.id.cmp(&b.id))
     });

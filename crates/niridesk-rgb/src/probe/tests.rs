@@ -37,10 +37,8 @@ struct TempDir {
 impl TempDir {
     fn new(label: &str) -> Self {
         let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "nd-rgb-{label}-{}-{seq}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("nd-rgb-{label}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp test dir");
         Self { path }
@@ -137,7 +135,11 @@ fn sanitize_sysfs_text_strips_all_17_bidi_all_65_controls_and_collapses_18_unico
         .collect();
     assert_eq!(controls.len(), 65);
     for ch in controls {
-        assert!(ch.is_control(), "expected U+{:04X} to be control", ch as u32);
+        assert!(
+            ch.is_control(),
+            "expected U+{:04X} to be control",
+            ch as u32
+        );
         let input = format!("A{ch}B");
         let expected = if ch.is_whitespace() { "A B" } else { "AB" };
         assert_eq!(
@@ -375,41 +377,47 @@ fn classify_device_uses_report_descriptors_and_known_driver_helpers_roundtrip() 
     assert!(ene_desc.find_report(0xEC, HidReportKind::Output).is_some());
 
     // ENE matched by descriptor even on interface 0.
-    let (driver, is_ctrl, note) = classify_device(
-        ENE_VID,
-        ENE_MS_ARGB_PID,
-        Some(0),
-        Some(&ene_desc),
-        &rw,
-    );
+    let (driver, is_ctrl, note) =
+        classify_device(ENE_VID, ENE_MS_ARGB_PID, Some(0), Some(&ene_desc), &rw);
     assert_eq!(driver, KnownDriver::EneMsArgb);
-    assert!(is_ctrl);
+    assert!(!is_ctrl);
     assert!(note.as_deref().unwrap().contains("0xFF72"));
 
-    // ENE without descriptor on interface 0 is NOT control; interface 1 IS control.
-    let (_, is_ctrl_0, note_0) =
-        classify_device(ENE_VID, ENE_MS_ARGB_PID, Some(0), None, &rw);
+    // Neither interface number nor USB product identity can replace a descriptor.
+    let (_, is_ctrl_0, note_0) = classify_device(ENE_VID, ENE_MS_ARGB_PID, Some(0), None, &rw);
     assert!(!is_ctrl_0);
     assert!(note_0.as_deref().unwrap().contains("0cf2:7750"));
     let (_, is_ctrl_1, _) = classify_device(ENE_VID, ENE_MS_ARGB_PID, Some(1), None, &rw);
-    assert!(is_ctrl_1);
+    assert!(!is_ctrl_1);
 
-    // Razer matched by 90B Feature report descriptor even on auxiliary interface 2.
+    // A matching report descriptor only permits interface zero.
     let razer_desc = parse_report_descriptor(&razer_90b_feature_descriptor_bytes()).unwrap();
     assert!(razer_desc.has_feature_report_of_len(90));
     let (driver, is_ctrl, note) = classify_device(
         RAZER_VID,
         RAZER_DA_V3_HYPERSPEED_WIRELESS_PID,
-        Some(2),
+        Some(0),
         Some(&razer_desc),
         &root_only,
     );
     assert_eq!(driver, KnownDriver::RazerDeathAdderV3HyperSpeed);
     assert!(is_ctrl);
+    for interface in [None, Some(1), Some(2)] {
+        assert!(
+            !classify_device(
+                RAZER_VID,
+                RAZER_DA_V3_HYPERSPEED_WIRELESS_PID,
+                interface,
+                Some(&razer_desc),
+                &rw
+            )
+            .1
+        );
+    }
     assert!(note.as_deref().unwrap().contains("Wireless"));
-    assert!(note.as_deref().unwrap().contains("root-only"));
+    assert!(note.as_deref().unwrap().contains("no access"));
 
-    // Razer wired interface 0 with rw access drops the root-only hint.
+    // An accessible mouse interface alone cannot prove the protocol.
     let (_, is_ctrl, note) = classify_device(
         RAZER_VID,
         RAZER_DA_V3_HYPERSPEED_WIRED_PID,
@@ -417,7 +425,7 @@ fn classify_device_uses_report_descriptors_and_known_driver_helpers_roundtrip() 
         None,
         &rw,
     );
-    assert!(is_ctrl);
+    assert!(!is_ctrl);
     let note = note.unwrap();
     assert!(note.contains("Wired"));
     assert!(!note.contains("root-only"));
@@ -446,10 +454,19 @@ fn classify_device_uses_report_descriptors_and_known_driver_helpers_roundtrip() 
     assert!(!is_ctrl);
     assert!(note.as_deref().unwrap().contains("8B unnumbered report"));
 
-    let (_, is_ctrl, note) =
-        classify_device(MAXSUN_COMPANION_VID, MAXSUN_COMPANION_PID, Some(0), None, &rw);
+    let (_, is_ctrl, note) = classify_device(
+        MAXSUN_COMPANION_VID,
+        MAXSUN_COMPANION_PID,
+        Some(0),
+        None,
+        &rw,
+    );
     assert!(!is_ctrl);
-    assert!(note.as_deref().unwrap().contains("undocumented HID endpoint"));
+    assert!(
+        note.as_deref()
+            .unwrap()
+            .contains("undocumented HID endpoint")
+    );
 
     // Unknown VID/PID never matches even with a valid ENE descriptor.
     assert_eq!(
@@ -513,7 +530,11 @@ fn probe_hidraw_devices_from_reads_usb_parents_descriptor_and_sorts_numerically(
         "DRIVER=hid-generic\nHID_ID=0003:00000CF2:00007750\nHID_PHYS=usb-0000:00:14.0-1/input0\n",
     )
     .unwrap();
-    fs::write(hid_dev.join("report_descriptor"), ene_report_descriptor_bytes()).unwrap();
+    fs::write(
+        hid_dev.join("report_descriptor"),
+        ene_report_descriptor_bytes(),
+    )
+    .unwrap();
 
     fs::create_dir_all(sysfs.join("hidraw2")).unwrap();
     symlink(&hid_dev, sysfs.join("hidraw2/device")).unwrap();
@@ -537,21 +558,25 @@ fn probe_hidraw_devices_from_reads_usb_parents_descriptor_and_sorts_numerically(
 
     let found = probe_hidraw_devices_from(&sysfs, &dev, false).unwrap();
     let names: Vec<&str> = found.iter().map(|d| d.hidraw_name.as_str()).collect();
-    // `hidraw4294967296` overflows `u32` and shares fallback key `u32::MAX` with `hidrawX`.
-    assert_eq!(&names[..3], &["hidraw0", "hidraw2", "hidraw10"]);
-    assert!(names[3..].contains(&"hidraw4294967296"));
-    assert!(names[3..].contains(&"hidrawX"));
+    // Ignore overflow, non-numeric names and aliases.
+    assert_eq!(names, ["hidraw0", "hidraw2", "hidraw10"]);
+    assert!(found.iter().all(|d| d.control.is_none()));
+    assert_eq!(
+        found,
+        probe_hidraw_devices_from(&sysfs, &dev, true).unwrap()
+    );
 
-    // hidraw0: Razer wireless control endpoint inferred from phys `/input0`.
+    // HID_PHYS is for display only. No report descriptor means no command.
     assert_eq!(found[0].driver, KnownDriver::RazerDeathAdderV3HyperSpeed);
-    assert!(found[0].is_control_interface);
+    assert!(!found[0].is_control_interface);
     assert_eq!(found[0].interface_number, Some(0));
     assert_eq!(found[0].ioctl_info, None);
 
     // hidraw2: ENE verified from symlinked USB parent + sysfs report_descriptor (even on iface 0).
     let ene = &found[1];
     assert_eq!(ene.driver, KnownDriver::EneMsArgb);
-    assert!(ene.is_control_interface);
+    assert!(!ene.is_control_interface);
+    assert!(ene.open_control(KnownDriver::EneMsArgb).is_err());
     assert_eq!(ene.usb_manufacturer.as_deref(), Some("ENE Tech"));
     assert_eq!(ene.usb_product.as_deref(), Some("MS-ARGB Hub"));
     assert_eq!(ene.interface_number, Some(0));
@@ -566,4 +591,53 @@ fn probe_hidraw_devices_from_reads_usb_parents_descriptor_and_sorts_numerically(
     assert_eq!(found[2].vid_pid, "1234:5678");
     assert_eq!(found[2].driver, KnownDriver::Unknown);
     assert!(!found[2].is_control_interface);
+}
+
+#[test]
+fn reject_shape_mismatches_even_on_known_interfaces() {
+    let permissions = DevicePermissions {
+        mode_octal: None,
+        has_posix_acl: false,
+        readable: true,
+        writable: true,
+        status: AccessStatus::ReadWrite,
+    };
+    let mut ene = parse_report_descriptor(&ene_report_descriptor_bytes()).unwrap();
+    for mismatch in ["short", "page", "direction", "id"] {
+        let saved = ene.clone();
+        match mismatch {
+            "short" => ene.reports[0].bit_length -= 1,
+            "page" => ene.reports[0].usage_pages.clear(),
+            "direction" => ene.reports[0].kind = HidReportKind::Input,
+            _ => ene.reports[0].report_id = 0xed,
+        }
+        assert!(!classify_device(ENE_VID, ENE_MS_ARGB_PID, Some(1), Some(&ene), &permissions).1);
+        ene = saved;
+    }
+    let mut mouse = parse_report_descriptor(&razer_90b_feature_descriptor_bytes()).unwrap();
+    for pid in [
+        RAZER_DA_V3_HYPERSPEED_WIRED_PID,
+        RAZER_DA_V3_HYPERSPEED_WIRELESS_PID,
+    ] {
+        for mismatch in ["short", "numbered", "page", "direction"] {
+            let saved = mouse.clone();
+            match mismatch {
+                "short" => mouse.reports[0].bit_length -= 1,
+                "page" => mouse.reports[0].usage_pages.clear(),
+                "direction" => mouse.reports[0].kind = HidReportKind::Output,
+                _ => mouse.uses_numbered_reports = true,
+            }
+            assert!(!classify_device(RAZER_VID, pid, Some(0), Some(&mouse), &permissions).1);
+            mouse = saved;
+        }
+    }
+}
+
+#[test]
+fn incomplete_discovery_never_exposes_a_partial_selection() {
+    let root = TempDir::new("hidraw-overflow");
+    for index in 0..=1024 {
+        fs::write(root.path().join(format!("hidraw{index}")), b"").unwrap();
+    }
+    assert!(probe_hidraw_devices_from(root.path(), root.path(), false).is_err());
 }

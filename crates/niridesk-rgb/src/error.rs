@@ -27,9 +27,7 @@ pub enum RgbError {
     #[error("HID device not found: {0}")]
     DeviceNotFound(String),
 
-    #[error(
-        "permission denied accessing '{path}' (root-only node — install a udev uaccess rule or run with elevated permissions)"
-    )]
+    #[error("permission denied accessing '{path}'")]
     PermissionDenied { path: PathBuf },
 
     #[error("HID I/O error on '{path}': {source}")]
@@ -65,6 +63,9 @@ pub enum RgbError {
         id: u8,
         status: &'static str,
     },
+
+    #[error("{0}")]
+    MouseReview(&'static str),
 
     #[error("malformed Razer response payload: {0}")]
     RazerMalformedResponse(String),

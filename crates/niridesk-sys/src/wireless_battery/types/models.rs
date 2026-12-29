@@ -1,11 +1,9 @@
 //! Public serializable data model for `wireless_battery`.
 //!
 //! Defines device categories, telemetry source enums, charging states, unified battery records,
-//! unreported wireless peripheral descriptors, full snapshots, and Razer `hidraw` candidates.
+//! unreported wireless peripheral descriptors and full snapshots.
 //! Does NOT perform probing, deduplication, or name parsing.
 //! Safety invariant: plain value types with deterministic serde representations.
-
-use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +47,7 @@ pub enum WirelessBatterySource {
     UPower,
     SysfsPowerSupply,
     BluezBattery1,
+    /// Retained for snapshots serialized before the passive-only refresh policy.
     RazerHidraw,
 }
 
@@ -75,6 +74,32 @@ pub enum WirelessChargingState {
     NotCharging,
 }
 
+/// Discrete UPower or kernel levels. These values are not percentages.
+/// The order is only meaningful when comparing two coarse readings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WirelessBatteryLevel {
+    Critical,
+    Low,
+    Normal,
+    High,
+    Full,
+}
+
+impl WirelessBatteryLevel {
+    /// Shared wording for Studio and Shell. Each surface applies its
+    /// current locale through niridesk_design::tr.
+    pub const fn labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Critical => ("电量极低", "Critical"),
+            Self::Low => ("电量较低", "Low"),
+            Self::Normal => ("电量正常", "Normal"),
+            Self::High => ("电量较高", "High"),
+            Self::Full => ("已充满", "Full"),
+        }
+    }
+}
+
 /// Unified battery telemetry record for a single wireless or peripheral device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WirelessBatteryDevice {
@@ -83,6 +108,8 @@ pub struct WirelessBatteryDevice {
     pub kind: WirelessDeviceKind,
     pub source: WirelessBatterySource,
     pub percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<WirelessBatteryLevel>,
     pub charging_state: WirelessChargingState,
     pub needs_udev_permission: bool,
     pub dev_path: Option<String>,
@@ -90,8 +117,14 @@ pub struct WirelessBatteryDevice {
     pub mac_address: Option<String>,
 }
 
+impl WirelessBatteryDevice {
+    pub fn has_reading(&self) -> bool {
+        self.percent.is_some() || self.level.is_some()
+    }
+}
+
 /// Wireless 2.4GHz USB peripheral/dongle detected on the bus whose firmware does not report
-/// battery percentage via UPower, sysfs `power_supply`, BlueZ, or Razer `hidraw`.
+/// battery percentage via UPower, sysfs `power_supply`, or BlueZ.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnreportedWirelessPeripheral {
     pub name: String,
@@ -105,20 +138,5 @@ pub struct UnreportedWirelessPeripheral {
 pub struct WirelessBatterySnapshot {
     pub devices: Vec<WirelessBatteryDevice>,
     pub unreported_peripherals: Vec<UnreportedWirelessPeripheral>,
-    pub bluez_experimental_enabled: Option<bool>,
-    pub peripheral_udev_rule_installed: bool,
     pub upower_available: bool,
-}
-
-/// Discovered Razer (`1532:*`) 90-byte Feature Report `hidraw` control endpoint candidate.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RazerHidrawCandidate {
-    pub hidraw_name: String,
-    pub dev_path: PathBuf,
-    pub name: String,
-    pub vendor_id: u16,
-    pub product_id: u16,
-    pub vid_pid: String,
-    pub phys_group: String,
-    pub needs_udev_permission: bool,
 }

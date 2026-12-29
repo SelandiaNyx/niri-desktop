@@ -410,7 +410,24 @@ window-rule {
 
 #[tokio::test]
 async fn probe_system_identity_returns_populated_universal_fields() {
-    let info = probe_system_identity().await;
+    // Do not rely on the developer's host name, installed system services,
+    // or locale. The status fixture never contacts the system bus.
+    let info = super::identity_probe::probe_from(
+        |files| match files {
+            ["/etc/os-release", "/usr/lib/os-release"] => Some("PRETTY_NAME=\"Example OS\"".into()),
+            ["/proc/sys/kernel/hostname", "/etc/hostname"] => Some("lab-node".into()),
+            ["/proc/sys/kernel/osrelease"] => Some("6.0-demo".into()),
+            ["/etc/locale.conf"] => Some("LANG=en_GB.UTF-8".into()),
+            _ => panic!("unexpected identity source"),
+        },
+        std::future::ready((Some(true), None)),
+    )
+    .await;
+    assert_eq!(info.hostname, "lab-node");
+    assert_eq!(info.os_pretty_name, "Example OS");
+    assert_eq!(info.kernel_release, "6.0-demo");
+    assert_eq!(info.system_locale, "en_GB.UTF-8");
+    assert_eq!((info.ntp_enabled, info.ntp_synchronized), (Some(true), None));
     assert!(!info.hostname.is_empty());
     assert!(!info.os_pretty_name.is_empty());
     assert!(!info.kernel_release.is_empty());

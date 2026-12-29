@@ -1,0 +1,166 @@
+//! Resolve the class link once. The pinned directory remains the parent
+//! for every attribute lookup even if the power supply is replaced.
+//! The type is provided by power_supply core. Exclude HID parents and
+//! device-scoped objects before status, capacity, voltage or current reads,
+//! which can send requests to sleeping wireless devices via hid-input.
+
+use super::{Aggregate, BatteryMetric, ChargeState, RawBatterySample, aggregate_samples};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+pub const MAX_SYSFS_ATTR_BYTES: usize = 256;
+pub const MAX_POWER_SUPPLY_ENTRIES: usize = 128;
+pub const MAX_BATTERIES: usize = 16;
+
+pub(crate) struct Supply {
+    pub(crate) name: String,
+    fd: File,
+}
+
+impl Supply {
+    pub(crate) fn path(&self) -> PathBuf {
+        format!("/proc/self/fd/{}", self.fd.as_raw_fd()).into()
+    }
+
+    // Sysfs commonly reports PAGE_SIZE even for a two-byte number. Cap
+    // the actual stream and reject links; st_size is not its text length.
+    fn attr(&self, name: &str) -> io::Result<String> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(self.path().join(name))?;
+        if !file.metadata()?.is_file() {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let mut bytes = Vec::new();
+        file.take((MAX_SYSFS_ATTR_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_SYSFS_ATTR_BYTES {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| ErrorKind::InvalidData)?;
+        Ok(text.trim().to_owned())
+    }
+
+    fn acceptable(&self, name: &str, test: impl FnOnce(&str) -> bool) -> bool {
+        match self.attr(name) {
+            // Some ACPI drivers do not export scope or present. A missing
+            // optional file differs from a denial, corruption or unplug.
+            Err(e) => e.kind() == ErrorKind::NotFound,
+            Ok(value) => test(&value),
+        }
+    }
+
+    fn pin(entry: fs::DirEntry, live: bool, battery: bool) -> Option<Self> {
+        let name = entry.file_name().into_string().ok()?;
+        let dir = entry.path().canonicalize().ok()?;
+        if live
+            && (!dir.starts_with("/sys/devices")
+                || dir.file_name()? != entry.file_name()
+                || dir.parent()?.file_name()? != "power_supply")
+        {
+            return None;
+        }
+        // Some HID drivers omit scope. Look at bus links, not model
+        // prefixes or hard-coded USB adapter IDs.
+        if dir.ancestors().take(32).any(|p| {
+            fs::read_link(p.join("subsystem")).ok().is_some_and(|v| {
+                v.file_name()
+                    .is_some_and(|x| x == "hid" || x == "bluetooth")
+            })
+        }) {
+            return None;
+        }
+        let fd = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(dir)
+            .ok()?;
+        let supply = Self { name, fd };
+        let kind = supply.attr("type").ok()?;
+        let matches = if battery {
+            kind.eq_ignore_ascii_case("battery")
+        } else {
+            matches!(
+                kind.to_ascii_lowercase().as_str(),
+                "mains" | "usb" | "usb_c" | "usb_pd" | "usb_pd_drp" | "wireless"
+            )
+        };
+        if !matches
+            || !supply.acceptable("scope", |v| v.eq_ignore_ascii_case("system"))
+            || !supply.acceptable("present", |v| {
+                v.parse::<u64>().ok() == Some(1) || v.eq_ignore_ascii_case("true")
+            })
+        {
+            return None;
+        }
+        let before = supply.fd.metadata().ok()?;
+        let now = entry.path().metadata().ok()?;
+        (before.dev() == now.dev() && before.ino() == now.ino()).then_some(supply)
+    }
+
+    fn pair(&self, now: &str, full: &str) -> Option<(u64, u64)> {
+        let now = self.attr(now).ok()?.parse().ok()?;
+        let full = self.attr(full).ok()?.parse().ok()?;
+        (full > 0).then_some((now, full))
+    }
+
+    fn sample(&self) -> Option<RawBatterySample> {
+        let metric = if let Some((now, full)) = self.pair("energy_now", "energy_full") {
+            BatteryMetric::EnergyUwh { now, full }
+        } else if let Some((now, full)) = self.pair("charge_now", "charge_full") {
+            BatteryMetric::ChargeUah { now, full }
+        } else {
+            let percent = self.attr("capacity").ok()?.parse::<i64>().ok()?;
+            BatteryMetric::CapacityOnly(percent.clamp(0, 100) as u8)
+        };
+        let state = ChargeState::from_sysfs(&self.attr("status").unwrap_or_default());
+        Some(RawBatterySample { metric, state })
+    }
+}
+
+fn enumerate(root: &Path, battery: bool) -> impl Iterator<Item = Supply> {
+    let live = root == Path::new(super::super::power_probe::POWER_SUPPLY_ROOT);
+    let mut seen = std::collections::BTreeSet::new();
+    fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .take(MAX_POWER_SUPPLY_ENTRIES)
+        .flatten()
+        .filter_map(move |e| {
+            let supply = Supply::pin(e, live, battery)?;
+            let m = supply.fd.metadata().ok()?;
+            seen.insert((m.dev(), m.ino())).then_some(supply)
+        })
+}
+
+pub fn probe(root: &Path) -> Option<Aggregate> {
+    let samples = enumerate(root, true)
+        .filter_map(|s| s.sample())
+        .take(MAX_BATTERIES)
+        .collect::<Vec<_>>();
+    aggregate_samples(&samples)
+}
+
+pub(crate) fn primary(root: &Path) -> Option<Supply> {
+    // Preserve the preferred BAT* naming order for compatibility, but accept
+    // any kernel-supplied name and never infer battery status from it.
+    enumerate(root, true).min_by(|a, b| {
+        (!a.name.starts_with("BAT"), &a.name).cmp(&(!b.name.starts_with("BAT"), &b.name))
+    })
+}
+
+pub(crate) fn external_online(root: &Path) -> Option<bool> {
+    let mut result = None;
+    for supply in enumerate(root, false) {
+        match supply.attr("online").as_deref() {
+            Ok("1" | "2") => return Some(true),
+            Ok("0") => result = Some(false),
+            _ => {}
+        }
+    }
+    result
+}

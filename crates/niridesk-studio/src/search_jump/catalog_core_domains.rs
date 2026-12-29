@@ -316,9 +316,9 @@ pub(super) const CORE_DOMAIN_CARDS: &[StaticCardSpec] = &[
         card_id: "hardware-rgb-peripherals",
         zh: "硬件灯效与外设",
         en: "Hardware Lighting & Peripherals",
-        sub_zh: "通过 niridesk-rgb 控制主板 ARGB 灯效与主题色同步，配置 Razer 鼠标 DPI、回报率、无线休眠与电量",
-        sub_en: "Control motherboard ENE MS-ARGB lighting with NiriDesk theme sync and Razer DeathAdder V3 HyperSpeed DPI, polling rate, sleep, and battery",
-        kw: "argb rgb led ene ms-argb 0cf2:7750 razer deathadder v3 hyperspeed 1532:00c5 mouse dpi polling hz sleep battery 65-niridesk-rgb.rules niridesk-rgb 灯效 主板 鼠标 电量 回报率 休眠 同步主题",
+        sub_zh: "预览灯效颜色，按需读取受支持鼠标的电量、灵敏度、回报率与休眠时间，可复核并撤销设置",
+        sub_en: "Preview lighting and check a supported mouse’s battery, DPI, polling rate and sleep timer on demand. Review and undo changes",
+        kw: "argb rgb led ene ms-argb 0cf2:7750 razer deathadder v3 hyperspeed 1532:00c4 1532:00c5 mouse dpi polling hz sleep battery niridesk-rgb 灯效 鼠标 电量 灵敏度 回报率 休眠",
     },
     StaticCardSpec {
         tab: StudioTab::DisplayInput,

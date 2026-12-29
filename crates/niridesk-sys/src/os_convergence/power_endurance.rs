@@ -131,61 +131,10 @@ fn parse_bracketed_token(raw: &str) -> Option<String> {
     (!first.is_empty()).then(|| first.to_string())
 }
 
-fn probe_ac_online_in(power_supply_root: &Path) -> Option<bool> {
-    let rd = fs::read_dir(power_supply_root).ok()?;
-    let mut saw_ac = false;
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if !p.is_dir() {
-            continue;
-        }
-        let ptype = read_trim(&p.join("type")).unwrap_or_default();
-        if ptype.eq_ignore_ascii_case("mains") || ptype.eq_ignore_ascii_case("usb") {
-            if let Some(scope) = read_trim(&p.join("scope"))
-                && scope.eq_ignore_ascii_case("device")
-            {
-                continue;
-            }
-            if let Some(online) = read_trim(&p.join("online")) {
-                saw_ac = true;
-                if online == "1" {
-                    return Some(true);
-                }
-            }
-        }
-    }
-    saw_ac.then_some(false)
-}
-
 fn probe_primary_battery_in(power_supply_root: &Path) -> Option<BatteryEnduranceTelemetry> {
-    let rd = fs::read_dir(power_supply_root).ok()?;
-    let mut candidates: Vec<(String, PathBuf)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            if !p.is_dir() {
-                return None;
-            }
-            let name = e.file_name().to_str()?.to_string();
-            let ptype = read_trim(&p.join("type"))?;
-            if !ptype.eq_ignore_ascii_case("battery") {
-                return None;
-            }
-            if read_trim(&p.join("scope")).is_some_and(|s| s.eq_ignore_ascii_case("device")) {
-                return None;
-            }
-            Some((name, p))
-        })
-        .collect();
-
-    candidates.sort_by(|a, b| {
-        (!a.0.starts_with("BAT"))
-            .cmp(&(!b.0.starts_with("BAT")))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    let (name, bat_dir) = candidates.into_iter().next()?;
-
-    let name = sanitize_single_line(&name, 64);
+    let supply = crate::hardware_control::supply::primary(power_supply_root)?;
+    let bat_dir = supply.path();
+    let name = sanitize_single_line(&supply.name, 64);
     let status = read_trim(&bat_dir.join("status")).unwrap_or_else(|| "Unknown".into());
     let capacity_percent = read_f64(&bat_dir.join("capacity"))
         .map_or(0, |v| v.round().clamp(0.0, 100.0) as u8);
@@ -302,7 +251,7 @@ pub fn probe_power_endurance_in(
     conf_path: &Path,
 ) -> PowerEnduranceSnapshot {
     let ps_root = sys_root.join("class/power_supply");
-    let ac_online = probe_ac_online_in(&ps_root);
+    let ac_online = crate::hardware_control::supply::external_online(&ps_root);
     let battery = probe_primary_battery_in(&ps_root);
     let power_rails = probe_power_rails_in(&sys_root.join("class/hwmon"));
 

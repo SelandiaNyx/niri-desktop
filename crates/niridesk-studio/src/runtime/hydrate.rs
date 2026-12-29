@@ -11,12 +11,12 @@ use niridesk_ipc::{DaemonRequest, DaemonResponse, IpcClient};
 use niridesk_sys::{
     AspectCategory, AudioController, BluetoothSnapshot, BluezClient, BrightnessController,
     HardwareMonitor, NetworkManagerClient, NiriClient, NiriOutput, NiriSnapshotManager,
-    PowerProfilesClient, ProcessSampler, UserDesktopState, WallpaperItem,
-    WallpaperKind, WallpaperLibrarySnapshot, WallpaperResolution, WallpaperSource,
-    WallpaperStateFile, default_color_swatches_json_path, detect_cpu_topology,
-    detect_optional_tools, inspect_user_caches, list_available_timezones, load_swatches_json,
-    probe_arch_packages, probe_containers_and_virt, probe_mangohud_status,
-    probe_remote_and_security, probe_scx_and_gamemode, probe_storage_overview, query_default_apps,
+    PowerProfilesClient, ProcessSampler, UserDesktopState, WallpaperItem, WallpaperKind,
+    WallpaperLibrarySnapshot, WallpaperResolution, WallpaperSource, WallpaperStateFile,
+    default_color_swatches_json_path, detect_cpu_topology, detect_optional_tools,
+    inspect_user_caches, list_available_timezones, load_swatches_json, probe_arch_packages,
+    probe_containers_and_virt, probe_mangohud_status, probe_remote_and_security,
+    probe_scx_and_gamemode, probe_storage_overview, query_default_apps,
     run_seven_layer_health_audit, scan_desktop_apps, scan_wallpaper_library,
 };
 
@@ -303,7 +303,7 @@ pub(super) async fn hydrate_all_domains_async(
         // on demand. Never seed it from a potentially stale legacy JSON file.
         let opt_tools = detect_optional_tools();
         let avail_tz = list_available_timezones();
-        let hidraw_devs = niridesk_rgb::probe_hidraw_devices().unwrap_or_default();
+        let hidraw_devs = niridesk_rgb::probe_hidraw_devices().ok();
         let mangohud = probe_mangohud_status();
         let cpu_topology = detect_cpu_topology();
         (
@@ -404,7 +404,7 @@ pub(super) async fn hydrate_all_domains_async(
         data.cache_inspection = caches;
         data.snapshots = snaps;
         data.color_swatches = swatches;
-        data.hidraw_devices = Some(hidraw_devs);
+        data.hidraw_devices = hidraw_devs;
         data.mangohud = mangohud;
         data.cpu_topology = cpu_topology;
         if pkgs_failed || data.arch_packages.optional_tools.is_empty() {

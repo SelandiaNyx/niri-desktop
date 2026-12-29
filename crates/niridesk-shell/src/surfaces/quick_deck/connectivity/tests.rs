@@ -66,6 +66,7 @@ fn sample_wireless_device(id: &str) -> WirelessBatteryDevice {
         source: WirelessBatterySource::RazerHidraw,
         percent: Some(75),
         charging_state: WirelessChargingState::Discharging,
+        level: None,
         needs_udev_permission: false,
         dev_path: Some("/dev/hidraw0".to_string()),
         vid_pid: Some("1532:00b2".to_string()),
@@ -373,6 +374,10 @@ fn wireless_batteries_signature_tracks_all_rendered_fields_and_ignores_extra_met
     let diff_name = WirelessBatteryDevice { name: "Other".to_string(), ..base.clone() };
     let diff_kind = WirelessBatteryDevice { kind: WirelessDeviceKind::Keyboard, ..base.clone() };
     let diff_source = WirelessBatteryDevice { source: WirelessBatterySource::UPower, ..base.clone() };
+    let diff_level = WirelessBatteryDevice {
+        level: Some(niridesk_sys::WirelessBatteryLevel::Low),
+        ..base.clone()
+    };
     let diff_pct_none = WirelessBatteryDevice { percent: None, ..base.clone() };
     let diff_pct_val = WirelessBatteryDevice { percent: Some(74), ..base.clone() };
     let diff_udev = WirelessBatteryDevice { needs_udev_permission: true, ..base.clone() };
@@ -381,6 +386,7 @@ fn wireless_batteries_signature_tracks_all_rendered_fields_and_ignores_extra_met
         ("name", diff_name),
         ("kind", diff_kind),
         ("source", diff_source),
+        ("level", diff_level),
         ("percent=None", diff_pct_none),
         ("percent=74", diff_pct_val),
         ("needs_udev_permission", diff_udev),

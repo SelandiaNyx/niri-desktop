@@ -33,10 +33,9 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 
 pub use auto_fixes::{
-    HomeFix, PacnewAttentionSummary, WirelessHomeFix, classify_audit_fix,
-    deep_link_destination_label, deep_link_for_audit_item, deep_link_for_layer, fix_copy,
-    format_pacnew_attention_copy, resolve_health_jump_targets, summarize_pacnew_report,
-    wireless_fix_copy,
+    HomeFix, PacnewAttentionSummary, classify_audit_fix, deep_link_destination_label,
+    deep_link_for_audit_item, deep_link_for_layer, fix_copy, format_pacnew_attention_copy,
+    resolve_health_jump_targets, summarize_pacnew_report,
 };
 pub use hero_overview::{
     OverviewStatKind, format_uptime, parse_cpuinfo_model, parse_meminfo_total_available,

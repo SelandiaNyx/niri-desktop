@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 use super::copy_helpers::*;
 use crate::domains::BadgeKind;
-use niridesk_design::{tr, validate_single_language_copy};
+use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 use niridesk_sys::{
@@ -23,9 +23,9 @@ use niridesk_sys::{
 
 /// Canonical 17 Unicode Bidi override/isolate/mark and invisible format code points.
 const CANONICAL_17_BIDI: [char; 17] = [
-    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
-    '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
-    '\u{2068}', '\u{2069}', '\u{FEFF}',
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
 ];
 
 /// All 18 non-control Unicode whitespace scalars (excluding C0/C1 whitespace controls).
@@ -106,6 +106,7 @@ fn sample_device(
         source: WirelessBatterySource::UPower,
         percent,
         charging_state: WirelessChargingState::Discharging,
+        level: None,
         needs_udev_permission,
         dev_path: None,
         vid_pid: None,
@@ -130,12 +131,24 @@ fn unicode_tables_and_battery_percent_thresholds_exhaustive() {
     const { assert!(is_strictly_sorted(&NON_CONTROL_UNICODE_WS_18)) };
 
     for ch in CANONICAL_17_BIDI {
-        assert!(is_bidi_or_invisible_format(ch), "missing Bidi U+{:04X}", ch as u32);
+        assert!(
+            is_bidi_or_invisible_format(ch),
+            "missing Bidi U+{:04X}",
+            ch as u32
+        );
     }
     for ws in NON_CONTROL_UNICODE_WS_18 {
-        assert!(ws.is_whitespace(), "expected whitespace U+{:04X}", ws as u32);
+        assert!(
+            ws.is_whitespace(),
+            "expected whitespace U+{:04X}",
+            ws as u32
+        );
         assert!(!ws.is_control(), "expected non-control U+{:04X}", ws as u32);
-        assert!(!is_bidi_or_invisible_format(ws), "unexpected Bidi U+{:04X}", ws as u32);
+        assert!(
+            !is_bidi_or_invisible_format(ws),
+            "unexpected Bidi U+{:04X}",
+            ws as u32
+        );
     }
 
     // Explicit boundary pins plus exhaustive sweep across all 256 u8 values.
@@ -168,7 +181,10 @@ fn labels_status_copy_and_icons_pass_purity_distinctness_and_determinism() {
             let lbl = battery_source_label(src, loc);
             assert_clean_ui_copy(loc, lbl, &format!("source:{src:?}"));
             assert_eq!(battery_source_label(src, loc), lbl);
-            assert!(src_seen.insert(lbl), "duplicate source label {lbl:?} ({loc:?})");
+            assert!(
+                src_seen.insert(lbl),
+                "duplicate source label {lbl:?} ({loc:?})"
+            );
         }
 
         let mut state_seen = HashSet::new();
@@ -176,7 +192,10 @@ fn labels_status_copy_and_icons_pass_purity_distinctness_and_determinism() {
             let lbl = charging_state_label(st, loc);
             assert_clean_ui_copy(loc, lbl, &format!("state:{st:?}"));
             assert_eq!(charging_state_label(st, loc), lbl);
-            assert!(state_seen.insert(lbl), "duplicate state label {lbl:?} ({loc:?})");
+            assert!(
+                state_seen.insert(lbl),
+                "duplicate state label {lbl:?} ({loc:?})"
+            );
         }
 
         let mut kind_seen = HashSet::new();
@@ -184,39 +203,21 @@ fn labels_status_copy_and_icons_pass_purity_distinctness_and_determinism() {
             let lbl = device_kind_fallback_name(kind, loc);
             assert_clean_ui_copy(loc, lbl, &format!("kind:{kind:?}"));
             assert_eq!(device_kind_fallback_name(kind, loc), lbl);
-            assert!(kind_seen.insert(lbl), "duplicate kind label {lbl:?} ({loc:?})");
+            assert!(
+                kind_seen.insert(lbl),
+                "duplicate kind label {lbl:?} ({loc:?})"
+            );
 
             let icon = kind.icon_name();
-            assert!(!icon.is_empty() && icon.ends_with("-symbolic"), "bad icon {icon:?}");
+            assert!(
+                !icon.is_empty() && icon.ends_with("-symbolic"),
+                "bad icon {icon:?}"
+            );
             assert!(
                 icon.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
                 "non-kebab icon {icon:?}"
             );
         }
-
-        let mut bz_descs = HashSet::new();
-        let mut bz_labels = HashSet::new();
-        for (opt, expected_kind) in [
-            (Some(true), BadgeKind::Ok),
-            (Some(false), BadgeKind::Warn),
-            (None, BadgeKind::Neutral),
-        ] {
-            let (kind, b_lbl, desc) = bluez_experimental_status_copy(opt, loc);
-            assert_eq!(kind, expected_kind, "bluez kind mismatch for {opt:?}");
-            assert_clean_ui_copy(loc, b_lbl, &format!("bluez_lbl:{opt:?}"));
-            assert_clean_ui_copy(loc, desc, &format!("bluez_desc:{opt:?}"));
-            assert_ne!(b_lbl, desc);
-            assert!(bz_labels.insert(b_lbl), "duplicate bluez badge {b_lbl:?} ({loc:?})");
-            assert!(bz_descs.insert(desc), "duplicate bluez desc {desc:?} ({loc:?})");
-        }
-
-        let (ok_kind, ok_lbl) = udev_rule_status_copy(true, loc);
-        let (warn_kind, warn_lbl) = udev_rule_status_copy(false, loc);
-        assert_eq!(ok_kind, BadgeKind::Ok);
-        assert_eq!(warn_kind, BadgeKind::Warn);
-        assert_clean_ui_copy(loc, ok_lbl, "udev:true");
-        assert_clean_ui_copy(loc, warn_lbl, "udev:false");
-        assert_ne!(ok_lbl, warn_lbl);
 
         assert_clean_ui_copy(loc, unreported_caption_copy(loc), "unreported_caption");
     }
@@ -238,88 +239,10 @@ fn labels_status_copy_and_icons_pass_purity_distinctness_and_determinism() {
             device_kind_fallback_name(kind, UiLocale::EnUs)
         );
     }
-    for opt in [Some(true), Some(false), None] {
-        assert_ne!(
-            bluez_experimental_status_copy(opt, UiLocale::ZhCn).2,
-            bluez_experimental_status_copy(opt, UiLocale::EnUs).2
-        );
-    }
-    assert_ne!(
-        udev_rule_status_copy(true, UiLocale::ZhCn).1,
-        udev_rule_status_copy(true, UiLocale::EnUs).1
-    );
-    assert_ne!(
-        udev_rule_status_copy(false, UiLocale::ZhCn).1,
-        udev_rule_status_copy(false, UiLocale::EnUs).1
-    );
     assert_ne!(
         unreported_caption_copy(UiLocale::ZhCn),
         unreported_caption_copy(UiLocale::EnUs)
     );
-}
-
-#[test]
-fn inline_card_copy_samples_pass_strict_single_language_rules() {
-    for loc in UiLocale::ALL {
-        let samples = [
-            tr(loc, "无线外设电量中心", "Wireless Device Batteries"),
-            tr(
-                loc,
-                "实时汇总 UPower、内核 HID、BlueZ 蓝牙与 Razer 无线外设电量，并提供一键权限与协议修复。",
-                "Monitor live wireless mouse, keyboard, headset, and gamepad batteries across UPower, kernel HID, BlueZ, and Razer with one-click fixes.",
-            ),
-            tr(loc, "刷新电量", "Refresh"),
-            tr(loc, "已检测无线外设电量", "Detected Wireless Peripheral Batteries"),
-            tr(loc, "UPower 在线", "UPower Online"),
-            tr(loc, "UPower 未运行", "UPower Offline"),
-            tr(
-                loc,
-                "暂未检测到带有电量报告的无线外设。本中心会自动支持 UPower、内核 HID、蓝牙 BlueZ 与 Razer 无线外设。",
-                "No wireless peripheral batteries detected yet. Automatically supports UPower, kernel HID, Bluetooth BlueZ, and Razer wireless peripherals.",
-            ),
-            tr(loc, "需要外设权限", "Permission Needed"),
-            tr(loc, "一键授权读取", "Grant Access"),
-            tr(loc, "等待上报", "Pending"),
-            tr(loc, "系统无线电量协议与权限控制", "System Readiness Controls"),
-            tr(loc, "蓝牙电量报告 (BlueZ)", "Bluetooth Battery Reporting (BlueZ)"),
-            tr(loc, "无线外设 udev uaccess 权限规则", "Wireless Peripheral udev uaccess Rules"),
-            tr(
-                loc,
-                "安装 /etc/udev/rules.d/65-niridesk-rgb.rules，允许当前会话免密读取 Razer 等无线外设 hidraw 电量。",
-                "Install /etc/udev/rules.d/65-niridesk-rgb.rules so active sessions can read hidraw battery levels for Razer and compatible peripherals.",
-            ),
-            tr(loc, "安装 / 更新权限规则", "Install / Update udev Rule"),
-            tr(
-                loc,
-                "当前会话缺少外设读取权限，授权后即可显示实时电量",
-                "Session lacks read permission; grant access to read live battery",
-            ),
-            tr(
-                loc,
-                "已发现外设，正在等待设备上报电量百分比",
-                "Device detected; waiting for battery percentage report",
-            ),
-            tr(
-                loc,
-                "通过 Polkit 切换 /etc/bluetooth/main.conf 中的 BlueZ 实验协议",
-                "Toggle BlueZ Experimental battery reporting in /etc/bluetooth/main.conf via Polkit",
-            ),
-            tr(
-                loc,
-                "未检测到 /etc/bluetooth/main.conf",
-                "/etc/bluetooth/main.conf not found",
-            ),
-            tr(
-                loc,
-                "未公开标准电量接口的 2.4GHz USB 外设",
-                "Unreported 2.4GHz USB Wireless Peripherals",
-            ),
-            unreported_caption_copy(loc),
-        ];
-        for (idx, s) in samples.iter().enumerate() {
-            assert_clean_ui_copy(loc, s, &format!("inline_sample[{idx}]"));
-        }
-    }
 }
 
 #[test]
@@ -328,11 +251,11 @@ fn summary_badge_copy_precedence_counts_and_consistency_edges() {
     let empty = WirelessBatterySnapshot::default();
     assert_eq!(
         summary_badge_copy(&empty, UiLocale::ZhCn),
-        (BadgeKind::Neutral, "暂未发现外设".to_string())
+        (BadgeKind::Neutral, "暂无电量数据".to_string())
     );
     assert_eq!(
         summary_badge_copy(&empty, UiLocale::EnUs),
-        (BadgeKind::Neutral, "No Devices".to_string())
+        (BadgeKind::Neutral, "No readings".to_string())
     );
 
     // 2. Unreported 2.4GHz peripherals only (1, 3, and large count).
@@ -344,15 +267,18 @@ fn summary_badge_copy_precedence_counts_and_consistency_edges() {
         let (zh_k, zh_t) = summary_badge_copy(&snap, UiLocale::ZhCn);
         let (en_k, en_t) = summary_badge_copy(&snap, UiLocale::EnUs);
         assert_eq!((zh_k, en_k), (BadgeKind::Neutral, BadgeKind::Neutral));
-        assert_eq!(zh_t, format!("{count} 台 2.4GHz 外设"));
-        assert_eq!(en_t, format!("{count} 2.4GHz Devices"));
+        assert_eq!(zh_t, format!("{count} 个 USB 设备"));
+        assert_eq!(en_t, format!("{count} USB devices"));
         assert_clean_ui_copy(UiLocale::ZhCn, &zh_t, "unreported_summary");
         assert_clean_ui_copy(UiLocale::EnUs, &en_t, "unreported_summary");
     }
 
     // 3. Devices present, none need permission, zero readable -> Neutral.
     let pending_snap = WirelessBatterySnapshot {
-        devices: vec![sample_device("p1", None, false), sample_device("p2", None, false)],
+        devices: vec![
+            sample_device("p1", None, false),
+            sample_device("p2", None, false),
+        ],
         unreported_peripherals: vec![sample_unreported(0)],
         ..Default::default()
     };
@@ -406,7 +332,9 @@ fn summary_badge_copy_precedence_counts_and_consistency_edges() {
 
     // 6. Large device slice (1000 devices) stays bounded and clean.
     let large_snap = WirelessBatterySnapshot {
-        devices: (0..1000).map(|i| sample_device(&format!("d-{i}"), Some(50), false)).collect(),
+        devices: (0..1000)
+            .map(|i| sample_device(&format!("d-{i}"), Some(50), false))
+            .collect(),
         ..Default::default()
     };
     assert_eq!(
@@ -424,7 +352,12 @@ fn format_device_raw_meta_matrix_and_whitespace_trimming() {
     let cases = [
         (None, None, None, None),
         (Some("1532:00c5"), None, None, Some("1532:00c5")),
-        (None, Some("AA:BB:CC:DD:EE:FF"), None, Some("AA:BB:CC:DD:EE:FF")),
+        (
+            None,
+            Some("AA:BB:CC:DD:EE:FF"),
+            None,
+            Some("AA:BB:CC:DD:EE:FF"),
+        ),
         (None, None, Some("/dev/hidraw7"), Some("/dev/hidraw7")),
         (
             Some("1532:00c5"),
@@ -450,7 +383,12 @@ fn format_device_raw_meta_matrix_and_whitespace_trimming() {
             Some("  /dev/hidraw7  "),
             Some("1532:00c5 · AA:BB:CC:DD:EE:FF · /dev/hidraw7"),
         ),
-        (Some(""), Some("   \t\r\n  "), Some("\u{000B}\u{000C}\u{0085}"), None),
+        (
+            Some(""),
+            Some("   \t\r\n  "),
+            Some("\u{000B}\u{000C}\u{0085}"),
+            None,
+        ),
     ];
 
     for (vp, mac, path, expected) in cases {
@@ -467,11 +405,19 @@ fn format_device_raw_meta_matrix_and_whitespace_trimming() {
         only_ws.vid_pid = Some(ws.to_string());
         only_ws.mac_address = Some(format!("{ws}{ws}"));
         only_ws.dev_path = Some(ws.to_string());
-        assert_eq!(format_device_raw_meta(&only_ws), None, "ws U+{:04X}", ws as u32);
+        assert_eq!(
+            format_device_raw_meta(&only_ws),
+            None,
+            "ws U+{:04X}",
+            ws as u32
+        );
 
         let mut padded = sample_device("pad", Some(50), false);
         padded.vid_pid = Some(format!("{ws}1532:00c5{ws}"));
-        assert_eq!(format_device_raw_meta(&padded).as_deref(), Some("1532:00c5"));
+        assert_eq!(
+            format_device_raw_meta(&padded).as_deref(),
+            Some("1532:00c5")
+        );
     }
 }
 

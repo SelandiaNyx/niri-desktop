@@ -163,7 +163,14 @@ pub(super) fn assert_toast_wallpaper_wireless_ipc_and_health(
             reason: crate::notifications_dbus::NotificationCloseReason::Expired
         })
     ));
-    assert!(coord.borrow().model.store.notifications().any(|r| r.id == archived_db_id));
+    assert!(
+        coord
+            .borrow()
+            .model
+            .store
+            .notifications()
+            .any(|r| r.id == archived_db_id)
+    );
     // Subsequent Drawer dismissal -> deletes DB row without duplicate D-Bus signal
     handle_ui_event(
         coord,
@@ -248,14 +255,13 @@ pub(super) fn assert_toast_wallpaper_wireless_ipc_and_health(
             source: WirelessBatterySource::RazerHidraw,
             percent: Some(45),
             charging_state: WirelessChargingState::Discharging,
+            level: None,
             needs_udev_permission: false,
             dev_path: Some("/dev/hidraw2".to_string()),
             vid_pid: Some("1532:00b2".to_string()),
             mac_address: None,
         }],
         unreported_peripherals: Vec::new(),
-        bluez_experimental_enabled: Some(true),
-        peripheral_udev_rule_installed: true,
         upower_available: true,
     };
     handle_ui_event(coord, UiEvent::WirelessBatteriesUpdated(wb_snap.clone()));

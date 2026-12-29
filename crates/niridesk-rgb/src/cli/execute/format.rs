@@ -38,7 +38,7 @@ pub(super) fn format_probe_human(devices: &[HidrawDeviceInfo]) -> String {
                 }
             }
             AccessStatus::ReadOnly => "ro",
-            AccessStatus::RootOnlyNeedsUdev => "root-only (needs udev uaccess)",
+            AccessStatus::RootOnlyNeedsUdev => "unavailable to this user",
             AccessStatus::MissingNode => "missing",
         };
         let name = d
@@ -47,7 +47,7 @@ pub(super) fn format_probe_human(devices: &[HidrawDeviceInfo]) -> String {
             .filter(|s| !s.trim().is_empty())
             .or_else(|| d.usb_product.as_deref().filter(|s| !s.trim().is_empty()))
             .unwrap_or("Unknown HID");
-        let ctrl_tag = if d.is_control_interface {
+        let ctrl_tag = if d.control.is_some() {
             " [CONTROL]"
         } else {
             ""

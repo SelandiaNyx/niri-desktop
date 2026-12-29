@@ -1,7 +1,7 @@
 //! Focused unit tests for `rgb_card::ene_section::copy_and_math`.
 //!
 //! What this file owns:
-//! - Pure unit tests verifying compile-time invariants, finite guards, writability/mode/color
+//! - Pure unit tests verifying compile-time invariants, finite guards, preview mode/color
 //!   logic, canonical 17 Bidi + 65 C0/DEL/C1 + Unicode whitespace sanitization, truncation bounds,
 //!   and single-language copy compliance without initializing GTK.
 
@@ -9,26 +9,26 @@ use std::path::PathBuf;
 
 use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::UiLocale;
-use niridesk_rgb::{AccessStatus, RgbColor, RgbError, RgbMode};
+use niridesk_rgb::{RgbColor, RgbError, RgbMode};
 
 use crate::domains::display_input::apps_peripherals::rgb_helpers::ArgbColorSource;
 use crate::domains::sanitize::is_bidi_or_invisible_format;
 
 use super::copy_and_math::{
-    DEFAULT_ENE_BRIGHTNESS, ENE_BADGE_MAX_CHARS, ENE_ERROR_MAX_CHARS, ENE_HEX_MAX_CHARS,
-    ENE_TOOLTIP_MAX_CHARS, WARM_WHITE_COLOR, brightness_scale_opacity, clamp_brightness_pct,
-    color_for_source, effective_sync_mode, ene_action_tooltips, format_apply_success_copy,
-    format_sanitized_rgb_error, format_sync_success_copy, is_ene_writable, rgb_channel_unit,
-    sanitize_ene_display_text, swatch_border_extent, swatch_inner_extent, theme_color_for_source,
+    DEFAULT_ENE_BRIGHTNESS, ENE_ERROR_MAX_CHARS, ENE_HEX_MAX_CHARS, WARM_WHITE_COLOR,
+    brightness_scale_opacity, clamp_brightness_pct, color_for_source, effective_sync_mode,
+    format_apply_success_copy, format_sanitized_rgb_error, format_sync_success_copy, preview_color,
+    rgb_channel_unit, sanitize_ene_display_text, swatch_border_extent, swatch_inner_extent,
+    theme_color_for_source,
 };
 
 type ExtentFn = fn(i32) -> f64;
 type BrightnessClampFn = fn(f64, u8) -> u8;
 
 const BIDI_ALL_17: [char; 17] = [
-    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
-    '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
-    '\u{2068}', '\u{2069}', '\u{FEFF}',
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
 ];
 
 /// All 6 control Unicode `White_Space` code points (collapsed to `' '` before control filtering).
@@ -36,17 +36,9 @@ const CONTROL_WS_6: [char; 6] = ['\t', '\n', '\u{000B}', '\u{000C}', '\r', '\u{0
 
 /// All 18 non-ASCII, non-control Unicode `White_Space` code points.
 const NON_CONTROL_UNICODE_WS_18: [char; 18] = [
-    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
-    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
-    '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
-];
-
-const ALL_ACCESS_STATES: [Option<AccessStatus>; 5] = [
-    None,
-    Some(AccessStatus::MissingNode),
-    Some(AccessStatus::ReadOnly),
-    Some(AccessStatus::RootOnlyNeedsUdev),
-    Some(AccessStatus::ReadWrite),
+    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+    '\u{205F}', '\u{3000}',
 ];
 
 const ALL_RGB_MODES: [RgbMode; 4] = [
@@ -79,17 +71,9 @@ fn compile_time_constants_and_const_fn_contracts_hold() {
         assert!(WARM_WHITE_COLOR.r == 0xF4);
         assert!(WARM_WHITE_COLOR.g == 0xF4);
         assert!(WARM_WHITE_COLOR.b == 0xF0);
-        assert!(ENE_BADGE_MAX_CHARS == 96);
-        assert!(ENE_TOOLTIP_MAX_CHARS == 200);
+
         assert!(ENE_HEX_MAX_CHARS == 16);
         assert!(ENE_ERROR_MAX_CHARS == 200);
-
-        assert!(is_ene_writable(false, Some(AccessStatus::ReadWrite)));
-        assert!(!is_ene_writable(true, Some(AccessStatus::ReadWrite)));
-        assert!(!is_ene_writable(false, Some(AccessStatus::ReadOnly)));
-        assert!(!is_ene_writable(false, Some(AccessStatus::RootOnlyNeedsUdev)));
-        assert!(!is_ene_writable(false, Some(AccessStatus::MissingNode)));
-        assert!(!is_ene_writable(false, None));
 
         assert!(brightness_scale_opacity(RgbMode::Off) == 0.5);
         assert!(brightness_scale_opacity(RgbMode::Static) == 1.0);
@@ -97,9 +81,18 @@ fn compile_time_constants_and_const_fn_contracts_hold() {
         assert!(brightness_scale_opacity(RgbMode::Direct) == 1.0);
 
         assert!(matches!(effective_sync_mode(RgbMode::Off), RgbMode::Static));
-        assert!(matches!(effective_sync_mode(RgbMode::Static), RgbMode::Static));
-        assert!(matches!(effective_sync_mode(RgbMode::Breath), RgbMode::Breath));
-        assert!(matches!(effective_sync_mode(RgbMode::Direct), RgbMode::Direct));
+        assert!(matches!(
+            effective_sync_mode(RgbMode::Static),
+            RgbMode::Static
+        ));
+        assert!(matches!(
+            effective_sync_mode(RgbMode::Breath),
+            RgbMode::Breath
+        ));
+        assert!(matches!(
+            effective_sync_mode(RgbMode::Direct),
+            RgbMode::Direct
+        ));
 
         let accent = RgbColor::new(0x11, 0x22, 0x33);
         let secondary = RgbColor::new(0x44, 0x55, 0x66);
@@ -172,7 +165,10 @@ fn swatch_and_color_math_stay_finite_monotonic_and_clamped() {
         let b_val = border(s);
         assert!(i_val.is_finite() && i_val >= 2.0);
         assert!(b_val.is_finite() && b_val >= 2.0);
-        assert!(b_val >= i_val, "border extent must be >= inner for size {s}");
+        assert!(
+            b_val >= i_val,
+            "border extent must be >= inner for size {s}"
+        );
         assert!(i_val >= prev_in && b_val >= prev_bd);
         prev_in = i_val;
         prev_bd = b_val;
@@ -182,18 +178,28 @@ fn swatch_and_color_math_stay_finite_monotonic_and_clamped() {
 }
 
 #[test]
-fn writability_mode_and_color_sources_match_full_runtime_matrix() {
-    for ro in [false, true] {
-        for acc in ALL_ACCESS_STATES {
-            let expected = !ro && matches!(acc, Some(AccessStatus::ReadWrite));
-            assert_eq!(is_ene_writable(ro, acc), expected);
-        }
-    }
-
+fn mode_and_color_sources_match_preview() {
+    let source = RgbColor::new(255, 128, 64);
+    assert_eq!(
+        preview_color(source, RgbMode::Off, 100),
+        RgbColor::new(0, 0, 0)
+    );
+    assert_eq!(
+        preview_color(source, RgbMode::Breath, 50),
+        RgbColor::new(128, 64, 32)
+    );
+    assert_eq!(preview_color(source, RgbMode::Static, 200), source);
     for mode in ALL_RGB_MODES {
         let opacity = brightness_scale_opacity(mode);
         assert!(opacity.is_finite());
-        assert_eq!(opacity, if matches!(mode, RgbMode::Off) { 0.5 } else { 1.0 });
+        assert_eq!(
+            opacity,
+            if matches!(mode, RgbMode::Off) {
+                0.5
+            } else {
+                1.0
+            }
+        );
         let synced = effective_sync_mode(mode);
         assert!(!matches!(synced, RgbMode::Off));
     }
@@ -234,8 +240,16 @@ fn sanitize_ene_display_text_handles_17_bidi_65_controls_unicode_ws_and_truncati
 
     // Canonical 17 Bidi scalars are completely stripped individually and together.
     for ch in BIDI_ALL_17 {
-        assert_eq!(sanitize_ene_display_text(&format!("x{ch}y"), 64), "xy", "bidi {ch:?}");
-        assert_eq!(sanitize_ene_display_text(&ch.to_string(), 64), "", "bidi-only {ch:?}");
+        assert_eq!(
+            sanitize_ene_display_text(&format!("x{ch}y"), 64),
+            "xy",
+            "bidi {ch:?}"
+        );
+        assert_eq!(
+            sanitize_ene_display_text(&ch.to_string(), 64),
+            "",
+            "bidi-only {ch:?}"
+        );
     }
     let bidi_str: String = BIDI_ALL_17.iter().collect();
     assert_eq!(sanitize_ene_display_text(&bidi_str, 64), "");
@@ -243,8 +257,16 @@ fn sanitize_ene_display_text_handles_17_bidi_65_controls_unicode_ws_and_truncati
     // All 65 C0/DEL/C1 scalars individually: 6 whitespace controls become ' '; others vanish.
     for ch in &controls {
         let wrapped = format!("a{ch}b");
-        let expected = if CONTROL_WS_6.contains(ch) { "a b" } else { "ab" };
-        assert_eq!(sanitize_ene_display_text(&wrapped, 64), expected, "ctrl {ch:?}");
+        let expected = if CONTROL_WS_6.contains(ch) {
+            "a b"
+        } else {
+            "ab"
+        };
+        assert_eq!(
+            sanitize_ene_display_text(&wrapped, 64),
+            expected,
+            "ctrl {ch:?}"
+        );
     }
     let mut ctrl_payload = String::from("hidraw5");
     for ch in &controls {
@@ -256,9 +278,20 @@ fn sanitize_ene_display_text_handles_17_bidi_65_controls_unicode_ws_and_truncati
     // All 18 non-control non-ASCII Unicode whitespace scalars individually and combined.
     let mut ws_payload = String::from("ENE");
     for ws in NON_CONTROL_UNICODE_WS_18 {
-        assert!(ws.is_whitespace() && !ws.is_control(), "expected non-control ws {ws:?}");
-        assert_eq!(sanitize_ene_display_text(&format!("a{ws}b"), 64), "a b", "ws {ws:?}");
-        assert_eq!(sanitize_ene_display_text(&ws.to_string(), 64), "", "ws-only {ws:?}");
+        assert!(
+            ws.is_whitespace() && !ws.is_control(),
+            "expected non-control ws {ws:?}"
+        );
+        assert_eq!(
+            sanitize_ene_display_text(&format!("a{ws}b"), 64),
+            "a b",
+            "ws {ws:?}"
+        );
+        assert_eq!(
+            sanitize_ene_display_text(&ws.to_string(), 64),
+            "",
+            "ws-only {ws:?}"
+        );
         ws_payload.push(ws);
     }
     ws_payload.push_str("ARGB");
@@ -279,12 +312,7 @@ fn sanitize_ene_display_text_handles_17_bidi_65_controls_unicode_ws_and_truncati
     assert_eq!(sanitize_ene_display_text("ok", usize::MAX), "ok");
     assert_eq!(sanitize_ene_display_text("ok", usize::MAX / 4 + 1), "ok");
 
-    for cap in [
-        ENE_HEX_MAX_CHARS,
-        ENE_BADGE_MAX_CHARS,
-        ENE_TOOLTIP_MAX_CHARS,
-        ENE_ERROR_MAX_CHARS,
-    ] {
+    for cap in [ENE_HEX_MAX_CHARS, ENE_ERROR_MAX_CHARS] {
         let exact = "x".repeat(cap);
         assert_eq!(sanitize_ene_display_text(&exact, cap), exact);
         let over = "x".repeat(cap + 1);
@@ -298,26 +326,18 @@ fn sanitize_ene_display_text_handles_17_bidi_65_controls_unicode_ws_and_truncati
 }
 
 #[test]
-fn ene_action_tooltips_and_success_copy_pass_single_language_and_sanitize_inputs() {
+fn ene_preview_labels_pass_single_language_and_sanitize_inputs() {
     for loc in UiLocale::ALL {
         let d_loc = design_locale(loc);
 
-        for ro in [false, true] {
-            for acc in ALL_ACCESS_STATES {
-                let (sync_tip, apply_tip) = ene_action_tooltips(ro, acc, loc);
-                assert!(!sync_tip.is_empty() && !apply_tip.is_empty());
-                assert_eq!(validate_single_language_copy(d_loc, sync_tip), Ok(()));
-                assert_eq!(validate_single_language_copy(d_loc, apply_tip), Ok(()));
-                if ro || !matches!(acc, Some(AccessStatus::ReadWrite)) {
-                    assert_eq!(sync_tip, apply_tip);
-                } else {
-                    assert_ne!(sync_tip, apply_tip);
-                }
-            }
-        }
-
         for mode in ALL_RGB_MODES {
-            for (raw_br, expected_pct) in [(0u8, "0%"), (50, "50%"), (100, "100%"), (120, "100%"), (u8::MAX, "100%")] {
+            for (raw_br, expected_pct) in [
+                (0u8, "0%"),
+                (50, "50%"),
+                (100, "100%"),
+                (120, "100%"),
+                (u8::MAX, "100%"),
+            ] {
                 let sync_msg = format_sync_success_copy("#11AAFF", mode, raw_br, loc);
                 assert_eq!(validate_single_language_copy(d_loc, &sync_msg), Ok(()));
                 assert!(sync_msg.contains(expected_pct));
@@ -414,7 +434,11 @@ fn clamp_brightness_and_swatch_extents_cover_rounding_and_extreme_boundaries() {
         (f64::from_bits(0x7ff8_0000_0000_0001), 37, 37),
     ];
     for &(raw, fallback, expected) in cases {
-        assert_eq!(clamp_brightness_pct(raw, fallback), expected, "raw={raw:?} fb={fallback}");
+        assert_eq!(
+            clamp_brightness_pct(raw, fallback),
+            expected,
+            "raw={raw:?} fb={fallback}"
+        );
     }
 
     assert_eq!(swatch_inner_extent(0), 2.0);
@@ -436,23 +460,23 @@ fn format_success_copy_handles_empty_hex_exact_limits_and_off_mode() {
     // Empty/invisible-only hex strings omit the empty slot and avoid double/dangling spaces.
     assert_eq!(
         format_sync_success_copy("", RgbMode::Static, 80, UiLocale::EnUs),
-        "Synced NiriDesk theme accent (Static, 80% brightness)."
+        "Theme preview (Static, 80% brightness)."
     );
     assert_eq!(
         format_sync_success_copy("\u{202E}\x07", RgbMode::Static, 80, UiLocale::ZhCn),
-        "已同步主题强调色（静态常亮，亮度 80%）。"
+        "主题色预览（静态常亮，亮度 80%）。"
     );
     assert_eq!(
         format_apply_success_copy(RgbMode::Static, "", 80, UiLocale::EnUs),
-        "Applied ARGB: Static · 80% brightness."
+        "Preview · Static · 80% brightness."
     );
     assert_eq!(
         format_apply_success_copy(RgbMode::Static, "\u{202E}\x07", 80, UiLocale::ZhCn),
-        "已应用主板 ARGB：静态常亮 · 亮度 80%。"
+        "输出预览 · 静态常亮 · 亮度 80%。"
     );
     assert_eq!(
         format_apply_success_copy(RgbMode::Breath, "  \t\n", 50, UiLocale::EnUs),
-        "Applied ARGB: Breath · 50% brightness."
+        "Preview · Breath · 50% brightness."
     );
 
     let exact_hex = format!("#{}", "A".repeat(ENE_HEX_MAX_CHARS - 1));
@@ -466,15 +490,14 @@ fn format_success_copy_handles_empty_hex_exact_limits_and_off_mode() {
 
     // RgbMode::Off ignores hostile hex and out-of-range brightness completely.
     for loc in UiLocale::ALL {
-        let off_hostile = format_apply_success_copy(
-            RgbMode::Off,
-            "\u{202E}#BAD\nHEX\x07",
-            u8::MAX,
-            loc,
-        );
+        let off_hostile =
+            format_apply_success_copy(RgbMode::Off, "\u{202E}#BAD\nHEX\x07", u8::MAX, loc);
         let off_clean = format_apply_success_copy(RgbMode::Off, "#000000", 0, loc);
         assert_eq!(off_hostile, off_clean);
-        assert_eq!(validate_single_language_copy(design_locale(loc), &off_hostile), Ok(()));
+        assert_eq!(
+            validate_single_language_copy(design_locale(loc), &off_hostile),
+            Ok(())
+        );
     }
 }
 
@@ -531,10 +554,8 @@ fn sanitized_rgb_errors_cover_all_remaining_variants_and_truncation() {
             assert!(!msg.chars().any(is_bidi_or_invisible_format));
         }
 
-        let long_msg = format_sanitized_rgb_error(
-            &RgbError::Cli("Z".repeat(ENE_ERROR_MAX_CHARS + 50)),
-            loc,
-        );
+        let long_msg =
+            format_sanitized_rgb_error(&RgbError::Cli("Z".repeat(ENE_ERROR_MAX_CHARS + 50)), loc);
         match loc {
             UiLocale::ZhCn => {
                 // ZhCn uses a fixed generic message without echoing raw CLI text.

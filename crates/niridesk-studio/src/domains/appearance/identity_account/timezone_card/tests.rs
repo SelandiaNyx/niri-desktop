@@ -2,7 +2,7 @@
 //!
 //! - **Owns**: Deterministic verification of `resolve_timezone_defaults`, `ntp_badge_spec`,
 //!   `ntp_toggle_feedback`, `hostname_confirm_body`, `hostname_apply_feedback`, and the
-//!   RFC-1123 hostname / `timedatectl` invocation contract used by `wiring.rs` across both
+//!   RFC-1123 hostname / `timedatectl` compatibility builders across both
 //!   `UiLocale::ZhCn` and `UiLocale::EnUs` without a GTK display server, `env::set_var`, or
 //!   hardcoded host paths.
 //! - **Does NOT own**: Live GTK rendering or Polkit D-Bus integration tests.
@@ -206,11 +206,11 @@ fn ntp_badge_spec_maps_all_nine_state_pairs_and_passes_copy_audit() {
 
     let cases: [NtpBadgeCase; 9] = [
         (Some(true), Some(true), BadgeKind::Ok, "已同步", "Synchronized"),
-        (Some(true), Some(false), BadgeKind::Accent, "已开启", "Enabled"),
-        (Some(true), None, BadgeKind::Accent, "已开启", "Enabled"),
-        (Some(false), Some(true), BadgeKind::Neutral, "已关闭", "Disabled"),
-        (Some(false), Some(false), BadgeKind::Neutral, "已关闭", "Disabled"),
-        (Some(false), None, BadgeKind::Neutral, "已关闭", "Disabled"),
+        (Some(true), Some(false), BadgeKind::Accent, "运行中", "Running"),
+        (Some(true), None, BadgeKind::Accent, "运行中", "Running"),
+        (Some(false), Some(true), BadgeKind::Neutral, "已停止", "Stopped"),
+        (Some(false), Some(false), BadgeKind::Neutral, "已停止", "Stopped"),
+        (Some(false), None, BadgeKind::Neutral, "已停止", "Stopped"),
         (None, Some(true), BadgeKind::Warn, "未读取", "Not read"),
         (None, Some(false), BadgeKind::Warn, "未读取", "Not read"),
         (None, None, BadgeKind::Warn, "未读取", "Not read"),
@@ -475,6 +475,15 @@ fn sleeping_time_service_has_an_explicit_probe_and_fits_both_languages() {
             let height = view.card.measure(gtk4::Orientation::Vertical, width.max(480)).0;
             eprintln!("passive NTP {locale:?} min={width}px h480={height}px");
             assert!((1..=480).contains(&width));
+            view.host_summary.set_text(&"x".repeat(64));
+            view.undo_host.set_visible(true);
+            view.undo_ntp.set_visible(true);
+            view.ntp_startup_row.set_visible(true);
+            view.ntp_badge.set_text(ntp_badge_spec(Some(true),Some(true),locale).text);
+            view.ntp_unit.set_text("systemd-timesyncd.service");
+            let reviewed = view.card.measure(gtk4::Orientation::Horizontal,-1).0;
+            eprintln!("reviewed controls {locale:?} min={reviewed}px");
+            assert!((1..=480).contains(&reviewed));
             let preview = super::layout::build_card_layout(true, true, locale);
             assert!(!preview.ntp_switch.is_sensitive());
             assert!(!preview.apply_host_btn.is_sensitive());

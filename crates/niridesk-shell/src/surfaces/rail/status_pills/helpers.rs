@@ -200,16 +200,28 @@ pub(in crate::surfaces::rail) fn format_focus_timer_rail_tooltip(
 ) -> String {
     match (badge.is_break, loc) {
         (false, UiLocale::ZhCn) => {
-            format!("专注计时 · 剩余 {} · 点击打开快捷控制舱", badge.remaining_mmss)
+            format!(
+                "专注计时 · 剩余 {} · 点击打开快捷控制舱",
+                badge.remaining_mmss
+            )
         }
         (true, UiLocale::ZhCn) => {
-            format!("休息计时 · 剩余 {} · 点击打开快捷控制舱", badge.remaining_mmss)
+            format!(
+                "休息计时 · 剩余 {} · 点击打开快捷控制舱",
+                badge.remaining_mmss
+            )
         }
         (false, UiLocale::EnUs) => {
-            format!("Focus timer · {} left · Click for Quick Deck", badge.remaining_mmss)
+            format!(
+                "Focus timer · {} left · Click for Quick Deck",
+                badge.remaining_mmss
+            )
         }
         (true, UiLocale::EnUs) => {
-            format!("Break timer · {} left · Click for Quick Deck", badge.remaining_mmss)
+            format!(
+                "Break timer · {} left · Click for Quick Deck",
+                badge.remaining_mmss
+            )
         }
     }
 }
@@ -291,6 +303,12 @@ fn format_wireless_device_tooltip_line(dev: &WirelessBatteryDevice, loc: UiLocal
     } else {
         &clean_name
     };
+    if dev.percent.is_none()
+        && let Some(level) = dev.level
+    {
+        let (zh, en) = level.labels();
+        return format!("{name} · {}", tr(loc, zh, en));
+    }
     match dev.percent {
         Some(pct) => match dev.charging_state {
             WirelessChargingState::Charging => match loc {
@@ -305,13 +323,12 @@ fn format_wireless_device_tooltip_line(dev: &WirelessBatteryDevice, loc: UiLocal
             | WirelessChargingState::NotCharging
             | WirelessChargingState::Unknown => format!("{name} · {pct}%"),
         },
+
         None if dev.needs_udev_permission => match loc {
             UiLocale::ZhCn => {
-                format!("{name} · 需要外设读取权限（右键前往一键授权）")
+                format!("{name} · 当前会话无法读取（右键查看详情）")
             }
-            UiLocale::EnUs => format!(
-                "{name} · Needs peripheral permission (Right-click to fix)"
-            ),
+            UiLocale::EnUs => format!("{name} · Access unavailable (Right-click for details)"),
         },
         None => match loc {
             UiLocale::ZhCn => format!("{name} · 电量暂不可用"),
@@ -354,6 +371,24 @@ pub(in crate::surfaces::rail) fn summarize_rail_wireless_battery(
         });
     }
 
+    if let Some((dev, level)) = devices
+        .iter()
+        .filter_map(|d| d.level.map(|level| (d, level)))
+        .min_by_key(|(_, level)| *level)
+    {
+        use niridesk_sys::WirelessBatteryLevel::*;
+        let (zh, en) = level.labels();
+        return Some(RailWirelessBatterySummary {
+            icon_name: dev.kind.icon_name(),
+            label_text: tr(loc, zh, en).to_owned(),
+            severity: match level {
+                Critical => WirelessPillSeverity::Critical,
+                Low => WirelessPillSeverity::Warning,
+                _ => WirelessPillSeverity::Normal,
+            },
+            tooltip,
+        });
+    }
     let perm_dev = devices.iter().find(|d| d.needs_udev_permission);
     let target = perm_dev.unwrap_or(&devices[0]);
     Some(RailWirelessBatterySummary {

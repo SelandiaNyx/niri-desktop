@@ -13,8 +13,7 @@ use std::path::PathBuf;
 use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::UiLocale;
 use niridesk_rgb::{
-    AccessStatus, BatteryStatus, DevicePermissions, DpiPair, DpiStages, HidrawDeviceInfo,
-    KnownDriver, LowBatteryThreshold, MouseStatus, PollingRate, RAZER_MAX_DPI,
+    AccessStatus, DevicePermissions, HidrawDeviceInfo, KnownDriver, PollingRate, RAZER_MAX_DPI,
     RAZER_MAX_IDLE_SECS, RAZER_MIN_DPI, RAZER_MIN_IDLE_SECS,
 };
 
@@ -22,7 +21,6 @@ use super::super::rgb_helpers::{
     RAZER_DPI_PRESETS, format_idle_sleep_label, format_razer_status_badge,
     razer_udev_permission_hint,
 };
-use super::actions::format_razer_read_status_feedback;
 use super::copy_and_math::{
     DEFAULT_RAZER_DPI, DEFAULT_RAZER_IDLE_SECS, DEFAULT_RAZER_POLLING, IDLE_SLEEP_STEP_SECS,
     clamp_dpi_f64, clamp_dpi_i32, clamp_dpi_u16, clamp_idle_sleep_u16,
@@ -48,11 +46,8 @@ const ALL_ACCESS_OPTIONS: [Option<AccessStatus>; 5] = [
     Some(AccessStatus::ReadWrite),
 ];
 
-const ALL_POLLING_RATES: [PollingRate; 3] = [
-    PollingRate::Hz125,
-    PollingRate::Hz500,
-    PollingRate::Hz1000,
-];
+const ALL_POLLING_RATES: [PollingRate; 3] =
+    [PollingRate::Hz125, PollingRate::Hz500, PollingRate::Hz1000];
 
 const _: () = {
     assert!(RAZER_MIN_DPI == 100 && RAZER_MAX_DPI == 26_000);
@@ -108,6 +103,7 @@ fn contains_bidi_or_control(s: &str) -> bool {
 
 fn mock_razer_device(dev_path: &str, status: AccessStatus) -> HidrawDeviceInfo {
     HidrawDeviceInfo {
+        control: None,
         hidraw_name: "hidraw0".into(),
         dev_path: PathBuf::from(dev_path),
         sysfs_path: PathBuf::from("/sys/class/hidraw/hidraw0"),
@@ -183,7 +179,10 @@ fn access_matrix_covers_all_variants_and_modes() {
         let udev = needs_udev_hint(acc);
         assert_eq!(writable, exp_writable, "ro={ro} acc={acc:?}");
         assert_eq!(udev, exp_udev, "ro={ro} acc={acc:?}");
-        assert!(!(writable && udev), "writable and udev hint must be disjoint");
+        assert!(
+            !(writable && udev),
+            "writable and udev hint must be disjoint"
+        );
     }
 }
 
@@ -274,11 +273,27 @@ fn dpi_clamping_boundaries_rounding_and_monotonicity() {
 fn polling_rate_round_trips_and_rejects_unsupported_values() {
     for rate in ALL_POLLING_RATES {
         assert_eq!(PollingRate::from_hz(rate.as_hz()).ok(), Some(rate));
-        assert_eq!(PollingRate::from_wire_code(rate.wire_code()).ok(), Some(rate));
+        assert_eq!(
+            PollingRate::from_wire_code(rate.wire_code()).ok(),
+            Some(rate)
+        );
     }
 
-    for invalid_hz in [0_u16, 100, 124, 126, 250, 499, 501, 999, 1001, 2000, 4000, 8000, u16::MAX]
-    {
+    for invalid_hz in [
+        0_u16,
+        100,
+        124,
+        126,
+        250,
+        499,
+        501,
+        999,
+        1001,
+        2000,
+        4000,
+        8000,
+        u16::MAX,
+    ] {
         assert!(
             PollingRate::from_hz(invalid_hz).is_err(),
             "expected error for {invalid_hz} Hz"
@@ -367,7 +382,8 @@ fn idle_sleep_snapping_exhaustive_grid_and_label_purity() {
 
     for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
         let d_loc = design_locale(loc);
-        for secs in (RAZER_MIN_IDLE_SECS..=RAZER_MAX_IDLE_SECS).step_by(usize::from(IDLE_SLEEP_STEP_SECS))
+        for secs in
+            (RAZER_MIN_IDLE_SECS..=RAZER_MAX_IDLE_SECS).step_by(usize::from(IDLE_SLEEP_STEP_SECS))
         {
             let label = format_idle_sleep_label(secs, loc);
             assert!(label.contains(&secs.to_string()));
@@ -456,18 +472,33 @@ fn razer_tooltips_full_matrix_and_feedback_boundary_values() {
         }
     }
 
-    for dpi in [0_u16, RAZER_MIN_DPI, DEFAULT_RAZER_DPI, RAZER_MAX_DPI, u16::MAX] {
+    for dpi in [
+        0_u16,
+        RAZER_MIN_DPI,
+        DEFAULT_RAZER_DPI,
+        RAZER_MAX_DPI,
+        u16::MAX,
+    ] {
         for rate in ALL_POLLING_RATES {
-            for (batt, sleep) in [(0_u8, 0_u16), (100, RAZER_MAX_IDLE_SECS), (u8::MAX, u16::MAX)] {
-                let zh_read = format_razer_read_success_copy(dpi, rate.as_hz(), batt, UiLocale::ZhCn);
-                let en_read = format_razer_read_success_copy(dpi, rate.as_hz(), batt, UiLocale::EnUs);
+            for (batt, sleep) in [
+                (0_u8, 0_u16),
+                (100, RAZER_MAX_IDLE_SECS),
+                (u8::MAX, u16::MAX),
+            ] {
+                let zh_read =
+                    format_razer_read_success_copy(dpi, rate.as_hz(), batt, UiLocale::ZhCn);
+                let en_read =
+                    format_razer_read_success_copy(dpi, rate.as_hz(), batt, UiLocale::EnUs);
                 assert_ne!(zh_read, en_read);
                 for (loc, msg) in [(UiLocale::ZhCn, &zh_read), (UiLocale::EnUs, &en_read)] {
                     assert!(msg.contains(&dpi.to_string()));
                     assert!(msg.contains(&rate.as_hz().to_string()));
                     assert!(msg.contains(&batt.to_string()));
                     assert!(!contains_bidi_or_control(msg));
-                    assert_eq!(validate_single_language_copy(design_locale(loc), msg), Ok(()));
+                    assert_eq!(
+                        validate_single_language_copy(design_locale(loc), msg),
+                        Ok(())
+                    );
                 }
 
                 let zh_apply =
@@ -480,52 +511,12 @@ fn razer_tooltips_full_matrix_and_feedback_boundary_values() {
                     assert!(msg.contains(&rate.as_hz().to_string()));
                     assert!(msg.contains(&sleep.to_string()));
                     assert!(!contains_bidi_or_control(msg));
-                    assert_eq!(validate_single_language_copy(design_locale(loc), msg), Ok(()));
+                    assert_eq!(
+                        validate_single_language_copy(design_locale(loc), msg),
+                        Ok(())
+                    );
                 }
             }
-        }
-    }
-}
-
-#[test]
-fn razer_read_status_feedback_clamps_out_of_range_dpi_like_ui_projection() {
-    for (raw_dpi, expected_dpi) in [
-        (0_u16, RAZER_MIN_DPI),
-        (50_u16, RAZER_MIN_DPI),
-        (RAZER_MIN_DPI, RAZER_MIN_DPI),
-        (DEFAULT_RAZER_DPI, DEFAULT_RAZER_DPI),
-        (RAZER_MAX_DPI, RAZER_MAX_DPI),
-        (RAZER_MAX_DPI + 1, RAZER_MAX_DPI),
-        (u16::MAX, RAZER_MAX_DPI),
-    ] {
-        let status = MouseStatus {
-            device_path: PathBuf::from("/dev/hidraw0"),
-            model: "Razer DeathAdder V3 HyperSpeed".to_string(),
-            battery: BatteryStatus {
-                raw_level: 204,
-                percent: 80,
-                charging: false,
-            },
-            dpi: DpiPair {
-                x: raw_dpi,
-                y: raw_dpi,
-            },
-            dpi_stages: DpiStages {
-                active_stage: 1,
-                stages: vec![DpiPair {
-                    x: raw_dpi,
-                    y: raw_dpi,
-                }],
-            },
-            polling_rate_hz: PollingRate::Hz1000.as_hz(),
-            idle_sleep_seconds: DEFAULT_RAZER_IDLE_SECS,
-            low_battery_threshold: LowBatteryThreshold::from_raw(0x14),
-        };
-        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
-            let msg = format_razer_read_status_feedback(&status, loc);
-            let expected = format_razer_read_success_copy(expected_dpi, 1000, 80, loc);
-            assert_eq!(msg, expected, "raw_dpi={raw_dpi} loc={loc:?}");
-            assert_eq!(validate_single_language_copy(design_locale(loc), &msg), Ok(()));
         }
     }
 }

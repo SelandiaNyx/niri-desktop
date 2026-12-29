@@ -59,6 +59,7 @@ pub(in crate::surfaces::quick_deck) fn compute_wireless_batteries_signature(
         dev.source.hash(&mut h);
         dev.percent.map(|p| p.min(100)).hash(&mut h);
         dev.charging_state.hash(&mut h);
+        dev.level.hash(&mut h);
         dev.needs_udev_permission.hash(&mut h);
     }
     h.finish()
@@ -130,12 +131,14 @@ fn build_wireless_battery_device_row(
         bar.set_fraction(f64::from(pct) / 100.0);
         bar.set_hexpand(true);
         row.append(&bar);
+    } else if let Some(level) = dev.level {
+        let (zh, en) = level.labels();
+        let label = gtk4::Label::new(Some(tr(loc, zh, en)));
+        label.add_css_class("nd-caption");
+        top.append(&label);
+        row.append(&top);
     } else if dev.needs_udev_permission {
-        let perm_btn = gtk4::Button::with_label(tr(
-            loc,
-            "需要权限 · 一键授权",
-            "Needs Access · Fix",
-        ));
+        let perm_btn = gtk4::Button::with_label(tr(loc, "查看访问状态", "View access"));
         perm_btn.add_css_class("nd-action-btn");
         perm_btn.add_css_class("nd-caps-banner");
         perm_btn.set_cursor_from_name(Some("pointer"));
@@ -144,8 +147,8 @@ fn build_wireless_battery_device_row(
             &perm_btn,
             tr(
                 loc,
-                "前往 Studio 一键安装外设读取权限规则",
-                "Open Studio to grant peripheral access",
+                "在设置中心查看外设电量与访问状态",
+                "View device battery and access in Studio",
             ),
         );
         {
@@ -172,8 +175,8 @@ fn build_wireless_battery_device_row(
             &row,
             tr(
                 loc,
-                "点击前往 Studio 查看无线外设电量与权限设置",
-                "Click to view peripheral battery and permissions in Studio",
+                "在设置中心查看外设电量",
+                "View peripheral batteries in Studio",
             ),
         );
         let tx = ui_tx.clone();

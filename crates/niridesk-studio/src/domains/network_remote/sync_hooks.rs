@@ -8,7 +8,7 @@
 //!     and deterministic [`NetSyncHooks::clear_hooks`] teardown.
 //!   - [`initial_network_badge`]: pure mapping from initial connectivity state
 //!     to hero badge kind and single-language label.
-//!   - [`confirm_suggested`] & [`confirm_destructive_with_cancel`]: shared
+//!   - [`confirm_destructive_with_cancel`] provides shared
 //!     `libadwaita::AlertDialog` confirmation helpers with explicit cancel hooks.
 //! - **Does NOT own**: Widget construction for individual cards, sub-tab layout
 //!   (`subtabs.rs`), or backend network I/O (`niridesk-sys`).
@@ -163,34 +163,6 @@ fn present_confirm_dialog<F, C>(
         }
     });
     dialog.present(parent);
-}
-
-/// Show a calm `Suggested`-appearance confirmation dialog for reversible privileged changes.
-/// Keeps red `Destructive` styling strictly reserved for disruptive or irreversible actions.
-pub(in crate::domains) fn confirm_suggested<F, C>(
-    parent: Option<&impl IsA<gtk4::Widget>>,
-    heading: &str,
-    body: &str,
-    accept_label: &str,
-    locale: UiLocale,
-    on_confirm: F,
-    on_cancel: C,
-) where
-    F: FnOnce() + 'static,
-    C: FnOnce() + 'static,
-{
-    present_confirm_dialog(
-        parent,
-        ConfirmDialogCopy {
-            heading,
-            body,
-            accept_label,
-            appearance: libadwaita::ResponseAppearance::Suggested,
-            locale,
-        },
-        on_confirm,
-        on_cancel,
-    );
 }
 
 /// Show a `Destructive`-appearance confirmation dialog with an explicit cancel callback

@@ -16,10 +16,9 @@ use niridesk_sys::ExtendedMimeRole;
 
 use super::default_apps::extended_mime_role_copy;
 use super::rgb_helpers::{
-    format_ene_status_badge, format_idle_sleep_label, format_razer_battery_badge,
-    format_razer_status_badge, format_rgb_error_copy, format_rgb_mode_label,
-    format_rgb_summary_badge, razer_udev_permission_hint, sanitize_rgb_display_text,
-    select_ene_argb_device, select_razer_control_device,
+    eligible_mice, format_idle_sleep_label, format_razer_battery_badge, format_razer_status_badge,
+    format_rgb_error_copy, format_rgb_mode_label, format_rgb_summary_badge,
+    razer_udev_permission_hint, sanitize_rgb_display_text,
 };
 use crate::domains::BadgeKind;
 
@@ -54,8 +53,19 @@ fn to_design_locale(loc: UiLocale) -> niridesk_design::UiLocale {
     }
 }
 
-fn mk_dev(name: &str, driver: KnownDriver, is_ctrl: bool, status: AccessStatus) -> HidrawDeviceInfo {
-    mk_dev_with_path(name, PathBuf::from(format!("/dev/{name}")), driver, is_ctrl, status)
+fn mk_dev(
+    name: &str,
+    driver: KnownDriver,
+    is_ctrl: bool,
+    status: AccessStatus,
+) -> HidrawDeviceInfo {
+    mk_dev_with_path(
+        name,
+        PathBuf::from(format!("/dev/{name}")),
+        driver,
+        is_ctrl,
+        status,
+    )
 }
 
 fn mk_dev_with_path(
@@ -66,6 +76,7 @@ fn mk_dev_with_path(
     status: AccessStatus,
 ) -> HidrawDeviceInfo {
     HidrawDeviceInfo {
+        control: None,
         hidraw_name: name.into(),
         dev_path,
         sysfs_path: PathBuf::from(format!("/sys/class/hidraw/{name}")),
@@ -111,7 +122,10 @@ fn assert_clean_display_text(text: &str, context: &str) {
             "leaked control char {ch:?} in {context}: {text:?}"
         );
         assert!(
-            !matches!(ch, '\n' | '\r' | '\t' | '\u{000B}' | '\u{000C}' | '\u{0085}'),
+            !matches!(
+                ch,
+                '\n' | '\r' | '\t' | '\u{000B}' | '\u{000C}' | '\u{0085}'
+            ),
             "leaked line-break/tab {ch:?} in {context}: {text:?}"
         );
     }
@@ -129,163 +143,39 @@ fn extended_mime_role_copy_passes_single_language_validation() {
 }
 
 #[test]
-fn device_selectors_and_summary_badge_enforce_boundaries() {
-    assert!(select_ene_argb_device(&[]).is_none());
-    assert!(select_razer_control_device(&[]).is_none());
-
-    let ene_aux = mk_dev("hidraw1", KnownDriver::EneMsArgb, false, AccessStatus::ReadWrite);
-    let ene_first = mk_dev("hidraw5", KnownDriver::EneMsArgb, true, AccessStatus::ReadWrite);
-    let ene_second = mk_dev("hidraw6", KnownDriver::EneMsArgb, true, AccessStatus::ReadOnly);
-    let rz_aux = mk_dev(
-        "hidraw8",
-        KnownDriver::RazerDeathAdderV3HyperSpeed,
-        false,
+fn serialized_nodes_never_authorize_mouse_commands_or_grant_access() {
+    let mut devices = Vec::new();
+    for status in [
         AccessStatus::ReadWrite,
-    );
-    let rz_first = mk_dev(
-        "hidraw7",
-        KnownDriver::RazerDeathAdderV3HyperSpeed,
-        true,
         AccessStatus::RootOnlyNeedsUdev,
-    );
-    let rz_second = mk_dev(
-        "hidraw9",
-        KnownDriver::RazerDeathAdderV3HyperSpeed,
-        true,
-        AccessStatus::ReadWrite,
-    );
-    let maxsun = mk_dev(
-        "hidraw3",
-        KnownDriver::MaxsunCompanionHid,
-        true,
-        AccessStatus::ReadWrite,
-    );
-    let unknown = mk_dev("hidraw4", KnownDriver::Unknown, true, AccessStatus::ReadWrite);
-
-    // Non-control interfaces and unrelated drivers are ignored.
-    let non_ctrl = vec![ene_aux.clone(), rz_aux.clone(), maxsun.clone(), unknown.clone()];
-    assert!(select_ene_argb_device(&non_ctrl).is_none());
-    assert!(select_razer_control_device(&non_ctrl).is_none());
-
-    // Multiple control interfaces deterministically pick the first match.
-    let multi = vec![
-        maxsun,
-        ene_aux,
-        ene_first.clone(),
-        ene_second,
-        rz_aux,
-        rz_first.clone(),
-        rz_second,
-    ];
-    assert_eq!(
-        select_ene_argb_device(&multi).map(|d| d.hidraw_name.as_str()),
-        Some("hidraw5")
-    );
-    assert_eq!(
-        select_razer_control_device(&multi).map(|d| d.hidraw_name.as_str()),
-        Some("hidraw7")
-    );
-
-    // Summary badge singular/plural/empty/probing semantics.
-    let (k_probe_en, t_probe_en) = format_rgb_summary_badge(None, UiLocale::EnUs);
-    assert_eq!(k_probe_en, BadgeKind::Neutral);
-    assert!(t_probe_en.contains("Probing"));
-
-    let (k_none_en, t_none_en) = format_rgb_summary_badge(Some(&non_ctrl), UiLocale::EnUs);
-    assert_eq!(k_none_en, BadgeKind::Neutral);
-    assert!(t_none_en.contains("No Devices"));
-
-    let one_dev = [ene_first.clone()];
-    let (k_one_en, t_one_en) = format_rgb_summary_badge(Some(&one_dev), UiLocale::EnUs);
-    assert_eq!(k_one_en, BadgeKind::Ok);
-    assert!(t_one_en.contains("1 Device Detected"));
-
-    let two_devs = [ene_first, rz_first];
-    let (k_two_en, t_two_en) = format_rgb_summary_badge(Some(&two_devs), UiLocale::EnUs);
-    assert_eq!(k_two_en, BadgeKind::Ok);
-    assert!(t_two_en.contains("2 Devices Detected"));
-
-    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
-        let d_loc = to_design_locale(loc);
-        for devs_opt in [None, Some(&[][..]), Some(one_dev.as_slice()), Some(two_devs.as_slice())] {
-            let (_k, txt) = format_rgb_summary_badge(devs_opt, loc);
-            assert_eq!(validate_single_language_copy(d_loc, &txt), Ok(()));
+        AccessStatus::ReadOnly,
+        AccessStatus::MissingNode,
+    ] {
+        for driver in [
+            KnownDriver::EneMsArgb,
+            KnownDriver::RazerDeathAdderV3HyperSpeed,
+            KnownDriver::MaxsunCompanionHid,
+            KnownDriver::Unknown,
+        ] {
+            devices.push(mk_dev("hidraw5", driver, true, status));
         }
     }
-}
-
-#[test]
-fn ene_and_razer_status_badges_cover_all_access_statuses_and_sanitize_paths() {
-    let all_statuses = [
-        (AccessStatus::ReadWrite, BadgeKind::Ok),
-        (AccessStatus::RootOnlyNeedsUdev, BadgeKind::Warn),
-        (AccessStatus::ReadOnly, BadgeKind::Warn),
-        (AccessStatus::MissingNode, BadgeKind::Neutral),
-    ];
-
-    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+    assert!(eligible_mice(&devices).is_empty());
+    for loc in UiLocale::ALL {
         let d_loc = to_design_locale(loc);
-        for (status, expected_kind) in all_statuses {
-            let ene = mk_dev("hidraw5", KnownDriver::EneMsArgb, true, status);
-            let (ek, etxt, etip) = format_ene_status_badge(Some(&ene), loc);
-            assert_eq!(ek, expected_kind, "ENE badge kind for {status:?} {loc:?}");
-            assert_eq!(validate_single_language_copy(d_loc, &etxt), Ok(()));
-            assert_eq!(validate_single_language_copy(d_loc, &etip), Ok(()));
-
-            let rz = mk_dev(
-                "hidraw7",
-                KnownDriver::RazerDeathAdderV3HyperSpeed,
-                true,
-                status,
-            );
-            let (rk, rtxt, rtip) = format_razer_status_badge(Some(&rz), loc);
-            assert_eq!(rk, expected_kind, "Razer badge kind for {status:?} {loc:?}");
-            if matches!(status, AccessStatus::RootOnlyNeedsUdev | AccessStatus::ReadOnly) {
-                assert!(rtxt.contains("65-niridesk-rgb.rules"));
-                assert!(etxt.contains("65-niridesk-rgb.rules"));
-            }
-            assert_eq!(validate_single_language_copy(d_loc, &rtxt), Ok(()));
-            assert_eq!(validate_single_language_copy(d_loc, &rtip), Ok(()));
+        for snapshot in [None, Some(&[][..]), Some(devices.as_slice())] {
+            let (kind, summary) = format_rgb_summary_badge(snapshot, loc);
+            assert_eq!(kind, BadgeKind::Neutral);
+            validate_single_language_copy(d_loc, &summary).unwrap();
         }
-
-        let ene_root = mk_dev("hidraw5", KnownDriver::EneMsArgb, true, AccessStatus::RootOnlyNeedsUdev);
-        let ene_ro = mk_dev("hidraw5", KnownDriver::EneMsArgb, true, AccessStatus::ReadOnly);
-        let (ek_root, etxt_root, etip_root) = format_ene_status_badge(Some(&ene_root), loc);
-        let (ek_ro, etxt_ro, etip_ro) = format_ene_status_badge(Some(&ene_ro), loc);
-        assert_eq!(ek_root, BadgeKind::Warn);
-        assert_eq!(ek_ro, BadgeKind::Warn);
-        assert_ne!(etxt_ro, etxt_root, "ENE ReadOnly must not conflate with RootOnlyNeedsUdev ({loc:?})");
-        assert_ne!(etip_ro, etip_root, "ENE ReadOnly tooltip must differ from RootOnlyNeedsUdev ({loc:?})");
-        assert!(etip_ro.contains("/dev/hidraw5"));
-
-        let rz_ro = mk_dev(
-            "hidraw7",
-            KnownDriver::RazerDeathAdderV3HyperSpeed,
-            true,
-            AccessStatus::ReadOnly,
-        );
-        let (_rk_ro, rtxt_ro, _rtip_ro) = format_razer_status_badge(Some(&rz_ro), loc);
-        assert_eq!(etxt_ro, rtxt_ro, "ENE ReadOnly badge must match Razer parity ({loc:?})");
-        let expected_ro = match loc {
-            UiLocale::ZhCn => "仅只读 · 65-niridesk-rgb.rules",
-            UiLocale::EnUs => "Read-Only · 65-niridesk-rgb.rules",
-        };
-        assert_eq!(etxt_ro, expected_ro);
-
-        let (ek_none, etxt_none, etip_none) = format_ene_status_badge(None, loc);
-        assert_eq!(ek_none, BadgeKind::Neutral);
-        assert_eq!(validate_single_language_copy(d_loc, &etxt_none), Ok(()));
-        assert_eq!(validate_single_language_copy(d_loc, &etip_none), Ok(()));
-
-        let (rk_none, rtxt_none, rtip_none) = format_razer_status_badge(None, loc);
-        assert_eq!(rk_none, BadgeKind::Neutral);
-        assert_eq!(validate_single_language_copy(d_loc, &rtxt_none), Ok(()));
-        assert_eq!(validate_single_language_copy(d_loc, &rtip_none), Ok(()));
-
-        assert_eq!(
-            validate_single_language_copy(d_loc, razer_udev_permission_hint(loc)),
-            Ok(())
-        );
+        validate_single_language_copy(d_loc, razer_udev_permission_hint(loc)).unwrap();
+        for device in &devices {
+            let (_, text, tip) = format_razer_status_badge(Some(device), loc);
+            for label in [&text, &tip] {
+                assert!(!label.contains("65-niridesk"));
+                validate_single_language_copy(d_loc, label).unwrap();
+            }
+        }
     }
 
     // Hostile dev_path containing all 17 Bidi chars, all 65 C0/DEL/C1 controls, and all 18 Unicode ws.
@@ -301,13 +191,6 @@ fn ene_and_razer_status_badges_cover_all_access_statuses_and_sanitize_paths() {
     }
     hostile.push_str("tail");
 
-    let hostile_ene = mk_dev_with_path(
-        "hidraw5",
-        PathBuf::from(&hostile),
-        KnownDriver::EneMsArgb,
-        true,
-        AccessStatus::ReadWrite,
-    );
     let hostile_rz = mk_dev_with_path(
         "hidraw7",
         PathBuf::from(&hostile),
@@ -316,17 +199,11 @@ fn ene_and_razer_status_badges_cover_all_access_statuses_and_sanitize_paths() {
         AccessStatus::ReadWrite,
     );
     for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
-        let (_ek, etxt, etip) = format_ene_status_badge(Some(&hostile_ene), loc);
-        assert_clean_display_text(&etxt, "ene badge");
-        assert_clean_display_text(&etip, "ene tooltip");
-        assert!(etxt.contains("/dev/hidraw"));
-        assert!(etxt.contains("tail"));
-
         let (_rk, rtxt, rtip) = format_razer_status_badge(Some(&hostile_rz), loc);
         assert_clean_display_text(&rtxt, "razer badge");
         assert_clean_display_text(&rtip, "razer tooltip");
-        assert!(rtxt.contains("/dev/hidraw"));
-        assert!(rtxt.contains("tail"));
+        assert!(rtip.contains("/dev/hidraw"));
+        assert!(rtip.contains("tail"));
     }
 
     // Overlong multi-byte CJK path truncates cleanly on scalar boundaries with ellipsis.
@@ -360,8 +237,12 @@ fn razer_battery_badge_threshold_boundaries_and_fallback_states() {
                 percent: pct,
                 charging,
             };
-            let (kind, txt) = format_razer_battery_badge(Some(batt), Some(AccessStatus::ReadWrite), loc);
-            assert_eq!(kind, expected_kind, "pct={pct} charging={charging} loc={loc:?}");
+            let (kind, txt) =
+                format_razer_battery_badge(Some(batt), Some(AccessStatus::ReadWrite), loc);
+            assert_eq!(
+                kind, expected_kind,
+                "pct={pct} charging={charging} loc={loc:?}"
+            );
             assert!(txt.contains(&format!("{pct}%")));
             assert_eq!(validate_single_language_copy(d_loc, &txt), Ok(()));
         }
@@ -409,7 +290,12 @@ fn idle_sleep_label_clamping_and_rgb_mode_labels_cover_all_variants() {
         assert_eq!(format_idle_sleep_label(899, loc), "899s");
 
         // All 4 RgbMode variants including Direct.
-        for mode in [RgbMode::Static, RgbMode::Breath, RgbMode::Off, RgbMode::Direct] {
+        for mode in [
+            RgbMode::Static,
+            RgbMode::Breath,
+            RgbMode::Off,
+            RgbMode::Direct,
+        ] {
             let label = format_rgb_mode_label(mode, loc);
             assert!(!label.is_empty());
             assert_eq!(validate_single_language_copy(d_loc, label), Ok(()));
@@ -438,7 +324,9 @@ fn rgb_error_copy_sanitizes_hostile_payloads_and_covers_all_branches() {
         RgbError::DeviceNotFound(hostile.clone()),
         RgbError::RazerBusy { attempts: 0 },
         RgbError::RazerBusy { attempts: u8::MAX },
-        RgbError::Timeout { timeout_ms: i32::MAX },
+        RgbError::Timeout {
+            timeout_ms: i32::MAX,
+        },
         RgbError::OutOfRange {
             name: "brightness",
             value: u64::MAX,

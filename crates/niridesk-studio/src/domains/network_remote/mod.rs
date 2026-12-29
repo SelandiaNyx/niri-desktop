@@ -6,7 +6,7 @@
 //!   100% compatible with `window.rs` and detaching cross-subtab hooks on teardown.
 //! - **Sibling layout**:
 //!   - `sync_hooks`: [`NetSyncHooks`], weak `hero_badge` handle, initial badge mapping, and shared
-//!     confirmation dialog helpers (`confirm_suggested`, `confirm_destructive_with_cancel`).
+//!     confirmation dialog helpers (`confirm_destructive_with_cancel`).
 //!   - `subtabs`: [`subtab_labels`] metadata and per-subtab card assembly / `Ctrl+K` registration.
 //!   - `tests`: display-free unit tests for metadata, hooks, badge state, and copy hygiene.
 //!   - Existing card modules/subdirs (`wifi_interfaces/`, `vpn_proxy_hosts/`, `bluetooth_devices/`,
@@ -33,7 +33,7 @@ use crate::domains::{DomainCoordinator, SubtabSpec, build_domain_frame, create_s
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
 pub(super) use subtabs::subtab_labels;
-pub(super) use sync_hooks::{NetSyncHooks, confirm_destructive_with_cancel, confirm_suggested};
+pub(super) use sync_hooks::{NetSyncHooks, confirm_destructive_with_cancel};
 
 /// Construct Domain 5 (`StudioTab::NetworkRemote`) as a 4-sub-tab segmented workspace.
 pub fn build_network_remote_domain(
@@ -42,8 +42,10 @@ pub fn build_network_remote_domain(
     coord: &DomainCoordinator,
 ) -> gtk4::ScrolledWindow {
     let loc = runtime.theme_state.borrow().locale;
-    let (init_badge_kind, init_net_summary) =
-        sync_hooks::initial_network_badge(initial.network_status.as_ref().map(|s| s.connected), loc);
+    let (init_badge_kind, init_net_summary) = sync_hooks::initial_network_badge(
+        initial.network_status.as_ref().map(|s| s.connected),
+        loc,
+    );
 
     let (net_scroller, net_page) = create_subtab_scroller();
     let (vpn_scroller, vpn_page) = create_subtab_scroller();

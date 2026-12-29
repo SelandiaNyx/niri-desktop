@@ -92,11 +92,11 @@ pub(super) fn ntp_badge_spec(
         },
         (Some(true), _) => NtpBadgeSpec {
             kind: BadgeKind::Accent,
-            text: tr(loc, "已开启", "Enabled"),
+            text: tr(loc, "运行中", "Running"),
         },
         (Some(false), _) => NtpBadgeSpec {
             kind: BadgeKind::Neutral,
-            text: tr(loc, "已关闭", "Disabled"),
+            text: tr(loc, "已停止", "Stopped"),
         },
         (None, _) => NtpBadgeSpec {
             kind: BadgeKind::Warn,
@@ -117,14 +117,14 @@ pub(super) fn ntp_toggle_feedback(
             message: if effective {
                 tr(
                     loc,
-                    "已开启系统网络自动校时。",
-                    "Enabled system network time synchronization.",
+                    "校时服务已启动，开机设置未变。",
+                    "Time service started. Boot settings are unchanged.",
                 )
             } else {
                 tr(
                     loc,
-                    "已关闭系统网络自动校时。",
-                    "Disabled system network time synchronization.",
+                    "校时服务已停止，开机设置未变。",
+                    "Time service stopped. Boot settings are unchanged.",
                 )
             },
         },
@@ -140,8 +140,8 @@ pub(super) fn ntp_toggle_feedback(
             is_error: true,
             message: tr(
                 loc,
-                "切换网络自动校时失败，请检查系统时间服务状态。",
-                "Failed updating network time synchronization setting.",
+                "无法核对校时服务。请稍后再读。",
+                "Could not check the time service. Try again later.",
             ),
         },
     }
@@ -183,8 +183,8 @@ pub(super) fn hostname_apply_feedback(outcome: PolkitOutcome, loc: UiLocale) -> 
             is_error: true,
             message: tr(
                 loc,
-                "更改系统主机名失败，请检查系统服务或权限设置。",
-                "Failed updating system hostname.",
+                "无法核对主机名。请稍后再读。",
+                "Could not check the hostname. Try again later.",
             ),
         },
     }

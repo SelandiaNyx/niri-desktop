@@ -1,4 +1,4 @@
-//! Pure battery severity classification, source/charging/kind labels, BlueZ/udev status copy,
+//! Pure battery severity classification, source/charging/kind labels,
 //! summary badge calculation, and raw device metadata formatting for `"perf-wireless-battery"`.
 
 use niridesk_design::tr;
@@ -39,7 +39,7 @@ pub fn charging_state_label(state: WirelessChargingState, loc: UiLocale) -> &'st
         WirelessChargingState::Full => tr(loc, "已充满", "Full"),
         WirelessChargingState::Discharging => tr(loc, "放电中", "Discharging"),
         WirelessChargingState::NotCharging => tr(loc, "未充电", "Not Charging"),
-        WirelessChargingState::Unknown => tr(loc, "实时电量", "Live Reading"),
+        WirelessChargingState::Unknown => tr(loc, "充电状态未知", "Charging status unknown"),
     }
 }
 
@@ -59,51 +59,6 @@ pub fn device_kind_fallback_name(kind: WirelessDeviceKind, loc: UiLocale) -> &'s
     }
 }
 
-/// Pure single-language status badge and helper description for BlueZ `Experimental` mode.
-pub fn bluez_experimental_status_copy(
-    enabled: Option<bool>,
-    loc: UiLocale,
-) -> (BadgeKind, &'static str, &'static str) {
-    match enabled {
-        Some(true) => (
-            BadgeKind::Ok,
-            tr(loc, "已启用", "Enabled"),
-            tr(
-                loc,
-                "已在 /etc/bluetooth/main.conf 开启实验协议，支持读取更多蓝牙外设实时电量。",
-                "Experimental battery reporting is active in /etc/bluetooth/main.conf for Bluetooth peripherals.",
-            ),
-        ),
-        Some(false) => (
-            BadgeKind::Warn,
-            tr(loc, "未启用", "Disabled"),
-            tr(
-                loc,
-                "开启后将在 /etc/bluetooth/main.conf 启用 BlueZ 实验协议并平滑重启 bluetooth.service。",
-                "Enable BlueZ Experimental mode in /etc/bluetooth/main.conf and restart bluetooth.service to read Bluetooth battery levels.",
-            ),
-        ),
-        None => (
-            BadgeKind::Neutral,
-            tr(loc, "未检测到配置", "Not Installed"),
-            tr(
-                loc,
-                "未检测到 /etc/bluetooth/main.conf，当前系统可能未安装 BlueZ 蓝牙服务。",
-                "/etc/bluetooth/main.conf was not found (BlueZ may not be installed).",
-            ),
-        ),
-    }
-}
-
-/// Pure single-language status badge copy for `/etc/udev/rules.d/65-niridesk-rgb.rules`.
-pub fn udev_rule_status_copy(installed: bool, loc: UiLocale) -> (BadgeKind, &'static str) {
-    if installed {
-        (BadgeKind::Ok, tr(loc, "规则已安装", "Installed"))
-    } else {
-        (BadgeKind::Warn, tr(loc, "未安装", "Not Installed"))
-    }
-}
-
 /// Pure single-language summary badge for the card header.
 pub fn summary_badge_copy(snap: &WirelessBatterySnapshot, loc: UiLocale) -> (BadgeKind, String) {
     let total = snap.devices.len();
@@ -112,7 +67,7 @@ pub fn summary_badge_copy(snap: &WirelessBatterySnapshot, loc: UiLocale) -> (Bad
         .iter()
         .filter(|d| d.needs_udev_permission)
         .count();
-    let readable = snap.devices.iter().filter(|d| d.percent.is_some()).count();
+    let readable = snap.devices.iter().filter(|d| d.has_reading()).count();
 
     if need_perm > 0 {
         let txt = match loc {
@@ -136,24 +91,24 @@ pub fn summary_badge_copy(snap: &WirelessBatterySnapshot, loc: UiLocale) -> (Bad
     } else if !snap.unreported_peripherals.is_empty() {
         let u = snap.unreported_peripherals.len();
         let txt = match loc {
-            UiLocale::ZhCn => format!("{u} 台 2.4GHz 外设"),
-            UiLocale::EnUs => format!("{u} 2.4GHz Devices"),
+            UiLocale::ZhCn => format!("{u} 个 USB 设备"),
+            UiLocale::EnUs => format!("{u} USB devices"),
         };
         (BadgeKind::Neutral, txt)
     } else {
         (
             BadgeKind::Neutral,
-            tr(loc, "暂未发现外设", "No Devices").to_string(),
+            tr(loc, "暂无电量数据", "No readings").to_string(),
         )
     }
 }
 
-/// Honest pure single-language guidance explaining proprietary 2.4GHz receivers without HID battery support.
+/// These USB hints can include wired accessories without batteries.
 pub fn unreported_caption_copy(loc: UiLocale) -> &'static str {
     tr(
         loc,
-        "以上 2.4GHz 私有接收器固件未向系统公开标准 HID 电量接口；若设备支持蓝牙模式，切换蓝牙连接并开启上方 BlueZ 电量报告即可实时查看电量。",
-        "These proprietary 2.4GHz USB receivers do not expose standard HID battery telemetry; if supported, switch the device to Bluetooth mode with BlueZ battery reporting enabled to read live battery levels.",
+        "这些 USB 设备可能是无线接收器。系统没有提供匹配的电量，设备也可能没有电池。",
+        "These USB devices may be wireless receivers. No matching battery level was reported. Some devices have no battery.",
     )
 }
 

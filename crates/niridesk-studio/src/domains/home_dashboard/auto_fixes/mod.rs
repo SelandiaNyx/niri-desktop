@@ -19,9 +19,8 @@ mod tests;
 
 pub(super) use autofix_strips::attach_autofix_strips;
 pub use classify_and_links::{
-    HomeFix, PacnewAttentionSummary, WirelessHomeFix, classify_audit_fix,
-    deep_link_destination_label, deep_link_for_audit_item, deep_link_for_layer, fix_copy,
-    format_pacnew_attention_copy, resolve_health_jump_targets, summarize_pacnew_report,
-    wireless_fix_copy,
+    HomeFix, PacnewAttentionSummary, classify_audit_fix, deep_link_destination_label,
+    deep_link_for_audit_item, deep_link_for_layer, fix_copy, format_pacnew_attention_copy,
+    resolve_health_jump_targets, summarize_pacnew_report,
 };
 pub(super) use health_render::{HealthTileSyncFn, WirelessChipSyncFn, wrap_hero_health_badge};

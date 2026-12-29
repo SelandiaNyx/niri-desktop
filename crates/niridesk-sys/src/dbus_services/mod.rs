@@ -11,8 +11,8 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use thiserror::Error;
-use zbus::export::futures_core::Stream;
 use zbus::OwnedVariant;
+use zbus::export::futures_core::Stream;
 
 /// Default bounded timeout for read/control D-Bus RPCs against external daemons.
 pub(super) const DBUS_CALL_TIMEOUT: Duration = Duration::from_secs(4);
@@ -25,6 +25,7 @@ mod bluez;
 mod mpris_client;
 mod network_manager;
 pub mod nm_settings;
+pub(crate) mod passive;
 mod polkit_agent;
 mod power_logind;
 

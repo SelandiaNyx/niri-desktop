@@ -6,8 +6,9 @@
 
 use std::collections::HashMap;
 
+use crate::dbus_services::passive;
 use tokio::time::timeout;
-use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy};
+use zbus::{OwnedObjectPath, OwnedVariant, proxy::MethodFlags};
 
 use super::types::{
     DBUS_PROBE_TIMEOUT, DBUS_PROPS_IFACE, MAX_BATTERY_PATH_CHARS, UPOWER_BUS_NAME,
@@ -57,14 +58,33 @@ pub const fn map_upower_charging_state(state: u32) -> WirelessChargingState {
     }
 }
 
-fn map_upower_battery_level_fallback(level: u32) -> Option<u8> {
-    match level {
-        3 => Some(20),  // Low
-        4 => Some(5),   // Critical
-        5 => Some(50),  // Normal
-        6 => Some(75),  // High
-        7 => Some(100), // Full
-        _ => None,
+// UPower.Device.BatteryLevel (not WarningLevel) is authoritative.
+// With a coarse level the daemon publishes an approximate Percentage
+// for compatibility. Never advertise it as a measured charge.
+fn reported_level(
+    value: u32,
+    percentage: Option<f64>,
+    state: u32,
+) -> (Option<u8>, Option<super::WirelessBatteryLevel>) {
+    use super::WirelessBatteryLevel::*;
+    let numeric = percentage.filter(|pct| pct.is_finite() && (0.0..=100.0).contains(pct));
+    match value {
+        3 => (None, Some(Low)),
+        4 => (None, Some(Critical)),
+        6 => (None, Some(Normal)),
+        7 => (None, Some(High)),
+        8 => (None, Some(Full)),
+        // None means that this device has no coarse scale. Unknown and
+        // older daemons can still expose a real percentage. A zero default
+        // paired with unknown state (0) is not a report of an empty device.
+        0 | 1 => (
+            numeric
+                .filter(|pct| *pct != 0.0 || state != 0 || value == 1)
+                .map(|pct| pct.round() as u8),
+            None,
+        ),
+        // 2 and 5 belong to WarningLevel only. New values need review.
+        _ => (None, None),
     }
 }
 
@@ -137,17 +157,7 @@ pub fn upower_properties_to_device(
         }
     }
 
-    let percent = match percentage {
-        Some(pct) if pct.is_finite() => {
-            if pct <= 0.0 && state != 3 {
-                map_upower_battery_level_fallback(battery_level)
-                    .or_else(|| Some(pct.round().clamp(0.0, 100.0) as u8))
-            } else {
-                Some(pct.round().clamp(0.0, 100.0) as u8)
-            }
-        }
-        _ => map_upower_battery_level_fallback(battery_level),
-    };
+    let (percent, level) = reported_level(battery_level, percentage, state);
 
     let mac_address = extract_embedded_mac(serial).or_else(|| extract_embedded_mac(native_path));
     let clean_dev_path = sanitize_battery_text(native_path, MAX_BATTERY_PATH_CHARS);
@@ -163,6 +173,7 @@ pub fn upower_properties_to_device(
         kind,
         source: WirelessBatterySource::UPower,
         percent,
+        level,
         charging_state: map_upower_charging_state(state),
         needs_udev_permission: false,
         dev_path,
@@ -175,30 +186,36 @@ pub fn upower_properties_to_device(
 /// 1.5s timeout and zero subprocess spawns. Returns `(upower_available, devices)`.
 pub async fn probe_upower_peripheral_batteries() -> (bool, Vec<WirelessBatteryDevice>) {
     let fut = async {
-        let conn = Connection::system().await.ok()?;
-        let mgr = Proxy::new(
-            &conn,
-            UPOWER_BUS_NAME,
-            UPOWER_MANAGER_PATH,
-            UPOWER_MANAGER_IFACE,
-        )
-        .await
-        .ok()?;
-        let paths: Vec<OwnedObjectPath> = mgr.call("EnumerateDevices", &()).await.ok()?;
+        let conn = passive::connect_local().await.ok()?;
+        let service = passive::Service::existing(&conn, UPOWER_BUS_NAME)
+            .await
+            .ok()?;
+        let mgr = service
+            .proxy(UPOWER_MANAGER_PATH, UPOWER_MANAGER_IFACE)
+            .await
+            .ok()?;
+        let paths: Vec<OwnedObjectPath> = mgr
+            .call_with_flags("EnumerateDevices", MethodFlags::NO_AUTO_START, &())
+            .await
+            .ok()??;
 
         let mut devices = Vec::new();
         for obj_path in paths.into_iter().take(MAX_UPOWER_DEVICES) {
             let path_str = obj_path.as_str();
-            if path_str.ends_with("/DisplayDevice") {
+            if !path_str.starts_with("/org/freedesktop/UPower/devices/")
+                || path_str.ends_with("/DisplayDevice")
+            {
                 continue;
             }
-            let Ok(props_proxy) =
-                Proxy::new(&conn, UPOWER_BUS_NAME, path_str, DBUS_PROPS_IFACE).await
-            else {
+            let Ok(props_proxy) = service.proxy(path_str, DBUS_PROPS_IFACE).await else {
                 continue;
             };
-            let Ok(props) = props_proxy
-                .call::<_, _, HashMap<String, OwnedVariant>>("GetAll", &(UPOWER_DEVICE_IFACE,))
+            let Ok(Some(props)) = props_proxy
+                .call_with_flags::<_, _, HashMap<String, OwnedVariant>>(
+                    "GetAll",
+                    MethodFlags::NO_AUTO_START,
+                    &(UPOWER_DEVICE_IFACE,),
+                )
                 .await
             else {
                 continue;
@@ -232,6 +249,7 @@ pub async fn probe_upower_peripheral_batteries() -> (bool, Vec<WirelessBatteryDe
             }
         }
 
+        service.verify().await.ok()?;
         Some(devices)
     };
 
@@ -240,4 +258,3 @@ pub async fn probe_upower_peripheral_batteries() -> (bool, Vec<WirelessBatteryDe
         _ => (false, Vec::new()),
     }
 }
-

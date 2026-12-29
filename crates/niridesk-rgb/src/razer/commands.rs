@@ -49,7 +49,7 @@ pub fn cmd_get_charging_status() -> RazerReport {
     )
 }
 
-/// Parse charging boolean from `0x07/0x84` response (`arguments[1] != 0`).
+/// Parse charging boolean from `0x07/0x84` response (only 0 and 1 are defined).
 pub fn parse_charging_status(resp: &RazerReport) -> Result<bool, RgbError> {
     if resp.data_size < 2 {
         return Err(RgbError::RazerMalformedResponse(format!(
@@ -57,7 +57,13 @@ pub fn parse_charging_status(resp: &RazerReport) -> Result<bool, RgbError> {
             resp.data_size
         )));
     }
-    Ok(resp.arguments[1] != 0)
+    match resp.arguments[1] {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(RgbError::RazerMalformedResponse(
+            "charging flag is not boolean".into(),
+        )),
+    }
 }
 
 /// Build `0x04/0x85` get DPI X/Y report (`tx_id = 0x1F`, `data_size = 0x07`).
@@ -161,32 +167,28 @@ pub fn parse_dpi_stages(resp: &RazerReport) -> Result<DpiStages, RgbError> {
         )));
     }
     let active_stage = resp.arguments[1];
-    let count = usize::from(resp.arguments[2]).min(RAZER_MAX_DPI_STAGES);
+    // Truncated or inflated tables cannot stand in for a complete onboard
+    // snapshot. The original slot count is needed to recover after failure.
+    let count = usize::from(resp.arguments[2]);
+    if !(1..=RAZER_MAX_DPI_STAGES).contains(&count) || limit < 3 + 7 * count {
+        return Err(RgbError::RazerMalformedResponse(
+            "incomplete DPI stages".into(),
+        ));
+    }
     let mut stages = Vec::with_capacity(count);
     for idx in 0..count {
         let offset = 3 + idx * 7;
-        if offset + 5 > limit {
-            break;
+        if usize::from(resp.arguments[offset]) != idx {
+            return Err(RgbError::RazerMalformedResponse(
+                "unexpected DPI stage index".into(),
+            ));
         }
         let x = u16::from_be_bytes([resp.arguments[offset + 1], resp.arguments[offset + 2]]);
         let y = u16::from_be_bytes([resp.arguments[offset + 3], resp.arguments[offset + 4]]);
         stages.push(DpiPair { x, y });
     }
-    if stages.is_empty() {
-        return Err(RgbError::RazerMalformedResponse(
-            "DPI stages response contained 0 stages".into(),
-        ));
-    }
-    if active_stage == 0 || usize::from(active_stage) > stages.len() {
-        return Err(RgbError::RazerMalformedResponse(format!(
-            "DPI active_stage {active_stage} out of bounds for {} stage(s)",
-            stages.len()
-        )));
-    }
-    Ok(DpiStages {
-        active_stage,
-        stages,
-    })
+    DpiStages::new(active_stage, stages)
+        .map_err(|_| RgbError::RazerMalformedResponse("invalid DPI stages".into()))
 }
 
 /// Build `0x00/0x85` get polling rate report (`tx_id = 0x1F`, `data_size = 0x01`).

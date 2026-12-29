@@ -52,6 +52,7 @@ fn mk_wireless(name: &str, kind: WirelessDeviceKind, percent: Option<u8>) -> Wir
         source: WirelessBatterySource::UPower,
         percent,
         charging_state: WirelessChargingState::Discharging,
+        level: None,
         needs_udev_permission: percent.is_none(),
         dev_path: None,
         vid_pid: None,

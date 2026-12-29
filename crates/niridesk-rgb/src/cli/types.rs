@@ -126,7 +126,7 @@ pub struct SelfTestReport {
 }
 
 pub const HELP_TEXT: &str = "\
-niridesk-rgb — Zero-daemon pure-Rust Linux hidraw ARGB & Razer HyperSpeed controller
+niridesk-rgb — Linux lighting previews and Razer HyperSpeed controls
 
 USAGE:
   niridesk-rgb probe [--json]

@@ -85,8 +85,7 @@ fn pacnew_summary_hides_when_empty_and_counts_accurately() {
         pac_path: PathBuf::from(format!("/etc/{rel}")),
         live_path: PathBuf::from(format!(
             "/etc/{}",
-            rel.trim_end_matches(".pacnew")
-                .trim_end_matches(".pacsave")
+            rel.trim_end_matches(".pacnew").trim_end_matches(".pacsave")
         )),
         relative_pac_path: rel.into(),
         relative_live_path: rel.into(),
@@ -122,18 +121,8 @@ fn autofix_and_pacnew_copy_is_strict_single_language() {
     };
     for loc in UiLocale::ALL {
         let mut samples: Vec<String> = Vec::new();
-        for fix in [
-            HomeFix::AudioXrunGuard,
-            HomeFix::HostFirewall,
-        ] {
+        for fix in [HomeFix::AudioXrunGuard, HomeFix::HostFirewall] {
             let (a, b, c, d) = fix_copy(fix, loc);
-            samples.extend([a, b, c, d].map(String::from));
-        }
-        for fix in [
-            WirelessHomeFix::PeripheralUdevAccess,
-            WirelessHomeFix::BluezBatteryReporting,
-        ] {
-            let (a, b, c, d) = wireless_fix_copy(fix, loc);
             samples.extend([a, b, c, d].map(String::from));
         }
         for summary in [mk_summary(2, 0), mk_summary(0, 1), mk_summary(2, 1)] {
@@ -161,9 +150,12 @@ fn autofix_and_pacnew_copy_is_strict_single_language() {
                 "Compare public configurations in Configs & Audit. Candidate files are kept.",
             )
             .into(),
-            tr(loc, "无线外设电量就绪提示", "Wireless Peripheral Battery Readiness").into(),
-            tr(loc, "一键修复外设电量权限", "Fix Peripheral Battery Access").into(),
-            tr(loc, "一键开启蓝牙电量报告", "Enable Bluetooth Battery Reporting").into(),
+            tr(
+                loc,
+                "部分外设暂未报告电量",
+                "Some peripherals have no battery reading",
+            )
+            .into(),
             tr(loc, "无线电量中心", "Battery Hub").into(),
             tr(loc, "立即查看", "Review Now").into(),
             tr(loc, "前往处理", "Open").into(),
@@ -462,7 +454,11 @@ fn deep_link_edge_cases_and_pacnew_zero_substring_bug_note() {
     );
 
     // Layer 6 marker counts: 0 -> kernel-tunables, >0 -> pacnew-resolver.
-    let l6_zero = audit_item(6, AuditSeverity::Warn, "pending .pacnew/.pacsave: 0, THP: always");
+    let l6_zero = audit_item(
+        6,
+        AuditSeverity::Warn,
+        "pending .pacnew/.pacsave: 0, THP: always",
+    );
     assert_eq!(
         deep_link_for_audit_item(&l6_zero),
         (StudioTab::ConfigsAudit, "kernel-tunables")
@@ -475,9 +471,18 @@ fn deep_link_edge_cases_and_pacnew_zero_substring_bug_note() {
 
     // Unknown counts should never suppress a separate, actionable storage issue.
     for (storage, expected) in [
-        ("ZRAM: active, THP: madvise", (StudioTab::ConfigsAudit, "pacnew-resolver")),
-        ("ZRAM: active, THP: always", (StudioTab::ConfigsAudit, "kernel-tunables")),
-        ("ZRAM: inactive, THP: madvise", (StudioTab::StorageServices, "storage-zram-maint")),
+        (
+            "ZRAM: active, THP: madvise",
+            (StudioTab::ConfigsAudit, "pacnew-resolver"),
+        ),
+        (
+            "ZRAM: active, THP: always",
+            (StudioTab::ConfigsAudit, "kernel-tunables"),
+        ),
+        (
+            "ZRAM: inactive, THP: madvise",
+            (StudioTab::StorageServices, "storage-zram-maint"),
+        ),
     ] {
         let detail = format!("{storage}, pending .pacnew/.pacsave: unknown (scan incomplete)");
         let item = audit_item(6, AuditSeverity::Warn, &detail);
@@ -551,7 +556,12 @@ fn sanitize_copy_unicode_ws_and_bidi_passthrough_note() {
     );
     let bidi_all: String = ALL_17_BIDI_CHARS.iter().copied().collect();
     assert_eq!(
-        sanitize_copy(&format!("{bidi_all}系统就绪{bidi_all}\x07"), "默认", "Default", UiLocale::ZhCn),
+        sanitize_copy(
+            &format!("{bidi_all}系统就绪{bidi_all}\x07"),
+            "默认",
+            "Default",
+            UiLocale::ZhCn
+        ),
         "系统就绪"
     );
     assert_eq!(
@@ -564,7 +574,12 @@ fn sanitize_copy_unicode_ws_and_bidi_passthrough_note() {
         "Default"
     );
     assert_eq!(
-        sanitize_copy("System\u{000B}ready\u{0085}now", "默认", "Default", UiLocale::EnUs),
+        sanitize_copy(
+            "System\u{000B}ready\u{0085}now",
+            "默认",
+            "Default",
+            UiLocale::EnUs
+        ),
         "System ready now"
     );
     assert_eq!(ALL_17_BIDI_CHARS.len(), 17);

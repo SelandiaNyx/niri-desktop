@@ -2,21 +2,20 @@
 //!
 //! What this file owns:
 //! - Building the color source/swatch row, lighting mode selector, brightness slider/readout row,
-//!   and action row (feedback label, Sync Theme Accent button, Apply Lighting button).
+//!   and local theme preview actions.
 //! - Wiring reactive `on_theme_changed` and slider `connect_value_changed` handlers using
 //!   `glib::WeakRef` so destroyed widgets are never retained.
 //!
 //! What this file does NOT own:
-//! - Async hardware writes or button click handlers (`actions.rs`).
+//! - Hardware commands or button click handlers (`actions.rs`).
 //! - Pure sanitization, math guards, or copy formatting (`copy_and_math.rs`).
 
-use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_rgb::{AccessStatus, RgbColor, RgbMode};
+use niridesk_rgb::{RgbColor, RgbMode};
 
 use crate::domains::display_input::apps_peripherals::rgb_helpers::{
     ArgbColorSource, format_rgb_mode_label,
@@ -29,8 +28,7 @@ use crate::runtime::StudioRuntime;
 use super::EneSharedState;
 use super::copy_and_math::{
     DEFAULT_ENE_BRIGHTNESS, brightness_scale_opacity, clamp_brightness_pct, color_for_source,
-    ene_action_tooltips, is_ene_writable, rgb_channel_unit, swatch_border_extent,
-    swatch_inner_extent, theme_color_for_source,
+    rgb_channel_unit, swatch_border_extent, swatch_inner_extent, theme_color_for_source,
 };
 
 /// Live widget and control handles produced by [`build_ene_controls`] for reactive and action wiring.
@@ -52,15 +50,14 @@ pub(super) fn build_ene_controls(
     ene_list: &gtk4::Box,
     state: &EneSharedState,
     init_accent: RgbColor,
-    ene_access: &Rc<Cell<Option<AccessStatus>>>,
     loc: UiLocale,
 ) -> EneBuiltControls {
-    let (swatch, hex_lbl, src_seg) = build_color_source_row(runtime, ene_list, state, init_accent, loc);
+    let (swatch, hex_lbl, src_seg) =
+        build_color_source_row(runtime, ene_list, state, init_accent, loc);
     let (bright_scale, bright_ro) = build_brightness_widgets(loc);
-    let mode_seg = build_mode_row(ene_list, state, &bright_scale, loc);
+    let mode_seg = build_mode_row(ene_list, state, &bright_scale, &swatch, loc);
     append_brightness_row(ene_list, &bright_scale, &bright_ro, loc);
-    let (feedback, sync_theme_btn, apply_ene_btn) =
-        build_action_row(runtime, ene_list, ene_access, loc);
+    let (feedback, sync_theme_btn, apply_ene_btn) = build_action_row(ene_list, loc);
 
     EneBuiltControls {
         swatch,
@@ -100,8 +97,10 @@ fn build_color_source_row(
         .build();
     {
         let c_ref = Rc::clone(&state.color);
+        let br = state.brightness.clone();
+        let mode = state.mode.clone();
         argb_swatch.set_draw_func(move |_, cr, w, h| {
-            let c = c_ref.get();
+            let c = super::copy_and_math::preview_color(c_ref.get(), mode.get(), br.get());
             cr.set_source_rgb(
                 rgb_channel_unit(c.r),
                 rgb_channel_unit(c.g),
@@ -178,13 +177,13 @@ fn build_brightness_widgets(loc: UiLocale) -> (gtk4::Scale, gtk4::Label) {
     ene_bright_scale.set_hexpand(true);
     ene_bright_scale.update_property(&[gtk4::accessible::Property::Label(tr(
         loc,
-        "主板 ARGB 灯光亮度",
-        "Motherboard ARGB Brightness",
+        "ARGB 预览亮度",
+        "ARGB preview brightness",
     ))]);
     ene_bright_scale.set_tooltip_text(Some(tr(
         loc,
-        "调节主板 ARGB 灯光输出亮度 (0%–100%)",
-        "Adjust motherboard ARGB LED brightness (0%–100%)",
+        "调节 ARGB 预览亮度 (0%–100%)",
+        "Adjust the ARGB preview brightness (0%–100%)",
     )));
     set_pointer(&ene_bright_scale);
 
@@ -201,6 +200,7 @@ fn build_mode_row(
     ene_list: &gtk4::Box,
     state: &EneSharedState,
     bright_scale: &gtk4::Scale,
+    swatch: &gtk4::DrawingArea,
     loc: UiLocale,
 ) -> SegmentedControl<RgbMode> {
     let ene_mode_row = build_list_row(None, tr(loc, "灯效模式", "Lighting Mode"), None, false);
@@ -220,8 +220,12 @@ fn build_mode_row(
     let mode_seg = {
         let m_state = Rc::clone(&state.mode);
         let br_scale_w = bright_scale.downgrade();
+        let swatch_w = swatch.downgrade();
         build_segmented(&mode_opts, RgbMode::Static, move |target_mode| {
             m_state.set(target_mode);
+            if let Some(sw) = swatch_w.upgrade() {
+                sw.queue_draw();
+            }
             if let Some(sc) = br_scale_w.upgrade() {
                 sc.set_opacity(brightness_scale_opacity(target_mode));
             }
@@ -252,17 +256,15 @@ fn append_brightness_row(
 }
 
 fn build_action_row(
-    runtime: &StudioRuntime,
     ene_list: &gtk4::Box,
-    ene_access: &Rc<Cell<Option<AccessStatus>>>,
     loc: UiLocale,
 ) -> (gtk4::Label, gtk4::Button, gtk4::Button) {
     let ene_act_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     ene_act_row.add_css_class("nd-row");
     let ene_feedback = gtk4::Label::new(Some(tr(
         loc,
-        "仅在点击同步或应用时向硬件发送灯效指令，页面加载保持完全只读。",
-        "Read-only on load; packets are sent only when you click Sync or Apply.",
+        "选择灯效后可查看预计输出颜色。",
+        "Choose a mode to preview the resulting color.",
     )));
     ene_feedback.add_css_class("nd-caption");
     ene_feedback.set_halign(gtk4::Align::Start);
@@ -270,25 +272,13 @@ fn build_action_row(
     ene_feedback.set_wrap(true);
     ene_feedback.set_xalign(0.0);
 
-    let sync_theme_btn = gtk4::Button::with_label(tr(
-        loc,
-        "同步当前 NiriDesk 主题强调色",
-        "Sync NiriDesk Theme Accent",
-    ));
+    let sync_theme_btn = gtk4::Button::with_label(tr(loc, "使用主题色", "Use theme color"));
     sync_theme_btn.add_css_class("nd-pill-btn");
     set_pointer(&sync_theme_btn);
 
-    let apply_ene_btn = gtk4::Button::with_label(tr(loc, "应用灯效", "Apply Lighting"));
+    let apply_ene_btn = gtk4::Button::with_label(tr(loc, "预览灯效", "Preview lighting"));
     apply_ene_btn.add_css_class("nd-action-primary");
     set_pointer(&apply_ene_btn);
-
-    let access = ene_access.get();
-    let ene_writable = is_ene_writable(runtime.read_only_mode, access);
-    sync_theme_btn.set_sensitive(ene_writable);
-    apply_ene_btn.set_sensitive(ene_writable);
-    let (sync_tip, apply_tip) = ene_action_tooltips(runtime.read_only_mode, access, loc);
-    sync_theme_btn.set_tooltip_text(Some(sync_tip));
-    apply_ene_btn.set_tooltip_text(Some(apply_tip));
 
     ene_act_row.append(&ene_feedback);
     ene_act_row.append(&sync_theme_btn);
@@ -329,9 +319,13 @@ pub(super) fn wire_ene_reactive_bindings(
     {
         let br_state = Rc::clone(&state.brightness);
         let ro_w = built.bright_ro.downgrade();
+        let sw = built.swatch.downgrade();
         built.bright_scale.connect_value_changed(move |sc| {
             let pct = clamp_brightness_pct(sc.value(), br_state.get());
             br_state.set(pct);
+            if let Some(sw) = sw.upgrade() {
+                sw.queue_draw();
+            }
             if let Some(ro) = ro_w.upgrade() {
                 ro.set_text(&format!("{pct}%"));
             }

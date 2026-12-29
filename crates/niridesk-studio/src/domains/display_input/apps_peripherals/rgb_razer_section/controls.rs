@@ -11,7 +11,6 @@
 //! - Async read/apply hidraw operations (`actions.rs`).
 //! - Pure clamping, stepping, writability checks, or copy formatting (`copy_and_math.rs`).
 
-use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
@@ -39,6 +38,8 @@ use super::copy_and_math::{
 
 /// Live widget and control handles produced by [`build_razer_controls`] for reactive and action wiring.
 pub(super) struct RazerBuiltControls {
+    pub(super) editor: gtk4::Box,
+    pub(super) undo_btn: gtk4::Button,
     pub(super) dpi_preset_btns: Vec<(u16, gtk4::Button)>,
     pub(super) dpi_spin: gtk4::SpinButton,
     pub(super) poll_seg: SegmentedControl<PollingRate>,
@@ -74,15 +75,21 @@ pub(super) fn build_razer_controls(
     runtime: &StudioRuntime,
     razer_list: &gtk4::Box,
     state: &RazerSharedState,
-    razer_access: &Rc<Cell<Option<AccessStatus>>>,
+    razer_access: Option<AccessStatus>,
     loc: UiLocale,
 ) -> RazerBuiltControls {
-    let (dpi_preset_btns, dpi_spin) = build_dpi_row(razer_list, loc);
-    let poll_seg = build_polling_row(razer_list, state, loc);
-    let (sleep_adj, sleep_scale, sleep_ro) = build_idle_sleep_row(razer_list, loc);
-    let (feedback, read_btn, apply_btn) = build_action_row(runtime, razer_list, razer_access, loc);
+    let editor = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    editor.set_visible(false);
+    razer_list.append(&editor);
+    let (dpi_preset_btns, dpi_spin) = build_dpi_row(&editor, loc);
+    let poll_seg = build_polling_row(&editor, state, loc);
+    let (sleep_adj, sleep_scale, sleep_ro) = build_idle_sleep_row(&editor, loc);
+    let (feedback, read_btn, apply_btn, undo_btn) =
+        build_action_row(runtime, razer_list, razer_access, loc);
 
     RazerBuiltControls {
+        editor,
+        undo_btn,
         dpi_preset_btns,
         dpi_spin,
         poll_seg,
@@ -205,10 +212,7 @@ fn build_idle_sleep_row(
     )));
     set_pointer(&sleep_scale);
 
-    let sleep_ro = gtk4::Label::new(Some(&format_idle_sleep_label(
-        DEFAULT_RAZER_IDLE_SECS,
-        loc,
-    )));
+    let sleep_ro = gtk4::Label::new(Some(&format_idle_sleep_label(DEFAULT_RAZER_IDLE_SECS, loc)));
     sleep_ro.add_css_class("nd-metric-sm");
     sleep_ro.add_css_class("nd-tabular");
     sleep_ro.set_width_chars(12);
@@ -225,15 +229,15 @@ fn build_idle_sleep_row(
 fn build_action_row(
     runtime: &StudioRuntime,
     razer_list: &gtk4::Box,
-    razer_access: &Rc<Cell<Option<AccessStatus>>>,
+    razer_access: Option<AccessStatus>,
     loc: UiLocale,
-) -> (gtk4::Label, gtk4::Button, gtk4::Button) {
+) -> (gtk4::Label, gtk4::Button, gtk4::Button, gtk4::Button) {
     let razer_act_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     razer_act_row.add_css_class("nd-row");
     let razer_feedback = gtk4::Label::new(Some(tr(
         loc,
-        "支持板载 DPI、USB 回报率与无线休眠写入；电量在设备可读时自动刷新。",
-        "Configures onboard DPI, polling rate, and idle sleep; battery updates live when readable.",
+        "先读取电量和当前设置。读取可能短暂唤醒鼠标。",
+        "Read battery and settings first. This may briefly wake the mouse.",
     )));
     razer_feedback.add_css_class("nd-caption");
     razer_feedback.set_halign(gtk4::Align::Start);
@@ -245,24 +249,37 @@ fn build_action_row(
     read_razer_btn.add_css_class("nd-pill-btn");
     set_pointer(&read_razer_btn);
 
-    let apply_razer_btn = gtk4::Button::with_label(tr(loc, "应用鼠标设置", "Apply Mouse Settings"));
+    let apply_razer_btn = gtk4::Button::with_label(tr(loc, "应用设置", "Apply settings"));
     apply_razer_btn.add_css_class("nd-action-primary");
     set_pointer(&apply_razer_btn);
 
-    let razer_writable = is_razer_writable(runtime.read_only_mode, razer_access.get());
+    let razer_writable = is_razer_writable(runtime.read_only_mode, razer_access);
     read_razer_btn.set_sensitive(razer_writable);
-    apply_razer_btn.set_sensitive(razer_writable);
-    let (read_tip, apply_tip) =
-        razer_action_tooltips(runtime.read_only_mode, razer_access.get(), loc);
+    apply_razer_btn.set_visible(false);
+    let undo_btn = make_pill_button(tr(loc, "撤销", "Undo"), false);
+    undo_btn.set_visible(false);
+    undo_btn.set_tooltip_text(Some(tr(loc, "恢复上次应用前的设置。切换设备或重新扫描会清除本次记录。",
+        "Restore the settings before the last change. Changing devices or rescanning clears this record.")));
+    if runtime.read_only_mode {
+        razer_feedback.set_text(tr(
+            loc,
+            "只读模式下不会向鼠标发送命令。",
+            "Read-only mode sends no mouse commands.",
+        ));
+    } else if !razer_writable {
+        razer_feedback.set_text(tr(loc, "设备权限不足。", "Access is unavailable."));
+    }
+    let (read_tip, apply_tip) = razer_action_tooltips(runtime.read_only_mode, razer_access, loc);
     read_razer_btn.set_tooltip_text(Some(read_tip));
     apply_razer_btn.set_tooltip_text(Some(apply_tip));
 
     razer_act_row.append(&razer_feedback);
     razer_act_row.append(&read_razer_btn);
+    razer_act_row.append(&undo_btn);
     razer_act_row.append(&apply_razer_btn);
     razer_list.append(&razer_act_row);
 
-    (razer_feedback, read_razer_btn, apply_razer_btn)
+    (razer_feedback, read_razer_btn, apply_razer_btn, undo_btn)
 }
 
 /// Wire DPI preset pills, DPI spin button, and idle sleep slider with cycle-safe weak refs.

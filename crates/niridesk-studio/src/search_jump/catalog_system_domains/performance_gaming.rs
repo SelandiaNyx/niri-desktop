@@ -52,9 +52,9 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
         card_id: "perf-wireless-battery",
         zh: "无线外设电量中心",
         en: "Wireless Device Batteries",
-        sub_zh: "汇总 UPower、内核 HID、BlueZ 蓝牙与 Razer 无线外设实时电量，并提供一键权限与协议开启",
-        sub_en: "Monitor live wireless mouse, keyboard, headset, and gamepad batteries across UPower, HID, BlueZ, and Razer with one-click fixes",
-        kw: "wireless battery mouse keyboard headset gamepad bluetooth bluez upower razer udev uaccess 无线外设 无线设备 电量 鼠标 键盘 耳机 手柄 蓝牙电量 权限",
+        sub_zh: "查看正在运行的服务报告的外设电量，按需读取单个设备或前往鼠标设置",
+        sub_en: "View battery reports from running services. Read one device on demand or open mouse controls",
+        kw: "perf-wireless-battery wireless battery mouse keyboard headset gamepad bluetooth bluez upower hid razer 无线外设 无线设备 电量 鼠标 键盘 耳机 手柄 蓝牙电量",
     },
     StaticCardSpec {
         tab: StudioTab::PerformanceGaming,

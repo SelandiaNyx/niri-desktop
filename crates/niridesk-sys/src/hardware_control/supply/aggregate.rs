@@ -1,20 +1,15 @@
-//! Unit-safe multi-battery aggregation (`aggregate`) for `niridesk-greeter`.
-//!
-//! Owns:
-//! - Combining validated [`RawBatterySample`] values into a single display-ready [`BatteryStatus`].
-//! - Enforcing homogeneous-unit capacity weighting (`all EnergyUwh` OR `all ChargeUah`) with
-//!   automatic fallback to equal-percentage averaging whenever units are mixed.
-//!
-//! Does NOT own:
-//! - Filesystem scanning or sysfs attribute parsing (`probe.rs`).
-//! - Copy formatting (`mod.rs`) or rendering (`renderer.rs`).
-//!
-//! Safety & degradation invariants:
-//! - Never sums µWh (`EnergyUwh`) and µAh (`ChargeUah`) in the same denominator.
-//! - Uses saturating `u128`/`u64` arithmetic so corrupt `u64::MAX` firmware readings never panic
-//!   or wrap around.
+//! Average per-battery percentages for mixed sources. A watt-hour and
+//! an ampere-hour cannot share a denominator. Saturate extreme firmware
+//! values and omit empty or unusable bays from both count and state.
 
-use super::{BatteryMetric, BatteryStatus, ChargeState, LOW_BATTERY_THRESHOLD, RawBatterySample};
+use super::{BatteryMetric, ChargeState, RawBatterySample};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Aggregate {
+    pub percent: u8,
+    pub state: ChargeState,
+    pub count: usize,
+}
 
 fn percent_from_pair(now: u64, full: u64) -> Option<u64> {
     if full == 0 {
@@ -36,7 +31,7 @@ fn sample_percent(metric: BatteryMetric) -> Option<u64> {
     }
 }
 
-pub(crate) fn aggregate_samples(samples: &[RawBatterySample]) -> Option<BatteryStatus> {
+pub fn aggregate_samples(samples: &[RawBatterySample]) -> Option<Aggregate> {
     if samples.is_empty() {
         return None;
     }
@@ -103,14 +98,9 @@ pub(crate) fn aggregate_samples(samples: &[RawBatterySample]) -> Option<BatteryS
         avg.min(100) as u8
     };
 
-    let charging = matches!(best_state, ChargeState::Charging);
-    let full = matches!(best_state, ChargeState::Full);
-    let low = !charging && !full && percent <= LOW_BATTERY_THRESHOLD;
-
-    Some(BatteryStatus {
+    Some(Aggregate {
         percent,
-        charging,
-        full,
-        low,
+        state: best_state,
+        count: total_valid,
     })
 }

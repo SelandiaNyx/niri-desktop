@@ -114,6 +114,7 @@ fn wireless_batteries_card_visibility_sig_locale_and_copy_purity() {
         source: WirelessBatterySource::RazerHidraw,
         percent: Some(82),
         charging_state: WirelessChargingState::Charging,
+        level: None,
         needs_udev_permission: false,
         dev_path: Some("/dev/hidraw2".to_string()),
         vid_pid: Some("1532:00b2".to_string()),
@@ -126,6 +127,7 @@ fn wireless_batteries_card_visibility_sig_locale_and_copy_purity() {
         source: WirelessBatterySource::RazerHidraw,
         percent: None,
         charging_state: WirelessChargingState::Unknown,
+        level: None,
         needs_udev_permission: true,
         dev_path: Some("/dev/hidraw3".to_string()),
         vid_pid: Some("1532:00c1".to_string()),
@@ -236,6 +238,7 @@ fn quick_deck_deep_jump_buttons_close_deck_and_emit_valid_open_studio_card() {
             source: WirelessBatterySource::RazerHidraw,
             percent: None,
             charging_state: WirelessChargingState::Unknown,
+            level: None,
             needs_udev_permission: true,
             dev_path: Some("/dev/hidraw3".to_string()),
             vid_pid: Some("1532:00b9".to_string()),
@@ -590,4 +593,3 @@ fn clamp_curve_control_y_handles_thin_heights_and_non_finite_values() {
         Rgb::new(90, 100, 120),
     );
 }
-

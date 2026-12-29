@@ -29,7 +29,12 @@ fn ok_reply(mut req: RazerReport) -> RazerReport {
 
 #[test]
 fn report_framing_clamps_data_size_and_round_trips_hidraw_buffer() {
-    let mut r = RazerReport::new(RAZER_TX_ID_DA_V3_HS, RAZER_CLASS_DPI, RAZER_CMD_SET_DPI_XY, 250);
+    let mut r = RazerReport::new(
+        RAZER_TX_ID_DA_V3_HS,
+        RAZER_CLASS_DPI,
+        RAZER_CMD_SET_DPI_XY,
+        250,
+    );
     assert_eq!(r.status, RazerStatus::NewCommand.to_byte());
     assert_eq!(r.protocol_type, RAZER_PROTOCOL_TYPE);
     assert_eq!(r.data_size, RAZER_ARGS_LEN as u8);
@@ -257,7 +262,7 @@ fn transact_validates_crc_data_size_busy_retries_status_and_transfer_length() {
         ));
     }
 
-    // 6. Short reply (< 90 bytes) fails with ShortTransfer; exact 90-byte reply is accepted.
+    // Length includes the leading zero report byte for unnumbered HID.
     let mut mock = MockHidTransport::new("/dev/hidraw-mock-razer");
     mock.push_feature_reply(ok.to_hidraw_buffer()[..RAZER_REPORT_LEN - 1].to_vec());
     let mut ctrl =
@@ -274,7 +279,31 @@ fn transact_validates_crc_data_size_busy_retries_status_and_transfer_length() {
     mock.push_feature_reply(ok.to_hidraw_buffer()[..RAZER_REPORT_LEN].to_vec());
     let mut ctrl =
         RazerMouseController::new(&mut mock).with_timing(Duration::ZERO, Duration::ZERO, 1);
-    assert_eq!(ctrl.get_polling_rate().unwrap(), PollingRate::Hz500);
+    assert!(matches!(
+        ctrl.get_polling_rate(),
+        Err(RgbError::ShortTransfer { actual: 90, .. })
+    ));
+    for unexpected in 0..3 {
+        let mut reply = ok.clone();
+        match unexpected {
+            1 => reply.protocol_type = 1,
+            2 => reply.remaining_packets = 1,
+            _ => {}
+        }
+        reply.finalize_crc();
+        let mut bytes = reply.to_hidraw_buffer();
+        if unexpected == 0 {
+            bytes[0] = 1;
+        }
+        let mut mock = MockHidTransport::new("/dev/hidraw-mock-razer");
+        mock.push_feature_reply(bytes.to_vec());
+        let mut ctrl =
+            RazerMouseController::new(&mut mock).with_timing(Duration::ZERO, Duration::ZERO, 1);
+        assert!(matches!(
+            ctrl.get_polling_rate(),
+            Err(RgbError::RazerMalformedResponse(_))
+        ));
+    }
 }
 
 #[test]
@@ -418,7 +447,7 @@ fn parse_dpi_stages_rejects_empty_truncated_and_out_of_bounds_active_stage() {
     // Truncated 2-stage reply (only stage 0 fits in data_size=10).
     let mut trunc_ok = make_two_stage_report(1);
     trunc_ok.data_size = 10;
-    assert_eq!(parse_dpi_stages(&trunc_ok).unwrap().stages.len(), 1);
+    assert!(parse_dpi_stages(&trunc_ok).is_err());
     let mut trunc_oob = make_two_stage_report(2);
     trunc_oob.data_size = 10;
     assert!(matches!(
@@ -426,16 +455,19 @@ fn parse_dpi_stages_rejects_empty_truncated_and_out_of_bounds_active_stage() {
         Err(RgbError::RazerMalformedResponse(_))
     ));
 
-    // Inflated count > 5 is clamped to RAZER_MAX_DPI_STAGES (5).
+    // Never treat a truncated or inflated table as an undo snapshot.
     let mut clamped = cmd_get_dpi_stages(1);
     clamped.command_id = RAZER_CMD_GET_DPI_STAGES;
     clamped.arguments[1] = 1;
     clamped.arguments[2] = 9;
     clamped.finalize_crc();
-    assert_eq!(
-        parse_dpi_stages(&clamped).unwrap().stages.len(),
-        RAZER_MAX_DPI_STAGES
-    );
+    assert!(parse_dpi_stages(&clamped).is_err());
+    let mut reordered = make_two_stage_report(1);
+    reordered.arguments[10] = 0;
+    assert!(parse_dpi_stages(&reordered).is_err());
+    let mut invalid = make_two_stage_report(1);
+    invalid.arguments[4..6].copy_from_slice(&0u16.to_be_bytes());
+    assert!(parse_dpi_stages(&invalid).is_err());
 }
 
 #[test]
@@ -494,6 +526,9 @@ fn polling_rate_and_power_commands_validate_wire_codes_and_bounds() {
     assert!(!parse_charging_status(&chg).unwrap());
     chg.arguments[1] = 1;
     assert!(parse_charging_status(&chg).unwrap());
+    chg.arguments[1] = 2;
+    assert!(parse_charging_status(&chg).is_err());
+    chg.arguments[1] = 1;
     chg.data_size = 1;
     assert!(matches!(
         parse_charging_status(&chg),
@@ -528,14 +563,14 @@ fn polling_rate_and_power_commands_validate_wire_codes_and_bounds() {
             .raw,
         RAZER_MAX_LOW_BATT_RAW
     );
-    assert!(cmd_set_low_battery_threshold(LowBatteryThreshold::from_raw(
-        RAZER_MIN_LOW_BATT_RAW - 1
-    ))
-    .is_err());
-    assert!(cmd_set_low_battery_threshold(LowBatteryThreshold::from_raw(
-        RAZER_MAX_LOW_BATT_RAW + 1
-    ))
-    .is_err());
+    assert!(
+        cmd_set_low_battery_threshold(LowBatteryThreshold::from_raw(RAZER_MIN_LOW_BATT_RAW - 1))
+            .is_err()
+    );
+    assert!(
+        cmd_set_low_battery_threshold(LowBatteryThreshold::from_raw(RAZER_MAX_LOW_BATT_RAW + 1))
+            .is_err()
+    );
     let low_cmd =
         cmd_set_low_battery_threshold(LowBatteryThreshold::from_raw(RAZER_MAX_LOW_BATT_RAW))
             .unwrap();
@@ -559,7 +594,7 @@ fn query_status_assembles_full_validated_snapshot() {
     chg.arguments[1] = 1;
     chg.finalize_crc();
 
-    let mut dpi = ok_reply(cmd_get_dpi(RAZER_VARSTORE));
+    let mut dpi = ok_reply(cmd_get_dpi(RAZER_NOSTORE));
     dpi.arguments[1..3].copy_from_slice(&1600u16.to_be_bytes());
     dpi.arguments[3..5].copy_from_slice(&1600u16.to_be_bytes());
     dpi.finalize_crc();
@@ -601,4 +636,12 @@ fn query_status_assembles_full_validated_snapshot() {
     assert_eq!(status.idle_sleep_seconds, 300);
     assert_eq!(status.low_battery_threshold.raw, 0x19);
     assert_eq!(status.low_battery_threshold.percent, 10);
+    assert_eq!(
+        mock.sent[2].bytes,
+        cmd_get_dpi(RAZER_NOSTORE).to_hidraw_buffer()
+    );
+    assert_eq!(
+        mock.sent[3].bytes,
+        cmd_get_dpi_stages(RAZER_VARSTORE).to_hidraw_buffer()
+    );
 }

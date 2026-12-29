@@ -1,28 +1,12 @@
-//! Pure math guards, display-boundary Bidi sanitization, and localized copy formatters for the
-//! ENE MS-ARGB motherboard lighting subsection.
-//!
-//! What this file owns:
-//! - Finite-safe slider/cairo math helpers (`clamp_brightness_pct`, `rgb_channel_unit`,
-//!   `swatch_inner_extent`, `swatch_border_extent`, `brightness_scale_opacity`).
-//! - Pure state transitions (`is_ene_writable`, `effective_sync_mode`, `color_for_source`,
-//!   `theme_color_for_source`).
-//! - Whitespace-first bounded Unicode Bidi & control-character sanitization (delegated to
-//!   [`crate::domains::sanitize::sanitize_single_line`]) for single-line GTK labels, badges,
-//!   tooltips, and toast notifications.
-//! - Localized copy helpers adhering to pure `tr()` single-language output.
-//!
-//! What this file does NOT own:
-//! - GTK widget creation (`controls.rs`) or async hardware dispatch (`actions.rs`).
-//!
-//! Safety boundaries:
-//! - Pure, side-effect-free, zero `unsafe`, zero panicking paths.
+//! Finite-safe preview math and bilingual feedback. No access decisions
+//! or hardware commands are part of the local lighting preview.
 
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_rgb::{AccessStatus, RgbColor, RgbError, RgbMode};
+use niridesk_rgb::{RgbColor, RgbError, RgbMode};
 
 use crate::domains::display_input::apps_peripherals::rgb_helpers::{
-    ArgbColorSource, format_rgb_error_copy, format_rgb_mode_label, razer_udev_permission_hint,
+    ArgbColorSource, format_rgb_error_copy, format_rgb_mode_label,
 };
 pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_ene_display_text;
 
@@ -30,18 +14,20 @@ pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_ene_di
 pub(super) const DEFAULT_ENE_BRIGHTNESS: u8 = 80;
 /// Fixed neutral warm-white preset color that ignores dynamic theme accent updates.
 pub(super) const WARM_WHITE_COLOR: RgbColor = RgbColor::new(0xF4, 0xF4, 0xF0);
-/// Maximum character count (including trailing `'…'`) for status badge labels.
-pub(super) const ENE_BADGE_MAX_CHARS: usize = 96;
-/// Maximum character count (including trailing `'…'`) for status tooltips.
-pub(super) const ENE_TOOLTIP_MAX_CHARS: usize = 200;
 /// Maximum character count (including trailing `'…'`) for hex color badge text.
 pub(super) const ENE_HEX_MAX_CHARS: usize = 16;
 /// Maximum character count (including trailing `'…'`) for error feedback/toast payloads.
 pub(super) const ENE_ERROR_MAX_CHARS: usize = 200;
 
-/// Returns `true` only when Studio is writable and the ENE hidraw node has read-write access.
-pub(super) const fn is_ene_writable(read_only_mode: bool, access: Option<AccessStatus>) -> bool {
-    !read_only_mode && matches!(access, Some(AccessStatus::ReadWrite))
+/// The swatch is a static brightness sample. Breathing mode uses its peak
+/// brightness, so it requires neither a timer nor a continuous frame clock.
+pub(super) fn preview_color(color: RgbColor, mode: RgbMode, brightness: u8) -> RgbColor {
+    let off = RgbColor::new(0, 0, 0);
+    if mode == RgbMode::Off {
+        off
+    } else {
+        color.scale_brightness(brightness.min(100)).unwrap_or(off)
+    }
 }
 
 /// Convert a GTK slider `f64` value to `0..=100` percentage with a finite guard.
@@ -117,35 +103,7 @@ pub(super) const fn theme_color_for_source(
     }
 }
 
-/// Return localized `(sync_tooltip, apply_tooltip)` matching read-only and udev permission state.
-pub(super) fn ene_action_tooltips(
-    read_only_mode: bool,
-    access: Option<AccessStatus>,
-    loc: UiLocale,
-) -> (&'static str, &'static str) {
-    if read_only_mode {
-        let tip = tr(loc, "只读预览模式", "Read-only preview");
-        (tip, tip)
-    } else if !matches!(access, Some(AccessStatus::ReadWrite)) {
-        let udev_tip = razer_udev_permission_hint(loc);
-        (udev_tip, udev_tip)
-    } else {
-        (
-            tr(
-                loc,
-                "读取当前 NiriDesk 主题强调色并一键写入主板 ARGB 控制器",
-                "Load the active NiriDesk theme accent and apply it directly to ENE MS-ARGB",
-            ),
-            tr(
-                loc,
-                "将所选颜色、模式与亮度写入主板 ARGB 控制器",
-                "Write selected color, mode, and brightness to the motherboard ARGB controller",
-            ),
-        )
-    }
-}
-
-/// Format the feedback/toast message after syncing the active theme accent to hardware.
+/// Human-readable result of selecting the current theme color.
 pub(super) fn format_sync_success_copy(
     accent_hex: &str,
     mode: RgbMode,
@@ -156,20 +114,20 @@ pub(super) fn format_sync_success_copy(
     let safe_br = brightness.min(100);
     let mode_lbl = format_rgb_mode_label(mode, loc);
     match (safe_hex.is_empty(), loc) {
-        (true, UiLocale::ZhCn) => format!("已同步主题强调色（{mode_lbl}，亮度 {safe_br}%）。"),
+        (true, UiLocale::ZhCn) => format!("主题色预览（{mode_lbl}，亮度 {safe_br}%）。"),
         (true, UiLocale::EnUs) => {
-            format!("Synced NiriDesk theme accent ({mode_lbl}, {safe_br}% brightness).")
+            format!("Theme preview ({mode_lbl}, {safe_br}% brightness).")
         }
         (false, UiLocale::ZhCn) => {
-            format!("已同步主题强调色 {safe_hex}（{mode_lbl}，亮度 {safe_br}%）。")
+            format!("主题色预览 {safe_hex}（{mode_lbl}，亮度 {safe_br}%）。")
         }
         (false, UiLocale::EnUs) => {
-            format!("Synced NiriDesk theme accent {safe_hex} ({mode_lbl}, {safe_br}% brightness).")
+            format!("Theme preview {safe_hex} ({mode_lbl}, {safe_br}% brightness).")
         }
     }
 }
 
-/// Format the feedback/toast message after applying manual ENE ARGB parameters.
+/// Report the dry-run output color and brightness.
 pub(super) fn format_apply_success_copy(
     mode: RgbMode,
     color_hex: &str,
@@ -180,19 +138,19 @@ pub(super) fn format_apply_success_copy(
     let safe_br = brightness.min(100);
     let mode_lbl = format_rgb_mode_label(mode, loc);
     match (mode, safe_hex.is_empty(), loc) {
-        (RgbMode::Off, _, UiLocale::ZhCn) => "已关闭主板 ARGB 灯光。".to_string(),
-        (RgbMode::Off, _, UiLocale::EnUs) => "Motherboard ARGB lighting turned off.".to_string(),
+        (RgbMode::Off, _, UiLocale::ZhCn) => "预览 · 关闭".to_string(),
+        (RgbMode::Off, _, UiLocale::EnUs) => "Preview · Off".to_string(),
         (_, true, UiLocale::ZhCn) => {
-            format!("已应用主板 ARGB：{mode_lbl} · 亮度 {safe_br}%。")
+            format!("输出预览 · {mode_lbl} · 亮度 {safe_br}%。")
         }
         (_, true, UiLocale::EnUs) => {
-            format!("Applied ARGB: {mode_lbl} · {safe_br}% brightness.")
+            format!("Preview · {mode_lbl} · {safe_br}% brightness.")
         }
         (_, false, UiLocale::ZhCn) => {
-            format!("已应用主板 ARGB：{mode_lbl} · {safe_hex} · 亮度 {safe_br}%。")
+            format!("输出预览 · {mode_lbl} · {safe_hex} · 亮度 {safe_br}%。")
         }
         (_, false, UiLocale::EnUs) => {
-            format!("Applied ARGB: {mode_lbl} · {safe_hex} · {safe_br}% brightness.")
+            format!("Preview · {mode_lbl} · {safe_hex} · {safe_br}% brightness.")
         }
     }
 }
@@ -200,10 +158,10 @@ pub(super) fn format_apply_success_copy(
 /// Format an [`RgbError`] for display inside single-line GTK labels and toasts with Bidi/control
 /// sanitization and a localized non-empty fallback.
 pub(super) fn format_sanitized_rgb_error(err: &RgbError, loc: UiLocale) -> String {
-    let sanitized = sanitize_ene_display_text(&format_rgb_error_copy(err, loc), ENE_ERROR_MAX_CHARS);
+    let sanitized =
+        sanitize_ene_display_text(&format_rgb_error_copy(err, loc), ENE_ERROR_MAX_CHARS);
     if sanitized.is_empty() {
-        tr(loc, "硬件操作失败。", "Hardware operation failed.")
-            .to_string()
+        tr(loc, "硬件操作失败。", "Hardware operation failed.").to_string()
     } else {
         sanitized
     }

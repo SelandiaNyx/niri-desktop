@@ -55,12 +55,5 @@ pub(in crate::domains::home_dashboard) fn attach_autofix_strips(
         refresh_pacnew,
         loc,
     );
-    wireless_strip::attach_wireless_strip(
-        runtime,
-        initial,
-        coord,
-        ov_body,
-        on_wireless_snapshot,
-        loc,
-    );
+    wireless_strip::attach_wireless_strip(runtime, coord, ov_body, on_wireless_snapshot, loc);
 }

@@ -127,11 +127,13 @@ pub use crate::input_devices::{
     resolve_fcitx5_configtool_binary, set_extended_default_app, validate_desktop_entry_id,
 };
 pub use crate::system_identity::{
+    TimeSyncChange, TimeSyncField, TimeSyncIssue, TimeSyncOutcome, TimeSyncStatus, read_time_sync_status,
+    HostnameChange, HostnameIssue, HostnameState, read_hostname_state,
     CUSTOM_BINDS_BEGIN_MARKER, CUSTOM_BINDS_END_MARKER, CustomKeybindEntry, SystemIdentityInfo,
     build_set_hostname_invocation, build_set_ntp_invocation, load_custom_keybinds,
     parse_custom_keybinds_from_local_kdl, parse_locale_conf, parse_os_release_pretty_name,
-    parse_timedatectl_show_ntp, probe_system_identity, request_ntp_status,
-    save_custom_keybinds_validated, set_ntp_sync, set_system_hostname, split_command_args,
+    parse_timedatectl_show_ntp, probe_system_identity,
+    save_custom_keybinds_validated, split_command_args,
     upsert_custom_keybinds_in_local_kdl, validate_custom_keybind_chord, validate_rfc1123_hostname,
 };
 pub use crate::system_ops::{

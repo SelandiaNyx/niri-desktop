@@ -47,8 +47,8 @@ pub use hidraw::{
 };
 pub use probe::{
     AccessStatus, DevicePermissions, HidrawDeviceInfo, KnownDriver, MAXSUN_COMPANION_PID,
-    MAXSUN_COMPANION_VID, classify_device, find_ene_ms_argb_device, find_razer_control_device,
-    parse_hid_id, probe_hidraw_devices, probe_hidraw_devices_from,
+    MAXSUN_COMPANION_VID, classify_device, find_razer_control_device, parse_hid_id,
+    probe_hidraw_devices, probe_hidraw_devices_from,
 };
 pub use razer::{
     BatteryStatus, DpiPair, DpiStages, LowBatteryThreshold, MouseStatus, PollingRate,
@@ -63,7 +63,7 @@ pub use razer::{
 };
 pub use sanitize::is_bidi_or_invisible_format;
 pub use theme_sync::{
-    DesktopLightingMode, DesktopModeLightingPreset, ThemeRgbColors,
-    default_appearance_state_path, load_active_theme_colors, load_theme_colors_from_path,
-    resolve_dynamic_theme_colors, resolve_theme_colors,
+    DesktopLightingMode, DesktopModeLightingPreset, ThemeRgbColors, default_appearance_state_path,
+    load_active_theme_colors, load_theme_colors_from_path, resolve_dynamic_theme_colors,
+    resolve_theme_colors,
 };

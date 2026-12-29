@@ -1,6 +1,6 @@
 //! Pure `zbus` async client for `org.bluez` (adapters, paired/connected devices, Battery1).
 //!
-//! Does NOT patch `/etc/bluetooth/main.conf` (`wireless_battery::bluetooth_batt`).
+//! Background snapshots neither start BlueZ nor change adapter or daemon state.
 
 use std::collections::HashMap;
 
@@ -9,8 +9,8 @@ use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy};
 
 use super::{
     DBUS_CALL_TIMEOUT, DBUS_CONNECT_TIMEOUT, DBUS_LONG_TIMEOUT, DbusServiceError,
-    clamp_percent_u8, is_bidi_or_format_char, sanitize_display_text, variant_as_bool,
-    variant_as_str, variant_as_u8, with_dbus_timeout,
+    is_bidi_or_format_char, sanitize_display_text, variant_as_bool, variant_as_str, variant_as_u8,
+    with_dbus_timeout,
 };
 
 const MAX_BLUEZ_MANAGED_OBJECTS: usize = 2048;
@@ -22,7 +22,8 @@ const MAX_BT_PATH_BYTES: usize = 256;
 
 #[inline]
 pub(super) fn is_valid_bluez_path(path: &str) -> bool {
-    path.strip_prefix("/org/bluez/").is_some_and(|rest| !rest.is_empty())
+    path.strip_prefix("/org/bluez/")
+        .is_some_and(|rest| !rest.is_empty())
         && path.len() <= MAX_BT_PATH_BYTES
         && !path
             .chars()
@@ -74,7 +75,7 @@ impl BluezClient {
 
     pub async fn connect_system() -> Result<Self, DbusServiceError> {
         let conn = with_dbus_timeout(DBUS_CONNECT_TIMEOUT, "BlueZ connect_system", async {
-            Ok(Connection::system().await?)
+            super::passive::connect_local().await
         })
         .await?;
         Ok(Self::new(conn))
@@ -85,14 +86,20 @@ impl BluezClient {
     pub async fn snapshot(&self) -> Result<BluetoothSnapshot, DbusServiceError> {
         let objects: ManagedObjectsMap =
             with_dbus_timeout(DBUS_CALL_TIMEOUT, "BlueZ GetManagedObjects", async {
-                let om = Proxy::new(
-                    &self.conn,
-                    "org.bluez",
-                    "/",
-                    "org.freedesktop.DBus.ObjectManager",
-                )
-                .await?;
-                Ok(om.call("GetManagedObjects", &()).await?)
+                let service = super::passive::Service::existing(&self.conn, "org.bluez").await?;
+                let om = service
+                    .proxy("/", "org.freedesktop.DBus.ObjectManager")
+                    .await?;
+                let objects = om
+                    .call_with_flags(
+                        "GetManagedObjects",
+                        zbus::proxy::MethodFlags::NO_AUTO_START,
+                        &(),
+                    )
+                    .await?
+                    .ok_or_else(|| DbusServiceError::Rejected("BlueZ did not reply".into()))?;
+                service.verify().await?;
+                Ok(objects)
             })
             .await?;
 
@@ -113,7 +120,11 @@ impl BluezClient {
                         .and_then(variant_as_str)
                         .map(|s| sanitize_display_text(&s, MAX_BT_ADDR_CHARS))
                         .unwrap_or_default(),
-                    alias: if alias.is_empty() { "hci0".into() } else { alias },
+                    alias: if alias.is_empty() {
+                        "hci0".into()
+                    } else {
+                        alias
+                    },
                     powered: ad.get("Powered").and_then(variant_as_bool).unwrap_or(false),
                     discovering: ad
                         .get("Discovering")
@@ -153,7 +164,10 @@ impl BluezClient {
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "network-bluetooth-symbolic".into());
                 let paired = dev.get("Paired").and_then(variant_as_bool).unwrap_or(false);
-                let trusted = dev.get("Trusted").and_then(variant_as_bool).unwrap_or(false);
+                let trusted = dev
+                    .get("Trusted")
+                    .and_then(variant_as_bool)
+                    .unwrap_or(false);
                 let connected = dev
                     .get("Connected")
                     .and_then(variant_as_bool)
@@ -162,7 +176,7 @@ impl BluezClient {
                     .get("org.bluez.Battery1")
                     .and_then(|b| b.get("Percentage"))
                     .and_then(variant_as_u8)
-                    .map(clamp_percent_u8);
+                    .filter(|percentage| *percentage <= 100);
 
                 devices.push(BluetoothDeviceInfo {
                     object_path: path.to_string(),
@@ -317,4 +331,3 @@ impl BluezClient {
         .await
     }
 }
-

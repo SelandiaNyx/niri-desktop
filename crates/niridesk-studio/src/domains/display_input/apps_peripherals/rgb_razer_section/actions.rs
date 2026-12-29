@@ -1,327 +1,417 @@
-//! Async read/apply handlers and live status projection for the Razer wireless mouse subsection.
-//!
-//! What this file owns:
-//! - Building the `apply_mouse_status_to_ui` projection closure (battery badge, DPI spin/presets,
-//!   polling rate segmented control, idle sleep slider/readout).
-//! - Building `trigger_razer_read` and wiring both `Read Status` and `Apply Mouse Settings`
-//!   buttons to blocking `niridesk-rgb` workers via `spawn_scoped`.
-//!
-//! What this file does NOT own:
-//! - Widget layout or DPI/sleep reactive bindings (`controls.rs`).
-//! - Pure clamping, writability checks, or copy formatting (`copy_and_math.rs`).
-//! - Blocking hidraw I/O implementation (`rgb_helpers.rs`).
-//!
-//! Lifecycle safety:
-//! - Every closure (including `trigger_razer_read` returned to `rgb_card/mod.rs` and async
-//!   `spawn_scoped` completions) holds only `glib::WeakRef` / `WeakSegmentedControl` widget
-//!   handles so destroyed GTK widgets are never retained and no reference cycles can form.
+//! Confirm an exact device and reviewed settings before sending any HID
+//! requests. A page change invalidates pending dialogs and queued operations.
+//! Workers never fall back to another device or run on the GTK thread.
 
-use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
-use std::rc::Rc;
-
+use super::super::rgb_helpers::{format_idle_sleep_label, format_razer_battery_badge};
+use super::copy_and_math::{
+    clamp_dpi_i32, format_razer_apply_success_copy, format_razer_read_success_copy,
+};
+use super::{
+    RazerSharedState,
+    controls::{RazerBuiltControls, downgrade_dpi_preset_btns, update_dpi_preset_pills_weak},
+};
+use crate::domains::{DomainCoordinator, confirm_action, set_badge_state};
+use crate::runtime::StudioRuntime;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_rgb::{AccessStatus, MouseStatus, PollingRate, RgbError};
-
-use crate::domains::display_input::apps_peripherals::rgb_helpers::{
-    apply_razer_settings_blocking, format_idle_sleep_label, format_razer_battery_badge,
-    format_rgb_error_copy, read_razer_status_blocking,
+use niridesk_rgb::{
+    AccessStatus, BatteryStatus, DpiPair, KnownDriver, RazerMouseController, RgbError,
+    probe::ControlTarget,
+    razer::{MouseSettings, ReviewError},
 };
-use crate::domains::{DomainCoordinator, set_badge_state};
-use crate::runtime::StudioRuntime;
-
-use super::RazerSharedState;
-use super::controls::{
-    RazerBuiltControls, downgrade_dpi_preset_btns, update_dpi_preset_pills_weak,
-};
-use super::copy_and_math::{
-    clamp_dpi_i32, clamp_dpi_u16, clamp_idle_sleep_u16, format_razer_apply_success_copy,
-    format_razer_read_success_copy, is_razer_writable,
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-/// Shared hidraw path and access status handles owned by `rgb_card/mod.rs`.
-pub(super) struct RazerDeviceRefs<'a> {
-    pub(super) dev_path: &'a Rc<RefCell<Option<PathBuf>>>,
-    pub(super) access: &'a Rc<Cell<Option<AccessStatus>>>,
+mod prompts;
+use prompts::{confirmation, failure_copy};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Request {
+    Read,
+    Change {
+        before: MouseSettings,
+        after: MouseSettings,
+        undo: bool,
+    },
 }
 
-/// Wire Razer status projection, read trigger, and both action buttons using weak widget refs.
+#[derive(Clone, Copy, Debug)]
+struct Reading {
+    settings: Option<MouseSettings>,
+    battery: Option<BatteryStatus>,
+}
+
+enum Failure {
+    Device(RgbError),
+    Review(ReviewError),
+    Expired,
+}
+
+fn perform(
+    target: &ControlTarget,
+    request: Request,
+    valid: impl Fn() -> bool,
+) -> Result<Reading, Failure> {
+    if !valid() {
+        return Err(Failure::Expired);
+    }
+    let handle = target
+        .open_verified(KnownDriver::RazerDeathAdderV3HyperSpeed)
+        .map_err(Failure::Device)?;
+    if !valid() {
+        return Err(Failure::Expired);
+    }
+    let mut ctrl = RazerMouseController::new(handle);
+    match request {
+        Request::Read => {
+            // Battery support and settings support are independent. Optional
+            // DPI-stage/threshold queries do not block either result.
+            let battery = ctrl.get_battery();
+            if !valid() {
+                return Err(Failure::Expired);
+            }
+            let settings = ctrl.read_settings();
+            if let (Err(err), Err(_)) = (&battery, &settings) {
+                return Err(Failure::Review(match err {
+                    RgbError::RazerBusy { .. } | RgbError::Timeout { .. } => {
+                        ReviewError::Unavailable
+                    }
+                    _ => ReviewError::Invalid,
+                }));
+            }
+            Ok(Reading {
+                settings: settings.ok(),
+                battery: battery.ok(),
+            })
+        }
+        Request::Change { before, after, .. } => {
+            // Once a change begins, finish the readback/rollback even if the
+            // user leaves the page. The descriptor still binds this device.
+            ctrl.apply_reviewed(before, after)
+                .map_err(Failure::Review)?;
+            Ok(Reading {
+                settings: Some(after),
+                battery: None,
+            })
+        }
+    }
+}
+
+#[derive(Default)]
+struct History {
+    current: Cell<Option<MouseSettings>>,
+    previous: Cell<Option<MouseSettings>>,
+}
+
+impl History {
+    fn receive(&self, request: Request, result: Option<MouseSettings>) {
+        let old = self.current.replace(result);
+        match request {
+            Request::Read if old == result => {}
+            Request::Change {
+                before,
+                after,
+                undo: false,
+            } if result == Some(after) => self.previous.set(Some(before)),
+            _ => self.previous.set(None),
+        }
+    }
+
+    fn change(&self, dpi: u16, state: &RazerSharedState) -> Option<Request> {
+        let before = self.current.get()?;
+        let after = MouseSettings {
+            // The preset UI edits one DPI value. Never overwrite the second
+            // axis with the first when only changing polling or idle time.
+            dpi: if dpi == before.dpi.x {
+                before.dpi
+            } else {
+                DpiPair::uniform(dpi).ok()?
+            },
+            polling: state.polling.get(),
+            idle_seconds: state.sleep_secs.get(),
+        };
+        (after != before).then_some(Request::Change {
+            before,
+            after,
+            undo: false,
+        })
+    }
+
+    fn undo(&self) -> Option<Request> {
+        Some(Request::Change {
+            before: self.current.get()?,
+            after: self.previous.get()?,
+            undo: true,
+        })
+    }
+}
+
+struct Session {
+    runtime: StudioRuntime,
+    coord: DomainCoordinator,
+    loc: UiLocale,
+    target: ControlTarget,
+    history: History,
+    pending: Arc<AtomicU64>,
+    busy: Cell<bool>,
+    read: glib::WeakRef<gtk4::Button>,
+    apply: glib::WeakRef<gtk4::Button>,
+    undo: glib::WeakRef<gtk4::Button>,
+    editor: glib::WeakRef<gtk4::Box>,
+    feedback: glib::WeakRef<gtk4::Label>,
+    battery: glib::WeakRef<gtk4::Label>,
+    project: Box<dyn Fn(MouseSettings)>,
+}
+
+impl Session {
+    fn ask(self: &Rc<Self>, button: &gtk4::Button, request: Request) {
+        if self.runtime.read_only_mode
+            || self.busy.get()
+            || !button.is_mapped()
+            || !button.is_sensitive()
+        {
+            return;
+        }
+        let id = self.pending.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let (heading, details, accept) = confirmation(request, &self.target.label(), self.loc);
+        let session = Rc::downgrade(self);
+        confirm_action(Some(button), heading, &details, accept, move || {
+            let Some(session) = session.upgrade() else {
+                return;
+            };
+            if session.pending.load(Ordering::Acquire) == id
+                && session.read.upgrade().is_some_and(|btn| btn.is_mapped())
+                && !session.busy.get()
+            {
+                session.run(request, id);
+            }
+        });
+    }
+
+    fn refresh_controls(&self) {
+        let editable = self.history.current.get().is_some();
+        let active = !self.busy.get();
+        if let Some(button) = self.read.upgrade() {
+            button.set_sensitive(active);
+        }
+        if let Some(button) = self.apply.upgrade() {
+            button.set_sensitive(active && editable);
+            button.set_visible(editable);
+        }
+        if let Some(button) = self.undo.upgrade() {
+            button.set_sensitive(active && self.history.undo().is_some());
+            button.set_visible(self.history.undo().is_some());
+        }
+        if let Some(editor) = self.editor.upgrade() {
+            editor.set_sensitive(active && editable);
+            editor.set_visible(editable);
+        }
+    }
+
+    fn message(&self, text: &str) {
+        if let Some(label) = self.feedback.upgrade() {
+            label.set_text(text);
+        }
+    }
+
+    fn run(self: &Rc<Self>, request: Request, id: u64) {
+        self.busy.set(true);
+        self.refresh_controls();
+        self.message(tr(self.loc, "正在与鼠标通信…", "Contacting mouse…"));
+        let target = self.target.clone();
+        let pending = self.pending.clone();
+        let weak = Rc::downgrade(self);
+        self.coord.spawn_scoped(
+            &self.runtime,
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    perform(&target, request, || pending.load(Ordering::Acquire) == id)
+                })
+                .await
+                .unwrap_or(Err(Failure::Review(ReviewError::Unconfirmed)))
+            },
+            move |result| {
+                let Some(session) = weak.upgrade() else {
+                    return;
+                };
+                // An unmap cancels pending reads and queued operations. Once
+                // an approved write starts, keep its verified result and undo
+                // in this same session. A rescan drops the whole session and
+                // the weak reference above, so it cannot update a new device.
+                let result =
+                    if request == Request::Read && session.pending.load(Ordering::Acquire) != id {
+                        Err(Failure::Expired)
+                    } else {
+                        result
+                    };
+                session.finish(request, result);
+            },
+        );
+    }
+
+    fn finish(&self, request: Request, result: Result<Reading, Failure>) {
+        self.busy.set(false);
+        let loc = self.loc;
+        let settings = result.as_ref().ok().and_then(|reading| reading.settings);
+        self.history.receive(request, settings);
+        if let Some(settings) = settings {
+            (self.project)(settings);
+        }
+        let battery = result.as_ref().ok().and_then(|reading| reading.battery);
+        if (request == Request::Read || result.is_err())
+            && let Some(badge) = self.battery.upgrade()
+        {
+            let access = if battery.is_some() {
+                Some(AccessStatus::ReadWrite)
+            } else {
+                None
+            };
+            let (kind, label) = format_razer_battery_badge(battery, access, loc);
+            set_badge_state(&badge, kind, &label);
+            badge.set_tooltip_text(Some(tr(
+                loc,
+                "仅显示上次主动读取的电量。",
+                "Battery level at the last requested reading.",
+            )));
+        }
+        let text = match result {
+            Err(error) => failure_copy(error, loc),
+            Ok(Reading { settings: None, .. }) => tr(
+                loc,
+                "仅能读取电量，设置不可用。",
+                "Battery only. Settings are unavailable.",
+            )
+            .into(),
+            Ok(Reading {
+                settings: Some(data),
+                ..
+            }) => match request {
+                Request::Change { undo: true, .. } => tr(
+                    loc,
+                    "已恢复并核对原设置。",
+                    "Original settings restored and verified.",
+                )
+                .into(),
+                Request::Change { .. } => format_razer_apply_success_copy(
+                    data.dpi.x,
+                    data.polling.as_hz(),
+                    data.idle_seconds,
+                    loc,
+                ),
+                Request::Read => match battery {
+                    Some(b) => format_razer_read_success_copy(
+                        data.dpi.x,
+                        data.polling.as_hz(),
+                        b.percent,
+                        loc,
+                    ),
+                    None => tr(
+                        loc,
+                        "已读取设置，电量不可用。",
+                        "Settings read. Battery unavailable.",
+                    )
+                    .into(),
+                },
+            },
+        };
+        self.message(&text);
+        self.refresh_controls();
+    }
+}
+
 pub(super) fn wire_razer_actions(
     runtime: &StudioRuntime,
     coord: &DomainCoordinator,
     state: &RazerSharedState,
     built: &RazerBuiltControls,
-    batt_badge: &gtk4::Label,
-    device_refs: RazerDeviceRefs<'_>,
-    loc: UiLocale,
-) -> Rc<dyn Fn(bool)> {
-    let apply_ui = build_apply_status_to_ui(state, built, batt_badge, loc);
-    let trigger_read = build_razer_read_trigger(
-        runtime,
-        coord,
-        built,
-        device_refs.dev_path,
-        device_refs.access,
-        apply_ui,
-        loc,
-    );
-
-    {
-        let read_fn = Rc::clone(&trigger_read);
-        built.read_btn.connect_clicked(move |_| {
-            read_fn(true);
-        });
-    }
-
-    wire_apply_razer_button(runtime, coord, state, built, batt_badge, device_refs, loc);
-    trigger_read
-}
-
-fn build_apply_status_to_ui(
-    state: &RazerSharedState,
-    built: &RazerBuiltControls,
-    batt_badge: &gtk4::Label,
-    loc: UiLocale,
-) -> Rc<dyn Fn(&MouseStatus)> {
-    let batt_w = batt_badge.downgrade();
-    let dpi_s = Rc::clone(&state.dpi);
-    let poll_s = Rc::clone(&state.polling);
-    let sleep_s = Rc::clone(&state.sleep_secs);
-    let sup = Rc::clone(&state.suppress_ui);
-    let spin_w = built.dpi_spin.downgrade();
-    let dpi_btns_w = downgrade_dpi_preset_btns(&built.dpi_preset_btns);
-    let poll_seg_w = built.poll_seg.downgrade();
-    let sl_adj_w = built.sleep_adj.downgrade();
-    let sl_ro_w = built.sleep_ro.downgrade();
-
-    Rc::new(move |status: &MouseStatus| {
-        if let Some(batt_b) = batt_w.upgrade() {
-            let (bk, bt) =
-                format_razer_battery_badge(Some(status.battery), Some(AccessStatus::ReadWrite), loc);
-            set_badge_state(&batt_b, bk, &bt);
-            batt_b.set_visible(true);
-        }
-
-        let dpi_val = clamp_dpi_u16(status.dpi.x);
-        dpi_s.set(dpi_val);
-        // Save/restore suppression flag so programmatic widget updates never bounce back into state.
-        let prev = sup.replace(true);
-        if let Some(spin) = spin_w.upgrade() {
-            spin.set_value(f64::from(dpi_val));
-        }
-        update_dpi_preset_pills_weak(&dpi_btns_w, dpi_val);
-        if let Ok(rate) = PollingRate::from_hz(status.polling_rate_hz) {
-            poll_s.set(rate);
-            poll_seg_w.set_active(rate);
-        }
-        let sleep_val = clamp_idle_sleep_u16(status.idle_sleep_seconds);
-        sleep_s.set(sleep_val);
-        if let Some(adj) = sl_adj_w.upgrade() {
-            adj.set_value(f64::from(sleep_val));
-        }
-        if let Some(ro) = sl_ro_w.upgrade() {
-            ro.set_text(&format_idle_sleep_label(sleep_val, loc));
-        }
-        sup.set(prev);
-    })
-}
-
-/// Format the read-success toast/feedback copy using the same clamped DPI projected to the UI.
-pub(super) fn format_razer_read_status_feedback(status: &MouseStatus, loc: UiLocale) -> String {
-    format_razer_read_success_copy(
-        clamp_dpi_u16(status.dpi.x),
-        status.polling_rate_hz,
-        status.battery.percent,
-        loc,
-    )
-}
-
-fn build_razer_read_trigger(
-    runtime: &StudioRuntime,
-    coord: &DomainCoordinator,
-    built: &RazerBuiltControls,
-    razer_dev_path: &Rc<RefCell<Option<PathBuf>>>,
-    razer_access: &Rc<Cell<Option<AccessStatus>>>,
-    apply_ui: Rc<dyn Fn(&MouseStatus)>,
-    loc: UiLocale,
-) -> Rc<dyn Fn(bool)> {
-    let rt = runtime.clone();
-    let coord_c = coord.clone();
-    let path_ref = Rc::clone(razer_dev_path);
-    let read_w = built.read_btn.downgrade();
-    let apply_w = built.apply_btn.downgrade();
-    let fb_w = built.feedback.downgrade();
-    let rz_acc_t = Rc::clone(razer_access);
-
-    Rc::new(move |show_toast: bool| {
-        if rt.read_only_mode {
-            return;
-        }
-        let cached_path = path_ref.borrow().clone();
-        if let Some(rb) = read_w.upgrade() {
-            rb.set_sensitive(false);
-        }
-        if let Some(ab) = apply_w.upgrade() {
-            ab.set_sensitive(false);
-        }
-
-        let read_done_w = read_w.clone();
-        let apply_done_w = apply_w.clone();
-        let fb_done_w = fb_w.clone();
-        let coord_done = coord_c.clone();
-        let apply_ui_done = Rc::clone(&apply_ui);
-        let rz_acc_done = Rc::clone(&rz_acc_t);
-        let ro_done = rt.read_only_mode;
-
-        coord_c.spawn_scoped(
-            &rt,
-            async move {
-                tokio::task::spawn_blocking(move || read_razer_status_blocking(cached_path))
-                    .await
-                    .unwrap_or_else(|e| Err(RgbError::Cli(e.to_string())))
-            },
-            move |res| {
-                let writable = is_razer_writable(ro_done, rz_acc_done.get());
-                if let Some(rb) = read_done_w.upgrade() {
-                    rb.set_sensitive(writable);
-                }
-                if let Some(ab) = apply_done_w.upgrade() {
-                    ab.set_sensitive(writable);
-                }
-                match res {
-                    Ok(status) => {
-                        apply_ui_done(&status);
-                        let msg = format_razer_read_status_feedback(&status, loc);
-                        if let Some(fb) = fb_done_w.upgrade() {
-                            fb.set_text(&msg);
-                        }
-                        if show_toast {
-                            coord_done.toast(&msg);
-                        }
-                    }
-                    Err(err) => {
-                        let msg = format_rgb_error_copy(&err, loc);
-                        if let Some(fb) = fb_done_w.upgrade() {
-                            fb.set_text(&msg);
-                        }
-                        if show_toast {
-                            coord_done.toast(&msg);
-                        }
-                    }
-                }
-            },
-        );
-    })
-}
-
-fn wire_apply_razer_button(
-    runtime: &StudioRuntime,
-    coord: &DomainCoordinator,
-    state: &RazerSharedState,
-    built: &RazerBuiltControls,
-    batt_badge: &gtk4::Label,
-    device_refs: RazerDeviceRefs<'_>,
+    battery: &gtk4::Label,
+    target: ControlTarget,
     loc: UiLocale,
 ) {
-    let rt = runtime.clone();
-    let coord_c = coord.clone();
-    let path_ref = Rc::clone(device_refs.dev_path);
-    let d_state = Rc::clone(&state.dpi);
-    let p_state = Rc::clone(&state.polling);
-    let s_state = Rc::clone(&state.sleep_secs);
-    let batt_w = batt_badge.downgrade();
-    let read_w = built.read_btn.downgrade();
-    let fb_w = built.feedback.downgrade();
-    let spin_w = built.dpi_spin.downgrade();
-    let rz_acc_c = Rc::clone(device_refs.access);
+    let ui = Rc::new(Session {
+        runtime: runtime.clone(),
+        coord: coord.clone(),
+        loc,
+        target,
+        history: History::default(),
+        pending: Arc::new(AtomicU64::new(0)),
+        busy: Cell::new(false),
+        read: built.read_btn.downgrade(),
+        apply: built.apply_btn.downgrade(),
+        undo: built.undo_btn.downgrade(),
+        editor: built.editor.downgrade(),
+        feedback: built.feedback.downgrade(),
+        battery: battery.downgrade(),
+        project: project_settings(state, built, loc),
+    });
+    let pending = ui.pending.clone();
+    built.read_btn.connect_unmap(move |_| {
+        pending.fetch_add(1, Ordering::Release);
+    });
+    let read = ui.clone();
+    built
+        .read_btn
+        .connect_clicked(move |btn| read.ask(btn, Request::Read));
 
+    let spin = built.dpi_spin.downgrade();
+    let state = state.clone();
+    let apply = ui.clone();
     built.apply_btn.connect_clicked(move |btn| {
-        if !is_razer_writable(rt.read_only_mode, rz_acc_c.get()) {
-            return;
-        }
-        let dpi_val = if let Some(spin) = spin_w.upgrade() {
-            spin.update();
-            clamp_dpi_i32(spin.value_as_int())
+        let Some(spin) = spin.upgrade() else { return };
+        spin.update();
+        if let Some(request) = apply
+            .history
+            .change(clamp_dpi_i32(spin.value_as_int()), &state)
+        {
+            apply.ask(btn, request);
         } else {
-            clamp_dpi_u16(d_state.get())
-        };
-        d_state.set(dpi_val);
-        let poll_val = p_state.get();
-        let sleep_val = clamp_idle_sleep_u16(s_state.get());
-        let cached_path = path_ref.borrow().clone();
-
-        btn.set_sensitive(false);
-        if let Some(rb) = read_w.upgrade() {
-            rb.set_sensitive(false);
+            apply.message(tr(loc, "设置未变化。", "Settings unchanged."));
         }
-        if let Some(fb) = fb_w.upgrade() {
-            fb.set_text(tr(
-                loc,
-                "正在写入 Razer 鼠标板载参数…",
-                "Applying Razer mouse onboard settings…",
-            ));
+    });
+    built.undo_btn.connect_clicked(move |btn| {
+        if let Some(request) = ui.history.undo() {
+            ui.ask(btn, request);
         }
-
-        let btn_done_w = btn.downgrade();
-        let read_done_w = read_w.clone();
-        let batt_done_w = batt_w.clone();
-        let fb_done_w = fb_w.clone();
-        let coord_done = coord_c.clone();
-        let rz_acc_done = Rc::clone(&rz_acc_c);
-        let ro_done = rt.read_only_mode;
-
-        coord_c.spawn_scoped(
-            &rt,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    apply_razer_settings_blocking(cached_path, dpi_val, poll_val, sleep_val)
-                })
-                .await
-                .unwrap_or_else(|e| Err(RgbError::Cli(e.to_string())))
-            },
-            move |res| {
-                let writable = is_razer_writable(ro_done, rz_acc_done.get());
-                if let Some(ab) = btn_done_w.upgrade() {
-                    ab.set_sensitive(writable);
-                }
-                if let Some(rb) = read_done_w.upgrade() {
-                    rb.set_sensitive(writable);
-                }
-                match res {
-                    Ok(summary) => {
-                        if let Some(batt) = summary.battery
-                            && let Some(batt_b) = batt_done_w.upgrade()
-                        {
-                            let (bk, bt) = format_razer_battery_badge(
-                                Some(batt),
-                                Some(AccessStatus::ReadWrite),
-                                loc,
-                            );
-                            set_badge_state(&batt_b, bk, &bt);
-                            batt_b.set_visible(true);
-                        }
-                        let msg = format_razer_apply_success_copy(
-                            summary.dpi.x,
-                            summary.polling_rate.as_hz(),
-                            summary.idle_sleep_seconds,
-                            loc,
-                        );
-                        if let Some(fb) = fb_done_w.upgrade() {
-                            fb.set_text(&msg);
-                        }
-                        coord_done.toast(&msg);
-                    }
-                    Err(err) => {
-                        let msg = format_rgb_error_copy(&err, loc);
-                        if let Some(fb) = fb_done_w.upgrade() {
-                            fb.set_text(&msg);
-                        }
-                        coord_done.toast(&msg);
-                    }
-                }
-            },
-        );
     });
 }
+
+fn project_settings(
+    state: &RazerSharedState,
+    built: &RazerBuiltControls,
+    loc: UiLocale,
+) -> Box<dyn Fn(MouseSettings)> {
+    let state = state.clone();
+    let spin = built.dpi_spin.downgrade();
+    let presets = downgrade_dpi_preset_btns(&built.dpi_preset_btns);
+    let polling = built.poll_seg.downgrade();
+    let adjustment = built.sleep_adj.downgrade();
+    let readout = built.sleep_ro.downgrade();
+    Box::new(move |values| {
+        let prev = state.suppress_ui.replace(true);
+        state.dpi.set(values.dpi.x);
+        if let Some(spin) = spin.upgrade() {
+            spin.set_value(f64::from(values.dpi.x));
+        }
+        update_dpi_preset_pills_weak(&presets, values.dpi.x);
+        state.polling.set(values.polling);
+        polling.set_active(values.polling);
+        state.sleep_secs.set(values.idle_seconds);
+        if let Some(adj) = adjustment.upgrade() {
+            adj.set_value(f64::from(values.idle_seconds));
+        }
+        if let Some(label) = readout.upgrade() {
+            label.set_text(&format_idle_sleep_label(values.idle_seconds, loc));
+        }
+        state.suppress_ui.set(prev);
+    })
+}
+
+#[cfg(test)]
+mod tests;

@@ -69,9 +69,9 @@
   niridesk-capture region --annotate --copy --save      # 原生磁吸选区截图 + 10 工具矢量标注与脱敏
   niridesk-capture edit /path/to/image.png --copy       # 独立打开原生截图编辑器
   ./tools/niri-render-guard.sh --dry-run --config niri/conf/render-guard.kdl  # 只读预演多卡渲染节点守护
-  niridesk-rgb probe --json                             # 只读枚举主板 ARGB 与 Razer HyperSpeed hidraw 设备
-  niridesk-rgb rgb sync-theme --dry-run                 # 预览将当前 NiriDesk 主题色同步至主板 ARGB
-  niridesk-rgb rgb mode focus --dry-run                 # 预览按桌面场景模式同步灯效（Track 1B）
+  niridesk-rgb probe --json                             # 枚举接口元数据，不发送控制报告
+  niridesk-rgb rgb sync-theme --dry-run                 # 预览将当前 NiriDesk 主题色用于灯效
+  niridesk-rgb rgb mode focus --dry-run                 # 按桌面场景模式预览灯效
   niridesk-ctl record toggle                            # 启停 GPU 硬件屏幕录制 (Super+Shift+R)
   niridesk-ctl record status                            # 查询当前屏幕录制状态
   ```
@@ -128,7 +128,8 @@
   - 防火墙页会区分当前生效和重启后保留的规则。撤销只处理刚才选择的单条变动。自定义规则、无法确认的状态和可能影响远程登录的操作受到保护。若提示结果未知，先刷新再决定是否重试。
   - 镜像页打开时只读本机配置。点击测速才对本页最多 12 个已启用的 HTTPS 镜像直连发送仓库数据库的 `HEAD` 请求。每次最多 4 个并发，单项 3 秒。仅连接经校验的公网解析结果，不使用代理或跟随跳转。受限网络可跳过。结果只反映响应时间，地区选择也只调整列表中已有的地址。保存前可以审阅变动，若主文件或镜像已被改写，请刷新后重新选择。
   - 在「配置」中分别查看虚拟内存和透明大页。想先试用时只改本次启动，确认效果后再单独保存启动设置。两个范围各有撤销记录。若内核缺少相关功能、缓存回收参数使用不同的基准值或有其他服务正在改写，部分预设可能不可用。结果不确定时先刷新，不要连点提交。
-  - 无线外设授权：Studio Domain 6 (`wireless_battery/`) 可通过 Polkit 一键安装仅限定鼠标 HID 接口 (`03/01/02`) 的 `/etc/udev/rules.d/65-niridesk-rgb.rules` 与开启 `BlueZ Experimental = true`。
+  - 无线外设页优先使用已运行服务提供的电量。粗略等级不会换算成精确百分比。需要补充数据时先选设备，再确认查询，设备可能短暂唤醒。若没有控制权限，Studio 不会自动放宽设备权限或重启蓝牙。
+  - 外观页中的主机名与网络校时均可先审阅。临时名称、手写主机名文件或不明确的授时服务只提供状态。调整开机启动不等于立即启动服务。要撤销已核实的上一次改动，请在关闭窗口前操作。
 
 ---
 

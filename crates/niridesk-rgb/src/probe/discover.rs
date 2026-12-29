@@ -1,19 +1,14 @@
-//! Directory enumeration and target lookup over `/sys/class/hidraw/hidraw*`.
-//!
-//! Strictly read-only: queries `O_RDONLY` ioctls only when `query_readonly_ioctl` is enabled
-//! and the current user has read permission on `/dev/hidraw*`. Missing sysfs roots return an
-//! empty device list rather than failing.
+//! Passive bounded hidraw enumeration. Only the canonical system scan can
+//! issue an in-memory control target. Alternate roots are for diagnostics
+//! and fixtures, and never open device nodes or produce live identities.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::target::{ControlTarget, NodeStamp};
 use crate::descriptor::parse_report_descriptor;
-use crate::ene_argb::{ENE_MS_ARGB_PID, ENE_VID};
 use crate::error::RgbError;
-use crate::hidraw::{HID_MAX_DESCRIPTOR_SIZE, HidrawDevice};
-use crate::razer::{
-    RAZER_DA_V3_HYPERSPEED_WIRED_PID, RAZER_DA_V3_HYPERSPEED_WIRELESS_PID, RAZER_VID,
-};
+use crate::hidraw::HID_MAX_DESCRIPTOR_SIZE;
 
 use super::classify::classify_device;
 use super::sysfs::{
@@ -24,80 +19,102 @@ use super::types::{HidrawDeviceInfo, KnownDriver};
 
 /// Discover and inspect all `/sys/class/hidraw/hidraw*` devices strictly read-only.
 pub fn probe_hidraw_devices() -> Result<Vec<HidrawDeviceInfo>, RgbError> {
-    probe_hidraw_devices_from(Path::new("/sys/class/hidraw"), Path::new("/dev"), true)
+    discover(Path::new("/sys/class/hidraw"), Path::new("/dev"), true)
 }
 
-/// Discover hidraw devices from custom sysfs/dev roots (enables deterministic unit testing).
+/// Alternate roots never issue a control target, including when called with
+/// real paths. The former ioctl option is retained for API compatibility but
+/// cannot open devices. Passive discovery has no I/O mode switch.
 pub fn probe_hidraw_devices_from(
     sysfs_root: &Path,
     dev_root: &Path,
-    query_readonly_ioctl: bool,
+    _query_readonly_ioctl: bool,
 ) -> Result<Vec<HidrawDeviceInfo>, RgbError> {
-    if !sysfs_root.exists() {
+    discover(sysfs_root, dev_root, false)
+}
+
+fn discover(
+    sysfs_root: &Path,
+    dev_root: &Path,
+    live: bool,
+) -> Result<Vec<HidrawDeviceInfo>, RgbError> {
+    if !sysfs_root.try_exists()? {
         return Ok(Vec::new());
     }
 
     let mut entries: Vec<(u32, String, PathBuf)> = Vec::new();
-    for entry in fs::read_dir(sysfs_root)? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with("hidraw") {
-            continue;
+    // A truncated scan might show one candidate where multiple controls
+    // exist. Treat enumeration failures and excess entries as indeterminate.
+    for (index, entry) in fs::read_dir(sysfs_root)?.enumerate() {
+        if index >= 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "hidraw discovery exceeded 1024 entries",
+            )
+            .into());
         }
-        let sort_key = name
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(sort_key) = name
             .strip_prefix("hidraw")
             .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(u32::MAX);
+        else {
+            continue;
+        };
+        if name != format!("hidraw{sort_key}") {
+            continue;
+        }
         entries.push((sort_key, name, entry.path()));
     }
     entries.sort_by_key(|(idx, _, _)| *idx);
 
     let mut devices = Vec::with_capacity(entries.len());
     for (_, name, sysfs_path) in entries {
-        devices.push(inspect_single_hidraw(
-            &name,
-            &sysfs_path,
-            dev_root,
-            query_readonly_ioctl,
-        ));
+        devices.push(inspect_single_hidraw(&name, &sysfs_path, dev_root, live));
     }
 
     Ok(devices)
 }
 
-/// Locate the ENE MS-ARGB (`0cf2:7750`) controller endpoint via read-only probe.
-pub fn find_ene_ms_argb_device() -> Result<HidrawDeviceInfo, RgbError> {
-    let devices = probe_hidraw_devices()?;
-    devices
+/// Non-interactive callers cannot disambiguate multiple matching devices.
+/// Never silently route a command to the first node or skip a blocked one.
+pub(super) fn unique_device(
+    devices: Vec<HidrawDeviceInfo>,
+    driver: KnownDriver,
+) -> Result<HidrawDeviceInfo, RgbError> {
+    let mut candidates = devices
         .into_iter()
-        .find(|d| d.driver == KnownDriver::EneMsArgb && d.is_control_interface)
-        .ok_or_else(|| {
-            RgbError::DeviceNotFound(format!(
-                "ENE MS-ARGB ({ENE_VID:04x}:{ENE_MS_ARGB_PID:04x}) not found in /sys/class/hidraw"
-            ))
-        })
+        .filter(|device| device.driver == driver && device.is_control_interface);
+    let only = candidates
+        .next()
+        .ok_or_else(|| RgbError::DeviceNotFound(driver.display_name().into()))?;
+    if candidates.next().is_some() || only.control.is_none() {
+        return Err(RgbError::DeviceNotFound(
+            "Unverified or ambiguous control interface".into(),
+        ));
+    }
+    Ok(only)
 }
 
-/// Locate the Razer DeathAdder V3 HyperSpeed (`1532:00c5` / `1532:00c4`) Feature Report control endpoint.
 pub fn find_razer_control_device() -> Result<HidrawDeviceInfo, RgbError> {
-    let devices = probe_hidraw_devices()?;
-    devices
-        .into_iter()
-        .find(|d| d.driver == KnownDriver::RazerDeathAdderV3HyperSpeed && d.is_control_interface)
-        .ok_or_else(|| {
-            RgbError::DeviceNotFound(format!(
-                "Razer DeathAdder V3 HyperSpeed control interface ({RAZER_VID:04x}:{RAZER_DA_V3_HYPERSPEED_WIRELESS_PID:04x} or {RAZER_DA_V3_HYPERSPEED_WIRED_PID:04x}) not found"
-            ))
-        })
+    unique_device(
+        probe_hidraw_devices()?,
+        KnownDriver::RazerDeathAdderV3HyperSpeed,
+    )
 }
 
-fn inspect_single_hidraw(
+pub(super) fn inspect_single_hidraw(
     hidraw_name: &str,
     sysfs_path: &Path,
     dev_root: &Path,
-    query_readonly_ioctl: bool,
+    live: bool,
 ) -> HidrawDeviceInfo {
     let dev_path = dev_root.join(hidraw_name);
+    let before = live
+        .then(|| NodeStamp::read(sysfs_path, &dev_path))
+        .flatten();
     let device_dir = sysfs_path.join("device");
 
     let uevent_text = read_sysfs_bytes_bounded(&device_dir.join("uevent"), MAX_SYSFS_UEVENT_BYTES)
@@ -135,15 +152,7 @@ fn inspect_single_hidraw(
     )
     .and_then(|bytes| parse_report_descriptor(&bytes).ok());
 
-    // Safe read-only ioctl verification ONLY when current user can open O_RDONLY.
-    let ioctl_info = if query_readonly_ioctl && permissions.readable {
-        HidrawDevice::open_read_only(&dev_path)
-            .ok()
-            .and_then(|h| h.query_read_only_info().ok())
-    } else {
-        None
-    };
-
+    // Passive classification is advisory. Device-node checks are performed separately.
     let (driver, is_control_interface, notes) = classify_device(
         vendor_id,
         product_id,
@@ -152,7 +161,7 @@ fn inspect_single_hidraw(
         &permissions,
     );
 
-    HidrawDeviceInfo {
+    let mut device = HidrawDeviceInfo {
         hidraw_name: hidraw_name.to_string(),
         dev_path,
         sysfs_path: sysfs_path.to_path_buf(),
@@ -172,10 +181,15 @@ fn inspect_single_hidraw(
         interface_subclass,
         interface_protocol,
         permissions,
-        ioctl_info,
+        ioctl_info: None,
+        control: None,
         report_descriptor,
         driver,
         is_control_interface,
         notes,
+    };
+    if let Some(before) = before {
+        device.control = ControlTarget::issue(&device, before);
     }
+    device
 }

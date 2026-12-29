@@ -128,11 +128,7 @@ pub(super) fn read_trimmed(path: &Path) -> Option<String> {
     let bytes = read_sysfs_bytes_bounded(path, MAX_SYSFS_ATTR_BYTES)?;
     let text = std::str::from_utf8(&bytes).ok()?;
     let clean = sanitize_sysfs_text(text);
-    if clean.is_empty() {
-        None
-    } else {
-        Some(clean)
-    }
+    if clean.is_empty() { None } else { Some(clean) }
 }
 
 pub(super) fn read_hex_u8(path: &Path) -> Option<u8> {
@@ -145,7 +141,13 @@ pub(super) fn read_hex_u8(path: &Path) -> Option<u8> {
 }
 
 pub(super) fn inspect_permissions(dev_path: &Path) -> DevicePermissions {
-    let Ok(meta) = fs::metadata(dev_path) else {
+    let Ok(meta) = fs::symlink_metadata(dev_path).and_then(|meta| {
+        if meta.is_symlink() {
+            Err(std::io::ErrorKind::InvalidInput.into())
+        } else {
+            Ok(meta)
+        }
+    }) else {
         return DevicePermissions {
             mode_octal: None,
             has_posix_acl: false,
@@ -167,7 +169,7 @@ pub(super) fn inspect_permissions(dev_path: &Path) -> DevicePermissions {
         let acl_name = c"system.posix_acl_access";
         // SAFETY: `cp` and `acl_name` are valid NUL-terminated C strings; zero-length `getxattr(2)` queries size without writing.
         let acl_len =
-            unsafe { libc::getxattr(cp.as_ptr(), acl_name.as_ptr(), std::ptr::null_mut(), 0) };
+            unsafe { libc::lgetxattr(cp.as_ptr(), acl_name.as_ptr(), std::ptr::null_mut(), 0) };
         (r, w, acl_len > 0)
     } else {
         (false, false, false)

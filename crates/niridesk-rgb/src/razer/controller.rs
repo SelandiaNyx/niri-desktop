@@ -17,7 +17,7 @@ use super::commands::{
 use super::protocol::{
     BatteryStatus, DpiPair, DpiStages, LowBatteryThreshold, MouseStatus, PollingRate,
     RAZER_ARGS_LEN, RAZER_DEFAULT_BUSY_RETRY_WAIT, RAZER_DEFAULT_MAX_BUSY_RETRIES,
-    RAZER_DEFAULT_WAIT, RAZER_HIDRAW_BUF_LEN, RAZER_REPORT_LEN, RAZER_VARSTORE, RazerReport,
+    RAZER_DEFAULT_WAIT, RAZER_HIDRAW_BUF_LEN, RAZER_NOSTORE, RAZER_VARSTORE, RazerReport,
     RazerStatus,
 };
 
@@ -65,7 +65,9 @@ impl<T: HidTransport> RazerMouseController<T> {
     pub fn transact(&mut self, request: &RazerReport) -> Result<RazerReport, RgbError> {
         let tx_buf = request.to_hidraw_buffer();
         let sent = self.transport.send_feature_report(&tx_buf)?;
-        if sent < RAZER_REPORT_LEN {
+        // Linux usbhid counts the leading zero byte even for unnumbered
+        // reports. A 90-byte transfer would omit the final payload byte.
+        if sent != RAZER_HIDRAW_BUF_LEN {
             return Err(RgbError::ShortTransfer {
                 expected: RAZER_HIDRAW_BUF_LEN,
                 actual: sent,
@@ -80,7 +82,7 @@ impl<T: HidTransport> RazerMouseController<T> {
             let mut rx_buf = [0u8; RAZER_HIDRAW_BUF_LEN];
             rx_buf[0] = 0x00; // Report ID 0x00 for unnumbered feature report
             let received = self.transport.get_feature_report(&mut rx_buf)?;
-            if received < RAZER_REPORT_LEN {
+            if received != RAZER_HIDRAW_BUF_LEN {
                 return Err(RgbError::ShortTransfer {
                     expected: RAZER_HIDRAW_BUF_LEN,
                     actual: received,
@@ -88,6 +90,14 @@ impl<T: HidTransport> RazerMouseController<T> {
             }
 
             let resp = RazerReport::from_hidraw_buffer(&rx_buf);
+            if rx_buf[0] != 0
+                || resp.protocol_type != request.protocol_type
+                || resp.remaining_packets != 0
+            {
+                return Err(RgbError::RazerMalformedResponse(
+                    "unexpected report ID, protocol or continuation".into(),
+                ));
+            }
             match resp.status_enum() {
                 RazerStatus::Busy => {
                     if attempt == self.max_busy_retries {
@@ -156,15 +166,15 @@ impl<T: HidTransport> RazerMouseController<T> {
         })
     }
 
-    /// Read current DPI X/Y (`0x04/0x85`, `VARSTORE`).
+    /// Read current DPI X/Y (`0x04/0x85`, `NOSTORE`).
     pub fn get_dpi(&mut self) -> Result<DpiPair, RgbError> {
-        let resp = self.transact(&cmd_get_dpi(RAZER_VARSTORE))?;
+        let resp = self.transact(&cmd_get_dpi(RAZER_NOSTORE))?;
         parse_dpi(&resp)
     }
 
-    /// Set DPI X/Y (`0x04/0x05`, `VARSTORE`, `100..=26000`).
+    /// Set DPI X/Y (`0x04/0x05`, `NOSTORE`, `100..=26000`).
     pub fn set_dpi(&mut self, dpi: DpiPair) -> Result<DpiPair, RgbError> {
-        let req = cmd_set_dpi(RAZER_VARSTORE, dpi)?;
+        let req = cmd_set_dpi(RAZER_NOSTORE, dpi)?;
         let _ = self.transact(&req)?;
         Ok(dpi)
     }

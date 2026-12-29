@@ -144,42 +144,11 @@ fn parse_ini_section_map(raw: &str, target_section: &str) -> BTreeMap<String, St
 fn probe_battery_in(
     power_supply_root: &Path,
 ) -> (Option<String>, Option<u8>, Option<String>, bool, Option<u8>) {
-    let Ok(entries) = fs::read_dir(power_supply_root) else {
+    let Some(battery) = super::supply::primary(power_supply_root) else {
         return (None, None, None, false, None);
     };
-    let mut candidates: Vec<(String, PathBuf)> = entries
-        .flatten()
-        .filter_map(|e| {
-            let path = e.path();
-            if !path.is_dir() {
-                return None;
-            }
-            let name = e.file_name().to_str()?.to_string();
-            let ptype = read_trimmed_file(&path.join("type"))?;
-            if !ptype.eq_ignore_ascii_case("battery") {
-                return None;
-            }
-            // Skip peripheral HID device batteries (`scope == "Device"`) when scanning system battery.
-            if read_trimmed_file(&path.join("scope"))
-                .is_some_and(|s| s.eq_ignore_ascii_case("device"))
-            {
-                return None;
-            }
-            Some((name, path))
-        })
-        .collect();
-
-    // Prioritize `BAT*` primary laptop batteries before arbitrary ACPI battery names.
-    candidates.sort_by(|a, b| {
-        (!a.0.starts_with("BAT"))
-            .cmp(&(!b.0.starts_with("BAT")))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-
-    let Some((bat_name, bat_dir)) = candidates.into_iter().next() else {
-        return (None, None, None, false, None);
-    };
-
+    let bat_dir = battery.path();
+    let bat_name = battery.name.clone();
     let percent = read_u64_file(&bat_dir.join("capacity")).map(|v| v.min(100) as u8);
     let status = read_trimmed_file(&bat_dir.join("status"))
         .map(|s| strip_bidi_and_control(&s))

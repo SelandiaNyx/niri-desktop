@@ -1,5 +1,4 @@
-//! Linux kernel `/sys/class/power_supply/*` peripheral battery scanner and
-//! unreported 2.4GHz wireless USB receiver detector (`/sys/bus/usb/devices/*`).
+//! Passive USB metadata for the unreported 2.4GHz wireless USB receiver detector (`/sys/bus/usb/devices/*`).
 //!
 //! Strictly read-only sysfs traversal; excludes hubs, Bluetooth adapters, webcams, storage,
 //! and motherboard ARGB controllers.
@@ -8,16 +7,14 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::deep_kernel::read_trimmed_file;
-use crate::hardware_control::validate_usb_hex_id;
 use super::types::{
-    EXCLUDED_MOTHERBOARD_VID_PIDS, KNOWN_WIRELESS_PERIPHERAL_VENDORS,
-    PERIPHERAL_POWER_SUPPLY_PREFIXES, SYSFS_POWER_SUPPLY_ROOT, SYSFS_USB_DEVICES_ROOT,
+    EXCLUDED_MOTHERBOARD_VID_PIDS, KNOWN_WIRELESS_PERIPHERAL_VENDORS, SYSFS_USB_DEVICES_ROOT,
     UnreportedWirelessPeripheral, WIRELESS_PRODUCT_KEYWORDS, WirelessBatteryDevice,
-    WirelessBatterySource, WirelessChargingState, WirelessDeviceKind, compose_vendor_model_name,
-    extract_embedded_mac, extract_vid_pid_from_uevent, infer_device_kind_from_text,
+    WirelessDeviceKind, compose_vendor_model_name, infer_device_kind_from_text,
     is_bidi_format_char, is_generic_device_name, normalize_device_name,
 };
+use crate::deep_kernel::read_trimmed_file;
+use crate::hardware_control::validate_usb_hex_id;
 
 const MAX_SYSFS_SCAN_ENTRIES: usize = 1024;
 const MAX_USB_IFACE_SCAN_ENTRIES: usize = 256;
@@ -35,143 +32,7 @@ fn is_safe_sysfs_name(name: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Source 2: Linux Kernel `/sys/class/power_supply/*`
-// ---------------------------------------------------------------------------
-
-/// Map Linux kernel `power_supply/*/capacity_level` strings to coarse battery percentages.
-pub fn parse_sysfs_capacity_level(level: &str) -> Option<u8> {
-    match level.trim().to_ascii_lowercase().as_str() {
-        "full" => Some(100),
-        "high" => Some(75),
-        "normal" => Some(50),
-        "low" => Some(20),
-        "critical" => Some(5),
-        _ => None,
-    }
-}
-
-/// Map Linux kernel `power_supply/*/status` strings to [`WirelessChargingState`].
-pub fn parse_sysfs_charging_status(status: &str) -> WirelessChargingState {
-    match status.trim().to_ascii_lowercase().as_str() {
-        "charging" => WirelessChargingState::Charging,
-        "discharging" => WirelessChargingState::Discharging,
-        "full" => WirelessChargingState::Full,
-        "not charging" | "not_charging" | "notcharging" => WirelessChargingState::NotCharging,
-        _ => WirelessChargingState::Unknown,
-    }
-}
-
-fn is_known_peripheral_power_supply_name(entry_name: &str) -> bool {
-    let lower = entry_name.to_ascii_lowercase();
-    PERIPHERAL_POWER_SUPPLY_PREFIXES
-        .iter()
-        .any(|prefix| lower.starts_with(prefix))
-}
-
-/// Probe peripheral batteries under a `/sys/class/power_supply` root directory.
-///
-/// Filters to `type == "Battery"` entries that either report `scope == "Device"` or match a
-/// well-known HID/peripheral kernel power-supply prefix (`hidpp_battery_*`, `ps-controller-battery-*`,
-/// `hid-*`, `nintendo_switch_*`, `wacom_battery_*`, `xbox*`, `dualshock*`, `dualsense*`,
-/// `corsair*`, `steelseries*`, `logitech*`), keeping primary laptop `BAT*` supplies excluded.
-pub fn probe_sysfs_peripheral_batteries_in(root: &Path) -> Vec<WirelessBatteryDevice> {
-    let Ok(entries) = fs::read_dir(root) else {
-        return Vec::new();
-    };
-
-    let mut dirs: Vec<(String, PathBuf)> = entries
-        .flatten()
-        .take(MAX_SYSFS_SCAN_ENTRIES)
-        .filter_map(|e| {
-            let name = e.file_name().to_str()?.to_string();
-            if !is_safe_sysfs_name(&name) {
-                return None;
-            }
-            Some((name, e.path()))
-        })
-        .collect();
-    dirs.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut out = Vec::new();
-    for (entry_name, dir) in dirs {
-        let Some(supply_type) = read_trimmed_file(&dir.join("type")) else {
-            continue;
-        };
-        if !supply_type.eq_ignore_ascii_case("Battery") {
-            continue;
-        }
-        if read_trimmed_file(&dir.join("present")).as_deref() == Some("0") {
-            continue;
-        }
-
-        let scope = read_trimmed_file(&dir.join("scope"));
-        let is_device_scope = scope
-            .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case("Device"));
-        if !is_device_scope && !is_known_peripheral_power_supply_name(&entry_name) {
-            continue;
-        }
-
-        let percent = read_trimmed_file(&dir.join("capacity"))
-            .and_then(|s| s.parse::<u16>().ok())
-            .map(|v| v.min(100) as u8)
-            .or_else(|| {
-                read_trimmed_file(&dir.join("capacity_level"))
-                    .and_then(|lvl| parse_sysfs_capacity_level(&lvl))
-            });
-
-        let charging_state = read_trimmed_file(&dir.join("status"))
-            .map(|s| parse_sysfs_charging_status(&s))
-            .unwrap_or(WirelessChargingState::Unknown);
-
-        let manufacturer = read_trimmed_file(&dir.join("manufacturer")).unwrap_or_default();
-        let model_name = read_trimmed_file(&dir.join("model_name")).unwrap_or_default();
-        let serial_number = read_trimmed_file(&dir.join("serial_number")).unwrap_or_default();
-
-        let uevent_text = crate::fs_safe::read_string_bounded_strict(
-            &dir.join("device/uevent"),
-            64 * 1024,
-            false,
-        )
-        .unwrap_or_default();
-        let vid_pid = extract_vid_pid_from_uevent(&uevent_text);
-        let mac_address = extract_embedded_mac(&serial_number)
-            .or_else(|| extract_embedded_mac(&entry_name))
-            .or_else(|| {
-                uevent_text
-                    .lines()
-                    .find_map(|l| l.strip_prefix("HID_UNIQ="))
-                    .and_then(extract_embedded_mac)
-            });
-
-        let name = compose_vendor_model_name(&manufacturer, &model_name, &entry_name, &entry_name);
-        let kind = infer_device_kind_from_text(&format!("{entry_name} {name}"));
-
-        out.push(WirelessBatteryDevice {
-            id: format!("sysfs:{entry_name}"),
-            name,
-            kind,
-            source: WirelessBatterySource::SysfsPowerSupply,
-            percent,
-            charging_state,
-            needs_udev_permission: false,
-            dev_path: Some(dir.to_string_lossy().into_owned()),
-            vid_pid,
-            mac_address,
-        });
-    }
-
-    out
-}
-
-/// Probe live kernel peripheral batteries under `/sys/class/power_supply`.
-pub fn probe_sysfs_peripheral_batteries() -> Vec<WirelessBatteryDevice> {
-    probe_sysfs_peripheral_batteries_in(Path::new(SYSFS_POWER_SUPPLY_ROOT))
-}
-
-
-// ---------------------------------------------------------------------------
-// Source 5: Unreported 2.4GHz Wireless Peripheral Detection
+// Unreported 2.4GHz Wireless Peripheral Detection
 // ---------------------------------------------------------------------------
 
 fn usb_device_has_excluded_class(usb_root: &Path, sysfs_id: &str, dev_dir: &Path) -> bool {
@@ -180,10 +41,7 @@ fn usb_device_has_excluded_class(usb_root: &Path, sysfs_id: &str, dev_dir: &Path
         .to_ascii_lowercase();
     // Skip Hubs (09), Mass Storage (08), Video/Webcams (0e), Wireless/Bluetooth adapters (e0),
     // Printers (07), and Smart Cards (0b).
-    if matches!(
-        dev_class.as_str(),
-        "09" | "08" | "0e" | "e0" | "07" | "0b"
-    ) {
+    if matches!(dev_class.as_str(), "09" | "08" | "0e" | "e0" | "07" | "0b") {
         return true;
     }
 
@@ -361,4 +219,3 @@ pub fn scan_unreported_wireless_usb(
 ) -> Vec<UnreportedWirelessPeripheral> {
     scan_unreported_wireless_usb_in(Path::new(SYSFS_USB_DEVICES_ROOT), reported_devices)
 }
-

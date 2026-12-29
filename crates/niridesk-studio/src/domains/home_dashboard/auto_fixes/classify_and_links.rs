@@ -2,8 +2,8 @@
 //! summaries, and single-language remediation copy tables (zero GTK dependency).
 //!
 //! - **Owns**: `HomeFix`, `classify_audit_fix`, `deep_link_for_audit_item`, `deep_link_for_layer`,
-//!   `deep_link_destination_label`, `resolve_health_jump_targets`, `fix_copy`, `WirelessHomeFix`,
-//!   `wireless_fix_copy`, `PacnewAttentionSummary`, `summarize_pacnew_report`,
+//!   `deep_link_destination_label`, `resolve_health_jump_targets`, `fix_copy`,
+//!   `PacnewAttentionSummary`, `summarize_pacnew_report`,
 //!   `format_pacnew_attention_copy`, and `sanitize_copy`.
 //! - **Does NOT own**: GTK widget layout (`health_render.rs`, `autofix_strips.rs`) or Polkit calls.
 //! - **Fault-isolation & safety boundaries**: Matching uses stable machine-formatted English tokens
@@ -197,18 +197,16 @@ pub const fn deep_link_for_layer(layer_index: u8) -> (StudioTab, &'static str) {
 }
 
 /// Human-friendly destination tooltip for any `(StudioTab, card_id)` deep-link target.
-pub fn deep_link_destination_label(
-    tab: StudioTab,
-    card_id: &str,
-    loc: UiLocale,
-) -> &'static str {
+pub fn deep_link_destination_label(tab: StudioTab, card_id: &str, loc: UiLocale) -> &'static str {
     match (tab, card_id, loc) {
         (StudioTab::ConfigsAudit, "configs-editor", UiLocale::ZhCn) => "前往全系统配置编辑器",
         (StudioTab::ConfigsAudit, "configs-editor", UiLocale::EnUs) => "Open Config Editor",
         (StudioTab::ConfigsAudit, "pacnew-resolver", UiLocale::ZhCn) => "前往 Pacnew 治理",
         (StudioTab::ConfigsAudit, "pacnew-resolver", UiLocale::EnUs) => "Open .pacnew Resolver",
         (StudioTab::ConfigsAudit, "kernel-tunables", UiLocale::ZhCn) => "查看内存与透明大页",
-        (StudioTab::ConfigsAudit, "kernel-tunables", UiLocale::EnUs) => "View memory and huge pages",
+        (StudioTab::ConfigsAudit, "kernel-tunables", UiLocale::EnUs) => {
+            "View memory and huge pages"
+        }
         (StudioTab::ConfigsAudit, "configs-user-env", UiLocale::ZhCn) => "前往会话环境变量",
         (StudioTab::ConfigsAudit, "configs-user-env", UiLocale::EnUs) => "Open Session Env",
         (StudioTab::ConfigsAudit, "system-audit", UiLocale::ZhCn) => "前往七层健康诊断",
@@ -220,7 +218,9 @@ pub fn deep_link_destination_label(
             "Open CPU Scheduler & Boost"
         }
         (StudioTab::PerformanceGaming, "perf-gpu-routing", UiLocale::ZhCn) => "前往应用显卡路由",
-        (StudioTab::PerformanceGaming, "perf-gpu-routing", UiLocale::EnUs) => "Open App GPU Routing",
+        (StudioTab::PerformanceGaming, "perf-gpu-routing", UiLocale::EnUs) => {
+            "Open App GPU Routing"
+        }
         (StudioTab::AudioCapture, "audio-input-quantum", UiLocale::ZhCn) => {
             "前往采样缓冲与防爆音护盾"
         }
@@ -243,7 +243,9 @@ pub fn deep_link_destination_label(
         (StudioTab::Appearance, "appearance-timezone", UiLocale::EnUs) => {
             "Open System Identity & Timezone"
         }
-        (StudioTab::StorageServices, "storage-zram-maint", UiLocale::ZhCn) => "前往 ZRAM 与系统维护",
+        (StudioTab::StorageServices, "storage-zram-maint", UiLocale::ZhCn) => {
+            "前往 ZRAM 与系统维护"
+        }
         (StudioTab::StorageServices, "storage-zram-maint", UiLocale::EnUs) => {
             "Open ZRAM & Maintenance"
         }
@@ -328,49 +330,6 @@ pub const fn fix_copy(
     }
 }
 
-/// One-click wireless battery readiness fixes surfaced in the Home health area.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum WirelessHomeFix {
-    /// Install universal `/etc/udev/rules.d/65-niridesk-rgb.rules` `uaccess` rule via Polkit.
-    PeripheralUdevAccess,
-    /// Enable `[General] Experimental = true` in `/etc/bluetooth/main.conf` via Polkit.
-    BluezBatteryReporting,
-}
-
-/// Pure single-language copy for wireless battery readiness fixes:
-/// `(confirm heading, confirm body, accept label, success toast)`.
-pub const fn wireless_fix_copy(
-    fix: WirelessHomeFix,
-    loc: UiLocale,
-) -> (&'static str, &'static str, &'static str, &'static str) {
-    match (fix, loc) {
-        (WirelessHomeFix::PeripheralUdevAccess, UiLocale::ZhCn) => (
-            "一键修复外设电量读取权限",
-            "将通过 Polkit 安装通用规则 /etc/udev/rules.d/65-niridesk-rgb.rules 并刷新外设权限（修改前会自动备份原有规则），使当前桌面会话可只读读取无线外设电量。",
-            "授权并修复",
-            "已修复外设电量权限，正在刷新电池读数。",
-        ),
-        (WirelessHomeFix::PeripheralUdevAccess, UiLocale::EnUs) => (
-            "Fix Peripheral Battery Read Access",
-            "Installs universal /etc/udev/rules.d/65-niridesk-rgb.rules via Polkit (backing up any existing file first) and reloads udev rules so your session can read wireless device batteries.",
-            "Authorize & Fix",
-            "Peripheral battery permissions fixed; refreshing readings.",
-        ),
-        (WirelessHomeFix::BluezBatteryReporting, UiLocale::ZhCn) => (
-            "一键开启蓝牙电量报告",
-            "将通过 Polkit 备份并更新 /etc/bluetooth/main.conf 以开启 BlueZ 实验协议并重启 bluetooth.service，期间已连接的蓝牙外设可能短时重连。",
-            "授权并开启",
-            "已开启蓝牙电量报告，正在刷新外设状态。",
-        ),
-        (WirelessHomeFix::BluezBatteryReporting, UiLocale::EnUs) => (
-            "Enable Bluetooth Battery Reporting",
-            "Backs up and updates /etc/bluetooth/main.conf via Polkit to enable BlueZ Experimental battery reporting and restarts bluetooth.service. Active Bluetooth devices may briefly reconnect.",
-            "Authorize & Enable",
-            "Bluetooth battery reporting enabled; refreshing status.",
-        ),
-    }
-}
-
 /// Actionable summary for pending `.pacnew` / `.pacsave` residuals under `/etc`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PacnewAttentionSummary {
@@ -421,7 +380,7 @@ pub fn format_pacnew_attention_copy(
 ) -> (String, String) {
     let badge = match loc {
         UiLocale::ZhCn => format!("{} 个候选文件", summary.total_count),
-        UiLocale::EnUs if summary.total_count==1 => "1 candidate".into(),
+        UiLocale::EnUs if summary.total_count == 1 => "1 candidate".into(),
         UiLocale::EnUs => format!("{} candidates", summary.total_count),
     };
     let desc = match (loc, summary.pacnew_count, summary.pacsave_count) {

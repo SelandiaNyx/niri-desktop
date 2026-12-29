@@ -9,6 +9,8 @@
 //!   required by `runtime::mod` and domain view builders; no GTK widget strong
 //!   references are stored here.
 
+mod identity;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -87,6 +89,8 @@ pub struct StudioRuntime {
     pub theme_state: Rc<RefCell<ActiveThemeConfig>>,
     /// Keep a checked reverse action across card rebuilds in this window.
     /// No host metadata or authorization token is persisted to user JSON.
+    pub(crate) hostname_history: Rc<identity::HostHistory>,
+    pub(crate) time_sync_history: Rc<identity::ClockHistory>,
     pub(crate) timezone_changing: Rc<std::cell::Cell<bool>>,
     pub(crate) timezone_undo: Rc<RefCell<Option<(niridesk_sys::SystemTimezone, String)>>>,
     pub(super) services: Arc<StudioServices>,
@@ -119,6 +123,8 @@ impl PreparedStudio {
             std::mem::take(&mut self.initial.desktop_index),
         );
         let runtime = StudioRuntime {
+            hostname_history: Rc::default(),
+            time_sync_history: Rc::default(),
             timezone_changing: Rc::default(),
             timezone_undo: Rc::default(),
             applications,

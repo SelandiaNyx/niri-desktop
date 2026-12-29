@@ -4,7 +4,7 @@
 //!   snapshot query, and best-effort `PowerProfilesClient` D-Bus fallback when `niridesk-shell` is
 //!   offline.
 //! - **Explicitly does NOT own**: Mode definitions (`profiles.rs`), snapshot file primitives
-//!   (`planner_io.rs`), or `niridesk-rgb` CLI spawning (`rgb_sync.rs`).
+//!   (`planner_io.rs`), or hardware lighting. Applying and undoing modes never opens HID.
 //! - **Fault-isolation boundary**: Every IPC/D-Bus call is bounded by `600ms`; missing daemons or
 //!   PPD services emit non-fatal notes in `DesktopModeOutcome::warnings` without failing.
 
@@ -20,8 +20,6 @@ use super::planner_io::{
 use super::profiles::{
     DESKTOP_MODE_SNAPSHOT_FILENAME, DesktopModeOutcome, DesktopModeProfile, DesktopModeSnapshot,
 };
-#[cfg(not(test))]
-use super::rgb_sync::sync_rgb_for_desktop_mode_best_effort;
 use crate::apps_and_store::{MigratedNightLightState, MigratedPerformanceState};
 use crate::db::state_root_dir;
 use crate::dbus_services::PowerProfilesClient;
@@ -57,13 +55,11 @@ async fn query_ppd_profile_best_effort() -> Option<String> {
 async fn set_ppd_profile_best_effort(profile: &str, warnings: &mut Vec<String>) {
     match tokio::time::timeout(IPC_CALL_TIMEOUT, PowerProfilesClient::connect_system()).await {
         Ok(Ok(client)) => {
-            if let Err(err) = tokio::time::timeout(
-                IPC_CALL_TIMEOUT,
-                client.set_active_profile(profile),
-            )
-            .await
-            .map_err(|_| "timeout".to_string())
-            .and_then(|r| r.map_err(|e| e.to_string()))
+            if let Err(err) =
+                tokio::time::timeout(IPC_CALL_TIMEOUT, client.set_active_profile(profile))
+                    .await
+                    .map_err(|_| "timeout".to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()))
             {
                 warnings.push(format!("power profile '{profile}' skipped: {err}"));
             }
@@ -161,8 +157,6 @@ pub async fn apply_desktop_mode(
         let sync_warn = tokio::task::spawn_blocking(move || {
             let mut w = Vec::new();
             sync_state_files_for_target(&dir_c, &target, &mut w);
-            #[cfg(not(test))]
-            let _ = sync_rgb_for_desktop_mode_best_effort(mode.as_slug());
             w
         })
         .await
@@ -181,7 +175,9 @@ pub async fn apply_desktop_mode(
 
 /// Deterministically restore every toggle recorded in `desktop-mode-snapshot.json` and clear the
 /// snapshot file (1-click Undo).
-pub async fn restore_previous_desktop_mode(socket_path: &Path) -> Result<DesktopModeOutcome, String> {
+pub async fn restore_previous_desktop_mode(
+    socket_path: &Path,
+) -> Result<DesktopModeOutcome, String> {
     let state_dir = state_root_dir();
     let snap_path = state_dir.join(DESKTOP_MODE_SNAPSHOT_FILENAME);
     let mut warnings = Vec::new();
@@ -244,8 +240,6 @@ pub async fn restore_previous_desktop_mode(socket_path: &Path) -> Result<Desktop
         if let Err(err) = clear_desktop_mode_snapshot_at(&p_clear) {
             w.push(format!("failed clearing desktop-mode-snapshot.json: {err}"));
         }
-        #[cfg(not(test))]
-        let _ = sync_rgb_for_desktop_mode_best_effort("undo");
         w
     })
     .await

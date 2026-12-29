@@ -31,6 +31,7 @@ fn wireless_battery_pill_visibility_severity_tooltip_and_4edge_reflow() {
         source: WirelessBatterySource::RazerHidraw,
         percent: Some(82),
         charging_state: WirelessChargingState::Charging,
+        level: None,
         needs_udev_permission: false,
         dev_path: Some("/dev/hidraw3".to_string()),
         vid_pid: Some("1532:00b2".to_string()),
@@ -43,6 +44,7 @@ fn wireless_battery_pill_visibility_severity_tooltip_and_4edge_reflow() {
         source: WirelessBatterySource::BluezBattery1,
         percent: Some(18),
         charging_state: WirelessChargingState::Discharging,
+        level: None,
         needs_udev_permission: false,
         dev_path: None,
         vid_pid: None,
@@ -55,6 +57,7 @@ fn wireless_battery_pill_visibility_severity_tooltip_and_4edge_reflow() {
         source: WirelessBatterySource::UPower,
         percent: Some(9),
         charging_state: WirelessChargingState::Discharging,
+        level: None,
         needs_udev_permission: false,
         dev_path: None,
         vid_pid: None,
@@ -67,6 +70,7 @@ fn wireless_battery_pill_visibility_severity_tooltip_and_4edge_reflow() {
         source: WirelessBatterySource::RazerHidraw,
         percent: None,
         charging_state: WirelessChargingState::Unknown,
+        level: None,
         needs_udev_permission: true,
         dev_path: Some("/dev/hidraw4".to_string()),
         vid_pid: Some("1532:00b3".to_string()),
@@ -109,6 +113,15 @@ fn wireless_battery_pill_visibility_severity_tooltip_and_4edge_reflow() {
         Ok(())
     );
 
+    let coarse = WirelessBatteryDevice {
+        name: "HID".into(), level: Some(niridesk_sys::WirelessBatteryLevel::Critical),
+        percent: None, ..charging_mouse.clone()
+    };
+    let coarse_summary = summarize_rail_wireless_battery(std::slice::from_ref(&coarse), UiLocale::EnUs).unwrap();
+    assert_eq!(coarse_summary.label_text, "Critical");
+    assert_eq!(coarse_summary.severity, WirelessPillSeverity::Critical);
+    assert!(!coarse_summary.tooltip.contains('%'));
+
     let perm_zh =
         summarize_rail_wireless_battery(std::slice::from_ref(&perm_mouse), UiLocale::ZhCn).unwrap();
     assert_eq!(perm_zh.label_text, "!");
@@ -116,7 +129,7 @@ fn wireless_battery_pill_visibility_severity_tooltip_and_4edge_reflow() {
     assert!(
         perm_zh
             .tooltip
-            .contains("需要外设读取权限（右键前往一键授权）")
+            .contains("当前会话无法读取（右键查看详情）")
     );
     assert_eq!(
         validate_single_language_copy(UiLocale::ZhCn, &perm_zh.tooltip),
@@ -157,6 +170,7 @@ fn wireless_battery_pill_visibility_severity_tooltip_and_4edge_reflow() {
                 source: WirelessBatterySource::UPower,
                 percent: Some(10),
                 charging_state: WirelessChargingState::Discharging,
+                level: None,
                 needs_udev_permission: false,
                 dev_path: None,
                 vid_pid: None,

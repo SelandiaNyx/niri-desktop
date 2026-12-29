@@ -3,7 +3,7 @@
 //!
 //! - `mod.rs`: Card shell, shared renderer slot aliases (`BtUiRenderer*`), `render_bt_ui`, and
 //!   `connect_destroy` cleanup.
-//! - `bluez_experimental`: BlueZ Experimental battery reporting toggle + Polkit restart flow.
+//! - `bluez_experimental`: Passive battery navigation.
 //! - `adapter_controls`: Manual refresh, map/unmap/destroy discovery polling timer, power switch & scan.
 //! - `device_rows`: Per-device list rows with battery pills, Connect/Disconnect, Pair & Forget.
 //! - **Does NOT own**: Wi-Fi/NICs (`wifi_interfaces/`), VPN/Proxy/Hosts (`vpn_proxy_hosts/`),
@@ -127,13 +127,7 @@ pub(super) fn build_bluetooth_card(
             .is_some_and(|a| a.discovering),
     ));
 
-    let bluez_exp_list = bluez_experimental::build_and_wire_bluez_experimental_row(
-        runtime,
-        coord,
-        &render_bt_weak,
-        loc,
-    );
-    bt_body.append(&bluez_exp_list);
+    bt_body.append(&bluez_experimental::battery_link(coord, loc));
     bt_body.append(&bt_devices_box);
 
     let render_bt_ui: BtUiRenderer = {
@@ -166,8 +160,10 @@ pub(super) fn build_bluetooth_card(
                         tr(loc, "蓝牙适配器已关闭", "Adapter Off"),
                     );
                 }
-                let safe_addr =
-                    adapter_controls::sanitize_bluez_text(&ad.address, adapter_controls::BLUEZ_ADDR_MAX_CHARS);
+                let safe_addr = adapter_controls::sanitize_bluez_text(
+                    &ad.address,
+                    adapter_controls::BLUEZ_ADDR_MAX_CHARS,
+                );
                 bt_badge.set_tooltip_text(if safe_addr.is_empty() {
                     None
                 } else {

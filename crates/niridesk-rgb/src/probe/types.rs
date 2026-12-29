@@ -41,7 +41,7 @@ impl KnownDriver {
 
     pub const fn display_name(self) -> &'static str {
         match self {
-            Self::EneMsArgb => "ENE MS-ARGB Motherboard Controller",
+            Self::EneMsArgb => "ENE USB lighting candidate (preview only)",
             Self::RazerDeathAdderV3HyperSpeed => "Razer DeathAdder V3 HyperSpeed",
             Self::MaxsunCompanionHid => "Maxsun Companion USB_HID (Read-Only Documented)",
             Self::Unknown => "Unmatched HID Device",
@@ -57,7 +57,7 @@ pub enum AccessStatus {
     ReadWrite,
     /// Current user has read-only access.
     ReadOnly,
-    /// Root-only device node (`0600` without matching ACL); requires a udev `uaccess` rule.
+    /// Device inaccessible to the current user. Retain the serialized variant for compatibility.
     RootOnlyNeedsUdev,
     /// `/dev/hidraw*` node does not exist.
     MissingNode,
@@ -99,5 +99,9 @@ pub struct HidrawDeviceInfo {
     pub report_descriptor: Option<ParsedReportDescriptor>,
     pub driver: KnownDriver,
     pub is_control_interface: bool,
+    /// A live local identity cannot be reconstructed from JSON or fixture roots.
+    /// An interface classification alone is insufficient to authorize hardware I/O.
+    #[serde(skip)]
+    pub control: Option<super::ControlTarget>,
     pub notes: Option<String>,
 }

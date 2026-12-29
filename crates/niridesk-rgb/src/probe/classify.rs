@@ -4,8 +4,8 @@
 //! with `is_control_interface = false`; documented read-only companion devices are never marked
 //! writable control interfaces.
 
-use crate::descriptor::ParsedReportDescriptor;
-use crate::ene_argb::{ENE_MS_ARGB_PID, ENE_REPORT_ID, ENE_USAGE_PAGE, ENE_VID};
+use crate::descriptor::{HidReportKind, ParsedReportDescriptor};
+use crate::ene_argb::{ENE_MS_ARGB_PID, ENE_PAYLOAD_LEN, ENE_REPORT_ID, ENE_USAGE_PAGE, ENE_VID};
 use crate::razer::{
     RAZER_DA_V3_HYPERSPEED_WIRED_PID, RAZER_DA_V3_HYPERSPEED_WIRELESS_PID, RAZER_REPORT_LEN,
     RAZER_VID,
@@ -26,21 +26,32 @@ pub fn classify_device(
     match (vendor_id, product_id) {
         (ENE_VID, ENE_MS_ARGB_PID) => {
             let has_ec_desc = descriptor.is_some_and(|d| {
-                d.has_usage_page(ENE_USAGE_PAGE)
-                    && d.reports.iter().any(|r| r.report_id == ENE_REPORT_ID)
+                d.uses_numbered_reports
+                    && d.find_report(ENE_REPORT_ID, HidReportKind::Output)
+                        .is_some_and(|report| {
+                            report.numbered
+                                && report.usage_pages.as_slice() == [ENE_USAGE_PAGE]
+                                && report.bit_length as usize == ENE_PAYLOAD_LEN * 8
+                        })
             });
-            let is_ctrl = has_ec_desc || interface_number == Some(1);
             let note = if has_ec_desc {
-                "Verified ENE MS-ARGB vendor usage page 0xFF72 / Report ID 0xEC (64B payload + 1B ID = 65B wire)".to_string()
+                "Preview only. Shared ENE product ID with usage page 0xFF72 / Report ID 0xEC (64B payload + 1B ID = 65B wire)".to_string()
             } else {
-                "Matched ENE MS-ARGB VID:PID (0cf2:7750)".to_string()
+                "Unverified ENE USB device (0cf2:7750)".to_string()
             };
-            (KnownDriver::EneMsArgb, is_ctrl, Some(note))
+            (KnownDriver::EneMsArgb, false, Some(note))
         }
         (RAZER_VID, RAZER_DA_V3_HYPERSPEED_WIRELESS_PID | RAZER_DA_V3_HYPERSPEED_WIRED_PID) => {
-            let has_90b_feature =
-                descriptor.is_some_and(|d| d.has_feature_report_of_len(RAZER_REPORT_LEN));
-            let is_ctrl = has_90b_feature || interface_number == Some(0);
+            let has_90b_feature = descriptor.is_some_and(|d| {
+                !d.uses_numbered_reports
+                    && d.find_report(0, HidReportKind::Feature)
+                        .is_some_and(|report| {
+                            !report.numbered
+                                && report.usage_pages.as_slice() == [0xff00]
+                                && report.bit_length as usize == RAZER_REPORT_LEN * 8
+                        })
+            });
+            let is_ctrl = has_90b_feature && interface_number == Some(0);
             let mode_label = if product_id == RAZER_DA_V3_HYPERSPEED_WIRELESS_PID {
                 "Wireless"
             } else {
@@ -49,7 +60,7 @@ pub fn classify_device(
             let note = if is_ctrl {
                 if permissions.status == AccessStatus::RootOnlyNeedsUdev {
                     format!(
-                        "Razer DeathAdder V3 HyperSpeed ({mode_label}) 90B Vendor Feature Report control interface; root-only until udev uaccess rule is installed"
+                        "Razer DeathAdder V3 HyperSpeed ({mode_label}) 90B Vendor Feature Report control interface; no access for this user"
                     )
                 } else {
                     format!(

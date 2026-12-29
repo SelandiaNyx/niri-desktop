@@ -128,8 +128,18 @@ fn describe(state: AudioSetting, rules: Vec<UsbRule>, loc: UiLocale) -> String {
     }
 }
 
-fn effect(target: AudioTarget, loc: UiLocale) -> &'static str {
+fn effect(target: AudioTarget, after: AudioSetting, loc: UiLocale) -> &'static str {
     match target {
+        AudioTarget::Pulse if !after.enabled() => tr(
+            loc,
+            "移除对 PulseAudio 客户端的缓冲下限，应用可再次请求更短的缓冲。",
+            "Remove this buffer floor for PulseAudio clients. Apps can request shorter buffers again.",
+        ),
+        AudioTarget::Echo if !after.enabled() => tr(
+            loc,
+            "将停用此规则创建的虚拟麦克风和关联输出。使用它们的应用可能需要重新选择设备。",
+            "This disables the virtual microphone and associated output from this rule. Apps using them may need a new device selection.",
+        ),
         AudioTarget::Usb => tr(
             loc,
             "仅更改下列 USB 输出的 WirePlumber 缓冲规则。",
@@ -137,8 +147,8 @@ fn effect(target: AudioTarget, loc: UiLocale) -> &'static str {
         ),
         AudioTarget::Pulse => tr(
             loc,
-            "影响所有使用 PulseAudio 接口的应用，可能增加延迟。原生 PipeWire 和 JACK 应用不受影响。",
-            "This affects all apps using the PulseAudio interface and can increase latency. Native PipeWire and JACK apps are unaffected.",
+            "影响所有使用 PulseAudio 接口的应用，可能增加延迟。此规则只针对 PulseAudio 接口。",
+            "This affects all apps using the PulseAudio interface and can increase latency. The rule targets the PulseAudio interface only.",
         ),
         AudioTarget::Echo => tr(
             loc,
@@ -187,11 +197,12 @@ fn detail(review: &AudioReview, loc: UiLocale) -> String {
 
 pub(super) fn dialog(
     undo: bool,
-    remove: bool,
+    after: AudioSetting,
     target: AudioTarget,
     description: &str,
     loc: UiLocale,
 ) -> libadwaita::AlertDialog {
+    let remove = after == AudioSetting::Absent;
     let title = match (undo, remove) {
         (true, true) => tr(
             loc,
@@ -203,7 +214,7 @@ pub(super) fn dialog(
     };
     let body = format!(
         "{}\n{}",
-        effect(target, loc),
+        effect(target, after, loc),
         tr(
             loc,
             "不会重启音频服务。新配置在相关服务下次启动时生效。",
@@ -274,7 +285,7 @@ pub(super) fn present(
     }
     let dialog = dialog(
         review.undo(),
-        review.after() == AudioSetting::Absent,
+        review.after(),
         review.document().target(),
         &detail(&review, loc),
         loc,

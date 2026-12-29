@@ -1,23 +1,13 @@
-//! Universal `x86_64` Arch Linux system identity probing and RFC-1123 hostname / NTP sync
-//! controls backed by `zbus` system-bus calls (`org.freedesktop.hostname1` and
-//! `org.freedesktop.timedate1`).
-//!
-//! Responsibility:
-//! - Parse `/etc/os-release`, `/usr/lib/os-release`, `/etc/locale.conf`, and `timedatectl show`.
-//! - Probe hostname, OS pretty name, kernel release, architecture, locale, and NTP status
-//!   without failing when optional systemd daemons are absent.
-//! - Validate RFC-1123 hostnames and issue bounded Polkit-authenticated D-Bus mutations.
-//!
-//! Does NOT touch: Niri keybind files or user-level configuration.
-//! Fault-isolation boundary: D-Bus and filesystem failures degrade cleanly to safe defaults
-//! or typed [`SystemOpsError`] values; never panics or blocks indefinitely.
+//! Passive system summary and hostname syntax. OS and kernel fields are
+//! for display only. Privileged changes require the separate hostname
+//! and network_time transactions. The legacy invocation builders remain
+//! pure and never execute a command or an authentication request.
 
 use std::env;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +16,6 @@ use crate::system_ops::SystemOpsError;
 use super::keybinds_codec::is_bidi_format_char;
 
 use super::timedated::{self, Activation};
-const IDENTITY_MUTATE_TIMEOUT: Duration = Duration::from_secs(30);
 const IDENTITY_FILE_MAX_BYTES: usize = 64 * 1024;
 const IDENTITY_VALUE_MAX_CHARS: usize = 256;
 
@@ -244,26 +233,30 @@ pub(super) fn read_first_nonempty(paths: &[&str]) -> Option<String> {
 /// Probe universal system identity, kernel release, CPU architecture, system locale, and NTP
 /// synchronization state without blocking or failing on missing services.
 pub async fn probe_system_identity() -> SystemIdentityInfo {
-    let fs_fut = tokio::task::spawn_blocking(|| {
-        let os_raw = read_first_nonempty(&["/etc/os-release", "/usr/lib/os-release"])
+    probe_from(read_first_nonempty, timedated::status(Activation::Passive)).await
+}
+
+/// Keep this display-only probe testable without opening real identity
+/// files or contacting any bus. The supplied receiver cannot select a write.
+pub(super) async fn probe_from(
+    read: impl Fn(&[&str]) -> Option<String> + Send + 'static,
+    status: impl Future<Output = (Option<bool>, Option<bool>)>,
+) -> SystemIdentityInfo {
+    let fs_fut = tokio::task::spawn_blocking(move || {
+        let os_raw = read(&["/etc/os-release", "/usr/lib/os-release"])
             .unwrap_or_default();
         let os_pretty_name = parse_os_release_pretty_name(&os_raw);
 
-        let hostname = read_first_nonempty(&["/proc/sys/kernel/hostname", "/etc/hostname"])
+        let hostname = read(&["/proc/sys/kernel/hostname", "/etc/hostname"])
             .map(|s| sanitize_identity_value(&s, IDENTITY_VALUE_MAX_CHARS))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "localhost".to_string());
-        let kernel_release = read_first_nonempty(&["/proc/sys/kernel/osrelease"])
+        let kernel_release = read(&["/proc/sys/kernel/osrelease"])
             .map(|s| sanitize_identity_value(&s, IDENTITY_VALUE_MAX_CHARS))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "unknown".to_string());
 
-        let locale_raw = crate::fs_safe::read_string_bounded_strict(
-            Path::new("/etc/locale.conf"),
-            IDENTITY_FILE_MAX_BYTES,
-            false,
-        )
-        .unwrap_or_default();
+        let locale_raw = read(&["/etc/locale.conf"]).unwrap_or_default();
         let mut system_locale = parse_locale_conf(&locale_raw);
         if system_locale.is_empty() {
             system_locale = env::var("LC_ALL")
@@ -283,7 +276,7 @@ pub async fn probe_system_identity() -> SystemIdentityInfo {
     });
 
     let (fs_res, (ntp_enabled, ntp_synchronized)) =
-        tokio::join!(fs_fut, timedated::status(Activation::Passive));
+        tokio::join!(fs_fut, status);
 
     let (hostname, os_pretty_name, kernel_release, system_locale) = fs_res.unwrap_or_else(|_| {
         (
@@ -355,62 +348,4 @@ pub fn build_set_ntp_invocation(enabled: bool) -> (&'static str, Vec<String>) {
             if enabled { "true" } else { "false" }.to_string(),
         ],
     )
-}
-
-fn classify_dbus_identity_error(err: zbus::Error, op: &str) -> SystemOpsError {
-    let detail = err.to_string();
-    let lower = detail.to_ascii_lowercase();
-    if lower.contains("access denied")
-        || lower.contains("interactive authentication")
-        || lower.contains("not authorized")
-        || lower.contains("authentication")
-        || lower.contains("polkit")
-        || lower.contains("dismissed")
-    {
-        SystemOpsError::PermissionDenied(detail)
-    } else {
-        SystemOpsError::CommandFailed(format!("{op}: {detail}"))
-    }
-}
-
-/// Set the system hostname via `zbus` `org.freedesktop.hostname1.SetStaticHostname` (30s timeout, Polkit auth).
-pub async fn set_system_hostname(hostname: &str) -> Result<(), SystemOpsError> {
-    let clean = validate_rfc1123_hostname(hostname)?;
-    let fut = async {
-        let conn = zbus::Connection::system()
-            .await
-            .map_err(|e| classify_dbus_identity_error(e, "connect system bus"))?;
-        let proxy = zbus::Proxy::new(
-            &conn,
-            "org.freedesktop.hostname1",
-            "/org/freedesktop/hostname1",
-            "org.freedesktop.hostname1",
-        )
-        .await
-        .map_err(|e| classify_dbus_identity_error(e, "hostname1 proxy"))?;
-        proxy
-            .call::<_, _, ()>("SetStaticHostname", &(clean.as_str(), true))
-            .await
-            .map_err(|e| classify_dbus_identity_error(e, "SetStaticHostname"))
-    };
-    tokio::time::timeout(IDENTITY_MUTATE_TIMEOUT, fut)
-        .await
-        .map_err(|_| {
-            SystemOpsError::CommandFailed("timed out calling hostname1.SetStaticHostname".into())
-        })?
-}
-
-/// Enable or disable NTP network time synchronization via `zbus` `org.freedesktop.timedate1.SetNTP` (30s timeout).
-pub async fn set_ntp_sync(enabled: bool) -> Result<(), SystemOpsError> {
-    let fut = async {
-        let client = timedated::proxy(Activation::Requested)
-            .await.map_err(|_| SystemOpsError::CommandFailed("timedated unavailable".into()))?;
-        client.call_with_flags::<_, _, ()>(
-            "SetNTP", zbus::proxy::MethodFlags::NO_AUTO_START, &(enabled, true)
-        ).await.map_err(|e| classify_dbus_identity_error(e, "SetNTP"))?
-            .ok_or_else(|| SystemOpsError::CommandFailed("missing SetNTP reply".into()))
-    };
-    tokio::time::timeout(IDENTITY_MUTATE_TIMEOUT, fut)
-        .await
-        .map_err(|_| SystemOpsError::CommandFailed("timed out calling timedate1.SetNTP".into()))?
 }

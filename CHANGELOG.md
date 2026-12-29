@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Peripherals and system identity
+
+- Keep wireless battery checks passive. Ask before querying an individual kernel device. Use the same battery selection and unit-aware aggregation on the lock and login screens.
+- Keep unverified light controllers in preview. Verify mouse changes against the selected interface and offer undo. Desktop modes no longer send lighting commands.
+- Review static hostname changes against the file and the running system. Control time service startup separately from its current state and show synchronization only when confirmed.
+
 ### Audio buffers and saved settings
 
 - Review session buffer changes against the active local server, verify by reading back and undo the last confirmed override. Mixer refreshes and power modes leave the clock alone.

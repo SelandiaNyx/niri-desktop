@@ -54,7 +54,24 @@ fn audio_review_is_cancel_first_and_constrained_on_small_screens() {
                 assert!(width < 360, "controls too wide {width}");
                 let long = format!("DAC <b>literal</b> & {}", "x".repeat(4096));
                 for undo in [false, true] {
-                    let dialog = dialog::dialog(undo, undo, target, &long, loc);
+                    let after = if undo {
+                        AudioSetting::Absent
+                    } else {
+                        match target {
+                            AudioTarget::Usb => AudioSetting::Usb(1),
+                            AudioTarget::Echo => AudioSetting::Echo(EchoCancelOptions::default()),
+                            AudioTarget::Pulse => AudioSetting::Pulse,
+                        }
+                    };
+                    let dialog = dialog::dialog(undo, after, target, &long, loc);
+                    if target == AudioTarget::Pulse {
+                        assert_eq!(
+                            dialog
+                                .body()
+                                .contains(tr(loc, "增加延迟", "increase latency")),
+                            !undo
+                        );
+                    }
                     assert_eq!(dialog.default_response().as_deref(), Some("cancel"));
                     assert_eq!(dialog.close_response(), "cancel");
                     let child = dialog.extra_child().unwrap();

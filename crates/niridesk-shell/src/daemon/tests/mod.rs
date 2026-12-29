@@ -31,12 +31,12 @@ pub(super) use niridesk_ipc::{
 pub(super) use niridesk_sys::{
     AiSessionManager, BluetoothAdapterInfo, BluetoothDeviceInfo, BrightnessBackend,
     BrightnessController, CpuTelemetry, DesktopAppEntry, GpuDeviceInfo, GpuEngineUtilization,
-    GpuTelemetry, MemoryTelemetry, MprisPlaybackStatus, MprisTrackInfo, NetworkStatus, NiriWindow,
-    NiriWindowLayout, NiriWorkspace, NewNotification, NotificationRule, NotificationRuleAction,
-    NotificationRuleEngine, SinkInfo, SniIconPixmap, SniItemCategory, SniItemSnapshot,
-    SniItemStatus, SniToolTip, StateStore, SystemTelemetrySnapshot, UserDesktopState,
-    WifiAccessPoint, WifiSecurity, WirelessBatteryDevice, WirelessBatterySnapshot,
-    WirelessBatterySource, WirelessChargingState, WirelessDeviceKind,
+    GpuTelemetry, MemoryTelemetry, MprisPlaybackStatus, MprisTrackInfo, NetworkStatus,
+    NewNotification, NiriWindow, NiriWindowLayout, NiriWorkspace, NotificationRule,
+    NotificationRuleAction, NotificationRuleEngine, SinkInfo, SniIconPixmap, SniItemCategory,
+    SniItemSnapshot, SniItemStatus, SniToolTip, StateStore, SystemTelemetrySnapshot,
+    UserDesktopState, WifiAccessPoint, WifiSecurity, WirelessBatteryDevice,
+    WirelessBatterySnapshot, WirelessBatterySource, WirelessChargingState, WirelessDeviceKind,
 };
 pub(super) use tokio::sync::{broadcast, mpsc};
 
@@ -49,7 +49,9 @@ pub(super) use super::ui_events::handle_ui_event;
 pub(super) use super::{STUDIO_APP_ID, ShellCoordinator, ThemeUpdateParams};
 pub(super) use crate::backend::BackendHandle;
 pub(super) use crate::notifications_dbus::{IncomingDbusNotification, OutboundNotificationSignal};
-pub(super) use crate::state::{BackendCommand, OmniMode, PowerActionKind, QuickDeckSection, ShellModel, UiEvent};
+pub(super) use crate::state::{
+    BackendCommand, OmniMode, PowerActionKind, QuickDeckSection, ShellModel, UiEvent,
+};
 pub(super) use crate::surfaces::ai_drawer::AiDrawerSurface;
 pub(super) use crate::surfaces::collect_widget_copy_strings;
 pub(super) use crate::surfaces::notifications::NotificationDrawerSurface;
@@ -104,7 +106,9 @@ pub(super) fn populate_model_fixtures_for_locale(model: &mut ShellModel, locale:
     }];
 
     let fixture = niridesk_sys::StateStore::open_in_memory().unwrap();
-    fixture.record_clipboard("text/plain;charset=utf-8", b"#39C5BB", 1_700_000_000_000).unwrap();
+    fixture
+        .record_clipboard("text/plain;charset=utf-8", b"#39C5BB", 1_700_000_000_000)
+        .unwrap();
     model.store.clipboard = std::rc::Rc::new(fixture.recent_clipboard_summaries(1).unwrap());
 
     model.niri.connected = true;
@@ -243,6 +247,7 @@ pub(super) fn populate_model_fixtures_for_locale(model: &mut ShellModel, locale:
                 source: WirelessBatterySource::BluezBattery1,
                 percent: Some(18),
                 charging_state: WirelessChargingState::Discharging,
+                level: None,
                 needs_udev_permission: false,
                 dev_path: None,
                 vid_pid: None,
@@ -255,6 +260,7 @@ pub(super) fn populate_model_fixtures_for_locale(model: &mut ShellModel, locale:
                 source: WirelessBatterySource::RazerHidraw,
                 percent: Some(82),
                 charging_state: WirelessChargingState::Charging,
+                level: None,
                 needs_udev_permission: false,
                 dev_path: Some("/dev/hidraw3".to_string()),
                 vid_pid: Some("1532:00b2".to_string()),
@@ -267,6 +273,7 @@ pub(super) fn populate_model_fixtures_for_locale(model: &mut ShellModel, locale:
                 source: WirelessBatterySource::RazerHidraw,
                 percent: None,
                 charging_state: WirelessChargingState::Unknown,
+                level: None,
                 needs_udev_permission: true,
                 dev_path: Some("/dev/hidraw4".to_string()),
                 vid_pid: Some("1532:0200".to_string()),
@@ -274,8 +281,6 @@ pub(super) fn populate_model_fixtures_for_locale(model: &mut ShellModel, locale:
             },
         ],
         unreported_peripherals: Vec::new(),
-        bluez_experimental_enabled: Some(true),
-        peripheral_udev_rule_installed: true,
         upower_available: true,
     };
     model.mpris = Some(MprisTrackInfo {
@@ -363,4 +368,3 @@ pub(super) fn populate_model_fixtures_for_locale(model: &mut ShellModel, locale:
     model.recording_elapsed_ms = 65_000;
     model.omni_data_gen = model.omni_data_gen.wrapping_add(1);
 }
-

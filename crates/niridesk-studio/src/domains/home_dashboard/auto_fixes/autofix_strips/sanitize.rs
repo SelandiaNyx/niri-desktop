@@ -1,8 +1,7 @@
 //! Pure display sanitization and text formatters for Home Card 1 attention strips.
 //!
 //! - **Owns**: [`sanitize_display_text`], bounded character limits, and formatters for
-//!   `.pacnew`/`.pacsave` sample path summaries, wireless permission device lists, and wireless
-//!   remediation toast errors.
+//!   `.pacnew`/`.pacsave` sample path summaries, and wireless device lists.
 //! - **Does NOT own**: GTK widgets, async scans, Polkit calls, or raw audit finding IDs /
 //!   deep-jump targets (those stay untouched verbatim in classifiers and navigation closures).
 //! - **Safety**: Pure, side-effect-free, zero `unsafe`, zero panicking paths. Collapses `\r`, `\n`,
@@ -11,16 +10,12 @@
 //!   and C0/C1 controls are stripped, and trims trailing spaces immediately before `'…'` on
 //!   truncation.
 
-use niridesk_ipc::UiLocale;
-
 use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
 /// Maximum displayed character count (including trailing `'…'`) per `.pacnew`/`.pacsave` path.
 pub(super) const PACNEW_PATH_MAX_CHARS: usize = 96;
 /// Maximum displayed character count (including trailing `'…'`) per wireless peripheral name.
 pub(super) const WIRELESS_NAME_MAX_CHARS: usize = 64;
-/// Maximum displayed character count (including trailing `'…'`) for toast error payloads.
-pub(super) const TOAST_ERROR_MAX_CHARS: usize = 200;
 
 /// Sanitize untrusted external text (paths, device descriptors, OS/Polkit stderr) for safe
 /// single-line display inside GTK labels, tooltips, or toast notifications.
@@ -105,10 +100,10 @@ pub(super) fn format_pacnew_samples_text(
     }
 }
 
-/// Format bounded, sanitized wireless peripheral names requiring udev read permissions.
+/// Format bounded, sanitized wireless peripheral names without battery reports.
 ///
 /// Returns `None` when no non-empty sanitized names remain so the caller omits the device label.
-pub(super) fn format_wireless_perm_devices(names: &[&str]) -> Option<String> {
+pub(super) fn format_wireless_devices(names: &[&str]) -> Option<String> {
     let cleaned: Vec<String> = names
         .iter()
         .map(|n| sanitize_display_text(n, WIRELESS_NAME_MAX_CHARS))
@@ -118,17 +113,6 @@ pub(super) fn format_wireless_perm_devices(names: &[&str]) -> Option<String> {
         None
     } else {
         Some(cleaned.join(", "))
-    }
-}
-
-/// Format a sanitized single-language toast message for wireless readiness fix errors.
-pub(super) fn format_wireless_fix_error(err: &str, loc: UiLocale) -> String {
-    let safe = sanitize_display_text(err, TOAST_ERROR_MAX_CHARS);
-    match (loc, safe.is_empty()) {
-        (UiLocale::ZhCn, true) => "修复未能完成：未知错误".to_string(),
-        (UiLocale::ZhCn, false) => format!("修复未能完成：{safe}"),
-        (UiLocale::EnUs, true) => "The fix did not complete: unknown error".to_string(),
-        (UiLocale::EnUs, false) => format!("The fix did not complete: {safe}"),
     }
 }
 
@@ -177,18 +161,13 @@ mod tests {
     #[test]
     fn formatters_strip_zero_width_wj_and_bom_before_fallback() {
         let invisible = "\u{FEFF}\u{200B}\u{200C}\u{200D}\u{2060}\u{061C}\u{202E}\0\r\n ";
-        assert_eq!(format_pacnew_samples_text(&[invisible.to_string()], 0), None);
         assert_eq!(
-            format_wireless_perm_devices(&["\u{FEFF}Razer\u{200B}\u{2060} Viper\u{200D}"]),
+            format_pacnew_samples_text(&[invisible.to_string()], 0),
+            None
+        );
+        assert_eq!(
+            format_wireless_devices(&["\u{FEFF}Razer\u{200B}\u{2060} Viper\u{200D}"]),
             Some("Razer Viper".to_string())
-        );
-        assert_eq!(
-            format_wireless_fix_error(invisible, UiLocale::ZhCn),
-            "修复未能完成：未知错误"
-        );
-        assert_eq!(
-            format_wireless_fix_error(invisible, UiLocale::EnUs),
-            "The fix did not complete: unknown error"
         );
     }
 }

@@ -37,6 +37,7 @@ fn sample_hidraw_info(
     with_descriptor: bool,
 ) -> HidrawDeviceInfo {
     HidrawDeviceInfo {
+        control: None,
         hidraw_name: "hidraw5".into(),
         dev_path: PathBuf::from(dev_path),
         sysfs_path: PathBuf::from("/sys/class/hidraw/hidraw5"),
@@ -122,11 +123,15 @@ fn format_probe_human_covers_empty_and_all_access_states() {
         sample_hidraw_info("/dev/hidraw8", AccessStatus::MissingNode, false, false),
     ];
     let text = format_probe_human(&devices);
-    assert!(text.contains("/dev/hidraw5  0cf2:7750  if0  driver=ene_ms_argb [CONTROL]  access=rw+uaccess  name=\"ENE MS-ARGB\""));
+    assert!(text.contains(
+        "/dev/hidraw5  0cf2:7750  if0  driver=ene_ms_argb  access=rw+uaccess  name=\"ENE MS-ARGB\""
+    ));
     assert!(text.contains("desc=32B numbered=true reports=[id=0xec OUT:64B]"));
     assert!(text.contains("note: verified test descriptor"));
-    assert!(text.contains("/dev/hidraw6  0cf2:7750  if?  driver=ene_ms_argb  access=ro  name=\"Unknown HID\""));
-    assert!(text.contains("access=root-only (needs udev uaccess)"));
+    assert!(text.contains(
+        "/dev/hidraw6  0cf2:7750  if?  driver=ene_ms_argb  access=ro  name=\"Unknown HID\""
+    ));
+    assert!(text.contains("access=unavailable to this user"));
     assert!(text.contains("access=missing"));
 }
 
@@ -138,8 +143,7 @@ fn format_ene_theme_and_desktop_mode_human_outputs() {
         EyeCareMode::Standard,
         None,
     );
-    let mut plan0 =
-        plan_set_mode_dry_run(0, RgbMode::Static, theme.accent, 80, 1, None).unwrap();
+    let mut plan0 = plan_set_mode_dry_run(0, RgbMode::Static, theme.accent, 80, 1, None).unwrap();
     let dry_text = format_ene_plan_human(&plan0);
     assert!(dry_text.contains("[DRY-RUN] ENE MS-ARGB channel=0 mode=static"));
     assert!(dry_text.contains("Device: <not detected>"));
@@ -151,8 +155,7 @@ fn format_ene_theme_and_desktop_mode_human_outputs() {
     assert!(!live_text.contains("[DRY-RUN]"));
     assert!(live_text.contains("Device: /dev/hidraw5"));
 
-    let plan1 =
-        plan_set_mode_dry_run(1, RgbMode::Static, theme.secondary, 80, 1, None).unwrap();
+    let plan1 = plan_set_mode_dry_run(1, RgbMode::Static, theme.secondary, 80, 1, None).unwrap();
     let sync = ThemeSyncOutput {
         theme: theme.clone(),
         plans: vec![plan0.clone(), plan1],
@@ -388,7 +391,11 @@ fn sanitize_cli_text_strips_17_bidi_65_controls_18_ws_ansi_and_caps_len() {
 
     assert_eq!(ALL_18_NON_CONTROL_UNICODE_WS.len(), 18);
     for ch in ALL_18_NON_CONTROL_UNICODE_WS {
-        assert!(ch.is_whitespace() && !ch.is_control(), "U+{:04X}", ch as u32);
+        assert!(
+            ch.is_whitespace() && !ch.is_control(),
+            "U+{:04X}",
+            ch as u32
+        );
         assert_eq!(sanitize_cli_text(&ch.to_string(), 64), "");
         assert_eq!(
             sanitize_cli_text(&format!("{ch}a{ch} {ch}b{ch}"), 64),
@@ -405,7 +412,10 @@ fn sanitize_cli_text_strips_17_bidi_65_controls_18_ws_ansi_and_caps_len() {
     assert_eq!(sanitize_cli_text("a\x1bb", 64), "ab");
     // ANSI OSC stripping (`ESC ] ... BEL / ST / C1 ST \u{009C} / EOF`).
     assert_eq!(sanitize_cli_text("\x1b]0;title\x07ok", 64), "ok");
-    assert_eq!(sanitize_cli_text("\x1b]8;;https://ex\x1b\\link\x1b]8;;\u{009C}!", 64), "link!");
+    assert_eq!(
+        sanitize_cli_text("\x1b]8;;https://ex\x1b\\link\x1b]8;;\u{009C}!", 64),
+        "link!"
+    );
     assert_eq!(sanitize_cli_text("pre\x1b]0;unterminated", 64), "pre");
 
     // Exact max_chars boundaries: zero, pending space at cap, and 512-char cap.
@@ -513,9 +523,14 @@ fn format_ene_theme_and_desktop_mode_edge_cases() {
     let plan_text = format_ene_plan_human(&plan);
     assert!(plan_text.contains("Device: /dev/hidraw5") && !plan_text.contains("Packet #"));
 
-    let sync = ThemeSyncOutput { theme: theme.clone(), plans: Vec::new() };
-    assert!(format_theme_sync_human(&sync)
-        .contains("Theme Sync: preset=badpreset (Blue Print / 初音蓝图) mode=light"));
+    let sync = ThemeSyncOutput {
+        theme: theme.clone(),
+        plans: Vec::new(),
+    };
+    assert!(
+        format_theme_sync_human(&sync)
+            .contains("Theme Sync: preset=badpreset (Blue Print / 初音蓝图) mode=light")
+    );
 
     let lighting = DesktopLightingMode::Focus.lighting_preset(&theme);
     let skipped = DesktopModeOutput {
@@ -546,7 +561,11 @@ fn format_mouse_and_self_test_edge_cases() {
     let status = MouseStatus {
         device_path: PathBuf::from("/dev/hidraw\x1b[31m2\u{202E}"),
         model: "Razer DeathAdder V3 HyperSpeed".into(),
-        battery: BatteryStatus { raw_level: 0, percent: 0, charging: false },
+        battery: BatteryStatus {
+            raw_level: 0,
+            percent: 0,
+            charging: false,
+        },
         dpi: DpiPair::uniform(400).unwrap(),
         dpi_stages: DpiStages::new(1, vec![DpiPair::uniform(400).unwrap()]).unwrap(),
         polling_rate_hz: 125,
@@ -572,64 +591,15 @@ fn format_mouse_and_self_test_edge_cases() {
     assert!(write_text.contains("[DRY-RUN] Set DPI!"));
     assert!(write_text.contains("Args:   0102") && write_text.contains("Wire90: aabb"));
 
-    let empty = SelfTestReport { passed: true, total: 0, checks: Vec::new() };
+    let empty = SelfTestReport {
+        passed: true,
+        total: 0,
+        checks: Vec::new(),
+    };
     assert_eq!(
         format_self_test_human(&empty),
         "Self-test summary: 0/0 checks passed (0 bytes written to live hardware)"
     );
 }
 
-#[test]
-fn execute_cli_dry_run_matrix_and_error_boundaries() {
-    let rgb_json = execute_cli(CliCommand::RgbSet {
-        color: RgbColor::new(0x00, 0xff, 0x7f), mode: RgbMode::Breath,
-        brightness: 0, channel: 7, led_count: 16, dry_run: true, json: true,
-    }).unwrap();
-    let rgb_val: serde_json::Value = serde_json::from_str(&rgb_json).unwrap();
-    assert_eq!((&rgb_val["dry_run"], &rgb_val["channel"], &rgb_val["led_count"]),
-        (&serde_json::json!(true), &serde_json::json!(7), &serde_json::json!(16)));
-
-    for (brightness, channel, led_count) in [(101, 0, 1), (50, 8, 1), (50, 0, 0), (50, 0, 17)] {
-        assert!(execute_cli(CliCommand::RgbSet {
-            color: RgbColor::new(1, 2, 3), mode: RgbMode::Static,
-            brightness, channel, led_count, dry_run: true, json: false,
-        }).is_err());
-    }
-    assert!(plan_set_mode_dry_run(8, RgbMode::Static, RgbColor::new(1, 2, 3), 50, 1, None).is_err());
-
-    let single_json = execute_cli(CliCommand::RgbSyncTheme {
-        mode: RgbMode::Static, brightness: 100, preset: Some("miku_blueprint".into()),
-        include_secondary: false, dry_run: true, json: true,
-    }).unwrap();
-    assert_eq!(serde_json::from_str::<ThemeSyncOutput>(&single_json).unwrap().plans.len(), 1);
-
-    let dual_human = execute_cli(CliCommand::RgbSyncTheme {
-        mode: RgbMode::Breath, brightness: 50, preset: Some("miku_blueprint".into()),
-        include_secondary: true, dry_run: true, json: false,
-    }).unwrap();
-    assert!(dual_human.contains("channel=0") && dual_human.contains("channel=1"));
-
-    let mode_json = execute_cli(CliCommand::RgbModePreset {
-        desktop_mode: DesktopLightingMode::Eco, channel: 0, led_count: 1,
-        preset: Some("miku_blueprint".into()), dry_run: true, json: true,
-    }).unwrap();
-    let mode_out: DesktopModeOutput = serde_json::from_str(&mode_json).unwrap();
-    assert!(!mode_out.applied && mode_out.skipped_reason.as_deref() == Some("dry-run"));
-
-    let mode_human = execute_cli(CliCommand::RgbModePreset {
-        desktop_mode: DesktopLightingMode::Off, channel: 0, led_count: 1,
-        preset: Some("miku_blueprint".into()), dry_run: true, json: false,
-    }).unwrap();
-    assert!(mode_human.contains("[skipped (dry-run)]"));
-
-    let dpi_out: MouseWriteOutput = serde_json::from_str(&execute_cli(CliCommand::MouseDpi {
-        dpi: DpiPair::uniform(1600).unwrap(), dry_run: true, json: true,
-    }).unwrap()).unwrap();
-    assert!(dpi_out.action == "dpi" && dpi_out.dry_run);
-
-    let polling_human = execute_cli(CliCommand::MousePolling {
-        rate: PollingRate::Hz125, dry_run: true, json: false,
-    }).unwrap();
-    assert!(polling_human.contains("[DRY-RUN] Set Razer polling rate to 125 Hz"));
-    assert!(execute_cli(CliCommand::MouseSleep { seconds: 0, dry_run: true, json: false }).is_err());
-}
+mod previews;

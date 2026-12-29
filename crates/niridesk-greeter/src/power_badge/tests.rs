@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use niridesk_design::validate_single_language_copy;
 
-use super::aggregate::aggregate_samples;
-use super::probe::{MAX_BATTERIES, MAX_POWER_SUPPLY_ENTRIES, MAX_SYSFS_ATTR_BYTES};
+use super::probe::aggregate_samples;
+use niridesk_sys::hardware_control::supply::{MAX_BATTERIES, MAX_POWER_SUPPLY_ENTRIES, MAX_SYSFS_ATTR_BYTES};
 use super::*;
 
 /// 17 Unicode Bidi/invisible formatting characters.
@@ -301,22 +301,6 @@ fn corrupt_and_zero_full_files_are_gracefully_skipped() {
     );
     let st = probe_battery_status_in(tmp.path()).expect("good sibling must succeed");
     assert_eq!(st.percent, 50);
-}
-
-#[test]
-fn charge_state_from_sysfs_case_whitespace_and_priority() {
-    assert_eq!(ChargeState::from_sysfs("CHARGING\r\n"), ChargeState::Charging);
-    assert_eq!(ChargeState::from_sysfs("  discharging\t"), ChargeState::Discharging);
-    assert_eq!(ChargeState::from_sysfs("Full"), ChargeState::Full);
-    assert_eq!(ChargeState::from_sysfs("\u{00A0}Not charging\u{3000}"), ChargeState::NotCharging);
-    assert_eq!(ChargeState::from_sysfs("Not  charging"), ChargeState::Unknown);
-    assert_eq!(ChargeState::from_sysfs(""), ChargeState::Unknown);
-    assert_eq!(ChargeState::from_sysfs("Turbo"), ChargeState::Unknown);
-
-    assert!(ChargeState::Charging.priority() > ChargeState::Discharging.priority());
-    assert!(ChargeState::Discharging.priority() > ChargeState::Full.priority());
-    assert!(ChargeState::Full.priority() > ChargeState::NotCharging.priority());
-    assert!(ChargeState::NotCharging.priority() > ChargeState::Unknown.priority());
 }
 
 #[test]

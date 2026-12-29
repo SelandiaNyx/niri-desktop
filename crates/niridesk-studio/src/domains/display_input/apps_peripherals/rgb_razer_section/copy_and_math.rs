@@ -105,13 +105,13 @@ pub(super) fn razer_action_tooltips(
         (
             tr(
                 loc,
-                "从 Razer 鼠标读取实时电量、充电状态与当前板载参数",
-                "Read live battery, charging state, and current onboard settings from Razer mouse",
+                "按需读取电量和设置，可能短暂唤醒鼠标",
+                "Read battery and settings. This can briefly wake the mouse.",
             ),
             tr(
                 loc,
-                "将 DPI、USB 回报率与无线休眠延时写入 Razer 鼠标板载存储",
-                "Write DPI, polling rate, and idle sleep timeout to Razer mouse onboard memory",
+                "仅应用已更改的 DPI、回报率或休眠时间，逐项读取确认。",
+                "Apply only edited DPI, polling or sleep values and verify each change.",
             ),
         )
     }

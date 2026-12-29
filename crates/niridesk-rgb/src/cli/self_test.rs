@@ -22,9 +22,9 @@ use crate::error::RgbError;
 use crate::hidraw::{MockHidTransport, hidiocgfeature, hidiocsfeature};
 use crate::probe::{KnownDriver, probe_hidraw_devices};
 use crate::razer::{
-    DpiPair, DpiStages, LowBatteryThreshold, PollingRate, RAZER_HIDRAW_BUF_LEN, RAZER_REPORT_LEN,
-    RAZER_TX_ID_DA_V3_HS, RAZER_VARSTORE, RazerMouseController, RazerReport, RazerStatus,
-    cmd_get_battery_level, cmd_get_charging_status, cmd_get_dpi, cmd_get_dpi_stages,
+    DpiPair, DpiStages, LowBatteryThreshold, PollingRate, RAZER_HIDRAW_BUF_LEN, RAZER_NOSTORE,
+    RAZER_REPORT_LEN, RAZER_TX_ID_DA_V3_HS, RAZER_VARSTORE, RazerMouseController, RazerReport,
+    RazerStatus, cmd_get_battery_level, cmd_get_charging_status, cmd_get_dpi, cmd_get_dpi_stages,
     cmd_get_idle_time, cmd_get_low_battery_threshold, cmd_get_polling_rate, cmd_set_dpi,
     cmd_set_dpi_stages, cmd_set_idle_time, cmd_set_low_battery_threshold, cmd_set_polling_rate,
     parse_battery_level, parse_charging_status, parse_dpi, parse_dpi_stages, parse_idle_time,
@@ -167,14 +167,11 @@ pub fn run_self_test() -> SelfTestReport {
             &[0x00, 0x01],
         ));
         mock.push_feature_reply(make_reply(
-            &cmd_get_dpi(RAZER_VARSTORE),
+            &cmd_get_dpi(RAZER_NOSTORE),
             RazerStatus::Successful,
-            &[0x01, 0x06, 0x40, 0x06, 0x40, 0x00, 0x00], // 1600x1600
+            &[RAZER_NOSTORE, 0x06, 0x40, 0x06, 0x40, 0x00, 0x00], // 1600x1600
         ));
-        let stages_in = DpiStages::new(
-            2,
-            vec![DpiPair::uniform(800)?, DpiPair::uniform(1600)?],
-        )?;
+        let stages_in = DpiStages::new(2, vec![DpiPair::uniform(800)?, DpiPair::uniform(1600)?])?;
         let stages_req = cmd_set_dpi_stages(RAZER_VARSTORE, &stages_in)?;
         mock.push_feature_reply(make_reply(
             &cmd_get_dpi_stages(RAZER_VARSTORE),
@@ -205,12 +202,12 @@ pub fn run_self_test() -> SelfTestReport {
         let dpi_oob = DpiPair::uniform(26_001).is_err() && DpiPair::uniform(99).is_err();
         let sleep_oob = cmd_set_idle_time(59).is_err() && cmd_set_idle_time(901).is_err();
         let poll_oob = PollingRate::from_hz(250).is_err();
-        let dpi_req = cmd_set_dpi(RAZER_VARSTORE, DpiPair::new(1600, 1800)?)?;
+        let dpi_req = cmd_set_dpi(RAZER_NOSTORE, DpiPair::new(1600, 1800)?)?;
         let crc_valid = dpi_req.transaction_id == RAZER_TX_ID_DA_V3_HS
             && dpi_req.verify_crc()
             && parse_dpi(&dpi_req)? == DpiPair::new(1600, 1800)?;
-        let poll_rt = parse_polling_rate(&cmd_set_polling_rate(PollingRate::Hz500))?
-            == PollingRate::Hz500;
+        let poll_rt =
+            parse_polling_rate(&cmd_set_polling_rate(PollingRate::Hz500))? == PollingRate::Hz500;
         let sleep_rt = parse_idle_time(&cmd_set_idle_time(600)?)? == 600;
         let low_rt = parse_low_battery_threshold(&cmd_set_low_battery_threshold(
             LowBatteryThreshold::from_percent(15)?,
@@ -314,7 +311,7 @@ pub fn run_self_test() -> SelfTestReport {
             let razer_ctrl = devs
                 .iter()
                 .filter(|d| {
-                    d.driver == KnownDriver::RazerDeathAdderV3HyperSpeed && d.is_control_interface
+                    d.driver == KnownDriver::RazerDeathAdderV3HyperSpeed && d.control.is_some()
                 })
                 .count();
             let maxsun_count = devs

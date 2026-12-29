@@ -4,12 +4,13 @@
 //! - **What this file owns**: Thin facade re-exporting all public APIs across:
 //!   - [`hwmon_sensors`]: dynamic `hwmon` thermal & active fan sensor probing.
 //!   - [`usb_autosuspend`]: USB peripheral discovery and `66-niridesk-usb-no-autosuspend.rules` Polkit writes.
+//!   - [`supply`]: pin the system batteries and aggregate like units for all desktop clients.
 //!   - [`power_probe`]: battery, `logind`, ZRAM, and maintenance-unit read-only probes.
-//!   - [`power_mutations`]: validated Polkit writers for `logind`, battery thresholds, RGB udev, and allowlisted maintenance units.
+//!   - [`power_mutations`]: validated Polkit writers for `logind`, battery thresholds, and allowlisted maintenance units.
 //!   - [`zram`]: review and save a validated swap drop-in without restarting active devices.
 //! - **Explicitly does NOT touch**: Never renders GTK UI, never executes `pkexec` or writes to
 //!   live `/etc` or `/sys` inside unit tests, never alters HID RGB peripherals (`niridesk-rgb` /
-//!   `65-niridesk-rgb.rules`), and never touches unrelated `logind` drop-ins or core units.
+//!   permissions), and never touches unrelated `logind` drop-ins or core units.
 //! - **Fault-isolation & safety boundaries**: Dedicated isolated drop-in files (`66-*`, `50-*`,
 //!   `98-*`) ensure disabling or removing any edge policy leaves desktop/boot untouched; strict
 //!   4-hex USB VID:PID, `BAT*` battery name, ZRAM expression/algorithm, and unit allowlist checks
@@ -18,6 +19,7 @@
 mod hwmon_sensors;
 mod power_mutations;
 mod power_probe;
+pub mod supply;
 mod usb_autosuspend;
 mod zram;
 
@@ -31,10 +33,9 @@ pub use hwmon_sensors::{
 pub use power_mutations::{
     ALLOWED_MAINTENANCE_UNITS, apply_logind_power_policy_via_polkit,
     build_battery_threshold_polkit_args, build_logind_power_polkit_args,
-    build_maintenance_unit_polkit_args, install_rgb_udev_rule,
-    render_battery_threshold_tmpfiles_conf, render_logind_power_dropin,
-    set_battery_charge_threshold_via_polkit, toggle_system_maintenance_unit_via_polkit,
-    validate_battery_name,
+    build_maintenance_unit_polkit_args, render_battery_threshold_tmpfiles_conf,
+    render_logind_power_dropin, set_battery_charge_threshold_via_polkit,
+    toggle_system_maintenance_unit_via_polkit, validate_battery_name,
 };
 pub use power_probe::{
     BATTERY_THRESHOLD_TMPFILES_PATH, LOGIND_POWER_DROPIN_PATH, PowerHardwareStatus, PowerKeyAction,

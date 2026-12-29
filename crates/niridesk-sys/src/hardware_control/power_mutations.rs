@@ -190,13 +190,6 @@ pub fn set_battery_charge_threshold_via_polkit(
     Ok(())
 }
 
-/// Convenience Polkit helper for Studio to install `/etc/udev/rules.d/65-niridesk-rgb.rules`
-/// directly (scoped to ENE MS-ARGB, Maxsun USB_HID, and Razer mouse-only HID interfaces) without
-/// pushing users back to a manual terminal command.
-pub fn install_rgb_udev_rule() -> Result<(), SystemOpsError> {
-    crate::wireless_battery::install_peripheral_udev_rules_via_polkit()
-}
-
 /// Build validated `pkexec` argv for enabling/disabling an allowlisted maintenance systemd unit.
 pub fn build_maintenance_unit_polkit_args(
     unit: &str,

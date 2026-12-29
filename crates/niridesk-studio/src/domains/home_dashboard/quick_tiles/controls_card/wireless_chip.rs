@@ -15,10 +15,12 @@ use niridesk_design::tr;
 use niridesk_ipc::{StudioTab, UiLocale};
 use niridesk_sys::WirelessBatterySnapshot;
 
-use super::display_sanitize::{WIRELESS_NAME_MAX_CHARS, sanitize_display_text};
 use super::super::models_and_classify::build_wireless_chip_view;
+use super::display_sanitize::{WIRELESS_NAME_MAX_CHARS, sanitize_display_text};
 use crate::domains::home_dashboard::auto_fixes::WirelessChipSyncFn;
-use crate::domains::{DomainCoordinator, configure_ellipsize, safe_icon, set_badge_state, set_pointer};
+use crate::domains::{
+    DomainCoordinator, configure_ellipsize, safe_icon, set_badge_state, set_pointer,
+};
 
 /// Build the header wireless battery pill button and its cycle-free sync callback.
 pub(super) fn build_wireless_chip(
@@ -69,12 +71,42 @@ pub(super) fn build_wireless_chip(
             }
 
             let pct_badge = gtk4::Label::new(None);
-            set_badge_state(&pct_badge, view.badge_kind, &format!("{}%", view.pct.min(100)));
+            set_badge_state(
+                &pct_badge,
+                view.badge_kind,
+                &format!("{}%", view.pct.min(100)),
+            );
             pct_badge.add_css_class("nd-badge-inline");
             pct_badge.add_css_class("nd-tabular");
             chip_box.append(&pct_badge);
 
             chip_w.set_child(Some(&chip_box));
+            chip_w.set_visible(true);
+        } else if let Some((device, level)) = snap
+            .devices
+            .iter()
+            .filter_map(|d| d.level.map(|level| (d, level)))
+            .min_by_key(|(_, level)| *level)
+        {
+            // A coarse reading has no trustworthy percentage. Retain the
+            // existing pill while showing the reported level without a bar.
+            use crate::domains::BadgeKind;
+            use niridesk_sys::WirelessBatteryLevel::*;
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            let icon = safe_icon(Some(device.kind.icon_name()), "battery-good-symbolic");
+            icon.set_pixel_size(14);
+            row.append(&icon);
+            let label = gtk4::Label::new(None);
+            let (zh, en) = level.labels();
+            let kind = match level {
+                Critical => BadgeKind::Err,
+                Low => BadgeKind::Warn,
+                _ => BadgeKind::Ok,
+            };
+            set_badge_state(&label, kind, tr(loc, zh, en));
+            label.add_css_class("nd-badge-inline");
+            row.append(&label);
+            chip_w.set_child(Some(&row));
             chip_w.set_visible(true);
         } else {
             chip_w.set_visible(false);
