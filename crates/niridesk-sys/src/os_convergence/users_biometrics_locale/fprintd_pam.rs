@@ -3,7 +3,8 @@
 //!
 //! - **What this file owns**:
 //!   - [`FprintdPosture`] snapshot type and [`probe_fprintd_posture`] (`net.reactivated.Fprint`
-//!     system bus query bounded by a 700 ms timeout + bounded `/etc/pam.d/*` inspection).
+//!     owner lookup plus bounded `/etc/pam.d/*` inspection). No automatic
+//!     reader activation, fingerprint enumeration or authentication.
 //!   - [`patch_pam_fprintd_text`] idempotent line insertion/removal and
 //!     [`configure_fprintd_pam_via_polkit`] backed-up atomic Polkit installation.
 //! - **Explicitly does NOT own**: GNOME Keyring PAM auto-unlock (`system_ops/keyring_audit/`),
@@ -12,13 +13,10 @@
 //!   `/etc/pam.d/*` read to 256 KiB via `read_string_bounded_strict`, and backs up before install.
 
 use std::path::Path;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use zbus::{Connection, OwnedObjectPath, Proxy};
 
-use crate::app_store_and_netsec::validate_posix_username;
-use crate::passkey::sanitize_label_text;
+use crate::passkey::{FingerprintStatus, probe_fingerprint_service};
 use crate::system_ops::SystemOpsError;
 
 use super::super::polkit_install_bytes;
@@ -29,8 +27,8 @@ const ALLOWED_FPRINTD_PAM_SERVICES: &[&str] = &["niridesk-lock", "greetd", "polk
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FprintdPosture {
-    pub fprintd_available: bool,
-    pub enrolled_fingers: Vec<String>,
+    #[serde(default)]
+    pub fingerprint: FingerprintStatus,
     pub pam_module_installed: bool,
     pub lock_pam_enabled: bool,
     pub greetd_pam_enabled: bool,
@@ -103,8 +101,8 @@ fn pam_has_fprintd(path: &Path) -> bool {
         .is_some_and(|s| s.lines().any(pam_line_has_fprintd))
 }
 
-/// Probe `fprintd` fingerprint enrollment status via `zbus` and PAM configuration files.
-pub async fn probe_fprintd_posture(username: &str) -> FprintdPosture {
+/// Passive refresh. Only the bus directory and local PAM files are read.
+pub async fn probe_fprintd_posture() -> FprintdPosture {
     let (pam_module_installed, lock_pam_enabled, greetd_pam_enabled, polkit_pam_enabled) =
         tokio::task::spawn_blocking(|| {
             (
@@ -117,47 +115,8 @@ pub async fn probe_fprintd_posture(username: &str) -> FprintdPosture {
         .await
         .unwrap_or((false, false, false, false));
 
-    let user = username.trim();
-    let (fprintd_available, enrolled_fingers) = if validate_posix_username(user).is_ok() {
-        let query = async {
-            let conn = Connection::system().await.ok()?;
-            let mgr = Proxy::new(
-                &conn,
-                "net.reactivated.Fprint",
-                "/net/reactivated/Fprint/Manager",
-                "net.reactivated.Fprint.Manager",
-            )
-            .await
-            .ok()?;
-            let dev_path: OwnedObjectPath = mgr.call("GetDefaultDevice", &()).await.ok()?;
-            let dev = Proxy::new(
-                &conn,
-                "net.reactivated.Fprint",
-                dev_path.as_str(),
-                "net.reactivated.Fprint.Device",
-            )
-            .await
-            .ok()?;
-            let fingers: Vec<String> = dev.call("ListEnrolledFingers", &(user,)).await.ok()?;
-            let clean: Vec<String> = fingers
-                .into_iter()
-                .take(32)
-                .map(|s| sanitize_label_text(&s, 64))
-                .filter(|s| !s.is_empty())
-                .collect();
-            Some(clean)
-        };
-        match tokio::time::timeout(Duration::from_millis(700), query).await {
-            Ok(Some(f)) => (true, f),
-            _ => (false, Vec::new()),
-        }
-    } else {
-        (false, Vec::new())
-    };
-
     FprintdPosture {
-        fprintd_available,
-        enrolled_fingers,
+        fingerprint: probe_fingerprint_service().await,
         pam_module_installed,
         lock_pam_enabled,
         greetd_pam_enabled,

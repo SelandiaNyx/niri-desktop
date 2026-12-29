@@ -42,8 +42,10 @@ pub use crypto::{
 };
 pub use ctap2::{Ctap2Status, dispatch_ctap2_command};
 pub use hw_probe::{
-    FidoHidDeviceInfo, MasterKeyBackend, PasskeySecurityStatus, load_master_key_secret_service,
-    probe_fprintd_enrolled_count, probe_passkey_security_status, probe_tpm2_in, probe_uhid_access,
+    FidoHidDeviceInfo, FingerprintStatus, KeyringStatus, MasterKeyBackend, PasskeySecurityStatus,
+    SecurityDevices, inspect_fingerprint_enrollment, inspect_passkey_security_status,
+    load_master_key_secret_service, probe_fingerprint_service, probe_passkey_security_status,
+    probe_tpm2_in, probe_uhid_access,
     scan_fido_hid_devices_in, store_master_key_secret_service,
 };
 pub use ssh_agent::{

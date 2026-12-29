@@ -70,8 +70,8 @@ fn users_libc_wheel_guard_fprintd_pam_and_locale_vconsole() {
     assert_eq!((parsed.lang.as_str(), parsed.keymap.as_str(), parsed.console_font.as_str()), ("en_US.UTF-8", "us", "ter-v16n"));
 }
 
-#[tokio::test]
-async fn firmware_and_thunderbolt_usb_trust_redaction() {
+#[test]
+fn firmware_and_thunderbolt_usb_trust_redaction() {
     let td = TempDirGuard::new("trust");
     let tb = td.0.join("tb/0-1");
     fs::create_dir_all(&tb).unwrap();
@@ -91,7 +91,10 @@ async fn firmware_and_thunderbolt_usb_trust_redaction() {
     assert_eq!(devs.len(), 2);
     assert_eq!((devs[0].bus.as_str(), devs[0].id_tag.as_str()), ("Thunderbolt", "…cafe"));
     assert_eq!(devs[1].id_tag, "1050:0407");
-    let _fw = probe_fwupd_status().await;
+    assert_eq!(devs[1].authorized, Some(true));
+    fs::remove_file(usb.join("authorized")).unwrap();
+    let devices = scan_bus_trust_devices_in(&td.0.join("tb"), &td.0.join("usb"));
+    assert_eq!(devices[1].authorized, None);
 }
 
 #[tokio::test]

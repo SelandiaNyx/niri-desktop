@@ -246,79 +246,71 @@ fn group_confirm_body_matches_exact_bilingual_copy_and_truncates() {
 
 #[test]
 fn fprintd_summary_and_pam_toasts_cover_all_states_in_both_locales() {
+    use niridesk_sys::passkey::FingerprintStatus as Reader;
     let cases = [
         (
-            FprintdPosture {
-                fprintd_available: true,
-                enrolled_fingers: vec!["right-index".to_string(), "left-thumb".to_string()],
-                pam_module_installed: true,
-                lock_pam_enabled: true,
-                greetd_pam_enabled: false,
-                polkit_pam_enabled: false,
-            },
-            "fprintd 已就绪，已录入 2 枚指纹。PAM 模块：已安装",
-            "fprintd ready (2 enrolled fingers). PAM module: installed",
+            Reader::Count(2),
+            true,
+            "默认设备已录入 2 枚指纹。认证模块已安装",
+            "Default reader has 2 enrolled fingers. Authentication module installed",
         ),
         (
-            // Singular `"finger"` in `en_US` when count is 1; hostile finger names are not surfaced.
-            FprintdPosture {
-                fprintd_available: true,
-                enrolled_fingers: vec!["\u{202E}right-index\r\n\x07".to_string()],
-                pam_module_installed: true,
-                lock_pam_enabled: false,
-                greetd_pam_enabled: true,
-                polkit_pam_enabled: true,
-            },
-            "fprintd 已就绪，已录入 1 枚指纹。PAM 模块：已安装",
-            "fprintd ready (1 enrolled finger). PAM module: installed",
+            Reader::Count(1),
+            true,
+            "默认设备已录入 1 枚指纹。认证模块已安装",
+            "Default reader has 1 enrolled finger. Authentication module installed",
         ),
         (
-            FprintdPosture {
-                fprintd_available: true,
-                enrolled_fingers: Vec::new(),
-                pam_module_installed: false,
-                lock_pam_enabled: false,
-                greetd_pam_enabled: false,
-                polkit_pam_enabled: false,
-            },
-            "fprintd 已就绪，已录入 0 枚指纹。PAM 模块：未安装",
-            "fprintd ready (0 enrolled fingers). PAM module: missing",
+            Reader::Count(0),
+            false,
+            "默认设备已录入 0 枚指纹。认证模块未安装",
+            "Default reader has 0 enrolled fingers. Authentication module missing",
         ),
         (
-            FprintdPosture {
-                fprintd_available: false,
-                enrolled_fingers: vec!["left-index".to_string()],
-                pam_module_installed: true,
-                lock_pam_enabled: true,
-                greetd_pam_enabled: true,
-                polkit_pam_enabled: true,
-            },
-            "未检测到活跃的 fprintd 指纹服务。PAM 模块：已安装",
-            "No active fprintd reader detected. PAM module: installed",
+            Reader::NoReader,
+            true,
+            "未检测到默认指纹设备。认证模块已安装",
+            "No default fingerprint reader detected. Authentication module installed",
         ),
         (
-            FprintdPosture {
-                fprintd_available: false,
-                enrolled_fingers: Vec::new(),
-                pam_module_installed: false,
-                lock_pam_enabled: false,
-                greetd_pam_enabled: false,
-                polkit_pam_enabled: false,
-            },
-            "未检测到活跃的 fprintd 指纹服务。PAM 模块：未安装",
-            "No active fprintd reader detected. PAM module: missing",
+            Reader::Stopped,
+            false,
+            "指纹服务未运行，未查询录入信息。认证模块未安装",
+            "Fingerprint service stopped. Enrollment not checked. Authentication module missing",
+        ),
+        (
+            Reader::Running,
+            true,
+            "指纹服务运行中，未查询录入信息。认证模块已安装",
+            "Fingerprint service running. Enrollment not checked. Authentication module installed",
+        ),
+        (
+            Reader::Unknown,
+            true,
+            "无法核实指纹状态。认证模块已安装",
+            "Fingerprint status unknown. Authentication module installed",
         ),
     ];
-
-    for (posture, expected_zh, expected_en) in &cases {
+    for (status, installed, expected_zh, expected_en) in &cases {
+        let posture = &FprintdPosture {
+            fingerprint: *status,
+            pam_module_installed: *installed,
+            ..Default::default()
+        };
         let zh = format_fprintd_summary(UiLocale::ZhCn, posture);
         let en = format_fprintd_summary(UiLocale::EnUs, posture);
         assert_eq!(zh, *expected_zh);
         assert_eq!(en, *expected_en);
         assert!(!contains_cjk(&en));
         assert!(!has_control_or_bidi(&zh) && !has_control_or_bidi(&en));
-        assert_eq!(validate_single_language_copy(DesignLocale::ZhCn, &zh), Ok(()));
-        assert_eq!(validate_single_language_copy(DesignLocale::EnUs, &en), Ok(()));
+        assert_eq!(
+            validate_single_language_copy(DesignLocale::ZhCn, &zh),
+            Ok(())
+        );
+        assert_eq!(
+            validate_single_language_copy(DesignLocale::EnUs, &en),
+            Ok(())
+        );
     }
 
     assert_eq!(

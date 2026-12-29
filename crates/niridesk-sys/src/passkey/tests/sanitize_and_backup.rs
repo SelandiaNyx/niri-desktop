@@ -109,8 +109,8 @@ async fn ssh_agent_ed25519_sk_socket_and_env_dropin_roundtrip() {
     assert!(!is_ssh_agent_env_dropin_enabled_in(&td.0));
 }
 
-#[tokio::test]
-async fn hw_probe_synthetic_tpm_hid_fido_and_live_readonly() {
+#[test]
+fn hw_probe_synthetic_tpm_hid_fido_only() {
     let td = TempDirGuard::new("hw");
     let tpm_dir = td.0.join("tpm/tpm0");
     fs::create_dir_all(&tpm_dir).unwrap();
@@ -133,9 +133,6 @@ async fn hw_probe_synthetic_tpm_hid_fido_and_live_readonly() {
     assert_eq!(devs[0].vendor_id, 0x1050);
     assert_eq!(devs[0].product_id, 0x0407);
     assert_eq!(devs[0].product_name, "Yubico YubiKey FIDO+CCID");
-
-    // Live read-only probe must succeed without error
-    let _status = probe_passkey_security_status().await;
 }
 
 #[test]

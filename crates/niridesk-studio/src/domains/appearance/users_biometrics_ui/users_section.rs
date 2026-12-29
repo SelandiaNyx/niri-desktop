@@ -137,18 +137,23 @@ pub(super) fn populate_users_list(
         if let Some(sub) = &row.subtitle {
             sub.add_css_class("nd-user-content");
         }
+        // Measure one column from the widest label. Mixed-width GTK flow
+        // allocation can undercount the last line and draw its controls
+        // on top of the next account or the fingerprint status.
         let pills = gtk4::FlowBox::builder()
+            .homogeneous(true)
             .selection_mode(gtk4::SelectionMode::None)
             .min_children_per_line(1)
             .max_children_per_line(4)
             .column_spacing(4)
             .row_spacing(4)
-            .halign(gtk4::Align::End)
+            .halign(gtk4::Align::Fill)
             .build();
 
         for &grp in CURATED_GROUPS {
             let has = acct.groups.iter().any(|g| g == grp);
             let b = make_pill_button(grp, has);
+            b.add_css_class("nd-user-content");
             let locked_wheel = is_locked_last_wheel(grp, has, wheel_admins);
             b.set_sensitive(!ctx.read_only && !locked_wheel);
             if locked_wheel {
@@ -209,7 +214,11 @@ fn connect_group_pill(
                     },
                     move |res| match res {
                         Ok(Ok(())) => {
-                            cd_end.toast(tr(loc, "用户组权限已更新。", "Group membership updated."));
+                            cd_end.toast(tr(
+                                loc,
+                                "用户组权限已更新。",
+                                "Group membership updated.",
+                            ));
                             trigger_refresh(&rf_end);
                         }
                         Ok(Err(e)) => cd_end.toast(&format_group_failed_toast(loc, &e)),

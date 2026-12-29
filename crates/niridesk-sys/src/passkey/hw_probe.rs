@@ -3,6 +3,8 @@
 //!
 //! - **What this file owns**:
 //!   - [`MasterKeyBackend`], [`FidoHidDeviceInfo`], [`PasskeySecurityStatus`].
+//!   - `posture` separates passive service discovery from explicit inspection.
+//!     Only the existing key store/load functions can open a secret session.
 //!   - Dynamic, non-destructive probes accepting injectable roots (`*_in`) for unit tests.
 //!   - Secret Service (`org.freedesktop.secrets`) master-key store/load (`application = "niridesk-passkey"`).
 //! - **Explicitly does NOT own**: Opening `/dev/hidraw*` for writes, TPM NV writes, or browser keyrings.
@@ -14,7 +16,7 @@ use std::ffi::CString;
 use std::fs;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::Duration;
 
@@ -22,11 +24,13 @@ use serde::{Deserialize, Serialize};
 use zbus::{Connection, OwnedObjectPath, OwnedVariant as OwnedValue, Proxy, Variant as Value};
 
 use super::PasskeyError;
-use super::crypto::{SensitiveBytes, is_process_dumpable};
+use super::crypto::SensitiveBytes;
+
+mod posture;
+pub use posture::*;
 
 const MAX_HID_DESC_BYTES: u64 = 4_096;
 const SECRET_SERVICE_TIMEOUT: Duration = Duration::from_millis(800);
-const FPRINTD_TIMEOUT: Duration = Duration::from_millis(500);
 const SECRET_APP_TAG: &str = "niridesk-passkey";
 const SECRET_LABEL: &str = "NiriDesk Passkey Vault Master Key";
 
@@ -48,22 +52,10 @@ pub struct FidoHidDeviceInfo {
     pub product_id: u16,
 }
 
-/// Live hardware & session security posture snapshot for Studio Domain 8.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PasskeySecurityStatus {
-    pub tpm2_present: bool,
-    pub tpm2_accessible: bool,
-    pub secret_service_unlocked: bool,
-    pub fprintd_available: bool,
-    pub fprintd_enrolled_count: usize,
-    pub uhid_present: bool,
-    pub uhid_accessible: bool,
-    pub fido_hid_devices: Vec<FidoHidDeviceInfo>,
-    pub process_dumpable: bool,
-    pub active_backend: MasterKeyBackend,
-}
-
 fn check_rw_access(path: &Path) -> bool {
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_char_device()) {
+        return false;
+    }
     let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
@@ -74,24 +66,37 @@ fn check_rw_access(path: &Path) -> bool {
 
 /// Probe TPM 2.0 presence via sysfs and read/write device accessibility.
 pub fn probe_tpm2_in(sys_tpm_root: &Path, dev_tpmrm0: &Path, dev_tpm0: &Path) -> (bool, bool) {
+    find_tpm2(sys_tpm_root, |_| {
+        check_rw_access(dev_tpmrm0) || check_rw_access(dev_tpm0)
+    })
+}
+
+/// Associate a TPM version with its own device nodes. Multi-TPM systems
+/// can expose a 1.x chip at index zero and a 2.x chip at a later index.
+fn find_tpm2(sys_root: &Path, has_access: impl Fn(u32) -> bool) -> (bool, bool) {
     let mut present = false;
-    if let Ok(entries) = fs::read_dir(sys_tpm_root) {
-        for entry in entries.flatten() {
-            let ver_path = entry.path().join("tpm_version_major");
-            if let Ok(raw) =
-                crate::fs_safe::read_string_bounded_strict(&ver_path, 4 * 1024, false)
-                && raw.trim() == "2"
+    if let Ok(entries) = fs::read_dir(sys_root) {
+        for entry in entries.take(256).flatten() {
+            let Some(index) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix("tpm"))
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let version = entry.path().join("tpm_version_major");
+            if crate::fs_safe::read_string_bounded_strict(&version, 4 * 1024, false)
+                .is_ok_and(|s| s.trim() == "2")
             {
                 present = true;
-                break;
+                if has_access(index) {
+                    return (true, true);
+                }
             }
         }
     }
-    if !present {
-        return (false, false);
-    }
-    let accessible = check_rw_access(dev_tpmrm0) || check_rw_access(dev_tpm0);
-    (true, accessible)
+    (present, false)
 }
 
 /// Probe `/dev/uhid` existence and read/write accessibility.
@@ -123,7 +128,9 @@ pub fn descriptor_has_fido_usage_page(desc: &[u8]) -> bool {
         };
         let item_type = (prefix >> 2) & 0x03;
         let tag = (prefix >> 4) & 0x0F;
-        if item_type == 1 && tag == 0 && size == 2
+        if item_type == 1
+            && tag == 0
+            && size == 2
             && let Some(payload) = desc.get(i + 1..i + 3)
             && u16::from_le_bytes([payload[0], payload[1]]) == 0xF1D0
         {
@@ -162,26 +169,54 @@ fn parse_hid_uevent(uevent: &str) -> (String, u16, u16) {
 
 /// Strictly read-only scan of `/sys/class/hidraw` for FIDO2 (`0xF1D0`) devices (never opens `/dev/hidraw*`).
 pub fn scan_fido_hid_devices_in(sys_hidraw_root: &Path) -> Vec<FidoHidDeviceInfo> {
+    inspect_fido_in(sys_hidraw_root).0
+}
+
+// Inventory can retain partial results. A numeric posture tile, however,
+// must distinguish an incomplete scan from zero devices.
+fn inspect_fido_in(sys_hidraw_root: &Path) -> (Vec<FidoHidDeviceInfo>, bool) {
     let Ok(entries) = fs::read_dir(sys_hidraw_root) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let mut out = Vec::new();
-    for entry in entries.flatten() {
+    let mut complete = true;
+    for (index, entry) in entries.take(257).enumerate() {
+        if index == 256 {
+            complete = false;
+            break;
+        }
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
         let hidraw_name = super::sanitize_label_text(&entry.file_name().to_string_lossy(), 64);
-        if hidraw_name.is_empty() {
+        if !hidraw_name
+            .strip_prefix("hidraw")
+            .is_some_and(|n| n.parse::<u32>().is_ok())
+        {
+            complete = false;
             continue;
         }
         let dev_dir = entry.path().join("device");
         let desc_path = dev_dir.join("report_descriptor");
         let Ok(file) = fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NONBLOCK)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
             .open(desc_path)
         else {
+            complete = false;
             continue;
         };
         let mut desc = Vec::new();
-        if file.take(MAX_HID_DESC_BYTES).read_to_end(&mut desc).is_err() {
+        if !file.metadata().is_ok_and(|metadata| metadata.is_file())
+            || file
+                .take(MAX_HID_DESC_BYTES + 1)
+                .read_to_end(&mut desc)
+                .is_err()
+            || desc.is_empty()
+            || desc.len() as u64 > MAX_HID_DESC_BYTES
+        {
+            complete = false;
             continue;
         }
         if !descriptor_has_fido_usage_page(&desc) {
@@ -202,38 +237,7 @@ pub fn scan_fido_hid_devices_in(sys_hidraw_root: &Path) -> Vec<FidoHidDeviceInfo
         });
     }
     out.sort_by(|a, b| a.hidraw_name.cmp(&b.hidraw_name));
-    out
-}
-
-/// Async bounded query for `fprintd` fingerprint enrollment count via `net.reactivated.Fprint`.
-pub async fn probe_fprintd_enrolled_count(username: &str) -> (bool, usize) {
-    let work = async {
-        let conn = Connection::system().await.ok()?;
-        let mgr = Proxy::new(
-            &conn,
-            "net.reactivated.Fprint",
-            "/net/reactivated/Fprint/Manager",
-            "net.reactivated.Fprint.Manager",
-        )
-        .await
-        .ok()?;
-        let dev_path: OwnedObjectPath = mgr.call("GetDefaultDevice", &()).await.ok()?;
-        let dev = Proxy::new(
-            &conn,
-            "net.reactivated.Fprint",
-            dev_path.as_str(),
-            "net.reactivated.Fprint.Device",
-        )
-        .await
-        .ok()?;
-        let prints: Vec<String> = dev.call("ListEnrolledFingers", &(username,)).await.ok()?;
-        Some((true, prints.len()))
-    };
-    tokio::time::timeout(FPRINTD_TIMEOUT, work)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or((false, 0))
+    (out, complete)
 }
 
 async fn open_secret_service() -> Result<(Connection, OwnedObjectPath, OwnedObjectPath), PasskeyError> {
@@ -377,41 +381,4 @@ pub async fn load_master_key_secret_service() -> Result<Option<SensitiveBytes>, 
             .map_err(|_| PasskeyError::KeyringUnavailable("GetSecret timed out".into()))?
             .map_err(|e| PasskeyError::KeyringUnavailable(e.to_string()))?;
     Ok(Some(SensitiveBytes::new(value)))
-}
-
-/// Aggregate all read-only hardware, keyring, biometric, and process-hardening posture probes.
-pub async fn probe_passkey_security_status() -> PasskeySecurityStatus {
-    let (tpm2_present, tpm2_accessible) = probe_tpm2_in(
-        Path::new("/sys/class/tpm"),
-        Path::new("/dev/tpmrm0"),
-        Path::new("/dev/tpm0"),
-    );
-    let (uhid_present, uhid_accessible) = probe_uhid_access(Path::new("/dev/uhid"));
-    let fido_hid_devices = scan_fido_hid_devices_in(Path::new("/sys/class/hidraw"));
-    let secret_service_unlocked = open_secret_service().await.is_ok();
-    let username = crate::fs_safe::current_username_trusted().unwrap_or_default();
-    let (fprintd_available, fprintd_enrolled_count) = if username.is_empty() {
-        (false, 0)
-    } else {
-        probe_fprintd_enrolled_count(&username).await
-    };
-    let active_backend = if secret_service_unlocked {
-        MasterKeyBackend::SecretService
-    } else if tpm2_accessible {
-        MasterKeyBackend::Tpm2
-    } else {
-        MasterKeyBackend::Argon2idPassphrase
-    };
-    PasskeySecurityStatus {
-        tpm2_present,
-        tpm2_accessible,
-        secret_service_unlocked,
-        fprintd_available,
-        fprintd_enrolled_count,
-        uhid_present,
-        uhid_accessible,
-        fido_hid_devices,
-        process_dumpable: is_process_dumpable(),
-        active_backend,
-    }
 }

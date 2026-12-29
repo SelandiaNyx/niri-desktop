@@ -5,6 +5,10 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Firmware and security devices
+
+- Check devices on request, separate local firmware results from online metadata refresh, and keep fingerprint counts and keyring status unknown when unavailable.
+
 ### Application identity, containers and networking
 
 - Distinguish local executable evidence, Flatpak scopes and case-sensitive Android packages in the task tree. Review Android startup or thawing before dispatch from Studio or the desktop launcher.

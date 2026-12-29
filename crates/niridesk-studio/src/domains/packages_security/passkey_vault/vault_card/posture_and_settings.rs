@@ -1,7 +1,7 @@
 //! Hardware posture 3-tile grid and SSH agent / unlock-latch settings for `"pkg-passkey-vault"`.
 //!
 //! What this file owns:
-//! - Displaying TPM2/AEAD backend, FIDO2 HID device count, and `fprintd` biometric posture tiles.
+//! - Displaying keyring status, requested hardware checks and fingerprint enrollment counts.
 //! - Rendering SSH agent `environment.d` drop-in switch and unlock latch segmented control,
 //!   honoring `runtime.read_only_mode`.
 //!
@@ -14,8 +14,8 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::passkey::{
-    MasterKeyBackend, default_passkey_config_path, save_passkey_config,
-    write_ssh_agent_env_dropin_in,
+    FingerprintStatus, KeyringStatus, PasskeySecurityStatus, default_passkey_config_path,
+    save_passkey_config, write_ssh_agent_env_dropin_in,
 };
 
 use super::{PasskeyUiSnapshot, xdg_config_dir};
@@ -45,75 +45,81 @@ fn make_posture_tile(title: &str, value: &str, hint: &str) -> gtk4::Box {
     tile
 }
 
-fn backend_display_label(backend: MasterKeyBackend, loc: UiLocale) -> &'static str {
-    match backend {
-        MasterKeyBackend::Tpm2 => "TPM2",
-        MasterKeyBackend::SecretService => "Secret Service",
-        MasterKeyBackend::Argon2idPassphrase => tr(loc, "Argon2id 口令", "Argon2id Passphrase"),
-    }
+/// A visible device or unlocked keyring does not prove which mechanism
+/// protects a particular vault. Describe only observations we actually made.
+pub(super) fn posture_text(
+    status: Option<PasskeySecurityStatus>,
+    loc: UiLocale,
+) -> [(String, String); 3] {
+    let unknown = tr(loc, "未知", "Unknown");
+    let unchecked = tr(loc, "未查询", "Not checked");
+    let keyring = match status.map(|s| s.keyring) {
+        None => unchecked,
+        Some(KeyringStatus::Stopped) => tr(loc, "未运行", "Stopped"),
+        Some(KeyringStatus::Running) => tr(loc, "运行中", "Running"),
+        Some(KeyringStatus::NoDefaultCollection) => tr(loc, "无默认集合", "No default collection"),
+        Some(KeyringStatus::Unlocked) => tr(loc, "已解锁", "Unlocked"),
+        Some(KeyringStatus::Locked) => tr(loc, "已锁定", "Locked"),
+        Some(KeyringStatus::Unknown) => unknown,
+    };
+    let devices = status.and_then(|s| s.devices);
+    let tpm = match devices {
+        None => tr(loc, "硬件未检查", "Hardware not checked"),
+        Some(info) if info.tpm2_accessible => tr(loc, "可信模块可访问", "TPM accessible"),
+        Some(info) if info.tpm2_present => tr(loc, "可信模块受限", "TPM access restricted"),
+        Some(_) => tr(loc, "未检测到可信模块", "No TPM detected"),
+    };
+    let keys = devices.and_then(|d| d.detected_keys).map_or_else(
+        || {
+            if devices.is_some() {
+                unknown.to_owned()
+            } else {
+                unchecked.to_owned()
+            }
+        },
+        |n| n.to_string(),
+    );
+    let hid = match devices {
+        None => tr(loc, "按需检查", "Check on request"),
+        Some(info) if info.uhid_accessible => tr(loc, "虚拟输入可用", "Virtual input available"),
+        Some(_) => tr(loc, "虚拟输入不可用", "Virtual input unavailable"),
+    };
+    let (prints, note) = match status.map(|s| s.fingerprints) {
+        None => (unchecked.to_owned(), tr(loc, "当前账户", "Current account")),
+        Some(FingerprintStatus::Count(n)) => (
+            n.to_string(),
+            tr(loc, "默认设备已录入", "Enrolled on default reader"),
+        ),
+        Some(FingerprintStatus::NoReader) => {
+            (tr(loc, "无默认设备", "No default reader").into(), unchecked)
+        }
+        Some(FingerprintStatus::Running) => {
+            (unchecked.into(), tr(loc, "服务运行中", "Service running"))
+        }
+        Some(FingerprintStatus::Stopped) => {
+            (unchecked.into(), tr(loc, "服务未运行", "Service stopped"))
+        }
+        Some(FingerprintStatus::Unknown) => {
+            (unknown.into(), tr(loc, "未能核实", "Could not verify"))
+        }
+    };
+    [
+        (keyring.into(), tpm.into()),
+        (keys, hid.into()),
+        (prints, note.into()),
+    ]
 }
 
 pub(super) fn append_posture_grid(db: &gtk4::Box, snap: &PasskeyUiSnapshot, loc: UiLocale) {
     let grid = build_tile_grid(3);
-    let (bk_val, bk_hint) = match snap.status.as_ref() {
-        Some(st) => (
-            backend_display_label(st.active_backend, loc).to_string(),
-            if st.tpm2_present {
-                tr(loc, "TPM2 已探测", "TPM2 detected")
-            } else {
-                tr(loc, "纯软件加密", "Software AEAD")
-            }
-            .to_string(),
-        ),
-        None => (
-            tr(loc, "探测中", "Probing").into(),
-            tr(loc, "只读安全检查", "Read-only check").into(),
-        ),
-    };
-    let (hid_val, hid_hint) = match snap.status.as_ref() {
-        Some(st) => (
-            format!("{}", st.fido_hid_devices.len()),
-            if st.uhid_accessible {
-                tr(loc, "uhid 可用", "uhid ready")
-            } else {
-                tr(loc, "只读探测", "Read-only")
-            }
-            .to_string(),
-        ),
-        None => (
-            "—".into(),
-            tr(loc, "USB FIDO2 设备", "USB FIDO2 keys").into(),
-        ),
-    };
-    let (bio_val, bio_hint): (String, String) = match snap.status.as_ref() {
-        Some(st) if st.fprintd_enrolled_count > 0 => (
-            format!("{}", st.fprintd_enrolled_count),
-            tr(loc, "已录入指纹", "Enrolled prints").to_string(),
-        ),
-        Some(_) => (
-            tr(loc, "口令验证", "Passphrase").to_string(),
-            tr(loc, "无指纹设备回退", "No fprintd scanner").to_string(),
-        ),
-        None => (
-            "—".to_string(),
-            tr(loc, "生物识别状态", "Biometrics").to_string(),
-        ),
-    };
-    append_tile_to_grid(
-        &grid,
-        &make_posture_tile(tr(loc, "保护后端", "Protection"), &bk_val, &bk_hint),
-        150,
-    );
-    append_tile_to_grid(
-        &grid,
-        &make_posture_tile(tr(loc, "FIDO2 硬件密钥", "FIDO2 Keys"), &hid_val, &hid_hint),
-        150,
-    );
-    append_tile_to_grid(
-        &grid,
-        &make_posture_tile(tr(loc, "用户验证", "Verification"), &bio_val, &bio_hint),
-        150,
-    );
+    let titles = [
+        tr(loc, "密钥环", "Keyring"),
+        tr(loc, "硬件安全密钥", "Security keys"),
+        tr(loc, "指纹录入", "Fingerprints"),
+    ];
+    for (title, (value, description)) in titles.into_iter().zip(posture_text(snap.status, loc)) {
+        append_tile_to_grid(&grid, &make_posture_tile(title, &value, &description), 150);
+    }
     db.append(&grid);
 }
 

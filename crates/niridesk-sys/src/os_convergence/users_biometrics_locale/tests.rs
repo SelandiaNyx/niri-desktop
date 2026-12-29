@@ -531,8 +531,7 @@ fn read_system_locale_vconsole_in_handles_missing_quotes_bidi_and_fault_isolatio
 #[test]
 fn serde_roundtrip_and_regular_users_invariants() {
     let posture = FprintdPosture {
-        fprintd_available: true,
-        enrolled_fingers: vec!["right-index-finger".to_string()],
+        fingerprint: crate::passkey::FingerprintStatus::Count(1),
         pam_module_installed: true,
         lock_pam_enabled: true,
         greetd_pam_enabled: false,

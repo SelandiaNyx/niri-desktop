@@ -195,3 +195,8 @@ Stage 直接使用协议与文件库。Wayland 的剪贴板和空闲工作线程
 - **防火墙**。管理器、作用范围、规则集合与预期逆操作一同确认。只允许精确识别的简单规则。[firewalld](https://firewalld.org/documentation/man-pages/firewall-cmd.html) 区分默认区域中的当前与永久规则，不做整体重载。[UFW](https://man.archlinux.org/man/ufw.8.en) 不按行号删除。管理器竞争、远程登录风险、查询不完整或规则漂移均阻止相应变更。授权期间存在外部并发窗口，结果未知时主动刷新。
 - **会话变量**。代理与用户环境变量各有独立目录身份、文件前后内容和最近一次变更记录。保留注释与非本域变量，拒绝在两份文件之间替换目标。设置由[用户服务管理器](https://www.freedesktop.org/software/systemd/man/latest/environment.d.html)读取，当前运行的应用不随文件即时更新。
 - **主窗口帮助**。Wayland 上 GTK 4.24.0 至 4.24.2 的主窗口用不接收输入的同窗标签显示文本提示。指针离开、换页、焦点变更和窗口关闭会取消相关回调。保留原控件的辅助功能说明。其他版本、独立窗口和非文本提示走原有路径。
+## 15. 固件和安全设备
+
+- 页面默认只查询总线登记信息与本地公开状态。确认后才允许启动固件或指纹服务。请求绑定到已验证身份的唯一总线名，完成后再核对所有者。服务重启、超时、截断或部分设备不可读时不推断总数。
+- [fwupd](https://github.com/fwupd/fwupd/blob/main/src/org.freedesktop.fwupd.xml) 按完整设备标识查询本地升级。联网刷新元数据单独鉴权，完成后只读回仍在运行的服务。刷新不安装固件。
+- [指纹设备接口](https://fprint.freedesktop.org/fprintd-dev/Device.html) 使用调用者身份获取登记摘要。两个入口共用同一后端。检查[密钥环](https://specifications.freedesktop.org/secret-service/latest/org.freedesktop.Secret.Collection.html)只读取已运行服务的默认集合锁状态。此路径不会打开传输会话、读取凭据或解锁。硬件可见性不代表目前保存密钥的方式。

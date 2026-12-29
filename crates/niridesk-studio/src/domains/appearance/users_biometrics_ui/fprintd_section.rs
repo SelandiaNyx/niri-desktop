@@ -18,6 +18,7 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::os_convergence::{FprintdPosture, configure_fprintd_pam_via_polkit};
+use niridesk_sys::passkey::FingerprintStatus as Reader;
 
 use crate::domains::{DomainCoordinator, build_list_row, clear_box_children, set_pointer};
 use crate::runtime::StudioRuntime;
@@ -26,36 +27,42 @@ use super::sanitize::{MAX_SERVICE_CHARS, format_error_toast, sanitize_field_or_f
 use super::{WeakRefreshSlot, trigger_refresh};
 
 pub(super) fn format_fprintd_summary(loc: UiLocale, fp: &FprintdPosture) -> String {
-    match loc {
-        UiLocale::ZhCn => {
-            let pam = if fp.pam_module_installed {
-                "已安装"
-            } else {
-                "未安装"
-            };
-            if fp.fprintd_available {
-                format!(
-                    "fprintd 已就绪，已录入 {} 枚指纹。PAM 模块：{pam}",
-                    fp.enrolled_fingers.len()
-                )
-            } else {
-                format!("未检测到活跃的 fprintd 指纹服务。PAM 模块：{pam}")
-            }
-        }
-        UiLocale::EnUs => {
-            let pam = if fp.pam_module_installed {
-                "installed"
-            } else {
-                "missing"
-            };
-            if fp.fprintd_available {
-                let count = fp.enrolled_fingers.len();
+    let pam = if fp.pam_module_installed {
+        tr(loc, "已安装", "installed")
+    } else {
+        tr(loc, "未安装", "missing")
+    };
+    let status = match fp.fingerprint {
+        Reader::Count(count) => match loc {
+            UiLocale::ZhCn => format!("默认设备已录入 {count} 枚指纹"),
+            UiLocale::EnUs => {
                 let noun = if count == 1 { "finger" } else { "fingers" };
-                format!("fprintd ready ({count} enrolled {noun}). PAM module: {pam}")
-            } else {
-                format!("No active fprintd reader detected. PAM module: {pam}")
+                format!("Default reader has {count} enrolled {noun}")
             }
-        }
+        },
+        Reader::NoReader => tr(
+            loc,
+            "未检测到默认指纹设备",
+            "No default fingerprint reader detected",
+        )
+        .into(),
+        Reader::Stopped => tr(
+            loc,
+            "指纹服务未运行，未查询录入信息",
+            "Fingerprint service stopped. Enrollment not checked",
+        )
+        .into(),
+        Reader::Running => tr(
+            loc,
+            "指纹服务运行中，未查询录入信息",
+            "Fingerprint service running. Enrollment not checked",
+        )
+        .into(),
+        Reader::Unknown => tr(loc, "无法核实指纹状态", "Fingerprint status unknown").into(),
+    };
+    match loc {
+        UiLocale::ZhCn => format!("{status}。认证模块{pam}"),
+        UiLocale::EnUs => format!("{status}. Authentication module {pam}"),
     }
 }
 

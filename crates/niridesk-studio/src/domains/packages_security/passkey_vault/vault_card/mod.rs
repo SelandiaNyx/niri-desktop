@@ -6,6 +6,7 @@
 //! - `lists_and_backup`: saved passkeys, SSH/SK keys, and offline encrypted backup disclosure
 //!   using `glib::WeakRef` card anchors & `WeakRefreshSlot` to break strong reference cycles.
 
+mod inspection;
 mod lists_and_backup;
 mod posture_and_settings;
 
@@ -22,13 +23,13 @@ use niridesk_sys::passkey::{
     load_passkey_config, probe_passkey_security_status,
 };
 
+use crate::domains::{DomainCoordinator, build_section_card, clear_box_children, make_pill_button};
+use crate::runtime::StudioRuntime;
 use lists_and_backup::{
     VaultActionCtx, append_advanced_backup_disclosure, append_passkeys_section,
     append_ssh_keys_section,
 };
 use posture_and_settings::{append_posture_grid, append_ssh_and_latch_settings};
-use crate::domains::{DomainCoordinator, build_section_card, clear_box_children, make_pill_button};
-use crate::runtime::StudioRuntime;
 
 pub(super) type RefreshSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 pub(super) type WeakRefreshSlot = Weak<RefCell<Option<Rc<dyn Fn()>>>>;
@@ -88,6 +89,10 @@ pub(in crate::domains::packages_security) fn build_passkey_vault_card(
     );
 
     let refresh_btn = make_pill_button(tr(loc, "刷新", "Refresh"), false);
+    refresh_btn.set_sensitive(!runtime.read_only_mode);
+    let check_btn = make_pill_button(tr(loc, "检查设备", "Check devices"), false);
+    check_btn.set_sensitive(false);
+    actions.append(&check_btn);
     actions.append(&refresh_btn);
 
     let status_lbl = gtk4::Label::new(None);
@@ -97,6 +102,8 @@ pub(in crate::domains::packages_security) fn build_passkey_vault_card(
     status_lbl.set_visible(false);
 
     let dynamic_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    let posture = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    body.append(&posture);
     body.append(&dynamic_box);
     body.append(&status_lbl);
 
@@ -119,6 +126,7 @@ pub(in crate::domains::packages_security) fn build_passkey_vault_card(
 
     let render_fn: Rc<dyn Fn()> = {
         let db_w = dynamic_box.downgrade();
+        let posture_w = posture.downgrade();
         let snap_r = Rc::clone(&snap_rc);
         let sup_r = Rc::clone(&suppress_sw);
         let rt_c = runtime.clone();
@@ -132,7 +140,10 @@ pub(in crate::domains::packages_security) fn build_passkey_vault_card(
             clear_box_children(&db);
             let snap = snap_r.borrow().clone();
 
-            append_posture_grid(&db, &snap, loc);
+            if let Some(host) = posture_w.upgrade() {
+                clear_box_children(&host);
+                append_posture_grid(&host, &snap, loc);
+            }
             append_ssh_and_latch_settings(&db, &snap, &sup_r, &rt_c, &coord_c, &status_c, loc);
 
             let act_ctx = VaultActionCtx {
@@ -149,31 +160,58 @@ pub(in crate::domains::packages_security) fn build_passkey_vault_card(
         })
     };
 
+    let gate = Rc::new(inspection::Gate::default());
+    inspection::wire(
+        &check_btn,
+        &posture,
+        runtime,
+        coord,
+        loc,
+        gate.clone(),
+        snap_rc.clone(),
+    );
     let trigger_refresh: Rc<dyn Fn()> = {
+        let manual = check_btn.downgrade();
+        let set_status = set_status.clone();
         let rt_c = runtime.clone();
         let coord_c = coord.clone();
         let snap_r = Rc::clone(&snap_rc);
         let sup_r = Rc::clone(&suppress_sw);
         let render_c = Rc::clone(&render_fn);
         Rc::new(move || {
+            let Some(ticket) = gate.begin_refresh(rt_c.read_only_mode) else {
+                return;
+            };
+            let gate = gate.clone();
+            let manual = manual.clone();
+            let set_status = set_status.clone();
+            if let Some(button) = manual.upgrade() {
+                button.set_sensitive(false);
+                button.set_label(tr(loc, "检查设备", "Check devices"));
+            }
             let snap_in = Rc::clone(&snap_r);
             let sup_in = Rc::clone(&sup_r);
             let render_in = Rc::clone(&render_c);
             coord_c.spawn_scoped(
                 &rt_c,
                 async move {
-                    let (mut snap, status) = tokio::join!(
-                        async {
-                            tokio::task::spawn_blocking(load_snapshot_blocking)
-                                .await
-                                .unwrap_or_default()
-                        },
+                    tokio::join!(
+                        tokio::task::spawn_blocking(load_snapshot_blocking),
                         probe_passkey_security_status(),
-                    );
-                    snap.status = Some(status);
-                    snap
+                    )
                 },
-                move |snap| {
+                move |(snap, status)| {
+                    if !gate.finish(ticket) {
+                        return;
+                    }
+                    if let Some(button) = manual.upgrade() {
+                        button.set_sensitive(true);
+                    }
+                    let Ok(mut snap) = snap else {
+                        set_status(tr(loc, "无法刷新保险箱。", "Could not refresh the vault."));
+                        return;
+                    };
+                    snap.status = Some(status);
                     *snap_in.borrow_mut() = snap;
                     sup_in.set(true);
                     render_in();
@@ -194,7 +232,17 @@ pub(in crate::domains::packages_security) fn build_passkey_vault_card(
         refresh_btn.connect_clicked(move |_| rf());
     }
 
-    render_fn();
-    trigger_refresh();
+    // Avoid showing an empty key list or editable defaults before the
+    // public index and settings have been loaded. Preview never loads them.
+    append_posture_grid(&posture, &snap_rc.borrow(), loc);
+    if runtime.read_only_mode {
+        set_status(tr(
+            loc,
+            "只读预览，未查询保险箱或安全设备。",
+            "Read-only preview. Vault and security devices not checked.",
+        ));
+    } else {
+        trigger_refresh();
+    }
     card
 }
