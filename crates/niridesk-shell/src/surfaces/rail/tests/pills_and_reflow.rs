@@ -381,7 +381,7 @@ fn multi_island_live_reparenting_empty_ws_dots_and_telemetry_micro_meters() {
                     model_name: "Test GPU".into(),
                     has_connected_display: true,
                 },
-                runtime_suspended: false,
+                runtime_suspended: Some(false),
                 busy_percent: 84.0,
                 engines: GpuEngineUtilization::default(),
                 vram_total_bytes: 12 * 1024 * 1024 * 1024,

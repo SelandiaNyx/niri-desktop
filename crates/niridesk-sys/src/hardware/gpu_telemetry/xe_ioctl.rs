@@ -1,18 +1,22 @@
 //! Intel `xe` DRM VRAM telemetry via unprivileged `DRM_IOCTL_XE_DEVICE_QUERY` ioctl pair.
 //!
-//! Safety invariants:
-//! - Callers must ensure the target device is not runtime-suspended (D3cold) before opening
-//!   its render node.
-//! - Opens the DRM render node read-only with `O_CLOEXEC | O_NONBLOCK` (no `O_NOFOLLOW`) and
-//!   releases the file descriptor deterministically via `FdGuard`.
+//! Restrict opens to a real xe render node matching the bound sysfs device,
+//! power policy and dev_t. Check before and after open. Do not accept an
+//! arbitrary character device or a by-path link for a driver-specific ioctl.
 
-use std::ffi::CString;
-use std::io;
-use std::mem::{align_of, size_of};
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
-
-use crate::hardware::types::HardwareError;
+use crate::hardware::{gpu_power::may_poll, types::HardwareError};
+use std::{
+    fs, io,
+    mem::{align_of, size_of},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            ffi::OsStrExt,
+            fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+        },
+    },
+    path::Path,
+};
 
 pub const DRM_IOCTL_XE_DEVICE_QUERY: libc::c_ulong = 0xc028_6440;
 pub const DRM_XE_DEVICE_QUERY_MEM_REGIONS: u32 = 1;
@@ -94,59 +98,75 @@ pub(in crate::hardware) fn parse_xe_mem_regions(raw_bytes: &[u8]) -> (u64, u64, 
     (vram_total, vram_used, sysmem_used)
 }
 
-/// Intel `xe` render node (e.g. `/dev/dri/renderD129`) in a single unprivileged ioctl pair.
+fn verify_node(path: &Path, meta: &fs::Metadata, expected: Option<&Path>) -> io::Result<()> {
+    let reject = || io::Error::new(io::ErrorKind::InvalidInput, "unverified xe render node");
+    let node = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(reject)?;
+    if !meta.file_type().is_char_device()
+        || path.parent() != Some(Path::new("/dev/dri"))
+        || !node
+            .strip_prefix("renderD")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(reject());
+    }
+    let drm = Path::new("/sys/class/drm").join(node);
+    let device = fs::canonicalize(drm.join("device"))?;
+    if let Some(expected) = expected
+        && fs::canonicalize(expected)? != device
+    {
+        return Err(reject());
+    }
+    let dev = meta.rdev();
+    let id = format!("{}:{}", libc::major(dev), libc::minor(dev));
+    if super::super::types::read_trimmed_sysfs(&drm.join("dev")).as_deref() != Some(id.as_str())
+        || fs::read_link(device.join("driver"))?.file_name() != Some(std::ffi::OsStr::new("xe"))
+        || !may_poll(&device)
+    {
+        return Err(reject());
+    }
+    Ok(())
+}
+
+/// Only vetted xe render nodes are eligible. Keep the public API for
+/// direct callers, while inventory consumers also supply their device.
 pub fn query_xe_vram_ioctl(
     render_node: impl AsRef<Path>,
 ) -> Result<(u64, u64, u64), HardwareError> {
-    let path = render_node.as_ref();
-    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, "invalid NUL in render node path")
-    })?;
+    query_device(render_node.as_ref(), None)
+}
 
-    // SAFETY: Valid NUL-terminated path opened read-only with `O_CLOEXEC | O_NONBLOCK`.
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK,
+pub(crate) fn query_xe_gpu(gpu: &crate::hardware::GpuDeviceInfo) -> Option<(u64, u64, u64)> {
+    query_device(gpu.render_node.as_deref()?, Some(&gpu.sysfs_device_path)).ok()
+}
+
+fn query_device(path: &Path, expected: Option<&Path>) -> Result<(u64, u64, u64), HardwareError> {
+    if path.as_os_str().as_bytes().contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid NUL in render node path",
         )
+        .into());
+    }
+    let err = |source| HardwareError::XeIoctl {
+        device: path.to_path_buf(),
+        source,
     };
-    if fd < 0 {
-        return Err(HardwareError::XeIoctl {
-            device: path.to_path_buf(),
-            source: io::Error::last_os_error(),
-        });
+    let before = fs::symlink_metadata(path).map_err(err)?;
+    verify_node(path, &before, expected).map_err(err)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOCTTY)
+        .open(path)
+        .map_err(err)?;
+    let after = file.metadata().map_err(err)?;
+    if (before.dev(), before.ino(), before.rdev()) != (after.dev(), after.ino(), after.rdev()) {
+        return Err(err(io::Error::other("render device replaced")));
     }
-
-    struct FdGuard(libc::c_int);
-    impl Drop for FdGuard {
-        fn drop(&mut self) {
-            // SAFETY: `self.0` is a valid open FD owned exclusively by `FdGuard`.
-            unsafe {
-                let _ = libc::close(self.0);
-            }
-        }
-    }
-    let _guard = FdGuard(fd);
-
-    // Ensure the opened render node is a character device before issuing a driver-specific ioctl.
-    // SAFETY: `libc::stat` is a plain C struct safe to zero-initialize before `fstat`.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `fd` is an open FD owned exclusively by `_guard` and `st` is valid writable storage.
-    if unsafe { libc::fstat(fd, &raw mut st) } != 0 {
-        return Err(HardwareError::XeIoctl {
-            device: path.to_path_buf(),
-            source: io::Error::last_os_error(),
-        });
-    }
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFCHR {
-        return Err(HardwareError::XeIoctl {
-            device: path.to_path_buf(),
-            source: io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "DRM render node is not a character device",
-            ),
-        });
-    }
+    verify_node(path, &after, expected).map_err(err)?;
+    let fd = file.as_raw_fd();
 
     let mut query = DrmXeDeviceQuery {
         extensions: 0,
@@ -185,7 +205,9 @@ pub fn query_xe_vram_ioctl(
         });
     }
 
-    let effective_len = usize::try_from(query.size).unwrap_or(byte_len).min(byte_len);
+    let effective_len = usize::try_from(query.size)
+        .unwrap_or(byte_len)
+        .min(byte_len);
     if effective_len < 8 {
         return Ok((0, 0, 0));
     }

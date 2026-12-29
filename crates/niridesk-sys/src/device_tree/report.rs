@@ -11,7 +11,7 @@ use std::env;
 use std::path::Path;
 
 use crate::audio::pulse_library_version;
-use crate::hardware::{classify_gpu_kind, discover_gpus, is_device_runtime_suspended};
+use crate::hardware::{classify_gpu_kind, discover_gpus};
 use crate::system_ops::{command_in_path, detect_cpu_topology};
 
 use super::pcie::{PcieDeviceInfo, probe_pcie_devices, read_sysfs_trimmed};
@@ -57,7 +57,7 @@ pub struct DiagnosticGpuSummary {
     pub kind_label: String,
     pub model_name: String,
     pub has_connected_display: bool,
-    pub runtime_suspended: bool,
+    pub runtime_suspended: Option<bool>,
 }
 
 /// Render a structured Markdown diagnostic report from `snap` and apply full redaction.
@@ -145,15 +145,17 @@ pub fn render_sanitized_diagnostic_report(
                 gpu.device_id,
                 gpu.kind_label,
                 gpu.driver,
-                if gpu.has_connected_display {
+                if gpu.runtime_suspended != Some(false) {
+                    "unknown"
+                } else if gpu.has_connected_display {
                     "connected"
                 } else {
                     "headless"
                 },
-                if gpu.runtime_suspended {
-                    "suspended"
-                } else {
-                    "active"
+                match gpu.runtime_suspended {
+                    Some(true) => "suspended",
+                    Some(false) => "active",
+                    None => "unknown",
                 }
             );
         }
@@ -286,13 +288,11 @@ pub fn generate_sanitized_diagnostic_report() -> String {
             kind_label: format!("{:?}", classify_gpu_kind(g)),
             model_name: g.model_name.clone(),
             has_connected_display: g.has_connected_display,
-            runtime_suspended: is_device_runtime_suspended(&g.sysfs_device_path),
+            runtime_suspended: crate::fs_safe::runtime_power::State::read(&g.sysfs_device_path).suspended(),
         })
         .collect();
 
-    let cpu_governor = read_sysfs_trimmed(Path::new(
-        "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
-    ));
+    let cpu_governor = crate::fs_safe::cpufreq::governors(Path::new("/sys/devices/system/cpu"));
     let scx_state = read_sysfs_trimmed(Path::new("/sys/kernel/sched_ext/state"))
         .unwrap_or_else(|| "disabled".to_string());
     let scx_ops = read_sysfs_trimmed(Path::new("/sys/kernel/sched_ext/root/ops"));

@@ -140,7 +140,7 @@ pub fn probe_topology_in(
     let cpu_core_list = read_trimmed(&sys_root.join("devices/cpu_core/cpus"));
     let cpu_atom_list = read_trimmed(&sys_root.join("devices/cpu_atom/cpus"));
     let cpu_lowpower_list = read_trimmed(&sys_root.join("devices/cpu_lowpower/cpus"));
-    let scaling_governor = read_trimmed(&cpu_root.join("cpu0/cpufreq/scaling_governor"));
+    let scaling_governor = niridesk_fs::cpufreq::governors(&cpu_root);
 
     let sched_ext_state =
         read_trimmed(&sys_root.join("kernel/sched_ext/state")).unwrap_or_else(|| "disabled".into());
@@ -169,8 +169,8 @@ pub fn probe_topology_in(
             let driver = parse_uevent_driver(&dev_dir);
             let runtime_status = read_trimmed(&dev_dir.join("power/runtime_status"))
                 .unwrap_or_else(|| "unknown".into());
-            // D3cold guard: NEVER touch connector status sysfs nodes on a suspended GPU.
-            let connected_connectors = if runtime_status.eq_ignore_ascii_case("suspended") {
+            // Report missing and transitioning adapters without assuming a display count.
+            let connected_connectors = if !niridesk_fs::runtime_power::may_sample(&dev_dir) {
                 None
             } else {
                 let prefix = format!("{card}-");

@@ -204,11 +204,8 @@ fn probe_power_rails_in(hwmon_root: &Path) -> Vec<PowerRailReading> {
         if rails.len() >= 64 {
             break;
         }
-        // D3cold guard: NEVER read power sensors from a runtime-suspended PCI device.
-        let rt_status = read_trim(&dir.join("device/power/runtime_status"));
-        if rt_status.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("suspended")) {
-            continue;
-        }
+        let Some(chip)=read_trim(&dir.join("name")) else {continue};
+        if !crate::hardware::gpu_power::hwmon_allowed(&dir, &chip) {continue;}
         let uw = read_f64(&dir.join("power1_average"))
             .or_else(|| read_f64(&dir.join("power1_input")));
         let Some(uw) = uw else { continue };
@@ -216,12 +213,6 @@ fn probe_power_rails_in(hwmon_root: &Path) -> Vec<PowerRailReading> {
         if !(0.05..=1000.0).contains(&watts) {
             continue;
         }
-        let chip = read_trim(&dir.join("name")).unwrap_or_else(|| {
-            dir.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("hwmon")
-                .to_string()
-        });
         let label = sanitize_single_line(
             &read_trim(&dir.join("power1_label"))
                 .map_or_else(|| chip.clone(), |l| format!("{chip} {l}")),

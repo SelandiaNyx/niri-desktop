@@ -560,7 +560,7 @@ fn make_test_gpu() -> GpuTelemetry {
             model_name: "Test GPU Alpha".to_string(),
             has_connected_display: true,
         },
-        runtime_suspended: false,
+        runtime_suspended: Some(false),
         busy_percent: 64.5,
         engines: GpuEngineUtilization::default(),
         vram_total_bytes: 8 * GIB,
@@ -622,6 +622,20 @@ fn apply_telemetry_snapshot_resets_all_gpu_widgets_when_gpu_disappears() {
             assert!(w.gpu_fan_badge.has_css_class("nd-badge-warn"));
             assert!(gpu_hist.borrow().is_empty());
 
+            for (state, copy) in [
+                (Some(true), tr(loc, "显卡休眠中", "GPU asleep")),
+                (None, tr(loc, "暂停采样", "Sampling paused")),
+            ] {
+                let mut paused = make_test_gpu();
+                paused.runtime_suspended = state;
+                let snapshot = make_test_snapshot(vec![paused.clone()]);
+                apply_telemetry_snapshot(&w, &cpu_hist, &gpu_hist, &snapshot, loc);
+                assert_eq!(w.gpu_fan_badge.text().as_str(), copy);
+                assert_eq!(w.gpu_watts_badge.text().as_str(), "—");
+                assert!(gpu_hist.borrow().is_empty());
+                let hybrid = make_test_snapshot(vec![paused, make_test_gpu()]);
+                assert_eq!(hybrid.primary_gpu().unwrap().runtime_suspended, Some(false));
+            }
             // Recover cleanly when a GPU returns.
             apply_telemetry_snapshot(&w, &cpu_hist, &gpu_hist, &with_gpu, loc);
             assert_eq!(w.gpu_name_lbl.text().as_str(), "Test GPU Alpha");

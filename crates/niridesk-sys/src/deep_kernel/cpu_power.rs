@@ -1,15 +1,13 @@
 //! Live CPU silicon governor, EPP, frequency, and turbo/boost probing & Polkit control
 //! across Intel (`intel_pstate/no_turbo`, inverted) and AMD/generic (`cpufreq/boost`).
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::system_ops::SystemOpsError;
 use super::{
-    CPU_SYSFS_ROOT, is_bidi_or_control, read_trimmed_file, read_u64_file, run_pkexec_sync,
-    sanitize_error_token, strip_bidi_and_control,
+    CPU_SYSFS_ROOT, read_trimmed_file, run_pkexec_sync, sanitize_error_token,
 };
 
 const CPU_GOVERNOR_PKEXEC_SCRIPT: &str = "\
@@ -101,128 +99,19 @@ impl Default for CpuSiliconStatus {
     }
 }
 
-fn parse_whitespace_unique_tokens(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for tok in raw.split_whitespace() {
-        let clean = tok.trim();
-        if !clean.is_empty()
-            && clean.len() <= 64
-            && !clean.chars().any(is_bidi_or_control)
-            && !out.iter().any(|existing| existing == clean)
-        {
-            out.push(clean.to_string());
-        }
-    }
-    out
-}
-
-fn collect_sorted_cpufreq_dirs(cpu_root: &Path) -> Vec<PathBuf> {
-    let mut cpu_dirs: Vec<(u32, PathBuf)> = Vec::new();
-    if let Ok(entries) = fs::read_dir(cpu_root) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(s) = name.to_str() else {
-                continue;
-            };
-            if let Some(num_str) = s.strip_prefix("cpu")
-                && !num_str.is_empty()
-                && let Ok(idx) = num_str.parse::<u32>()
-            {
-                let cpufreq = entry.path().join("cpufreq");
-                if cpufreq.is_dir() {
-                    cpu_dirs.push((idx, cpufreq));
-                }
-            }
-        }
-    }
-    if !cpu_dirs.is_empty() {
-        cpu_dirs.sort_by_key(|(idx, _)| *idx);
-        return cpu_dirs.into_iter().map(|(_, p)| p).collect();
-    }
-
-    // Fallback to `/sys/devices/system/cpu/cpufreq/policy*` if per-CPU symlinks are absent.
-    let mut policy_dirs: Vec<(u32, PathBuf)> = Vec::new();
-    if let Ok(entries) = fs::read_dir(cpu_root.join("cpufreq")) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(s) = name.to_str() else {
-                continue;
-            };
-            if let Some(num_str) = s.strip_prefix("policy")
-                && !num_str.is_empty()
-                && let Ok(idx) = num_str.parse::<u32>()
-                && entry.path().is_dir()
-            {
-                policy_dirs.push((idx, entry.path()));
-            }
-        }
-    }
-    policy_dirs.sort_by_key(|(idx, _)| *idx);
-    policy_dirs.into_iter().map(|(_, p)| p).collect()
-}
-
-/// Probe CPU silicon governor, EPP, clocks, and Intel/AMD turbo state under an arbitrary root.
+/// Inspect every active policy. Mixed modes intentionally have no selected
+/// value and choices must be supported on all affected CPUs.
 pub fn probe_cpu_silicon_in(cpu_root: &Path) -> CpuSiliconStatus {
-    let cpufreq_dirs = collect_sorted_cpufreq_dirs(cpu_root);
-    let primary = cpufreq_dirs.first();
+    let state = crate::hardware::frequency::Summary::read(cpu_root);
+    let scaling_driver = state.driver;
+    let governor = state.governor.unwrap_or_else(|| "unknown".into());
+    let available_governors = state.governors;
+    let epp = state.epp;
+    let available_epps = state.preferences;
+    let epp_locked_by_performance_governor = state.performance_lock;
+    let (min_mhz,max_mhz,cur_avg_mhz) = (state.min_mhz,state.max_mhz,state.current_mhz);
 
-    let scaling_driver = primary
-        .and_then(|p| read_trimmed_file(&p.join("scaling_driver")))
-        .map(|s| strip_bidi_and_control(&s))
-        .filter(|s| !s.is_empty());
-    let governor = primary
-        .and_then(|p| read_trimmed_file(&p.join("scaling_governor")))
-        .map(|s| strip_bidi_and_control(&s))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
-    let available_governors = primary
-        .and_then(|p| read_trimmed_file(&p.join("scaling_available_governors")))
-        .map(|s| parse_whitespace_unique_tokens(&s))
-        .unwrap_or_default();
-
-    let epp = primary
-        .and_then(|p| read_trimmed_file(&p.join("energy_performance_preference")))
-        .map(|s| strip_bidi_and_control(&s))
-        .filter(|s| !s.is_empty());
-    let available_epps = primary
-        .and_then(|p| read_trimmed_file(&p.join("energy_performance_available_preferences")))
-        .map(|s| parse_whitespace_unique_tokens(&s))
-        .unwrap_or_default();
-
-    let intel_pstate_active = scaling_driver.as_deref() == Some("intel_pstate")
-        && read_trimmed_file(&cpu_root.join("intel_pstate/status")).as_deref() != Some("passive");
-    let epp_locked_by_performance_governor =
-        intel_pstate_active && governor == "performance" && !available_epps.is_empty();
-
-    let mut min_khz: Option<u64> = None;
-    let mut max_khz: Option<u64> = None;
-    let mut cur_sum_khz = 0_u64;
-    let mut cur_count = 0_u64;
-
-    for dir in &cpufreq_dirs {
-        if let Some(min_v) =
-            read_u64_file(&dir.join("scaling_min_freq")).or_else(|| read_u64_file(&dir.join("cpuinfo_min_freq")))
-        {
-            min_khz = Some(min_khz.map_or(min_v, |prev| prev.min(min_v)));
-        }
-        if let Some(max_v) =
-            read_u64_file(&dir.join("scaling_max_freq")).or_else(|| read_u64_file(&dir.join("cpuinfo_max_freq")))
-        {
-            max_khz = Some(max_khz.map_or(max_v, |prev| prev.max(max_v)));
-        }
-        if let Some(cur_v) = read_u64_file(&dir.join("scaling_cur_freq")) {
-            cur_sum_khz = cur_sum_khz.saturating_add(cur_v);
-            cur_count += 1;
-        }
-    }
-
-    let min_mhz = min_khz.map_or(0, |khz| u32::try_from(khz / 1000).unwrap_or(u32::MAX));
-    let max_mhz = max_khz.map_or(0, |khz| u32::try_from(khz / 1000).unwrap_or(u32::MAX));
-    let cur_avg_mhz = cur_sum_khz
-        .checked_div(cur_count)
-        .map_or(0, |khz| u32::try_from(khz / 1000).unwrap_or(u32::MAX));
-
-    // Intel `intel_pstate/no_turbo` uses inverted polarity (`0` = Turbo enabled, `1` = disabled),
+    // Intel no_turbo is inverted (0 means enabled),
     // whereas generic/AMD `cpufreq/boost` uses normal polarity (`1` = Boost enabled, `0` = disabled).
     let (turbo_supported, turbo_enabled, turbo_backend) =
         if let Some(raw) = read_trimmed_file(&cpu_root.join("intel_pstate/no_turbo")) {

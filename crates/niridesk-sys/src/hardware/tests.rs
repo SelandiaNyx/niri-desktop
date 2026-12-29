@@ -1,6 +1,7 @@
 //! Synthetic hardware telemetry and parser tests. Never open a live DRM
 //! device or assume a minimum disk, memory, sensor or CPU configuration.
 
+use super::cpu::compute_cpu_delta_pct;
 use super::cpu_mem_net::*;
 use super::gpu_discover::*;
 use super::gpu_telemetry::*;
@@ -185,10 +186,10 @@ use std::time::Instant;
             vendor_id: "8086".into(),
             device_id: "e20b".into(),
             driver: "xe".into(),
-            model_name: identify_gpu_model("8086", "e20b", "xe"),
+            model_name: identify_gpu_model("8086", "e20b"),
             has_connected_display: true,
         };
-        assert_eq!(xe_gpu.model_name, "Intel Arc B580");
+        assert_eq!(xe_gpu.model_name, "Intel Graphics (e20b)");
         let (act, cur, max, profile) = read_gpu_clocks_and_profile(&xe_gpu);
         assert_eq!((act, cur, max), (0, 1200, 2850));
         assert_eq!(profile.as_deref(), Some("base"));
@@ -213,10 +214,10 @@ use std::time::Instant;
             vendor_id: "8086".into(),
             device_id: "7d67".into(),
             driver: "i915".into(),
-            model_name: identify_gpu_model("8086", "7d67", "i915"),
+            model_name: identify_gpu_model("8086", "7d67"),
             has_connected_display: false,
         };
-        assert_eq!(i915_gpu.model_name, "Intel Arrow Lake Graphics");
+        assert_eq!(i915_gpu.model_name, "Intel Graphics (7d67)");
         assert_eq!(read_gpu_clocks_and_profile(&i915_gpu), (0, 550, 2000, None));
 
         let _ = fs::remove_dir_all(&tmp);
@@ -350,7 +351,7 @@ use std::time::Instant;
         let dirty = format!("  NVMe\t\tModel{all_bidi}\x07\x1b[X]  ");
         assert_eq!(sanitize_display_name(&dirty), "NVMe Model[X]");
         assert_eq!(
-            identify_gpu_model("1234\u{202E}", "abcd\x07", "drm"),
+            identify_gpu_model("1234\u{202E}", "abcd\x07"),
             "DRM GPU (1234:abcd)"
         );
 

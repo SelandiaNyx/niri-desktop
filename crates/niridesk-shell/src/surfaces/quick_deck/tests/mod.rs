@@ -32,7 +32,7 @@ pub(super) fn sample_telemetry(cpu_pct: f32, gpu_pct: Option<f32>) -> SystemTele
                     model_name: "Test GPU".to_string(),
                     has_connected_display: true,
                 },
-                runtime_suspended: false,
+                runtime_suspended: Some(false),
                 busy_percent: busy,
                 engines: GpuEngineUtilization::default(),
                 vram_total_bytes: 8 * 1024 * 1024 * 1024,

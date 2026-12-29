@@ -183,8 +183,15 @@ pub(super) fn apply_telemetry_snapshot(
     } else {
         // Reset every GPU readout and clear history so a disappeared/unplugged GPU never leaves
         // stale metrics or an old sparkline behind. Matches `mod.rs` initial no-GPU defaults.
-        w.gpu_name_lbl
-            .set_text(tr(loc, "显卡设备", "Graphics Processor"));
+        let name = snap
+            .gpus
+            .first()
+            .map(|gpu| sanitize_gpu_model_name(&gpu.info.model_name, GPU_NAME_MAX_CHARS))
+            .filter(|s| !s.is_empty());
+        w.gpu_name_lbl.set_text(
+            name.as_deref()
+                .unwrap_or_else(|| tr(loc, "显卡设备", "Graphics Processor")),
+        );
         gpu_hist.borrow_mut().clear();
         w.gpu_big_lbl.set_text("—");
         w.vram_title
@@ -197,7 +204,17 @@ pub(super) fn apply_telemetry_snapshot(
         set_badge_state(
             &w.gpu_fan_badge,
             BadgeKind::Warn,
-            tr(loc, "未检测到显卡", "No GPU"),
+            if snap.gpus.is_empty() {
+                tr(loc, "未检测到显卡", "No GPU")
+            } else if snap
+                .gpus
+                .iter()
+                .all(|gpu| gpu.runtime_suspended == Some(true))
+            {
+                tr(loc, "显卡休眠中", "GPU asleep")
+            } else {
+                tr(loc, "暂停采样", "Sampling paused")
+            },
         );
         w.gpu_spark.queue_draw();
     }

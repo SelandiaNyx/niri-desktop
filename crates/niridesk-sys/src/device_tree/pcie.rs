@@ -349,12 +349,15 @@ pub fn probe_pcie_devices_in(
         needed_devices.insert((vendor_id.clone(), device_id.clone()));
 
         let driver = read_symlink_basename(&dev_dir.join("driver"));
-        let current_link_speed = read_sysfs_trimmed(&dev_dir.join("current_link_speed"))
-            .filter(|s| !s.eq_ignore_ascii_case("unknown"));
-        let current_link_width = read_sysfs_trimmed(&dev_dir.join("current_link_width"))
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|&w| w > 0);
         let runtime_status = read_sysfs_trimmed(&dev_dir.join("power/runtime_status"));
+        // Reading PCI configuration space may itself wake a device. Keep
+        // identity and IOMMU information even when link details are unsafe.
+        let link = |name: &str| crate::fs_safe::runtime_power::may_sample(&dev_dir)
+                .then(|| read_sysfs_trimmed(&dev_dir.join(name))).flatten();
+        let current_link_speed = link("current_link_speed")
+            .filter(|s| !s.eq_ignore_ascii_case("unknown"));
+        let current_link_width = link("current_link_width")
+            .and_then(|s| s.parse::<u32>().ok()).filter(|&w| w > 0);
         let iommu_group = read_symlink_basename(&dev_dir.join("iommu_group"))
             .and_then(|s| s.parse::<u32>().ok());
 

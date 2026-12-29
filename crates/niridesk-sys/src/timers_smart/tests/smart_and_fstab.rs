@@ -40,6 +40,8 @@ fn probes_physical_block_devices_sysfs_lsblk_and_smartctl_gracefully() {
     fs::write(nvme0_ctrl.join("state"), "live\n").unwrap();
     fs::write(nvme0_ctrl.join("hwmon1/temp1_input"), "38500\n").unwrap();
     fs::write(nvme0_ctrl.join("hwmon1/temp1_crit"), "85000\n").unwrap();
+    fs::create_dir_all(nvme0_ctrl.join("device").join("power")).unwrap();
+    fs::write(nvme0_ctrl.join("device").join("power/runtime_status"), "active\n").unwrap();
     fs::write(
         nvme0_ctrl.join("device/current_link_speed"),
         "16.0 GT/s PCIe\n",

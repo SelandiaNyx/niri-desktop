@@ -57,25 +57,18 @@ classify_pci_gpu_kind() {
     parent_vendor="$(read_sysfs_line "${parent_dir}/vendor")"
     parent_vendor="${parent_vendor,,}"
     on_root_bus=0
-    if [[ -z "${parent_class}" && "${parent_name}" == pci* ]]; then
+    # A generic bus directory such as /sys/bus/pci is not a root
+    # complex. The root node must identify this exact domain and bus.
+    if [[ -z "${parent_class}" && "${parent_name,,}" == "pci${domain,,}:${bus_lower}" ]]; then
         on_root_bus=1
     fi
 
-    local max_link_width max_link_speed cur_link_speed integrated_link
-    max_link_width="$(read_sysfs_line "${real_dev}/max_link_width")"
-    max_link_speed="$(read_sysfs_line "${real_dev}/max_link_speed")"
-    cur_link_speed="$(read_sysfs_line "${real_dev}/current_link_speed")"
-    integrated_link=0
-    if [[ "${max_link_width}" == "0" || "${max_link_width}" == "255" ]]; then
-        integrated_link=1
-    elif [[ "${max_link_speed,,}" == "unknown" && "${cur_link_speed,,}" == "unknown" ]]; then
-        integrated_link=1
-    fi
-
+    # Keep this in sync with hardware/gpu_discover.rs. Querying PCIe link
+    # attributes can resume a device. Use topology and file names only.
     # Intel (`0x8086`): integrated processor graphics (`i915` or `xe`) sit on bus `00` / root complex;
     # discrete Intel Arc GPUs always sit behind PCIe bridges on non-`00` buses.
     if [[ "${vendor_lower}" == "0x8086" ]]; then
-        if [[ "${bus_lower}" == "00" ]] || (( on_root_bus == 1 || integrated_link == 1 )); then
+        if [[ "${bus_lower}" == "00" ]] || (( on_root_bus == 1 )); then
             CLASSIFIED_GPU_KIND="igpu"
             CLASSIFIED_GPU_IS_IGPU=1
         fi
@@ -105,23 +98,7 @@ classify_pci_gpu_kind() {
             fi
         done
 
-        # Direct child of AMD internal NBIO bridge (`0000:00:07.*` / `0000:00:08.*`).
-        if [[ "${parent_vendor}" == "0x1022" && "${parent_name,,}" =~ ^[0-9a-f]{4,8}:00:0[78]\.[0-7]$ ]]; then
-            CLASSIFIED_GPU_KIND="igpu"
-            CLASSIFIED_GPU_IS_IGPU=1
-            return 0
-        fi
-
-        if (( integrated_link == 1 )); then
-            CLASSIFIED_GPU_KIND="igpu"
-            CLASSIFIED_GPU_IS_IGPU=1
-            return 0
-        fi
-
-        # Explicit discrete GPU hardware proof prevents misclassifying 2GiB dGPUs or high-RAM setups.
-        local vram_vendor
-        vram_vendor="$(read_sysfs_line "${real_dev}/mem_info_vram_vendor")"
-        if [[ "${parent_vendor}" == "0x1002" ]] || [[ -n "${vram_vendor}" && "${vram_vendor,,}" != "unknown" ]] || [[ -e "${real_dev}/pcie_bw" || -e "${real_dev}/pp_dpm_pcie" ]]; then
+        if [[ "${parent_vendor}" == "0x1002" ]] || [[ -e "${real_dev}/pcie_bw" || -e "${real_dev}/pp_dpm_pcie" ]]; then
             return 0
         fi
 
@@ -133,18 +110,6 @@ classify_pci_gpu_kind() {
                 ;;
         esac
 
-        local vram_raw gtt_raw
-        vram_raw="$(read_sysfs_line "${real_dev}/mem_info_vram_total")"
-        gtt_raw="$(read_sysfs_line "${real_dev}/mem_info_gtt_total")"
-        if [[ "${vram_raw}" =~ ^[0-9]+$ ]] && (( vram_raw > 0 )); then
-            if (( vram_raw <= 2147483648 )); then
-                CLASSIFIED_GPU_KIND="igpu"
-                CLASSIFIED_GPU_IS_IGPU=1
-            elif [[ "${gtt_raw}" =~ ^[0-9]+$ ]] && (( gtt_raw > 0 && vram_raw <= gtt_raw )) && [[ -z "${parent_vendor}" || "${parent_vendor}" == "0x1022" ]]; then
-                CLASSIFIED_GPU_KIND="igpu"
-                CLASSIFIED_GPU_IS_IGPU=1
-            fi
-        fi
         return 0
     fi
 

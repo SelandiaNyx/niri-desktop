@@ -331,7 +331,7 @@ pub(super) fn populate_model_fixtures_for_locale(model: &mut ShellModel, locale:
                 model_name: "Intel Arc B580".to_string(),
                 has_connected_display: true,
             },
-            runtime_suspended: false,
+            runtime_suspended: Some(false),
             busy_percent: 22.0,
             engines: GpuEngineUtilization {
                 render_3d_percent: 22.0,

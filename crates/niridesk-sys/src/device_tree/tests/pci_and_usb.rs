@@ -240,6 +240,7 @@ fn pcie_and_usb_bidi_control_sanitization_and_hwdata_boundary_edges() {
     fs::write(good_pci.join("current_link_speed"), format!("32.0 GT/s PCIe{bidi_all}\x07\n")).unwrap();
     fs::write(good_pci.join("current_link_width"), "16\n").unwrap();
     fs::write(good_pci.join("power/runtime_status"), "unsupported\n").unwrap();
+    fs::write(good_pci.join("power_state"), "D0\n").unwrap();
     symlink("../../../kernel/iommu_groups/not-a-num", good_pci.join("iommu_group")).unwrap();
     fs::write(bad_vendor_pci.join("vendor"), "0xZZ\n").unwrap();
     fs::write(bad_vendor_pci.join("device"), "0x2684\n").unwrap();
@@ -251,6 +252,9 @@ fn pcie_and_usb_bidi_control_sanitization_and_hwdata_boundary_edges() {
     assert_eq!(pcie[0].link_summary().as_deref(), Some("Gen5 x16"));
     assert_eq!(pcie[0].iommu_group, None);
     assert_eq!(pcie[0].runtime_status.as_deref(), Some("unsupported"));
+
+    fs::write(good_pci.join("power_state"), "D3cold\n").unwrap();
+    assert_eq!(probe_pcie_devices_in(&pci_root, Some(&pci_ids))[0].link_summary(),None);
 
     // USB: Bidi/control dirs skipped, `:` interface skipped, `usb.ids` section tags stop parsing,
     // dirty names sanitized, `1d6b` marks root hub regardless of sysfs_id, missing ids fall back

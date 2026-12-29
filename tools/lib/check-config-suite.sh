@@ -328,6 +328,13 @@ run_config_checks() {
         : > "${s_dri}/pci-0000:01:00.0-render"
         ln -sfn -- "${root}/niri" "${s_link}"
 
+        # A previous classifier queried PCI configuration space even for
+        # --env. An unexpected read from one of these dummy attributes now
+        # fails via the existing process deadline, without using a real GPU.
+        local prop
+        for prop in max_link_width max_link_speed current_link_speed; do
+            mkfifo -- "${s_pci}/0000:00:02.0/${prop}"
+        done
         local nv_out="" ig_out="" rg_out=""
         if nv_out="$(NIRIDESK_DRI_BY_PATH_DIR="${s_dri}" NIRIDESK_PCI_SYSFS_DIR="${s_pci}" timeout --kill-after=2s 5s "${s_link}/scripts/gpu-run" --env dgpu)" \
             && [[ "${nv_out}" == *"__NV_PRIME_RENDER_OFFLOAD=1"* && "${nv_out}" != *"DRI_PRIME="* ]]; then
@@ -377,6 +384,31 @@ run_config_checks() {
             step_ok "niri-render-guard.sh honors NIRIDESK_DISABLE_XE_VRR_QUIRK=1"
         else
             step_fail "niri-render-guard.sh failed NIRIDESK_DISABLE_XE_VRR_QUIRK=1 opt-out: ${rg_out}"
+        fi
+        # A small discrete board and a new APU can expose identical
+        # memory sizes. Only passive bus evidence may decide their roles.
+        local isolated="${synth_tmp}/amd"
+        mkdir -p -- "${isolated}/by-path" "${isolated}/pci/0005:82:00.0" "${isolated}/pci/0005:9c:00.0" "${isolated}/pci/0005:9c:00.3"
+        # Three candidates avoid accidentally exercising the first/last
+        # single-GPU fallback instead of actual classification.
+        mkdir -p -- "${isolated}/pci/0005:aa:00.0"
+        local slot amd
+        for slot in 0005:82:00.0 0005:9c:00.0 0005:aa:00.0; do
+            amd="${isolated}/pci/${slot}"
+            printf '0x030000\n' > "${amd}/class"
+            printf '0x1002\n' > "${amd}/vendor"
+            printf '0xffff\n' > "${amd}/device"
+            : > "${isolated}/by-path/pci-${slot}-render"
+            for prop in max_link_width current_link_speed mem_info_vram_vendor mem_info_vram_total mem_info_gtt_total; do
+                mkfifo -- "${amd}/${prop}"
+            done
+        done
+        printf '0x1022\n' > "${isolated}/pci/0005:9c:00.3/vendor"
+        if ig_out="$(NIRIDESK_DRI_BY_PATH_DIR="${isolated}/by-path" NIRIDESK_PCI_SYSFS_DIR="${isolated}/pci" timeout --kill-after=2s 3s "${s_link}/scripts/gpu-run" --env igpu)" \
+            && [[ "${ig_out}" == DRI_PRIME=pci-0005_9c_00_0* ]]; then
+            step_ok "AMD routing uses the SoC sibling without reading PCIe link or memory attributes"
+        else
+            step_fail "Passive AMD routing failed: ${ig_out}"
         fi
         rm -rf -- "${synth_tmp}"
     else

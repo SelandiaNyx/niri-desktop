@@ -178,6 +178,7 @@ pub fn probe_block_devices_sysfs_in(
 
         let pcie_link_speed = nvme_ctrl_dir.as_ref().and_then(|ctrl_dir| {
             let pci_dir = ctrl_dir.join("device");
+            if !crate::fs_safe::runtime_power::may_sample(&pci_dir) {return None;}
             let speed = read_sysfs_sanitized(&pci_dir.join("current_link_speed"), MAX_PCIE_LINK_CHARS)?;
             let width = read_sysfs_sanitized(&pci_dir.join("current_link_width"), 16);
             let combined = match width {

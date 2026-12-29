@@ -7,17 +7,23 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::types::{
-    GpuDeviceInfo, GpuKind, read_trimmed_sysfs, read_u64_sysfs, sanitize_display_name,
-};
+use super::types::{GpuDeviceInfo, GpuKind, read_trimmed_sysfs, sanitize_display_name};
 
 /// Auto-discover PCI DRM GPUs (`xe`, `i915`, `amdgpu`, `nouveau`), ordering connected discrete GPUs first.
 pub fn discover_gpus() -> Vec<GpuDeviceInfo> {
-    let Ok(entries) = fs::read_dir("/sys/class/drm") else {
+    discover_gpus_in(
+        Path::new("/sys/class/drm"),
+        Path::new("/dev/dri"),
+        Path::new("/run/udev/data"),
+    )
+}
+
+pub(super) fn discover_gpus_in(class: &Path, nodes: &Path, names: &Path) -> Vec<GpuDeviceInfo> {
+    let Ok(entries) = fs::read_dir(class) else {
         return Vec::new();
     };
 
-    let mut connector_connected: HashMap<String, bool> = HashMap::new();
+    let mut connectors: HashMap<String, Vec<PathBuf>> = HashMap::new();
     let mut cards: Vec<(String, PathBuf)> = Vec::new();
 
     for entry in entries.flatten() {
@@ -25,10 +31,11 @@ pub fn discover_gpus() -> Vec<GpuDeviceInfo> {
         if let Some(rest) = name.strip_prefix("card") {
             if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
                 cards.push((name, entry.path()));
-            } else if let Some((card_prefix, _conn)) = name.split_once('-')
-                && read_trimmed_sysfs(&entry.path().join("status")).as_deref() == Some("connected")
-            {
-                connector_connected.insert(card_prefix.to_string(), true);
+            } else if let Some((card_prefix, _conn)) = name.split_once('-') {
+                connectors
+                    .entry(card_prefix.to_string())
+                    .or_default()
+                    .push(entry.path());
             }
         }
     }
@@ -62,12 +69,17 @@ pub fn discover_gpus() -> Vec<GpuDeviceInfo> {
             .map(|v| sanitize_display_name(&normalize_pci_hex(&v)))
             .unwrap_or_default();
 
-        let render_node = find_render_node(&sysfs_device_path);
-        let has_connected_display = connector_connected
-            .get(&card_name)
-            .copied()
-            .unwrap_or(false);
-        let model_name = identify_gpu_model(&vendor_id, &device_id, &driver);
+        let render_node = find_render_node(&sysfs_device_path, nodes);
+        // Discovery still lists a sleeping adapter so routing and explicit
+        // launch can select it. Do not spend a power reference on inventory.
+        let has_connected_display = connectors.get(&card_name).is_some_and(|ports| {
+            crate::fs_safe::runtime_power::may_sample(&sysfs_device_path)
+                && ports.iter().any(|port| {
+                    read_trimmed_sysfs(&port.join("status")).as_deref() == Some("connected")
+                })
+        });
+        let model_name = cached_label(names, &pci_bdf)
+            .unwrap_or_else(|| identify_gpu_model(&vendor_id, &device_id));
 
         out.push(GpuDeviceInfo {
             card_name,
@@ -184,47 +196,13 @@ fn has_amd_soc_sibling_function(real_dev: &Path, bdf_dev_prefix: &str, self_bdf:
     real_dev.starts_with("/sys") && check_dir(Path::new("/sys/bus/pci/devices"))
 }
 
-fn is_amd_internal_nbio_bridge(parent_dir: &Path, parent_vendor: Option<&str>) -> bool {
-    if parent_vendor != Some("1022") {
-        return false;
-    }
-    let Some(parent_name) = parent_dir.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    matches!(
-        parse_pci_bdf(parent_name),
-        Some((_, bus, dev, _)) if bus == "00" && matches!(dev.as_str(), "07" | "08")
-    )
-}
-
+// Keep classification invariant across power transitions. Link capability
+// reads can wake the endpoint, and a small VRAM allocation is compatible
+// with both an APU and a discrete card. Only stat driver attribute names.
 fn has_amd_discrete_sysfs_markers(real_dev: &Path, parent_vendor: Option<&str>) -> bool {
-    // Navi 10/2x/3x discrete cards sit behind an AMD (`0x1002`) upstream/downstream PCIe switch.
-    if parent_vendor == Some("1002") {
-        return true;
-    }
-    if let Some(vram_vendor) = read_trimmed_sysfs(&real_dev.join("mem_info_vram_vendor"))
-        && !vram_vendor.is_empty()
-        && !vram_vendor.eq_ignore_ascii_case("unknown")
-    {
-        return true;
-    }
-    real_dev.join("pcie_bw").exists() || real_dev.join("pp_dpm_pcie").exists()
-}
-
-fn has_integrated_root_link(real_dev: &Path) -> bool {
-    if let Some(max_w) = read_trimmed_sysfs(&real_dev.join("max_link_width"))
-        && matches!(max_w.as_str(), "0" | "255")
-    {
-        return true;
-    }
-    let max_speed = read_trimmed_sysfs(&real_dev.join("max_link_speed"));
-    let cur_speed = read_trimmed_sysfs(&real_dev.join("current_link_speed"));
-    max_speed
-        .as_deref()
-        .is_some_and(|s| s.eq_ignore_ascii_case("unknown"))
-        && cur_speed
-            .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case("unknown"))
+    parent_vendor == Some("1002")
+        || real_dev.join("pcie_bw").exists()
+        || real_dev.join("pp_dpm_pcie").exists()
 }
 
 /// Classify a discovered DRM GPU as integrated (`GpuKind::Integrated`) or discrete
@@ -241,25 +219,26 @@ pub fn classify_gpu_kind(gpu: &GpuDeviceInfo) -> GpuKind {
         return GpuKind::Discrete;
     }
 
-    let real_dev = fs::canonicalize(&gpu.sysfs_device_path)
-        .unwrap_or_else(|_| gpu.sysfs_device_path.clone());
+    let real_dev =
+        fs::canonicalize(&gpu.sysfs_device_path).unwrap_or_else(|_| gpu.sysfs_device_path.clone());
     let sys_available = real_dev.is_dir();
     let parent_dir = real_dev.parent();
     let parent_class = parent_dir.and_then(|p| read_trimmed_sysfs(&p.join("class")));
     let parent_vendor = parent_dir
         .and_then(|p| read_trimmed_sysfs(&p.join("vendor")))
         .map(|v| normalize_pci_hex(&v));
-    let on_pci_root_bus = parent_dir.is_some_and(|p| {
-        parent_class.is_none()
-            && p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("pci"))
-    });
+    // A /sys/bus/pci alias and pci-prefixed test roots are not
+    // proof of direct attachment. Match this exact host bridge.
+    let on_pci_root_bus = parent_class.is_none()
+        && parsed_bdf.as_ref().is_some_and(|(domain, bus, _, _)| {
+            parent_dir
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case(&format!("pci{domain}:{bus}")))
+        });
 
     if vendor == "8086" {
-        if bus == Some("00")
-            || (sys_available && (on_pci_root_bus || has_integrated_root_link(&real_dev)))
-        {
+        if bus == Some("00") || (sys_available && on_pci_root_bus) {
             return GpuKind::Integrated;
         }
         return GpuKind::Discrete;
@@ -274,21 +253,13 @@ pub fn classify_gpu_kind(gpu: &GpuDeviceInfo) -> GpuKind {
         if sys_available {
             // 2. Modern AMD Ryzen APUs sit on a non-`00` internal bus (`0000:c4:00.0`, `0000:08:00.0`,
             //    etc.) alongside `0x1022` SoC functions (PSP/CCP, USB xHCI, ACP, Azalia Audio)
-            //    under an internal NBIO bridge (`0000:00:08.1` / `0000:00:07.1`).
+            //    under an internal bridge. Never infer the bridge from a fixed slot.
             if let Some((ref domain, ref b, ref dev, _)) = parsed_bdf {
                 let prefix = format!("{domain}:{b}:{dev}.");
                 let self_bdf = gpu.pci_bdf.trim().to_ascii_lowercase();
                 if has_amd_soc_sibling_function(&real_dev, &prefix, &self_bdf) {
                     return GpuKind::Integrated;
                 }
-            }
-            if let Some(p) = parent_dir
-                && is_amd_internal_nbio_bridge(p, parent_vendor.as_deref())
-            {
-                return GpuKind::Integrated;
-            }
-            if has_integrated_root_link(&real_dev) {
-                return GpuKind::Integrated;
             }
             // 3. Explicit discrete hardware signals prevent misclassifying 2 GiB dGPUs or cards
             //    on high-RAM systems (`vram_total <= gtt_total`) as APUs.
@@ -299,23 +270,6 @@ pub fn classify_gpu_kind(gpu: &GpuDeviceInfo) -> GpuKind {
 
         if is_known_amd_apu_device_id(&device) {
             return GpuKind::Integrated;
-        }
-
-        if sys_available
-            && let Some(vram_total) = read_u64_sysfs(&real_dev.join("mem_info_vram_total"))
-            && vram_total > 0
-        {
-            const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
-            if vram_total <= TWO_GIB {
-                return GpuKind::Integrated;
-            }
-            if let Some(gtt_total) = read_u64_sysfs(&real_dev.join("mem_info_gtt_total"))
-                && gtt_total > 0
-                && vram_total <= gtt_total
-                && matches!(parent_vendor.as_deref(), None | Some("1022"))
-            {
-                return GpuKind::Integrated;
-            }
         }
 
         return GpuKind::Discrete;
@@ -333,25 +287,36 @@ pub fn is_discrete_gpu(gpu: &GpuDeviceInfo) -> bool {
     classify_gpu_kind(gpu) == GpuKind::Discrete
 }
 
-pub(super) fn identify_gpu_model(vendor: &str, device: &str, driver: &str) -> String {
+// udev publishes hwdb model names in its local per-device cache. Its
+// storage format is optional and may change. A label is never an authority
+// for permissions, routing, driver selection or any device-specific ioctl.
+fn cached_label(names: &Path, bdf: &str) -> Option<String> {
+    parse_pci_bdf(bdf)?;
+    let raw =
+        crate::fs_safe::read_string_bounded_strict(&names.join(format!("+pci:{bdf}")), 65536, true)
+            .ok()?;
+    let label = raw
+        .lines()
+        .find_map(|line| line.strip_prefix("E:ID_MODEL_FROM_DATABASE="))?;
+    let model = sanitize_display_name(label);
+    if model.is_empty() {
+        return None;
+    }
+    Some(model.chars().take(128).collect())
+}
+
+pub(super) fn identify_gpu_model(vendor: &str, device: &str) -> String {
     let vendor = sanitize_display_name(vendor);
     let device = sanitize_display_name(device);
-    let driver = sanitize_display_name(driver);
-    match (vendor.as_str(), device.as_str()) {
-        ("8086", "e20b") => "Intel Arc B580".into(),
-        ("8086", "e20c") => "Intel Arc B570".into(),
-        ("8086", "56a0") => "Intel Arc A770".into(),
-        ("8086", "56a1") => "Intel Arc A750".into(),
-        ("8086", "7d67" | "7d55" | "7d45") => "Intel Arrow Lake Graphics".into(),
-        ("8086", _) if driver == "xe" => format!("Intel Arc Xe ({device})"),
-        ("8086", _) => format!("Intel Graphics ({device})"),
-        ("1002", _) => format!("AMD Radeon ({device})"),
-        ("10de", _) => format!("NVIDIA GPU ({device})"),
+    match vendor.as_str() {
+        "8086" => format!("Intel Graphics ({device})"),
+        "1002" => format!("AMD Radeon ({device})"),
+        "10de" => format!("NVIDIA GPU ({device})"),
         _ => format!("DRM GPU ({vendor}:{device})"),
     }
 }
 
-fn find_render_node(sysfs_device_path: &Path) -> Option<PathBuf> {
+fn find_render_node(sysfs_device_path: &Path, nodes: &Path) -> Option<PathBuf> {
     let drm_dir = sysfs_device_path.join("drm");
     for entry in fs::read_dir(drm_dir).ok()?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -359,7 +324,7 @@ fn find_render_node(sysfs_device_path: &Path) -> Option<PathBuf> {
             && !rest.is_empty()
             && rest.bytes().all(|b| b.is_ascii_digit())
         {
-            let dev_node = PathBuf::from("/dev/dri").join(name);
+            let dev_node = nodes.join(name);
             if dev_node.exists() {
                 return Some(dev_node);
             }
@@ -367,12 +332,3 @@ fn find_render_node(sysfs_device_path: &Path) -> Option<PathBuf> {
     }
     None
 }
-
-/// Guard checking `<device>/power/runtime_status` so suspended dGPUs are never woken by telemetry reads.
-pub fn is_device_runtime_suspended(sysfs_device_path: &Path) -> bool {
-    let Some(status) = read_trimmed_sysfs(&sysfs_device_path.join("power/runtime_status")) else {
-        return false;
-    };
-    matches!(status.as_str(), "suspended" | "suspending")
-}
-

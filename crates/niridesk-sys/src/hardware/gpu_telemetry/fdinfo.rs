@@ -6,18 +6,37 @@
 //! Safety invariants:
 //! - Opens `/proc/*` files directly without `O_NOFOLLOW` because procfs entries are kernel-managed
 //!   pseudo-files and symlinks.
-//! - Callers must exclude runtime-suspended GPUs (`runtime_status != "suspended"`) from
-//!   `active_gpus`.
+//! - Check the selected card again at the point of reading fdinfo. Some
+//!   drivers take a runtime PM reference even for this procfs operation.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 
 use crate::hardware::types::{DrmFdinfoSnapshot, ENGINE_KEYS, GpuDeviceInfo, GpuEngineUtilization};
 
 const MAX_FDINFO_BYTES: usize = 64 * 1024;
+
+// A path in another process's mount namespace can have the right spelling
+// but name a different device. Compare its actual dev_t with the current
+// DRM class entry under the selected PCI device before touching fdinfo.
+fn matches_device(fd: &Path, target: &Path, gpu: &GpuDeviceInfo) -> bool {
+    let Ok(meta) = fs::metadata(fd) else {
+        return false;
+    };
+    let Some(name) = target.file_name() else {
+        return false;
+    };
+    if !meta.file_type().is_char_device() {
+        return false;
+    }
+    let dev = meta.rdev();
+    let id = format!("{}:{}", libc::major(dev), libc::minor(dev));
+    let attr = gpu.sysfs_device_path.join("drm").join(name).join("dev");
+    super::super::types::read_trimmed_sysfs(&attr).as_deref() == Some(id.as_str())
+}
 
 /// Fast `/proc/<pid>/fdinfo/*` DRM cycle scanner using `read_link("/proc/<pid>/fd/<fd>")`
 /// to touch ONLY `/dev/dri/*` descriptors, skipping kernel threads and reusing scratch buffers.
@@ -26,13 +45,13 @@ pub(in crate::hardware) fn scan_drm_fdinfo_by_pdev(
 ) -> HashMap<String, DrmFdinfoSnapshot> {
     use std::io::Read;
 
-    let mut target_nodes: HashSet<PathBuf> = HashSet::new();
+    let mut target_nodes = HashMap::new();
     let mut target_pdevs: HashSet<String> = HashSet::new();
     for gpu in active_gpus {
         target_pdevs.insert(gpu.pci_bdf.clone());
-        target_nodes.insert(PathBuf::from("/dev/dri").join(&gpu.card_name));
+        target_nodes.insert(PathBuf::from("/dev/dri").join(&gpu.card_name), gpu);
         if let Some(ref render) = gpu.render_node {
-            target_nodes.insert(render.clone());
+            target_nodes.insert(render.clone(), gpu);
         }
     }
 
@@ -80,7 +99,12 @@ pub(in crate::hardware) fn scan_drm_fdinfo_by_pdev(
             let Ok(link_target) = fs::read_link(fd_entry.path()) else {
                 continue;
             };
-            if !target_nodes.contains(&link_target) {
+            let Some(gpu) = target_nodes.get(&link_target) else {
+                continue;
+            };
+            if !matches_device(&fd_entry.path(), &link_target, gpu)
+                || !super::super::gpu_power::may_poll(&gpu.sysfs_device_path)
+            {
                 continue;
             }
 
@@ -97,6 +121,7 @@ pub(in crate::hardware) fn scan_drm_fdinfo_by_pdev(
                     .read_to_string(&mut fdinfo_buf)
                     .is_ok()
                 && fdinfo_buf.len() <= MAX_FDINFO_BYTES
+                && fs::read_link(fd_entry.path()).ok().as_ref() == Some(&link_target)
             {
                 parse_single_drm_fdinfo(&fdinfo_buf, &target_pdevs, &mut out);
             }

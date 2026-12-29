@@ -10,20 +10,22 @@ NiriDesk（`crates/niridesk-sys/src/hardware/`、`tools/niri-render-guard.sh`、
 
 全部硬件采样均以普通桌面用户权限通过内核 ioctl、`/sys` 与 `/proc` 完成，**无需 root 提权或额外后台常驻采集守护进程**：
 
-1. **动态 PCI DRM 自动发现 (`discover_gpus`)**：
-   - 自动扫描 `/sys/bus/pci/devices` 中 `0x03*` 显卡设备与 `/dev/dri/by-path/pci-*-render` 节点，结合 DRM 连接器 `connected` 状态、驱动类型（`xe`、`amdgpu`、`i915`、`nvidia`、`nouveau`）与设备定位，自动排序并识别 `iGPU` 与 `dGPU`（彻底避免写死 `0000:03:00.0` 或单一厂商）。
+1. **独立的显卡清单**
+   - 枚举 `/sys/class/drm/cardN` 与对应设备、驱动和渲染节点。型号优先读取本机已有的 udev 硬件数据库标签，缺失时显示厂商与设备编号。标签只供阅读。休眠设备仍可出现在启动选项里。
+   - 通过总线拓扑、同槽功能和驱动属性是否存在来判断集成或独立显卡。大容量共享显存和小容量独立显存都可能存在，不能按容量猜测。启动分类不读取 PCIe 链路属性，连[查询最大链路宽度](https://codebrowser.dev/linux/linux/drivers/pci/pci-sysfs.c.html#215)都可能使设备恢复供电。
 2. **分驱动精确 VRAM 与引擎利用率采样**：
-   - **Intel `xe`（如 Arc B580 参考平台）**：直接对渲染节点（如 `/dev/dri/renderD129`）发起单次无特权 ioctl（`DRM_IOCTL_XE_DEVICE_QUERY = 0xc0286440`, `DRM_XE_DEVICE_QUERY_MEM_REGIONS = 1`），读取 `DRM_XE_MEM_REGION_CLASS_VRAM` 整卡真实显存容量与占用（避免共享 DMA-BUF `fdinfo` 重复计数）。
+   - **Intel `xe`** 检查渲染节点字符设备号、驱动与目标设备，打开前后再次检查。以只读方式通过两次 `DRM_IOCTL_XE_DEVICE_QUERY` 分别获取缓冲区大小与显存区域。设备变化时不使用旧结果。
    - **AMD `amdgpu`**：直接读取 sysfs `mem_info_vram_total`、`mem_info_vram_used`、`mem_info_gtt_used` 与 `pp_dpm_sclk`（解析当前激活/最高核心频率 `MHz`）；引擎利用率优先解析 `/proc/<pid>/fdinfo/*` 中的 **`drm-engine-*` 单调纳秒增量**（按 `drm-client-id` 去重），缺失时平滑回退至 sysfs **`gpu_busy_percent`**。
    - **真实引擎利用率 (`fdinfo`)**：Intel 平台对 `/proc/<pid>/fdinfo/*` 中的 `drm-cycles-{rcs,vcs,vecs,bcs,ccs}` 与 `drm-total-cycles-*` 做两次采样增量比值（按 `drm-client-id` 去重），规避高刷输出（如 `160Hz`）下 `gtidle` 常驻 `gt-c0` 造成的假满载误报；AMD 平台使用 `drm-engine-*` 纳秒增量与 `gpu_busy_percent` 双轨兼容。
 3. **频率、功耗、温度与风扇传感器**：
    - **核心频率**：按驱动读取 `xe`（`tile0/gt0/freq0/{act_freq,cur_freq,rp0_freq,power_profile}`）、`i915`（`gt/gt0/rps_{act,cur,RP0}_freq_mhz`）或 `amdgpu`（`pp_dpm_sclk`）等对应 sysfs 路径。
    - **实时功耗**：优先按 `hwmon` `energy1_input` 微焦耳差分 `Δenergy1_input / 1e6 / Δt` 计算板载功耗，缺失时平滑回退至 `power1_average` / `power1_input` 与 `power1_cap`。
    - **温度与风扇**：动态解析 `hwmon` 核心/显存温度传感器（如 `temp2_input` / `temp3_input` 及扩展通道）与风扇转速 `fan*_input`。
-   - **NVIDIA 兼容降级**：开源 `nouveau` 纳入 DRM 发现；专有 `nvidia` 驱动环境下在检测到可选 `nvidia-utils` (`nvidia-smi`) 且设备**未处于运行时挂起状态**时，采用有界 **`nvidia-smi` 回退（`800 ms` 超时、`8 KiB` 输出上限）**补充利用率、显存、频率、功耗与温度指标；缺失工具时优雅降级，不阻塞系统其他监控。
-4. **运行时电源管理保护 (`runtime_status` 守卫 & 按需采样)**：
-   - 采样前先检查 `/sys/bus/pci/devices/<slot>/power/runtime_status != "suspended"`，**绝不因读取遥测数据唤醒正在 `D3cold` 休眠的独显**。
-   - 轮询仅在 `Quick Control Deck` 展开或 `niridesk-studio` 第 6 域 (`PerformanceGaming`) 可见时激活；面板收起后 **0% 空闲采样开销**。
+   - **NVIDIA** 支持 `nouveau` 枚举。专有驱动的可选 `nvidia-smi` 回退限时 800 毫秒、输出上限 8 KiB。仅所有绑定的同驱动设备均符合轮询条件时调用，按 PCI 地址请求并核对唯一返回行。
+4. **运行时电源管理**
+   - 只有 [Linux 运行状态](https://github.com/torvalds/linux/blob/master/drivers/base/power/sysfs.c) 为 `active` 且 PCI 状态为 `D0` 或无该可选属性时，才允许读取实时数据。禁用运行时电源管理的 `unsupported` 设备还须明确报告 `D0`。休眠、过渡态、冲突或读失败均跳过。
+   - 周期采样还要求 `power/control=on`，或处于 `auto` 且至少一个连接器同时报告已连接与已启用。纯渲染副卡即使在执行任务也可能没有读数。显卡睡眠和暂停采样分开展示，不把缺失功耗当零。断开、换卡或中断采样会丢弃原计数基线。
+   - 读取 [xe 的进程计数器](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/xe/xe_drm_client.c) 也可能申请电源引用。查询前按实际设备号再核对。用户态检查不能锁定下一瞬间的内核状态，模拟测试无法证明所有硬件组合的唤醒次数。程序不会为采样修改任何电源设置。
 
 ---
 

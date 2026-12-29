@@ -119,7 +119,9 @@ pub struct GpuDeviceInfo {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GpuTelemetry {
     pub info: GpuDeviceInfo,
-    pub runtime_suspended: bool,
+    /// None when runtime state is unavailable or transitional.
+    #[serde(default)]
+    pub runtime_suspended: Option<bool>,
     pub busy_percent: f32,
     pub engines: GpuEngineUtilization,
     pub vram_total_bytes: u64,
@@ -158,7 +160,9 @@ pub struct SystemTelemetrySnapshot {
 impl SystemTelemetrySnapshot {
     /// Return the primary active GPU (preferring connected discrete `xe` / `amdgpu`).
     pub fn primary_gpu(&self) -> Option<&GpuTelemetry> {
-        self.gpus.first()
+        self.gpus
+            .iter()
+            .find(|gpu| gpu.runtime_suspended == Some(false))
     }
 
     /// Return the hottest DIMM/memory thermal sensor (`spd5118` / `jc42`), if present.
@@ -167,7 +171,9 @@ impl SystemTelemetrySnapshot {
             .iter()
             .filter(|s| matches!(s.subsystem.as_str(), "spd5118" | "jc42") && s.temp_c.is_finite())
             .map(|s| s.temp_c)
-            .fold(None, |acc: Option<f32>, t| Some(acc.map_or(t, |a| a.max(t))))
+            .fold(None, |acc: Option<f32>, t| {
+                Some(acc.map_or(t, |a| a.max(t)))
+            })
     }
 }
 
@@ -253,4 +259,3 @@ pub(super) fn millidegrees_to_celsius(mc: i64) -> Option<f32> {
 pub(super) fn read_i64_sysfs(path: &Path) -> Option<i64> {
     read_trimmed_sysfs(path)?.parse().ok()
 }
-

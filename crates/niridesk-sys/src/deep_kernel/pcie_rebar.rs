@@ -8,13 +8,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::hardware::{
-    GpuDeviceInfo, discover_gpus, is_device_runtime_suspended, query_xe_vram_ioctl,
-};
 use super::{
     DRI_LIB_DIR, IORESOURCE_MEM, PCI_SYSFS_ROOT, REBAR_BAR_THRESHOLD_BYTES, VULKAN_ICD_DIR,
     read_trimmed_file, read_u64_file, strip_bidi_and_control,
 };
+use crate::hardware::{GpuDeviceInfo, discover_gpus, query_xe_gpu};
 
 // ---------------------------------------------------------------------------
 
@@ -179,8 +177,12 @@ fn filter_vulkan_icds_for_gpu(all_icds: &[String], vendor_id: &str) -> Vec<Strin
         .filter(|icd| {
             let lower = icd.to_ascii_lowercase();
             match vendor_id {
-                "8086" => lower.contains("intel") || lower.contains("hasvk") || lower.contains("anv"),
-                "1002" => lower.contains("radeon") || lower.contains("amd") || lower.contains("radv"),
+                "8086" => {
+                    lower.contains("intel") || lower.contains("hasvk") || lower.contains("anv")
+                }
+                "1002" => {
+                    lower.contains("radeon") || lower.contains("amd") || lower.contains("radv")
+                }
                 "10de" => {
                     lower.contains("nvidia") || lower.contains("nouveau") || lower.contains("nvk")
                 }
@@ -242,14 +244,17 @@ pub fn probe_gpu_hardware_depth_from(
                 gpu.sysfs_device_path.clone()
             };
 
-            let pcie_current_speed =
-                parse_pci_link_speed(read_trimmed_file(&dev_dir.join("current_link_speed")));
-            let pcie_current_width =
-                parse_pci_link_width(read_trimmed_file(&dev_dir.join("current_link_width")));
-            let pcie_max_speed =
-                parse_pci_link_speed(read_trimmed_file(&dev_dir.join("max_link_speed")));
-            let pcie_max_width =
-                parse_pci_link_width(read_trimmed_file(&dev_dir.join("max_link_width")));
+            // Link attributes can touch PCI configuration space, including
+            // "max" capability queries. Reading cached resource ranges is safe.
+            let link = |name: &str| {
+                crate::fs_safe::runtime_power::may_sample(&dev_dir)
+                    .then(|| read_trimmed_file(&dev_dir.join(name)))
+                    .flatten()
+            };
+            let pcie_current_speed = parse_pci_link_speed(link("current_link_speed"));
+            let pcie_current_width = parse_pci_link_width(link("current_link_width"));
+            let pcie_max_speed = parse_pci_link_speed(link("max_link_speed"));
+            let pcie_max_width = parse_pci_link_width(link("max_link_width"));
 
             let rebar_likely_active = crate::fs_safe::read_string_bounded_strict(
                 &dev_dir.join("resource"),
@@ -263,15 +268,11 @@ pub fn probe_gpu_hardware_depth_from(
                     .is_ok_and(|m| m.len() > REBAR_BAR_THRESHOLD_BYTES)
             });
 
-            let runtime_suspended = is_device_runtime_suspended(&gpu.sysfs_device_path);
             let vram_total_bytes = match gpu.driver.as_str() {
-                "amdgpu" => read_u64_file(&dev_dir.join("mem_info_vram_total")).filter(|&b| b > 0),
-                "xe" if allow_xe_ioctl && !runtime_suspended => gpu
-                    .render_node
-                    .as_deref()
-                    .and_then(|node| query_xe_vram_ioctl(node).ok())
-                    .map(|(tot, _, _)| tot)
-                    .filter(|&b| b > 0),
+                _ if !crate::fs_safe::runtime_power::may_sample(&dev_dir) => None,
+                "xe" if allow_xe_ioctl => {
+                    query_xe_gpu(gpu).map(|(tot, _, _)| tot).filter(|&b| b > 0)
+                }
                 _ => read_u64_file(&dev_dir.join("mem_info_vram_total")).filter(|&b| b > 0),
             };
 
@@ -311,4 +312,3 @@ pub fn probe_gpu_hardware_depth() -> Vec<GpuHardwareDepthInfo> {
 // ---------------------------------------------------------------------------
 // 4. Bootloader, Installed Kernels & Snapper Creation
 // ---------------------------------------------------------------------------
-

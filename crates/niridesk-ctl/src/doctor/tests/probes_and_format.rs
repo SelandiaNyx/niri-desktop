@@ -21,7 +21,7 @@ fn probe_topology_in_handles_hybrid_cpu_and_skips_suspended_dgpu_connectors() {
     let sys = dir.join("sys");
     let proc = dir.join("proc");
     let os_rel = dir.join("os-release");
-    fs::create_dir_all(sys.join("devices/system/cpu/cpu0/cpufreq")).unwrap();
+    fs::create_dir_all(sys.join("devices/system/cpu/cpufreq/policy6")).unwrap();
     fs::create_dir_all(sys.join("devices/cpu_core")).unwrap();
     fs::create_dir_all(sys.join("devices/cpu_atom")).unwrap();
     fs::create_dir_all(sys.join("kernel/sched_ext/root")).unwrap();
@@ -39,7 +39,7 @@ fn probe_topology_in_handles_hybrid_cpu_and_skips_suspended_dgpu_connectors() {
     fs::write(sys.join("devices/system/cpu/online"), "0-15\n").unwrap();
     fs::write(sys.join("devices/cpu_core/cpus"), "0-7\n").unwrap();
     fs::write(sys.join("devices/cpu_atom/cpus"), "8-15\n").unwrap();
-    fs::write(sys.join("devices/system/cpu/cpu0/cpufreq/scaling_governor"), "powersave\n").unwrap();
+    fs::write(sys.join("devices/system/cpu/cpufreq/policy6/scaling_governor"), "powersave\n").unwrap();
     fs::write(sys.join("kernel/sched_ext/state"), "enabled\n").unwrap();
     fs::write(sys.join("kernel/sched_ext/root/ops"), "lavd\n").unwrap();
 
@@ -58,6 +58,7 @@ fn probe_topology_in_handles_hybrid_cpu_and_skips_suspended_dgpu_connectors() {
     let topo = probe_topology_in(&sys, &proc, &os_rel);
     assert_eq!(topo.os_pretty_name, "Test Arch");
     assert!(topo.zram_active);
+    assert_eq!(topo.scaling_governor.as_deref(), Some("powersave"));
     assert_eq!(topo.cpu_core_list.as_deref(), Some("0-7"));
     assert_eq!(topo.cpu_atom_list.as_deref(), Some("8-15"));
     assert_eq!(topo.sched_ext_ops.as_deref(), Some("lavd"));
@@ -226,6 +227,7 @@ fn probe_topology_sorts_drm_cards_numerically_and_preserves_d3cold_guard() {
     fs::write(&os_rel, "PRETTY_NAME=\"Arch Linux\"\n").unwrap();
 
     for (card, driver, runtime, connectors) in [
+        ("card17", "nouveau", "resuming", vec![("DP-1", "connected")]),
         ("card10", "amdgpu", "active", vec![("HDMI-A-1", "connected"), ("DP-1", "connected")]),
         ("card2", "nvidia", "suspended", vec![("DP-2", "connected")]),
         ("card0", "xe", "active", vec![("eDP-1", "disconnected")]),
@@ -245,13 +247,14 @@ fn probe_topology_sorts_drm_cards_numerically_and_preserves_d3cold_guard() {
 
     let topo = probe_topology_in(&sys, &proc_dir, &os_rel);
     let cards: Vec<&str> = topo.gpus.iter().map(|g| g.card.as_str()).collect();
-    assert_eq!(cards, vec!["card0", "card2", "card10"]);
+    assert_eq!(cards, vec!["card0", "card2", "card10", "card17"]);
     assert_eq!(topo.gpus[0].connected_connectors, Some(0));
     assert_eq!(
         topo.gpus[1].connected_connectors, None,
         "suspended GPU must never read connector status"
     );
     assert_eq!(topo.gpus[2].connected_connectors, Some(2));
+    assert_eq!(topo.gpus[3].connected_connectors, None);
 
     let _ = fs::remove_dir_all(&root);
 }

@@ -5,6 +5,11 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Hardware readings
+
+- CPU usage follows logical IDs across hotplug. Frequency averages account for shared policies and the list of common settings covers all online groups.
+- GPU discovery no longer reads the PCIe link to choose a launch target. The sampler checks power, display use and device identity, and drops stale readings after unplug. Studio distinguishes a sleeping GPU from an unavailable reading.
+
 ### Desktop preferences and power profiles
 
 - Appearance, night light and performance now keep independent undo histories. Editing a setting preserves schedules, manual additions and unrelated fields. Desktop startup and theme changes no longer write a batch of application files.

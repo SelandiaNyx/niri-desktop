@@ -51,6 +51,7 @@ impl Fixture {
         let dir = sys.join("devices").join(name);
         fs::create_dir(&dir).unwrap();
         fs::create_dir_all(sys.join("class/drm").join(card).join("device/power")).unwrap();
+        fs::write(sys.join("class/drm").join(card).join("device/power/runtime_status"), "active\n").unwrap();
         symlink(&dir, sys.join("class/drm").join(name)).unwrap();
         fs::write(dir.join("status"), "connected\n").unwrap();
         fs::write(dir.join("enabled"), "enabled\n").unwrap();

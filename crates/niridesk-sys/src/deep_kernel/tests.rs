@@ -50,6 +50,12 @@ use std::path::PathBuf;
         fs::write(intel_cpu.join("cpu1/cpufreq/scaling_min_freq"), "400000\n").unwrap();
         fs::write(intel_cpu.join("cpu1/cpufreq/scaling_max_freq"), "4600000\n").unwrap();
         fs::write(intel_cpu.join("cpu1/cpufreq/scaling_cur_freq"), "2400000\n").unwrap();
+        for name in [
+            "scaling_governor", "scaling_available_governors", "energy_performance_preference",
+            "energy_performance_available_preferences",
+        ] {
+            fs::copy(intel_cpu.join("cpu0/cpufreq").join(name), intel_cpu.join("cpu1/cpufreq").join(name)).unwrap();
+        }
         fs::write(intel_cpu.join("intel_pstate/no_turbo"), "0\n").unwrap();
 
         let intel_status = probe_cpu_silicon_in(&intel_cpu);
@@ -141,8 +147,10 @@ use std::path::PathBuf;
         let pci_root = tmp.join("pci");
         let dgpu_dir = pci_root.join("0000:0a:00.0");
         let igpu_dir = pci_root.join("0000:00:02.0");
-        fs::create_dir_all(&dgpu_dir).unwrap();
-        fs::create_dir_all(&igpu_dir).unwrap();
+        for dev in [&dgpu_dir, &igpu_dir] {
+            fs::create_dir_all(dev.join("power")).unwrap();
+            fs::write(dev.join("power/runtime_status"), "active\n").unwrap();
+        }
 
         fs::write(dgpu_dir.join("current_link_speed"), "16.0 GT/s PCIe\n").unwrap();
         fs::write(dgpu_dir.join("current_link_width"), "8\n").unwrap();
@@ -213,6 +221,11 @@ use std::path::PathBuf;
 
         let depth = probe_gpu_hardware_depth_from(&gpus, &pci_root, &vk_dir, &dri_dir, false);
         assert_eq!(depth.len(), 2);
+        fs::write(dgpu_dir.join("power/runtime_status"), "suspending").unwrap();
+        fs::remove_file(igpu_dir.join("power/runtime_status")).unwrap();
+        let idle = probe_gpu_hardware_depth_from(&gpus, &pci_root, &vk_dir, &dri_dir, false);
+        assert!(idle.iter().all(|g| g.pcie_current_width.is_none() && g.pcie_max_width.is_none() && g.vram_total_bytes.is_none()));
+        assert!(idle[0].rebar_likely_active);
 
         assert_eq!(depth[0].pcie_current_speed.as_deref(), Some("16.0 GT/s PCIe"));
         assert_eq!(depth[0].pcie_current_width, Some(8));

@@ -1,7 +1,7 @@
 //! Pure sysfs scaling-driver probe, single-language label helpers, canonical Bidi/control
 //! display sanitizers, PCIe Gen/ReBAR formatters, and Polkit error copy formatter for `silicon_scx`.
 //!
-//! - **Owns**: `SiliconSnapshot`, `probe_cpu_scaling_driver_in`, `probe_silicon_snapshot`,
+//! - **Owns**: `SiliconSnapshot`, `probe_silicon_snapshot`,
 //!   `MAX_SYSFS_DISPLAY_CHARS`, `MAX_TOAST_ERR_CHARS`, `sanitize_display_text_bounded`,
 //!   `sanitize_sysfs_display_token`, `scx_status`,
 //!   `localized_governor_label[_for]`, `effective_epp_for_ui`,
@@ -11,7 +11,6 @@
 //!   [`sanitize_display_text_bounded`] (whitespace-first collapsing, 17-char Bidi/BOM/ZWSP +
 //!   control stripping, in-loop length bounding with `'…'` on truncation).
 
-use std::path::Path;
 
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
@@ -43,29 +42,14 @@ pub(super) struct SiliconSnapshot {
     pub scaling_driver: Option<String>,
 }
 
-/// Pure read-only lookup of the active `cpufreq` scaling driver (e.g. `intel_pstate`,
-/// `amd-pstate-epp`, `acpi-cpufreq`) with graceful `None` fallback on VMs.
-fn probe_cpu_scaling_driver_in(cpu_root: &Path) -> Option<String> {
-    let candidates = [
-        cpu_root.join("cpu0/cpufreq/scaling_driver"),
-        cpu_root.join("cpufreq/policy0/scaling_driver"),
-    ];
-    for path in candidates {
-        if let Ok(raw) = niridesk_sys::fs_safe::read_string_bounded_strict(&path, 1024, false) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
-}
-
+/// Use the same policy inventory as the other readings. A second lookup
+/// could mix two different hotplug generations or miss a sparse policy.
 pub(super) fn probe_silicon_snapshot() -> SiliconSnapshot {
+    let cpu = probe_cpu_silicon();
     SiliconSnapshot {
         scx: probe_scx_runtime(),
-        cpu: probe_cpu_silicon(),
-        scaling_driver: probe_cpu_scaling_driver_in(Path::new("/sys/devices/system/cpu")),
+        scaling_driver: cpu.scaling_driver.clone(),
+        cpu,
     }
 }
 

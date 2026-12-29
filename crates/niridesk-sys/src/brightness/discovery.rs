@@ -206,11 +206,11 @@ fn connector(name: &str) -> Option<&str> {
 
 fn connected(tree: &Tree, card: &str, name: &str) -> Result<Option<PathBuf>> {
     let class = tree.sys.join("class/drm");
-    let runtime = class.join(card).join("device/power/runtime_status");
-    match read_string_bounded_strict(&runtime, 65536, true) {
-        Ok(s) if !matches!(s.trim(), "active" | "unsupported") => return Err(Sleeping),
-        Err(e) if e.kind() != ErrorKind::NotFound => return Err(Unverified),
-        _ => {}
+    use crate::fs_safe::runtime_power::State;
+    match State::read(&class.join(card).join("device")) {
+        State::Suspended => return Err(Sleeping),
+        State::Unknown => return Err(Unverified),
+        State::Active => {}
     }
     let dir = tree.directory(&class.join(name))?;
     match text(&dir.join("status"))?.trim() {

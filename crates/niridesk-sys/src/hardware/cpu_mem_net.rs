@@ -1,4 +1,4 @@
-//! CPU `/proc/stat` ticks & frequency/temperature, `/proc/meminfo` parser, `statvfs` disk
+//! CPU temperature, `/proc/meminfo` parser, `statvfs` disk
 //! sampler, NVMe/DIMM hwmon thermals, and primary network interface/IPv4 readers.
 
 use std::ffi::CString;
@@ -8,95 +8,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use super::types::{
-    CpuTicks, DiskTelemetry, MemoryTelemetry, ThermalSensor, millidegrees_to_celsius,
-    read_i64_sysfs, read_trimmed_sysfs, read_u64_sysfs, sanitize_display_name,
+    DiskTelemetry, MemoryTelemetry, ThermalSensor, millidegrees_to_celsius, read_i64_sysfs,
+    read_trimmed_sysfs, sanitize_display_name,
 };
-
-pub(super) fn read_proc_stat_ticks() -> io::Result<(CpuTicks, Vec<CpuTicks>)> {
-    let stat =
-        crate::fs_safe::read_string_bounded_strict(Path::new("/proc/stat"), 256 * 1024, false)?;
-    let mut agg = CpuTicks::default();
-    let mut cores = Vec::new();
-
-    for line in stat.lines() {
-        if let Some(rest) = line.strip_prefix("cpu") {
-            if rest.starts_with(' ') {
-                agg = parse_cpu_stat_fields(rest);
-            } else if rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
-                && let Some((_core_id, fields)) = rest.split_once(' ')
-            {
-                cores.push(parse_cpu_stat_fields(fields));
-            }
-        }
-    }
-
-    Ok((agg, cores))
-}
-
-fn parse_cpu_stat_fields(fields: &str) -> CpuTicks {
-    let nums: Vec<u64> = fields
-        .split_whitespace()
-        .take(10)
-        .filter_map(|v| v.parse::<u64>().ok())
-        .collect();
-    // user, nice, system, idle, iowait, irq, softirq, steal
-    let total: u64 = nums.iter().take(8).copied().fold(0_u64, u64::saturating_add);
-    let idle = nums
-        .get(3)
-        .copied()
-        .unwrap_or(0)
-        .saturating_add(nums.get(4).copied().unwrap_or(0));
-    CpuTicks {
-        active: total.saturating_sub(idle),
-        total,
-    }
-}
-
-pub(super) fn compute_cpu_delta_pct(prev: CpuTicks, cur: CpuTicks) -> f32 {
-    let d_total = cur.total.saturating_sub(prev.total);
-    if d_total == 0 {
-        return 0.0;
-    }
-    let d_active = cur.active.saturating_sub(prev.active);
-    ((d_active as f64 / d_total as f64) * 100.0).clamp(0.0, 100.0) as f32
-}
-
-pub(super) fn discover_cpu_freq_paths() -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir("/sys/devices/system/cpu") else {
-        return Vec::new();
-    };
-    let mut paths = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(s) = name.to_str() else {
-            continue;
-        };
-        if let Some(rest) = s.strip_prefix("cpu")
-            && !rest.is_empty()
-            && rest.bytes().all(|b| b.is_ascii_digit())
-        {
-            let p = entry.path().join("cpufreq/scaling_cur_freq");
-            if p.is_file() {
-                paths.push(p);
-            }
-        }
-    }
-    paths
-}
-
-pub(super) fn sample_average_cpu_freq_from_paths(paths: &[PathBuf]) -> Option<u32> {
-    let mut sum_khz = 0_u128;
-    let mut count = 0_u128;
-    for path in paths {
-        if let Some(khz) = read_u64_sysfs(path) {
-            sum_khz = sum_khz.saturating_add(khz as u128);
-            count = count.saturating_add(1);
-        }
-    }
-    sum_khz
-        .checked_div(count)
-        .map(|avg_khz| u32::try_from(avg_khz / 1000).unwrap_or(u32::MAX))
-}
 
 pub(super) fn discover_cpu_package_temp_path() -> Option<PathBuf> {
     let entries = fs::read_dir("/sys/class/hwmon").ok()?;
@@ -113,10 +27,12 @@ pub(super) fn discover_cpu_package_temp_path() -> Option<PathBuf> {
             _ => continue,
         };
         let input = dir.join("temp1_input");
-        if input.is_file()
-            && best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank)
-        {
-            best = Some((rank, input));
+        if input.is_file() && best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
+            // Avoid following a reassigned class index after hot-unplug.
+            let Ok(pinned) = fs::canonicalize(input) else {
+                continue;
+            };
+            best = Some((rank, pinned));
             if rank == 0 {
                 break;
             }
@@ -236,15 +152,6 @@ pub fn sample_disk_statvfs(mount_point: impl AsRef<Path>) -> io::Result<DiskTele
     })
 }
 
-pub(super) fn is_distinct_mount(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) else {
-        return false;
-    };
-    ma.dev() != mb.dev()
-}
-
-/// Sample only NVMe hwmon temperature sensors without running a full `/proc/<pid>/fd` GPU scan.
 pub(crate) fn sample_nvme_thermals_only() -> Vec<ThermalSensor> {
     sample_hwmon_thermals_matching(&["nvme"])
 }
@@ -263,7 +170,7 @@ fn sample_hwmon_thermals_matching(subsystems: &[&str]) -> Vec<ThermalSensor> {
         let Some(name) = read_trimmed_sysfs(&dir.join("name")) else {
             continue;
         };
-        if !subsystems.contains(&name.as_str()) {
+        if !subsystems.contains(&name.as_str()) || !super::gpu_power::hwmon_allowed(&dir, &name) {
             continue;
         }
         if let Some(temp_c) =

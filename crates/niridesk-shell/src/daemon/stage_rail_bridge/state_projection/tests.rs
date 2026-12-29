@@ -133,7 +133,7 @@ fn make_tele(cpu: f32, cpu_temp: Option<f32>, gpu: f32, gpu_temp: Option<f32>, m
                 model_name: "test".into(),
                 has_connected_display: true,
             },
-            runtime_suspended: false,
+            runtime_suspended: Some(false),
             busy_percent: gpu,
             engines: GpuEngineUtilization::default(),
             vram_total_bytes: 0,

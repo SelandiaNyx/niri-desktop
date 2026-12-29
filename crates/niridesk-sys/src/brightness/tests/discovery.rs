@@ -94,6 +94,8 @@ fn suspended_gpu_never_gets_through_to_the_monitor() {
         .tree
         .sys
         .join("class/drm/card2/device/power/runtime_status");
+    fs::remove_file(&state).unwrap();
+    assert!(f.scan().devices.is_empty());
     fs::write(&state, "suspended\n").unwrap();
     fs::remove_file(dir.join("status")).unwrap();
     assert_eq!(f.scan().single(), Err(Sleeping));

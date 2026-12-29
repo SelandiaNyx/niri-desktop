@@ -1,9 +1,8 @@
 //! Sysfs GPU clocks, power profiles (`xe`, `i915`, `amdgpu`), and hwmon temperature/fan readers.
 //!
 //! Safety invariants:
-//! - Callers must check `is_device_runtime_suspended` (`runtime_status != "suspended"`) before
-//!   reading sysfs attributes so runtime-suspended dGPUs (D3cold) are never woken.
-//! - Uses standard sysfs reads without `O_NOFOLLOW` so kernel-managed device symlinks work.
+//! - Read live attributes only for an eligible adapter. Kernel-managed
+//!   intermediate sysfs symlinks are valid here.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -35,7 +34,9 @@ pub(in crate::hardware) fn parse_xe_power_profile(raw: &str) -> String {
     }
 }
 
-pub(in crate::hardware) fn read_gpu_clocks_and_profile(gpu: &GpuDeviceInfo) -> (u32, u32, u32, Option<String>) {
+pub(in crate::hardware) fn read_gpu_clocks_and_profile(
+    gpu: &GpuDeviceInfo,
+) -> (u32, u32, u32, Option<String>) {
     match gpu.driver.as_str() {
         "xe" => {
             let freq_dir = gpu.sysfs_device_path.join("tile0/gt0/freq0");
@@ -126,8 +127,8 @@ pub(in crate::hardware) fn read_gpu_hwmon_temps(hwmon: &Path) -> (Option<f32>, O
     let mut vram_temp = None;
 
     for idx in 1..=20 {
-        let Some(celsius) =
-            read_i64_sysfs(&hwmon.join(format!("temp{idx}_input"))).and_then(millidegrees_to_celsius)
+        let Some(celsius) = read_i64_sysfs(&hwmon.join(format!("temp{idx}_input")))
+            .and_then(millidegrees_to_celsius)
         else {
             continue;
         };

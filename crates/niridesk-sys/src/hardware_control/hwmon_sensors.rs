@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::deep_kernel::{read_trimmed_file, read_u64_file, strip_bidi_and_control};
-use crate::hardware::is_device_runtime_suspended;
+use crate::hardware::gpu_power::hwmon_allowed;
 
 const HWMON_SYSFS_ROOT: &str = "/sys/class/hwmon";
 
@@ -139,12 +139,10 @@ pub fn probe_all_hwmon_sensors_in(hwmon_root: &Path) -> Vec<HwmonSensorReading> 
     for dir in dirs {
         // Never wake a runtime-suspended discrete GPU or PCIe endpoint while sampling sensors.
         let dev_dir = dir.join("device");
-        if dev_dir.exists() && is_device_runtime_suspended(&dev_dir) {
-            continue;
-        }
         let Some(raw_chip_name) = read_trimmed_file(&dir.join("name")) else {
             continue;
         };
+        if !hwmon_allowed(&dir, &raw_chip_name) {continue;}
         let category = classify_hwmon_chip(&raw_chip_name);
         let chip_name = strip_bidi_and_control(&raw_chip_name);
         if chip_name.is_empty() {

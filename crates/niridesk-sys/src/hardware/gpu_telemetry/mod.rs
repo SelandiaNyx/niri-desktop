@@ -3,10 +3,8 @@
 //! and `/proc/<pid>/fdinfo` DRM engine utilization scanner.
 //!
 //! Safety invariants:
-//! - Callers must guard telemetry reads with `is_device_runtime_suspended` (`runtime_status != "suspended"`)
-//!   so sleeping discrete GPUs (D3cold) are never woken by sysfs or ioctl access.
-//! - Sysfs and procfs files must not be opened with `O_NOFOLLOW` because `/sys/*` and `/proc/*`
-//!   rely on kernel-managed symlink traversals.
+//! - Require positive PM state before reading live data. Verify the
+//!   render device identity again before issuing a driver-specific ioctl.
 //! - External `nvidia-smi` fallback is strictly bounded in runtime and output size via
 //!   `crate::polkit::run_command_output_bounded_sync`.
 
@@ -23,14 +21,15 @@ pub(super) use clocks_hwmon::{
 };
 #[cfg(test)]
 pub(super) use clocks_hwmon::{parse_amdgpu_pp_dpm_sclk, parse_xe_power_profile};
-pub(super) use fdinfo::{compute_fdinfo_engine_utilization, scan_drm_fdinfo_by_pdev};
 #[cfg(test)]
 pub(super) use fdinfo::parse_single_drm_fdinfo;
-pub(super) use nvidia_smi::query_nvidia_smi_fallback;
+pub(super) use fdinfo::{compute_fdinfo_engine_utilization, scan_drm_fdinfo_by_pdev};
 #[cfg(test)]
 pub(super) use nvidia_smi::parse_nvidia_smi_csv_line;
+pub(super) use nvidia_smi::query_nvidia_smi_fallback;
 #[cfg(test)]
 pub(super) use xe_ioctl::parse_xe_mem_regions;
+pub(crate) use xe_ioctl::query_xe_gpu;
 pub use xe_ioctl::{
     DRM_IOCTL_XE_DEVICE_QUERY, DRM_XE_DEVICE_QUERY_MEM_REGIONS, DRM_XE_MEM_REGION_CLASS_SYSMEM,
     DRM_XE_MEM_REGION_CLASS_VRAM, query_xe_vram_ioctl,

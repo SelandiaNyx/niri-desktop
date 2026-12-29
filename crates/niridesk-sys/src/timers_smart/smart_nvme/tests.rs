@@ -334,6 +334,8 @@ fn sysfs_probe_handles_transports_temp_bounds_fallbacks_and_filters() {
     fs::write(nvme_blk.join("device/transport"), "tcp\n").unwrap();
     fs::write(nvme_blk.join("device/state"), "connecting\n").unwrap();
     fs::create_dir_all(sys_nvme.join("nvme1/device")).unwrap();
+    fs::create_dir_all(sys_nvme.join("nvme1/device").join("power")).unwrap();
+    fs::write(sys_nvme.join("nvme1/device").join("power/runtime_status"), "active\n").unwrap();
     fs::write(
         sys_nvme.join("nvme1/device/current_link_speed"),
         "8.0 GT/s PCIe\n",

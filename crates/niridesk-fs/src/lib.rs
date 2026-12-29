@@ -2,6 +2,8 @@
 //! image magic-byte validation primitives shared by all binaries and re-exported as `niridesk_sys::fs_safe`.
 //!
 //! - **What this module owns**:
+//!   - `cpufreq`: read-only policy paths shared by diagnostics and live CPU sampling.
+//!   - `runtime_power`: passive sysfs checks shared by device probes and the doctor CLI.
 //!   - `identity`: `getpwuid_r`-backed trusted user/home lookup and strict XDG resolution
 //!     (never trusting `$USER`/`$LOGNAME` and never falling back to shared `/tmp`).
 //!   - `private_dirs`: `0o700` UID-verified directory creation and private runtime/temp fallback.
@@ -12,10 +14,12 @@
 //! - **Safety & fault-isolation invariants**: Rejects non-regular files and symlinks where
 //!   configured, bounds `getpwuid_r` buffer growth at 1 MiB, and never silently widens file modes.
 
+pub mod cpufreq;
 mod identity;
 mod io;
 mod magic;
 mod private_dirs;
+pub mod runtime_power;
 pub mod sockets;
 pub mod transaction;
 

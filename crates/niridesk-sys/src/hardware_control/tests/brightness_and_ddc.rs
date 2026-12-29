@@ -180,6 +180,7 @@ fn hwmon_classifies_chips_and_filters_exact_sentinels_and_malformed_inputs() {
     fs::create_dir_all(gpu_act.join("device/power")).unwrap();
     fs::write(gpu_act.join("name"), "i915\n").unwrap();
     fs::write(gpu_act.join("device/power/runtime_status"), "active\n").unwrap();
+    fs::write(gpu_act.join("device/power/control"), "on\n").unwrap();
     fs::write(gpu_act.join("temp1_input"), "61250\n").unwrap();
 
     // Missing name and Bidi-only name chips must be skipped entirely.
