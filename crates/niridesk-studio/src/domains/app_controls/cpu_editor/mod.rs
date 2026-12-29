@@ -7,7 +7,8 @@
 //! - `formatters`: pure single-language topology, binding, frequency, and core-group badges.
 //! - `core_groups`: weak-ref editor selection state (`glib::WeakRef`), quick presets flow,
 //!   and categorized P/E/HT core grid cards (zero strong GTK reference cycles).
-//! - `editor`: top-level `build_cpu_editor` assembler and Waydroid note loader.
+//! - `editor`: launch preference editor and shared logical CPU selector.
+//! - `waydroid`: authorized runtime controls for a live payload or Android package.
 //!
 //! Public surface stays identical to the original single-file module:
 //! - [`format_cpu_topology_badge`]
@@ -18,6 +19,7 @@ mod core_groups;
 mod editor;
 mod formatters;
 mod sanitize;
+pub(in crate::domains) mod waydroid;
 
 #[cfg(test)]
 mod tests;

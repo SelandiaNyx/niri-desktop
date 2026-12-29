@@ -156,9 +156,9 @@ pub use crate::system_ops::{
     OptionalToolInfo, OverviewSettingsKdl, PAM_GNOME_KEYRING_MODULE_PATH, ProcessEntry, ProcessSampler,
     RawCpuTopologySample, RemoteSecurityReport, RemovableDriveInfo, SafeCacheTarget,
     StorageOverview, SystemHealthAuditReport, SystemOpsError, SystemdServiceInfo,
-    SystemdUnitAction, UserCacheInspection, WaydroidAffinityOutcome, apply_cpu_affinity_to_pid,
+    SystemdUnitAction, UserCacheInspection, apply_cpu_affinity_to_pid,
     apply_cpu_affinity_to_pids, apply_mangohud_preset, apply_mangohud_preset_at,
-    apply_privileged_pids_cpu_affinity, apply_waydroid_container_cpu_affinity, build_libc_cpu_set,
+    build_libc_cpu_set,
     classify_cpu_topology_entries, classify_keyring_state, clean_specific_cache_dir,
     clean_user_cache, configure_greetd_keyring_pam_via_polkit, control_systemd_user_unit,
     default_login_keyring_file_path, default_mangohud_config_path, detect_cpu_topology,
@@ -176,6 +176,6 @@ pub use crate::system_ops::{
     run_seven_layer_health_audit, sanitize_journal_message, set_cpu_affinity_pref, set_default_app,
     set_gpu_app_routing_pref, set_system_timezone, systemctl_is_active, terminate_user_process,
     udisks2_mount_removable, udisks2_unmount_removable, update_waydroid_lxc_cpuset_text,
-    validate_notification_regex, waydroid_subapp_android_package,
+    validate_notification_regex, waydroid_cpu, waydroid_subapp_android_package,
 };
 pub use crate::systemd_ctrl::*;

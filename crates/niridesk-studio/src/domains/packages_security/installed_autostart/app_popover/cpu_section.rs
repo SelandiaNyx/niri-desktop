@@ -13,13 +13,29 @@ use super::super::helpers::{
     build_cpu_presets_for_topology, cpu_preset_label, format_compact_cpu_pin_badge,
     matching_cpu_preset,
 };
-use crate::domains::app_controls::{Controls, normalize_cpu_binding};
+use crate::domains::app_controls::{Controls, cpu_editor::waydroid, normalize_cpu_binding};
 use crate::domains::{make_pill_button, set_pill_active};
 
 pub(super) fn build_cpu_section(
     controls: &Rc<Controls>,
     topology: &Rc<RefCell<CpuTopologyInfo>>,
 ) -> gtk4::Box {
+    let Some(target) = waydroid::for_app(&controls.app) else {
+        return launcher_section(controls, topology);
+    };
+    // Keep legacy desktop launch preferences accessible, but do not present
+    // the short-lived launcher process as the Android app itself.
+    let loc = controls.loc;
+    let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    card.add_css_class("nd-inset");
+    card.append(&waydroid::button(&controls.rt, loc, target, false));
+    let launcher = gtk4::Expander::new(Some(tr(loc, "启动器偏好", "Launcher preferences")));
+    launcher.set_child(Some(&launcher_section(controls, topology)));
+    card.append(&launcher);
+    card
+}
+
+fn launcher_section(controls: &Rc<Controls>, topology: &Rc<RefCell<CpuTopologyInfo>>) -> gtk4::Box {
     let loc = controls.loc;
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     card.add_css_class("nd-inset");

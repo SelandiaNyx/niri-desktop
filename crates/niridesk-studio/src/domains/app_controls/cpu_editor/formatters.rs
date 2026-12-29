@@ -215,21 +215,19 @@ pub(super) fn format_core_chip_tooltip(
 }
 
 pub(super) fn format_waydroid_container_note(live_eff: Option<&str>, loc: UiLocale) -> String {
-    let eff = live_eff.map(str::trim).filter(|s| !s.is_empty());
-    match (loc, eff) {
-        (UiLocale::ZhCn, Some(eff)) => format!(
-            "Waydroid 容器当前可用核心为 {eff}。这里的选择只影响下次启动的桌面入口。"
+    let note = tr(
+        loc,
+        "此处仅更改下次启动时桌面入口可用的核心。",
+        "These settings apply only to the next desktop launcher process.",
+    );
+    match live_eff.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(eff) => format!(
+            "{}  {eff} · {note}",
+            tr(loc, "安卓容器当前可用核心", "Current Android container CPUs")
         ),
-        (UiLocale::ZhCn, None) => {
-            "当前无法读取 Waydroid 容器的可用核心。这里的选择只影响下次启动的桌面入口。"
-                .to_string()
-        }
-        (UiLocale::EnUs, Some(eff)) => format!(
-            "Waydroid can use CPUs {eff}. This setting only affects the next desktop launcher process."
+        None => format!(
+            "{} {note}",
+            tr(loc, "当前无法读取安卓容器的可用核心。", "Android CPU availability is unknown.")
         ),
-        (UiLocale::EnUs, None) => {
-            "Waydroid CPU availability is unknown. This setting only affects the next desktop launcher process."
-                .to_string()
-        }
     }
 }

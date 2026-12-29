@@ -6,6 +6,7 @@
 mod identity;
 mod priority;
 mod threads;
+pub mod waydroid;
 
 pub use identity::{ProcessTarget, UserSignal, stat_counters};
 pub use priority::{AUTH_TIMEOUT_MS, PriorityRequest, run_authorized_priority};

@@ -6,7 +6,9 @@ use niridesk_design::tr;
 use niridesk_sys::CpuTopologyInfo;
 use std::rc::Rc;
 
-use crate::domains::app_controls::cpu_editor::{build_cpu_editor, format_cpu_binding_button_label};
+use crate::domains::app_controls::cpu_editor::{
+    build_cpu_editor, format_cpu_binding_button_label, waydroid,
+};
 use crate::domains::app_controls::{LaunchTools, build_recipe_row};
 use crate::domains::{app_controls::Controls, app_icon_widget, configure_ellipsize, set_pointer};
 
@@ -47,6 +49,19 @@ pub(super) fn build_app_routing_row(
     row.append(&text_col);
 
     row.append(&controls.gpu_flow(false));
+    let cpu = if let Some(target) = waydroid::for_app(app) {
+        waydroid::button(&controls.rt, loc, target, true)
+    } else {
+        launcher_button(controls, topo)
+    };
+    row.append(&cpu);
+    card_row.append(&row);
+    card_row.append(&build_recipe_row(controls, tools, Some(manage)));
+    card_row
+}
+
+fn launcher_button(controls: &Rc<Controls>, topo: &Rc<CpuTopologyInfo>) -> gtk4::Button {
+    let loc = controls.loc;
     let cpu = gtk4::Button::builder().valign(gtk4::Align::Center).build();
     cpu.add_css_class("nd-pill-btn");
     set_pointer(&cpu);
@@ -82,8 +97,5 @@ pub(super) fn build_app_routing_row(
             );
         });
     }
-    row.append(&cpu);
-    card_row.append(&row);
-    card_row.append(&build_recipe_row(controls, tools, Some(manage)));
-    card_row
+    cpu
 }

@@ -5,6 +5,8 @@
 mod control;
 mod proc_inspect;
 
+pub(crate) use control::helper_path;
+
 pub use control::{
     PriorityError, set_process_nice, set_target_priority, suspend_or_resume_process,
     verify_user_controllable_pid,

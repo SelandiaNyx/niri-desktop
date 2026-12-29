@@ -1321,6 +1321,7 @@ dependencies = [
 name = "niridesk-process"
 version = "0.2.0"
 dependencies = [
+ "libc",
  "niridesk-fs",
  "rustix",
  "thiserror 2.0.21",

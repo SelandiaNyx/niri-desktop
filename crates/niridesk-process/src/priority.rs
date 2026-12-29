@@ -12,7 +12,7 @@ use rustix::time::{ClockId, clock_gettime};
 const VERSION: &str = "nice-v1";
 pub const AUTH_TIMEOUT_MS: u64 = 30_000;
 
-fn boot_ms() -> u64 {
+pub(crate) fn boot_ms() -> u64 {
     // BOOTTIME includes suspend. A pending prompt must not become valid again on wake.
     let now = clock_gettime(ClockId::Boottime);
     (now.tv_sec as u64)
@@ -83,7 +83,7 @@ impl PriorityRequest {
     }
 }
 
-fn number<T: std::str::FromStr + ToString>(s: &str) -> Result<T, TargetError> {
+pub(crate) fn number<T: std::str::FromStr + ToString>(s: &str) -> Result<T, TargetError> {
     if s.len() > 20 {
         return Err(TargetError::Invalid);
     }
@@ -94,14 +94,24 @@ fn number<T: std::str::FromStr + ToString>(s: &str) -> Result<T, TargetError> {
     Ok(n)
 }
 
-/// Invoked **only** by the root-owned installed helper. Do not grant any file
-/// capabilities, setuid bit, or implicit authorization to this executable.
-pub fn run_authorized_priority(args: &[String]) -> Result<ThreadChange, TargetError> {
+/// Both scheduler operations must identify the caller from the Polkit environment,
+/// never from an argument, the guest or a desktop entry.
+pub(crate) fn authorized_caller() -> Result<u32, TargetError> {
     if active_uid()? != 0 {
         return Err(TargetError::Protected);
     }
     let caller = std::env::var("PKEXEC_UID").map_err(|_| TargetError::Protected)?;
     let uid = number::<u32>(&caller)?;
+    if uid == 0 || uid == u32::MAX {
+        return Err(TargetError::Protected);
+    }
+    Ok(uid)
+}
+
+/// Invoked **only** by the root-owned installed helper. Do not grant any file
+/// capabilities, setuid bit, or implicit authorization to this executable.
+pub fn run_authorized_priority(args: &[String]) -> Result<ThreadChange, TargetError> {
+    let uid = authorized_caller()?;
     let request = PriorityRequest::decode(args, uid, boot_ms())?;
     request.target.change_priority(uid, request.nice, true)
 }

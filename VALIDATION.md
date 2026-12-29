@@ -25,6 +25,8 @@ NiriDesk 采用多层确定性验证门禁，所有检查均可在不干扰宿�
 
 交互回归须在私有 PID、挂载和网络命名空间内启动嵌套 Niri，并检查私有总线和显示套接字。仅选择该测试启动的子进程。命令面板中首次回车、切换终止方式、确认过期后首次按键都不得终止目标。再次确认普通结束后，验证子进程收到终止信号且 Shell 无严重错误。
 
+安卓调度的隔离回归可用 `cargo test --offline -p niridesk-process -p niridesk-sys -p niridesk-studio waydroid`。验证同名宿主进程、共享应用身份、成员重用、热插拔、授权过期、计划截断、普通子进程超时回收和部分失败恢复。真实授权验收需在可丢弃的标准 Waydroid 会话分别核对应用线程、容器继承范围、取消、撤销及重启失效。不可把后者计入模拟测试。
+
 ### 单应用控制
 
 - `cargo test -p niridesk-sys --offline --lib -- app_preferences apps_and_store::instances desktop_launch apps_and_store::tests::launch_spec flatpak_containers` 覆盖文件冲突、原始字节保留、假窗口与消息丢失、字面参数、核心裁剪和子进程回收。只对测试启动的进程执行调度操作。

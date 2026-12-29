@@ -72,7 +72,7 @@ fn trusted_executable(path: &Path) -> bool {
         })
 }
 
-fn helper_path() -> Result<&'static str, PriorityError> {
+pub(crate) fn helper_path() -> Result<&'static str, PriorityError> {
     [
         "/usr/local/bin/niridesk-scheduler",
         "/usr/bin/niridesk-scheduler",

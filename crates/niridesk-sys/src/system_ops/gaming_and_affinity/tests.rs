@@ -527,7 +527,7 @@ fn proc_parsers_handle_unicode_controls_and_numeric_boundaries() {
 }
 
 #[test]
-fn waydroid_classifiers_lxc_cpuset_and_privileged_pid_guards() {
+fn waydroid_classifiers_lxc_cpuset_and_process_guards() {
     // Container classifier trims all 18 non-ASCII WS and is ASCII case-insensitive.
     for ws in ALL_18_NON_ASCII_WS {
         assert!(is_waydroid_container_desktop_id(&format!("{ws}WaYdRoId.DeSkToP{ws}")));
@@ -589,9 +589,12 @@ fn waydroid_classifiers_lxc_cpuset_and_privileged_pid_guards() {
         format!("{base}lxc.cgroup2.cpuset.cpus = 4-4\n")
     );
 
-    // Empty / protected-only PID lists short-circuit to `Ok(0)` without invoking `pkexec`.
-    assert_eq!(apply_privileged_pids_cpu_affinity(&[], &[0]).unwrap(), 0);
-    assert_eq!(apply_privileged_pids_cpu_affinity(&[i32::MIN, -1, 0, 1], &[0]).unwrap(), 0);
+    // Existing custom LXC content is never touched by the runtime API. Keep
+    // the optional offline text edit lossless on invalid input and unrelated lines.
+    let custom = "# local\r\nlxc.cgroup2.cpuset.cpus = 4-7 # keep\r\nlxc.hook.start = /locally/managed\r\n\r\n";
+    assert_eq!(update_waydroid_lxc_cpuset_text(custom, "0; bad"), custom);
+    assert_eq!(update_waydroid_lxc_cpuset_text(custom, "0-3"),
+        "# local\r\n# keep\r\nlxc.hook.start = /locally/managed\r\n\r\nlxc.cgroup2.cpuset.cpus = 0-3\r\n");
     assert!(apply_cpu_affinity_to_pid(1, &[]).is_err());
     assert!(apply_cpu_affinity_to_pid(std::process::id() as i32, &[]).is_err());
     assert!(terminate_user_process(i32::MIN, false).is_err());

@@ -4,7 +4,7 @@
 //!
 //! - **What this file owns**: Thin facade declaring submodules and re-exporting the full public API.
 //! - **Managed paths & APIs**: `/proc/<pid>/*`, `/sys/devices/system/cpu`, `/sys/kernel/sched_ext`,
-//!   `/sys/fs/cgroup/lxc.{payload,monitor}.waydroid/cpuset.cpus`, `gpu_app_prefs.json`,
+//!   Waydroid's verified LXC payload (never its monitor), `gpu_app_prefs.json`,
 //!   `cpu_affinity_prefs.json`, and `$XDG_CONFIG_HOME/MangoHud/MangoHud.conf`.
 //! - **Explicitly does NOT touch**: `nice`/`SIGSTOP`/`SIGCONT` process control (`process_ctrl.rs`),
 //!   Niri KDL files, or unrelated `/etc` drop-in configs.
@@ -12,6 +12,7 @@
 mod cpu_gpu_affinity;
 mod mangohud;
 mod proc_sampler;
+pub mod waydroid_cpu;
 mod waydroid_scx;
 
 #[cfg(test)]
@@ -68,8 +69,7 @@ pub use proc_sampler::{
     ProcessEntry, ProcessSampler, parse_proc_smaps_rollup_pss_kib, terminate_user_process,
 };
 pub use waydroid_scx::{
-    GamingSchedulerStatus, WaydroidAffinityOutcome, apply_privileged_pids_cpu_affinity,
-    apply_waydroid_container_cpu_affinity, is_waydroid_container_desktop_id,
+    GamingSchedulerStatus, is_waydroid_container_desktop_id,
     probe_scx_and_gamemode, read_waydroid_effective_cpuset, update_waydroid_lxc_cpuset_text,
     waydroid_subapp_android_package,
 };

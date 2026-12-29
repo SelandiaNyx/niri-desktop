@@ -166,12 +166,11 @@ pub(super) fn build_quick_presets_flow(
         }
     };
 
-    add_quick_btn(
-        tr(loc, "全选（自动）", "All (Auto)"),
-        topo.all_online_ids.clone(),
-    );
+    // A live cgroup can explicitly pin every currently online CPU. Inheriting
+    // from the parent is a separate choice when CPUs can be hotplugged.
+    add_quick_btn(tr(loc, "全选", "Select all"), topo.all_online_ids.clone());
     // Only emit P/E quick presets on genuinely hybrid CPUs so homogeneous+SMT hosts rely on
-    // "Physical Only" / "HT Only" / "All (Auto)" instead of duplicate or misleading P-Core buttons.
+    // "Physical Only" / "HT Only" / "Select all" without duplicate P-Core buttons.
     if topo.is_hybrid && !topo.p_core_ids.is_empty() {
         add_quick_btn(tr(loc, "仅 P 核", "P-Cores Only"), topo.p_core_ids.clone());
     }
@@ -184,11 +183,13 @@ pub(super) fn build_quick_presets_flow(
             topo.p_cores_with_ht_ids(),
         );
     }
-    if topo.has_smt {
+    if topo.has_smt && (!topo.p_core_ids.is_empty() || !topo.e_core_ids.is_empty()) {
         add_quick_btn(
             tr(loc, "仅物理核", "Physical Only"),
             topo.physical_core_ids(),
         );
+    }
+    if topo.has_smt {
         add_quick_btn(tr(loc, "仅超线程", "HT Only"), topo.ht_thread_ids.clone());
     }
     add_quick_btn(tr(loc, "清空勾选", "Clear"), Vec::new());

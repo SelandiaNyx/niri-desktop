@@ -267,15 +267,14 @@ pub use config_manager::{
 pub use gaming_and_affinity::{
     CpuCoreClass, CpuTopologyInfo, GamingSchedulerStatus, LogicalCpuInfo, MangoHudPosition,
     MangoHudPreset, MangoHudStatus, ProcessEntry, ProcessSampler, RawCpuTopologySample,
-    WaydroidAffinityOutcome, apply_cpu_affinity_to_pid, apply_cpu_affinity_to_pids,
-    apply_mangohud_preset, apply_mangohud_preset_at, apply_privileged_pids_cpu_affinity,
-    apply_waydroid_container_cpu_affinity, build_libc_cpu_set, classify_cpu_topology_entries,
+    apply_cpu_affinity_to_pid, apply_cpu_affinity_to_pids, apply_mangohud_preset,
+    apply_mangohud_preset_at, build_libc_cpu_set, classify_cpu_topology_entries,
     default_mangohud_config_path, detect_cpu_topology, format_linux_cpulist,
     is_waydroid_container_desktop_id, load_cpu_affinity_prefs, load_gpu_app_routing_prefs,
     parse_linux_cpulist, parse_mangohud_config, probe_mangohud_status, probe_mangohud_status_at,
     probe_scx_and_gamemode, read_waydroid_effective_cpuset, render_mangohud_config,
     set_cpu_affinity_pref, set_gpu_app_routing_pref, terminate_user_process,
-    update_waydroid_lxc_cpuset_text, waydroid_subapp_android_package,
+    update_waydroid_lxc_cpuset_text, waydroid_cpu, waydroid_subapp_android_package,
 };
 pub use bootstrap_tier::{
     BOOTSTRAP_PROFILE_FILENAME, BootstrapProfileRecord, BootstrapProfileTier,

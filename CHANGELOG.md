@@ -5,6 +5,10 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Live Android CPU controls
+
+- Let Studio review and undo CPU limits for a verified running Waydroid container or one app's existing threads. Require fresh authorization, verify the live result and leave persistent container settings intact.
+
 ### Desktop history and clipboard
 
 - Move Shell history and ranking updates to a bounded SQLite worker. Keep expired notifications readable and retire their actions.

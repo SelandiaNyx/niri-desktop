@@ -90,20 +90,86 @@ pub(in crate::domains) fn build_cpu_editor(
         loc,
     );
 
-    let online_set: HashSet<u32> = topo.all_online_ids.iter().copied().collect();
-    let initial_selected = initial_online_selection(
-        Some(&controls.record.cpu()),
-        &online_set,
-        &topo.all_online_ids,
+    let state = core_selector(
+        &root,
+        topo,
+        &controls.record.cpu(),
+        &sel_badge,
+        &model_lbl,
+        loc,
     );
+
+    let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let reset_btn = make_pill_button(tr(loc, "恢复自动", "Reset to Auto"), false);
+    let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    let apply_btn = gtk4::Button::with_label(tr(loc, "保存设置", "Save"));
+    apply_btn.add_css_class("nd-action-primary");
+    set_pointer(&apply_btn);
+
+    footer.append(&reset_btn);
+    footer.append(&spacer);
+    footer.append(&apply_btn);
+    root.append(&footer);
+
+    controls.enable_when_idle(&footer);
+    // Keep the displayed value until confirmation. If another editor wrote
+    // the same record, the saved draft must be reviewed again.
+    let expected = controls.record.cpu();
+    for (button, reset) in [(&reset_btn, true), (&apply_btn, false)] {
+        let state = state.clone();
+        let controls = controls.clone();
+        let dialog = dialog.downgrade();
+        let online = topo.all_online_ids.clone();
+        let expected = expected.clone();
+        button.connect_clicked(move |_| {
+            let selected = state.selected_ids_sorted();
+            if selected.is_empty() && !reset {
+                controls.feedback.toast(tr(
+                    loc,
+                    "请选择至少一个核心，或恢复自动调度。",
+                    "Select a CPU or reset to automatic scheduling.",
+                ));
+                return;
+            }
+            let desired = normalize_cpu_binding((!reset).then_some(selected), &online);
+            let popup = dialog.clone();
+            controls.edit(
+                AppPreference::Cpu(expected.clone()),
+                Some(AppPreference::Cpu(desired.unwrap_or_default())),
+                move || {
+                    if let Some(pop) = popup.upgrade() {
+                        let _ = pop.close();
+                    }
+                },
+            );
+        });
+    }
+
+    root
+}
+
+/// Both the launch preference and live Android editors use this same
+/// topology-aware grid. The caller supplies only its currently eligible CPUs.
+pub(super) fn core_selector(
+    root: &gtk4::Box,
+    topo: &CpuTopologyInfo,
+    initial: &[u32],
+    sel_badge: &gtk4::Label,
+    model_lbl: &gtk4::Label,
+    loc: UiLocale,
+) -> CoreSelection {
+    let online_set: HashSet<u32> = topo.all_online_ids.iter().copied().collect();
+    let initial_selected =
+        initial_online_selection(Some(initial), &online_set, &topo.all_online_ids);
     let total_online = online_set.len();
     let state = CoreSelection::new(
         initial_selected,
         online_set,
         total_online,
         topo.is_hybrid,
-        &sel_badge,
-        &model_lbl,
+        sel_badge,
+        model_lbl,
         loc,
     );
 
@@ -206,54 +272,7 @@ pub(in crate::domains) fn build_cpu_editor(
         .build();
     root.append(&core_scroller);
 
-    let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let reset_btn = make_pill_button(tr(loc, "恢复自动", "Reset to Auto"), false);
-    let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    spacer.set_hexpand(true);
-    let apply_btn = gtk4::Button::with_label(tr(loc, "保存设置", "Save"));
-    apply_btn.add_css_class("nd-action-primary");
-    set_pointer(&apply_btn);
-
-    footer.append(&reset_btn);
-    footer.append(&spacer);
-    footer.append(&apply_btn);
-    root.append(&footer);
-
-    controls.enable_when_idle(&footer);
-    // Keep the displayed value until confirmation. If another editor wrote
-    // the same record, the saved draft must be reviewed again.
-    let expected = controls.record.cpu();
-    for (button, reset) in [(&reset_btn, true), (&apply_btn, false)] {
-        let state = state.clone();
-        let controls = controls.clone();
-        let dialog = dialog.downgrade();
-        let online = topo.all_online_ids.clone();
-        let expected = expected.clone();
-        button.connect_clicked(move |_| {
-            let selected = state.selected_ids_sorted();
-            if selected.is_empty() && !reset {
-                controls.feedback.toast(tr(
-                    loc,
-                    "请选择至少一个核心，或恢复自动调度。",
-                    "Select a CPU or reset to automatic scheduling.",
-                ));
-                return;
-            }
-            let desired = normalize_cpu_binding((!reset).then_some(selected), &online);
-            let popup = dialog.clone();
-            controls.edit(
-                AppPreference::Cpu(expected.clone()),
-                Some(AppPreference::Cpu(desired.unwrap_or_default())),
-                move || {
-                    if let Some(pop) = popup.upgrade() {
-                        let _ = pop.close();
-                    }
-                },
-            );
-        });
-    }
-
-    root
+    state
 }
 
 fn append_waydroid_note(
@@ -266,8 +285,8 @@ fn append_waydroid_note(
     if is_waydroid_container {
         let note_lbl = gtk4::Label::new(Some(tr(
             loc,
-            "正在读取当前 Waydroid 容器 cgroup cpuset 状态…",
-            "Checking live Waydroid container cgroup cpuset...",
+            "正在读取安卓容器可用核心…",
+            "Checking available Android container CPUs…",
         )));
         note_lbl.add_css_class("nd-caption");
         note_lbl.set_halign(gtk4::Align::Start);

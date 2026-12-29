@@ -137,7 +137,7 @@ pub(crate) fn read_proc(path: &Path) -> Result<String, TargetError> {
     )?)
 }
 
-fn process_key(fd: &OwnedFd) -> Result<u64, TargetError> {
+pub(crate) fn process_key(fd: &OwnedFd) -> Result<u64, TargetError> {
     Ok(if fstatfs(fd)?.f_type as u64 == PID_FS_MAGIC {
         fstat(fd)?.st_ino
     } else {

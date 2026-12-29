@@ -14,11 +14,13 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::{SystemOpsError, WaydroidAppsReport, launch_waydroid_app};
 
 use super::super::shared::{AppControlShared, set_flow_children_unfocusable};
+use crate::domains::app_controls::cpu_editor::waydroid;
 use crate::domains::{
     BadgeKind, DomainCoordinator, app_icon_widget, clear_box_children, configure_ellipsize,
     make_pill_button, set_badge_state,
 };
 use crate::runtime::StudioRuntime;
+use niridesk_sys::waydroid_cpu::Target;
 
 use super::helpers::{filter_waydroid_apps, format_waydroid_count_badge, sanitize_single_line};
 
@@ -92,10 +94,8 @@ pub(super) fn build_render_waydroid_ui(
         }
         hdr_row.append(&sess_badge);
 
-        let app_count_badge = gtk4::Label::new(Some(&format_waydroid_count_badge(
-            wd.apps.len(),
-            loc,
-        )));
+        let app_count_badge =
+            gtk4::Label::new(Some(&format_waydroid_count_badge(wd.apps.len(), loc)));
         app_count_badge.add_css_class("nd-badge");
         app_count_badge.add_css_class("nd-tabular");
         hdr_row.append(&app_count_badge);
@@ -133,6 +133,12 @@ pub(super) fn build_render_waydroid_ui(
             return;
         }
 
+        // The container can be scheduled even before the first app starts.
+        // Keep its scope visibly separate from the individual application tiles.
+        let live = waydroid::button(&rt_c, loc, Target::Container, false);
+        live.set_halign(gtk4::Align::Start);
+        host.append(&live);
+
         if wd.apps.is_empty() {
             let note = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
             note.add_css_class("nd-inset");
@@ -162,7 +168,7 @@ pub(super) fn build_render_waydroid_ui(
 
         let flow = gtk4::FlowBox::builder()
             .selection_mode(gtk4::SelectionMode::None)
-            .min_children_per_line(2)
+            .min_children_per_line(1)
             .max_children_per_line(2)
             .column_spacing(8)
             .row_spacing(8)
@@ -229,7 +235,8 @@ pub(super) fn build_render_waydroid_ui(
                     col.set_hexpand(true);
 
                     let display_name = sanitize_single_line(&app.name, MAX_WAYDROID_NAME_CHARS);
-                    let display_pkg = sanitize_single_line(&app.package_name, MAX_WAYDROID_PKG_CHARS);
+                    let display_pkg =
+                        sanitize_single_line(&app.package_name, MAX_WAYDROID_PKG_CHARS);
                     let title_text = if display_name.is_empty() {
                         display_pkg.as_str()
                     } else {
@@ -258,6 +265,9 @@ pub(super) fn build_render_waydroid_ui(
                     col.append(&p_lbl);
                     tile.append(&col);
 
+                    if let Ok(target) = Target::package(&app.package_name) {
+                        tile.append(&waydroid::button(&rt_w, loc, target, true));
+                    }
                     let launch_btn = make_pill_button(tr(loc, "启动", "Launch"), false);
                     if rt_w.read_only_mode {
                         launch_btn.set_sensitive(false);
