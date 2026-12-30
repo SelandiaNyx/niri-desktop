@@ -1,4 +1,4 @@
-//! Fixed numeric request for the separately installed Polkit priority helper. The
+//! Bounded request for the separately installed Polkit priority helper. The
 //! request conveys which process was selected before authorization, never authority.
 //! After authentication the helper derives ownership from PKEXEC_UID and checks the
 //! actual kernel state again. No flags for paths, commands, signals or other users.
@@ -9,7 +9,14 @@ use crate::{
 };
 use rustix::time::{ClockId, clock_gettime};
 
-const VERSION: &str = "nice-v1";
+mod snapshot;
+mod wire;
+use snapshot::Snapshot;
+use wire::Wire;
+
+const VERSION: &str = "nice-v2";
+pub const PRIORITY_PROTOCOL_PROBE: &str = "--check-priority-v2";
+const REVIEW_MS: u64 = 60_000;
 pub const AUTH_TIMEOUT_MS: u64 = 30_000;
 
 pub(crate) fn boot_ms() -> u64 {
@@ -36,51 +43,119 @@ impl PriorityRequest {
     }
 
     pub fn try_unprivileged(self) -> Result<ThreadChange, TargetError> {
-        self.target.change_priority(active_uid()?, self.nice, false)
+        self.preflight()?.apply_unprivileged()
     }
 
-    pub fn helper_args(self) -> Result<Vec<String>, TargetError> {
-        self.target.verify()?;
-        Ok(self.encode(boot_ms()))
+    /// No write takes place during preflight, even when only the last
+    /// worker needs authorization. The UI displays this exact decision.
+    pub fn preflight(self) -> Result<PriorityReview, TargetError> {
+        let issued = boot_ms();
+        let observed = Snapshot::read(self, active_uid()?, issued.saturating_add(REVIEW_MS))?;
+        let (threads, changed, raised) = observed.counts(self.nice);
+        Ok(PriorityReview {
+            request: self,
+            issued,
+            before: observed.version(self, issued, false),
+            after: observed.version(self, issued, true),
+            threads,
+            changed,
+            raised,
+        })
+    }
+}
+
+/// Held only for one selection. Not serializable, cloneable or a grant of
+/// authority. Creating a second request requires another live preflight.
+#[derive(Debug)]
+pub struct PriorityReview {
+    request: PriorityRequest,
+    issued: u64,
+    before: [u8; 32],
+    after: [u8; 32],
+    threads: usize,
+    changed: usize,
+    raised: usize,
+}
+
+impl PriorityReview {
+    pub fn remaining_ms(&self) -> u64 {
+        self.issued
+            .saturating_add(REVIEW_MS)
+            .saturating_sub(boot_ms())
     }
 
-    fn encode(self, now: u64) -> Vec<String> {
-        let t = self.target;
-        vec![
-            VERSION.into(),
-            t.pid.to_string(),
-            t.start_ticks.to_string(),
-            t.exe_device.to_string(),
-            t.exe_inode.to_string(),
-            t.pidfs_id.to_string(),
-            self.nice.to_string(),
-            now.to_string(),
-        ]
+    pub fn thread_count(&self) -> usize {
+        self.threads
+    }
+    pub fn changed_count(&self) -> usize {
+        self.changed
+    }
+    pub fn raised_count(&self) -> usize {
+        self.raised
+    }
+    pub fn nice(&self) -> i32 {
+        self.request.nice
+    }
+    pub fn pid(&self) -> i32 {
+        self.request.target.pid
     }
 
-    fn decode(args: &[String], uid: u32, now: u64) -> Result<Self, TargetError> {
-        let [v, pid, start, dev, ino, key, nice, issued] = args else {
-            return Err(TargetError::Invalid);
-        };
-        if v != VERSION || uid == 0 || uid == u32::MAX {
-            return Err(TargetError::Invalid);
-        }
-        let at = number::<u64>(issued)?;
-        if now.checked_sub(at).is_none_or(|age| age >= AUTH_TIMEOUT_MS) {
+    pub fn requires_authorization(&self) -> bool {
+        authorization_needed(self.request.nice, self.changed, self.raised)
+    }
+
+    fn current(&self, uid: u32) -> Result<Snapshot, TargetError> {
+        let end = self.issued.saturating_add(REVIEW_MS);
+        if boot_ms() >= end {
             return Err(TargetError::Changed);
         }
-        Self::new(
-            ProcessTarget {
-                pid: number(pid)?,
-                uid,
-                start_ticks: number(start)?,
-                exe_device: number(dev)?,
-                exe_inode: number(ino)?,
-                pidfs_id: number(key)?,
-            },
-            number(nice)?,
-        )
+        let current = Snapshot::read(self.request, uid, end)?;
+        if current.version(self.request, self.issued, false) != self.before || boot_ms() >= end {
+            return Err(TargetError::Changed);
+        }
+        Ok(current)
     }
+
+    pub fn apply_unprivileged(self) -> Result<ThreadChange, TargetError> {
+        if self.requires_authorization() {
+            return Err(TargetError::ElevationRequired);
+        }
+        let uid = active_uid()?;
+        let current = self.current(uid)?;
+        if current.requires_authorization(self.request.nice) {
+            return Err(TargetError::Changed);
+        }
+        current.apply(self.request, uid, self.issued.saturating_add(REVIEW_MS))
+    }
+
+    /// Re-check the review before starting a fresh, independent Polkit
+    /// deadline. The independently installed helper repeats the check.
+    pub fn authorization_args(&self) -> Result<Vec<String>, TargetError> {
+        if !self.requires_authorization() {
+            return Err(TargetError::Invalid);
+        }
+        let current = self.current(active_uid()?)?;
+        let issued = boot_ms();
+        Ok(Wire {
+            request: self.request,
+            issued,
+            version: current.version(self.request, issued, false),
+        }
+        .encode())
+    }
+
+    pub fn verify_result(&self) -> Result<(), TargetError> {
+        let end = boot_ms().saturating_add(AUTH_TIMEOUT_MS);
+        let current = Snapshot::read(self.request, active_uid()?, end)?;
+        if current.version(self.request, self.issued, false) != self.after {
+            return Err(TargetError::Changed);
+        }
+        Ok(())
+    }
+}
+
+fn authorization_needed(nice: i32, changed: usize, raised: usize) -> bool {
+    raised > 0 || (nice < 0 && changed > 0)
 }
 
 pub(crate) fn number<T: std::str::FromStr + ToString>(s: &str) -> Result<T, TargetError> {
@@ -112,58 +187,17 @@ pub(crate) fn authorized_caller() -> Result<u32, TargetError> {
 /// capabilities, setuid bit, or implicit authorization to this executable.
 pub fn run_authorized_priority(args: &[String]) -> Result<ThreadChange, TargetError> {
     let uid = authorized_caller()?;
-    let request = PriorityRequest::decode(args, uid, boot_ms())?;
-    request.target.change_priority(uid, request.nice, true)
+    wire::verify_installation()?;
+    let wire = Wire::decode(args, uid, boot_ms())?;
+    let end = wire.issued.saturating_add(AUTH_TIMEOUT_MS);
+    let current = Snapshot::read(wire.request, uid, end)?;
+    if !current.requires_authorization(wire.request.nice)
+        || current.version(wire.request, wire.issued, false) != wire.version
+    {
+        return Err(TargetError::Changed);
+    }
+    current.apply(wire.request, uid, end)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn elevation_wire_is_owner_bound_short_lived_and_numeric() {
-        let uid = 1475;
-        let req = PriorityRequest::new(
-            ProcessTarget {
-                pid: i32::MAX,
-                uid,
-                start_ticks: 999,
-                exe_device: 17,
-                exe_inode: u64::MAX,
-                pidfs_id: 456,
-            },
-            -8,
-        )
-        .unwrap();
-        let args = req.encode(50);
-        assert_eq!(PriorityRequest::decode(&args, uid, 51).unwrap(), req);
-        assert_ne!(PriorityRequest::decode(&args, uid + 1, 51).unwrap(), req);
-        for invalid_uid in [0, u32::MAX] {
-            assert!(PriorityRequest::decode(&args, invalid_uid, 50).is_err());
-        }
-        for invalid_time in [49, 50 + AUTH_TIMEOUT_MS, u64::MAX] {
-            assert!(PriorityRequest::decode(&args, uid, invalid_time).is_err());
-        }
-        assert!(PriorityRequest::decode(&args[..7], uid, 50).is_err());
-        for (i, bad) in [
-            (0, "nice-v2"),
-            (1, "1"),
-            (1, "-12"),
-            (2, "+2"),
-            (3, "4 "),
-            (4, "01"),
-            (5, "$USER"),
-            (6, "-21"),
-            (6, "20"),
-            (6, "0;id"),
-            (7, "not-a-time"),
-        ] {
-            let mut tampered = args.clone();
-            tampered[i] = bad.into();
-            assert!(
-                PriorityRequest::decode(&tampered, uid, 50).is_err(),
-                "{bad}"
-            );
-        }
-    }
-}
+mod tests;

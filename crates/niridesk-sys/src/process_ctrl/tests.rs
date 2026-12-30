@@ -171,6 +171,17 @@ async fn controls_ephemeral_child_process_safely() {
     assert!(detail.cmdline.is_empty());
     let target = ProcessTarget::observe(pid).expect("verified test process");
     assert_eq!(inspect_process_arguments(target).unwrap(), "sleep 30");
+    assert!(matches!(
+        inspect_argument_preview(target, || false).await,
+        Err(TargetError::Changed)
+    ));
+    let mut preview = inspect_argument_preview(target, || true).await.unwrap();
+    assert_eq!(preview.text, "sleep 30");
+    assert!(!preview.truncated);
+    assert!(matches!(
+        preview.exited.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
 
     suspend_or_resume_process(pid, true).expect("SIGSTOP should succeed on owned child");
     suspend_or_resume_process(pid, false).expect("SIGCONT should succeed on owned child");
@@ -193,6 +204,10 @@ async fn controls_ephemeral_child_process_safely() {
     ));
     child.0.kill().unwrap();
     child.0.wait().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), preview.exited)
+        .await
+        .expect("pidfd exit signal")
+        .expect("watcher notified");
     assert!(inspect_process_arguments(target).is_err());
 }
 
@@ -245,7 +260,7 @@ fn read_proc_cmdline_rejects_symlinks_and_strips_bidi() {
     std::os::unix::fs::symlink(&reg, &link).unwrap();
 
     assert_eq!(
-        proc_inspect::read_proc_cmdline(&reg).unwrap(),
+        proc_inspect::display_arguments(&proc_inspect::read_proc_cmdline(&reg).unwrap()).0,
         "/usr/bin/app --flag=ok"
     );
     assert!(proc_inspect::read_proc_cmdline(&link).is_err());
@@ -261,12 +276,12 @@ fn empty_argument_preview_is_bounded_and_never_crosses_identities() {
     let read = || {
         reads.set(reads.get() + 1);
         Ok(if reads.get() == 1 {
-            String::new()
+            Vec::new()
         } else {
-            "available".to_owned()
+            b"available".to_vec()
         })
     };
-    assert_eq!(argument_preview(|| Ok(()), read).unwrap(), "available");
+    assert_eq!(argument_preview(|| Ok(()), read).unwrap(), b"available");
     assert_eq!(reads.get(), 2);
     for changed in 1..=4 {
         reads.set(0);
@@ -301,11 +316,11 @@ fn empty_argument_preview_is_bounded_and_never_crosses_identities() {
             || Ok(()),
             || {
                 reads.set(reads.get() + 1);
-                Ok(String::new())
+                Ok(Vec::new())
             }
         )
         .unwrap(),
-        ""
+        b""
     );
     assert_eq!(reads.get(), 2);
 }

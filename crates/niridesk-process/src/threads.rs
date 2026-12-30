@@ -1,10 +1,9 @@
-//! Live scheduling for one verified thread group. Linux exposes numeric TIDs for
-//! setpriority and sched_setaffinity, so re-check membership at each write and verify
-//! the result. A disappearing worker is normal. Never report success on zero writes,
-//! a clipped CPU mask, or a partly applied update. No Polkit or persistent rules here.
+//! Verified thread discovery and affinity updates. Recheck numeric TIDs at
+//! each write and verify the result. The priority transaction has separate
+//! membership and rollback checks in priority/snapshot.rs. No Polkit here.
 
 use rustix::{
-    process::{Pid, getpriority_process, setpriority_process},
+    process::Pid,
     thread::{CpuSet, sched_getaffinity, sched_setaffinity},
 };
 use std::{fs, path::PathBuf};
@@ -22,10 +21,10 @@ pub struct ThreadChange {
     pub exited: usize,
 }
 
-struct Task {
-    id: Pid,
-    ticks: u64,
-    dir: PathBuf,
+pub(crate) struct Task {
+    pub(crate) id: Pid,
+    pub(crate) ticks: u64,
+    pub(crate) dir: PathBuf,
 }
 
 impl Task {
@@ -38,7 +37,7 @@ impl Task {
 
     /// Check through the leader's task directory, not /proc/<tid>. Another process
     /// reusing this number cannot appear under the original leader.
-    fn check(&self, target: ProcessTarget) -> Result<(), TargetError> {
+    pub(crate) fn check(&self, target: ProcessTarget) -> Result<(), TargetError> {
         let status = read_proc(&self.dir.join("status"))?;
         credentials(&status, target.pid, target.uid)?;
         if Self::start(&self.dir)? != self.ticks {
@@ -48,11 +47,23 @@ impl Task {
     }
 }
 
-fn tasks(target: ProcessTarget) -> Result<Vec<Task>, TargetError> {
+pub(crate) fn tasks(target: ProcessTarget) -> Result<Vec<Task>, TargetError> {
+    tasks_until(target, || false)
+}
+
+/// Each entry needs a separate procfs read. Reserve time for cleanup even
+/// when a large thread directory is changing during a priority review.
+pub(crate) fn tasks_until(
+    target: ProcessTarget,
+    expired: impl Fn() -> bool,
+) -> Result<Vec<Task>, TargetError> {
     let mut tasks = Vec::new();
-    for entry in fs::read_dir(format!("/proc/{}/task", target.pid))? {
+    for (index, entry) in fs::read_dir(format!("/proc/{}/task", target.pid))?.enumerate() {
         let entry = entry?;
-        if tasks.len() == MAX_THREADS {
+        if expired() {
+            return Err(TargetError::Changed);
+        }
+        if index == MAX_THREADS {
             return Err(TargetError::TooManyThreads);
         }
         let raw = entry
@@ -181,37 +192,6 @@ impl ProcessTarget {
             restore_mask,
         )
     }
-
-    pub(crate) fn change_priority(
-        self,
-        uid: u32,
-        nice: i32,
-        elevated: bool,
-    ) -> Result<ThreadChange, TargetError> {
-        if !(-20..=19).contains(&nice) {
-            return Err(TargetError::Invalid);
-        }
-        self.change_tasks(
-            uid,
-            |id| {
-                let old = getpriority_process(Some(id))?;
-                if !elevated && (nice < 0 || nice < old) {
-                    return Err(TargetError::ElevationRequired);
-                }
-                Ok(old)
-            },
-            |task, _| set_nice(task.id, nice),
-            |task, old| set_nice(task.id, *old),
-        )
-    }
-}
-
-fn set_nice(id: Pid, nice: i32) -> Result<(), TargetError> {
-    setpriority_process(Some(id), nice)?;
-    if getpriority_process(Some(id))? != nice {
-        return Err(TargetError::Changed);
-    }
-    Ok(())
 }
 
 fn restore_mask(task: &Task, old: &CpuSet) -> Result<(), TargetError> {

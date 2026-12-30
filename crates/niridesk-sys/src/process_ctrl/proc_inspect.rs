@@ -212,7 +212,7 @@ pub fn parse_proc_cgroup_path(cgroup_txt: &str) -> String {
     fallback.unwrap_or_default()
 }
 
-pub(super) fn read_proc_cmdline(cmdline_path: &Path) -> std::io::Result<String> {
+pub(super) fn read_proc_cmdline(cmdline_path: &Path) -> std::io::Result<Vec<u8>> {
     // Open once, reject links and special files. A permission denial must
     // never look like a valid process with an empty argument vector.
     let file = fs::OpenOptions::new()
@@ -223,41 +223,71 @@ pub(super) fn read_proc_cmdline(cmdline_path: &Path) -> std::io::Result<String> 
         return Err(std::io::ErrorKind::InvalidData.into());
     }
     let mut buf = Vec::with_capacity(512);
-    file.take(MAX_CMDLINE_BYTES as u64).read_to_end(&mut buf)?;
-    let joined = buf
+    // A single lookahead byte distinguishes an exact fit from a prefix.
+    // A nonempty vector of control characters is not a transient empty read.
+    file.take(MAX_CMDLINE_BYTES as u64 + 1)
+        .read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+pub(super) fn display_arguments(buf: &[u8]) -> (String, bool) {
+    let truncated = buf.len() > MAX_CMDLINE_BYTES;
+    let mut prefix = &buf[..buf.len().min(MAX_CMDLINE_BYTES)];
+    // A UTF-8 character cut at the limit is not a malformed argument.
+    if truncated
+        && let Err(error) = std::str::from_utf8(prefix)
+        && error.error_len().is_none()
+    {
+        prefix = &prefix[..error.valid_up_to()];
+    }
+    let joined = prefix
         .split(|&b| b == 0)
         .filter(|s| !s.is_empty())
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect::<Vec<_>>()
         .join(" ");
-    Ok(sanitize_display_text(&joined))
+    (sanitize_display_text(&joined), truncated)
 }
 
 /// Only an explicit reveal request can read arguments. The procfs directory
 /// descriptor pins the original task across both reads, including PID reuse.
 /// The bounded display preview must never be used to construct a command.
 pub fn inspect_process_arguments(target: ProcessTarget) -> Result<String, TargetError> {
+    read_arguments(target, || true).map(|(text, _)| text)
+}
+
+pub(super) fn read_arguments(
+    target: ProcessTarget,
+    wanted: impl Fn() -> bool,
+) -> Result<(String, bool), TargetError> {
     use std::os::fd::AsRawFd;
     let directory = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(format!("/proc/{}", target.pid()))?;
     let cmdline = PathBuf::from(format!("/proc/self/fd/{}/cmdline", directory.as_raw_fd()));
-    argument_preview(|| target.verify(), || read_proc_cmdline(&cmdline))
+    let verify = || {
+        if !wanted() {
+            return Err(TargetError::Changed);
+        }
+        target.verify()
+    };
+    let bytes = argument_preview(verify, || read_proc_cmdline(&cmdline))?;
+    Ok(display_arguments(&bytes))
 }
 
 pub(super) fn argument_preview(
     mut verify: impl FnMut() -> Result<(), TargetError>,
-    mut read: impl FnMut() -> std::io::Result<String>,
-) -> Result<String, TargetError> {
+    mut read: impl FnMut() -> std::io::Result<Vec<u8>>,
+) -> Result<Vec<u8>, TargetError> {
     verify()?;
     let first = read();
     verify()?;
     // procfs can return zero bytes before a freshly spawned task has its
     // arguments available. Give the same verified task one more read on
     // this worker only. Never retry a permission error or a changed task.
-    if matches!(&first,Ok(s) if s.is_empty())
-        || matches!(&first,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock)
+    if matches!(&first, Ok(bytes) if bytes.is_empty())
+        || matches!(&first, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
     {
         std::thread::yield_now();
         verify()?;

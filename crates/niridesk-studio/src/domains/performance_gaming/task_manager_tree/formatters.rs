@@ -9,10 +9,7 @@ use niridesk_sys::{GroupOpSummary, ProcessGroup, SubprocessRole};
 use crate::i18n_helpers::format_bytes_compact;
 
 /// Localized short human-readable role tag for a child subprocess inside a multi-process group.
-pub(super) fn localize_subprocess_role(
-    role: SubprocessRole,
-    locale: UiLocale,
-) -> &'static str {
+pub(super) fn localize_subprocess_role(role: SubprocessRole, locale: UiLocale) -> &'static str {
     match role {
         SubprocessRole::GpuProcess => tr(locale, "GPU 进程", "GPU Process"),
         SubprocessRole::Renderer => tr(locale, "渲染器 / 标签页", "Renderer / Tab"),
@@ -28,10 +25,7 @@ pub(super) fn localize_subprocess_role(
 }
 
 /// Format an accurate, single-language tooltip explaining a group's aggregated true memory.
-pub(super) fn format_group_mem_tooltip(
-    group: &ProcessGroup,
-    locale: UiLocale,
-) -> String {
+pub(super) fn format_group_mem_tooltip(group: &ProcessGroup, locale: UiLocale) -> String {
     let eff = format_bytes_compact(group.total_mem_kib.saturating_mul(1024));
     let rss = format_bytes_compact(group.total_rss_kib.saturating_mul(1024));
     let count = group.members.len();
@@ -63,33 +57,55 @@ pub(super) fn format_group_mem_tooltip(
     }
 }
 
+pub(super) fn group_name(group: &ProcessGroup) -> String {
+    let clean = crate::domains::sanitize::sanitize_single_line(&group.display_name, 96);
+    if clean.is_empty() {
+        format!("PID {}", group.leader_pid)
+    } else {
+        clean
+    }
+}
+
+/// A search match and a control selection need not be the same set.
+/// Use the frozen selection count even when a page shows only one row.
+pub(super) fn group_scope(leader: i32, count: usize, loc: UiLocale) -> String {
+    match loc {
+        UiLocale::ZhCn => format!(
+            "主进程 PID {leader}。仅操作本次选定的 {count} 个进程，包括被筛选或分页隐藏的进程。之后加入的进程不受影响。"
+        ),
+        UiLocale::EnUs => format!(
+            "Leader PID {leader}. Selected processes ({count}) include those hidden by filters or on other pages. Processes joining later are excluded."
+        ),
+    }
+}
+
 pub(super) fn format_group_op_result(
-    action_zh: &str,
-    action_en: &str,
+    action: &str,
     summary: &GroupOpSummary,
     locale: UiLocale,
 ) -> String {
-    let handled = summary.succeeded.saturating_add(summary.already_exited);
+    // A process that exited before delivery cannot count as a successful
+    // pause, termination request or CPU change. Never show first_error.
+    let GroupOpSummary {
+        requested,
+        succeeded,
+        already_exited,
+        skipped_protected,
+        failed,
+        ..
+    } = *summary;
+    let clean =
+        requested == succeeded && already_exited == 0 && skipped_protected == 0 && failed == 0;
     match locale {
-        UiLocale::ZhCn => {
-            if summary.failed > 0 || summary.skipped_protected > 0 {
-                format!(
-                    "{action_zh}：已处理 {handled} 个进程（跳过受保护 {}，失败 {}）。",
-                    summary.skipped_protected, summary.failed
-                )
-            } else {
-                format!("{action_zh}：已处理 {handled} 个进程。")
-            }
+        UiLocale::ZhCn if clean => format!("{action} · 选中 {requested} · 成功 {succeeded}"),
+        UiLocale::EnUs if clean => {
+            format!("{action} · Selected {requested} · Succeeded {succeeded}")
         }
-        UiLocale::EnUs => {
-            if summary.failed > 0 || summary.skipped_protected > 0 {
-                format!(
-                    "{action_en}: handled {handled} processes (skipped protected {}, failed {}).",
-                    summary.skipped_protected, summary.failed
-                )
-            } else {
-                format!("{action_en}: handled {handled} processes.")
-            }
-        }
+        UiLocale::ZhCn => format!(
+            "{action} · 选中 {requested} · 成功 {succeeded} · 已退出 {already_exited} · 受保护 {skipped_protected} · 失败 {failed}"
+        ),
+        UiLocale::EnUs => format!(
+            "{action} · Selected {requested} · Succeeded {succeeded} · Already exited {already_exited} · Protected {skipped_protected} · Failed {failed}"
+        ),
     }
 }

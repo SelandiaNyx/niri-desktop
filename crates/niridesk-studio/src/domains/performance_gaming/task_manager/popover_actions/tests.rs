@@ -18,7 +18,6 @@ use super::feedback::{
     format_renice_err_msg, format_renice_ok_msg, format_state_err_msg, format_state_ok_msg,
     sanitize_action_name, sanitize_action_text,
 };
-use super::priority::requires_renice_confirmation;
 use super::signals::requires_state_confirmation;
 
 type ErrFmtFn = fn(UiLocale, &str) -> String;
@@ -96,20 +95,10 @@ fn const_guard_predicates_and_limits_hold() {
     const {
         assert!(ACTION_NAME_MAX_CHARS > 0);
         assert!(ACTION_ERROR_MAX_CHARS >= ACTION_NAME_MAX_CHARS);
-        assert!(requires_renice_confirmation(i32::MIN));
-        assert!(requires_renice_confirmation(-20));
-        assert!(requires_renice_confirmation(-1));
-        assert!(!requires_renice_confirmation(0));
-        assert!(!requires_renice_confirmation(1));
-        assert!(!requires_renice_confirmation(19));
-        assert!(!requires_renice_confirmation(i32::MAX));
         assert!(requires_state_confirmation(true));
         assert!(!requires_state_confirmation(false));
     }
 
-    for nice in -20..=19 {
-        assert_eq!(requires_renice_confirmation(nice), nice < 0);
-    }
 }
 
 #[test]
@@ -466,13 +455,35 @@ fn all_formatters_pass_single_language_purity_in_both_locales() {
 
 #[test]
 fn destructive_confirmation_guards_require_prompt_for_risky_actions() {
-    assert!(requires_renice_confirmation(-20));
-    assert!(requires_renice_confirmation(-5));
-    assert!(requires_renice_confirmation(-1));
-    assert!(!requires_renice_confirmation(0));
-    assert!(!requires_renice_confirmation(10));
-    assert!(!requires_renice_confirmation(19));
 
     assert!(requires_state_confirmation(true));
     assert!(!requires_state_confirmation(false));
+}
+
+#[test]
+fn priority_scope_and_recovery_are_localized_for_mixed_threads() {
+    use crate::domains::process_actions::priority_issue;
+    use niridesk_sys::PriorityError;
+    for loc in [UiLocale::EnUs, UiLocale::ZhCn] {
+        let scope = super::feedback::format_renice_scope(loc, 7, 4, 2);
+        assert_eq!(validate_single_language_copy(loc, &scope), Ok(()));
+        for count in ['7', '4', '2'] {
+            assert!(scope.contains(count));
+        }
+        assert!(!scope.contains(['{', '}']));
+        let heading = format_renice_confirm_heading(loc, "Example", 77, 10);
+        assert!(heading.contains("+10"));
+        let messages = [
+            PriorityError::IncompatibleHelper,
+            PriorityError::Partial,
+            PriorityError::Incomplete,
+            PriorityError::TimedOut,
+            PriorityError::Cancelled,
+        ]
+        .map(|error| priority_issue(loc, &error));
+        for (index, message) in messages.iter().enumerate() {
+            assert_eq!(validate_single_language_copy(loc, message), Ok(()));
+            assert!(!messages[..index].contains(message));
+        }
+    }
 }

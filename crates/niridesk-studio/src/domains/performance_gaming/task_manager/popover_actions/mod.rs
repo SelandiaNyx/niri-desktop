@@ -6,7 +6,7 @@
 //! - **Does NOT own**: Popover layout/inspection widgets (`popover_controls`, `popover_inspect`),
 //!   row rendering (`process_rows`), or card-level refresh sanitization (`card_shell`).
 //! - **Safety**: Enforces `read_only_mode`, single-flight `op_busy` gating, destructive-action
-//!   confirmations (negative nice, SIGSTOP, SIGKILL), `WeakRef` guards for popover/flow roots,
+//!   confirmations (priority raises, SIGSTOP, SIGKILL), `WeakRef` guards for popover/flow roots,
 //!   and Bidi/control-character sanitization for all displayed names and backend errors.
 
 use std::cell::{Cell, RefCell};
@@ -34,13 +34,14 @@ use feedback::{ActionEnv, sanitize_action_name};
 pub(super) struct PopoverActionsCtx<'a> {
     pub(super) rt: &'a StudioRuntime,
     pub(super) coord: &'a DomainCoordinator,
-    pub(super) menu_btn: &'a gtk4::MenuButton,
     pub(super) status_lbl: &'a gtk4::Label,
     pub(super) popover: &'a gtk4::Popover,
     pub(super) pop_scroller: &'a gtk4::ScrolledWindow,
     pub(super) root: &'a gtk4::Box,
+    pub(super) preview: &'a super::arguments::Preview,
     pub(super) is_user_controllable: bool,
     pub(super) prio_btns: &'a Rc<RefCell<Vec<(i32, gtk4::Button)>>>,
+    pub(super) pop_refresh_btn: &'a gtk4::Button,
     pub(super) aff_flow: &'a gtk4::FlowBox,
     pub(super) aff_btns: &'a AffinityPresetButtons,
     pub(super) topo: &'a CpuTopologyInfo,
@@ -58,7 +59,9 @@ pub(super) struct PopoverActionsCtx<'a> {
 
 pub(super) fn wire_popover_actions(ctx: PopoverActionsCtx<'_>) {
     ctx.popover.set_child(Some(ctx.pop_scroller));
-    let Some(target) = ctx.target.filter(|_| ctx.is_user_controllable && !ctx.rt.read_only_mode) else {
+    let Some(target) = ctx.target.filter(|_| {
+        ctx.is_user_controllable && !ctx.rt.read_only_mode && !ctx.rt.gallery
+    }) else {
         return;
     };
     // Gate all mutating popover controls while any async op is in flight to prevent duplicate
@@ -70,7 +73,9 @@ pub(super) fn wire_popover_actions(ctx: PopoverActionsCtx<'_>) {
         let pause_s = ctx.pause_btn.downgrade();
         let resume_s = ctx.resume_btn.downgrade();
         let kill_s = ctx.force_kill_btn.downgrade();
+        let preview = ctx.preview.clone();
         Rc::new(move |sens: bool| {
+            preview.set_enabled(sens);
             if let Some(prio_rc) = prio_s.upgrade() {
                 for (_, b) in prio_rc.borrow().iter() {
                     b.set_sensitive(sens);
@@ -96,6 +101,7 @@ pub(super) fn wire_popover_actions(ctx: PopoverActionsCtx<'_>) {
     let env = ActionEnv {
         rt: ctx.rt.clone(),
         coord: ctx.coord.clone(),
+        generation: ctx.coord.generation(),
         status_lbl: ctx.status_lbl.downgrade(),
         pop_msg_lbl: ctx.pop_msg_lbl.downgrade(),
         root_w: ctx.root.downgrade(),
@@ -117,11 +123,10 @@ pub(super) fn wire_popover_actions(ctx: PopoverActionsCtx<'_>) {
         ctx.aff_btns,
         ctx.topo,
     );
-    priority::wire_priority_actions(&env, ctx.menu_btn, ctx.prio_btns, ctx.refresh_slot, &safe_name);
-    signals::wire_state_actions(&env, ctx.menu_btn, ctx.pause_btn, ctx.resume_btn, &safe_name);
+    priority::wire_priority_actions(&env, &ctx, &safe_name);
+    signals::wire_state_actions(&env, ctx.pause_btn, ctx.resume_btn, &safe_name);
     signals::wire_force_kill_action(
         &env,
-        ctx.menu_btn,
         ctx.popover,
         ctx.force_kill_btn,
         ctx.refresh_slot,

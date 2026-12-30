@@ -9,15 +9,14 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_ipc::UiLocale;
-use niridesk_sys::{ProcessGroup, ProcessTreeNode, UserSignal};
-use crate::domains::process_actions::process_job;
+use niridesk_sys::{ProcessGroup, ProcessTreeNode};
 
-use super::formatters::{format_group_mem_tooltip, format_group_op_result};
-use super::group_popover::build_group_manage_popover;
+use super::actions::GroupActions;
+use super::formatters::{format_group_mem_tooltip, group_name};
+use super::group_popover::attach_group_menu;
 use super::tree_render::populate_group_children;
 use crate::domains::performance_gaming::task_manager::{ProcessRowContext, paging::ProcessPages};
-use crate::domains::{app_icon_widget, configure_ellipsize, confirm_destructive, set_pointer};
+use crate::domains::{app_icon_widget, configure_ellipsize, set_pointer};
 use crate::i18n_helpers::format_bytes_compact;
 
 pub(super) fn build_expandable_group_widget(
@@ -76,7 +75,7 @@ pub(super) fn build_expandable_group_widget(
     title_box.set_valign(gtk4::Align::Center);
     set_pointer(&title_box);
 
-    let name_lbl = gtk4::Label::new(Some(&group.display_name));
+    let name_lbl = gtk4::Label::new(Some(&group_name(&group)));
     name_lbl.add_css_class("nd-row-title");
     name_lbl.add_css_class("nd-user-content");
     name_lbl.set_halign(gtk4::Align::Start);
@@ -119,14 +118,14 @@ pub(super) fn build_expandable_group_widget(
     header_row.append(&mem_pill);
 
     // Group-level Manage popover button (Pause / Resume / CPU Core Pin / Force Kill Group)
-    let group_targets = group.control_selection();
-    let has_controllable = group_targets.is_some();
+    let actions = GroupActions::capture(ctx, &group);
+    let preview = ctx.rt.read_only_mode || ctx.rt.gallery;
     let manage_btn = gtk4::MenuButton::builder()
         .label(tr(locale, "整组", "Group"))
         .valign(gtk4::Align::Center)
         .build();
     manage_btn.add_css_class("nd-cpu-menu");
-    if ctx.rt.read_only_mode {
+    if preview {
         manage_btn.set_sensitive(false);
         manage_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
     } else {
@@ -136,109 +135,18 @@ pub(super) fn build_expandable_group_widget(
             "查看应用组汇总占用，或对整组执行核心绑定、暂停/恢复与强制终止",
             "Inspect group totals or apply CPU pinning, pause/resume, and force kill to the whole group",
         )));
-        let group_for_pop = group.clone();
-        let topo_c = Rc::clone(ctx.cpu_topo);
-        let rt_c = ctx.rt.clone();
-        let st_c = ctx.status_lbl.clone();
-        let coord_c = ctx.coord.clone();
-        let ref_slot_c = ctx.refresh_slot.clone();
-        let ren_slot_c = ctx.render_slot.clone();
-        let pop_cnt_c = Rc::clone(ctx.active_popovers);
-        let pend_c = Rc::clone(ctx.pending_render);
-
-        manage_btn.set_create_popup_func(move |mb| {
-            let pop = build_group_manage_popover(
-                mb,
-                &group_for_pop,
-                &topo_c,
-                &rt_c,
-                &st_c,
-                &coord_c,
-                &ref_slot_c,
-                &ren_slot_c,
-                &pop_cnt_c,
-                &pend_c,
-                locale,
-            );
-            mb.set_popover(Some(&pop));
-        });
+        attach_group_menu(&manage_btn, &group, actions.clone(), ctx);
     }
     header_row.append(&manage_btn);
 
-    // Group-level End Group button (SIGTERM across all user-controllable PIDs in group)
-    let can_end_group = !ctx.rt.read_only_mode && has_controllable;
     let end_btn = gtk4::Button::with_label(tr(locale, "结束组", "End Group"));
     end_btn.add_css_class("nd-action-danger");
-    end_btn.set_sensitive(can_end_group);
-    if ctx.rt.read_only_mode {
+    end_btn.set_sensitive(actions.is_some());
+    if preview {
         end_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
-    } else if let Some(selection) = group_targets {
+    } else if let Some(actions) = actions {
         set_pointer(&end_btn);
-        let group_title = group.display_name.clone();
-        let rt_c = ctx.rt.clone();
-        let st_c = ctx.status_lbl.clone();
-        let coord_c = ctx.coord.clone();
-        let slot_c = ctx.refresh_slot.clone();
-        end_btn.connect_clicked(move |btn| {
-            if rt_c.read_only_mode {
-                return;
-            }
-            let pid_count = selection.count();
-            let heading = match locale {
-                UiLocale::ZhCn => format!("结束应用组 {group_title}（共 {pid_count} 个进程）？"),
-                UiLocale::EnUs => format!("End app group {group_title} ({pid_count} processes)?"),
-            };
-            let body = tr(
-                locale,
-                "将向该应用组内所有当前用户所属进程发送安全退出信号，未保存的数据可能会丢失。",
-                "This asks all verified processes in the group to exit. Unsaved work may be lost.",
-            );
-            let accept = tr(locale, "结束整组", "End Group");
-            let btn_confirm = btn.clone();
-            let targets = selection.clone();
-            let rt_bg = rt_c.clone();
-            let st_done = st_c.clone();
-            let coord_done = coord_c.clone();
-            let slot_done = slot_c.clone();
-
-            confirm_destructive(Some(btn), &heading, body, accept, move || {
-                btn_confirm.set_sensitive(false);
-                let btn_fin = btn_confirm.clone();
-                let st_fin = st_done.clone();
-                let coord_fin = coord_done.clone();
-                let slot_fin = slot_done.clone();
-                coord_done.spawn_scoped(
-                    &rt_bg,
-                    process_job(locale, move || targets.signal(UserSignal::Terminate)),
-                    move |res| match res {
-                        Ok(summary) => {
-                            let msg = format_group_op_result(
-                                "已发送整组退出信号",
-                                "Sent group termination signal",
-                                &summary,
-                                locale,
-                            );
-                            st_fin.set_text(&msg);
-                            coord_fin.toast(&msg);
-                            if let Some(rc) = slot_fin.upgrade()
-                                && let Some(ref f) = *rc.borrow()
-                            {
-                                f();
-                            }
-                        }
-                        Err(err) => {
-                            btn_fin.set_sensitive(true);
-                            let msg = match locale {
-                                UiLocale::ZhCn => format!("结束应用组失败：{err}"),
-                                UiLocale::EnUs => format!("Failed ending app group: {err}"),
-                            };
-                            st_fin.set_text(&msg);
-                            coord_fin.toast(&msg);
-                        }
-                    },
-                );
-            });
-        });
+        actions.wire_end(ctx, &end_btn);
     } else {
         end_btn.set_tooltip_text(Some(tr(
             locale,

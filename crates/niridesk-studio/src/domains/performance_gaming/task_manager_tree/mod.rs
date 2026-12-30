@@ -1,9 +1,10 @@
 //! Domain 6 Submodule — Windows-Style Grouped Process Tree Renderer & Batch Group Controls.
 //!
-//! Thin facade organizing [`formatters`], [`tree_render`], [`group_row`], and [`group_popover`].
+//! Organizes [`actions`], [`formatters`], [`tree_render`], [`group_row`], and [`group_popover`].
 //! Does NOT own the outer `"perf-processes"` card/toolbar (`task_manager/`) or `/proc` polling
 //! (`niridesk-sys`). Dynamic names carry `"nd-user-content"`. Searches use no launch arguments.
 
+mod actions;
 mod formatters;
 mod group_popover;
 mod group_row;

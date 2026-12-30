@@ -4,9 +4,9 @@
 //! inside the installed helper. Never pass a stale numeric PID directly to renice.
 
 use crate::polkit::trusted_executable;
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
-use niridesk_process::{AUTH_TIMEOUT_MS, PriorityRequest, ProcessTarget, TargetError, UserSignal};
+use niridesk_process::{PriorityRequest, ProcessTarget, TargetError, UserSignal};
 use thiserror::Error;
 
 use crate::{polkit::PkexecError, system_ops::SystemOpsError};
@@ -17,12 +17,16 @@ pub enum PriorityError {
     Target(#[from] TargetError),
     #[error("priority helper not installed or not trusted")]
     HelperUnavailable,
+    #[error("the priority helper and desktop use different protocols")]
+    IncompatibleHelper,
     #[error("authorization cancelled")]
     Cancelled,
     #[error("authorization failed")]
     Authorization,
     #[error("priority adjustment timed out")]
     TimedOut,
+    #[error("some priority changes could not be rolled back")]
+    Partial,
     #[error("priority adjustment incomplete")]
     Incomplete,
     #[error("priority adjustment failed")]
@@ -32,7 +36,9 @@ pub enum PriorityError {
 impl From<TargetError> for SystemOpsError {
     fn from(err: TargetError) -> Self {
         match err {
-            TargetError::Protected | TargetError::Denied => Self::PermissionDenied(err.to_string()),
+            TargetError::Protected | TargetError::Denied | TargetError::ElevationRequired => {
+                Self::PermissionDenied(err.to_string())
+            }
             TargetError::Invalid | TargetError::Gone | TargetError::Changed => {
                 Self::Validation(err.to_string())
             }
@@ -66,47 +72,37 @@ pub(crate) fn helper_path() -> Result<&'static str, PriorityError> {
     .ok_or(PriorityError::HelperUnavailable)
 }
 
-fn classify(err: PkexecError) -> PriorityError {
+pub(super) fn classify(err: PkexecError) -> PriorityError {
     use PriorityError as E;
     match err {
         PkexecError::NotFound => E::HelperUnavailable,
         PkexecError::Dismissed => E::Cancelled,
         PkexecError::AuthOrExecFailed(_) => E::Authorization,
         PkexecError::TimedOut { .. } => E::TimedOut,
+        PkexecError::CommandFailed { code: 2 | 7, .. } => E::IncompatibleHelper,
         PkexecError::CommandFailed { code: 3, .. } => E::Target(TargetError::Gone),
         PkexecError::CommandFailed { code: 4, .. } => E::Target(TargetError::Changed),
         PkexecError::CommandFailed { code: 5, .. } => E::Target(TargetError::Protected),
-        PkexecError::CommandFailed { code: 6, .. } => E::Incomplete,
+        PkexecError::CommandFailed { code: 6, .. } => E::Partial,
         _ => E::Failed,
     }
 }
 
-/// Try a non-elevating change first. Only a preflight request for elevation can
-/// show a prompt. Never retry a partial change, stale snapshot or ordinary I/O error.
+/// Compatibility API for unprivileged callers. An elevation requirement
+/// cannot be consent. Only an explicitly reviewed change may use Polkit.
 pub async fn set_target_priority(target: ProcessTarget, nice: i32) -> Result<(), PriorityError> {
-    let req = PriorityRequest::new(target, nice)?;
-    match req.try_unprivileged() {
-        Ok(_) => return Ok(()),
-        Err(TargetError::ElevationRequired) => {}
-        Err(err) => return Err(err.into()),
-    }
-    let mut args = vec![helper_path()?.to_owned()];
-    args.extend(req.helper_args()?);
-    crate::polkit::run_pkexec_strict_async(
-        &args,
-        Duration::from_millis(AUTH_TIMEOUT_MS),
-        "niridesk-scheduler",
-    )
-    .await
-    .map_err(classify)?;
-    // Do not present a stale success after an application restarts during the prompt.
-    target.verify()?;
+    tokio::task::spawn_blocking(move || PriorityRequest::new(target, nice)?.try_unprivileged())
+        .await
+        .map_err(|_| PriorityError::Failed)??;
     Ok(())
 }
 
 pub async fn set_process_nice(pid: i32, nice: i32) -> Result<(), SystemOpsError> {
     validate_request(pid, nice)?;
-    set_target_priority(ProcessTarget::observe(pid)?, nice)
+    let target = tokio::task::spawn_blocking(move || ProcessTarget::observe(pid))
+        .await
+        .map_err(|_| SystemOpsError::CommandFailed(PriorityError::Failed.to_string()))??;
+    set_target_priority(target, nice)
         .await
         .map_err(|err| match err {
             PriorityError::Target(e) => e.into(),
@@ -133,6 +129,12 @@ mod tests {
     #[test]
     fn errors_distinguish_cancel_failure_protection_and_expiry() {
         let err = |code| classify(PkexecError::from_exit(code, "untrusted output"));
+        for version_error in [2, 7] {
+            assert!(matches!(
+                err(version_error),
+                PriorityError::IncompatibleHelper
+            ));
+        }
         assert!(matches!(err(126), PriorityError::Cancelled));
         assert!(matches!(err(127), PriorityError::Authorization));
         assert!(matches!(err(3), PriorityError::Target(TargetError::Gone)));
@@ -144,7 +146,11 @@ mod tests {
             err(5),
             PriorityError::Target(TargetError::Protected)
         ));
-        assert!(matches!(err(6), PriorityError::Incomplete));
+        assert!(matches!(err(6), PriorityError::Partial));
+        assert!(matches!(
+            SystemOpsError::from(TargetError::ElevationRequired),
+            SystemOpsError::PermissionDenied(_)
+        ));
         assert!(matches!(err(-1), PriorityError::Failed));
     }
 

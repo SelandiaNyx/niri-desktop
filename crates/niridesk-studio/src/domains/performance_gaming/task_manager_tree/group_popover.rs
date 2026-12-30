@@ -3,109 +3,142 @@
 //! Pauses live 2s auto-refresh via `active_popovers` while open and unparents cleanly on close.
 //! Does NOT own group filtering/sorting ([`super::tree_render`]) or row headers ([`super::group_row`]).
 
-use std::cell::Cell;
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{ProcessGroup, UserSignal};
-use crate::domains::process_actions::process_job;
 
-use super::formatters::{format_group_mem_tooltip, format_group_op_result};
+use super::actions::{GroupActions, Operation};
+use super::formatters::{format_group_mem_tooltip, group_name};
 use crate::domains::performance_gaming::task_manager::{
-    ProcRefreshWeakSlot, build_process_affinity_presets,
+    ProcessRowContext, build_process_affinity_presets,
 };
 use crate::domains::{
-    app_icon_widget, configure_ellipsize, confirm_destructive, make_pill_button,
-    sanitize::{sanitize_error_text, sanitize_single_line},
+    app_icon_widget, configure_ellipsize, make_pill_button, sanitize::sanitize_single_line,
     set_pointer,
 };
 
-fn format_group_err(
-    prefix_zh: &'static str,
-    prefix_en: &'static str,
-    err: &str,
+/// Capture just the summary and shared control selection. A menu should
+/// not retain a duplicate process tree or any of its per-member strings.
+struct Menu {
+    icon: Option<String>,
+    title: String,
+    subtitle: String,
+    summary: String,
+    unit: Option<String>,
+    topology: Rc<niridesk_sys::CpuTopologyInfo>,
+    actions: Option<Rc<GroupActions>>,
     loc: UiLocale,
-) -> String {
-    let safe = sanitize_error_text(err, 200);
-    if safe.is_empty() { return tr(loc, prefix_zh, prefix_en).to_string(); }
-    match loc { UiLocale::ZhCn => format!("{prefix_zh}：{safe}"), UiLocale::EnUs => format!("{prefix_en}: {safe}") }
 }
 
-// Single internal call site (`group_row.rs`); wires 11 distinct group/topology/runtime/slot handles into the popover.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_group_manage_popover(
+pub(super) fn attach_group_menu(
     anchor: &gtk4::MenuButton,
     group: &ProcessGroup,
-    cpu_topo: &Rc<niridesk_sys::CpuTopologyInfo>,
-    rt: &crate::runtime::StudioRuntime,
-    status_lbl: &gtk4::Label,
-    coord: &crate::domains::DomainCoordinator,
-    refresh_slot: &ProcRefreshWeakSlot,
-    render_slot: &ProcRefreshWeakSlot,
-    active_popovers: &Rc<Cell<u32>>,
-    pending_render: &Rc<Cell<bool>>,
-    loc: UiLocale,
-) -> gtk4::Popover {
+    actions: Option<Rc<GroupActions>>,
+    ctx: &ProcessRowContext<'_>,
+) {
+    let loc = ctx.locale;
+    let count = group.members.len();
+    let leader = group.leader_pid;
+    let menu = Menu {
+        icon: group.icon.clone(),
+        title: group_name(group),
+        subtitle: match loc {
+            UiLocale::ZhCn => format!("共 {count} 个进程 · 主进程 PID {leader}"),
+            UiLocale::EnUs => format!("{count} processes · Leader PID {leader}"),
+        },
+        summary: format_group_mem_tooltip(group, loc),
+        unit: group
+            .cgroup_label
+            .as_ref()
+            .map(|s| sanitize_single_line(s, 128))
+            .filter(|s| !s.is_empty()),
+        topology: Rc::clone(ctx.cpu_topo),
+        actions,
+        loc,
+    };
+    let coord = ctx.coord.clone();
+    let generation = ctx.coord.generation();
+    let active_popovers = Rc::clone(ctx.active_popovers);
+    let pending_render = Rc::clone(ctx.pending_render);
+    let render_slot = ctx.render_slot.clone();
+    anchor.set_create_popup_func(move |anchor| {
+        if coord.generation() != generation {
+            return;
+        }
+        let popover = build_group_manage_popover(&menu);
+        let active_popovers = &active_popovers;
+        let pending_render = &pending_render;
+        let counted_open = Rc::new(Cell::new(false));
+        {
+            let pop_cnt = Rc::clone(active_popovers);
+            let counted = Rc::clone(&counted_open);
+            popover.connect_map(move |_| {
+                if !counted.replace(true) {
+                    pop_cnt.set(pop_cnt.get().saturating_add(1));
+                }
+            });
+        }
+        let release_and_flush: Rc<dyn Fn()> = {
+            let pop_cnt = Rc::clone(active_popovers);
+            let pend = Rc::clone(pending_render);
+            let ren_slot = render_slot.clone();
+            let coord = coord.clone();
+            let counted = Rc::clone(&counted_open);
+            Rc::new(move || {
+                if counted.replace(false) {
+                    pop_cnt.set(pop_cnt.get().saturating_sub(1));
+                    if pop_cnt.get() == 0 && pend.replace(false) {
+                        let ren_idle = ren_slot.clone();
+                        let coord = coord.clone();
+                        // Weak-slot only: `connect_closed` immediately unparents this popover via
+                        // `set_popover(None)`, so cancelling in `connect_destroy` would drop the refresh.
+                        glib::idle_add_local_once(move || {
+                            if coord.generation() == generation
+                                && let Some(f) =
+                                    ren_idle.upgrade().and_then(|rc| rc.borrow().clone())
+                            {
+                                f();
+                            }
+                        });
+                    }
+                }
+            })
+        };
+        // GtkMenuButton adds its own closed handler during set_popover.
+        // Attach ours afterwards. Detaching the popover first would also
+        // disconnect GTK's reset, leaving an active button with no menu.
+        anchor.set_popover(Some(&popover));
+        {
+            let rel = Rc::clone(&release_and_flush);
+            let anchor_w = anchor.downgrade();
+            popover.connect_closed(move |pop| {
+                rel();
+                if let Some(mb) = anchor_w.upgrade()
+                    && mb.popover().as_ref() == Some(pop)
+                {
+                    mb.set_popover(None::<&gtk4::Popover>);
+                }
+            });
+        }
+        {
+            let rel = Rc::clone(&release_and_flush);
+            popover.connect_unmap(move |_| rel());
+        }
+        {
+            let rel = release_and_flush;
+            popover.connect_destroy(move |_| rel());
+        }
+    });
+}
+
+fn build_group_manage_popover(menu: &Menu) -> gtk4::Popover {
+    let loc = menu.loc;
     let popover = gtk4::Popover::new();
     popover.set_autohide(true);
     popover.set_has_arrow(true);
-
-    let counted_open = Rc::new(Cell::new(false));
-    {
-        let pop_cnt = Rc::clone(active_popovers);
-        let counted = Rc::clone(&counted_open);
-        popover.connect_map(move |_| {
-            if !counted.replace(true) {
-                pop_cnt.set(pop_cnt.get().saturating_add(1));
-            }
-        });
-    }
-    let release_and_flush: Rc<dyn Fn()> = {
-        let pop_cnt = Rc::clone(active_popovers);
-        let pend = Rc::clone(pending_render);
-        let ren_slot = render_slot.clone();
-        let counted = Rc::clone(&counted_open);
-        Rc::new(move || {
-            if counted.replace(false) {
-                pop_cnt.set(pop_cnt.get().saturating_sub(1));
-                if pop_cnt.get() == 0 && pend.replace(false) {
-                    let ren_idle = ren_slot.clone();
-                    // Weak-slot only: `connect_closed` immediately unparents this popover via
-                    // `set_popover(None)`, so cancelling in `connect_destroy` would drop the refresh.
-                    glib::idle_add_local_once(move || {
-                        if let Some(rc) = ren_idle.upgrade()
-                            && let Some(ref f) = *rc.borrow()
-                        {
-                            f();
-                        }
-                    });
-                }
-            }
-        })
-    };
-    {
-        let rel = Rc::clone(&release_and_flush);
-        let anchor_w = anchor.downgrade();
-        popover.connect_closed(move |pop| {
-            rel();
-            if let Some(mb) = anchor_w.upgrade()
-                && mb.popover().as_ref() == Some(pop)
-            {
-                mb.set_popover(None::<&gtk4::Popover>);
-            }
-        });
-    }
-    {
-        let rel = Rc::clone(&release_and_flush);
-        popover.connect_unmap(move |_| rel());
-    }
-    {
-        let rel = release_and_flush;
-        popover.connect_destroy(move |_| rel());
-    }
-
     let box_root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     box_root.set_margin_top(12);
     box_root.set_margin_bottom(12);
@@ -116,23 +149,18 @@ pub(super) fn build_group_manage_popover(
     // Header
     let hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     hdr.append(&app_icon_widget(
-        group.icon.as_deref(),
+        menu.icon.as_deref(),
         "application-x-executable-symbolic",
         24,
     ));
     let hdr_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     hdr_col.set_hexpand(true);
-    let safe_name = sanitize_single_line(&group.display_name, 96);
-    let group_display = if safe_name.is_empty() { format!("PID {}", group.leader_pid) } else { safe_name };
-    let hdr_title = gtk4::Label::new(Some(&group_display));
+    let hdr_title = gtk4::Label::new(Some(&menu.title));
     hdr_title.add_css_class("nd-row-title");
     hdr_title.add_css_class("nd-user-content");
     hdr_title.set_halign(gtk4::Align::Start);
     configure_ellipsize(&hdr_title, 28);
-    let hdr_sub = gtk4::Label::new(Some(&match loc {
-        UiLocale::ZhCn => format!("共 {} 个进程 · 主进程 PID {}", group.members.len(), group.leader_pid),
-        UiLocale::EnUs => format!("{} processes · Leader PID {}", group.members.len(), group.leader_pid),
-    }));
+    let hdr_sub = gtk4::Label::new(Some(&menu.subtitle));
     hdr_sub.add_css_class("nd-caption");
     hdr_sub.add_css_class("nd-tabular");
     hdr_sub.set_halign(gtk4::Align::Start);
@@ -142,7 +170,7 @@ pub(super) fn build_group_manage_popover(
     box_root.append(&hdr);
 
     // Aggregated Memory & CPU Summary Strip
-    let summary_lbl = gtk4::Label::new(Some(&format_group_mem_tooltip(group, loc)));
+    let summary_lbl = gtk4::Label::new(Some(&menu.summary));
     summary_lbl.add_css_class("nd-caption");
     summary_lbl.add_css_class("nd-tabular");
     summary_lbl.set_wrap(true);
@@ -150,19 +178,16 @@ pub(super) fn build_group_manage_popover(
     summary_lbl.set_halign(gtk4::Align::Start);
     box_root.append(&summary_lbl);
 
-    if let Some(ref cg) = group.cgroup_label {
-        let safe_cg = sanitize_single_line(cg, 128);
-        if !safe_cg.is_empty() {
-            let cg_lbl = gtk4::Label::new(Some(&safe_cg));
-            cg_lbl.add_css_class("nd-caption");
-            cg_lbl.add_css_class("nd-user-content");
-            cg_lbl.set_halign(gtk4::Align::Start);
-            configure_ellipsize(&cg_lbl, 44);
-            box_root.append(&cg_lbl);
-        }
+    if let Some(safe_cg) = &menu.unit {
+        let cg_lbl = gtk4::Label::new(Some(safe_cg));
+        cg_lbl.add_css_class("nd-caption");
+        cg_lbl.add_css_class("nd-user-content");
+        cg_lbl.set_halign(gtk4::Align::Start);
+        configure_ellipsize(&cg_lbl, 44);
+        box_root.append(&cg_lbl);
     }
 
-    let Some(controllable) = group.control_selection() else {
+    let Some(actions) = &menu.actions else {
         let ro_note = gtk4::Label::new(Some(tr(
             loc,
             "无法确认整组进程可以安全控制。展开列表可逐个查看和管理。",
@@ -176,7 +201,16 @@ pub(super) fn build_group_manage_popover(
         return popover;
     };
 
-    box_root.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+    let scope = gtk4::Label::new(Some(&actions.scope()));
+    scope.add_css_class("nd-caption");
+    scope.set_wrap(true);
+    scope.set_xalign(0.0);
+    scope.set_max_width_chars(44);
+    box_root.append(&scope);
+
+    let controls = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    box_root.append(&controls);
+    controls.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
 
     // Group CPU Affinity presets
     let aff_hdr = gtk4::Label::new(Some(tr(
@@ -186,69 +220,35 @@ pub(super) fn build_group_manage_popover(
     )));
     aff_hdr.add_css_class("nd-row-title");
     aff_hdr.set_halign(gtk4::Align::Start);
-    box_root.append(&aff_hdr);
+    controls.append(&aff_hdr);
 
     let aff_flow = gtk4::FlowBox::builder()
-        .selection_mode(gtk4::SelectionMode::None).row_spacing(6).column_spacing(6)
-        .homogeneous(false).max_children_per_line(3).build();
-    for (preset_label, cpu_ids) in build_process_affinity_presets(cpu_topo, loc) {
+        .selection_mode(gtk4::SelectionMode::None)
+        .row_spacing(6)
+        .column_spacing(6)
+        .homogeneous(false)
+        .max_children_per_line(3)
+        .build();
+    for (preset_label, cpu_ids) in build_process_affinity_presets(&menu.topology, loc) {
         let btn = make_pill_button(&preset_label, false);
-        let selection = controllable.clone();
-        let rt_c = rt.clone();
-        let st_w = status_lbl.downgrade();
-        let coord_c = coord.clone();
-        let pop_w = popover.downgrade();
-        let preset_name = preset_label.clone();
-        btn.connect_clicked(move |b| {
-            b.set_sensitive(false);
-            let b_w = b.downgrade();
-            let targets = selection.clone();
-            let cpus_bg = cpu_ids.clone();
-            let st_fin = st_w.clone();
-            let coord_fin = coord_c.clone();
-            let pop_fin = pop_w.clone();
-            let preset_fin = preset_name.clone();
-            coord_c.spawn_scoped(
-                &rt_c,
-                process_job(loc, move || targets.set_affinity(&cpus_bg)),
-                move |res| {
-                    if let Some(btn) = b_w.upgrade() { btn.set_sensitive(true); }
-                    match res {
-                        Ok(summary) => {
-                            let msg = format_group_op_result(
-                                &format!("整组绑核 ({preset_fin})"),
-                                &format!("Group affinity ({preset_fin})"),
-                                &summary,
-                                loc,
-                            );
-                            if let Some(st) = st_fin.upgrade() { st.set_text(&msg); }
-                            coord_fin.toast(&msg);
-                            if let Some(p) = pop_fin.upgrade() { p.popdown(); }
-                        }
-                        Err(err) => {
-                            let msg = format_group_err("整组绑核失败", "Group CPU affinity failed", &err, loc);
-                            if let Some(st) = st_fin.upgrade() { st.set_text(&msg); }
-                            coord_fin.toast(&msg);
-                        }
-                    }
-                },
-            );
-        });
+        actions.wire_menu(
+            &btn,
+            &controls,
+            &box_root,
+            &popover,
+            Operation::Pin(preset_label, cpu_ids),
+        );
         aff_flow.insert(&btn, -1);
     }
-    box_root.append(&aff_flow);
+    controls.append(&aff_flow);
 
-    box_root.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+    controls.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
 
     // Group State Controls: Pause / Resume / Force Kill
-    let state_hdr = gtk4::Label::new(Some(tr(
-        loc,
-        "整组进程状态控制",
-        "Group State Control",
-    )));
+    let state_hdr = gtk4::Label::new(Some(tr(loc, "整组进程状态控制", "Group State Control")));
     state_hdr.add_css_class("nd-row-title");
     state_hdr.set_halign(gtk4::Align::Start);
-    box_root.append(&state_hdr);
+    controls.append(&state_hdr);
 
     let state_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let btn_pause = gtk4::Button::with_label(tr(loc, "整组暂停", "Pause Group"));
@@ -263,114 +263,29 @@ pub(super) fn build_group_manage_popover(
     state_row.append(&btn_pause);
     state_row.append(&btn_resume);
     state_row.append(&btn_kill);
-    box_root.append(&state_row);
+    controls.append(&state_row);
 
-    for (btn, suspend, act_zh, act_en) in [
-        (&btn_pause, true, "已暂停应用组", "Paused app group"),
-        (&btn_resume, false, "已恢复应用组", "Resumed app group"),
+    for (button, signal) in [
+        (&btn_pause, UserSignal::Suspend),
+        (&btn_resume, UserSignal::Resume),
+        (&btn_kill, UserSignal::Kill),
     ] {
-        let selection = controllable.clone();
-        let rt_c = rt.clone();
-        let st_w = status_lbl.downgrade();
-        let coord_c = coord.clone();
-        let slot_c = refresh_slot.clone();
-        let pop_w = popover.downgrade();
-        btn.connect_clicked(move |b| {
-            b.set_sensitive(false);
-            let b_w = b.downgrade();
-            let targets = selection.clone();
-            let st_fin = st_w.clone();
-            let coord_fin = coord_c.clone();
-            let slot_fin = slot_c.clone();
-            let pop_fin = pop_w.clone();
-            coord_c.spawn_scoped(
-                &rt_c,
-                process_job(loc, move || targets.signal(if suspend { UserSignal::Suspend } else { UserSignal::Resume })),
-                move |res| {
-                    if let Some(btn) = b_w.upgrade() { btn.set_sensitive(true); }
-                    match res {
-                        Ok(summary) => {
-                            let msg = format_group_op_result(act_zh, act_en, &summary, loc);
-                            if let Some(st) = st_fin.upgrade() { st.set_text(&msg); }
-                            coord_fin.toast(&msg);
-                            if let Some(p) = pop_fin.upgrade() { p.popdown(); }
-                            if let Some(rc) = slot_fin.upgrade() && let Some(ref f) = *rc.borrow() {
-                                f();
-                            }
-                        }
-                        Err(err) => {
-                            let msg = format_group_err("整组状态控制失败", "Group state control failed", &err, loc);
-                            if let Some(st) = st_fin.upgrade() { st.set_text(&msg); }
-                            coord_fin.toast(&msg);
-                        }
-                    }
-                },
-            );
-        });
+        actions.wire_menu(
+            button,
+            &controls,
+            &box_root,
+            &popover,
+            Operation::Signal(signal),
+        );
     }
 
-    {
-        let selection = controllable;
-        let group_title = group_display;
-        let rt_c = rt.clone();
-        let st_w = status_lbl.downgrade();
-        let coord_c = coord.clone();
-        let slot_c = refresh_slot.clone();
-        let pop_w = popover.downgrade();
-        btn_kill.connect_clicked(move |b| {
-            let count = selection.count();
-            let heading = match loc {
-                UiLocale::ZhCn => format!("强制终止应用组 {group_title}（共 {count} 个进程）？"),
-                UiLocale::EnUs => format!("Force kill app group {group_title} ({count} processes)?"),
-            };
-            let body = tr(
-                loc,
-                "将立即强制结束组内所有当前用户进程，未保存的数据会直接丢失。",
-                "Immediately kills all user-owned processes in this group without cleanup; unsaved work will be lost.",
-            );
-            let accept = tr(loc, "强制终止整组", "Force Kill Group");
-            let targets = selection.clone();
-            let rt_bg = rt_c.clone();
-            let st_done = st_w.clone();
-            let coord_done = coord_c.clone();
-            let slot_done = slot_c.clone();
-            let pop_done = pop_w.clone();
-
-            confirm_destructive(Some(b), &heading, body, accept, move || {
-                if let Some(p) = pop_done.upgrade() {
-                    p.popdown();
-                }
-                let st_fin = st_done.clone();
-                let coord_fin = coord_done.clone();
-                let slot_fin = slot_done.clone();
-                coord_done.spawn_scoped(
-                    &rt_bg,
-                    process_job(loc, move || targets.signal(UserSignal::Kill)),
-                    move |res| match res {
-                        Ok(summary) => {
-                            let msg = format_group_op_result(
-                                "已强制终止应用组",
-                                "Force killed app group",
-                                &summary,
-                                loc,
-                            );
-                            if let Some(st) = st_fin.upgrade() { st.set_text(&msg); }
-                            coord_fin.toast(&msg);
-                            if let Some(rc) = slot_fin.upgrade() && let Some(ref f) = *rc.borrow() {
-                                f();
-                            }
-                        }
-                        Err(err) => {
-                            let msg = format_group_err("强制终止应用组失败", "Force killing app group failed", &err, loc);
-                            if let Some(st) = st_fin.upgrade() { st.set_text(&msg); }
-                            coord_fin.toast(&msg);
-                        }
-                    },
-                );
-            });
-        });
-    }
-
-    popover.set_child(Some(&box_root));
+    let scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .max_content_height(480)
+        .propagate_natural_height(true)
+        .child(&box_root)
+        .build();
+    popover.set_child(Some(&scroll));
     popover
 }

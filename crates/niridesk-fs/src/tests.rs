@@ -8,6 +8,7 @@
 //! - **Explicitly does NOT touch**: Host configuration or global process environment variables
 //!   (all tests are parallel-safe and clean up their own private temp subdirectories).
 
+use crate::transaction::PrivateStage;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -47,30 +48,25 @@ fn xdg_strict_and_private_fallback_return_absolute_paths() {
 
 #[test]
 fn atomic_write_sets_exact_mode_and_rejects_symlink_target() {
-    let dir = private_runtime_or_temp_dir("fs-safe-unit").unwrap();
+    let fixture = PrivateStage::in_runtime("fs-safe-unit").unwrap();
+    let dir = fixture.path();
     let target = dir.join("secret.json");
-    let _ = fs::remove_file(&target);
     atomic_write_bytes_strict(&target, br#"{"k":"v"}"#, 0o600, true).unwrap();
     let meta = fs::symlink_metadata(&target).unwrap();
     assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     assert_eq!(fs::read(&target).unwrap(), br#"{"k":"v"}"#);
 
     let link = dir.join("secret-link.json");
-    let _ = fs::remove_file(&link);
     symlink(&target, &link).unwrap();
     let err = atomic_write_bytes_strict(&link, b"bad", 0o600, true).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
-
-    let _ = fs::remove_file(&link);
-    let _ = fs::remove_file(&target);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn atomic_write_replaces_existing_file_and_leaves_no_temp_siblings() {
-    let dir = private_runtime_or_temp_dir("fs-safe-overwrite").unwrap();
+    let fixture = PrivateStage::in_runtime("fs-safe-overwrite").unwrap();
+    let dir = fixture.path();
     let target = dir.join("state.conf");
-    let _ = fs::remove_file(&target);
 
     atomic_write_bytes_strict(&target, b"first", 0o644, true).unwrap();
     assert_eq!(fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777, 0o644);
@@ -79,7 +75,7 @@ fn atomic_write_replaces_existing_file_and_leaves_no_temp_siblings() {
     assert_eq!(fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
     assert_eq!(fs::read(&target).unwrap(), b"second-value");
 
-    let entries: Vec<_> = fs::read_dir(&dir)
+    let entries: Vec<_> = fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
@@ -88,19 +84,17 @@ fn atomic_write_replaces_existing_file_and_leaves_no_temp_siblings() {
     // When `reject_symlink_target` is false, rename atomically replaces the symlink entry itself
     // without overwriting the symlink's original target file.
     let link = dir.join("repoint.conf");
-    let _ = fs::remove_file(&link);
     symlink(&target, &link).unwrap();
     atomic_write_bytes_strict(&link, b"replaced-link", 0o600, false).unwrap();
     assert!(!fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
     assert_eq!(fs::read(&link).unwrap(), b"replaced-link");
     assert_eq!(fs::read(&target).unwrap(), b"second-value");
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn atomic_write_creates_missing_parent_directory() {
-    let dir = private_runtime_or_temp_dir("fs-safe-nested").unwrap();
+    let fixture = PrivateStage::in_runtime("fs-safe-nested").unwrap();
+    let dir = fixture.path();
     let target = dir.join("a/b/c/item.bin");
     atomic_write_bytes_strict(&target, b"payload", 0o600, true).unwrap();
     assert_eq!(fs::read(&target).unwrap(), b"payload");
@@ -108,7 +102,6 @@ fn atomic_write_creates_missing_parent_directory() {
         fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -126,13 +119,11 @@ fn image_magic_accepts_png_jpeg_webp_and_rejects_spoofed_text() {
 
 #[test]
 fn private_dir_rejects_symlink_and_regular_file_and_tightens_mode() {
-    let base = private_runtime_or_temp_dir("fs-safe-symdir").unwrap();
+    let fixture = PrivateStage::in_runtime("fs-safe-symdir").unwrap();
+    let base = fixture.path();
     let real_dir = base.join("real");
     let link_dir = base.join("link");
     let regular = base.join("file.txt");
-    let _ = fs::remove_file(&link_dir);
-    let _ = fs::remove_file(&regular);
-    let _ = fs::remove_dir_all(&real_dir);
 
     fs::create_dir_all(&real_dir).unwrap();
     fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o755)).unwrap();
@@ -149,10 +140,6 @@ fn private_dir_rejects_symlink_and_regular_file_and_tightens_mode() {
     fs::write(&regular, b"x").unwrap();
     let err = ensure_owned_private_dir(&regular).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
-
-    let _ = fs::remove_file(&link_dir);
-    let _ = fs::remove_file(&regular);
-    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -165,13 +152,13 @@ fn private_runtime_or_temp_dir_rejects_traversal_and_nul() {
 
 #[test]
 fn bounded_read_handles_regular_symlink_oversize_dir_and_dev_null() {
-    let base = private_runtime_or_temp_dir("fs-safe-read").unwrap();
+    let fixture = PrivateStage::in_runtime("fs-safe-read").unwrap();
+    let base = fixture.path();
     let reg = base.join("ok.txt");
     let link = base.join("link.txt");
     let exact = base.join("exact.txt");
     let big = base.join("big.txt");
     let bad_utf8 = base.join("bad_utf8.bin");
-    let _ = fs::remove_file(&link);
     fs::write(&reg, "hello niridesk").unwrap();
     symlink(&reg, &link).unwrap();
     fs::write(&exact, vec![b'z'; 64]).unwrap();
@@ -213,7 +200,7 @@ fn bounded_read_handles_regular_symlink_oversize_dir_and_dev_null() {
         io::ErrorKind::InvalidData
     );
     assert_eq!(
-        read_bytes_bounded_strict(&base, 64, true)
+        read_bytes_bounded_strict(base, 64, true)
             .unwrap_err()
             .kind(),
         io::ErrorKind::PermissionDenied
@@ -224,18 +211,12 @@ fn bounded_read_handles_regular_symlink_oversize_dir_and_dev_null() {
             .kind(),
         io::ErrorKind::PermissionDenied
     );
-
-    let _ = fs::remove_file(&link);
-    let _ = fs::remove_file(&reg);
-    let _ = fs::remove_file(&exact);
-    let _ = fs::remove_file(&big);
-    let _ = fs::remove_file(&bad_utf8);
-    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
 fn bounded_read_with_metadata_returns_fstat_and_rejects_symlinks_and_oversize() {
-    let base = private_runtime_or_temp_dir("fs-safe-read-meta").unwrap();
+    let fixture = PrivateStage::in_runtime("fs-safe-read-meta").unwrap();
+    let base = fixture.path();
     let reg = base.join("project.json");
     let link = base.join("link.json");
     let big = base.join("big.json");
@@ -258,7 +239,7 @@ fn bounded_read_with_metadata_returns_fstat_and_rejects_symlinks_and_oversize() 
         meta.len()
     );
     assert_eq!(&buffer, payload);
-    for invalid in [&link, &base, &big] {
+    for invalid in [link.as_path(), base, big.as_path()] {
         assert!(crate::read_exact_file_strict(invalid, &mut buffer).is_err());
     }
     assert!(crate::read_exact_file_strict(&reg, &mut [0; 17]).is_err());
@@ -280,13 +261,12 @@ fn bounded_read_with_metadata_returns_fstat_and_rejects_symlinks_and_oversize() 
             .kind(),
         io::ErrorKind::InvalidData
     );
-
-    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
 fn bounded_read_checks_zero_and_exact_limits_utf8_boundaries_and_symlink_modes() {
-    let base = private_runtime_or_temp_dir("fs-safe-read-edges").unwrap();
+    let fixture = PrivateStage::in_runtime("fs-safe-read-edges").unwrap();
+    let base = fixture.path();
     let empty = base.join("empty.txt");
     let one_byte = base.join("one.bin");
     let multibyte = base.join("euro.txt");
@@ -309,7 +289,7 @@ fn bounded_read_checks_zero_and_exact_limits_utf8_boundaries_and_symlink_modes()
 
     symlink(&big, &link_big).unwrap();
     symlink(&trunc_utf8, &link_utf8).unwrap();
-    symlink(&base, &link_dir).unwrap();
+    symlink(base, &link_dir).unwrap();
     symlink(Path::new("/dev/null"), &link_dev_null).unwrap();
     symlink(base.join("missing-target"), &link_dangling).unwrap();
 
@@ -381,11 +361,11 @@ fn bounded_read_checks_zero_and_exact_limits_utf8_boundaries_and_symlink_modes()
             io::ErrorKind::PermissionDenied
         );
         assert_eq!(
-            read_bytes_with_metadata_bounded_strict(&base, 64, reject).unwrap_err().kind(),
+            read_bytes_with_metadata_bounded_strict(base, 64, reject).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
         assert_eq!(
-            read_string_with_metadata_bounded_strict(&base, 64, reject).unwrap_err().kind(),
+            read_string_with_metadata_bounded_strict(base, 64, reject).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
         assert_eq!(
@@ -407,13 +387,12 @@ fn bounded_read_checks_zero_and_exact_limits_utf8_boundaries_and_symlink_modes()
         read_bytes_bounded_strict(&missing, 64, true).unwrap_err().kind(),
         io::ErrorKind::NotFound
     );
-
-    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
 fn atomic_write_handles_inode_swap_empty_dangling_symlink_dir_target_and_special_names() {
-    let base = private_runtime_or_temp_dir("fs-safe-atomic-edges").unwrap();
+    let fixture = PrivateStage::in_runtime("fs-safe-atomic-edges").unwrap();
+    let base = fixture.path();
     let target = base.join("config with spaces & $ 'quote' %.conf");
 
     atomic_write_bytes_strict(&target, b"alpha", 0o600, true).unwrap();
@@ -455,15 +434,13 @@ fn atomic_write_handles_inode_swap_empty_dangling_symlink_dir_target_and_special
     assert_eq!(dir_err.raw_os_error(), Some(libc::EISDIR));
     assert!(dir_target.is_dir());
 
-    for entry in fs::read_dir(&base).unwrap() {
+    for entry in fs::read_dir(base).unwrap() {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();
         assert!(
             !name.contains(".niridesk-tmp-"),
             "leftover atomic temp file found: {name}"
         );
     }
-
-    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -475,15 +452,19 @@ fn private_dir_helpers_handle_empty_trimmed_nested_loosened_and_collision_paths(
     assert!(root_meta.is_dir());
     assert_eq!(root_meta.permissions().mode() & 0o777, 0o700);
 
-    // Leading/trailing slashes trim cleanly and resolve to the exact same private subdir.
-    let sub_a = private_runtime_or_temp_dir("fs-safe-trim-test").unwrap();
-    let sub_b = private_runtime_or_temp_dir("/fs-safe-trim-test/").unwrap();
+    // Exercise actual XDG resolution without chmod or removal of a static
+    // application directory. The private 0700 parent stays closed throughout.
+    let fixture = PrivateStage::in_runtime("fs-safe-trim").unwrap();
+    let name = fixture.path().file_name().unwrap().to_str().unwrap();
+    let relative = format!("{name}/fs-safe-trim-test");
+    let sub_a = private_runtime_or_temp_dir(&relative).unwrap();
+    let sub_b = private_runtime_or_temp_dir(&format!("/{relative}/")).unwrap();
     assert_eq!(sub_a, sub_b);
     assert_eq!(private_runtime_or_temp_dir("///").unwrap(), root);
 
     // Loosened permissions are tightened back to 0o700 on subsequent calls.
     fs::set_permissions(&sub_a, fs::Permissions::from_mode(0o777)).unwrap();
-    let _ = private_runtime_or_temp_dir("fs-safe-trim-test").unwrap();
+    let _ = private_runtime_or_temp_dir(&relative).unwrap();
     assert_eq!(fs::symlink_metadata(&sub_a).unwrap().permissions().mode() & 0o777, 0o700);
 
     // Nested private dirs are created with 0o700 at both parent and leaf levels.
@@ -516,7 +497,7 @@ fn private_dir_helpers_handle_empty_trimmed_nested_loosened_and_collision_paths(
     let file_sub = sub_a.join("file-slot");
     fs::write(&file_sub, b"x").unwrap();
     assert_eq!(
-        private_runtime_or_temp_dir("fs-safe-trim-test/file-slot")
+        private_runtime_or_temp_dir(&format!("{relative}/file-slot"))
             .unwrap_err()
             .kind(),
         io::ErrorKind::PermissionDenied
@@ -524,18 +505,17 @@ fn private_dir_helpers_handle_empty_trimmed_nested_loosened_and_collision_paths(
     let sym_sub = sub_a.join("sym-slot");
     symlink(&nested, &sym_sub).unwrap();
     assert_eq!(
-        private_runtime_or_temp_dir("fs-safe-trim-test/sym-slot")
+        private_runtime_or_temp_dir(&format!("{relative}/sym-slot"))
             .unwrap_err()
             .kind(),
         io::ErrorKind::PermissionDenied
     );
-
-    let _ = fs::remove_dir_all(&sub_a);
 }
 
 #[test]
 fn image_magic_handles_exact_headers_truncations_corruptions_and_mismatched_extensions() {
-    let base = private_runtime_or_temp_dir("fs-safe-magic-ext").unwrap();
+    let fixture = PrivateStage::in_runtime("fs-safe-magic-ext").unwrap();
+    let base = fixture.path();
 
     // Exact minimum valid headers.
     let valid_cases: &[(&str, &[u8])] = &[
@@ -580,8 +560,6 @@ fn image_magic_handles_exact_headers_truncations_corruptions_and_mismatched_exte
         let bytes = read_bytes_bounded_strict(&p, 64, true).unwrap();
         assert!(!has_valid_image_magic(&bytes), "expected invalid magic for {name}");
     }
-
-    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]

@@ -90,6 +90,15 @@ impl Directory {
 }
 
 impl PrivateStage {
+    /// Allocate an exclusive 0700 child of the checked application runtime.
+    /// Never pass a fixture name to the root resolver itself. That resolver
+    /// can legitimately reuse existing application directories, which gives
+    /// a caller no authority to clean their contents.
+    pub fn in_runtime(label: &str) -> io::Result<Self> {
+        let root = crate::private_runtime_or_temp_dir("")?;
+        Directory::open(&root, crate::effective_uid())?.private_stage(label)
+    }
+
     pub fn path(&self) -> &Path {
         &self.directory.path
     }

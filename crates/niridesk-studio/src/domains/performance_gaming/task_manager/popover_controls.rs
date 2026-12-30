@@ -19,12 +19,11 @@ use super::popover_inspect::{
 };
 use super::ProcRefreshWeakSlot;
 use crate::domains::{BadgeKind, DomainCoordinator, app_icon_widget, build_list, configure_ellipsize, make_pill_button, set_badge_state, set_pointer};
-use crate::i18n_helpers::localize_process_label;
 use crate::runtime::StudioRuntime;
 
 // Single internal call site. Observations never replace the control target.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn build_process_manage_popover(
+pub(super) fn attach_process_manage_popover(
     menu_btn: &gtk4::MenuButton,
     proc: &ProcessEntry,
     observation: Option<niridesk_sys::process_ctrl::ProcessObservation>,
@@ -40,66 +39,13 @@ pub(super) fn build_process_manage_popover(
     active_popovers: &Rc<Cell<u32>>,
     pending_render: &Rc<Cell<bool>>,
     loc: UiLocale,
-) -> gtk4::Popover {
+) {
     let popover = gtk4::Popover::builder()
         .has_arrow(true)
         .autohide(true)
         .build();
 
     let dirty_flag = Rc::new(Cell::new(false));
-    let counted = Rc::new(Cell::new(false));
-    {
-        let cnt = Rc::clone(active_popovers);
-        let c_flag = Rc::clone(&counted);
-        popover.connect_show(move |_| {
-            if !c_flag.replace(true) {
-                cnt.set(cnt.get().saturating_add(1));
-            }
-        });
-    }
-    {
-        let cnt = Rc::clone(active_popovers);
-        let c_flag = Rc::clone(&counted);
-        let pend = Rc::clone(pending_render);
-        let ren_slot = render_slot.clone();
-        let ref_slot = refresh_slot.clone();
-        let dirty = Rc::clone(&dirty_flag);
-        let anchor = menu_btn.downgrade();
-        popover.connect_closed(move |pop| {
-            if c_flag.replace(false) {
-                cnt.set(cnt.get().saturating_sub(1));
-            }
-            // Do not reuse the last process's details on a subsequent open.
-            if let Some(button) = anchor.upgrade()
-                && button.popover().as_ref() == Some(pop)
-            {
-                button.set_popover(None::<&gtk4::Popover>);
-            }
-            if cnt.get() == 0 {
-                let slot = if dirty.replace(false) {
-                    &ref_slot
-                } else if pend.replace(false) {
-                    &ren_slot
-                } else {
-                    return;
-                };
-                if let Some(f) = slot.upgrade().and_then(|rc| rc.borrow().clone())
-                {
-                    f();
-                }
-            }
-        });
-    }
-    {
-        let cnt = Rc::clone(active_popovers);
-        let c_flag = Rc::clone(&counted);
-        popover.connect_destroy(move |_| {
-            if c_flag.replace(false) {
-                cnt.set(cnt.get().saturating_sub(1));
-            }
-        });
-    }
-
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     root.add_css_class("nd-cpu-popover-body");
     root.set_size_request(420, -1);
@@ -211,13 +157,13 @@ pub(super) fn build_process_manage_popover(
     detail_grid.attach(&cgroup_val, 1, 4, 3, 1);
 
     detail_card.append(&detail_grid);
-    if is_user_controllable
+    let preview = if is_user_controllable
         && let Some(target) = proc.target.filter(|target| target.pid() == proc.pid)
     {
-        super::arguments::append_preview(
-            &detail_card, &pop_refresh_btn, target, rt, coord, loc,
-        );
-    }
+        super::arguments::append_preview(&detail_card, target, rt, coord, loc)
+    } else {
+        super::arguments::Preview::default()
+    };
     pop_list.append(&detail_card);
 
     let resources = resources::append(&pop_list, loc);
@@ -231,8 +177,8 @@ pub(super) fn build_process_manage_popover(
 
     let prio_hint = gtk4::Label::new(Some(tr(
         loc,
-        "降低优先级（+10 / +19）即时生效；提升至 -5 需管理员授权。",
-        "Lowering priority (+10 / +19) applies immediately; -5 requires Polkit.",
+        "会先检查每个线程。提高优先级或设为负值时，需要先确认并授权。",
+        "Each thread is checked first. Raising priority or setting a negative value requires confirmation and authorization.",
     )));
     prio_hint.add_css_class("nd-caption");
     prio_hint.set_halign(gtk4::Align::Start);
@@ -337,7 +283,6 @@ pub(super) fn build_process_manage_popover(
     root.append(&pop_msg_lbl);
 
     let target_pid = proc.pid;
-    let disp_name = localize_process_label(&proc.name, "", target_pid, loc);
 
     let reload_detail = build_reload_detail_fn(PopoverInspectWidgets {
         rt,
@@ -370,6 +315,9 @@ pub(super) fn build_process_manage_popover(
         loc,
     });
 
+    // A refresh from an action must withdraw a preview just as a manual
+    // refresh would, even when the detail request ultimately fails.
+    let reload_detail = preview.on_reload(reload_detail);
     // The first read starts when the popover is actually mapped.
     {
         let rel = Rc::clone(&reload_detail);
@@ -379,13 +327,14 @@ pub(super) fn build_process_manage_popover(
     wire_popover_actions(PopoverActionsCtx {
         rt,
         coord,
-        menu_btn,
         status_lbl,
         popover: &popover,
         pop_scroller: &pop_scroller,
         root: &root,
         is_user_controllable,
+        preview: &preview,
         prio_btns: &prio_btns,
+        pop_refresh_btn: &pop_refresh_btn,
         aff_flow: &aff_flow,
         aff_btns: &aff_btns,
         topo,
@@ -397,10 +346,72 @@ pub(super) fn build_process_manage_popover(
         refresh_slot,
         dirty_flag: &dirty_flag,
         target: proc.target,
-        disp_name: &disp_name,
+        disp_name: display_title,
         loc,
     });
 
-    // `wire_popover_actions` attaches `pop_scroller` (which already wraps `root`) as popover child.
-    popover
+    // GtkMenuButton installs its own closed handler here. Detaching our
+    // popover before GTK resets the toggle leaves the next click inert.
+    menu_btn.set_popover(Some(&popover));
+    let counted = Rc::new(Cell::new(false));
+    {
+        let active = Rc::clone(active_popovers);
+        let counted = Rc::clone(&counted);
+        popover.connect_map(move |_| {
+            if !counted.replace(true) {
+                active.set(active.get().saturating_add(1));
+            }
+        });
+    }
+    let release = {
+        let active = Rc::clone(active_popovers);
+        let pending = Rc::clone(pending_render);
+        let render = render_slot.clone();
+        let refresh = refresh_slot.clone();
+        let coord = coord.clone();
+        let generation = coord.generation();
+        Rc::new(move || {
+            if !counted.replace(false) {
+                return;
+            }
+            active.set(active.get().saturating_sub(1));
+            if active.get() != 0 || coord.generation() != generation {
+                return;
+            }
+            let slot = if dirty_flag.replace(false) {
+                pending.set(false);
+                refresh.clone()
+            } else if pending.replace(false) {
+                render.clone()
+            } else {
+                return;
+            };
+            let current = coord.clone();
+            // Do not rebuild the list in GTK's closed or unmap dispatch.
+            glib::idle_add_local_once(move || {
+                if current.generation() == generation
+                    && let Some(callback) = slot.upgrade().and_then(|s| s.borrow().clone())
+                {
+                    callback();
+                }
+            });
+        })
+    };
+    {
+        let release = Rc::clone(&release);
+        let anchor = menu_btn.downgrade();
+        popover.connect_closed(move |pop| {
+            release();
+            if let Some(button) = anchor.upgrade()
+                && button.popover().as_ref() == Some(pop)
+            {
+                button.set_popover(None::<&gtk4::Popover>);
+            }
+        });
+    }
+    {
+        let release = Rc::clone(&release);
+        popover.connect_unmap(move |_| release());
+    }
+    popover.connect_destroy(move |_| release());
 }

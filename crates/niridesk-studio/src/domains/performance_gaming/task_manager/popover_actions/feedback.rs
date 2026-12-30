@@ -16,7 +16,7 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
-use super::super::popover_inspect::format_nice_value;
+use super::super::{action::Action, popover_inspect::format_nice_value};
 use crate::domains::DomainCoordinator;
 use crate::runtime::StudioRuntime;
 
@@ -31,6 +31,7 @@ pub(super) const ACTION_NAME_MAX_CHARS: usize = 80;
 pub(super) struct ActionEnv {
     pub(super) rt: StudioRuntime,
     pub(super) coord: DomainCoordinator,
+    pub(super) generation: u64,
     pub(super) status_lbl: WeakRef<gtk4::Label>,
     pub(super) pop_msg_lbl: WeakRef<gtk4::Label>,
     pub(super) root_w: WeakRef<gtk4::Box>,
@@ -43,6 +44,24 @@ pub(super) struct ActionEnv {
 }
 
 impl ActionEnv {
+    /// Lock before opening a question. Keep only weak UI references in
+    /// the cleanup path so rebuilding the popover cannot retain the view.
+    pub(super) fn begin(&self) -> Option<Action> {
+        if self.op_busy.get() {
+            return None;
+        }
+        let root = self.root_w.upgrade()?;
+        let action = Action::acquire(&self.rt, &self.coord, self.generation, &root, self.loc)?;
+        self.op_busy.set(true);
+        (self.set_controls_sensitive)(false);
+        let busy = Rc::clone(&self.op_busy);
+        let controls = Rc::clone(&self.set_controls_sensitive);
+        Some(action.on_release(move || {
+            busy.set(false);
+            controls(true);
+        }))
+    }
+
     /// Publish feedback to the main status bar and toast, and mirror it into the popover message
     /// label if the popover root is still alive. Optionally triggers a detail reload.
     /// Returns `true` when the popover root was still alive.
@@ -105,7 +124,9 @@ pub(super) fn format_affinity_ok_msg(
         UiLocale::ZhCn => {
             format!("已将进程 PID {target_pid} 绑定至 {safe_label}（作用于 {threads_ok} 个线程）。")
         }
-        UiLocale::EnUs => format!("Pinned PID {target_pid} to {safe_label} ({threads_ok} threads)."),
+        UiLocale::EnUs => {
+            format!("Pinned PID {target_pid} to {safe_label} ({threads_ok} threads).")
+        }
     }
 }
 
@@ -128,8 +149,8 @@ pub(super) fn format_renice_ok_msg(loc: UiLocale, target_pid: i32, target_nice: 
 pub(super) fn format_renice_cancelled_msg(loc: UiLocale) -> String {
     tr(
         loc,
-        "已取消 Polkit 授权，进程优先级未变更。",
-        "Polkit authentication cancelled; priority unchanged.",
+        "已取消授权，未调整进程优先级。",
+        "Authorization cancelled. No priority change was made.",
     )
     .to_string()
 }
@@ -142,6 +163,20 @@ pub(super) fn format_renice_err_msg(loc: UiLocale, raw_err: &str) -> String {
     }
 }
 
+pub(super) fn format_renice_scope(
+    loc: UiLocale,
+    total: usize,
+    change: usize,
+    raise: usize,
+) -> String {
+    tr(loc,
+        "共 {total} 个线程，调整 {change} 个，其中 {raise} 个会提高优先级。需管理员授权。线程变化时将停止。",
+        "This adjusts {change} of {total} thread priorities, raising {raise}. Administrator approval is required. Changes to the thread list cancel this request.")
+        .replace("{total}", &total.to_string())
+        .replace("{change}", &change.to_string())
+        .replace("{raise}", &raise.to_string())
+}
+
 pub(super) fn format_renice_confirm_heading(
     loc: UiLocale,
     name: &str,
@@ -152,10 +187,10 @@ pub(super) fn format_renice_confirm_heading(
     let nice_str = format_nice_value(target_nice);
     match loc {
         UiLocale::ZhCn => {
-            format!("将进程 {safe_name} (PID {target_pid}) 设为高优先 ({nice_str})？")
+            format!("将进程 {safe_name} (PID {target_pid}) 的优先级设为 {nice_str}？")
         }
         UiLocale::EnUs => {
-            format!("Boost {safe_name} (PID {target_pid}) to high priority ({nice_str})?")
+            format!("Set the priority of {safe_name} (PID {target_pid}) to {nice_str}?")
         }
     }
 }

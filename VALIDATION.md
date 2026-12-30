@@ -23,7 +23,8 @@ NiriDesk 采用多层确定性验证门禁，所有检查均可在不干扰宿�
 
 Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix 图形连接和单独的无激活总线，检查两种编码、服务注册、托盘、通知和退出清理。即使没有继承显示也运行这些测试。Wayland 图层和虚拟输入另按第 2 节验证。
 
-- 任务管理器运行 `cargo test --offline --locked -p niridesk-studio -p niridesk-sys --lib -- task_manager:: task_manager_tree:: process_tree:: process_ctrl::`。在隔离桌面用带有合成参数的测试进程观察文件打开次数。核对启动、离开页面和重新进入时的采样差异，按编号可检索，按参数不应命中。查看、收起、刷新和切页后复核参数是否已清空。 另用新建的网络命名空间、重复文件描述符和未归属套接字复验端点。检查空命令行、权限拒绝和重读前后身份替换。
+- 任务管理器运行 `cargo test --offline --locked -p niridesk-studio -p niridesk-sys --lib -- task_manager:: task_manager_tree:: process_tree:: process_ctrl::`。在隔离桌面用带有合成参数的测试进程观察文件打开次数。核对启动、离开页面和重新进入时的采样差异，按编号可检索，按参数不应命中。查看、收起、刷新和切页后复核参数是否已清空。另用新建的网络命名空间、重复文件描述符和未归属套接字复验端点。检查空命令行、权限拒绝和重读前后身份替换。
+- 调度与确认运行 `cargo test --offline --locked -p niridesk-process`。在隔离图形会话里检查临时进程退出、同号更换程序、重新建页、取消和重复点击，确认旧按钮不再生效。只在一次性系统中使用测试账户和临时进程核对授权、拒绝、进程变化与旧助手，确认回读的线程集合和优先级。 使用真实指针点击滚动后的菜单，确认提示与取消按钮均可见。核对默认回车、退出键、点外部及重开后触发旧按钮均无副作用，明确确认只发送一次。
 - 对两种语言实测平铺列表、组内分页、所有可见组同时展开、编号直达与旧按钮。分别构造同名用户服务、跨目录容器、无法读取的归属和混合进程树。仅在一次性系统上用临时账户测试进程号复用、确认期间迁移、组内成员退出与分批失败。检查已完成、已退出和未完成数量。
 - 用 `cargo test --offline --locked -p niridesk-sys -p niridesk-shell -p niridesk-stage --lib -- fdinfo:: gpu_sampler:: process_results:: process_records:: telemetry_cells::` 核对预算、坏计数、休眠、缺值和真零。检查命令面板只展示本次检索的结果。用 `cargo test --offline --locked -p niridesk-ctl actions::dispatch::tests` 核对同一失败的中英文与结构化输出。
 - 快捷键解析测试 `parses_packaged_keybindings_recursively_without_a_live_session` 用私有文件复现分布式配置。分别在普通检出及组可写归档中运行，确认归档模式不会传递给测试目录。再把一份实际引用的文件设为组可写，解析必须拒绝。
@@ -91,6 +92,8 @@ Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix �
 ---
 
 ### 私有工作目录
+
+- 用独立 0700 的运行目录复验 `cargo test --locked --offline -p niridesk-fs -p niridesk-capture --lib`。预置同名旧文件、目录及软链接，核对原件身份、内容和权限，正常退出后不留下本次测试目录。
 
 - `cargo test --offline --locked -p niridesk-fs --lib transaction::stage::` 核对原目录挪走、父目录改成链接、同名同内容替换、输入夹入未知项、清理时新增文件和恢复时原名已被占用。正常结束应清空工作目录。冲突时停止，恢复仅使用无覆盖改名。
 - `cargo test --offline --locked -p niridesk-sys --lib -- system_ops::stage:: aur_onboarding:: packages_and_virt::updates` 使用合成内容和替身命令。直接启动的普通子进程使用专属工作目录描述符。终端可能把命令转交已运行的进程，因此构建前先进入目录，核对实际工作目录的设备号、索引节点、所有者和权限。校验命令另需在返回时复核输入清单。

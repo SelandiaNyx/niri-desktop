@@ -12,6 +12,7 @@ use niridesk_sys::CpuTopologyInfo;
 use crate::domains::DomainCoordinator;
 use crate::runtime::StudioRuntime;
 
+pub(super) mod action;
 mod arguments;
 mod card_shell;
 pub(super) mod paging;
@@ -19,6 +20,7 @@ mod popover_actions;
 mod popover_controls;
 mod popover_inspect;
 mod process_rows;
+mod requests;
 
 #[cfg(test)]
 mod tests;

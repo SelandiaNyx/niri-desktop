@@ -17,6 +17,9 @@ name = "niridesk-scheduler"
 path = "src/main.rs"
 
 [dependencies]
+# Already locked by the workspace. Bind review to task identities without
+# passing a very long list of thread IDs through the authorization prompt.
+blake2 = { version = "=0.10.6", default-features = false }
 libc = { workspace = true }
 niridesk-fs = { workspace = true }
 rustix = { workspace = true, features = ["process", "thread", "time"] }

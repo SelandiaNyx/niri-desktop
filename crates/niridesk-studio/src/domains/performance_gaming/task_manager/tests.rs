@@ -147,8 +147,8 @@ fn assert_clean_ui_copy(loc: UiLocale, text: &str) {
                 tr(loc, "进程优先级预设", "Process Priority Presets"),
                 tr(
                     loc,
-                    "降低优先级（+10 / +19）即时生效；提升至 -5 需管理员授权。",
-                    "Lowering priority (+10 / +19) applies immediately; -5 requires Polkit.",
+                    "会先检查每个线程。提高优先级或设为负值时，需要先确认并授权。",
+                    "Each thread is checked first. Raising priority or setting a negative value requires confirmation and authorization.",
                 ),
                 tr(loc, "即时 CPU 绑核", "Live CPU Core Affinity"),
                 tr(loc, "进程状态控制", "Process State Control"),

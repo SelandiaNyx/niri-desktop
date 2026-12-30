@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct PrivateChild(Child);
+pub(crate) struct PrivateChild(Child);
 
 impl Drop for PrivateChild {
     fn drop(&mut self) {
@@ -24,7 +24,7 @@ impl Drop for PrivateChild {
 }
 
 impl PrivateChild {
-    fn spawn(wait_for_exec: bool) -> Self {
+    pub(crate) fn spawn(wait_for_exec: bool) -> Self {
         let mut cmd = if wait_for_exec {
             let mut cmd = Command::new("/usr/bin/bash");
             cmd.args([
@@ -49,7 +49,7 @@ impl PrivateChild {
         )
     }
 
-    fn target(&self) -> ProcessTarget {
+    pub(crate) fn target(&self) -> ProcessTarget {
         ProcessTarget::observe(self.0.id() as i32).unwrap()
     }
 
@@ -81,7 +81,10 @@ fn binding_a_snapshot_requires_its_original_pid_start_ticks_and_credentials() {
     let root = std::path::PathBuf::from(format!("/proc/{pid}"));
     let stat = read_proc(&root.join("stat")).unwrap();
     let status = read_proc(&root.join("status")).unwrap();
-    assert_eq!(ProcessTarget::from_stat_sample(pid, &stat, &status).unwrap(), expected);
+    assert_eq!(
+        ProcessTarget::from_stat_sample(pid, &stat, &status).unwrap(),
+        expected
+    );
     let (head, tail) = stat.rsplit_once(") ").unwrap();
     let mut fields = tail.split_ascii_whitespace().collect::<Vec<_>>();
     let stale = (expected.start_ticks ^ 1).to_string();
@@ -238,10 +241,32 @@ fn affinity_reads_back_and_renice_preflights_authorization_without_prompt() {
         assert_eq!(sched_getaffinity(id).unwrap(), before);
     }
     let request = PriorityRequest::new(t, 19).unwrap();
-    assert_eq!(request.try_unprivileged().unwrap().updated, 1);
+    let stale = PriorityRequest::new(t, -5).unwrap().preflight().unwrap();
+    let old = getpriority_process(id).unwrap();
+    assert_eq!(
+        request.try_unprivileged().unwrap().updated,
+        usize::from(old != 19)
+    );
+    if old != 19 {
+        assert!(matches!(
+            stale.authorization_args(),
+            Err(TargetError::Changed)
+        ));
+    }
+    let no_op = request.preflight().unwrap();
+    assert_eq!(no_op.changed_count(), 0);
+    assert!(!no_op.requires_authorization());
+    assert!(matches!(
+        no_op.authorization_args(),
+        Err(TargetError::Invalid)
+    ));
     assert_eq!(getpriority_process(id).unwrap(), 19);
-    for nice in [0, -1, -20] {
+    for nice in [10, 0, -1, -20] {
         let req = PriorityRequest::new(t, nice).unwrap();
+        let review = req.preflight().unwrap();
+        assert!(review.requires_authorization());
+        assert_eq!((review.thread_count(), review.raised_count()), (1, 1));
+        assert_eq!(review.authorization_args().unwrap().len(), 9);
         assert!(matches!(
             req.try_unprivileged(),
             Err(TargetError::ElevationRequired)

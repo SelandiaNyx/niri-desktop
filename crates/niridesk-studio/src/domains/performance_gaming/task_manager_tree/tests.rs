@@ -66,8 +66,7 @@ fn grouped_task_manager_copy_and_role_labels_pass_strict_single_language_audit()
         );
 
         let op_msg = format_group_op_result(
-            "已发送整组退出信号",
-            "Sent group termination signal",
+            tr(loc, "结束整组", "End Group"),
             &summary,
             loc,
         );
@@ -89,7 +88,6 @@ fn grouped_task_manager_copy_and_role_labels_pass_strict_single_language_audit()
             tr(loc, "整组暂停", "Pause Group"),
             tr(loc, "整组恢复", "Resume Group"),
             tr(loc, "整组强制终止", "Force Kill Group"),
-            tr(loc, "强制终止整组", "Force Kill Group"),
             tr(
                 loc,
                 "展开或折叠该应用组内的子进程树",
@@ -102,18 +100,8 @@ fn grouped_task_manager_copy_and_role_labels_pass_strict_single_language_audit()
             ),
             tr(
                 loc,
-                "将向该应用组内所有当前用户所属进程发送安全退出信号，未保存的数据可能会丢失。",
-                "This sends a graceful termination signal to every user-owned process in the group; unsaved work may be lost.",
-            ),
-            tr(
-                loc,
-                "该组内无可由当前用户直接控制的进程，仅开放只读统计。",
-                "No user-controllable processes in this group; read-only summary only.",
-            ),
-            tr(
-                loc,
-                "将立即强制结束组内所有当前用户进程，未保存的数据会直接丢失。",
-                "Immediately kills all user-owned processes in this group without cleanup; unsaved work will be lost.",
+                "无法确认整组进程可以安全控制。展开列表可逐个查看和管理。",
+                "This group cannot be controlled safely. Expand it to inspect and manage individual processes.",
             ),
             tr(
                 loc,
@@ -378,75 +366,41 @@ fn format_group_mem_tooltip_covers_all_branches_and_saturation_bounds() {
 }
 
 #[test]
-fn format_group_op_result_covers_all_summary_branches_and_flags_overflow() {
-    let clean = GroupOpSummary {
-        requested: 0,
-        succeeded: 0,
-        already_exited: 0,
-        skipped_protected: 0,
-        failed: 0,
-        first_error: None,
-    };
-    let zh_clean = format_group_op_result("已暂停", "Paused", &clean, UiLocale::ZhCn);
-    let en_clean = format_group_op_result("已暂停", "Paused", &clean, UiLocale::EnUs);
-    assert_eq!(zh_clean, "已暂停：已处理 0 个进程。");
-    assert_eq!(en_clean, "Paused: handled 0 processes.");
-
-    let mixed_cases = [
-        (2, 3, 1, 0, "已处理 5 个进程（跳过受保护 1，失败 0）", "handled 5 processes (skipped protected 1, failed 0)"),
-        (1, 0, 0, 4, "已处理 1 个进程（跳过受保护 0，失败 4）", "handled 1 processes (skipped protected 0, failed 4)"),
-        (4, 2, 3, 5, "已处理 6 个进程（跳过受保护 3，失败 5）", "handled 6 processes (skipped protected 3, failed 5)"),
-    ];
-    for (succeeded, already_exited, skipped_protected, failed, zh_exp, en_exp) in mixed_cases {
-        let s = GroupOpSummary {
-            requested: succeeded + already_exited + skipped_protected + failed,
-            succeeded,
-            already_exited,
-            skipped_protected,
-            failed,
-            first_error: Some("EPERM".into()),
+fn group_results_distinguish_accepted_exited_protected_and_failed() {
+    for (total, ok, gone, protected, failed) in [
+        (0, 0, 0, 0, 0),
+        (2, 2, 0, 0, 0),
+        (3, 0, 3, 0, 0),
+        (6, 2, 3, 1, 0),
+        (5, 1, 0, 0, 4),
+        (14, 4, 2, 3, 5),
+        (usize::MAX, usize::MAX, 1, 0, 0),
+        (usize::MAX, usize::MAX, usize::MAX, usize::MAX, usize::MAX),
+    ] {
+        let summary = GroupOpSummary {
+            requested: total, succeeded: ok, already_exited: gone, skipped_protected: protected,
+            failed, first_error: Some("/private/diagnostic".into()),
         };
-        let zh = format_group_op_result("已终止", "Terminated", &s, UiLocale::ZhCn);
-        let en = format_group_op_result("已终止", "Terminated", &s, UiLocale::EnUs);
-        assert!(zh.contains(zh_exp), "unexpected zh msg: {zh:?}");
-        assert!(en.contains(en_exp), "unexpected en msg: {en:?}");
+        let zh = format_group_op_result("整组暂停", &summary, UiLocale::ZhCn);
+        let en = format_group_op_result("Pause Group", &summary, UiLocale::EnUs);
+        assert!(zh.starts_with(&format!("整组暂停 · 选中 {total} · 成功 {ok}")));
+        assert!(en.starts_with(&format!("Pause Group · Selected {total} · Succeeded {ok}")));
+        if gone != 0 || protected != 0 || failed != 0 {
+            assert!(zh.ends_with(&format!("已退出 {gone} · 受保护 {protected} · 失败 {failed}")));
+            assert!(en.ends_with(&format!("Already exited {gone} · Protected {protected} · Failed {failed}")));
+        }
+        assert!(!zh.contains("diagnostic") && !en.contains("diagnostic"));
         assert_eq!(validate_single_language_copy(UiLocale::ZhCn, &zh), Ok(()));
         assert_eq!(validate_single_language_copy(UiLocale::EnUs, &en), Ok(()));
     }
+}
 
-    // Exact `usize::MAX` boundary and saturating overflow guard (must never panic).
-    let max_str = usize::MAX.to_string();
-    let near_max = GroupOpSummary {
-        requested: usize::MAX,
-        succeeded: usize::MAX,
-        already_exited: 0,
-        skipped_protected: 0,
-        failed: 0,
-        first_error: None,
-    };
-    let max_en = format_group_op_result("已终止", "Terminated", &near_max, UiLocale::EnUs);
-    assert!(max_en.contains(&max_str));
-
-    let overflowing_cases = [
-        (usize::MAX, 1, 0, 0),
-        (usize::MAX, usize::MAX, usize::MAX, usize::MAX),
-    ];
-    for (succeeded, already_exited, skipped_protected, failed) in overflowing_cases {
-        let s = GroupOpSummary {
-            requested: usize::MAX,
-            succeeded,
-            already_exited,
-            skipped_protected,
-            failed,
-            first_error: None,
-        };
-        let zh = format_group_op_result("已终止", "Terminated", &s, UiLocale::ZhCn);
-        let en = format_group_op_result("已终止", "Terminated", &s, UiLocale::EnUs);
-        assert!(zh.contains(&format!("已处理 {max_str} 个进程")), "unexpected zh: {zh:?}");
-        assert!(en.contains(&format!("handled {max_str} processes")), "unexpected en: {en:?}");
-        assert_eq!(validate_single_language_copy(UiLocale::ZhCn, &zh), Ok(()));
-        assert_eq!(validate_single_language_copy(UiLocale::EnUs, &en), Ok(()));
-    }
+#[test]
+fn group_prompts_have_a_safe_name_and_distinct_identity() {
+    let mut group = make_group("id", "aa\nbb\u{202E}cc", 1.0, 2, 3);
+    assert_eq!(super::formatters::group_name(&group), "aa bbcc");
+    group.display_name = "\u{202E}\n".into();
+    assert_eq!(super::formatters::group_name(&group), format!("PID {}", group.leader_pid));
 }
 
 #[test]

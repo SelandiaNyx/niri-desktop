@@ -36,10 +36,9 @@ pub(super) fn wire_affinity_actions(
             let env_i = env_c.clone();
 
             btn.connect_clicked(move |_| {
-                if env_i.rt.read_only_mode || env_i.op_busy.replace(true) {
+                let Some(action) = env_i.begin() else {
                     return;
-                }
-                (env_i.set_controls_sensitive)(false);
+                };
 
                 let cpus_bg = cpus.clone();
                 let lbl_fin = lbl_c.clone();
@@ -52,8 +51,7 @@ pub(super) fn wire_affinity_actions(
                     &env_i.rt,
                     process_job(loc, move || target.set_affinity(&cpus_bg).map(|change| change.updated)),
                     move |res| {
-                        env_fin.op_busy.set(false);
-                        (env_fin.set_controls_sensitive)(true);
+                        drop(action);
                         match res {
                             Ok(threads_ok) => {
                                 env_fin.dirty_flag.set(true);
@@ -63,7 +61,7 @@ pub(super) fn wire_affinity_actions(
                             }
                             Err(err) => {
                                 let msg = format_affinity_err_msg(loc, &err);
-                                env_fin.publish_feedback(&msg, false);
+                                env_fin.publish_feedback(&msg, true);
                             }
                         }
                     },

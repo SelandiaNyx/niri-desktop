@@ -4,9 +4,9 @@ use std::fs;
 use std::io::Cursor;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use niridesk_fs::transaction::PrivateStage;
 use niridesk_wayland::{CapturedFrame, OutputTransform, ShmPixelFormat};
 
 use super::clipboard_ocr::{
@@ -18,34 +18,6 @@ use super::*;
 use crate::cli::SaveTarget;
 use crate::error::CaptureError;
 use crate::sanitize::BIDI_ALL_17;
-
-static TEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory scoped by `PID + AtomicU64` so cleanup runs even on assertion panic.
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(stem: &str) -> Self {
-        let seq = TEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-capture-{stem}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp test dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 /// Canonical 18 non-ASCII, non-control Unicode whitespace scalars (`char::is_whitespace`).
 const UNICODE_WS_18: [char; 18] = [
@@ -153,7 +125,7 @@ fn png_round_trip_and_atomic_write_preserve_exact_pixels() {
     let off = stride + 3 * 4;
     assert_eq!(&data[off..off + 4], &[220, 210, 200, 255]);
 
-    let dir = TempDirGuard::new("atomic");
+    let dir = PrivateStage::in_runtime("capture-atomic").unwrap();
     let target = dir.path().join("shot.png");
     write_bytes_atomic(&target, &png_bytes).unwrap();
     assert_eq!(fs::read(&target).unwrap(), png_bytes);
@@ -176,7 +148,7 @@ fn write_bytes_atomic_rejects_empty_path_and_handles_concurrent_writes() {
     let err = write_bytes_atomic(Path::new(""), b"x").expect_err("empty path must fail");
     assert!(matches!(err, CaptureError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidInput));
 
-    let dir = TempDirGuard::new("atomic-concurrent");
+    let dir = PrivateStage::in_runtime("capture-atomic-concurrent").unwrap();
     let target = dir.path().join("race.png");
     std::thread::scope(|s| {
         for i in 0..8_u8 {
@@ -215,7 +187,7 @@ fn png_and_pixbuf_decoders_reject_invalid_headers_and_zero_dimensions() {
     assert!(png_bytes_to_surface(b"not-a-png").is_err());
     assert!(png_bytes_to_surface(b"").is_err());
 
-    let dir = TempDirGuard::new("pgm-bomb");
+    let dir = PrivateStage::in_runtime("capture-pgm-bomb").unwrap();
     let pgm_path = dir.path().join("bomb.pgm");
     fs::write(&pgm_path, b"P5\n20000 20000\n255\n\x00").unwrap();
     let pgm_err = load_image_file_to_surface(&pgm_path).expect_err("20000x20000 PGM must fail");
@@ -227,7 +199,7 @@ fn png_and_pixbuf_decoders_reject_invalid_headers_and_zero_dimensions() {
 
 #[test]
 fn load_image_file_to_surface_decodes_1_channel_grayscale_pgm_without_oob_panic() {
-    let dir = TempDirGuard::new("pgm-gray");
+    let dir = PrivateStage::in_runtime("capture-pgm-gray").unwrap();
     let pgm_path = dir.path().join("gray.pgm");
     fs::write(&pgm_path, b"P5\n2 2\n255\n\x10\x80\xc0\xff").unwrap();
     let mut surf = load_image_file_to_surface(&pgm_path).expect("1-channel PGM must decode");
@@ -257,7 +229,7 @@ fn path_resolution_timestamp_and_save_target_edges() {
     let file_target = PathBuf::from("custom-shot.png");
     assert_eq!(resolve_save_path(&SaveTarget::Path(file_target.clone())), Some(file_target));
 
-    let dir = TempDirGuard::new("save-target");
+    let dir = PrivateStage::in_runtime("capture-save-target").unwrap();
     let first = unique_screenshot_path(dir.path());
     assert!(first.file_name().unwrap().to_string_lossy().starts_with("Screenshot_"));
     fs::write(&first, b"exists").unwrap();
@@ -279,7 +251,10 @@ fn private_runtime_or_temp_dir_enforces_0700_and_rejects_traversal() {
     assert!(root_meta.is_dir() && !root_meta.file_type().is_symlink());
     assert_eq!(root_meta.permissions().mode() & 0o077, 0);
 
-    let dir = private_runtime_or_temp_dir("capture-unit-check").unwrap();
+    let fixture = PrivateStage::in_runtime("capture-output").unwrap();
+    let name = fixture.path().file_name().unwrap().to_str().unwrap();
+    let dir = private_runtime_or_temp_dir(&format!("{name}/capture-unit-check")).unwrap();
+    assert_eq!(dir.parent(), Some(fixture.path()));
     let meta = fs::symlink_metadata(&dir).unwrap();
     assert!(meta.is_dir() && !meta.file_type().is_symlink());
     // SAFETY: `libc::geteuid()` is infallible and thread-safe.
@@ -288,12 +263,11 @@ fn private_runtime_or_temp_dir_enforces_0700_and_rejects_traversal() {
     assert!(private_runtime_or_temp_dir("../escape").is_err());
     assert!(private_runtime_or_temp_dir("sub/../escape").is_err());
     assert!(private_runtime_or_temp_dir("bad\0name").is_err());
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn read_bytes_bounded_rejects_symlinks_dirs_and_exact_size_boundaries() {
-    let dir = TempDirGuard::new("bounded");
+    let dir = PrivateStage::in_runtime("capture-bounded").unwrap();
     let empty = dir.path().join("empty.bin");
     fs::write(&empty, b"").unwrap();
     let regular = dir.path().join("small.bin");
@@ -417,7 +391,7 @@ fn abs_env_and_path_resolution_reject_raw_cur_and_parent_dot_segments() {
         assert!(is_safe_abs_env_path(OsStr::new(ok)), "expected accept for {ok:?}");
     }
 
-    let tmp = TempDirGuard::new("path-dot");
+    let tmp = PrivateStage::in_runtime("capture-path-dot").unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
     let exe = bin_dir.join("mocktool");

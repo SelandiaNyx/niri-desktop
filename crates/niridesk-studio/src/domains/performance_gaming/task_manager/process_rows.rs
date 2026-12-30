@@ -9,15 +9,15 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::{ProcessEntry, UserSignal};
 
 use crate::domains::process_actions::process_job;
-use super::popover_controls::build_process_manage_popover;
+use super::popover_controls::attach_process_manage_popover;
 use super::{
     paging::FLAT_ROWS, ProcScopeFilter, ProcSortMode, ProcessRowContext, ProcessViewOptions, TaskSnapshot,
 };
 use crate::domains::{
-    app_icon_widget, clear_box_children, configure_ellipsize, confirm_destructive, score_search_match,
+    app_icon_widget, clear_box_children, configure_ellipsize, score_search_match,
     set_pointer,
 };
-use crate::i18n_helpers::{format_bytes_compact, localize_process_label};
+use crate::i18n_helpers::format_bytes_compact;
 
 
 pub(in crate::domains::performance_gaming) fn format_mem_badge_tooltip(proc: &ProcessEntry, locale: UiLocale) -> String {
@@ -214,6 +214,27 @@ pub(super) fn populate_process_rows(
     }
 }
 
+/// Use the same bounded title in rows, menus and all confirmation
+/// headings. Reserve room for both the executable and the child role,
+/// even if the desktop name is unusually long. Arguments never enter it.
+fn process_title(name: &str, app: Option<&str>, role: Option<&str>, pid: i32) -> String {
+    use crate::domains::sanitize::sanitize_single_line;
+    let name = sanitize_single_line(name, 24);
+    let app = app.map(|s| sanitize_single_line(s, 28)).filter(|s| !s.is_empty());
+    let base = match app {
+        Some(app) if !name.is_empty() && !app.eq_ignore_ascii_case(&name) => {
+            format!("{app} ({name})")
+        }
+        Some(app) => app,
+        None if !name.is_empty() => name,
+        None => format!("PID {pid}"),
+    };
+    match role.map(|s| sanitize_single_line(s, 20)).filter(|s| !s.is_empty()) {
+        Some(role) => format!("{base} · {role}"),
+        None => base,
+    }
+}
+
 /// Build a single process row (used for flat mode, single-process groups, and indented tree
 /// children inside multi-process groups) sharing the exact same Manage popover and Terminate flow.
 pub(in crate::domains::performance_gaming) fn build_process_row_widget(
@@ -246,18 +267,7 @@ pub(in crate::domains::performance_gaming) fn build_process_row_widget(
     );
     row.append(&icon_w);
 
-    let base_title = match friendly {
-        Some(app_title) if !app_title.eq_ignore_ascii_case(proc.name.trim()) => {
-            format!("{app_title} ({})", proc.name.trim())
-        }
-        Some(app_title) => app_title.to_string(),
-        None if !proc.name.trim().is_empty() => proc.name.trim().to_owned(),
-        None => format!("PID {}", proc.pid),
-    };
-    let title_text = match role_tag {
-        Some(role) if is_child => format!("{base_title} · {role}"),
-        _ => base_title,
-    };
+    let title_text = process_title(&proc.name, friendly, role_tag.filter(|_| is_child), proc.pid);
 
     let info_col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
     info_col.add_css_class("nd-user-content");
@@ -310,7 +320,7 @@ pub(in crate::domains::performance_gaming) fn build_process_row_widget(
         .valign(gtk4::Align::Center)
         .build();
     inspect_btn.add_css_class("nd-cpu-menu");
-    if ctx.rt.read_only_mode {
+    if ctx.rt.read_only_mode || ctx.rt.gallery {
         inspect_btn.set_sensitive(false);
         inspect_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
     } else {
@@ -331,18 +341,21 @@ pub(in crate::domains::performance_gaming) fn build_process_row_widget(
         let proc_owned = proc.clone();
         let observation = ctx.observations.get(&proc.pid).copied();
         let icon_owned = icon_spec.map(ToOwned::to_owned);
-        let title_owned = title_text;
+        let title_owned = title_text.clone();
         let topo_c = Rc::clone(ctx.cpu_topo);
         let rt_c = ctx.rt.clone();
-        let st_c = ctx.status_lbl.clone();
+        let st_c = ctx.status_lbl.downgrade();
         let coord_c = ctx.coord.clone();
+        let generation = coord_c.generation();
         let ref_slot_c = ctx.refresh_slot.clone();
         let ren_slot_c = ctx.render_slot.clone();
         let pop_cnt_c = Rc::clone(ctx.active_popovers);
         let pend_c = Rc::clone(ctx.pending_render);
 
         inspect_btn.set_create_popup_func(move |mb| {
-            let pop = build_process_manage_popover(
+            let Some(status) = st_c.upgrade() else { return };
+            if coord_c.generation() != generation { return; }
+            attach_process_manage_popover(
                 mb,
                 &proc_owned,
                 observation,
@@ -351,7 +364,7 @@ pub(in crate::domains::performance_gaming) fn build_process_row_widget(
                 is_user_controllable,
                 &topo_c,
                 &rt_c,
-                &st_c,
+                &status,
                 &coord_c,
                 &ref_slot_c,
                 &ren_slot_c,
@@ -359,12 +372,11 @@ pub(in crate::domains::performance_gaming) fn build_process_row_widget(
                 &pend_c,
                 locale,
             );
-            mb.set_popover(Some(&pop));
         });
     }
     row.append(&inspect_btn);
 
-    let can_kill = !ctx.rt.read_only_mode && is_user_controllable;
+    let can_kill = !ctx.rt.read_only_mode && !ctx.rt.gallery && is_user_controllable;
     let kill_btn = gtk4::Button::with_label(if is_child {
         tr(locale, "结束", "End")
     } else {
@@ -372,77 +384,73 @@ pub(in crate::domains::performance_gaming) fn build_process_row_widget(
     });
     kill_btn.add_css_class("nd-action-danger");
     kill_btn.set_sensitive(can_kill);
-    if ctx.rt.read_only_mode {
+    if ctx.rt.read_only_mode || ctx.rt.gallery {
         kill_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
     } else if can_kill && let Some(target) = proc.target {
         set_pointer(&kill_btn);
         let target_pid = proc.pid;
-        let disp_name = localize_process_label(&proc.name, "", target_pid, locale);
-        let rt_c = ctx.rt.clone();
-        let st_c = ctx.status_lbl.clone();
-        let coord_c = ctx.coord.clone();
-        let slot_c = ctx.refresh_slot.clone();
-        kill_btn.connect_clicked(move |btn| {
-            if rt_c.read_only_mode {
-                return;
-            }
+        let disp_name = title_text;
+        let rt = ctx.rt.clone();
+        let status = ctx.status_lbl.downgrade();
+        let coord = ctx.coord.clone();
+        let slot = ctx.refresh_slot.clone();
+        super::action::bind_row(ctx, &kill_btn, move |action| {
             let heading = match locale {
                 UiLocale::ZhCn => format!("结束进程 {disp_name} (PID {target_pid})？"),
                 UiLocale::EnUs => format!("Terminate {disp_name} (PID {target_pid})?"),
             };
-            let body = tr(
-                locale,
-                "将向该用户进程发送终止信号，未保存的数据可能会丢失。",
-                "This sends a termination signal. Unsaved work may be lost.",
-            );
-            let accept = tr(locale, "结束进程", "Terminate");
-            let btn_confirm = btn.clone();
-            let rt_bg = rt_c.clone();
-            let st_done = st_c.clone();
-            let coord_done = coord_c.clone();
-            let slot_done = slot_c.clone();
-            confirm_destructive(Some(btn), &heading, body, accept, move || {
-                btn_confirm.set_sensitive(false);
-                let btn_fin = btn_confirm.clone();
-                let st_fin = st_done.clone();
-                let coord_fin = coord_done.clone();
-                let slot_fin = slot_done.clone();
-                coord_done.spawn_scoped(
-                    &rt_bg,
-                    process_job(locale, move || target.signal(UserSignal::Terminate)),
-                    move |res| match res {
-                        Ok(()) => {
-                            let msg = match locale {
-                                UiLocale::ZhCn => {
-                                    format!("已向进程 PID {target_pid} 发送退出信号。")
-                                }
-                                UiLocale::EnUs => {
-                                    format!("Sent termination signal to PID {target_pid}.")
-                                }
+            let rt = rt.clone();
+            let status = status.clone();
+            let coord = coord.clone();
+            let slot = slot.clone();
+            action.confirm(
+                &heading,
+                tr(locale,
+                    "将向该用户进程发送终止信号，未保存的数据可能会丢失。",
+                    "This sends a termination signal. Unsaved work may be lost."),
+                tr(locale, "结束进程", "Terminate"),
+                move |action| {
+                    let complete = coord.clone();
+                    coord.spawn_scoped(
+                        &rt,
+                        process_job(locale, move || target.signal(UserSignal::Terminate)),
+                        move |result| {
+                            drop(action);
+                            let message = match (result, locale) {
+                                (Ok(()), UiLocale::ZhCn) => format!("已向进程 PID {target_pid} 发送退出信号。"),
+                                (Ok(()), UiLocale::EnUs) => format!("Sent termination signal to PID {target_pid}."),
+                                (Err(error), UiLocale::ZhCn) => format!("结束进程失败：{error}"),
+                                (Err(error), UiLocale::EnUs) => format!("Failed terminating process: {error}"),
                             };
-                            st_fin.set_text(&msg);
-                            coord_fin.toast(&msg);
-                            if let Some(rc) = slot_fin.upgrade()
-                                && let Some(ref f) = *rc.borrow()
-                            {
-                                f();
+                            if let Some(label) = status.upgrade() {
+                                label.set_text(&message);
                             }
-                        }
-                        Err(err) => {
-                            btn_fin.set_sensitive(true);
-                            let msg = match locale {
-                                UiLocale::ZhCn => format!("结束进程失败：{err}"),
-                                UiLocale::EnUs => format!("Failed terminating process: {err}"),
-                            };
-                            st_fin.set_text(&msg);
-                            coord_fin.toast(&msg);
-                        }
-                    },
-                );
-            });
+                            complete.toast(&message);
+                            if let Some(callback) = slot.upgrade().and_then(|s| s.borrow().clone()) {
+                                callback();
+                            }
+                        },
+                    );
+                },
+            );
         });
     }
     row.append(&kill_btn);
 
     row
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::process_title;
+
+    #[test]
+    fn menu_title_reserves_space_for_identity_and_role() {
+        let app = "same".repeat(70);
+        let title = process_title("worker\u{202e}", Some(&app), Some("Renderer / Tab"), 7);
+        assert!(title.ends_with(" (worker) · Renderer / Tab"));
+        assert!(title.chars().count() <= 80);
+        assert_eq!(process_title("name", Some("Name"), None, 7), "Name");
+        assert_eq!(process_title("\u{200b}\n", Some("\t"), Some("\u{202e}"), 7), "PID 7");
+    }
 }

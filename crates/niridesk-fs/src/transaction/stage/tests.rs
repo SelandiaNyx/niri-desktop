@@ -34,6 +34,24 @@ fn open(path: &Path) -> Directory {
 }
 
 #[test]
+fn runtime_label_never_adopts_an_existing_directory() {
+    let first = PrivateStage::in_runtime("fixture").unwrap();
+    let label = first.path().file_name().unwrap().to_str().unwrap();
+    fs::write(first.path().join("keep"), b"other job").unwrap();
+    let second = PrivateStage::in_runtime(label).unwrap();
+    let child = second.path().to_owned();
+    assert_ne!(child, first.path());
+    assert_eq!(child.parent(), first.path().parent());
+    assert_eq!(child.metadata().unwrap().mode() & 0o7777, 0o700);
+    drop(second);
+    assert!(!child.exists());
+    assert_eq!(fs::read(first.path().join("keep")).unwrap(), b"other job");
+    for invalid in ["", "..", "../escape", "x/y", "x\0y"] {
+        assert!(PrivateStage::in_runtime(invalid).is_err());
+    }
+}
+
+#[test]
 fn unique_empty_and_nested_trees_disappear_without_opening_special_files() {
     let base = Scratch::new();
     let mut a = base.stage();

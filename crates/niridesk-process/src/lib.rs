@@ -9,7 +9,10 @@ mod threads;
 pub mod waydroid;
 
 pub use identity::{ProcessTarget, UserSignal, stat_counters};
-pub use priority::{AUTH_TIMEOUT_MS, PriorityRequest, run_authorized_priority};
+pub use priority::{
+    AUTH_TIMEOUT_MS, PRIORITY_PROTOCOL_PROBE, PriorityRequest, PriorityReview,
+    run_authorized_priority,
+};
 pub use threads::ThreadChange;
 
 use rustix::io::Errno;

@@ -88,6 +88,9 @@ pub struct StudioRuntime {
     pub(crate) hostname_history: Rc<identity::HostHistory>,
     pub(crate) time_sync_history: Rc<identity::ClockHistory>,
     pub(crate) maintenance_history: [Rc<identity::MaintenanceHistory>; 2],
+    // One task mutation or confirmation in this window, including menus
+    // reopened while a previous authorization or signal is still running.
+    pub(crate) task_action_busy: Rc<std::cell::Cell<bool>>,
     pub(crate) timezone_changing: Rc<std::cell::Cell<bool>>,
     pub(crate) timezone_undo: Rc<RefCell<Option<(niridesk_sys::SystemTimezone, String)>>>,
     pub(super) services: Arc<StudioServices>,
@@ -125,6 +128,7 @@ impl PreparedStudio {
             hostname_history: Rc::default(),
             time_sync_history: Rc::default(),
             maintenance_history: Default::default(),
+            task_action_busy: Rc::default(),
             timezone_changing: Rc::default(),
             timezone_undo: Rc::default(),
             applications,

@@ -3,7 +3,7 @@
 //! can run per popover, and a burst of refreshes queues one final read.
 //! Process identity checks and all procfs reads live on the blocking pool.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -12,6 +12,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::process_ctrl::{ProcessInspection, ProcessObservation, TargetError};
 
+use super::super::requests::{Completion, Requests};
 use super::PopoverInspectWidgets;
 use super::resources_ui::{ResourceTargets, apply_process_resources};
 use crate::domains::{BadgeKind, DomainCoordinator, set_badge_state};
@@ -21,48 +22,6 @@ use details::DetailTargets;
 mod details;
 #[cfg(test)]
 mod tests;
-
-#[derive(Default)]
-struct Requests {
-    busy: Cell<bool>,
-    pending: Cell<bool>,
-    serial: Cell<u64>,
-}
-
-enum Completion {
-    Apply,
-    Retry,
-    Ignore,
-}
-
-impl Requests {
-    fn retire(&self) {
-        self.serial.set(self.serial.get().wrapping_add(1));
-        self.pending.set(false);
-        // A started read still occupies the lane across a quick hide/show.
-    }
-
-    fn begin(&self) -> Option<u64> {
-        self.retire();
-        if self.busy.replace(true) {
-            self.pending.set(true);
-            None
-        } else {
-            Some(self.serial.get())
-        }
-    }
-
-    fn finish(&self, serial: u64) -> Completion {
-        self.busy.set(false);
-        if self.pending.replace(false) {
-            Completion::Retry
-        } else if self.serial.get() == serial {
-            Completion::Apply
-        } else {
-            Completion::Ignore
-        }
-    }
-}
 
 struct Loader {
     rt: StudioRuntime,

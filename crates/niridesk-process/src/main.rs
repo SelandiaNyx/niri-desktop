@@ -4,18 +4,27 @@
 //! The privileged entry never reads stdin, user config or a user-supplied path.
 //! The separate unprivileged worker accepts only its parent's private socket.
 
-use niridesk_process::{TargetError, run_authorized_priority, waydroid};
+use niridesk_process::{PRIORITY_PROTOCOL_PROBE, TargetError, run_authorized_priority, waydroid};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args = std::env::args_os()
         .skip(1)
-        .take(9)
+        // A valid priority request has nine fields. Read one extra to
+        // reject trailing data without accepting unbounded input.
+        .take(10)
         .map(|s| s.into_string().ok())
         .collect::<Option<Vec<_>>>();
     let Some(args) = args else {
         return ExitCode::from(2);
     };
+    if args.as_slice() == [PRIORITY_PROTOCOL_PROBE] {
+        return ExitCode::SUCCESS;
+    }
+    if args.first().is_some_and(|v| v == "nice-v1") {
+        // A v1 client did not commit to a specific thread set.
+        return ExitCode::from(7);
+    }
     let result = if args.as_slice() == ["--self-test"] {
         // Exercise refusal only, including when invoked by a package builder as root.
         return if run_authorized_priority(&[]).is_err() && waydroid::run_authorized(&[]).is_err() {

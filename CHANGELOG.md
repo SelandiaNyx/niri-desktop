@@ -21,6 +21,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 - Pin the rail to a stable display by default. Each display now uses its own click targets, scale and frame callbacks. Reconnecting a monitor preserves the Stage session.
 - Keep a newer wallpaper when an earlier handoff arrives late. Silent audio no longer wakes the rail on a timer. Mixed-scale displays share cached labels without clearing the texture on each switch.
 
+### Task manager
+
+- Clear argument previews when the process exits and mark truncated text. Invalidate pending actions when the task list is rebuilt or the popover closes.
+- Review the original group members before pausing or stopping them. The prompt opens at the top of the menu with Cancel focused. Reopening the menu requires a fresh decision.
+- Review the threads and priority changes before requesting authorization. Update the system-installed scheduler helper together with Studio. Older helpers cannot apply a reviewed priority change.
+
 ### Studio search
 
 - Find installed apps, login items, packages, services, processes and configuration files from Quick Jump in either language. Ctrl+F follows the active page.

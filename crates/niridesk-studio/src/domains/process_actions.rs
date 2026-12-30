@@ -97,15 +97,25 @@ pub(crate) fn priority_issue(loc: UiLocale, issue: &PriorityError) -> &'static s
             "系统优先级组件不可用，仍可降低优先级。",
             "The system priority helper is unavailable. You can still lower priority.",
         ),
+        PriorityError::IncompatibleHelper => tr(
+            loc,
+            "优先级组件版本不一致。请将控制中心和系统助手升级至同一版本。",
+            "Priority support is out of date. Update Studio and the system helper together.",
+        ),
         PriorityError::TimedOut => tr(
             loc,
-            "授权超时，请重新选择进程。",
-            "Authorization timed out. Select the process again.",
+            "授权超时，结果尚未确认。请刷新查看线程优先级。",
+            "Authorization timed out. Refresh to check thread priorities.",
+        ),
+        PriorityError::Partial => tr(
+            loc,
+            "部分线程的优先级可能已更改，无法确认全部恢复。请刷新核对。",
+            "Some priorities may have changed. Full recovery could not be verified. Refresh to check.",
         ),
         PriorityError::Incomplete => tr(
             loc,
-            "部分线程未能恢复，请检查当前状态。",
-            "Some threads could not be restored. Check their current state.",
+            "无法确认所有线程的优先级。请刷新核对结果。",
+            "Could not verify all thread priorities. Refresh to check the result.",
         ),
         PriorityError::Failed => tr(
             loc,
