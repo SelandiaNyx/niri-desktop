@@ -402,6 +402,32 @@ pub(super) fn assert_toast_wallpaper_wireless_ipc_and_health(
         Ok(BackendCommand::FocusWindow(777))
     ));
 
+    // The read-only handshake must never authorize this normal desktop.
+    // No stress action may start even when a client skips the handshake.
+    {
+        use niridesk_ipc::{DaemonRequest, DaemonResponse, ErrorCode, MonkeyAction};
+        let probe = |action| {
+            super::ipc_dispatch::handle_ipc_request(coord, DaemonRequest::MonkeyProbe(action))
+        };
+        assert_eq!(
+            probe(MonkeyAction::ProbeSession),
+            DaemonResponse::ProbeSession { pid: std::process::id(), ephemeral: false }
+        );
+        for action in [
+            MonkeyAction::NotificationFlood { count: 1, urgency: 1 },
+            MonkeyAction::RapidSurfaceToggle { surface: ShellSurface::Clipboard, iterations: 1 },
+            MonkeyAction::ThemeCycleStep { preset_id: "test".into(), dark: true },
+            MonkeyAction::SyntheticKey { surface: ShellSurface::Launcher, keyval: 1, modifiers: 0 },
+            MonkeyAction::SyntheticPointer {
+                surface: ShellSurface::AiDrawer, x: 0.0, y: 0.0, button: None, scroll_dy: None,
+            },
+        ] {
+            assert!(matches!(
+                probe(action),
+                DaemonResponse::Error { code: ErrorCode::UnsupportedOperation, .. }
+            ));
+        }
+    }
     coord.borrow_mut().model.ephemeral = true;
 
     // 8. Verify `MonkeyAction::HealthMetrics` preserves active deferred unmaps without

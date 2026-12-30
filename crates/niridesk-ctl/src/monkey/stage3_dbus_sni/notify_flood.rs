@@ -11,105 +11,10 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use niridesk_ipc::{DaemonRequest, DaemonResponse, IpcClient, MonkeyAction, ShellSurface};
-use zbus::{Connection, Str, Variant};
+use zbus::{Str, Variant};
 
 use super::super::helpers::timed_call;
 use super::super::types::{LatencyTracker, MonkeyConfig, MonkeyHarnessError, MonkeyRng};
-
-/// Resolve an isolated D-Bus session bus address without spamming a live desktop daemon.
-pub(super) fn resolve_safe_monkey_dbus_address(explicit: Option<&str>) -> Option<String> {
-    let private_probe = std::env::var("NIRIDESK_PRIVATE_PROBE").ok();
-    let session_addr = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
-    resolve_dbus_address_from(explicit, private_probe.as_deref(), session_addr.as_deref())
-}
-
-/// Return `true` only when `addr` is a single, clean `unix:path=/...` D-Bus address whose parsed
-/// filesystem path lies under `/tmp/` or contains a path component prefixed with `niridesk-`.
-fn is_isolated_unix_dbus_address(addr: &str) -> bool {
-    let trimmed = addr.trim();
-    if trimmed.is_empty()
-        || trimmed != addr
-        || addr.contains(';')
-        || addr.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{061C}'
-                        | '\u{200B}'..='\u{200F}'
-                        | '\u{202A}'..='\u{202E}'
-                        | '\u{2060}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{FEFF}'
-                )
-        })
-    {
-        return false;
-    }
-    let Some(params) = addr.strip_prefix("unix:") else {
-        return false;
-    };
-    let mut path_val: Option<&str> = None;
-    for pair in params.split(',') {
-        let Some((key, val)) = pair.split_once('=') else {
-            return false;
-        };
-        if key.is_empty() || val.is_empty() {
-            return false;
-        }
-        if matches!(key, "abstract" | "tmpdir" | "dir") {
-            return false;
-        }
-        if key == "path" {
-            if path_val.is_some() {
-                return false;
-            }
-            path_val = Some(val);
-        }
-    }
-    let Some(path) = path_val else {
-        return false;
-    };
-    if !path.starts_with('/') || path.ends_with('/') || path.ends_with("/.") || path.contains('%') {
-        return false;
-    }
-    let fs_path = std::path::Path::new(path);
-    if fs_path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-        || fs_path.file_name().is_none()
-    {
-        return false;
-    }
-    if path.starts_with("/tmp/") && path.len() > "/tmp/".len() {
-        return true;
-    }
-    fs_path.components().any(|c| {
-        c.as_os_str()
-            .to_str()
-            .is_some_and(|s| s.starts_with("niridesk-"))
-    })
-}
-
-/// Pure isolation gate used by [`resolve_safe_monkey_dbus_address`] so unit tests can verify
-/// every allow/refuse branch without mutating process environment variables.
-pub(super) fn resolve_dbus_address_from(
-    explicit: Option<&str>,
-    private_probe: Option<&str>,
-    session_addr: Option<&str>,
-) -> Option<String> {
-    if let Some(addr) = explicit.filter(|s| !s.trim().is_empty()) {
-        return Some(addr.to_string());
-    }
-    if private_probe == Some("1") {
-        return session_addr
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string);
-    }
-    if let Some(addr) = session_addr.filter(|s| is_isolated_unix_dbus_address(s)) {
-        return Some(addr.to_string());
-    }
-    None
-}
 
 /// Pre-build a >10 KiB CJK + Emoji ZWJ + bidi-override + broken Pango markup payload.
 pub(super) fn build_toxic_notification_body() -> String {
@@ -127,11 +32,8 @@ pub(super) fn build_toxic_notification_body() -> String {
 /// types) interleaved with `CloseNotification`, DND toggles, and a mid-burst scroll probe.
 ///
 /// Returns `(dbus_sent, dbus_closed)`.
-// Retained: internal Stage 3 helper threading live D-Bus, IPC, RNG, latency, and report state.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_dbus_notification_flood(
-    conn: &Connection,
-    dbus_addr: &str,
+    services: &super::session::Services,
     notify_total: usize,
     config: &MonkeyConfig,
     client: &mut IpcClient,
@@ -139,6 +41,8 @@ pub(super) async fn run_dbus_notification_flood(
     latency: &mut LatencyTracker,
     invariants: &mut Vec<String>,
 ) -> Result<(usize, usize), MonkeyHarnessError> {
+    let conn = &services.connection;
+    let dbus_addr = &services.address;
     let big_10kb_body = build_toxic_notification_body();
     let mut active_ids: Vec<u32> = Vec::with_capacity(notify_total);
     let mut dbus_sent = 0usize;
@@ -219,7 +123,7 @@ pub(super) async fn run_dbus_notification_flood(
         let call_started = Instant::now();
         let reply = conn
             .call_method(
-                Some("org.freedesktop.Notifications"),
+                Some(services.notifications.as_str()),
                 "/org/freedesktop/Notifications",
                 Some("org.freedesktop.Notifications"),
                 "Notify",
@@ -257,7 +161,7 @@ pub(super) async fn run_dbus_notification_flood(
             let close_started = Instant::now();
             let close_res = conn
                 .call_method(
-                    Some("org.freedesktop.Notifications"),
+                    Some(services.notifications.as_str()),
                     "/org/freedesktop/Notifications",
                     Some("org.freedesktop.Notifications"),
                     "CloseNotification",

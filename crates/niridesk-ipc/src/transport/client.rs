@@ -78,6 +78,13 @@ impl IpcClient {
         })
     }
 
+    /// Kernel identity of this connection, independent of request data.
+    /// Do not reconnect by name after checking a session's identity.
+    pub fn peer_pid(&self) -> Option<u32> {
+        let pid = self.stream.peer_cred().ok()?.pid()?;
+        u32::try_from(pid).ok().filter(|n| *n > 0)
+    }
+
     /// Send a single correlated `DaemonRequest` and await its `DaemonResponse` (5s bounded timeout).
     pub async fn call(&mut self, request: DaemonRequest) -> Result<DaemonResponse, IpcError> {
         self.call_with_timeout(request, DEFAULT_CLIENT_RPC_TIMEOUT)

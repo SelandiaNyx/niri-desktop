@@ -12,6 +12,8 @@ NiriDesk 采用多层确定性验证门禁，所有检查均可在不干扰宿�
 
 ### 隔离环境与复验范围
 
+Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix 图形连接和单独的无激活总线，检查两种编码、服务注册、托盘、通知和退出清理。即使没有继承显示也运行这些测试。Wayland 图层和虚拟输入另按第 2 节验证。
+
 - 本机快照、显示与字段编辑运行 `cargo test --offline --locked -p niridesk-sys --lib -- niri:: system_ops::config_manager:: theme_publication:: workspaces_config:: desktop_appearance::`。复核同目标链接重建、父目录替换、活动引用漂移、部分完成、旧记录只读以及屏幕撤销重放。用隔离的实际 Niri 套接字验证会话改名、大小写冲突、预览后改名和撤销。
 - Studio 运行 `cargo test --offline --locked -p niridesk-studio --lib -- backup_reset:: monitors_canvas:: appearance:: named_workspaces_ui:: desktop_settings::`。另在空白主目录、隔离网络与独立用户总线内仅允许启动测试用 dconf 服务。真实设置逐项检查写入、独立进程读回、外部改写、显式默认值与撤销继承，错误总线、非持久后端与自定义配置档须安全拒绝。禁止使用日常会话做写入测试。
 
@@ -94,17 +96,20 @@ NiriDesk 采用多层确定性验证门禁，所有检查均可在不干扰宿�
 
 使用 `crates/niridesk-ctl/src/monkey/` 中的确定性随机序列覆盖 Shell 的 IPC、输入、通知、剪贴板和主题切换。报告中 `peak_operation` 与 `peak_index` 指示各阶段耗时最长的操作类型和计时位置，不包含输入内容。预热独立记录，不修改测量阈值。
 
-### 隔离执行方式（不触碰正式桌面会话）
-在独立嵌套 `niri --config niri/preview.kdl` 与私有 `dbus-daemon --session` 中启动 `niridesk-shell --ephemeral --socket <temp.sock>`，随后运行：
+### 隔离执行方式
+
+从仓库根目录以普通用户执行。需要可用的用户命名空间、私有运行目录、`bubblewrap`、`gamescope`、`niri`、`dbus-run-session`、`gdbus` 与 `jq`。这些预览工具不属于桌面运行依赖。
 
 ```bash
-niridesk-ctl --socket "$MONKEY_SOCK" monkey \
-    --seed 0x5E1A4D1A20260100 \
-    --rounds 1 \
-    --dbus-address "$PRIVATE_DBUS_ADDR" \
-    --wayland-input \
-    --report /tmp/niridesk-monkey-report.json
+cargo build --offline --locked --release -p niridesk-shell -p niridesk-ctl --bins
+cargo build --offline --locked --release -p niridesk-ctl --example monkey-properties
+./tools/check-monkey.sh --rounds 3
 ```
+
+- 脚本输出本轮 JSON，退出后清理私有目录。只接受完整五阶段、真实键盘核验、预期通知数和四个托盘项、零 GTK 与 Niri 警告及通过全部延迟、内存和描述符门槛的结果。
+- [独立命名空间](https://github.com/containers/bubblewrap/blob/main/README.md)内只有只读程序与预览配置。临时家目录、无激活目录的两条总线、合盖与键盘模拟属性随会话结束。无法识别活动主显卡时不传入显卡设备。无可用渲染器时本轮未通过，不能回退到正式显示。
+- 外层 Niri 使用独立的窗口后端。默认仅对这一层设置 `vblank_mode=0`，进入 Shell 前清除。用 `--outer-vsync` 对照默认帧同步，分开报告两个环境。外层等待帧提交时，内层窗口反复映射可能连续等待多个往返。任何超限仍判失败。
+- 手工指定 `--dbus-address` 仅能要求已核验的同一地址。环境标志不能跳过输出和进程核验。只有显式指定 `--wayland-input` 才向合成器发送虚拟输入，完整验收脚本强制启用。
 
 ### 5 大压测阶段与验收阈值
 1. **Stage 1 — 高频图层状态机、并发 RPC 洪峰与 Stage 1B 畸形帧/卡片模糊探测 (`640 × rounds + 46` 次操作)**：

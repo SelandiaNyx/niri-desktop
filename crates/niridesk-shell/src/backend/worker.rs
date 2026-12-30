@@ -11,7 +11,6 @@
 //! - In non-ephemeral sessions, `niridesk-studio` runs inside an isolated `app.slice` systemd
 //!   scope and is detached on shutdown so restarting `niridesk-shell` never kills an open window.
 
-use std::env;
 use std::time::Duration;
 
 use niridesk_sys::{BrightnessController, UserDesktopState};
@@ -46,20 +45,18 @@ pub(super) struct BackendRuntime {
     pub(super) rail_capsule_task: Option<JoinHandle<()>>,
 }
 
-/// Determine whether connecting to the session D-Bus is safe for this backend instance.
-///
-/// Ephemeral instances stay isolated unless explicitly launched as a private probe or
-/// attached to a private/temporary session bus path.
-pub(super) fn host_safe_dbus_allowed(
+/// The isolated notification/tray bus may run with an off-screen GTK test
+/// display. Never turn that proof into access to a login clipboard or Niri.
+fn bridges_allowed(
     ephemeral: bool,
-    is_private_probe: bool,
-    dbus_addr: Option<&str>,
-) -> bool {
-    !ephemeral
-        || is_private_probe
-        || dbus_addr.is_some_and(|a| {
-            a.contains("/tmp/") || a.contains("niridesk-") || a.contains("private")
-        })
+    bus: impl FnOnce() -> bool,
+    display: impl FnOnce() -> bool,
+) -> (bool, bool) {
+    if !ephemeral {
+        return (true, true);
+    }
+    let private = bus();
+    (private, private && display())
 }
 
 /// Initialize all backend subsystems, run the cancel-safe `tokio::select!` event loop,
@@ -72,10 +69,11 @@ pub(super) async fn run_backend_worker(
     notif_sig_rx: mpsc::UnboundedReceiver<OutboundNotificationSignal>,
     ui_tx: mpsc::UnboundedSender<UiEvent>,
 ) {
-    let is_private_probe = env::var("NIRIDESK_PRIVATE_PROBE").ok().as_deref() == Some("1");
-    let dbus_addr = env::var("DBUS_SESSION_BUS_ADDRESS").ok();
-    let host_safe_dbus = host_safe_dbus_allowed(ephemeral, is_private_probe, dbus_addr.as_deref());
-    let allow_compositor_connect = !ephemeral || is_private_probe;
+    let (host_safe_dbus, allow_compositor_connect) = bridges_allowed(
+        ephemeral,
+        || niridesk_sys::fs_safe::probe::session_bus(None).is_some(),
+        || niridesk_ipc::nested::verified_display().is_some(),
+    );
 
     let mut bg_tasks: Vec<JoinHandle<()>> = Vec::with_capacity(8);
     let (locker, mut locker_state_rx) = SessionLockerHandle::new();
@@ -292,32 +290,14 @@ pub(super) async fn shutdown_backend_resources(rt: &mut BackendRuntime) {
 
 #[cfg(test)]
 mod tests {
-    use super::host_safe_dbus_allowed;
+    use super::bridges_allowed;
 
     #[test]
-    fn host_safe_dbus_allowed_respects_ephemeral_probe_and_private_bus() {
-        assert!(host_safe_dbus_allowed(false, false, None));
-        assert!(host_safe_dbus_allowed(true, true, None));
-        assert!(!host_safe_dbus_allowed(
-            true,
-            false,
-            Some("unix:path=/run/user/1000/bus")
-        ));
-        assert!(!host_safe_dbus_allowed(true, false, None));
-        assert!(host_safe_dbus_allowed(
-            true,
-            false,
-            Some("unix:path=/tmp/dbus-test")
-        ));
-        assert!(host_safe_dbus_allowed(
-            true,
-            false,
-            Some("unix:path=/run/user/1000/niridesk-probe")
-        ));
-        assert!(host_safe_dbus_allowed(
-            true,
-            false,
-            Some("unix:path=/run/user/1000/private-bus")
-        ));
+    fn normal_session_does_not_open_probe_sockets_and_ephemeral_requires_proof() {
+        let never = || panic!("must not open a socket");
+        assert_eq!(bridges_allowed(false, never, never), (true, true));
+        assert_eq!(bridges_allowed(true, || false, never), (false, false));
+        assert_eq!(bridges_allowed(true, || true, || false), (true, false));
+        assert_eq!(bridges_allowed(true, || true, || true), (true, true));
     }
 }

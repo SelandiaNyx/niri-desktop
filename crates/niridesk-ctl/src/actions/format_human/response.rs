@@ -21,6 +21,12 @@ use super::labels::{
 /// Format a [`DaemonResponse`] for terminal display strictly in `locale`.
 pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Duration) -> String {
     match resp {
+        DaemonResponse::ProbeSession {
+            ephemeral: true, ..
+        } => niridesk_design::tr(locale, "临时测试会话", "Temporary test session").into(),
+        DaemonResponse::ProbeSession {
+            ephemeral: false, ..
+        } => niridesk_design::tr(locale, "日常桌面会话", "Regular desktop session").into(),
         DaemonResponse::Pong {
             pid,
             protocol_version,

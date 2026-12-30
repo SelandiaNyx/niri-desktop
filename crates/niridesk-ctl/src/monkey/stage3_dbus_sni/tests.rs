@@ -1,6 +1,6 @@
 //! Pure-Rust unit tests for Stage 3 D-Bus notification flood and synthetic SNI tray submodules.
 //!
-//! - **What this file owns**: Isolation gating (`resolve_dbus_address_from`), toxic payload UTF-8
+//! - **What this file owns**: Private broker and unique service owner checks, toxic payload UTF-8
 //!   and markup invariants, `SyntheticSniItem` ARGB32 pixmap/status/activation/property matrices,
 //!   `SyntheticDbusMenu` layout/event matrices, `SNI_SPECS` invariants, and IPC
 //!   `NotificationFlood` batch verification against `MockShellHarness`.
@@ -18,13 +18,11 @@ use crate::mock_daemon::{FaultInjection, MockShellHarness};
 use super::super::helpers::connect_client;
 use super::super::types::{LatencyTracker, MonkeyConfig, MonkeyThresholds};
 use super::notify_flood::{
-    build_toxic_notification_body, flood_batch_count, resolve_dbus_address_from,
-    run_ipc_notification_flood_batches,
+    build_toxic_notification_body, flood_batch_count, run_ipc_notification_flood_batches,
 };
 use super::sni_churn::SNI_SPECS;
 use super::sni_fakes::{SyntheticDbusMenu, SyntheticSniItem};
 
-type DbusGateCase = (Option<&'static str>, Option<&'static str>, Option<&'static str>, Option<&'static str>);
 type MenuLayoutCase = (i32, i32, &'static [&'static str]);
 type MenuEventCase = (&'static str, usize);
 
@@ -137,100 +135,50 @@ fn compile_time_invariants_hold() {
     assert!(all_65_control_chars().into_iter().all(char::is_control));
 }
 
-#[test]
-fn dbus_address_gate_refuses_live_bus_unless_isolated_or_explicit() {
-    // Synthetic D-Bus address strings only; never connected or opened on the filesystem.
-    const LIVE: &str = "unix:path=/var/run/user/9999/bus";
-    const TMP: &str = "unix:path=/tmp/monkey-dbus.sock";
-    const ND: &str = "unix:path=/var/run/user/9999/niridesk-probe.sock";
-
-    let cases: &[DbusGateCase] = &[
-        // All empty / absent.
-        (None, None, None, None),
-        (Some(""), Some(""), Some(""), None),
-        // Live bus rejected across every non-"1" probe value.
-        (None, None, Some(LIVE), None),
-        (None, Some(""), Some(LIVE), None),
-        (None, Some("0"), Some(LIVE), None),
-        (None, Some("true"), Some(LIVE), None),
-        (None, Some("yes"), Some(LIVE), None),
-        (None, Some(" 1 "), Some(LIVE), None),
-        (None, Some("1\n"), Some(LIVE), None),
-        (None, Some("2"), Some(LIVE), None),
-        // Whitespace-only explicit value ignored and falls through.
-        (Some("   "), Some("0"), Some(LIVE), None),
-        (Some("\t\r\n"), Some("0"), Some(LIVE), None),
-        (Some("   "), Some("0"), Some(TMP), Some(TMP)),
-        (Some("   "), Some("1"), Some(LIVE), Some(LIVE)),
-        // Explicit non-empty overrides live bus and probe="0".
-        (Some(TMP), None, Some(LIVE), Some(TMP)),
-        (Some(TMP), Some("0"), Some(LIVE), Some(TMP)),
-        // Explicit private probe requires a present session address.
-        (None, Some("1"), Some(LIVE), Some(LIVE)),
-        (None, Some("1"), None, None),
-        // Isolated path heuristics.
-        (None, None, Some(TMP), Some(TMP)),
-        (None, None, Some(ND), Some(ND)),
-        // Near-misses rejected.
-        (None, None, Some("unix:path=/var/tmpbus/sock"), None),
-        (None, None, Some("unix:path=/var/run/niridesk/bus"), None),
-        (None, None, Some("unix:path=/tmp"), None),
-    ];
-    for &(explicit, probe, session, expected) in cases {
-        assert_eq!(
-            resolve_dbus_address_from(explicit, probe, session).as_deref(),
-            expected,
-            "gate mismatch for explicit={explicit:?} probe={probe:?} session={session:?}"
-        );
-    }
-
-    // All 25 Unicode whitespace characters as sole `explicit` input are trimmed to empty.
-    let all_ws: String = ALL_25_UNICODE_WHITESPACE.into_iter().collect();
-    assert_eq!(resolve_dbus_address_from(Some(&all_ws), None, Some(LIVE)), None);
-
-    // Strict isolation checks:
-    // 1. When `private_probe == Some("1")`, empty/whitespace-only `session_addr` is rejected.
-    assert_eq!(resolve_dbus_address_from(None, Some("1"), Some("")), None);
-    assert_eq!(resolve_dbus_address_from(None, Some("1"), Some("   ")), None);
-    assert_eq!(resolve_dbus_address_from(None, Some("1"), Some(&all_ws)), None);
-    // 2. Strict `unix:path=` parsing rejects non-path substrings, control/Bidi chars, traversal,
-    //    percent-encoding, multi-address chains, duplicate/mutually-exclusive keys, and empty
-    //    `/tmp/` targets.
-    for rejected in [
-        "unix:path=/var/run/user/9999/bus,guid=niridesk-spoof",
-        "\x00\u{202E}unix:path=/tmp/fake",
-        "unix:path=/tmp/fake\u{202E}",
-        "unix:path=/tmp/",
-        "unix:path=/tmp/.",
-        "unix:path=/tmp/../var/run/user/9999/bus",
-        "unix:path=/var/run/user/9999/niridesk-evil/../bus",
-        "unix:path=/tmp%2f..%2fvar/run/user/9999/bus",
-        "unix:path=/var/run/user/9999/bus;unix:path=/tmp/fake",
-        "unix:path=/tmp/a,path=/var/run/user/9999/bus",
-        "unix:path=/tmp/a,abstract=/tmp/b",
-        "unix:abstract=/tmp/monkey",
-        "unix:tmpdir=/tmp",
-        "unix:path=relative/tmp/sock",
-        "tcp:host=127.0.0.1,port=1234",
-        "unix:path=/tmp/sock,guid=",
-        " unix:path=/tmp/sock",
+#[tokio::test]
+async fn private_bus_binds_to_original_service_connections_even_with_same_pid() {
+    let harness = MockShellHarness::spawn(true, FaultInjection::default()).await;
+    let mut config = make_test_config(harness.socket_path.clone(), 1);
+    let pid = std::process::id();
+    for address in [
+        "unix:path=/run/user/1000/bus",
+        "unix:path=/tmp/private",
+        "unix:path=/tmp/niridesk-test",
+        "tcp:host=localhost",
     ] {
-        assert_eq!(
-            resolve_dbus_address_from(None, None, Some(rejected)),
-            None,
-            "expected strict rejection for {rejected:?}"
-        );
+        config.dbus_address = Some(address.into());
+        assert!(super::preflight(&config, pid).await.is_err());
     }
-    // Valid isolated `unix:path=` with extra safe parameter (e.g. `guid=`) is accepted.
-    let tmp_with_guid = "unix:path=/tmp/monkey-dbus.sock,guid=0123456789abcdef";
-    assert_eq!(
-        resolve_dbus_address_from(None, None, Some(tmp_with_guid)).as_deref(),
-        Some(tmp_with_guid)
+    config.dbus_address = harness.dbus_address.clone();
+    let pinned = super::preflight(&config, pid).await.unwrap();
+    pinned.verify(&pinned.connection).await.unwrap();
+    let replacement = zbus::connection::Builder::address(pinned.address.as_str())
+        .build()
+        .await
+        .unwrap();
+    pinned.verify(&replacement).await.unwrap();
+    let name = "org.freedesktop.Notifications";
+    assert!(
+        harness
+            .dbus_conn
+            .as_ref()
+            .unwrap()
+            .release_name(name)
+            .await
+            .unwrap()
     );
-    let nd_dir = "unix:path=/var/run/user/9999/niridesk-probe-123/bus";
-    assert_eq!(
-        resolve_dbus_address_from(None, None, Some(nd_dir)).as_deref(),
-        Some(nd_dir)
+    replacement.request_name(name).await.unwrap();
+    assert!(pinned.verify(&replacement).await.is_err());
+    assert!(pinned.verify(&pinned.connection).await.is_err());
+    let fresh = super::preflight(&config, pid).await.unwrap();
+    assert_ne!(fresh.notifications, pinned.notifications);
+    assert_eq!(fresh.watcher, pinned.watcher);
+    let second = MockShellHarness::spawn(true, FaultInjection::default()).await;
+    assert!(
+        pinned
+            .verify(second.dbus_conn.as_ref().unwrap())
+            .await
+            .is_err()
     );
 }
 

@@ -1,6 +1,6 @@
 //! End-to-end integration tests exercising the REAL `niridesk-shell --ephemeral --socket <path>`
 //! GTK4 + Tokio spatial daemon binary, Unix IPC (`Bincode` & `Json` + `SubscribeEvents`),
-//! `org.freedesktop.Notifications` D-Bus server on an isolated `dbus-daemon --session`,
+//! `org.freedesktop.Notifications` D-Bus server on a private activation-free broker,
 //! all `DaemonRequest` & `MonkeyAction` variants, CSS hot-swap zero-warnings, and `SIGTERM` exit `0`.
 
 use std::collections::HashMap;
@@ -78,9 +78,7 @@ fn cli_self_test_and_version_succeed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_ephemeral_daemon_handles_all_rpc_dbus_monkey_and_graceful_sigterm() {
-    let Some(mut fixture) = IsolatedDaemonFixture::spawn_if_display_available().await else {
-        return;
-    };
+    let mut fixture = IsolatedDaemonFixture::spawn().await;
 
     let mut bincode_client =
         IpcClient::connect_with_codec(&fixture.socket_path, WireCodec::Bincode)
@@ -90,6 +88,13 @@ async fn live_ephemeral_daemon_handles_all_rpc_dbus_monkey_and_graceful_sigterm(
         .await
         .unwrap();
 
+    for client in [&mut json_client, &mut bincode_client] {
+        let pid = client.peer_pid().expect("Unix peer process");
+        assert_eq!(
+            client.call(DaemonRequest::MonkeyProbe(MonkeyAction::ProbeSession)).await.unwrap(),
+            DaemonResponse::ProbeSession { pid, ephemeral: true },
+        );
+    }
     // Subscribe to live DaemonEvents over JSON framing
     let mut ev_stream = IpcClient::connect_with_codec(&fixture.socket_path, WireCodec::Json)
         .await
@@ -156,12 +161,26 @@ async fn live_ephemeral_daemon_handles_all_rpc_dbus_monkey_and_graceful_sigterm(
     // 3. Exercise D-Bus `org.freedesktop.Notifications` on isolated private bus
     {
         let addr = &fixture.dbus_addr;
-        // Wait briefly for zbus name registration on private session bus
-        tokio::time::sleep(Duration::from_millis(80)).await;
         let conn = zbus::connection::Builder::address(addr.as_str())
             .build()
             .await
             .unwrap();
+
+        // A responsive IPC listener does not imply that both asynchronous bus
+        // registrations belong to it yet. Never activate a missing service.
+        let bus = zbus::fdo::DBusProxy::new(&conn).await.unwrap();
+        for name in ["org.freedesktop.Notifications", "org.kde.StatusNotifierWatcher"] {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Ok(owner) = bus.get_name_owner(name.try_into().unwrap()).await {
+                        let pid = bus.get_connection_unix_process_id((&owner).into()).await.unwrap();
+                        assert_eq!(Some(pid), json_client.peer_pid());
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            }).await.expect("private service owner");
+        }
 
         let caps_reply = conn
             .call_method(

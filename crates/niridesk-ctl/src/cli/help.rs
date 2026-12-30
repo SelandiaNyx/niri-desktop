@@ -70,7 +70,7 @@ SESSION, APPS & INTROSPECTION:
   doctor [--bundle <path.tar.gz>] [--no-journal]
                                         Run read-only diagnostics or export zero-PII support bundle
   monkey [--seed <u64>] [--rounds <u32>] [--wayland-input] [--report <path.json>]
-                                        Execute 5-stage deterministic Chaos Monkey Test Suite
+                                        Run all five stages in an isolated test session
   completions <bash|fish|zsh>           Generate native shell completion script
 ";
 
@@ -130,7 +130,7 @@ NiriDesk 原生桌面命令行控制器
   status | ping   查询守护进程实时状态快照与通信延迟
   events          订阅实时 IPC 事件流
   doctor          执行只读系统健康诊断或导出零隐私脱敏排障诊断包 (.tar.gz)
-  monkey          运行 5 阶段自动化混沌压力测试套件
+  monkey          在隔离会话中运行五阶段桌面压力测试
   completions     生成指定终端环境的自动补全脚本（bash / fish / zsh）
 ";
 

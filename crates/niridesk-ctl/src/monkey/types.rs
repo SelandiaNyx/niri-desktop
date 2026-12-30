@@ -84,6 +84,8 @@ impl MonkeyConfig {
 /// Fatal transport or filesystem error aborting the monkey harness before producing a report.
 #[derive(Debug, Error)]
 pub enum MonkeyHarnessError {
+    #[error("isolated test session required")]
+    Isolation,
     #[error("IPC connection/protocol failure on {socket}: {source}")]
     Ipc {
         socket: PathBuf,

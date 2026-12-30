@@ -2,6 +2,7 @@
 //! for the NiriDesk native Wayland desktop suite.
 
 pub mod framing;
+pub mod nested;
 use niridesk_fs::real_uid as current_uid;
 
 /// Shell wire types and compatibility exports for default local socket paths.

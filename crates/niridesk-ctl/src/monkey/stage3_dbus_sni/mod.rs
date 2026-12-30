@@ -7,11 +7,11 @@
 //! - [`sni_fakes`]: synthetic `org.kde.StatusNotifierItem` and `com.canonical.dbusmenu` servers.
 //! - [`sni_churn`]: 4-item SNI registration, DBusMenu `GetLayout` probe, and disconnect pruning gate.
 //!
-//! Safety invariant: refuses to spam the user's live desktop session bus unless `--dbus-address`,
-//! `NIRIDESK_PRIVATE_PROBE=1`, or an isolated `/tmp/` / `niridesk-` session bus address is active.
-//! Always restores initial DND state and verifies `NotificationsClear` resets unread counts to `0`.
-//! Does NOT own IPC framing fuzz (`malformed_ipc.rs`) or clipboard fuzz (`stage4_clipboard.rs`).
+//! Synthetic traffic requires a verified private broker and both services
+//! owned by the ephemeral Shell. An explicit address is only a constraint.
 
+mod session;
+pub(super) use session::preflight;
 mod notify_flood;
 mod sni_churn;
 mod sni_fakes;
@@ -23,10 +23,7 @@ use std::time::Instant;
 
 use niridesk_ipc::{DaemonRequest, IpcClient};
 
-use self::notify_flood::{
-    resolve_safe_monkey_dbus_address, run_dbus_notification_flood,
-    run_ipc_notification_flood_batches,
-};
+use self::notify_flood::{run_dbus_notification_flood, run_ipc_notification_flood_batches};
 use self::sni_churn::run_sni_tray_churn;
 use super::helpers::{close_all_interactive_surfaces, fetch_snapshot_timed, timed_call};
 use super::types::{LatencyTracker, MonkeyConfig, MonkeyHarnessError, MonkeyRng, StageReport};
@@ -36,53 +33,34 @@ pub(super) async fn run_stage_3_dbus_notification_and_sni_tray(
     client: &mut IpcClient,
     rng: &mut MonkeyRng,
     initial_dnd: bool,
+    services: &session::Services,
 ) -> Result<(StageReport, LatencyTracker, usize, usize, usize), MonkeyHarnessError> {
     let started = Instant::now();
     let notify_total = 120usize * (config.rounds as usize);
     let mut latency = LatencyTracker::with_capacity(notify_total + 96);
     let mut failures = Vec::new();
     let mut invariants = Vec::new();
-    let mut dbus_sent = 0usize;
-    let mut dbus_closed = 0usize;
-    let mut sni_tested = 0usize;
-
-    // Resolve isolated D-Bus address safely (never spam host notification daemon unless explicit).
-    let resolved_dbus = resolve_safe_monkey_dbus_address(config.dbus_address.as_deref());
-
-    if let Some(dbus_addr) = resolved_dbus {
-        let conn = zbus::connection::Builder::address(dbus_addr.as_str())
-            .build()
-            .await
-            .map_err(|e| MonkeyHarnessError::Dbus {
-                address: dbus_addr.clone(),
-                reason: e.to_string(),
-            })?;
-
-        let (sent, closed) = run_dbus_notification_flood(
-            &conn,
-            &dbus_addr,
-            notify_total,
-            config,
-            client,
-            rng,
-            &mut latency,
-            &mut invariants,
-        )
-        .await?;
-        dbus_sent = sent;
-        dbus_closed = closed;
-
-        sni_tested = run_sni_tray_churn(
-            &conn,
-            &dbus_addr,
-            config,
-            client,
-            &mut latency,
-            &mut invariants,
-            &mut failures,
-        )
-        .await?;
-    }
+    services.verify(&services.connection).await?;
+    let (dbus_sent, dbus_closed) = run_dbus_notification_flood(
+        services,
+        notify_total,
+        config,
+        client,
+        rng,
+        &mut latency,
+        &mut invariants,
+    )
+    .await?;
+    let sni_tested = run_sni_tray_churn(
+        services,
+        config,
+        client,
+        &mut latency,
+        &mut invariants,
+        &mut failures,
+    )
+    .await?;
+    services.verify(&services.connection).await?;
 
     run_ipc_notification_flood_batches(config, client, &mut latency, &mut failures).await?;
 

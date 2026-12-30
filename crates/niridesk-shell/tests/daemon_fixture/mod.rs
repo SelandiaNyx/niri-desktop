@@ -1,10 +1,10 @@
-//! Disposable subprocesses for the Shell integration test. The display is
-//! supplied by the test runner. A new session bus cannot activate host services,
-//! and a startup error never falls back to a desktop bus. Kill-on-drop covers
-//! both partial setup and test panics. Only this workspace is removed.
+//! Shell integration on a per-test Broadway display and an activation-free
+//! session bus. Both use Unix sockets under one exclusive workspace. Do not
+//! connect to the parent compositor, the system bus or the user's clipboard.
+//! Kill-on-drop covers startup failures and panics as well as normal teardown.
 
-use std::env;
 use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -30,16 +30,44 @@ pub(super) struct IsolatedDaemonFixture {
     pub dbus_addr: String,
     shell_child: Child,
     dbus_child: Child,
+    display_child: Child,
     _workspace: SocketWorkspace,
 }
 
 impl IsolatedDaemonFixture {
-    pub async fn spawn_if_display_available() -> Option<Self> {
-        if env::var_os("WAYLAND_DISPLAY").is_none() && env::var_os("DISPLAY").is_none() {
-            return None;
-        }
+    pub async fn spawn() -> Self {
         let work = SocketWorkspace::new().expect("private socket workspace");
-        let dbus_sock = work.join("private-session.sock");
+        let private = work.join(format!("niridesk-probe.{:08x}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&private).unwrap();
+        let dbus_sock = private.join("bus");
+        // Broadway's HTTP server uses a Unix socket, never a TCP listener.
+        // Each private XDG_RUNTIME_DIR has its own display-number namespace.
+        let web = work.join("http");
+        let mut display_child = Command::new("gtk4-broadwayd")
+            .arg("--unixsocket")
+            .arg(&web)
+            .arg(":7")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", work.path())
+            .env("XDG_RUNTIME_DIR", work.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start private Broadway");
+        timeout(Duration::from_secs(3), async {
+            while !web.exists() || !work.join("broadway8.socket").exists() {
+                assert!(
+                    display_child.try_wait().unwrap().is_none(),
+                    "private display exited"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("private display sockets");
         let dbus_addr = Unix::new(UnixSocket::File(dbus_sock.clone())).to_string();
         let dbus_config = work.join("session.conf");
         // No servicedir, includes, normal session bus, or host activation.
@@ -89,12 +117,16 @@ impl IsolatedDaemonFixture {
             fs::create_dir(&path).unwrap();
             cmd.env(var, path);
         }
-        // The host compositor socket is needed only by GTK. The ephemeral
-        // backend must not use a parent runner's real-input probe setting.
         cmd.args(["--ephemeral", "--socket"])
             .arg(&socket_path)
             .env_remove("NIRI_SOCKET")
-            .env_remove("NIRIDESK_PRIVATE_PROBE")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("DISPLAY")
+            .env("BROADWAY_DISPLAY", ":7")
+            .env("GDK_BACKEND", "broadway")
+            .env("XDG_RUNTIME_DIR", work.path())
+            .env("NIRIDESK_PRIVATE_PROBE", "1")
             .env("GSETTINGS_BACKEND", "memory")
             .env("GTK_A11Y", "none")
             .env("DBUS_SESSION_BUS_ADDRESS", &dbus_addr)
@@ -128,13 +160,14 @@ impl IsolatedDaemonFixture {
             assert!(Instant::now() < deadline, "shell did not respond to Ping");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        Some(Self {
+        Self {
+            display_child,
             socket_path,
             dbus_addr,
             dbus_child,
             shell_child,
             _workspace: work,
-        })
+        }
     }
 
     pub async fn terminate(&mut self) {
@@ -153,5 +186,6 @@ impl IsolatedDaemonFixture {
             "socket must be removed on clean shutdown"
         );
         let _ = timeout(Duration::from_secs(2), self.dbus_child.kill()).await;
+        let _ = timeout(Duration::from_secs(2), self.display_child.kill()).await;
     }
 }

@@ -1,4 +1,4 @@
-//! In-process stateful Mock NiriDesk Shell Daemon + isolated private `dbus-daemon --session`
+//! In-process stateful Mock NiriDesk Shell Daemon + isolated private activation-free `dbus-daemon`
 //! hosting both `org.freedesktop.Notifications` and `org.kde.StatusNotifierWatcher`
 //! (with `NameOwnerChanged` auto-pruning) for deterministic offline verification of `niridesk-ctl`
 //! and all 5 stages of the Chaos Monkey Test Suite.

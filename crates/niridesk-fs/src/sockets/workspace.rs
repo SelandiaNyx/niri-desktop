@@ -22,7 +22,7 @@ impl SocketWorkspace {
         Self::with_room(32)
     }
 
-    pub(super) fn with_room(reserve: usize) -> io::Result<Self> {
+    pub(crate) fn with_room(reserve: usize) -> io::Result<Self> {
         let uid = effective_uid();
         let provided = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
         let canonical = PathBuf::from(format!("/run/user/{uid}"));

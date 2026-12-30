@@ -27,6 +27,7 @@ pub(super) fn operation(req: &DaemonRequest) -> &'static str {
             MonkeyAction::ClipboardInject { .. } => "ClipboardInject",
             MonkeyAction::ThemeCycleStep { .. } => "ThemeCycleStep",
             MonkeyAction::KeyboardFocus => "KeyboardFocus",
+            MonkeyAction::ProbeSession => "ProbeSession",
             MonkeyAction::HealthMetrics => "HealthMetrics",
         },
         Osd(payload) => match payload {

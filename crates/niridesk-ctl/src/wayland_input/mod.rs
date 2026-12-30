@@ -4,19 +4,15 @@
 //! ## Submodules
 //! - `keymap`: Linux `evdev` constants, `MINIMAL_XKB_KEYMAP`, full GDK->evdev keymap table,
 //!   and sealed (`F_SEAL_SEAL`) `memfd_create` XKB keymap allocation.
-//! - `safety_gate`: isolated probe authorization check, socket-verified Niri socket discovery
-//!   with stale-socket fallback, and bounded `64 KiB` `Outputs` JSON verification.
+//! - `niridesk_ipc::nested`: proof of paired Wayland/Niri peers and virtual outputs.
 //! - `driver`: `WaylandVirtualInput` Wayland registry/dispatch client and monotonic `now_ms()`.
 //! - `tests`: unit tests covering safety gates, stale sockets, response caps, keymap, and clock.
 //!
-//! Safety: Refuses to inject physical-equivalent Wayland input events into a physical
-//! host desktop session; only activates when authorized via `NIRIDESK_PRIVATE_PROBE=1`,
-//! `NIRIDESK_MONKEY_ALLOW_WAYLAND_INPUT=1`, or verified virtual nested Niri outputs (`winit`/`headless`).
+//! Safety: use only the original verified socket, with no environment override.
 //! Zero-GTK / zero-`niridesk-sys` boundary strictly preserved.
 
 mod driver;
 mod keymap;
-mod safety_gate;
 #[cfg(test)]
 mod tests;
 
@@ -28,6 +24,8 @@ pub use keymap::{
     EVDEV_KEY_PAGEUP, EVDEV_KEY_RIGHT, EVDEV_KEY_RIGHTBRACE, EVDEV_KEY_SPACE, EVDEV_KEY_T,
     EVDEV_KEY_TAB, EVDEV_KEY_UP, EVDEV_KEY_V, EVDEV_KEY_X, MINIMAL_XKB_KEYMAP, gdk_keyval_to_evdev,
 };
-pub use safety_gate::{
-    is_active_wayland_display_nested_niri, is_isolated_wayland_probe_authorized,
-};
+/// A read-only status check. Input connections always obtain fresh proof.
+pub fn is_isolated_wayland_probe_authorized() -> bool {
+    niridesk_ipc::nested::verified_display().is_some()
+}
+pub use is_isolated_wayland_probe_authorized as is_active_wayland_display_nested_niri;

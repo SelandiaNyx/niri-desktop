@@ -30,16 +30,16 @@ use crate::actions::format_response_human;
 use crate::cli::parse_cli_request;
 use crate::mock_daemon::{FaultInjection, MockShellHarness};
 
-use super::{compute_rss_delta_kib, initial_latency_capacity};
 use super::helpers::{connect_client, wait_for_reclaim_settled, write_report_atomic};
 use super::malformed_ipc::{
     run_desktop_mode_validation_fuzz, run_malformed_ipc_fuzz, run_studio_card_validation_fuzz,
 };
 use super::stage4_clipboard::build_clipboard_fuzz_corpus;
 use super::stage5_themes_edges::run_stage_5_theme_dock_locale_storm;
-use super::types::{
-    LatencyTracker, MonkeyConfig, MonkeyRng, MonkeySuiteReport, MonkeyThresholds,
-};
+use super::types::{LatencyTracker, MonkeyConfig, MonkeyRng, MonkeySuiteReport, MonkeyThresholds};
+use super::{compute_rss_delta_kib, initial_latency_capacity};
+
+mod isolation;
 
 fn test_config(socket_path: &Path) -> MonkeyConfig {
     MonkeyConfig {
@@ -139,7 +139,7 @@ async fn malformed_ipc_fuzz_catches_permissive_server_accepting_trailing_garbage
     });
 
     let cfg = test_config(&sock_path);
-    let mut client = connect_client(&cfg.socket_path, WireCodec::Bincode)
+    let mut client = IpcClient::connect_with_codec(&cfg.socket_path, WireCodec::Bincode)
         .await
         .expect("connect buggy server");
     let mut latency = LatencyTracker::default();
@@ -603,7 +603,7 @@ async fn malformed_ipc_fuzz_flags_silent_eof_on_oversized_header() {
     });
 
     let cfg = test_config(&sock_path);
-    let mut client = connect_client(&cfg.socket_path, WireCodec::Bincode)
+    let mut client = IpcClient::connect_with_codec(&cfg.socket_path, WireCodec::Bincode)
         .await
         .expect("connect silent-eof server");
     let mut latency = LatencyTracker::default();

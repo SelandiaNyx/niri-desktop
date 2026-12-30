@@ -27,14 +27,14 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 };
 
 use super::keymap::create_keymap_memfd;
-use super::safety_gate::is_isolated_wayland_probe_authorized;
 
 const ROUNDTRIP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Finite vertical scroll clamp keeping wire `wl_fixed_t` (24.8 signed) far from overflow.
 const MAX_SCROLL_DY: f64 = 10_000.0;
 
 pub(super) fn sanitize_scroll_dy(dy: f64) -> Option<f64> {
-    dy.is_finite().then(|| dy.clamp(-MAX_SCROLL_DY, MAX_SCROLL_DY))
+    dy.is_finite()
+        .then(|| dy.clamp(-MAX_SCROLL_DY, MAX_SCROLL_DY))
 }
 
 #[derive(Default)]
@@ -64,24 +64,20 @@ impl Dispatch<WlRegistry, ()> for RegistryState {
                     state.seat = Some(registry.bind::<WlSeat, _, _>(name, version.min(5), qh, ()));
                 }
                 "zwlr_virtual_pointer_manager_v1" if state.pointer_mgr.is_none() => {
-                    state.pointer_mgr = Some(
-                        registry.bind::<ZwlrVirtualPointerManagerV1, _, _>(
-                            name,
-                            version.min(2),
-                            qh,
-                            (),
-                        ),
-                    );
+                    state.pointer_mgr = Some(registry.bind::<ZwlrVirtualPointerManagerV1, _, _>(
+                        name,
+                        version.min(2),
+                        qh,
+                        (),
+                    ));
                 }
                 "zwp_virtual_keyboard_manager_v1" if state.keyboard_mgr.is_none() => {
-                    state.keyboard_mgr = Some(
-                        registry.bind::<ZwpVirtualKeyboardManagerV1, _, _>(
-                            name,
-                            version.min(1),
-                            qh,
-                            (),
-                        ),
-                    );
+                    state.keyboard_mgr = Some(registry.bind::<ZwpVirtualKeyboardManagerV1, _, _>(
+                        name,
+                        version.min(1),
+                        qh,
+                        (),
+                    ));
                 }
                 _ => {}
             }
@@ -240,19 +236,13 @@ pub struct WaylandVirtualInput {
 }
 
 impl WaylandVirtualInput {
-    /// Connect to `$WAYLAND_DISPLAY` only if isolated probe authorization or nested Niri is active.
+    /// Use the connected socket that passed the paired Niri IPC check. A
+    /// subsequent environment lookup could switch displays after authorization.
     pub fn try_connect_authorized() -> Result<Option<Self>, String> {
-        if !is_isolated_wayland_probe_authorized() {
+        let Some(display) = niridesk_ipc::nested::verified_display() else {
             return Ok(None);
-        }
-        if std::env::var_os("WAYLAND_DISPLAY")
-            .filter(|v| !v.is_empty())
-            .is_none()
-        {
-            return Ok(None);
-        }
-
-        let conn = Connection::connect_to_env()
+        };
+        let conn = Connection::from_socket(display.wayland)
             .map_err(|e| format!("Wayland virtual input connect error: {e}"))?;
         let mut event_queue = conn.new_event_queue::<RegistryState>();
         let qh = event_queue.handle();

@@ -131,6 +131,9 @@ pub enum MonkeyAction {
     HealthMetrics,
     /// Read keyboard ownership for the real key gate. Append-only for the v1 wire format.
     KeyboardFocus,
+    /// Read-only handshake. An unknown response cannot authorize stress.
+    /// Appended so existing v1 operation indices remain stable.
+    ProbeSession,
 }
 
 /// Structured telemetry returned by `DaemonRequest::MonkeyProbe`.

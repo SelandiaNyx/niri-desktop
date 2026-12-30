@@ -76,6 +76,15 @@ pub async fn run_monkey_suite(
     let mut overall_latency =
         LatencyTracker::with_capacity(initial_latency_capacity(config.rounds));
     let mut client = connect_client(&config.socket_path, WireCodec::Bincode).await?;
+    let pid = client.peer_pid().ok_or(MonkeyHarnessError::Isolation)?;
+    let services = stage3_dbus_sni::preflight(&config, pid).await?;
+    if fetch_snapshot(&mut client, &config.socket_path)
+        .await?
+        .daemon_pid
+        != pid
+    {
+        return Err(MonkeyHarnessError::Isolation);
+    }
 
     // -------------------------------------------------------------------------
     // 0. Post-Warmup Baseline Capture (`warmup_ops` operations)
@@ -84,6 +93,9 @@ pub async fn run_monkey_suite(
     close_all_interactive_surfaces(&mut client, &config.socket_path).await?;
 
     let initial_snapshot = fetch_snapshot(&mut client, &config.socket_path).await?;
+    if initial_snapshot.daemon_pid != pid {
+        return Err(MonkeyHarnessError::Isolation);
+    }
     let baseline_health =
         wait_for_reclaim_settled(&mut client, &config.socket_path, config.reclaim_settle_ms)
             .await?;
@@ -158,6 +170,7 @@ pub async fn run_monkey_suite(
             &mut client,
             &mut rng,
             initial_snapshot.dnd_enabled,
+            &services,
         )
         .await?;
     overall_latency.extend_from(&s3_lat);

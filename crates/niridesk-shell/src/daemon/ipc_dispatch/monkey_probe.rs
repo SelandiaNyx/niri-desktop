@@ -26,7 +26,36 @@ pub(super) fn execute_monkey_probe(
     action: MonkeyAction,
     started: Instant,
 ) -> DaemonResponse {
+    // Query first, before any flush, warm-up, toggle or clipboard write.
+    // The color picker still uses the bounded clipboard ingestion path.
+    let ephemeral = rc_coord.borrow().model.ephemeral;
+    if !ephemeral
+        && matches!(
+            &action,
+            MonkeyAction::RapidSurfaceToggle { .. }
+                | MonkeyAction::SyntheticKey { .. }
+                | MonkeyAction::SyntheticPointer { .. }
+                | MonkeyAction::NotificationFlood { .. }
+                | MonkeyAction::ThemeCycleStep { .. }
+        )
+    {
+        return DaemonResponse::Error {
+            code: ErrorCode::UnsupportedOperation,
+            message: niridesk_design::tr(
+                rc_coord.borrow().model.locale(),
+                "压测只能在临时会话中运行。",
+                "Stress testing requires a temporary session.",
+            )
+            .to_owned(),
+        };
+    }
     match action {
+        MonkeyAction::ProbeSession => {
+            return DaemonResponse::ProbeSession {
+                pid: std::process::id(),
+                ephemeral,
+            };
+        }
         MonkeyAction::KeyboardFocus => {
             // SurfaceAction::Open is acknowledged before Wayland grants focus.
             // Read current GTK state without flushing, presenting or synthesizing
@@ -53,6 +82,9 @@ pub(super) fn execute_monkey_probe(
         MonkeyAction::InspectTree => {
             rc_coord.borrow_mut().flush_pending_ui_refreshes();
         }
+        // Diagnostics on the real desktop must not retire a visible
+        // surface or flush pending changes as a side effect.
+        MonkeyAction::HealthMetrics if !ephemeral => {}
         MonkeyAction::HealthMetrics => {
             let mut deferred_unmaps: Vec<(&'static str, u64, gtk4::ApplicationWindow)> = Vec::new();
             {

@@ -1,4 +1,4 @@
-//! Isolated private `dbus-daemon --session` hosting mock `org.freedesktop.Notifications` and
+//! Activation-free private `dbus-daemon` hosting mock `org.freedesktop.Notifications` and
 //! `org.kde.StatusNotifierWatcher` (with `NameOwnerChanged` auto-pruning) plus `MockShellHarness`.
 //!
 //! Does NOT own daemon state transitions ([`super::state`]) or IPC routing
@@ -7,8 +7,11 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::process::Command;
+use zbus::address::transport::{Unix, UnixSocket};
 
 use niridesk_ipc::{DaemonEvent, bind_unix_listener, spawn_ipc_server};
 use tokio::sync::{Mutex, broadcast};
@@ -237,13 +240,15 @@ pub struct MockShellHarness {
     pub event_tx: broadcast::Sender<DaemonEvent>,
     ipc_task: JoinHandle<()>,
     sni_monitor_task: Option<JoinHandle<()>>,
-    _dbus_conn: Option<Connection>,
-    dbus_child: Option<Child>,
+    pub(crate) dbus_conn: Option<Connection>,
+    dbus_child: Option<JoinHandle<()>>,
 }
 
 impl MockShellHarness {
     pub async fn spawn(with_private_dbus: bool, faults: FaultInjection) -> Self {
-        let temp_dir = niridesk_fs::sockets::SocketWorkspace::new().unwrap().into_path();
+        let temp_dir = niridesk_fs::sockets::SocketWorkspace::new()
+            .unwrap()
+            .into_path();
         let socket_path = temp_dir.join("niridesk-shell.sock");
         let listener = bind_unix_listener(&socket_path)
             .await
@@ -274,7 +279,7 @@ impl MockShellHarness {
             event_tx,
             ipc_task,
             sni_monitor_task,
-            _dbus_conn: dbus_conn,
+            dbus_conn,
             dbus_child,
         }
     }
@@ -286,9 +291,8 @@ impl Drop for MockShellHarness {
         if let Some(task) = self.sni_monitor_task.take() {
             task.abort();
         }
-        if let Some(mut child) = self.dbus_child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(task) = self.dbus_child.take() {
+            task.abort();
         }
         let _ = fs::remove_dir_all(&self.temp_dir);
     }
@@ -299,21 +303,29 @@ async fn spawn_private_dbus_services(
     state: Arc<Mutex<MockDaemonState>>,
 ) -> (
     Option<String>,
-    Option<Child>,
+    Option<JoinHandle<()>>,
     Option<Connection>,
     Option<JoinHandle<()>>,
 ) {
     let bus_sock = temp_dir.join("private-dbus.sock");
-    let addr = format!("unix:path={}", bus_sock.display());
-
+    let addr = Unix::new(UnixSocket::File(bus_sock.clone())).to_string();
+    // Use a fresh broker without the session's activation directories or
+    // services. Percent-encode the pathname before embedding it in XML.
+    let cfg = temp_dir.join("bus.conf");
+    fs::write(
+        &cfg,
+        format!(
+            r#"<busconfig><type>session</type>
+        <listen>{addr}</listen><auth>EXTERNAL</auth>
+        <policy context="default"><allow user="*"/><allow own="*"/>
+        <allow send_destination="*"/><allow receive_sender="*"/></policy></busconfig>"#
+        ),
+    )
+    .unwrap();
     let Ok(mut child) = Command::new("dbus-daemon")
-        .args([
-            "--session",
-            "--nofork",
-            "--nopidfile",
-            "--nosyslog",
-            &format!("--address={addr}"),
-        ])
+        .args(["--nofork", "--nopidfile", "--nosyslog", "--config-file"])
+        .arg(&cfg)
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -373,9 +385,9 @@ async fn spawn_private_dbus_services(
                 }
                 let mut guard = monitor_state.lock().await;
                 let before = guard.sni_items.len();
-                guard.sni_items.retain(|item| {
-                    item.owner != exited && !item.registered_id.starts_with(exited)
-                });
+                guard
+                    .sni_items
+                    .retain(|item| item.owner != exited && !item.registered_id.starts_with(exited));
                 if guard.sni_items.len() != before {
                     guard.snapshot.tray_item_count = guard.sni_items.len() as u32;
                 }
@@ -383,5 +395,14 @@ async fn spawn_private_dbus_services(
         }
     });
 
-    (Some(addr), Some(child), Some(conn), Some(monitor_task))
+    // The child is killed on a cancelled test, panic or expired deadline.
+    let broker = tokio::spawn(async move {
+        if tokio::time::timeout(Duration::from_secs(60), child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.kill().await;
+        }
+    });
+    (Some(addr), Some(broker), Some(conn), Some(monitor_task))
 }

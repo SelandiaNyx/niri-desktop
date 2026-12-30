@@ -239,7 +239,7 @@ pub(super) const MONKEY_FLAGS: &[FlagSpec] = &[
         short: None,
         takes_value: true,
         values: &[],
-        desc: "Override session D-Bus address",
+        desc: "Require this exact isolated session bus address",
     },
     FlagSpec {
         long: "--jitter-max-ms",

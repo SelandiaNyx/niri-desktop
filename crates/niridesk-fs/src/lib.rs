@@ -3,6 +3,7 @@
 //!
 //! - **What this module owns**:
 //!   - `cpufreq`: read-only policy paths shared by diagnostics and live CPU sampling.
+//!   - `probe`: private test bus paths and paired Unix peer credentials, no protocol parsing.
 //!   - `runtime_power`: passive sysfs checks shared by device probes and the doctor CLI.
 //!   - `identity`: `getpwuid_r`-backed trusted user/home lookup and strict XDG resolution
 //!     (never trusting `$USER`/`$LOGNAME` and never falling back to shared `/tmp`).
@@ -19,6 +20,7 @@ mod identity;
 mod io;
 mod magic;
 mod private_dirs;
+pub mod probe;
 pub mod runtime_power;
 pub mod sockets;
 pub mod transaction;

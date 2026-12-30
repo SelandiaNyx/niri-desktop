@@ -1,8 +1,7 @@
 //! Stage 2B: Real Wayland `zwp_virtual_keyboard_v1` keyboard control gate.
 //!
 //! Covers:
-//! - Connecting `WaylandVirtualInput` only when explicitly requested (`--wayland-input`) or
-//!   running against a live external daemon inside an authorized nested Wayland compositor.
+//! - Connecting the verified display only on explicit opt-in from an external test.
 //! - End-to-end keyboard focus & progressive `Esc` verification across Launcher, Clipboard,
 //!   Notifications (including DND toggle & restore via `KEY_D`), and AiDrawer.
 //! - Shared snapshot polling helpers (`wait_for_surface_closed`, `wait_for_dnd_state`).
@@ -18,28 +17,26 @@ use niridesk_ipc::{
 
 use crate::wayland_input::{
     EVDEV_KEY_A, EVDEV_KEY_D, EVDEV_KEY_DOWN, EVDEV_KEY_ESC, EVDEV_KEY_L, EVDEV_KEY_RIGHT,
-    EVDEV_KEY_TAB, EVDEV_KEY_UP, WaylandVirtualInput, is_isolated_wayland_probe_authorized,
+    EVDEV_KEY_TAB, EVDEV_KEY_UP, WaylandVirtualInput,
 };
 
 use super::super::helpers::{close_all_interactive_surfaces, fetch_snapshot_timed, timed_call};
 use super::super::types::{LatencyTracker, MonkeyConfig, MonkeyHarnessError};
 
-/// Connects Wayland virtual input whenever explicitly requested (`--wayland-input`) OR
-/// running against a live external daemon inside an authorized nested Wayland compositor.
+/// The launcher explicitly asks for the real keyboard test. A bare command or
+/// --no-wayland-input must never synthesize compositor-level keyboard events.
 pub(super) fn connect_wayland_input_if_needed(
     config: &MonkeyConfig,
     is_external_daemon: bool,
     failures: &mut Vec<String>,
 ) -> Option<WaylandVirtualInput> {
-    let should_try_wayland =
-        config.wayland_input || (is_external_daemon && is_isolated_wayland_probe_authorized());
-    if !should_try_wayland {
+    if !config.wayland_input || !is_external_daemon {
         return None;
     }
 
     match WaylandVirtualInput::try_connect_authorized() {
         Ok(opt) => {
-            if opt.is_none() && config.wayland_input && is_external_daemon {
+            if opt.is_none() {
                 failures.push(
                     "Stage 2 Wayland input requested (--wayland-input), but environment is not an authorized nested Wayland session or WAYLAND_DISPLAY is unset".to_string(),
                 );

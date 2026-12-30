@@ -13,11 +13,30 @@ use super::keymap::{
     EVDEV_KEY_LEFTBRACE, EVDEV_KEY_PAGEDOWN, EVDEV_KEY_PAGEUP, EVDEV_KEY_RIGHTBRACE,
     EVDEV_KEY_SPACE, EVDEV_KEY_TAB, MINIMAL_XKB_KEYMAP, create_keymap_memfd, gdk_keyval_to_evdev,
 };
-use super::safety_gate::{
-    MAX_NIRI_OUTPUTS_RESPONSE_BYTES, SocketProbeResult, check_socket_candidates,
-    find_niri_sockets_for_wayland_display, is_probe_authorized_with, probe_niri_outputs_on_socket,
-    verify_nested_niri_outputs_json, verify_nested_niri_outputs_on_socket,
+use niridesk_fs::probe::display_name_allowed;
+use niridesk_ipc::nested::{
+    MAX_NIRI_OUTPUTS_RESPONSE_BYTES, check_outputs, verify_nested_niri_outputs_json,
 };
+
+#[derive(PartialEq, Debug)]
+enum SocketProbeResult {
+    Unreachable,
+    HasPhysicalOrInvalid,
+    NestedOnly,
+}
+fn probe_niri_outputs_on_socket(path: &Path) -> SocketProbeResult {
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(path) else {
+        return SocketProbeResult::Unreachable;
+    };
+    if check_outputs(&mut stream) {
+        SocketProbeResult::NestedOnly
+    } else {
+        SocketProbeResult::HasPhysicalOrInvalid
+    }
+}
+fn verify_nested_niri_outputs_on_socket(path: &Path) -> bool {
+    probe_niri_outputs_on_socket(path) == SocketProbeResult::NestedOnly
+}
 
 use niridesk_fs::sockets::SocketWorkspace;
 
@@ -58,13 +77,7 @@ fn spawn_nested_reply_server(sock_path: &Path) -> std::thread::JoinHandle<()> {
 }
 
 #[test]
-fn safety_gate_authorizes_explicit_env_and_nested_outputs_but_blocks_physical_outputs() {
-    assert!(is_probe_authorized_with(Some("1"), None, || false));
-    assert!(is_probe_authorized_with(None, Some("1"), || false));
-    assert!(is_probe_authorized_with(None, None, || true));
-    assert!(!is_probe_authorized_with(Some("0"), Some("false"), || false));
-
-    // Direct JSON output validation
+fn only_virtual_outputs_are_accepted() {
     assert!(verify_nested_niri_outputs_json(
         r#"{"Ok":{"Outputs":{"winit-1":{},"headless-0":{}}}}"#
     ));
@@ -107,7 +120,7 @@ fn safety_gate_authorizes_explicit_env_and_nested_outputs_but_blocks_physical_ou
 }
 
 #[test]
-fn safety_gate_skips_stale_socket_and_caps_oversized_response() {
+fn safety_gate_rejects_stale_socket_and_caps_oversized_response() {
     let sock_dir = SocketWorkspace::new().unwrap();
 
     // Create a stale socket path (shut down and dropped without unlinking).
@@ -128,7 +141,7 @@ fn safety_gate_skips_stale_socket_and_caps_oversized_response() {
         probe_niri_outputs_on_socket(&stale_sock),
         SocketProbeResult::Unreachable
     );
-    assert!(check_socket_candidates(&[stale_sock.clone(), live_sock.clone()]));
+    assert!(verify_nested_niri_outputs_on_socket(&live_sock));
     let _ = live_srv.join();
 
     // Simulate a concurrent `fork`/`vfork` child still holding a duplicated FD to the shut-down
@@ -139,7 +152,11 @@ fn safety_gate_skips_stale_socket_and_caps_oversized_response() {
         // SAFETY: `listener.as_raw_fd()` is a live socket FD; `dup` returns either a new owned FD
         // or `-1` on error.
         let fd = unsafe { libc::dup(listener.as_raw_fd()) };
-        assert!(fd >= 0, "dup listener fd: {}", std::io::Error::last_os_error());
+        assert!(
+            fd >= 0,
+            "dup listener fd: {}",
+            std::io::Error::last_os_error()
+        );
         // SAFETY: `fd` was just freshly returned by `libc::dup` with unique ownership.
         unsafe { OwnedFd::from_raw_fd(fd) }
     };
@@ -157,7 +174,7 @@ fn safety_gate_skips_stale_socket_and_caps_oversized_response() {
             let mut reader = BufReader::new(&stream);
             let mut req = String::new();
             let _ = reader.read_line(&mut req);
-            let payload = vec![b'x'; (MAX_NIRI_OUTPUTS_RESPONSE_BYTES as usize) + 4096];
+            let payload = vec![b'x'; MAX_NIRI_OUTPUTS_RESPONSE_BYTES + 4096];
             let _ = stream.write_all(&payload);
         }
     });
@@ -215,7 +232,7 @@ fn safety_gate_fails_closed_on_live_eof_and_reset_without_skipping_to_nested() {
     nested_listener
         .set_nonblocking(true)
         .expect("set nested listener nonblocking");
-    assert!(!check_socket_candidates(&[eof_sock2, nested_sock]));
+    assert!(!verify_nested_niri_outputs_on_socket(&eof_sock2));
     assert!(
         matches!(nested_listener.accept(), Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock),
         "fallback nested socket must never be contacted after a fail-closed candidate"
@@ -251,8 +268,7 @@ fn keymap_memfd_and_evdev_table_cover_control_and_fallback_keys() {
     // SAFETY: `raw_fd` is borrowed from the live `OwnedFd` `sealed_fd`; `F_GET_SEALS` takes no
     // extra argument.
     let seals = unsafe { libc::fcntl(raw_fd, libc::F_GET_SEALS) };
-    let expected =
-        libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE | libc::F_SEAL_SEAL;
+    let expected = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE | libc::F_SEAL_SEAL;
     assert_eq!(seals & expected, expected);
 }
 
@@ -304,7 +320,7 @@ fn scroll_dy_guard_and_display_name_validation_fail_closed() {
 
     for bad in ["", ".", "..", "wayland-0\0evil", "/"] {
         assert!(
-            find_niri_sockets_for_wayland_display(bad).is_empty(),
+            !display_name_allowed(bad),
             "expected empty candidates for invalid display {bad:?}"
         );
     }
@@ -343,34 +359,7 @@ fn spawn_raw_reply_server(sock_path: &Path, reply: Vec<u8>) -> std::thread::Join
 }
 
 #[test]
-fn safety_gate_short_circuits_and_rejects_malformed_auth_values_and_json() {
-    // Explicit "1" must short-circuit without invoking the nested-output probe closure.
-    let mut called = false;
-    assert!(is_probe_authorized_with(Some("1"), None, || {
-        called = true;
-        false
-    }));
-    assert!(!called);
-    assert!(is_probe_authorized_with(None, Some("1"), || {
-        called = true;
-        false
-    }));
-    assert!(!called);
-
-    // Non-exact strings (whitespace, Bidi, numeric != 1, truthy words) must fall through.
-    for non_exact in ["", "0", "2", "true", " 1", "1 ", "1\n", "1\u{200B}", "1\u{00A0}"] {
-        let mut fell_through = false;
-        assert!(!is_probe_authorized_with(
-            Some(non_exact),
-            Some(non_exact),
-            || {
-                fell_through = true;
-                false
-            }
-        ));
-        assert!(fell_through, "expected fallthrough for {non_exact:?}");
-    }
-
+fn safety_gate_rejects_malformed_output_json() {
     // Case-insensitive virtual output prefixes are accepted; malformed JSON & mixed outputs fail closed.
     assert!(verify_nested_niri_outputs_json(
         r#"{"Ok":{"Outputs":{"WINIT-0":{},"Headless-2":{}}}}"#
@@ -415,7 +404,7 @@ fn safety_gate_short_circuits_and_rejects_malformed_auth_values_and_json() {
 #[test]
 fn safety_gate_socket_size_cap_exact_boundary_invalid_utf8_and_candidates() {
     let sock_dir = SocketWorkspace::new().unwrap();
-    let cap = MAX_NIRI_OUTPUTS_RESPONSE_BYTES as usize;
+    let cap = MAX_NIRI_OUTPUTS_RESPONSE_BYTES;
 
     // Regular file (not a socket) and missing path are unreachable.
     let reg_file = sock_dir.join("not-a-socket.sock");
@@ -489,15 +478,13 @@ fn safety_gate_socket_size_cap_exact_boundary_invalid_utf8_and_candidates() {
     let _ = tx.send(());
     let _ = hang_srv.join();
 
-    // Candidate list edge cases: empty, all-unreachable, and short-circuit on first nested socket.
-    assert!(!check_socket_candidates(&[]));
-    assert!(!check_socket_candidates(std::slice::from_ref(&reg_file)));
+    // Additional sockets in the same directory must never be contacted.
     let first_nested = sock_dir.join("niri.first.sock");
     let first_srv = spawn_nested_reply_server(&first_nested);
     let second_sock = sock_dir.join("niri.second.sock");
     let second_listener = UnixListener::bind(&second_sock).unwrap();
     second_listener.set_nonblocking(true).unwrap();
-    assert!(check_socket_candidates(&[reg_file, first_nested, second_sock]));
+    assert!(verify_nested_niri_outputs_on_socket(&first_nested));
     assert!(
         matches!(second_listener.accept(), Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock),
         "subsequent candidate must not be contacted after a verified nested socket"
@@ -518,7 +505,7 @@ fn unicode_controls_bidi_and_ws_never_panic_display_validation_or_keymap() {
         .chain(UNICODE_WS_NON_CTRL.iter())
     {
         let display = format!("wayland-probe-{ch}x");
-        let _ = find_niri_sockets_for_wayland_display(&display);
+        assert!(!display_name_allowed(&display));
         assert_eq!(gdk_keyval_to_evdev(*ch as u32), EVDEV_KEY_A);
     }
 
@@ -533,7 +520,7 @@ fn unicode_controls_bidi_and_ws_never_panic_display_validation_or_keymap() {
         "wayland-1..",
     ] {
         assert!(
-            find_niri_sockets_for_wayland_display(bad).is_empty(),
+            !display_name_allowed(bad),
             "expected rejection for path-like display {bad:?}"
         );
     }
@@ -546,7 +533,11 @@ fn keymap_covers_all_26_letters_uniquely_and_seals_fd_against_writes() {
         let upper = lower.to_ascii_uppercase();
         let ev_lo = gdk_keyval_to_evdev(u32::from(lower));
         let ev_hi = gdk_keyval_to_evdev(u32::from(upper));
-        assert_eq!(ev_lo, ev_hi, "case mismatch for ASCII letter {}", lower as char);
+        assert_eq!(
+            ev_lo, ev_hi,
+            "case mismatch for ASCII letter {}",
+            lower as char
+        );
         assert!(
             seen.insert(ev_lo),
             "duplicate evdev keycode {ev_lo} for letter {}",
@@ -585,7 +576,9 @@ fn keymap_covers_all_26_letters_uniquely_and_seals_fd_against_writes() {
     // Attempting to write to the sealed memfd must fail (F_SEAL_WRITE).
     let (fd, _) = create_keymap_memfd().expect("create keymap memfd");
     let mut file = fs::File::from(fd);
-    let err = file.write(b"mutated").expect_err("sealed memfd must reject writes");
+    let err = file
+        .write(b"mutated")
+        .expect_err("sealed memfd must reject writes");
     assert_eq!(err.raw_os_error(), Some(libc::EPERM));
 }
 
@@ -600,7 +593,10 @@ fn scroll_dy_saturation_boundaries_and_monotonic_clock_ordering() {
     assert_eq!(sanitize_scroll_dy(-10_000.001), Some(-10_000.0));
     assert_eq!(sanitize_scroll_dy(f64::MAX), Some(10_000.0));
     assert_eq!(sanitize_scroll_dy(f64::MIN), Some(-10_000.0));
-    assert_eq!(sanitize_scroll_dy(f64::MIN_POSITIVE), Some(f64::MIN_POSITIVE));
+    assert_eq!(
+        sanitize_scroll_dy(f64::MIN_POSITIVE),
+        Some(f64::MIN_POSITIVE)
+    );
     assert_eq!(sanitize_scroll_dy(f64::EPSILON), Some(f64::EPSILON));
 
     let mut prev = now_ms();

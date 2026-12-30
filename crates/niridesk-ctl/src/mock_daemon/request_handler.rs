@@ -347,6 +347,12 @@ pub(super) async fn handle_mock_request(
         }
         DaemonRequest::MonkeyProbe(action) => {
             match action {
+                MonkeyAction::ProbeSession => {
+                    return DaemonResponse::ProbeSession {
+                        pid: std::process::id(),
+                        ephemeral: true,
+                    };
+                }
                 // The mock has no keyboard seat. An open panel alone cannot own real input.
                 MonkeyAction::KeyboardFocus => {
                     return DaemonResponse::KeyboardFocus { namespace: None };

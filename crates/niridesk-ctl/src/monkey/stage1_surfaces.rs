@@ -51,8 +51,8 @@ pub(super) async fn run_stage_1_surface_thrash(
         }
     }
 
-
     // Concurrent multi-client pipelined burst (alternating Bincode + Json wire framing).
+    let expected = client.peer_pid().ok_or(MonkeyHarnessError::Isolation)?;
     let mut tasks = Vec::with_capacity(burst_clients);
     for worker_idx in 0..burst_clients {
         let sock = config.socket_path.clone();
@@ -67,6 +67,9 @@ pub(super) async fn run_stage_1_surface_thrash(
             let mut wlat = LatencyTracker::with_capacity(ops_per_burst_client);
             let mut werrs = Vec::new();
             let mut wclient = connect_client(&sock, codec).await?;
+            if wclient.peer_pid() != Some(expected) {
+                return Err(MonkeyHarnessError::Isolation);
+            }
             for idx in 0..ops_per_burst_client {
                 let req = random_surface_thrash_request(&mut wrng, locale);
                 let resp = timed_call(&mut wclient, &sock, req, &mut wlat).await?;

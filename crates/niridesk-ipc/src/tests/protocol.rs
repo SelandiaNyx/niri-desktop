@@ -3,6 +3,7 @@
 
 use crate::*;
 
+mod probe;
 mod scenes;
 
 const CANONICAL_BIDI_CHARS: [char; 17] = [

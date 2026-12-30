@@ -5,6 +5,11 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Desktop stress tests
+
+- Bind every stress client to an ephemeral Shell and its private notification and tray owners before warm-up. Reuse the verified Wayland connection and require explicit permission for virtual input.
+- Add a headless test launcher with a disposable account, isolated session and system buses, and read-only login and keyboard fixtures. The launcher reports a failed run if either desktop process emits warnings.
+
 ### Wireless connections and tunnels
 
 - Review saved wired, wireless and tunnel connections in Studio. Verify the device and live state before offering undo. Changing autoconnect keeps other settings intact. The irreversible delete action has been removed.

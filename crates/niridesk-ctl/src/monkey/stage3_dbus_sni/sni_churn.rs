@@ -32,14 +32,15 @@ pub(super) const SNI_SPECS: [(&str, &str, [u8; 4]); 4] = [
 ///
 /// Returns the number of items successfully registered with `StatusNotifierWatcher`.
 pub(super) async fn run_sni_tray_churn(
-    conn: &Connection,
-    dbus_addr: &str,
+    services: &super::session::Services,
     config: &MonkeyConfig,
     client: &mut IpcClient,
     latency: &mut LatencyTracker,
     invariants: &mut Vec<String>,
     failures: &mut Vec<String>,
 ) -> Result<usize, MonkeyHarnessError> {
+    let conn = &services.connection;
+    let dbus_addr = services.address.as_str();
     let baseline_tray = fetch_snapshot_timed(client, &config.socket_path, latency)
         .await?
         .tray_item_count;
@@ -54,20 +55,26 @@ pub(super) async fn run_sni_tray_churn(
             title: title.to_string(),
             clicks: Arc::new(AtomicUsize::new(0)),
         };
-        let item_conn = zbus::connection::Builder::address(dbus_addr)
-            .serve_at("/StatusNotifierItem", item)
-            .serve_at("/MenuBar", menu)
-            .build()
-            .await
-            .map_err(|e| MonkeyHarnessError::Dbus {
-                address: dbus_addr.to_string(),
-                reason: format!("spawn synthetic SNI connection #{idx} failed: {e}"),
-            })?;
+        let item_conn = tokio::time::timeout(
+            Duration::from_secs(3),
+            zbus::connection::Builder::address(dbus_addr)
+                .method_timeout(Duration::from_secs(3))
+                .serve_at("/StatusNotifierItem", item)
+                .serve_at("/MenuBar", menu)
+                .build(),
+        )
+        .await
+        .map_err(|_| MonkeyHarnessError::Isolation)?
+        .map_err(|e| MonkeyHarnessError::Dbus {
+            address: dbus_addr.to_string(),
+            reason: format!("spawn synthetic SNI connection #{idx} failed: {e}"),
+        })?;
 
+        services.verify(&item_conn).await?;
         let reg_started = Instant::now();
         let watcher_proxy = Proxy::new(
             &item_conn,
-            "org.kde.StatusNotifierWatcher",
+            services.watcher.as_str(),
             "/StatusNotifierWatcher",
             "org.kde.StatusNotifierWatcher",
         )

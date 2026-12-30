@@ -4,18 +4,17 @@
 //! - Rotating `osd_focus_checks` (`50 * rounds`) Volume, Brightness, MicMute, Custom, and
 //!   NotificationFlood requests while asserting `focused_app_id` and nested Niri focused
 //!   window ID remain unchanged every 10th trigger.
-//! - Querying `$NIRI_SOCKET` only when `NIRIDESK_PRIVATE_PROBE=1` so host sessions stay untouched.
+//! - Querying focus on the same connection that proved the Niri outputs virtual.
 //!
 //! Does NOT handle interactive input fuzzing (`geometry_fuzz.rs`) or virtual keyboard injection
 //! (`wayland_gate.rs`).
 
+#[cfg(test)]
 use std::path::Path;
 use std::time::Duration;
 
-use niridesk_ipc::{
-    DaemonRequest, DaemonResponse, IpcClient, MonkeyAction, OsdPayload, UiLocale,
-};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use niridesk_ipc::{DaemonRequest, DaemonResponse, IpcClient, MonkeyAction, OsdPayload, UiLocale};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 const NIRI_SOCKET_TIMEOUT: Duration = Duration::from_secs(2);
@@ -97,6 +96,10 @@ pub(super) async fn run_osd_focus_checks(
     let baseline_focus_snap = fetch_snapshot(client, &config.socket_path).await?;
     let baseline_niri_focus = query_nested_niri_focused_window_id().await;
 
+    let external = client.peer_pid() != Some(std::process::id());
+    if external && baseline_niri_focus.is_none() {
+        return Err(MonkeyHarnessError::Isolation);
+    }
     for idx in 0..osd_focus_checks {
         let osd_req = build_osd_request(idx, baseline_focus_snap.locale);
         let resp = timed_call(client, &config.socket_path, osd_req, latency).await?;
@@ -107,6 +110,9 @@ pub(super) async fn run_osd_focus_checks(
         if idx % 10 == 9 {
             let after_snap = fetch_snapshot_timed(client, &config.socket_path, latency).await?;
             let after_niri_focus = query_nested_niri_focused_window_id().await;
+            if external && after_niri_focus.is_none() {
+                return Err(MonkeyHarnessError::Isolation);
+            }
             check_osd_focus_invariants(
                 idx,
                 &baseline_focus_snap.focused_app_id,
@@ -137,22 +143,26 @@ pub(super) fn parse_focused_window_id(line: &str) -> Option<Option<u64>> {
 
 /// Only queries `$NIRI_SOCKET` when inside an isolated nested-compositor probe so the host session stays untouched.
 async fn query_nested_niri_focused_window_id() -> Option<Option<u64>> {
-    if std::env::var("NIRIDESK_PRIVATE_PROBE").ok().as_deref() != Some("1") {
-        return None;
-    }
-    let sock = std::env::var_os("NIRI_SOCKET")?;
-    query_niri_focused_window_at(Path::new(&sock), NIRI_SOCKET_TIMEOUT).await
+    let pair = niridesk_ipc::nested::verified_display()?;
+    pair.niri.set_nonblocking(true).ok()?;
+    // Niri serves newline-delimited requests on this same stream. Never
+    // resolve the path again between Outputs and FocusedWindow.
+    query_focus(UnixStream::from_std(pair.niri).ok()?, NIRI_SOCKET_TIMEOUT).await
 }
 
-/// Connects to a Niri IPC Unix socket with strict per-op timeouts and parses `"FocusedWindow"`.
+#[cfg(test)]
 pub(super) async fn query_niri_focused_window_at(
     sock: &Path,
     timeout: Duration,
 ) -> Option<Option<u64>> {
-    let mut stream = tokio::time::timeout(timeout, UnixStream::connect(sock))
+    let stream = tokio::time::timeout(timeout, UnixStream::connect(sock))
         .await
         .ok()?
         .ok()?;
+    query_focus(stream, timeout).await
+}
+
+async fn query_focus(mut stream: UnixStream, timeout: Duration) -> Option<Option<u64>> {
     tokio::time::timeout(timeout, stream.write_all(b"\"FocusedWindow\"\n"))
         .await
         .ok()?
@@ -161,13 +171,13 @@ pub(super) async fn query_niri_focused_window_at(
         .await
         .ok()?
         .ok()?;
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream.take(65537));
     let mut line = String::new();
     let bytes = tokio::time::timeout(timeout, reader.read_line(&mut line))
         .await
         .ok()?
         .ok()?;
-    if bytes == 0 {
+    if bytes == 0 || bytes > 65536 || !line.ends_with('\n') {
         return None;
     }
     parse_focused_window_id(&line)

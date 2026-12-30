@@ -278,6 +278,11 @@ pub enum DaemonResponse {
     KeyboardFocus { namespace: Option<String> },
     PerformanceReview(super::PerformanceReview),
     SceneReview(super::SceneReview),
+    /// Current process only. No user state or environment is returned.
+    ProbeSession {
+        pid: u32,
+        ephemeral: bool,
+    },
 }
 
 /// Asynchronous server-pushed events streamed after `DaemonRequest::SubscribeEvents`.

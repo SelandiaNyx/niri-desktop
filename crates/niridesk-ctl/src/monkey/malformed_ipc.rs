@@ -272,10 +272,12 @@ pub(super) async fn run_malformed_ipc_fuzz(
 
     for probe in probes {
         out.probes_executed += 1;
-        let probe_err = execute_raw_probe(&config.socket_path, &probe).await;
+        let probe_err = execute_raw_probe(&config.socket_path, &probe, client.peer_pid()).await;
         if let Some(reason) = probe_err {
-            out.failures
-                .push(format!("Malformed IPC probe '{}' failed: {reason}", probe.label));
+            out.failures.push(format!(
+                "Malformed IPC probe '{}' failed: {reason}",
+                probe.label
+            ));
         } else {
             // Confirm daemon stayed healthy and within `ping_budget_us` after the malformed frame.
             let ping_started = Instant::now();
@@ -317,13 +319,26 @@ pub(super) async fn run_malformed_ipc_fuzz(
     Ok(out)
 }
 
-async fn execute_raw_probe(sock: &std::path::Path, probe: &RawFrameProbe) -> Option<String> {
+async fn execute_raw_probe(
+    sock: &std::path::Path,
+    probe: &RawFrameProbe,
+    expected: Option<u32>,
+) -> Option<String> {
     let mut stream = match tokio::time::timeout(PROBE_IO_TIMEOUT, UnixStream::connect(sock)).await {
         Ok(Ok(s)) => s,
         Ok(Err(err)) => return Some(format!("connect failed: {err}")),
         Err(_) => return Some("connect timed out".to_string()),
     };
 
+    // Sending a valid frame first would invalidate the malformed-first-frame
+    // check. Bind each raw stream to the already authenticated client PID.
+    if !stream.peer_cred().is_ok_and(|cred| {
+        cred.uid() == niridesk_fs::real_uid()
+            && expected.is_some()
+            && cred.pid().and_then(|n| u32::try_from(n).ok()) == expected
+    }) {
+        return Some("IPC peer changed before malformed frame".into());
+    }
     if !probe.bytes.is_empty() {
         match tokio::time::timeout(PROBE_IO_TIMEOUT, stream.write_all(&probe.bytes)).await {
             Err(_) => return Some("write timed out".to_string()),

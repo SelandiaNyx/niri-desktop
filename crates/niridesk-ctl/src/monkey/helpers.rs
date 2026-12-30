@@ -26,12 +26,25 @@ pub(super) async fn connect_client(
     sock: &Path,
     codec: WireCodec,
 ) -> Result<IpcClient, MonkeyHarnessError> {
-    IpcClient::connect_with_codec(sock, codec)
+    let mut client = IpcClient::connect_with_codec(sock, codec)
         .await
         .map_err(|source| MonkeyHarnessError::Ipc {
             socket: sock.to_path_buf(),
             source,
-        })
+        })?;
+    // All workers, including the mixed-codec burst, authenticate the
+    // connection they keep. Do not fall back to ping or an inferred path.
+    let ready = client
+        .call(DaemonRequest::MonkeyProbe(MonkeyAction::ProbeSession))
+        .await
+        .map_err(|_| MonkeyHarnessError::Isolation)?;
+    match ready {
+        DaemonResponse::ProbeSession {
+            pid,
+            ephemeral: true,
+        } if client.peer_pid() == Some(pid) => Ok(client),
+        _ => Err(MonkeyHarnessError::Isolation),
+    }
 }
 
 pub(super) async fn timed_call(

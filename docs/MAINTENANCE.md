@@ -175,23 +175,9 @@
 
 ## 3. 隔离嵌套预览与 5 阶段 Chaos Monkey 测试
 
-开发调试或执行压测时，**严禁直接对正式宿主会话注入虚拟键鼠或高频洪水通知**。请始终使用 `niri/preview.kdl`（该配置刻意不加载 `conf/01-startup.kdl` 与本机边缘硬件覆盖，并禁用 `recent-windows` 防止 `Mod=Alt` 时 `Alt+Tab` 冲突，不会污染宿主 `systemd --user` 或正式 D-Bus 环境）。模块化压测器（`crates/niridesk-ctl/src/monkey/`）除原有 5 阶段外，已扩展 **Stage 1B**（`malformed_ipc.rs`：`24` 项畸形 IPC 帧头/尾随字节探测、`33` 项 `OpenStudioCard` ID 校验探测（`16` 合法 + `17` 非法）与 `DesktopMode` 校验探测）与 **Stage 5A**（`stage5_themes_edges/`：`FloatingIslands <-> UnifiedSpine` × 4 `DockEdge` × `show_telemetry` 矩阵），并在 `warmup_ops` 覆盖全浮层族且在基线/Stage 5/终态通过 `wait_for_reclaim_settled` 等待延迟 unmap 与 `350ms` `unrealize`/`malloc_trim(0)` 稳态回收；Stage 2 涵盖 Omni-Ray 逐级 `Esc` 校验及 `AxisSource::Wheel` 规范滚轮帧序，且 `niridesk-shell` 通过 `pending_unmaps` 帧时钟守卫防止快速翻转表面时触发 EGL mid-frame unmap 死锁：
+请按[隔离执行方式](../VALIDATION.md#隔离执行方式)运行完整压测。不要将测试命令指向正在使用的桌面。只启动一个新的会话总线，仍可能沿用原有显示、设置和剪贴板。
 
-```bash
-# 1. 启动独立嵌套 Niri 预览窗口（内部 Mod 键自动映射为 Alt，按 Ctrl+Alt+Escape 退出）
-niri --config niri/preview.kdl
-
-# 2. 在嵌套 Niri 的 WAYLAND_DISPLAY、私有 D-Bus 与临时 Socket (--ephemeral 不写宿主 ~/.config) 下运行完整 5 阶段压测
-dbus-run-session -- bash -c '
-  export NIRIDESK_PRIVATE_PROBE=1
-  sock="$(mktemp -u /tmp/niridesk-monkey-XXXXXX.sock)"
-  ./target/release/niridesk-shell --ephemeral --socket "$sock" &
-  shell_pid=$!
-  trap "kill $shell_pid 2>/dev/null || true; rm -f $sock" EXIT
-  for _ in {1..40}; do ./target/release/niridesk-ctl --socket "$sock" ping >/dev/null 2>&1 && break; sleep 0.05; done
-  ./target/release/niridesk-ctl --socket "$sock" monkey --wayland-input --rounds 1 --report /tmp/monkey-report.json
-'
-```
+遇到“无法核实隔离测试会话”时，请先确认 Shell、控制器和测试程序来自同一份源码，并通过仓库的启动脚本进入预览。服务被替换、发现实体输出、同名套接字已失效时，本次测试会停止。
 
 ---
 

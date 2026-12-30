@@ -31,7 +31,6 @@ pub(super) struct AudioBrightnessState {
     mpris: Option<MprisController>,
     selected_mpris_bus: Option<String>,
     ephemeral: bool,
-    host_safe_dbus: bool,
     allow_compositor_connect: bool,
     ui_tx: mpsc::UnboundedSender<UiEvent>,
 }
@@ -115,12 +114,6 @@ impl AudioBrightnessState {
             let _ = tx.send((true, u32::from(user_state.night_light.kelvin)));
         }
 
-        let is_private_probe = env::var("NIRIDESK_PRIVATE_PROBE").ok().as_deref() == Some("1");
-        let host_safe_dbus = !ephemeral
-            || is_private_probe
-            || env::var("DBUS_SESSION_BUS_ADDRESS").ok().is_some_and(|a| {
-                a.contains("/tmp/") || a.contains("niridesk-") || a.contains("private")
-            });
         Self {
             audio,
             audio_commands,
@@ -132,7 +125,6 @@ impl AudioBrightnessState {
             mpris: None,
             selected_mpris_bus: None,
             ephemeral,
-            host_safe_dbus,
             allow_compositor_connect,
             ui_tx: ui_tx.clone(),
         }
@@ -174,7 +166,7 @@ impl AudioBrightnessState {
     }
 
     async fn ensure_mpris(&mut self) -> Option<MprisController> {
-        if self.ephemeral || !self.host_safe_dbus {
+        if self.ephemeral {
             return None;
         }
         if let Some(ref mp) = self.mpris {

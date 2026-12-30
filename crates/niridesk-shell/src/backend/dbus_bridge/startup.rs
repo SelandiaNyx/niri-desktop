@@ -81,7 +81,7 @@ impl DbusBridge {
         }
 
         // 3. MPRIS Session Client
-        let mpris_client = if host_safe_dbus {
+        let mpris_client = if !ephemeral {
             MprisController::connect_session().await.ok()
         } else {
             None
@@ -123,9 +123,7 @@ impl DbusBridge {
                     let _ = ui_c.send(UiEvent::MprisUpdated(track));
                 }
             });
-            if !ephemeral
-                && let Ok((mut mpris_rx, mpris_sig_task)) = mp.subscribe_active_track().await
-            {
+            if let Ok((mut mpris_rx, mpris_sig_task)) = mp.subscribe_active_track().await {
                 bg_tasks.push(mpris_sig_task);
                 let ui_mpris = ui_tx.clone();
                 bg_tasks.push(tokio::spawn(async move {

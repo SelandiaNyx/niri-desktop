@@ -308,9 +308,17 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
         }
         CliCommand::Monkey(cli_args) => {
             let cfg = MonkeyConfig::from_cli_args(&sock, cli_args);
-            let report = run_monkey_suite(cfg)
-                .await
-                .map_err(|e| CtlError::Monkey(sanitize_terminal_text(&e.to_string())))?;
+            let report = run_monkey_suite(cfg).await.map_err(|error| match error {
+                crate::monkey::MonkeyHarnessError::Isolation => CtlError::Monkey(
+                    niridesk_design::tr(
+                        locale,
+                        "无法核实隔离测试会话。请使用独立的预览环境。",
+                        "Cannot verify the test session. Use an isolated desktop preview.",
+                    )
+                    .to_owned(),
+                ),
+                other => CtlError::Monkey(sanitize_terminal_text(&other.to_string())),
+            })?;
             if format == OutputFormat::Json {
                 println!(
                     "{}",
