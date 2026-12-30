@@ -78,6 +78,7 @@ pub fn build_studio_window(
         &chrome.overlay_host,
         &chrome.stack,
         &jump_catalog,
+        &runtime.applications,
         &coord,
         &runtime.theme_state,
         Rc::clone(&nav.activate_tab_only_fn),

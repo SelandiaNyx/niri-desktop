@@ -77,6 +77,9 @@ pub struct GpuEngineUtilization {
     pub video_enhance_percent: f32,
     pub copy_percent: f32,
     pub compute_percent: f32,
+    /// Additional driver-defined engine classes such as xe's "other".
+    #[serde(default)]
+    pub other_percent: f32,
 }
 
 impl GpuEngineUtilization {
@@ -87,6 +90,7 @@ impl GpuEngineUtilization {
             self.video_enhance_percent,
             self.copy_percent,
             self.compute_percent,
+            self.other_percent,
         ]
         .into_iter()
         .filter(|v| v.is_finite())
@@ -122,7 +126,9 @@ pub struct GpuTelemetry {
     /// None when runtime state is unavailable or transitional.
     #[serde(default)]
     pub runtime_suspended: Option<bool>,
-    pub busy_percent: f32,
+    /// A matched counter delta or a device-wide driver reading. Missing
+    /// evidence (including an incomplete walk) must not appear as idle.
+    pub busy_percent: Option<f32>,
     pub engines: GpuEngineUtilization,
     pub vram_total_bytes: u64,
     pub vram_used_bytes: u64,
@@ -136,6 +142,16 @@ pub struct GpuTelemetry {
     pub pkg_temp_c: Option<f32>,
     pub vram_temp_c: Option<f32>,
     pub fan_rpm: Option<u32>,
+}
+
+impl GpuTelemetry {
+    /// Preserve an observed zero. A missing sensor or malformed value is
+    /// distinct both in labels and in sampled histories.
+    pub fn usage_percent(&self) -> Option<f32> {
+        self.busy_percent
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| if v == 0.0 { 0.0 } else { v.min(100.0) })
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,18 +202,24 @@ pub(super) struct CpuTicks {
     pub(super) total: u64,
 }
 
-pub(super) const ENGINE_KEYS: [&str; 5] = ["rcs", "vcs", "vecs", "bcs", "ccs"];
-
 #[derive(Debug, Clone, Default)]
 pub(super) struct DrmFdinfoSnapshot {
-    /// Per `drm-client-id` active cycles per engine `[rcs, vcs, vecs, bcs, ccs]` (Intel `xe`/`i915`).
-    pub(super) client_cycles: HashMap<u64, [u64; 5]>,
-    /// Hardware monotonic total cycles per engine `[rcs, vcs, vecs, bcs, ccs]` (Intel `xe`/`i915`).
-    pub(super) total_cycles: [u64; 5],
-    /// Per `drm-client-id` active engine time in nanoseconds (AMD `amdgpu` `drm-engine-*`).
-    pub(super) client_engine_ns: HashMap<u64, [u64; 5]>,
+    pub(super) clients: HashMap<u64, DrmClientCounters>,
     /// Wall-clock instant of this sample for converting `drm-engine-*` ns deltas into `%`.
     pub(super) sample_at: Option<Instant>,
+}
+
+/// Four independent extended counters accompany the five common classes.
+/// See gpu_telemetry::fdinfo for the on-wire names and output categories.
+pub(super) const DRM_ENGINE_SLOTS: usize = 9;
+
+/// Keep zero distinct from an unsupported engine or a missing baseline.
+#[derive(Debug, Clone, Default)]
+pub(super) struct DrmClientCounters {
+    pub(super) cycles: [Option<u64>; DRM_ENGINE_SLOTS],
+    pub(super) totals: [Option<u64>; DRM_ENGINE_SLOTS],
+    pub(super) engine_ns: [Option<u64>; DRM_ENGINE_SLOTS],
+    pub(super) capacity: [Option<u64>; DRM_ENGINE_SLOTS],
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -10,13 +10,13 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{ProcessGroup, ProcessTreeNode, UserSignal, signal_process_group};
+use niridesk_sys::{ProcessGroup, ProcessTreeNode, UserSignal};
 use crate::domains::process_actions::process_job;
 
 use super::formatters::{format_group_mem_tooltip, format_group_op_result};
 use super::group_popover::build_group_manage_popover;
 use super::tree_render::populate_group_children;
-use crate::domains::performance_gaming::task_manager::ProcessRowContext;
+use crate::domains::performance_gaming::task_manager::{ProcessRowContext, paging::ProcessPages};
 use crate::domains::{app_icon_widget, configure_ellipsize, confirm_destructive, set_pointer};
 use crate::i18n_helpers::format_bytes_compact;
 
@@ -24,13 +24,21 @@ pub(super) fn build_expandable_group_widget(
     group: ProcessGroup,
     matched_child_pids: Option<HashSet<i32>>,
     expanded_groups: &Rc<RefCell<HashSet<String>>>,
+    pages: &Rc<ProcessPages>,
+    child_limit: usize,
+    direct_pid: Option<i32>,
     ctx: &ProcessRowContext<'_>,
 ) -> gtk4::Box {
     let locale = ctx.locale;
     let group_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     group_box.add_css_class("nd-proc-group");
 
-    let auto_expand = matched_child_pids.is_some();
+    let shown = matched_child_pids.as_ref().map_or(group.members.len(), HashSet::len);
+    let matches = |m: &ProcessTreeNode| matched_child_pids.as_ref().is_none_or(|set| set.contains(&m.process.pid));
+    let direct_match = direct_pid.and_then(|pid| {
+        group.members.iter().filter(|m| matches(m)).position(|m| m.process.pid == pid)
+    });
+    let auto_expand = matched_child_pids.is_some() || direct_match.is_some();
     let initially_expanded =
         auto_expand || expanded_groups.borrow().contains(group.key.as_str());
 
@@ -75,7 +83,14 @@ pub(super) fn build_expandable_group_widget(
     configure_ellipsize(&name_lbl, 24);
     title_box.append(&name_lbl);
 
-    let count_badge = gtk4::Label::new(Some(&format!("({})", group.members.len())));
+    let total = group.members.len();
+    let counts = if shown < total { format!("({shown} / {total})") } else { format!("({total})") };
+    let count_badge = gtk4::Label::new(Some(&counts));
+    count_badge.set_tooltip_text(Some(tr(
+        locale,
+        "组操作适用于整组中可控制的进程，包括筛选或分页隐藏的进程。",
+        "Group actions include all eligible processes, even on other pages or hidden by a filter.",
+    )));
     count_badge.add_css_class("nd-proc-count-badge");
     count_badge.add_css_class("nd-tabular");
     count_badge.set_valign(gtk4::Align::Center);
@@ -104,8 +119,8 @@ pub(super) fn build_expandable_group_widget(
     header_row.append(&mem_pill);
 
     // Group-level Manage popover button (Pause / Resume / CPU Core Pin / Force Kill Group)
-    let group_targets = group.control_targets();
-    let has_controllable = !group_targets.is_empty();
+    let group_targets = group.control_selection();
+    let has_controllable = group_targets.is_some();
     let manage_btn = gtk4::MenuButton::builder()
         .label(tr(locale, "整组", "Group"))
         .valign(gtk4::Align::Center)
@@ -157,11 +172,8 @@ pub(super) fn build_expandable_group_widget(
     end_btn.set_sensitive(can_end_group);
     if ctx.rt.read_only_mode {
         end_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
-    } else if !has_controllable {
-        end_btn.set_tooltip_text(Some(tr(locale, "展开列表后可逐项管理。", "Expand the list to manage individual processes.")));
-    } else {
+    } else if let Some(selection) = group_targets {
         set_pointer(&end_btn);
-        let target_pids = group_targets;
         let group_title = group.display_name.clone();
         let rt_c = ctx.rt.clone();
         let st_c = ctx.status_lbl.clone();
@@ -171,7 +183,7 @@ pub(super) fn build_expandable_group_widget(
             if rt_c.read_only_mode {
                 return;
             }
-            let pid_count = target_pids.len();
+            let pid_count = selection.count();
             let heading = match locale {
                 UiLocale::ZhCn => format!("结束应用组 {group_title}（共 {pid_count} 个进程）？"),
                 UiLocale::EnUs => format!("End app group {group_title} ({pid_count} processes)?"),
@@ -183,7 +195,7 @@ pub(super) fn build_expandable_group_widget(
             );
             let accept = tr(locale, "结束整组", "End Group");
             let btn_confirm = btn.clone();
-            let targets = target_pids.clone();
+            let targets = selection.clone();
             let rt_bg = rt_c.clone();
             let st_done = st_c.clone();
             let coord_done = coord_c.clone();
@@ -197,7 +209,7 @@ pub(super) fn build_expandable_group_widget(
                 let slot_fin = slot_done.clone();
                 coord_done.spawn_scoped(
                     &rt_bg,
-                    process_job(locale, move || signal_process_group(&targets, UserSignal::Terminate)),
+                    process_job(locale, move || targets.signal(UserSignal::Terminate)),
                     move |res| match res {
                         Ok(summary) => {
                             let msg = format_group_op_result(
@@ -227,6 +239,12 @@ pub(super) fn build_expandable_group_widget(
                 );
             });
         });
+    } else {
+        end_btn.set_tooltip_text(Some(tr(
+            locale,
+            "无法核实整组归属，请展开列表逐项管理。",
+            "Group ownership could not be verified. Expand the list to manage individual processes.",
+        )));
     }
     header_row.append(&end_btn);
 
@@ -239,15 +257,15 @@ pub(super) fn build_expandable_group_widget(
     group_box.append(&children_box);
 
     let populated = Rc::new(Cell::new(false));
-    let nodes_to_show: Vec<ProcessTreeNode> = if let Some(ref hit_pids) = matched_child_pids {
-        group
-            .members
-            .into_iter()
-            .filter(|m| hit_pids.contains(&m.process.pid))
-            .collect()
-    } else {
-        group.members
-    };
+    // Paging is a view-only operation. Compute it after constructing the
+    // header and its full verified action targets, before allocating any
+    // child row. The lazy callback retains only this bounded slice.
+    let visible = pages.child(&children_box, &group.key, shown, child_limit, direct_match, ctx);
+    let nodes_to_show: Vec<ProcessTreeNode> = group.members.into_iter()
+        .filter(matches)
+        .skip(visible.start)
+        .take(visible.len())
+        .collect();
 
     // Populate immediately when already expanded (e.g. preserved across 2s refresh or search hit).
     if initially_expanded {

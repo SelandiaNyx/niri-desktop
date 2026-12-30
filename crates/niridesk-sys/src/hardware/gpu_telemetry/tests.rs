@@ -1,7 +1,7 @@
 //! Unit tests for `gpu_telemetry` submodules (xe ioctl validation, clock/profile parsers,
 //! hwmon sensor precedence, bounded `nvidia-smi` fallback guards, and fdinfo delta math).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::mem::{align_of, size_of};
 use std::os::unix::fs::symlink;
@@ -20,7 +20,6 @@ use super::{
 };
 use crate::hardware::types::{DrmFdinfoSnapshot, GpuDeviceInfo, HardwareError};
 
-type TargetPdevs = HashSet<String>;
 type FdinfoMap = HashMap<String, DrmFdinfoSnapshot>;
 type XeRegionTuple = (u64, u64, u64);
 
@@ -304,7 +303,7 @@ fn nvidia_smi_parser_handles_non_finite_clamping_overflow_and_bdf_guards() {
     // Extra trailing columns tolerated; clamping, negative power, zero cap, out-of-range temp.
     let sample = parse_nvidia_smi_csv_line("140, 4096, 1024, 1500, 2000, -5.0, 0.0, 999.0, extra")
         .expect("9-column csv should parse");
-    assert_eq!(sample.busy_percent, 100.0);
+    assert_eq!(sample.busy_percent, Some(100.0));
     assert_eq!(sample.vram_total_bytes, 4096 * 1024 * 1024);
     assert_eq!(sample.vram_used_bytes, 1024 * 1024 * 1024);
     assert_eq!(sample.cur_freq_mhz, 1500);
@@ -320,7 +319,7 @@ fn nvidia_smi_parser_handles_non_finite_clamping_overflow_and_bdf_guards() {
         u64::MAX
     ))
     .expect("non-finite csv should parse");
-    assert_eq!(nf.busy_percent, 0.0);
+    assert_eq!(nf.busy_percent, None);
     assert_eq!(nf.vram_total_bytes, u64::MAX);
     assert_eq!(nf.vram_used_bytes, u64::MAX);
     assert_eq!(nf.cur_freq_mhz, 0);
@@ -332,7 +331,7 @@ fn nvidia_smi_parser_handles_non_finite_clamping_overflow_and_bdf_guards() {
     // Exact boundary values for temperature (-40.0..=150.0), busy clamp, and power_watts.
     let lo = parse_nvidia_smi_csv_line("-12.5, 0, 0, 0, 0, 0.0, 0.1, -40.0")
         .expect("lower boundary csv");
-    assert_eq!(lo.busy_percent, 0.0);
+    assert_eq!(lo.busy_percent, None);
     assert_eq!(lo.power_watts, Some(0.0));
     assert_eq!(lo.power_cap_watts, Some(0.1));
     assert_eq!(lo.temp_c, Some(-40.0));
@@ -346,7 +345,7 @@ fn nvidia_smi_parser_handles_non_finite_clamping_overflow_and_bdf_guards() {
     // Regression: `-0.0` busy_percent and temp_c must also normalize to `+0.0`.
     let neg_zero = parse_nvidia_smi_csv_line("-0.0, 1, 1, 1, 1, -0.0, 300.5, -0.0")
         .expect("negative zero csv");
-    assert_eq!(neg_zero.busy_percent.to_bits(), 0.0_f32.to_bits());
+    assert_eq!(neg_zero.busy_percent.unwrap().to_bits(), 0.0_f32.to_bits());
     assert_eq!(
         neg_zero.power_watts.map(f32::to_bits),
         Some(0.0_f32.to_bits())
@@ -378,7 +377,7 @@ fn nvidia_smi_parser_handles_non_finite_clamping_overflow_and_bdf_guards() {
 
 #[test]
 fn fdinfo_cycles_and_engine_ns_cover_all_engines_aliases_and_regressions() {
-    let targets: TargetPdevs = ["0000:0a:00.0".to_string()].into_iter().collect();
+    let expected = "0000:0a:00.0";
     let mut prev_map: FdinfoMap = HashMap::new();
     let mut cur_map: FdinfoMap = HashMap::new();
 
@@ -390,7 +389,7 @@ fn fdinfo_cycles_and_engine_ns_cover_all_engines_aliases_and_regressions() {
         "drm-pdev: 0000:0a:00.0\u{200B}\ndrm-client-id: 1\ndrm-cycles-rcs: 100\n",
         "drm-pdev: 0000:0a:00.0\ndrm-client-id: 1\ndrm-engine-unknown: 999 ns\n",
     ] {
-        parse_single_drm_fdinfo(ignored, &targets, &mut prev_map);
+        parse_single_drm_fdinfo(ignored, expected, &mut prev_map);
     }
     assert!(prev_map.is_empty());
 
@@ -403,18 +402,17 @@ fn fdinfo_cycles_and_engine_ns_cover_all_engines_aliases_and_regressions() {
          drm-cycles-bcs: 25\ndrm-total-cycles-bcs: 1000\n\
          drm-cycles-ccs: 10\ndrm-total-cycles-ccs: 1000\n\
          drm-engine-dec-unified: 100000000 ns\n",
-        &targets,
+        expected,
         &mut prev_map,
     );
-    // NOTE: Duplicate `drm-client-id: 1` retains first `client_cycles` via `or_insert`,
-    // while `total_cycles` advances to the maximum observed.
+    // Duplicate fds must never mix an old active counter with a new total.
     parse_single_drm_fdinfo(
         "drm-pdev: 0000:0a:00.0\ndrm-client-id: 1\n\
          drm-cycles-rcs: 999\ndrm-total-cycles-rcs: 1000\n",
-        &targets,
+        expected,
         &mut prev_map,
     );
-    assert_eq!(prev_map["0000:0a:00.0"].client_cycles[&1][0], 200);
+    assert_eq!(prev_map["0000:0a:00.0"].clients[&1].cycles[0], Some(200));
 
     parse_single_drm_fdinfo(
         "drm-pdev: 0000:0a:00.0\ndrm-client-id: 1\n\
@@ -424,14 +422,14 @@ fn fdinfo_cycles_and_engine_ns_cover_all_engines_aliases_and_regressions() {
          drm-cycles-bcs: 125\ndrm-total-cycles-bcs: 2000\n\
          drm-cycles-ccs: 510\ndrm-total-cycles-ccs: 2000\n\
          drm-engine-dec: 350000000 ns\n",
-        &targets,
+        expected,
         &mut cur_map,
     );
     // Client 2 exists only in `cur` -> must not inflate utilization deltas.
     parse_single_drm_fdinfo(
         "drm-pdev: 0000:0a:00.0\ndrm-client-id: 2\n\
          drm-cycles-rcs: 900\ndrm-total-cycles-rcs: 2000\n",
-        &targets,
+        expected,
         &mut cur_map,
     );
 
@@ -441,20 +439,15 @@ fn fdinfo_cycles_and_engine_ns_cover_all_engines_aliases_and_regressions() {
     let cur = cur_map.get_mut("0000:0a:00.0").expect("cur snapshot");
     cur.sample_at = Some(t0 + Duration::from_millis(500));
 
-    let util = compute_fdinfo_engine_utilization(prev, cur);
+    let util = compute_fdinfo_engine_utilization(prev, cur).unwrap();
     assert!((util.render_3d_percent - 50.0).abs() < 0.01);
     assert!((util.video_decode_percent - 30.0).abs() < 0.01); // cycle delta wins over ns delta
     assert!((util.video_enhance_percent - 20.0).abs() < 0.01);
     assert!((util.copy_percent - 10.0).abs() < 0.01);
     assert!((util.compute_percent - 50.0).abs() < 0.01);
 
-    // Counter regression produces 0% rather than underflow.
-    let regressed = compute_fdinfo_engine_utilization(cur, prev);
-    assert_eq!(regressed.render_3d_percent, 0.0);
-    assert_eq!(regressed.video_decode_percent, 0.0);
-    assert_eq!(regressed.video_enhance_percent, 0.0);
-    assert_eq!(regressed.copy_percent, 0.0);
-    assert_eq!(regressed.compute_percent, 0.0);
+    // A reset cannot establish that the GPU is idle.
+    assert!(compute_fdinfo_engine_utilization(cur, prev).is_none());
 
     // AMD monotonic ns-only path across aliases + missing sample_at guard + clamping.
     let mut ns_prev_map: FdinfoMap = HashMap::new();
@@ -464,7 +457,7 @@ fn fdinfo_cycles_and_engine_ns_cover_all_engines_aliases_and_regressions() {
          drm-engine-gfx: 100000000 ns\ndrm-engine-dec: 0 ns\n\
          drm-engine-enc-ll: 50000000 ns\ndrm-engine-dma: 25000000 ns\n\
          drm-engine-compute: 10000000 ns\n",
-        &targets,
+        expected,
         &mut ns_prev_map,
     );
     parse_single_drm_fdinfo(
@@ -472,16 +465,16 @@ fn fdinfo_cycles_and_engine_ns_cover_all_engines_aliases_and_regressions() {
          drm-engine-rcs: 900000000 ns\ndrm-engine-vcs: 250000000 ns\n\
          drm-engine-vecs: 150000000 ns\ndrm-engine-bcs: 75000000 ns\n\
          drm-engine-ccs: 60000000 ns\n",
-        &targets,
+        expected,
         &mut ns_cur_map,
     );
     let ns_prev = ns_prev_map.get_mut("0000:0a:00.0").expect("ns_prev");
     let ns_cur = ns_cur_map.get_mut("0000:0a:00.0").expect("ns_cur");
-    assert_eq!(compute_fdinfo_engine_utilization(ns_prev, ns_cur).render_3d_percent, 0.0);
+    assert!(compute_fdinfo_engine_utilization(ns_prev, ns_cur).is_none());
 
     ns_prev.sample_at = Some(t0);
     ns_cur.sample_at = Some(t0 + Duration::from_millis(500));
-    let ns_util = compute_fdinfo_engine_utilization(ns_prev, ns_cur);
+    let ns_util = compute_fdinfo_engine_utilization(ns_prev, ns_cur).unwrap();
     assert_eq!(ns_util.render_3d_percent, 100.0); // 800ms / 500ms clamped to 100%
     assert!((ns_util.video_decode_percent - 50.0).abs() < 0.01);
     assert!((ns_util.video_enhance_percent - 20.0).abs() < 0.01);

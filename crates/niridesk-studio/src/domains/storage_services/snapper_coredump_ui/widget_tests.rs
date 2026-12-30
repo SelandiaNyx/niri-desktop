@@ -45,6 +45,7 @@ fn state_messages_and_summary_remain_single_language() {
             SnapshotIssue::TimedOut,
             SnapshotIssue::UnverifiedSource,
             SnapshotIssue::Unavailable,
+            SnapshotIssue::ListUnavailable,
             SnapshotIssue::Private,
         ] {
             let text = actions::error_text(loc, &error);

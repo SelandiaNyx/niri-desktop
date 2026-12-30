@@ -11,7 +11,7 @@ use niridesk_sys::{ProcessEntry, UserSignal};
 use crate::domains::process_actions::process_job;
 use super::popover_controls::build_process_manage_popover;
 use super::{
-    DEFAULT_PROCESS_DISPLAY_CAP, ProcScopeFilter, ProcSortMode, ProcessRowContext, ProcessViewOptions, TaskSnapshot,
+    paging::FLAT_ROWS, ProcScopeFilter, ProcSortMode, ProcessRowContext, ProcessViewOptions, TaskSnapshot,
 };
 use crate::domains::{
     app_icon_widget, clear_box_children, configure_ellipsize, confirm_destructive, score_search_match,
@@ -114,7 +114,7 @@ pub(super) fn sort_filtered_processes(
 pub(super) fn populate_process_rows(
     container: &gtk4::Box,
     count_lbl: &gtk4::Label,
-    expand_btn: &gtk4::Button,
+    pager: &gtk4::Box,
     snapshot: &TaskSnapshot,
     opts: &ProcessViewOptions<'_>,
     ctx: &ProcessRowContext<'_>,
@@ -149,7 +149,10 @@ pub(super) fn populate_process_rows(
             continue;
         };
         if in_scope {
-            filtered.push((score, p, icon_spec, friendly));
+            // A process named like a PID must never displace that PID
+            // below the fold, even when the user sorts by CPU or memory.
+            let rank = if pid_str == opts.query.trim() { u32::MAX } else { score };
+            filtered.push((rank, p, icon_spec, friendly));
         } else {
             hidden_other_scope += 1;
         }
@@ -159,37 +162,19 @@ pub(super) fn populate_process_rows(
 
     let total_matched = filtered.len();
     let total_all = procs.len();
-    let limit = if opts.show_all || searching {
-        total_matched
-    } else {
-        total_matched.min(DEFAULT_PROCESS_DISPLAY_CAP)
+    let visible = opts.pages.top(pager, container, total_matched, FLAT_ROWS, ctx);
+    let summary = match (locale, hidden_other_scope) {
+        (UiLocale::ZhCn, 0) => format!("共 {total_matched} 个进程（系统总计 {total_all} 个）"),
+        (UiLocale::ZhCn, _) => format!(
+            "共 {total_matched} 个进程（另有 {hidden_other_scope} 个匹配项在「全部进程」中）"
+        ),
+        (UiLocale::EnUs, 0) => format!("{total_matched} processes ({total_all} total)"),
+        (UiLocale::EnUs, _) => format!(
+            "{total_matched} processes ({hidden_other_scope} more matches under All)"
+        ),
     };
-    expand_btn.set_visible(total_matched > limit);
-
-    count_lbl.set_text(&match locale {
-        UiLocale::ZhCn => {
-            if hidden_other_scope > 0 {
-                format!(
-                    "共显示 {total_matched} 个进程（另有 {hidden_other_scope} 个匹配项在「全部进程」中）"
-                )
-            } else if limit < total_matched {
-                format!("显示前 {limit} / {total_matched} 个匹配进程（系统总计 {total_all} 个）")
-            } else {
-                format!("共显示 {total_matched} 个进程（系统总计 {total_all} 个）")
-            }
-        }
-        UiLocale::EnUs => {
-            if hidden_other_scope > 0 {
-                format!(
-                    "Showing {total_matched} processes ({hidden_other_scope} more matches under All)"
-                )
-            } else if limit < total_matched {
-                format!("Showing {limit} of {total_matched} matching processes ({total_all} total)")
-            } else {
-                format!("Showing {total_matched} processes ({total_all} total)")
-            }
-        }
-    });
+    count_lbl.set_text(&summary);
+    count_lbl.set_tooltip_text(Some(&summary));
 
     if filtered.is_empty() {
         let empty_msg = if hidden_other_scope > 0 {
@@ -216,7 +201,7 @@ pub(super) fn populate_process_rows(
         return;
     }
 
-    for (_, proc, icon_spec, friendly) in filtered.into_iter().take(limit) {
+    for (_, proc, icon_spec, friendly) in filtered.drain(visible) {
         let row = build_process_row_widget(
             proc,
             icon_spec.as_deref(),

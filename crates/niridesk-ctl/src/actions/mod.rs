@@ -45,7 +45,9 @@ pub enum CtlError {
         source: niridesk_ipc::IpcError,
     },
 
-    #[error("daemon returned error [{code:?}]: {message}")]
+    // The dispatcher has already localized and sanitized the diagnostic.
+    // Preserve the typed code for callers without printing the Rust enum.
+    #[error("{message}")]
     Daemon {
         code: niridesk_ipc::ErrorCode,
         message: String,
@@ -63,7 +65,9 @@ pub enum CtlError {
         source: std::io::Error,
     },
 
-    #[error("lock failed: daemon unreachable ({daemon_reason}) and no fallback locker binary found")]
+    #[error(
+        "lock failed: daemon unreachable ({daemon_reason}) and no fallback locker binary found"
+    )]
     LockFallbackUnavailable { daemon_reason: String },
 
     #[error("color picker failed: {0}")]
@@ -114,14 +118,8 @@ pub fn resolve_active_cli_locale() -> UiLocale {
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
     {
         for (rel, keys) in [
-            (
-                "niridesk/language.json",
-                &["ui_language", "locale"][..],
-            ),
-            (
-                "niridesk/appearance.json",
-                &["locale", "ui_language"][..],
-            ),
+            ("niridesk/language.json", &["ui_language", "locale"][..]),
+            ("niridesk/appearance.json", &["locale", "ui_language"][..]),
         ] {
             let path = state_base.join(rel);
             if let Some(raw) = read_string_bounded(&path, 256 * 1024, true)
@@ -228,7 +226,11 @@ mod tests {
         fs::write(&ok_bin, b"#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(&ok_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let search = format!(".:relative/dir:{}/bin/../bin:{}", tmp.display(), bin_dir.display());
+        let search = format!(
+            ".:relative/dir:{}/bin/../bin:{}",
+            tmp.display(),
+            bin_dir.display()
+        );
         assert_eq!(
             find_executable_in_path("goodtool", Some(&search)).as_deref(),
             Some(ok_bin.as_path())
@@ -236,20 +238,39 @@ mod tests {
         // Only relative or traversal PATH entries must resolve to None.
         let bad_search = format!(".:relative/dir:{}/bin/../bin", tmp.display());
         assert_eq!(find_executable_in_path("goodtool", Some(&bad_search)), None);
-        assert_eq!(find_executable_in_path("../goodtool", Some(bin_dir.to_str().unwrap())), None);
-        assert_eq!(find_executable_in_path("-flag", Some(bin_dir.to_str().unwrap())), None);
-        assert_eq!(find_executable_in_path(".", Some(bin_dir.to_str().unwrap())), None);
-        assert_eq!(find_executable_in_path("..", Some(bin_dir.to_str().unwrap())), None);
-        assert_eq!(find_executable_in_path("good\ntool", Some(bin_dir.to_str().unwrap())), None);
+        assert_eq!(
+            find_executable_in_path("../goodtool", Some(bin_dir.to_str().unwrap())),
+            None
+        );
+        assert_eq!(
+            find_executable_in_path("-flag", Some(bin_dir.to_str().unwrap())),
+            None
+        );
+        assert_eq!(
+            find_executable_in_path(".", Some(bin_dir.to_str().unwrap())),
+            None
+        );
+        assert_eq!(
+            find_executable_in_path("..", Some(bin_dir.to_str().unwrap())),
+            None
+        );
+        assert_eq!(
+            find_executable_in_path("good\ntool", Some(bin_dir.to_str().unwrap())),
+            None
+        );
         assert_eq!(
             find_executable_in_path("good\u{202E}tool", Some(bin_dir.to_str().unwrap())),
             None
         );
 
         assert!(is_strict_executable_file(&ok_bin));
-        assert!(!is_strict_executable_file(std::path::Path::new("relative/goodtool")));
+        assert!(!is_strict_executable_file(std::path::Path::new(
+            "relative/goodtool"
+        )));
         assert!(!is_strict_executable_file(&tmp.join("bin/../bin/goodtool")));
-        assert!(!is_strict_executable_file(std::path::Path::new("/bin/ls\n")));
+        assert!(!is_strict_executable_file(std::path::Path::new(
+            "/bin/ls\n"
+        )));
 
         let _ = fs::remove_dir_all(&tmp);
     }

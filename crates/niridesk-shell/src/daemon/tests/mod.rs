@@ -334,13 +334,10 @@ pub(super) fn populate_model_fixtures_for_locale(model: &mut ShellModel, locale:
                 has_connected_display: true,
             },
             runtime_suspended: Some(false),
-            busy_percent: 22.0,
+            busy_percent: Some(22.0),
             engines: GpuEngineUtilization {
                 render_3d_percent: 22.0,
-                video_decode_percent: 0.0,
-                video_enhance_percent: 0.0,
-                copy_percent: 0.0,
-                compute_percent: 0.0,
+                ..GpuEngineUtilization::default()
             },
             vram_total_bytes: 12 * 1024 * 1024 * 1024,
             vram_used_bytes: 2 * 1024 * 1024 * 1024,

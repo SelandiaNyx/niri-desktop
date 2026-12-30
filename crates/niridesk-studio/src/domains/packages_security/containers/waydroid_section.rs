@@ -10,7 +10,8 @@ pub(in crate::domains) use launch::wire_waydroid_launch;
 #[cfg(test)]
 mod tests;
 
-use super::super::shared::{AppControlShared, connect_debounced_search};
+use super::super::search_rows::Rendered;
+use super::super::shared::AppControlShared;
 use super::helpers::{RefreshHandler, RefreshRequest, format_waydroid_count_badge};
 use crate::domains::app_controls::cpu_editor::waydroid;
 use crate::domains::{
@@ -49,7 +50,7 @@ struct Pane {
     request: Cell<u64>,
     revision: Cell<u64>,
     shown: Cell<usize>,
-    query: RefCell<String>,
+    rows: Rendered,
     launching: Cell<bool>,
 }
 
@@ -99,6 +100,7 @@ pub(super) fn build_waydroid_section(
     host.append(&cpu);
 
     let search = gtk4::SearchEntry::builder()
+        .search_delay(120)
         .placeholder_text(tr(
             loc,
             "搜索应用名称或安卓包名…",
@@ -150,15 +152,32 @@ pub(super) fn build_waydroid_section(
         request: Cell::new(0),
         revision: Cell::new(0),
         shown: Cell::new(0),
-        query: RefCell::default(),
+        rows: Rendered::default(),
         launching: Cell::new(false),
     });
-    let weak = Rc::downgrade(&view);
-    connect_debounced_search(&search, 120, move || {
-        if let Some(view) = weak.upgrade() {
-            view.render_grid(true);
-        }
-    });
+    let refresh = Rc::downgrade(&view);
+    let retire = Rc::downgrade(&view);
+    // Disable the parent only. The grid itself remains disabled while an
+    // already-confirmed launch is pending, even when filtering completes.
+    view.rows.bind(
+        &search,
+        &scroller,
+        Rc::new(move || {
+            if let Some(view) = refresh.upgrade() {
+                view.render_grid(true);
+            }
+        }),
+        move || {
+            if let Some(view) = retire.upgrade() {
+                // A pending session review must not target a row that was
+                // retired, even after changing back to the same search text.
+                view.revision.set(view.revision.get().saturating_add(1));
+                if let Some(more) = view.more.upgrade() {
+                    more.set_sensitive(false);
+                }
+            }
+        },
+    );
     let weak = Rc::downgrade(&view);
     more.connect_clicked(move |_| {
         if let Some(view) = weak.upgrade() {

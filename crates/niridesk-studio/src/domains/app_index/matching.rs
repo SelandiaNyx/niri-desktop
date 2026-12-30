@@ -19,6 +19,7 @@ impl DesktopAppIndex {
     pub fn from_apps(apps: &[DesktopAppEntry]) -> Self {
         let mut index = Self {
             images: SystemImages::capture(),
+            names: super::names::Names::from_apps(apps),
             ..Self::default()
         };
         for app in apps {

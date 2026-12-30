@@ -284,8 +284,8 @@ fn empty_strings_and_whitespace_only_inputs_format_cleanly() {
         UiLocale::EnUs,
         Duration::ZERO,
     );
-    assert_eq!(err_zh, "守护进程返回错误（代码=参数无效): ");
-    assert_eq!(err_en, "Daemon error [InvalidArgument]: ");
+    assert_eq!(err_zh, "参数无效");
+    assert_eq!(err_en, "Invalid argument");
     assert!(validate_single_language_copy(UiLocale::ZhCn, &err_zh).is_ok());
     assert!(validate_single_language_copy(UiLocale::EnUs, &err_en).is_ok());
 }
@@ -414,7 +414,7 @@ fn human_formatters_strip_ansi_controls_and_canonical_17_bidi_chars() {
         UiLocale::EnUs,
         Duration::ZERO,
     );
-    assert_eq!(err_en, "Daemon error [InternalError]: bad msg[2J");
+    assert_eq!(err_en, "Internal error. bad msg[2J");
     let err_zh = format_response_human(
         &DaemonResponse::Error {
             code: ErrorCode::InternalError,
@@ -423,7 +423,7 @@ fn human_formatters_strip_ansi_controls_and_canonical_17_bidi_chars() {
         UiLocale::ZhCn,
         Duration::ZERO,
     );
-    assert_eq!(err_zh, "守护进程返回错误（代码=内部错误): 已失败");
+    assert_eq!(err_zh, "内部错误。已失败");
 }
 
 #[test]

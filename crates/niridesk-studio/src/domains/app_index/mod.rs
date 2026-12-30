@@ -14,6 +14,7 @@
 mod exec_parsing;
 mod images;
 mod matching;
+mod names;
 mod package_icons;
 mod sandboxes;
 mod scoring;
@@ -55,6 +56,7 @@ impl IndexedAppMeta {
 #[derive(Debug, Clone, Default)]
 pub struct DesktopAppIndex {
     pub(super) by_key: HashMap<String, IndexedAppMeta>,
+    names: names::Names,
     images: images::SystemImages,
     sandboxes: sandboxes::Sandboxes,
     commands: HashMap<String, Option<IndexedAppMeta>>,

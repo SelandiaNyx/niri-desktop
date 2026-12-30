@@ -1,7 +1,7 @@
 //! State container, weak GTK widget bundle, and deterministic teardown helpers for
 //! `task_manager::card_shell`.
 //!
-//! - **Owns**: `TaskCardState` (filter/sort/view cells, callback slots, debounce and live-poll
+//! - **Owns**: `TaskCardState` (filter/sort/view cells, callback slots, idle and live-poll
 //!   `SourceId` slots, monotonic refresh generation) and `WeakCardWidgets`.
 //! - **Does NOT own**: Widget construction, GTK signal wiring, or process row population.
 //! - **Safety**: Storing only `glib::WeakRef` handles inside `WeakCardWidgets` guarantees closures
@@ -13,7 +13,10 @@ use std::rc::Rc;
 
 use gtk4::prelude::ObjectExt;
 
-use super::super::{ProcRefreshSlot, ProcRefreshWeakSlot, ProcScopeFilter, ProcSortMode, ProcViewMode};
+use super::super::paging::ProcessPages;
+use super::super::{
+    ProcRefreshSlot, ProcRefreshWeakSlot, ProcScopeFilter, ProcSortMode, ProcViewMode,
+};
 use super::snapshot::TaskSession;
 
 /// Shared mutable state and timer/callback slots for a single `"perf-processes"` card instance.
@@ -21,7 +24,7 @@ pub(super) struct TaskCardState {
     pub(super) sort: Rc<Cell<ProcSortMode>>,
     pub(super) scope: Rc<Cell<ProcScopeFilter>>,
     pub(super) view_mode: Rc<Cell<ProcViewMode>>,
-    pub(super) show_all: Rc<Cell<bool>>,
+    pub(super) pages: Rc<ProcessPages>,
     pub(super) expanded_groups: Rc<RefCell<HashSet<String>>>,
     pub(super) session: Rc<TaskSession>,
     pub(super) refresh_procs_slot: ProcRefreshSlot,
@@ -32,7 +35,7 @@ pub(super) struct TaskCardState {
     pub(super) pending_live_render: Rc<Cell<bool>>,
     pub(super) refresh_in_flight: Rc<Cell<bool>>,
     pub(super) refresh_gen: Rc<Cell<u64>>,
-    pub(super) search_debounce: Rc<RefCell<Option<glib::SourceId>>>,
+    pub(super) search_idle: Rc<RefCell<Option<glib::SourceId>>>,
     pub(super) live_timer_source: Rc<RefCell<Option<glib::SourceId>>>,
 }
 
@@ -46,7 +49,7 @@ impl TaskCardState {
             sort: Rc::new(Cell::new(ProcSortMode::Cpu)),
             scope: Rc::new(Cell::new(ProcScopeFilter::User)),
             view_mode: Rc::new(Cell::new(ProcViewMode::GroupedTree)),
-            show_all: Rc::new(Cell::new(false)),
+            pages: Rc::default(),
             expanded_groups: Rc::new(RefCell::new(HashSet::new())),
             session: Rc::default(),
             refresh_procs_slot,
@@ -57,7 +60,7 @@ impl TaskCardState {
             pending_live_render: Rc::new(Cell::new(false)),
             refresh_in_flight: Rc::new(Cell::new(false)),
             refresh_gen: Rc::new(Cell::new(0)),
-            search_debounce: Rc::new(RefCell::new(None)),
+            search_idle: Rc::new(RefCell::new(None)),
             live_timer_source: Rc::new(RefCell::new(None)),
         }
     }
@@ -70,7 +73,7 @@ pub(super) struct WeakCardWidgets {
     pub(super) search: glib::WeakRef<gtk4::SearchEntry>,
     pub(super) list_box: glib::WeakRef<gtk4::Box>,
     pub(super) count_lbl: glib::WeakRef<gtk4::Label>,
-    pub(super) expand_btn: glib::WeakRef<gtk4::Button>,
+    pub(super) pager: glib::WeakRef<gtk4::Box>,
     pub(super) refresh_btn: glib::WeakRef<gtk4::Button>,
     pub(super) status_lbl: glib::WeakRef<gtk4::Label>,
 }
@@ -80,7 +83,7 @@ impl WeakCardWidgets {
         search: &gtk4::SearchEntry,
         list_box: &gtk4::Box,
         count_lbl: &gtk4::Label,
-        expand_btn: &gtk4::Button,
+        pager: &gtk4::Box,
         refresh_btn: &gtk4::Button,
         status_lbl: &gtk4::Label,
     ) -> Self {
@@ -88,7 +91,7 @@ impl WeakCardWidgets {
             search: search.downgrade(),
             list_box: list_box.downgrade(),
             count_lbl: count_lbl.downgrade(),
-            expand_btn: expand_btn.downgrade(),
+            pager: pager.downgrade(),
             refresh_btn: refresh_btn.downgrade(),
             status_lbl: status_lbl.downgrade(),
         }
@@ -114,7 +117,9 @@ pub(super) fn clear_source_id(slot: &RefCell<Option<glib::SourceId>>) {
 
 /// Invoke a weak callback slot safely by cloning the `Rc` and releasing the `RefCell` borrow
 /// before execution, preventing re-entrant borrow panics.
-pub(super) fn invoke_weak_slot(slot_weak: &ProcRefreshWeakSlot) -> bool {
+pub(in crate::domains::performance_gaming::task_manager) fn invoke_weak_slot(
+    slot_weak: &ProcRefreshWeakSlot,
+) -> bool {
     let Some(slot) = slot_weak.upgrade() else {
         return false;
     };

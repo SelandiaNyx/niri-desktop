@@ -35,6 +35,7 @@ fn snapshot_error(issue: SnapshotIssue) -> PackageError {
         SnapshotIssue::Cancelled => PackageError::Cancelled,
         SnapshotIssue::AuthFailed => PackageError::Authorization,
         SnapshotIssue::Changed => PackageError::Changed,
+        SnapshotIssue::ListUnavailable => PackageError::SnapshotListUnavailable,
         SnapshotIssue::Missing
         | SnapshotIssue::Unavailable
         | SnapshotIssue::InvalidReport

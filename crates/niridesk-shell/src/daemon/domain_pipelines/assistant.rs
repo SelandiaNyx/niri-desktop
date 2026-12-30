@@ -392,9 +392,12 @@ fn format_ai_system_diagnostics(model: &ShellModel) -> String {
             tele.cpu.usage_percent, tele.cpu.cur_freq_mhz, tele.memory.usage_percent
         ));
         if let Some(gpu) = tele.primary_gpu() {
+            let usage = gpu
+                .usage_percent()
+                .map_or_else(|| "unavailable".into(), |v| format!("{v:.1}%"));
             out.push_str(&format!(
-                "GPU ({}): {:.1}% busy, VRAM {} / {} B\n",
-                gpu.info.model_name, gpu.busy_percent, gpu.vram_used_bytes, gpu.vram_total_bytes
+                "GPU ({}): {} busy, VRAM {} / {} B\n",
+                gpu.info.model_name, usage, gpu.vram_used_bytes, gpu.vram_total_bytes
             ));
         }
     }

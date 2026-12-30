@@ -87,6 +87,24 @@ fn child_of(live: &Subvolume, source: &Subvolume) -> bool {
         && source.received_uuid == [0; 16]
 }
 
+/// An auxiliary row carries versions only. Keep the actual bytes out of
+/// widget data, diagnostics and long-lived lists until the restore review.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Receipt {
+    row: SnapperSnapshotRow,
+    uuid: [u8; 16],
+    parent: [u8; 16],
+    generation: u64,
+    source: String,
+    live: String,
+}
+
+impl std::fmt::Debug for Receipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Checked")
+    }
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct Evidence {
     source: Snapshot,
@@ -96,6 +114,17 @@ pub(super) struct Evidence {
     generation: u64,
 }
 impl Evidence {
+    pub(super) fn receipt(&self, row: &SnapperSnapshotRow, target: SystemTarget) -> Receipt {
+        use niridesk_config::proof::version;
+        Receipt {
+            row: row.clone(),
+            uuid: self.uuid,
+            parent: self.parent,
+            generation: self.generation,
+            source: version(target.path(), Some(&self.source)),
+            live: version(target.path(), Some(&self.live)),
+        }
+    }
     pub(super) fn source(&self) -> &[u8] {
         &self.source.data
     }

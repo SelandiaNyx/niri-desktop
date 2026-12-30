@@ -3,6 +3,7 @@
 //! Does NOT build individual expandable group headers ([`super::group_row`]) or the group
 //! management popover ([`super::group_popover`]).
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -17,8 +18,9 @@ use niridesk_sys::{
 use super::formatters::localize_subprocess_role;
 use super::group_row::build_expandable_group_widget;
 use crate::domains::performance_gaming::task_manager::{
-    DEFAULT_GROUP_DISPLAY_CAP, ProcScopeFilter, ProcSortMode, ProcessRowContext,
-    build_process_row_widget, cmp_cpu_percent_desc, TaskSnapshot,
+    ProcScopeFilter, ProcSortMode, ProcessRowContext, ProcessViewOptions, TaskSnapshot,
+    build_process_row_widget, cmp_cpu_percent_desc,
+    paging::{GROUP_ROWS, child_capacity},
 };
 use crate::domains::{clear_box_children, score_search_match};
 
@@ -32,40 +34,94 @@ pub(super) struct FilteredGroup {
 
 pub(super) fn sort_filtered_groups(filtered_groups: &mut [FilteredGroup], sort: ProcSortMode) {
     filtered_groups.sort_unstable_by(|a, b| {
-        b.score.cmp(&a.score).then_with(|| match sort {
-            ProcSortMode::Cpu => {
-                cmp_cpu_percent_desc(a.group.total_cpu_percent, b.group.total_cpu_percent)
-                    .then_with(|| b.group.total_mem_kib.cmp(&a.group.total_mem_kib))
-            }
-            ProcSortMode::Ram => b.group.total_mem_kib.cmp(&a.group.total_mem_kib),
-            ProcSortMode::Name => a
-                .group
-                .display_name
-                .to_ascii_lowercase()
-                .cmp(&b.group.display_name.to_ascii_lowercase()),
-        })
+        b.score
+            .cmp(&a.score)
+            .then_with(|| match sort {
+                ProcSortMode::Cpu => {
+                    cmp_cpu_percent_desc(a.group.total_cpu_percent, b.group.total_cpu_percent)
+                        .then_with(|| b.group.total_mem_kib.cmp(&a.group.total_mem_kib))
+                }
+                ProcSortMode::Ram => b.group.total_mem_kib.cmp(&a.group.total_mem_kib),
+                ProcSortMode::Name => a
+                    .group
+                    .display_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.group.display_name.to_ascii_lowercase()),
+            })
+            .then_with(|| a.group.leader_pid.cmp(&b.group.leader_pid))
     });
 }
 
-/// Populate `container` with Windows-style expandable application process groups.
-// Single internal call site (`task_manager::card_shell::lifecycle`).
-#[allow(clippy::too_many_arguments)]
+impl FilteredGroup {
+    fn count(&self) -> usize {
+        self.matched_child_pids
+            .as_ref()
+            .map_or(self.group.members.len(), HashSet::len)
+    }
+}
+
+/// Preserve full group totals and action targets. Count and page only the
+/// children admitted by the filter when the headline itself did not match.
+fn filter_group(g: ProcessGroup, query: &str, locale: UiLocale) -> Option<FilteredGroup> {
+    if query.is_empty() {
+        return Some(FilteredGroup {
+            score: 0,
+            group: g,
+            matched_child_pids: None,
+        });
+    }
+    let header = score_search_match(query, &[&g.display_name], &[]);
+    let mut best = header;
+    let mut matches = HashSet::new();
+    for member in &g.members {
+        let pid = member.process.pid.to_string();
+        let friendly = member
+            .app_identity
+            .as_ref()
+            .map(|id| id.display_name.as_str())
+            .unwrap_or("");
+        let role = member
+            .role
+            .map(|role| localize_subprocess_role(role, locale))
+            .unwrap_or("");
+        if let Some(score) =
+            score_search_match(query, &[friendly, &member.process.name, role, &pid], &[])
+        {
+            if header.is_none() {
+                matches.insert(member.process.pid);
+            }
+            let rank = if pid == query { u32::MAX } else { score };
+            best = Some(best.map_or(rank, |b| b.max(rank)));
+        }
+    }
+    Some(FilteredGroup {
+        score: best?,
+        group: g,
+        matched_child_pids: header.is_none().then_some(matches),
+    })
+}
+
+/// Populate one bounded page of expandable application groups.
 pub(in crate::domains::performance_gaming) fn populate_grouped_process_tree(
     container: &gtk4::Box,
     count_lbl: &gtk4::Label,
-    expand_btn: &gtk4::Button,
+    pager: &gtk4::Box,
     snapshot: &TaskSnapshot,
-    scope: ProcScopeFilter,
-    sort: ProcSortMode,
-    query: &str,
-    show_all: bool,
+    opts: &ProcessViewOptions<'_>,
     expanded_groups: &Rc<RefCell<HashSet<String>>>,
     ctx: &ProcessRowContext<'_>,
 ) {
     clear_box_children(container);
     let locale = ctx.locale;
     let procs = &snapshot.entries;
-    let searching = !query.trim().is_empty();
+    let scope = opts.scope;
+    let sort = opts.sort;
+    let query = opts.query.trim();
+    let searching = !query.is_empty();
+    let direct_pid = query
+        .parse::<i32>()
+        .ok()
+        .filter(|pid| pid.to_string() == query);
     let group_sort = match sort {
         ProcSortMode::Cpu => ProcessGroupSort::Cpu,
         ProcSortMode::Ram => ProcessGroupSort::Memory,
@@ -74,35 +130,50 @@ pub(in crate::domains::performance_gaming) fn populate_grouped_process_tree(
 
     // Partition by UID scope first, then group so `GpuOnly` preserves every member of a GPU-using
     // application (e.g. Chrome's GPU + renderer tabs stay aggregated into one true total!).
-    let base_procs: Vec<ProcessEntry> = match scope {
-        ProcScopeFilter::User => procs
-            .iter()
-            .filter(|p| p.owned_by_current_user)
-            .cloned()
-            .collect(),
-        ProcScopeFilter::All | ProcScopeFilter::GpuOnly => procs.to_vec(),
-    };
+    let base_procs: Cow<'_, [ProcessEntry]> =
+        if scope == ProcScopeFilter::User && procs.iter().any(|p| !p.owned_by_current_user) {
+            Cow::Owned(
+                procs
+                    .iter()
+                    .filter(|p| p.owned_by_current_user)
+                    .cloned()
+                    .collect(),
+            )
+        } else {
+            Cow::Borrowed(procs)
+        };
 
-    let all_groups = build_process_groups(&base_procs, group_sort, ctx.self_pid, |p| {
+    let mut all_groups = build_process_groups(&base_procs, group_sort, ctx.self_pid, |p| {
         snapshot.identity(p.pid).cloned()
     });
 
+    // Distinct service groups can resolve to the same desktop identity.
+    // A view cursor must never move the other instance, or keep old keys
+    // when a live process disappears during an active search.
+    for group in &mut all_groups {
+        group.key = format!("{}:{}", group.leader_pid, group.key);
+    }
+    let live_keys: HashSet<&str> = all_groups.iter().map(|g| g.key.as_str()).collect();
+    opts.pages.retain_groups(&live_keys);
+    expanded_groups
+        .borrow_mut()
+        .retain(|k| live_keys.contains(k.as_str()));
+
     let mut hidden_other_scope: usize = 0;
-    if searching && scope != ProcScopeFilter::All {
-        for p in procs {
-            let excluded = match scope {
-                ProcScopeFilter::User => !p.owned_by_current_user,
-                ProcScopeFilter::GpuOnly | ProcScopeFilter::All => false,
-            };
-            if !excluded {
-                continue;
-            }
-            let friendly = snapshot.identity(p.pid).filter(|id| id.is_desktop_app)
+    if searching && scope == ProcScopeFilter::User {
+        for p in procs.iter().filter(|p| !p.owned_by_current_user) {
+            let friendly = snapshot
+                .identity(p.pid)
+                .filter(|id| id.is_desktop_app)
                 .map(|id| id.display_name.as_str());
             let pid_str = p.pid.to_string();
+            let role = snapshot
+                .role(p.pid)
+                .map(|role| localize_subprocess_role(role, locale))
+                .unwrap_or("");
             if score_search_match(
                 query,
-                &[friendly.unwrap_or(""), &p.name, &pid_str],
+                &[friendly.unwrap_or(""), &p.name, &pid_str, role],
                 &[],
             )
             .is_some()
@@ -119,90 +190,15 @@ pub(in crate::domains::performance_gaming) fn populate_grouped_process_tree(
         for node in &mut g.members {
             node.role = snapshot.role(node.process.pid);
         }
-        if scope == ProcScopeFilter::GpuOnly && !g.uses_drm_gpu {
-            if searching {
-                let mut hit = false;
-                for m in &g.members {
-                    let pid_str = m.process.pid.to_string();
-                    let friendly = m
-                        .app_identity
-                        .as_ref()
-                        .map(|i| i.display_name.as_str())
-                        .unwrap_or("");
-                    if score_search_match(
-                        query,
-                        &[&g.display_name, friendly, &m.process.name, &pid_str],
-                        &[],
-                    )
-                    .is_some()
-                    {
-                        hit = true;
-                        break;
-                    }
+        let excluded = scope == ProcScopeFilter::GpuOnly && !g.uses_drm_gpu;
+        if let Some(group) = filter_group(g, query, locale) {
+            if excluded {
+                if searching {
+                    hidden_other_scope += group.count();
                 }
-                if hit {
-                    hidden_other_scope += g.members.len();
-                }
+            } else {
+                filtered_groups.push(group);
             }
-            continue;
-        }
-
-        if !searching {
-            filtered_groups.push(FilteredGroup {
-                score: 0,
-                group: g,
-                matched_child_pids: None,
-            });
-            continue;
-        }
-
-        let header_score = score_search_match(
-            query,
-            &[&g.display_name],
-            &[],
-        );
-        let mut best_child_score: Option<u32> = None;
-        let mut matched_pids: HashSet<i32> = HashSet::new();
-        for m in &g.members {
-            let pid_str = m.process.pid.to_string();
-            let friendly = m
-                .app_identity
-                .as_ref()
-                .map(|i| i.display_name.as_str())
-                .unwrap_or("");
-            let role_txt = m
-                .role
-                .map(|r| localize_subprocess_role(r, locale))
-                .unwrap_or("");
-            if let Some(sc) = score_search_match(
-                query,
-                &[friendly, &m.process.name, role_txt, &pid_str],
-                &[],
-            ) {
-                matched_pids.insert(m.process.pid);
-                best_child_score = Some(best_child_score.map_or(sc, |cur| cur.max(sc)));
-            }
-        }
-
-        match (header_score, best_child_score) {
-            (Some(hs), cs) => {
-                // Group headline matched directly: keep all children available under the group.
-                let score = cs.map_or(hs, |c| hs.max(c));
-                filtered_groups.push(FilteredGroup {
-                    score,
-                    group: g,
-                    matched_child_pids: None,
-                });
-            }
-            (None, Some(cs)) => {
-                // Only specific child subprocesses matched: auto-expand onto matching children!
-                filtered_groups.push(FilteredGroup {
-                    score: cs,
-                    group: g,
-                    matched_child_pids: Some(matched_pids),
-                });
-            }
-            (None, None) => {}
         }
     }
 
@@ -211,47 +207,27 @@ pub(in crate::domains::performance_gaming) fn populate_grouped_process_tree(
     }
 
     let total_groups = filtered_groups.len();
-    let matched_proc_count: usize = filtered_groups.iter().map(|fg| fg.group.members.len()).sum();
+    let matched_proc_count: usize = filtered_groups.iter().map(FilteredGroup::count).sum();
     let total_all = procs.len();
-    let limit = if show_all || searching {
-        total_groups
-    } else {
-        total_groups.min(DEFAULT_GROUP_DISPLAY_CAP)
+    let visible = opts
+        .pages
+        .top(pager, container, total_groups, GROUP_ROWS, ctx);
+    let summary = match (locale, hidden_other_scope) {
+        (UiLocale::ZhCn, 0) => format!(
+            "共 {total_groups} 个应用组 / {matched_proc_count} 个进程（系统总计 {total_all} 个）"
+        ),
+        (UiLocale::ZhCn, _) => format!(
+            "共 {total_groups} 个应用组 / {matched_proc_count} 个进程（另有 {hidden_other_scope} 项在「全部进程」中）"
+        ),
+        (UiLocale::EnUs, 0) => format!(
+            "{total_groups} app groups / {matched_proc_count} processes ({total_all} total)"
+        ),
+        (UiLocale::EnUs, _) => format!(
+            "{total_groups} app groups / {matched_proc_count} processes ({hidden_other_scope} more under All)"
+        ),
     };
-    expand_btn.set_visible(total_groups > limit);
-
-    count_lbl.set_text(&match locale {
-        UiLocale::ZhCn => {
-            if hidden_other_scope > 0 {
-                format!(
-                    "共 {total_groups} 个应用组 / {matched_proc_count} 个进程（另有 {hidden_other_scope} 项在「全部进程」中）"
-                )
-            } else if limit < total_groups {
-                format!(
-                    "显示前 {limit} / {total_groups} 个应用组（共 {matched_proc_count} / {total_all} 个进程）"
-                )
-            } else {
-                format!(
-                    "共 {total_groups} 个应用组 / {matched_proc_count} 个进程（系统总计 {total_all} 个）"
-                )
-            }
-        }
-        UiLocale::EnUs => {
-            if hidden_other_scope > 0 {
-                format!(
-                    "{total_groups} app groups / {matched_proc_count} processes ({hidden_other_scope} more under All)"
-                )
-            } else if limit < total_groups {
-                format!(
-                    "Showing {limit} of {total_groups} app groups ({matched_proc_count} / {total_all} processes)"
-                )
-            } else {
-                format!(
-                    "{total_groups} app groups / {matched_proc_count} processes ({total_all} total)"
-                )
-            }
-        }
-    });
+    count_lbl.set_text(&summary);
+    count_lbl.set_tooltip_text(Some(&summary));
 
     if filtered_groups.is_empty() {
         let empty_msg = if hidden_other_scope > 0 {
@@ -278,20 +254,12 @@ pub(in crate::domains::performance_gaming) fn populate_grouped_process_tree(
         return;
     }
 
-    // Prune stale expanded keys that disappeared so `expanded_groups` stays bounded over time.
-    {
-        let live_keys: HashSet<&str> = filtered_groups
-            .iter()
-            .map(|fg| fg.group.key.as_str())
-            .collect();
-        if !searching {
-            expanded_groups
-                .borrow_mut()
-                .retain(|k| live_keys.contains(k.as_str()));
-        }
-    }
-
-    for fg in filtered_groups.into_iter().take(limit) {
+    let expandable = filtered_groups[visible.clone()]
+        .iter()
+        .filter(|fg| fg.group.members.len() > 1)
+        .count();
+    let child_limit = child_capacity(expandable);
+    for fg in filtered_groups.drain(visible) {
         let group = fg.group;
         if group.members.len() == 1 {
             // Single-process group: render directly as one crisp row without redundant chevron.
@@ -322,6 +290,9 @@ pub(in crate::domains::performance_gaming) fn populate_grouped_process_tree(
             group,
             fg.matched_child_pids,
             expanded_groups,
+            opts.pages,
+            child_limit,
+            direct_pid,
             ctx,
         );
         container.append(&group_widget);
@@ -342,12 +313,11 @@ pub(super) fn populate_group_children(
         let friendly_opt = node
             .app_identity
             .as_ref()
-            .filter(|id| id.is_desktop_app && !id.display_name.eq_ignore_ascii_case(group_display_name))
+            .filter(|id| {
+                id.is_desktop_app && !id.display_name.eq_ignore_ascii_case(group_display_name)
+            })
             .map(|id| id.display_name.as_str());
-        let icon_spec = node
-            .app_identity
-            .as_ref()
-            .and_then(|id| id.icon.as_deref());
+        let icon_spec = node.app_identity.as_ref().and_then(|id| id.icon.as_deref());
         let child_row = build_process_row_widget(
             &node.process,
             icon_spec,

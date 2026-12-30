@@ -192,7 +192,12 @@ impl StageRailState {
             show_telemetry: self.show_telemetry,
             cpu_pct: self.cpu_pct.min(100),
             cpu_temp_c: self.cpu_temp_c.map(|t| t.clamp(-40, 150)),
-            gpu_pct: self.gpu_pct.min(100),
+            gpu_pct: if self.gpu_busy_available {
+                self.gpu_pct.min(100)
+            } else {
+                0
+            },
+            gpu_busy_available: self.gpu_busy_available,
             gpu_temp_c: self.gpu_temp_c.map(|t| t.clamp(-40, 150)),
             mem_pct: self.mem_pct.min(100),
             mem_temp_c: self.mem_temp_c.map(|t| t.clamp(-40, 150)),

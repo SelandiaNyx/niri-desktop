@@ -33,7 +33,7 @@ pub(super) fn sample_telemetry(cpu_pct: f32, gpu_pct: Option<f32>) -> SystemTele
                     has_connected_display: true,
                 },
                 runtime_suspended: Some(false),
-                busy_percent: busy,
+                busy_percent: Some(busy),
                 engines: GpuEngineUtilization::default(),
                 vram_total_bytes: 8 * 1024 * 1024 * 1024,
                 vram_used_bytes: 2 * 1024 * 1024 * 1024,

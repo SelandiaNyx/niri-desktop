@@ -11,7 +11,7 @@ use std::{fs, path::Path};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(in crate::hardware) struct NvidiaSmiSample {
-    pub(in crate::hardware) busy_percent: f32,
+    pub(in crate::hardware) busy_percent: Option<f32>,
     pub(in crate::hardware) vram_total_bytes: u64,
     pub(in crate::hardware) vram_used_bytes: u64,
     pub(in crate::hardware) cur_freq_mhz: u32,
@@ -40,7 +40,9 @@ pub(in crate::hardware) fn parse_nvidia_smi_csv_line(line: &str) -> Option<Nvidi
     let normalize_zero = |v: f32| if v == 0.0 { 0.0 } else { v };
 
     Some(NvidiaSmiSample {
-        busy_percent: normalize_zero(parse_f32(cols[0]).unwrap_or(0.0).clamp(0.0, 100.0)),
+        busy_percent: parse_f32(cols[0])
+            .filter(|&value| value >= 0.0)
+            .map(|value| normalize_zero(value.min(100.0))),
         vram_total_bytes: parse_u64_mib(cols[1]),
         vram_used_bytes: parse_u64_mib(cols[2]),
         cur_freq_mhz: parse_u32(cols[3]),

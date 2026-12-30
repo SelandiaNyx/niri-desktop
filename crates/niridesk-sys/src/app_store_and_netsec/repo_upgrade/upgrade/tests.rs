@@ -63,6 +63,10 @@ async fn all_unconfirmed_snapshot_results_stop_before_the_upgrade_is_started() {
         (Err(SnapshotIssue::Cancelled), PackageError::Cancelled),
         (Err(SnapshotIssue::AuthFailed), PackageError::Authorization),
         (
+            Err(SnapshotIssue::ListUnavailable),
+            PackageError::SnapshotListUnavailable,
+        ),
+        (
             Err(SnapshotIssue::Missing),
             PackageError::SnapshotUnavailable,
         ),

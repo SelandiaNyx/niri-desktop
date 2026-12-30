@@ -71,13 +71,12 @@ impl Pane {
         ) else {
             return;
         };
-        let query = search.text().to_string();
-        if reset || self.query.borrow().as_str() != query {
+        let query = search.text();
+        if reset || !self.rows.matches(&search) {
             let Some(next) = self.revision.get().checked_add(1) else {
                 return;
             };
             self.revision.set(next);
-            *self.query.borrow_mut() = query.clone();
             self.shown.set(0);
             while let Some(child) = grid.first_child() {
                 grid.remove(&child);
@@ -124,6 +123,8 @@ impl Pane {
         }
         set_flow_children_unfocusable(&grid);
         self.shown.set(end);
+        more.set_sensitive(true);
+        self.rows.complete(query, &search, &scroll);
         icon::load(self, icons);
     }
 

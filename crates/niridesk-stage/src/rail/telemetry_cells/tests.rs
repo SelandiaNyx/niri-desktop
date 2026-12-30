@@ -2,8 +2,7 @@
 //!
 //! Covers pure cell geometry, semantic palette derivation, non-finite float clamping,
 //! canonical 17 Unicode Bidi / 65 control-char / Unicode whitespace sanitization,
-//! danger-vs-hover layering, thermal severity mapping, compact/vertical modes,
-//! icon-vs-fallback slots, and localized offline network display.
+//! thermal severity, orientation, icon fallbacks and localized offline network display.
 
 use niridesk_design::telemetry_policy::{TelemKind, TempTone, temp_tone};
 use niridesk_design::{ColorMode, EyeCareMode, default_preset};
@@ -16,6 +15,7 @@ use super::palette::{
 };
 use super::{TelemOut, TelemPalette, choose_compact, emit_telemetry_cells, telem_core_span};
 use crate::rail::layout::RailHitTarget;
+mod gpu;
 
 /// Canonical 17 Unicode Bidi / zero-width / BOM format code points stripped by `sanitize_telem_label`.
 const CANONICAL_17_BIDI: [char; 17] = [
@@ -42,6 +42,7 @@ fn base_state() -> StageRailState {
         cpu_pct: 40,
         cpu_temp_c: Some(55),
         gpu_pct: 25,
+        gpu_busy_available: true,
         gpu_temp_c: Some(48),
         mem_pct: 50,
         mem_temp_c: None,

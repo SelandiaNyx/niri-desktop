@@ -2,6 +2,8 @@
 //! selection on a stale callback. A verified config handle, not a sanitized
 //! label, is handed back to the backend. Unauthorized rows remain inspectable.
 
+mod direct;
+
 use super::actions::error_text;
 use super::sanitize::{
     LABEL_DISPLAY_MAX_CHARS, format_diff_header, format_snapper_tile, sanitize_display_text,
@@ -353,34 +355,61 @@ impl View {
             recovery_hint(loc, helper, self.runtime.read_only_mode),
             false,
         );
+        let listed = direct::attach(self, &list, snap.clone());
         let weak = Rc::downgrade(self);
-        let read_only = self.runtime.read_only_mode || !helper;
-        pager::populate(&list, changes, 30, loc, move |change, parent| {
-            let label = sanitize_display_text(change.path(), LABEL_DISPLAY_MAX_CHARS);
-            let reason = match change.flags().as_bytes().first() {
-                Some(b'+') => tr(loc, "快照后新增", "Added since snapshot"),
-                Some(b'-') => tr(loc, "快照后删除", "Removed since snapshot"),
-                Some(b't') => tr(loc, "类型变化", "Type changed"),
-                _ if change.flags() == "c....." => tr(loc, "内容变化", "Content changed"),
-                _ => tr(loc, "属性变化", "Metadata changed"),
-            };
-            let row = build_list_row(Some("text-x-generic-symbolic"), &label, Some(reason), false);
-            row.title.add_css_class("nd-user-content");
-            if !read_only && change.managed_content() {
-                let button = make_pill_button(tr(loc, "检查恢复", "Review"), false);
-                let weak = weak.clone();
-                let file = change.clone();
-                let selected = snap.clone();
-                button.connect_clicked(move |_| {
-                    if let Some(view) = weak.upgrade() {
-                        view.review(selected.clone(), file.clone());
-                    }
-                });
-                row.trailing.append(&button);
-            } else {
-                row.trailing.append(&caption(tr(loc, "只读", "Read-only")));
+        pager::populate(&listed, changes, 30, loc, move |change, parent| {
+            if let Some(view) = weak.upgrade() {
+                view.append_change(parent, &snap, change, helper);
             }
-            parent.append(&row.root);
         });
+    }
+
+    /// Detached pager rows must not submit a review for the previous snapshot.
+    fn active_diff_button(&self, button: &gtk4::Button) -> bool {
+        button.is_mapped()
+            && self
+                .diffs
+                .upgrade()
+                .is_some_and(|list| button.is_ancestor(&list))
+    }
+
+    fn append_change(
+        self: &Rc<Self>,
+        parent: &gtk4::Box,
+        snap: &SnapperSnapshotRow,
+        change: &SnapperFileChange,
+        helper: bool,
+    ) {
+        let loc = self.loc;
+        let label = sanitize_display_text(change.path(), LABEL_DISPLAY_MAX_CHARS);
+        let reason = match change.flags().as_bytes().first() {
+            _ if change.directly_checked() => tr(
+                loc,
+                "直接核对发现内容变化",
+                "Content change found by direct check",
+            ),
+            Some(b'+') => tr(loc, "快照后新增", "Added since snapshot"),
+            Some(b'-') => tr(loc, "快照后删除", "Removed since snapshot"),
+            Some(b't') => tr(loc, "类型变化", "Type changed"),
+            _ if change.flags() == "c....." => tr(loc, "内容变化", "Content changed"),
+            _ => tr(loc, "属性变化", "Metadata changed"),
+        };
+        let row = build_list_row(Some("text-x-generic-symbolic"), &label, Some(reason), false);
+        row.title.add_css_class("nd-user-content");
+        if helper && !self.runtime.read_only_mode && change.managed_content() {
+            let button = make_pill_button(tr(loc, "检查恢复", "Review"), false);
+            let weak = Rc::downgrade(self);
+            let file = change.clone();
+            let selected = snap.clone();
+            button.connect_clicked(move |button| {
+                if let Some(view) = weak.upgrade().filter(|v| v.active_diff_button(button)) {
+                    view.review(selected.clone(), file.clone());
+                }
+            });
+            row.trailing.append(&button);
+        } else {
+            row.trailing.append(&caption(tr(loc, "只读", "Read-only")));
+        }
+        parent.append(&row.root);
     }
 }

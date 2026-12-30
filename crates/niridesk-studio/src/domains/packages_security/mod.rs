@@ -39,6 +39,7 @@ mod package_actions;
 pub(in crate::domains) use package_actions::review_install;
 mod passkey_vault;
 mod repo_upgrade;
+mod search_rows;
 mod shared;
 
 use gtk4::prelude::*;

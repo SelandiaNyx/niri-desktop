@@ -112,7 +112,7 @@ impl GpuSampler {
                     info: gpu.clone(),
                     runtime_suspended: (State::read(&gpu.sysfs_device_path) == State::Suspended)
                         .then_some(true),
-                    busy_percent: 0.0,
+                    busy_percent: None,
                     engines: GpuEngineUtilization::default(),
                     vram_total_bytes: 0,
                     vram_used_bytes: 0,
@@ -155,22 +155,23 @@ impl GpuSampler {
                 let eng = self
                     .prev_gpu_fdinfo
                     .get(&gpu.pci_bdf)
-                    .map(|prev_fd| compute_fdinfo_engine_utilization(prev_fd, &cur_stamped))
-                    .unwrap_or_default();
+                    .and_then(|prev_fd| compute_fdinfo_engine_utilization(prev_fd, &cur_stamped));
                 self.prev_gpu_fdinfo
                     .insert(gpu.pci_bdf.clone(), cur_stamped);
                 eng
             } else {
                 self.prev_gpu_fdinfo.remove(&gpu.pci_bdf);
-                GpuEngineUtilization::default()
+                None
             };
-            let mut busy_percent = engines.max_busy_percent();
+            let mut busy_percent = engines.as_ref().map(GpuEngineUtilization::max_busy_percent);
             // AMD GPUs without fdinfo cycle/ns counters (or single-process setups) expose `gpu_busy_percent`.
             if gpu.driver == "amdgpu"
-                && busy_percent == 0.0
+                && busy_percent.is_none_or(|v| v == 0.0)
+                && may_poll(&gpu.sysfs_device_path)
                 && let Some(pct) = read_u64_sysfs(&gpu.sysfs_device_path.join("gpu_busy_percent"))
+                && pct <= 100
             {
-                busy_percent = (pct as f32).clamp(0.0, 100.0);
+                busy_percent = Some(pct as f32);
             }
 
             // 3. Frequencies & power_profile (`xe` `tile0/gt0/freq0/*` vs `i915` `gt/gt0/rps_*` vs `amdgpu` `pp_dpm_sclk`)
@@ -231,7 +232,7 @@ impl GpuSampler {
             if gpu.driver == "nvidia"
                 && let Some(nv) = query_nvidia_smi_fallback(&gpu.pci_bdf)
             {
-                busy_percent = nv.busy_percent;
+                busy_percent = nv.busy_percent.or(busy_percent);
                 vram_total_bytes = nv.vram_total_bytes;
                 vram_used_bytes = nv.vram_used_bytes;
                 act_freq_mhz = nv.cur_freq_mhz;
@@ -246,7 +247,7 @@ impl GpuSampler {
                 info: gpu.clone(),
                 runtime_suspended: Some(false),
                 busy_percent,
-                engines,
+                engines: engines.unwrap_or_default(),
                 vram_total_bytes,
                 vram_used_bytes,
                 sysmem_used_bytes,
@@ -336,6 +337,7 @@ mod tests {
         let fdinfo = HashMap::from([(id.to_string(), DrmFdinfoSnapshot::default())]);
         let missing = s.capture(&fdinfo);
         assert_eq!(missing[0].runtime_suspended, None);
+        assert_eq!(missing[0].usage_percent(), None);
         assert_eq!(missing[0].power_watts, None);
         assert!(s.prev_gpu_energy.is_empty());
         let runtime = dev.join("power/runtime_status");
@@ -344,7 +346,11 @@ mod tests {
         assert!(s.gpus[0].has_connected_display);
         let active = s.capture(&fdinfo);
         assert_eq!(active[0].runtime_suspended, Some(false));
-        assert_eq!(active[0].busy_percent, 31.0);
+        assert_eq!(active[0].busy_percent, Some(31.0));
+        fs::write(dev.join("gpu_busy_percent"), "0\n").unwrap();
+        assert_eq!(s.capture(&fdinfo)[0].usage_percent(), Some(0.0));
+        fs::write(dev.join("gpu_busy_percent"), "255\n").unwrap();
+        assert_eq!(s.capture(&fdinfo)[0].usage_percent(), None);
         assert_eq!(s.prev_gpu_energy.len(), 1);
         assert_eq!(s.prev_gpu_fdinfo.len(), 1);
         fs::rename(&dev, root.join("old")).unwrap();
@@ -359,6 +365,7 @@ mod tests {
         fs::write(&runtime, "suspended").unwrap();
         let asleep = s.capture(&fdinfo);
         assert_eq!(asleep[0].runtime_suspended, Some(true));
+        assert_eq!(asleep[0].usage_percent(), None);
         assert_eq!(asleep[0].power_watts, None);
         assert!(s.prev_gpu_energy.is_empty() && s.prev_gpu_fdinfo.is_empty());
         s.refresh(inventory());

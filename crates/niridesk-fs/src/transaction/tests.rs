@@ -369,3 +369,25 @@ fn create_conflict_never_opens_or_reads_an_unreviewed_file() {
         assert!(directory.require_absent(OsStr::new(name)).is_err());
     }
 }
+
+#[test]
+fn child_directory_copy_is_private_cloexec_and_rejects_replacement() {
+    use std::os::fd::AsRawFd;
+    let root = Scratch::new();
+    let path = root.0.join("stage");
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = Directory::open(&path, crate::effective_uid()).unwrap();
+    let child = dir.duplicate_private_for_child().unwrap();
+    assert!(child.as_raw_fd() >= 10);
+    assert!(
+        rustix::io::fcntl_getfd(&child)
+            .unwrap()
+            .contains(rustix::io::FdFlags::CLOEXEC)
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(dir.duplicate_private_for_child().is_err());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::rename(&path, root.0.join("old")).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    assert!(dir.duplicate_private_for_child().is_err());
+}

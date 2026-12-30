@@ -36,7 +36,7 @@ pub(crate) struct OmniPreviewCtx {
     pub ocr_busy_clip_id: Option<i64>,
     pub on_snippet_copy: Rc<dyn Fn(String, String)>,
     pub on_snippet_cmd: Rc<dyn Fn(SnippetCommand)>,
-    pub on_process_signal: Rc<dyn Fn(niridesk_sys::ProcessTarget, String, bool)>,
+    pub on_process_signal: super::super::ProcessSignalCallback,
     pub on_image_ocr: Rc<dyn Fn(i64)>,
 }
 

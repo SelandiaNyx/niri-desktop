@@ -41,7 +41,7 @@ pub struct ProcessEntry {
     /// to other UIDs where Linux denies unprivileged `smaps_rollup` access.
     #[serde(default)]
     pub pss_kib: Option<u64>,
-    /// Primary cgroup v2 path (`0::<path>`) or hybrid fallback from `/proc/<pid>/cgroup`.
+    /// Exact unified cgroup path, or empty if the kernel record is unavailable or ambiguous.
     #[serde(default)]
     pub cgroup_path: String,
     pub uses_drm_gpu: bool,
@@ -270,7 +270,11 @@ impl ProcessSampler {
                 scratch_path.clear();
                 scratch_path.push(&proc_dir);
                 scratch_path.push("cgroup");
-                let cgroup_path = read_proc_cgroup_with_buf(&scratch_path, &mut cgroup_buf);
+                let cgroup_path = crate::process_tree::membership::read_path(&scratch_path, &mut cgroup_buf)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+                    .to_owned();
 
                 let pss_kib = if owned && rss_kib > 0 {
                     scratch_path.clear();
@@ -359,19 +363,6 @@ pub(super) fn parse_proc_stat_fields(raw: &str) -> Option<(String, i32, u64, u64
     let comm = sanitize_single_line_text(comm_and_before.get(open + 1..)?, 128);
     let (ppid, cpu_ticks, starttime) = niridesk_process::stat_counters(raw)?;
     Some((comm, ppid, cpu_ticks, starttime))
-}
-
-fn read_proc_cgroup_with_buf(cgroup_path: &Path, buf: &mut String) -> String {
-    use std::io::Read;
-
-    buf.clear();
-    let Ok(file) = fs::File::open(cgroup_path) else {
-        return String::new();
-    };
-    if file.take(2048).read_to_string(buf).is_err() {
-        return String::new();
-    }
-    sanitize_single_line_text(&crate::process_ctrl::parse_proc_cgroup_path(buf), 512)
 }
 
 /// Parse kernel `Pss:` (in KiB) from `/proc/<pid>/smaps_rollup` output.

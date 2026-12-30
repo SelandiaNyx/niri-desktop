@@ -29,11 +29,15 @@ use crate::rail::layout::{
 
 const MAX_SUB_LABEL_CHARS: usize = 12;
 
+fn usage_text(pct: Option<u8>) -> String {
+    pct.map_or_else(|| "—".into(), |v| format!("{v}%"))
+}
+
 struct HwCellSpec<'a> {
     kind: TelemKind,
     slot: &'static str,
     fallback_tag: &'static str,
-    pct: u8,
+    pct: Option<u8>,
     temp_c: Option<i16>,
     sub_fallback: Option<&'a str>,
     target: RailHitTarget,
@@ -64,7 +68,7 @@ pub(super) fn emit_hw_cells(
             kind: TelemKind::Cpu,
             slot: "telem_cpu",
             fallback_tag: "CPU",
-            pct: state.cpu_pct,
+            pct: Some(state.cpu_pct),
             temp_c: state.cpu_temp_c,
             sub_fallback: None,
             target: RailHitTarget::TelemetryCpu,
@@ -73,7 +77,7 @@ pub(super) fn emit_hw_cells(
             kind: TelemKind::Gpu,
             slot: "telem_gpu",
             fallback_tag: "GPU",
-            pct: state.gpu_pct,
+            pct: state.gpu_busy_available.then_some(state.gpu_pct),
             temp_c: state.gpu_temp_c,
             sub_fallback: None,
             target: RailHitTarget::TelemetryGpu,
@@ -82,7 +86,7 @@ pub(super) fn emit_hw_cells(
             kind: TelemKind::Mem,
             slot: "telem_mem",
             fallback_tag: "MEM",
-            pct: state.mem_pct,
+            pct: Some(state.mem_pct),
             temp_c: state.mem_temp_c,
             sub_fallback: state.mem_used_label.as_deref(),
             target: RailHitTarget::TelemetryMem,
@@ -96,7 +100,10 @@ pub(super) fn emit_hw_cells(
             IntRect::new(cur, track_origin_cross + 5, hw_span, 34)
         };
 
-        let sev = cell_severity(spec.kind, spec.pct, spec.temp_c);
+        // A missing load has no usage severity, yet a valid over-temperature
+        // warning is still meaningful and must remain visible.
+        let usage = spec.pct.unwrap_or_default();
+        let sev = cell_severity(spec.kind, usage, spec.temp_c);
         // Draw severity danger backdrop FIRST so hover highlight composites cleanly above it.
         match sev {
             Severity::Normal => {}
@@ -119,7 +126,7 @@ pub(super) fn emit_hw_cells(
             });
         }
 
-        let a_color = match usage_severity(spec.kind, spec.pct) {
+        let a_color = match usage_severity(spec.kind, usage) {
             Severity::Normal => pal.ink_u8,
             Severity::Warn => pal.warn_u8,
             Severity::Hot => pal.err_u8,
@@ -186,7 +193,7 @@ fn emit_hw_vertical(
     pal: &TelemPalette,
     icon_hash: Option<u64>,
     fallback_tag: &'static str,
-    pct: u8,
+    pct: Option<u8>,
     a_color: [u8; 4],
     row_b: Option<(String, [u8; 4])>,
     gauge_fill: [f32; 4],
@@ -215,7 +222,7 @@ fn emit_hw_vertical(
     if let Some((b_text, b_color)) = row_b {
         out.texts.push(RailTextDraw {
             rect: IntRect::new(track_origin_cross + 2, cur + 21, rail_w - 4, 16),
-            text: format!("{pct}%"),
+            text: usage_text(pct),
             logical_px: 11.0,
             bold: true,
             mono: true,
@@ -234,7 +241,7 @@ fn emit_hw_vertical(
     } else {
         out.texts.push(RailTextDraw {
             rect: IntRect::new(track_origin_cross + 2, cur + 27, rail_w - 4, 16),
-            text: format!("{pct}%"),
+            text: usage_text(pct),
             logical_px: 11.0,
             bold: true,
             mono: true,
@@ -243,6 +250,7 @@ fn emit_hw_vertical(
         });
     }
 
+    let Some(pct) = pct else { return };
     out.meters.push(RailMeterBar {
         track_rect: IntRect::new(track_origin_cross + (rail_w - 28) / 2, cur + 50, 28, 2),
         fill_fraction: meter_fill_fraction(pct),
@@ -259,7 +267,7 @@ fn emit_hw_horizontal(
     pal: &TelemPalette,
     icon_hash: Option<u64>,
     fallback_tag: &'static str,
-    pct: u8,
+    pct: Option<u8>,
     a_color: [u8; 4],
     row_b: Option<(String, [u8; 4])>,
     gauge_fill: [f32; 4],
@@ -291,7 +299,7 @@ fn emit_hw_horizontal(
     if let Some((b_text, b_color)) = row_b {
         out.texts.push(RailTextDraw {
             rect: IntRect::new(cur + 22, track_origin_cross + 8, 32, 17),
-            text: format!("{pct}%"),
+            text: usage_text(pct),
             logical_px: 12.0,
             bold: true,
             mono: true,
@@ -310,7 +318,7 @@ fn emit_hw_horizontal(
     } else {
         out.texts.push(RailTextDraw {
             rect: IntRect::new(cur + 22, track_origin_cross + 14, 32, 17),
-            text: format!("{pct}%"),
+            text: usage_text(pct),
             logical_px: 12.0,
             bold: true,
             mono: true,
@@ -319,7 +327,7 @@ fn emit_hw_horizontal(
         });
     }
 
-    if !compact {
+    if !compact && let Some(pct) = pct {
         out.meters.push(RailMeterBar {
             track_rect: IntRect::new(cur + 57, track_origin_cross + 11, 3, 22),
             fill_fraction: meter_fill_fraction(pct),

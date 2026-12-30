@@ -32,7 +32,15 @@ pub(super) fn populate_desktop_apps_tab(
     locale: UiLocale,
 ) {
     let desktop_apps = shared.library.apps.borrow();
-    let matched = matching_apps(&desktop_apps, state.query, locale, |_| true);
+    // A jump selects the exact cached row. Matching by text alone would
+    // allow a comment, launcher argument or case-only collision to replace it.
+    let matched = if let Some(pick) = &state.exact {
+        pick.resolve(&shared.library, &desktop_apps)
+            .into_iter()
+            .collect()
+    } else {
+        matching_apps(&desktop_apps, state.query, locale, |_| true)
+    };
     let total = matched.len();
     let page = state.pager.window(total);
 
@@ -49,11 +57,20 @@ pub(super) fn populate_desktop_apps_tab(
     ));
 
     if matched.is_empty() {
-        let empty = gtk4::Label::new(Some(tr(
-            locale,
-            "未找到匹配的桌面应用程序。",
-            "No matching desktop applications found.",
-        )));
+        let message = if state.exact.is_some() {
+            tr(
+                locale,
+                "应用列表已更新，请重新搜索并选择应用。",
+                "The app list changed. Search for the app and choose it again.",
+            )
+        } else {
+            tr(
+                locale,
+                "未找到匹配的桌面应用程序。",
+                "No matching desktop applications found.",
+            )
+        };
+        let empty = gtk4::Label::new(Some(message));
         empty.add_css_class("nd-caption");
         empty.set_halign(gtk4::Align::Start);
         container.append(&empty);
@@ -115,11 +132,11 @@ pub(super) fn populate_desktop_apps_tab(
                 let (Some(status), Some(anchor)) = (status.upgrade(), anchor.upgrade()) else {
                     return;
                 };
-                let enabled = autostart
-                    .entries
-                    .borrow()
-                    .iter()
-                    .any(|entry| entry.enabled && entry.restriction.is_none() && entry.matches_launcher(&launcher));
+                let enabled = autostart.entries.borrow().iter().any(|entry| {
+                    entry.enabled
+                        && entry.restriction.is_none()
+                        && entry.matches_launcher(&launcher)
+                });
                 refresh_desktop_row_status(
                     &status,
                     &anchor,

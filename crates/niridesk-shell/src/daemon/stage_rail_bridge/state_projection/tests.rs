@@ -134,7 +134,7 @@ fn make_tele(cpu: f32, cpu_temp: Option<f32>, gpu: f32, gpu_temp: Option<f32>, m
                 has_connected_display: true,
             },
             runtime_suspended: Some(false),
-            busy_percent: gpu,
+            busy_percent: Some(gpu),
             engines: GpuEngineUtilization::default(),
             vram_total_bytes: 0,
             vram_used_bytes: 0,
@@ -243,26 +243,7 @@ fn clamp_helpers_guard_non_finite_and_bounds() {
     assert_eq!(clamp_optional_opacity(Some(mid)), Some(mid));
 }
 
-#[test]
-fn telemetry_extraction_guards_temp_boundaries_and_net_log_scale() {
-    let bad = make_tele(f32::NAN, Some(f32::INFINITY), f32::NAN, Some(999.0), f32::NEG_INFINITY);
-    let m = extract_telemetry_metrics(Some(&bad));
-    assert_eq!((m.cpu_pct, m.cpu_temp_c, m.gpu_pct, m.gpu_temp_c, m.mem_pct), (0, None, 0, None, 0));
-    assert_eq!(m.net_pct, 0);
-
-    let edge_out = make_tele(0.0, Some(-40.0), 0.0, Some(150.0), 0.0);
-    let m_out = extract_telemetry_metrics(Some(&edge_out));
-    assert_eq!((m_out.cpu_temp_c, m_out.gpu_temp_c), (None, None));
-
-    let mut edge_in = make_tele(12.6, Some(-39.9), 99.6, Some(149.9), 50.0);
-    edge_in.network.rx_bytes_per_sec = 1;
-    let m_in = extract_telemetry_metrics(Some(&edge_in));
-    assert_eq!((m_in.cpu_pct, m_in.cpu_temp_c, m_in.gpu_pct, m_in.gpu_temp_c), (13, Some(-40), 100, Some(150)));
-    assert_eq!(m_in.net_pct, 8);
-
-    edge_in.network.tx_bytes_per_sec = u64::MAX;
-    assert_eq!(extract_telemetry_metrics(Some(&edge_in)).net_pct, 100);
-}
+mod telemetry;
 
 #[test]
 fn set_theme_request_clamps_overrides_and_gates_dynamic_palette() {

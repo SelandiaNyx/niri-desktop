@@ -4,6 +4,7 @@
 //! Process matching for control lives separately in niridesk_sys, never in the icon index.
 
 mod portal;
+mod quick;
 mod record;
 #[cfg(test)]
 mod tests;
@@ -19,6 +20,7 @@ use niridesk_sys::{
 };
 
 use crate::domains::DesktopAppIndex;
+pub(crate) use quick::AppPick;
 pub(crate) use record::{AppRecord, Settings};
 
 /// A renderer is owned by its widget. Store only weak handles and snapshot
@@ -81,6 +83,8 @@ impl Seed {
 
 #[derive(Default)]
 pub(crate) struct Library {
+    search_epoch: Cell<u64>,
+    pub(crate) picks_invalidated: Changes,
     records: RefCell<HashMap<String, Rc<AppRecord>>>,
     pub(crate) apps: RefCell<Vec<DesktopAppEntry>>,
     // Workers may retain a read-only version while package updates publish
@@ -111,8 +115,10 @@ impl Library {
     }
 
     pub(crate) fn start_scan(&self) -> u64 {
-        self.revision.set(self.revision.get().wrapping_add(1));
-        self.revision.get()
+        let ticket = self.revision.get().wrapping_add(1);
+        self.revision.set(ticket);
+        self.invalidate_search();
+        ticket
     }
 
     /// Startup hydration uses ticket zero. An explicit package refresh or a
@@ -128,6 +134,7 @@ impl Library {
         }
         *self.apps.borrow_mut() = apps;
         *self.index.borrow_mut() = Arc::new(index);
+        self.invalidate_search();
         self.catalog_changed.emit();
         true
     }

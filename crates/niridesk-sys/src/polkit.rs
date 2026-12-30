@@ -17,6 +17,7 @@ pub(crate) mod cpu;
 pub(crate) mod firewall;
 pub(crate) mod greeter;
 mod hostname;
+pub(crate) mod local_group;
 pub(crate) mod printing;
 pub(crate) mod profile;
 mod sync_capture;

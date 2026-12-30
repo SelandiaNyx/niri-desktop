@@ -326,13 +326,13 @@ fn task_card_state_initializes_without_process_records_or_sampling() {
     assert_eq!(state.sort.get(), ProcSortMode::Cpu);
     assert_eq!(state.scope.get(), ProcScopeFilter::User);
     assert_eq!(state.view_mode.get(), ProcViewMode::GroupedTree);
-    assert!(!state.show_all.get());
+    assert_eq!(state.pages.first_offset().get(), 0);
     assert!(state.expanded_groups.borrow().is_empty());
     assert_eq!(state.active_popovers.get(), 0);
     assert!(!state.pending_live_render.get());
     assert!(!state.refresh_in_flight.get());
     assert_eq!(state.refresh_gen.get(), 0);
-    assert!(state.search_debounce.borrow().is_none());
+    assert!(state.search_idle.borrow().is_none());
     assert!(state.live_timer_source.borrow().is_none());
 
     assert!(!state.session.mapped.get());

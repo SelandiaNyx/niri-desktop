@@ -21,6 +21,7 @@ mod autostart_controls;
 pub(in crate::domains::packages_security) use autostart_controls::AutostartState;
 mod autostart_and_pacman;
 mod browser_card;
+mod browser_filter;
 mod desktop_apps_tab;
 mod helpers;
 

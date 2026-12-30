@@ -19,7 +19,7 @@ use niridesk_ipc::{DaemonRequest, DaemonResponse, IpcClient, UiLocale, default_s
 use super::color_picker::execute_color_pick;
 use super::format_human::{
     format_cast_status_human, format_event_human, format_monkey_report_human,
-    format_perf_status_human, format_record_status_human, print_response,
+    format_perf_status_human, format_record_status_human, format_response_human, print_response,
 };
 use super::launcher::{find_executable_in_path, is_strict_executable_file, resolve_launch_plan};
 use super::{CtlError, LockOutcome, resolve_active_cli_locale};
@@ -28,6 +28,9 @@ use crate::cli::{
 };
 use crate::completions::generate_completion;
 use crate::monkey::{MonkeyConfig, run_monkey_suite};
+
+#[cfg(test)]
+mod tests;
 
 /// Execute a parsed [`CliInvocation`] end-to-end.
 pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlError> {
@@ -87,40 +90,48 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
         }
         CliCommand::LocaleToggle => {
             let started = Instant::now();
-            let mut client =
-                IpcClient::connect(&sock)
-                    .await
-                    .map_err(|source| CtlError::Ipc {
-                        socket: sock.clone(),
-                        source,
-                    })?;
-            let current = match client
-                .call(DaemonRequest::GetStateSnapshot)
+            let mut client = IpcClient::connect(&sock)
                 .await
                 .map_err(|source| CtlError::Ipc {
                     socket: sock.clone(),
                     source,
-                })? {
-                DaemonResponse::StateSnapshot(snap) => snap.locale,
-                DaemonResponse::Error { code, message } => {
-                    let err_resp = DaemonResponse::Error {
-                        code,
-                        message: message.clone(),
-                    };
-                    return handle_daemon_response(&err_resp, format, locale, started.elapsed());
-                }
-                _ => {
-                    // UI language can differ from the CLI's process locale.
-                    // A toggle needs a verified current desktop language.
-                    let error = DaemonResponse::Error {
-                        code: niridesk_ipc::ErrorCode::SubsystemUnavailable,
-                        message: niridesk_design::tr(
-                            locale, "未能读取当前桌面语言。", "Could not read the current desktop language."
-                        ).into(),
-                    };
-                    return handle_daemon_response(&error, format, locale, started.elapsed());
-                }
-            };
+                })?;
+            let current =
+                match client
+                    .call(DaemonRequest::GetStateSnapshot)
+                    .await
+                    .map_err(|source| CtlError::Ipc {
+                        socket: sock.clone(),
+                        source,
+                    })? {
+                    DaemonResponse::StateSnapshot(snap) => snap.locale,
+                    DaemonResponse::Error { code, message } => {
+                        let err_resp = DaemonResponse::Error {
+                            code,
+                            message: message.clone(),
+                        };
+                        return handle_daemon_response(
+                            &err_resp,
+                            format,
+                            locale,
+                            started.elapsed(),
+                        );
+                    }
+                    _ => {
+                        // UI language can differ from the CLI's process locale.
+                        // A toggle needs a verified current desktop language.
+                        let error = DaemonResponse::Error {
+                            code: niridesk_ipc::ErrorCode::SubsystemUnavailable,
+                            message: niridesk_design::tr(
+                                locale,
+                                "未能读取当前桌面语言。",
+                                "Could not read the current desktop language.",
+                            )
+                            .into(),
+                        };
+                        return handle_daemon_response(&error, format, locale, started.elapsed());
+                    }
+                };
             let next_locale = current.toggle();
             let resp = client
                 .call(DaemonRequest::SetLocale {
@@ -356,13 +367,15 @@ fn handle_daemon_response(
     locale: UiLocale,
     rtt: Duration,
 ) -> Result<(), CtlError> {
-    if let DaemonResponse::Error { code, message } = resp {
+    if let DaemonResponse::Error { code, .. } = resp {
         if format == OutputFormat::Json {
             print_response(resp, format, locale, rtt);
         }
         return Err(CtlError::Daemon {
             code: *code,
-            message: sanitize_terminal_text(message),
+            // JSON stdout keeps wire values. main prints the returned error once
+            // on stderr, so both modes need the same language and safety checks.
+            message: format_response_human(resp, locale, rtt),
         });
     }
     print_response(resp, format, locale, rtt);
@@ -384,7 +397,10 @@ pub async fn prepare_lock_with_fallback(
 
     let daemon_reason = match rpc_attempt {
         Ok(Ok(DaemonResponse::Error { code, message })) => {
-            format!("daemon error {code:?}: {}", sanitize_terminal_text(&message))
+            format!(
+                "daemon error {code:?}: {}",
+                sanitize_terminal_text(&message)
+            )
         }
         Ok(Ok(_)) => return Ok(LockOutcome::LockedViaDaemon),
         Ok(Err(ipc_err)) => sanitize_terminal_text(&ipc_err.to_string()),

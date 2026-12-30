@@ -188,6 +188,15 @@ impl Directory {
         Ok(())
     }
 
+    /// Pin a private working directory for a child process. Reserve a new
+    /// descriptor before spawning, away from stdio and common shell redirections.
+    /// CLOEXEC stays set in this process, even when other threads spawn children.
+    pub fn duplicate_private_for_child(&self) -> io::Result<std::os::fd::OwnedFd> {
+        self.verify()?;
+        self.require_private()?;
+        Ok(rustix::io::fcntl_dupfd_cloexec(&self.file, 10)?)
+    }
+
     pub fn identity(&self) -> io::Result<(u64, u64)> {
         let meta = self.file.metadata()?;
         Ok((meta.dev(), meta.ino()))

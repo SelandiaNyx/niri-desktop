@@ -6,7 +6,7 @@ use super::cpu_mem_net::*;
 use super::gpu_discover::*;
 use super::gpu_telemetry::*;
 use super::types::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::time::Instant;
 
@@ -74,21 +74,20 @@ use std::time::Instant;
         assert_eq!(read_gpu_max_fan_rpm(&hwmon_dir), Some(1350));
 
         // `/proc/<pid>/fdinfo` wraparound + engine clamping
-        let mut pdevs = HashSet::new();
-        pdevs.insert("0000:0a:00.0".to_string());
+        let expected = "0000:0a:00.0";
         let mut prev_map = HashMap::new();
         let mut cur_map = HashMap::new();
         parse_single_drm_fdinfo(
             "drm-driver:\txe\ndrm-pdev:\t0000:0a:00.0\ndrm-client-id:\t7\ndrm-cycles-rcs:\t1000\ndrm-total-cycles-rcs:\t2000\n",
-            &pdevs,
+            expected,
             &mut prev_map,
         );
         parse_single_drm_fdinfo(
             "drm-driver:\txe\ndrm-pdev:\t0000:0a:00.0\ndrm-client-id:\t7\ndrm-cycles-rcs:\t5000\ndrm-total-cycles-rcs:\t3000\n",
-            &pdevs,
+            expected,
             &mut cur_map,
         );
-        let util = compute_fdinfo_engine_utilization(&prev_map["0000:0a:00.0"], &cur_map["0000:0a:00.0"]);
+        let util = compute_fdinfo_engine_utilization(&prev_map["0000:0a:00.0"], &cur_map["0000:0a:00.0"]).unwrap();
         assert_eq!(util.render_3d_percent, 100.0);
 
         // AMD `amdgpu` `drm-engine-*` ns delta, `pp_dpm_sclk` max clock, and `nvidia-smi` CSV fallback parser
@@ -96,12 +95,12 @@ use std::time::Instant;
         let mut amd_cur = HashMap::new();
         parse_single_drm_fdinfo(
             "drm-driver:\tamdgpu\ndrm-pdev:\t0000:0a:00.0\ndrm-client-id:\t9\ndrm-engine-gfx:\t100000000 ns\ndrm-engine-dec:\t0 ns\n",
-            &pdevs,
+            expected,
             &mut amd_prev,
         );
         parse_single_drm_fdinfo(
             "drm-driver:\tamdgpu\ndrm-pdev:\t0000:0a:00.0\ndrm-client-id:\t9\ndrm-engine-gfx:\t600000000 ns\ndrm-engine-dec:\t250000000 ns\n",
-            &pdevs,
+            expected,
             &mut amd_cur,
         );
         let t0 = Instant::now();
@@ -110,7 +109,7 @@ use std::time::Instant;
         p_snap.sample_at = Some(t0);
         let c_snap = amd_cur.get_mut("0000:0a:00.0").unwrap();
         c_snap.sample_at = Some(t1);
-        let amd_util = compute_fdinfo_engine_utilization(p_snap, c_snap);
+        let amd_util = compute_fdinfo_engine_utilization(p_snap, c_snap).unwrap();
         assert!((amd_util.render_3d_percent - 50.0).abs() < 0.1);
         assert!((amd_util.video_decode_percent - 25.0).abs() < 0.1);
 
@@ -119,7 +118,7 @@ use std::time::Instant;
             (1850, 2650)
         );
         let nv = parse_nvidia_smi_csv_line("42, 8192, 2048, 1800, 2520, 115.5, 220.0, 58").unwrap();
-        assert_eq!(nv.busy_percent, 42.0);
+        assert_eq!(nv.busy_percent, Some(42.0));
         assert_eq!(nv.vram_total_bytes, 8192 * 1024 * 1024);
         assert_eq!(nv.vram_used_bytes, 2048 * 1024 * 1024);
         assert_eq!((nv.cur_freq_mhz, nv.max_freq_mhz), (1800, 2520));
@@ -369,6 +368,7 @@ use std::time::Instant;
             video_enhance_percent: f32::NEG_INFINITY,
             copy_percent: 12.5,
             compute_percent: -5.0,
+            other_percent: 0.0,
         };
         assert_eq!(eng.max_busy_percent(), 12.5);
 
@@ -446,7 +446,7 @@ use std::time::Instant;
         // rather than returning `None`.
         let garbage = parse_nvidia_smi_csv_line("not,a,valid,csv,line,at,all,here")
             .expect("8-field CSV currently parses with zeroed defaults");
-        assert_eq!(garbage.busy_percent, 0.0);
+        assert_eq!(garbage.busy_percent, None);
         assert_eq!(garbage.vram_total_bytes, 0);
         assert_eq!(garbage.vram_used_bytes, 0);
         assert_eq!(garbage.power_watts, None);

@@ -9,7 +9,7 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{ProcessGroup, UserSignal, set_group_affinity, signal_process_group};
+use niridesk_sys::{ProcessGroup, UserSignal};
 use crate::domains::process_actions::process_job;
 
 use super::formatters::{format_group_mem_tooltip, format_group_op_result};
@@ -162,8 +162,7 @@ pub(super) fn build_group_manage_popover(
         }
     }
 
-    let controllable = group.control_targets();
-    if controllable.is_empty() {
+    let Some(controllable) = group.control_selection() else {
         let ro_note = gtk4::Label::new(Some(tr(
             loc,
             "无法确认整组进程可以安全控制。展开列表可逐个查看和管理。",
@@ -175,7 +174,7 @@ pub(super) fn build_group_manage_popover(
         box_root.append(&ro_note);
         popover.set_child(Some(&box_root));
         return popover;
-    }
+    };
 
     box_root.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
 
@@ -194,7 +193,7 @@ pub(super) fn build_group_manage_popover(
         .homogeneous(false).max_children_per_line(3).build();
     for (preset_label, cpu_ids) in build_process_affinity_presets(cpu_topo, loc) {
         let btn = make_pill_button(&preset_label, false);
-        let pids_c = controllable.clone();
+        let selection = controllable.clone();
         let rt_c = rt.clone();
         let st_w = status_lbl.downgrade();
         let coord_c = coord.clone();
@@ -203,7 +202,7 @@ pub(super) fn build_group_manage_popover(
         btn.connect_clicked(move |b| {
             b.set_sensitive(false);
             let b_w = b.downgrade();
-            let targets = pids_c.clone();
+            let targets = selection.clone();
             let cpus_bg = cpu_ids.clone();
             let st_fin = st_w.clone();
             let coord_fin = coord_c.clone();
@@ -211,7 +210,7 @@ pub(super) fn build_group_manage_popover(
             let preset_fin = preset_name.clone();
             coord_c.spawn_scoped(
                 &rt_c,
-                process_job(loc, move || set_group_affinity(&targets, &cpus_bg)),
+                process_job(loc, move || targets.set_affinity(&cpus_bg)),
                 move |res| {
                     if let Some(btn) = b_w.upgrade() { btn.set_sensitive(true); }
                     match res {
@@ -270,7 +269,7 @@ pub(super) fn build_group_manage_popover(
         (&btn_pause, true, "已暂停应用组", "Paused app group"),
         (&btn_resume, false, "已恢复应用组", "Resumed app group"),
     ] {
-        let pids_c = controllable.clone();
+        let selection = controllable.clone();
         let rt_c = rt.clone();
         let st_w = status_lbl.downgrade();
         let coord_c = coord.clone();
@@ -279,14 +278,14 @@ pub(super) fn build_group_manage_popover(
         btn.connect_clicked(move |b| {
             b.set_sensitive(false);
             let b_w = b.downgrade();
-            let targets = pids_c.clone();
+            let targets = selection.clone();
             let st_fin = st_w.clone();
             let coord_fin = coord_c.clone();
             let slot_fin = slot_c.clone();
             let pop_fin = pop_w.clone();
             coord_c.spawn_scoped(
                 &rt_c,
-                process_job(loc, move || signal_process_group(&targets, if suspend { UserSignal::Suspend } else { UserSignal::Resume })),
+                process_job(loc, move || targets.signal(if suspend { UserSignal::Suspend } else { UserSignal::Resume })),
                 move |res| {
                     if let Some(btn) = b_w.upgrade() { btn.set_sensitive(true); }
                     match res {
@@ -311,7 +310,7 @@ pub(super) fn build_group_manage_popover(
     }
 
     {
-        let pids_c = controllable;
+        let selection = controllable;
         let group_title = group_display;
         let rt_c = rt.clone();
         let st_w = status_lbl.downgrade();
@@ -319,7 +318,7 @@ pub(super) fn build_group_manage_popover(
         let slot_c = refresh_slot.clone();
         let pop_w = popover.downgrade();
         btn_kill.connect_clicked(move |b| {
-            let count = pids_c.len();
+            let count = selection.count();
             let heading = match loc {
                 UiLocale::ZhCn => format!("强制终止应用组 {group_title}（共 {count} 个进程）？"),
                 UiLocale::EnUs => format!("Force kill app group {group_title} ({count} processes)?"),
@@ -330,7 +329,7 @@ pub(super) fn build_group_manage_popover(
                 "Immediately kills all user-owned processes in this group without cleanup; unsaved work will be lost.",
             );
             let accept = tr(loc, "强制终止整组", "Force Kill Group");
-            let targets = pids_c.clone();
+            let targets = selection.clone();
             let rt_bg = rt_c.clone();
             let st_done = st_w.clone();
             let coord_done = coord_c.clone();
@@ -346,7 +345,7 @@ pub(super) fn build_group_manage_popover(
                 let slot_fin = slot_done.clone();
                 coord_done.spawn_scoped(
                     &rt_bg,
-                    process_job(loc, move || signal_process_group(&targets, UserSignal::Kill)),
+                    process_job(loc, move || targets.signal(UserSignal::Kill)),
                     move |res| match res {
                         Ok(summary) => {
                             let msg = format_group_op_result(

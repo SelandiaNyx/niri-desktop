@@ -1,7 +1,7 @@
 //! Card `"perf-processes"` shell: search/scope/sort toolbar, view toggle (grouped tree vs
 //! flat list), and visibility-aware 2s live auto-refresh timer.
 //!
-//! - **Owns**: The `"perf-processes"` section card widget tree, toolbar state, debounced search,
+//! - **Owns**: The `"perf-processes"` section card widget tree, toolbar state, coalesced search,
 //!   async refresh scheduling, and visibility-aware 2s live polling timer.
 //! - **Does NOT own**: Process row/tree rendering (`process_rows`, `task_manager_tree`), process
 //!   inspection/control popovers (`popover_*`), or `/proc` sampling (`niridesk_sys::ProcessSampler`).
@@ -24,6 +24,7 @@ use crate::runtime::StudioRuntime;
 mod controls;
 mod lifecycle;
 mod sanitize;
+mod search;
 mod snapshot;
 mod state;
 
@@ -33,6 +34,7 @@ mod tests;
 use controls::{CardControlButtons, wire_controls};
 use lifecycle::{build_render_and_refresh, wire_live_timer_and_cleanup};
 pub(in crate::domains::performance_gaming) use snapshot::TaskSnapshot;
+pub(super) use state::invoke_weak_slot;
 use state::{TaskCardState, WeakCardWidgets};
 
 /// Build the `"perf-processes"` task manager section card with a live 2-second auto-refresh
@@ -134,12 +136,12 @@ pub fn build_task_manager_card(
         "平铺显示每个独立进程与 PID",
         "Show every individual process and PID in a flat list",
     )));
-    let btn_proc_expand = make_pill_button(tr(loc, "展开全部", "Show All"), false);
-    btn_proc_expand.set_visible(false);
+    let proc_pager = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    proc_pager.set_visible(false);
     proc_count_bar.append(&proc_count_lbl);
     proc_count_bar.append(&btn_view_tree);
     proc_count_bar.append(&btn_view_flat);
-    proc_count_bar.append(&btn_proc_expand);
+    proc_count_bar.append(&proc_pager);
     proc_body.append(&proc_count_bar);
 
     let proc_list_box = build_list();
@@ -168,7 +170,7 @@ pub fn build_task_manager_card(
         &proc_search,
         &proc_list_box,
         &proc_count_lbl,
-        &btn_proc_expand,
+        &proc_pager,
         &btn_proc_refresh,
         &proc_status_lbl,
     );
@@ -180,11 +182,10 @@ pub fn build_task_manager_card(
 
     (callbacks.render)();
 
+    search::wire_search(coord, &state, &proc_search, &weak_widgets);
     wire_controls(
-        coord,
         &state,
         CardControlButtons {
-            search: &proc_search,
             sort_cpu: &btn_sort_cpu,
             sort_ram: &btn_sort_ram,
             sort_name: &btn_sort_name,
@@ -193,7 +194,6 @@ pub fn build_task_manager_card(
             scope_gpu: &btn_scope_gpu,
             view_tree: &btn_view_tree,
             view_flat: &btn_view_flat,
-            expand: &btn_proc_expand,
             refresh: &btn_proc_refresh,
         },
     );

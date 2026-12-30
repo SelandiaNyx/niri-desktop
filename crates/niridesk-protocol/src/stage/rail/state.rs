@@ -80,6 +80,10 @@ pub struct StageRailState {
     pub cpu_temp_c: Option<i16>,
     #[serde(default)]
     pub gpu_pct: u8,
+    /// Keep the legacy numeric field for old readers. Old producers did
+    /// not carry this flag, so an explicit 0 from one remains a real 0%.
+    #[serde(default = "default_true")]
+    pub gpu_busy_available: bool,
     #[serde(default)]
     pub gpu_temp_c: Option<i16>,
     #[serde(default)]
@@ -190,6 +194,8 @@ impl Default for StageRailState {
             cpu_pct: 0,
             cpu_temp_c: None,
             gpu_pct: 0,
+            // Before the first Shell snapshot there is no usage sample.
+            gpu_busy_available: false,
             gpu_temp_c: None,
             mem_pct: 0,
             mem_temp_c: None,
@@ -240,5 +246,46 @@ impl StageRailState {
             .iter()
             .find(|ic| ic.slot == slot && ic.icon_hash != 0)
             .map(|ic| ic.icon_hash)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_availability_is_additive_for_both_json_directions() {
+        #[derive(Deserialize)]
+        struct LegacyReading {
+            gpu_pct: u8,
+            gpu_temp_c: Option<i16>,
+        }
+        assert!(!StageRailState::default().gpu_busy_available);
+        for usage in [0, 47] {
+            let mut old = serde_json::to_value(StageRailState {
+                gpu_pct: usage,
+                ..StageRailState::default()
+            })
+            .unwrap();
+            old.as_object_mut().unwrap().remove("gpu_busy_available");
+            let decoded = serde_json::from_value::<StageRailState>(old)
+                .unwrap()
+                .sanitized();
+            assert!(decoded.gpu_busy_available);
+            assert_eq!(decoded.gpu_pct, usage);
+        }
+        let new = StageRailState {
+            gpu_pct: 95,
+            gpu_busy_available: false,
+            gpu_temp_c: Some(50),
+            ..StageRailState::default()
+        }
+        .sanitized();
+        let json = serde_json::to_string(&new).unwrap();
+        let old = serde_json::from_str::<LegacyReading>(&json).unwrap();
+        assert_eq!((old.gpu_pct, old.gpu_temp_c), (0, Some(50)));
+        let restored = serde_json::from_str::<StageRailState>(&json).unwrap();
+        assert!(!restored.gpu_busy_available);
+        assert_eq!(restored.gpu_temp_c, Some(50));
     }
 }

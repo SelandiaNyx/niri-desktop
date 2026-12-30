@@ -47,7 +47,7 @@ pub(super) fn build_render_and_refresh(
         let sort_c = Rc::clone(&state.sort);
         let scope_c = Rc::clone(&state.scope);
         let view_c = Rc::clone(&state.view_mode);
-        let show_all_c = Rc::clone(&state.show_all);
+        let pages = Rc::clone(&state.pages);
         let expanded_c = Rc::clone(&state.expanded_groups);
         let widgets = weak_widgets.clone();
         let slot_r = state.refresh_procs_weak.clone();
@@ -55,13 +55,17 @@ pub(super) fn build_render_and_refresh(
         let pop_cnt_r = Rc::clone(&state.active_popovers);
         let pend_r = Rc::clone(&state.pending_live_render);
         let flight = Rc::clone(&state.refresh_in_flight);
+        let search = Rc::clone(&state.search_idle);
 
         Rc::new(move || {
-            let (Some(search_w), Some(list_w), Some(count_w), Some(expand_w), Some(st_lbl)) = (
+            // Sort, scope, manual refresh and the worker all render the
+            // latest entry text. One such render supersedes pending input.
+            clear_source_id(&search);
+            let (Some(search_w), Some(list_w), Some(count_w), Some(pager_w), Some(st_lbl)) = (
                 widgets.search.upgrade(),
                 widgets.list_box.upgrade(),
                 widgets.count_lbl.upgrade(),
-                widgets.expand_btn.upgrade(),
+                widgets.pager.upgrade(),
                 widgets.status_lbl.upgrade(),
             ) else {
                 return;
@@ -69,7 +73,10 @@ pub(super) fn build_render_and_refresh(
             let procs_snap = Rc::clone(&session.snapshot.borrow());
             if procs_snap.entries.is_empty() {
                 clear_box_children(&list_w);
-                expand_w.set_visible(false);
+                pages.reset();
+                clear_box_children(&pager_w);
+                pager_w.set_visible(false);
+                count_w.set_tooltip_text(None);
                 count_w.set_text(if rt.read_only_mode || rt.gallery {
                     tr(
                         loc,
@@ -100,29 +107,26 @@ pub(super) fn build_render_and_refresh(
                 locale: loc,
                 self_pid: std::process::id() as i32,
             };
+            let opts = ProcessViewOptions {
+                scope: scope_c.get(),
+                sort: sort_c.get(),
+                query: &q,
+                pages: &pages,
+            };
             match view_c.get() {
                 ProcViewMode::GroupedTree => {
                     super::super::super::task_manager_tree::populate_grouped_process_tree(
                         &list_w,
                         &count_w,
-                        &expand_w,
+                        &pager_w,
                         &procs_snap,
-                        scope_c.get(),
-                        sort_c.get(),
-                        &q,
-                        show_all_c.get(),
+                        &opts,
                         &expanded_c,
                         &ctx,
                     );
                 }
                 ProcViewMode::FlatList => {
-                    let opts = ProcessViewOptions {
-                        scope: scope_c.get(),
-                        sort: sort_c.get(),
-                        query: &q,
-                        show_all: show_all_c.get(),
-                    };
-                    populate_process_rows(&list_w, &count_w, &expand_w, &procs_snap, &opts, &ctx);
+                    populate_process_rows(&list_w, &count_w, &pager_w, &procs_snap, &opts, &ctx);
                 }
             }
         })
@@ -372,7 +376,7 @@ pub(super) fn wire_live_timer_and_cleanup(
     {
         let refresh_clear = state.refresh_procs_slot;
         let render_clear = state.render_procs_slot;
-        let search_timer_clear = state.search_debounce;
+        let search_idle_clear = state.search_idle;
         let live_timer_clear = Rc::clone(&state.live_timer_source);
         let gen_clear = state.refresh_gen;
         let session = state.session;
@@ -385,7 +389,7 @@ pub(super) fn wire_live_timer_and_cleanup(
             if let Ok(mut s) = render_clear.try_borrow_mut() {
                 *s = None;
             }
-            clear_source_id(&search_timer_clear);
+            clear_source_id(&search_idle_clear);
             clear_source_id(&live_timer_clear);
         });
     }

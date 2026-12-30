@@ -12,6 +12,7 @@ use niridesk_sys::{
     DesktopAppEntry, WaydroidAppInfo, WaydroidLaunch, WaydroidLaunchError, WaydroidSessionStatus,
     launch_waydroid_app, probe_waydroid_session_status,
 };
+use std::cell::Cell;
 use std::rc::{Rc, Weak};
 
 pub(super) fn consequence(mode: Mode, loc: UiLocale) -> Option<&'static str> {
@@ -100,8 +101,14 @@ fn current(origin: &Origin, controls: &Controls) -> bool {
     !controls.rt.read_only_mode
         && controls.feedback.current()
         && origin.as_ref().is_none_or(|(weak, revision)| {
-            weak.upgrade()
-                .is_some_and(|pane| pane.revision.get() == *revision && !pane.launching.get())
+            weak.upgrade().is_some_and(|pane| {
+                pane.revision.get() == *revision
+                    && !pane.launching.get()
+                    && pane
+                        .search
+                        .upgrade()
+                        .is_some_and(|entry| entry.is_mapped() && pane.rows.matches(&entry))
+            })
         })
 }
 
@@ -119,8 +126,13 @@ fn wire(button: &gtk4::Button, controls: Rc<Controls>, origin: Origin) {
             )
         },
     );
+    // Mapping the same tile again does not revive a lease that was
+    // started before the user left the view. No accepted work is cancelled.
+    let lifetime = Rc::new(Cell::new(0u64));
+    let epoch = lifetime.clone();
+    button.connect_unmap(move |_| epoch.set(epoch.get().wrapping_add(1)));
     button.connect_clicked(move |button| {
-        if !button.is_mapped() || !current(&origin, &controls) {
+        if !button.is_mapped() || !button.is_sensitive() || !current(&origin, &controls) {
             return;
         }
         // The record serializes the library, performance panel and Android
@@ -129,6 +141,8 @@ fn wire(button: &gtk4::Button, controls: Rc<Controls>, origin: Origin) {
             return;
         };
         let review = Review {
+            opened: lifetime.get(),
+            lifetime: lifetime.clone(),
             anchor: button.downgrade(),
             controls: controls.clone(),
             origin: origin.clone(),
@@ -142,6 +156,8 @@ fn wire(button: &gtk4::Button, controls: Rc<Controls>, origin: Origin) {
 }
 
 struct Review {
+    lifetime: Rc<Cell<u64>>,
+    opened: u64,
     anchor: glib::WeakRef<gtk4::Button>,
     controls: Rc<Controls>,
     origin: Origin,
@@ -151,6 +167,9 @@ impl Review {
     /// Check both before showing and after accepting the dialog. An old
     /// anchor might still exist in a detached page after a catalog refresh.
     fn button(&self) -> Option<gtk4::Button> {
+        if self.lifetime.get() != self.opened {
+            return None;
+        }
         self.anchor
             .upgrade()
             .filter(|button| button.is_mapped() && current(&self.origin, &self.controls))

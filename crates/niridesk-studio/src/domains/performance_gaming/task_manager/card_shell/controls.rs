@@ -1,5 +1,5 @@
-//! Toolbar control wiring for `task_manager::card_shell`: debounced search, sort/scope/view
-//! pill groups, expand-all, and manual refresh buttons.
+//! Toolbar control wiring for `task_manager::card_shell`: sort/scope/view
+//! pill groups, page reset and manual refresh buttons.
 //!
 //! - **Owns**: Connecting GTK signals on toolbar controls to `TaskCardState` via weak widget and
 //!   weak callback-slot handles.
@@ -8,19 +8,18 @@
 //!   and `ProcRefreshWeakSlot` for render/refresh callbacks, preventing strong GTK cycles and
 //!   guaranteeing post-destroy callbacks become safe no-ops.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
 
 use gtk4::prelude::*;
 
+use super::super::paging::ProcessPages;
 use super::super::{ProcScopeFilter, ProcSortMode, ProcViewMode};
 use super::state::{TaskCardState, invoke_weak_slot};
-use crate::domains::{DomainCoordinator, set_pill_active};
+use crate::domains::set_pill_active;
 
 /// Borrowed handles to the toolbar widgets wired by [`wire_controls`].
 pub(super) struct CardControlButtons<'a> {
-    pub(super) search: &'a gtk4::SearchEntry,
     pub(super) sort_cpu: &'a gtk4::Button,
     pub(super) sort_ram: &'a gtk4::Button,
     pub(super) sort_name: &'a gtk4::Button,
@@ -29,7 +28,6 @@ pub(super) struct CardControlButtons<'a> {
     pub(super) scope_gpu: &'a gtk4::Button,
     pub(super) view_tree: &'a gtk4::Button,
     pub(super) view_flat: &'a gtk4::Button,
-    pub(super) expand: &'a gtk4::Button,
     pub(super) refresh: &'a gtk4::Button,
 }
 
@@ -38,7 +36,7 @@ pub(super) struct CardControlButtons<'a> {
 fn wire_pill_group<T: Copy + 'static>(
     buttons: &[(&gtk4::Button, T)],
     target: &Rc<Cell<T>>,
-    reset_show_all: Option<&Rc<Cell<bool>>>,
+    pages: &Rc<ProcessPages>,
     render_weak: &super::super::ProcRefreshWeakSlot,
 ) {
     let weak_buttons: Vec<glib::WeakRef<gtk4::Button>> =
@@ -46,15 +44,13 @@ fn wire_pill_group<T: Copy + 'static>(
 
     for (active_idx, (btn, value)) in buttons.iter().enumerate() {
         let target_c = Rc::clone(target);
-        let reset_c = reset_show_all.map(Rc::clone);
+        let pages = Rc::clone(pages);
         let render_c = render_weak.clone();
         let group_w = weak_buttons.clone();
         let val = *value;
         btn.connect_clicked(move |_| {
             target_c.set(val);
-            if let Some(show_all) = &reset_c {
-                show_all.set(false);
-            }
+            pages.reset();
             for (idx, w) in group_w.iter().enumerate() {
                 if let Some(b) = w.upgrade() {
                     set_pill_active(&b, idx == active_idx);
@@ -65,62 +61,8 @@ fn wire_pill_group<T: Copy + 'static>(
     }
 }
 
-/// Take and remove a pending `glib::SourceId`, dropping the `RefMut` borrow before `remove()`.
-fn cancel_timer_slot(slot: &RefCell<Option<glib::SourceId>>) {
-    let pending = slot.try_borrow_mut().ok().and_then(|mut g| g.take());
-    if let Some(id) = pending {
-        id.remove();
-    }
-}
-
-/// Connect debounced search, sort/scope/view pills, expand-all, and manual refresh signals.
-pub(super) fn wire_controls(
-    coord: &DomainCoordinator,
-    state: &TaskCardState,
-    btns: CardControlButtons<'_>,
-) {
-    {
-        let render_weak = state.render_procs_weak.clone();
-        let timer_slot = Rc::clone(&state.search_debounce);
-        let coord_c = coord.clone();
-        let expected_gen = coord.generation();
-        btns.search.connect_search_changed(move |entry| {
-            cancel_timer_slot(&timer_slot);
-            if !entry.is_mapped() {
-                return;
-            }
-            let ren_cb = render_weak.clone();
-            let slot_cb = Rc::clone(&timer_slot);
-            let coord_cb = coord_c.clone();
-            let source_id = glib::timeout_add_local_once(Duration::from_millis(120), move || {
-                if let Ok(mut slot) = slot_cb.try_borrow_mut() {
-                    *slot = None;
-                }
-                if coord_cb.generation() != expected_gen {
-                    return;
-                }
-                invoke_weak_slot(&ren_cb);
-            });
-            if let Ok(mut slot) = timer_slot.try_borrow_mut() {
-                *slot = Some(source_id);
-            } else {
-                source_id.remove();
-            }
-        });
-    }
-    {
-        let timer_unmap = Rc::clone(&state.search_debounce);
-        btns.search.connect_unmap(move |_| {
-            cancel_timer_slot(&timer_unmap);
-        });
-    }
-    {
-        let timer_destroy = Rc::clone(&state.search_debounce);
-        btns.search.connect_destroy(move |_| {
-            cancel_timer_slot(&timer_destroy);
-        });
-    }
-
+/// Connect sort, scope, view and manual refresh. Search has its own input lifecycle.
+pub(super) fn wire_controls(state: &TaskCardState, btns: CardControlButtons<'_>) {
     wire_pill_group(
         &[
             (btns.sort_cpu, ProcSortMode::Cpu),
@@ -128,7 +70,7 @@ pub(super) fn wire_controls(
             (btns.sort_name, ProcSortMode::Name),
         ],
         &state.sort,
-        None,
+        &state.pages,
         &state.render_procs_weak,
     );
 
@@ -139,7 +81,7 @@ pub(super) fn wire_controls(
             (btns.scope_gpu, ProcScopeFilter::GpuOnly),
         ],
         &state.scope,
-        Some(&state.show_all),
+        &state.pages,
         &state.render_procs_weak,
     );
 
@@ -149,18 +91,9 @@ pub(super) fn wire_controls(
             (btns.view_flat, ProcViewMode::FlatList),
         ],
         &state.view_mode,
-        Some(&state.show_all),
+        &state.pages,
         &state.render_procs_weak,
     );
-
-    {
-        let show_all_c = Rc::clone(&state.show_all);
-        let render_weak = state.render_procs_weak.clone();
-        btns.expand.connect_clicked(move |_| {
-            show_all_c.set(true);
-            invoke_weak_slot(&render_weak);
-        });
-    }
 
     {
         let refresh_weak = state.refresh_procs_weak.clone();

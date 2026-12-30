@@ -14,6 +14,8 @@ use gtk4::prelude::*;
 use niridesk_ipc::StudioTab;
 use niridesk_sys::CpuTopologyInfo;
 
+mod paging;
+
 fn entry(pid: i32, owned: bool) -> ProcessEntry {
     ProcessEntry {
         target: None,
@@ -114,32 +116,29 @@ fn check_views(locale: UiLocale, runtime: &StudioRuntime) {
         .insert(7316, (None, Some(SubprocessRole::Renderer)));
     let list = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
     let count = gtk4::Label::new(None);
-    let expand = gtk4::Button::new();
+    let pager = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
     let scope = ProcScopeFilter::User;
     let sort = ProcSortMode::Cpu;
     for grouped in [false, true] {
         for query in ["example", "7316", "privatehidden", "nomatchdummy"] {
+            let options = ProcessViewOptions {
+                scope,
+                sort,
+                query,
+                pages: &state.pages,
+            };
             if grouped {
                 populate_grouped_process_tree(
                     &list,
                     &count,
-                    &expand,
+                    &pager,
                     &snapshot,
-                    scope,
-                    sort,
-                    query,
-                    false,
+                    &options,
                     &state.expanded_groups,
                     &ctx,
                 );
             } else {
-                let options = ProcessViewOptions {
-                    scope,
-                    sort,
-                    query,
-                    show_all: false,
-                };
-                populate_process_rows(&list, &count, &expand, &snapshot, &options, &ctx);
+                populate_process_rows(&list, &count, &pager, &snapshot, &options, &ctx);
             }
             let text = texts(&list).join(" ");
             assert!(!text.contains("privatehidden"));

@@ -1,7 +1,7 @@
 //! Localized label and acknowledgment mapping helpers for `niridesk-ctl` human output.
 //!
 //! - **Owns**: `localize_surface_name`, `localize_preset_name`, `localize_ack_message`,
-//!   and `error_code_zh`.
+//!   and `error_code` and `daemon_failure`.
 //! - **Does NOT own**: Response/event framing (`response.rs`, `events.rs`) or status lines
 //!   (`status.rs`).
 //! - **Copy invariant**: Rejects residual CJK in `en_US` ack strings and falls back to a safe
@@ -69,28 +69,95 @@ pub(super) fn localize_preset_name(preset_id: &str, locale: UiLocale) -> String 
 pub(super) fn device_result(raw: &str, locale: UiLocale) -> Option<&'static str> {
     use niridesk_design::tr;
     Some(match raw {
-        "performance_reloaded" => tr(locale, "性能偏好已重新读取", "Performance preferences reloaded"),
-        "performance_preview" => tr(locale, "预览模式，未应用", "Preview only. No changes applied."),
-        "performance_changed" => tr(locale, "性能或电源状态已改变，请重新检查", "Performance settings or power state changed. Check again."),
-        "performance_unavailable" => tr(locale, "当前电源服务或目标档位不可用", "Power service or requested profile unavailable"),
-        "performance_unconfirmed" => tr(locale, "无法核实结果，请检查当前档位和偏好", "Result unconfirmed. Check profile and saved preferences."),
-        "performance_preferences" => tr(locale, "无法安全读写性能偏好", "Performance preferences could not be accessed safely"),
+        "performance_reloaded" => tr(
+            locale,
+            "性能偏好已重新读取",
+            "Performance preferences reloaded",
+        ),
+        "performance_preview" => tr(
+            locale,
+            "预览模式，未应用",
+            "Preview only. No changes applied.",
+        ),
         "wallpaper_accepted" => tr(locale, "已接收壁纸选择", "Wallpaper selection accepted"),
-        "wallpaper_rejected" => tr(locale, "无法载入所选壁纸", "Could not load the selected wallpaper"),
-        "wallpaper_unconfirmed" => tr(locale, "无法确认壁纸是否切换", "Could not confirm the wallpaper change"),
-        "performance_busy" => tr(locale, "性能请求已过期或服务正忙", "Performance request expired or service busy"),
-        "performance_requires_reply" => tr(locale, "需要等待性能请求的结果", "This operation requires a performance result"),
-        "brightness_change_queued" => tr(locale, "亮度请求已入队，实际结果待确认", "Brightness request queued. Result pending."),
-        "brightness_choose_target" => tr(locale, "请在控制中心选择屏幕", "Choose a display in Studio"),
-        "brightness_target_changed" => tr(locale, "屏幕已更改，请重新选择", "Display changed. Select it again."),
-        "brightness_range" => tr(locale, "亮度范围为 1% 至 100%", "Choose a level from 1% to 100%"),
-        "brightness_busy" => tr(locale, "亮度调节忙，请稍后重试", "Display busy. Try again shortly."),
-        "brightness_unavailable" => tr(locale, "亮度调节不可用", "Brightness control unavailable"),
+        "brightness_change_queued" => tr(
+            locale,
+            "亮度请求已入队，实际结果待确认",
+            "Brightness request queued. Result pending.",
+        ),
         "audio_change_queued" => tr(
             locale,
             "音频请求已入队，实际结果待确认",
             "Audio request queued. Result pending.",
         ),
+        _ => return device_failure(raw, locale),
+    })
+}
+
+/// Only failures belong on the error path. Unknown text must never pass
+/// through the success fallback in localize_ack_message.
+fn device_failure(raw: &str, locale: UiLocale) -> Option<&'static str> {
+    use niridesk_design::tr;
+    Some(match raw {
+        "performance_changed" => tr(
+            locale,
+            "性能或电源状态已改变，请重新检查",
+            "Performance settings or power state changed. Check again.",
+        ),
+        "performance_unavailable" => tr(
+            locale,
+            "当前电源服务或目标档位不可用",
+            "Power service or requested profile unavailable",
+        ),
+        "performance_unconfirmed" => tr(
+            locale,
+            "无法核实结果，请检查当前档位和偏好",
+            "Result unconfirmed. Check profile and saved preferences.",
+        ),
+        "performance_preferences" => tr(
+            locale,
+            "无法安全读写性能偏好",
+            "Performance preferences could not be accessed safely",
+        ),
+        "wallpaper_rejected" => tr(
+            locale,
+            "无法载入所选壁纸",
+            "Could not load the selected wallpaper",
+        ),
+        "wallpaper_unconfirmed" => tr(
+            locale,
+            "无法确认壁纸是否切换",
+            "Could not confirm the wallpaper change",
+        ),
+        "performance_busy" => tr(
+            locale,
+            "性能请求已过期或服务正忙",
+            "Performance request expired or service busy",
+        ),
+        "performance_requires_reply" => tr(
+            locale,
+            "需要等待性能请求的结果",
+            "This operation requires a performance result",
+        ),
+        "brightness_choose_target" => {
+            tr(locale, "请在控制中心选择屏幕", "Choose a display in Studio")
+        }
+        "brightness_target_changed" => tr(
+            locale,
+            "屏幕已更改，请重新选择",
+            "Display changed. Select it again.",
+        ),
+        "brightness_range" => tr(
+            locale,
+            "亮度范围为 1% 至 100%",
+            "Choose a level from 1% to 100%",
+        ),
+        "brightness_busy" => tr(
+            locale,
+            "亮度调节忙，请稍后重试",
+            "Display busy. Try again shortly.",
+        ),
+        "brightness_unavailable" => tr(locale, "亮度调节不可用", "Brightness control unavailable"),
         "audio_no_input" => tr(locale, "没有默认麦克风", "No default microphone"),
         "audio_no_output" => tr(locale, "没有默认音频输出", "No default audio output"),
         "audio_target_changed" => tr(locale, "设备或播放应用已改变", "Device or app changed"),
@@ -256,11 +323,32 @@ fn cast_ack(raw: &str, loc: UiLocale) -> Option<&'static str> {
     })
 }
 
-pub(super) const fn error_code_zh(code: ErrorCode) -> &'static str {
+pub(super) fn error_code(code: ErrorCode, locale: UiLocale) -> &'static str {
+    use niridesk_design::tr;
     match code {
-        ErrorCode::InvalidArgument => "参数无效",
-        ErrorCode::UnsupportedOperation => "不支持该操作",
-        ErrorCode::SubsystemUnavailable => "子系统不可用",
-        ErrorCode::InternalError => "内部错误",
+        ErrorCode::InvalidArgument => tr(locale, "参数无效", "Invalid argument"),
+        ErrorCode::UnsupportedOperation => tr(locale, "不支持该操作", "Unsupported operation"),
+        ErrorCode::SubsystemUnavailable => tr(locale, "子系统不可用", "Service unavailable"),
+        ErrorCode::InternalError => tr(locale, "内部错误", "Internal error"),
     }
+}
+
+/// The response type is authoritative. Do not treat an untranslated error
+/// as an acknowledgement, even if it looks like a known success token.
+pub(super) fn daemon_failure(code: ErrorCode, raw: &str, locale: UiLocale) -> String {
+    use niridesk_design::{tr, validate_single_language_copy};
+    if let Some(text) = device_failure(raw, locale) {
+        return text.to_owned();
+    }
+    let summary = error_code(code, locale);
+    let detail = sanitize_terminal_text(raw.trim());
+    if detail.is_empty()
+        || device_result(&detail, locale).is_some()
+        || cast_ack(&detail, locale).is_some()
+        || validate_single_language_copy(locale, &detail).is_err()
+    {
+        return summary.to_owned();
+    }
+    let separator = tr(locale, "。", ". ");
+    format!("{summary}{separator}{detail}")
 }

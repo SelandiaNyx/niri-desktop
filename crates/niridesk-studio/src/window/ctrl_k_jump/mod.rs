@@ -18,11 +18,14 @@
 //!     sanitized whitespace-first against control and Unicode Bidi/zero-width characters.
 
 mod actions;
+mod applications;
 mod sanitize;
 mod selection;
 mod shortcuts;
 mod view;
 
+#[cfg(test)]
+mod application_tests;
 #[cfg(test)]
 mod interaction_tests;
 #[cfg(test)]
@@ -43,13 +46,14 @@ use crate::search_jump::JumpItem;
 pub(crate) use shortcuts::tab_for_digit_shortcut;
 
 /// Build and attach the `Ctrl+K` jump overlay plus entry/window keyboard controllers.
-// Single internal call site (`window_build`); wires 14 distinct overlay/navigation/hydration handles directly.
+// Single internal call site (`window_build`); wires 15 distinct overlay/navigation/hydration handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn install_ctrl_k_jump_overlay(
     window: &libadwaita::ApplicationWindow,
     overlay_host: &gtk4::Overlay,
     stack: &gtk4::Stack,
     catalog: &Rc<RefCell<Vec<JumpItem>>>,
+    applications: &Rc<crate::runtime::applications::Library>,
     coord: &DomainCoordinator,
     theme_state: &Rc<RefCell<crate::runtime::ActiveThemeConfig>>,
     activate_tab_fn: Rc<dyn Fn(StudioTab)>,
@@ -67,11 +71,12 @@ pub(super) fn install_ctrl_k_jump_overlay(
     };
 
     let widgets = view::build_overlay_widgets(overlay_host, init_loc, reduced_motion);
-    let state = actions::JumpOverlayState::new();
+    let state = actions::JumpOverlayState::new(Rc::clone(applications));
 
     let close_jump = actions::build_close_fn(&widgets, &state);
     actions::install_scrim_click_dismiss(&widgets, &close_jump);
 
+    let repopulate_jump_list = view::build_repopulate_fn(catalog, &widgets, &state, theme_state);
     let execute_hit = actions::build_execute_hit_fn(
         &widgets,
         &state,
@@ -81,9 +86,8 @@ pub(super) fn install_ctrl_k_jump_overlay(
         record_history_fn,
         hydrated_once,
         pending_post_hydrate_card,
+        Rc::clone(&repopulate_jump_list),
     );
-
-    let repopulate_jump_list = view::build_repopulate_fn(catalog, &widgets, &state, theme_state);
 
     let sync =
         selection::wire_activation_signals(&widgets, &state, &repopulate_jump_list, &execute_hit);

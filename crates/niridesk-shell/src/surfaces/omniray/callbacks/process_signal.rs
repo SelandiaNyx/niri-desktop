@@ -69,6 +69,7 @@ pub(super) fn build_process_signal_callback(
     let prev_weak = w.preview_box.downgrade();
     let mode_r = Rc::clone(w.mode);
     let entry_weak = w.search_entry.downgrade();
+    let processes = Rc::clone(w.processes);
     let tex_r = Rc::clone(w.tex_cache);
     let icon_r = Rc::clone(w.app_icon_cache);
     let rail_r = Rc::clone(w.current_rail_style);
@@ -83,13 +84,21 @@ pub(super) fn build_process_signal_callback(
 
     let selection = {
         let lb = lb_weak.clone();
+        let entry = entry_weak.clone();
+        let current = Rc::clone(&processes);
         let items = Rc::clone(&items_r);
         move || {
+            let entry = entry.upgrade()?;
+            if !entry.is_mapped() || !entry.is_sensitive() {
+                return None;
+            }
             let row = lb.upgrade()?.selected_row()?;
             let idx = usize::try_from(row.index()).ok()?;
             let selected = items.try_borrow().ok()?;
             match selected.get(idx)? {
-                OmniItem::Process(proc) => proc.target,
+                OmniItem::Process(proc) => proc
+                    .target
+                    .filter(|choice| current.current(choice.frame, &entry.text())),
                 _ => None,
             }
         }
@@ -120,7 +129,10 @@ pub(super) fn build_process_signal_callback(
             .try_borrow()
             .ok()
             .and_then(|items| items.get(idx).cloned());
-        if !matches!(&item, Some(OmniItem::Process(p)) if p.target == Some(prompt.target)) {
+        if !entry.is_mapped()
+            || !processes.current(prompt.target.frame, &entry.text())
+            || !matches!(&item, Some(OmniItem::Process(p)) if p.target == Some(prompt.target))
+        {
             return;
         }
         let ctx = OmniPreviewCtx {
@@ -149,15 +161,17 @@ pub(super) fn build_process_signal_callback(
     });
 
     let cb: ProcessSignalCallback = Rc::new(move |target, name, force_sigkill| {
+        // A detached button may still have a queued click, even after
+        // returning to the very same PID. Do not consume a newer prompt.
+        if selection() != Some(target) {
+            return;
+        }
         let l = loc_r.get();
-        let pid = target.pid();
+        let pid = target.identity.pid();
         if let Some(src) = timer_ref.borrow_mut().take() {
             src.remove();
         }
         let previous = armed_ref.take();
-        if selection() != Some(target) {
-            return;
-        }
         if !previous.is_some_and(|p| p.matches(target, force_sigkill)) {
             let prompt = SignalPrompt {
                 target,
@@ -188,7 +202,7 @@ pub(super) fn build_process_signal_callback(
         let name_c = name.clone();
         glib::spawn_future_local(async move {
             let res = gio::spawn_blocking(move || {
-                target.signal(if force_sigkill {
+                target.identity.signal(if force_sigkill {
                     UserSignal::Kill
                 } else {
                     UserSignal::Terminate

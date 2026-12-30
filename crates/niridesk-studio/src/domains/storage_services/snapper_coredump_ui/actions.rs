@@ -53,6 +53,11 @@ pub(in crate::domains::storage_services) fn error_text(
             "无法读取快照。可能缺少权限，或快照服务不可用。",
             "Snapshots are unavailable. Access may be restricted or the service may be unavailable.",
         ),
+        ListUnavailable => tr(
+            loc,
+            "无法读取所选卷的快照列表。请检查读取权限和快照服务状态。",
+            "Cannot list snapshots for this volume. Check read access and the snapshot service.",
+        ),
         InvalidReport => tr(
             loc,
             "快照清单或文件路径不完整，无法安全比较。",
@@ -97,12 +102,21 @@ impl Edit {
         match self {
             Self::Recover(plan) => {
                 let source = plan.snapshot();
-                format!(
+                let mut description = format!(
                     "{} · {}\n{}",
                     source.config().name(),
                     source.config().subvolume(),
                     format_restore_confirm_body(loc, source.id(), plan.path())
-                )
+                );
+                if plan.directly_checked() {
+                    description.push('\n');
+                    description.push_str(tr(
+                        loc,
+                        "快照清单未列出此文件。以上差异来自直接核对。",
+                        "The snapshot list omitted this file. This comparison came from a direct check.",
+                    ));
+                }
+                description
             }
             Self::Undo(plan, _) => format!(
                 "{}\n{}",

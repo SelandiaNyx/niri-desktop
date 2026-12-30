@@ -20,8 +20,9 @@ use super::filters::{
     filter_curated_apps, format_store_filter_summary, format_store_installed_badge,
 };
 use super::tile_build::build_curated_app_tile;
+use crate::domains::packages_security::search_rows::Rendered;
 use crate::domains::packages_security::shared::{
-    AppControlShared, DomainSyncHooks, connect_debounced_search, set_flow_children_unfocusable,
+    AppControlShared, DomainSyncHooks, set_flow_children_unfocusable,
 };
 use crate::domains::{
     DomainCoordinator, build_empty_state, build_section_card, build_tile_grid, make_pill_button,
@@ -159,7 +160,11 @@ pub(in crate::domains::packages_security) fn build_app_store_card(
 
             if rt_c.gallery {
                 badge_w.set_text(tr(loc, "演示预览", "Demo preview"));
-                sum_w.set_text(tr(loc, "演示时不读取本机已安装的软件。", "The demo does not read installed software."));
+                sum_w.set_text(tr(
+                    loc,
+                    "演示时不读取本机已安装的软件。",
+                    "The demo does not read installed software.",
+                ));
                 flow_w.set_visible(false);
                 empty_w.set_visible(false);
                 return;
@@ -184,11 +189,7 @@ pub(in crate::domains::packages_security) fn build_app_store_card(
             let selected_cat = *cat_c.borrow();
             let q = search_w.text();
             let filtered = filter_curated_apps(&entries, selected_cat, &q, loc);
-            sum_w.set_text(&format_store_filter_summary(
-                filtered.len(),
-                total_all,
-                loc,
-            ));
+            sum_w.set_text(&format_store_filter_summary(filtered.len(), total_all, loc));
 
             if filtered.is_empty() {
                 flow_w.set_visible(false);
@@ -199,14 +200,28 @@ pub(in crate::domains::packages_security) fn build_app_store_card(
             flow_w.set_visible(true);
 
             for entry in filtered {
-                let tile =
-                    build_curated_app_tile(entry, &rt_c, &coord_c, &shared_c, &hooks_c, loc);
+                let tile = build_curated_app_tile(entry, &rt_c, &coord_c, &shared_c, &hooks_c, loc);
                 flow_w.insert(&tile, -1);
             }
             set_flow_children_unfocusable(&flow_w);
         })
     };
 
+    let rendered = Rendered::default();
+    let render_store: Rc<dyn Fn()> = {
+        let (entry, tiles, done) = (
+            search_entry.downgrade(),
+            tiles_flow.downgrade(),
+            rendered.clone(),
+        );
+        Rc::new(move || {
+            if let (Some(entry), Some(tiles)) = (entry.upgrade(), tiles.upgrade()) {
+                let text = entry.text();
+                render_store();
+                done.complete(text, &entry, &tiles);
+            }
+        })
+    };
     DomainSyncHooks::bind_renderer(&hooks.refresh_store_ui, &render_store);
     {
         let hook_slot = Rc::clone(&hooks.refresh_store_ui);
@@ -231,12 +246,12 @@ pub(in crate::domains::packages_security) fn build_app_store_card(
         });
     }
 
-    {
-        let render_fn = Rc::clone(&render_store);
-        connect_debounced_search(&search_entry, 150, move || {
-            render_fn();
-        });
-    }
+    // An earlier Manage lookup must not reopen an old tile after editing,
+    // even if the asynchronous answer wins the race against GTK's delay.
+    let scans = shared.scans.clone();
+    rendered.bind(&search_entry, &tiles_flow, render_store, move || {
+        scans.begin_store_lookup();
+    });
 
     super::super::catalog_sync::wire_refresh(&refresh_btn, runtime, coord, shared, hooks, loc);
 

@@ -142,6 +142,7 @@ pub(super) fn wire_row_selection_preview(
     let ocr_busy_ref = Rc::clone(w.ocr_busy_clip_id);
     let img_bytes_ref = Rc::clone(w.selected_image_bytes);
     let ctx_base = preview_ctx_base.clone();
+    let processes = Rc::clone(w.processes);
     let tx = w.ui_tx.clone();
     w.listbox.connect_row_selected(move |_, row| {
         if let Some(prev_src) = timer_slot.borrow_mut().take() {
@@ -179,6 +180,10 @@ pub(super) fn wire_row_selection_preview(
             let selected = idx.and_then(|i| borrowed.get(i));
             let raw_q = entry_ref.text();
             let trimmed_q = raw_q.trim();
+            if let Some(OmniItem::Process(proc)) = selected
+                && proc.target.is_some_and(|choice| !processes.current(choice.frame, trimmed_q)) {
+                return;
+            }
             let eff_mode = effective_omni_mode(mode_ref.get(), trimmed_q);
             let mut ctx = ctx_base.clone();
             ctx.current_rail_style = rail_ref.get();
@@ -226,6 +231,9 @@ pub(super) fn wire_row_selection_preview(
             let borrowed = items_c.borrow();
             let selected = idx.and_then(|i| borrowed.get(i));
             let raw_q = entry_r.text();
+            // Only clipboard history schedules a delayed preview. A
+            // retired frame must never repaint a later process query.
+            if matches!(selected, Some(OmniItem::Process(_))) { return; }
             let trimmed_q = raw_q.trim();
             let eff_mode = effective_omni_mode(mode_c.get(), trimmed_q);
             let mut ctx = ctx_c.clone();

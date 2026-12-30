@@ -68,6 +68,11 @@ pub(in crate::domains::packages_security) fn message(loc: UiLocale, error: &Pack
             "未能确认根文件系统的快照配置，已停止。若接受无快照更新，请关闭快照选项并重新核对。",
             "Cannot verify the root snapshot setup. To proceed without a snapshot, turn off the option and review again.",
         ),
+        PackageError::SnapshotListUnavailable => tr(
+            loc,
+            "当前账户无法读取根快照列表，更新未启动。请检查读取权限和快照服务状态。",
+            "This account cannot list root snapshots. The upgrade did not start. Check read access and the snapshot service.",
+        ),
         PackageError::SnapshotUnverified => tr(
             loc,
             "无法确认已创建根快照，未启动系统更新。",
@@ -117,6 +122,7 @@ mod tests {
             PackageError::NeedsUpgrade,
             PackageError::Repository,
             PackageError::SnapshotUnavailable,
+            PackageError::SnapshotListUnavailable,
             PackageError::SnapshotUnverified,
             PackageError::Unavailable,
             PackageError::TimedOut,

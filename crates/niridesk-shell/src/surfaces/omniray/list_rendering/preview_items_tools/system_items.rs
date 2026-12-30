@@ -57,32 +57,32 @@ pub(super) fn format_file_info_text(
     }
 }
 
-/// Format localized metadata lines for a user process preview.
-///
-/// Sanitizes `cmdline` via [`sanitize_single_line`] (defense-in-depth beyond
-/// `power_modes::proc_list`) and renders `"-"` when empty, whitespace-only, or invisible-only.
+/// Show kernel state in ordinary language. No raw arguments or arbitrary
+/// state tokens enter previews. The task manager owns deliberate inspection.
 pub(super) fn format_process_info_text(
     pid: i32,
-    rss_kib: u64,
+    rss_kib: Option<u64>,
     state: char,
-    cmdline: &str,
     locale: UiLocale,
 ) -> String {
-    let rss_str = format_rss_human(rss_kib);
-    let cmd_clean = sanitize_single_line(cmdline);
-    let cmd_display = if cmd_clean.is_empty() {
-        "-"
-    } else {
-        cmd_clean.as_str()
+    let rss = format_rss_human(rss_kib);
+    let status = match state {
+        'R' => tr(locale, "运行中", "Running"),
+        'S' => tr(locale, "睡眠中", "Sleeping"),
+        'D' => tr(locale, "等待设备响应", "Waiting for I/O"),
+        'T' => tr(locale, "已暂停", "Stopped"),
+        't' => tr(locale, "调试暂停", "Tracing stop"),
+        'X' => tr(locale, "已退出", "Exited"),
+        'Z' => tr(locale, "等待回收", "Awaiting cleanup"),
+        'I' => tr(locale, "空闲", "Idle"),
+        _ => tr(locale, "未知", "Unknown"),
     };
-    match locale {
-        UiLocale::ZhCn => {
-            format!("进程号：{pid}\n常驻内存：{rss_str}\n运行状态：{state}\n命令行：{cmd_display}")
-        }
-        UiLocale::EnUs => {
-            format!("PID: {pid}\nRSS: {rss_str}\nState: {state}\nCommand: {cmd_display}")
-        }
-    }
+    format!(
+        "{} {pid}\n{} {rss}\n{} {status}",
+        tr(locale, "进程号", "PID"),
+        tr(locale, "常驻内存", "Resident memory"),
+        tr(locale, "状态", "State"),
+    )
 }
 
 /// Render the live preview pane for a quick-jump file or directory hit.
@@ -150,15 +150,14 @@ pub(super) fn render_process_preview(
     locale: UiLocale,
     ctx: &OmniPreviewCtx,
 ) {
-    let title = gtk4::Label::new(Some(&proc.name));
+    let title = gtk4::Label::new(Some(&sanitize_single_line(&proc.name)));
     title.add_css_class("nd-headline");
     title.add_css_class("nd-user-content");
     title.set_halign(gtk4::Align::Start);
     title.set_ellipsize(pango::EllipsizeMode::End);
     preview_box.append(&title);
 
-    let info_txt =
-        format_process_info_text(proc.pid, proc.rss_kib, proc.state, &proc.cmdline, locale);
+    let info_txt = format_process_info_text(proc.pid, proc.rss_kib, proc.state, locale);
     let info = gtk4::Label::new(Some(&info_txt));
     info.add_css_class("nd-code-preview");
     info.add_css_class("nd-user-content");
@@ -172,9 +171,10 @@ pub(super) fn render_process_preview(
     preview_box.append(&spacer);
 
     let Some(target) = proc.target else {
-        let note = gtk4::Label::new(Some(tr(locale,
+        let note = gtk4::Label::new(Some(tr(
+            locale,
             "受保护或无法核验的进程仅供查看。",
-            "Protected or unverified processes are read-only."
+            "Protected or unverified processes are read-only.",
         )));
         note.set_wrap(true);
         note.add_css_class("nd-caption");
@@ -183,9 +183,10 @@ pub(super) fn render_process_preview(
     };
     let prompt = ctx.pending_signal.filter(|p| p.target == target);
     if prompt.is_some() {
-        let warning = gtk4::Label::new(Some(tr(locale,
+        let warning = gtk4::Label::new(Some(tr(
+            locale,
             "未保存的工作可能会丢失。请在三秒内再次确认。",
-            "Unsaved work may be lost. Confirm again within three seconds."
+            "Unsaved work may be lost. Confirm again within three seconds.",
         )));
         warning.set_wrap(true);
         warning.add_css_class("nd-caption");
@@ -198,7 +199,10 @@ pub(super) fn render_process_preview(
     });
     let name_t = proc.name.clone();
     let on_term = Rc::clone(&ctx.on_process_signal);
-    term_btn.connect_clicked(move |_| {
+    term_btn.connect_clicked(move |button| {
+        if !button.is_mapped() {
+            return;
+        }
         on_term(target, name_t.clone(), false);
     });
 
@@ -210,7 +214,10 @@ pub(super) fn render_process_preview(
     kill_btn.add_css_class("destructive");
     let name_k = proc.name.clone();
     let on_kill = Rc::clone(&ctx.on_process_signal);
-    kill_btn.connect_clicked(move |_| {
+    kill_btn.connect_clicked(move |button| {
+        if !button.is_mapped() {
+            return;
+        }
         on_kill(target, name_k.clone(), true);
     });
     preview_box.append(&action_footer(&term_btn, Some(&kill_btn)));

@@ -60,7 +60,7 @@ fn exercise(loc: UiLocale) {
         host.clone(),
         StudioTab::Home,
     );
-    coord.bind_installed_browser(&apps, &login, &packages, &local);
+    let exact = coord.bind_installed_browser(&apps, &login, &packages, &local);
     let services = gtk4::SearchEntry::new();
     let scroll = gtk4::ScrolledWindow::builder().child(&services).build();
     content.append(&scroll);
@@ -86,8 +86,10 @@ fn exercise(loc: UiLocale) {
     config.locale = loc;
     config.reduced_motion = true;
     let theme = Rc::new(RefCell::new(config));
-    let state = actions::JumpOverlayState::new();
+    let library = Rc::new(crate::runtime::applications::Library::default());
+    let state = actions::JumpOverlayState::new(library.clone());
     let catalog = Rc::new(RefCell::new(build_jump_catalog(&[])));
+    let populate = view::build_repopulate_fn(&catalog, &ui, &state, &theme);
     let execute = actions::build_execute_hit_fn(
         &ui,
         &state,
@@ -100,8 +102,8 @@ fn exercise(loc: UiLocale) {
         Rc::new(|_, _| {}),
         Rc::new(Cell::new(true)),
         Rc::default(),
+        Rc::clone(&populate),
     );
-    let populate = view::build_repopulate_fn(&catalog, &ui, &state, &theme);
     let close = actions::build_close_fn(&ui, &state);
     let toggle = actions::build_toggle_fn(&window, &ui, &state, &theme, &populate, &close);
     let sync = selection::wire_activation_signals(&ui, &state, &populate, &execute);
@@ -139,8 +141,11 @@ fn exercise(loc: UiLocale) {
     .into_iter()
     .enumerate()
     {
-        assert!(matches!(state.current_hits.borrow()[index].item.action,
-            JumpAction::NavigateCard {card_id, ..} if card_id == id));
+        let hits = state.current_hits.borrow();
+        let super::applications::Hit::Setting(item) = &hits[index] else {
+            panic!("missing setting");
+        };
+        assert!(matches!(item.action, JumpAction::NavigateCard {card_id, ..} if card_id == id));
     }
 
     // The old selected row must stop working in the same signal turn.
@@ -197,6 +202,33 @@ fn exercise(loc: UiLocale) {
     entry.emit_activate();
     assert_eq!(opened.take(), ["pkg-browser"]);
     assert_eq!(section.get(), Some(InstalledSection::Apps));
+    assert!(!applied.get());
+    // Warm cache: an older row must not redirect to a same-ID replacement.
+    use super::application_tests::{launcher, publish};
+    let app = launcher("org.Fixture.Inkpad.desktop", "Inkpad", "速写本");
+    let query = if loc == UiLocale::ZhCn {
+        "速写本"
+    } else {
+        "inkpad"
+    };
+    publish(&library, 0, vec![app.clone()]);
+    toggle(Some(query));
+    drain();
+    let retired = list.selected_row().unwrap();
+    let mut replacement = app;
+    replacement.exec_raw = "changed".into();
+    publish(&library, 0, vec![replacement]);
+    entry.emit_activate();
+    assert!(opened.borrow().is_empty() && ui.scrim.is_visible());
+    assert!(exact.borrow().is_none());
+    list.emit_by_name::<()>("row-activated", &[&retired]);
+    assert!(opened.borrow().is_empty());
+    list.selected_row().unwrap().emit_activate();
+    assert_eq!(opened.take(), ["pkg-browser"]);
+    assert_eq!(local.text().as_str(), "org.Fixture.Inkpad.desktop");
+    assert!(exact.borrow().as_ref().is_some_and(|app| app.current()));
+    local.set_text("another");
+    assert!(exact.borrow().is_none());
     assert!(!applied.get());
     coord.prune_tab(StudioTab::PackagesSecurity);
     assert!(!coord.select_installed_section(InstalledSection::Login));

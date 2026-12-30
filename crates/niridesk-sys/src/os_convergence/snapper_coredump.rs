@@ -7,6 +7,7 @@
 mod btrfs;
 mod crash;
 mod create;
+mod managed;
 mod probe;
 mod restore;
 #[cfg(test)]
@@ -18,6 +19,7 @@ pub use crash::{
 };
 pub use create::create_snapper_snapshot_via_polkit;
 pub(crate) use create::create_upgrade_snapshot;
+pub use managed::{ManagedSnapshotCheck, check_managed_snapshot_files};
 pub(crate) use probe::discover_upgrade_root;
 #[cfg(test)]
 pub(crate) use probe::upgrade_configs;
@@ -38,6 +40,7 @@ pub enum SnapshotIssue {
     AuthFailed,
     CreateUnconfirmed,
     Unavailable,
+    ListUnavailable,
     InvalidReport,
     TimedOut,
     Changed,
@@ -133,17 +136,31 @@ pub struct SnapperInventory {
 /// side cannot change the candidate checked at preparation and at commit.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct SnapperFileChange {
-    flags: String,
+    source: ChangeSource,
     path: String,
 }
+#[derive(Debug, Clone, Eq, PartialEq)]
+enum ChangeSource {
+    Listed(String),
+    Direct(Box<btrfs::Receipt>),
+}
+
 impl SnapperFileChange {
     pub fn path(&self) -> &str {
         &self.path
     }
+    /// Only Snapper can report flags. An explicit file check has no CLI flags.
     pub fn flags(&self) -> &str {
-        &self.flags
+        match &self.source {
+            ChangeSource::Listed(flags) => flags,
+            ChangeSource::Direct(_) => "",
+        }
+    }
+    pub fn directly_checked(&self) -> bool {
+        matches!(self.source, ChangeSource::Direct(_))
     }
     pub fn managed_content(&self) -> bool {
-        self.flags == "c....." && restore::target(&self.path).is_some()
+        (self.directly_checked() || self.flags() == "c.....")
+            && restore::target(&self.path).is_some()
     }
 }

@@ -14,7 +14,6 @@ mod snippets;
 
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
@@ -64,9 +63,7 @@ impl OmniRaySurface {
         self.file_search_gen.fetch_add(1, Ordering::Relaxed);
         *self.last_file_query.borrow_mut() = None;
         self.file_results.borrow_mut().clear();
-        self.proc_refresh_gen.fetch_add(1, Ordering::Relaxed);
-        self.proc_snapshot_at.set(None);
-        self.proc_results.borrow_mut().clear();
+        self.retire_processes();
         *self.snippets_cache.borrow_mut() = None;
         self.tex_cache.borrow_mut().entries.clear();
         clear_box_children(&self.preview_box);
@@ -155,9 +152,7 @@ impl OmniRaySurface {
         let active_mode = effective_omni_mode(self.mode.get(), q_str);
         let prefix = detect_power_prefix(active_mode, q_str);
 
-        if prefix != PowerPrefix::Process {
-            self.disarm_sigkill();
-        }
+        self.sync_process_query(prefix, q_str);
         if prefix == PowerPrefix::Snippet {
             self.load_snippets_if_needed(model);
         }
@@ -167,16 +162,6 @@ impl OmniRaySurface {
             self.file_search_gen.fetch_add(1, Ordering::Relaxed);
             *self.last_file_query.borrow_mut() = None;
             self.file_results.borrow_mut().clear();
-        }
-
-        if prefix == PowerPrefix::Process {
-            let stale = self
-                .proc_snapshot_at
-                .get()
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
-            if stale {
-                self.spawn_process_prefix_scan();
-            }
         }
 
         let clip_cat = self.clip_category.get();
@@ -323,12 +308,12 @@ impl OmniRaySurface {
         let snippets_borrow = self.snippets_cache.borrow();
         let snippets_slice = snippets_borrow.as_deref().unwrap_or(&[]);
         let file_borrow = self.file_results.borrow();
-        let proc_borrow = self.proc_results.borrow();
+        let proc_borrow = self.processes.rows.borrow();
         let clip_cache_borrow = self.clip_summaries_cache.borrow();
         let cached_clip_slice = clip_cache_borrow
             .as_ref()
             .map(|(_, rows)| rows.as_slice());
-        let next_items = build_omni_items_with_all(
+        let mut next_items = build_omni_items_with_all(
             model,
             active_mode,
             q_str,
@@ -340,6 +325,7 @@ impl OmniRaySurface {
         );
         drop(clip_cache_borrow);
         drop(proc_borrow);
+        self.processes.stamp(&mut next_items);
         drop(file_borrow);
         drop(snippets_borrow);
         self.lazy_icon_resume.set(false);

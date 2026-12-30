@@ -17,6 +17,7 @@ NiriDesk（`crates/niridesk-sys/src/hardware/`、`tools/niri-render-guard.sh`、
    - **Intel `xe`** 检查渲染节点字符设备号、驱动与目标设备，打开前后再次检查。以只读方式通过两次 `DRM_IOCTL_XE_DEVICE_QUERY` 分别获取缓冲区大小与显存区域。设备变化时不使用旧结果。
    - **AMD `amdgpu`**：直接读取 sysfs `mem_info_vram_total`、`mem_info_vram_used`、`mem_info_gtt_used` 与 `pp_dpm_sclk`（解析当前激活/最高核心频率 `MHz`）；引擎利用率优先解析 `/proc/<pid>/fdinfo/*` 中的 **`drm-engine-*` 单调纳秒增量**（按 `drm-client-id` 去重），缺失时平滑回退至 sysfs **`gpu_busy_percent`**。
    - **真实引擎利用率 (`fdinfo`)**：Intel 平台对 `/proc/<pid>/fdinfo/*` 中的 `drm-cycles-{rcs,vcs,vecs,bcs,ccs}` 与 `drm-total-cycles-*` 做两次采样增量比值（按 `drm-client-id` 去重），规避高刷输出（如 `160Hz`）下 `gtidle` 常驻 `gt-c0` 造成的假满载误报；AMD 平台使用 `drm-engine-*` 纳秒增量与 `gpu_busy_percent` 双轨兼容。
+   - 只为允许轮询的显卡采样。扫描限制进程数、描述符数、计数器数和总字节数，无需读取命令行或打开渲染设备。超过全局预算时舍弃本轮文件描述符样本。单卡计数无效时单独降级。如无可靠驱动读数或可比较的两次样本，侧栏与 Studio 显示未知。旧版侧栏消息中的显式零值仍按 0% 显示。
 3. **频率、功耗、温度与风扇传感器**：
    - **核心频率**：按驱动读取 `xe`（`tile0/gt0/freq0/{act_freq,cur_freq,rp0_freq,power_profile}`）、`i915`（`gt/gt0/rps_{act,cur,RP0}_freq_mhz`）或 `amdgpu`（`pp_dpm_sclk`）等对应 sysfs 路径。
    - **实时功耗**：优先按 `hwmon` `energy1_input` 微焦耳差分 `Δenergy1_input / 1e6 / Δt` 计算板载功耗，缺失时平滑回退至 `power1_average` / `power1_input` 与 `power1_cap`。

@@ -121,6 +121,7 @@ pub(crate) fn build_stage_rail_state(model: &ShellModel) -> StageRailState {
         cpu_pct: telem.cpu_pct,
         cpu_temp_c: telem.cpu_temp_c,
         gpu_pct: telem.gpu_pct,
+        gpu_busy_available: telem.gpu_busy_available,
         gpu_temp_c: telem.gpu_temp_c,
         mem_pct: telem.mem_pct,
         mem_temp_c: telem.mem_temp_c,

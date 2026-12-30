@@ -50,6 +50,7 @@ pub(super) struct OmniCallbackWiring<'a> {
     pub listbox: &'a gtk4::ListBox,
     pub preview_box: &'a gtk4::Box,
     pub items: &'a Rc<RefCell<Vec<OmniItem>>>,
+    pub processes: &'a Rc<super::ProcessResults>,
     pub locale: &'a Rc<Cell<UiLocale>>,
     pub current_rail_style: &'a Rc<Cell<RailStyle>>,
     pub pending_signal: &'a Rc<Cell<Option<super::SignalPrompt>>>,

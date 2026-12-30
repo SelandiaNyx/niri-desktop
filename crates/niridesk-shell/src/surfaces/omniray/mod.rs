@@ -19,6 +19,7 @@ mod input_handlers;
 mod list_rendering;
 mod power_modes;
 mod preview_and_state;
+mod process_results;
 mod query_engine;
 mod sanitize;
 #[cfg(test)]
@@ -30,7 +31,6 @@ use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, LayerShell};
@@ -43,7 +43,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 pub use commands_catalog::audit_command_catalog_copy;
 use list_rendering::OmniPreviewCtx;
-use power_modes::{FileSearchResult, UserProcessEntry};
+use power_modes::{FileSearchResult, ProcessChoice};
+use process_results::ProcessResults;
 use query_engine::{
     APP_ICON_CACHE_CAP, BoundedIconCache, OmniItem, PowerPrefix, TextureLruCache,
 };
@@ -82,7 +83,7 @@ pub(crate) fn compute_omniray_top_margin_for_edge(
 /// is checked independently of the GTK timer in case the main loop was busy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SignalPrompt {
-    target: niridesk_sys::ProcessTarget,
+    target: ProcessChoice,
     force: bool,
     armed_at: std::time::Instant,
 }
@@ -90,7 +91,7 @@ struct SignalPrompt {
 impl SignalPrompt {
     const TTL: std::time::Duration = std::time::Duration::from_secs(3);
 
-    fn matches(self, target: niridesk_sys::ProcessTarget, force: bool) -> bool {
+    fn matches(self, target: ProcessChoice, force: bool) -> bool {
         self.target == target && self.force == force && self.armed_at.elapsed() < Self::TTL
     }
 }
@@ -109,7 +110,7 @@ type UiChromeKey = (OmniMode, PowerPrefix, ClipboardCategory, UiLocale, i32);
 type ClipSummariesCache = Rc<RefCell<Option<(u64, Rc<Vec<ClipboardSummary>>)>>>;
 type ImageBytes = std::sync::Arc<[u8]>;
 type SelectedImageBytes = Rc<RefCell<Option<(i64, ImageBytes)>>>;
-type ProcessSignalCallback = Rc<dyn Fn(niridesk_sys::ProcessTarget, String, bool)>;
+type ProcessSignalCallback = Rc<dyn Fn(ProcessChoice, String, bool)>;
 type ImageOcrCallback = Rc<dyn Fn(i64)>;
 
 const fn clipboard_category_label(cat: ClipboardCategory, loc: UiLocale) -> &'static str {
@@ -162,9 +163,7 @@ pub struct OmniRaySurface {
     file_search_gen: Arc<AtomicU64>,
     file_results: Rc<RefCell<Vec<FileSearchResult>>>,
     last_file_query: Rc<RefCell<Option<String>>>,
-    proc_refresh_gen: Arc<AtomicU64>,
-    proc_results: Rc<RefCell<Vec<UserProcessEntry>>>,
-    proc_snapshot_at: Rc<Cell<Option<Instant>>>,
+    processes: Rc<ProcessResults>,
     pending_signal: Rc<Cell<Option<SignalPrompt>>>,
     signal_timer: Rc<RefCell<Option<glib::SourceId>>>,
     preview_ctx_base: OmniPreviewCtx,
@@ -206,9 +205,7 @@ impl OmniRaySurface {
         let file_search_gen = Arc::new(AtomicU64::new(0));
         let file_results: Rc<RefCell<Vec<FileSearchResult>>> = Rc::new(RefCell::new(Vec::new()));
         let last_file_query: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-        let proc_refresh_gen = Arc::new(AtomicU64::new(0));
-        let proc_results: Rc<RefCell<Vec<UserProcessEntry>>> = Rc::new(RefCell::new(Vec::new()));
-        let proc_snapshot_at: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+        let processes = Rc::new(ProcessResults::default());
         let pending_signal: Rc<Cell<Option<SignalPrompt>>> = Rc::new(Cell::new(None));
         let signal_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
         let items: Rc<RefCell<Vec<OmniItem>>> = Rc::new(RefCell::new(Vec::new()));
@@ -222,6 +219,8 @@ impl OmniRaySurface {
         let had_active_focus = Rc::new(Cell::new(false));
 
         let chrome = ui_chrome::build_omniray_chrome(app, model, &locale, &ui_tx);
+        let closing = Rc::clone(&processes);
+        chrome.window.connect_unmap(move |_| closing.set_open(false));
         let cbs = callbacks::build_omniray_callbacks(callbacks::OmniCallbackWiring {
             mode: &mode,
             clip_category: &clip_category,
@@ -234,6 +233,7 @@ impl OmniRaySurface {
             listbox: &chrome.listbox,
             preview_box: &chrome.preview_box,
             items: &items,
+            processes: &processes,
             locale: &locale,
             current_rail_style: &current_rail_style,
             pending_signal: &pending_signal,
@@ -304,9 +304,7 @@ impl OmniRaySurface {
             file_search_gen,
             file_results,
             last_file_query,
-            proc_refresh_gen,
-            proc_results,
-            proc_snapshot_at,
+            processes,
             pending_signal,
             signal_timer,
             preview_ctx_base: cbs.preview_ctx_base,
@@ -364,11 +362,13 @@ impl OmniRaySurface {
     }
 
     pub fn animate_open(&self, reduced_motion: bool) {
+        self.processes.set_open(true);
         self.sync_monitor_placement();
         animate_revealer_open(&self.revealer, 120, reduced_motion, &self.anim_gen);
     }
 
     pub fn animate_close(&self, reduced_motion: bool) {
+        self.processes.set_open(false);
         self.android_review.dismiss(false);
         self.disarm_clear_clip();
         self.disarm_sigkill();
@@ -387,9 +387,7 @@ impl OmniRaySurface {
         self.file_search_gen.fetch_add(1, Ordering::Relaxed);
         *self.last_file_query.borrow_mut() = None;
         self.file_results.borrow_mut().clear();
-        self.proc_refresh_gen.fetch_add(1, Ordering::Relaxed);
-        self.proc_snapshot_at.set(None);
-        self.proc_results.borrow_mut().clear();
+        self.retire_processes();
         // A subsequent session must reload manual edits. A pending reply is
         // accepted only while the launcher is open.
         self.snippets_cache.borrow_mut().take();
@@ -436,6 +434,7 @@ impl OmniRaySurface {
 
 impl Drop for OmniRaySurface {
     fn drop(&mut self) {
+        self.processes.set_open(false);
         let next = self.lazy_icon_gen.get().wrapping_add(1).max(1);
         self.lazy_icon_gen.set(next);
         self.lazy_icon_active_gen.set(0);

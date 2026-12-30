@@ -16,8 +16,18 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 ### Studio search
 
 - Find installed apps, login items, packages, services, processes and configuration files from Quick Jump in either language. Ctrl+F follows the active page.
+- Select an installed application by name or desktop ID to show that exact entry in Software. Quick Jump uses the existing desktop catalog and leaves launching to the user. A replacement with the same ID requires a fresh choice.
+- Store and Android launcher search now refresh once per edit. Press Enter to update immediately or return to the page to resume a pending search.
 - Typing immediately retires the previous results. Pressing Enter uses the current text, even during a fast edit. Clicking a retired row has no effect.
 - Open Task Manager to sample processes. List rows and search omit command arguments. Inspect your own process explicitly to see them until the view closes or refreshes.
+- Page through large process lists and jump to a specific process ID. Group controls require a verified user application scope or a single tree in one user service. The launcher drops stale selections and omits command arguments.
+
+### Monitoring and recovery
+
+- Show unavailable GPU activity separately from measured zero. Bound the scan of process descriptors and avoid reading command arguments.
+- Check updates using a private database even when the working directory contains special characters. Check access to root snapshots before an upgrade.
+- Compare managed configuration files directly when snapshot filters or identical timestamps hide differences.
+- Show command failures in the selected language. JSON output retains the original status and error code.
 
 ### Rootless Podman
 

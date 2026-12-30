@@ -58,6 +58,7 @@ fn sample_state(style: &str, edge: &str) -> StageRailState {
         cpu_pct: 32,
         cpu_temp_c: Some(54),
         gpu_pct: 18,
+        gpu_busy_available: true,
         gpu_temp_c: Some(46),
         mem_pct: 45,
         mem_temp_c: Some(38),

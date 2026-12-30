@@ -70,7 +70,7 @@ pub(in crate::surfaces::quick_deck) fn compute_telemetry_sample_signature(
     tele.cpu.package_temp_c.map(q10).hash(&mut h);
     tele.memory.used_bytes.hash(&mut h);
     if let Some(gpu) = tele.primary_gpu() {
-        q10(gpu.busy_percent).hash(&mut h);
+        gpu.usage_percent().map(q10).hash(&mut h);
         gpu.vram_used_bytes.hash(&mut h);
         gpu.cur_freq_mhz.hash(&mut h);
         gpu.power_watts.map(q10).hash(&mut h);

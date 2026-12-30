@@ -1,5 +1,4 @@
-//! Pure-Rust unit tests for `rail::layout::builder` covering all 4 screen edges, both rail
-//! styles, HiDPI-scaled logical dimensions, zero/overflow/non-finite invariants, metric caps,
+//! Rail builder tests for four edges, both styles, HiDPI geometry, invalid origin and size,
 //! dark/light palette & hover emission, Bidi/control title guards, and squircle scanlines.
 
 use niridesk_design::{ColorMode, EyeCareMode, default_preset};
@@ -103,6 +102,7 @@ fn populated_state(style: RailStyle, edge: StageEdge) -> StageRailState {
         show_telemetry: true,
         cpu_pct: 42,
         gpu_pct: 17,
+        gpu_busy_available: true,
         mem_pct: 63,
         net_pct: 25,
         tray_items,

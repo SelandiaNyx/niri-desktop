@@ -116,16 +116,16 @@ pub(crate) fn resolve_stage_rail_tooltip_rich(
         }
         "telem_gpu" => {
             if let Some(g) = model.telemetry.as_ref().and_then(|t| t.primary_gpu()) {
-                let pct = finite_pct(g.busy_percent);
+                let pct = g.usage_percent().map_or_else(|| "—".into(), |v| format!("{v:.0}%"));
                 let temp = finite_temp_label(g.pkg_temp_c, loc);
                 Some(match loc {
                     UiLocale::ZhCn => RailTooltipCopy::new(
-                        format!("显卡占用 {pct:.0}%"),
+                        format!("显卡占用 {pct}"),
                         None,
                         Some(format!("{temp} · 点击打开性能面板")),
                     ),
                     UiLocale::EnUs => RailTooltipCopy::new(
-                        format!("GPU {pct:.0}%"),
+                        format!("GPU {pct}"),
                         None,
                         Some(format!("{temp} · Click for Studio")),
                     ),

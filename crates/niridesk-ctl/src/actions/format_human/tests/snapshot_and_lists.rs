@@ -12,7 +12,7 @@ use niridesk_ipc::{
 use crate::monkey::StageReport;
 
 use super::super::events::{format_event_human, format_monkey_report_human};
-use super::super::labels::error_code_zh;
+use super::super::labels::error_code;
 use super::super::response::format_response_human;
 use super::{base_monkey_report, sample_latency};
 
@@ -130,8 +130,14 @@ fn response_variants_and_extremes_follow_single_language_rules() {
             };
             let zh = format_response_human(&resp, UiLocale::ZhCn, Duration::ZERO);
             let en = format_response_human(&resp, UiLocale::EnUs, Duration::ZERO);
-            assert!(validate_single_language_copy(UiLocale::ZhCn, &zh).is_ok(), "{surf}");
-            assert!(validate_single_language_copy(UiLocale::EnUs, &en).is_ok(), "{surf}");
+            assert!(
+                validate_single_language_copy(UiLocale::ZhCn, &zh).is_ok(),
+                "{surf}"
+            );
+            assert!(
+                validate_single_language_copy(UiLocale::EnUs, &en).is_ok(),
+                "{surf}"
+            );
         }
     }
 
@@ -142,7 +148,10 @@ fn response_variants_and_extremes_follow_single_language_rules() {
     };
     let pong_zh = format_response_human(&pong, UiLocale::ZhCn, Duration::from_micros(450));
     let pong_en = format_response_human(&pong, UiLocale::EnUs, Duration::from_micros(450));
-    assert_eq!(pong_zh, "守护进程在线 PID=4294967295 协议=v255 响应=0.450ms");
+    assert_eq!(
+        pong_zh,
+        "守护进程在线 PID=4294967295 协议=v255 响应=0.450ms"
+    );
     assert_eq!(
         pong_en,
         "Daemon online: PID=4294967295 protocol=v255 rtt=0.450ms"
@@ -181,8 +190,14 @@ fn response_variants_and_extremes_follow_single_language_rules() {
     for resp in &misc_responses {
         let zh = format_response_human(resp, UiLocale::ZhCn, Duration::ZERO);
         let en = format_response_human(resp, UiLocale::EnUs, Duration::ZERO);
-        assert!(validate_single_language_copy(UiLocale::ZhCn, &zh).is_ok(), "{zh}");
-        assert!(validate_single_language_copy(UiLocale::EnUs, &en).is_ok(), "{en}");
+        assert!(
+            validate_single_language_copy(UiLocale::ZhCn, &zh).is_ok(),
+            "{zh}"
+        );
+        assert!(
+            validate_single_language_copy(UiLocale::EnUs, &en).is_ok(),
+            "{en}"
+        );
     }
 
     for (code, expected_zh) in [
@@ -191,7 +206,7 @@ fn response_variants_and_extremes_follow_single_language_rules() {
         (ErrorCode::SubsystemUnavailable, "子系统不可用"),
         (ErrorCode::InternalError, "内部错误"),
     ] {
-        assert_eq!(error_code_zh(code), expected_zh);
+        assert_eq!(error_code(code, UiLocale::ZhCn), expected_zh);
         let zh = format_response_human(
             &DaemonResponse::Error {
                 code,
@@ -200,7 +215,7 @@ fn response_variants_and_extremes_follow_single_language_rules() {
             UiLocale::ZhCn,
             Duration::ZERO,
         );
-        assert_eq!(zh, format!("守护进程返回错误（代码={expected_zh}): 已失败"));
+        assert_eq!(zh, format!("{expected_zh}。已失败"));
         assert!(validate_single_language_copy(UiLocale::ZhCn, &zh).is_ok());
     }
 }
@@ -307,7 +322,13 @@ fn format_event_human_covers_all_variants_in_both_locales() {
     for ev in &events {
         let zh = format_event_human(ev, UiLocale::ZhCn);
         let en = format_event_human(ev, UiLocale::EnUs);
-        assert!(validate_single_language_copy(UiLocale::ZhCn, &zh).is_ok(), "{zh}");
-        assert!(validate_single_language_copy(UiLocale::EnUs, &en).is_ok(), "{en}");
+        assert!(
+            validate_single_language_copy(UiLocale::ZhCn, &zh).is_ok(),
+            "{zh}"
+        );
+        assert!(
+            validate_single_language_copy(UiLocale::EnUs, &en).is_ok(),
+            "{en}"
+        );
     }
 }

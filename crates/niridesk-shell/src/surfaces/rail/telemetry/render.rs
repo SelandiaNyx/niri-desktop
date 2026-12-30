@@ -139,11 +139,13 @@ pub(super) fn build_metric_tooltip(
         .to_string(),
         (MonitorKind::Gpu, Some(t)) => {
             if let Some(g) = t.primary_gpu() {
-                let pct = sanitize_pct_f32(g.busy_percent);
+                let pct = g
+                    .usage_percent()
+                    .map_or_else(|| "—".into(), |v| format!("{v:.0}%"));
                 let temp = format_temp_suffix(g.pkg_temp_c, loc);
                 match loc {
-                    UiLocale::ZhCn => format!("显卡占用 {pct:.0}%{temp} · 点击打开性能面板"),
-                    UiLocale::EnUs => format!("GPU {pct:.0}%{temp} · Click for Studio"),
+                    UiLocale::ZhCn => format!("显卡占用 {pct}{temp} · 点击打开性能面板"),
+                    UiLocale::EnUs => format!("GPU {pct}{temp} · Click for Studio"),
                 }
             } else {
                 tr(
@@ -225,7 +227,7 @@ pub(super) fn render_monitor_cell(
         let (usage_opt, temp_raw_opt, mem_used_opt) = match (cell.kind, telemetry) {
             (MonitorKind::Cpu, Some(t)) => (Some(t.cpu.usage_percent), t.cpu.package_temp_c, None),
             (MonitorKind::Gpu, Some(t)) => match t.primary_gpu() {
-                Some(g) => (Some(g.busy_percent), g.pkg_temp_c, None),
+                Some(g) => (g.usage_percent(), g.pkg_temp_c, None),
                 None => (None, None, None),
             },
             (MonitorKind::Mem, Some(t)) => (
@@ -236,35 +238,32 @@ pub(super) fn render_monitor_cell(
             _ => (None, None, None),
         };
 
-        if let Some(usage_f32) = usage_opt {
-            let pct = sanitize_pct_f32(usage_f32).round() as u8;
-            let temp_c = round_temp_c(temp_raw_opt);
-            next_frac = f64::from(pct) / 100.0;
-            next_sev = cell_severity(telem_kind, pct, temp_c);
+        let pct = usage_opt.map(|v| sanitize_pct_f32(v).round() as u8);
+        // A zero-length meter is a measured idle device. Keep its slot for
+        // stable layout, yet draw nothing without an independent usage sample.
+        if let Some(ref gauge) = cell.gauge {
+            gauge.set_opacity(if pct.is_some() { 1.0 } else { 0.0 });
+        }
+        let temp_c = round_temp_c(temp_raw_opt);
+        let usage = pct.unwrap_or_default();
+        next_frac = f64::from(usage) / 100.0;
+        next_sev = cell_severity(telem_kind, usage, temp_c);
 
-            cell.num_label.set_text(&format!("{pct}%"));
-            apply_severity_classes(&cell.num_label, usage_severity(telem_kind, pct));
-            apply_severity_classes(&cell.btn, next_sev);
+        cell.num_label
+            .set_text(&pct.map_or_else(|| "—".into(), |v| format!("{v}%")));
+        apply_severity_classes(&cell.num_label, usage_severity(telem_kind, usage));
+        apply_severity_classes(&cell.btn, next_sev);
 
-            if let Some(ref sub) = cell.sub_label {
-                if let Some(tc) = temp_c {
-                    sub.set_text(&format!("{tc}°"));
-                    sub.set_visible(true);
-                    apply_temp_tone_classes(sub, Some(temp_tone(telem_kind, tc)));
-                } else if let Some(used_bytes) = mem_used_opt {
-                    sub.set_text(&format_compact_gib(used_bytes));
-                    sub.set_visible(true);
-                    apply_temp_tone_classes(sub, None);
-                } else {
-                    sub.set_visible(false);
-                    apply_temp_tone_classes(sub, None);
-                }
-            }
-        } else {
-            cell.num_label.set_text("--%");
-            apply_severity_classes(&cell.num_label, Severity::Normal);
-            apply_severity_classes(&cell.btn, Severity::Normal);
-            if let Some(ref sub) = cell.sub_label {
+        if let Some(ref sub) = cell.sub_label {
+            if let Some(tc) = temp_c {
+                sub.set_text(&format!("{tc}°"));
+                sub.set_visible(true);
+                apply_temp_tone_classes(sub, Some(temp_tone(telem_kind, tc)));
+            } else if let Some(used_bytes) = mem_used_opt {
+                sub.set_text(&format_compact_gib(used_bytes));
+                sub.set_visible(true);
+                apply_temp_tone_classes(sub, None);
+            } else {
                 sub.set_visible(false);
                 apply_temp_tone_classes(sub, None);
             }

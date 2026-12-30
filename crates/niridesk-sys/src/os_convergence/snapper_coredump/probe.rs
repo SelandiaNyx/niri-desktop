@@ -15,7 +15,8 @@ use crate::polkit::{PkexecError, run_command_output_bounded_async, trusted_execu
 use serde::Deserialize;
 
 use super::{
-    SnapperConfig, SnapperFileChange, SnapperInventory, SnapperSnapshotRow, SnapshotIssue,
+    ChangeSource, SnapperConfig, SnapperFileChange, SnapperInventory, SnapperSnapshotRow,
+    SnapshotIssue, btrfs, restore,
 };
 use SnapshotIssue::*;
 
@@ -199,7 +200,7 @@ pub(super) fn changes(
             return Err(InvalidReport);
         }
         result.push(SnapperFileChange {
-            flags: flags.to_owned(),
+            source: ChangeSource::Listed(flags.to_owned()),
             path: path.to_owned(),
         });
     }
@@ -216,7 +217,13 @@ async fn list(config: &SnapperConfig) -> Result<Vec<SnapperSnapshotRow>, Snapsho
         "list",
         "--disable-used-space",
     ])
-    .await?;
+    .await
+    .map_err(|error| match error {
+        // Listing configuration names and reading snapshots have different
+        // access checks. Avoid matching localized CLI or D-Bus error strings.
+        Unavailable => ListUnavailable,
+        other => other,
+    })?;
     snapshots(&raw, config)
 }
 
@@ -244,6 +251,11 @@ pub(crate) fn upgrade_configs(
 
 pub(crate) async fn discover_upgrade_root() -> Result<SnapperConfig, SnapshotIssue> {
     let (root, _) = upgrade_configs(&run(&["--jsonout", "list-configs"]).await?, None)?;
+    // Snapper can return "/" from list-configs while denying this user
+    // access to list. Check the same bounded, unprivileged JSON report as
+    // the receipt path before offering any authorization. No extra columns
+    // or newer CLI flags are required, and these rows are never reused.
+    list(&root).await?;
     Ok(root)
 }
 
@@ -303,15 +315,28 @@ pub async fn query_snapper_diff(
     changes(&raw, config)
 }
 
+/// Re-read the official list for either source, both before preview and before
+/// saving. A direct match can never supersede an addition or metadata change.
 pub(super) async fn verify(
     snapshot: &SnapperSnapshotRow,
     file: &SnapperFileChange,
-) -> Result<(), SnapshotIssue> {
+) -> Result<btrfs::Evidence, SnapshotIssue> {
     if snapshot.writable || !file.managed_content() {
         return Err(Protected);
     }
-    if !query_snapper_diff(snapshot).await?.contains(file) {
+    let item = restore::target(file.path()).ok_or(Protected)?;
+    let listed = query_snapper_diff(snapshot).await?;
+    let present = listed.iter().find(|entry| entry.path == file.path);
+    match (&file.source, present) {
+        (ChangeSource::Listed(_), Some(now)) if now == file => {}
+        (ChangeSource::Direct(_), None) => {}
+        _ => return Err(Changed),
+    }
+    let evidence = btrfs::inspect(snapshot, item)?;
+    if let ChangeSource::Direct(expected) = &file.source
+        && **expected != evidence.receipt(snapshot, item)
+    {
         return Err(Changed);
     }
-    Ok(())
+    Ok(evidence)
 }

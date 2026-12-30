@@ -14,6 +14,7 @@ pub(in crate::daemon::stage_rail_bridge) struct ExtractedStageTelemetry {
     pub(in crate::daemon::stage_rail_bridge) cpu_pct: u8,
     pub(in crate::daemon::stage_rail_bridge) cpu_temp_c: Option<i16>,
     pub(in crate::daemon::stage_rail_bridge) gpu_pct: u8,
+    pub(in crate::daemon::stage_rail_bridge) gpu_busy_available: bool,
     pub(in crate::daemon::stage_rail_bridge) gpu_temp_c: Option<i16>,
     pub(in crate::daemon::stage_rail_bridge) mem_pct: u8,
     pub(in crate::daemon::stage_rail_bridge) mem_temp_c: Option<i16>,
@@ -33,6 +34,7 @@ impl ExtractedStageTelemetry {
             cpu_pct: 0,
             cpu_temp_c: None,
             gpu_pct: 0,
+            gpu_busy_available: false,
             gpu_temp_c: None,
             mem_pct: 0,
             mem_temp_c: None,
@@ -67,7 +69,9 @@ pub(in crate::daemon::stage_rail_bridge) fn extract_telemetry_metrics(
     let cpu_pct = clamp_percent_u8(t.cpu.usage_percent);
     let cpu_temp_c = round_temp_c(t.cpu.package_temp_c);
     let primary_gpu = t.primary_gpu();
-    let gpu_pct = primary_gpu.map_or(0, |g| clamp_percent_u8(g.busy_percent));
+    let gpu_pct = primary_gpu
+        .and_then(|g| g.usage_percent())
+        .map(clamp_percent_u8);
     let gpu_temp_c = round_temp_c(primary_gpu.and_then(|g| g.pkg_temp_c));
     let mem_pct = clamp_percent_u8(t.memory.usage_percent);
     let mem_temp_c = round_temp_c(t.memory_temp_c());
@@ -88,7 +92,8 @@ pub(in crate::daemon::stage_rail_bridge) fn extract_telemetry_metrics(
     ExtractedStageTelemetry {
         cpu_pct,
         cpu_temp_c,
-        gpu_pct,
+        gpu_pct: gpu_pct.unwrap_or_default(),
+        gpu_busy_available: gpu_pct.is_some(),
         gpu_temp_c,
         mem_pct,
         mem_temp_c,

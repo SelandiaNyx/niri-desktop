@@ -15,12 +15,13 @@
 
 mod group_actions;
 mod grouping;
+pub(crate) mod membership;
 mod models_and_classify;
 #[cfg(test)]
 mod tests;
 
 pub use group_actions::{
-    apply_cpu_affinity_to_group, set_group_affinity, signal_process_group,
+    GroupSelection, apply_cpu_affinity_to_group, set_group_affinity, signal_process_group,
     suspend_or_resume_process_group, terminate_user_process_group,
 };
 pub use grouping::build_process_groups;

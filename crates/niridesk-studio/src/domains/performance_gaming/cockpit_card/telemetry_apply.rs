@@ -149,9 +149,14 @@ pub(super) fn apply_telemetry_snapshot(
         if !safe_gpu_name.is_empty() {
             w.gpu_name_lbl.set_text(&safe_gpu_name);
         }
-        push_sample(&mut gpu_hist.borrow_mut(), gpu.busy_percent);
-        w.gpu_big_lbl
-            .set_text(&format_percent_label(gpu.busy_percent));
+        if let Some(percent) = gpu.usage_percent() {
+            push_sample(&mut gpu_hist.borrow_mut(), percent);
+            w.gpu_big_lbl.set_text(&format_percent_label(percent));
+        } else {
+            // Keep independent clock, memory and temperature sensors visible.
+            gpu_hist.borrow_mut().clear();
+            w.gpu_big_lbl.set_text("—");
+        }
         if gpu.vram_total_bytes > 0 {
             w.vram_title
                 .set_text(tr(loc, "独立显存占用：", "VRAM Usage:"));

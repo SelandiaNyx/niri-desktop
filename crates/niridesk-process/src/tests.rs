@@ -74,6 +74,29 @@ impl PrivateChild {
 }
 
 #[test]
+fn binding_a_snapshot_requires_its_original_pid_start_ticks_and_credentials() {
+    let child = PrivateChild::spawn(false);
+    let expected = child.target();
+    let pid = expected.pid();
+    let root = std::path::PathBuf::from(format!("/proc/{pid}"));
+    let stat = read_proc(&root.join("stat")).unwrap();
+    let status = read_proc(&root.join("status")).unwrap();
+    assert_eq!(ProcessTarget::from_stat_sample(pid, &stat, &status).unwrap(), expected);
+    let (head, tail) = stat.rsplit_once(") ").unwrap();
+    let mut fields = tail.split_ascii_whitespace().collect::<Vec<_>>();
+    let stale = (expected.start_ticks ^ 1).to_string();
+    fields[19] = &stale;
+    let changed = format!("{head}) {}", fields.join(" "));
+    for invalid in ["", &changed, &format!("0{stat}")] {
+        assert!(matches!(
+            ProcessTarget::from_stat_sample(pid, invalid, &status),
+            Err(TargetError::Changed)
+        ));
+    }
+    assert!(ProcessTarget::from_stat_sample(pid, &stat, "").is_err());
+}
+
+#[test]
 fn credentials_require_leader_live_state_and_all_four_matching_uids() {
     let good = "Tgid:\t51\nState:\tS (sleeping)\nUid:\t142 142 142 142\n";
     assert!(credentials(good, 51, 142).is_ok());

@@ -35,6 +35,11 @@ fn finite_temp_c(v: Option<f32>) -> Option<f32> {
 }
 
 impl MediaTelemetrySection {
+    #[cfg(test)]
+    pub(in crate::surfaces::quick_deck) fn gpu_value_text(&self) -> String {
+        self.tele_gpu_val.text().to_string()
+    }
+
     pub(super) fn sync_mpris_card(&self, model: &ShellModel) {
         let loc = model.locale();
         set_accessible_tooltip(&self.mpris_prev_btn, tr(loc, "上一曲", "Previous Track"));
@@ -211,21 +216,21 @@ impl MediaTelemetrySection {
                 let gtemp = finite_temp_c(gpu.pkg_temp_c)
                     .map(|t| format!("{t:.0}°C"))
                     .unwrap_or_else(|| "--°C".into());
-                let gpu_pct = finite_pct(gpu.busy_percent);
+                let gpu_pct = gpu.usage_percent().map_or_else(|| "—".into(), |v| format!("{v:>3.0}%"));
                 let gpu_val = match loc {
                     UiLocale::ZhCn => format!(
-                        "{:>3.0}% · 显存 {:.1}GiB / {:.1}GiB · {} · {}",
+                        "{} · 显存 {:.1}GiB / {:.1}GiB · {} · {}",
                         gpu_pct, vram_used_gib, vram_tot_gib, watts, gtemp
                     ),
                     UiLocale::EnUs => format!(
-                        "{:>3.0}% · VRAM {:.1}GiB / {:.1}GiB · {} · {}",
+                        "{} · VRAM {:.1}GiB / {:.1}GiB · {} · {}",
                         gpu_pct, vram_used_gib, vram_tot_gib, watts, gtemp
                     ),
                 };
                 let gpu_full = format!("{gpu_key}: {gpu_val}");
                 self.tele_gpu_val.set_text(&gpu_val);
                 self.tele_gpu_val.set_tooltip_text(Some(&gpu_full));
-                true
+                gpu.usage_percent().is_some()
             } else {
                 set_user_content_class(&self.tele_gpu_key, false);
                 self.tele_gpu_key.set_text("GPU");
@@ -252,8 +257,10 @@ impl MediaTelemetrySection {
             if self.last_tele_sig.get() != Some(sig) {
                 self.last_tele_sig.set(Some(sig));
                 push_waveform_sample(&mut self.cpu_history.borrow_mut(), tele.cpu.usage_percent);
-                if let Some(gpu) = tele.primary_gpu() {
-                    push_waveform_sample(&mut self.gpu_history.borrow_mut(), gpu.busy_percent);
+                if let Some(usage) = tele.primary_gpu().and_then(|gpu| gpu.usage_percent()) {
+                    push_waveform_sample(&mut self.gpu_history.borrow_mut(), usage);
+                } else {
+                    self.gpu_history.borrow_mut().clear();
                 }
             }
             if self.cpu_wave.is_mapped() {
@@ -272,6 +279,8 @@ impl MediaTelemetrySection {
             self.tele_mem_val.set_text("--");
             self.tele_mem_val.set_tooltip_text(None);
             self.gpu_wave.set_visible(false);
+            self.gpu_history.borrow_mut().clear();
+            self.last_tele_sig.set(None);
         }
     }
 }

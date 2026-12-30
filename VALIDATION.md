@@ -17,11 +17,13 @@ NiriDesk 采用多层确定性验证门禁，所有检查均可在不干扰宿�
 - 同一环境下用 PipeWire 空输出接收校准噪声和静音样本。有效声音触发绘帧，持续静音、减少动态效果、隐藏侧栏均无额外绘帧。主屏、副屏、播放结束、隐藏、全断开及恢复后，分别等待稳定再取样。七段各 3 秒的样本中，`/proc/<pid>/stat` 用户态和内核态计时均无增加，Wayland 未新增帧回调。240 轮切换及边界检查共核对 993 个状态。以上为虚拟 KMS 和软件渲染实测，未覆盖物理多显卡、混合刷新率及显示器休眠。
 - 回调生命周期另用 `cargo test --locked --offline -p niridesk-stage retiring_and_replacing_a_view` 复验。用同一双屏负载在预热后和反复换屏后采集存活对象，核对客户端回调是否随轮数增加。驻留内存还包含分配器的空闲页与文件映射，单凭这个指标无法判断回调是否泄漏。
 
-- 全局搜索运行 `cargo test --offline --locked -p niridesk-studio --lib -- search_jump:: window::ctrl_k_jump:: --test-threads=1 --nocapture`。双语控件测试仅在隔离的 Broadway 显示中执行，分别核对 `JUMP_GTK_VERIFIED ZhCn` 和 `JUMP_GTK_VERIFIED EnUs`。另在无网 Wayland 测试窗口重放快速输入后回车、方向键、鼠标选择和退出，核对旧行失效、焦点、软件分栏和主题预设未误触。
+- 全局搜索运行 `cargo test --offline --locked -p niridesk-studio --lib -- search_jump:: window::ctrl_k_jump:: search_rows:: --test-threads=1 --nocapture`。双语控件测试仅在隔离的 Broadway 显示中执行，分别核对 `JUMP_GTK_VERIFIED ZhCn`、`JUMP_GTK_VERIFIED EnUs` 和 `BROWSER_INPUT_VERIFIED`。用两万条合成启动器核对前缀、结果上限与未知名称，另查同名、同标识替换和大小写差异。另在无网 Wayland 测试窗口重放快速输入后回车、方向键、鼠标选择和退出，核对旧行失效、焦点、软件分栏和主题预设未误触。精选商店和安卓列表另用只读样本检查输入后立即回车、刷新前切页、回到页面和清空时关窗。
 
 Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix 图形连接和单独的无激活总线，检查两种编码、服务注册、托盘、通知和退出清理。即使没有继承显示也运行这些测试。Wayland 图层和虚拟输入另按第 2 节验证。
 
-- 任务管理器运行 `cargo test --offline --locked -p niridesk-studio -p niridesk-sys --lib -- task_manager:: process_ctrl::`。在隔离桌面用带有合成参数的测试进程观察文件打开次数。核对启动、离开页面和重新进入时的采样差异，按编号可检索，按参数不应命中。查看、收起、刷新和切页后复核参数是否已清空。
+- 任务管理器运行 `cargo test --offline --locked -p niridesk-studio -p niridesk-sys --lib -- task_manager:: task_manager_tree:: process_tree:: process_ctrl::`。在隔离桌面用带有合成参数的测试进程观察文件打开次数。核对启动、离开页面和重新进入时的采样差异，按编号可检索，按参数不应命中。查看、收起、刷新和切页后复核参数是否已清空。
+- 对两种语言实测平铺列表、组内分页、所有可见组同时展开、编号直达与旧按钮。分别构造同名用户服务、跨目录容器、无法读取的归属和混合进程树。仅在一次性系统上用临时账户测试进程号复用、确认期间迁移、组内成员退出与分批失败。检查已完成、已退出和未完成数量。
+- 用 `cargo test --offline --locked -p niridesk-sys -p niridesk-shell -p niridesk-stage --lib -- fdinfo:: gpu_sampler:: process_results:: process_records:: telemetry_cells::` 核对预算、坏计数、休眠、缺值和真零。检查命令面板只展示本次检索的结果。用 `cargo test --offline --locked -p niridesk-ctl actions::dispatch::tests` 核对同一失败的中英文与结构化输出。
 - 快捷键解析测试 `parses_packaged_keybindings_recursively_without_a_live_session` 用私有文件复现分布式配置。分别在普通检出及组可写归档中运行，确认归档模式不会传递给测试目录。再把一份实际引用的文件设为组可写，解析必须拒绝。
 - 存储检查用 `cargo test --offline --locked -p niridesk-sys -p niridesk-studio --lib -- timers_smart:: disks_mounts::`。合成挂载表覆盖叠加挂载、子卷、交换优先级、凭据隐藏和不可读文件。隔离的设备树用文件打开事件核对刷新清单不读取序列号、温度和固件。确认框默认取消。没有用真实磁盘验证唤醒行为。
 - 分区容量与移动介质运行 `cargo test --offline --locked -p niridesk-sys -p niridesk-studio --lib -- storage_drives:: disks_mounts:: hwmon_usb_power::`。私有总线另查单个卷的请求和拒绝条件。模拟传感器树核对启动、切页和自检时没有读取磁盘、未知芯片或休眠显卡动态数据。在一次性虚拟机中以普通用户通过真实 UDisks2 挂载虚拟 USB 卷，对照内核挂载标识、容量、读写模式和 `nosuid,nodev,noexec`。先卸载再用相同卷标与 UUID 重插，旧请求必须失效。Arch 默认内核、Zen 和长期支持内核分别覆盖整盘或分区，默认内核另测策略拒绝和 `fstab` 已接管的卷。
@@ -38,6 +40,8 @@ Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix �
 - `--config` 在私有目录运行 `packaging/tests/{control,bootstrap,release}.sh`，用替身模拟提权、登录器和防火墙。覆盖同名文件和链接、旧清单、竞态编辑、部分回退、无依赖时的拒绝路径、现有仓库与服务保持不变、未激活的设备及内存示例、发布标签和归档摘要。真实授权、激活与重启须在可丢弃系统单独验收。
 - 系统配置助手的独立集成测试需普通用户可创建用户命名空间、安装 `unshare` 与 `chroot`，并允许在 Cargo 目标目录执行程序并在临时目录写入用户扩展属性。运行 `cargo test --offline --locked -p niridesk-config --test admin_namespace -- --ignored --nocapture`。该项需单独确认 `4 passed`，不计入默认门禁。它通过匿名管道调用真实助手，在空白模拟根目录校验各受管文件的读回、撤销、旧请求、调用人变化、管道中断、镜像与主文件的交叉变更、内核模块占用及伪造的内核节点。转储用例模拟同名替换、取消、重放及其他用户的记录，只允许删除一条匹配的合成文件。调度器另测三种现有路径，覆盖读取程序或配置变化后的拒绝与原文还原。测试不使用真实 Polkit 或主机 `/etc`。
 - 快照回归用 `cargo test --offline --locked -p niridesk-sys -- snapper_coredump repo_upgrade::upgrade` 检查配置、回执、只读标志、路径和逆向预览。额外验收在无网络、无宿主盘映射的临时虚拟机完成，未加入必备依赖。使用 Snapper 0.13.2 与模拟服务的真实输出，搭配内存盘 Btrfs 的可写源卷、只读子快照和另一来源的对照卷。普通用户应能看到合法主机映射的双向差异，拒绝可写副本、无关来源、链接、缺失文件、可执行文件和不安全目录。Arch 7.3.11、Zen 7.3.11、LTS 6.18.71 分别验证。该项不验证真实授权、启动菜单、系统更新或宿主写入。
+- 另在断网的内存盘来宾中运行正式快照服务与本地签名软件源。使用隔离的授权规则检查快照列表无权限、预览后撤权、拒绝创建和创建后拒绝升级。允许时核对根快照编号、全量升级、单文件恢复与撤销，软件包保留升级后的版本。规则模拟不覆盖交互式密码输入。
+- 单独验证等长且修改时间一致、或被自定义规则过滤的配置。直接核对应保留原始清单，并支持复查、恢复和撤销。拒绝无权读取、隐藏链接、原生清单已列出的权限变化或删除，以及预览前后被同内容新文件替换的目标。独立图形会话验证原生清单为空时双语入口仍可见。
 - 电源回归用 `cargo test --locked --offline -p niridesk-config -- usb:: charge:: login_power::` 以及 `cargo test --locked --offline -p niridesk-sys -p niridesk-studio --lib -- hardware_control::charge:: hardware_control::usb_autosuspend:: wakeup_sources:: login_power:: hwmon_usb_power::`。运行属性另用 `NIRIDESK_PRIVATE_LOGIN_TEST=1 dbus-run-session -- cargo test -p niridesk-sys --offline --locked --lib private_login_power_properties -- --ignored` 在私有总线检查服务被替换。
 - 电源集成只在无宿主盘和网络的临时虚拟机中进行。两台相同的虚拟 USB 设备验证按连接读写、撤销、授权时原口替换和无关设备不变。模拟内核电池验证起充点、恢复非预设值、外设电池除外及固件返回第三值时不重试。登录服务片段核对逐字节恢复，不实际休眠。该虚拟机和驱动不随程序分发。
 - 音频测试用 `cargo test --offline --locked -p niridesk-sys -p niridesk-studio -- audio:: audio_guard audio_capture`。图形测试使用私有总线与隔离图形服务。另在无网络、无宿主音频设备的内存来宾启动 PipeWire，以 44.1 kHz、64 至 1024 帧范围、256 帧配置核对自动、强制、撤销。第二个客户端改变覆盖值时，旧确认必须被拒绝。用合成清单覆盖设备编号复用、错误总线、计数缺失和配置文件替换。
@@ -74,6 +78,7 @@ Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix �
 - 在隔离目录运行 `cargo test -p niridesk-sys --offline --lib -- pac_files pam_audit keyring_audit`，检查受保护路径和被动扫描没有文件内容打开事件。验证文本限制、内联凭据、过期候选、撤销、嵌套认证规则以及登录集合与默认集合不同的情况。
 - 在隔离显示环境中运行 `cargo test -p niridesk-studio --offline --lib pacnew_audit -- --nocapture --test-threads=1`，要求两种语言均输出 `Package review` 实测宽度和 20 行。安装与打包检查还覆盖不碰认证文件、拒绝未知账户与服务、候选模板被调换、屏蔽旧策略和恢复显示管理器别名。
 - 用空白的 HOME、私有 XDG 目录、独立会话总线与嵌套 Niri 运行图形检查。以较长的临时目录和 `umask 077` 再做一次无显示器的工作区测试，覆盖 Unix 地址字节预算、权限保留和无显示器时的降级。
+- `cargo test --offline --locked -p niridesk-sys packages_and_virt::updates` 检查特殊路径、目录权限、符号链接、替换冲突、输出完整性与超时进程组回收。在无网、无宿主盘的临时来宾中，使用本地签名仓库和真实 `checkupdates` 验证更新前后的版本与数据库隔离。
 - 本地回环网络足以运行单元测试。社区查询、安装、卸载、清理、升级、快照和鉴权失败分支使用临时目录或模拟输出。正式主机只做只读清单和试算，测试不能替代隔离系统上的真实升级与还原演练。
 - 门禁以当前源码构建出的文件为准。用 `cargo tree` 检查静态 Rust 依赖，用 `readelf` 和 `ldd` 检查直接与间接动态库，用 `nm -D` 检查高版本符号。链接审计与 GTK 单语、尺寸和样式自检互补。
 - 显示预览的单元测试用私有套接字模拟丢回执、热插拔、旧加载事件、失败重载和配置冲突。复验真实行为时，在空白 XDG 配置中复制受版本管理的预览树，将可选的 `conf/display-settings.kdl` 加在预览入口首行，作为嵌套 Niri 的 `config.kdl`。先核对会话总线、合成器套接字、窗口进程与目标目录均属于本次测试，再通过画布变更缩放。验证取消、关闭、暂停主进程至超时、主进程退出和并发手改均未覆盖原文件。最后确认一次保存和一次撤销，并复核文件权限、原始内容或缺失状态、实际缩放及变换。

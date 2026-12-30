@@ -12,8 +12,9 @@ use niridesk_sys::CpuTopologyInfo;
 use crate::domains::DomainCoordinator;
 use crate::runtime::StudioRuntime;
 
-mod card_shell;
 mod arguments;
+mod card_shell;
+pub(super) mod paging;
 mod popover_actions;
 mod popover_controls;
 mod popover_inspect;
@@ -59,18 +60,15 @@ pub(in crate::domains::performance_gaming) struct ProcessRowContext<'a> {
     pub self_pid: i32,
 }
 
-struct ProcessViewOptions<'a> {
-    scope: ProcScopeFilter,
-    sort: ProcSortMode,
-    query: &'a str,
-    show_all: bool,
+pub(super) struct ProcessViewOptions<'a> {
+    pub(super) scope: ProcScopeFilter,
+    pub(super) sort: ProcSortMode,
+    pub(super) query: &'a str,
+    pub(super) pages: &'a Rc<paging::ProcessPages>,
 }
 
-const DEFAULT_PROCESS_DISPLAY_CAP: usize = 160;
-pub(in crate::domains::performance_gaming) const DEFAULT_GROUP_DISPLAY_CAP: usize = 96;
-
-pub use card_shell::build_task_manager_card;
 pub(in crate::domains::performance_gaming) use card_shell::TaskSnapshot;
+pub use card_shell::build_task_manager_card;
 pub(in crate::domains::performance_gaming) use popover_inspect::build_process_affinity_presets;
 pub(in crate::domains::performance_gaming) use process_rows::{
     build_process_row_widget, cmp_cpu_percent_desc,

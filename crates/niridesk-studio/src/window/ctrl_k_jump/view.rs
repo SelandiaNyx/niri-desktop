@@ -18,6 +18,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
 use super::actions::JumpOverlayState;
+use super::applications::{Hit, combine};
 use super::sanitize::{
     MAX_JUMP_BADGE_CHARS, MAX_JUMP_SUBTITLE_CHARS, MAX_JUMP_TITLE_CHARS, sanitize_jump_label,
 };
@@ -100,7 +101,7 @@ pub(super) fn overlay_hint(loc: UiLocale) -> &'static str {
 pub(super) fn overlay_placeholder(loc: UiLocale) -> &'static str {
     tr(
         loc,
-        "搜索应用管理、服务、进程、配置文件或快捷键…",
+        "搜索已安装应用、服务、进程、配置文件或快捷键…",
         "Find apps, services, processes, settings, or shortcuts…",
     )
 }
@@ -108,8 +109,8 @@ pub(super) fn overlay_placeholder(loc: UiLocale) -> &'static str {
 pub(super) fn empty_state_title(loc: UiLocale) -> &'static str {
     tr(
         loc,
-        "未找到匹配的设置或快捷键",
-        "No Matching Settings Found",
+        "未找到匹配的应用、设置或快捷键",
+        "No matching apps, settings or shortcuts",
     )
 }
 
@@ -211,7 +212,15 @@ fn build_empty_row(loc: UiLocale) -> gtk4::ListBoxRow {
     empty_row
 }
 
-fn build_result_row(item: &JumpItem, loc: UiLocale) -> gtk4::ListBoxRow {
+fn build_result_row(hit: &Hit, loc: UiLocale) -> gtk4::ListBoxRow {
+    let (title, description, badge_label) = match hit {
+        Hit::Setting(item) => (item.title(loc), item.subtitle(loc), item.badge(loc)),
+        Hit::Application(app) => (
+            app.title.as_str(),
+            app.id(),
+            tr(loc, "定位应用", "Show in apps"),
+        ),
+    };
     let row = gtk4::ListBoxRow::new();
     set_pointer(&row);
     let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
@@ -219,22 +228,27 @@ fn build_result_row(item: &JumpItem, loc: UiLocale) -> gtk4::ListBoxRow {
     let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     text_col.set_hexpand(true);
 
-    let clean_title = sanitize_jump_label(item.title(loc), MAX_JUMP_TITLE_CHARS);
+    let clean_title = sanitize_jump_label(title, MAX_JUMP_TITLE_CHARS);
     let top_lbl = gtk4::Label::new(Some(&clean_title));
     top_lbl.add_css_class("nd-nav-title");
     top_lbl.set_halign(gtk4::Align::Start);
     configure_ellipsize(&top_lbl, 52);
 
-    let clean_sub = sanitize_jump_label(item.subtitle(loc), MAX_JUMP_SUBTITLE_CHARS);
+    let clean_sub = sanitize_jump_label(description, MAX_JUMP_SUBTITLE_CHARS);
     let sub_lbl = gtk4::Label::new(Some(&clean_sub));
     sub_lbl.add_css_class("nd-caption");
     sub_lbl.set_halign(gtk4::Align::Start);
     configure_ellipsize(&sub_lbl, 64);
 
+    if matches!(hit, Hit::Application(_)) {
+        top_lbl.add_css_class("nd-user-content");
+        sub_lbl.add_css_class("nd-user-content");
+        sub_lbl.set_tooltip_text(Some(&clean_sub));
+    }
     text_col.append(&top_lbl);
     text_col.append(&sub_lbl);
 
-    let clean_badge = sanitize_jump_label(item.badge(loc), MAX_JUMP_BADGE_CHARS);
+    let clean_badge = sanitize_jump_label(badge_label, MAX_JUMP_BADGE_CHARS);
     let badge = gtk4::Label::new(Some(&clean_badge));
     badge.add_css_class("nd-badge");
     badge.add_css_class("nd-badge-accent");
@@ -254,6 +268,7 @@ pub(super) fn build_repopulate_fn(
     theme_state: &Rc<RefCell<crate::runtime::ActiveThemeConfig>>,
 ) -> Rc<dyn Fn(&str)> {
     let cat = Rc::clone(catalog);
+    let apps = Rc::clone(&state.applications);
     let list_w = widgets.results_list.downgrade();
     let hits_ref = Rc::clone(&state.current_hits);
     let rendered = Rc::clone(&state.rendered);
@@ -271,12 +286,14 @@ pub(super) fn build_repopulate_fn(
         while let Some(c) = list_now.first_child() {
             list_now.remove(&c);
         }
-        let ranked = search_sanitized_jumps(&cat.borrow(), query);
+        let query = super::sanitize::sanitize_query_seed(query);
+        let settings = search_sanitized_jumps(&cat.borrow(), &query);
+        let ranked = combine(settings, &apps, &query, loc, MAX_JUMP_RESULTS);
         if ranked.is_empty() {
             list_now.append(&build_empty_row(loc));
         } else {
-            for scored in &ranked {
-                list_now.append(&build_result_row(&scored.item, loc));
+            for hit in &ranked {
+                list_now.append(&build_result_row(hit, loc));
             }
             if let Some(first) = list_now.row_at_index(0) {
                 list_now.select_row(Some(&first));
@@ -289,7 +306,7 @@ pub(super) fn build_repopulate_fn(
             adjustment.set_value(adjustment.lower());
         }
         *hits_ref.borrow_mut() = ranked;
-        rendered.replace(Some(super::sanitize::sanitize_query_seed(query)));
+        rendered.replace(Some(query));
         list_now.set_sensitive(true);
     })
 }

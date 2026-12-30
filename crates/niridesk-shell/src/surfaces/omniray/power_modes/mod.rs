@@ -4,8 +4,8 @@
 //! ## Submodules
 //! - `file_jump`: iterative bounded `$HOME` BFS (`depth <= 4`, `1500` entries, `250ms`), symlink
 //!   skipping, and detached `gio open --` / `xdg-open` fallback launcher (leading-dash `./` guard).
-//! - `proc_list`: bounded `/proc/<pid>/status` (`16 KiB`) & `cmdline` (`512 B`) readers, Bidi/control
-//!   sanitization, `uid == euid` guard, and fuzzy live filtering.
+//! - `proc_list`: bounded stat/status snapshots, owner checks and PID/name filtering.
+//!   Arguments are never loaded into launcher search or preview data.
 //! - `fuzzy_score`: character-count-fair CJK/ASCII fuzzy & acronym window/text scoring.
 //! - `tests`: unit tests covering bounds, Bidi sanitization, CJK scoring, and PID guards.
 //!
@@ -23,5 +23,6 @@ pub(crate) use file_jump::{
 };
 pub(crate) use fuzzy_score::score_window_fuzzy;
 pub(crate) use proc_list::{
-    UserProcessEntry, filter_cached_user_processes, format_rss_human, list_user_processes,
+    MAX_PROC_SNAPSHOT_ITEMS, ProcessChoice, UserProcessEntry, filter_cached_user_processes,
+    format_rss_human, list_user_processes,
 };

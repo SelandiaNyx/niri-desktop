@@ -38,6 +38,8 @@ pub enum PackageError {
     CacheUnverified,
     #[error("no verified Snapper configuration for the root filesystem")]
     SnapshotUnavailable,
+    #[error("the current user could not read the root snapshot list")]
+    SnapshotListUnavailable,
     #[error("could not verify creation of the pre-upgrade root snapshot")]
     SnapshotUnverified,
     #[error("pacman or pkexec unavailable")]

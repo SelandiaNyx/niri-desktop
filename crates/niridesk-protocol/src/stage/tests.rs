@@ -1,7 +1,6 @@
 //! Unit tests for `niridesk-stage` NDJSON wire serialization, sanitization and payload limits.
 
-use super::types::sanitize_label;
-use super::*;
+use super::{types::sanitize_label, *};
 
 #[test]
 fn roundtrips_every_request_response_and_event_variant() {
@@ -90,6 +89,7 @@ fn roundtrips_every_request_response_and_event_variant() {
                 cpu_pct: 22,
                 cpu_temp_c: Some(46),
                 gpu_pct: 14,
+                gpu_busy_available: true,
                 gpu_temp_c: Some(41),
                 mem_pct: 41,
                 mem_temp_c: Some(32),

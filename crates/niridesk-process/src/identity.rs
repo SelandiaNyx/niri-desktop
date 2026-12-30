@@ -159,6 +159,17 @@ impl ProcessTarget {
         Self::read(pid, active_uid()?, &fd, None)
     }
 
+    /// Bind a procfs row to its original lifetime. Read stat before status so a
+    /// PID reused while gathering the display name cannot receive the old row.
+    /// The current pidfd and start time must still match inside from_sample.
+    pub fn from_stat_sample(pid: i32, stat: &str, status: &str) -> Result<Self, TargetError> {
+        if !stat.starts_with(&format!("{pid} (")) {
+            return Err(TargetError::Changed);
+        }
+        let (_, _, start_ticks) = stat_counters(stat).ok_or(TargetError::Changed)?;
+        Self::from_sample(pid, start_ticks, status)
+    }
+
     /// Reuse the sampler's stat and status buffers. Subsequent operations *always*
     /// read fresh kernel credentials. Even fabricated samples do not grant access.
     pub fn from_sample(pid: i32, start_ticks: u64, status: &str) -> Result<Self, TargetError> {

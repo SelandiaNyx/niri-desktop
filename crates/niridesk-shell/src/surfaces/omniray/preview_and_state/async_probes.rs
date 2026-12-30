@@ -8,7 +8,6 @@
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
 
 use gtk4::prelude::*;
 use niridesk_sys::DesktopAppEntry;
@@ -23,10 +22,6 @@ use super::super::query_engine::{
     MAX_DISPLAY_RESULTS, OmniItem, PowerPrefix, detect_power_prefix, effective_omni_mode,
 };
 use crate::state::now_epoch_ms;
-
-/// Matches `power_modes::proc_list::MAX_PROC_SNAPSHOT_ITEMS` so background `/proc` refreshes
-/// stay strictly bounded (the underlying enumerator also enforces `MAX_PROC_SCAN_ENTRIES`).
-const MAX_PROC_SNAPSHOT_ITEMS: usize = 2_048;
 
 impl OmniRaySurface {
     pub(super) fn spawn_file_prefix_scan(&self, q_str: &str) {
@@ -60,13 +55,7 @@ impl OmniRaySurface {
         glib::spawn_future_local(async move {
             let gen_bg = Arc::clone(&gen_arc);
             let hits = gio::spawn_blocking(move || {
-                search_home_files_bounded(
-                    &home,
-                    &file_q,
-                    &gen_bg,
-                    this_gen,
-                    MAX_DISPLAY_RESULTS,
-                )
+                search_home_files_bounded(&home, &file_q, &gen_bg, this_gen, MAX_DISPLAY_RESULTS)
             })
             .await
             .unwrap_or_default();
@@ -121,11 +110,13 @@ impl OmniRaySurface {
         });
     }
 
-    pub(super) fn spawn_process_prefix_scan(&self) {
-        let this_gen = self.proc_refresh_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        let gen_arc = Arc::clone(&self.proc_refresh_gen);
-        let proc_rc = Rc::clone(&self.proc_results);
-        let at_rc = Rc::clone(&self.proc_snapshot_at);
+    pub(in crate::surfaces::omniray) fn spawn_process_prefix_scan(
+        &self,
+        frame: u64,
+        query: String,
+    ) {
+        let generation = Arc::clone(&self.processes.generation);
+        let processes = Rc::downgrade(&self.processes);
         let lb_weak = self.listbox.downgrade();
         let items_rc = Rc::clone(&self.items);
         let prev_weak = self.preview_box.downgrade();
@@ -140,34 +131,37 @@ impl OmniRaySurface {
         let tx_c = self.ui_tx.clone();
         let apps_empty: Vec<DesktopAppEntry> = Vec::new();
         glib::spawn_future_local(async move {
-            let snapshot =
-                gio::spawn_blocking(|| list_user_processes("", MAX_PROC_SNAPSHOT_ITEMS))
-                    .await
-                    .unwrap_or_default();
-            if gen_arc.load(Ordering::Relaxed) != this_gen {
+            let snapshot = gio::spawn_blocking(move || {
+                list_user_processes(&query, || generation.load(Ordering::Acquire) == frame)
+            })
+            .await
+            .unwrap_or_default();
+            let Some(processes) = processes.upgrade() else {
                 return;
-            }
+            };
             let (Some(lb_rc), Some(prev_rc), Some(entry_rc)) =
                 (lb_weak.upgrade(), prev_weak.upgrade(), entry_weak.upgrade())
             else {
                 return;
             };
-            at_rc.set(Some(Instant::now()));
-            *proc_rc.borrow_mut() = snapshot;
             let raw_q = entry_rc.text();
             let trimmed_q = raw_q.trim();
             let cur_mode = effective_omni_mode(mode_rc.get(), trimmed_q);
-            if detect_power_prefix(cur_mode, trimmed_q) != PowerPrefix::Process {
+            if !entry_rc.is_mapped()
+                || detect_power_prefix(cur_mode, trimmed_q) != PowerPrefix::Process
+                || !processes.publish(frame, trimmed_q, snapshot)
+            {
                 return;
             }
             let proc_q = trimmed_q.trim_start_matches('!').trim();
-            let next_items: Vec<OmniItem> = {
-                let cached = proc_rc.borrow();
+            let mut next_items: Vec<OmniItem> = {
+                let cached = processes.rows.borrow();
                 filter_cached_user_processes(&cached, proc_q, MAX_DISPLAY_RESULTS)
                     .into_iter()
                     .map(OmniItem::Process)
                     .collect()
             };
+            processes.stamp(&mut next_items);
             let l = loc_rc.get();
             let app_icons = icons_rc.borrow();
             populate_omni_listbox(
@@ -183,6 +177,9 @@ impl OmniRaySurface {
             *items_rc.borrow_mut() = next_items;
             if let Some(first_row) = lb_rc.row_at_index(0) {
                 lb_rc.select_row(Some(&first_row));
+            }
+            if !processes.current(frame, &entry_rc.text()) {
+                return;
             }
             let mut ctx = ctx_base;
             ctx.current_rail_style = rail_rc.get();

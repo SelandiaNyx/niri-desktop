@@ -10,19 +10,18 @@ use niridesk_config::{SystemTarget, privacy};
 use super::{SnapperFileChange, SnapperSnapshotRow, SnapshotIssue, btrfs, probe};
 use SnapshotIssue::*;
 
+/// A future editor target must not silently enter either recovery path.
+pub(super) const MANAGED: [SystemTarget; 6] = [
+    SystemTarget::Hosts,
+    SystemTarget::ZramDropin,
+    SystemTarget::VirtualMemory,
+    SystemTarget::HugePages,
+    SystemTarget::ModulesLoad,
+    SystemTarget::Blacklist,
+];
+
 pub(super) fn target(path: &str) -> Option<SystemTarget> {
-    // Expand this list deliberately. Adding a system editor elsewhere must
-    // not turn an arbitrary future file into a recovery target.
-    [
-        SystemTarget::Hosts,
-        SystemTarget::ZramDropin,
-        SystemTarget::VirtualMemory,
-        SystemTarget::HugePages,
-        SystemTarget::ModulesLoad,
-        SystemTarget::Blacklist,
-    ]
-    .into_iter()
-    .find(|item| item.path() == path)
+    MANAGED.into_iter().find(|item| item.path() == path)
 }
 
 fn inspect_text(text: &str) -> Result<(), SnapshotIssue> {
@@ -82,8 +81,7 @@ pub async fn prepare_snapshot_restore(
     file: &SnapperFileChange,
 ) -> Result<SnapshotRestore, SnapshotIssue> {
     let item = target(&file.path).ok_or(Protected)?;
-    probe::verify(snapshot, file).await?;
-    let source = btrfs::inspect(snapshot, item)?;
+    let source = probe::verify(snapshot, file).await?;
     let proposed = std::str::from_utf8(source.source()).map_err(|_| Protected)?;
     let manager = ConfigFilesManager::from_default_paths();
     let document = manager.open_document(item.id())?;
@@ -108,6 +106,9 @@ pub async fn prepare_snapshot_restore(
 }
 
 impl SnapshotRestore {
+    pub fn directly_checked(&self) -> bool {
+        self.file.directly_checked()
+    }
     pub fn snapshot(&self) -> &SnapperSnapshotRow {
         &self.snapshot
     }
@@ -118,8 +119,7 @@ impl SnapshotRestore {
         self.item.path()
     }
     pub async fn apply(self) -> Result<SnapshotUndo, SnapshotIssue> {
-        probe::verify(&self.snapshot, &self.file).await?;
-        let current = btrfs::inspect(&self.snapshot, self.item)?;
+        let current = probe::verify(&self.snapshot, &self.file).await?;
         if current != self.source {
             return Err(Changed);
         }

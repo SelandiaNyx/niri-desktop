@@ -8,16 +8,14 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
-use super::super::shared::{
-    AppControlShared, DomainSyncHooks,
-    PkgBrowserTab, PkgSortMode, connect_debounced_search,
-};
+use super::super::search_rows::Rendered;
+use super::super::shared::{AppControlShared, DomainSyncHooks, PkgBrowserTab, PkgSortMode};
 use super::autostart_and_pacman::{populate_arch_packages_tab, populate_autostart_tab};
-use crate::domains::app_controls::pagination::BrowserPager;
+use super::browser_filter::watch_selection;
 use super::desktop_apps_tab::populate_desktop_apps_tab;
+use crate::domains::app_controls::pagination::BrowserPager;
 use crate::domains::{
-    DomainCoordinator, build_section_card, clear_box_children,
-    make_pill_button, set_pill_active,
+    DomainCoordinator, build_section_card, clear_box_children, make_pill_button, set_pill_active,
 };
 use crate::runtime::StudioRuntime;
 
@@ -25,6 +23,7 @@ pub(super) struct BrowserRenderState<'a> {
     pub(super) tab: PkgBrowserTab,
     pub(super) sort: PkgSortMode,
     pub(super) query: &'a str,
+    pub(super) exact: Option<crate::runtime::applications::AppPick>,
     pub(super) pager: &'a BrowserPager,
 }
 
@@ -36,7 +35,11 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
     loc: UiLocale,
 ) -> gtk4::Box {
     let (browser_card, browser_actions, browser_body) = build_section_card(
-        tr(loc, "统一软件控制与自启管理", "Unified Software, Autostart & Packages"),
+        tr(
+            loc,
+            "统一软件控制与自启管理",
+            "Unified Software, Autostart & Packages",
+        ),
         Some(tr(
             loc,
             "集中控制全部桌面应用的开机自启、显卡运行策略、CPU 核心绑定与即时启动，管理登录自启项及 Arch 软件包。",
@@ -120,7 +123,16 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
     browser_body.append(&browser_scroller);
     let pager = BrowserPager::new(&browser_meta_bar, &browser_scroller, loc);
 
+    let exact = coord.bind_installed_browser(
+        &btn_tab_apps,
+        &btn_tab_autostart,
+        &btn_tab_all,
+        &browser_search,
+    );
+    let rendered = Rendered::default();
     let render_browser: Rc<dyn Fn()> = {
+        let rendered = rendered.clone();
+        let exact = Rc::clone(&exact);
         let rt = runtime.clone();
         let coord_c = coord.clone();
         let shared_c = shared.clone();
@@ -155,35 +167,32 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
                 return;
             };
             let active_tab = tab_c.get();
-            let is_pkg_tab =
-                !matches!(active_tab, PkgBrowserTab::DesktopApps | PkgBrowserTab::Autostart);
+            let is_pkg_tab = !matches!(
+                active_tab,
+                PkgBrowserTab::DesktopApps | PkgBrowserTab::Autostart
+            );
             sort_n_w.set_visible(is_pkg_tab);
             sort_s_w.set_visible(is_pkg_tab);
 
             // A jump from application details carries the exact, case-sensitive XDG
             // filename. Keep it intact. The login search itself handles case folding.
-            let q = if matches!(active_tab, PkgBrowserTab::Autostart) {
-                search_w.text().trim().to_owned()
+            let text = search_w.text();
+            let q = if is_pkg_tab {
+                text.trim().to_lowercase()
             } else {
-                search_w.text().trim().to_lowercase()
+                text.trim().to_owned()
             };
             let state = BrowserRenderState {
                 tab: active_tab,
                 sort: sort_c.get(),
                 query: &q,
+                exact: exact.borrow().clone().filter(|pick| pick.id() == q),
                 pager: &pager_c,
             };
             populate_software_browser(
-                &list_w,
-                &badge_w,
-                &sum_w,
-                &shared_c,
-                &hooks_c,
-                &state,
-                &rt,
-                &coord_c,
-                loc,
+                &list_w, &badge_w, &sum_w, &shared_c, &hooks_c, &state, &rt, &coord_c, loc,
             );
+            rendered.complete(text, &search_w, &list_w);
         })
     };
 
@@ -198,13 +207,18 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
     render_browser();
 
     {
-        let render_fn = Rc::clone(&render_browser);
-        let pager_c = pager.clone();
-        connect_debounced_search(&browser_search, 150, move || {
-            pager_c.jump(0);
-            render_fn();
-        });
+        let (pager, render) = (pager.clone(), render_browser.clone());
+        rendered.bind(
+            &browser_search,
+            &browser_list_box,
+            Rc::new(move || {
+                pager.jump(0);
+                render();
+            }),
+            || {},
+        );
     }
+    watch_selection(&shared.library, &browser_search, exact, &render_browser);
 
     let tab_buttons = [
         (PkgBrowserTab::DesktopApps, btn_tab_apps.clone()),
@@ -275,16 +289,17 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
         });
     }
     pager.connect(&render_browser);
-    coord.bind_installed_browser(
-        &btn_tab_apps,
-        &btn_tab_autostart,
-        &btn_tab_all,
-        &browser_search,
-    );
-    shared.autostart.bind_list(&btn_tab_autostart, &browser_search);
+    shared
+        .autostart
+        .bind_list(&btn_tab_autostart, &browser_search);
 
     super::super::catalog_sync::wire_refresh(
-        &browser_refresh_btn, runtime, coord, shared, hooks, loc,
+        &browser_refresh_btn,
+        runtime,
+        coord,
+        shared,
+        hooks,
+        loc,
     );
 
     browser_card

@@ -12,12 +12,12 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 
-use crate::db::{AppFrecency, MAX_NOTIFICATION_ENTRIES, NewNotification, StateStore, state_root_dir};
+use crate::db::{AppFrecency, MAX_NOTIFICATION_ENTRIES, NewNotification, StateStore};
 
 use super::TempTestDir;
 use super::super::desktop_scanner::{
     MAX_DESKTOP_FILE_BYTES, parse_desktop_entry_str, parse_desktop_entry_with_path,
-    scan_desktop_apps, scan_desktop_apps_in,
+    scan_desktop_apps_in,
 };
 use super::super::frecency_rank::rank_desktop_apps;
 use super::super::omniray_eval::eval_omni_expression;
@@ -66,32 +66,42 @@ Exec=alacritty msg create-window
     let hits_en = rank_desktop_apps(&[entry], "alcr", &frec, 1_010_000, 5);
     assert_eq!(hits_en.len(), 1);
 
-    // Live XDG desktop scan sanity check
-    let live_apps = scan_desktop_apps();
-    assert!(!live_apps.is_empty(), "expected installed XDG .desktop apps on host");
+    // A minimal system may have no launchers installed. Exercise both states
+    // without inspecting the current user's XDG directories or launching apps.
+    let tmp = TempTestDir::new("niridesk-desktop-rank");
+    let dirs = [tmp.path().to_path_buf()];
+    assert!(scan_desktop_apps_in(&dirs).is_empty());
+    fs::write(tmp.path().join("Alacritty.desktop"), sample).unwrap();
+    let apps = scan_desktop_apps_in(&dirs);
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0].desktop_id, "Alacritty.desktop");
+    assert_eq!(apps[0].localized_name("zh_CN"), "Alacritty 终端");
 }
 
 #[test]
-fn reads_and_idempotently_migrates_live_user_state_readonly() {
-    let live_dir = state_root_dir();
-    if !live_dir.exists() {
-        return;
-    }
+fn migrates_fixture_state_once_without_modifying_legacy_files() {
+    let tmp = TempTestDir::new("niridesk-desktop-migration");
+    let dir = tmp.path();
+    let power = r#"{"lock_minutes":42}"#;
+    let history = r#"[{"id":7,"app_name":"Fixture","summary":"Original"}]"#;
+    fs::write(dir.join("power.json"), power).unwrap();
+    fs::write(dir.join("notification_history.json"), history).unwrap();
     let store = StateStore::open_in_memory().unwrap();
-    let (state, first_import) =
-        load_and_migrate_legacy_state(&live_dir, &store).expect("migrate legacy state");
-
+    let (state, first) = load_and_migrate_legacy_state(dir, &store).unwrap();
     assert_eq!(state.language.ui_language, "zh_CN");
-    assert!(state.power.lock_minutes > 0);
+    assert_eq!(state.power.lock_minutes, 42);
+    assert_eq!(first, 1);
 
-    // Second call must be strictly idempotent (0 duplicate imports!)
-    let (_state2, second_import) =
-        load_and_migrate_legacy_state(&live_dir, &store).expect("idempotent second run");
-    assert_eq!(second_import, 0);
-    if first_import > 0 {
-        let stored = store.list_notifications(500, false).unwrap();
-        assert_eq!(stored.len(), first_import);
-    }
+    let (_, second) = load_and_migrate_legacy_state(dir, &store).unwrap();
+    assert_eq!(second, 0);
+    let stored = store.list_notifications(500, false).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].summary, "Original");
+    assert_eq!(fs::read_to_string(dir.join("power.json")).unwrap(), power);
+    assert_eq!(
+        fs::read_to_string(dir.join("notification_history.json")).unwrap(),
+        history
+    );
 }
 
 #[test]

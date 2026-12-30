@@ -12,10 +12,10 @@ use std::time::Duration;
 
 use niridesk_ipc::{DaemonResponse, UiLocale};
 
-use crate::cli::{OutputFormat, sanitize_terminal_text};
+use crate::cli::OutputFormat;
 
 use super::labels::{
-    error_code_zh, localize_ack_message, localize_preset_name, localize_surface_name,
+    daemon_failure, localize_ack_message, localize_preset_name, localize_surface_name,
 };
 
 /// Format a [`DaemonResponse`] for terminal display strictly in `locale`.
@@ -96,10 +96,7 @@ pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Durat
             ),
         },
         DaemonResponse::IdleState { inhibited } => match locale {
-            UiLocale::ZhCn => format!(
-                "保持唤醒：{}",
-                if *inhibited { "已开启" } else { "已关闭" }
-            ),
+            UiLocale::ZhCn => format!("保持唤醒：{}", if *inhibited { "已开启" } else { "已关闭" }),
             UiLocale::EnUs => format!(
                 "Idle inhibitor: {}",
                 if *inhibited { "enabled" } else { "disabled" }
@@ -108,7 +105,11 @@ pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Durat
         DaemonResponse::BarState { visible } => match locale {
             UiLocale::ZhCn => format!(
                 "空间侧栏：{}",
-                if *visible { "常驻显示" } else { "自动隐藏" }
+                if *visible {
+                    "常驻显示"
+                } else {
+                    "自动隐藏"
+                }
             ),
             UiLocale::EnUs => format!(
                 "Spatial Rail: {}",
@@ -138,7 +139,11 @@ pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Durat
                         snap.daemon_pid,
                         snap.uptime_ms,
                         snap.rail_edge.label(UiLocale::ZhCn),
-                        if snap.rail_visible { "显示" } else { "隐藏" },
+                        if snap.rail_visible {
+                            "显示"
+                        } else {
+                            "隐藏"
+                        },
                         localize_preset_name(&snap.active_theme_preset, UiLocale::ZhCn),
                         if snap.dark_mode { "深色" } else { "浅色" },
                         snap.perf_mode.label(UiLocale::ZhCn),
@@ -147,7 +152,11 @@ pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Durat
                         brightness,
                         if snap.dnd_enabled { "开启" } else { "关闭" },
                         snap.unread_notifications,
-                        if snap.recording_active { "进行中" } else { "未开启" },
+                        if snap.recording_active {
+                            "进行中"
+                        } else {
+                            "未开启"
+                        },
                         snap.tray_item_count,
                         snap.running_window_count,
                         open_desc,
@@ -158,7 +167,11 @@ pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Durat
                     snap.daemon_pid,
                     snap.uptime_ms,
                     snap.rail_edge.label(UiLocale::EnUs),
-                    if snap.rail_visible { "visible" } else { "hidden" },
+                    if snap.rail_visible {
+                        "visible"
+                    } else {
+                        "hidden"
+                    },
                     snap.locale.as_code(),
                     localize_preset_name(&snap.active_theme_preset, UiLocale::EnUs),
                     if snap.dark_mode { "Dark" } else { "Light" },
@@ -199,7 +212,9 @@ pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Durat
             ),
         },
         DaemonResponse::KeyboardFocus { namespace } => {
-            let name = namespace.as_deref().map(|s| localize_surface_name(s, locale));
+            let name = namespace
+                .as_deref()
+                .map(|s| localize_surface_name(s, locale));
             match locale {
                 UiLocale::ZhCn => format!("键盘焦点位于{}", name.unwrap_or("面板外")),
                 UiLocale::EnUs => format!("Keyboard focus on {}", name.unwrap_or("no panel")),
@@ -209,18 +224,7 @@ pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Durat
             UiLocale::ZhCn => "已订阅 IPC 事件流".to_string(),
             UiLocale::EnUs => "Subscribed to IPC events".to_string(),
         },
-        DaemonResponse::Error { code, message } => match locale {
-            UiLocale::ZhCn => format!(
-                "守护进程返回错误（代码={}): {}",
-                error_code_zh(*code),
-                localize_ack_message(message, UiLocale::ZhCn)
-            ),
-            UiLocale::EnUs => format!(
-                "Daemon error [{code:?}]: {}",
-                super::labels::device_result(message, locale)
-                    .map_or_else(|| sanitize_terminal_text(message), str::to_owned)
-            ),
-        },
+        DaemonResponse::Error { code, message } => daemon_failure(*code, message, locale),
     }
 }
 

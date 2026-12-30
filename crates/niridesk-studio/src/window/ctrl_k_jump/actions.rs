@@ -19,22 +19,26 @@ use std::rc::Rc;
 use libadwaita::prelude::*;
 use niridesk_ipc::StudioTab;
 
+use super::applications::Hit;
 use super::sanitize::sanitize_query_seed;
 use super::view::OverlayWidgets;
 use crate::domains::DomainCoordinator;
-use crate::search_jump::{JumpAction, ScoredJumpItem, installed_section};
+use crate::runtime::applications::Library;
+use crate::search_jump::{JumpAction, installed_section};
 use crate::window::nav_history::{CloseJumpFn, NavigateCardFn, RecordHistoryFn, ToggleJumpFn};
 
 /// Shared mutable overlay state shared across actions, view, and key controllers.
 pub(super) struct JumpOverlayState {
     pub prev_focus: Rc<RefCell<Option<glib::WeakRef<gtk4::Widget>>>>,
-    pub current_hits: Rc<RefCell<Vec<ScoredJumpItem>>>,
+    pub current_hits: Rc<RefCell<Vec<Hit>>>,
+    pub applications: Rc<Library>,
     pub rendered: Rc<RefCell<Option<String>>>,
 }
 
 impl JumpOverlayState {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(applications: Rc<Library>) -> Self {
         Self {
+            applications,
             prev_focus: Rc::new(RefCell::new(None)),
             current_hits: Rc::new(RefCell::new(Vec::new())),
             rendered: Rc::default(),
@@ -102,7 +106,7 @@ pub(super) fn install_scrim_click_dismiss(widgets: &OverlayWidgets, close_jump: 
 }
 
 /// Build the closure that executes the jump action at `idx` in `current_hits`.
-// Single internal call site (`ctrl_k_jump::mod`); wires 8 overlay/navigation/hydration handles into the hit closure.
+// Single internal call site (`ctrl_k_jump::mod`); wires the overlay/navigation/hydration handles into the hit closure.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_execute_hit_fn(
     widgets: &OverlayWidgets,
@@ -113,6 +117,7 @@ pub(super) fn build_execute_hit_fn(
     record_history_fn: RecordHistoryFn,
     hydrated_once: Rc<Cell<bool>>,
     pending_post_hydrate_card: Rc<RefCell<Option<(StudioTab, String)>>>,
+    refresh: Rc<dyn Fn(&str)>,
 ) -> Rc<dyn Fn(usize)> {
     let hits_ref = Rc::clone(&state.current_hits);
     let rendered = Rc::clone(&state.rendered);
@@ -133,12 +138,35 @@ pub(super) fn build_execute_hit_fn(
         {
             return;
         }
-        let selected = hits_ref
-            .borrow()
-            .get(idx)
-            .map(|s| (s.item.action.clone(), installed_section(&s.item, &query)));
-        let Some((action, section)) = selected else {
-            return;
+        let selected = hits_ref.borrow().get(idx).cloned();
+        let (action, section, app) = match selected {
+            Some(Hit::Setting(item)) => {
+                let section = installed_section(&item, &query);
+                (item.action, section, None)
+            }
+            Some(Hit::Application(pick)) => {
+                if !pick.current() {
+                    // The same desktop filename may now be owned by a
+                    // different launcher. Refresh but never follow a new row
+                    // on behalf of this old keyboard or pointer event.
+                    refresh(&query);
+                    coord_c.toast(niridesk_design::tr(
+                        coord_c.locale.get(),
+                        "应用列表已更新，请重新选择。",
+                        "The app list changed. Choose the app again.",
+                    ));
+                    return;
+                }
+                (
+                    JumpAction::NavigateCard {
+                        tab: StudioTab::PackagesSecurity,
+                        card_id: "pkg-browser",
+                    },
+                    None,
+                    Some(pick),
+                )
+            }
+            None => return,
         };
         // Reset Revealer state alongside scrim visibility so subsequent Ctrl+K opens
         // replay the crossfade transition cleanly instead of popping in abruptly.
@@ -153,8 +181,12 @@ pub(super) fn build_execute_hit_fn(
         match action {
             JumpAction::NavigateCard { tab, card_id } => {
                 navigate_card_fn(tab, card_id, false);
-                if let Some(section) = section {
-                    if !coord_c.select_installed_section(section) {
+                if app.is_some() || section.is_some() {
+                    let found = match app {
+                        Some(pick) => coord_c.select_installed_app(pick),
+                        None => section.is_some_and(|s| coord_c.select_installed_section(s)),
+                    };
+                    if !found {
                         coord_c.toast(niridesk_design::tr(
                             coord_c.locale.get(),
                             "当前无法打开该软件列表，请重新选择。",

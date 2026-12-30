@@ -78,7 +78,7 @@ fn make_gpu(busy_percent: f32, pkg_temp_c: Option<f32>) -> GpuTelemetry {
             has_connected_display: true,
         },
         runtime_suspended: Some(false),
-        busy_percent,
+        busy_percent: Some(busy_percent),
         engines: GpuEngineUtilization::default(),
         vram_total_bytes: 0,
         vram_used_bytes: 0,
